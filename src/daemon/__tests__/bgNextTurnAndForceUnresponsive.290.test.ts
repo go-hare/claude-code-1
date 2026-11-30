@@ -38,7 +38,7 @@ describe('daemon v2.1.290 (#49 forceUnresponsive, #156 nextTurn/immediate)', () 
   test('rendezvousServer handles nextTurn and registerImmediateCommandRunner', () => {
     expect(RV_SRC).toContain('if (msg.nextTurn === true)')
     expect(RV_SRC).toContain('skipSlashCommands: true')
-    expect(RV_SRC).toContain('if (tryImmediateCommand(msg.text))')
+    expect(RV_SRC).toContain('if (tryImmediateCommand(msg.text, hostState))')
     const fn = () => true
     registerImmediateCommandRunner(fn)
     registerImmediateCommandRunner(null)

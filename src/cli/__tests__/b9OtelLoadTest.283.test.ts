@@ -10,6 +10,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readAuthSourceTree } from '../../utils/__tests__/readAuthSourceTree.js'
 import { readMainSourceTree } from './readMainSourceTree.js'
 
 const root = join(import.meta.dir, '../../..')
@@ -37,7 +38,7 @@ describe('densable 2.1.283 B9 OTEL / load_test / mantle CLI source-lock', () => 
     expect(instrumentation).toContain("protocol === 'http/protobuf'")
     expect(instrumentation).toContain('OTEL_EXPORTER_OTLP_HEADERS')
 
-    const auth = src('src/utils/auth.ts')
+    const auth = readAuthSourceTree()
     expect(auth).toContain('export function prefetchOtelHeadersFromHelper')
     expect(auth).toContain(
       'export async function getOtelHeadersFromHelperAsync',
@@ -91,7 +92,7 @@ describe('densable 2.1.283 B9 OTEL / load_test / mantle CLI source-lock', () => 
   })
 
   test('load_test_mode is not a local CLI gate (gateway STRING-ONLY)', () => {
-    const auth = src('src/utils/auth.ts')
+    const auth = readAuthSourceTree()
     const main = readMainSourceTree()
     const init = src('src/entrypoints/init.ts')
     for (const body of [auth, main, init]) {

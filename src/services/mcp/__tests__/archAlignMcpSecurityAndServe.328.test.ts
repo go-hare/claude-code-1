@@ -2,8 +2,11 @@ import { afterEach, describe, expect, mock, spyOn, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { Client, UnauthorizedError } from '@modelcontextprotocol/client'
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import {
+  Client,
+  InMemoryTransport,
+  UnauthorizedError,
+} from '@modelcontextprotocol/client'
 import axios from 'axios'
 import { z } from 'zod/v4'
 import {

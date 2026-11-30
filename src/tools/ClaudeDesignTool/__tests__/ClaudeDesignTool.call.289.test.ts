@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test'
-import { authMock } from '../../../../tests/mocks/auth'
+import { authMock, restoreAuthMock } from '../../../../tests/mocks/auth'
 import { setupAxiosMock } from '../../../../tests/mocks/axios'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
@@ -34,6 +34,7 @@ beforeAll(() => {
 
 afterAll(() => {
   axiosHandle.useStubs = false
+  mock.module('src/utils/auth.js', restoreAuthMock)
   mock.module('src/cli/handlers/designOauth.js', () => ({
     ...designOauthSnap,
   }))

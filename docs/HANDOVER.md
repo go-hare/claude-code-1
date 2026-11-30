@@ -48,32 +48,33 @@ ACP、微信集成等）。
 
 | 指标 | 数值 |
 |------|------|
-| TS/TSX 文件数（src + packages，排除 node_modules/dist） | **7,343** |
-| 总行数 | **2,207,656** |
-| 测试文件数（`*.test/spec.ts(x)`，含 `tests/`） | **3,101** |
-| 测试代码行数 | **636,763** |
-| workspace packages | **25 个**（17 个源码包，含 `packages/win-sandbox-native` + 8 个 `@go-hare/claude-code-<platform>` 产物包；原 `packages/builtin-tools` / `agent-tools` / `mcp-client` 已回收至 `src/`，`packages/* → src/` 静态反向引用为 **0**） |
+| TS/TSX 文件数（src + packages，排除 node_modules/dist） | **7,437** |
+| 总行数 | **2,210,731** |
+| 测试文件数（`*.test/spec.ts(x)`，含 `tests/`） | **3,102** |
+| 测试代码行数 | **637,392** |
+| workspace packages | **25 个**（17 个源码包，含 `packages/win-sandbox-native` + 8 个 `@go-hare/claude-code-<platform>` 产物包；原 `packages/builtin-tools` / `agent-tools` / `mcp-client` 已回收至 `src/`，`packages/* → src/` 静态与动态反向引用均为 **0**） |
 
 ### 1.3 最大的几个文件（2026-11-30 实测，排除测试文件）
 
-> 原先 5,000–13,000 行的第一、二、三批巨石入口（`main.tsx`、`cloudSession.ts`、`AgentView.tsx`、`attachments.ts`、`permissions.ts`、`Config.tsx`、`bashPermissions.ts`、`marketplaceManager.ts`、`worktree.ts`、`bridgeMain.ts`、`pluginLoader.ts`、`PromptInput.tsx`、`REPL.tsx`、`print.ts`、`sessionStorage.ts`、`messages.ts`、`hooks.ts`、`claude.ts`、`query.ts`）均已完成模块化拆分为薄入口 + 无环子目录，当前全库已无 5,000+ 行文件（且 `src/utils/permissions/`、`src/cli/`、`src/bridge/` 内部静态值循环依赖已全部归零）。
+> 原先 4,100–13,000 行的第一、二、三批巨石业务文件均已完成模块化拆分为薄入口 + 无环子目录，当前全库已无 5,000+ 行文件，且 15 大核心子域内部静态值循环依赖全部归零（**0 SCC**）。
 
 | 行数 | 文件 | 说明 |
 |------|------|------|
 | 4,767 | `src/utils/bash/bashParser.ts` | Bash 命令 AST 解析（权限前缀匹配用） |
-| 4,713 | `src/utils/auth.ts` | OAuth / API Key / 多方登录鉴权 |
+| 4,667 | `packages/@ant/computer-use-mcp/src/toolCalls.ts` | Computer Use MCP 工具调用分发 |
 | 4,660 | `src/utils/bash/ast.ts` | Bash AST 类型与遍历器 |
-| 4,653 | `packages/@ant/computer-use-mcp/src/toolCalls.ts` | Computer Use MCP 工具调用分发 |
 | 4,629 | `packages/@ant/ink/src/core/ink.tsx` | Ink 终端渲染核心引擎 |
-| 4,550 | `src/services/mcp/auth.ts` | MCP OAuth / 动态客户端注册与鉴权 |
 | 4,544 | `src/utils/storageV5/digestLog.ts` | StorageV5 摘要日志与并发一致性 |
-| 4,341 | `src/utils/permissions/filesystem.ts` | 文件系统权限规则与路径边界检查 |
-| 4,281 | `src/utils/collapseReadSearch.ts` | 读/搜工具调用折叠与摘要聚合 |
-| 4,229 | `src/utils/config.ts` | 全局配置读写与 schema 管理 |
+| 4,092 | `src/cli/printControlExtras.ts` | 无头打印模式控制流扩展 |
+| 3,965 | `src/daemon/bgWorker.ts` | 后台常驻任务工作进程 |
+| 3,930 | `src/self-hosted-runner/rootRunner.ts` | 自托管 Runner 主循环 |
+| 3,910 | `src/cli/extraReach.ts` | CLI 扩展可达性/路由逻辑 |
+| 3,718 | `src/utils/plugins/validatePlugin.ts` | 插件清单与结构严格校验 |
 
 已拆分的核心入口（薄入口 + 无环子模块目录）：
 - 第一梯队（6k–8k）：`src/main.tsx`（382 行 → `src/cli/commands/` + `src/cli/main/`）、`src/cli/cloudSession.ts`（202 行 → `src/cli/cloudSession/`）、`src/screens/AgentView.tsx`（302 行 → `src/screens/agentView/`）、`src/utils/attachments.ts`（732 行 → `src/utils/attachments/`）、`src/utils/permissions/permissions.ts`（201 行 → `src/utils/permissions/`）
-- 第二梯队（4.9k–5.9k）：`src/components/Settings/Config.tsx`（848 行 → `src/components/Settings/config/`）、`src/components/PromptInput/PromptInput.tsx`（921 行 → `src/components/PromptInput/promptInput/`）、`src/tools/BashTool/bashPermissions.ts`（57 行 → `src/tools/BashTool/bashPermissions/`）、`src/utils/worktree.ts`（96 行 → `src/utils/worktree/`）、`src/utils/plugins/marketplaceManager.ts`（569 行 → `src/utils/plugins/marketplace/`）、`src/utils/plugins/pluginLoader.ts`（49 行 → `src/utils/plugins/loader/`）、`src/bridge/bridgeMain.ts`（49 行 → `src/bridge/main/`）
+- 第二梯队（4.9k–5.9k）：`src/components/Settings/Config.tsx`（848 行 → `src/components/Settings/config/`）、`src/components/PromptInput/PromptInput.tsx`（921 行 → `src/components/PromptInput/promptInput/`）、`src/tools/BashTool/bashPermissions.ts`（57 行 → `src/tools/BashTool/bashPermissions/`）、`src/utils/worktree.ts`（96 行 → `src/utils/worktree/`）、`src/utils/plugins/marketplaceManager.ts`（571 行 → `src/utils/plugins/marketplace/`）、`src/utils/plugins/pluginLoader.ts`（49 行 → `src/utils/plugins/loader/`）、`src/bridge/bridgeMain.ts`（49 行 → `src/bridge/main/`）
+- 第三梯队（4.1k–4.7k）：`src/utils/auth.ts`（118 行 → `src/utils/auth/`）、`src/services/mcp/auth.ts`（68 行 → `src/services/mcp/auth/`）、`src/utils/permissions/filesystem.ts`（85 行 → `src/utils/permissions/filesystem/`）、`src/utils/collapseReadSearch.ts`（107 行 → `src/utils/collapseReadSearch/`）、`src/utils/config.ts`（111 行 → `src/utils/config/`）、`src/QueryEngine.ts`（438 行 → `src/queryEngine/`）
 - 历史大入口：`src/screens/REPL.tsx`（2,388 行 → `src/screens/repl/`）、`src/query.ts`（2,107 行 → `src/query/`）、`src/cli/print.ts`（1,403 行 → `src/cli/print/`）、`src/services/api/claude.ts`（1,333 行 → `src/services/api/claude/`）、`src/utils/sessionStorage.ts`（323 行 → `src/utils/sessionStorage/`）、`src/utils/messages.ts`（247 行 → `src/utils/messages/`）、`src/utils/hooks.ts`（169 行 → `src/utils/hooks/`）
 
 > 交接建议：`src/query.ts`（2,107 行）+ `src/query/` 仍是全项目**信息密度最高**的模块。读懂它 = 读懂 70% 的运行逻辑。

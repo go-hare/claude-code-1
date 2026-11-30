@@ -1,6 +1,11 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
+import * as realProxy from 'src/utils/proxy.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
+
+const proxySnap = snapshotModuleExports(realProxy)
 
 const proxyStub = () => ({
+  ...proxySnap,
   disableKeepAlive: () => {},
   getAddressFamily: () => 0,
   getProxyUrl: () => undefined,
@@ -12,7 +17,6 @@ const proxyStub = () => ({
   getWebSocketProxyUrl: () => undefined,
   shouldDisableFetchTimeoutForBodyIdle: () => false,
   getProxyFetchOptions: () => ({}),
-  getFetchOptions: () => ({}),
   configureGlobalAgents: () => {},
   AWS_SDK_REQUEST_TIMEOUT_MS: 30_000,
   getAwsSdkProxyRequestHandler: async () => undefined,
@@ -21,6 +25,12 @@ const proxyStub = () => ({
 })
 mock.module('src/utils/proxy.js', proxyStub)
 mock.module('../../../utils/proxy.js', proxyStub)
+
+afterAll(() => {
+  const restoreProxy = () => ({ ...proxySnap })
+  mock.module('src/utils/proxy.js', restoreProxy)
+  mock.module('../../../utils/proxy.js', restoreProxy)
+})
 
 const { buildAutoClassifierOTelAttributes } = await import(
   '../permissionLogging.js'
@@ -58,7 +68,11 @@ describe('permissionLogging 2.1.301 alignment (#847, #848)', () => {
     expect(
       buildAutoClassifierOTelAttributes('accept', {
         type: 'rule',
-        rule: { toolName: 'Bash' } as any,
+        rule: {
+          source: 'userSettings',
+          ruleBehavior: 'allow',
+          ruleValue: { toolName: 'Bash' },
+        },
       }),
     ).toBeUndefined()
   })

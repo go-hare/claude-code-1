@@ -25,7 +25,7 @@ describe('query #1445 walk_down_opus_lineup & #1231/#1374 wiring', () => {
 
   test('QueryEngine.ts handles tombstone removal (#1231/#1374) and awaits progress/attachment recordTranscript', () => {
     const src = readFileSync(
-      join(import.meta.dir, '../../QueryEngine.ts'),
+      join(import.meta.dir, '../../queryEngine/turnStreamLoop.ts'),
       'utf8',
     )
     expect(src).toContain('await removeTranscriptMessage(targetUuid)')

@@ -21,7 +21,9 @@ import {
 } from '../forceLoginOrg.js'
 
 async function authSrc(): Promise<string> {
-  return await Bun.file(new URL('../auth.ts', import.meta.url)).text()
+  return await Bun.file(
+    new URL('../auth/orgValidation.ts', import.meta.url),
+  ).text()
 }
 
 /**
@@ -32,7 +34,7 @@ async function validateBody(): Promise<string> {
   const src = await authSrc()
   const start = src.indexOf('export async function validateForceLoginOrg')
   expect(start).toBeGreaterThan(0)
-  const end = src.indexOf('\nclass ', start)
+  const end = src.indexOf('\ntype Http403OriginKind', start)
   expect(end).toBeGreaterThan(start)
   return src.slice(start, end).replace(/\s+/g, ' ')
 }

@@ -13,6 +13,10 @@ const repl = readFileSync(
   join(import.meta.dir, '../../screens/REPL.tsx'),
   'utf8',
 )
+const replTerminalStatus = readFileSync(
+  join(import.meta.dir, '../../screens/repl/useReplTerminalStatus.ts'),
+  'utf8',
+)
 
 describe('usePeerInboundUdsDrain n(UOo)', () => {
   test('opens peerInboundApprovalSpec via requestDialog queueBehind', () => {
@@ -36,8 +40,14 @@ describe('usePeerInboundUdsDrain n(UOo)', () => {
   })
 
   test('REPL wires requestDialog and does not mount peer JSX', () => {
-    expect(repl).toContain('usePeerInboundUdsDrain({ requestDialog })')
+    expect(replTerminalStatus).toContain(
+      'usePeerInboundUdsDrain({ requestDialog })',
+    )
+    expect(repl).toContain('useReplTerminalStatus({')
+    expect(repl).toContain('requestDialog,')
     expect(repl).not.toContain('peerInboundApprovalDialog')
     expect(repl).not.toContain('isDialogSlotFree')
+    expect(replTerminalStatus).not.toContain('peerInboundApprovalDialog')
+    expect(replTerminalStatus).not.toContain('isDialogSlotFree')
   })
 })

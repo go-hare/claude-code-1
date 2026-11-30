@@ -1,32 +1,13 @@
-import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
-import { setupAxiosMock } from '../../../../tests/mocks/axios'
-import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
-
-const realErrors = await import('src/utils/errors.js')
-const errorsSnap = snapshotModuleExports(realErrors)
-const _abortMock = () => ({
-  ...errorsSnap,
-  AbortError: class AbortError extends Error {
-    constructor(message?: string) {
-      super(message)
-      this.name = 'AbortError'
-    }
-  },
-  isAbortError: (e: unknown) =>
-    e instanceof Error && (e as Error).name === 'AbortError',
-})
-mock.module('src/utils/errors.js', _abortMock)
-mock.module('src/utils/errors', _abortMock)
-
-// Each test below calls `mock.module('axios', ...)` per-test. Re-register a
-// spread-real axios mock at end-of-file so the per-test stubs do not leak.
-afterAll(() => {
-  setupAxiosMock()
-  mock.module('src/utils/errors.js', () => ({ ...errorsSnap }))
-  mock.module('src/utils/errors', () => ({ ...errorsSnap }))
-})
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { AbortError } from 'src/utils/errors.js'
+import {
+  type AxiosMockHandle,
+  setupAxiosMock,
+} from '../../../../tests/mocks/axios'
 
 describe('ExaSearchAdapter.search', () => {
+  let axiosHandle: AxiosMockHandle
+
   const createAdapter = async () => {
     const { ExaSearchAdapter } = await import('../adapters/exaAdapter')
     return new ExaSearchAdapter()
@@ -48,19 +29,22 @@ describe('ExaSearchAdapter.search', () => {
     'Content: This is the content snippet for page 2.',
   ].join('\n')
 
+  beforeEach(() => {
+    axiosHandle = setupAxiosMock()
+    axiosHandle.useStubs = true
+    axiosHandle.stubs.isCancel = () => false
+  })
+
   afterEach(() => {
+    axiosHandle.useStubs = false
+    axiosHandle.stubs = {}
     mock.restore()
   })
 
   test('parses structured Title/URL/Content blocks from SSE response', async () => {
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() =>
-          Promise.resolve({ data: buildSseResponse(STRUCTURED_TEXT) }),
-        ),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() =>
+      Promise.resolve({ data: buildSseResponse(STRUCTURED_TEXT) }),
+    )
 
     const adapter = await createAdapter()
     const results = await adapter.search('test query', {})
@@ -81,14 +65,9 @@ describe('ExaSearchAdapter.search', () => {
   test('parses markdown link fallback when no structured blocks', async () => {
     const markdownText =
       '- [React Docs](https://react.dev/docs)\n- [React Hooks](https://react.dev/hooks)'
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() =>
-          Promise.resolve({ data: buildSseResponse(markdownText) }),
-        ),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() =>
+      Promise.resolve({ data: buildSseResponse(markdownText) }),
+    )
 
     const adapter = await createAdapter()
     const results = await adapter.search('react', {})
@@ -104,14 +83,9 @@ describe('ExaSearchAdapter.search', () => {
 
   test('parses plain URL fallback', async () => {
     const plainUrlText = 'https://example.com/page1\nhttps://example.com/page2'
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() =>
-          Promise.resolve({ data: buildSseResponse(plainUrlText) }),
-        ),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() =>
+      Promise.resolve({ data: buildSseResponse(plainUrlText) }),
+    )
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {})
@@ -121,12 +95,7 @@ describe('ExaSearchAdapter.search', () => {
   })
 
   test('returns empty array for empty response', async () => {
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() => Promise.resolve({ data: '' })),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() => Promise.resolve({ data: '' }))
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {})
@@ -138,12 +107,7 @@ describe('ExaSearchAdapter.search', () => {
     const jsonResponse = JSON.stringify({
       result: { content: [{ type: 'text', text: STRUCTURED_TEXT }] },
     })
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() => Promise.resolve({ data: jsonResponse })),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() => Promise.resolve({ data: jsonResponse }))
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {})
@@ -153,17 +117,12 @@ describe('ExaSearchAdapter.search', () => {
   })
 
   test('calls onProgress with query_update and search_results_received', async () => {
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() =>
-          Promise.resolve({ data: buildSseResponse(STRUCTURED_TEXT) }),
-        ),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() =>
+      Promise.resolve({ data: buildSseResponse(STRUCTURED_TEXT) }),
+    )
 
-    const progressCalls: any[] = []
-    const onProgress = (p: any) => progressCalls.push(p)
+    const progressCalls: unknown[] = []
+    const onProgress = (p: unknown) => progressCalls.push(p)
 
     const adapter = await createAdapter()
     await adapter.search('test', { onProgress })
@@ -186,14 +145,9 @@ describe('ExaSearchAdapter.search', () => {
       'URL: https://blocked.com/b',
     ].join('\n')
 
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() =>
-          Promise.resolve({ data: buildSseResponse(mixedText) }),
-        ),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() =>
+      Promise.resolve({ data: buildSseResponse(mixedText) }),
+    )
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {
@@ -213,14 +167,9 @@ describe('ExaSearchAdapter.search', () => {
       'URL: https://spam.com/b',
     ].join('\n')
 
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() =>
-          Promise.resolve({ data: buildSseResponse(mixedText) }),
-        ),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() =>
+      Promise.resolve({ data: buildSseResponse(mixedText) }),
+    )
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {
@@ -240,12 +189,9 @@ describe('ExaSearchAdapter.search', () => {
       'URL: https://other.com/page',
     ].join('\n')
 
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() => Promise.resolve({ data: buildSseResponse(text) })),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() =>
+      Promise.resolve({ data: buildSseResponse(text) }),
+    )
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {
@@ -257,20 +203,14 @@ describe('ExaSearchAdapter.search', () => {
   })
 
   test('throws AbortError when signal is already aborted', async () => {
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() =>
-          Promise.resolve({ data: buildSseResponse(STRUCTURED_TEXT) }),
-        ),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() =>
+      Promise.resolve({ data: buildSseResponse(STRUCTURED_TEXT) }),
+    )
 
     const adapter = await createAdapter()
     const controller = new AbortController()
     controller.abort()
 
-    const { AbortError } = await import('src/utils/errors')
     await expect(
       adapter.search('test', { signal: controller.signal }),
     ).rejects.toThrow(AbortError)
@@ -278,33 +218,41 @@ describe('ExaSearchAdapter.search', () => {
 
   test('re-throws non-abort axios errors', async () => {
     const networkError = new Error('Network error')
-    mock.module('axios', () => ({
-      default: {
-        post: mock(() => Promise.reject(networkError)),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = mock(() => Promise.reject(networkError))
 
     const adapter = await createAdapter()
     await expect(adapter.search('test', {})).rejects.toThrow('Network error')
   })
 
   test('sends correct MCP request payload to Exa endpoint', async () => {
-    const axiosPost = mock(() =>
+    type ExaCall = [
+      string,
+      {
+        jsonrpc: string
+        method: string
+        params: {
+          name: string
+          arguments: {
+            query: string
+            type: string
+            numResults: number
+            livecrawl: string
+            contextMaxCharacters: number
+          }
+        }
+      },
+      { headers: Record<string, string> },
+    ]
+    const axiosPost = mock((..._args: ExaCall) =>
       Promise.resolve({ data: buildSseResponse(STRUCTURED_TEXT) }),
     )
-    mock.module('axios', () => ({
-      default: {
-        post: axiosPost,
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = axiosPost
 
     const adapter = await createAdapter()
     await adapter.search('hello world', {})
 
     expect(axiosPost.mock.calls).toHaveLength(1)
-    const [url, body, config] = (axiosPost.mock.calls as any[][])[0]
+    const [url, body, config] = axiosPost.mock.calls[0]!
     expect(url).toBe('https://mcp.exa.ai/mcp')
     expect(body.jsonrpc).toBe('2.0')
     expect(body.method).toBe('tools/call')
@@ -318,15 +266,23 @@ describe('ExaSearchAdapter.search', () => {
   })
 
   test('passes custom search options to MCP request', async () => {
-    const axiosPost = mock(() =>
+    type ExaCustomCall = [
+      string,
+      {
+        params: {
+          arguments: {
+            numResults: number
+            livecrawl: string
+            type: string
+            contextMaxCharacters: number
+          }
+        }
+      },
+    ]
+    const axiosPost = mock((..._args: ExaCustomCall) =>
       Promise.resolve({ data: buildSseResponse(STRUCTURED_TEXT) }),
     )
-    mock.module('axios', () => ({
-      default: {
-        post: axiosPost,
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.post = axiosPost
 
     const adapter = await createAdapter()
     await adapter.search('test', {
@@ -336,7 +292,7 @@ describe('ExaSearchAdapter.search', () => {
       contextMaxCharacters: 20000,
     })
 
-    const [, body] = (axiosPost.mock.calls as any[][])[0]
+    const [, body] = axiosPost.mock.calls[0]!
     expect(body.params.arguments.numResults).toBe(15)
     expect(body.params.arguments.livecrawl).toBe('preferred')
     expect(body.params.arguments.type).toBe('deep')

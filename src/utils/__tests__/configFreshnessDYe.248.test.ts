@@ -16,7 +16,7 @@ import {
 import { resetSessionHostForTests } from '../sessionRoot.js'
 
 function configSrc(): string {
-  return readFileSync(join(import.meta.dir, '../config.ts'), 'utf8')
+  return readFileSync(join(import.meta.dir, '../config/freshness.ts'), 'utf8')
 }
 
 describe('densable 2.1.248 Ma/kD DYe on global config freshness (watchFile host)', () => {

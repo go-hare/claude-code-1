@@ -24,16 +24,16 @@ describe('densable 2.1.289 plugin_dev_mods', () => {
     expect(mods).toContain("header: 'Mods'")
     expect(mods).toContain('personOnly: true')
     expect(mods).toContain('export function isDevModsPersonTurn')
-    expect(mods).toContain('Enable hot reloading for this session?')
+    expect(mods).toContain('Turn on the mods Claude writes in this session?')
     expect(mods).toContain('How does this work?')
-    expect(mods).toContain('Enable for this session')
+    expect(mods).toContain('Turn them on')
     expect(mods).toContain('restorePluginDevModsHost')
     expect(mods).toContain('replaceDevModsPlaceholder')
     expect(mods).toContain('const QUIET_MS = 2000')
     expect(mods).toContain(
       "Mod hot-reloading is on; this session's mods load when this turn ends.",
     )
-    expect(mods).toContain("loaded from this session's mods folder")
+    expect(mods).toContain('This mod is now loaded.')
     expect(mods).toContain('on hold: /reload-plugins applies it')
     expect(mods).toContain('function leftoverJsSlot')
     expect(mods).toContain('function leftoverEtSlot')
@@ -96,7 +96,7 @@ describe('densable 2.1.289 plugin_dev_mods', () => {
     expect(mods).toContain('getMainThreadTurn')
     expect(mods).toContain('function leftoverYmClock')
     expect(mods).toContain('groups.flat()')
-    expect(mods).toContain('leftoverBoundTurnId')
+    expect(mods).toContain('hostState.boundTurnId')
     expect(mods).toContain('abortError?: () => Error')
     expect(mods).toContain('{ unref: opts?.unref }')
     expect(mods).toContain('started: Promise.resolve()')
@@ -283,9 +283,13 @@ describe('densable 2.1.289 plugin_dev_mods', () => {
     expect(tulip).toContain('leftoverComplianceTaintsSettled')
 
     const query = readFileSync(join(root, 'src/query.ts'), 'utf8')
+    const queryTurnHelpers = readFileSync(
+      join(root, 'src/query/turnHelpers.ts'),
+      'utf8',
+    )
     expect(query).toContain('params.toolUseContext.agentId === undefined')
     expect(query).toContain('isDevModsPersonTurn(params.messages)')
-    expect(query).toContain('restorePluginDevModsHost()')
+    expect(queryTurnHelpers).toContain('restorePluginDevModsHost()')
     expect(query).toContain('abort: () => {')
     expect(query).toContain('params.toolUseContext.abortController')
 

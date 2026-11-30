@@ -1,12 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import {
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from 'fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { warnOAuthExpiryBeforePrint } from '../print.js'
@@ -96,19 +89,39 @@ describe('Wave 316-318 Group E CLI & daemon alignment', () => {
   })
 
   test('#1544/#1552/#1634: print.ts has non-aborting titleSignal, ENOSPC/EDQUOT exit(1), and non-blocking set_model', () => {
-    const printDir = join(import.meta.dir, '..', 'print')
-    const src = [
-      readFileSync(join(import.meta.dir, '..', 'print.ts'), 'utf8'),
-      ...readdirSync(printDir)
-        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
-        .sort()
-        .map(f => readFileSync(join(printDir, f), 'utf8')),
-    ].join('\n')
-    expect(src).toContain('const titleSignal = createAbortController().signal')
-    expect(src).toContain(
-      "degraded.code === 'ENOSPC' || degraded.code === 'EDQUOT'",
+    const remoteHandlersSrc = readFileSync(
+      join(
+        import.meta.dir,
+        '..',
+        'print',
+        'remoteAndSessionControlHandlers.ts',
+      ),
+      'utf8',
     )
-    expect(src).toContain('pendingSetModelPromise')
-    expect(src).toContain('printPrewait?.interruptBeforeArm(getCommandQueue())')
+    expect(remoteHandlersSrc).toContain(
+      'const titleSignal = createAbortController().signal',
+    )
+
+    const startupSrc = readFileSync(
+      join(import.meta.dir, '..', 'print', 'startupAndAccount.ts'),
+      'utf8',
+    )
+    expect(startupSrc).toContain(
+      "degraded?.code === 'ENOSPC' || degraded?.code === 'EDQUOT'",
+    )
+    const printEntrySrc = readFileSync(
+      join(import.meta.dir, '..', 'print.ts'),
+      'utf8',
+    )
+    expect(printEntrySrc).toContain('handlePrintFullDiskExit({')
+
+    const controlLoopSrc = readFileSync(
+      join(import.meta.dir, '..', 'print', 'controlLoop.ts'),
+      'utf8',
+    )
+    expect(controlLoopSrc).toContain('pendingSetModelPromise')
+    expect(controlLoopSrc).toContain(
+      'printPrewait?.interruptBeforeArm(getCommandQueue())',
+    )
   })
 })

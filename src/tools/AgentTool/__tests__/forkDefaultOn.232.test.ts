@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
+import { getIsInteractive, setIsInteractive } from 'src/bootstrap/state.js'
 import {
+  isForkSubagentForceAsyncEnabled,
   isForkSubagentProductEnabled,
   resetForkSubagentProductSource,
 } from '../forkSubagent.js'
@@ -30,31 +32,37 @@ describe('fork default ON densable 232 #1', () => {
   test('FDd session sticky pins first live Drb (env flip later ignored)', () => {
     const saved = process.env.CLAUDE_CODE_FORK_SUBAGENT
     const savedUser = process.env.USER_TYPE
-    resetForkSubagentSessionSource()
-    delete process.env.CLAUDE_CODE_FORK_SUBAGENT
-    delete process.env.USER_TYPE
-    expect(resolveForkSubagentSource()).toBe('default')
-    process.env.CLAUDE_CODE_FORK_SUBAGENT = '1'
-    expect(resolveForkSubagentSource()).toBe('default')
-    resetForkSubagentSessionSource()
-    expect(resolveForkSubagentSource()).toBe('env')
-    if (saved === undefined) delete process.env.CLAUDE_CODE_FORK_SUBAGENT
-    else process.env.CLAUDE_CODE_FORK_SUBAGENT = saved
-    if (savedUser === undefined) delete process.env.USER_TYPE
-    else process.env.USER_TYPE = savedUser
-    resetForkSubagentSessionSource()
+    try {
+      resetForkSubagentSessionSource()
+      delete process.env.CLAUDE_CODE_FORK_SUBAGENT
+      delete process.env.USER_TYPE
+      expect(resolveForkSubagentSource()).toBe('default')
+      process.env.CLAUDE_CODE_FORK_SUBAGENT = '1'
+      expect(resolveForkSubagentSource()).toBe('default')
+      resetForkSubagentSessionSource()
+      expect(resolveForkSubagentSource()).toBe('env')
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CODE_FORK_SUBAGENT
+      else process.env.CLAUDE_CODE_FORK_SUBAGENT = saved
+      if (savedUser === undefined) delete process.env.USER_TYPE
+      else process.env.USER_TYPE = savedUser
+      resetForkSubagentSessionSource()
+    }
   })
 
   test('FDd env false still disables in front of sticky', () => {
     const saved = process.env.CLAUDE_CODE_FORK_SUBAGENT
-    resetForkSubagentSessionSource()
-    delete process.env.CLAUDE_CODE_FORK_SUBAGENT
-    expect(resolveForkSubagentSource()).toBe('default')
-    process.env.CLAUDE_CODE_FORK_SUBAGENT = '0'
-    expect(resolveForkSubagentSource()).toBe('disabled')
-    if (saved === undefined) delete process.env.CLAUDE_CODE_FORK_SUBAGENT
-    else process.env.CLAUDE_CODE_FORK_SUBAGENT = saved
-    resetForkSubagentSessionSource()
+    try {
+      resetForkSubagentSessionSource()
+      delete process.env.CLAUDE_CODE_FORK_SUBAGENT
+      expect(resolveForkSubagentSource()).toBe('default')
+      process.env.CLAUDE_CODE_FORK_SUBAGENT = '0'
+      expect(resolveForkSubagentSource()).toBe('disabled')
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CODE_FORK_SUBAGENT
+      else process.env.CLAUDE_CODE_FORK_SUBAGENT = saved
+      resetForkSubagentSessionSource()
+    }
   })
 
   test('gate default enables fork for non-ant', () => {
@@ -64,8 +72,12 @@ describe('fork default ON densable 232 #1', () => {
 
   test('289 Imo ignores the 232 ant gate', () => {
     const src = readFileSync(join(__dirname, '..', 'forkSubagent.ts'), 'utf8')
-    const start = src.indexOf('export function isForkSubagentProductEnabled')
+    const start = src.indexOf(
+      'export function resolveForkSubagentProductSource',
+    )
     const end = src.indexOf('export function isForkSubagentScriptCallEnabled')
+    expect(start).toBeGreaterThan(0)
+    expect(end).toBeGreaterThan(start)
     const body = src.slice(start, end)
     expect(body).not.toContain('forkSubagentGate')
     expect(body).not.toContain('process.env.USER_TYPE')
@@ -77,30 +89,56 @@ describe('fork default ON densable 232 #1', () => {
 
   test('Omo sticky keeps env enable after the env is cleared; env false still wins', () => {
     const saved = process.env.CLAUDE_CODE_FORK_SUBAGENT
-    resetForkSubagentProductSource()
-    process.env.CLAUDE_CODE_FORK_SUBAGENT = '1'
-    expect(isForkSubagentProductEnabled()).toBe(true)
-    delete process.env.CLAUDE_CODE_FORK_SUBAGENT
-    expect(isForkSubagentProductEnabled()).toBe(true)
-    process.env.CLAUDE_CODE_FORK_SUBAGENT = '0'
-    expect(isForkSubagentProductEnabled()).toBe(false)
-    if (saved === undefined) delete process.env.CLAUDE_CODE_FORK_SUBAGENT
-    else process.env.CLAUDE_CODE_FORK_SUBAGENT = saved
-    resetForkSubagentProductSource()
+    try {
+      resetForkSubagentProductSource()
+      process.env.CLAUDE_CODE_FORK_SUBAGENT = '1'
+      expect(isForkSubagentProductEnabled()).toBe(true)
+      delete process.env.CLAUDE_CODE_FORK_SUBAGENT
+      expect(isForkSubagentProductEnabled()).toBe(true)
+      process.env.CLAUDE_CODE_FORK_SUBAGENT = '0'
+      expect(isForkSubagentProductEnabled()).toBe(false)
+    } finally {
+      if (saved === undefined) delete process.env.CLAUDE_CODE_FORK_SUBAGENT
+      else process.env.CLAUDE_CODE_FORK_SUBAGENT = saved
+      resetForkSubagentProductSource()
+    }
   })
 
-  test('explicit env true enables Yne for ant in a headless session', () => {
+  test('2.1.302 (#924/#925): Yne is default-on for ant in headless; explicit env controls IFt force-async & override', () => {
     const savedFork = process.env.CLAUDE_CODE_FORK_SUBAGENT
     const savedUser = process.env.USER_TYPE
-    process.env.USER_TYPE = 'ant'
-    delete process.env.CLAUDE_CODE_FORK_SUBAGENT
-    expect(isForkSubagentProductEnabled()).toBe(false)
-    process.env.CLAUDE_CODE_FORK_SUBAGENT = '1'
-    expect(isForkSubagentProductEnabled()).toBe(true)
-    if (savedFork === undefined) delete process.env.CLAUDE_CODE_FORK_SUBAGENT
-    else process.env.CLAUDE_CODE_FORK_SUBAGENT = savedFork
-    if (savedUser === undefined) delete process.env.USER_TYPE
-    else process.env.USER_TYPE = savedUser
+    const savedEntrypoint = process.env.CLAUDE_CODE_ENTRYPOINT
+    const savedInteractive = getIsInteractive()
+    try {
+      setIsInteractive(false)
+      process.env.USER_TYPE = 'ant'
+      delete process.env.CLAUDE_CODE_FORK_SUBAGENT
+      delete process.env.CLAUDE_CODE_ENTRYPOINT
+      resetForkSubagentProductSource()
+      // 2.1.302 #924: product fork enabled by default in non-interactive sessions (ignores 232 ant gate)
+      expect(isForkSubagentProductEnabled()).toBe(true)
+      // 2.1.302 #925: force-async stays false in claude -p/headless unless env=1
+      expect(isForkSubagentForceAsyncEnabled()).toBe(false)
+      // Explicit env=0 disables Yne even in headless
+      process.env.CLAUDE_CODE_FORK_SUBAGENT = '0'
+      expect(isForkSubagentProductEnabled()).toBe(false)
+      expect(isForkSubagentForceAsyncEnabled()).toBe(false)
+      // Explicit env=1 enables both Yne and IFt force-async
+      resetForkSubagentProductSource()
+      process.env.CLAUDE_CODE_FORK_SUBAGENT = '1'
+      expect(isForkSubagentProductEnabled()).toBe(true)
+      expect(isForkSubagentForceAsyncEnabled()).toBe(true)
+    } finally {
+      setIsInteractive(savedInteractive)
+      if (savedFork === undefined) delete process.env.CLAUDE_CODE_FORK_SUBAGENT
+      else process.env.CLAUDE_CODE_FORK_SUBAGENT = savedFork
+      if (savedUser === undefined) delete process.env.USER_TYPE
+      else process.env.USER_TYPE = savedUser
+      if (savedEntrypoint === undefined)
+        delete process.env.CLAUDE_CODE_ENTRYPOINT
+      else process.env.CLAUDE_CODE_ENTRYPOINT = savedEntrypoint
+      resetForkSubagentProductSource()
+    }
   })
 
   test('bg-by-default still present (changelog half of #1)', () => {

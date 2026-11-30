@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -741,10 +742,14 @@ describe('Engine 4: Multi-Host ALS Isolation, StorageV5, Settings/Config & Diskl
       expect(hasAdminPolicySurvivor()).toBe(true)
     })
 
-    // 3. Zero bare require(...) calls in config.ts, hostModelOverlay.ts, sessionRestore.ts
+    // 3. Zero bare require(...) calls in config.ts (and config/*), hostModelOverlay.ts, sessionRestore.ts
     const srcRoot = join(import.meta.dir, '../..')
+    const configSubmodules = readdirSync(join(srcRoot, 'utils/config'))
+      .filter(f => f.endsWith('.ts'))
+      .map(f => `utils/config/${f}`)
     for (const rel of [
       'utils/config.ts',
+      ...configSubmodules,
       'utils/settings/hostModelOverlay.ts',
       'utils/sessionRestore.ts',
     ]) {

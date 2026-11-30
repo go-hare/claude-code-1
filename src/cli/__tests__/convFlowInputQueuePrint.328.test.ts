@@ -1142,30 +1142,26 @@ describe('Group 4: Headless print.ts, QueryEngine.ts & structuredIO.ts', () => {
 
   test('P1-7: QueryEngine mid-loop error_max_structured_output_retries & print.ts noteTurnStart members:batch', () => {
     const qeSrc = readFileSync(
-      join(import.meta.dir, '../../QueryEngine.ts'),
+      join(import.meta.dir, '../../queryEngine/turnStreamLoop.ts'),
       'utf8',
     )
     const idx = qeSrc.indexOf("subtype: 'error_max_structured_output_retries'")
     expect(idx).toBeGreaterThan(0)
     const before = qeSrc.slice(Math.max(0, idx - 800), idx)
     const block = qeSrc.slice(idx, idx + 1200)
-    expect(before).toContain('await recordTranscript(this.mutableMessages)')
+    expect(before).toContain('await recordTranscript(state.mutableMessages)')
     expect(block).toContain(
       "terminal_reason: 'structured_output_retry_exhausted'",
     )
     expect(block).toContain('fast_mode_disabled_reason')
     expect(block).toContain('origin: options.origin')
 
-    const printDir = join(import.meta.dir, '../print')
-    const printSrc = [
-      readFileSync(join(import.meta.dir, '../print.ts'), 'utf8'),
-      ...readdirSync(printDir)
-        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
-        .sort()
-        .map(f => readFileSync(join(printDir, f), 'utf8')),
-    ].join('\n')
-    expect(printSrc).toContain(
-      'rapidFollowupPreempt.noteTurnStart({\n            command: cmd,\n            members: batch,\n          })',
+    const turnDrainSrc = readFileSync(
+      join(import.meta.dir, '../print/turnDrain.ts'),
+      'utf8',
+    )
+    expect(turnDrainSrc).toMatch(
+      /streamCtx\.rapidFollowupPreempt\.noteTurnStart\(\{\s*command: cmd,\s*members: batch,\s*\}\)/,
     )
   })
 

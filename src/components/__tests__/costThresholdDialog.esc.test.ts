@@ -16,16 +16,25 @@ describe('cost threshold Esc vs ack (densable oXg)', () => {
       join(import.meta.dir, '../../screens/REPL.tsx'),
       'utf8',
     )
-    expect(repl).not.toContain('haveShownCostDialog')
-    expect(repl).not.toContain('setShowCostDialog')
-    expect(repl).not.toContain("focusedInputDialog === 'cost'")
-    expect(repl).toContain('costThresholdReachedLoggedRef')
-    expect(repl).toContain('openCostThresholdIfNeeded')
-    expect(repl).toContain('COST_THRESHOLD_KIND')
-    expect(repl).toContain('tengu_cost_threshold_reached')
-    expect(repl).toContain('hasAcknowledgedCostThreshold')
-    const analytics = repl.indexOf('tengu_cost_threshold_reached')
-    const billing = repl.indexOf('hasConsoleBillingAccess()', analytics)
+    const startupNotices = readFileSync(
+      join(import.meta.dir, '../../screens/repl/useReplStartupAndNotices.ts'),
+      'utf8',
+    )
+    for (const src of [repl, startupNotices]) {
+      expect(src).not.toContain('haveShownCostDialog')
+      expect(src).not.toContain('setShowCostDialog')
+      expect(src).not.toContain("focusedInputDialog === 'cost'")
+    }
+    expect(startupNotices).toContain('costThresholdReachedLoggedRef')
+    expect(startupNotices).toContain('openCostThresholdIfNeeded')
+    expect(startupNotices).toContain('COST_THRESHOLD_KIND')
+    expect(startupNotices).toContain('tengu_cost_threshold_reached')
+    expect(startupNotices).toContain('hasAcknowledgedCostThreshold')
+    const analytics = startupNotices.indexOf('tengu_cost_threshold_reached')
+    const billing = startupNotices.indexOf(
+      'hasConsoleBillingAccess()',
+      analytics,
+    )
     expect(billing).toBeGreaterThan(analytics)
   })
 

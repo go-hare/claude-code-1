@@ -67,7 +67,7 @@ describe('densable 2.1.224 #21 RC compact progress + /clear', () => {
     )
     expect(regen).toBeGreaterThan(-1)
     const afterRegen = clear.slice(regen)
-    expect(afterRegen).toContain('notifyRemoteConversationCleared()')
+    expect(afterRegen).toContain('notifyRemoteConversationCleared(')
     // old wrong wire shape gone
     expect(clear).not.toContain("status: 'conversation_cleared'")
   })

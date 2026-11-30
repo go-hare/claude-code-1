@@ -96,7 +96,7 @@ describe('Wave 325 Group 4 — UI, Tips, Dialogs & Slash Commands', () => {
 
   test('#2271: REPL holds non-fullscreen background subagent messages until disk transcript loads', () => {
     const src = readFileSync(
-      resolve(process.cwd(), 'src/screens/REPL.tsx'),
+      resolve(process.cwd(), 'src/screens/repl/replHelpers.ts'),
       'utf8',
     )
     expect(src).toContain('!isFullscreenEnvEnabled()')

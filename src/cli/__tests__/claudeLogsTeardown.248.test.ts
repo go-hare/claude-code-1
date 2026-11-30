@@ -11,15 +11,17 @@
 import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
-import * as realDeleteJob from '../../daemon/deleteJob.js'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+import * as realDeleteJob from '../../daemon/deleteJob.js'
 import {
   cursorAddress,
   formatClaudeLogsReplay,
   replayBgLogsStream,
 } from '../bg/logsReplay.js'
+import * as realLogsSubscribe from '../bg/logsSubscribe.js'
 
 const deleteJobSnap = snapshotModuleExports(realDeleteJob)
+const logsSubscribeSnap = snapshotModuleExports(realLogsSubscribe)
 
 const resolveJobShortByPrefixMock = mock(
   async (
@@ -49,6 +51,7 @@ const subscribeJobStreamTailMock = mock(
 )
 
 mock.module('../bg/logsSubscribe.js', () => ({
+  ...logsSubscribeSnap,
   subscribeJobStreamTail: subscribeJobStreamTailMock,
   sanitizeDaemonControlError: (text: string) => text,
   stalledSubscribeMessage: () => 'stalled',
@@ -56,6 +59,7 @@ mock.module('../bg/logsSubscribe.js', () => ({
 
 afterAll(() => {
   mock.module('../../daemon/deleteJob.js', () => ({ ...deleteJobSnap }))
+  mock.module('../bg/logsSubscribe.js', () => ({ ...logsSubscribeSnap }))
 })
 
 const BG_SRC = readFileSync(join(import.meta.dir, '../bg.ts'), 'utf8')

@@ -8,6 +8,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -49,10 +50,14 @@ const SID = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
 
 describe('QueryEngine persistSession flush (densable 2.1.283)', () => {
   test('result/error paths await flushSessionStorage without eager gate', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../../QueryEngine.ts'),
-      'utf8',
-    )
+    const qeDir = join(import.meta.dir, '../../queryEngine')
+    const src = [
+      readFileSync(join(import.meta.dir, '../../QueryEngine.ts'), 'utf8'),
+      ...readdirSync(qeDir)
+        .filter(f => f.endsWith('.ts') && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(qeDir, f), 'utf8')),
+    ].join('\n')
     expect(src).not.toContain('isEagerFlushEnabled')
     expect(src).toContain('await flushSessionStorage()')
     expect(

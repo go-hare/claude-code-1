@@ -78,8 +78,9 @@ describe('PermissionRuleInput & WorkspaceTab & AddWorkspaceDirectory (2.1.289)',
     expect(src).toContain(
       '<KeyboardShortcutHint shortcut="Enter" action="submit" />',
     )
+    // Official 2.1.326: PermissionRuleInput Esc hint reads "go back"
     expect(src).toContain(
-      '<KeyboardShortcutHint shortcut="Esc" action="cancel" />',
+      '<KeyboardShortcutHint shortcut="Esc" action="go back" />',
     )
   })
 
@@ -116,7 +117,8 @@ describe('RecentDenialsTab & PermissionRuleList & AutoModeRulesTab (2.1.289)', (
     )
     expect(src).toContain("'the --settings flag' : 'a slash command'")
     expect(src).toContain('This rule comes from a read-only source (')
-    expect(src).toContain('removeDenial(denial)')
+    // Official 2.1.302-309: approved denials are marked via markAutoModeDenialApproved
+    expect(src).toContain('markAutoModeDenialApproved(denial)')
     expect(src).toContain('metaMessages:')
     expect(src).toContain('onPaste={handlePaste}')
   })

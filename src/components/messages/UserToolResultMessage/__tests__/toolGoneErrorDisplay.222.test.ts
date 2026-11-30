@@ -36,13 +36,46 @@ describe('densable 2.1.222 #11 resolveToolFromMessages (Wli)', () => {
     expect(resolved).toEqual({ tool: live, toolUse: block })
   })
 
-  test('MCP removed: still returns toolUse with tool undefined (error visible)', () => {
+  test('MCP removed: still returns toolUse (display-only MCP stub in fullscreen, tool undefined in classic mode)', () => {
     const block = toolUse('tu_2', 'mcp__gone__call')
     const map = new Map([['tu_2', block]])
-    const resolved = resolveToolFromMessages('tu_2', [] as Tools, map, [])
-    expect(resolved).not.toBeNull()
-    expect(resolved!.toolUse).toBe(block)
-    expect(resolved!.tool).toBeUndefined()
+    const prevNoFlicker = process.env.CLAUDE_CODE_NO_FLICKER
+    try {
+      // Official 2.1.323 (#2032/#2033) + 2.1.328: classic mode (non-fullscreen) errored MCP tool
+      // returns tool undefined so UserToolErrorMessage falls back to FallbackToolUseErrorMessage.
+      process.env.CLAUDE_CODE_NO_FLICKER = '0'
+      const classicResolved = resolveToolFromMessages(
+        'tu_2',
+        [] as Tools,
+        map,
+        [],
+      )
+      expect(classicResolved).not.toBeNull()
+      expect(classicResolved!.toolUse).toBe(block)
+      expect(classicResolved!.tool).toBeUndefined()
+
+      // Fullscreen mode synthesizes a display-only MCP stub so server/tool name and error stay visible.
+      process.env.CLAUDE_CODE_NO_FLICKER = '1'
+      const fullscreenResolved = resolveToolFromMessages(
+        'tu_2',
+        [] as Tools,
+        map,
+        [],
+      )
+      expect(fullscreenResolved).not.toBeNull()
+      expect(fullscreenResolved!.toolUse).toBe(block)
+      expect(fullscreenResolved!.tool?.isMcp).toBe(true)
+      expect(fullscreenResolved!.tool?.isEnabled()).toBe(false)
+      expect(fullscreenResolved!.tool?.userFacingName({})).toBe(
+        'gone - call (MCP)',
+      )
+    } finally {
+      if (prevNoFlicker === undefined) {
+        delete process.env.CLAUDE_CODE_NO_FLICKER
+      } else {
+        process.env.CLAUDE_CODE_NO_FLICKER = prevNoFlicker
+      }
+    }
   })
 
   test('Brief SendUserMessage recovers from base tools when not live', () => {

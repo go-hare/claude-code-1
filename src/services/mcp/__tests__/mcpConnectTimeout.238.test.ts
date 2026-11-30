@@ -14,10 +14,20 @@ import {
   resolveMcpProtocolNegotiationPlan,
 } from '../mcpConnectTimeout.js'
 
-describe('densable 2.1.238 #16 Pwi stdio-always-legacy + ccr-proxy GB', () => {
-  test('GB true for stdio still returns legacy (no tengu_mcp_protocol_negotiation_stdio)', () => {
-    const plan = resolveMcpProtocolNegotiationPlan('stdio', {}, () => true)
-    expect(plan.mode).toBe('legacy')
+describe('densable 2.1.238 #16 + 2.1.296 Pwi stdio/ccr-proxy GB negotiation', () => {
+  test('GB tengu_mcp_protocol_negotiation_stdio gates stdio auto vs legacy', () => {
+    const autoPlan = resolveMcpProtocolNegotiationPlan(
+      'stdio',
+      {},
+      key => key === 'tengu_mcp_protocol_negotiation_stdio',
+    )
+    expect(autoPlan.mode).toBe('auto')
+    const legacyPlan = resolveMcpProtocolNegotiationPlan(
+      'stdio',
+      {},
+      () => false,
+    )
+    expect(legacyPlan.mode).toBe('legacy')
   })
 
   test('GB true for ccr-proxy enables auto without env', () => {

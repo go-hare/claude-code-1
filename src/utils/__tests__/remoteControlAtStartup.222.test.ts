@@ -199,7 +199,10 @@ describe('densable 2.1.222 #20 remoteControlAtStartup X_t / rMe algorithm', () =
   })
 
   test('source file implements densable X_t / security-sensitive chain', () => {
-    const text = readFileSync(join(import.meta.dir, '../config.ts'), 'utf8')
+    const text = readFileSync(
+      join(import.meta.dir, '../config/userIntentSettings.ts'),
+      'utf8',
+    )
     expect(text).toContain('repo-scoped settings cannot enable Remote Control')
     expect(text).toContain("getSettingsForSource('projectSettings')")
     expect(text).toContain("getSettingsForSource('localSettings')")

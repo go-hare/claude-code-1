@@ -190,7 +190,7 @@ describe('densable 2.1.243 #55 env remint', () => {
       attempt: 2,
       signal: new AbortController().signal,
     })
-    expect(result).toEqual({ outcome: 'fatal' })
+    expect(result).toEqual({ outcome: 'fatal', reason: 'replaced' })
     expect(deregister).toHaveBeenCalledWith('env-NEW')
   })
 
@@ -207,7 +207,12 @@ describe('densable 2.1.243 #55 env remint', () => {
       attempt: 1,
       signal: new AbortController().signal,
     })
-    expect(result).toEqual({ outcome: 'fatal' })
+    expect(result).toEqual({
+      outcome: 'fatal',
+      reason: 'register_rejected',
+      status: 403,
+      message: 'Access denied (403)',
+    })
   })
 
   test('pn transient register returns retryAfterMs', async () => {

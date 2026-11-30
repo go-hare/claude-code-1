@@ -47,10 +47,13 @@ const ROOT = join(import.meta.dir, '../../../..')
 
 describe('Wave 327-328 Group 4B: REPL / PromptInput / Messages / Spinner', () => {
   test('#383 REPL handleOpenRateLimitOptions clears half-typed bash draft and resets mode', () => {
-    const replSrc = readFileSync(join(ROOT, 'src/screens/REPL.tsx'), 'utf8')
-    expect(replSrc).toContain("if (draftController.mode === 'bash')")
-    expect(replSrc).toContain('draftController.clear()')
-    expect(replSrc).toContain("draftController.setMode('prompt')")
+    const turnOrchSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplTurnOrchestration.tsx'),
+      'utf8',
+    )
+    expect(turnOrchSrc).toContain("if (draftController.mode === 'bash')")
+    expect(turnOrchSrc).toContain('draftController.clear()')
+    expect(turnOrchSrc).toContain("draftController.setMode('prompt')")
   })
 
   test('#388 evaluateWorkflowRateLimitLoginHold keeps workflow paused after login change until earlier login returns or prompt is typed', () => {
@@ -390,18 +393,38 @@ describe('Wave 327-328 Group 4B: REPL / PromptInput / Messages / Spinner', () =>
       join(ROOT, 'src/hooks/useManagePlugins.ts'),
       'utf8',
     )
+    const lifecycleSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplSessionLifecycle.tsx'),
+      'utf8',
+    )
+    const startupNoticesSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplStartupAndNotices.ts'),
+      'utf8',
+    )
+    const turnOrchSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplTurnOrchestration.tsx'),
+      'utf8',
+    )
+    const cancelQueueSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplCancelAndQueue.ts'),
+      'utf8',
+    )
+    const replHelpersSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/replHelpers.ts'),
+      'utf8',
+    )
 
     // #370
-    expect(replSrc).toContain('hasMissingEarlierMessages(')
-    expect(replSrc).toContain('createMissingEarlierMessagesWarning()')
+    expect(lifecycleSrc).toContain('hasMissingEarlierMessages(')
+    expect(lifecycleSrc).toContain('createMissingEarlierMessagesWarning()')
     // #398 / #399 / #524
     expect(pluginsHookSrc).toContain('beginInitialPluginLoad(')
     expect(pluginsHookSrc).toContain('mergeCliAgentsIntoDefinitions(')
     expect(runTurnSrc).toContain('waitForInitialPluginsLoaded(')
-    expect(replSrc).toContain('ensurePluginAgentLoadedForResume(')
+    expect(lifecycleSrc).toContain('ensurePluginAgentLoadedForResume(')
     // #432
-    expect(replSrc).toContain('setEnvHookNotifier(')
-    expect(replSrc).toContain('formatOutsideReplHookFailures(')
+    expect(startupNoticesSrc).toContain('setEnvHookNotifier(')
+    expect(lifecycleSrc).toContain('formatOutsideReplHookFailures(')
     // #434
     expect(messagesSrc).toContain(
       'const focusIsLoading = isLoading && !isStopHookRunning',
@@ -412,10 +435,10 @@ describe('Wave 327-328 Group 4B: REPL / PromptInput / Messages / Spinner', () =>
     // #555
     expect(runTurnSrc).toContain('renderSystemPrompt:')
     // #573 / #574 / #575 / #582
-    expect(replSrc).toContain('codeModePlan.autoBackgroundEligible')
-    expect(replSrc).toContain('codeModePlan.interruptedScriptNotice')
-    expect(replSrc).toContain('mergeCodeModeReplySideEffects(')
-    expect(replSrc).toContain('shouldAutoStartCodeModeTurnAfterCommand(')
+    expect(lifecycleSrc).toContain('codeModePlan.autoBackgroundEligible')
+    expect(lifecycleSrc).toContain('codeModePlan.interruptedScriptNotice')
+    expect(lifecycleSrc).toContain('mergeCodeModeReplySideEffects(')
+    expect(lifecycleSrc).toContain('shouldAutoStartCodeModeTurnAfterCommand(')
     // #397
     expect(slashSrc).toContain('imageContentBlocks.length > 0')
     expect(slashSrc).toContain('imagePasteIds:')
@@ -423,18 +446,22 @@ describe('Wave 327-328 Group 4B: REPL / PromptInput / Messages / Spinner', () =>
     expect(slashSrc).toContain('formatCodeReviewForegroundForkResult(')
     // #601
     expect(promptInputSrc).toContain(
-      "onImagePaste: mode === 'bash' ? undefined : onImagePaste",
+      "onImagePaste: mode === 'bash' ? undefined : paste.onImagePaste",
     )
     // #594
     expect(webSearchSrc).toContain('throw new AbortError()')
     // #582: Esc sets codeModeInterruptedByEscRef and slash commands consult shouldAutoStartCodeModeTurnAfterCommand
-    expect(replSrc).toContain('codeModeInterruptedByEscRef.current = true')
-    expect(replSrc).toContain('codeModeInterruptedByEscRef.current = false')
+    expect(cancelQueueSrc).toContain(
+      'codeModeInterruptedByEscRef.current = true',
+    )
+    expect(turnOrchSrc).toContain('codeModeInterruptedByEscRef.current = false')
     // #388: REPL wires setWorkflowRateLimitWait & evaluateWorkflowRateLimitLoginHold
-    expect(replSrc).toContain('setWorkflowRateLimitWait(')
-    expect(replSrc).toContain('evaluateWorkflowRateLimitLoginHold(')
+    expect(turnOrchSrc).toContain('setWorkflowRateLimitWait(')
+    expect(turnOrchSrc).toContain('evaluateWorkflowRateLimitLoginHold(')
     // #606: REPL wires formatBackgroundAgentImageNote for non-inline background agent images
-    expect(replSrc).toContain('formatBackgroundAgentImageNote(cachePath)')
+    expect(replHelpersSrc).toContain(
+      'formatBackgroundAgentImageNote(cachePath)',
+    )
 
     // #447: launchAutofixPr wires createAutofixCancelController + onCancel on AutofixProgress
     const autofixSrc = readFileSync(

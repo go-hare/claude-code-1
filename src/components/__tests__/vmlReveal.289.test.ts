@@ -53,7 +53,8 @@ describe('densable 2.1.289 VML reveal host', () => {
     expect(item).toContain('hoverIgnoresBlankCells={!expanded}')
     expect(item).toContain('e.hyperlinkUrl')
     expect(item).toContain('e.allowDefault()')
-    expect(item).toContain('onClickK(msg, e.cellIsBlank)')
-    expect(src).toContain('if (!cellIsBlank) h.onItemClick?.(msg)')
+    // Official 2.1.299 (#595): passes k + expanded so double-click text selection cancels collapse
+    expect(item).toContain('onClickK(k, msg, e.cellIsBlank, expanded === true)')
+    expect(src).toContain('if (cellIsBlank || !h.onItemClick) return;')
   })
 })

@@ -148,12 +148,34 @@ describe('densable 2.1.289 remaining analog-weaker wrap', () => {
     expect(maxTurnsSlice.includes('runTurnEndReactions')).toBe(true)
     const endTurnIdx = query.indexOf('if (toolRequestedEndTurn)')
     expect(endTurnIdx).toBeGreaterThan(0)
-    const endTurnSlice = query.slice(endTurnIdx, endTurnIdx + 4000)
+    const endTurnSlice = query.slice(endTurnIdx, endTurnIdx + 1200)
+    expect(endTurnSlice.includes('handleMcpEndTurnResolution')).toBe(true)
     expect(endTurnSlice.includes('maybeSkillInlineCommandHandoffNotRun')).toBe(
       false,
     )
     expect(endTurnSlice.includes('maybeHandbackBounce')).toBe(false)
-    expect(endTurnSlice.includes('handleStopHooks')).toBe(true)
+    const toolRoundHelpers = readFileSync(
+      join(repoRoot, 'src', 'query', 'toolRoundHelpers.ts'),
+      'utf-8',
+    )
+    const mcpEndTurnStart = toolRoundHelpers.indexOf(
+      'export async function* handleMcpEndTurnResolution(',
+    )
+    const mcpEndTurnEnd = toolRoundHelpers.indexOf(
+      'export async function* runPostToolBatchHookPass(',
+      mcpEndTurnStart,
+    )
+    expect(mcpEndTurnStart).toBeGreaterThan(0)
+    expect(mcpEndTurnEnd).toBeGreaterThan(mcpEndTurnStart)
+    const mcpEndTurnBody = toolRoundHelpers.slice(
+      mcpEndTurnStart,
+      mcpEndTurnEnd,
+    )
+    expect(
+      mcpEndTurnBody.includes('maybeSkillInlineCommandHandoffNotRun'),
+    ).toBe(false)
+    expect(mcpEndTurnBody.includes('maybeHandbackBounce')).toBe(false)
+    expect(mcpEndTurnBody.includes('handleStopHooks')).toBe(true)
     const resume = readFileSync(
       join(__dirname, '..', 'resumeAgent.ts'),
       'utf-8',
@@ -171,7 +193,12 @@ describe('densable 2.1.289 remaining analog-weaker wrap', () => {
     expect(runAgent).toContain('agent-preload')
     expect(runAgent).toContain('sanitizeSkillNameForTelemetry')
     expect(runAgent).toContain('skill_created_by')
-    expect(query).toContain('flushSessionStorage')
+    const recoveryTransitions = readFileSync(
+      join(repoRoot, 'src', 'query', 'recoveryTransitions.ts'),
+      'utf-8',
+    )
+    expect(query).toContain('evaluateStopHookOutcome')
+    expect(recoveryTransitions).toContain('flushSessionStorage')
     const stopHooks = readFileSync(
       join(repoRoot, 'src', 'query', 'stopHooks.ts'),
       'utf-8',
@@ -190,43 +217,39 @@ describe('densable 2.1.289 remaining analog-weaker wrap', () => {
         .slice(successOt, successOt + 350)
         .includes('runTurnEndReactions'),
     ).toBe(true)
-    const hooksSrc = [
-      'hooks.ts',
-      'hooks/hookCore.ts',
-      'hooks/hookShellRunner.ts',
-      'hooks/hookOutputProcessor.ts',
-      'hooks/hookConfigRegistry.ts',
-      'hooks/hookModelSlotPool.ts',
-      'hooks/hookEngine.ts',
-      'hooks/hookEntryExecutor.ts',
-      'hooks/hookOutsideReplEngine.ts',
-      'hooks/hookToolEvents.ts',
-      'hooks/hookSessionAndPromptEvents.ts',
-      'hooks/hookLifecycleEvents.ts',
-    ]
-      .map(rel => readFileSync(join(repoRoot, 'src', 'utils', rel), 'utf-8'))
-      .join('\n')
-    expect(hooksSrc).toContain(
-      "skipSessionFunctionHooks: stopPass !== 'turn_end_reactions'",
+    const hookSessionAndPromptEvents = readFileSync(
+      join(repoRoot, 'src', 'utils', 'hooks', 'hookSessionAndPromptEvents.ts'),
+      'utf-8',
     )
-    expect(query).toContain('stop-hook-block-cap')
-    expect(query).toContain('enqueueSdkEvent')
-    expect(query).toContain("subtype: 'notification'")
-    expect(query).toContain(
+    expect(hookSessionAndPromptEvents).toMatch(
+      /skipSessionFunctionHooks:\s*stopPass !== 'turn_end' && stopPass !== 'turn_end_reactions'/,
+    )
+    expect(hookSessionAndPromptEvents).toContain(
+      "sessionFunctionHooksOnly: stopPass === 'turn_end_reactions'",
+    )
+    expect(recoveryTransitions).toContain('stop-hook-block-cap')
+    expect(recoveryTransitions).toContain('enqueueSdkEvent')
+    expect(recoveryTransitions).toContain("subtype: 'notification'")
+    expect(recoveryTransitions).toContain(
       'A hook blocked the turn from ending ${nextBlockCount} consecutive times',
     )
-    expect(query).toContain("return { reason: 'completed' }")
-    expect(query).toContain('nextTurnCountOnBlock')
-    expect(query).toContain('hit_max_turns: true')
-    const capIdx = query.indexOf('cap > 0 && nextBlockCount > cap')
-    expect(capIdx).toBeGreaterThan(0)
-    const capSlice = query.slice(
-      capIdx,
-      query.indexOf("reason: 'stop_hook_blocking'", capIdx),
+    expect(recoveryTransitions).toContain("terminal: { reason: 'completed' }")
+    expect(recoveryTransitions).toContain('nextTurnCountOnBlock')
+    expect(recoveryTransitions).toContain('hit_max_turns: true')
+    const capIdx = recoveryTransitions.indexOf(
+      'cap > 0 && nextBlockCount > cap',
     )
+    expect(capIdx).toBeGreaterThan(0)
+    const retryIdx = recoveryTransitions.indexOf(
+      "action: 'retry_blocking'",
+      capIdx,
+    )
+    expect(retryIdx).toBeGreaterThan(capIdx)
+    const capSlice = recoveryTransitions.slice(capIdx, retryIdx)
     expect(capSlice.includes('runTurnEndReactions')).toBe(true)
     expect(capSlice.includes("reason: 'completed'")).toBe(true)
-    const blockIdx = query.indexOf(
+    expect(query).toContain("reason: 'stop_hook_blocking'")
+    const blockIdx = recoveryTransitions.indexOf(
       'if (maxTurns && nextTurnCountOnBlock > maxTurns)',
     )
     expect(blockIdx).toBeGreaterThan(0)

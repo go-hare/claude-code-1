@@ -74,9 +74,10 @@ describe('densable 2.1.289 Mods band CollapseHandle slice', () => {
 
   test('PluginAbovePromptSite wires collapse handle and collapsed hint', () => {
     const src = readModuleTree(PANES, PANES_DIR)
-    const start = src.indexOf('export function PluginAbovePromptSite')
-    expect(start).toBeGreaterThan(0)
-    const body = src.slice(start)
+    const siteSrc = readFileSync(join(PANES_DIR, 'abovePromptSite.tsx'), 'utf8')
+    const start = siteSrc.indexOf('export function PluginAbovePromptSite')
+    expect(start).toBeGreaterThan(-1)
+    const body = siteSrc.slice(start)
     expect(body).toContain('useBandCollapsed')
     expect(body).toContain('<PluginBandCollapseHandle')
     expect(body).toContain('<PluginBandCollapsedHint')
@@ -219,8 +220,10 @@ describe('densable 2.1.289 s$ / FMn / _Ee onWheel / Wm', () => {
   })
 
   test('PluginAbovePromptSite outer Box onWheel when hasCue && !dialogOpen', () => {
-    const src = readModuleTree(PANES, PANES_DIR)
-    const site = src.slice(src.indexOf('export function PluginAbovePromptSite'))
+    const src = readFileSync(join(PANES_DIR, 'abovePromptSite.tsx'), 'utf8')
+    const start = src.indexOf('export function PluginAbovePromptSite')
+    expect(start).toBeGreaterThan(-1)
+    const site = src.slice(start)
     expect(site).toContain(
       'onWheel={hasCue && !bandBlocked ? bandWheel : undefined}',
     )
@@ -248,11 +251,16 @@ describe('densable 2.1.289 s$ / FMn / _Ee onWheel / Wm', () => {
 describe('densable 2.1.289 yEe scroll place + AbovePrompt* contexts', () => {
   test('useBandScrollPlace wires offset/marginTop (no deferred offset=0 stub)', () => {
     const src = readModuleTree(PANES, PANES_DIR)
-    expect(src).toContain('export function useBandScrollPlace')
-    const place = src.slice(
-      src.indexOf('export function useBandScrollPlace'),
-      src.indexOf('export function nextBandFocus'),
+    const hooksSrc = readFileSync(
+      join(PANES_DIR, 'focusAndBandHooks.ts'),
+      'utf8',
     )
+    expect(hooksSrc).toContain('export function useBandScrollPlace')
+    const placeStart = hooksSrc.indexOf('export function useBandScrollPlace')
+    const placeEnd = hooksSrc.indexOf('export function bandRingHandlers')
+    expect(placeStart).toBeGreaterThan(0)
+    expect(placeEnd).toBeGreaterThan(placeStart)
+    const place = hooksSrc.slice(placeStart, placeEnd)
     expect(place).toContain('subscribeRasterFrames')
     expect(place).toContain('getPluginScrollSite')
     expect(place).toContain('site.followEnd')
@@ -266,7 +274,13 @@ describe('densable 2.1.289 yEe scroll place + AbovePrompt* contexts', () => {
     expect(src).not.toContain(
       'densable scroll place (`yEe`) deferred — offset stays 0',
     )
-    const site = src.slice(src.indexOf('export function PluginAbovePromptSite'))
+    const abovePromptSrc = readFileSync(
+      join(PANES_DIR, 'abovePromptSite.tsx'),
+      'utf8',
+    )
+    const site = abovePromptSrc.slice(
+      abovePromptSrc.indexOf('export function PluginAbovePromptSite'),
+    )
     expect(site).not.toMatch(/const offset = 0/)
     expect(site).toContain("context: 'AbovePrompt'")
     // Ide HAVE — register/update/unregister ABOVE_PROMPT site (no Ide/Hde minify).
@@ -353,25 +367,32 @@ describe('densable 2.1.289 yEe scroll place + AbovePrompt* contexts', () => {
       'if (focusIndex !== null) setPluginClientFocusedId(null)',
     )
     // densable QT BO wraps pee
-    const qt = src.slice(
-      src.indexOf('export function PluginPaneSite'),
-      src.indexOf('function PluginPaneSiteBody'),
+    const paneSiteSrc = readFileSync(join(PANES_DIR, 'paneSite.tsx'), 'utf8')
+    const qt = paneSiteSrc.slice(
+      paneSiteSrc.indexOf('export function PluginPaneSite'),
+      paneSiteSrc.indexOf('function PluginPaneSiteBody'),
     )
     expect(qt).toContain('<PaneErrorBoundary')
-    const pee = src.slice(
-      src.indexOf('function PluginPaneSiteBody'),
-      src.indexOf('export function PluginAbovePromptSite'),
+    const pee = paneSiteSrc.slice(
+      paneSiteSrc.indexOf('function PluginPaneSiteBody'),
     )
     expect(pee).not.toContain('<PaneErrorBoundary')
-    const replInline = readModuleTree(
+    const replSrc = readFileSync(
       join(import.meta.dir, '../../screens/REPL.tsx'),
-      join(import.meta.dir, '../../screens/repl'),
+      'utf8',
+    )
+    const replOverlaysSrc = readFileSync(
+      join(import.meta.dir, '../../screens/repl/ReplBottomOverlays.tsx'),
+      'utf8',
     )
     // densable KEEP: skip empty PluginPaneSite reservation when no pane.
-    expect(replInline).toContain(
-      '{panesDocked || shownPluginPane === undefined ? null : (',
+    expect(replSrc).toContain(
+      'hasShownPluginPane={shownPluginPane !== undefined}',
     )
-    expect(replInline).not.toContain('{panesDocked ? null : (')
+    expect(replOverlaysSrc).toContain(
+      'if (panesDocked || !hasShownPluginPane) return null;',
+    )
+    expect(replOverlaysSrc).not.toContain('{panesDocked ? null : (')
     // densable yEe Kt/QLt.finally lives in useBandScrollPlace (shared).
     expect(src).toContain('aliveRef')
     expect(src).toContain('.finally(after)')
@@ -440,12 +461,10 @@ describe('densable 2.1.289 yEe scroll place + AbovePrompt* contexts', () => {
 
   test('PluginPaneSite XHo: live focusedId isHeldNow + act/moveByPerson ring', () => {
     const src = readModuleTree(PANES, PANES_DIR)
-    const start = src.indexOf('export function PluginPaneSite')
+    const paneSiteSrc = readFileSync(join(PANES_DIR, 'paneSite.tsx'), 'utf8')
+    const start = paneSiteSrc.indexOf('export function PluginPaneSite')
     expect(start).toBeGreaterThan(0)
-    const body = src.slice(
-      start,
-      src.indexOf('export function PluginAbovePromptSite'),
-    )
+    const body = paneSiteSrc.slice(start)
     expect(body).toContain('usePluginFocusHost')
     expect(body).toContain('getPanesState().focusedId === id')
     expect(body).toContain('wrapPluginFocusActs')
@@ -547,7 +566,7 @@ describe('densable 2.1.289 yEe scroll place + AbovePrompt* contexts', () => {
     expect(repl).toContain('usePaneToastHold()')
     // densable 2.1.289 gold `$.ui.toast: shown as` CLI host (non-stacksToasts).
     expect(repl).toContain('$.ui.toast: shown as')
-    expect(repl).toContain('plugin-toast-${randomUUID()}')
+    expect(repl).toContain('formatPluginToastKey(toast.plugin, randomUUID())')
     expect(repl).toContain('timeoutMs: toast.timeoutMs ?? 4000')
     expect(repl).toContain('${toast.plugin}: ${toast.text}')
     expect(repl).toContain("kind: 'event'")
@@ -1057,9 +1076,13 @@ describe('densable 2.1.289 soft remainder xze / l$ / d$ / m$', () => {
     expect(src).toContain("'abovePrompt:focus'")
     expect(src).toContain('settlePaneFocusRequest')
     // densable u$ on AbovePrompt — Button hotkeys while ring (not Input/Select).
-    const above = src.slice(
-      src.indexOf('export function PluginAbovePromptSite'),
+    const aboveSrc = readFileSync(
+      join(PANES_DIR, 'abovePromptSite.tsx'),
+      'utf8',
     )
+    const aboveStart = aboveSrc.indexOf('export function PluginAbovePromptSite')
+    expect(aboveStart).toBeGreaterThan(-1)
+    const above = aboveSrc.slice(aboveStart)
     expect(above).toContain('hotkeyMapOfDrawing(drawn)')
     expect(above).toContain('resolveHotkeyPresses(input, key, bandHotkeys)')
     expect(above).toContain(
@@ -1581,16 +1604,17 @@ describe('densable 2.1.289 PluginClient oo / ro', () => {
 
 describe('densable 2.1.289 kL/yL/$l/g$ wrap', () => {
   test('PluginRasterPanes wires kL seats, yL prune, $l subscribeLayout, pee g$', () => {
+    const barrelSrc = readFileSync(PANES, 'utf8')
     const src = readModuleTree(PANES, PANES_DIR)
-    expect(src).toContain(
-      'export { pluginFieldSeatKey, pluginFieldSeatGeneration, bumpPluginFieldSeatGeneration }',
+    expect(barrelSrc).toMatch(
+      /export \{\s*bumpPluginFieldSeatGeneration,\s*pluginFieldSeatGeneration,\s*pluginFieldSeatKey,\s*\} from '\.\.\/utils\/plugins\/functionHooksModules\.js'/,
     )
     expect(src).toContain('export function usePluginFieldSeatMap')
     expect(src).toContain('export function usePluginFieldValuePrune')
     expect(src).toContain('export function useYogaMeasure')
     expect(src).toContain('export function usePluginInputSeat')
-    expect(src).toContain("usePluginFieldSeatMap('input'")
-    expect(src).toContain("usePluginFieldSeatMap('select'")
+    expect(src).toMatch(/usePluginFieldSeatMap\(\s*'input'/)
+    expect(src).toMatch(/usePluginFieldSeatMap\(\s*'select'/)
     expect(src).toContain("usePluginFieldValuePrune(focusables, 'Input'")
     expect(src).toContain("usePluginFieldValuePrune(focusables, 'Select'")
     expect(src).toContain('const { subscribeLayout } = useApp()')

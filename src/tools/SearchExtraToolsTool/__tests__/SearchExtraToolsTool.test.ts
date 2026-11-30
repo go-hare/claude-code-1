@@ -1,5 +1,4 @@
-import { describe, test, expect } from 'bun:test'
-import { mock } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
 import { logMock } from '../../../../tests/mocks/log'
 import { debugMock } from '../../../../tests/mocks/debug'
 import { growthbookMock } from '../../../../tests/mocks/growthbook'
@@ -17,6 +16,16 @@ mock.module('src/services/analytics/growthbook.js', growthbookMock)
 const searchExtraToolsSnap = snapshotModuleExports(realSearchExtraTools)
 const toolsConstantsSnap = snapshotModuleExports(realToolsConstants)
 const toolIndexSnap = snapshotModuleExports(realToolIndex)
+
+afterAll(() => {
+  mock.module('src/utils/searchExtraTools.js', () => ({
+    ...searchExtraToolsSnap,
+  }))
+  mock.module('src/constants/tools.js', () => ({ ...toolsConstantsSnap }))
+  mock.module('src/services/searchExtraTools/toolIndex.js', () => ({
+    ...toolIndexSnap,
+  }))
+})
 
 mock.module('src/utils/searchExtraTools.js', () => ({
   ...searchExtraToolsSnap,

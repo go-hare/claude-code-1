@@ -1,46 +1,16 @@
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { AbortError } from 'src/utils/errors.js'
 import {
-  afterAll,
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  mock,
-  test,
-} from 'bun:test'
-import { setupAxiosMock } from '../../../../tests/mocks/axios'
-import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
-
-// Defensive mock: agent.test.ts mocks config.js which can corrupt Bun's
-// src/* path alias resolution. Spread real errors so co-suites keep exports.
-const realErrors = await import('src/utils/errors.js')
-const errorsSnap = snapshotModuleExports(realErrors)
-const _abortMock = () => ({
-  ...errorsSnap,
-  AbortError: class AbortError extends Error {
-    constructor(message?: string) {
-      super(message)
-      this.name = 'AbortError'
-    }
-  },
-  isAbortError: (e: unknown) =>
-    e instanceof Error && (e as Error).name === 'AbortError',
-})
-mock.module('src/utils/errors.js', _abortMock)
-mock.module('src/utils/errors', _abortMock)
-
-// Each test below calls `mock.module('axios', ...)` per-test. Without an
-// afterAll cleanup, the LAST per-test stub leaks into every test file that
-// runs after this one (mock.module is process-global, last-write-wins).
-afterAll(() => {
-  setupAxiosMock()
-  mock.module('src/utils/errors.js', () => ({ ...errorsSnap }))
-  mock.module('src/utils/errors', () => ({ ...errorsSnap }))
-})
+  type AxiosMockHandle,
+  setupAxiosMock,
+} from '../../../../tests/mocks/axios'
 
 const originalBraveSearchApiKey = process.env.BRAVE_SEARCH_API_KEY
 const originalBraveApiKey = process.env.BRAVE_API_KEY
 
 describe('BraveSearchAdapter.search', () => {
+  let axiosHandle: AxiosMockHandle
+
   const createAdapter = async () => {
     const { BraveSearchAdapter } = await import('../adapters/braveAdapter')
     return new BraveSearchAdapter()
@@ -64,11 +34,16 @@ describe('BraveSearchAdapter.search', () => {
   }
 
   beforeEach(() => {
+    axiosHandle = setupAxiosMock()
+    axiosHandle.useStubs = true
+    axiosHandle.stubs.isCancel = () => false
     process.env.BRAVE_SEARCH_API_KEY = 'test-brave-key'
     delete process.env.BRAVE_API_KEY
   })
 
   afterEach(() => {
+    axiosHandle.useStubs = false
+    axiosHandle.stubs = {}
     mock.restore()
 
     if (originalBraveSearchApiKey === undefined) {
@@ -85,12 +60,9 @@ describe('BraveSearchAdapter.search', () => {
   })
 
   test('returns parsed results from Brave LLM context payload', async () => {
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: SAMPLE_RESPONSE })),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.get = mock(() =>
+      Promise.resolve({ data: SAMPLE_RESPONSE }),
+    )
 
     const adapter = await createAdapter()
     const results = await adapter.search('test query', {})
@@ -105,15 +77,12 @@ describe('BraveSearchAdapter.search', () => {
   })
 
   test('calls onProgress with query_update and search_results_received', async () => {
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: SAMPLE_RESPONSE })),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.get = mock(() =>
+      Promise.resolve({ data: SAMPLE_RESPONSE }),
+    )
 
-    const progressCalls: any[] = []
-    const onProgress = (p: any) => progressCalls.push(p)
+    const progressCalls: unknown[] = []
+    const onProgress = (p: unknown) => progressCalls.push(p)
 
     const adapter = await createAdapter()
     await adapter.search('test', { onProgress })
@@ -140,12 +109,7 @@ describe('BraveSearchAdapter.search', () => {
       },
     }
 
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: mixedResponse })),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.get = mock(() => Promise.resolve({ data: mixedResponse }))
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {
@@ -166,12 +130,7 @@ describe('BraveSearchAdapter.search', () => {
       },
     }
 
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: mixedResponse })),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.get = mock(() => Promise.resolve({ data: mixedResponse }))
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {
@@ -192,12 +151,7 @@ describe('BraveSearchAdapter.search', () => {
       },
     }
 
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: response })),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.get = mock(() => Promise.resolve({ data: response }))
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {
@@ -209,25 +163,24 @@ describe('BraveSearchAdapter.search', () => {
   })
 
   test('throws AbortError when signal is already aborted', async () => {
-    mock.module('axios', () => ({
-      default: {
-        get: mock((_url: string, config: any) => {
-          if (config?.signal?.aborted) {
-            const err = new Error('canceled')
-            ;(err as any).__CANCEL__ = true
-            return Promise.reject(err)
-          }
-          return Promise.resolve({ data: SAMPLE_RESPONSE })
-        }),
-        isCancel: (e: any) => e?.__CANCEL__ === true,
+    axiosHandle.stubs.get = mock(
+      (_url: string, config?: { signal?: AbortSignal }) => {
+        if (config?.signal?.aborted) {
+          const err = Object.assign(new Error('canceled'), { __CANCEL__: true })
+          return Promise.reject(err)
+        }
+        return Promise.resolve({ data: SAMPLE_RESPONSE })
       },
-    }))
+    )
+    axiosHandle.stubs.isCancel = (e: unknown) =>
+      typeof e === 'object' &&
+      e !== null &&
+      (e as { __CANCEL__?: boolean }).__CANCEL__ === true
 
     const adapter = await createAdapter()
     const controller = new AbortController()
     controller.abort()
 
-    const { AbortError } = await import('src/utils/errors')
     await expect(
       adapter.search('test', { signal: controller.signal }),
     ).rejects.toThrow(AbortError)
@@ -235,34 +188,26 @@ describe('BraveSearchAdapter.search', () => {
 
   test('re-throws non-abort axios errors', async () => {
     const networkError = new Error('Network error')
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.reject(networkError)),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.get = mock(() => Promise.reject(networkError))
 
     const adapter = await createAdapter()
     await expect(adapter.search('test', {})).rejects.toThrow('Network error')
   })
 
   test('sends the documented HTTPS endpoint with query params and auth header', async () => {
-    const axiosGet = mock(() => Promise.resolve({ data: SAMPLE_RESPONSE }))
-    mock.module('axios', () => ({
-      default: {
-        get: axiosGet,
-        isCancel: () => false,
-      },
-    }))
+    const axiosGet = mock((_url: string, _config?: Record<string, unknown>) =>
+      Promise.resolve({ data: SAMPLE_RESPONSE }),
+    )
+    axiosHandle.stubs.get = axiosGet
 
     const adapter = await createAdapter()
     await adapter.search('hello world & special=chars', {})
 
     expect(axiosGet.mock.calls).toHaveLength(1)
-    expect((axiosGet.mock.calls as any[][])[0][0]).toBe(
+    expect(axiosGet.mock.calls[0]?.[0]).toBe(
       'https://api.search.brave.com/res/v1/llm/context',
     )
-    expect((axiosGet.mock.calls as any[][])[0][1]).toMatchObject({
+    expect(axiosGet.mock.calls[0]?.[1]).toMatchObject({
       params: { q: 'hello world & special=chars' },
       headers: {
         Accept: 'application/json',
@@ -275,18 +220,18 @@ describe('BraveSearchAdapter.search', () => {
     delete process.env.BRAVE_SEARCH_API_KEY
     process.env.BRAVE_API_KEY = 'fallback-key'
 
-    const axiosGet = mock(() => Promise.resolve({ data: SAMPLE_RESPONSE }))
-    mock.module('axios', () => ({
-      default: {
-        get: axiosGet,
-        isCancel: () => false,
-      },
-    }))
+    const axiosGet = mock((_url: string, _config?: Record<string, unknown>) =>
+      Promise.resolve({ data: SAMPLE_RESPONSE }),
+    )
+    axiosHandle.stubs.get = axiosGet
 
     const adapter = await createAdapter()
     await adapter.search('test', {})
 
-    expect((axiosGet.mock.calls as any[][])[0][1].headers).toMatchObject({
+    expect(
+      (axiosGet.mock.calls[0]?.[1] as { headers?: Record<string, string> })
+        ?.headers,
+    ).toMatchObject({
       'X-Subscription-Token': 'fallback-key',
     })
   })
@@ -295,12 +240,9 @@ describe('BraveSearchAdapter.search', () => {
     delete process.env.BRAVE_SEARCH_API_KEY
     delete process.env.BRAVE_API_KEY
 
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: SAMPLE_RESPONSE })),
-        isCancel: () => false,
-      },
-    }))
+    axiosHandle.stubs.get = mock(() =>
+      Promise.resolve({ data: SAMPLE_RESPONSE }),
+    )
 
     const adapter = await createAdapter()
     await expect(adapter.search('test', {})).rejects.toThrow(

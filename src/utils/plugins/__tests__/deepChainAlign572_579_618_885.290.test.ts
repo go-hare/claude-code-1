@@ -110,6 +110,12 @@ describe('Deep call-chain alignment (#572, #579, #618, #885)', () => {
           try {
             const blocks = await getSkillPromptBlocks(cmd, '', {
               options: {},
+              getAppState: () => ({
+                toolPermissionContext: {
+                  mode: 'default',
+                  alwaysAllowRules: {},
+                },
+              }),
             } as never)
             expect(blocks).toEqual([{ type: 'text', text: 'hooked' }])
             expect(capturedEvent?.path).toBe(skillPath)

@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from 'bun:test'
 import * as realAutoModeState from 'src/utils/permissions/autoModeState.js'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
@@ -12,6 +20,12 @@ mock.module('src/utils/permissions/autoModeState.js', () => ({
     autoMode.active = v
   },
 }))
+
+afterAll(() => {
+  mock.module('src/utils/permissions/autoModeState.js', () => ({
+    ...autoModeStateSnap,
+  }))
+})
 
 import { coerceSendMessageInput, SendMessageTool } from '../SendMessageTool.js'
 import { SEND_MESSAGE_SUMMARY_MAX_CHARS } from '../constants.js'

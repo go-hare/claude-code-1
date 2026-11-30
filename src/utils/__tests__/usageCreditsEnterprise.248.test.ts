@@ -15,6 +15,7 @@ import { readFileSync } from 'fs'
 import { join } from 'path'
 
 import { OVERAGE_PROVISIONING_BILLING_TYPES } from '../auth.js'
+import { readAuthSubmodule } from './readAuthSourceTree.js'
 
 const GOLD_DN = [
   'stripe_subscription',
@@ -42,7 +43,7 @@ const INVENTED_BILLING_TYPES = [
   'AWS_MARKETPLACE',
 ] as const
 
-const authSrc = readFileSync(join(import.meta.dir, '../auth.ts'), 'utf8')
+const authSrc = readAuthSubmodule('accountStatus.ts')
 const extraIndexSrc = readFileSync(
   join(import.meta.dir, '../../commands/extra-usage/index.ts'),
   'utf8',

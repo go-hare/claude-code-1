@@ -318,11 +318,19 @@ describe('densable 2.1.289 print extras unique English', () => {
     expect(printSrc).toContain(
       'logError(new Error(POLL_EMPTY_DISPATCH_STALLED))',
     )
-    const querySrc = readModuleTree(
+    const queryEntrySrc = readFileSync(
       join(import.meta.dir, '../../query.ts'),
-      join(import.meta.dir, '../../query'),
+      'utf8',
     )
-    expect(querySrc).toContain('turn-start t1e fold')
+    expect(queryEntrySrc).toContain('yield* drainTurnStartPollEvents(')
+    const turnHelpersSrc = readFileSync(
+      join(import.meta.dir, '../../query/turnHelpers.ts'),
+      'utf8',
+    )
+    expect(turnHelpersSrc).toContain(
+      'export async function* drainTurnStartPollEvents(',
+    )
+    expect(turnHelpersSrc).toContain('turn-start poll-event fold')
   })
 
   test('HZe hides reserved-kind envelopes behind rCn unique English', () => {
@@ -2427,16 +2435,21 @@ describe('densable 2.1.289 print extras unique English', () => {
   })
 
   test('print.ts VLe analog falls back to print locals when snapshot is missing', () => {
-    const print = readModuleTree(
-      join(import.meta.dir, '../print.ts'),
-      join(import.meta.dir, '../print'),
+    const handlersSrc = readFileSync(
+      join(import.meta.dir, '../print/mcpAndWorkspaceControlHandlers.ts'),
+      'utf8',
     )
-    expect(print).toContain('getLastCacheSafeParams()?.toolUseContext')
-    expect(print).toContain('buildAllTools(getAppState())')
-    expect(print).toContain(
-      'abortController && !abortController.signal.aborted',
+    const ctxIdx = handlersSrc.indexOf('getToolUseContext: () => {')
+    expect(ctxIdx).toBeGreaterThan(-1)
+    const ctxSlice = handlersSrc.slice(ctxIdx, ctxIdx + 700)
+    expect(ctxSlice).toContain('getLastCacheSafeParams()?.toolUseContext')
+    expect(ctxSlice).toContain(
+      'streamCtx.buildAllTools(streamCtx.getAppState())',
     )
-    expect(print).toContain('createAbortController()')
+    expect(ctxSlice).toMatch(
+      /streamCtx\.abortController\s*&&\s*!streamCtx\.abortController\.signal\.aborted/,
+    )
+    expect(ctxSlice).toContain('createAbortController()')
   })
 
   test('ultrareview_launch unique English and fallback ctx launches', async () => {

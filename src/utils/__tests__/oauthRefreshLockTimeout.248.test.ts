@@ -3,7 +3,7 @@
  * SEA class @180967566 · fk throw @180981487 · Ho map @184140906
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import {
@@ -69,7 +69,10 @@ describe('densable 2.1.248 #11 OAuthRefreshLockTimeoutError Zye', () => {
     expect(hold).toContain(GOLD_DEAD)
     expect(hold).toContain("this.name = 'OAuthRefreshDeadError'")
 
-    const auth = readFileSync(join(srcRoot, 'utils/auth.ts'), 'utf8')
+    const auth = readFileSync(
+      join(srcRoot, 'utils/auth/oauthRefresh.ts'),
+      'utf8',
+    )
     expect(auth).toContain('tengu_oauth_token_refresh_lock_retry_limit_reached')
     expect(auth).toContain('throw new OAuthRefreshLockTimeoutError()')
     expect(auth).toContain("err as { code?: string }).code === 'ELOCKED'")
@@ -90,7 +93,14 @@ describe('densable 2.1.248 #11 OAuthRefreshLockTimeoutError Zye', () => {
       'Failed to authenticate: OAuth session expired and could not be refreshed',
     )
 
-    const mcpAuth = readFileSync(join(srcRoot, 'services/mcp/auth.ts'), 'utf8')
+    const mcpAuthDir = join(srcRoot, 'services/mcp/auth')
+    const mcpAuth = [
+      readFileSync(join(srcRoot, 'services/mcp/auth.ts'), 'utf8'),
+      ...readdirSync(mcpAuthDir)
+        .filter(f => f.endsWith('.ts') && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(mcpAuthDir, f), 'utf8')),
+    ].join('\n')
     expect(mcpAuth).not.toContain('OAuthRefreshLockTimeoutError')
     expect(mcpAuth).not.toContain(GOLD_ZYE_MESSAGE)
   })

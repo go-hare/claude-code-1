@@ -101,8 +101,9 @@ describe('densable 2.1.289 print Ph / $c / Uf', () => {
 
   test('LP joins mixed string/blocks', () => {
     expect(joinPromptValues(['a', 'b'])).toBe('a\nb')
+    // v2.1.299 #657: adjacent text blocks get a trailing '\n' separator
     expect(joinPromptValues(['a', [{ type: 'text', text: 'b' }]])).toEqual([
-      { type: 'text', text: 'a' },
+      { type: 'text', text: 'a\n' },
       { type: 'text', text: 'b' },
     ])
   })

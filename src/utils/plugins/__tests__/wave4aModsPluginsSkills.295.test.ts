@@ -255,8 +255,9 @@ describe('Wave 4A Mods / FunctionHooks / Plugins / Skills alignment', () => {
     expect(content).toContain(
       'Where this session has no terminal, there is no command to run',
     )
+    expect(content).toContain('SHARING IT.')
     expect(content).toContain(
-      'Keeping and sharing go unmentioned until the person raises them',
+      'Until then, sharing goes unmentioned unless the person raises it.',
     )
   })
 

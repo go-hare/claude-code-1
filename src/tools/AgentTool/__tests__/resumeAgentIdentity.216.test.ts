@@ -148,8 +148,9 @@ describe('resume agent identity (densable 2.1.216 #7)', () => {
     expect(src).toContain('isResumedFork')
     expect(src).toContain('FORK_AGENT')
     expect(src).toContain('GENERAL_PURPOSE_AGENT')
-    // model pin for non-observer
-    expect(src).toContain('resumeModelAlias')
+    // model pin for non-observer (2.1.327 #522: full ID or alias via resumeModelSpec)
+    expect(src).toContain('resumeModelSpec')
+    expect(src).toContain('model: resumeModelSpec')
     expect(src).toContain('meta?.model')
     // spawnMode typed on meta
     expect(src).toContain('meta?.spawnMode')

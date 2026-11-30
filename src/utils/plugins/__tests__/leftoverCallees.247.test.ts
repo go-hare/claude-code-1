@@ -87,7 +87,9 @@ describe('densable 2.1.247 leftover callee 接', () => {
       'utf8',
     )
     expect(src).toContain('export class SessionHost')
-    expect(src).toContain('export function createSessionHost()')
+    expect(src).toContain(
+      'export function createSessionHost(opts?: { clock?: HostClock }): SessionHost',
+    )
     expect(src).toContain(
       'backgroundHousekeeping: new BackgroundHousekeeping()',
     )
@@ -224,7 +226,7 @@ describe('densable 2.1.247 leftover callee 接', () => {
       'utf8',
     )
     const repl = readFileSync(
-      join(import.meta.dir, '../../../screens/REPL.tsx'),
+      join(import.meta.dir, '../../../screens/repl/ReplBottomOverlays.tsx'),
       'utf8',
     )
     expect(notice).toContain('function markFeedbackNoticeShown')

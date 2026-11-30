@@ -502,9 +502,11 @@ describe('Wave 3B UI/Viewport/Transcript/ScrollPin/InputGate 2.1.328 parity', ()
     ).toEqual({ inPane: false, abovePrompt: false, drawn: false });
 
     const replSrc = readFileSync(join(import.meta.dir, '../../screens/REPL.tsx'), 'utf8');
+    const lifecycleSrc = readFileSync(join(import.meta.dir, '../../screens/repl/useReplSessionLifecycle.tsx'), 'utf8');
     expect(replSrc).toContain('dialogPanelVis.inPane ? <PromptBannerFooter');
     expect(replSrc).toContain('dialogPanelVis.abovePrompt && <PromptBannerFooter');
-    expect(replSrc).toContain('storedPermissionMode: log.permissionMode');
+    expect(lifecycleSrc).toContain('storedPermissionMode: log.permissionMode');
+    expect(lifecycleSrc).not.toContain('storedPermissionMode: log.mode');
     expect(replSrc).not.toContain('storedPermissionMode: log.mode');
   });
 

@@ -42,13 +42,18 @@ describe('densable 2.1.247 #2 sr Et label', () => {
     expect(repl).toMatch(
       /const\s*\{[^}]*\bstorageV5\b[^}]*\}\s*=\s*useSessionServices\(\)/,
     )
-    const pick = repl.slice(
-      repl.indexOf('const pickNewSpinnerTip'),
-      repl.indexOf(
-        'const resetLoadingState',
-        repl.indexOf('const pickNewSpinnerTip'),
+    const spinnerHookSrc = readFileSync(
+      join(
+        import.meta.dir,
+        '../../../screens/repl/useReplStreamingAndSpinner.ts',
       ),
+      'utf8',
     )
+    const pickStart = spinnerHookSrc.indexOf('const pickNewSpinnerTip')
+    const pickEnd = spinnerHookSrc.indexOf('const resetLoadingState', pickStart)
+    expect(pickStart).toBeGreaterThan(0)
+    expect(pickEnd).toBeGreaterThan(pickStart)
+    const pick = spinnerHookSrc.slice(pickStart, pickEnd)
     expect(pick).toContain('session: { host: getReplDiffHost() }')
     expect(pick).toContain('storageV5,')
     expect(pick).not.toContain('getPinnedStorageV5()')

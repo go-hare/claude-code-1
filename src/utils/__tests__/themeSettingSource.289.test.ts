@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 
@@ -25,8 +25,16 @@ describe('densable 2.1.289 Yo("theme","dark") / W2("theme")', () => {
       'components/App.tsx',
       'interactiveHelpers.tsx',
       'screens/AgentView.tsx',
+      ...readdirSync(join(import.meta.dir, '..', '..', 'screens/agentView'))
+        .filter(f => /\.tsx?$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => `screens/agentView/${f}`),
       'entrypoints/init.ts',
       'QueryEngine.ts',
+      ...readdirSync(join(import.meta.dir, '..', '..', 'queryEngine'))
+        .filter(f => f.endsWith('.ts') && !f.includes('.test.'))
+        .sort()
+        .map(f => `queryEngine/${f}`),
       'components/LogoV2/LogoV2.tsx',
       'components/Stats.tsx',
       'components/FastIcon.tsx',

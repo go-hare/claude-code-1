@@ -8,10 +8,12 @@ import {
   test,
 } from 'bun:test'
 import { setupAxiosMock } from '../../../tests/mocks/axios.js'
-import { authMock } from '../../../tests/mocks/auth.js'
+import { authMock, restoreAuthMock } from '../../../tests/mocks/auth.js'
 import {
   oauthClientMock,
   oauthConfigMock,
+  restoreOauthClientMock,
+  restoreOauthConfigMock,
 } from '../../../tests/mocks/oauthSurface.js'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 import * as realBridgeConfig from '../bridgeConfig.js'
@@ -54,6 +56,12 @@ beforeAll(() => {
 })
 afterAll(() => {
   axiosHandle.useStubs = false
+  mock.module('src/utils/auth.js', restoreAuthMock)
+  mock.module('../../utils/auth.js', restoreAuthMock)
+  mock.module('src/constants/oauth.js', restoreOauthConfigMock)
+  mock.module('../../constants/oauth.js', restoreOauthConfigMock)
+  mock.module('src/services/oauth/client.js', restoreOauthClientMock)
+  mock.module('../../services/oauth/client.js', restoreOauthClientMock)
   mock.module('../bridgeConfig.js', () => ({ ...bridgeConfigSnap }))
 })
 afterEach(() => {

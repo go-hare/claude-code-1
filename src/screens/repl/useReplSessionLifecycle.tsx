@@ -576,6 +576,10 @@ export function useReplSessionLifecycle(params: {
           setPastedContents({});
           clearHeldClearedDraft();
         }
+        // densable 2.1.224 #30 — !fork && log.bridgeSessionId && !already full RC
+        // → force RC on. User-off wrote clearBridgeSession tombstone so
+        // bridgeSessionId is absent and resume must not silently reconnect.
+        // feature() must stay in if condition position (not &&-chained).
         if (feature('BRIDGE_MODE')) {
           if (entrypoint !== 'fork' && log.bridgeSessionId) {
             setAppState(prev => {

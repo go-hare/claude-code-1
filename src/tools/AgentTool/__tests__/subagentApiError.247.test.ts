@@ -112,7 +112,10 @@ describe('densable 2.1.247 #7 tss / l2e', () => {
     )
     expect(sessionConfig).toContain('fallbackModel: userSpecifiedFallbackModel')
 
-    const engine = readFileSync(join(repo, 'src/QueryEngine.ts'), 'utf8')
+    const engine = readFileSync(
+      join(repo, 'src/queryEngine/turnPreparation.ts'),
+      'utf8',
+    )
     expect(engine).toContain('fallbackModel,')
   })
 

@@ -1,24 +1,14 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { createHash } from 'crypto'
 import { mkdtemp, rm, stat, utimes, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-
-mock.module('src/utils/ShellCommand.js', () => ({
-  ShellCommand: class {},
-  killProcessTree: () => {},
-  wrapSpawn: (fn: unknown) => fn,
-  createAbortedCommand: () => ({}),
-  createFailedCommand: (err: string) => ({ preSpawnError: err }),
-  createAdoptedShellCommand: () => ({}),
-}))
-
-const {
+import {
   detectBufferTextEncoding,
   FileEditTool,
   formatNonTextFileRefusal,
   matchesReadBaseline,
-} = await import('./FileEditTool.js')
+} from './FileEditTool.js'
 
 describe('2.1.295-2.1.296 FileEditTool alignment', () => {
   test('#430 matchesReadBaseline compares sha256 + utf8 byteLength', () => {

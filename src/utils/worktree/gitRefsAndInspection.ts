@@ -922,12 +922,15 @@ export async function isJobWorktreeFullyUpstream(
     'HEAD',
     '--not',
     '--remotes',
-    '--',
   ]
-  const unique = await execFileNoThrowWithCwd(gitExe(), remotesOnly, {
-    cwd: worktreePath,
-    env: gitWorktreeEnv(),
-  })
+  const unique = await execFileNoThrowWithCwd(
+    gitExe(),
+    [...remotesOnly, '--'],
+    {
+      cwd: worktreePath,
+      env: gitWorktreeEnv(),
+    },
+  )
   if (unique.code !== 0) return false
   if (unique.stdout.trim().length === 0) return true
   if (opts.primaryCheckoutVouches) {

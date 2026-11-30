@@ -48,11 +48,13 @@ describe('densable 2.1.224 #22 persistent RC fail indicator', () => {
 
   test('reconnect transcript copy matches densable qe template', () => {
     expect(hook).toContain('function appendBridgeDisconnectMessage')
-    expect(hook).toContain('run /remote-control to reconnect')
-    expect(hook).toContain('Remote Control disconnected')
+    expect(hook).toContain('formatBridgeDisconnectMessage(detail)')
+    expect(status).toContain('export function formatBridgeDisconnectMessage')
+    expect(status).toContain('run /remote-control to reconnect')
+    expect(status).toContain('Remote Control disconnected')
     // action-aware omit of reconnect clause
-    expect(hook).toContain("detail.includes('/login')")
-    expect(hook).toContain("detail.includes('/remote-control')")
+    expect(status).toContain("detail.includes('/login')")
+    expect(status).toContain("detail.includes('/remote-control')")
   })
 
   test('AppState declares replBridgeErrorKind', () => {

@@ -1,13 +1,11 @@
-import { afterAll, mock, describe, expect, test } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
 import * as realCwd from 'src/utils/cwd.js'
-import * as realParser from 'src/utils/powershell/parser.js'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
 // Mock dependencies before import
 const mockCwd = '/Users/test/project'
 // Snapshot BEFORE mock — incomplete cwd stub poisons pathGlob/cd co-suites.
 const cwdSnap = snapshotModuleExports(realCwd)
-const parserSnap = snapshotModuleExports(realParser)
 
 mock.module('src/utils/cwd.js', () => ({
   ...cwdSnap,
@@ -16,45 +14,6 @@ mock.module('src/utils/cwd.js', () => ({
 afterAll(() => {
   mock.module('src/utils/cwd.js', () => ({ ...cwdSnap }))
 })
-
-// Defensive: agent.test.ts can corrupt Bun's src/* path alias at runtime.
-mock.module('src/utils/powershell/parser.js', () => ({
-  ...parserSnap,
-  PS_TOKENIZER_DASH_CHARS: new Set(['-', '\u2013', '\u2014', '\u2015']),
-  COMMON_ALIASES: {},
-  commandHasArgAbbreviation: () => false,
-  deriveSecurityFlags: () => ({}),
-  getAllCommands: () => [],
-  getVariablesByScope: () => [],
-  hasCommandNamed: () => false,
-  parsePowerShellCommandCached: () => ({
-    valid: false,
-    errors: [],
-    statements: [],
-    variables: [],
-    hasStopParsing: false,
-    originalCommand: '',
-  }),
-  parsePowerShellCommand: () => ({
-    valid: false,
-    errors: [],
-    statements: [],
-    variables: [],
-    hasStopParsing: false,
-    originalCommand: '',
-  }),
-  // Process-global mock.module: include exports used by readOnlyValidation so
-  // suite-order neighbors (e.g. gitGhArgs.216) still load.
-  getPipelineSegments: () => [],
-  isNullRedirectionTarget: () => false,
-  isPowerShellParameter: (s: string) => s.startsWith('-'),
-  getAllCommandNames: () => [],
-  getAllRedirections: () => [],
-  getFileRedirections: () => [],
-  hasDirectoryChange: () => false,
-  isSingleCommand: () => true,
-  commandHasArg: () => false,
-}))
 
 const { isGitInternalPathPS, isDotGitPathPS } = await import('../gitSafety')
 

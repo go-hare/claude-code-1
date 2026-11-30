@@ -24,9 +24,10 @@ import {
   API_KEY_HELPER_JWT_REFRESH_BUFFER_MS,
   isApiKeyHelperJwtCacheValid,
 } from '../auth.js'
+import { readAuthSourceTree } from './readAuthSourceTree.js'
 
 const srcRoot = join(import.meta.dir, '../..')
-const auth = readFileSync(join(srcRoot, 'utils/auth.ts'), 'utf8')
+const auth = readAuthSourceTree()
 const gateway = readFileSync(join(srcRoot, 'utils/gatewayEnv.ts'), 'utf8')
 const ttl = readFileSync(join(srcRoot, 'utils/residualMsEnvGates.ts'), 'utf8')
 

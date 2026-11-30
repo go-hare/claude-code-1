@@ -11,13 +11,28 @@ import {
 } from '../BashTool/utils.js'
 
 describe('Wave 2 Tools/Skills/Swarm alignment', () => {
-  test('#896 design-sync SKILL.md includes December 14, 2026 sunset notice', () => {
-    const content = readFileSync(
+  test('#896/#1585 design-sync SKILL.md handles moved-to-Claude check & design-login retains December 14, 2026 sunset notice', () => {
+    // 2.1.317 (#1585) superseded the static sunset blockquote in design-sync/SKILL.md
+    // with the dynamic moveState preflight check, while designLogin.tsx keeps the
+    // December 14, 2026 standalone Claude Design sunset notice.
+    const skillContent = readFileSync(
       join(process.cwd(), 'src/skills/bundled/design-sync/SKILL.md'),
       'utf8',
     )
-    expect(content).toContain('December 14, 2026')
-    expect(content).toContain('Claude Design now lives in Claude')
+    expect(skillContent).toContain(
+      'First, on a re-sync: has this design system moved to Claude?',
+    )
+    expect(skillContent).toContain('moveState')
+    expect(skillContent).toContain(
+      'This sync stopped before building or uploading anything.',
+    )
+
+    const loginContent = readFileSync(
+      join(process.cwd(), 'src/commands/design-login/designLogin.tsx'),
+      'utf8',
+    )
+    expect(loginContent).toContain('December 14, 2026')
+    expect(loginContent).toContain('standalone Claude Design')
   })
 
   test('#1016 /reload-skills reports diff without claiming full skill list re-send', async () => {

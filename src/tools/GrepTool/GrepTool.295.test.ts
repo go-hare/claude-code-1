@@ -1,30 +1,5 @@
-import { describe, expect, mock, test } from 'bun:test'
-
-mock.module('src/utils/ShellCommand.js', () => ({
-  ShellCommand: class {},
-  killProcessTree: () => {},
-  wrapSpawn: (fn: unknown) => fn,
-  createAbortedCommand: () => ({}),
-  createFailedCommand: (err: string) => ({ preSpawnError: err }),
-  createAdoptedShellCommand: () => ({}),
-}))
-
-mock.module('../GlobTool/UI.js', () => ({
-  userFacingName: () => 'Glob',
-  getToolUseSummary: () => '',
-  renderToolUseMessage: () => null,
-  renderToolUseErrorMessage: () => null,
-  renderToolResultMessage: () => null,
-}))
-
-mock.module('./UI.js', () => ({
-  getToolUseSummary: () => '',
-  renderToolResultMessage: () => null,
-  renderToolUseErrorMessage: () => null,
-  renderToolUseMessage: () => null,
-}))
-
-const { coerceGrepInput } = await import('./GrepTool.js')
+import { describe, expect, test } from 'bun:test'
+import { coerceGrepInput } from './GrepTool.js'
 
 describe('2.1.292-2.1.295 GrepTool alignment', () => {
   test('#256 coerceGrepInput maps file_path to path and ignores repeated file_path', () => {

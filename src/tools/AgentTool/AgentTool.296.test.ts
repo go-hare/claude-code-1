@@ -1,21 +1,11 @@
-import { describe, expect, mock, test } from 'bun:test'
-
-mock.module('src/utils/ShellCommand.js', () => ({
-  ShellCommand: class {},
-  killProcessTree: () => {},
-  wrapSpawn: (fn: unknown) => fn,
-  createAbortedCommand: () => ({}),
-  createFailedCommand: (err: string) => ({ preSpawnError: err }),
-  createAdoptedShellCommand: () => ({}),
-}))
-
-const { AgentTool } = await import('./AgentTool.js')
-const {
+import { describe, expect, test } from 'bun:test'
+import { AgentTool } from './AgentTool.js'
+import {
   AUTO_COMPACT_WINDOW_MAX,
   AUTO_COMPACT_WINDOW_MIN,
   parseAutoCompactWindowFromFrontmatter,
   warnUnknownAgentFrontmatterKeys,
-} = await import('./loadAgentsDir.js')
+} from './loadAgentsDir.js'
 
 describe('2.1.292-2.1.296 AgentTool alignment', () => {
   test('#194 AgentTool inputSchema includes optional effort parameter', () => {

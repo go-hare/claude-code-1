@@ -138,9 +138,9 @@ describe('densable 2.1.289 As bashTaskDeliveryOutcomes', () => {
       join(import.meta.dir, '../../cli/print.ts'),
       join(import.meta.dir, '../../cli/print'),
     )
-    const engine = readFileSync(
+    const engine = readModuleTree(
       join(import.meta.dir, '../../QueryEngine.ts'),
-      'utf8',
+      join(import.meta.dir, '../../queryEngine'),
     )
     const pui = readFileSync(
       join(import.meta.dir, '../processUserInput/processUserInput.ts'),

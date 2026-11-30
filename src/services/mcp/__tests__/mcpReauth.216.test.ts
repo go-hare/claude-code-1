@@ -187,7 +187,10 @@ describe('mcp reauth signal + gate (densable 2.1.216 #19)', () => {
 
 describe('mcp reauth source contracts (densable QLu/ebe/eMu + t7r)', () => {
   test('auth.ts exports snapshot/eMu and emits on permanent refresh clear', () => {
-    const src = readFileSync(join(import.meta.dir, '../auth.ts'), 'utf8')
+    const src = [
+      readFileSync(join(import.meta.dir, '../auth/revocation.ts'), 'utf8'),
+      readFileSync(join(import.meta.dir, '../auth/provider.ts'), 'utf8'),
+    ].join('\n')
     expect(src).toContain('export async function snapshotMcpOAuthTokens')
     expect(src).toContain('export async function revokeReplacedMcpTokens')
     expect(src).toContain('export async function revokeTokensAtServer')

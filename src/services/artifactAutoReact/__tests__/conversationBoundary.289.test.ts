@@ -249,7 +249,10 @@ describe('F7e / Ktn / N9e / QAt call sites', () => {
 
   test('rewind QAt calls F7e only — not Ktn, not continuesConversation', () => {
     const src = readFileSync(
-      new URL('../../../screens/REPL.tsx', import.meta.url),
+      new URL(
+        '../../../screens/repl/useReplRewindAndActions.ts',
+        import.meta.url,
+      ),
       'utf8',
     )
     expect(src).toContain('noteArtifactConversationReset()')

@@ -7,7 +7,7 @@
  *   ENOCONN  — connect/error/parse/drop
  */
 
-import { connect } from 'net'
+import { Socket } from 'net'
 import { getControlSocketPath } from './bgWorker.js'
 import { jsonParse, jsonStringify } from '../utils/slowOperations.js'
 
@@ -32,18 +32,7 @@ export async function sendControlRequest(
   const timeout = opts?.timeoutMs ?? 5000
 
   return new Promise<ControlResponse>(resolve => {
-    let client: ReturnType<typeof connect>
-    try {
-      client = connect(socketPath)
-    } catch (err) {
-      resolve({
-        ok: false,
-        code: 'ENOCONN',
-        error: err instanceof Error ? err.message : String(err),
-      })
-      return
-    }
-
+    const client = new Socket()
     let responded = false
 
     const done = (resp: ControlResponse) => {
@@ -115,6 +104,16 @@ export async function sendControlRequest(
         }
       }
     })
+
+    try {
+      client.connect(socketPath)
+    } catch (err) {
+      done({
+        ok: false,
+        code: 'ENOCONN',
+        error: err instanceof Error ? err.message : String(err),
+      })
+    }
   })
 }
 

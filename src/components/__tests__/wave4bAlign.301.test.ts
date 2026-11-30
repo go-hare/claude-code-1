@@ -40,21 +40,24 @@ describe('Wave 4B 2.1.301 alignment', () => {
   })
 
   test('#869 REPL /rewind resets sentSkillNames and clears invokedSkills', () => {
-    const replSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../screens/REPL.tsx'),
+    const rewindSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../screens/repl/useReplRewindAndActions.ts'),
       'utf8',
     )
-    expect(replSrc).toContain('resetSentSkillNames()')
-    expect(replSrc).toContain('clearInvokedSkills(preservedAgentIds)')
+    expect(rewindSrc).toContain('resetSentSkillNames()')
+    expect(rewindSrc).toContain('clearInvokedSkills(preservedAgentIds)')
   })
 
   test('#655 REPL defers unparking held-back dialogs for one macrotask on draft submit', () => {
-    const replSrc = fs.readFileSync(
-      path.resolve(__dirname, '../../screens/REPL.tsx'),
+    const dialogSrc = fs.readFileSync(
+      path.resolve(
+        __dirname,
+        '../../screens/repl/useReplDialogAndElicitation.ts',
+      ),
       'utf8',
     )
-    expect(replSrc).toContain('heldBackReleasePending')
-    expect(replSrc).toContain('isDialogHeldBack')
+    expect(dialogSrc).toContain('heldBackReleasePending')
+    expect(dialogSrc).toContain('isDialogHeldBack')
   })
 
   test('#870 getResumedCompactBoundaryInfo extracts savedIn/leadsToSummary and Message shows in fullscreen when resumed', () => {

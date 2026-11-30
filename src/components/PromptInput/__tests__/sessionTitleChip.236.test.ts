@@ -92,15 +92,20 @@ describe('PromptInput wires gold FSh / $Ir / Notifications', () => {
   )
 
   test('REPL and ResumeConversation merge prev prideGradient (g8)', () => {
-    const repl = readFileSync(
-      join(import.meta.dir, '../../../screens/REPL.tsx'),
+    const replLifecycle = readFileSync(
+      join(
+        import.meta.dir,
+        '../../../screens/repl/useReplSessionLifecycle.tsx',
+      ),
       'utf8',
     )
     const resume = readFileSync(
       join(import.meta.dir, '../../../screens/ResumeConversation.tsx'),
       'utf8',
     )
-    expect(repl).toContain('prev.standaloneAgentContext?.prideGradient')
+    expect(replLifecycle).toContain(
+      'prev.standaloneAgentContext?.prideGradient',
+    )
     expect(resume).toContain('prev.standaloneAgentContext?.prideGradient')
   })
 

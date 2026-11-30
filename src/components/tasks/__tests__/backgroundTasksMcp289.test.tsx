@@ -41,7 +41,9 @@ describe('BackgroundTasksDialog 2.1.289 mcp_task & S4-11 alignment', () => {
     expect(dialogSrc).toContain("source: 'user'");
 
     expect(mcpDetailSrc).toContain('title="MCP task"');
-    expect(mcpDetailSrc).toContain('waiting for your answer in the elicitation dialog');
+    // Official 2.1.325 (#2307/#2367): distinguishes openQuestion vs waiting for the server
+    expect(mcpDetailSrc).toContain('the server is waiting for your answer');
+    expect(mcpDetailSrc).toContain('waiting for the server');
     expect(mcpDetailSrc).toContain('runs on the server; survives exiting this session');
     expect(mcpDetailSrc).toContain('sanitizeMcpTaskText');
     expect(mcpDetailSrc).toContain('sanitizeMcpTaskId');

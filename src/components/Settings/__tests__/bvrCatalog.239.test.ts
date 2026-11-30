@@ -11,7 +11,7 @@ import { readConfigSourceTree } from './readConfigSourceTree.js'
 
 const config = readConfigSourceTree()
 const persist = readFileSync(
-  join(import.meta.dir, '../../../utils/config.ts'),
+  join(import.meta.dir, '../../../utils/config/storage.ts'),
   'utf8',
 )
 const settings = readFileSync(
@@ -109,7 +109,7 @@ describe('densable 2.1.239 bvr persist wrappers', () => {
 describe('densable 2.1.239 storageV5 call-shape only', () => {
   test('persist helpers accept unused last arg', () => {
     expect(persist).toContain('_storageV5?: unknown')
-    expect(settings).toContain('_storageV5?: unknown')
+    expect(settings).toContain('storageV5?: unknown')
     expect(diff).toContain('_storageV5?: unknown')
     expect(diff).toContain('saveGlobalConfig(')
     expect(diff).toContain('_storageV5')

@@ -42,7 +42,7 @@ const remoteCore = readFileSync(
   'utf8',
 )
 const configSrc = readFileSync(
-  join(import.meta.dir, '../../utils/config.ts'),
+  join(import.meta.dir, '../../utils/config/schema.ts'),
   'utf8',
 )
 const createSessionSrc = readFileSync(

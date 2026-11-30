@@ -23,11 +23,14 @@ import {
   type CachedSchema,
 } from '../toolSchemaCache.js'
 
+import { readAuthSourceTree, readAuthSubmodule } from './readAuthSourceTree.js'
+
 const cacheSrc = readFileSync(
   join(import.meta.dir, '../toolSchemaCache.ts'),
   'utf8',
 )
-const authSrc = readFileSync(join(import.meta.dir, '../auth.ts'), 'utf8')
+const authTreeSrc = readAuthSourceTree()
+const oauthTokensSrc = readAuthSubmodule('oauthTokens.ts')
 const logoutSrc = readFileSync(
   join(import.meta.dir, '../../commands/logout/logout.tsx'),
   'utf8',
@@ -170,14 +173,14 @@ describe('densable 2.1.248 #8 Ip fold', () => {
 
 describe('densable 2.1.248 #8 oauth-save / logout callers', () => {
   test('auth.ts save uses Ip / dropInFlight, not always IW', () => {
-    expect(authSrc).toContain('Ip()')
-    expect(authSrc).toContain('dropInFlight')
-    expect(authSrc).toContain('lY(),Ip()')
-    expect(authSrc).not.toContain('clearToolSchemaCache()')
-    expect(authSrc).not.toContain('clearBetasCaches()')
-    const save = authSrc.slice(
-      authSrc.indexOf('export function saveOAuthTokensIfNeeded'),
-      authSrc.indexOf('export function getActiveProfileAccessToken'),
+    expect(oauthTokensSrc).toContain('Ip()')
+    expect(oauthTokensSrc).toContain('dropInFlight')
+    expect(oauthTokensSrc).toContain('lY(),Ip()')
+    expect(authTreeSrc).not.toContain('clearToolSchemaCache()')
+    expect(authTreeSrc).not.toContain('clearBetasCaches()')
+    const save = oauthTokensSrc.slice(
+      oauthTokensSrc.indexOf('export function saveOAuthTokensIfNeeded'),
+      oauthTokensSrc.indexOf('export function getActiveProfileAccessToken'),
     )
     expect(save).toContain('Ip()')
     expect(save).not.toContain('clearToolSchemaCache')

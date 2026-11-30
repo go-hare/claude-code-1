@@ -17,20 +17,39 @@ function readModuleTree(entryPath: string, subDir: string): string {
 
 describe('Wave 3 cross-file wiring (#969, #1170, #984, costMetadataPusher)', () => {
   test('src/cli/print.ts declares costMetadataPusher inside runHeadlessStreaming and wires #969', () => {
-    const src = readModuleTree(
-      join(ROOT, 'src/cli/print.ts'),
-      join(ROOT, 'src/cli/print'),
+    const streamingSrc = readFileSync(
+      join(ROOT, 'src/cli/print/streamingSession.ts'),
+      'utf8',
     )
-    const streamingIdx = src.indexOf('function runHeadlessStreaming')
+    const streamingIdx = streamingSrc.indexOf('function runHeadlessStreaming')
     expect(streamingIdx).toBeGreaterThan(-1)
-    const streamingBody = src.slice(streamingIdx)
+    const streamingBody = streamingSrc.slice(streamingIdx)
     expect(streamingBody).toContain(
       'const costMetadataPusher = new CostMetadataPusher(',
     )
-    expect(streamingBody).toContain('costMetadataPusher.pushIfChanged()')
     expect(streamingBody).toContain('setBackgroundCeilingProvider(')
     expect(streamingBody).toContain('setSpawnedTurnTakenCallback(')
-    expect(streamingBody).toContain('markSessionStoppedForPluginInput()')
+    expect(streamingBody).toContain('startControlInputLoop(streamCtx)')
+
+    const turnDrainSrc = readFileSync(
+      join(ROOT, 'src/cli/print/turnDrain.ts'),
+      'utf8',
+    )
+    expect(turnDrainSrc).toContain(
+      'streamCtx.costMetadataPusher.pushIfChanged()',
+    )
+
+    const controlLoopSrc = readFileSync(
+      join(ROOT, 'src/cli/print/controlLoop.ts'),
+      'utf8',
+    )
+    expect(controlLoopSrc).toContain('markSessionStoppedForPluginInput()')
+
+    const remoteHandlersSrc = readFileSync(
+      join(ROOT, 'src/cli/print/remoteAndSessionControlHandlers.ts'),
+      'utf8',
+    )
+    expect(remoteHandlersSrc).toContain('markSessionStoppedForPluginInput()')
   })
 
   test('src/query.ts #984 uses shouldSuppressInterruptionMessage instead of missing hasImmediateInterruptionMessage', () => {

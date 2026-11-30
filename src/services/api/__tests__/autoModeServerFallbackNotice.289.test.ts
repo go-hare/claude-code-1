@@ -18,8 +18,8 @@ describe('autoModeClassifierBillingNoticeCopy (B5t)', () => {
       "We're changing auto mode to no longer charge for classifier requests in Claude Code.",
     )
     expect(copy.paragraphs[0]).toContain('204.44.121.220:8413')
-    expect(copy.paragraphs[1]).toContain(
-      'Nothing breaks: auto mode keeps working',
+    expect(copy.paragraphs[1]).toBe(
+      'Auto mode works for now, and its classifier requests are billed as before. An upcoming release removes this fallback. In sessions like this one, each checked action will then be asked about or denied.',
     )
     expect(copy.paragraphs[2]).toBe(
       `To fix it and access the new version of auto mode, ask your gateway to implement: ${AUTO_MODE_CLASSIFIER_BILLING_DOCS_URL}`,

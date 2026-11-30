@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import {
@@ -108,10 +108,24 @@ describe('omitClaudeMd densable 2.1.283 Fl subagent vs main', () => {
     )
     expect(runAgent).not.toContain('tengu_slim_subagent_claudemd')
 
-    const queryEngine = readFileSync(join(ROOT, 'src/QueryEngine.ts'), 'utf8')
+    const qeDir = join(ROOT, 'src/queryEngine')
+    const queryEngine = [
+      readFileSync(join(ROOT, 'src/QueryEngine.ts'), 'utf8'),
+      ...readdirSync(qeDir)
+        .filter(f => f.endsWith('.ts') && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(qeDir, f), 'utf8')),
+    ].join('\n')
     expect(queryEngine).not.toContain('managedInstructionsOnly')
 
-    const repl = readFileSync(join(ROOT, 'src/screens/REPL.tsx'), 'utf8')
+    const replDir = join(ROOT, 'src/screens/repl')
+    const repl = [
+      readFileSync(join(ROOT, 'src/screens/REPL.tsx'), 'utf8'),
+      ...readdirSync(replDir)
+        .filter(f => /\.tsx?$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(replDir, f), 'utf8')),
+    ].join('\n')
     expect(repl).not.toContain('managedInstructionsOnly')
   })
 

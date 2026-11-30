@@ -1,24 +1,5 @@
-import { describe, expect, mock, test } from 'bun:test'
-
-mock.module('src/utils/ShellCommand.js', () => ({
-  ShellCommand: class {},
-  killProcessTree: () => {},
-  wrapSpawn: (fn: unknown) => fn,
-  createAbortedCommand: () => ({}),
-  createFailedCommand: (err: string) => ({ preSpawnError: err }),
-  createAdoptedShellCommand: () => ({}),
-}))
-
-mock.module('./UI.js', () => ({
-  getToolUseSummary: () => '',
-  renderToolResultMessage: () => null,
-  renderToolUseErrorMessage: () => null,
-  renderToolUseMessage: () => null,
-  renderToolUseTag: () => null,
-  userFacingName: () => 'Read',
-}))
-
-const { coerceFileReadInput, FileReadTool } = await import('./FileReadTool.js')
+import { describe, expect, test } from 'bun:test'
+import { coerceFileReadInput, FileReadTool } from './FileReadTool.js'
 
 describe('2.1.292-2.1.296 FileReadTool alignment', () => {
   test('#421 empty or whitespace-only pages parameter is treated as omitted', () => {

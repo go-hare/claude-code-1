@@ -158,7 +158,10 @@ describe('permissions.blockReadsOutsideWorkingDirectories (2.1.283)', () => {
   })
 
   test('gold qWn: served ask is gated on settingsHaveBlockReadsOutsideWorkingDirectories', () => {
-    const src = readFileSync(join(import.meta.dir, '../filesystem.ts'), 'utf8')
+    const src = readFileSync(
+      join(import.meta.dir, '../filesystem/workingDirectories.ts'),
+      'utf8',
+    )
     expect(src).toContain('!settingsHaveBlockReadsOutsideWorkingDirectories()')
     expect(src).toContain("circuitBreaker: 'outsideReadsBlocked'")
     expect(src).toContain('context.servedCall === true')
@@ -471,7 +474,10 @@ describe('permissions.blockReadsOutsideWorkingDirectories (2.1.283)', () => {
   })
 
   test('gold lke skips realpath for originalCwd, not getCwd after /cd', () => {
-    const src = readFileSync(join(import.meta.dir, '../filesystem.ts'), 'utf8')
+    const src = readFileSync(
+      join(import.meta.dir, '../filesystem/workingDirectories.ts'),
+      'utf8',
+    )
     expect(src).toContain('isEvalConfined() && path === getOriginalCwd()')
     expect(src).not.toContain('path === getCwd()')
     const prev = process.env.CLAUDE_CODE_EVAL_CONFINED

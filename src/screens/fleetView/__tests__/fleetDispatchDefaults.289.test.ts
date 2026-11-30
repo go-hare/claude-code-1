@@ -1,13 +1,24 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
+import * as realGrowthbook from '../../../services/analytics/growthbook.js'
+
+const growthbookSnap = snapshotModuleExports(realGrowthbook)
 
 mock.module('../../../services/analytics/growthbook.js', () => ({
+  ...growthbookSnap,
   getFeatureValue_CACHED_MAY_BE_STALE: (
     _feature: string,
     defaultValue: unknown,
   ) => defaultValue,
 }))
+
+afterAll(() => {
+  mock.module('../../../services/analytics/growthbook.js', () => ({
+    ...growthbookSnap,
+  }))
+})
 
 import {
   demoteInheritedPermissionMode,

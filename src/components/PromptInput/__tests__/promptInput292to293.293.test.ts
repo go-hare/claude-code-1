@@ -82,7 +82,7 @@ describe('Wave 4B #196, #262, #310, #312, #314, #315, #316, #384 alignments', ()
 
   test('#310 REPL 10s defer timer checks unsent input and pending question', () => {
     const src = readFileSync(
-      join(import.meta.dir, '../../../screens/REPL.tsx'),
+      join(import.meta.dir, '../../../screens/repl/useReplLeftArrowAgents.ts'),
       'utf-8',
     )
     expect(src).toContain('tengu_defer_cap_cancelled_draft')

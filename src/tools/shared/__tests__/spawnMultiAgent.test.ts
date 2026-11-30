@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from 'bun:test'
 import {
   chmodSync,
   mkdirSync,
@@ -8,7 +16,11 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { generateUniqueTeammateName, spawnTeammate } from '../spawnMultiAgent'
+import type { ToolUseContext } from 'src/Tool.js'
+import * as realRegistry from 'src/utils/swarm/backends/registry.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
+
+const registrySnap = snapshotModuleExports(realRegistry)
 
 let tempHome: string
 let previousConfigDir: string | undefined
@@ -48,6 +60,7 @@ mock.module('src/utils/swarm/backends/registry.js', () => {
   }
 
   return {
+    ...registrySnap,
     getTeammateExecutor: async () => executor,
     getInProcessBackend: () => executor,
     detectAndGetBackend: async () => ({
@@ -71,6 +84,16 @@ mock.module('src/utils/swarm/backends/registry.js', () => {
     }),
   }
 })
+
+afterAll(() => {
+  mock.module('src/utils/swarm/backends/registry.js', () => ({
+    ...registrySnap,
+  }))
+})
+
+const { generateUniqueTeammateName, spawnTeammate } = await import(
+  '../spawnMultiAgent'
+)
 
 function writeTeamConfig(teamName: string): string {
   const teamDir = join(tempHome, 'teams', teamName)
@@ -318,7 +341,7 @@ describe('spawnTeammate', () => {
     expect(spawnCalls).toHaveLength(0)
   })
 
-  test('rolls back spawned teammate when team file persistence fails', async () => {
+  test('fails before spawning when pre-spawn team file reservation fails (2.1.331 atomic reserve)', async () => {
     const configPath = writeTeamConfig('alpha')
     const { context, getState } = createContext()
     chmodSync(configPath, 0o444)
@@ -338,6 +361,46 @@ describe('spawnTeammate', () => {
       chmodSync(configPath, 0o644)
     }
 
+    expect(spawnCalls).toHaveLength(0)
+    expect(killCalls).toEqual([])
+    expect(terminateCalls).toEqual([])
+    expect(getState().teamContext?.teammates?.['worker@alpha']).toBeUndefined()
+    const persisted = JSON.parse(readFileSync(configPath, 'utf-8')) as {
+      members: Array<{ agentId: string }>
+    }
+    expect(
+      persisted.members.some(member => member.agentId === 'worker@alpha'),
+    ).toBe(false)
+  })
+
+  test('rolls back spawned teammate and reserved member when post-spawn registration fails', async () => {
+    const configPath = writeTeamConfig('alpha')
+    const { context, getState } = createContext()
+    const realSetAppState = context.setAppState
+    let failFirstSet = true
+    const failingContext = {
+      ...context,
+      setAppState: (updater: Parameters<typeof realSetAppState>[0]) => {
+        if (failFirstSet) {
+          failFirstSet = false
+          throw new Error('simulated post-spawn AppState failure')
+        }
+        realSetAppState(updater)
+      },
+    }
+
+    await expect(
+      spawnTeammate(
+        {
+          name: 'worker',
+          prompt: 'do work',
+          team_name: 'alpha',
+        },
+        failingContext as unknown as ToolUseContext,
+      ),
+    ).rejects.toThrow('simulated post-spawn AppState failure')
+
+    expect(spawnCalls).toHaveLength(1)
     expect(killCalls).toEqual(['worker@alpha'])
     expect(terminateCalls).toEqual([])
     expect(getState().teamContext?.teammates?.['worker@alpha']).toBeUndefined()

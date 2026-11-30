@@ -397,21 +397,33 @@ describe('Official 2.1.328 regression fixes (Agent 2)', () => {
   })
 
   test('D-P0-1 + D-P1-3: s9o findRejectedBetaHeaders runs before d9o decideContext1mBetaRetry, excludes context-1m from generic stripping, and Bedrock extra body betas respect both refusal latch and strippedBedrockBetas', () => {
-    const claudeSrc = readModuleTree(
-      join(ROOT, 'src/services/api/claude.ts'),
-      join(ROOT, 'src/services/api/claude'),
+    const apiErrorAdaptationSrc = readFileSync(
+      join(ROOT, 'src/services/api/claude/apiErrorAdaptation.ts'),
+      'utf8',
     )
-    const decideIdx = claudeSrc.indexOf('decideContext1mBetaRetry({')
-    const rejectedIdx = claudeSrc.indexOf('findRejectedBetaHeaders(')
+    const requestParamsBuilderSrc = readFileSync(
+      join(ROOT, 'src/services/api/claude/requestParamsBuilder.ts'),
+      'utf8',
+    )
+    const decideIdx = apiErrorAdaptationSrc.indexOf(
+      'decideContext1mBetaRetry({',
+    )
+    const rejectedIdx = apiErrorAdaptationSrc.indexOf(
+      'findRejectedBetaHeaders(',
+    )
     expect(decideIdx).toBeGreaterThan(-1)
     expect(rejectedIdx).toBeGreaterThan(-1)
     // Official 2.1.328 N9o = [..., s9o, OTe, d9o, ...]: findRejectedBetaHeaders BEFORE decideContext1mBetaRetry
     expect(rejectedIdx).toBeLessThan(decideIdx)
-    expect(claudeSrc).toContain(
-      'lastRequestBedrockBetas.includes(CONTEXT_1M_BETA_HEADER)',
+    expect(apiErrorAdaptationSrc).toContain(
+      'state.lastRequestBedrockBetas.includes(CONTEXT_1M_BETA_HEADER)',
     )
-    expect(claudeSrc).toContain('.filter(b => b !== CONTEXT_1M_BETA_HEADER)')
-    expect(claudeSrc).toContain('!strippedBedrockBetas.has(b)')
+    expect(apiErrorAdaptationSrc).toContain(
+      '.filter(b => b !== CONTEXT_1M_BETA_HEADER)',
+    )
+    expect(requestParamsBuilderSrc).toContain(
+      '!state.strippedBedrockBetas.has(b)',
+    )
 
     process.env.CLAUDE_CODE_USE_BEDROCK = '1'
     clearBetasCaches()

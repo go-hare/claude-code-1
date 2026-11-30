@@ -151,7 +151,7 @@ describe('densable 2.1.248 Vk → registerPreExitFlush callers', () => {
   })
 
   test('saveCurrentProjectConfig / saveCurrentSessionCosts accept storageV5 slot', () => {
-    const config = src('../config.ts')
+    const config = src('../config/project.ts')
     expect(config).toContain('_storageV5?: unknown')
     const tracker = src('../../cost-tracker.ts')
     expect(tracker).toContain('_storageV5?: unknown')

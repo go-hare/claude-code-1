@@ -1,8 +1,12 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
 import sharp from 'sharp'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+import * as realProxy from '../../utils/proxy.js'
+
+const proxySnap = snapshotModuleExports(realProxy)
 
 mock.module('../../utils/proxy.js', () => ({
-  getFetchOptions: () => ({}),
+  ...proxySnap,
   getProxyFetchOptions: () => ({}),
   getProxyUrl: () => undefined,
   getNoProxy: () => undefined,
@@ -21,6 +25,10 @@ mock.module('../../utils/proxy.js', () => ({
   shouldDisableFetchTimeoutForBodyIdle: () => false,
   AWS_SDK_REQUEST_TIMEOUT_MS: 30_000,
 }))
+
+afterAll(() => {
+  mock.module('../../utils/proxy.js', () => ({ ...proxySnap }))
+})
 
 const {
   isHeadlessCronLoading,

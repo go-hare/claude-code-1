@@ -45,9 +45,11 @@ describe('densable 2.1.251 #20 odn shouldRetry arms', () => {
     const odnMarker = odn.indexOf('densable odn:')
     expect(odnMarker).toBeGreaterThan(-1)
     const afterOdn = odn.slice(odnMarker)
-    const alAt = afterOdn.indexOf(
-      'isHostAuthTokenRefreshAvailable() && error.status === 401',
-    )
+    const alMatch =
+      /isHostAuthTokenRefreshAvailable\(\)\s*&&\s*\(\s*error\.status === 401 \|\| error\.status === 403\s*\)/.exec(
+        afterOdn,
+      )
+    const alAt = alMatch?.index ?? -1
     const headerAt = afterOdn.indexOf("headers?.get('x-should-retry')")
     expect(alAt).toBeGreaterThan(-1)
     expect(headerAt).toBeGreaterThan(alAt)

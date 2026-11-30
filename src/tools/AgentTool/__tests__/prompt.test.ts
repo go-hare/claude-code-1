@@ -50,9 +50,10 @@ describe('prompt.ts densable 2.1.289 kLo lock', () => {
     expect(promptSource).toContain('!isInProcessTeammate()')
   })
 
-  test('gold Se&&!w: background-by-default is gated off when Yne product overlay is on', () => {
+  test('gold Se&&!w: background-by-default is gated off when IFt force-async overlay is on (2.1.302 #925)', () => {
     expect(promptSource).toContain('isForkSubagentProductEnabled()')
-    expect(promptSource).toContain('backgroundAvailable && !forkProductEnabled')
+    expect(promptSource).toContain('isForkSubagentForceAsyncEnabled()')
+    expect(promptSource).toContain('backgroundAvailable && !forkForceAsync')
   })
 
   test('kLo ye Example usage lands ship-audit fork after When to fork', () => {

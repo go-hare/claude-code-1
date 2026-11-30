@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { hookJSONOutputSchema } from '../../../types/hooks.js'
 import { findUnresolvedDeferredToolUse } from '../../../utils/queryHelpers.js'
@@ -34,10 +34,14 @@ const TOOL_EXEC = readFileSync(
   'utf8',
 )
 const QUERY = readFileSync(join(import.meta.dir, '../../../query.ts'), 'utf8')
-const QUERY_ENGINE = readFileSync(
-  join(import.meta.dir, '../../../QueryEngine.ts'),
-  'utf8',
-)
+const QUERY_ENGINE_DIR = join(import.meta.dir, '../../../queryEngine')
+const QUERY_ENGINE = [
+  readFileSync(join(import.meta.dir, '../../../QueryEngine.ts'), 'utf8'),
+  ...readdirSync(QUERY_ENGINE_DIR)
+    .filter(f => f.endsWith('.ts') && !f.includes('.test.'))
+    .sort()
+    .map(f => readFileSync(join(QUERY_ENGINE_DIR, f), 'utf8')),
+].join('\n')
 const PRINT = readFileSync(
   join(import.meta.dir, '../../../cli/print.ts'),
   'utf8',
@@ -147,7 +151,7 @@ describe('densable 2.1.239 #28 PreToolUse defer + same-trace resume', () => {
 
   test('QueryEngine JNs uses constructor deferredToolUse not message scan', () => {
     expect(QUERY_ENGINE).toContain('deferredToolUse: configDeferredToolUse')
-    expect(QUERY_ENGINE).toContain('this.hasHandledDeferredToolUse')
+    expect(QUERY_ENGINE).toContain('state.hasHandledDeferredToolUse')
     expect(QUERY_ENGINE).toContain(
       'let deferredThisTurn: HookDeferredToolAttachment | undefined',
     )
@@ -155,6 +159,9 @@ describe('densable 2.1.239 #28 PreToolUse defer + same-trace resume', () => {
     expect(QUERY_ENGINE).toContain('const deferredAtEnd = deferredThisTurn')
     expect(QUERY_ENGINE).not.toContain(
       'findUnresolvedDeferredToolUse(this.mutableMessages)',
+    )
+    expect(QUERY_ENGINE).not.toContain(
+      'findUnresolvedDeferredToolUse(state.mutableMessages)',
     )
   })
 

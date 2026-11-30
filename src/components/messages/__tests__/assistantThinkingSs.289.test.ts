@@ -85,9 +85,10 @@ describe('gold thinking Ss paint', () => {
   })
 
   test('absorb stamps leftoverEm summary unconditionally like gold Spn', async () => {
-    const absorb = await Bun.file(
+    const absorb = readModuleTree(
       join(ROOT, 'src/utils/collapseReadSearch.ts'),
-    ).text()
+      join(ROOT, 'src/utils/collapseReadSearch'),
+    )
     expect(absorb).toContain(
       'if (summary) group.latestThinkingSummary = summary',
     )
@@ -144,9 +145,10 @@ describe('gold thinking Ss paint', () => {
     expect(src).not.toContain('isActiveGroup === true && thoughtForMs > 0')
     expect(src).toContain('LeftoverThoughtClock')
     expect(src).toContain('leftoverZcMs')
-    const absorb = await Bun.file(
+    const absorb = readModuleTree(
       join(ROOT, 'src/utils/collapseReadSearch.ts'),
-    ).text()
+      join(ROOT, 'src/utils/collapseReadSearch'),
+    )
     expect(absorb).toContain('function leftoverSpn')
     expect(absorb).toContain('s.blank')
     expect(absorb).toContain('function leftoverDve')
@@ -176,7 +178,10 @@ describe('gold thinking Ss paint', () => {
     expect(runner).toContain('setRetryStatus: status =>')
     expect(runner).toContain('setRetryStatus: undefined')
     expect(runner).not.toContain('leftoverCompactPhn')
-    const engine = await Bun.file(join(ROOT, 'src/QueryEngine.ts')).text()
+    const engine = readModuleTree(
+      join(ROOT, 'src/QueryEngine.ts'),
+      join(ROOT, 'src/queryEngine'),
+    )
     expect(engine).toContain('leftoverIhrStartXe')
     expect(engine).toContain('leftoverIhr.main')
     expect(engine).toContain('setRetryStatus: leftoverIhrSdkRetry')

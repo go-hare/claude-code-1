@@ -18,7 +18,7 @@
  * serverPluginId (attribution copy).
  */
 import { describe, expect, test } from 'bun:test'
-import { readdirSync, readFileSync } from 'fs'
+import { readFileSync } from 'fs'
 import { join } from 'path'
 import { plural } from '../../stringUtils.js'
 
@@ -71,25 +71,35 @@ describe('/reload-plugins skills/*/SKILL.md (2.1.246 #22)', () => {
     expect(refreshSrc).toContain(
       'if (applyStagedInstalls) clearPluginCacheExclusions()',
     )
-    expect(reloadSrc).toContain('applyStagedInstalls: false')
+    // Official 2.1.299 #646: /reload-plugins applies staged installs by default
+    expect(reloadSrc).toContain(
+      'await refreshActivePlugins(context.setAppState)',
+    )
+    expect(reloadSrc).not.toContain('applyStagedInstalls: false')
     const sessionEngineSrc = readFileSync(
       join(import.meta.dir, '../../../screens/repl/SessionEngine.ts'),
       'utf8',
     )
     expect(sessionEngineSrc).toContain('applyStagedInstalls: false')
-    const printDir = join(import.meta.dir, '../../../cli/print')
-    const printSrc = [
-      readFileSync(join(import.meta.dir, '../../../cli/print.ts'), 'utf8'),
-      ...readdirSync(printDir)
-        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
-        .sort()
-        .map(f => readFileSync(join(printDir, f), 'utf8')),
-    ].join('\n')
-    expect(printSrc).toContain(
-      'reloadPlugins: async () => {\n                      await refreshActivePlugins(setAppState, {\n                        applyStagedInstalls: false,',
+    const remoteControlSrc = readFileSync(
+      join(
+        import.meta.dir,
+        '../../../cli/print/remoteAndSessionControlHandlers.ts',
+      ),
+      'utf8',
     )
-    expect(printSrc).toContain(
-      'const r = await refreshActivePlugins(setAppState, {\n                applyStagedInstalls: false,',
+    const mcpWorkspaceControlSrc = readFileSync(
+      join(
+        import.meta.dir,
+        '../../../cli/print/mcpAndWorkspaceControlHandlers.ts',
+      ),
+      'utf8',
+    )
+    expect(remoteControlSrc).toContain(
+      'reloadPlugins: async () => {\n              await refreshActivePlugins(streamCtx.setAppState, {\n                applyStagedInstalls: false,',
+    )
+    expect(mcpWorkspaceControlSrc).toContain(
+      'const r = await refreshActivePlugins(streamCtx.setAppState, {\n        applyStagedInstalls: false,',
     )
   })
 

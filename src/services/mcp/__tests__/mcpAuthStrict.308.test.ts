@@ -1,32 +1,31 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { McpCredentialStoreUnavailableError } from '../connectionHelpers.js'
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
+import * as secureStorageMod from '../../../utils/secureStorage/index.js'
 import {
-  McpCredentialStoreUnavailableError as SecureStorageMcpCredentialStoreUnavailableError,
   SECURE_STORAGE_READ_FAILED,
   type SecureStorage,
 } from '../../../utils/secureStorage/types.js'
-
-let mockStorage: SecureStorage
-
-mock.module('../../../utils/secureStorage/index.js', () => ({
-  getSecureStorage: () => mockStorage,
-  SECURE_STORAGE_READ_FAILED,
-  McpCredentialStoreUnavailableError:
-    SecureStorageMcpCredentialStoreUnavailableError,
-}))
-
-const {
+import {
   ClaudeAuthProvider,
   getServerKey,
   resetCredentialStoreStrictProbeState,
-} = await import('../auth.js')
+} from '../auth.js'
+import { McpCredentialStoreUnavailableError } from '../connectionHelpers.js'
+
+let mockStorage: SecureStorage
 
 describe('Wave 3 #1078 mcp/auth.ts readAsyncStrict & McpCredentialStoreUnavailableError', () => {
+  let storageSpy: ReturnType<typeof spyOn> | undefined
+
   beforeEach(() => {
     resetCredentialStoreStrictProbeState()
+    storageSpy = spyOn(secureStorageMod, 'getSecureStorage').mockImplementation(
+      () => mockStorage,
+    )
   })
 
   afterEach(() => {
+    storageSpy?.mockRestore()
+    storageSpy = undefined
     resetCredentialStoreStrictProbeState()
   })
 

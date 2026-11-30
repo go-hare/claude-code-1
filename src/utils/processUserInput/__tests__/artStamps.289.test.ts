@@ -231,7 +231,14 @@ describe('densable 2.1.289 art stamp plumbing', () => {
   })
 
   test('QueryEngine ask/submitMessage thread Art stamps', () => {
-    const qe = readFileSync(join(ROOT, 'src/QueryEngine.ts'), 'utf8')
+    const qeDir = join(ROOT, 'src/queryEngine')
+    const qe = [
+      readFileSync(join(ROOT, 'src/QueryEngine.ts'), 'utf8'),
+      ...readdirSync(qeDir)
+        .filter(f => f.endsWith('.ts') && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(qeDir, f), 'utf8')),
+    ].join('\n')
     expect(qe).toContain('pollEventDelivery:')
     expect(qe).toContain('skipSkillPermissionReset')
     expect(qe).toContain('stampQueueSkipAttachments')

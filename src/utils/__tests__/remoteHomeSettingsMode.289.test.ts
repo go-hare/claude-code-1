@@ -61,7 +61,10 @@ describe('densable 2.1.289 remoteHomeSettingsMode', () => {
   })
 
   test('gcn confirms with lZt disk re-read, not the memory cache', () => {
-    const src = readFileSync(join(root, 'utils/config.ts'), 'utf8')
+    const src = readFileSync(
+      join(root, 'utils/config/remoteHomeSettings.ts'),
+      'utf8',
+    )
     const persist = src.slice(
       src.indexOf('export async function persistRemoteHomeSettingsMode'),
     )

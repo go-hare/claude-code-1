@@ -12,6 +12,18 @@ const engine = readFileSync(
   new URL('../QueryEngine.ts', import.meta.url),
   'utf8',
 )
+const typesSrc = readFileSync(
+  new URL('../queryEngine/types.ts', import.meta.url),
+  'utf8',
+)
+const turnPrepSrc = readFileSync(
+  new URL('../queryEngine/turnPreparation.ts', import.meta.url),
+  'utf8',
+)
+const streamLoopSrc = readFileSync(
+  new URL('../queryEngine/turnStreamLoop.ts', import.meta.url),
+  'utf8',
+)
 const printDir = fileURLToPath(new URL('../cli/print', import.meta.url))
 const printSrc = [
   readFileSync(new URL('../cli/print.ts', import.meta.url), 'utf8'),
@@ -23,12 +35,12 @@ const printSrc = [
 
 describe('QueryEngine session bag', () => {
   test('both tool contexts keep the engine bag and pinned credentials', () => {
-    const contexts = engine.split('processUserInputContext').length - 1
+    const contexts = turnPrepSrc.split('processUserInputContext').length - 1
     expect(contexts).toBeGreaterThanOrEqual(2)
-    const bag = engine.match(/toolState: this\.sessionToolState/g) ?? []
+    const bag = turnPrepSrc.match(/toolState: state\.sessionToolState/g) ?? []
     const creds =
-      engine.match(
-        /toolState: this\.sessionToolState,\n {6}credentials: headlessCredentials\(this\.config\.credentials\)/g,
+      turnPrepSrc.match(
+        /toolState: state\.sessionToolState,\n {4}credentials: headlessCredentials\(state\.config\.credentials\)/g,
       ) ?? []
     expect(bag).toHaveLength(2)
     expect(creds).toHaveLength(2)
@@ -45,18 +57,20 @@ describe('QueryEngine session bag', () => {
     const head = printSrc.slice(ctor, end)
     expect(head).toContain('toolState: sessionToolState,')
     expect(head).toContain('taskRegistry: sessionTaskRegistry,')
-    expect(engine).toContain('toolState?: ToolStateSlots')
-    expect(engine).toContain("credentials?: ToolUseContext['credentials']")
+    expect(typesSrc).toContain('toolState?: ToolStateSlots')
+    expect(typesSrc).toContain("credentials?: ToolUseContext['credentials']")
   })
 
   test('active_goal applies AppState only (gold worker, no idle cancel)', () => {
-    const block = engine.slice(
-      engine.indexOf("case 'active_goal'"),
-      engine.indexOf("case 'assistant'"),
-    )
+    const start = streamLoopSrc.indexOf("case 'active_goal'")
+    const end = streamLoopSrc.indexOf("case 'assistant'")
+    expect(start).toBeGreaterThan(-1)
+    expect(end).toBeGreaterThan(start)
+    const block = streamLoopSrc.slice(start, end)
     expect(block).toContain('setAppState')
     expect(block).toContain('activeGoal: value')
     expect(block).not.toContain('cancelPendingGoalIdleCheckin')
     expect(engine).not.toContain("from './services/goal/goalIdleCheckin.js'")
+    expect(streamLoopSrc).not.toContain('goalIdleCheckin')
   })
 })

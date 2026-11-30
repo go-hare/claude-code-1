@@ -79,7 +79,7 @@ describe('Group 3 314 alignment tests', () => {
 
   test('#1384 collapseReadSearch pops non-tail errored/not-run Bash calls and deducts bashCount', () => {
     const collapseSrc = readFileSync(
-      join(SRC_ROOT, 'utils/collapseReadSearch.ts'),
+      join(SRC_ROOT, 'utils/collapseReadSearch/collapseGroups.ts'),
       'utf8',
     )
     expect(collapseSrc).toContain('currentGroup.messages.splice(matchIdx, 1)')
@@ -151,8 +151,11 @@ describe('Group 3 314 alignment tests', () => {
     expect(hookSrc).toContain('tengu_push_notif_upsell_notification_shown')
     expect(hookSrc).toContain('tengu_rc_upsell_notification_shown')
 
-    const replSrc = readFileSync(join(SRC_ROOT, 'screens/REPL.tsx'), 'utf8')
-    expect(replSrc).toContain(
+    const spinnerReplSrc = readFileSync(
+      join(SRC_ROOT, 'screens/repl/useReplStreamingAndSpinner.ts'),
+      'utf8',
+    )
+    expect(spinnerReplSrc).toContain(
       'useIdleUpsellNotification(isLoading, lastQueryCompletionTime)',
     )
   })

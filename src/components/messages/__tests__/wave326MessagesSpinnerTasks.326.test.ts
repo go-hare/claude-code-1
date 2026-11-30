@@ -251,20 +251,55 @@ describe('Wave 326 Group 4B — Messages / Spinner / Tasks / REPL', () => {
 
   test('#20/#40/#53/#112/#117/#131/#205/#214/#250/#257/#297/#336/#350 REPL & UI wiring', () => {
     const replSrc = readFileSync(join(ROOT, 'src/screens/REPL.tsx'), 'utf8')
-    expect(replSrc).toContain('subscribeSettingsFileErrorNotices')
-    expect(replSrc).toContain('AUTO_CONTINUE_LOGIN_CHANGED_NOTICE')
-    expect(replSrc).toContain('resolveAutoDefaultOnPolicySettingsLoad')
-    expect(replSrc).toContain('buildAgentMessageContentWithImages')
-    expect(replSrc).toContain('encodeOsc7501Status')
-    expect(replSrc).toContain('collectProgramStatusAwaited')
-    expect(replSrc).toContain('collectProgramStatusChildren')
-    expect(replSrc).toContain('activeRetryStatus !== null')
+    const startupNoticesSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplStartupAndNotices.ts'),
+      'utf8',
+    )
+    const turnOrchSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplTurnOrchestration.tsx'),
+      'utf8',
+    )
+    const programStatusSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/programStatus.ts'),
+      'utf8',
+    )
+    const streamingSpinnerSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplStreamingAndSpinner.ts'),
+      'utf8',
+    )
+    const transcriptCompsSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/TranscriptComponents.tsx'),
+      'utf8',
+    )
+    const rewindActionsSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplRewindAndActions.ts'),
+      'utf8',
+    )
+    const draftScrollSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplDraftAndScroll.ts'),
+      'utf8',
+    )
+    const sessionLifecycleSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplSessionLifecycle.tsx'),
+      'utf8',
+    )
+
+    expect(startupNoticesSrc).toContain('subscribeSettingsFileErrorNotices')
+    expect(turnOrchSrc).toContain('AUTO_CONTINUE_LOGIN_CHANGED_NOTICE')
+    expect(startupNoticesSrc).toContain(
+      'resolveAutoDefaultOnPolicySettingsLoad',
+    )
+    expect(turnOrchSrc).toContain('buildAgentMessageContentWithImages')
+    expect(programStatusSrc).toContain('encodeOsc7501Status')
+    expect(programStatusSrc).toContain('collectProgramStatusAwaited')
+    expect(programStatusSrc).toContain('collectProgramStatusChildren')
+    expect(streamingSpinnerSrc).toContain('activeRetryStatus !== null')
     expect(replSrc).toContain(
       'retryStatus={viewingAgentTaskId ? null : retryStatus}',
     )
     expect(replSrc).toContain('afterReplyText={afterReplyText}')
-    expect(replSrc).toContain('else if (draftController.value.length > 0)')
-    expect(replSrc).toContain('dialog waiting')
+    expect(turnOrchSrc).toContain('else if (draftController.value.length > 0)')
+    expect(transcriptCompsSrc).toContain('dialog waiting')
 
     const attSrc = readFileSync(
       join(ROOT, 'src/components/messages/AttachmentMessage.tsx'),
@@ -291,23 +326,24 @@ describe('Wave 326 Group 4B — Messages / Spinner / Tasks / REPL', () => {
     expect(hookIdx).toBeLessThan(idleEarlyReturnIdx)
 
     // #188 / #257 OSC 7501 uses TerminalWriteContext, tD(), and Jk().programStatus
-    expect(replSrc).toContain('React.useContext(TerminalWriteContext)')
+    expect(programStatusSrc).toContain('React.useContext(TerminalWriteContext)')
+    expect(programStatusSrc).not.toContain('TerminalWriteProvider as unknown')
     expect(replSrc).not.toContain('TerminalWriteProvider as unknown')
-    expect(replSrc).toContain("tD().now('programStatus')")
-    expect(replSrc).toContain("tD().onSettle('programStatus'")
-    expect(replSrc).toContain('Jk().programStatus')
-    expect(replSrc).toContain('PROGRAM_STATUS_KEEP_ALL')
+    expect(programStatusSrc).toContain("tD().now('programStatus')")
+    expect(programStatusSrc).toContain("tD().onSettle('programStatus'")
+    expect(programStatusSrc).toContain('Jk().programStatus')
+    expect(programStatusSrc).toContain('PROGRAM_STATUS_KEEP_ALL')
 
     // #38 onSummarize accepts signal?: AbortSignal and guards setMessages
-    expect(replSrc).toContain('signal?: AbortSignal')
-    expect(replSrc).toContain('if (signal?.aborted)')
+    expect(rewindActionsSrc).toContain('signal?: AbortSignal')
+    expect(rewindActionsSrc).toContain('if (signal?.aborted)')
 
     // #26 REPL consumes pending AutoDefaultNudge stray draft into draftController
-    expect(replSrc).toContain('consumePendingAutoDefaultNudgeDraft')
+    expect(draftScrollSrc).toContain('consumePendingAutoDefaultNudgeDraft')
 
     // #340 REPL emits empty-quit for empty bg conversations
-    expect(replSrc).toContain("detail: 'empty-quit'")
-    expect(replSrc).toContain("isEmptyBgQuit ? 'empty-quit'")
+    expect(sessionLifecycleSrc).toContain("detail: 'empty-quit'")
+    expect(sessionLifecycleSrc).toContain("isEmptyBgQuit ? 'empty-quit'")
 
     const bgHintSrc = readFileSync(
       join(ROOT, 'src/components/SessionBackgroundHint.tsx'),

@@ -1,11 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
-import { join } from 'path'
 import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
+import { readAuthSubmodule } from './readAuthSourceTree.js'
 
 describe('rereadManagedSettingsIfNeeded callers (#371)', () => {
   test('auth.ts calls rereadManagedSettingsIfNeeded in validateForceLoginOrg', () => {
-    const authSrc = readFileSync(join(import.meta.dir, '..', 'auth.ts'), 'utf8')
+    const authSrc = readAuthSubmodule('orgValidation.ts')
     expect(authSrc).toContain('rereadManagedSettingsIfNeeded')
     const fnIdx = authSrc.indexOf('export async function validateForceLoginOrg')
     expect(fnIdx).toBeGreaterThan(-1)

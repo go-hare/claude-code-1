@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   NOTIFICATION_CHANNELS,
@@ -73,7 +73,15 @@ describe('TEAMMATE_MODES', () => {
 
 describe('GlobalConfig leftover keys (densable 2.1.234 #47)', () => {
   test('teammateDefaultModel typed dead key is gone', () => {
-    const src = readFileSync(join(import.meta.dir, '../config.ts'), 'utf8')
-    expect(src).not.toContain('teammateDefaultModel')
+    const configDir = join(import.meta.dir, '../config')
+    const files = [
+      join(import.meta.dir, '../config.ts'),
+      ...readdirSync(configDir)
+        .filter(f => f.endsWith('.ts'))
+        .map(f => join(configDir, f)),
+    ]
+    for (const file of files) {
+      expect(readFileSync(file, 'utf8')).not.toContain('teammateDefaultModel')
+    }
   })
 })

@@ -2,7 +2,7 @@
  * densable 2.1.246 #54 — maxTurns stop is PARTIAL + SendMessage continue hint.
  * Abort edge locked: query still yields; runAgent skips event+yield when aborted.
  */
-import { readdirSync, readFileSync } from 'fs'
+import { readFileSync } from 'fs'
 import { join } from 'path'
 import { mock, describe, expect, test } from 'bun:test'
 import { debugMock } from '../../../../tests/mocks/debug'
@@ -175,19 +175,31 @@ describe('densable 2.1.246 #54 maxTurns partial', () => {
       join(import.meta.dir, '../runAgent.ts'),
       'utf8',
     )
-    const queryDir = join(import.meta.dir, '../../../query')
-    const query = [
-      readFileSync(join(import.meta.dir, '../../../query.ts'), 'utf8'),
-      ...readdirSync(queryDir)
-        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
-        .sort()
-        .map(f => readFileSync(join(queryDir, f), 'utf8')),
-    ].join('\n')
+    const query = readFileSync(
+      join(import.meta.dir, '../../../query.ts'),
+      'utf8',
+    )
+    const recoveryTransitions = readFileSync(
+      join(import.meta.dir, '../../../query/recoveryTransitions.ts'),
+      'utf8',
+    )
     expect(runAgent).toContain('densable 2.1.246 #54 runAgent @214524275')
     expect(runAgent).toContain('if (!agentAbortController.signal.aborted)')
     expect(runAgent).toContain("logEvent('tengu_agent_max_turns_reached'")
-    expect(query).toContain('densable 2.1.246 #54 query @214424458')
-    expect(query).toContain("type: 'max_turns_reached'")
-    expect(query).toContain("return { reason: 'aborted_tools' }")
+    expect(query).toContain('handleAbortedToolsExit')
+    const abortStart = recoveryTransitions.indexOf(
+      'export async function* handleAbortedToolsExit(',
+    )
+    expect(abortStart).toBeGreaterThan(0)
+    const abortBody = recoveryTransitions.slice(abortStart)
+    expect(abortBody).toContain('const nextTurnCountOnAbort = turnCount + 1')
+    expect(abortBody).toContain(
+      'if (maxTurns && nextTurnCountOnAbort > maxTurns)',
+    )
+    expect(abortBody).toContain("type: 'max_turns_reached'")
+    expect(abortBody).toContain("return { reason: 'aborted_tools' }")
+    expect(abortBody.indexOf("type: 'max_turns_reached'")).toBeLessThan(
+      abortBody.indexOf("return { reason: 'aborted_tools' }"),
+    )
   })
 })

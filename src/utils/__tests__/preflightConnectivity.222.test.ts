@@ -141,7 +141,9 @@ describe('source wiring densable Coh', () => {
     // The unconditional exit above means a misdetected 3P user cannot start at
     // all, so the gate must keep routing them past Anthropic auth. Precedence
     // itself is covered behaviourally in thirdPartyProviderConfigured.test.ts.
-    const auth = await Bun.file(new URL('../auth.ts', import.meta.url)).text()
+    const auth = await Bun.file(
+      new URL('../auth/accountStatus.ts', import.meta.url),
+    ).text()
     expect(auth).toContain('const is3P = isThirdPartyProviderConfigured({')
     const helper = auth.slice(
       auth.indexOf('export function isThirdPartyProviderConfigured('),

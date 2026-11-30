@@ -20,8 +20,8 @@ function readSessionStorageSource(): string {
 describe('densable 2.1.246 Bkn owner + occupancy owner-match', () => {
   test('saveBridgeSession stamps owner onto transcript and process cache', () => {
     const src = readSessionStorageSource()
-    expect(src).toContain(
-      'owner?.accountUuid ? { ownerAccountUuid: owner.accountUuid }',
+    expect(src).toMatch(
+      /owner\?\.accountUuid\s*\?\s*\{\s*ownerAccountUuid:\s*owner\.accountUuid\s*\}/,
     )
     expect(src).toContain(
       'project.currentSessionBridgeOwnerAccountUuid = owner?.accountUuid',
@@ -152,13 +152,13 @@ describe('densable 2.1.246 Bkn owner + occupancy owner-match', () => {
     expect(init).toContain("reattachOrigin = 'env_or_fail'")
     expect(init).toContain('reattachOrigin = undefined')
     const auth = readFileSync(
-      join(import.meta.dir, '../../utils/auth.ts'),
+      join(import.meta.dir, '../../utils/auth/accountStatus.ts'),
       'utf8',
     )
     expect(auth).toContain('export function getOauthAccountInfoFromDisk')
     expect(auth).toContain('readGlobalConfigFromDisk()?.oauthAccount')
     const config = readFileSync(
-      join(import.meta.dir, '../../utils/config.ts'),
+      join(import.meta.dir, '../../utils/config/storage.ts'),
       'utf8',
     )
     expect(config).toContain('export function readGlobalConfigFromDisk')

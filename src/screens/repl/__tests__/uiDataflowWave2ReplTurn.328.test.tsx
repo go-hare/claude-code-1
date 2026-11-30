@@ -869,7 +869,7 @@ describe('UI Data-Flow Wave 2 — REPL / Turn Engine / SubmitController regressi
     expect(hostParkToSuppressReason('draft')).toBe('draft');
     expect(nhtHidesPromptInput('permission_prompt', 'draft')).toBe(false);
     expect(nhtHidesPromptInput('permission_prompt', null)).toBe(true);
-    expect(replSrc).toContain('const hidePromptForHardNms = rawHidePromptForHardNms && hostParkMode === null;');
+    expect(replSrc).toContain('const hidePromptForHardNms = rawHidePromptForHardNms && hostParkMode === null');
     expect(replSrc).toContain('isDialogParked={hostParkMode !== null}');
 
     // P1-D1-4 & P2-D2-12: mid-session /resume cache cleanup + clearLocalJSX
@@ -881,27 +881,27 @@ describe('UI Data-Flow Wave 2 — REPL / Turn Engine / SubmitController regressi
     expect(replSrc).toContain('sessionHooksRegistry.clear(currentSessionId);');
 
     // P1-D2-2: setInputMode syncs draftController.setMode & rate-limit passes inputModeOverride
-    expect(replSrc).toContain('draftController.setMode(resolved);');
+    expect(replSrc).toContain('draftController.setMode(resolved)');
     expect(replSrc).toContain("{ inputModeOverride: 'prompt' }");
 
     // P1-D3-3: ctrl+o wires onPillClick, resetForTranscriptExit, and live streaming
-    expect(replSrc).toContain('scrollPin.resetForTranscriptExit();');
+    expect(replSrc).toContain('scrollPin.resetForTranscriptExit()');
     expect(replSrc).toContain('scrollViewport.handle?.scrollToBottom();');
     expect(replSrc).toContain('source={transcriptScrollViewport ? messagesSource : undefined}');
 
     // P1-D3-7: compaction paths reset ScrollPin
     expect(replSrc).toContain('scrollPin.resetForCompaction(nextMessages);');
-    expect(replSrc).toContain('scrollPin.resetForCompaction(messagesRef.current);');
+    expect(replSrc).toContain('scrollPin.resetForCompaction(messagesRef.current)');
     const pin = new ScrollPin({ computeDivider: () => undefined });
     pin.resetForCompaction([]);
     expect(pin.isScrolledAway).toBe(false);
     pin.dispose();
 
     // P1-D4-7: $.ui.ask() dequeues from toolUseConfirmQueue in all 3 callbacks
-    const uiAskSlice = replSrc.slice(
-      replSrc.indexOf('setUiAskHostHandler('),
-      replSrc.indexOf('setUiAskHostHandler(') + 1200,
-    );
+    const pluginCompactHostSrc = readFileSync(join(ROOT, 'src/screens/repl/useReplPluginAndCompactHost.tsx'), 'utf8');
+    const uiAskStart = pluginCompactHostSrc.indexOf('setUiAskHostHandler(');
+    expect(uiAskStart).toBeGreaterThan(-1);
+    const uiAskSlice = pluginCompactHostSrc.slice(uiAskStart, uiAskStart + 1200);
     expect(uiAskSlice.match(/removeLeaderToolUseConfirm\(toolUseID\)/g)?.length).toBe(3);
 
     // P2-D1-17: dead _pipeIpcState removed and expandedView selector narrowed
@@ -910,14 +910,33 @@ describe('UI Data-Flow Wave 2 — REPL / Turn Engine / SubmitController regressi
 
     // P1-9: idle/session compaction registration effect reads getToolUseContext &
     // mainLoopModel via refs (mount-stable deps) and re-checks signal.aborted across await import(...)
-    expect(replSrc).toContain('const compactToolUseContextRef = useRef(getToolUseContext);');
-    expect(replSrc).toContain('const compactMainLoopModelRef = useRef(mainLoopModel);');
-    const idleEffectStart = replSrc.indexOf('setSessionCompactHandler(async ({ instructions }) => {');
-    const idleEffectEnd = replSrc.indexOf('setFunctionHooksToolUseContext({', idleEffectStart);
-    const idleEffectSlice = replSrc.slice(idleEffectStart, idleEffectEnd);
-    expect(idleEffectSlice).toContain(
-      '[abortInFlightCompaction, queryGuard, scrollPin, setAppState, setConversationId, setMessages]);',
-    );
+    expect(pluginCompactHostSrc).toContain('const compactToolUseContextRef = useRef(getToolUseContext);');
+    expect(pluginCompactHostSrc).toContain('const compactMainLoopModelRef = useRef(mainLoopModel);');
+    const idleEffectStart = pluginCompactHostSrc.indexOf('setSessionCompactHandler(async ({ instructions }) => {');
+    const idleEffectEnd = pluginCompactHostSrc.indexOf('setFunctionHooksToolUseContext({', idleEffectStart);
+    expect(idleEffectStart).toBeGreaterThan(-1);
+    expect(idleEffectEnd).toBeGreaterThan(idleEffectStart);
+    const idleEffectSlice = pluginCompactHostSrc.slice(idleEffectStart, idleEffectEnd);
+    const depMatch = idleEffectSlice.match(/\}\s*,\s*\[([^\]]+)\]\s*\);/);
+    expect(depMatch).not.toBeNull();
+    const deps = depMatch![1]
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean);
+    expect(deps).toEqual([
+      'abortInFlightCompaction',
+      'activeCompactionAbortRef',
+      'hostEngine',
+      'messagesRef',
+      'queryGuard',
+      'scrollPin',
+      'setAppState',
+      'setConversationId',
+      'setMessages',
+      'turnController',
+    ]);
+    expect(deps).not.toContain('getToolUseContext');
+    expect(deps).not.toContain('mainLoopModel');
     expect(idleEffectSlice).not.toContain('getToolUseContext(msgs');
     expect(idleEffectSlice).toContain(
       "signal?.addEventListener('abort', onOuterAbort, { once: true });\n        if (signal?.aborted || queryGuard.isActive || isIdleBusyRef.current) {",
@@ -925,15 +944,15 @@ describe('UI Data-Flow Wave 2 — REPL / Turn Engine / SubmitController regressi
 
     // P2-6: classic (non-fullscreen) ctrl+o & dumpMode subscribe to full transcript snapshot
     // and capture messagesRef.current.length so recent/live progress rows are never omitted
-    expect(replSrc).toContain(
-      "const subscribeFullTranscript =\n    screen === 'transcript' && (!isFullscreenEnvEnabled() || disableVirtualScroll || dumpMode);",
+    expect(replSrc).toMatch(
+      /const subscribeFullTranscript =\s*screen === 'transcript' &&\s*\(!isFullscreenEnvEnabled\(\) \|\| disableVirtualScroll \|\| dumpMode\)/,
     );
-    expect(replSrc).toContain(
-      'subscribeFullTranscript ? transcriptProjection.subscribe : transcriptProjection.subscribeNonProgress',
+    expect(replSrc).toMatch(
+      /subscribeFullTranscript\s*\?\s*transcriptProjection\.subscribe\s*:\s*transcriptProjection\.subscribeNonProgress/,
     );
     expect(replSrc).toContain('messagesLength: messagesRef.current.length,');
-    expect(replSrc).toContain(
-      'frozenTranscriptState && !dumpMode ? messages.slice(0, frozenTranscriptState.messagesLength) : messages;',
+    expect(replSrc).toMatch(
+      /frozenTranscriptState && !dumpMode\s*\?\s*messages\.slice\(0, frozenTranscriptState\.messagesLength\)\s*:\s*messages/,
     );
   });
 });

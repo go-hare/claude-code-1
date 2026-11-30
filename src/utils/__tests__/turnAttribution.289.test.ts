@@ -129,7 +129,7 @@ describe('densable yk / rAn.run withTurnAttributionGenerator', () => {
     expect(handleSrc).toContain('runWithTurnAttribution(turnAttributionKey')
 
     const qeSrc = readFileSync(
-      join(import.meta.dir, '../../QueryEngine.ts'),
+      join(import.meta.dir, '../../queryEngine/resumeHandlers.ts'),
       'utf8',
     )
     const deferredIdx = qeSrc.indexOf('if (deferredToolUse)')

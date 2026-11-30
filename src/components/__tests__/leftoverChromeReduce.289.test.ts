@@ -3,8 +3,9 @@
  * Gold @207810241: `SR(El,Hm)=El+Hm.rows()-Hm.owed`.
  */
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { stringWidth, type DOMElement } from '@anthropic/ink'
-import { readPromptInputSourceTree } from '../PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   leftoverChromeLatch,
   leftoverChromeQ,
@@ -557,16 +558,27 @@ describe('densable 2.1.289 leftover Pe SR', () => {
     expect(src).not.toContain('width="100%"')
   })
 
-  test('PromptInput leftover host pins leftover columns, not yoga 100%', async () => {
-    const src = readPromptInputSourceTree()
-    const host = src.indexOf('{...(hostBlocksKeys')
+  test('PromptInput leftover host pins leftover columns, not yoga 100%', () => {
+    const chromeSrc = readFileSync(
+      join(import.meta.dir, '../PromptInput/promptInput/PromptInputChrome.tsx'),
+      'utf8',
+    )
+    const sessionCtxSrc = readFileSync(
+      join(
+        import.meta.dir,
+        '../PromptInput/promptInput/usePromptSessionContext.tsx',
+      ),
+      'utf8',
+    )
+    const host = chromeSrc.indexOf('{hostBlocksKeys || isScreenReader ? (')
     expect(host).toBeGreaterThan(0)
-    const hostEnd = src.indexOf('<PromptInputModeIndicator', host)
-    const body = src.slice(host, hostEnd)
+    const hostEnd = chromeSrc.indexOf('<PromptInputModeIndicator', host)
+    expect(hostEnd).toBeGreaterThan(host)
+    const body = chromeSrc.slice(host, hostEnd)
     expect(body).toContain('width={promptInputColumns}')
     expect(body).toContain('flexShrink={0}')
     expect(body).not.toContain('width="100%"')
-    expect(src).toContain(
+    expect(sessionCtxSrc).toContain(
       'const promptInputColumns = columns - companionReservedColumns(columns, companionSpeaking)',
     )
   })

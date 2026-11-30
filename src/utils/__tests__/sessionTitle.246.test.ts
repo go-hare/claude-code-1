@@ -87,7 +87,10 @@ describe('densable 2.1.246 generateSessionTitle fe/B', () => {
     expect(client).toContain(
       'checkAndRefreshOAuthTokenIfNeeded(0, false, credentials, storageV5)',
     )
-    const auth = readFileSync(join(srcRoot, 'utils/auth.ts'), 'utf8')
+    const auth = readModuleTree(
+      join(srcRoot, 'utils/auth.ts'),
+      join(srcRoot, 'utils/auth'),
+    )
     expect(auth).toContain('export async function isOAuthRefreshDead')
     expect(auth).toContain('checkAndRefreshOAuthTokenIfNeededImpl')
     expect(auth).toContain('storageV5?: unknown')

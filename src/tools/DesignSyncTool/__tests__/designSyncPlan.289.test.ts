@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from 'bun:test'
 import { realpath } from 'fs/promises'
 
-import { authMock } from '../../../../tests/mocks/auth'
+import { authMock, restoreAuthMock } from '../../../../tests/mocks/auth'
 
 mock.module('src/utils/auth.js', authMock)
 
@@ -15,6 +15,7 @@ beforeAll(() => {
 afterAll(() => {
   if (previousBlock === undefined) delete process.env[NETWORK_BLOCK]
   else process.env[NETWORK_BLOCK] = previousBlock
+  mock.module('src/utils/auth.js', restoreAuthMock)
 })
 
 const { DesignSyncTool } = await import('../DesignSyncTool.js')

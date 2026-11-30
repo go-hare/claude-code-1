@@ -164,9 +164,12 @@ describe('Wave 319-322 Batch B cross-group wiring', () => {
       'utf8',
     )
     expect(welcomeSrc).toContain('getAntAuthFallbackNotice')
-    const replSrc = readFileSync(join(ROOT, 'src/screens/REPL.tsx'), 'utf8')
-    expect(replSrc).toContain('getAntAuthFallbackNotice')
-    expect(replSrc).toContain('auth-profile-billing-notice')
+    const replNoticesSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplStartupAndNotices.ts'),
+      'utf8',
+    )
+    expect(replNoticesSrc).toContain('getAntAuthFallbackNotice')
+    expect(replNoticesSrc).toContain('auth-profile-billing-notice')
   })
 
   test('10 (#1727): runtime serverCheckDeclined wires into buildAutoModeServerProperties and Status.tsx with OSC-8 links', () => {

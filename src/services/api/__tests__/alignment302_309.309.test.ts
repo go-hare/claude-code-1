@@ -11,6 +11,7 @@ import { getSuggestionSuppressReason } from '../../PromptSuggestion/promptSugges
 import { isSearchExtraToolsEnabledOptimistic } from '../../../utils/searchExtraTools.js'
 import { CONTEXT_MANAGEMENT_BETA_HEADER } from '../../../constants/betas.js'
 import type { AppState } from '../../../state/AppState.js'
+import { readAuthSourceTree } from '../../../utils/__tests__/readAuthSourceTree.js'
 
 const SAVED_ENV: Record<string, string | undefined> = {}
 const ENV_KEYS = [
@@ -101,7 +102,12 @@ describe('v2.1.302-2.1.309 API & OAuth alignment', () => {
       join(process.cwd(), 'src/services/api/grove.ts'),
       'utf8',
     )
-    expect(groveSrc).toContain('getGroveNoticeConfig.cache.clear?.()')
+    expect(groveSrc).toContain(
+      'groveHostSlot.peek(host)?.noticeConfigCache.clear()',
+    )
+    expect(groveSrc).toContain(
+      "Object.defineProperty(getGroveNoticeConfigImpl, 'cache',",
+    )
     expect(groveSrc).toContain('groveChoiceSeenAt')
 
     const claudeDir = join(process.cwd(), 'src/services/api/claude')
@@ -127,10 +133,7 @@ describe('v2.1.302-2.1.309 API & OAuth alignment', () => {
     expect(redirectIdx).toBeGreaterThan(-1)
     expect(profileIdx).toBeGreaterThan(redirectIdx)
 
-    const authSrc = readFileSync(
-      join(process.cwd(), 'src/utils/auth.ts'),
-      'utf8',
-    )
+    const authSrc = readAuthSourceTree()
     expect(authSrc).toContain('keepInjectedAppSessionToken')
     expect(authSrc).toContain(
       'The login saved on this machine was not used because it may be a different account',

@@ -133,7 +133,10 @@ describe('bg dispatcher account (251 #41)', () => {
       join(import.meta.dir, '../../daemon/xSeSpawn.ts'),
       'utf8',
     )
-    const auth = readFileSync(join(import.meta.dir, '../auth.ts'), 'utf8')
+    const auth = readFileSync(
+      join(import.meta.dir, '../auth/accountStatus.ts'),
+      'utf8',
+    )
     expect(spawn).toContain('reattachEnvWithDispatcherAccount(')
     expect(spawn).toContain('getDispatcherAccountFromOauthToken()')
     expect(auth).toContain('subscriptionFromTokenOrDispatcher(')

@@ -1,4 +1,6 @@
-import { describe, expect, test, mock } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
+import * as realEvents from '../../../utils/telemetry/events.js'
 
 ;(globalThis as { MACRO?: { VERSION?: string; BUILD_TIME?: string } }).MACRO ??=
   {
@@ -6,14 +8,21 @@ import { describe, expect, test, mock } from 'bun:test'
     BUILD_TIME: '2026-11-18T00:00:00Z',
   }
 
+const eventsSnap = snapshotModuleExports(realEvents)
+
 const loggedOTelEvents: Array<{ name: string; attrs: Record<string, string> }> =
   []
 
 mock.module('../../../utils/telemetry/events.js', () => ({
+  ...eventsSnap,
   logOTelEvent: async (name: string, attrs: Record<string, string>) => {
     loggedOTelEvents.push({ name, attrs })
   },
 }))
+
+afterAll(() => {
+  mock.module('../../../utils/telemetry/events.js', () => ({ ...eventsSnap }))
+})
 
 import { logAPISuccessAndDuration } from '../logging.js'
 

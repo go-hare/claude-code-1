@@ -29,7 +29,7 @@ const resumeConversation = readFileSync(
   'utf8',
 )
 const repl = readFileSync(
-  join(import.meta.dir, '../../screens/REPL.tsx'),
+  join(import.meta.dir, '../../screens/repl/useReplSessionLifecycle.tsx'),
   'utf8',
 )
 const logs = readFileSync(join(import.meta.dir, '../../types/logs.ts'), 'utf8')

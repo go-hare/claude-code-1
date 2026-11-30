@@ -44,8 +44,10 @@ describe('densable 2.1.289 innerCall / headless Ht', () => {
     expect(src).toContain(
       'const forkProductEnabled = isForkSubagentProductEnabled()',
     )
+    // 2.1.302 (#925): forceAsync uses IFt (isForkSubagentForceAsyncEnabled) while
+    // Ht (callerIsHeadlessSubagent) continues to read Yne (forkProductEnabled).
     expect(src).toContain(
-      'const forceAsync = forkProductEnabled && !callerIsInProcessTeammate && !callerIsHeadlessSubagent',
+      'const forceAsync = isForkSubagentForceAsyncEnabled() && !callerIsInProcessTeammate && !callerIsHeadlessSubagent',
     )
     const htBlock = src.slice(
       src.indexOf('const callerIsHeadlessSubagent'),

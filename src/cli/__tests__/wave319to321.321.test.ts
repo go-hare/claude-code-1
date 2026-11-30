@@ -111,41 +111,39 @@ describe('Wave 319-321 CLI / Print / Headless / SessionStorage / Recovery alignm
   })
 
   test('#1726: print.ts serializes set_permission_mode behind pendingSetModelPromise', () => {
-    const printDir = join(import.meta.dir, '../print')
-    const src = [
-      readFileSync(join(import.meta.dir, '../print.ts'), 'utf8'),
-      ...readdirSync(printDir)
-        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
-        .sort()
-        .map(f => readFileSync(join(printDir, f), 'utf8')),
-    ].join('\n')
-    const idx = src.indexOf("msg.request.subtype === 'set_permission_mode'")
+    const controlLoopSrc = readFileSync(
+      join(import.meta.dir, '../print/controlLoop.ts'),
+      'utf8',
+    )
+    const idx = controlLoopSrc.indexOf(
+      "msg.request.subtype === 'set_permission_mode'",
+    )
     expect(idx).toBeGreaterThan(-1)
-    const slice = src.slice(idx, idx + 1600)
-    expect(slice).toContain(
-      'pendingSetModelPromise = pendingSetModelPromise.then(',
+    const slice = controlLoopSrc.slice(idx, idx + 1600)
+    expect(slice).toMatch(
+      /streamCtx\.pendingSetModelPromise\s*=\s*streamCtx\.pendingSetModelPromise\.then\(/,
     )
     expect(slice).toContain('handleSetPermissionMode(')
   })
 
   test('#1733: QueryEngine and print.ts preserve unavailable deferred tool call and refuse later input', () => {
     const qeSrc = readFileSync(
-      join(import.meta.dir, '../../QueryEngine.ts'),
+      join(import.meta.dir, '../../queryEngine/resumeHandlers.ts'),
       'utf8',
     )
     expect(qeSrc).toContain('keptDeferredToolNotice')
     expect(qeSrc).toContain('dropsUnavailableDeferredTool')
     expect(qeSrc).toContain("'tool_deferred_unavailable'")
-    const printDir = join(import.meta.dir, '../print')
-    const printSrc = [
-      readFileSync(join(import.meta.dir, '../print.ts'), 'utf8'),
-      ...readdirSync(printDir)
-        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
-        .sort()
-        .map(f => readFileSync(join(printDir, f), 'utf8')),
-    ].join('\n')
-    expect(printSrc).toContain('deferredCallRefusesTurns = true')
-    expect(printSrc).toContain('if (deferredCallRefusesTurns)')
+    const turnDrainSrc = readFileSync(
+      join(import.meta.dir, '../print/turnDrain.ts'),
+      'utf8',
+    )
+    expect(turnDrainSrc).toContain('streamCtx.deferredCallRefusesTurns = true')
+    const controlLoopSrc = readFileSync(
+      join(import.meta.dir, '../print/controlLoop.ts'),
+      'utf8',
+    )
+    expect(controlLoopSrc).toContain('if (streamCtx.deferredCallRefusesTurns)')
   })
 
   test('#1734: informational SDK output preserves content text', () => {

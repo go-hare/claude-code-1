@@ -1,37 +1,9 @@
-import { afterAll, describe, expect, mock, test } from 'bun:test'
-import { setupAxiosMock } from '../../../../tests/mocks/axios'
-import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
-
-// Each test below calls `mock.module('axios', ...)` per-test. Re-register a
-// spread-real axios mock at end-of-file so the per-test stubs do not leak
-// into subsequent test files (mock.module is process-global, last-write-wins).
-const realErrors = await import('src/utils/errors.js')
-const errorsSnap = snapshotModuleExports(realErrors)
-const realHttp = await import('src/utils/http.js')
-const httpSnap = snapshotModuleExports(realHttp)
-
-const _abortMock = () => ({
-  ...errorsSnap,
-  AbortError: class AbortError extends Error {
-    constructor(message?: string) {
-      super(message)
-      this.name = 'AbortError'
-    }
-  },
-  isAbortError: (e: unknown) =>
-    e instanceof Error && (e as Error).name === 'AbortError',
-})
-mock.module('src/utils/errors.js', _abortMock)
-mock.module('src/utils/errors', _abortMock)
-
-afterAll(() => {
-  setupAxiosMock()
-  mock.module('src/utils/errors.js', () => ({ ...errorsSnap }))
-  mock.module('src/utils/errors', () => ({ ...errorsSnap }))
-  mock.module('src/utils/http', () => ({ ...httpSnap }))
-  mock.module('src/utils/http.js', () => ({ ...httpSnap }))
-})
-
+import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import { AbortError } from 'src/utils/errors.js'
+import {
+  type AxiosMockHandle,
+  setupAxiosMock,
+} from '../../../../tests/mocks/axios'
 import { extractBingResults, decodeHtmlEntities } from '../adapters/bingAdapter'
 
 // ---------------------------------------------------------------------------
@@ -321,7 +293,8 @@ describe('extractBingResults', () => {
 // ---------------------------------------------------------------------------
 
 describe('BingSearchAdapter.search', () => {
-  // Dynamic import so mock.module() takes effect
+  let axiosHandle: AxiosMockHandle
+
   const createAdapter = async () => {
     const { BingSearchAdapter } = await import('../adapters/bingAdapter')
     return new BingSearchAdapter()
@@ -340,17 +313,20 @@ describe('BingSearchAdapter.search', () => {
     </ol>
   `
 
+  beforeEach(() => {
+    axiosHandle = setupAxiosMock()
+    axiosHandle.useStubs = true
+    axiosHandle.stubs.isCancel = () => false
+  })
+
+  afterEach(() => {
+    axiosHandle.useStubs = false
+    axiosHandle.stubs = {}
+    mock.restore()
+  })
+
   test('returns parsed results from fetched HTML', async () => {
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: SAMPLE_HTML })),
-        isCancel: () => false,
-      },
-    }))
-    mock.module('src/utils/http', () => ({
-      ...httpSnap,
-      getWebFetchUserAgent: () => 'TestAgent/1.0',
-    }))
+    axiosHandle.stubs.get = mock(() => Promise.resolve({ data: SAMPLE_HTML }))
 
     const adapter = await createAdapter()
     const results = await adapter.search('test query', {})
@@ -360,28 +336,27 @@ describe('BingSearchAdapter.search', () => {
   })
 
   test('calls onProgress with query_update and search_results_received', async () => {
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: SAMPLE_HTML })),
-        isCancel: () => false,
-      },
-    }))
-    mock.module('src/utils/http', () => ({
-      ...httpSnap,
-      getWebFetchUserAgent: () => 'TestAgent/1.0',
-    }))
+    axiosHandle.stubs.get = mock(() => Promise.resolve({ data: SAMPLE_HTML }))
 
-    const progressCalls: any[] = []
-    const onProgress = (p: any) => progressCalls.push(p)
+    const progressCalls: Array<{
+      type: string
+      query?: string
+      resultCount?: number
+    }> = []
+    const onProgress = (p: {
+      type: string
+      query?: string
+      resultCount?: number
+    }) => progressCalls.push(p)
 
     const adapter = await createAdapter()
     await adapter.search('test', { onProgress })
 
     expect(progressCalls).toHaveLength(2)
-    expect(progressCalls[0].type).toBe('query_update')
-    expect(progressCalls[0].query).toBe('test')
-    expect(progressCalls[1].type).toBe('search_results_received')
-    expect(progressCalls[1].resultCount).toBe(2)
+    expect(progressCalls[0]!.type).toBe('query_update')
+    expect(progressCalls[0]!.query).toBe('test')
+    expect(progressCalls[1]!.type).toBe('search_results_received')
+    expect(progressCalls[1]!.resultCount).toBe(2)
   })
 
   test('filters results by allowedDomains', async () => {
@@ -395,16 +370,7 @@ describe('BingSearchAdapter.search', () => {
         </li>
       </ol>
     `
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: mixedHtml })),
-        isCancel: () => false,
-      },
-    }))
-    mock.module('src/utils/http', () => ({
-      ...httpSnap,
-      getWebFetchUserAgent: () => 'TestAgent/1.0',
-    }))
+    axiosHandle.stubs.get = mock(() => Promise.resolve({ data: mixedHtml }))
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {
@@ -425,16 +391,7 @@ describe('BingSearchAdapter.search', () => {
         </li>
       </ol>
     `
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: mixedHtml })),
-        isCancel: () => false,
-      },
-    }))
-    mock.module('src/utils/http', () => ({
-      ...httpSnap,
-      getWebFetchUserAgent: () => 'TestAgent/1.0',
-    }))
+    axiosHandle.stubs.get = mock(() => Promise.resolve({ data: mixedHtml }))
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {
@@ -455,16 +412,7 @@ describe('BingSearchAdapter.search', () => {
         </li>
       </ol>
     `
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.resolve({ data: html })),
-        isCancel: () => false,
-      },
-    }))
-    mock.module('src/utils/http', () => ({
-      ...httpSnap,
-      getWebFetchUserAgent: () => 'TestAgent/1.0',
-    }))
+    axiosHandle.stubs.get = mock(() => Promise.resolve({ data: html }))
 
     const adapter = await createAdapter()
     const results = await adapter.search('test', {
@@ -475,29 +423,24 @@ describe('BingSearchAdapter.search', () => {
   })
 
   test('throws AbortError when signal is already aborted', async () => {
-    mock.module('axios', () => ({
-      default: {
-        get: mock((_url: string, config: any) => {
-          if (config?.signal?.aborted) {
-            const err = new Error('canceled')
-            ;(err as any).__CANCEL__ = true
-            return Promise.reject(err)
-          }
-          return Promise.resolve({ data: SAMPLE_HTML })
-        }),
-        isCancel: (e: any) => e?.__CANCEL__ === true,
+    axiosHandle.stubs.get = mock(
+      (_url: string, config?: { signal?: AbortSignal }) => {
+        if (config?.signal?.aborted) {
+          const err = Object.assign(new Error('canceled'), { __CANCEL__: true })
+          return Promise.reject(err)
+        }
+        return Promise.resolve({ data: SAMPLE_HTML })
       },
-    }))
-    mock.module('src/utils/http', () => ({
-      ...httpSnap,
-      getWebFetchUserAgent: () => 'TestAgent/1.0',
-    }))
+    )
+    axiosHandle.stubs.isCancel = (e: unknown) =>
+      typeof e === 'object' &&
+      e !== null &&
+      (e as { __CANCEL__?: boolean }).__CANCEL__ === true
 
     const adapter = await createAdapter()
     const controller = new AbortController()
     controller.abort()
 
-    const { AbortError } = await import('src/utils/errors')
     await expect(
       adapter.search('test', { signal: controller.signal }),
     ).rejects.toThrow(AbortError)
@@ -505,38 +448,22 @@ describe('BingSearchAdapter.search', () => {
 
   test('re-throws non-abort axios errors', async () => {
     const networkError = new Error('Network error')
-    mock.module('axios', () => ({
-      default: {
-        get: mock(() => Promise.reject(networkError)),
-        isCancel: () => false,
-      },
-    }))
-    mock.module('src/utils/http', () => ({
-      ...httpSnap,
-      getWebFetchUserAgent: () => 'TestAgent/1.0',
-    }))
+    axiosHandle.stubs.get = mock(() => Promise.reject(networkError))
 
     const adapter = await createAdapter()
     await expect(adapter.search('test', {})).rejects.toThrow('Network error')
   })
 
   test('encodes query parameter in URL', async () => {
-    const axiosGet = mock(() => Promise.resolve({ data: SAMPLE_HTML }))
-    mock.module('axios', () => ({
-      default: {
-        get: axiosGet,
-        isCancel: () => false,
-      },
-    }))
-    mock.module('src/utils/http', () => ({
-      ...httpSnap,
-      getWebFetchUserAgent: () => 'TestAgent/1.0',
-    }))
+    const axiosGet = mock((_url: string) =>
+      Promise.resolve({ data: SAMPLE_HTML }),
+    )
+    axiosHandle.stubs.get = axiosGet
 
     const adapter = await createAdapter()
     await adapter.search('hello world & special=chars', {})
 
-    const calledUrl = (axiosGet.mock.calls as string[][])[0][0]
+    const calledUrl = axiosGet.mock.calls[0]?.[0]
     expect(calledUrl).toContain('q=hello%20world%20%26%20special%3Dchars')
   })
 })

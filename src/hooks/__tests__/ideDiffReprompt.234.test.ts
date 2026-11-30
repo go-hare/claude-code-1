@@ -1,22 +1,35 @@
-import { describe, expect, mock, test } from 'bun:test'
-
-import { analyticsMock } from '../../../tests/mocks/analytics.js'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
+import * as realMetadata from 'src/services/analytics/metadata.js'
+import * as realDebug from 'src/utils/debug.js'
+import * as realLog from 'src/utils/log.js'
+import {
+  analyticsMock,
+  restoreAnalyticsMock,
+} from '../../../tests/mocks/analytics.js'
 import { bunBundleMock } from '../../../tests/mocks/bunBundle.js'
 import { debugMock } from '../../../tests/mocks/debug'
 import { logMock } from '../../../tests/mocks/log'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
-import * as realMetadata from 'src/services/analytics/metadata.js'
 
 const metadataSnap = snapshotModuleExports(realMetadata)
+const debugSnap = snapshotModuleExports(realDebug)
+const logSnap = snapshotModuleExports(realLog)
 
 mock.module('bun:bundle', bunBundleMock)
-mock.module('src/utils/log.ts', logMock)
-mock.module('src/utils/debug.ts', debugMock)
+mock.module('src/utils/log.ts', () => ({ ...logSnap, ...logMock() }))
+mock.module('src/utils/debug.ts', () => ({ ...debugSnap, ...debugMock() }))
 mock.module('src/services/analytics/index.js', analyticsMock)
 mock.module('src/services/analytics/metadata.js', () => ({
   ...metadataSnap,
   sanitizeToolNameForAnalytics: (n: string) => n,
 }))
+
+afterAll(() => {
+  mock.module('src/utils/log.ts', () => ({ ...logSnap }))
+  mock.module('src/utils/debug.ts', () => ({ ...debugSnap }))
+  mock.module('src/services/analytics/index.js', restoreAnalyticsMock)
+  mock.module('src/services/analytics/metadata.js', () => ({ ...metadataSnap }))
+})
 
 import {
   createResolveOnce,

@@ -12,7 +12,10 @@ import { walkPermissionPaths } from '../fsOperations.js'
 import { matchingRuleForInput } from '../permissions/filesystem.js'
 
 const ATTACHMENTS_SHARED = join(import.meta.dir, '../attachments/shared.ts')
-const FILESYSTEM = join(import.meta.dir, '../permissions/filesystem.ts')
+const FILESYSTEM_TOOL_PERMISSIONS = join(
+  import.meta.dir,
+  '../permissions/filesystem/toolPermissions.ts',
+)
 const FIXTURE = join(getCwd(), '.tmp-ide-symlink-deny-289')
 
 describe('densable 2.1.289 Read deny hosts', () => {
@@ -35,7 +38,7 @@ describe('densable 2.1.289 Read deny hosts', () => {
   })
 
   test('checkReadPermissionForTool source-lock walks pathsToCheck for deny', () => {
-    const src = readFileSync(FILESYSTEM, 'utf8')
+    const src = readFileSync(FILESYSTEM_TOOL_PERMISSIONS, 'utf8')
     const start = src.indexOf('export function checkReadPermissionForTool')
     expect(start).toBeGreaterThan(0)
     const body = src.slice(start, start + 1800)

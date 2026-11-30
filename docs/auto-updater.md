@@ -42,14 +42,14 @@ useInterval(checkForUpdates, 30 * 60 * 1000); // 每 30 分钟
 
 任何更新尝试之前，系统会依次检查：
 
-1. **自动更新是否被禁用？** — `getAutoUpdaterDisabledReason()`（`src/utils/config.ts`）
+1. **自动更新是否被禁用？** — `getAutoUpdaterDisabledReason()`（`src/utils/config/autoUpdater.ts:137`）
    - `NODE_ENV === 'development'`
    - 设置了 `DISABLE_AUTOUPDATER` 环境变量（opt-out）
    - 仅限必要流量模式
    - `config.autoUpdates === false`（native 安装的保护模式除外）
    - **不再**要求 `ENABLE_AUTOUPDATER=1`（fork 曾默认关闭，会导致 REPL 永不提示更新）
-2. **最大版本上限？** — `getMaxVersion()`（`src/utils/autoUpdater.ts:108`）— 服务端熔断开关，防止更新到已知有问题的版本
-3. **是否跳过该版本？** — `shouldSkipVersion()`（`src/utils/autoUpdater.ts:145`）— 尊重用户的 `minimumVersion` 设置，防止切换到 stable 频道时发生意外的版本降级
+2. **最大版本上限？** — `getMaxVersion()`（`src/utils/autoUpdater.ts:378`）— 服务端熔断开关，防止更新到已知有问题的版本
+3. **是否跳过该版本？** — `shouldSkipVersion()`（`src/utils/autoUpdater.ts:471`）— 尊重用户的 `minimumVersion` 设置，防止切换到 stable 频道时发生意外的版本降级
 
 ### Native 自动更新器（`src/components/NativeAutoUpdater.tsx`）
 
@@ -80,9 +80,9 @@ useInterval(checkForUpdates, 30 * 60 * 1000); // 每 30 分钟
 
 ## 启动版本门控
 
-`src/utils/autoUpdater.ts:70` — `assertMinVersion()`
+`src/utils/autoUpdater.ts:329` — `assertMinVersion()`
 
-定义于 `src/utils/autoUpdater.ts:70`，设计上在启动时调用（当前未接入启动流程）：
+定义于 `src/utils/autoUpdater.ts:329`，设计上在启动时调用（当前未接入启动流程）：
 
 ```typescript
 void assertMinVersion();
@@ -171,7 +171,7 @@ Windows 系统使用文件复制而非符号链接。
 
 ## 文件锁机制
 
-**文件**: `src/utils/autoUpdater.ts:176-268`
+**文件**: `src/utils/autoUpdater.ts:479-586`
 
 防止并发更新进程破坏安装：
 
@@ -195,7 +195,7 @@ Windows 系统使用文件复制而非符号链接。
 
 ### 全局配置
 
-**文件**: `src/utils/config.ts:191-193`
+**文件**: `src/utils/config/schema.ts:167-169`
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -204,9 +204,9 @@ Windows 系统使用文件复制而非符号链接。
 
 ### 配置迁移
 
-**文件**: `src/utils/config.ts` 的 `migrateConfigFields()`
+**文件**: `src/utils/config/migrations.ts:7` 的 `migrateConfigFields()`
 
-独立的 `src/migrations/migrateAutoUpdatesToSettings.ts` 已被删除，迁移逻辑收进了 `config.ts`：读取 config 时若 `installMethod === undefined`，就从旧字段 `autoUpdaterStatus`（`migrated` / `installed` / `disabled` / `enabled`）推导出新的 `installMethod` + `autoUpdates` 两个字段。`autoUpdaterStatus` 已从 `GlobalConfig` 类型里移除，只在旧配置文件里可能残留。
+独立的 `src/migrations/migrateAutoUpdatesToSettings.ts` 已被删除，迁移逻辑收进了 `src/utils/config/migrations.ts`（由 `src/utils/config/storage.ts` 在读取 config 时调用）：读取 config 时若 `installMethod === undefined`，就从旧字段 `autoUpdaterStatus`（`migrated` / `installed` / `disabled` / `enabled`）推导出新的 `installMethod` + `autoUpdates` 两个字段。`autoUpdaterStatus` 已从 `GlobalConfig` 类型里移除，只在旧配置文件里可能残留。
 
 这是**读时迁移**，不是启动阶段的一次性 migration——所以不存在「未接入启动流程」的问题，任何一次读 config 都会顺带完成。
 
@@ -224,7 +224,7 @@ React hook `useUpdateNotification(updatedVersion)` — 确保每次 semver 变�
 
 **文件**: `src/utils/releaseNotes.ts`
 
-1. 从 `src/setup.ts:387` 在每次启动时调用
+1. 从 `src/setup.ts:522` 在每次启动时调用
 2. 从 GitHub 获取 changelog
 3. 缓存到 `~/.claude/cache/changelog.md`
 4. 展示比 `lastReleaseNotesSeen` 更新的版本的更新日志
@@ -278,8 +278,8 @@ React hook `useUpdateNotification(updatedVersion)` — 确保每次 semver 变�
 | `src/utils/releaseNotes.ts` | Changelog 获取、缓存与展示 |
 | `src/utils/semver.ts` | Semver 版本比较（Bun 原生 + npm 回退） |
 | `src/utils/doctorDiagnostic.ts` | 安装类型检测与健康诊断 |
-| `src/utils/config.ts:1737` | `getAutoUpdaterDisabledReason()` — 禁用检查逻辑 |
-| `src/utils/config.ts` → `migrateConfigFields()` | 旧版 `autoUpdaterStatus` 读时迁移 |
+| `src/utils/config/autoUpdater.ts:137` | `getAutoUpdaterDisabledReason()` — 禁用检查逻辑 |
+| `src/utils/config/migrations.ts:7` → `migrateConfigFields()` | 旧版 `autoUpdaterStatus` 读时迁移 |
 | `src/screens/Doctor.tsx` | Doctor 命令 UI，展示自动更新状态 |
 
 ---

@@ -215,7 +215,10 @@ describe('densable 2.1.289 Je extras', () => {
       join(import.meta.dir, '../../../screens/REPL.tsx'),
       join(import.meta.dir, '../../../screens/repl'),
     )
-    expect(repl).toContain('outputLimitRecovery={outputLimitRecovery}')
+    // Official 2.1.331 focused spinner isolation: main outputLimitRecovery suppressed when viewing a subagent
+    expect(repl).toContain(
+      'outputLimitRecovery={viewedAgentTask ? null : outputLimitRecovery}',
+    )
     expect(repl).toContain('setOutputLimitRecovery')
     expect(repl).toContain(
       "if (mode !== 'requesting') setOutputLimitRecovery(null)",
@@ -228,8 +231,8 @@ describe('densable 2.1.289 Je extras', () => {
       join(import.meta.dir, '../../../query/queryHelpers.ts'),
       'utf8',
     )
-    expect(query).toContain(
-      'announceOutputLimitRecovery(state.transition, toolUseContext)',
+    expect(query).toMatch(
+      /announceOutputLimitRecovery\([\s\S]*?state\.transition,\s*toolUseContext,?\s*\)/,
     )
     expect(queryHelpers).toContain("setStreamMode?.('requesting')")
     expect(query).not.toContain('export function fl(')
@@ -249,9 +252,9 @@ describe('densable 2.1.289 Je extras', () => {
   })
 
   test('REPL SpinnerWithVerb is gold bJ scrollable after flexGrow', () => {
-    const repl = readModuleTree(
+    const repl = readFileSync(
       join(import.meta.dir, '../../../screens/REPL.tsx'),
-      join(import.meta.dir, '../../../screens/repl'),
+      'utf8',
     )
     const spinner = repl.lastIndexOf('<SpinnerWithVerb')
     const scrollable = repl.lastIndexOf('scrollable={')
@@ -270,7 +273,8 @@ describe('densable 2.1.289 Je extras', () => {
     expect(scrollChunk.indexOf('<Box flexGrow={1} />')).toBeLessThan(
       scrollChunk.indexOf('<SpinnerWithVerb'),
     )
-    expect(scrollChunk).toContain('isLoading && !showSpinner')
+    // Official 2.1.331 focused spinner isolation: uses focusedIsLoading so main spinner state does not leak onto viewed subagents
+    expect(scrollChunk).toContain('focusedIsLoading && !showSpinner')
     expect(scrollChunk).toContain('LeftoverMhrRetryRow')
     expect(scrollChunk.indexOf('LeftoverMhrRetryRow')).toBeLessThan(
       scrollChunk.indexOf('<SpinnerWithVerb'),

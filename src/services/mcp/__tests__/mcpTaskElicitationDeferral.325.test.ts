@@ -234,16 +234,25 @@ describe('#2307/#2309/#2349/#2367 background MCP task elicitation deferral & reo
     expect(hasMcpTaskNeedingInput(state.tasks)).toBe(false)
   })
 
-  test('REPL.tsx wires reopenedElicitationKey, draft-held reopen, prevTaskId cleanup, and abort listener cleanup', () => {
-    const replSrc = readFileSync(
-      join(import.meta.dir, '../../../screens/REPL.tsx'),
+  test('REPL elicitation hook and overlays wire reopenedElicitationKey, draft-held reopen, prevTaskId cleanup, and abort listener cleanup', () => {
+    const elicitationHookSrc = readFileSync(
+      join(
+        import.meta.dir,
+        '../../../screens/repl/useReplDialogAndElicitation.ts',
+      ),
       'utf8',
     )
-    expect(replSrc).toContain('reopenedElicitationKey')
-    expect(replSrc).toContain('isReopenedElicitation')
-    expect(replSrc).toContain('prevQueuedMcpTaskIdRef')
-    expect(replSrc).toContain('deferredMcpAbortCleanupsRef')
-    expect(replSrc).toContain('clearDeferredMcpElicitation')
-    expect(replSrc).toContain("removeEventListener('abort', onAbort)")
+    const bottomOverlaysSrc = readFileSync(
+      join(import.meta.dir, '../../../screens/repl/ReplBottomOverlays.tsx'),
+      'utf8',
+    )
+    expect(elicitationHookSrc).toContain('reopenedElicitationKey')
+    expect(elicitationHookSrc).toContain('isReopenedElicitation')
+    expect(elicitationHookSrc).toContain('prevQueuedMcpTaskIdRef')
+    expect(elicitationHookSrc).toContain('deferredMcpAbortCleanupsRef')
+    expect(elicitationHookSrc).toContain('clearDeferredMcpElicitation')
+    expect(bottomOverlaysSrc).toContain('deferredMcpAbortCleanupsRef')
+    expect(bottomOverlaysSrc).toContain('clearDeferredMcpElicitation')
+    expect(bottomOverlaysSrc).toContain("removeEventListener('abort', onAbort)")
   })
 })

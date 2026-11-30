@@ -103,14 +103,18 @@ describe('v2.1.290 #121 outer abandoned_blocks / api_message_id', () => {
 
 describe('v2.1.290 #21 --json-schema retraction & print.ts error formatting', () => {
   test('QueryEngine tracks tombstoned StructuredOutput calls and retraction exhaustion', () => {
-    const qeSrc = readFileSync(
-      join(import.meta.dir, '../QueryEngine.ts'),
+    const loopSrc = readFileSync(
+      join(import.meta.dir, '../queryEngine/turnStreamLoop.ts'),
       'utf8',
     )
-    expect(qeSrc).toContain('tengu_structured_output_retracted')
-    expect(qeSrc).toContain('tengu_structured_output_late_retraction_drop')
-    expect(qeSrc).toContain('tengu_structured_output_retraction_exhausted')
-    expect(qeSrc).toContain(
+    const verdictSrc = readFileSync(
+      join(import.meta.dir, '../queryEngine/resultVerdict.ts'),
+      'utf8',
+    )
+    expect(loopSrc).toContain('tengu_structured_output_retracted')
+    expect(loopSrc).toContain('tengu_structured_output_late_retraction_drop')
+    expect(verdictSrc).toContain('tengu_structured_output_retraction_exhausted')
+    expect(verdictSrc).toContain(
       'Structured output was retracted by a model fallback and no retry produced a valid result',
     )
   })

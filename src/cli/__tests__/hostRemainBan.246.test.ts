@@ -12,24 +12,34 @@
  *   custom JWT jp — none. Official jose decodeJwt; local na=decodeJwtExpiry.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
+import { readAuthSourceTree } from '../../utils/__tests__/readAuthSourceTree.js'
 
 const root = join(import.meta.dir, '../../..')
 const src = (rel: string) => readFileSync(join(root, rel), 'utf8')
+const readPrintSourceTree = () => {
+  const printDir = join(root, 'src/cli/print')
+  return [
+    src('src/cli/print.ts'),
+    ...readdirSync(printDir)
+      .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+      .sort()
+      .map(f => readFileSync(join(printDir, f), 'utf8')),
+  ].join('\n')
+}
 
 describe('densable 2.1.246 remain-ban host / SEA-0 cluster', () => {
   test('CLI wedge and Ink host do not invent markStartupDialogBlocked', () => {
-    const files = [
-      'src/daemon/rendezvousServer.ts',
-      'src/daemon/xSeSpawn.ts',
-      'src/daemon/bgManager.ts',
-      'src/interactiveHelpers.tsx',
-      'src/cli/print.ts',
-      'packages/@ant/ink/src/components/App.tsx',
+    const bodies = [
+      src('src/daemon/rendezvousServer.ts'),
+      src('src/daemon/xSeSpawn.ts'),
+      src('src/daemon/bgManager.ts'),
+      src('src/interactiveHelpers.tsx'),
+      readPrintSourceTree(),
+      src('packages/@ant/ink/src/components/App.tsx'),
     ]
-    for (const file of files) {
-      const body = src(file)
+    for (const body of bodies) {
       expect(body).not.toContain('markStartupDialogBlocked')
       expect(body).not.toContain('clearStartupDialogBlocked')
       expect(body).not.toContain('chunk-63xcwyf6')
@@ -39,7 +49,7 @@ describe('densable 2.1.246 remain-ban host / SEA-0 cluster', () => {
   test('CLI Ink has no Desktop useRenderInput / ae host hook', () => {
     const inkApp = src('packages/@ant/ink/src/components/App.tsx')
     const inkCore = src('packages/@ant/ink/src/core/ink.tsx')
-    const print = src('src/cli/print.ts')
+    const print = readPrintSourceTree()
     for (const body of [inkApp, inkCore, print]) {
       expect(body).not.toContain('useRenderInput')
       expect(body).not.toContain('useRenderHook')
@@ -49,15 +59,19 @@ describe('densable 2.1.246 remain-ban host / SEA-0 cluster', () => {
   })
 
   test('print restore is EF + AF — no empty iX stub', () => {
-    const print = src('src/cli/print.ts')
-    expect(print).toContain('declared_dialog_kinds')
-    expect(print).toContain('setSdkSupportedDialogKinds')
-    expect(print).toContain('restoreMemoryToggleFromWorkerState')
-    expect(print).not.toContain('planModeRestoredAtBoot')
-    expect(print).not.toContain('permissionModeSuppliedOnInvocation:t')
-    expect(print).not.toContain('function iX(')
-    const commands = src('src/commands.ts')
-    expect(commands).not.toContain('pause-memory')
+    const sessionBootstrap = src('src/cli/print/sessionBootstrap.ts')
+    expect(sessionBootstrap).toContain('declared_dialog_kinds')
+    expect(sessionBootstrap).toContain('setSdkSupportedDialogKinds')
+    const printEntry = src('src/cli/print.ts')
+    expect(printEntry).toContain('restoreMemoryToggleFromWorkerState')
+    const printTree = readPrintSourceTree()
+    expect(printTree).not.toContain('planModeRestoredAtBoot')
+    expect(printTree).not.toContain('permissionModeSuppliedOnInvocation:t')
+    expect(printTree).not.toContain('function iX(')
+    // Superseded in v2.1.331 (c8688983a): /pause-memory is registered in
+    // src/commands.ts and kept compile-time disabled in external builds.
+    const pauseMemoryCmd = src('src/commands/pause-memory/index.ts')
+    expect(pauseMemoryCmd).toContain('isEnabled: () => false')
   })
 
   test('ColorFile JS is not invented; local class is napi', () => {
@@ -86,7 +100,7 @@ describe('densable 2.1.246 remain-ban host / SEA-0 cluster', () => {
     expect(jwtExpiry).toContain("token.startsWith('sk-ant-si-')")
     expect(jwtExpiry).not.toContain('function jp')
     expect(jwtExpiry).not.toContain("from 'jose'")
-    const auth = src('src/utils/auth.ts')
+    const auth = readAuthSourceTree()
     expect(auth).toContain('decodeJwtExpiry')
     expect(auth).not.toContain('function jp')
   })

@@ -39,7 +39,10 @@ afterEach(() => {
 
 describe('densable 2.1.246 FS Cr&&Tr pause-memory', () => {
   test('source: official deny copy + Mu reason', () => {
-    const src = readFileSync(join(import.meta.dir, '../filesystem.ts'), 'utf8')
+    const src = readFileSync(
+      join(import.meta.dir, '../filesystem/internalPaths.ts'),
+      'utf8',
+    )
     expect(src).toContain(
       'isAutoMemPath(normalizedPath) || !memoryToggledOff()',
     )

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
@@ -20,6 +20,16 @@ function mockControlSocket(overrides: Partial<typeof controlSnap> = {}): void {
   mock.module('../controlSocketClient.js', impl)
   mock.module('src/daemon/controlSocketClient.js', impl)
 }
+
+function restoreControlSocket(): void {
+  const restore = () => ({ ...controlSnap })
+  mock.module('../controlSocketClient.js', restore)
+  mock.module('src/daemon/controlSocketClient.js', restore)
+}
+
+afterAll(() => {
+  restoreControlSocket()
+})
 
 /** `new URL(...).pathname` yields `/D:/...` on win32, which Bun.file rejects. */
 function siblingSource(relative: string): string {

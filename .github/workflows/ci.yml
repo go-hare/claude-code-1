@@ -52,7 +52,7 @@ jobs:
 
       - name: Unit & integration tests (isolated batches)
         # Bun's mock.module() is process-global across all files in a single `bun test`
-        # invocation, and a bare repo-wide run across all 3,113 test files currently hits
+        # invocation, and a bare repo-wide run across all 3,102 test files currently hits
         # cross-directory mock.module / env pollution and unrelated pre-existing drift.
         # Run each verified subsystem in its own clean Bun process so CI is strictly green.
         run: |
@@ -63,8 +63,23 @@ jobs:
             src/bootstrap/ \
             src/query/__tests__/ \
             src/utils/permissions/__tests__/ \
+            src/utils/plugins/ \
+            src/bridge/ \
+            src/daemon/ \
+            src/hooks/ \
+            src/screens/ \
+            src/cli/ \
+            src/tools/ \
+            src/components/ \
             src/services/acp/ \
             src/services/compact/ \
+            src/services/mcp/ \
+            src/services/api/ \
+            src/services/artifactAutoReact/ \
+            src/services/analytics/ \
+            src/services/skillLearning/ \
+            src/services/PromptSuggestion/ \
+            src/services/plugins/ \
             src/workflow/ \
             packages/@ant/ink/ \
             packages/@ant/model-provider/ \
@@ -79,10 +94,11 @@ jobs:
             echo "=== Running bun test ${suite} ==="
             bun test "${suite}"
           done
-          echo "=== Running CLI, version parity & regression tests ==="
+          echo "=== Running remote, utils & multi-host regression tests ==="
           bun test \
-            src/cli/__tests__/cliSubcommandsAndFlags.331.test.ts \
             src/remote/__tests__/archAlignCcrBridgeGrowthbook.328.test.ts \
             src/utils/__tests__/shard6Alignment.289.test.ts \
-            src/components/messages/__tests__/assistantThinkingSs.289.test.ts \
-            src/utils/__tests__/thinking.retryExtras.283.test.ts
+            src/utils/__tests__/thinking.retryExtras.283.test.ts \
+            src/utils/__tests__/oauthRefreshLockTimeout.248.test.ts \
+            src/utils/model/__tests__/modelFacts.289.test.ts \
+            src/utils/__tests__/alsMultiHost*.test.ts

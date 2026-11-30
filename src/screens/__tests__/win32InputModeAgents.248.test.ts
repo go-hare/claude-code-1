@@ -30,7 +30,9 @@ describe('densable 2.1.248 #12 WIN32_INPUT_MODE / Yot', () => {
 
   test('attach finish writes Yot on Windows and not otherwise', () => {
     const src = readFileSync(join(DAEMON, 'clientAttach.ts'), 'utf8')
-    expect(src).toContain("import { Yot } from '@anthropic/ink'")
+    expect(src).toMatch(
+      /import\s*\{[^}]*\bYot\b[^}]*\}\s*from\s*'@anthropic\/ink'/,
+    )
     expect(src).toContain("(isWindows ? Yot : '')")
     expect(src).toContain('restoreModes +')
     expect(src).toContain("'\\x1B[0m\\x1B7\\x1B[r\\x1B8'")

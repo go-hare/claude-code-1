@@ -138,9 +138,12 @@ describe('densable KW requestBgDetach', () => {
     )
     expect(bg).toContain("logEvent('tengu_background_already_bg'")
     expect(bg).toContain('requestBgDetach()')
-    const repl = readFileSync(join(ROOT, 'screens/REPL.tsx'), 'utf8')
-    expect(repl).toContain('Session stopped.')
-    expect(repl).not.toMatch(/handleExit[\s\S]{0,800}requestBgDetach/)
+    const replLifecycle = readFileSync(
+      join(ROOT, 'screens/repl/useReplSessionLifecycle.tsx'),
+      'utf8',
+    )
+    expect(replLifecycle).toContain('Session stopped.')
+    expect(replLifecycle).not.toMatch(/handleExit[\s\S]{0,800}requestBgDetach/)
   })
 })
 

@@ -1,7 +1,32 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, existsSync } from 'fs'
-import { join } from 'path'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
+import { join } from 'path'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+import * as realControlSocketClient from '../controlSocketClient.js'
+
+const controlSnap = snapshotModuleExports(realControlSocketClient)
+
+function mockControlSocket(overrides: Partial<typeof controlSnap> = {}): void {
+  const impl = () => ({
+    ...controlSnap,
+    sendControlRequest: async () => ({ ok: false, error: 'offline' }),
+    isDaemonReachable: async () => false,
+    ...overrides,
+  })
+  mock.module('../controlSocketClient.js', impl)
+  mock.module('src/daemon/controlSocketClient.js', impl)
+}
+
+function restoreControlSocket(): void {
+  const restore = () => ({ ...controlSnap })
+  mock.module('../controlSocketClient.js', restore)
+  mock.module('src/daemon/controlSocketClient.js', restore)
+}
+
+afterAll(() => {
+  restoreControlSocket()
+})
 
 describe('xSeSpawn densable e6_/xSe shell', () => {
   const prevHome = process.env.CLAUDE_CONFIG_DIR
@@ -12,6 +37,7 @@ describe('xSeSpawn densable e6_/xSe shell', () => {
     else process.env.CLAUDE_CONFIG_DIR = prevHome
     if (dir) rmSync(dir, { recursive: true, force: true })
     mock.restore()
+    restoreControlSocket()
   })
 
   test('e6_ blocks --print', async () => {
@@ -29,10 +55,7 @@ describe('xSeSpawn densable e6_/xSe shell', () => {
     dir = mkdtempSync(join(tmpdir(), 'xse-'))
     process.env.CLAUDE_CONFIG_DIR = dir
 
-    mock.module('../controlSocketClient.js', () => ({
-      sendControlRequest: async () => ({ ok: false, error: 'offline' }),
-      isDaemonReachable: async () => false,
-    }))
+    mockControlSocket()
 
     const { xSeSpawn } = await import('../xSeSpawn.js')
     const r = await xSeSpawn({
@@ -56,13 +79,11 @@ describe('xSeSpawn densable e6_/xSe shell', () => {
     process.env.CLAUDE_CONFIG_DIR = dir
 
     let dispatchPayload: { short?: string; nonce?: string } | null = null
-    mock.module('../controlSocketClient.js', () => ({
-      sendControlRequest: async (req: {
-        op?: string
-        d?: { short?: string; nonce?: string }
-      }) => {
+    mockControlSocket({
+      sendControlRequest: async req => {
+        const d = req.d as { short?: string; nonce?: string } | undefined
         if (req.op === 'dispatch' && !dispatchPayload) {
-          dispatchPayload = req.d ?? null
+          dispatchPayload = d ?? null
           return {
             ok: false,
             timeout: true,
@@ -86,7 +107,7 @@ describe('xSeSpawn densable e6_/xSe shell', () => {
         return { ok: false, error: 'no' }
       },
       isDaemonReachable: async () => true,
-    }))
+    })
 
     // Fresh import after mock
     const mod = await import('../xSeSpawn.js')
@@ -102,7 +123,7 @@ describe('xSeSpawn densable e6_/xSe shell', () => {
     dir = mkdtempSync(join(tmpdir(), 'xse-alive-'))
     process.env.CLAUDE_CONFIG_DIR = dir
 
-    mock.module('../controlSocketClient.js', () => ({
+    mockControlSocket({
       sendControlRequest: async () => ({
         ok: false,
         code: 'EALIVE',
@@ -111,7 +132,7 @@ describe('xSeSpawn densable e6_/xSe shell', () => {
         error: 'Session abcd1234 is already running',
       }),
       isDaemonReachable: async () => true,
-    }))
+    })
 
     // Re-import bgManager after mock — use dynamic path
     const { submitDispatch, isSubmitDispatchAliveError } = await import(
@@ -129,13 +150,13 @@ describe('xSeSpawn densable e6_/xSe shell', () => {
     dir = mkdtempSync(join(tmpdir(), 'xse-gate-'))
     process.env.CLAUDE_CONFIG_DIR = dir
     let called = 0
-    mock.module('../controlSocketClient.js', () => ({
+    mockControlSocket({
       sendControlRequest: async () => {
         called++
         return { ok: false, error: 'offline' }
       },
       isDaemonReachable: async () => false,
-    }))
+    })
     const { xSeSpawn } = await import('../xSeSpawn.js')
     const r = await xSeSpawn({
       intent: 'x',
@@ -150,10 +171,7 @@ describe('xSeSpawn densable e6_/xSe shell', () => {
   test('shell source seeds state.json (non-fleet)', async () => {
     dir = mkdtempSync(join(tmpdir(), 'xse-shell-seed-'))
     process.env.CLAUDE_CONFIG_DIR = dir
-    mock.module('../controlSocketClient.js', () => ({
-      sendControlRequest: async () => ({ ok: false, error: 'offline' }),
-      isDaemonReachable: async () => false,
-    }))
+    mockControlSocket()
     const { xSeSpawn } = await import('../xSeSpawn.js')
     const r = await xSeSpawn({
       intent: 'seed me please',

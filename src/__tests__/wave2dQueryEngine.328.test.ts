@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, realpathSync, rmSync, readFileSync } from 'fs'
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
@@ -145,9 +151,16 @@ describe('Wave 2D QueryEngine alignment (P0-4, P2-#2, #1492, #1640)', () => {
     expect(failedNoReply.subtype).toBe('error_during_execution')
     expect(failedNoReply.isError).toBe(true)
 
-    const src = readFileSync(join(import.meta.dir, '../QueryEngine.ts'), 'utf8')
-    expect(src).not.toContain('terminatedWithFailure')
-    expect(src).not.toContain('TERMINAL_FAILURE_REASONS')
+    const qeDir = join(import.meta.dir, '../queryEngine')
+    const allSrc = [
+      readFileSync(join(import.meta.dir, '../QueryEngine.ts'), 'utf8'),
+      ...readdirSync(qeDir)
+        .filter(f => f.endsWith('.ts') && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(qeDir, f), 'utf8')),
+    ].join('\n')
+    expect(allSrc).not.toContain('terminatedWithFailure')
+    expect(allSrc).not.toContain('TERMINAL_FAILURE_REASONS')
   })
 
   test('P2-#2: budget_exhausted and max_turns_reached route through closeAtTurnEnd + recordTranscript', () => {
@@ -186,9 +199,18 @@ describe('Wave 2D QueryEngine alignment (P0-4, P2-#2, #1492, #1640)', () => {
       expect(turnsVerdict.maxTurns).toBe(5)
     }
 
-    const src = readFileSync(join(import.meta.dir, '../QueryEngine.ts'), 'utf8')
-    expect(src).toContain("msgType !== 'stream_event'")
-    expect(src).toContain('await recordTranscript(this.mutableMessages)')
+    const loopSrc = readFileSync(
+      join(import.meta.dir, '../queryEngine/turnStreamLoop.ts'),
+      'utf8',
+    )
+    const verdictSrc = readFileSync(
+      join(import.meta.dir, '../queryEngine/resultVerdict.ts'),
+      'utf8',
+    )
+    expect(loopSrc).toContain("msgType !== 'stream_event'")
+    expect(verdictSrc).toContain(
+      'await recordTranscript(state.mutableMessages)',
+    )
   })
 
   test('#1492: extractDecisionReasonCode + auto-mode no-verdict denial emits error_during_execution', () => {

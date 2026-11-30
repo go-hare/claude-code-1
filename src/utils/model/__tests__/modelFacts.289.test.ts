@@ -83,7 +83,14 @@ describe('densable 2.1.289 modelFacts zu', () => {
 
 describe('densable 2.1.289 SDK query() bag plumbing', () => {
   test('QueryEngine converts boolean skipAttachments via gold ternary', () => {
-    const qe = readFileSync(join(ROOT, 'src/QueryEngine.ts'), 'utf8')
+    const qeDir = join(ROOT, 'src/queryEngine')
+    const qe = [
+      readFileSync(join(ROOT, 'src/QueryEngine.ts'), 'utf8'),
+      ...readdirSync(qeDir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(qeDir, f), 'utf8')),
+    ].join('\n')
     expect(qe).toContain('skipAttachments: options?.skipAttachments')
     expect(qe).toContain('options.shouldQuery === false')
     expect(qe).toContain("'all'")
@@ -133,7 +140,7 @@ describe('densable 2.1.289 Syo leftoverQrr fetch map', () => {
     expect(facts).toContain('leftoverQrrHasTimedSlot')
     expect(facts).toContain('peekClientDataFetch')
     const collapse = readFileSync(
-      join(ROOT, 'src/utils/collapseReadSearch.ts'),
+      join(ROOT, 'src/utils/collapseReadSearch/clientData.ts'),
       'utf8',
     )
     expect(collapse).toContain('setFetchesClientData')
@@ -173,7 +180,10 @@ describe('densable 2.1.289 Syo leftoverQrr fetch map', () => {
 
 describe('densable 2.1.289 Fi stream_request_start', () => {
   test('Hze maps stream_request_start to system/status/requesting', () => {
-    const qe = readFileSync(join(ROOT, 'src/QueryEngine.ts'), 'utf8')
+    const qe = readFileSync(
+      join(ROOT, 'src/queryEngine/turnStreamLoop.ts'),
+      'utf8',
+    )
     expect(qe).toContain("case 'stream_request_start'")
     expect(qe).toContain("status: 'requesting'")
     expect(qe).toContain('if (includePartialMessages)')

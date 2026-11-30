@@ -25,10 +25,17 @@ describe('Wave 316-318 Group B: Query / TurnStepHooks / QueryEngine', () => {
   })
 
   test('#1493, #1632, #1633, #1653: QueryEngine.ts consumes stop notice, slash cmd stderr, and result verdict', () => {
-    const src = readFileSync(join(srcRoot, 'QueryEngine.ts'), 'utf8')
-    expect(src).toContain('getAutoModeUnavailableStopNotice()')
-    expect(src).toContain('localCommandFallbackText')
-    expect(src).toContain('resolveQueryEngineResultVerdict')
-    expect(src).toContain('api_error_status')
+    const verdictSrc = readFileSync(
+      join(srcRoot, 'queryEngine/resultVerdict.ts'),
+      'utf8',
+    )
+    const localSrc = readFileSync(
+      join(srcRoot, 'queryEngine/localCommandOutput.ts'),
+      'utf8',
+    )
+    expect(verdictSrc).toContain('getAutoModeUnavailableStopNotice()')
+    expect(localSrc).toContain('localCommandFallbackText')
+    expect(verdictSrc).toContain('resolveQueryEngineResultVerdict')
+    expect(verdictSrc).toContain('api_error_status')
   })
 })

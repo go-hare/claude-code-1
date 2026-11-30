@@ -203,6 +203,7 @@ describe('leftover 239 Uln / dCh / CFE / uCh / AFE', () => {
     expect(listed).toEqual({
       success: false,
       error: 'manifest no_auth',
+      kind: 'manifest',
     })
   })
 

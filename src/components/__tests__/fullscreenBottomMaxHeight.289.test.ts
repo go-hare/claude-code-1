@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, test } from 'bun:test'
@@ -76,10 +77,29 @@ describe('densable 2.1.289 tot Ne bottom chrome', () => {
     expect(scrollChunk.indexOf('<Box flexGrow={1} />')).toBeLessThan(
       scrollChunk.indexOf('<SpinnerWithVerb'),
     )
-    expect(scrollChunk).toContain('isLoading && !showSpinner')
+    // Official 2.1.331 focused spinner isolation: uses focusedIsLoading so main spinner state does not leak onto viewed subagents
+    expect(scrollChunk).toContain('focusedIsLoading && !showSpinner')
     expect(scrollChunk).toContain('LeftoverMhrRetryRow')
     expect(scrollChunk).not.toContain('!hasRunningTeammates &&')
-    expect(src.slice(above, bottom)).toContain('<PluginAbovePromptSite')
+    const overlaysSrc = readFileSync(
+      join(
+        fileURLToPath(new URL('.', import.meta.url)),
+        '../../screens/repl/ReplBottomOverlays.tsx',
+      ),
+      'utf8',
+    )
+    expect(src.slice(above, bottom)).toContain('<ReplAbovePromptSurveys')
+    const surveysStart = overlaysSrc.indexOf(
+      'export function ReplAbovePromptSurveys',
+    )
+    const prePromptStart = overlaysSrc.indexOf(
+      'export function ReplBottomPrePromptOverlays',
+    )
+    expect(surveysStart).toBeGreaterThan(-1)
+    expect(prePromptStart).toBeGreaterThan(surveysStart)
+    expect(overlaysSrc.slice(surveysStart, prePromptStart)).toContain(
+      '<PluginAbovePromptSite',
+    )
     expect(src.slice(above, bottom)).toContain('<TaskListV2')
     expect(src.slice(above, bottom)).toContain(
       '<DialogHost variant="bottom" suppressReason={dialogSuppressReason} />',

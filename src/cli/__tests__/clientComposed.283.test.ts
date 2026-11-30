@@ -27,7 +27,10 @@ describe('densable 2.1.283 client_composed / verbatim', () => {
     expect(print).toContain('userMsg.client_composed === true')
     expect(print).toContain('skipSlashCommands: true, skipAttachments: true')
     expect(print).toContain('cmd.skipAttachments === true')
-    const qe = readFileSync(join(ROOT, 'src/QueryEngine.ts'), 'utf8')
+    const qe = readFileSync(
+      join(ROOT, 'src/queryEngine/turnPreparation.ts'),
+      'utf8',
+    )
     expect(qe).toContain('skipAttachments: options?.skipAttachments')
   })
 

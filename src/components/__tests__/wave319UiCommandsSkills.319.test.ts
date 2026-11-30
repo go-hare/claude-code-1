@@ -297,7 +297,8 @@ describe('Wave 319 Group 4 — Skills, Commands, UI & Core Alignments', () => {
 
   test('#1745: login.tsx dismisses immediately on Enter and runs refresh in background', () => {
     const src = readFileSync(join(ROOT, 'src/commands/login/login.tsx'), 'utf8')
-    expect(src).toContain('props.onDone(true')
+    expect(src).toContain('onDone(true, mainLoopModel)')
+    expect(src).toContain('onDone={handleOAuthDone}')
     expect(src).toContain('refreshGrowthBookAfterAuthChange')
   })
 

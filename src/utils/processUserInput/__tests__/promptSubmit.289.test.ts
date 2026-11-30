@@ -222,7 +222,7 @@ describe('densable 2.1.289 Unn CLt/vLt/Ios/RNe', () => {
     expect(handle).toContain("admissionExempt: 'resurrected'")
     expect(handle).toContain('{ ahead: true }')
     const collapse = readFileSync(
-      join(ROOT, 'src/utils/collapseReadSearch.ts'),
+      join(ROOT, 'src/utils/collapseReadSearch/clientData.ts'),
       'utf8',
     )
     expect(collapse).toContain('leftoverQrrInstallClientData')
