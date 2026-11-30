@@ -44,7 +44,7 @@ TOKEN_BUDGET 让用户在 prompt 中指定一个 output token 预算目标（如
          │
          ▼
 ┌─────────────────────────┐
-│  REPL.tsx               │  提交时调用
+│  runReplTurn.ts         │  提交时调用
 │  snapshotOutputTokens   │  snapshotOutputTokensForTurn(500000)
 │  ForTurn(500000)        │  记录 turn 起始 token 数 + 预算
 └────────┬────────────────┘
@@ -134,23 +134,20 @@ query() 函数内：
 
 | 文件 | 职责 |
 |------|------|
-| `components/PromptInput/PromptInput.tsx:534` | 输入框中高亮预算语法 |
-| `components/Spinner.tsx:319-338` | spinner 显示进度百分比 + ETA |
-| `screens/REPL.tsx:2897` | 提交时解析预算并快照 |
-| `screens/REPL.tsx:2138` | 用户取消时清除预算 |
-| `screens/REPL.tsx:2963` | turn 结束时捕获预算信息用于显示 |
+| `src/components/PromptInput/promptInput/usePromptHighlights.ts:140` | 输入框中通过 `findTokenBudgetPositions` 高亮预算语法 |
+| `src/components/Spinner.tsx:616-630` | spinner 显示进度百分比 + ETA |
+| `src/screens/repl/runReplTurn.ts:2127-2130` | 提交时解析预算并调用 `snapshotOutputTokensForTurn` 快照 |
+| `src/screens/repl/useReplCancelAndQueue.ts:386-388` | 用户取消（Escape）时调用 `snapshotOutputTokensForTurn(null)` 清除预算 |
+| `src/screens/repl/runReplTurn.ts:2255-2268` | turn 结束时捕获 `budgetInfo` 用于显示并重置预算 |
 
-#### 6. 系统提示 — `src/constants/prompts.ts:538-551`
+#### 6. 系统提示与进度注入
 
-注入 `token_budget` section：
+- 独立的 `token_budget` system prompt section 已在 2.1.289 gold prompt 对齐中移除；模型在每轮通过下方的 `output_token_usage` attachment（由 `src/utils/messages/attachmentNormalizer.ts:1061-1074` 规范化为 meta user `<system-reminder>`）感知当前 turn / session 输出 token 与预算进度。
+- `src/constants/prompts.ts:929-962` 负责注入 `total_tokens_reminder`（`<total_tokens>N tokens left</total_tokens>`）系统段落。
 
-> "When the user specifies a token target (e.g., '+500k', 'spend 2M tokens', 'use 1B tokens'), your output token count will be shown each turn. Keep working until you approach the target — plan your work to fill it productively. The target is a hard minimum, not a suggestion. If you stop early, the system will automatically continue you."
+#### 7. API 附件 — `src/utils/attachments/modeAndEffortReminders.ts:832-848`
 
-注意：这段 prompt **无条件缓存**（不随预算开关变化），因为 "When the user specifies..." 的措辞在没有预算时是空操作。
-
-#### 7. API 附件 — `src/utils/attachments.ts:3830-3845`
-
-每轮 API 调用附带 `output_token_usage` attachment：
+每轮 API 调用附带 `output_token_usage` attachment（由 `getOutputTokenUsageAttachment()` 生成）：
 
 ```json
 {
@@ -168,8 +165,8 @@ query() 函数内：
 1. **90% 阈值而非 100%**：在 `COMPLETION_THRESHOLD = 0.9` 处停止，避免最后一轮 nudge 产生远超预算的 token
 2. **收益递减保护**：连续 3 轮 nudge 后如果每轮产出 < 500 tokens，判定模型已无实质进展，提前终止
 3. **子 agent 豁免**：AgentTool 内部的子任务不做预算检查，避免子任务重复触发续接
-4. **无条件缓存系统提示**：预算 prompt 始终注入（不随预算变化 toggle），避免每次切换预算导致 ~20K token 的 cache miss
-5. **用户取消清预算**：按 Escape 取消时调用 `snapshotOutputTokensForTurn(null)`，防止残留预算触发续接
+4. **通过 attachment 报告进度**：不在 system prompt 里按预算动态切换段落，避免每次开关预算导致 ~20K token 的 cache miss
+5. **用户取消清预算**：按 Escape 取消时在 `src/screens/repl/useReplCancelAndQueue.ts:386-388` 调用 `snapshotOutputTokensForTurn(null)`，防止残留预算触发续接
 
 ## 五、使用方式
 
@@ -189,10 +186,12 @@ FEATURE_TOKEN_BUDGET=1 bun run dev
 |------|------|------|
 | `src/utils/tokenBudget.ts` | 73 | 正则解析 + 位置查找 + 续接消息生成 |
 | `src/query/tokenBudget.ts` | 93 | 预算追踪器 + continue/stop 决策 |
-| `src/bootstrap/state.ts:724-743` | 20 | turn 级 token 快照状态 |
-| `src/constants/prompts.ts:538-551` | 14 | 系统提示注入 |
-| `src/utils/attachments.ts:3830-3844` | 17 | API attachment 附加 |
-| `src/query.ts:280,1311-1358` | 48 | 主循环集成 |
-| `src/screens/REPL.tsx:2897,2963,2138` | 20 | REPL 提交/完成/取消处理 |
-| `src/components/Spinner.tsx:319-338` | 20 | 进度条 UI |
-| `src/components/PromptInput/PromptInput.tsx:534` | 1 | 输入高亮 |
+| `src/bootstrap/state.ts:712-732` | 21 | turn 级 token 快照状态（委托 `turnBudget`） |
+| `src/constants/prompts.ts:929-962` | 34 | `total_tokens_reminder` 系统段落 |
+| `src/utils/attachments/modeAndEffortReminders.ts:832-848` | 17 | `output_token_usage` attachment 生成 |
+| `src/utils/messages/attachmentNormalizer.ts:1061-1074` | 14 | `output_token_usage` 渲染为 `<system-reminder>` |
+| `src/query.ts:469,1687-1736` | 51 | 主循环集成（`createBudgetTracker` / `checkTokenBudget`） |
+| `src/screens/repl/runReplTurn.ts:2127-2130,2255-2268` | 18 | REPL 提交快照与 turn 结束捕获/清空 |
+| `src/screens/repl/useReplCancelAndQueue.ts:386-388` | 3 | REPL 用户取消时清空预算 |
+| `src/components/Spinner.tsx:616-630` | 15 | 进度条 UI |
+| `src/components/PromptInput/promptInput/usePromptHighlights.ts:140` | 1 | 输入高亮（`findTokenBudgetPositions`） |

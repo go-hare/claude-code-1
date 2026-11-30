@@ -1,8 +1,8 @@
 # 项目交接文档 — Claude Code 源码重建版
 
-> 生成时间：2026-08-23 · 基线 commit `f5987063` · 分支 `main` · npm 版本 `2.7.45`
+> 生成时间：2026-08-23（2026-11-30 刷新规模统计、巨石拆分与控制面统一记录）· 基线 commit `b96464c1f`（+ RAK-6 P0/P1）· 分支 `main` · npm 版本 `2.7.311`
 >
-> 本文档面向**接手这个仓库的工程师**。目标是让你在不看完 100 万行代码的前提下，
+> 本文档面向**接手这个仓库的工程师**。目标是让你在不看完 220 万行代码的前提下，
 > 理解「一次用户输入是如何变成模型调用和工具执行的」，以及「每个子系统在哪里、什么时候被激活」。
 
 ---
@@ -42,35 +42,41 @@ ACP、微信集成等）。
 - React Compiler 产物：`const $ = _c(23)` 这类 memoization 样板
 - 反编译残留的短变量名（`Y8p`、`qWT`、`LDn`）—— 这些是**上游 minified 符号名**，
   在对齐文档里作为"锚点"使用，**不要重命名**
-- 42 条 Biome lint 规则被主动关闭（`biome.json`），因为反编译代码不适合严格 lint
+- 43 条 Biome lint 规则被主动关闭（`biome.json`），因为反编译代码不适合严格 lint
 
-### 1.2 规模统计（实测）
+### 1.2 规模统计（2026-11-30 实测）
 
 | 指标 | 数值 |
 |------|------|
-| TS/TSX 文件数（src + packages，排除 node_modules/dist） | **4,415** |
-| 总行数 | **1,049,207** |
-| 测试文件数 | **1,220** |
-| 测试代码行数 | **212,305** |
-| workspace packages | 17 个（`packages/*`、`packages/@ant/*`、`packages/@go-hare/*`） |
+| TS/TSX 文件数（src + packages，排除 node_modules/dist） | **7,343** |
+| 总行数 | **2,207,656** |
+| 测试文件数（`*.test/spec.ts(x)`，含 `tests/`） | **3,101** |
+| 测试代码行数 | **636,763** |
+| workspace packages | **25 个**（17 个源码包，含 `packages/win-sandbox-native` + 8 个 `@go-hare/claude-code-<platform>` 产物包；原 `packages/builtin-tools` / `agent-tools` / `mcp-client` 已回收至 `src/`，`packages/* → src/` 静态反向引用为 **0**） |
 
-### 1.3 最大的几个文件（改动风险最高）
+### 1.3 最大的几个文件（2026-11-30 实测，排除测试文件）
+
+> 原先 5,000–13,000 行的第一、二、三批巨石入口（`main.tsx`、`cloudSession.ts`、`AgentView.tsx`、`attachments.ts`、`permissions.ts`、`Config.tsx`、`bashPermissions.ts`、`marketplaceManager.ts`、`worktree.ts`、`bridgeMain.ts`、`pluginLoader.ts`、`PromptInput.tsx`、`REPL.tsx`、`print.ts`、`sessionStorage.ts`、`messages.ts`、`hooks.ts`、`claude.ts`、`query.ts`）均已完成模块化拆分为薄入口 + 无环子目录，当前全库已无 5,000+ 行文件（且 `src/utils/permissions/`、`src/cli/`、`src/bridge/` 内部静态值循环依赖已全部归零）。
 
 | 行数 | 文件 | 说明 |
 |------|------|------|
-| 8,301 | `src/screens/REPL.tsx` | 交互式主屏幕，几乎所有 UI 状态汇聚点 |
-| 7,804 | `src/cli/print.ts` | headless / `-p` 模式主循环 |
-| 7,123 | `src/utils/sessionStorage.ts` | 会话 transcript 持久化 |
-| 7,076 | `src/utils/messages.ts` | 消息构造/规范化工具集 |
-| 6,321 | `src/main.tsx` | Commander CLI 定义 + 主 action |
-| 5,499 | `src/utils/hooks.ts` | 用户 hooks 执行引擎 |
-| 5,266 | `src/services/api/claude.ts` | 核心 API 客户端 |
-| 4,437 | `src/utils/bash/bashParser.ts` | Bash 命令 AST 解析（权限前缀匹配用） |
-| 4,383 | `src/services/mcp/client.ts` | MCP 客户端 |
-| 3,298 | `src/query.ts` | **主对话循环** |
+| 4,767 | `src/utils/bash/bashParser.ts` | Bash 命令 AST 解析（权限前缀匹配用） |
+| 4,713 | `src/utils/auth.ts` | OAuth / API Key / 多方登录鉴权 |
+| 4,660 | `src/utils/bash/ast.ts` | Bash AST 类型与遍历器 |
+| 4,653 | `packages/@ant/computer-use-mcp/src/toolCalls.ts` | Computer Use MCP 工具调用分发 |
+| 4,629 | `packages/@ant/ink/src/core/ink.tsx` | Ink 终端渲染核心引擎 |
+| 4,550 | `src/services/mcp/auth.ts` | MCP OAuth / 动态客户端注册与鉴权 |
+| 4,544 | `src/utils/storageV5/digestLog.ts` | StorageV5 摘要日志与并发一致性 |
+| 4,341 | `src/utils/permissions/filesystem.ts` | 文件系统权限规则与路径边界检查 |
+| 4,281 | `src/utils/collapseReadSearch.ts` | 读/搜工具调用折叠与摘要聚合 |
+| 4,229 | `src/utils/config.ts` | 全局配置读写与 schema 管理 |
 
-> 交接建议：`src/query.ts`（3,298 行）是全项目**信息密度最高**的文件。读懂它 =
-> 读懂 70% 的运行逻辑。
+已拆分的核心入口（薄入口 + 无环子模块目录）：
+- 第一梯队（6k–8k）：`src/main.tsx`（382 行 → `src/cli/commands/` + `src/cli/main/`）、`src/cli/cloudSession.ts`（202 行 → `src/cli/cloudSession/`）、`src/screens/AgentView.tsx`（302 行 → `src/screens/agentView/`）、`src/utils/attachments.ts`（732 行 → `src/utils/attachments/`）、`src/utils/permissions/permissions.ts`（201 行 → `src/utils/permissions/`）
+- 第二梯队（4.9k–5.9k）：`src/components/Settings/Config.tsx`（848 行 → `src/components/Settings/config/`）、`src/components/PromptInput/PromptInput.tsx`（921 行 → `src/components/PromptInput/promptInput/`）、`src/tools/BashTool/bashPermissions.ts`（57 行 → `src/tools/BashTool/bashPermissions/`）、`src/utils/worktree.ts`（96 行 → `src/utils/worktree/`）、`src/utils/plugins/marketplaceManager.ts`（569 行 → `src/utils/plugins/marketplace/`）、`src/utils/plugins/pluginLoader.ts`（49 行 → `src/utils/plugins/loader/`）、`src/bridge/bridgeMain.ts`（49 行 → `src/bridge/main/`）
+- 历史大入口：`src/screens/REPL.tsx`（2,388 行 → `src/screens/repl/`）、`src/query.ts`（2,107 行 → `src/query/`）、`src/cli/print.ts`（1,403 行 → `src/cli/print/`）、`src/services/api/claude.ts`（1,333 行 → `src/services/api/claude/`）、`src/utils/sessionStorage.ts`（323 行 → `src/utils/sessionStorage/`）、`src/utils/messages.ts`（247 行 → `src/utils/messages/`）、`src/utils/hooks.ts`（169 行 → `src/utils/hooks/`）
+
+> 交接建议：`src/query.ts`（2,107 行）+ `src/query/` 仍是全项目**信息密度最高**的模块。读懂它 = 读懂 70% 的运行逻辑。
 
 ---
 
@@ -84,9 +90,9 @@ ACP、微信集成等）。
 - ESM（`"type": "module"`），TSX + `react-jsx` transform。
 - TypeScript **strict 模式**，`bunx tsc --noEmit` 必须零错误。
 
-### 2.2 两条构建流水线
+### 2.2 构建流水线（单轨 Bun.build，对齐官方）
 
-**主线：Bun.build**（`build.ts`）
+**主线：Bun.build**（`build.ts`；已移除历史 Vite 备选流水线）
 
 ```
 bun run build
@@ -97,13 +103,6 @@ bun run build
   → 复制 vendor/（ripgrep、audio-capture、clipboard-image）→ dist/vendor/
   → 生成 dist/cli-bun.js + dist/cli-node.js（shebang wrapper）
 ```
-
-**备选：Vite**（`vite.config.ts` + `scripts/post-build.ts`）
-
-```
-bun run build:vite  → vite build（SSR rollup，chunk 输出到 dist/chunks/）+ post-build.ts
-```
-两条流水线都用 `scripts/vite-plugin-feature-flags.ts` / Bun features 做 feature DCE。
 
 ### 2.3 为什么必须代码分割（重要）
 
@@ -148,7 +147,7 @@ bun run dev                  # 全 feature 开启，跑 cli.tsx
 bun run dev:inspect          # BUN_INSPECT=9229 调试
 echo "hi" | bun run src/entrypoints/cli.tsx -p    # pipe 模式
 bun run build                # 主构建
-bun run precheck             # ★ typecheck + biome check:fix + bun test，任务完成必跑
+bun run precheck             # ★ typecheck + biome check:fix + docs:check --quiet + bun test + check:ci，任务完成必跑
 bun run typecheck
 bun test src/query/__tests__/xxx.test.ts   # 单文件
 bun run rcs                  # 启动自托管 Remote Control Server
@@ -176,11 +175,11 @@ bin/claude.exe (原生二进制)
 | 位置 | 行为 |
 |------|------|
 | L5 | `performanceShim.js` **必须第一个 import** — 替换 `globalThis.performance`，避免长会话 JSC Vector 增长 |
-| L6–23 | MACRO fallback（defines 未注入时从 env 读） |
-| L25–48 | `FORCE_INTERACTIVE` — 强制 `stdin/stdout/stderr.isTTY = true`（嵌套启动用） |
-| L52 | `COREPACK_ENABLE_AUTO_PIN=0` |
-| L56–61 | `CLAUDE_CODE_REMOTE` → 追加 `--max-old-space-size=8192` 到 `NODE_OPTIONS` |
-| L68–81 | `ABLATION_BASELINE` feature gate |
+| L12–24 | MACRO fallback（defines 未注入时从 env 读） |
+| L26–49 | `FORCE_INTERACTIVE` — 强制 `stdin/stdout/stderr.isTTY = true`（嵌套启动用） |
+| L72 | `COREPACK_ENABLE_AUTO_PIN=0` |
+| L76–81 | `CLAUDE_CODE_REMOTE` → 追加 `--max-old-space-size=8192` 到 `NODE_OPTIONS` |
+| L88–101 | `ABLATION_BASELINE` feature gate |
 
 ### 3.3 fast path 优先级（严格自上而下，首个命中即生效）
 
@@ -201,33 +200,31 @@ bin/claude.exe (原生二进制)
 | 13 | `daemon` | `DAEMON` 或 `BG_SESSIONS` | daemon 子命令树 |
 | 14 | `autonomy` | — | 纯文本 autonomy 检视，`exit(0)` |
 | 15 | `--bg` / `--background`（任意位置） | `BG_SESSIONS` | 后台会话派发 |
-| 16 | `ps` / `logs` / `attach` / `kill` / `rm` | `BG_SESSIONS` | 后台会话管理 |
-| 17 | `job`（及废弃的 `new`/`list`/`reply`） | `TEMPLATES` | 模板任务 |
-| 18 | `self-hosted-runner` | — | BYOC runner |
-| 19 | `--tmux` + `-w/--worktree` | — | exec 进 tmux worktree |
-| 20 | `--update` / `--upgrade` 单独出现 | — | 改写 argv 为 `update` |
-| 21 | `--bare` | — | 提前设 `CLAUDE_CODE_SIMPLE=1` |
-| 22 | **默认** | — | earlyInput + keychain 预取 → `main.tsx` |
+| 16 | `ps` / `logs` / `stop` / `attach` / `kill` / `rm` / `respawn` | `BG_SESSIONS` | 后台会话管理 |
+| 17 | `self-hosted-runner` | — | BYOC runner |
+| 18 | `--tmux` + `-w/--worktree` | — | exec 进 tmux worktree |
+| 19 | `--update` / `--upgrade` 单独出现 | — | 改写 argv 为 `update` |
+| 20 | `--bare` / `--safe-mode` / `--ignore-persisted-trust` | — | 提前设对应 env 标志 |
+| 21 | **默认** | — | earlyInput + keychain / bash snapshot 预取 → `main.tsx` |
 
-默认路径细节（`cli.tsx` L485–500）：
-1. `startCapturingEarlyInput()` — 在重型 import 之前抢先捕获 stdin
-2. `startKeychainPrefetch()`
+默认路径细节（`cli.tsx` L717–769）：
+1. `startCapturingEarlyInput()` — 在重型 import 之前抢先捕获 stdin（管道 `--help` 除外）
+2. `startKeychainPrefetch()` + 非一次性子命令的 `startBashSnapshotHeadStart()`
 3. 动态 `import('../main.jsx')` → `await cliMain()`
 
-### 3.4 `src/main.tsx` — Commander 层
+### 3.4 `src/main.tsx` + `src/cli/main/` — Commander 层
 
-**`main()` 在 Commander 之前做的事：**
+**`main()`（`src/main.tsx`）在 Commander 之前做的事：**
 1. Windows `NoDefaultCurrentDirectoryInExePath`
 2. `initializeWarningHandler()`
 3. `process.on('exit')` — workflow shutdown + cursor reset
 4. `SIGINT` handler（print 模式和 bg session 跳过）
-5. deep link / connect URL 改写（`DIRECT_CONNECT`）
-6. `--handle-uri` / macOS URL handler（`LODESTONE`）
-7. `assistant` / `ssh` argv 剥离（`KAIROS` / `SSH_REMOTE`）
-8. **交互性判定**（L1083–1108）：
+5. `--handle-uri` / macOS URL handler（`LODESTONE`）
+6. `assistant` / `ssh` argv 剥离（`KAIROS` / `SSH_REMOTE`）
+7. **交互性判定**（`src/main.tsx`）：
    `-p`/`--print`、`--init-only`、`--sdk-url`、或非 TTY → 非交互
    → `setIsInteractive()`、`initializeEntrypoint()`、`setClientType()`
-9. `eagerLoadSettings()` → `await run()`（Commander）
+8. `eagerLoadSettings()` → `await run()`（Commander，root options / `preAction` / 默认 `.action()` 分别拆至 `src/cli/main/`：`rootOptions.ts`、`preAction.ts`、`defaultAction.ts` 等）
 
 **Commander `preAction` hook**（每个被执行的命令都跑，`--help` 除外）：
 1. 等 keychain 预取完成
@@ -275,21 +272,21 @@ git root 检测、session memory、skill learning observer、file-changed watche
 
 | 优先级 | 模式 | 行为 |
 |--------|------|------|
-| 1 | `headless` | → `src/cli/print.ts` `runHeadless()` |
+| 1 | `headless` | → `src/cli/main/headlessLaunch.ts` → `src/cli/print.ts` `runHeadless()` |
 | 2 | `continue` | `loadConversationForResume` → `launchRepl` |
-| 3 | `direct-connect` | `createDirectConnectSession` → `launchRepl` |
-| 4 | `ssh-remote` | `createSSHSession` → `launchRepl` |
-| 5 | `assistant-chat` | 会话发现/选择 → remote viewer REPL |
-| 6 | `resume-like` | `--resume` / `--from-pr` / `--teleport` / `--remote` |
-| 7 | `interactive` | 全新 REPL |
+| 3 | `ssh-remote` | `src/cli/main/remoteAndSshLaunch.ts` → `createSSHSession` → `launchRepl` |
+| 4 | `assistant-chat` | 会话发现/选择 → remote viewer REPL |
+| 5 | `resume-like` | `src/cli/main/resumeLaunch.ts`（`--resume` / `--from-pr` / `--teleport` / `--remote`） |
+| 6 | `interactive` | `src/cli/main/interactiveSetup.tsx` → 全新 REPL |
 
 `launchRepl()`（`src/replLauncher.tsx`）挂载 `App` + `REPL`，可选 rendezvous server，
 调 `startDeferredPrefetches()`，然后 `root.waitUntilExit()`。
 
 ### 3.8 Headless / `-p` 模式
 
-入口：`src/cli/print.ts` `runHeadless()`（L569+），由 `main.tsx` ~L3803 以 `void` 调用
-（不阻塞 `main()` 返回，进程靠 print loop 保活）。
+入口：`src/cli/print.ts` `runHeadless()`（子模块拆至 `src/cli/print/`），由
+`src/cli/main/headlessLaunch.ts`（经 `src/cli/main/defaultAction.ts` 分发）调用
+（进程靠 print loop 保活）。
 
 I/O 抽象 `getStructuredIO()`：
 - `--sdk-url` → **`RemoteIO`**（`src/cli/remoteIO.ts`，继承 StructuredIO，WS/SSE + CCR v2）
@@ -311,15 +308,14 @@ I/O 抽象 `getStructuredIO()`：
 
 这是全文最重要的一节。
 
-### 4.1 两条入口路径（注意：REPL 目前不走 QueryEngine）
+### 4.1 两条入口路径（2026-11-29 已统一接入 `HostEngine` 控制面）
 
 ```
-SDK / headless:  QueryEngine.submitMessage()  →  query()
-交互 REPL:       hostEngine.runTurn → runHostEngineTurn → query()   ← 直接调用
+SDK / headless:  QueryEngine (→ createQueryEngineHostControlPlane → HostEngine) → query()
+交互 REPL:       replHostEngine (→ HostEngine) → runHostEngineTurn → query()
 ```
 
-`src/QueryEngine.ts` L206–212 有注释说明：REPL 接入 QueryEngine 是**计划中但尚未落地**。
-交接时不要以为 REPL 走的是 QueryEngine。
+两条入口现已共享同一个 `HostEngine`（`src/engine/hostEngine.ts`）控制面原语：closed-gate（`Ye`）、串行 turn 队列、`interrupt` / `command_lifecycle` 与 sticky 控制 intent（`setModel` / `setPermissionMode` / `setMaxThinkingTokens` / `applyFlagSettings` / `seedReadState`）；区别仅在于 `runTurn` 适配器不同（交互 REPL 走 `runHostEngineTurn`，SDK / headless / ACP 走 `QueryEngine` 经 `src/engine/queryEngineHostAdapter.ts`）。
 
 ### 4.2 术语对齐
 
@@ -330,37 +326,37 @@ SDK / headless:  QueryEngine.submitMessage()  →  query()
 ### 4.3 `src/query.ts` 结构
 
 ```
-query()  L291        外层：Langfuse trace、observer agent tap、finally 清理
-  └─ queryLoop()  L594   while(true) 无限循环，State 结构体 L275–289
+query()  (`src/query.ts` L2083)      外层：Langfuse trace、observer agent tap、finally 清理
+  └─ queryLoop()  (`src/query.ts` L411)  while(true) 无限循环，`State` 结构体位于 `src/query/queryTypes.ts`
 ```
 
 ### 4.4 每次迭代的 Phase A：API 调用前的上下文准备
 
 | 步骤 | 位置 | 作用 |
 |------|------|------|
-| memory prefetch | L663–666 | 相关记忆侧查询（每个用户 turn 一次） |
-| skill / deferred-tool prefetch | L694–703 | 每迭代一次 |
-| yield `stream_request_start` | L705 | 通知 UI/SDK 新请求 |
-| compact 边界切片 | L733 | `getMessagesAfterCompactBoundary(messages)` |
-| 剥离 thinking signature | L739–754 | 避免换模型后 400 |
-| 释放 `toolUseResult` | L772–783 | 浅拷贝剥离给 API，UI 保留副本 |
-| tool result 预算 | L797–812 | `applyToolResultBudget` |
-| **snip** | L819–828 | `HISTORY_SNIP`：截断旧工具历史 |
-| **microcompact** | L832–854 | 清空旧 tool result **内容**（保留 id） |
-| **context collapse** | L868–875 | `CONTEXT_COLLAPSE`：读时投影 |
-| **autocompact** | L882–971 | 超阈值则整段摘要 |
-| 同步 `toolUseContext.messages` | L974–977 | 给工具/权限用 |
+| memory prefetch | `startRelevantMemoryPrefetch`（`src/query.ts` L473–476） | 相关记忆侧查询（每个用户 turn 一次） |
+| skill / deferred-tool prefetch | `src/query.ts` L570–579 | 每迭代一次 |
+| yield `stream_request_start` | `src/query.ts` L593 | 通知 UI/SDK 新请求 |
+| compact 边界切片 | `src/query.ts` L624 | `getMessagesAfterCompactBoundary(messages)` |
+| 剥离 thinking signature | `stripSignatureBlocks`（`src/query/streamAndFallback.ts` / `claude/`） | 避免换模型后 400 |
+| 释放 `toolUseResult` | `runPreApiMessagePrep`（`src/query/compactBridge.ts`） | 浅拷贝剥离给 API，UI 保留副本 |
+| tool result 预算 | `runPreApiMessagePrep`（`src/query/compactBridge.ts`） | `applyToolResultBudget` |
+| **snip** | `runPreApiMessagePrep`（`src/query/compactBridge.ts`） | `HISTORY_SNIP`：截断旧工具历史 |
+| **microcompact** | `runPreApiMessagePrep`（`src/query/compactBridge.ts`） | 清空旧 tool result **内容**（保留 id） |
+| **context collapse** | `runPreApiMessagePrep`（`src/query/compactBridge.ts`） | `CONTEXT_COLLAPSE`：读时投影 |
+| **autocompact** | `runProactiveCompactionPhase`（`src/query/compactBridge.ts`） | 超阈值则整段摘要 |
+| 同步 `toolUseContext.messages` | `src/query.ts` L695–698 | 给工具/权限用 |
 
 **压缩顺序是刻意的**：snip → microcompact → collapse → autocompact。
 snip 省下的 token 会传给 autocompact（`snipTokensFreed`）。
 
 ### 4.5 Phase B：请求装配
 
-- **StreamingToolExecutor** — Statsig gate `tengu_streaming_tool_execution2` 开时创建
-- **权限层读取** — model / thinking / effort 来自 sticky layers（`src/engine/permissionLayerReaders.ts`）
-- **Fable 同意流程** — 可能中止或换模型（L1023–1124）
-- **blocking limit 抢占** — autocompact 关闭且超硬限时，合成 PTL 错误（L1138–1196）
-- **预测式 autocompact** — `当前 token + 预估本轮增长 > 窗口` 时**提前**压缩（L1198–1238）
+- **StreamingToolExecutor** — 在 `queryLoop` 创建（`src/query.ts` L705–710）
+- **权限层读取** — model / thinking / effort 来自 sticky layers（`src/engine/permissionLayerReaders.ts`，`src/query.ts` L723–735）
+- **Fable 同意流程** — `runFableOverageConsentGate()`，可能中止或换模型（`src/query.ts` L779–791）
+- **blocking limit 抢占** — autocompact 关闭且超硬限时，合成 PTL 错误（`src/query.ts` L806–825）
+- **预计算压缩阈值评估（precompute）** — `runProactiveCompactionPhase()` 内在未触发 autocompact 且启用 `isPrecomputeCompactionEnabled()` 时通过 `getPrecomputeArmThreshold()` 评估（`src/query/compactBridge.ts`）
 
 ### 4.6 Phase C：流式 API 调用
 
@@ -373,29 +369,29 @@ snip 省下的 token 会传给 autocompact（`snipTokensFreed`）。
 - abort：`toolUseContext.abortController.signal`
 - task budget：`taskBudget.total`（跨压缩保持 remaining）
 
-**流消费循环**（L1447–2009）关键点：
+**流消费循环**（`runStreamingApiAttemptWithFallbacks`，`src/query/streamAndFallback.ts`）关键点：
 
 1. 服务端事件：`server_fallback`、`refusal_no_fallback`、`fallback_request` → 换模型/抢救
 2. 流中 fallback 时给孤儿 partial assistant 消息打 tombstone
-3. **tool_use 收集**：扫描每条 assistant 消息，块推入 `toolUseBlocks[]`，置 `needsFollowUp = true`
-   > **重要**：L981–984 注释明确 —— **不信任 `stop_reason === 'tool_use'`**，
-   > 只信实际扫到的 tool_use 块
+3. **tool_use 收集**：扫描每条 assistant 消息，块推入 `toolUseBlocks[]`，置 `needsFollowUp = true`（`src/query/streamAndFallback.ts` L1271–1281）
+   > **重要**：**不信任 `stop_reason === 'tool_use'`**，
+   > 只信实际扫到的 `tool_use` 块
 4. **流式工具执行**：块到达即 `streamingToolExecutor.addTool()`，完成的结果立即 yield
 5. **withheld errors**：PTL、媒体大小、max_output_tokens 先扣住不抛，尝试恢复后再决定
 
 内层重试循环处理 `FallbackTriggeredError`：换模型 → tool_use 打 tombstone →
-剥 thinking signature → 重试（L2040–2200）。
+剥 thinking signature → 重试（`runStreamingApiAttemptWithFallbacks`，`src/query/streamAndFallback.ts`）。
 
 ### 4.7 Phase D：流结束后
 
 **分支一：`!needsFollowUp`（模型没调工具 → 准备结束）**
 
-1. **413 / PTL 恢复** — 先 context-collapse drain，再 `reactiveCompact.tryReactiveCompact`（L2478–2608）
-2. **max output tokens** — 先升到 64k 一次，再用 meta nudge 最多 3 次（L2618–2701）
+1. **413 / PTL 恢复** — 先 context-collapse drain，再 `executeReactiveCompactAttempt`（`src/query.ts` L1037–1209 / `src/query/compactBridge.ts`）
+2. **max output tokens** — 先升到 64k 一次，再用 meta nudge 最多 3 次（`src/query.ts` L1211–1336）
 3. API 错误消息上跳过 stop hooks（防死亡螺旋）
-4. **thinking-only nudge** — 模型只 thinking 没正文时补一条 meta（L2715–2769）
+4. **thinking-only nudge** — 模型只 thinking 没正文时补一条 meta（`src/query.ts` L1519–1617）
 5. **`handleStopHooks`** — 可能阻断结束（`src/query/stopHooks.ts`）
-6. `TOKEN_BUDGET` 续写 nudge（L2821–2869）
+6. `TOKEN_BUDGET` 续写 nudge（`checkTokenBudget`，`src/query.ts` L1687–1736）
 7. `return { reason: 'completed' }`
 
 **分支二：`needsFollowUp`（有工具要执行）**
@@ -473,10 +469,11 @@ query.ts
 |------|------|
 | `hostEngine.ts` | 闭门引擎：intent 队列、turn 生命周期、`prepareTurn`/`runTurn` 注入 |
 | `hostEngineTurn.ts` | `runHostEngineTurn()` — REPL 的 turn 泵 |
+| `queryEngineHostAdapter.ts` | `createQueryEngineHostControlPlane()` — `QueryEngine` / headless `print` 接入 `HostEngine` 的适配器 |
 | `hostPermissionLayers.ts` | 跨 turn 的 sticky 权限/模型/thinking 层 |
-| `permissionLayerReaders.ts` | 从 `ToolUseContext` 读分层配置（`query.ts` L1000+ 用） |
+| `permissionLayerReaders.ts` | 从 `ToolUseContext` 读分层配置（`src/query.ts` L723–735 用） |
 
-REPL 接线位置：`src/screens/REPL.tsx` L985–1053。
+REPL 接线位置：`src/screens/REPL.tsx` `createReplHostEngine`（L329–343）。
 
 ### 4.13 Hooks 系统在循环中的落点
 
@@ -486,10 +483,10 @@ REPL 接线位置：`src/screens/REPL.tsx` L985–1053。
 | `PostToolUse` | 工具成功后 |
 | `PostToolUseFailure` | 工具错误路径 |
 | `Stop` | `query/stopHooks.ts`，回合无 tool_use 结束时 |
-| `StopFailure` | API 错误终止路径（L2607+） |
+| `StopFailure` | API 错误终止路径（`executeStopFailureHooks`，`src/query.ts` L1193 / L1500 等） |
 | `PreCompact` / `PostCompact` | `compactConversation` 内部 |
 | `UserPromptSubmit` | `processUserInput` 里、query 开始前 |
-| post-sampling | 模型响应后（L2404） |
+| post-sampling | 模型响应后（`executePostSamplingHooks`，`src/query.ts` L935–944） |
 
 `PreToolUse` 可**阻断**（exit code 2 或 JSON decision）→ yield `hook_blocking_error`。
 `PostToolUse` 阻断 → `hook_stopped_continuation` → `{ reason: 'hook_stopped' }`。
@@ -533,7 +530,7 @@ stop hook 阻断 → 注入错误消息并**继续循环**（`stopHookActive: tr
 | `addCacheBreakpoints()` | 消息级 prompt cache 标记 |
 | `verifyApiKey()` | Haiku ping 验 key |
 
-**Provider 提前分流**（L1608–1645）：`openai` / `gemini` / `grok` 在 Anthropic 专属
+**Provider 提前分流**（`src/services/api/claude.ts`）：`openai` / `gemini` / `grok` 在 Anthropic 专属
 betas / caching 逻辑**之前**就 return，走各自适配器。
 
 ### 5.2 请求参数来源
@@ -542,7 +539,7 @@ betas / caching 逻辑**之前**就 return，走各自适配器。
 |------|------|
 | `model` | `normalizeModelStringForAPI()`；Bedrock inference profile 异步解析 |
 | `system` | `buildSystemPromptBlocks()` — attribution 前缀、CLI sysprompt、advisor/chrome 指令、break-cache nonce |
-| `messages` | `addCacheBreakpoints()` — ephemeral cache_control、1h TTL、global scope、cached microcompact edits |
+| `messages` | `addCacheBreakpoints()`（`src/services/api/claude/messageParams.ts`）— ephemeral cache_control、1h TTL、global scope |
 | `tools` | 每工具 `toolToAPISchema()`；deferred loading；advisor server tool；Foundry 能力裁剪 |
 | `betas` | `getMergedBetas()` + 动态（1M context、effort、structured output、fast mode、AFK、cache editing、tool search、context management、refusal fallback、cache 诊断） |
 | `max_tokens` | `retryContext.maxTokensOverride` → `options.maxOutputTokensOverride` → `getMaxOutputTokensForModel()` |
@@ -555,12 +552,11 @@ betas / caching 逻辑**之前**就 return，走各自适配器。
 
 ### 5.3 Prompt caching
 
-`addCacheBreakpoints()`（L4837+）：
+`addCacheBreakpoints()`（`src/services/api/claude/messageParams.ts`）：
 - 在**最后一条可缓存消息**上打 `cache_control: { type: 'ephemeral' }`
 - 跳过末尾的 thinking / redacted_thinking 块
 - `skipCacheWrite` 把标记前移一条
-- 支持 cached microcompact 的 `cache_edits` 块（`CACHED_MICROCOMPACT`）
-- TTL scope（`5m`/`1h`、global/org）来自 `getCacheControl({ querySource })`
+- TTL scope（`5m`/`1h`、global/org）来自 `getCacheControl({ querySource })`（废弃的 `CACHED_MICROCOMPACT` `cache_edits` 路径已拆除）
 
 `src/services/api/promptCacheBreakDetection.ts` 跟踪 system prompt / tools / betas /
 model / effort / 消息哈希，缓存命中率掉时分析**哪个维度变了**。
@@ -654,7 +650,7 @@ Bedrock / Vertex / Foundry / anthropicAws / mantle / gateway **没有独立适�
 
 ### 5.10 认证
 
-主模块 `src/utils/auth.ts`（~2400 行）。
+主模块 `src/utils/auth.ts`（~4,713 行）。
 
 | 模式 | 判定 | wire 鉴权 |
 |------|------|-----------|
@@ -736,7 +732,7 @@ async generator 协议在编排层（`runToolUse`）。
 
 ### 6.3 内置工具全表
 
-路径：`packages/builtin-tools/src/tools/`
+路径：`src/tools/`
 
 **Shell / 执行**
 
@@ -764,8 +760,7 @@ async generator 协议在编排层（`runToolUse`）。
 | 目录 | wire 名 | 说明 |
 |------|---------|------|
 | `AgentTool/` | `Agent`（别名 `Task`） | 派生子 agent |
-| `TaskOutputTool/` | `TaskOutput` | 读后台 agent/shell 输出 |
-| `TaskStopTool/` | `TaskStop`（别名 `KillShell`） | 停后台任务 |
+| `TaskStopTool/` | `TaskStop`（别名 `KillShell`） | 停后台任务（`TaskOutputTool` 已按 2.1.328 移除） |
 | `EnterPlanModeTool/` | `EnterPlanMode` | 进 plan 模式 |
 | `ExitPlanModeTool/` | `ExitPlanMode` | 出 plan / 提交计划 |
 | `AskUserQuestionTool/` | `AskUserQuestion` | 结构化提问 |
@@ -806,7 +801,6 @@ async generator 协议在编排层（`runToolUse`）。
 |------|---------|
 | `SkillTool/` | `Skill` |
 | `DiscoverSkillsTool/` | `DiscoverSkills`（实验） |
-| `ConfigTool/` | `Config` |
 | `GoalTool/` | `GoalTool`（feature） |
 
 **工具发现（核心机制，见 §6.5）**
@@ -820,8 +814,8 @@ async generator 协议在编排层（`runToolUse`）。
 **调度 / Kairos**：`ScheduleCronTool/`（`CronCreate`/`CronDelete`/`CronList`）、
 `ScheduleWakeupTool/`（`ScheduleWakeup`）、`PushNotificationTool/`、`SubscribePRTool/`、`MonitorTool/`
 
-**团队协作**：`SendMessageTool/`（`SendMessage`）、`TeamCreateTool/`、`TeamDeleteTool/`、
-`ListPeersTool/`（`ListAgents`，别名 `ListPeers`）
+**团队协作**：`SendMessageTool/`（`SendMessage`）、
+`ListPeersTool/`（`ListAgents`，别名 `ListPeers`；`ConfigTool`/`TeamCreateTool`/`TeamDeleteTool`/`TaskOutputTool` 已按 2.1.328 移除）
 
 **Worktree / workflow / artifact**：`EnterWorktreeTool/`、`ExitWorktreeTool/`、
 `ArtifactTool/`（`artifact`）、`ReviewArtifactTool/`、`ReportFindingsTool/`、
@@ -861,7 +855,7 @@ async generator 协议在编排层（`runToolUse`）。
 - 派生路径：同步前台、异步后台（`runAgent.ts`）、fork（`forkSubagent.ts`）、resume（`resumeAgent.ts`）
 - 模型解析：agent 定义 `model`（`inherit` → 父级）、Explore 档位上限、effort、权限模式覆盖
 - **工具子集化**（`agentToolUtils.ts`）：
-  剥 `ALL_AGENT_DISALLOWED_TOOLS`（禁 Agent 递归、TaskOutput、plan 工具等）；
+  剥 `ALL_AGENT_DISALLOWED_TOOLS`（禁 Agent 递归、plan 工具等）；
   异步 agent 限 `ASYNC_AGENT_ALLOWED_TOOLS`；in-process teammate 限
   `IN_PROCESS_TEAMMATE_ALLOWED_TOOLS`；fork 路径用 `filterParentToolsForFork()`
   （因为 `useExactTools` 绕过了常规过滤 —— **这是个容易漏的分支**）
@@ -913,7 +907,7 @@ schema 通过 `ToolSearch` 按需取。
 | `dream` | `d` | `DreamTask` |
 
 状态：`pending|running|completed|failed|killed|paused` + `outputFile` + offsets。
-工具：`TaskOutput` 读输出、`TaskStop` 按 id 杀。
+工具：`TaskStop` 按 id 杀（`TaskOutput` 工具已按 2.1.328 移除，后台任务输出通过 `outputFile` / 通知读取）。
 
 **团队 todo 任务**（`src/utils/tasks.ts`）—— 多 agent 协作共享清单
 schema：`{ id, subject, description, activeForm?, owner?, status, blocks[], blockedBy[], metadata? }`
@@ -946,7 +940,6 @@ bare 模式只有内置。
 | `Explore` | `BUILTIN_EXPLORE_PLAN_AGENTS` | Read/Glob/Grep/Bash(只读) | inherit，封到 opus 档 |
 | `Plan` | 同上 | 只读集 + ExitPlanMode | inherit |
 | `claude-code-guide` | 非 SDK entrypoint | 文档向 | inherit |
-| `verification` | `VERIFICATION_AGENT` + GB flag | 证据收集 | inherit |
 | `statusline-setup` | 总是 | config/statusline | inherit |
 
 Explore/Plan 设 `omitClaudeMd: true`，system prompt 里明令禁止写操作。
@@ -984,7 +977,7 @@ settings 键：`permissions.allow` / `permissions.deny` / `permissions.ask`（�
 ### 7.3 `canUseTool` 管道
 
 入口：REPL 走 `src/hooks/useCanUseTool.tsx`；核心逻辑
-`hasPermissionsToUseTool()` → `hasPermissionsToUseToolInner()`（`src/utils/permissions/permissions.ts`）
+`hasPermissionsToUseTool()` → `hasPermissionsToUseToolInner()`（实现在 `src/utils/permissions/ruleEvaluation.ts`，由 `src/utils/permissions/permissions.ts` 导出桶 re-export）
 
 `hasPermissionsToUseToolInner` 步骤：
 1. **deny 规则**（全量 `ToolName` 或 MCP server 前缀）
@@ -1103,7 +1096,7 @@ hook 注册来源：settings `hooks`（按事件的 matcher）、agent frontmatt
 **system prompt 段落**（`getSystemPrompt`，返回 `string[]` 多块）
 身份/CLI 描述、`mode_persona`（自定义模式）、`session_guidance`、`memory`、
 `env_info_simple`、`language`、`output_style`、`mcp_instructions`、`scratchpad`、
-`background_session`、`summarize_tool_results`、`token_budget`、
+`background_session`、`summarize_tool_results`、
 proactive 变体、`CLAUDE_CODE_SIMPLE` 极简版
 
 > **工具不在 system prompt 里** —— 走 API 的 `tools[]` 字段。
@@ -1144,8 +1137,8 @@ applyToolResultBudget
 `autoCompactIfNeeded` 调 `compactConversation()` fork agent，yield 边界消息，
 维护 `AutoCompactTrackingState`（turnId + 连续失败熔断，上限 3）。
 
-**预测式 autocompact**（`query.ts` L1198–1238）：
-`currentTokens + estimateMaxTurnGrowth(model) > effectiveWindow` 时**在 API 调用前**压缩。
+**预计算压缩阈值评估（precompute）**（`runProactiveCompactionPhase`，`src/query/compactBridge.ts` / `getPrecomputeArmThreshold`）：
+autocompact 未触发且开启 `isPrecomputeCompactionEnabled()` 时评估 `currentEstimate >= threshold`（旧预测式 `estimateMaxTurnGrowth` 路径已按 2.1.328 移除）。
 
 ### 8.4 各层作用
 
@@ -1160,7 +1153,7 @@ applyToolResultBudget
 ### 8.5 blocking limit
 
 autoCompact 关闭时，`calculateTokenWarningState().isAtBlockingLimit` 会在 API 调用前
-抛合成 PTL（L1185–1195），保留 ~3k token 给手动 `/compact`。
+抛合成 PTL（`src/query.ts` L813–825），保留 ~3k token 给手动 `/compact`。
 
 ---
 
@@ -1210,7 +1203,7 @@ React commit → Yoga calculateLayout → render-node-to-output → Screen buffe
 **modal context**：`theme/modalContext.ts` 是**唯一**的 modal context ——
 复制它会导致双分隔线 bug。
 
-### 9.2 `src/screens/REPL.tsx`（8,301 行）
+### 9.2 `src/screens/REPL.tsx`（2,388 行 + `src/screens/repl/`）
 
 **两种屏幕模式**：`'prompt'`（正常聊天）、`'transcript'`（Ctrl+O 全滚动回看，
 支持 `/` 搜索、`n`/`N`、`q`、`[` dump、`v` 外部编辑器）
@@ -1499,12 +1492,12 @@ project/local 被排除（如 `skipDangerousModePermissionPrompt`）。
 
 schema 用 `.passthrough()` —— 未知键即使非法也保留在盘上。
 
-### 10.5 配置迁移（`src/migrations/`，9 个文件）
+### 10.5 配置迁移（`src/migrations/`，11 个文件）
 
-`migrateEnableAllProjectMcpServersToSettings`、`migrateBypassPermissionsAcceptedToSettings`、
-`migrateFennecToOpus`、`migrateLegacyOpusToCurrent`、`migrateOpusToOpus1m`、
+`migrateBypassPermissionsAcceptedToSettings`、`migrateEnableAllProjectMcpServersToSettings`、
+`migrateFable51ToFable`、`migrateFennecToOpus`、`migrateLegacyOpusToCurrent`、
+`migrateOpusToOpus1m`、`migrateReplBridgeEnabledToRemoteControlAtStartup`、
 `migrateSonnet1mToSonnet45`、`migrateSonnet45ToSonnet46`、
-`migrateReplBridgeEnabledToRemoteControlAtStartup`、
 `resetAutoModeOptInForDefaultOffer`、`resetProToOpusDefault`
 
 由 Commander `preAction` 里的 `runMigrations()` 调用。
@@ -1520,27 +1513,32 @@ schema 用 `.passthrough()` —— 未知键即使非法也保留在盘上。
 | **Build feature** | `feature()` from `bun:bundle` | 编译期 DCE（代码被删掉） | **要** |
 | **GrowthBook gate** | `tengu_*` 远程配置 | 运行时 | 不要 |
 
-### 11.2 `DEFAULT_BUILD_FEATURES` —— 实测 42 个（`scripts/defines.ts`）
+### 11.2 `DEFAULT_BUILD_FEATURES` —— 实测 46 个（`scripts/defines.ts`）
 
 ```
-BUDDY  TRANSCRIPT_CLASSIFIER  BRIDGE_MODE  AGENT_TRIGGERS_REMOTE  CHICAGO_MCP
-VOICE_MODE  SHOT_STATS  PROMPT_CACHE_BREAK_DETECTION  TOKEN_BUDGET  AGENT_TRIGGERS
-ULTRATHINK  BUILTIN_EXPLORE_PLAN_AGENTS  LODESTONE  EXTRACT_MEMORIES
-VERIFICATION_AGENT  KAIROS_BRIEF  AWAY_SUMMARY  DAEMON  ACP  WORKFLOW_SCRIPTS
-REACTIVE_COMPACT  MONITOR_TOOL  KAIROS  KAIROS_CHANNELS  KAIROS_PUSH_NOTIFICATION
-KAIROS_GITHUB_WEBHOOKS  COORDINATOR_MODE  UDS_INBOX  LAN_PIPES  BG_SESSIONS
-TEMPLATES  CONNECTOR_TEXT  COMMIT_ATTRIBUTION  DIRECT_CONNECT
-EXPERIMENTAL_SKILL_SEARCH  EXPERIMENTAL_SEARCH_EXTRA_TOOLS  POOR  TEAMMEM
-SSH_REMOTE  AUTOFIX_PR  NATIVE_CLIPBOARD_IMAGE  GOAL
+BUDDY  BASH_CLASSIFIER  TRANSCRIPT_CLASSIFIER  POWERSHELL_AUTO_MODE  BRIDGE_MODE
+CCR_AUTO_CONNECT  AGENT_TRIGGERS_REMOTE  CHICAGO_MCP  VOICE_MODE
+PROMPT_CACHE_BREAK_DETECTION  TOKEN_BUDGET  AGENT_TRIGGERS  AGENT_MEMORY_SNAPSHOT
+HISTORY_PICKER  MCP_SKILLS  WEB_BROWSER_TOOL  NEW_INIT  ULTRATHINK
+BUILTIN_EXPLORE_PLAN_AGENTS  LODESTONE  EXTRACT_MEMORIES  KAIROS_BRIEF
+AWAY_SUMMARY  DAEMON  ACP  WORKFLOW_SCRIPTS  REACTIVE_COMPACT  MONITOR_TOOL
+KAIROS  KAIROS_CHANNELS  KAIROS_PUSH_NOTIFICATION  KAIROS_GITHUB_WEBHOOKS
+COORDINATOR_MODE  UDS_INBOX  LAN_PIPES  BG_SESSIONS  CONNECTOR_TEXT
+ENHANCED_TELEMETRY_BETA  COWORKER_TYPE_TELEMETRY  EXPERIMENTAL_SKILL_SEARCH
+EXPERIMENTAL_SEARCH_EXTRA_TOOLS  TEAMMEM  SSH_REMOTE  AUTOFIX_PR
+NATIVE_CLIPBOARD_IMAGE  AUTO_THEME
 ```
 
-**刻意关闭**（`defines.ts` 里注释掉的）：
+**刻意关闭（6 个）**（`defines.ts` 里注释掉的）：
 `TREE_SITTER_BASH`、`HISTORY_SNIP`、`CONTEXT_COLLAPSE`、
 `FORK_SUBAGENT`、`REVIEW_ARTIFACT`、`SKILL_LEARNING`
 
-**已产品拆除**：`ULTRAPLAN`（densable 2.1.222 #21；命令 / 对话框 / ccrSession 已删，不是 `FEATURE_ULTRAPLAN=1` 残留门）
+**已彻底拆除（6 个，废弃或官方 2.1.328 OFF，勿复活）**：
+`CACHED_MICROCOMPACT`、`SHOT_STATS`、`VERIFICATION_AGENT`、`TEMPLATES`、`COMMIT_ATTRIBUTION`、`DIRECT_CONNECT`
 
-> ⚠️ **CLAUDE.md 说"65+ 个"，实测是 42 个。以 `scripts/defines.ts` 为准。**
+**已产品拆除**：`ULTRAPLAN` 编译旗标（densable 2.1.222 #21；不是 `FEATURE_ULTRAPLAN=1`；`/ultraplan` slash 已按 2.1.289 `isUltraplanProductEnabled()` 接回）。
+
+> 唯一真源为 `scripts/defines.ts` 的 `DEFAULT_BUILD_FEATURES`（`CLAUDE.md` 与本文同步维护）。
 
 ### 11.3 `feature()` 的三种运行环境
 
@@ -1656,7 +1654,6 @@ feature('X') && doThing()          // ❌ 不能作为 && 链一部分
 | Chrome MCP | 总是 | `--claude-in-chrome-mcp` | — |
 | Coordinator | `COORDINATOR_MODE` | — | `CLAUDE_CODE_COORDINATOR_MODE` |
 | Team memory | `TEAMMEM` | — | OAuth + GitHub remote |
-| Direct connect | `DIRECT_CONNECT` | `server`、`open` | — |
 | SSH remote | `SSH_REMOTE` | `ssh` | — |
 
 ### 12.2 Bridge / Remote Control（`src/bridge/`，69 个文件）
@@ -1783,7 +1780,7 @@ worker 崩溃策略：指数退避，5 次快速失败后 park，永久退出码
 Windows 禁用 spare。`ensure-spare` 是 no-op ack（与上游一致）。
 
 **核心文件**：`main.ts`（子命令路由）、`bgManager.ts`（BG4 编排器）、
-`bgWorker.ts`（单会话生命周期，3030 行）、`controlSocket.ts`、`ptyHost.ts`（DATA/CTRL 帧）、
+`bgWorker.ts`（单会话生命周期，3,966 行）、`controlSocket.ts`、`ptyHost.ts`（DATA/CTRL 帧）、
 `jobState.ts`、`daemonLock.ts`、`attachHandler.ts`、`rendezvousServer.ts`、
 `serviceInstall.ts`（launchd/systemd user service）
 
@@ -1792,8 +1789,7 @@ Windows 禁用 spare。`ensure-spare` 是 no-op ack（与上游一致）。
 
 ### 12.5 MCP
 
-**客户端**：`src/services/mcp/`（69 文件），核心 `client.ts`（4,383 行）
-**独立包**：`packages/mcp-client/`（协议层薄封装）
+**客户端**：`src/services/mcp/`（薄入口 `client.ts` 166 行 → `src/services/mcp/client/`；原冗余 `packages/mcp-client/` 已回收删除）
 **server 模式**：`src/entrypoints/mcp.ts` `startMCPServer()`
 **CLI**：`src/cli/handlers/mcp.tsx`
 
@@ -1833,7 +1829,7 @@ Windows 禁用 spare。`ensure-spare` 是 no-op ack（与上游一致）。
 `connectToServer()` 返回 `connected | needs-auth | failed | pending` →
 `mcpListChangedRefresh.ts` 响应 list_changed → 关停时 cleanup
 
-**OAuth**（`src/services/mcp/auth.ts`，2,785 行）：**完整的上游客户端**
+**OAuth**（`src/services/mcp/auth.ts`，4,551 行）：**完整的上游客户端**
 （浏览器 OAuth、refresh、step-up、XAA 实验路径）。
 > CLAUDE.md/AGENTS.md 里"MCP OAuth = Simplified"的说法**已过期**。
 
@@ -1871,7 +1867,7 @@ env：`ACP_AUTH_TOKEN`、`ACP_RCS_URL`、`ACP_RCS_TOKEN`、`ACP_RCS_GROUP`、`AC
 **市场源类型**（`MarketplaceSourceSchema`）：`url`（可带 `headersHelper`）、
 `github`（owner/repo + ref/path/sparsePaths）、`git`、`npm`、`local`
 
-**加载链**：`pluginLoader.ts`（3,543 行）→ `loadPluginCommands`、`loadPluginAgents`、
+**加载链**：`pluginLoader.ts`（4,956 行）→ `loadPluginCommands`、`loadPluginAgents`、
 `loadPluginHooks`、`loadPluginOutputStyles`、`mcpPluginIntegration`、`lspPluginIntegration`
 
 **锁文件**：`InstalledPluginsFileSchemaV2` —— 带版本和作用域的安装记录
@@ -1922,7 +1918,7 @@ Orchestrator（可选）
   ├─ 派生 rootRunner 子进程
   └─ health/metrics HTTP
 
-Root Runner（rootRunner.ts，3,070 行）
+Root Runner（rootRunner.ts，3,931 行）
   ├─ RegisterRunner
   ├─ 轮询 work / SSE hints（workHintsSse.ts）
   ├─ handleSession（sessionHandler.ts）
@@ -1946,14 +1942,14 @@ Root Runner（rootRunner.ts，3,070 行）
 
 | 子系统 | 路径 | 说明 |
 |--------|------|------|
-| Direct Connect | `src/server/` | `directConnectManager.ts` 是真逻辑；**`server.ts` 是 stub（`startServer` no-op）** |
 | SSH remote | `src/ssh/` | `SSHSessionManager.ts` 子进程 + 重连；权限走 stdout JSON 行 |
 | Coordinator | `src/coordinator/` | `coordinatorMode.ts`、`workerAgent.ts`、`fileLockManager.ts`、`writeGuard.ts` |
-| Jobs / Templates | `src/jobs/` | `.claude/templates/*.md`、`.claude/routines/*.md`（FleetView `@routine`） |
+| Jobs / Routines | `src/jobs/` | `.claude/templates/*.md`、`.claude/routines/*.md`（FleetView `@routine`；`TEMPLATES` 编译旗标已拆除） |
 | Workflow | `src/workflow/`(34) + `packages/workflow-engine/`(55) | `WorkflowService`、`claudeCodeBackend`、bundled `deep-research.js`/`code-review.js` |
 | Team memory | `src/memdir/` | MEMORY.md、`findRelevantMemories`、`teamMemPaths`（`TEAMMEM`） |
 | Upstream proxy | `src/upstreamproxy/` | CCR 容器 MITM 代理（token 读 `/run/ccr/session_token`），**失败即放行** |
 | Native TS ports | `src/native-ts/file-index/` | 纯 TS 模糊文件索引（替代 Rust NAPI nucleo） |
+| Windows Sandbox | `packages/win-sandbox-native/` | Windows 原生沙箱执行器（Rust `srt-win.exe` + TS wrapper） |
 | MoreRight | `src/moreright/useMoreRight.tsx` | **外部构建的 stub**（no-op hook） |
 | Computer Use | `packages/@ant/computer-use-{mcp,input,swift}` | 截图/键鼠/剪贴板/应用管理 |
 | Chrome MCP | `packages/@ant/claude-for-chrome-mcp/` | 浏览器控制 + native messaging |
@@ -1982,7 +1978,7 @@ vendor 路径解析统一走 `src/utils/distRoot.ts` 的 `distRoot()`
 ### 13.1 必跑命令
 
 ```bash
-bun run precheck      # = typecheck + biome check:fix + bun test
+bun run precheck      # = typecheck + biome check:fix + docs:check --quiet + bun test + check:ci
 ```
 **任何改动完成后必须零错误通过。** pre-commit hook（husky + lint-staged）会拦截不合格提交。
 
@@ -1990,11 +1986,11 @@ bun run precheck      # = typecheck + biome check:fix + bun test
 
 - 框架：`bun:test`（内置断言 + mock）
 - 单测：就近 `src/**/__tests__/*.test.ts(x)`
-- 集成测试：`tests/integration/` —— **7 个文件**
+- 集成测试：`tests/integration/` —— **6 个文件**
   （`cli-arguments`、`context-build`、`message-pipeline`、`tool-chain`、
-  `autonomy-lifecycle-user-flow`、`dependency-overrides`、`goal-lifecycle`）
+  `autonomy-lifecycle-user-flow`、`dependency-overrides`）
 - 共享 mock：`tests/mocks/` —— 14 个模块 + fixtures
-- 统计：**1,220 个测试文件 / 212,305 行**
+- 统计：**3,113 个测试文件 / 635,051 行**
 - `bunfig.toml`：`[test] root = "."`、`timeout = 10000`
 
 **Mock 规范**
@@ -2063,7 +2059,7 @@ MACRO 替换产生的永假比较（如 `'production' === 'development'`）**仍
 
 ### 13.4 Lint / 格式
 
-`biome.json`：recommended 基线 + **约 42 条规则显式关闭**（反编译代码）。
+`biome.json`：recommended 基线 + **43 条规则显式关闭**（反编译代码）。
 关闭的类别集中在 `suspicious`、部分 `style`/`complexity`/`correctness`、
 全部 `a11y`/`nursery`。
 
@@ -2077,8 +2073,7 @@ lint 排除：`dist`、`docs/upstream-extraction`、`docs/reference`、workflow 
 ### 13.5 TypeScript 配置
 
 `tsconfig.json`：strict、ESM、`moduleResolution: bundler`、`jsx: react-jsx`
-路径别名：`src/*`、`@claude-code/builtin-tools`、`@claude-code/mcp-client`、
-`@claude-code/agent-tools`、`@claude-code/weixin`、`@claude-code/workflow-engine`
+路径别名：`src/*`、`@claude-code/weixin`、`@claude-code/workflow-engine`
 include：`src/**`、`packages/**`；exclude：`node_modules`、RCS web UI
 
 ### 13.6 覆盖率
@@ -2086,14 +2081,14 @@ include：`src/**`、`packages/**`；exclude：`node_modules`、RCS web UI
 `codecov.yml`：project target auto / 1% 阈值；patch 在 PR 上要求 100%；
 忽略 `**/*.tsx`、测试、docs、`packages/@ant/*`、NAPI 包
 
-### 13.7 ⚠️ CI 现状
+### 13.7 CI 现状
 
-**`.github/` 目录在当前工作树中不存在。**
-CLAUDE.md 记载有 `ci.yml`（lint + 构建 + 测试）、`release-rcs.yml`、
-`update-contributors.yml`，但本地看不到。
-
-**接手第一件事：确认远端 / 默认分支上的 CI 配置在哪。**
-预期流程是 `bunx biome ci .` → typecheck → build → test。
+已恢复 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 `push` / `pull_request` 到 `main` 以及 `workflow_dispatch` 时使用锁定版本 `bun 1.3.11` 自动执行：
+1. `bun run typecheck`（`NODE_OPTIONS=--max-old-space-size=8192`）
+2. `bun run check:ci`（`biome ci .`）
+3. `bun run docs:check --quiet`
+4. `bun run build && bun run check:bundle`
+5. 目录隔离的核心单测与集成测试门禁（复用预构建的 `dist/cli.js`，避免重复构建与单进程全量 `bun test` 的 Bun 进程全局 `mock.module` 跨目录污染）
 
 ### 13.8 已删除的失效 npm scripts
 
@@ -2105,18 +2100,15 @@ CLAUDE.md 记载有 `ci.yml`（lint + 构建 + 测试）、`release-rcs.yml`、
 
 | 脚本 | 用途 |
 |------|------|
-| `defines.ts` | MACRO defines + `DEFAULT_BUILD_FEATURES`（dev/build/vite 共用） |
+| `defines.ts` | MACRO defines + `DEFAULT_BUILD_FEATURES`（dev/build 共用） |
 | `dev.ts` | dev 启动器：`-d` MACRO + `--feature` flags |
 | `dev-debug.ts` | 带 `BUN_INSPECT` 的 dev |
-| `post-build.ts` | Vite 后处理：Bun 解构 patch、vendor 复制 |
 | `publish.ts` | 原生编译 + 发布流水线 |
 | `check-bundle-integrity.ts` | 产物完整性校验 |
 | `rcs.ts` / `rcs-ccb.sh` | RCS 启动 |
 | `postinstall.cjs` | 安装后钩子 |
 | `dump-prompt.ts` | 导出 system prompt |
 | `run-parallel.mjs` | 并行任务 runner |
-| `vite-plugin-feature-flags.ts` | Vite 的 `feature()` DCE 插件 |
-| `vite-plugin-import-meta-require.ts` | Vite chunk 的 Node 兼容 |
 | `upstream-extract/extract.mjs` | **二进制字符串上下文提取器** |
 | `upstream-extract/extract-one.mjs` | 单命中提取 |
 | `upstream-extract/extract-readable.mjs` | 可读片段格式化 |
@@ -2209,45 +2201,31 @@ docs/upstream-extraction/v2.1.238/
 | `progress.md` | code review / design review 进度 |
 | `spec/` | 功能规格（tool-search、fork-agent-redesign） |
 | `.impeccable.md` | **设计系统**：Claude Orange `#D77757`、温暖考究的审美。设计 Web UI（RCS 面板、文档站、落地页）**必读** |
-| `CLAUDE.md` / `AGENTS.md` | agent/工程师指令（见 §15 关于两者不一致的警告） |
+| `CLAUDE.md` / `AGENTS.md` | agent/工程师指令（唯一真源为 `CLAUDE.md`，`AGENTS.md` 已改为单源指针） |
 | `docs/` 其他子目录 | agent、context、conversation、design、diagrams、extensibility、features、internals、safety、superpowers、task、test-plans、testing、tools、reference |
 
 ---
 
 ## 15. 交接注意事项与已知坑
 
-### 15.1 文档与实际不一致（已核实）
+### 15.1 文档与实际一致性（2026-11-29 已校正）
 
-| 项 | 文档说 | 实际 |
-|----|--------|------|
-| 版本号 | CLAUDE.md：`2.2.1` | **`2.7.45`**（`package.json`） |
-| `AGENTS.md` | —— | 是 CLAUDE.md 的**过期副本**（说 2.1.888、19 个 feature）。**以 `CLAUDE.md` 为准，`AGENTS.md` 建议删除或改成软链** |
-| feature 数量 | CLAUDE.md：65+ | **42**（实测 `scripts/defines.ts`） |
-| feature 默认值 | AGENTS.md：「默认全部关闭」 | 错。**dev/build 注入 42 个默认 ON**；只有裸运行无注入时才全 false |
-| MCP OAuth | 「Simplified」 | **完整上游客户端**（`src/services/mcp/auth.ts` 2,785 行） |
-| 集成测试数 | CLAUDE.md：6 个 | **7 个** |
-| workspace 包数 | AGENTS.md：15 | **17** |
-| `docs/testing-spec.md` | CLAUDE.md 引用 | **文件不存在**（测试规范实际在 CLAUDE.md 里） |
-| CI workflows | 有 3 个 workflow | **`.github/` 目录不在工作树** |
-| `bun run health` | 已从 `package.json` 删除 | `scripts/health-check.ts` 从未落地 |
-| `bun run test:production` | 已从 `package.json` 删除 | `scripts/production-test.ts` 从未落地 |
-| 已删除包 | AGENTS.md 列 `packages/shell/`、`swarm/`、`mcp-server/`、`cc-knowledge/`、`langfuse-dashboard/` 为存在 | 已移除或非 workspace |
+| 项 | 现状（2026-11-29 实测） |
+|----|-------------------------|
+| 版本号 | `2.7.311`（`package.json`，`scripts/defines.ts` 动态读取） |
+| `AGENTS.md` | 已改为指向 `CLAUDE.md` 的单源指针，不再保存副本 |
+| feature 数量 | **46** 个默认 ON（唯一来源 `scripts/defines.ts` 的 `DEFAULT_BUILD_FEATURES`） |
+| MCP OAuth | 完整上游客户端（`src/services/mcp/auth.ts`） |
+| 集成测试数 | **6 个**（`tests/integration/`）；全库测试文件 **3,113 个** |
+| workspace 包数 | **25 个**（17 个源码包，含 `packages/win-sandbox-native` + 8 个 `@go-hare/claude-code-<platform>` 产物包；原 `packages/builtin-tools` / `agent-tools` / `mcp-client` 已回收至 `src/`） |
+| CI workflows | **已恢复** [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)（`typecheck` + `biome ci` + `docs:check` + `build && check:bundle` + 目录隔离测试门禁） |
+| `bun run health` / `test:production` | 已从 `package.json` 彻底移除 |
 
-**建议第一周就把 `CLAUDE.md` 校正一遍、`AGENTS.md` 处理掉** ——
-这两个文件是 AI agent 的行为指令来源，过期信息会持续误导后续开发。
+### 15.2 当前主线基线（2026-11-29 / `2.7.311`）
 
-### 15.2 当前工作树状态（交接时）
-
-- 分支 `main`，tip `f5987063`
-- **190 个未提交改动**，主要是 **v2.1.238 pack 的进行中工作**：
-  - `docs/upstream-extraction/v2.1.238/` 整个 pack（未提交）
-  - 大量 `*.238.test.ts` 新测试文件
-  - `src/bridge/`、`src/cli/transports/`、`packages/@ant/ink/` 等的对齐改动
-  - `.tmp-probe/` 下的临时探针脚本（可清理）
-- 238 board 明确标注 **"no auto commit"** + **"本 pack 未提交"**
-
-**接手动作**：先跑 `bun run precheck` 确认当前工作树是绿的，
-再读 `docs/upstream-extraction/v2.1.238/boards/alignment-238.md` 决定是提交还是回退。
+- 分支 `main`，npm 版本 `2.7.311`（对齐官方 2.1.328–2.1.331 架构与 RAK-6 P0/P1 改造）
+- 已完成两批巨石拆分（`main.tsx`、`cloudSession.ts`、`AgentView.tsx`、`attachments.ts`、`permissions.ts`、`REPL.tsx`、`print.ts`、`claude.ts`、`query.ts` 等）、`HostEngine` 控制面统一、Ink/ACP 合规加固以及 `.github/workflows/ci.yml` 恢复
+- 接手前先跑 `bun run typecheck`、`bun run check:ci`、`bun run docs:check --quiet` 与对应目录单测，确认本地基线绿灯再开工
 
 ### 15.3 高危改动区（改之前先想清楚）
 
@@ -2263,7 +2241,7 @@ docs/upstream-extraction/v2.1.238/
 | `assembleToolPool` 的排序 | 排序变化 → cache breakpoint 漂移 |
 | `localSearch.ts` 的 TF-IDF 函数 | skill search 和 tool index 双边复用，改一处要跑两边测试 |
 | daemon control socket 的 `skipUnlink` | 交接时删错 socket 会让后继监督者失联 |
-| `stop_reason === 'tool_use'` | **不要相信它**，只信实际扫到的 tool_use 块（`query.ts` L981–984 有注释） |
+| `stop_reason === 'tool_use'` | **不要相信它**，只信实际扫到的 `tool_use` 块（`runStreamingApiAttemptWithFallbacks`，`src/query/streamAndFallback.ts` L1271–1281） |
 | `filterParentToolsForFork()` | fork 路径的 `useExactTools` 绕过常规过滤，容易漏 |
 | `feature()` 的使用位置 | 只能在 `if`/三元条件位，否则 Bun 编译器处理不了 |
 | effort launch pin (N9) | 只在**用户真正改 effort** 时调 `unpinAllEffortLaunchPins()`；ModelPicker cycle 时**禁止**调 |
@@ -2271,24 +2249,21 @@ docs/upstream-extraction/v2.1.238/
 
 ### 15.4 常见误解清正
 
-1. **REPL 不走 QueryEngine** —— 走 `hostEngine` → `query()` 直连。
-   QueryEngine 只服务 SDK/headless。
+1. **REPL 与 QueryEngine 现已统一到 `HostEngine` 控制面** —— REPL 经 `replHostEngine` → `HostEngine` → `runHostEngineTurn` → `query()`；SDK / headless / ACP 经 `QueryEngine` → `createQueryEngineHostControlPlane` → `HostEngine` → `query()`。两者共享 closed-gate、turn 队列、`interrupt` 与 sticky 控制层。
 2. **`src/context.ts`（prompt 上下文）≠ `src/context/`（React UI context）** ——
    同名不同物。
 3. **`src/Task.ts`（后台长跑任务）≠ `src/utils/tasks.ts`（团队 todo）** ——
    两套独立系统。
 4. **`src/history.ts`（prompt 历史，↑ 键）≠ session transcript** ——
    两码事。
-5. **Ink 在 `packages/@ant/ink/`，不是 `src/ink/`**（后者不存在）。
-6. **`src/server/server.ts` 是 stub** —— 真逻辑在 `directConnectManager.ts`。
-7. **`src/moreright/useMoreRight.tsx` 是 no-op stub**（外部构建用）。
-8. **`registerCliHostCommands`（`main.tsx` L36）是 dead import** ——
-   子命令实际在 `main.tsx` 内联注册。想统一 CLI 注册的话，这是重构入口。
-9. **`environment-runner` 不是 `cli.tsx` 的 fast path** ——
-   只有 `self-hosted-runner` 接上了（L443）。
-10. **`-p` 模式跳过 trust 对话是设计如此**，并且会**立即应用完整 env**。
-11. **订阅用户的 429 一般不重试** —— 窗口限制是小时级的。
-12. **`packages/cloud-artifacts/` 不被主 CLI import** —— 独立部署服务。
+5. **Ink 在 `packages/@ant/ink/`，不是 `src/ink/`**（`src/ink.ts` 与 `src/ink/` 均不存在）。
+6. **`src/moreright/useMoreRight.tsx` 是 no-op stub**（外部构建用；已拆除的 `DIRECT_CONNECT` 与 `src/server/` 已不存在）。
+7. **`src/main.tsx` 的子命令注册已拆至 `src/cli/commands/`**（原死影子实现 `registerCliHostCommands.ts` 已删除）。
+8. **`environment-runner` 不是 `cli.tsx` 的 fast path** ——
+   只有 `self-hosted-runner` 接上了。
+9. **`-p` 模式跳过 trust 对话是设计如此**，并且会**立即应用完整 env**。
+10. **订阅用户的 429 一般不重试** —— 窗口限制是小时级的。
+11. **`packages/cloud-artifacts/` 不被主 CLI import** —— 独立部署服务。
 
 ---
 
@@ -2304,9 +2279,9 @@ echo "list files" | bun run src/entrypoints/cli.tsx -p --output-format stream-js
 ```
 
 按顺序读（**不要跳**）：
-1. `CLAUDE.md`（注意 §15.1 列出的过期项）
-2. `src/entrypoints/cli.tsx` 的 `main()` —— 24 条 fast path
-3. `src/query.ts` 的 `queryLoop` —— **全项目最重要的 3,298 行**
+1. `CLAUDE.md`（与 §15.1 已同步对齐）
+2. `src/entrypoints/cli.tsx` 的 `main()` —— fast path 路由与启动预取
+3. `src/query.ts` 的 `queryLoop` —— **全项目最重要的 2,107 行（+ `src/query/`）**
 4. `src/Tool.ts` —— Tool 接口
 5. `src/tools.ts` —— 注册表装配
 
@@ -2392,5 +2367,4 @@ sequenceDiagram
 
 ---
 
-*本文档基于 2026-08-23 的仓库快照生成。代码演进后请同步更新，
-并优先修正 §15.1 列出的 `CLAUDE.md` / `AGENTS.md` 过期项。*
+*本文档初稿基于 2026-08-23 快照编写，已于 2026-11-29 刷新至 `2.7.311` 主线状态并与 `CLAUDE.md` 对齐；后续架构演进请同步维护。*

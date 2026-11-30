@@ -47,7 +47,7 @@ ToolSearch 采用 **延迟加载（Deferred Loading）** 模式：
 | 调度/监控 | Sleep |
 | 工具发现 | SearchExtraTools, ExecuteExtraTool, SyntheticOutput |
 
-**isDeferredTool 判定逻辑**（`packages/builtin-tools/src/tools/SearchExtraToolsTool/prompt.ts`）：
+**isDeferredTool 判定逻辑**（`src/tools/SearchExtraToolsTool/prompt.ts`）：
 
 ```
 isDeferredTool(tool) =
@@ -197,7 +197,7 @@ Delta attachment 扫描历史消息中的 `deferred_tools_delta` 类型 attachme
 
 **关键文件**：
 - `src/services/searchExtraTools/toolIndex.ts` → 后续重命名为 `searchExtraTools/toolIndex.ts`
-- `packages/builtin-tools/src/tools/ExecuteTool/` — 执行入口
+- `src/tools/ExecuteTool/` — 执行入口
 - `src/constants/tools.ts` — CORE_TOOLS 定义
 
 ### v2: 统一自建搜索（`8c157f07`）
@@ -245,8 +245,8 @@ Delta attachment 扫描历史消息中的 `deferred_tools_delta` 类型 attachme
 | `src/utils/searchExtraTools.ts` | 模式判定、阈值计算、delta 差分、discovered tools 提取 |
 | `src/services/searchExtraTools/toolIndex.ts` | TF-IDF 索引构建和搜索 |
 | `src/services/searchExtraTools/prefetch.ts` | 预取管道（turn-zero + inter-turn） |
-| `packages/builtin-tools/src/tools/SearchExtraToolsTool/` | 搜索工具实现（4 种查询模式） |
-| `packages/builtin-tools/src/tools/ExecuteTool/` | 代理执行器实现 |
+| `src/tools/SearchExtraToolsTool/` | 搜索工具实现（4 种查询模式） |
+| `src/tools/ExecuteTool/` | 代理执行器实现 |
 | `src/services/api/claude.ts` | API 层集成（工具过滤、消息归一化） |
 | `src/query.ts` | 查询循环集成（预取触发点） |
 | `src/utils/messages.ts` | Attachment → system-reminder 转换 |
@@ -264,8 +264,8 @@ Delta attachment 扫描历史消息中的 `deferred_tools_delta` 类型 attachme
 |------|---------|
 | `src/services/searchExtraTools/__tests__/toolIndex.test.ts` | 索引构建、TF-IDF 搜索、CJK 处理 |
 | `src/services/searchExtraTools/__tests__/prefetch.test.ts` | 预取管道、去重、attachment 生成 |
-| `packages/builtin-tools/src/tools/SearchExtraToolsTool/__tests__/` | 搜索工具 4 种模式 |
-| `packages/builtin-tools/src/tools/ExecuteTool/__tests__/` | 代理执行 |
+| `src/tools/SearchExtraToolsTool/__tests__/` | 搜索工具 4 种模式 |
+| `src/tools/ExecuteTool/__tests__/` | 代理执行 |
 
 ## 9. 维护指南
 

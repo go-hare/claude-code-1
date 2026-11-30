@@ -38,7 +38,7 @@
 
 - 主交互宿主：`src/screens/REPL.tsx` + `src/main.tsx` / `src/entrypoints/cli.tsx`
 - 查询主链：`src/query.ts` / `src/QueryEngine.ts`
-- 工具：`packages/builtin-tools`（经 `@claude-code/builtin-tools` 导出）
+- 工具：`src/tools/`（对齐官方内嵌目录结构，由 `src/tools.ts` 装配注册）
 - 远程 / 守护：`src/bridge/`、`src/daemon/`、`packages/remote-control-server/`
 - ACP：`src/services/acp/`、`packages/acp-link/`
 
@@ -532,7 +532,7 @@ VS Code F5 → **Attach to Bun (TUI debug)**。
 | `src/main.tsx` | Commander CLI 与启动装配 |
 | `src/screens/REPL.tsx` | 交互 REPL |
 | `src/query.ts` / `QueryEngine.ts` | API 查询与 turn 编排 |
-| `packages/builtin-tools/` | 内置工具 |
+| `src/tools/` | 内置工具 |
 | `packages/@ant/ink/` | 终端 Ink 框架 |
 | `src/bridge/` / `packages/remote-control-server/` | Remote Control |
 | `src/daemon/` | 长驻 daemon |

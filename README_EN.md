@@ -38,7 +38,7 @@ This is a **CLI-first** Claude Code–compatible runtime:
 
 - Interactive host: `src/screens/REPL.tsx` + `src/main.tsx` / `src/entrypoints/cli.tsx`
 - Query loop: `src/query.ts` / `src/QueryEngine.ts`
-- Tools: `packages/builtin-tools` (exported as `@claude-code/builtin-tools`)
+- Tools: `src/tools/` (matching official in-tree layout, assembled by `src/tools.ts`)
 - Remote / daemon: `src/bridge/`, `src/daemon/`, `packages/remote-control-server/`
 - ACP: `src/services/acp/`, `packages/acp-link/`
 
@@ -532,7 +532,7 @@ Progress lives under `.claude/skills/teach-me/` when the skill is installed.
 | `src/main.tsx` | Commander CLI and startup |
 | `src/screens/REPL.tsx` | Interactive REPL |
 | `src/query.ts` / `QueryEngine.ts` | API query and turn orchestration |
-| `packages/builtin-tools/` | Built-in tools |
+| `src/tools/` | Built-in tools |
 | `packages/@ant/ink/` | Terminal Ink framework |
 | `src/bridge/` / `packages/remote-control-server/` | Remote Control |
 | `src/daemon/` | Long-lived daemon |

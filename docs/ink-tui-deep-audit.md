@@ -313,3 +313,18 @@ start>0 时的跳过逻辑正确,因为那时零宽标记属于左侧 base char(
 
 第四阶段综合三个视角的分歧,产出 finalSeverity。对分歧较大的 finding(如 Ctrl+Space 一条,severity 视角判 rejected 但 correctness/reproducibility 视角判 confirmed),本文采取「机制成立即收入,严重程度取中间值」的策略,既不放过真实的正确性缺陷,也不夸大影响。读者可根据每条 finding 的 verdicts 字段自行判断结论的稳健程度。
 
+---
+
+## 复核与修复记录（2026-11-29）
+
+逐条对照当前代码核验上述 6 条确认问题并收口：
+
+| # | 问题 | 复核前状态 | 处置结果 | 代码 / 回归测试位置 |
+|---|---|---|---|---|
+| 1 | 制表符展开丢失活动样式与超链接（原 `output.ts` `writeLineToScreen`） | **仍存在**（`output.ts` 已重构为 `LineCells` + `JsCellSegmenter`，`cell-segmenter.ts` tab 分支仍硬编码 `emptyWord \| narrow`） | **本次修复**：`JsCellSegmenter.paint()` tab 分支改为写入 `(runWords[runIdx] ?? emptyWord) \| narrow`，保留活动 SGR 样式与 OSC 8 超链接 | `packages/@ant/ink/src/core/cell-segmenter.ts`、`packages/@ant/ink/src/core/__tests__/deepAuditFixes.test.ts` |
+| 2 | `Ctrl+Space`（`\x00`）在 legacy 控制字节路径映射为反引号 `` ` `` | **仍存在**（`s <= '\x1a' && s.length === 1` 对 `\x00` 算出 `String.fromCharCode(96) === '`'`） | **本次修复**：在 `parse-keypress.ts` 控制字节分支前新增 `s === '\x00' \|\| s === '\x1b\x00'` → `{ name: 'space', ctrl: true, meta: s.length === 2 }`，覆盖 `Ctrl+Space` 与 `Ctrl+Alt/Meta+Space`，下游 `KeyboardEvent`/`InputEvent`/`matchesKeystroke` 全链路对齐 | `packages/@ant/ink/src/core/parse-keypress.ts`、`packages/@ant/ink/src/core/__tests__/deepAuditFixes.test.ts` |
+| 3 | `supportsExtendedKeys()` 未识别原生 Windows Terminal（`WT_SESSION`） | **前期已修复**（2.1.289 `terminalCapabilities.ts` 的 `envTerminalName()` 通过 `WT_SESSION` 返回 `'windows-terminal'` 并命中 `EXTENDED_KEYS_TERMINALS`） | **复核通过 + 补齐回归测试**：覆盖 `WT_SESSION` 命中与 `TERM_PROGRAM=vscode` 覆盖排除 | `packages/@ant/ink/src/core/terminal.ts`、`packages/@ant/ink/src/core/terminalCapabilities.ts`、`packages/@ant/ink/src/core/__tests__/deepAuditFixes.test.ts` |
+| 4 | `tokenize.ts` 错误回退（`escape`/`escapeIntermediate`/`csi`/`ss3`）泄漏 ESC 字节进 text token | **仍存在**（4 处 `else` 回退分支仍做 `result.state = 'ground'; textStart = seqStart`） | **本次修复**：输出模式（`forOutput: true`）下 `escape`（含 `ESC+C0`、`ESC+DEL`、`ESC+非ASCII`）、`escapeIntermediate`、`csi`、`ss3` 错误回退均通过 `emitSequence` 发出中止前缀，`0x1b` 不再泄漏进 `text` token 或 `Parser` 字素流；输入模式（`!forOutput`）保留 `ESC+非ASCII`/`ESC+C0`/`ESC+DEL` 为 Meta 文本（并校验 UTF-16 低代理范围 `0xdc00..0xdfff` 避免孤立高代理吞掉后续字符）；同时在 `tabstops.ts` 与 `render-node-to-output.ts` 的 `tabExpandableText()` 中对未闭合/中止 `sequence` token（含 CAN `0x18` / SUB `0x1a` 中止的字符串序列）同样做 `\x1b → \x18` 消毒，防止畸形序列前缀绕过输出消毒并吞噬后续正文；清理 `tabstops.ts` 0 调用死导出（`expandTabs`/`LineCells`/`LEFTOVER_SEQ`）与 `render-node-to-output.ts` 死 `LEFTOVER_SEQ_RE` | `packages/@ant/ink/src/core/termio/tokenize.ts`、`packages/@ant/ink/src/core/tabstops.ts`、`packages/@ant/ink/src/core/render-node-to-output.ts`、`packages/@ant/ink/src/core/__tests__/deepAuditFixes.test.ts` |
+| 5 | `ChordInterceptor` 在 `wasInChord && match` 且无已注册 handler 时未调用 `stopImmediatePropagation()` | **前期已修复**（2.1.323 #1990，`KeybindingSetup.tsx` 的 `interceptChord` 在 `wasInChord && match` 无条件返回 `!key.wheelUp && !key.wheelDown`，capture 与 fallback 路径均阻止继续传播） | **复核通过 + 补齐回归测试**：覆盖自定义 chord 完成且无 handler 时阻止事件泄漏到下游 `useInput` | `packages/@ant/ink/src/keybindings/KeybindingSetup.tsx`、`packages/@ant/ink/src/core/__tests__/deepAuditFixes.test.ts` |
+| 6 | `dispatchContinuous` 死代码 | **前期已接入（不再是死代码）**（`ink.tsx` 的 `dispatchWheelEvent` 已通过 `dispatcher.dispatchContinuous(target, event)` 分发 `WheelEvent`） | **保留并补齐单测**：验证 `dispatchContinuous` 切换并在结束后恢复 `currentUpdatePriority` | `packages/@ant/ink/src/core/events/dispatcher.ts`、`packages/@ant/ink/src/core/ink.tsx`、`packages/@ant/ink/src/core/__tests__/deepAuditFixes.test.ts` |
+

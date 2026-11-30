@@ -84,7 +84,7 @@ flowchart TD
 | context-collapse stub 与持久化接口 | `src/services/contextCollapse/*` |
 | `/branch` | `src/commands/branch/branch.ts` |
 | `/fork` | `src/commands/fork/fork.tsx` |
-| AgentTool 和 subagent | `packages/builtin-tools/src/tools/AgentTool/*` |
+| AgentTool 和 subagent | `src/tools/AgentTool/*` |
 | 通用 forked side query | `src/utils/forkedAgent.ts` |
 | remote agent task | `src/tasks/RemoteAgentTask/RemoteAgentTask.tsx` |
 

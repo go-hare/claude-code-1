@@ -23,7 +23,7 @@ PROACTIVE 实现 Tick 驱动的自主代理。CLI 在用户不输入时也能持
 |------|------|------|------|
 | 核心逻辑 | `src/proactive/index.ts` | **已实现** | `activateProactive()`、`deactivateProactive()`、`pause/resume`、`nextTickAt` 调度状态 |
 | Tick hook | `src/proactive/useProactive.ts` | **已实现** | REPL 内注入 `<tick>`（`PROACTIVE \|\| KAIROS` 时挂载） |
-| SleepTool | `packages/builtin-tools/src/tools/SleepTool/` | **完整** | 工具名 `Sleep`；注册门控 `PROACTIVE \|\| KAIROS` |
+| SleepTool | `src/tools/SleepTool/` | **完整** | 工具名 `Sleep`；注册门控 `PROACTIVE \|\| KAIROS` |
 | 命令 | `src/commands/proactive.ts` | **已实现** | `/proactive`；`src/commands.ts` 条件注册 |
 | 工具注册 | `src/tools.ts` | **布线** | 条件 `require` SleepTool |
 | REPL 集成 | `src/screens/REPL.tsx` | **已实现** | tick、standby/sleeping、页脚与 bridge automation metadata |
@@ -106,7 +106,7 @@ FEATURE_PROACTIVE=1 bun run dev
 |------|------|
 | `src/proactive/index.ts` | 核心逻辑与 next-tick 状态 |
 | `src/proactive/useProactive.ts` | REPL tick 调度 hook |
-| `packages/builtin-tools/src/tools/SleepTool/` | Sleep 工具 |
+| `src/tools/SleepTool/` | Sleep 工具 |
 | `src/constants/prompts.ts` | `getProactiveSection()` |
 | `src/screens/REPL.tsx` | REPL tick 集成与 automation 状态上报 |
 | `src/utils/sessionState.ts` | bridge/CCR metadata 镜像 |

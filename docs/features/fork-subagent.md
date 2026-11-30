@@ -63,7 +63,7 @@ CLAUDE_CODE_FORK_SUBAGENT=1 claude
 | **`/fork` session copy** | 始终注册；`isCoordinatorMode()` 禁用；运行时 `feature('BG_SESSIONS')` + daemon |
 | **`/subtask` + AgentTool `subagent_type: "fork"`** | `isForkSubagentProductEnabled()`：coordinator 与 `CLAUDE_CODE_FORK_SUBAGENT` 假值先关；否则读会话 sticky。未 sticky 时 env 真值 → `env`（headless 也开），headless 且未设 env → `disabled`（不写入），交互默认 → `default` 并 sticky |
 
-文件：`packages/builtin-tools/src/tools/AgentTool/forkSubagent.ts`
+文件：`src/tools/AgentTool/forkSubagent.ts`
 
 ```ts
 export function isForkSubagentProductEnabled(): boolean
@@ -126,7 +126,7 @@ isForkSubagentEnabled() && !subagent_type?
 
 ### 3.4 消息构建：buildForkedMessages
 
-文件：`packages/builtin-tools/src/tools/AgentTool/forkSubagent.ts:107-169`
+文件：`src/tools/AgentTool/forkSubagent.ts:107-169`
 
 构建的消息结构：
 
@@ -204,11 +204,11 @@ CLAUDE_CODE_FORK_SUBAGENT=1 claude
 
 | 文件 | 行数 | 职责 |
 |------|------|------|
-| `packages/builtin-tools/src/tools/AgentTool/forkSubagent.ts` | ~210 | 核心定义 + 消息构建 + 递归防护 |
-| `packages/builtin-tools/src/tools/AgentTool/AgentTool.tsx` | — | Fork 路由 + 强制异步 |
-| `packages/builtin-tools/src/tools/AgentTool/prompt.ts` | — | "When to Fork" 提示词段落 |
-| `packages/builtin-tools/src/tools/AgentTool/runAgent.ts` | — | useExactTools 路径 |
-| `packages/builtin-tools/src/tools/AgentTool/resumeAgent.ts` | — | Fork agent 恢复 |
+| `src/tools/AgentTool/forkSubagent.ts` | ~210 | 核心定义 + 消息构建 + 递归防护 |
+| `src/tools/AgentTool/AgentTool.tsx` | — | Fork 路由 + 强制异步 |
+| `src/tools/AgentTool/prompt.ts` | — | "When to Fork" 提示词段落 |
+| `src/tools/AgentTool/runAgent.ts` | — | useExactTools 路径 |
+| `src/tools/AgentTool/resumeAgent.ts` | — | Fork agent 恢复 |
 | `src/constants/xml.ts` | — | XML 标签常量 |
 | `src/utils/forkedAgent.ts` | — | CacheSafeParams + ContentReplacementState 克隆 |
 | `src/commands/fork/index.ts` + `fork.tsx` | — | densable 212 `/fork`：bg session 拷贝 |

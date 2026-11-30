@@ -1,3 +1,6 @@
+> **历史归档说明**：本文记录早期 Vite 单文件构建导致的 Bun 内存膨胀排查过程。
+> 历史 Vite CLI 构建流水线现已移除，`bun run build`（`Bun.build({ splitting: true })`）为当前唯一的 CLI 构建流水线。
+
 # 内存占用 1G 调研报告
 
 > 诊断 session `a3593062` RSS 达 1.09 GB，定位 Bun 运行时内存膨胀根因

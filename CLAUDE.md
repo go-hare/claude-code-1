@@ -36,11 +36,8 @@ bun run dev:inspect
 # Pipe mode
 echo "say hello" | bun run src/entrypoints/cli.tsx -p
 
-# Build (code splitting, outputs dist/cli.js + chunk files)
+# Build (Bun.build with code splitting, outputs dist/cli.js + chunk files)
 bun run build
-
-# Build with Vite (alternative build pipeline)
-bun run build:vite
 
 # Test
 bun test                                    # run all tests
@@ -82,17 +79,16 @@ bun run docs:dev
 ### Runtime & Build
 
 - **Runtime**: Bun (not Node.js). All imports, builds, and execution use Bun APIs.
-- **Build**: `build.ts` 执行 `Bun.build({ target: 'node', splitting: true })`，入口 `src/entrypoints/cli.tsx`，输出 `dist/cli.js` + chunk files。Build 默认启用 46 个 feature（见下方 Feature Flag 段）。构建后自动兼容处理 `import.meta.require` 与 `globalThis.Bun` 解构（产物 bun/node 都可运行）。构建时会将 `vendor/audio-capture/`、`src/utils/vendor/ripgrep/` 与 `vendor/clipboard-image/` 复制到 `dist/vendor/` 下。
-- **Build (Vite)**: `vite.config.ts` + `scripts/post-build.ts`，代码分割模式，chunk 输出到 `dist/chunks/`。post-build 遍历 `dist/` 和 `dist/chunks/` 下所有 `.js` 文件做 `globalThis.Bun` 解构 patch，复制 vendor 文件到 `dist/vendor/`。
-- **Vendor 路径解析**: 构建后 chunk 文件位于 `dist/` 或 `dist/chunks/` 下，vendor 二进制在 `dist/vendor/`。`src/utils/distRoot.ts` 提供共享的 `distRoot` 函数，通过 `import.meta.url` 路径中 `lastIndexOf('dist')` 或 `lastIndexOf('src')` 定位根目录。`ripgrep.ts`、`computerUse/setup.ts`、`claudeInChrome/setup.ts`、`updateCCB.ts` 均使用 `distRoot` 而非内联 `import.meta.url` 路径推算。`packages/audio-capture-napi/src/index.ts` 有独立的 `lastIndexOf('dist')` 逻辑，功能等价。
-- **为什么 Vite 必须代码分割**: Bun/JSC 会全量解析单个大 JS 文件的 bytecode 和 JIT，单文件 17MB 产物导致 RSS 暴涨至 ~1GB（Node/V8 懒解析仅需 ~220MB）。代码分割为 600+ 小 chunk 后 Bun 按需加载，`--version` RSS 从 966MB 降至 35MB，完整加载从 1GB+ 降至 ~500MB。
+- **Build**: 单轨 Bun 原生构建（对齐官方，已移除历史 Vite 备选流水线）。`build.ts` 执行 `Bun.build({ target: 'node', splitting: true })`，入口 `src/entrypoints/cli.tsx`，输出 `dist/cli.js` + chunk files。Build 默认启用 46 个 feature（见下方 Feature Flag 段）。构建后自动兼容处理 `import.meta.require` 与 `globalThis.Bun` 解构（产物 bun/node 都可运行）。构建时会将 `vendor/audio-capture/`、`src/utils/vendor/ripgrep/` 与 `vendor/clipboard-image/` 复制到 `dist/vendor/` 下，存在可选 Windows `win-sandbox`（`srt-win.exe`）时亦复制到 `dist/vendor/win-sandbox/`。原生平台二进制由 `scripts/publish.ts`（`bun build --compile`）生成。
+- **Vendor 路径解析**: 构建后 chunk 文件位于 `dist/` 下，vendor 二进制在 `dist/vendor/`。`src/utils/distRoot.ts` 提供共享的 `distRoot` 函数，通过 `import.meta.url` 路径中 `lastIndexOf('dist')` 或 `lastIndexOf('src')` 定位根目录。`ripgrep.ts`、`computerUse/setup.ts`、`claudeInChrome/setup.ts`、`updateCCB.ts` 均使用 `distRoot` 而非内联 `import.meta.url` 路径推算。`packages/audio-capture-napi/src/index.ts` 有独立的 `lastIndexOf('dist')` 逻辑，功能等价。
+- **为什么必须保持 `splitting: true`**: Bun/JSC 会全量解析单个大 JS 文件的 bytecode 和 JIT，单文件 17MB 产物导致 RSS 暴涨至 ~1GB（Node/V8 懒解析仅需 ~220MB）。代码分割为小 chunk 后 Bun 按需加载，`--version` RSS 从 966MB 降至 35MB，完整加载从 1GB+ 降至 ~500MB。
 - **Dev mode**: `scripts/dev.ts` 通过 Bun `-d` flag 注入 `MACRO.*` defines，运行 `src/entrypoints/cli.tsx`。默认启用全部 feature。
 - **Module system**: ESM (`"type": "module"`), TSX with `react-jsx` transform.
-- **Monorepo**: Bun workspaces — `packages/*`、`packages/@ant/*`、`packages/@anthropic-ai/*`、`packages/@go-hare/*`，共 **27 个** workspace packages，其中 8 个是 `@go-hare/claude-code-<platform>` 发布产物包（由 `scripts/publish.ts` 生成，不含源码），实际有源码的是 **19 个**。
-- **Lint/Format**: Biome (`biome.json`)。覆盖 `src/`、`scripts/`、`packages/` 全项目（含 `packages/@ant/`）。`bun run lint` / `bun run lint:fix` / `bun run format` / `bun run check` / `bun run check:fix`。42 条规则因 decompiled 代码被关闭，仅保留 `recommended` 基线。
+- **Monorepo**: Bun workspaces — `packages/*`、`packages/@ant/*`、`packages/@anthropic-ai/*`、`packages/@go-hare/*`，共 **25 个** workspace packages，其中 8 个是 `@go-hare/claude-code-<platform>` 发布产物包（由 `scripts/publish.ts` 生成，不含源码），实际有源码的是 **17 个**（含 `packages/win-sandbox-native`；原 `packages/builtin-tools` 已回迁 `src/tools/`，原历史残留 `packages/agent-tools` 与 `packages/mcp-client` 已回收至 `src/`）。
+- **Lint/Format**: Biome (`biome.json`)。覆盖 `src/`、`scripts/`、`packages/` 全项目（含 `packages/@ant/`）。`bun run lint` / `bun run lint:fix` / `bun run format` / `bun run check` / `bun run check:fix`。43 条规则因 decompiled 代码被关闭，仅保留 `recommended` 基线。
 - **Pre-commit**: husky + lint-staged。提交时自动对暂存文件执行 `biome check --fix`（TS/JS）和 `biome format --write`（JSON）。
 - **Defines**: 集中管理在 `scripts/defines.ts`，`MACRO.VERSION` **从 `package.json` 读取**以避免版本漂移。改版本号只改 `package.json`。
-- **CI**: ⚠️ **`.github/` 目录当前不在工作树中**，所以下面描述的 workflow 本地都不存在——提交前无法依赖 CI 兜底，必须自己跑 `bun run precheck`。历史上有 `ci.yml`（`bunx biome ci .` + 构建 + 测试）、`release-rcs.yml`、`update-contributors.yml`。
+- **CI**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `push` / `pull_request` 到 `main` 时使用锁定版本 `bun 1.3.11` 自动运行 `typecheck`、`bun run check:ci`（`biome ci .`）、`bun run docs:check --quiet`、目录隔离的核心单测/集成测试门禁（避免 Bun 进程全局 `mock.module` 跨目录污染）与 `bun run build && bun run check:bundle`；本地提交前仍应执行 `bun run precheck`。
 
 ### Entry & Bootstrap
 
@@ -105,17 +101,31 @@ bun run docs:dev
    - `remote-control` / `rc` / `remote` / `sync` / `bridge` — feature-gated (BRIDGE_MODE)
    - `daemon` [subcommand] — feature-gated (DAEMON)
    - `ps` / `logs` / `attach` / `kill` / `--bg` — feature-gated (BG_SESSIONS)
-   - `environment-runner` / `self-hosted-runner` — BYOC runner
+   - `self-hosted-runner` — BYOC runner
    - `--tmux` + `--worktree` 组合
    - 默认路径：加载 `main.tsx` 启动完整 CLI
-2. **`src/main.tsx`** (~6300 行) — Commander.js CLI definition。注册大量 subcommands：`mcp` (serve/add/remove/list...)、`ssh`、`auth`、`plugin`、`agents`、`auto-mode`、`doctor`、`update` 等。主 `.action()` 处理器负责权限、MCP、会话恢复、REPL/Headless 模式分发。
+2. **`src/main.tsx`** (~380 行，薄入口) — Commander.js CLI 编排入口。子命令注册已按领域拆至 `src/cli/commands/`（`mcpCommands`、`authCommands`、`pluginCommands`、`agentAutonomyCommands`、`maintenanceCommands`、`index`，在 `-p`/fast path 后惰性加载）；root options、preAction 与默认 `.action()` 阶段拆至 `src/cli/main/`（`rootOptions`、`preAction`、`mcpStartup`、`permissionsAndTools`、`headlessLaunch`、`interactiveSetup`、`remoteAndSshLaunch`、`resumeLaunch`、`defaultAction`）。
 3. **`src/entrypoints/init.ts`** — One-time initialization (telemetry, config, trust dialog)。
 
 ### Core Loop
 
-- **`src/query.ts`** — The main API query function. Sends messages to Claude API, handles streaming responses, processes tool calls, and manages the conversation turn loop.
-- **`src/QueryEngine.ts`** — Higher-level orchestrator wrapping `query()`. Manages conversation state, compaction, file history snapshots, attribution, and turn-level bookkeeping. Used by the REPL screen.
-- **`src/screens/REPL.tsx`** — The interactive REPL screen (React/Ink component). Handles user input, message display, tool permission prompts, and keyboard shortcuts.
+- **`src/query.ts`** (~2,100 行 + `src/query/`) — The main API query function. Sends messages to Claude API, handles streaming responses, processes tool calls, and manages the conversation turn loop.
+- **`src/engine/hostEngine.ts`** + **`src/engine/queryEngineHostAdapter.ts`** — 统一对话控制面（closed-gate、串行 turn 队列、`interrupt` / `command_lifecycle` 与 sticky 控制 intent：`setModel`、`setPermissionMode`、`setMaxThinkingTokens`、`applyFlagSettings`、`seedReadState`）。交互 REPL（`src/screens/repl/replHostEngine.ts`）与 SDK / headless `print`（`src/QueryEngine.ts` → `createQueryEngineHostControlPlane`）均复用此控制面。
+- **`src/QueryEngine.ts`** — 面向 SDK / ACP / headless `print` 的会话编排器，内部由 `HostEngine` 驱动 turn 生命周期与控制 intent，负责消息规范化、压缩、文件快照与归因记账。
+- **`src/screens/REPL.tsx`** (~2,390 行 + `src/screens/repl/`) — The interactive REPL screen (React/Ink component). Handles user input, message display, tool permission prompts, and keyboard shortcuts.
+
+### 易混同名索引（避坑）
+
+仓库中存在若干「同名不同物」目录/文件，排查问题前先核对：
+
+| 名称 | A 处（真实职责） | B 处（真实职责） |
+|------|------------------|------------------|
+| `context` | `src/context.ts` — API prompt 上下文（git status、date、CLAUDE.md、memory） | `src/context/` — React UI Context providers（stats、notifications 等） |
+| `Task` / `tasks` | `src/Task.ts` + `src/tasks/` — 后台长跑任务系统（shell / agent / remote / monitor） | `src/utils/tasks.ts` — 团队 todo / TaskCreate 列表 |
+| `history` | `src/history.ts` — 输入框 prompt 历史（↑ 键翻页） | `src/utils/sessionStorage/` — 会话 JSONL transcript 持久化 |
+| `ink` | `packages/@ant/ink/` — Forked Ink 终端渲染框架（含 `ThemeProvider`） | `src/ink.ts` 与 `src/ink/` 均不存在（旧文档遗留写法） |
+| `tools` | `src/tools/` — 所有内置工具实现（对齐官方目录，原 `packages/builtin-tools/` 已回迁删除） | `src/tools.ts` 仅为注册表装配 |
+| 已拆大型入口 | `src/main.tsx`、`src/cli/cloudSession.ts`、`src/screens/AgentView.tsx`、`src/utils/attachments.ts`、`src/utils/permissions/permissions.ts` 均已是薄入口 + 导出桶 | 实际实现分别在 `src/cli/{commands,main}/`、`src/cli/cloudSession/`、`src/screens/agentView/`、`src/utils/attachments/`、`src/utils/permissions/` |
 
 ### API Layer
 
@@ -133,10 +143,10 @@ bun run docs:dev
 ### Tool System
 
 - **`src/Tool.ts`** — Tool interface definition (`Tool` type) and utilities (`findToolByName`, `toolMatchesName`).
-- **`src/tools.ts`** — Tool registry. Assembles the tool list; tools are imported from `@claude-code/builtin-tools` package. Some tools are conditionally loaded via `feature()` flags or `process.env.USER_TYPE`.
+- **`src/tools.ts`** — Tool registry. Assembles the tool list from `src/tools/`. Some tools are conditionally loaded via `feature()` flags or `process.env.USER_TYPE`.
 - **`src/constants/tools.ts`** — `CORE_TOOLS` 常量（核心工具名集合，供文档/分析等引用）。**defer 策略不再用 CORE_TOOLS 白名单**。
-- **`packages/builtin-tools/.../SearchExtraToolsTool/prompt.ts`** — densable `TX` `isDeferredTool`（opt-in）：`alwaysLoad` → `eGu`/`non_deferrable_builtins` → MCP always defer → ToolSearch never → Agent+fork / Brief / SendUserFile / PushNotification+remote_trigger / ScheduleWakeup+kairos / EnterWorktree+bg → else `shouldDefer===true`。Foundry 能力门 `$Fe` 在 `src/utils/foundryCapabilities.ts`。
-- **`packages/builtin-tools/src/tools/`** — 67 个工具目录（含 `shared/`、`testing/` 等非工具目录），通过 `@claude-code/builtin-tools` 包导出。主要分类：
+- **`src/tools/SearchExtraToolsTool/prompt.ts`** — densable `TX` `isDeferredTool`（opt-in）：`alwaysLoad` → `eGu`/`non_deferrable_builtins` → MCP always defer → ToolSearch never → Agent+fork / Brief / SendUserFile / PushNotification+remote_trigger / ScheduleWakeup+kairos / EnterWorktree+bg → else `shouldDefer===true`。Foundry 能力门 `$Fe` 在 `src/utils/foundryCapabilities.ts`。
+- **`src/tools/`** — 72 个子目录（含 `shared/`、`testing/`、`__tests__/` 等非工具目录，另有 `utils.ts`；已对齐官方从原 `packages/builtin-tools/` 回迁）。主要分类：
   - **文件操作**: FileEditTool, FileReadTool, FileWriteTool, GlobTool, GrepTool
   - **Shell/执行**: BashTool, PowerShellTool, REPLTool
   - **Agent 系统**: AgentTool, TaskCreateTool, TaskUpdateTool, TaskListTool, TaskGetTool
@@ -145,19 +155,18 @@ bun run docs:dev
   - **调度**: CronCreateTool, CronDeleteTool, CronListTool
   - **工具发现**: ToolSearch（`SearchExtraToolsTool`，wire 名 `ToolSearch`）、ExecuteExtraTool（compat core）、SyntheticOutput
   - **其他**: LSPTool, SkillTool, EnterWorktreeTool, ExitWorktreeTool 等（`ConfigTool`、`TeamCreateTool`、`TeamDeleteTool`、`TaskOutputTool` 已按 2.1.328 移除）
-- **`packages/builtin-tools/src/tools/shared/`** — Tool 共享工具函数。⚠️ **`src/tools/` 目录已不存在**，整个工具树都在 `packages/builtin-tools/` 下；看到旧文档或注释里写 `src/tools/...` 一律按 `packages/builtin-tools/src/tools/...` 理解。
+- **`src/tools/shared/`** — Tool 共享工具函数。
 - **`src/services/searchExtraTools/`** — TF-IDF 工具索引模块（`toolIndex.ts`），为延迟工具提供语义搜索能力。复用 `localSearch.ts` 的 TF-IDF 算法函数（`computeWeightedTf`、`computeIdf`、`cosineSimilarity` 已导出）。修改这些函数时需同步检查工具索引测试。`prefetch.ts` 的 `extractQueryFromMessages` 复用了 `skillSearch/prefetch.ts` 的同名导出函数，修改 skill prefetch 的该函数时需同步检查工具预取行为。工具预取使用独立的 `discoveredToolsThisSession` Set，与 skill prefetch 的去重集合互不影响。
 
 ### UI Layer (Ink)
 
-- **`src/ink.ts`** — Ink render wrapper with ThemeProvider injection.
-- **`packages/@ant/ink/`** — Custom Ink framework（forked/internal），包含 components、core、hooks、keybindings、theme、utils。注意：不是 `src/ink/`。
-- **`src/components/`** — 169 个组件目录/文件，渲染于终端 Ink 环境中。关键组件：
+- **`packages/@ant/ink/`** — Custom Ink framework（forked/internal），包含 components、core、hooks、keybindings、theme（含 `ThemeProvider`）、utils。注意：`src/ink.ts` 与 `src/ink/` 均不存在。
+- **`src/components/`** — 184 个组件目录/文件（不含 `__tests__/` 为 183 个），渲染于终端 Ink 环境中。关键组件：
   - `App.tsx` — Root provider (AppState, Stats, FpsMetrics)
   - `Messages.tsx` / `MessageRow.tsx` — Conversation message rendering
   - `PromptInput/` — User input handling
   - `permissions/` — Tool permission approval UI
-  - `design-system/` — 复用 UI 组件（Dialog, FuzzyPicker, ProgressBar, ThemeProvider 等）
+  - `design-system/` — 复用 UI 组件（Dialog, FuzzyPicker, ProgressBar 等；`ThemeProvider` 在 `packages/@ant/ink/src/theme/ThemeProvider.tsx`）
 - Components use React Compiler runtime (`react/compiler-runtime`) — decompiled output has `_c()` memoization calls throughout.
 
 ### State Management
@@ -178,10 +187,7 @@ bun run docs:dev
 | `packages/@ant/computer-use-swift/` | 截图 + 应用管理（dispatcher + per-platform backend） |
 | `packages/@ant/claude-for-chrome-mcp/` | Chrome 浏览器控制（通过 `--chrome` 启用） |
 | `packages/@ant/model-provider/` | Model provider 抽象层 |
-| `packages/builtin-tools/` | 内置工具集（67 个目录，通过 `@claude-code/builtin-tools` 导出） |
-| `packages/agent-tools/` | Agent 工具集 |
 | `packages/acp-link/` | ACP 代理服务器（WebSocket → ACP agent 桥接） |
-| `packages/mcp-client/` | MCP 客户端库 |
 | `packages/remote-control-server/` | 自托管 Remote Control Server（Docker 部署，含 Web UI）— Web UI 已重构为 React + Vite + Radix UI，支持 ACP agent 接入 |
 | `packages/cloud-artifacts/` | 独立 Cloudflare Worker + R2 服务：POST `/upload` HTML 上传返回 hash URL，GET `/<7d\|30d>/<id>.html` 由 Worker 代理读取；R2 lifecycle rule 自动 7/30 天过期 |
 | `packages/audio-capture-napi/` | 原生音频捕获（已恢复） |
@@ -189,6 +195,7 @@ bun run docs:dev
 | `packages/image-processor-napi/` | 图像处理（已恢复） |
 | `packages/modifiers-napi/` | 键盘修饰键检测（macOS FFI 实现） |
 | `packages/url-handler-napi/` | URL scheme 处理（环境变量 + CLI 参数读取） |
+| `packages/win-sandbox-native/` | Windows 原生沙箱执行器（Rust `srt-win.exe` + TS wrapper） |
 | `packages/workflow-engine/` | Workflow 引擎 |
 | `packages/weixin/` | 微信集成 |
 
@@ -229,7 +236,7 @@ Feature flags control which functionality is enabled at runtime. 代码中统一
 
 **启用方式**: 环境变量 `FEATURE_<FLAG_NAME>=1`。例如 `FEATURE_BUDDY=1 bun run dev`。
 
-**Build 默认 features**：**46 个**，唯一来源是 `scripts/defines.ts` 的 `DEFAULT_BUILD_FEATURES`（`build.ts` 和 `vite.config.ts` 都从这里 import，不要在别处维护第二份清单）：
+**Build 默认 features**：**46 个**，唯一来源是 `scripts/defines.ts` 的 `DEFAULT_BUILD_FEATURES`（`build.ts` 和 `scripts/dev.ts` 都从这里 import，不要在别处维护第二份清单）：
 
 - 基础: `BUDDY`, `BASH_CLASSIFIER`, `TRANSCRIPT_CLASSIFIER`, `POWERSHELL_AUTO_MODE`, `BRIDGE_MODE`, `CCR_AUTO_CONNECT`, `AGENT_TRIGGERS_REMOTE`, `CHICAGO_MCP`, `VOICE_MODE`
 - 统计/缓存/遥测: `PROMPT_CACHE_BREAK_DETECTION`, `TOKEN_BUDGET`, `ENHANCED_TELEMETRY_BETA`, `COWORKER_TYPE_TELEMETRY`
@@ -338,7 +345,7 @@ Effort 解析对齐 densable 2.1.289 的 model-driven 链路：`sessionEffort`�
 - **框架**: `bun:test`（内置断言 + mock）
 - **单元测试**: 就近放置于 `src/**/__tests__/`，文件名 `<module>.test.ts`
 - **集成测试**: `tests/integration/` — 6 个文件（cli-arguments, context-build, message-pipeline, tool-chain, autonomy-lifecycle-user-flow, dependency-overrides）
-- **规模**: 约 1,218 个测试文件
+- **规模**: 约 3,110+ 个测试文件（`*.test.ts(x)` / `*.spec.ts(x)`）
 - **对齐回归测试**: `*.NNN.test.ts`（`NNN` = densable 版本号，如 `hasReleasedTerminal.238.test.ts`）约 450 个。这些锁的是「官方在 2.1.NNN 的行为」，看起来测得琐碎正是它们的价值，**删不得**
 - **共享 mock/fixture**: `tests/mocks/`（api-responses, file-system, fixtures/）
 - **命名**: `describe("functionName")` + `test("behavior description")`，英文
@@ -433,7 +440,7 @@ bun run precheck
 - **`src/` path alias** — tsconfig maps `src/*` to `./src/*`. Imports like `import { ... } from 'src/utils/...'` are valid.
 - **MACRO defines** — 集中管理在 `scripts/defines.ts`。Dev mode 通过 `bun -d` 注入，build 通过 `Bun.build({ define })` 注入。修改版本号等常量只改这个文件。
 - **构建产物兼容 Node.js** — `build.ts` 会自动后处理 `import.meta.require`，产物可直接用 `node dist/cli.js` 运行。
-- **Biome 配置** — 42 条 lint 规则因 decompiled 代码被关闭，仅保留 `recommended` 基线。格式化覆盖全项目（`src/`、`scripts/`、`packages/`，含 `packages/@ant/`）。`.tsx` 文件用 120 行宽 + 强制分号；其他文件 80 行宽 + 按需分号。JSON 格式化已启用。`.editorconfig` 与 Biome 配置对齐（2-space 缩进）。修改任何代码后应运行 `bun run precheck` 确认无类型/lint/格式/测试问题，pre-commit hook 会自动拦截不合格提交。
+- **Biome 配置** — 43 条 lint 规则因 decompiled 代码被关闭，仅保留 `recommended` 基线。格式化覆盖全项目（`src/`、`scripts/`、`packages/`，含 `packages/@ant/`）。`.tsx` 文件用 120 行宽 + 强制分号；其他文件 80 行宽 + 按需分号。JSON 格式化已启用。`.editorconfig` 与 Biome 配置对齐（2-space 缩进）。修改任何代码后应运行 `bun run precheck` 确认无类型/lint/格式/测试问题，pre-commit hook 会自动拦截不合格提交。
 - **tsc 与 Biome 冲突处理** — 当 tsc 要求声明属性（赋值使用）但 biome 报 `noUnusedPrivateClassMembers`（只写不读）时，用 `// biome-ignore lint/correctness/noUnusedPrivateClassMembers: <原因>` 抑制 lint 警告，保留类型声明。`biome ci` 必须零 warnings。
 - **`@ts-expect-error` 维护** — 只在下方代码确实有类型错误时保留 `@ts-expect-error`。如果类型系统已更新导致 directive 变为 unused（TS2578），直接移除注释。MACRO 替换产生的永假比较（如 `'production' === 'development'`）仍需保留 `@ts-expect-error`。
 - **Ink 框架在 `packages/@ant/ink/`** — 不是 `src/ink/`（该目录不存在）。Ink 相关的组件、hooks、keybindings 都在 packages 中。

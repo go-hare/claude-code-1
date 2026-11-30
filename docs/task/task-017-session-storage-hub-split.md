@@ -192,8 +192,8 @@ messages → AgentTool/builtInAgents → AgentTool/built-in/webFetchAgent
 | `src/services/autoDream/consolidationLock.ts` | `getProjectDir` |
 | `src/memdir/memdir.ts` | `getProjectDir` |
 | `src/components/ultraplan/UltraplanChoiceDialog.tsx` | `getTranscriptPath` |
-| `packages/builtin-tools/src/tools/SendMessageTool/SendMessageTool.ts` | `readAgentMetadata` |
-| `packages/builtin-tools/src/tools/AgentTool/AgentTool.tsx` | `writeAgentMetadata` |
+| `src/tools/SendMessageTool/SendMessageTool.ts` | `readAgentMetadata` |
+| `src/tools/AgentTool/AgentTool.tsx` | `writeAgentMetadata` |
 
 余下 62 个仍需重实现（`loadTranscriptFromFile`、`recordTranscript`、`flushSessionStorage` 等），不在本任务范围。
 

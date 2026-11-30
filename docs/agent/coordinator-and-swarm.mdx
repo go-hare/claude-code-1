@@ -622,26 +622,26 @@ pane-based team 主要通过 footer TeamStatus 和 TeamsDialog 管理：Enter �
 | system prompt 选择 | `src/utils/systemPrompt.ts` |
 | coordinator 工具过滤 | `src/utils/toolPool.ts` |
 | coordinator mode 持久化 | `src/utils/sessionStorage.ts` 的 `mode` entry / `saveMode()` |
-| AgentTool 路由 | `packages/builtin-tools/src/tools/AgentTool/AgentTool.tsx` |
-| subagent query loop | `packages/builtin-tools/src/tools/AgentTool/runAgent.ts` |
-| async local agent lifecycle | `packages/builtin-tools/src/tools/AgentTool/agentToolUtils.ts` |
+| AgentTool 路由 | `src/tools/AgentTool/AgentTool.tsx` |
+| subagent query loop | `src/tools/AgentTool/runAgent.ts` |
+| async local agent lifecycle | `src/tools/AgentTool/agentToolUtils.ts` |
 | local agent runtime task | `src/tasks/LocalAgentTask/LocalAgentTask.tsx` |
 | remote agent runtime task | `src/tasks/RemoteAgentTask/RemoteAgentTask.tsx` |
-| agent resume | `packages/builtin-tools/src/tools/AgentTool/resumeAgent.ts` |
-| task stop | `packages/builtin-tools/src/tools/TaskStopTool/TaskStopTool.ts`、`src/tasks/stopTask.ts` |
+| agent resume | `src/tools/AgentTool/resumeAgent.ts` |
+| task stop | `src/tools/TaskStopTool/TaskStopTool.ts`、`src/tasks/stopTask.ts` |
 | team gate | `src/utils/agentSwarmsEnabled.ts` |
 | team file helpers | `src/utils/swarm/teamHelpers.ts` |
 | TeamCreate / TeamDelete 常量 *(工具已退役)* | `src/constants/tools.ts`（2.1.328 已移除模型工具实现，改由 `AgentTool` 与 `teamHelpers` 驱动） |
-| spawn teammate | `packages/builtin-tools/src/tools/shared/spawnMultiAgent.ts` |
+| spawn teammate | `src/tools/shared/spawnMultiAgent.ts` |
 | in-process teammate spawn | `src/utils/swarm/spawnInProcess.ts` |
 | in-process teammate runner | `src/utils/swarm/inProcessRunner.ts` |
 | pane backend | `src/utils/swarm/backends/PaneBackendExecutor.ts` |
 | teammate AsyncLocalStorage identity | `src/utils/teammateContext.ts` |
 | mailbox | `src/utils/teammateMailbox.ts` |
 | permission sync | `src/utils/swarm/permissionSync.ts` |
-| SendMessage routing | `packages/builtin-tools/src/tools/SendMessageTool/SendMessageTool.ts` |
+| SendMessage routing | `src/tools/SendMessageTool/SendMessageTool.ts` |
 | shared task list | `src/utils/tasks.ts` |
-| Task tools | `packages/builtin-tools/src/tools/TaskCreateTool`、`TaskUpdateTool`、`TaskListTool`、`TaskGetTool` |
+| Task tools | `src/tools/TaskCreateTool`、`TaskUpdateTool`、`TaskListTool`、`TaskGetTool` |
 | inbox polling | `src/hooks/useInboxPoller.ts` |
 | swarm initialization | `src/hooks/useSwarmInitialization.ts` |
 | teammate view | `src/state/teammateViewHelpers.ts`、`src/screens/REPL.tsx` |

@@ -1,19 +1,19 @@
 ---
 title: "构建与发布体系"
-description: "两条流水线、为什么必须代码分割、MACRO defines、平台包发布"
+description: "单轨 Bun 构建流水线、为什么必须代码分割、MACRO defines、平台包发布"
 ---
 
 Claude Code 跑在 **Bun** 上而不是 Node。但构建产物是 **Node 兼容**的——`build.ts` 会后处理
 `import.meta.require`，所以 `bun dist/cli.js` 和 `node dist/cli.js` 都能跑。
 
-## 两条流水线
+## 单轨构建流水线（对齐官方）
 
 <CardGroup cols={2}>
-  <Card title="主线：Bun.build" icon="bolt">
-    `bun run build` → `build.ts`
+  <Card title="JS 产物：Bun.build" icon="bolt">
+    `bun run build` → `build.ts`（代码分割，Bun/Node 双运行时兼容）
   </Card>
-  <Card title="备选：Vite" icon="layer-group">
-    `bun run build:vite` → `vite.config.ts` + `scripts/post-build.ts`
+  <Card title="原生二进制：bun build --compile" icon="cube">
+    `bun run build:compile` → `scripts/publish.ts`（多平台 SEA 分发）
   </Card>
 </CardGroup>
 
@@ -26,7 +26,7 @@ bun run build
   → Bun.build({
       entrypoints: ['src/entrypoints/cli.tsx'],
       outdir: 'dist',
-      target: 'bun',
+      target: 'node',
       splitting: true,          ← 关键，见下节
       define: getMacroDefines(),
       features,
@@ -39,9 +39,7 @@ bun run build
       vendor/clipboard-image      → dist/vendor/clipboard-image
 ```
 
-Vite 那条走 SSR rollup，chunk 落在 `dist/chunks/`，由 `scripts/post-build.ts` 做同样的
-`globalThis.Bun` 解构 patch 和 vendor 复制。两条流水线的 feature 死代码消除分别由 Bun 的
-`features` 选项和 `scripts/vite-plugin-feature-flags.ts` 负责。
+> 历史上的 Vite 备选流水线已移除，CLI 构建统一收口到 Bun 原生构建（`build.ts` + `scripts/publish.ts`），与官方保持一致。feature 死代码消除由 Bun 原生 `features` 选项负责。
 
 ## 为什么 `splitting` 不能关
 
@@ -67,7 +65,7 @@ path——直接打印构建时内联的 `MACRO.VERSION` 就退出，一个业�
 
 ## 产物根目录定位
 
-构建后 chunk 可能在 `dist/` 也可能在 `dist/chunks/`，而 vendor 二进制固定在 `dist/vendor/`。
+构建后 chunk 位于 `dist/` 下，而 vendor 二进制固定在 `dist/vendor/`。
 `src/utils/distRoot.ts` 导出的 `distRoot` 统一解决这个定位问题：从 `import.meta.url` 里取
 `lastIndexOf('dist')` 或 `lastIndexOf('src')`。
 
@@ -99,20 +97,18 @@ path——直接打印构建时内联的 `MACRO.VERSION` 就退出，一个业�
 
 ## Feature flag 与构建的关系
 
-`DEFAULT_BUILD_FEATURES` 也在 `scripts/defines.ts`。当前**启用 42 个**，另有 7 个被注释掉：
+`DEFAULT_BUILD_FEATURES` 也在 `scripts/defines.ts`。当前**启用 46 个**，另有 6 个被注释掉：
 
 ```
-ULTRAPLAN          densable 2.1.222 #21 产品拆除，残留模块留作 FEATURE_ULTRAPLAN=1 复活
 TREE_SITTER_BASH
 HISTORY_SNIP       stub 风险会抑制 proactive autoCompact
 CONTEXT_COLLAPSE   同上
-FORK_SUBAGENT
+FORK_SUBAGENT      289 产品门走 isForkSubagentProductEnabled()，不读编译旗标
 REVIEW_ARTIFACT
 SKILL_LEARNING
 ```
 
-注释掉的那几个**不要随手加回来**——每条上面的注释都写了原因，`ULTRAPLAN` 那条还明确要求
-不得重新加入。
+注释掉的那几个**不要随手加回来**——每条上面的注释都写了原因；此外 `ULTRAPLAN` 编译旗标已产品拆除（`defines.ts` 注释明确要求不得重新加入）。
 
 代码里统一用 `import { feature } from 'bun:bundle'`。这是 Bun 内置模块，由构建器把
 `feature('X')` 内联成常量来做死代码消除，所以有个硬限制：
@@ -150,7 +146,6 @@ bun run dev:inspect          # BUN_INSPECT=9229 调试
 echo "hi" | bun run src/entrypoints/cli.tsx -p    # pipe 模式
 
 bun run build                # 主构建（Bun.build）
-bun run build:vite           # 备选构建（Vite）
 bun run build:compile        # 只编译原生二进制
 
 bun run precheck             # ★ typecheck + biome check:fix + bun test
