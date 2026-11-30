@@ -2,16 +2,16 @@ import * as React from 'react';
 import { Box, Link, Text } from '@anthropic/ink';
 import type { ToolProgressData } from 'src/Tool.js';
 import type { ProgressMessage } from 'src/types/message.js';
+import { formatPathPinConflictUiMessage } from 'src/services/artifactAutoReact/store.js';
 import { formatArtifactWatchStatus } from 'src/services/artifactAutoReact/watchActions.js';
+import { formatFileListResult, formatFileReadResult, formatFilesReadResult } from './mapToolResultSentences.js';
 import {
+  type ArtifactOutput,
   classifyConflictResendUiMessage,
   formatArtifactDeleteResult,
   formatAssetDeleteResult,
   formatAssetListResult,
-  formatPathPinConflictUiMessage,
-  type ArtifactOutput,
-} from './ArtifactTool.js';
-import { formatFileListResult, formatFileReadResult, formatFilesReadResult } from './mapToolResultSentences.js';
+} from './outputAndFormatting.js';
 
 export function renderToolResultMessage(
   content: ArtifactOutput,

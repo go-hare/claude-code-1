@@ -5,7 +5,7 @@ import { Box, Text } from '@anthropic/ink';
 import type { ToolProgressData } from 'src/Tool.js';
 import type { ProgressMessage } from 'src/types/message.js';
 import { formatFileSize, truncate } from 'src/utils/format.js';
-import type { Output } from './WebFetchTool.js';
+import type { Output } from './types.js';
 
 export function renderToolUseMessage(
   { url, prompt }: Partial<{ url: string; prompt: string }>,

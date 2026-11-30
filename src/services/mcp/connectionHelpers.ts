@@ -1,5 +1,3 @@
-import { mkdir, readFile, unlink, writeFile } from 'fs/promises'
-import { dirname, join } from 'path'
 import {
   createFetchWithInit,
   type FetchLike,
@@ -11,11 +9,10 @@ import {
   getClaudeAIOAuthTokens,
   handleOAuth401Error,
 } from '../../utils/auth.js'
-import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../utils/errors.js'
 import { logMCPDebug, logMCPError } from '../../utils/log.js'
 import { HostSlot, getBootstrapSessionHost } from '../../utils/sessionRoot.js'
-import { jsonParse, jsonStringify } from '../../utils/slowOperations.js'
+import { jsonStringify } from '../../utils/slowOperations.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -25,9 +22,22 @@ import {
   dialedWithoutOAuth,
   getServerKey,
   hasRecentTransientMcpRefreshFailure,
+  McpCredentialStoreUnavailableError,
   serverHasStoredRefreshToken,
   wrapFetchWithStepUpDetection,
 } from './auth.js'
+import {
+  clearMcpAuthCache,
+  isMcpAuthCached,
+  setMcpAuthCacheEntry,
+} from './authCache.js'
+
+export {
+  clearMcpAuthCache,
+  isMcpAuthCached,
+  McpCredentialStoreUnavailableError,
+  setMcpAuthCacheEntry,
+}
 import {
   getCliOwnedAsyncBearerProvider,
   getCliOwnedBearerProvider,
@@ -125,33 +135,6 @@ export class McpSessionExpiredError extends Error {
 }
 
 /**
- * 2.1.307 #1078 (SEA zlt): Thrown when the credential store (e.g. locked macOS
- * login keychain) cannot be read, so the client does not report stored
- * credentials as absent / overwrite needs-auth state.
- */
-export class McpCredentialStoreUnavailableError extends TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS {
-  readonly code = 'CREDENTIAL_STORE_UNAVAILABLE' as const
-
-  constructor(
-    serverName: string,
-    reason: 'unreadable' | 'read-too-late' = 'unreadable',
-  ) {
-    if (reason === 'unreadable') {
-      super(
-        `Couldn't read the stored credentials for MCP server "${serverName}", so the request didn't run. ${process.platform === 'darwin' ? "If your Mac's keychain is locked, unlock it, then try again." : 'Try again.'}`,
-        'MCP credential store could not be read',
-      )
-    } else {
-      super(
-        `A request to MCP server "${serverName}" was sent without your stored credentials, so the server rejected it. The credentials are available now. Try again.`,
-        'MCP credentials were read only after a request went out without them',
-      )
-    }
-    this.name = 'McpCredentialStoreUnavailableError'
-  }
-}
-
-/**
  * Thrown when an MCP tool returns `isError: true`. Carries the result's `_meta`
  * so SDK consumers can still receive it — per the MCP spec, `_meta` is on the
  * base Result type and is valid on error results.
@@ -184,85 +167,18 @@ export function isMcpSessionExpiredError(error: Error): boolean {
   )
 }
 
-const MCP_AUTH_CACHE_TTL_MS = 15 * 60 * 1000 // 15 min
-
-type McpAuthCacheData = Record<string, { timestamp: number }>
-
-function getMcpAuthCachePath(): string {
-  return join(getClaudeConfigHomeDir(), 'mcp-needs-auth-cache.json')
-}
-
 type HostConnectionHelpersState = {
-  // Memoized so N concurrent isMcpAuthCached() calls during batched connection
-  // share a single file read instead of N reads of the same file. Invalidated
-  // on write (setMcpAuthCacheEntry) and clear (clearMcpAuthCache). Not using
-  // lodash memoize because we need to null out the cache, not delete by key.
-  authCachePromise: Promise<McpAuthCacheData> | null
-  // Serialize cache writes through a promise chain to prevent concurrent
-  // read-modify-write races when multiple servers return 401 in the same batch
-  writeChain: Promise<void>
   lastRejectedClaudeAiBearerToken: string | undefined
 }
 
 const hostConnectionHelpersSlot = new HostSlot<HostConnectionHelpersState>(
   () => ({
-    authCachePromise: null,
-    writeChain: Promise.resolve(),
     lastRejectedClaudeAiBearerToken: undefined,
   }),
 )
 
 function getHostConnectionHelpersState(): HostConnectionHelpersState {
   return hostConnectionHelpersSlot.of(getBootstrapSessionHost())
-}
-
-function getMcpAuthCache(
-  state: HostConnectionHelpersState = getHostConnectionHelpersState(),
-): Promise<McpAuthCacheData> {
-  if (!state.authCachePromise) {
-    state.authCachePromise = readFile(getMcpAuthCachePath(), 'utf-8')
-      .then(data => jsonParse(data) as McpAuthCacheData)
-      .catch(() => ({}))
-  }
-  return state.authCachePromise
-}
-
-export async function isMcpAuthCached(serverId: string): Promise<boolean> {
-  const cache = await getMcpAuthCache()
-  const entry = cache[serverId]
-  if (!entry) {
-    return false
-  }
-  return Date.now() - entry.timestamp < MCP_AUTH_CACHE_TTL_MS
-}
-
-export function setMcpAuthCacheEntry(serverId: string): void {
-  const state = getHostConnectionHelpersState()
-  const cachePath = getMcpAuthCachePath()
-  state.writeChain = state.writeChain
-    .then(async () => {
-      const cache = await getMcpAuthCache(state)
-      cache[serverId] = { timestamp: Date.now() }
-      await mkdir(dirname(cachePath), { recursive: true })
-      await writeFile(cachePath, jsonStringify(cache))
-      // Invalidate the read cache so subsequent reads see the new entry.
-      // Safe because writeChain serializes writes: the next write's
-      // getMcpAuthCache() call will re-read the file with this entry present.
-      state.authCachePromise = null
-    })
-    .catch(() => {
-      // Best-effort cache write
-    })
-}
-
-export function clearMcpAuthCache(): void {
-  const state = hostConnectionHelpersSlot.peek(getBootstrapSessionHost())
-  if (state) {
-    state.authCachePromise = null
-  }
-  void unlink(getMcpAuthCachePath()).catch(() => {
-    // Cache file may not exist
-  })
 }
 
 /**

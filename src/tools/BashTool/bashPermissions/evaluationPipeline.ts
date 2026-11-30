@@ -1,5 +1,4 @@
 import { feature } from 'bun:bundle'
-import type { z } from 'zod/v4'
 import { isSandboxAutoAllowSuspendedInLayers } from 'src/engine/hostPermissionLayers.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { logEvent } from 'src/services/analytics/index.js'
@@ -52,7 +51,6 @@ import {
   type SafetyCheckDecisionReason,
   tryGuardDangerousRmAsk,
 } from '../dangerousRmGuard.js'
-import type { BashTool } from '../BashTool.js'
 import { checkCommandOperatorPermissions } from '../bashCommandHelpers.js'
 import {
   bashCommandIsSafeAsync_DEPRECATED,
@@ -63,6 +61,7 @@ import { checkAccountEmailUserAgent } from 'src/utils/permissions/accountEmailUs
 import { commandWritesToGitInternalPaths } from '../readOnlyValidation.js'
 import { shouldUseSandbox } from '../shouldUseSandbox.js'
 import { BASH_TOOL_NAME } from '../toolName.js'
+import type { BashToolInput } from '../types.js'
 import {
   BASH_HAS_EXPANSION_SYNTAX_RE,
   MAX_SUBCOMMANDS_FOR_SECURITY_CHECK,
@@ -121,7 +120,7 @@ const bashCommandIsSafeAsync = bashCommandIsSafeAsync_DEPRECATED
 const splitCommand = splitCommand_DEPRECATED
 
 export async function bashToolHasPermission(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   context: ToolUseContext,
   getCommandSubcommandPrefixFn = getCommandSubcommandPrefix,
 ): Promise<PermissionResult> {
@@ -226,7 +225,7 @@ export async function bashToolHasPermission(
 }
 
 async function bashToolHasPermissionInner(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   context: ToolUseContext,
   getCommandSubcommandPrefixFn = getCommandSubcommandPrefix,
   astCapture?: { astResult?: ParseForSecurityResult },
@@ -707,7 +706,7 @@ async function bashToolHasPermissionInner(
   // are handled by the operator logic (which generates "multiple operations" messages)
   const commandOperatorResult = await checkCommandOperatorPermissions(
     input,
-    (i: z.infer<typeof BashTool.inputSchema>) =>
+    (i: BashToolInput) =>
       bashToolHasPermission(i, context, getCommandSubcommandPrefixFn),
     { isNormalizedCdCommand, isNormalizedGitCommand },
     astRoot,

@@ -3,7 +3,7 @@ import * as React from 'react';
 import { EnterPlanModeTool } from 'src/tools/EnterPlanModeTool/EnterPlanModeTool.js';
 import { ExitPlanModeV2Tool } from 'src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js';
 import { useKeybinding } from '../../keybindings/useKeybinding.js';
-import type { AnyObject, Tool, ToolUseContext } from '../../Tool.js';
+import type { Tool } from '../../Tool.js';
 import { AskUserQuestionTool } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js';
 import { BashTool } from 'src/tools/BashTool/BashTool.js';
 import { FileEditTool } from 'src/tools/FileEditTool/FileEditTool.js';
@@ -15,8 +15,6 @@ import { NotebookEditTool } from 'src/tools/NotebookEditTool/NotebookEditTool.js
 import { PowerShellTool } from 'src/tools/PowerShellTool/PowerShellTool.js';
 import { SkillTool } from 'src/tools/SkillTool/SkillTool.js';
 import { WebFetchTool } from 'src/tools/WebFetchTool/WebFetchTool.js';
-import type { AssistantMessage } from '../../types/message.js';
-import type { PermissionDecision } from '../../utils/permissions/PermissionResult.js';
 import { AskUserQuestionPermissionRequest } from './AskUserQuestionPermissionRequest/AskUserQuestionPermissionRequest.js';
 import { BashPermissionRequest } from './BashPermissionRequest/BashPermissionRequest.js';
 import { EnterPlanModePermissionRequest } from './EnterPlanModePermissionRequest/EnterPlanModePermissionRequest.js';
@@ -64,11 +62,10 @@ const MonitorPermissionRequest = feature('MONITOR_TOOL')
     ).MonitorPermissionRequest
   : null;
 
-import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs';
 /* eslint-enable @typescript-eslint/no-require-imports */
-import type { z } from 'zod/v4';
-import type { PermissionUpdate } from '../../utils/permissions/PermissionUpdateSchema.js';
-import type { WorkerBadgeProps } from './WorkerBadge.js';
+import type { PermissionRequestProps, ToolUseConfirm } from './types.js';
+
+export type { PermissionRequestProps, ToolUseConfirm };
 
 function permissionComponentForTool(tool: Tool): React.ComponentType<PermissionRequestProps> {
   switch (tool) {
@@ -106,58 +103,6 @@ function permissionComponentForTool(tool: Tool): React.ComponentType<PermissionR
       return FallbackPermissionRequest;
   }
 }
-
-export type PermissionRequestProps<Input extends AnyObject = AnyObject> = {
-  toolUseConfirm: ToolUseConfirm<Input>;
-  toolUseContext: ToolUseContext;
-  onDone(): void;
-  onReject(): void;
-  verbose: boolean;
-  workerBadge: WorkerBadgeProps | undefined;
-  /**
-   * Register JSX to render in a sticky footer below the scrollable area.
-   * Fullscreen mode only (non-fullscreen has no sticky area — terminal
-   * scrollback moves everything together). Call with null to clear.
-   *
-   * Used by ExitPlanModePermissionRequest to keep response options visible
-   * while the user scrolls through a long plan. The callback is stable —
-   * JSX passed should use refs for callbacks that close over component state
-   * to avoid stale closures (React reconciles the JSX, preserving Select's
-   * internal focus/input state).
-   */
-  setStickyFooter?: (jsx: React.ReactNode | null) => void;
-};
-
-export type ToolUseConfirm<Input extends AnyObject = AnyObject> = {
-  assistantMessage: AssistantMessage;
-  tool: Tool<Input>;
-  description: string;
-  input: z.infer<Input>;
-  toolUseContext: ToolUseContext;
-  toolUseID: string;
-  permissionResult: PermissionDecision;
-  permissionPromptStartTimeMs: number;
-  /**
-   * Called when user interacts with the permission dialog (e.g., arrow keys, tab, typing).
-   * This prevents async auto-approval mechanisms (like the bash classifier) from
-   * dismissing the dialog while the user is actively engaging with it.
-   */
-  classifierCheckInProgress?: boolean;
-  classifierAutoApproved?: boolean;
-  classifierMatchedRule?: string;
-  workerBadge?: WorkerBadgeProps;
-  onUserInteraction(): void;
-  onAbort(): void;
-  onDismissCheckmark?(): void;
-  onAllow(
-    updatedInput: z.infer<Input>,
-    permissionUpdates: PermissionUpdate[],
-    feedback?: string,
-    contentBlocks?: ContentBlockParam[],
-  ): void;
-  onReject(feedback?: string, contentBlocks?: ContentBlockParam[]): void;
-  recheckPermission(): Promise<void>;
-};
 
 // TODO: Move this to Tool.renderPermissionRequest
 export function PermissionRequest({

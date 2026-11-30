@@ -11,6 +11,7 @@ import {
   compactConversation,
   ERROR_MESSAGE_INCOMPLETE_RESPONSE,
   ERROR_MESSAGE_USER_ABORT,
+  isLongContextCreditsRequiredMessage,
   isThirdPartyDesktopLargeToolResultOmissionEnabled,
   type OmitLargestToolResultsResult,
   omitLargestToolResultsForSummary,
@@ -287,23 +288,6 @@ export const isWithheldMediaSizeError: (
 export const STANDARD_CONTEXT_MAX_TOKENS = 200_000
 
 /**
- * v2.1.311 (#1227): SEA Nae/LFn — true when the API error message indicates
- * >200K tokens required usage credits for 1M context.
- */
-export function isLongContextCreditsRequiredMessage(
-  message: Message | null | undefined,
-): boolean {
-  if (message?.type !== 'assistant' || !message.isApiErrorMessage) return false
-  const msg = message as AssistantMessage
-  if (msg.apiError === 'long_context_credits_required') return true
-  return (
-    typeof msg.errorDetails === 'string' &&
-    (msg.errorDetails.includes('Extra usage is required for long context') ||
-      msg.errorDetails.includes('Usage credits are required for long context'))
-  )
-}
-
-/**
  * v2.1.311 (#1227): SEA Bc(e, n, r) — eligible to withhold a
  * long_context_credits_required refusal and recover via reactive compact
  * when the session is on a standard-context window (<= 200K) and
@@ -330,6 +314,7 @@ export function isEligibleForLongContextRefusalCompact(
 
 export {
   canOmitToolResultsToRecoverPTL,
+  isLongContextCreditsRequiredMessage,
   isThirdPartyDesktopLargeToolResultOmissionEnabled,
   type OmitLargestToolResultsResult,
   omitLargestToolResultsForSummary,

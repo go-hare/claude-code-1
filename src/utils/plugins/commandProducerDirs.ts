@@ -16,7 +16,11 @@ import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { createSignal, type Signal } from '../signal.js'
 import { getClaudeConfigHomeDir } from '../envUtils.js'
 import { getPluginSeedDirs, getPluginsDirectory } from './pluginDirectories.js'
-import { isWindowsUncOrDevicePath } from './pluginCommandSource.js'
+
+/** densable GCe-ish: UNC / device path not usable as plugin dir on Windows */
+export function isWindowsUncOrDevicePath(p: string): boolean {
+  return p.startsWith('\\\\') || p.startsWith('//') || /^[\\/]\?\?[\\/]/.test(p)
+}
 
 type HostCommandProducerDirsState = {
   /** densable gu().commandProducerDirsDenied */

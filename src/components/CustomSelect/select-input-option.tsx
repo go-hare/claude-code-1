@@ -18,7 +18,7 @@ import type { ImageDimensions } from '../../utils/imageResizer.js';
 import { ClickableImageRef } from '../ClickableImageRef.js';
 import { ConfigurableShortcutHint } from '../ConfigurableShortcutHint.js';
 import TextInput from '../TextInput.js';
-import type { OptionWithDescription } from './select.js';
+import type { OptionWithDescription } from './types.js';
 import { SelectOption } from './select-option.js';
 
 type Props<T> = {

@@ -1,7 +1,6 @@
 import { homedir } from 'os'
 import { isAbsolute, normalize, posix, resolve } from 'path'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
-import type { z } from 'zod/v4'
 import type { ToolPermissionContext } from 'src/Tool.js'
 import type { Redirect, SimpleCommand } from 'src/utils/bash/ast.js'
 import {
@@ -28,9 +27,9 @@ import {
 } from 'src/utils/permissions/pathValidation.js'
 import { getPlatform } from 'src/utils/platform.js'
 import { posixPathToWindowsPath } from 'src/utils/windowsPaths.js'
-import type { BashTool } from './BashTool.js'
-import { stripSafeWrappers } from './bashPermissions.js'
+import { stripSafeWrappers } from './bashPermissions/wrapperStripping.js'
 import { sedCommandIsAllowedByAllowlist } from './sedValidation.js'
+import type { BashToolInput } from './types.js'
 
 export type PathCommand =
   | 'cd'
@@ -1882,7 +1881,7 @@ export function validateInputRedirections(
  * - 'passthrough' if no path commands were found or if all are within allowed directories
  */
 export function checkPathConstraints(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   cwd: string,
   toolPermissionContext: ToolPermissionContext,
   compoundCommandHasCd?: boolean,

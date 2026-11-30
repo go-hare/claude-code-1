@@ -156,14 +156,13 @@ import {
   resolveEnabledPluginScopesForInstallSync,
   shouldRunEnabledPluginsInstallSync,
 } from './flagSettingsEnabledPlugins.js'
-import { getPluginById } from './marketplaceManager.js'
 import { parsePluginIdentifier } from './pluginIdentifier.js'
 import {
   copyPluginCacheOptionsFromPin,
   copyPluginToVersionedCache,
   getPluginCachePath,
   getVersionedCachePath,
-} from './pluginLoader.js'
+} from './loader/cachePaths.js'
 import {
   hasMatchingInstallRecord,
   syncExistingInstallationsForScope,
@@ -1493,6 +1492,9 @@ export async function migrateFromEnabledPlugins(opts?: {
   let updatedCount = 0
   let addedCount = 0
   const uncachedManagedGitPlugins: UncachedManagedExternalPlugin[] = []
+  let marketplaceManagerModule:
+    | typeof import('./marketplaceManager.js')
+    | undefined
 
   for (const [pluginId, scopeInfo] of pluginScopeFromSettings) {
     const existingInstallations = v2Plugins[pluginId]
@@ -1530,7 +1532,9 @@ export async function migrateFromEnabledPlugins(opts?: {
         logForDebugging(
           `Looking up plugin ${pluginId} in marketplace ${marketplace}`,
         )
-        const pluginInfo = await getPluginById(pluginId)
+        marketplaceManagerModule ??= await import('./marketplaceManager.js')
+        const pluginInfo =
+          await marketplaceManagerModule.getPluginById(pluginId)
         if (!pluginInfo) {
           logForDebugging(
             `Plugin ${pluginId} not found in any marketplace, skipping`,
@@ -1607,10 +1611,8 @@ export async function migrateFromEnabledPlugins(opts?: {
                 scopeInfo.scope,
               )
             ) {
-              const { loadKnownMarketplacesConfigSafe } = await import(
-                './marketplaceManager.js'
-              )
-              const knownMarketplaces = await loadKnownMarketplacesConfigSafe()
+              const knownMarketplaces =
+                await marketplaceManagerModule.loadKnownMarketplacesConfigSafe()
               uncachedManagedGitPlugins.push({
                 pluginId,
                 entry,

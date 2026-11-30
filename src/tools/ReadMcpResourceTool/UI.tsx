@@ -1,14 +1,13 @@
 import * as React from 'react';
-import type { z } from 'zod/v4';
 import { MessageResponse } from 'src/components/MessageResponse.js';
 import { OutputLine } from 'src/components/shell/OutputLine.js';
 import { Box, Text } from '@anthropic/ink';
 import type { ToolProgressData } from 'src/Tool.js';
 import type { ProgressMessage } from 'src/types/message.js';
 import { jsonStringify } from 'src/utils/slowOperations.js';
-import type { inputSchema, Output } from './ReadMcpResourceTool.js';
+import type { Input, Output } from './types.js';
 
-export function renderToolUseMessage(input: Partial<z.infer<ReturnType<typeof inputSchema>>>): React.ReactNode {
+export function renderToolUseMessage(input: Partial<Input>): React.ReactNode {
   if (!input.uri || !input.server) {
     return null;
   }

@@ -36,7 +36,12 @@ import { getCwd } from '../cwd.js'
 import { logForDebugging } from '../debug.js'
 import { TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../errors.js'
 import { getPlatform } from '../platform.js'
-import { denyCommandProducerDir } from './commandProducerDirs.js'
+import {
+  denyCommandProducerDir,
+  isWindowsUncOrDevicePath,
+} from './commandProducerDirs.js'
+
+export { isWindowsUncOrDevicePath }
 import { getSettingsForSource } from '../settings/settings.js'
 import { truncate } from '../truncate.js'
 
@@ -307,11 +312,6 @@ export function areCommandPluginSourcesDisabledByPolicy(): boolean {
     return policy.disableCommandPluginSources === true
   }
   return policy?.allowManagedHooksOnly === true
-}
-
-/** densable GCe-ish: UNC / device path not usable as plugin dir on Windows */
-export function isWindowsUncOrDevicePath(p: string): boolean {
-  return p.startsWith('\\\\') || p.startsWith('//') || /^[\\/]\?\?[\\/]/.test(p)
 }
 
 function clipForError(text: string, max: number): string {

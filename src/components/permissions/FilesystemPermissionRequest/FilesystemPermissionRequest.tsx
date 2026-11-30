@@ -3,7 +3,7 @@ import { Box, Text, useTheme } from '@anthropic/ink';
 import { FallbackPermissionRequest } from '../FallbackPermissionRequest.js';
 import { FilePermissionDialog } from '../FilePermissionDialog/FilePermissionDialog.js';
 import type { ToolInput } from '../FilePermissionDialog/useFilePermissionDialog.js';
-import type { PermissionRequestProps, ToolUseConfirm } from '../PermissionRequest.js';
+import type { PermissionRequestProps, ToolUseConfirm } from '../types.js';
 
 function pathFromToolUse(toolUseConfirm: ToolUseConfirm): string | null {
   const tool = toolUseConfirm.tool;

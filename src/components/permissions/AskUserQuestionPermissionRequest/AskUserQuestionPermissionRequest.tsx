@@ -22,7 +22,7 @@ import { isPlanModeInterviewPhaseEnabled } from '../../../utils/planModeV2.js';
 import { getPlanFilePath } from '../../../utils/plans.js';
 import { isScreenReaderModeEnabled } from '../../../utils/screenReaderGate.js';
 import { askUserQuestionTimeoutToMs } from '../../../utils/settings/settings.js';
-import type { PermissionRequestProps } from '../PermissionRequest.js';
+import type { PermissionRequestProps } from '../types.js';
 import { applyEngineConfirmDisplay, normalizeAskQuestions } from '../../../dialog/permissionAsk.js';
 import { isEngineConfirmAsk } from '../../../utils/permissions/confirmWithUser.js';
 import { resolvePermissionRequestSource } from '../../../dialog/permissionRequestSource.js';

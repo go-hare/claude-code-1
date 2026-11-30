@@ -6,7 +6,7 @@ import { Text } from '@anthropic/ink';
 import type { ProgressMessage } from 'src/types/message.js';
 import { formatDuration, truncate } from 'src/utils/format.js';
 import { plural } from 'src/utils/stringUtils.js';
-import type { Output, SearchResult, WebSearchProgress } from './WebSearchTool.js';
+import type { Output, SearchResult, WebSearchProgress } from './types.js';
 
 const WEB_SEARCH_RETRY_INDENT = 5;
 

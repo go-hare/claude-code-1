@@ -9,7 +9,7 @@ import { useAppState } from '../../../state/AppState.js';
 import { isPlanModeInterviewPhaseEnabled } from '../../../utils/planModeV2.js';
 import { ConfirmSelect } from '../../ConfirmSelect.js';
 import { PermissionDialog } from '../PermissionDialog.js';
-import type { PermissionRequestProps } from '../PermissionRequest.js';
+import type { PermissionRequestProps } from '../types.js';
 
 export function EnterPlanModePermissionRequest({
   toolUseConfirm,

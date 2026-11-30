@@ -1,10 +1,9 @@
-import type { z } from 'zod/v4'
 import type { ToolPermissionContext } from 'src/Tool.js'
 import { buildOutsideReadUnanalyzableAsk } from 'src/utils/permissions/outsideReads.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
 import { isSandboxFencingOutsideReads } from 'src/utils/sandbox/sandbox-adapter.js'
-import type { BashTool } from '../BashTool.js'
 import { shouldUseSandbox } from '../shouldUseSandbox.js'
+import type { BashToolInput } from '../types.js'
 
 const UNANALYZABLE_BASH_MISS_KINDS = new Set([
   'too-complex',
@@ -24,7 +23,7 @@ const UNANALYZABLE_BASH_MISS_KINDS = new Set([
  */
 export function upgradeUnanalyzableAskForOutsideReads(
   result: PermissionResult,
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
 ): PermissionResult {
   if (result.behavior !== 'ask') return result
@@ -50,7 +49,7 @@ export function upgradeUnanalyzableAskForOutsideReads(
 }
 
 export function isSandboxFencingOutsideReadsForCall(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
 ): boolean {
   return (

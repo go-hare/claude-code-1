@@ -18,7 +18,7 @@ import { getDisplayPath } from 'src/utils/file.js';
 import { isFullscreenEnvEnabled } from 'src/utils/fullscreen.js';
 import { replaceHiddenControlChars } from 'src/utils/controlChars.js';
 import type { ThemeName } from 'src/utils/theme.js';
-import type { BashProgress, BashToolInput, Out } from './BashTool.js';
+import type { BashProgress, BashToolInput, Out } from './types.js';
 import BashToolResultMessage from './BashToolResultMessage.js';
 import { extractBashCommentLabel } from './commentLabel.js';
 import { parseSedEditCommand } from './sedEditParser.js';

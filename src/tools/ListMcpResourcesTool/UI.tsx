@@ -5,7 +5,7 @@ import { Text } from '@anthropic/ink';
 import type { ToolProgressData } from 'src/Tool.js';
 import type { ProgressMessage } from 'src/types/message.js';
 import { jsonStringify } from 'src/utils/slowOperations.js';
-import type { Output } from './ListMcpResourcesTool.js';
+import type { Output } from './types.js';
 
 export function renderToolUseMessage(input: Partial<{ server?: string }>): React.ReactNode {
   return input.server ? `List MCP resources from server "${input.server}"` : `List all MCP resources`;

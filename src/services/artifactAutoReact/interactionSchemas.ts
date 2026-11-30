@@ -5,17 +5,12 @@
  * Workshop schema is registered; MCm / Jeo gates default closed — do not invent ON.
  */
 import { un } from './store.js'
-import { deriveWorkshopFromEntries } from './islandExtract.js'
+import {
+  deriveWorkshopFromEntries,
+  type InteractionSchemaDoc,
+} from './islandExtract.js'
 
-export type InteractionSchemaDoc = {
-  format: number
-  name: string
-  island: string
-  key: string
-  maxEntries: number
-  fields: Record<string, unknown>
-  invariants: unknown[]
-}
+export type { InteractionSchemaDoc }
 
 export type InteractionSchemaReg = {
   doc: InteractionSchemaDoc

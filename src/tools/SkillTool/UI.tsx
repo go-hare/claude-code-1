@@ -3,7 +3,6 @@ import * as React from 'react';
 import { SubAgentProvider } from 'src/components/CtrlOToExpand.js';
 import { FallbackToolUseErrorMessage } from 'src/components/FallbackToolUseErrorMessage.js';
 import { FallbackToolUseRejectedMessage } from 'src/components/FallbackToolUseRejectedMessage.js';
-import type { z } from 'zod/v4';
 import type { Command } from 'src/commands.js';
 import { Byline } from '@anthropic/ink';
 import { Message as MessageComponent } from 'src/components/Message.js';
@@ -13,9 +12,7 @@ import type { Tools } from 'src/Tool.js';
 import type { ProgressMessage } from 'src/types/message.js';
 import { buildSubagentLookups } from 'src/utils/messages.js';
 import { plural } from 'src/utils/stringUtils.js';
-import type { inputSchema, Output, Progress } from './SkillTool.js';
-
-type Input = z.infer<ReturnType<typeof inputSchema>>;
+import type { Input, Output, Progress } from './types.js';
 
 const MAX_PROGRESS_MESSAGES_TO_SHOW = 3;
 const INITIALIZING_TEXT = 'Initializing…';

@@ -12,7 +12,7 @@ import { getAPIProvider } from 'src/utils/model/providers.js'
 import { getPlatform } from 'src/utils/platform.js'
 import { findGitBashPathOrNull } from 'src/utils/windowsPaths.js'
 import { AGENT_TOOL_NAME } from '../constants.js'
-import type { BuiltInAgentDefinition } from '../loadAgentsDir.js'
+import type { BuiltInAgentDefinition } from '../types.js'
 
 /** Official e_u — Explore parent-model tier list (haiku → sonnet → opus). */
 export const EXPLORE_MODEL_TIERS = ['haiku', 'sonnet', 'opus'] as const

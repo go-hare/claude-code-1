@@ -1,4 +1,3 @@
-import type { z } from 'zod/v4'
 import {
   isUnsafeCompoundCommand_DEPRECATED,
   splitCommand_DEPRECATED,
@@ -12,9 +11,10 @@ import { type Node, PARSE_ABORTED } from 'src/utils/bash/parser.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
 import type { PermissionUpdate } from 'src/utils/permissions/PermissionUpdateSchema.js'
 import { createPermissionRequestMessage } from 'src/utils/permissions/permissions.js'
-import { BashTool } from './BashTool.js'
 import { bashCommandIsSafeAsync_DEPRECATED } from './bashSecurity.js'
 import { commandWritesToGitInternalPaths } from './readOnlyValidation.js'
+import { BASH_TOOL_NAME } from './toolName.js'
+import type { BashToolInput } from './types.js'
 
 type CommandIdentityCheckers = {
   isNormalizedCdCommand: (command: string) => boolean
@@ -22,12 +22,10 @@ type CommandIdentityCheckers = {
 }
 
 async function segmentedCommandPermissionResult(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   segments: string[],
   rawPipeSegments: string[],
-  bashToolHasPermissionFn: (
-    input: z.infer<typeof BashTool.inputSchema>,
-  ) => Promise<PermissionResult>,
+  bashToolHasPermissionFn: (input: BashToolInput) => Promise<PermissionResult>,
   checkers: CommandIdentityCheckers,
 ): Promise<PermissionResult> {
   const segmentResults = new Map<string, PermissionResult>()
@@ -50,7 +48,7 @@ async function segmentedCommandPermissionResult(
         rawResult.behavior === 'passthrough'
           ? {
               behavior: 'ask',
-              message: createPermissionRequestMessage(BashTool.name, {
+              message: createPermissionRequestMessage(BASH_TOOL_NAME, {
                 type: 'other',
                 reason:
                   'Bare output redirection in a compound command requires approval',
@@ -118,7 +116,7 @@ async function segmentedCommandPermissionResult(
     return {
       behavior: 'ask',
       decisionReason,
-      message: createPermissionRequestMessage(BashTool.name, decisionReason),
+      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
     }
   }
 
@@ -133,7 +131,7 @@ async function segmentedCommandPermissionResult(
     return {
       behavior: 'ask',
       decisionReason,
-      message: createPermissionRequestMessage(BashTool.name, decisionReason),
+      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
     }
   }
   if (cdCount > 0 && hasGit) {
@@ -147,7 +145,7 @@ async function segmentedCommandPermissionResult(
     return {
       behavior: 'ask',
       decisionReason,
-      message: createPermissionRequestMessage(BashTool.name, decisionReason),
+      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
     }
   }
 
@@ -166,7 +164,7 @@ async function segmentedCommandPermissionResult(
     return {
       behavior: 'ask',
       decisionReason,
-      message: createPermissionRequestMessage(BashTool.name, decisionReason),
+      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
       suggestions: [],
     }
   }
@@ -207,7 +205,7 @@ async function segmentedCommandPermissionResult(
 
   return {
     behavior: 'ask',
-    message: createPermissionRequestMessage(BashTool.name, decisionReason),
+    message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
     decisionReason,
     suggestions: suggestions.length > 0 ? suggestions : undefined,
   }
@@ -237,10 +235,8 @@ async function buildSegmentWithoutRedirections(
  * bashToolCheckCommandOperatorPermissions.
  */
 export async function checkCommandOperatorPermissions(
-  input: z.infer<typeof BashTool.inputSchema>,
-  bashToolHasPermissionFn: (
-    input: z.infer<typeof BashTool.inputSchema>,
-  ) => Promise<PermissionResult>,
+  input: BashToolInput,
+  bashToolHasPermissionFn: (input: BashToolInput) => Promise<PermissionResult>,
   checkers: CommandIdentityCheckers,
   astRoot: Node | null | typeof PARSE_ABORTED,
 ): Promise<PermissionResult> {
@@ -264,10 +260,8 @@ export async function checkCommandOperatorPermissions(
  * simple subcommand checking.
  */
 async function bashToolCheckCommandOperatorPermissions(
-  input: z.infer<typeof BashTool.inputSchema>,
-  bashToolHasPermissionFn: (
-    input: z.infer<typeof BashTool.inputSchema>,
-  ) => Promise<PermissionResult>,
+  input: BashToolInput,
+  bashToolHasPermissionFn: (input: BashToolInput) => Promise<PermissionResult>,
   checkers: CommandIdentityCheckers,
   parsed: IParsedCommand,
 ): Promise<PermissionResult> {
@@ -292,7 +286,7 @@ async function bashToolCheckCommandOperatorPermissions(
     }
     return {
       behavior: 'ask',
-      message: createPermissionRequestMessage(BashTool.name, decisionReason),
+      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
       decisionReason,
       // This is an unsafe compound command, so we don't want to suggest rules since we wont be able to allow it
     }

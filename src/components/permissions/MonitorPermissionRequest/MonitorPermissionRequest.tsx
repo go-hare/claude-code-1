@@ -9,7 +9,7 @@ import { logUnaryEvent } from '../../../utils/unaryLogging.js';
 import { replaceHiddenControlChars } from '../../../utils/controlChars.js';
 import { PermissionDialog } from '../PermissionDialog.js';
 import { PermissionPrompt, type PermissionPromptOption } from '../PermissionPrompt.js';
-import type { PermissionRequestProps } from '../PermissionRequest.js';
+import type { PermissionRequestProps } from '../types.js';
 import { PermissionRuleExplanation } from '../PermissionRuleExplanation.js';
 
 type OptionValue = 'yes' | 'yes-dont-ask-again' | 'no';

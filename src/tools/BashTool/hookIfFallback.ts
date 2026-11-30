@@ -2,7 +2,7 @@ import { MAX_COMMAND_LENGTH, type Node } from 'src/utils/bash/parser.js'
 import {
   matchWildcardPattern,
   permissionRuleExtractPrefix,
-} from './bashPermissions.js'
+} from './bashPermissions/patternMatching.js'
 
 /**
  * densable 2.1.243 `C5s` — too-complex node types that may use P7r

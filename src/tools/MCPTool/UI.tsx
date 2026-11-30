@@ -1,7 +1,6 @@
 import { feature } from 'bun:bundle';
 import figures from 'figures';
 import * as React from 'react';
-import type { z } from 'zod/v4';
 import { ProgressBar } from '@anthropic/ink';
 import { MessageResponse } from 'src/components/MessageResponse.js';
 import { linkifyUrlsInText, OutputLine } from 'src/components/shell/OutputLine.js';
@@ -14,7 +13,7 @@ import { formatNumber } from 'src/utils/format.js';
 
 import { getContentSizeEstimate, type MCPToolResult } from 'src/utils/mcpValidation.js';
 import { jsonParse, jsonStringify } from 'src/utils/slowOperations.js';
-import type { inputSchema } from './MCPTool.js';
+import type { Input } from './types.js';
 
 // Threshold for displaying warning about large MCP responses
 const MCP_OUTPUT_WARNING_THRESHOLD_TOKENS = 10_000;
@@ -38,10 +37,7 @@ const MAX_JSON_PARSE_CHARS = 200_000;
 // long enough that inline display would be worse than unwrapping.
 const UNWRAP_MIN_STRING_LEN = 200;
 
-export function renderToolUseMessage(
-  input: z.infer<ReturnType<typeof inputSchema>>,
-  { verbose }: { verbose: boolean },
-): React.ReactNode {
+export function renderToolUseMessage(input: Input, { verbose }: { verbose: boolean }): React.ReactNode {
   if (Object.keys(input).length === 0) {
     return '';
   }

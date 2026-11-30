@@ -109,7 +109,7 @@ import {
   MAX_TURNS_PARTIAL_PREFIX,
   ONE_SHOT_BUILTIN_AGENT_TYPES,
 } from './constants.js'
-import type { AgentDefinition } from './loadAgentsDir.js'
+import type { AgentDefinition } from './types.js'
 import {
   isRunAgentSpinnerMode,
   type RunAgentSpinnerMode,

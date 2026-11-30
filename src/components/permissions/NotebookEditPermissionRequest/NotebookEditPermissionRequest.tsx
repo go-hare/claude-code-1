@@ -5,7 +5,7 @@ import { Box, Text } from '@anthropic/ink';
 import { NotebookEditTool } from 'src/tools/NotebookEditTool/NotebookEditTool.js';
 import { logError } from '../../../utils/log.js';
 import { FilePermissionDialog } from '../FilePermissionDialog/FilePermissionDialog.js';
-import type { PermissionRequestProps } from '../PermissionRequest.js';
+import type { PermissionRequestProps } from '../types.js';
 import { NotebookEditToolDiff } from './NotebookEditToolDiff.js';
 import { buildNotebookPermissionPreview, type NotebookPermissionPreviewResult } from './notebookPermissionPreview.js';
 

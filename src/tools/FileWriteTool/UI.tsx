@@ -18,7 +18,7 @@ import { isAutoMemPath } from 'src/memdir/paths.js';
 import { isScratchpadFile } from 'src/utils/permissions/filesystem.js';
 import { getPlansDirectory } from 'src/utils/plans.js';
 import { firstLineOf, plural } from 'src/utils/stringUtils.js';
-import type { Output } from './FileWriteTool.js';
+import type { Output } from './types.js';
 
 const MAX_LINES_TO_RENDER = 10;
 // Model output uses \n regardless of platform, so always split on \n.

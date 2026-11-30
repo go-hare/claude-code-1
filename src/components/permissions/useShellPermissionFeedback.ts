@@ -4,7 +4,7 @@ import {
   logEvent,
 } from '../../services/analytics/index.js'
 import { sanitizeToolNameForAnalytics } from '../../services/analytics/metadata.js'
-import type { ToolUseConfirm } from './PermissionRequest.js'
+import type { ToolUseConfirm } from './types.js'
 import { logUnaryPermissionEvent } from './utils.js'
 
 /**

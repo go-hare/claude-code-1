@@ -9,7 +9,7 @@ import {
   leftoverWindowStartLine,
 } from '../FullscreenLayout.js'
 import OptionMap from './option-map.js'
-import type { OptionWithDescription } from './select.js'
+import type { OptionWithDescription } from './types.js'
 
 /**
  * densable PFm — validate focused value against current options.

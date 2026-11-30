@@ -11,7 +11,7 @@ import {
   isWebFetchAgentEnabled,
   WEB_FETCH_AGENT,
 } from './built-in/webFetchAgent.js'
-import type { AgentDefinition } from './loadAgentsDir.js'
+import type { AgentDefinition } from './types.js'
 
 export function areExplorePlanAgentsEnabled(): boolean {
   // Official DISABLE_EXPLORE_PLAN_AGENTS densable force-off.

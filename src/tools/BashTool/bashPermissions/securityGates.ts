@@ -1,4 +1,3 @@
-import type { z } from 'zod/v4'
 import type { ToolPermissionContext } from 'src/Tool.js'
 import type {
   ParseForSecurityResult,
@@ -22,13 +21,13 @@ import type {
 import type { PermissionRule } from 'src/utils/permissions/PermissionRule.js'
 import { createPermissionRequestMessage } from 'src/utils/permissions/permissions.js'
 import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js'
-import type { BashTool } from '../BashTool.js'
 import {
   checkPathConstraints,
   validateOutputRedirections,
 } from '../pathValidation.js'
 import { shouldUseSandbox } from '../shouldUseSandbox.js'
 import { BASH_TOOL_NAME } from '../toolName.js'
+import type { BashToolInput } from '../types.js'
 import {
   dangerousRemovalAsk,
   extractBareEnvAssignmentNames,
@@ -141,7 +140,7 @@ export function buildUnparsedDangerousRmAsk(
  * or `+=` appends) ask before running (and unattended runs refuse them).
  */
 export function checkSandboxEnvAssignmentWhenAutoAllowOff(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   astResult?: ParseForSecurityResult,
 ): PermissionResult | null {
   if (
@@ -189,7 +188,7 @@ export function checkSandboxEnvAssignmentWhenAutoAllowOff(
  *   - passthrough should not occur since we're in auto-allow mode
  */
 export function checkSandboxAutoAllow(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
 ): PermissionResult {
   const command = input.command.trim()
@@ -326,7 +325,7 @@ export function filterCdCwdSubcommands(
  * bashToolHasPermission under Bun's feature() DCE complexity threshold.
  */
 export function checkEarlyExitDeny(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
 ): PermissionResult | null {
   const exactMatchResult = bashToolCheckExactMatchPermission(
@@ -369,7 +368,7 @@ export function checkEarlyExitDeny(
  * feature('BASH_CLASSIFIER') evaluation and drops pendingClassifierCheck.
  */
 export function checkSemanticsDeny(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
   commands: readonly { text: string }[],
 ): PermissionResult | null {
@@ -448,7 +447,7 @@ export function hasBareBackgroundOperatorHeuristic(command: string): boolean {
  * safetyCheck (auto mode still classifies via circuitBreaker; dialog otherwise).
  */
 export async function applyBackgroundOperatorCircuitBreaker(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   result: PermissionResult,
 ): Promise<PermissionResult> {
   if (result.behavior !== 'allow' || !input.command.includes('&')) {
@@ -601,7 +600,7 @@ export function applyAssignedVariableGate(
  * with `decisionReason: { type: 'sandboxOverride', reason: 'dangerouslyDisableSandbox' }`.
  */
 export function enforceDangerouslyDisableSandboxAsk(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   result: PermissionResult,
 ): PermissionResult {
   if (

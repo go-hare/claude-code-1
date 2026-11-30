@@ -6,7 +6,7 @@ import { Text } from '@anthropic/ink';
 import { sanitizeDisplayText, sanitizeDisplayTextInner } from 'src/utils/displaySanitize.js';
 import { getGraphemeSegmenter } from 'src/utils/intl.js';
 import { jsonParse } from 'src/utils/slowOperations.js';
-import type { Input, SendMessageToolOutput } from './SendMessageTool.js';
+import type { Input, SendMessageToolOutput } from './types.js';
 
 const DEFAULT_IGNORABLE_RE = /\p{DI}/gu;
 

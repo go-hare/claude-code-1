@@ -102,7 +102,7 @@ import {
   type McpWebSocketServerConfig,
   type ScopedMcpServerConfig,
 } from './types.js'
-import { getProjectMcpServerStatus } from './utils.js'
+import { getProjectMcpServerStatus } from './projectApprovalStatus.js'
 
 /**
  * Get the path to the managed MCP configuration file

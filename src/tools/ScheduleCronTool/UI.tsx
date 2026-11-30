@@ -2,9 +2,7 @@ import React from 'react';
 import { MessageResponse } from 'src/components/MessageResponse.js';
 import { Box, Text } from '@anthropic/ink';
 import { truncate } from 'src/utils/format.js';
-import type { CreateOutput } from './CronCreateTool.js';
-import type { DeleteOutput } from './CronDeleteTool.js';
-import type { ListOutput } from './CronListTool.js';
+import type { CreateOutput, DeleteOutput, ListOutput } from './types.js';
 
 // --- CronCreate -------------------------------------------------------------
 

@@ -16,7 +16,6 @@ import {
 } from '../settings/settings.js'
 import type { SettingsJson } from '../settings/types.js'
 import { isHoverRestOn } from '../storageV5/hoverRestPin.js'
-import { markPluginVersionOrphaned } from './cacheUtils.js'
 import {
   loadInstalledPluginsV2,
   removeAllPluginsForMarketplace,
@@ -534,8 +533,11 @@ export async function removeMarketplaceSource(
 
   const { orphanedPaths, removedPluginIds } =
     await removeAllPluginsForMarketplace(name, storageV5)
-  for (const installPath of orphanedPaths) {
-    await markPluginVersionOrphaned(installPath, storageV5)
+  if (orphanedPaths.length > 0) {
+    const { markPluginVersionOrphaned } = await import('./cacheUtils.js')
+    for (const installPath of orphanedPaths) {
+      await markPluginVersionOrphaned(installPath, storageV5)
+    }
   }
   for (const pluginId of removedPluginIds) {
     await deletePluginOptions(pluginId, storageV5, _credentials)

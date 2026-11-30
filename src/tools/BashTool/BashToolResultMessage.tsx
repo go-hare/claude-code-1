@@ -19,7 +19,7 @@ import {
   type BashEditDiff,
   type BashEditDiffHunk,
 } from './bashEditDiff.js';
-import type { Out as BashOut } from './BashTool.js';
+import type { Out as BashOut } from './types.js';
 
 type Props = {
   content: Omit<BashOut, 'interrupted'> & {

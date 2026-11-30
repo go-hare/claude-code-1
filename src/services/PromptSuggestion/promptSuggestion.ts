@@ -29,7 +29,6 @@ import {
   logEvent,
 } from '../analytics/index.js'
 import { currentLimits } from '../claudeAiLimits.js'
-import { isSpeculationEnabled, startSpeculation } from './speculation.js'
 
 /**
  * Official 2.1.325 #2366 (`M = 8`, `I(e, n)`, `h8i`):
@@ -429,14 +428,25 @@ export async function executePromptSuggestion(
       },
     }))
 
-    if (isSpeculationEnabled() && result.suggestion) {
-      void startSpeculation(
-        result.suggestion,
-        context,
-        context.toolUseContext.setAppState,
-        false,
-        cacheSafeParams,
+    if (result.suggestion) {
+      const { isSpeculationEnabled, startSpeculation } = await import(
+        './speculation.js'
       )
+      if (
+        abortController.signal.aborted ||
+        sessionState.currentAbortController !== abortController
+      ) {
+        return
+      }
+      if (isSpeculationEnabled()) {
+        void startSpeculation(
+          result.suggestion,
+          context,
+          context.toolUseContext.setAppState,
+          false,
+          cacheSafeParams,
+        )
+      }
     }
   } catch (error) {
     if (

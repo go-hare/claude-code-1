@@ -3,8 +3,23 @@
  */
 import { FAST_ACK_TEXT } from './actGates.js'
 import type { ArtifactComment, ArtifactThread } from './commentRead.js'
-import { formatThreadForCompose } from './compose.js'
 import { un } from './store.js'
+
+export function formatThreadForCompose(
+  thread: ArtifactThread,
+  newComments: ArtifactComment[],
+): string {
+  const lines = [
+    `Comment thread: ${thread.id}`,
+    ...(thread.editCapable === true ? ['editCapable: true'] : []),
+    'Newest comments sent to Claude:',
+    ...newComments.map(
+      c =>
+        `- [${c.id}] ${c.account || 'someone'}${c.toClaudeAt ? ` @${c.toClaudeAt}` : ''}: ${c.text.slice(0, 4000)}`,
+    ),
+  ]
+  return lines.join('\n')
+}
 
 /** densable B3i — frozen numbered ack options (index 0 = sbr / FAST_ACK_TEXT). */
 export const FAST_ACK_OPTIONS = Object.freeze([

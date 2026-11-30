@@ -4,7 +4,6 @@ import * as React from 'react';
 import { ConfigurableShortcutHint } from 'src/components/ConfigurableShortcutHint.js';
 import { CtrlOToExpand, SubAgentProvider } from 'src/components/CtrlOToExpand.js';
 import { Byline, KeyboardShortcutHint } from '@anthropic/ink';
-import type { z } from 'zod/v4';
 import { AgentProgressLine } from 'src/components/AgentProgressLine.js';
 import { FallbackToolUseErrorMessage } from 'src/components/FallbackToolUseErrorMessage.js';
 import { FallbackToolUseRejectedMessage } from 'src/components/FallbackToolUseRejectedMessage.js';
@@ -25,11 +24,11 @@ import { getMainLoopModel, parseUserSpecifiedModel, renderModelName } from 'src/
 import { isScreenReaderModeEnabled } from 'src/utils/screenReaderGate.js';
 import { getBootstrapSession, RootSessionSlot } from 'src/utils/sessionHost.js';
 import type { Theme, ThemeName } from 'src/utils/theme.js';
-import type { outputSchema, Progress, RemoteLaunchedOutput } from './AgentTool.js';
-import { inputSchema } from './AgentTool.js';
 import { getAgentColor } from './agentColorManager.js';
 import { GENERAL_PURPOSE_AGENT } from './built-in/generalPurposeAgent.js';
 import { isWebFetchAgentTypeName, splitWebFetchAgentReport, WEB_FETCH_AGENT_TYPE } from './built-in/webFetchAgent.js';
+import { AGENT_TOOL_NAME } from './constants.js';
+import type { AgentToolOutput, Progress, RemoteLaunchedOutput } from './uiTypes.js';
 import { BetaUsage } from '@anthropic-ai/sdk/resources/beta.mjs';
 
 const MAX_PROGRESS_MESSAGES_TO_SHOW = 3;
@@ -336,7 +335,7 @@ export function processProgressMessages(
 const ESTIMATED_LINES_PER_TOOL = 9;
 const TERMINAL_BUFFER_LINES = 7;
 
-type Output = z.input<ReturnType<typeof outputSchema>>;
+type Output = AgentToolOutput;
 
 export function AgentPromptDisplay({
   prompt,
@@ -1026,6 +1025,46 @@ function calculateAgentStats(progressMessages: ProgressMessage<Progress>[]): {
   return { toolUseCount, tokens };
 }
 
+type SafeParseAgentInput = {
+  safeParse: (input: unknown) =>
+    | {
+        success: true;
+        data: {
+          name?: string;
+          subagent_type?: string;
+          description?: string;
+          run_in_background?: boolean;
+        };
+      }
+    | { success: false };
+};
+
+function parseFallbackAgentInput(input: unknown): ReturnType<SafeParseAgentInput['safeParse']> {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return { success: false };
+  }
+  const raw = input as Record<string, unknown>;
+  if (typeof raw.description !== 'string' || typeof raw.prompt !== 'string') {
+    return { success: false };
+  }
+  if (
+    (raw.name !== undefined && typeof raw.name !== 'string') ||
+    (raw.subagent_type !== undefined && typeof raw.subagent_type !== 'string') ||
+    (raw.run_in_background !== undefined && typeof raw.run_in_background !== 'boolean')
+  ) {
+    return { success: false };
+  }
+  return {
+    success: true,
+    data: {
+      name: raw.name,
+      subagent_type: raw.subagent_type,
+      description: raw.description,
+      run_in_background: raw.run_in_background,
+    },
+  };
+}
+
 export function renderGroupedAgentToolUse(
   toolUses: Array<{
     param: ToolUseBlockParam;
@@ -1035,7 +1074,7 @@ export function renderGroupedAgentToolUse(
     progressMessages: ProgressMessage<Progress>[];
     result?: {
       param: ToolResultBlockParam;
-      output: Output;
+      output: unknown;
     };
   }>,
   options: {
@@ -1043,18 +1082,24 @@ export function renderGroupedAgentToolUse(
     tools: Tools;
     addMargin?: boolean;
   },
+  schema?: SafeParseAgentInput,
 ): React.ReactNode | null {
   const { shouldAnimate, tools, addMargin = true } = options;
+  const agentToolSchema =
+    schema ?? (findToolByName(tools, AGENT_TOOL_NAME)?.inputSchema as SafeParseAgentInput | undefined);
 
   // Calculate stats for each agent
   const agentStats = toolUses.map(({ param, isResolved, isError, progressMessages, result }) => {
     const stats = calculateAgentStats(progressMessages);
     const lastToolInfo = extractLastToolInfo(progressMessages, tools);
-    const parsedInput = inputSchema().safeParse(param.input);
+    const parsedInput: ReturnType<SafeParseAgentInput['safeParse']> = agentToolSchema
+      ? agentToolSchema.safeParse(param.input)
+      : parseFallbackAgentInput(param.input);
 
+    const outputStatus = (result?.output as { status?: string } | undefined)?.status;
     // teammate_spawned is not part of the exported Output type (cast through unknown
     // for dead code elimination), so check via string comparison on the raw value
-    const isTeammateSpawn = (result?.output?.status as string) === 'teammate_spawned';
+    const isTeammateSpawn = outputStatus === 'teammate_spawned';
 
     // For teammate spawns, show @name with type in parens and description as status
     let agentType: string;
@@ -1084,7 +1129,6 @@ export function renderGroupedAgentToolUse(
       ? (parsedInput.data as { run_in_background?: boolean }).run_in_background
       : undefined;
     const launchedAsAsync = parsedInput.success && runInBackground !== false;
-    const outputStatus = (result?.output as { status?: string } | undefined)?.status;
     const backgroundedMidExecution = outputStatus === 'async_launched' || outputStatus === 'remote_launched';
     const isAsync = launchedAsAsync || backgroundedMidExecution || isTeammateSpawn;
 

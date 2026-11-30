@@ -7,11 +7,13 @@ import { fetchFrameBoot } from './mint.js'
 import {
   type ArtifactShareRole,
   type ArtifactShareStatus,
+  hasSharedProbeToolUseId,
   type ProbeCachedBoot,
   un,
 } from './store.js'
 
 export type { ArtifactShareRole }
+export { hasSharedProbeToolUseId }
 
 /** densable ip */
 export function ip(slug: string): ArtifactShareStatus | undefined {
@@ -154,25 +156,6 @@ function shareModeFromBoot(
 }
 
 const PROBE_SHARED_WITH_CAP = 256
-
-/**
- * Official 2.1.325 #2312 (SEA `zBe` @286618701):
- * True when `toolUseId` is either the latest probe caller or shared an
- * overlapping/reused probe on this slug.
- */
-export function hasSharedProbeToolUseId(
-  status:
-    | Pick<ArtifactShareStatus, 'lastProbeToolUseId' | 'probeSharedWith'>
-    | undefined,
-  toolUseId: string | undefined,
-): boolean {
-  return (
-    toolUseId !== undefined &&
-    status !== undefined &&
-    (status.lastProbeToolUseId === toolUseId ||
-      status.probeSharedWith?.includes(toolUseId) === true)
-  )
-}
 
 /**
  * Official 2.1.325 #2312 (SEA `mFo` @286618701):

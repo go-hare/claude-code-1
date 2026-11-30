@@ -2,7 +2,7 @@
  * densable 2.1.289 Artifact quickstart `ra` / `bit` analog.
  * Semantic names only — do not export minify ra/bit/Ms/zd/wg/wo.
  */
-import { ARTIFACT_TOOL_NAME } from './prompt.js'
+import { ARTIFACT_TOOL_NAME } from './toolName.js'
 
 const DESIGN_SYSTEM_TYPE = 'Design System'
 

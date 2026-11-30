@@ -35,10 +35,15 @@ import {
 } from './anthropicTelemetryExport.js'
 import { isAnalyticsDisabled } from './config.js'
 import { FirstPartyEventLoggingExporter } from './firstPartyEventLoggingExporter.js'
-import type { GrowthBookUserAttributes } from './growthbook.js'
 import { getDynamicConfig_CACHED_MAY_BE_STALE } from './growthbook.js'
+import {
+  type GrowthBookExperimentData,
+  registerGrowthBookExperimentSink,
+} from './growthbookExperimentSink.js'
 import { getEventMetadata } from './metadata.js'
 import { isSinkKilled } from './sinkKillswitch.js'
+
+export type { GrowthBookExperimentData }
 
 /**
  * Configuration for sampling individual event types.
@@ -332,16 +337,6 @@ export function logEventTo1PPromise(
   return logEventTo1PAsync(logger, eventName, metadata)
 }
 
-/**
- * GrowthBook experiment event data for logging
- */
-export type GrowthBookExperimentData = {
-  experimentId: string
-  variationId: number
-  userAttributes?: GrowthBookUserAttributes
-  experimentMetadata?: Record<string, unknown>
-}
-
 // api.anthropic.com only serves the "production" GrowthBook environment
 // (see starling/starling/cli/cli.py DEFAULT_ENVIRONMENTS). Staging and
 // development environments are not exported to the prod API.
@@ -395,6 +390,8 @@ export function logGrowthBookExperimentTo1P(
   })
 }
 
+registerGrowthBookExperimentSink(logGrowthBookExperimentTo1P)
+
 const DEFAULT_LOGS_EXPORT_INTERVAL_MS = 10000
 const DEFAULT_MAX_EXPORT_BATCH_SIZE = 200
 const DEFAULT_MAX_QUEUE_SIZE = 8192
@@ -409,6 +406,8 @@ const DEFAULT_MAX_QUEUE_SIZE = 8192
  */
 export function initialize1PEventLogging(): void {
   profileCheckpoint('1p_event_logging_start')
+  // Self-heal experiment sink registration in case a test reset the sink.
+  registerGrowthBookExperimentSink(logGrowthBookExperimentTo1P)
   const enabled = is1PEventLoggingEnabled()
 
   if (!enabled) {

@@ -421,26 +421,11 @@ type TeammateSpawnedOutput = {
   outputFile?: string;
 };
 
-// Combined output type including both public and internal types
-// Note: TeammateSpawnedOutput type is fine - TypeScript types are erased at compile time
-// Private type for remote-launched results — excluded from exported schema
-// like TeammateSpawnedOutput for dead code elimination purposes. Exported
-// for UI.tsx to do proper discriminated-union narrowing instead of ad-hoc casts.
-export type RemoteLaunchedOutput = {
-  status: 'remote_launched';
-  taskId: string;
-  sessionUrl: string;
-  description: string;
-  prompt: string;
-  outputFile: string;
-};
+import type { Progress, RemoteLaunchedOutput } from './uiTypes.js';
+
+export type { Progress, RemoteLaunchedOutput };
 
 type InternalOutput = Output | TeammateSpawnedOutput | RemoteLaunchedOutput;
-
-import type { AgentToolProgress, ShellProgress } from 'src/types/tools.js';
-// AgentTool forwards both its own progress events and shell progress
-// events from the sub-agent so the SDK receives tool_progress updates during bash/powershell runs.
-export type Progress = AgentToolProgress | ShellProgress;
 
 function isPathWithinDir(candidatePath: string, rootDir: string): boolean {
   const rel = relative(resolve(rootDir), resolve(candidatePath));
@@ -2894,5 +2879,7 @@ duration_ms: ${data.totalDurationMs}</usage>`;
   renderToolUseProgressMessage,
   renderToolUseRejectedMessage,
   renderToolUseErrorMessage,
-  renderGroupedToolUse: renderGroupedAgentToolUse,
+  renderGroupedToolUse(toolUses, options) {
+    return renderGroupedAgentToolUse(toolUses, options, inputSchema());
+  },
 } satisfies ToolDef<InputSchema, Output, Progress>);

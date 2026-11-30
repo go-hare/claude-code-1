@@ -202,12 +202,7 @@ function defaultExtractSearchText(msg: RenderableMessage): string {
   return lowered;
 }
 
-export type StickyPrompt =
-  | { text: string; scrollTo: () => void }
-  // Click sets this — header HIDES but padding stays collapsed (0) so
-  // the content ❯ lands at screen row 0 instead of row 1. Cleared on
-  // the next sticky-prompt compute (user scrolls again).
-  | 'clicked';
+export type { StickyPrompt } from './stickyPromptTypes.js';
 
 /** Huge pasted prompts (cat file | claude) can be MBs. Header wraps into
  *  2 rows via overflow:hidden — this just bounds the React prop size. */

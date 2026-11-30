@@ -37,7 +37,7 @@ const firstBlock = (content: unknown): ContentBlock | undefined => {
   return b as ContentBlock;
 };
 import { MessageModel } from './MessageModel.js';
-import { shouldRenderStatically } from './Messages.js';
+import { shouldRenderStatically } from './shouldRenderStatically.js';
 import { MessageTimestamp, shouldShowMessageTimestamp } from './MessageTimestamp.js';
 import { OffscreenFreeze } from './OffscreenFreeze.js';
 

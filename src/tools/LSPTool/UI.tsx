@@ -6,7 +6,7 @@ import { MessageResponse } from 'src/components/MessageResponse.js';
 import { Box, Text } from '@anthropic/ink';
 import { getDisplayPath } from 'src/utils/file.js';
 import { extractTag } from 'src/utils/messages.js';
-import type { Input, Output } from './LSPTool.js';
+import type { Input, Output } from './types.js';
 import { getSymbolAtPosition } from './symbolContext.js';
 
 // Lookup map for operation-specific labels

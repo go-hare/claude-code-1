@@ -1,6 +1,5 @@
 import { shouldOfferPublishEdits } from './quickstartRules.js'
-
-export const ARTIFACT_TOOL_NAME = 'Artifact'
+export { ARTIFACT_TOOL_NAME } from './toolName.js'
 
 export async function describeArtifactTool(): Promise<string> {
   return 'Work with Claude artifacts: list/read/comments/reply/resolve/live-edit/watch/status/assets/files/verify/delete, or tip cloud-artifacts upload via file_path.'

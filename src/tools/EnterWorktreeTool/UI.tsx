@@ -3,7 +3,7 @@ import { Box, Text } from '@anthropic/ink';
 import type { ToolProgressData } from 'src/Tool.js';
 import type { ProgressMessage } from 'src/types/message.js';
 import type { ThemeName } from 'src/utils/theme.js';
-import type { Output } from './EnterWorktreeTool.js';
+import type { Output } from './types.js';
 
 export function renderToolUseMessage(input?: { path?: string; name?: string }): React.ReactNode {
   return input?.path ? 'Entering worktree…' : 'Creating worktree…';

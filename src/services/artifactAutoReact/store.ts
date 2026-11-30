@@ -1234,4 +1234,23 @@ export function formatPathPinConflictUiMessage(
   return `Not published: ${unreadCount} files are already on the artifact and Claude has not read them. Claude needs to read them before replacing or removing them.`
 }
 
+/**
+ * Official 2.1.325 #2312 (SEA `zBe` @286618701):
+ * True when `toolUseId` is either the latest probe caller or shared an
+ * overlapping/reused probe on this slug.
+ */
+export function hasSharedProbeToolUseId(
+  status:
+    | Pick<ArtifactShareStatus, 'lastProbeToolUseId' | 'probeSharedWith'>
+    | undefined,
+  toolUseId: string | undefined,
+): boolean {
+  return (
+    toolUseId !== undefined &&
+    status !== undefined &&
+    (status.lastProbeToolUseId === toolUseId ||
+      status.probeSharedWith?.includes(toolUseId) === true)
+  )
+}
+
 void REWATCH_TIMING

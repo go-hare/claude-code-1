@@ -1,5 +1,5 @@
 import { ARTIFACT_TOOL_NAME } from '../../ArtifactTool/prompt.js'
-import type { BuiltInAgentDefinition } from '../loadAgentsDir.js'
+import type { BuiltInAgentDefinition } from '../types.js'
 
 /** Official comment-thread-analyst type (gold @210596735). */
 export const COMMENT_ANALYST_AGENT_TYPE = 'comment-thread-analyst'

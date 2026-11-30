@@ -22,7 +22,10 @@ import {
   analyzeEngineCreateHookInSource,
   formatEngineCreateNounNotes,
   typeCheckPluginHooksModule,
+  type ValidationError,
 } from './pluginHooksValidate.js'
+
+export type { ValidationError }
 import {
   ANTHROPIC_OWN_PLUGIN_VALIDATE_MARKETPLACE,
   checkAnthropicOwnPluginName,
@@ -182,12 +185,6 @@ export function pluginValidationOutcome(
     hasWarnings,
     allSuccess: options.strict ? noErrors && !hasWarnings : noErrors,
   }
-}
-
-export type ValidationError = {
-  path: string
-  message: string
-  code?: string
 }
 
 export type ValidationWarning = {

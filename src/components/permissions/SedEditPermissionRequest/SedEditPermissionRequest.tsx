@@ -9,7 +9,7 @@ import { Text } from '@anthropic/ink';
 import { BashTool } from 'src/tools/BashTool/BashTool.js';
 import { applySedSubstitution, type SedEditInfo } from 'src/tools/BashTool/sedEditParser.js';
 import { FilePermissionDialog } from '../FilePermissionDialog/FilePermissionDialog.js';
-import type { PermissionRequestProps } from '../PermissionRequest.js';
+import type { PermissionRequestProps } from '../types.js';
 
 type SedEditPermissionRequestProps = PermissionRequestProps & {
   sedInfo: SedEditInfo;

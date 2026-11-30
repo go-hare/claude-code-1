@@ -1,4 +1,3 @@
-import type { z } from 'zod/v4'
 import type { ToolPermissionContext } from 'src/Tool.js'
 import type { SimpleCommand } from 'src/utils/bash/ast.js'
 import {
@@ -21,25 +20,23 @@ import type {
 import type { PermissionRule } from 'src/utils/permissions/PermissionRule.js'
 import {
   createPermissionRequestMessage,
-  getRuleByContentsForTool,
+  getRuleByContentsForToolName,
 } from 'src/utils/permissions/permissions.js'
-import {
-  parsePermissionRule,
-  type ShellPermissionRule,
-  matchWildcardPattern as sharedMatchWildcardPattern,
-  permissionRuleExtractPrefix as sharedPermissionRuleExtractPrefix,
-} from 'src/utils/permissions/shellRuleMatching.js'
 import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js'
-import { BashTool } from '../BashTool.js'
 import { bashCommandIsSafeAsync_DEPRECATED } from '../bashSecurity.js'
 import { checkPermissionMode } from '../modeValidation.js'
 import {
   checkPathConstraints,
   SUPPORTED_PATH_COMMANDS,
 } from '../pathValidation.js'
-import { expandSafeDoubleQuotedPwd } from '../readOnlyValidation.js'
+import {
+  expandSafeDoubleQuotedPwd,
+  isBashCommandReadOnly,
+} from '../readOnlyValidation.js'
 import { checkSedConstraints } from '../sedValidation.js'
 import { shouldUseSandbox } from '../shouldUseSandbox.js'
+import { BASH_TOOL_NAME } from '../toolName.js'
+import type { BashToolInput } from '../types.js'
 import {
   basenameCommand,
   extractBareEnvAssignmentNames,
@@ -48,6 +45,11 @@ import {
   stripAllLeadingEnvVars,
 } from './constantsAndEnv.js'
 import { isSandboxFencingOutsideReadsForCall } from './outsideReadsHelpers.js'
+import {
+  bashPermissionRule,
+  matchWildcardPattern,
+  permissionRuleExtractPrefix,
+} from './patternMatching.js'
 import {
   argvTokensForDeny,
   eutPeelArgv,
@@ -59,30 +61,7 @@ import {
 const bashCommandIsSafeAsync = bashCommandIsSafeAsync_DEPRECATED
 const splitCommand = splitCommand_DEPRECATED
 
-/**
- * Extract prefix from legacy :* syntax (e.g., "npm:*" -> "npm")
- * Delegates to shared implementation.
- */
-export const permissionRuleExtractPrefix = sharedPermissionRuleExtractPrefix
-
-/**
- * Match a command against a wildcard pattern (case-sensitive for Bash).
- * Delegates to shared implementation.
- */
-export function matchWildcardPattern(
-  pattern: string,
-  command: string,
-): boolean {
-  return sharedMatchWildcardPattern(pattern, command)
-}
-
-/**
- * Parse a permission rule into a structured rule object.
- * Delegates to shared implementation.
- */
-export const bashPermissionRule: (
-  permissionRule: string,
-) => ShellPermissionRule = parsePermissionRule
+export { bashPermissionRule, matchWildcardPattern, permissionRuleExtractPrefix }
 
 // Official 2.1.323 `SSr` (#2018, #2021): block Bash allow rules with an
 // attached wildcard (no space before `*`, e.g. `Bash(ls*)`, `Bash(NODE_ENV*)`,
@@ -208,7 +187,7 @@ function expandSafePwdInAstCommand(
 }
 
 function filterRulesByContentsMatchingInput(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   rules: Map<string, PermissionRule>,
   matchMode: 'exact' | 'prefix',
   {
@@ -436,7 +415,7 @@ function filterRulesByContentsMatchingInput(
 }
 
 export function matchingRulesForInput(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
   matchMode: 'exact' | 'prefix',
   {
@@ -444,9 +423,9 @@ export function matchingRulesForInput(
     astCommand,
   }: { skipCompoundCheck?: boolean; astCommand?: SimpleCommand } = {},
 ) {
-  const denyRuleByContents = getRuleByContentsForTool(
+  const denyRuleByContents = getRuleByContentsForToolName(
     toolPermissionContext,
-    BashTool,
+    BASH_TOOL_NAME,
     'deny',
   )
   // SECURITY: Deny/ask rules use aggressive env var stripping & argv dequoting (#1731)
@@ -463,9 +442,9 @@ export function matchingRulesForInput(
     },
   )
 
-  const askRuleByContents = getRuleByContentsForTool(
+  const askRuleByContents = getRuleByContentsForToolName(
     toolPermissionContext,
-    BashTool,
+    BASH_TOOL_NAME,
     'ask',
   )
   const matchingAskRules = filterRulesByContentsMatchingInput(
@@ -480,9 +459,9 @@ export function matchingRulesForInput(
     },
   )
 
-  const allowRuleByContents = getRuleByContentsForTool(
+  const allowRuleByContents = getRuleByContentsForToolName(
     toolPermissionContext,
-    BashTool,
+    BASH_TOOL_NAME,
     'allow',
   )
   const matchingAllowRules = filterRulesByContentsMatchingInput(
@@ -503,7 +482,7 @@ export function matchingRulesForInput(
  * Checks if the subcommand is an exact match for a permission rule
  */
 export const bashToolCheckExactMatchPermission = (
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
   astCommand?: SimpleCommand,
 ): PermissionResult => {
@@ -515,7 +494,7 @@ export const bashToolCheckExactMatchPermission = (
   if (matchingDenyRules[0] !== undefined) {
     return {
       behavior: 'deny',
-      message: `Permission to use ${BashTool.name} with command ${command} has been denied.`,
+      message: `Permission to use ${BASH_TOOL_NAME} with command ${command} has been denied.`,
       decisionReason: {
         type: 'rule',
         rule: matchingDenyRules[0],
@@ -527,7 +506,7 @@ export const bashToolCheckExactMatchPermission = (
   if (matchingAskRules[0] !== undefined) {
     return {
       behavior: 'ask',
-      message: createPermissionRequestMessage(BashTool.name),
+      message: createPermissionRequestMessage(BASH_TOOL_NAME),
       decisionReason: {
         type: 'rule',
         rule: matchingAskRules[0],
@@ -555,7 +534,7 @@ export const bashToolCheckExactMatchPermission = (
   }
   return {
     behavior: 'passthrough',
-    message: createPermissionRequestMessage(BashTool.name, decisionReason),
+    message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
     decisionReason,
     // Suggest exact match rule to user
     // this may be overridden by prefix suggestions in `checkCommandAndSuggestRules()`
@@ -564,7 +543,7 @@ export const bashToolCheckExactMatchPermission = (
 }
 
 export const bashToolCheckPermission = (
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
   compoundCommandHasCd?: boolean,
   astCommand?: SimpleCommand,
@@ -605,7 +584,7 @@ export const bashToolCheckPermission = (
   if (matchingDenyRules[0] !== undefined) {
     return {
       behavior: 'deny',
-      message: `Permission to use ${BashTool.name} with command ${command} has been denied.`,
+      message: `Permission to use ${BASH_TOOL_NAME} with command ${command} has been denied.`,
       decisionReason: {
         type: 'rule',
         rule: matchingDenyRules[0],
@@ -622,7 +601,7 @@ export const bashToolCheckPermission = (
   if (matchingAskRules[0] !== undefined) {
     return {
       behavior: 'ask',
-      message: createPermissionRequestMessage(BashTool.name),
+      message: createPermissionRequestMessage(BASH_TOOL_NAME),
       decisionReason: {
         type: 'rule',
         rule: matchingAskRules[0],
@@ -774,7 +753,7 @@ export const bashToolCheckPermission = (
   // or non-allowlisted bare env assignment.
   const bareAssignNames = extractBareEnvAssignmentNames(command)
   if (
-    BashTool.isReadOnly(input) &&
+    isBashCommandReadOnly(input) &&
     !hasUnsafeEnvVarPrefix(command) &&
     !hasUnsafeBareEnvAssignment(
       bareAssignNames,
@@ -799,7 +778,7 @@ export const bashToolCheckPermission = (
   }
   return {
     behavior: 'passthrough',
-    message: createPermissionRequestMessage(BashTool.name, decisionReason),
+    message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
     decisionReason,
     // Suggest exact match rule to user
     // this may be overridden by prefix suggestions in `checkCommandAndSuggestRules()`
@@ -811,7 +790,7 @@ export const bashToolCheckPermission = (
  * Processes an individual subcommand and applies prefix checks & suggestions
  */
 export async function checkCommandAndSuggestRules(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
   commandPrefixResult: CommandPrefixResult | null | undefined,
   compoundCommandHasCd?: boolean,
@@ -859,7 +838,7 @@ export async function checkCommandAndSuggestRules(
 
       return {
         behavior: 'ask',
-        message: createPermissionRequestMessage(BashTool.name, decisionReason),
+        message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
         decisionReason,
         suggestions: [], // Don't suggest saving a potentially dangerous command
       }

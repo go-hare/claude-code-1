@@ -12,7 +12,7 @@ import {
   type FileEdit,
   type IDEDiffSupport,
 } from '../FilePermissionDialog/ideDiffConfig.js';
-import type { PermissionRequestProps } from '../PermissionRequest.js';
+import type { PermissionRequestProps } from '../types.js';
 
 type FileEditInput = z.infer<typeof FileEditTool.inputSchema>;
 

@@ -3,7 +3,7 @@ import { resolve, sep } from 'path'
 import { getClaudeConfigHomeDir } from 'src/utils/envUtils.js'
 import { getPlatform } from 'src/utils/platform.js'
 import { findGitBashPathOrNull } from 'src/utils/windowsPaths.js'
-import type { BuiltInAgentDefinition } from '../loadAgentsDir.js'
+import type { BuiltInAgentDefinition } from '../types.js'
 
 /**
  * Official 2.1.327 (#437) `fvs`: resolve the active Claude config directory

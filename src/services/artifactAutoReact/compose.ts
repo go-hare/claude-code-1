@@ -5,9 +5,11 @@
  */
 import { FAST_ACK_TEXT } from './actGates.js'
 import type { ArtifactComment, ArtifactThread } from './commentRead.js'
-import { composeFastAckKPw } from './kpw.js'
+import { composeFastAckKPw, formatThreadForCompose } from './kpw.js'
 import { extractTextContent } from '../../utils/messages.js'
 import { asSystemPrompt } from '../../utils/systemPromptType.js'
+
+export { formatThreadForCompose }
 
 /** densable LPw — mechanical auto-reply system prompt. */
 export const ARTIFACT_COMPOSE_SYSTEM =
@@ -15,22 +17,6 @@ export const ARTIFACT_COMPOSE_SYSTEM =
 
 /** densable sbr / FAST_ACK_TEXT is the fixed fallback. */
 export const FAST_ACK_COMPOSE_INSTRUCTION = `You are about to start working on the newest comment sent to you in this thread; your full reply will follow separately. Write ONE short acknowledgement sentence (under 160 characters) telling the commenter their comment was received and what happens next, matched to what it is: for a change request, say you are working on it now; for a question, say you are finding the answer and will reply here. Do not answer the question or describe the change yet. Output only the sentence — no quotes, no code fences, no preamble.`
-
-export function formatThreadForCompose(
-  thread: ArtifactThread,
-  newComments: ArtifactComment[],
-): string {
-  const lines = [
-    `Comment thread: ${thread.id}`,
-    ...(thread.editCapable === true ? ['editCapable: true'] : []),
-    'Newest comments sent to Claude:',
-    ...newComments.map(
-      c =>
-        `- [${c.id}] ${c.account || 'someone'}${c.toClaudeAt ? ` @${c.toClaudeAt}` : ''}: ${c.text.slice(0, 4000)}`,
-    ),
-  ]
-  return lines.join('\n')
-}
 
 function extractAssistantText(message: {
   message?: { content?: unknown }

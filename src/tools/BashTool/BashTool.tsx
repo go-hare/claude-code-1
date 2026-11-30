@@ -19,13 +19,7 @@ import {
 } from 'src/services/analytics/index.js';
 import { notifyVscodeFileUpdated } from 'src/services/mcp/vscodeSdkMcp.js';
 import type { SetToolJSXFn, ToolCallContext, ToolDeps, ToolUseContext, ValidationResult } from 'src/Tool.js';
-import {
-  buildTool,
-  findToolByName,
-  isNativeToolDisabledInThisProcess,
-  resolveToolUseContext,
-  type ToolDef,
-} from 'src/Tool.js';
+import { buildTool, findToolByName, resolveToolUseContext, type ToolDef } from 'src/Tool.js';
 import { formatDuration } from 'src/utils/format.js';
 import {
   BashWaitAfterJobsState,
@@ -145,7 +139,7 @@ import { bashToolHasPermission, commandHasAnyCd } from './bashPermissions.js';
 import { getGuardedRmLine, tryGuardDangerousRmAsk } from './dangerousRmGuard.js';
 import { interpretCommandResult } from './commandSemantics.js';
 import { getDefaultTimeoutMs, getMaxTimeoutMs, getSimplePrompt } from './prompt.js';
-import { checkReadOnlyConstraints } from './readOnlyValidation.js';
+import { isBashCommandReadOnly } from './readOnlyValidation.js';
 import { validateCoordinatorBashWriteAccess } from './coordinatorWriteValidation.js';
 import { parseSedEditCommand } from './sedEditParser.js';
 import { extractSandboxViolationSuffix, mergeBashStderr } from './sandboxViolationResult.js';
@@ -579,9 +573,9 @@ const inputSchema = lazySchema(() =>
 );
 type InputSchema = ReturnType<typeof inputSchema>;
 
-// Use fullInputSchema for the type to always include run_in_background
-// (even when it's omitted from the schema, the code needs to handle it)
-export type BashToolInput = z.infer<ReturnType<typeof fullInputSchema>>;
+// Re-export BashToolInput from types leaf to preserve public API without import cycles
+export type { BashToolInput, Out } from './types.js';
+import { outputSchema, type BashToolInput, type Out, type OutputSchema } from './types.js';
 
 const COMMON_BACKGROUND_COMMANDS = [
   'npm',
@@ -622,94 +616,6 @@ function getCommandTypeForLogging(command: string): AnalyticsMetadata_I_VERIFIED
 
   return 'other' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS;
 }
-
-const outputSchema = lazySchema(() =>
-  z.object({
-    stdout: z.string().describe('The standard output of the command'),
-    stderr: z.string().describe('The standard error output of the command'),
-    rawOutputPath: z.string().optional().describe('Path to raw output file for large MCP tool outputs'),
-    interrupted: z.boolean().describe('Whether the command was interrupted'),
-    isImage: z.boolean().optional().describe('Flag to indicate if stdout contains image data'),
-    backgroundTaskId: z.string().optional().describe('ID of the background task if command is running in background'),
-    backgroundedByUser: z
-      .boolean()
-      .optional()
-      .describe('True if the user manually backgrounded the command with Ctrl+B'),
-    assistantAutoBackgrounded: z
-      .boolean()
-      .optional()
-      .describe('True if assistant-mode auto-backgrounded a long-running blocking command'),
-    backgroundedToDeliverMessage: z.boolean().optional(),
-    backgroundedByTurnAbort: z.boolean().optional(),
-    timedOutAfterMs: z.number().optional(),
-    backgroundCwdHint: z
-      .string()
-      .optional()
-      .describe(
-        'Model-facing note that the session cwd was not changed by a backgrounded command containing a directory-change builtin (cd/pushd/popd/chdir)',
-      ),
-    backgroundEndsWithFinalResponse: z
-      .literal(true)
-      .optional()
-      .describe(
-        'True when this backgrounded command is owned by a synchronous subagent and is therefore terminated when that agent gives its final response; absent when the command survives (main loop, async subagents)',
-      ),
-    dangerouslyDisableSandbox: z.boolean().optional().describe('Flag to indicate if sandbox mode was overridden'),
-    returnCodeInterpretation: z
-      .string()
-      .optional()
-      .describe('Semantic interpretation for non-error exit codes with special meaning'),
-    noOutputExpected: z
-      .boolean()
-      .optional()
-      .describe('Whether the command is expected to produce no output on success'),
-    structuredContent: z.array(z.any()).optional().describe('Structured content blocks'),
-    persistedOutputPath: z
-      .string()
-      .optional()
-      .describe('Path to the persisted full output in tool-results dir (set when output is too large for inline)'),
-    persistedOutputSize: z
-      .number()
-      .optional()
-      .describe('Total size of the output in bytes (set when output is too large for inline)'),
-    bashEditDiff: z
-      .object({
-        files: z.array(
-          z.object({
-            filePath: z.string(),
-            hunks: z.array(
-              z.object({
-                oldStart: z.number(),
-                oldLines: z.number(),
-                newStart: z.number(),
-                newLines: z.number(),
-                lines: z.array(z.string()),
-              }),
-            ),
-            created: z.boolean().optional(),
-            deleted: z.boolean().optional(),
-          }),
-        ),
-        moreFiles: z.number(),
-        changedFiles: z
-          .array(z.string())
-          .optional()
-          .describe(
-            'Absolute paths of every changed file known, shown or not, at most 200; for PostToolUse Bash hooks',
-          ),
-        skipped: z.boolean().optional(),
-        unavailable: z.boolean().optional(),
-        shared: z.boolean().optional(),
-      })
-      .optional()
-      .describe(
-        'Diff of files a Bash command changed (PostToolUse hooks get changedFiles). Not always shown to the model.',
-      ),
-  }),
-);
-
-type OutputSchema = ReturnType<typeof outputSchema>;
-export type Out = z.infer<OutputSchema>;
 
 /**
  * Official 2.1.331 `I9i`: cross-process wire output schema strips host-only
@@ -1305,12 +1211,7 @@ export const BashTool = Object.assign(
       return this.isReadOnly?.(input) ?? false;
     },
     isReadOnly(input) {
-      if (isNativeToolDisabledInThisProcess(BASH_TOOL_NAME)) {
-        return false;
-      }
-      const compoundCommandHasCd = commandHasAnyCd(input.command);
-      const result = checkReadOnlyConstraints(input, compoundCommandHasCd);
-      return result.behavior === 'allow';
+      return isBashCommandReadOnly(input);
     },
     toAutoClassifierInput(input) {
       return input.command;

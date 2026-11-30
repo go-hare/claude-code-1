@@ -18,11 +18,13 @@ import {
 import { findGitBashPathOrNull } from 'src/utils/windowsPaths.js'
 import {
   BINARY_HIJACK_VARS,
+  stripAllLeadingEnvVars,
+} from './bashPermissions/constantsAndEnv.js'
+import {
   bashPermissionRule,
   matchWildcardPattern,
-  stripAllLeadingEnvVars,
-  stripSafeWrappers,
-} from './bashPermissions.js'
+} from './bashPermissions/patternMatching.js'
+import { stripSafeWrappers } from './bashPermissions/wrapperStripping.js'
 
 type SandboxInput = {
   command?: string

@@ -13,7 +13,7 @@ import type { ProgressMessage } from 'src/types/message.js';
 import type { PowerShellProgress } from 'src/types/tools.js';
 import { replaceHiddenControlChars } from 'src/utils/controlChars.js';
 import type { ThemeName } from 'src/utils/theme.js';
-import type { Out, PowerShellToolInput } from './PowerShellTool.js';
+import type { Out, PowerShellToolInput } from './types.js';
 
 // Constants for command display
 const MAX_COMMAND_DISPLAY_LINES = 2;

@@ -3,7 +3,7 @@ import { Box, Text } from '@anthropic/ink';
 import { Select } from '../../CustomSelect/select.js';
 import { usePermissionRequestLogging } from '../hooks.js';
 import { PermissionDialog } from '../PermissionDialog.js';
-import type { PermissionRequestProps } from '../PermissionRequest.js';
+import type { PermissionRequestProps } from '../types.js';
 import { logUnaryPermissionEvent } from '../utils.js';
 
 export function ReviewArtifactPermissionRequest({

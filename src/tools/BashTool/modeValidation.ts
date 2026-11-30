@@ -1,8 +1,7 @@
-import type { z } from 'zod/v4'
 import type { ToolPermissionContext } from 'src/Tool.js'
 import { splitCommand_DEPRECATED } from 'src/utils/bash/commands.js'
 import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js'
-import type { BashTool } from './BashTool.js'
+import type { BashToolInput } from './types.js'
 
 const ACCEPT_EDITS_ALLOWED_COMMANDS = [
   'mkdir',
@@ -70,7 +69,7 @@ function validateCommandForMode(
  * - 'passthrough' if no mode-specific handling applies
  */
 export function checkPermissionMode(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
 ): PermissionResult {
   // Skip if in bypass mode (handled elsewhere)

@@ -1,5 +1,5 @@
-import type { z } from 'zod/v4'
 import { resolve } from 'path'
+import { isNativeToolDisabledInThisProcess } from 'src/Tool.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import {
   getAdditionalDirectoriesForClaudeMd,
@@ -32,8 +32,10 @@ import {
   RIPGREP_READ_ONLY_COMMANDS,
   validateFlags,
 } from 'src/utils/shell/readOnlyCommandValidation.js'
-import type { BashTool } from './BashTool.js'
-import { isNormalizedGitCommand } from './bashPermissions.js'
+import {
+  commandHasAnyCd,
+  isNormalizedGitCommand,
+} from './bashPermissions/wrapperStripping.js'
 import { bashCommandIsSafe_DEPRECATED } from './bashSecurity.js'
 import {
   COMMAND_OPERATION_TYPE,
@@ -41,6 +43,8 @@ import {
   type PathCommand,
 } from './pathValidation.js'
 import { sedCommandIsAllowedByAllowlist } from './sedValidation.js'
+import { BASH_TOOL_NAME } from './toolName.js'
+import type { BashToolInput } from './types.js'
 
 // Unified command validation configuration system
 type CommandConfig = {
@@ -2302,7 +2306,7 @@ export function commandWritesToGitInternalPaths(command: string): boolean {
 export const READ_ONLY_ANALYSIS_MAX_LENGTH = 10000
 
 export function checkReadOnlyConstraints(
-  input: z.infer<typeof BashTool.inputSchema>,
+  input: BashToolInput,
   compoundCommandHasCd: boolean,
 ): PermissionResult {
   // Official 2.1.321 #1900: expand safe `"$PWD"` / `"$PWD/..."` to current cwd
@@ -2523,4 +2527,13 @@ export function checkReadOnlyGitRepositoryTrust(
   }
 
   return `Git would use a repository that Claude Code cannot match to this project or to one you trusted. Its settings can make git run programs. If you trust it, start Claude Code there once and accept the trust dialog, or name it with --add-dir at the start, which also loads its skills and commands. Its folder: "${checkoutRoot}"`
+}
+
+export function isBashCommandReadOnly(input: BashToolInput): boolean {
+  if (isNativeToolDisabledInThisProcess(BASH_TOOL_NAME)) {
+    return false
+  }
+  const compoundCommandHasCd = commandHasAnyCd(input.command)
+  const result = checkReadOnlyConstraints(input, compoundCommandHasCd)
+  return result.behavior === 'allow'
 }

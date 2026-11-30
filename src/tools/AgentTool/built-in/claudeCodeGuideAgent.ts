@@ -12,10 +12,7 @@ import { hasEmbeddedSearchTools } from 'src/utils/embeddedTools.js'
 import { getPlatform } from 'src/utils/platform.js'
 import { getSettings_DEPRECATED } from 'src/utils/settings/settings.js'
 import { findGitBashPathOrNull } from 'src/utils/windowsPaths.js'
-import type {
-  AgentDefinition,
-  BuiltInAgentDefinition,
-} from '../loadAgentsDir.js'
+import type { AgentDefinition, BuiltInAgentDefinition } from '../types.js'
 
 const CLAUDE_CODE_DOCS_MAP_URL =
   'https://code.claude.com/docs/en/claude_code_docs_map.md'

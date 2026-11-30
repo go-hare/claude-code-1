@@ -3,7 +3,6 @@ import * as React from 'react';
 import type { Message, ProgressMessage } from 'src/types/message.js';
 import { extractTag } from 'src/utils/messages.js';
 import type { ThemeName } from 'src/utils/theme.js';
-import type { z } from 'zod/v4';
 import { FallbackToolUseErrorMessage } from 'src/components/FallbackToolUseErrorMessage.js';
 
 import { HighlightedCode } from 'src/components/HighlightedCode.js';
@@ -13,9 +12,9 @@ import { Box, Text } from '@anthropic/ink';
 import { FilePathLink } from 'src/components/FilePathLink.js';
 import type { Tools } from 'src/Tool.js';
 import { getDisplayPath } from 'src/utils/file.js';
-import type { inputSchema, Output } from './NotebookEditTool.js';
+import type { Input, Output } from './types.js';
 
-export function getToolUseSummary(input: Partial<z.infer<ReturnType<typeof inputSchema>>> | undefined): string | null {
+export function getToolUseSummary(input: Partial<Input> | undefined): string | null {
   if (!input?.notebook_path) {
     return null;
   }
@@ -23,7 +22,7 @@ export function getToolUseSummary(input: Partial<z.infer<ReturnType<typeof input
 }
 
 export function renderToolUseMessage(
-  { notebook_path, cell_id, new_source, cell_type, edit_mode }: Partial<z.infer<ReturnType<typeof inputSchema>>>,
+  { notebook_path, cell_id, new_source, cell_type, edit_mode }: Partial<Input>,
   { verbose }: { verbose: boolean },
 ): React.ReactNode {
   // Official 2.1.326 #227 (`ee`): only require notebook_path so delete edits or
@@ -53,7 +52,7 @@ export function renderToolUseMessage(
 }
 
 export function renderToolUseRejectedMessage(
-  input: z.infer<ReturnType<typeof inputSchema>>,
+  input: Input,
   {
     verbose,
   }: {

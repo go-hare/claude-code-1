@@ -10,7 +10,23 @@ import { existsSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { clearSkillIndexCache } from '../skillSearch/localSearch.js'
 import type { LearnedSkillDraft } from './types.js'
-import { writeLearnedSkill } from './skillGenerator.js'
+
+export async function writeLearnedSkill(
+  draft: LearnedSkillDraft,
+): Promise<string> {
+  await mkdir(draft.outputPath, { recursive: true })
+  const filePath = join(draft.outputPath, 'SKILL.md')
+  await writeFile(filePath, draft.content, 'utf8')
+  clearSkillIndexCache()
+  try {
+    const { clearCommandsCache } = await import('../../commands.js')
+    clearCommandsCache()
+  } catch {
+    // Best effort: the next process will see the generated skill even if the
+    // in-process command cache cannot be cleared due to import timing.
+  }
+  return filePath
+}
 
 export type ExistingSkill = {
   name: string

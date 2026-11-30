@@ -8,7 +8,7 @@ import { TOOL_RESULTS_SUBDIR } from 'src/constants/toolResults.js'
 import { FILE_READ_TOOL_NAME } from '../../FileReadTool/constants.js'
 import { SEND_MESSAGE_TOOL_NAME } from '../../SendMessageTool/constants.js'
 import { WEB_FETCH_TOOL_NAME } from '../../WebFetchTool/prompt.js'
-import type { BuiltInAgentDefinition } from '../loadAgentsDir.js'
+import type { BuiltInAgentDefinition } from '../types.js'
 
 /** Official `lN`. */
 export const WEB_FETCH_AGENT_TYPE = 'web-fetch'

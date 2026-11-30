@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import { clearSkillIndexCache } from '../skillSearch/localSearch.js'
@@ -8,8 +8,11 @@ import {
   compareExistingArtifacts,
   scoreArtifactOverlap,
   type ExistingSkill,
+  writeLearnedSkill,
 } from './skillLifecycle.js'
 import type { LearnedSkillDraft, SkillLearningScope } from './types.js'
+
+export { writeLearnedSkill }
 
 export const DUPLICATE_SKILL_OVERLAP_THRESHOLD = 0.8
 const MAX_EVIDENCE_LINES_PER_APPEND = 20
@@ -141,23 +144,6 @@ export async function appendInstinctEvidenceToSkill(
   await writeFile(target.path, finalContent, 'utf8')
   clearSkillIndexCache()
   return target.path
-}
-
-export async function writeLearnedSkill(
-  draft: LearnedSkillDraft,
-): Promise<string> {
-  await mkdir(draft.outputPath, { recursive: true })
-  const filePath = join(draft.outputPath, 'SKILL.md')
-  await writeFile(filePath, draft.content, 'utf8')
-  clearSkillIndexCache()
-  try {
-    const { clearCommandsCache } = await import('../../commands.js')
-    clearCommandsCache()
-  } catch {
-    // Best effort: the next process will see the generated skill even if the
-    // in-process command cache cannot be cleared due to import timing.
-  }
-  return filePath
 }
 
 export function getLearnedSkillPath(

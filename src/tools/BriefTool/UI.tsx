@@ -10,7 +10,7 @@ import { getDisplayPath } from 'src/utils/file.js';
 import { formatFileSize } from 'src/utils/format.js';
 import { formatBriefTimestamp } from 'src/utils/formatBriefTimestamp.js';
 import { isUncPath } from 'src/utils/hooks/fileChangedWatcher.js';
-import type { Output } from './BriefTool.js';
+import type { Output } from './types.js';
 
 export function renderToolUseMessage(): React.ReactNode {
   return '';

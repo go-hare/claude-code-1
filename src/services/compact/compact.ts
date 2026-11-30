@@ -145,7 +145,23 @@ import {
   SUMMARY_DO_NOT_ANSWER_REMINDER,
   TOOL_RESULT_LEFT_OUT_PREFIX,
 } from './prompt.js'
-import { isLongContextCreditsRequiredMessage } from './reactiveCompact.js'
+
+/**
+ * v2.1.311 (#1227): Returns true when an API error message indicates
+ * long_context_credits_required (extra usage / usage credits required for long context).
+ */
+export function isLongContextCreditsRequiredMessage(
+  message: Message | null | undefined,
+): boolean {
+  if (message?.type !== 'assistant' || !message.isApiErrorMessage) return false
+  const msg = message as AssistantMessage
+  if (msg.apiError === 'long_context_credits_required') return true
+  return (
+    typeof msg.errorDetails === 'string' &&
+    (msg.errorDetails.includes('Extra usage is required for long context') ||
+      msg.errorDetails.includes('Usage credits are required for long context'))
+  )
+}
 
 export const POST_COMPACT_MAX_FILES_TO_RESTORE = 5
 export const POST_COMPACT_TOKEN_BUDGET = 50_000

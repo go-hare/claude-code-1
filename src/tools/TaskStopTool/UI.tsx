@@ -2,7 +2,7 @@ import React from 'react';
 import { MessageResponse } from 'src/components/MessageResponse.js';
 import { Text, stringWidth } from '@anthropic/ink';
 import { truncateToWidthNoEllipsis } from 'src/utils/format.js';
-import type { Output } from './TaskStopTool.js';
+import type { Output } from './types.js';
 
 export function renderToolUseMessage(): React.ReactNode {
   return '';

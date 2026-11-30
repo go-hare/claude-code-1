@@ -42,8 +42,7 @@ import {
   isDelegatedObservation,
 } from 'src/utils/agentContext.js'
 import { getBootstrapSession, RootSessionSlot } from 'src/utils/sessionHost.js'
-import { hasSharedProbeToolUseId } from '../ownership.js'
-import { un } from '../store.js'
+import { hasSharedProbeToolUseId, un } from '../store.js'
 
 /** densable Wu */
 export const Wu = '__artifactConsentAskCanReachUser'

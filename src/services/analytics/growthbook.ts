@@ -41,46 +41,22 @@ import {
   HostSlot,
   runWithSession,
 } from '../../utils/sessionHost.js'
-import {
-  type GitHubActionsMetadata,
-  getUserForGrowthBook,
-  resetUserCache,
-} from '../../utils/user.js'
+import { getUserForGrowthBook, resetUserCache } from '../../utils/user.js'
 import { registerAccountOnHoldGateReader } from '../../utils/accountOnHold.js'
 import { registerFileGateReader } from '../../utils/file.js'
 import { i_ } from '../../utils/toolSchemaCache.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { isTelemetryDisabled } from '../../utils/privacyLevel.js'
-import { isGatewayPolicyOrServerProcess } from './config.js'
 import {
-  is1PEventLoggingEnabled,
-  logGrowthBookExperimentTo1P,
-} from './firstPartyEventLogger.js'
+  isAnalyticsDisabled,
+  isGatewayPolicyOrServerProcess,
+} from './config.js'
+import {
+  emitGrowthBookExperimentTo1P,
+  type GrowthBookUserAttributes,
+} from './growthbookExperimentSink.js'
 
-/**
- * User attributes sent to GrowthBook for targeting.
- * Uses UUID suffix (not Uuid) to align with GrowthBook conventions.
- */
-export type GrowthBookUserAttributes = {
-  id: string
-  sessionId: string
-  deviceID: string
-  platform: 'win32' | 'darwin' | 'linux'
-  apiBaseUrlHost?: string
-  organizationUUID?: string
-  accountUUID?: string
-  userType?: string
-  subscriptionType?: string
-  rateLimitTier?: string
-  firstTokenTime?: number
-  email?: string
-  appVersion?: string
-  github?: GitHubActionsMetadata
-  /** densable GB cacheKeyAttributes / targeting. */
-  slackTagConnected?: boolean
-  atisPin?: string | boolean
-  ccrDerivedSurface?: string
-}
+export type { GrowthBookUserAttributes }
 
 type SavedFlagsSnapshot = {
   flags: Record<string, unknown>
@@ -514,7 +490,7 @@ function logExposureForFeature(
   const expData = state.experimentDataByFeature.get(feature)
   if (expData) {
     state.loggedExposures.add(feature)
-    logGrowthBookExperimentTo1P({
+    emitGrowthBookExperimentTo1P({
       experimentId: expData.experimentId,
       variationId: expData.variationId,
       userAttributes: getUserAttributes(),
@@ -868,7 +844,7 @@ export function isGrowthBookEnabled(): boolean {
   }
   // Tip: NODE_ENV=test and remaining analytics opt-outs (1P logger).
   // 3P/telemetry already covered above; this keeps test isolation.
-  return is1PEventLoggingEnabled()
+  return !isAnalyticsDisabled()
 }
 
 /**

@@ -9,7 +9,12 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import type * as TS from 'typescript'
-import type { ValidationError } from './validatePlugin.js'
+
+export type ValidationError = {
+  path: string
+  message: string
+  code?: string
+}
 
 const CORE_ENGINE_NOUNS_DEFAULT: readonly string[] = [
   'plugin',

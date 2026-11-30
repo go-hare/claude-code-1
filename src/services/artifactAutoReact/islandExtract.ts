@@ -6,8 +6,17 @@
  * spelling (bJr miss, DOM hit) → ambiguous. Nesting budget exceeded → ambiguous.
  */
 import { parse, type DefaultTreeAdapterMap } from 'parse5'
-import type { InteractionSchemaDoc } from './interactionSchemas.js'
 import { nestingBudgetExceeded } from './nestingBudget.js'
+
+export type InteractionSchemaDoc = {
+  format: number
+  name: string
+  island: string
+  key: string
+  maxEntries: number
+  fields: Record<string, unknown>
+  invariants: unknown[]
+}
 
 /** densable Szt / E$i */
 export const ISLAND_TOKEN_RE = /^[a-z0-9][a-z0-9-]{0,63}$/

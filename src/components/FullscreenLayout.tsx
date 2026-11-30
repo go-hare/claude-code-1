@@ -58,7 +58,7 @@ import { plural } from '../utils/stringUtils.js';
 import { isNullRenderingAttachment } from './messages/nullRenderingAttachments.js';
 import { ModalScroller } from './ModalScroller.js';
 import PromptInputFooterSuggestions, { type SuggestionItem } from './PromptInput/PromptInputFooterSuggestions.js';
-import type { StickyPrompt } from './VirtualMessageList.js';
+import type { StickyPrompt } from './stickyPromptTypes.js';
 import { getPanesState, subscribePanes } from '../utils/plugins/functionHooksModules.js';
 
 /** Rows of transcript context kept visible above the modal pane's ▔ divider. */
