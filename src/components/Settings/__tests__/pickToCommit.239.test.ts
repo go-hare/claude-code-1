@@ -5,10 +5,9 @@
  *   if(Rn.type==="enum"){ cycle Jt }
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
-import { join } from 'path'
+import { readConfigSourceTree } from './readConfigSourceTree.js'
 
-const source = readFileSync(join(import.meta.dir, '../Config.tsx'), 'utf8')
+const source = readConfigSourceTree()
 
 describe('densable 2.1.239 pickToCommit EnumPicker', () => {
   test('crossSessionInbound and IRn string+options set pickToCommit', () => {

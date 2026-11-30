@@ -19,6 +19,7 @@ import { AutoUpdater } from '../AutoUpdater.js';
 import { ChannelDowngradeDialog, type ChannelDowngradeChoice } from '../ChannelDowngradeDialog.js';
 import { NativeAutoUpdater } from '../NativeAutoUpdater.js';
 import { PackageManagerAutoUpdater } from '../PackageManagerAutoUpdater.js';
+import { readConfigSourceTree } from '../Settings/__tests__/readConfigSourceTree.js';
 
 function makeTtyPair() {
   const chunks: string[] = [];
@@ -347,7 +348,7 @@ describe('Auto-Update UI Alignment (2.1.328)', () => {
   });
 
   test('P1-1 + P1-5 + P2-2: Config.tsx displays rc as slow, uses saveAutoUpdatesChannelWithConfigSetHook in EnableAutoUpdates, and aligns disabled env copy', () => {
-    const configSrc = readFileSync(join(import.meta.dir, '../Settings/Config.tsx'), 'utf8');
+    const configSrc = readConfigSourceTree();
     expect(configSrc).toContain('formatAutoUpdatesChannelDisplay(settingsData?.autoUpdatesChannel)');
     expect(configSrc).toContain("Auto-updates are set by an environment variable and can't be changed here.");
 

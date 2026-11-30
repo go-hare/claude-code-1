@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs'
 import { describe, expect, test } from 'bun:test'
+import { readPromptInputSourceTree } from '../../src/components/PromptInput/__tests__/readPromptInputSourceTree.js'
 
 /**
  * densable 2.1.222 #21 removed the ULTRAPLAN compile flag.
@@ -35,7 +36,6 @@ describe('densable 2.1.222 #21 ultraplan compile flag cut; 2.1.289 BZt slash', (
   test('product surfaces do not gate on feature(ULTRAPLAN)', async () => {
     const files = [
       'src/utils/processUserInput/processUserInput.ts',
-      'src/components/PromptInput/PromptInput.tsx',
       'src/screens/REPL.tsx',
       'src/components/permissions/ExitPlanModePermissionRequest/ExitPlanModePermissionRequest.tsx',
     ]
@@ -43,6 +43,7 @@ describe('densable 2.1.222 #21 ultraplan compile flag cut; 2.1.289 BZt slash', (
       const text = await Bun.file(f).text()
       expect(text).not.toContain("feature('ULTRAPLAN')")
     }
+    expect(readPromptInputSourceTree()).not.toContain("feature('ULTRAPLAN')")
   })
 
   test('ultracode/ultrareview keyword helpers survive in workflowKeyword.ts', async () => {

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import * as React from 'react'
 import { ModalScroller } from '../../../../../../src/components/ModalScroller.js'
+import { readPromptInputSourceTree } from '../../../../../../src/components/PromptInput/__tests__/readPromptInputSourceTree.js'
 import type { Message } from '../../../../../../src/types/message.js'
 import {
   appendTranscriptMessage,
@@ -988,10 +989,7 @@ describe('Engine 2 Ink & UI Hardening (2.1.331)', () => {
     })
 
     test('PromptInput & REPL render-body side effects and transcript cleanup invariants', () => {
-      const promptSrc = readFileSync(
-        join(REPO_ROOT, 'src/components/PromptInput/PromptInput.tsx'),
-        'utf8',
-      )
+      const promptSrc = readPromptInputSourceTree()
       expect(promptSrc).toContain('const MAX_REMOVED_PASTED_CONTENTS = 10')
       expect(promptSrc).toContain('removedPastedContentsOrderRef')
       expect(promptSrc).toContain('const onImagePaste = useCallback(')

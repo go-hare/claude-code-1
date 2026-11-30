@@ -7,14 +7,10 @@
  * (247 had `ro(!1)` / setHelpOpen only; no exit-hint clear).
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
-import { join } from 'path'
 import { dismissExitHintIfShowing } from '../dismissExitHintIfShowing.js'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
-const promptSrc = readFileSync(
-  join(import.meta.dir, '../PromptInput.tsx'),
-  'utf8',
-)
+const promptSrc = readPromptInputSourceTree()
 
 describe('densable 2.1.248 #29 a9 Vr exit-hint clear', () => {
   test('gold Vr: show true → {show:false} (drops key)', () => {

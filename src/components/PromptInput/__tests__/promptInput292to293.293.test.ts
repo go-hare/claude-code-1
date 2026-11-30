@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   applyPluginAutocompleteReplacement,
@@ -91,10 +91,17 @@ describe('Wave 4B #196, #262, #310, #312, #314, #315, #316, #384 alignments', ()
   })
 
   test('#312 AgentView passes onTransientReadError to listAllJobs', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../../../screens/AgentView.tsx'),
-      'utf-8',
-    )
+    const agentViewDir = join(import.meta.dir, '../../../screens/agentView')
+    const src = [
+      readFileSync(
+        join(import.meta.dir, '../../../screens/AgentView.tsx'),
+        'utf-8',
+      ),
+      ...readdirSync(agentViewDir)
+        .filter(f => f.endsWith('.ts') || f.endsWith('.tsx'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf-8')),
+    ].join('\n')
     expect(src).toContain('onTransientReadError')
     expect(src).toContain('if (transientReadError) return;')
   })

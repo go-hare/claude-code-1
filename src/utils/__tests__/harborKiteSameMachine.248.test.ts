@@ -11,6 +11,7 @@ import { readFileSync } from 'fs'
 import { join } from 'path'
 
 import { isHarborKiteEnabled } from '../teleport/cloudPeerAccess.js'
+import { readConfigSourceTree } from '../../components/Settings/__tests__/readConfigSourceTree.js'
 
 const ENV_KEY = 'CLAUDE_CODE_HARBOR_KITE'
 const savedHarbor = process.env[ENV_KEY]
@@ -19,16 +20,10 @@ const peerSrc = readFileSync(
   join(import.meta.dir, '../teleport/cloudPeerAccess.ts'),
   'utf8',
 )
-const configSrc = readFileSync(
-  join(import.meta.dir, '../../components/Settings/Config.tsx'),
-  'utf8',
-)
+const configSrc = readConfigSourceTree()
 const setupSrc = readFileSync(join(import.meta.dir, '../../setup.ts'), 'utf8')
 const cloudHopSrc = readFileSync(
-  join(
-    import.meta.dir,
-    '../../../packages/builtin-tools/src/tools/SendMessageTool/cloudHop.ts',
-  ),
+  join(import.meta.dir, '../../../src/tools/SendMessageTool/cloudHop.ts'),
   'utf8',
 )
 

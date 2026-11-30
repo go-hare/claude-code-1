@@ -11,6 +11,7 @@
  *   PromptInput empty Esc: if(!FW()){if(queue.some(x4)) pop; return}; if(msgs&&!input&&!loading) doublePress→selector
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   clearCommandQueue,
   enqueue,
@@ -111,12 +112,7 @@ describe('esc-esc idle+bg rewind (2.1.216 #12 densable Opu/x4)', () => {
   })
 
   test('PromptInput empty Esc path still gates on isQueuedCommandEditable', async () => {
-    const { readFileSync } = await import('fs')
-    const { join } = await import('path')
-    const src = readFileSync(
-      join(import.meta.dir, '../../components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toContain('isQueuedCommandEditable')
     expect(src).toContain('doublePressEscFromEmpty')
     expect(src).toContain('onShowMessageSelector')

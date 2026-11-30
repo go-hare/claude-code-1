@@ -1,12 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readConfigSourceTree } from './readConfigSourceTree.js'
 
 const settingsSrc = readFileSync(
   join(import.meta.dir, '../Settings.tsx'),
   'utf8',
 )
-const configSrc = readFileSync(join(import.meta.dir, '../Config.tsx'), 'utf8')
+const configSrc = readConfigSourceTree()
 const statusSrc = readFileSync(join(import.meta.dir, '../Status.tsx'), 'utf8')
 const statusUtilSrc = readFileSync(
   join(import.meta.dir, '../../../utils/status.tsx'),

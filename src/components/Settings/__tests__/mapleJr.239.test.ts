@@ -7,9 +7,14 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
-import { join } from 'path'
+import { resolve } from 'path'
+import { readConfigSourceTree } from './readConfigSourceTree.js'
 
-const source = readFileSync(join(import.meta.dir, '../Config.tsx'), 'utf8')
+const source = readConfigSourceTree()
+const keyboardSource = readFileSync(
+  resolve(import.meta.dir, '../config/useConfigKeyboard.tsx'),
+  'utf8',
+)
 
 describe('densable 2.1.239 maple-sundial Jr', () => {
   test('Jr is maple + managedEnum showExternalIncludesDialog + approved', () => {
@@ -21,14 +26,14 @@ describe('densable 2.1.239 maple-sundial Jr', () => {
   })
 
   test('Jr toggle records decline then clears w (no ExternalIncludes submenu)', () => {
-    const jr = source.indexOf('isMapleJrExternalIncludes(setting)')
-    const submenu = source.indexOf("setShowSubmenu('ExternalIncludes')")
+    const jr = keyboardSource.indexOf('isMapleJrExternalIncludes(setting)')
+    const submenu = keyboardSource.indexOf("setShowSubmenu('ExternalIncludes')")
     expect(jr).toBeGreaterThan(-1)
     expect(submenu).toBeGreaterThan(jr)
-    expect(source).toContain(
+    expect(keyboardSource).toContain(
       "recordExternalIncludesDecision(false, 'config_toggle', context)",
     )
-    expect(source).toContain('setExternalIncludesApproved(false)')
+    expect(keyboardSource).toContain('setExternalIncludesApproved(false)')
   })
 
   test('pointer covers pickToCommit enums and non-Jr managedEnums', () => {

@@ -4,6 +4,7 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { stringWidth, type DOMElement } from '@anthropic/ink'
+import { readPromptInputSourceTree } from '../PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   leftoverChromeLatch,
   leftoverChromeQ,
@@ -557,9 +558,7 @@ describe('densable 2.1.289 leftover Pe SR', () => {
   })
 
   test('PromptInput leftover host pins leftover columns, not yoga 100%', async () => {
-    const src = await Bun.file(
-      new URL('../PromptInput/PromptInput.tsx', import.meta.url),
-    ).text()
+    const src = readPromptInputSourceTree()
     const host = src.indexOf('{...(hostBlocksKeys')
     expect(host).toBeGreaterThan(0)
     const hostEnd = src.indexOf('<PromptInputModeIndicator', host)

@@ -4,6 +4,7 @@
 import { describe, expect, test, beforeEach } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   clearLegacyDialogFocus,
   getDialogSuppressReason,
@@ -230,10 +231,7 @@ describe('REPL densable uQc sync', () => {
     expect(replSrc).toContain('hostPermissionOpen')
     expect(replSrc).toContain('const isPaused = viewingAgentTaskId != null')
     expect(replSrc).not.toContain("focusedInputDialog === 'tool-permission'")
-    const promptSrc = readFileSync(
-      join(import.meta.dir, '../../components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const promptSrc = readPromptInputSourceTree()
     expect(promptSrc).toContain('useHasBlockingOpenDialogs')
     expect(promptSrc).toContain('hostBlocksKeys')
   })

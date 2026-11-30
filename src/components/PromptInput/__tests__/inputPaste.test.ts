@@ -7,6 +7,7 @@ import {
   mergePastedContentsDualWrite,
   resolveSubmitInputFromLive,
 } from '../inputPaste.js'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
 function image(id: number): PastedContent {
   return {
@@ -135,10 +136,7 @@ describe('resolveSubmitInputFromLive', () => {
   // next keystroke does not rebuild from a stale empty liveValueRef and wipe the pill.
   // Windows: Bun.file(import.meta.url).pathname prefixes a leading `/`.
   test('source: PromptInput passes liveInputRef/cursorOffsetRef into TextInput', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toMatch(/liveValueRef:\s*liveInputRef/)
     expect(src).toMatch(/liveOffsetRef:\s*cursorOffsetRef/)
   })
@@ -157,10 +155,7 @@ describe('resolveSubmitInputFromLive', () => {
   // instead of submitting [Image #N]. Insert clears the footer. Enter on a
   // still-selected pill opens the panel and does not submit the draft.
   test('source: insertTextAtCursor clears footerSelection on paste', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toMatch(/function insertTextAtCursor/)
     expect(src).toMatch(
       /footerSelection === null[\s\S]*?footerSelection: null[\s\S]*?trackAndSetInput\(newInput\)/,
@@ -168,10 +163,7 @@ describe('resolveSubmitInputFromLive', () => {
   })
 
   test('source: footer:openSelected opens the pill and does not submit a draft', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     const start = src.indexOf("'footer:openSelected': () => {")
     expect(start).toBeGreaterThan(0)
     const body = src.slice(start, start + 1600)
@@ -181,10 +173,7 @@ describe('resolveSubmitInputFromLive', () => {
   })
 
   test('source: leftover \\n does not type-to-exit the footer pill', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toMatch(/char !== '\\n'/)
     expect(src).toMatch(
       /viewSelectionMode === 'selecting-agent'[\s\S]*?return false/,
@@ -195,10 +184,7 @@ describe('resolveSubmitInputFromLive', () => {
   // Defense in depth: even if openSelected still races into onSubmit with
   // footerSelection set, do not early-return when the box has a live draft.
   test('source: onSubmit does not swallow Enter when footer selected with draft', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toMatch(
       /const hasDraft = inputParam\.trim\(\) !== '' \|\| hasImages/,
     )

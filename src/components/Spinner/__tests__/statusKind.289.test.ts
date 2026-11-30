@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { formatDuration } from '../../../utils/format.js'
+import { readPromptInputSourceTree } from '../../PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   advanceSpinnerToolWindow,
   cosinePulse,
@@ -241,10 +242,7 @@ describe('densable 2.1.289 Je extras', () => {
     )
     expect(repl).not.toContain('BackgroundAgentSelector')
     expect(repl).not.toContain('shift+↓ to manage background agents')
-    const prompt = readFileSync(
-      join(import.meta.dir, '../../PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const prompt = readPromptInputSourceTree()
     expect(prompt).not.toContain("'bg_agent'")
     expect(prompt).not.toContain('BackgroundAgentSelector')
     expect(prompt).not.toContain('selectedBgAgentIndex')

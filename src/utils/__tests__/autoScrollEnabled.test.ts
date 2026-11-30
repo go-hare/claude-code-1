@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { join } from 'node:path'
 import { GLOBAL_CONFIG_KEYS, resolveAutoScrollEnabled } from '../config.js'
+import { readConfigSourceTree } from '../../components/Settings/__tests__/readConfigSourceTree.js'
 
 describe('autoScrollEnabled (densable sp default true)', () => {
   test('resolve: settings false wins over global true', () => {
@@ -38,9 +39,7 @@ describe('autoScrollEnabled (densable sp default true)', () => {
   })
 
   test('Config UI dual-writes settings + global (fullscreen)', async () => {
-    const src = await Bun.file(
-      join(import.meta.dir, '../../components/Settings/Config.tsx'),
-    ).text()
+    const src = readConfigSourceTree()
     const idx = src.indexOf("id: 'autoScroll'")
     expect(idx).toBeGreaterThan(0)
     const slice = src.slice(idx, idx + 1200)
@@ -55,9 +54,7 @@ describe('autoScrollEnabled (densable sp default true)', () => {
   })
 
   test('formattedChanges emits Enabled/Disabled auto-scroll after auto-compact', async () => {
-    const src = await Bun.file(
-      join(import.meta.dir, '../../components/Settings/Config.tsx'),
-    ).text()
+    const src = readConfigSourceTree()
     const compact = src.indexOf("Disabled'} auto-compact")
     const scroll = src.indexOf("Disabled'} auto-scroll")
     expect(compact).toBeGreaterThan(0)

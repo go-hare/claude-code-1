@@ -19,6 +19,7 @@ import Ink from '../../../packages/@ant/ink/src/core/ink.js';
 import Output from '../../../packages/@ant/ink/src/core/output.js';
 import { computeUnseenDivider } from '../FullscreenLayout.js';
 import { useYogaMeasure } from '../PluginRasterPanes.js';
+import { readConfigSourceTree } from '../Settings/__tests__/readConfigSourceTree.js';
 import { ScrollPin } from '../../utils/scrollPin.js';
 import { TranscriptStore } from '../../utils/transcriptStore.js';
 import {
@@ -888,7 +889,7 @@ describe('UI 2.1.328 1:1 alignment fixes', () => {
     expect(query).not.toContain('createCacheWarningMessage');
     expect(query).not.toContain('shouldShowCacheWarning');
     expect(query).not.toContain('cacheWarning.js');
-    const config = readFileSync(join(import.meta.dir, '../Settings/Config.tsx'), 'utf8');
+    const config = readConfigSourceTree();
     expect(config).not.toContain('cacheWarningEnabled');
     const utility = readFileSync(join(import.meta.dir, '../../utils/cacheWarning.ts'), 'utf8');
     expect(utility).not.toContain('cache_warning');

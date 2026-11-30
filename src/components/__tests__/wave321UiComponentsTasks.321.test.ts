@@ -11,15 +11,13 @@ import {
   createConfirmStreamGuard,
 } from '../ConfirmSelect.js'
 import { shouldCompensateHeightShrinkage } from '../VirtualMessageList.js'
+import { readConfigSourceTree } from '../Settings/__tests__/readConfigSourceTree.js'
 
 const ROOT = join(import.meta.dir, '..', '..', '..')
 
 describe('Wave 321 Group 4 — Components, REPL, Tasks & Skills Alignments', () => {
   test('#1856: Settings/Config supports Auto (default) derivation and isDefaultValue', () => {
-    const src = readFileSync(
-      join(ROOT, 'src/components/Settings/Config.tsx'),
-      'utf8',
-    )
+    const src = readConfigSourceTree()
     expect(src).toContain('isDefaultValue?: boolean')
     expect(src).toContain('derivedDefaultPermissionIsAuto')
     expect(src).toContain("isDefaultValue ? ' (default)' : ''")
@@ -168,10 +166,7 @@ describe('Wave 321 Group 4 — Components, REPL, Tasks & Skills Alignments', () 
       join(ROOT, 'src/components/ModelPicker.tsx'),
       'utf8',
     )
-    const configSrc = readFileSync(
-      join(ROOT, 'src/components/Settings/Config.tsx'),
-      'utf8',
-    )
+    const configSrc = readConfigSourceTree()
     expect(pickerSrc).toContain('modelDisplayString(currentModel)')
     expect(configSrc).toContain('modelDisplayString(mainLoopModel)')
   })

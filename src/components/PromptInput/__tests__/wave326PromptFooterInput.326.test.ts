@@ -10,6 +10,7 @@ import {
 } from '../PromptInputFooterLeftSide.js'
 import { computeClassicQueuedMaxRows } from '../PromptInputQueuedCommands.js'
 import { getFailedRequestPlaceholder } from '../usePromptInputPlaceholder.js'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
 const ROOT = join(import.meta.dir, '../../../..')
 
@@ -189,10 +190,7 @@ describe('Wave 326 Group 4B — PromptInput / Footer / Hooks', () => {
 
     // #284 & #147: PromptInput keeps stable 2-Box depth across bottomMoreBorderText
     // and clears removedPastedContentsRef on submit & /clear
-    const promptInputSrc = readFileSync(
-      join(ROOT, 'src/components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const promptInputSrc = readPromptInputSourceTree()
     expect(promptInputSrc).not.toContain(') : bottomMoreBorderText ? (')
     expect(promptInputSrc).toContain('removedPastedContentsRef.current = {}')
   })

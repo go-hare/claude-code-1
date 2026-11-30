@@ -3,14 +3,11 @@
  * ↑ restores the stash, not that leftover.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-
-const PROMPT = join(import.meta.dir, '../PromptInput.tsx')
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
 describe('densable 2.1.289 stash clears Ctrl+C hold', () => {
   test('handleStash calls clearHeldClearedDraft before pushing', () => {
-    const src = readFileSync(PROMPT, 'utf8')
+    const src = readPromptInputSourceTree()
     const start = src.indexOf('const handleStash = useCallback')
     expect(start).toBeGreaterThan(0)
     const body = src.slice(start, start + 900)

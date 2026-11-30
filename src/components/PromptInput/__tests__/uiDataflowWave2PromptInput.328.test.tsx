@@ -12,6 +12,7 @@ import { type AppState, getDefaultAppState } from '../../../state/AppStateStore.
 import { createStore } from '../../../state/store.js';
 import type { PastedContent } from '../../../utils/config.js';
 import { useMaybeTruncateInput } from '../useMaybeTruncateInput.js';
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js';
 
 const ROOT = join(import.meta.dir, '../../../..');
 
@@ -133,7 +134,7 @@ describe('UI Data-Flow Wave 2 — PromptInput / History / Typeahead / Truncation
   });
 
   test('P0-D2-1, P0-D4-1, P1-D1-6, P1-D2-1, P1-D2-5, P2-D1-17, P2-D2-15, P2-D2-17: PromptInput & QuestionView invariants', () => {
-    const promptSrc = readFileSync(join(ROOT, 'src/components/PromptInput/PromptInput.tsx'), 'utf8');
+    const promptSrc = readPromptInputSourceTree();
 
     // P0-D2-1 & P1-7: empty/queueEditIndex/named_agent chat:sendNow passes sendQueuedOnly: true
     expect(promptSrc).toContain(

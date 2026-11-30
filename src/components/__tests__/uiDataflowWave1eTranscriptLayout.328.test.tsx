@@ -20,10 +20,8 @@ import { DialogStoreProvider } from '../../dialog/DialogStoreContext.js';
 import { createDialogStore } from '../../dialog/dialogStore.js';
 import { HOST_PARKED_TYPING_QUESTION } from '../../dialog/hostPark.js';
 import { PERMISSION_EXIT_PLAN_MODE_V2_KIND } from '../../dialog/specs/permissionKinds.js';
-import type { BashEditDiff } from '../../../packages/builtin-tools/src/tools/BashTool/bashEditDiff.js';
-import BashToolResultMessage, {
-  resetFirstExplainedDiff,
-} from '../../../packages/builtin-tools/src/tools/BashTool/BashToolResultMessage.js';
+import type { BashEditDiff } from '../../../src/tools/BashTool/bashEditDiff.js';
+import BashToolResultMessage, { resetFirstExplainedDiff } from '../../../src/tools/BashTool/BashToolResultMessage.js';
 import {
   getCwdState,
   getSessionId,
@@ -800,10 +798,7 @@ describe('Wave 1E Domain 3 — Transcript, VirtualList, ScrollPin, Layout, Queue
     expect(callIdx).toBeGreaterThan(effectIdx);
 
     // BashToolResultMessage uses WeakRef (not strong singleton) and supports resetFirstExplainedDiff
-    const bashResultSrc = readFileSync(
-      join(ROOT, 'packages/builtin-tools/src/tools/BashTool/BashToolResultMessage.tsx'),
-      'utf8',
-    );
+    const bashResultSrc = readFileSync(join(ROOT, 'src/tools/BashTool/BashToolResultMessage.tsx'), 'utf8');
     expect(bashResultSrc).toContain('WeakRef<BashEditDiff>');
     expect(bashResultSrc).not.toContain('let firstExplainedDiff: BashEditDiff | null = null');
 

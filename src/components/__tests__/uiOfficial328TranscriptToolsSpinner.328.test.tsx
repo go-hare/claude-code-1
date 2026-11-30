@@ -7,20 +7,18 @@ import { marked, type Token } from 'marked';
 import React from 'react';
 import { color, instances, ThemeProvider, wrappedRender as render } from '@anthropic/ink';
 import { cellAt, type Screen, type StylePool } from '../../../packages/@ant/ink/src/core/screen.js';
-import BashToolResultMessage, {
-  resetFirstExplainedDiff,
-} from '../../../packages/builtin-tools/src/tools/BashTool/BashToolResultMessage.js';
-import { renderToolUseErrorMessage as renderFileEditError } from '../../../packages/builtin-tools/src/tools/FileEditTool/UI.js';
-import { renderToolUseErrorMessage as renderFileReadError } from '../../../packages/builtin-tools/src/tools/FileReadTool/UI.js';
+import BashToolResultMessage, { resetFirstExplainedDiff } from '../../../src/tools/BashTool/BashToolResultMessage.js';
+import { renderToolUseErrorMessage as renderFileEditError } from '../../../src/tools/FileEditTool/UI.js';
+import { renderToolUseErrorMessage as renderFileReadError } from '../../../src/tools/FileReadTool/UI.js';
 import {
   renderToolResultMessage as renderFileWriteResult,
   renderToolUseErrorMessage as renderFileWriteError,
-} from '../../../packages/builtin-tools/src/tools/FileWriteTool/UI.js';
-import { renderToolResultMessage as renderMcpResult } from '../../../packages/builtin-tools/src/tools/MCPTool/UI.js';
+} from '../../../src/tools/FileWriteTool/UI.js';
+import { renderToolResultMessage as renderMcpResult } from '../../../src/tools/MCPTool/UI.js';
 import {
   renderToolResultMessage as renderWebSearchResult,
   renderToolUseProgressMessage as renderWebSearchProgress,
-} from '../../../packages/builtin-tools/src/tools/WebSearchTool/UI.js';
+} from '../../../src/tools/WebSearchTool/UI.js';
 import { TEARDROP_ASTERISK } from '../../constants/figures.js';
 import { SPINNER_VERBS } from '../../constants/spinnerVerbs.js';
 import { API_ERROR_MESSAGE_PREFIX } from '../../services/api/errors.js';
@@ -523,7 +521,7 @@ describe('Official 2.1.328 UI alignment — Worker U3 (Transcript, Markdown, Spi
       expect(writeReplaced.text).not.toContain('— previous content replaced');
       expect(writeReplaced.text).not.toContain('+0 lines');
 
-      const writeUiSrc = readFileSync(join(ROOT, 'packages/builtin-tools/src/tools/FileWriteTool/UI.tsx'), 'utf8');
+      const writeUiSrc = readFileSync(join(ROOT, 'src/tools/FileWriteTool/UI.tsx'), 'utf8');
       expect(writeUiSrc).toContain('<FilePathLink filePath={filePath}>');
       expect(writeUiSrc).toContain('{!verbose && hiddenLines > 0 && (');
     });
@@ -605,10 +603,7 @@ describe('Official 2.1.328 UI alignment — Worker U3 (Transcript, Markdown, Spi
       expect(diffRes.text).toContain('/tmp/a.ts');
       expect(diffRes.text).toContain('+2 more');
 
-      const bashUiSrc = readFileSync(
-        join(ROOT, 'packages/builtin-tools/src/tools/BashTool/BashToolResultMessage.tsx'),
-        'utf8',
-      );
+      const bashUiSrc = readFileSync(join(ROOT, 'src/tools/BashTool/BashToolResultMessage.tsx'), 'utf8');
       expect(bashUiSrc).toContain('color="diffAddedWord"');
       expect(bashUiSrc).toContain('color="diffRemovedWord"');
       expect(bashUiSrc).toContain('<FilePathLink key={filePath} filePath={filePath}>');

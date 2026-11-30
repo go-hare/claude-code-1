@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
+import { readConfigSourceTree } from '../../components/Settings/__tests__/readConfigSourceTree.js'
 import { LEFT_ARROW_STOPPED_TURN_TOAST } from '../leftArrowConfirm.js'
 
 describe('2.1.292-2.1.296 REPL / LeftArrow / Cancel / Config / PromptInput', () => {
@@ -16,14 +18,8 @@ describe('2.1.292-2.1.296 REPL / LeftArrow / Cancel / Config / PromptInput', () 
     join(import.meta.dir, '../../hooks/useCancelRequest.ts'),
     'utf8',
   )
-  const configSrc = readFileSync(
-    join(import.meta.dir, '../../components/Settings/Config.tsx'),
-    'utf8',
-  )
-  const promptSrc = readFileSync(
-    join(import.meta.dir, '../../components/PromptInput/PromptInput.tsx'),
-    'utf8',
-  )
+  const configSrc = readConfigSourceTree()
+  const promptSrc = readPromptInputSourceTree()
 
   test('#211 /resume restores plan mode via preparePlanModeRestoreOnInteractiveResume', () => {
     expect(replSrc).toContain('preparePlanModeRestoreOnInteractiveResume')

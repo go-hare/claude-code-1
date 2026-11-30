@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { FileEditTool } from '../../../../packages/builtin-tools/src/tools/FileEditTool/FileEditTool.js'
+import { FileEditTool } from '../../../../src/tools/FileEditTool/FileEditTool.js'
 import {
   getIsInteractive,
   getOriginalCwd,

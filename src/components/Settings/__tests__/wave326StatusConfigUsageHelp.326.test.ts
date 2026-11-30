@@ -13,6 +13,7 @@ import {
 import { rewriteSlashHelpInvocation } from '../../../utils/processUserInput/processSlashCommand.js'
 import { formatConfigOnOffValue } from '../Config.js'
 import { shouldShowPlanLimitsFirst } from '../Usage.js'
+import { readConfigSourceTree } from './readConfigSourceTree.js'
 
 function makeBuiltinCmd(
   name: string,
@@ -60,10 +61,7 @@ describe('Wave 326 Group 4D: Status / Config / Usage / Skills / Help / Model / E
     expect(formatConfigOnOffValue('default')).toBe('default')
     expect(formatConfigOnOffValue('true', true)).toBe('true')
 
-    const configSrc = readFileSync(
-      join(import.meta.dir, '../Config.tsx'),
-      'utf8',
-    )
+    const configSrc = readConfigSourceTree()
     const tipsBlock = configSrc.slice(
       configSrc.indexOf("id: 'tips'"),
       configSrc.indexOf("id: 'tips'") + 500,

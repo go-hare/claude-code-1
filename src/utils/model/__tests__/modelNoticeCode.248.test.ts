@@ -7,6 +7,7 @@ import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import chalk from 'chalk'
 import { hasMarkdownSyntax } from '../../../components/Markdown.js'
+import { readPromptInputSourceTree } from '../../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   $Ie,
   Dv,
@@ -43,10 +44,7 @@ const messagesSrc = [
     .sort()
     .map(f => readFileSync(join(messagesDir, f), 'utf8')),
 ].join('\n')
-const promptSrc = readFileSync(
-  join(import.meta.dir, '../../../components/PromptInput/PromptInput.tsx'),
-  'utf8',
-)
+const promptSrc = readPromptInputSourceTree()
 const stdoutSrc = readFileSync(
   join(
     import.meta.dir,

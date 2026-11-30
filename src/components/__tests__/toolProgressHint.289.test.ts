@@ -7,10 +7,7 @@ const hint = readFileSync(
   'utf8',
 )
 const bashUi = readFileSync(
-  join(
-    import.meta.dir,
-    '../../../packages/builtin-tools/src/tools/BashTool/UI.tsx',
-  ),
+  join(import.meta.dir, '../../../src/tools/BashTool/UI.tsx'),
   'utf8',
 )
 const session = readFileSync(

@@ -1,6 +1,4 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
-import { join } from 'path'
 import type { InProcessTeammateTaskState } from '../../../tasks/InProcessTeammateTask/types.js'
 import type { LocalAgentTaskState } from '../../../tasks/LocalAgentTask/LocalAgentTask.js'
 import type { TaskState } from '../../../tasks/types.js'
@@ -11,6 +9,7 @@ import {
   viewedAgentNameForPlaceholder,
   viewedTeammateOrLocalAgent,
 } from '../viewedAgent.js'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
 function localAgent(
   id: string,
@@ -115,10 +114,7 @@ describe('viewed local agent placeholder (251 #51 dKe)', () => {
   })
 
   test('PromptInput uses the helper for viewingAgentName', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toContain('viewedAgentNameForPlaceholder(')
     expect(src).toContain('resolveViewedTask(')
     expect(src).not.toContain(

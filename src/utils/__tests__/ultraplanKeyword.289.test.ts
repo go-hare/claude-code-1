@@ -8,13 +8,10 @@ import {
   hasUltraplanKeyword,
   stampSlashNameOnlyPastedGaps,
 } from '../ultraplanKeyword.js'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 
 const SRC = join(import.meta.dir, '../ultraplanKeyword.ts')
 const SUBMIT = join(import.meta.dir, '../handlePromptSubmit.ts')
-const PROMPT = join(
-  import.meta.dir,
-  '../../components/PromptInput/PromptInput.tsx',
-)
 
 describe('densable 2.1.289 ultraplan C$t screening', () => {
   test('C$t hits typed ultraplan; skips path-like', () => {
@@ -84,7 +81,7 @@ describe('densable 2.1.289 ultraplan C$t screening', () => {
     const submit = readFileSync(SUBMIT, 'utf8')
     expect(submit).toContain('stampSlashNameOnlyPastedGaps')
     expect(submit).toContain('isUltraplanProductEnabled()')
-    const prompt = readFileSync(PROMPT, 'utf8')
+    const prompt = readPromptInputSourceTree()
     expect(prompt).toContain('stampSlashNameOnlyPastedGaps')
     expect(submit).toContain('hasUltraplanKeyword')
     expect(submit).toContain('kn || drainOnlyIdleHooks')

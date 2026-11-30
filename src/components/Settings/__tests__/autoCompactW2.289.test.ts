@@ -7,8 +7,9 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readConfigSourceTree } from './readConfigSourceTree.js'
 
-const config = readFileSync(join(import.meta.dir, '../Config.tsx'), 'utf8')
+const config = readConfigSourceTree()
 const gate = readFileSync(
   join(import.meta.dir, '../../../services/compact/autoCompact.ts'),
   'utf8',

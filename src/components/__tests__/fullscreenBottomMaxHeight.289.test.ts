@@ -1,14 +1,11 @@
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, test } from 'bun:test'
+import { readPromptInputSourceTree } from '../PromptInput/__tests__/readPromptInputSourceTree.js'
 
 const LAYOUT = join(
   fileURLToPath(new URL('.', import.meta.url)),
   '../FullscreenLayout.tsx',
-)
-const PROMPT = join(
-  fileURLToPath(new URL('.', import.meta.url)),
-  '../PromptInput/PromptInput.tsx',
 )
 const REPL = join(
   fileURLToPath(new URL('.', import.meta.url)),
@@ -55,7 +52,7 @@ describe('densable 2.1.289 tot Ne bottom chrome', () => {
   })
 
   test('PromptInput maxVisibleLines uses promptChromeBudget + multi-row status line budget', async () => {
-    const src = await Bun.file(PROMPT).text()
+    const src = readPromptInputSourceTree()
     expect(src).toContain('const PROMPT_FOOTER_LINES = 5')
     expect(src).toContain(
       'Math.max(3, (promptChromeBudget ?? Math.floor(rows / 2)) - (PROMPT_FOOTER_LINES + extraStatusLineRows))',

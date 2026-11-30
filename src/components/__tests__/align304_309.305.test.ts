@@ -15,6 +15,7 @@ import {
   selectWaitingTranscriptMessages,
 } from '../messages/WaitingTranscriptMessages.js'
 import type { QueuedCommand } from '../../types/textInputTypes.js'
+import { readConfigSourceTree } from '../Settings/__tests__/readConfigSourceTree.js'
 
 describe('Components 2.1.304–2.1.309 alignment', () => {
   test('#965 ApproveApiKey and Config wire refreshPolicyLimits on API key approval/toggle', () => {
@@ -23,10 +24,7 @@ describe('Components 2.1.304–2.1.309 alignment', () => {
       'utf8',
     )
     expect(approveSrc).toContain('refreshPolicyLimits()')
-    const configSrc = readFileSync(
-      join(import.meta.dir, '../Settings/Config.tsx'),
-      'utf8',
-    )
+    const configSrc = readConfigSourceTree()
     expect(configSrc).toContain('refreshPolicyLimits()')
   })
 

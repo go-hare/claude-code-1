@@ -22,6 +22,7 @@ import {
   ULTRACODE_SHIMMER_INTERVAL_MS,
 } from '../PromptInput.js';
 import { FooterRightIndicators, formatFooterSessionModeLabels } from '../PromptInputFooter.js';
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js';
 import {
   BackgroundCountPill,
   doesClassicCycleHintFitRow,
@@ -546,7 +547,7 @@ describe('Official 2.1.328 UI Alignment — PromptInput, Footer, Notifications &
       expect(plainCombined).toContain('ultracode  ');
       expect(plainCombined).toContain('  ◐ medium · /effort ');
 
-      const promptSrc = readFileSync(join(ROOT, 'src/components/PromptInput/PromptInput.tsx'), 'utf8');
+      const promptSrc = readPromptInputSourceTree();
       expect(promptSrc).toContain('function useSteppedEffortTag(');
       expect(promptSrc).toContain('function useUltracodeShimmerIndex(');
       expect(promptSrc).toContain("current?.key === 'effort-level'");
@@ -631,7 +632,7 @@ describe('Official 2.1.328 UI Alignment — PromptInput, Footer, Notifications &
   // ── Item 4: External editor banner copy ───────────────────────────────────
 
   test('Item 4: external editor banner uses official "Save and close the editor to continue…"', () => {
-    const promptSrc = readFileSync(join(ROOT, 'src/components/PromptInput/PromptInput.tsx'), 'utf8');
+    const promptSrc = readPromptInputSourceTree();
     expect(promptSrc).toContain('Save and close the editor to continue…');
     expect(promptSrc).not.toContain('Save and close editor to continue...');
   });

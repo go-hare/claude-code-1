@@ -12,6 +12,7 @@ import {
   formatSwitchModelsOnFlagConfigValue,
   refusalFallbackPreferenceLead,
 } from '../refusalFallback.js'
+import { readConfigSourceTree } from '../../components/Settings/__tests__/readConfigSourceTree.js'
 
 const root = join(import.meta.dir, '../../..')
 
@@ -92,10 +93,7 @@ describe('densable 2.1.289 refusal_fallback_preference', () => {
     expect(claude).toContain('refusalFallbackPreferencePending')
     expect(claude).toContain('skip FXl')
 
-    const config = readFileSync(
-      join(root, 'src/components/Settings/Config.tsx'),
-      'utf8',
-    )
+    const config = readConfigSourceTree()
     expect(config).toContain('formatSwitchModelsOnFlagConfigValue')
     expect(config).toContain('coerceSwitchModelsOnFlagConfigInput')
     expect(config).toContain(

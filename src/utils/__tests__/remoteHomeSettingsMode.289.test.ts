@@ -16,6 +16,7 @@ import {
   saveGlobalConfig,
   getGlobalConfig,
 } from '../config.js'
+import { readConfigSourceTree } from '../../components/Settings/__tests__/readConfigSourceTree.js'
 
 const root = join(import.meta.dir, '../..')
 
@@ -81,10 +82,7 @@ describe('densable 2.1.289 remoteHomeSettingsMode', () => {
   })
 
   test('/config row is gated and consentGated; shorthand cannot enable', () => {
-    const config = readFileSync(
-      join(root, 'components/Settings/Config.tsx'),
-      'utf8',
-    )
+    const config = readConfigSourceTree()
     expect(config).toContain("id: 'remoteHomeSettings'")
     expect(config).toContain(
       'label: "Use this machine\'s settings in cloud sessions"',

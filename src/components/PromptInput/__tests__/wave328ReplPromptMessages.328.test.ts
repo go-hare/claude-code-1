@@ -23,6 +23,7 @@ import {
   type WorkflowRateLimitWaitStatus,
 } from '../../../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
 import { parseShellCompletionInputContext } from '../../../utils/bash/shellCompletion.js'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 import {
   formatImageNotShown,
   IMAGE_NOT_SHOWN_PREFIX,
@@ -376,19 +377,13 @@ describe('Wave 327-328 Group 4B: REPL / PromptInput / Messages / Spinner', () =>
       join(ROOT, 'src/components/Messages.tsx'),
       'utf8',
     )
-    const promptInputSrc = readFileSync(
-      join(ROOT, 'src/components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const promptInputSrc = readPromptInputSourceTree()
     const slashSrc = readFileSync(
       join(ROOT, 'src/utils/processUserInput/processSlashCommand.tsx'),
       'utf8',
     )
     const webSearchSrc = readFileSync(
-      join(
-        ROOT,
-        'packages/builtin-tools/src/tools/WebSearchTool/WebSearchTool.ts',
-      ),
+      join(ROOT, 'src/tools/WebSearchTool/WebSearchTool.ts'),
       'utf8',
     )
     const pluginsHookSrc = readFileSync(

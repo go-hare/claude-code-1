@@ -3,8 +3,7 @@
  * as `mode === 'prompt' && !isModalOverlayActive` (M3).
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
 /** Mirror of PromptInput → useSpellcheckHighlights active predicate. */
 function spellcheckActive(
@@ -23,10 +22,7 @@ describe('PromptInput spellcheck active predicate (M3)', () => {
   })
 
   test('PromptInput.tsx wires mode === prompt && !isModalOverlayActive', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     const idx = src.indexOf('useSpellcheckHighlights({')
     expect(idx).toBeGreaterThanOrEqual(0)
     const block = src.slice(idx, idx + 280)

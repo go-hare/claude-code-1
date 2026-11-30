@@ -7,6 +7,7 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { leftoverJee } from '../exampleCommands.js'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 
 const slo = readFileSync(join(import.meta.dir, '../exampleCommands.ts'), 'utf8')
 const qle = readFileSync(
@@ -16,10 +17,7 @@ const qle = readFileSync(
   ),
   'utf8',
 )
-const prompt = readFileSync(
-  join(import.meta.dir, '../../components/PromptInput/PromptInput.tsx'),
-  'utf8',
-)
+const prompt = readPromptInputSourceTree()
 const ye = readFileSync(
   join(import.meta.dir, '../../hooks/renderPlaceholder.ts'),
   'utf8',

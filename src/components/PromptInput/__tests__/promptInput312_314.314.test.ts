@@ -2,11 +2,9 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { buildSendNowHintLabel } from '../PromptInputQueuedCommands.js'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
-const PROMPT_SRC = readFileSync(
-  join(import.meta.dir, '../PromptInput.tsx'),
-  'utf8',
-)
+const PROMPT_SRC = readPromptInputSourceTree()
 const QUEUE_SRC = readFileSync(
   join(import.meta.dir, '../PromptInputQueuedCommands.tsx'),
   'utf8',

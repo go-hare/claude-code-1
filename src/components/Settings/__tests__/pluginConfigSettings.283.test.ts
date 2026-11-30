@@ -14,6 +14,7 @@ import {
 } from '../../../../tests/mocks/settings.js'
 import { debugMock } from '../../../../tests/mocks/debug.js'
 import { logMock } from '../../../../tests/mocks/log.js'
+import { readConfigSourceTree } from './readConfigSourceTree.js'
 
 mock.module('src/utils/debug.ts', debugMock)
 mock.module('src/utils/log.ts', logMock)
@@ -77,10 +78,7 @@ function plugin(partial: {
   }
 }
 
-const configSource = readFileSync(
-  join(import.meta.dir, '../Config.tsx'),
-  'utf8',
-)
+const configSource = readConfigSourceTree()
 const flowSource = readFileSync(
   join(import.meta.dir, '../../../commands/plugin/PluginOptionsFlow.tsx'),
   'utf8',

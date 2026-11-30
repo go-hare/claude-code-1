@@ -9,16 +9,16 @@ import {
 } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { AgentTool } from '@claude-code/builtin-tools/tools/AgentTool/AgentTool.js'
+import { AgentTool } from 'src/tools/AgentTool/AgentTool.js'
 import {
   hasMonitorStderrOutput,
   MonitorTool,
-} from '@claude-code/builtin-tools/tools/MonitorTool/MonitorTool.js'
-import { ScheduleWakeupTool } from '@claude-code/builtin-tools/tools/ScheduleWakeupTool/ScheduleWakeupTool.js'
-import { isDeferredTool } from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/prompt.js'
-import { SendMessageTool } from '@claude-code/builtin-tools/tools/SendMessageTool/SendMessageTool.js'
-import { generateUniqueTeammateName } from '@claude-code/builtin-tools/tools/shared/spawnMultiAgent.js'
-import { TaskStopTool } from '@claude-code/builtin-tools/tools/TaskStopTool/TaskStopTool.js'
+} from 'src/tools/MonitorTool/MonitorTool.js'
+import { ScheduleWakeupTool } from 'src/tools/ScheduleWakeupTool/ScheduleWakeupTool.js'
+import { isDeferredTool } from 'src/tools/SearchExtraToolsTool/prompt.js'
+import { SendMessageTool } from 'src/tools/SendMessageTool/SendMessageTool.js'
+import { generateUniqueTeammateName } from 'src/tools/shared/spawnMultiAgent.js'
+import { TaskStopTool } from 'src/tools/TaskStopTool/TaskStopTool.js'
 import type { TaskState } from '../../tasks/types.js'
 import { asSessionId } from '../../types/ids.js'
 import {
@@ -34,6 +34,7 @@ import {
   type Setting,
   sanitizeConfigErrorMessage,
 } from '../../components/Settings/Config.js'
+import { readConfigSourceTree } from '../../components/Settings/__tests__/readConfigSourceTree.js'
 import type { ToolUseContext } from '../../Tool.js'
 import {
   StopTaskError,
@@ -751,10 +752,7 @@ describe('Official 2.1.331 P2 Alignment Polish (all 18 items)', () => {
         'When you are about to check a log, process or job again and again to catch each new event, use it and not repeated Bash calls or sleeps.',
       )
       const monitorSrc = readFileSync(
-        join(
-          REPO_ROOT,
-          'packages/builtin-tools/src/tools/MonitorTool/MonitorTool.tsx',
-        ),
+        join(REPO_ROOT, 'src/tools/MonitorTool/MonitorTool.tsx'),
         'utf-8',
       )
       expect(monitorSrc).not.toContain('`monitor:${handle.taskId}:stream`')
@@ -1000,10 +998,7 @@ describe('Official 2.1.331 P2 Alignment Polish (all 18 items)', () => {
       expect(cycleEnumOptionIndex(-1, 4, 1)).toBe(0)
 
       // Source check: select:previousValue calls toggleSetting(-1), precomputeCompactionEnabled defaults true
-      const configSrc = readFileSync(
-        join(REPO_ROOT, 'src/components/Settings/Config.tsx'),
-        'utf-8',
-      )
+      const configSrc = readConfigSourceTree()
       expect(configSrc).toContain('toggleSetting(-1)')
       expect(configSrc).toContain(
         'settingsData?.precomputeCompactionEnabled ?? true',

@@ -14,6 +14,7 @@ import {
   evaluateColdResumeQuota,
 } from '../ColdResumeQuotaDialog.js'
 import type { UsageScanWindow } from '../../utils/usageSessionScan.js'
+import { readConfigSourceTree } from '../Settings/__tests__/readConfigSourceTree.js'
 
 const ROOT = join(import.meta.dir, '../..')
 
@@ -28,10 +29,7 @@ describe('Wave 2 2.1.302–2.1.309 alignment', () => {
   })
 
   test('#895 Config.tsx includes Idle compaction row and change summary', () => {
-    const src = readFileSync(
-      join(ROOT, 'components/Settings/Config.tsx'),
-      'utf8',
-    )
+    const src = readConfigSourceTree()
     expect(src).toContain("id: 'idleCompaction'")
     expect(src).toContain("label: 'Idle compaction'")
     expect(src).toContain('tengu_idle_compaction_setting_changed')

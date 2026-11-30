@@ -7,8 +7,9 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { sortConfigCatalog } from '../../../utils/configCatalog.js'
+import { readConfigSourceTree } from './readConfigSourceTree.js'
 
-const config = readFileSync(join(import.meta.dir, '../Config.tsx'), 'utf8')
+const config = readConfigSourceTree()
 const persist = readFileSync(
   join(import.meta.dir, '../../../utils/config.ts'),
   'utf8',

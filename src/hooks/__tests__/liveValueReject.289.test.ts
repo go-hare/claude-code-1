@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 
 describe('densable 2.1.289 empty-box ?/! leftover', () => {
   test('useTextInput does not write shared liveValueRef when onChange rejects', () => {
@@ -16,10 +17,7 @@ describe('densable 2.1.289 empty-box ?/! leftover', () => {
   })
 
   test('PromptInput inputFilter swallows empty-box ? help toggle', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../../components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toContain("input === '?'")
     expect(src).toContain("liveInputRef.current === ''")
     expect(src).toContain('setHelpOpen(v => !v)')

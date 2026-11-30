@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   isStreamingPreviewOnScreen,
   isVisibleQueuedPromptAttachment,
@@ -293,10 +294,7 @@ describe('densable xSe _previewOnScreen', () => {
 
 describe('CLI analog hosts for Drop rows (not Desktop Fco / not ASe)', () => {
   test('PromptInput footerItemSelected + isModalOverlayActive exist', () => {
-    const prompt = readFileSync(
-      join(ROOT, 'src/components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const prompt = readPromptInputSourceTree()
     expect(prompt).toContain('footerItemSelected')
     expect(prompt).toContain('isModalOverlayActive')
     const overlay = readFileSync(

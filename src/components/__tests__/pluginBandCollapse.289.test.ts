@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readPromptInputSourceTree } from '../PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   pluginInputFieldKey,
   bandKeysWithScroll,
@@ -564,10 +565,7 @@ describe('densable 2.1.289 yEe scroll place + AbovePrompt* contexts', () => {
     expect(src).not.toContain(
       "ui.render (AbovePrompt): a plugin's tree threw while drawn",
     )
-    const prompt = readFileSync(
-      join(import.meta.dir, '../PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const prompt = readPromptInputSourceTree()
     expect(prompt).toContain(
       'prompt.edit: hooked; the composer relays its edits to the chain',
     )

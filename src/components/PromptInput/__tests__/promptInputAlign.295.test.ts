@@ -1,7 +1,6 @@
 import { describe, expect, test } from 'bun:test'
-import * as fs from 'fs'
-import * as path from 'path'
 import { computeNfcInsertResult, orderToastsForStack } from '../utils.js'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
 describe('PromptInput alignment #226, #397, #464', () => {
   test('#397 computeNfcInsertResult keeps cursor aligned after pasting macOS NFD accented text', () => {
@@ -13,10 +12,7 @@ describe('PromptInput alignment #226, #397, #464', () => {
   })
 
   test('#226 PromptInput clears footerSelection on ! and uses live refs + NFC in footerItemSelected handler', () => {
-    const src = fs.readFileSync(
-      path.resolve(import.meta.dir, '../PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toContain('const liveVal = liveInputRef.current;')
     expect(src).toContain('const liveOff = cursorOffsetRef.current;')
     expect(src).toContain(

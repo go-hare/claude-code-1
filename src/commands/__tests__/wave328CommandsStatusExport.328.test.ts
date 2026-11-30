@@ -34,7 +34,7 @@ import { getStatuslineAllowedTools } from '../statusline.js'
 import {
   getStatuslineConfigDirDisplay,
   getStatuslineSystemPrompt,
-} from '../../../packages/builtin-tools/src/tools/AgentTool/built-in/statuslineSetup.js'
+} from '../../../src/tools/AgentTool/built-in/statuslineSetup.js'
 import {
   buildConfigAndFileDiagnostics,
   detectOtelMissingEndpointNotices,
@@ -56,6 +56,7 @@ import {
   SETTINGS_SAVE_FAILED_MESSAGE,
   SETTINGS_SAVE_FAILED_NOTIFICATION_KEY,
 } from '../../components/Settings/Config.js'
+import { readConfigSourceTree } from '../../components/Settings/__tests__/readConfigSourceTree.js'
 import type { Command } from '../../types/command.js'
 import type { TaskState } from '../../tasks/types.js'
 
@@ -224,10 +225,7 @@ describe('#372, #395, #507, #603 — /config overrides, save-failed notice, unnu
   })
 
   test('#372, #507, #603: Config.tsx wires override notice, hideIndexes, and synchronous isSearchModeRef', () => {
-    const configSrc = readFileSync(
-      join(ROOT, 'src/components/Settings/Config.tsx'),
-      'utf8',
-    )
+    const configSrc = readConfigSourceTree()
     expect(configSrc).toContain('getConfigOverrideNotice')
     expect(configSrc).toContain('reportSaveResult')
     expect(configSrc).toContain('hideIndexes={!isScreenReaderModeEnabled()}')

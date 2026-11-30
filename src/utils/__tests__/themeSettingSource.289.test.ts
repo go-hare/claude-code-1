@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 
 const read = (rel: string) =>
   readFileSync(join(import.meta.dir, '..', '..', rel), 'utf8')
@@ -29,11 +30,13 @@ describe('densable 2.1.289 Yo("theme","dark") / W2("theme")', () => {
       'components/LogoV2/LogoV2.tsx',
       'components/Stats.tsx',
       'components/FastIcon.tsx',
-      'components/PromptInput/PromptInput.tsx',
     ]) {
       const src = read(rel)
       expect(src).not.toContain('getGlobalConfig().theme')
       expect(src).not.toContain('...current, theme: setting')
     }
+    const promptSrc = readPromptInputSourceTree()
+    expect(promptSrc).not.toContain('getGlobalConfig().theme')
+    expect(promptSrc).not.toContain('...current, theme: setting')
   })
 })

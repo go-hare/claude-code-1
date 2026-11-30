@@ -3,14 +3,11 @@
  * coordinatorTaskIndex. teammateFooterIndex is pill ←/→ only.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-
-const PROMPT = join(import.meta.dir, '../PromptInput.tsx')
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
 describe('densable 2.1.289 teammate panel Enter', () => {
   test('tasks Enter reads coordinatorTaskIndex before teammateFooterIndex', () => {
-    const src = readFileSync(PROMPT, 'utf8')
+    const src = readPromptInputSourceTree()
     const start = src.indexOf("case 'tasks':")
     expect(start).toBeGreaterThan(0)
     const body = src.slice(start, start + 1800)

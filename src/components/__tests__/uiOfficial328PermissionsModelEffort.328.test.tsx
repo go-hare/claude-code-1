@@ -6,7 +6,7 @@ import { PassThrough } from 'stream';
 import { AccessibilityContext, ModalContext, TerminalSizeContext, Text, wrappedRender as render } from '@anthropic/ink';
 import instances from '../../../packages/@ant/ink/src/core/instances.js';
 import { cellAt, type Screen } from '../../../packages/@ant/ink/src/core/screen.js';
-import type { Question } from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js';
+import type { Question } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js';
 import { addToTotalSessionCost, resetCostState } from '../../cost-tracker.js';
 import { HOST_PARKED_TYPING_QUESTION, HOST_PARKED_TYPING_SUGGESTION } from '../../dialog/hostPark.js';
 import { KeybindingSetup } from '../../keybindings/KeybindingProviderSetup.js';

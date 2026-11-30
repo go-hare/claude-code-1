@@ -4,6 +4,7 @@ import { join } from 'path'
 import type { Tokens } from 'marked'
 import { hasAutoOpenDiffContent } from '../../utils/replDiffMouseHost.js'
 import { stripLeadingBlankTokensBeforeCode } from '../../utils/markdown.js'
+import { readPromptInputSourceTree } from '../PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   extractTableHeaderPrefix,
   STREAM_MD_INCOMPLETE_TABLE_HEADER_RE,
@@ -48,10 +49,7 @@ describe('Group 3 314 alignment tests', () => {
   })
 
   test('#1330 PromptInput passes midTaskPending and clears/refreshes effort-level toast', () => {
-    const promptSrc = readFileSync(
-      join(SRC_ROOT, 'components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const promptSrc = readPromptInputSourceTree()
     expect(promptSrc).toContain("leftoverIhrSlice('main').turnEffort")
     expect(promptSrc).toContain('const midTaskPending =')
     expect(promptSrc).toContain('midTaskPending,')

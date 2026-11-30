@@ -3,11 +3,9 @@
  * Source-level locks for labels/options (Config.tsx is React-heavy).
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
-import { join } from 'path'
+import { readConfigSourceTree } from './readConfigSourceTree.js'
 
-const configPath = join(import.meta.dir, '../Config.tsx')
-const source = readFileSync(configPath, 'utf8')
+const source = readConfigSourceTree()
 
 describe('densable 2.1.232 #5 /config dialog rows', () => {
   test('Dialog expiry label and densable l9p options', () => {

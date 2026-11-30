@@ -6,6 +6,7 @@ import {
   wrapPastedContentBlock,
 } from '../../history.js'
 import { dispatchReplStreamEvent } from '../../screens/repl/runReplTurn.js'
+import { readPromptInputSourceTree } from '../PromptInput/__tests__/readPromptInputSourceTree.js'
 
 function readModuleTree(entryPath: string, subDir: string): string {
   return [
@@ -116,10 +117,7 @@ describe('Regression Fix Agent 5 — UI / REPL / History', () => {
     expect(dialogOverPanelRef).toBeGreaterThan(0)
     expect(dialogOverPanelRef).toBeLessThan(transcriptBranch)
 
-    const promptInput = readFileSync(
-      join(import.meta.dir, '../PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const promptInput = readPromptInputSourceTree()
     const firstEarlyReturn = promptInput.indexOf('if (showBashesDialog)')
     const linesAboveMemo = promptInput.indexOf(
       'const { linesAbove, linesBelow } = useMemo',

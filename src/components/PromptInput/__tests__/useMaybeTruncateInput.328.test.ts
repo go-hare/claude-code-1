@@ -1,7 +1,5 @@
 import { describe, expect, test } from 'bun:test'
 import { EventEmitter } from 'events'
-import { readFileSync } from 'fs'
-import { join } from 'path'
 import React from 'react'
 import type { PastedContent } from 'src/utils/config.js'
 import Ink from '../../../../packages/@ant/ink/src/core/ink.js'
@@ -10,6 +8,7 @@ import {
   TRUNCATE_INPUT_THRESHOLD,
   useMaybeTruncateInput,
 } from '../useMaybeTruncateInput.js'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
 function makeFakeStream() {
   const ee = new EventEmitter() as unknown as NodeJS.WriteStream &
@@ -205,10 +204,7 @@ describe('2.1.328 useMaybeTruncateInput keepsFullText state', () => {
   })
 
   test('P1-#13 & plugin autocomplete: PromptInput wires noteUserEditForTruncation, unconditional lastCollapsedPasteIdRef, and applyPluginAutocompleteReplacement', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     // Typing & insertTextAtCursor mark keepsFullText before useMaybeTruncateInput runs
     expect(src).toContain(
       'noteUserEditForTruncation(processedValue, keepsFullTextRef)',

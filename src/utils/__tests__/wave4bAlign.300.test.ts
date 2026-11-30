@@ -1,17 +1,13 @@
 import { describe, expect, test } from 'bun:test'
-import fs from 'fs'
-import path from 'path'
 import { shouldWarnHighTokenUsage } from '../../commands/autocompact/autocompact.js'
 import { shouldEvictPanelTask } from '../../components/CoordinatorAgentStatus.js'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 import type { LocalAgentTaskState } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
 import { jsonStringify } from '../slowOperations.js'
 
 describe('Wave 4B 2.1.300 alignment', () => {
   test('#762 PromptInput wires createPromptChangeCoordinator for non-typed edits', () => {
-    const src = fs.readFileSync(
-      path.resolve(__dirname, '../../components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toContain('createPromptChangeCoordinator')
     expect(src).toContain("origin: { kind: 'landing' }")
     expect(src).toContain("{ kind: 'composer' }")

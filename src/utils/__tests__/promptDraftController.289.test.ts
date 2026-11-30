@@ -15,6 +15,7 @@ import {
   PromptDraftController,
 } from '../promptDraftController.js'
 import { resetHeldClearedDraftForTests } from '../clearedDraftHold.js'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 
 afterEach(() => {
   resetPromptInputCursorStoreForTests()
@@ -156,10 +157,7 @@ describe('PromptDraftController densable 2.1.289', () => {
       join(import.meta.dir, '../../screens/REPL.tsx'),
       'utf8',
     )
-    const prompt = readFileSync(
-      join(import.meta.dir, '../../components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const prompt = readPromptInputSourceTree()
     expect(repl).not.toMatch(/useState\(\(\)\s*=>\s*consumeEarlyInput\(\)\)/)
     expect(repl).toContain('draftController={draftController}')
     expect(repl).toContain('createPromptDraftController')

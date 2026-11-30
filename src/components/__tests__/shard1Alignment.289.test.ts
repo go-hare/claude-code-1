@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { enginePropsFromTree } from '../hooks/useUiRenderHost.js'
+import { readConfigSourceTree } from '../Settings/__tests__/readConfigSourceTree.js'
 
 const read = (rel: string) => readFileSync(join(import.meta.dir, rel), 'utf8')
 const readPluginRaster = () => {
@@ -17,7 +18,7 @@ const readPluginRaster = () => {
 
 describe('Shard 1 2.1.289 alignment locks', () => {
   test('Config reclaims focus when header blurs and respects !headerFocused autoFocus', () => {
-    const src = read('../Settings/Config.tsx')
+    const src = readConfigSourceTree()
     expect(src).toContain(
       'useFocusReclaim(containerRef, isScreenReader ? false : !headerFocused)',
     )

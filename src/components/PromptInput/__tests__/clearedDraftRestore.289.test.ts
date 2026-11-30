@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
-const PROMPT = join(import.meta.dir, '../PromptInput.tsx')
 const TEXT = join(import.meta.dir, '../../../hooks/useTextInput.ts')
 
 describe('densable 2.1.289 Ctrl+C draft recover wiring', () => {
@@ -19,7 +19,7 @@ describe('densable 2.1.289 Ctrl+C draft recover wiring', () => {
   })
 
   test('PromptInput restores held draft on empty historyUp before queue/history', () => {
-    const src = readFileSync(PROMPT, 'utf8')
+    const src = readPromptInputSourceTree()
     expect(src).toContain('restoreCleared(liveInputRef.current)')
     expect(src).toContain('onHoldCleared:')
     expect(src).toContain('holdCleared({')

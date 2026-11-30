@@ -12,6 +12,7 @@ import {
   swarmBannerFillColumns,
   swarmBannerGradientSegments,
 } from '../useSwarmBanner.js'
+import { readPromptInputSourceTree } from './readPromptInputSourceTree.js'
 
 describe('hideSessionTitleFromTasks (densable FSh/kPE)', () => {
   test('undefined snapshot (hidden/disabled) does not hide the chip', () => {
@@ -80,10 +81,7 @@ describe('swarmBannerGradientSegments (densable Biy)', () => {
 })
 
 describe('PromptInput wires gold FSh / $Ir / Notifications', () => {
-  const prompt = readFileSync(
-    join(import.meta.dir, '../PromptInput.tsx'),
-    'utf8',
-  )
+  const prompt = readPromptInputSourceTree()
   const hook = readFileSync(
     join(import.meta.dir, '../useSwarmBanner.ts'),
     'utf8',

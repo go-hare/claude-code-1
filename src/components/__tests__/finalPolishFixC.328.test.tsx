@@ -8,6 +8,7 @@ import { AppStateProvider, useSetAppState } from '../../state/AppState.js';
 import type { TaskState } from '../../tasks/types.js';
 import { BackgroundTaskStatus } from '../tasks/BackgroundTaskStatus.js';
 import { ConsoleOAuthFlow } from '../ConsoleOAuthFlow.js';
+import { readConfigSourceTree } from '../Settings/__tests__/readConfigSourceTree.js';
 
 function makeTtyPair() {
   const stdout = Object.assign(new PassThrough(), {
@@ -198,7 +199,7 @@ describe('Final Polish Fix C — UI Rules of Hooks & Config Search', () => {
   });
 
   test('P1-4: Config.tsx uses setSearchModeSync(true) for both select:previous-at-top and settings:search', () => {
-    const src = readFileSync(join(import.meta.dir, '../Settings/Config.tsx'), 'utf8');
+    const src = readConfigSourceTree();
     const kbStart = src.indexOf("'select:previous': () => {");
     const kbEnd = src.indexOf("context: 'Settings',", kbStart);
     expect(kbStart).toBeGreaterThan(0);

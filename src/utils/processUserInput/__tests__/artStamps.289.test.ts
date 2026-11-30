@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
+import { readPromptInputSourceTree } from '../../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   assignQueuedIdentityStamps,
   formatInlinedImagePathsPrompt,
@@ -270,10 +271,7 @@ describe('densable 2.1.289 art stamp plumbing', () => {
   })
 
   test('PromptInput mints composerEnter on Enter', () => {
-    const src = readFileSync(
-      join(ROOT, 'src/components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toContain('mintComposerEnter')
     expect(src).toContain('composerEnter')
   })

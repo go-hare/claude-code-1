@@ -19,6 +19,7 @@ import type { TaskState } from '../../tasks/types.js';
 import { CONFIRM_SELECT_ARM_MS } from '../ConfirmSelect.js';
 import { ConsoleOAuthFlow } from '../ConsoleOAuthFlow.js';
 import { BackgroundTaskStatus } from '../tasks/BackgroundTaskStatus.js';
+import { readConfigSourceTree } from '../Settings/__tests__/readConfigSourceTree.js';
 
 function makeTtyPair() {
   const chunks: string[] = [];
@@ -194,7 +195,7 @@ describe('Round 3 Fix 3 — UI P0/P1 Regressions', () => {
 
   test('BH4-P1-4: Config useKeybindings yields via isSearchModeRef during fast burst entering search mode', async () => {
     // 1. Static check on Config.tsx: all list-mode keybindings guard with isSearchModeRef.current
-    const configSrc = readFileSync(join(import.meta.dir, '../Settings/Config.tsx'), 'utf8');
+    const configSrc = readConfigSourceTree();
     const kbStart = configSrc.indexOf("useKeybinding(\n    'confirm:no',");
     const kbEnd = configSrc.indexOf('const handleKeyDown = useCallback(', kbStart);
     expect(kbStart).toBeGreaterThan(0);

@@ -3,6 +3,7 @@ import fs from 'fs'
 import path from 'path'
 import { syncPushNotificationPreferences } from '../Settings/Config.js'
 import type { GlobalConfig } from '../../utils/config.js'
+import { readPromptInputSourceTree } from '../PromptInput/__tests__/readPromptInputSourceTree.js'
 
 describe('2.1.299 UI & Settings alignment', () => {
   test('#652 syncPushNotificationPreferences sends newly chosen setting to /api/claude_code/notification/preferences', async () => {
@@ -81,10 +82,7 @@ describe('2.1.299 UI & Settings alignment', () => {
   })
 
   test('#789 PromptInput handleNewline passes "\\n" to trackAndSetInput after updating cursorOffsetRef', () => {
-    const src = fs.readFileSync(
-      path.resolve(__dirname, '../PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const src = readPromptInputSourceTree()
     expect(src).toContain('cursorOffsetRef.current = nextCursor;')
     expect(src).toContain("trackAndSetInput(newInput, '\\n');")
     expect(src).toContain('...(key !== undefined ? { key } : {})')

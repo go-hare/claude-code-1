@@ -37,10 +37,7 @@ describe('Wave 327-328 Fullscreen / Markdown / Search / Theme / CLI Suite', () =
 
   test('#409 FileWriteTool/UI.tsx renders FileEditToolUseRejectedMessage directly without full-file Myers diff', () => {
     const uiSrc = fs.readFileSync(
-      path.join(
-        REPO_ROOT,
-        'packages/builtin-tools/src/tools/FileWriteTool/UI.tsx',
-      ),
+      path.join(REPO_ROOT, 'src/tools/FileWriteTool/UI.tsx'),
       'utf8',
     )
     expect(uiSrc).toContain('<FileEditToolUseRejectedMessage')

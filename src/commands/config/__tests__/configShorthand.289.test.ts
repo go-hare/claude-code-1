@@ -10,6 +10,7 @@ import {
   isTruthyInput,
 } from '../../../utils/booleanOfInput.js'
 import { SWITCH_MODELS_ON_FLAG_LABELS } from '../../../utils/refusalFallback.js'
+import { readConfigSourceTree } from '../../../components/Settings/__tests__/readConfigSourceTree.js'
 import {
   applyConfigSetting,
   findConfigSetting,
@@ -169,10 +170,7 @@ describe('densable 2.1.289 n0t / Ge / uo', () => {
     )
     expect(jsx).toContain('applyConfigShorthandFromArgs')
     expect(jsx).toContain('isConfigHelpOrListToken')
-    const configUi = readFileSync(
-      join(root, 'src/components/Settings/Config.tsx'),
-      'utf8',
-    )
+    const configUi = readConfigSourceTree()
     expect(configUi).toContain('export function hKe')
     expect(configUi).toContain('export function weConfigPluginRows')
     expect(configUi).toContain('export function ceFromCommandContext')
