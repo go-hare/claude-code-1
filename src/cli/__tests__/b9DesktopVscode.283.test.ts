@@ -12,6 +12,7 @@ import { designLoginStatus } from '../handlers/designLogin.js'
 import { runMemorySettingsEdit } from '../handlers/memorySettingsEdit.js'
 import { runPermissionRuleEdit } from '../handlers/permissionRuleEdit.js'
 import { runSkillOverrideEdit } from '../handlers/skillOverrideEdit.js'
+import { readMainSourceTree } from './readMainSourceTree.js'
 
 const ROOT = join(import.meta.dir, '../../..')
 
@@ -20,7 +21,7 @@ function src(rel: string): string {
 }
 
 describe('densable 2.1.283 B9 desktop/vscode/cowork commander', () => {
-  test('hidden VS Code stdin commands are registered on both commander hosts', () => {
+  test('hidden VS Code stdin commands are registered on commander host', () => {
     const names = [
       'edit-permission-rules',
       'edit-memory-settings',
@@ -29,10 +30,12 @@ describe('densable 2.1.283 B9 desktop/vscode/cowork commander', () => {
       'design-login',
       'edit-chrome-settings',
     ]
-    const host = src('src/cli/registerCliHostCommands.ts')
+    const commandsIndex = src('src/cli/commands/index.ts')
     const vscodeHost = src('src/cli/handlers/vscodeExtensionHost.ts')
-    const main = src('src/main.tsx')
-    expect(host).toContain('registerVscodeExtensionHostCommands(program)')
+    const main = readMainSourceTree()
+    expect(commandsIndex).toContain(
+      'registerVscodeExtensionHostCommands(program)',
+    )
     expect(main).toContain('registerVscodeExtensionHostCommands(program)')
     for (const name of names) {
       expect(vscodeHost).toContain(`.command('${name}'`)
@@ -48,26 +51,26 @@ describe('densable 2.1.283 B9 desktop/vscode/cowork commander', () => {
     expect(cli).toContain('--claude-in-chrome-mcp')
     expect(cli).toContain('--chrome-native-host')
     expect(cli).toContain('runChromeNativeHost')
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     expect(main).toContain(
       ".option('--chrome', 'Enable Claude in Chrome integration')",
     )
     expect(main).toContain(
       ".option('--no-chrome', 'Disable Claude in Chrome integration')",
     )
-    expect(main).toContain(
-      ".option('--ide', 'Automatically connect to IDE on startup if exactly one valid IDE is available'",
+    expect(main).toMatch(
+      /\.option\(\s*'--ide',\s*'Automatically connect to IDE on startup if exactly one valid IDE is available'/,
     )
   })
 
   test('cowork is a hidden plugin flag, not a top-level claude desktop/cowork subcommand', () => {
-    const host = src('src/cli/registerCliHostCommands.ts')
-    expect(host).toContain(
+    const main = readMainSourceTree()
+    expect(main).toContain(
       "new Option('--cowork', 'Use cowork_plugins directory').hideHelp()",
     )
-    expect(host).not.toContain(".command('desktop'")
-    expect(host).not.toContain(".command('cowork'")
-    expect(host).toContain(".command('add-from-claude-desktop')")
+    expect(main).not.toContain(".command('desktop'")
+    expect(main).not.toContain(".command('cowork'")
+    expect(main).toContain(".command('add-from-claude-desktop')")
     expect(
       getCliCommandGraphNode(['mcp', 'add-from-claude-desktop']).description,
     ).toBe('Import MCP servers from Claude Desktop (Mac and WSL only)')

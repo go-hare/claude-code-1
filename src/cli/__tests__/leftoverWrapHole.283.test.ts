@@ -35,15 +35,16 @@ describe('leftover wrap-hole unique strings', () => {
     expect(src('../linkDeviceRetry.ts')).toContain(
       '[attach-serve] link failed unexpectedly',
     )
-    expect(src('../leftoverUnique.ts')).toContain(
+    const leftoverUniqueSrc = `${src('../leftoverUnique.ts')}\n${src('../cloudRefuseShared.ts')}`
+    expect(leftoverUniqueSrc).toContain(
       'tengu_remote_headless_client_agent_request',
     )
-    expect(src('../leftoverUnique.ts')).toContain('dropped a cloud_session key')
-    expect(src('../leftoverUnique.ts')).toContain(
+    expect(leftoverUniqueSrc).toContain('dropped a cloud_session key')
+    expect(leftoverUniqueSrc).toContain(
       'Your message was not delivered to the cloud session',
     )
-    expect(src('../leftoverUnique.ts')).toContain('the cloud client is closing')
-    expect(src('../leftoverUnique.ts')).toContain(
+    expect(leftoverUniqueSrc).toContain('the cloud client is closing')
+    expect(leftoverUniqueSrc).toContain(
       'tengu_remote_headless_client_worker_initialize',
     )
     expect(src('../cloudPluginForward.ts')).toContain(

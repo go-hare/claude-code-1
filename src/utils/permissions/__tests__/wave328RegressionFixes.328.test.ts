@@ -11,11 +11,11 @@ import {
 } from 'fs'
 import { homedir, tmpdir } from 'os'
 import { join } from 'path'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { ENTER_WORKTREE_TOOL_NAME } from '@claude-code/builtin-tools/tools/EnterWorktreeTool/constants.js'
-import { EXIT_WORKTREE_TOOL_NAME } from '@claude-code/builtin-tools/tools/ExitWorktreeTool/constants.js'
-import { POWERSHELL_TOOL_NAME } from '@claude-code/builtin-tools/tools/PowerShellTool/toolName.js'
-import { WebFetchTool } from '@claude-code/builtin-tools/tools/WebFetchTool/WebFetchTool.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { ENTER_WORKTREE_TOOL_NAME } from 'src/tools/EnterWorktreeTool/constants.js'
+import { EXIT_WORKTREE_TOOL_NAME } from 'src/tools/ExitWorktreeTool/constants.js'
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
+import { WebFetchTool } from 'src/tools/WebFetchTool/WebFetchTool.js'
 import {
   getAdditionalDirectoriesForClaudeMd,
   getAllowedSettingSources,
@@ -245,10 +245,9 @@ describe('Regression Fix Agent 1 (P0/P1/P2 fixes)', () => {
   })
 
   test('P0-4: headless PermissionRequest hook checks accountMemory rewrite and checkRuleBasedPermissions BEFORE recordSandboxStateAtHookRewrite', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../permissions.ts'),
-      'utf-8',
-    )
+    const src = ['../permissions.ts', '../ruleEvaluation.ts']
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf-8'))
+      .join('\n')
     const start = src.indexOf(
       'async function runPermissionRequestHooksForHeadlessAgent',
     )

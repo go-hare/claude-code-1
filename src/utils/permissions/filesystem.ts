@@ -22,12 +22,12 @@ import {
   sep,
 } from 'path'
 import { hasAutoMemPathOverride, isAutoMemPath } from 'src/memdir/paths.js'
-import { isAgentMemoryPath } from '@claude-code/builtin-tools/tools/AgentTool/agentMemory.js'
+import { isAgentMemoryPath } from 'src/tools/AgentTool/agentMemory.js'
 import {
   CLAUDE_FOLDER_PERMISSION_PATTERN,
   FILE_EDIT_TOOL_NAME,
   GLOBAL_CLAUDE_FOLDER_PERMISSION_PATTERN,
-} from '@claude-code/builtin-tools/tools/FileEditTool/constants.js'
+} from 'src/tools/FileEditTool/constants.js'
 import type { z } from 'zod/v4'
 import {
   getFlagMcpConfigFilePaths,
@@ -39,8 +39,8 @@ import {
 } from '../../bootstrap/state.js'
 import { checkStatsigFeatureGate_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import type { AnyObject, Tool, ToolPermissionContext } from '../../Tool.js'
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/prompt.js'
-import { GLOB_TOOL_NAME } from '@claude-code/builtin-tools/tools/GlobTool/prompt.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
+import { GLOB_TOOL_NAME } from 'src/tools/GlobTool/prompt.js'
 import { getCwd } from '../cwd.js'
 import { assertTempDirAllowedInDiskless } from '../disklessGuards.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
@@ -101,7 +101,7 @@ import type {
 import type { PermissionRule, PermissionRuleSource } from './PermissionRule.js'
 import { createReadRuleSuggestion } from './PermissionUpdate.js'
 import type { PermissionUpdate } from './PermissionUpdateSchema.js'
-import { getRuleByContentsForToolName } from './permissions.js'
+import { getRuleByContentsForToolName } from './ruleMatching.js'
 import { matchWildcardPattern } from './shellRuleMatching.js'
 import { restrictedFileToolOutsideMessage } from '../restricted.js'
 import {
@@ -521,18 +521,7 @@ export function relativePath(from: string, to: string): string {
   return posix.relative(from, to)
 }
 
-/**
- * Converts a path to POSIX format for pattern matching.
- * Handles Windows path conversion internally.
- * @param path The path to convert
- * @returns A POSIX-style path
- */
-export function toPosixPath(path: string): string {
-  if (getPlatform() === 'windows') {
-    return windowsPathToPosixPath(path)
-  }
-  return path
-}
+export { toPosixPath } from './filesystemPaths.js'
 
 /**
  * Official 325 `Opi(e)` / `nLe()` — registers & returns `--mcp-config` file

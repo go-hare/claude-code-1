@@ -12,10 +12,15 @@ describe('2.1.299-301 REPL / AgentView / Settings alignment', () => {
   })
 
   test('#574 AgentView FleetPeekPanel renders safe mode line when --safe-mode is in respawnFlags and not heldInTerminal', () => {
-    const src = fs.readFileSync(
-      path.resolve(__dirname, '../AgentView.tsx'),
-      'utf8',
-    )
+    const agentViewDir = path.resolve(__dirname, '../agentView')
+    const src = [
+      fs.readFileSync(path.resolve(__dirname, '../AgentView.tsx'), 'utf8'),
+      ...fs
+        .readdirSync(agentViewDir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => fs.readFileSync(path.join(agentViewDir, f), 'utf8')),
+    ].join('\n')
     expect(src).toContain("includes('--safe-mode')")
     expect(src).toContain('!heldInTerminal')
     expect(src).toContain('<Text dimColor>safe mode</Text>')

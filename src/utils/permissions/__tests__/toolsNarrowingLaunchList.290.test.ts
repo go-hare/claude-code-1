@@ -7,7 +7,7 @@ import {
   filterToolsByDenyRules,
   isWithheldOutsideLaunchList,
 } from '../../../tools.js'
-import { SYNTHETIC_OUTPUT_TOOL_NAME } from '@claude-code/builtin-tools/tools/SyntheticOutputTool/SyntheticOutputTool.js'
+import { SYNTHETIC_OUTPUT_TOOL_NAME } from 'src/tools/SyntheticOutputTool/SyntheticOutputTool.js'
 import {
   clearCommandScopedAllowRules,
   initializeToolPermissionContext,

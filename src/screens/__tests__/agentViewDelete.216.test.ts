@@ -11,7 +11,7 @@
  *   UI: "stopped · ctrl+x again to delete" / "ctrl+x again to delete · esc to keep"
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   buildFleetFooterHints,
@@ -78,7 +78,14 @@ describe('agent list Ctrl+X delete tombstone (2.1.216 #14)', () => {
   })
 
   test('AgentView wires densable wL tombstone + justKilled arm + force delete', () => {
-    const src = readFileSync(join(ROOT, 'AgentView.tsx'), 'utf8')
+    const agentViewDir = join(ROOT, 'agentView')
+    const src = [
+      readFileSync(join(ROOT, 'AgentView.tsx'), 'utf8'),
+      ...readdirSync(agentViewDir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+    ].join('\n')
     expect(src).toContain('deletedJobIdsRef')
     expect(src).toContain('deletedSessionIdsRef')
     expect(src).toContain('escCancelledDeleteIdsRef')

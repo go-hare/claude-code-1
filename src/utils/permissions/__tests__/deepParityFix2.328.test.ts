@@ -19,8 +19,8 @@ import {
 import { tmpdir } from 'os'
 import { join } from 'path'
 
-import { bashToolHasPermission } from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
-import { SUPPORTED_PATH_COMMANDS } from '@claude-code/builtin-tools/tools/BashTool/pathValidation.js'
+import { bashToolHasPermission } from 'src/tools/BashTool/bashPermissions.js'
+import { SUPPORTED_PATH_COMMANDS } from 'src/tools/BashTool/pathValidation.js'
 import {
   getCwdState,
   getOriginalCwd,

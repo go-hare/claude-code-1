@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { findNonHeaderRowIndex } from '../AgentView.js'
 
@@ -18,10 +18,14 @@ describe('2.1.290 #49/#56/#61/#75 AgentView alignments', () => {
   })
 
   test('#49/#56/#61/#75 source invariants in AgentView.tsx', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '..', 'AgentView.tsx'),
-      'utf8',
-    )
+    const agentViewDir = join(import.meta.dir, '..', 'agentView')
+    const src = [
+      readFileSync(join(import.meta.dir, '..', 'AgentView.tsx'), 'utf8'),
+      ...readdirSync(agentViewDir)
+        .filter(f => f.endsWith('.ts') || f.endsWith('.tsx'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+    ].join('\n')
     // #49 restartOfferedJobId (per-session RootSessionSlot) + non-Esc check
     expect(src).toContain('restartOfferedJobId: null')
     expect(src).toContain('new RootSessionSlot<AgentViewSessionState>')

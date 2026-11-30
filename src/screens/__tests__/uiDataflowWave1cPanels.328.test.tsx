@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import React from 'react';
@@ -8,6 +8,7 @@ import type { SessionEntry } from '../../cli/bg/engine.js';
 import { getMainLoopModelOverride, setMainLoopModelOverride } from '../../bootstrap/state.js';
 import { type AppState, getDefaultAppState } from '../../state/AppStateStore.js';
 import { restoreAgentFromSession, restoreSessionStateFromLog } from '../../utils/sessionRestore.js';
+import { readConfigSourceTree } from '../../components/Settings/__tests__/readConfigSourceTree.js';
 import {
   AGENT_VIEW_ESC_CLEAR_HINT,
   AGENT_VIEW_RESTORE_HINT,
@@ -23,7 +24,23 @@ import {
 } from '../fleetView/launcherDraft.js';
 
 const SRC = join(import.meta.dir, '../..');
-const readSrc = (rel: string): string => readFileSync(join(SRC, rel), 'utf8');
+const readSrc = (rel: string): string => {
+  if (rel === 'components/Settings/Config.tsx') {
+    return readConfigSourceTree();
+  }
+  const base = readFileSync(join(SRC, rel), 'utf8');
+  if (rel === 'screens/AgentView.tsx') {
+    const dir = join(SRC, 'screens/agentView');
+    return [
+      base,
+      ...readdirSync(dir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(dir, f), 'utf8')),
+    ].join('\n');
+  }
+  return base;
+};
 
 function makeSession(overrides: Partial<SessionEntry> = {}): SessionEntry {
   return {

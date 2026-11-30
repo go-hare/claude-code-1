@@ -6,7 +6,7 @@
  * - `We` @202316964 / `cs` @202322797 / `ps` / `Ht` @202312761
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   bindReasonCopy,
@@ -42,7 +42,14 @@ describe('serveIdentity 283 leftover wrap', () => {
     expect(body).not.toContain('export function ee')
     expect(body).not.toContain('tengu_violin_amati')
     expect(body).not.toContain('CLAUDE_CODE_NO_DEVICE_PROOF')
-    const host = src('../cloudSession.ts')
+    const cloudDir = join(import.meta.dir, '../cloudSession')
+    const host = [
+      src('../cloudSession.ts'),
+      ...readdirSync(cloudDir)
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(cloudDir, f), 'utf8')),
+    ].join('\n')
     expect(host).toContain("from './serveIdentity.js'")
     expect(host).toContain('isLocalServeLinkAllowed')
     expect(host).toContain('ident.message')

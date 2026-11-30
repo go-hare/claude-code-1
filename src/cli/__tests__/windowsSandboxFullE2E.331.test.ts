@@ -6,11 +6,11 @@ import { join, resolve } from 'node:path'
 import {
   BashTool,
   getWindowsBashSandboxRefusal,
-} from '../../../packages/builtin-tools/src/tools/BashTool/BashTool.js'
+} from '../../../src/tools/BashTool/BashTool.js'
 import {
   getMonitorCommandSandboxRefusal,
   isMonitorPlatformEnabled,
-} from '../../../packages/builtin-tools/src/tools/MonitorTool/MonitorTool.js'
+} from '../../../src/tools/MonitorTool/MonitorTool.js'
 import { createSrtWinNativeProvider } from '../../../packages/win-sandbox-native/src/index.js'
 import { call as callSandboxToggle } from '../../commands/sandbox-toggle/sandbox-toggle.js'
 import { getAllBaseTools } from '../../tools.js'

@@ -1,13 +1,10 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
-import { join } from 'path'
+import { readMainSourceTree } from '../../../cli/__tests__/readMainSourceTree.js'
 import { shouldOfferBlockOutsideReads } from '../outsideReads.js'
-
-const MAIN = join(import.meta.dir, '../../../main.tsx')
 
 describe('--permission-prompts (2.1.283)', () => {
   test('main.tsx registers gold host|none help', () => {
-    const src = readFileSync(MAIN, 'utf8')
+    const src = readMainSourceTree()
     expect(src).toContain('--permission-prompts <target>')
     expect(src).toContain(
       'Who answers permission prompts with --print: "host" (the SDK host or --permission-prompt-tool) or "none" (nobody: anything that would prompt is denied automatically; the permission mode still decides everything else)',

@@ -11,7 +11,7 @@ import { getStartupCwdError } from '../utils/startupCwd.js';
 // This happens when running cli.tsx directly (not via `bun run dev` or built dist/).
 if (typeof globalThis.MACRO === 'undefined') {
   (globalThis as unknown as { MACRO: typeof MACRO }).MACRO = {
-    VERSION: process.env.CLAUDE_CODE_VERSION || '2.7.310',
+    VERSION: process.env.CLAUDE_CODE_VERSION || '2.7.311',
     BUILD_TIME: new Date().toISOString(),
     // Official densable embeds GIT_SHA; empty when not built via defines.
     GIT_SHA: process.env.GIT_SHA || process.env.SOURCE_COMMIT || '',

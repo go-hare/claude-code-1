@@ -10,10 +10,13 @@ describe('2.1.304 permissions alignment (#959, #960, #961)', () => {
   })
 
   test('#959 & #960: permissions.ts wires safeCheckIsReadOnly, getToolCheckApprover, and decider: person', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../permissions.ts'),
-      'utf-8',
-    )
+    const src = [
+      '../permissions.ts',
+      '../toolCheckEvaluation.ts',
+      '../safetyGuards.ts',
+    ]
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf-8'))
+      .join('\n')
     expect(src).toContain('function safeCheckIsReadOnly(')
     expect(src).toContain('tool.inputSchema?.safeParse?.(input)')
     expect(src).toContain('tool.isReadOnly(parsed.data)')

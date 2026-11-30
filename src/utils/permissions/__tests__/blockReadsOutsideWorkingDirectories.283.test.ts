@@ -7,9 +7,9 @@ import { z } from 'zod'
 ;(globalThis as unknown as { MACRO: { VERSION: string } }).MACRO = {
   VERSION: 'test',
 }
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/constants.js'
-import { CLAUDE_FOLDER_PERMISSION_PATTERN } from '@claude-code/builtin-tools/tools/FileEditTool/constants.js'
-import { GREP_TOOL_NAME } from '@claude-code/builtin-tools/tools/GrepTool/prompt.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/constants.js'
+import { CLAUDE_FOLDER_PERMISSION_PATTERN } from 'src/tools/FileEditTool/constants.js'
+import { GREP_TOOL_NAME } from 'src/tools/GrepTool/prompt.js'
 import { getEmptyToolPermissionContext } from '../../../Tool.js'
 import type { Tool, ToolUseContext } from '../../../Tool.js'
 import type { AssistantMessage } from '../../../types/message.js'
@@ -521,7 +521,13 @@ describe('permissions.blockReadsOutsideWorkingDirectories (2.1.283)', () => {
   })
 
   test('lL xa(servedCall): plan+auto served keeps broad allow rules', () => {
-    const src = readFileSync(join(import.meta.dir, '../permissions.ts'), 'utf8')
+    const src = [
+      '../permissions.ts',
+      '../ruleMatching.ts',
+      '../permissionEvaluator.ts',
+    ]
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     expect(src).toContain('context.servedCall === true')
     const ctx = {
       ...getEmptyToolPermissionContext(),
@@ -546,7 +552,13 @@ describe('permissions.blockReadsOutsideWorkingDirectories (2.1.283)', () => {
   })
 
   test('NHo XH: dontAsk and consecutive-denial use effective mode', () => {
-    const src = readFileSync(join(import.meta.dir, '../permissions.ts'), 'utf8')
+    const src = [
+      '../permissions.ts',
+      '../ruleMatching.ts',
+      '../permissionEvaluator.ts',
+    ]
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     expect(src).toContain(
       "if (effectiveModeForAuto === 'dontAsk' && !chromeAlwaysAllowAuto)",
     )
@@ -560,7 +572,13 @@ describe('permissions.blockReadsOutsideWorkingDirectories (2.1.283)', () => {
   })
 
   test('NHo DualInk yBt is inside auto after requiresUserInteraction', () => {
-    const src = readFileSync(join(import.meta.dir, '../permissions.ts'), 'utf8')
+    const src = [
+      '../permissions.ts',
+      '../ruleMatching.ts',
+      '../permissionEvaluator.ts',
+    ]
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     const autoEntry = src.indexOf('isAutoModeOrPlanActingAsAuto(')
     const requires = src.indexOf('tool.requiresUserInteraction?.()', autoEntry)
     const dualInk = src.indexOf('shouldOfferBlockOutsideReads({', autoEntry)
@@ -573,7 +591,13 @@ describe('permissions.blockReadsOutsideWorkingDirectories (2.1.283)', () => {
   })
 
   test('NHo Fe: xHo && Ale wrap chromeAlwaysAllowAuto', () => {
-    const src = readFileSync(join(import.meta.dir, '../permissions.ts'), 'utf8')
+    const src = [
+      '../permissions.ts',
+      '../ruleMatching.ts',
+      '../permissionEvaluator.ts',
+    ]
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     expect(src).toContain(
       'isChromeFamilyClassifierEligible(tool, layeredPermissionContext)',
     )
@@ -587,7 +611,13 @@ describe('permissions.blockReadsOutsideWorkingDirectories (2.1.283)', () => {
   })
 
   test('NHo br: acceptEdits fastpath skips only when effective mode is plan', () => {
-    const src = readFileSync(join(import.meta.dir, '../permissions.ts'), 'utf8')
+    const src = [
+      '../permissions.ts',
+      '../ruleMatching.ts',
+      '../permissionEvaluator.ts',
+    ]
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     expect(src).toContain(
       "effectiveModeForAuto === 'plan' || isServerHeldClassifierAsk(result)",
     )
@@ -595,13 +625,25 @@ describe('permissions.blockReadsOutsideWorkingDirectories (2.1.283)', () => {
   })
 
   test('BTe: plan is auto-context only when bypass is not listable', () => {
-    const src = readFileSync(join(import.meta.dir, '../permissions.ts'), 'utf8')
+    const src = [
+      '../permissions.ts',
+      '../ruleMatching.ts',
+      '../permissionEvaluator.ts',
+    ]
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     expect(src).toContain('context.isBypassPermissionsModeAvailable !== true')
     expect(src).not.toContain("context.prePlanMode !== 'bypassPermissions'")
   })
 
   test('NHo xa(effectiveMode, servedCall): plan+served is not auto', async () => {
-    const src = readFileSync(join(import.meta.dir, '../permissions.ts'), 'utf8')
+    const src = [
+      '../permissions.ts',
+      '../ruleMatching.ts',
+      '../permissionEvaluator.ts',
+    ]
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     expect(src).toContain('isAutoModeOrPlanActingAsAuto(')
     expect(src).toContain('layeredPermissionContext.servedCall === true')
     expect(src).not.toContain('const planActingAsAuto =')

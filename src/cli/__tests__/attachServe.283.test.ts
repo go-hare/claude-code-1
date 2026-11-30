@@ -7,7 +7,7 @@ import {
   Command as CommanderCommand,
   Option,
 } from '@commander-js/extra-typings'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import { parseCloudLaunch as os } from '../cloudSession.js'
@@ -16,6 +16,7 @@ import {
   ATTACH_SERVE_EXPECTS_PREFIX,
   ATTACH_SERVE_REQUIRES_HEADLESS,
 } from '../leftoverCliFlags.js'
+import { readMainSourceTree } from './readMainSourceTree.js'
 
 const root = join(import.meta.dir, '../../..')
 const src = (rel: string) => readFileSync(join(root, rel), 'utf8')
@@ -37,8 +38,15 @@ function ctx(over: Partial<Parameters<typeof os>[1]> = {}) {
 
 describe('densable 2.1.283 leftover --attach-serve', () => {
   test('MAIN registers --attach-serve via registerCloudCliOptions (gold hideHelp)', () => {
-    const main = src('src/main.tsx')
-    const cloud = src('src/cli/cloudSession.ts')
+    const main = readMainSourceTree()
+    const cloudDir = join(root, 'src/cli/cloudSession')
+    const cloud = [
+      src('src/cli/cloudSession.ts'),
+      ...readdirSync(cloudDir)
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(cloudDir, f), 'utf8')),
+    ].join('\n')
     expect(main).toContain('registerCloudCliOptions(program)')
     const flags = cloud.indexOf("'--cloud [description|session_id|url]'")
     const remote = cloud.indexOf("'--remote [description|session_id|url]'")
@@ -182,8 +190,8 @@ describe('densable 2.1.283 leftover --attach-serve', () => {
   })
 
   test('MAIN wires gold Wd, not a hard false stub', () => {
-    const main = src('src/main.tsx')
-    expect(main).toContain("from './cli/violinWood.js'")
+    const main = readMainSourceTree()
+    expect(main).toContain("from '../violinWood.js'")
     expect(main).toContain('isViolinWoodEnabled,')
     expect(main).not.toContain('isViolinWoodEnabled: async () => false')
   })

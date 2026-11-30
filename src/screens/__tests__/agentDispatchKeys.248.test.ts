@@ -10,7 +10,7 @@
  * Shift+enter / ctrl+j newline is leftover. Do not steal Enter-on-list-row attach.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   buildFleetFooterHints,
@@ -115,7 +115,14 @@ describe('densable 2.1.248 #45 agent dispatch keys', () => {
   })
 
   test('AgentView wires gold Lc ctrl+enter attach on dispatch only', () => {
-    const src = readFileSync(join(ROOT, 'AgentView.tsx'), 'utf8')
+    const agentViewDir = join(ROOT, 'agentView')
+    const src = [
+      readFileSync(join(ROOT, 'AgentView.tsx'), 'utf8'),
+      ...readdirSync(agentViewDir)
+        .filter(f => f.endsWith('.ts') || f.endsWith('.tsx'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+    ].join('\n')
     expect(src).toContain('isFleetDispatchNewlineKey(key, input)')
     expect(src).toContain('isFleetDispatchAndOpenKey(key)')
     expect(src).toContain(

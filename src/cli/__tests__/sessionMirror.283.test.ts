@@ -14,6 +14,7 @@ import {
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 import { analyticsMock } from '../../../tests/mocks/analytics.js'
 import { debugMock } from '../../../tests/mocks/debug.js'
 import { logMock } from '../../../tests/mocks/log.js'
@@ -90,7 +91,7 @@ describe('densable 2.1.283 session-mirror', () => {
   })
 
   test('commander registers hideHelp --session-mirror after --forward-subagent-text', () => {
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     const forward = main.indexOf("'--forward-subagent-text'")
     const mirror = main.indexOf("'--session-mirror'")
     const inputFormat = main.indexOf("'--input-format <format>'")

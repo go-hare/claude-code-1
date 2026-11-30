@@ -24,7 +24,7 @@ import { startAttachSync } from './attachDirSync.js'
 import {
   formatCloudSessionId,
   logRemoteHeadlessFeatureBad,
-} from './cloudSession.js'
+} from './cloudSession/cliOptions.js'
 import {
   ATTACH_DIR_SYNC_ELSEWHERE_UNKNOWN,
   attachDirSyncElsewhereUnknownReason,

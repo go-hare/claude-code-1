@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { feature } from 'bun:bundle'
 import { getInkHostAdapter } from '@anthropic/ink'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   getCurrentTurnTokenBudget,
   snapshotOutputTokensForTurn,
@@ -410,10 +411,7 @@ describe('Re-Audit REPL & UI Lifecycle Fixes (2.1.331)', () => {
   // =========================================================================
   describe('P2-4: PromptInput avoids spurious prompt.change landing fires on typed keystrokes', () => {
     test('captures isExternalInputChange before updating lastInternalInputRef and gates pendingExternalChangeRef on it', () => {
-      const promptSrc = readFileSync(
-        join(REPO_ROOT, 'src/components/PromptInput/PromptInput.tsx'),
-        'utf8',
-      )
+      const promptSrc = readPromptInputSourceTree()
       expect(promptSrc).toContain(
         'const isExternalInputChange = input !== lastInternalInputRef.current;',
       )

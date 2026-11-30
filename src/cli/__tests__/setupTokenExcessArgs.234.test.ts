@@ -5,6 +5,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 
 const ROOT = join(import.meta.dir, '../../..')
 
@@ -15,9 +16,9 @@ function extractSetupTokenBlock(source: string): string {
 }
 
 describe('densable 2.1.234 #44 setup-token excess args', () => {
-  test('registerCliHostCommands rejects excess arguments', () => {
+  test('authCommands rejects excess arguments on setup-token', () => {
     const src = readFileSync(
-      join(ROOT, 'src/cli/registerCliHostCommands.ts'),
+      join(ROOT, 'src/cli/commands/authCommands.ts'),
       'utf8',
     )
     const block = extractSetupTokenBlock(src)
@@ -25,7 +26,7 @@ describe('densable 2.1.234 #44 setup-token excess args', () => {
   })
 
   test('main.tsx setup-token rejects excess arguments', () => {
-    const src = readFileSync(join(ROOT, 'src/main.tsx'), 'utf8')
+    const src = readMainSourceTree()
     const block = extractSetupTokenBlock(src)
     expect(block).toContain('.allowExcessArguments(false)')
   })

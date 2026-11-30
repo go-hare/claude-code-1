@@ -14,11 +14,12 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 import {
   createSyntheticOutputTool,
   isSyntheticOutputToolEnabled,
   SYNTHETIC_OUTPUT_TOOL_NAME,
-} from '@claude-code/builtin-tools/tools/SyntheticOutputTool/SyntheticOutputTool.js'
+} from 'src/tools/SyntheticOutputTool/SyntheticOutputTool.js'
 import { getEmptyToolPermissionContext } from '../../Tool.js'
 import { filterToolsByDenyRules } from '../../tools.js'
 
@@ -104,7 +105,7 @@ describe('densable 2.1.283 json-schema / StructuredOutput', () => {
   })
 
   test('invalid JSON / non-object / invalid schema use gold Fi strings', () => {
-    const src = readFileSync(join(ROOT, 'src/main.tsx'), 'utf8')
+    const src = readMainSourceTree()
     expect(src).toContain(
       'Error: --json-schema is not valid JSON: ${errorMessage(s)}',
     )

@@ -2,6 +2,7 @@ import { Command } from '@commander-js/extra-typings'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 import {
   ATTACH_SERVE_HELP,
   CLOUD_ATTACH_DISABLED_ERROR,
@@ -62,12 +63,12 @@ describe('cloudFlag 283 commander', () => {
   })
 
   test('main.tsx lands gold --cloud option and hidden --remote alias (source-lock)', () => {
-    const src = readFileSync(join(import.meta.dir, '../../main.tsx'), 'utf8')
+    const src = readMainSourceTree()
     expect(src).toContain('registerCloudCliOptions(program)')
     expect(src).not.toContain(
       "new Option('--remote [description]', 'Create a remote session with the given description')",
     )
-    expect(src).toContain("from './cli/cloudSession.js'")
+    expect(src).toContain("from '../cloudSession.js'")
   })
 })
 

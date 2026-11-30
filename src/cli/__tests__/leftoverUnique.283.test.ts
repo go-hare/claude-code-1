@@ -73,7 +73,7 @@ const src = (rel: string) => readFileSync(join(import.meta.dir, rel), 'utf8')
 
 describe('leftover unique 283 source-lock', () => {
   test('leftoverUnique.ts lands gold leftover unique strings', () => {
-    const body = src('../leftoverUnique.ts')
+    const body = `${src('../leftoverUnique.ts')}\n${src('../cloudRefuseShared.ts')}`
     expect(body).toContain('gold `Fi` @202283734')
     expect(body).toContain('gold `AWt` @202284437')
     expect(body).toContain('gold `kWt` @202284645')

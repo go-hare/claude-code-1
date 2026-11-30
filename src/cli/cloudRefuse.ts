@@ -18,19 +18,14 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from 'src/services/analytics/index.js'
+import { isDirSyncConsentFolder } from './cloudSession/consentAndDialogs.js'
+import type { HeadlessCloudNotApplied } from './cloudSession/controlRouting.js'
 import {
-  type HeadlessCloudNotApplied,
-  isDirSyncConsentFolder,
-} from './cloudSession.js'
-import {
+  CLOUD_SYNC_OFFLINE_DEFAULT,
   CLOUD_SYNC_OFFLINE_KIND,
+  CLOUD_SYNC_OFFLINE_RESULTS,
   cloudSyncOfflineCopy,
-} from './leftoverUnique.js'
-
-/** densable `Lre.result` @202287582 */
-const CLOUD_SYNC_OFFLINE_RESULTS = ['continue', 'unanswered'] as const
-/** densable `Lre.default` @202287582 */
-const CLOUD_SYNC_OFFLINE_DEFAULT = 'unanswered' as const
+} from './cloudRefuseShared.js'
 
 /** gold `Hkn` @191133048 — notice map cap */
 const HEADLESS_CLOUD_NOTICE_MAP_CAP = 8

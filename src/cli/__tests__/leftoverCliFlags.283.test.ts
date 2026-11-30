@@ -8,8 +8,9 @@ import {
   Command as CommanderCommand,
   Option,
 } from '@commander-js/extra-typings'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 import { analyticsMock } from '../../../tests/mocks/analytics.js'
 import { debugMock } from '../../../tests/mocks/debug.js'
 
@@ -42,7 +43,7 @@ const src = (rel: string) => readFileSync(join(root, rel), 'utf8')
 
 describe('densable 2.1.283 leftover CLI flags', () => {
   test('commander hideHelp order for snapshot / inherit / watch / client-data', () => {
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     const snap = main.indexOf("'--system-prompt-snapshot <on|off>'")
     const inherit = main.indexOf("'--inherit-permission-mode <mode>'")
     const watch = main.indexOf("'--watch-artifact <artifact>'")
@@ -56,7 +57,14 @@ describe('densable 2.1.283 leftover CLI flags', () => {
     expect(main.slice(snap, inherit)).toContain('hideHelp()')
     expect(main.slice(inherit, watch)).toContain('hideHelp()')
     expect(main.slice(watch, watchNo)).toContain('hideHelp()')
-    const cloud = src('src/cli/cloudSession.ts')
+    const cloudDir = join(root, 'src/cli/cloudSession')
+    const cloud = [
+      src('src/cli/cloudSession.ts'),
+      ...readdirSync(cloudDir)
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(cloudDir, f), 'utf8')),
+    ].join('\n')
     expect(cloud).toContain("'--forward-home-settings <true|false>'")
     expect(cloud).toContain('.hideHelp()')
   })
@@ -187,7 +195,7 @@ describe('densable 2.1.283 leftover --forward-home-settings APPLY', () => {
   })
 
   test('main wires parseCloudLaunch then replaceMayForwardHomeSettings', () => {
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     expect(main).toContain('parseCloudLaunch')
     expect(main).toContain(
       'applyMayForwardHomeSettings(cloudLaunch.forwardHomeSettings)',

@@ -5,6 +5,11 @@ import { describe, expect, test } from 'bun:test'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
+const readPermissionsEvalSource = () =>
+  ['../permissions.ts', '../pipelineState.ts', '../permissionEvaluator.ts']
+    .map(rel => readFileSync(join(__dirname, rel), 'utf-8'))
+    .join('\n')
+
 describe('densable 2.1.289 classifierOnly empty-action deny', () => {
   test('H3t stamps classifierRan:false on empty toAutoClassifierInput', () => {
     const src = readFileSync(join(__dirname, '../yoloClassifier.ts'), 'utf-8')
@@ -15,7 +20,7 @@ describe('densable 2.1.289 classifierOnly empty-action deny', () => {
   })
 
   test('Xe && classifierRan===false denies before Fr flag-allow', () => {
-    const src = readFileSync(join(__dirname, '../permissions.ts'), 'utf-8')
+    const src = readPermissionsEvalSource()
     expect(src).toContain(
       'gave the auto mode classifier nothing to judge (its toAutoClassifierInput is empty)',
     )
@@ -29,7 +34,7 @@ describe('densable 2.1.289 classifierOnly empty-action deny', () => {
   })
 
   test('flag-allow is after recordDenial (gold AL then Xe)', () => {
-    const src = readFileSync(join(__dirname, '../permissions.ts'), 'utf-8')
+    const src = readPermissionsEvalSource()
     const record = src.indexOf(
       'const newDenialState = recordDenial(denialState)',
     )
@@ -41,7 +46,7 @@ describe('densable 2.1.289 classifierOnly empty-action deny', () => {
   })
 
   test('unavailable always denies; classifierOnly transcript overflow denies', () => {
-    const src = readFileSync(join(__dirname, '../permissions.ts'), 'utf-8')
+    const src = readPermissionsEvalSource()
     expect(src).toContain(
       'Auto mode classifier unavailable, denying with retry guidance (fail closed)',
     )
@@ -54,7 +59,7 @@ describe('densable 2.1.289 classifierOnly empty-action deny', () => {
   })
 
   test('Agent (ht) allows on transcriptTooLong before headless abort', () => {
-    const src = readFileSync(join(__dirname, '../permissions.ts'), 'utf-8')
+    const src = readPermissionsEvalSource()
     const overflow = src.indexOf('if (classifierResult.transcriptTooLong)')
     const agentAllow = src.indexOf(
       'if (tool.name === AGENT_TOOL_NAME)',

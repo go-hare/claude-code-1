@@ -9,10 +9,17 @@
  * - `mVt` @200266252
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
-const body = readFileSync(join(import.meta.dir, '../cloudSession.ts'), 'utf8')
+const cloudSessionDir = join(import.meta.dir, '../cloudSession')
+const body = [
+  readFileSync(join(import.meta.dir, '../cloudSession.ts'), 'utf8'),
+  ...readdirSync(cloudSessionDir)
+    .filter(f => f.endsWith('.ts'))
+    .sort()
+    .map(f => readFileSync(join(cloudSessionDir, f), 'utf8')),
+].join('\n')
 
 describe('repositoryTrustPoll 283 g7r/Ztr BODY', () => {
   test('source-lock config:repo-trusted, repository_trust_required, 30000', () => {

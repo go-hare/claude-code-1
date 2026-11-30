@@ -55,7 +55,9 @@ describe('nhoGates densable 2.1.283 k0/tqn/hn', () => {
     // gold prt is length>0, not PHo's r!==$defaults
     expect(autoModeConfigHasDenyRules({ soft_deny: ['$defaults'] })).toBe(true)
     expect(autoModeConfigHasDenyRules({ hard_deny: ['Bash(rm:*)'] })).toBe(true)
-    const nho = readFileSync(join(import.meta.dir, '../permissions.ts'), 'utf8')
+    const nho = ['../permissions.ts', '../permissionEvaluator.ts']
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     expect(nho).toContain('!autoModeHasDenyRules()')
   })
 
@@ -106,7 +108,9 @@ describe('nhoGates densable 2.1.283 k0/tqn/hn', () => {
         ]),
       }),
     ).toBe(true)
-    const nho = readFileSync(join(import.meta.dir, '../permissions.ts'), 'utf8')
+    const nho = ['../permissions.ts', '../permissionEvaluator.ts']
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     expect(nho).toContain(
       '!hasClassifierRoutedSafetyCheck(result.decisionReason)',
     )
@@ -206,7 +210,9 @@ describe('nhoGates densable 2.1.283 k0/tqn/hn', () => {
   })
 
   test('desktop_forward NHo + call-site clear; Qe producer is not invented', () => {
-    const nho = readFileSync(join(import.meta.dir, '../permissions.ts'), 'utf8')
+    const nho = ['../permissions.ts', '../permissionEvaluator.ts']
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     expect(nho).toContain('isDesktopForwardSkipClassifier(context, toolUseID')
     expect(nho).toContain("'desktop_forward'")
     expect(nho).toContain("SendMessage's forward to Claude Desktop")

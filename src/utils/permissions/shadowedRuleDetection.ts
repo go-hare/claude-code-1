@@ -1,12 +1,12 @@
 import type { ToolPermissionContext } from '../../Tool.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
 import type { PermissionRule, PermissionRuleSource } from './PermissionRule.js'
 import {
   getAllowRules,
   getAskRules,
   getDenyRules,
   permissionRuleSourceDisplayString,
-} from './permissions.js'
+} from './ruleMatching.js'
 
 /**
  * Type of shadowing that makes a rule unreachable

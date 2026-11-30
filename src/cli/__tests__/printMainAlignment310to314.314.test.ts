@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 
 function readModuleTree(entryPath: string, subDir: string): string {
   return [
@@ -13,7 +14,7 @@ function readModuleTree(entryPath: string, subDir: string): string {
 }
 
 describe('main.tsx & cli/print.ts 2.1.311–2.1.314 alignment (#1281, #1359, #1385, #1413)', () => {
-  const mainSrc = readFileSync(join(import.meta.dir, '../../main.tsx'), 'utf8')
+  const mainSrc = readMainSourceTree()
   const printSrc = readModuleTree(
     join(import.meta.dir, '../print.ts'),
     join(import.meta.dir, '../print'),

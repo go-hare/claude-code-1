@@ -5,8 +5,8 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { FileWriteTool } from '@claude-code/builtin-tools/tools/FileWriteTool/FileWriteTool.js'
-import { FileEditTool } from '@claude-code/builtin-tools/tools/FileEditTool/FileEditTool.js'
+import { FileWriteTool } from 'src/tools/FileWriteTool/FileWriteTool.js'
+import { FileEditTool } from 'src/tools/FileEditTool/FileEditTool.js'
 import {
   checkWritePermissionForTool,
   denySymlinkLeafWrite,

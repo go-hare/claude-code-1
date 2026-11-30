@@ -66,10 +66,9 @@ describe('densable QLn confined hook allow strip', () => {
       'utf8',
     )
     expect(toolHooks).toContain('stripEvalConfinedHookAllow')
-    const permissions = readFileSync(
-      join(import.meta.dir, '../permissions.ts'),
-      'utf8',
-    )
+    const permissions = ['../permissions.ts', '../ruleEvaluation.ts']
+      .map(rel => readFileSync(join(import.meta.dir, rel), 'utf8'))
+      .join('\n')
     expect(permissions).toContain('isEvalConfined() && decision.behavior ===')
   })
 

@@ -11,6 +11,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { Command } from '@commander-js/extra-typings'
+import { readMainSourceTree } from './readMainSourceTree.js'
 import { registerMcpXaaIdpCommand } from '../../commands/mcp/xaaIdpCommand.js'
 import { registerApplyProjectSettingsCommand } from '../handlers/applyProjectSettings.js'
 import { filterAutoModeRulesByLabel } from '../handlers/autoMode.js'
@@ -65,7 +66,7 @@ import {
 } from '../handlers/worktreeHook.js'
 
 const REPO_ROOT = resolve(import.meta.dir, '../../..')
-const MAIN_SRC = readFileSync(join(REPO_ROOT, 'src/main.tsx'), 'utf8')
+const MAIN_SRC = readMainSourceTree()
 const CLI_ENTRY_SRC = readFileSync(
   join(REPO_ROOT, 'src/entrypoints/cli.tsx'),
   'utf8',

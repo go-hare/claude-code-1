@@ -11,8 +11,8 @@
  */
 import type { ToolPermissionContext } from '../../Tool.js'
 import { COMMAND_NAME_TAG } from '../../constants/xml.js'
-import { ENTER_PLAN_MODE_TOOL_NAME } from '@claude-code/builtin-tools/tools/EnterPlanModeTool/constants.js'
-import { EXIT_PLAN_MODE_V2_TOOL_NAME } from '@claude-code/builtin-tools/tools/ExitPlanModeTool/constants.js'
+import { ENTER_PLAN_MODE_TOOL_NAME } from 'src/tools/EnterPlanModeTool/constants.js'
+import { EXIT_PLAN_MODE_V2_TOOL_NAME } from 'src/tools/ExitPlanModeTool/constants.js'
 import {
   EXTERNAL_PERMISSION_MODES,
   type ExternalPermissionMode,
@@ -164,17 +164,17 @@ export function enterPlanModeFromWorkerRecord<T extends PlanModeResumeAppState>(
 function defaultIsExitPlanModeEnabled(): boolean {
   const { ExitPlanModeV2Tool } =
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require('@claude-code/builtin-tools/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js') as typeof import('@claude-code/builtin-tools/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js')
+    require('src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js') as typeof import('src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js')
   return ExitPlanModeV2Tool.isEnabled()
 }
 
 function defaultIsExitPlanModeDenied(ctx: ToolPermissionContext): boolean {
   const { ExitPlanModeV2Tool } =
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require('@claude-code/builtin-tools/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js') as typeof import('@claude-code/builtin-tools/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js')
+    require('src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js') as typeof import('src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js')
   const { getDenyRuleForTool } =
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require('./permissions.js') as typeof import('./permissions.js')
+    require('./ruleMatching.js') as typeof import('./ruleMatching.js')
   return getDenyRuleForTool(ctx, ExitPlanModeV2Tool) !== null
 }
 

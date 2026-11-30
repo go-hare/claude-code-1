@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 
 const ROOT = join(import.meta.dir, '../../..')
 
@@ -42,7 +43,7 @@ describe('Wave 3 cross-file wiring (#969, #1170, #984, costMetadataPusher)', () 
   })
 
   test('src/main.tsx #1170 registers ultrareview [target] with --trust-workspace', () => {
-    const src = readFileSync(join(ROOT, 'src/main.tsx'), 'utf8')
+    const src = readMainSourceTree()
     expect(src).toContain(".command('ultrareview [target]')")
     expect(src).toContain("'--trust-workspace'")
     expect(src).toContain('checkUltrareviewWorkspaceTrust')

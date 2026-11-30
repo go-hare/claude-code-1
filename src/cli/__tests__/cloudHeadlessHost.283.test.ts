@@ -9,8 +9,9 @@
  * - `headlessCloud` = m8r ∧ violin-wood (`os()`)
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 import { resetSessionHostForTests } from '../../utils/sessionHost.js'
 import {
   HEADLESS_CLOUD_STDIN_TTY_ERROR,
@@ -23,7 +24,20 @@ import {
   registeredBuiltInToolNames,
 } from '../cloudSession.js'
 
-const src = (rel: string) => readFileSync(join(import.meta.dir, rel), 'utf8')
+const src = (rel: string) => {
+  const full = join(import.meta.dir, rel)
+  if (rel === '../cloudSession.ts') {
+    const dir = join(import.meta.dir, '../cloudSession')
+    return [
+      readFileSync(full, 'utf8'),
+      ...readdirSync(dir)
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(dir, f), 'utf8')),
+    ].join('\n')
+  }
+  return readFileSync(full, 'utf8')
+}
 
 describe('cloudHeadlessHost 283 In/EVo/vVo source-lock', () => {
   test('cloudSession.ts lands gold In/EVo/vVo entry strings', () => {
@@ -1132,7 +1146,7 @@ describe('cloudHeadlessHost 283 In/EVo/vVo source-lock', () => {
   })
 
   test('main.tsx print-mode gates EVo/vVo on cloudLaunch.headlessCloud', () => {
-    const main = src('../../main.tsx')
+    const main = readMainSourceTree()
     expect(main).toContain(
       'if (cloudLaunch.headlessCloud && process.stdin.isTTY)',
     )

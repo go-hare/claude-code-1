@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'bun:test'
+import { readMainSourceTree } from '../../../cli/__tests__/readMainSourceTree.js'
 
 import {
   getEmptyToolPermissionContext,
@@ -390,10 +391,7 @@ describe('densable 2.1.239 #13 continue hard gate (Jqy)', () => {
   })
 
   test('interactive --continue passes continueRequested into processResumedConversation', () => {
-    const main = readFileSync(
-      join(import.meta.dir, '../../../main.tsx'),
-      'utf8',
-    )
+    const main = readMainSourceTree()
     const restore = readFileSync(
       join(import.meta.dir, '../../sessionRestore.ts'),
       'utf8',

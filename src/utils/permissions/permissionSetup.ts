@@ -45,8 +45,9 @@ import { planHarborWillowAutoFallback } from './autoModeHarborWillow.js'
 import { isBridgeChildAutoDefaultEnabled } from '../residualFinalEnvGates.js'
 import {
   applyDenyInsteadOfPrompting,
-  applyPermissionRulesToPermissionContext,
-} from './permissions.js'
+  clearCommandScopedAllowRules,
+} from './ruleMatching.js'
+import { applyPermissionRulesToPermissionContext } from './rulePersistence.js'
 import { settingsHaveBlockReadsOutsideWorkingDirectories } from './outsideReads.js'
 import { emitPermissionRecheck } from './permissionRecheck.js'
 import { loadAllPermissionRulesFromDisk } from './permissionsLoader.js'
@@ -81,13 +82,13 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../../services/analytics/index.js'
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { ENTER_WORKTREE_TOOL_NAME } from '@claude-code/builtin-tools/tools/EnterWorktreeTool/constants.js'
-import { EXIT_WORKTREE_TOOL_NAME } from '@claude-code/builtin-tools/tools/ExitWorktreeTool/constants.js'
-import { SYNTHETIC_OUTPUT_TOOL_NAME } from '@claude-code/builtin-tools/tools/SyntheticOutputTool/SyntheticOutputTool.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { ENTER_WORKTREE_TOOL_NAME } from 'src/tools/EnterWorktreeTool/constants.js'
+import { EXIT_WORKTREE_TOOL_NAME } from 'src/tools/ExitWorktreeTool/constants.js'
+import { SYNTHETIC_OUTPUT_TOOL_NAME } from 'src/tools/SyntheticOutputTool/SyntheticOutputTool.js'
 /* eslint-enable @typescript-eslint/no-require-imports */
-import { POWERSHELL_TOOL_NAME } from '@claude-code/builtin-tools/tools/PowerShellTool/toolName.js'
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import {
   restrictedAlwaysCodeRunningNames,
   restrictedDenyToolNames,
@@ -645,36 +646,7 @@ export function restoreDangerousPermissions(
   return { ...result, strippedDangerousRules: undefined }
 }
 
-/**
- * Official 2.1.328 `FOe` (@288422663 @260): Clear command-scoped allow rules
- * (`alwaysAllowRules.command` and `strippedDangerousRules.command`) so a
- * skill/slash-command's `allowed-tools` grants do not leak into later turns or
- * background/async subagents.
- *
- * NEVER clears `alwaysDenyRules.command`: background/async subagents and forked
- * skills call this via `stripCommandAllowedToolsForBackgroundAgent` on every
- * permission check and rely on `alwaysDenyRules.command` to enforce
- * `disallowedTools` and `frozenCommandDenies`. Turn boundaries (`runReplTurn`)
- * explicitly replace `alwaysDenyRules.command` per turn.
- */
-export function clearCommandScopedAllowRules(
-  context: ToolPermissionContext,
-): ToolPermissionContext {
-  const stripped = context.strippedDangerousRules
-  if (
-    context.alwaysAllowRules.command === undefined &&
-    stripped?.command === undefined
-  ) {
-    return context
-  }
-  return {
-    ...context,
-    alwaysAllowRules: { ...context.alwaysAllowRules, command: undefined },
-    ...(stripped
-      ? { strippedDangerousRules: { ...stripped, command: undefined } }
-      : {}),
-  }
-}
+export { clearCommandScopedAllowRules }
 
 /**
  * Official 2.1.328 (`AZt`, `chunk@288422663.js @583`):

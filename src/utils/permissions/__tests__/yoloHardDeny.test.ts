@@ -61,7 +61,14 @@ describe('hard_deny / soft_deny classifier prompts (2.1.289)', () => {
     expect(envBlock).toBeDefined()
     const countDashes = (block: string) =>
       block.split('\n').filter(l => l.startsWith('- ')).length
-    expect(countDashes(allowBlock!)).toBe(17)
+    // Official 2.1.318 #1511 moved Scheduled-Task Fires right after
+    // </user_allow_rules_to_replace> so user overrides cannot erase it (16 replaceable + 1 pinned).
+    expect(countDashes(allowBlock!)).toBe(16)
+    const afterAllowReplace = external.slice(
+      external.indexOf('</user_allow_rules_to_replace>'),
+      external.indexOf('## Soft Deny Rules'),
+    )
+    expect(afterAllowReplace).toContain('- Scheduled-Task Fires:')
     expect(countDashes(softBlock!)).toBe(72)
     expect(countDashes(hardBlock!)).toBe(1)
     expect(countDashes(envBlock!)).toBe(21)
@@ -233,7 +240,8 @@ describe('efe continuation parse of official 17/72/1/21', () => {
     const soft = efe(template, 'user_soft_deny_rules_to_replace')
     const hard = efe(template, 'user_hard_deny_rules_to_replace')
     const env = efe(template, 'user_environment_to_replace')
-    expect(allow).toHaveLength(17)
+    // Official 2.1.318 #1511 moved Scheduled-Task Fires outside <user_allow_rules_to_replace>.
+    expect(allow).toHaveLength(16)
     expect(soft).toHaveLength(72)
     expect(hard).toHaveLength(1)
     expect(env).toHaveLength(21)

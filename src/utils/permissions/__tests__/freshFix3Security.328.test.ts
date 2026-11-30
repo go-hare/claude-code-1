@@ -6,13 +6,10 @@ import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { bashToolHasPermission } from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
-import { SUPPORTED_PATH_COMMANDS } from '@claude-code/builtin-tools/tools/BashTool/pathValidation.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import {
-  GrepTool,
-  sortGrepContentLines,
-} from '@claude-code/builtin-tools/tools/GrepTool/GrepTool.js'
+import { bashToolHasPermission } from 'src/tools/BashTool/bashPermissions.js'
+import { SUPPORTED_PATH_COMMANDS } from 'src/tools/BashTool/pathValidation.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { GrepTool, sortGrepContentLines } from 'src/tools/GrepTool/GrepTool.js'
 import {
   getOriginalCwd,
   registerHookCallbacks,

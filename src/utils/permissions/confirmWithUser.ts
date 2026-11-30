@@ -7,7 +7,7 @@
  */
 import { randomUUID } from 'crypto'
 import { z } from 'zod/v4'
-import { AskUserQuestionTool } from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js'
+import { AskUserQuestionTool } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js'
 import {
   getAllowedChannels,
   getIsNonInteractiveSession,

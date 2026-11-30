@@ -9,7 +9,7 @@
  * - plan_mode_floor: non-RO tools stay ask under plan (no classifier auto)
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { FileEditTool } from '@claude-code/builtin-tools/tools/FileEditTool/FileEditTool.js'
+import { FileEditTool } from 'src/tools/FileEditTool/FileEditTool.js'
 import {
   checkWritePermissionForTool,
   generateSuggestions,
@@ -137,7 +137,7 @@ describe('checkWritePermissionForTool densable plan gate (#7)', () => {
 describe('Bash modeValidation plan must not acceptEdits-allow', () => {
   test('checkPermissionMode only auto-allows filesystem cmds in acceptEdits', async () => {
     const { checkPermissionMode } = await import(
-      '@claude-code/builtin-tools/tools/BashTool/modeValidation.js'
+      'src/tools/BashTool/modeValidation.js'
     )
     const plan = checkPermissionMode(
       { command: 'touch foo.txt' },

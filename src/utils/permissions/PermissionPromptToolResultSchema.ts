@@ -11,7 +11,7 @@ import {
   persistPermissionUpdates,
 } from './PermissionUpdate.js'
 import { permissionUpdateSchema } from './PermissionUpdateSchema.js'
-import { stripWholeToolGrantsForAsk } from './permissions.js'
+import { stripWholeToolGrantsForAsk } from './ruleMatching.js'
 
 export const inputSchema = lazySchema(() =>
   z.object({

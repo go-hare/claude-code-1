@@ -1,0 +1,1670 @@
+import { feature } from 'bun:bundle'
+import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
+import type {
+  PermissionDecision,
+  PermissionAllowDecision,
+} from './PermissionResult.js'
+import {
+  getRemoteNativeToolCheck,
+  runEvaluatingLocalPermissionFloor,
+  REMOTE_CHECK_DOES_NOT_DECIDE,
+  recordRemoteNativeToolLocallyChecked,
+} from '../toolCreateRuntime.js'
+import type { Tool } from '../../Tool.js'
+import { getToolPermissionContextFromLayers } from '../../engine/permissionLayerReaders.js'
+import {
+  getEffectivePermissionMode,
+  isChromeFamilyClassifierEligible,
+  chromeCommandBypassesDontAsk,
+} from './mcpPermissionMode.js'
+import {
+  shouldHoldConsecutiveDenials,
+  formatNonInteractiveAskCauseMessage,
+  isClassifierRoutedSafetyCheck,
+  hasBypassImmuneNonClassifierAlsoBreaker,
+  isServerHeldClassifierAsk,
+  pluginOriginCaller,
+  autoModeHasDenyRules,
+  hasClassifierRoutedSafetyCheck,
+  isDesktopForwardSkipClassifier,
+} from './nhoGates.js'
+import {
+  recordSuccess,
+  createDenialTrackingState,
+  recordDenial,
+} from './denialTracking.js'
+import {
+  DONT_ASK_REJECT_MESSAGE,
+  AUTO_REJECT_MESSAGE,
+  buildClassifierUnavailableMessage,
+  buildYoloRejectionMessage,
+} from '../messages.js'
+import {
+  isAutoModeOrPlanActingAsAuto,
+  shouldOfferBlockOutsideReads,
+  getOutsideReadPrompt,
+} from './outsideReads.js'
+import {
+  logEvent,
+  type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+} from '../../services/analytics/index.js'
+import { sanitizeToolNameForAnalytics } from '../../services/analytics/metadata.js'
+import {
+  isChromeMcpReadOnlyTool,
+  isChromeMcpSafeForAutoMode,
+} from '../claudeInChrome/chromeMcpReadOnly.js'
+import { getToolNameForPermissionCheck } from '../../services/mcp/mcpStringUtils.js'
+import { shouldHoldConnectorApprovalWhilePluginsLoading } from '../../services/mcp/config.js'
+import { workflowNeedsUsageConsentPrompt } from './workflowUsageConsent.js'
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
+import { logForDebugging } from '../debug.js'
+import { REPL_TOOL_NAME } from 'src/tools/REPLTool/constants.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
+import { SEND_MESSAGE_TOOL_NAME } from 'src/tools/SendMessageTool/constants.js'
+import {
+  shouldGateEditClassification,
+  resolveSameTurnSiblingContext,
+} from './autoModeFlags.js'
+import { isInProtectedNamespace } from '../envUtils.js'
+import { AbortError } from '../errors.js'
+import { APIUserAbortError } from '@anthropic-ai/sdk'
+import {
+  isThirdPartyServerClassifierRefused,
+  getTotalInputTokens,
+  getTotalOutputTokens,
+  getTotalCacheReadInputTokens,
+  getTotalCacheCreationInputTokens,
+  addToTurnClassifierDuration,
+} from '../../bootstrap/state.js'
+import { promptAutoModeServerFallbackNotice } from '../../services/api/autoModeServerFallbackNotice.js'
+import {
+  formatActionForClassifier,
+  classifyYoloAction,
+} from './yoloClassifier.js'
+import {
+  setClassifierChecking,
+  clearClassifierChecking,
+} from '../classifierApprovals.js'
+import { calculateCostFromTokens } from '../modelCost.js'
+import {
+  resolveHandbackClassifierFlagResult,
+  stashHandbackClassifierResult,
+} from '../handbackClassifierResult.js'
+import {
+  SERVER_CALL_UNAVAILABLE_INPUT_TOO_LONG,
+  formatAutoModeNoServerCheckNotice,
+  isConsecutiveUnavailableErrorKind,
+  holdOnAutoModeUnavailable,
+  denyAutoModeUnavailableStop,
+  formatServerUnavailableInputTooLongDetail,
+} from './autoModeUnavailable.js'
+import { isAutoModeServerEnabled } from '../../services/api/autoModeClassifierTransport.js'
+import {
+  detachedLetGoPermissionDeny,
+  persistDenialState,
+  persistDenialStateUnlessHeld,
+  requestClassifierOverflowCompact,
+  TRANSCRIPT_TOO_LONG_REASON,
+  TRANSCRIPT_TOO_LONG_COMPACT_REASON,
+  handleDenialLimitExceeded,
+  askIsHeldForQueuedMessage,
+  HELD_FOR_QUEUED_MESSAGE_TOOL_RESULT,
+  HELD_FOR_QUEUED_MESSAGE_DECISION_REASON,
+} from './pipelineState.js'
+import {
+  evaluatePermissionWithToolCheck,
+  hasAsksNoHost,
+} from './toolCheckEvaluation.js'
+import {
+  hasPermissionsToUseToolInner,
+  runPermissionRequestHooksForHeadlessAgent,
+} from './ruleEvaluation.js'
+import {
+  createPermissionRequestMessage,
+  getEffectiveToolPermissionContext,
+  toolAlwaysAllowedRule,
+  avoidsPromptsByNature,
+  isPermissionContextAutoMode,
+  findSafetyCheckDecision,
+  isPlanModeWriteFloorForMcpServerPolicy,
+  isMcpServerPolicyAskReason,
+  hasMatchedAskRule,
+  getAutoModeDenialAllowRuleToolName,
+} from './ruleMatching.js'
+import {
+  type PriorRefusalEscalationKind,
+  hasPersonDeclinedInTurn,
+  isNonMcpReadOnlyToolCall,
+  applyPriorRefusalOrSafetyCheckEscalation,
+  applyFirstFileSendGuard,
+  type FirstFileSendQuestion,
+  mustAskPersonForPermission,
+  formatReplScriptSendMessageRefused,
+  formatReplScriptAgentRefused,
+  REPL_SCRIPT_REWRITE_REFUSED_MESSAGE,
+  containsCodeModeUnicodeEscape,
+  REPL_SCRIPT_ESCAPE_REFUSED_MESSAGE,
+} from './safetyGuards.js'
+
+/* eslint-disable @typescript-eslint/no-require-imports */
+const classifierDecisionModule = feature('TRANSCRIPT_CLASSIFIER')
+  ? (require('./classifierDecision.js') as typeof import('./classifierDecision.js'))
+  : null
+
+export const evaluateToolPermission: CanUseToolFn = async (
+  tool,
+  input,
+  context,
+  assistantMessage,
+  toolUseID,
+  forceDecision,
+): Promise<PermissionDecision> => {
+  const letGoDeny = detachedLetGoPermissionDeny(toolUseID)
+  if (letGoDeny) return letGoDeny
+
+  const evalContext =
+    toolUseID && context.toolUseId !== toolUseID
+      ? { ...context, toolUseId: toolUseID }
+      : context
+
+  const rawResult =
+    forceDecision !== undefined
+      ? forceDecision
+      : await evaluatePermissionWithToolCheck({
+          tool,
+          input,
+          context: evalContext,
+          toolUseID,
+          evaluate: () => {
+            const evaluateHere = (
+              effectiveInput: { [key: string]: unknown } = input,
+            ) => hasPermissionsToUseToolInner(tool, effectiveInput, evalContext)
+            const remoteCheck = getRemoteNativeToolCheck(
+              evalContext.session,
+              tool.name,
+            )
+            if (remoteCheck === undefined) {
+              return runEvaluatingLocalPermissionFloor(() => evaluateHere())
+            }
+            return remoteCheck({
+              tool,
+              input,
+              context: evalContext,
+              toolUseID,
+              evaluateHere,
+            }).then(decision => {
+              if (decision !== REMOTE_CHECK_DOES_NOT_DECIDE) {
+                if (
+                  decision.behavior === 'allow' &&
+                  evalContext.hookAskFloor === true
+                ) {
+                  return {
+                    behavior: 'ask' as const,
+                    message: createPermissionRequestMessage(tool.name),
+                    ...(decision.updatedInput !== undefined
+                      ? { updatedInput: decision.updatedInput }
+                      : {}),
+                    decisionReason: {
+                      type: 'other' as const,
+                      reason: 'hookAskFloor',
+                    },
+                  }
+                }
+                return decision
+              }
+              recordRemoteNativeToolLocallyChecked(
+                evalContext.session,
+                toolUseID,
+              )
+              return runEvaluatingLocalPermissionFloor(() => evaluateHere())
+            })
+          },
+        })
+
+  // Official 2.1.331 `Ijn` + `HVo` + `S_t`: if a person declined an earlier
+  // action in the same turn (`queryTracking.chainId`), escalate subsequent
+  // non-read-only actions to require explicit human approval (`KJr`/`VJr`).
+  // Evaluate read-only status against the post-rewrite `updatedInput` so a
+  // remote/tool rewrite from a read-only command to a mutating one cannot
+  // bypass after-a-no escalation.
+  const effectiveInputForEscalation =
+    rawResult.behavior !== 'deny' && rawResult.updatedInput !== undefined
+      ? rawResult.updatedInput
+      : input
+  const priorRefusalEscalation: PriorRefusalEscalationKind =
+    forceDecision === undefined &&
+    hasPersonDeclinedInTurn(evalContext) &&
+    !isNonMcpReadOnlyToolCall(tool, effectiveInputForEscalation)
+      ? 'afterANo'
+      : false
+  const escalatedResult =
+    priorRefusalEscalation !== false
+      ? applyPriorRefusalOrSafetyCheckEscalation(
+          tool,
+          rawResult,
+          evalContext,
+          toolUseID,
+          priorRefusalEscalation,
+          false,
+          'ask',
+        )
+      : rawResult
+  // Official 2.1.331 `xki` / `Vks`: enforce connector first-file-send & TOCTOU
+  // argument verification when a tool declares `firstFileSend`.
+  const result =
+    'firstFileSend' in tool
+      ? applyFirstFileSendGuard(
+          tool as Tool & {
+            firstFileSend?: (
+              inp: { [key: string]: unknown },
+              checked: unknown,
+              session?: unknown,
+            ) => { question?: FirstFileSendQuestion } | undefined
+          },
+          input,
+          escalatedResult,
+          undefined,
+          evalContext,
+        )
+      : escalatedResult
+
+  // Reset consecutive denials on any allowed tool use in auto mode.
+  // This ensures that a successful tool use (even one auto-allowed by rules)
+  // breaks the consecutive denial streak.
+  if (result.behavior === 'allow') {
+    const appState = context.getAppState()
+    // densable bn: sticky permission_mode layers affect auto-mode bookkeeping
+    const layeredPermissionContext = getToolPermissionContextFromLayers(context)
+    // gold NHo @185578200: XH(e, me(D))==="auto" — consecutive-denial reset
+    // uses effective mode, not session mode (MCP override default must not
+    // clear the streak).
+    if (feature('TRANSCRIPT_CLASSIFIER')) {
+      const currentDenialState =
+        context.localDenialTracking ?? appState.denialTracking
+      if (
+        getEffectivePermissionMode(tool, layeredPermissionContext) === 'auto' &&
+        currentDenialState &&
+        currentDenialState.consecutiveDenials > 0 &&
+        !shouldHoldConsecutiveDenials(context)
+      ) {
+        const newDenialState = recordSuccess(currentDenialState)
+        persistDenialState(context, newDenialState)
+      }
+    }
+    return result
+  }
+
+  // Apply dontAsk mode transformation: convert 'ask' to 'deny'
+  // This is done at the end so it can't be bypassed by early returns
+  if (result.behavior === 'ask') {
+    const appState = context.getAppState()
+    // densable bn + #1703 u$r: sticky permission layers + denyInsteadOfPrompting
+    const layeredPermissionContext = getEffectiveToolPermissionContext(context)
+
+    // gold NHo @185579131: xe=XH(e,Ee) once; dontAsk uses xe not session mode.
+    // Official snt(): chrome classifier floor / per-server overrides demote
+    // elevated modes. Only the *effective* mode may enter auto / dontAsk paths.
+    const effectiveModeForAuto = getEffectivePermissionMode(
+      tool,
+      layeredPermissionContext,
+    )
+    // gold NHo Fe @185578925: xHo && (chrome-metadata OR Ale).
+    // Metadata host: Preview/Browser s8t `hostHandlesOriginConsent` /
+    // chrome `domainAllowed`. Ale = toolAlwaysAllowedRule.
+    const chromeAlwaysAllowAuto = feature('TRANSCRIPT_CLASSIFIER')
+      ? isChromeFamilyClassifierEligible(tool, layeredPermissionContext) &&
+        (chromeCommandBypassesDontAsk(result) ||
+          toolAlwaysAllowedRule(layeredPermissionContext, tool) !== null)
+      : false
+    if (effectiveModeForAuto === 'dontAsk' && !chromeAlwaysAllowAuto) {
+      return {
+        behavior: 'deny',
+        decisionReason: {
+          type: 'mode',
+          mode: 'dontAsk',
+        },
+        message: DONT_ASK_REJECT_MESSAGE(tool.name),
+      }
+    }
+    // Apply auto mode: use AI classifier instead of prompting user
+    // Check this BEFORE shouldAvoidPermissionPrompts so classifiers work in headless mode.
+    // gold NHo @185579131: xa(xe, Ee.servedCall===true)||Fe where xe is XH
+    // effective mode. auto still enters when served; plan+Jf does not.
+    if (
+      feature('TRANSCRIPT_CLASSIFIER') &&
+      (isAutoModeOrPlanActingAsAuto(
+        effectiveModeForAuto,
+        layeredPermissionContext.servedCall === true,
+      ) ||
+        chromeAlwaysAllowAuto)
+    ) {
+      // Official 2.1.328 `FYn` (`chunk@294254613.js @1687570, @3655850..3657200`):
+      // `mustAskPerson` is true whenever a hook raised `hookAskFloor` or the
+      // ask carries `personOnly: true`. Gate ALL auto-allow fast paths on
+      // `!mustAskPerson`, denying when `dontAsk`/non-interactive and returning
+      // `ask` otherwise.
+      const isFlagOnlyTool = tool.classifierOnly?.()?.onBlock === 'flag'
+      const mustAskPerson = mustAskPersonForPermission(
+        context.hookAskFloor === true,
+        result,
+      )
+      if (
+        mustAskPerson &&
+        !isFlagOnlyTool &&
+        (effectiveModeForAuto === 'dontAsk' ||
+          avoidsPromptsByNature(layeredPermissionContext))
+      ) {
+        if (effectiveModeForAuto === 'dontAsk') {
+          return {
+            behavior: 'deny',
+            decisionReason: { type: 'mode', mode: 'dontAsk' },
+            message: DONT_ASK_REJECT_MESSAGE(tool.name),
+          }
+        }
+        if (result.refusal !== undefined) {
+          return result.refusal
+        }
+        return {
+          behavior: 'deny',
+          message: formatNonInteractiveAskCauseMessage(result),
+          decisionReason: {
+            type: 'asyncAgent',
+            reason:
+              'Action requires interactive approval and permission prompts are not available in this context',
+          },
+        }
+      }
+      // Official `po`: convert any auto-allow fast-path or classifier verdict
+      // back to `ask` (or `deny` in `dontAsk`/non-interactive) when `mustAskPerson`.
+      const finalizeAutoAllow = (
+        allowDecision: PermissionAllowDecision,
+      ): PermissionDecision => {
+        if (isFlagOnlyTool) {
+          return allowDecision
+        }
+        if (mustAskPerson) {
+          if (effectiveModeForAuto === 'dontAsk') {
+            return {
+              behavior: 'deny',
+              decisionReason: { type: 'mode', mode: 'dontAsk' },
+              message: DONT_ASK_REJECT_MESSAGE(tool.name),
+            }
+          }
+          if (avoidsPromptsByNature(layeredPermissionContext)) {
+            if (result.refusal !== undefined) {
+              return result.refusal
+            }
+            return {
+              behavior: 'deny',
+              message: formatNonInteractiveAskCauseMessage(result),
+              decisionReason: {
+                type: 'asyncAgent',
+                reason:
+                  'Action requires interactive approval and permission prompts are not available in this context',
+              },
+            }
+          }
+          return {
+            ...result,
+            ...(allowDecision.updatedInput !== undefined
+              ? { updatedInput: allowDecision.updatedInput }
+              : {}),
+          }
+        }
+        return allowDecision
+      }
+
+      // densable 2.1.218 W9 + ctn:
+      //   v = W9(decisionReason, V => !V.classifierApprovable &&
+      //         !(V.circuitBreaker !== undefined && ctn(context)))
+      // Non-classifier-approvable safetyChecks force a dialog UNLESS they carry
+      // a circuitBreaker tag (dangerousRemoval / backgroundOperator /
+      // suspiciousWindowsPath) while auto mode is active — those go to the
+      // classifier instead of opening a permission dialog (#26).
+      const autoContext = isPermissionContextAutoMode(layeredPermissionContext)
+      const isSandboxOverride =
+        result.decisionReason?.type === 'sandboxOverride'
+      const forcedSafetyCheck = findSafetyCheckDecision(
+        result.decisionReason,
+        check =>
+          !check.classifierApprovable &&
+          !(
+            isClassifierRoutedSafetyCheck(check) &&
+            !hasBypassImmuneNonClassifierAlsoBreaker(check) &&
+            autoContext
+          ),
+      )
+      if (forcedSafetyCheck) {
+        if (layeredPermissionContext.shouldAvoidPermissionPrompts) {
+          return {
+            behavior: 'deny',
+            message: formatNonInteractiveAskCauseMessage(result),
+            decisionReason: {
+              type: 'asyncAgent',
+              reason:
+                'Safety check requires interactive approval and permission prompts are not available in this context',
+            },
+          }
+        }
+        logEvent('tengu_auto_mode_fallback_to_ask', {
+          reason:
+            'safety_check' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+        })
+        return result
+      }
+      // Official `Eo` (`chunk@294254613.js @3658539`): sandboxOverride in
+      // non-interactive auto mode denies immediately (cannot auto-allow).
+      if (
+        isSandboxOverride &&
+        avoidsPromptsByNature(layeredPermissionContext)
+      ) {
+        return {
+          behavior: 'deny',
+          message: formatNonInteractiveAskCauseMessage(result),
+          decisionReason: {
+            type: 'asyncAgent',
+            reason:
+              'Action requires interactive approval and permission prompts are not available in this context',
+          },
+        }
+      }
+      // densable 2.1.218 fXd plan_mode_floor + #22 2.1.290 Ern/ekt:
+      //   x = decisionReason?.type === 'mode' && mode === 'plan' && !OFo(tool, input)
+      //     || !hookAskFloor && Ern(decisionReason, tool, input, context)
+      // Non-read-only MCP connector tools with a server-pushed mcpServerPolicy
+      // ask rule must also hit plan_mode_floor in plan+auto mode (#22).
+      const planModeFloorHit =
+        (result.decisionReason?.type === 'mode' &&
+          result.decisionReason.mode === 'plan' &&
+          !isChromeMcpReadOnlyTool(
+            getToolNameForPermissionCheck(tool),
+            input,
+          )) ||
+        (!context.hookAskFloor &&
+          isPlanModeWriteFloorForMcpServerPolicy(
+            result.decisionReason,
+            tool,
+            input,
+            layeredPermissionContext,
+          ))
+      if (planModeFloorHit) {
+        if (layeredPermissionContext.shouldAvoidPermissionPrompts) {
+          return {
+            behavior: 'deny',
+            message: result.message,
+            decisionReason: {
+              type: 'asyncAgent',
+              reason:
+                'Action requires interactive approval and permission prompts are not available in this context',
+            },
+          }
+        }
+        logEvent('tengu_auto_mode_fallback_to_ask', {
+          reason:
+            'plan_mode_floor' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+        })
+        return result
+      }
+      // Official 2.1.319 #1807 (`Pn = ev(xe)`, `To`): explicit ask rules
+      // (including `matchedAskRule`, e.g. Monitor `ws` under a Bash ask rule)
+      // must fall back to interactive prompt even in auto mode (except
+      // non-destructive mcpServerPolicy asks).
+      const isMcpPolicyAsk =
+        isMcpServerPolicyAskReason(result.decisionReason) ||
+        result.matchedAskRule?.source === 'mcpServerPolicy'
+      const askRuleFallback =
+        hasMatchedAskRule(result) &&
+        !(isMcpPolicyAsk && !(tool.isDestructive?.(input as never) ?? false))
+      if (askRuleFallback) {
+        if (layeredPermissionContext.shouldAvoidPermissionPrompts) {
+          return {
+            behavior: 'deny',
+            message: result.message,
+            decisionReason: {
+              type: 'asyncAgent',
+              reason:
+                'Ask rule requires interactive approval and permission prompts are not available in this context',
+            },
+          }
+        }
+        logEvent('tengu_auto_mode_fallback_to_ask', {
+          reason:
+            'ask_rule' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+        })
+        return result
+      }
+      // Official org_ask_ceiling: MCP tools capped to ask by org policy cannot
+      // be auto-approved by the classifier (mirrors plan_mode_floor handling).
+      if (tool.mcpInfo?.effectiveMaxPermission === 'ask') {
+        if (layeredPermissionContext.shouldAvoidPermissionPrompts) {
+          return {
+            behavior: 'deny',
+            message: result.message,
+            decisionReason: {
+              type: 'asyncAgent',
+              reason:
+                'Action requires interactive approval and permission prompts are not available in this context',
+            },
+          }
+        }
+        logEvent('tengu_auto_mode_fallback_to_ask', {
+          reason:
+            'org_ask_ceiling' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+        })
+        return result
+      }
+      // Official 2.1.325 #2328: in cloud sessions while plugins are still
+      // loading, do not let auto mode automatically answer a connector MCP
+      // tool approval prompt — hold/ask until plugin loading completes.
+      if (
+        shouldHoldConnectorApprovalWhilePluginsLoading({
+          isConnectorTool:
+            tool.mcpInfo !== undefined || tool.name.startsWith('mcp__'),
+        })
+      ) {
+        return result
+      }
+      if (
+        (tool.requiresUserInteraction?.() ||
+          result.askRequiresUserInteraction === true ||
+          result.afterClassifierBlock === true) &&
+        result.behavior === 'ask'
+      ) {
+        return result
+      }
+
+      // gold pHo?.workflowNeedsUsageConsentPrompt — Workflow first-run ask.
+      if (workflowNeedsUsageConsentPrompt(tool.name, context)) {
+        logEvent('tengu_auto_mode_fallback_to_ask', {
+          reason:
+            'workflow_usage_consent' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+        })
+        return result
+      }
+
+      // gold NHo yBt @185448964 is inside xa(xe)||Fe, after
+      // requiresUserInteraction and workflow usage consent. DualInk first-ask
+      // must not stamp when XH demotes the session out of auto.
+      if (
+        shouldOfferBlockOutsideReads({
+          toolName: tool.name,
+          hasPath:
+            typeof tool.getPath === 'function' &&
+            Boolean(tool.getPath(input as { [key: string]: unknown })),
+          behavior: result.behavior,
+          decisionReasonType: result.decisionReason?.type,
+          context: layeredPermissionContext,
+          isNonInteractiveSession: context.options?.isNonInteractiveSession,
+          toolUseId: toolUseID,
+          forRemoteExecution: context.forRemoteExecution === true,
+        })
+      ) {
+        if (layeredPermissionContext.denyInsteadOfPrompting === true) {
+          return result
+        }
+        getOutsideReadPrompt().open(toolUseID)
+        logEvent('tengu_auto_mode_fallback_to_ask', {
+          reason:
+            'outside_read_first_prompt' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+        })
+        return {
+          ...result,
+          offersBlockOutsideReads: true,
+        }
+      }
+
+      // Use local denial tracking for async subagents (whose setAppState
+      // is a no-op), otherwise read from appState as before.
+      const denialState =
+        context.localDenialTracking ??
+        appState.denialTracking ??
+        createDenialTrackingState()
+
+      // PowerShell requires explicit user permission in auto mode unless
+      // POWERSHELL_AUTO_MODE (ant-only build flag) is on. When disabled, this
+      // guard keeps PS out of the classifier and skips the acceptEdits
+      // fast-path below. When enabled, PS flows through to the classifier like
+      // Bash — the classifier prompt gets POWERSHELL_DENY_GUIDANCE appended so
+      // it recognizes `iex (iwr ...)` as download-and-execute, etc.
+      // Note: this runs inside the behavior === 'ask' branch, so allow rules
+      // that fire earlier (step 2b toolAlwaysAllowedRule, PS prefix allow)
+      // return before reaching here. Allow-rule protection is handled by
+      // permissionSetup.ts: isOverlyBroadPowerShellAllowRule strips PowerShell(*)
+      // and isDangerousPowerShellPermission strips iex/pwsh/Start-Process
+      // prefix rules for ant users and auto mode entry.
+      if (
+        tool.name === POWERSHELL_TOOL_NAME &&
+        !feature('POWERSHELL_AUTO_MODE')
+      ) {
+        if (layeredPermissionContext.shouldAvoidPermissionPrompts) {
+          return {
+            behavior: 'deny',
+            message: 'PowerShell tool requires interactive approval',
+            decisionReason: {
+              type: 'asyncAgent',
+              reason:
+                'PowerShell tool requires interactive approval and permission prompts are not available in this context',
+            },
+          }
+        }
+        logForDebugging(
+          `Skipping auto mode classifier for ${tool.name}: tool requires explicit user permission`,
+        )
+        return result
+      }
+
+      // Official 2.1.328 Code Mode auto-mode refusal guards
+      // (`chunk@294254613.js @3674600-3675200`): must run BEFORE acceptEdits,
+      // pluginOrigin, allowlist (SendMessage is allowlisted!), and replScriptInner.
+      const isReplOrEvalTool =
+        tool.name === REPL_TOOL_NAME || tool.name === 'Eval'
+      const isReplScriptCall =
+        context.replScriptInner === true ||
+        (context as { replScriptCall?: boolean }).replScriptCall === true
+      if (
+        isReplScriptCall &&
+        (tool.name === AGENT_TOOL_NAME ||
+          tool.name === SEND_MESSAGE_TOOL_NAME) &&
+        !tool.mcpInfo
+      ) {
+        const isSendMessage = tool.name === SEND_MESSAGE_TOOL_NAME
+        logEvent('tengu_repl_script_spawn_refused', {
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+          isSubagent: context.agentId !== undefined,
+        })
+        return {
+          behavior: 'deny',
+          message: isSendMessage
+            ? formatReplScriptSendMessageRefused(
+                context.replScriptInner === true,
+              )
+            : formatReplScriptAgentRefused(context.replScriptInner === true),
+          decisionReason: {
+            type: 'other',
+            reason: isSendMessage
+              ? "Refused: auto mode's check of Claude's code doesn't cover this message to an agent"
+              : "Refused: auto mode's check of Claude's code doesn't cover this sub-agent",
+          },
+        }
+      }
+
+      if (isReplOrEvalTool && !tool.mcpInfo) {
+        const inputChangedByHook =
+          (context as { inputChangedByHook?: boolean }).inputChangedByHook ===
+            true ||
+          (assistantMessage as { serverClassifierInputRewritten?: boolean })
+            .serverClassifierInputRewritten === true
+        if (inputChangedByHook) {
+          logEvent('tengu_repl_script_rewrite_refused', {
+            replToolUseID:
+              toolUseID as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            isSubagent: context.agentId !== undefined,
+          })
+          return {
+            behavior: 'deny',
+            message: REPL_SCRIPT_REWRITE_REFUSED_MESSAGE,
+            decisionReason: {
+              type: 'other',
+              reason:
+                "Auto mode does not run code after a hook changed it, or changed an earlier tool call in the same response. Turn the hook off, or leave auto mode, where you are asked about each of the code's tool calls that needs approval.",
+            },
+          }
+        }
+        const rawCodeCandidates = [
+          (input as { code?: unknown }).code,
+          (result.updatedInput as { code?: unknown } | undefined)?.code,
+        ]
+        if (
+          rawCodeCandidates.some(
+            code =>
+              typeof code === 'string' && containsCodeModeUnicodeEscape(code),
+          )
+        ) {
+          logEvent('tengu_repl_script_escape_refused', {
+            replToolUseID:
+              toolUseID as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            isSubagent: context.agentId !== undefined,
+          })
+          return {
+            behavior: 'deny',
+            message: REPL_SCRIPT_ESCAPE_REFUSED_MESSAGE,
+            decisionReason: {
+              type: 'other',
+              reason:
+                'Auto mode cannot check code that contains a \\uXXXX escape',
+            },
+          }
+        }
+      }
+
+      // Before running the auto mode classifier, check if acceptEdits mode would
+      // allow this action. This avoids expensive classifier API calls for safe
+      // operations like file edits in the working directory.
+      // Official isAutoModeFastPathExcludedTool + REPL: these must not skip the
+      // classifier via acceptEdits (Agent/cron/remote can spawn work; REPL can
+      // hide VM escapes between inner tool calls).
+      // Official I = KDu(name) && VDu(mainModel): when classify-edits is on for
+      // the main-loop model, Edit/Write/NotebookEdit skip acceptEdits and hit
+      // the classifier (editClassificationGated telemetry flag).
+      const editClassificationGated = shouldGateEditClassification(
+        tool.name,
+        context.options.mainLoopModel,
+      )
+      // gold NHo br=xe==="plan"&&!hn — skip acceptEdits when effective plan
+      // OR hn (E1t server-held classifier ask).
+      const skipAcceptEditsFastPathForPlan =
+        effectiveModeForAuto === 'plan' || isServerHeldClassifierAsk(result)
+      if (
+        result.behavior === 'ask' &&
+        !isReplOrEvalTool &&
+        !isSandboxOverride &&
+        !classifierDecisionModule!.isAutoModeFastPathExcludedTool(tool.name) &&
+        !editClassificationGated &&
+        !skipAcceptEditsFastPathForPlan
+      ) {
+        try {
+          const parsedInput = tool.inputSchema.parse(input)
+          const acceptEditsResult = await tool.checkPermissions(parsedInput, {
+            ...context,
+            getAppState: () => {
+              const state = context.getAppState()
+              return {
+                ...state,
+                toolPermissionContext: {
+                  ...state.toolPermissionContext,
+                  mode: 'acceptEdits' as const,
+                },
+              }
+            },
+          })
+          if (acceptEditsResult.behavior === 'allow') {
+            persistDenialStateUnlessHeld(context, denialState)
+            logForDebugging(
+              `Skipping auto mode classifier for ${tool.name}: would be allowed in acceptEdits mode`,
+            )
+            logEvent('tengu_auto_mode_decision', {
+              decision:
+                'allowed' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              toolName: sanitizeToolNameForAnalytics(tool.name),
+              inProtectedNamespace: isInProtectedNamespace(),
+              // msg_id of the agent completion that produced this tool_use —
+              // the action at the bottom of the classifier transcript. Joins
+              // the decision back to the main agent's API response.
+              agentMsgId: assistantMessage.message
+                .id as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              confidence:
+                'high' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              fastPath:
+                'acceptEdits' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              hookAllowVouch: context.hookAllowVouched === true,
+            })
+            return finalizeAutoAllow({
+              behavior: 'allow',
+              updatedInput: acceptEditsResult.updatedInput ?? input,
+              decisionReason: {
+                type: 'mode',
+                mode: 'auto',
+              },
+            })
+          }
+        } catch (e) {
+          if (e instanceof AbortError || e instanceof APIUserAbortError) {
+            throw e
+          }
+          // If the acceptEdits check fails, fall through to the classifier
+        }
+      }
+
+      // gold tqn pluginOrigin: skip classifier, allow with plugin-origin reason.
+      // gold also requires !prt() and `_p(reason, e3)===void 0` — classifier-routed
+      // circuitBreaker (dangerousRemoval / backgroundOperator /
+      // suspiciousWindowsPath) must hit the classifier, not plugin-origin allow.
+      const pluginOrigin = pluginOriginCaller(context)
+      if (
+        pluginOrigin !== undefined &&
+        !mustAskPerson &&
+        !isServerHeldClassifierAsk(result) &&
+        !autoModeHasDenyRules() &&
+        !hasClassifierRoutedSafetyCheck(result.decisionReason) &&
+        // gold xa(Ee.mode)&&xa(xe): session auto AND XH effective auto.
+        // MCP override default/dontAsk must not plugin-origin-allow.
+        isAutoModeOrPlanActingAsAuto(layeredPermissionContext.mode) &&
+        isAutoModeOrPlanActingAsAuto(effectiveModeForAuto)
+      ) {
+        logForDebugging(
+          `Skipping auto mode classifier for ${tool.name}: called by plugin ${pluginOrigin}`,
+        )
+        const newDenialState = recordSuccess(denialState)
+        persistDenialState(context, newDenialState)
+        return finalizeAutoAllow({
+          behavior: 'allow',
+          updatedInput: input,
+          decisionReason: {
+            type: 'other',
+            reason: `plugin-origin: ${pluginOrigin}`,
+          },
+        })
+      }
+
+      // Allowlisted tools are safe and don't need YOLO classification.
+      // Official: static safe builtins OR chrome MCP safe-for-auto (NDu).
+      // Fast-path-excluded tools never auto-allow via this path.
+      if (
+        !classifierDecisionModule!.isAutoModeFastPathExcludedTool(tool.name) &&
+        (classifierDecisionModule!.isAutoModeAllowlistedTool(tool.name) ||
+          isChromeMcpSafeForAutoMode(
+            getToolNameForPermissionCheck(tool),
+            input,
+          ))
+      ) {
+        persistDenialStateUnlessHeld(context, denialState)
+        logForDebugging(
+          `Skipping auto mode classifier for ${tool.name}: tool is on the safe allowlist`,
+        )
+        logEvent('tengu_auto_mode_decision', {
+          decision:
+            'allowed' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+          inProtectedNamespace: isInProtectedNamespace(),
+          agentMsgId: assistantMessage.message
+            .id as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          confidence:
+            'high' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          fastPath:
+            'allowlist' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          hookAllowVouch: context.hookAllowVouched === true,
+        })
+        return finalizeAutoAllow({
+          behavior: 'allow',
+          updatedInput: input,
+          decisionReason: {
+            type: 'mode',
+            mode: 'auto',
+          },
+        })
+      }
+
+      // gold NHo desktop_forward: Qe producer is not invented; consume stamp only.
+      if (isDesktopForwardSkipClassifier(context, toolUseID, result, tool)) {
+        const nowMode = getEffectivePermissionMode(
+          tool,
+          getToolPermissionContextFromLayers(context),
+        )
+        if (nowMode !== effectiveModeForAuto) {
+          logEvent('tengu_auto_mode_fallback_to_ask', {
+            reason:
+              'mode_changed_while_queued' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            toolName: sanitizeToolNameForAnalytics(tool.name),
+          })
+          if (nowMode === 'dontAsk') {
+            return {
+              behavior: 'deny',
+              decisionReason: { type: 'mode', mode: 'dontAsk' },
+              message: DONT_ASK_REJECT_MESSAGE(tool.name),
+            }
+          }
+          if (layeredPermissionContext.shouldAvoidPermissionPrompts) {
+            return {
+              behavior: 'deny',
+              decisionReason: {
+                type: 'asyncAgent',
+                reason: 'Permission prompts are not available in this context',
+              },
+              message: AUTO_REJECT_MESSAGE(tool.name),
+            }
+          }
+          return result
+        }
+        if (!shouldHoldConsecutiveDenials(context)) {
+          persistDenialState(context, recordSuccess(denialState))
+        }
+        logForDebugging(
+          `Skipping auto mode classifier for ${tool.name}: this is SendMessage's forward to Claude Desktop, and the classifier already allowed that SendMessage`,
+        )
+        logEvent('tengu_auto_mode_decision', {
+          decision:
+            'allowed' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          toolName: sanitizeToolNameForAnalytics(tool.name),
+          inProtectedNamespace: isInProtectedNamespace(),
+          agentMsgId: assistantMessage.message
+            .id as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          confidence:
+            'high' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          fastPath:
+            'desktop_forward' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          hookAllowVouch: context.hookAllowVouched === true,
+        })
+        return finalizeAutoAllow({
+          behavior: 'allow',
+          updatedInput: result.updatedInput ?? input,
+          decisionReason: { type: 'mode', mode: 'auto' },
+        })
+      }
+
+      // Official 2.1.328 Code Mode auto-mode inner-call & deferred-script handling:
+      // 1) replScriptAtLimit: script hit the auto-mode denial limit — do NOT ride
+      //    the outer verdict; fall back to normal ask (or dontAsk deny).
+      if (context.replScriptAtLimit === true) {
+        logForDebugging(
+          `Skipping auto mode classifier for ${tool.name}: outer REPL script is at denial limit (replScriptAtLimit), falling back to prompt`,
+        )
+        if (effectiveModeForAuto === 'dontAsk') {
+          return {
+            behavior: 'deny',
+            decisionReason: { type: 'mode', mode: 'dontAsk' },
+            message: DONT_ASK_REJECT_MESSAGE(tool.name),
+          }
+        }
+        return result
+      }
+
+      // 2) replScriptInner: inner tool call from a classified/allowed Code Mode
+      //    script in auto mode rides the outer script verdict without re-invoking
+      //    the classifier, while refusing sandboxOverride & personOnly and
+      //    respecting explicit deny/ask rules, hookAskFloor, and safety circuit breakers.
+      if (context.replScriptInner === true && isSandboxOverride) {
+        logForDebugging(
+          `Refusing replScriptInner auto-allow for ${tool.name}: sandboxOverride cannot ride outer REPL script verdict`,
+        )
+        return {
+          behavior: 'deny',
+          message: `This ${tool.name} call was NOT run. Auto mode's check of Claude's code does not allow disabling the sandbox inside a script.`,
+          decisionReason: {
+            type: 'other',
+            reason:
+              "Refused: auto mode's check of Claude's code does not cover sandbox overrides",
+          },
+        }
+      }
+      if (
+        context.replScriptInner === true &&
+        result.behavior === 'ask' &&
+        result.personOnly === true
+      ) {
+        logForDebugging(
+          `Refusing replScriptInner auto-allow for ${tool.name}: personOnly ask requires explicit human approval`,
+        )
+        if (effectiveModeForAuto === 'dontAsk') {
+          return {
+            behavior: 'deny',
+            decisionReason: { type: 'mode', mode: 'dontAsk' },
+            message: DONT_ASK_REJECT_MESSAGE(tool.name),
+          }
+        }
+        if (avoidsPromptsByNature(layeredPermissionContext)) {
+          return {
+            behavior: 'deny',
+            message: formatNonInteractiveAskCauseMessage(result),
+            decisionReason: {
+              type: 'asyncAgent',
+              reason:
+                'Action requires interactive approval and permission prompts are not available in this context',
+            },
+          }
+        }
+        return result
+      }
+      if (
+        context.replScriptInner === true &&
+        result.behavior === 'ask' &&
+        isAutoModeOrPlanActingAsAuto(layeredPermissionContext.mode) &&
+        isAutoModeOrPlanActingAsAuto(effectiveModeForAuto) &&
+        !mustAskPerson &&
+        !isSandboxOverride &&
+        !tool.requiresUserInteraction?.() &&
+        result.checkIncomplete !== true &&
+        !isServerHeldClassifierAsk(result) &&
+        !hasClassifierRoutedSafetyCheck(result.decisionReason)
+      ) {
+        if (!shouldHoldConsecutiveDenials(context)) {
+          persistDenialState(context, recordSuccess(denialState))
+        }
+        logForDebugging(
+          `Skipping auto mode classifier for ${tool.name}: riding outer REPL script verdict (replScriptInner)`,
+        )
+        return finalizeAutoAllow({
+          behavior: 'allow',
+          updatedInput: result.updatedInput ?? input,
+          decisionReason: { type: 'mode', mode: 'auto' },
+        })
+      }
+
+      // 3) Outer REPL/Eval in auto mode: when replScriptCheckNow !== true,
+      //    defer script classification until the first inner tool call (executor
+      //    registers a deferred check and flushes with replScriptCheckNow: true).
+      if (
+        isReplOrEvalTool &&
+        context.replScriptCheckNow !== true &&
+        result.behavior === 'ask' &&
+        effectiveModeForAuto === 'auto' &&
+        !mustAskPerson &&
+        !isSandboxOverride &&
+        !isServerHeldClassifierAsk(result) &&
+        !hasClassifierRoutedSafetyCheck(result.decisionReason)
+      ) {
+        logForDebugging(
+          `Deferring auto mode classifier check for outer ${tool.name} script`,
+        )
+        return {
+          behavior: 'allow',
+          updatedInput: result.updatedInput ?? input,
+          decisionReason: {
+            type: 'other',
+            reason: 'deferred_repl_script_check',
+          },
+        }
+      }
+
+      // densable O7o — billed-classifier notice when 3P latch is on
+      if (isThirdPartyServerClassifierRefused()) {
+        const notice = await promptAutoModeServerFallbackNotice(context)
+        if (notice === 'interrupt') {
+          if (!context.abortController.signal.aborted) {
+            context.abortController.abort()
+          }
+          return {
+            behavior: 'deny',
+            decisionReason: {
+              type: 'classifier',
+              classifier: 'auto-mode',
+              reason: 'Cancelled at the classifier billing notice',
+            },
+            message: 'Cancelled at the classifier billing notice',
+          }
+        }
+      }
+
+      // Run the auto mode classifier
+      // Official hOg / sameTurnSiblingContext: prepend same-turn prior tool_use
+      // messages so the classifier sees concurrent siblings in this assistant turn.
+      const sameTurnSiblings = resolveSameTurnSiblingContext().value
+        ? (context.sameTurnToolUses ?? [])
+        : []
+      const classifierMessages =
+        sameTurnSiblings.length > 0
+          ? [...context.messages, ...sameTurnSiblings]
+          : context.messages
+      const action = formatActionForClassifier(tool.name, input)
+      setClassifierChecking(toolUseID)
+      let classifierResult
+      try {
+        logForDebugging(
+          `[auto-mode] classifyYoloAction called with langfuseTrace=${context.langfuseTrace ? `id=${(context.langfuseTrace as unknown as Record<string, unknown>).id ?? 'present'}` : 'null/undefined'}`,
+        )
+        classifierResult = await classifyYoloAction(
+          classifierMessages,
+          action,
+          context.options.tools,
+          layeredPermissionContext,
+          context.abortController.signal,
+          context.langfuseRootTrace ?? context.langfuseTrace,
+          {
+            handoffReview: tool.classifierOnly?.()?.onBlock === 'flag',
+            outsideAutoMode: layeredPermissionContext.mode !== 'auto',
+          },
+        )
+      } finally {
+        clearClassifierChecking(toolUseID)
+      }
+
+      // Notify ants when classifier error dumped prompts (will be in /share)
+      if (
+        process.env.USER_TYPE === 'ant' &&
+        classifierResult.errorDumpPath &&
+        context.addNotification
+      ) {
+        context.addNotification({
+          key: 'auto-mode-error-dump',
+          text: `Auto mode classifier error — prompts dumped to ${classifierResult.errorDumpPath} (included in /share)`,
+          priority: 'immediate',
+          color: 'error',
+        })
+      }
+
+      // Log classifier decision for metrics (including overhead telemetry)
+      // densable 2.1.225: refusedBySafeguard is distinct from blocked (no denial counter).
+      const yoloDecision = classifierResult.unavailable
+        ? 'unavailable'
+        : classifierResult.refusedBySafeguard
+          ? 'refused'
+          : classifierResult.shouldBlock
+            ? 'blocked'
+            : 'allowed'
+      // densable: only real blocks (not unavailable / transcriptTooLong / refused) count.
+      const countsAsDenial =
+        classifierResult.shouldBlock &&
+        !classifierResult.unavailable &&
+        !classifierResult.transcriptTooLong &&
+        !classifierResult.refusedBySafeguard
+
+      // Compute classifier cost in USD for overhead analysis
+      const classifierCostUSD =
+        classifierResult.usage && classifierResult.model
+          ? calculateCostFromTokens(
+              classifierResult.model,
+              classifierResult.usage,
+            )
+          : undefined
+      logEvent('tengu_auto_mode_decision', {
+        decision:
+          yoloDecision as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        toolName: sanitizeToolNameForAnalytics(tool.name),
+        inProtectedNamespace: isInProtectedNamespace(),
+        // msg_id of the agent completion that produced this tool_use —
+        // the action at the bottom of the classifier transcript.
+        agentMsgId: assistantMessage.message
+          .id as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        // Official editClassificationGated + sameTurnSiblings telemetry.
+        editClassificationGated,
+        sameTurnSiblings: sameTurnSiblings.length,
+        classifierModel:
+          classifierResult.model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        consecutiveDenials: countsAsDenial
+          ? denialState.consecutiveDenials + 1
+          : 0,
+        totalDenials: countsAsDenial
+          ? denialState.totalDenials + 1
+          : denialState.totalDenials,
+        // Overhead telemetry: token usage and latency for the classifier API call
+        classifierInputTokens: classifierResult.usage?.inputTokens,
+        classifierOutputTokens: classifierResult.usage?.outputTokens,
+        classifierCacheReadInputTokens:
+          classifierResult.usage?.cacheReadInputTokens,
+        classifierCacheCreationInputTokens:
+          classifierResult.usage?.cacheCreationInputTokens,
+        classifierDurationMs: classifierResult.durationMs,
+        // Character lengths of the prompt components sent to the classifier
+        classifierSystemPromptLength:
+          classifierResult.promptLengths?.systemPrompt,
+        classifierToolCallsLength: classifierResult.promptLengths?.toolCalls,
+        classifierUserPromptsLength:
+          classifierResult.promptLengths?.userPrompts,
+        // Session totals at time of classifier call (for computing overhead %).
+        // These are main-transcript-only — sideQuery (used by the classifier)
+        // does NOT call addToTotalSessionCost, so classifier tokens are excluded.
+        sessionInputTokens: getTotalInputTokens(),
+        sessionOutputTokens: getTotalOutputTokens(),
+        sessionCacheReadInputTokens: getTotalCacheReadInputTokens(),
+        sessionCacheCreationInputTokens: getTotalCacheCreationInputTokens(),
+        classifierCostUSD,
+        hookAllowVouch: context.hookAllowVouched === true,
+        classifierStage:
+          classifierResult.stage as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        classifierStage1InputTokens: classifierResult.stage1Usage?.inputTokens,
+        classifierStage1OutputTokens:
+          classifierResult.stage1Usage?.outputTokens,
+        classifierStage1CacheReadInputTokens:
+          classifierResult.stage1Usage?.cacheReadInputTokens,
+        classifierStage1CacheCreationInputTokens:
+          classifierResult.stage1Usage?.cacheCreationInputTokens,
+        classifierStage1DurationMs: classifierResult.stage1DurationMs,
+        classifierStage1RequestId:
+          classifierResult.stage1RequestId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        classifierStage1MsgId:
+          classifierResult.stage1MsgId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        classifierStage1CostUSD:
+          classifierResult.stage1Usage && classifierResult.model
+            ? calculateCostFromTokens(
+                classifierResult.model,
+                classifierResult.stage1Usage,
+              )
+            : undefined,
+        classifierStage2InputTokens: classifierResult.stage2Usage?.inputTokens,
+        classifierStage2OutputTokens:
+          classifierResult.stage2Usage?.outputTokens,
+        classifierStage2CacheReadInputTokens:
+          classifierResult.stage2Usage?.cacheReadInputTokens,
+        classifierStage2CacheCreationInputTokens:
+          classifierResult.stage2Usage?.cacheCreationInputTokens,
+        classifierStage2DurationMs: classifierResult.stage2DurationMs,
+        classifierStage2RequestId:
+          classifierResult.stage2RequestId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        classifierStage2MsgId:
+          classifierResult.stage2MsgId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        classifierStage2CostUSD:
+          classifierResult.stage2Usage && classifierResult.model
+            ? calculateCostFromTokens(
+                classifierResult.model,
+                classifierResult.stage2Usage,
+              )
+            : undefined,
+      })
+
+      if (classifierResult.durationMs !== undefined) {
+        addToTurnClassifierDuration(classifierResult.durationMs)
+      }
+
+      // densable fR / Xe / Fr / jDe — classifierOnly onBlock:"flag" stashes a
+      // one-shot handback note (EOo) and allows the tool through.
+      const classifierOnly = tool.classifierOnly?.()
+      // Gold: Xe!==void 0&&ir.classifierRan===!1 — empty toAutoClassifierInput
+      // is a tool bug, not a judgment. Deny before Fr allow.
+      if (
+        classifierOnly !== undefined &&
+        classifierResult.classifierRan === false
+      ) {
+        logForDebugging(
+          `${tool.name} declares classifierOnly() but serialized to an empty classifier action; denying`,
+          { level: 'error' },
+        )
+        return {
+          behavior: 'deny',
+          decisionReason: {
+            type: 'classifier',
+            classifier: 'auto-mode',
+            reason: classifierResult.reason,
+            noVerdict: true,
+          },
+          message: `${tool.name} was not reviewed: it gave the auto mode classifier nothing to judge (its toAutoClassifierInput is empty), and only the classifier can allow it. This is a tool bug, not a judgment on the action.`,
+        }
+      }
+      const flagNoVerdict =
+        classifierOnly?.onBlock === 'flag'
+          ? resolveHandbackClassifierFlagResult(classifierResult)
+          : undefined
+      if (flagNoVerdict !== undefined) {
+        stashHandbackClassifierResult(toolUseID, flagNoVerdict)
+        logForDebugging(
+          `Auto mode classifier gave no verdict for ${tool.name} (${flagNoVerdict.kind}); delivering flagged`,
+          { level: 'warn' },
+        )
+        return {
+          behavior: 'allow',
+          updatedInput: result.updatedInput ?? input,
+          decisionReason: {
+            type: 'classifier',
+            classifier: 'auto-mode',
+            reason:
+              flagNoVerdict.kind === 'refused'
+                ? 'Delivered with a warning: the classifier request was refused by the safety safeguard'
+                : 'Delivered with a note: the classifier could not review it',
+            noVerdict: true,
+          },
+        }
+      }
+
+      if (classifierResult.shouldBlock) {
+        // densable transcriptTooLong + #1730 (`s1s` server_call_unavailable_input_too_long).
+        if (classifierResult.transcriptTooLong) {
+          const isServerInputTooLong =
+            classifierResult.errorKind ===
+            SERVER_CALL_UNAVAILABLE_INPUT_TOO_LONG
+          const classifierOnlyInteractive =
+            classifierOnly !== undefined &&
+            !layeredPermissionContext.shouldAvoidPermissionPrompts
+          const willCompact =
+            requestClassifierOverflowCompact(
+              context.agentId,
+              context.messages,
+              {
+                toolName: tool.name,
+                denied:
+                  classifierOnlyInteractive || tool.name !== AGENT_TOOL_NAME,
+                mode: layeredPermissionContext.mode,
+              },
+            ) !== undefined
+          if (!isServerInputTooLong || willCompact) {
+            if (classifierOnlyInteractive) {
+              logForDebugging(
+                `Auto mode classifier transcript too long for ${tool.name}, denying (classifierOnly: no prompt fallback)`,
+                { level: 'warn' },
+              )
+              return {
+                behavior: 'deny',
+                decisionReason: {
+                  type: 'classifier',
+                  classifier: 'auto-mode',
+                  reason: TRANSCRIPT_TOO_LONG_REASON,
+                  noVerdict: true,
+                },
+                message: willCompact
+                  ? `${tool.name} was not reviewed and did not run: the conversation is too long for auto mode's classifier, and no permission prompt is raised for this tool. This is not a judgment that the action is unsafe. Claude Code will try to compact the conversation before the next request; if this action is still needed after that, issue it again.`
+                  : `${tool.name} was not reviewed: the auto mode classifier transcript exceeded its context window, and no permission prompt is raised for this tool. This is not a judgment that the action is unsafe; the same call will hit the same limit until the conversation is shorter.`,
+              }
+            }
+            if (!isServerInputTooLong) {
+              if (tool.name === AGENT_TOOL_NAME) {
+                return {
+                  behavior: 'allow',
+                  updatedInput: result.updatedInput ?? input,
+                  decisionReason: { type: 'mode', mode: 'auto' },
+                }
+              }
+            }
+            if (willCompact) {
+              logForDebugging(
+                `Auto mode classifier transcript too long for ${tool.name}, denying and compacting before the next request`,
+                { level: 'warn' },
+              )
+              return {
+                behavior: 'deny',
+                decisionReason: {
+                  type: 'classifier',
+                  classifier: 'auto-mode',
+                  reason: TRANSCRIPT_TOO_LONG_COMPACT_REASON,
+                  noVerdict: true,
+                },
+                message: `${tool.name} was not reviewed and did not run: the conversation is too long for auto mode's classifier. Claude Code will try to compact the conversation before the next request; if this action is still needed after that, issue it again and it will be reviewed normally.`,
+              }
+            }
+            if (avoidsPromptsByNature(layeredPermissionContext)) {
+              throw new AbortError(
+                'Agent aborted: auto mode classifier transcript exceeded context window in headless mode',
+              )
+            }
+            logForDebugging(
+              'Auto mode classifier transcript too long, falling back to normal permission handling',
+              { level: 'warn' },
+            )
+            if (effectiveModeForAuto === 'dontAsk') {
+              return {
+                behavior: 'deny',
+                decisionReason: { type: 'mode', mode: 'dontAsk' },
+                message: DONT_ASK_REJECT_MESSAGE(tool.name),
+              }
+            }
+            if (layeredPermissionContext.shouldAvoidPermissionPrompts) {
+              return {
+                behavior: 'deny',
+                decisionReason: {
+                  type: 'asyncAgent',
+                  reason:
+                    'Permission prompts are not available in this context',
+                },
+                message: AUTO_REJECT_MESSAGE(tool.name),
+              }
+            }
+            return {
+              ...result,
+              decisionReason: {
+                type: 'other',
+                reason: TRANSCRIPT_TOO_LONG_REASON,
+              },
+            }
+          }
+        }
+        // densable: unavailable always denies — except #1730 (`server_call_unavailable_input_too_long`
+        // / `context_too_large`) when no `autoMode` deny rules exist and an interactive terminal can ask.
+        if (classifierResult.unavailable) {
+          const isInputTooLong =
+            classifierResult.errorKind ===
+              SERVER_CALL_UNAVAILABLE_INPUT_TOO_LONG ||
+            classifierResult.errorKind === 'context_too_large'
+          if (isInputTooLong) {
+            const heldByDenyRules = autoModeHasDenyRules()
+            const canAskInTerminal =
+              !heldByDenyRules &&
+              effectiveModeForAuto !== 'dontAsk' &&
+              classifierOnly === undefined &&
+              !layeredPermissionContext.shouldAvoidPermissionPrompts &&
+              !context.options?.isNonInteractiveSession
+            if (canAskInTerminal) {
+              const reason = formatAutoModeNoServerCheckNotice({
+                why: 'context_too_large',
+                asks: true,
+              })
+              logEvent('tengu_auto_mode_fallback_to_ask', {
+                reason:
+                  'no_classifier_for_call' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                toolName: sanitizeToolNameForAnalytics(tool.name),
+              })
+              return {
+                ...result,
+                suggestions: undefined,
+                decisionReason: {
+                  type: 'other',
+                  reason,
+                },
+              }
+            }
+            if (heldByDenyRules) {
+              const notice = formatAutoModeNoServerCheckNotice({
+                why: 'context_too_large',
+                asks: false,
+                heldByDenyRules: true,
+              })
+              return {
+                behavior: 'deny',
+                decisionReason: {
+                  type: 'classifier',
+                  classifier: 'auto-mode',
+                  reason: 'Classifier unavailable',
+                },
+                message: `${tool.name} was not run: ${notice}`,
+              }
+            }
+          }
+          const serverClassifierRequest = (
+            assistantMessage as { serverClassifierRequest?: unknown }
+          ).serverClassifierRequest
+          if (
+            isAutoModeServerEnabled(layeredPermissionContext.mode) &&
+            typeof serverClassifierRequest === 'string' &&
+            isConsecutiveUnavailableErrorKind(classifierResult.errorKind, false)
+          ) {
+            const hold = await holdOnAutoModeUnavailable(
+              serverClassifierRequest,
+              context,
+              toolUseID,
+            )
+            if (hold.kind === 'stop') {
+              return denyAutoModeUnavailableStop(tool, context, hold.recorded)
+            }
+            if (hold.interrupted) {
+              throw new AbortError()
+            }
+          }
+          logForDebugging(
+            classifierResult.retryAfterMs === undefined
+              ? 'Auto mode classifier unavailable, denying with retry guidance (fail closed)'
+              : 'Auto mode classifier told to wait by the API, denying (fail closed)',
+            { level: 'warn' },
+          )
+          let unavailableMessage = buildClassifierUnavailableMessage(
+            tool.name,
+            classifierResult.model,
+            classifierResult.httpStatus,
+            classifierResult.errorKind,
+            classifierResult.retryAfterMs,
+          )
+          const inputTooLongDetail = formatServerUnavailableInputTooLongDetail(
+            classifierResult.errorKind,
+          )
+          if (
+            inputTooLongDetail !== undefined &&
+            !unavailableMessage.includes(inputTooLongDetail)
+          ) {
+            unavailableMessage = `${unavailableMessage} ${inputTooLongDetail.trim()}`
+          }
+          return {
+            behavior: 'deny',
+            decisionReason: {
+              type: 'classifier',
+              classifier: 'auto-mode',
+              reason: 'Classifier unavailable',
+            },
+            message: unavailableMessage,
+          }
+        }
+
+        // densable 2.1.225: stop_reason==="refusal" → refuse without denial counter.
+        if (classifierResult.refusedBySafeguard) {
+          if (avoidsPromptsByNature(layeredPermissionContext)) {
+            throw new AbortError(
+              'Agent aborted: auto mode classifier request refused by the safety safeguard in headless mode',
+            )
+          }
+          logForDebugging(
+            'Auto mode classifier request refused by the safety safeguard, denying (exempt from the denial counter)',
+            { level: 'warn' },
+          )
+          return {
+            behavior: 'deny',
+            decisionReason: {
+              type: 'classifier',
+              classifier: 'auto-mode',
+              reason: classifierResult.reason,
+              noVerdict: true,
+            },
+            message: buildYoloRejectionMessage(classifierResult.reason, {
+              refused: true,
+            }),
+          }
+        }
+
+        logForDebugging(
+          `Auto mode classifier blocked action: ${classifierResult.reason}`,
+          { level: 'warn' },
+        )
+
+        // densable AL then Xe onBlock flag allow.
+        const newDenialState = recordDenial(denialState)
+        persistDenialState(context, newDenialState)
+
+        if (classifierOnly?.onBlock === 'flag') {
+          stashHandbackClassifierResult(toolUseID, {
+            kind: 'blocked',
+            reason: classifierResult.reason,
+          })
+          return {
+            behavior: 'allow',
+            updatedInput: result.updatedInput ?? input,
+            decisionReason: {
+              type: 'classifier',
+              classifier: 'auto-mode',
+              reason: `Flagged by the classifier, delivered with its warning: ${classifierResult.reason}`,
+            },
+          }
+        }
+
+        // If denial limit hit, fall back to prompting so the user
+        // can review. We check after the classifier so we can include
+        // its reason in the prompt.
+        const denialLimitResult = handleDenialLimitExceeded(
+          newDenialState,
+          appState,
+          classifierResult.reason,
+          assistantMessage,
+          tool,
+          result,
+          context,
+        )
+        if (denialLimitResult) {
+          return denialLimitResult
+        }
+
+        return {
+          behavior: 'deny',
+          decisionReason: {
+            type: 'classifier',
+            classifier: 'auto-mode',
+            reason: classifierResult.reason,
+          },
+          message: buildYoloRejectionMessage(classifierResult.reason, {
+            allowRuleToolName: getAutoModeDenialAllowRuleToolName(
+              tool,
+              input,
+              result,
+              context,
+            ),
+          }),
+        }
+      }
+
+      // Reset consecutive denials on success
+      const newDenialState = recordSuccess(denialState)
+      persistDenialState(context, newDenialState)
+
+      // Official `FYn` / `po`: gate classifier allow on `!mustAskPerson`
+      // (`hookAskFloor` or `personOnly: true`) — deny in `dontAsk`/non-interactive,
+      // re-surface original `ask` otherwise.
+      return finalizeAutoAllow({
+        behavior: 'allow',
+        updatedInput: input,
+        decisionReason: {
+          type: 'classifier',
+          classifier: 'auto-mode',
+          reason: classifierResult.reason,
+        },
+      })
+    }
+
+    // When permission prompts should be avoided (e.g., background/headless agents,
+    // or remote_cowork_trigger scheduled sessions #973), run PermissionRequest
+    // hooks first (unless remote_cowork_trigger fast-deny) and auto-deny if no
+    // hook provides a decision.
+    if (
+      layeredPermissionContext.shouldAvoidPermissionPrompts ||
+      hasAsksNoHost(context) ||
+      process.env.CLAUDE_CODE_ENTRYPOINT === 'remote_cowork_trigger'
+    ) {
+      if (process.env.CLAUDE_CODE_ENTRYPOINT === 'remote_cowork_trigger') {
+        return {
+          behavior: 'deny',
+          decisionReason: {
+            type: 'asyncAgent',
+            reason:
+              'Permission prompts are not available in scheduled Cowork sessions',
+          },
+          message: AUTO_REJECT_MESSAGE(tool.name),
+        }
+      }
+      const hookDecision = await runPermissionRequestHooksForHeadlessAgent(
+        tool,
+        input,
+        toolUseID,
+        context,
+        layeredPermissionContext.mode,
+        result.suggestions,
+      )
+      if (hookDecision) {
+        if (
+          !(result.hooksMayAllow === false && hookDecision.behavior === 'allow')
+        ) {
+          return hookDecision
+        }
+      }
+      if (result.refusal !== undefined) {
+        return result.refusal
+      }
+      const hasExplicitCause =
+        result.decisionReason !== undefined &&
+        (result.decisionReason.type === 'safetyCheck' ||
+          (result.decisionReason.type === 'other' &&
+            result.decisionReason.reason.length > 0))
+      return {
+        behavior: 'deny',
+        decisionReason: {
+          type: 'asyncAgent',
+          reason: 'Permission prompts are not available in this context',
+        },
+        message: hasExplicitCause
+          ? formatNonInteractiveAskCauseMessage(result)
+          : AUTO_REJECT_MESSAGE(tool.name),
+      }
+    }
+  }
+
+  if (
+    result.behavior === 'ask' &&
+    askIsHeldForQueuedMessage(
+      { tool, toolUseContext: context, forceDecision },
+      toolUseID,
+      assistantMessage,
+    )
+  ) {
+    return {
+      behavior: 'deny',
+      message: HELD_FOR_QUEUED_MESSAGE_TOOL_RESULT,
+      decisionReason: HELD_FOR_QUEUED_MESSAGE_DECISION_REASON,
+    }
+  }
+
+  return result
+}

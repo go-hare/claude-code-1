@@ -12,6 +12,7 @@ import {
 } from '@commander-js/extra-typings'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 import {
   concatPluginDirs,
   parseAwaitInitializeLine,
@@ -37,7 +38,7 @@ const src = (rel: string) => readFileSync(join(root, rel), 'utf8')
 
 describe('densable 2.1.283 await-claim / await-initialize / thinking-display', () => {
   test('commander hideHelp order: session-mirror, await-claim, input-format, await-initialize', () => {
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     const mirror = main.indexOf("'--session-mirror'")
     const awaitClaim = main.indexOf("'--await-claim'")
     const inputFormat = main.indexOf("'--input-format <format>'")
@@ -55,7 +56,7 @@ describe('densable 2.1.283 await-claim / await-initialize / thinking-display', (
   })
 
   test('commander hideHelp --thinking-display after --thinking before --max-thinking-tokens', () => {
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     const thinking = main.indexOf("'--thinking <mode>'")
     const display = main.indexOf("'--thinking-display <display>'")
     const maxTokens = main.indexOf("'--max-thinking-tokens <tokens>'")
@@ -141,7 +142,7 @@ describe('densable 2.1.283 await-claim / await-initialize / thinking-display', (
   })
 
   test('gate error strings 1:1 gold nn', () => {
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     expect(main).toContain(
       'Error: --await-initialize requires --input-format=stream-json.',
     )
@@ -254,7 +255,7 @@ describe('densable 2.1.283 await-claim / await-initialize / thinking-display', (
     expect(awaitInit).toContain("logSdkLaunchInitializeSad('stdin_error')")
     expect(awaitInit).toContain("logSdkLaunchInitializeBad('parse_threw')")
     expect(awaitInit).toContain('logSdkLaunchInitializeOk()')
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     expect(main).toContain('recordStartupPhase(')
     expect(main).toContain("'await_initialize_ms'")
   })

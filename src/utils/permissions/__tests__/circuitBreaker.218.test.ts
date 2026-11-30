@@ -26,7 +26,7 @@ const {
 } = await import('../permissions')
 
 const { detectPossiblyEmptyVariableRm } = await import(
-  '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
+  'src/tools/BashTool/bashPermissions.js'
 )
 
 const { isDangerousRemovalPath } = await import('../pathValidation.js')

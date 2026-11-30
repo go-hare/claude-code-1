@@ -3,12 +3,12 @@ import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { z } from 'zod/v4'
-import { FileReadTool } from '@claude-code/builtin-tools/tools/FileReadTool/FileReadTool.js'
+import { FileReadTool } from 'src/tools/FileReadTool/FileReadTool.js'
 import {
   clearSendUserFileArgsStashForTesting,
   SEND_USER_FILE_ARGUMENTS_CHANGED_ERROR,
   SendUserFileTool,
-} from '@claude-code/builtin-tools/tools/SendUserFileTool/SendUserFileTool.js'
+} from 'src/tools/SendUserFileTool/SendUserFileTool.js'
 import {
   buildTool,
   getEmptyToolPermissionContext,

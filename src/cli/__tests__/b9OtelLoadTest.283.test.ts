@@ -10,20 +10,18 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 
 const root = join(import.meta.dir, '../../..')
 const src = (rel: string) => readFileSync(join(root, rel), 'utf8')
 
 describe('densable 2.1.283 B9 OTEL / load_test / mantle CLI source-lock', () => {
   test('CLI commander does not invent --otel / --load-test / --mantle flags', () => {
-    const main = src('src/main.tsx')
-    const host = src('src/cli/registerCliHostCommands.ts')
-    for (const body of [main, host]) {
-      expect(body).not.toContain('--otel')
-      expect(body).not.toContain('--load-test')
-      expect(body).not.toContain('--mantle')
-      expect(body).not.toContain('load_test_mode')
-    }
+    const main = readMainSourceTree()
+    expect(main).not.toContain('--otel')
+    expect(main).not.toContain('--load-test')
+    expect(main).not.toContain('--mantle')
+    expect(main).not.toContain('load_test_mode')
   })
 
   test('startup apply: initializeTelemetryAfterTrust + otelHeadersHelper $Nr prefetch', () => {
@@ -87,14 +85,14 @@ describe('densable 2.1.283 B9 OTEL / load_test / mantle CLI source-lock', () => 
     const gates = src('src/utils/residualFinalEnvGates.ts')
     expect(gates).toContain('CLAUDE_CODE_USE_MANTLE')
 
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     expect(main).not.toContain('.option(--mantle')
     expect(main).not.toContain(".option('--mantle")
   })
 
   test('load_test_mode is not a local CLI gate (gateway STRING-ONLY)', () => {
     const auth = src('src/utils/auth.ts')
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     const init = src('src/entrypoints/init.ts')
     for (const body of [auth, main, init]) {
       expect(body).not.toContain('load_test_mode')

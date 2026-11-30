@@ -69,7 +69,7 @@ import {
   HeadlessCloudFeatureHandles,
   HeadlessCloudFrames,
   HeadlessCloudLiveness,
-} from './cloudSession.js'
+} from './cloudSession/protocolQueues.js'
 import {
   leftoverQnServedTools,
   leftoverServedToolsKit,
@@ -80,7 +80,7 @@ import {
   groupNotApplied,
   isHeadlessHostDialogKind,
   pushCreatePermissionMode,
-} from './leftoverUnique.js'
+} from './cloudRefuseShared.js'
 
 /** gold `ho` next to leftover `tn` */
 const defaultClock: HeadlessWorkerClock = {

@@ -11,7 +11,7 @@
  *   leftover `tn.attach` @202385551 BODY 8835 B
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   analyticsMock,
@@ -86,7 +86,14 @@ describe('leftoverHeadlessClient 283 leftover tn remaining BODY', () => {
     const client = src('../leftoverHeadlessClient.ts')
     const leftoverUnique = src('../leftoverUnique.ts')
     const leftoverCopy = src('../leftoverHeadlessCopy.ts')
-    const session = src('../cloudSession.ts')
+    const cloudDir = join(import.meta.dir, '../cloudSession')
+    const session = [
+      src('../cloudSession.ts'),
+      ...readdirSync(cloudDir)
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(cloudDir, f), 'utf8')),
+    ].join('\n')
     expect(client).toContain('leftover `tn.drainOutbound` @202380196')
     expect(client).toContain('leftover `tn.emit` @202380366')
     expect(client).toContain('leftover `tn.closeFromSignal` @202377840')

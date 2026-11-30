@@ -3,8 +3,8 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'fs'
 import { homedir, tmpdir } from 'os'
 import { join } from 'path'
 import { getEmptyToolPermissionContext } from '../../../Tool.js'
-import { FileEditTool } from '../../../../packages/builtin-tools/src/tools/FileEditTool/FileEditTool.js'
-import { FileWriteTool } from '../../../../packages/builtin-tools/src/tools/FileWriteTool/FileWriteTool.js'
+import { FileEditTool } from '../../../../src/tools/FileEditTool/FileEditTool.js'
+import { FileWriteTool } from '../../../../src/tools/FileWriteTool/FileWriteTool.js'
 import { serverClassifierBetasEligible } from '../../../services/api/autoModeClassifierTransport.js'
 import {
   isAutoDefaultAwaitsServedSettings,

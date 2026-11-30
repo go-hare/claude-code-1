@@ -4,7 +4,7 @@
  * no host width wrapper; text col plain column; Esc=Tt one-shot; Ctrl+C=CJ.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 /** Strip block/line comments so source-string asserts only see real code. */
@@ -18,8 +18,15 @@ const clawdSrc = stripComments(
     'utf8',
   ),
 )
+const agentViewDir = join(import.meta.dir, '../agentView')
 const agentViewSrc = stripComments(
-  readFileSync(join(import.meta.dir, '../AgentView.tsx'), 'utf8'),
+  [
+    readFileSync(join(import.meta.dir, '../AgentView.tsx'), 'utf8'),
+    ...readdirSync(agentViewDir)
+      .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+      .sort()
+      .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+  ].join('\n'),
 )
 
 describe('AgentView header logo / path layout', () => {

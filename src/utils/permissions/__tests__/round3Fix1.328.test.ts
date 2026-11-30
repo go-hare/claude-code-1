@@ -19,14 +19,14 @@ import { join } from 'path'
 import {
   bashToolHasPermission,
   buildUnparsedDangerousRmAsk,
-} from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
+} from 'src/tools/BashTool/bashPermissions.js'
 import {
   recordSandboxStateAtCheck,
   shouldKeepRewrittenCommandInSandbox,
-} from '@claude-code/builtin-tools/tools/BashTool/shouldUseSandbox.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { sortGrepContentLines } from '@claude-code/builtin-tools/tools/GrepTool/GrepTool.js'
-import { powershellToolHasPermission } from '@claude-code/builtin-tools/tools/PowerShellTool/powershellPermissions.js'
+} from 'src/tools/BashTool/shouldUseSandbox.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { sortGrepContentLines } from 'src/tools/GrepTool/GrepTool.js'
+import { powershellToolHasPermission } from 'src/tools/PowerShellTool/powershellPermissions.js'
 import {
   getAllowedSettingSources,
   getOriginalCwd,

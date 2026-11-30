@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DiagnosticInfo } from '../../utils/doctorDiagnostic.js';
@@ -22,11 +22,28 @@ import {
 import { buildServerItemProps, getScopeHeading } from '../../components/mcp/MCPListPanel.js';
 import type { ServerInfo } from '../../components/mcp/types.js';
 import { formatShortNotifChannel, NOTIF_CHANNEL_OPTIONS } from '../../components/Settings/Config.js';
+import { readConfigSourceTree } from '../../components/Settings/__tests__/readConfigSourceTree.js';
 import { AGENT_VIEW_EMPTY_HEADING, AGENT_VIEW_EMPTY_SUBTITLE } from '../AgentView.js';
 import { buildFleetFooterHints, fleetDeleteActionForBackend } from '../fleetView/helpers.js';
 
 const SRC = join(import.meta.dir, '../..');
-const readSrc = (rel: string): string => readFileSync(join(SRC, rel), 'utf8');
+const readSrc = (rel: string): string => {
+  if (rel === 'components/Settings/Config.tsx') {
+    return readConfigSourceTree();
+  }
+  const base = readFileSync(join(SRC, rel), 'utf8');
+  if (rel === 'screens/AgentView.tsx') {
+    const dir = join(SRC, 'screens/agentView');
+    return [
+      base,
+      ...readdirSync(dir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(dir, f), 'utf8')),
+    ].join('\n');
+  }
+  return base;
+};
 
 function stripAnsi(text: string): string {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping ANSI SGR sequences in test output

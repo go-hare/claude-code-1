@@ -6,7 +6,7 @@ import { z } from 'zod'
 ;(globalThis as unknown as { MACRO: { VERSION: string } }).MACRO = {
   VERSION: 'test',
 }
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/prompt.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
 import { isDangerousRemovalPath } from '../pathValidation.js'
 import { checkReadPermissionForTool } from '../filesystem.js'
 import { getEmptyToolPermissionContext } from '../../../Tool.js'

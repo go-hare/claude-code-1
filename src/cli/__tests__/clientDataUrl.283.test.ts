@@ -8,6 +8,7 @@ import { webcrypto } from 'crypto'
 import { mkdtempSync, readFileSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { readMainSourceTree } from './readMainSourceTree.js'
 import {
   CLIENT_DATA_CLOUD_REFUSE,
   CLIENT_DATA_URL_ERROR_PREFIX,
@@ -142,7 +143,7 @@ describe('densable 2.1.283 client-data-url strings', () => {
   })
 
   test('main wires flag OR env and xso/Pso exits', () => {
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     expect(main).toContain("'--client-data-url <url>'")
     expect(main).toContain(
       'process.env.CLAUDE_CODE_CLIENT_DATA_URL = clientDataUrl',

@@ -16,7 +16,7 @@ import {
 } from '../settings/settings.js'
 import { getSettingSourceDisplayNameLowercase } from '../settings/constants.js'
 import { jsonStringify } from '../slowOperations.js'
-import { toPosixPath } from './filesystem.js'
+import { toPosixPath } from './filesystemPaths.js'
 import { isModeBlockedByHeldToAuto } from './PermissionMode.js'
 import type { PermissionRuleValue } from './PermissionRule.js'
 import type {

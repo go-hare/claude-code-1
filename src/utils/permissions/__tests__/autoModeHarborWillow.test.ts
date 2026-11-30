@@ -107,7 +107,10 @@ describe('kgn Uht wiring (251 #12)', () => {
     const start = src.indexOf('export function initialPermissionModeFromCLI')
     const end = src.indexOf('export function parseToolListFromCLI')
     const body = src.slice(start, end)
-    expect(body).toContain('harborWillow: isAutoDefaultLaunchEnabled()')
+    // Official 2.1.326 #290/#291 extracts harborWillow = isAutoDefaultLaunchEnabled() || ...
+    expect(body).toContain('isAutoDefaultLaunchEnabled()')
+    expect(body).toContain('planHarborWillowAutoFallback({')
+    expect(body).toContain('harborWillow,')
   })
 
   test('densable 2.1.289 wires bridgeChildAutoDefault from residual env gate', () => {

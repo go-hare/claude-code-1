@@ -17,9 +17,9 @@
  *   shells and the curl/wget/kubectl special-cases.
  */
 
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { POWERSHELL_TOOL_NAME } from '@claude-code/builtin-tools/tools/PowerShellTool/toolName.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { getSettingsForSource } from '../settings/settings.js'
 import { normalizeLegacyToolName } from './permissionRuleParser.js'

@@ -6,7 +6,7 @@
  *   leftover `tn.initializeWorker` @202378433 BODY 1004 B
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   analyticsMock,
@@ -71,7 +71,14 @@ describe('leftoverHeadlessAttach 283 leftover Yo/tn compositor', () => {
     const worker = src('../leftoverHeadlessWorker.ts')
     const leftoverUnique = src('../leftoverUnique.ts')
     const leftoverCopy = src('../leftoverHeadlessCopy.ts')
-    const session = src('../cloudSession.ts')
+    const cloudDir = join(import.meta.dir, '../cloudSession')
+    const session = [
+      src('../cloudSession.ts'),
+      ...readdirSync(cloudDir)
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(cloudDir, f), 'utf8')),
+    ].join('\n')
     expect(attach).toContain('leftover `Yo` @202433401 BODY 5407 B')
     expect(attach).toContain('function An(')
     expect(attach).toContain('attachHeadlessCloudSession')

@@ -11,7 +11,7 @@ import { join } from 'path'
   VERSION: 'test',
 }
 
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/constants.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/constants.js'
 import { getEmptyToolPermissionContext } from '../../../Tool.js'
 import {
   type FsOperations,

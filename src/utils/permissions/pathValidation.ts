@@ -1,6 +1,6 @@
 import { homedir, hostname, networkInterfaces } from 'os'
 import { dirname, isAbsolute, resolve } from 'path'
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/prompt.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
 import type { ToolPermissionContext } from '../../Tool.js'
 import { getPlatform } from '../../utils/platform.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'

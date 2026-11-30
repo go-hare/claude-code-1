@@ -1,42 +1,71 @@
-import { beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import * as realConcurrentSessions from 'src/utils/concurrentSessions.js'
+import * as realConfig from 'src/utils/config.js'
+import * as realSettings from 'src/utils/settings/settings.js'
+import {
+  createSettingsMock,
+  restoreSettingsMockWith,
+  snapshotModuleExports,
+} from '../../../../tests/mocks/settings.js'
+
+const concurrentSessionsSnap = snapshotModuleExports(realConcurrentSessions)
+const configSnap = snapshotModuleExports(realConfig)
+const settingsSnap = snapshotModuleExports(realSettings)
 
 let mockIsBg = false
 let mockPolicySkip = false
 let mockUserSkip = false
 let mockBypassAccepted = false
 
-mock.module('src/utils/concurrentSessions.js', () => ({
+const concurrentSessionsMock = () => ({
+  ...concurrentSessionsSnap,
   isBgSession: () => mockIsBg,
   isBgSessionWithoutTerminal: () => mockIsBg,
-}))
+})
+mock.module('src/utils/concurrentSessions.js', concurrentSessionsMock)
+mock.module('src/utils/concurrentSessions.ts', concurrentSessionsMock)
 
-mock.module('src/utils/config.js', () => ({
+const configMock = () => ({
+  ...configSnap,
   getGlobalConfig: () => ({
+    ...configSnap.getGlobalConfig(),
     bypassPermissionsModeAccepted: mockBypassAccepted,
   }),
-}))
+})
+mock.module('src/utils/config.js', configMock)
+mock.module('src/utils/config.ts', configMock)
 
-mock.module('src/utils/settings/settings.js', () => ({
+const settingsMock = createSettingsMock(settingsSnap, {
   canTrustAdminPolicyCascade: () => true,
-  getPolicySettingsOrigin: () => undefined,
+  getPolicySettingsOrigin: () => null,
   getSettings_DEPRECATED: () => ({}),
   getSettingsFilePathForSource: () => undefined,
-  getSettingsForSource: (source: string) => {
+  getSettingsForSource: ((source: string) => {
     if (source === 'policySettings') {
-      return mockPolicySkip
-        ? { skipDangerousModePermissionPrompt: true }
-        : undefined
+      return mockPolicySkip ? { skipDangerousModePermissionPrompt: true } : null
     }
     if (source === 'userSettings') {
-      return mockUserSkip
-        ? { skipDangerousModePermissionPrompt: true }
-        : undefined
+      return mockUserSkip ? { skipDangerousModePermissionPrompt: true } : null
     }
-    return undefined
-  },
+    return null
+  }) as typeof realSettings.getSettingsForSource,
   getUseAutoModeDuringPlan: () => false,
   hasAutoModeOptIn: () => false,
-}))
+})
+mock.module('src/utils/settings/settings.js', settingsMock)
+mock.module('src/utils/settings/settings.ts', settingsMock)
+
+afterAll(() => {
+  mock.module('src/utils/concurrentSessions.js', () => ({
+    ...concurrentSessionsSnap,
+  }))
+  mock.module('src/utils/concurrentSessions.ts', () => ({
+    ...concurrentSessionsSnap,
+  }))
+  mock.module('src/utils/config.js', () => ({ ...configSnap }))
+  mock.module('src/utils/config.ts', () => ({ ...configSnap }))
+  restoreSettingsMockWith(mock.module, settingsSnap)
+})
 
 const {
   BG_BYPASS_DOWNGRADED_NOTIFICATION,

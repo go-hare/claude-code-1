@@ -30,7 +30,7 @@ import { stripToolCheckHookResult } from '../permissions.js'
 import {
   getReadDenyRuleForPath,
   isPathCoveredByReadDenyRule,
-} from '../../../../packages/builtin-tools/src/tools/shared/fileEditReadGate.js'
+} from '../../../../src/tools/shared/fileEditReadGate.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {
