@@ -18,19 +18,24 @@ import { initializeTelemetryAfterTrust } from './entrypoints/init.js';
 import { AlternateScreen, isSynchronizedOutputSupported } from '@anthropic/ink';
 import type { RenderOptions, Root, TextProps } from '@anthropic/ink';
 import { KeybindingSetup } from './keybindings/KeybindingProviderSetup.js';
-import { startDeferredPrefetches } from './main.js';
+import { startDeferredPrefetches } from './cli/mainBootstrap.js';
 import { initializeGrowthBook, resetGrowthBook } from './services/analytics/growthbook.js';
 import { isQualifiedForGrove } from './services/api/grove.js';
 import { handleMcpjsonServerApprovals, type McpApprovalSkipWarning } from './services/mcpServerApproval.js';
 import { AppStateProvider } from './state/AppState.js';
+import { getDefaultAppState } from './state/AppStateStore.js';
 import { onChangeAppState } from './state/onChangeAppState.js';
 import { ThemeProvider } from '@anthropic/ink';
+import type { ToolPermissionContext } from './Tool.js';
 import { normalizeApiKeyForConfig } from './utils/authPortable.js';
 import {
   getExternalClaudeMdIncludes,
   getMemoryFiles,
+  registerClaudeMdPermissionContextSource,
   shouldShowClaudeMdExternalIncludesWarning,
 } from './utils/claudemd.js';
+import { RootSessionSlot } from './utils/hostSlot.js';
+import { getBootstrapSession } from './utils/sessionHost.js';
 import {
   checkHasTrustDialogAccepted,
   getCustomApiKeyStatus,
@@ -134,22 +139,49 @@ function setupScreenHost(children: React.ReactNode): React.ReactNode {
   return <AlternateScreen mouseTracking={mouseTrackingProp()}>{children}</AlternateScreen>;
 }
 
-export function showSetupDialog<T = void>(
+const setupDialogPermissionContextSlot = new RootSessionSlot<{
+  getter?: () => ToolPermissionContext | undefined;
+}>(() => ({}));
+
+/**
+ * Registers the launch ToolPermissionContext source for ephemeral setup dialogs
+ * so `<AppStateProvider>` mounted by `showSetupDialog()` inherits CLI deny rules
+ * and `--restricted` rather than shadowing `claudemd`'s permission context with
+ * an empty default context.
+ */
+export function setSetupDialogPermissionContextSource(
+  getter: (() => ToolPermissionContext | undefined) | undefined,
+): void {
+  setupDialogPermissionContextSlot.of(getBootstrapSession()).getter = getter;
+}
+
+function getSetupDialogPermissionContext(): ToolPermissionContext | undefined {
+  return setupDialogPermissionContextSlot.peek(getBootstrapSession())?.getter?.();
+}
+
+export async function showSetupDialog<T = void>(
   root: Root,
   renderer: (done: (result: T) => void) => React.ReactNode,
-  options?: { onChangeAppState?: typeof onChangeAppState },
+  options?: { onChangeAppState?: typeof onChangeAppState; toolPermissionContext?: ToolPermissionContext },
 ): Promise<T> {
-  return new Promise<T>(resolve => {
+  const setupToolPermissionContext = options?.toolPermissionContext ?? getSetupDialogPermissionContext();
+  const initialState = setupToolPermissionContext
+    ? {
+        ...getDefaultAppState(),
+        toolPermissionContext: setupToolPermissionContext,
+      }
+    : undefined;
+  const result = await new Promise<T>(resolve => {
     let settled = false;
-    const done = (result: T): void => {
+    const done = (value: T): void => {
       if (settled) return;
       settled = true;
-      resolve(result);
+      resolve(value);
     };
     root.render(
       setupScreenHost(
         <ThemeProvider initialState={getFirstRunThemeSetting()} onThemeSave={saveThemeSetting}>
-          <AppStateProvider onChangeAppState={options?.onChangeAppState}>
+          <AppStateProvider initialState={initialState} onChangeAppState={options?.onChangeAppState}>
             <KeybindingSetup>{renderer(done)}</KeybindingSetup>
           </AppStateProvider>
         </ThemeProvider>,
@@ -177,6 +209,16 @@ export function showSetupDialog<T = void>(
       },
     );
   });
+  // Unmount the ephemeral setup-dialog <AppStateProvider> once the dialog
+  // resolves (outside React's synchronous commit/effect stack via the await
+  // boundary) so its claudemd source and engineStore registration cannot
+  // outlive the dialog or shadow subsequent startup checks.
+  try {
+    root.render(setupScreenHost(null));
+  } catch {
+    // Ignore if root already exited or a test mock rejects null renders.
+  }
+  return result;
 }
 
 /**
@@ -322,9 +364,23 @@ export async function showSetupScreens(
     // densable `us` — always run; settings errors become the skip banner.
     mcpApprovalSkipWarning = await handleMcpjsonServerApprovals(root, { strictMcpConfig });
 
-    // Check for claude.md includes that need approval
-    if (await shouldShowClaudeMdExternalIncludesWarning()) {
-      const externalIncludes = getExternalClaudeMdIncludes(await getMemoryFiles(true));
+    // Check for claude.md includes that need approval.
+    // Re-assert the launch permission context around the CLAUDE.md scan so an
+    // ephemeral setup-dialog <AppStateProvider> (e.g. handleMcpjsonServerApprovals)
+    // cannot shadow Read deny rules or --restricted.
+    let externalIncludes: ReturnType<typeof getExternalClaudeMdIncludes> | null = null;
+    const setupPermissionContext = getSetupDialogPermissionContext();
+    const restoreClaudeMdPerm = setupPermissionContext
+      ? registerClaudeMdPermissionContextSource(() => setupPermissionContext)
+      : undefined;
+    try {
+      if (await shouldShowClaudeMdExternalIncludesWarning()) {
+        externalIncludes = getExternalClaudeMdIncludes(await getMemoryFiles(true));
+      }
+    } finally {
+      restoreClaudeMdPerm?.();
+    }
+    if (externalIncludes !== null) {
       const { ClaudeMdExternalIncludesDialog } = await import('./components/ClaudeMdExternalIncludesDialog.js');
       await showSetupDialog(root, done => (
         <ClaudeMdExternalIncludesDialog onDone={done} isStandaloneDialog externalIncludes={externalIncludes} />

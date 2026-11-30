@@ -9,35 +9,35 @@ import { getIsNonInteractiveSession } from '../bootstrap/state.js'
 import { getCurrentWorktreeSession } from '../utils/worktree.js'
 import { getSessionStartDate } from './common.js'
 import { getInitialSettings } from '../utils/settings/settings.js'
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
-import { FILE_WRITE_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileWriteTool/prompt.js'
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/prompt.js'
-import { FILE_EDIT_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileEditTool/constants.js'
-import { TODO_WRITE_TOOL_NAME } from '@claude-code/builtin-tools/tools/TodoWriteTool/constants.js'
-import { TASK_CREATE_TOOL_NAME } from '@claude-code/builtin-tools/tools/TaskCreateTool/constants.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
+import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
+import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
+import { TODO_WRITE_TOOL_NAME } from 'src/tools/TodoWriteTool/constants.js'
+import { TASK_CREATE_TOOL_NAME } from 'src/tools/TaskCreateTool/constants.js'
 import type { Tools } from '../Tool.js'
 import type { Command } from '../types/command.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { POWERSHELL_TOOL_NAME } from '@claude-code/builtin-tools/tools/PowerShellTool/toolName.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import {
   getCanonicalName,
   getMarketingNameForModel,
 } from '../utils/model/model.js'
 import { getSkillToolCommands } from 'src/commands.js'
-import { SKILL_TOOL_NAME } from '@claude-code/builtin-tools/tools/SkillTool/constants.js'
+import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
 import { getOutputStyleConfig } from './outputStyles.js'
 import type {
   MCPServerConnection,
   ConnectedMCPServer,
 } from '../services/mcp/types.js'
-import { GLOB_TOOL_NAME } from '@claude-code/builtin-tools/tools/GlobTool/prompt.js'
-import { GREP_TOOL_NAME } from '@claude-code/builtin-tools/tools/GrepTool/prompt.js'
+import { GLOB_TOOL_NAME } from 'src/tools/GlobTool/prompt.js'
+import { GREP_TOOL_NAME } from 'src/tools/GrepTool/prompt.js'
 import { hasEmbeddedSearchTools } from 'src/utils/embeddedTools.js'
 import {
   EXPLORE_AGENT,
   EXPLORE_AGENT_MIN_QUERIES,
-} from '@claude-code/builtin-tools/tools/AgentTool/built-in/exploreAgent.js'
-import { areExplorePlanAgentsEnabled } from '@claude-code/builtin-tools/tools/AgentTool/builtInAgents.js'
+} from 'src/tools/AgentTool/built-in/exploreAgent.js'
+import { areExplorePlanAgentsEnabled } from 'src/tools/AgentTool/builtInAgents.js'
 import {
   isScratchpadEnabled,
   getScratchpadDir,
@@ -48,7 +48,7 @@ import { whichSync } from '../utils/which.js'
 import { isPowerShellToolEnabled } from '../utils/shell/shellToolUtils.js'
 import { findGitBashPathOrNull } from '../utils/windowsPaths.js'
 import { getPlatform } from '../utils/platform.js'
-import { isReplModeEnabled } from '@claude-code/builtin-tools/tools/REPLTool/constants.js'
+import { isReplModeEnabled } from 'src/tools/REPLTool/constants.js'
 import {
   chromeSectionForWire,
   isCodeModeEnabled,
@@ -62,7 +62,7 @@ import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/grow
 import { getEffectiveContextWindowSize } from '../services/compact/autoCompact.js'
 import { buildTotalTokensSystemPromptSection } from '../utils/totalTokensReminder.js'
 import { shouldUseGlobalCacheScope } from '../utils/betas.js'
-import { isForkSubagentProductEnabled } from '@claude-code/builtin-tools/tools/AgentTool/forkSubagent.js'
+import { isForkSubagentProductEnabled } from 'src/tools/AgentTool/forkSubagent.js'
 import {
   getActDontRederiveSection,
   getInvestigateFirstSection,
@@ -97,7 +97,7 @@ import {
   getSubagentSteerDelegationSection,
   getWillowTernSection,
 } from './goldPromptSections.js'
-import { SLEEP_TOOL_NAME } from '@claude-code/builtin-tools/tools/SleepTool/prompt.js'
+import { SLEEP_TOOL_NAME } from 'src/tools/SleepTool/prompt.js'
 import { TICK_TAG } from './xml.js'
 import { logForDebugging } from '../utils/debug.js'
 import { getStaticMemoryPrompt, loadMemoryPrompt } from '../memdir/memdir.js'
@@ -115,19 +115,19 @@ const proactiveModule =
 const BRIEF_PROACTIVE_SECTION: string | null =
   feature('KAIROS') || feature('KAIROS_BRIEF')
     ? (
-        require('@claude-code/builtin-tools/tools/BriefTool/prompt.js') as typeof import('@claude-code/builtin-tools/tools/BriefTool/prompt.js')
+        require('src/tools/BriefTool/prompt.js') as typeof import('src/tools/BriefTool/prompt.js')
       ).BRIEF_PROACTIVE_SECTION
     : null
 function getBriefToolModule() {
   return feature('KAIROS') || feature('KAIROS_BRIEF')
-    ? (require('@claude-code/builtin-tools/tools/BriefTool/BriefTool.js') as typeof import('@claude-code/builtin-tools/tools/BriefTool/BriefTool.js'))
+    ? (require('src/tools/BriefTool/BriefTool.js') as typeof import('src/tools/BriefTool/BriefTool.js'))
     : null
 }
 const DISCOVER_SKILLS_TOOL_NAME: string | null = feature(
   'EXPERIMENTAL_SKILL_SEARCH',
 )
   ? (
-      require('@claude-code/builtin-tools/tools/DiscoverSkillsTool/prompt.js') as typeof import('@claude-code/builtin-tools/tools/DiscoverSkillsTool/prompt.js')
+      require('src/tools/DiscoverSkillsTool/prompt.js') as typeof import('src/tools/DiscoverSkillsTool/prompt.js')
     ).DISCOVER_SKILLS_TOOL_NAME
   : null
 // Capture the module (not .isSkillSearchEnabled directly) so spyOn() in tests
@@ -1045,10 +1045,10 @@ ${CYBER_RISK_INSTRUCTION}`,
         try {
           const gate =
             // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('@claude-code/builtin-tools/tools/EndConversationTool/endConversationGate.js') as typeof import('@claude-code/builtin-tools/tools/EndConversationTool/endConversationGate.js')
+            require('src/tools/EndConversationTool/endConversationGate.js') as typeof import('src/tools/EndConversationTool/endConversationGate.js')
           const { END_CONVERSATION_TOOL_NAME } =
             // eslint-disable-next-line @typescript-eslint/no-require-imports
-            require('@claude-code/builtin-tools/tools/EndConversationTool/prompt.js') as typeof import('@claude-code/builtin-tools/tools/EndConversationTool/prompt.js')
+            require('src/tools/EndConversationTool/prompt.js') as typeof import('src/tools/EndConversationTool/prompt.js')
           // densable: d.has(END_CONVERSATION_TOOL_NAME) && model !== void 0
           if (!enabledTools.has(END_CONVERSATION_TOOL_NAME)) return null
           return gate.getEndConversationDeferredHintSection(model)

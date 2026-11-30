@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 import { SandboxSettingsSchema } from '../../entrypoints/sandboxTypes.js'
 import {
   MACOS_GIT_NOT_INSTALLED_MESSAGE,
@@ -56,7 +57,7 @@ describe('v2.1.302–2.1.309 Settings, CLI Help & Platform Utils alignment', () 
   })
 
   test('#986: main.tsx --help descriptions match upstream', () => {
-    const mainSrc = readFileSync(join(ROOT, 'src/main.tsx'), 'utf8')
+    const mainSrc = readMainSourceTree()
     expect(mainSrc).toContain(
       "Enable debug mode with optional category filtering (e.g., --debug=hooks,mcp or --debug='!hooks,!mcp')",
     )

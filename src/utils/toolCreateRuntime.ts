@@ -1,5 +1,5 @@
 import type { z } from 'zod/v4'
-import type { AgentDefinitionsResult } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinitionsResult } from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { Command } from '../commands.js'
 import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
 import type {

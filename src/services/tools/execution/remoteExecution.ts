@@ -7,7 +7,7 @@ import type {
   ToolResultBlockParam,
   ToolUseBlock,
 } from '@anthropic-ai/sdk/resources/index.mjs'
-import { TASK_STOP_TOOL_NAME } from '@claude-code/builtin-tools/tools/TaskStopTool/prompt.js'
+import { TASK_STOP_TOOL_NAME } from 'src/tools/TaskStopTool/prompt.js'
 import { isDeepStrictEqual } from 'util'
 import { getCurrentStructuredIO } from '../../../cli/structuredIO.js'
 import type { CanUseToolFn } from '../../../hooks/useCanUseTool.js'

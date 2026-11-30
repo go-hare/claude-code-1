@@ -16,34 +16,34 @@ import {
   ArtifactTool,
   PUBLISH_REFUSED_PREFIX,
   recordStoredDbAccessRules,
-} from '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
+} from 'src/tools/ArtifactTool/ArtifactTool.js'
 import {
   isArtifactDamsonToolset,
   resetArtifactToolsetLatchForTests,
-} from '@claude-code/builtin-tools/tools/ArtifactTool/quickstartCatalog.js'
+} from 'src/tools/ArtifactTool/quickstartCatalog.js'
 import {
   clearQuickstartSession,
   getQuickstartGuidanceToolUseId,
   getQuickstartRan,
   recordQuickstartRan,
   setQuickstartGuidanceToolUseId,
-} from '@claude-code/builtin-tools/tools/ArtifactTool/quickstartSession.js'
-import { EnterWorktreeTool } from '@claude-code/builtin-tools/tools/EnterWorktreeTool/EnterWorktreeTool.js'
-import { ExitWorktreeTool } from '@claude-code/builtin-tools/tools/ExitWorktreeTool/ExitWorktreeTool.js'
+} from 'src/tools/ArtifactTool/quickstartSession.js'
+import { EnterWorktreeTool } from 'src/tools/EnterWorktreeTool/EnterWorktreeTool.js'
+import { ExitWorktreeTool } from 'src/tools/ExitWorktreeTool/ExitWorktreeTool.js'
 import {
   getDefaultQueuedNotificationsRegistry,
   resetDefaultQueuedNotificationsRegistryForTests,
-} from '@claude-code/builtin-tools/tools/ReadNotificationsTool/notificationQueue.js'
-import { ReadNotificationsTool } from '@claude-code/builtin-tools/tools/ReadNotificationsTool/ReadNotificationsTool.js'
+} from 'src/tools/ReadNotificationsTool/notificationQueue.js'
+import { ReadNotificationsTool } from 'src/tools/ReadNotificationsTool/ReadNotificationsTool.js'
 import {
   clearPendingWakeupOnFire,
   ScheduleWakeupTool,
-} from '@claude-code/builtin-tools/tools/ScheduleWakeupTool/ScheduleWakeupTool.js'
+} from 'src/tools/ScheduleWakeupTool/ScheduleWakeupTool.js'
 import {
   clearSearchExtraToolsDescriptionCache,
   getToolDescriptionMemoized,
   SearchExtraToolsTool,
-} from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/SearchExtraToolsTool.js'
+} from 'src/tools/SearchExtraToolsTool/SearchExtraToolsTool.js'
 import {
   hasPendingMcpServers,
   isWaitForMcpServersDeclared,
@@ -52,7 +52,7 @@ import {
   setLiveMcpClientsForWait,
   setWaitForMcpServersDeclared,
   WaitForMcpServersTool,
-} from '@claude-code/builtin-tools/tools/WaitForMcpServersTool/WaitForMcpServersTool.js'
+} from 'src/tools/WaitForMcpServersTool/WaitForMcpServersTool.js'
 import { getOriginalCwd, resetStateForTests } from '../../bootstrap/state.js'
 import {
   clearCommandsCache,

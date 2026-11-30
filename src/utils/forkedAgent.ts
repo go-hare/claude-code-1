@@ -25,7 +25,7 @@ import type {
   BetaRawMessageStreamEvent,
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.js'
 import type { ToolUseContext } from '../Tool.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { AgentId } from '../types/ids.js'
 import type { Message, StreamEvent } from '../types/message.js'
 import type { AdvisorStripPlan } from './messages.js'
@@ -78,7 +78,7 @@ import {
   type Session,
   type SubconversationAlsContext,
 } from './sessionRoot.js'
-import { WEB_FETCH_TOOL_NAME } from '@claude-code/builtin-tools/tools/WebFetchTool/prompt.js'
+import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js'
 import {
   isLoggableMessage,
   recordSidechainTranscript,

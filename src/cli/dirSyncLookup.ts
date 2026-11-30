@@ -36,7 +36,7 @@ import {
   type StorageV5,
   type StorageV5Result,
 } from 'src/utils/storageV5/index.js'
-import { DIR_SYNC_ENGINE_DECLINED_LINE } from './cloudSession.js'
+import { DIR_SYNC_ENGINE_DECLINED_LINE } from './cloudSession/dirSyncAndBridge.js'
 import { isViolinWoodEnabled, isViolinWoodEnabledSync } from './violinWood.js'
 
 /** gold `Q5n` @176573707 */

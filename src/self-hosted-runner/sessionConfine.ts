@@ -12,9 +12,9 @@ import { dirname, isAbsolute, join, resolve, sep } from 'node:path'
 import { getErrnoCode } from '../utils/errors.js'
 import { expandPath } from '../utils/path.js'
 import { permissionRuleValueFromString } from '../utils/permissions/permissionRuleParser.js'
-import { FILE_EDIT_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileEditTool/constants.js'
-import { FILE_WRITE_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileWriteTool/prompt.js'
-import { NOTEBOOK_EDIT_TOOL_NAME } from '@claude-code/builtin-tools/tools/NotebookEditTool/constants.js'
+import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
+import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
+import { NOTEBOOK_EDIT_TOOL_NAME } from 'src/tools/NotebookEditTool/constants.js'
 
 /** densable `szv` mode — keep local to avoid rootRunner cycle */
 export type ConfineRepoSettings = 'enforce' | 'warn' | 'off'

@@ -38,9 +38,9 @@ import {
 import { getDumpPromptsPath } from '../../services/api/dumpPrompts.js';
 import { buildPostCompactMessages } from '../../services/compact/compact.js';
 import { resetMicrocompactState } from '../../services/compact/microCompact.js';
-import type { Progress as AgentProgress } from '@claude-code/builtin-tools/tools/AgentTool/AgentTool.js';
-import { isRunAgentSpinnerMode, runAgent } from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js';
-import { renderToolUseProgressMessage } from '@claude-code/builtin-tools/tools/AgentTool/UI.js';
+import type { Progress as AgentProgress } from 'src/tools/AgentTool/AgentTool.js';
+import { isRunAgentSpinnerMode, runAgent } from 'src/tools/AgentTool/runAgent.js';
+import { renderToolUseProgressMessage } from 'src/tools/AgentTool/UI.js';
 import type { CommandResultDisplay } from '../../types/command.js';
 import { createAbortController } from '../abortController.js';
 import { getAgentContext } from '../agentContext.js';
@@ -53,7 +53,7 @@ import {
 import type { PastedContent } from '../config.js';
 import { logForDebugging } from '../debug.js';
 import { isCoordinatorMainThread } from '../../coordinator/coordinatorMode.js';
-import { SKILL_TOOL_NAME } from '@claude-code/builtin-tools/tools/SkillTool/constants.js';
+import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js';
 import { AbortError, errorMessage, isAbortError, MalformedCommandError } from '../errors.js';
 import { getDisplayPath } from '../file.js';
 import { extractResultText, prepareForkedCommandContext } from '../forkedAgent.js';

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 import { codeReview } from '../../commands/codeReview.js'
 import type { BgJobState } from '../../daemon/jobState.js'
 import {
@@ -128,13 +129,13 @@ describe('Group 4 2.1.310-2.1.314 alignment', () => {
     expect(restored).toBe('team-alpha-list')
     expect(getSessionTaskListId()).toBe('team-alpha-list')
 
-    const mainSrc = readFileSync(join(process.cwd(), 'src/main.tsx'), 'utf8')
+    const mainSrc = readMainSourceTree()
     expect(mainSrc).toContain('restoreSessionTaskListId(getSessionId())')
     expect(mainSrc).toContain('CLAUDE_INTERNAL_SESSION_TASK_LIST_ID')
   })
 
   test('#1292: main.tsx deduplicates invalid permission rule warnings via filterUnseenSecurityWarnings', () => {
-    const mainSrc = readFileSync(join(process.cwd(), 'src/main.tsx'), 'utf8')
+    const mainSrc = readMainSourceTree()
     expect(mainSrc).toContain('filterUnseenSecurityWarnings(keyedErrors)')
     expect(mainSrc).toContain('markSecurityWarningsSeen(seenKeys)')
   })

@@ -7,7 +7,7 @@
  *
  * onRacersReady (once): densable hooks IDE idm/Mrf via addTeardown(closeTab).
  */
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
+import { BashTool } from 'src/tools/BashTool/BashTool.js'
 import type { ToolUseConfirm } from '../components/permissions/PermissionRequest.js'
 import { errorMessage } from '../utils/errors.js'
 import { getIdeDiffEligibility } from './ideDiffEligibility.js'

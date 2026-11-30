@@ -1,4 +1,4 @@
-import { isInForkChild } from '@claude-code/builtin-tools/tools/AgentTool/forkSubagent.js';
+import { isInForkChild } from 'src/tools/AgentTool/forkSubagent.js';
 import { FORK_GLYPH } from '../../constants/figures.js';
 import { isCoordinatorMode } from '../../coordinator/coordinatorMode.js';
 import { logForDebugging } from '../../utils/debug.js';

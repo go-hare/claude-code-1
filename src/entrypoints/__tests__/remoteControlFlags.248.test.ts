@@ -10,6 +10,7 @@
 import { Command } from '@commander-js/extra-typings'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 import { join } from 'path'
 
 import {
@@ -58,7 +59,7 @@ function parentCommand(opts: {
 
 describe('densable 2.1.248 #33 remote-control flag order', () => {
   test('main.tsx commander allows unknown then C(Y(L))', () => {
-    const src = readFileSync(join(ROOT, 'src/main.tsx'), 'utf8')
+    const src = readMainSourceTree()
     const block = extractRemoteControlBlock(src)
     expect(block).toContain('.helpOption(false)')
     expect(block).toContain('.allowUnknownOption()')

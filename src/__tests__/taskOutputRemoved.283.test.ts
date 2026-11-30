@@ -32,15 +32,10 @@ describe('densable 2.1.283 TaskOutput removal', () => {
     )
     expect(body).not.toMatch(/\bTaskOutputTool\b/)
     expect(src).not.toMatch(
-      /import\s+\{\s*TaskOutputTool\s*\}\s+from\s+'@claude-code\/builtin-tools\/tools\/TaskOutputTool/,
+      /import\s+\{\s*TaskOutputTool\s*\}\s+from\s+'src\/tools\/TaskOutputTool/,
     )
     expect(
-      existsSync(
-        join(
-          import.meta.dir,
-          '../../packages/builtin-tools/src/tools/TaskOutputTool',
-        ),
-      ),
+      existsSync(join(import.meta.dir, '../../src/tools/TaskOutputTool')),
     ).toBe(false)
   })
 })

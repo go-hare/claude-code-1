@@ -9,12 +9,13 @@
  * - env fold @178178450
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 import { join } from 'path'
 
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { POWERSHELL_TOOL_NAME } from '@claude-code/builtin-tools/tools/PowerShellTool/toolName.js'
-import { WEB_FETCH_TOOL_NAME } from '@claude-code/builtin-tools/tools/WebFetchTool/prompt.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
+import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js'
 import {
   addToInMemoryErrorLog,
   setRestrictedSession,
@@ -45,7 +46,18 @@ const saved = process.env[ENV_KEY]
 const savedSession = isRestrictedSession()
 
 function src(rel: string): string {
-  return readFileSync(join(import.meta.dir, rel), 'utf8')
+  const base = readFileSync(join(import.meta.dir, rel), 'utf8')
+  if (rel === '../../screens/AgentView.tsx') {
+    const dir = join(import.meta.dir, '../../screens/agentView')
+    return [
+      base,
+      ...readdirSync(dir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(dir, f), 'utf8')),
+    ].join('\n')
+  }
+  return base
 }
 
 afterEach(() => {
@@ -196,7 +208,7 @@ describe('densable 2.1.248 #1 --restricted / CLAUDE_CODE_RESTRICTED', () => {
     expect(helpers).toContain('@178161324')
     expect(helpers).toContain('@178178450')
 
-    const main = src('../../main.tsx')
+    const main = readMainSourceTree()
     const bootstrap = src('../../cli/mainBootstrap.ts')
     expect(main).toContain(".option('--restricted', RESTRICTED_OPTION_HELP)")
     expect(bootstrap).toContain(

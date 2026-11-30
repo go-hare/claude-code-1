@@ -24,7 +24,7 @@ import {
 } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import type { AgentDefinitionsResult } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinitionsResult } from 'src/tools/AgentTool/loadAgentsDir.js'
 import {
   getOriginalCwd,
   getSessionId,

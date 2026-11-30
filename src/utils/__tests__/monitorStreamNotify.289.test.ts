@@ -345,10 +345,7 @@ describe('densable 2.1.289 w1n pump', () => {
 describe('densable 2.1.289 xe attach locks', () => {
   test('MonitorTool pipes onStdout into the pump and arms timeout j6', () => {
     const src = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/MonitorTool/MonitorTool.tsx',
-      ),
+      join(import.meta.dir, '../../../src/tools/MonitorTool/MonitorTool.tsx'),
       'utf8',
     )
     expect(src).toContain('createMonitorStreamPump')
@@ -402,7 +399,7 @@ describe('densable 2.1.289 xe attach locks', () => {
 
   test('MonitorTool mapToolResultToToolResultBlockParam omits undefined Output file', async () => {
     const { MonitorTool } = await import(
-      '../../../packages/builtin-tools/src/tools/MonitorTool/MonitorTool.js'
+      '../../../src/tools/MonitorTool/MonitorTool.js'
     )
     const wsMapped = MonitorTool.mapToolResultToToolResultBlockParam(
       { taskId: 'm_ws', timeoutMs: 300_000, persistent: false },
@@ -510,7 +507,7 @@ describe('densable 2.1.289 xe attach locks', () => {
       '../../components/messages/UserTeammateMessage.js'
     )
     const { MonitorTool, buildMonitorInputSchema } = await import(
-      '@claude-code/builtin-tools/tools/MonitorTool/MonitorTool.js'
+      'src/tools/MonitorTool/MonitorTool.js'
     )
     const { formatTeammateMessage } = await import('../teammateMailbox.js')
 
@@ -601,10 +598,7 @@ describe('densable 2.1.289 xe attach locks', () => {
 
     // MonitorTool shell spawn wires sandbox + preventCwdChanges + preSpawnError
     const monitorToolSrc = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/MonitorTool/MonitorTool.tsx',
-      ),
+      join(import.meta.dir, '../../../src/tools/MonitorTool/MonitorTool.tsx'),
       'utf8',
     )
     expect(monitorToolSrc).toContain('shouldUseSandbox({ command })')

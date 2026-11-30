@@ -19,7 +19,7 @@ import {
   un,
   writeBytesExclusive,
 } from '../../services/artifactAutoReact/index.js'
-import { checkArtifactActionPermissions } from '../../../packages/builtin-tools/src/tools/ArtifactTool/permissions.js'
+import { checkArtifactActionPermissions } from '../../../src/tools/ArtifactTool/permissions.js'
 import { authMock, restoreAuthMock } from '../../../tests/mocks/auth'
 
 const SLUG = '11111111-1111-1111-1111-111111111111'

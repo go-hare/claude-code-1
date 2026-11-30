@@ -8,7 +8,7 @@
  * Host answer is store.answer.
  */
 import React, { useCallback, useMemo, useRef } from 'react';
-import { ExitPlanModeV2Tool } from '@claude-code/builtin-tools/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js';
+import { ExitPlanModeV2Tool } from 'src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js';
 import { ExitPlanModePermissionRequest } from '../../components/permissions/ExitPlanModePermissionRequest/ExitPlanModePermissionRequest.js';
 import type { ToolUseConfirm } from '../../components/permissions/PermissionRequest.js';
 import type { ToolUseContext } from '../../Tool.js';

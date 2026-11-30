@@ -8,7 +8,7 @@ import {
   clearSpeculativeChecks,
   consumeSpeculativeClassifierCheck,
   peekSpeculativeClassifierCheck,
-} from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
+} from 'src/tools/BashTool/bashPermissions.js'
 import {
   _resetSandboxCheckRecordsForTesting,
   _resetUnsandboxedCommandsDisabledForTesting,
@@ -16,7 +16,7 @@ import {
   isUnsandboxedCommandsDisabled,
   recordSandboxStateAtCheck,
   shouldKeepRewrittenCommandInSandbox,
-} from '@claude-code/builtin-tools/tools/BashTool/shouldUseSandbox.js'
+} from 'src/tools/BashTool/shouldUseSandbox.js'
 import { SandboxManager as BaseSandboxManager } from '@anthropic-ai/sandbox-runtime'
 import {
   createAutoDreamRunner,

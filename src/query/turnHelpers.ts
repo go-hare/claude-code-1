@@ -3,7 +3,7 @@ import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/index.mjs'
 import {
   POLL_CHUNK_MAX_BYTES,
   POLL_CHUNK_MAX_EVENTS,
-} from '@claude-code/builtin-tools/tools/PollTool/constants.js'
+} from 'src/tools/PollTool/constants.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -549,7 +549,7 @@ export async function setupMainSessionObserverAndTap(
         const ensurePromise = (async () => {
           try {
             const { installAgentObserverRuntimeHost } = await import(
-              '@claude-code/builtin-tools/tools/AgentTool/observerRuntimeHost.js'
+              'src/tools/AgentTool/observerRuntimeHost.js'
             )
             await installAgentObserverRuntimeHost({
               toolUseContext: paramsWithTrace.toolUseContext,

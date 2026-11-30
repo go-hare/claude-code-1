@@ -1,4 +1,4 @@
-import { MCPTool } from '@claude-code/builtin-tools/tools/MCPTool/MCPTool.js'
+import { MCPTool } from 'src/tools/MCPTool/MCPTool.js'
 import type { Tool } from '../../Tool.js'
 import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js'
 import { getBootstrapSessionHost, HostSlot } from '../../utils/sessionHost.js'

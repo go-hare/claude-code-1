@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
-import { getNonDeferrableBuiltins } from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/prompt.js'
+import { getNonDeferrableBuiltins } from 'src/tools/SearchExtraToolsTool/prompt.js'
 
 describe('v2.1.314 #1433 & #1337 analyzeContext helpers', () => {
   test('#1433 getNonDeferrableBuiltins returns array that can be Set-cached', () => {

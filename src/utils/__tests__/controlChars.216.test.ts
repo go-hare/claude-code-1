@@ -64,7 +64,7 @@ describe('controlChars densable XAu/r0e (2.1.216 #22)', () => {
     const src = readFileSync(
       join(
         import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/PowerShellTool/PowerShellTool.tsx',
+        '../../../src/tools/PowerShellTool/PowerShellTool.tsx',
       ),
       'utf8',
     )
@@ -75,10 +75,7 @@ describe('controlChars densable XAu/r0e (2.1.216 #22)', () => {
 
   test('Bash schema refine(r0e, Ya_) is wired (densable parity)', () => {
     const src = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/BashTool/BashTool.tsx',
-      ),
+      join(import.meta.dir, '../../../src/tools/BashTool/BashTool.tsx'),
       'utf8',
     )
     expect(src).toContain('hasNoHiddenControlChars')

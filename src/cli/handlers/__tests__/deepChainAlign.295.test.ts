@@ -1,13 +1,16 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../__tests__/readMainSourceTree.js'
 
 const ROOT = join(import.meta.dir, '../../../..')
 
 describe('Deep 1:1 call-chain alignment (#193, #243, #428)', () => {
-  test('#193: main.tsx and registerCliHostCommands.ts wire --marketplace <source> on plugin install', () => {
-    for (const rel of ['src/main.tsx', 'src/cli/registerCliHostCommands.ts']) {
-      const src = readFileSync(join(ROOT, rel), 'utf8')
+  test('#193: main source tree and pluginCommands.ts wire --marketplace <source> on plugin install', () => {
+    for (const src of [
+      readMainSourceTree(),
+      readFileSync(join(ROOT, 'src/cli/commands/pluginCommands.ts'), 'utf8'),
+    ]) {
       const start = src.indexOf("command('install <plugin>')")
       const end = src.indexOf("command('uninstall <plugin>')", start)
       expect(start).toBeGreaterThan(-1)

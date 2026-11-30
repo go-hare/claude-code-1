@@ -87,7 +87,7 @@ function leftoverIsWebFetchAgentToolUse(
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { isWebFetchAgentTypeName } =
-      require('@claude-code/builtin-tools/tools/AgentTool/built-in/webFetchAgent.js') as typeof import('@claude-code/builtin-tools/tools/AgentTool/built-in/webFetchAgent.js')
+      require('src/tools/AgentTool/built-in/webFetchAgent.js') as typeof import('src/tools/AgentTool/built-in/webFetchAgent.js')
     return isWebFetchAgentTypeName(input.subagent_type)
   } catch {
     return (

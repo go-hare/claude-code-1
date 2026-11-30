@@ -4,7 +4,7 @@ import {
   formatDeferredToolLine,
   isDeferredTool,
   SEARCH_EXTRA_TOOLS_TOOL_NAME,
-} from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/prompt.js'
+} from 'src/tools/SearchExtraToolsTool/prompt.js'
 import type { QuerySource } from 'src/constants/querySource.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { getAgentContext } from 'src/utils/agentContext.js'

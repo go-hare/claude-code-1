@@ -17,7 +17,7 @@ import {
 } from '../../../tests/mocks/settings.js'
 import * as realSettings from 'src/utils/settings/settings.js'
 import * as realGrowthbook from 'src/services/analytics/growthbook.js'
-import * as realForkProduct from '@claude-code/builtin-tools/tools/AgentTool/forkSubagent.js'
+import * as realForkProduct from 'src/tools/AgentTool/forkSubagent.js'
 
 // Snapshot BEFORE mock.module — live namespace rebinds under Bun.
 const settingsSnap = snapshotModuleExports(realSettings)
@@ -49,18 +49,14 @@ mock.module(
 )
 
 let forkEnabled = false
-mock.module(
-  '@claude-code/builtin-tools/tools/AgentTool/forkSubagent.js',
-  () => ({
-    ...forkProductSnap,
-    isForkSubagentProductEnabled: () => forkEnabled,
-  }),
-)
+mock.module('src/tools/AgentTool/forkSubagent.js', () => ({
+  ...forkProductSnap,
+  isForkSubagentProductEnabled: () => forkEnabled,
+}))
 afterAll(() => {
-  mock.module(
-    '@claude-code/builtin-tools/tools/AgentTool/forkSubagent.js',
-    () => ({ ...forkProductSnap }),
-  )
+  mock.module('src/tools/AgentTool/forkSubagent.js', () => ({
+    ...forkProductSnap,
+  }))
   mock.module('src/services/analytics/growthbook.js', () => ({
     ...growthbookSnap,
   }))
@@ -69,10 +65,10 @@ afterAll(() => {
 
 const { ASYNC_AGENT_ALLOWED_TOOLS, CORE_TOOLS } = await import('../tools.js')
 const { SEND_MESSAGE_TOOL_NAME } = await import(
-  '@claude-code/builtin-tools/tools/SendMessageTool/constants.js'
+  'src/tools/SendMessageTool/constants.js'
 )
 const { isDeferredTool, getNonDeferrableBuiltins } = await import(
-  '@claude-code/builtin-tools/tools/SearchExtraToolsTool/prompt.js'
+  'src/tools/SearchExtraToolsTool/prompt.js'
 )
 
 type MockTool = {
@@ -152,7 +148,7 @@ describe('ASYNC_AGENT_ALLOWED_TOOLS Image 34 SendMessage', () => {
 
   test('async pool keeps SubagentHandback after Ut splice', async () => {
     const { SUBAGENT_HANDBACK_TOOL_NAME } = await import(
-      '@claude-code/builtin-tools/tools/SubagentHandbackTool/constants.js'
+      'src/tools/SubagentHandbackTool/constants.js'
     )
     expect(ASYNC_AGENT_ALLOWED_TOOLS.has(SUBAGENT_HANDBACK_TOOL_NAME)).toBe(
       true,
@@ -161,7 +157,7 @@ describe('ASYNC_AGENT_ALLOWED_TOOLS Image 34 SendMessage', () => {
 
   test('async pool includes Artifact for gold bms cn', async () => {
     const { ARTIFACT_TOOL_NAME } = await import(
-      '@claude-code/builtin-tools/tools/ArtifactTool/prompt.js'
+      'src/tools/ArtifactTool/prompt.js'
     )
     expect(ASYNC_AGENT_ALLOWED_TOOLS.has(ARTIFACT_TOOL_NAME)).toBe(true)
   })

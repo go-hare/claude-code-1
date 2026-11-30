@@ -15,7 +15,7 @@ import { showSetupDialog } from './interactiveHelpers.js';
 import { KeybindingSetup } from './keybindings/KeybindingProviderSetup.js';
 import type { LaunchReplResult, LeftArrowAgentsHandoff } from './replLauncher.js';
 import type { AppState } from './state/AppStateStore.js';
-import type { AgentMemoryScope } from '@claude-code/builtin-tools/tools/AgentTool/agentMemory.js';
+import type { AgentMemoryScope } from 'src/tools/AgentTool/agentMemory.js';
 import type { TeleportRemoteResponse } from './utils/conversationRecovery.js';
 import type { FpsMetrics } from './utils/fpsTracker.js';
 import { mapControlFormatToSpace } from './utils/sessionTitleSanitize.js';
@@ -285,7 +285,7 @@ export async function launchResumeChooser(
     }
   };
 
-  const { startDeferredPrefetches } = await import('./main.js');
+  const { startDeferredPrefetches } = await import('./cli/mainBootstrap.js');
   startDeferredPrefetches();
   try {
     await root.waitUntilExit();

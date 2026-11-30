@@ -31,7 +31,7 @@ import type {
 import type {
   AgentDefinition,
   AgentDefinitionsResult,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 import type {
   AssistantMessage,
   AttachmentMessage,

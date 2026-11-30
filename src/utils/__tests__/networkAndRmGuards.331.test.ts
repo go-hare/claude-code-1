@@ -14,7 +14,7 @@ import net from 'net'
 import { Readable } from 'stream'
 import { APIError } from '@anthropic-ai/sdk'
 import { formatAPIError } from 'src/services/api/errorUtils.js'
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
+import { BashTool } from 'src/tools/BashTool/BashTool.js'
 import {
   DANGEROUS_RM_GUARD_FLAG,
   detectDangerousVariableRm,
@@ -28,7 +28,7 @@ import {
   rewriteDangerousRmWithGuard,
   type SafetyCheckDecisionReason,
   tryGuardDangerousRmAsk,
-} from '@claude-code/builtin-tools/tools/BashTool/dangerousRmGuard.js'
+} from 'src/tools/BashTool/dangerousRmGuard.js'
 import {
   applyResponseCompressionPolicy,
   createRedirectRefusedError,

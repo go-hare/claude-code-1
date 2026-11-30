@@ -13,8 +13,6 @@ const nodeRequire = createRequire(import.meta.url)
  *              → vendor root = <project>/vendor/
  * - Bun build: import.meta.url → dist/chunk-xxx.js
  *              → vendor root = <project>/dist/vendor/
- * - Vite build: import.meta.url → dist/chunks/chunk-xxx.js
- *              → vendor root = <project>/dist/vendor/
  */
 function getVendorRoot(): string {
   const filePath = fileURLToPath(import.meta.url)

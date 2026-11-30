@@ -9,6 +9,7 @@ import {
 } from 'bun:test'
 import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 import type { UUID } from 'crypto'
 import * as realAuth from '../../utils/auth.js'
 import * as realBootstrap from '../../bootstrap/state.js'
@@ -769,7 +770,7 @@ describe('quotaAutoResume densable 2.1.234', () => {
         .sort()
         .map(f => readFileSync(join(subDir, f), 'utf8')),
     ].join('\n')
-    const main = readFileSync(join(import.meta.dir, '../../main.tsx'), 'utf8')
+    const main = readMainSourceTree()
     expect(storage).toContain(
       "switchSession(asSessionId(sessionId), null, 'remote_attach')",
     )

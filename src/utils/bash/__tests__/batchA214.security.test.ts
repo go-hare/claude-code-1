@@ -8,7 +8,7 @@ import { describe, expect, test } from 'bun:test'
 import { precheckFileRedirect } from '../ast.js'
 import type { Node } from '../parser.js'
 import { createPkillSelfGuardShellIntegration } from '../ShellSnapshot.js'
-import { isCommandSafeViaFlagParsing } from '@claude-code/builtin-tools/tools/BashTool/readOnlyValidation.js'
+import { isCommandSafeViaFlagParsing } from 'src/tools/BashTool/readOnlyValidation.js'
 
 /** Minimal tree-sitter-like node for densable hnu unit tests. */
 function node(

@@ -8,26 +8,26 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
-import { FileEditTool } from '@claude-code/builtin-tools/tools/FileEditTool/FileEditTool.js'
-import { FileWriteTool } from '@claude-code/builtin-tools/tools/FileWriteTool/FileWriteTool.js'
+import { BashTool } from 'src/tools/BashTool/BashTool.js'
+import { FileEditTool } from 'src/tools/FileEditTool/FileEditTool.js'
+import { FileWriteTool } from 'src/tools/FileWriteTool/FileWriteTool.js'
 import {
   clearListAgentsCursorCacheForTests,
   issueListAgentsCursor,
   lookupListAgentsCursor,
-} from '@claude-code/builtin-tools/tools/ListPeersTool/ListPeersTool.js'
-import { MonitorTool } from '@claude-code/builtin-tools/tools/MonitorTool/MonitorTool.js'
-import { NotebookEditTool } from '@claude-code/builtin-tools/tools/NotebookEditTool/NotebookEditTool.js'
-import { PowerShellTool } from '@claude-code/builtin-tools/tools/PowerShellTool/PowerShellTool.js'
+} from 'src/tools/ListPeersTool/ListPeersTool.js'
+import { MonitorTool } from 'src/tools/MonitorTool/MonitorTool.js'
+import { NotebookEditTool } from 'src/tools/NotebookEditTool/NotebookEditTool.js'
+import { PowerShellTool } from 'src/tools/PowerShellTool/PowerShellTool.js'
 import {
   _recordPushNotificationDedupForTesting,
   _resetPushNotificationDedupForTesting,
   PushNotificationTool,
-} from '@claude-code/builtin-tools/tools/PushNotificationTool/PushNotificationTool.js'
+} from 'src/tools/PushNotificationTool/PushNotificationTool.js'
 import {
   _resetStoredDbAccessRulesForTesting,
   recordStoredDbAccessRules,
-} from '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
+} from 'src/tools/ArtifactTool/ArtifactTool.js'
 import { z } from 'zod/v4'
 import {
   buildTool,

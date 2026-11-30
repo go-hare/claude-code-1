@@ -328,9 +328,6 @@ const MAIN_PKG_STRIP_FIELDS = [
  */
 const MAIN_PKG_STRIP_SCRIPTS = [
   'build',
-  'build:vite',
-  'build:vite:only',
-  'build:bun',
   'build:compile',
   'dev',
   'dev:inspect',

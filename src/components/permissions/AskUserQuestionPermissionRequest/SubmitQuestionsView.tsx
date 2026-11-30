@@ -1,7 +1,7 @@
 import figures from 'figures';
 import React from 'react';
 import { Box, Divider, StatusIcon, stringWidth, Text } from '@anthropic/ink';
-import type { Question } from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js';
+import type { Question } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js';
 import type { PermissionDecision } from '../../../utils/permissions/PermissionResult.js';
 import { ConfirmSelect } from '../../ConfirmSelect.js';
 import { PermissionPreviewGutter } from '../PermissionPreviewGutter.js';

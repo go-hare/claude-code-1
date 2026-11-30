@@ -171,7 +171,7 @@ export function getForkSessionPreflightError(opts: {
     try {
       const { END_CONVERSATION_SESSION_ENDED_MESSAGE } =
         // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('@claude-code/builtin-tools/tools/EndConversationTool/prompt.js') as typeof import('@claude-code/builtin-tools/tools/EndConversationTool/prompt.js')
+        require('src/tools/EndConversationTool/prompt.js') as typeof import('src/tools/EndConversationTool/prompt.js')
       return END_CONVERSATION_SESSION_ENDED_MESSAGE
     } catch {
       return 'Claude ended this conversation. Start a new session (or /clear) to continue.'

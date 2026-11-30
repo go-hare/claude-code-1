@@ -3,8 +3,8 @@
  * diagnostics, MCP auth/status helpers, approval feedback & media extraction,
  * and effective tool pool resolution.
  */
-import type { REPLMediaBlock } from '@claude-code/builtin-tools/tools/REPLTool/REPLTool.js'
-import { SYNTHETIC_OUTPUT_TOOL_NAME } from '@claude-code/builtin-tools/tools/SyntheticOutputTool/SyntheticOutputTool.js'
+import type { REPLMediaBlock } from 'src/tools/REPLTool/REPLTool.js'
+import { SYNTHETIC_OUTPUT_TOOL_NAME } from 'src/tools/SyntheticOutputTool/SyntheticOutputTool.js'
 import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import type {

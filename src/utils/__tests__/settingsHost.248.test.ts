@@ -475,7 +475,7 @@ describe('densable 2.1.248 leftover Fe/Oe on k.host', () => {
     expect(setupSrc).not.toContain('captureHooksConfigSnapshot()')
 
     const exitWt = src(
-      '../../../packages/builtin-tools/src/tools/ExitWorktreeTool/ExitWorktreeTool.ts',
+      '../../../src/tools/ExitWorktreeTool/ExitWorktreeTool.ts',
     )
     expect(exitWt).toContain('updateHooksConfigSnapshotUnderPrime')
     expect(exitWt).toContain('getPinnedStorageV5()')

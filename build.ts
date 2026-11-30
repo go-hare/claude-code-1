@@ -88,9 +88,16 @@ const audioCaptureDir = join(outdir, 'vendor', 'audio-capture')
 await cp('vendor/audio-capture', audioCaptureDir, { recursive: true })
 console.log(`Copied vendor/audio-capture/ → ${audioCaptureDir}/`)
 
+const ripgrepSrc = 'src/utils/vendor/ripgrep'
 const ripgrepDir = join(outdir, 'vendor', 'ripgrep')
-await cp('src/utils/vendor/ripgrep', ripgrepDir, { recursive: true })
-console.log(`Copied src/utils/vendor/ripgrep/ → ${ripgrepDir}/`)
+if (existsSync(ripgrepSrc)) {
+  await cp(ripgrepSrc, ripgrepDir, { recursive: true })
+  console.log(`Copied ${ripgrepSrc}/ → ${ripgrepDir}/`)
+} else {
+  console.warn(
+    `Warning: ${ripgrepSrc}/ not found (postinstall download may have been skipped or failed); skipping vendored ripgrep copy`,
+  )
+}
 
 const clipboardImageDir = join(outdir, 'vendor', 'clipboard-image')
 await cp('vendor/clipboard-image', clipboardImageDir, { recursive: true })

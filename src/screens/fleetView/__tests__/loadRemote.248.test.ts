@@ -15,7 +15,7 @@
  * - Z=!Y||!!d?.startsWith("remote-")
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import {
@@ -43,7 +43,14 @@ function src(rel: string): string {
   return readFileSync(join(import.meta.dir, rel), 'utf8')
 }
 
-const AGENT_VIEW = src('../../AgentView.tsx')
+const agentViewDir = join(import.meta.dir, '../../agentView')
+const AGENT_VIEW = [
+  src('../../AgentView.tsx'),
+  ...readdirSync(agentViewDir)
+    .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+    .sort()
+    .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+].join('\n')
 const FH = src('../fhFields.ts')
 
 describe('densable 2.1.248 leftover loadRemote / setRemoteWanted', () => {

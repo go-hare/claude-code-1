@@ -14,21 +14,21 @@ import {
   hasUnsafeFilenameCharacters,
   resolveAttachments,
   validateAttachmentPaths,
-} from '../../../packages/builtin-tools/src/tools/BriefTool/attachments.js'
+} from '../../../src/tools/BriefTool/attachments.js'
 import {
   postBriefUploadWithRetry,
   RETRYABLE_UPLOAD_HTTP_STATUSES,
-} from '../../../packages/builtin-tools/src/tools/BriefTool/upload.js'
+} from '../../../src/tools/BriefTool/upload.js'
 import {
   normalizeSendUserFilePaths,
   SendUserFileTool,
-} from '../../../packages/builtin-tools/src/tools/SendUserFileTool/SendUserFileTool.js'
+} from '../../../src/tools/SendUserFileTool/SendUserFileTool.js'
 import {
   TASK_STOP_COMMAND_HEAD_CHARS,
   TASK_STOP_COMMAND_MAX_CHARS,
   TASK_STOP_COMMAND_TAIL_CHARS,
   truncateTaskCommandForDisplay,
-} from '../../../packages/builtin-tools/src/tools/TaskStopTool/TaskStopTool.js'
+} from '../../../src/tools/TaskStopTool/TaskStopTool.js'
 import {
   createPgrepPidwaitIgnoreAncestorsShellIntegration,
   createPkillSelfGuardShellIntegration,

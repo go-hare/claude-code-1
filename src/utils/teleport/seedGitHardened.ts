@@ -24,7 +24,7 @@ import {
   resolve,
   sep,
 } from 'path'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
 import {
   getAdditionalDirectoriesForClaudeMd,
   getFlagSettingsPath,

@@ -17,7 +17,7 @@ import {
   checkArtifactActionPermissions,
   isArtifactActionConcurrencySafe,
   isArtifactActionReadOnly,
-} from '../../../packages/builtin-tools/src/tools/ArtifactTool/permissions.js'
+} from '../../../src/tools/ArtifactTool/permissions.js'
 
 import { authMock, restoreAuthMock } from '../../../tests/mocks/auth'
 

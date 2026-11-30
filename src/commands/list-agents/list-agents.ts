@@ -1,5 +1,5 @@
-import { LIST_AGENTS_TOOL_NAME } from '@claude-code/builtin-tools/tools/ListPeersTool/constants.js'
-import { ListAgentsTool } from '@claude-code/builtin-tools/tools/ListPeersTool/ListPeersTool.js'
+import { LIST_AGENTS_TOOL_NAME } from 'src/tools/ListPeersTool/constants.js'
+import { ListAgentsTool } from 'src/tools/ListPeersTool/ListPeersTool.js'
 import { toolMatchesName } from '../../Tool.js'
 import type {
   LocalCommandResult,

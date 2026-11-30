@@ -5,7 +5,7 @@ import {
   getUserContext,
   prefetchGitStatusForCompaction,
 } from '../../context.js'
-import { clearSpeculativeChecks } from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
+import { clearSpeculativeChecks } from 'src/tools/BashTool/bashPermissions.js'
 import { resetSentSkillNames } from '../../utils/attachments.js'
 import { clearClassifierApprovals } from '../../utils/classifierApprovals.js'
 import { resetGetMemoryFilesCache } from '../../utils/claudemd.js'

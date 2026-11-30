@@ -6,7 +6,7 @@
  * oge/Xil. Th is toTildePath. Host answer is store.answer; do not dequeue.
  */
 import React from 'react'
-import { SKILL_TOOL_NAME } from '@claude-code/builtin-tools/tools/SkillTool/constants.js'
+import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
 import { getOriginalCwd } from '../bootstrap/state.js'
 import { Text } from '@anthropic/ink'
 import { toTildePath } from '../components/permissions/dontAskAgainLabel.js'

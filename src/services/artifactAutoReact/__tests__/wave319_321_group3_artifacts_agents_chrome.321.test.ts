@@ -25,9 +25,9 @@ import {
   formatLaterReportRefusedNotice,
   formatSubagentSafeguardsGuidance,
   parseHandbackBodyParts,
-} from '../../../../packages/builtin-tools/src/tools/AgentTool/agentToolUtils.js'
-import { parseClaudeAiShareUrl } from '../../../../packages/builtin-tools/src/tools/WebFetchTool/WebFetchTool.js'
-import { capMcpResourceListing } from '../../../../packages/builtin-tools/src/tools/ListMcpResourcesTool/ListMcpResourcesTool.js'
+} from '../../../../src/tools/AgentTool/agentToolUtils.js'
+import { parseClaudeAiShareUrl } from '../../../../src/tools/WebFetchTool/WebFetchTool.js'
+import { capMcpResourceListing } from '../../../../src/tools/ListMcpResourcesTool/ListMcpResourcesTool.js'
 import {
   installStoppedByPerson,
   isAgentStoppedByPerson,

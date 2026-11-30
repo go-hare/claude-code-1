@@ -25,8 +25,8 @@ import {
 } from '../constants/xml.js'
 import { createHash } from 'node:crypto'
 import { neutralizeConfusableTagOpens } from './confusableTagScrub.js'
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
-import { formatWebFetchSavedFilesNote } from '@claude-code/builtin-tools/tools/AgentTool/built-in/webFetchAgent.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
+import { formatWebFetchSavedFilesNote } from 'src/tools/AgentTool/built-in/webFetchAgent.js'
 import {
   countHandbackProvenanceLines,
   frameHandbackReport,

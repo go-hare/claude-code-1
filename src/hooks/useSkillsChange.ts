@@ -2,7 +2,7 @@ import {
   clearAgentDefinitionsCache,
   getAgentDefinitionsWithOverrides,
   type AgentDefinitionsResult,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 import { useCallback, useEffect } from 'react'
 import type { Command } from '../commands.js'
 import {

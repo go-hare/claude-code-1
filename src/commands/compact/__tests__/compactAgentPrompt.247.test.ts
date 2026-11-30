@@ -5,7 +5,7 @@
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { describe, expect, test } from 'bun:test'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { resolveMainThreadAgentDefinition } from '../compact.js'
 
 const ROOT = join(import.meta.dir, '../../../../')

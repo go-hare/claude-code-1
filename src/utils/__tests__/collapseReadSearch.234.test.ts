@@ -4,10 +4,10 @@
  * ejects absorb on error tool_result.
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { REPL_TOOL_NAME } from '@claude-code/builtin-tools/tools/REPLTool/constants.js'
-import { TASK_UPDATE_TOOL_NAME } from '@claude-code/builtin-tools/tools/TaskUpdateTool/constants.js'
-import { TODO_WRITE_TOOL_NAME } from '@claude-code/builtin-tools/tools/TodoWriteTool/constants.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { REPL_TOOL_NAME } from 'src/tools/REPLTool/constants.js'
+import { TASK_UPDATE_TOOL_NAME } from 'src/tools/TaskUpdateTool/constants.js'
+import { TODO_WRITE_TOOL_NAME } from 'src/tools/TodoWriteTool/constants.js'
 import type { Tools } from '../../Tool.js'
 import type { RenderableMessage } from '../../types/message.js'
 import {

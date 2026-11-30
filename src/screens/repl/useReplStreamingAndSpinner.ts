@@ -1,6 +1,6 @@
 import type { ContentBlock } from '@anthropic-ai/sdk/resources/messages.mjs'
-import { clearSpeculativeChecks } from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
-import { SLEEP_TOOL_NAME } from '@claude-code/builtin-tools/tools/SleepTool/prompt.js'
+import { clearSpeculativeChecks } from 'src/tools/BashTool/bashPermissions.js'
+import { SLEEP_TOOL_NAME } from 'src/tools/SleepTool/prompt.js'
 import type * as React from 'react'
 import {
   useCallback,

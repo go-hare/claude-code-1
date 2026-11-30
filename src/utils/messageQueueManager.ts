@@ -7,7 +7,7 @@ import {
   POLL_EVENT_KIND_REPL_EVAL,
   POLL_EVENT_KIND_REPL_STATUS,
   stampPollEventNonce,
-} from '@claude-code/builtin-tools/tools/PollTool/constants.js'
+} from 'src/tools/PollTool/constants.js'
 import type { Permutations } from 'src/types/utils.js'
 import {
   addToHistory,

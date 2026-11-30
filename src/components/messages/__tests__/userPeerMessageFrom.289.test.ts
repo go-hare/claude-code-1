@@ -80,10 +80,10 @@ describe('densable 2.1.289 Fg/zX Message from @agent', () => {
       '../../../constants/tools.js'
     )
     const { SEND_MESSAGE_TOOL_NAME } = await import(
-      '@claude-code/builtin-tools/tools/SendMessageTool/constants.js'
+      'src/tools/SendMessageTool/constants.js'
     )
     const { SUBAGENT_HANDBACK_TOOL_NAME } = await import(
-      '@claude-code/builtin-tools/tools/SubagentHandbackTool/constants.js'
+      'src/tools/SubagentHandbackTool/constants.js'
     )
     expect(ASYNC_AGENT_ALLOWED_TOOLS.has(SEND_MESSAGE_TOOL_NAME)).toBe(true)
     expect(ASYNC_AGENT_ALLOWED_TOOLS.has(SUBAGENT_HANDBACK_TOOL_NAME)).toBe(
@@ -93,10 +93,7 @@ describe('densable 2.1.289 Fg/zX Message from @agent', () => {
 
   test('Image 34 producer is SubagentHandback, not Explore SendMessage-to-main', () => {
     const src = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/AgentTool/AgentTool.tsx',
-      ),
+      join(import.meta.dir, '../../../../src/tools/AgentTool/AgentTool.tsx'),
       'utf8',
     )
     expect(src).toContain('handbackOptIn: !isForkPath')
@@ -108,7 +105,7 @@ describe('densable 2.1.289 Fg/zX Message from @agent', () => {
     const src = readFileSync(
       join(
         import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/SendMessageTool/SendMessageTool.ts',
+        '../../../../src/tools/SendMessageTool/SendMessageTool.ts',
       ),
       'utf8',
     )

@@ -358,16 +358,13 @@ describe('checkAgentWorktreeCwdEscape densable VRu/qRu', () => {
     const { readFileSync } = await import('fs')
     const shellSrc = readFileSync(join(import.meta.dir, '../Shell.ts'), 'utf8')
     const bashSrc = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/BashTool/BashTool.tsx',
-      ),
+      join(import.meta.dir, '../../../src/tools/BashTool/BashTool.tsx'),
       'utf8',
     )
     const psSrc = readFileSync(
       join(
         import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/PowerShellTool/PowerShellTool.tsx',
+        '../../../src/tools/PowerShellTool/PowerShellTool.tsx',
       ),
       'utf8',
     )
@@ -592,21 +589,18 @@ describe('checkBgIsolationWriteBlock densable hsr', () => {
     const writeSrc = readFileSync(
       join(
         import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/FileWriteTool/FileWriteTool.ts',
+        '../../../src/tools/FileWriteTool/FileWriteTool.ts',
       ),
       'utf8',
     )
     const editSrc = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/FileEditTool/FileEditTool.ts',
-      ),
+      join(import.meta.dir, '../../../src/tools/FileEditTool/FileEditTool.ts'),
       'utf8',
     )
     const nbSrc = readFileSync(
       join(
         import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/NotebookEditTool/NotebookEditTool.ts',
+        '../../../src/tools/NotebookEditTool/NotebookEditTool.ts',
       ),
       'utf8',
     )
@@ -628,10 +622,7 @@ describe('checkBgIsolationWriteBlock densable hsr', () => {
       'utf8',
     )
     const runAgentSrc = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/AgentTool/runAgent.ts',
-      ),
+      join(import.meta.dir, '../../../src/tools/AgentTool/runAgent.ts'),
       'utf8',
     )
     const toolSrc = readFileSync(join(import.meta.dir, '../../Tool.ts'), 'utf8')

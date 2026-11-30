@@ -12,13 +12,13 @@ import { dirname, join } from 'path'
 import {
   FileReadTool,
   registerFileReadListener,
-} from '@claude-code/builtin-tools/tools/FileReadTool/FileReadTool.js'
+} from 'src/tools/FileReadTool/FileReadTool.js'
 import {
   clearWebFetchCache,
   getURLMarkdownContent,
   getWebFetchCacheTtlMs,
   resetWebFetchCacheTtlMsForTests,
-} from '@claude-code/builtin-tools/tools/WebFetchTool/utils.js'
+} from 'src/tools/WebFetchTool/utils.js'
 import {
   _resetForTesting as resetAnalyticsForTesting,
   attachAnalyticsSink,

@@ -15,7 +15,7 @@ import {
   matchToolCallManagedPass,
   type ToolCallManagedPass,
 } from './toolCallManagedPass.js'
-import { END_CONVERSATION_TOOL_NAME } from '@claude-code/builtin-tools/tools/EndConversationTool/prompt.js'
+import { END_CONVERSATION_TOOL_NAME } from 'src/tools/EndConversationTool/prompt.js'
 import type {
   PermissionDeniedHookInput,
   PermissionRequestHookInput,

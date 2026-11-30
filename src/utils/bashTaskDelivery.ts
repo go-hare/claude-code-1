@@ -19,7 +19,7 @@ import {
   logEvent,
 } from '../services/analytics/index.js'
 import { leftoverM, leftoverP, leftoverY } from './leftoverOt.js'
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/constants.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/constants.js'
 import { jsonStringify } from './slowOperations.js'
 import { getDefaultBashTimeoutMs, getMaxBashTimeoutMs } from './timeouts.js'
 import { formatDuration } from './format.js'

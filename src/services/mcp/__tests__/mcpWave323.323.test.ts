@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { Command } from '@commander-js/extra-typings'
-import { createMcpCompleteAuthTool } from '@claude-code/builtin-tools/tools/McpAuthTool/McpAuthTool.js'
+import { createMcpCompleteAuthTool } from 'src/tools/McpAuthTool/McpAuthTool.js'
 import {
   registerMcpAddCommand,
   wrapHelpTextPreservingIndentedLines,

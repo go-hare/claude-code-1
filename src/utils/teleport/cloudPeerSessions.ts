@@ -6,7 +6,7 @@
  */
 
 import { isRemoteControlPeerUnreachableFromHere } from '../../bridge/trustedDevice.js'
-import { stripSessionPrefix } from '@claude-code/builtin-tools/tools/SendMessageTool/nameResolve.js'
+import { stripSessionPrefix } from 'src/tools/SendMessageTool/nameResolve.js'
 import { logForDebugging } from '../debug.js'
 import { errorMessage } from '../errors.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'

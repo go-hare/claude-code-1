@@ -11,8 +11,8 @@ import type {
 import {
   isDeferredTool,
   SEARCH_EXTRA_TOOLS_TOOL_NAME,
-} from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/prompt.js'
-import { parseGitCommitId } from '@claude-code/builtin-tools/tools/shared/gitOperationTracking.js'
+} from 'src/tools/SearchExtraToolsTool/prompt.js'
+import { parseGitCommitId } from 'src/tools/shared/gitOperationTracking.js'
 import { resolve as resolvePath } from 'path'
 import type { Tool } from '../../../Tool.js'
 import type {

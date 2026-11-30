@@ -12,7 +12,7 @@
  * - `PostToolUse` / `PostToolUseFailure` hooks, `EnterWorktree` cwd sync,
  *   expired MCP auth sync, approval feedback, Skill body & media extraction.
  */
-import type { REPLMediaBlock } from '@claude-code/builtin-tools/tools/REPLTool/REPLTool.js'
+import type { REPLMediaBlock } from 'src/tools/REPLTool/REPLTool.js'
 import { setCwdState } from '../../../bootstrap/state.js'
 import type { HostPermissionLayer } from '../../../engine/hostPermissionLayers.js'
 import type { CanUseToolFn } from '../../../hooks/useCanUseTool.js'

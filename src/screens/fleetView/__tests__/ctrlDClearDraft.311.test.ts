@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { buildFleetFooterHints } from '../helpers.js'
 import { fleetComposerDraftForDisk } from '../launcherDraft.js'
@@ -49,10 +49,14 @@ describe('#1289 / #1327 AgentView Ctrl+D double-press and empty bash reset', () 
   })
 
   test('AgentView.tsx wires Ctrl+D double-press exit and resets empty bash mode', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '..', '..', 'AgentView.tsx'),
-      'utf8',
-    )
+    const agentViewDir = join(import.meta.dir, '..', '..', 'agentView')
+    const src = [
+      readFileSync(join(import.meta.dir, '..', '..', 'AgentView.tsx'), 'utf8'),
+      ...readdirSync(agentViewDir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+    ].join('\n')
     expect(src).toContain("handleCtrlCDoublePress('Ctrl-D')")
     expect(src).toContain(
       "if (dispatchMode === 'bash' && dispatchInput === '')",

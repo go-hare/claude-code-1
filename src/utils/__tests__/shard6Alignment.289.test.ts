@@ -508,30 +508,45 @@ console.log('clear-ok')
   })
 
   test('#1 & #12.3b & #3 print.ts headless MCP and settings control invariants', async () => {
-    const src = await readFile(join(REPO_ROOT, 'src/cli/print.ts'), 'utf-8')
+    const mcpSrc = await readFile(
+      join(REPO_ROOT, 'src/cli/print/mcpAndPlugins.ts'),
+      'utf-8',
+    )
+    const workspaceControlSrc = await readFile(
+      join(REPO_ROOT, 'src/cli/print/mcpAndWorkspaceControlHandlers.ts'),
+      'utf-8',
+    )
+    const sessionControlSrc = await readFile(
+      join(REPO_ROOT, 'src/cli/print/remoteAndSessionControlHandlers.ts'),
+      'utf-8',
+    )
     // Deferred AppState flush after dynamicMcpState assignment
-    const assignIdx = src.indexOf('dynamicMcpState = result.newDynamicState')
-    const flushIdx = src.indexOf(
+    const assignIdx = mcpSrc.indexOf('dynamicMcpState = result.newDynamicState')
+    const flushIdx = mcpSrc.indexOf(
       'for (const updater of deferredAppStateUpdates)',
     )
     expect(assignIdx).toBeGreaterThan(0)
     expect(flushIdx).toBeGreaterThan(assignIdx)
 
     // Parked spare stdio guard + enterprise policy refusal + removeMcpServer ownership guard
-    expect(src).toContain(
+    expect(mcpSrc).toContain(
       'if (isSpareParked() && isHeldBackParkedStdioServer(name, config))',
     )
-    expect(src).toContain("refused: 'policy'")
-    expect(src).toContain('if (!Object.hasOwn(dynamicMcpState.configs, name))')
+    expect(mcpSrc).toContain("refused: 'policy'")
+    expect(mcpSrc).toContain(
+      'if (!Object.hasOwn(streamCtx.dynamicMcpState.configs, name))',
+    )
 
     // Effort control alignment (#3)
-    expect(src).toContain(
+    expect(workspaceControlSrc).toContain(
       'const sessionEffortValue = pdSessionEffort(currentAppState, model)',
     )
-    expect(src).toContain(
+    expect(workspaceControlSrc).toContain(
       'effortModelSettingsPatch(currentModel, persistableEffort)',
     )
-    expect(src).toContain('getSessionEffort: () => getAppState().sessionEffort')
+    expect(sessionControlSrc).toContain(
+      'getSessionEffort: () => streamCtx.getAppState().sessionEffort',
+    )
   })
 
   test('#7 getAttachments with inputMentionsOnly clears 1000ms timer and wraps nested_memory in maybe()', async () => {

@@ -217,7 +217,12 @@ describe('Wave 316-318 Group B: utils', () => {
     expect(ctxSrc).toContain('tengu_prancy_pebble')
     expect(ctxSrc).toContain('User-Agent')
 
-    const attSrc = readFileSync(join(srcRoot, 'utils/attachments.ts'), 'utf8')
+    const attSrc = [
+      'utils/attachments.ts',
+      'utils/attachments/fileAttachments.ts',
+    ]
+      .map(rel => readFileSync(join(srcRoot, rel), 'utf8'))
+      .join('\n')
     expect(attSrc).toContain('rereadEntry')
     expect(attSrc).not.toContain("result.data.type === 'file_unchanged'")
 

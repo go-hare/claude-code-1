@@ -50,7 +50,7 @@ export function isReplStreamingPreviewEnabled(
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { isReplModeEnabled } =
-      require('@claude-code/builtin-tools/tools/REPLTool/constants.js') as typeof import('@claude-code/builtin-tools/tools/REPLTool/constants.js')
+      require('src/tools/REPLTool/constants.js') as typeof import('src/tools/REPLTool/constants.js')
     return isReplModeEnabled()
   } catch {
     return false

@@ -927,7 +927,7 @@ export async function processUserInput({
   ) {
     const { END_CONVERSATION_SESSION_ENDED_MESSAGE } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('@claude-code/builtin-tools/tools/EndConversationTool/prompt.js') as typeof import('@claude-code/builtin-tools/tools/EndConversationTool/prompt.js')
+      require('src/tools/EndConversationTool/prompt.js') as typeof import('src/tools/EndConversationTool/prompt.js')
     return {
       messages: [
         createSystemMessage(END_CONVERSATION_SESSION_ENDED_MESSAGE, 'warning'),

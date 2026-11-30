@@ -3,7 +3,7 @@
  * Print Host inbound of these subtypes stays reject.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { debugMock } from '../../../../tests/mocks/debug.js'
 import { analyticsMock } from '../../../../tests/mocks/analytics.js'
@@ -112,7 +112,14 @@ describe('remoteToolServe 289 leftover wrap', () => {
     expect(extras).not.toContain("subtype === 'remote_tool_call'")
     const print = src('../../../cli/print.ts')
     expect(print).not.toContain("case 'remote_tool_call'")
-    const cloud = src('../../../cli/cloudSession.ts')
+    const cloudDir = join(import.meta.dir, '../../../cli/cloudSession')
+    const cloud = [
+      src('../../../cli/cloudSession.ts'),
+      ...readdirSync(cloudDir)
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(cloudDir, f), 'utf8')),
+    ].join('\n')
     expect(cloud).toContain('is agent-originated and cannot be sent by a host')
   })
 

@@ -6,17 +6,17 @@
  *   - interval-only → autonomous / loop.md + CronCreate
  *   - prompt (optional interval) → dynamic / CronCreate (R)
  */
-import { ASK_USER_QUESTION_TOOL_NAME } from '@claude-code/builtin-tools/tools/AskUserQuestionTool/prompt.js'
+import { ASK_USER_QUESTION_TOOL_NAME } from 'src/tools/AskUserQuestionTool/prompt.js'
 import {
   CRON_CREATE_TOOL_NAME,
   CRON_DELETE_TOOL_NAME,
   DEFAULT_MAX_AGE_DAYS,
   isKairosCronEnabled,
-} from '@claude-code/builtin-tools/tools/ScheduleCronTool/prompt.js'
-import { SCHEDULE_WAKEUP_TOOL_NAME } from '@claude-code/builtin-tools/tools/ScheduleWakeupTool/constants.js'
-import { SKILL_TOOL_NAME } from '@claude-code/builtin-tools/tools/SkillTool/constants.js'
-import { TASK_LIST_TOOL_NAME } from '@claude-code/builtin-tools/tools/TaskListTool/constants.js'
-import { TASK_STOP_TOOL_NAME } from '@claude-code/builtin-tools/tools/TaskStopTool/prompt.js'
+} from 'src/tools/ScheduleCronTool/prompt.js'
+import { SCHEDULE_WAKEUP_TOOL_NAME } from 'src/tools/ScheduleWakeupTool/constants.js'
+import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
+import { TASK_LIST_TOOL_NAME } from 'src/tools/TaskListTool/constants.js'
+import { TASK_STOP_TOOL_NAME } from 'src/tools/TaskStopTool/prompt.js'
 import { getAllowedChannels } from 'src/bootstrap/state.js'
 import { isPolicyLimitsAllowed } from 'src/cli/leftoverTulip.js'
 import { logEvent } from 'src/services/analytics/index.js'

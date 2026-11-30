@@ -1,5 +1,5 @@
 import { Box } from '@anthropic/ink';
-import { WEB_FETCH_TOOL_NAME } from '@claude-code/builtin-tools/tools/WebFetchTool/prompt.js';
+import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js';
 import * as React from 'react';
 import { PluginHintMenu } from 'src/components/ClaudeCodeHint/PluginHintMenu.js';
 import { DesktopUpsellStartup } from 'src/components/DesktopUpsell/DesktopUpsellStartup.js';

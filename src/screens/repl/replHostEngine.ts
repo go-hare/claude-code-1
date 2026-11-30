@@ -1,7 +1,7 @@
 import {
   POLL_EVENT_KIND_REPL_EVAL,
   POLL_EVENT_KIND_REPL_STATUS,
-} from '@claude-code/builtin-tools/tools/PollTool/constants.js'
+} from 'src/tools/PollTool/constants.js'
 import type { RefObject } from 'react'
 import {
   getSessionId,
@@ -42,7 +42,7 @@ export function createReplHostEngine(deps: {
 }): HostEngine {
   const { turnControllerRef, messageQueueRef } = deps
   return createHostEngine<QueryParams>({
-    sessionId: getSessionId(),
+    getSessionId: () => getSessionId(),
     prepareTurn: async () => {
       const turn = turnControllerRef.current
       if (!turn) throw new Error('engine: turn controller is not mounted')

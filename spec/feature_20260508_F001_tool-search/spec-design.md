@@ -239,7 +239,7 @@ interface ToolIndexEntry {
 
 ### 3. 搜索层增强
 
-**修改文件**: `packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts`
+**修改文件**: `src/tools/ToolSearchTool/ToolSearchTool.ts`
 
 在现有 `searchToolsWithKeywords` 基础上，新增 TF-IDF 搜索路径：
 
@@ -288,7 +288,7 @@ discover:<任务描述>  — 纯发现搜索，不触发延迟加载，只返回
 
 ### 4. 执行层（ExecuteTool）
 
-**新增文件**: `packages/builtin-tools/src/tools/ExecuteTool/`
+**新增文件**: `src/tools/ExecuteTool/`
 
 **工具定义**:
 
@@ -408,9 +408,9 @@ const ExecuteTool = buildTool({
 ### 依赖
 
 - `src/services/skillSearch/localSearch.ts` — TF-IDF 算法复用
-- `packages/builtin-tools/src/tools/ToolSearchTool/` — 现有搜索逻辑基础
+- `src/tools/ToolSearchTool/` — 现有搜索逻辑基础
 - `src/utils/toolSearch.ts` — 工具搜索基础设施（模式判断、阈值计算）
-- `packages/builtin-tools/src/tools/MCPTool/MCPTool.ts` — MCP 工具执行参考
+- `src/tools/MCPTool/MCPTool.ts` — MCP 工具执行参考
 
 ### 新增文件清单
 
@@ -418,17 +418,17 @@ const ExecuteTool = buildTool({
 |------|------|
 | `src/services/toolSearch/toolIndex.ts` | TF-IDF 工具索引构建与查询 |
 | `src/services/toolSearch/prefetch.ts` | 用户输入预取管道 |
-| `packages/builtin-tools/src/tools/ExecuteTool/ExecuteTool.ts` | 工具执行入口 |
-| `packages/builtin-tools/src/tools/ExecuteTool/prompt.ts` | ExecuteTool prompt 定义 |
-| `packages/builtin-tools/src/tools/ExecuteTool/constants.ts` | 常量定义 |
+| `src/tools/ExecuteTool/ExecuteTool.ts` | 工具执行入口 |
+| `src/tools/ExecuteTool/prompt.ts` | ExecuteTool prompt 定义 |
+| `src/tools/ExecuteTool/constants.ts` | 常量定义 |
 | `src/components/ToolSearchHint.tsx` | 用户推荐 UI 组件 |
 
 ### 修改文件清单
 
 | 文件 | 修改内容 |
 |------|----------|
-| `packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` | 新增 TF-IDF 搜索路径、discover 模式 |
-| `packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` | 更新 prompt 文档、修改 `isDeferredTool` 判定逻辑 |
+| `src/tools/ToolSearchTool/ToolSearchTool.ts` | 新增 TF-IDF 搜索路径、discover 模式 |
+| `src/tools/ToolSearchTool/prompt.ts` | 更新 prompt 文档、修改 `isDeferredTool` 判定逻辑 |
 | `src/constants/tools.ts` | 新增 `CORE_TOOLS` 常量集合 |
 | `src/tools.ts` | 注册 ExecuteTool、调整 `getAllBaseTools()` 工具注册 |
 | `src/utils/toolSearch.ts` | 适配新的延迟判定逻辑 |

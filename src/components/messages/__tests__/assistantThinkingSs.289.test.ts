@@ -54,7 +54,7 @@ describe('gold thinking Ss paint', () => {
     const md = await Bun.file(join(ROOT, 'src/components/Markdown.tsx')).text()
     expect(md).toContain('hint?: string')
     expect(md).toContain('leftoverHint')
-    expect(md).toContain('color="subtle"')
+    expect(md).toContain('<Text dimColor> {leftoverHint}</Text>')
     const message = await Bun.file(
       join(ROOT, 'src/components/Message.tsx'),
     ).text()
@@ -194,7 +194,7 @@ describe('gold thinking Ss paint', () => {
       'leftoverIhrStampTurnEffort(params.toolUseContext.agentId, null, null)',
     )
     expect(absorb).toContain(
-      'if (!Object.hasOwn(leftoverIhrState, agentId)) return',
+      'if (!Object.hasOwn(getCollapseIhrState().leftoverIhrState, agentId)) return',
     )
     const forked = await Bun.file(join(ROOT, 'src/utils/forkedAgent.ts')).text()
     expect(forked).toContain('setStreamMode: undefined')

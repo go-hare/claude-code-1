@@ -1,6 +1,6 @@
 import { randomUUID, type UUID } from 'crypto'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { feature } from 'bun:bundle'
 import type * as React from 'react'
 import { getReplBridgeHandle } from '../../bridge/replBridgeHandle.js'

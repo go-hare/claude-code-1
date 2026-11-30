@@ -105,9 +105,18 @@ describe('densable 2.1.289 CUt Pane / PaneField / Scroll', () => {
   })
 
   test('AgentView hosts gold Agents CUt via useKeybindings', async () => {
-    const src = await Bun.file(
-      new URL('../../screens/AgentView.tsx', import.meta.url),
-    ).text()
+    const { readdirSync, readFileSync } = await import('fs')
+    const { join } = await import('path')
+    const agentViewDir = join(import.meta.dir, '../../screens/agentView')
+    const src = [
+      await Bun.file(
+        new URL('../../screens/AgentView.tsx', import.meta.url),
+      ).text(),
+      ...readdirSync(agentViewDir)
+        .filter(f => f.endsWith('.ts') || f.endsWith('.tsx'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+    ].join('\n')
     expect(src).toContain("context: 'Agents'")
     expect(src).toContain("'agents:switchView'")
     expect(src).toContain("'agents:togglePin'")

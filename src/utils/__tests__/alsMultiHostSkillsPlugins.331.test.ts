@@ -5,13 +5,13 @@ import { join } from 'path'
 import {
   clearAgentDefinitionsCache,
   getAgentDefinitionsWithOverrides,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 import {
   clearPromptCache,
   getLimitedSkillToolCommands,
   getPrompt,
-} from '@claude-code/builtin-tools/tools/SkillTool/prompt.js'
-import { SkillTool } from '@claude-code/builtin-tools/tools/SkillTool/SkillTool.js'
+} from 'src/tools/SkillTool/prompt.js'
+import { SkillTool } from 'src/tools/SkillTool/SkillTool.js'
 import {
   getRegisteredHooks,
   resetStateForTests,

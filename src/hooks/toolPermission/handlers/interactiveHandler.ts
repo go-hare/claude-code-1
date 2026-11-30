@@ -33,8 +33,8 @@ import {
   redactSecrets,
   redactSecretsForDisplay,
 } from '../../../services/teamMemorySync/secretScanner.js'
-import { executeAsyncClassifierCheck } from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
+import { executeAsyncClassifierCheck } from 'src/tools/BashTool/bashPermissions.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
 import {
   clearClassifierChecking,
   setClassifierApproval,

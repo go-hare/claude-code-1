@@ -15,52 +15,52 @@ import {
   __resetWebFetchAgentEnabledForTests,
   isWebFetchAgentEnabled,
   WEB_FETCH_AGENT_TYPE,
-} from '@claude-code/builtin-tools/tools/AgentTool/built-in/webFetchAgent.js'
+} from 'src/tools/AgentTool/built-in/webFetchAgent.js'
 import {
   consumeUnreviewedWebFetch,
   maybeStampUnreviewedWebFetch,
-} from '@claude-code/builtin-tools/tools/AgentTool/spawnHookRewrite.js'
+} from 'src/tools/AgentTool/spawnHookRewrite.js'
 import {
   consumeApprovedPublishSourcePin,
   consumeNewArtifactPersonOnlyAsk,
   recordApprovedPublishSourcePin,
   recordNewArtifactPersonOnlyAsk,
-} from '@claude-code/builtin-tools/tools/ArtifactTool/permissions.js'
+} from 'src/tools/ArtifactTool/permissions.js'
 import {
   _resetPrewarmedBashEditDiffSnapshotsForTesting,
   consumePrewarmedBashEditDiffSnapshot,
   discardPrewarmedBashEditDiffSnapshot,
   prewarmBashEditDiffSnapshot,
-} from '@claude-code/builtin-tools/tools/BashTool/bashEditDiff.js'
+} from 'src/tools/BashTool/bashEditDiff.js'
 import {
   getOperationHints,
   recordDiscoveredOperationHints,
   resetDiscoveredOperationHints,
   validateWriteOpArgs,
-} from '@claude-code/builtin-tools/tools/ClaudeDesignTool/validateArguments.js'
-import { getDefaultFileReadingLimits } from '@claude-code/builtin-tools/tools/FileReadTool/limits.js'
+} from 'src/tools/ClaudeDesignTool/validateArguments.js'
+import { getDefaultFileReadingLimits } from 'src/tools/FileReadTool/limits.js'
 import {
   clearListAgentsCursorCacheForTests,
   issueListAgentsCursor,
   lookupListAgentsCursor,
   paginatePeerListingRows,
-} from '@claude-code/builtin-tools/tools/ListPeersTool/ListPeersTool.js'
+} from 'src/tools/ListPeersTool/ListPeersTool.js'
 import {
   logGoalProposalAvailableOnce,
   resetGoalProposalAvailableLatchForTests,
-} from '@claude-code/builtin-tools/tools/ProposeGoalTool/proposeGoalGate.js'
+} from 'src/tools/ProposeGoalTool/proposeGoalGate.js'
 import {
   _recordPushNotificationDedupForTesting,
   _resetPushNotificationDedupForTesting,
   PushNotificationTool,
-} from '@claude-code/builtin-tools/tools/PushNotificationTool/PushNotificationTool.js'
+} from 'src/tools/PushNotificationTool/PushNotificationTool.js'
 import {
   clearSendUserFileArgsStashForTesting,
   recordListedSendUserFileArgs,
   SEND_USER_FILE_ARGUMENTS_CHANGED_ERROR,
   verifySendUserFileArgsUnchanged,
-} from '@claude-code/builtin-tools/tools/SendUserFileTool/SendUserFileTool.js'
-import { createAdapter } from '@claude-code/builtin-tools/tools/WebSearchTool/adapters/index.js'
+} from 'src/tools/SendUserFileTool/SendUserFileTool.js'
+import { createAdapter } from 'src/tools/WebSearchTool/adapters/index.js'
 import {
   getAssistantActivationPath,
   isAssistantForced,

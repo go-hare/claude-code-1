@@ -8,7 +8,7 @@
 
 import { randomUUID } from 'crypto'
 import type { Message } from '../types/message.js'
-import { SCHEDULE_WAKEUP_TOOL_NAME } from '@claude-code/builtin-tools/tools/ScheduleWakeupTool/constants.js'
+import { SCHEDULE_WAKEUP_TOOL_NAME } from 'src/tools/ScheduleWakeupTool/constants.js'
 import { logEvent } from '../services/analytics/index.js'
 import { createUserMessage } from './messages.js'
 import { plural } from './stringUtils.js'

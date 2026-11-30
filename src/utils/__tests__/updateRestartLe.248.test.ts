@@ -2,7 +2,7 @@
  * densable 2.1.248 /update|/restart (Mhr) + gateway le — GC(#w) refuse arms.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import {
@@ -39,7 +39,18 @@ import {
 } from '../sessionHost.js'
 
 function src(rel: string): string {
-  return readFileSync(join(import.meta.dir, rel), 'utf8')
+  const base = readFileSync(join(import.meta.dir, rel), 'utf8')
+  if (rel === '../../screens/AgentView.tsx') {
+    const dir = join(import.meta.dir, '../../screens/agentView')
+    return [
+      base,
+      ...readdirSync(dir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(dir, f), 'utf8')),
+    ].join('\n')
+  }
+  return base
 }
 
 const savedPersist = isSessionPersistenceDisabled()

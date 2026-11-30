@@ -11,9 +11,9 @@
 
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
-import { isBriefEnabled } from '@claude-code/builtin-tools/tools/BriefTool/BriefTool.js'
-import { BRIEF_TOOL_NAME } from '@claude-code/builtin-tools/tools/BriefTool/prompt.js'
-import { buildLoopTickStatusGuidance } from '@claude-code/builtin-tools/tools/ScheduleWakeupTool/prompt.js'
+import { isBriefEnabled } from 'src/tools/BriefTool/BriefTool.js'
+import { BRIEF_TOOL_NAME } from 'src/tools/BriefTool/prompt.js'
+import { buildLoopTickStatusGuidance } from 'src/tools/ScheduleWakeupTool/prompt.js'
 import { getProjectRoot } from '../bootstrap/state.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import { logEvent } from '../services/analytics/index.js'

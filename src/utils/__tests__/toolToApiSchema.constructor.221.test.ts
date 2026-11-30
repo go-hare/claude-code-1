@@ -9,7 +9,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { Tool } from '../../Tool.js'
 import { filterSwarmFieldsFromSchema, toolToAPISchema } from '../api.js'
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
 
 const baseSchema = {
   type: 'object' as const,

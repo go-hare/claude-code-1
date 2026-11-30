@@ -44,11 +44,11 @@ import {
 import {
   formatSendUserFileUploadError,
   UPLOAD_ABORTED_ERROR,
-} from '../../../packages/builtin-tools/src/tools/SendUserFileTool/SendUserFileTool.js'
+} from '../../../src/tools/SendUserFileTool/SendUserFileTool.js'
 import {
   getWebFetchDisabledReason,
   WebFetchTool,
-} from '../../../packages/builtin-tools/src/tools/WebFetchTool/WebFetchTool.js'
+} from '../../../src/tools/WebFetchTool/WebFetchTool.js'
 
 const tempDirs: string[] = []
 function makeTempDir(prefix: string): string {

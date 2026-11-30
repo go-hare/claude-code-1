@@ -37,7 +37,7 @@ mock.module(root + '/src/utils/hooks.ts', () => ({...hooks,
   },
 }))
 const { runToolUse } = await import(root + '/src/services/tools/toolExecution.ts')
-const { TaskListTool } = await import(root + '/packages/builtin-tools/src/tools/TaskListTool/TaskListTool.ts')
+const { TaskListTool } = await import(root + '/src/tools/TaskListTool/TaskListTool.ts')
 const { getDefaultAppState } = await import(root + '/src/state/AppStateStore.ts')
 const { createAssistantMessage } = await import(root + '/src/utils/messages.ts')
 const { z } = await import('zod/v4')

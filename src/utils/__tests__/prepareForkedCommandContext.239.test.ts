@@ -11,7 +11,7 @@ import {
 import { getEmptyToolPermissionContext } from '../../Tool.js'
 import type { AppState } from '../../state/AppState.js'
 import type { CommandBase, PromptCommand } from '../../types/command.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { ToolUseContext } from '../../Tool.js'
 import { createUserMessage } from '../messages.js'
 import { prepareForkedCommandContext } from '../forkedAgent.js'

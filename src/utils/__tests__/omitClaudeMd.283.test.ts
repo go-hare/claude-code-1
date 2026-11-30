@@ -5,7 +5,7 @@ import { join } from 'path'
 import {
   parseAgentFromMarkdown,
   parseAgentsFromJson,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 
 import { coerceOmitClaudeMd, omitClaudeMdUserContext } from '../omitClaudeMd.js'
 
@@ -99,7 +99,7 @@ describe('omitClaudeMd densable 2.1.283 Fl subagent vs main', () => {
 
   test('runAgent passes managedInstructionsOnly into query; main session does not', () => {
     const runAgent = readFileSync(
-      join(ROOT, 'packages/builtin-tools/src/tools/AgentTool/runAgent.ts'),
+      join(ROOT, 'src/tools/AgentTool/runAgent.ts'),
       'utf8',
     )
     expect(runAgent).toContain('omitClaudeMdUserContext')

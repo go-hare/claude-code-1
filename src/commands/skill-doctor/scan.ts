@@ -27,7 +27,7 @@ import { getContextWindowForModel } from '../../utils/context.js'
 import {
   formatCommandsWithinBudget,
   MAX_LISTING_DESC_CHARS,
-} from '@claude-code/builtin-tools/tools/SkillTool/prompt.js'
+} from 'src/tools/SkillTool/prompt.js'
 import { resolveSkillOverrideMode } from '../../utils/residualFinalEnvGates.js'
 import {
   type Command,

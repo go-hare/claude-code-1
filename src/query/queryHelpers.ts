@@ -592,7 +592,7 @@ export function hasBriefRepliedInTranscript(
       try {
         const { isBriefEnabled } =
           // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('@claude-code/builtin-tools/tools/BriefTool/BriefTool.js') as typeof import('@claude-code/builtin-tools/tools/BriefTool/BriefTool.js')
+          require('src/tools/BriefTool/BriefTool.js') as typeof import('src/tools/BriefTool/BriefTool.js')
         briefEnabled = isBriefEnabled()
       } catch {
         briefEnabled = false

@@ -1,6 +1,6 @@
 import type { ScrollBoxHandle } from '@anthropic/ink'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
-import { FORK_SUBAGENT_TYPE } from '@claude-code/builtin-tools/tools/AgentTool/forkSubagent.js'
+import { FORK_SUBAGENT_TYPE } from 'src/tools/AgentTool/forkSubagent.js'
 import { FORK_BOILERPLATE_TAG } from '../../constants/xml.js'
 import type { RenderPacing } from '../../context/renderPacingContext.js'
 import { SANDBOX_NETWORK_ACCESS_KIND } from '../../dialog/index.js'

@@ -866,13 +866,13 @@ function getShellCommandInterpreter(shell: LocalShellFlavor): CommandSemanticFn 
   if (shell === 'powershell') {
     // Lazy require avoids a TypeScript type-inference cycle through builtin-tools ↔ LocalShellTask.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const mod = require('@claude-code/builtin-tools/tools/PowerShellTool/commandSemantics.js') as {
+    const mod = require('src/tools/PowerShellTool/commandSemantics.js') as {
       interpretCommandResult: CommandSemanticFn;
     };
     return mod.interpretCommandResult;
   }
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const mod = require('@claude-code/builtin-tools/tools/BashTool/commandSemantics.js') as {
+  const mod = require('src/tools/BashTool/commandSemantics.js') as {
     interpretCommandResult: CommandSemanticFn;
   };
   return mod.interpretCommandResult;

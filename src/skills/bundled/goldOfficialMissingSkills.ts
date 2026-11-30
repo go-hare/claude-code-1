@@ -14,14 +14,14 @@ import {
   getBundledSkillExtractDir,
   registerBundledSkill,
 } from '../bundledSkills.js'
-import { ARTIFACT_TOOL_NAME } from '@claude-code/builtin-tools/tools/ArtifactTool/prompt.js'
+import { ARTIFACT_TOOL_NAME } from 'src/tools/ArtifactTool/prompt.js'
 import { isArtifactToolEligible } from '../../utils/artifactUrl.js'
 import { applyDatavizCallout } from './datavizCallout.js'
 import {
   CLAUDE_DESIGN_LIST_OPERATION,
   CLAUDE_DESIGN_TOOL_NAME,
   isClaudeDesignToolEnabled,
-} from '@claude-code/builtin-tools/tools/ClaudeDesignTool/prompt.js'
+} from 'src/tools/ClaudeDesignTool/prompt.js'
 import {
   ARTIFACT_COMPONENTS_MD,
   ARTIFACT_DESIGN_MD,

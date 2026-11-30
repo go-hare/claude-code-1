@@ -5,12 +5,13 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../../cli/__tests__/readMainSourceTree.js'
 
 const growthbookSrc = readFileSync(
   join(import.meta.dir, '../growthbook.ts'),
   'utf8',
 )
-const mainSrc = readFileSync(join(import.meta.dir, '../../../main.tsx'), 'utf8')
+const mainSrc = readMainSourceTree()
 
 describe('densable 2.1.243 #13 auto-mode cached disable', () => {
   test('wd sources match official override|disabled|payload|disk|fallback', () => {

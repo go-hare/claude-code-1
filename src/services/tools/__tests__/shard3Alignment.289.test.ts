@@ -9,7 +9,7 @@ const ROOT = resolve(import.meta.dir, '../../../..')
 describe('Shard 3 2.1.289 alignment fixes', () => {
   test('BashTool checkPermissionMode preserves full input fields and rejects mixed compound commands', async () => {
     const { checkPermissionMode } = await import(
-      '@claude-code/builtin-tools/tools/BashTool/modeValidation.js'
+      'src/tools/BashTool/modeValidation.js'
     )
     const acceptEditsCtx = {
       mode: 'acceptEdits' as const,
@@ -119,7 +119,7 @@ describe('Shard 3 2.1.289 alignment fixes', () => {
 
   test('MonitorTool rejects empty command, uses url control-char message, gates isEnabled, and omits removed outputFile from prompt', async () => {
     const { MonitorTool, buildMonitorInputSchema } = await import(
-      '@claude-code/builtin-tools/tools/MonitorTool/MonitorTool.js'
+      'src/tools/MonitorTool/MonitorTool.js'
     )
     const schema = buildMonitorInputSchema(false)
 
@@ -164,7 +164,7 @@ describe('Shard 3 2.1.289 alignment fixes', () => {
 
   test('PowerShellTool mapToolResultToToolResultBlockParam preserves stderr on image output and appends backgroundCwdHint', async () => {
     const { PowerShellTool } = await import(
-      '@claude-code/builtin-tools/tools/PowerShellTool/PowerShellTool.js'
+      'src/tools/PowerShellTool/PowerShellTool.js'
     )
     const png1x1 =
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
@@ -279,11 +279,11 @@ describe('Shard 3 2.1.289 alignment fixes', () => {
 
   test('runAgent and BashTool preserve keepaliveGated, getMaxTimeoutMs clamping, and subagent permission escalation boundaries', async () => {
     const runAgentSrc = await readFile(
-      join(ROOT, 'packages/builtin-tools/src/tools/AgentTool/runAgent.ts'),
+      join(ROOT, 'src/tools/AgentTool/runAgent.ts'),
       'utf8',
     )
     const bashSrc = await readFile(
-      join(ROOT, 'packages/builtin-tools/src/tools/BashTool/BashTool.tsx'),
+      join(ROOT, 'src/tools/BashTool/BashTool.tsx'),
       'utf8',
     )
 

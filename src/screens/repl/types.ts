@@ -1,6 +1,6 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
-import type { AgentColorName } from '@claude-code/builtin-tools/tools/AgentTool/agentColorManager.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentColorName } from 'src/tools/AgentTool/agentColorManager.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import type * as React from 'react'
 import type { LeftArrowOpenResult } from '../../cli/bg/leftArrowAgents.js'
 import type { Command } from '../../commands.js'

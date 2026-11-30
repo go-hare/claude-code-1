@@ -117,8 +117,8 @@ export function isForkSubagentEnabled(): boolean {
 
 | 文件 | 改动 |
 |------|------|
-| `packages/builtin-tools/src/tools/AgentTool/AgentTool.tsx` | 新增 `fork` 参数解析，路由逻辑重构，forceAsync 解耦 |
-| `packages/builtin-tools/src/tools/AgentTool/prompt.ts` | 移除隐式 fork 引导，新增 `fork: true` 使用场景说明 |
+| `src/tools/AgentTool/AgentTool.tsx` | 新增 `fork` 参数解析，路由逻辑重构，forceAsync 解耦 |
+| `src/tools/AgentTool/prompt.ts` | 移除隐式 fork 引导，新增 `fork: true` 使用场景说明 |
 | `scripts/defines.ts` | 更新 `FORK_SUBAGENT` 注释描述 |
 
 ## 验收标准

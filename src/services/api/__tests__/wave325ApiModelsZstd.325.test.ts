@@ -357,7 +357,7 @@ describe('Wave 325 Group 2 — #2269 & #2368 & #2341 & #2264/#2293', () => {
     const fileReadSrc = readFileSync(
       join(
         import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/FileReadTool/FileReadTool.ts',
+        '../../../../src/tools/FileReadTool/FileReadTool.ts',
       ),
       'utf8',
     )

@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 
 describe('rereadManagedSettingsIfNeeded callers (#371)', () => {
   test('auth.ts calls rereadManagedSettingsIfNeeded in validateForceLoginOrg', () => {
@@ -13,10 +14,7 @@ describe('rereadManagedSettingsIfNeeded callers (#371)', () => {
   })
 
   test('main.tsx calls rereadManagedSettingsIfNeeded after migrations and before initializeToolPermissionContext', () => {
-    const mainSrc = readFileSync(
-      join(import.meta.dir, '..', '..', 'main.tsx'),
-      'utf8',
-    )
+    const mainSrc = readMainSourceTree()
     const matches = mainSrc.match(/await rereadManagedSettingsIfNeeded\(\)/g)
     expect(matches).not.toBeNull()
     expect(matches!.length).toBeGreaterThanOrEqual(2)

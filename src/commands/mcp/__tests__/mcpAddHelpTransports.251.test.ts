@@ -2,6 +2,7 @@ import { Command } from '@commander-js/extra-typings'
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../../cli/__tests__/readMainSourceTree.js'
 import { registerMcpAddCommand } from '../addCommand.js'
 
 const HEADER_HELP =
@@ -31,10 +32,7 @@ describe('mcp add help transports (251 #37)', () => {
   })
 
   test('add-json help names stdio, SSE, HTTP, or WebSocket', () => {
-    const main = readFileSync(
-      join(import.meta.dir, '../../../main.tsx'),
-      'utf8',
-    )
+    const main = readMainSourceTree()
     expect(main).toContain(ADD_JSON_HELP)
     expect(main).not.toContain(
       'Add an MCP server (stdio or SSE) with a JSON string',

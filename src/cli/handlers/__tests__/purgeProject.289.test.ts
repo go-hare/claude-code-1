@@ -7,12 +7,15 @@ import {
   buildPurgePlanForProject,
 } from '../purgeProject.js'
 
-const REGISTER = join(import.meta.dir, '../../registerCliHostCommands.ts')
+const MAINTENANCE_COMMANDS = join(
+  import.meta.dir,
+  '../../commands/maintenanceCommands.ts',
+)
 const GRAPH = join(import.meta.dir, '../../cliCommandGraph.ts')
 
 describe('densable 2.1.289 claude purge registration', () => {
   test('registers purge [path] with gold flags and hidden project alias', () => {
-    const src = readFileSync(REGISTER, 'utf8')
+    const src = readFileSync(MAINTENANCE_COMMANDS, 'utf8')
     expect(src).toContain("command('purge [path]'")
     expect(src).toContain('--dry-run')
     expect(src).toContain(
@@ -22,7 +25,7 @@ describe('densable 2.1.289 claude purge registration', () => {
     expect(src).toContain('-i, --interactive')
     expect(src).toContain('--all')
     expect(src).toContain(
-      'Purge state for every project (mutually exclusive with [path])',
+      "Delete data for every project (can't be used with [path])",
     )
     expect(src).toContain("command('project', { hidden: true })")
     expect(src).toContain('purgeProjectHandler')

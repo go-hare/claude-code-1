@@ -12,8 +12,8 @@ import {
   isAgentPersonalConfigRestricted,
   isReservedAgentMcpServerName,
   validateAgentInlineMcpServer,
-} from '../../../../packages/builtin-tools/src/tools/AgentTool/runAgent.js'
-import type { AgentDefinition } from '../../../../packages/builtin-tools/src/tools/AgentTool/loadAgentsDir.js'
+} from '../../../../src/tools/AgentTool/runAgent.js'
+import type { AgentDefinition } from '../../../../src/tools/AgentTool/loadAgentsDir.js'
 import {
   createLinkedMcpCallAbortController,
   createMCPServer,

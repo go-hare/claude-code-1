@@ -7,12 +7,12 @@ import {
   type AgentDefinition,
   isBuiltInAgent,
   parseAgentsFromJson,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 import {
   bashToolCheckPermission,
   extractShellDashCScripts,
-} from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
-import { powershellToolCheckPermission } from '@claude-code/builtin-tools/tools/PowerShellTool/powershellPermissions.js'
+} from 'src/tools/BashTool/bashPermissions.js'
+import { powershellToolCheckPermission } from 'src/tools/PowerShellTool/powershellPermissions.js'
 import { SettingsSchema } from 'src/utils/settings/types.js'
 import {
   normalizeLegacyToolName,

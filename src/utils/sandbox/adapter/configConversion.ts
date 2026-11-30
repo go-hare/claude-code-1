@@ -9,9 +9,9 @@ import type {
   SandboxRuntimeConfig,
 } from '@anthropic-ai/sandbox-runtime'
 import { SandboxManager as BaseSandboxManager } from '@anthropic-ai/sandbox-runtime'
-import { FILE_EDIT_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileEditTool/constants.js'
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/prompt.js'
-import { WEB_FETCH_TOOL_NAME } from '@claude-code/builtin-tools/tools/WebFetchTool/prompt.js'
+import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
+import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js'
 import { existsSync, lstatSync, mkdirSync, realpathSync, statSync } from 'fs'
 import { homedir } from 'os'
 import {

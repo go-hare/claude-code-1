@@ -3,7 +3,7 @@ import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 import * as growthbook from '../../services/analytics/growthbook.js'
 import { killTask } from '../../tasks/LocalShellTask/killShellTasks.js'
 import { applyTaskOffsetsAndEvictions } from '../task/framework.js'
-import { GetTaskTool } from '../../../packages/builtin-tools/src/tools/GetTaskTool/GetTaskTool.js'
+import { GetTaskTool } from '../../../src/tools/GetTaskTool/GetTaskTool.js'
 import { getBootstrapSession, getBootstrapSessionHost } from '../sessionRoot.js'
 import {
   setUserPromptWaitingFor,

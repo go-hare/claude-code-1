@@ -6,16 +6,16 @@
  * storageV5 is not used.
  */
 
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
 import {
   hasBuiltInWebFetchAgent,
   isBuiltInWebFetchAgent,
   isWebFetchAgentEnabled,
   shouldSkipTeammateSpawnForWebFetch,
   WEB_FETCH_AGENT_TYPE,
-} from '@claude-code/builtin-tools/tools/AgentTool/built-in/webFetchAgent.js'
-import { WebFetchTool } from '@claude-code/builtin-tools/tools/WebFetchTool/WebFetchTool.js'
-import { WEB_FETCH_TOOL_NAME } from '@claude-code/builtin-tools/tools/WebFetchTool/prompt.js'
+} from 'src/tools/AgentTool/built-in/webFetchAgent.js'
+import { WebFetchTool } from 'src/tools/WebFetchTool/WebFetchTool.js'
+import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js'
 import {
   toolMatchesName,
   type ToolPermissionContext,

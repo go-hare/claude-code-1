@@ -10,10 +10,7 @@ import type { ToolUseContext } from '../../../Tool.js'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
 const skillCallSource = readFileSync(
-  join(
-    __dirname,
-    '../../../../packages/builtin-tools/src/tools/SkillTool/SkillTool.ts',
-  ),
+  join(__dirname, '../../../../src/tools/SkillTool/SkillTool.ts'),
   'utf-8',
 )
 const slashSource = readFileSync(

@@ -2,9 +2,9 @@
  * densable odm/Drf + idm/Mrf — eligibility + doo claim-racer teardown.
  */
 import { describe, expect, test } from 'bun:test'
-import { FileEditTool } from '@claude-code/builtin-tools/tools/FileEditTool/FileEditTool.js'
-import { FileWriteTool } from '@claude-code/builtin-tools/tools/FileWriteTool/FileWriteTool.js'
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
+import { FileEditTool } from 'src/tools/FileEditTool/FileEditTool.js'
+import { FileWriteTool } from 'src/tools/FileWriteTool/FileWriteTool.js'
+import { BashTool } from 'src/tools/BashTool/BashTool.js'
 import {
   applyIdeEditsToToolInput,
   buildIdeDiffEditsFromTool,

@@ -12,16 +12,16 @@ import {
   finalizeAgentTool,
   formatSubagentSafeguardsGuidance,
   isSubagentSafeguardsRefusal,
-} from '@claude-code/builtin-tools/tools/AgentTool/agentToolUtils.js'
+} from 'src/tools/AgentTool/agentToolUtils.js'
 import {
   isRunAgentSpinnerMode,
   runAgent,
-} from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
+} from 'src/tools/AgentTool/runAgent.js'
 import {
   isBuiltInAgent,
   type AgentDefinition,
   type BuiltInAgentDefinition,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 import { createUserMessage, extractTextContent } from '../../utils/messages.js'
 import { buildWorkflowHarnessMessages } from '../../utils/workflowHarness.js'
 import { runWorkflowAgentSpawn } from '../../utils/plugins/functionHooksModules.js'

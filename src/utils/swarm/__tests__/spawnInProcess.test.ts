@@ -10,7 +10,7 @@ import {
 import { rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import * as realRunAgent from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
+import * as realRunAgent from 'src/tools/AgentTool/runAgent.js'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import { getDefaultAppState } from '../../../state/AppStateStore'
 import { createTask, getTask, listTasks } from '../../tasks'
@@ -29,13 +29,10 @@ function runAgentMock() {
     async *runAgent() {},
   }
 }
-mock.module(
-  '@claude-code/builtin-tools/tools/AgentTool/runAgent.js',
-  runAgentMock,
-)
+mock.module('src/tools/AgentTool/runAgent.js', runAgentMock)
 
 afterAll(() => {
-  mock.module('@claude-code/builtin-tools/tools/AgentTool/runAgent.js', () => ({
+  mock.module('src/tools/AgentTool/runAgent.js', () => ({
     ...runAgentSnap,
   }))
 })

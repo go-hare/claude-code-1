@@ -5,7 +5,7 @@
  */
 import React, { useRef, useSyncExternalStore } from 'react';
 import { Box, Dialog, Text } from '@anthropic/ink';
-import { truncateGoalConditionForRender } from '@claude-code/builtin-tools/tools/ProposeGoalTool/canonicalize.js';
+import { truncateGoalConditionForRender } from 'src/tools/ProposeGoalTool/canonicalize.js';
 import { getMainLoopBusy, subscribeMainLoopBusy } from '../../bootstrap/state.js';
 import { ConfirmSelect } from '../../components/ConfirmSelect.js';
 import { useAppState } from '../../state/AppState.js';

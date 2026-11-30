@@ -1,5 +1,5 @@
-import { AgentTool } from '@claude-code/builtin-tools/tools/AgentTool/AgentTool.js';
-import { AskUserQuestionTool } from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js';
+import { AgentTool } from 'src/tools/AgentTool/AgentTool.js';
+import { AskUserQuestionTool } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js';
 import { feature } from 'bun:bundle';
 import { randomUUID } from 'crypto';
 import type * as React from 'react';

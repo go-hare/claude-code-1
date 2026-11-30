@@ -3,7 +3,7 @@ import figures from 'figures';
 import * as React from 'react';
 import { SentryErrorBoundary } from 'src/components/SentryErrorBoundary.js';
 import { Box, Text, useTheme } from '@anthropic/ink';
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js';
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js';
 import { useAppState } from '../../../state/AppState.js';
 import { filterToolProgressMessages, toolMatchesName, type Tool, type Tools } from '../../../Tool.js';
 import type { NormalizedUserMessage, ProgressMessage } from '../../../types/message.js';

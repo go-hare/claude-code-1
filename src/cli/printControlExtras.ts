@@ -8,7 +8,7 @@
 
 import { randomUUID } from 'crypto'
 import { isAbsolute } from 'path'
-import { FileWriteTool } from '@claude-code/builtin-tools/tools/FileWriteTool/FileWriteTool.js'
+import { FileWriteTool } from 'src/tools/FileWriteTool/FileWriteTool.js'
 import type { AgentId } from 'src/types/ids.js'
 import {
   logEvent,

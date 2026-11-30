@@ -6,21 +6,21 @@ import type {
   ContentBlockParam,
   TextBlockParam,
 } from '@anthropic-ai/sdk/resources/index.mjs'
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
-import { ExitPlanModeV2Tool } from '@claude-code/builtin-tools/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js'
+import { BashTool } from 'src/tools/BashTool/BashTool.js'
+import { ExitPlanModeV2Tool } from 'src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js'
 import {
   FileReadTool,
   type Output as FileReadToolOutput,
-} from '@claude-code/builtin-tools/tools/FileReadTool/FileReadTool.js'
+} from 'src/tools/FileReadTool/FileReadTool.js'
 import {
   FILE_READ_TOOL_NAME,
   MAX_LINES_TO_READ,
-} from '@claude-code/builtin-tools/tools/FileReadTool/prompt.js'
-import { SEARCH_EXTRA_TOOLS_TOOL_NAME } from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/constants.js'
-import { SEND_MESSAGE_TOOL_NAME } from '@claude-code/builtin-tools/tools/SendMessageTool/constants.js'
-import { SKILL_TOOL_NAME } from '@claude-code/builtin-tools/tools/SkillTool/constants.js'
-import { TASK_CREATE_TOOL_NAME } from '@claude-code/builtin-tools/tools/TaskCreateTool/constants.js'
-import { TASK_UPDATE_TOOL_NAME } from '@claude-code/builtin-tools/tools/TaskUpdateTool/constants.js'
+} from 'src/tools/FileReadTool/prompt.js'
+import { SEARCH_EXTRA_TOOLS_TOOL_NAME } from 'src/tools/SearchExtraToolsTool/constants.js'
+import { SEND_MESSAGE_TOOL_NAME } from 'src/tools/SendMessageTool/constants.js'
+import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
+import { TASK_CREATE_TOOL_NAME } from 'src/tools/TaskCreateTool/constants.js'
+import { TASK_UPDATE_TOOL_NAME } from 'src/tools/TaskUpdateTool/constants.js'
 import { feature } from 'bun:bundle'
 import { companionIntroText } from '../../buddy/prompt.js'
 import { OUTPUT_STYLE_NAME_MAX } from '../../constants/outputStyles.js'

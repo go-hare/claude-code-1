@@ -3,6 +3,7 @@ import { createHash, generateKeyPairSync, sign, X509Certificate } from 'crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 import { pathToFileURL } from 'url'
 import {
   fetchPublishedCatalog,
@@ -81,7 +82,7 @@ describe('Wave 2 2.1.325 alignment (#1205, #1231, #1251, #1252, #1267, #1292, #1
   })
 
   test('#1251 & #1252: Cowork cloud ignores agent setting & branch resets task list state', () => {
-    const mainSrc = readFileSync(join(process.cwd(), 'src/main.tsx'), 'utf8')
+    const mainSrc = readMainSourceTree()
     expect(mainSrc).toContain(
       "process.env.CLAUDE_CODE_ENTRYPOINT === 'remote_cowork'",
     )

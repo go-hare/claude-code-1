@@ -13,9 +13,9 @@ import { resolve } from 'node:path'
 import {
   getArtifactsToken,
   getUploadUrl,
-} from '../packages/builtin-tools/src/tools/ArtifactTool/config.ts'
-import { uploadArtifact } from '../packages/builtin-tools/src/tools/ArtifactTool/client.ts'
-import { markdownToHtml } from '../packages/builtin-tools/src/tools/ArtifactTool/markdown.ts'
+} from '../src/tools/ArtifactTool/config.ts'
+import { uploadArtifact } from '../src/tools/ArtifactTool/client.ts'
+import { markdownToHtml } from '../src/tools/ArtifactTool/markdown.ts'
 
 type Mode = {
   proxy: boolean

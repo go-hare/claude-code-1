@@ -91,8 +91,10 @@ describe('densable 2.1.283 thinking retry extras (Kue siblings)', () => {
     expect(thinking).toContain('surface:resume-prefill')
     expect(thinking).toContain('retry:effort-unsupported')
     expect(thinking).toContain('tengu_effort_unsupported_retry')
+    // Official 2.1.328 #570 updated the warn message to distinguish leavesEffortSupportAlone.
+    expect(thinking).toContain('[effort] the server refused effort for model ')
     expect(thinking).toContain(
-      'rejected output_config.effort; latching unsupported and retrying without it.',
+      'the output_config.effort field or the anthropic-beta value ',
     )
     expect(thinking).toContain('retry:prefix-lock-strip-')
     expect(thinking).toContain('retry:prefix-lock-strip-all-')
@@ -104,9 +106,9 @@ describe('densable 2.1.283 thinking retry extras (Kue siblings)', () => {
     expect(src('src/constants/betas.ts')).toContain(
       'dangerous-tool-use-2026-09-03',
     )
-    expect(src('src/utils/attachments.ts')).toContain(
-      "type: 'thinking_stripped'",
-    )
+    expect(
+      `${src('src/utils/attachments.ts')}\n${src('src/utils/attachments/types.ts')}`,
+    ).toContain("type: 'thinking_stripped'")
     expect(src('src/cli/claimSession.ts')).toContain(
       'void registerSession(host.storageV5).catch(() => {})',
     )
@@ -118,7 +120,11 @@ describe('densable 2.1.283 thinking retry extras (Kue siblings)', () => {
     )
     expect(thinking).toContain('[thinking] prefix-lock rejection: stripped ')
 
-    const claude = src('src/services/api/claude.ts')
+    const claude = [
+      src('src/services/api/claude.ts'),
+      src('src/services/api/claude/apiErrorAdaptation.ts'),
+      src('src/services/api/claude/requestParamsBuilder.ts'),
+    ].join('\n')
     expect(claude).toContain('classifyThinkingDisplayRetry')
     expect(claude).toContain('retry:thinking-type')
     expect(claude).toContain('getThinkingTypeOverride')
@@ -382,10 +388,12 @@ describe('densable 2.1.283 thinking retry extras (Kue siblings)', () => {
     expect(src('src/utils/thinking.ts')).toContain(
       'takePendingThinkingStripped',
     )
-    expect(src('src/services/api/claude.ts')).toContain(
+    expect(src('src/services/api/claude/apiErrorAdaptation.ts')).toContain(
       'setPendingThinkingStripped(att)',
     )
-    expect(src('src/query.ts')).toContain('takePendingThinkingStripped()')
+    expect(src('src/query/streamAndFallback.ts')).toContain(
+      'takePendingThinkingStripped()',
+    )
     expect(src('src/utils/memoryStoreSkills.ts')).toContain(
       'loadMemoryStoreSkillCommands',
     )

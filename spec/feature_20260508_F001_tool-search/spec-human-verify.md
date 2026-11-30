@@ -33,15 +33,15 @@
 - **来源:** spec-plan-1.md Task 1
 - **目的:** 确认延迟判定从"排除例外"改为"包含准入"
 - **操作步骤:**
-  1. [A] `grep -A 8 "export function isDeferredTool" packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` → 期望包含: `CORE_TOOLS.has`
-  2. [A] `grep -A 8 "export function isDeferredTool" packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` → 期望包含: `return true`
+  1. [A] `grep -A 8 "export function isDeferredTool" src/tools/ToolSearchTool/prompt.ts` → 期望包含: `CORE_TOOLS.has`
+  2. [A] `grep -A 8 "export function isDeferredTool" src/tools/ToolSearchTool/prompt.ts` → 期望包含: `return true`
 
 #### - [x] 1.3 isDeferredTool 不再依赖旧 feature flag 逻辑
 - **来源:** spec-plan-1.md Task 1
 - **目的:** 确认旧的分散特判规则已清理
 - **操作步骤:**
-  1. [A] `grep "feature(" packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` → 期望精确: ""
-  2. [A] `grep "shouldDefer" packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` → 期望精确: ""
+  1. [A] `grep "feature(" src/tools/ToolSearchTool/prompt.ts` → 期望精确: ""
+  2. [A] `grep "shouldDefer" src/tools/ToolSearchTool/prompt.ts` → 期望精确: ""
 
 #### - [x] 1.4 CORE_TOOLS 与 isDeferredTool 单元测试通过
 - **来源:** spec-plan-1.md Task 1
@@ -95,33 +95,33 @@
 - **来源:** spec-plan-1.md Task 3
 - **目的:** 确认工具名常量已定义
 - **操作步骤:**
-  1. [A] `grep -n 'EXECUTE_TOOL_NAME' packages/builtin-tools/src/tools/ExecuteTool/constants.ts` → 期望包含: `export const EXECUTE_TOOL_NAME`
+  1. [A] `grep -n 'EXECUTE_TOOL_NAME' src/tools/ExecuteTool/constants.ts` → 期望包含: `export const EXECUTE_TOOL_NAME`
 
 #### - [x] 3.2 ExecuteTool prompt 文件正确
 - **来源:** spec-plan-1.md Task 3
 - **目的:** 确认 prompt 与 description 已导出
 - **操作步骤:**
-  1. [A] `grep -n 'export' packages/builtin-tools/src/tools/ExecuteTool/prompt.ts` → 期望包含: `DESCRIPTION`
-  2. [A] `grep -n 'export' packages/builtin-tools/src/tools/ExecuteTool/prompt.ts` → 期望包含: `getPrompt`
+  1. [A] `grep -n 'export' src/tools/ExecuteTool/prompt.ts` → 期望包含: `DESCRIPTION`
+  2. [A] `grep -n 'export' src/tools/ExecuteTool/prompt.ts` → 期望包含: `getPrompt`
 
 #### - [x] 3.3 ExecuteTool 使用 buildTool 构建
 - **来源:** spec-plan-1.md Task 3 / spec-design.md §4
 - **目的:** 确认遵循工具框架规范
 - **操作步骤:**
-  1. [A] `grep -n 'buildTool\|satisfies ToolDef' packages/builtin-tools/src/tools/ExecuteTool/ExecuteTool.ts` → 期望包含: `buildTool`
-  2. [A] `grep -n 'buildTool\|satisfies ToolDef' packages/builtin-tools/src/tools/ExecuteTool/ExecuteTool.ts` → 期望包含: `satisfies ToolDef`
+  1. [A] `grep -n 'buildTool\|satisfies ToolDef' src/tools/ExecuteTool/ExecuteTool.ts` → 期望包含: `buildTool`
+  2. [A] `grep -n 'buildTool\|satisfies ToolDef' src/tools/ExecuteTool/ExecuteTool.ts` → 期望包含: `satisfies ToolDef`
 
 #### - [x] 3.4 isDeferredTool 正确排除 ExecuteTool
 - **来源:** spec-plan-1.md Task 3
 - **目的:** 确认执行入口不被延迟加载
 - **操作步骤:**
-  1. [A] `grep -n 'EXECUTE_TOOL_NAME' packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` → 期望包含: `EXECUTE_TOOL_NAME`
+  1. [A] `grep -n 'EXECUTE_TOOL_NAME' src/tools/ToolSearchTool/prompt.ts` → 期望包含: `EXECUTE_TOOL_NAME`
 
 #### - [x] 3.5 ExecuteTool 单元测试通过
 - **来源:** spec-plan-1.md Task 3
 - **目的:** 确认工具执行、权限透传、错误处理正确
 - **操作步骤:**
-  1. [A] `bun test packages/builtin-tools/src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts 2>&1 | tail -5` → 期望包含: `pass`
+  1. [A] `bun test src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts 2>&1 | tail -5` → 期望包含: `pass`
 
 ---
 
@@ -133,42 +133,42 @@
 - **来源:** spec-plan-1.md Task 4
 - **目的:** 确认搜索层依赖就位
 - **操作步骤:**
-  1. [A] `grep -n "getToolIndex\|searchTools\|modelSupportsToolReference" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `getToolIndex`
-  2. [A] `grep -n "getToolIndex\|searchTools\|modelSupportsToolReference" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `searchTools`
-  3. [A] `grep -n "getToolIndex\|searchTools\|modelSupportsToolReference" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `modelSupportsToolReference`
+  1. [A] `grep -n "getToolIndex\|searchTools\|modelSupportsToolReference" src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `getToolIndex`
+  2. [A] `grep -n "getToolIndex\|searchTools\|modelSupportsToolReference" src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `searchTools`
+  3. [A] `grep -n "getToolIndex\|searchTools\|modelSupportsToolReference" src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `modelSupportsToolReference`
 
 #### - [x] 4.2 discover: 查询模式已实现
 - **来源:** spec-plan-1.md Task 4 / spec-design.md §3
 - **目的:** 确认纯发现搜索路径可用
 - **操作步骤:**
-  1. [A] `grep -n "discoverMatch\|discover:" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `discoverMatch`
+  1. [A] `grep -n "discoverMatch\|discover:" src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `discoverMatch`
 
 #### - [x] 4.3 关键词搜索与 TF-IDF 搜索并行执行
 - **来源:** spec-plan-1.md Task 4 / spec-design.md §3
 - **目的:** 确认两路搜索并行而非串行
 - **操作步骤:**
-  1. [A] `grep -n "Promise.all" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `Promise.all`
-  2. [A] `grep -n "searchToolsWithKeywords\|getToolIndex" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts | grep -i promise` → 期望包含: `searchToolsWithKeywords`
+  1. [A] `grep -n "Promise.all" src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `Promise.all`
+  2. [A] `grep -n "searchToolsWithKeywords\|getToolIndex" src/tools/ToolSearchTool/ToolSearchTool.ts | grep -i promise` → 期望包含: `searchToolsWithKeywords`
 
 #### - [x] 4.4 结果合并使用加权求和
 - **来源:** spec-plan-1.md Task 4 / spec-design.md §3
 - **目的:** 确认混合搜索结果正确排序
 - **操作步骤:**
-  1. [A] `grep -n "KEYWORD_WEIGHT\|TFIDF_WEIGHT" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `KEYWORD_WEIGHT`
-  2. [A] `grep -n "KEYWORD_WEIGHT\|TFIDF_WEIGHT" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `TFIDF_WEIGHT`
+  1. [A] `grep -n "KEYWORD_WEIGHT\|TFIDF_WEIGHT" src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `KEYWORD_WEIGHT`
+  2. [A] `grep -n "KEYWORD_WEIGHT\|TFIDF_WEIGHT" src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `TFIDF_WEIGHT`
 
 #### - [x] 4.5 mapToolResultToToolResultBlockParam 支持文本模式回退
 - **来源:** spec-plan-1.md Task 4 / spec-design.md §3（跨 API provider 兼容）
 - **目的:** 确认非 Anthropic provider 下返回文本格式
 - **操作步骤:**
-  1. [A] `grep -n "supportsToolRef\|ExecuteTool" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `supportsToolRef`
-  2. [A] `grep -n "supportsToolRef\|ExecuteTool" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `ExecuteTool`
+  1. [A] `grep -n "supportsToolRef\|ExecuteTool" src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `supportsToolRef`
+  2. [A] `grep -n "supportsToolRef\|ExecuteTool" src/tools/ToolSearchTool/ToolSearchTool.ts` → 期望包含: `ExecuteTool`
 
 #### - [x] 4.6 prompt.ts 包含 discover: 模式文档
 - **来源:** spec-plan-1.md Task 4
 - **目的:** 确认模型可知晓 discover 查询模式
 - **操作步骤:**
-  1. [A] `grep -n "discover:" packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` → 期望包含: `discover:`
+  1. [A] `grep -n "discover:" src/tools/ToolSearchTool/prompt.ts` → 期望包含: `discover:`
 
 #### - [x] 4.7 ToolSearchTool 增强后 TypeScript 编译无新增错误
 - **来源:** spec-plan-1.md Task 4
@@ -180,7 +180,7 @@
 - **来源:** spec-plan-1.md Task 4
 - **目的:** 确认 discover 模式、并行搜索、文本回退均正确
 - **操作步骤:**
-  1. [A] `bun test packages/builtin-tools/src/tools/ToolSearchTool/__tests__/ToolSearchTool.test.ts 2>&1 | tail -10` → 期望包含: `pass`
+  1. [A] `bun test src/tools/ToolSearchTool/__tests__/ToolSearchTool.test.ts 2>&1 | tail -10` → 期望包含: `pass`
 
 ---
 
@@ -192,7 +192,7 @@
 - **来源:** spec-plan-1.md Task 5 / spec-design.md 验收标准
 - **目的:** 确认所有新增测试无回归
 - **操作步骤:**
-  1. [A] `bun test src/constants/__tests__/tools.test.ts src/services/toolSearch/__tests__/toolIndex.test.ts packages/builtin-tools/src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts packages/builtin-tools/src/tools/ToolSearchTool/__tests__/ 2>&1 | tail -10` → 期望包含: `pass`
+  1. [A] `bun test src/constants/__tests__/tools.test.ts src/services/toolSearch/__tests__/toolIndex.test.ts src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts src/tools/ToolSearchTool/__tests__/ 2>&1 | tail -10` → 期望包含: `pass`
 
 #### - [x] 5.2 TypeScript 全量类型检查通过
 - **来源:** spec-plan-1.md Task 5 / spec-design.md 验收标准

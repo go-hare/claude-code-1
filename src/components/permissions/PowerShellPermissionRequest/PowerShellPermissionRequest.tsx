@@ -6,10 +6,10 @@ import {
   logEvent,
 } from '../../../services/analytics/index.js';
 import { sanitizeToolNameForAnalytics } from '../../../services/analytics/metadata.js';
-import { shouldUseSandbox } from '@claude-code/builtin-tools/tools/BashTool/shouldUseSandbox.js';
-import { getDestructiveCommandWarning } from '@claude-code/builtin-tools/tools/PowerShellTool/destructiveCommandWarning.js';
-import { PowerShellTool } from '@claude-code/builtin-tools/tools/PowerShellTool/PowerShellTool.js';
-import { isAllowlistedCommand } from '@claude-code/builtin-tools/tools/PowerShellTool/readOnlyValidation.js';
+import { shouldUseSandbox } from 'src/tools/BashTool/shouldUseSandbox.js';
+import { getDestructiveCommandWarning } from 'src/tools/PowerShellTool/destructiveCommandWarning.js';
+import { PowerShellTool } from 'src/tools/PowerShellTool/PowerShellTool.js';
+import { isAllowlistedCommand } from 'src/tools/PowerShellTool/readOnlyValidation.js';
 import {
   resolvePermissionRequestSource,
   type PermissionRequestSourceContext,

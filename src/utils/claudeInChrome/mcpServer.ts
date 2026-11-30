@@ -15,7 +15,7 @@ import {
   logEvent,
 } from '../../services/analytics/index.js'
 
-import { markChromeExtensionNotConnectedReported } from '@claude-code/builtin-tools/tools/OfferChromeSetupTool/OfferChromeSetupTool.js'
+import { markChromeExtensionNotConnectedReported } from 'src/tools/OfferChromeSetupTool/OfferChromeSetupTool.js'
 import { getClaudeAIOAuthTokens } from '../auth.js'
 import { enableConfigs, getGlobalConfig, saveGlobalConfig } from '../config.js'
 import { logForDebugging } from '../debug.js'

@@ -39,10 +39,7 @@ describe('densable 2.1.289 liveReplicas', () => {
     expect(src).toContain('settleFileChange: undefined')
     expect(src).toContain('liveFileEnded: undefined')
     const tool = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/ArtifactTool/ArtifactTool.ts',
-      ),
+      join(import.meta.dir, '../../../src/tools/ArtifactTool/ArtifactTool.ts'),
       'utf8',
     )
     expect(tool).not.toContain('workingCopyPath =')

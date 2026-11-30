@@ -41,10 +41,7 @@ describe('GoalProposal extras live-read (densable xou)', () => {
     expect(jsu).not.toContain('stillWorking: p.stillWorking')
 
     const tool = readFileSync(
-      join(
-        root,
-        '../packages/builtin-tools/src/tools/ProposeGoalTool/ProposeGoalTool.ts',
-      ),
+      join(root, '../src/tools/ProposeGoalTool/ProposeGoalTool.ts'),
       'utf8',
     )
     expect(tool).toContain('{ condition: n }')

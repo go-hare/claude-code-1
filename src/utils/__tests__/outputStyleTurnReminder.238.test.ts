@@ -71,7 +71,14 @@ describe('densable 2.1.238 #7 s3T/pze output_style', () => {
   })
 
   test('producer source gold: style is config.name, not settings key', () => {
-    const src = readFileSync(join(ROOT, 'src/utils/attachments.ts'), 'utf8')
+    const attDir = join(ROOT, 'src/utils/attachments')
+    const src = [
+      readFileSync(join(ROOT, 'src/utils/attachments.ts'), 'utf8'),
+      ...readdirSync(attDir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(attDir, f), 'utf8')),
+    ].join('\n')
     expect(src).toContain('style: config.name')
     expect(src).not.toMatch(/style:\s*outputStyle\b/)
   })

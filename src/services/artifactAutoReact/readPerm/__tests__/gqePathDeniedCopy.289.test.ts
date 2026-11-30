@@ -9,7 +9,7 @@ import { join } from 'node:path'
 const GATE = join(import.meta.dir, '../uploadReadGate.ts')
 const PERMS = join(
   import.meta.dir,
-  '../../../../../packages/builtin-tools/src/tools/ArtifactTool/permissions.ts',
+  '../../../../../src/tools/ArtifactTool/permissions.ts',
 )
 
 describe('densable 2.1.289 Gqe pathDeniedCopy l', () => {

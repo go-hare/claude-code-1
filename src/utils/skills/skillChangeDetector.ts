@@ -1,4 +1,4 @@
-import { clearAgentDefinitionsCache } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import { clearAgentDefinitionsCache } from 'src/tools/AgentTool/loadAgentsDir.js'
 import chokidar, { type FSWatcher } from 'chokidar'
 import * as platformPath from 'path'
 import {

@@ -12,7 +12,7 @@ import {
 import {
   checkAgentInlineMcpUrlSsrf,
   checkAgentInlineMcpUrlSsrfAsync,
-} from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
+} from 'src/tools/AgentTool/runAgent.js'
 import axios from 'axios'
 import { zipSync } from 'fflate'
 import { Hono } from 'hono'

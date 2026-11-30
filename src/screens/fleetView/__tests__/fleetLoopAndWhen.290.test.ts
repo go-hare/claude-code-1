@@ -1,12 +1,16 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { formatFleetRowWhen } from '../helpers.js'
 
-const AGENT_VIEW_SRC = readFileSync(
-  join(import.meta.dir, '..', '..', 'AgentView.tsx'),
-  'utf8',
-)
+const agentViewDir = join(import.meta.dir, '..', '..', 'agentView')
+const AGENT_VIEW_SRC = [
+  readFileSync(join(import.meta.dir, '..', '..', 'AgentView.tsx'), 'utf8'),
+  ...readdirSync(agentViewDir)
+    .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+    .sort()
+    .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+].join('\n')
 
 describe('fleetView v2.1.290 (#50/#67 /loop countdown, #49/#66 forceUnresponsive/Esc, #156 /effort & nextTurn)', () => {
   test('formatFleetRowWhen shows "in <dur>" when nextAt > now, else job age', () => {

@@ -8,8 +8,8 @@
  * tab-amend footer. Gold `$e` Select (not o5). destructive GB.
  * Host answer; no dequeue.
  */
-import { getDestructiveCommandWarning } from '@claude-code/builtin-tools/tools/PowerShellTool/destructiveCommandWarning.js';
-import { isAllowlistedCommand } from '@claude-code/builtin-tools/tools/PowerShellTool/readOnlyValidation.js';
+import { getDestructiveCommandWarning } from 'src/tools/PowerShellTool/destructiveCommandWarning.js';
+import { isAllowlistedCommand } from 'src/tools/PowerShellTool/readOnlyValidation.js';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Box, Byline, KeyboardShortcutHint, Text } from '@anthropic/ink';
 import { PermissionDialog } from '../../components/permissions/PermissionDialog.js';

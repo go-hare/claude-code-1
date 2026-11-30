@@ -135,10 +135,7 @@ describe('gold Xo @182147842', () => {
 
   test('AgentTool spawn inherits Xo(parent) as gold tn', () => {
     const src = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../../../packages/builtin-tools/src/tools/AgentTool/AgentTool.tsx',
-      ),
+      join(import.meta.dir, '../../../../../src/tools/AgentTool/AgentTool.tsx'),
       'utf8',
     )
     expect(src).toContain('isDelegatedObservation(getAgentContext())')

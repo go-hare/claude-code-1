@@ -9,8 +9,8 @@
  * Mut tab-amend footer. Gold `$e` Select (not o5). destructive GB.
  * m0n workflow auto-mode. Host answer; no dequeue.
  */
-import { getDestructiveCommandWarning } from '@claude-code/builtin-tools/tools/BashTool/destructiveCommandWarning.js';
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js';
+import { getDestructiveCommandWarning } from 'src/tools/BashTool/destructiveCommandWarning.js';
+import { BashTool } from 'src/tools/BashTool/BashTool.js';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Box, Byline, KeyboardShortcutHint, Text } from '@anthropic/ink';
 import { PermissionDialog } from '../../components/permissions/PermissionDialog.js';

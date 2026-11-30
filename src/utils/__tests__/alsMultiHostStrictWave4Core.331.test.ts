@@ -20,8 +20,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { AgentSideConnection } from '@agentclientprotocol/sdk'
-import { runAgent } from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import { runAgent } from 'src/tools/AgentTool/runAgent.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import {
   getOriginalCwd,
   getParentSessionId,

@@ -10,7 +10,7 @@ import {
   CLAUDE_FOLDER_PERMISSION_PATTERN,
   FILE_EDIT_TOOL_NAME,
   GLOBAL_CLAUDE_FOLDER_PERMISSION_PATTERN,
-} from '@claude-code/builtin-tools/tools/FileEditTool/constants.js'
+} from 'src/tools/FileEditTool/constants.js'
 import { createElement, type ReactNode } from 'react'
 import { Text } from '@anthropic/ink'
 import type { ToolPermissionContext } from '../Tool.js'

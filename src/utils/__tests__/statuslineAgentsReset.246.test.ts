@@ -20,14 +20,21 @@
  * HAVE (narrow: repin only; no invent save/restore).
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 const srcRoot = join(import.meta.dir, '../..')
 const state = readFileSync(join(srcRoot, 'bootstrap/state.ts'), 'utf8')
 const tracker = readFileSync(join(srcRoot, 'cost-tracker.ts'), 'utf8')
 const repl = readFileSync(join(srcRoot, 'screens/REPL.tsx'), 'utf8')
-const agentView = readFileSync(join(srcRoot, 'screens/AgentView.tsx'), 'utf8')
+const agentViewDir = join(srcRoot, 'screens/agentView')
+const agentView = [
+  readFileSync(join(srcRoot, 'screens/AgentView.tsx'), 'utf8'),
+  ...readdirSync(agentViewDir)
+    .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+    .sort()
+    .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+].join('\n')
 const teammate = readFileSync(
   join(srcRoot, 'state/teammateViewHelpers.ts'),
   'utf8',

@@ -38,10 +38,7 @@ describe('Group 1 alignment 314 (#1197, #1235, #1278, #1376, #1386, #1420)', () 
 
   test('#1235: runAgent gates clearHandbackDelivery on !hasLiveAgentKeepaliveChildren && !hasHandbackWaitKids', () => {
     const src = readFileSync(
-      join(
-        process.cwd(),
-        'packages/builtin-tools/src/tools/AgentTool/runAgent.ts',
-      ),
+      join(process.cwd(), 'src/tools/AgentTool/runAgent.ts'),
       'utf8',
     )
     expect(src).toContain('!hasLiveAgentKeepaliveChildren(agentId, registry)')
@@ -50,10 +47,7 @@ describe('Group 1 alignment 314 (#1197, #1235, #1278, #1376, #1386, #1420)', () 
 
   test('#1278: BashTool returns fullOutput on timeout backgrounding instead of empty stdout', () => {
     const src = readFileSync(
-      join(
-        process.cwd(),
-        'packages/builtin-tools/src/tools/BashTool/BashTool.tsx',
-      ),
+      join(process.cwd(), 'src/tools/BashTool/BashTool.tsx'),
       'utf8',
     )
     expect(src).toContain('timedOutAfterMs !== undefined ? fullOutput')
@@ -157,10 +151,7 @@ describe('Group 1 alignment 314 (#1197, #1235, #1278, #1376, #1386, #1420)', () 
 
   test('#1420: bashEditDiff private git config disables core.autocrlf', () => {
     const src = readFileSync(
-      join(
-        process.cwd(),
-        'packages/builtin-tools/src/tools/BashTool/bashEditDiff.ts',
-      ),
+      join(process.cwd(), 'src/tools/BashTool/bashEditDiff.ts'),
       'utf8',
     )
     expect(src).toContain('autocrlf = false')

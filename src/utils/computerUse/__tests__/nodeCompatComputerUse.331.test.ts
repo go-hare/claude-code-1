@@ -46,7 +46,7 @@ import {
   moveVirtualCursor,
   showVirtualCursor,
 } from '../win32/virtualCursor.js'
-import { captureWindow } from '../win32/windowCapture.js'
+import { captureWindow } from '@ant/computer-use-swift/win32/windowCapture'
 
 const REPO_ROOT = resolve(import.meta.dir, '../../../..')
 
@@ -65,8 +65,8 @@ const NODE_COMPAT_COMPUTER_USE_FILES = [
   'src/utils/computerUse/win32/inputIndicator.ts',
   'src/utils/computerUse/win32/shared.ts',
   'src/utils/computerUse/win32/virtualCursor.ts',
-  'src/utils/computerUse/win32/windowCapture.ts',
-  'src/utils/computerUse/win32/windowEnum.ts',
+  'packages/@ant/computer-use-swift/src/backends/win32/windowCapture.ts',
+  'packages/@ant/computer-use-swift/src/backends/win32/windowEnum.ts',
 ] as const
 
 describe('Node.js compatibility for ComputerUse (Bun.* elimination)', () => {
@@ -278,7 +278,8 @@ describe('Node.js compatibility for ComputerUse (Bun.* elimination)', () => {
     const bufferChecks: Array<{ relPath: string; expectedMaxBuffer: string }> =
       [
         {
-          relPath: 'src/utils/computerUse/win32/windowCapture.ts',
+          relPath:
+            'packages/@ant/computer-use-swift/src/backends/win32/windowCapture.ts',
           expectedMaxBuffer: '64 * 1024 * 1024',
         },
         {

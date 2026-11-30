@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 
 const root = join(import.meta.dir, '../..')
 
@@ -68,7 +69,7 @@ describe('shouldStopBeforeNextApiCall → background_requested (239)', () => {
     expect(launcher).toContain('deferWaitMs: payload?.deferWaitMs')
     expect(launcher).toContain('deferCapFired: payload?.deferCapFired')
     expect(launcher).toContain('alreadyOpened: payload?.alreadyOpened')
-    const main = readFileSync(join(root, 'main.tsx'), 'utf8')
+    const main = readMainSourceTree()
     expect(main).toContain('replResult.alreadyOpened')
     expect(main).toContain('clearBridgeSessionMetaAfterQpeHandoff')
     expect(repl).toContain('isLeftArrowDaemonDetachOnly()')

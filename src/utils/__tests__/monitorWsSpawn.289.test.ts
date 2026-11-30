@@ -4,7 +4,7 @@ import { join } from 'path'
 import { createServer } from 'http'
 import { connect } from 'net'
 import WebSocket, { WebSocketServer } from 'ws'
-import { MonitorTool } from '@claude-code/builtin-tools/tools/MonitorTool/MonitorTool.js'
+import { MonitorTool } from 'src/tools/MonitorTool/MonitorTool.js'
 import { leftoverPolicyLimitsHost } from '../../cli/leftoverTulip.js'
 import { monitorSocketRegistry } from '../../services/artifactAutoReact/oF.js'
 import {
@@ -55,10 +55,7 @@ describe('densable 2.1.289 vIt ws extras', () => {
     expect(src).toContain('autoReactArmed')
     expect(src).toContain('input.bounded === true')
     const monitor = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/MonitorTool/MonitorTool.tsx',
-      ),
+      join(import.meta.dir, '../../../src/tools/MonitorTool/MonitorTool.tsx'),
       'utf8',
     )
     expect(monitor).toContain('isMonitorTimeoutBounded')

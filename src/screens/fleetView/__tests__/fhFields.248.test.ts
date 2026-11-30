@@ -5,7 +5,14 @@
  * Do not invent function Fh / class gc / function rp / function Xw.
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { getProjectDir } from '../../../utils/sessionStoragePortable.js'
@@ -50,10 +57,14 @@ import {
   shouldShowDeleteRefusal,
 } from '../fhFields.js'
 
-const AGENT_VIEW = readFileSync(
-  join(import.meta.dir, '../../AgentView.tsx'),
-  'utf8',
-)
+const agentViewDir = join(import.meta.dir, '../../agentView')
+const AGENT_VIEW = [
+  readFileSync(join(import.meta.dir, '../../AgentView.tsx'), 'utf8'),
+  ...readdirSync(agentViewDir)
+    .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+    .sort()
+    .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+].join('\n')
 const FH = readFileSync(join(import.meta.dir, '../fhFields.ts'), 'utf8')
 const PR = readFileSync(join(import.meta.dir, '../prStatuses.ts'), 'utf8')
 

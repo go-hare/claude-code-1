@@ -12,7 +12,7 @@ import { errorMessage } from '../utils/errors.js'
 import {
   ResumeAgentStateError,
   resumeAgentBackground,
-} from '@claude-code/builtin-tools/tools/AgentTool/resumeAgent.js'
+} from 'src/tools/AgentTool/resumeAgent.js'
 
 /**
  * densable luf / Weo.subscribe:

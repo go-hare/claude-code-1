@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { SEND_MESSAGE_TOOL_NAME } from '@claude-code/builtin-tools/tools/SendMessageTool/constants.js'
+import { SEND_MESSAGE_TOOL_NAME } from 'src/tools/SendMessageTool/constants.js'
 import type { Message } from '../../types/message.js'
 import {
   createIdleNotification,

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { CronCreateTool } from '../../../packages/builtin-tools/src/tools/ScheduleCronTool/CronCreateTool.js'
+import { CronCreateTool } from '../../../src/tools/ScheduleCronTool/CronCreateTool.js'
 import { computeNextCronRun, parseCronExpression } from '../cron.js'
 import {
   DEFAULT_CRON_JITTER_CONFIG,

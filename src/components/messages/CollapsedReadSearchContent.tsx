@@ -7,7 +7,7 @@ import { TASK_NOTIFICATION_TAG } from '../../constants/xml.js';
 import { useMinDisplayTime } from '../../hooks/useMinDisplayTime.js';
 import { Ansi, Box, Text, useTheme, useTerminalSize, type DOMElement } from '@anthropic/ink';
 import { filterToolProgressMessages, findToolByName, type Tools } from '../../Tool.js';
-import { getReplPrimitiveTools } from '@claude-code/builtin-tools/tools/REPLTool/primitiveTools.js';
+import { getReplPrimitiveTools } from 'src/tools/REPLTool/primitiveTools.js';
 import type { CollapsedReadSearchGroup, NormalizedAssistantMessage, ProgressMessage } from '../../types/message.js';
 import { uniq } from '../../utils/array.js';
 import {

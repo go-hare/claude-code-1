@@ -6,8 +6,8 @@
  * edited, PowerShell). Qgy async seed suffix is ` *`. Host answer is
  * store.answer; do not dequeue.
  */
-import { shouldUseSandbox } from '@claude-code/builtin-tools/tools/BashTool/shouldUseSandbox.js'
-import { POWERSHELL_TOOL_NAME } from '@claude-code/builtin-tools/tools/PowerShellTool/toolName.js'
+import { shouldUseSandbox } from 'src/tools/BashTool/shouldUseSandbox.js'
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import type { PermissionUpdate } from '../types/permissions.js'
 import { SandboxManager } from '../utils/sandbox/sandbox-adapter.js'
 import { isClassifierNotApprovable } from './classifierVeto.js'

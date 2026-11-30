@@ -11,10 +11,7 @@ describe('loop noop-fold 243', () => {
 
   test('ScheduleWakeup prompt Cfr default matches loopDynamic', () => {
     const src = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/ScheduleWakeupTool/prompt.ts',
-      ),
+      join(import.meta.dir, '../../../src/tools/ScheduleWakeupTool/prompt.ts'),
       'utf8',
     )
     expect(src).toContain("'tengu_loop_noop_fold', true")

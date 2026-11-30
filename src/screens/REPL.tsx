@@ -8,8 +8,8 @@ import {
   useTerminalNotification,
   useTheme,
 } from '@anthropic/ink';
-import { resolveAgentTools } from '@claude-code/builtin-tools/tools/AgentTool/agentToolUtils.js';
-import { TungstenLiveMonitor } from '@claude-code/builtin-tools/tools/TungstenTool/TungstenLiveMonitor.js';
+import { resolveAgentTools } from 'src/tools/AgentTool/agentToolUtils.js';
+import { TungstenLiveMonitor } from 'src/tools/TungstenTool/TungstenLiveMonitor.js';
 import { randomUUID } from 'crypto';
 import * as React from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';

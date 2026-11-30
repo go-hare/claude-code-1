@@ -4,8 +4,8 @@ import type {
   TextBlockParam,
   ToolResultBlockParam,
 } from '@anthropic-ai/sdk/resources/index.mjs'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { formatOutput } from '@claude-code/builtin-tools/tools/BashTool/utils.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { formatOutput } from 'src/tools/BashTool/utils.js'
 import type {
   NotebookCell,
   NotebookCellOutput,

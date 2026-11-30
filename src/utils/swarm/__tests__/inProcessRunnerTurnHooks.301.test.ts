@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
-import { createSubagentTurnHookTracker } from '../../../../packages/builtin-tools/src/tools/AgentTool/subagentTurnHooks.js'
+import { createSubagentTurnHookTracker } from '../../../../src/tools/AgentTool/subagentTurnHooks.js'
 import { setLoadedFunctionHooksModules } from '../../plugins/functionHooksModules.js'
 
 const ROOT = join(import.meta.dir, '../../../..')
@@ -21,7 +21,7 @@ describe('#733 inProcessRunner teammate turn.start hook wiring', () => {
     expect(runnerSrc).toContain('agentId: asAgentId(taskId),')
 
     const runAgentSrc = readFileSync(
-      join(ROOT, 'packages/builtin-tools/src/tools/AgentTool/runAgent.ts'),
+      join(ROOT, 'src/tools/AgentTool/runAgent.ts'),
       'utf8',
     )
     expect(runAgentSrc).toContain('createSubagentTurnHookTracker({')

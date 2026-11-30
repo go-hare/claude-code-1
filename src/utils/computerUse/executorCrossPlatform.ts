@@ -749,7 +749,7 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.mi.dwFlags=0x0004; [MUp]::SendInput(1, 
       if (process.platform !== 'win32') return null
       try {
         const { listWindows: enumWindows } =
-          require('./win32/windowEnum.js') as typeof import('./win32/windowEnum.js')
+          require('@ant/computer-use-swift/win32/windowEnum') as typeof import('@ant/computer-use-swift/win32/windowEnum')
         const { bindWindow } =
           require('./platforms/win32.js') as typeof import('./platforms/win32.js')
 
@@ -833,7 +833,7 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.mi.dwFlags=0x0004; [MUp]::SendInput(1, 
       const { bindWindow } =
         require('./platforms/win32.js') as typeof import('./platforms/win32.js')
       const { listWindows: enumWindows } =
-        require('./win32/windowEnum.js') as typeof import('./win32/windowEnum.js')
+        require('@ant/computer-use-swift/win32/windowEnum') as typeof import('@ant/computer-use-swift/win32/windowEnum')
       const windows = enumWindows()
 
       let target: { hwnd: string; pid: number; title: string } | undefined
@@ -871,7 +871,7 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.mi.dwFlags=0x0004; [MUp]::SendInput(1, 
       const hwnd = getBoundHwnd()
       if (!hwnd) return { bound: false }
       const { listWindows: enumWindows } =
-        require('./win32/windowEnum.js') as typeof import('./win32/windowEnum.js')
+        require('@ant/computer-use-swift/win32/windowEnum') as typeof import('@ant/computer-use-swift/win32/windowEnum')
       const windows = enumWindows()
       const win = windows.find(w => w.hwnd === hwnd)
       const rect = platform.windowManagement?.getWindowRect() ?? undefined
@@ -887,7 +887,7 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.mi.dwFlags=0x0004; [MUp]::SendInput(1, 
     async listVisibleWindows() {
       if (process.platform !== 'win32') return []
       const { listWindows: enumWindows } =
-        require('./win32/windowEnum.js') as typeof import('./win32/windowEnum.js')
+        require('@ant/computer-use-swift/win32/windowEnum') as typeof import('@ant/computer-use-swift/win32/windowEnum')
       return enumWindows()
     },
 
@@ -1238,10 +1238,11 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.mi.dwFlags=0x0004; [MUp]::SendInput(1, 
         const { clickElement: uiaClick } =
           require('./win32/uiAutomation.js') as typeof import('./win32/uiAutomation.js')
         // Get window title for UIA lookup
-        const windows = require('./win32/windowEnum.js').listWindows() as {
-          hwnd: string
-          title: string
-        }[]
+        const windows =
+          require('@ant/computer-use-swift/win32/windowEnum').listWindows() as {
+            hwnd: string
+            title: string
+          }[]
         const win = windows.find(w => w.hwnd === hwnd)
         if (win && node.automationId) {
           if (uiaClick(win.title, node.automationId)) return true
@@ -1274,10 +1275,11 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.mi.dwFlags=0x0004; [MUp]::SendInput(1, 
         if (!hwnd) return false
 
         // Try UIA ValuePattern directly
-        const windows = require('./win32/windowEnum.js').listWindows() as {
-          hwnd: string
-          title: string
-        }[]
+        const windows =
+          require('@ant/computer-use-swift/win32/windowEnum').listWindows() as {
+            hwnd: string
+            title: string
+          }[]
         const win = windows.find(w => w.hwnd === hwnd)
         if (win) {
           const { setValue, findElement } =

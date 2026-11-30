@@ -6,8 +6,8 @@ import {
   ARTIFACTS_SWITCHED_OFF_MESSAGE,
   ArtifactTool,
   coerceArtifactPublishInput,
-} from '../../../../packages/builtin-tools/src/tools/ArtifactTool/ArtifactTool.js'
-import { formatArtifactPublishVisibilityNote } from '../../../../packages/builtin-tools/src/tools/ArtifactTool/mapToolResultSentences.js'
+} from '../../../../src/tools/ArtifactTool/ArtifactTool.js'
+import { formatArtifactPublishVisibilityNote } from '../../../../src/tools/ArtifactTool/mapToolResultSentences.js'
 import {
   checkNewArtifactOrgApprovalSurface,
   consumeApprovedPublishSourcePin,
@@ -18,7 +18,7 @@ import {
   recordApprovedPublishSourcePin,
   resolveNewArtifactApprovalSurface,
   shouldSuppressArtifactPublishAlwaysAllow,
-} from '../../../../packages/builtin-tools/src/tools/ArtifactTool/permissions.js'
+} from '../../../../src/tools/ArtifactTool/permissions.js'
 import { appendCoerceResultNoteToToolResultBlock } from '../../tools/toolExecution.js'
 import { getCwdState, setCwdState } from '../../../bootstrap/state.js'
 import {

@@ -5,8 +5,8 @@ import TextInput from '../../../components/TextInput.js';
 import { useTerminalSize } from '../../../hooks/useTerminalSize.js';
 import { Box, Byline, Dialog, KeyboardShortcutHint, Newline, Text } from '@anthropic/ink';
 import { useKeybinding } from '../../../keybindings/useKeybinding.js';
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js';
-import { WebFetchTool } from '@claude-code/builtin-tools/tools/WebFetchTool/WebFetchTool.js';
+import { BashTool } from 'src/tools/BashTool/BashTool.js';
+import { WebFetchTool } from 'src/tools/WebFetchTool/WebFetchTool.js';
 import type { PermissionBehavior, PermissionRuleValue } from '../../../utils/permissions/PermissionRule.js';
 import {
   permissionRuleValueFromString,

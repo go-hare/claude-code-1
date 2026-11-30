@@ -2,8 +2,8 @@ import { readFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { fileURLToPath } from 'url'
 import { describe, expect, test } from 'bun:test'
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
-import { ARTIFACT_TOOL_NAME } from '@claude-code/builtin-tools/tools/ArtifactTool/prompt.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
+import { ARTIFACT_TOOL_NAME } from 'src/tools/ArtifactTool/prompt.js'
 import { getCoordinatorAgents } from '../workerAgent.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))

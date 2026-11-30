@@ -81,10 +81,7 @@ describe('bg startup cancel / interrupt immunity (densable 2.1.216 #15)', () => 
 
   test('AgentTool wires densable L(G&&!B) + post-setup interrupt gate', () => {
     const src = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/AgentTool/AgentTool.tsx',
-      ),
+      join(import.meta.dir, '../../../src/tools/AgentTool/AgentTool.tsx'),
       'utf8',
     )
     expect(src).toContain('allowInterrupt')

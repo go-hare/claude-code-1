@@ -47,7 +47,7 @@
 
 **涉及文件:**
 - 修改: `src/constants/tools.ts`
-- 修改: `packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts`
+- 修改: `src/tools/ToolSearchTool/prompt.ts`
 - 新建: `src/constants/__tests__/tools.test.ts`
 
 **执行步骤:**
@@ -56,11 +56,11 @@
   - 位置: `src/constants/tools.ts` 文件末尾（`COORDINATOR_MODE_ALLOWED_TOOLS` 之后，~L113）
   - 新增以下 import（文件顶部 import 区域，与现有 import 风格一致）:
     ```typescript
-    import { SLEEP_TOOL_NAME } from '@claude-code/builtin-tools/tools/SleepTool/prompt.js'
-    import { LSP_TOOL_NAME } from '@claude-code/builtin-tools/tools/LSPTool/prompt.js'
-    import { VERIFY_PLAN_EXECUTION_TOOL_NAME } from '@claude-code/builtin-tools/tools/VerifyPlanExecutionTool/constants.js'
-    import { TEAM_CREATE_TOOL_NAME } from '@claude-code/builtin-tools/tools/TeamCreateTool/constants.js'
-    import { TEAM_DELETE_TOOL_NAME } from '@claude-code/builtin-tools/tools/TeamDeleteTool/constants.js'
+    import { SLEEP_TOOL_NAME } from 'src/tools/SleepTool/prompt.js'
+    import { LSP_TOOL_NAME } from 'src/tools/LSPTool/prompt.js'
+    import { VERIFY_PLAN_EXECUTION_TOOL_NAME } from 'src/tools/VerifyPlanExecutionTool/constants.js'
+    import { TEAM_CREATE_TOOL_NAME } from 'src/tools/TeamCreateTool/constants.js'
+    import { TEAM_DELETE_TOOL_NAME } from 'src/tools/TeamDeleteTool/constants.js'
     ```
   - 在文件末尾新增 `CORE_TOOLS` 导出常量:
     ```typescript
@@ -115,8 +115,8 @@
   - 说明: `ListPeers` 和 `Monitor` 工具名在各自工具文件内以局部常量定义（非 export），无法在 `tools.ts` 中 import。`ListPeers` 频率较低，`Monitor` 受 `MONITOR_TOOL` feature gate 控制，两者暂不纳入 CORE_TOOLS，待后续 Task 按需加入。
   - 原因: 建立统一的"核心工具"白名单，为后续 Task 的延迟判定、工具索引排除提供单一数据源
 
-- [x] 重构 `packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` 中的 `isDeferredTool` 函数
-  - 位置: `packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` 的 `isDeferredTool` 函数体（L62-L108）
+- [x] 重构 `src/tools/ToolSearchTool/prompt.ts` 中的 `isDeferredTool` 函数
+  - 位置: `src/tools/ToolSearchTool/prompt.ts` 的 `isDeferredTool` 函数体（L62-L108）
   - 新增 import（文件顶部）:
     ```typescript
     import { CORE_TOOLS } from 'src/constants/tools.js'
@@ -164,11 +164,11 @@
   - 预期: 至少 2 行（export 定义 + 注释）
 
 - [x] 验证 `isDeferredTool` 函数已简化为白名单制
-  - `grep -A 8 "export function isDeferredTool" packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts`
+  - `grep -A 8 "export function isDeferredTool" src/tools/ToolSearchTool/prompt.ts`
   - 预期: 函数体仅包含 `alwaysLoad`、`CORE_TOOLS.has`、`return true` 三个分支，不包含 `isMcp`、`feature(`、`shouldDefer` 等旧逻辑
 
 - [x] 验证 `isDeferredTool` 不再依赖已删除的 import
-  - `grep "feature(" packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts`
+  - `grep "feature(" src/tools/ToolSearchTool/prompt.ts`
   - 预期: 无输出（feature flag 依赖已从 isDeferredTool 中移除）
 
 - [x] 验证类型检查通过
@@ -243,7 +243,7 @@
   - 函数签名：`export async function buildToolIndex(tools: Tool[]): Promise<ToolIndexEntry[]>`
   - 导入依赖：从 `localSearch.ts` 导入 `tokenizeAndStem`、`computeWeightedTf`、`computeIdf`、`cosineSimilarity`
   - 核心逻辑：
-    1. 过滤出延迟工具（调用 `isDeferredTool`，从 `@claude-code/builtin-tools/tools/ToolSearchTool/prompt.js` 导入）
+    1. 过滤出延迟工具（调用 `isDeferredTool`，从 `src/tools/ToolSearchTool/prompt.js` 导入）
     2. 对每个延迟工具，调用 `tool.prompt()` 获取描述文本（构造一个 mock 的 `getToolPermissionContext` 返回空权限上下文，`tools` 传原始工具列表，`agents` 传空数组）
     3. 调用 `parseToolName(tool.name)` 获取工具名 token
     4. 调用 `tokenizeAndStem` 对 `name parts`、`searchHint`、`description` 分别分词
@@ -342,16 +342,16 @@
 [上下游影响] — 本 Task 依赖 Task 1（`EXECUTE_TOOL_NAME` 常量、`CORE_TOOLS` 集合、`isDeferredTool` 判定）。本 Task 的输出（ExecuteTool 工具实例）被 Task 4（ToolSearchTool 搜索增强）和 `src/tools.ts`（工具注册）依赖。
 
 **涉及文件:**
-- 新建: `packages/builtin-tools/src/tools/ExecuteTool/constants.ts`
-- 新建: `packages/builtin-tools/src/tools/ExecuteTool/prompt.ts`
-- 新建: `packages/builtin-tools/src/tools/ExecuteTool/ExecuteTool.ts`
-- 修改: `packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts`（导入 `EXECUTE_TOOL_NAME`，在 `isDeferredTool` 中排除 ExecuteTool）
-- 新建: `packages/builtin-tools/src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts`
+- 新建: `src/tools/ExecuteTool/constants.ts`
+- 新建: `src/tools/ExecuteTool/prompt.ts`
+- 新建: `src/tools/ExecuteTool/ExecuteTool.ts`
+- 修改: `src/tools/ToolSearchTool/prompt.ts`（导入 `EXECUTE_TOOL_NAME`，在 `isDeferredTool` 中排除 ExecuteTool）
+- 新建: `src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts`
 
 **执行步骤:**
 
 - [x] 创建 ExecuteTool 常量文件
-  - 位置: 新建 `packages/builtin-tools/src/tools/ExecuteTool/constants.ts`
+  - 位置: 新建 `src/tools/ExecuteTool/constants.ts`
   - 内容:
     ```typescript
     export const EXECUTE_TOOL_NAME = 'ExecuteTool'
@@ -359,7 +359,7 @@
   - 原因: 与 `ToolSearchTool/constants.ts` 中的 `TOOL_SEARCH_TOOL_NAME` 保持一致的模式，供 `isDeferredTool`、工具注册等处引用
 
 - [x] 创建 ExecuteTool prompt 文件
-  - 位置: 新建 `packages/builtin-tools/src/tools/ExecuteTool/prompt.ts`
+  - 位置: 新建 `src/tools/ExecuteTool/prompt.ts`
   - 从 `./constants.js` 导入 `EXECUTE_TOOL_NAME`
   - 导出 `DESCRIPTION` 常量（一句话描述）和 `getPrompt()` 函数
   - `getPrompt()` 返回完整 prompt 文本，包含：
@@ -370,7 +370,7 @@
   - 原因: 与 `ToolSearchTool/prompt.ts` 的 `getPrompt()` 模式保持一致，将 prompt 逻辑与工具实现分离
 
 - [x] 创建 ExecuteTool 主实现文件
-  - 位置: 新建 `packages/builtin-tools/src/tools/ExecuteTool/ExecuteTool.ts`
+  - 位置: 新建 `src/tools/ExecuteTool/ExecuteTool.ts`
   - 依赖导入:
     - `z` from `zod/v4`
     - `buildTool`, `findToolByName`, `type Tool`, `type ToolDef`, `type ToolUseContext`, `type ToolResult` from `src/Tool.js`
@@ -404,37 +404,37 @@
   - 原因: 采用与 MCPTool 相同的 `buildTool` + `satisfies ToolDef` 模式，确保类型安全和框架一致性。权限透传采用 `passthrough` 策略，由目标工具自行决定权限逻辑
 
 - [x] 在 `isDeferredTool` 中排除 ExecuteTool
-  - 位置: `packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` 的 `isDeferredTool` 函数内，在 `if (tool.name === TOOL_SEARCH_TOOL_NAME) return false` 之后（~L71）
+  - 位置: `src/tools/ToolSearchTool/prompt.ts` 的 `isDeferredTool` 函数内，在 `if (tool.name === TOOL_SEARCH_TOOL_NAME) return false` 之后（~L71）
   - 新增导入: `import { EXECUTE_TOOL_NAME } from '../ExecuteTool/constants.js'`
   - 插入: `if (tool.name === EXECUTE_TOOL_NAME) return false`
   - 原因: ExecuteTool 是核心入口工具，必须在初始化时可用，不能被延迟加载
 
 - [x] 为 ExecuteTool 编写单元测试
-  - 测试文件: `packages/builtin-tools/src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts`
+  - 测试文件: `src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts`
   - 测试场景:
     - 正常执行: 构造一个 mock 工具注册到 tools 列表中，调用 ExecuteTool 传入该工具名和合法参数，预期目标工具的 `call` 被调用且返回结果包含 `tool_name`
     - 工具不存在: 传入不存在的 `tool_name`，预期返回错误信息且 `result` 为 null
     - 权限拒绝: mock 目标工具的 `checkPermissions` 返回 `{ behavior: 'deny', message: 'denied' }`，预期 ExecuteTool 返回权限拒绝信息
     - isEnabled 联动: 验证 `ExecuteTool.isEnabled()` 依赖 `isToolSearchEnabledOptimistic()` 的返回值
     - searchHint 存在: 验证 `ExecuteTool.searchHint` 包含关键词 "execute" 和 "tool"
-  - 运行命令: `bun test packages/builtin-tools/src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts`
+  - 运行命令: `bun test src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts`
   - 预期: 所有测试通过
 
 **检查步骤:**
 - [x] 验证常量文件正确导出 EXECUTE_TOOL_NAME
-  - `grep -n 'EXECUTE_TOOL_NAME' packages/builtin-tools/src/tools/ExecuteTool/constants.ts`
+  - `grep -n 'EXECUTE_TOOL_NAME' src/tools/ExecuteTool/constants.ts`
   - 预期: 输出包含 `export const EXECUTE_TOOL_NAME = 'ExecuteTool'`
 - [x] 验证 prompt 文件正确导出 DESCRIPTION 和 getPrompt
-  - `grep -n 'export' packages/builtin-tools/src/tools/ExecuteTool/prompt.ts`
+  - `grep -n 'export' src/tools/ExecuteTool/prompt.ts`
   - 预期: 输出包含 `DESCRIPTION` 和 `getPrompt` 的导出
 - [x] 验证 ExecuteTool 主文件使用 buildTool 构建且 satisfies ToolDef
-  - `grep -n 'buildTool\|satisfies ToolDef' packages/builtin-tools/src/tools/ExecuteTool/ExecuteTool.ts`
+  - `grep -n 'buildTool\|satisfies ToolDef' src/tools/ExecuteTool/ExecuteTool.ts`
   - 预期: 输出同时包含 `buildTool` 和 `satisfies ToolDef`
 - [x] 验证 isDeferredTool 正确排除 ExecuteTool
-  - `grep -n 'EXECUTE_TOOL_NAME' packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts`
+  - `grep -n 'EXECUTE_TOOL_NAME' src/tools/ToolSearchTool/prompt.ts`
   - 预期: 输出包含 EXECUTE_TOOL_NAME 的导入和 `isDeferredTool` 中的排除逻辑
 - [x] 验证单元测试通过
-  - `bun test packages/builtin-tools/src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts`
+  - `bun test src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts`
   - 预期: 所有测试用例通过，无错误
 
 ---
@@ -447,14 +447,14 @@
 [上下游影响] — 本 Task 依赖 Task 1（`isDeferredTool` 白名单制判定）和 Task 2（`buildToolIndex`、`searchTools`、`getToolIndex`）。本 Task 的输出（增强后的 ToolSearchTool）被 Task 5（预取管道）和 Task 6（UI 推荐）间接依赖。
 
 **涉及文件:**
-- 修改: `packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts`
-- 修改: `packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts`
-- 新建: `packages/builtin-tools/src/tools/ToolSearchTool/__tests__/ToolSearchTool.test.ts`
+- 修改: `src/tools/ToolSearchTool/ToolSearchTool.ts`
+- 修改: `src/tools/ToolSearchTool/prompt.ts`
+- 新建: `src/tools/ToolSearchTool/__tests__/ToolSearchTool.test.ts`
 
 **执行步骤:**
 
 - [x] 在 `ToolSearchTool.ts` 中新增 TF-IDF 搜索相关 import — 为并行搜索和结果合并做准备
-  - 位置: `packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts` 文件顶部 import 区域（L18 之前，现有 import 块之后）
+  - 位置: `src/tools/ToolSearchTool/ToolSearchTool.ts` 文件顶部 import 区域（L18 之前，现有 import 块之后）
   - 新增 import:
     ```typescript
     import { getToolIndex, searchTools } from 'src/services/toolSearch/toolIndex.js'
@@ -552,7 +552,7 @@
   - 原因: 非 Anthropic provider（OpenAI/Gemini/Grok）不支持 `tool_reference` beta 特性，需要回退到文本模式输出，引导模型使用 ExecuteTool
 
 - [x] 更新 `ToolSearchTool/prompt.ts` 的 PROMPT 文本，增加 `discover:` 模式和 TF-IDF 搜索说明
-  - 位置: `packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts` 的 `PROMPT_TAIL` 常量（L44-L51）
+  - 位置: `src/tools/ToolSearchTool/prompt.ts` 的 `PROMPT_TAIL` 常量（L44-L51）
   - 在 `Query forms:` 部分追加 `discover:` 模式说明:
     ```typescript
     const PROMPT_TAIL = ` ... (保留现有内容) ...
@@ -565,7 +565,7 @@ Query forms:
   - 原因: 模型需要知道 `discover:` 模式的存在和语义，才能正确使用该功能
 
 - [x] 为 ToolSearchTool 搜索增强编写单元测试
-  - 测试文件: `packages/builtin-tools/src/tools/ToolSearchTool/__tests__/ToolSearchTool.test.ts`（新建）
+  - 测试文件: `src/tools/ToolSearchTool/__tests__/ToolSearchTool.test.ts`（新建）
   - 测试框架: `bun:test`（与 `DiscoverSkillsTool.test.ts` 一致）
   - 测试场景:
     - `discover:` 前缀解析: 传入 `query: "discover:send notification"` 调用 `ToolSearchTool.call()`，验证返回结果中 `matches` 非空且包含预期工具名（通过 mock `getToolIndex` 和 `searchTools`）
@@ -576,33 +576,33 @@ Query forms:
     - 向后兼容: 调用 `mapToolResultToToolResultBlockParam` 不传 `context` 参数，验证默认返回 `tool_reference` 块（向后兼容）
     - 空结果处理: 传入不匹配的查询，验证返回结果中 `matches` 为空数组
   - Mock 策略: 使用 `bun:test` 的 `mock` 函数 mock `src/services/toolSearch/toolIndex.js` 的 `getToolIndex` 和 `searchTools`，mock `src/utils/toolSearch.js` 的 `modelSupportsToolReference`
-  - 运行命令: `bun test packages/builtin-tools/src/tools/ToolSearchTool/__tests__/ToolSearchTool.test.ts`
+  - 运行命令: `bun test src/tools/ToolSearchTool/__tests__/ToolSearchTool.test.ts`
   - 预期: 所有测试通过
 
 **检查步骤:**
 
 - [x] 验证 TF-IDF 搜索 import 已添加
-  - `grep -n "getToolIndex\|searchTools\|modelSupportsToolReference" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts`
+  - `grep -n "getToolIndex\|searchTools\|modelSupportsToolReference" src/tools/ToolSearchTool/ToolSearchTool.ts`
   - 预期: 输出包含 `getToolIndex`、`searchTools`、`modelSupportsToolReference` 的 import 行
 
 - [x] 验证 `discover:` 模式分支已添加到 `call` 方法
-  - `grep -n "discoverMatch\|discover:" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts`
+  - `grep -n "discoverMatch\|discover:" src/tools/ToolSearchTool/ToolSearchTool.ts`
   - 预期: 输出包含 `discoverMatch` 正则匹配和 `discover:` 分支逻辑
 
 - [x] 验证关键词搜索与 TF-IDF 搜索并行执行
-  - `grep -n "Promise.all" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts`
+  - `grep -n "Promise.all" src/tools/ToolSearchTool/ToolSearchTool.ts`
   - 预期: 输出包含 `Promise.all` 调用，参数包含 `searchToolsWithKeywords` 和 `getToolIndex`
 
 - [x] 验证结果合并逻辑使用加权求和
-  - `grep -n "KEYWORD_WEIGHT\|TFIDF_WEIGHT" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts`
+  - `grep -n "KEYWORD_WEIGHT\|TFIDF_WEIGHT" src/tools/ToolSearchTool/ToolSearchTool.ts`
   - 预期: 输出包含权重常量定义和在合并逻辑中的使用
 
 - [x] 验证 `mapToolResultToToolResultBlockParam` 增加了文本模式分支
-  - `grep -n "supportsToolRef\|ExecuteTool" packages/builtin-tools/src/tools/ToolSearchTool/ToolSearchTool.ts`
+  - `grep -n "supportsToolRef\|ExecuteTool" src/tools/ToolSearchTool/ToolSearchTool.ts`
   - 预期: 输出包含 `modelSupportsToolReference` 调用和 "ExecuteTool" 文本回退
 
 - [x] 验证 prompt.ts 包含 `discover:` 模式说明
-  - `grep -n "discover:" packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts`
+  - `grep -n "discover:" src/tools/ToolSearchTool/prompt.ts`
   - 预期: 输出包含 `discover:` 模式的文档说明
 
 - [x] 验证 TypeScript 编译无错误
@@ -610,7 +610,7 @@ Query forms:
   - 预期: 无新增类型错误
 
 - [x] 运行新增单元测试
-  - `bun test packages/builtin-tools/src/tools/ToolSearchTool/__tests__/ToolSearchTool.test.ts`
+  - `bun test src/tools/ToolSearchTool/__tests__/ToolSearchTool.test.ts`
   - 预期: 所有测试通过
 
 **认知变更:**
@@ -625,7 +625,7 @@ Query forms:
 **端到端验证:**
 
 1. ✅ 运行完整测试套件确保无回归
-   - `bun test src/constants/__tests__/tools.test.ts src/services/toolSearch/__tests__/toolIndex.test.ts packages/builtin-tools/src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts packages/builtin-tools/src/tools/ToolSearchTool/__tests__/DiscoverSearch.test.ts 2>&1`
+   - `bun test src/constants/__tests__/tools.test.ts src/services/toolSearch/__tests__/toolIndex.test.ts src/tools/ExecuteTool/__tests__/ExecuteTool.test.ts src/tools/ToolSearchTool/__tests__/DiscoverSearch.test.ts 2>&1`
    - 预期: 全部测试通过
    - 失败排查: 检查各 Task 的测试步骤，确认 import 路径和 mock 配置正确
 
@@ -640,7 +640,7 @@ Query forms:
    - 失败排查: 检查 Task 1 和 Task 2 的 import 步骤
 
 4. ✅ 验证 isDeferredTool 白名单制生效
-   - `grep -A5 "export function isDeferredTool" packages/builtin-tools/src/tools/ToolSearchTool/prompt.ts`
+   - `grep -A5 "export function isDeferredTool" src/tools/ToolSearchTool/prompt.ts`
    - 预期: 函数体包含 `CORE_TOOLS.has(tool.name)`，不包含旧的 `shouldDefer`、`feature(` 逻辑
    - 失败排查: 检查 Task 1 的重构步骤
 

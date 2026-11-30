@@ -12,7 +12,7 @@ import {
   useModalOrTerminalSize,
 } from '@anthropic/ink';
 import { useKeybinding, useKeybindings } from '../../../keybindings/useKeybinding.js';
-import type { Question } from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js';
+import type { Question } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js';
 import { type AskPreview, mapOfyPreview } from '../../../dialog/permissionAsk.js';
 import { getExternalEditor } from '../../../utils/editor.js';
 import { toIDEDisplayName } from '../../../utils/ide.js';

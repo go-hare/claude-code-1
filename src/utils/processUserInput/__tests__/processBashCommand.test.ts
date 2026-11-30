@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
-import * as realBashToolMod from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
+import * as realBashToolMod from 'src/tools/BashTool/BashTool.js'
 import * as realSettings from 'src/utils/settings/settings.js'
 import {
   createSettingsMock,
@@ -68,13 +68,10 @@ function bashToolMock() {
     },
   }
 }
-mock.module(
-  '@claude-code/builtin-tools/tools/BashTool/BashTool.js',
-  bashToolMock,
-)
+mock.module('src/tools/BashTool/BashTool.js', bashToolMock)
 // extend afterAll already registered for settings
 afterAll(() => {
-  mock.module('@claude-code/builtin-tools/tools/BashTool/BashTool.js', () => ({
+  mock.module('src/tools/BashTool/BashTool.js', () => ({
     ...bashToolSnap,
   }))
 })

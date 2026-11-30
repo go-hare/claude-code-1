@@ -1,5 +1,5 @@
 import * as React from 'react';
-import BashToolResultMessage from '@claude-code/builtin-tools/tools/BashTool/BashToolResultMessage.js';
+import BashToolResultMessage from 'src/tools/BashTool/BashToolResultMessage.js';
 import { extractTag } from '../../utils/messages.js';
 import { unescapeXmlEntities } from '../../utils/xml.js';
 

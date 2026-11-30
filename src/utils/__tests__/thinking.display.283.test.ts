@@ -6,6 +6,7 @@
 import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 import { growthbookMock } from '../../../tests/mocks/growthbook'
 import * as realSettings from 'src/utils/settings/settings.js'
 import {
@@ -209,7 +210,7 @@ describe('densable 2.1.283 thinking.display outbound', () => {
     expect(thinking).toContain('display?: ThinkingDisplay')
     expect(thinking).toContain('displayExplicit?: boolean')
 
-    const main = src('src/main.tsx')
+    const main = readMainSourceTree()
     expect(main).toContain('resolveThinkingDisplay({')
     expect(main).toContain('thinkingConfig.display = display')
     expect(main).toContain("'--thinking-display <display>'")

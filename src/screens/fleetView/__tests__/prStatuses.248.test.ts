@@ -3,7 +3,13 @@
  * Gold: Yu @192120820 · Li @192124642 · #x/#E · V$n + G$n · Wo/KC.
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { PrStatusCacheEntry } from '../../../utils/prStatusCache.js'
@@ -245,10 +251,14 @@ describe('densable 2.1.248 #16 #x / #E / load PR slice', () => {
   })
 
   test('HOST: AgentView.refresh is leftover #x + load', () => {
-    const agentView = readFileSync(
-      join(import.meta.dir, '../../AgentView.tsx'),
-      'utf8',
-    )
+    const agentViewDir = join(import.meta.dir, '../../agentView')
+    const agentView = [
+      readFileSync(join(import.meta.dir, '../../AgentView.tsx'), 'utf8'),
+      ...readdirSync(agentViewDir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+    ].join('\n')
     expect(agentView).toContain('fleetPrStatuses.loadOnAttach()')
     expect(agentView).toContain('fleetPrStatuses.refreshFromJobs')
     expect(agentView).toContain(

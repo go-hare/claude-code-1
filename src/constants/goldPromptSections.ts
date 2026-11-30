@@ -2,11 +2,11 @@
  * densable 2.1.289 iIt dynamic Wf bodies (jmo / Xmo / Gmo / Tgo / Ymo / Vmo /
  * _go / kgo / ogo / Zmo). Analog hosts — never export minify names.
  */
-import { readSubagentSteer } from '@claude-code/builtin-tools/tools/GlobTool/prompt.js'
+import { readSubagentSteer } from 'src/tools/GlobTool/prompt.js'
 import { getIsNonInteractiveSession } from '../bootstrap/state.js'
 import { isEnvTruthy } from '../utils/envUtils.js'
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
-import { FILE_WRITE_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileWriteTool/prompt.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
+import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
 
 /** densable Hmo — CLAUDE_CODE_TURN_UPDATES short recap. */
 export const TURN_UPDATES_BODY =

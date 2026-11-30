@@ -1,5 +1,5 @@
 import type { TabStatusKind } from '@anthropic/ink'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { feature } from 'bun:bundle'
 import type * as React from 'react'
 import {

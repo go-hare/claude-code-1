@@ -15,7 +15,7 @@
  *   prompt is consumed, not inside `up`.
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { setRestrictedSessionFlag } from '../../../utils/restricted.js'
 import {
@@ -36,10 +36,14 @@ import {
 } from '../helpers.js'
 
 const HELPERS = readFileSync(join(import.meta.dir, '../helpers.ts'), 'utf8')
-const AGENT_VIEW = readFileSync(
-  join(import.meta.dir, '../../AgentView.tsx'),
-  'utf8',
-)
+const agentViewDir = join(import.meta.dir, '../../agentView')
+const AGENT_VIEW = [
+  readFileSync(join(import.meta.dir, '../../AgentView.tsx'), 'utf8'),
+  ...readdirSync(agentViewDir)
+    .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+    .sort()
+    .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+].join('\n')
 
 afterEach(() => {
   setRestrictedSessionFlag(false)

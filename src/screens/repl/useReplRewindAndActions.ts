@@ -1,5 +1,5 @@
 import { setClipboard } from '@anthropic/ink'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { feature } from 'bun:bundle'
 import { randomUUID } from 'crypto'
 import type * as React from 'react'

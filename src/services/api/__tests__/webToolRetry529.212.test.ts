@@ -55,7 +55,7 @@ describe('densable #34/#35 WebSearch api error throw (apiAdapter)', () => {
     const src = readFileSync(
       join(
         import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/WebSearchTool/adapters/apiAdapter.ts',
+        '../../../../src/tools/WebSearchTool/adapters/apiAdapter.ts',
       ),
       'utf8',
     )
@@ -71,10 +71,7 @@ describe('densable #34/#35 WebSearch api error throw (apiAdapter)', () => {
 describe('densable #34/#35 WebFetch apply api error throw', () => {
   test('applyPromptToMarkdown throws on isApiErrorMessage', () => {
     const src = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/WebFetchTool/utils.ts',
-      ),
+      join(import.meta.dir, '../../../../src/tools/WebFetchTool/utils.ts'),
       'utf8',
     )
     expect(src).toContain('isApiErrorMessage')

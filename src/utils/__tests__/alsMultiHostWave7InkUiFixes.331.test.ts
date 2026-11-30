@@ -12,7 +12,7 @@
  */
 
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { openSync, readFileSync } from 'node:fs'
+import { openSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import * as React from 'react'
@@ -771,10 +771,14 @@ describe('Wave 7 Fixer 1 — Ink Ns(), SystemTheme, NonBlockingStdout, React UI 
       join(ROOT, 'src/components/PromptInput/PromptInputFooterLeftSide.tsx'),
       'utf8',
     )
-    const agentViewSrc = readFileSync(
-      join(ROOT, 'src/screens/AgentView.tsx'),
-      'utf8',
-    )
+    const agentViewDir = join(ROOT, 'src/screens/agentView')
+    const agentViewSrc = [
+      readFileSync(join(ROOT, 'src/screens/AgentView.tsx'), 'utf8'),
+      ...readdirSync(agentViewDir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+    ].join('\n')
     expect(footerSrc).not.toContain('let voiceFooterHintCounted = false')
     expect(footerSrc).toContain('voiceFooterHintCounted: false')
     expect(agentViewSrc).not.toContain(

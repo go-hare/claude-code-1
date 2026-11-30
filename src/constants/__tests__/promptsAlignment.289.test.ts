@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
 import { getSubagentSteerDelegationSection } from '../goldPromptSections.js'
 import { getStaticMemoryPrompt } from '../../memdir/memdir.js'
 

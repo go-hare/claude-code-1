@@ -8,8 +8,8 @@ import {
 } from 'fs'
 import { dirname, isAbsolute, join, resolve, sep } from 'path'
 import type { Tool, ToolUseContext } from '../Tool.js'
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
+import { BashTool } from 'src/tools/BashTool/BashTool.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
 import { parseForSecurity } from './bash/ast.js'
 import { getCwd } from './cwd.js'
 import { logForDebugging } from './debug.js'
@@ -54,7 +54,7 @@ const getPowerShellTool = (() => {
   return (): PromptShellTool => {
     if (!cached) {
       cached = (
-        require('@claude-code/builtin-tools/tools/PowerShellTool/PowerShellTool.js') as typeof import('@claude-code/builtin-tools/tools/PowerShellTool/PowerShellTool.js')
+        require('src/tools/PowerShellTool/PowerShellTool.js') as typeof import('src/tools/PowerShellTool/PowerShellTool.js')
       ).PowerShellTool
     }
     return cached

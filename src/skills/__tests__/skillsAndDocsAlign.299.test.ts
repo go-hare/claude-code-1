@@ -4,7 +4,7 @@ import { join } from 'path'
 import reloadSkills from '../../commands/reloadSkills.js'
 import { parseSkillFrontmatterFields } from '../loadSkillsDir.js'
 import { clearNamesNotShownForTests } from '../../utils/sanitization.js'
-import { SkillTool } from '../../../packages/builtin-tools/src/tools/SkillTool/SkillTool.js'
+import { SkillTool } from '../../../src/tools/SkillTool/SkillTool.js'
 
 describe('Skills / ReloadSkills / Bundled Docs alignment (#708, #709, #718, #814, #884)', () => {
   test('#708 SkillTool suggests listed skill name when anthropic-skills: prefix is wrongly added', async () => {

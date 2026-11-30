@@ -21,13 +21,13 @@ import type {
   Tool as ToolType,
   ToolUseContext,
 } from '../../Tool.js'
-import { awaitClassifierAutoApproval } from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
+import { awaitClassifierAutoApproval } from 'src/tools/BashTool/bashPermissions.js'
 import {
   recordSandboxStateAtHookRewrite,
   shouldUseSandbox,
-} from '@claude-code/builtin-tools/tools/BashTool/shouldUseSandbox.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { POWERSHELL_TOOL_NAME } from '@claude-code/builtin-tools/tools/PowerShellTool/toolName.js'
+} from 'src/tools/BashTool/shouldUseSandbox.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import type { AssistantMessage } from '../../types/message.js'
 import type {
   PendingClassifierCheck,

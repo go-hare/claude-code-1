@@ -3,9 +3,9 @@ import * as realMessages from 'src/utils/messages.js'
 import * as realTools from 'src/tools.js'
 import * as realUuid from 'src/utils/uuid.js'
 import * as realWorktree from 'src/utils/worktree.js'
-import * as realAgentToolUtils from '@claude-code/builtin-tools/tools/AgentTool/agentToolUtils.js'
-import * as realRunAgent from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
-import * as realLoadAgentsDir from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import * as realAgentToolUtils from 'src/tools/AgentTool/agentToolUtils.js'
+import * as realRunAgent from 'src/tools/AgentTool/runAgent.js'
+import * as realLoadAgentsDir from 'src/tools/AgentTool/loadAgentsDir.js'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 
 import { analyticsMock } from '../../../tests/mocks/analytics.js'
@@ -24,7 +24,7 @@ const worktreeSnap = snapshotModuleExports(realWorktree)
 const agentToolUtilsSnap = snapshotModuleExports(realAgentToolUtils)
 const runAgentSnap = snapshotModuleExports(realRunAgent)
 const loadAgentsDirSnap = snapshotModuleExports(realLoadAgentsDir)
-mock.module('@claude-code/builtin-tools/tools/AgentTool/runAgent.js', () => ({
+mock.module('src/tools/AgentTool/runAgent.js', () => ({
   ...runAgentSnap,
   runAgent: async function* () {
     yield {
@@ -33,25 +33,19 @@ mock.module('@claude-code/builtin-tools/tools/AgentTool/runAgent.js', () => ({
     }
   },
 }))
-mock.module(
-  '@claude-code/builtin-tools/tools/AgentTool/agentToolUtils.js',
-  () => ({
-    ...agentToolUtilsSnap,
-    finalizeAgentTool: () => ({
-      content: [{ type: 'text', text: 'agent-text' }],
-      usage: { output_tokens: 42 },
-      totalTokens: 42,
-      totalToolUseCount: 3,
-    }),
+mock.module('src/tools/AgentTool/agentToolUtils.js', () => ({
+  ...agentToolUtilsSnap,
+  finalizeAgentTool: () => ({
+    content: [{ type: 'text', text: 'agent-text' }],
+    usage: { output_tokens: 42 },
+    totalTokens: 42,
+    totalToolUseCount: 3,
   }),
-)
-mock.module(
-  '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js',
-  () => ({
-    ...loadAgentsDirSnap,
-    isBuiltInAgent: () => true,
-  }),
-)
+}))
+mock.module('src/tools/AgentTool/loadAgentsDir.js', () => ({
+  ...loadAgentsDirSnap,
+  isBuiltInAgent: () => true,
+}))
 // assembleToolPool returns Tools (array), not { tools: [] } — map() is called on it.
 mock.module('src/tools.js', () => ({
   ...toolsSnap,
@@ -86,21 +80,15 @@ afterAll(() => {
   mock.module('src/tools.js', () => ({ ...toolsSnap }))
   mock.module('src/utils/messages.js', () => ({ ...messagesSnap }))
   mock.module('src/utils/worktree.js', () => ({ ...worktreeSnap }))
-  mock.module(
-    '@claude-code/builtin-tools/tools/AgentTool/agentToolUtils.js',
-    () => ({
-      ...agentToolUtilsSnap,
-    }),
-  )
-  mock.module('@claude-code/builtin-tools/tools/AgentTool/runAgent.js', () => ({
+  mock.module('src/tools/AgentTool/agentToolUtils.js', () => ({
+    ...agentToolUtilsSnap,
+  }))
+  mock.module('src/tools/AgentTool/runAgent.js', () => ({
     ...runAgentSnap,
   }))
-  mock.module(
-    '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js',
-    () => ({
-      ...loadAgentsDirSnap,
-    }),
-  )
+  mock.module('src/tools/AgentTool/loadAgentsDir.js', () => ({
+    ...loadAgentsDirSnap,
+  }))
 })
 mock.module('src/services/analytics/index.js', analyticsMock)
 mock.module('src/utils/debug.js', debugMock)
@@ -243,7 +231,7 @@ test('no isolation → no worktree created', async () => {
 
 test('runAgent throws → dead', async () => {
   // override mock so runAgent throws (last-write-wins)
-  mock.module('@claude-code/builtin-tools/tools/AgentTool/runAgent.js', () => ({
+  mock.module('src/tools/AgentTool/runAgent.js', () => ({
     // biome-ignore lint/correctness/useYield: intentionally throws to test dead branch (no yield)
     runAgent: async function* () {
       throw new Error('boom')
@@ -260,7 +248,7 @@ test('runAgent throws → dead', async () => {
 test('ctx.signal pre-abort → backend bridge: override.abortController.signal.aborted=true', async () => {
   // use capturedOverride to expose the agentAbort created by backend (the override.abortController received by mock)
   let capturedController: AbortController | undefined
-  mock.module('@claude-code/builtin-tools/tools/AgentTool/runAgent.js', () => ({
+  mock.module('src/tools/AgentTool/runAgent.js', () => ({
     runAgent: async function* (opts: {
       override?: { abortController?: AbortController }
     }) {
@@ -287,7 +275,7 @@ test('ctx.signal pre-abort → backend bridge: override.abortController.signal.a
 })
 
 test('runAgent throws AbortError → backend throws WorkflowAbortedError (not swallowed as dead)', async () => {
-  mock.module('@claude-code/builtin-tools/tools/AgentTool/runAgent.js', () => ({
+  mock.module('src/tools/AgentTool/runAgent.js', () => ({
     // biome-ignore lint/correctness/useYield: intentionally throws AbortError to test recognition branch
     runAgent: async function* () {
       const e = new Error('aborted by parent')
@@ -302,7 +290,7 @@ test('runAgent throws AbortError → backend throws WorkflowAbortedError (not sw
 
 test('registerAgentAbort/unregisterAgentAbort injection: key=ctx.agentId (number), controller from bridge', async () => {
   // restore default mock (previous test changed it to throw AbortError)
-  mock.module('@claude-code/builtin-tools/tools/AgentTool/runAgent.js', () => ({
+  mock.module('src/tools/AgentTool/runAgent.js', () => ({
     runAgent: async function* () {
       yield {
         type: 'assistant',
@@ -504,7 +492,7 @@ test('#2203: claudeCodeBackend.run caps usage-limit retries and prevents infinit
   let invocations = 0
   const prevDesktop = process.env.CLAUDE_CODE_DESKTOP_APP_VERSION
   process.env.CLAUDE_CODE_DESKTOP_APP_VERSION = '1.0.0'
-  mock.module('@claude-code/builtin-tools/tools/AgentTool/runAgent.js', () => ({
+  mock.module('src/tools/AgentTool/runAgent.js', () => ({
     runAgent: async function* () {
       invocations++
       yield {
@@ -542,17 +530,14 @@ test('#2203: claudeCodeBackend.run caps usage-limit retries and prevents infinit
     } else {
       process.env.CLAUDE_CODE_DESKTOP_APP_VERSION = prevDesktop
     }
-    mock.module(
-      '@claude-code/builtin-tools/tools/AgentTool/runAgent.js',
-      () => ({
-        ...runAgentSnap,
-        runAgent: async function* () {
-          yield {
-            type: 'assistant',
-            message: { content: [{ type: 'text', text: 'agent-text' }] },
-          }
-        },
-      }),
-    )
+    mock.module('src/tools/AgentTool/runAgent.js', () => ({
+      ...runAgentSnap,
+      runAgent: async function* () {
+        yield {
+          type: 'assistant',
+          message: { content: [{ type: 'text', text: 'agent-text' }] },
+        }
+      },
+    }))
   }
 })

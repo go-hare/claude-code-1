@@ -24,7 +24,7 @@ mock.module('../settings/settings.js', () => ({
   getInitialSettings: () => settingsOverride,
 }))
 
-import { parseAgentFromMarkdown } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import { parseAgentFromMarkdown } from 'src/tools/AgentTool/loadAgentsDir.js'
 import {
   parseAgentFrontmatterCacheTtl,
   resolvePromptCacheTtlOverride,
@@ -66,10 +66,7 @@ const querySrc = [
     .map(f => readFileSync(join(queryDir, f), 'utf8')),
 ].join('\n')
 const runAgentSrc = readFileSync(
-  join(
-    import.meta.dir,
-    '../../../packages/builtin-tools/src/tools/AgentTool/runAgent.ts',
-  ),
+  join(import.meta.dir, '../../../src/tools/AgentTool/runAgent.ts'),
   'utf8',
 )
 

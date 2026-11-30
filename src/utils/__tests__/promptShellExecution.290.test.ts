@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { z } from 'zod/v4'
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
+import { BashTool } from 'src/tools/BashTool/BashTool.js'
 import type { Tool } from 'src/Tool.js'
 import { MalformedCommandError } from '../errors.js'
 import {

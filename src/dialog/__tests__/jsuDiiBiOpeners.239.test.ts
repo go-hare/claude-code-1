@@ -153,7 +153,7 @@ describe('DIi / _Bi NMs openers (densable mNS / spawn requestDialog)', () => {
 
   test('_Bi opener is requestDialog(it2SetupSpec, {tmuxAvailable}) — no setToolJSX', () => {
     const spawn = readFileSync(
-      join(root, 'packages/builtin-tools/src/tools/shared/spawnMultiAgent.ts'),
+      join(root, 'src/tools/shared/spawnMultiAgent.ts'),
       'utf8',
     )
     expect(spawn).toContain("from 'src/dialog/specs/jsuKinds.js'")

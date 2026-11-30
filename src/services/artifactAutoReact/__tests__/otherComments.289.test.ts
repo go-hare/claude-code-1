@@ -94,7 +94,7 @@ describe('shareStatus.otherComments (densable P/T/Ght/Bzr)', () => {
     const src = readFileSync(
       join(
         import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/ArtifactTool/permissions.ts',
+        '../../../../src/tools/ArtifactTool/permissions.ts',
       ),
       'utf8',
     )
@@ -112,7 +112,7 @@ describe('shareStatus.otherComments (densable P/T/Ght/Bzr)', () => {
     const perms = readFileSync(
       join(
         import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/ArtifactTool/permissions.ts',
+        '../../../../src/tools/ArtifactTool/permissions.ts',
       ),
       'utf8',
     )
@@ -127,7 +127,7 @@ describe('shareStatus.otherComments (densable P/T/Ght/Bzr)', () => {
     const tool = readFileSync(
       join(
         import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/ArtifactTool/ArtifactTool.ts',
+        '../../../../src/tools/ArtifactTool/ArtifactTool.ts',
       ),
       'utf8',
     )

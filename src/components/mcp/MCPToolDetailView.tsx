@@ -1,4 +1,4 @@
-import { MAX_MCP_DESCRIPTION_LENGTH } from '@claude-code/mcp-client';
+import { MAX_MCP_DESCRIPTION_LENGTH } from '../../services/mcp/clientHelpers.js';
 import React from 'react';
 import { Box, Dialog, Text } from '@anthropic/ink';
 import { extractMcpToolDisplayName, getMcpDisplayName } from '../../services/mcp/mcpStringUtils.js';

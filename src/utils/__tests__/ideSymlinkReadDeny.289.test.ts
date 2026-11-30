@@ -11,7 +11,7 @@ import { getEmptyToolPermissionContext } from '../../Tool.js'
 import { walkPermissionPaths } from '../fsOperations.js'
 import { matchingRuleForInput } from '../permissions/filesystem.js'
 
-const ATTACHMENTS = join(import.meta.dir, '../attachments.ts')
+const ATTACHMENTS_SHARED = join(import.meta.dir, '../attachments/shared.ts')
 const FILESYSTEM = join(import.meta.dir, '../permissions/filesystem.ts')
 const FIXTURE = join(getCwd(), '.tmp-ide-symlink-deny-289')
 
@@ -25,7 +25,7 @@ describe('densable 2.1.289 Read deny hosts', () => {
   })
 
   test('isFileReadDenied source-lock walks when a Read deny exists', () => {
-    const src = readFileSync(ATTACHMENTS, 'utf8')
+    const src = readFileSync(ATTACHMENTS_SHARED, 'utf8')
     const start = src.indexOf('function isFileReadDenied')
     expect(start).toBeGreaterThan(0)
     const body = src.slice(start, start + 1400)

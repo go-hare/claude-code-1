@@ -1,4 +1,4 @@
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js';
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js';
 import { isClassifierNotApprovable } from '../../../dialog/classifierVeto.js';
 import { WORKFLOW_AUTO_MODE_DESCRIPTION } from '../../../dialog/permissionAutoMode.js';
 import { extractOutputRedirections } from '../../../utils/bash/commands.js';

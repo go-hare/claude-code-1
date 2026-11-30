@@ -15,7 +15,7 @@ import {
   getImageProcessor,
   type SharpFunction,
   type SharpInstance,
-} from '@claude-code/builtin-tools/tools/FileReadTool/imageProcessor.js'
+} from 'src/tools/FileReadTool/imageProcessor.js'
 import { logForDebugging } from './debug.js'
 import { getClaudeConfigHomeDir } from './envUtils.js'
 import { errorMessage } from './errors.js'

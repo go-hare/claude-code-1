@@ -8,7 +8,7 @@ import {
   noteImageMediaStripped,
   resetImageRereadState,
   UNCHANGED_IMAGE_REREAD_LIMIT_MESSAGE,
-} from '../../../packages/builtin-tools/src/tools/FileReadTool/FileReadTool.js'
+} from '../../../src/tools/FileReadTool/FileReadTool.js'
 import {
   applyWorkerSessionStrips,
   buildDispatchProviderEnv,

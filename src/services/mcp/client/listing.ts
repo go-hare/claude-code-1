@@ -23,10 +23,7 @@ import {
 import zipObject from 'lodash-es/zipObject.js'
 import type { Command } from '../../../commands.js'
 import type { Tool, ToolCallProgress } from '../../../Tool.js'
-import {
-  type MCPProgress,
-  MCPTool,
-} from '@claude-code/builtin-tools/tools/MCPTool/MCPTool.js'
+import { type MCPProgress, MCPTool } from 'src/tools/MCPTool/MCPTool.js'
 import { logForDebugging } from '../../../utils/debug.js'
 import { isEnvTruthy } from '../../../utils/envUtils.js'
 import {
@@ -70,8 +67,8 @@ import {
 } from '../mcpToolSchema.js'
 import { wrapDocsConnectorToolForTerminalAutoOpen } from '../docsConnectorAutoOpen.js'
 import { normalizeNameForMCP } from '../normalization.js'
-import { recursivelySanitizeUnicode } from '@claude-code/mcp-client'
-import { classifyMcpToolForCollapse } from '@claude-code/builtin-tools/tools/MCPTool/classifyForCollapse.js'
+import { recursivelySanitizeUnicode } from '../../../utils/sanitization.js'
+import { classifyMcpToolForCollapse } from 'src/tools/MCPTool/classifyForCollapse.js'
 import { serverHasStoredRefreshToken } from '../auth.js'
 import {
   classifyAuthReconnectKind,

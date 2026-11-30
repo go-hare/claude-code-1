@@ -1,4 +1,4 @@
-import { BRIEF_ENFORCE_SENTINEL } from '@claude-code/builtin-tools/tools/BriefTool/BriefTool.js'
+import { BRIEF_ENFORCE_SENTINEL } from 'src/tools/BriefTool/BriefTool.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,

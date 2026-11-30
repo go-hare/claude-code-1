@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { REPLTool } from '@claude-code/builtin-tools/tools/REPLTool/REPLTool.js'
-import { REPL_TOOL_NAME } from '@claude-code/builtin-tools/tools/REPLTool/constants.js'
+import { REPLTool } from 'src/tools/REPLTool/REPLTool.js'
+import { REPL_TOOL_NAME } from 'src/tools/REPLTool/constants.js'
 import {
   getEmptyToolPermissionContext,
   type Tool,

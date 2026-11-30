@@ -201,9 +201,7 @@ describe('Wave 326 Group 2 — Settings / Config / Glob / JSON', () => {
     expect(isSafeGlobPattern('[unterminated').safe).toBe(false)
     expect(isSafeGlobPattern('*'.repeat(25)).safe).toBe(false)
 
-    const { GrepTool } = await import(
-      '@claude-code/builtin-tools/tools/GrepTool/GrepTool.js'
-    )
+    const { GrepTool } = await import('src/tools/GrepTool/GrepTool.js')
     const grepValidation = await GrepTool.validateInput({
       pattern: 'foo',
       glob: '*.{ts,tsx',

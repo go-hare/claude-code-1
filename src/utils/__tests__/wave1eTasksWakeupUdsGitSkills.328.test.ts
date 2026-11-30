@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import {
   ScheduleWakeupTool,
   clearPendingWakeupOnFire,
-} from '../../../packages/builtin-tools/src/tools/ScheduleWakeupTool/ScheduleWakeupTool.js'
+} from '../../../src/tools/ScheduleWakeupTool/ScheduleWakeupTool.js'
 import {
   getSessionId,
   setReplBridgeActive,
@@ -210,9 +210,9 @@ describe('Wave 1E P1-#45 — Tasks persistence & ScheduleWakeup pending wakeup',
 describe('Wave 1E P1-#46 — Skills discovery & UDS local hop exemption + maxDesktopForwards', () => {
   test('FileRead/FileEdit/FileWrite delegate to discoverAndActivateSkillsForFilePath and Set<string> is accepted', async () => {
     for (const rel of [
-      '../../../packages/builtin-tools/src/tools/FileReadTool/FileReadTool.ts',
-      '../../../packages/builtin-tools/src/tools/FileEditTool/FileEditTool.ts',
-      '../../../packages/builtin-tools/src/tools/FileWriteTool/FileWriteTool.ts',
+      '../../../src/tools/FileReadTool/FileReadTool.ts',
+      '../../../src/tools/FileEditTool/FileEditTool.ts',
+      '../../../src/tools/FileWriteTool/FileWriteTool.ts',
     ]) {
       const src = readFileSync(new URL(rel, import.meta.url), 'utf8')
       expect(src).toContain('discoverAndActivateSkillsForFilePath(')

@@ -17,10 +17,7 @@ const readAgent = {
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const agentToolSrc = readFileSync(
-  join(
-    __dirname,
-    '../../../packages/builtin-tools/src/tools/AgentTool/AgentTool.tsx',
-  ),
+  join(__dirname, '../../../src/tools/AgentTool/AgentTool.tsx'),
   'utf-8',
 )
 
@@ -188,10 +185,7 @@ describe('sharesCwd stamp (densable ALo/Stn/TRe)', () => {
 
   test('kLo K lands in Agent prompt behind Pqe&&TRe, GB default off', () => {
     const promptSrc = readFileSync(
-      join(
-        __dirname,
-        '../../../packages/builtin-tools/src/tools/AgentTool/prompt.ts',
-      ),
+      join(__dirname, '../../../src/tools/AgentTool/prompt.ts'),
       'utf-8',
     )
     expect(promptSrc).toContain(
@@ -214,10 +208,7 @@ describe('sharesCwd stamp (densable ALo/Stn/TRe)', () => {
 
   test('CLo is pushed onto the child transcript when ALo is true', () => {
     const runSrc = readFileSync(
-      join(
-        __dirname,
-        '../../../packages/builtin-tools/src/tools/AgentTool/runAgent.ts',
-      ),
+      join(__dirname, '../../../src/tools/AgentTool/runAgent.ts'),
       'utf-8',
     )
     expect(runSrc).toContain('if (sameCwdWriteCapableSibling)')

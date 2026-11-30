@@ -76,8 +76,8 @@ import {
 import { resetSettingsCache } from '../settings/settingsCache.js'
 import { createTaskRegistry } from '../taskRegistry.js'
 import { ToolStateSlots } from '../toolState.js'
-import { runAgent } from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import { runAgent } from 'src/tools/AgentTool/runAgent.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 
 // Ensure MACRO.VERSION is defined when running standalone under bun test.
 ;(globalThis as unknown as { MACRO?: { VERSION: string } }).MACRO ??= {

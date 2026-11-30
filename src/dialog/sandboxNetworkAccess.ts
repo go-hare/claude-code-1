@@ -5,7 +5,7 @@
  * Same-host inFlight coalescing; bridge abort → cancelled then o??false.
  */
 import { randomUUID } from 'crypto'
-import { WEB_FETCH_TOOL_NAME } from '@claude-code/builtin-tools/tools/WebFetchTool/prompt.js'
+import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js'
 import { SANDBOX_NETWORK_ACCESS_TOOL_NAME } from '../cli/structuredIO.js'
 import {
   normalizeSandboxSessionHost,

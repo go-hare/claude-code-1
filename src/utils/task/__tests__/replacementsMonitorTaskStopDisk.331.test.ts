@@ -11,18 +11,18 @@ import {
 } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { FileReadTool } from '@claude-code/builtin-tools/tools/FileReadTool/FileReadTool.js'
-import { GetTaskTool } from '@claude-code/builtin-tools/tools/GetTaskTool/GetTaskTool.js'
-import { GrepTool } from '@claude-code/builtin-tools/tools/GrepTool/GrepTool.js'
+import { FileReadTool } from 'src/tools/FileReadTool/FileReadTool.js'
+import { GetTaskTool } from 'src/tools/GetTaskTool/GetTaskTool.js'
+import { GrepTool } from 'src/tools/GrepTool/GrepTool.js'
 import {
   isMonitorPlatformEnabled,
   MonitorTool,
-} from '@claude-code/builtin-tools/tools/MonitorTool/MonitorTool.js'
+} from 'src/tools/MonitorTool/MonitorTool.js'
 import {
   _resetSandboxCheckRecordsForTesting,
   KEPT_IN_SANDBOX_SINCE_CHECK_NOTE,
-} from '@claude-code/builtin-tools/tools/BashTool/shouldUseSandbox.js'
-import { TaskStopTool } from '@claude-code/builtin-tools/tools/TaskStopTool/TaskStopTool.js'
+} from 'src/tools/BashTool/shouldUseSandbox.js'
+import { TaskStopTool } from 'src/tools/TaskStopTool/TaskStopTool.js'
 import {
   formatUnavailableBuiltInToolHint,
   GET_TASK_UNAVAILABLE_HINT,

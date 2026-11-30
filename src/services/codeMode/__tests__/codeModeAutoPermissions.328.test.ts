@@ -11,8 +11,8 @@ import type {
   PermissionResult,
   ToolPermissionContext,
 } from '../../../types/permissions.js'
-import { REPL_TOOL_NAME } from '@claude-code/builtin-tools/tools/REPLTool/constants.js'
-import { REPLTool } from '@claude-code/builtin-tools/tools/REPLTool/REPLTool.js'
+import { REPL_TOOL_NAME } from 'src/tools/REPLTool/constants.js'
+import { REPLTool } from 'src/tools/REPLTool/REPLTool.js'
 import { getDefaultAppState } from '../../../state/AppStateStore.js'
 import { wrapReplToolForCodeMode } from '../executor.js'
 import {

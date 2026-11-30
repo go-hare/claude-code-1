@@ -14,7 +14,7 @@ import {
   filterDisabledMcpClients,
   filterDisabledMcpTools,
   sanitizeToolUseContextForResumeWake,
-} from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
+} from 'src/tools/AgentTool/runAgent.js'
 import {
   getIsInteractive,
   getIsRemoteMode,
@@ -852,10 +852,7 @@ describe('CF-4 Group 4 [P1-19]: Subagent & Forked Agent isolation (forkedAgent.t
 
   test('runAgent.ts guards worktreePath addition on !blockWritesOutsideWorkingDirectories', () => {
     const src = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/AgentTool/runAgent.ts',
-      ),
+      join(import.meta.dir, '../../../../src/tools/AgentTool/runAgent.ts'),
       'utf8',
     )
     expect(src).toContain(

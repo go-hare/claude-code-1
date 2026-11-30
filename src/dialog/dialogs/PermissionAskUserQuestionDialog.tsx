@@ -20,7 +20,7 @@ import { useSettings } from '../../hooks/useSettings.js';
 import { useKeybindings } from '../../keybindings/useKeybinding.js';
 import { useAppState, useSetAppState } from '../../state/AppState.js';
 import { type CliHighlight, getCliHighlightPromise } from '../../utils/cliHighlight.js';
-import type { Question } from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js';
+import type { Question } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js';
 import type { PastedContent } from '../../utils/config.js';
 import type { ImageDimensions } from '../../utils/imageResizer.js';
 import { cacheImagePath, storeImage } from '../../utils/imageStore.js';

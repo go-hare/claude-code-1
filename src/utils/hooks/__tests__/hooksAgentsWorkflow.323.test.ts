@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { formatSubagentSafeguardsGuidance } from '@claude-code/builtin-tools/tools/AgentTool/agentToolUtils.js'
-import { convertHtmlToMarkdown } from '@claude-code/builtin-tools/tools/WebFetchTool/utils.js'
+import { formatSubagentSafeguardsGuidance } from 'src/tools/AgentTool/agentToolUtils.js'
+import { convertHtmlToMarkdown } from 'src/tools/WebFetchTool/utils.js'
 import {
   AGENT_SUMMARY_REQUEST_TIMEOUT_MS,
   isAgentProgressSummariesDisabled,

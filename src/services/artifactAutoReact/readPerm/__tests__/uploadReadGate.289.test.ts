@@ -16,7 +16,7 @@ import {
 } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { FileReadTool } from '../../../../../packages/builtin-tools/src/tools/FileReadTool/FileReadTool.js'
+import { FileReadTool } from '../../../../../src/tools/FileReadTool/FileReadTool.js'
 import { getEmptyToolPermissionContext } from '../../../../Tool.js'
 import { resetArtifactAutoReactStoreForTests } from '../../store.js'
 import {

@@ -11,10 +11,7 @@ import {
   useInput,
 } from '@anthropic/ink';
 import { useAppState } from '../../../state/AppState.js';
-import type {
-  Question,
-  QuestionOption,
-} from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js';
+import type { Question, QuestionOption } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js';
 import type { AskPreview, EngineConfirmDisplayBody } from '../../../dialog/permissionAsk.js';
 import type { PastedContent } from '../../../utils/config.js';
 import { getExternalEditor } from '../../../utils/editor.js';

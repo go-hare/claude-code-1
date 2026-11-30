@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   formatPastedContentOpenTag,
@@ -243,10 +243,14 @@ describe('Wave 327-328 Group 4B: Attachments / ImageResizer / ImagePaste / Paste
   })
 
   test('Companion wires #482, #413, #580, #663 present in attachments.ts and promptSubmit.ts', () => {
-    const attachmentsSrc = readFileSync(
-      join(ROOT, 'src/utils/attachments.ts'),
-      'utf8',
-    )
+    const attachmentsDir = join(ROOT, 'src/utils/attachments')
+    const attachmentsSrc = [
+      readFileSync(join(ROOT, 'src/utils/attachments.ts'), 'utf8'),
+      ...readdirSync(attachmentsDir)
+        .filter(f => f.endsWith('.ts') && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(attachmentsDir, f), 'utf8')),
+    ].join('\n')
     const promptSubmitSrc = readFileSync(
       join(ROOT, 'src/utils/processUserInput/promptSubmit.ts'),
       'utf8',

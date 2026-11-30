@@ -8,7 +8,10 @@ import { join } from 'node:path'
 import { parsePluginArgs } from '../../../commands/plugin/parseArgs.js'
 import { getCliCommandGraphNode } from '../../cliCommandGraph.js'
 
-const REGISTER = join(import.meta.dir, '../../registerCliHostCommands.ts')
+const PLUGIN_COMMANDS = join(
+  import.meta.dir,
+  '../../commands/pluginCommands.ts',
+)
 const HANDLER = join(import.meta.dir, '../pluginConfigure.ts')
 
 describe('densable 2.1.289 plugin configure', () => {
@@ -19,10 +22,12 @@ describe('densable 2.1.289 plugin configure', () => {
     )
   })
 
-  test('registerCliHostCommands wires configure + --values-stdin + install --config', () => {
-    const src = readFileSync(REGISTER, 'utf8')
+  test('pluginCommands wires configure + --values-stdin + install --config', () => {
+    const src = readFileSync(PLUGIN_COMMANDS, 'utf8')
     expect(src).toContain(".command('configure <plugin>')")
-    expect(src).toContain("describe(['plugin', 'configure'])")
+    expect(src).toContain(
+      "Show a plugin's options and which are unset, or save values from stdin with --values-stdin",
+    )
     expect(src).toContain("'--values-stdin'")
     expect(src).toContain('pluginConfigureHandler')
     expect(src).toContain("'--config <key=value>'")

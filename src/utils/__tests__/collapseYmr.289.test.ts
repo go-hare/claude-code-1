@@ -4,8 +4,8 @@
  * gwr, account_memory_recall + bwr, kwr.
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { FILE_WRITE_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileWriteTool/prompt.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
 import type { Tools } from '../../Tool.js'
 import type { RenderableMessage } from '../../types/message.js'
 import {

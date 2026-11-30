@@ -7,9 +7,9 @@
  *   speculative Bash classifier startup
  */
 
-import type { BashToolInput } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
-import { startSpeculativeClassifierCheck } from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
+import type { BashToolInput } from 'src/tools/BashTool/BashTool.js'
+import { startSpeculativeClassifierCheck } from 'src/tools/BashTool/bashPermissions.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,

@@ -13,7 +13,7 @@
  * chunk-cx175mfd: `de` with privates `h` / `g` / `y` / `S` / `m`; the
  * layer walk reuses getToolPermissionContextFromLayers (local `bn`).
  */
-import { SKILL_TOOL_NAME } from '@claude-code/builtin-tools/tools/SkillTool/constants.js'
+import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../analytics/growthbook.js'
 import { getToolPermissionContextFromLayers } from '../../../engine/permissionLayerReaders.js'
 import {

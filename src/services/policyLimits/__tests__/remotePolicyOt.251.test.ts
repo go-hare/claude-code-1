@@ -6,6 +6,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../../cli/__tests__/readMainSourceTree.js'
 
 const src = readFileSync(join(import.meta.dir, '../index.ts'), 'utf8')
 
@@ -31,10 +32,13 @@ describe('densable QD/Ot remote policy fail-closed', () => {
       '../../../commands/remote-env/index.ts',
       '../../../commands/remote-setup/index.ts',
       '../../../commands/review/githubAccessPrecheck.ts',
-      '../../../../packages/builtin-tools/src/tools/RemoteTriggerTool/RemoteTriggerTool.ts',
+      '../../../../src/tools/RemoteTriggerTool/RemoteTriggerTool.ts',
     ]
     for (const rel of files) {
-      const entry = readFileSync(join(import.meta.dir, rel), 'utf8')
+      const entry =
+        rel === '../../../main.tsx'
+          ? readMainSourceTree()
+          : readFileSync(join(import.meta.dir, rel), 'utf8')
       const body =
         rel === '../../../cli/print.ts'
           ? [

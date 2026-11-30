@@ -35,7 +35,7 @@ import {
   summarizeByServerPrefix,
   type DeferredToolsDelta,
 } from '../searchExtraTools.js'
-import { formatDeferredToolLine } from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/prompt.js'
+import { formatDeferredToolLine } from 'src/tools/SearchExtraToolsTool/prompt.js'
 import type { Tools } from '../../Tool.js'
 import type { Message } from '../../types/message.js'
 import { normalizeAttachmentForAPI } from '../messages.js'

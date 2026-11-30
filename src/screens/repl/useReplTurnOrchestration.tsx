@@ -1,7 +1,7 @@
 import { Text } from '@anthropic/ink';
 import { APIError } from '@anthropic-ai/sdk';
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js';
-import { resumeAgentBackground } from '@claude-code/builtin-tools/tools/AgentTool/resumeAgent.js';
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js';
+import { resumeAgentBackground } from 'src/tools/AgentTool/resumeAgent.js';
 import { feature } from 'bun:bundle';
 import * as React from 'react';
 import { useCallback, useEffect, useMemo, useRef } from 'react';

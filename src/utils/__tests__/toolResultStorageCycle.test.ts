@@ -36,7 +36,7 @@ function importInChildProcess(modulePath: string): {
 describe('TOOL_RESULTS_SUBDIR 循环依赖', () => {
   for (const entry of [
     './src/utils/toolResultStorage.ts',
-    './packages/builtin-tools/src/tools/AgentTool/built-in/webFetchAgent.ts',
+    './src/tools/AgentTool/built-in/webFetchAgent.ts',
     './src/utils/cleanup.ts',
   ]) {
     test(`以 ${entry} 为入口不触发 TDZ`, () => {
@@ -55,7 +55,7 @@ describe('TOOL_RESULTS_SUBDIR 循环依赖', () => {
 
   test('webFetchAgent 从叶子取值，不再绕经 toolResultStorage', () => {
     const src = readFileSync(
-      'packages/builtin-tools/src/tools/AgentTool/built-in/webFetchAgent.ts',
+      'src/tools/AgentTool/built-in/webFetchAgent.ts',
       'utf8',
     )
     expect(src).toMatch(

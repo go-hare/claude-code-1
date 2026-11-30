@@ -2,9 +2,9 @@ import { feature } from 'bun:bundle'
 import {
   recordSandboxStateAtHookRewrite,
   shouldUseSandbox,
-} from '@claude-code/builtin-tools/tools/BashTool/shouldUseSandbox.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { POWERSHELL_TOOL_NAME } from '@claude-code/builtin-tools/tools/PowerShellTool/toolName.js'
+} from 'src/tools/BashTool/shouldUseSandbox.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import type { ElicitResult, JSONRPCMessage } from 'src/services/mcp/types.js'
 import { randomUUID } from 'crypto'
 import type { AssistantMessage } from 'src//types/message.js'

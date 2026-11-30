@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { REPLTool } from '@claude-code/builtin-tools/tools/REPLTool/REPLTool.js'
+import { REPLTool } from 'src/tools/REPLTool/REPLTool.js'
 import type { ToolUseContext } from '../../../Tool.js'
 import { REPL_PART_CAP } from '../constants.js'
 import {

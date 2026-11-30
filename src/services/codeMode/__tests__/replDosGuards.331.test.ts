@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { REPLTool } from '@claude-code/builtin-tools/tools/REPLTool/REPLTool.js'
+import { REPLTool } from 'src/tools/REPLTool/REPLTool.js'
 import { z } from 'zod/v4'
 import type { Tool, ToolUseContext } from '../../../Tool.js'
 import type { AssistantMessage } from '../../../types/message.js'

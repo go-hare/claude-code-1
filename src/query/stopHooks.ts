@@ -298,9 +298,9 @@ export async function* handleStopHooks(
   const briefEnforceBlocking: Message[] = []
   try {
     const { isBriefEnabled, resolveBriefEnforceText, BRIEF_ENFORCE_SENTINEL } =
-      await import('@claude-code/builtin-tools/tools/BriefTool/BriefTool.js')
+      await import('src/tools/BriefTool/BriefTool.js')
     const { BRIEF_TOOL_NAME, LEGACY_BRIEF_TOOL_NAME } = await import(
-      '@claude-code/builtin-tools/tools/BriefTool/prompt.js'
+      'src/tools/BriefTool/prompt.js'
     )
     const { resolveBriefModeStopHookEnforce } = await import(
       '../utils/residualFinalEnvGates.js'

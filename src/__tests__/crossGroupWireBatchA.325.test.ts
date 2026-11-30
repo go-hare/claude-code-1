@@ -8,6 +8,7 @@ import {
 } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import { readMainSourceTree } from '../cli/__tests__/readMainSourceTree.js'
 import {
   getIsInteractive,
   getMainThreadAgentId,
@@ -32,9 +33,9 @@ import { classifyYoloAction } from '../utils/permissions/yoloClassifier.js'
 import {
   clearHandbackLaterReportRefused,
   wasHandbackLaterReportRefused,
-} from '../../packages/builtin-tools/src/tools/AgentTool/agentToolUtils.js'
-import { getSimplePrompt } from '../../packages/builtin-tools/src/tools/BashTool/prompt.js'
-import { SubagentHandbackTool } from '../../packages/builtin-tools/src/tools/SubagentHandbackTool/SubagentHandbackTool.js'
+} from '../../src/tools/AgentTool/agentToolUtils.js'
+import { getSimplePrompt } from '../../src/tools/BashTool/prompt.js'
+import { SubagentHandbackTool } from '../../src/tools/SubagentHandbackTool/SubagentHandbackTool.js'
 import {
   clearHandbackDeliveriesForTests,
   setHandbackSessionContract,
@@ -362,7 +363,7 @@ describe('Wave 319-322 cross-group wire Batch A', () => {
   })
 
   test('#1960, #1927, #1699, #1894: production wire integrity checks', () => {
-    const mainSrc = readFileSync(join(REPO_ROOT, 'src/main.tsx'), 'utf-8')
+    const mainSrc = readMainSourceTree()
     expect(mainSrc).toContain(".command('restore-set-aside <plugin>')")
     expect(mainSrc).toContain('pluginRestoreSetAsideHandler(plugin, options)')
     expect(mainSrc).toContain('writeExitCause(`worktree_chdir:${errnoCode}`)')
@@ -394,7 +395,7 @@ describe('Wave 319-322 cross-group wire Batch A', () => {
     expect(execSrc).toContain('layers: toolContextLayers')
 
     const bashSrc = readFileSync(
-      join(REPO_ROOT, 'packages/builtin-tools/src/tools/BashTool/BashTool.tsx'),
+      join(REPO_ROOT, 'src/tools/BashTool/BashTool.tsx'),
       'utf-8',
     )
     expect(bashSrc).toContain('formatNonInteractiveBgTimeoutToolDescription')

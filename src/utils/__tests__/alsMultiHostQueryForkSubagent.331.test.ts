@@ -7,12 +7,12 @@ import {
   markHandbackFollowUpDropped,
   markHandbackLaterReportRefused,
   wasHandbackLaterReportRefused,
-} from '@claude-code/builtin-tools/tools/AgentTool/agentToolUtils.js'
+} from 'src/tools/AgentTool/agentToolUtils.js'
 import {
   isForkSubagentForceAsyncEnabled,
   resetForkSubagentProductSource,
   resolveForkSubagentProductSource,
-} from '@claude-code/builtin-tools/tools/AgentTool/forkSubagent.js'
+} from 'src/tools/AgentTool/forkSubagent.js'
 import {
   getSessionId,
   regenerateSessionId,

@@ -13,7 +13,7 @@ import { sleepSync } from '../../../packages/@ant/ink/src/core/ink.js'
 import {
   canonicalizeGoalCondition,
   expandTabs,
-} from '../../../packages/builtin-tools/src/tools/ProposeGoalTool/canonicalize.js'
+} from '../../../src/tools/ProposeGoalTool/canonicalize.js'
 import {
   runClipboardBinarySync,
   runClipboardBinaryWithNodeSpawnSync,

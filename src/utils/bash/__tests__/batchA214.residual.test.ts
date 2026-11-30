@@ -17,12 +17,12 @@ import {
   manArgsAreDangerous,
   READ_ONLY_ANALYSIS_MAX_LENGTH,
   checkReadOnlyConstraints,
-} from '@claude-code/builtin-tools/tools/BashTool/readOnlyValidation.js'
-import { checkSedConstraints } from '@claude-code/builtin-tools/tools/BashTool/sedValidation.js'
+} from 'src/tools/BashTool/readOnlyValidation.js'
+import { checkSedConstraints } from 'src/tools/BashTool/sedValidation.js'
 import {
   psCommandBaseAndStem,
   psShadowStem,
-} from '@claude-code/builtin-tools/tools/PowerShellTool/powershellPermissions.js'
+} from 'src/tools/PowerShellTool/powershellPermissions.js'
 import {
   extractOutputRedirections,
   isUnsafeCompoundCommand_DEPRECATED,

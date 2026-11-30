@@ -10,6 +10,7 @@ import {
   statSync,
   writeFileSync,
 } from 'fs'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
 import { pathToFileURL } from 'url'
@@ -655,7 +656,7 @@ describe('Wave 3A Item 3: 3P model upgrade GlobalConfig persistence & main.tsx s
   })
 
   test('main.tsx wires 3P catalog startup await, gateway warnings, 2-phase Code Mode opt-in, headless warning, and unknown --agent exit', () => {
-    const src = readFileSync(join(REPO_ROOT, 'src/main.tsx'), 'utf8')
+    const src = readMainSourceTree()
     expect(src).toContain('await thirdPartyModelCatalogStartupPromise')
     const catalogDecidedIdx = src.indexOf(
       "profileCheckpoint('action_model_catalog_decided')",
@@ -684,7 +685,14 @@ describe('Wave 3A Item 4: cli.tsx fast-path, cloudSession surface, bootstrap/sta
   })
 
   test('cloudSession.ts wires setAutoCompactWindowSurface(readAutoCompactWindowSurface(sessionHost))', () => {
-    const src = readFileSync(join(REPO_ROOT, 'src/cli/cloudSession.ts'), 'utf8')
+    const cloudDir = join(REPO_ROOT, 'src/cli/cloudSession')
+    const src = [
+      readFileSync(join(REPO_ROOT, 'src/cli/cloudSession.ts'), 'utf8'),
+      ...readdirSync(cloudDir)
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(cloudDir, f), 'utf8')),
+    ].join('\n')
     const matches = src.match(
       /setAutoCompactWindowSurface\(readAutoCompactWindowSurface\(sessionHost\)\)/g,
     )

@@ -8,8 +8,9 @@ import {
 } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { FileReadTool } from '@claude-code/builtin-tools/tools/FileReadTool/FileReadTool.js'
+import { FileReadTool } from 'src/tools/FileReadTool/FileReadTool.js'
 import { Command } from '@commander-js/extra-typings'
+import { readMainSourceTree } from '../../../cli/__tests__/readMainSourceTree.js'
 import {
   type McpXaaDeps,
   registerMcpXaaCommands,
@@ -215,7 +216,7 @@ describe('2.1.331 claude mcp xaa CLI (chunk #2465)', () => {
       expect.arrayContaining(['--force', '--id-token']),
     )
 
-    const mainSrc = readFileSync(join(REPO_ROOT, 'src/main.tsx'), 'utf8')
+    const mainSrc = readMainSourceTree()
     expect(mainSrc).toContain('registerMcpXaaCommands(mcp)')
   })
 

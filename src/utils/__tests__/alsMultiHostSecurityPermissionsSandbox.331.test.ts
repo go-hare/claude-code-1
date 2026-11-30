@@ -21,7 +21,7 @@ import {
   clearSpeculativeChecks,
   consumeSpeculativeClassifierCheck,
   peekSpeculativeClassifierCheck,
-} from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
+} from 'src/tools/BashTool/bashPermissions.js'
 import {
   getFlagMcpConfigFilePaths as getBootstrapFlagMcpConfigFilePaths,
   setAdditionalDirectoriesForClaudeMd,

@@ -20,7 +20,7 @@ import { microcompactMessages } from '../../services/compact/microCompact.js'
 import { runPostCompactCleanup } from '../../services/compact/postCompactCleanup.js'
 import { trySessionMemoryCompaction } from '../../services/compact/sessionMemoryCompact.js'
 import { setLastSummarizedMessageId } from '../../services/SessionMemory/sessionMemoryUtils.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { ToolUseContext } from '../../Tool.js'
 import type { LocalCommandCall } from '../../types/command.js'
 import type { Message } from '../../types/message.js'
@@ -51,7 +51,7 @@ export const call: LocalCommandCall = async (args, context) => {
   if (context.getAppState().endedByModel) {
     const { END_CONVERSATION_SESSION_ENDED_MESSAGE } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('@claude-code/builtin-tools/tools/EndConversationTool/prompt.js') as typeof import('@claude-code/builtin-tools/tools/EndConversationTool/prompt.js')
+      require('src/tools/EndConversationTool/prompt.js') as typeof import('src/tools/EndConversationTool/prompt.js')
     throw new Error(END_CONVERSATION_SESSION_ENDED_MESSAGE)
   }
 

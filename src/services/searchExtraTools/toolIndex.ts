@@ -1,4 +1,4 @@
-import { isDeferredTool } from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/prompt.js'
+import { isDeferredTool } from 'src/tools/SearchExtraToolsTool/prompt.js'
 import type { Tools } from '../../Tool.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { getBootstrapSessionHost, HostSlot } from '../../utils/sessionHost.js'

@@ -9,11 +9,11 @@
 
 import { feature } from 'bun:bundle'
 import { basename } from 'path'
-import type { PeerCandidate } from '@claude-code/builtin-tools/tools/SendMessageTool/nameResolve.js'
+import type { PeerCandidate } from 'src/tools/SendMessageTool/nameResolve.js'
 import {
   buildPeerCandidates,
   normalizeAgentName,
-} from '@claude-code/builtin-tools/tools/SendMessageTool/nameResolve.js'
+} from 'src/tools/SendMessageTool/nameResolve.js'
 import { logEvent } from '../services/analytics/index.js'
 import { logForDebugging } from './debug.js'
 import { normalizeSessionNameKey } from './sessionNameUniqueness.js'
@@ -557,4 +557,4 @@ export {
   assignUniqueRefs,
   buildPeerCandidates,
   normalizeAgentName,
-} from '@claude-code/builtin-tools/tools/SendMessageTool/nameResolve.js'
+} from 'src/tools/SendMessageTool/nameResolve.js'

@@ -43,8 +43,8 @@ import {
   getSkillDirCommands,
 } from '../../skills/loadSkillsDir.js'
 import type { ToolUseContext } from '../../Tool.js'
-import { resumeAgentBackground } from '../../../packages/builtin-tools/src/tools/AgentTool/resumeAgent.js'
-import { spawnTeammate } from '../../../packages/builtin-tools/src/tools/shared/spawnMultiAgent.js'
+import { resumeAgentBackground } from '../../../src/tools/AgentTool/resumeAgent.js'
+import { spawnTeammate } from '../../../src/tools/shared/spawnMultiAgent.js'
 import { runWithCrossProcessAuthRefreshLock } from '../auth.js'
 import {
   cleanupOldMessageFilesInBackground,

@@ -2,7 +2,7 @@
  * densable 2.1.239 leftover — official Q2r / BH.
  */
 import { describe, expect, test } from 'bun:test'
-import { FETCHED_WEB_CONTENT_TAG } from '@claude-code/builtin-tools/tools/AgentTool/built-in/webFetchAgent.js'
+import { FETCHED_WEB_CONTENT_TAG } from 'src/tools/AgentTool/built-in/webFetchAgent.js'
 import {
   scrubConfusableTags,
   stripHiddenUnicode,

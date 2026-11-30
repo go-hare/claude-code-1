@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { runPreExitFlush } from '../cleanupRegistry.js'
 import {
@@ -15,7 +15,18 @@ import {
 } from '../storageV5/hoverRestPin.js'
 
 function src(rel: string): string {
-  return readFileSync(join(import.meta.dir, rel), 'utf8')
+  const base = readFileSync(join(import.meta.dir, rel), 'utf8')
+  if (rel === '../../screens/AgentView.tsx') {
+    const dir = join(import.meta.dir, '../../screens/agentView')
+    return [
+      base,
+      ...readdirSync(dir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(dir, f), 'utf8')),
+    ].join('\n')
+  }
+  return base
 }
 
 describe('densable 2.1.248 Vk → registerPreExitFlush callers', () => {

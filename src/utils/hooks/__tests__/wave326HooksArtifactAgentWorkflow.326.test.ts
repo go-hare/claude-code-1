@@ -30,9 +30,9 @@ import {
 import {
   countToolUses,
   isCloudArtifactMcpTool,
-} from '../../../../packages/builtin-tools/src/tools/AgentTool/agentToolUtils.js'
-import { formatArtifactPublishVisibilityNote } from '../../../../packages/builtin-tools/src/tools/ArtifactTool/mapToolResultSentences.js'
-import { findActiveWorktreeTasks } from '../../../../packages/builtin-tools/src/tools/ExitWorktreeTool/ExitWorktreeTool.js'
+} from '../../../../src/tools/AgentTool/agentToolUtils.js'
+import { formatArtifactPublishVisibilityNote } from '../../../../src/tools/ArtifactTool/mapToolResultSentences.js'
+import { findActiveWorktreeTasks } from '../../../../src/tools/ExitWorktreeTool/ExitWorktreeTool.js'
 
 describe('Wave 326 Group 3 — Hooks, /goal, Artifact, Agent, ExitWorktree & Workflow', () => {
   test('#53 & #249: Node/Python stack trace prefers real error line, Ctrl+O expands to 10,000 chars, exit 127 notes check may not have run', () => {

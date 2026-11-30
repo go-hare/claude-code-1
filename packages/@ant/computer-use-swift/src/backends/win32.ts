@@ -20,11 +20,8 @@ import type {
   WindowDisplayInfo,
 } from '../types.js'
 
-import { listWindows } from 'src/utils/computerUse/win32/windowEnum.js'
-import {
-  captureWindow,
-  captureWindowByHwnd,
-} from 'src/utils/computerUse/win32/windowCapture.js'
+import { listWindows } from './win32/windowEnum.js'
+import { captureWindow, captureWindowByHwnd } from './win32/windowCapture.js'
 
 // ---------------------------------------------------------------------------
 // PowerShell helper

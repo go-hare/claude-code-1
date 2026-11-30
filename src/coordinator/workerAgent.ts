@@ -10,15 +10,15 @@
  * tools like TeamCreate/SendMessage) so they can research, implement,
  * and verify autonomously.
  */
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
 import {
   ASYNC_AGENT_ALLOWED_TOOLS,
   TEAM_CREATE_TOOL_NAME,
   TEAM_DELETE_TOOL_NAME,
 } from '../constants/tools.js'
-import { SEND_MESSAGE_TOOL_NAME } from '@claude-code/builtin-tools/tools/SendMessageTool/constants.js'
-import { SYNTHETIC_OUTPUT_TOOL_NAME } from '@claude-code/builtin-tools/tools/SyntheticOutputTool/SyntheticOutputTool.js'
-import type { BuiltInAgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import { SEND_MESSAGE_TOOL_NAME } from 'src/tools/SendMessageTool/constants.js'
+import { SYNTHETIC_OUTPUT_TOOL_NAME } from 'src/tools/SyntheticOutputTool/SyntheticOutputTool.js'
+import type { BuiltInAgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { resolveMaxSubagentSpawnDepth } from '../utils/sessionSpawnCaps.js'
 
 /**

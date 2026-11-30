@@ -1,6 +1,6 @@
 import React, { useMemo } from 'react';
 import { Box, Text, useTheme } from '@anthropic/ink';
-import { WebFetchTool } from '@claude-code/builtin-tools/tools/WebFetchTool/WebFetchTool.js';
+import { WebFetchTool } from 'src/tools/WebFetchTool/WebFetchTool.js';
 import { shouldShowAlwaysAllowOptions } from '../../../utils/permissions/permissionsLoader.js';
 import { shouldShowPersistentAllowOption } from '../../../utils/permissions/showAlwaysAllow.js';
 import { type OptionWithDescription, Select } from '../../CustomSelect/select.js';

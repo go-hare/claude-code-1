@@ -1,5 +1,5 @@
 import { feature } from 'bun:bundle'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { LRUCache } from 'lru-cache'
 import { createSessionToolUseContext } from '../../engine/createSessionToolUseContext.js'
 import type {

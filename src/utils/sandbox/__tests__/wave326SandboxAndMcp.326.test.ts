@@ -16,7 +16,7 @@ import {
   isUnsandboxedCommandsDisabled,
   recordSandboxStateAtCheck,
   shouldKeepRewrittenCommandInSandbox,
-} from '../../../../packages/builtin-tools/src/tools/BashTool/shouldUseSandbox.js'
+} from '../../../../src/tools/BashTool/shouldUseSandbox.js'
 import {
   cleanupLinuxSandboxPlaceholderFiles,
   clearSandboxRootMoveHold,

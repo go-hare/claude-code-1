@@ -6,7 +6,7 @@
 import {
   isReplModeEnabled,
   REPL_TOOL_NAME,
-} from '@claude-code/builtin-tools/tools/REPLTool/constants.js'
+} from 'src/tools/REPLTool/constants.js'
 import type { CanUseToolFn } from '../../../hooks/useCanUseTool.js'
 import {
   createDefaultCanUseTool,

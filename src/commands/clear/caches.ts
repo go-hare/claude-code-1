@@ -104,12 +104,12 @@ export function clearSessionCaches(
 
   // Clear tungsten session usage tracking
   if (process.env.USER_TYPE === 'ant') {
-    void import(
-      '@claude-code/builtin-tools/tools/TungstenTool/TungstenTool.js'
-    ).then(({ clearSessionsWithTungstenUsage, resetInitializationState }) => {
-      clearSessionsWithTungstenUsage()
-      resetInitializationState()
-    })
+    void import('src/tools/TungstenTool/TungstenTool.js').then(
+      ({ clearSessionsWithTungstenUsage, resetInitializationState }) => {
+        clearSessionsWithTungstenUsage()
+        resetInitializationState()
+      },
+    )
   }
   // Clear repository detection caches
   clearRepositoryCaches()
@@ -130,22 +130,21 @@ export function clearSessionCaches(
   // Clear session environment variables
   clearSessionEnvVars()
   // Clear WebFetch URL cache (up to 50MB of cached page content)
-  void import('@claude-code/builtin-tools/tools/WebFetchTool/utils.js').then(
+  void import('src/tools/WebFetchTool/utils.js').then(
     ({ clearWebFetchCache }) => clearWebFetchCache(),
   )
   // Clear SearchExtraTools description cache (full tool prompts, ~500KB for 50 MCP tools)
-  void import(
-    '@claude-code/builtin-tools/tools/SearchExtraToolsTool/SearchExtraToolsTool.js'
-  ).then(({ clearSearchExtraToolsDescriptionCache }) =>
-    clearSearchExtraToolsDescriptionCache(),
+  void import('src/tools/SearchExtraToolsTool/SearchExtraToolsTool.js').then(
+    ({ clearSearchExtraToolsDescriptionCache }) =>
+      clearSearchExtraToolsDescriptionCache(),
   )
   // Clear agent definitions cache (accumulates per-cwd via EnterWorktreeTool)
-  void import(
-    '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
-  ).then(({ clearAgentDefinitionsCache }) => clearAgentDefinitionsCache())
+  void import('src/tools/AgentTool/loadAgentsDir.js').then(
+    ({ clearAgentDefinitionsCache }) => clearAgentDefinitionsCache(),
+  )
   // Clear SkillTool prompt cache (accumulates per project root)
-  void import('@claude-code/builtin-tools/tools/SkillTool/prompt.js').then(
-    ({ clearPromptCache }) => clearPromptCache(),
+  void import('src/tools/SkillTool/prompt.js').then(({ clearPromptCache }) =>
+    clearPromptCache(),
   )
   // Official 2.1.326 #51: clear cached model max_tokens ceilings on session cache reset.
   void import('../../services/api/withRetry.js').then(

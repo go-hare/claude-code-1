@@ -31,7 +31,7 @@ import {
   sep,
 } from 'path'
 import { getOriginalCwd } from '../bootstrap/state.js'
-import { ENTER_WORKTREE_TOOL_NAME } from '@claude-code/builtin-tools/tools/EnterWorktreeTool/constants.js'
+import { ENTER_WORKTREE_TOOL_NAME } from 'src/tools/EnterWorktreeTool/constants.js'
 import { isBgSession } from './concurrentSessions.js'
 import { getCwd, getCwdOverride } from './cwd.js'
 import { logForDebugging } from './debug.js'

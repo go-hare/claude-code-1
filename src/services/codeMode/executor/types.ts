@@ -1,7 +1,7 @@
 /**
  * Shared types and internal runtime constants for the Code Mode VM executor.
  */
-import type { REPLMediaBlock } from '@claude-code/builtin-tools/tools/REPLTool/REPLTool.js'
+import type { REPLMediaBlock } from 'src/tools/REPLTool/REPLTool.js'
 import type { AsyncLocalStorage } from 'node:async_hooks'
 import type * as vm from 'node:vm'
 import type { CanUseToolFn } from '../../../hooks/useCanUseTool.js'

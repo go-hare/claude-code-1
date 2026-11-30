@@ -1,5 +1,5 @@
-import type { AgentColorName } from '@claude-code/builtin-tools/tools/AgentTool/agentColorManager.js'
-import { AGENT_COLORS } from '@claude-code/builtin-tools/tools/AgentTool/agentColorManager.js'
+import type { AgentColorName } from 'src/tools/AgentTool/agentColorManager.js'
+import { AGENT_COLORS } from 'src/tools/AgentTool/agentColorManager.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { detectAndGetBackend } from './backends/registry.js'
 import type { PaneBackend } from './backends/types.js'

@@ -38,15 +38,15 @@ import { asAgentId, type AgentId } from '../../types/ids.js'
 import { createAgentId } from '../../utils/uuid.js'
 import { agentContextSpawnDepth } from '../../utils/webFetchAdmission.js'
 import { buildEffectiveSystemPrompt } from '../../utils/systemPrompt.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/prompt.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
 import {
   FORK_AGENT,
   buildChildMessage,
-} from '@claude-code/builtin-tools/tools/AgentTool/forkSubagent.js'
-import { isBuiltInAgent } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
-import { runAgent } from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
-import { runAsyncAgentLifecycle } from '@claude-code/builtin-tools/tools/AgentTool/agentToolUtils.js'
+} from 'src/tools/AgentTool/forkSubagent.js'
+import { isBuiltInAgent } from 'src/tools/AgentTool/loadAgentsDir.js'
+import { runAgent } from 'src/tools/AgentTool/runAgent.js'
+import { runAsyncAgentLifecycle } from 'src/tools/AgentTool/agentToolUtils.js'
 import { toolMatchesName } from '../../Tool.js'
 import {
   registerAsyncAgent,

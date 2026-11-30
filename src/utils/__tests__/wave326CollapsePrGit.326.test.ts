@@ -5,7 +5,7 @@ import {
   detectGitOperation,
   isGhPrActionRefused,
   parseGitPushBranch,
-} from '../../../packages/builtin-tools/src/tools/shared/gitOperationTracking.js'
+} from '../../../src/tools/shared/gitOperationTracking.js'
 import { createPrStatusShared, PrStatusPoller } from '../prStatusPoller.js'
 
 const ROOT = join(import.meta.dir, '../../..')
@@ -75,7 +75,7 @@ describe('Wave 326 Group 4B — Git / PR / Notebook / Output / UI', () => {
 
   test('#224/#226/#227/#229/#114/#116/#118/#132/#6 source verification', () => {
     const nbUiSrc = readFileSync(
-      join(ROOT, 'packages/builtin-tools/src/tools/NotebookEditTool/UI.tsx'),
+      join(ROOT, 'src/tools/NotebookEditTool/UI.tsx'),
       'utf8',
     )
     expect(nbUiSrc).toContain('if (!notebook_path)')

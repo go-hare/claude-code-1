@@ -16,21 +16,21 @@ import {
   LIST_AGENTS_EXHAUSTED_CURSOR_MESSAGE,
   LIST_AGENTS_INVALID_CURSOR_MESSAGE,
   paginatePeerListingRows,
-} from '../../../packages/builtin-tools/src/tools/ListPeersTool/ListPeersTool.js'
-import { getListAgentsPrompt } from '../../../packages/builtin-tools/src/tools/ListPeersTool/prompt.js'
-import { formatTokenOnlySessionName } from '../../../packages/builtin-tools/src/tools/ListPeersTool/teammatesListing.js'
+} from '../../../src/tools/ListPeersTool/ListPeersTool.js'
+import { getListAgentsPrompt } from '../../../src/tools/ListPeersTool/prompt.js'
+import { formatTokenOnlySessionName } from '../../../src/tools/ListPeersTool/teammatesListing.js'
 import {
   buildPeerCandidates,
   resolvePeerByName,
-} from '../../../packages/builtin-tools/src/tools/SendMessageTool/nameResolve.js'
+} from '../../../src/tools/SendMessageTool/nameResolve.js'
 import {
   CLOUD_SESSION_REPLY_GUIDANCE,
   getPrompt as getSendMessagePrompt,
-} from '../../../packages/builtin-tools/src/tools/SendMessageTool/prompt.js'
+} from '../../../src/tools/SendMessageTool/prompt.js'
 import {
   appendBypassCloudHoldDisplayNote,
   appendBypassCloudHoldWarning,
-} from '../../../packages/builtin-tools/src/tools/SendMessageTool/SendMessageTool.js'
+} from '../../../src/tools/SendMessageTool/SendMessageTool.js'
 import { formatInterClaudeSendFailure } from '../../bridge/peerSessions.js'
 import {
   bridgeBrokenParentChain,
@@ -680,7 +680,7 @@ describe('Wave 327-328 Peers / SendMessage / ListAgents / TeammateMailbox', () =
     const listPeersSrc = readFileSync(
       join(
         import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/ListPeersTool/ListPeersTool.ts',
+        '../../../src/tools/ListPeersTool/ListPeersTool.ts',
       ),
       'utf8',
     )
@@ -690,7 +690,7 @@ describe('Wave 327-328 Peers / SendMessage / ListAgents / TeammateMailbox', () =
     const sendMessageSrc = readFileSync(
       join(
         import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/SendMessageTool/SendMessageTool.ts',
+        '../../../src/tools/SendMessageTool/SendMessageTool.ts',
       ),
       'utf8',
     )

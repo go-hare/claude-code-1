@@ -46,8 +46,8 @@ console.log(JSON.stringify({hookSpecificOutput: {
       `
 import { strict as assert } from 'node:assert'
 import { runToolUse } from ${JSON.stringify(join(root, 'src/services/tools/toolExecution.ts'))}
-import { TaskListTool } from ${JSON.stringify(join(root, 'packages/builtin-tools/src/tools/TaskListTool/TaskListTool.ts'))}
-import { FileWriteTool } from ${JSON.stringify(join(root, 'packages/builtin-tools/src/tools/FileWriteTool/FileWriteTool.ts'))}
+import { TaskListTool } from ${JSON.stringify(join(root, 'src/tools/TaskListTool/TaskListTool.ts'))}
+import { FileWriteTool } from ${JSON.stringify(join(root, 'src/tools/FileWriteTool/FileWriteTool.ts'))}
 import { getDefaultAppState } from ${JSON.stringify(join(root, 'src/state/AppStateStore.ts'))}
 import { createAssistantMessage } from ${JSON.stringify(join(root, 'src/utils/messages.ts'))}
 import { buildTranscriptEntries, buildTranscriptForClassifier } from ${JSON.stringify(join(root, 'src/utils/permissions/yoloClassifier.ts'))}

@@ -1,5 +1,5 @@
-import type { AgentColorName } from '@claude-code/builtin-tools/tools/AgentTool/agentColorManager.js'
-import type { CustomAgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentColorName } from 'src/tools/AgentTool/agentColorManager.js'
+import type { CustomAgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { ToolUseContext } from '../../../Tool.js'
 import type { PermissionMode } from '../../../types/permissions.js'
 import type { EffortValue } from '../../effort.js'

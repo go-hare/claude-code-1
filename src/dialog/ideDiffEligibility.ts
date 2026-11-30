@@ -1,9 +1,9 @@
 /**
  * densable odm / Drf — IDE diff eligibility for file permission prompts.
  */
-import { FileEditTool } from '@claude-code/builtin-tools/tools/FileEditTool/FileEditTool.js'
-import { FileWriteTool } from '@claude-code/builtin-tools/tools/FileWriteTool/FileWriteTool.js'
-import type { FileEdit } from '@claude-code/builtin-tools/tools/FileEditTool/types.js'
+import { FileEditTool } from 'src/tools/FileEditTool/FileEditTool.js'
+import { FileWriteTool } from 'src/tools/FileWriteTool/FileWriteTool.js'
+import type { FileEdit } from 'src/tools/FileEditTool/types.js'
 import { isFilePermissionNetworkPath } from '../components/permissions/FilePermissionDialog/filePermissionPreviewWithhold.js'
 import type { Tool, ToolUseContext } from '../Tool.js'
 import { getGlobalConfig } from '../utils/config.js'

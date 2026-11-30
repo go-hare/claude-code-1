@@ -1,4 +1,4 @@
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
 import type { ToolUseContext } from '../../Tool.js'
 import { toolMatchesName } from '../../Tool.js'
 import { registerBundledSkill } from '../bundledSkills.js'

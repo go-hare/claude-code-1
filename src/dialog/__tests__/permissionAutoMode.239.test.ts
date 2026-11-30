@@ -137,7 +137,7 @@ describe('m0n / DPo workflow auto-mode', () => {
     const tool = readFileSync(
       join(
         import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.ts',
+        '../../../src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.ts',
       ),
       'utf8',
     )

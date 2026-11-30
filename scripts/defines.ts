@@ -62,12 +62,11 @@ export function getMacroDefines(): Record<string, string> {
 }
 
 /**
- * Default feature flags enabled in both Bun.build and Vite builds.
+ * Default feature flags enabled in Bun.build and dev runs.
  * Additional features can be enabled via FEATURE_<NAME>=1 env vars.
  *
  * Used by:
  *   - build.ts (Bun.build)
- *   - scripts/vite-plugin-feature-flags.ts (Vite/Rollup)
  *   - scripts/dev.ts (bun run dev)
  */
 export const DEFAULT_BUILD_FEATURES = [

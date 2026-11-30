@@ -10,6 +10,7 @@
  * - GC as getForkRestrictedLaunchConfig @192776753
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 
@@ -127,7 +128,7 @@ describe('densable 2.1.248 leftover Cwn / GC (not #1 Yk)', () => {
   })
 
   test('Cwn(Win) write and Hei/GC read still use leftover export names', () => {
-    const main = src('../../main.tsx')
+    const main = readMainSourceTree()
     expect(main).toContain('setForkRestrictedLaunchConfig(')
     expect(main).toContain('isForkRestrictedLaunchOptions({')
     expect(main).toContain('Cwn(Win(C))')

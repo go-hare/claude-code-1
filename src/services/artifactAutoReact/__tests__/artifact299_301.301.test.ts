@@ -4,7 +4,7 @@ import { MAX_RECENT_ARTIFACTS, MAX_WATCHED_ARTIFACTS } from '../store.js'
 import {
   hasEditOrWritePreToolUseHook,
   shouldOfferPublishEdits,
-} from '../../../../packages/builtin-tools/src/tools/ArtifactTool/quickstartRules.js'
+} from '../../../../src/tools/ArtifactTool/quickstartRules.js'
 
 describe('#609, #712, #854 ArtifactTool & artifactAutoReact', () => {
   test('#609 formatDeployHttpError distinguishes 403 refusals and advises not to retry', () => {

@@ -6,18 +6,18 @@ import {
   type ToolPermissionContext,
   type Tools,
 } from './Tool.js'
-import { AgentTool } from '@claude-code/builtin-tools/tools/AgentTool/AgentTool.js'
-import { SkillTool } from '@claude-code/builtin-tools/tools/SkillTool/SkillTool.js'
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
-import { FileEditTool } from '@claude-code/builtin-tools/tools/FileEditTool/FileEditTool.js'
-import { FileReadTool } from '@claude-code/builtin-tools/tools/FileReadTool/FileReadTool.js'
-import { FileWriteTool } from '@claude-code/builtin-tools/tools/FileWriteTool/FileWriteTool.js'
-import { GlobTool } from '@claude-code/builtin-tools/tools/GlobTool/GlobTool.js'
-import { NotebookEditTool } from '@claude-code/builtin-tools/tools/NotebookEditTool/NotebookEditTool.js'
-import { WebFetchTool } from '@claude-code/builtin-tools/tools/WebFetchTool/WebFetchTool.js'
-import { TaskStopTool } from '@claude-code/builtin-tools/tools/TaskStopTool/TaskStopTool.js'
-import { BriefTool } from '@claude-code/builtin-tools/tools/BriefTool/BriefTool.js'
-import { PollTool } from '@claude-code/builtin-tools/tools/PollTool/PollTool.js'
+import { AgentTool } from 'src/tools/AgentTool/AgentTool.js'
+import { SkillTool } from 'src/tools/SkillTool/SkillTool.js'
+import { BashTool } from 'src/tools/BashTool/BashTool.js'
+import { FileEditTool } from 'src/tools/FileEditTool/FileEditTool.js'
+import { FileReadTool } from 'src/tools/FileReadTool/FileReadTool.js'
+import { FileWriteTool } from 'src/tools/FileWriteTool/FileWriteTool.js'
+import { GlobTool } from 'src/tools/GlobTool/GlobTool.js'
+import { NotebookEditTool } from 'src/tools/NotebookEditTool/NotebookEditTool.js'
+import { WebFetchTool } from 'src/tools/WebFetchTool/WebFetchTool.js'
+import { TaskStopTool } from 'src/tools/TaskStopTool/TaskStopTool.js'
+import { BriefTool } from 'src/tools/BriefTool/BriefTool.js'
+import { PollTool } from 'src/tools/PollTool/PollTool.js'
 import { getBootstrapSession, RootSessionSlot } from './utils/sessionHost.js'
 // Dead code elimination: conditional import for ant-only / Code Mode REPL tool
 /* eslint-disable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
@@ -28,9 +28,8 @@ const replToolSessionSlot = new RootSessionSlot<{
 function getReplTool(): Tool | null {
   const slot = replToolSessionSlot.of(getBootstrapSession())
   if (slot.tool !== undefined) return slot.tool
-  const baseReplTool =
-    require('@claude-code/builtin-tools/tools/REPLTool/REPLTool.js')
-      .REPLTool as Tool | null
+  const baseReplTool = require('src/tools/REPLTool/REPLTool.js')
+    .REPLTool as Tool | null
   if (!baseReplTool) {
     slot.tool = null
     return null
@@ -42,102 +41,93 @@ function getReplTool(): Tool | null {
 // Keep SuggestBackgroundPRTool module for fork internals; never register in base pool.
 const SleepTool =
   feature('PROACTIVE') || feature('KAIROS')
-    ? require('@claude-code/builtin-tools/tools/SleepTool/SleepTool.js')
-        .SleepTool
+    ? require('src/tools/SleepTool/SleepTool.js').SleepTool
     : null
 // densable 2.1.214 EndConversation — always in base pool; isEnabled() gates
 // via GB flag + model floor + CLAUDE_CODE_ENTRYPOINT.
 /* eslint-disable @typescript-eslint/no-require-imports */
 const EndConversationTool =
-  require('@claude-code/builtin-tools/tools/EndConversationTool/EndConversationTool.js')
-    .EndConversationTool as typeof import('@claude-code/builtin-tools/tools/EndConversationTool/EndConversationTool.js').EndConversationTool
+  require('src/tools/EndConversationTool/EndConversationTool.js')
+    .EndConversationTool as typeof import('src/tools/EndConversationTool/EndConversationTool.js').EndConversationTool
 /* eslint-enable @typescript-eslint/no-require-imports */
 const cronTools = [
-  require('@claude-code/builtin-tools/tools/ScheduleCronTool/CronCreateTool.js')
-    .CronCreateTool,
-  require('@claude-code/builtin-tools/tools/ScheduleCronTool/CronDeleteTool.js')
-    .CronDeleteTool,
-  require('@claude-code/builtin-tools/tools/ScheduleCronTool/CronListTool.js')
-    .CronListTool,
+  require('src/tools/ScheduleCronTool/CronCreateTool.js').CronCreateTool,
+  require('src/tools/ScheduleCronTool/CronDeleteTool.js').CronDeleteTool,
+  require('src/tools/ScheduleCronTool/CronListTool.js').CronListTool,
 ]
 // densable `otp` ScheduleWakeup — always in base pool; call-time jKe gate
 const ScheduleWakeupTool =
-  require('@claude-code/builtin-tools/tools/ScheduleWakeupTool/ScheduleWakeupTool.js')
-    .ScheduleWakeupTool as typeof import('@claude-code/builtin-tools/tools/ScheduleWakeupTool/ScheduleWakeupTool.js').ScheduleWakeupTool
+  require('src/tools/ScheduleWakeupTool/ScheduleWakeupTool.js')
+    .ScheduleWakeupTool as typeof import('src/tools/ScheduleWakeupTool/ScheduleWakeupTool.js').ScheduleWakeupTool
 const RemoteTriggerTool = feature('AGENT_TRIGGERS_REMOTE')
-  ? require('@claude-code/builtin-tools/tools/RemoteTriggerTool/RemoteTriggerTool.js')
+  ? require('src/tools/RemoteTriggerTool/RemoteTriggerTool.js')
       .RemoteTriggerTool
   : null
 const MonitorTool = feature('MONITOR_TOOL')
-  ? require('@claude-code/builtin-tools/tools/MonitorTool/MonitorTool.js')
-      .MonitorTool
+  ? require('src/tools/MonitorTool/MonitorTool.js').MonitorTool
   : null
 // densable `eg` GetTask — always in base pool; isEnabled() is gF (violin_rosin).
-const GetTaskTool =
-  require('@claude-code/builtin-tools/tools/GetTaskTool/GetTaskTool.js')
-    .GetTaskTool as typeof import('@claude-code/builtin-tools/tools/GetTaskTool/GetTaskTool.js').GetTaskTool
+const GetTaskTool = require('src/tools/GetTaskTool/GetTaskTool.js')
+  .GetTaskTool as typeof import('src/tools/GetTaskTool/GetTaskTool.js').GetTaskTool
 const SendUserFileTool = feature('KAIROS')
-  ? require('@claude-code/builtin-tools/tools/SendUserFileTool/SendUserFileTool.js')
-      .SendUserFileTool
+  ? require('src/tools/SendUserFileTool/SendUserFileTool.js').SendUserFileTool
   : null
 const PushNotificationTool =
   feature('KAIROS') || feature('KAIROS_PUSH_NOTIFICATION')
-    ? require('@claude-code/builtin-tools/tools/PushNotificationTool/PushNotificationTool.js')
+    ? require('src/tools/PushNotificationTool/PushNotificationTool.js')
         .PushNotificationTool
     : null
 const SubscribePRTool = feature('KAIROS_GITHUB_WEBHOOKS')
-  ? require('@claude-code/builtin-tools/tools/SubscribePRTool/SubscribePRTool.js')
-      .SubscribePRTool
+  ? require('src/tools/SubscribePRTool/SubscribePRTool.js').SubscribePRTool
   : null
 /* eslint-enable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
-import { WebSearchTool } from '@claude-code/builtin-tools/tools/WebSearchTool/WebSearchTool.js'
-import { TodoWriteTool } from '@claude-code/builtin-tools/tools/TodoWriteTool/TodoWriteTool.js'
-import { ExitPlanModeV2Tool } from '@claude-code/builtin-tools/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js'
-import { ArtifactTool } from '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
-import { ClaudeDesignTool } from '@claude-code/builtin-tools/tools/ClaudeDesignTool/ClaudeDesignTool.js'
-import { DesignSyncTool } from '@claude-code/builtin-tools/tools/DesignSyncTool/DesignSyncTool.js'
-import { TestingPermissionTool } from '@claude-code/builtin-tools/tools/testing/TestingPermissionTool.js'
-import { GrepTool } from '@claude-code/builtin-tools/tools/GrepTool/GrepTool.js'
-import { TungstenTool } from '@claude-code/builtin-tools/tools/TungstenTool/TungstenTool.js'
+import { WebSearchTool } from 'src/tools/WebSearchTool/WebSearchTool.js'
+import { TodoWriteTool } from 'src/tools/TodoWriteTool/TodoWriteTool.js'
+import { ExitPlanModeV2Tool } from 'src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js'
+import { ArtifactTool } from 'src/tools/ArtifactTool/ArtifactTool.js'
+import { ClaudeDesignTool } from 'src/tools/ClaudeDesignTool/ClaudeDesignTool.js'
+import { DesignSyncTool } from 'src/tools/DesignSyncTool/DesignSyncTool.js'
+import { TestingPermissionTool } from 'src/tools/testing/TestingPermissionTool.js'
+import { GrepTool } from 'src/tools/GrepTool/GrepTool.js'
+import { TungstenTool } from 'src/tools/TungstenTool/TungstenTool.js'
 // Lazy require to break circular dependency: tools.ts -> SendMessageTool -> ... -> tools.ts
 // Official 2.1.328: TeamCreate, TeamDelete, and Config tools are retired.
 /* eslint-disable @typescript-eslint/no-require-imports */
 const getSendMessageTool = () =>
-  require('@claude-code/builtin-tools/tools/SendMessageTool/SendMessageTool.js')
-    .SendMessageTool as typeof import('@claude-code/builtin-tools/tools/SendMessageTool/SendMessageTool.js').SendMessageTool
+  require('src/tools/SendMessageTool/SendMessageTool.js')
+    .SendMessageTool as typeof import('src/tools/SendMessageTool/SendMessageTool.js').SendMessageTool
 /* eslint-enable @typescript-eslint/no-require-imports */
-import { AskUserQuestionTool } from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js'
-import { LSPTool } from '@claude-code/builtin-tools/tools/LSPTool/LSPTool.js'
-import { ListMcpResourcesTool } from '@claude-code/builtin-tools/tools/ListMcpResourcesTool/ListMcpResourcesTool.js'
-import { ReadMcpResourceTool } from '@claude-code/builtin-tools/tools/ReadMcpResourceTool/ReadMcpResourceTool.js'
-import { ReadMcpResourceDirTool } from '@claude-code/builtin-tools/tools/ReadMcpResourceDirTool/ReadMcpResourceDirTool.js'
-import { WaitForMcpServersTool } from '@claude-code/builtin-tools/tools/WaitForMcpServersTool/WaitForMcpServersTool.js'
-import { ReadNotificationsTool } from '@claude-code/builtin-tools/tools/ReadNotificationsTool/ReadNotificationsTool.js'
-import { McpTaskResumePollingTool } from '@claude-code/builtin-tools/tools/McpTaskResumePollingTool/McpTaskResumePollingTool.js'
-import { ProposeSkillsTool } from '@claude-code/builtin-tools/tools/ProposeSkillsTool/ProposeSkillsTool.js'
-import { SearchExtraToolsTool } from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/SearchExtraToolsTool.js'
-import { ExecuteTool } from '@claude-code/builtin-tools/tools/ExecuteTool/ExecuteTool.js'
-import { EnterPlanModeTool } from '@claude-code/builtin-tools/tools/EnterPlanModeTool/EnterPlanModeTool.js'
-import { EnterWorktreeTool } from '@claude-code/builtin-tools/tools/EnterWorktreeTool/EnterWorktreeTool.js'
-import { ExitWorktreeTool } from '@claude-code/builtin-tools/tools/ExitWorktreeTool/ExitWorktreeTool.js'
-import { SendFeedbackTool } from '@claude-code/builtin-tools/tools/SendFeedbackTool/SendFeedbackTool.js'
-import { OfferChromeSetupTool } from '@claude-code/builtin-tools/tools/OfferChromeSetupTool/OfferChromeSetupTool.js'
-import { ShowOnboardingRolePickerTool } from '@claude-code/builtin-tools/tools/ShowOnboardingRolePickerTool/ShowOnboardingRolePickerTool.js'
-import { ProjectsTool } from '@claude-code/builtin-tools/tools/ProjectsTool/ProjectsTool.js'
+import { AskUserQuestionTool } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js'
+import { LSPTool } from 'src/tools/LSPTool/LSPTool.js'
+import { ListMcpResourcesTool } from 'src/tools/ListMcpResourcesTool/ListMcpResourcesTool.js'
+import { ReadMcpResourceTool } from 'src/tools/ReadMcpResourceTool/ReadMcpResourceTool.js'
+import { ReadMcpResourceDirTool } from 'src/tools/ReadMcpResourceDirTool/ReadMcpResourceDirTool.js'
+import { WaitForMcpServersTool } from 'src/tools/WaitForMcpServersTool/WaitForMcpServersTool.js'
+import { ReadNotificationsTool } from 'src/tools/ReadNotificationsTool/ReadNotificationsTool.js'
+import { McpTaskResumePollingTool } from 'src/tools/McpTaskResumePollingTool/McpTaskResumePollingTool.js'
+import { ProposeSkillsTool } from 'src/tools/ProposeSkillsTool/ProposeSkillsTool.js'
+import { SearchExtraToolsTool } from 'src/tools/SearchExtraToolsTool/SearchExtraToolsTool.js'
+import { ExecuteTool } from 'src/tools/ExecuteTool/ExecuteTool.js'
+import { EnterPlanModeTool } from 'src/tools/EnterPlanModeTool/EnterPlanModeTool.js'
+import { EnterWorktreeTool } from 'src/tools/EnterWorktreeTool/EnterWorktreeTool.js'
+import { ExitWorktreeTool } from 'src/tools/ExitWorktreeTool/ExitWorktreeTool.js'
+import { SendFeedbackTool } from 'src/tools/SendFeedbackTool/SendFeedbackTool.js'
+import { OfferChromeSetupTool } from 'src/tools/OfferChromeSetupTool/OfferChromeSetupTool.js'
+import { ShowOnboardingRolePickerTool } from 'src/tools/ShowOnboardingRolePickerTool/ShowOnboardingRolePickerTool.js'
+import { ProjectsTool } from 'src/tools/ProjectsTool/ProjectsTool.js'
 import { ShareOnboardingGuideTool } from './commands/team-onboarding/shareOnboardingGuide.js'
 // densable ikw — always in the base pool; isEnabled() gates via GB + session + Ktr
-const ProposeGoalTool =
-  require('@claude-code/builtin-tools/tools/ProposeGoalTool/ProposeGoalTool.js')
-    .ProposeGoalTool as typeof import('@claude-code/builtin-tools/tools/ProposeGoalTool/ProposeGoalTool.js').ProposeGoalTool
-import { TaskCreateTool } from '@claude-code/builtin-tools/tools/TaskCreateTool/TaskCreateTool.js'
-import { TaskGetTool } from '@claude-code/builtin-tools/tools/TaskGetTool/TaskGetTool.js'
-import { TaskUpdateTool } from '@claude-code/builtin-tools/tools/TaskUpdateTool/TaskUpdateTool.js'
-import { TaskListTool } from '@claude-code/builtin-tools/tools/TaskListTool/TaskListTool.js'
+const ProposeGoalTool = require('src/tools/ProposeGoalTool/ProposeGoalTool.js')
+  .ProposeGoalTool as typeof import('src/tools/ProposeGoalTool/ProposeGoalTool.js').ProposeGoalTool
+import { TaskCreateTool } from 'src/tools/TaskCreateTool/TaskCreateTool.js'
+import { TaskGetTool } from 'src/tools/TaskGetTool/TaskGetTool.js'
+import { TaskUpdateTool } from 'src/tools/TaskUpdateTool/TaskUpdateTool.js'
+import { TaskListTool } from 'src/tools/TaskListTool/TaskListTool.js'
 import { isSearchExtraToolsEnabledOptimistic } from './utils/searchExtraTools.js'
 import { isTodoV2Enabled } from './utils/tasks.js'
-import { ReportFindingsTool } from '@claude-code/builtin-tools/tools/ReportFindingsTool/ReportFindingsTool.js'
-import { ObserverReportTool } from '@claude-code/builtin-tools/tools/ObserverReportTool/ObserverReportTool.js'
-import { SYNTHETIC_OUTPUT_TOOL_NAME } from '@claude-code/builtin-tools/tools/SyntheticOutputTool/SyntheticOutputTool.js'
+import { ReportFindingsTool } from 'src/tools/ReportFindingsTool/ReportFindingsTool.js'
+import { ObserverReportTool } from 'src/tools/ObserverReportTool/ObserverReportTool.js'
+import { SYNTHETIC_OUTPUT_TOOL_NAME } from 'src/tools/SyntheticOutputTool/SyntheticOutputTool.js'
 export {
   ALL_AGENT_DISALLOWED_TOOLS,
   CUSTOM_AGENT_DISALLOWED_TOOLS,
@@ -148,12 +138,10 @@ import { feature } from 'bun:bundle'
 // Dead code elimination: conditional import for OVERFLOW_TEST_TOOL
 /* eslint-disable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
 const OverflowTestTool = feature('OVERFLOW_TEST_TOOL')
-  ? require('@claude-code/builtin-tools/tools/OverflowTestTool/OverflowTestTool.js')
-      .OverflowTestTool
+  ? require('src/tools/OverflowTestTool/OverflowTestTool.js').OverflowTestTool
   : null
 const WebBrowserTool = feature('WEB_BROWSER_TOOL')
-  ? require('@claude-code/builtin-tools/tools/WebBrowserTool/WebBrowserTool.js')
-      .WebBrowserTool
+  ? require('src/tools/WebBrowserTool/WebBrowserTool.js').WebBrowserTool
   : null
 /** densable COORDINATOR_MODE env gate — avoid `.isCoordinatorMode` on a possibly-incomplete require(). */
 function isCoordinatorModeActive(): boolean {
@@ -162,20 +150,19 @@ function isCoordinatorModeActive(): boolean {
     : false
 }
 const SnipTool = feature('HISTORY_SNIP')
-  ? require('@claude-code/builtin-tools/tools/SnipTool/SnipTool.js').SnipTool
+  ? require('src/tools/SnipTool/SnipTool.js').SnipTool
   : null
 const DiscoverSkillsTool = feature('EXPERIMENTAL_SKILL_SEARCH')
-  ? require('@claude-code/builtin-tools/tools/DiscoverSkillsTool/DiscoverSkillsTool.js')
+  ? require('src/tools/DiscoverSkillsTool/DiscoverSkillsTool.js')
       .DiscoverSkillsTool
   : null
 const ReviewArtifactTool = feature('REVIEW_ARTIFACT')
-  ? require('@claude-code/builtin-tools/tools/ReviewArtifactTool/ReviewArtifactTool.js')
+  ? require('src/tools/ReviewArtifactTool/ReviewArtifactTool.js')
       .ReviewArtifactTool
   : null
 // densable 2.1.224 #7: wire ListAgents (alias ListPeers). Path stays ListPeersTool/.
 const ListPeersTool = feature('UDS_INBOX')
-  ? require('@claude-code/builtin-tools/tools/ListPeersTool/ListPeersTool.js')
-      .ListAgentsTool
+  ? require('src/tools/ListPeersTool/ListPeersTool.js').ListAgentsTool
   : null
 const WorkflowTool = feature('WORKFLOW_SCRIPTS')
   ? require('./workflow/wiring.js').createWorkflowToolCore()
@@ -202,7 +189,7 @@ import {
   REPL_TOOL_NAME,
   REPL_ONLY_TOOLS,
   isReplModeEnabled,
-} from '@claude-code/builtin-tools/tools/REPLTool/constants.js'
+} from 'src/tools/REPLTool/constants.js'
 import {
   CODE_MODE_ONLY_TOOLS,
   hideCodeModeOnlyTools,
@@ -219,7 +206,7 @@ export { CODE_MODE_ONLY_TOOLS, REPL_ONLY_TOOLS }
 const getPowerShellTool = () => {
   if (!isPowerShellToolEnabled()) return null
   return (
-    require('@claude-code/builtin-tools/tools/PowerShellTool/PowerShellTool.js') as typeof import('@claude-code/builtin-tools/tools/PowerShellTool/PowerShellTool.js')
+    require('src/tools/PowerShellTool/PowerShellTool.js') as typeof import('src/tools/PowerShellTool/PowerShellTool.js')
   ).PowerShellTool
 }
 /* eslint-enable @typescript-eslint/no-require-imports */

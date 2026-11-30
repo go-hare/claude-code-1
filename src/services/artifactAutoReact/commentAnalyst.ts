@@ -20,12 +20,12 @@ import {
 } from '../../utils/sessionSpawnCaps.js'
 import { asSystemPrompt } from '../../utils/systemPromptType.js'
 import { createAgentId } from '../../utils/uuid.js'
-import { ARTIFACT_TOOL_NAME } from '@claude-code/builtin-tools/tools/ArtifactTool/prompt.js'
+import { ARTIFACT_TOOL_NAME } from 'src/tools/ArtifactTool/prompt.js'
 import {
   COMMENT_ANALYST_AGENT,
   COMMENT_ANALYST_AGENT_TYPE,
   COMMENT_ANALYST_BRIEF_HEADER,
-} from '@claude-code/builtin-tools/tools/AgentTool/built-in/commentThreadAnalyst.js'
+} from 'src/tools/AgentTool/built-in/commentThreadAnalyst.js'
 import { logForDebugging } from '../../utils/debug.js'
 import type { ArtifactComment, ArtifactThread } from './commentRead.js'
 import { getNztHost } from './nzt.js'
@@ -154,9 +154,7 @@ export async function spawnCommentThreadAnalyst(
   const prompt = `Analyze artifact comment thread ${input.thread.id} on artifact ${input.url} (triggering comment id ${input.triggerComment.id}). Follow your workflow and output the analysis brief.`
   let detachAbort = (): void => {}
   try {
-    const { runAgent } = await import(
-      '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
-    )
+    const { runAgent } = await import('src/tools/AgentTool/runAgent.js')
     const tools = hostCtx.options.tools ?? []
     const linked =
       input.signal !== undefined

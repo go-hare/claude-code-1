@@ -44,8 +44,8 @@ import {
   buildGhStandinNoteTag,
   formatGhStandinNote,
 } from './utils/agentProxy/ghStandin.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { POWERSHELL_TOOL_NAME } from '@claude-code/builtin-tools/tools/PowerShellTool/toolName.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
 import { isPowerShellToolEnabled } from './utils/shell/shellToolUtils.js'
 
 export const MAX_STATUS_CHARS = 2000

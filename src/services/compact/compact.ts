@@ -16,9 +16,9 @@ import type { QuerySource } from '../../constants/querySource.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type { Tool, ToolUseContext } from '../../Tool.js'
 import type { LocalAgentTaskState } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
-import { FileReadTool } from '@claude-code/builtin-tools/tools/FileReadTool/FileReadTool.js'
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/prompt.js'
-import { SearchExtraToolsTool } from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/SearchExtraToolsTool.js'
+import { FileReadTool } from 'src/tools/FileReadTool/FileReadTool.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
+import { SearchExtraToolsTool } from 'src/tools/SearchExtraToolsTool/SearchExtraToolsTool.js'
 import type { AgentId } from '../../types/ids.js'
 import type {
   AssistantMessage,
@@ -1298,7 +1298,7 @@ export async function compactConversation(
     if (endedAppState.endedByModel) {
       const { END_CONVERSATION_SESSION_ENDED_MESSAGE } =
         // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('@claude-code/builtin-tools/tools/EndConversationTool/prompt.js') as typeof import('@claude-code/builtin-tools/tools/EndConversationTool/prompt.js')
+        require('src/tools/EndConversationTool/prompt.js') as typeof import('src/tools/EndConversationTool/prompt.js')
       throw new Error(END_CONVERSATION_SESSION_ENDED_MESSAGE)
     }
 

@@ -24,7 +24,7 @@ import type {
   InstalledApp,
   FrontmostAppInfo,
 } from './types.js'
-import { listWindows } from '../win32/windowEnum.js'
+import { listWindows } from '@ant/computer-use-swift/win32/windowEnum'
 import { detectAppType, openWithController } from '../win32/appDispatcher.js'
 import {
   markBound,

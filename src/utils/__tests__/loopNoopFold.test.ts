@@ -8,7 +8,7 @@ mock.module('src/services/analytics/index.js', analyticsMock)
 mock.module('src/utils/debug.js', debugMock)
 
 import type { Message } from '../../types/message.js'
-import { SCHEDULE_WAKEUP_TOOL_NAME } from '@claude-code/builtin-tools/tools/ScheduleWakeupTool/constants.js'
+import { SCHEDULE_WAKEUP_TOOL_NAME } from 'src/tools/ScheduleWakeupTool/constants.js'
 import {
   analyzeLoopNoopSpan,
   appendLoopWakeupMessages,

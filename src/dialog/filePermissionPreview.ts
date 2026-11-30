@@ -3,12 +3,12 @@
  * Reuses tip withhold helpers; no invent of remote fetch beyond remoteOldContent arg.
  */
 import { basename, relative } from 'path'
-import { FileEditTool } from '@claude-code/builtin-tools/tools/FileEditTool/FileEditTool.js'
-import { FileReadTool } from '@claude-code/builtin-tools/tools/FileReadTool/FileReadTool.js'
-import { FileWriteTool } from '@claude-code/builtin-tools/tools/FileWriteTool/FileWriteTool.js'
-import { GlobTool } from '@claude-code/builtin-tools/tools/GlobTool/GlobTool.js'
-import { GrepTool } from '@claude-code/builtin-tools/tools/GrepTool/GrepTool.js'
-import { NotebookEditTool } from '@claude-code/builtin-tools/tools/NotebookEditTool/NotebookEditTool.js'
+import { FileEditTool } from 'src/tools/FileEditTool/FileEditTool.js'
+import { FileReadTool } from 'src/tools/FileReadTool/FileReadTool.js'
+import { FileWriteTool } from 'src/tools/FileWriteTool/FileWriteTool.js'
+import { GlobTool } from 'src/tools/GlobTool/GlobTool.js'
+import { GrepTool } from 'src/tools/GrepTool/GrepTool.js'
+import { NotebookEditTool } from 'src/tools/NotebookEditTool/NotebookEditTool.js'
 import type { ToolUseConfirm } from '../components/permissions/PermissionRequest.js'
 import {
   evaluateEditContentWithhold,

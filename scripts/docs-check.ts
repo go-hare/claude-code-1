@@ -95,10 +95,15 @@ const publishedFiles = navPages
 
 // ── 2 & 3. 路径与行号引用 ───────────────────────────────────────
 const PATH_REF =
-  /`((?:src|packages|scripts|tests|vendor)\/[A-Za-z0-9_@./-]*?)(?::(\d+)(?:-\d+)?)?`/g
+  /`((?:src|packages|scripts|tests|vendor)\/[A-Za-z0-9_@./-]*?)(?::(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*))?`/g
 
 const deadPaths = new Map<string, Set<string>>()
-const badLines: Array<{ ref: string; actual: number; file: string }> = []
+const badLines: Array<{
+  ref: string
+  actual: number
+  reason: string
+  file: string
+}> = []
 let refCount = 0
 
 for (const file of publishedFiles) {
@@ -106,21 +111,38 @@ for (const file of publishedFiles) {
   for (const match of text.matchAll(PATH_REF)) {
     refCount++
     const path = match[1].replace(/\/$/, '')
-    const line = match[2]
+    const lineSpec = match[2]
     if (!existsSync(path)) {
       if (KNOWN_ABSENT.has(path)) continue
       if (!deadPaths.has(path)) deadPaths.set(path, new Set())
       deadPaths.get(path)?.add(file)
       continue
     }
-    if (!line) continue
+    if (!lineSpec) continue
     const contents = await Bun.file(path)
       .text()
       .catch(() => null)
     if (contents === null) continue // 目录带行号，跳过
     const total = contents.split('\n').length
-    if (Number(line) > total)
-      badLines.push({ ref: `${path}:${line}`, actual: total, file })
+    for (const segment of lineSpec.split(',')) {
+      const endpoints = segment.split('-').map(Number)
+      const hasNonPositive = endpoints.some(n => n < 1)
+      const hasOverflow = endpoints.some(n => n > total)
+      const isInverted = endpoints.length === 2 && endpoints[0]! > endpoints[1]!
+      if (hasNonPositive || hasOverflow || isInverted) {
+        const reason = hasNonPositive
+          ? '行号须 >= 1'
+          : isInverted
+            ? '行号范围倒序'
+            : `该文件仅 ${total} 行`
+        badLines.push({
+          ref: `${path}:${segment}`,
+          actual: total,
+          reason,
+          file,
+        })
+      }
+    }
   }
 }
 
@@ -146,9 +168,9 @@ for (const [path, files] of [...deadPaths].sort()) {
   for (const file of files) log(`          ← ${file}`)
 }
 
-log(`[3] 越界的行号引用: ${badLines.length}`)
-for (const { ref, actual, file } of badLines) {
-  log(`      ✗ ${ref} (该文件仅 ${actual} 行) ← ${file}`)
+log(`[3] 无效或越界的行号引用: ${badLines.length}`)
+for (const { ref, reason, file } of badLines) {
+  log(`      ✗ ${ref} (${reason}) ← ${file}`)
 }
 
 log(`[4] 未收录进导航的文档: ${orphans.length}（不计为失败）`)

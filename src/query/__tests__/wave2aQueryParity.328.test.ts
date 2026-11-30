@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { BriefTool } from '../../../packages/builtin-tools/src/tools/BriefTool/BriefTool.js'
+import { BriefTool } from '../../../src/tools/BriefTool/BriefTool.js'
 import {
   getPrecomputeArmThreshold,
   getScalarPrecomputeBufferFraction,

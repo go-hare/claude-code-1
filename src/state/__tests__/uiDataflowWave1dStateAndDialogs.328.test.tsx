@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { readFileSync } from 'fs';
 import { join } from 'path';
+import { readMainSourceTree } from '../../cli/__tests__/readMainSourceTree.js';
 import React, { useEffect } from 'react';
 import { PassThrough } from 'stream';
 import { Box, ModalContext, TerminalSizeContext, Text, wrappedRender as render } from '@anthropic/ink';
@@ -147,7 +148,7 @@ describe('Wave 1D Domain 1: Root state, contexts, notifications, sessionRestore 
   });
 
   test('P0-D1-3 & P1-D1-7: all main.tsx launchRepl sites use launchReplWithAgentsHandoff and replLauncher calls markSessionExiting', () => {
-    const mainSrc = readFileSync(join(ROOT, 'src/main.tsx'), 'utf8');
+    const mainSrc = readMainSourceTree();
     const directCalls = mainSrc.match(/await launchRepl\(/g) ?? [];
     const handoffCalls = mainSrc.match(/await launchReplWithAgentsHandoff\(/g) ?? [];
     expect(directCalls.length).toBe(1);
@@ -181,7 +182,7 @@ describe('Wave 1D Domain 1: Root state, contexts, notifications, sessionRestore 
     expect(computeShowMessageTimestamps({ showMessageTimestamps: true })).toBe(true);
     expect(computeShowMessageTimestamps({ showMessageTimestamps: false })).toBe(false);
 
-    const mainSrc = readFileSync(join(ROOT, 'src/main.tsx'), 'utf8');
+    const mainSrc = readMainSourceTree();
     expect(mainSrc).toContain('awaySummaryEnabled: computeAwaySummaryEnabled(initialSettings)');
     expect(mainSrc).toContain('showMessageTimestamps: computeShowMessageTimestamps(initialSettings)');
   });
@@ -695,10 +696,10 @@ describe('Wave 1D Domain 4: Dialogs, permissions, focus arbitration & CustomSele
     expect(launchersSrc).toContain('root.handoffAltScreen()');
     expect(launchersSrc).toContain("type: 'agents'");
 
-    const mainSrc = readFileSync(join(ROOT, 'src/main.tsx'), 'utf8');
+    const mainSrc = readMainSourceTree();
     expect(mainSrc).toContain('const handleAgentsHandoffResult = async');
     expect(mainSrc).toContain('const resumeChooserResult = await launchResumeChooser(');
-    expect(mainSrc).toContain('await handleAgentsHandoffResult(resumeChooserResult);');
+    expect(mainSrc).toContain('await handleAgentsHandoffResult(resumeChooserResult)');
 
     // Runtime check: invoking the wired onOpenAgents callback hands off alt screen,
     // unmounts the root, and resolves launchResumeChooser to { type: 'agents', ... }

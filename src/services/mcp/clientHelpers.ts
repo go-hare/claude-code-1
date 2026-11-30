@@ -3,10 +3,6 @@ import type {
   ContentBlockParam,
   MessageParam,
 } from '@anthropic-ai/sdk/resources/index.mjs'
-import {
-  MAX_LOADED_MCP_DESCRIPTION_LENGTH as PKG_MAX_LOADED_MCP_DESCRIPTION_LENGTH,
-  MAX_MCP_DESCRIPTION_LENGTH as PKG_MAX_MCP_DESCRIPTION_LENGTH,
-} from '@claude-code/mcp-client'
 import type { ChildProcess } from 'child_process'
 import { spawn } from 'child_process'
 import { join } from 'path'
@@ -68,13 +64,12 @@ export const DEFAULT_MCP_TOOL_TIMEOUT_MS = 100_000_000
 /**
  * Cap on MCP tool descriptions and server instructions sent up front (4096).
  */
-export const MAX_MCP_DESCRIPTION_LENGTH = PKG_MAX_MCP_DESCRIPTION_LENGTH
+export const MAX_MCP_DESCRIPTION_LENGTH = 4096
 
 /**
  * Cap on MCP tool descriptions loaded through tool search (16384).
  */
-export const MAX_LOADED_MCP_DESCRIPTION_LENGTH =
-  PKG_MAX_LOADED_MCP_DESCRIPTION_LENGTH
+export const MAX_LOADED_MCP_DESCRIPTION_LENGTH = 16384
 
 /**
  * SEA 325 `Pne(isLoaded = false)` — resolve description cap with env override.

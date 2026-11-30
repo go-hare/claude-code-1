@@ -1,4 +1,4 @@
-import { POWERSHELL_TOOL_NAME } from '@claude-code/builtin-tools/tools/PowerShellTool/toolName.js';
+import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js';
 import { isClassifierNotApprovable } from '../../../dialog/classifierVeto.js';
 import type { PermissionUpdate } from '../../../utils/permissions/PermissionUpdateSchema.js';
 import { shouldShowAlwaysAllowOptions } from '../../../utils/permissions/permissionsLoader.js';

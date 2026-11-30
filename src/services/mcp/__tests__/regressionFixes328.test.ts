@@ -3,13 +3,13 @@ import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ArtifactTool } from '../../../../packages/builtin-tools/src/tools/ArtifactTool/ArtifactTool.js'
+import { ArtifactTool } from '../../../../src/tools/ArtifactTool/ArtifactTool.js'
 import {
   buildNewArtifactOrgApprovalSurfaceOpts,
   checkNewArtifactOrgApprovalSurface,
   consumeApprovedPublishSourcePin,
   recordApprovedPublishSourcePin,
-} from '../../../../packages/builtin-tools/src/tools/ArtifactTool/permissions.js'
+} from '../../../../src/tools/ArtifactTool/permissions.js'
 import { hasPermissionsToUseTool } from '../../../utils/permissions/permissions.js'
 import { runToolUse } from '../../tools/toolExecution.js'
 import {

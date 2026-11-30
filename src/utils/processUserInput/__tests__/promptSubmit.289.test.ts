@@ -180,10 +180,12 @@ describe('densable 2.1.289 Unn CLt/vLt/Ios/RNe', () => {
     expect(processUserInput).toContain('applyPromptSubmitProceeds')
     expect(processUserInput).toContain('PROMPT_SUBMIT_MENTION_TYPES')
     expect(processUserInput).toContain('inputMentionsOnly')
-    const attachments = readFileSync(
-      join(ROOT, 'src/utils/attachments.ts'),
-      'utf8',
-    )
+    const attachments = [
+      'src/utils/attachments.ts',
+      'src/utils/attachments/types.ts',
+    ]
+      .map(rel => readFileSync(join(ROOT, rel), 'utf8'))
+      .join('\n')
     expect(attachments).toContain('inputMentionsOnly?: boolean')
     const deferred = readFileSync(
       join(ROOT, 'src/hooks/useDeferredHookMessages.ts'),
@@ -200,10 +202,12 @@ describe('densable 2.1.289 Unn CLt/vLt/Ios/RNe', () => {
     expect(fillHost).toContain('createHeldPressStore')
     expect(fillHost).toContain('heldPressCount')
     expect(fillHost).toContain('holdDrawing')
-    const permissions = readFileSync(
-      join(ROOT, 'src/utils/permissions/permissions.ts'),
-      'utf8',
-    )
+    const permissions = [
+      'src/utils/permissions/permissions.ts',
+      'src/utils/permissions/permissionEvaluator.ts',
+    ]
+      .map(rel => readFileSync(join(ROOT, rel), 'utf8'))
+      .join('\n')
     expect(permissions).toContain(
       'hookAllowVouch: context.hookAllowVouched === true',
     )

@@ -10,9 +10,9 @@
 import {
   getFirstWordPrefix,
   getSimpleCommandPrefix,
-} from '@claude-code/builtin-tools/tools/BashTool/bashPermissions.js'
-import { BASH_TOOL_NAME } from '@claude-code/builtin-tools/tools/BashTool/toolName.js'
-import { shouldUseSandbox } from '@claude-code/builtin-tools/tools/BashTool/shouldUseSandbox.js'
+} from 'src/tools/BashTool/bashPermissions.js'
+import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
+import { shouldUseSandbox } from 'src/tools/BashTool/shouldUseSandbox.js'
 import { extractOutputRedirections } from '../utils/bash/commands.js'
 import { extractRules } from '../utils/permissions/PermissionUpdate.js'
 import type { PermissionUpdate } from '../types/permissions.js'

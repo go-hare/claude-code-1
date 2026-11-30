@@ -17,7 +17,7 @@ import { extractTag, isCompactBoundaryMessage } from '../messages.js'
 import { getUserType } from '../sessionPaths.js'
 import { jsonParse } from '../slowOperations.js'
 import type { ContentReplacementRecord } from '../toolResultStorage.js'
-import { REPL_TOOL_NAME } from '@claude-code/builtin-tools/tools/REPLTool/constants.js'
+import { REPL_TOOL_NAME } from 'src/tools/REPLTool/constants.js'
 import { type UUID, randomUUID } from 'crypto'
 import { readFile } from 'fs/promises'
 import { basename, join, resolve } from 'path'
@@ -422,7 +422,7 @@ function getFallbackStripTools(): readonly StripForStorageTool[] {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { FileWriteTool } =
-      require('@claude-code/builtin-tools/tools/FileWriteTool/FileWriteTool.js') as {
+      require('src/tools/FileWriteTool/FileWriteTool.js') as {
         FileWriteTool?: StripForStorageTool
       }
     return FileWriteTool ? [FileWriteTool] : []

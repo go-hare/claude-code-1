@@ -21,14 +21,14 @@ import {
 import * as contextCollapsePersistModule from '../services/contextCollapse/persist.js'
 import * as restoreGoalModule from '../services/goal/restoreGoalFromTranscript.js'
 import type { AppState } from '../state/AppState.js'
-import type { AgentColorName } from '@claude-code/builtin-tools/tools/AgentTool/agentColorManager.js'
+import type { AgentColorName } from 'src/tools/AgentTool/agentColorManager.js'
 import {
   type AgentDefinition,
   type AgentDefinitionsResult,
   getActiveAgentsFromList,
   getAgentDefinitionsWithOverrides,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
-import { TODO_WRITE_TOOL_NAME } from '@claude-code/builtin-tools/tools/TodoWriteTool/constants.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
+import { TODO_WRITE_TOOL_NAME } from 'src/tools/TodoWriteTool/constants.js'
 import { asSessionId } from '../types/ids.js'
 import type {
   AttributionSnapshotMessage,

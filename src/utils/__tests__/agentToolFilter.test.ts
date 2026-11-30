@@ -86,9 +86,7 @@ describe('AC11b: layer 2 fork-path filter integration semantics', () => {
     const fs = await import('node:fs')
     const path = await import('node:path')
     // Resolve relative to the test worker's cwd, which is the project root.
-    const file = path.resolve(
-      'packages/builtin-tools/src/tools/AgentTool/AgentTool.tsx',
-    )
+    const file = path.resolve('src/tools/AgentTool/AgentTool.tsx')
     const src = fs.readFileSync(file, 'utf8')
     expect(src).toContain(
       'filterParentToolsForFork(toolUseContext.options.tools)',
@@ -98,9 +96,7 @@ describe('AC11b: layer 2 fork-path filter integration semantics', () => {
   test('resumeAgent.ts resumed-fork path uses filterParentToolsForFork', async () => {
     const fs = await import('node:fs')
     const path = await import('node:path')
-    const file = path.resolve(
-      'packages/builtin-tools/src/tools/AgentTool/resumeAgent.ts',
-    )
+    const file = path.resolve('src/tools/AgentTool/resumeAgent.ts')
     const src = fs.readFileSync(file, 'utf8')
     expect(src).toContain(
       'filterParentToolsForFork(toolUseContext.options.tools)',

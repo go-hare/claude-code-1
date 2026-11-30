@@ -76,17 +76,11 @@ describe('densable 2.1.223 #5 invisible Unicode + TAB display', () => {
 
   test('Bash/PowerShell UI wire replaceHiddenControlChars for permission display', () => {
     const bashUi = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/BashTool/UI.tsx',
-      ),
+      join(import.meta.dir, '../../../src/tools/BashTool/UI.tsx'),
       'utf8',
     )
     const psUi = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/PowerShellTool/UI.tsx',
-      ),
+      join(import.meta.dir, '../../../src/tools/PowerShellTool/UI.tsx'),
       'utf8',
     )
     expect(bashUi).toContain('replaceHiddenControlChars')
@@ -95,10 +89,7 @@ describe('densable 2.1.223 #5 invisible Unicode + TAB display', () => {
 
   test('Monitor schema eHe + permission UI Jg display (densable gold)', () => {
     const monitor = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/MonitorTool/MonitorTool.tsx',
-      ),
+      join(import.meta.dir, '../../../src/tools/MonitorTool/MonitorTool.tsx'),
       'utf8',
     )
     const monitorUi = readFileSync(

@@ -12,11 +12,11 @@ import {
   hasBriefRepliedInTurn,
   markBriefRepliedInTurn,
   shouldSuppressDuplicateBriefReply,
-} from '../../../packages/builtin-tools/src/tools/BriefTool/BriefTool.js'
+} from '../../../src/tools/BriefTool/BriefTool.js'
 import {
   isScheduledOrLoopSkillExecution,
   skillDeclaresAllowedToolsOrHooks,
-} from '../../../packages/builtin-tools/src/tools/SkillTool/SkillTool.js'
+} from '../../../src/tools/SkillTool/SkillTool.js'
 import {
   getInlinePlugins,
   getOriginalCwd,

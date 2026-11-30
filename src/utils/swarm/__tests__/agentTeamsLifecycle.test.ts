@@ -169,16 +169,16 @@ describe('Agent Teams lifecycle', () => {
     process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = '1'
     try {
       const { spawnTeammate } = await import(
-        '@claude-code/builtin-tools/tools/shared/spawnMultiAgent.js'
+        'src/tools/shared/spawnMultiAgent.js'
       )
       const { TaskCreateTool } = await import(
-        '@claude-code/builtin-tools/tools/TaskCreateTool/TaskCreateTool.js'
+        'src/tools/TaskCreateTool/TaskCreateTool.js'
       )
       const { TaskUpdateTool } = await import(
-        '@claude-code/builtin-tools/tools/TaskUpdateTool/TaskUpdateTool.js'
+        'src/tools/TaskUpdateTool/TaskUpdateTool.js'
       )
       const { SendMessageTool } = await import(
-        '@claude-code/builtin-tools/tools/SendMessageTool/SendMessageTool.js'
+        'src/tools/SendMessageTool/SendMessageTool.js'
       )
 
       const initialized = await initializeSessionTeam({

@@ -13,7 +13,7 @@ import type {
   MCPServerConnection,
 } from '../types.js'
 import type { AppState } from '../../../state/AppState.js'
-import type { MCPProgress } from '@claude-code/builtin-tools/tools/MCPTool/MCPTool.js'
+import type { MCPProgress } from 'src/tools/MCPTool/MCPTool.js'
 import { createAbortController } from '../../../utils/abortController.js'
 import { detectCodeIndexingFromMcpServerName } from '../../../utils/codeIndexing.js'
 import { TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../../utils/errors.js'

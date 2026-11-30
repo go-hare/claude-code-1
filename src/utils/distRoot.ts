@@ -6,7 +6,7 @@ import * as path from 'path'
  *
  * Works across all build layouts:
  * - Single-file: dist/cli.js → dist/
- * - Code-split:  dist/chunks/chunk-xxx.js → dist/
+ * - Code-split:  dist/chunk-xxx.js → dist/
  * - Dev mode:    src/utils/distRoot.ts → <project_root>/
  */
 const __filename = fileURLToPath(import.meta.url)

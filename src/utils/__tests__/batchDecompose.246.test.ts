@@ -190,14 +190,11 @@ describe('#38 QOs/qXe/eHr/Qzr + r6 + no default copy (2.1.246)', () => {
     expect(gold).toContain('NOT jh. No Batch* in xGo')
     expect(gold).toContain('.reassemble(         = 1')
 
-    const builtin = join(import.meta.dir, '../../../packages/builtin-tools')
+    const toolsDir = join(import.meta.dir, '../../tools')
     const tree = src('../../Tool.ts')
     expect(tree).toContain('export function isBatchTool(')
     expect(
-      readFileSync(
-        join(builtin, 'src/tools/FileReadTool/FileReadTool.ts'),
-        'utf8',
-      ),
+      readFileSync(join(toolsDir, 'FileReadTool/FileReadTool.ts'), 'utf8'),
     ).not.toContain('underlyingV1ToolName')
   })
 

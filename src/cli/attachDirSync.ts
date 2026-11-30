@@ -22,14 +22,16 @@ import {
 } from 'src/services/analytics/index.js'
 import { isHostedServeDialogsEnabled } from './violinWood.js'
 import {
-  attachLaptopDirSyncSession,
   CLOUD_SYNC_CONSENT_DEFAULT,
   CLOUD_SYNC_CONSENT_KIND,
   CLOUD_SYNC_CONSENT_RESULTS,
   dirSyncConsentCopy,
   type HeadlessCloudDialogs,
+} from './cloudSession/consentAndDialogs.js'
+import {
+  attachLaptopDirSyncSession,
   remoteFileMode,
-} from './cloudSession.js'
+} from './cloudSession/dirSyncAndBridge.js'
 
 /** gold `Tqe` @182142275 — HIPAA / retention refuse line. */
 export const ATTACH_SYNC_COMPLIANCE_LINE =

@@ -33,8 +33,8 @@ import {
 } from '../../../../tests/mocks/file-system'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import * as realMessageQueueManager from '../../messageQueueManager.js'
-import * as realRunAgent from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
-import * as realAgentUI from '@claude-code/builtin-tools/tools/AgentTool/UI.js'
+import * as realRunAgent from 'src/tools/AgentTool/runAgent.js'
+import * as realAgentUI from 'src/tools/AgentTool/UI.js'
 
 // Snapshot BEFORE mock — Bun mock.module is process-global last-write-wins.
 // Leaving feature('KAIROS') permanently true makes SleepTool (and other
@@ -135,10 +135,7 @@ function runAgentMock() {
     },
   }
 }
-mock.module(
-  '@claude-code/builtin-tools/tools/AgentTool/runAgent.js',
-  runAgentMock,
-)
+mock.module('src/tools/AgentTool/runAgent.js', runAgentMock)
 
 function agentUiMock() {
   if (!useSlashCommandMocks) {
@@ -160,7 +157,7 @@ function agentUiMock() {
     userFacingNameBackgroundColor: () => 'gray',
   }
 }
-mock.module('@claude-code/builtin-tools/tools/AgentTool/UI.js', agentUiMock)
+mock.module('src/tools/AgentTool/UI.js', agentUiMock)
 
 mock.module('../../messageQueueManager', createMessageQueueManagerMock)
 mock.module('../../messageQueueManager.js', createMessageQueueManagerMock)
@@ -169,10 +166,10 @@ mock.module('src/utils/messageQueueManager.js', createMessageQueueManagerMock)
 afterAll(() => {
   useSlashCommandMocks = false
   popSlashFeature?.()
-  mock.module('@claude-code/builtin-tools/tools/AgentTool/runAgent.js', () => ({
+  mock.module('src/tools/AgentTool/runAgent.js', () => ({
     ...runAgentSnap,
   }))
-  mock.module('@claude-code/builtin-tools/tools/AgentTool/UI.js', () => ({
+  mock.module('src/tools/AgentTool/UI.js', () => ({
     ...agentUiSnap,
   }))
   mock.module('../../messageQueueManager', () => ({ ...mqmSnap }))

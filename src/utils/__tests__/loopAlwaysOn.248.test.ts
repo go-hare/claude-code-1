@@ -58,13 +58,13 @@ describe('loop always-on 248 #46', () => {
   test('ScheduleWakeup prompt has no GB call and ScheduleWakeupTool sets shouldDefer: false (2.1.331)', async () => {
     const txSrc = await Bun.file(
       new URL(
-        '../../../packages/builtin-tools/src/tools/SearchExtraToolsTool/prompt.ts',
+        '../../../src/tools/SearchExtraToolsTool/prompt.ts',
         import.meta.url,
       ),
     ).text()
     const wakeupPromptSrc = await Bun.file(
       new URL(
-        '../../../packages/builtin-tools/src/tools/ScheduleWakeupTool/prompt.ts',
+        '../../../src/tools/ScheduleWakeupTool/prompt.ts',
         import.meta.url,
       ),
     ).text()
@@ -77,10 +77,10 @@ describe('loop always-on 248 #46', () => {
     )
 
     const { isDeferredTool } = await import(
-      '../../../packages/builtin-tools/src/tools/SearchExtraToolsTool/prompt.js'
+      '../../../src/tools/SearchExtraToolsTool/prompt.js'
     )
     const { ScheduleWakeupTool } = await import(
-      '../../../packages/builtin-tools/src/tools/ScheduleWakeupTool/ScheduleWakeupTool.js'
+      '../../../src/tools/ScheduleWakeupTool/ScheduleWakeupTool.js'
     )
     expect(ScheduleWakeupTool.shouldDefer).toBe(false)
     expect(isDeferredTool(ScheduleWakeupTool)).toBe(false)

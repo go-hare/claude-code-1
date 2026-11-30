@@ -17,12 +17,12 @@ import {
 } from 'fs'
 import { hostname, tmpdir } from 'os'
 import { join } from 'path'
-import { AgentTool } from '../../../../packages/builtin-tools/src/tools/AgentTool/AgentTool.js'
+import { AgentTool } from '../../../../src/tools/AgentTool/AgentTool.js'
 import {
   resolveTeammateByBareName,
   shortPinRef,
-} from '../../../../packages/builtin-tools/src/tools/SendMessageTool/nameResolve.js'
-import { SendMessageTool } from '../../../../packages/builtin-tools/src/tools/SendMessageTool/SendMessageTool.js'
+} from '../../../../src/tools/SendMessageTool/nameResolve.js'
+import { SendMessageTool } from '../../../../src/tools/SendMessageTool/SendMessageTool.js'
 import { getSessionId, switchSession } from '../../../bootstrap/state.js'
 import { getEmptyToolPermissionContext } from '../../../Tool.js'
 import { isAgentSwarmsEnabled } from '../../agentSwarmsEnabled.js'
@@ -1293,7 +1293,7 @@ describe('P1-6: cleanup of stale spawnTeam copy, dead broadcast handler, and tea
     const toolSrc = readFileSync(
       join(
         import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/SendMessageTool/SendMessageTool.ts',
+        '../../../../src/tools/SendMessageTool/SendMessageTool.ts',
       ),
       'utf8',
     )

@@ -9,7 +9,7 @@
  * Cleanup clears the interval; abortSignal.aborted stops further ticks.
  */
 
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js'
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js'
 import { logError } from './log.js'
 
 /** densable Pss */

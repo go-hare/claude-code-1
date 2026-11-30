@@ -5,9 +5,9 @@ import { join } from 'path'
 const ROOT = join(import.meta.dir, '../../../..')
 
 describe('plugin validate densable 2.1.283', () => {
-  test('registerCliHostCommands wires --json and --strict', () => {
+  test('pluginCommands wires --json and --strict', () => {
     const src = readFileSync(
-      join(ROOT, 'src/cli/registerCliHostCommands.ts'),
+      join(ROOT, 'src/cli/commands/pluginCommands.ts'),
       'utf8',
     )
     expect(src).toContain("command('validate <path>')")

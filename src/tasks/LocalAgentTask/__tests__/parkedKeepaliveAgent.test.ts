@@ -106,10 +106,7 @@ describe('parked keepalive agent pure matrix', () => {
     const { readFileSync } = await import('fs')
     const { join } = await import('path')
     const agent = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/AgentTool/AgentTool.tsx',
-      ),
+      join(import.meta.dir, '../../../../src/tools/AgentTool/AgentTool.tsx'),
       'utf8',
     )
     // densable Yeo??mi() owner stamp + mid-bg Gge
@@ -163,7 +160,7 @@ describe('parked keepalive agent pure matrix', () => {
     const utils = readFileSync(
       join(
         import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/AgentTool/agentToolUtils.ts',
+        '../../../../src/tools/AgentTool/agentToolUtils.ts',
       ),
       'utf8',
     )

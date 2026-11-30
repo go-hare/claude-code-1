@@ -1644,7 +1644,7 @@ export async function gracefulShutdown(
   // so immediate exit after gh pr create does not drop pr-link transcript rows.
   try {
     const { flushPendingPrLinks } = await import(
-      '@claude-code/builtin-tools/tools/shared/gitOperationTracking.js'
+      'src/tools/shared/gitOperationTracking.js'
     )
     const prFlush = flushPendingPrLinks()
     trackBackgroundShutdownWork(prFlush)

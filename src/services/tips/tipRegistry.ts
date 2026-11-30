@@ -15,7 +15,7 @@ import { getDesktopUpsellConfig } from '../../components/DesktopUpsell/DesktopUp
 import { color } from '@anthropic/ink'
 import { shouldShowOverageCreditUpsell } from '../../components/LogoV2/OverageCreditUpsell.js'
 import { getShortcutDisplay } from '../../keybindings/shortcutFormat.js'
-import { isKairosCronEnabled } from '@claude-code/builtin-tools/tools/ScheduleCronTool/prompt.js'
+import { isKairosCronEnabled } from 'src/tools/ScheduleCronTool/prompt.js'
 import {
   getSubscriptionType,
   is1PApiCustomer,

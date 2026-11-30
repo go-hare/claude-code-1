@@ -3,7 +3,7 @@
  * dead-epoch stale-resurrect (gold strings 1:1, no invent overlay).
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import type { BgJobState } from '../../../daemon/jobState.js'
@@ -162,7 +162,14 @@ describe('densable 2.1.248 #19 terminalHolderOf / Wr row', () => {
     const xyr = readFileSync(join(ROOT, 'daemon/xyrRespawn.ts'), 'utf8')
     expect(xyr).toContain("m.kind === 'interactive'")
     expect(xyr).toContain('excludeJobIds')
-    const src = readFileSync(join(ROOT, 'screens/AgentView.tsx'), 'utf8')
+    const agentViewDir = join(ROOT, 'screens/agentView')
+    const src = [
+      readFileSync(join(ROOT, 'screens/AgentView.tsx'), 'utf8'),
+      ...readdirSync(agentViewDir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+    ].join('\n')
     expect(src).toContain(
       'formatResumeSessionLiveElsewhereError(conflict.kind)',
     )

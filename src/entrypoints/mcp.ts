@@ -5,7 +5,7 @@ import {
   type AgentDefinitionsResult,
   getActiveAgentsFromList,
   getAgentDefinitionsWithOverrides,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 import {
   attachSubagentFrameResultMeta,
   isEditResultMetaRequested,
@@ -13,7 +13,7 @@ import {
 import { listToolsResult } from 'src/services/mcp/listToolsResult.js'
 import type { CallToolResult } from 'src/services/mcp/types.js'
 import { disableForkSubagent } from 'src/utils/sessionBackgroundGates.js'
-import { disableUnsandboxedCommandsForMcpServe } from '@claude-code/builtin-tools/tools/BashTool/shouldUseSandbox.js'
+import { disableUnsandboxedCommandsForMcpServe } from 'src/tools/BashTool/shouldUseSandbox.js'
 import { getDefaultAppState } from 'src/state/AppStateStore.js'
 import review from '../commands/review.js'
 import type { Command } from '../commands.js'

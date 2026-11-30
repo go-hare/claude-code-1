@@ -5,7 +5,7 @@ import {
   updateLocalAgentIsIdle,
 } from '../LocalAgentTask.js'
 import type { AppState } from 'src/state/AppState.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 
 const agentDef = {
   agentType: 'general-purpose',

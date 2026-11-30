@@ -148,7 +148,7 @@ export async function launchRepl(
     }
   };
 
-  const { startDeferredPrefetches } = await import('./main.js');
+  const { startDeferredPrefetches } = await import('./cli/mainBootstrap.js');
   startDeferredPrefetches();
   try {
     await root.waitUntilExit();

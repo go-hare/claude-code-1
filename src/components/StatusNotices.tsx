@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { use } from 'react';
 import { Box, Text } from '@anthropic/ink';
-import type { AgentDefinitionsResult } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js';
+import type { AgentDefinitionsResult } from 'src/tools/AgentTool/loadAgentsDir.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { getMemoryFiles } from '../utils/claudemd.js';
 import { getGlobalConfig } from '../utils/config.js';

@@ -10,6 +10,7 @@ import {
   writeFileSync,
 } from 'fs'
 import { tmpdir } from 'os'
+import { readMainSourceTree } from '../cli/__tests__/readMainSourceTree.js'
 import { join } from 'path'
 import { getFlagSettingsPath, setFlagSettingsPath } from '../bootstrap/state.js'
 import {
@@ -88,7 +89,7 @@ describe('Wave 319-322 Review Fix Batch 3 (9 items)', () => {
     expect(readPersistedFromPrint).toBe(readPersistedSep2663TaskMetas)
 
     // Verify main.tsx passes resumeSep2663Tasks to launchRepl rather than updating dead resumeData.initialState
-    const mainSrc = readFileSync(join(SRC_ROOT, 'main.tsx'), 'utf8')
+    const mainSrc = readMainSourceTree()
     expect(mainSrc).toContain('resumeSep2663Tasks,')
     expect(mainSrc).not.toContain('resumeData.initialState = next')
 

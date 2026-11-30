@@ -13,7 +13,7 @@ import { describe, expect, test } from 'bun:test'
 describe('densable native ToolSearch wire protocol', () => {
   test('wire tool name is ToolSearch (dw)', async () => {
     const { SEARCH_EXTRA_TOOLS_TOOL_NAME } = await import(
-      '@claude-code/builtin-tools/tools/SearchExtraToolsTool/constants.js'
+      'src/tools/SearchExtraToolsTool/constants.js'
     )
     expect(SEARCH_EXTRA_TOOLS_TOOL_NAME).toBe('ToolSearch')
   })
@@ -147,7 +147,7 @@ describe('densable native ToolSearch wire protocol', () => {
 
   test('prompt narrative: deferred tools call-directly (no ExecuteExtraTool main path)', async () => {
     const { getPrompt } = await import(
-      '@claude-code/builtin-tools/tools/SearchExtraToolsTool/prompt.js'
+      'src/tools/SearchExtraToolsTool/prompt.js'
     )
     const p = getPrompt()
     expect(p).toContain('callable exactly like any tool defined at the top')

@@ -23,18 +23,7 @@ const isolationSource = readFileSync(
   'utf-8',
 )
 const promptSource = readFileSync(
-  join(
-    __dirname,
-    '..',
-    '..',
-    '..',
-    'packages',
-    'builtin-tools',
-    'src',
-    'tools',
-    'AgentTool',
-    'prompt.ts',
-  ),
+  join(__dirname, '..', '..', 'tools', 'AgentTool', 'prompt.ts'),
   'utf-8',
 )
 

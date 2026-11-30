@@ -23,9 +23,7 @@ const analyticsSnap = snapshotModuleExports(realAnalytics)
 const realConfig = await import('../../../utils/config.js')
 const configSnap = snapshotModuleExports(realConfig)
 
-const realCronPrompt = await import(
-  '@claude-code/builtin-tools/tools/ScheduleCronTool/prompt.js'
-)
+const realCronPrompt = await import('src/tools/ScheduleCronTool/prompt.js')
 const cronPromptSnap = snapshotModuleExports(realCronPrompt)
 
 beforeAll(() => {
@@ -68,16 +66,13 @@ beforeAll(() => {
   }))
 
   // Cron gate always on for skill registration
-  mock.module(
-    '@claude-code/builtin-tools/tools/ScheduleCronTool/prompt.js',
-    () => ({
-      ...cronPromptSnap,
-      CRON_CREATE_TOOL_NAME: 'CronCreate',
-      CRON_DELETE_TOOL_NAME: 'CronDelete',
-      DEFAULT_MAX_AGE_DAYS: 7,
-      isKairosCronEnabled: () => true,
-    }),
-  )
+  mock.module('src/tools/ScheduleCronTool/prompt.js', () => ({
+    ...cronPromptSnap,
+    CRON_CREATE_TOOL_NAME: 'CronCreate',
+    CRON_DELETE_TOOL_NAME: 'CronDelete',
+    DEFAULT_MAX_AGE_DAYS: 7,
+    isKairosCronEnabled: () => true,
+  }))
 })
 
 afterAll(() => {
@@ -86,12 +81,9 @@ afterAll(() => {
   }))
   mock.module('src/services/analytics/index.js', () => ({ ...analyticsSnap }))
   mock.module('src/utils/config.js', () => ({ ...configSnap }))
-  mock.module(
-    '@claude-code/builtin-tools/tools/ScheduleCronTool/prompt.js',
-    () => ({
-      ...cronPromptSnap,
-    }),
-  )
+  mock.module('src/tools/ScheduleCronTool/prompt.js', () => ({
+    ...cronPromptSnap,
+  }))
 })
 
 import type { PromptCommand } from '../../../types/command.js'

@@ -162,7 +162,7 @@ async function* nztViaArtifactToolCall(
   const input = toolUse.input
   try {
     const { ArtifactTool } = await import(
-      '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
+      'src/tools/ArtifactTool/ArtifactTool.js'
     )
     const result = await ArtifactTool.call(
       {

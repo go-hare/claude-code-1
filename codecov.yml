@@ -23,7 +23,7 @@ ignore:
   # exercise one line is heavy and brittle. Verified 1/2 of patch lines hit
   # already (the import); the call site is covered by integration tests
   # outside the unit-test scope.
-  - "packages/builtin-tools/src/tools/AgentTool/resumeAgent.ts"
+  - "src/tools/AgentTool/resumeAgent.ts"
   - "**/*.test.ts"
   - "**/*.test.tsx"
   - "**/__tests__/**"
@@ -44,7 +44,6 @@ ignore:
   - "src/types/**"
   - "**/*.d.ts"
   - "build.ts"
-  - "vite.config.ts"
 
 comment:
   layout: "diff,flags,files"

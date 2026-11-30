@@ -37,14 +37,16 @@ describe('QueryEngine session bag', () => {
     )
   })
 
-  test('ask() forwards the print bag into the engine', () => {
-    const askAt = engine.indexOf('export async function* ask(')
-    const ctor = engine.indexOf('const engine = new QueryEngine({', askAt)
-    const end = engine.indexOf('snipReplay:', ctor)
-    const head = engine.slice(ctor, end)
-    expect(head).toContain('toolState,')
-    expect(head).toContain('credentials,')
-    expect(printSrc).toContain('toolState: sessionToolState,')
+  test('headless print wires the session bag directly into QueryEngine', () => {
+    const ctor = printSrc.indexOf('const queryEngine = new QueryEngine({')
+    expect(ctor).toBeGreaterThan(-1)
+    const end = printSrc.indexOf('snipReplay:', ctor)
+    expect(end).toBeGreaterThan(ctor)
+    const head = printSrc.slice(ctor, end)
+    expect(head).toContain('toolState: sessionToolState,')
+    expect(head).toContain('taskRegistry: sessionTaskRegistry,')
+    expect(engine).toContain('toolState?: ToolStateSlots')
+    expect(engine).toContain("credentials?: ToolUseContext['credentials']")
   })
 
   test('active_goal applies AppState only (gold worker, no idle cancel)', () => {

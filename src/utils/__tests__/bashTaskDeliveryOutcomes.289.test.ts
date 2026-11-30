@@ -208,10 +208,7 @@ describe('densable 2.1.289 As bashTaskDeliveryOutcomes', () => {
     expect(bag).toContain('addKeepaliveReason')
     expect(bag).toContain('bash:${taskId}')
     const getTask = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/GetTaskTool/GetTaskTool.ts',
-      ),
+      join(import.meta.dir, '../../../src/tools/GetTaskTool/GetTaskTool.ts'),
       'utf8',
     )
     expect(getTask).toContain('withdrawShellNotification')
@@ -247,10 +244,7 @@ describe('densable 2.1.289 As bashTaskDeliveryOutcomes', () => {
     expect(persist).toContain('truncatedAtBytes')
     expect(yve).toContain("'deadline'")
     const bash = readFileSync(
-      join(
-        import.meta.dir,
-        '../../../packages/builtin-tools/src/tools/BashTool/BashTool.tsx',
-      ),
+      join(import.meta.dir, '../../../src/tools/BashTool/BashTool.tsx'),
       'utf8',
     )
     expect(bash).toContain('formatBackgroundTaskResult')

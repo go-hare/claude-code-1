@@ -1,12 +1,16 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { shouldFleetViewVimHandleEscape } from '../helpers.js'
 
-const AGENT_VIEW = readFileSync(
-  join(import.meta.dir, '../../AgentView.tsx'),
-  'utf8',
-)
+const agentViewDir = join(import.meta.dir, '../../agentView')
+const AGENT_VIEW = [
+  readFileSync(join(import.meta.dir, '../../AgentView.tsx'), 'utf8'),
+  ...readdirSync(agentViewDir)
+    .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+    .sort()
+    .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+].join('\n')
 const NAV = readFileSync(
   join(import.meta.dir, '../../../hooks/useBackgroundTaskNavigation.ts'),
   'utf8',

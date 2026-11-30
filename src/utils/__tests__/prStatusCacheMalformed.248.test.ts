@@ -11,7 +11,13 @@
  * src/screens/fleetView/prStatuses.ts via AgentView.refresh.
  */
 import { afterEach, describe, expect, mock, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 
@@ -434,10 +440,17 @@ describe('densable 2.1.248 #16 production callers + roster gold', () => {
     )
     expect(gold).toContain('class gc{')
 
-    const agentView = readFileSync(
-      join(import.meta.dir, '../../screens/AgentView.tsx'),
-      'utf8',
-    )
+    const agentViewDir = join(import.meta.dir, '../../screens/agentView')
+    const agentView = [
+      readFileSync(
+        join(import.meta.dir, '../../screens/AgentView.tsx'),
+        'utf8',
+      ),
+      ...readdirSync(agentViewDir)
+        .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+    ].join('\n')
     const host = readFileSync(
       join(import.meta.dir, '../../screens/fleetView/prStatuses.ts'),
       'utf8',

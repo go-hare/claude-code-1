@@ -14,20 +14,20 @@ import {
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ArtifactTool } from '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
+import { ArtifactTool } from 'src/tools/ArtifactTool/ArtifactTool.js'
 import {
   checkArtifactActionPermissions,
   consumeApprovedPublishSourcePin,
-} from '@claude-code/builtin-tools/tools/ArtifactTool/permissions.js'
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
-import { FileEditTool } from '@claude-code/builtin-tools/tools/FileEditTool/FileEditTool.js'
-import { FileWriteTool } from '@claude-code/builtin-tools/tools/FileWriteTool/FileWriteTool.js'
+} from 'src/tools/ArtifactTool/permissions.js'
+import { BashTool } from 'src/tools/BashTool/BashTool.js'
+import { FileEditTool } from 'src/tools/FileEditTool/FileEditTool.js'
+import { FileWriteTool } from 'src/tools/FileWriteTool/FileWriteTool.js'
 import {
   createEarlyMonitorStdoutBuffer,
   MONITOR_EARLY_STDOUT_MAX_CHUNKS,
   MonitorTool,
-} from '@claude-code/builtin-tools/tools/MonitorTool/MonitorTool.js'
-import { ShowOnboardingRolePickerTool } from '@claude-code/builtin-tools/tools/ShowOnboardingRolePickerTool/ShowOnboardingRolePickerTool.js'
+} from 'src/tools/MonitorTool/MonitorTool.js'
+import { ShowOnboardingRolePickerTool } from 'src/tools/ShowOnboardingRolePickerTool/ShowOnboardingRolePickerTool.js'
 import {
   clearRemoteNativeToolRunners,
   createExplicitToolDeps,
@@ -1240,10 +1240,7 @@ describe('Re-Audit Area 3 Fixes (All 12 Verified Findings)', () => {
 
         // Verify ArtifactTool.ts auto-mode exemption branch preserves permResult.updatedInput
         const artSrc = readFileSync(
-          join(
-            process.cwd(),
-            'packages/builtin-tools/src/tools/ArtifactTool/ArtifactTool.ts',
-          ),
+          join(process.cwd(), 'src/tools/ArtifactTool/ArtifactTool.ts'),
           'utf8',
         )
         expect(artSrc).toContain(
@@ -1363,10 +1360,7 @@ describe('Re-Audit Area 3 Fixes (All 12 Verified Findings)', () => {
 
       // Verify MonitorTool wires createEarlyMonitorStdoutBuffer into call() and kills/cleans up on overflow
       const monitorSrc = readFileSync(
-        join(
-          process.cwd(),
-          'packages/builtin-tools/src/tools/MonitorTool/MonitorTool.tsx',
-        ),
+        join(process.cwd(), 'src/tools/MonitorTool/MonitorTool.tsx'),
         'utf8',
       )
       expect(monitorSrc).toContain('createEarlyMonitorStdoutBuffer(')

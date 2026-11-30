@@ -22,7 +22,7 @@ describe('2.1.292 #228 attachments stat before walkPermissionPaths', () => {
 
   test('attachments.ts calls stat(absoluteFilename) before walkPermissionPaths', async () => {
     const src = await Bun.file(
-      join(import.meta.dir, '..', 'attachments.ts'),
+      join(import.meta.dir, '..', 'attachments', 'fileAttachments.ts'),
     ).text()
     const statIdx = src.indexOf('stats = await stat(absoluteFilename)')
     const walkIdx = src.indexOf(

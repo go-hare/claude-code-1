@@ -122,7 +122,7 @@ describe('ArtifactTool.call reply', () => {
 
     try {
       const { ArtifactTool } = await import(
-        '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
+        'src/tools/ArtifactTool/ArtifactTool.js'
       )
       const result = await ArtifactTool.call({
         action: 'reply',
@@ -171,7 +171,7 @@ describe('vf live-edit permission module', () => {
     expect(getArtifactLiveEditVf()).toBeNull()
 
     const { ArtifactTool } = await import(
-      '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
+      'src/tools/ArtifactTool/ArtifactTool.js'
     )
     const denied = await ArtifactTool.checkPermissions!(
       {
@@ -278,7 +278,7 @@ describe('ASe cobalt registration gate', () => {
 
   test('ArtifactTool.isEnabled opens tip upload by default (hardcoded host)', async () => {
     const { ArtifactTool } = await import(
-      '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
+      'src/tools/ArtifactTool/ArtifactTool.js'
     )
     const prevUrl = process.env.CLAUDE_ARTIFACTS_URL
     const prevTok = process.env.CLAUDE_ARTIFACTS_TOKEN
@@ -306,7 +306,7 @@ describe('ASe cobalt registration gate', () => {
 describe('Artifact permissions tree (hosted actions)', () => {
   test('list allow / resolve plan deny / reply ask', async () => {
     const { checkArtifactActionPermissions } = await import(
-      '@claude-code/builtin-tools/tools/ArtifactTool/permissions.js'
+      'src/tools/ArtifactTool/permissions.js'
     )
     const ctx = {
       abortController: new AbortController(),
@@ -374,7 +374,7 @@ describe('Artifact permissions tree (hosted actions)', () => {
     expect(resolveDontAsk.behavior).toBe('allow')
 
     const { ArtifactTool } = await import(
-      '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
+      'src/tools/ArtifactTool/ArtifactTool.js'
     )
     const aseDeny = await ArtifactTool.checkPermissions!(
       { action: 'list' },

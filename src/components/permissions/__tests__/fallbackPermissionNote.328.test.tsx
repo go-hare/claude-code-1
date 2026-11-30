@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import React from 'react';
 import { PassThrough } from 'node:stream';
 import { ThemeProvider, wrappedRender as render } from '@anthropic/ink';
-import { REPLTool } from '@claude-code/builtin-tools/tools/REPLTool/REPLTool.js';
+import { REPLTool } from 'src/tools/REPLTool/REPLTool.js';
 import { wrapReplToolForCodeMode } from '../../../services/codeMode/executor.js';
 import {
   resetCodeModeOptInStateForTests,

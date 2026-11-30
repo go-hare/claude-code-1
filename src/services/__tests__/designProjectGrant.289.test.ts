@@ -78,7 +78,7 @@ const { callDesignConsent } = await import(
   '../../commands/design-consent/call.js'
 )
 const { ClaudeDesignTool } = await import(
-  '../../../packages/builtin-tools/src/tools/ClaudeDesignTool/ClaudeDesignTool.js'
+  '../../../src/tools/ClaudeDesignTool/ClaudeDesignTool.js'
 )
 
 function mainContext() {

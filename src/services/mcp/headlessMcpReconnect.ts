@@ -12,7 +12,7 @@ import { logForDebugging } from '../../utils/debug.js'
 import { errorMessage } from '../../utils/errors.js'
 import { isShuttingDown } from '../../utils/gracefulShutdown.js'
 import { logMCPDebug } from '../../utils/log.js'
-import { createMcpAuthTools } from '@claude-code/builtin-tools/tools/McpAuthTool/McpAuthTool.js'
+import { createMcpAuthTools } from 'src/tools/McpAuthTool/McpAuthTool.js'
 import { isMcpServerAllowedByPolicy, isMcpServerDisabled } from './config.js'
 import {
   getServerCacheKey,

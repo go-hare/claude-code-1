@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import type { AppState } from '../../../state/AppState.js'
-import type { AgentToolResult } from '@claude-code/builtin-tools/tools/AgentTool/agentToolUtils.js'
+import type { AgentToolResult } from 'src/tools/AgentTool/agentToolUtils.js'
 import { createTaskRegistry } from '../../../utils/taskRegistry.js'
 import {
   clearAllIdleWindowTimersForTests,

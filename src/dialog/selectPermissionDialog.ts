@@ -8,18 +8,18 @@
  *   4) else bEt/iK
  */
 import { feature } from 'bun:bundle'
-import { AskUserQuestionTool } from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js'
-import { BashTool } from '@claude-code/builtin-tools/tools/BashTool/BashTool.js'
-import { EnterPlanModeTool } from '@claude-code/builtin-tools/tools/EnterPlanModeTool/EnterPlanModeTool.js'
-import { ExitPlanModeV2Tool } from '@claude-code/builtin-tools/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js'
-import { MonitorTool } from '@claude-code/builtin-tools/tools/MonitorTool/MonitorTool.js'
-import { PowerShellTool } from '@claude-code/builtin-tools/tools/PowerShellTool/PowerShellTool.js'
-import { SkillTool } from '@claude-code/builtin-tools/tools/SkillTool/SkillTool.js'
-import { WebFetchTool } from '@claude-code/builtin-tools/tools/WebFetchTool/WebFetchTool.js'
+import { AskUserQuestionTool } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js'
+import { BashTool } from 'src/tools/BashTool/BashTool.js'
+import { EnterPlanModeTool } from 'src/tools/EnterPlanModeTool/EnterPlanModeTool.js'
+import { ExitPlanModeV2Tool } from 'src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js'
+import { MonitorTool } from 'src/tools/MonitorTool/MonitorTool.js'
+import { PowerShellTool } from 'src/tools/PowerShellTool/PowerShellTool.js'
+import { SkillTool } from 'src/tools/SkillTool/SkillTool.js'
+import { WebFetchTool } from 'src/tools/WebFetchTool/WebFetchTool.js'
 import {
   applySedSubstitution,
   parseSedEditCommand,
-} from '@claude-code/builtin-tools/tools/BashTool/sedEditParser.js'
+} from 'src/tools/BashTool/sedEditParser.js'
 import type { ToolUseConfirm } from '../components/permissions/PermissionRequest.js'
 import { isENOENT } from '../utils/errors.js'
 import { readFileSync } from '../utils/fileRead.js'

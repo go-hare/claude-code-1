@@ -85,9 +85,7 @@ describe('densable 2.1.289 aIt slash spawn', () => {
 
   test('never AgentTool.call — allocateName + FORK_AGENT + N5', () => {
     expect(src).not.toContain('AgentTool.call(')
-    expect(src).not.toContain(
-      "from '@claude-code/builtin-tools/tools/AgentTool/AgentTool.js'",
-    )
+    expect(src).not.toContain("from 'src/tools/AgentTool/AgentTool.js'")
     expect(src).toContain('registerAsyncAgent')
     expect(src).toContain('selectedAgent: FORK_AGENT')
     expect(src).toContain('runAsyncAgentLifecycle')

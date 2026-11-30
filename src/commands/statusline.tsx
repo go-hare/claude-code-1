@@ -1,6 +1,6 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/index.mjs';
-import { AGENT_TOOL_NAME } from '@claude-code/builtin-tools/tools/AgentTool/constants.js';
-import { getStatuslineConfigDirDisplay } from '@claude-code/builtin-tools/tools/AgentTool/built-in/statuslineSetup.js';
+import { AGENT_TOOL_NAME } from 'src/tools/AgentTool/constants.js';
+import { getStatuslineConfigDirDisplay } from 'src/tools/AgentTool/built-in/statuslineSetup.js';
 import type { Command } from '../commands.js';
 import { isSafeModeEnabled, safeModeDisableHint } from '../utils/safeMode.js';
 

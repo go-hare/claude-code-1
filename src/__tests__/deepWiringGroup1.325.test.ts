@@ -7,9 +7,9 @@ import {
   ArtifactTool,
   _resetStoredDbAccessRulesForTesting,
   recordStoredDbAccessRules,
-} from '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
-import { resolveRunAgentEffort } from '@claude-code/builtin-tools/tools/AgentTool/runAgent.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/ArtifactTool/ArtifactTool.js'
+import { resolveRunAgentEffort } from 'src/tools/AgentTool/runAgent.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { builtInCommandNames, getBuiltinCommands } from '../commands.js'
 import { ShareOnboardingGuideTool } from '../commands/team-onboarding/shareOnboardingGuide.js'
 import { findToolByName, getEmptyToolPermissionContext } from '../Tool.js'

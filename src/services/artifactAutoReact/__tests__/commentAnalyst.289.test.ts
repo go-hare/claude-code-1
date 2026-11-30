@@ -4,7 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
-import { ARTIFACT_TOOL_NAME } from '@claude-code/builtin-tools/tools/ArtifactTool/prompt.js'
+import { ARTIFACT_TOOL_NAME } from 'src/tools/ArtifactTool/prompt.js'
 import { commentAnalystCanUseTool } from '../commentAnalyst.js'
 
 const SRC = readFileSync(join(import.meta.dir, '../commentAnalyst.ts'), 'utf8')

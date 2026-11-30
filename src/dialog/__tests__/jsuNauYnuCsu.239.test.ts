@@ -9,8 +9,8 @@
 import { describe, expect, test } from 'bun:test'
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
-import { EnterPlanModeTool } from '@claude-code/builtin-tools/tools/EnterPlanModeTool/EnterPlanModeTool.js'
-import { WebFetchTool } from '@claude-code/builtin-tools/tools/WebFetchTool/WebFetchTool.js'
+import { EnterPlanModeTool } from 'src/tools/EnterPlanModeTool/EnterPlanModeTool.js'
+import { WebFetchTool } from 'src/tools/WebFetchTool/WebFetchTool.js'
 import type { ToolUseConfirm } from '../../components/permissions/PermissionRequest.js'
 import {
   DIALOG_COMPONENTS_FOR_TEST,

@@ -15,7 +15,7 @@ import type {
 import type {
   Question,
   QuestionOption,
-} from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js'
+} from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js'
 import { stringWidth } from '@anthropic/ink'
 import type { PastedContent } from '../utils/config.js'
 import { maybeResizeAndDownsampleImageBlock } from '../utils/imageResizer.js'

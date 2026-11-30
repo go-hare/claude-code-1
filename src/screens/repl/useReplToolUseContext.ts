@@ -1,4 +1,4 @@
-import { resumeAgentBackground } from '@claude-code/builtin-tools/tools/AgentTool/resumeAgent.js'
+import { resumeAgentBackground } from 'src/tools/AgentTool/resumeAgent.js'
 import { feature } from 'bun:bundle'
 import type { UUID } from 'crypto'
 import type * as React from 'react'

@@ -5,9 +5,9 @@ import { join } from 'path'
 const ROOT = join(import.meta.dir, '../../../..')
 
 describe('plugin CLI --json / --accept-command densable 2.1.283', () => {
-  test('registerCliHostCommands wires accept-command and json on install/update', () => {
+  test('pluginCommands wires accept-command and json on install/update', () => {
     const src = readFileSync(
-      join(ROOT, 'src/cli/registerCliHostCommands.ts'),
+      join(ROOT, 'src/cli/commands/pluginCommands.ts'),
       'utf8',
     )
     expect(src).toContain("'--accept-command <sha256>'")
@@ -22,7 +22,7 @@ describe('plugin CLI --json / --accept-command densable 2.1.283', () => {
 
   test('wires commander --marketplace <source> on claude plugin install', () => {
     const src = readFileSync(
-      join(ROOT, 'src/cli/registerCliHostCommands.ts'),
+      join(ROOT, 'src/cli/commands/pluginCommands.ts'),
       'utf8',
     )
     const installBlock = src.slice(
@@ -56,18 +56,18 @@ describe('plugin CLI --json / --accept-command densable 2.1.283', () => {
 
   test('plugin eval commander wires gold $R flags', () => {
     const src = readFileSync(
-      join(ROOT, 'src/cli/registerCliHostCommands.ts'),
+      join(ROOT, 'src/cli/commands/pluginCommands.ts'),
       'utf8',
     )
     expect(src).toContain("'--case <glob>'")
-    expect(src).toContain("'--tag <tag>'")
+    expect(src).toContain("'--tag <tag...>'")
     expect(src).toContain("'--runs <n>'")
     expect(src).toContain("'-j, --concurrency <n>'")
     expect(src).toContain("'--judge-model <model>'")
-    expect(src).toContain("'--max-cost-usd <n>'")
+    expect(src).toContain("'--max-cost-usd <usd>'")
     expect(src).toContain("'--output-dir <dir>'")
-    expect(src).toContain("'--threshold <n>'")
-    expect(src).toContain("'--allow-tools <tools>'")
+    expect(src).toContain("'--threshold <0..1>'")
+    expect(src).toContain("'--allow-tools <tools...>'")
     expect(src).toContain("'--mocks <mode>'")
     expect(src).toContain("'--allow-real-servers'")
     expect(src).toContain("'--keep-temp'")
