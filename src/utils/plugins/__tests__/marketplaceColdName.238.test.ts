@@ -8,22 +8,35 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, test } from 'bun:test'
 
 describe('marketplace cold marketplaceName densable 2.1.238', () => {
-  const src = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), '../marketplaceManager.ts'),
+  const dir = dirname(fileURLToPath(import.meta.url))
+  const sourceLoaderSrc = readFileSync(
+    join(dir, '../marketplace/sourceLoader.ts'),
+    'utf8',
+  )
+  const catalogLookupSrc = readFileSync(
+    join(dir, '../marketplace/catalogLookup.ts'),
+    'utf8',
+  )
+  const refreshSrc = readFileSync(
+    join(dir, '../marketplace/refresh.ts'),
     'utf8',
   )
 
   test('loadAndCacheMarketplace accepts marketplaceName and forwards on url', () => {
-    const fn = src.indexOf('async function loadAndCacheMarketplace(')
+    const fn = sourceLoaderSrc.indexOf(
+      'async function loadAndCacheMarketplace(',
+    )
     expect(fn).toBeGreaterThan(0)
-    const body = src.slice(fn, src.indexOf('\nasync function ', fn + 1))
+    const nextFn = sourceLoaderSrc.indexOf('\nexport async function ', fn + 1)
+    const body =
+      nextFn > 0 ? sourceLoaderSrc.slice(fn, nextFn) : sourceLoaderSrc.slice(fn)
     expect(body).toContain('marketplaceName?: string')
     expect(body).toContain('marketplaceName,')
     expect(body).toContain('await cacheMarketplaceFromUrl(')
   })
 
   test('cache-miss getMarketplace path passes known name', () => {
-    expect(src).toContain(
+    expect(catalogLookupSrc).toContain(
       'await loadAndCacheMarketplace(\n        entry.source,\n        undefined,\n        storageV5,\n        name,\n      )',
     )
   })
@@ -33,13 +46,13 @@ describe('marketplace cold marketplaceName densable 2.1.238', () => {
     // not a loose 500-char window that nearby `updates[name]` can satisfy.
     // Prefix with `const { cachePath }` so this cannot be satisfied by the
     // cache-miss destructuring call-site alone.
-    const refreshFn = src.indexOf(
+    const refreshFn = refreshSrc.indexOf(
       'export async function refreshAllMarketplaces(',
     )
     expect(refreshFn).toBeGreaterThan(0)
-    const body = src.slice(
+    const body = refreshSrc.slice(
       refreshFn,
-      src.indexOf('\nexport async function ', refreshFn + 1),
+      refreshSrc.indexOf('\nexport async function ', refreshFn + 1),
     )
     expect(body).toContain(
       'const { cachePath } = await loadAndCacheMarketplace(\n        entry.source,\n        undefined,\n        storageV5,\n        name,\n      )',
@@ -47,12 +60,15 @@ describe('marketplace cold marketplaceName densable 2.1.238', () => {
   })
 
   test('named refresh mints headers with marketplaceName then ABo/h0n', () => {
-    const refreshFn = src.indexOf('export async function refreshMarketplace(')
-    expect(refreshFn).toBeGreaterThan(0)
-    const body = src.slice(
-      refreshFn,
-      src.indexOf('\nexport async function ', refreshFn + 1),
+    const refreshFn = refreshSrc.indexOf(
+      'export async function refreshMarketplace(',
     )
+    expect(refreshFn).toBeGreaterThan(0)
+    const nextFn = refreshSrc.indexOf('\nexport async function ', refreshFn + 1)
+    const body =
+      nextFn > 0
+        ? refreshSrc.slice(refreshFn, nextFn)
+        : refreshSrc.slice(refreshFn)
     expect(body).toContain('resolveUrlMarketplaceHeaders(source, {')
     expect(body).toContain('marketplaceName: name,')
     expect(body).toContain('publishUrlMarketplaceCatalogRefresh(')

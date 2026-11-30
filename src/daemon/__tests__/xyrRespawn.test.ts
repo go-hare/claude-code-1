@@ -243,7 +243,9 @@ describe('xyrRespawn densable hLp/D9e/Zxe', () => {
   })
 
   test('BH3-P0-4: returns rotated resumeSessionId when jobState.sessionIdTaken is true and updates jobState', async () => {
-    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+    const { mkdtempSync, readdirSync, readFileSync, rmSync } = await import(
+      'node:fs'
+    )
     const { tmpdir } = await import('node:os')
     const { join } = await import('node:path')
     const prevCfg = process.env.CLAUDE_CONFIG_DIR
@@ -292,10 +294,17 @@ describe('xyrRespawn densable hLp/D9e/Zxe', () => {
       expect(updated?.sessionIdTaken).toBeUndefined()
 
       // Verify AgentView propagates rotated effectiveResumeId & effectiveSessionId
-      const agentViewSrc = readFileSync(
-        join(import.meta.dir, '../../screens/AgentView.tsx'),
-        'utf8',
-      )
+      const agentViewDir = join(import.meta.dir, '../../screens/agentView')
+      const agentViewSrc = [
+        readFileSync(
+          join(import.meta.dir, '../../screens/AgentView.tsx'),
+          'utf8',
+        ),
+        ...readdirSync(agentViewDir)
+          .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+          .sort()
+          .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+      ].join('\n')
       expect(agentViewSrc).toContain(
         'const effectiveResumeId = preflight.resumeSessionId',
       )

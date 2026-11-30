@@ -31,7 +31,7 @@ import {
   type PluginRegisteredToolSpec,
 } from '../pluginToolRegistry.js'
 import { getPluginToolSessionHost } from '../pluginToolSessionHost.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { isAbsolute } from 'path'
 import { isDeepStrictEqual } from 'util'
 import {

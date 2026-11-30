@@ -11,6 +11,7 @@ import {
 } from '@anthropic/ink'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readPromptInputSourceTree } from '../../components/PromptInput/__tests__/readPromptInputSourceTree.js'
 import {
   BG_DETACH_DEBOUNCE_MS,
   createOnBgDetach,
@@ -111,10 +112,7 @@ describe('densable KW requestBgDetach', () => {
   })
 
   test('PromptInput holds per-screen createOnBgDetach; launcher does not', () => {
-    const prompt = readFileSync(
-      join(ROOT, 'components/PromptInput/PromptInput.tsx'),
-      'utf8',
-    )
+    const prompt = readPromptInputSourceTree()
     expect(prompt).toContain('createOnBgDetach()')
     expect(prompt).not.toContain('sendBgDetachRequest')
     expect(prompt).not.toMatch(/onLeftArrowOnEmpty:[\s\S]{0,80}requestBgDetach/)

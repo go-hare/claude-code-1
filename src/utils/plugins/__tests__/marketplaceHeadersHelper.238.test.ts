@@ -670,7 +670,10 @@ describe('SEA ret/_5n/P5r mint sites (densable 2.1.238 leftover #2 follow-up)', 
 
   test('pluginLoader P5r asserts entry helper before marketplace _5n mint', () => {
     const loader = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), '../pluginLoader.ts'),
+      join(
+        dirname(fileURLToPath(import.meta.url)),
+        '../loader/sourceInstaller.ts',
+      ),
       'utf8',
     )
     const archiveCase = loader.indexOf("case 'archive': {")
@@ -1001,7 +1004,10 @@ describe('DNt/Ryt/vBa settings-source overlay (densable 2.1.238)', () => {
 
   test('pluginLoader P5r uses DNt overlay entry for J8p/G4S', () => {
     const loader = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), '../pluginLoader.ts'),
+      join(
+        dirname(fileURLToPath(import.meta.url)),
+        '../loader/sourceInstaller.ts',
+      ),
       'utf8',
     )
     const archiveCase = loader.indexOf("case 'archive': {")

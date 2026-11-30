@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import {
   formatQuickstartResult,
   partitionDesignSystemTokenFiles,
-} from '../../../../packages/builtin-tools/src/tools/ArtifactTool/quickstartResult.js'
+} from '../../../../src/tools/ArtifactTool/quickstartResult.js'
 import {
   CODE_REVIEW_CELLS,
   CODE_REVIEW_NO_ISSUES,

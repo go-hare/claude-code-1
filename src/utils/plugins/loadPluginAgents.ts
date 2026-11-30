@@ -5,15 +5,15 @@ import {
   externalBuiltinNamespaceName,
   getBuiltinPluginDefinition,
 } from '../../plugins/builtinPlugins.js'
-import type { AgentColorName } from '@claude-code/builtin-tools/tools/AgentTool/agentColorManager.js'
+import type { AgentColorName } from 'src/tools/AgentTool/agentColorManager.js'
 import {
   type AgentMemoryScope,
   loadAgentMemoryPrompt,
-} from '@claude-code/builtin-tools/tools/AgentTool/agentMemory.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
-import { FILE_EDIT_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileEditTool/constants.js'
-import { FILE_READ_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileReadTool/prompt.js'
-import { FILE_WRITE_TOOL_NAME } from '@claude-code/builtin-tools/tools/FileWriteTool/prompt.js'
+} from 'src/tools/AgentTool/agentMemory.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
+import { FILE_EDIT_TOOL_NAME } from 'src/tools/FileEditTool/constants.js'
+import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
+import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
 import { getPluginErrorMessage } from '../../types/plugin.js'
 import { logEvent } from '../../services/analytics/index.js'
 import { logForDebugging } from '../debug.js'
@@ -23,7 +23,7 @@ import {
   parseFrontmatter,
   parsePositiveIntFromFrontmatter,
 } from '../frontmatterParser.js'
-import { validateAgentMarkdownName } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import { validateAgentMarkdownName } from 'src/tools/AgentTool/loadAgentsDir.js'
 import { parseAgentFrontmatterCacheTtl } from '../promptCacheTtl.js'
 import { getFsImplementation, isDuplicatePath } from '../fsOperations.js'
 import {

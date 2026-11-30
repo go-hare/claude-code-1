@@ -197,16 +197,18 @@ describe('probeIsolationWorktreePin densable ODt (2.1.238)', () => {
   })
 })
 
+function readWorktreeModule(filename: string): string {
+  return readFileSync(join(import.meta.dir, '../worktree', filename), 'utf8')
+}
+
 describe('densable 2.1.238 ODt call-sites (PPl create vs wrappers)', () => {
   test('getOrCreate create path has no ODt; resume + CLI --worktree wrappers do', () => {
-    const src = readFileSync(join(import.meta.dir, '../worktree.ts'), 'utf8')
+    const src = readWorktreeModule('creationAndSetup.ts')
     const getOrCreateStart = src.indexOf('async function getOrCreateWorktree')
-    const getOrCreateEnd = src.indexOf(
-      'export async function copyWorktreeIncludeFiles',
-    )
+    const execStart = src.indexOf('export async function execIntoTmuxWorktree')
     expect(getOrCreateStart).toBeGreaterThan(-1)
-    expect(getOrCreateEnd).toBeGreaterThan(getOrCreateStart)
-    const getOrCreate = src.slice(getOrCreateStart, getOrCreateEnd)
+    expect(execStart).toBeGreaterThan(getOrCreateStart)
+    const getOrCreate = src.slice(getOrCreateStart, execStart)
     const createMarker = 'await assertWorktreeCreatePathsNotSymlinked'
     const createAt = getOrCreate.indexOf(createMarker)
     expect(createAt).toBeGreaterThan(-1)
@@ -215,9 +217,7 @@ describe('densable 2.1.238 ODt call-sites (PPl create vs wrappers)', () => {
     expect(resumePath).toContain('assertIsolationWorktreeAllowed')
     expect(createPath).not.toContain('assertIsolationWorktreeAllowed')
 
-    const execStart = src.indexOf('export async function execIntoTmuxWorktree')
-    expect(execStart).toBeGreaterThan(-1)
-    const execInto = src.slice(execStart, execStart + 12_000)
+    const execInto = src.slice(execStart)
     expect(execInto).toContain('executeWorktreeCreateHook')
     expect(execInto).toContain('await getOrCreateWorktree')
     expect(execInto).toContain('await performPostCreationSetup')
@@ -228,7 +228,7 @@ describe('densable 2.1.238 ODt call-sites (PPl create vs wrappers)', () => {
   })
 
   test('createWorktreeForSession assigns global session only after ODt (SEA EZn rwe)', () => {
-    const src = readFileSync(join(import.meta.dir, '../worktree.ts'), 'utf8')
+    const src = readWorktreeModule('sessionLifecycle.ts')
     const start = src.indexOf('export async function createWorktreeForSession')
     const end = src.indexOf('export async function keepWorktree')
     expect(start).toBeGreaterThan(-1)
@@ -238,9 +238,9 @@ describe('densable 2.1.238 ODt call-sites (PPl create vs wrappers)', () => {
     expect(odt).toBeGreaterThan(-1)
     const before = fn.slice(0, odt)
     expect(before).toContain('let session: WorktreeSession')
-    expect(before).not.toContain('currentWorktreeSession =')
+    expect(before).not.toContain('setCurrentWorktreeSession(')
     const after = fn.slice(odt)
-    expect(after).toContain('currentWorktreeSession = session')
+    expect(after).toContain('setCurrentWorktreeSession(session)')
     // SEA leaves disk orphan on ODt fail — do not invent rm.
     expect(after).not.toContain('rmSync')
     expect(after).not.toContain('removeWorktree')

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   attachSocketErrorMsg,
@@ -7,10 +7,14 @@ import {
 } from '../clientAttach.js'
 
 const src = readFileSync(join(import.meta.dir, '../clientAttach.ts'), 'utf8')
-const agentSrc = readFileSync(
-  join(import.meta.dir, '../../screens/AgentView.tsx'),
-  'utf8',
-)
+const agentViewDir = join(import.meta.dir, '../../screens/agentView')
+const agentSrc = [
+  readFileSync(join(import.meta.dir, '../../screens/AgentView.tsx'), 'utf8'),
+  ...readdirSync(agentViewDir)
+    .filter(f => f.endsWith('.ts') || f.endsWith('.tsx'))
+    .sort()
+    .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+].join('\n')
 
 describe('attachSocketErrorMsg', () => {
   test('keeps message that already contains ENOENT', () => {

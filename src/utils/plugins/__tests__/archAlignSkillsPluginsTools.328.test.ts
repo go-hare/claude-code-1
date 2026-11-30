@@ -3,11 +3,11 @@ import { execFileSync } from 'child_process'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { ArtifactTool } from '@claude-code/builtin-tools/tools/ArtifactTool/ArtifactTool.js'
-import { AskUserQuestionTool } from '@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js'
-import { ClaudeDesignTool } from '@claude-code/builtin-tools/tools/ClaudeDesignTool/ClaudeDesignTool.js'
-import { PushNotificationTool } from '@claude-code/builtin-tools/tools/PushNotificationTool/PushNotificationTool.js'
-import { isDeferredTool } from '@claude-code/builtin-tools/tools/SearchExtraToolsTool/prompt.js'
+import { ArtifactTool } from 'src/tools/ArtifactTool/ArtifactTool.js'
+import { AskUserQuestionTool } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js'
+import { ClaudeDesignTool } from 'src/tools/ClaudeDesignTool/ClaudeDesignTool.js'
+import { PushNotificationTool } from 'src/tools/PushNotificationTool/PushNotificationTool.js'
+import { isDeferredTool } from 'src/tools/SearchExtraToolsTool/prompt.js'
 import {
   evaluateSkillAllowRule,
   formatSkillAllowRuleHeldBackReason,
@@ -15,7 +15,7 @@ import {
   isSha256PinnedSkillRule,
   runWithActiveForkedSkill,
   SkillTool,
-} from '@claude-code/builtin-tools/tools/SkillTool/SkillTool.js'
+} from 'src/tools/SkillTool/SkillTool.js'
 import {
   clearDynamicSkills,
   createSkillCommand,

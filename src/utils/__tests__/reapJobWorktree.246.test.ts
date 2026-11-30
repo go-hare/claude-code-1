@@ -11,6 +11,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -29,7 +30,21 @@ import {
 } from '../worktree.js'
 
 const utils = join(import.meta.dir, '..')
-const worktreeSrc = readFileSync(join(utils, 'worktree.ts'), 'utf8')
+const worktreeSrc = [
+  readFileSync(join(utils, 'worktree.ts'), 'utf8'),
+  ...readdirSync(join(utils, 'worktree'))
+    .filter(f => f.endsWith('.ts'))
+    .sort()
+    .map(f => readFileSync(join(utils, 'worktree', f), 'utf8')),
+].join('\n')
+const creationAndSetupSrc = readFileSync(
+  join(utils, 'worktree', 'creationAndSetup.ts'),
+  'utf8',
+)
+const cleanupAndReapingSrc = readFileSync(
+  join(utils, 'worktree', 'cleanupAndReaping.ts'),
+  'utf8',
+)
 const cleanupSrc = readFileSync(join(utils, 'cleanup.ts'), 'utf8')
 const gold = readFileSync(
   join(
@@ -116,10 +131,15 @@ describe('#16 Slu / vjr / xMs / $jr / zr (2.1.246)', () => {
     expect(worktreeSrc).toContain('origin/main')
     expect(worktreeSrc).toContain('origin/master')
     expect(worktreeSrc).toContain('its previous work was fully upstream')
-    const create = worktreeSrc.slice(
-      worktreeSrc.indexOf('async function getOrCreateWorktree('),
-      worktreeSrc.indexOf('export async function keepWorktree('),
+    const createStart = creationAndSetupSrc.indexOf(
+      'async function getOrCreateWorktree(',
     )
+    const createEnd = creationAndSetupSrc.indexOf(
+      'export async function execIntoTmuxWorktree',
+    )
+    expect(createStart).toBeGreaterThan(-1)
+    expect(createEnd).toBeGreaterThan(createStart)
+    const create = creationAndSetupSrc.slice(createStart, createEnd)
     expect(create).toContain(
       'await writeWorktreeBaseline(worktreePath, baseSha)',
     )
@@ -128,21 +148,22 @@ describe('#16 Slu / vjr / xMs / $jr / zr (2.1.246)', () => {
     ).toBeLessThan(create.lastIndexOf('existed: false'))
     expect(create).toContain('resetResumedWorktreeIfFullyUpstream(')
     expect(create).toContain('readWorktreeBaseline(worktreePath)')
-    const blu = worktreeSrc.indexOf(
+    const blu = cleanupAndReapingSrc.indexOf(
       'export async function cleanupStaleAgentWorktrees(',
     )
-    const slu = worktreeSrc.indexOf(
+    const slu = cleanupAndReapingSrc.indexOf(
       'export async function reapJobWorktreeIfSafe(',
     )
     expect(slu).toBeGreaterThan(-1)
     expect(blu).toBeGreaterThan(slu)
-    expect(worktreeSrc.slice(blu)).not.toContain('reapJobWorktreeIfSafe(')
-    expect(worktreeSrc.slice(blu)).toContain('isJobWorktreeSafeToReap(')
-    expect(worktreeSrc.slice(blu)).toContain('porcelainLockReason(')
-    expect(worktreeSrc.slice(blu)).toContain('releaseStaleClaudeWorktreeLocks(')
-    expect(worktreeSrc.slice(blu)).toContain('restoreWorktreeConfigExtension(')
-    expect(worktreeSrc.slice(blu)).toContain("'stale_cleanup'")
-    expect(worktreeSrc.slice(blu)).not.toContain("'-uno'")
+    const bluSlice = cleanupAndReapingSrc.slice(blu)
+    expect(bluSlice).not.toContain('reapJobWorktreeIfSafe(')
+    expect(bluSlice).toContain('isJobWorktreeSafeToReap(')
+    expect(bluSlice).toContain('porcelainLockReason(')
+    expect(bluSlice).toContain('releaseStaleClaudeWorktreeLocks(')
+    expect(bluSlice).toContain('restoreWorktreeConfigExtension(')
+    expect(bluSlice).toContain("'stale_cleanup'")
+    expect(bluSlice).not.toContain("'-uno'")
     expect(worktreeSrc).toContain("'job_retention_sweep'")
     expect(worktreeSrc).toContain("reason = 'unknown'")
     expect(worktreeSrc).toContain("outcome !== 'failed'")
@@ -236,10 +257,7 @@ describe('#16 Slu / vjr / xMs / $jr / zr (2.1.246)', () => {
       /executeHooksOutsideREPL[\s\S]{0,800}void storageV5/,
     )
     const exitSrc = readFileSync(
-      join(
-        utils,
-        '../../packages/builtin-tools/src/tools/ExitWorktreeTool/ExitWorktreeTool.ts',
-      ),
+      join(utils, '../../src/tools/ExitWorktreeTool/ExitWorktreeTool.ts'),
       'utf8',
     )
     expect(exitSrc).toMatch(/source:\s*'exit_tool'/)

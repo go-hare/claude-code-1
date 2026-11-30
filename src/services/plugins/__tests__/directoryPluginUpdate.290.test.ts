@@ -26,7 +26,10 @@ describe('Directory plugin update error & marketplace download folder (#160, #98
 
   test('marketplaceManager rejects non-plain directory marketplace names', () => {
     const mmSrc = readFileSync(
-      join(import.meta.dir, '../../../utils/plugins/marketplaceManager.ts'),
+      join(
+        import.meta.dir,
+        '../../../utils/plugins/marketplace/catalogParser.ts',
+      ),
       'utf8',
     )
     expect(mmSrc).toContain(

@@ -10,7 +10,14 @@
  */
 import { afterEach, describe, expect, test } from 'bun:test'
 import { execFileSync } from 'child_process'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
@@ -21,7 +28,18 @@ import {
 const ROOT = join(import.meta.dir, '..')
 const UTILS = join(import.meta.dir, '../../utils')
 const deleteJobSrc = readFileSync(join(ROOT, 'deleteJob.ts'), 'utf8')
-const worktreeSrc = readFileSync(join(UTILS, 'worktree.ts'), 'utf8')
+const worktreeSrc = [
+  readFileSync(join(UTILS, 'worktree.ts'), 'utf8'),
+  ...readdirSync(join(UTILS, 'worktree'))
+    .filter(f => f.endsWith('.ts'))
+    .sort()
+    .map(f => readFileSync(join(UTILS, 'worktree', f), 'utf8')),
+].join('\n')
+
+const gitRefsSrc = readFileSync(
+  join(UTILS, 'worktree', 'gitRefsAndInspection.ts'),
+  'utf8',
+)
 
 const temps: string[] = []
 
@@ -96,18 +114,22 @@ describe('densable 2.1.248 #20 deleteJob local-default unpushed exemption', () =
     expect(worktreeSrc).toContain('refs/heads/${originHeadRef.slice')
     expect(worktreeSrc).toContain("startsWith('origin/')")
     expect(worktreeSrc).toContain("'core.bare'")
-    const ums = worktreeSrc.slice(
-      worktreeSrc.indexOf('export async function isJobWorktreeFullyUpstream('),
-      worktreeSrc.indexOf('async function isJobWorktreeSafeToReap('),
+    const umsStart = gitRefsSrc.indexOf(
+      'export async function isJobWorktreeFullyUpstream(',
     )
+    const ljrStart = gitRefsSrc.indexOf(
+      'async function isJobWorktreeSafeToReap(',
+    )
+    const ljrEnd = gitRefsSrc.indexOf(
+      'export async function hasWorktreeChanges(',
+    )
+    expect(umsStart).toBeGreaterThan(-1)
+    expect(ljrStart).toBeGreaterThan(umsStart)
+    expect(ljrEnd).toBeGreaterThan(ljrStart)
+    const ums = gitRefsSrc.slice(umsStart, ljrStart)
     expect(ums).toContain('opts.primaryCheckoutVouches')
     expect(ums).toContain('[...remotesOnly, vouch,')
-    const ljr = worktreeSrc.slice(
-      worktreeSrc.indexOf('async function isJobWorktreeSafeToReap('),
-      worktreeSrc.indexOf(
-        'export async function resetResumedWorktreeIfFullyUpstream(',
-      ),
-    )
+    const ljr = gitRefsSrc.slice(ljrStart, ljrEnd)
     expect(ljr).toContain('primaryCheckoutVouches: false')
   })
 })

@@ -21,7 +21,10 @@ const replSrc = readFileSync(
   join(import.meta.dir, '../initReplBridge.ts'),
   'utf8',
 )
-const mainSrc = readFileSync(join(import.meta.dir, '../bridgeMain.ts'), 'utf8')
+const mainSrc = [
+  readFileSync(join(import.meta.dir, '../main/bridgeLoop.ts'), 'utf8'),
+  readFileSync(join(import.meta.dir, '../main/sessionLifecycle.ts'), 'utf8'),
+].join('\n')
 
 function landedWrite() {
   return mock(async (_sessionId: string, _title: string) => {

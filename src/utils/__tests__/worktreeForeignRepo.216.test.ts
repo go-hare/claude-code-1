@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdir, mkdtemp, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import {
   assertWorktreeNotForeignRepo,
   worktreeBranchName,
@@ -85,7 +85,14 @@ describe('assertWorktreeNotForeignRepo densable DXi (2.1.216 #9)', () => {
   })
 
   test('source contracts', () => {
-    const src = readFileSync(join(import.meta.dir, '../worktree.ts'), 'utf8')
+    const utilsDir = join(import.meta.dir, '..')
+    const src = [
+      readFileSync(join(utilsDir, 'worktree.ts'), 'utf8'),
+      ...readdirSync(join(utilsDir, 'worktree'))
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(utilsDir, 'worktree', f), 'utf8')),
+    ].join('\n')
     expect(src).toContain('git_worktree_resume_foreign_repo')
     expect(src).toContain('assertWorktreeNotForeignRepo')
     expect(src).toContain('belongs to a different repository (registered under')

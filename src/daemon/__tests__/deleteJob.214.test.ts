@@ -3,7 +3,14 @@
  * Pure source/contract + isolated jobdir fixtures (no live daemon).
  */
 import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import * as realXyr from '../xyrRespawn.js'
@@ -48,8 +55,15 @@ describe('densable C2e / gJ_ source contract #28', () => {
   })
 
   test('AgentView delete uses deleteJob force:true not bare removeJob', () => {
-    const src = readFileSync(join(SRC_ROOT, 'screens/AgentView.tsx'), 'utf8')
-    expect(src).toContain("from '../daemon/deleteJob.js'")
+    const agentViewDir = join(SRC_ROOT, 'screens/agentView')
+    const src = [
+      readFileSync(join(SRC_ROOT, 'screens/AgentView.tsx'), 'utf8'),
+      ...readdirSync(agentViewDir)
+        .filter(f => f.endsWith('.ts') || f.endsWith('.tsx'))
+        .sort()
+        .map(f => readFileSync(join(agentViewDir, f), 'utf8')),
+    ].join('\n')
+    expect(src).toMatch(/from '\.\.\/(?:\.\.\/)?daemon\/deleteJob\.js'/)
     expect(src).toContain('deleteJob(short, { force: true })')
     expect(src).not.toMatch(/await removeJob\(short\)/)
   })

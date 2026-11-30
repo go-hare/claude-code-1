@@ -3,7 +3,7 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { Client } from '@modelcontextprotocol/client'
-import { createLinkedTransportPair } from '@claude-code/mcp-client'
+import { createLinkedTransportPair } from '../../../services/mcp/InProcessTransport.js'
 import { buildMcpToolName } from 'src/services/mcp/mcpStringUtils.js'
 import { normalizeNameForMCP } from 'src/services/mcp/normalization.js'
 import {

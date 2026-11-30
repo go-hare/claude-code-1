@@ -2,11 +2,11 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { maskPushNotificationSecrets } from '../../../packages/builtin-tools/src/tools/PushNotificationTool/PushNotificationTool.js'
+import { maskPushNotificationSecrets } from '../../../src/tools/PushNotificationTool/PushNotificationTool.js'
 import {
   checkCrossMachineCredentialIsolation,
   CROSS_MACHINE_CREDENTIAL_ISOLATION_MESSAGE,
-} from '../../../packages/builtin-tools/src/tools/SendMessageTool/cloudHop.js'
+} from '../../../src/tools/SendMessageTool/cloudHop.js'
 import { computeBridgeQrLayout } from '../../components/BridgeDialog.js'
 import {
   getRunningBackgroundSubagentIds,

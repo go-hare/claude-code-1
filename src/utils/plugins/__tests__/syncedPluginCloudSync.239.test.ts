@@ -278,7 +278,7 @@ describe('leftover 239 AZn / jal / Fzf / Uzf', () => {
 
   test('N1h is wired at load; enable/disable are T0r; L1h at init', () => {
     const loader = readFileSync(
-      join(import.meta.dir, '../pluginLoader.ts'),
+      join(import.meta.dir, '../loader/sessionLoad.ts'),
       'utf8',
     )
     expect(loader).toContain('ensureSyncedPluginDirsHydrated')

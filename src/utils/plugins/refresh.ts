@@ -24,11 +24,11 @@ import type { AppState } from '../../state/AppState.js'
 import type {
   AgentDefinition,
   AgentDefinitionsResult,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 import {
   clearAgentDefinitionsCache,
   getAgentDefinitionsWithOverrides,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { PluginError } from '../../types/plugin.js'
 import { logForDebugging } from '../debug.js'
 import { errorMessage } from '../errors.js'

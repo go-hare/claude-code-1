@@ -1,6 +1,6 @@
 import { logForDebugging } from '../debug.js'
 import { sleep } from '../sleep.js'
-import { reservedMarketplaceLoadRefusal } from './marketplaceManager.js'
+import { reservedMarketplaceLoadRefusal } from './marketplace/types.js'
 
 /**
  * densable `qFe` delays `_gr`. Re-read a null marketplace catalog so a

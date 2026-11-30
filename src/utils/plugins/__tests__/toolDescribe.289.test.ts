@@ -57,10 +57,7 @@ const HOOKS = readFileSync(
   'utf8',
 )
 const AUTH = readFileSync(
-  join(
-    import.meta.dir,
-    '../../../../packages/builtin-tools/src/tools/McpAuthTool/McpAuthTool.ts',
-  ),
+  join(import.meta.dir, '../../../../src/tools/McpAuthTool/McpAuthTool.ts'),
   'utf8',
 )
 const CLIENT_DIR = join(import.meta.dir, '../../../services/mcp/client')

@@ -32,7 +32,7 @@ import {
 } from '../../git/gitdirHopWalk.js'
 import { expandPath } from '../../path.js'
 import { getPlatform } from '../../platform.js'
-import { isWorktreePathNetworkRelativeToCwd } from '../../worktree.js'
+import { isWorktreePathNetworkRelativeToCwd } from '../../worktree/pathAndSymlinkSafety.js'
 import type { GitDirBaselineEntry, GitDirEntryKind } from './constants.js'
 import {
   getLiveSandboxHostStates,

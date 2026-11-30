@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { Command } from '@commander-js/extra-typings'
-import { registerCliHostCommands } from '../../../cli/registerCliHostCommands.js'
+import { registerPluginCommands } from '../../../cli/commands/pluginCommands.js'
 import { getAskUserQuestionSurfacePolicy } from '../../../components/PluginRasterPanes.js'
 import {
   createPluginAuthoringMcpServer,
@@ -99,9 +99,7 @@ describe('Mods / Plugins / PluginAuthoring / ClaudeApiContent / PluginEval v2.1.
 
   test('#576 CLI plugin eval registers --disallow-tools option', () => {
     const program = new Command()
-    registerCliHostCommands(program, {
-      createSortedHelpConfig: () => ({}),
-    } as never)
+    registerPluginCommands(program)
     const pluginCmd = program.commands.find(c => c.name() === 'plugin')
     const evalCmd = pluginCmd?.commands.find(c => c.name() === 'eval')
     expect(evalCmd).toBeDefined()

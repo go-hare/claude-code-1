@@ -12,7 +12,7 @@ import { reregisterEnvironment } from '../envReregister.js'
 import type { BridgeApiClient, BridgeConfig } from '../types.js'
 
 const bridgeMainSrc = readFileSync(
-  join(import.meta.dir, '../bridgeMain.ts'),
+  join(import.meta.dir, '../main/bridgeLoop.ts'),
   'utf8',
 )
 

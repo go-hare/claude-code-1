@@ -24,7 +24,6 @@ import { plural } from '../stringUtils.js'
 import { which } from '../which.js'
 import { re } from './escapeSafeText.js'
 import { checkGitAvailable } from './gitAvailability.js'
-import { getMarketplace } from './marketplaceManager.js'
 import { getPluginsDirectory } from './pluginDirectories.js'
 import type {
   KnownMarketplace,
@@ -484,14 +483,14 @@ export async function loadMarketplacesWithGracefulDegradation(
   marketplaces: Array<{
     name: string
     config: KnownMarketplace
-    data: Awaited<ReturnType<typeof getMarketplace>> | null
+    data: PluginMarketplace | null
   }>
   failures: Array<{ name: string; error: string }>
 }> {
   const marketplaces: Array<{
     name: string
     config: KnownMarketplace
-    data: Awaited<ReturnType<typeof getMarketplace>> | null
+    data: PluginMarketplace | null
   }> = []
   const failures: Array<{ name: string; error: string }> = []
 
@@ -501,8 +500,9 @@ export async function loadMarketplacesWithGracefulDegradation(
       continue
     }
 
-    let data = null
+    let data: PluginMarketplace | null = null
     try {
+      const { getMarketplace } = await import('./marketplaceManager.js')
       data = await getMarketplace(name)
     } catch (err) {
       // Track individual marketplace failures but continue loading others

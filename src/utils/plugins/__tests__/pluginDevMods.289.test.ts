@@ -4,6 +4,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../../cli/__tests__/readMainSourceTree.js'
 import { DEV_MODS_PLACEHOLDER } from '../pluginDevMods.js'
 
 const root = join(import.meta.dir, '../../../..')
@@ -288,7 +289,7 @@ describe('densable 2.1.289 plugin_dev_mods', () => {
     expect(query).toContain('abort: () => {')
     expect(query).toContain('params.toolUseContext.abortController')
 
-    const main = readFileSync(join(root, 'src/main.tsx'), 'utf8')
+    const main = readMainSourceTree()
     expect(main).toContain('leftoverSideloadDisabled()')
     expect(main).toContain('leftoverSideloadFlagsDisabledMessage')
     expect(main).toContain(

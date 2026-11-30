@@ -1,5 +1,12 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
+import {
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { execFileNoThrowWithCwd } from '../execFileNoThrow.js'
@@ -59,10 +66,14 @@ describe('worktree Wave 4A (#710, #711, #783)', () => {
   })
 
   test('#783 createWorktreeForSession uses ^{commit} to disambiguate baseBranch', () => {
-    const src = readFileSync(
-      join(process.cwd(), 'src/utils/worktree.ts'),
-      'utf8',
-    )
+    const utilsDir = join(process.cwd(), 'src/utils')
+    const src = [
+      readFileSync(join(utilsDir, 'worktree.ts'), 'utf8'),
+      ...readdirSync(join(utilsDir, 'worktree'))
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(utilsDir, 'worktree', f), 'utf8')),
+    ].join('\n')
     expect(src).toContain('`${baseBranch}^{commit}`')
   })
 })

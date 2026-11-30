@@ -4,7 +4,7 @@
  * reservedMarketplaceLoadRefusal.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   MARKETPLACE_CATALOG_REREAD_DELAYS_MS,
@@ -87,14 +87,20 @@ describe('densable 2.1.251 #27 marketplace catalog re-read', () => {
   })
 
   test('skill-catalog preload calls the re-read; command paths do not', () => {
-    const loader = readFileSync(
-      join(import.meta.dir, '../pluginLoader.ts'),
+    const loaderDir = join(import.meta.dir, '../loader')
+    const marketplacePlugins = readFileSync(
+      join(loaderDir, 'marketplacePlugins.ts'),
       'utf8',
     )
-    expect(loader).toContain('rereadMarketplaceCatalogIfNull')
-    expect(loader).toContain('registryEntry')
-    expect(loader).not.toContain('hasRegistryEntry')
-    expect(loader).not.toContain('reservedMarketplaceLoadRefusal')
+    expect(marketplacePlugins).toContain('rereadMarketplaceCatalogIfNull')
+    expect(marketplacePlugins).toContain('registryEntry')
+    const allLoaderFiles = readdirSync(loaderDir)
+      .filter(file => file.endsWith('.ts'))
+      .sort()
+      .map(file => readFileSync(join(loaderDir, file), 'utf8'))
+      .join('\n')
+    expect(allLoaderFiles).not.toContain('hasRegistryEntry')
+    expect(allLoaderFiles).not.toContain('reservedMarketplaceLoadRefusal')
     const paths = readFileSync(
       join(import.meta.dir, '../pluginCommandPaths.ts'),
       'utf8',

@@ -31,10 +31,7 @@ const framesSrc = readFileSync(
   'utf8',
 )
 const runAgentSrc = readFileSync(
-  join(
-    import.meta.dir,
-    '../../../packages/builtin-tools/src/tools/AgentTool/runAgent.ts',
-  ),
+  join(import.meta.dir, '../../../src/tools/AgentTool/runAgent.ts'),
   'utf8',
 )
 

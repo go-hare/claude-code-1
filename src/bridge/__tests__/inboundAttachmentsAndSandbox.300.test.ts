@@ -26,7 +26,7 @@ describe('2.1.299/2.1.300 #656/#693/#694/#695/#820 bridge inboundAttachments & r
 
   test('#820 bridgeMain rejects --sandbox and --no-sandbox with removal message', () => {
     const src = readFileSync(
-      join(import.meta.dir, '..', 'bridgeMain.ts'),
+      join(import.meta.dir, '..', 'main', 'cliArgs.ts'),
       'utf8',
     )
     expect(src).toContain("arg === '--sandbox' || arg === '--no-sandbox'")

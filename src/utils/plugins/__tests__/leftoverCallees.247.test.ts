@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../../cli/__tests__/readMainSourceTree.js'
+import { readConfigSourceTree } from '../../../components/Settings/__tests__/readConfigSourceTree.js'
 import { getClaudeConfigHomeDir } from '../../envUtils.js'
 import { installedPluginsRegistryKey } from '../installedPluginsManager.js'
 
@@ -120,11 +122,8 @@ describe('densable 2.1.247 leftover callee 接', () => {
     expect(src).toContain('wrapWithSessionServices(node, storageV5)')
     expect(src).toContain('createRoot as createInkRoot')
     expect(src).toContain("'storageV5' in options")
-    const main = readFileSync(
-      join(import.meta.dir, '../../../main.tsx'),
-      'utf8',
-    )
-    expect(main).toContain("import('./utils/inkRoot.js')")
+    const main = readMainSourceTree()
+    expect(main).toContain("import('../../utils/inkRoot.js')")
     expect(main).not.toContain("import('@anthropic/ink'),")
   })
 
@@ -132,7 +131,7 @@ describe('densable 2.1.247 leftover callee 接', () => {
     const tool = readFileSync(
       join(
         import.meta.dir,
-        '../../../../packages/builtin-tools/src/tools/SendFeedbackTool/SendFeedbackTool.ts',
+        '../../../../src/tools/SendFeedbackTool/SendFeedbackTool.ts',
       ),
       'utf8',
     )
@@ -240,10 +239,7 @@ describe('densable 2.1.247 leftover callee 接', () => {
     expect(footer).toContain('FeedbackDraftFooter')
     expect(repl).toContain('FeedbackDraftNotice')
     expect(repl).toContain('onOpenFeedback={handleSurveyRequestFeedback}')
-    const config = readFileSync(
-      join(import.meta.dir, '../../../components/Settings/Config.tsx'),
-      'utf8',
-    )
+    const config = readConfigSourceTree()
     const draftsPanel = readFileSync(
       join(import.meta.dir, '../../../components/FeedbackDrafts.tsx'),
       'utf8',

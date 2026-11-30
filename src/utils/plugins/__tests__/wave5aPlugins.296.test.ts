@@ -74,7 +74,7 @@ describe('Wave 5A plugin & hooks alignments (#287, #366, #405/#406/#410/#425, #4
     const server = createPluginToolsMcpServer('meta-plugin', 1)
     const { Client } = await import('@modelcontextprotocol/client')
     const { createLinkedTransportPair } = await import(
-      '@claude-code/mcp-client'
+      '../../../services/mcp/InProcessTransport.js'
     )
     const [clientTransport, serverTransport] = createLinkedTransportPair()
     await server.connect(serverTransport)

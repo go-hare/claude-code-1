@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   BRIDGE_POINTER_BASE_TTL_MS,
@@ -206,7 +206,14 @@ describe('Wave 2D Bridge #1613 restart continuity & P2-#15 alignment', () => {
   })
 
   test('P2-#15: bridgeMain.ts does not read fabricated CLAUDE_BRIDGE_FORK_FROM_TITLE env var', () => {
-    const src = readFileSync(join(import.meta.dir, '../bridgeMain.ts'), 'utf8')
+    const mainDir = join(import.meta.dir, '../main')
+    const src = [
+      readFileSync(join(import.meta.dir, '../bridgeMain.ts'), 'utf8'),
+      ...readdirSync(mainDir)
+        .filter(f => f.endsWith('.ts'))
+        .sort()
+        .map(f => readFileSync(join(mainDir, f), 'utf8')),
+    ].join('\n')
     expect(src).not.toContain('CLAUDE_BRIDGE_FORK_FROM_TITLE')
   })
 

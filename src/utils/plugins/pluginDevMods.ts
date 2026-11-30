@@ -1193,7 +1193,7 @@ function buildAskDisplayRows(toolUseId: string, answer: string): unknown[] {
     require('../messages.js') as typeof import('../messages.js')
   const { AskUserQuestionTool } =
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require('@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js') as typeof import('@claude-code/builtin-tools/tools/AskUserQuestionTool/AskUserQuestionTool.js')
+    require('src/tools/AskUserQuestionTool/AskUserQuestionTool.js') as typeof import('src/tools/AskUserQuestionTool/AskUserQuestionTool.js')
   const assistantMsg = createAssistantMessage({
     content: [
       {

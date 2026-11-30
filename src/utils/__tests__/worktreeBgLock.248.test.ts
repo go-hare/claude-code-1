@@ -8,7 +8,7 @@
  * U pid check @204223670 sha=b882d7e4f98a21d8
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   adoptWorktreeForBgBoot,
@@ -23,10 +23,13 @@ const GOLD_NOT_ADOPTING =
 const GOLD_ADOPT_SKIPPED =
   '[worktree] bg adopt-time reclaim skipped: ${errorMessage(u)}'
 
-const worktreeSrc = readFileSync(
-  join(import.meta.dir, '..', 'worktree.ts'),
-  'utf8',
-)
+const worktreeSrc = [
+  readFileSync(join(import.meta.dir, '..', 'worktree.ts'), 'utf8'),
+  ...readdirSync(join(import.meta.dir, '..', 'worktree'))
+    .filter(f => f.endsWith('.ts'))
+    .sort()
+    .map(f => readFileSync(join(import.meta.dir, '..', 'worktree', f), 'utf8')),
+].join('\n')
 const setupSrc = readFileSync(
   join(import.meta.dir, '..', '..', 'setup.ts'),
   'utf8',

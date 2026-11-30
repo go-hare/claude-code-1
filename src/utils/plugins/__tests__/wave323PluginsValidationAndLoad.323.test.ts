@@ -445,7 +445,10 @@ describe('Wave 323 Group 5B — Plugins Validation, Loading & Cloud Sync', () =>
 
   test('#2185 gitSubmoduleUpdate always verifies SHA pins even when git submodule update exits non-zero', async () => {
     const mmSrc = await import('fs/promises').then(m =>
-      m.readFile(join(import.meta.dir, '../marketplaceManager.ts'), 'utf8'),
+      m.readFile(
+        join(import.meta.dir, '../marketplace/gitSubmodules.ts'),
+        'utf8',
+      ),
     )
     const start = mmSrc.indexOf('async function gitSubmoduleUpdate(')
     expect(start).toBeGreaterThan(-1)

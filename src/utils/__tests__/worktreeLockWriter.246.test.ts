@@ -4,7 +4,7 @@
  * Official SEA @216881038 (Cjr) / @216880667 (Ejr) / @207294539 (Be forgoIf).
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import {
   canReapDespiteLock,
@@ -13,10 +13,13 @@ import {
   parseClaudeWorktreeLockPid,
 } from '../worktree.js'
 
-const worktreeSrc = readFileSync(
-  join(import.meta.dir, '..', 'worktree.ts'),
-  'utf8',
-)
+const worktreeSrc = [
+  readFileSync(join(import.meta.dir, '..', 'worktree.ts'), 'utf8'),
+  ...readdirSync(join(import.meta.dir, '..', 'worktree'))
+    .filter(f => f.endsWith('.ts'))
+    .sort()
+    .map(f => readFileSync(join(import.meta.dir, '..', 'worktree', f), 'utf8')),
+].join('\n')
 const storageLockSrc = readFileSync(
   join(import.meta.dir, '..', 'storageV5', 'storageLock.ts'),
   'utf8',

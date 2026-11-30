@@ -480,7 +480,15 @@ describe('2.1.331 Wave 7 Core Disk Locks, History, Boot DI, Wave 5 Agent 6 ALS F
       readFileSync(join(repoRoot, 'src/skills/loadSkillsDir.ts'), 'utf8'),
     ).toContain('exitSessionContext(() => {\n  registerMCPSkillBuilders(')
     expect(
-      readFileSync(join(repoRoot, 'src/utils/worktree.ts'), 'utf8'),
+      [
+        readFileSync(join(repoRoot, 'src/utils/worktree.ts'), 'utf8'),
+        ...readdirSync(join(repoRoot, 'src/utils/worktree'))
+          .filter(f => f.endsWith('.ts'))
+          .sort()
+          .map(f =>
+            readFileSync(join(repoRoot, 'src/utils/worktree', f), 'utf8'),
+          ),
+      ].join('\n'),
     ).toContain(
       'exitSessionContext(() => {\n  registerWorktreeSessionProvider(',
     )

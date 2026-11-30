@@ -95,7 +95,7 @@ describe('Wave 325 Group 3 — Plugins & Marketplaces', () => {
     ).toBe(true)
 
     const src = readFileSync(
-      join(process.cwd(), 'src/utils/plugins/marketplaceManager.ts'),
+      join(process.cwd(), 'src/utils/plugins/marketplace/gitOps.ts'),
       'utf8',
     )
     expect(src).toContain(

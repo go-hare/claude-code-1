@@ -5,7 +5,6 @@
  * system to reduce code duplication and improve maintainability.
  */
 
-import { resolve, sep } from 'path'
 import * as semver from 'semver'
 import { execFileNoThrow } from '../execFileNoThrow.js'
 import { logForDebugging } from '../debug.js'
@@ -57,6 +56,7 @@ import {
   getPluginById,
   loadKnownMarketplacesConfigSafe,
 } from './marketplaceManager.js'
+import { validatePathWithinBase } from './pathGuard.js'
 import {
   isPluginCacheStorageV5,
   movePluginCacheDest,
@@ -122,37 +122,7 @@ export function getCurrentTimestamp(): string {
   return new Date().toISOString()
 }
 
-/**
- * Validate that a resolved path stays within a base directory.
- * Prevents path traversal attacks where malicious paths like './../../../etc/passwd'
- * could escape the expected directory.
- *
- * @param basePath - The base directory that the resolved path must stay within
- * @param relativePath - The relative path to validate
- * @returns The validated absolute path
- * @throws Error if the path would escape the base directory
- */
-export function validatePathWithinBase(
-  basePath: string,
-  relativePath: string,
-): string {
-  const resolvedPath = resolve(basePath, relativePath)
-  const normalizedBase = resolve(basePath) + sep
-
-  // Check if the resolved path starts with the base path
-  // Adding sep ensures we don't match partial directory names
-  // e.g., /foo/bar should not match /foo/barbaz
-  if (
-    !resolvedPath.startsWith(normalizedBase) &&
-    resolvedPath !== resolve(basePath)
-  ) {
-    throw new Error(
-      `Path traversal detected: "${relativePath}" would escape the base directory`,
-    )
-  }
-
-  return resolvedPath
-}
+export { validatePathWithinBase } from './pathGuard.js'
 
 /**
  * densable archive auth for install/update: when pluginId is `name@marketplace`

@@ -146,7 +146,7 @@ describe('Wave 319-321 bridge alignments (#1767, #1785/#1786/#1906/#1930, #1846,
 
     test('bridgeMain persists remoteDialogSeen only after y/yes consent', () => {
       const src = readFileSync(
-        join(import.meta.dir, '../bridgeMain.ts'),
+        join(import.meta.dir, '../main/interactiveMain.ts'),
         'utf8',
       )
       const checkIdx = src.indexOf("normalized !== 'y' && normalized !== 'yes'")

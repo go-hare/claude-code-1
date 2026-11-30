@@ -21,7 +21,15 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 
-const loader = readFileSync(join(import.meta.dir, '../pluginLoader.ts'), 'utf8')
+const cachePaths = readFileSync(
+  join(import.meta.dir, '../loader/cachePaths.ts'),
+  'utf8',
+)
+const sourceInstaller = readFileSync(
+  join(import.meta.dir, '../loader/sourceInstaller.ts'),
+  'utf8',
+)
+const loader = `${cachePaths}\n${sourceInstaller}`
 const staging = readFileSync(
   join(import.meta.dir, '../pluginCacheStaging.ts'),
   'utf8',
@@ -44,8 +52,8 @@ describe('#18 plugin SHA-dir cache (2.1.246)', () => {
     expect(staging).toContain('/\\.tmp~[0-9a-f]{8}$/')
     expect(staging).toContain('stagePluginCachePath')
     expect(staging).toContain('publishStagedPluginCache')
-    const o8 = loader.slice(
-      loader.indexOf('export async function copyPluginToVersionedCache('),
+    const o8 = cachePaths.slice(
+      cachePaths.indexOf('export async function copyPluginToVersionedCache('),
     )
     expect(o8).toContain('isCommandPluginLinkMode(entry?.source)')
     expect(o8).toContain('hasCommandPluginLinkFarm(cachePath)')

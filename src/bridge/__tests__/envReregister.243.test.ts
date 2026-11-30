@@ -271,7 +271,10 @@ describe('densable 2.1.243 #55 env remint', () => {
   })
 
   test('poll loop wires 404-only remint + crash-idle skip', () => {
-    const src = readFileSync(join(import.meta.dir, '../bridgeMain.ts'), 'utf8')
+    const src = readFileSync(
+      join(import.meta.dir, '../main/bridgeLoop.ts'),
+      'utf8',
+    )
     expect(src).toContain('err.status === 404')
     expect(src).toContain('sessionCrashed && activeSessions.size === 0')
     expect(src).toContain('MAX_ENV_REREGISTER_ATTEMPTS')

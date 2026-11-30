@@ -67,7 +67,7 @@ describe('v2.1.302–2.1.305 Bridge & Remote Control alignment', () => {
 
   test('#1055: bridgeMain logs saved spawn mode source at startup and on w toggle', () => {
     const bridgeMainSrc = readFileSync(
-      join(ROOT, 'src/bridge/bridgeMain.ts'),
+      join(ROOT, 'src/bridge/main/interactiveMain.ts'),
       'utf8',
     )
     expect(bridgeMainSrc).toContain(

@@ -14,10 +14,22 @@
  * Do not wire Slu into cleanupStaleAgentWorktrees.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
-const src = readFileSync(join(import.meta.dir, '../worktree.ts'), 'utf8')
+const utilsDir = join(import.meta.dir, '..')
+const src = [
+  readFileSync(join(utilsDir, 'worktree.ts'), 'utf8'),
+  ...readdirSync(join(utilsDir, 'worktree'))
+    .filter(f => f.endsWith('.ts'))
+    .sort()
+    .map(f => readFileSync(join(utilsDir, 'worktree', f), 'utf8')),
+].join('\n')
+
+const cleanupAndReapingSrc = readFileSync(
+  join(utilsDir, 'worktree', 'cleanupAndReaping.ts'),
+  'utf8',
+)
 
 const FMs = [
   /^agent-a[0-9a-f]{16}$/,
@@ -42,12 +54,16 @@ describe('worktree ephemeral slugs (2.1.246 FMs)', () => {
     expect(src).toContain('reapJobWorktreeIfSafe')
     expect(src).toContain('resetResumedWorktreeIfFullyUpstream')
     expect(src).toContain('CLAUDE_BASE')
-    const blu = src.indexOf('export async function cleanupStaleAgentWorktrees(')
-    expect(src.slice(blu)).not.toContain('reapJobWorktreeIfSafe(')
-    expect(src.slice(blu)).toContain('isJobWorktreeSafeToReap(')
-    expect(src.slice(blu)).toContain('releaseStaleClaudeWorktreeLocks(')
-    expect(src.slice(blu)).toContain('restoreWorktreeConfigExtension(')
-    expect(src.slice(blu)).toContain("'stale_cleanup'")
+    const blu = cleanupAndReapingSrc.indexOf(
+      'export async function cleanupStaleAgentWorktrees(',
+    )
+    expect(blu).toBeGreaterThan(-1)
+    const bluSlice = cleanupAndReapingSrc.slice(blu)
+    expect(bluSlice).not.toContain('reapJobWorktreeIfSafe(')
+    expect(bluSlice).toContain('isJobWorktreeSafeToReap(')
+    expect(bluSlice).toContain('releaseStaleClaudeWorktreeLocks(')
+    expect(bluSlice).toContain('restoreWorktreeConfigExtension(')
+    expect(bluSlice).toContain("'stale_cleanup'")
     expect(src).toContain('removeAgentWorktreeWithoutGitRoot(')
     expect(src).toContain('isWorktreePathRemovable(')
     expect(src).toContain('findWorktreePathSymlinkComponent(')

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import { readMainSourceTree } from '../../../cli/__tests__/readMainSourceTree.js'
 import { getClaudeConfigHomeDir } from '../../envUtils.js'
 import {
   knownMarketplacesRegistryKey,
@@ -148,12 +149,21 @@ describe('densable 2.1.247 eZ rme / Do', () => {
   })
 
   test('eZ cache-only goes through rme then Zfe/DSt', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../marketplaceManager.ts'),
+    const lookupSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/catalogLookup.ts'),
       'utf8',
     )
-    const eZ = src.slice(
-      src.indexOf('export async function getMarketplaceCacheOnly'),
+    const parserSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/catalogParser.ts'),
+      'utf8',
+    )
+    const typesSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/types.ts'),
+      'utf8',
+    )
+    const src = `${typesSrc}\n${parserSrc}\n${lookupSrc}`
+    const eZ = lookupSrc.slice(
+      lookupSrc.indexOf('export async function getMarketplaceCacheOnly'),
     )
     expect(eZ).toContain('readMarketplaceCacheEntry')
     expect(eZ).toContain('options?.registryEntry')
@@ -214,15 +224,17 @@ describe('densable 2.1.247 eZ rme / Do', () => {
   })
 
   test('LSt is four-arg and URL/settings V5 go through RBo/write', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../marketplaceManager.ts'),
+    const loaderSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/sourceLoader.ts'),
       'utf8',
     )
-    const start = src.indexOf('async function loadAndCacheMarketplace(')
-    const lSt = src.slice(
-      start,
-      src.indexOf('export async function addMarketplaceSource', start),
+    const parserSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/catalogParser.ts'),
+      'utf8',
     )
+    const src = `${parserSrc}\n${loaderSrc}`
+    const start = loaderSrc.indexOf('async function loadAndCacheMarketplace(')
+    const lSt = loaderSrc.slice(start)
     expect(lSt).toContain('storageV5?: unknown')
     expect(lSt).toContain('marketplaceName?: string')
     expect(lSt).toContain('fetchMarketplaceFromUrl(')
@@ -239,14 +251,18 @@ describe('densable 2.1.247 eZ rme / Do', () => {
   })
 
   test('bSt cache hit is y0n then Zfe, not readCachedMarketplace+pluginRoot', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../marketplaceManager.ts'),
+    const lookupSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/catalogLookup.ts'),
       'utf8',
     )
-    const start = src.indexOf('export const getMarketplace = memoize')
-    const bSt = src.slice(
+    const typesSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/types.ts'),
+      'utf8',
+    )
+    const start = lookupSrc.indexOf('export const getMarketplace = memoize')
+    const bSt = lookupSrc.slice(
       start,
-      src.indexOf('export async function getPluginByIdCacheOnly', start),
+      lookupSrc.indexOf('export async function getPluginByIdCacheOnly', start),
     )
     expect(bSt).toContain('throwIfReservedMarketplaceUntrusted(name, entry)')
     expect(bSt).toContain('readCachedMarketplaceZfe')
@@ -254,21 +270,18 @@ describe('densable 2.1.247 eZ rme / Do', () => {
     expect(bSt).toContain('loadKnownMarketplacesConfig(storageV5)')
     expect(bSt).not.toContain('return await readCachedMarketplace(')
     expect(bSt).toContain('Marketplace has relative source path (legacy state)')
-    expect(src).toContain(
+    expect(typesSrc).toContain(
       'Reserved marketplace name registered from untrusted source',
     )
   })
 
   test('CBo sanitizes every slash and non-segment chars', () => {
     const src = readFileSync(
-      join(import.meta.dir, '../marketplaceManager.ts'),
+      join(import.meta.dir, '../marketplace/types.ts'),
       'utf8',
     )
     const start = src.indexOf('function getCachePathForSource(')
-    const cBo = src.slice(
-      start,
-      src.indexOf('async function parseFileWithSchema', start),
-    )
+    const cBo = src.slice(start)
     expect(cBo).toContain("source.repo.replaceAll('/', '-')")
     expect(cBo).toContain(
       "source.package.replace('@', '').replaceAll('/', '-')",
@@ -278,10 +291,13 @@ describe('densable 2.1.247 eZ rme / Do', () => {
   })
 
   test('Qx re-clone is bak dance, skipLfs, m0n, inode skip', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../marketplaceManager.ts'),
-      'utf8',
-    )
+    const src = [
+      '../marketplace/gitOps.ts',
+      '../marketplace/sourceLoader.ts',
+      '../marketplaceManager.ts',
+    ]
+      .map(p => readFileSync(join(import.meta.dir, p), 'utf8'))
+      .join('\n')
     expect(src).toContain('const backupPath = `${cachePath}.bak`')
     expect(src).toContain('moving aside to allow re-clone')
     expect(src).toContain('GIT_LFS_SKIP_SMUDGE')
@@ -302,10 +318,15 @@ describe('densable 2.1.247 eZ rme / Do', () => {
   })
 
   test('kB is ELOOP/ENXIO/EISDIR and xSt/RBo retry on that errno', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../marketplaceManager.ts'),
+    const typesSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/types.ts'),
       'utf8',
     )
+    const parserSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/catalogParser.ts'),
+      'utf8',
+    )
+    const src = `${typesSrc}\n${parserSrc}`
     expect(src).toContain(
       "return code === 'ELOOP' || code === 'ENXIO' || code === 'EISDIR'",
     )
@@ -318,30 +339,41 @@ describe('densable 2.1.247 eZ rme / Do', () => {
   })
 
   test('QLn $St extends plugins as unknown; jS is Mo then ho', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../marketplaceManager.ts'),
+    const loaderSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/sourceLoader.ts'),
       'utf8',
     )
-    const fetch = src.slice(
-      src.indexOf('async function fetchMarketplaceFromUrl('),
-      src.indexOf('async function cacheMarketplaceFromUrl('),
+    const parserSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/catalogParser.ts'),
+      'utf8',
+    )
+    const fetch = loaderSrc.slice(
+      loaderSrc.indexOf('async function fetchMarketplaceFromUrl('),
+      loaderSrc.indexOf('async function cacheMarketplaceFromUrl('),
     )
     expect(fetch).toContain('.extend({ plugins: z.array(z.unknown()) })')
     expect(fetch).toContain('return response.data')
-    expect(src).toContain('function hoistMarketplacePlugins(')
-    expect(src).toContain("source: { source: 'unsupported' as const }")
-    expect(src).toContain("source: 'unsupported' as const")
-    expect(src).toContain('isBareMarketplacePluginSource(sourceValue)')
-    expect(src).toContain('Bare source names resolve under metadata.pluginRoot')
-    expect(src).toContain('data = applyMarketplacePluginRoot(data)')
-    expect(src).toContain('plugins: hoistMarketplacePlugins(rec.plugins)')
+    expect(parserSrc).toContain('function hoistMarketplacePlugins(')
+    expect(parserSrc).toContain("source: { source: 'unsupported' as const }")
+    expect(parserSrc).toContain("source: 'unsupported' as const")
+    expect(parserSrc).toContain('isBareMarketplacePluginSource(sourceValue)')
+    expect(parserSrc).toContain(
+      'Bare source names resolve under metadata.pluginRoot',
+    )
+    expect(parserSrc).toContain('data = applyMarketplacePluginRoot(data)')
+    expect(parserSrc).toContain('plugins: hoistMarketplacePlugins(rec.plugins)')
   })
 
   test('NSt/B$/hza/yza pin storageV5; B$ is getPluginById', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../marketplaceManager.ts'),
+    const lookupSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/catalogLookup.ts'),
       'utf8',
     )
+    const refreshSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/refresh.ts'),
+      'utf8',
+    )
+    const src = `${lookupSrc}\n${refreshSrc}`
     expect(src).toContain(
       'export async function getPluginByIdCacheOnly(\n  pluginId: string,\n  storageV5?: unknown,',
     )
@@ -358,9 +390,8 @@ describe('densable 2.1.247 eZ rme / Do', () => {
       'export async function refreshAllMarketplaces(storageV5?: unknown)',
     )
     expect(src).toContain('}, storageV5)')
-    const refresh = src.slice(
-      src.indexOf('export async function refreshMarketplace('),
-      src.indexOf('export async function setMarketplaceAutoUpdate('),
+    const refresh = refreshSrc.slice(
+      refreshSrc.indexOf('export async function refreshMarketplace('),
     )
     expect(refresh).toContain('storageV5?: unknown')
     expect(refresh).toContain('loadKnownMarketplacesConfig(storageV5)')
@@ -408,10 +439,7 @@ describe('densable 2.1.247 eZ rme / Do', () => {
     expect(handler).toContain('settingsSourceFromMarketplaceScope(raw)')
     expect(handler).toContain('getPinnedStorageV5()')
     expect(handler).toContain('(from ${options.scope} settings)')
-    const main = readFileSync(
-      join(import.meta.dir, '../../../main.tsx'),
-      'utf8',
-    )
+    const main = readMainSourceTree()
     expect(main).toContain(
       'Remove the marketplace declaration from a specific settings scope: user, project, or local. Omit to remove it from every scope.',
     )
@@ -424,17 +452,21 @@ describe('densable 2.1.247 eZ rme / Do', () => {
     expect((stamped as { telemetryMessage?: string }).telemetryMessage).toBe(
       'telem',
     )
-    const src = readFileSync(
-      join(import.meta.dir, '../marketplaceManager.ts'),
+    const typesSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/types.ts'),
       'utf8',
     )
-    expect(src).toContain('return /^\\w[\\w.@-]*$/.test(arg)')
-    expect(src).toContain(
+    const lookupSrc = readFileSync(
+      join(import.meta.dir, '../marketplace/catalogLookup.ts'),
+      'utf8',
+    )
+    expect(typesSrc).toContain('return /^\\w[\\w.@-]*$/.test(arg)')
+    expect(typesSrc).toContain(
       "return `claude ${command} ${arg}${extra ? ` ${extra}` : ''}`",
     )
-    const bSt = src.slice(
-      src.indexOf('export const getMarketplace = memoize'),
-      src.indexOf('export async function getPluginByIdCacheOnly'),
+    const bSt = lookupSrc.slice(
+      lookupSrc.indexOf('export const getMarketplace = memoize'),
+      lookupSrc.indexOf('export async function getPluginByIdCacheOnly'),
     )
     expect(bSt).toContain('throw withTelemetryMessage(')
     expect(bSt).not.toContain(
@@ -444,7 +476,7 @@ describe('densable 2.1.247 eZ rme / Do', () => {
 
   test('vSt 3rd is storageV5 .gcs-sha read; zip write stays FS', () => {
     const manager = readFileSync(
-      join(import.meta.dir, '../marketplaceManager.ts'),
+      join(import.meta.dir, '../marketplace/refresh.ts'),
       'utf8',
     )
     expect(manager).toContain('getMarketplacesCacheDir(),\n        storageV5,')
