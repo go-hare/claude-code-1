@@ -34,7 +34,11 @@ import { getActiveSessionFromAls, getBootstrapSessionHost, HostSlot, runWithSess
 import { checkComputerUseLock, tryAcquireComputerUseLock } from './computerUseLock.js';
 import { registerEscHotkey } from './escHotkey.js';
 import { getChicagoCoordinateMode } from './gates.js';
-import { getComputerUseHostAdapter, setComputerUseSystemKeyCombosReader } from './hostAdapter.js';
+import {
+  ensureComputerUseSessionHostResolver,
+  getComputerUseHostAdapter,
+  setComputerUseSystemKeyCombosReader,
+} from './hostAdapter.js';
 import { getComputerUseMCPRenderingOverrides } from './toolRendering.js';
 
 type CallOverride = Pick<Tool, 'call'>['call'];
@@ -281,6 +285,7 @@ export function buildSessionContext(): ComputerUseSessionContext {
 }
 
 function getOrBind(): Binding {
+  ensureComputerUseSessionHostResolver();
   const hostState = getWrapperHostState();
   if (hostState.binding) return hostState.binding;
   const ctx = buildSessionContext();

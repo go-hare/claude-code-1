@@ -1,10 +1,10 @@
 ---
-title: "88 个 Feature Flags - 构建时特性门控全解"
-description: "深入剖析 Claude Code 的 88+ 个构建时 feature flags：bun:bundle 编译时门控机制，揭示被编译器删除的隐藏功能模块。"
+title: "Feature Flags - 构建时特性门控全解"
+description: "深入剖析 Claude Code 的构建时 feature flags：bun:bundle 编译时门控机制、DEFAULT_BUILD_FEATURES 默认启用清单与完整调用点盘点。"
 keywords: ["feature flags", "特性标志", "构建时门控", "bun:bundle", "条件编译"]
 ---
 
-{/* 本章目标：完整梳理构建时 feature flag 系统的机制和所有 flag 的分类 */}
+{/* 本章目标：完整梳理构建时 feature flag 系统的机制、默认构建清单与所有 flag 的机器校验全表 */}
 
 ## feature() 是什么
 
@@ -14,61 +14,169 @@ Claude Code 使用 Bun 打包器的 `bun:bundle` 模块提供编译时特性门�
 // 源码中的用法（src/tools.ts 等）
 import { feature } from 'bun:bundle'
 
-const SleepTool = feature('PROACTIVE') || feature('KAIROS')
-  ? require('src/tools/SleepTool/SleepTool.js').SleepTool
+const MonitorTool = feature('MONITOR_TOOL')
+  ? require('src/tools/MonitorTool/MonitorTool.js').MonitorTool
   : null
 ```
 
-在 Anthropic 的内部构建中，`feature()` 在打包时被求值——返回 `true` 的代码会被保留，返回 `false` 的代码会被 **Dead Code Elimination (DCE)** 彻底移除。
+在打包阶段（`build.ts` 的 `Bun.build({ features })`）或开发模式（`scripts/dev.ts` 的 `bun run --feature <NAME>`），`feature('FLAG_NAME')` 会被编译期求值：
 
-在我们的反编译版本中，`feature` 从 `bun:bundle` 导入（声明在 `src/types/internal-modules.d.ts`），在运行时始终返回 `false`：
+- 命中的 flag 编译为常量 `true`，对应分支保留；
+- 未命中的 flag 编译为常量 `false`，对应分支被 **Dead Code Elimination (DCE)** 彻底移除，不会进入最终产物；
+- 未通过 `--feature` 注入时（例如裸跑 `bun test` 且未 mock `bun:bundle`），`feature()` 声明在 `src/types/internal-modules.d.ts`，默认返回 `false`：
 
 ```typescript
 // src/types/internal-modules.d.ts
 declare module 'bun:bundle' {
-  export function feature(name: string): boolean;
+  export function feature(name: string): boolean
 }
 ```
 
-这意味着所有 88+ 个 feature flag 后的代码**在运行时永远不会执行**，但代码本身完整保留，可以阅读和分析。
+### 默认构建与覆盖机制
 
-## Flags 分类全景
+本仓库所有默认启用的编译期 flag 统一维护在 `scripts/defines.ts` 的 `DEFAULT_BUILD_FEATURES` 中，`build.ts` 与 `scripts/dev.ts` 共享同一份清单：
+
+- **默认启用（ON）**：`bun run dev` 与 `bun run build` 均自动注入 `DEFAULT_BUILD_FEATURES` 全量条目；
+- **按需追加**：通过环境变量 `FEATURE_<FLAG_NAME>=1` 临时开启额外 flag（例如 `FEATURE_PROACTIVE=1 bun run dev`）；
+- **编译器语法限制**：`feature()` 只能直接写在 `if` 语句或三元表达式的条件位，不能赋给中间变量或包在辅助函数里，否则 Bun 无法静态折叠。
+
+## 全量 Feature Flags 清单（自动校验）
+
+下表由 `scripts/docs-check.ts` 针对 `scripts/defines.ts` 与 `src/`、`packages/` 生产源码（不含测试与 `.d.ts`）的 TypeScript AST 扫描结果自动校验。增删 flag 后可运行：
+
+```bash
+bun scripts/docs-check.ts --update-flags
+```
+
+{/* AUTO-FEATURE-FLAGS:START */}
+> 统计快照：`scripts/defines.ts` 共 **46** 个默认启用（ON）flag；`src/` 与 `packages/` 生产代码共发现 **78** 个独立 flag（46 ON + 32 OFF）、**959** 处 `feature()` 调用点。
+
+### 默认启用（DEFAULT_BUILD_FEATURES，46 个）
+
+| Flag | 构建默认 | 调用点 | 文件数 | 说明 |
+|------|----------|--------|--------|------|
+| `ACP` | `ON` | 1 | 1 | ACP 代理协议，支持外部 agent 接入 |
+| `AGENT_MEMORY_SNAPSHOT` | `ON` | 2 | 2 | Agent 记忆快照初始化与更新检查 |
+| `AGENT_TRIGGERS` | `ON` | 2 | 1 | 本地 Agent 触发器（工具调用时启动子代理） |
+| `AGENT_TRIGGERS_REMOTE` | `ON` | 1 | 1 | 远程 Agent 触发器（RemoteTriggerTool） |
+| `AUTOFIX_PR` | `ON` | 1 | 1 | `/autofix-pr` 命令（自动修复 PR） |
+| `AUTO_THEME` | `ON` | 1 | 1 | 自动主题检测（`theme: 'auto'` + OSC 11 / DEC 2031 监听） |
+| `AWAY_SUMMARY` | `ON` | 3 | 3 | 离线摘要（用户离开后生成会话总结） |
+| `BASH_CLASSIFIER` | `ON` | 34 | 17 | Bash 权限分类器与自动审批 |
+| `BG_SESSIONS` | `ON` | 30 | 23 | 后台会话管理（`ps` / `logs` / `attach` / `kill` / `--bg`） |
+| `BRIDGE_MODE` | `ON` | 56 | 23 | Remote Control / Bridge 模式，远程控制会话 |
+| `BUDDY` | `ON` | 2 | 2 | 陪伴宠物角色系统（`src/buddy/`） |
+| `BUILTIN_EXPLORE_PLAN_AGENTS` | `ON` | 1 | 1 | 内置 Explore / Plan 子代理类型 |
+| `CCR_AUTO_CONNECT` | `ON` | 2 | 2 | CCR 自动连接默认门（`tengu_cobalt_harbor`） |
+| `CHICAGO_MCP` | `ON` | 11 | 9 | Chicago / Computer Use MCP 集成 |
+| `CONNECTOR_TEXT` | `ON` | 7 | 6 | Connector 文本块类型与渲染扩展 |
+| `COORDINATOR_MODE` | `ON` | 30 | 19 | 多 worker 编排模式 |
+| `COWORKER_TYPE_TELEMETRY` | `ON` | 2 | 1 | `CLAUDE_CODE_COWORKER_TYPE` 遥测环境字段 |
+| `DAEMON` | `ON` | 10 | 7 | 守护进程模式，长驻 supervisor 管理后台 worker |
+| `ENHANCED_TELEMETRY_BETA` | `ON` | 1 | 1 | 增强遥测 beta 门（受环境变量与 GrowthBook 运行时控制） |
+| `EXPERIMENTAL_SEARCH_EXTRA_TOOLS` | `ON` | 6 | 5 | 延迟工具搜索与 inter-turn 异步预取管道 |
+| `EXPERIMENTAL_SKILL_SEARCH` | `ON` | 24 | 13 | 技能搜索与 `/skill-search`（运行时默认 OFF，需 `SKILL_SEARCH_ENABLED=1`） |
+| `EXTRACT_MEMORIES` | `ON` | 4 | 4 | 回合结束后台记忆提取 |
+| `HISTORY_PICKER` | `ON` | 4 | 3 | `Ctrl+R` 模态历史搜索选择器 |
+| `KAIROS` | `ON` | 151 | 82 | Kairos 主动助手与定时任务系统核心 |
+| `KAIROS_BRIEF` | `ON` | 44 | 28 | Kairos 简报模式（Brief 工具与定时汇报） |
+| `KAIROS_CHANNELS` | `ON` | 11 | 10 | MCP channels 通知、Logo notice 与权限回调 |
+| `KAIROS_GITHUB_WEBHOOKS` | `ON` | 5 | 5 | GitHub PR 订阅（SubscribePR）与 webhook 净化 |
+| `KAIROS_PUSH_NOTIFICATION` | `ON` | 5 | 4 | PushNotification 独立通知工具门控 |
+| `LAN_PIPES` | `ON` | 10 | 4 | 局域网 TCP + UDP beacon 协作通道（依赖 `UDS_INBOX`） |
+| `LODESTONE` | `ON` | 6 | 5 | 上下文锚点，优化长对话相关性检索 |
+| `MCP_SKILLS` | `ON` | 12 | 5 | MCP server `skill://` 资源技能发现 |
+| `MONITOR_TOOL` | `ON` | 22 | 12 | Monitor 工具，流式监控后台进程输出 |
+| `NATIVE_CLIPBOARD_IMAGE` | `ON` | 2 | 1 | macOS FFI 直读 `NSPasteboard` 剪贴板图片 |
+| `NEW_INIT` | `ON` | 2 | 1 | `/init` 新版初始化提示门（受环境变量与 GB 运行时控） |
+| `POWERSHELL_AUTO_MODE` | `ON` | 3 | 2 | PowerShell auto-mode 权限支持与分类器指引 |
+| `PROMPT_CACHE_BREAK_DETECTION` | `ON` | 8 | 7 | Prompt Cache 失效检测与归因 |
+| `REACTIVE_COMPACT` | `ON` | 7 | 7 | 413/PTL 扣留与响应式上下文压缩恢复 |
+| `SSH_REMOTE` | `ON` | 5 | 3 | SSH 远程连接，本地 REPL + 远端工具执行 |
+| `TEAMMEM` | `ON` | 46 | 17 | 团队记忆 `memory/team` 双向同步（需 OAuth + GitHub remote） |
+| `TOKEN_BUDGET` | `ON` | 8 | 6 | Token 预算管理与上限控制 |
+| `TRANSCRIPT_CLASSIFIER` | `ON` | 109 | 55 | 对话与自动模式安全分类器 |
+| `UDS_INBOX` | `ON` | 52 | 27 | 本机 UDS inbox / peers / pipes 跨会话通信 |
+| `ULTRATHINK` | `ON` | 1 | 1 | 超深度思考模式关键词与推理增强 |
+| `VOICE_MODE` | `ON` | 47 | 14 | Push-to-Talk 语音输入模式 |
+| `WEB_BROWSER_TOOL` | `ON` | 2 | 2 | 内置 WebBrowser 工具 |
+| `WORKFLOW_SCRIPTS` | `ON` | 15 | 11 | 工作流脚本引擎（`.claude/workflows/`） |
+
+### 默认关闭 / 内部 / 平台限定（OFF，32 个）
+
+| Flag | 构建默认 | 调用点 | 文件数 | 说明 |
+|------|----------|--------|--------|------|
+| `ABLATION_BASELINE` | `OFF` | 1 | 1 | 消融基线实验开关，关闭高级增强功能以测裸模型表现 |
+| `ALLOW_TEST_VERSIONS` | `OFF` | 3 | 2 | 允许原生安装器下载/切换到测试版本频道 |
+| `BREAK_CACHE_COMMAND` | `OFF` | 2 | 1 | 调试用手动破坏 prompt cache 的命令门控 |
+| `CCR_MIRROR` | `OFF` | 5 | 3 | CCR 单向出站镜像模式（`tengu_ccr_mirror`） |
+| `CCR_REMOTE_SETUP` | `OFF` | 1 | 1 | `/remote-setup` 远程环境配置命令 |
+| `CONTEXT_COLLAPSE` | `OFF` | 22 | 13 | 已禁用：空壳 stub，启用会抑制主动 `autoCompact` |
+| `DOWNLOAD_USER_SETTINGS` | `OFF` | 5 | 5 | 云端用户设置同步下载（print / workspace 控制面） |
+| `DUMP_SYSTEM_PROMPT` | `OFF` | 1 | 1 | `--dump-system-prompt` 快速导出系统提示词 |
+| `FILE_PERSISTENCE` | `OFF` | 3 | 2 | BYOC 环境下的回合文件持久化同步 |
+| `HARD_FAIL` | `OFF` | 2 | 2 | 内部严格失败模式（`logError` 时立即退出） |
+| `HISTORY_SNIP` | `OFF` | 14 | 12 | 已禁用：历史消息裁剪（SnipTool）暂不开启 |
+| `HOOK_PROMPTS` | `OFF` | 1 | 1 | Hook 交互式提示能力（`requestPrompt`） |
+| `IS_LIBC_GLIBC` | `OFF` | 1 | 1 | Linux glibc 原生二进制编译期平台标识 |
+| `IS_LIBC_MUSL` | `OFF` | 1 | 1 | Linux musl 原生二进制编译期平台标识 |
+| `MCP_RICH_OUTPUT` | `OFF` | 3 | 1 | MCP 工具输出富文本渲染与截断增强 |
+| `MEMORY_SHAPE_TELEMETRY` | `OFF` | 3 | 2 | 内部记忆召回/写入形态遥测（对应空实现 stub） |
+| `MESSAGE_ACTIONS` | `OFF` | 5 | 2 | 全屏模式下的消息光标与快捷操作键位 |
+| `NATIVE_CLIENT_ATTESTATION` | `OFF` | 1 | 1 | 原生客户端完整性证明（attestation） |
+| `OVERFLOW_TEST_TOOL` | `OFF` | 2 | 2 | 内部上下文溢出压测工具（对应空实现 stub） |
+| `PERFETTO_TRACING` | `OFF` | 1 | 1 | Perfetto 性能追踪导出 |
+| `PROACTIVE` | `OFF` | 47 | 31 | 主动模式（与 `KAIROS` 共享 Sleep/Tick 等能力臂） |
+| `QUICK_SEARCH` | `OFF` | 5 | 3 | 输入框快速搜索补全弹窗 |
+| `REVIEW_ARTIFACT` | `OFF` | 4 | 3 | 已禁用：代码审查产物（待排查 schema 兼容性） |
+| `SKILL_IMPROVEMENT` | `OFF` | 1 | 1 | 技能自动改进 hook（`tengu_copper_panda`） |
+| `SKILL_LEARNING` | `OFF` | 1 | 1 | 已禁用：技能自动学习模块 |
+| `SLOW_OPERATION_LOGGING` | `OFF` | 1 | 1 | 慢操作诊断日志记录 |
+| `STREAMLINED_OUTPUT` | `OFF` | 1 | 1 | `stream-json` 精简输出转换 |
+| `TERMINAL_PANEL` | `OFF` | 3 | 3 | 内嵌终端面板快捷键与提示（`tengu_terminal_panel`） |
+| `TREE_SITTER_BASH` | `OFF` | 3 | 1 | 已禁用：Tree-sitter Bash AST 解析路径（可选开启） |
+| `TREE_SITTER_BASH_SHADOW` | `OFF` | 5 | 2 | Tree-sitter Bash 影子对比评估 |
+| `UNATTENDED_RETRY` | `OFF` | 1 | 1 | 无人值守模式下的 API 扩展重试策略 |
+| `UPLOAD_USER_SETTINGS` | `OFF` | 2 | 2 | 云端用户设置同步上传 |
+{/* AUTO-FEATURE-FLAGS:END */}
+
+## 按领域快速导览
 
 <CardGroup cols={2}>
-  <Card title="Agent / 自动化" icon="robot">
-    **15 个 flags** — 控制 AI 的自主能力边界
+  <Card title="Agent / 主动协作" icon="robot">
+    控制自主执行、多代理编排与主动唤醒
 
-    `KAIROS` · `KAIROS_BRIEF` · `KAIROS_CHANNELS` · `KAIROS_DREAM` · `KAIROS_GITHUB_WEBHOOKS` · `KAIROS_PUSH_NOTIFICATION` · `PROACTIVE` · `COORDINATOR_MODE` · `FORK_SUBAGENT` · `AGENT_MEMORY_SNAPSHOT` · `AGENT_TRIGGERS` · `AGENT_TRIGGERS_REMOTE` · `VERIFICATION_AGENT` · `BUILTIN_EXPLORE_PLAN_AGENTS` · `MONITOR_TOOL`
+    `KAIROS` · `KAIROS_BRIEF` · `KAIROS_CHANNELS` · `KAIROS_GITHUB_WEBHOOKS` · `KAIROS_PUSH_NOTIFICATION` · `PROACTIVE` · `COORDINATOR_MODE` · `AGENT_TRIGGERS` · `AGENT_TRIGGERS_REMOTE` · `AGENT_MEMORY_SNAPSHOT` · `BUILTIN_EXPLORE_PLAN_AGENTS` · `MONITOR_TOOL`
   </Card>
 
-  <Card title="基础设施" icon="server">
-    **10 个 flags** — 控制运行环境和连接方式
+  <Card title="连接 / 基础设施" icon="server">
+    控制守护进程、远程桥接与跨会话通道
 
-    `DAEMON` · `BG_SESSIONS` · `BRIDGE_MODE` · `CCR_AUTO_CONNECT` · `CCR_MIRROR` · `CCR_REMOTE_SETUP` · `DIRECT_CONNECT` · `SSH_REMOTE` · `SELF_HOSTED_RUNNER` · `BYOC_ENVIRONMENT_RUNNER`
+    `DAEMON` · `BG_SESSIONS` · `BRIDGE_MODE` · `CCR_AUTO_CONNECT` · `CCR_MIRROR` · `CCR_REMOTE_SETUP` · `SSH_REMOTE` · `UDS_INBOX` · `LAN_PIPES` · `ACP`
   </Card>
 
-  <Card title="安全 / 分类" icon="shield-halved">
-    **6 个 flags** — 增强权限判断的智能性
+  <Card title="安全 / 分类 / 权限" icon="shield-halved">
+    控制命令与对话自动分类器
 
-    `TRANSCRIPT_CLASSIFIER` · `BASH_CLASSIFIER` · `TREE_SITTER_BASH` · `TREE_SITTER_BASH_SHADOW` · `NATIVE_CLIENT_ATTESTATION` · `ABLATION_BASELINE`
+    `TRANSCRIPT_CLASSIFIER` · `BASH_CLASSIFIER` · `POWERSHELL_AUTO_MODE` · `TREE_SITTER_BASH` · `TREE_SITTER_BASH_SHADOW` · `NATIVE_CLIENT_ATTESTATION`
   </Card>
 
-  <Card title="工具 / 能力" icon="toolbox">
-    **10 个 flags** — 新增的 AI 能力
+  <Card title="上下文 / 记忆 / 技能" icon="toolbox">
+    控制压缩恢复、记忆同步与工具/技能检索
 
-    `WEB_BROWSER_TOOL` · `TERMINAL_PANEL` · `CONTEXT_COLLAPSE` · `HISTORY_SNIP` · `OVERFLOW_TEST_TOOL` · `WORKFLOW_SCRIPTS` · `VOICE_MODE` · `MCP_RICH_OUTPUT` · `MCP_SKILLS` · `UDS_INBOX`
+    `REACTIVE_COMPACT` · `CONTEXT_COLLAPSE` · `HISTORY_SNIP` · `TOKEN_BUDGET` · `PROMPT_CACHE_BREAK_DETECTION` · `EXTRACT_MEMORIES` · `TEAMMEM` · `LODESTONE` · `MCP_SKILLS` · `EXPERIMENTAL_SKILL_SEARCH` · `EXPERIMENTAL_SEARCH_EXTRA_TOOLS` · `WORKFLOW_SCRIPTS`
   </Card>
 
-  <Card title="UI / 体验" icon="palette">
-    **8 个 flags** — 界面和交互改进
+  <Card title="UI / 多模态 / 工具" icon="palette">
+    控制交互面板、语音、剪贴板与浏览器工具
 
-    `MESSAGE_ACTIONS` · `QUICK_SEARCH` · `HISTORY_PICKER` · `AUTO_THEME` · `STREAMLINED_OUTPUT` · `COMPACTION_REMINDERS` · `TEMPLATES` · `BUDDY`
+    `VOICE_MODE` · `WEB_BROWSER_TOOL` · `CHICAGO_MCP` · `HISTORY_PICKER` · `AUTO_THEME` · `NATIVE_CLIPBOARD_IMAGE` · `BUDDY` · `MESSAGE_ACTIONS` · `QUICK_SEARCH` · `TERMINAL_PANEL` · `MCP_RICH_OUTPUT`
   </Card>
 
-  <Card title="平台 / 实验" icon="flask-vial">
-    **10+ 个 flags** — 实验性和平台级功能
+  <Card title="诊断 / 遥测 / 平台" icon="flask-vial">
+    控制调试、遥测扩展与编译目标
 
-    `DUMP_SYSTEM_PROMPT` · `UPLOAD_USER_SETTINGS` · `DOWNLOAD_USER_SETTINGS` · `EXPERIMENTAL_SKILL_SEARCH` · `ULTRAPLAN` · `ULTRATHINK` · `TORCH` · `LODESTONE` · `PERFETTO_TRACING` · `SLOW_OPERATION_LOGGING` · `HARD_FAIL` · `ALLOW_TEST_VERSIONS`
+    `ENHANCED_TELEMETRY_BETA` · `COWORKER_TYPE_TELEMETRY` · `MEMORY_SHAPE_TELEMETRY` · `DUMP_SYSTEM_PROMPT` · `PERFETTO_TRACING` · `SLOW_OPERATION_LOGGING` · `HARD_FAIL` · `ABLATION_BASELINE` · `ALLOW_TEST_VERSIONS` · `IS_LIBC_GLIBC` · `IS_LIBC_MUSL`
   </Card>
 </CardGroup>
 
@@ -92,7 +200,7 @@ const MonitorTool = feature('MONITOR_TOOL')
 ```typescript
 // src/commands.ts — 注册斜杠命令
 if (feature('VOICE_MODE')) {
-  commands.push({ name: 'voice', description: '...' })
+  commands.push(voiceCommand)
 }
 ```
 
@@ -106,12 +214,10 @@ export const AFK_MODE_BETA_HEADER = feature('TRANSCRIPT_CLASSIFIER')
 ```
 
 <Note>
-由于 `feature()` 在构建时求值，被 DCE 移除的代码不会增加最终打包体积。但在反编译版本中，这些代码全部保留——这正是我们能够进行完整分析的原因。
+由于 `feature()` 在构建时求值，未启用的代码分支会被 Bun 打包器完全移除，不增加最终产物大小；而在源码仓库中它们仍完整保留，便于对照上游演进。
 </Note>
 
-## 有趣的发现
+## 已刻意禁用与已拆除清单
 
-- **KAIROS 家族**最庞大——6 个相关 flag 控制从核心功能到推送通知的方方面面
-- **ABLATION_BASELINE** 是用于"科学对照实验"的——它会关闭 thinking、compaction、auto-memory 等高级功能，测量裸 API 调用的基线性能
-- **BUDDY** 是一个 AI 吉祥物/精灵系统——在 `src/buddy/` 目录下有完整实现
-- **ULTRAPLAN** 和 **ULTRATHINK** 暗示着比当前 extended thinking 更高级的推理模式
+- **在 `scripts/defines.ts` 中注释保留但默认关闭（6 个）**：`TREE_SITTER_BASH`、`HISTORY_SNIP`、`CONTEXT_COLLAPSE`（后两者空实现风险会抑制主动 `autoCompact`）、`FORK_SUBAGENT`（产品门已改为运行时 `isForkSubagentProductEnabled()`，源码不再读该编译旗标）、`REVIEW_ARTIFACT`、`SKILL_LEARNING`。
+- **已彻底拆除的废弃/官方 OFF 旗标（切勿复活）**：`ULTRAPLAN` 编译旗标（`/ultraplan` 已改为运行时产品门 `isUltraplanProductEnabled()`）、`CACHED_MICROCOMPACT`、`SHOT_STATS`、`VERIFICATION_AGENT`、`TEMPLATES`、`COMMIT_ATTRIBUTION`、`DIRECT_CONNECT`。

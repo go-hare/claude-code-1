@@ -1,4 +1,4 @@
-// Auto-generated stub — replace with real implementation
+// Intentional no-op stub (feature 'CONNECTOR_TEXT' is ON; types defined, isConnectorTextBlock returns false for external API).
 export type ConnectorTextBlock = {
   type: string
   connector_text: string

@@ -61,8 +61,9 @@ bun run check:bundle
 # Full check (typecheck + lint fix + test + docs) — 任务完成后必须运行
 bun run precheck
 
-# 文档站体检（导航完整性 / 代码路径引用 / 行号越界 / 孤儿页）
+# 文档站体检（导航完整性 / 代码路径引用 / 行号越界 / 孤儿页 / Feature Flag 同步）
 bun run docs:check
+bun scripts/docs-check.ts --update-flags   # 自动刷新 docs/internals/feature-flags.mdx 的 Flag 清单表
 
 # Remote Control Server
 bun run rcs
@@ -266,7 +267,7 @@ Feature flags control which functionality is enabled at runtime. 代码中统一
 
 **类型声明**: `src/types/internal-modules.d.ts` 中声明了 `bun:bundle` 模块的 `feature` 函数签名。
 
-**统计口径**：想知道当前准确的启用/禁用数量，直接数 `scripts/defines.ts` 的 `DEFAULT_BUILD_FEATURES`——本文的分组是为了可读性，条目变动时容易漏改。
+**统计口径与自动校验**：唯一真源是 `scripts/defines.ts` 的 `DEFAULT_BUILD_FEATURES`（当前 **46 个**）。`bun run docs:check` 的 `[5] Feature flag 文档同步检查` 会自动比对 `scripts/defines.ts`、`src/`/`packages/` 生产代码调用点、`docs/internals/feature-flags.mdx` 及本文计数；增删 flag 后可运行 `bun scripts/docs-check.ts --update-flags` 刷新文档表。
 
 **新增功能的正确做法**: 保留 `import { feature } from 'bun:bundle'` + `feature('FLAG_NAME')` 的标准模式，在运行时通过环境变量或配置控制，不要绕过 feature flag 直接 import。
 
@@ -332,6 +333,32 @@ Effort 解析对齐 densable 2.1.289 的 model-driven 链路：`sessionEffort`�
 | Magic Docs / LSP Server | Restored — Magic Docs 自动更新 + LSP 服务器管理器 |
 | Plugins / Marketplace | Restored — 插件安装/卸载/启用/禁用 + Marketplace 浏览（`src/services/plugins` + `src/utils/plugins`） |
 | MCP OAuth | **完整 densable 客户端**（`src/services/mcp/auth.ts`：浏览器 OAuth、refresh、step-up、XAA 实验路径）。旧文档 “Simplified” 已过时；边角：XAA GA 锁 / IDE lockfile token |
+
+#### Intentional No-Op Stubs（17 个，均带 `// Intentional no-op stub` 标头）
+
+以下模块在源码中保留空操作实现以维持上游对齐、静态 import / 类型契约或测试隔离（不要随意删除，也不要误当成未完成的业务代码）：
+
+| 文件 | 门控条件 | 默认构建态 | 保留原因 / 行为 |
+|------|----------|------------|----------------|
+| `src/services/contextCollapse/index.ts` | `feature('CONTEXT_COLLAPSE')` | OFF | 空实现（启用会抑制主动 `autoCompact`）；保留 `RootSessionSlot` 态供 `.331` 多 host 测试隔离 |
+| `src/services/contextCollapse/operations.ts` | `feature('CONTEXT_COLLAPSE')` | OFF | `projectView` 恒等透传 |
+| `src/services/contextCollapse/persist.ts` | `feature('CONTEXT_COLLAPSE')` | OFF | `sessionRestore.ts` 静态 import；`restoreFromEntries` 空操作 |
+| `src/memdir/memoryShapeTelemetry.ts` | `feature('MEMORY_SHAPE_TELEMETRY')` | OFF | 内部记忆召回/写入形态遥测空操作 |
+| `src/tools/OverflowTestTool/OverflowTestTool.ts` | `feature('OVERFLOW_TEST_TOOL')` | OFF | 内部溢出压测工具空壳（`OVERFLOW_TEST_TOOL_NAME = ''`） |
+| `src/hooks/notifs/useAntOrgWarningNotification.ts` | `USER_TYPE === 'ant'` | ant-only | Anthropic 内部 org 警告通知 hook |
+| `src/tools/TungstenTool/TungstenTool.ts` | `USER_TYPE === 'ant'` | ant-only | 内部 Tungsten 虚拟终端工具空壳（同目录另有兼容 `.js`） |
+| `src/tools/TungstenTool/TungstenLiveMonitor.ts` | `USER_TYPE === 'ant'` | ant-only | 内部 Tungsten 实时监控 UI（返回 `null`） |
+| `src/utils/protectedNamespace.ts` | `USER_TYPE === 'ant'` | ant-only | 内部敏感命名空间遥测检测（恒返回 `false`） |
+| `src/utils/sdkHeapDumpMonitor.ts` | `USER_TYPE === 'ant'` | ant-only | 内部 headless SDK 堆转储监控空操作 |
+| `src/utils/sessionDataUploader.ts` | `USER_TYPE === 'ant'` | ant-only | 内部会话 turn 数据上传器空操作 |
+| `src/services/skillSearch/remoteSkillLoader.ts` | `feature('EXPERIMENTAL_SKILL_SEARCH')` | ON（运行时默认 OFF） | 内部远程 `akiBackend` 技能加载器未恢复，返回空结果 |
+| `src/services/skillSearch/remoteSkillState.ts` | `feature('EXPERIMENTAL_SKILL_SEARCH')` | ON（运行时默认 OFF） | 远程技能发现状态未恢复，返回 `null`/`undefined` |
+| `src/services/skillSearch/telemetry.ts` | `feature('EXPERIMENTAL_SKILL_SEARCH')` | ON（运行时默认 OFF） | 远程技能加载遥测空操作 |
+| `src/services/sessionTranscript/sessionTranscript.ts` | `feature('KAIROS')` | ON | Assistant 模式按日精简 transcript 写入未恢复，空操作 |
+| `src/types/connectorText.ts` | `feature('CONNECTOR_TEXT')` | ON | 真实导出 `ConnectorTextBlock`/`ConnectorTextDelta` 类型；外部 API 无内部 connector 块，`isConnectorTextBlock` 恒返回 `false` |
+| `packages/@ant/ink/src/core/devtools.ts` | `NODE_ENV === 'development'` | dev-only | Ink reconciler 可选 `react-devtools-core` 挂载点，空导出避免缺 dev 依赖报错 |
+
+> 另注：原带 `Auto-generated stub` 注释的 4 个纯类型模块已修正标头——`src/types/messageQueueTypes.ts` 是完整类型定义；`src/types/tools.ts`（含 `workflowProgress` 重导出）、`src/types/utils.ts` 与 `src/services/oauth/types.ts` 为宽松反编译类型 shim，用于解耦循环依赖与兼容调用点。
 
 ### Key Type Files
 

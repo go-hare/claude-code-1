@@ -1,4 +1,4 @@
-// Auto-generated stub — replace with real implementation
+// OAuth, billing, and referral API type aliases (permissive decompiled shims shared by auth/config/referral).
 export type BillingType = any
 export type ReferralEligibilityResponse = any
 export type OAuthTokens = any

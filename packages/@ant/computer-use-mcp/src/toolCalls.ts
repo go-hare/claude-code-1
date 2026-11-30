@@ -856,8 +856,8 @@ function parseKeyChord(text: string): string[] {
 type MouseDragHostState = {
   /**
    * Errors on double-down but not on up-without-down. Scoped per session host
-   * (with a standalone fallback when src/utils/sessionRoot is unbound) and
-   * reset on every lock acquire so an interrupted drag never leaks across
+   * (with a standalone fallback when no session host resolver is registered)
+   * and reset on every lock acquire so an interrupted drag never leaks across
    * hosts or lock holders.
    */
   mouseButtonHeld: boolean
@@ -869,18 +869,33 @@ type MouseDragHostState = {
 
 const defaultCuMcpHost: object = {}
 const mouseDragStateByHost = new WeakMap<object, MouseDragHostState>()
+let sessionHostResolver: (() => object) | null = null
+
+/**
+ * Registers a host-provided callback returning the active session host object
+ * used to isolate `left_mouse_down` / `left_mouse_up` drag state across
+ * concurrent sessions. Pass `null` to restore the standalone single-host
+ * default.
+ */
+export function setComputerUseSessionHostResolver(
+  resolver: (() => object) | null,
+): void {
+  sessionHostResolver = resolver
+}
 
 function getCurrentCuMcpHost(): object {
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const mod = require('../../../../src/utils/sessionRoot.js') as {
-      getBootstrapSessionHost?: () => object
+  if (sessionHostResolver !== null) {
+    try {
+      const host = sessionHostResolver()
+      if (
+        host !== null &&
+        (typeof host === 'object' || typeof host === 'function')
+      ) {
+        return host
+      }
+    } catch {
+      return defaultCuMcpHost
     }
-    if (typeof mod.getBootstrapSessionHost === 'function') {
-      return mod.getBootstrapSessionHost()
-    }
-  } catch {
-    // Standalone package execution/tests without src/ bound
   }
   return defaultCuMcpHost
 }
@@ -4650,4 +4665,7 @@ export const _test = {
   FINDER_BUNDLE_ID,
   SYSTEM_MENU_BAR_BUNDLE_ID,
   FILE_EXPLORER_PATH,
+  defaultCuMcpHost,
+  getCurrentCuMcpHost,
+  getSessionHostResolver: () => sessionHostResolver,
 }

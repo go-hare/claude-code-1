@@ -1,4 +1,4 @@
-// Auto-generated stub — replace with real implementation
+// Centralized tool progress type shims and workflow progress re-exports (breaks tool↔UI import cycles).
 export type AgentToolProgress = any
 export type BashProgress = any
 export type MCPProgress = any

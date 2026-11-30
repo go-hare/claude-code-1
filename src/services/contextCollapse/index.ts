@@ -1,4 +1,4 @@
-// Auto-generated stub — replace with real implementation
+// Intentional no-op stub (feature 'CONTEXT_COLLAPSE' is OFF; enabling suppresses proactive autoCompact).
 import type { Message } from '../../types/message.js'
 import type { ToolUseContext } from '../../Tool.js'
 import type { QuerySource } from '../../constants/querySource.js'

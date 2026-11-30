@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { setComputerUseSessionHostResolver } from '@ant/computer-use-mcp'
 import type {
   ComputerUseHostAdapter,
   Logger,
@@ -113,6 +114,19 @@ export function isComputerUseSystemKeyCombosGranted(): boolean {
   }
 }
 
+const resolveBootstrapSessionHost = (): object => getBootstrapSessionHost()
+
+/**
+ * Registers the CLI's ALS-backed session host resolver with
+ * `@ant/computer-use-mcp` so `left_mouse_down` / `left_mouse_up` drag state
+ * is isolated per session host without cross-boundary imports from `packages/`.
+ */
+export function ensureComputerUseSessionHostResolver(): void {
+  setComputerUseSessionHostResolver(resolveBootstrapSessionHost)
+}
+
+ensureComputerUseSessionHostResolver()
+
 /**
  * Per-host singleton. Built once on first CU tool call; native modules
  * (both `@ant/computer-use-input` and `@ant/computer-use-swift`) are loaded
@@ -120,6 +134,7 @@ export function isComputerUseSystemKeyCombosGranted(): boolean {
  * degraded mode.
  */
 export function getComputerUseHostAdapter(): ComputerUseHostAdapter {
+  ensureComputerUseSessionHostResolver()
   const hostState = getHostAdapterHostState()
   if (hostState.cached) return hostState.cached
   hostState.cached = {

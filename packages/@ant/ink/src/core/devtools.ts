@@ -1,2 +1,2 @@
-// Auto-generated stub — replace with real implementation
+// Intentional no-op stub (NODE_ENV === 'development' optional react-devtools-core hook; avoids missing dev dep).
 export {}

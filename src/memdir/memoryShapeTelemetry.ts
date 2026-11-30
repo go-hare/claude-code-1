@@ -1,4 +1,4 @@
-// Auto-generated stub — replace with real implementation
+// Intentional no-op stub (feature 'MEMORY_SHAPE_TELEMETRY' is OFF; internal memory recall/write shape telemetry).
 import type { MemoryHeader } from './memoryScan.js'
 import type { MemoryScope } from '../utils/memoryFileDetection.js'
 

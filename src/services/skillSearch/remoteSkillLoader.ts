@@ -1,4 +1,4 @@
-// Auto-generated stub — replace with real implementation
+// Intentional no-op stub (feature 'EXPERIMENTAL_SKILL_SEARCH' is ON; internal remote akiBackend loader not restored).
 export function loadRemoteSkill(
   _slug: string,
   _url: string,

@@ -52,7 +52,11 @@ export { ALL_SUB_GATES_OFF, ALL_SUB_GATES_ON } from './subGates.js'
 export { API_RESIZE_PARAMS, targetImageSize } from './imageResize.js'
 export type { ResizeParams } from './imageResize.js'
 
-export { defersLockAcquire, handleToolCall } from './toolCalls.js'
+export {
+  defersLockAcquire,
+  handleToolCall,
+  setComputerUseSessionHostResolver,
+} from './toolCalls.js'
 export type {
   CuCallTelemetry,
   CuCallToolResult,

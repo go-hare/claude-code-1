@@ -1,4 +1,4 @@
-// Auto-generated stub — replace with real implementation
+// Intentional no-op stub (feature 'EXPERIMENTAL_SKILL_SEARCH' is ON; internal remote skill load telemetry not restored).
 export function logRemoteSkillLoaded(_data: {
   slug: string
   cacheHit: boolean

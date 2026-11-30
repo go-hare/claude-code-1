@@ -13,7 +13,10 @@ import { enableConfigs } from '../config.js'
 import { logForDebugging } from '../debug.js'
 import { filterAppsForDescription } from './appNames.js'
 import { getChicagoCoordinateMode } from './gates.js'
-import { getComputerUseHostAdapter } from './hostAdapter.js'
+import {
+  ensureComputerUseSessionHostResolver,
+  getComputerUseHostAdapter,
+} from './hostAdapter.js'
 
 const APP_ENUM_TIMEOUT_MS = 1000
 
@@ -60,6 +63,7 @@ async function tryGetInstalledAppNames(): Promise<string[] | undefined> {
 export async function createComputerUseMcpServerForCli(): Promise<
   ReturnType<typeof createComputerUseMcpServer>
 > {
+  ensureComputerUseSessionHostResolver()
   const adapter = getComputerUseHostAdapter()
   const coordinateMode = getChicagoCoordinateMode()
   const server = createComputerUseMcpServer(adapter, coordinateMode)

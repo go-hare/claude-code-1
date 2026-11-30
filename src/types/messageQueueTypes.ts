@@ -1,4 +1,4 @@
-// Auto-generated stub — replace with real implementation
+// Queue operation log entry types shared by messageQueueManager and session logs.
 export type QueueOperationMessage = {
   type: 'queue-operation'
   operation: QueueOperation
