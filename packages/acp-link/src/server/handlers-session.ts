@@ -1,12 +1,18 @@
-import * as acp from '@agentclientprotocol/sdk'
+import type * as acp from '@agentclientprotocol/sdk'
 import type { WSContext } from 'hono/ws'
 import { cancelPendingPermissions } from './acp-client.js'
-import { send, sendJsonRpcError } from './client-send.js'
+import {
+  extractJsonRpcErrorCode,
+  getErrorMessage,
+  send,
+  sendJsonRpcError,
+  sendJsonRpcResult,
+} from './client-send.js'
 import { resolveNewSessionPermissionMode } from './permission-mode.js'
 import {
   clients,
-  getAgentConfig,
   getDefaultPermissionMode,
+  getServerConfig,
   logAgent,
   logPrompt,
   logSession,
@@ -18,11 +24,18 @@ import {
   JSONRPC_INVALID_REQUEST,
   JSONRPC_METHOD_NOT_FOUND,
   type ContentBlock,
+  type JsonRpcId,
 } from './types.js'
 
 export async function handleNewSession(
   ws: WSContext,
-  params: { cwd?: string; permissionMode?: string },
+  params: {
+    cwd?: string
+    permissionMode?: string
+    mcpServers?: acp.McpServer[]
+    _meta?: Record<string, unknown>
+  },
+  rpcId?: JsonRpcId,
 ): Promise<void> {
   const state = clients.get(ws)
   if (!state?.connection) {
@@ -38,14 +51,15 @@ export async function handleNewSession(
     sendJsonRpcError(
       ws,
       state,
-      state?.pendingJsonRpc?.id ?? null,
+      rpcId ?? null,
       JSONRPC_INVALID_REQUEST,
       'Not connected to agent',
+      rpcId !== undefined,
     )
     return
   }
 
-  const { cwd: AGENT_CWD } = getAgentConfig()
+  const { cwd: AGENT_CWD } = getServerConfig()
 
   try {
     const sessionCwd = params.cwd || AGENT_CWD
@@ -59,16 +73,24 @@ export async function handleNewSession(
       sendJsonRpcError(
         ws,
         state,
-        state.pendingJsonRpc?.id ?? null,
+        rpcId ?? null,
         JSONRPC_INVALID_PARAMS,
-        (error as Error).message,
+        getErrorMessage(error),
+        rpcId !== undefined,
       )
       return
     }
+    const meta =
+      params._meta || permissionMode
+        ? {
+            ...(params._meta ?? {}),
+            ...(permissionMode ? { permissionMode } : {}),
+          }
+        : undefined
     const result = await state.connection.newSession({
       cwd: sessionCwd,
-      mcpServers: [],
-      ...(permissionMode ? { _meta: { permissionMode } } : {}),
+      mcpServers: params.mcpServers ?? [],
+      ...(meta ? { _meta: meta } : {}),
     })
 
     state.sessionId = result.sessionId
@@ -82,19 +104,26 @@ export async function handleNewSession(
       'created',
     )
 
-    send(ws, 'session_created', {
-      ...result,
-      promptCapabilities: state.promptCapabilities,
-      models: state.modelState,
-    })
+    if (rpcId !== undefined) {
+      // ACP v1 JSON-RPC response: forward raw NewSessionResponse untouched.
+      sendJsonRpcResult(ws, rpcId, result)
+    } else {
+      send(ws, 'session_created', {
+        ...result,
+        promptCapabilities: state.promptCapabilities,
+        models: state.modelState,
+      })
+    }
   } catch (error) {
-    logSession.error({ error: (error as Error).message }, 'create failed')
+    const message = getErrorMessage(error)
+    logSession.error({ error: message }, 'create failed')
     sendJsonRpcError(
       ws,
       state,
-      state.pendingJsonRpc?.id ?? null,
-      JSONRPC_INTERNAL_ERROR,
-      `Failed to create session: ${(error as Error).message}`,
+      rpcId ?? null,
+      extractJsonRpcErrorCode(error, JSONRPC_INTERNAL_ERROR),
+      `Failed to create session: ${message}`,
+      rpcId !== undefined,
     )
   }
 }
@@ -106,7 +135,12 @@ export async function handleNewSession(
 
 export async function handleListSessions(
   ws: WSContext,
-  params: { cwd?: string; cursor?: string },
+  params: {
+    cwd?: string | null
+    cursor?: string | null
+    _meta?: Record<string, unknown>
+  },
+  rpcId?: JsonRpcId,
 ): Promise<void> {
   const state = clients.get(ws)
   if (!state?.connection) {
@@ -122,9 +156,10 @@ export async function handleListSessions(
     sendJsonRpcError(
       ws,
       state,
-      state?.pendingJsonRpc?.id ?? null,
+      rpcId ?? null,
       JSONRPC_INVALID_REQUEST,
       'Not connected to agent',
+      rpcId !== undefined,
     )
     return
   }
@@ -133,9 +168,10 @@ export async function handleListSessions(
     sendJsonRpcError(
       ws,
       state,
-      state.pendingJsonRpc?.id ?? null,
+      rpcId ?? null,
       JSONRPC_METHOD_NOT_FOUND,
       'Listing sessions is not supported by this agent',
+      rpcId !== undefined,
     )
     return
   }
@@ -144,7 +180,22 @@ export async function handleListSessions(
     const result = await state.connection.listSessions({
       cwd: params.cwd,
       cursor: params.cursor,
+      ...(params._meta ? { _meta: params._meta } : {}),
     })
+
+    if (rpcId !== undefined) {
+      logSession.info(
+        {
+          total: result.sessions.length,
+          hasMore: !!result.nextCursor,
+        },
+        'listed',
+      )
+      // ACP v1 JSON-RPC response: forward raw ListSessionsResponse without
+      // truncating sessions (preserving cursor pagination consistency).
+      sendJsonRpcResult(ws, rpcId, result)
+      return
+    }
 
     const MAX_SESSIONS = 20
     const sessions = result.sessions.slice(0, MAX_SESSIONS)
@@ -169,20 +220,28 @@ export async function handleListSessions(
       _meta: result._meta,
     })
   } catch (error) {
-    logSession.error({ error: (error as Error).message }, 'list failed')
+    const message = getErrorMessage(error)
+    logSession.error({ error: message }, 'list failed')
     sendJsonRpcError(
       ws,
       state,
-      state.pendingJsonRpc?.id ?? null,
-      JSONRPC_INTERNAL_ERROR,
-      `Failed to list sessions: ${(error as Error).message}`,
+      rpcId ?? null,
+      extractJsonRpcErrorCode(error, JSONRPC_INTERNAL_ERROR),
+      `Failed to list sessions: ${message}`,
+      rpcId !== undefined,
     )
   }
 }
 
 export async function handleLoadSession(
   ws: WSContext,
-  params: { sessionId: string; cwd?: string },
+  params: {
+    sessionId: string
+    cwd?: string
+    mcpServers?: acp.McpServer[]
+    _meta?: Record<string, unknown>
+  },
+  rpcId?: JsonRpcId,
 ): Promise<void> {
   const state = clients.get(ws)
   if (!state?.connection) {
@@ -198,9 +257,10 @@ export async function handleLoadSession(
     sendJsonRpcError(
       ws,
       state,
-      state?.pendingJsonRpc?.id ?? null,
+      rpcId ?? null,
       JSONRPC_INVALID_REQUEST,
       'Not connected to agent',
+      rpcId !== undefined,
     )
     return
   }
@@ -209,14 +269,15 @@ export async function handleLoadSession(
     sendJsonRpcError(
       ws,
       state,
-      state.pendingJsonRpc?.id ?? null,
+      rpcId ?? null,
       JSONRPC_METHOD_NOT_FOUND,
       'Loading sessions is not supported by this agent',
+      rpcId !== undefined,
     )
     return
   }
 
-  const { cwd: AGENT_CWD } = getAgentConfig()
+  const { cwd: AGENT_CWD } = getServerConfig()
 
   try {
     const sessionCwd = params.cwd || AGENT_CWD
@@ -224,33 +285,48 @@ export async function handleLoadSession(
     const result = await state.connection.loadSession({
       sessionId,
       cwd: sessionCwd,
-      mcpServers: [],
+      mcpServers: params.mcpServers ?? [],
+      ...(params._meta ? { _meta: params._meta } : {}),
     })
 
     state.sessionId = sessionId
-    state.modelState = result.models ?? null
+    state.modelState = result?.models ?? null
     logSession.info({ sessionId, cwd: sessionCwd }, 'loaded')
 
-    send(ws, 'session_loaded', {
-      sessionId,
-      promptCapabilities: state.promptCapabilities,
-      models: state.modelState,
-    })
+    if (rpcId !== undefined) {
+      // ACP v1 JSON-RPC response: forward raw LoadSessionResponse untouched
+      // (preserving modes, configOptions, models, _meta).
+      sendJsonRpcResult(ws, rpcId, result ?? {})
+    } else {
+      send(ws, 'session_loaded', {
+        sessionId,
+        promptCapabilities: state.promptCapabilities,
+        models: state.modelState,
+      })
+    }
   } catch (error) {
-    logSession.error({ error: (error as Error).message }, 'load failed')
+    const message = getErrorMessage(error)
+    logSession.error({ error: message }, 'load failed')
     sendJsonRpcError(
       ws,
       state,
-      state.pendingJsonRpc?.id ?? null,
-      JSONRPC_INTERNAL_ERROR,
-      `Failed to load session: ${(error as Error).message}`,
+      rpcId ?? null,
+      extractJsonRpcErrorCode(error, JSONRPC_INTERNAL_ERROR),
+      `Failed to load session: ${message}`,
+      rpcId !== undefined,
     )
   }
 }
 
 export async function handleResumeSession(
   ws: WSContext,
-  params: { sessionId: string; cwd?: string },
+  params: {
+    sessionId: string
+    cwd?: string
+    mcpServers?: acp.McpServer[]
+    _meta?: Record<string, unknown>
+  },
+  rpcId?: JsonRpcId,
 ): Promise<void> {
   const state = clients.get(ws)
   if (!state?.connection) {
@@ -266,9 +342,10 @@ export async function handleResumeSession(
     sendJsonRpcError(
       ws,
       state,
-      state?.pendingJsonRpc?.id ?? null,
+      rpcId ?? null,
       JSONRPC_INVALID_REQUEST,
       'Not connected to agent',
+      rpcId !== undefined,
     )
     return
   }
@@ -277,14 +354,15 @@ export async function handleResumeSession(
     sendJsonRpcError(
       ws,
       state,
-      state.pendingJsonRpc?.id ?? null,
+      rpcId ?? null,
       JSONRPC_METHOD_NOT_FOUND,
       'Resuming sessions is not supported by this agent',
+      rpcId !== undefined,
     )
     return
   }
 
-  const { cwd: AGENT_CWD } = getAgentConfig()
+  const { cwd: AGENT_CWD } = getServerConfig()
 
   try {
     const sessionCwd = params.cwd || AGENT_CWD
@@ -292,25 +370,37 @@ export async function handleResumeSession(
     const result = await state.connection.unstable_resumeSession({
       sessionId,
       cwd: sessionCwd,
+      ...(params.mcpServers !== undefined
+        ? { mcpServers: params.mcpServers }
+        : {}),
+      ...(params._meta ? { _meta: params._meta } : {}),
     })
 
     state.sessionId = sessionId
-    state.modelState = result.models ?? null
+    state.modelState = result?.models ?? null
     logSession.info({ sessionId, cwd: sessionCwd }, 'resumed')
 
-    send(ws, 'session_resumed', {
-      sessionId,
-      promptCapabilities: state.promptCapabilities,
-      models: state.modelState,
-    })
+    if (rpcId !== undefined) {
+      // ACP v1 JSON-RPC response: forward raw ResumeSessionResponse untouched
+      // (preserving modes, configOptions, models, _meta).
+      sendJsonRpcResult(ws, rpcId, result ?? {})
+    } else {
+      send(ws, 'session_resumed', {
+        sessionId,
+        promptCapabilities: state.promptCapabilities,
+        models: state.modelState,
+      })
+    }
   } catch (error) {
-    logSession.error({ error: (error as Error).message }, 'resume failed')
+    const message = getErrorMessage(error)
+    logSession.error({ error: message }, 'resume failed')
     sendJsonRpcError(
       ws,
       state,
-      state.pendingJsonRpc?.id ?? null,
-      JSONRPC_INTERNAL_ERROR,
-      `Failed to resume session: ${(error as Error).message}`,
+      rpcId ?? null,
+      extractJsonRpcErrorCode(error, JSONRPC_INTERNAL_ERROR),
+      `Failed to resume session: ${message}`,
+      rpcId !== undefined,
     )
   }
 }
@@ -318,18 +408,32 @@ export async function handleResumeSession(
 // Reference: Zed's AcpThread.send() forwards Vec<acp::ContentBlock> to agent
 export async function handlePrompt(
   ws: WSContext,
-  params: { content: ContentBlock[] },
+  params: {
+    content: ContentBlock[]
+    sessionId?: string
+    messageId?: string | null
+    _meta?: Record<string, unknown>
+  },
+  rpcId?: JsonRpcId,
 ): Promise<void> {
   const state = clients.get(ws)
-  if (!state?.connection || !state.sessionId) {
+  const targetSessionId = params.sessionId ?? state?.sessionId ?? null
+  if (!state?.connection || !targetSessionId) {
     sendJsonRpcError(
       ws,
       state,
-      state?.pendingJsonRpc?.id ?? null,
+      rpcId ?? null,
       JSONRPC_INVALID_REQUEST,
       'No active session',
+      rpcId !== undefined,
     )
     return
+  }
+
+  const trackedPromptId =
+    rpcId !== undefined && rpcId !== null ? rpcId : undefined
+  if (trackedPromptId !== undefined) {
+    state.inFlightPromptSessions.set(trackedPromptId, targetSessionId)
   }
 
   try {
@@ -345,65 +449,90 @@ export async function handlePrompt(
     )
 
     const result = await state.connection.prompt({
-      sessionId: state.sessionId,
+      sessionId: targetSessionId,
       prompt: params.content as acp.ContentBlock[],
+      ...(params.messageId !== undefined
+        ? { messageId: params.messageId }
+        : {}),
+      ...(params._meta !== undefined ? { _meta: params._meta } : {}),
     })
 
     logPrompt.info({ stopReason: result.stopReason }, 'completed')
-    send(ws, 'prompt_complete', result)
+    if (rpcId !== undefined) {
+      sendJsonRpcResult(ws, rpcId, result)
+    } else {
+      send(ws, 'prompt_complete', result)
+    }
   } catch (error) {
-    logPrompt.error({ error: (error as Error).message }, 'failed')
+    const message = getErrorMessage(error)
+    logPrompt.error({ error: message }, 'failed')
     sendJsonRpcError(
       ws,
       state,
-      state.pendingJsonRpc?.id ?? null,
-      JSONRPC_INTERNAL_ERROR,
-      `Prompt failed: ${(error as Error).message}`,
+      rpcId ?? null,
+      extractJsonRpcErrorCode(error, JSONRPC_INTERNAL_ERROR),
+      `Prompt failed: ${message}`,
+      rpcId !== undefined,
     )
+  } finally {
+    if (trackedPromptId !== undefined) {
+      state.inFlightPromptSessions.delete(trackedPromptId)
+    }
   }
 }
 
 // Handle cancel request from client
-export async function handleCancel(ws: WSContext): Promise<void> {
+export async function handleCancel(
+  ws: WSContext,
+  sessionId?: string,
+): Promise<void> {
   const state = clients.get(ws)
-  if (!state?.connection || !state.sessionId) {
+  const targetSessionId = sessionId ?? state?.sessionId ?? null
+  if (!state?.connection || !targetSessionId) {
     logWs.warn('cancel requested but no active session')
     return
   }
 
-  logSession.info({ sessionId: state.sessionId }, 'cancel requested')
-  cancelPendingPermissions(state)
+  logSession.info({ sessionId: targetSessionId }, 'cancel requested')
+  cancelPendingPermissions(state, targetSessionId)
 
   try {
-    await state.connection.cancel({ sessionId: state.sessionId })
-    logSession.info({ sessionId: state.sessionId }, 'cancel sent')
+    await state.connection.cancel({ sessionId: targetSessionId })
+    logSession.info({ sessionId: targetSessionId }, 'cancel sent')
   } catch (error) {
-    logSession.error({ error: (error as Error).message }, 'cancel failed')
+    logSession.error({ error: getErrorMessage(error) }, 'cancel failed')
   }
 }
 
 // Reference: Zed's AgentModelSelector.select_model() calls connection.set_session_model()
 export async function handleSetSessionModel(
   ws: WSContext,
-  params: { modelId: string },
+  params: {
+    modelId: string
+    sessionId?: string
+    _meta?: Record<string, unknown>
+  },
+  rpcId?: JsonRpcId,
 ): Promise<void> {
   const state = clients.get(ws)
-  if (!state?.connection || !state.sessionId) {
+  const targetSessionId = params.sessionId ?? state?.sessionId ?? null
+  if (!state?.connection || !targetSessionId) {
     sendJsonRpcError(
       ws,
       state,
-      state?.pendingJsonRpc?.id ?? null,
+      rpcId ?? null,
       JSONRPC_INVALID_REQUEST,
       'No active session',
+      rpcId !== undefined,
     )
     return
   }
 
-  if (!state.modelState) {
+  if (rpcId === undefined && !state.modelState) {
     sendJsonRpcError(
       ws,
       state,
-      state.pendingJsonRpc?.id ?? null,
+      null,
       JSONRPC_METHOD_NOT_FOUND,
       'Model selection not supported by this agent',
     )
@@ -412,24 +541,34 @@ export async function handleSetSessionModel(
 
   try {
     logSession.info(
-      { sessionId: state.sessionId, modelId: params.modelId },
+      { sessionId: targetSessionId, modelId: params.modelId },
       'setting model',
     )
-    await state.connection.unstable_setSessionModel({
-      sessionId: state.sessionId,
+    const result = await state.connection.unstable_setSessionModel({
+      sessionId: targetSessionId,
       modelId: params.modelId,
+      ...(params._meta !== undefined ? { _meta: params._meta } : {}),
     })
-    state.modelState = { ...state.modelState, currentModelId: params.modelId }
-    send(ws, 'model_changed', { modelId: params.modelId })
+    if (state.modelState && targetSessionId === state.sessionId) {
+      state.modelState = { ...state.modelState, currentModelId: params.modelId }
+    }
+    if (rpcId !== undefined) {
+      // ACP v1 SetSessionModelResponse is `{}` (optional `_meta`).
+      sendJsonRpcResult(ws, rpcId, result ?? {})
+    } else {
+      send(ws, 'model_changed', { modelId: params.modelId })
+    }
     logSession.info({ modelId: params.modelId }, 'model changed')
   } catch (error) {
-    logSession.error({ error: (error as Error).message }, 'set model failed')
+    const message = getErrorMessage(error)
+    logSession.error({ error: message }, 'set model failed')
     sendJsonRpcError(
       ws,
       state,
-      state.pendingJsonRpc?.id ?? null,
-      JSONRPC_INTERNAL_ERROR,
-      `Failed to set model: ${(error as Error).message}`,
+      rpcId ?? null,
+      extractJsonRpcErrorCode(error, JSONRPC_INTERNAL_ERROR),
+      `Failed to set model: ${message}`,
+      rpcId !== undefined,
     )
   }
 }

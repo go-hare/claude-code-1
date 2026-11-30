@@ -37,9 +37,8 @@ export function toolInfoFromToolUse(
       // terminal/release) is not wired through BashTool yet. Embedding a fake
       // terminalId here would cause compliant clients to fail terminal/output
       // lookups, so we fall back to inline text content per audit doc §5.2.
-      // The _supportsTerminalOutput flag is retained for forward compatibility
-      // once terminal/create is actually plumbed through.
-      void _supportsTerminalOutput
+      // The `_supportsTerminalOutput` parameter is retained on the signature
+      // for caller compatibility until terminal/create is plumbed through.
       return {
         title: command,
         kind: 'execute',

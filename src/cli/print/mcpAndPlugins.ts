@@ -63,7 +63,7 @@ import { mergeAndFilterTools } from 'src/utils/toolPool.js'
 import {
   createSyntheticOutputTool,
   SYNTHETIC_OUTPUT_TOOL_NAME,
-} from '@claude-code/builtin-tools/tools/SyntheticOutputTool/SyntheticOutputTool.js'
+} from 'src/tools/SyntheticOutputTool/SyntheticOutputTool.js'
 import { RemoteIO } from 'src/cli/remoteIO.js'
 import { getSessionIngressAuthToken } from 'src/utils/sessionIngressAuth.js'
 import { takeInitialUserMessage } from 'src/utils/sessionStart.js'

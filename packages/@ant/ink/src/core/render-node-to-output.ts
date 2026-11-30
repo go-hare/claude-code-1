@@ -32,6 +32,7 @@ import { stringWidth } from './stringWidth.js'
 import {
   expandTabsForWrap,
   hasEscOrC1,
+  isUnterminatedOrAbortedSequence,
   sanitizeBidiControls,
 } from './tabstops.js'
 import { isXtermJs } from './terminal.js'
@@ -1166,22 +1167,19 @@ const ESC_OR_CSI_RE =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: densable uR ESC/CSI
   /[\x1b\x9b]/g
 const C1_STRING_RE = /[\x90\x98\x9d-\x9f]/g
-const LEFTOVER_SEQ_RE =
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: densable _R leftover seq
-  /^\x1b[P\]X^_k]/
 const DCS_OR_APC_ST_RE =
   // biome-ignore lint/suspicious/noControlCharactersInRegex: densable mR DCS/APC ST
   /^\x1b[P_].*\x07$|\x9c/s
 
 type OutputToken = { type: 'text' | 'sequence'; value: string }
 
-function tokenizeForTabExpand(text: string, last: boolean): OutputToken[] {
+function tokenizeForTabExpand(text: string): OutputToken[] {
   const tokenizer = createTokenizer({ forOutput: true })
   const tokens: OutputToken[] = tokenizer.feed(text)
   const leftover = tokenizer.buffer()
   if (leftover !== '') {
     tokens.push({
-      type: last && !LEFTOVER_SEQ_RE.test(leftover) ? 'sequence' : 'text',
+      type: 'text',
       value: leftover,
     })
   }
@@ -1192,7 +1190,8 @@ function tabExpandableText(token: OutputToken): string | undefined {
   if (
     token.type === 'text' ||
     token.value.includes('\n') ||
-    DCS_OR_APC_ST_RE.test(token.value)
+    DCS_OR_APC_ST_RE.test(token.value) ||
+    isUnterminatedOrAbortedSequence(token.value)
   ) {
     return token.value.replace(ESC_OR_CSI_RE, '\x18').replace(C1_STRING_RE, '')
   }
@@ -1205,20 +1204,19 @@ function tabExpandableText(token: OutputToken): string | undefined {
 function expandSequenceTabLines(
   lines: readonly string[],
 ): string[] | undefined {
-  const needed = lines.some((line, i) => {
+  const needed = lines.some(line => {
     if (!hasEscOrC1(line)) return false
-    const last = i === lines.length - 1
-    return tokenizeForTabExpand(line, last).some(token => {
+    return tokenizeForTabExpand(line).some(token => {
       const rewritten = tabExpandableText(token)
       return (rewritten ?? token.value) !== token.value
     })
   })
   if (!needed) return undefined
   let column = 0
-  return lines.map((rawLine, i) => {
+  return lines.map(rawLine => {
     const line = sanitizeBidiControls(rawLine)
     let out = ''
-    for (const token of tokenizeForTabExpand(line, i === lines.length - 1)) {
+    for (const token of tokenizeForTabExpand(line)) {
       const expandable = tabExpandableText(token)
       if (expandable === undefined) {
         out += token.value

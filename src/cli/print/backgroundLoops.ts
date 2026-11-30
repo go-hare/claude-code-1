@@ -150,6 +150,7 @@ export function setupUdsInboxLoop(streamCtx: HeadlessStreamingContext): void {
     // densable vPr("mode-changed") — replace the earlier status-only listener so
     // mode flips both emit SDK status and release held peer messages (zqp).
     setPermissionModeChangedListener(newMode => {
+      void streamCtx.hostEngine.setPermissionMode(newMode)
       if (
         newMode === 'default' ||
         newMode === 'acceptEdits' ||

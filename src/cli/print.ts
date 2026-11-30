@@ -17,7 +17,7 @@ import type { McpSdkServerConfig } from 'src/services/mcp/types.js'
 import {
   type AgentDefinition,
   isBuiltInAgent,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { ThinkingConfig } from 'src/utils/thinking.js'
 import {
   type processSessionStartHooks,
@@ -99,7 +99,7 @@ import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
 import { errorMessage } from '../utils/errors.js'
 import { registerHookEventHandler } from 'src/utils/hooks/hookEvents.js'
 import { randomUUID, type UUID } from 'crypto'
-import { SYNTHETIC_OUTPUT_TOOL_NAME } from '@claude-code/builtin-tools/tools/SyntheticOutputTool/SyntheticOutputTool.js'
+import { SYNTHETIC_OUTPUT_TOOL_NAME } from 'src/tools/SyntheticOutputTool/SyntheticOutputTool.js'
 import { getTools, filterToolsByDenyRules } from 'src/tools.js'
 import { restoreAgentFromSession } from 'src/utils/sessionRestore.js'
 import { saveAgentSetting } from 'src/utils/sessionStorage.js'

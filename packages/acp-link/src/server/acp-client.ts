@@ -29,7 +29,11 @@ export function createClient(
           resolve({ outcome: 'cancelled' })
         }, PERMISSION_TIMEOUT_MS)
 
-        clientState.pendingPermissions.set(requestId, { resolve, timeout })
+        clientState.pendingPermissions.set(requestId, {
+          sessionId: params.sessionId,
+          resolve,
+          timeout,
+        })
       })
 
       send(ws, 'permission_request', {
@@ -37,6 +41,7 @@ export function createClient(
         sessionId: params.sessionId,
         options: params.options,
         toolCall: params.toolCall,
+        ...(params._meta !== undefined ? { _meta: params._meta } : {}),
       })
 
       const outcome = await outcomePromise
@@ -91,12 +96,18 @@ export function handlePermissionResponse(
   pending.resolve(payload.outcome)
 }
 
-// Cancel all pending permissions for a client (called on disconnect)
-export function cancelPendingPermissions(clientState: ClientState): void {
+// Cancel pending permissions for a client (all, or scoped to a specific sessionId)
+export function cancelPendingPermissions(
+  clientState: ClientState,
+  sessionId?: string,
+): void {
   for (const [requestId, pending] of clientState.pendingPermissions) {
-    logPerm.debug({ requestId }, 'cancelled on disconnect')
+    if (sessionId !== undefined && pending.sessionId !== sessionId) {
+      continue
+    }
+    logPerm.debug({ requestId, sessionId }, 'cancelled')
     clearTimeout(pending.timeout)
+    clientState.pendingPermissions.delete(requestId)
     pending.resolve({ outcome: 'cancelled' })
   }
-  clientState.pendingPermissions.clear()
 }

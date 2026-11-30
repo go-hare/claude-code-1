@@ -22,7 +22,7 @@ import {
   reregisterChannelHandlerAfterReconnect,
   handleOrphanedPermissionResponse,
 } from 'src/cli/headless/HeadlessControlPlane.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import {
   type ThinkingConfig,
   modelSupportsAdaptiveThinking,
@@ -36,7 +36,15 @@ import type { PlanModeOnResume } from 'src/utils/permissions/planModeResume.js'
 import type { HookDeferredToolAttachment } from 'src/utils/attachments.js'
 import type { AppState } from 'src/state/AppStateStore.js'
 import { registerHookHeartbeatSink } from '../../utils/hooks/hookHeartbeat.js'
-import { getSessionId, getTotalCostUSD } from 'src/bootstrap/state.js'
+import {
+  getInitJsonSchema,
+  getSessionId,
+  getTotalCostUSD,
+} from 'src/bootstrap/state.js'
+import { QueryEngine } from 'src/QueryEngine.js'
+import { RemoteIO } from 'src/cli/remoteIO.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
+import { resolvePrintSystemPrompt } from './outputFormatting.js'
 import {
   addTranscriptMirror,
   wasTurnStoppedByHook,
@@ -78,10 +86,7 @@ import {
 import { setProjectsThreadStateSource } from 'src/utils/processUserInput/projectsThreadState.js'
 import { extractReadFilesFromMessages } from 'src/utils/queryHelpers.js'
 import { getCwd } from 'src/utils/cwd.js'
-import {
-  READ_FILE_STATE_CACHE_SIZE,
-  createFileStateCacheWithSizeLimit,
-} from 'src/utils/fileStateCache.js'
+import { READ_FILE_STATE_CACHE_SIZE } from 'src/utils/fileStateCache.js'
 import { ToolStateSlots } from 'src/utils/toolState.js'
 import { createTaskRegistry } from 'src/utils/taskRegistry.js'
 import { logForDebugging } from 'src/utils/debug.js'
@@ -121,6 +126,7 @@ import { getRunningTasks } from '../../utils/task/framework.js'
 import { isBackgroundTask } from '../../tasks/types.js'
 import { initializeStreamingMcpAndPlugins } from './mcpAndPlugins.js'
 import { createTurnRunner } from './turnRunner.js'
+import { handlePrintHostCommandLifecycle } from './turnDrain.js'
 import { setupUdsInboxLoop, setupKairosCronLoop } from './backgroundLoops.js'
 import { startControlInputLoop } from './controlLoop.js'
 
@@ -235,28 +241,6 @@ export function runHeadlessStreaming<
     })
   }
 
-  // Wire the central onChangeAppState mode-diff hook to the SDK output stream.
-  setPermissionModeChangedListener(newMode => {
-    // Only emit for SDK-exposed modes.
-    if (
-      newMode === 'default' ||
-      newMode === 'acceptEdits' ||
-      newMode === 'bypassPermissions' ||
-      newMode === 'plan' ||
-      newMode === (feature('TRANSCRIPT_CLASSIFIER') && 'auto') ||
-      newMode === 'dontAsk'
-    ) {
-      output.enqueue({
-        type: 'system',
-        subtype: 'status',
-        status: null,
-        permissionMode: newMode as PermissionMode,
-        uuid: randomUUID(),
-        session_id: getSessionId(),
-      })
-    }
-  })
-
   const pendingReRunSends = new PendingReRunSendsTracker()
   const cutOffReRunStopTracker = new CutOffReRunStopTracker()
   const wireRetractedTracker = new RetractedWireUuidTracker()
@@ -359,27 +343,15 @@ export function runHeadlessStreaming<
 
   // Seed the readFileState cache from the transcript (content the model saw,
   // with message timestamps) so getChangedFiles can detect external edits.
-  // This cache instance must persist across ask() calls, since the edit tool
-  // relies on this as a global state.
-  let readFileState = extractReadFilesFromMessages(
+  // This cache instance persists across turns on the session QueryEngine, and
+  // `seed_read_state` intents merge into it via HostEngine's sticky seed map.
+  const readFileState = extractReadFilesFromMessages(
     initialMessages,
     getCwd(),
     READ_FILE_STATE_CACHE_SIZE,
   )
   const sessionToolState = new ToolStateSlots()
   const sessionTaskRegistry = createTaskRegistry(getAppState, setAppState)
-
-  // Client-supplied readFileState seeds (via seed_read_state control request).
-  // The stdin IIFE runs concurrently with ask() — a seed arriving mid-turn
-  // would be lost to ask()'s clone-then-replace (QueryEngine.ts finally block)
-  // if written directly into readFileState. Instead, seeds land here, merge
-  // into getReadFileCache's view (readFileState-wins-ties: seeds fill gaps),
-  // and are re-applied then CLEARED in setReadFileCache. One-shot: each seed
-  // survives exactly one clone-replace cycle, then becomes a regular
-  // readFileState entry subject to compact's clear like everything else.
-  const pendingSeeds = createFileStateCacheWithSizeLimit(
-    READ_FILE_STATE_CACHE_SIZE,
-  )
 
   // Auto-resume interrupted turns on restart so CC continues from where it
   // left off without requiring the SDK to re-send the prompt.
@@ -626,6 +598,98 @@ export function runHeadlessStreaming<
 
   const idleTimeout = createIdleTimeoutManager(() => !streamCtx.running)
 
+  // Single session-scoped QueryEngine backed by the unified HostEngine control
+  // plane (closed-gate, turn queue, interrupt, and sticky control intents).
+  const queryEngine = new QueryEngine({
+    cwd: getCwd(),
+    tools,
+    commands,
+    mcpClients,
+    agents,
+    canUseTool,
+    getAppState,
+    setAppState,
+    initialMessages: mutableMessages,
+    readFileCache: readFileState,
+    customSystemPrompt: resolvePrintSystemPrompt(options.systemPrompt),
+    appendSystemPrompt: options.appendSystemPrompt,
+    appendSubagentSystemPrompt: options.appendSubagentSystemPrompt,
+    userSpecifiedModel: activeUserSpecifiedModel,
+    fallbackModel: options.fallbackModel,
+    thinkingConfig: options.thinkingConfig,
+    maxTurns: options.maxTurns,
+    maxBudgetUsd: options.maxBudgetUsd,
+    taskBudget: options.taskBudget,
+    jsonSchema: getInitJsonSchema() ?? options.jsonSchema,
+    verbose: options.verbose,
+    replayUserMessages: options.replayUserMessages,
+    includePartialMessages: options.includePartialMessages,
+    replayAcksAtRequestDispatch:
+      structuredIO instanceof RemoteIO
+        ? () =>
+            getFeatureValue_CACHED_MAY_BE_STALE(
+              'tengu_ccr_replay_acks_at_request_dispatch',
+              false,
+            )
+        : undefined,
+    refreshTools: () => streamCtx.buildAllTools(streamCtx.getAppState()),
+    refreshMcpClients: () => [
+      ...streamCtx.getAppState().mcp.clients,
+      ...streamCtx.sdkClients,
+      ...streamCtx.dynamicMcpState.clients,
+    ],
+    forwardSubagentText: options.forwardSubagentText,
+    handleElicitation: (serverName, params, elicitSignal) =>
+      structuredIO.handleElicitation(
+        serverName,
+        params.message,
+        undefined,
+        elicitSignal,
+        params.mode,
+        params.url,
+        'elicitationId' in params ? params.elicitationId : undefined,
+      ),
+    requestDialog: printRequestDialog,
+    deferredToolUse: options.deferredToolUse,
+    keptDeferredToolNotice:
+      'A deferred tool call could not run because its MCP server is unavailable; the call was kept in the conversation.',
+    dropsUnavailableDeferredTool: false,
+    isPersistedTransport: Boolean(options.sdkUrl),
+    setSDKStatus: status => {
+      output.enqueue({
+        type: 'system',
+        subtype: 'status',
+        status: status as 'compacting' | null,
+        session_id: getSessionId(),
+        uuid: randomUUID(),
+      })
+    },
+    toolState: sessionToolState,
+    taskRegistry: sessionTaskRegistry,
+    hostOwnsPermissionMode: true,
+    mirrorCommandLifecycleToSdk: false,
+    onCommandLifecycle: (uuid, state) => {
+      handlePrintHostCommandLifecycle(streamCtx, uuid, state)
+    },
+    ...(feature('HISTORY_SNIP')
+      ? {
+          snipReplay: (yielded: Message, store: Message[]) => {
+            /* eslint-disable @typescript-eslint/no-require-imports */
+            const snipProjection =
+              require('../../services/compact/snipProjection.js') as typeof import('../../services/compact/snipProjection.js')
+            const snipModule =
+              require('../../services/compact/snipCompact.js') as typeof import('../../services/compact/snipCompact.js')
+            /* eslint-enable @typescript-eslint/no-require-imports */
+            if (!snipProjection.isSnipBoundaryMessage(yielded)) {
+              return undefined
+            }
+            return snipModule.snipCompactIfNeeded(store, { force: true })
+          },
+        }
+      : {}),
+  })
+  const hostEngine = queryEngine.hostEngine
+
   const streamCtx: HeadlessStreamingContext = {
     structuredIO,
     mcpClients,
@@ -642,7 +706,8 @@ export function runHeadlessStreaming<
     mutableMessages,
     sessionToolState,
     sessionTaskRegistry,
-    pendingSeeds,
+    queryEngine,
+    hostEngine,
     modelInfos,
     pendingReRunSends,
     cutOffReRunStopTracker,
@@ -664,7 +729,6 @@ export function runHeadlessStreaming<
     unregisterHookHeartbeatSink,
 
     // Mutable session state
-    pendingDeferredToolUse: options.deferredToolUse,
     deferredCallRefusesTurns: false,
     running: false,
     runPhase: undefined,
@@ -706,11 +770,6 @@ export function runHeadlessStreaming<
 
     // Bound helpers (wired immediately below)
     controlPlane: undefined as unknown as HeadlessControlPlane,
-    takePendingDeferredToolUse: () => {
-      const next = streamCtx.pendingDeferredToolUse
-      streamCtx.pendingDeferredToolUse = undefined
-      return next
-    },
     injectModelSwitchBreadcrumbs: () => {},
     registerElicitationHandlers: () => {},
     updateSdkMcp: async () => {},
@@ -735,6 +794,31 @@ export function runHeadlessStreaming<
     sendControlResponseSuccess: () => {},
     sendControlResponseError: () => {},
   }
+
+  // Wire the central onChangeAppState mode-diff hook to the SDK output stream
+  // and mirror mode transitions into the unified HostEngine control plane
+  // (registered after `hostEngine` / `streamCtx` initialization to avoid TDZ).
+  setPermissionModeChangedListener(newMode => {
+    void hostEngine.setPermissionMode(newMode)
+    // Only emit for SDK-exposed modes.
+    if (
+      newMode === 'default' ||
+      newMode === 'acceptEdits' ||
+      newMode === 'bypassPermissions' ||
+      newMode === 'plan' ||
+      newMode === (feature('TRANSCRIPT_CLASSIFIER') && 'auto') ||
+      newMode === 'dontAsk'
+    ) {
+      output.enqueue({
+        type: 'system',
+        subtype: 'status',
+        status: null,
+        permissionMode: newMode as PermissionMode,
+        uuid: randomUUID(),
+        session_id: getSessionId(),
+      })
+    }
+  })
 
   setBackgroundCeilingProvider(() => {
     if (
@@ -784,6 +868,8 @@ export function runHeadlessStreaming<
       streamCtx.turnAbortedForShutdown = true
       streamCtx.abortController.abort(createAbortErrorReason('user-cancel'))
     }
+    void streamCtx.hostEngine.interrupt('user-cancel')
+    streamCtx.hostEngine.close()
     void gracefulShutdown(0)
   }
   process.on('SIGINT', sigintHandler)
@@ -799,6 +885,8 @@ export function runHeadlessStreaming<
       streamCtx.turnAbortedForShutdown = true
       streamCtx.abortController.abort(createAbortErrorReason('remote-cancel'))
     }
+    void streamCtx.hostEngine.interrupt('remote-cancel')
+    streamCtx.hostEngine.close()
     void gracefulShutdown(143)
   }
   process.on('SIGTERM', sigtermHandler)
@@ -829,6 +917,7 @@ export function runHeadlessStreaming<
       // densable Dm.interruptBeforeArm — latch user-intent cmds before abort.
       streamCtx.printPrewait?.interruptBeforeArm(getCommandQueue())
       streamCtx.abortController.abort('interrupt')
+      void streamCtx.hostEngine.interrupt('interrupt')
     }
   })
 

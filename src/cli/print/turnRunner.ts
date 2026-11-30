@@ -6,7 +6,10 @@ import type {
   HeadlessStreamingContext,
   TurnRunDrainState,
 } from './streamingTypes.js'
-import { runDrainCommandQueue } from './turnDrain.js'
+import {
+  flushDeferredPrintTerminalCommandLifecycles,
+  runDrainCommandQueue,
+} from './turnDrain.js'
 import { notifySessionStateChanged } from 'src/utils/sessionState.js'
 import { headlessProfilerCheckpoint } from 'src/utils/headlessProfiler.js'
 import { getHooksConfigFromSnapshot } from '../../utils/hooks/hooksConfigSnapshot.js'
@@ -430,7 +433,9 @@ export function createTurnRunner(
               detachedOwes ||
               pendingWakeup) &&
             !streamCtx.shuttingDownForPrint &&
-            !streamCtx.turnAbortedForShutdown
+            !streamCtx.turnAbortedForShutdown &&
+            !streamCtx.rapidFollowupDrain.endSessionRequested &&
+            !streamCtx.hostEngine.isClosed()
           ) {
             waitingForAgents = true
             if (!hasMainThreadQueued) {
@@ -652,6 +657,11 @@ export function createTurnRunner(
           ),
         )
         streamCtx.heldBackResult = null
+        // Release terminal command_lifecycle events that waited for heldBackResult
+        // and drain them immediately so they precede pendingSuggestion and are
+        // never dropped on shutdown early exit.
+        flushDeferredPrintTerminalCommandLifecycles(streamCtx)
+        streamCtx.drainPrintSdkEvents()
         if (streamCtx.suggestionState.pendingSuggestion) {
           streamCtx.output.enqueue(streamCtx.suggestionState.pendingSuggestion)
           // Now that the suggestion is actually delivered, record it for acceptance tracking
@@ -722,6 +732,7 @@ export function createTurnRunner(
         // command. The do-while drain above only runs while
         // waitingForAgents; once we're here the next drain would be the
         // top of the next run(), which won't come if input is idle.
+        flushDeferredPrintTerminalCommandLifecycles(streamCtx)
         streamCtx.drainPrintSdkEvents()
       }
       streamCtx.running = false
@@ -769,7 +780,11 @@ export function createTurnRunner(
     // undefined and `running = false` above. In that case the caller
     // saw `running === true` and returned immediately, leaving the
     // message stranded in the queue with no one to process it.
-    if (peek(isPrintQueueableCommand) !== undefined) {
+    if (
+      peek(isPrintQueueableCommand) !== undefined &&
+      !streamCtx.rapidFollowupDrain.endSessionRequested &&
+      !streamCtx.hostEngine.isClosed()
+    ) {
       void run()
       return
     }
@@ -781,7 +796,12 @@ export function createTurnRunner(
       const currentAppState = streamCtx.getAppState()
       const teamContext = currentAppState.teamContext
 
-      if (teamContext && isTeamLead(teamContext)) {
+      if (
+        teamContext &&
+        isTeamLead(teamContext) &&
+        !streamCtx.rapidFollowupDrain.endSessionRequested &&
+        !streamCtx.hostEngine.isClosed()
+      ) {
         const agentName = 'team-lead'
 
         // Poll for messages while teammates are active
@@ -793,6 +813,12 @@ export function createTurnRunner(
         const parkDeadline = Date.now() + parkTimeoutMs
 
         while (true) {
+          if (
+            streamCtx.rapidFollowupDrain.endSessionRequested ||
+            streamCtx.hostEngine.isClosed()
+          ) {
+            break
+          }
           // Check if teammates are still active
           const refreshedState = streamCtx.getAppState()
           const hasActiveTeammates =
@@ -957,31 +983,41 @@ export function createTurnRunner(
     }
 
     if (streamCtx.inputClosed) {
-      // Check for active swarm that needs shutdown
-      const hasActiveSwarm = await (async () => {
-        // Wait for any working in-process team members to finish
-        const currentAppState = streamCtx.getAppState()
-        if (hasWorkingInProcessTeammates(currentAppState)) {
-          await waitForTeammatesToBecomeIdle(
-            streamCtx.setAppState,
-            currentAppState,
-          )
-        }
+      const canRunSwarmShutdownPrompt =
+        !streamCtx.rapidFollowupDrain.endSessionRequested &&
+        !streamCtx.hostEngine.isClosed()
+      // Check for active swarm that needs shutdown (skip when end_session
+      // already closed HostEngine so we never spin enqueueing dropped turns).
+      const hasActiveSwarm = canRunSwarmShutdownPrompt
+        ? await (async () => {
+            // Wait for any working in-process team members to finish
+            const currentAppState = streamCtx.getAppState()
+            if (hasWorkingInProcessTeammates(currentAppState)) {
+              await waitForTeammatesToBecomeIdle(
+                streamCtx.setAppState,
+                currentAppState,
+              )
+            }
 
-        // Re-fetch state after potential wait
-        const refreshedAppState = streamCtx.getAppState()
-        const refreshedTeamContext = refreshedAppState.teamContext
-        const hasTeamMembersNotCleanedUp =
-          refreshedTeamContext &&
-          Object.keys(refreshedTeamContext.teammates).length > 0
+            // Re-fetch state after potential wait
+            const refreshedAppState = streamCtx.getAppState()
+            const refreshedTeamContext = refreshedAppState.teamContext
+            const hasTeamMembersNotCleanedUp =
+              refreshedTeamContext &&
+              Object.keys(refreshedTeamContext.teammates).length > 0
 
-        return (
-          hasTeamMembersNotCleanedUp ||
-          hasActiveInProcessTeammates(refreshedAppState)
-        )
-      })()
+            return (
+              hasTeamMembersNotCleanedUp ||
+              hasActiveInProcessTeammates(refreshedAppState)
+            )
+          })()
+        : false
 
-      if (hasActiveSwarm) {
+      if (
+        hasActiveSwarm &&
+        !streamCtx.rapidFollowupDrain.endSessionRequested &&
+        !streamCtx.hostEngine.isClosed()
+      ) {
         // Team members are idle or pane-based - inject prompt to shut down team
         enqueue({
           mode: 'prompt',
@@ -1004,8 +1040,10 @@ export function createTurnRunner(
         streamCtx.unsubscribeAuthStatus?.()
         statusListeners.delete(streamCtx.rateLimitListener)
         streamCtx.controlPlane.dispose()
+        streamCtx.hostEngine.close()
         stopAllHookHeartbeatsForSession()
         streamCtx.unregisterHookHeartbeatSink?.()
+        flushDeferredPrintTerminalCommandLifecycles(streamCtx)
         streamCtx.drainPrintSdkEvents()
         streamCtx.output.done()
       }

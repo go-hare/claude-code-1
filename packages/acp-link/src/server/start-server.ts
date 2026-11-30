@@ -2,18 +2,28 @@ import { createServer as createHttpsServer } from 'node:https'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
 import { createNodeWebSocket } from '@hono/node-ws'
+import type { WSContext } from 'hono/ws'
 import type { WebSocket as RawWebSocket } from 'ws'
 import { getOrCreateCertificate, getLanIPs } from '../cert.js'
 import { RcsUpstreamClient } from '../rcs-upstream.js'
 import {
+  InvalidJsonRpcRequestError,
   WsPayloadTooLargeError,
   decodeJsonWsMessage,
   isJsonRpc2Message,
+  isJsonRpc2Response,
 } from '../ws-message.js'
 import { authTokensEqual, extractWebSocketAuthToken } from '../ws-auth.js'
-import { cancelPendingPermissions } from './acp-client.js'
-import { sendJsonRpcError } from './client-send.js'
-import { dispatchClientMessage, dispatchJsonRpcMessage } from './dispatch.js'
+import {
+  cancelPendingPermissions,
+  handlePermissionResponse,
+} from './acp-client.js'
+import { getErrorMessage, sendJsonRpcError } from './client-send.js'
+import {
+  dispatchClientMessage,
+  dispatchJsonRpcMessage,
+  dispatchJsonRpcResponse,
+} from './dispatch.js'
 import { handleDisconnect } from './handlers-agent.js'
 import { decodeClientMessage } from './payload-decode.js'
 import {
@@ -22,6 +32,8 @@ import {
   createRelayWs,
   getAuthToken,
   getRcsUpstream,
+  isRelayWs,
+  logPerm,
   logRelay,
   logServer,
   logWs,
@@ -29,10 +41,159 @@ import {
   setServerConfig,
 } from './runtime-state.js'
 import {
+  JSONRPC_INVALID_REQUEST,
   JSONRPC_PARSE_ERROR,
   createClientState,
+  type ClientState,
+  type JsonRpcId,
   type ServerConfig,
 } from './types.js'
+
+function handleInvalidJsonRpcRequest(
+  ws: WSContext,
+  state: ClientState | undefined,
+  id: JsonRpcId,
+  message: string,
+): void {
+  // If a malformed JSON-RPC frame (e.g. `error: null`, non-object `error`, or
+  // both `result` and `error`) carries the id of a pending permission request,
+  // immediately resolve that permission as cancelled so the agent never hangs
+  // for the 5-minute permission timeout.
+  if (id !== null) {
+    const requestId = String(id)
+    if (state?.pendingPermissions.has(requestId)) {
+      logPerm.warn(
+        { requestId },
+        'malformed JSON-RPC response for pending permission; cancelling',
+      )
+      handlePermissionResponse(ws, {
+        requestId,
+        outcome: { outcome: 'cancelled' },
+      })
+    }
+  }
+  // Only latch `'jsonrpc'` on a fresh direct WS — never flip an active
+  // `'legacy'` client or poison the shared RCS relay.
+  if (state && state.protocolMode === 'unknown' && !isRelayWs(ws)) {
+    state.protocolMode = 'jsonrpc'
+  }
+  sendJsonRpcError(ws, state, id, JSONRPC_INVALID_REQUEST, message, true)
+}
+
+export async function handleIncomingWsMessage(
+  ws: WSContext,
+  rawData: unknown,
+): Promise<void> {
+  try {
+    // Decode the raw frame once. JSON-RPC 2.0 messages are routed by method
+    // name (audit §8.1, §8.4, §8.5); legacy `{type, payload}` messages keep
+    // the existing dispatch path for backwards compat.
+    const decoded = decodeJsonWsMessage(rawData)
+    if (isJsonRpc2Message(decoded)) {
+      logWs.debug({ method: decoded.method }, 'received jsonrpc')
+      await dispatchJsonRpcMessage(ws, decoded)
+    } else if (isJsonRpc2Response(decoded)) {
+      logWs.debug({ id: decoded.id }, 'received jsonrpc response')
+      dispatchJsonRpcResponse(ws, decoded)
+    } else {
+      const state = clients.get(ws)
+      if (state?.protocolMode === 'jsonrpc') {
+        sendJsonRpcError(
+          ws,
+          state,
+          null,
+          JSONRPC_INVALID_REQUEST,
+          'Legacy message envelope is not allowed on a JSON-RPC 2.0 connection',
+          true,
+        )
+        return
+      }
+      const data = decodeClientMessage(decoded)
+      logWs.debug({ type: data.type }, 'received')
+      await dispatchClientMessage(ws, data)
+    }
+  } catch (error) {
+    if (error instanceof WsPayloadTooLargeError) {
+      logWs.warn({ error: error.message }, 'message too large')
+      ws.close(1009, 'message too large')
+      return
+    }
+    const message = getErrorMessage(error)
+    logWs.error({ error: message }, 'message error')
+    const state = clients.get(ws)
+    if (error instanceof SyntaxError) {
+      // JSON-RPC 2.0 §5: parse errors MUST always return id: null.
+      sendJsonRpcError(
+        ws,
+        state,
+        null,
+        JSONRPC_PARSE_ERROR,
+        `Parse error: ${message}`,
+      )
+      return
+    }
+    if (error instanceof InvalidJsonRpcRequestError) {
+      handleInvalidJsonRpcRequest(ws, state, error.id, error.message)
+      return
+    }
+    // Valid JSON that failed shape validation → -32600 Invalid Request (id: null).
+    sendJsonRpcError(
+      ws,
+      state,
+      null,
+      JSONRPC_INVALID_REQUEST,
+      `Error: ${message}`,
+    )
+  }
+}
+
+export async function handleRelayMessage(
+  relayWs: WSContext,
+  msg: Record<string, unknown>,
+): Promise<void> {
+  const relayState = clients.get(relayWs)
+  try {
+    // The RCS relay forwards messages from remote clients (both pure JSON-RPC
+    // 2.0 clients and the mixed-protocol legacy Web UI).
+    if (isJsonRpc2Message(msg)) {
+      logRelay.debug({ method: msg.method }, 'processing jsonrpc')
+      await dispatchJsonRpcMessage(relayWs, msg)
+    } else if (isJsonRpc2Response(msg)) {
+      logRelay.debug({ id: msg.id }, 'processing jsonrpc response')
+      dispatchJsonRpcResponse(relayWs, msg)
+    } else if (msg.jsonrpc === '2.0') {
+      const rawId = msg.id
+      const id =
+        typeof rawId === 'string' ||
+        (typeof rawId === 'number' && Number.isFinite(rawId))
+          ? rawId
+          : null
+      handleInvalidJsonRpcRequest(
+        relayWs,
+        relayState,
+        id,
+        'Invalid JSON-RPC 2.0 request',
+      )
+    } else {
+      if (relayState?.protocolMode === 'jsonrpc' && msg.type !== 'connect') {
+        sendJsonRpcError(
+          relayWs,
+          relayState,
+          null,
+          JSONRPC_INVALID_REQUEST,
+          'Legacy message envelope is not allowed on a JSON-RPC 2.0 connection',
+          true,
+        )
+        return
+      }
+      const data = decodeClientMessage(msg)
+      logRelay.debug({ type: data.type }, 'processing')
+      await dispatchClientMessage(relayWs, data)
+    }
+  } catch (error) {
+    logRelay.error({ error: getErrorMessage(error) }, 'handler error')
+  }
+}
 
 export async function startServer(config: ServerConfig): Promise<void> {
   const { port, host, command, args, cwd, token, https } = config
@@ -71,21 +232,8 @@ export async function startServer(config: ServerConfig): Promise<void> {
     const relayState = createClientState()
     clients.set(relayWs, relayState)
 
-    rcsUpstream.setMessageHandler(async msg => {
-      try {
-        // The RCS relay forwards messages from the Web UI. Accept both
-        // JSON-RPC 2.0 (audit §8.12) and the legacy `{type, payload}` envelope.
-        if (isJsonRpc2Message(msg)) {
-          logRelay.debug({ method: msg.method }, 'processing jsonrpc')
-          await dispatchJsonRpcMessage(relayWs, msg)
-        } else {
-          const data = decodeClientMessage(msg)
-          logRelay.debug({ type: data.type }, 'processing')
-          await dispatchClientMessage(relayWs, data)
-        }
-      } catch (error) {
-        logRelay.error({ error: (error as Error).message }, 'handler error')
-      }
+    rcsUpstream.setMessageHandler(msg => {
+      void handleRelayMessage(relayWs, msg)
     })
 
     rcsUpstream.connect().catch(err => {
@@ -141,35 +289,7 @@ export async function startServer(config: ServerConfig): Promise<void> {
           })
         },
         async onMessage(event, ws) {
-          try {
-            // Decode the raw frame once. JSON-RPC 2.0 messages are routed by
-            // method name (audit §8.1, §8.4, §8.5); legacy `{type, payload}`
-            // messages keep the existing dispatch path for backwards compat.
-            const decoded = decodeJsonWsMessage(event.data)
-            if (isJsonRpc2Message(decoded)) {
-              logWs.debug({ method: decoded.method }, 'received jsonrpc')
-              await dispatchJsonRpcMessage(ws, decoded)
-            } else {
-              const data = decodeClientMessage(decoded)
-              logWs.debug({ type: data.type }, 'received')
-              await dispatchClientMessage(ws, data)
-            }
-          } catch (error) {
-            if (error instanceof WsPayloadTooLargeError) {
-              logWs.warn({ error: error.message }, 'message too large')
-              ws.close(1009, 'message too large')
-              return
-            }
-            logWs.error({ error: (error as Error).message }, 'message error')
-            const state = clients.get(ws)
-            sendJsonRpcError(
-              ws,
-              state,
-              state?.pendingJsonRpc?.id ?? null,
-              JSONRPC_PARSE_ERROR,
-              `Error: ${(error as Error).message}`,
-            )
-          }
+          await handleIncomingWsMessage(ws, event.data)
         },
         onClose(_event, ws) {
           logWs.info('client disconnected')

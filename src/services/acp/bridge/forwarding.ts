@@ -39,7 +39,11 @@ export function nextSdkMessageOrAbort(
       abortSignal.addEventListener('abort', abortHandler, { once: true })
     },
   )
-  return Promise.race([sdkMessages.next(), abortPromise]).finally(() => {
+  const nextPromise = sdkMessages.next()
+  // Attach a secondary catch so if abortPromise wins the race and
+  // sdkMessages.next() rejects during teardown, no unhandled rejection escapes.
+  void nextPromise.catch(() => {})
+  return Promise.race([nextPromise, abortPromise]).finally(() => {
     if (abortHandler) {
       abortSignal.removeEventListener('abort', abortHandler)
     }
@@ -86,6 +90,7 @@ export async function forwardSessionUpdates(
   // — they're nested inside a tool call and don't surface as top-level
   // agent_message_chunk / agent_thought_chunk in the spec sense.
   let currentAgentMessageId: string | null = null
+  let iteratorCompleted = false
 
   try {
     while (!abortSignal.aborted) {
@@ -93,7 +98,13 @@ export async function forwardSessionUpdates(
       // immediately when cancelled, even if the generator is waiting for
       // a slow API response.
       const nextResult = await nextSdkMessageOrAbort(sdkMessages, abortSignal)
-      if (nextResult.done || abortSignal.aborted) break
+      if (nextResult.done) {
+        if (!abortSignal.aborted) {
+          iteratorCompleted = true
+        }
+        break
+      }
+      if (abortSignal.aborted) break
       const rawMsg = nextResult.value
       if (rawMsg == null) continue
       const msg = rawMsg as BridgeSDKMessage
@@ -169,7 +180,6 @@ export async function forwardSessionUpdates(
 
           // Determine stop reason
           const subtype = msg.subtype
-          const isError = msg.is_error
 
           if (abortSignal.aborted) {
             stopReason = 'cancelled'
@@ -177,25 +187,15 @@ export async function forwardSessionUpdates(
           }
 
           switch (subtype) {
-            case 'success': {
-              // Map Anthropic stop_reason to ACP StopReason. Branches are mutually
-              // exclusive so a max_tokens termination that is also flagged isError
-              // no longer silently flips to end_turn (audit §3.3, §3.4). refusal
-              // (safety refusal) is a first-class ACP stop reason that must surface
-              // to the client instead of being misreported as end_turn.
-              const r = msg.stop_reason
-              if (r === 'max_tokens') stopReason = 'max_tokens'
-              else if (r === 'refusal') stopReason = 'refusal'
-              else stopReason = 'end_turn'
-              if (isError) stopReason = 'end_turn'
-              break
-            }
+            case 'success':
             case 'error_during_execution': {
-              // Mutually exclusive: max_tokens wins when reported, otherwise the
-              // error path falls back to end_turn. Avoids the prior two-if
-              // sequence that overwrote max_tokens with end_turn (audit §3.4).
+              // Map Anthropic stop_reason to ACP StopReason (audit §3.3, §3.4).
+              // Preserve max_tokens and refusal regardless of is_error; only
+              // fall back to end_turn when stop_reason is neither.
               if (msg.stop_reason === 'max_tokens') {
                 stopReason = 'max_tokens'
+              } else if (msg.stop_reason === 'refusal') {
+                stopReason = 'refusal'
               } else {
                 stopReason = 'end_turn'
               }
@@ -204,11 +204,7 @@ export async function forwardSessionUpdates(
             case 'error_max_budget_usd':
             case 'error_max_turns':
             case 'error_max_structured_output_retries':
-              if (isError) {
-                stopReason = 'max_turn_requests'
-              } else {
-                stopReason = 'max_turn_requests'
-              }
+              stopReason = 'max_turn_requests'
               break
           }
           break
@@ -398,6 +394,16 @@ export async function forwardSessionUpdates(
       return { stopReason: 'cancelled', usage: accumulatedUsage }
     }
     throw err
+  } finally {
+    // Always close the underlying async generator on early exit (abort or
+    // throw) so QueryEngine / HostEngine releases its turn readLock.
+    if (!iteratorCompleted && typeof sdkMessages.return === 'function') {
+      try {
+        void Promise.resolve(sdkMessages.return(undefined)).catch(() => {})
+      } catch {
+        // Ignore synchronous cleanup errors during early exit
+      }
+    }
   }
 
   return { stopReason, usage: accumulatedUsage }

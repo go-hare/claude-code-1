@@ -5,7 +5,7 @@
  * Pure type-only module — zero runtime code, zero circular dependencies.
  */
 import type { UUID } from 'crypto'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
 import type { ReplBridgeHandle } from 'src/bridge/replBridge.js'
 import type {
   DynamicMcpState,
@@ -45,9 +45,10 @@ import type { Tools } from 'src/Tool.js'
 import type { Message } from 'src/types/message.js'
 import type { QueuedCommand } from 'src/types/textInputTypes.js'
 import type { HookDeferredToolAttachment } from 'src/utils/attachments.js'
+import type { HostEngine } from 'src/engine/hostEngine.js'
+import type { QueryEngine } from 'src/QueryEngine.js'
 import type { OverdueSessionStartHooks } from 'src/utils/conversationRecovery.js'
 import type { CronScheduler } from 'src/utils/cronScheduler.js'
-import type { createFileStateCacheWithSizeLimit } from 'src/utils/fileStateCache.js'
 import type { createIdleTimeoutManager } from 'src/utils/idleTimeout.js'
 import type { PlanModeOnResume } from 'src/utils/permissions/planModeResume.js'
 import type { extractReadFilesFromMessages } from 'src/utils/queryHelpers.js'
@@ -213,7 +214,8 @@ export type HeadlessStreamingContext = {
   readonly mutableMessages: Message[]
   readonly sessionToolState: ToolStateSlots
   readonly sessionTaskRegistry: ReturnType<typeof createTaskRegistry>
-  readonly pendingSeeds: ReturnType<typeof createFileStateCacheWithSizeLimit>
+  readonly queryEngine: QueryEngine
+  readonly hostEngine: HostEngine
   readonly modelInfos: ModelInfo[]
   readonly pendingReRunSends: PendingReRunSendsTracker
   readonly cutOffReRunStopTracker: CutOffReRunStopTracker
@@ -238,7 +240,6 @@ export type HeadlessStreamingContext = {
   readonly unregisterHookHeartbeatSink?: () => void
 
   // Mutable session state
-  pendingDeferredToolUse: HookDeferredToolAttachment | undefined
   deferredCallRefusesTurns: boolean
   running: boolean
   runPhase: RunPhase | undefined
@@ -278,7 +279,6 @@ export type HeadlessStreamingContext = {
 
   // Wired helper handles (initialized during streaming session setup)
   controlPlane: HeadlessControlPlane
-  takePendingDeferredToolUse: () => HookDeferredToolAttachment | undefined
   injectModelSwitchBreadcrumbs: (
     modelArg: string,
     resolvedModel: string,

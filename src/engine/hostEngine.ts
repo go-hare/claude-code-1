@@ -12,8 +12,8 @@
  *
  * This module ports the **closed-gate + intent queue + lifecycle** control
  * plane 1:1. Turn *body* is injected via `runTurn` (densable `run` +
- * `queryParams` composition) so Host/print can wire QueryEngine later without
- * inventing a QueryEngine-only sham of Ye/Ke.
+ * `queryParams` composition) and shared by both REPL (`replHostEngine.ts`)
+ * and QueryEngine / print (`queryEngineHostAdapter.ts`).
  */
 
 import { randomUUID } from 'crypto'
@@ -75,17 +75,45 @@ export type HostEngineLog = (
 ) => void
 
 export type CreateHostEngineOptions<TPrepared = HostTurnIntent> = {
-  sessionId?: string
+  /**
+   * Optional dynamic session ID resolver so `/clear` / session rotation
+   * updates subsequent lifecycle and synthesized result frames.
+   */
+  getSessionId?: () => string | undefined
   /**
    * densable D / hostOwnsPermissionMode — when true, sticky permission_mode
    * is latched but not applied as a permissionLayers entry (host owns mode).
    */
   hostOwnsPermissionMode?: boolean
   /**
-   * densable onCommandLifecycle / x — also always mirrors to
-   * notifyCommandLifecycle for stream-json Host/CCR.
+   * densable onCommandLifecycle / x — also mirrors to notifyCommandLifecycle
+   * for stream-json Host/CCR unless `mirrorCommandLifecycleToSdk === false`.
    */
   onCommandLifecycle?: (uuid: string, state: CommandLifecycleState) => void
+  /**
+   * When false, skip the automatic `notifyCommandLifecycle` call inside
+   * `emitLifecycle` (for hosts like headless `print` that route through
+   * `onCommandLifecycle` to align terminal delivery with `result` /
+   * `heldBackResult`). Defaults to `true`.
+   */
+  mirrorCommandLifecycleToSdk?: boolean
+  /**
+   * Optional observer invoked when sticky control intents (`set_model`,
+   * `set_permission_mode`, `set_max_thinking_tokens`, `apply_flag_settings`,
+   * `seed_read_state`) are dispatched through `Ke()`.
+   */
+  onControlIntent?: (intent: HostEngineIntent) => void
+  /**
+   * Optional predicate checked before starting a queued turn in `Me()` (and
+   * when reporting `pendingTurnCount()` / `interrupt().still_queued`). Turns
+   * returning `true` emit `'cancelled'` without invoking `prepareTurn` or
+   * `runTurn`. Must be side-effect free.
+   */
+  shouldSkipTurn?: (intent: HostTurnIntent) => boolean
+  /** Called once when `Me()` or `Ne()` consumes a turn skipped by `shouldSkipTurn`. */
+  onTurnSkipped?: (intent: HostTurnIntent) => void
+  /** Called in `Ne()` teardown for each remaining queued turn discarded from `L`. */
+  onDiscardTurn?: (intent: HostTurnIntent) => void
   /**
    * densable queryParams builder t(Ze). On throw → lifecycle cancelled,
    * turn not run (densable turn_setup_failed path simplified to cancel).
@@ -260,13 +288,20 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
   options: CreateHostEngineOptions<TPrepared>,
 ): HostEngine {
   const log = options.log ?? defaultLog
-  const sessionId = options.sessionId
+  const mirrorCommandLifecycleToSdk =
+    options.mirrorCommandLifecycleToSdk !== false
+  const resolveSessionId = (): string | undefined => options.getSessionId?.()
 
   // densable: H = new YZ (async queue), L = [], N = null, q = null, ae = false, P = 0
   const H = new Stream<HostTurnIntent>()
   const L: HostTurnIntent[] = []
   let N: string | null = null
   let q: AbortController | null = null
+  const prepareInterrupt = {
+    preparing: false,
+    requested: false,
+    reason: undefined as string | undefined,
+  }
   let ae = false
   let P = 0
 
@@ -297,14 +332,17 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     } catch {
       /* densable Ie swallows callback errors via ke */
     }
-    // stream-json / CCR path uses `uuid` field (notifyCommandLifecycle)
-    notifyCommandLifecycle(uuid, state)
+    if (mirrorCommandLifecycleToSdk) {
+      // stream-json / CCR path uses `uuid` field (notifyCommandLifecycle)
+      notifyCommandLifecycle(uuid, state)
+    }
+    const sid = resolveSessionId()
     // densable Ae yield shape uses command_uuid
     lifecycleOutbox.push({
       type: 'command_lifecycle',
       command_uuid: uuid,
       state,
-      ...(sessionId ? { session_id: sessionId } : {}),
+      ...(sid ? { session_id: sid } : {}),
     })
   }
 
@@ -352,16 +390,21 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
           } else {
             q.abort()
           }
+        } else if (prepareInterrupt.preparing) {
+          prepareInterrupt.requested = true
+          prepareInterrupt.reason = intent.reason
         }
         break
       }
       case 'set_model': {
         pendingModel = intent.model ?? null
         log(`[engine] send set_model model=${intent.model}`)
+        options.onControlIntent?.(intent)
         break
       }
       case 'set_permission_mode': {
         pendingPermissionMode = intent.mode
+        options.onControlIntent?.(intent)
         break
       }
       case 'set_max_thinking_tokens': {
@@ -369,6 +412,7 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
         log(
           `[engine] send set_max_thinking_tokens max=${intent.max_thinking_tokens}`,
         )
+        options.onControlIntent?.(intent)
         break
       }
       case 'apply_flag_settings': {
@@ -379,11 +423,13 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
         log(
           `[engine] send apply_flag_settings keys=${Object.keys(intent.settings).join(',')}`,
         )
+        options.onControlIntent?.(intent)
         break
       }
       case 'seed_read_state': {
         seedReadStateMap.set(intent.path, intent.seed)
         log(`[engine] send seed_read_state path=${intent.path}`)
+        options.onControlIntent?.(intent)
         break
       }
       default:
@@ -395,9 +441,21 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     // densable for await (Ze of H)
     for await (const Ze of H) {
       yield* drainLifecycleOutbox()
+      if (options.shouldSkipTurn?.(Ze)) {
+        L.shift()
+        if (Ze.uuid !== undefined) {
+          emitLifecycle(Ze.uuid, 'cancelled')
+        }
+        options.onTurnSkipped?.(Ze)
+        yield* drainLifecycleOutbox()
+        continue
+      }
       const turnStartedAt = performance.now()
 
       let prepared: TPrepared
+      prepareInterrupt.preparing = true
+      prepareInterrupt.requested = false
+      prepareInterrupt.reason = undefined
       try {
         if (options.prepareTurn) {
           prepared = await options.prepareTurn(Ze)
@@ -405,6 +463,8 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
           prepared = Ze as unknown as TPrepared
         }
       } catch (err) {
+        prepareInterrupt.requested = false
+        prepareInterrupt.reason = undefined
         // Official 2.1.328 HGt (chunk@306199530.js @72400-73000):
         // emit cancelled lifecycle and yield an error_during_execution result
         // with terminal_reason 'turn_setup_failed' BEFORE continuing so
@@ -416,6 +476,7 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
         const errMsg = err instanceof Error ? err.message : String(err)
         log(`[engine] turn setup failed: ${errMsg}`, { level: 'error' })
         yield* drainLifecycleOutbox()
+        const sid = resolveSessionId()
         const setupErrorResult: SynthesizedResultFrame = {
           type: 'result',
           subtype: 'error_during_execution',
@@ -427,15 +488,31 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
             Math.round(performance.now() - turnStartedAt),
           ),
           uuid: randomUUID(),
-          ...(sessionId ? { session_id: sessionId } : {}),
+          ...(sid ? { session_id: sid } : {}),
         }
         yield setupErrorResult
         continue
+      } finally {
+        prepareInterrupt.preparing = false
       }
 
       P++
       const yt = new AbortController()
       q = yt
+      if (prepareInterrupt.requested) {
+        const interruptReason = prepareInterrupt.reason
+        prepareInterrupt.requested = false
+        prepareInterrupt.reason = undefined
+        if (interruptReason !== undefined) {
+          yt.abort(
+            typeof DOMException !== 'undefined'
+              ? new DOMException(interruptReason, 'AbortError')
+              : new Error(interruptReason),
+          )
+        } else {
+          yt.abort()
+        }
+      }
       L.shift()
       if (Ze.uuid !== undefined) {
         emitLifecycle(Ze.uuid, 'started')
@@ -461,6 +538,7 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
       let qr: string | undefined
       let Ur = false
       let sawResult = false
+      let deferredResultFrame: unknown
       let lastAssistantIsApiError = false
       let lastStopReason: string | null = null
       let lastResultText = ''
@@ -481,7 +559,12 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
               const rec = frame as Record<string, unknown>
               const frameType = rec.type
               if (frameType === 'result') {
+                // Keep only the latest terminal result frame and defer yielding
+                // until after `finally` (`q = null` + `drainLifecycleOutbox()`).
                 sawResult = true
+                deferredResultFrame = frame
+                step = await wr.next()
+                continue
               } else if (
                 frameType === 'user' &&
                 !('parent_tool_use_id' in rec && rec.parent_tool_use_id)
@@ -576,20 +659,26 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
       }
 
       // Official 2.1.328 HGt (chunk@306199530.js @83300-84900):
-      // Synthesize the terminal result envelope AFTER runTurn exits and its
-      // finally cleanup completes (so hostEngine is idle while waiting for the
-      // next turn). Non-error terminals (stop_hook_prevented, hook_stopped,
-      // background_requested, tool_deferred, user aborts) stay is_error: false.
-      if (!sawResult) {
+      // Emit the terminal result envelope (either runTurn's explicit result or
+      // a synthesized envelope) AFTER runTurn exits and its finally cleanup +
+      // terminal command_lifecycle complete (so hostEngine is idle while
+      // waiting for the next turn). Non-error terminals (stop_hook_prevented,
+      // hook_stopped, background_requested, tool_deferred, user aborts) stay
+      // is_error: false. If runTurn threw after yielding a result (`Er !== null`),
+      // prefer the error envelope over the stale pre-throw frame.
+      if (sawResult && Er === null) {
+        yield deferredResultFrame
+      } else {
         const duration_ms = Math.max(
           0,
           Math.round(performance.now() - turnStartedAt),
         )
+        const sid = resolveSessionId()
         const base = {
           type: 'result' as const,
           duration_ms,
           uuid: randomUUID(),
-          ...(sessionId ? { session_id: sessionId } : {}),
+          ...(sid ? { session_id: sid } : {}),
           ...(qr !== undefined ? { terminal_reason: qr } : {}),
         }
         let resultEnvelope: SynthesizedResultFrame
@@ -645,15 +734,24 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     try {
       yield* Me()
     } finally {
+      prepareInterrupt.preparing = false
+      prepareInterrupt.requested = false
+      prepareInterrupt.reason = undefined
       // densable: cancel in-flight; discard remaining L
       if (N !== null) {
         emitLifecycle(N, 'cancelled')
         N = null
       }
       for (const Ve of L) {
-        if (Ve.uuid !== undefined) {
+        if (options.shouldSkipTurn?.(Ve)) {
+          if (Ve.uuid !== undefined) {
+            emitLifecycle(Ve.uuid, 'cancelled')
+          }
+          options.onTurnSkipped?.(Ve)
+        } else if (Ve.uuid !== undefined) {
           emitLifecycle(Ve.uuid, 'discarded')
         }
+        options.onDiscardTurn?.(Ve)
       }
       L.length = 0
       yield* drainLifecycleOutbox()
@@ -678,8 +776,13 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     close: Ye,
     interrupt: async reason => {
       Ke({ type: 'interrupt', reason })
+      const queuedTurns = prepareInterrupt.preparing ? L.slice(1) : L
       return {
-        still_queued: L.flatMap(Ze => (Ze.uuid !== undefined ? [Ze.uuid] : [])),
+        still_queued: queuedTurns.flatMap(Ze =>
+          Ze.uuid !== undefined && !options.shouldSkipTurn?.(Ze)
+            ? [Ze.uuid]
+            : [],
+        ),
       }
     },
     setModel: async model => {
@@ -699,7 +802,10 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     },
     turnCount: () => P,
     isClosed: () => ae,
-    pendingTurnCount: () => L.length,
+    pendingTurnCount: () =>
+      options.shouldSkipTurn
+        ? L.filter(Ze => !options.shouldSkipTurn!(Ze)).length
+        : L.length,
     dispatch: Ke,
   }
 

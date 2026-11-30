@@ -1604,6 +1604,10 @@ function parseKeypress(s: string = ''): ParsedKey {
   } else if (s === ' ' || s === '\x1b ') {
     key.name = 'space'
     key.meta = s.length === 2
+  } else if (s === '\x00' || s === '\x1b\x00') {
+    key.name = 'space'
+    key.ctrl = true
+    key.meta = s.length === 2
   } else if (s === '\x1f') {
     key.name = '_'
     key.ctrl = true

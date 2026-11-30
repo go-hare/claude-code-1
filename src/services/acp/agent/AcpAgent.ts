@@ -344,13 +344,8 @@ export class AcpAgent implements Agent {
       session.pendingQueue = []
       session.pendingQueueHead = 0
 
-      // Abort any attached controller + interrupt the query engine inside
-      // session.hostSession's ALS context so synchronous 'abort' listeners
-      // observe the right session/host.
-      const maybeWithAbort = session as AcpSession & {
-        abortController?: AbortController
-      }
-      maybeWithAbort.abortController?.abort()
+      // Interrupt the query engine inside session.hostSession's ALS context
+      // so synchronous 'abort' listeners observe the right session/host.
       session.queryEngine.interrupt()
     })
   }

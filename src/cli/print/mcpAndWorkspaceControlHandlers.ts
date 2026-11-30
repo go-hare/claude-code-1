@@ -16,6 +16,7 @@ import {
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { feature } from 'bun:bundle'
 import {
+  getFlagSettingsInline,
   getIsRemoteMode,
   getOriginalCwd,
   getRegisteredHooks,
@@ -55,6 +56,7 @@ import omit from 'lodash-es/omit.js'
 import {
   reregisterChannelHandlerAfterReconnect,
   handleChannelEnable,
+  validateApplyFlagSettingsPatch,
 } from 'src/cli/headless/HeadlessControlPlane.js'
 import { parseMcpPermissionModeOverride } from 'src/utils/permissions/mcpPermissionMode.js'
 import { logForDebugging } from 'src/utils/debug.js'
@@ -650,20 +652,30 @@ export async function handleMcpAndWorkspaceControlRequest(
       withControlReconnect: streamCtx.withControlReconnect,
     })
   } else if (msg.request.subtype === 'apply_flag_settings') {
-    streamCtx.controlPlane.handleApplyFlagSettings(
-      msg as SDKControlRequest & {
-        request: {
-          subtype: 'apply_flag_settings'
-          settings: Record<string, unknown>
-        }
-      },
-      {
-        setActiveUserSpecifiedModel: model => {
-          streamCtx.activeUserSpecifiedModel = model
-        },
-        injectModelSwitchBreadcrumbs: streamCtx.injectModelSwitchBreadcrumbs,
-      },
+    const applyMsg = msg as SDKControlRequest & {
+      request: {
+        subtype: 'apply_flag_settings'
+        settings: Record<string, unknown>
+      }
+    }
+    const existingInline = (getFlagSettingsInline() ?? {}) as Record<
+      string,
+      unknown
+    >
+    const patchValidation = validateApplyFlagSettingsPatch(
+      existingInline,
+      applyMsg.request.settings,
     )
+    streamCtx.controlPlane.handleApplyFlagSettings(applyMsg, {
+      setActiveUserSpecifiedModel: model => {
+        streamCtx.activeUserSpecifiedModel = model
+        streamCtx.queryEngine.setModel(model)
+      },
+      injectModelSwitchBreadcrumbs: streamCtx.injectModelSwitchBreadcrumbs,
+    })
+    if (patchValidation.ok) {
+      void streamCtx.hostEngine.applyFlagSettings(applyMsg.request.settings)
+    }
   } else if (req.subtype === 'get_memory_dialog') {
     streamCtx.sendControlResponseError(
       msg,

@@ -33,7 +33,7 @@ import {
   cacheSessionTitle,
   saveAiGeneratedTitle,
 } from 'src/utils/sessionStorage.js'
-import { parseAgentsFromJson } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+import { parseAgentsFromJson } from 'src/tools/AgentTool/loadAgentsDir.js'
 import {
   PERMISSION_MODES,
   type PermissionMode as InternalPermissionMode,
@@ -570,7 +570,7 @@ export async function handleRemoteAndSessionControlRequest(
   } else if (msg.request.subtype === 'seed_read_state') {
     // Client observed a Read that was later removed from context (e.g.
     // by snip), so transcript-based seeding missed it. Queued into
-    // pendingSeeds; applied at the next clone-replace boundary.
+    // HostEngine's one-shot seedReadState map and merged on the next turn.
     try {
       // expandPath: all other readFileState writers normalize (~, relative,
       // session cwd vs process cwd). FileEditTool looks up by expandPath'd
@@ -594,7 +594,7 @@ export async function handleRemoteAndSessionControlRequest(
         const content = (
           raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw
         ).replaceAll('\r\n', '\n')
-        streamCtx.pendingSeeds.set(normalizedPath, {
+        await streamCtx.hostEngine.seedReadState(normalizedPath, {
           content,
           timestamp: diskMtime,
           offset: undefined,
@@ -828,6 +828,7 @@ export async function handleRemoteAndSessionControlRequest(
                   }
                 }
                 streamCtx.activeUserSpecifiedModel = decision.model
+                streamCtx.queryEngine.setModel(decision.model)
                 setMainLoopModelOverride(decision.model)
                 streamCtx.setAppState(prev => ({
                   ...prev,
@@ -965,6 +966,7 @@ export async function handleRemoteAndSessionControlRequest(
             onInterrupt() {
               markSessionStoppedForPluginInput()
               streamCtx.abortController?.abort()
+              void streamCtx.hostEngine.interrupt('remote-cancel')
             },
             onSetModel(model) {
               // densable 2.1.238 SDK onSetModel — allowlist/step-down only
@@ -981,6 +983,7 @@ export async function handleRemoteAndSessionControlRequest(
                 return { ok: false as const, error: decision.error }
               }
               streamCtx.activeUserSpecifiedModel = decision.model
+              streamCtx.queryEngine.setModel(decision.model)
               setMainLoopModelOverride(decision.model)
               // densable 2.1.219 #12 — mde() + remote MB on bridge set_model
               if (isFastModeEnabled()) {
@@ -1020,6 +1023,7 @@ export async function handleRemoteAndSessionControlRequest(
                   budgetTokens: maxTokens,
                 }
               }
+              void streamCtx.queryEngine.setMaxThinkingTokens(maxTokens)
             },
             onStateChange(state, detail) {
               if (state === 'failed') {

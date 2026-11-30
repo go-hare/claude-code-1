@@ -46,7 +46,11 @@ import {
   finalizeAutonomyCommandsForTurn,
 } from 'src/utils/autonomyQueueLifecycle.js'
 import { getCwd } from 'src/utils/cwd.js'
-import { notifyCommandLifecycle } from 'src/utils/commandLifecycle.js'
+import {
+  notifyCommandLifecycle,
+  type CommandLifecycleState,
+} from 'src/utils/commandLifecycle.js'
+import { resolveTurnLifecycleState } from 'src/engine/hostEngine.js'
 import type { StdoutMessage } from 'src/entrypoints/sdk/controlTypes.js'
 import { reregisterChannelHandlerAfterReconnect } from 'src/cli/headless/HeadlessControlPlane.js'
 import { emitTaskTerminatedSdk } from '../../utils/sdkEventQueue.js'
@@ -86,16 +90,13 @@ import {
   resolveCommandTurnAttributionKey,
 } from 'src/utils/turnAttribution.js'
 import { runWithWorkload } from 'src/utils/workloadContext.js'
-import { ask } from 'src/QueryEngine.js'
 import uniqBy from 'lodash-es/uniqBy.js'
 import { pollEventDeclaredFromCommands } from 'src/utils/processUserInput/artStamps.js'
-import { mergeFileStateCaches } from 'src/utils/fileStateCache.js'
 import {
   resolvePrintSystemPrompt,
   serializePrintWireMessage,
   hasAutoModeNoCheckDenial,
 } from './outputFormatting.js'
-import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { randomUUID } from 'crypto'
 import type { SDKMessage } from 'src/entrypoints/agentSdkTypes.js'
 import { getRunningTasks } from '../../utils/task/framework.js'
@@ -105,12 +106,106 @@ import { executeFilePersistence } from 'src/utils/filePersistence/filePersistenc
 import { getLastCacheSafeParams } from 'src/utils/forkedAgent.js'
 import { toError } from '../../utils/errors.js'
 
+type PrintCommandLifecycleState = {
+  inTurn: boolean
+  deferredTerminals: Array<{ uuid: string; state: CommandLifecycleState }>
+}
+
+const printCommandLifecycleByCtx = new WeakMap<
+  HeadlessStreamingContext,
+  PrintCommandLifecycleState
+>()
+
+function getPrintCommandLifecycleState(
+  streamCtx: HeadlessStreamingContext,
+): PrintCommandLifecycleState {
+  let state = printCommandLifecycleByCtx.get(streamCtx)
+  if (!state) {
+    state = { inTurn: false, deferredTerminals: [] }
+    printCommandLifecycleByCtx.set(streamCtx, state)
+  }
+  return state
+}
+
+/**
+ * Route `HostEngine` `command_lifecycle` callbacks for headless `print`:
+ * non-terminal states (`queued`, `started`, `discarded`) emit immediately;
+ * terminal states (`completed`, `cancelled`) raised during an active turn or
+ * while `heldBackResult` is withheld are deferred until after `result` (or
+ * `heldBackResult`) is enqueued onto `streamCtx.output`.
+ */
+export function handlePrintHostCommandLifecycle(
+  streamCtx: HeadlessStreamingContext,
+  uuid: string,
+  state: CommandLifecycleState,
+): void {
+  if (state === 'completed' || state === 'cancelled') {
+    const lc = getPrintCommandLifecycleState(streamCtx)
+    if (lc.inTurn || streamCtx.heldBackResult !== null) {
+      lc.deferredTerminals.push({ uuid, state })
+      return
+    }
+  }
+  notifyCommandLifecycle(uuid, state)
+}
+
+export function flushDeferredPrintTerminalCommandLifecycles(
+  streamCtx: HeadlessStreamingContext,
+): void {
+  const lc = printCommandLifecycleByCtx.get(streamCtx)
+  if (!lc || lc.deferredTerminals.length === 0) return
+  const pending = lc.deferredTerminals.splice(0)
+  for (const item of pending) {
+    notifyCommandLifecycle(item.uuid, item.state)
+  }
+}
+
 export async function runDrainCommandQueue(
   streamCtx: HeadlessStreamingContext,
   drainState: TurnRunDrainState,
 ): Promise<void> {
+  const lifecycleState = getPrintCommandLifecycleState(streamCtx)
   await streamCtx.pendingSetModelPromise
   while (true) {
+    // Guard against end_session / closed HostEngine: cancel remaining queued
+    // commands cleanly instead of dispatching into a closed gate and falsely
+    // finalizing them as 'completed'.
+    if (
+      streamCtx.hostEngine.isClosed() ||
+      streamCtx.rapidFollowupDrain.endSessionRequested
+    ) {
+      const remaining: QueuedCommand[] = []
+      let dropped: QueuedCommand | undefined
+      while ((dropped = dequeue(isPrintQueueableCommand)) !== undefined) {
+        remaining.push(dropped)
+      }
+      if (remaining.length > 0) {
+        const { settlePollEventsDiscardedUndelivered } = await import(
+          'src/cli/printControlExtras.js'
+        )
+        settlePollEventsDiscardedUndelivered(
+          remaining,
+          'session ended before delivery',
+        )
+        await finalizeAutonomyCommandsForTurn({
+          commands: remaining,
+          outcome: { type: 'cancelled' },
+          currentDir: getCwd(),
+          priority: 'later',
+          workload: streamCtx.options.workload,
+        })
+        for (const item of remaining) {
+          if (item.uuid && !consumeCancelPendingAcked(item.uuid)) {
+            notifyCommandLifecycle(item.uuid, 'cancelled')
+          }
+        }
+      }
+      drainState.prewait.dropParkedBatch()
+      drainState.startGate.clearAhead()
+      drainState.command = undefined
+      break
+    }
+
     // densable `odo`/`dequeueOrphansFirst`: continues===true && !holdsBack,
     // then orphans without handedOffTurn, then any !holdsBack orphan —
     // peek BEFORE dequeue so a prompt head is not spliced out.
@@ -525,10 +620,6 @@ export async function runDrainCommandQueue(
 
     const allTools = streamCtx.buildAllTools(appState)
 
-    for (const uuid of batchUuids) {
-      notifyCommandLifecycle(uuid, 'started')
-    }
-
     // Task notifications arrive when background agents complete.
     // Emit an SDK system event for SDK consumers, then fall through
     // to ask() so the model sees the agent result and can act on it.
@@ -748,6 +839,36 @@ export async function runDrainCommandQueue(
       ])
     }
 
+    // If end_session closed the HostEngine while pre-turn joins or autonomy
+    // claims were awaiting, cancel this batch cleanly instead of submitting
+    // into a closed gate and marking it completed.
+    if (
+      streamCtx.hostEngine.isClosed() ||
+      streamCtx.rapidFollowupDrain.endSessionRequested
+    ) {
+      settlePollEventsDiscardedUndelivered(
+        batch,
+        'session ended before delivery',
+      )
+      await finalizeAutonomyCommandsForTurn({
+        commands: claimedAutonomyCommands,
+        outcome: { type: 'cancelled' },
+        currentDir: getCwd(),
+        priority: 'later',
+        workload: drainState.command.workload ?? streamCtx.options.workload,
+      })
+      for (const uuid of batchUuids) {
+        if (!consumeCancelPendingAcked(uuid)) {
+          notifyCommandLifecycle(uuid, 'cancelled')
+        }
+      }
+      settleTaken({ turnEnded: true })
+      drainState.prewait.dropParkedBatch()
+      drainState.startGate.clearAhead()
+      drainState.command = undefined
+      continue
+    }
+
     headlessProfilerCheckpoint('before_ask')
     startQueryProfile()
     // Per-iteration ALS context so bg agents spawned inside ask()
@@ -760,12 +881,23 @@ export async function runDrainCommandQueue(
     const currentHeartbeatTurn = ++streamCtx.hookHeartbeatTurnId
     setHookHeartbeatTurn(currentHeartbeatTurn)
     let lastResultIsError = false
+    let lastResultTerminalReason: string | undefined
     let lastResultNumTurns = 0
     let lastResultBody = ''
     streamCtx.rapidFollowupPreempt.noteTurnStart({
       command: cmd,
       members: batch,
     })
+    // HostEngine owns `queued` → `started` → `completed`/`cancelled` for the
+    // primary turn command uuid (`cmd.uuid`). Emit manual `started` only for
+    // extra coalesced batch members AFTER `Kc.commit` and `firstTurnJoinsPending`
+    // so a promoted member never emits `started → queued → started`.
+    for (const uuid of batchUuids) {
+      if (uuid !== cmd.uuid) {
+        notifyCommandLifecycle(uuid, 'started')
+      }
+    }
+    lifecycleState.inTurn = true
     try {
       await runWithTurnAttribution(
         resolveCommandTurnAttributionKey(cmd),
@@ -773,150 +905,88 @@ export async function runDrainCommandQueue(
           runWithWorkload(
             cmd.workload ?? streamCtx.options.workload,
             async () => {
-              for await (const message of ask({
+              // Refresh dynamic per-turn session parameters on the persistent
+              // QueryEngine before routing the turn through its HostEngine
+              // control plane (sticky model/mode/thinking/flagSettings/seeds
+              // are applied automatically by HostEngine.Me()).
+              streamCtx.queryEngine.updateConfig({
+                cwd: getCwd(),
                 commands: uniqBy(
                   [...streamCtx.currentCommands, ...appState.mcp.commands],
                   'name',
                 ),
-                prompt: input,
-                promptUuid: cmd.uuid,
-                isMeta: cmd.isMeta,
-                // densable 2.1.221: cron fire stamps (skipSlash + modelScheduled + wakeup)
-                skipSlashCommands: cmd.skipSlashCommands,
-                skipAttachments:
-                  cmd.skipAttachments === true ||
-                  cmd.mode === 'poll-event' ||
-                  cmd.mode === 'task-notification' ||
-                  undefined,
-                pollEventDelivery: cmd.mode === 'poll-event' || undefined,
-                pollEventProvenance:
-                  cmd.mode === 'poll-event'
-                    ? [cmd.pollEvent?.provenance ?? null]
-                    : undefined,
-                pollEventDeclared: pollEventDeclaredFromCommands([cmd]),
-                skipSkillPermissionReset:
-                  cmd.mode === 'poll-event' ||
-                  cmd.pollEmptyDispatch === true ||
-                  undefined,
-                pollEmptyDispatch: cmd.pollEmptyDispatch === true || undefined,
-                stopHookActive: cmd.stopHookActive,
-                skipSubmissionHooks:
-                  cmd.skipSubmissionHooks === true || cmd.mode === 'poll-event',
-                fileAttachments: cmd.fileAttachments,
-                inlinedImagePaths: cmd.inlinedImagePaths,
-                stampThreadState: cmd.stampThreadState,
-                frameTiming: cmd.frameTiming,
-                bridgeOrigin: cmd.bridgeOrigin,
-                localStdinOrigin: cmd.localStdinOrigin,
-                sessionChannelPersonTyped: cmd.sessionChannelPersonTyped,
-                hostInitiator: cmd.hostInitiator,
-                modelScheduledOrigin: cmd.modelScheduledOrigin,
-                wakeupSource: cmd.wakeupSource,
-                artifactCommentTurn: cmd.artifactCommentTurn,
-                origin: cmd.origin,
-                isHumanTypedPrompt: (cmd as { isHumanTypedPrompt?: boolean })
-                  .isHumanTypedPrompt,
-                suppressWorkflowKeyword: cmd.suppressWorkflowKeyword,
-                clientPlatform: cmd.clientPlatform,
-                verifiedSlackHumanTurn: cmd.verifiedSlackHumanTurn,
-                projectsUserTurn: cmd.projectsUserTurn,
-                hearthRelayRows: cmd.hearthRelayRows,
-                hearthRelayThreadTs: cmd.hearthRelayThreadTs,
-                hearthRelayMessageIds: cmd.hearthRelayMessageIds,
-                taskDelivery: cmd.taskDelivery,
-                shouldQuery: cmd.shouldQuery,
-                queryHeldForNextTurn: cmd.queryHeldForNextTurn,
-                cwd: getCwd(),
                 tools: allTools,
-                verbose: streamCtx.options.verbose,
                 mcpClients: allMcpClients,
-                thinkingConfig: streamCtx.options.thinkingConfig,
+                agents: streamCtx.currentAgents,
+                verbose: streamCtx.options.verbose,
                 maxTurns: streamCtx.options.maxTurns,
                 maxBudgetUsd: streamCtx.options.maxBudgetUsd,
                 taskBudget: streamCtx.options.taskBudget,
-                canUseTool: streamCtx.canUseTool,
-                userSpecifiedModel: streamCtx.activeUserSpecifiedModel,
                 fallbackModel: streamCtx.options.fallbackModel,
                 jsonSchema: getInitJsonSchema() ?? streamCtx.options.jsonSchema,
-                mutableMessages: streamCtx.mutableMessages,
-                getReadFileCache: () =>
-                  streamCtx.pendingSeeds.size === 0
-                    ? streamCtx.readFileState
-                    : mergeFileStateCaches(
-                        streamCtx.readFileState,
-                        streamCtx.pendingSeeds,
-                      ),
-                toolState: streamCtx.sessionToolState,
-                taskRegistry: streamCtx.sessionTaskRegistry,
-                setReadFileCache: cache => {
-                  streamCtx.readFileState = cache
-                  for (const [path, seed] of streamCtx.pendingSeeds.entries()) {
-                    const existing = streamCtx.readFileState.get(path)
-                    if (!existing || seed.timestamp > existing.timestamp) {
-                      streamCtx.readFileState.set(path, seed)
-                    }
-                  }
-                  streamCtx.pendingSeeds.clear()
-                },
                 customSystemPrompt: resolvePrintSystemPrompt(
                   streamCtx.options.systemPrompt,
                 ),
                 appendSystemPrompt: streamCtx.options.appendSystemPrompt,
                 appendSubagentSystemPrompt:
                   streamCtx.options.appendSubagentSystemPrompt,
-                getAppState: streamCtx.getAppState,
-                setAppState: streamCtx.setAppState,
-                abortController: streamCtx.abortController,
-                replayUserMessages: streamCtx.options.replayUserMessages,
-                includePartialMessages:
-                  streamCtx.options.includePartialMessages,
-                replayAcksAtRequestDispatch:
-                  streamCtx.structuredIO instanceof RemoteIO
-                    ? () =>
-                        getFeatureValue_CACHED_MAY_BE_STALE(
-                          'tengu_ccr_replay_acks_at_request_dispatch',
-                          false,
-                        )
-                    : undefined,
-                refreshTools: () =>
-                  streamCtx.buildAllTools(streamCtx.getAppState()),
-                refreshMcpClients: () => [
-                  ...streamCtx.getAppState().mcp.clients,
-                  ...streamCtx.sdkClients,
-                  ...streamCtx.dynamicMcpState.clients,
-                ],
-                forwardSubagentText: streamCtx.options.forwardSubagentText,
-                handleElicitation: (serverName, params, elicitSignal) =>
-                  streamCtx.structuredIO.handleElicitation(
-                    serverName,
-                    params.message,
-                    undefined,
-                    elicitSignal,
-                    params.mode,
-                    params.url,
-                    'elicitationId' in params
-                      ? params.elicitationId
-                      : undefined,
-                  ),
-                // Official requestDialog:OSr()?cvf(e) — arm when print host built.
-                requestDialog: streamCtx.printRequestDialog,
-                agents: streamCtx.currentAgents,
                 orphanedPermission: cmd.orphanedPermission,
-                deferredToolUse: streamCtx.takePendingDeferredToolUse(),
-                keptDeferredToolNotice:
-                  'A deferred tool call could not run because its MCP server is unavailable; the call was kept in the conversation.',
-                dropsUnavailableDeferredTool: false,
-                isPersistedTransport: Boolean(streamCtx.options.sdkUrl),
-                setSDKStatus: status => {
-                  streamCtx.output.enqueue({
-                    type: 'system',
-                    subtype: 'status',
-                    status: status as 'compacting' | null,
-                    session_id: getSessionId(),
-                    uuid: randomUUID(),
-                  })
+                abortController: streamCtx.abortController,
+              })
+              for await (const message of streamCtx.queryEngine.submitMessage(
+                input,
+                {
+                  uuid: cmd.uuid,
+                  isMeta: cmd.isMeta,
+                  // densable 2.1.221: cron fire stamps (skipSlash + modelScheduled + wakeup)
+                  skipSlashCommands: cmd.skipSlashCommands,
+                  skipAttachments:
+                    cmd.skipAttachments === true ||
+                    cmd.mode === 'poll-event' ||
+                    cmd.mode === 'task-notification' ||
+                    undefined,
+                  pollEventDelivery: cmd.mode === 'poll-event' || undefined,
+                  pollEventProvenance:
+                    cmd.mode === 'poll-event'
+                      ? [cmd.pollEvent?.provenance ?? null]
+                      : undefined,
+                  pollEventDeclared: pollEventDeclaredFromCommands([cmd]),
+                  skipSkillPermissionReset:
+                    cmd.mode === 'poll-event' ||
+                    cmd.pollEmptyDispatch === true ||
+                    undefined,
+                  pollEmptyDispatch:
+                    cmd.pollEmptyDispatch === true || undefined,
+                  stopHookActive: cmd.stopHookActive,
+                  skipSubmissionHooks:
+                    cmd.skipSubmissionHooks === true ||
+                    cmd.mode === 'poll-event',
+                  fileAttachments: cmd.fileAttachments,
+                  inlinedImagePaths: cmd.inlinedImagePaths,
+                  stampThreadState: cmd.stampThreadState,
+                  frameTiming: cmd.frameTiming,
+                  bridgeOrigin: cmd.bridgeOrigin,
+                  localStdinOrigin: cmd.localStdinOrigin,
+                  sessionChannelPersonTyped: cmd.sessionChannelPersonTyped,
+                  hostInitiator: cmd.hostInitiator,
+                  modelScheduledOrigin: cmd.modelScheduledOrigin,
+                  wakeupSource: cmd.wakeupSource,
+                  artifactCommentTurn: cmd.artifactCommentTurn,
+                  origin: cmd.origin,
+                  isHumanTypedPrompt: (cmd as { isHumanTypedPrompt?: boolean })
+                    .isHumanTypedPrompt,
+                  suppressWorkflowKeyword: cmd.suppressWorkflowKeyword,
+                  clientPlatform: cmd.clientPlatform,
+                  verifiedSlackHumanTurn: cmd.verifiedSlackHumanTurn,
+                  projectsUserTurn: cmd.projectsUserTurn,
+                  hearthRelayRows: cmd.hearthRelayRows,
+                  hearthRelayThreadTs: cmd.hearthRelayThreadTs,
+                  hearthRelayMessageIds: cmd.hearthRelayMessageIds,
+                  taskDelivery: cmd.taskDelivery,
+                  shouldQuery: cmd.shouldQuery,
+                  queryHeldForNextTurn: cmd.queryHeldForNextTurn,
                 },
-              })) {
+              )) {
                 // Forward messages to bridge incrementally (mid-turn) so
                 // claude.ai sees progress and the connection stays alive
                 // while blocked on permission requests.
@@ -960,6 +1030,10 @@ export async function runDrainCommandQueue(
                   }
                   lastResultIsError =
                     !!resultMsg.is_error || hasAutoModeNoCheckDenial(resultMsg)
+                  lastResultTerminalReason =
+                    typeof resultMsg.terminal_reason === 'string'
+                      ? resultMsg.terminal_reason
+                      : undefined
                   lastResultNumTurns =
                     typeof resultMsg.num_turns === 'number'
                       ? resultMsg.num_turns
@@ -1042,6 +1116,7 @@ export async function runDrainCommandQueue(
       // densable Kc.noteTurnEnded — A=drain.abortController.signal.aborted
       // at the result frame (not lastDispatchAborted, which is still
       // false after a cooperative aborted_tools return).
+      lifecycleState.inTurn = false
       const abortedAtResult =
         drainState.lastDispatchAborted ||
         streamCtx.abortController?.signal.aborted === true
@@ -1059,9 +1134,17 @@ export async function runDrainCommandQueue(
       drainState.prewait.dropParkedBatch()
       drainState.startGate.clearAhead()
     } catch (error) {
+      lifecycleState.inTurn = false
       stopAllHookHeartbeatsForSession()
       streamCtx.rapidFollowupPreempt.noteTurnEnd()
       settleTaken({ turnEnded: true })
+      flushDeferredPrintTerminalCommandLifecycles(streamCtx)
+      for (const uuid of batchUuids) {
+        if (uuid !== cmd.uuid) {
+          notifyCommandLifecycle(uuid, 'cancelled')
+        }
+      }
+      streamCtx.drainPrintSdkEvents()
       await finalizeAutonomyCommandsForTurn({
         commands: claimedAutonomyCommands,
         outcome: { type: 'failed', error },
@@ -1082,8 +1165,27 @@ export async function runDrainCommandQueue(
       throw error
     }
 
-    for (const uuid of batchUuids) {
-      notifyCommandLifecycle(uuid, 'completed')
+    const batchTerminalState: CommandLifecycleState = resolveTurnLifecycleState(
+      lastResultTerminalReason,
+      drainState.lastDispatchAborted,
+    )
+    if (streamCtx.heldBackResult !== null) {
+      for (const uuid of batchUuids) {
+        if (uuid !== cmd.uuid) {
+          lifecycleState.deferredTerminals.push({
+            uuid,
+            state: batchTerminalState,
+          })
+        }
+      }
+    } else {
+      flushDeferredPrintTerminalCommandLifecycles(streamCtx)
+      for (const uuid of batchUuids) {
+        if (uuid !== cmd.uuid) {
+          notifyCommandLifecycle(uuid, batchTerminalState)
+        }
+      }
+      streamCtx.drainPrintSdkEvents()
     }
 
     // Forward messages to bridge after each turn

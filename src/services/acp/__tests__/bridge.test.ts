@@ -1454,9 +1454,9 @@ describe('forwardSessionUpdates', () => {
     expect(result.stopReason).toBe('max_tokens')
   })
 
-  test('success with max_tokens stop_reason falls back to end_turn when isError', async () => {
-    // Audit §3.3: in the success branch, isError acts as a last-resort
-    // override to end_turn per the merged fix diff.
+  test('success with max_tokens stop_reason preserves max_tokens even when is_error is true', async () => {
+    // Audit §3.3/§3.4: preserve max_tokens regardless of is_error (matching
+    // error_during_execution).
     const conn = makeConn()
     const msgs: SDKMessage[] = [
       {
@@ -1474,7 +1474,139 @@ describe('forwardSessionUpdates', () => {
       new AbortController().signal,
       {},
     )
-    expect(result.stopReason).toBe('end_turn')
+    expect(result.stopReason).toBe('max_tokens')
+  })
+
+  test('success with refusal stop_reason preserves refusal even when is_error is true', async () => {
+    const conn = makeConn()
+    const msgs: SDKMessage[] = [
+      {
+        type: 'result',
+        subtype: 'success',
+        is_error: true,
+        result: '',
+        stop_reason: 'refusal',
+      } as unknown as SDKMessage,
+    ]
+    const result = await forwardSessionUpdates(
+      's1',
+      makeStream(msgs),
+      conn,
+      new AbortController().signal,
+      {},
+    )
+    expect(result.stopReason).toBe('refusal')
+  })
+
+  test('calls sdkMessages.return() on abort and throw, but not on natural completion', async () => {
+    // 1. Abort while awaiting next() -> return() must be invoked for generator cleanup
+    const conn1 = makeConn()
+    const ac1 = new AbortController()
+    let returned1 = false
+    const stalledGen = {
+      next: () => new Promise<IteratorResult<SDKMessage, void>>(() => {}),
+      return: mock(async () => {
+        returned1 = true
+        return { done: true as const, value: undefined }
+      }),
+      throw: async () => ({ done: true as const, value: undefined }),
+      [Symbol.asyncIterator]() {
+        return this
+      },
+    } as unknown as AsyncGenerator<SDKMessage, void, unknown>
+
+    const pending = forwardSessionUpdates(
+      's1',
+      stalledGen,
+      conn1,
+      ac1.signal,
+      {},
+    )
+    ac1.abort()
+    const abortedRes = await pending
+    expect(abortedRes.stopReason).toBe('cancelled')
+    expect(returned1).toBe(true)
+
+    // 2. Throw inside sessionUpdate -> return() must still be invoked
+    let returned2 = false
+    const failingConn = makeConn()
+    ;(failingConn.sessionUpdate as ReturnType<typeof mock>).mockImplementation(
+      async () => {
+        throw new Error('transport closed')
+      },
+    )
+    async function* yieldingStream(): AsyncGenerator<
+      SDKMessage,
+      void,
+      unknown
+    > {
+      try {
+        yield {
+          type: 'assistant',
+          parent_tool_use_id: null,
+          message: {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'hello' }],
+          },
+        } as unknown as SDKMessage
+        yield {
+          type: 'result',
+          subtype: 'success',
+          is_error: false,
+          result: '',
+        } as unknown as SDKMessage
+      } finally {
+        returned2 = true
+      }
+    }
+    await expect(
+      forwardSessionUpdates(
+        's1',
+        yieldingStream(),
+        failingConn,
+        new AbortController().signal,
+        {},
+      ),
+    ).rejects.toThrow('transport closed')
+    expect(returned2).toBe(true)
+
+    // 3. Natural completion -> return() is NOT called unnecessarily
+    const returnSpy = mock(async () => ({
+      done: true as const,
+      value: undefined,
+    }))
+    let yielded = false
+    const naturalGen = {
+      next: async (): Promise<IteratorResult<SDKMessage, void>> => {
+        if (!yielded) {
+          yielded = true
+          return {
+            done: false,
+            value: {
+              type: 'result',
+              subtype: 'success',
+              is_error: false,
+              result: '',
+            } as unknown as SDKMessage,
+          }
+        }
+        return { done: true, value: undefined }
+      },
+      return: returnSpy,
+      throw: async () => ({ done: true as const, value: undefined }),
+      [Symbol.asyncIterator]() {
+        return this
+      },
+    } as unknown as AsyncGenerator<SDKMessage, void, unknown>
+    const doneRes = await forwardSessionUpdates(
+      's1',
+      naturalGen,
+      makeConn(),
+      new AbortController().signal,
+      {},
+    )
+    expect(doneRes.stopReason).toBe('end_turn')
+    expect(returnSpy).not.toHaveBeenCalled()
   })
 
   test('maps error_during_execution with max_tokens stop_reason', async () => {
@@ -1498,6 +1630,27 @@ describe('forwardSessionUpdates', () => {
       {},
     )
     expect(result.stopReason).toBe('max_tokens')
+  })
+
+  test('maps error_during_execution with refusal stop_reason to refusal', async () => {
+    const conn = makeConn()
+    const msgs: SDKMessage[] = [
+      {
+        type: 'result',
+        subtype: 'error_during_execution',
+        is_error: true,
+        result: '',
+        stop_reason: 'refusal',
+      } as unknown as SDKMessage,
+    ]
+    const result = await forwardSessionUpdates(
+      's1',
+      makeStream(msgs),
+      conn,
+      new AbortController().signal,
+      {},
+    )
+    expect(result.stopReason).toBe('refusal')
   })
 
   test('maps error_during_execution without max_tokens to end_turn', async () => {

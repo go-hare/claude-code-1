@@ -4,6 +4,8 @@
  */
 
 import { stringWidth } from './stringWidth.js'
+import { isEscFinal } from './termio/ansi.js'
+import { isCSIFinal, isCSIIntermediate } from './termio/csi.js'
 import { createTokenizer } from './termio/tokenize.js'
 
 const DEFAULT_TAB_INTERVAL = 8
@@ -29,8 +31,6 @@ const ESC_OR_CSI = /[\x1b\x9b]/g
 const C1_STRING = /[\x90\x98\x9d-\x9f]/g
 // biome-ignore lint/suspicious/noControlCharactersInRegex: densable pR
 const HAS_ESC_OR_C1 = /[\x1b\x90\x98\x9b\x9d-\x9f]/
-// biome-ignore lint/suspicious/noControlCharactersInRegex: densable _R leftover seq
-const LEFTOVER_SEQ = /^\x1b[P\]X^_k]/
 // biome-ignore lint/suspicious/noControlCharactersInRegex: densable mR DCS/APC ST
 const DCS_OR_APC_ST = /^\x1b[P_].*\x07$|\x9c/s
 
@@ -42,16 +42,17 @@ function replaceC1String(text: string): string {
 }
 
 /**
- * densable `Ua` — `$me({forOutput:!0})` feed, leftover buffer as sequence
- * when last segment and not `_R`, else text. Gold does not `flush()`.
+ * densable `Ua` — `$me({forOutput:!0})` feed; any trailing unterminated
+ * escape sequence in `tokenizer.buffer()` is emitted as `text` so
+ * `tabExpandableText()` always sanitizes its leading ESC.
  */
-function tokenizeForTabExpand(text: string, last: boolean): OutputToken[] {
+function tokenizeForTabExpand(text: string): OutputToken[] {
   const tokenizer = createTokenizer({ forOutput: true })
   const tokens: OutputToken[] = tokenizer.feed(text)
   const leftover = tokenizer.buffer()
   if (leftover !== '') {
     tokens.push({
-      type: last && !LEFTOVER_SEQ.test(leftover) ? 'sequence' : 'text',
+      type: 'text',
       value: leftover,
     })
   }
@@ -59,14 +60,65 @@ function tokenizeForTabExpand(text: string, last: boolean): OutputToken[] {
 }
 
 /**
+ * True when a `sequence` token emitted by `createTokenizer({ forOutput: true })`
+ * is a bare ESC or an aborted/unterminated escape sequence (missing its valid
+ * final byte or string terminator). Sanitizing these prevents malformed escape
+ * prefixes from bypassing `tabExpandableText()`, swallowing subsequent text in
+ * `JsCellSegmenter.extractSpans()`, or reaching stdout raw.
+ */
+export function isUnterminatedOrAbortedSequence(value: string): boolean {
+  if (value.length < 2 || value.charCodeAt(0) !== 0x1b) {
+    return value.includes('\x1b') || value.includes('\x9b')
+  }
+  const second = value.charCodeAt(1)
+  // CSI: ESC [ params* intermediates* final(0x40..0x7e)
+  if (second === 0x5b) {
+    return value.length < 3 || !isCSIFinal(value.charCodeAt(value.length - 1))
+  }
+  // SS3: ESC O final(0x40..0x7e)
+  if (second === 0x4f) {
+    const last = value.charCodeAt(value.length - 1)
+    return value.length < 3 || last < 0x40 || last > 0x7e
+  }
+  // Escape with intermediates: ESC intermediate(0x20..0x2f)+ final(0x30..0x7e)
+  if (isCSIIntermediate(second)) {
+    return value.length < 3 || !isEscFinal(value.charCodeAt(value.length - 1))
+  }
+  // String sequences (OSC/DCS/APC/PM/SOS/ESC k): must end in BEL or ST.
+  // CAN (0x18) / SUB (0x1a) abort the sequence and must be sanitized so
+  // JsCellSegmenter.extractSpans() cannot swallow subsequent text.
+  if (
+    second === 0x5d ||
+    second === 0x50 ||
+    second === 0x5f ||
+    second === 0x5e ||
+    second === 0x58 ||
+    second === 0x6b
+  ) {
+    const last = value.charCodeAt(value.length - 1)
+    const endedBySt =
+      value.length >= 4 &&
+      value.charCodeAt(value.length - 2) === 0x1b &&
+      last === 0x5c
+    const endedByBel =
+      (second === 0x5d || second === 0x50 || second === 0x5f) && last === 0x07
+    return !(endedBySt || endedByBel)
+  }
+  // Standard 2-byte ESC sequence: ESC + final(0x30..0x7e)
+  return !isEscFinal(second)
+}
+
+/**
  * densable `Va` — expand tabs inside text / newline sequences / DCS-ST /
- * ESC k titles. Other sequences pass through unchanged.
+ * ESC k titles, and sanitize unterminated/aborted escape sequence tokens.
+ * Valid complete sequences pass through unchanged.
  */
 function tabExpandableText(token: OutputToken): string | undefined {
   if (
     token.type === 'text' ||
     token.value.includes('\n') ||
-    DCS_OR_APC_ST.test(token.value)
+    DCS_OR_APC_ST.test(token.value) ||
+    isUnterminatedOrAbortedSequence(token.value)
   ) {
     return replaceC1String(token.value.replace(ESC_OR_CSI, '\x18'))
   }
@@ -90,10 +142,9 @@ export function sanitizeBidiControls(text: string): string {
  * densable `UYr` — some line has ESC/C1 and a token `Va` rewrites.
  */
 function needsSequenceTabExpand(lines: readonly string[]): boolean {
-  return lines.some((line, i) => {
+  return lines.some(line => {
     if (!hasEscOrC1(line)) return false
-    const last = i === lines.length - 1
-    return tokenizeForTabExpand(line, last).some(token => {
+    return tokenizeForTabExpand(line).some(token => {
       const rewritten = tabExpandableText(token)
       return (rewritten ?? token.value) !== token.value
     })
@@ -106,9 +157,9 @@ function expandTabLines(
   interval = DEFAULT_TAB_INTERVAL,
 ): string[] {
   let column = 0
-  return lines.map((line, i) => {
+  return lines.map(line => {
     let out = ''
-    for (const token of tokenizeForTabExpand(line, i === lines.length - 1)) {
+    for (const token of tokenizeForTabExpand(line)) {
       const expandable = tabExpandableText(token)
       if (expandable === undefined) {
         out += token.value
@@ -159,61 +210,4 @@ export function expandTabsJoin(
 /** densable `r7`. */
 export function expandTabsForWrap(text: string): string {
   return expandTabsJoin([text], false)
-}
-
-/** densable `Vse`. */
-export function expandTabs(
-  text: string,
-  interval = DEFAULT_TAB_INTERVAL,
-): string {
-  if (text.includes('\t') || needsSequenceTabExpand([text])) {
-    return expandTabLines([text], interval).join('')
-  }
-  return text
-}
-
-/**
- * densable `nf.width(n,u,f)` software path — display cells of `text` when
- * painted at column `column` (tab stops are 8-col from that column).
- */
-function measureLineCellsWidth(text: string, column: number): number {
-  if (!text.includes('\t') && !needsSequenceTabExpand([text])) {
-    return stringWidth(text)
-  }
-  let col = column
-  let out = ''
-  for (const token of tokenizeForTabExpand(text, true)) {
-    const expandable = tabExpandableText(token)
-    if (expandable === undefined) {
-      out += token.value
-      continue
-    }
-    for (const part of expandable.split(TAB_OR_LF)) {
-      if (part === '\t') {
-        const spaces = DEFAULT_TAB_INTERVAL - (col % DEFAULT_TAB_INTERVAL)
-        out += ' '.repeat(spaces)
-        col += spaces
-      } else if (part === '\n') {
-        out += part
-        col = 0
-      } else {
-        out += part
-        col += stringWidth(part)
-      }
-    }
-  }
-  return stringWidth(out)
-}
-
-/**
- * densable `nf` — gold `new nf(stylePool, charPool)` then `width(n,u,f)`.
- * Native `Es(Pft)` segmenter is SEA-only; width BODY is the software path.
- */
-export class LineCells {
-  constructor(_stylePool?: unknown, _charPool?: unknown) {}
-
-  /** densable `nf.width(n,u,f)` — `f` is gold `ef()` reorder flag. */
-  width(text: string, column: number, _reorder = false): number {
-    return measureLineCellsWidth(text, column)
-  }
 }

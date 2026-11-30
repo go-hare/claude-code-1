@@ -67,10 +67,9 @@ export function toolUpdateFromToolResult(
       // terminal/create) and injected non-standard _meta keys (terminal_info /
       // terminal_output / terminal_exit) that compliant clients cannot
       // interpret. We now fall back to inline text content for the output; see
-      // audit doc §5.2/§4.4. The _supportsTerminalOutput flag is retained on
-      // the signature for forward compatibility once terminal/create is plumbed
-      // through.
-      void _supportsTerminalOutput
+      // audit doc §5.2/§4.4. The `_supportsTerminalOutput` parameter is
+      // retained on the signature for caller compatibility until
+      // terminal/create is plumbed through.
 
       // Handle bash_code_execution_result format
       if (

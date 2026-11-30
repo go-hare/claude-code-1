@@ -7,6 +7,15 @@ export class WsPayloadTooLargeError extends Error {
   }
 }
 
+export class InvalidJsonRpcRequestError extends Error {
+  readonly id: string | number | null
+  constructor(message: string, id: string | number | null = null) {
+    super(message)
+    this.name = 'InvalidJsonRpcRequestError'
+    this.id = id
+  }
+}
+
 /**
  * Legacy proprietary envelope shape: `{ type, payload? }`.
  * Retained for backwards compatibility with older clients (e.g. the RCS Web UI)
@@ -55,15 +64,53 @@ export type JsonRpc2Message =
  */
 export type JsonRpc2ClientMessage = JsonRpc2Request | JsonRpc2Notification
 
+function isValidJsonRpcId(value: unknown): value is string | number | null {
+  return (
+    typeof value === 'string' ||
+    (typeof value === 'number' && Number.isFinite(value)) ||
+    value === null
+  )
+}
+
 export function isJsonRpc2Message(
   value: unknown,
 ): value is JsonRpc2ClientMessage {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    (value as { jsonrpc?: unknown }).jsonrpc === '2.0' &&
-    typeof (value as { method?: unknown }).method === 'string'
-  )
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false
+  }
+  const record = value as Record<string, unknown>
+  if (record.jsonrpc !== '2.0') return false
+  if (typeof record.method !== 'string') return false
+  if ('id' in record && record.id !== undefined) {
+    if (!isValidJsonRpcId(record.id)) return false
+  }
+  return true
+}
+
+/**
+ * Type guard for JSON-RPC 2.0 response frames sent by a client in reply to an
+ * agent→client request (such as `session/request_permission`).
+ */
+export function isJsonRpc2Response(value: unknown): value is JsonRpc2Response {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false
+  }
+  const record = value as Record<string, unknown>
+  if (record.jsonrpc !== '2.0') return false
+  if ('method' in record) return false
+  if (!isValidJsonRpcId(record.id)) return false
+  const hasResult = 'result' in record
+  const hasError = 'error' in record
+  // JSON-RPC 2.0 §5: a response MUST include either `result` or `error`, never both.
+  if (hasResult === hasError) return false
+  if (hasError) {
+    return (
+      typeof record.error === 'object' &&
+      record.error !== null &&
+      !Array.isArray(record.error)
+    )
+  }
+  return true
 }
 
 function assertPayloadSize(byteLength: number): void {
@@ -114,16 +161,21 @@ function decodeWsText(data: unknown): string {
  */
 export function decodeJsonWsMessage(data: unknown): JsonWsMessage {
   const parsed = JSON.parse(decodeWsText(data)) as unknown
-  if (typeof parsed !== 'object' || parsed === null) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new Error('Invalid WebSocket message payload')
   }
   // JSON-RPC 2.0 envelope — preserve all original fields so the router can
-  // correlate request ids and forward notifications unchanged.
-  if (isJsonRpc2Message(parsed)) {
+  // correlate request ids, dispatch client responses, and forward notifications.
+  if (isJsonRpc2Message(parsed) || isJsonRpc2Response(parsed)) {
     return parsed as unknown as JsonWsMessage
   }
+  const record = parsed as Record<string, unknown>
+  if (record.jsonrpc === '2.0') {
+    const id = isValidJsonRpcId(record.id) ? record.id : null
+    throw new InvalidJsonRpcRequestError('Invalid JSON-RPC 2.0 request', id)
+  }
   // Legacy proprietary envelope `{ type, payload? }`.
-  if (!('type' in parsed) || typeof parsed.type !== 'string') {
+  if (!('type' in record) || typeof record.type !== 'string') {
     throw new Error('Invalid WebSocket message payload')
   }
   return parsed as JsonWsMessage

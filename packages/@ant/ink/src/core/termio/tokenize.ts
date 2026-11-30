@@ -222,6 +222,7 @@ function tokenize(
           result.state = 'ss3'
           i++
         } else if (
+          !forOutput &&
           x10Mouse &&
           (code === 32 || code === 13 || code === 10 || code === 9)
         ) {
@@ -229,7 +230,7 @@ function tokenize(
           tokens.push({ type: 'text', value: data.slice(seqStart, i) })
           result.state = 'ground'
           textStart = i
-        } else if (x10Mouse && isCSIIntermediate(code)) {
+        } else if (!forOutput && x10Mouse && isCSIIntermediate(code)) {
           tokens.push({ type: 'text', value: data.slice(seqStart, i) })
           result.state = 'ground'
           textStart = i
@@ -237,10 +238,14 @@ function tokenize(
           result.state = 'escapeIntermediate'
           i++
         } else if (code === C0.DEL) {
-          i++
-          tokens.push({ type: 'text', value: data.slice(seqStart, i) })
-          result.state = 'ground'
-          textStart = i
+          if (forOutput) {
+            emitSequence(data.slice(seqStart, i))
+          } else {
+            i++
+            tokens.push({ type: 'text', value: data.slice(seqStart, i) })
+            result.state = 'ground'
+            textStart = i
+          }
         } else if (isEscFinal(code)) {
           i++
           emitSequence(data.slice(seqStart, i))
@@ -257,13 +262,30 @@ function tokenize(
           result.state = 'escape'
           i++
         } else if (code < 32) {
-          i++
+          if (forOutput) {
+            emitSequence(data.slice(seqStart, i))
+          } else {
+            i++
+            tokens.push({ type: 'text', value: data.slice(seqStart, i) })
+            result.state = 'ground'
+            textStart = i
+          }
+        } else if (forOutput) {
+          // Output mode: invalid escape continuation — emit the ESC prefix as a
+          // sequence token so 0x1b never leaks into downstream text tokens.
+          emitSequence(data.slice(seqStart, i))
+        } else {
+          // Input mode: preserve ESC + non-ASCII (Alt/Meta + char, including
+          // valid surrogate pairs) as a single text token so isEscPrefixedKey
+          // and KeyboardEvent.meta work without firing a spurious Escape key.
+          const next = i + 1 < data.length ? data.charCodeAt(i + 1) : 0
+          i +=
+            code >= 0xd800 && code <= 0xdbff && next >= 0xdc00 && next <= 0xdfff
+              ? 2
+              : 1
           tokens.push({ type: 'text', value: data.slice(seqStart, i) })
           result.state = 'ground'
           textStart = i
-        } else {
-          result.state = 'ground'
-          textStart = seqStart
         }
         break
 
@@ -273,8 +295,9 @@ function tokenize(
           i++
           emitSequence(data.slice(seqStart, i))
         } else {
-          result.state = 'ground'
-          textStart = seqStart
+          // Invalid intermediate continuation — emit the aborted prefix as a
+          // sequence token so ESC + intermediates do not leak into text.
+          emitSequence(data.slice(seqStart, i))
         }
         break
 
@@ -301,8 +324,9 @@ function tokenize(
         } else if (isCSIParam(code) || isCSIIntermediate(code)) {
           i++
         } else {
-          result.state = 'ground'
-          textStart = seqStart
+          // Invalid CSI byte — emit the aborted CSI prefix as a sequence token
+          // so ESC + introducer/params do not leak into text.
+          emitSequence(data.slice(seqStart, i))
         }
         break
 
@@ -311,8 +335,9 @@ function tokenize(
           i++
           emitSequence(data.slice(seqStart, i))
         } else {
-          result.state = 'ground'
-          textStart = seqStart
+          // Invalid SS3 byte — emit the aborted SS3 prefix as a sequence token
+          // so ESC O does not leak into text.
+          emitSequence(data.slice(seqStart, i))
         }
         break
 

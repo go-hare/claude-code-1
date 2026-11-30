@@ -5,6 +5,7 @@
  * with static settlePollEventsDiscardedUndelivered import.
  */
 import type { HeadlessStreamingContext } from './streamingTypes.js'
+import { flushDeferredPrintTerminalCommandLifecycles } from './turnDrain.js'
 import { handleRemoteAndSessionControlRequest } from './remoteAndSessionControlHandlers.js'
 import { handleUiControlRequest } from './uiControlHandlers.js'
 import { handleMcpAndWorkspaceControlRequest } from './mcpAndWorkspaceControlHandlers.js'
@@ -285,6 +286,7 @@ export function startControlInputLoop(
               streamCtx.abortController.abort(
                 createAbortErrorReason('user-cancel'),
               )
+              void streamCtx.hostEngine.interrupt('user-cancel')
             } else {
               streamCtx.sessionStoppedAfterRestart = true
               // Official 2.1.326 #95: if Stop arrived while restarting and the
@@ -331,6 +333,7 @@ export function startControlInputLoop(
                   settlePollEventsDiscardedUndelivered(commands, reason)
                 },
               })
+              void streamCtx.hostEngine.interrupt('user-cancel')
             }
             // Official 2.1.328 (`chunk@323105654.js:827500`): respect
             // `spare_background_tasks: true` — only sweep running background
@@ -428,6 +431,8 @@ export function startControlInputLoop(
               // right after set_model) must cancel the pending queued message.
               streamCtx.printPrewait?.interruptBeforeArm(getCommandQueue())
             }
+            void streamCtx.hostEngine.interrupt('remote-cancel')
+            streamCtx.hostEngine.close()
             // Official 2.1.328 (#593): notify the model when SDK interrupt
             // stops background subagents so it does not claim they are still running.
             const bgAgentsOnInterrupt = Object.values(
@@ -539,15 +544,23 @@ export function startControlInputLoop(
             const reqId = msg.request_id
             deferControlLifecycleUntilDone(() => {
               const runSetPermissionMode = () => {
-                streamCtx.setAppState(prev => ({
-                  ...prev,
-                  toolPermissionContext: handleSetPermissionMode(
+                let appliedMode: string | undefined
+                streamCtx.setAppState(prev => {
+                  const nextCtx = handleSetPermissionMode(
                     m,
                     reqId,
                     prev.toolPermissionContext,
                     streamCtx.output,
-                  ),
-                }))
+                  )
+                  appliedMode = nextCtx.mode
+                  return {
+                    ...prev,
+                    toolPermissionContext: nextCtx,
+                  }
+                })
+                if (appliedMode !== undefined) {
+                  void streamCtx.hostEngine.setPermissionMode(appliedMode)
+                }
               }
               streamCtx.pendingSetModelPromise =
                 streamCtx.pendingSetModelPromise.then(
@@ -571,6 +584,7 @@ export function startControlInputLoop(
                   activeUserSpecifiedModel: streamCtx.activeUserSpecifiedModel,
                   setActiveUserSpecifiedModel: model => {
                     streamCtx.activeUserSpecifiedModel = model
+                    streamCtx.queryEngine.setModel(model)
                   },
                   mutableMessages: streamCtx.mutableMessages,
                   injectModelSwitchBreadcrumbs:
@@ -591,6 +605,9 @@ export function startControlInputLoop(
                 budgetTokens: msg.request.max_thinking_tokens,
               }
             }
+            await streamCtx.queryEngine.setMaxThinkingTokens(
+              msg.request.max_thinking_tokens,
+            )
             streamCtx.sendControlResponseSuccess(msg)
           } else if (msg.request.subtype === 'mcp_status') {
             streamCtx.sendControlResponseSuccess(msg, {
@@ -675,6 +692,7 @@ export function startControlInputLoop(
               req.interrupt_if_running === true &&
               (streamCtx.running || streamCtx.abortController)
             ) {
+              void streamCtx.hostEngine.interrupt('remote-cancel')
               await interruptAndWaitForRewindSettlement({
                 getAbortController: () => streamCtx.abortController,
                 isRunning: () =>
@@ -1226,6 +1244,7 @@ export function startControlInputLoop(
           : false
       if (hasPendingQuestion) {
         streamCtx.abortController.abort()
+        void streamCtx.hostEngine.interrupt('stream-closed')
       }
     }
     streamCtx.claimFirstTurnAck?.({ cannotQueue: 'the input ended first' })
@@ -1246,9 +1265,11 @@ export function startControlInputLoop(
       streamCtx.unsubscribeAuthStatus?.()
       statusListeners.delete(streamCtx.rateLimitListener)
       streamCtx.controlPlane.dispose()
+      streamCtx.hostEngine.close()
       setBackgroundCeilingProvider(undefined)
       setSpawnedTurnTakenCallback(undefined)
       stopAllHookHeartbeatsForSession()
+      flushDeferredPrintTerminalCommandLifecycles(streamCtx)
       streamCtx.unregisterHookHeartbeatSink?.()
       streamCtx.drainPrintSdkEvents()
       streamCtx.output.done()

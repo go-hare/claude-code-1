@@ -1,7 +1,7 @@
 /**
  * densable 2.1.218 #11 — bn/qO/_Kr/YDu/bb/yor permissionLayers consumers.
  */
-import { describe, expect, mock, test } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
 import * as realPermissionSetup from 'src/utils/permissions/permissionSetup.js'
 import { debugMock } from '../../../tests/mocks/debug.js'
 import { logMock } from '../../../tests/mocks/log.js'
@@ -15,6 +15,12 @@ mock.module('src/utils/permissions/permissionSetup.js', () => ({
   ...permissionSetupSnap,
   isBypassPermissionsModeDisabled: () => false,
 }))
+
+afterAll(() => {
+  mock.module('src/utils/permissions/permissionSetup.js', () => ({
+    ...permissionSetupSnap,
+  }))
+})
 
 const {
   applyContextLayers,

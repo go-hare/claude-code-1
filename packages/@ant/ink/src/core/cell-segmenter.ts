@@ -1050,8 +1050,9 @@ export class JsCellSegmenter implements CellSegmenter {
       if ((meta & CELL_TAB_FLAG) !== 0) {
         const mod = ((col % tabWidth) + tabWidth) % tabWidth
         const spaces = tabWidth - mod
+        const tabWord = (runWords[runIdx] ?? emptyWord) | narrow
         for (let s = 0; s < spaces && col < screenWidth; s++) {
-          writeRawCell(col, emptyCharIndex, emptyWord | narrow)
+          writeRawCell(col, emptyCharIndex, tabWord)
           col++
         }
         continue

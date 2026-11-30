@@ -1,8 +1,8 @@
-import { resolveAgentTools } from '@claude-code/builtin-tools/tools/AgentTool/agentToolUtils.js'
+import { resolveAgentTools } from 'src/tools/AgentTool/agentToolUtils.js'
 import type {
   AgentDefinition,
   AgentDefinitionsResult,
-} from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
+} from 'src/tools/AgentTool/loadAgentsDir.js'
 import { preferLiveMcpClients } from '../hooks/useMergedClients.js'
 import type {
   MCPServerConnection,
@@ -22,12 +22,13 @@ import { getBootstrapSession } from '../utils/sessionRoot.js'
 import { retireDepartedAdditionalDirectories } from '../utils/settings/applySettingsChange.js'
 import type { ThinkingConfig } from '../utils/thinking.js'
 import { mergeAndFilterTools } from '../utils/toolPool.js'
+import type { HostPermissionLayer } from './hostPermissionLayers.js'
 
 /**
  * Merges registered plugin agent definitions into a base `AgentDefinitionsResult`,
  * deduplicating by `agentType`, and optionally applies `allowedAgentTypes`.
  */
-export function mergeSessionAgentDefinitions(
+function mergeSessionAgentDefinitions(
   defs: AgentDefinitionsResult,
   allowedAgentTypes?: string[],
 ): AgentDefinitionsResult {
@@ -54,7 +55,7 @@ export function mergeSessionAgentDefinitions(
  * `AppState`, merges it with `combinedInitialTools`, and applies
  * `mainThreadAgentDefinition` tool filtering when present.
  */
-export function createSessionToolPoolComputer(params: {
+function createSessionToolPoolComputer(params: {
   getAppState: () => AppState
   combinedInitialTools: Tools
   mainThreadAgentDefinition?: AgentDefinition
@@ -82,7 +83,7 @@ export function createSessionToolPoolComputer(params: {
  * Builds a `computeMcpClients` callback that prefers live MCP clients from
  * `AppState` over session-initial fallback clients.
  */
-export function createSessionMcpClientsComputer(params: {
+function createSessionMcpClientsComputer(params: {
   getAppState: () => AppState
   initialMcpClients?: readonly MCPServerConnection[]
 }): () => MCPServerConnection[] {
@@ -127,17 +128,15 @@ export type CreateSessionToolUseContextParams = {
   toolAliases?: Record<string, string>
   messageClientPlatform?: string
 
-  // Tools (either dynamic store computation or explicit static/refreshable tools)
+  // Tools (either dynamic store computation or explicit static tools)
   tools?: Tools
   combinedInitialTools?: Tools
   mainThreadAgentDefinition?: AgentDefinition
-  refreshTools?: () => Tools
 
   // MCP clients & resources (either live store preference or explicit)
   mcpClients?: MCPServerConnection[]
   initialMcpClients?: MCPServerConnection[]
   preferLiveMcpClientsFromStore?: boolean
-  refreshMcpClients?: () => MCPServerConnection[]
   mcpResources?: ProcessUserInputContext['options']['mcpResources']
   useStoreMcpResources?: boolean
 
@@ -146,6 +145,7 @@ export type CreateSessionToolUseContextParams = {
   allowedAgentTypes?: string[]
 
   // Shared optional callbacks & capabilities
+  permissionLayers?: HostPermissionLayer[]
   credentials?: ProcessUserInputContext['credentials']
   handleElicitation?: ProcessUserInputContext['handleElicitation']
   requestDialog?: ProcessUserInputContext['requestDialog']
@@ -222,15 +222,14 @@ export function createSessionToolUseContext(
     tools,
     combinedInitialTools,
     mainThreadAgentDefinition,
-    refreshTools,
     mcpClients,
     initialMcpClients,
     preferLiveMcpClientsFromStore = false,
-    refreshMcpClients,
     mcpResources,
     useStoreMcpResources = false,
     baseAgentDefinitions,
     allowedAgentTypes,
+    permissionLayers,
     credentials,
     handleElicitation,
     requestDialog,
@@ -272,20 +271,16 @@ export function createSessionToolUseContext(
         combinedInitialTools,
         mainThreadAgentDefinition,
       })
-    : refreshTools
+    : undefined
 
-  const resolvedTools = computeTools
-    ? combinedInitialTools
-      ? computeTools()
-      : (tools ?? [])
-    : (tools ?? [])
+  const resolvedTools = computeTools ? computeTools() : (tools ?? [])
 
   const computeMcpClients = preferLiveMcpClientsFromStore
     ? createSessionMcpClientsComputer({
         getAppState,
         initialMcpClients,
       })
-    : refreshMcpClients
+    : undefined
 
   const resolvedMcpClients = preferLiveMcpClientsFromStore
     ? preferLiveMcpClients(appState.mcp.clients, initialMcpClients)
@@ -370,6 +365,9 @@ export function createSessionToolUseContext(
     readFileState,
     toolState,
     credentials,
+    ...(permissionLayers && permissionLayers.length > 0
+      ? { permissionLayers }
+      : {}),
     handleElicitation,
     requestDialog,
     nestedMemoryAttachmentTriggers: new Set<string>(),

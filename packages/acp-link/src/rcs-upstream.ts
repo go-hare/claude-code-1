@@ -1,5 +1,9 @@
 import { createLogger } from './logger.js'
-import { decodeJsonWsMessage, WsPayloadTooLargeError } from './ws-message.js'
+import {
+  InvalidJsonRpcRequestError,
+  decodeJsonWsMessage,
+  WsPayloadTooLargeError,
+} from './ws-message.js'
 import { encodeWebSocketAuthProtocol } from './ws-auth.js'
 
 export interface RcsUpstreamConfig {
@@ -27,9 +31,9 @@ export function buildRcsWsUrl(rcsUrl: string): string {
  * RCS upstream client — connects acp-link to a Remote Control Server.
  *
  * Lifecycle:
- * 1. connect() — opens WS to RCS
- * 2. Sends register message
- * 3. Waits for registered response
+ * 1. connect() — REST register, then opens WS to RCS
+ * 2. Sends identify message
+ * 3. Waits for identified response
  * 4. Forwards all ACP events via send()
  * 5. Reconnects with exponential backoff on failure
  */
@@ -161,6 +165,17 @@ export class RcsUpstreamClient {
               this.ws?.close(1009, 'message too large')
               return
             }
+            if (err instanceof InvalidJsonRpcRequestError) {
+              RcsUpstreamClient.log.warn(
+                { id: err.id, error: err.message },
+                'invalid JSON-RPC message from server; forwarding to relay handler',
+              )
+              this.messageHandler?.({
+                jsonrpc: '2.0',
+                id: err.id,
+              })
+              return
+            }
             RcsUpstreamClient.log.warn(
               { raw: String(event.data).slice(0, 200) },
               'invalid JSON from server',
@@ -189,16 +204,6 @@ export class RcsUpstreamClient {
               console.log(`     Agent ID: ${this.agentId}`)
             }
             console.log()
-            resolve()
-          } else if (data.type === 'registered') {
-            // Legacy fallback: server still uses old register flow
-            RcsUpstreamClient.log.info(
-              { agent_id: data.agent_id },
-              'registered (legacy)',
-            )
-            this.agentId = (data.agent_id as string) || this.agentId
-            this.registered = true
-            this.reconnectAttempts = 0
             resolve()
           } else if (data.type === 'error') {
             RcsUpstreamClient.log.error(

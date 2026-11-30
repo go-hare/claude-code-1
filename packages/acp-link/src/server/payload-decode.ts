@@ -1,3 +1,4 @@
+import type * as acp from '@agentclientprotocol/sdk'
 import { decodeJsonWsMessage } from '../ws-message.js'
 import type {
   ContentBlock,
@@ -18,10 +19,28 @@ export function optionalStringField(
   key: string,
   source: string,
 ): string | undefined {
-  if (!Object.hasOwn(payload, key)) return undefined
+  if (!Object.hasOwn(payload, key) || payload[key] === undefined) {
+    return undefined
+  }
   const value = payload[key]
   if (typeof value === 'string') return value
   throw new Error(`Invalid ${source}: expected a string`)
+}
+
+export function optionalMcpServersField(
+  payload: Record<string, unknown>,
+  source: string,
+): acp.McpServer[] | undefined {
+  if (
+    !Object.hasOwn(payload, 'mcpServers') ||
+    payload.mcpServers === undefined
+  ) {
+    return undefined
+  }
+  if (!Array.isArray(payload.mcpServers)) {
+    throw new Error(`Invalid ${source}: expected an array`)
+  }
+  return payload.mcpServers as acp.McpServer[]
 }
 
 export function payloadRecord(

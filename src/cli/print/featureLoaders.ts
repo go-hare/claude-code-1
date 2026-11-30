@@ -36,7 +36,7 @@ export const cronSchedulerModule =
 export const cronJitterConfigModule =
   require('../../utils/cronJitterConfig.js') as typeof import('../../utils/cronJitterConfig.js')
 export const cronGate =
-  require('@claude-code/builtin-tools/tools/ScheduleCronTool/prompt.js') as typeof import('@claude-code/builtin-tools/tools/ScheduleCronTool/prompt.js')
+  require('src/tools/ScheduleCronTool/prompt.js') as typeof import('src/tools/ScheduleCronTool/prompt.js')
 export const extractMemoriesModule = feature('EXTRACT_MEMORIES')
   ? (require('../../services/extractMemories/extractMemories.js') as typeof import('../../services/extractMemories/extractMemories.js'))
   : null

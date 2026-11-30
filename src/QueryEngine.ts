@@ -14,6 +14,19 @@ import {
   setCwdState,
 } from 'src/bootstrap/state.js'
 import { createSessionToolUseContext } from './engine/createSessionToolUseContext.js'
+import type {
+  HostEngine,
+  HostEngineLog,
+  HostTurnReturn,
+} from './engine/hostEngine.js'
+import type { HostPermissionLayer } from './engine/hostPermissionLayers.js'
+import { getToolPermissionContextFromLayers } from './engine/permissionLayerReaders.js'
+import {
+  createQueryEngineHostControlPlane,
+  type QueryEngineHostControlPlane,
+  type QueryEngineHostTurnRuntime,
+} from './engine/queryEngineHostAdapter.js'
+import type { CommandLifecycleState } from './utils/commandLifecycle.js'
 import { clearCommandScopedAllowRules } from './utils/permissions/permissionSetup.js'
 import type {
   PermissionMode,
@@ -56,8 +69,8 @@ import {
   type ToolUseContext,
   toolMatchesName,
 } from './Tool.js'
-import type { AgentDefinition } from '@claude-code/builtin-tools/tools/AgentTool/loadAgentsDir.js'
-import { SYNTHETIC_OUTPUT_TOOL_NAME } from '@claude-code/builtin-tools/tools/SyntheticOutputTool/SyntheticOutputTool.js'
+import type { AgentDefinition } from 'src/tools/AgentTool/loadAgentsDir.js'
+import { SYNTHETIC_OUTPUT_TOOL_NAME } from 'src/tools/SyntheticOutputTool/SyntheticOutputTool.js'
 import type { APIError } from '@anthropic-ai/sdk'
 import type {
   AssistantMessage,
@@ -117,10 +130,7 @@ import {
   fileHistoryEnabled,
   fileHistoryMakeSnapshot,
 } from './utils/fileHistory.js'
-import {
-  cloneFileStateCache,
-  type FileStateCache,
-} from './utils/fileStateCache.js'
+import type { FileStateCache } from './utils/fileStateCache.js'
 import { headlessProfilerCheckpoint } from './utils/headlessProfiler.js'
 import { registerStructuredOutputEnforcement } from './utils/hooks/hookHelpers.js'
 import { getInMemoryErrors, logError } from './utils/log.js'
@@ -136,6 +146,7 @@ import {
   SYNTHETIC_MESSAGES,
 } from './utils/messages.js'
 import {
+  getDefaultMainLoopModel,
   getMainLoopModel,
   parseUserSpecifiedModel,
 } from './utils/model/model.js'
@@ -241,16 +252,6 @@ function getCoordinatorUserContext(
   if (typeof mod?.getCoordinatorUserContext !== 'function') return {}
   return mod.getCoordinatorUserContext(mcpClients, scratchpadDir, tools)
 }
-
-// Dead code elimination: conditional import for snip compaction
-/* eslint-disable @typescript-eslint/no-require-imports */
-const snipModule = feature('HISTORY_SNIP')
-  ? (require('./services/compact/snipCompact.js') as typeof import('./services/compact/snipCompact.js'))
-  : null
-const snipProjection = feature('HISTORY_SNIP')
-  ? (require('./services/compact/snipProjection.js') as typeof import('./services/compact/snipProjection.js'))
-  : null
-/* eslint-enable @typescript-eslint/no-require-imports */
 
 const STREAM_TOOL_USE_BLOCK_TYPES = new Set([
   'tool_use',
@@ -1348,6 +1349,31 @@ export type QueryEngineConfig = {
     yieldedSystemMsg: Message,
     store: Message[],
   ) => { messages: Message[]; executed: boolean } | undefined
+  /**
+   * Optional lifecycle observer forwarded into the unified `HostEngine`
+   * control plane (`queued` / `started` / `completed` / `cancelled` / `discarded`).
+   */
+  onCommandLifecycle?: (uuid: string, state: CommandLifecycleState) => void
+  /**
+   * Forwarded to `createHostEngine`: when false, skips the automatic
+   * `notifyCommandLifecycle` mirror inside `HostEngine.emitLifecycle` so a host
+   * (e.g. headless `print`) can align terminal lifecycle emission with `result`
+   * / `heldBackResult` via `onCommandLifecycle`. Defaults to `true`.
+   */
+  mirrorCommandLifecycleToSdk?: boolean
+  /**
+   * Forwarded to `createHostEngine`: when true, sticky `permission_mode` is
+   * latched on `HostEngine` without emitting a `permission_mode` layer
+   * (e.g. headless print owns AppState mode transitions).
+   */
+  hostOwnsPermissionMode?: boolean
+  /** Optional logger forwarded to the underlying `HostEngine`. */
+  hostEngineLog?: HostEngineLog
+  /**
+   * Optional query loop override (defaults to `query`). Used for isolated
+   * control-plane / parity testing without global module mocking.
+   */
+  queryFn?: typeof query
 }
 
 type CapturedCwdScope = { kind: 'scoped'; cwd: string } | { kind: 'exit' }
@@ -1430,12 +1456,12 @@ function runInCapturedSessionContext<T>(
  * outside `runWithSession(...)` or inside another tenant's `runWithCwd(...)`
  * (fixing the JS/V8/JSC caller-ALS generator resumption trap).
  */
-function bindGeneratorToSessionContext<T, TNext = unknown>(
-  createGen: () => AsyncGenerator<T, void, TNext>,
+function bindGeneratorToSessionContext<T, TReturn = void, TNext = unknown>(
+  createGen: () => AsyncGenerator<T, TReturn, TNext>,
   session: Session | undefined,
   subconversation?: SubconversationAlsContext,
   cwdScope?: CapturedCwdScope,
-): AsyncGenerator<T, void, TNext> {
+): AsyncGenerator<T, TReturn, TNext> {
   if (
     session === undefined &&
     subconversation === undefined &&
@@ -1449,7 +1475,7 @@ function bindGeneratorToSessionContext<T, TNext = unknown>(
     cwdScope,
     createGen,
   )
-  const bound: AsyncGenerator<T, void, TNext> = {
+  const bound: AsyncGenerator<T, TReturn, TNext> = {
     next(...args: [] | [TNext]) {
       return runInCapturedSessionContext(
         session,
@@ -1458,7 +1484,7 @@ function bindGeneratorToSessionContext<T, TNext = unknown>(
         () => inner.next(...args),
       )
     },
-    return(value: void | PromiseLike<void>) {
+    return(value: TReturn | PromiseLike<TReturn>) {
       return runInCapturedSessionContext(
         session,
         subconversation,
@@ -1482,7 +1508,7 @@ function bindGeneratorToSessionContext<T, TNext = unknown>(
         session,
         subconversation,
         cwdScope,
-        () => inner.return(undefined),
+        () => inner.return(undefined as TReturn),
       )
     },
   }
@@ -1559,6 +1585,7 @@ export class QueryEngine {
   private readonly boundCwd: CapturedCwdScope | undefined
   private mutableMessages: Message[]
   private abortController: AbortController
+  private lastInterruptedAbortController: AbortController | null = null
   private permissionDenials: SDKPermissionDenial[]
   private totalUsage: NonNullableUsage
   private hasHandledOrphanedPermission = false
@@ -1575,6 +1602,17 @@ export class QueryEngine {
   private sessionToolState: ToolStateSlots
   /** densable `Xm(e,o)` — caller's session registry, or engine-local fallback. */
   private taskRegistry: TaskRegistry
+  private readonly hostControlPlane: QueryEngineHostControlPlane<
+    SubmitMessageOptions,
+    SDKMessage
+  >
+  /**
+   * Unified `HostEngine` control plane managing closed-gate (`Ye`), serialized
+   * turn queue (`Ke`/`Me`/`Ne`), interrupt (`still_queued` + lifecycle), and
+   * sticky control intents (`setModel`, `setPermissionMode`,
+   * `setMaxThinkingTokens`, `applyFlagSettings`, `seedReadState`).
+   */
+  readonly hostEngine: HostEngine
 
   constructor(config: QueryEngineConfig) {
     this.config = config
@@ -1607,6 +1645,56 @@ export class QueryEngine {
     this.permissionDenials = []
     this.readFileState = config.readFileCache
     this.totalUsage = EMPTY_USAGE
+    this.hostControlPlane = createQueryEngineHostControlPlane<
+      SubmitMessageOptions,
+      SDKMessage
+    >({
+      getSessionId: () => getSessionId(),
+      getReadFileState: () => this.readFileState,
+      resolveExternalAbortController: () => {
+        // If our internally-owned abortController was aborted strictly to
+        // interrupt a previous in-flight turn, issue a fresh one so subsequent
+        // queued turns run un-aborted (HostEngine interrupt parity).
+        if (
+          this.lastInterruptedAbortController !== null &&
+          this.abortController === this.lastInterruptedAbortController &&
+          this.abortController !== this.config.abortController
+        ) {
+          this.abortController = createAbortController()
+          this.lastInterruptedAbortController = null
+        }
+        return this.abortController
+      },
+      defaultAlsScope: {
+        runInScope: fn => this.runInBoundSession(fn),
+        bindGenerator: createGen =>
+          bindGeneratorToSessionContext(
+            createGen,
+            this.boundSession,
+            this.boundSubconversation,
+            this.boundCwd,
+          ),
+      },
+      hostOwnsPermissionMode: config.hostOwnsPermissionMode,
+      onCommandLifecycle: config.onCommandLifecycle,
+      mirrorCommandLifecycleToSdk: config.mirrorCommandLifecycleToSdk,
+      onControlIntent: intent => {
+        if (intent.type === 'set_model') {
+          this.config.userSpecifiedModel = intent.model ?? undefined
+        } else if (intent.type === 'set_max_thinking_tokens') {
+          if (
+            intent.max_thinking_tokens === null ||
+            intent.max_thinking_tokens === undefined
+          ) {
+            this.config.thinkingConfig = undefined
+          }
+        }
+      },
+      log: config.hostEngineLog,
+      executeTurn: (prompt, options, runtime) =>
+        this.submitMessageInner(prompt, options, runtime),
+    })
+    this.hostEngine = this.hostControlPlane.hostEngine
     this.runInBoundSession(() => {
       try {
         /* eslint-disable @typescript-eslint/no-require-imports */
@@ -1650,8 +1738,42 @@ export class QueryEngine {
         : session !== undefined
           ? { kind: 'exit' }
           : undefined)
+    const alsScope = {
+      runInScope: <T>(fn: () => T): T =>
+        runInCapturedSessionContext(session, subconversation, cwdScope, fn),
+      bindGenerator: <T, TReturn = void, TNext = unknown>(
+        createGen: () => AsyncGenerator<T, TReturn, TNext>,
+      ): AsyncGenerator<T, TReturn, TNext> =>
+        bindGeneratorToSessionContext(
+          createGen,
+          session,
+          subconversation,
+          cwdScope,
+        ),
+    }
+    // If an internally-owned abortController was previously aborted while idle
+    // (or for a completed turn) and no turn is currently active, mint a fresh
+    // controller before returning so `getAbortSignal()` immediately reflects
+    // the live signal for this new turn rather than a stale aborted one.
+    this.runInBoundSession(() => {
+      if (
+        !this.hostEngine.isClosed() &&
+        this.lastInterruptedAbortController !== null &&
+        this.abortController === this.lastInterruptedAbortController &&
+        this.abortController !== this.config.abortController &&
+        !this.hostControlPlane.hasActiveTurn()
+      ) {
+        this.abortController = createAbortController()
+        this.lastInterruptedAbortController = null
+      }
+    })
     return bindGeneratorToSessionContext(
-      () => this.submitMessageInner(prompt, options),
+      () =>
+        this.hostControlPlane.submitTurn({
+          prompt,
+          options,
+          alsScope,
+        }),
       session,
       subconversation,
       cwdScope,
@@ -1661,7 +1783,12 @@ export class QueryEngine {
   private async *submitMessageInner(
     prompt: string | ContentBlockParam[],
     options?: SubmitMessageOptions,
-  ): AsyncGenerator<SDKMessage, void, unknown> {
+    hostTurnRuntime?: QueryEngineHostTurnRuntime,
+  ): AsyncGenerator<SDKMessage, HostTurnReturn | undefined, unknown> {
+    const turnAbortController =
+      hostTurnRuntime?.abortController ?? this.abortController
+    const basePermissionLayers = hostTurnRuntime?.permissionLayers
+    const stickyControl = hostTurnRuntime?.sticky
     const {
       cwd,
       commands,
@@ -1870,15 +1997,37 @@ export class QueryEngine {
     }
 
     const initialAppState = getAppState()
-    const initialMainLoopModel = userSpecifiedModel
-      ? parseUserSpecifiedModel(userSpecifiedModel)
-      : getMainLoopModel()
+    const resolveModelSpec = (spec: string): string | undefined => {
+      const trimmed = spec.trim()
+      if (trimmed.length === 0) return undefined
+      return trimmed.toLowerCase() === 'default'
+        ? getDefaultMainLoopModel()
+        : parseUserSpecifiedModel(trimmed)
+    }
+    const stickyModel = stickyControl?.model
+    const initialMainLoopModel =
+      (stickyModel ? resolveModelSpec(stickyModel) : undefined) ??
+      (userSpecifiedModel ? resolveModelSpec(userSpecifiedModel) : undefined) ??
+      getMainLoopModel()
+    // Normalize any `{ kind: 'model' }` layer entries so raw aliases (e.g.
+    // `'sonnet'`, `'opus'`, `'default'`, `'opus[1m]'`) are resolved to concrete
+    // model IDs before passing `permissionLayers` to `ToolUseContext` / `query`.
+    const normalizedBasePermissionLayers: HostPermissionLayer[] | undefined =
+      basePermissionLayers?.flatMap<HostPermissionLayer>(layer => {
+        if (layer.kind !== 'model') return [layer]
+        const resolved = resolveModelSpec(layer.mainLoopModel)
+        return resolved !== undefined
+          ? [{ kind: 'model', mainLoopModel: resolved }]
+          : []
+      })
 
-    const initialThinkingConfig: ThinkingConfig = thinkingConfig
-      ? thinkingConfig
-      : shouldEnableThinkingByDefault() !== false
-        ? { type: 'adaptive' }
-        : { type: 'disabled' }
+    const initialThinkingConfig: ThinkingConfig =
+      stickyControl?.thinkingConfig ??
+      (thinkingConfig
+        ? thinkingConfig
+        : shouldEnableThinkingByDefault() !== false
+          ? { type: 'adaptive' }
+          : { type: 'disabled' })
 
     // densable Aa=Tqe then Ss=tte(), before fetchSystemPromptParts.
     const modelFacts =
@@ -1886,7 +2035,7 @@ export class QueryEngine {
         ? undefined
         : await resolveModelFacts(initialMainLoopModel, {
             credentials: headlessCredentials(this.config.credentials),
-            abortController: this.abortController,
+            abortController: turnAbortController,
           })
     const promptRenderEpoch = getPromptRenderEpoch()
 
@@ -1984,7 +2133,10 @@ export class QueryEngine {
       setMessages: fn => {
         const next = fn(this.mutableMessages)
         pruneDetachedToolCalls(this.mutableMessages, next)
-        this.mutableMessages = next
+        if (next !== this.mutableMessages) {
+          this.mutableMessages.length = 0
+          this.mutableMessages.push(...next)
+        }
       },
       handleElicitation: this.config.handleElicitation,
       requestDialog: this.config.requestDialog,
@@ -2012,10 +2164,11 @@ export class QueryEngine {
       getAppState,
       taskRegistry: this.taskRegistry,
       setAppState,
-      abortController: this.abortController,
+      abortController: turnAbortController,
       readFileState: this.readFileState,
       toolState: this.sessionToolState,
       credentials: headlessCredentials(this.config.credentials),
+      permissionLayers: normalizedBasePermissionLayers,
       loadedNestedMemoryPaths: this.loadedNestedMemoryPaths,
       pendingNestedMemoryTriggers: this.pendingNestedMemoryTriggers,
       discoveredSkillNames: this.discoveredSkillNames,
@@ -2193,7 +2346,9 @@ export class QueryEngine {
           ),
           uuid: randomUUID(),
         } as SDKMessage
-        return
+        return {
+          reason: unavailable ? 'tool_deferred_unavailable' : 'tool_deferred',
+        }
       }
     }
 
@@ -2374,7 +2529,11 @@ export class QueryEngine {
       }
     })
 
-    const mainLoopModel = modelFromUserInput ?? initialMainLoopModel
+    const resolvedModelFromUserInput =
+      modelFromUserInput !== undefined
+        ? resolveModelSpec(modelFromUserInput)
+        : undefined
+    const mainLoopModel = resolvedModelFromUserInput ?? initialMainLoopModel
 
     // densable after-Art refreshTools:Wi — rebuild system prompt when the
     // live tool-name list identity changes (Km analog).
@@ -2425,7 +2584,15 @@ export class QueryEngine {
     }
 
     // Recreate after processing the prompt to pick up updated messages and
-    // model (from slash commands).
+    // model (from slash commands). If a slash command switched the model
+    // mid-turn, layer it after sticky layers so last-wins readers observe it.
+    const postInputPermissionLayers: HostPermissionLayer[] | undefined =
+      resolvedModelFromUserInput !== undefined
+        ? [
+            ...(normalizedBasePermissionLayers ?? []),
+            { kind: 'model', mainLoopModel: resolvedModelFromUserInput },
+          ]
+        : normalizedBasePermissionLayers
     processUserInputContext = createSessionToolUseContext({
       messages,
       setMessages: () => {},
@@ -2454,10 +2621,11 @@ export class QueryEngine {
       getAppState,
       taskRegistry: this.taskRegistry,
       setAppState,
-      abortController: this.abortController,
+      abortController: turnAbortController,
       readFileState: this.readFileState,
       toolState: this.sessionToolState,
       credentials: headlessCredentials(this.config.credentials),
+      permissionLayers: postInputPermissionLayers,
       loadedNestedMemoryPaths: this.loadedNestedMemoryPaths,
       pendingNestedMemoryTriggers: this.pendingNestedMemoryTriggers,
       discoveredSkillNames: this.discoveredSkillNames,
@@ -2469,6 +2637,10 @@ export class QueryEngine {
     if (promptProvenance) {
       processUserInputContext.promptProvenance = promptProvenance
     }
+
+    const effectivePermissionContext = getToolPermissionContextFromLayers(
+      processUserInputContext,
+    )
 
     headlessProfilerCheckpoint('before_skills_plugins')
     // Cache-only: headless/SDK/CCR startup must not block on network for
@@ -2486,8 +2658,7 @@ export class QueryEngine {
       tools,
       mcpClients,
       model: mainLoopModel,
-      permissionMode: initialAppState.toolPermissionContext
-        .mode as PermissionMode, // TODO: avoid the cast
+      permissionMode: effectivePermissionContext.mode as PermissionMode,
       commands,
       agents,
       skills,
@@ -2630,7 +2801,7 @@ export class QueryEngine {
         ),
         uuid: randomUUID(),
       }
-      return
+      return { reason: 'completed' }
     }
 
     if (fileHistoryEnabled() && persistSession) {
@@ -2708,7 +2879,8 @@ export class QueryEngine {
       apiErrorText = ''
     }
 
-    const queryGen = query({
+    const runQuery = this.config.queryFn ?? query
+    const queryGen = runQuery({
       messages,
       systemPrompt,
       userContext,
@@ -3016,7 +3188,7 @@ export class QueryEngine {
                 msg as AssistantMessage,
                 messageDisplayTurnId,
                 getAppState,
-                this.abortController.signal,
+                turnAbortController.signal,
               )
               if (transformed !== msg) {
                 yieldMsg = transformed as Message
@@ -3395,11 +3567,11 @@ export class QueryEngine {
               }
               if (
                 fb.trigger === 'model_not_found' &&
-                this.config.userSpecifiedModel &&
+                (this.config.userSpecifiedModel || stickyModel) &&
                 typeof fb.fallbackModel === 'string' &&
                 fb.fallbackModel.length > 0
               ) {
-                this.config.userSpecifiedModel = fb.fallbackModel
+                this.setModel(fb.fallbackModel)
               }
               yield {
                 type: 'system' as const,
@@ -3597,7 +3769,7 @@ export class QueryEngine {
                   : `Failed to provide valid structured output after ${maxRetries} attempts`,
               ],
             } as SDKMessage
-            return
+            return { reason: 'structured_output_retry_exhausted' }
           }
         }
       }
@@ -3698,10 +3870,10 @@ export class QueryEngine {
           'Structured output was retracted by a model fallback and no retry produced a valid result',
         ],
       }
-      return
+      return { reason: 'structured_output_retry_exhausted' }
     }
 
-    const abortReasonObj = this.abortController.signal.reason
+    const abortReasonObj = turnAbortController.signal.reason
     const abortReasonName =
       abortReasonObj instanceof DOMException &&
       abortReasonObj.name === 'AbortError'
@@ -3774,7 +3946,7 @@ export class QueryEngine {
           `Reached maximum budget ($${maxBudgetUsd}). Increase the limit with --max-budget-usd or start a new session.`,
         ],
       }
-      return
+      return { reason: 'budget_exhausted' }
     }
 
     if (verdict.subtype === 'error_max_turns') {
@@ -3787,7 +3959,7 @@ export class QueryEngine {
         terminal_reason: terminalReason ?? 'max_turns',
         errors: [`Reached maximum number of turns (${verdict.maxTurns})`],
       }
-      return
+      return { reason: terminalReason ?? 'max_turns' }
     }
 
     if (verdict.subtype === 'error_during_execution') {
@@ -3810,7 +3982,7 @@ export class QueryEngine {
         num_turns: turnCount,
         errors,
       }
-      return
+      return { reason: terminalReason ?? 'api_error' }
     }
 
     if (refusalDroppedStructuredOutput) {
@@ -3855,11 +4027,53 @@ export class QueryEngine {
           }
         : {}),
     }
+    return {
+      reason: terminalReason ?? (deferredAtEnd ? 'tool_deferred' : 'completed'),
+    }
   }
 
-  interrupt(): void {
+  /** Close the `HostEngine` gate (`Ye`): already-queued turns drain, new turns drop with warn. */
+  close(): void {
     this.runInBoundSession(() => {
-      this.abortController.abort()
+      this.hostEngine.close()
+    })
+  }
+
+  isClosed(): boolean {
+    return this.hostEngine.isClosed()
+  }
+
+  turnCount(): number {
+    return this.hostEngine.turnCount()
+  }
+
+  pendingTurnCount(): number {
+    return this.hostEngine.pendingTurnCount()
+  }
+
+  interrupt(reason?: string): Promise<{ still_queued: string[] }> {
+    return this.runInBoundSession(() => {
+      const ownsAbortController =
+        this.abortController !== this.config.abortController
+      // Only abort internally-owned controllers here; never poison an
+      // externally-supplied `config.abortController` (let `hostEngine.interrupt`
+      // abort only the per-turn `HostEngine` AbortController so queued and
+      // future turns continue cleanly).
+      if (ownsAbortController) {
+        this.lastInterruptedAbortController = this.abortController
+        if (!this.abortController.signal.aborted) {
+          if (reason !== undefined) {
+            this.abortController.abort(
+              typeof DOMException !== 'undefined'
+                ? new DOMException(reason, 'AbortError')
+                : new Error(reason),
+            )
+          } else {
+            this.abortController.abort()
+          }
+        }
+      }
+      return this.hostEngine.interrupt(reason)
     })
   }
 
@@ -3868,6 +4082,7 @@ export class QueryEngine {
   resetAbortController(): void {
     this.runInBoundSession(() => {
       this.abortController = createAbortController()
+      this.lastInterruptedAbortController = null
     })
   }
 
@@ -3888,269 +4103,53 @@ export class QueryEngine {
     return this.runInBoundSession(() => getSessionId())
   }
 
-  setModel(model: string): void {
+  setModel(model: string | null | undefined): void {
     this.runInBoundSession(() => {
-      this.config.userSpecifiedModel = model
+      this.hostEngine.dispatch({ type: 'set_model', model })
     })
   }
-}
 
-/**
- * Sends a single prompt to the Claude API and returns the response.
- * Assumes that claude is being used non-interactively -- will not
- * ask the user for permissions or further input.
- *
- * Convenience wrapper around QueryEngine for one-shot usage.
- */
-export async function* ask({
-  commands,
-  prompt,
-  promptUuid,
-  isMeta,
-  skipSlashCommands,
-  skipAttachments,
-  skipSubmissionHooks,
-  stopHookActive,
-  bridgeOrigin,
-  modelScheduledOrigin,
-  wakeupSource,
-  origin,
-  isHumanTypedPrompt,
-  suppressWorkflowKeyword,
-  shouldQuery,
-  queryHeldForNextTurn,
-  localStdinOrigin,
-  sessionChannelPersonTyped,
-  hostInitiator,
-  artifactCommentTurn,
-  verifiedSlackHumanTurn,
-  projectsUserTurn,
-  hearthRelayRows,
-  hearthRelayThreadTs,
-  hearthRelayMessageIds,
-  inlinedImagePaths,
-  stampThreadState,
-  pollEventDelivery,
-  pollEventProvenance,
-  pollEventDeclared,
-  skipSkillPermissionReset,
-  pollEmptyDispatch,
-  fileAttachments,
-  frameTiming,
-  clientPlatform,
-  taskDelivery,
-  toolState,
-  taskRegistry,
-  credentials,
-  session,
-  cwd,
-  tools,
-  mcpClients,
-  verbose = false,
-  thinkingConfig,
-  maxTurns,
-  maxBudgetUsd,
-  taskBudget,
-  canUseTool,
-  mutableMessages = [],
-  getReadFileCache,
-  setReadFileCache,
-  customSystemPrompt,
-  appendSystemPrompt,
-  appendSubagentSystemPrompt,
-  userSpecifiedModel,
-  fallbackModel,
-  jsonSchema,
-  getAppState,
-  setAppState,
-  abortController,
-  replayUserMessages = false,
-  includePartialMessages = false,
-  replayAcksAtRequestDispatch,
-  refreshTools,
-  refreshMcpClients,
-  forwardSubagentText = false,
-  handleElicitation,
-  requestDialog,
-  agents = [],
-  setSDKStatus,
-  orphanedPermission,
-  deferredToolUse,
-  keptDeferredToolNotice,
-  dropsUnavailableDeferredTool,
-  isPersistedTransport,
-}: {
-  commands: Command[]
-  prompt: string | Array<ContentBlockParam>
-  promptUuid?: string
-  isMeta?: boolean
-  /** densable 2.1.221 QueuedCommand fire stamps for headless processUserInput */
-  skipSlashCommands?: boolean
-  skipAttachments?: boolean
-  skipSubmissionHooks?: boolean
-  stopHookActive?: boolean
-  bridgeOrigin?: boolean
-  modelScheduledOrigin?: boolean
-  wakeupSource?: string
-  origin?: MessageOrigin
-  isHumanTypedPrompt?: boolean
-  suppressWorkflowKeyword?: boolean
-  /** densable 2.1.289 print task-notification coalesce */
-  shouldQuery?: boolean
-  queryHeldForNextTurn?: boolean
-  localStdinOrigin?: boolean
-  sessionChannelPersonTyped?: boolean
-  hostInitiator?: unknown
-  artifactCommentTurn?: unknown
-  verifiedSlackHumanTurn?: boolean
-  projectsUserTurn?: boolean
-  hearthRelayRows?: unknown
-  hearthRelayThreadTs?: unknown
-  hearthRelayMessageIds?: unknown
-  inlinedImagePaths?: string[]
-  stampThreadState?: boolean
-  pollEventDelivery?: boolean
-  pollEventProvenance?: unknown[]
-  pollEventDeclared?: unknown
-  skipSkillPermissionReset?: boolean
-  pollEmptyDispatch?: boolean
-  fileAttachments?: unknown[]
-  frameTiming?: { enqueuedWallMs: number }
-  clientPlatform?: string
-  /** densable BX `taskDelivery` — GetTask snapshot on As. */
-  taskDelivery?: unknown
-  /** densable `wN` shared across print's per-command engines. */
-  toolState?: ToolStateSlots
-  taskRegistry?: TaskRegistry
-  credentials?: ToolUseContext['credentials']
-  session?: Session
-  cwd: string
-  tools: Tools
-  verbose?: boolean
-  mcpClients: MCPServerConnection[]
-  thinkingConfig?: ThinkingConfig
-  maxTurns?: number
-  maxBudgetUsd?: number
-  taskBudget?: { total: number }
-  canUseTool: CanUseToolFn
-  mutableMessages?: Message[]
-  customSystemPrompt?: string
-  appendSystemPrompt?: string
-  appendSubagentSystemPrompt?: string
-  userSpecifiedModel?: string
-  fallbackModel?: string
-  jsonSchema?: Record<string, unknown>
-  getAppState: () => AppState
-  setAppState: (f: (prev: AppState) => AppState) => void
-  getReadFileCache: () => FileStateCache
-  setReadFileCache: (cache: FileStateCache) => void
-  abortController?: AbortController
-  replayUserMessages?: boolean
-  includePartialMessages?: boolean
-  replayAcksAtRequestDispatch?: () => boolean
-  refreshTools?: () => Tools
-  refreshMcpClients?: () => MCPServerConnection[]
-  forwardSubagentText?: boolean
-  handleElicitation?: ToolUseContext['handleElicitation']
-  requestDialog?: ToolUseContext['requestDialog']
-  agents?: AgentDefinition[]
-  setSDKStatus?: (status: SDKStatus) => void
-  orphanedPermission?: OrphanedPermission
-  deferredToolUse?: HookDeferredToolAttachment
-  keptDeferredToolNotice?: string
-  dropsUnavailableDeferredTool?: boolean
-  isPersistedTransport?: boolean
-}): AsyncGenerator<SDKMessage, void, unknown> {
-  const engine = new QueryEngine({
-    cwd,
-    tools,
-    commands,
-    mcpClients,
-    agents: agents ?? [],
-    canUseTool,
-    getAppState,
-    setAppState,
-    initialMessages: mutableMessages,
-    readFileCache: cloneFileStateCache(getReadFileCache()),
-    customSystemPrompt,
-    appendSystemPrompt,
-    appendSubagentSystemPrompt,
-    userSpecifiedModel,
-    fallbackModel,
-    thinkingConfig,
-    maxTurns,
-    maxBudgetUsd,
-    taskBudget,
-    jsonSchema,
-    verbose,
-    handleElicitation,
-    requestDialog,
-    replayUserMessages,
-    includePartialMessages,
-    replayAcksAtRequestDispatch,
-    refreshTools,
-    refreshMcpClients,
-    forwardSubagentText,
-    setSDKStatus,
-    abortController,
-    orphanedPermission,
-    deferredToolUse,
-    keptDeferredToolNotice,
-    dropsUnavailableDeferredTool,
-    isPersistedTransport,
-    toolState,
-    taskRegistry,
-    credentials,
-    session,
-    ...(feature('HISTORY_SNIP')
-      ? {
-          snipReplay: (yielded: Message, store: Message[]) => {
-            if (!snipProjection!.isSnipBoundaryMessage(yielded))
-              return undefined
-            return snipModule!.snipCompactIfNeeded(store, { force: true })
-          },
-        }
-      : {}),
-  })
+  setPermissionMode(mode: string): Promise<void> {
+    return this.runInBoundSession(() => this.hostEngine.setPermissionMode(mode))
+  }
 
-  try {
-    yield* engine.submitMessage(prompt, {
-      uuid: promptUuid,
-      isMeta,
-      skipSlashCommands,
-      skipAttachments,
-      skipSubmissionHooks,
-      stopHookActive,
-      bridgeOrigin,
-      modelScheduledOrigin,
-      wakeupSource,
-      origin,
-      isHumanTypedPrompt,
-      suppressWorkflowKeyword,
-      shouldQuery,
-      queryHeldForNextTurn,
-      localStdinOrigin,
-      sessionChannelPersonTyped,
-      hostInitiator,
-      artifactCommentTurn,
-      verifiedSlackHumanTurn,
-      projectsUserTurn,
-      hearthRelayRows,
-      hearthRelayThreadTs,
-      hearthRelayMessageIds,
-      inlinedImagePaths,
-      stampThreadState,
-      pollEventDelivery,
-      pollEventProvenance,
-      pollEventDeclared,
-      skipSkillPermissionReset,
-      pollEmptyDispatch,
-      fileAttachments,
-      frameTiming,
-      clientPlatform,
-      taskDelivery,
+  setMaxThinkingTokens(max: number | null | undefined): Promise<void> {
+    return this.runInBoundSession(() =>
+      this.hostEngine.setMaxThinkingTokens(max),
+    )
+  }
+
+  applyFlagSettings(settings: Record<string, unknown>): Promise<void> {
+    return this.runInBoundSession(() =>
+      this.hostEngine.applyFlagSettings(settings),
+    )
+  }
+
+  seedReadState(path: string, seed: unknown): Promise<void> {
+    return this.runInBoundSession(() =>
+      this.hostEngine.seedReadState(path, seed),
+    )
+  }
+
+  streamInput(source: AsyncIterable<Record<string, unknown>>): Promise<void> {
+    return this.runInBoundSession(() => this.hostEngine.streamInput(source))
+  }
+
+  /**
+   * Refresh dynamic per-turn configuration fields on a long-lived session
+   * `QueryEngine` (e.g. headless print refreshing live MCP clients, tools,
+   * commands, CWD, or per-turn orphaned permissions between turns).
+   */
+  updateConfig(patch: Partial<QueryEngineConfig>): void {
+    this.runInBoundSession(() => {
+      this.config = { ...this.config, ...patch }
+      if ('orphanedPermission' in patch) {
+        this.hasHandledOrphanedPermission = false
+      }
+      if (patch.abortController !== undefined) {
+        this.abortController = patch.abortController
+        this.lastInterruptedAbortController = null
+      }
     })
-  } finally {
-    setReadFileCache(engine.getReadFileState())
   }
 }

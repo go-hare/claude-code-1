@@ -8,6 +8,10 @@ export const JSONRPC_METHOD_NOT_FOUND = -32601
 export const JSONRPC_INVALID_PARAMS = -32602
 export const JSONRPC_INTERNAL_ERROR = -32603
 
+export type JsonRpcId = string | number | null
+
+export type ClientProtocolMode = 'unknown' | 'legacy' | 'jsonrpc'
+
 export interface ServerConfig {
   port: number
   host: string
@@ -25,6 +29,7 @@ export interface ServerConfig {
 
 // Pending permission request
 export interface PendingPermission {
+  sessionId?: string
   resolve: (
     outcome:
       | { outcome: 'cancelled' }
@@ -60,15 +65,21 @@ export interface AgentCapabilities {
   loadSession?: boolean
   mcpCapabilities?: {
     _meta?: Record<string, unknown> | null
+    http?: boolean
+    sse?: boolean
     clientServers?: boolean
+    [key: string]: unknown
   }
   promptCapabilities?: PromptCapabilities
   sessionCapabilities?: {
     _meta?: Record<string, unknown> | null
+    close?: Record<string, unknown> | null
     fork?: Record<string, unknown> | null
     list?: Record<string, unknown> | null
     resume?: Record<string, unknown> | null
+    [key: string]: unknown
   }
+  [key: string]: unknown
 }
 
 // Track connected clients and their agent connections
@@ -82,12 +93,24 @@ export interface ClientState {
   modelState: SessionModelState | null
   isAlive: boolean
   /**
-   * True when this client speaks JSON-RPC 2.0 (determined from the first
-   * framed message). When true, responses are emitted as JSON-RPC responses
-   * that preserve the request `id`; otherwise the legacy `{type, payload}`
-   * envelope is used for backwards compatibility.
+   * Negotiated framing mode for agent→client notifications and unsolicited
+   * errors:
+   * - `'unknown'`: fresh socket / relay before any framing commitment.
+   * - `'legacy'`: `{ type, payload }` client (e.g. RCS Web UI `ACPClient`).
+   *   Individual JSON-RPC requests (such as `session/set_mode`) still receive
+   *   per-request JSON-RPC responses without switching the notification stream.
+   * - `'jsonrpc'`: pure JSON-RPC 2.0 client. Notifications and permission
+   *   requests emit JSON-RPC 2.0 frames only, and legacy `{ type }` frames are
+   *   rejected with `-32600 Invalid Request`.
    */
-  jsonRpc: boolean
+  protocolMode: ClientProtocolMode
+  /** In-flight connect/initialize promise used to serialize concurrent connects. */
+  connectingPromise: Promise<void> | null
+  /**
+   * Maps in-flight JSON-RPC `session/prompt` request id → target sessionId so
+   * `$/cancel_request` `{ id }` cancels only the owning session.
+   */
+  inFlightPromptSessions: Map<string | number, string>
   /**
    * Client-supplied identity and capabilities, captured from the JSON-RPC
    * `initialize` request or legacy `connect` payload and forwarded to the
@@ -99,16 +122,8 @@ export interface ClientState {
   protocolVersion: number | null
   /** Agent identity from InitializeResult.agentInfo (audit §8.13). */
   agentInfo: { name: string; version: string; [k: string]: unknown } | null
-  /**
-   * Currently in-flight JSON-RPC request being serviced. The proxy echoes this
-   * id back in the JSON-RPC response (audit §8.2). At most one request is
-   * processed per client at a time because onMessage is awaited serially.
-   */
-  pendingJsonRpc: {
-    id: string | number | null
-    /** Legacy response type the handler will emit via send(). */
-    responseType: string
-  } | null
+  /** Raw ACP v1 InitializeResponse cached for reconnects / JSON-RPC initialize. */
+  lastInitResult: acp.InitializeResponse | null
 }
 
 // Default fallback client identity (used only when the client provides none)
@@ -134,12 +149,14 @@ export function createClientState(): ClientState {
     promptCapabilities: null,
     modelState: null,
     isAlive: true,
-    jsonRpc: false,
+    protocolMode: 'unknown',
+    connectingPromise: null,
+    inFlightPromptSessions: new Map(),
     clientInfo: { ...DEFAULT_CLIENT_INFO },
     clientCapabilities: { ...DEFAULT_CLIENT_CAPABILITIES },
     protocolVersion: null,
     agentInfo: null,
-    pendingJsonRpc: null,
+    lastInitResult: null,
   }
 }
 

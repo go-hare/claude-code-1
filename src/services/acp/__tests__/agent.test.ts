@@ -43,9 +43,13 @@ afterAll(() => {
 
 const mockSetModel = mock(() => {})
 const mockSubmitMessage = mock(async function* (_input: string) {})
+let lastQueryEngineConfig: Record<string, unknown> | undefined
 
 mockModulePreservingExports('../../../QueryEngine.ts', {
   QueryEngine: class MockQueryEngine {
+    constructor(config: Record<string, unknown>) {
+      lastQueryEngineConfig = config
+    }
     submitMessage = mockSubmitMessage
     interrupt = mock(() => {})
     resetAbortController = mock(() => {})
@@ -106,11 +110,13 @@ mockModulePreservingExports('../utils.ts', {
   sanitizeTitle: mock((s: string) => s),
 })
 
+const mockReplayHistoryMessages = mock(async () => {})
+
 mockModulePreservingExports('../bridge.ts', {
   forwardSessionUpdates: mock(async () => ({
     stopReason: 'end_turn' as const,
   })),
-  replayHistoryMessages: mock(async () => {}),
+  replayHistoryMessages: mockReplayHistoryMessages,
   toolInfoFromToolUse: mock(() => ({
     title: 'Test',
     kind: 'other',
@@ -237,6 +243,10 @@ describe('AcpAgent', () => {
   beforeEach(() => {
     delete process.env.ACP_PERMISSION_MODE
     delete process.env.CLAUDE_CODE_ACP_ALLOW_BYPASS_PERMISSIONS
+    lastQueryEngineConfig = undefined
+    mockReplayHistoryMessages.mockClear()
+    mockGetLastSessionLog.mockReset()
+    mockGetLastSessionLog.mockImplementation(async () => null)
     mockSetModel.mockClear()
     mockSwitchSession.mockClear()
     mockSubmitMessage.mockReset()
@@ -905,6 +915,36 @@ describe('AcpAgent', () => {
       } as any)
       expect(res.stopReason).toBe('end_turn')
     })
+
+    test('MUST NOT replay conversation history when resuming from disk or in memory (audit §2.1)', async () => {
+      const historyMessages = [
+        { type: 'user', message: { role: 'user', content: 'hi' } },
+        { type: 'assistant', message: { role: 'assistant', content: 'hello' } },
+      ]
+      mockGetLastSessionLog.mockResolvedValue({
+        messages: historyMessages,
+      } as any)
+
+      const agent = new AcpAgent(makeConn())
+      const sid = 'resume-no-replay-id'
+
+      // First resume loads from disk — MUST NOT replay via session/update
+      await agent.unstable_resumeSession({
+        sessionId: sid,
+        cwd: '/tmp',
+        mcpServers: [],
+      } as any)
+      expect(mockReplayHistoryMessages).not.toHaveBeenCalled()
+      expect(lastQueryEngineConfig?.initialMessages).toEqual(historyMessages)
+
+      // Second resume hits in-memory session — still MUST NOT replay
+      await agent.unstable_resumeSession({
+        sessionId: sid,
+        cwd: '/tmp',
+        mcpServers: [],
+      } as any)
+      expect(mockReplayHistoryMessages).not.toHaveBeenCalled()
+    })
   })
 
   describe('loadSession', () => {
@@ -936,6 +976,32 @@ describe('AcpAgent', () => {
       } as any)
       expect(res.stopReason).toBe('end_turn')
     })
+
+    test('replays conversation history on loadSession from disk and in memory (audit §2.1)', async () => {
+      const historyMessages = [
+        { type: 'user', message: { role: 'user', content: 'hi' } },
+      ]
+      mockGetLastSessionLog.mockResolvedValue({
+        messages: historyMessages,
+      } as any)
+
+      const agent = new AcpAgent(makeConn())
+      const sid = 'load-replays-id'
+
+      await agent.loadSession({
+        sessionId: sid,
+        cwd: '/tmp',
+        mcpServers: [],
+      } as any)
+      expect(mockReplayHistoryMessages).toHaveBeenCalledTimes(1)
+
+      await agent.loadSession({
+        sessionId: sid,
+        cwd: '/tmp',
+        mcpServers: [],
+      } as any)
+      expect(mockReplayHistoryMessages).toHaveBeenCalledTimes(2)
+    })
   })
 
   describe('forkSession', () => {
@@ -952,26 +1018,47 @@ describe('AcpAgent', () => {
       expect(agent.sessions.has(forked.sessionId)).toBe(true)
     })
 
-    test('attempts to load source session history when forking', async () => {
+    test('loads and passes source session history as initialMessages when forking (audit §2.3)', async () => {
+      const sourceMessages = [
+        { type: 'user', message: { role: 'user', content: 'parent prompt' } },
+      ]
       const agent = new AcpAgent(makeConn())
       const original = await agent.newSession({ cwd: '/tmp' } as any)
       mockGetLastSessionLog.mockClear()
+      mockGetLastSessionLog.mockResolvedValueOnce({
+        messages: sourceMessages,
+      } as any)
       await agent.unstable_forkSession({
         sessionId: original.sessionId,
         cwd: '/tmp',
         mcpServers: [],
       } as any)
       expect(mockGetLastSessionLog).toHaveBeenCalledWith(original.sessionId)
+      expect(lastQueryEngineConfig?.initialMessages).toEqual(sourceMessages)
     })
   })
 
   describe('setSessionMode', () => {
-    test('updates current mode on the session', async () => {
-      const agent = new AcpAgent(makeConn())
+    test('updates current mode and emits current_mode_update + config_option_update (audit §6.1)', async () => {
+      const conn = makeConn()
+      const agent = new AcpAgent(conn)
       const { sessionId } = await agent.newSession({ cwd: '/tmp' } as any)
+      ;(conn.sessionUpdate as ReturnType<typeof mock>).mockClear()
+
       await agent.setSessionMode({ sessionId, modeId: 'auto' } as any)
       const session = agent.sessions.get(sessionId)
       expect(session?.modes.currentModeId).toBe('auto')
+
+      const updates = (
+        conn.sessionUpdate as ReturnType<typeof mock>
+      ).mock.calls.map((c: any[]) => c[0]?.update)
+      expect(updates).toContainEqual({
+        sessionUpdate: 'current_mode_update',
+        currentModeId: 'auto',
+      })
+      expect(
+        updates.some((u: any) => u?.sessionUpdate === 'config_option_update'),
+      ).toBe(true)
     })
 
     test('throws for invalid mode', async () => {

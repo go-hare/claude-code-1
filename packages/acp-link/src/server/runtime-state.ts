@@ -72,10 +72,6 @@ export function getServerConfig(): ServerConfigSnapshot {
   }
 }
 
-export function getAgentConfig(): ServerConfigSnapshot {
-  return getServerConfig()
-}
-
 export function getAuthToken(): string | undefined {
   return AUTH_TOKEN
 }
@@ -100,16 +96,32 @@ export function setRcsUpstream(client: RcsUpstreamClient | null): void {
   rcsUpstream = client
 }
 
+// Track virtual relay sockets created by createRelayWs() so send() can avoid
+// duplicating or leaking legacy envelopes when forwarding JSON-RPC frames to RCS.
+const relaySockets = new WeakSet<WSContext>()
+
+export function isRelayWs(ws: WSContext): boolean {
+  return relaySockets.has(ws)
+}
+
 /**
  * Create a virtual WSContext for RCS relay messages.
- * Responses via send() go to RCS upstream (not a local WS).
+ * Frames sent via ws.send() are forwarded to rcsUpstream.send() when registered.
  */
 export function createRelayWs(): WSContext {
-  return {
+  const ws = {
     get readyState() {
       return 1
     }, // always OPEN
-    send: () => {}, // no-op — responses go through rcsUpstream.send()
+    send: (raw: string) => {
+      const upstream = getRcsUpstream()
+      if (!upstream?.isRegistered()) return
+      try {
+        upstream.send(JSON.parse(raw) as object)
+      } catch (err) {
+        logRelay.error({ err }, 'failed to forward relay frame')
+      }
+    },
     close: () => {},
     raw: null,
     isInner: false,
@@ -117,6 +129,8 @@ export function createRelayWs(): WSContext {
     origin: '',
     protocol: '',
   } as unknown as WSContext
+  relaySockets.add(ws)
+  return ws
 }
 
 // Generate unique request ID
