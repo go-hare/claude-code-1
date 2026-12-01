@@ -1335,7 +1335,7 @@ You have exited auto mode. The user may now want to interact more directly. You 
       }
       /* eslint-disable @typescript-eslint/no-require-imports */
       const { formatPollEventsPrompt, visiblePollEventsMedia } =
-        require('../../cli/printControlExtras.js') as typeof import('../../cli/printControlExtras.js')
+        require('../printControlState.js') as typeof import('../printControlState.js')
       /* eslint-enable @typescript-eslint/no-require-imports */
       const text = formatPollEventsPrompt(
         attachment.envelopes,

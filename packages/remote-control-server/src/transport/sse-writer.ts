@@ -9,8 +9,14 @@ export interface SSEWriter {
   close(): void
 }
 
+type SSEContext = Context & {
+  _sseEncoder?: TextEncoder
+  _sseController?: ReadableStreamDefaultController<Uint8Array>
+}
+
 export function createSSEWriter(c: Context): SSEWriter {
-  const stream = new ReadableStream({
+  const sseCtx = c as SSEContext
+  const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       const encoder = new TextEncoder()
       c.req.raw.signal.addEventListener('abort', () => {
@@ -18,16 +24,15 @@ export function createSSEWriter(c: Context): SSEWriter {
       })
 
       // Store encoder and controller for later use
-      ;(c as any)._sseEncoder = encoder
-      ;(c as any)._sseController = controller
+      sseCtx._sseEncoder = encoder
+      sseCtx._sseController = controller
     },
   })
 
   return {
     send(event: SessionEvent) {
-      const encoder = (c as any)._sseEncoder as TextEncoder
-      const controller = (c as any)
-        ._sseController as ReadableStreamDefaultController
+      const encoder = sseCtx._sseEncoder
+      const controller = sseCtx._sseController
       if (!encoder || !controller) return
       const data = JSON.stringify({
         type: event.type,
@@ -39,9 +44,7 @@ export function createSSEWriter(c: Context): SSEWriter {
       controller.enqueue(encoder.encode(msg))
     },
     close() {
-      const controller = (c as any)
-        ._sseController as ReadableStreamDefaultController
-      controller?.close()
+      sseCtx._sseController?.close()
     },
   }
 }

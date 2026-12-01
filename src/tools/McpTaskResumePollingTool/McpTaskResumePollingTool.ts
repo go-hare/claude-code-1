@@ -8,7 +8,7 @@
 
 import { ProtocolErrorCode } from '@modelcontextprotocol/client'
 import { z } from 'zod/v4'
-import { isPolicyLimitsAllowed } from 'src/cli/leftoverTulip.js'
+import { isPolicyLimitsAllowed } from 'src/utils/policyLimitsCore.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,

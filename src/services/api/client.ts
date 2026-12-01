@@ -960,7 +960,9 @@ export async function getAnthropicClient({
     const vertexArgs: ConstructorParameters<typeof AnthropicVertex>[0] = {
       ...ARGS,
       region: getVertexRegionForModel(model),
-      googleAuth: googleAuth as any,
+      googleAuth: googleAuth as unknown as NonNullable<
+        ConstructorParameters<typeof AnthropicVertex>[0]
+      >['googleAuth'],
       ...(isDebugToStdErr() && { logger: createStderrLogger() }),
     }
     // we have always been lying about the return type - this doesn't support batching or models

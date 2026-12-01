@@ -93,7 +93,7 @@ export async function getQueuedCommandAttachments(
     '../messageQueueManager.js'
   )
   const { synthesizePollEventsAttachment } = await import(
-    'src/cli/printControlExtras.js'
+    '../printControlState.js'
   )
   const pollEvents = synthesizePollEventsAttachment(
     queuedCommands,

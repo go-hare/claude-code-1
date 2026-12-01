@@ -242,7 +242,7 @@ export async function ensurePublishedModelCatalogLoaded(opts?: {
     try {
       const { loadAndVerifyPublishedCatalog } =
         // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../cli/clientDataUrl.js') as typeof import('../../cli/clientDataUrl.js')
+        require('../publishedCatalogLoader.js') as typeof import('../publishedCatalogLoader.js')
       const res = await loadAndVerifyPublishedCatalog({
         env: opts?.env,
         managedUrl: opts?.managedUrl,

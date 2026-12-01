@@ -66,7 +66,8 @@ type AgentWithAddRequest = AgentLike & {
  */
 export function wrapAgentWithContentLength<T extends AgentLike>(agent: T): T {
   const agentWith = agent as T & AgentWithAddRequest
-  const originalAddRequest = agentWith.addRequest.bind(agentWith)
+  const originalAddRequest: AgentWithAddRequest['addRequest'] =
+    agentWith.addRequest.bind(agentWith)
   agentWith.addRequest = function (
     req: http.ClientRequest,
     ...rest: unknown[]
@@ -141,8 +142,7 @@ export function wrapAgentWithContentLength<T extends AgentLike>(agent: T): T {
         return originalEnd(body, done as (() => void) | undefined)
       } as typeof req.end
     }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return (originalAddRequest as any)(req, ...rest)
+    return originalAddRequest(req, ...rest)
   }
   return agent
 }

@@ -9,7 +9,7 @@ import {
   getClaudeAIOAuthTokens,
 } from 'src/utils/auth.js'
 import { lazySchema } from 'src/utils/lazySchema.js'
-import { isPolicyLimitsAllowed } from 'src/cli/leftoverTulip.js'
+import { isPolicyLimitsAllowed } from 'src/utils/policyLimitsCore.js'
 import { isRemotePolicyAllowed } from 'src/services/policyLimits/index.js'
 import { getAPIProvider } from 'src/utils/model/providers.js'
 import { appendRemoteTriggerAuditRecord } from 'src/utils/remoteTriggerAudit.js'

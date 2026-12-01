@@ -99,9 +99,15 @@ function computeSearchText(msg: RenderableMessage): string {
         raw =
           typeof p === 'string'
             ? p
-            : (p as any[])
-                .flatMap(b => (b.type === 'text' ? [b.text] : []))
-                .join('\n')
+            : Array.isArray(p)
+              ? (p as ReadonlyArray<{ type?: string; text?: string }>)
+                  .flatMap(b =>
+                    b.type === 'text' && typeof b.text === 'string'
+                      ? [b.text]
+                      : [],
+                  )
+                  .join('\n')
+              : ''
       }
       break
     }

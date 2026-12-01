@@ -272,7 +272,7 @@ function mapAssistantMessage(
               return _ // Handle other block types unchanged
           }
         })
-        .filter(Boolean) as any,
+        .filter(Boolean) as unknown as AssistantMessage['message']['content'],
     },
     type: 'assistant',
   }

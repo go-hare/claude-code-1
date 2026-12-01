@@ -69,7 +69,11 @@ export function execSyncWithDefaults_DEPRECATED(
   abortSignal?.throwIfAborted()
   using _ = slowLogging`exec: ${command.slice(0, 200)}`
   try {
-    const result = (execaSync as any)(command, {
+    const execSync = execaSync as unknown as (
+      file: string,
+      options: Record<string, unknown>,
+    ) => { stdout?: string }
+    const result = execSync(command, {
       env: process.env,
       maxBuffer: 1_000_000,
       timeout: finalTimeout,

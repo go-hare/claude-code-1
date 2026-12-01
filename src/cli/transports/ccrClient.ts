@@ -4,7 +4,7 @@ import type {
   StdoutMessage,
 } from 'src/entrypoints/sdk/controlTypes.js'
 import { decodeJwtExpiry } from '../../bridge/jwtUtils.js'
-import { buildInitialWorkerMetadataPatch } from '../../bridge/replBridgeTransport.js'
+import { buildInitialWorkerMetadataPatch } from '../../utils/workerMetadataPatch.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { logForDiagnosticsNoPII } from '../../utils/diagLogs.js'
 import { errorMessage, getErrnoCode } from '../../utils/errors.js'

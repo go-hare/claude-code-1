@@ -1973,7 +1973,7 @@ export async function partialCompactConversation(
     // densable compact-path `lXn` — remint poll_events envelopes on the kept tail.
     {
       const { remintPollEventsAttachmentEnvelopes } = await import(
-        '../../cli/printControlExtras.js'
+        '../../utils/printControlState.js'
       )
       for (let i = 0; i < messagesToKeep.length; i++) {
         const msg = messagesToKeep[i]

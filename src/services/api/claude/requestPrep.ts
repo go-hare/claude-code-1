@@ -69,7 +69,7 @@ import {
 import {
   getBreakCacheAlwaysPath,
   getBreakCacheMarkerPath,
-} from '../../../commands/break-cache/index.js'
+} from '../../../utils/breakCachePaths.js'
 import {
   getAttributionHeader,
   getCLISyspromptPrefix,

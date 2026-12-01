@@ -84,9 +84,7 @@ export async function* adaptOpenAIStreamToAnthropic(
     if (chunk.usage) {
       rawInputTokens = chunk.usage.prompt_tokens ?? rawInputTokens
       const rawCached =
-        ((chunk.usage as any).prompt_tokens_details?.cached_tokens as
-          | number
-          | undefined) ?? cachedReadTokens
+        chunk.usage.prompt_tokens_details?.cached_tokens ?? cachedReadTokens
       // Anthropic's input_tokens = non-cached input only. OpenAI's prompt_tokens
       // includes cached tokens, so subtract. Clamp to 0 in case cached > total
       // due to a streaming race.
@@ -130,7 +128,9 @@ export async function* adaptOpenAIStreamToAnthropic(
     // returns reasoning_content: "" when the model answers directly. The
     // empty thinking block must round-trip back to the API in subsequent
     // requests, otherwise DeepSeek rejects with 400.
-    const reasoningContent = (delta as any).reasoning_content
+    const reasoningContent = (
+      delta as typeof delta & { reasoning_content?: string | null }
+    ).reasoning_content
     if (reasoningContent != null) {
       if (!thinkingBlockOpen) {
         currentContentIndex++

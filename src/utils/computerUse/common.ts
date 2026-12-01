@@ -1,3 +1,4 @@
+import type { ComputerExecutor } from '@ant/computer-use-mcp'
 import { normalizeNameForMCP } from '../../services/mcp/normalization.js'
 import { env } from '../env.js'
 
@@ -51,15 +52,16 @@ export function getTerminalBundleId(): string | null {
  * by `executor.ts` per `ComputerExecutor.capabilities`. `buildComputerUseTools`
  * takes this shape (no `hostBundleId`, no `teachMode`).
  */
-export const CLI_CU_CAPABILITIES = {
-  screenshotFiltering: (process.platform === 'darwin'
-    ? 'native'
-    : 'none') as any,
+export const CLI_CU_CAPABILITIES: Omit<
+  ComputerExecutor['capabilities'],
+  'hostBundleId'
+> = {
+  screenshotFiltering: process.platform === 'darwin' ? 'native' : 'none',
   platform: (process.platform === 'win32'
     ? 'win32'
     : process.platform === 'linux'
       ? 'linux'
-      : 'darwin') as any,
+      : 'darwin') as ComputerExecutor['capabilities']['platform'],
 }
 
 export function isComputerUseMCPServer(name: string): boolean {
