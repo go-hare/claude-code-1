@@ -10,7 +10,7 @@
  * roster #x @192131709 / #E @192134546 leftover host:
  * src/screens/fleetView/prStatuses.ts via AgentView.refresh.
  */
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import {
   mkdtempSync,
   readdirSync,
@@ -22,7 +22,10 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 
 import { debugMock } from '../../../tests/mocks/debug.js'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+import * as realDebug from '../debug.js'
 
+const debugSnap = snapshotModuleExports(realDebug)
 const debugLogs: string[] = []
 
 mock.module('../debug.ts', () => ({
@@ -32,7 +35,11 @@ mock.module('../debug.ts', () => ({
   },
 }))
 
-import {
+afterAll(() => {
+  mock.module('../debug.ts', () => ({ ...debugSnap }))
+})
+
+const {
   getPrStatusCachePath,
   loadPrStatusCache,
   parsePrStatusCache,
@@ -40,10 +47,12 @@ import {
   PR_STATUS_CACHE_FILENAME,
   PR_STATUS_CACHE_STATE_KEY,
   prStatusCacheEntrySchema,
-  type PrStatusCacheEntry,
-  type PrStatusCacheStorage,
+} = await import('../prStatusCache.js')
+import type {
+  PrStatusCacheEntry,
+  PrStatusCacheStorage,
 } from '../prStatusCache.js'
-import { getPrStatusShared } from '../prStatusPoller.js'
+const { getPrStatusShared } = await import('../prStatusPoller.js')
 import {
   pinHoverRest,
   resetHoverRestPinForTests,

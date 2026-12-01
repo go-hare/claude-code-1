@@ -328,7 +328,7 @@ describe('densable 2.1.246 #52 gated project grants notice', () => {
     )
     const init = spawnSync('git', ['init'], { cwd: b, encoding: 'utf8' })
     expect(init.status).toBe(0)
-    const add = spawnSync('git', ['add', '.claude/settings.local.json'], {
+    const add = spawnSync('git', ['add', '-f', '.claude/settings.local.json'], {
       cwd: b,
       encoding: 'utf8',
     })

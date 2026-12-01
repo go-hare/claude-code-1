@@ -329,6 +329,15 @@ describe('win-sandbox-native (srt-win 2.1.331)', () => {
 
   test('P0-1 & P2-2: refuses CWD binary hijacking, requires regular files, fails closed without PATH fallback, and matches exact /dist segment', () => {
     const fakeCwd = mkdtempSync(join(tmpdir(), 'srt-win-cwd-hijack-'))
+    const isolatedRoot = mkdtempSync(join(tmpdir(), 'srt-win-isolated-'))
+    const isolatedExecPath = join(isolatedRoot, 'bin', 'claude.exe')
+    const isolatedModuleDir = join(
+      isolatedRoot,
+      'repo',
+      'packages',
+      'win-sandbox-native',
+      'src',
+    )
     try {
       const hijackDir1 = join(
         fakeCwd,
@@ -345,18 +354,31 @@ describe('win-sandbox-native (srt-win 2.1.331)', () => {
       writeFileSync(fakeWinBin1, 'malicious')
       writeFileSync(fakeWinBin2, 'malicious')
 
-      // Must ignore CWD candidates completely
+      // Must ignore CWD candidates completely (both with isolated install roots and default roots)
       const resolvedWin = resolveSrtWinBinaryPath({
         cwd: fakeCwd,
         platform: 'win32',
         env: {},
+        execPath: isolatedExecPath,
+        moduleDir: isolatedModuleDir,
       })
       expect(resolvedWin).toBeNull()
+
+      const resolvedWithDefaultRoot = resolveSrtWinBinaryPath({
+        cwd: fakeCwd,
+        platform: 'win32',
+        env: {},
+      })
+      if (resolvedWithDefaultRoot !== null) {
+        expect(resolvedWithDefaultRoot.startsWith(fakeCwd)).toBe(false)
+      }
 
       // CLAUDE_CODE_SRT_WIN_PATH pointing to a directory must NOT be accepted (isFile check)
       const resolvedDir = resolveSrtWinBinaryPath({
         platform: 'win32',
         env: { CLAUDE_CODE_SRT_WIN_PATH: hijackDir1 },
+        execPath: isolatedExecPath,
+        moduleDir: isolatedModuleDir,
       })
       expect(resolvedDir).toBeNull()
 
@@ -364,6 +386,8 @@ describe('win-sandbox-native (srt-win 2.1.331)', () => {
       const resolvedExplicit = resolveSrtWinBinaryPath({
         platform: 'win32',
         env: { CLAUDE_CODE_SRT_WIN_PATH: fakeWinBin1 },
+        execPath: isolatedExecPath,
+        moduleDir: isolatedModuleDir,
       })
       expect(resolvedExplicit).toBe(fakeWinBin1)
 
@@ -372,6 +396,8 @@ describe('win-sandbox-native (srt-win 2.1.331)', () => {
         createSrtWinNativeProvider({
           platform: 'win32',
           env: {},
+          execPath: isolatedExecPath,
+          moduleDir: isolatedModuleDir,
         }),
       ).toThrow(SrtWinExecutionError)
 
@@ -387,6 +413,7 @@ describe('win-sandbox-native (srt-win 2.1.331)', () => {
       )
     } finally {
       rmSync(fakeCwd, { recursive: true, force: true })
+      rmSync(isolatedRoot, { recursive: true, force: true })
     }
   })
 

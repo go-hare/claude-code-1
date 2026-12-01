@@ -2,6 +2,7 @@
  * densable 2.1.289 print stageFile / addDirectoryDestFromMountPath unique English.
  */
 import { afterEach, describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DEFAULT_STAGE_FILE_ROOT } from '../syncedFileSyncer.js'
 import {
@@ -71,10 +72,14 @@ describe('densable 2.1.289 stageFile unique English', () => {
     })
   })
 
-  test('print.ts hosts stage_file and add_directory unique English', async () => {
-    const src = await Bun.file(
-      new URL('../../cli/print.ts', import.meta.url),
-    ).text()
+  test('print mcpAndWorkspaceControlHandlers hosts stage_file and add_directory unique English', () => {
+    const src = readFileSync(
+      join(
+        import.meta.dir,
+        '../../cli/print/mcpAndWorkspaceControlHandlers.ts',
+      ),
+      'utf8',
+    )
     expect(src).toContain("req.subtype === 'stage_file'")
     expect(src).toContain('stage_file failed')
     expect(src).toContain("req.subtype === 'add_directory'")

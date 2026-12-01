@@ -1,6 +1,7 @@
 import { afterAll, describe, expect, mock, test } from 'bun:test'
 import { feature } from 'bun:bundle'
 import { z } from 'zod/v4'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import {
   getEmptyToolPermissionContext,
   type Tool,
@@ -36,13 +37,14 @@ if (hasTranscriptClassifier) {
   const actualYoloClassifier = await import(
     '../../../utils/permissions/yoloClassifier.js'
   )
+  const yoloClassifierSnap = snapshotModuleExports(actualYoloClassifier)
   mock.module('../../../utils/permissions/yoloClassifier.js', () => ({
-    ...actualYoloClassifier,
+    ...yoloClassifierSnap,
     classifyYoloAction: classifyYoloActionMock,
   }))
   afterAll(() => {
     mock.module('../../../utils/permissions/yoloClassifier.js', () => ({
-      ...actualYoloClassifier,
+      ...yoloClassifierSnap,
     }))
   })
 }

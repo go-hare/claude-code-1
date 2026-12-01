@@ -74,6 +74,10 @@ import { asSystemPrompt } from 'src/utils/systemPromptType.js'
 const tick = (ms = 20): Promise<void> =>
   new Promise(resolve => setTimeout(resolve, ms))
 
+;(globalThis as unknown as { MACRO?: { VERSION: string } }).MACRO ??= {
+  VERSION: '0.0.0-test',
+}
+
 function makeMockSession(id: string) {
   return createRootSession({
     host: createSessionHost(),

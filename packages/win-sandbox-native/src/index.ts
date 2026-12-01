@@ -191,6 +191,7 @@ export interface ResolveSrtWinBinaryOptions {
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
   execPath?: string
+  moduleDir?: string
   arch?: string
   /** @deprecated Ignored for security; CWD-based binary resolution is disabled. */
   cwd?: string
@@ -200,6 +201,8 @@ export interface CreateSrtWinProviderOptions {
   srtWin?: SrtWinCommandSpec
   env?: NodeJS.ProcessEnv
   platform?: NodeJS.Platform
+  execPath?: string
+  moduleDir?: string
   defaultTimeoutMs?: number
   maxOutputBytes?: number
 }
@@ -342,7 +345,7 @@ export function resolveSrtWinBinaryPath(
     }
   }
 
-  const moduleDir = getModuleDir()
+  const moduleDir = opts?.moduleDir ?? getModuleDir()
   if (moduleDir) {
     const pkgRoot = resolve(moduleDir, '..')
     const repoRootFromPkg = resolve(pkgRoot, '..', '..')
@@ -911,6 +914,8 @@ export function createSrtWinNativeProvider(
     const resolvedExe = resolveSrtWinBinaryPath({
       env: baseEnv,
       platform: options?.platform,
+      execPath: options?.execPath,
+      moduleDir: options?.moduleDir,
     })
     if (!resolvedExe) {
       throw new SrtWinExecutionError({

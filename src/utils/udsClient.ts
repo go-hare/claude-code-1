@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from 'crypto'
-import { createConnection, type Socket } from 'net'
+import { createConnection, Socket } from 'net'
 import { lstat, readdir, readFile } from 'fs/promises'
 import { join } from 'path'
 import { getClaudeConfigHomeDir } from './envUtils.js'
@@ -471,7 +471,7 @@ export async function isPeerAlive(
 
   return new Promise<boolean>(resolve => {
     let settled = false
-    const conn = createConnection(socketPath)
+    const conn = new Socket()
     const done = (alive: boolean): void => {
       if (settled) return
       settled = true
@@ -481,6 +481,11 @@ export async function isPeerAlive(
     conn.on('connect', () => done(true))
     conn.on('error', err => done(getErrnoCode(err) === 'EBUSY'))
     conn.setTimeout(timeoutMs, () => done(false))
+    try {
+      conn.connect(socketPath)
+    } catch (err) {
+      done(getErrnoCode(err) === 'EBUSY')
+    }
   })
 }
 

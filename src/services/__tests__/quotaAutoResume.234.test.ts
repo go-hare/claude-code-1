@@ -1143,6 +1143,18 @@ describe('quotaAutoResume densable 2.1.234', () => {
 })
 
 describe('kDl marble_heron graceMs (densable yDl / R5w / D5w / I5w)', () => {
+  beforeEach(() => {
+    resetQuotaAutoResumeForTests()
+    getFeatureValueMock.mockReset()
+    getFeatureValueMock.mockImplementation((_k, fallback) => fallback)
+  })
+
+  afterEach(() => {
+    resetQuotaAutoResumeForTests()
+    getFeatureValueMock.mockReset()
+    getFeatureValueMock.mockImplementation((_k, fallback) => fallback)
+  })
+
   test('yDl clamps non-number / negative / over-max', () => {
     expect(clampMarbleHeronMs(undefined, 1800000, 60000)).toBe(1800000)
     expect(clampMarbleHeronMs('nope', 1800000, 60000)).toBe(1800000)

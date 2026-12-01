@@ -36,6 +36,8 @@ mock.module(
 
 mock.module('src/services/analytics/index.js', analyticsMock)
 
+const realGrowthbook = await import('src/services/analytics/growthbook.js')
+const growthbookSnap = snapshotModuleExports(realGrowthbook)
 mock.module('src/services/analytics/growthbook.js', growthbookMock)
 let popGrowthbook: (() => void) | undefined
 beforeAll(() => {
@@ -45,6 +47,9 @@ beforeAll(() => {
 })
 afterAll(() => {
   popGrowthbook?.()
+  mock.module('src/services/analytics/growthbook.js', () => ({
+    ...growthbookSnap,
+  }))
 })
 
 // FE on so ultracode is offerable for opus-4-7 (matches isUltracodeOfferable).

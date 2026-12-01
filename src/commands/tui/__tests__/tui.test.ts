@@ -25,6 +25,7 @@ import {
 } from '../../../../tests/mocks/bunBundle.js'
 
 import { analyticsMock } from '../../../../tests/mocks/analytics.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 mock.module('bun:bundle', bunBundleMock)
 
 mock.module('src/services/analytics/index.js', analyticsMock)
@@ -38,7 +39,7 @@ mock.module('src/services/analytics/index.js', analyticsMock)
 // mock.module is process-global, so this also reaches cliRelaunch.test.ts —
 // forcing only the *unspecified* case keeps its explicit `spawn: false` call
 // (and every other export) behaving exactly as the real module.
-const realCliRelaunch = { ...cliRelaunchModule }
+const realCliRelaunch = snapshotModuleExports(cliRelaunchModule)
 mock.module('src/utils/cliRelaunch.ts', () => ({
   ...realCliRelaunch,
   acceptTuiRelaunch: (
@@ -419,4 +420,5 @@ beforeAll(() => {
 })
 afterAll(() => {
   popFeatureBunBundle?.()
+  mock.module('src/utils/cliRelaunch.ts', () => ({ ...realCliRelaunch }))
 })

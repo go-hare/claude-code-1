@@ -1,14 +1,19 @@
 import { expect, test } from 'bun:test'
+import { spawn } from 'node:child_process'
+import { resolve } from 'node:path'
+
+const REPO_ROOT = resolve(import.meta.dir, '../../../..')
 
 async function isolated(body: string) {
-  const child = Bun.spawn(
+  const child = spawn(
+    process.execPath,
     [
-      process.execPath,
       '--eval',
       `
 import {mock,expect} from 'bun:test';
 import {logMock} from './tests/mocks/log.ts';
 import {debugMock} from './tests/mocks/debug.ts';
+import {snapshotModuleExports} from './tests/mocks/settings.ts';
 mock.module('src/utils/log.ts',logMock);
 mock.module('src/utils/debug.ts',debugMock);
 mock.module('bun:bundle',()=>({feature:()=>false}));
@@ -17,17 +22,23 @@ try { ${body} } finally {clearInterval(keepAlive)}
 `,
     ],
     {
-      cwd: new URL('../../../..', import.meta.url).pathname,
+      cwd: REPO_ROOT,
       env: { ...process.env, DISABLE_TELEMETRY: '1' },
-      stdout: 'pipe',
-      stderr: 'pipe',
+      stdio: ['ignore', 'pipe', 'pipe'],
     },
   )
-  const [code, stdout, stderr] = await Promise.all([
-    child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ])
+  let stdout = ''
+  let stderr = ''
+  child.stdout?.on('data', chunk => {
+    stdout += String(chunk)
+  })
+  child.stderr?.on('data', chunk => {
+    stderr += String(chunk)
+  })
+  const code = await new Promise<number | null>((resolveExit, rejectExit) => {
+    child.on('error', rejectExit)
+    child.on('close', exitCode => resolveExit(exitCode))
+  })
   expect({ code, stdout, stderr }).toEqual({ code: 0, stdout: '', stderr: '' })
 }
 
@@ -108,7 +119,8 @@ expect((await execMcpToolHook({...memoryHook,tool:'memory_read'},'PreToolUse','{
 test('HTTP hooks honor caller timeout and explicit hook overrides', async () => {
   await isolated(`
 let requests=[];
-mock.module('axios',()=>({default:{post:async(url,body,options)=>{requests.push(options);return await new Promise((resolve,reject)=>{if(options.signal.aborted)reject(new Error('aborted'));else options.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true})})}}}));
+const axiosSnap=snapshotModuleExports(await import('axios'));
+mock.module('axios',()=>({...axiosSnap,default:Object.assign((...args)=>axiosSnap.default(...args),axiosSnap.default,{post:async(url,body,options)=>{requests.push(options);return await new Promise((resolve,reject)=>{if(options.signal.aborted)reject(new Error('aborted'));else options.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true})})}})}));
 const {execHttpHook}=await import('./src/utils/hooks/execHttpHook.ts');
 await import('./src/utils/sandbox/sandbox-adapter.ts');
 const start=Date.now();

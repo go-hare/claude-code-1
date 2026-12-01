@@ -301,7 +301,7 @@ describe('Wave 319-321 Shell, Worktree, Windows, Monitor, Brief, SendUserFile, T
       cwd: 'C:\\Work',
       readdirFn: (d: string) => dirEntries[d] ?? [],
       lstatFn: (p: string) => ({
-        isDirectory: () => false,
+        isDirectory: () => !p.endsWith('.exe') && !p.endsWith('.cmd'),
         isSymbolicLink: () => p.endsWith('netlink.exe'),
       }),
       realpathFn: (p: string) =>

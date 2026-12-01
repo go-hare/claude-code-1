@@ -1,13 +1,18 @@
-import { beforeEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 
 let mockOrigin: string | null = null
 let mockPolicy: Record<string, unknown> | null = null
 let mockUser: Record<string, unknown> | null = null
 let mockInitial: Record<string, unknown> = {}
 
+const realSettings = await import('../settings/settings.js')
+const settingsSnap = snapshotModuleExports(realSettings)
+
 mock.module('../settings/settings.js', () => ({
+  ...settingsSnap,
   getInitialSettings: () => mockInitial,
   getPolicySettingsOrigin: () => mockOrigin,
   getSettingsForSource: (source: string) => {
@@ -17,6 +22,10 @@ mock.module('../settings/settings.js', () => ({
   },
   loadManagedFileSettings: () => ({ settings: null, errors: [] }),
 }))
+
+afterAll(() => {
+  mock.module('../settings/settings.js', () => ({ ...settingsSnap }))
+})
 
 const {
   getUserForceLoginGatewayUrl,

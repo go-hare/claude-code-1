@@ -63,9 +63,9 @@ describe('v2.1.293 #285 & #498 Haiku 5.5 model, config, and pricing', () => {
       'claude-haiku-5-5',
     )
     expect(getPublicModelDisplayName('claude-haiku-5-5')).toBe('Haiku 5.5')
-    expect(getPublicModelDisplayName('claude-haiku-5-5[1m]')).toBe(
-      'Haiku 5.5 (1M context)',
-    )
+    // Official 2.1.311 (#1291): getPublicModelDisplayName drops "(1M context)"
+    // on models where [1m] has no suffix effect (native-1M / 200k-only).
+    expect(getPublicModelDisplayName('claude-haiku-5-5[1m]')).toBe('Haiku 5.5')
     expect(getMarketingNameForModel('claude-haiku-5-5')).toBe('Haiku 5.5')
     expect(getMarketingNameForModel('claude-haiku-5-5[1m]')).toBe(
       'Haiku 5.5 (1M context)',

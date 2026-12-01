@@ -1,9 +1,24 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterEach, beforeEach, describe, mock, test } from 'bun:test'
 
-const originalEnv = { ...process.env }
+let savedEnv: Record<string, string | undefined> = {}
+
+beforeEach(() => {
+  savedEnv = { ...process.env }
+})
 
 afterEach(() => {
-  process.env = { ...originalEnv }
+  for (const key of Object.keys(process.env)) {
+    if (!(key in savedEnv)) {
+      delete process.env[key]
+    }
+  }
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) {
+      delete process.env[key]
+    } else if (process.env[key] !== value) {
+      process.env[key] = value
+    }
+  }
   mock.restore()
 })
 

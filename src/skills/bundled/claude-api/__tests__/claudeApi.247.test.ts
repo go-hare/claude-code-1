@@ -76,7 +76,7 @@ describe('claude-api Admin API / CMEK densable 2.1.247 #5', () => {
   test('SKILL.md Quick Task Reference has Organization administration row', () => {
     const skill = readSkill('SKILL.md')
     expect(skill).toContain(
-      '**Organization administration (members, invites, workspaces, API keys, rate limit reports, service accounts, WIF resources, CMEK):**',
+      '**Organization administration (members, invites, workspaces, API keys, rate limit reports, usage and cost reports, service accounts, WIF resources, CMEK):**',
     )
     expect(skill).toContain(
       'Read `shared/admin-api.md` - `client.beta.organization` endpoint/method table',
@@ -108,7 +108,7 @@ describe('claude-api Admin API / CMEK densable 2.1.247 #5', () => {
     expect(md).toContain(
       'https://platform.claude.com/docs/en/manage-claude/admin-api.md',
     )
-    expect(md).toContain('| Usage and Cost Admin API |')
+    expect(md).toContain('| Usage and Cost Analytics API |')
   })
 
   test('assembler inlines official files and recognizes cost-optimize', () => {

@@ -84,11 +84,19 @@ describe('buildClaudeCodeDocsBuildSnapshot', () => {
   })
 
   test('includes recent release notes filtered by version', () => {
-    const changelog = `## 0.0.1\n- first\n\n## 99.0.0\n- future\n`
-    const snap = buildClaudeCodeDocsBuildSnapshot(makeContext(), changelog)
-    // Without MACRO in test, version is 0.0.0 so only notes <= 0.0.0 appear;
-    // future 99.0.0 must be excluded.
-    expect(snap).not.toContain('future')
+    const g = globalThis as { MACRO?: { VERSION?: string } }
+    const prevMacro = g.MACRO
+    delete g.MACRO
+    try {
+      const changelog = `## 0.0.1\n- first\n\n## 99.0.0\n- future\n`
+      const snap = buildClaudeCodeDocsBuildSnapshot(makeContext(), changelog)
+      // Without MACRO in test, version is 0.0.0 so only notes <= 0.0.0 appear;
+      // future 99.0.0 must be excluded.
+      expect(snap).not.toContain('future')
+    } finally {
+      if (prevMacro === undefined) delete g.MACRO
+      else g.MACRO = prevMacro
+    }
   })
 })
 

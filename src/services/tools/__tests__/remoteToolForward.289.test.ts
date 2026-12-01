@@ -17,8 +17,10 @@ test('real runner waits and asks to reannounce in its own session after another 
     import { strict as assert } from 'node:assert'
     import { mock } from 'bun:test'
     import * as growthbook from './src/services/analytics/growthbook.ts'
+    import { snapshotModuleExports } from './tests/mocks/settings.ts'
+    const growthbookSnap = snapshotModuleExports(growthbook)
     mock.module('src/services/analytics/growthbook.ts', () => ({
-      ...growthbook,
+      ...growthbookSnap,
       getFeatureValue_CACHED_MAY_BE_STALE: (key, fallback) => key === 'tengu_violin_wood' || key === 'tengu_violin_pegbox' ? true : fallback,
     }))
     const { runToolUse } = await import('./src/services/tools/toolExecution.ts')

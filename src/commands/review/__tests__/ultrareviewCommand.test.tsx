@@ -33,8 +33,20 @@ import { oauthConfigMock, teleportApiMock } from '../../../../tests/mocks/oauthS
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js';
 import * as realReviewRemote from 'src/commands/review/reviewRemote.js';
 import * as realDetectRepository from 'src/utils/detectRepository.js';
+import * as realGrowthbook from 'src/services/analytics/growthbook.js';
+import * as realAuth from 'src/utils/auth.js';
+import * as realOauthConfig from 'src/constants/oauth.js';
+import * as realTeleportApi from 'src/utils/teleport/api.js';
+import * as realCustomSelect from 'src/components/CustomSelect/select.js';
+import * as realOverageDialog from 'src/commands/review/UltrareviewOverageDialog.js';
 const reviewRemoteSnap = snapshotModuleExports(realReviewRemote);
 const detectRepositorySnap = snapshotModuleExports(realDetectRepository);
+const growthbookSnap = snapshotModuleExports(realGrowthbook);
+const authSnap = snapshotModuleExports(realAuth);
+const oauthConfigSnap = snapshotModuleExports(realOauthConfig);
+const teleportApiSnap = snapshotModuleExports(realTeleportApi);
+const customSelectSnap = snapshotModuleExports(realCustomSelect);
+const overageDialogSnap = snapshotModuleExports(realOverageDialog);
 const _realReactMod = (await import('react')) as Record<string, unknown> & {
   default?: Record<string, unknown>;
 };
@@ -61,6 +73,14 @@ afterAll(() => {
     createElement: _reactSnap.createElement,
   }));
   mock.module('@anthropic/ink', () => ({ ..._inkSnap }));
+  mock.module('src/services/analytics/growthbook.js', () => ({ ...growthbookSnap }));
+  mock.module('src/utils/auth.js', () => ({ ...authSnap }));
+  mock.module('src/commands/review/reviewRemote.js', () => ({ ...reviewRemoteSnap }));
+  mock.module('src/constants/oauth.js', () => ({ ...oauthConfigSnap }));
+  mock.module('src/utils/teleport/api.js', () => ({ ...teleportApiSnap }));
+  mock.module('src/utils/detectRepository.js', () => ({ ...detectRepositorySnap }));
+  mock.module('src/components/CustomSelect/select.js', () => ({ ...customSelectSnap }));
+  mock.module('src/commands/review/UltrareviewOverageDialog.js', () => ({ ...overageDialogSnap }));
 });
 
 // Mock dependency chain before any subject import
@@ -196,15 +216,17 @@ mock.module('@anthropic/ink', () => {
 });
 
 mock.module('src/components/CustomSelect/select.js', () => ({
+  ...customSelectSnap,
   Select: 'Select',
 }));
 
 // UltrareviewOverageDialog — return a simple marker
 mock.module('src/commands/review/UltrareviewOverageDialog.js', () => ({
+  ...overageDialogSnap,
   UltrareviewOverageDialog: () => ({ type: 'UltrareviewOverageDialog' }),
 }));
 
-import { call } from '../ultrareviewCommand.js';
+const { call } = await import('../ultrareviewCommand.js');
 
 const makeContext = () =>
   ({

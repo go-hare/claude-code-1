@@ -1,9 +1,18 @@
-import { describe, test, expect, mock, beforeEach, afterEach } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { logMock } from '../../../../tests/mocks/log.js'
 import { bunBundleMock } from '../../../../tests/mocks/bunBundle.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
 mock.module('src/utils/log.ts', logMock)
 mock.module('bun:bundle', bunBundleMock)
@@ -12,6 +21,9 @@ mock.module('bun:bundle', bunBundleMock)
 // mocks keychain as always-throwing) and keychain.test.ts (which mocks it with
 // an in-memory MockEntry). Force KeychainUnavailableError so the store always
 // uses the encrypted-file fallback path.
+const realKeychain = await import('../../../services/localVault/keychain.js')
+const keychainSnap = snapshotModuleExports(realKeychain)
+
 class KeychainUnavailableError extends Error {
   override name = 'KeychainUnavailableError'
 }
@@ -21,6 +33,7 @@ const keychainUnavailable = async (): Promise<never> => {
 }
 
 mock.module('../../../services/localVault/keychain.js', () => ({
+  ...keychainSnap,
   KeychainUnavailableError,
   tryKeychain: {
     set: keychainUnavailable,
@@ -32,6 +45,12 @@ mock.module('../../../services/localVault/keychain.js', () => ({
   },
   _resetKeychainModuleCache: () => {},
 }))
+
+afterAll(() => {
+  mock.module('../../../services/localVault/keychain.js', () => ({
+    ...keychainSnap,
+  }))
+})
 
 let callLocalVault: typeof import('../launchLocalVault.js').callLocalVault
 

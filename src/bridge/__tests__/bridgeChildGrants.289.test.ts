@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import type { ToolPermissionContext } from '../../Tool.js'
 import * as realBootstrap from '../../bootstrap/state.js'
+import * as realGrowthbook from '../../services/analytics/growthbook.js'
 import * as realChangeDetector from '../../utils/settings/changeDetector.js'
 import * as realPermissionSetup from '../../utils/permissions/permissionSetup.js'
 import * as realSettings from '../../utils/settings/settings.js'
@@ -20,6 +21,7 @@ const settingsListeners = new Set<(source?: string, extra?: unknown) => void>()
 let flagInline: Record<string, unknown> | null = null
 
 const bootstrapSnap = snapshotModuleExports(realBootstrap)
+const growthbookSnap = snapshotModuleExports(realGrowthbook)
 const changeSnap = snapshotModuleExports(realChangeDetector)
 const settingsSnap = snapshotModuleExports(realSettings)
 const permissionSetupSnap = snapshotModuleExports(realPermissionSetup)
@@ -145,8 +147,12 @@ afterAll(() => {
   // Bun mock.module is process-global — restore shared hosts so co-run suites
   // (HWT sink, getCwd/getSessionId, changeDetector initialize) do not see
   // incomplete analytics/bootstrap/changeDetector/settings.
-  mock.module('../../services/analytics/growthbook.js', growthbookMock)
-  mock.module('src/services/analytics/growthbook.js', growthbookMock)
+  mock.module('../../services/analytics/growthbook.js', () => ({
+    ...growthbookSnap,
+  }))
+  mock.module('src/services/analytics/growthbook.js', () => ({
+    ...growthbookSnap,
+  }))
   mock.module('../../services/analytics/index.js', restoreAnalyticsMock)
   mock.module('src/services/analytics/index.js', restoreAnalyticsMock)
   mock.module('../../utils/settings/changeDetector.js', () => ({

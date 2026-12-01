@@ -1,6 +1,6 @@
 import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
-import { authMock } from '../../../tests/mocks/auth.js'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+import * as realAuth from 'src/utils/auth.js'
 import * as realProviders from 'src/utils/model/providers.js'
 
 let provider: string = 'firstParty'
@@ -11,6 +11,7 @@ let tokens: {
 } | null = null
 
 const providersSnap = snapshotModuleExports(realProviders)
+const authSnap = snapshotModuleExports(realAuth)
 
 mock.module('src/utils/model/providers.js', () => ({
   ...providersSnap,
@@ -18,18 +19,18 @@ mock.module('src/utils/model/providers.js', () => ({
 }))
 
 mock.module('src/utils/auth.js', () => ({
-  ...authMock(),
+  ...authSnap,
   isClaudeAISubscriber: () => subscriber,
   getClaudeAIOAuthTokens: () => tokens,
 }))
 
-import {
+const {
   formatLoginExpiryWarningText,
   getLoginExpiryWarning,
   LOGIN_EXPIRY_DAY_MS,
   LOGIN_EXPIRY_WARNING_WINDOW_MS,
   resolveRefreshTokenExpiresAt,
-} from '../oauthLoginExpiry.js'
+} = await import('../oauthLoginExpiry.js')
 
 afterEach(() => {
   provider = 'firstParty'
@@ -39,6 +40,7 @@ afterEach(() => {
 
 afterAll(() => {
   mock.module('src/utils/model/providers.js', () => ({ ...providersSnap }))
+  mock.module('src/utils/auth.js', () => ({ ...authSnap }))
 })
 
 describe('getLoginExpiryWarning densable mAr (2.1.217 #16)', () => {

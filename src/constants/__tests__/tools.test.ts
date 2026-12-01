@@ -18,11 +18,15 @@ import {
 import * as realSettings from 'src/utils/settings/settings.js'
 import * as realGrowthbook from 'src/services/analytics/growthbook.js'
 import * as realForkProduct from 'src/tools/AgentTool/forkSubagent.js'
+import * as realLog from 'src/utils/log.js'
+import * as realDebug from 'src/utils/debug.js'
 
 // Snapshot BEFORE mock.module — live namespace rebinds under Bun.
 const settingsSnap = snapshotModuleExports(realSettings)
 const growthbookSnap = snapshotModuleExports(realGrowthbook)
 const forkProductSnap = snapshotModuleExports(realForkProduct)
+const logSnap = snapshotModuleExports(realLog)
+const debugSnap = snapshotModuleExports(realDebug)
 
 mock.module('src/utils/log.ts', logMock)
 mock.module('src/utils/debug.ts', debugMock)
@@ -60,6 +64,8 @@ afterAll(() => {
   mock.module('src/services/analytics/growthbook.js', () => ({
     ...growthbookSnap,
   }))
+  mock.module('src/utils/log.ts', () => ({ ...logSnap }))
+  mock.module('src/utils/debug.ts', () => ({ ...debugSnap }))
   restoreSettingsMockWith(mock.module, settingsSnap)
 })
 
@@ -257,12 +263,17 @@ describe('isDeferredTool (densable TX)', () => {
     ).toBe(false)
   })
 
-  test('ScheduleWakeup never defers when 248 jKe is always-on', () => {
+  test('ScheduleWakeup follows shouldDefer directly (2.1.331 removed name special-case)', () => {
+    expect(
+      isDeferredTool(
+        makeTool({ name: 'ScheduleWakeup', shouldDefer: false }) as never,
+      ),
+    ).toBe(false)
     expect(
       isDeferredTool(
         makeTool({ name: 'ScheduleWakeup', shouldDefer: true }) as never,
       ),
-    ).toBe(false)
+    ).toBe(true)
   })
 
   test('EnterWorktree never defers when SESSION_KIND=bg', () => {

@@ -11,18 +11,29 @@ import {
 } from '../../../services/skillLearning/index.js'
 
 let root: string
-const originalEnv = { ...process.env }
+let savedEnv: Record<string, string | undefined> = {}
 
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'skill-learning-command-'))
-  process.env = { ...originalEnv }
+  savedEnv = { ...process.env }
   process.env.CLAUDE_SKILL_LEARNING_HOME = root
   process.env.CLAUDE_CONFIG_DIR = join(root, 'config')
   process.env.SKILL_LEARNING_ENABLED = '1'
 })
 
 afterEach(() => {
-  process.env = { ...originalEnv }
+  for (const key of Object.keys(process.env)) {
+    if (!(key in savedEnv)) {
+      delete process.env[key]
+    }
+  }
+  for (const [key, value] of Object.entries(savedEnv)) {
+    if (value === undefined) {
+      delete process.env[key]
+    } else if (process.env[key] !== value) {
+      process.env[key] = value
+    }
+  }
   rmSync(root, { recursive: true, force: true })
 })
 

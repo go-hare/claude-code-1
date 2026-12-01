@@ -83,7 +83,9 @@ describe('densable 2.1.246 generateSessionTitle fe/B', () => {
     expect(client).toContain('x-claude-code-parent-agent-id')
     expect(client).toContain('isOAuthRefreshDead(credentials)')
     expect(client).toContain('OAuthRefreshDeadError')
-    expect(client).toContain('buildFetch(fetchOverride, source, storageV5)')
+    expect(client.replace(/\s+/g, ' ')).toContain(
+      'buildFetch( fetchOverride, source, storageV5, requestProvider, )',
+    )
     expect(client).toContain(
       'checkAndRefreshOAuthTokenIfNeeded(0, false, credentials, storageV5)',
     )
@@ -117,8 +119,11 @@ describe('densable 2.1.246 generateSessionTitle fe/B', () => {
     )
     expect(repl).toContain('!sessionAiTitle')
     expect(repl).toContain('titleSessionId !== getSessionId()')
-    expect(repl).toContain('isSyntheticSessionTitleText')
-    expect(repl).toContain('startsWithRegisteredSlashCommand')
+    // 2.1.314 gold rco/tyr: runReplTurn delegates synthetic + slash-command filtering to resolveSessionTitleInput
+    expect(repl).toContain(
+      'resolveSessionTitleInput({ text: rawText, commands })',
+    )
+    expect(src).toContain('isSyntheticSessionTitleText(trimmed)')
     expect(repl).toContain('adoptLocalAiTitle')
     const logging = readFileSync(
       join(srcRoot, 'services/api/logging.ts'),

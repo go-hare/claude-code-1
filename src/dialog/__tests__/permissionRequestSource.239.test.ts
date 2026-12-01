@@ -84,20 +84,34 @@ describe('densable xSl (resolvePermissionRequestSource)', () => {
 })
 
 describe('densable G2e / Fhs', () => {
-  test('Fhs is undefined while LUf sanitizer is undumped', () => {
-    expect(formatPermissionSourceName('spec')).toBeUndefined()
-    expect(formatPermissionSourceName('researcher')).toBeUndefined()
+  test('Fhs (2.1.323 #2090) sanitizes valid names and rejects empty/control-only inputs', () => {
+    expect(formatPermissionSourceName('spec')).toBe('spec')
+    expect(formatPermissionSourceName('researcher')).toBe('researcher')
+    expect(formatPermissionSourceName('\x1b[31mworker\x1b[0m\n')).toBe('worker')
+    expect(
+      formatPermissionSourceName('   \x00\x1b[31m\x1b[0m  '),
+    ).toBeUndefined()
+    expect(formatPermissionSourceName(undefined)).toBeUndefined()
   })
 
-  test('G2e copy uses fallback when Fhs is undefined', () => {
+  test('G2e copy formats sanitized names and falls back when name is undefined', () => {
     expect(
       formatRequestSourceLabel({
         type: 'workflow-agent',
         workflowName: 'spec',
       }),
+    ).toBe('from the "spec" workflow')
+    expect(
+      formatRequestSourceLabel({
+        type: 'workflow-agent',
+        workflowName: undefined,
+      }),
     ).toBe('from a workflow')
     expect(
       formatRequestSourceLabel({ type: 'subagent', agentName: 'researcher' }),
+    ).toBe('from the researcher agent')
+    expect(
+      formatRequestSourceLabel({ type: 'subagent', agentName: undefined }),
     ).toBe('from a subagent')
     expect(formatRequestSourceLabel({ type: 'remote-agent' })).toBe(
       'from a remote cloud agent',
@@ -105,13 +119,15 @@ describe('densable G2e / Fhs', () => {
     expect(formatRequestSourceLabel(undefined)).toBeUndefined()
   })
 
-  test('Cm passes requestSource + fixed srPrefix; G2e · from copy', () => {
+  test('Cm passes requestSource + default srPrefix; G2e · from copy', () => {
     const dialog = readFileSync(
       join(root, 'src/components/permissions/PermissionDialog.tsx'),
       'utf8',
     )
     expect(dialog).toContain('requestSource={requestSource}')
-    expect(dialog).toContain('srPrefix="Permission Required:"')
+    expect(dialog).toContain("const DEFAULT_SR_PREFIX = 'Permission Required:'")
+    expect(dialog).toContain('srPrefix = DEFAULT_SR_PREFIX')
+    expect(dialog).toContain('srPrefix={srPrefix ?? undefined}')
 
     const title = readFileSync(
       join(root, 'src/components/permissions/PermissionRequestTitle.tsx'),

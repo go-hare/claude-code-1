@@ -36,6 +36,10 @@ const replSrc = readFileSync(
   join(import.meta.dir, '../../screens/REPL.tsx'),
   'utf8',
 )
+const dialogElicitationSrc = readFileSync(
+  join(import.meta.dir, '../../screens/repl/useReplDialogAndElicitation.ts'),
+  'utf8',
+)
 const layoutSrc = readFileSync(
   join(import.meta.dir, '../../components/FullscreenLayout.tsx'),
   'utf8',
@@ -198,7 +202,10 @@ describe('REPL densable ozs / RPs wiring', () => {
   })
 
   test('ozs is {content, visible: modalChrome === "visible"} for KA', () => {
-    expect(replSrc).toContain('getModalChromeVisibility')
+    expect(dialogElicitationSrc).toContain('getHostDialogVisibility')
+    expect(dialogElicitationSrc).toContain(
+      'const modalChrome = hostDialogVisibility',
+    )
     expect(replSrc).toContain('isTopDialogModalLayout')
     expect(replSrc).toContain("visible: modalChrome === 'visible'")
     expect(replSrc).toContain('toolJsxCentered')

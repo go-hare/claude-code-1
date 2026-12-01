@@ -21,10 +21,12 @@ import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 const realAnalytics = await import('../../../services/analytics/index.js')
 const analyticsSnap = snapshotModuleExports(realAnalytics)
 
+const debugSnap = snapshotModuleExports(await import('../../debug.js'))
+
 // Spread the real modules so these process-global mocks only swap the one export
 // each assertion spies on, instead of blanking the rest for co-running suites.
 const logMock = {
-  ...snapshotModuleExports(await import('../../debug.js')),
+  ...debugSnap,
   logForDebugging: mock((_message?: unknown) => {}),
 }
 mock.module('src/utils/debug.ts', () => logMock)
@@ -55,20 +57,21 @@ const PROVIDER_ENV_KEYS = [
   'CLAUDE_CODE_USE_GATEWAY',
 ] as const
 
-const savedApiKey = process.env.ANTHROPIC_API_KEY
-const savedBaseUrl = process.env.ANTHROPIC_BASE_URL
-const savedProviderEnv = PROVIDER_ENV_KEYS.map(
-  k => [k, process.env[k]] as const,
-)
+const ENV_KEYS = [
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_BASE_URL',
+  'CLAUDE_CODE_SESSION_KIND',
+  ...PROVIDER_ENV_KEYS,
+] as const
+
+let savedEnv: Record<string, string | undefined> = {}
 
 function pinFirstPartyProvider(): void {
   process.env.ANTHROPIC_API_KEY =
-    savedApiKey || 'test-key-for-unrecognized-model-signal'
+    savedEnv.ANTHROPIC_API_KEY || 'test-key-for-unrecognized-model-signal'
   delete process.env.ANTHROPIC_BASE_URL
   for (const key of PROVIDER_ENV_KEYS) delete process.env[key]
 }
-
-pinFirstPartyProvider()
 
 import {
   resetUnrecognizedModelSignalClaimsForTests,
@@ -84,6 +87,10 @@ beforeAll(() => {
 })
 
 beforeEach(() => {
+  savedEnv = {}
+  for (const key of ENV_KEYS) {
+    savedEnv[key] = process.env[key]
+  }
   pinFirstPartyProvider()
   setIsInteractive(false)
 })
@@ -93,24 +100,22 @@ afterEach(() => {
   logMock.logForDebugging.mockClear()
   logEvent.mockClear()
   setIsInteractive(savedIsInteractive)
-  delete process.env.CLAUDE_CODE_SESSION_KIND
+  for (const key of ENV_KEYS) {
+    const value = savedEnv[key]
+    if (value === undefined) {
+      delete process.env[key]
+    } else {
+      process.env[key] = value
+    }
+  }
 })
 
 afterAll(() => {
-  if (savedApiKey === undefined) {
-    delete process.env.ANTHROPIC_API_KEY
-  } else {
-    process.env.ANTHROPIC_API_KEY = savedApiKey
-  }
   popAnalyticsLogEvent?.()
+  mock.module('src/utils/debug.ts', () => ({ ...debugSnap }))
+  mock.module('src/utils/debug.js', () => ({ ...debugSnap }))
   mock.module('src/services/analytics/index.ts', () => ({ ...analyticsSnap }))
   mock.module('src/services/analytics/index.js', () => ({ ...analyticsSnap }))
-  if (savedBaseUrl !== undefined) {
-    process.env.ANTHROPIC_BASE_URL = savedBaseUrl
-  }
-  for (const [key, value] of savedProviderEnv) {
-    if (value !== undefined) process.env[key] = value
-  }
 })
 
 describe('stripModelContextSuffixes densable kd', () => {
@@ -151,7 +156,10 @@ describe('signalUnrecognizedModel densable FRi', () => {
     signalUnrecognizedModel('not-a-real-model-abc', 'repl_main_thread')
     expect(logEvent).toHaveBeenCalled()
     expect(logMock.logForDebugging).toHaveBeenCalled()
-    const msg = String(logMock.logForDebugging.mock.calls[0]![0])
-    expect(msg).toContain(UNRECOGNIZED_MODEL_SIGNAL_TAG)
+    expect(
+      logMock.logForDebugging.mock.calls.some(c =>
+        String(c[0]).includes(UNRECOGNIZED_MODEL_SIGNAL_TAG),
+      ),
+    ).toBe(true)
   })
 })

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, spyOn, test } from 'bun:test'
 import type { LocalCommandCall } from '../../types/command.js'
 import { getAPIProvider } from '../../utils/model/providers.js'
 import * as settingsModule from '../../utils/settings/settings.js'
@@ -52,6 +52,11 @@ describe('/provider command', () => {
       if (prevEnv[key] === undefined) delete process.env[key]
       else process.env[key] = prevEnv[key]
     }
+  })
+
+  afterAll(() => {
+    getSpy.mockRestore()
+    updateSpy.mockRestore()
   })
 
   test('switching to openai with missing credentials still clears stale cloud env flags and avoids /login hint', async () => {

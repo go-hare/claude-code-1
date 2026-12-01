@@ -4,9 +4,10 @@
  * Do not mock src/utils/config.ts (process-global incomplete re-export pollution).
  * Isolate storage via in-memory stubs on remoteControlServers API.
  */
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import { debugMock } from '../../../../tests/mocks/debug.js'
 import { logMock } from '../../../../tests/mocks/log.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
 mock.module('src/utils/debug.ts', debugMock)
 mock.module('src/utils/log.ts', logMock)
@@ -19,7 +20,13 @@ type Entry = {
 
 let store: Entry[] = []
 
+const realRemoteControlServers = await import(
+  'src/bridge/remoteControlServers.js'
+)
+const remoteControlServersSnap = snapshotModuleExports(realRemoteControlServers)
+
 mock.module('src/bridge/remoteControlServers.js', () => ({
+  ...remoteControlServersSnap,
   listRemoteControlServers: () => [...store],
   listRemoteControlServersWithStatus: async () =>
     store.map(s => ({
@@ -50,6 +57,12 @@ mock.module('src/bridge/remoteControlServers.js', () => ({
     Array.isArray(v) ? (v as Entry[]) : [],
   backgroundServiceLabel: () => 'daemon',
 }))
+
+afterAll(() => {
+  mock.module('src/bridge/remoteControlServers.js', () => ({
+    ...remoteControlServersSnap,
+  }))
+})
 
 const { remoteControlServersList, remoteControlServersRemove } = await import(
   '../index.js'

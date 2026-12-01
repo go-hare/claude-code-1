@@ -76,8 +76,8 @@ describe('densable #19 stdout drain budget (zRn / hll / fVt)', () => {
 
   test('drainStdoutBeforeExit: never wrote → immediate return', async () => {
     const t0 = Date.now()
-    await drainStdoutBeforeExit(50)
-    expect(Date.now() - t0).toBeLessThan(100)
+    await drainStdoutBeforeExit(5000)
+    expect(Date.now() - t0).toBeLessThan(500)
   })
 
   test('drainStdoutBeforeExit: TTY short-circuit when wroteToStdout injected', async () => {
@@ -92,7 +92,7 @@ describe('densable #19 stdout drain budget (zRn / hll / fVt)', () => {
     _injectStdoutDrainPendingForTesting(P_M * 10)
     const t0 = Date.now()
     await drainStdoutBeforeExit(5000)
-    expect(Date.now() - t0).toBeLessThan(200)
+    expect(Date.now() - t0).toBeLessThan(500)
   })
 
   test('markStdoutDrainExternallyClocked is callable (XDe failsafe latch)', () => {

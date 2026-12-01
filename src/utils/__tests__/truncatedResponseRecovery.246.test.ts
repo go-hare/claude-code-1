@@ -33,6 +33,7 @@ function readModuleTree(entryPath: string, subDir: string): string {
   ].join('\n')
 }
 
+const queryMain = readFileSync(join(srcRoot, 'query.ts'), 'utf8')
 const query = readModuleTree(join(srcRoot, 'query.ts'), join(srcRoot, 'query'))
 const queryHelpers = readFileSync(
   join(srcRoot, 'query/queryHelpers.ts'),
@@ -66,15 +67,18 @@ describe('#55 GJn truncated recovery (2.1.246)', () => {
     // Official dt({isMeta:!0,turnCompanion:!0}) on GJn and qJn recoveries.
     expect(messages).toContain('turnCompanion?: true')
     expect(messages).toContain('uMsg.turnCompanion === true ? true : undefined')
-    const gjn = query.slice(
-      query.indexOf('truncatedRecoveryCopy('),
-      query.indexOf("reason: 'truncated_response_recovery'"),
-    )
+    const gjnStart = queryMain.indexOf('truncatedRecoveryCopy(')
+    const gjnEnd = queryMain.indexOf("reason: 'truncated_response_recovery'")
+    expect(gjnStart).toBeGreaterThan(-1)
+    expect(gjnEnd).toBeGreaterThan(gjnStart)
+    const gjn = queryMain.slice(gjnStart, gjnEnd)
     expect(gjn).toContain('turnCompanion: true')
-    const qjn = query.slice(
-      query.indexOf('Output token limit hit'),
-      query.indexOf("reason: 'max_output_tokens_recovery'"),
-    )
+    expect(queryHelpers).toContain('Output token limit hit')
+    const qjnStart = queryMain.indexOf('selectMaxOutputTokensRecoveryPrompt(')
+    const qjnEnd = queryMain.indexOf("reason: 'max_output_tokens_recovery'")
+    expect(qjnStart).toBeGreaterThan(-1)
+    expect(qjnEnd).toBeGreaterThan(qjnStart)
+    const qjn = queryMain.slice(qjnStart, qjnEnd)
     expect(qjn).toContain('turnCompanion: true')
     // densable fl — spinner recovering bag on max_output_tokens_recovery continue
     expect(query).toContain('announceOutputLimitRecovery')
@@ -82,11 +86,11 @@ describe('#55 GJn truncated recovery (2.1.246)', () => {
     // densable ap(): stream withhold + exhausted yield h.
     expect(query).toContain('truncatedAfterOutput:')
     expect(query).toContain('isTruncatedAfterOutputRecovery(')
-    const truncIdx = query.indexOf("reason: 'truncated_response_recovery'")
-    const exhaustedSlice = query.slice(
-      truncIdx,
-      query.indexOf('const rawStopReason', truncIdx),
-    )
+    const truncIdx = queryMain.indexOf("reason: 'truncated_response_recovery'")
+    expect(truncIdx).toBeGreaterThan(-1)
+    const rawStopIdx = queryMain.indexOf('const rawStopReason', truncIdx)
+    expect(rawStopIdx).toBeGreaterThan(truncIdx)
+    const exhaustedSlice = queryMain.slice(truncIdx, rawStopIdx)
     expect(exhaustedSlice).toContain('yield lastMessage')
     expect(query).not.toContain('No yield here, unlike the max_output_tokens')
   })

@@ -20,7 +20,7 @@ const DENSABLE_LIGHT_ORDER = [
   '#eda100', // yellow
   '#e87ba4', // magenta
   '#008300', // green
-  '#4a3aa7', // violet
+  '#6250d6', // violet (updated in 2.1.296+)
   '#e34948', // red
 ] as const
 

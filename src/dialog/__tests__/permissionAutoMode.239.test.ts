@@ -97,7 +97,7 @@ describe('m0n / DPo workflow auto-mode', () => {
     expect(nudge).not.toContain("if (result === 'cancelled') return")
 
     const repl = readFileSync(
-      join(import.meta.dir, '../../screens/REPL.tsx'),
+      join(import.meta.dir, '../../screens/repl/useReplStartupAndNotices.ts'),
       'utf8',
     )
     expect(repl).toContain('maybeRequestAutoDefaultNudge(')

@@ -97,14 +97,17 @@ describe('Wave 326 Group 4B — Git / PR / Notebook / Output / UI', () => {
       join(ROOT, 'src/components/PromptInput/PromptInputHelpMenu.tsx'),
       'utf8',
     )
-    expect(helpSrc).toContain('columns < 80')
+    // Official 2.1.328 `gln` replaced columns < 80 with fixed HELP_COLUMN_PADDING_RIGHT = 2
+    expect(helpSrc).toContain('HELP_COLUMN_PADDING_RIGHT = 2')
+    expect(helpSrc).toContain('paddingRight={HELP_COLUMN_PADDING_RIGHT}')
 
     const zxtSrc = readFileSync(
       join(ROOT, 'src/components/Spinner/leftoverZxt.tsx'),
       'utf8',
     )
     expect(zxtSrc).toContain('retrying…')
-    expect(zxtSrc).toContain('Retrying in')
+    // Official 2.1.328 `b2t` lowercases "retrying in …"
+    expect(zxtSrc).toContain('retrying in')
 
     const statusNoticesSrc = readFileSync(
       join(ROOT, 'src/components/StatusNotices.tsx'),

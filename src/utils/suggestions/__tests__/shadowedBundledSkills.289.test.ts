@@ -42,7 +42,7 @@ describe('dropShadowedBundledSkills (densable 2.1.289 xLt)', () => {
     )
     expect(src).toContain("source: 'bundled' as const")
     expect(src).toContain(
-      "menuDescription: 'Review the current diff or a PR for bugs and cleanups'",
+      "menuDescription: 'Review the current diff or a PR for bugs'",
     )
     expect(src).toContain('isEnabled: () => !isBundledSkillKillSwitchOn()')
   })

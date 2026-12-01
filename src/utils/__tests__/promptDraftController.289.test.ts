@@ -157,10 +157,18 @@ describe('PromptDraftController densable 2.1.289', () => {
       join(import.meta.dir, '../../screens/REPL.tsx'),
       'utf8',
     )
+    const draftHook = readFileSync(
+      join(import.meta.dir, '../../screens/repl/useReplDraftAndScroll.ts'),
+      'utf8',
+    )
     const prompt = readPromptInputSourceTree()
     expect(repl).not.toMatch(/useState\(\(\)\s*=>\s*consumeEarlyInput\(\)\)/)
+    expect(draftHook).not.toMatch(
+      /useState\(\(\)\s*=>\s*consumeEarlyInput\(\)\)/,
+    )
     expect(repl).toContain('draftController={draftController}')
-    expect(repl).toContain('createPromptDraftController')
+    expect(draftHook).toContain('createPromptDraftController')
+    expect(draftHook).toContain('consumeEarlyInput()')
     expect(prompt).toContain('draftController?: PromptDraftController')
     expect(prompt).toContain('draftController ? (draftSnapshot?.value')
   })

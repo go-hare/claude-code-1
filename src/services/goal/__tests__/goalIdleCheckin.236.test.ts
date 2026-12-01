@@ -253,12 +253,38 @@ describe('goalIdleCheckin densable 2.1.236 (#25)', () => {
     expect(getPendingGoalIdleCheckin()).toBeUndefined()
   })
 
-  test('vJe: empty SIe returns null without touching idle timer or activeGoal', async () => {
+  test('vJe/YQt: empty goal returns null; activeGoal-only clears without touching idle timer', async () => {
     replacePendingGoalIdleCheckin(setTimeout(() => {}, 60_000))
     expect(getPendingGoalIdleCheckin()).toBeDefined()
 
     const goalCommand = (await import('../../../commands/goal.js')).default
     const loaded = await goalCommand.load!()
+    let emptyState: {
+      activeGoal?: GoalCheckinActiveGoal
+      sessionHooks?: Map<string, unknown>
+    } = {
+      activeGoal: undefined,
+      sessionHooks: new Map(),
+    }
+    const emptyResult = await loaded.call('clear', {
+      getAppState: () => emptyState as unknown as AppState,
+      setAppState: (updater: (prev: AppState) => AppState): void => {
+        emptyState = updater(
+          emptyState as unknown as AppState,
+        ) as typeof emptyState
+      },
+      setMessages: () => {},
+      agentId: 'goal-clear-test-session',
+    } as never)
+
+    expect(getPendingGoalIdleCheckin()).toBeDefined()
+    expect(emptyResult).toEqual({
+      type: 'text',
+      value: 'No goal set',
+    })
+
+    // Official 2.1.326 #54 (YQt): clearing when activeGoal exists without Stop
+    // hooks tears down activeGoal without cancelling the pending idle timer.
     let state: {
       activeGoal?: GoalCheckinActiveGoal
       sessionHooks?: Map<string, unknown>
@@ -276,10 +302,10 @@ describe('goalIdleCheckin densable 2.1.236 (#25)', () => {
     } as never)
 
     expect(getPendingGoalIdleCheckin()).toBeDefined()
-    expect(state.activeGoal?.condition).toBe('ship tests')
+    expect(state.activeGoal).toBeUndefined()
     expect(result).toEqual({
       type: 'text',
-      value: 'No goal set',
+      value: 'Goal cleared: ship tests',
     })
     cancelPendingGoalIdleCheckin()
   })
@@ -333,7 +359,7 @@ describe('goalIdleCheckin densable 2.1.236 (#25)', () => {
     expect(clearIdx).toBeGreaterThanOrEqual(0)
     const clearBlock = goalSrc.slice(clearIdx, clearIdx + 900)
     expect(clearBlock).not.toContain('cancelPendingGoalIdleCheckin')
-    expect(clearBlock).toContain('if (hooks.length === 0) return null')
+    expect(clearBlock).toContain('if (condition === undefined) return null')
 
     const replSrc = readFileSync(
       join(import.meta.dir, '../../../screens/repl/runReplTurn.ts'),

@@ -6,13 +6,13 @@ import { readMainSourceTree } from '../../../cli/__tests__/readMainSourceTree.js
 import { registerMcpAddCommand } from '../addCommand.js'
 
 const HEADER_HELP =
-  'Set headers for HTTP/SSE servers (e.g. -H "X-Api-Key: abc123" -H "X-Custom: value")'
+  'Set headers for HTTP/SSE servers, repeat for more (e.g. -H "X-Api-Key: abc123")'
 const TRANSPORT_HELP =
   'Transport type (stdio, sse, http). Defaults to stdio if not specified.'
 const ADD_JSON_HELP =
   'Add an MCP server (stdio, SSE, HTTP, or WebSocket) with a JSON string'
 const STDIO_ENV_EXAMPLE =
-  'claude mcp add my-server -e API_KEY=xxx -- npx my-mcp-server'
+  'claude mcp add my-server -e API_KEY=xxx -- node ./my-server.js'
 
 describe('mcp add help transports (251 #37)', () => {
   test('--header and --transport name HTTP/SSE and stdio, sse, http', () => {

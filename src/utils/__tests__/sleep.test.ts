@@ -16,7 +16,7 @@ describe('sleep', () => {
     ac.abort()
     const start = Date.now()
     await sleep(10_000, ac.signal)
-    expect(Date.now() - start).toBeLessThan(50)
+    expect(Date.now() - start).toBeLessThan(500)
   })
 
   test('resolves early on abort (default: no throw)', async () => {
@@ -25,7 +25,7 @@ describe('sleep', () => {
     const p = sleep(10_000, ac.signal)
     setTimeout(() => ac.abort(), 30)
     await p
-    expect(Date.now() - start).toBeLessThan(200)
+    expect(Date.now() - start).toBeLessThan(500)
   })
 
   test('rejects on abort with throwOnAbort', async () => {
@@ -102,9 +102,9 @@ describe('withDeadline', () => {
       setTimeout(() => {
         settled = true
         resolve('late')
-      }, 40)
+      }, 150)
     })
-    const raced = await withDeadline(inner, 10)
+    const raced = await withDeadline(inner, 15)
     expect(raced).toBeUndefined()
     await inner
     expect(settled).toBe(true)

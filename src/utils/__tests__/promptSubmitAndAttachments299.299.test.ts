@@ -1,9 +1,13 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
 import fs from 'fs'
 import path from 'path'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 import type { Message } from '../../types/message.js'
 
+const realProxy = await import('../proxy.js')
+const proxySnap = snapshotModuleExports(realProxy)
 mock.module('../proxy.js', () => ({
+  ...proxySnap,
   getFetchOptions: () => ({}),
   getProxyFetchOptions: () => ({}),
   getProxyUrl: () => undefined,
@@ -23,6 +27,10 @@ mock.module('../proxy.js', () => ({
   shouldDisableFetchTimeoutForBodyIdle: () => false,
   AWS_SDK_REQUEST_TIMEOUT_MS: 30_000,
 }))
+
+afterAll(() => {
+  mock.module('../proxy.js', () => ({ ...proxySnap }))
+})
 
 const { stripImagesFromMessages } = await import(
   '../../services/compact/compact.js'

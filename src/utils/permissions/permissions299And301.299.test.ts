@@ -1,6 +1,10 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+import * as realProxy from '../proxy.js'
 
+const proxySnap = snapshotModuleExports(realProxy)
 const proxyStub = () => ({
+  ...proxySnap,
   disableKeepAlive: () => {},
   getAddressFamily: () => 0,
   getProxyUrl: () => undefined,
@@ -21,6 +25,11 @@ const proxyStub = () => ({
 })
 mock.module('src/utils/proxy.js', proxyStub)
 mock.module('../proxy.js', proxyStub)
+
+afterAll(() => {
+  mock.module('src/utils/proxy.js', () => ({ ...proxySnap }))
+  mock.module('../proxy.js', () => ({ ...proxySnap }))
+})
 
 const {
   HELD_FOR_QUEUED_MESSAGE_DECISION_REASON,

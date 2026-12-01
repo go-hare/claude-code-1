@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import {
   ensureFastPathSettingsLoaded,
   loadFastPathPolicy,
@@ -6,7 +6,26 @@ import {
 } from '../fastPathPolicy.js'
 
 describe('fastPathPolicy (official a8_)', () => {
+  let savedEnv: Record<string, string | undefined> = {}
+
   beforeEach(() => {
+    savedEnv = { ...process.env }
+    resetFastPathPolicyForTesting()
+  })
+
+  afterEach(() => {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in savedEnv)) {
+        delete process.env[key]
+      }
+    }
+    for (const [key, value] of Object.entries(savedEnv)) {
+      if (value === undefined) {
+        delete process.env[key]
+      } else if (process.env[key] !== value) {
+        process.env[key] = value
+      }
+    }
     resetFastPathPolicyForTesting()
   })
 

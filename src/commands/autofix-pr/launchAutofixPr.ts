@@ -58,60 +58,67 @@ function throttleKey(meta: AutofixPrRemoteTaskMetadata): string {
   return `${meta.owner}/${meta.repo}#${meta.prNumber}`
 }
 
-// Register the autofix-pr completionChecker, completionHook, and contentExtractor
-// into RemoteAgentTask's boot-default catalog (outside ALS) so they remain
-// visible across all isolated hosts even if this command module is lazily
-// imported for the first time inside an active ALS session.
-exitSessionContext(() => {
-  // Register the completionChecker once at module load. The framework calls it
-  // on every poll tick for tasks with remoteTaskType==='autofix-pr'; throttle
-  // inside so we don't fire gh CLI 60×/min. Returns the summary string on
-  // completion (becomes the task-notification body) or null to keep polling.
-  registerCompletionChecker('autofix-pr', async metadata => {
-    const meta = metadata as AutofixPrRemoteTaskMetadata | undefined
-    if (!meta) return null
+/**
+ * @internal Exported for test load-order resilience so tests can re-register
+ * the autofix-pr completionChecker, completionHook, and contentExtractor into
+ * RemoteAgentTask's boot-default catalog (outside ALS), keeping them visible
+ * across all isolated hosts even if this command module is lazily imported for
+ * the first time inside an active ALS session.
+ */
+export function registerAutofixPrTaskHandlers(): void {
+  exitSessionContext(() => {
+    // Register the completionChecker once at module load. The framework calls it
+    // on every poll tick for tasks with remoteTaskType==='autofix-pr'; throttle
+    // inside so we don't fire gh CLI 60×/min. Returns the summary string on
+    // completion (becomes the task-notification body) or null to keep polling.
+    registerCompletionChecker('autofix-pr', async metadata => {
+      const meta = metadata as AutofixPrRemoteTaskMetadata | undefined
+      if (!meta) return null
 
-    const lastCheckAt = lastCheckAtHostSlot.of(getBootstrapSessionHost())
-    const key = throttleKey(meta)
-    const now = Date.now()
-    if (now - (lastCheckAt.get(key) ?? 0) < CHECK_INTERVAL_MS) return null
-    lastCheckAt.set(key, now)
+      const lastCheckAt = lastCheckAtHostSlot.of(getBootstrapSessionHost())
+      const key = throttleKey(meta)
+      const now = Date.now()
+      if (now - (lastCheckAt.get(key) ?? 0) < CHECK_INTERVAL_MS) return null
+      lastCheckAt.set(key, now)
 
-    const result = await checkPrAutofixOutcome({
-      owner: meta.owner,
-      repo: meta.repo,
-      prNumber: meta.prNumber,
-      initialHeadSha: meta.initialHeadSha,
+      const result = await checkPrAutofixOutcome({
+        owner: meta.owner,
+        repo: meta.repo,
+        prNumber: meta.prNumber,
+        initialHeadSha: meta.initialHeadSha,
+      })
+      return result.completed ? result.summary : null
     })
-    return result.completed ? result.summary : null
-  })
 
-  // Release the singleton monitor lock when the framework transitions the
-  // autofix task to a terminal state. Without this, the lock — keyed by the
-  // framework-assigned taskId (after callAutofixPr's updateActiveMonitor swap)
-  // — would dangle past natural completion, blocking subsequent /autofix-pr
-  // invocations until the process restarts. Registered at module load; the
-  // framework's runCompletionHook invokes it once per terminal transition.
-  // Also clear the per-PR throttle entry so a re-launch starts fresh.
-  registerCompletionHook('autofix-pr', (taskId, metadata) => {
-    clearActiveMonitor(taskId)
-    const meta = metadata as AutofixPrRemoteTaskMetadata | undefined
-    if (meta) {
-      lastCheckAtHostSlot
-        .of(getBootstrapSessionHost())
-        .delete(throttleKey(meta))
-    }
-  })
+    // Release the singleton monitor lock when the framework transitions the
+    // autofix task to a terminal state. Without this, the lock — keyed by the
+    // framework-assigned taskId (after callAutofixPr's updateActiveMonitor swap)
+    // — would dangle past natural completion, blocking subsequent /autofix-pr
+    // invocations until the process restarts. Registered at module load; the
+    // framework's runCompletionHook invokes it once per terminal transition.
+    // Also clear the per-PR throttle entry so a re-launch starts fresh.
+    registerCompletionHook('autofix-pr', (taskId, metadata) => {
+      clearActiveMonitor(taskId)
+      const meta = metadata as AutofixPrRemoteTaskMetadata | undefined
+      if (meta) {
+        lastCheckAtHostSlot
+          .of(getBootstrapSessionHost())
+          .delete(throttleKey(meta))
+      }
+    })
 
-  // Phase 3 content return: extract the <autofix-result> tag from the session
-  // log so the local model sees the agent's structured outcome (commits
-  // pushed, files changed, CI status) inline in the completion task-
-  // notification — instead of just a file-path pointer. The framework falls
-  // back to the generic notification if extraction returns null.
-  registerContentExtractor('autofix-pr', log =>
-    extractAutofixResultFromLog(log),
-  )
-})
+    // Phase 3 content return: extract the <autofix-result> tag from the session
+    // log so the local model sees the agent's structured outcome (commits
+    // pushed, files changed, CI status) inline in the completion task-
+    // notification — instead of just a file-path pointer. The framework falls
+    // back to the generic notification if extraction returns null.
+    registerContentExtractor('autofix-pr', log =>
+      extractAutofixResultFromLog(log),
+    )
+  })
+}
+
+registerAutofixPrTaskHandlers()
 
 function makeErrorText(message: string, code: string): string {
   logEvent('tengu_autofix_pr_result', {

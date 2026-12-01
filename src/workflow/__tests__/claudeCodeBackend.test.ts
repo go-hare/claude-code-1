@@ -1,4 +1,4 @@
-import { afterAll, expect, test, mock } from 'bun:test'
+import { afterAll, beforeEach, expect, mock, test } from 'bun:test'
 import * as realMessages from 'src/utils/messages.js'
 import * as realTools from 'src/tools.js'
 import * as realUuid from 'src/utils/uuid.js'
@@ -24,15 +24,21 @@ const worktreeSnap = snapshotModuleExports(realWorktree)
 const agentToolUtilsSnap = snapshotModuleExports(realAgentToolUtils)
 const runAgentSnap = snapshotModuleExports(realRunAgent)
 const loadAgentsDirSnap = snapshotModuleExports(realLoadAgentsDir)
-mock.module('src/tools/AgentTool/runAgent.js', () => ({
-  ...runAgentSnap,
-  runAgent: async function* () {
-    yield {
-      type: 'assistant',
-      message: { content: [{ type: 'text', text: 'agent-text' }] },
-    }
-  },
-}))
+function installDefaultRunAgentMock() {
+  mock.module('src/tools/AgentTool/runAgent.js', () => ({
+    ...runAgentSnap,
+    runAgent: async function* () {
+      yield {
+        type: 'assistant',
+        message: { content: [{ type: 'text', text: 'agent-text' }] },
+      }
+    },
+  }))
+}
+installDefaultRunAgentMock()
+beforeEach(() => {
+  installDefaultRunAgentMock()
+})
 mock.module('src/tools/AgentTool/agentToolUtils.js', () => ({
   ...agentToolUtilsSnap,
   finalizeAgentTool: () => ({
@@ -232,6 +238,7 @@ test('no isolation → no worktree created', async () => {
 test('runAgent throws → dead', async () => {
   // override mock so runAgent throws (last-write-wins)
   mock.module('src/tools/AgentTool/runAgent.js', () => ({
+    ...runAgentSnap,
     // biome-ignore lint/correctness/useYield: intentionally throws to test dead branch (no yield)
     runAgent: async function* () {
       throw new Error('boom')
@@ -249,6 +256,7 @@ test('ctx.signal pre-abort → backend bridge: override.abortController.signal.a
   // use capturedOverride to expose the agentAbort created by backend (the override.abortController received by mock)
   let capturedController: AbortController | undefined
   mock.module('src/tools/AgentTool/runAgent.js', () => ({
+    ...runAgentSnap,
     runAgent: async function* (opts: {
       override?: { abortController?: AbortController }
     }) {
@@ -276,6 +284,7 @@ test('ctx.signal pre-abort → backend bridge: override.abortController.signal.a
 
 test('runAgent throws AbortError → backend throws WorkflowAbortedError (not swallowed as dead)', async () => {
   mock.module('src/tools/AgentTool/runAgent.js', () => ({
+    ...runAgentSnap,
     // biome-ignore lint/correctness/useYield: intentionally throws AbortError to test recognition branch
     runAgent: async function* () {
       const e = new Error('aborted by parent')
@@ -291,6 +300,7 @@ test('runAgent throws AbortError → backend throws WorkflowAbortedError (not sw
 test('registerAgentAbort/unregisterAgentAbort injection: key=ctx.agentId (number), controller from bridge', async () => {
   // restore default mock (previous test changed it to throw AbortError)
   mock.module('src/tools/AgentTool/runAgent.js', () => ({
+    ...runAgentSnap,
     runAgent: async function* () {
       yield {
         type: 'assistant',
@@ -493,6 +503,7 @@ test('#2203: claudeCodeBackend.run caps usage-limit retries and prevents infinit
   const prevDesktop = process.env.CLAUDE_CODE_DESKTOP_APP_VERSION
   process.env.CLAUDE_CODE_DESKTOP_APP_VERSION = '1.0.0'
   mock.module('src/tools/AgentTool/runAgent.js', () => ({
+    ...runAgentSnap,
     runAgent: async function* () {
       invocations++
       yield {

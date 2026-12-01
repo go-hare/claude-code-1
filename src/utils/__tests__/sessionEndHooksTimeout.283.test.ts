@@ -78,7 +78,7 @@ describe('SessionEnd callers split per-hook vs bound', () => {
       'utf8',
     )
     const repl = readFileSync(
-      join(import.meta.dir, '../../screens/REPL.tsx'),
+      join(import.meta.dir, '../../screens/repl/useReplSessionLifecycle.tsx'),
       'utf8',
     )
     for (const src of [graceful, conversation, repl]) {

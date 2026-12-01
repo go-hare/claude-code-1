@@ -140,7 +140,7 @@ describe('2.1.289 Secondary Modals Part A alignments', () => {
     )
     expect(exportSrc).toContain('subtitle="Select export method"')
     expect(exportSrc).toContain(
-      'Save the conversation to a file in the directory claude was launched from',
+      'Save the conversation to a file in the directory where you started Claude Code',
     )
 
     const sandboxSrc = readFileSync(

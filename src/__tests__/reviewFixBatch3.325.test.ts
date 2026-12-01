@@ -72,7 +72,10 @@ describe('Wave 319-322 Review Fix Batch 3 (9 items)', () => {
   })
 
   test('1. [P0] #1752: REPL.tsx runs copyFileHistoryForResume strictly after switchSession', () => {
-    const replSrc = readFileSync(join(SRC_ROOT, 'screens/REPL.tsx'), 'utf8')
+    const replSrc = readFileSync(
+      join(SRC_ROOT, 'screens/repl/useReplSessionLifecycle.tsx'),
+      'utf8',
+    )
     const switchIdx = replSrc.indexOf(
       'switchSession(\n          asSessionId(sessionId),',
     )

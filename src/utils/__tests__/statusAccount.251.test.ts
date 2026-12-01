@@ -73,7 +73,9 @@ describe('densable 2.1.251 #20 odn 401 profile arms', () => {
       nextExport === -1 ? srStart + 12000 : nextExport,
     )
     const odnMarker = body.indexOf('densable odn:')
-    const headerMarker = body.indexOf("headers?.get('x-should-retry')")
+    const headerMarker = body.indexOf(
+      "const shouldRetryHeader = error.headers?.get('x-should-retry')",
+    )
     expect(odnMarker).toBeGreaterThan(-1)
     expect(headerMarker).toBeGreaterThan(odnMarker)
 
@@ -84,9 +86,9 @@ describe('densable 2.1.251 #20 odn 401 profile arms', () => {
     // !$V()+Wd — local $V probe is hasAnthropicApiKeyAuth (Gg-safe / no CI throw)
     expect(body).toContain('!hasAnthropicApiKeyAuth()')
     expect(body).toContain('profileActive')
-    // AL()
-    expect(body).toContain(
-      'isHostAuthTokenRefreshAvailable() && error.status === 401',
+    // AL() — expanded in 2.1.323 (#2005) to cover both 401 and 403
+    expect(body.replace(/\s+/g, ' ')).toContain(
+      'isHostAuthTokenRefreshAvailable() && (error.status === 401 || error.status === 403)',
     )
     // Aqt not bare accessToken
     expect(body).toContain('isUsableStoredClaudeAiLogin(oauthTokens)')

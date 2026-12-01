@@ -1,27 +1,47 @@
 /**
  * densable 2.1.229 #28 — commit-push-pr narrow allow + dangerous-flag deny.
  */
-import { describe, expect, mock, test } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
 import { matchWildcardPattern } from '../../utils/permissions/shellRuleMatching.js'
 import { bunBundleMock } from '../../../tests/mocks/bunBundle.js'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 
 mock.module('bun:bundle', bunBundleMock)
 
+const realAttribution = await import('src/utils/attribution.js')
+const attributionSnap = snapshotModuleExports(realAttribution)
 mock.module('src/utils/attribution.ts', () => ({
+  ...attributionSnap,
   getAttributionTexts: () => ({ commit: '', pr: '' }),
   getEnhancedPRAttribution: async () => undefined,
   countUserPromptsInMessages: () => 0,
 }))
 
+const realUndercover = await import('src/utils/undercover.js')
+const undercoverSnap = snapshotModuleExports(realUndercover)
 mock.module('src/utils/undercover.ts', () => ({
+  ...undercoverSnap,
   isUndercover: () => false,
   getUndercoverInstructions: () => '',
   shouldShowUndercoverAutoNotice: () => false,
 }))
 
+const realPromptShellExecution = await import(
+  'src/utils/promptShellExecution.js'
+)
+const promptShellExecutionSnap = snapshotModuleExports(realPromptShellExecution)
 mock.module('src/utils/promptShellExecution.ts', () => ({
+  ...promptShellExecutionSnap,
   executeShellCommandsInPrompt: async (content: string) => content,
 }))
+
+afterAll(() => {
+  mock.module('src/utils/attribution.ts', () => ({ ...attributionSnap }))
+  mock.module('src/utils/undercover.ts', () => ({ ...undercoverSnap }))
+  mock.module('src/utils/promptShellExecution.ts', () => ({
+    ...promptShellExecutionSnap,
+  }))
+})
 
 // Do NOT mock src/utils/git.ts here — process-global mock.module would drop
 // exports like RAW_GIT_DIFF_FLAGS and pollute other files in the same process.

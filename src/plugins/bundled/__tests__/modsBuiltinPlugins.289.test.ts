@@ -457,7 +457,7 @@ describe('densable 2.1.289 builtin mods plugins', () => {
           dir: 'agents-md',
           name: 'cc-plugin-agents-md',
           tier: 'builtin' as const,
-          hooks: 4,
+          hooks: 10,
         },
         {
           dir: 'sec-default',

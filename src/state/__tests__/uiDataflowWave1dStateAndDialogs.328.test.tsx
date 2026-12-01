@@ -152,7 +152,8 @@ describe('Wave 1D Domain 1: Root state, contexts, notifications, sessionRestore 
     const directCalls = mainSrc.match(/await launchRepl\(/g) ?? [];
     const handoffCalls = mainSrc.match(/await launchReplWithAgentsHandoff\(/g) ?? [];
     expect(directCalls.length).toBe(1);
-    expect(handoffCalls.length).toBe(8);
+    // 8 -> 7 after dead DIRECT_CONNECT launch path removal in 2.1.328
+    expect(handoffCalls.length).toBe(7);
 
     const launcherSrc = readFileSync(join(ROOT, 'src/replLauncher.tsx'), 'utf8');
     expect(launcherSrc.match(/markSessionExiting\(\)/g)?.length ?? 0).toBeGreaterThanOrEqual(2);

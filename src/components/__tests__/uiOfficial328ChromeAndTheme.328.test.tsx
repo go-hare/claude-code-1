@@ -9,10 +9,10 @@ import {
   Box,
   Dialog,
   getTheme as getInkTheme,
-  instances,
   isValidThemeColor as isValidInkThemeColor,
   MODAL_LAYOUT_PADDING_X,
   ModalContext,
+  Ns,
   PANE_PADDING_X_INLINE,
   PANE_PADDING_X_MODAL,
   Pane,
@@ -72,7 +72,7 @@ function readScreenLines(sc: Screen): string[] {
 }
 
 function getInkState(stdout: NodeJS.WriteStream): { screen: Screen; stylePool: StylePool } {
-  const ink = instances.get(stdout) as unknown as { frontFrame: { screen: Screen }; stylePool: StylePool };
+  const ink = Ns().get(stdout) as unknown as { frontFrame: { screen: Screen }; stylePool: StylePool };
   return { screen: ink.frontFrame.screen, stylePool: ink.stylePool };
 }
 

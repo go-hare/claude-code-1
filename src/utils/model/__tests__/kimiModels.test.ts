@@ -77,8 +77,11 @@ describe('Kimi window wiring through getContextWindowForModel', () => {
     )
   })
 
-  test('unlisted kimi-k2.6 stays unknown 200k', () => {
+  test('unlisted kimi-k2.6 stays unknown (1M default per 2.1.323, 200k with DISABLE_1M)', () => {
+    delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
     expect(isRecognizedModelForWindowEnforcement('kimi-k2.6')).toBe(false)
+    expect(getContextWindowForModel('kimi-k2.6')).toBe(1_000_000)
+    process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1'
     expect(getContextWindowForModel('kimi-k2.6')).toBe(200_000)
   })
 

@@ -21,6 +21,7 @@ import * as realExeca from 'execa'
 import {
   analyticsMock,
   pushAnalyticsLogEvent,
+  restoreAnalyticsMock,
 } from '../../../../tests/mocks/analytics.js'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
@@ -68,7 +69,7 @@ beforeAll(() => {
 afterAll(() => {
   popAnalyticsLogEvent?.()
   mock.module('execa', () => ({ ...execaSnap }))
-  mock.module('src/services/analytics/index.js', analyticsMock)
+  mock.module('src/services/analytics/index.js', restoreAnalyticsMock)
 })
 
 afterEach(() => {

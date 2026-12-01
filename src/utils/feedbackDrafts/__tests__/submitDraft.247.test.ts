@@ -20,20 +20,28 @@ import {
 import { debugMock } from '../../../../tests/mocks/debug'
 import { logMock } from '../../../../tests/mocks/log'
 import { setupAxiosMock } from '../../../../tests/mocks/axios.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
 mock.module('src/utils/log.ts', logMock)
 mock.module('src/utils/debug.ts', debugMock)
 mock.module('src/services/analytics/index.js', analyticsMock)
+
+const realHttp = await import('src/utils/http.js')
+const httpSnap = snapshotModuleExports(realHttp)
 mock.module('src/utils/http.ts', () => ({
+  ...httpSnap,
   getAuthHeaders: () => ({ headers: { 'x-api-key': 'test' } }),
   getUserAgent: () => 'test-agent',
 }))
 
+const realAuth = await import('src/utils/auth.js')
+const authSnap = snapshotModuleExports(realAuth)
 const refreshCalls: Array<{
   credentials?: unknown
   storageV5?: unknown
 }> = []
 mock.module('src/utils/auth.ts', () => ({
+  ...authSnap,
   checkAndRefreshOAuthTokenIfNeeded: async (
     _retryCount = 0,
     _force = false,
@@ -52,16 +60,18 @@ axiosHandle.stubs.isAxiosError = (err: unknown) =>
   'isAxiosError' in err &&
   (err as { isAxiosError?: boolean }).isAxiosError === true
 
-import { getSessionId } from '../../../bootstrap/state.js'
-import { createFeedbackDraft } from '../draft.js'
-import {
+const { getSessionId } = await import('../../../bootstrap/state.js')
+const { createFeedbackDraft } = await import('../draft.js')
+const {
   getFeedbackNoticeState,
   resetFeedbackNoticeStateForTests,
   seedSessionDraftCount,
-} from '../notice.js'
-import { FEEDBACK_TRANSCRIPT_SUBMIT_TAIL_BYTES } from '../constants.js'
-import { resolveDraftTranscriptPath } from '../writeDraft.js'
-import { submitQueuedFeedbackDraft } from '../submitDraft.js'
+} = await import('../notice.js')
+const { FEEDBACK_TRANSCRIPT_SUBMIT_TAIL_BYTES } = await import(
+  '../constants.js'
+)
+const { resolveDraftTranscriptPath } = await import('../writeDraft.js')
+const { submitQueuedFeedbackDraft } = await import('../submitDraft.js')
 
 async function writeResolvedTranscript(
   draft: ReturnType<typeof createFeedbackDraft>,
@@ -113,6 +123,8 @@ beforeAll(() => {
 
 afterAll(() => {
   axiosHandle.useStubs = false
+  mock.module('src/utils/http.ts', () => ({ ...httpSnap }))
+  mock.module('src/utils/auth.ts', () => ({ ...authSnap }))
 })
 
 afterEach(() => {

@@ -51,9 +51,24 @@ describe('densable 2.1.248 #42 managed-env LEh watchdog', () => {
   })
 
   test('does not invent MCP startup-mode', () => {
+    const safeStart = lehSrc.indexOf('export const SAFE_ENV_VARS = new Set([')
+    const blockedStart = lehSrc.indexOf(
+      'export const PROJECT_SCOPE_BLOCKED_ENV_VARS = new Set([',
+    )
+    expect(safeStart).toBeGreaterThan(-1)
+    expect(blockedStart).toBeGreaterThan(safeStart)
+    const safeSection = lehSrc.slice(safeStart, blockedStart)
+
     for (const needle of STARTUP_MODE_NEEDLES) {
-      expect(lehSrc).not.toContain(needle)
+      expect(safeSection).not.toContain(needle)
       expect(SAFE_ENV_VARS.has(needle.toUpperCase())).toBe(false)
     }
+    // Official 2.1.325 SEA ZFo adds CLAUDE_CODE_MCP_STARTUP_WAIT_MS to
+    // PROJECT_SCOPE_BLOCKED_ENV_VARS, which is a wait timeout — never a
+    // startup-mode key anywhere in the file.
+    expect(lehSrc).not.toContain('startup-mode')
+    expect(lehSrc).not.toContain('startup_mode')
+    expect(lehSrc).not.toContain('MCP_STARTUP_MODE')
+    expect(lehSrc).not.toMatch(/CLAUDE_CODE_MCP_STARTUP(?!_WAIT_MS\b)/)
   })
 })

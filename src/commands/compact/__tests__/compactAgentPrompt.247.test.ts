@@ -43,7 +43,10 @@ describe('densable 2.1.247 #14 --agent compact / summarize prompt', () => {
   })
 
   test('Summarize from here passes REPL mainThreadAgentDefinition', () => {
-    const src = readFileSync(join(ROOT, 'src/screens/REPL.tsx'), 'utf8')
+    const src = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplRewindAndActions.ts'),
+      'utf8',
+    )
     expect(src).toContain('const systemPrompt = buildEffectiveSystemPrompt({')
     expect(src).toContain('mainThreadAgentDefinition,')
     expect(src).not.toContain('mainThreadAgentDefinition: undefined')

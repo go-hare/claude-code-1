@@ -1,17 +1,41 @@
 /**
  * densable 2.1.251 #20 — Wd / Aqt / hqt (ko/Cc/dr) + implicit vJe skip.
  */
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import { mkdirSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { analyticsMock } from '../../../tests/mocks/analytics.js'
+import {
+  analyticsMock,
+  restoreAnalyticsMock,
+} from '../../../tests/mocks/analytics.js'
 import { debugMock } from '../../../tests/mocks/debug'
 import { logMock } from '../../../tests/mocks/log'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+import * as realDebug from '../debug.js'
+import * as realLog from '../log.js'
+
+const logSnap = snapshotModuleExports(realLog)
+const debugSnap = snapshotModuleExports(realDebug)
 
 mock.module('../../services/analytics/index.js', analyticsMock)
 mock.module('../log.ts', logMock)
+mock.module('../log.js', logMock)
 mock.module('../debug.ts', debugMock)
+mock.module('../debug.js', debugMock)
+
+afterAll(() => {
+  mock.module('../../services/analytics/index.js', restoreAnalyticsMock)
+  mock.module('src/services/analytics/index.js', restoreAnalyticsMock)
+  mock.module('../log.ts', () => ({ ...logSnap }))
+  mock.module('../log.js', () => ({ ...logSnap }))
+  mock.module('src/utils/log.ts', () => ({ ...logSnap }))
+  mock.module('src/utils/log.js', () => ({ ...logSnap }))
+  mock.module('../debug.ts', () => ({ ...debugSnap }))
+  mock.module('../debug.js', () => ({ ...debugSnap }))
+  mock.module('src/utils/debug.ts', () => ({ ...debugSnap }))
+  mock.module('src/utils/debug.js', () => ({ ...debugSnap }))
+})
 
 const {
   clearAnthropicProfileCaches,

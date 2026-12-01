@@ -7,6 +7,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { debugMock } from '../../../../tests/mocks/debug.js'
+import { getClaudeConfigHomeDir } from '../../../utils/envUtils.js'
+import { resetSettingsCache } from '../../../utils/settings/settingsCache.js'
 
 mock.module('src/utils/debug.ts', debugMock)
 
@@ -28,12 +30,16 @@ describe('autoModeResetHandler densable PbS', () => {
     rmSync(TEST_ROOT, { recursive: true, force: true })
     mkdirSync(TEST_ROOT, { recursive: true })
     process.env.CLAUDE_CONFIG_DIR = TEST_ROOT
+    getClaudeConfigHomeDir.cache?.clear?.()
+    resetSettingsCache()
   })
 
   afterEach(() => {
     if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
     else process.env.CLAUDE_CONFIG_DIR = prevConfigDir
-    process.exitCode = prevExitCode
+    getClaudeConfigHomeDir.cache?.clear?.()
+    resetSettingsCache()
+    process.exitCode = prevExitCode ?? 0
     rmSync(TEST_ROOT, { recursive: true, force: true })
   })
 

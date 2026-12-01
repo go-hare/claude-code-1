@@ -84,6 +84,6 @@ describe('densable 2.1.289 TVt ownTool remap', () => {
     expect(hooks).toContain('remapHookInputForOwnTool')
     expect(hooks).toContain('getPluginHookRunner')
     expect(hooks).toContain('asOwnTool')
-    expect(hooks).toContain('getJsonInput(asOwnTool === true)')
+    expect(hooks).toContain('getJsonInput(asOwnTool === true, matchedHook)')
   })
 })

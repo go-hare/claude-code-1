@@ -43,24 +43,44 @@ describe('pluginAuthoring complianceOff (#972)', () => {
   })
 
   test('skill.prompt and tool.call hooks block when complianceOff is tainted', async () => {
-    const handlers = new Map<string, (...args: unknown[]) => Promise<unknown>>()
+    const registrations: Array<{
+      event: string
+      matcher: Record<string, unknown> | undefined
+      handler: (...args: unknown[]) => Promise<unknown>
+    }> = []
     registerPluginAuthoringHooks(
-      (event, _matcher, handler) => {
-        handlers.set(event, handler as (...args: unknown[]) => Promise<unknown>)
+      (event, matcher, handler) => {
+        registrations.push({
+          event,
+          matcher:
+            matcher && typeof matcher === 'object'
+              ? (matcher as Record<string, unknown>)
+              : undefined,
+          handler: handler as (...args: unknown[]) => Promise<unknown>,
+        })
       },
       () => 'tainted',
     )
 
-    const skillPrompt = handlers.get('skill.prompt')!
-    const promptRes = (await skillPrompt(
+    const skillPrompt = registrations.find(
+      r =>
+        r.event === 'skill.prompt' && r.matcher?.skill === 'plugin-authoring',
+    )?.handler
+    expect(skillPrompt).toBeDefined()
+    const promptRes = (await skillPrompt!(
       {},
       { text: 'base' },
       async (arg: unknown) => arg,
     )) as { text: string }
     expect(promptRes.text).toContain(SKILL_PROMPT_COMPLIANCE_REASONS.tainted)
 
-    const toolCall = handlers.get('tool.call')!
-    const callRes = (await toolCall({}, { folder: '/tmp/mod' }, async () => ({
+    const toolCall = registrations.find(
+      r =>
+        r.event === 'tool.call' &&
+        r.matcher?.tool === SCAN_SECRETS_FULL_TOOL_NAME,
+    )?.handler
+    expect(toolCall).toBeDefined()
+    const callRes = (await toolCall!({}, { folder: '/tmp/mod' }, async () => ({
       result: 'ok',
     }))) as { result: string; isError: boolean }
     expect(callRes.isError).toBe(true)

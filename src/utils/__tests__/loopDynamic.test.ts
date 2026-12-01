@@ -9,16 +9,24 @@ import {
   test,
 } from 'bun:test'
 
+import * as realGrowthbook from 'src/services/analytics/growthbook.js'
 import { analyticsMock } from '../../../tests/mocks/analytics.js'
 import { debugMock } from '../../../tests/mocks/debug.js'
 import {
   growthbookMock,
   pushGrowthbookFeatureGetter,
 } from '../../../tests/mocks/growthbook.js'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+
+const growthbookSnap = snapshotModuleExports(realGrowthbook)
+
 /** Controllable GrowthBook stub — tests opt into jKe/YKu/Cfr via setGate. */
 const growthbookGates = new Map<string, boolean>()
 
-mock.module('src/services/analytics/growthbook.js', growthbookMock)
+mock.module('src/services/analytics/growthbook.js', () => ({
+  ...growthbookSnap,
+  ...growthbookMock(),
+}))
 let popGrowthbook: (() => void) | undefined
 beforeAll(() => {
   popGrowthbook = pushGrowthbookFeatureGetter((key, defaultValue) =>
@@ -27,6 +35,9 @@ beforeAll(() => {
 })
 afterAll(() => {
   popGrowthbook?.()
+  mock.module('src/services/analytics/growthbook.js', () => ({
+    ...growthbookSnap,
+  }))
 })
 
 mock.module('src/services/analytics/index.js', analyticsMock)

@@ -1,27 +1,15 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
-import { open, writeFile, rm, mkdtemp } from 'fs/promises'
+import { afterEach, describe, expect, test } from 'bun:test'
+import { mkdtemp, open, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
-
-mock.module('src/utils/ShellCommand.js', () => ({
-  ShellCommand: class {},
-  killProcessTree: () => {},
-  wrapSpawn: (fn: unknown) => fn,
-  createAbortedCommand: () => ({}),
-  createFailedCommand: (err: string) => ({ preSpawnError: err }),
-  createAdoptedShellCommand: () => ({}),
-}))
-
-const { parsePDFPageRange } = await import('../pdfUtils.js')
-const { readNotebook } = await import('../notebook.js')
-const {
+import { readNotebook } from '../notebook.js'
+import { parsePDFPageRange } from '../pdfUtils.js'
+import {
   getToolSearchUnsupportedModels,
   modelSupportsToolSearch,
   shouldDeferToolForSearch,
-} = await import('../searchExtraTools.js')
-const { setDynamicTeamContext, clearDynamicTeamContext } = await import(
-  '../teammate.js'
-)
+} from '../searchExtraTools.js'
+import { clearDynamicTeamContext, setDynamicTeamContext } from '../teammate.js'
 
 describe('2.1.292-2.1.295 builtin tool utils alignment', () => {
   afterEach(() => {
@@ -96,7 +84,10 @@ describe('2.1.292-2.1.295 builtin tool utils alignment', () => {
   })
 
   test('#388 shouldDeferToolForSearch does not defer SendMessage for teammates', () => {
-    const fakeSendMessage = { name: 'SendMessage', shouldDefer: true } as any
+    const fakeSendMessage = {
+      name: 'SendMessage',
+      shouldDefer: true,
+    } as unknown as Parameters<typeof shouldDeferToolForSearch>[0]
     expect(shouldDeferToolForSearch(fakeSendMessage)).toBe(true)
 
     setDynamicTeamContext({

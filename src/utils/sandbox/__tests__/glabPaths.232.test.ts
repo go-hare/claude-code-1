@@ -5,7 +5,7 @@
  * path strings that densable SEA lists next to `.config/gh`.
  */
 import { describe, expect, test } from 'bun:test'
-import { readdirSync, readFileSync } from 'fs'
+import { readFileSync } from 'fs'
 import { homedir } from 'os'
 import { join } from 'path'
 
@@ -34,17 +34,23 @@ describe('densable 2.1.232 #6 glab credential paths', () => {
 
 // Static source guard: adapter lists both paths (avoids heavy sandbox mock).
 describe('sandbox-adapter.ts glab denyWrite (source)', () => {
-  test('contains glab-cli next to gh', async () => {
+  test('contains glab-cli next to gh', () => {
     const adapterDir = join(import.meta.dir, '../adapter')
-    const src = [
-      await Bun.file(new URL('../sandbox-adapter.ts', import.meta.url)).text(),
-      ...readdirSync(adapterDir)
-        .filter(f => f.endsWith('.ts'))
-        .sort()
-        .map(f => readFileSync(join(adapterDir, f), 'utf8')),
-    ].join('\n')
-    expect(src).toContain("join(home, '.config', 'gh')")
-    expect(src).toContain("join(home, '.config', 'glab-cli')")
-    expect(src).toContain("join(projectGitDir, 'glab-cli')")
+    const constantsSrc = readFileSync(join(adapterDir, 'constants.ts'), 'utf8')
+    const configConversionSrc = readFileSync(
+      join(adapterDir, 'configConversion.ts'),
+      'utf8',
+    )
+    const homeBlockStart = constantsSrc.indexOf(
+      'DEFAULT_SENSITIVE_HOME_DENY_WRITE_PATHS',
+    )
+    expect(homeBlockStart).toBeGreaterThan(-1)
+    const homeBlock = constantsSrc.slice(homeBlockStart, homeBlockStart + 800)
+    expect(homeBlock).toContain("['.config', 'gh']")
+    expect(homeBlock).toContain("['.config', 'glab-cli']")
+    expect(configConversionSrc).toContain(
+      'collectSensitiveHomeDenyWritePaths(home,',
+    )
+    expect(configConversionSrc).toContain("join(projectGitDir, 'glab-cli')")
   })
 })

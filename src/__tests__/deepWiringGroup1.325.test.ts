@@ -248,43 +248,70 @@ describe('Deep wiring Group 1 (Commands / Agent / Artifact / Filesystem)', () =>
     symlinkSync(outsideDir, escapeLink)
 
     try {
-      // #1596 in filesystem.ts: alias pointing to same dev:ino directory matches workingPath
+      // Official 2.1.327 (#502): folderIdentity fallback is off by default for outside aliases
       expect(
         pathInWorkingPath(aliasDir, realDir, {
           caseFold: false,
           uncShapeParity: true,
+        }),
+      ).toBe(false)
+      // #1596 in filesystem.ts: explicit folderIdentity: true matches alias pointing to same dev:ino directory
+      expect(
+        pathInWorkingPath(aliasDir, realDir, {
+          caseFold: false,
+          uncShapeParity: true,
+          folderIdentity: true,
         }),
       ).toBe(true)
       expect(
         pathInWorkingPath(join(aliasDir, 'src', 'index.ts'), realDir, {
           caseFold: false,
           uncShapeParity: true,
+          folderIdentity: true,
         }),
       ).toBe(true)
 
-      // Through pathInAllowedWorkingPath & pathInOutsideReadFenceWorkingPath
-      const ctx = {
+      // Through pathInAllowedWorkingPath & pathInOutsideReadFenceWorkingPath:
+      // realDir alone rejects an outside alias spelling under 2.1.327 (#502),
+      // while registering aliasDir expands to [aliasDir, realDir] until held as named.
+      const realOnlyCtx = {
         ...getEmptyToolPermissionContext(),
         additionalWorkingDirectories: new Map([
           [realDir, { path: realDir, source: 'session' as const }],
         ]),
       }
       expect(
-        pathInAllowedWorkingPath(join(aliasDir, 'src', 'index.ts'), ctx),
+        pathInAllowedWorkingPath(
+          join(aliasDir, 'src', 'index.ts'),
+          realOnlyCtx,
+        ),
+      ).toBe(false)
+      expect(
+        pathInAllowedWorkingPath(join(realDir, 'src', 'index.ts'), realOnlyCtx),
+      ).toBe(true)
+
+      const aliasCtx = {
+        ...getEmptyToolPermissionContext(),
+        additionalWorkingDirectories: new Map([
+          [aliasDir, { path: aliasDir, source: 'session' as const }],
+        ]),
+      }
+      expect(
+        pathInAllowedWorkingPath(join(aliasDir, 'src', 'index.ts'), aliasCtx),
       ).toBe(true)
       expect(
         pathInOutsideReadFenceWorkingPath(
           join(aliasDir, 'src', 'index.ts'),
-          ctx,
+          aliasCtx,
         ),
       ).toBe(true)
 
       // Symlink escaping outside realDir is still rejected
       expect(
-        pathInAllowedWorkingPath(join(escapeLink, 'secret.txt'), ctx),
+        pathInAllowedWorkingPath(join(escapeLink, 'secret.txt'), realOnlyCtx),
       ).toBe(false)
 
-      // #1496: when realDir is held as named, aliasDir MUST NOT match via inode/symlink expansion
+      // #1496: when realDir is held as named, aliasDir MUST NOT match even with folderIdentity: true
       holdWorkingDirPathAsNamed(realDir)
       expect(isWorkingDirPathHeldAsNamed(realDir)).toBe(true)
       expect(workingDirPathsForPermission(realDir)).toEqual([realDir])
@@ -292,18 +319,22 @@ describe('Deep wiring Group 1 (Commands / Agent / Artifact / Filesystem)', () =>
         pathInWorkingPath(aliasDir, realDir, {
           caseFold: false,
           uncShapeParity: true,
+          folderIdentity: true,
         }),
       ).toBe(false)
       expect(
         pathInWorkingPath(join(aliasDir, 'src', 'index.ts'), realDir, {
           caseFold: false,
           uncShapeParity: true,
+          folderIdentity: true,
         }),
       ).toBe(false)
       expect(
-        pathInAllowedWorkingPath(join(aliasDir, 'src', 'index.ts'), ctx, [
+        pathInAllowedWorkingPath(
           join(aliasDir, 'src', 'index.ts'),
-        ]),
+          realOnlyCtx,
+          [join(aliasDir, 'src', 'index.ts')],
+        ),
       ).toBe(false)
 
       // #1596 in windowsPaths.ts: shouldSkipWhereCandidateAsCwdShadow catches aliased cwd via dev:ino

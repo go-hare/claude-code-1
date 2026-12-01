@@ -13,8 +13,9 @@ import * as os from 'node:os'
 import * as fsp from 'node:fs/promises'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 
-// Snapshot + flag-gate (default OFF) so siblings keep real config home and
-// sanitizeCloudRegion even if this mock is last-write-wins.
+// Snapshot real envUtils before mocking, install only during this suite,
+// and restore the pre-mock snapshot in afterAll so co-running suites keep
+// the real memoized getClaudeConfigHomeDir (including its .cache proxy).
 let tmpDir = ''
 let useMockForCacheStats = false
 const realEnvUtils = await import('src/utils/envUtils.js')
@@ -24,24 +25,25 @@ const realGetClaudeConfigHomeDir = envUtilsSnap.getClaudeConfigHomeDir as ((
 ) => string) & {
   cache?: { clear?: () => void; get?: (k: unknown) => unknown }
 }
-mock.module('src/utils/envUtils.js', () => ({
-  ...envUtilsSnap,
-  getClaudeConfigHomeDir: Object.assign(
-    () => (useMockForCacheStats ? tmpDir : realGetClaudeConfigHomeDir()),
-    {
-      cache: {
-        clear: () => realGetClaudeConfigHomeDir.cache?.clear?.(),
-        get: (k: unknown) => realGetClaudeConfigHomeDir.cache?.get?.(k),
-      },
-    },
-  ),
-}))
 
 beforeAll(() => {
   useMockForCacheStats = true
+  mock.module('src/utils/envUtils.js', () => ({
+    ...envUtilsSnap,
+    getClaudeConfigHomeDir: Object.assign(
+      () => (useMockForCacheStats ? tmpDir : realGetClaudeConfigHomeDir()),
+      {
+        cache: {
+          clear: () => realGetClaudeConfigHomeDir.cache?.clear?.(),
+          get: (k: unknown) => realGetClaudeConfigHomeDir.cache?.get?.(k),
+        },
+      },
+    ),
+  }))
 })
 afterAll(() => {
   useMockForCacheStats = false
+  mock.module('src/utils/envUtils.js', () => ({ ...envUtilsSnap }))
 })
 
 import {

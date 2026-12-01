@@ -271,6 +271,7 @@ describe('Official 2.1.331 Wave 4 multi-host ALS isolation: GrowthBook, Auth, Ma
       delete process.env[key]
     }
     process.env.CLAUDE_CONFIG_DIR = await makeTempDir('als-w4-cfg-')
+    clearFrozenStartupEnvForTests()
     axiosHandle.useStubs = false
     axiosHandle.stubs.get = undefined
     axiosHandle.stubs.post = undefined

@@ -11,11 +11,19 @@ import {
   test,
 } from 'bun:test'
 
-const growthbookMock = {
-  getFeatureValue_CACHED_MAY_BE_STALE: mock((_k: string, d: unknown) => d),
-}
-mock.module('src/services/analytics/growthbook.ts', () => growthbookMock)
-mock.module('src/services/analytics/growthbook.js', () => growthbookMock)
+import * as realGrowthbook from 'src/services/analytics/growthbook.js'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+
+const growthbookSnap = snapshotModuleExports(realGrowthbook)
+const getFeatureValueMock = mock((_k: string, d: unknown) => d)
+mock.module('src/services/analytics/growthbook.ts', () => ({
+  ...growthbookSnap,
+  getFeatureValue_CACHED_MAY_BE_STALE: getFeatureValueMock,
+}))
+mock.module('src/services/analytics/growthbook.js', () => ({
+  ...growthbookSnap,
+  getFeatureValue_CACHED_MAY_BE_STALE: getFeatureValueMock,
+}))
 
 // The `undefined model` case falls through to getMainLoopModel(), so pin the
 // resolved model via env rather than mocking src/utils/model/model.js —
@@ -38,6 +46,12 @@ afterAll(() => {
   } else {
     process.env.ANTHROPIC_MODEL = savedAnthropicModel
   }
+  mock.module('src/services/analytics/growthbook.ts', () => ({
+    ...growthbookSnap,
+  }))
+  mock.module('src/services/analytics/growthbook.js', () => ({
+    ...growthbookSnap,
+  }))
 })
 
 afterEach(() => {
@@ -46,10 +60,8 @@ afterEach(() => {
   delete process.env.CLAUDE_CODE_SESSION_KIND
   delete process.env.CLAUDE_CODE_TODO_TOOLS_OPT_IN
   delete process.env.CLAUDE_CODE_BG_TAKEOVER
-  growthbookMock.getFeatureValue_CACHED_MAY_BE_STALE.mockClear()
-  growthbookMock.getFeatureValue_CACHED_MAY_BE_STALE.mockImplementation(
-    (_k: string, d: unknown) => d,
-  )
+  getFeatureValueMock.mockClear()
+  getFeatureValueMock.mockImplementation((_k: string, d: unknown) => d)
 })
 
 describe('modelMeetsTodoToolsDisabledFloor densable lCr/O_v', () => {
@@ -104,8 +116,8 @@ describe('isTodoToolsEnabledForModel densable uX', () => {
   })
 
   test('tengu_rosy_wren GB force-on', () => {
-    growthbookMock.getFeatureValue_CACHED_MAY_BE_STALE.mockImplementation(
-      (k: string, d: unknown) => (k === 'tengu_rosy_wren' ? true : d),
+    getFeatureValueMock.mockImplementation((k: string, d: unknown) =>
+      k === 'tengu_rosy_wren' ? true : d,
     )
     expect(isTodoToolsEnabledForModel('claude-opus-4-8')).toBe(true)
   })

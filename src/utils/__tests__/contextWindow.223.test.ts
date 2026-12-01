@@ -20,6 +20,7 @@ import {
 const savedDisable1m = process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
 const savedUnknown =
   process.env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT
+const savedMaxContext = process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS
 
 afterEach(() => {
   clearContextWindowEnforcementNoticesLatchForTests()
@@ -33,6 +34,11 @@ afterEach(() => {
   } else {
     process.env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT =
       savedUnknown
+  }
+  if (savedMaxContext === undefined) {
+    delete process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS
+  } else {
+    process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = savedMaxContext
   }
 })
 
@@ -70,11 +76,16 @@ describe('densable 2.1.223 #16 DISABLE_1M all native 1M', () => {
 })
 
 describe('densable 2.1.223 #17 unknown model window enforcement', () => {
-  test('unrecognized id is held to 200K', () => {
+  test('unrecognized id assumes 1M by default (2.1.323 #2167) and clamps to 200K under DISABLE_1M', () => {
     delete process.env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT
+    delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
+    delete process.env.CLAUDE_CODE_MAX_CONTEXT_TOKENS
     expect(isRecognizedModelForWindowEnforcement('totally-unknown-xyz')).toBe(
       false,
     )
+    expect(getContextWindowForModel('totally-unknown-xyz')).toBe(1_000_000)
+
+    process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1'
     expect(getContextWindowForModel('totally-unknown-xyz')).toBe(200_000)
   })
 

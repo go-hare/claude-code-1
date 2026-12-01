@@ -15,12 +15,16 @@ describe('densable shell cwd recovery copy (236 #4)', () => {
     )
   })
 
-  test('Shell.ts fails the command only when recoveredIdx > 0', () => {
+  test('Shell.ts fails with reissue copy after deleted-cwd recovery (2.1.325 #2267 supersedes recoveredIdx > 0)', () => {
     const src = readFileSync(join(import.meta.dir, '../Shell.ts'), 'utf8')
-    expect(src).toContain('shellCwdRecoveredReissueMessage(cwd, recovered)')
-    expect(src).toContain('if (recoveredIdx > 0)')
-    const idx = src.indexOf('if (recoveredIdx > 0)')
-    const msg = src.indexOf('shellCwdRecoveredReissueMessage', idx)
-    expect(msg).toBeGreaterThan(idx)
+    expect(src).toContain('if (agentWorktree && recoveredIdx === 0)')
+    expect(src).toContain('setScopedCwd(recovered)')
+    expect(src).toContain(
+      'return createFailedCommand(shellCwdRecoveredReissueMessage(cwd, recovered))',
+    )
+    const setIdx = src.indexOf('setScopedCwd(recovered)')
+    const msg = src.indexOf('shellCwdRecoveredReissueMessage', setIdx)
+    expect(setIdx).toBeGreaterThan(-1)
+    expect(msg).toBeGreaterThan(setIdx)
   })
 })

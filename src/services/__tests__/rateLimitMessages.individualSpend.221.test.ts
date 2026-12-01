@@ -5,6 +5,7 @@
  * auth mocks are process-global and poison co-running suites.
  */
 import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
+import { getIsInteractive, setIsInteractive } from 'src/bootstrap/state.js'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 import type { ClaudeAILimits } from '../claudeAiLimits.js'
 import * as realAuth from 'src/utils/auth.js'
@@ -140,14 +141,31 @@ describe('getRateLimitErrorMessage densable 2.1.221 individual spend', () => {
       "You've hit your channel's monthly spend limit · an org owner or channel manager can raise it in the channel's Claude settings",
     )
 
-    expect(
-      getRateLimitErrorMessage(
-        rejected({
-          rateLimitType: 'seven_day_overage_included',
-        }),
-        'claude-fable-5',
-      ),
-    ).toBe("You've hit your Fable limit")
+    const prevInteractive = getIsInteractive()
+    try {
+      setIsInteractive(true)
+      expect(
+        getRateLimitErrorMessage(
+          rejected({
+            rateLimitType: 'seven_day_overage_included',
+          }),
+          'claude-fable-5',
+        ),
+      ).toBe("You've hit your Fable limit")
+
+      // Official 2.1.323 (#2106, #2162): non-interactive sessions append continuation guidance.
+      setIsInteractive(false)
+      expect(
+        getRateLimitErrorMessage(
+          rejected({
+            rateLimitType: 'seven_day_overage_included',
+          }),
+          'claude-fable-5',
+        ),
+      ).toBe("You've hit your Fable limit · Switch models to keep working.")
+    } finally {
+      setIsInteractive(prevInteractive)
+    }
 
     expect(
       getRateLimitErrorMessage(

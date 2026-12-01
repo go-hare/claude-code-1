@@ -2,17 +2,24 @@
  * densable 2.1.289 inbound serve leftover — gold `fqo`/`gqo`/`tr`/`Qo`/`cn`/`V`.
  * Print Host inbound of these subtypes stays reject.
  */
-import { describe, expect, test } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { debugMock } from '../../../../tests/mocks/debug.js'
-import { analyticsMock } from '../../../../tests/mocks/analytics.js'
-import { mock } from 'bun:test'
+import {
+  analyticsMock,
+  restoreAnalyticsMock,
+} from '../../../../tests/mocks/analytics.js'
 
 mock.module('src/utils/debug.ts', debugMock)
 mock.module('src/utils/debug.js', debugMock)
 mock.module('src/services/analytics/index.js', analyticsMock)
 mock.module('src/services/analytics/index.ts', analyticsMock)
+
+afterAll(() => {
+  mock.module('src/services/analytics/index.js', restoreAnalyticsMock)
+  mock.module('src/services/analytics/index.ts', restoreAnalyticsMock)
+})
 
 import {
   bindServedChannel,

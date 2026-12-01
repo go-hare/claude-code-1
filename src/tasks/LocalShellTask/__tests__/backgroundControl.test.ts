@@ -117,6 +117,7 @@ mock.module('src/tasks/LocalAgentTask/LocalAgentTask.js', localAgentTaskMock)
 
 function mainSessionTaskMock() {
   return {
+    ...mainSessionSnap,
     isMainSessionTask: (task: unknown): boolean =>
       typeof task === 'object' &&
       task !== null &&

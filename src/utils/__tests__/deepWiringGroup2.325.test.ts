@@ -416,9 +416,14 @@ describe('Deep Wiring Group 2: Compact / Settings / Config / REPL Notifications'
       unsub()
     }
 
-    // Verify REPL.tsx mounts useRemoteSettingsNotification
+    // Verify REPL.tsx wires useReplStartupAndNotices which mounts useRemoteSettingsNotification
     const replSrc = readFileSync(join(srcRoot, 'screens/REPL.tsx'), 'utf8')
-    expect(replSrc).toContain('useRemoteSettingsNotification()')
+    const startupNoticesSrc = readFileSync(
+      join(srcRoot, 'screens/repl/useReplStartupAndNotices.ts'),
+      'utf8',
+    )
+    expect(replSrc).toContain('useReplStartupAndNotices(')
+    expect(startupNoticesSrc).toContain('useRemoteSettingsNotification()')
   })
 
   test('#1479: useFastModeNotification surfaces Opus 4.8 fast mode deprecation notice when enabled', () => {
@@ -476,9 +481,16 @@ describe('Deep Wiring Group 2: Compact / Settings / Config / REPL Notifications'
       ),
     ).toBe(false)
 
-    // Verify REPL.tsx passes mainLoopModel into useFastModeNotification
+    // Verify REPL.tsx wires useReplStartupAndNotices which passes mainLoopModel into useFastModeNotification
     const replSrc = readFileSync(join(srcRoot, 'screens/REPL.tsx'), 'utf8')
-    expect(replSrc).toContain('useFastModeNotification(mainLoopModel)')
+    const startupNoticesSrc = readFileSync(
+      join(srcRoot, 'screens/repl/useReplStartupAndNotices.ts'),
+      'utf8',
+    )
+    expect(replSrc).toContain('useReplStartupAndNotices(')
+    expect(startupNoticesSrc).toContain(
+      'useFastModeNotification(mainLoopModel)',
+    )
   })
 
   test('#1657 / #1662 / #1661: config.ts flags close full read/write loop in production path', async () => {

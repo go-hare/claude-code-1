@@ -15,9 +15,15 @@ mock.module('src/utils/log.ts', logMock)
 mock.module('src/utils/debug.ts', debugMock)
 globalThis.MACRO = { VERSION: '2.1.289' }
 for (const key of Object.keys(process.env)) {
-  if (key.startsWith('CLAUDE_CODE_USE_') || key.startsWith('ANTHROPIC_DEFAULT_')) delete process.env[key]
+  if (
+    key.startsWith('CLAUDE_CODE_USE_') ||
+    key.startsWith('ANTHROPIC_')
+  ) {
+    delete process.env[key]
+  }
 }
 delete process.env.CLAUDE_CODE_EFFORT_LEVEL
+delete process.env.CLAUDE_CODE_SKIP_BOOTSTRAP
 delete process.env.USER_TYPE
 const realConfig = { ...await import('src/utils/config.ts') }
 let config = { oauthAccount: { organizationUuid: 'org-a' }, firstStartVersion: '2.1.289' }

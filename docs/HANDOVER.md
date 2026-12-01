@@ -48,20 +48,20 @@ ACP、微信集成等）。
 
 | 指标 | 数值 |
 |------|------|
-| TS/TSX 文件数（src + packages，排除 node_modules/dist） | **7,437** |
-| 总行数 | **2,210,731** |
-| 测试文件数（`*.test/spec.ts(x)`，含 `tests/`） | **3,102** |
-| 测试代码行数 | **637,392** |
-| workspace packages | **25 个**（17 个源码包，含 `packages/win-sandbox-native` + 8 个 `@go-hare/claude-code-<platform>` 产物包；原 `packages/builtin-tools` / `agent-tools` / `mcp-client` 已回收至 `src/`，`packages/* → src/` 静态与动态反向引用均为 **0**） |
+| TS/TSX 文件数（src + packages，排除 node_modules/dist） | **7,458** |
+| 总行数 | **2,213,330** |
+| 测试文件数（`*.test/spec.ts(x)`，含 `tests/` 与 `scripts/__tests__/`） | **3,107** |
+| 测试代码行数 | **639,702** |
+| workspace packages | **25 个**（17 个源码包，含 `packages/win-sandbox-native` + 8 个 `@go-hare/claude-code-<platform>` 产物包；原 `packages/builtin-tools` / `agent-tools` / `mcp-client` 已回收至 `src/`，`packages/* → src/` 静态与动态反向引用均为 **0**，并由 `bun run check:arch` 在 CI 锁死） |
 
 ### 1.3 最大的几个文件（2026-11-30 实测，排除测试文件）
 
-> 原先 4,100–13,000 行的第一、二、三批巨石业务文件均已完成模块化拆分为薄入口 + 无环子目录，当前全库已无 5,000+ 行文件，且 15 大核心子域内部静态值循环依赖全部归零（**0 SCC**）。
+> 原先 3,500–13,000 行的第一、二、三批巨石业务文件及 `bootstrap/state.ts` 均已完成模块化拆分为薄入口 + 无环子目录，当前全库已无 5,000+ 行文件，17 大核心子域内部静态值循环依赖全部归零（**0 SCC**），且 `{utils,services} → src/cli` 与非 UI `{utils,services}/*.ts → src/components` 向上倒挂均为 **0**（均由 `scripts/check-architecture.ts` 接入 CI 强制守卫）。
 
 | 行数 | 文件 | 说明 |
 |------|------|------|
 | 4,767 | `src/utils/bash/bashParser.ts` | Bash 命令 AST 解析（权限前缀匹配用） |
-| 4,667 | `packages/@ant/computer-use-mcp/src/toolCalls.ts` | Computer Use MCP 工具调用分发 |
+| 4,671 | `packages/@ant/computer-use-mcp/src/toolCalls.ts` | Computer Use MCP 工具调用分发 |
 | 4,660 | `src/utils/bash/ast.ts` | Bash AST 类型与遍历器 |
 | 4,629 | `packages/@ant/ink/src/core/ink.tsx` | Ink 终端渲染核心引擎 |
 | 4,544 | `src/utils/storageV5/digestLog.ts` | StorageV5 摘要日志与并发一致性 |
@@ -74,7 +74,7 @@ ACP、微信集成等）。
 已拆分的核心入口（薄入口 + 无环子模块目录）：
 - 第一梯队（6k–8k）：`src/main.tsx`（382 行 → `src/cli/commands/` + `src/cli/main/`）、`src/cli/cloudSession.ts`（202 行 → `src/cli/cloudSession/`）、`src/screens/AgentView.tsx`（302 行 → `src/screens/agentView/`）、`src/utils/attachments.ts`（732 行 → `src/utils/attachments/`）、`src/utils/permissions/permissions.ts`（201 行 → `src/utils/permissions/`）
 - 第二梯队（4.9k–5.9k）：`src/components/Settings/Config.tsx`（848 行 → `src/components/Settings/config/`）、`src/components/PromptInput/PromptInput.tsx`（921 行 → `src/components/PromptInput/promptInput/`）、`src/tools/BashTool/bashPermissions.ts`（57 行 → `src/tools/BashTool/bashPermissions/`）、`src/utils/worktree.ts`（96 行 → `src/utils/worktree/`）、`src/utils/plugins/marketplaceManager.ts`（571 行 → `src/utils/plugins/marketplace/`）、`src/utils/plugins/pluginLoader.ts`（49 行 → `src/utils/plugins/loader/`）、`src/bridge/bridgeMain.ts`（49 行 → `src/bridge/main/`）
-- 第三梯队（4.1k–4.7k）：`src/utils/auth.ts`（118 行 → `src/utils/auth/`）、`src/services/mcp/auth.ts`（68 行 → `src/services/mcp/auth/`）、`src/utils/permissions/filesystem.ts`（85 行 → `src/utils/permissions/filesystem/`）、`src/utils/collapseReadSearch.ts`（107 行 → `src/utils/collapseReadSearch/`）、`src/utils/config.ts`（111 行 → `src/utils/config/`）、`src/QueryEngine.ts`（438 行 → `src/queryEngine/`）
+- 第三梯队（3.5k–4.7k）：`src/utils/auth.ts`（118 行 → `src/utils/auth/`）、`src/services/mcp/auth.ts`（68 行 → `src/services/mcp/auth/`）、`src/utils/permissions/filesystem.ts`（85 行 → `src/utils/permissions/filesystem/`）、`src/utils/collapseReadSearch.ts`（107 行 → `src/utils/collapseReadSearch/`）、`src/utils/config.ts`（111 行 → `src/utils/config/`）、`src/QueryEngine.ts`（438 行 → `src/queryEngine/`）、`src/bootstrap/state.ts`（90 行 → `src/bootstrap/state/`）
 - 历史大入口：`src/screens/REPL.tsx`（2,388 行 → `src/screens/repl/`）、`src/query.ts`（2,107 行 → `src/query/`）、`src/cli/print.ts`（1,403 行 → `src/cli/print/`）、`src/services/api/claude.ts`（1,333 行 → `src/services/api/claude/`）、`src/utils/sessionStorage.ts`（323 行 → `src/utils/sessionStorage/`）、`src/utils/messages.ts`（247 行 → `src/utils/messages/`）、`src/utils/hooks.ts`（169 行 → `src/utils/hooks/`）
 
 > 交接建议：`src/query.ts`（2,107 行）+ `src/query/` 仍是全项目**信息密度最高**的模块。读懂它 = 读懂 70% 的运行逻辑。
@@ -651,7 +651,7 @@ Bedrock / Vertex / Foundry / anthropicAws / mantle / gateway **没有独立适�
 
 ### 5.10 认证
 
-主模块 `src/utils/auth.ts`（~4,713 行）。
+主入口 `src/utils/auth.ts`（118 行薄门面 → `src/utils/auth/` 无环子模块目录）。
 
 | 模式 | 判定 | wire 鉴权 |
 |------|------|-----------|
@@ -2084,12 +2084,15 @@ include：`src/**`、`packages/**`；exclude：`node_modules`、RCS web UI
 
 ### 13.7 CI 现状
 
-已恢复 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 `push` / `pull_request` 到 `main` 以及 `workflow_dispatch` 时使用锁定版本 `bun 1.3.11` 自动执行：
-1. `bun run typecheck`（`NODE_OPTIONS=--max-old-space-size=8192`）
-2. `bun run check:ci`（`biome ci .`）
-3. `bun run docs:check --quiet`
-4. `bun run build && bun run check:bundle`
-5. 目录隔离的核心单测与集成测试门禁（复用预构建的 `dist/cli.js`，避免重复构建与单进程全量 `bun test` 的 Bun 进程全局 `mock.module` 跨目录污染）
+已恢复 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 `push` / `pull_request` 到 `main` 以及 `workflow_dispatch` 时使用锁定版本 `bun 1.3.11` 并行执行两大 job：
+- **静态门禁 & 构建（`checks`）**：
+  1. `bun run typecheck`（`NODE_OPTIONS=--max-old-space-size=6144`）+ `bun run typecheck:scripts` + `packages/acp-link` typecheck
+  2. `bun run check:ci`（`biome ci .`）
+  3. `bun run docs:check --quiet`（文档引用 + Feature Flag 同步校验）
+  4. `bun run check:arch && bun run check:mocks`（5 项永久架构红线 + AST 部分 mock / 假恢复护栏）
+  5. `bun run build && bun run check:bundle` + `bun run test:ci --dry-run --total-shards=4`
+- **4 路并行全库测试（`test` matrix `shard: [1, 2, 3, 4]`）**：
+  - `bun run test:ci --shard=${{ matrix.shard }}/4`（`scripts/run-ci-tests.ts` 动态发现全部 **3,107** 个测试文件并按子系统隔离为 **116** 个独立 Bun 进程批次，100% 全库覆盖，避免进程全局 `mock.module` 跨目录污染）
 
 ### 13.8 已删除的失效 npm scripts
 
@@ -2105,7 +2108,11 @@ include：`src/**`、`packages/**`；exclude：`node_modules`、RCS web UI
 | `dev.ts` | dev 启动器：`-d` MACRO + `--feature` flags |
 | `dev-debug.ts` | 带 `BUN_INSPECT` 的 dev |
 | `publish.ts` | 原生编译 + 发布流水线 |
-| `check-bundle-integrity.ts` | 产物完整性校验 |
+| `check-architecture.ts` | 永久架构适应度门禁（`bun run check:arch`，5 项红线 + 动态上行棘轮） |
+| `check-partial-mocks.ts` | AST 部分 mock & `afterAll` 假恢复门禁（`bun run check:mocks`） |
+| `check-bundle-integrity.ts` | 产物完整性校验（`bun run check:bundle`） |
+| `docs-check.ts` | 文档路径/行号 + Feature Flag 同步校验（`bun run docs:check`） |
+| `run-ci-tests.ts` | 100% 全库隔离测试分片执行器（`bun run test:ci --shard=1..4/4`） |
 | `rcs.ts` / `rcs-ccb.sh` | RCS 启动 |
 | `postinstall.cjs` | 安装后钩子 |
 | `dump-prompt.ts` | 导出 system prompt |
@@ -2217,9 +2224,9 @@ docs/upstream-extraction/v2.1.238/
 | `AGENTS.md` | 已改为指向 `CLAUDE.md` 的单源指针，不再保存副本 |
 | feature 数量 | **46** 个默认 ON（唯一来源 `scripts/defines.ts` 的 `DEFAULT_BUILD_FEATURES`） |
 | MCP OAuth | 完整上游客户端（`src/services/mcp/auth.ts`） |
-| 集成测试数 | **6 个**（`tests/integration/`）；全库测试文件 **3,113 个** |
+| 集成测试数 | **6 个**（`tests/integration/`）；全库测试文件 **3,107 个**（100% 接入 CI 4 路 116 批次分片） |
 | workspace 包数 | **25 个**（17 个源码包，含 `packages/win-sandbox-native` + 8 个 `@go-hare/claude-code-<platform>` 产物包；原 `packages/builtin-tools` / `agent-tools` / `mcp-client` 已回收至 `src/`） |
-| CI workflows | **已恢复** [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)（`typecheck` + `biome ci` + `docs:check` + `build && check:bundle` + 目录隔离测试门禁） |
+| CI workflows | **已恢复并升级** [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)（静态门禁 job：`typecheck` + `typecheck:scripts` + `biome ci` + `docs:check` + `check:arch` + `check:mocks` + `build && check:bundle`；并行 4 路 `test` matrix 100% 全库隔离分片） |
 | `bun run health` / `test:production` | 已从 `package.json` 彻底移除 |
 
 ### 15.2 当前主线基线（2026-11-29 / `2.7.311`）

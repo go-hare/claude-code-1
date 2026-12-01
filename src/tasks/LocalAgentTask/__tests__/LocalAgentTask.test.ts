@@ -109,6 +109,7 @@ afterAll(() => {
   mock.module('src/utils/messageQueueManager.js', () => ({ ...mqmSnap }))
   mock.module('src/utils/sessionStorage.js', () => ({ ...sessionStorageSnap }))
   mock.module('src/utils/sdkEventQueue.js', () => ({ ...sdkEventQueueSnap }))
+  mock.module('src/constants/xml.js', () => ({ ...xmlSnap }))
 })
 
 mock.module('src/services/PromptSuggestion/speculation.js', speculationMock)
@@ -135,6 +136,8 @@ mock.module('src/utils/sdkEventQueue.js', () => ({
   enqueueSdkEvent: noop,
 }))
 
+const realXml = await import('src/constants/xml.js')
+const xmlSnap = snapshotModuleExports(realXml)
 mock.module('src/constants/xml.js', () =>
   xmlMock({
     TASK_NOTIFICATION_TAG: 'task_notification',

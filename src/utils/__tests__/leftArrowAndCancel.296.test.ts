@@ -10,6 +10,22 @@ describe('2.1.292-2.1.296 REPL / LeftArrow / Cancel / Config / PromptInput', () 
     join(import.meta.dir, '../../screens/REPL.tsx'),
     'utf8',
   )
+  const lifecycleSrc = readFileSync(
+    join(import.meta.dir, '../../screens/repl/useReplSessionLifecycle.tsx'),
+    'utf8',
+  )
+  const cancelQueueSrc = readFileSync(
+    join(import.meta.dir, '../../screens/repl/useReplCancelAndQueue.ts'),
+    'utf8',
+  )
+  const toolUseContextSrc = readFileSync(
+    join(import.meta.dir, '../../screens/repl/useReplToolUseContext.ts'),
+    'utf8',
+  )
+  const leftArrowSrc = readFileSync(
+    join(import.meta.dir, '../../screens/repl/useReplLeftArrowAgents.ts'),
+    'utf8',
+  )
   const turnSrc = readFileSync(
     join(import.meta.dir, '../../screens/repl/runReplTurn.ts'),
     'utf8',
@@ -22,8 +38,8 @@ describe('2.1.292-2.1.296 REPL / LeftArrow / Cancel / Config / PromptInput', () 
   const promptSrc = readPromptInputSourceTree()
 
   test('#211 /resume restores plan mode via preparePlanModeRestoreOnInteractiveResume', () => {
-    expect(replSrc).toContain('preparePlanModeRestoreOnInteractiveResume')
-    expect(replSrc).toContain('applyInteractivePlanModeRestore')
+    expect(lifecycleSrc).toContain('preparePlanModeRestoreOnInteractiveResume')
+    expect(lifecycleSrc).toContain('applyInteractivePlanModeRestore')
   })
 
   test('#223 takePendingPastes wired from REPL to PromptInput dispatchPasteEvent', () => {
@@ -40,20 +56,22 @@ describe('2.1.292-2.1.296 REPL / LeftArrow / Cancel / Config / PromptInput', () 
     expect(LEFT_ARROW_STOPPED_TURN_TOAST).toBe(
       'Backgrounding cancelled — the turn was stopped.',
     )
-    expect(replSrc).toContain('LEFT_ARROW_STOPPED_TURN_TOAST')
-    expect(turnSrc).toContain("abortController.signal.reason !== 'background'")
+    expect(cancelQueueSrc).toContain('LEFT_ARROW_STOPPED_TURN_TOAST')
+    expect(turnSrc).toContain(
+      "getAbortReasonMessage(abortController.signal.reason) !== 'background'",
+    )
     expect(turnSrc).toContain('LEFT_ARROW_STOPPED_TURN_TOAST')
   })
 
   test('#378 typed draft cancels defer-arm at loop_top so Claude keeps working in foreground', () => {
-    expect(replSrc).toContain('tengu_defer_boundary_cancelled_draft')
-    expect(replSrc).toContain('LEFT_ARROW_IHT_DRAFT_TOAST')
+    expect(toolUseContextSrc).toContain('tengu_defer_boundary_cancelled_draft')
+    expect(toolUseContextSrc).toContain('LEFT_ARROW_IHT_DRAFT_TOAST')
   })
 
   test('#456 Esc at idle prompt activates on pending /loop wakeup while Ctrl+C leaves it alone', () => {
     expect(cancelSrc).toContain('hasPendingLoopWakeup')
     expect(cancelSrc).toContain(
-      'isQuotaAutoResumeEscTarget ||\n      hasPendingLoopWakeup',
+      'isQuotaAutoResumeEscTarget ||\n      (hasPendingLoopWakeup && !inputValue)',
     )
   })
 
@@ -62,15 +80,18 @@ describe('2.1.292-2.1.296 REPL / LeftArrow / Cancel / Config / PromptInput', () 
       join(import.meta.dir, '../../hooks/useQueueProcessor.ts'),
       'utf8',
     )
-    expect(replSrc).toContain('handOverInFlight.setState(() => true)')
-    expect(replSrc).toContain('handOverInFlight.setState(() => false)')
+    expect(leftArrowSrc).toContain('handOverInFlight.setState(() => true)')
+    expect(leftArrowSrc).toContain('handOverInFlight.setState(() => false)')
     expect(queueSrc).toContain(
       'if (handover || handOverInFlight.getSnapshot()) return',
+    )
+    expect(leftArrowSrc).not.toContain(
+      'leftArrowToAgentsFired.current || leftArrowDeferRef.current !== null || leftArrowConfirmOpenRef.current',
     )
     expect(replSrc).not.toContain(
       'leftArrowToAgentsFired.current || leftArrowDeferRef.current !== null || leftArrowConfirmOpenRef.current',
     )
-    expect(replSrc).toContain("lateAc.abort('background')")
-    expect(replSrc).toContain('addToHistory(qCmd.historyEntry)')
+    expect(leftArrowSrc).toContain("lateAc.abort('background')")
+    expect(leftArrowSrc).toContain('addToHistory(qCmd.historyEntry)')
   })
 })

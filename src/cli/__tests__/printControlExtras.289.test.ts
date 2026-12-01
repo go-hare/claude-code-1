@@ -2484,6 +2484,17 @@ describe('densable 2.1.289 print extras unique English', () => {
     )
 
     const { mock } = await import('bun:test')
+    const { snapshotModuleExports } = await import(
+      '../../../tests/mocks/settings.js'
+    )
+    const realUltrareviewEnabled = await import(
+      '../../commands/review/ultrareviewEnabled.js'
+    )
+    const ultrareviewEnabledSnap = snapshotModuleExports(realUltrareviewEnabled)
+    const realReviewRemote = await import(
+      '../../commands/review/reviewRemote.js'
+    )
+    const reviewRemoteSnap = snapshotModuleExports(realReviewRemote)
     const launchRemoteReview = mock(
       async (
         _args: string,
@@ -2500,68 +2511,89 @@ describe('densable 2.1.289 print extras unique English', () => {
       billingNote: 'note',
     }))
     mock.module('../../commands/review/ultrareviewEnabled.ts', () => ({
+      ...ultrareviewEnabledSnap,
       isUltrareviewEnabled: () => true,
     }))
     mock.module('../../commands/review/reviewRemote.ts', () => ({
+      ...reviewRemoteSnap,
       checkOverageGate,
       launchRemoteReview,
     }))
     mock.module('src/commands/review/ultrareviewEnabled.js', () => ({
+      ...ultrareviewEnabledSnap,
       isUltrareviewEnabled: () => true,
     }))
     mock.module('src/commands/review/reviewRemote.js', () => ({
+      ...reviewRemoteSnap,
       checkOverageGate,
       launchRemoteReview,
     }))
 
-    const successes: unknown[] = []
-    const errors: string[] = []
-    const fallbackCtx = {
-      getAppState: () => ({}),
-      setAppState: () => {},
-      abortController: new AbortController(),
-      options: { tools: [] },
-    }
-    const deps = {
-      getMcpClients: () => [] as Array<{ name: string; type: string }>,
-      getPermissionContext: () => null,
-      setPromptSuggestionEnabled: () => {},
-      sendSuccess: (r?: Record<string, unknown>) => successes.push(r ?? {}),
-      sendError: (e: string) => errors.push(e),
-      defer: (work: () => void | Promise<void>) => {
-        void work()
-      },
-      errorMessage: (err: unknown) => String(err),
-      getToolUseContext: () => fallbackCtx,
-    }
-    expect(dispatchPrintControlExtra('ultrareview_launch', {}, deps)).toBe(true)
-    for (let i = 0; i < 40 && successes.length === 0; i++) {
-      await new Promise(resolve => setTimeout(resolve, 25))
-    }
-    expect(errors).toEqual([])
-    expect(launchRemoteReview).toHaveBeenCalled()
-    expect(successes).toEqual([
-      {
-        status: 'launched',
-        message: 'cloud review launched',
-        billingNote: 'note',
-      },
-    ])
+    try {
+      const successes: unknown[] = []
+      const errors: string[] = []
+      const fallbackCtx = {
+        getAppState: () => ({}),
+        setAppState: () => {},
+        abortController: new AbortController(),
+        options: { tools: [] },
+      }
+      const deps = {
+        getMcpClients: () => [] as Array<{ name: string; type: string }>,
+        getPermissionContext: () => null,
+        setPromptSuggestionEnabled: () => {},
+        sendSuccess: (r?: Record<string, unknown>) => successes.push(r ?? {}),
+        sendError: (e: string) => errors.push(e),
+        defer: (work: () => void | Promise<void>) => {
+          void work()
+        },
+        errorMessage: (err: unknown) => String(err),
+        getToolUseContext: () => fallbackCtx,
+      }
+      expect(dispatchPrintControlExtra('ultrareview_launch', {}, deps)).toBe(
+        true,
+      )
+      for (let i = 0; i < 40 && successes.length === 0; i++) {
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      expect(errors).toEqual([])
+      expect(launchRemoteReview).toHaveBeenCalled()
+      expect(successes).toEqual([
+        {
+          status: 'launched',
+          message: 'cloud review launched',
+          billingNote: 'note',
+        },
+      ])
 
-    successes.length = 0
-    const missing = {
-      ...deps,
-      getToolUseContext: undefined,
+      successes.length = 0
+      const missing = {
+        ...deps,
+        getToolUseContext: undefined,
+      }
+      expect(dispatchPrintControlExtra('ultrareview_launch', {}, missing)).toBe(
+        true,
+      )
+      for (let i = 0; i < 40 && successes.length === 0; i++) {
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      expect(successes).toEqual([
+        { status: 'error', message: ULTRAREVIEW_LAUNCH_FAILED },
+      ])
+    } finally {
+      mock.module('../../commands/review/ultrareviewEnabled.ts', () => ({
+        ...ultrareviewEnabledSnap,
+      }))
+      mock.module('../../commands/review/reviewRemote.ts', () => ({
+        ...reviewRemoteSnap,
+      }))
+      mock.module('src/commands/review/ultrareviewEnabled.js', () => ({
+        ...ultrareviewEnabledSnap,
+      }))
+      mock.module('src/commands/review/reviewRemote.js', () => ({
+        ...reviewRemoteSnap,
+      }))
     }
-    expect(dispatchPrintControlExtra('ultrareview_launch', {}, missing)).toBe(
-      true,
-    )
-    for (let i = 0; i < 40 && successes.length === 0; i++) {
-      await new Promise(resolve => setTimeout(resolve, 25))
-    }
-    expect(successes).toEqual([
-      { status: 'error', message: ULTRAREVIEW_LAUNCH_FAILED },
-    ])
   })
 
   test('list_directory linux analog unique English classes and Darwin readdir', async () => {

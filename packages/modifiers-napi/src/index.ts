@@ -45,6 +45,11 @@ export async function prewarm(): Promise<void> {
   await loadFFI()
 }
 
+export function _resetForTesting(): void {
+  cgEventSourceFlagsState = null
+  ffiLoadAttempted = false
+}
+
 export function isModifierPressed(modifier: string): boolean {
   if (process.platform !== 'darwin') {
     return false

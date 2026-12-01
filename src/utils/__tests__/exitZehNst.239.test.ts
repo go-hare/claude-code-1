@@ -6,16 +6,19 @@ const root = join(import.meta.dir, '../../..')
 
 describe('exit / pke densable nst·Zeh·isRunning wiring (239)', () => {
   test('wZt uses Jeh + isRunning; wO0 uses Zeh; $To finishExit uses nst', () => {
-    const repl = readFileSync(join(root, 'src/screens/REPL.tsx'), 'utf8')
-    expect(repl).toContain('listExitBackgroundItems')
-    expect(repl).toContain('queryGuard.isRunning')
-    expect(repl).toContain('exitPromptShutdown')
+    const replLifecycle = readFileSync(
+      join(root, 'src/screens/repl/useReplSessionLifecycle.tsx'),
+      'utf8',
+    )
+    expect(replLifecycle).toContain('listExitBackgroundItems')
+    expect(replLifecycle).toContain('queryGuard.isRunning')
+    expect(replLifecycle).toContain('exitPromptShutdown')
     // densable wZt: no onBeforeExit (iwg only from wO0/TTc) — must NOT latch
     // shutting-down before ExitFlow confirm.
-    expect(repl).not.toContain(
+    expect(replLifecycle).not.toContain(
       "onBeforeExit={() => setPke({ kind: 'shutting-down' })}",
     )
-    expect(repl).not.toMatch(
+    expect(replLifecycle).not.toMatch(
       /getIsResponseStreaming=\{\(\) => queryGuard\.isActive\}/,
     )
 

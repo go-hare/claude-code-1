@@ -163,7 +163,21 @@ beforeAll(() => {
   })
 })
 
+const MODEL_ENV_KEYS = [
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+] as const
+const savedModelEnv: Partial<
+  Record<(typeof MODEL_ENV_KEYS)[number], string | undefined>
+> = {}
+
 beforeEach(() => {
+  for (const key of MODEL_ENV_KEYS) {
+    savedModelEnv[key] = process.env[key]
+    delete process.env[key]
+  }
   mock.module('../../services/analytics/index.ts', analyticsMock)
   mock.module('../../services/analytics/index.js', analyticsMock)
   mock.module('src/services/analytics/index.ts', analyticsMock)
@@ -172,6 +186,14 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  for (const key of MODEL_ENV_KEYS) {
+    const prev = savedModelEnv[key]
+    if (prev === undefined) {
+      delete process.env[key]
+    } else {
+      process.env[key] = prev
+    }
+  }
   analyticsEvents.length = 0
 })
 

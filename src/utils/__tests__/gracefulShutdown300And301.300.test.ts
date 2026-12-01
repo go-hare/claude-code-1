@@ -1,6 +1,11 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+
+const realProxy = await import('../proxy.js')
+const proxySnap = snapshotModuleExports(realProxy)
 
 const proxyStub = () => ({
+  ...proxySnap,
   disableKeepAlive: () => {},
   getAddressFamily: () => 0,
   getProxyUrl: () => undefined,
@@ -21,6 +26,11 @@ const proxyStub = () => ({
 })
 mock.module('src/utils/proxy.js', proxyStub)
 mock.module('../proxy.js', proxyStub)
+
+afterAll(() => {
+  mock.module('src/utils/proxy.js', () => ({ ...proxySnap }))
+  mock.module('../proxy.js', () => ({ ...proxySnap }))
+})
 
 const {
   BACKGROUND_EXIT_FAILSAFE_MIN_MS,

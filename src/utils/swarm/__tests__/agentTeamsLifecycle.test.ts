@@ -12,12 +12,14 @@ import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as realEnvUtils from '../../envUtils.js'
 import { getClaudeConfigHomeDir } from '../../envUtils.js'
+import * as realRegistry from 'src/utils/swarm/backends/registry.js'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import { clearLeaderTeamName } from '../../tasks.js'
 import { initializeSessionTeam } from '../sessionTeam.js'
 import { cleanupSessionTeams, getTeamFilePath } from '../teamHelpers.js'
 
 const envUtilsSnap = snapshotModuleExports(realEnvUtils)
+const registrySnap = snapshotModuleExports(realRegistry)
 
 mock.module('src/utils/swarm/backends/registry.js', () => {
   const executor = {
@@ -49,6 +51,7 @@ mock.module('src/utils/swarm/backends/registry.js', () => {
   }
 
   return {
+    ...registrySnap,
     getTeammateExecutor: async () => executor,
     getInProcessBackend: () => executor,
     detectAndGetBackend: async () => ({
@@ -144,6 +147,9 @@ afterEach(async () => {
 
 afterAll(() => {
   mock.module('src/utils/envUtils.js', () => ({ ...envUtilsSnap }))
+  mock.module('src/utils/swarm/backends/registry.js', () => ({
+    ...registrySnap,
+  }))
 })
 
 describe('Agent Teams lifecycle', () => {

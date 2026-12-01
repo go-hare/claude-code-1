@@ -44,12 +44,15 @@ afterAll(() => {
 })
 
 // Mock analytics (GrowthBook) — required for isEnabled()
-// Spread shared mock — incomplete growthbook mocks poison co-running suites.
+// Snapshot BEFORE mock and restore in afterAll so co-running suites see real GrowthBook.
 import { growthbookMock } from '../../../../tests/mocks/growthbook'
 import {
   bunBundleMock,
   pushFeatureOverride,
 } from '../../../../tests/mocks/bunBundle.js'
+
+const realGrowthbook = await import('src/services/analytics/growthbook.js')
+const growthbookSnap = snapshotModuleExports(realGrowthbook)
 
 let gbValue = true
 mock.module('src/services/analytics/growthbook.js', () => ({
@@ -63,10 +66,26 @@ let mockRecapResult: {
   kind: 'ok' | 'api-error' | 'no-turn' | 'aborted' | 'failed'
   text?: string
 } = { kind: 'ok', text: 'Working on fixing the auth bug. Next: run tests.' }
+let onGenerateRecapCall: ((signal: AbortSignal) => void) | undefined
 
+const realGenerateRecap = await import('../generateRecap.js')
+const generateRecapSnap = snapshotModuleExports(realGenerateRecap)
 mock.module('src/commands/recap/generateRecap.js', () => ({
-  generateRecap: async (_signal: AbortSignal) => mockRecapResult,
+  ...generateRecapSnap,
+  generateRecap: async (signal: AbortSignal) => {
+    onGenerateRecapCall?.(signal)
+    return mockRecapResult
+  },
 }))
+
+afterAll(() => {
+  mock.module('src/services/analytics/growthbook.js', () => ({
+    ...growthbookSnap,
+  }))
+  mock.module('src/commands/recap/generateRecap.js', () => ({
+    ...generateRecapSnap,
+  }))
+})
 
 let recapCmd: any
 let callFn:
@@ -75,6 +94,7 @@ let callFn:
 
 beforeEach(async () => {
   gbValue = true
+  onGenerateRecapCall = undefined
   mockRecapResult = {
     kind: 'ok',
     text: 'Working on fixing the auth bug. Next: run tests.',
@@ -188,12 +208,10 @@ describe('recap command call()', () => {
 
   test('passes abortController signal to generateRecap', async () => {
     let capturedSignal: AbortSignal | undefined
-    mock.module('src/commands/recap/generateRecap.js', () => ({
-      generateRecap: async (signal: AbortSignal) => {
-        capturedSignal = signal
-        return { kind: 'ok', text: 'Done.' }
-      },
-    }))
+    onGenerateRecapCall = signal => {
+      capturedSignal = signal
+    }
+    mockRecapResult = { kind: 'ok', text: 'Done.' }
     const fresh = await import('../index.js')
     const loaded = await fresh.default.load()
     await loaded.call('', fakeContext)

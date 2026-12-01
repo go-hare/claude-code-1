@@ -23,14 +23,14 @@ describe('claude-api on-demand densable 2.1.234 Dy0', () => {
   test('SKILL.md Reading Guide keeps the on-demand sentence', () => {
     expect(SKILL_PROMPT).toContain('## Reading Guide')
     expect(SKILL_PROMPT).toContain(
-      "none of those files' content is included above — Read each one on demand before relying on what it covers.",
+      "none of those files' content is included above - Read each one on demand before relying on what it covers.",
     )
   })
 
   test('extracted + detected lang inlines only that lang README', () => {
     const prompt = buildClaudeApiPrompt('python', '', content, true)
     expect(prompt).toContain('## Reading Guide')
-    expect(prompt).toContain('## When to Use WebFetch')
+    expect(prompt).toContain('## Fetching the live docs')
     expect(prompt).toContain('## Detected Language: python')
     expect(prompt).toContain(
       'Read the other referenced files from the base directory on demand',
@@ -74,7 +74,7 @@ describe('claude-api on-demand densable 2.1.234 Dy0', () => {
     const prompt = buildClaudeApiPrompt(null, '', content, false)
     expect(prompt).toContain('## Reference Files Unavailable')
     expect(prompt).toContain(
-      'No project language was auto-detected. Ask the user which language they are using (see Language Detection above) before writing code.',
+      'No project language was auto-detected. If the request is to compare a Managed Agents deployment with the published security guide, none is needed: see Security Comparison Unavailable above. Otherwise, ask the user which language they are using (see Language Detection above) before writing code.',
     )
     expect(docPaths(prompt)).toEqual(['shared/live-sources.md'])
   })

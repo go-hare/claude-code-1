@@ -34,10 +34,7 @@ import {
 } from '../../../packages/@ant/ink/src/core/dom.js';
 import { emptyFrame } from '../../../packages/@ant/ink/src/core/frame.js';
 import { InputGate } from '../../../packages/@ant/ink/src/core/inputGate.js';
-import instances, {
-  bindInkSessionHost,
-  resetInkSessionHostForTests,
-} from '../../../packages/@ant/ink/src/core/instances.js';
+import { bindInkSessionHost, Ns, resetInkSessionHostForTests } from '../../../packages/@ant/ink/src/core/instances.js';
 import {
   leftoverGsDecstbmOk,
   shiftCachedLayoutSubtree,
@@ -277,7 +274,7 @@ describe('UI 2.1.328 1:1 alignment fixes', () => {
     }) as unknown as NodeJS.ReadStream;
 
     const instance = await render(<Demo />, { stdout, stdin, patchConsole: false, exitOnCtrlC: false });
-    const ink = instances.get(stdout) as unknown as { frontFrame: { screen: Screen } };
+    const ink = Ns().get(stdout) as unknown as { frontFrame: { screen: Screen } };
     const wait = (ms = 40) => new Promise(r => setTimeout(r, ms));
     await wait(60);
 
@@ -766,7 +763,7 @@ describe('UI 2.1.328 1:1 alignment fixes', () => {
       { stdout, stdin, patchConsole: false, exitOnCtrlC: false },
     );
     await new Promise(r => setTimeout(r, 40));
-    const ink = instances.get(stdout) as unknown as { frontFrame: { screen: Screen } };
+    const ink = Ns().get(stdout) as unknown as { frontFrame: { screen: Screen } };
     let line0 = '';
     for (let x = 0; x < ink.frontFrame.screen.width; x++) {
       line0 += cellAt(ink.frontFrame.screen, x, 0)?.char ?? ' ';

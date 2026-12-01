@@ -21,12 +21,16 @@ import { logMock } from '../../../../tests/mocks/log.js'
 import { setupAxiosMock } from '../../../../tests/mocks/axios.js'
 
 import { analyticsMock } from '../../../../tests/mocks/analytics.js'
-import { authMock } from '../../../../tests/mocks/auth.js'
+import { authMock, restoreAuthMock } from '../../../../tests/mocks/auth.js'
 import {
   oauthClientMock,
   oauthConfigMock,
+  restoreOauthClientMock,
+  restoreOauthConfigMock,
+  restoreTeleportApiMock,
   teleportApiMock,
 } from '../../../../tests/mocks/oauthSurface.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 mock.module('src/utils/log.ts', logMock)
 mock.module('src/utils/debug.ts', debugMock)
 
@@ -54,15 +58,21 @@ mock.module('src/utils/teleport/api.js', () =>
     }),
   }),
 )
+const realHostGuard = await import('src/services/auth/hostGuard.js')
+const hostGuardSnap = snapshotModuleExports(realHostGuard)
 mock.module('src/services/auth/hostGuard.ts', () => ({
+  ...hostGuardSnap,
   assertSubscriptionBaseUrl: () => {},
   assertWorkspaceHost: () => {},
   assertNoAnthropicEnvForOpenAI: () => {},
 }))
 
 // ── MemoryStoresView mock ───────────────────────────────────────────────────
+const realMemoryStoresView = await import('../MemoryStoresView.js')
+const memoryStoresViewSnap = snapshotModuleExports(realMemoryStoresView)
 const memoryStoresViewMock = mock((_props: unknown) => null)
 mock.module('src/commands/memory-stores/MemoryStoresView.js', () => ({
+  ...memoryStoresViewSnap,
   MemoryStoresView: memoryStoresViewMock,
 }))
 
@@ -98,6 +108,14 @@ beforeAll(async () => {
 
 afterAll(() => {
   axiosHandle.useStubs = false
+  mock.module('src/utils/auth.js', restoreAuthMock)
+  mock.module('src/services/oauth/client.js', restoreOauthClientMock)
+  mock.module('src/constants/oauth.js', restoreOauthConfigMock)
+  mock.module('src/utils/teleport/api.js', restoreTeleportApiMock)
+  mock.module('src/services/auth/hostGuard.ts', () => ({ ...hostGuardSnap }))
+  mock.module('src/commands/memory-stores/MemoryStoresView.js', () => ({
+    ...memoryStoresViewSnap,
+  }))
 })
 
 // ── Helper ────────────────────────────────────────────────────────────────────

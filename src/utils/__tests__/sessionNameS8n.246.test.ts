@@ -2,14 +2,18 @@
  * densable 2.1.246 #49 — Or / s8n (Pi Kr 3-arg).
  * 09-16 promoted to HAVE.
  */
-import { describe, expect, test } from 'bun:test'
-import { readdirSync, readFileSync } from 'fs'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
 import { join } from 'path'
 
+import { resetGrowthBook } from '../../services/analytics/growthbook.js'
 import {
   __resetRegisteredSessionNameForTests,
   setRegisteredName,
 } from '../concurrentSessions.js'
+import { _setGlobalConfigCacheForTesting } from '../config.js'
+import { getClaudeConfigHomeDir } from '../envUtils.js'
 import {
   applyLeftoverS8nUserName,
   isSessionNameFullyApplied,
@@ -19,6 +23,29 @@ import {
 import { getProject, resetProjectForTesting } from '../sessionStorage.js'
 
 const srcRoot = join(import.meta.dir, '../..')
+
+let isolatedConfigDir = ''
+let prevConfigDir: string | undefined
+
+beforeEach(() => {
+  prevConfigDir = process.env.CLAUDE_CONFIG_DIR
+  isolatedConfigDir = mkdtempSync(join(tmpdir(), 's8n-cfg-'))
+  process.env.CLAUDE_CONFIG_DIR = isolatedConfigDir
+  getClaudeConfigHomeDir.cache?.clear?.()
+  _setGlobalConfigCacheForTesting(null)
+  resetGrowthBook()
+})
+
+afterEach(() => {
+  if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+  else process.env.CLAUDE_CONFIG_DIR = prevConfigDir
+  getClaudeConfigHomeDir.cache?.clear?.()
+  _setGlobalConfigCacheForTesting(null)
+  resetGrowthBook()
+  if (isolatedConfigDir) {
+    rmSync(isolatedConfigDir, { recursive: true, force: true })
+  }
+})
 
 function rec(
   pid: number,
@@ -174,10 +201,21 @@ describe('leftover Or / s8n (2.1.246 Pi Kr)', () => {
         .sort()
         .map(f => readFileSync(join(ssDir, f), 'utf8')),
     ].join('\n')
+    const transcriptWriter = readFileSync(
+      join(ssDir, 'transcriptWriter.ts'),
+      'utf8',
+    )
     expect(storage).toContain('parseSessionSidecarKeyFromPath')
     expect(storage).toContain('writeCustomTitleSidecar')
-    expect(storage).toContain(
-      'sessionId === getSessionId()\n        ? getTranscriptPathForSession(sessionId)',
+    expect(transcriptWriter).toContain(
+      `sessionId === getSessionId()
+        ? diskless
+          ? safeDisklessTranscriptPath(
+              () => getTranscriptPathForSession(sessionId),
+              resolvedPath,
+            )
+          : getTranscriptPathForSession(sessionId)
+        : resolvedPath`,
     )
     expect(storage).toContain('isHoverRestOn()')
     expect(storage).toContain('getCustomTitleSidecarPath')
@@ -362,34 +400,37 @@ describe('leftover Or / s8n (2.1.246 Pi Kr)', () => {
     const dir = mkdtempSync(pathJoin(tmpdir(), 's8n-li-'))
     const prevJob = process.env.CLAUDE_JOB_DIR
     const prevKind = process.env.CLAUDE_CODE_SESSION_KIND
-    process.env.CLAUDE_JOB_DIR = dir
-    process.env.CLAUDE_CODE_SESSION_KIND = 'bg'
-    writeFileSync(
-      pathJoin(dir, 'state.json'),
-      JSON.stringify({
-        respawnFlags: ['--name', 'old', '--foo'],
-        name: 'old',
-        nameSource: 'user',
-      }),
-    )
-    await patchBgJobDirRespawnFlags(
-      '--name',
-      ['-n'],
-      'phone',
-      { name: 'phone', nameSource: 'user' },
-      undefined,
-      ['old', 'phone'],
-    )
-    const next = JSON.parse(
-      readFileSync(pathJoin(dir, 'state.json'), 'utf8'),
-    ) as { respawnFlags: string[]; name?: string }
-    expect(next.respawnFlags).toEqual(['--foo', '--name', 'phone'])
-    expect(next.name).toBe('phone')
-    if (prevJob === undefined) delete process.env.CLAUDE_JOB_DIR
-    else process.env.CLAUDE_JOB_DIR = prevJob
-    if (prevKind === undefined) delete process.env.CLAUDE_CODE_SESSION_KIND
-    else process.env.CLAUDE_CODE_SESSION_KIND = prevKind
-    rmSync(dir, { recursive: true, force: true })
+    try {
+      process.env.CLAUDE_JOB_DIR = dir
+      process.env.CLAUDE_CODE_SESSION_KIND = 'bg'
+      writeFileSync(
+        pathJoin(dir, 'state.json'),
+        JSON.stringify({
+          respawnFlags: ['--name', 'old', '--foo'],
+          name: 'old',
+          nameSource: 'user',
+        }),
+      )
+      await patchBgJobDirRespawnFlags(
+        '--name',
+        ['-n'],
+        'phone',
+        { name: 'phone', nameSource: 'user' },
+        undefined,
+        ['old', 'phone'],
+      )
+      const next = JSON.parse(
+        readFileSync(pathJoin(dir, 'state.json'), 'utf8'),
+      ) as { respawnFlags: string[]; name?: string }
+      expect(next.respawnFlags).toEqual(['--foo', '--name', 'phone'])
+      expect(next.name).toBe('phone')
+    } finally {
+      if (prevJob === undefined) delete process.env.CLAUDE_JOB_DIR
+      else process.env.CLAUDE_JOB_DIR = prevJob
+      if (prevKind === undefined) delete process.env.CLAUDE_CODE_SESSION_KIND
+      else process.env.CLAUDE_CODE_SESSION_KIND = prevKind
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   test('Oi leftover: takeover jobDir after CLAUDE_JOB_DIR', async () => {
@@ -400,12 +441,15 @@ describe('leftover Or / s8n (2.1.246 Pi Kr)', () => {
     } = await import('../sessionNameJobSidecar.js')
     resetBgJobTakeoverForTests()
     const prevJob = process.env.CLAUDE_JOB_DIR
-    delete process.env.CLAUDE_JOB_DIR
-    setBgJobTakeover({ jobDir: join('C:', 'jobs', 'deadbeef') })
-    expect(resolveBgJobShortId()).toBe('deadbeef')
-    resetBgJobTakeoverForTests()
-    if (prevJob === undefined) delete process.env.CLAUDE_JOB_DIR
-    else process.env.CLAUDE_JOB_DIR = prevJob
+    try {
+      delete process.env.CLAUDE_JOB_DIR
+      setBgJobTakeover({ jobDir: join('C:', 'jobs', 'deadbeef') })
+      expect(resolveBgJobShortId()).toBe('deadbeef')
+    } finally {
+      resetBgJobTakeoverForTests()
+      if (prevJob === undefined) delete process.env.CLAUDE_JOB_DIR
+      else process.env.CLAUDE_JOB_DIR = prevJob
+    }
   })
 
   test('re leftover: T.job key only when jobDir is QF()/id', async () => {

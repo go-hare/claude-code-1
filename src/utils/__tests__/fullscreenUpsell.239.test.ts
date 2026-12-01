@@ -1,10 +1,7 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import * as realConfig from '../config.js'
 import * as realSettings from '../settings/settings.js'
-import {
-  restoreSettingsMockWith,
-  snapshotModuleExports,
-} from '../../../tests/mocks/settings.js'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 import { getTheme } from '../theme.js'
 import { getTheme as getInkTheme } from '../../../packages/@ant/ink/src/theme/theme-types.js'
 
@@ -15,6 +12,13 @@ mock.module('../config.js', () => ({ ...configSnap }))
 mock.module('src/utils/config.js', () => ({ ...configSnap }))
 mock.module('../settings/settings.js', () => ({ ...settingsSnap }))
 mock.module('src/utils/settings/settings.js', () => ({ ...settingsSnap }))
+
+afterAll(() => {
+  mock.module('../config.js', () => ({ ...configSnap }))
+  mock.module('src/utils/config.js', () => ({ ...configSnap }))
+  mock.module('../settings/settings.js', () => ({ ...settingsSnap }))
+  mock.module('src/utils/settings/settings.js', () => ({ ...settingsSnap }))
+})
 
 import {
   _resetFullscreenUpsellImpressionForTesting,

@@ -1,10 +1,17 @@
-import { describe, expect, test, mock } from 'bun:test'
+import { afterAll, describe, expect, test, mock } from 'bun:test'
 import { debugMock } from '../../../../tests/mocks/debug.js'
 import { logMock } from '../../../../tests/mocks/log.js'
-import { createLSPServerManager } from '../LSPServerManager.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
+
+// Mock log modules with side effects
+mock.module('src/utils/log.ts', logMock)
+mock.module('src/utils/debug.ts', debugMock)
 
 // Mock config loading to avoid real filesystem/LSP server access
+const realConfig = await import('../config.js')
+const configSnap = snapshotModuleExports(realConfig)
 mock.module('../config.js', () => ({
+  ...configSnap,
   getAllLspServers: async () => ({
     servers: {
       'test-server': {
@@ -19,9 +26,12 @@ mock.module('../config.js', () => ({
 }))
 
 // Mock LSPServerInstance to avoid spawning real processes
+const realLspServerInstance = await import('../LSPServerInstance.js')
+const lspServerInstanceSnap = snapshotModuleExports(realLspServerInstance)
 const sendNotificationMock = mock(() => Promise.resolve())
 mock.module('../LSPServerInstance.js', () => ({
-  createLSPServerInstance: (name: string, config: any) => ({
+  ...lspServerInstanceSnap,
+  createLSPServerInstance: (name: string, config: unknown) => ({
     name,
     config,
     state: 'running',
@@ -37,9 +47,12 @@ mock.module('../LSPServerInstance.js', () => ({
   }),
 }))
 
-// Mock log modules with side effects
-mock.module('../../../utils/log.js', logMock)
-mock.module('../../../utils/debug.js', debugMock)
+afterAll(() => {
+  mock.module('../config.js', () => ({ ...configSnap }))
+  mock.module('../LSPServerInstance.js', () => ({ ...lspServerInstanceSnap }))
+})
+
+const { createLSPServerManager } = await import('../LSPServerManager.js')
 
 describe('LSPServerManager closeAllFiles', () => {
   test('closeAllFiles is a no-op when no files are open', async () => {

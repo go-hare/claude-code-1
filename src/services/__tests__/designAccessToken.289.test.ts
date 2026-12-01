@@ -6,7 +6,7 @@ import {
   pinHoverRest,
   resetHoverRestPinForTests,
 } from '../../utils/storageV5/hoverRestPin.js'
-import { authMock } from '../../../tests/mocks/auth'
+import { authMock, restoreAuthMock } from '../../../tests/mocks/auth'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 
 type Login = {
@@ -32,7 +32,7 @@ mock.module('src/cli/handlers/designOauth.js', () => ({
 
 afterAll(() => {
   resetHoverRestPinForTests()
-  mock.module('src/utils/auth.js', authMock)
+  mock.module('src/utils/auth.js', restoreAuthMock)
   mock.module('src/cli/handlers/designOauth.js', () => ({ ...designOauthSnap }))
 })
 

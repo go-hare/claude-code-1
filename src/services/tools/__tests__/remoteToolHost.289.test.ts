@@ -850,12 +850,12 @@ describe('QFn hostsForTable / syncSessionRemoteHosts', () => {
       {},
       {
         signal: new AbortController().signal,
-        deadlineMs: 1,
+        deadlineMs: 5_000,
         toolUseId: 't',
       },
     )
     expect(sent?.kind).toBe('timed_out')
-    expect(sent?.capMs).toBe(1)
+    expect(sent?.capMs).toBe(5_000)
   })
 
   test('Re present includes elapsedMs and responseBytes', async () => {

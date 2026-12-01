@@ -11,21 +11,27 @@ const ROOT = join(import.meta.dir, '../../..')
 
 describe('densable zm streaming spinner gate', () => {
   test('REPL showSpinner stays while the open line is hidden', () => {
-    const src = readFileSync(
+    const spinnerSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplStreamingAndSpinner.ts'),
+      'utf8',
+    ).replace(/\r\n/g, '\n')
+    const replSrc = readFileSync(
       join(ROOT, 'src/screens/REPL.tsx'),
       'utf8',
     ).replace(/\r\n/g, '\n')
-    expect(src).toContain('!hasStreamingText ||')
-    expect(src).toContain(
+    expect(spinnerSrc).toContain('!hasStreamingText ||')
+    expect(spinnerSrc).toContain(
       '(streamingFlags & STREAM_FLAG_HIDE_TRAILING) !== 0 ||',
     )
-    expect(src).toContain(
-      '!hasStreamingText || (streamingFlags & STREAM_FLAG_HIDE_TRAILING) !== 0 || isBriefOnly || focusFoldHoldsPreview',
+    // 2.1.326 #131 keeps spinner visible during mid-response retry (activeRetryStatus !== null)
+    expect(spinnerSrc.replace(/\s+/g, ' ')).toContain(
+      '!hasStreamingText || activeRetryStatus !== null || (streamingFlags & STREAM_FLAG_HIDE_TRAILING) !== 0 || isBriefOnly || focusFoldHoldsPreview',
     )
-    expect(src).toContain('{showSpinner && !liveStateRowMounted && (')
-    expect(src).toContain('const [liveStateRowMounted] = useState(false)')
-    expect(src).toContain('!reducedMotion && !process.env.WT_SESSION')
-    expect(src).not.toContain('hasCursorUpViewportYankBug')
+    expect(replSrc).toContain('{showSpinner && !liveStateRowMounted && (')
+    expect(replSrc).toContain('const [liveStateRowMounted] = useState(false)')
+    expect(spinnerSrc).toContain('!reducedMotion && !process.env.WT_SESSION')
+    expect(spinnerSrc).not.toContain('hasCursorUpViewportYankBug')
+    expect(replSrc).not.toContain('hasCursorUpViewportYankBug')
   })
 
   test('Messages hasContentAfter is densable y||aem only (no streamingPreview invent)', () => {
@@ -57,7 +63,7 @@ describe('densable zm streaming spinner gate', () => {
 
   test('raw flush writes the whole buffer', () => {
     const src = readFileSync(
-      join(ROOT, 'src/screens/REPL.tsx'),
+      join(ROOT, 'src/screens/repl/useReplStreamingAndSpinner.ts'),
       'utf8',
     ).replace(/\r\n/g, '\n')
     expect(src).toContain('streamingDisplayStore.setRaw(raw)')
@@ -111,11 +117,11 @@ describe('densable zm streaming spinner gate', () => {
 
   test('clearStreamingText is densable cX-shaped (no setSalvage in clear body)', () => {
     const src = readFileSync(
-      join(ROOT, 'src/screens/REPL.tsx'),
+      join(ROOT, 'src/screens/repl/useReplStreamingAndSpinner.ts'),
       'utf8',
     ).replace(/\r\n/g, '\n')
     const m = src.match(
-      /const clearStreamingText = useCallback\(\(\) => \{[\s\S]*?\}, \[streamingFlushBuffer, streamingDisplayStore\]\);/,
+      /const clearStreamingText = useCallback\(\(\) => \{[\s\S]*?\}, \[streamingFlushBuffer, streamingDisplayStore\]\);?/,
     )
     expect(m).not.toBeNull()
     const body = m![0]
@@ -126,18 +132,26 @@ describe('densable zm streaming spinner gate', () => {
   })
 
   test('salvage drop sites remain land / esc / !isLoading j2a / refusal end', () => {
-    const src = (
-      readFileSync(join(ROOT, 'src/screens/REPL.tsx'), 'utf8') +
-      '\n' +
-      readFileSync(join(ROOT, 'src/screens/repl/runReplTurn.ts'), 'utf8')
+    const spinnerSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplStreamingAndSpinner.ts'),
+      'utf8',
+    ).replace(/\r\n/g, '\n')
+    const turnSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/runReplTurn.ts'),
+      'utf8',
+    ).replace(/\r\n/g, '\n')
+    const cancelSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplCancelAndQueue.ts'),
+      'utf8',
     ).replace(/\r\n/g, '\n')
     // !Ln && j2a effect
-    expect(src).toContain(
+    expect(spinnerSrc).toContain(
       '!isLoading && streamingDisplayStore.getState().salvage !== null',
     )
-    // land + esc + refusal end still call setSalvage(null)
+    // land + esc + refusal end + !isLoading j2a still call setSalvage(null)
+    const combined = `${spinnerSrc}\n${turnSrc}\n${cancelSrc}`
     const setSalvageNullCount = (
-      src.match(/streamingDisplayStore\.setSalvage\(\s*null\s*\)/g) ?? []
+      combined.match(/streamingDisplayStore\.setSalvage\(\s*null\s*\)/g) ?? []
     ).length
     expect(setSalvageNullCount).toBeGreaterThanOrEqual(3)
   })

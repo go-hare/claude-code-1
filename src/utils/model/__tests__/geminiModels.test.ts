@@ -175,10 +175,13 @@ describe('Gemini window wiring through getContextWindowForModel', () => {
     )
   })
 
-  test('unlisted gemini-3.7-flash stays unknown 200k', () => {
+  test('unlisted gemini-3.7-flash stays unknown (1M default per 2.1.323, 200k with DISABLE_1M)', () => {
+    delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
     expect(isRecognizedModelForWindowEnforcement('gemini-3.7-flash')).toBe(
       false,
     )
+    expect(getContextWindowForModel('gemini-3.7-flash')).toBe(1_000_000)
+    process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1'
     expect(getContextWindowForModel('gemini-3.7-flash')).toBe(200_000)
   })
 

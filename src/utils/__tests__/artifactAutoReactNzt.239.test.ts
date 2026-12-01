@@ -305,84 +305,92 @@ describe('ASe cobalt registration gate', () => {
 
 describe('Artifact permissions tree (hosted actions)', () => {
   test('list allow / resolve plan deny / reply ask', async () => {
-    const { checkArtifactActionPermissions } = await import(
-      'src/tools/ArtifactTool/permissions.js'
-    )
-    const ctx = {
-      abortController: new AbortController(),
-      getAppState: () => ({
-        toolPermissionContext: { mode: 'default' },
-      }),
-    }
-    const list = await checkArtifactActionPermissions(
-      { action: 'list' },
-      ctx as never,
-    )
-    expect(list.behavior).toBe('allow')
+    const prevFetch = globalThis.fetch
+    // Prevent real outbound network calls (fetchFrameBoot) when authMock supplies a fake OAuth token
+    globalThis.fetch = (async () =>
+      new Response('', { status: 404 })) as unknown as typeof fetch
+    try {
+      const { checkArtifactActionPermissions } = await import(
+        'src/tools/ArtifactTool/permissions.js'
+      )
+      const ctx = {
+        abortController: new AbortController(),
+        getAppState: () => ({
+          toolPermissionContext: { mode: 'default' },
+        }),
+      }
+      const list = await checkArtifactActionPermissions(
+        { action: 'list' },
+        ctx as never,
+      )
+      expect(list.behavior).toBe('allow')
 
-    const reply = await checkArtifactActionPermissions(
-      {
-        action: 'reply',
-        url: 'https://claude.ai/code/artifact/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-        thread_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-        text: 'hi',
-      },
-      ctx as never,
-    )
-    expect(reply.behavior).toBe('ask')
+      const reply = await checkArtifactActionPermissions(
+        {
+          action: 'reply',
+          url: 'https://claude.ai/code/artifact/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          thread_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          text: 'hi',
+        },
+        ctx as never,
+      )
+      expect(reply.behavior).toBe('ask')
 
-    const planCtx = {
-      abortController: new AbortController(),
-      getAppState: () => ({
-        toolPermissionContext: { mode: 'plan' },
-      }),
-    }
-    const resolve = await checkArtifactActionPermissions(
-      {
-        action: 'resolve',
-        url: 'https://claude.ai/code/artifact/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-        thread_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-      },
-      planCtx as never,
-    )
-    expect(resolve.behavior).toBe('deny')
+      const planCtx = {
+        abortController: new AbortController(),
+        getAppState: () => ({
+          toolPermissionContext: { mode: 'plan' },
+        }),
+      }
+      const resolve = await checkArtifactActionPermissions(
+        {
+          action: 'resolve',
+          url: 'https://claude.ai/code/artifact/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          thread_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        },
+        planCtx as never,
+      )
+      expect(resolve.behavior).toBe('deny')
 
-    const resolveAsk = await checkArtifactActionPermissions(
-      {
-        action: 'resolve',
-        url: 'https://claude.ai/code/artifact/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-        thread_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-      },
-      ctx as never,
-    )
-    expect(resolveAsk.behavior).toBe('allow')
+      const resolveAsk = await checkArtifactActionPermissions(
+        {
+          action: 'resolve',
+          url: 'https://claude.ai/code/artifact/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          thread_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        },
+        ctx as never,
+      )
+      expect(resolveAsk.behavior).toBe('allow')
 
-    const dontAskCtx = {
-      abortController: new AbortController(),
-      getAppState: () => ({
-        toolPermissionContext: { mode: 'dontAsk' },
-      }),
-    }
-    const resolveDontAsk = await checkArtifactActionPermissions(
-      {
-        action: 'resolve',
-        url: 'https://claude.ai/code/artifact/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-        thread_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
-      },
-      dontAskCtx as never,
-    )
-    expect(resolveDontAsk.behavior).toBe('allow')
+      const dontAskCtx = {
+        abortController: new AbortController(),
+        getAppState: () => ({
+          toolPermissionContext: { mode: 'dontAsk' },
+        }),
+      }
+      const resolveDontAsk = await checkArtifactActionPermissions(
+        {
+          action: 'resolve',
+          url: 'https://claude.ai/code/artifact/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          thread_id: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+        },
+        dontAskCtx as never,
+      )
+      expect(resolveDontAsk.behavior).toBe('allow')
 
-    const { ArtifactTool } = await import(
-      'src/tools/ArtifactTool/ArtifactTool.js'
-    )
-    const aseDeny = await ArtifactTool.checkPermissions!(
-      { action: 'list' },
-      ctx as never,
-    )
-    expect(aseDeny.behavior).toBe('deny')
-    if (aseDeny.behavior === 'deny') {
-      expect(aseDeny.message).toContain('cobalt registration is closed')
+      const { ArtifactTool } = await import(
+        'src/tools/ArtifactTool/ArtifactTool.js'
+      )
+      const aseDeny = await ArtifactTool.checkPermissions!(
+        { action: 'list' },
+        ctx as never,
+      )
+      expect(aseDeny.behavior).toBe('deny')
+      if (aseDeny.behavior === 'deny') {
+        expect(aseDeny.message).toContain('cobalt registration is closed')
+      }
+    } finally {
+      globalThis.fetch = prevFetch
     }
   })
 })

@@ -25,7 +25,7 @@ describe('claude-api upgrade densable 2.1.239', () => {
     expect(SKILL_PROMPT).toContain('`upgrade`')
     expect(SKILL_PROMPT).toContain('python/claude-api/sdk-upgrade.md')
     expect(SKILL_PROMPT).toContain('This is not model migration')
-    expect(SKILL_PROMPT).toContain('do not improvise one from the Python guide')
+    expect(SKILL_PROMPT).toContain("Don't improvise from the Python guide.")
   })
 
   test('sdk-upgrade.md is inlined and executable', () => {

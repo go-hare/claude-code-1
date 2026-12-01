@@ -1,9 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { readdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import {
   mergeClients,
@@ -12,30 +10,32 @@ import {
 import { McpSessionWiring } from '../sessionSlots.js'
 import { applyOnFailureBlockToAggregatedHookResult } from '../hooks.js'
 
-function readModuleTree(entryUrl: URL, subDirUrl: URL): string {
-  const subDir = fileURLToPath(subDirUrl)
-  return [
-    readFileSync(entryUrl, 'utf8'),
-    ...readdirSync(subDir)
-      .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
-      .sort()
-      .map(f => readFileSync(join(subDir, f), 'utf8')),
-  ].join('\n')
-}
-
 const transpiler = new Bun.Transpiler({ loader: 'ts' })
-const replSource = readModuleTree(
+const replSource = readFileSync(
   new URL('../../screens/REPL.tsx', import.meta.url),
-  new URL('../../screens/repl', import.meta.url),
+  'utf8',
 )
-const printSource = readModuleTree(
-  new URL('../../cli/print.ts', import.meta.url),
-  new URL('../../cli/print', import.meta.url),
+const printMcpSource = readFileSync(
+  new URL('../../cli/print/mcpAndPlugins.ts', import.meta.url),
+  'utf8',
 )
 const helperSource = readFileSync(
   new URL('../hooks/execMcpToolHook.ts', import.meta.url),
   'utf8',
 )
+
+function extractReplMcpAccessorEffect(): string {
+  const marker = replSource.indexOf(
+    'return getBs().mcpSessionWiring.acquireClientsAccessor(',
+  )
+  expect(marker).toBeGreaterThan(-1)
+  const start = replSource.lastIndexOf('  useEffect(() => {', marker)
+  const endMarker = '  }, [initialMcpClients, store]);'
+  const end = replSource.indexOf(endMarker, start)
+  expect(start).toBeGreaterThan(-1)
+  expect(end).toBeGreaterThan(start)
+  return replSource.slice(start, end + endMarker.length)
+}
 
 // Exercise the production lifecycle bodies and real accessor slot with inert
 // network/React boundaries. No test calls registerClientsAccessor/acquire itself.
@@ -102,17 +102,9 @@ function mountRepl(
   initialMcpClients: unknown[] | undefined,
   getClients: () => unknown[],
 ) {
-  const start = replSource.lastIndexOf(
-    '  useEffect(() => {',
-    replSource.indexOf(
-      'return getBootstrapSession().mcpSessionWiring.acquireClientsAccessor(',
-    ),
-  )
-  const end =
-    replSource.indexOf('  }, [initialMcpClients, store]);', start) +
-    '  }, [initialMcpClients, store]);'.length
+  const effectSource = extractReplMcpAccessorEffect()
   let release: (() => void) | undefined
-  runInNewContext(transpiler.transformSync(replSource.slice(start, end)), {
+  runInNewContext(transpiler.transformSync(effectSource), {
     useEffect: (mount: () => () => void) => {
       release = mount()
     },
@@ -129,16 +121,24 @@ function startPrint(
   env: ReturnType<typeof runtime>,
   getClients: () => unknown[],
 ) {
-  const start = printSource.indexOf('  let dynamicMcpState: DynamicMcpState =')
-  const end = printSource.indexOf('  // densable 2.1.243 #11', start)
-  const production = printSource.slice(start, end)
+  const startMarker = '  const releaseMcpClientsAccessor ='
+  const endMarker = '  registerCleanup(releaseMcpClientsAccessor)'
+  const start = printMcpSource.indexOf(startMarker)
+  const end = printMcpSource.indexOf(endMarker, start)
+  expect(start).toBeGreaterThan(-1)
+  expect(end).toBeGreaterThan(start)
+  const production = printMcpSource.slice(start, end + endMarker.length)
   const cleanups: Array<() => void> = []
+  const streamCtx = {
+    dynamicMcpState: { clients: [] as unknown[], tools: [], configs: {} },
+    getAppState: () => ({ mcp: { clients: getClients() } }),
+  }
   return runInNewContext(
     transpiler.transformSync(production) +
-      '\n({ replaceDynamic: clients => { dynamicMcpState = { ...dynamicMcpState, clients } }, close: () => cleanups.forEach(cleanup => cleanup()) })',
+      '\n({ replaceDynamic: clients => { streamCtx.dynamicMcpState = { ...streamCtx.dynamicMcpState, clients } }, close: () => cleanups.forEach(cleanup => cleanup()) })',
     {
       getBootstrapSession: () => env.session,
-      getAppState: () => ({ mcp: { clients: getClients() } }),
+      streamCtx,
       preferLiveMcpClients,
       registerCleanup: (cleanup: () => void) => {
         cleanups.push(cleanup)
@@ -163,15 +163,7 @@ describe('MCP default clients accessor lifecycle', () => {
     const { PassThrough } = await import('node:stream')
     const env = runtime()
     let clients: unknown[] = [{ name: 'server', type: 'pending' }]
-    const start = replSource.lastIndexOf(
-      '  useEffect(() => {',
-      replSource.indexOf(
-        'return getBootstrapSession().mcpSessionWiring.acquireClientsAccessor(',
-      ),
-    )
-    const end =
-      replSource.indexOf('  }, [initialMcpClients, store]);', start) +
-      '  }, [initialMcpClients, store]);'.length
+    const effectSource = extractReplMcpAccessorEffect()
     let mounted!: () => void
     const ready = new Promise<void>(resolve => {
       mounted = resolve
@@ -179,7 +171,7 @@ describe('MCP default clients accessor lifecycle', () => {
     const Probe = runInNewContext(
       transpiler.transformSync(
         'function Probe() {\n' +
-          replSource.slice(start, end) +
+          effectSource +
           '\nuseEffect(() => { mounted() }, []); return null\n}',
       ) + '\nProbe',
       {

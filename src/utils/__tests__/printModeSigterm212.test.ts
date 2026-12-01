@@ -69,29 +69,60 @@ describe('densable print-mode SIGTERM ownership (#10)', () => {
     expect(isShutdownAbortReason(reason)).toBe(true)
   })
 
-  test('query skips Interrupted-by-user synthetic denials on remote-cancel', () => {
+  test('query delegates streaming abort to handleStreamingAbort which suppresses user interruption message on remote-cancel', () => {
+    // Official 2.1.328 (`chunk@305854618.js @282000` `zi`, extracted to
+    // src/query/recoveryTransitions.ts): streaming abort always drains
+    // streamingToolExecutor.getRemainingResults() so tool_use blocks receive
+    // matching synthetic tool_result blocks, while still suppressing the
+    // user interruption message via shouldSuppressInterruptionMessage().
     const query = readFileSync(join(import.meta.dir, '../../query.ts'), 'utf8')
-    expect(query).toContain('isRemoteCancelAbortReason')
-    expect(query).toContain("'Interrupted by user'")
-    const deny = query.indexOf("'Interrupted by user'")
-    const gate = query.lastIndexOf('isRemoteCancelAbortReason', deny)
-    expect(gate).toBeGreaterThan(0)
-    expect(gate).toBeLessThan(deny)
-  })
-
-  test('query streaming drain is inside the same remote-cancel gate (236 #27)', () => {
-    const query = readFileSync(join(import.meta.dir, '../../query.ts'), 'utf8')
-    const abort = query.indexOf(
+    const abortIdx = query.indexOf(
       'if (toolUseContext.abortController.signal.aborted)',
     )
-    const gate = query.indexOf('isRemoteCancelAbortReason', abort)
-    const stream = query.indexOf(
-      'streamingToolExecutor.getRemainingResults',
-      gate,
+    expect(abortIdx).toBeGreaterThan(-1)
+    const callIdx = query.indexOf('handleStreamingAbort({', abortIdx)
+    expect(callIdx).toBeGreaterThan(abortIdx)
+
+    const recovery = readFileSync(
+      join(import.meta.dir, '../../query/recoveryTransitions.ts'),
+      'utf8',
     )
-    const pairing = query.indexOf("'Interrupted by user'", gate)
-    expect(gate).toBeGreaterThan(abort)
-    expect(stream).toBeGreaterThan(gate)
-    expect(pairing).toBeGreaterThan(stream)
+    const fnStart = recovery.indexOf(
+      'export async function* handleStreamingAbort(',
+    )
+    expect(fnStart).toBeGreaterThan(-1)
+    const fnEnd = recovery.indexOf('\nexport ', fnStart + 1)
+    const fnBody = recovery.slice(fnStart, fnEnd === -1 ? undefined : fnEnd)
+    expect(fnBody).toContain('!shouldSuppressInterruptionMessage(')
+    expect(fnBody).toContain('createUserInterruptionMessage({')
+    const suppressIdx = fnBody.indexOf('!shouldSuppressInterruptionMessage(')
+    const createMsgIdx = fnBody.indexOf(
+      'createUserInterruptionMessage({',
+      suppressIdx,
+    )
+    expect(suppressIdx).toBeGreaterThan(-1)
+    expect(createMsgIdx).toBeGreaterThan(suppressIdx)
+  })
+
+  test('query streaming abort always drains getRemainingResults before interruption check (2.1.328 zi)', () => {
+    const recovery = readFileSync(
+      join(import.meta.dir, '../../query/recoveryTransitions.ts'),
+      'utf8',
+    )
+    const fnStart = recovery.indexOf(
+      'export async function* handleStreamingAbort(',
+    )
+    expect(fnStart).toBeGreaterThan(-1)
+    const fnEnd = recovery.indexOf('\nexport ', fnStart + 1)
+    const fnBody = recovery.slice(fnStart, fnEnd === -1 ? undefined : fnEnd)
+    const drainIdx = fnBody.indexOf(
+      'streamingToolExecutor.getRemainingResults()',
+    )
+    const suppressIdx = fnBody.indexOf('!shouldSuppressInterruptionMessage(')
+    const shutdownIdx = fnBody.indexOf('isShutdownAbortReason(', suppressIdx)
+    expect(drainIdx).toBeGreaterThan(-1)
+    expect(suppressIdx).toBeGreaterThan(drainIdx)
+    expect(shutdownIdx).toBeGreaterThan(suppressIdx)
+    expect(fnBody).not.toContain('!isRemoteCancelAbortReason')
   })
 })

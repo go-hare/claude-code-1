@@ -11,6 +11,7 @@ import {
 import {
   analyticsMock,
   pushAnalyticsLogEvent,
+  restoreAnalyticsMock,
 } from '../../../../tests/mocks/analytics.js'
 import { debugMock } from '../../../../tests/mocks/debug.js'
 import { logMock } from '../../../../tests/mocks/log.js'
@@ -55,7 +56,7 @@ afterAll(() => {
   mock.module('src/utils/settings/localSettingsGitTracked.js', () => ({
     ...hteSnap,
   }))
-  mock.module('src/services/analytics/index.js', analyticsMock)
+  mock.module('src/services/analytics/index.js', restoreAnalyticsMock)
 })
 
 const { getProjectPathForConfig } = await import('../../../utils/config.js')

@@ -33,8 +33,28 @@ describe('session registry inheritance', () => {
     const grandchild = createSubagentContext(child)
     expect(child.taskRegistry).toBe(registry)
     expect(grandchild.taskRegistry).toBe(registry)
-    child.setAppState(() => {
-      throw new Error('isolated setter must be a no-op')
+    // Official 2.1.328 (`v5n = ["frameUrls"]`): isolated child.setAppState
+    // forwards only `frameUrls` changes to parent state while dropping all
+    // other AppState mutations (e.g. runningSubagents / verbose).
+    const initialVerbose = state.verbose
+    child.setAppState(prev => ({
+      ...prev,
+      runningSubagents: 99,
+      verbose: !prev.verbose,
+    }))
+    expect(state.runningSubagents).toBe(0)
+    expect(state.verbose).toBe(initialVerbose)
+    child.setAppState(prev => ({
+      ...prev,
+      runningSubagents: 99,
+      frameUrls: {
+        ...(prev.frameUrls ?? {}),
+        'slug-1': { url: 'https://example.com/frame' },
+      },
+    }))
+    expect(state.runningSubagents).toBe(0)
+    expect(state.frameUrls?.['slug-1']).toEqual({
+      url: 'https://example.com/frame',
     })
     for (let i = 0; i < 200; i++) {
       expect(

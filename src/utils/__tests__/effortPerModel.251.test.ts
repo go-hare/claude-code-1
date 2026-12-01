@@ -210,7 +210,10 @@ describe('per-model effort settings (2.1.251 #61)', () => {
       join(import.meta.dir, '../settings/constants.ts'),
       'utf8',
     )
-    expect(constantsSrc).toContain("result.add('flagSettings')")
-    expect(constantsSrc).toContain("result.add('policySettings')")
+    expect(constantsSrc).toContain("enabled.add('flagSettings')")
+    expect(constantsSrc).toContain("enabled.add('policySettings')")
+    expect(constantsSrc).toContain(
+      'SETTING_SOURCES.filter(source => enabled.has(source))',
+    )
   })
 })

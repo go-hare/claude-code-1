@@ -78,11 +78,19 @@ afterAll(() => {
   mock.module('src/services/analytics/index.js', () => ({ ...analyticsSnap }))
 })
 
+const openaiClientSnap = snapshotModuleExports(
+  await import('src/services/api/openai/client.js'),
+)
+const chatgptAuthSnap = snapshotModuleExports(
+  await import('src/services/api/openai/chatgptAuth.js'),
+)
+
 let getOpenAIClientCallCount = 0
 let chatCompletionsCreateCount = 0
 let lastChatCompletionsArgs: Record<string, unknown> | null = null
 
 mock.module('src/services/api/openai/client.js', () => ({
+  ...openaiClientSnap,
   getOpenAIClient: () => {
     getOpenAIClientCallCount++
     return {
@@ -124,6 +132,7 @@ mock.module('src/services/api/openai/client.js', () => ({
 // Keep isChatGPTAuthEnabled env-driven (same as production) so other suite
 // files are not forced into ChatGPT mode.
 mock.module('src/services/api/openai/chatgptAuth.js', () => ({
+  ...chatgptAuthSnap,
   isChatGPTAuthEnabled: () => process.env.OPENAI_AUTH_MODE === 'chatgpt',
   getValidChatGPTAuth: async () => ({
     accessToken: 'test-access-token-not-real',
@@ -137,6 +146,15 @@ mock.module('src/services/api/openai/chatgptAuth.js', () => ({
     throw new Error('not used')
   },
 }))
+
+afterAll(() => {
+  mock.module('src/services/api/openai/client.js', () => ({
+    ...openaiClientSnap,
+  }))
+  mock.module('src/services/api/openai/chatgptAuth.js', () => ({
+    ...chatgptAuthSnap,
+  }))
+})
 
 type CapturedFetch = {
   url: string

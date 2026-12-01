@@ -1,12 +1,12 @@
 import { beforeEach, describe, expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
+import { resolve } from 'node:path'
 import {
   clearAutoModeDenialsForTesting,
   computeAutoModeDenialInputKey,
-  consumeApprovedAutoModeDenial,
-  getAutoModeDenials,
-  markAutoModeDenialApproved,
-  recordAutoModeDenial,
 } from '../autoModeDenials.js'
+
+const REPO_ROOT = resolve(import.meta.dir, '../../..')
 
 describe('2.1.307 autoModeDenials (#1087)', () => {
   beforeEach(() => {
@@ -35,29 +35,59 @@ describe('2.1.307 autoModeDenials (#1087)', () => {
   })
 
   test('#1087: markAutoModeDenialApproved and consumeApprovedAutoModeDenial allow retried command once', () => {
-    const inputKey = computeAutoModeDenialInputKey('Bash', {
-      command: 'git push --force',
-    })
-    recordAutoModeDenial({
-      toolName: 'Bash',
-      display: 'git push --force',
-      command: 'git push --force',
-      inputKey,
-      reason: 'Force push blocked',
-      timestamp: 1000,
-    })
-    expect(getAutoModeDenials()).toHaveLength(1)
-    expect(consumeApprovedAutoModeDenial('Bash', inputKey)).toBeUndefined()
+    // recordAutoModeDenial / markAutoModeDenialApproved / consumeApprovedAutoModeDenial
+    // gate on compile-time `feature('TRANSCRIPT_CLASSIFIER')`, which Bun DCEs to false
+    // under plain `bun test`. Run the real module under `--feature=TRANSCRIPT_CLASSIFIER`.
+    const script = `
+import { expect } from 'bun:test'
+import {
+  clearAutoModeDenialsForTesting,
+  computeAutoModeDenialInputKey,
+  consumeApprovedAutoModeDenial,
+  getAutoModeDenials,
+  markAutoModeDenialApproved,
+  recordAutoModeDenial,
+} from './src/utils/autoModeDenials.ts'
 
-    markAutoModeDenialApproved({
-      toolName: 'Bash',
-      inputKey,
-      timestamp: 1000,
-    })
-    const approved = consumeApprovedAutoModeDenial('Bash', inputKey)
-    expect(approved?.command).toBe('git push --force')
-    expect(approved?.approved).toBe(true)
-    // Consumed: second retry does not auto-approve again
-    expect(consumeApprovedAutoModeDenial('Bash', inputKey)).toBeUndefined()
+clearAutoModeDenialsForTesting()
+const inputKey = computeAutoModeDenialInputKey('Bash', {
+  command: 'git push --force',
+})
+recordAutoModeDenial({
+  toolName: 'Bash',
+  display: 'git push --force',
+  command: 'git push --force',
+  inputKey,
+  reason: 'Force push blocked',
+  timestamp: 1000,
+})
+expect(getAutoModeDenials()).toHaveLength(1)
+expect(consumeApprovedAutoModeDenial('Bash', inputKey)).toBeUndefined()
+
+markAutoModeDenialApproved({
+  toolName: 'Bash',
+  inputKey,
+  timestamp: 1000,
+})
+const approved = consumeApprovedAutoModeDenial('Bash', inputKey)
+expect(approved?.command).toBe('git push --force')
+expect(approved?.approved).toBe(true)
+// Consumed: second retry does not auto-approve again
+expect(consumeApprovedAutoModeDenial('Bash', inputKey)).toBeUndefined()
+`
+    const proc = spawnSync(
+      process.execPath,
+      ['--feature=TRANSCRIPT_CLASSIFIER', '-e', script],
+      {
+        cwd: REPO_ROOT,
+        env: { ...process.env },
+        encoding: 'utf8',
+      },
+    )
+    expect({
+      status: proc.status,
+      stdout: proc.stdout,
+      stderr: proc.stderr,
+    }).toEqual({ status: 0, stdout: '', stderr: '' })
   })
 })

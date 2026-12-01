@@ -193,8 +193,11 @@ describe('densable 2.1.248 #1 --restricted / CLAUDE_CODE_RESTRICTED', () => {
   test('k3t empty setting-sources leaves managed + --settings', () => {
     expect(parseSettingSourcesFlag('')).toEqual([])
     const settingsSrc = src('../settings/constants.ts')
-    expect(settingsSrc).toContain("result.add('policySettings')")
-    expect(settingsSrc).toContain("result.add('flagSettings')")
+    expect(settingsSrc).toContain("enabled.add('policySettings')")
+    expect(settingsSrc).toContain("enabled.add('flagSettings')")
+    expect(settingsSrc).toContain(
+      'SETTING_SOURCES.filter(source => enabled.has(source))',
+    )
   })
 
   test('leftover sources cite gold offsets and land the 1:1 sites', () => {
@@ -238,12 +241,12 @@ describe('densable 2.1.248 #1 --restricted / CLAUDE_CODE_RESTRICTED', () => {
     )
 
     const agents = src('../../screens/AgentView.tsx')
-    // densable 2.1.289: spawn paths use fleetSpawnExtraArgs; raw
-    // fleetUpExtraArgs(dispatchExtraArgs) remains in memo + relaunch.
+    // buildFleetSessionExtraArgs centralizes fleetUpExtraArgs(opts.dispatchExtraArgs)
+    // to derive both fleetRelaunchExtraArgs (relaunch) and fleetSpawnExtraArgs (spawn).
+    expect(agents).toContain('buildFleetSessionExtraArgs')
+    expect(agents).toContain('fleetUpExtraArgs(opts.dispatchExtraArgs)')
     expect(agents).toContain('fleetSpawnExtraArgs')
-    expect(
-      agents.match(/fleetUpExtraArgs\(dispatchExtraArgs\)/g)?.length,
-    ).toBeGreaterThanOrEqual(2)
+    expect(agents).toContain('fleetRelaunchExtraArgs')
 
     const teleport = src('../teleport.tsx')
     expect(teleport).toContain('RESTRICTED_CLOUD_CREATE_REFUSE')

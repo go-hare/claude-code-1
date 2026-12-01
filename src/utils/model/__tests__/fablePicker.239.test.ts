@@ -219,14 +219,15 @@ describe('fablePicker 239', () => {
       expect(rows.some(r => r.label === 'Fable')).toBe(false)
     })
 
-    test('gateway PAYG does not hardcode URa', () => {
+    test('gateway PAYG inserts URa alias (aligned 2.1.328)', () => {
       const rows = [option(null, 'Default'), option('opus')]
       maybeInsertFablePickerRow(rows, {
         isSubscriber: false,
         provider: 'gateway',
         insertDeps,
       })
-      expect(rows.some(r => r.label === 'Fable')).toBe(false)
+      const fable = rows.find(r => r.label === 'Fable')
+      expect(fable?.value).toBe('fable')
     })
 
     test('anthropicAws PAYG inserts URa alias', () => {

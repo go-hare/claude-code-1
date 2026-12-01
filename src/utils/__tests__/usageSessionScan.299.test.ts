@@ -17,10 +17,12 @@ describe('2.1.299 #581 usageSessionScan warningBehaviors', () => {
       const workflowDir = join(projDir, 'sess-1', 'subagents', 'workflows')
       mkdirSync(workflowDir, { recursive: true })
 
-      const now = Date.now()
-      const ts1 = new Date(now - 60_000).toISOString()
-      const ts2 = new Date(now - 50_000).toISOString()
-      const ts3 = new Date(now - 40_000).toISOString()
+      // Pin all three timestamps inside a single 5-minute parallel bucket (300_000ms)
+      // so wall-clock 5-minute boundaries cannot split sess-1 and sess-2.
+      const bucketStart = Math.floor((Date.now() - 300_000) / 300_000) * 300_000
+      const ts1 = new Date(bucketStart + 10_000).toISOString()
+      const ts2 = new Date(bucketStart + 20_000).toISOString()
+      const ts3 = new Date(bucketStart + 30_000).toISOString()
 
       // Main session: first turn with high always-on context (>40k), max effort, and a large tool_result (>25k bytes)
       const mainLines = [

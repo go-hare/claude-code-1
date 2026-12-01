@@ -1,4 +1,10 @@
-import { describe, test, expect, mock, beforeEach } from 'bun:test'
+import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test'
+import * as realSessionMemory from 'src/services/SessionMemory/sessionMemory.js'
+import * as realSessionMemoryUtils from 'src/services/SessionMemory/sessionMemoryUtils.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
+
+const sessionMemorySnap = snapshotModuleExports(realSessionMemory)
+const sessionMemoryUtilsSnap = snapshotModuleExports(realSessionMemoryUtils)
 
 const mockManuallyExtract = mock(
   (): Promise<any> => Promise.resolve({ success: true }),
@@ -7,18 +13,23 @@ const mockGetContent = mock(
   (): Promise<any> => Promise.resolve('# Session Summary\n\nDid some work.'),
 )
 
-mock.module(
-  require.resolve('../../../services/SessionMemory/sessionMemory.js'),
-  () => ({
-    manuallyExtractSessionMemory: mockManuallyExtract,
-  }),
-)
-mock.module(
-  require.resolve('../../../services/SessionMemory/sessionMemoryUtils.js'),
-  () => ({
-    getSessionMemoryContent: mockGetContent,
-  }),
-)
+mock.module('src/services/SessionMemory/sessionMemory.js', () => ({
+  ...sessionMemorySnap,
+  manuallyExtractSessionMemory: mockManuallyExtract,
+}))
+mock.module('src/services/SessionMemory/sessionMemoryUtils.js', () => ({
+  ...sessionMemoryUtilsSnap,
+  getSessionMemoryContent: mockGetContent,
+}))
+
+afterAll(() => {
+  mock.module('src/services/SessionMemory/sessionMemory.js', () => ({
+    ...sessionMemorySnap,
+  }))
+  mock.module('src/services/SessionMemory/sessionMemoryUtils.js', () => ({
+    ...sessionMemoryUtilsSnap,
+  }))
+})
 
 const { default: summaryCommand } = await import('../index.js')
 

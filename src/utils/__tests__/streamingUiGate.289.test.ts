@@ -220,16 +220,20 @@ describe('REPL wires Skt Ve + spinner yu', () => {
       join(ROOT, 'src/screens/REPL.tsx'),
       join(ROOT, 'src/screens/repl'),
     )
-    expect(repl).toContain('resolveFocusFoldHoldsPreview')
-    expect(repl).toContain('focusFoldHoldsPreview')
+    const replSpinner = readFileSync(
+      join(ROOT, 'src/screens/repl/useReplStreamingAndSpinner.ts'),
+      'utf8',
+    )
+    expect(replSpinner).toContain('resolveFocusFoldHoldsPreview')
+    expect(replSpinner).toContain('focusFoldHoldsPreview')
     expect(repl).toContain(
       'isLoading && !viewedAgentTask && hasStreamingText && !focusFoldHoldsPreview',
     )
     expect(repl).not.toContain(
       'isLoading && !viewedAgentTask && showStreamingText && !focusFoldHoldsPreview',
     )
-    expect(repl).toContain('isBriefOnly ||')
-    expect(repl).toContain('focusFoldHoldsPreview);')
+    expect(replSpinner).toContain('isBriefOnly ||')
+    expect(replSpinner).toContain('focusFoldHoldsPreview)')
     expect(repl).toContain('{showSpinner && !liveStateRowMounted && (')
     expect(repl).toContain('const [liveStateRowMounted] = useState(false)')
     expect(repl).not.toContain(

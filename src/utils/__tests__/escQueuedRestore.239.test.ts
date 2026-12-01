@@ -15,7 +15,7 @@ const CUY = readFileSync(join(import.meta.dir, '../queueProcessor.ts'), 'utf8')
 describe('densable 2.1.239 #11 Esc + queued prompt', () => {
   test('restore waits for official Cuy in-flight drain', () => {
     expect(REPL).toContain('!someInFlightDrainCommand()')
-    expect(REPL).toContain('getCommandQueueLength() === 0')
+    expect(REPL).toContain('!hasEditableCommandsInQueue()')
   })
 
   test('Ruy checks snapshot or live isActive', () => {

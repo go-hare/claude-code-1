@@ -55,8 +55,10 @@ bun run check:ci          # 非改写复核，等同 CI 的 `biome ci .`（prech
 # Check unused exports
 bun run check:unused
 
-# 产物完整性
+# 产物完整性与架构护栏
 bun run check:bundle
+bun run check:arch        # 架构适应度护栏（0 packages->src、17 子域 0 SCC、层间倒挂、5k 行上限、0 stub 残留）
+bun run check:mocks       # 部分 mock.module() 污染体检（必须 0 告警）
 
 # Full check (typecheck + lint fix + test + docs) — 任务完成后必须运行
 bun run precheck
@@ -89,7 +91,7 @@ bun run docs:dev
 - **Lint/Format**: Biome (`biome.json`)。覆盖 `src/`、`scripts/`、`packages/` 全项目（含 `packages/@ant/`）。`bun run lint` / `bun run lint:fix` / `bun run format` / `bun run check` / `bun run check:fix`。43 条规则因 decompiled 代码被关闭，仅保留 `recommended` 基线。
 - **Pre-commit**: husky + lint-staged。提交时自动对暂存文件执行 `biome check --fix`（TS/JS）和 `biome format --write`（JSON）。
 - **Defines**: 集中管理在 `scripts/defines.ts`，`MACRO.VERSION` **从 `package.json` 读取**以避免版本漂移。改版本号只改 `package.json`。
-- **CI**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `push` / `pull_request` 到 `main` 时使用锁定版本 `bun 1.3.11` 自动运行 `typecheck`、`bun run check:ci`（`biome ci .`）、`bun run docs:check --quiet`、目录隔离的核心单测/集成测试门禁（避免 Bun 进程全局 `mock.module` 跨目录污染）与 `bun run build && bun run check:bundle`；本地提交前仍应执行 `bun run precheck`。
+- **CI**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `push` / `pull_request` 到 `main` 时使用锁定版本 `bun 1.3.11` 并行执行静态门禁 job（`typecheck` + `typecheck:scripts` + `acp-link`、`bun run check:ci`、`bun run docs:check --quiet`、`bun run check:arch`、`bun run check:mocks`、`bun run build && bun run check:bundle`）与 4 路 `strategy.matrix` 全库分片隔离测试门禁（`bun run test:ci --shard=1..4/4`，动态扫描 100% 覆盖全部 **3,107** 个测试文件 / **116** 个子系统隔离批次，杜绝 Bun 进程全局 `mock.module` 跨目录污染）；本地提交前仍应执行 `bun run precheck`。
 
 ### Entry & Bootstrap
 

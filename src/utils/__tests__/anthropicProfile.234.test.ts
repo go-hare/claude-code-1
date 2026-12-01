@@ -1,14 +1,38 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
-import { mkdirSync, writeFileSync } from 'fs'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
+import { mkdirSync, readFileSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { logMock } from '../../../tests/mocks/log'
+import {
+  analyticsMock,
+  restoreAnalyticsMock,
+} from '../../../tests/mocks/analytics.js'
 import { debugMock } from '../../../tests/mocks/debug'
+import { logMock } from '../../../tests/mocks/log'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+import * as realDebug from '../debug.js'
+import * as realLog from '../log.js'
 
-import { analyticsMock } from '../../../tests/mocks/analytics.js'
+const logSnap = snapshotModuleExports(realLog)
+const debugSnap = snapshotModuleExports(realDebug)
+
 mock.module('../../services/analytics/index.js', analyticsMock)
 mock.module('../log.ts', logMock)
+mock.module('../log.js', logMock)
 mock.module('../debug.ts', debugMock)
+mock.module('../debug.js', debugMock)
+
+afterAll(() => {
+  mock.module('../../services/analytics/index.js', restoreAnalyticsMock)
+  mock.module('src/services/analytics/index.js', restoreAnalyticsMock)
+  mock.module('../log.ts', () => ({ ...logSnap }))
+  mock.module('../log.js', () => ({ ...logSnap }))
+  mock.module('src/utils/log.ts', () => ({ ...logSnap }))
+  mock.module('src/utils/log.js', () => ({ ...logSnap }))
+  mock.module('../debug.ts', () => ({ ...debugSnap }))
+  mock.module('../debug.js', () => ({ ...debugSnap }))
+  mock.module('src/utils/debug.ts', () => ({ ...debugSnap }))
+  mock.module('src/utils/debug.js', () => ({ ...debugSnap }))
+})
 
 const {
   AnthropicProfileOauthError,
@@ -257,7 +281,7 @@ describe('leftover 239 profile A5 / uD / oRr / DJo', () => {
     expect(tok?.token).toBe('tok_new')
     expect(fetchFn).toHaveBeenCalledTimes(1)
     const written = JSON.parse(
-      await Bun.file(join(dir, 'credentials', 'default.json')).text(),
+      readFileSync(join(dir, 'credentials', 'default.json'), 'utf8'),
     )
     expect(written.access_token).toBe('tok_new')
     expect(written.refresh_token).toBe('rt-new')

@@ -1,23 +1,47 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from 'bun:test'
 import { bunBundleMock } from '../../../tests/mocks/bunBundle.js'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 
 mock.module('bun:bundle', bunBundleMock)
 
 // Capture injected faults and handle calls for assertions
-let mockHandle: any = null
-let lastFault: any = null
+type CapturedFault = {
+  kind?: string
+  method?: string
+  status?: number
+  errorType?: string
+  count?: number
+}
+let mockHandle: ReturnType<typeof makeMockHandle> | null = null
+let lastFault: CapturedFault | null = null
 let fireCloseCalled: number | null = null
 let forceReconnectCalled = false
 let wakePolled = false
 let describeResult = 'bridge-status: ok'
 
+const realBridgeDebug = await import('src/bridge/bridgeDebug.js')
+const bridgeDebugSnap = snapshotModuleExports(realBridgeDebug)
+
 mock.module('src/bridge/bridgeDebug.ts', () => ({
+  ...bridgeDebugSnap,
   getBridgeDebugHandle: () => mockHandle,
   registerBridgeDebugHandle: () => {},
   clearBridgeDebugHandle: () => {},
   injectBridgeFault: () => {},
-  wrapApiForFaultInjection: (api: any) => api,
+  wrapApiForFaultInjection: <T>(api: T) => api,
 }))
+
+afterAll(() => {
+  mock.module('src/bridge/bridgeDebug.ts', () => ({ ...bridgeDebugSnap }))
+})
 
 function makeMockHandle() {
   return {
@@ -27,7 +51,7 @@ function makeMockHandle() {
     forceReconnect: () => {
       forceReconnectCalled = true
     },
-    injectFault: (fault: any) => {
+    injectFault: (fault: CapturedFault) => {
       lastFault = fault
     },
     wakePollLoop: () => {

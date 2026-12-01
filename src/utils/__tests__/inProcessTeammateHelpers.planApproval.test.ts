@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import * as realTeamHelpers from 'src/utils/swarm/teamHelpers.js'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 
@@ -18,6 +18,10 @@ mock.module('src/utils/swarm/teamHelpers.js', () => ({
   ...teamHelpersSnap,
   setMemberMode: setMemberModeMock,
 }))
+
+afterAll(() => {
+  mock.module('src/utils/swarm/teamHelpers.js', () => ({ ...teamHelpersSnap }))
+})
 
 function makeTask(
   overrides: Partial<InProcessTeammateTaskState> = {},

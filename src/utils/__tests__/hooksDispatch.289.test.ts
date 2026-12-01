@@ -1,8 +1,28 @@
 import { describe, expect, test } from 'bun:test'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import { constants as bufferConstants } from 'node:buffer'
 import stripAnsi from 'strip-ansi'
+import { getPlatform } from '../platform.js'
+import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
+import {
+  enforceThroughFamilyOnlyHookResult,
+  isSdkHostOwnAskCallback,
+  remapHookInputForMatchedHook,
+  remapHookInputForOwnTool,
+} from '../hooks/hookConfigRegistry.js'
+import {
+  applyOnFailureBlockToAggregatedHookResult,
+  applyOnFailureBlockToHookResult,
+  escapeSystemReminderTags,
+  formatHookCompletionDebugLog,
+  shouldBlockOnFailureForEvent,
+} from '../hooks/hookCore.js'
+import {
+  formatHookErrorOutput,
+  HOOK_EXIT_127_PRETOOL_MESSAGE,
+} from '../hooks/hookErrorDisplay.js'
 import {
   getHookStdioError,
   selectCompleteHookOutput,
@@ -114,6 +134,26 @@ function harness(
   let httpTimeout: unknown
   let mcpArguments: unknown[] = []
   const globals = {
+    AbortController,
+    AbortSignal,
+    AsyncLocalStorage,
+    HostSlot,
+    getBootstrapSessionHost,
+    getPlatform,
+    setTimeout,
+    clearTimeout,
+    startHookHeartbeat: () => undefined,
+    applyOnFailureBlockToHookResult,
+    applyOnFailureBlockToAggregatedHookResult,
+    escapeSystemReminderTags,
+    formatHookCompletionDebugLog,
+    formatHookErrorOutput,
+    HOOK_EXIT_127_PRETOOL_MESSAGE,
+    shouldBlockOnFailureForEvent,
+    enforceThroughFamilyOnlyHookResult,
+    isSdkHostOwnAskCallback,
+    remapHookInputForMatchedHook,
+    remapHookInputForOwnTool,
     bufferConstants,
     getFeatureValueWithSource: () => ({ value: false, source: 'fallback' }),
     getHookStdioError,
@@ -461,6 +501,9 @@ describe('densable 289 hook dispatch', () => {
         getSettingsForSource: () => ({ disableAllHooks: true }),
         shouldDisableAllHooksIncludingManaged: () => true,
         shouldAllowManagedHooksOnly: () => false,
+        isToolServerDaemonMode: () => false,
+        isManagedEnabledPlugin: () => false,
+        logForDebugging: () => {},
         getHooksConfigFromSnapshot: () => ({
           Stop: [{ hooks: [{ type: 'command', command: 'inert' }] }],
         }),
@@ -612,6 +655,9 @@ describe('densable 289 hook dispatch', () => {
         stripAnsi,
         shouldFailClosedHookInput,
         CLASSIC_HOOK_HOP_SITE: {},
+        startHookHeartbeat: () => undefined,
+        applyOnFailureBlockToAggregatedHookResult,
+        randomUUID: () => 'id',
         logError: () => {},
         validateHookInputSize: () => {},
         trackHookExecution: () => ({
@@ -726,6 +772,9 @@ describe('densable 289 hook dispatch', () => {
         stripAnsi,
         shouldFailClosedHookInput,
         CLASSIC_HOOK_HOP_SITE: {},
+        startHookHeartbeat: () => undefined,
+        applyOnFailureBlockToAggregatedHookResult,
+        randomUUID: () => 'id',
         logError: () => {},
         validateHookInputSize: () => {},
         trackHookExecution: () => ({
@@ -790,7 +839,6 @@ describe('densable 289 hook dispatch', () => {
           signal: new AbortController().signal,
           cleanup: () => {},
         }),
-        randomUUID: () => 'id',
         isAsyncHookJSONOutput: () => false,
         isSyncHookJSONOutput: () => true,
         logForDebugging: () => {},

@@ -31,8 +31,11 @@ describe('process_exit wired on prompt_input_exit (densable nst/WFl)', () => {
     )
     expect(exitCmd).toContain('exitPromptShutdown')
 
-    const repl = readFileSync(join(root, 'src/screens/REPL.tsx'), 'utf8')
-    expect(repl).toContain('exitPromptShutdown')
+    const replLifecycle = readFileSync(
+      join(root, 'src/screens/repl/useReplSessionLifecycle.tsx'),
+      'utf8',
+    )
+    expect(replLifecycle).toContain('exitPromptShutdown')
 
     // xTo uses background_handoff cancel, then oc via prompt_input_exit
     // (gracefulShutdown still runs process_exit idempotently).

@@ -1,4 +1,5 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import { buildShellSpawnEnv } from '../../Shell.js'
 import {
   buildClearAliasAndFunctionCommand,
@@ -7,7 +8,10 @@ import {
   STRIPPED_EXPORTED_FUNC_ENV_KEYS,
 } from '../ShellSnapshot.js'
 
+const astSnap = snapshotModuleExports(await import('../ast.js'))
+
 mock.module('../ast.js', () => ({
+  ...astSnap,
   parseForSecurity: async (cmd: string) => ({
     kind: 'simple',
     bareAssignmentNames: [],
@@ -15,7 +19,11 @@ mock.module('../ast.js', () => ({
   }),
 }))
 
-import { buildMacOsGitGrepCLocaleWrapper } from '../gitGrepLocale.js'
+const { buildMacOsGitGrepCLocaleWrapper } = await import('../gitGrepLocale.js')
+
+afterAll(() => {
+  mock.module('../ast.js', () => ({ ...astSnap }))
+})
 
 describe('v2.1.314 shell alignment (#1440, #1448)', () => {
   test('#1440 clears which/unsetenv aliases & functions and strips BASH_FUNC_which/unsetenv from spawn env', () => {

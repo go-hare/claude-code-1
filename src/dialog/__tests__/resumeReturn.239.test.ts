@@ -207,7 +207,16 @@ describe('iXg placement (picker vs REPL)', () => {
       join(root, 'screens/ResumeConversation.tsx'),
       'utf8',
     )
-    const repl = readFileSync(join(root, 'screens/REPL.tsx'), 'utf8')
+    const repl =
+      readFileSync(
+        join(root, 'screens/repl/useReplSessionLifecycle.tsx'),
+        'utf8',
+      ) +
+      '\n' +
+      readFileSync(
+        join(root, 'screens/repl/useReplTurnOrchestration.tsx'),
+        'utf8',
+      )
     const jsu = readFileSync(join(root, 'dialog/jsuRenderers.tsx'), 'utf8')
     expect(picker).not.toContain('ResumeReturnDialog')
     expect(picker).not.toContain('evaluateResumeReturnOffer')

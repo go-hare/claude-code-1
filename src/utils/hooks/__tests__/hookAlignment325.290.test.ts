@@ -101,8 +101,12 @@ describe('#343 onFailure: block — stoppedAfterItsTimeout & shouldBlockOnFailur
     )
     expect(hooksSrc).toContain('commandResult.stoppedAfterItsTimeout !== true')
     expect(hooksSrc).toContain('...(abortedByParent && { cancelled: true })')
-    expect(hooksSrc).toContain(
-      '...(commandResult.stoppedAfterItsTimeout && {\n            stoppedAfterItsTimeout: true,\n          })',
+    const entryExecutorSrc = readFileSync(
+      join(SRC_ROOT, 'utils/hooks/hookEntryExecutor.ts'),
+      'utf8',
+    )
+    expect(entryExecutorSrc).toContain(
+      '...(commandResult.stoppedAfterItsTimeout && {\n          stoppedAfterItsTimeout: true,\n        })',
     )
   })
 })
@@ -261,14 +265,26 @@ describe('#520 orphaned AbortSignal on /clear & clears counter', () => {
     expect(recoverySrc).toContain('overdueSessionStartHooks')
     expect(recoverySrc).toContain('orphaned: overdueController.signal')
 
-    const printSrc = readFileSync(join(SRC_ROOT, 'cli/print.ts'), 'utf8')
-    expect(printSrc).toContain('supportOverdueSessionStartHooks: true')
-    expect(printSrc).toContain('sessionStartState.clears !== snapshotClears')
-    expect(printSrc).toContain(
+    const sessionBootstrapSrc = readFileSync(
+      join(SRC_ROOT, 'cli/print/sessionBootstrap.ts'),
+      'utf8',
+    )
+    expect(sessionBootstrapSrc).toContain(
+      'supportOverdueSessionStartHooks: true',
+    )
+
+    const mcpAndPluginsSrc = readFileSync(
+      join(SRC_ROOT, 'cli/print/mcpAndPlugins.ts'),
+      'utf8',
+    )
+    expect(mcpAndPluginsSrc).toContain(
+      'sessionStartState.clears !== snapshotClears',
+    )
+    expect(mcpAndPluginsSrc).toContain(
       "event as { type?: string }).type === 'conversation_reset'",
     )
-    expect(printSrc).toContain('overdueSessionStartHooks?.abort()')
-    expect(printSrc).toContain('sessionStartState.clears++')
+    expect(mcpAndPluginsSrc).toContain('overdueSessionStartHooks?.abort()')
+    expect(mcpAndPluginsSrc).toContain('sessionStartState.clears++')
   })
 })
 
@@ -292,8 +308,11 @@ describe('#206 print.ts pollEmptyDispatch clearCommandScopedAllowRules', () => {
   })
 
   test('print.ts pollEmptyDispatch calls clearCommandScopedAllowRules', () => {
-    const printSrc = readFileSync(join(SRC_ROOT, 'cli/print.ts'), 'utf8')
-    expect(printSrc).toContain(
+    const turnDrainSrc = readFileSync(
+      join(SRC_ROOT, 'cli/print/turnDrain.ts'),
+      'utf8',
+    )
+    expect(turnDrainSrc).toContain(
       '...clearCommandScopedAllowRules(prev.toolPermissionContext),',
     )
   })

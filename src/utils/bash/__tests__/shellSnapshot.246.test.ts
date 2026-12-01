@@ -22,7 +22,9 @@ describe('densable 2.1.246 #53 bash snapshot no base64', () => {
   test('bash shell-options block no longer repeats shopt -p', () => {
     const optionsIdx = SRC.indexOf('echo "# Shell Options"')
     const bashOptions = SRC.slice(optionsIdx)
-    expect(bashOptions).toContain('set -o | grep "on"')
+    expect(bashOptions).toContain(
+      'set -o | awk \'$2 == "on" || $1 == "monitor" {print "set -o " $1}\'',
+    )
     expect(bashOptions).toContain('shopt -s expand_aliases')
     expect(bashOptions.indexOf('shopt -p')).toBe(-1)
   })

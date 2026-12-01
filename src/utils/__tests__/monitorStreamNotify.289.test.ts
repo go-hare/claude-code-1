@@ -352,7 +352,7 @@ describe('densable 2.1.289 xe attach locks', () => {
     expect(src).toContain('onStdout:')
     expect(src).toContain('pump?.onData')
     expect(src).toContain('monitorExpiredEvent')
-    expect(src).toContain('shellCommand.result.then')
+    expect(src).toMatch(/shellCommand\.result\s*\.then\(/)
     expect(src).toContain('stream.reportExit(handle)')
     expect(src).not.toContain('export function j6(')
     expect(src).not.toContain('export function w1n(')

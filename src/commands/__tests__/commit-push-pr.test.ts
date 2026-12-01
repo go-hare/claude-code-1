@@ -16,20 +16,41 @@ const gitSnap = snapshotModuleExports(realGit)
 
 mock.module('bun:bundle', bunBundleMock)
 
+let mockAttributionTexts = { commit: '', pr: '' }
+let mockEnhancedPRAttribution: string | undefined
+let mockIsUndercover = false
+let mockUndercoverInstructions = ''
+let mockExecuteShellCommandsInPrompt: (
+  content: string,
+  ctx: unknown,
+) => Promise<string> = async (content: string) => content
+
+const realAttribution = await import('src/utils/attribution.js')
+const attributionSnap = snapshotModuleExports(realAttribution)
 mock.module('src/utils/attribution.ts', () => ({
-  getAttributionTexts: () => ({ commit: '', pr: '' }),
-  getEnhancedPRAttribution: async () => undefined,
+  ...attributionSnap,
+  getAttributionTexts: () => mockAttributionTexts,
+  getEnhancedPRAttribution: async () => mockEnhancedPRAttribution,
   countUserPromptsInMessages: () => 0,
 }))
 
+const realUndercover = await import('src/utils/undercover.js')
+const undercoverSnap = snapshotModuleExports(realUndercover)
 mock.module('src/utils/undercover.ts', () => ({
-  isUndercover: () => false,
-  getUndercoverInstructions: () => '',
+  ...undercoverSnap,
+  isUndercover: () => mockIsUndercover,
+  getUndercoverInstructions: () => mockUndercoverInstructions,
   shouldShowUndercoverAutoNotice: () => false,
 }))
 
+const realPromptShellExecution = await import(
+  'src/utils/promptShellExecution.js'
+)
+const promptShellExecutionSnap = snapshotModuleExports(realPromptShellExecution)
 mock.module('src/utils/promptShellExecution.ts', () => ({
-  executeShellCommandsInPrompt: async (content: string) => content,
+  ...promptShellExecutionSnap,
+  executeShellCommandsInPrompt: async (content: string, ctx: unknown) =>
+    mockExecuteShellCommandsInPrompt(content, ctx),
 }))
 
 // IMPORTANT: mock.module is process-global. findGitRoot/findCanonicalGitRoot
@@ -121,6 +142,11 @@ mock.module('src/utils/git.ts', () => ({
 
 afterAll(() => {
   mock.module('src/utils/git.ts', () => ({ ...gitSnap }))
+  mock.module('src/utils/attribution.ts', () => ({ ...attributionSnap }))
+  mock.module('src/utils/undercover.ts', () => ({ ...undercoverSnap }))
+  mock.module('src/utils/promptShellExecution.ts', () => ({
+    ...promptShellExecutionSnap,
+  }))
 })
 
 let commitPushPr: Command
@@ -129,6 +155,11 @@ let originalSafeUser: string | undefined
 let originalUser: string | undefined
 
 beforeEach(async () => {
+  mockAttributionTexts = { commit: '', pr: '' }
+  mockEnhancedPRAttribution = undefined
+  mockIsUndercover = false
+  mockUndercoverInstructions = ''
+  mockExecuteShellCommandsInPrompt = async (content: string) => content
   originalUserType = process.env.USER_TYPE
   originalSafeUser = process.env.SAFEUSER
   originalUser = process.env.USER
@@ -285,20 +316,31 @@ describe('commit-push-pr getPromptForCommand', () => {
   })
 
   test('getAppState override in context includes ALLOWED_TOOLS', async () => {
-    let capturedGetAppState: (() => any) | undefined
+    let capturedGetAppState:
+      | (() => {
+          toolPermissionContext: { alwaysAllowRules: { command: string[] } }
+          someState?: string
+        })
+      | undefined
 
-    // Re-mock executeShellCommandsInPrompt to capture the context argument
-    mock.module('src/utils/promptShellExecution.ts', () => ({
-      executeShellCommandsInPrompt: async (content: string, ctx: any) => {
-        capturedGetAppState = ctx.getAppState.bind(ctx)
-        return content
-      },
-    }))
+    mockExecuteShellCommandsInPrompt = async (content, ctx) => {
+      const typedCtx = ctx as {
+        getAppState: () => {
+          toolPermissionContext: { alwaysAllowRules: { command: string[] } }
+          someState?: string
+        }
+      }
+      capturedGetAppState = typedCtx.getAppState.bind(typedCtx)
+      return content
+    }
 
-    // Re-import to pick up the new mock
     const { default: freshCmd } = await import('../commit-push-pr.js')
 
-    await (freshCmd as any).getPromptForCommand('', {
+    await (
+      freshCmd as unknown as {
+        getPromptForCommand: (args: string, ctx: unknown) => Promise<unknown>
+      }
+    ).getPromptForCommand('', {
       getAppState: () => ({
         toolPermissionContext: {
           alwaysAllowRules: { command: ['pre-existing'] },
@@ -324,33 +366,28 @@ describe('commit-push-pr getPromptForCommand', () => {
   test('ant undercover path strips reviewer/slack/changelog sections', async () => {
     process.env.USER_TYPE = 'ant'
 
-    // Re-mock undercover to return true for this test
-    mock.module('src/utils/undercover.ts', () => ({
-      isUndercover: () => true,
-      getUndercoverInstructions: () => 'UNDERCOVER_INSTRUCTIONS',
-      shouldShowUndercoverAutoNotice: () => false,
-    }))
-
-    // Also re-mock attribution to return commit text
-    mock.module('src/utils/attribution.ts', () => ({
-      getAttributionTexts: () => ({
-        commit: 'Attribution text',
-        pr: 'PR Attribution',
-      }),
-      getEnhancedPRAttribution: async () => 'Enhanced PR Attribution',
-      countUserPromptsInMessages: () => 0,
-    }))
+    mockIsUndercover = true
+    mockUndercoverInstructions = 'UNDERCOVER_INSTRUCTIONS'
+    mockAttributionTexts = {
+      commit: 'Attribution text',
+      pr: 'PR Attribution',
+    }
+    mockEnhancedPRAttribution = 'Enhanced PR Attribution'
 
     const { default: freshCmd } = await import('../commit-push-pr.js')
 
-    const result = await (freshCmd as any).getPromptForCommand(
-      '',
-      makeContext(),
-    )
+    const result = await (
+      freshCmd as unknown as {
+        getPromptForCommand: (
+          args: string,
+          ctx: unknown,
+        ) => Promise<Array<{ text: string }>>
+      }
+    ).getPromptForCommand('', makeContext())
     expect(Array.isArray(result)).toBe(true)
     // The undercover path removes slackStep, changelogSection, and reviewer args
     // The prompt should not contain those sections
-    expect(result[0].text).not.toContain('CHANGELOG:START')
-    expect(result[0].text).not.toContain('Slack')
+    expect(result[0]!.text).not.toContain('CHANGELOG:START')
+    expect(result[0]!.text).not.toContain('Slack')
   })
 })

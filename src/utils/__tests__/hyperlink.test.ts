@@ -37,19 +37,37 @@ describe('createHyperlink', () => {
     expect(result).toEndWith(`${OSC8_START}${OSC8_END}`)
   })
 
-  test('not supported: returns plain URL regardless of content', () => {
+  test('not supported: preserves distinct content with URL in parens (2.1.295 #373)', () => {
     const url = 'https://example.com'
     const result = createHyperlink(url, 'some content', {
       supportsHyperlinks: false,
+      mayWriteHyperlink: false,
     })
 
-    expect(result).toBe(url)
+    expect(result).toBe(`some content (${url})`)
+  })
+
+  test('not supported + equivalent URL content: returns plain URL without duplication', () => {
+    const url = 'https://example.com'
+    expect(
+      createHyperlink(url, 'example.com', {
+        supportsHyperlinks: false,
+        mayWriteHyperlink: false,
+      }),
+    ).toBe(url)
+    expect(
+      createHyperlink(url, url, {
+        supportsHyperlinks: false,
+        mayWriteHyperlink: false,
+      }),
+    ).toBe(url)
   })
 
   test('not supported + no content: returns plain URL', () => {
     const url = 'https://example.com/path?q=1'
     const result = createHyperlink(url, undefined, {
       supportsHyperlinks: false,
+      mayWriteHyperlink: false,
     })
 
     expect(result).toBe(url)
@@ -67,6 +85,7 @@ describe('createHyperlink', () => {
     const url = 'https://example.com/path?a=1&b=2#section'
     const result = createHyperlink(url, undefined, {
       supportsHyperlinks: false,
+      mayWriteHyperlink: false,
     })
 
     expect(result).toBe(url)

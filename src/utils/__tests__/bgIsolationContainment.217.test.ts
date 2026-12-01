@@ -35,9 +35,10 @@ import {
 import { debugMock } from '../../../tests/mocks/debug.js'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 import * as realConcurrentSessions from '../concurrentSessions.js'
-import * as realWorktree from '../worktree.js'
-import * as realSettings from '../settings/settings.js'
 import * as realCwd from '../cwd.js'
+import * as realDebug from '../debug.js'
+import * as realSettings from '../settings/settings.js'
+import * as realWorktree from '../worktree.js'
 
 // densable qRu/nKr/ZRu need real findGitRoot — do NOT mock.module('../git.js').
 // Bun mock.module is process-global and poisons sibling ZRu AST tests.
@@ -46,6 +47,7 @@ const concurrentSnap = snapshotModuleExports(realConcurrentSessions)
 const worktreeSnap = snapshotModuleExports(realWorktree)
 const settingsSnap = snapshotModuleExports(realSettings)
 const cwdSnap = snapshotModuleExports(realCwd)
+const debugSnap = snapshotModuleExports(realDebug)
 
 const mockIsBgSession = mock(() => false)
 const mockGetCurrentWorktreeSession = mock(
@@ -118,9 +120,9 @@ afterAll(() => {
   mock.module('../worktree.js', () => ({ ...worktreeSnap }))
   mock.module('../settings/settings.js', () => ({ ...settingsSnap }))
   mock.module('../cwd.js', () => ({ ...cwdSnap }))
-  mock.module('../debug.js', debugMock)
-  mock.module('src/utils/debug.js', debugMock)
-  mock.module('src/utils/debug.ts', debugMock)
+  mock.module('../debug.js', () => ({ ...debugSnap }))
+  mock.module('src/utils/debug.js', () => ({ ...debugSnap }))
+  mock.module('src/utils/debug.ts', () => ({ ...debugSnap }))
 })
 
 const {

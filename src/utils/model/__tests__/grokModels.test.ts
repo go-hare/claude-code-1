@@ -127,10 +127,13 @@ describe('Grok window wiring through getContextWindowForModel', () => {
     )
   })
 
-  test('unlisted grok-3-mini-fast stays unknown 200k', () => {
+  test('unlisted grok-3-mini-fast stays unknown (1M default per 2.1.323, 200k with DISABLE_1M)', () => {
+    delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
     expect(isRecognizedModelForWindowEnforcement('grok-3-mini-fast')).toBe(
       false,
     )
+    expect(getContextWindowForModel('grok-3-mini-fast')).toBe(1_000_000)
+    process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1'
     expect(getContextWindowForModel('grok-3-mini-fast')).toBe(200_000)
   })
 

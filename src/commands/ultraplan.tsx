@@ -8,22 +8,11 @@ import {
   logEvent,
 } from '../services/analytics/index.js';
 import type { AppState } from '../state/AppStateStore.js';
-import {
-  checkRemoteAgentEligibility,
-  formatPreconditionError,
-  RemoteAgentTask,
-  type RemoteAgentTaskState,
-  registerRemoteAgentTask,
-} from '../tasks/RemoteAgentTask/RemoteAgentTask.js';
+import type { RemoteAgentTaskState } from '../tasks/RemoteAgentTask/RemoteAgentTask.js';
 import type { LocalJSXCommandCall } from '../types/command.js';
 import { logForDebugging } from '../utils/debug.js';
 import { errorMessage } from '../utils/errors.js';
 import { logError } from '../utils/log.js';
-import { enqueuePendingNotification } from '../utils/messageQueueManager.js';
-import { updateTaskState } from '../utils/task/framework.js';
-import { createTaskRegistry } from '../utils/taskRegistry.js';
-import { archiveRemoteSession, teleportToRemote } from '../utils/teleport.js';
-import { pollForApprovedExitPlanMode, UltraplanPollError } from '../utils/ultraplan/ccrSession.js';
 import {
   getPromptText,
   getDialogConfig,
@@ -82,29 +71,59 @@ export function buildUltraplanPrompt(blurb: string, seedPlan?: string, promptId?
   return parts.join('\n');
 }
 
+// Per-task in-flight stop guard shared between stopUltraplan and
+// startDetachedPoll so concurrent stop clicks cannot double-notify and an
+// in-flight poll resolution cannot race ahead of a user-initiated stop while
+// stopUltraplan's lazy chunk imports are pending.
+const stoppingUltraplanTasks = new Set<string>();
+
+type DetachedPollPreloaded = {
+  enqueuePendingNotification?: typeof import('../utils/messageQueueManager.js').enqueuePendingNotification;
+  archiveRemoteSession?: typeof import('../utils/teleport.js').archiveRemoteSession;
+};
+
 function startDetachedPoll(
   taskId: string,
   sessionId: string,
   url: string,
   getAppState: () => AppState,
   setAppState: (f: (prev: AppState) => AppState) => void,
+  preloaded?: DetachedPollPreloaded,
 ): void {
   const started = Date.now();
   let failed = false;
   void (async () => {
+    let enqueuePendingNotification = preloaded?.enqueuePendingNotification;
+    let archiveRemoteSession = preloaded?.archiveRemoteSession;
+    let updateTaskState: typeof import('../utils/task/framework.js').updateTaskState | undefined;
+    let UltraplanPollError: typeof import('../utils/ultraplan/ccrSession.js').UltraplanPollError | undefined;
     try {
+      const [messageQueueManager, framework, teleport, ccrSession] = await Promise.all([
+        import('../utils/messageQueueManager.js'),
+        import('../utils/task/framework.js'),
+        import('../utils/teleport.js'),
+        import('../utils/ultraplan/ccrSession.js'),
+      ]);
+      enqueuePendingNotification = messageQueueManager.enqueuePendingNotification;
+      updateTaskState = framework.updateTaskState;
+      archiveRemoteSession = teleport.archiveRemoteSession;
+      UltraplanPollError = ccrSession.UltraplanPollError;
+      const { pollForApprovedExitPlanMode } = ccrSession;
+      const updateTask = framework.updateTaskState;
+      const notify = messageQueueManager.enqueuePendingNotification;
+
       const { plan, rejectCount, executionTarget } = await pollForApprovedExitPlanMode(
         sessionId,
         getUltraplanTimeoutMs(),
         phase => {
           if (phase === 'needs_input') logEvent('tengu_ultraplan_awaiting_input', {});
-          updateTaskState<RemoteAgentTaskState>(taskId, setAppState, t => {
+          updateTask<RemoteAgentTaskState>(taskId, setAppState, t => {
             if (t.status !== 'running') return t;
             const next = phase === 'running' ? undefined : phase;
             return t.ultraplanPhase === next ? t : { ...t, ultraplanPhase: next };
           });
         },
-        () => getAppState().tasks?.[taskId]?.status !== 'running',
+        () => getAppState().tasks?.[taskId]?.status !== 'running' || stoppingUltraplanTasks.has(taskId),
       );
       logEvent('tengu_ultraplan_approved', {
         duration_ms: Date.now() - started,
@@ -116,15 +135,15 @@ function startDetachedPoll(
         // User chose "execute in CCR" in the browser PlanModal — the remote
         // session is now coding. Skip archive (ARCHIVE has no running-check,
         // would kill mid-execution) and skip the choice dialog (already chose).
-        // Guard on task status so a poll that resolves after stopUltraplan
-        // doesn't notify for a killed session.
+        // Guard on task status and in-flight stop so a poll that resolves
+        // during or after stopUltraplan doesn't notify for a killed session.
         const task = getAppState().tasks?.[taskId];
-        if (task?.status !== 'running') return;
-        updateTaskState<RemoteAgentTaskState>(taskId, setAppState, t =>
+        if (task?.status !== 'running' || stoppingUltraplanTasks.has(taskId)) return;
+        updateTask<RemoteAgentTaskState>(taskId, setAppState, t =>
           t.status !== 'running' ? t : { ...t, status: 'completed', endTime: Date.now() },
         );
         setAppState(prev => (prev.ultraplanSessionUrl === url ? { ...prev, ultraplanSessionUrl: undefined } : prev));
-        enqueuePendingNotification({
+        notify({
           value: [
             `Ultraplan approved — executing in the cloud session. Follow along at: ${url}`,
             '',
@@ -135,11 +154,11 @@ function startDetachedPoll(
       } else {
         // Teleport: set pendingChoice so REPL mounts UltraplanChoiceDialog.
         // The dialog owns archive + URL clear on choice. Guard on task status
-        // so a poll that resolves after stopUltraplan doesn't resurrect the
-        // dialog for a killed session.
+        // and in-flight stop so a poll that resolves during or after
+        // stopUltraplan doesn't resurrect the dialog for a killed session.
         setAppState(prev => {
           const task = prev.tasks?.[taskId];
-          if (!task || task.status !== 'running') return prev;
+          if (!task || task.status !== 'running' || stoppingUltraplanTasks.has(taskId)) return prev;
           return {
             ...prev,
             ultraplanPendingChoice: { plan, sessionId, taskId },
@@ -147,26 +166,33 @@ function startDetachedPoll(
         });
       }
     } catch (e) {
-      // If the task was stopped (stopUltraplan sets status=killed), the poll
-      // erroring is expected — skip the failure notification and cleanup
-      // (kill() already archived; stopUltraplan cleared the URL).
+      // If the task was stopped (stopUltraplan sets status=killed or is
+      // mid-stop), the poll erroring is expected — skip the failure
+      // notification and cleanup (kill() already archived; stopUltraplan
+      // cleared the URL).
       const task = getAppState().tasks?.[taskId];
-      if (task?.status !== 'running') return;
+      if (task?.status !== 'running' || stoppingUltraplanTasks.has(taskId)) return;
       failed = true;
+      const pollError = UltraplanPollError !== undefined && e instanceof UltraplanPollError ? e : undefined;
+      if (!pollError) {
+        logError(e);
+      }
       logEvent('tengu_ultraplan_failed', {
         duration_ms: Date.now() - started,
-        reason: (e instanceof UltraplanPollError
-          ? e.reason
+        reason: (pollError
+          ? pollError.reason
           : 'network_or_unknown') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        reject_count: e instanceof UltraplanPollError ? e.rejectCount : undefined,
+        reject_count: pollError?.rejectCount,
       });
-      enqueuePendingNotification({
+      enqueuePendingNotification?.({
         value: `Ultraplan failed: ${errorMessage(e)}\n\nSession: ${url}`,
         mode: 'task-notification',
       });
       // Error path owns cleanup; teleport path defers to the dialog; remote
       // path handled its own cleanup above.
-      void archiveRemoteSession(sessionId).catch(e => logForDebugging(`ultraplan archive failed: ${String(e)}`));
+      if (archiveRemoteSession) {
+        void archiveRemoteSession(sessionId).catch(err => logForDebugging(`ultraplan archive failed: ${String(err)}`));
+      }
       setAppState(prev =>
         // Compare against this poll's URL so a newer relaunched session's
         // URL isn't cleared by a stale poll erroring out.
@@ -180,9 +206,25 @@ function startDetachedPoll(
       // isBackgroundTask before the pill can render the phase state.
       // Failure path has no dialog, so it owns the status transition here.
       if (failed) {
-        updateTaskState<RemoteAgentTaskState>(taskId, setAppState, t =>
-          t.status !== 'running' ? t : { ...t, status: 'failed', endTime: Date.now() },
-        );
+        if (updateTaskState) {
+          updateTaskState<RemoteAgentTaskState>(taskId, setAppState, t =>
+            t.status !== 'running' ? t : { ...t, status: 'failed', endTime: Date.now() },
+          );
+        } else {
+          // Fallback if task/framework.js chunk failed to load: still
+          // transition the task out of 'running' directly so UI state is clean.
+          setAppState(prev => {
+            const task = prev.tasks?.[taskId];
+            if (!task || task.status !== 'running') return prev;
+            return {
+              ...prev,
+              tasks: {
+                ...prev.tasks,
+                [taskId]: { ...task, status: 'failed', endTime: Date.now() },
+              },
+            };
+          });
+        }
       }
     }
   })();
@@ -218,30 +260,74 @@ export async function stopUltraplan(
   setAppState: (f: (prev: AppState) => AppState) => void,
   getAppState: () => AppState,
 ): Promise<void> {
-  // RemoteAgentTask.kill archives the session (with .catch) — no separate
-  // archive call needed here.
-  await RemoteAgentTask.kill(taskId, createTaskRegistry(getAppState, setAppState));
-  setAppState(prev =>
-    prev.ultraplanSessionUrl || prev.ultraplanPendingChoice || prev.ultraplanLaunching
-      ? {
-          ...prev,
-          ultraplanSessionUrl: undefined,
-          ultraplanPendingChoice: undefined,
-          ultraplanLaunching: undefined,
-        }
-      : prev,
-  );
-  const url = getRemoteSessionUrl(sessionId, process.env.SESSION_INGRESS_URL);
-  enqueuePendingNotification({
-    value: `Ultraplan stopped.\n\nSession: ${url}`,
-    mode: 'task-notification',
-  });
-  enqueuePendingNotification({
-    value:
-      'The user stopped the ultraplan session above. Do not respond to the stop notification — wait for their next message.',
-    mode: 'task-notification',
-    isMeta: true,
-  });
+  if (stoppingUltraplanTasks.has(taskId)) return;
+  if (getAppState().tasks?.[taskId]?.status !== 'running') return;
+  stoppingUltraplanTasks.add(taskId);
+  try {
+    const [{ RemoteAgentTask }, { createTaskRegistry }, { enqueuePendingNotification }] = await Promise.all([
+      import('../tasks/RemoteAgentTask/RemoteAgentTask.js'),
+      import('../utils/taskRegistry.js'),
+      import('../utils/messageQueueManager.js'),
+    ]);
+    // Re-check after awaiting imports in case the task transitioned out of
+    // 'running' before we claimed the stop (e.g. completed/failed elsewhere).
+    if (getAppState().tasks?.[taskId]?.status !== 'running') return;
+    // RemoteAgentTask.kill archives the session (with .catch) — no separate
+    // archive call needed here.
+    await RemoteAgentTask.kill(taskId, createTaskRegistry(getAppState, setAppState));
+    setAppState(prev =>
+      prev.ultraplanSessionUrl || prev.ultraplanPendingChoice || prev.ultraplanLaunching
+        ? {
+            ...prev,
+            ultraplanSessionUrl: undefined,
+            ultraplanPendingChoice: undefined,
+            ultraplanLaunching: undefined,
+          }
+        : prev,
+    );
+    const url = getRemoteSessionUrl(sessionId, process.env.SESSION_INGRESS_URL);
+    enqueuePendingNotification({
+      value: `Ultraplan stopped.\n\nSession: ${url}`,
+      mode: 'task-notification',
+    });
+    enqueuePendingNotification({
+      value:
+        'The user stopped the ultraplan session above. Do not respond to the stop notification — wait for their next message.',
+      mode: 'task-notification',
+      isMeta: true,
+    });
+  } catch (e) {
+    logError(e);
+    // Fallback if chunk import or kill threw: still mark the task killed and
+    // clear UI flags so the pill and keyword trigger aren't wedged.
+    setAppState(prev => {
+      const task = prev.tasks?.[taskId];
+      const nextTasks =
+        task && task.status === 'running'
+          ? {
+              ...prev.tasks,
+              [taskId]: { ...task, status: 'killed' as const, notified: true, endTime: Date.now() },
+            }
+          : prev.tasks;
+      if (
+        nextTasks === prev.tasks &&
+        !prev.ultraplanSessionUrl &&
+        !prev.ultraplanPendingChoice &&
+        !prev.ultraplanLaunching
+      ) {
+        return prev;
+      }
+      return {
+        ...prev,
+        tasks: nextTasks,
+        ultraplanSessionUrl: undefined,
+        ultraplanPendingChoice: undefined,
+        ultraplanLaunching: undefined,
+      };
+    });
+  } finally {
+    stoppingUltraplanTasks.delete(taskId);
+  }
 }
 
 /**
@@ -327,19 +413,30 @@ async function launchDetached(opts: {
   signal: AbortSignal;
   onSessionReady?: (msg: string) => void;
 }): Promise<void> {
-  const {
-    blurb,
-    seedPlan,
-    promptIdentifier = getPromptIdentifier(),
-    getAppState,
-    setAppState,
-    signal,
-    onSessionReady,
-  } = opts;
-  // Hoisted so the catch block can archive the remote session if an error
-  // occurs after teleportToRemote succeeds (avoids 30min orphan).
+  const { blurb, seedPlan, promptIdentifier, getAppState, setAppState, signal, onSessionReady } = opts;
+  // Hoisted so the catch block can notify and archive the remote session if an
+  // error occurs during chunk import or after teleportToRemote succeeds
+  // (avoids 30min orphan and ensures finally always clears ultraplanLaunching).
   let sessionId: string | undefined;
+  let enqueuePendingNotification:
+    | typeof import('../utils/messageQueueManager.js').enqueuePendingNotification
+    | undefined;
+  let archiveRemoteSession: typeof import('../utils/teleport.js').archiveRemoteSession | undefined;
   try {
+    const resolvedPromptIdentifier = promptIdentifier ?? getPromptIdentifier();
+    const [
+      { checkRemoteAgentEligibility, formatPreconditionError, registerRemoteAgentTask },
+      messageQueueManager,
+      teleport,
+    ] = await Promise.all([
+      import('../tasks/RemoteAgentTask/RemoteAgentTask.js'),
+      import('../utils/messageQueueManager.js'),
+      import('../utils/teleport.js'),
+    ]);
+    enqueuePendingNotification = messageQueueManager.enqueuePendingNotification;
+    archiveRemoteSession = teleport.archiveRemoteSession;
+    const { teleportToRemote } = teleport;
+
     const eligibility = await checkRemoteAgentEligibility();
     if (!eligibility.eligible) {
       logEvent('tengu_ultraplan_create_failed', {
@@ -349,14 +446,14 @@ async function launchDetached(opts: {
           .join(',') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       });
       const reasons = eligibility.errors.map(formatPreconditionError).join('\n');
-      enqueuePendingNotification({
+      messageQueueManager.enqueuePendingNotification({
         value: `ultraplan: cannot launch remote session —\n${reasons}`,
         mode: 'task-notification',
       });
       return;
     }
 
-    const prompt = buildUltraplanPrompt(blurb, seedPlan, promptIdentifier);
+    const prompt = buildUltraplanPrompt(blurb, seedPlan, resolvedPromptIdentifier);
     let bundleFailMsg: string | undefined;
     let createFailMsg: string | undefined;
     const session = await teleportToRemote({
@@ -382,7 +479,7 @@ async function launchDetached(opts: {
             ? 'create_api_fail'
             : 'teleport_null') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       });
-      enqueuePendingNotification({
+      messageQueueManager.enqueuePendingNotification({
         value: `ultraplan: session creation failed${failMsg ? ` — ${failMsg}` : ''}. See --debug for details.`,
         mode: 'task-notification',
       });
@@ -399,7 +496,7 @@ async function launchDetached(opts: {
     onSessionReady?.(buildSessionReadyMessage(url));
     logEvent('tengu_ultraplan_launched', {
       has_seed_plan: Boolean(seedPlan),
-      prompt_identifier: promptIdentifier as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      prompt_identifier: resolvedPromptIdentifier as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     });
     // TODO(#23985): replace registerRemoteAgentTask + startDetachedPoll with
     // ExitPlanModeScanner inside startRemoteSessionPolling.
@@ -414,10 +511,13 @@ async function launchDetached(opts: {
       },
       isUltraplan: true,
     });
-    startDetachedPoll(taskId, session.id, url, getAppState, setAppState);
+    startDetachedPoll(taskId, session.id, url, getAppState, setAppState, {
+      enqueuePendingNotification: messageQueueManager.enqueuePendingNotification,
+      archiveRemoteSession: teleport.archiveRemoteSession,
+    });
     registerCleanup(async () => {
       if (getAppState().ultraplanSessionUrl === url) {
-        await archiveRemoteSession(session.id, 1500);
+        await teleport.archiveRemoteSession(session.id, 1500);
       }
     });
   } catch (e) {
@@ -425,12 +525,12 @@ async function launchDetached(opts: {
     logEvent('tengu_ultraplan_create_failed', {
       reason: 'unexpected_error' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     });
-    enqueuePendingNotification({
+    enqueuePendingNotification?.({
       value: `ultraplan: unexpected error — ${errorMessage(e)}`,
       mode: 'task-notification',
     });
 
-    enqueuePendingNotification({
+    enqueuePendingNotification?.({
       value: `Ultraplan hit an unexpected error during launch. Wait for the user's next instructions.`,
       mode: 'task-notification',
       isMeta: true,
@@ -439,9 +539,11 @@ async function launchDetached(opts: {
     if (sessionId) {
       // Error after teleport succeeded — archive so the remote doesn't sit
       // running for 30min with nobody polling it.
-      void archiveRemoteSession(sessionId).catch(err =>
-        logForDebugging('ultraplan: failed to archive orphaned session', err),
-      );
+      if (archiveRemoteSession) {
+        void archiveRemoteSession(sessionId).catch(err =>
+          logForDebugging('ultraplan: failed to archive orphaned session', err),
+        );
+      }
       // ultraplanSessionUrl may have been set before the throw; clear it so
       // the "already polling" guard doesn't block future launches.
       setAppState(prev => (prev.ultraplanSessionUrl ? { ...prev, ultraplanSessionUrl: undefined } : prev));

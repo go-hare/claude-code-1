@@ -108,7 +108,8 @@ describe('densable 2.1.246 #12 interruptedCall (Nvo)', () => {
   })
 
   test('collapse uses shell command wording + rejected fallback when fe', () => {
-    expect(collapseSrc).toContain('shell {bashCount === 1 ? ')
+    expect(collapseSrc).toContain('shell {effectiveBashCount === 1 ? ')
+    expect(collapseSrc).not.toContain('bash {effectiveBashCount === 1 ? ')
     expect(collapseSrc).not.toContain('bash {bashCount === 1 ? ')
     expect(collapseSrc).toContain(
       'interruptedCall(lookups.toolResultByToolUseID.get(id))',

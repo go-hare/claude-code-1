@@ -106,8 +106,9 @@ describe('densable 2.1.289 remoteHomeSettingsMode', () => {
     expect(config).toContain(
       'Turn this on from the /config panel, which shows what will be sent',
     )
+    // Official 2.1.331 updated refusal copy & wrapped in ConfigSettingRefusalError
     expect(config).toContain(
-      'Cloud settings forwarding is not available right now; nothing was changed',
+      "Cloud settings forwarding isn't available right now, so nothing changed",
     )
     const catalog = readFileSync(join(root, 'utils/configCatalog.ts'), 'utf8')
     expect(catalog).toContain("'remoteHomeSettings'")

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
@@ -11,6 +11,10 @@ mock.module('src/utils/auth.js', () => ({
   hasOauthValidateAcceptedScope: () => acceptScope,
   oauthScopesAcceptedByValidate: authSnap.oauthScopesAcceptedByValidate,
 }))
+
+afterAll(() => {
+  mock.module('src/utils/auth.js', () => ({ ...authSnap }))
+})
 
 // Import after mock so setup sees mocked JKn.
 const { shouldEnableClaudeInChrome, CHROME_DISABLED_NO_VALIDATE_SCOPE } =

@@ -53,8 +53,16 @@ function fakeContext() {
 }
 
 describe('AWt / EWt out_dir resolve (239)', () => {
-  test('normalizePublishedPath rejects service views and ..', () => {
+  test('normalizePublishedPath rejects _blob assets, service views, and ..', () => {
+    // Official 2.1.327 kV (#492): _blob/... gets specific uploaded-asset read_asset guidance
     expect(normalizePublishedPath('_blob/x')).toMatchObject({
+      errMsg: expect.stringContaining('uploaded asset'),
+    })
+    expect(normalizePublishedPath('_blob/x')).toMatchObject({
+      errMsg: expect.stringContaining('read_asset'),
+    })
+    // Other underscore-prefixed paths remain rejected as service views
+    expect(normalizePublishedPath('_meta/x')).toMatchObject({
       errMsg: expect.stringContaining('own views'),
     })
     expect(normalizePublishedPath('../x')).toMatchObject({

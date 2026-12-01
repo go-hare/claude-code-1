@@ -74,8 +74,11 @@ describe('DeepSeek window wiring through getContextWindowForModel', () => {
     )
   })
 
-  test('unlisted deepseek-chat stays unknown 200k', () => {
+  test('unlisted deepseek-chat stays unknown (1M default per 2.1.323, 200k with DISABLE_1M)', () => {
+    delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
     expect(isRecognizedModelForWindowEnforcement('deepseek-chat')).toBe(false)
+    expect(getContextWindowForModel('deepseek-chat')).toBe(1_000_000)
+    process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1'
     expect(getContextWindowForModel('deepseek-chat')).toBe(200_000)
   })
 

@@ -12,7 +12,7 @@ import {
   beforeEach,
   afterEach,
 } from 'bun:test'
-import { authMock } from '../../../../tests/mocks/auth.js'
+import { authMock, restoreAuthMock } from '../../../../tests/mocks/auth.js'
 import { logMock } from '../../../../tests/mocks/log'
 import { debugMock } from '../../../../tests/mocks/debug'
 import {
@@ -57,7 +57,7 @@ afterAll(() => {
   ])
   mock.module('src/utils/config.ts', () => ({ ...configSnap }))
   mock.module('src/utils/config.js', () => ({ ...configSnap }))
-  mock.module('src/utils/auth.ts', authMock)
+  mock.module('src/utils/auth.ts', restoreAuthMock)
 })
 
 function statusAuthMock(
@@ -96,7 +96,9 @@ describe('getAuthStatus', () => {
   const origEnv = { ...process.env }
 
   beforeEach(() => {
-    // Reset env to clean state before each test
+    // Reset config mock and env to clean state before each test
+    mock.module('src/utils/config.ts', () => configMock(undefined))
+    mock.module('src/utils/config.js', () => configMock(undefined))
     delete process.env.ANTHROPIC_API_KEY
     delete process.env.CEREBRAS_API_KEY
     delete process.env.GROQ_API_KEY

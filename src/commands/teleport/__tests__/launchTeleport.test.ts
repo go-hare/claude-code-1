@@ -202,13 +202,28 @@ describe('callTeleport', () => {
     expect(events).toContain('tengu_teleport_events_fetch_not_found')
   })
 
-  test('empty args + sessions fetch fails with token/unauthorized → bad_token event', async () => {
+  test('empty args + sessions fetch fails with unauthorized → bad_token event + reauth hint', async () => {
     fetchSessionsMock.mockImplementationOnce(() =>
       Promise.reject(new Error('unauthorized: invalid token')),
     )
     await callTeleport(onDone, makeContext(), '')
     const firstArg = onDone.mock.calls[0]?.[0] as string | undefined
+    expect(firstArg).toMatch(
+      /your claude\.ai login was rejected or has expired/,
+    )
+    expect(firstArg).toMatch(/claude auth login/)
+    const events = getLoggedEvents()
+    expect(events).toContain('tengu_teleport_error_bad_token')
+  })
+
+  test('empty args + sessions fetch fails with token error → authentication error + bad_token event', async () => {
+    fetchSessionsMock.mockImplementationOnce(() =>
+      Promise.reject(new Error('invalid token format')),
+    )
+    await callTeleport(onDone, makeContext(), '')
+    const firstArg = onDone.mock.calls[0]?.[0] as string | undefined
     expect(firstArg).toMatch(/authentication error/)
+    expect(firstArg).toMatch(/claude auth login/)
     const events = getLoggedEvents()
     expect(events).toContain('tengu_teleport_error_bad_token')
   })

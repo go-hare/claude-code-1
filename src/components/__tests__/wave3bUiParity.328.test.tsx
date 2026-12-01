@@ -8,9 +8,9 @@ import {
   DialogWait,
   type DOMElement,
   Ink,
-  instances,
   MenuWaitContext,
   ModalContext,
+  Ns,
   type ScrollBoxHandle,
   ScrollViewport,
   TerminalSizeContext,
@@ -59,7 +59,7 @@ function createTestStreams(columns = 80, rows = 24) {
 }
 
 function readScreenText(stdout: NodeJS.WriteStream): string {
-  const ink = instances.get(stdout) as unknown as {
+  const ink = Ns().get(stdout) as unknown as {
     frontFrame: {
       screen: Screen;
     };
@@ -384,7 +384,7 @@ describe('Wave 3B UI/Viewport/Transcript/ScrollPin/InputGate 2.1.328 parity', ()
     );
     try {
       await new Promise(r => setTimeout(r, 60));
-      const ink = instances.get(stdout) as unknown as { rootNode: DOMElement };
+      const ink = Ns().get(stdout) as unknown as { rootNode: DOMElement };
       const topId = store.getState().open[0]!.id;
       expect(topId).toBe('dlg-cold-1');
       const waitHost = findDomNode(ink.rootNode, n => n.wait !== undefined);
@@ -524,7 +524,7 @@ describe('Wave 3B UI/Viewport/Transcript/ScrollPin/InputGate 2.1.328 parity', ()
     );
     try {
       await new Promise(r => setTimeout(r, 50));
-      const ink = instances.get(stdout) as unknown as { rootNode: DOMElement };
+      const ink = Ns().get(stdout) as unknown as { rootNode: DOMElement };
       const waitHost = findDomNode(ink.rootNode, n => n.wait !== undefined);
       expect(waitHost).not.toBeNull();
       expect(waitHost?.wait?.isMenu).toBe(false);
@@ -544,7 +544,7 @@ describe('Wave 3B UI/Viewport/Transcript/ScrollPin/InputGate 2.1.328 parity', ()
     );
     try {
       await new Promise(r => setTimeout(r, 50));
-      const ink2 = instances.get(stdout2) as unknown as { rootNode: DOMElement };
+      const ink2 = Ns().get(stdout2) as unknown as { rootNode: DOMElement };
       const waitHost2 = findDomNode(ink2.rootNode, n => n.wait !== undefined);
       expect(waitHost2).toBeNull();
     } finally {

@@ -163,14 +163,19 @@ describe('densable 2.1.283 send-now backgroundNow', () => {
       join(import.meta.dir, '../../screens/repl/SubmitController.ts'),
       'utf8',
     )
+    const draftAndScroll = readFileSync(
+      join(import.meta.dir, '../../screens/repl/useReplDraftAndScroll.ts'),
+      'utf8',
+    )
     expect(repl).not.toContain('hostSendQueuedNow')
-    expect(repl).toContain('trySendQueuedNowKey')
+    expect(submitController).not.toContain('hostSendQueuedNow')
+    expect(draftAndScroll).not.toContain('hostSendQueuedNow')
     expect(submitController).toContain('trySendQueuedNowKey')
     expect(submitController).toContain(
       'queuedNowLowLatencyHost.sendQueuedNow(namedTaskId)',
     )
-    expect(repl).toContain('isVelvetPandaEnabled')
-    expect(repl).toContain('spinnerStore: leftoverIhr')
+    expect(submitController).toContain('isVelvetPandaEnabled')
+    expect(draftAndScroll).toContain('spinnerStore: leftoverIhr')
   })
 
   test('Hs stand_by wait background interrupt cancel', () => {

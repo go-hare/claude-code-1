@@ -1,4 +1,8 @@
 import { expect, test } from 'bun:test'
+import { spawn } from 'node:child_process'
+import { resolve } from 'node:path'
+
+const REPO_ROOT = resolve(import.meta.dir, '../../../..')
 
 // Every scenario imports the real executor in a fresh Bun process. API/query and
 // progress events are effect boundaries; schemas, messages and helpers stay real.
@@ -6,14 +10,15 @@ const setup = `
 import {mock, expect} from 'bun:test';
 import {logMock} from './tests/mocks/log.ts';
 import {debugMock} from './tests/mocks/debug.ts';
+import {snapshotModuleExports} from './tests/mocks/settings.ts';
 mock.module('src/utils/log.ts', logMock);
 mock.module('src/utils/debug.ts', debugMock);
 mock.module('bun:bundle',()=>({feature:()=>false}));
 `
 async function isolated(body: string) {
-  const child = Bun.spawn(
+  const child = spawn(
+    process.execPath,
     [
-      process.execPath,
       '--eval',
       setup +
         'const keepAlive=setInterval(()=>{},1000); try {\n' +
@@ -21,17 +26,23 @@ async function isolated(body: string) {
         '\n} finally { clearInterval(keepAlive) }',
     ],
     {
-      cwd: new URL('../../../..', import.meta.url).pathname,
+      cwd: REPO_ROOT,
       env: { ...process.env, DISABLE_TELEMETRY: '1' },
-      stdout: 'pipe',
-      stderr: 'pipe',
+      stdio: ['ignore', 'pipe', 'pipe'],
     },
   )
-  const [stdout, stderr, code] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-    child.exited,
-  ])
+  let stdout = ''
+  let stderr = ''
+  child.stdout?.on('data', chunk => {
+    stdout += String(chunk)
+  })
+  child.stderr?.on('data', chunk => {
+    stderr += String(chunk)
+  })
+  const code = await new Promise<number | null>((resolveExit, rejectExit) => {
+    child.on('error', rejectExit)
+    child.on('close', exitCode => resolveExit(exitCode))
+  })
   expect({ code, stdout, stderr }).toEqual({ code: 0, stdout: '', stderr: '' })
 }
 
@@ -39,7 +50,8 @@ const promptSetup = `
 let answer = {ok:false,reason:'unavailable',impossible:true};
 let calls=[], evaluator;
 const unusedApi=()=>{throw Error('unexpected API call')};
-mock.module('src/services/api/claude.ts',()=>({queryHaiku:unusedApi,queryWithModel:unusedApi,queryModelWithStreaming:unusedApi,executeNonStreamingRequest:unusedApi,verifyApiKey:unusedApi,getAPIMetadata:()=>({}),getExtraBodyParams:()=>({}),getCacheControl:()=>({}),getPromptCachingEnabled:()=>false,should1hCacheTTL:()=>false,configureTaskBudgetParams:()=>{},userMessageToMessageParam:unusedApi,assistantMessageToMessageParam:unusedApi,appendSystemReminderToLastUserMessage:unusedApi,cleanupStream:()=>{},updateUsage:()=>{},accumulateUsage:()=>{},addCacheBreakpoints:unusedApi,buildSystemPromptBlocks:unusedApi,MAX_NON_STREAMING_TOKENS:64000,adjustParamsForNonStreaming:unusedApi,getMaxOutputTokensForModel:()=>4096,queryModelWithoutStreaming:async args=>{calls.push(args);return evaluator ? evaluator(args) : {type:'assistant',message:{content:[{type:'text',text:JSON.stringify(answer)}]}}}}));
+const claudeSnap=snapshotModuleExports(await import('./src/services/api/claude.ts'));
+mock.module('src/services/api/claude.ts',()=>({...claudeSnap,queryHaiku:unusedApi,queryWithModel:unusedApi,queryModelWithStreaming:unusedApi,executeNonStreamingRequest:unusedApi,verifyApiKey:unusedApi,queryModelWithoutStreaming:async args=>{calls.push(args);return evaluator ? evaluator(args) : {type:'assistant',message:{content:[{type:'text',text:JSON.stringify(answer)}]}}}}));
 const {execPromptHook}=await import('./src/utils/hooks/execPromptHook.ts');
 const controller=new AbortController();
 const ctx={options:{tools:[{name:'Bash'}]},abortController:controller,getAppState:()=>({toolPermissionContext:{}}),setResponseLength:()=>{}};
@@ -104,21 +116,26 @@ test('prompt timeout differs from parent cancellation and removes abort listener
   await isolated(
     promptSetup +
       `
-evaluator=args=>new Promise((resolve,reject)=>{args.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true})});
+let onStarted;
+let started=new Promise(r=>{onStarted=r});
+evaluator=args=>new Promise((resolve,reject)=>{onStarted?.();if(args.signal.aborted){reject(new Error('aborted'));return}args.signal.addEventListener('abort',()=>reject(new Error('aborted')),{once:true})});
 const originalAdd=controller.signal.addEventListener.bind(controller.signal), originalRemove=controller.signal.removeEventListener.bind(controller.signal);
 let added=0,removed=0;
 controller.signal.addEventListener=(...args)=>{added++;return originalAdd(...args)};
 controller.signal.removeEventListener=(...args)=>{removed++;return originalRemove(...args)};
 const timed=await run('Stop',{timeout:0.01});expect(timed.outcome).toBe('cancelled');expect(timed.timedOut).toBe(true);expect(removed).toBe(added);
-const pending=run('Stop',{timeout:10});controller.abort();const cancelled=await pending;expect(cancelled.timedOut).toBe(false);expect(removed).toBe(added);
+started=new Promise(r=>{onStarted=r});
+const pending=run('Stop',{timeout:10});await started;controller.abort();const cancelled=await pending;expect(cancelled.outcome).toBe('cancelled');expect(cancelled.timedOut).toBe(false);expect(added).toBeGreaterThanOrEqual(2);expect(removed).toBe(added);
 `,
   )
 }, 30000)
 
 test('agent evaluator uses generic event prompt and cleans session hooks on success, throw and abort', async () => {
   await isolated(`
-let behavior='success',calls=[];
-mock.module('src/query.ts',()=>({query:async function*(args){calls.push(args);expect(args.toolUseContext.getAppState().sessionHooks.has(args.toolUseContext.agentId)).toBe(true);if(behavior==='throw')throw new Error('query failed');if(behavior==='empty')return;if(behavior==='max'){for(let i=0;i<50;i++)yield {type:'assistant',message:{id:String(i),content:[]}};return}if(behavior==='abort'){await new Promise((resolve,reject)=>args.toolUseContext.abortController.signal.addEventListener('abort',()=>reject(new Error('cancelled')),{once:true}));return}yield {type:'attachment',attachment:{type:'structured_output',data:{ok:behavior!=='block',reason:'condition',impossible:true}}};}}));
+let behavior='success',calls=[],onAbortStarted;
+let abortStarted=new Promise(r=>{onAbortStarted=r});
+const querySnap=snapshotModuleExports(await import('./src/query.ts'));
+mock.module('src/query.ts',()=>({...querySnap,query:async function*(args){calls.push(args);expect(args.toolUseContext.getAppState().sessionHooks.has(args.toolUseContext.agentId)).toBe(true);if(behavior==='throw')throw new Error('query failed');if(behavior==='empty')return;if(behavior==='max'){for(let i=0;i<50;i++)yield {type:'assistant',message:{id:String(i),content:[]}};return}if(behavior==='abort'){onAbortStarted?.();const sig=args.toolUseContext.abortController.signal;if(sig.aborted)throw new Error('cancelled');await new Promise((resolve,reject)=>sig.addEventListener('abort',()=>reject(new Error('cancelled')),{once:true}));return}yield {type:'attachment',attachment:{type:'structured_output',data:{ok:behavior!=='block',reason:'condition',impossible:true}}};}}));
 const {execAgentHook}=await import('./src/utils/hooks/execAgentHook.ts');
 let state={toolPermissionContext:{alwaysAllowRules:{}},sessionHooks:new Map()};
 const controller=new AbortController();
@@ -130,15 +147,18 @@ behavior='block';result=await run('Stop');expect(result.outcome).toBe('blocking'
 behavior='throw';result=await run('Stop');expect(result.outcome).toBe('non_blocking_error');expect(state.sessionHooks.size).toBe(0);
 for(behavior of ['empty','max']){result=await run('Stop');expect(result.outcome).toBe('cancelled');expect(state.sessionHooks.size).toBe(0);}
 behavior='abort';result=await run('Stop',{timeout:0.01});expect(result.outcome).toBe('cancelled');expect(state.sessionHooks.size).toBe(0);
-const parentPending=run('Stop',{timeout:10});controller.abort();result=await parentPending;expect(result.outcome).toBe('cancelled');expect(state.sessionHooks.size).toBe(0);
+abortStarted=new Promise(r=>{onAbortStarted=r});
+const parentPending=run('Stop',{timeout:10});await abortStarted;controller.abort();result=await parentPending;expect(result.outcome).toBe('cancelled');expect(state.sessionHooks.size).toBe(0);
 `)
 }, 30000)
 
 test('async empty stdout awaits result, emits final response, cleans and invalidates SessionStart', async () => {
   await isolated(`
 let events=[],invalidations=0,cleanups=0,stops=0;
-mock.module('src/utils/hooks/hookEvents.ts',()=>({startHookProgressInterval:()=>()=>{stops++},emitHookResponse:event=>events.push(event)}));
-mock.module('src/utils/sessionEnvironment.ts',()=>({invalidateSessionEnvCache:()=>{invalidations++}}));
+const hookEventsSnap=snapshotModuleExports(await import('./src/utils/hooks/hookEvents.ts'));
+const sessionEnvSnap=snapshotModuleExports(await import('./src/utils/sessionEnvironment.ts'));
+mock.module('src/utils/hooks/hookEvents.ts',()=>({...hookEventsSnap,startHookProgressInterval:()=>()=>{stops++},emitHookResponse:event=>events.push(event)}));
+mock.module('src/utils/sessionEnvironment.ts',()=>({...sessionEnvSnap,invalidateSessionEnvCache:()=>{invalidations++}}));
 const api=await import('./src/utils/hooks/AsyncHookRegistry.ts');
 function register(id,stdout,stderr,code,event='SessionStart') {
  let awaited=false;

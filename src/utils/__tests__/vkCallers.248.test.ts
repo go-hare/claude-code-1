@@ -65,8 +65,12 @@ describe('densable 2.1.248 Vk → registerPreExitFlush callers', () => {
 
   test('TIn: errorLogSink writerFor wires Vk(flushBeforeExit)', () => {
     const body = src('../errorLogSink.ts')
-    expect(body).toContain('registerPreExitFlush(flushAllLogWriters)')
-    expect(body).toContain('registerCleanup(async () => writer?.dispose())')
+    expect(body).toContain(
+      'registerPreExitFlush(() => flushAllLogWriters(state))',
+    )
+    expect(body).toContain(
+      'registerCleanup(async () => createdWriter.dispose())',
+    )
     expect(body).toContain('async function flushAllLogWriters')
   })
 

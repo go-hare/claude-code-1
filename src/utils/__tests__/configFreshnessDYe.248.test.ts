@@ -53,8 +53,10 @@ describe('densable 2.1.248 Ma/kD DYe on global config freshness (watchFile host)
 
   test('invent-ban: no leftover planFile storage-watch host (official only)', () => {
     const plans = readFileSync(join(import.meta.dir, '../plans.ts'), 'utf8')
+    // Official 2.1.290 (#92) added PlanFileBackend read/write cache for cloud restarts,
+    // but there must still be no storage-watch / subscribePlanFile host.
     expect(plans).not.toContain('subscribePlanFile')
-    expect(plans).not.toContain('planFileBackend')
+    expect(plans).not.toContain('watchFile')
     expect(configSrc()).not.toContain('plans: the watch on')
   })
 

@@ -24,6 +24,22 @@ const replSrc = readFileSync(
   join(import.meta.dir, '../../screens/REPL.tsx'),
   'utf8',
 )
+const dialogElicitationSrc = readFileSync(
+  join(import.meta.dir, '../../screens/repl/useReplDialogAndElicitation.ts'),
+  'utf8',
+)
+const sessionLifecycleSrc = readFileSync(
+  join(import.meta.dir, '../../screens/repl/useReplSessionLifecycle.tsx'),
+  'utf8',
+)
+const bottomOverlaysSrc = readFileSync(
+  join(import.meta.dir, '../../screens/repl/ReplBottomOverlays.tsx'),
+  'utf8',
+)
+const draftControllerSrc = readFileSync(
+  join(import.meta.dir, '../../utils/promptDraftController.ts'),
+  'utf8',
+)
 
 beforeEach(() => {
   resetLegacyDialogFocusForTests()
@@ -138,25 +154,29 @@ describe('zIr (legacy + IW.active)', () => {
 
 describe('REPL densable uQc sync', () => {
   test('useLayoutEffect mirrors via legacyFocusForUqc (not raw focusedInputDialog)', () => {
-    expect(replSrc).toContain(
+    expect(dialogElicitationSrc).toContain(
       'setLegacyDialogFocus(legacyFocusForUqc(focusedInputDialog))',
     )
-    expect(replSrc).not.toContain(
+    expect(dialogElicitationSrc).not.toContain(
       'setLegacyDialogFocus(focusedInputDialog ?? null)',
     )
-    expect(replSrc).toContain('return () => setLegacyDialogFocus(null)')
-    expect(replSrc).toContain('setPromptInputStoreActive')
+    expect(dialogElicitationSrc).toContain(
+      'return () => setLegacyDialogFocus(null)',
+    )
+    expect(draftControllerSrc).toContain('setPromptInputStoreActive')
   })
 
   test('gold _Zt overlay router: elicitation Be.queue, As/Ur/vr/ly order', () => {
-    const start = replSrc.indexOf('function getFocusedInputDialog()')
-    const end = replSrc.indexOf(
+    const start = dialogElicitationSrc.indexOf(
+      'function getFocusedInputDialog()',
+    )
+    const end = dialogElicitationSrc.indexOf(
       'const focusedInputDialog = getFocusedInputDialog()',
       start,
     )
-    const zt = replSrc.slice(start, end)
-    expect(zt).toContain(
-      "if (allowDialogsWithAnimation && elicitation.queue[0]) return 'elicitation'",
+    const zt = dialogElicitationSrc.slice(start, end)
+    expect(zt).toMatch(
+      /if\s*\(\s*allowDialogsWithAnimation\s*&&\s*elicitation\.queue\[0\][\s\S]{0,120}return 'elicitation'/,
     )
     expect(zt).toContain('if (isBgSession())')
     expect(zt).toContain('viewingAgentTaskId != null')
@@ -174,57 +194,69 @@ describe('REPL densable uQc sync', () => {
     )
     expect(bgBlock).toContain('return undefined')
     const fs = zt.indexOf(
-      "if (allowDialogsWithAnimation && showFullscreenUpsell) return 'fullscreen-upsell'",
+      'if (allowDialogsWithAnimation && showFullscreenUpsell)',
     )
     const remote = zt.indexOf(
-      "if (allowDialogsWithAnimation && showRemoteCallout) return 'remote-callout'",
+      'if (allowDialogsWithAnimation && showRemoteCallout)',
       fs,
     )
     const lsp = zt.indexOf(
-      "if (allowDialogsWithAnimation && lspRecommendation && !viewingAgent) return 'lsp-recommendation'",
+      'if (allowDialogsWithAnimation && lspRecommendation && !viewingAgent)',
+      remote,
     )
     const plugin = zt.indexOf(
-      "if (allowDialogsWithAnimation && hintRecommendation && !viewingAgent) return 'plugin-hint'",
+      'if (allowDialogsWithAnimation && hintRecommendation && !viewingAgent)',
+      lsp,
     )
     expect(fs).toBeGreaterThan(-1)
     expect(remote).toBeGreaterThan(fs)
     expect(lsp).toBeGreaterThan(remote)
     expect(plugin).toBeGreaterThan(lsp)
+    expect(zt).toContain("return 'fullscreen-upsell'")
+    expect(zt).toContain("return 'remote-callout'")
+    expect(zt).toContain("return 'lsp-recommendation'")
+    expect(zt).toContain("return 'plugin-hint'")
     expect(zt).toContain("if (pke.kind !== 'none') return undefined")
     expect(zt).toContain("return 'left-arrow-confirm'")
     expect(zt).toContain('leftArrowConfirm')
     expect(zt).not.toContain("return 'prompt'")
     expect(zt).not.toContain("return 'effort-callout'")
     expect(zt).not.toContain('tip SUPERSET extras')
-    expect(replSrc).toContain('function getTipNonGoldOverlay()')
-    expect(replSrc).toContain('const tipOverlay = getTipNonGoldOverlay()')
-    expect(replSrc).toContain(
+    expect(dialogElicitationSrc).toContain('function getTipNonGoldOverlay()')
+    expect(dialogElicitationSrc).toContain(
+      'const tipOverlay = getTipNonGoldOverlay()',
+    )
+    expect(dialogElicitationSrc).toContain(
       'if (hasOpenDialogs || hasBlockingOpenDialogs) return undefined',
     )
-    expect(replSrc).toContain("setPke({ kind: 'shutting-down' })")
+    expect(sessionLifecycleSrc).toContain("setPke({ kind: 'shutting-down' })")
     // densable wZt: onDone:()=>{} + Qn clear; no onBeforeExit (iwg is wO0/TTc)
-    expect(replSrc).toContain('onDone={() => {}}')
-    expect(replSrc).toContain("const clearPke = () => setPke({ kind: 'none' })")
-    expect(replSrc).not.toContain(
+    expect(sessionLifecycleSrc).toContain('onDone={() => {}}')
+    expect(sessionLifecycleSrc).toContain(
+      "const clearPke = () => setPke({ kind: 'none' })",
+    )
+    expect(sessionLifecycleSrc).not.toContain(
       "onBeforeExit={() => setPke({ kind: 'shutting-down' })}",
     )
-    expect(replSrc).not.toContain(
+    expect(sessionLifecycleSrc).not.toContain(
       "prev.kind === 'shutting-down' ? prev : { kind: 'none' }",
     )
-    expect(replSrc).toContain(
+    expect(dialogElicitationSrc).toContain(
       'const anyInputOverlay = focusedInputDialog ?? tipOverlay',
     )
     // densable yMe — nHt | Fe | Be only
-    expect(replSrc).toContain('hasBlockingOpenDialogs ||')
+    expect(dialogElicitationSrc).toContain('hasBlockingOpenDialogs ||')
     expect(replSrc).toContain('leftArrowConfirm != null')
     expect(replSrc).toContain("pke.kind === 'dialog'")
-    expect(replSrc).toContain('workerSandboxPermissions.queue[0] ||')
-    expect(replSrc).toContain('elicitation.queue[0]);')
-    expect(replSrc).not.toContain(
+    expect(dialogElicitationSrc).toContain(
+      'workerSandboxPermissions.queue[0] ||',
+    )
+    expect(dialogElicitationSrc).toContain('elicitation.queue[0]')
+    expect(dialogElicitationSrc).not.toContain(
       'toolUseConfirmQueue[0] ||\n      promptQueue[0]',
     )
-    expect(replSrc).toContain('<ElicitationDialog')
-    expect(replSrc).toContain("focusedInputDialog === 'elicitation'")
+    expect(bottomOverlaysSrc).toContain('<ElicitationDialog')
+    expect(bottomOverlaysSrc).toContain("focusedInputDialog === 'elicitation'")
   })
 
   test('Host permission side-effects bind open-stack, not focused peek', () => {
@@ -241,9 +273,14 @@ describe('REPL densable uQc sync', () => {
     // reads store.active — no parallel React timer writing the store, and no
     // setPromptInputStoreActive inside a keystroke setter (old tear).
     expect(replSrc).not.toContain('useDialogSuppressReason')
+    expect(dialogElicitationSrc).not.toContain('useDialogSuppressReason')
     // densable 251 jx: Host park → suppressReason, not 239 typing-only zIr.
-    expect(replSrc).toContain('hostParkToSuppressReason(hostParkMode)')
-    expect(replSrc).toContain('const modalChrome = hostDialogVisibility')
+    expect(dialogElicitationSrc).toContain(
+      'hostParkToSuppressReason(hostParkMode)',
+    )
+    expect(dialogElicitationSrc).toContain(
+      'const modalChrome = hostDialogVisibility',
+    )
     expect(replSrc).toContain('getPromptInputCursorState().active')
     expect(replSrc).not.toContain(
       'setPromptInputStoreActive(isPromptInputActive)',

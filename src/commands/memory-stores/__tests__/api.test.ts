@@ -25,6 +25,8 @@ import { logMock } from '../../../../tests/mocks/log.js'
 import { setupAxiosMock } from '../../../../tests/mocks/axios.js'
 import {
   oauthConfigMock,
+  restoreOauthConfigMock,
+  restoreTeleportApiMock,
   teleportApiMock,
 } from '../../../../tests/mocks/oauthSurface.js'
 
@@ -104,6 +106,8 @@ beforeAll(async () => {
 
 afterAll(() => {
   axiosHandle.useStubs = false
+  mock.module('src/constants/oauth.js', restoreOauthConfigMock)
+  mock.module('src/utils/teleport/api.js', restoreTeleportApiMock)
 })
 
 beforeEach(() => {

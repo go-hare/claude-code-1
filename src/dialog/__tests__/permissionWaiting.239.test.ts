@@ -21,6 +21,14 @@ const replSrc = readFileSync(
   join(import.meta.dir, '../../screens/REPL.tsx'),
   'utf8',
 )
+const terminalStatusSrc = readFileSync(
+  join(import.meta.dir, '../../screens/repl/useReplTerminalStatus.ts'),
+  'utf8',
+)
+const startupNoticesSrc = readFileSync(
+  join(import.meta.dir, '../../screens/repl/useReplStartupAndNotices.ts'),
+  'utf8',
+)
 const messagesSrc = readFileSync(
   join(import.meta.dir, '../../components/Messages.tsx'),
   'utf8',
@@ -114,20 +122,22 @@ describe('resolveHostWaitingFor (densable y2A)', () => {
 
 describe('REPL Host waitingFor wiring', () => {
   test('uses resolveHostWaitingFor / y2A', () => {
-    expect(replSrc).toContain('resolveHostWaitingFor')
-    expect(replSrc).toContain('hostWaiting')
-    expect(replSrc).not.toContain('toolUseConfirmQueue.length > 0')
+    expect(terminalStatusSrc).toContain('resolveHostWaitingFor')
+    expect(terminalStatusSrc).toContain('hostWaiting')
+    expect(terminalStatusSrc).not.toContain('toolUseConfirmQueue.length > 0')
   })
 
   test('tab/PID waitingFor is Sye (Fen/iCr), not analog ternary', () => {
-    expect(replSrc).toContain('resolveSessionPromptStatus')
-    expect(replSrc).toContain(
+    expect(terminalStatusSrc).toContain('resolveSessionPromptStatus')
+    expect(terminalStatusSrc).toContain(
       'const sessionStatus: TabStatusKind = sessionPrompt.status',
     )
-    expect(replSrc).toContain('const waitingFor = sessionPrompt.waitingFor')
+    expect(terminalStatusSrc).toContain(
+      'const waitingFor = sessionPrompt.waitingFor',
+    )
     expect(replSrc).toContain('updateTranscript(getMainThreadAgentId()')
-    expect(replSrc).toContain('subscribeSessionWorking')
-    expect(replSrc).not.toContain("sessionStatus !== 'waiting'")
+    expect(terminalStatusSrc).toContain('subscribeSessionWorking')
+    expect(terminalStatusSrc).not.toContain("sessionStatus !== 'waiting'")
   })
 
   test('Messages has no toolUseConfirmQueue prop', () => {
@@ -143,10 +153,11 @@ describe('REPL Host waitingFor wiring', () => {
     )
     expect(hostSrc).toContain('resolveHostWaitingFor')
     expect(hostSrc).toContain("emitBgNeedsInput(label, 'permission'")
-    expect(replSrc).not.toContain("emitBgNeedsInput(hostLabel, 'permission')")
-    expect(replSrc).toContain(
-      'densable P1u permission needs emit lives on DialogHost',
+    expect(replSrc).not.toMatch(/emitBgNeedsInput\([^)]*['"]permission['"]/)
+    expect(startupNoticesSrc).not.toMatch(
+      /emitBgNeedsInput\([^)]*['"]permission['"]/,
     )
+    expect(startupNoticesSrc).toContain('ensureBgNeedsPermissionBridge()')
   })
 })
 

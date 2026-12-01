@@ -8,9 +8,11 @@
 import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 
+import * as realIdeOnboardingDialog from 'src/components/IdeOnboardingDialog.js'
 import * as realJetbrains from 'src/utils/jetbrains.js'
 import * as realSleep from 'src/utils/sleep.js'
 
+const ideOnboardingDialogSnap = snapshotModuleExports(realIdeOnboardingDialog)
 const jetbrainsSnap = snapshotModuleExports(realJetbrains)
 const sleepSnap = snapshotModuleExports(realSleep)
 
@@ -40,10 +42,12 @@ mock.module('src/utils/sleep.ts', () => ({
 }))
 
 mock.module('src/components/IdeOnboardingDialog.js', () => ({
+  ...ideOnboardingDialogSnap,
   hasIdeOnboardingDialogBeenShown: () => onboardingShown,
   IdeOnboardingDialog: () => null,
 }))
 mock.module('src/components/IdeOnboardingDialog.tsx', () => ({
+  ...ideOnboardingDialogSnap,
   hasIdeOnboardingDialogBeenShown: () => onboardingShown,
   IdeOnboardingDialog: () => null,
 }))
@@ -74,10 +78,16 @@ afterEach(() => {
 })
 
 afterAll(() => {
-  mock.module('src/utils/jetbrains.js', () => jetbrainsSnap)
-  mock.module('src/utils/jetbrains.ts', () => jetbrainsSnap)
-  mock.module('src/utils/sleep.js', () => sleepSnap)
-  mock.module('src/utils/sleep.ts', () => sleepSnap)
+  mock.module('src/utils/jetbrains.js', () => ({ ...jetbrainsSnap }))
+  mock.module('src/utils/jetbrains.ts', () => ({ ...jetbrainsSnap }))
+  mock.module('src/utils/sleep.js', () => ({ ...sleepSnap }))
+  mock.module('src/utils/sleep.ts', () => ({ ...sleepSnap }))
+  mock.module('src/components/IdeOnboardingDialog.js', () => ({
+    ...ideOnboardingDialogSnap,
+  }))
+  mock.module('src/components/IdeOnboardingDialog.tsx', () => ({
+    ...ideOnboardingDialogSnap,
+  }))
 })
 
 describe('dZa initializeIdeIntegration', () => {

@@ -215,27 +215,29 @@ describe('persistPermissions densable m4n session path', () => {
     const off = onPermissionRecheck(() => {
       hits.push(1)
     })
+    try {
+      const { ctx, getContext } = makeCtx(() => {})
+      const updates: PermissionUpdate[] = [
+        {
+          type: 'addRules',
+          behavior: 'deny',
+          destination: 'session',
+          rules: [{ toolName: 'Bash', ruleContent: 'rm:*' }],
+        },
+      ]
+      const permanent = ctx.persistPermissions(updates)
+      expect(permanent).toBe(false) // session destination is not disk-persistable
+      expect(getContext().alwaysDenyRules.session).toEqual(['Bash(rm:*)'])
 
-    const { ctx, getContext } = makeCtx(() => {})
-    const updates: PermissionUpdate[] = [
-      {
-        type: 'addRules',
-        behavior: 'deny',
-        destination: 'session',
-        rules: [{ toolName: 'Bash', ruleContent: 'rm:*' }],
-      },
-    ]
-    const permanent = ctx.persistPermissions(updates)
-    expect(permanent).toBe(false) // session destination is not disk-persistable
-    expect(getContext().alwaysDenyRules.session).toEqual(['Bash(rm:*)'])
-
-    // densable setImmediate(() => n3e.emit())
-    await new Promise<void>(resolve => setImmediate(resolve))
-    expect(hits).toEqual([1])
-    off()
+      // densable setImmediate(() => n3e.emit())
+      await new Promise<void>(resolve => setImmediate(resolve))
+      expect(hits).toEqual([1])
+    } finally {
+      off()
+    }
   })
 
-  test('default path writes session allow rules via setSessionToolPermissionContext', () => {
+  test('default path writes session allow rules via setSessionToolPermissionContext', async () => {
     const { ctx, getContext } = makeCtx(() => {})
     ctx.persistPermissions([
       {
@@ -246,6 +248,8 @@ describe('persistPermissions densable m4n session path', () => {
       },
     ])
     expect(getContext().alwaysAllowRules.session).toEqual(['Read(./src/**)'])
+    // Drain the scheduled setImmediate(() => n3e.emit()) so sibling tests do not observe it.
+    await new Promise<void>(resolve => setImmediate(resolve))
   })
 
   test('override permissionContextSetter uses Ina restore then Bie (teammate path)', () => {

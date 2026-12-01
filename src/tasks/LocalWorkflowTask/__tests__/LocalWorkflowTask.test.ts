@@ -11,6 +11,8 @@ const noop = () => {}
 mock.module('src/utils/debug.ts', debugMock)
 mock.module('src/utils/log.ts', logMock)
 
+const realXml = await import('src/constants/xml.js')
+const xmlSnap = snapshotModuleExports(realXml)
 mock.module('src/constants/xml.js', () =>
   xmlMock({
     TASK_NOTIFICATION_TAG: 'task_notification',
@@ -48,6 +50,7 @@ function diskOutputMock() {
 }
 mock.module('src/utils/task/diskOutput.js', diskOutputMock)
 afterAll(() => {
+  mock.module('src/constants/xml.js', () => ({ ...xmlSnap }))
   mock.module('src/utils/sdkEventQueue.js', () => ({ ...sdkEventQueueSnap }))
   mock.module('src/utils/task/diskOutput.js', () => ({ ...diskOutputSnap }))
 })

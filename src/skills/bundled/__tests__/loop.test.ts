@@ -23,6 +23,9 @@ const analyticsSnap = snapshotModuleExports(realAnalytics)
 const realConfig = await import('../../../utils/config.js')
 const configSnap = snapshotModuleExports(realConfig)
 
+const realDebug = await import('../../../utils/debug.js')
+const debugSnap = snapshotModuleExports(realDebug)
+
 const realCronPrompt = await import('src/tools/ScheduleCronTool/prompt.js')
 const cronPromptSnap = snapshotModuleExports(realCronPrompt)
 
@@ -81,6 +84,7 @@ afterAll(() => {
   }))
   mock.module('src/services/analytics/index.js', () => ({ ...analyticsSnap }))
   mock.module('src/utils/config.js', () => ({ ...configSnap }))
+  mock.module('src/utils/debug.js', () => ({ ...debugSnap }))
   mock.module('src/tools/ScheduleCronTool/prompt.js', () => ({
     ...cronPromptSnap,
   }))

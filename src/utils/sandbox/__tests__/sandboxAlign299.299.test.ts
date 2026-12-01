@@ -1,9 +1,12 @@
-import { afterEach, describe, expect, mock, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
 import { mkdtempSync, mkdirSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join, resolve } from 'path'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
+const proxySnap = snapshotModuleExports(await import('../../proxy.js'))
 const proxyStub = () => ({
+  ...proxySnap,
   disableKeepAlive: () => {},
   getAddressFamily: () => 0,
   getProxyUrl: () => undefined,
@@ -24,6 +27,11 @@ const proxyStub = () => ({
 })
 mock.module('src/utils/proxy.js', proxyStub)
 mock.module('../../proxy.js', proxyStub)
+
+afterAll(() => {
+  mock.module('src/utils/proxy.js', () => ({ ...proxySnap }))
+  mock.module('../../proxy.js', () => ({ ...proxySnap }))
+})
 
 const {
   getInlinePlugins,
@@ -75,7 +83,7 @@ describe('sandbox 2.1.299 alignment (#591, #598)', () => {
     const cfg = convertToSandboxRuntimeConfig({
       permissions: { allow: [], deny: [], ask: [] },
       sandbox: { enabled: true },
-    } as any)
+    } as Parameters<typeof convertToSandboxRuntimeConfig>[0])
     expect(cfg.filesystem.denyWrite).toContain(pluginDir)
 
     // If originalCwd itself is passed as pluginDir, pc() skips denying it
@@ -83,7 +91,7 @@ describe('sandbox 2.1.299 alignment (#591, #598)', () => {
     const cfgSelf = convertToSandboxRuntimeConfig({
       permissions: { allow: [], deny: [], ask: [] },
       sandbox: { enabled: true },
-    } as any)
+    } as Parameters<typeof convertToSandboxRuntimeConfig>[0])
     expect(cfgSelf.filesystem.denyWrite).not.toContain(getOriginalCwd())
   })
 

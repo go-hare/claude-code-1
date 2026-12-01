@@ -85,9 +85,9 @@ describe('densable 2.1.251 #31 /usage-credits zero limit copy', () => {
     // densable Gj() @184960481 — I("tengu_vellum_anchor", !1)
     expect(uen).toContain('tengu_vellum_anchor')
     expect(uen).toContain('getFeatureValue_CACHED_MAY_BE_STALE')
-    // Fable seven_day_overage_included is mentioned only as invent-ban note
+    // Official 2.1.323 (#2106): Fable seven_day_overage_included maps to 'Fable limit'
     expect(uen).toMatch(
-      /seven_day_overage_included[\s\S]{0,80}not (in tip RateLimitType|mapped)/,
+      /case 'seven_day_overage_included':[\s\S]{0,80}'Fable limit'/,
     )
     // BTr does not switch on seat/org_service — only uen does. Comments may name
     // them when pointing at rateLimitMessages; assert live comparisons only.

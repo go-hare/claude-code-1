@@ -147,7 +147,8 @@ describe('Wave 316-318 Group E utils alignment', () => {
     const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
     process.env.CLAUDE_CONFIG_DIR = tempDir
     try {
-      const teamName = 'deleted-team'
+      // Official 2.1.331 Mt(e): isTeamDeleted applies to session-derived teams (session-*)
+      const teamName = 'session-deleted-team'
       // Team directory exists or doesn't, but config.json is absent -> deleted
       const result = await writeToMailbox(
         'worker-a',

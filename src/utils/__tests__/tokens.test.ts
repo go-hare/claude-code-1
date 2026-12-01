@@ -26,10 +26,13 @@ function roughTokenCountEstimationForMessages(msgs: any[]): number {
   }
   return Math.ceil(n / 4)
 }
+const realTokenEstimation = await import('src/services/tokenEstimation.js')
+const tokenEstimationSnap = snapshotModuleExports(realTokenEstimation)
 mock.module('src/services/tokenEstimation.ts', () => ({
+  ...tokenEstimationSnap,
   roughTokenCountEstimation: (text: string) => Math.ceil(text.length / 4),
   roughTokenCountEstimationForMessages,
-  roughTokenCountEstimationForMessage: (msg: any) =>
+  roughTokenCountEstimationForMessage: (msg: unknown) =>
     roughTokenCountEstimationForMessages([msg]),
   roughTokenCountEstimationForFileType: () => 100,
   bytesPerTokenForFileType: () => 4,
@@ -39,9 +42,10 @@ mock.module('src/services/tokenEstimation.ts', () => ({
 }))
 // Also mock .js specifier (Bun registry is per-specifier).
 mock.module('src/services/tokenEstimation.js', () => ({
+  ...tokenEstimationSnap,
   roughTokenCountEstimation: (text: string) => Math.ceil(text.length / 4),
   roughTokenCountEstimationForMessages,
-  roughTokenCountEstimationForMessage: (msg: any) =>
+  roughTokenCountEstimationForMessage: (msg: unknown) =>
     roughTokenCountEstimationForMessages([msg]),
   roughTokenCountEstimationForFileType: () => 100,
   bytesPerTokenForFileType: () => 4,
@@ -83,6 +87,12 @@ mock.module(
 )
 afterAll(() => {
   restoreSlowOperationsMock(mock.module, slowOpsSnap)
+  mock.module('src/services/tokenEstimation.ts', () => ({
+    ...tokenEstimationSnap,
+  }))
+  mock.module('src/services/tokenEstimation.js', () => ({
+    ...tokenEstimationSnap,
+  }))
 })
 
 const {

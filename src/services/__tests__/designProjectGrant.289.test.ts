@@ -8,7 +8,7 @@ import {
   test,
 } from 'bun:test'
 
-import { authMock } from '../../../tests/mocks/auth'
+import { authMock, restoreAuthMock } from '../../../tests/mocks/auth'
 import { setupAxiosMock } from '../../../tests/mocks/axios'
 
 mock.module('src/utils/auth.js', authMock)
@@ -47,6 +47,7 @@ beforeAll(() => {
 
 afterAll(() => {
   axiosHandle.useStubs = false
+  mock.module('src/utils/auth.js', restoreAuthMock)
 })
 
 const {

@@ -2,7 +2,7 @@
  * densable 2.1.246 #55 turn-tail ze/re/sn/rn.
  * Host is workflow harness sMt @214733983.
  */
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import {
@@ -27,8 +27,20 @@ const backend = readFileSync(
   'utf8',
 )
 
+let savedWorkflowPromptProvenance: string | undefined
+
+beforeEach(() => {
+  savedWorkflowPromptProvenance =
+    process.env.CLAUDE_CODE_WORKFLOW_PROMPT_PROVENANCE
+})
+
 afterEach(() => {
-  delete process.env.CLAUDE_CODE_WORKFLOW_PROMPT_PROVENANCE
+  if (savedWorkflowPromptProvenance === undefined) {
+    delete process.env.CLAUDE_CODE_WORKFLOW_PROMPT_PROVENANCE
+  } else {
+    process.env.CLAUDE_CODE_WORKFLOW_PROMPT_PROVENANCE =
+      savedWorkflowPromptProvenance
+  }
 })
 
 describe('#55 turn-tail ze (2.1.246)', () => {
@@ -44,7 +56,9 @@ describe('#55 turn-tail ze (2.1.246)', () => {
     expect(harness).toContain('[Workflow harness — computed task]')
     expect(harness).toContain('[Workflow harness — user request]')
     expect(harness).toContain('[Workflow harness — automated trigger]')
-    expect(backend).toContain('applyWorkflowHarnessPrompt(')
+    expect(harness).toContain('export function applyWorkflowHarnessPrompt(')
+    // Official 2.1.301 #853 upgraded backend from applyWorkflowHarnessPrompt to buildWorkflowHarnessMessages
+    expect(backend).toContain('buildWorkflowHarnessMessages(')
     expect(backend).toContain('toolUseContext.messages')
   })
 
@@ -107,9 +121,18 @@ describe('#55 turn-tail ze (2.1.246)', () => {
       userText: 'ship it',
       referentTail: 'ctx',
     })
+    // Explicit empty env disables provenance wrap; default (2.1.301 #853) is ON
+    process.env.CLAUDE_CODE_WORKFLOW_PROMPT_PROVENANCE = ''
     expect(applyWorkflowHarnessPrompt([assistant, user], 'computed')).toBe(
       'computed',
     )
+    delete process.env.CLAUDE_CODE_WORKFLOW_PROMPT_PROVENANCE
+    const defaultWrapped = applyWorkflowHarnessPrompt(
+      [assistant, user],
+      'computed',
+    )
+    expect(defaultWrapped).toContain('[Workflow harness — user request]')
+    expect(defaultWrapped).toContain('[Workflow harness — computed task]')
     process.env.CLAUDE_CODE_WORKFLOW_PROMPT_PROVENANCE = '1'
     const wrapped = applyWorkflowHarnessPrompt([assistant, user], 'computed')
     expect(wrapped).toContain('[Workflow harness — user request]')

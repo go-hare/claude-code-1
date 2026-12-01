@@ -104,7 +104,13 @@ describe('#38 QOs/qXe/eHr/Qzr + r6 + no default copy (2.1.246)', () => {
   test('local hosts QOs/qXe/eHr/Qzr on official sites', () => {
     const messages = src('../messages.ts')
     const tool = src('../../Tool.ts')
-    const claude = src('../../services/api/claude.ts')
+    const requestPrep = src('../../services/api/claude/requestPrep.ts')
+    const streamProcessor = src(
+      '../../services/api/claude/streamEventProcessor.ts',
+    )
+    const nonStreamFallback = src(
+      '../../services/api/claude/nonStreamingFallback.ts',
+    )
     const mappers = src('../messages/mappers.ts')
 
     expect(messages).toContain('function mergeBatchedToolResults(')
@@ -121,14 +127,35 @@ describe('#38 QOs/qXe/eHr/Qzr + r6 + no default copy (2.1.246)', () => {
     expect(tool).toContain('perEntryHookInputs')
     expect(tool).toContain('underlyingV1ToolName')
 
-    expect(claude).toContain('decomposeBatchedToolUses(')
-    expect(claude).toContain('hideUnderlyingV1Tools(filteredTools)')
-    expect(claude).toContain('...(Fo.length > 0 && { batchToolUses: Fo })')
-    expect(claude).toContain('...(Le.length > 0 && { batchToolUses: Le })')
-    expect(claude).toContain('...(Eo.length > 0 && { batchToolUses: Eo })')
-    expect(claude.indexOf('decomposeBatchedToolUses(')).toBeLessThan(
-      claude.indexOf('...(Fo.length > 0 && { batchToolUses: Fo })'),
+    expect(requestPrep).toContain('hideUnderlyingV1Tools(filteredTools)')
+
+    // Streaming path (Fo)
+    expect(streamProcessor).toContain('decomposeBatchedToolUses(')
+    expect(streamProcessor).toContain(
+      '...(Fo.length > 0 && { batchToolUses: Fo })',
     )
+    expect(streamProcessor.indexOf('decomposeBatchedToolUses(')).toBeLessThan(
+      streamProcessor.indexOf('...(Fo.length > 0 && { batchToolUses: Fo })'),
+    )
+
+    // Unified non-streaming fallback materializer (serves both mid-stream error & 404 fallback paths)
+    const matIdx = nonStreamFallback.indexOf(
+      'async function* materializeNonStreamingResult(',
+    )
+    expect(matIdx).toBeGreaterThan(-1)
+    const decompIdx = nonStreamFallback.indexOf(
+      'decomposeBatchedToolUses(',
+      matIdx,
+    )
+    const spreadIdx = nonStreamFallback.indexOf(
+      '...(batchToolUses.length > 0 && { batchToolUses })',
+      matIdx,
+    )
+    expect(decompIdx).toBeGreaterThan(matIdx)
+    expect(spreadIdx).toBeGreaterThan(decompIdx)
+    expect(
+      nonStreamFallback.match(/yield\* materializeNonStreamingResult\(/g),
+    ).toHaveLength(2)
 
     expect(mappers).toContain('batch_tool_uses')
     expect(mappers).toContain('batchToolUses')

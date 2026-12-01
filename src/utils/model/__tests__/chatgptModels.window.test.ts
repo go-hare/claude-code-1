@@ -108,13 +108,19 @@ describe('GPT window wiring through getContextWindowForModel', () => {
     expect(getContextWindowForModel('gpt-5.4')).toBe(CHATGPT_API_CONTEXT_WINDOW)
   })
 
-  test('gpt-5.4-mini stays unknown 200k', () => {
+  test('gpt-5.4-mini stays unknown (1M default per 2.1.323, 200k with DISABLE_1M)', () => {
+    delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
     expect(isRecognizedModelForWindowEnforcement('gpt-5.4-mini')).toBe(false)
+    expect(getContextWindowForModel('gpt-5.4-mini')).toBe(1_000_000)
+    process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1'
     expect(getContextWindowForModel('gpt-5.4-mini')).toBe(200_000)
   })
 
-  test('gpt-5.2 stays unknown 200k', () => {
+  test('gpt-5.2 stays unknown (1M default per 2.1.323, 200k with DISABLE_1M)', () => {
+    delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT
     expect(isRecognizedModelForWindowEnforcement('gpt-5.2')).toBe(false)
+    expect(getContextWindowForModel('gpt-5.2')).toBe(1_000_000)
+    process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1'
     expect(getContextWindowForModel('gpt-5.2')).toBe(200_000)
   })
 

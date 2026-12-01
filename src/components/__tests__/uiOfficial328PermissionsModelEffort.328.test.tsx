@@ -3,8 +3,14 @@ import { readFileSync } from 'fs';
 import { join } from 'path';
 import React from 'react';
 import { PassThrough } from 'stream';
-import { AccessibilityContext, ModalContext, TerminalSizeContext, Text, wrappedRender as render } from '@anthropic/ink';
-import instances from '../../../packages/@ant/ink/src/core/instances.js';
+import {
+  AccessibilityContext,
+  ModalContext,
+  Ns,
+  TerminalSizeContext,
+  Text,
+  wrappedRender as render,
+} from '@anthropic/ink';
 import { cellAt, type Screen } from '../../../packages/@ant/ink/src/core/screen.js';
 import type { Question } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js';
 import { addToTotalSessionCost, resetCostState } from '../../cost-tracker.js';
@@ -39,7 +45,7 @@ function stripAnsi(s: string): string {
 }
 
 function readScreenText(stdout: NodeJS.WriteStream): string {
-  const ink = instances.get(stdout) as unknown as {
+  const ink = Ns().get(stdout) as unknown as {
     frontFrame?: {
       screen?: Screen;
     };

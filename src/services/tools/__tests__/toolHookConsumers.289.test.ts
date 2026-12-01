@@ -2,8 +2,16 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { runInNewContext } from 'vm'
 import { createAttachmentMessage } from '../../../utils/attachments.js'
+import { shouldPreserveManagedToolHookPass } from '../../../utils/hooks/toolCallManagedPass.js'
 import { createUserMessage } from '../../../utils/messages.js'
 import { isMcpTool } from '../../mcp/utils.js'
+import {
+  buildDroppedOutputRewriteNotice,
+  holdPostToolUseAbortGrace,
+  isAccountMemoryHookTool,
+  isPostToolUseOutputRewriteProtected,
+  POST_TOOL_USE_INTERRUPT_GRACE_MS,
+} from '../toolHooks.js'
 
 const transpiler = new Bun.Transpiler({ loader: 'ts' })
 const hooksSource = readFileSync(
@@ -30,8 +38,14 @@ function postHookConsumer(results: Record<string, unknown>[]) {
         dispatchArgs = args
         yield* results
       },
+      buildDroppedOutputRewriteNotice,
       createAttachmentMessage,
+      holdPostToolUseAbortGrace,
+      isAccountMemoryHookTool,
       isMcpTool,
+      isPostToolUseOutputRewriteProtected,
+      POST_TOOL_USE_INTERRUPT_GRACE_MS,
+      shouldPreserveManagedToolHookPass,
       logEvent: () => {},
       logError: () => {},
       logForDebugging: () => {},
@@ -147,7 +161,7 @@ describe('PostToolUse actual host wrapper', () => {
         {
           name: 'mcp__memory__read',
           isMcp: true,
-          mcpInfo: { accountMemory: true },
+          mcpInfo: { accountMemory: true, accountMemoryServer: true },
         },
         'call',
         'message',

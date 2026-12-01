@@ -129,25 +129,31 @@ describe('leftArrowVia densable dtn/CRw/kRw (239)', () => {
   })
 
   test('REPL wires dtn + Ki.proceed via defer-then-fork', () => {
-    const repl =
-      readFileSync(join(root, 'src/screens/REPL.tsx'), 'utf8') +
-      '\n' +
-      readFileSync(join(root, 'src/screens/repl/runReplTurn.ts'), 'utf8')
-    expect(repl).toContain('resolveLeftArrowVia')
-    expect(repl).toContain('rewriteLeftArrowViaForAbortController')
-    expect(repl).toContain("forceVia: 'defer-then-fork'")
-    expect(repl).toContain('LEFT_ARROW_VIA_BLOCKED_TOAST')
-    expect(repl).toContain('isLeftArrowStreamOpen')
-    expect(repl).not.toContain('streamPeek && streamPeek.length > 0')
-    expect(repl).toContain('leftArrowToAgentsFired')
-    expect(repl).toContain('const $e = await arm.proceed()')
-    expect(repl).toContain('markIdleForkMidTurn')
+    const leftArrowSrc = readFileSync(
+      join(root, 'src/screens/repl/useReplLeftArrowAgents.ts'),
+      'utf8',
+    )
+    const turnSrc = readFileSync(
+      join(root, 'src/screens/repl/runReplTurn.ts'),
+      'utf8',
+    )
+    expect(leftArrowSrc).toContain('resolveLeftArrowVia')
+    expect(leftArrowSrc).toContain('rewriteLeftArrowViaForAbortController')
+    expect(leftArrowSrc).toContain("forceVia: 'defer-then-fork'")
+    expect(leftArrowSrc).toContain('LEFT_ARROW_VIA_BLOCKED_TOAST')
+    expect(leftArrowSrc).toContain('isLeftArrowStreamOpen')
+    expect(leftArrowSrc).not.toContain('streamPeek && streamPeek.length > 0')
+    expect(leftArrowSrc).toContain('leftArrowToAgentsFired')
+    expect(turnSrc).toContain('const $e = await arm.proceed()')
+    expect(turnSrc).toContain('markIdleForkMidTurn')
     // iHt four gates (OA / endedByModel / WWi / Kb) before Ki
-    const ihtIdx = repl.indexOf('densable iHt four gates before Ki')
-    const kiIdx = repl.indexOf('if Ki.current → second-press while defer-armed')
+    const ihtIdx = leftArrowSrc.indexOf('densable iHt four gates before Ki')
+    const kiIdx = leftArrowSrc.indexOf(
+      'if Ki.current → second-press while defer-armed',
+    )
     expect(ihtIdx).toBeGreaterThan(-1)
     expect(kiIdx).toBeGreaterThan(ihtIdx)
-    expect(repl).toContain('evaluateLeftArrowIhtGates')
+    expect(leftArrowSrc).toContain('evaluateLeftArrowIhtGates')
   })
 })
 

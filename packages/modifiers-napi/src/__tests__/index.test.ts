@@ -33,7 +33,9 @@ const INDEX_URL = pathToFileURL(
 ).href
 
 async function loadModule() {
-  return import(`${INDEX_URL}?case=${Math.random()}`)
+  const mod = await import(`${INDEX_URL}?case=${Math.random()}`)
+  mod._resetForTesting()
+  return mod
 }
 
 beforeEach(() => {

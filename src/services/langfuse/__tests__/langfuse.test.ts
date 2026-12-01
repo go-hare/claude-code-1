@@ -1,4 +1,4 @@
-import { mock, describe, test, expect, beforeEach } from 'bun:test'
+import { afterAll, beforeEach, describe, expect, mock, test } from 'bun:test'
 import { debugMock } from '../../../../tests/mocks/debug'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import * as realUser from 'src/utils/user.js'
@@ -57,7 +57,7 @@ const mockChildStartObservation = mock(() => ({
   end: mockChildEnd,
 }))
 
-const mockStartObservation = mock(() => ({
+const defaultRootObservation = () => ({
   id: 'test-span-id',
   traceId: 'test-trace-id',
   type: 'span',
@@ -69,7 +69,9 @@ const mockStartObservation = mock(() => ({
   end: mockRootEnd,
   // Instance method — used by recordToolObservation
   startObservation: mockChildStartObservation,
-}))
+})
+
+const mockStartObservation = mock(defaultRootObservation)
 const mockSetLangfuseTracerProvider = mock(() => {})
 
 mock.module('@langfuse/tracing', () => ({
@@ -91,13 +93,23 @@ mock.module('src/utils/user.js', () => ({
   })),
 }))
 
+afterAll(() => {
+  delete process.env.LANGFUSE_PUBLIC_KEY
+  delete process.env.LANGFUSE_SECRET_KEY
+  delete process.env.LANGFUSE_BASE_URL
+  delete process.env.LANGFUSE_USER_ID
+  mock.module('src/utils/user.js', () => ({ ...userSnap }))
+})
+
 describe('Langfuse integration', () => {
   beforeEach(() => {
     // Reset env
     delete process.env.LANGFUSE_PUBLIC_KEY
     delete process.env.LANGFUSE_SECRET_KEY
     delete process.env.LANGFUSE_BASE_URL
-    mockStartObservation.mockClear()
+    delete process.env.LANGFUSE_USER_ID
+    mockStartObservation.mockReset()
+    mockStartObservation.mockImplementation(defaultRootObservation)
     mockChildStartObservation.mockClear()
     mockChildUpdate.mockClear()
     mockChildEnd.mockClear()
@@ -1080,9 +1092,6 @@ describe('Langfuse integration', () => {
     test('recordLLMObservation silently fails on SDK error', async () => {
       process.env.LANGFUSE_PUBLIC_KEY = 'pk-test'
       process.env.LANGFUSE_SECRET_KEY = 'sk-test'
-      mockStartObservation.mockImplementationOnce(() => {
-        throw new Error('SDK error')
-      })
       const { createTrace, recordLLMObservation } = await import(
         '../tracing.js'
       )
@@ -1091,6 +1100,7 @@ describe('Langfuse integration', () => {
         model: 'claude-3',
         provider: 'firstParty',
       })
+      expect(span).not.toBeNull()
       // The second call to startObservation (for the generation) will throw
       mockStartObservation.mockImplementationOnce(() => {
         throw new Error('SDK error')

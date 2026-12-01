@@ -1,10 +1,20 @@
 /**
  * densable 2.1.239 #54 — `jrl` / `ENS` / `SNS` / `iDn` / `/clear` onlyIfEmpty.
  */
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import * as realGrowthbook from 'src/services/analytics/growthbook.js'
 import { growthbookMock } from '../../../../tests/mocks/growthbook.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import { resetChromeInstallSessionState } from '../sessionState.js'
 import {
   CHROME_TAB_GROUP_CLOSE_CAP,
@@ -16,11 +26,17 @@ import {
   shouldForceCloseChromeTabGroupOnClear,
 } from '../tabGroupCleanup.js'
 
+const growthbookSnap = snapshotModuleExports(realGrowthbook)
+const growthbookOverlay = () => ({
+  ...growthbookSnap,
+  ...growthbookMock(),
+})
+
 beforeEach(() => {
   // Re-assert GrowthBook mock so incomplete last-write-wins factories cannot
   // force tengu_chrome_tab_group_close → false (closeSessionTabGroup → disabled).
-  mock.module('src/services/analytics/growthbook.js', growthbookMock)
-  mock.module('src/services/analytics/growthbook.ts', growthbookMock)
+  mock.module('src/services/analytics/growthbook.js', growthbookOverlay)
+  mock.module('src/services/analytics/growthbook.ts', growthbookOverlay)
   delete process.env.CLAUDE_CODE_REMOTE_SESSION_ID
   resetChromeInstallSessionState()
 })
@@ -28,6 +44,15 @@ beforeEach(() => {
 afterEach(() => {
   delete process.env.CLAUDE_CODE_REMOTE_SESSION_ID
   resetChromeInstallSessionState()
+})
+
+afterAll(() => {
+  mock.module('src/services/analytics/growthbook.js', () => ({
+    ...growthbookSnap,
+  }))
+  mock.module('src/services/analytics/growthbook.ts', () => ({
+    ...growthbookSnap,
+  }))
 })
 
 function tabsContext(

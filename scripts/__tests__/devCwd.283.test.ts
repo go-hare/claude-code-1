@@ -4,10 +4,22 @@
  * chdir before createBootstrapSession snapshots originalCwd.
  */
 import { describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 const ROOT = join(import.meta.dir, '../..')
+
+function readPrintSourceTree(): string {
+  const printDir = join(ROOT, 'src/cli/print')
+  const submoduleFiles = readdirSync(printDir)
+    .filter(f => /\.(ts|tsx)$/.test(f) && !f.includes('.test.'))
+    .sort()
+    .map(f => readFileSync(join(printDir, f), 'utf8'))
+  return [
+    readFileSync(join(ROOT, 'src/cli/print.ts'), 'utf8'),
+    ...submoduleFiles,
+  ].join('\n')
+}
 
 describe('scripts/dev.ts spawn cwd vs SDK originalCwd (densable 2.1.283)', () => {
   test('pins Bun.spawnSync cwd to projectRoot for module resolution', () => {
@@ -35,9 +47,13 @@ describe('scripts/dev.ts spawn cwd vs SDK originalCwd (densable 2.1.283)', () =>
   })
 
   test('print.ts ask() uses session getCwd not process.cwd', () => {
-    const src = readFileSync(join(ROOT, 'src/cli/print.ts'), 'utf8')
+    const src = readPrintSourceTree()
+    const streamingSrc = readFileSync(
+      join(ROOT, 'src/cli/print/streamingSession.ts'),
+      'utf8',
+    )
     expect(src).not.toContain("import { cwd } from 'process'")
-    expect(src).toContain('cwd: getCwd()')
+    expect(streamingSrc).toContain('cwd: getCwd()')
     expect(src).not.toContain('cwd: cwd()')
   })
 })

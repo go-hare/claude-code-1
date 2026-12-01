@@ -8,6 +8,7 @@
  * Local gap was restoreSessionMetadata only — no e_t → ExitWorktree no-op.
  */
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
 
 /** densable print continue/resume post-metadata restore order. */
 function printResumeWorktreeSteps(opts: {
@@ -83,10 +84,18 @@ describe('densable #21 print resume rehydrates worktree for ExitWorktree', () =>
     ).toBe(false)
   })
 
-  test('source print.ts wires restoreWorktreeForResume on continue+resume', async () => {
-    const src = await Bun.file(
+  test('source print/sessionBootstrap.ts wires restoreWorktreeForResume on continue+resume', () => {
+    const printEntry = readFileSync(
       new URL('../../cli/print.ts', import.meta.url),
-    ).text()
+      'utf8',
+    )
+    expect(printEntry).toContain("from './print/sessionBootstrap.js'")
+    expect(printEntry).toContain('loadInitialMessages')
+
+    const src = readFileSync(
+      new URL('../../cli/print/sessionBootstrap.ts', import.meta.url),
+      'utf8',
+    )
     expect(src).toContain('restoreWorktreeForResume')
     expect(src).toContain('adoptResumedSessionFile')
     // two call sites: --continue and --resume

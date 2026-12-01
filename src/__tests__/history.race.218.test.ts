@@ -17,6 +17,8 @@ import { join } from 'path'
 import { getProjectRoot, setProjectRoot } from '../bootstrap/state.js'
 import * as realEnvUtils from '../utils/envUtils.js'
 import * as realResidualGates from '../utils/residualFinalEnvGates.js'
+import * as realCleanupRegistry from '../utils/cleanupRegistry.js'
+import * as realDebug from '../utils/debug.js'
 import { debugMock } from '../../tests/mocks/debug.js'
 import { snapshotModuleExports } from '../../tests/mocks/settings.js'
 import { cleanupRegistryMock } from '../../tests/mocks/taskSurface.js'
@@ -25,10 +27,19 @@ import * as realPasteStore from '../utils/pasteStore.js'
 
 let tmpHome: string
 const suiteProjectRoot = getProjectRoot()
+const ENV_KEYS = [
+  'CLAUDECODE',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_SKIP_PROMPT_HISTORY',
+  'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE',
+] as const
+const savedEnv = new Map<string, string | undefined>()
 
 // Snapshot BEFORE mock.module — live namespace rebinds under Bun.
 const envUtilsSnap = snapshotModuleExports(realEnvUtils)
 const residualGatesSnap = snapshotModuleExports(realResidualGates)
+const cleanupRegistrySnap = snapshotModuleExports(realCleanupRegistry)
+const debugSnap = snapshotModuleExports(realDebug)
 const lockfileSnap = snapshotModuleExports(realLockfile)
 const pasteStoreSnap = snapshotModuleExports(realPasteStore)
 
@@ -100,6 +111,10 @@ async function drain(): Promise<void> {
 
 describe('densable 2.1.218 #20 history race', () => {
   beforeEach(() => {
+    for (const key of ENV_KEYS) {
+      savedEnv.set(key, process.env[key])
+      delete process.env[key]
+    }
     tmpHome = mkdtempSync(join(tmpdir(), 'hist218-'))
     setProjectRoot('/proj-history-218')
     clearPendingHistoryEntries()
@@ -108,6 +123,12 @@ describe('densable 2.1.218 #20 history race', () => {
   afterEach(() => {
     clearPendingHistoryEntries()
     setProjectRoot(suiteProjectRoot)
+    for (const key of ENV_KEYS) {
+      const prev = savedEnv.get(key)
+      if (prev === undefined) delete process.env[key]
+      else process.env[key] = prev
+    }
+    savedEnv.clear()
     try {
       rmSync(tmpHome, { recursive: true, force: true })
     } catch {
@@ -123,6 +144,11 @@ describe('densable 2.1.218 #20 history race', () => {
     mock.module('src/utils/residualFinalEnvGates.js', () => ({
       ...residualGatesSnap,
     }))
+    mock.module('src/utils/cleanupRegistry.js', () => ({
+      ...cleanupRegistrySnap,
+    }))
+    mock.module('src/utils/debug.js', () => ({ ...debugSnap }))
+    mock.module('src/utils/debug.ts', () => ({ ...debugSnap }))
     mock.module('src/utils/lockfile.js', () => ({ ...lockfileSnap }))
     mock.module('src/utils/lockfile.ts', () => ({ ...lockfileSnap }))
     mock.module('src/utils/pasteStore.js', () => ({ ...pasteStoreSnap }))

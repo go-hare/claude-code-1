@@ -123,6 +123,7 @@ const SAVED_ENV_KEYS = [
 let savedAllowedSources: SettingSource[]
 let savedIsInteractive: boolean
 let savedEnv: Record<string, string | undefined>
+let savedExitCode: typeof process.exitCode
 
 function seedSources(bySource: Partial<Record<SettingSource, SettingsJson>>) {
   resetSettingsCache()
@@ -148,6 +149,7 @@ function makePermissionContext(
 beforeEach(() => {
   savedAllowedSources = [...getAllowedSettingSources()]
   savedIsInteractive = getIsInteractive()
+  savedExitCode = process.exitCode
   savedEnv = {}
   for (const key of SAVED_ENV_KEYS) {
     savedEnv[key] = process.env[key]
@@ -169,6 +171,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  process.exitCode = savedExitCode ?? 0
   setAllowedSettingSources(savedAllowedSources)
   setIsInteractive(savedIsInteractive)
   for (const key of SAVED_ENV_KEYS) {

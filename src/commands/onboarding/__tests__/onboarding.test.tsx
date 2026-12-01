@@ -79,9 +79,16 @@ mock.module('@anthropic/ink', () => {
   return { ..._inkSnap };
 });
 
+const _realThemePicker = await import('src/components/ThemePicker.js');
+const _themePickerSnap = snapshotModuleExports(_realThemePicker);
 mock.module('src/components/ThemePicker.js', () => ({
+  ..._themePickerSnap,
   ThemePicker: () => React.createElement('theme-picker'),
 }));
+
+afterAll(() => {
+  mock.module('src/components/ThemePicker.js', () => ({ ..._themePickerSnap }));
+});
 
 import { callOnboarding, parseSubcommand, type OnboardingSubcommand } from '../launchOnboarding.js';
 import onboardingCommand from '../index.js';

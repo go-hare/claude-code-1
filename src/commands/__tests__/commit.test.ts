@@ -1,31 +1,72 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from 'bun:test'
 import type { Command } from '../../commands.js'
 import { bunBundleMock } from '../../../tests/mocks/bunBundle.js'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 
 // Mock bun:bundle before any imports that use feature()
 mock.module('bun:bundle', bunBundleMock)
 
-// Mock dependencies to avoid side effects
+let mockAttributionTexts = { commit: '', pr: '' }
+let mockIsUndercover = false
+let mockUndercoverInstructions = ''
+let mockExecuteShellCommandsInPrompt: (
+  content: string,
+  ctx: unknown,
+) => Promise<string> = async (content: string) => content
+
+// Mock dependencies to avoid side effects (spread real snapshots + restore in afterAll)
+const realAttribution = await import('src/utils/attribution.js')
+const attributionSnap = snapshotModuleExports(realAttribution)
 mock.module('src/utils/attribution.ts', () => ({
-  getAttributionTexts: () => ({ commit: '', pr: '' }),
+  ...attributionSnap,
+  getAttributionTexts: () => mockAttributionTexts,
   getEnhancedPRAttribution: async () => undefined,
   countUserPromptsInMessages: () => 0,
 }))
 
+const realUndercover = await import('src/utils/undercover.js')
+const undercoverSnap = snapshotModuleExports(realUndercover)
 mock.module('src/utils/undercover.ts', () => ({
-  isUndercover: () => false,
-  getUndercoverInstructions: () => '',
+  ...undercoverSnap,
+  isUndercover: () => mockIsUndercover,
+  getUndercoverInstructions: () => mockUndercoverInstructions,
   shouldShowUndercoverAutoNotice: () => false,
 }))
 
+const realPromptShellExecution = await import(
+  'src/utils/promptShellExecution.js'
+)
+const promptShellExecutionSnap = snapshotModuleExports(realPromptShellExecution)
 mock.module('src/utils/promptShellExecution.ts', () => ({
-  executeShellCommandsInPrompt: async (content: string) => content,
+  ...promptShellExecutionSnap,
+  executeShellCommandsInPrompt: async (content: string, ctx: unknown) =>
+    mockExecuteShellCommandsInPrompt(content, ctx),
 }))
+
+afterAll(() => {
+  mock.module('src/utils/attribution.ts', () => ({ ...attributionSnap }))
+  mock.module('src/utils/undercover.ts', () => ({ ...undercoverSnap }))
+  mock.module('src/utils/promptShellExecution.ts', () => ({
+    ...promptShellExecutionSnap,
+  }))
+})
 
 let commit: Command
 let originalUserType: string | undefined
 
 beforeEach(async () => {
+  mockAttributionTexts = { commit: '', pr: '' }
+  mockIsUndercover = false
+  mockUndercoverInstructions = ''
+  mockExecuteShellCommandsInPrompt = async (content: string) => content
   originalUserType = process.env.USER_TYPE
   const mod = await import('../commit.js')
   commit = mod.default as Command
@@ -139,7 +180,9 @@ describe('commit command getPromptForCommand', () => {
   })
 
   test('getAppState override preserves alwaysAllowRules', async () => {
-    let capturedAppState: any
+    let capturedAppState:
+      | { toolPermissionContext: { alwaysAllowRules: { command: string[] } } }
+      | undefined
     const mockContext = {
       getAppState: () => ({
         toolPermissionContext: {
@@ -150,16 +193,21 @@ describe('commit command getPromptForCommand', () => {
       }),
     }
 
-    // Wrap executeShellCommandsInPrompt to capture context
-    mock.module('src/utils/promptShellExecution.ts', () => ({
-      executeShellCommandsInPrompt: async (content: string, ctx: any) => {
-        capturedAppState = ctx.getAppState()
-        return content
-      },
-    }))
+    mockExecuteShellCommandsInPrompt = async (content, ctx) => {
+      capturedAppState = (
+        ctx as {
+          getAppState: () => {
+            toolPermissionContext: { alwaysAllowRules: { command: string[] } }
+          }
+        }
+      ).getAppState()
+      return content
+    }
 
     const mod = await import('../commit.js')
-    const freshCommit = mod.default as any
+    const freshCommit = mod.default as unknown as {
+      getPromptForCommand: (args: string, ctx: unknown) => Promise<unknown>
+    }
 
     await freshCommit.getPromptForCommand('', mockContext)
     // The override should include alwaysAllowRules with command tools
@@ -201,17 +249,9 @@ describe('commit command getPromptForCommand', () => {
   test('ant undercover path prepends undercover instructions', async () => {
     process.env.USER_TYPE = 'ant'
 
-    mock.module('src/utils/undercover.ts', () => ({
-      isUndercover: () => true,
-      getUndercoverInstructions: () => 'SECRET_UNDERCOVER_PREFIX',
-      shouldShowUndercoverAutoNotice: () => false,
-    }))
-
-    mock.module('src/utils/attribution.ts', () => ({
-      getAttributionTexts: () => ({ commit: 'Co-Authored-By: Claude', pr: '' }),
-      getEnhancedPRAttribution: async () => undefined,
-      countUserPromptsInMessages: () => 0,
-    }))
+    mockIsUndercover = true
+    mockUndercoverInstructions = 'SECRET_UNDERCOVER_PREFIX'
+    mockAttributionTexts = { commit: 'Co-Authored-By: Claude', pr: '' }
 
     const { default: freshCommit } = await import('../commit.js')
     const mockContext = {
@@ -222,24 +262,33 @@ describe('commit command getPromptForCommand', () => {
       }),
     }
 
-    const result = await (freshCommit as any).getPromptForCommand(
-      '',
-      mockContext,
-    )
+    const result = await (
+      freshCommit as unknown as {
+        getPromptForCommand: (
+          args: string,
+          ctx: unknown,
+        ) => Promise<Array<{ text: string }>>
+      }
+    ).getPromptForCommand('', mockContext)
     expect(Array.isArray(result)).toBe(true)
-    expect(result[0].text).toContain('SECRET_UNDERCOVER_PREFIX')
-    expect(result[0].text).toContain('Co-Authored-By')
+    expect(result[0]!.text).toContain('SECRET_UNDERCOVER_PREFIX')
+    expect(result[0]!.text).toContain('Co-Authored-By')
   })
 
   test('getAppState override in context passes ALLOWED_TOOLS', async () => {
-    let capturedCtx: any
+    let capturedCtx:
+      | {
+          getAppState: () => {
+            globalState?: string
+            toolPermissionContext: { alwaysAllowRules: { command: string[] } }
+          }
+        }
+      | undefined
 
-    mock.module('src/utils/promptShellExecution.ts', () => ({
-      executeShellCommandsInPrompt: async (content: string, ctx: any) => {
-        capturedCtx = ctx
-        return content
-      },
-    }))
+    mockExecuteShellCommandsInPrompt = async (content, ctx) => {
+      capturedCtx = ctx as typeof capturedCtx
+      return content
+    }
 
     const { default: freshCommit } = await import('../commit.js')
     const baseAppState = {
@@ -253,10 +302,14 @@ describe('commit command getPromptForCommand', () => {
       getAppState: () => baseAppState,
     }
 
-    await (freshCommit as any).getPromptForCommand('', mockContext)
+    await (
+      freshCommit as unknown as {
+        getPromptForCommand: (args: string, ctx: unknown) => Promise<unknown>
+      }
+    ).getPromptForCommand('', mockContext)
 
     expect(capturedCtx).toBeDefined()
-    const overriddenState = capturedCtx.getAppState()
+    const overriddenState = capturedCtx!.getAppState()
     expect(overriddenState.globalState).toBe('preserved')
     expect(
       Array.isArray(

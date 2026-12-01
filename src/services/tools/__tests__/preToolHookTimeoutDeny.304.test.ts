@@ -1,12 +1,19 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import { AbortError } from '../../../utils/errors.js'
+import * as realHooks from '../../../utils/hooks.js'
+
+const hooksSnap = snapshotModuleExports(realHooks)
+
+afterAll(() => {
+  mock.module('../../../utils/hooks.js', () => ({ ...hooksSnap }))
+})
 
 describe('#991 PreToolUse deny reason preserved when subsequent SDK hook times out', () => {
   test('re-yields deniedPermissionResult instead of timeout stop', async () => {
     let callCount = 0
-    const actualHooks = await import('../../../utils/hooks.js')
     mock.module('../../../utils/hooks.js', () => ({
-      ...actualHooks,
+      ...hooksSnap,
       executePreToolHooks: async function* () {
         callCount++
         if (callCount === 1) {
@@ -24,39 +31,43 @@ describe('#991 PreToolUse deny reason preserved when subsequent SDK hook times o
       getPreToolHookBlockingMessage: () => '',
     }))
 
-    const { runPreToolUseHooks } = await import('../toolHooks.js')
+    try {
+      const { runPreToolUseHooks } = await import('../toolHooks.js')
 
-    const tool = { name: 'Bash', isMcp: false } as never
-    const context = {
-      abortController: new AbortController(),
-      getAppState: () => ({ toolPermissionContext: { mode: 'ask' } }),
-      options: {},
-    } as never
+      const tool = { name: 'Bash', isMcp: false } as never
+      const context = {
+        abortController: new AbortController(),
+        getAppState: () => ({ toolPermissionContext: { mode: 'ask' } }),
+        options: {},
+      } as never
 
-    const events: Array<{
-      type: string
-      hookPermissionResult?: { behavior: string; message?: string }
-    }> = []
-    for await (const ev of runPreToolUseHooks(
-      context,
-      tool,
-      { command: 'rm -rf /' },
-      'toolu_1',
-      'msg_1',
-      undefined,
-      'stdio',
-      undefined,
-    )) {
-      events.push(ev as never)
+      const events: Array<{
+        type: string
+        hookPermissionResult?: { behavior: string; message?: string }
+      }> = []
+      for await (const ev of runPreToolUseHooks(
+        context,
+        tool,
+        { command: 'rm -rf /' },
+        'toolu_1',
+        'msg_1',
+        undefined,
+        'stdio',
+        undefined,
+      )) {
+        events.push(ev as never)
+      }
+
+      const permResults = events.filter(e => e.type === 'hookPermissionResult')
+      expect(permResults.length).toBeGreaterThanOrEqual(1)
+      const lastPerm = permResults[permResults.length - 1]!
+      expect(lastPerm.hookPermissionResult?.behavior).toBe('deny')
+      expect(lastPerm.hookPermissionResult?.message).toBe(
+        'Blocked by security policy',
+      )
+      expect(events.some(e => e.type === 'stop')).toBe(false)
+    } finally {
+      mock.module('../../../utils/hooks.js', () => ({ ...hooksSnap }))
     }
-
-    const permResults = events.filter(e => e.type === 'hookPermissionResult')
-    expect(permResults.length).toBeGreaterThanOrEqual(1)
-    const lastPerm = permResults[permResults.length - 1]!
-    expect(lastPerm.hookPermissionResult?.behavior).toBe('deny')
-    expect(lastPerm.hookPermissionResult?.message).toBe(
-      'Blocked by security policy',
-    )
-    expect(events.some(e => e.type === 'stop')).toBe(false)
   })
 })

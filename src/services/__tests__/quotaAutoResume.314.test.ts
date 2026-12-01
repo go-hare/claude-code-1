@@ -1,4 +1,13 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from 'bun:test'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
 import type { ClaudeAILimits } from '../claudeAiLimits.js'
 
 const logEventMock = mock((_event: string, _data: unknown) => {})
@@ -6,11 +15,30 @@ const enqueueMock = mock((_cmd: unknown) => {})
 let mockCommandQueue: unknown[] = []
 let mockMainLoopModel = 'claude-opus-4-6'
 
+const realAnalytics = await import('../analytics/index.js')
+const analyticsSnap = snapshotModuleExports(realAnalytics)
+const realGrowthbook = await import('../analytics/growthbook.js')
+const growthbookSnap = snapshotModuleExports(realGrowthbook)
+const realMessageQueueManager = await import(
+  '../../utils/messageQueueManager.js'
+)
+const messageQueueManagerSnap = snapshotModuleExports(realMessageQueueManager)
+const realAuth = await import('../../utils/auth.js')
+const authSnap = snapshotModuleExports(realAuth)
+const realBootstrap = await import('../../bootstrap/state.js')
+const bootstrapSnap = snapshotModuleExports(realBootstrap)
+const realModel = await import('../../utils/model/model.js')
+const modelSnap = snapshotModuleExports(realModel)
+const realSettings = await import('../../utils/settings/settings.js')
+const settingsSnap = snapshotModuleExports(realSettings)
+
 mock.module('../analytics/index.js', () => ({
+  ...analyticsSnap,
   logEvent: logEventMock,
 }))
 
 mock.module('../analytics/growthbook.js', () => ({
+  ...growthbookSnap,
   getFeatureValue_CACHED_MAY_BE_STALE: (flag: string, def: unknown) => {
     if (flag === 'tengu_marble_heron') {
       return { enabled: true, autoArm: true }
@@ -21,6 +49,7 @@ mock.module('../analytics/growthbook.js', () => ({
 }))
 
 mock.module('../../utils/messageQueueManager.js', () => ({
+  ...messageQueueManagerSnap,
   enqueue: enqueueMock,
   getCommandQueue: () => mockCommandQueue,
   isQueuedCommandEditable: () => true,
@@ -28,44 +57,54 @@ mock.module('../../utils/messageQueueManager.js', () => ({
 }))
 
 mock.module('../../utils/auth.js', () => ({
+  ...authSnap,
   isClaudeAISubscriber: () => true,
   getOauthAccountInfo: () => ({ billingType: 'claude_max' }),
 }))
 
-import * as actualBootstrap from '../../bootstrap/state.js'
-import * as actualModel from '../../utils/model/model.js'
-
 mock.module('../../bootstrap/state.js', () => ({
-  ...actualBootstrap,
+  ...bootstrapSnap,
   getIsNonInteractiveSession: () => false,
 }))
 
 mock.module('../../utils/model/model.js', () => ({
-  ...actualModel,
+  ...modelSnap,
   getMainLoopModel: () => mockMainLoopModel,
 }))
 
 mock.module('../../utils/settings/settings.js', () => ({
+  ...settingsSnap,
   getSettingsForSource: (source: string) =>
     source === 'userSettings' ? { autoContinueAtUsageLimit: true } : undefined,
   getSettings_DEPRECATED: () => ({ autoContinueAtUsageLimit: true }),
   updateSettingsForSource: async () => ({ error: null }),
 }))
 
-import {
+afterAll(() => {
+  mock.module('../analytics/index.js', () => ({ ...analyticsSnap }))
+  mock.module('../analytics/growthbook.js', () => ({ ...growthbookSnap }))
+  mock.module('../../utils/messageQueueManager.js', () => ({
+    ...messageQueueManagerSnap,
+  }))
+  mock.module('../../utils/auth.js', () => ({ ...authSnap }))
+  mock.module('../../bootstrap/state.js', () => ({ ...bootstrapSnap }))
+  mock.module('../../utils/model/model.js', () => ({ ...modelSnap }))
+  mock.module('../../utils/settings/settings.js', () => ({ ...settingsSnap }))
+})
+
+const {
   cancelQuotaAutoResume,
   claimQuotaAutoResumeTurn,
   fireQuotaAutoResumeContinuation,
   getQuotaAutoResumeContinuationCap,
   getQuotaAutoResumeState,
-  offerArmQuotaAutoResume,
   onQuotaAutoResumeHumanSubmit,
   onQuotaRejectedForAutoResume,
   releaseQuotaAutoResumeTurnClaim,
   resetQuotaAutoResumeForTests,
   subscribeQuotaAutoResumeEvents,
   tryAutoArmQuotaAutoResume,
-} from '../quotaAutoResume.js'
+} = await import('../quotaAutoResume.js')
 
 function makeLimits(resetsAt: number): ClaudeAILimits {
   return {

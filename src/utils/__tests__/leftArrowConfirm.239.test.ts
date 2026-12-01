@@ -307,9 +307,14 @@ describe('Lbs / LAc Esc is Dialog-only (densable Ln)', () => {
       join(import.meta.dir, '../../components/LeftArrowConfirmDialog.tsx'),
       'utf8',
     )
-    expect(lbs).toContain(
-      '<Select options={options} onChange={handleChange} />',
-    )
+    const selectStart = lbs.indexOf('<Select')
+    const selectEnd = lbs.indexOf('/>', selectStart)
+    expect(selectStart).toBeGreaterThan(-1)
+    expect(selectEnd).toBeGreaterThan(selectStart)
+    const selectTag = lbs.slice(selectStart, selectEnd + 2)
+    expect(selectTag).toContain('options={options}')
+    expect(selectTag).toContain('onChange={handleChange}')
+    expect(selectTag).not.toContain('onCancel')
     expect(lbs).not.toContain("onCancel={() => handleChange('stay')}")
     expect(lbs).toContain('Esc is Dialog onCancel only')
     expect(lac).toContain('<ConfirmSelect')

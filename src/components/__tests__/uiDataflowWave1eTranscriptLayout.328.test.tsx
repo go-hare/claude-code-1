@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import React, { useContext, useLayoutEffect } from 'react';
 import {
-  instances,
   ModalContext,
+  Ns,
   type ScrollBoxHandle,
   ScrollViewport,
   Text,
@@ -834,7 +834,7 @@ describe('Wave 1E Domain 3 — Transcript, VirtualList, ScrollPin, Layout, Queue
 
   test('P1-6B & P2-11: FullscreenLayout isolates toolJSX modal key from unrelated dialogStore churn & draft-parked modal cue is visible once in fullscreen and non-fullscreen', async () => {
     const readScreen = (stdout: NodeJS.WriteStream): string => {
-      const ink = instances.get(stdout) as unknown as { frontFrame?: { screen?: Screen } };
+      const ink = Ns().get(stdout) as unknown as { frontFrame?: { screen?: Screen } };
       const screen = ink?.frontFrame?.screen;
       if (!screen) return '';
       const lines: string[] = [];

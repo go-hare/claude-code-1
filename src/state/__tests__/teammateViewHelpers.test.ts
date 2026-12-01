@@ -1,11 +1,19 @@
-import { describe, expect, mock, test } from 'bun:test'
+import { afterAll, describe, expect, mock, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
+import * as realAnalytics from 'src/services/analytics/index.js'
 import { analyticsMock } from '../../../tests/mocks/analytics.js'
+import { snapshotModuleExports } from '../../../tests/mocks/settings.js'
+
+const analyticsSnap = snapshotModuleExports(realAnalytics)
 
 mock.module('src/services/analytics/index.js', analyticsMock)
 
-import { enterTeammateView } from '../teammateViewHelpers.js'
+afterAll(() => {
+  mock.module('src/services/analytics/index.js', () => ({ ...analyticsSnap }))
+})
+
+const { enterTeammateView } = await import('../teammateViewHelpers.js')
 import type { AppState } from '../AppState.js'
 
 function apply(

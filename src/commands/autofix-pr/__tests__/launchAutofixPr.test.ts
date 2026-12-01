@@ -98,7 +98,10 @@ const fetchPrHeadShaMock = mock<
 // Mock prFetch.ts (gh CLI spawn layer) — keeping the pure decision matrix
 // in prOutcomeCheck.ts unmocked so its tests are unaffected by this file's
 // process-global mock.module pollution.
+const realPrFetch = await import('../prFetch.js')
+const prFetchSnap = snapshotModuleExports(realPrFetch)
 mock.module('src/commands/autofix-pr/prFetch.js', () => ({
+  ...prFetchSnap,
   fetchPrHeadSha: fetchPrHeadShaMock,
   checkPrAutofixOutcome: mock(() => Promise.resolve({ completed: false })),
 }))
@@ -146,6 +149,22 @@ mock.module('src/bootstrap/state.js', () => ({
   addSlowOperation: noop,
 }))
 
+// Mock skillDetect so initialMessage is deterministic across CI environments
+// (real existsSync would depend on .claude/skills/* in the working dir).
+const realSkillDetect = await import('../skillDetect.js')
+const skillDetectSnap = snapshotModuleExports(realSkillDetect)
+mock.module('src/commands/autofix-pr/skillDetect.js', () => ({
+  ...skillDetectSnap,
+  detectAutofixSkills: () => [] as string[],
+  formatSkillsHint: () => '',
+}))
+
+// ── Import SUT after mocks ──
+let sut: typeof import('../launchAutofixPr.js') | undefined
+let callAutofixPr: LocalJSXCommandCall
+let clearActiveMonitor: () => void
+let getActiveMonitor: () => unknown
+
 afterAll(() => {
   mock.module('src/bootstrap/state.js', () => ({ ...bootstrapSnap }))
   mock.module('src/services/analytics/index.js', () => ({ ...analyticsSnap }))
@@ -154,23 +173,24 @@ afterAll(() => {
   mock.module('src/tasks/RemoteAgentTask/RemoteAgentTask.js', () => ({
     ...remoteAgentTaskSnap,
   }))
+  mock.module('src/commands/autofix-pr/prFetch.js', () => ({ ...prFetchSnap }))
+  mock.module('src/commands/autofix-pr/skillDetect.js', () => ({
+    ...skillDetectSnap,
+  }))
+  // Re-register boot-default 'autofix-pr' handlers into the real
+  // RemoteAgentTask catalog so co-running suites never see them erased.
+  sut?.registerAutofixPrTaskHandlers()
 })
 
-// Mock skillDetect so initialMessage is deterministic across CI environments
-// (real existsSync would depend on .claude/skills/* in the working dir).
-mock.module('src/commands/autofix-pr/skillDetect.js', () => ({
-  detectAutofixSkills: () => [] as string[],
-  formatSkillsHint: () => '',
-}))
-
-// ── Import SUT after mocks ──
-let callAutofixPr: LocalJSXCommandCall
-let clearActiveMonitor: () => void
-let getActiveMonitor: () => unknown
-
 beforeAll(async () => {
-  const sut = await import('../launchAutofixPr.js')
+  sut = await import('../launchAutofixPr.js')
   callAutofixPr = sut.callAutofixPr
+  // If an earlier co-running test already imported launchAutofixPr.js before
+  // our RemoteAgentTask mock was registered, re-run the registration block so
+  // our mocks capture the live handler callbacks regardless of file order.
+  if (registerCompletionHookMock.mock.calls.length === 0) {
+    sut.registerAutofixPrTaskHandlers()
+  }
   const state = await import('../monitorState.js')
   clearActiveMonitor = state.clearActiveMonitor
   getActiveMonitor = state.getActiveMonitor

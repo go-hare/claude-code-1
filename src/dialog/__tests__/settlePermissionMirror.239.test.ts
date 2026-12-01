@@ -193,12 +193,16 @@ describe('permissionDenyQueuePop', () => {
 
 describe('wiring (source locks)', () => {
   test('REPL installs mirror sink and deny popper', () => {
-    const src = readFileSync(
+    const replSrc = readFileSync(
       join(import.meta.dir, '../../screens/REPL.tsx'),
       'utf8',
     )
-    expect(src).toContain('usePermissionMirrorSink()')
-    expect(src).toContain(
+    const cancelQueueSrc = readFileSync(
+      join(import.meta.dir, '../../screens/repl/useReplCancelAndQueue.ts'),
+      'utf8',
+    )
+    expect(replSrc).toContain('usePermissionMirrorSink()')
+    expect(cancelQueueSrc).toContain(
       'setPermissionDenyQueuePop(handleQueuedCommandOnCancel)',
     )
   })

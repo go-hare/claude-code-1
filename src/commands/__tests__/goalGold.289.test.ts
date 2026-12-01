@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, mock, test } from 'bun:test'
@@ -16,7 +17,7 @@ import {
   addSessionHook,
   getSessionHooks,
 } from '../../utils/hooks/sessionHooks.js'
-import goal from '../goal.js'
+import goal, { markGoalStopHook } from '../goal.js'
 import jsxGoal from '../goal/index.js'
 import { findToolByName } from '../../Tool.js'
 import { getAllBaseTools } from '../../tools.js'
@@ -200,41 +201,67 @@ describe('gold /goal call: set / status / clear', () => {
     expect(prompts()).not.toContain('全面对齐')
   })
 
-  test('vJe is a no-op when the only Stop hook has a skillRoot', async () => {
+  test('vJe leaves skillRoot Stop hook untouched (no-op without activeGoal; clears activeGoal if set)', async () => {
     setSessionTrustAccepted(true)
     const { state, context } = box()
+    const sessionId = getSessionId()
     addSessionHook(
       context.setAppState,
-      getSessionId(),
+      sessionId,
       'Stop',
       '',
       { type: 'prompt', prompt: 'skill stop' },
       undefined,
       '/skills/demo',
     )
+    const loaded = await goal.load()
+    const noopCleared = await loaded.call('clear', context as never)
+    expect(noopCleared).toEqual({ type: 'text', value: 'No goal set' })
+
+    // Official 2.1.326 #54 (YQt) + 2.1.328 #607: clears activeGoal when set,
+    // while keeping skillRoot Stop hooks untouched.
     state.activeGoal = {
       condition: 'still here',
       setAt: Date.now(),
       iterations: 0,
       tokensAtStart: 0,
     }
-    const loaded = await goal.load()
     const cleared = await loaded.call('clear', context as never)
-    expect(cleared).toEqual({ type: 'text', value: 'No goal set' })
-    expect(state.activeGoal?.condition).toBe('still here')
+    expect(cleared).toEqual({ type: 'text', value: 'Goal cleared: still here' })
+    expect(state.activeGoal).toBeUndefined()
+    const prompts = (
+      getSessionHooks(state as AppState, sessionId, 'Stop').get('Stop') ?? []
+    ).flatMap(m => m.hooks.map(h => ('prompt' in h ? h.prompt : '')))
+    expect(prompts).toContain('skill stop')
   })
 
-  test('vJe removes every empty-matcher prompt Stop hook', async () => {
+  test('vJe removes every goal-owned empty-matcher prompt Stop hook and spares unmarked hooks', async () => {
     setSessionTrustAccepted(true)
     const { state, context } = box()
     const sessionId = getSessionId()
+    addSessionHook(
+      context.setAppState,
+      sessionId,
+      'Stop',
+      '',
+      markGoalStopHook({
+        type: 'prompt',
+        prompt: 'first goal',
+      }),
+    )
+    addSessionHook(
+      context.setAppState,
+      sessionId,
+      'Stop',
+      '',
+      markGoalStopHook({
+        type: 'prompt',
+        prompt: 'second goal',
+      }),
+    )
     addSessionHook(context.setAppState, sessionId, 'Stop', '', {
       type: 'prompt',
-      prompt: 'first goal',
-    })
-    addSessionHook(context.setAppState, sessionId, 'Stop', '', {
-      type: 'prompt',
-      prompt: 'second goal',
+      prompt: 'foreign stop',
     })
     const loaded = await goal.load()
     const cleared = await loaded.call('clear', context as never)
@@ -248,6 +275,7 @@ describe('gold /goal call: set / status / clear', () => {
     ).flatMap(m => m.hooks.map(h => ('prompt' in h ? h.prompt : '')))
     expect(prompts).not.toContain('first goal')
     expect(prompts).not.toContain('second goal')
+    expect(prompts).toContain('foreign stop')
   })
 
   test('status includes Last check when lastReason is set', async () => {
@@ -373,9 +401,18 @@ describe('gold Stop eval (source)', () => {
   test('goal not_met still feeds the model; gold cap Z=_r+1 includes not_met', async () => {
     const stopSrc = await Bun.file(join(ROOT, 'src/query/stopHooks.ts')).text()
     expect(stopSrc).toContain("goalPass = 'not_met'")
-    expect(stopSrc).toContain("goalPass = 'met'")
+    expect(stopSrc).toContain(
+      "goalPass = result.impossible ? 'impossible' : 'met'",
+    )
+    const recoverySrc = readFileSync(
+      join(ROOT, 'src/query/recoveryTransitions.ts'),
+      'utf8',
+    )
+    expect(recoverySrc).toContain(
+      'const nextBlockCount = stopHookBlockCount + 1',
+    )
+    expect(recoverySrc).not.toContain("stopHookResult.goalPass === 'not_met'")
     const querySrc = await Bun.file(join(ROOT, 'src/query.ts')).text()
-    expect(querySrc).toContain('const nextBlockCount = stopHookBlockCount + 1')
     expect(querySrc).not.toContain("stopHookResult.goalPass === 'not_met'")
   })
 

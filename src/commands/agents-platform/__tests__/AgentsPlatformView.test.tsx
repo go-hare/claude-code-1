@@ -2,10 +2,14 @@
  * Tests for AgentsPlatformView.tsx
  * Covers all 5 modes: list (empty), list (with agents), created, deleted, ran, error
  */
-import { describe, expect, mock, test } from 'bun:test';
+import { afterAll, describe, expect, mock, test } from 'bun:test';
 import * as React from 'react';
+import * as realCron from 'src/utils/cron.js';
 import { cronMock } from '../../../../tests/mocks/oauthSurface.js';
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js';
 import { renderToString } from '../../../utils/staticRender.js';
+
+const cronSnap = snapshotModuleExports(realCron);
 
 // Mock cron utility before importing AgentsPlatformView
 mock.module('src/utils/cron.js', () =>
@@ -15,6 +19,10 @@ mock.module('src/utils/cron.js', () =>
     computeNextCronRun: () => null,
   }),
 );
+
+afterAll(() => {
+  mock.module('src/utils/cron.js', () => ({ ...cronSnap }));
+});
 
 const { AgentsPlatformView } = await import('../AgentsPlatformView.js');
 

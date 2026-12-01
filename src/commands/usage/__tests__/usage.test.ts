@@ -9,6 +9,7 @@
 
 import { afterAll, mock, describe, test, expect } from 'bun:test'
 import * as realConfig from 'src/utils/config.js'
+import * as realAuth from 'src/utils/auth.js'
 import * as realClaudeAiLimits from 'src/services/claudeAiLimits.js'
 import * as realCostTracker from 'src/cost-tracker.js'
 import { authMock } from '../../../../tests/mocks/auth.js'
@@ -18,6 +19,7 @@ import { logMock } from '../../../../tests/mocks/log.js'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
 const configSnap = snapshotModuleExports(realConfig)
+const authSnap = snapshotModuleExports(realAuth)
 const claudeAiLimitsSnap = snapshotModuleExports(realClaudeAiLimits)
 const costTrackerSnap = snapshotModuleExports(realCostTracker)
 
@@ -54,6 +56,11 @@ mock.module('src/utils/config.js', usageConfigMock)
 afterAll(() => {
   mock.module('src/utils/config.ts', () => ({ ...configSnap }))
   mock.module('src/utils/config.js', () => ({ ...configSnap }))
+  mock.module('src/utils/auth.ts', () => ({ ...authSnap }))
+  mock.module('src/services/claudeAiLimits.ts', () => ({
+    ...claudeAiLimitsSnap,
+  }))
+  mock.module('src/cost-tracker.ts', () => ({ ...costTrackerSnap }))
 })
 
 // ── helpers ──────────────────────────────────────────────────────────────────

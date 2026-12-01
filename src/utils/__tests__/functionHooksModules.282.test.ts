@@ -1,4 +1,12 @@
-import { afterAll, afterEach, describe, expect, spyOn, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  spyOn,
+  test,
+} from 'bun:test'
 import {
   mkdirSync,
   mkdtempSync,
@@ -81,6 +89,7 @@ import {
   getPluginFaultRenderStateSize,
   createPromptEditComposer,
 } from '../plugins/functionHooksModules.js'
+import { fhState } from '../plugins/functionHooks/state.js'
 import { setPluginToolSessionHost } from '../plugins/pluginToolSessionHost.js'
 import * as debug from '../debug.js'
 import { executePreToolHooks } from '../hooks.js'
@@ -105,12 +114,20 @@ function readFunctionHooksModulesSource(): string {
 }
 
 const hookStoreHome = mkdtempSync(join(tmpdir(), 'fh-store-'))
-const previousConfigDir = process.env.CLAUDE_CONFIG_DIR
-process.env.CLAUDE_CONFIG_DIR = hookStoreHome
+let previousConfigDir: string | undefined
+
+beforeEach(() => {
+  previousConfigDir = process.env.CLAUDE_CONFIG_DIR
+  process.env.CLAUDE_CONFIG_DIR = hookStoreHome
+  fhState().mountedRasters.clear()
+  fhState().mountedImages.clear()
+  rmSync(join(hookStoreHome, 'plugins', 'store'), {
+    recursive: true,
+    force: true,
+  })
+})
 
 afterAll(() => {
-  if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
-  else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
   rmSync(hookStoreHome, { recursive: true, force: true })
 })
 
@@ -130,6 +147,8 @@ afterEach(async () => {
   setPluginToolSessionHost(undefined)
   resetCommandQueue()
   await stopFunctionHooksWorker()
+  if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+  else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
 })
 
 describe('function-hooks classic pattern', () => {
@@ -923,7 +942,7 @@ describe('function-hooks classic pattern', () => {
     await expect(
       callPluginInterface('demo', { name: 'tool', method: 'register' }, [{}]),
     ).rejects.toThrow(
-      'takes { name, description, inputSchema? }; name is letters, digits, _ or - (up to 64)',
+      'takes { name, description, inputSchema?, isDeferred? }; name is letters, digits, _ or - (up to 64)',
     )
     await expect(
       handleHostOp('tool.register', [{ name: 'bad name', description: 'x' }]),
@@ -1927,15 +1946,13 @@ describe('function-hooks classic pattern', () => {
         ],
       },
     ])
-    expect(
-      await handleHostOp(
-        'agent.spawn',
-        [{ tool: 'Agent', prompt: 'go' }],
-        'demo',
-      ),
-    ).toEqual({
-      deny: 'agent.spawn: a hook answered without passing the spawn on',
-    })
+    // Official 2.1.292 #242: a non-deny answer that never called next() is
+    // reported as a failed hook by name rather than a silent refusal object.
+    await expect(
+      handleHostOp('agent.spawn', [{ tool: 'Agent', prompt: 'go' }], 'demo'),
+    ).rejects.toThrow(
+      'silent: agent.spawn: a hook answered without passing the spawn on',
+    )
     expect(launched).toBe(0)
 
     setLoadedFunctionHooksModules([
@@ -2606,11 +2623,19 @@ describe('function-hooks classic pattern', () => {
       "rewritten questions do not match the tool's input schema",
     )
     expect(src).toContain('a rewrite may relabel the questions but not')
-    const panes = readFileSync(
-      join(import.meta.dir, '../../components/PluginRasterPanes.tsx'),
+    const drawingElements = readFileSync(
+      join(
+        import.meta.dir,
+        '../../components/pluginRaster/drawingElements.tsx',
+      ),
       'utf8',
     )
-    expect(panes).toContain('): site failed:')
+    const uiSites = readFileSync(
+      join(import.meta.dir, '../../components/pluginRaster/uiSites.tsx'),
+      'utf8',
+    )
+    expect(drawingElements).toContain('): site failed:')
+    expect(uiSites).toContain('): site failed:')
 
     setLoadedFunctionHooksModules([])
     releasePresses('gone', ['h1'], { component: 'Pane', requestId: 'pane_1' })
@@ -2757,12 +2782,15 @@ describe('function-hooks classic pattern', () => {
     expect(pluginInputIsNav('', { ...none, leftArrow: true })).toBe(true)
     expect(pluginInputIsNav('a', { ...none, ctrl: true })).toBe(true)
     expect(pluginInputIsNav('c', { ...none, ctrl: true })).toBe(false)
-    const panes = readFileSync(
-      join(import.meta.dir, '../../components/PluginRasterPanes.tsx'),
+    const drawingElements = readFileSync(
+      join(
+        import.meta.dir,
+        '../../components/pluginRaster/drawingElements.tsx',
+      ),
       'utf8',
     )
-    expect(panes.includes('pluginInputIsTyped')).toBe(true)
-    expect(panes.includes('inputFields.edit(held')).toBe(true)
+    expect(drawingElements.includes('pluginInputIsTyped')).toBe(true)
+    expect(drawingElements.includes('inputFields.edit(held')).toBe(true)
   })
 
   test('invokePress returns the handler value for ui.select reply', async () => {
@@ -3410,12 +3438,15 @@ export function Board() {
     expect(pluginFieldContext('Select', 'Pane')).toBe('AbovePromptSelect')
     expect(pluginFieldContext('Input', 'Pane')).toBe('AbovePromptInput')
     expect(pluginFieldContext(undefined, 'Pane')).toBe('Pane')
-    const panes = readFileSync(
-      join(import.meta.dir, '../../components/PluginRasterPanes.tsx'),
+    const drawingElements = readFileSync(
+      join(
+        import.meta.dir,
+        '../../components/pluginRaster/drawingElements.tsx',
+      ),
       'utf8',
     )
-    expect(panes.includes('contextNow')).toBe(true)
-    expect(panes.includes('contextRendered')).toBe(true)
+    expect(drawingElements.includes('contextNow')).toBe(true)
+    expect(drawingElements.includes('contextRendered')).toBe(true)
   })
 
   test('Avo continues past a directory to index.js', async () => {
@@ -3542,17 +3573,30 @@ export function Board() { return { type: 'Box', children: [String(n)] } }
     expect(pluginFieldContext(undefined, 'AbovePrompt')).toBe('AbovePrompt')
     expect(pluginFieldContext('Input', 'AbovePrompt')).toBe('AbovePromptInput')
     expect(pluginFieldContext('Select', 'Pane')).toBe('AbovePromptSelect')
-    const panes = readFileSync(
-      join(import.meta.dir, '../../components/PluginRasterPanes.tsx'),
+    const abovePromptSite = readFileSync(
+      join(
+        import.meta.dir,
+        '../../components/pluginRaster/abovePromptSite.tsx',
+      ),
       'utf8',
     )
-    expect(panes).toContain("'AbovePrompt'")
-    expect(panes).toContain('bandInputFocusHost')
-    expect(panes).toContain('function landBandInputFocus')
-    expect(panes).not.toContain('bandFieldBridge')
-    expect(panes).not.toContain('registerBandFieldBridge')
+    const sessionStores = readFileSync(
+      join(import.meta.dir, '../../components/pluginRaster/sessionStores.ts'),
+      'utf8',
+    )
+    const paneSite = readFileSync(
+      join(import.meta.dir, '../../components/pluginRaster/paneSite.tsx'),
+      'utf8',
+    )
+    expect(abovePromptSite).toContain("'AbovePrompt'")
+    expect(abovePromptSite).toContain('bandInputFocusHost')
+    expect(sessionStores).toContain('function landBandInputFocus')
+    for (const src of [abovePromptSite, sessionStores, paneSite]) {
+      expect(src).not.toContain('bandFieldBridge')
+      expect(src).not.toContain('registerBandFieldBridge')
+    }
     expect(
-      panes.includes(
+      paneSite.includes(
         "rebuild(drawn, pane.plugin, pane.id, undefined, 'Pane', paneFocusables, paneSelect, paneInput)",
       ),
     ).toBe(true)
@@ -3561,15 +3605,20 @@ export function Board() { return { type: 'Box', children: [String(n)] } }
 
 describe('densable 2.1.289 ui.toast show + worker environments', () => {
   test('REPL wires budgets.toasts.show analog', () => {
-    const repl = readFileSync(
-      join(import.meta.dir, '../../screens/REPL.tsx'),
+    const replPluginHost = readFileSync(
+      join(
+        import.meta.dir,
+        '../../screens/repl/useReplPluginAndCompactHost.tsx',
+      ),
       'utf8',
     )
-    expect(repl).toContain('setUiToastShowHandler')
-    expect(repl).toContain('$.ui.toast: shown as')
-    expect(repl).toContain('plugin-toast-${randomUUID()}')
-    expect(repl).toContain('timeoutMs: toast.timeoutMs ?? 4000')
-    expect(repl).toContain('${toast.plugin}: ${toast.text}')
+    expect(replPluginHost).toContain('setUiToastShowHandler')
+    expect(replPluginHost).toContain('$.ui.toast: shown as')
+    expect(replPluginHost).toContain(
+      'formatPluginToastKey(toast.plugin, randomUUID())',
+    )
+    expect(replPluginHost).toContain('timeoutMs: toast.timeoutMs ?? 4000')
+    expect(replPluginHost).toContain('${toast.plugin}: ${toast.text}')
   })
 
   test('worker dispatch passes message.environments into the chain', () => {

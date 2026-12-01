@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { GLOBAL_CONFIG_KEYS, resolveAutoScrollEnabled } from '../config.js'
-import { readConfigSourceTree } from '../../components/Settings/__tests__/readConfigSourceTree.js'
 
 describe('autoScrollEnabled (densable sp default true)', () => {
   test('resolve: settings false wins over global true', () => {
@@ -28,33 +28,47 @@ describe('autoScrollEnabled (densable sp default true)', () => {
     expect(scroll).toBe(compact + 1)
   })
 
-  test('settings schema describe is SEA verbatim', async () => {
-    const src = await Bun.file(
+  test('settings schema describe is SEA verbatim', () => {
+    const src = readFileSync(
       join(import.meta.dir, '../settings/types.ts'),
-    ).text()
+      'utf8',
+    )
     expect(src).toContain(
       'Auto-scroll the conversation view to bottom (fullscreen mode only)',
     )
     expect(src).toMatch(/autoScrollEnabled:\s*z/)
   })
 
-  test('Config UI dual-writes settings + global (fullscreen)', async () => {
-    const src = readConfigSourceTree()
+  test('Config UI writes userSettings via B and updates local global/settings state (fullscreen)', () => {
+    const src = readFileSync(
+      join(
+        import.meta.dir,
+        '../../components/Settings/config/catalogBehaviorAndIntegrationsRows.tsx',
+      ),
+      'utf8',
+    )
     const idx = src.indexOf("id: 'autoScroll'")
     expect(idx).toBeGreaterThan(0)
     const slice = src.slice(idx, idx + 1200)
     expect(slice).toMatch(/label: 'Auto-scroll'/)
-    // densable bvr aliases: B('autoScrollEnabled', …) → updateSettingsForSource('userSettings', …)
-    expect(slice).toMatch(/B\('autoScrollEnabled'/)
-    // densable W(updater) alias wraps saveGlobalConfig for global dual-write.
+    // Official 2.1.331 USER_INTENT_SETTING_KEYS: B('autoScrollEnabled', …) writes userSettings
+    expect(slice).toMatch(/B\('autoScrollEnabled', autoScrollEnabled\)/)
     expect(slice).toMatch(
-      /setGlobalConfig\(\{ \.\.\.getGlobalConfig\(\), autoScrollEnabled \}\)/,
+      /setGlobalConfig\(\{ \.\.\.globalConfig, autoScrollEnabled \}\)/,
     )
-    expect(slice).toMatch(/autoScrollEnabled/)
+    expect(slice).toMatch(
+      /setSettingsData\(prev => \(\{ \.\.\.prev, autoScrollEnabled \}\)\)/,
+    )
   })
 
-  test('formattedChanges emits Enabled/Disabled auto-scroll after auto-compact', async () => {
-    const src = readConfigSourceTree()
+  test('formattedChanges emits Enabled/Disabled auto-scroll after auto-compact', () => {
+    const src = readFileSync(
+      join(
+        import.meta.dir,
+        '../../components/Settings/config/exitSummaryAndRevert.tsx',
+      ),
+      'utf8',
+    )
     const compact = src.indexOf("Disabled'} auto-compact")
     const scroll = src.indexOf("Disabled'} auto-scroll")
     expect(compact).toBeGreaterThan(0)

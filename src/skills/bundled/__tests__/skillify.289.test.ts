@@ -1,7 +1,12 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterAll, afterEach, describe, expect, test } from 'bun:test'
 
 const g = globalThis as unknown as { MACRO?: { VERSION: string } }
-g.MACRO = { VERSION: 'test' }
+const prevMacro = g.MACRO
+g.MACRO = { VERSION: '0.0.0-test' }
+afterAll(() => {
+  if (prevMacro === undefined) delete g.MACRO
+  else g.MACRO = prevMacro
+})
 
 const { clearBundledSkills, getBundledSkills } = await import(
   '../../bundledSkills.js'

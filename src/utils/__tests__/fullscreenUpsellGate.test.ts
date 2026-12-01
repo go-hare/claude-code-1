@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, mock, test } from 'bun:test'
+import * as realGrowthbook from 'src/services/analytics/growthbook.js'
 import * as realConfig from '../config.js'
 import * as realSettings from '../settings/settings.js'
 import { growthbookMock } from '../../../tests/mocks/growthbook.js'
@@ -10,8 +11,12 @@ import {
 // Snapshot BEFORE mock — live namespace rebinds under Bun mock.module.
 const configSnap = snapshotModuleExports(realConfig)
 const settingsSnap = snapshotModuleExports(realSettings)
+const growthbookSnap = snapshotModuleExports(realGrowthbook)
 
-mock.module('src/services/analytics/growthbook.js', growthbookMock)
+mock.module('src/services/analytics/growthbook.js', () => ({
+  ...growthbookSnap,
+  ...growthbookMock(),
+}))
 
 // Re-register snapshots (no overrides) so co-suites keep full surfaces, and
 // afterAll can restore without re-exporting a live-bound mock namespace.
@@ -20,6 +25,9 @@ mock.module('src/utils/config.js', () => ({ ...configSnap }))
 mock.module('../settings/settings.js', () => ({ ...settingsSnap }))
 mock.module('src/utils/settings/settings.js', () => ({ ...settingsSnap }))
 afterAll(() => {
+  mock.module('src/services/analytics/growthbook.js', () => ({
+    ...growthbookSnap,
+  }))
   mock.module('../config.js', () => ({ ...configSnap }))
   mock.module('src/utils/config.js', () => ({ ...configSnap }))
   restoreSettingsMockWith(mock.module, settingsSnap, [

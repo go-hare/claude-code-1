@@ -54,7 +54,9 @@ describe('raw utilization reset 243', () => {
       join(import.meta.dir, '../claudeAiLimits.ts'),
       'utf8',
     )
-    expect(src).toContain('selectOpenRawUtilization(rawUtilization)')
+    expect(src).toContain(
+      'selectOpenRawUtilization(getClaudeAiLimitsHostState().rawUtilization)',
+    )
   })
 
   test('StatusLine reads filtered getRawUtilization', () => {

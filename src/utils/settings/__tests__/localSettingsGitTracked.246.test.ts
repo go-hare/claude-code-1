@@ -78,7 +78,7 @@ describe('densable 2.1.246 #52 Hte / XB', () => {
     )
     git(dir, ['init'])
     expect(probeLocalSettingsGitTrackedAt(dir)).toBe('untracked')
-    git(dir, ['add', '.claude/settings.local.json'])
+    git(dir, ['add', '-f', '.claude/settings.local.json'])
     expect(probeLocalSettingsGitTrackedAt(dir)).toBe('tracked')
   })
 

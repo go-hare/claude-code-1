@@ -2,10 +2,9 @@
  * Coverage tests for detectIssueTemplate paths.
  *
  * detectIssueTemplate uses getOriginalCwd() to find .github/ISSUE_TEMPLATE.
- * These tests create the template directory in the REAL project CWD and clean
- * up after each test.
- *
- * IMPORTANT: No state mock is used — this avoids global mock contamination.
+ * These tests point the bootstrap CWD overlay at an isolated temp directory
+ * per test (never mutating the real repository) and restore the real
+ * bootstrap module in afterAll.
  */
 import {
   afterAll,
@@ -17,13 +16,7 @@ import {
   mock,
   test,
 } from 'bun:test'
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
@@ -91,19 +84,17 @@ mock.module('../../../bootstrap/state.js', bootstrapOverlay)
 // ── State ──
 let tmpDir: string
 let claudeDir: string
-
-// The real CWD where the issue command will look for .github/ISSUE_TEMPLATE
-// We determine this at import time (stable throughout test run)
-const realCwd = process.cwd()
-// We track whether we created the template dir so we can clean it up
-let createdTemplatePath: string | null = null
+let savedDynamicCwd: string
+let savedConfigDir: string | undefined
 
 beforeEach(() => {
   tmpDir = mkdtempSync(join(tmpdir(), 'issue-tpl-test-'))
   claudeDir = join(tmpDir, '.claude')
   mkdirSync(claudeDir, { recursive: true })
+  savedDynamicCwd = _dynamicCwdT
+  _dynamicCwdT = tmpDir
+  savedConfigDir = process.env.CLAUDE_CONFIG_DIR
   process.env.CLAUDE_CONFIG_DIR = claudeDir
-  createdTemplatePath = null
 
   // Default: git → GitHub remote, gh → available, async → issues true + create OK
   let n = 0
@@ -120,13 +111,13 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  rmSync(tmpDir, { recursive: true, force: true })
-  delete process.env.CLAUDE_CONFIG_DIR
-  // Clean up any template dir we created in the real CWD
-  if (createdTemplatePath && existsSync(createdTemplatePath)) {
-    rmSync(createdTemplatePath, { recursive: true, force: true })
+  _dynamicCwdT = savedDynamicCwd
+  if (savedConfigDir === undefined) {
+    delete process.env.CLAUDE_CONFIG_DIR
+  } else {
+    process.env.CLAUDE_CONFIG_DIR = savedConfigDir
   }
-  createdTemplatePath = null
+  rmSync(tmpDir, { recursive: true, force: true })
 })
 
 // ── Helpers ──
@@ -141,18 +132,14 @@ async function getCallFn(): Promise<CallFn> {
 }
 
 /**
- * Creates .github/ISSUE_TEMPLATE in the REAL CWD.
- * Registers for cleanup in afterEach.
+ * Creates .github/ISSUE_TEMPLATE inside the test's isolated temp directory.
  */
 function createTemplateInCwd(files: Record<string, string>): string {
-  const templateDir = join(realCwd, '.github', 'ISSUE_TEMPLATE')
+  const templateDir = join(tmpDir, '.github', 'ISSUE_TEMPLATE')
   mkdirSync(templateDir, { recursive: true })
   for (const [name, content] of Object.entries(files)) {
     writeFileSync(join(templateDir, name), content)
   }
-  // Track the .github dir for cleanup (remove whole .github if it didn't exist)
-  const githubDir = join(realCwd, '.github')
-  createdTemplatePath = githubDir
   return templateDir
 }
 

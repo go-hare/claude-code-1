@@ -5,7 +5,7 @@ import { PassThrough } from 'node:stream';
 import chalk from 'chalk';
 import { marked, type Token } from 'marked';
 import React from 'react';
-import { color, instances, ThemeProvider, wrappedRender as render } from '@anthropic/ink';
+import { color, Ns, ThemeProvider, wrappedRender as render } from '@anthropic/ink';
 import { cellAt, type Screen, type StylePool } from '../../../packages/@ant/ink/src/core/screen.js';
 import BashToolResultMessage, { resetFirstExplainedDiff } from '../../../src/tools/BashTool/BashToolResultMessage.js';
 import { renderToolUseErrorMessage as renderFileEditError } from '../../../src/tools/FileEditTool/UI.js';
@@ -87,7 +87,7 @@ function readScreenLines(sc: Screen): string[] {
 }
 
 function getInkState(stdout: NodeJS.WriteStream): { screen: Screen; stylePool: StylePool } {
-  const ink = instances.get(stdout) as unknown as { frontFrame: { screen: Screen }; stylePool: StylePool };
+  const ink = Ns().get(stdout) as unknown as { frontFrame: { screen: Screen }; stylePool: StylePool };
   return { screen: ink.frontFrame.screen, stylePool: ink.stylePool };
 }
 
