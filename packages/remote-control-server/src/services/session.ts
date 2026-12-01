@@ -2,8 +2,6 @@ import {
   storeCreateSession,
   storeGetSession,
   storeIsSessionOwner,
-  storeGetSessionOwners,
-  storeBindSession,
   storeUpdateSession,
   storeListSessions,
   storeListSessionsByUsername,
@@ -127,8 +125,6 @@ export function resolveExistingWebSessionId(sessionId: string): string | null {
 export interface ResolveWebSessionOptions {
   /** Allow read-only access to shared ACP session metadata for Web UI routing */
   allowSharedAcpRead?: boolean
-  /** Allow claiming an unowned non-ACP session when explicitly addressed by ID */
-  allowUnownedClaim?: boolean
   /** Request authenticated with a valid server API key */
   hasApiKey?: boolean
 }
@@ -167,21 +163,14 @@ export function resolveOwnedWebSessionId(
     return existingId
   }
 
-  if (options?.allowUnownedClaim) {
-    const owners = storeGetSessionOwners(existingId)
-    if (!owners || owners.size === 0) {
-      storeBindSession(existingId, uuid)
-      return existingId
-    }
-  }
-
   return null
 }
 
 /**
  * Resolve a session for read-only Web UI detail lookup (`GET /web/sessions/:id`).
- * Allows shared ACP session routing discovery (relay WS enforces API key auth)
- * and direct-URL claim of unowned CLI sessions (`/code/:sessionId?bridge=...`).
+ * Strictly read-only: never mutates ownership state (explicit binding of
+ * unowned CLI sessions happens via `POST /web/bind`). Allows shared ACP session
+ * routing discovery (relay WS enforces API key auth).
  */
 export function resolveReadableWebSessionId(
   sessionId: string,
@@ -190,7 +179,6 @@ export function resolveReadableWebSessionId(
 ): string | null {
   return resolveOwnedWebSessionId(sessionId, uuid, {
     allowSharedAcpRead: true,
-    allowUnownedClaim: true,
     hasApiKey: options?.hasApiKey,
   })
 }

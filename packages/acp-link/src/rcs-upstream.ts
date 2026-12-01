@@ -42,6 +42,7 @@ export class RcsUpstreamClient {
   private ws: WebSocket | null = null
   private registered = false
   private reconnectAttempts = 0
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private closed = false
   private readonly maxReconnectDelay = 30_000
   private readonly baseReconnectDelay = 1_000
@@ -132,19 +133,39 @@ export class RcsUpstreamClient {
       return
     }
 
+    if (this.closed) return
+
     // Step 2: WebSocket connection with identify
     const wsUrl = this.buildWsUrl()
     RcsUpstreamClient.log.info({ url: wsUrl }, 'connecting WS')
 
     return new Promise((resolve, reject) => {
+      let settled = false
+      const settleResolve = () => {
+        if (settled) return
+        settled = true
+        resolve()
+      }
+      const settleReject = (err: unknown) => {
+        if (settled) return
+        settled = true
+        reject(err instanceof Error ? err : new Error(String(err)))
+      }
+
       try {
-        this.ws = new WebSocket(wsUrl, [
+        const ws = new WebSocket(wsUrl, [
           encodeWebSocketAuthProtocol(this.config.apiToken),
         ])
+        this.ws = ws
 
-        this.ws.onopen = () => {
+        ws.onopen = () => {
+          if (this.closed || this.ws !== ws) {
+            ws.close(1000, 'client shutdown')
+            settleReject(new Error('RCS upstream client closed'))
+            return
+          }
           RcsUpstreamClient.log.debug('ws open — sending identify')
-          this.ws!.send(
+          ws.send(
             JSON.stringify({
               type: 'identify',
               agent_id: this.agentId,
@@ -152,7 +173,7 @@ export class RcsUpstreamClient {
           )
         }
 
-        this.ws.onmessage = event => {
+        ws.onmessage = event => {
           let data: Record<string, unknown>
           try {
             data = decodeJsonWsMessage(event.data)
@@ -162,7 +183,7 @@ export class RcsUpstreamClient {
                 { error: err.message },
                 'server message too large',
               )
-              this.ws?.close(1009, 'message too large')
+              ws.close(1009, 'message too large')
               return
             }
             if (err instanceof InvalidJsonRpcRequestError) {
@@ -204,14 +225,16 @@ export class RcsUpstreamClient {
               console.log(`     Agent ID: ${this.agentId}`)
             }
             console.log()
-            resolve()
+            settleResolve()
           } else if (data.type === 'error') {
-            RcsUpstreamClient.log.error(
-              { message: data.message },
-              'server error',
-            )
-            if (!this.registered) {
-              reject(new Error(data.message as string))
+            const errMsg =
+              typeof data.message === 'string' ? data.message : 'Server error'
+            RcsUpstreamClient.log.error({ message: errMsg }, 'server error')
+            const wasRegistered = this.registered
+            this.registered = false
+            ws.close(1008, errMsg.slice(0, 120))
+            if (!wasRegistered) {
+              settleReject(new Error(errMsg))
             }
           } else if (data.type === 'keep_alive') {
             // ignore keepalive
@@ -228,27 +251,37 @@ export class RcsUpstreamClient {
           }
         }
 
-        this.ws.onerror = () => {
+        ws.onerror = () => {
           // onclose fires after onerror with the actual close code, so we log there
           if (!this.registered) {
-            reject(new Error('WebSocket connection failed'))
+            settleReject(new Error('WebSocket connection failed'))
           }
         }
 
-        this.ws.onclose = event => {
+        ws.onclose = event => {
           RcsUpstreamClient.log.info(
             { code: event.code, reason: event.reason || undefined },
             'ws closed',
           )
+          const wasRegistered = this.registered
           this.registered = false
-          this.ws = null
+          if (this.ws === ws) {
+            this.ws = null
+          }
+          if (!wasRegistered) {
+            settleReject(
+              new Error(
+                `WebSocket closed before identified (code=${event.code}${event.reason ? `: ${event.reason}` : ''})`,
+              ),
+            )
+          }
           if (!this.closed) {
             this.scheduleReconnect()
           }
         }
       } catch (err) {
         RcsUpstreamClient.log.error({ err }, 'connect threw')
-        reject(err)
+        settleReject(err)
       }
     })
   }
@@ -278,6 +311,10 @@ export class RcsUpstreamClient {
   async close(): Promise<void> {
     this.closed = true
     this.registered = false
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
     if (this.ws) {
       this.ws.close(1000, 'client shutdown')
       this.ws = null
@@ -286,7 +323,7 @@ export class RcsUpstreamClient {
   }
 
   private scheduleReconnect(): void {
-    if (this.closed) return
+    if (this.closed || this.reconnectTimer !== null) return
 
     const delay = Math.min(
       this.baseReconnectDelay * 2 ** this.reconnectAttempts,
@@ -301,13 +338,18 @@ export class RcsUpstreamClient {
       'reconnecting',
     )
 
-    setTimeout(async () => {
+    this.reconnectTimer = setTimeout(async () => {
+      this.reconnectTimer = null
       if (this.closed) return
       try {
         await this.connect()
       } catch {
-        // connect() itself logs the error; nothing to add here
+        // connect() itself logs the error; schedule another attempt if WS never opened
+        if (!this.closed && !this.ws && this.reconnectTimer === null) {
+          this.scheduleReconnect()
+        }
       }
     }, actualDelay)
+    this.reconnectTimer.unref?.()
   }
 }

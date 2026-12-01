@@ -21,7 +21,7 @@ import { randomBytes, timingSafeEqual } from 'crypto'
 import { createServer, Socket, type Server } from 'net'
 import { tryProcessCwd } from '../utils/cachePaths.js'
 import { mkdirSync, writeFileSync } from 'fs'
-import { appendFile, mkdir, readFile, unlink } from 'fs/promises'
+import { appendFile, chmod, mkdir, readFile, unlink } from 'fs/promises'
 import { dirname, join } from 'path'
 import { StringDecoder } from 'string_decoder'
 
@@ -314,7 +314,7 @@ export interface PtyHostServerOptions {
   exitFile?: string
   onWrite: (payload: Buffer) => void
   onResize?: (cols: number, rows: number) => void
-  onKill?: (sig: 'SIGTERM' | 'SIGKILL') => void
+  onKill?: (sig: 'SIGTERM' | 'SIGKILL' | 'SIGQUIT') => void
   onOrphanKill?: () => void
   onBreadcrumb?: (msg: string) => void
   onServerError?: (err: Error) => void
@@ -422,7 +422,12 @@ export async function startPtyHostServer(
         break
       }
       case 'kill': {
-        const sig = msg.sig === 'SIGKILL' ? 'SIGKILL' : 'SIGTERM'
+        const sig =
+          msg.sig === 'SIGKILL'
+            ? 'SIGKILL'
+            : msg.sig === 'SIGQUIT'
+              ? 'SIGQUIT'
+              : 'SIGTERM'
         onKill?.(sig)
         break
       }
@@ -557,6 +562,11 @@ export async function startPtyHostServer(
     server.once('listening', onListen)
     server.listen(sockPath)
   })
+  if (process.platform !== 'win32') {
+    await chmod(sockPath, 0o600).catch(() => {
+      // Best-effort permission tightening; parent dir is already 0o700
+    })
+  }
   server.unref()
 
   // Official 2.1.328 (`chunk@308385766.js @5800-6300`):
@@ -961,22 +971,28 @@ export async function runPtyHost(args: string[]): Promise<void> {
 
   // Official 2.1.328 (`chunk@308385766.js @2567-2850`):
   // Read & scrub per-socket PTY auth token from env or CLAUDE_BG_SOCKET_TOKENS_PATH.
+  // Fail CLOSED when CLAUDE_BG_SOCKET_TOKENS_PATH is explicitly configured yet
+  // unreadable or missing `ptyAuth` so an authenticated host never silently
+  // degrades to an unauthenticated socket.
   let ptyAuthToken = process.env.CLAUDE_BG_PTY_AUTH
   delete process.env.CLAUDE_BG_PTY_AUTH
   const tokensPath = process.env.CLAUDE_BG_SOCKET_TOKENS_PATH
   if (tokensPath) {
     const tokens = await readSocketTokensFile(tokensPath)
+    if (isExecMode) {
+      delete process.env.CLAUDE_BG_SOCKET_TOKENS_PATH
+      await unlink(tokensPath).catch(() => {
+        // Best-effort cleanup of spent exec tokens file
+      })
+    }
     if (tokens?.ptyAuth) {
       ptyAuthToken = tokens.ptyAuth
     } else if (!ptyAuthToken) {
-      await appendBreadcrumb(
+      writeError(
         sockPath,
-        'tokens-file unreadable; DATA gate fail-open',
+        'tokens-file unreadable or missing ptyAuth; refusing to start unauthenticated',
       )
-    }
-    if (isExecMode) {
-      delete process.env.CLAUDE_BG_SOCKET_TOKENS_PATH
-      await unlink(tokensPath).catch(() => {})
+      return
     }
   }
   const explicitAdmitSilent =
@@ -1094,11 +1110,25 @@ export async function runPtyHost(args: string[]): Promise<void> {
         ...(isSpare ? { argv0: 'claude bg-spare' } : {}),
       })
       let signalCode: string | null = null
+      let exitCodeSeen: number | null = null
       const exitedPromise = new Promise<number>(resolve => {
-        nodeChild.once('error', () => resolve(1))
+        let settled = false
+        const finish = (code: number): void => {
+          if (settled) return
+          settled = true
+          resolve(code)
+        }
+        nodeChild.once('error', () => finish(1))
         nodeChild.once('exit', (code, signal) => {
-          signalCode = signal ?? null
-          resolve(code ?? (signal ? 1 : 0))
+          exitCodeSeen = code
+          if (signal) signalCode = signal
+        })
+        // Resolve on 'close' (after stdout/stderr pipes drain) rather than
+        // 'exit' so final output chunks are never truncated.
+        nodeChild.once('close', (code, signal) => {
+          signalCode = signal ?? signalCode
+          const finalCode = code ?? exitCodeSeen
+          finish(finalCode ?? (signalCode ? 1 : 0))
         })
       })
       if (nodeChild.pid == null) {
@@ -1136,11 +1166,13 @@ export async function runPtyHost(args: string[]): Promise<void> {
     return
   }
 
-  const killChildWithFallback = (sig: 'SIGTERM' | 'SIGKILL'): void => {
+  const killChildWithFallback = (
+    sig: 'SIGTERM' | 'SIGKILL' | 'SIGQUIT',
+  ): void => {
     try {
       child.kill(sig)
     } catch {}
-    if (sig === 'SIGTERM') {
+    if (sig !== 'SIGKILL') {
       setTimeout(() => {
         if (!exited) {
           try {
@@ -1204,6 +1236,12 @@ export async function runPtyHost(args: string[]): Promise<void> {
         try {
           child.kill('SIGTERM')
         } catch {}
+        try {
+          child.kill('SIGKILL')
+        } catch {}
+        try {
+          child.close()
+        } catch {}
         writeError(sockPath, `server error: ${err.message}`)
       },
     })
@@ -1214,17 +1252,38 @@ export async function runPtyHost(args: string[]): Promise<void> {
     try {
       child.kill('SIGTERM')
     } catch {}
+    await Promise.race([
+      child.exited.catch(() => -1),
+      new Promise<void>(r => {
+        const t = setTimeout(r, 200)
+        t.unref?.()
+      }),
+    ])
+    try {
+      child.kill('SIGKILL')
+    } catch {}
+    try {
+      child.close()
+    } catch {}
     writeError(sockPath, `server listen failed: ${String(err)}`)
     return
   }
 
-  // Forward signals to child process
+  // Forward signals to child process with 5s SIGKILL escalation fallback
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) {
     process.on(sig, () => {
       if (pendingSignal === sig) return
+      const targetSig = sig === 'SIGHUP' ? 'SIGTERM' : sig
       try {
-        child.kill(sig === 'SIGHUP' ? 'SIGTERM' : sig)
+        child.kill(targetSig)
       } catch {}
+      setTimeout(() => {
+        if (!exited) {
+          try {
+            child.kill('SIGKILL')
+          } catch {}
+        }
+      }, 5_000).unref?.()
     })
   }
   if (isExecMode && process.platform !== 'win32') {
@@ -1294,7 +1353,9 @@ function writeError(sockPath: string | undefined, msg: string): void {
       const errPath = sockPath + '.err'
       fs.mkdirSync(path.dirname(errPath), { recursive: true })
       fs.writeFileSync(errPath, `${new Date().toISOString()} ${msg}\n`)
-    } catch {}
+    } catch {
+      // Best-effort error breadcrumb — process exits immediately below
+    }
   }
   process.exit(1)
 }

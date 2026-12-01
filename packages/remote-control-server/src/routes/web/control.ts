@@ -1,4 +1,8 @@
-import { log, error as logError } from '../../logger'
+import {
+  isDebugPayloadLoggingEnabled,
+  log,
+  error as logError,
+} from '../../logger'
 import { Hono, type Context } from 'hono'
 import { validateApiKey } from '../../auth/api-key'
 import {
@@ -69,9 +73,15 @@ app.post('/sessions/:id/events', requireJsonContentType, uuidAuth, async c => {
 
   const body = await c.req.json()
   const eventType = body.type || 'user'
-  log(
-    `[RC-DEBUG] web -> server: POST /web/sessions/${sessionId}/events type=${eventType} content=${JSON.stringify(body).slice(0, 200)}`,
-  )
+  if (isDebugPayloadLoggingEnabled()) {
+    log(
+      `[RC-DEBUG] web -> server: POST /web/sessions/${sessionId}/events type=${eventType} content=${JSON.stringify(body).slice(0, 200)}`,
+    )
+  } else {
+    log(
+      `[RC-DEBUG] web -> server: POST /web/sessions/${sessionId}/events type=${eventType}`,
+    )
+  }
   const event = publishSessionEvent(sessionId, eventType, body, 'outbound')
   log(
     `[RC-DEBUG] web -> server: published outbound event id=${event.id} type=${event.type} direction=${event.direction} subscribers=${getEventBus(sessionId).subscriberCount()}`,

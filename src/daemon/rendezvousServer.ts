@@ -17,8 +17,9 @@
 
 import { createServer, type Server, type Socket } from 'net'
 import { basename } from 'path'
-import { unlink } from 'fs/promises'
+import { chmod, unlink } from 'fs/promises'
 import { StringDecoder } from 'string_decoder'
+import { readSocketTokensFile, verifyPtyAuthToken } from './ptyHost.js'
 import {
   getAttachStampMs,
   markDetachedSinceLastAttach,
@@ -92,21 +93,49 @@ export async function startRendezvousServer(): Promise<void> {
   if (!sockPath || hostState.server) return
 
   delete process.env.CLAUDE_BG_RENDEZVOUS_SOCK
+
+  // Read & scrub per-session rendezvous auth token from env or tokens file.
+  // When configured, peers must authenticate before displacing `hostState.client`
+  // or sending any control/reply frames. When unconfigured (legacy / unit tests
+  // without token), connections are admitted immediately for compatibility.
+  let rvAuthToken = process.env.CLAUDE_BG_RV_AUTH
+  delete process.env.CLAUDE_BG_RV_AUTH
+  const tokensPath = process.env.CLAUDE_BG_SOCKET_TOKENS_PATH
+  if (!rvAuthToken && tokensPath) {
+    const tokens = await readSocketTokensFile(tokensPath)
+    if (tokens?.rvAuth) {
+      rvAuthToken = tokens.rvAuth
+    }
+  }
+
   await unlink(sockPath).catch(() => {})
 
   const server = createServer((socket: Socket) => {
-    // Only one client at a time (daemon supervisor)
-    hostState.client?.destroy()
-    hostState.client = socket
+    let authenticated = !rvAuthToken
+
+    const admitClient = (): void => {
+      // Only one client at a time (daemon supervisor)
+      if (hostState.client && hostState.client !== socket) {
+        hostState.client.destroy()
+      }
+      hostState.client = socket
+      // densable onConnection → clearPreBootState re-evaluates the wedge.
+      const jobDir = process.env.CLAUDE_JOB_DIR
+      if (jobDir) maybeArmStartupWedgeForHost(jobDir, hostState)
+    }
 
     socket.on('error', () => socket.destroy())
     socket.once('close', () => {
       if (hostState.client === socket) hostState.client = undefined
     })
 
-    // densable onConnection → clearPreBootState re-evaluates the wedge.
-    const jobDir = process.env.CLAUDE_JOB_DIR
-    if (jobDir) maybeArmStartupWedgeForHost(jobDir, hostState)
+    if (authenticated) {
+      admitClient()
+    } else {
+      socket.setTimeout(5_000, () => {
+        if (!authenticated) socket.destroy()
+      })
+    }
 
     let buf = ''
     const decoder = new StringDecoder('utf8')
@@ -116,7 +145,32 @@ export async function startRendezvousServer(): Promise<void> {
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl)
         buf = buf.slice(nl + 1)
-        if (line) handleMessage(line, hostState)
+        if (!line) continue
+        if (!authenticated) {
+          let parsed: unknown
+          try {
+            parsed = jsonParse(line)
+          } catch {
+            socket.destroy()
+            return
+          }
+          if (!parsed || typeof parsed !== 'object') {
+            socket.destroy()
+            return
+          }
+          const rec = parsed as Record<string, unknown>
+          const isAuthFrame = rec.type === 'auth' || rec.role === 'supervisor'
+          const presented = rec.auth ?? rec.token
+          if (!isAuthFrame || !verifyPtyAuthToken(presented, rvAuthToken)) {
+            socket.destroy()
+            return
+          }
+          authenticated = true
+          socket.setTimeout(0)
+          admitClient()
+          continue
+        }
+        handleMessage(line, hostState)
       }
       if (buf.length > 1_048_576) {
         buf = ''
@@ -133,7 +187,27 @@ export async function startRendezvousServer(): Promise<void> {
     }
   })
 
-  server.listen(sockPath)
+  await new Promise<void>(resolve => {
+    const onListen = (): void => {
+      server.off('error', onErr)
+      if (process.platform !== 'win32') {
+        void chmod(sockPath, 0o600)
+          .catch(() => {
+            // Best-effort permission tightening; parent dir is already 0o700
+          })
+          .finally(resolve)
+      } else {
+        resolve()
+      }
+    }
+    const onErr = (): void => {
+      server.off('listening', onListen)
+      resolve()
+    }
+    server.once('listening', onListen)
+    server.once('error', onErr)
+    server.listen(sockPath)
+  })
   server.unref()
 
   // Heartbeat every 30s so daemon knows we're alive

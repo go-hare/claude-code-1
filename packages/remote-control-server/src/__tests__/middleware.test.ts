@@ -140,7 +140,11 @@ describe('Auth Middleware', () => {
       process.env.RCS_API_KEYS = 'test-api-key'
     })
     afterAll(() => {
-      process.env.RCS_API_KEYS = originalKeys
+      if (originalKeys === undefined) {
+        delete process.env.RCS_API_KEYS
+      } else {
+        process.env.RCS_API_KEYS = originalKeys
+      }
     })
 
     test('accepts valid API key', async () => {

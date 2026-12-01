@@ -1,11 +1,9 @@
 /**
- * Session-lifecycle methods for AcpAgent (excluding createSession, which
- * lives in ./createSessionMethod.ts), attached to the prototype via
- * Object.assign. The barrel (./index.ts) imports this module for its side
- * effect so the prototype is populated before any instance is built.
+ * Pure session-lifecycle helpers delegated to by `AcpAgent` methods.
  *
- * Methods attached here: getOrCreateSession, teardownSession,
- * replaySessionHistory, applySessionMode, updateConfigOption.
+ * Helpers exported here: getOrCreateAcpSession, teardownAcpSession,
+ * replayAcpSessionHistory, applyAcpSessionMode, updateAcpConfigOption,
+ * loadAcpForkSourceMessages.
  */
 import { type UUID } from 'node:crypto'
 import { dirname } from 'node:path'
@@ -34,22 +32,18 @@ import {
   runWithSession,
 } from '../../../utils/sessionRoot.js'
 import { resolveSessionFilePath } from '../../../utils/sessionStoragePortable.js'
-import { AcpAgent } from './AcpAgent.js'
 import {
   rollbackAcpSessionEnv,
   syncAcpSharedBackendMode,
 } from './createSessionMethod.js'
 import { isPermissionMode } from './permissionMode.js'
-import {
-  getConnection,
-  readClientCapabilities,
-  syncSessionConfigState,
-} from './internalAccessors.js'
+import { syncSessionConfigState } from './internalAccessors.js'
+import type { AcpAgentContext, AcpSession } from './sessionTypes.js'
 
-// ── getOrCreateSession ───────────────────────────────────────────
+// ── getOrCreateAcpSession ────────────────────────────────────────
 
-async function getOrCreateSession(
-  this: AcpAgent,
+export async function getOrCreateAcpSession(
+  ctx: AcpAgentContext,
   params: {
     sessionId: string
     cwd: string
@@ -63,7 +57,7 @@ async function getOrCreateSession(
   },
 ): Promise<NewSessionResponse> {
   const shouldReplay = params.replay !== false
-  const existingSession = this.sessions.get(params.sessionId)
+  const existingSession = ctx.sessions.get(params.sessionId)
   if (existingSession) {
     const fingerprint = computeSessionFingerprint({
       cwd: params.cwd,
@@ -96,7 +90,7 @@ async function getOrCreateSession(
         switchSession(params.sessionId as SessionId, projectDir)
 
         if (shouldReplay) {
-          await this.replaySessionHistory(params)
+          await ctx.replaySessionHistory(params)
         }
 
         return {
@@ -110,7 +104,7 @@ async function getOrCreateSession(
       })
     }
 
-    await this.teardownSession(params.sessionId)
+    await ctx.teardownSession(params.sessionId)
   }
 
   const hostSession = createRootSession({
@@ -149,7 +143,7 @@ async function getOrCreateSession(
       }
     }
 
-    const response = await this.createSession(
+    const response = await ctx.createSession(
       {
         cwd: params.cwd,
         mcpServers: params.mcpServers ?? [],
@@ -165,14 +159,14 @@ async function getOrCreateSession(
 
     // Replay history to client if loaded. session/resume skips this block.
     if (shouldReplay && initialMessages && initialMessages.length > 0) {
-      const session = this.sessions.get(params.sessionId)
+      const session = ctx.sessions.get(params.sessionId)
       if (session) {
         await replayHistoryMessages(
           params.sessionId,
           initialMessages as unknown as Array<Record<string, unknown>>,
-          getConnection(this),
+          ctx.conn,
           session.toolUseCache,
-          readClientCapabilities(this),
+          ctx.getClientCapabilities(),
           session.cwd,
         )
       }
@@ -188,22 +182,22 @@ async function getOrCreateSession(
   })
 }
 
-// ── teardownSession ──────────────────────────────────────────────
+// ── teardownAcpSession ───────────────────────────────────────────
 
-async function teardownSession(
-  this: AcpAgent,
+export async function teardownAcpSession(
+  ctx: AcpAgentContext,
   sessionId: string,
 ): Promise<void> {
-  const session = this.sessions.get(sessionId)
+  const session = ctx.sessions.get(sessionId)
   if (!session) return
 
   // Delete BEFORE awaiting flush/cleanup so concurrent prompt() or
   // getOrCreateSession() calls cannot grab a dying session.
-  this.sessions.delete(sessionId)
+  ctx.sessions.delete(sessionId)
 
   try {
     await runWithSession(session.hostSession, async () => {
-      this.cancelSession(session)
+      ctx.cancelSession(session)
       try {
         await flushSessionStorageIfInitialized()
       } catch {
@@ -232,26 +226,26 @@ async function teardownSession(
       session.hostSession.engineStore.reset()
     })
   } finally {
-    rollbackAcpSessionEnv(this, session)
-    syncAcpSharedBackendMode(this)
+    rollbackAcpSessionEnv(ctx.ownerKey, session)
+    syncAcpSharedBackendMode(ctx.ownerKey, ctx.sessions)
   }
 }
 
-// ── replaySessionHistory ─────────────────────────────────────────
+// ── replayAcpSessionHistory ──────────────────────────────────────
 
 /**
  * Load session history from disk and replay it to the ACP client.
  * Used when switching back to a session that is already in memory
  * (the client needs the conversation replayed to display it).
  */
-async function replaySessionHistory(
-  this: AcpAgent,
+export async function replayAcpSessionHistory(
+  ctx: AcpAgentContext,
   params: {
     sessionId: string
     cwd: string
   },
 ): Promise<void> {
-  const existingSession = this.sessions.get(params.sessionId)
+  const existingSession = ctx.sessions.get(params.sessionId)
   const hostSession =
     existingSession?.hostSession ??
     createRootSession({
@@ -271,15 +265,15 @@ async function replaySessionHistory(
       const messages = deserializeMessages(log.messages)
       if (messages.length === 0) return
 
-      const session = this.sessions.get(params.sessionId)
+      const session = ctx.sessions.get(params.sessionId)
       if (!session) return
 
       await replayHistoryMessages(
         params.sessionId,
         messages as unknown as Array<Record<string, unknown>>,
-        getConnection(this),
+        ctx.conn,
         session.toolUseCache,
-        readClientCapabilities(this),
+        ctx.getClientCapabilities(),
         session.cwd,
       )
     } catch (err) {
@@ -288,17 +282,17 @@ async function replaySessionHistory(
   })
 }
 
-// ── applySessionMode ─────────────────────────────────────────────
+// ── applyAcpSessionMode ──────────────────────────────────────────
 
-function applySessionMode(
-  this: AcpAgent,
+export function applyAcpSessionMode(
+  sessions: ReadonlyMap<string, AcpSession>,
   sessionId: string,
   modeId: string,
 ): void {
   if (!isPermissionMode(modeId)) {
     throw new Error(`Invalid mode: ${modeId}`)
   }
-  const session = this.sessions.get(sessionId)
+  const session = sessions.get(sessionId)
   if (session) {
     runWithSession(session.hostSession, () => {
       if (
@@ -328,23 +322,19 @@ function applySessionMode(
   }
 }
 
-// ── updateConfigOption ───────────────────────────────────────────
+// ── updateAcpConfigOption ────────────────────────────────────────
 
-async function updateConfigOption(
-  this: AcpAgent,
+export async function updateAcpConfigOption(
+  ctx: AcpAgentContext,
   sessionId: string,
   configId: string,
   value: string,
 ): Promise<void> {
-  const session = this.sessions.get(sessionId)
+  const session = ctx.sessions.get(sessionId)
   if (!session) return
 
   await runWithSession(session.hostSession, async () => {
-    // Delegate to the shell's private syncSessionConfigState via a typed cast.
-    // The shell declares syncSessionConfigState as a private method; it is not
-    // part of the merged public interface, so we access it through the shared
-    // internal accessor to preserve exact original behavior.
-    syncSessionConfigState(this, session, configId, value)
+    syncSessionConfigState(session, configId, value)
 
     session.configOptions = session.configOptions.map(o =>
       o.id === configId && typeof o.currentValue === 'string'
@@ -352,7 +342,7 @@ async function updateConfigOption(
         : o,
     )
 
-    await getConnection(this).sessionUpdate({
+    await ctx.conn.sessionUpdate({
       sessionId,
       update: {
         sessionUpdate: 'config_option_update',
@@ -362,20 +352,20 @@ async function updateConfigOption(
   })
 }
 
-// ── loadForkSourceMessages ───────────────────────────────────────
+// ── loadAcpForkSourceMessages ────────────────────────────────────
 
 /**
  * Load the source session's persisted messages for forkSession inside an
  * isolated ALS Session context so concurrent sessions are never clobbered.
  */
-async function loadForkSourceMessages(
-  this: AcpAgent,
+export async function loadAcpForkSourceMessages(
+  sessions: ReadonlyMap<string, AcpSession>,
   params: {
     sessionId: string
     cwd: string
   },
 ): Promise<{ initialMessages: Message[] | undefined }> {
-  const existingSource = this.sessions.get(params.sessionId)
+  const existingSource = sessions.get(params.sessionId)
   if (existingSource) {
     return runWithSession(existingSource.hostSession, async () => {
       let initialMessages: Message[] | undefined
@@ -421,14 +411,3 @@ async function loadForkSourceMessages(
     return { initialMessages }
   })
 }
-
-// ── Prototype attachment ─────────────────────────────────────────
-
-Object.assign(AcpAgent.prototype, {
-  getOrCreateSession,
-  teardownSession,
-  replaySessionHistory,
-  applySessionMode,
-  updateConfigOption,
-  loadForkSourceMessages,
-})

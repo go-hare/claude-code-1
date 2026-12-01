@@ -2,7 +2,7 @@ import type { WSContext } from 'hono/ws'
 import { getEventBus } from './event-bus'
 import type { SessionEvent } from './event-bus'
 import { publishSessionEvent } from '../services/transport'
-import { log, error as logError } from '../logger'
+import { isDebugPayloadLoggingEnabled, log, error as logError } from '../logger'
 import { toClientPayload } from './client-payload'
 import { config } from '../config'
 
@@ -74,9 +74,15 @@ export function handleWebSocketOpen(ws: WSContext, sessionId: string) {
     if (event.direction !== 'outbound') return
     try {
       const sdkMsg = toSDKMessage(event)
-      log(
-        `[RC-DEBUG] [WS] -> bridge (outbound): type=${event.type} len=${sdkMsg.length} msg=${sdkMsg.slice(0, 300)}`,
-      )
+      if (isDebugPayloadLoggingEnabled()) {
+        log(
+          `[RC-DEBUG] [WS] -> bridge (outbound): type=${event.type} len=${sdkMsg.length} msg=${sdkMsg.slice(0, 300)}`,
+        )
+      } else {
+        log(
+          `[RC-DEBUG] [WS] -> bridge (outbound): type=${event.type} len=${sdkMsg.length}`,
+        )
+      }
       ws.send(sdkMsg)
     } catch (err) {
       logError('[RC-DEBUG] [WS] send error:', err)
@@ -199,9 +205,15 @@ export function ingestBridgeMessage(
 
   const eventType = deriveEventType(msg)
 
-  log(
-    `[RC-DEBUG] [WS] <- bridge (inbound): sessionId=${sessionId} type=${eventType}${msg.uuid ? ` uuid=${msg.uuid}` : ''} msg=${JSON.stringify(msg).slice(0, 300)}`,
-  )
+  if (isDebugPayloadLoggingEnabled()) {
+    log(
+      `[RC-DEBUG] [WS] <- bridge (inbound): sessionId=${sessionId} type=${eventType}${msg.uuid ? ` uuid=${msg.uuid}` : ''} msg=${JSON.stringify(msg).slice(0, 300)}`,
+    )
+  } else {
+    log(
+      `[RC-DEBUG] [WS] <- bridge (inbound): sessionId=${sessionId} type=${eventType}${msg.uuid ? ` uuid=${msg.uuid}` : ''}`,
+    )
+  }
 
   let payload: unknown
 

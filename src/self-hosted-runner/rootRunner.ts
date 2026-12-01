@@ -2136,6 +2136,7 @@ export async function runPollSkeleton(
         let lastIdleKind: SessionActivityKind | undefined
         let initObserved = false
         let retireAttempt = 0
+        let releaseFailStreak = 0
         let retireBgTimer: ReturnType<typeof setTimeout> | undefined
         let deferredRemindTimer: ReturnType<typeof setTimeout> | undefined
         let retiringThis = false
@@ -2276,6 +2277,7 @@ export async function runPollSkeleton(
             deferredHold = false
             lastIdleKind = undefined
             retireAttempt = 0
+            releaseFailStreak = 0
             clearDeferredRemind()
             clearIdleTimer()
             return
@@ -2536,7 +2538,6 @@ export async function runPollSkeleton(
               childAc.abort('idle-release')
               return
             }
-            let releaseFailStreak = 0
             const logDeclinedOrFailed = (
               detail: string,
               retryLabel: string,
@@ -2574,13 +2575,6 @@ export async function runPollSkeleton(
                   )
                   return
                 }
-                if (kind === 'awaiting-action') {
-                  logDeclinedOrFailed(
-                    'released=false while parked at prompt (queued event behind prompt)',
-                    're-arming',
-                  )
-                  return
-                }
                 const n = (releaseFalseCounts.get(sessionId) ?? 0) + 1
                 releaseFalseCounts.set(sessionId, n)
                 if (n >= 3) {
@@ -2589,6 +2583,13 @@ export async function runPollSkeleton(
                     `[runner:session] ${sessionId} released=false ${n}x — aborting as backstop`,
                   )
                   childAc.abort()
+                  return
+                }
+                if (kind === 'awaiting-action') {
+                  logDeclinedOrFailed(
+                    'released=false while parked at prompt (queued event behind prompt)',
+                    're-arming',
+                  )
                   return
                 }
                 opts.onStatus(
@@ -3871,12 +3872,12 @@ export async function selfHostedRunnerMain(
       onStatus(
         '[runner:exit] assignment observed (test/exitOnAssignment) — exiting',
       )
-      await flushLog()
-      process.exit(1)
+      process.exitCode = 1
+      return
     }
     if (result === 'auth-failed') {
-      await flushLog()
-      process.exit(1)
+      process.exitCode = 1
+      return
     }
   } finally {
     runnerTokenRefresh.cancelAll()

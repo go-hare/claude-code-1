@@ -5,14 +5,11 @@
  * Architecture: Uses internal QueryEngine (not @anthropic-ai/claude-agent-sdk)
  * to directly run queries, with a bridge layer converting SDKMessage → ACP SessionUpdate.
  *
- * NOTE: The AcpAgent class is split across three modules for line-budget reasons.
- * The class shell + lightweight protocol handlers live here; the heavy
- * session-lifecycle methods (createSession / getOrCreateSession /
- * replaySessionHistory / teardownSession / applySessionMode / updateConfigOption)
- * are attached to the prototype in `./sessionLifecycle.js`, and the prompt
- * flow (prompt / setSessionConfigOption) in `./promptFlow.js`. The barrel
- * `./index.js` imports those side-effect modules so the prototype is fully
- * populated before any AcpAgent instance is constructed.
+ * Heavy session-lifecycle and prompt-flow logic is decomposed into pure helper
+ * functions in `./createSessionMethod.ts`, `./sessionLifecycle.ts`, and
+ * `./promptFlow.ts` invoked from proper class methods on `AcpAgent` via an
+ * explicit typed `AcpAgentContext` — so importing `AcpAgent.ts` directly always
+ * yields a complete, type-safe class with no prototype mutation side effects.
  */
 import {
   RequestError,
@@ -54,27 +51,46 @@ import {
   canonicalizePath,
 } from '../../../utils/sessionStoragePortable.js'
 import { getOriginalCwd } from '../../../bootstrap/state.js'
-import { runWithSession, type Session } from '../../../utils/sessionRoot.js'
-import type { AcpSession } from './sessionTypes.js'
+import { runWithSession } from '../../../utils/sessionRoot.js'
+import { createAcpSession } from './createSessionMethod.js'
+import { runAcpPrompt, setAcpSessionConfigOption } from './promptFlow.js'
+import {
+  applyAcpSessionMode,
+  getOrCreateAcpSession,
+  loadAcpForkSourceMessages,
+  replayAcpSessionHistory,
+  teardownAcpSession,
+  updateAcpConfigOption,
+} from './sessionLifecycle.js'
+import type {
+  AcpAgentContext,
+  AcpSession,
+  CreateSessionOptions,
+} from './sessionTypes.js'
 
 // ── Agent class ───────────────────────────────────────────────────
-//
-// NOTE: This class is intentionally merged with the `AcpAgent` interface
-// declared at the bottom of this file. The merged interface declares methods
-// that are attached to AcpAgent.prototype at module load time by the sibling
-// side-effect modules (createSessionMethod.ts / sessionLifecycle.ts /
-// promptFlow.ts) imported by the barrel (./agent.ts). This is the standard
-// prototype-augmentation pattern and is safe because the barrel guarantees
-// the side-effect imports run before any instance is constructed.
-// biome-ignore lint/suspicious/noUnsafeDeclarationMerging: prototype-augmentation pattern — merged interface methods are attached to AcpAgent.prototype by sibling side-effect modules imported by the barrel (./agent.ts) before any instance is constructed.
+
 export class AcpAgent implements Agent {
   private conn: AgentSideConnection
   sessions = new Map<string, AcpSession>()
   private clientCapabilities?: ClientCapabilities
   private lastSessionCwd?: string
+  private readonly agentContext: AcpAgentContext
 
   constructor(conn: AgentSideConnection) {
     this.conn = conn
+    this.agentContext = {
+      conn: this.conn,
+      sessions: this.sessions,
+      getClientCapabilities: () => this.clientCapabilities,
+      applySessionMode: (sessionId, modeId) =>
+        this.applySessionMode(sessionId, modeId),
+      cancelSession: session => this.cancelSession(session),
+      createSession: (params, opts) => this.createSession(params, opts),
+      teardownSession: sessionId => this.teardownSession(sessionId),
+      replaySessionHistory: params => this.replaySessionHistory(params),
+      ownerKey: this,
+    }
   }
 
   // ── initialize ────────────────────────────────────────────────
@@ -402,6 +418,67 @@ export class AcpAgent implements Agent {
     })
   }
 
+  // ── Prompt flow & config options (delegated to pure helpers) ────
+
+  prompt(params: PromptRequest): Promise<PromptResponse> {
+    return runAcpPrompt(this.agentContext, params)
+  }
+
+  setSessionConfigOption(
+    params: SetSessionConfigOptionRequest,
+  ): Promise<SetSessionConfigOptionResponse> {
+    return setAcpSessionConfigOption(this.agentContext, params)
+  }
+
+  // ── Session lifecycle (delegated to pure helpers) ───────────────
+
+  createSession(
+    params: NewSessionRequest,
+    opts?: CreateSessionOptions,
+  ): Promise<NewSessionResponse> {
+    return createAcpSession(this.agentContext, params, opts)
+  }
+
+  getOrCreateSession(params: {
+    sessionId: string
+    cwd: string
+    mcpServers?: NewSessionRequest['mcpServers']
+    _meta?: NewSessionRequest['_meta']
+    replay?: boolean
+  }): Promise<NewSessionResponse> {
+    return getOrCreateAcpSession(this.agentContext, params)
+  }
+
+  teardownSession(sessionId: string): Promise<void> {
+    return teardownAcpSession(this.agentContext, sessionId)
+  }
+
+  replaySessionHistory(params: {
+    sessionId: string
+    cwd: string
+  }): Promise<void> {
+    return replayAcpSessionHistory(this.agentContext, params)
+  }
+
+  applySessionMode(sessionId: string, modeId: string): void {
+    applyAcpSessionMode(this.sessions, sessionId, modeId)
+  }
+
+  updateConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string,
+  ): Promise<void> {
+    return updateAcpConfigOption(this.agentContext, sessionId, configId, value)
+  }
+
+  loadForkSourceMessages(params: {
+    sessionId: string
+    cwd: string
+  }): Promise<{ initialMessages: Message[] | undefined }> {
+    return loadAcpForkSourceMessages(this.sessions, params)
+  }
+
   // ── Private helpers (lightweight, kept with the class) ──────────
 
   private async sendAvailableCommandsUpdate(sessionId: string): Promise<void> {
@@ -439,54 +516,4 @@ export class AcpAgent implements Agent {
       })
     }, 0)
   }
-}
-
-// ── Prototype-attached methods (declared here for type safety) ────
-//
-// The following methods are implemented in sibling modules
-// (createSessionMethod.ts / sessionLifecycle.ts / promptFlow.ts) and attached
-// to AcpAgent.prototype via Object.assign at module load time. They are
-// declared on the class via TypeScript declaration merging so `this` is
-// typed correctly in the prototype-augmentation modules.
-export interface AcpAgent {
-  // ── prompt flow (promptFlow.ts) ───────────────────────────────
-  prompt(params: PromptRequest): Promise<PromptResponse>
-  setSessionConfigOption(
-    params: SetSessionConfigOptionRequest,
-  ): Promise<SetSessionConfigOptionResponse>
-
-  // ── session lifecycle (sessionLifecycle.ts / createSessionMethod.ts) ──
-  createSession(
-    params: NewSessionRequest,
-    opts?: {
-      forceNewId?: boolean
-      sessionId?: string
-      parentSessionId?: string
-      initialMessages?: Message[]
-      hostSession?: Session
-      projectDir?: string | null
-    },
-  ): Promise<NewSessionResponse>
-  getOrCreateSession(params: {
-    sessionId: string
-    cwd: string
-    mcpServers?: NewSessionRequest['mcpServers']
-    _meta?: NewSessionRequest['_meta']
-    replay?: boolean
-  }): Promise<NewSessionResponse>
-  teardownSession(sessionId: string): Promise<void>
-  replaySessionHistory(params: {
-    sessionId: string
-    cwd: string
-  }): Promise<void>
-  applySessionMode(sessionId: string, modeId: string): void
-  updateConfigOption(
-    sessionId: string,
-    configId: string,
-    value: string,
-  ): Promise<void>
-  loadForkSourceMessages(params: {
-    sessionId: string
-    cwd: string
-  }): Promise<{ initialMessages: Message[] | undefined }>
 }

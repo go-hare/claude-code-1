@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeEach, mock } from 'bun:test'
+import { describe, test, expect, beforeEach, afterAll, mock } from 'bun:test'
 
 // Mock config before imports
 const mockConfig = {
@@ -35,17 +35,28 @@ import {
   heartbeatWork,
   reconnectWorkForEnvironment,
 } from '../services/work-dispatch'
+import { verifyWorkerJwt } from '../auth/jwt'
 
 describe('Work Dispatch', () => {
+  const originalApiKeys = process.env.RCS_API_KEYS
   let envId: string
   let sessionId: string
 
   beforeEach(() => {
+    process.env.RCS_API_KEYS = 'test-api-key'
     storeReset()
     const env = storeCreateEnvironment({ secret: 's' })
     envId = env.id
     const session = storeCreateSession({ environmentId: envId })
     sessionId = session.id
+  })
+
+  afterAll(() => {
+    if (originalApiKeys === undefined) {
+      delete process.env.RCS_API_KEYS
+    } else {
+      process.env.RCS_API_KEYS = originalApiKeys
+    }
   })
 
   describe('createWorkItem', () => {
@@ -73,14 +84,18 @@ describe('Work Dispatch', () => {
       )
     })
 
-    test('encodes work secret as base64 JSON', async () => {
+    test('encodes work secret as base64url JSON with session-scoped worker JWT', async () => {
       const workId = await createWorkItem(envId, sessionId)
       const item = storeGetWorkItem(workId)
       const decoded = JSON.parse(
         Buffer.from(item!.secret, 'base64url').toString(),
       )
       expect(decoded.version).toBe(1)
-      expect(decoded.session_ingress_token).toBe('test-api-key')
+      expect(decoded.session_ingress_token).not.toBe('test-api-key')
+      const verified = verifyWorkerJwt(decoded.session_ingress_token)
+      expect(verified).not.toBeNull()
+      expect(verified!.session_id).toBe(sessionId)
+      expect(verified!.role).toBe('worker')
       expect(decoded.api_base_url).toBe('http://localhost:3000')
     })
   })

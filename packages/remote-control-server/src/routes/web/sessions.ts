@@ -111,6 +111,17 @@ app.post('/sessions', requireJsonContentType, uuidAuth, async c => {
         400,
       )
     }
+    if (env && !hasValidApiKey(c) && env.username !== uuid) {
+      return c.json(
+        {
+          error: {
+            type: 'forbidden',
+            message: 'Not authorized to dispatch sessions to this environment',
+          },
+        },
+        403,
+      )
+    }
   }
   const session = createSession({
     environment_id: body.environment_id || null,

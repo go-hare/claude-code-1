@@ -56,6 +56,7 @@ import {
   encodeDataFrame,
   encodeCtrlFrame,
   createFrameParser,
+  mintPtyAuthToken,
   DATA_FRAME,
   CTRL_FRAME,
   MAX_FRAME_SIZE,
@@ -587,6 +588,7 @@ export function connectRendezvous(
   onMessage: (msg: Record<string, unknown>) => void,
   onDisconnect: () => void,
   onReady?: () => void,
+  rvAuthToken?: string,
 ): RvConnection {
   let socket: Socket | undefined
   let closed = false
@@ -611,15 +613,17 @@ export function connectRendezvous(
       attempts = 0
       gaveUp = false
       socket = sock
-      onReady?.()
-      // Send hello
+      // Send hello (with rvAuth token when configured) BEFORE onReady() so
+      // authentication precedes any attacher-caps / repaint / reply frames.
       sock.write(
         JSON.stringify({
           proto: PROTO_VERSION,
           role: 'supervisor',
           supervisorPid: process.pid,
+          ...(rvAuthToken ? { auth: rvAuthToken } : {}),
         }) + '\n',
       )
+      onReady?.()
       // Line-based message reader
       const { StringDecoder } =
         require('string_decoder') as typeof import('string_decoder')
@@ -1075,8 +1079,12 @@ export function isSocketAlive(sockPath: string): Promise<boolean> {
   })
 }
 
-/** Kill a PTY host by connecting and sending kill frame — official aCH */
-export function killPtyHost(sockPath: string): Promise<boolean> {
+/** Kill a PTY host by connecting and sending auth (when known) + kill frame — official aCH */
+export function killPtyHost(
+  sockPath: string,
+  ptyAuthToken?: string,
+): Promise<boolean> {
+  const token = ptyAuthToken ?? loadPersistedPtyAuthTokens().get(sockPath)
   return new Promise(resolve => {
     let done = false
     const finish = (killed: boolean) => {
@@ -1109,6 +1117,9 @@ export function killPtyHost(sockPath: string): Promise<boolean> {
     })
     sock.once('connect', () => {
       sock.resume()
+      if (token) {
+        sock.write(encodeCtrlFrame({ t: 'auth', token }))
+      }
       sock.write(encodeCtrlFrame({ t: 'kill', sig: 'SIGTERM' }))
       // densable bNt: write kill frame and wait for close (do not sock.end())
     })
@@ -1552,6 +1563,7 @@ export interface RosterEntry {
   dispatch: DispatchRequest
   pendingRespawn?: 'upgrade'
   decModes?: number[]
+  rvAuth?: string
 }
 
 export interface RosterFile {
@@ -1592,8 +1604,16 @@ export type SpawnPtyFn = (
  * console. Fall back to node:child_process spawn (windowsHide+detached)
  * only when WMI fails. Non-Windows uses node:child_process spawn directly.
  */
-export function createDefaultSpawnPty(): SpawnPtyFn {
+export function createDefaultSpawnPty(
+  ptyAuthBySock?: Map<string, string>,
+): SpawnPtyFn {
   return (cmd, args, opts) => {
+    const ptyAuth = mintPtyAuthToken()
+    ptyAuthBySock?.set(opts.ptySock, ptyAuth)
+    const authEnv: Record<string, string | undefined> = {
+      ...opts.env,
+      CLAUDE_BG_PTY_AUTH: ptyAuth,
+    }
     const spawnArgs = buildPtyHostSpawnArgs(cmd, args, {
       cols: opts.cols,
       rows: opts.rows,
@@ -1609,7 +1629,7 @@ export function createDefaultSpawnPty(): SpawnPtyFn {
       const { spawnViaWmiSync, waitForPidExit } =
         require('../utils/wmiSpawn.js') as typeof import('../utils/wmiSpawn.js')
 
-      const wmi = spawnViaWmiSync(spawnArgs, opts.env as NodeJS.ProcessEnv, {
+      const wmi = spawnViaWmiSync(spawnArgs, authEnv as NodeJS.ProcessEnv, {
         cwd: opts.cwd,
       })
       if (wmi.ok) {
@@ -1625,11 +1645,10 @@ export function createDefaultSpawnPty(): SpawnPtyFn {
           exited: waitForPidExit(wmi.pid, { expectedStart }),
           signalCode: null as string | null,
         }
-        return connectToPtyHost(
+        return connectAuthenticatedPtyHost(
           opts.ptySock,
           wmi.pid,
-          undefined,
-          opts.short,
+          ptyAuth,
           handle,
         )
       }
@@ -1638,13 +1657,13 @@ export function createDefaultSpawnPty(): SpawnPtyFn {
       // on some hosts if hide is ignored).
       const child = nodeSpawn(spawnArgs[0]!, spawnArgs.slice(1), {
         cwd: opts.cwd,
-        env: opts.env as NodeJS.ProcessEnv,
+        env: authEnv as NodeJS.ProcessEnv,
         stdio: 'ignore',
         detached: true,
         windowsHide: true,
       })
 
-      // Adapter for connectToPtyHost's Bun-ish { exited, signalCode }.
+      // Adapter for connectAuthenticatedPtyHost's Bun-ish { exited, signalCode }.
       // Must be a live bag: plain `{ signalCode }` would freeze the initial null.
       const handle = {
         exited: Promise.resolve(-1) as Promise<number>,
@@ -1666,11 +1685,10 @@ export function createDefaultSpawnPty(): SpawnPtyFn {
         )
       }
 
-      return connectToPtyHost(
+      return connectAuthenticatedPtyHost(
         opts.ptySock,
         child.pid,
-        undefined,
-        opts.short,
+        ptyAuth,
         handle,
       )
     }
@@ -1680,7 +1698,7 @@ export function createDefaultSpawnPty(): SpawnPtyFn {
     let child: ReturnType<typeof nodeSpawn>
     const spawnOptsBase = {
       cwd: opts.cwd,
-      env: opts.env as NodeJS.ProcessEnv,
+      env: authEnv as NodeJS.ProcessEnv,
       detached: true,
       windowsHide: true,
     }
@@ -1719,13 +1737,7 @@ export function createDefaultSpawnPty(): SpawnPtyFn {
     if (child.pid == null) {
       throw new Error('spawned bg pty host has no pid')
     }
-    return connectToPtyHost(
-      opts.ptySock,
-      child.pid,
-      undefined,
-      opts.short,
-      handle,
-    )
+    return connectAuthenticatedPtyHost(opts.ptySock, child.pid, ptyAuth, handle)
   }
 }
 
@@ -1919,12 +1931,15 @@ export class BgWorker {
   private lastExitCause: string | undefined
   private backoffTimer: ReturnType<typeof setTimeout> | null = null
   private pidPoll: ReturnType<typeof setInterval> | null = null
+  private seedIntentTimer: ReturnType<typeof setTimeout> | null = null
 
   // --- Rendezvous ---
   private rv: RvConnection | undefined
   rvSockPath: string | undefined
   ptySockPath: string | undefined
   private unverifiedSock: string | undefined
+  private unverifiedPtyAuthToken: string | undefined
+  private rvAuthToken: string | undefined
 
   // --- Phase ---
   private phase: WorkerPhase = { kind: 'spawning' }
@@ -2086,6 +2101,7 @@ export class BgWorker {
       spawnPty: SpawnPtyFn
       getAuthSnapshot?: () => Promise<string | undefined>
       ptyAuthToken?: string
+      rvAuthToken?: string
     },
   ): BgWorker {
     const w = new BgWorker(
@@ -2103,6 +2119,7 @@ export class BgWorker {
     w.attempt = 1
     w.ptySockPath = spare.ptySockPath
     w.rvSockPath = getRendezvousSockPath(dispatch.short)
+    w.rvAuthToken = spare.rvAuthToken
     // P0-2: Connect with connectAuthenticatedPtyHost so claimed spares send
     // `{ t: 'auth', token }`, reply `{ t: 'pong' }` to host heartbeats, and
     // do not corrupt `procStart` (which broke worker.kill() on claimed spares).
@@ -2129,6 +2146,7 @@ export class BgWorker {
   static buildClaimFrame(
     dispatch: DispatchRequest,
     authPath?: string,
+    rvAuthToken?: string,
   ): { env: Record<string, string | undefined>; argv: string[] } {
     const jobDir = getJobDirPath(dispatch.short)
     const env = buildWorkerEnv(
@@ -2136,6 +2154,7 @@ export class BgWorker {
       jobDir,
       authPath,
       getRendezvousSockPath(dispatch.short),
+      rvAuthToken,
     )
     if (dispatch.reattachEnv) {
       Object.assign(env, dispatch.reattachEnv)
@@ -2198,6 +2217,7 @@ export class BgWorker {
     w.adoptedAt = Date.now()
     w.rvSockPath = entry.rendezvousSock
     w.ptySockPath = entry.ptySock
+    w.rvAuthToken = entry.rvAuth
 
     if (entry.dispatch.launch.mode === 'exec') {
       w.execTracker = createExecTracker(getJobDirPath(entry.dispatch.short))
@@ -2249,7 +2269,11 @@ export class BgWorker {
     return w
   }
 
-  static unverified(short: string, entry: RosterEntry): BgWorker {
+  static unverified(
+    short: string,
+    entry: RosterEntry,
+    ptyAuthToken?: string,
+  ): BgWorker {
     const w = new BgWorker(entry.dispatch, undefined, undefined, 'adopted', {
       pid: entry.pid,
       attempt: entry.attempt,
@@ -2264,6 +2288,8 @@ export class BgWorker {
     w.rvSockPath = entry.rendezvousSock
     w.ptySockPath = entry.ptySock
     w.unverifiedSock = entry.ptySock
+    w.unverifiedPtyAuthToken = ptyAuthToken
+    w.rvAuthToken = entry.rvAuth
     w.lastInputAt = Date.now()
     w.pidPoll = setInterval(
       (worker: BgWorker) => {
@@ -2447,6 +2473,7 @@ export class BgWorker {
       dispatch: this.cappedDispatch(),
       pendingRespawn: this.phase.kind === 'upgrading' ? 'upgrade' : undefined,
       decModes: this.decModes.snapshot(),
+      ...(this.rvAuthToken ? { rvAuth: this.rvAuthToken } : {}),
     }
   }
 
@@ -2510,22 +2537,36 @@ export class BgWorker {
 
     if (this.pty) {
       const useBracketedPaste = this.dispatch.launch.mode !== 'exec'
-      this.replyChain = this.replyChain.then(
-        () =>
-          new Promise<void>(resolve => {
-            this.pty?.write(
-              useBracketedPaste ? `\x1B[200~${text}\x1B[201~` : text,
-            )
-            setTimeout(
-              (r: () => void) => {
-                this.pty?.write('\r')
-                r()
-              },
-              10,
-              resolve,
-            )
-          }),
-      )
+      this.replyChain = this.replyChain
+        .then(
+          () =>
+            new Promise<void>(resolve => {
+              try {
+                this.pty?.write(
+                  useBracketedPaste ? `\x1B[200~${text}\x1B[201~` : text,
+                )
+              } catch {
+                resolve()
+                return
+              }
+              const timer = setTimeout(
+                (r: () => void) => {
+                  try {
+                    this.pty?.write('\r')
+                  } catch {
+                    // PTY closed before CR write; keep replyChain healthy
+                  }
+                  r()
+                },
+                10,
+                resolve,
+              )
+              timer.unref?.()
+            }),
+        )
+        .catch(() => {
+          // Never poison replyChain on transient PTY write failure
+        })
       return true
     }
 
@@ -2580,10 +2621,14 @@ export class BgWorker {
       clearTimeout(this.backoffTimer)
       this.backoffTimer = null
     }
+    if (this.seedIntentTimer) {
+      clearTimeout(this.seedIntentTimer)
+      this.seedIntentTimer = null
+    }
 
     if (this.unverifiedSock) {
-      killPtyHost(this.unverifiedSock).finally(() =>
-        this.settle(this.killOutcome),
+      killPtyHost(this.unverifiedSock, this.unverifiedPtyAuthToken).finally(
+        () => this.settle(this.killOutcome),
       )
       return
     }
@@ -2978,11 +3023,14 @@ export class BgWorker {
       sessionId,
       respawnFlags,
     )
+    this.rvAuthToken =
+      dispatch.launch.mode === 'exec' ? undefined : mintPtyAuthToken()
     const env = buildWorkerEnv(
       dispatch,
       jobDir,
       authPath,
       this.rvSockPath ?? getRendezvousSockPath(dispatch.short),
+      this.rvAuthToken,
     )
     if (this.attempt > 1 && transcriptExists) {
       env.CLAUDE_CODE_RESUME_INTERRUPTED_TURN = '1'
@@ -3457,12 +3505,19 @@ export class BgWorker {
         }
         // Inject initial prompt via RV reply (official: daemon sends reply after RV ready)
         if (this.attempt === 1 && this.dispatch.seed?.intent) {
-          setTimeout(() => {
+          if (this.seedIntentTimer) {
+            clearTimeout(this.seedIntentTimer)
+            this.seedIntentTimer = null
+          }
+          this.seedIntentTimer = setTimeout(() => {
+            this.seedIntentTimer = null
             if (this.record.outcome || this.isDetached) return
             this.rv?.send({ type: 'reply', text: this.dispatch.seed!.intent! })
           }, 500)
+          this.seedIntentTimer.unref?.()
         }
       },
+      this.rvAuthToken,
     )
     this.startPidPoll()
   }
@@ -3573,6 +3628,10 @@ export class BgWorker {
   }
 
   private clearLiveness(): void {
+    if (this.seedIntentTimer) {
+      clearTimeout(this.seedIntentTimer)
+      this.seedIntentTimer = null
+    }
     if (this.pidPoll) {
       clearInterval(this.pidPoll)
       this.pidPoll = null
@@ -3689,6 +3748,7 @@ export function buildWorkerEnv(
   jobDir: string,
   authPath: string | undefined,
   rvSockPath: string,
+  rvAuthToken?: string,
 ): Record<string, string | undefined> {
   const env: Record<string, string | undefined> = {
     ...process.env,
@@ -3722,6 +3782,9 @@ export function buildWorkerEnv(
 
   // densable ci() We/pe/Ge, then isolation, then wt/prefix, then RO/ne.
   applyWorkerSessionStrips(env, dispatch.env)
+  if (rvAuthToken && dispatch.launch.mode !== 'exec') {
+    env.CLAUDE_BG_RV_AUTH = rvAuthToken
+  }
   if (dispatch.isolation === 'worktree') env.CLAUDE_BG_ISOLATION = 'worktree'
   applyWorkerProviderStrips(env, dispatch.env)
   // Official wt drops ANTHROPIC_UNIX_SOCKET unless dispatch.env names it.
@@ -3941,12 +4004,32 @@ export async function updateRoster(
   const prev = rosterWriteChainsByPath.get(rosterKey) ?? Promise.resolve()
   const runBody = async (): Promise<void> => {
     const roster = await readRoster()
+    if (roster.parseFailed) {
+      // Refuse to clobber an unreadable/corrupt roster.json with an empty
+      // workers map; leave the file intact for operator/next-read recovery.
+      console.error(
+        '[bg] refusing to overwrite roster.json after read/parse failure',
+      )
+      return
+    }
     const result = fn(roster) ?? roster
+    delete result.parseFailed
     result.supervisorPid = process.pid
     result.updatedAt = Date.now()
     const rosterPath = getRosterPath()
     mkdirSync(dirname(rosterPath), { recursive: true })
-    writeFileSync(rosterPath, JSON.stringify(result))
+    const tmpPath = `${rosterPath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`
+    try {
+      writeFileSync(tmpPath, JSON.stringify(result), { mode: 0o600 })
+      renameSync(tmpPath, rosterPath)
+    } catch (err) {
+      try {
+        unlinkSync(tmpPath)
+      } catch {
+        // Best-effort cleanup of temp file
+      }
+      throw err
+    }
   }
   const op = prev.then(() =>
     capturedSession !== undefined &&

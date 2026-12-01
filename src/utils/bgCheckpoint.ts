@@ -1888,11 +1888,12 @@ export function killAdoptedShellEntry(
       return false
     }
   }
-  // Fire-and-forget: official Klr when identity present; pid-only SIGTERM when
-  // adopt entry never got procStart (portable fDs without await Ex).
+  // Fire-and-forget: official Klr when identity present; pid-only SIGTERM ONLY
+  // when adopt entry never had identity metadata (portable fDs without await Ex).
+  // Never fall back to unconditional process.kill when identity verification fails.
   void (async () => {
-    try {
-      if (es.procStart !== undefined || es.startTimeTicks !== undefined) {
+    if (es.procStart !== undefined || es.startTimeTicks !== undefined) {
+      try {
         const { killPidIfIdentityMatches } = await import(
           './genericProcessUtils.js'
         )
@@ -1900,15 +1901,16 @@ export function killAdoptedShellEntry(
           procStart: es.procStart,
           startTimeTicks: es.startTimeTicks,
         })
-        return
+      } catch {
+        // Identity check failed or threw — do NOT bypass PID-reuse protection
+        // with an unconditional process.kill.
       }
+      return
+    }
+    try {
       process.kill(es.pid!, 'SIGTERM')
     } catch {
-      try {
-        process.kill(es.pid!, 'SIGTERM')
-      } catch {
-        /* already gone */
-      }
+      /* already gone */
     }
   })()
   return true

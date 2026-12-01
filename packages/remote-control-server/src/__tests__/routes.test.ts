@@ -1,4 +1,4 @@
-import { describe, test, expect, beforeEach, mock } from 'bun:test'
+import { describe, test, expect, beforeEach, afterAll, mock } from 'bun:test'
 
 // res.json() returns Promise<unknown> in strict mode; this helper narrows for test assertions
 function resJson(res: Response) {
@@ -377,10 +377,12 @@ describe('V1 Environment Routes', () => {
 })
 
 describe('V1 Work Routes', () => {
+  const originalApiKeys = process.env.RCS_API_KEYS
   let app: Hono
   let envId: string
 
   beforeEach(async () => {
+    process.env.RCS_API_KEYS = 'test-api-key'
     storeReset()
     app = createApp()
 
@@ -390,6 +392,14 @@ describe('V1 Work Routes', () => {
       body: JSON.stringify({}),
     })
     envId = (await resJson(envRes)).environment_id
+  })
+
+  afterAll(() => {
+    if (originalApiKeys === undefined) {
+      delete process.env.RCS_API_KEYS
+    } else {
+      process.env.RCS_API_KEYS = originalApiKeys
+    }
   })
 
   test('GET /v1/environments/:id/work/poll — returns 204 when no work', async () => {
@@ -460,6 +470,39 @@ describe('V1 Work Routes', () => {
     expect(hbRes.status).toBe(200)
     const body = await resJson(hbRes)
     expect(body.lease_extended).toBe(true)
+  })
+
+  test('rejects ack/stop/heartbeat when :id does not match work item environment_id (403) or work unknown (404)', async () => {
+    const otherEnvRes = await app.request('/v1/environments/bridge', {
+      method: 'POST',
+      headers: { ...AUTH_HEADERS, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    })
+    const otherEnvId = (await resJson(otherEnvRes)).environment_id
+
+    await app.request('/v1/sessions', {
+      method: 'POST',
+      headers: { ...AUTH_HEADERS, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ environment_id: envId }),
+    })
+    const pollRes = await app.request(`/v1/environments/${envId}/work/poll`, {
+      headers: AUTH_HEADERS,
+    })
+    const work = await resJson(pollRes)
+
+    for (const action of ['ack', 'stop', 'heartbeat'] as const) {
+      const wrongEnv = await app.request(
+        `/v1/environments/${otherEnvId}/work/${work.id}/${action}`,
+        { method: 'POST', headers: AUTH_HEADERS },
+      )
+      expect(wrongEnv.status).toBe(403)
+
+      const missingWork = await app.request(
+        `/v1/environments/${envId}/work/work_nonexistent/${action}`,
+        { method: 'POST', headers: AUTH_HEADERS },
+      )
+      expect(missingWork.status).toBe(404)
+    }
   })
 })
 
@@ -894,6 +937,64 @@ describe('Web Session Routes', () => {
     expect(getRes.status).toBe(403)
   })
 
+  test('GET /web/sessions/:id — 403 and strictly read-only for unowned CLI session', async () => {
+    const cliSession = storeCreateSession({
+      title: 'Unowned CLI',
+      source: 'cli',
+    })
+    const getRes = await app.request(`/web/sessions/${cliSession.id}`, {
+      headers: user1Auth,
+    })
+    expect(getRes.status).toBe(403)
+    // Must not have mutated ownership via GET; legitimate owner can still bind via POST /web/bind
+    const bindRes = await app.request('/web/bind', {
+      method: 'POST',
+      headers: { ...user2Auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: cliSession.id }),
+    })
+    expect(bindRes.status).toBe(200)
+  })
+
+  test('POST /web/sessions — rejects cross-tenant environment_id with 403, allows owner and API key', async () => {
+    const envRes = await app.request('/v1/environments/bridge', {
+      method: 'POST',
+      headers: { ...AUTH_HEADERS, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machine_name: 'testuser-mac' }),
+    })
+    const { environment_id } = await resJson(envRes)
+
+    // Cross-tenant web user cannot dispatch to testuser's environment
+    const deniedRes = await app.request('/web/sessions', {
+      method: 'POST',
+      headers: { ...user1Auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ environment_id }),
+    })
+    expect(deniedRes.status).toBe(403)
+
+    // Owner web user can dispatch to their own environment
+    const ownerRes = await app.request('/web/sessions', {
+      method: 'POST',
+      headers: {
+        ...webUserAuth('testuser'),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ environment_id }),
+    })
+    expect(ownerRes.status).toBe(200)
+
+    // Admin API key can dispatch
+    const adminRes = await app.request('/web/sessions', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer test-api-key',
+        'X-UUID': 'admin-1',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ environment_id }),
+    })
+    expect(adminRes.status).toBe(200)
+  })
+
   test('GET /web/sessions/:id/history — returns events', async () => {
     const createRes = await app.request('/web/sessions', {
       method: 'POST',
@@ -1275,21 +1376,36 @@ describe('Web Environment Routes', () => {
     app = createApp()
   })
 
-  test('GET /web/environments — lists active environments for authenticated user', async () => {
-    // Register an env via v1
+  test('GET /web/environments — scopes active environments to owner/tenant (API key sees all)', async () => {
+    // Register an env owned by testuser via v1
     await app.request('/v1/environments/bridge', {
       method: 'POST',
       headers: { ...AUTH_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ machine_name: 'mac1' }),
     })
 
-    const res = await app.request('/web/environments', {
+    // Cross-tenant user must NOT see testuser's environment
+    const crossTenantRes = await app.request('/web/environments', {
       headers: webUserAuth('user-1'),
     })
-    expect(res.status).toBe(200)
-    const envs = await resJson(res)
+    expect(crossTenantRes.status).toBe(200)
+    expect(await resJson(crossTenantRes)).toEqual([])
+
+    // Owner user sees their own environment
+    const ownerRes = await app.request('/web/environments', {
+      headers: webUserAuth('testuser'),
+    })
+    expect(ownerRes.status).toBe(200)
+    const envs = await resJson(ownerRes)
     expect(envs).toHaveLength(1)
     expect(envs[0].machine_name).toBe('mac1')
+
+    // Valid API key sees all active environments
+    const adminRes = await app.request('/web/environments', {
+      headers: { Authorization: 'Bearer test-api-key', 'X-UUID': 'admin-1' },
+    })
+    expect(adminRes.status).toBe(200)
+    expect(await resJson(adminRes)).toHaveLength(1)
   })
 
   test('GET /web/environments — rejects missing auth and UUID-only auth', async () => {

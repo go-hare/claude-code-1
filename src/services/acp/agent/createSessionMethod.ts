@@ -1,7 +1,6 @@
 /**
- * AcpAgent.prototype.createSession implementation, attached via Object.assign.
- * Extracted from sessionLifecycle.ts to keep that module under the 500-line
- * budget. The barrel (./index.ts) imports this module for its side effect.
+ * Pure session-creation helper delegated to by `AcpAgent.createSession`.
+ * Extracted from sessionLifecycle.ts to keep modules modular and acyclic.
  */
 import { randomUUID } from 'node:crypto'
 import type {
@@ -10,7 +9,6 @@ import type {
   SessionModeState,
   SessionModelState,
 } from '@agentclientprotocol/sdk'
-import type { Message } from '../../../types/message.js'
 import { QueryEngine } from '../../../QueryEngine.js'
 import type { QueryEngineConfig } from '../../../QueryEngine.js'
 import type { Tools } from '../../../Tool.js'
@@ -41,18 +39,19 @@ import { createSessionHost } from '../../../utils/sessionHost.js'
 import {
   createRootSession,
   runWithSession,
-  type Session,
 } from '../../../utils/sessionRoot.js'
 import { getSettings_DEPRECATED } from '../../../utils/settings/settings.js'
-import { AcpAgent } from './AcpAgent.js'
-import type { AcpSession } from './sessionTypes.js'
+import type {
+  AcpAgentContext,
+  AcpSession,
+  CreateSessionOptions,
+} from './sessionTypes.js'
 import {
   resolveSessionPermissionMode,
   isAcpBypassPermissionModeAvailable,
   hasOwnField,
 } from './permissionMode.js'
 import { buildConfigOptions } from './configOptions.js'
-import { readClientCapabilities } from './internalAccessors.js'
 
 /**
  * Resolve the effective `permissions.defaultMode` setting by walking the
@@ -71,11 +70,11 @@ type AcpSharedBackendLeaseEntry = {
   token: object
 }
 
-const inFlightCreateSessionCount = new WeakMap<AcpAgent, number>()
+const inFlightCreateSessionCount = new WeakMap<object, number>()
 const acpSessionEnvRollback = new WeakMap<AcpSession, () => void>()
-const activeSoleSessionRollback = new WeakMap<AcpAgent, () => void>()
+const activeSoleSessionRollback = new WeakMap<object, () => void>()
 const acpAgentSharedBackendLeases = new WeakMap<
-  AcpAgent,
+  object,
   AcpSharedBackendLeaseEntry
 >()
 const acpAgentSharedBackendLeaseRegistry =
@@ -95,20 +94,23 @@ const acpAgentSharedBackendLeaseRegistry =
  * `AcpAgent` as soon as it serves 2+ concurrent sessions (active or in-flight)
  * and releases only that agent's lease once it drops back to <= 1 session.
  */
-export function syncAcpSharedBackendMode(agent: AcpAgent): void {
+export function syncAcpSharedBackendMode(
+  ownerKey: object,
+  sessions: ReadonlyMap<string, AcpSession>,
+): void {
   const totalSessions =
-    agent.sessions.size + (inFlightCreateSessionCount.get(agent) ?? 0)
+    sessions.size + (inFlightCreateSessionCount.get(ownerKey) ?? 0)
   if (totalSessions >= 2) {
-    if (!acpAgentSharedBackendLeases.has(agent)) {
+    if (!acpAgentSharedBackendLeases.has(ownerKey)) {
       const release = acquireSharedBackendMode()
       const token = {}
-      acpAgentSharedBackendLeases.set(agent, { release, token })
-      acpAgentSharedBackendLeaseRegistry?.register(agent, release, token)
+      acpAgentSharedBackendLeases.set(ownerKey, { release, token })
+      acpAgentSharedBackendLeaseRegistry?.register(ownerKey, release, token)
     }
   } else {
-    const entry = acpAgentSharedBackendLeases.get(agent)
+    const entry = acpAgentSharedBackendLeases.get(ownerKey)
     if (entry !== undefined) {
-      acpAgentSharedBackendLeases.delete(agent)
+      acpAgentSharedBackendLeases.delete(ownerKey)
       acpAgentSharedBackendLeaseRegistry?.unregister(entry.token)
       entry.release()
     }
@@ -116,46 +118,39 @@ export function syncAcpSharedBackendMode(agent: AcpAgent): void {
 }
 
 export function rollbackAcpSessionEnv(
-  agent: AcpAgent,
+  ownerKey: object,
   session: AcpSession,
 ): void {
   const rollback = acpSessionEnvRollback.get(session)
   if (!rollback) return
   acpSessionEnvRollback.delete(session)
-  if (activeSoleSessionRollback.get(agent) === rollback) {
-    activeSoleSessionRollback.delete(agent)
+  if (activeSoleSessionRollback.get(ownerKey) === rollback) {
+    activeSoleSessionRollback.delete(ownerKey)
   }
   rollback()
 }
 
-// ── createSession ────────────────────────────────────────────────
+// ── createAcpSession ─────────────────────────────────────────────
 
-async function createSession(
-  this: AcpAgent,
+export async function createAcpSession(
+  ctx: AcpAgentContext,
   params: NewSessionRequest,
-  opts: {
-    forceNewId?: boolean
-    sessionId?: string
-    parentSessionId?: string
-    initialMessages?: Message[]
-    hostSession?: Session
-    projectDir?: string | null
-  } = {},
+  opts: CreateSessionOptions = {},
 ): Promise<NewSessionResponse> {
   const sessionId = opts.sessionId ?? randomUUID()
   const cwd = params.cwd
 
-  const inFlightBefore = inFlightCreateSessionCount.get(this) ?? 0
-  inFlightCreateSessionCount.set(this, inFlightBefore + 1)
-  syncAcpSharedBackendMode(this)
-  const isSoleSession = this.sessions.size === 0 && inFlightBefore === 0
+  const inFlightBefore = inFlightCreateSessionCount.get(ctx.ownerKey) ?? 0
+  inFlightCreateSessionCount.set(ctx.ownerKey, inFlightBefore + 1)
+  syncAcpSharedBackendMode(ctx.ownerKey, ctx.sessions)
+  const isSoleSession = ctx.sessions.size === 0 && inFlightBefore === 0
   if (!isSoleSession) {
     // A 2nd concurrent session is starting on this AcpAgent: immediately roll
     // back any sole-session project process.env mutations so sibling sessions
     // never observe cross-repo process.env state.
-    const prevRollback = activeSoleSessionRollback.get(this)
+    const prevRollback = activeSoleSessionRollback.get(ctx.ownerKey)
     if (prevRollback) {
-      activeSoleSessionRollback.delete(this)
+      activeSoleSessionRollback.delete(ctx.ownerKey)
       prevRollback()
     }
   }
@@ -221,7 +216,7 @@ async function createSession(
         string,
         unknown
       >
-      if (isSoleSession && this.sessions.size === 0) {
+      if (isSoleSession && ctx.sessions.size === 0) {
         const rawEnv = loadedSettings.env
         const preloadedEnv =
           typeof rawEnv === 'object' && rawEnv !== null
@@ -229,7 +224,7 @@ async function createSession(
             : {}
         rollbackEnv =
           applySafeConfigEnvironmentVariablesForAcpSession(preloadedEnv)
-        activeSoleSessionRollback.set(this, rollbackEnv)
+        activeSoleSessionRollback.set(ctx.ownerKey, rollbackEnv)
       }
 
       // Build tools with a permissive permission context.
@@ -249,31 +244,22 @@ async function createSession(
         settingsPermissionMode,
       )
 
-      // The clientCapabilities field on the shell is private; access it via
-      // the public initialize() side effect. Since createSession is only ever
-      // called after initialize() has run (per ACP protocol), this accessor
-      // is safe.
-      const clientCapabilities = readClientCapabilities(this)
+      const clientCapabilities = ctx.getClientCapabilities()
 
-      // Create the permission bridge canUseTool function. The connection field
-      // is private on the shell; access it through the internal accessor.
-      const conn = (
-        this as unknown as {
-          conn: import('@agentclientprotocol/sdk').AgentSideConnection
-        }
-      ).conn
+      // Create the permission bridge canUseTool function.
+      const conn = ctx.conn
       const getCurrentModeId = () =>
-        this.sessions.get(sessionId)?.modes.currentModeId ?? 'default'
+        ctx.sessions.get(sessionId)?.modes.currentModeId ?? 'default'
       const onModeChange = (modeId: string) => {
-        this.applySessionMode(sessionId, modeId)
+        ctx.applySessionMode(sessionId, modeId)
       }
       const isBypassModeAvailable = () =>
-        this.sessions.get(sessionId)?.appState.toolPermissionContext
+        ctx.sessions.get(sessionId)?.appState.toolPermissionContext
           .isBypassPermissionsModeAvailable ?? false
       // densable: cancelled permission → session.cancelled + interrupt so
       // session/prompt resolves StopReason::Cancelled (not plain deny).
       const onPermissionCancelled = () => {
-        const session = this.sessions.get(sessionId)
+        const session = ctx.sessions.get(sessionId)
         if (!session) return
         runWithSession(session.hostSession, () => {
           session.cancelled = true
@@ -282,7 +268,7 @@ async function createSession(
         })
       }
       const getAvailableModeIds = () =>
-        this.sessions
+        ctx.sessions
           .get(sessionId)
           ?.modes.availableModes.map(mode => mode.id) ?? []
 
@@ -299,7 +285,7 @@ async function createSession(
         getAvailableModeIds,
       )
       const canUseTool: CanUseToolFn = (...args) => {
-        const liveSession = this.sessions.get(sessionId)
+        const liveSession = ctx.sessions.get(sessionId)
         const liveCwd =
           liveSession?.hostSession.project.cwd ?? liveSession?.cwd ?? cwd
         if (liveCwd !== cachedCanUseToolCwd) {
@@ -464,10 +450,10 @@ async function createSession(
         }),
       }
 
-      this.sessions.set(sessionId, session)
+      ctx.sessions.set(sessionId, session)
       sessionRegistered = true
       if (rollbackEnv) {
-        if (activeSoleSessionRollback.get(this) === rollbackEnv) {
+        if (activeSoleSessionRollback.get(ctx.ownerKey) === rollbackEnv) {
           acpSessionEnvRollback.set(session, rollbackEnv)
         } else {
           rollbackEnv()
@@ -489,23 +475,17 @@ async function createSession(
     })
   } finally {
     if (!sessionRegistered && rollbackEnv) {
-      if (activeSoleSessionRollback.get(this) === rollbackEnv) {
-        activeSoleSessionRollback.delete(this)
+      if (activeSoleSessionRollback.get(ctx.ownerKey) === rollbackEnv) {
+        activeSoleSessionRollback.delete(ctx.ownerKey)
       }
       rollbackEnv()
     }
-    const remaining = (inFlightCreateSessionCount.get(this) ?? 1) - 1
+    const remaining = (inFlightCreateSessionCount.get(ctx.ownerKey) ?? 1) - 1
     if (remaining <= 0) {
-      inFlightCreateSessionCount.delete(this)
+      inFlightCreateSessionCount.delete(ctx.ownerKey)
     } else {
-      inFlightCreateSessionCount.set(this, remaining)
+      inFlightCreateSessionCount.set(ctx.ownerKey, remaining)
     }
-    syncAcpSharedBackendMode(this)
+    syncAcpSharedBackendMode(ctx.ownerKey, ctx.sessions)
   }
 }
-
-// ── Prototype attachment ─────────────────────────────────────────
-
-Object.assign(AcpAgent.prototype, {
-  createSession,
-})

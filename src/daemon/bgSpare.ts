@@ -819,12 +819,18 @@ export async function claimSpare(
   spawnPty: SpawnPtyFn,
   getAuthSnapshot?: () => Promise<string | undefined>,
 ): Promise<BgWorker> {
+  const rvAuthToken =
+    dispatch.launch.mode === 'exec' ? undefined : mintPtyAuthToken()
   try {
     const authPath = await writeClaimAuthSnapshot(
       dispatch.short,
       getAuthSnapshot,
     )
-    const { env, argv } = BgWorker.buildClaimFrame(dispatch, authPath)
+    const { env, argv } = BgWorker.buildClaimFrame(
+      dispatch,
+      authPath,
+      rvAuthToken,
+    )
     const stringEnv: Record<string, string> = {}
     for (const [k, v] of Object.entries(env)) {
       if (v !== undefined) stringEnv[k] = v
@@ -853,6 +859,7 @@ export async function claimSpare(
     pid: spare.hostPid,
     ptySockPath: spare.ptySock,
     ptyAuthToken: spare.ptyAuthToken,
+    rvAuthToken,
     spawnPty,
     getAuthSnapshot,
   })

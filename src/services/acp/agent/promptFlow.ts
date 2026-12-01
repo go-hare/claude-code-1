@@ -1,10 +1,6 @@
 /**
- * Prompt-flow methods for AcpAgent, attached to the prototype via
- * Object.assign. Kept in a sibling module to keep AcpAgent.ts under the
- * 500-line budget. The barrel (./index.ts) imports this module for its
- * side effect so the prototype is populated before any instance is built.
- *
- * Methods attached: prompt, setSessionConfigOption.
+ * Pure prompt-flow helpers delegated to by `AcpAgent.prompt` and
+ * `AcpAgent.setSessionConfigOption`.
  */
 import { randomUUID } from 'node:crypto'
 import type {
@@ -23,22 +19,18 @@ import { forwardSessionUpdates } from '../bridge.js'
 import type { ToolUseCache } from '../bridge.js'
 import { promptToQueryInput } from '../promptConversion.js'
 import { sanitizeTitle } from '../utils.js'
-import { AcpAgent } from './AcpAgent.js'
 import { flattenConfigOptionValues } from './configOptions.js'
 import { popNextPendingPrompt } from './promptQueue.js'
-import {
-  getConnection,
-  readClientCapabilities,
-  syncSessionConfigState,
-} from './internalAccessors.js'
+import { syncSessionConfigState } from './internalAccessors.js'
+import type { AcpAgentContext } from './sessionTypes.js'
 
-// ── prompt ───────────────────────────────────────────────────────
+// ── runAcpPrompt ─────────────────────────────────────────────────
 
-async function prompt(
-  this: AcpAgent,
+export async function runAcpPrompt(
+  ctx: AcpAgentContext,
   params: PromptRequest,
 ): Promise<PromptResponse> {
-  const session = this.sessions.get(params.sessionId)
+  const session = ctx.sessions.get(params.sessionId)
   if (!session) {
     throw new Error(`Session ${params.sessionId} not found`)
   }
@@ -103,10 +95,10 @@ async function prompt(
       const { stopReason, usage } = await forwardSessionUpdates(
         params.sessionId,
         sdkMessages,
-        getConnection(this),
+        ctx.conn,
         session.queryEngine.getAbortSignal(),
         session.toolUseCache,
-        readClientCapabilities(this),
+        ctx.getClientCapabilities(),
         session.cwd,
         () => session.cancelled,
       )
@@ -119,7 +111,7 @@ async function prompt(
       // Emit a session_info_update so Clients learn the session's display
       // title / last-activity timestamp via the stable v1 session/update
       // channel. The title is derived from the first user prompt.
-      await emitSessionInfoUpdate(this, params.sessionId, promptInput)
+      await emitSessionInfoUpdate(ctx, params.sessionId, promptInput)
 
       // Per session-usage.mdx RFD and the bundled SDK schema, PromptResponse
       // carries an optional `usage` field at the root with cumulative token
@@ -177,7 +169,7 @@ async function prompt(
         (err.message.includes('terminated') ||
           err.message.includes('process exited'))
       ) {
-        await this.teardownSession(params.sessionId)
+        await ctx.teardownSession(params.sessionId)
         throw new Error(
           'The Claude Agent process exited unexpectedly. Please start a new session.',
         )
@@ -197,13 +189,13 @@ async function prompt(
   })
 }
 
-// ── setSessionConfigOption ───────────────────────────────────────
+// ── setAcpSessionConfigOption ────────────────────────────────────
 
-async function setSessionConfigOption(
-  this: AcpAgent,
+export async function setAcpSessionConfigOption(
+  ctx: AcpAgentContext,
   params: SetSessionConfigOptionRequest,
 ): Promise<SetSessionConfigOptionResponse> {
-  const session = this.sessions.get(params.sessionId)
+  const session = ctx.sessions.get(params.sessionId)
   if (!session) {
     throw new Error('Session not found')
   }
@@ -237,8 +229,8 @@ async function setSessionConfigOption(
     const value = params.value
 
     if (params.configId === 'mode') {
-      this.applySessionMode(params.sessionId, value)
-      await getConnection(this).sessionUpdate({
+      ctx.applySessionMode(params.sessionId, value)
+      await ctx.conn.sessionUpdate({
         sessionId: params.sessionId,
         update: {
           sessionUpdate: 'current_mode_update',
@@ -249,7 +241,7 @@ async function setSessionConfigOption(
       session.queryEngine.setModel(value)
     }
 
-    syncSessionConfigState(this, session, params.configId, value)
+    syncSessionConfigState(session, params.configId, value)
 
     session.configOptions = session.configOptions.map(o =>
       o.id === params.configId && typeof o.currentValue === 'string'
@@ -261,29 +253,17 @@ async function setSessionConfigOption(
   })
 }
 
-// ── Private-field accessors ──────────────────────────────────────
-//
-// getConnection / readClientCapabilities / syncSessionConfigState are
-// imported from ./internalAccessors.js (shared with sessionLifecycle.ts and
-// createSessionMethod.ts). The session_info_update helper below is local to
-// this module because it is only called from prompt().
-
 /**
  * Emit a session_info_update notification carrying a derived session title
  * (truncated first user prompt) and the current last-activity timestamp.
  * Sent once per session — subsequent turns reuse the same title.
- *
- * This logic was originally the private `AcpAgent.maybeEmitSessionInfoUpdate`
- * method on the shell class. It is only called from the prompt flow, so it
- * lives here to avoid the `noUnusedPrivateClassMembers` false positive that
- * cast-based access would otherwise trigger on the shell.
  */
 async function emitSessionInfoUpdate(
-  agent: AcpAgent,
+  ctx: AcpAgentContext,
   sessionId: string,
   firstPrompt: string,
 ): Promise<void> {
-  const session = agent.sessions.get(sessionId)
+  const session = ctx.sessions.get(sessionId)
   if (!session) return
   // sessionInfoTitleSent is tracked via toolUseCache to avoid reshaping
   // AcpSession; use a dedicated per-session flag instead.
@@ -294,7 +274,7 @@ async function emitSessionInfoUpdate(
   cache.__sessionInfoTitleSent = true
   const title = sanitizeTitle(firstPrompt).slice(0, 100)
   try {
-    await getConnection(agent).sessionUpdate({
+    await ctx.conn.sessionUpdate({
       sessionId,
       update: {
         sessionUpdate: 'session_info_update',
@@ -306,10 +286,3 @@ async function emitSessionInfoUpdate(
     console.error('[ACP] Failed to send session_info_update:', err)
   }
 }
-
-// ── Prototype attachment ─────────────────────────────────────────
-
-Object.assign(AcpAgent.prototype, {
-  prompt,
-  setSessionConfigOption,
-})

@@ -18,6 +18,7 @@ import {
   getPtySockPath,
   getSpareDir,
   killPtyHost,
+  loadPersistedPtyAuthTokens,
   readRoster,
   updateRoster,
 } from './bgWorker.js'
@@ -321,6 +322,7 @@ export async function clientBgReapAll(
 
   let reaped = 0
   const kept = new Set<string>()
+  const persistedPtyAuth = loadPersistedPtyAuthTokens()
 
   await Promise.all(
     Array.from(targets.entries()).map(async ([short, t]) => {
@@ -329,7 +331,10 @@ export async function clientBgReapAll(
         : null
 
       let didReap = false
-      if (t.ptySock && (await killPtyHost(t.ptySock))) {
+      if (
+        t.ptySock &&
+        (await killPtyHost(t.ptySock, persistedPtyAuth.get(t.ptySock)))
+      ) {
         didReap = true
         reaped++
       } else if (t.pid) {

@@ -321,7 +321,7 @@ export async function startServer(config: ServerConfig): Promise<void> {
   injectWebSocket(server)
 
   // Heartbeat: periodically ping all connected clients
-  setInterval(() => {
+  const heartbeatTimer = setInterval(() => {
     for (const [ws, state] of clients) {
       // Skip virtual relay connections (no raw socket, always alive)
       if (!ws.raw && state.isAlive) continue
@@ -395,11 +395,21 @@ export async function startServer(config: ServerConfig): Promise<void> {
     'started',
   )
 
-  // Graceful shutdown — close RCS upstream
+  // Graceful shutdown — cancel pending permissions, kill agent processes, close server & RCS upstream
+  let shuttingDown = false
   const shutdown = async () => {
+    if (shuttingDown) return
+    shuttingDown = true
+    clearInterval(heartbeatTimer)
+    cleanupAllClients()
     const upstream = getRcsUpstream()
     if (upstream) {
       await upstream.close()
+    }
+    try {
+      server.close()
+    } catch {
+      // Best-effort HTTP server close during shutdown
     }
     process.exit(0)
   }
@@ -408,4 +418,26 @@ export async function startServer(config: ServerConfig): Promise<void> {
 
   // Keep the server running
   await new Promise(() => {})
+}
+
+export function cleanupAllClients(): void {
+  for (const [ws, state] of [...clients]) {
+    cancelPendingPermissions(state)
+    state.inFlightPromptSessions.clear()
+    if (state.process) {
+      try {
+        if (!state.process.killed && state.process.exitCode === null) {
+          state.process.kill('SIGTERM')
+        }
+      } catch {
+        // Agent process may have already exited
+      }
+      state.process = null
+    }
+    state.connection = null
+    state.sessionId = null
+    state.modelState = null
+    state.lastInitResult = null
+    clients.delete(ws)
+  }
 }

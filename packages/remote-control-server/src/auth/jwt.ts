@@ -28,8 +28,12 @@ function base64urlDecode(str: string): string {
   return Buffer.from(padded, 'base64').toString('utf-8')
 }
 
+function getSigningKeyOptional(): string | null {
+  return process.env.RCS_API_KEYS?.split(',').filter(Boolean)[0] ?? null
+}
+
 function getSigningKey(): string {
-  const key = process.env.RCS_API_KEYS?.split(',').filter(Boolean)[0]
+  const key = getSigningKeyOptional()
   if (!key) throw new Error('No API key configured for JWT signing')
   return key
 }
@@ -63,14 +67,32 @@ export function generateWorkerJwt(
  * Uses timing-safe comparison to prevent timing attacks.
  */
 export function verifyWorkerJwt(token: string): JwtPayload | null {
+  const signingKey = getSigningKeyOptional()
+  if (!signingKey) return null
+
   const parts = token.split('.')
   if (parts.length !== 3) return null
 
   const [headerB64, payloadB64, signatureB64] = parts
 
+  // Validate JWT header explicitly requires HS256 before trusting the token
+  let header: unknown
+  try {
+    header = JSON.parse(base64urlDecode(headerB64))
+  } catch {
+    return null
+  }
+  if (
+    !header ||
+    typeof header !== 'object' ||
+    (header as { alg?: unknown }).alg !== 'HS256'
+  ) {
+    return null
+  }
+
   // Verify signature
   const signingInput = `${headerB64}.${payloadB64}`
-  const expectedSig = createHmac('sha256', getSigningKey())
+  const expectedSig = createHmac('sha256', signingKey)
     .update(signingInput)
     .digest()
   const actualSig = Buffer.from(
@@ -81,11 +103,21 @@ export function verifyWorkerJwt(token: string): JwtPayload | null {
   if (expectedSig.length !== actualSig.length) return null
   if (!timingSafeEqual(expectedSig, actualSig)) return null
 
-  // Decode payload
+  // Decode & validate payload
   try {
-    const payload: JwtPayload = JSON.parse(base64urlDecode(payloadB64))
+    const parsed: unknown = JSON.parse(base64urlDecode(payloadB64))
+    if (!parsed || typeof parsed !== 'object') return null
+    const payload = parsed as Partial<JwtPayload>
+    if (
+      typeof payload.exp !== 'number' ||
+      !Number.isFinite(payload.exp) ||
+      typeof payload.session_id !== 'string' ||
+      payload.session_id.length === 0
+    ) {
+      return null
+    }
     if (payload.exp < Math.floor(Date.now() / 1000)) return null
-    return payload
+    return payload as JwtPayload
   } catch {
     return null
   }

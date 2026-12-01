@@ -1175,10 +1175,10 @@ export async function startBgManager(opts?: {
   await Promise.all(
     Object.entries(roster.workers).map(async ([short, entry]) => {
       let worker: BgWorker | null = null
+      const persistedPtyAuth = entry.ptySock
+        ? ptyAuthBySock.get(entry.ptySock)
+        : undefined
       try {
-        const persistedPtyAuth = entry.ptySock
-          ? ptyAuthBySock.get(entry.ptySock)
-          : undefined
         worker = await BgWorker.adopt(
           short,
           entry,
@@ -1199,7 +1199,7 @@ export async function startBgManager(opts?: {
         entry.ptySock &&
         (await isSocketAlive(entry.ptySock))
       ) {
-        worker = BgWorker.unverified(short, entry)
+        worker = BgWorker.unverified(short, entry, persistedPtyAuth)
       }
 
       if (worker) {

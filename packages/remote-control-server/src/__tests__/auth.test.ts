@@ -82,7 +82,11 @@ describe('JWT', () => {
   })
 
   afterAll(() => {
-    process.env.RCS_API_KEYS = originalKeys
+    if (originalKeys === undefined) {
+      delete process.env.RCS_API_KEYS
+    } else {
+      process.env.RCS_API_KEYS = originalKeys
+    }
   })
 
   describe('generateWorkerJwt', () => {
@@ -146,6 +150,61 @@ describe('JWT', () => {
       process.env.RCS_API_KEYS = 'wrong-key'
       expect(verifyWorkerJwt(token)).toBeNull()
       process.env.RCS_API_KEYS = 'jwt-test-secret'
+    })
+
+    test('returns null cleanly when RCS_API_KEYS is unset/empty', () => {
+      const token = generateWorkerJwt('ses_123', 3600)
+      delete process.env.RCS_API_KEYS
+      expect(verifyWorkerJwt(token)).toBeNull()
+      process.env.RCS_API_KEYS = ''
+      expect(verifyWorkerJwt(token)).toBeNull()
+      process.env.RCS_API_KEYS = 'jwt-test-secret'
+    })
+
+    test('rejects tokens with non-HS256 alg or missing/non-numeric exp', async () => {
+      const { createHmac } = await import('node:crypto')
+      const b64url = (v: unknown) =>
+        Buffer.from(JSON.stringify(v)).toString('base64url')
+      const sign = (header: unknown, payload: unknown) => {
+        const input = `${b64url(header)}.${b64url(payload)}`
+        const sig = createHmac('sha256', 'jwt-test-secret')
+          .update(input)
+          .digest('base64url')
+        return `${input}.${sig}`
+      }
+      const future = Math.floor(Date.now() / 1000) + 3600
+      // alg: none
+      expect(
+        verifyWorkerJwt(
+          sign(
+            { alg: 'none', typ: 'JWT' },
+            { session_id: 's1', role: 'worker', iat: future - 10, exp: future },
+          ),
+        ),
+      ).toBeNull()
+      // missing exp
+      expect(
+        verifyWorkerJwt(
+          sign(
+            { alg: 'HS256', typ: 'JWT' },
+            { session_id: 's1', role: 'worker', iat: future - 10 },
+          ),
+        ),
+      ).toBeNull()
+      // non-numeric exp
+      expect(
+        verifyWorkerJwt(
+          sign(
+            { alg: 'HS256', typ: 'JWT' },
+            {
+              session_id: 's1',
+              role: 'worker',
+              iat: future - 10,
+              exp: '9999999999',
+            },
+          ),
+        ),
+      ).toBeNull()
     })
   })
 })

@@ -519,11 +519,15 @@ async function readLastAssistantLine(
     // Read last 8KB of the file to find the last assistant message
     const fs = await import('fs')
     const fd = fs.openSync(transcriptPath, 'r')
-    const st = fs.fstatSync(fd)
-    const readSize = Math.min(8192, st.size)
-    const buf = Buffer.alloc(readSize)
-    fs.readSync(fd, buf, 0, readSize, Math.max(0, st.size - readSize))
-    fs.closeSync(fd)
+    let buf: Buffer
+    try {
+      const st = fs.fstatSync(fd)
+      const readSize = Math.min(8192, st.size)
+      buf = Buffer.alloc(readSize)
+      fs.readSync(fd, buf, 0, readSize, Math.max(0, st.size - readSize))
+    } finally {
+      fs.closeSync(fd)
+    }
 
     const lines = buf
       .toString('utf-8')
@@ -547,9 +551,13 @@ async function readLastAssistantLine(
             }
           }
         }
-      } catch {}
+      } catch {
+        // Skip malformed or truncated JSONL tail line
+      }
     }
-  } catch {}
+  } catch {
+    // Transcript file missing or unreadable — omit last-line preview
+  }
   return undefined
 }
 

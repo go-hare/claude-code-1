@@ -14,8 +14,8 @@
  */
 
 import { createConnection, createServer, type Server, type Socket } from 'net'
-import { mkdir, unlink } from 'fs/promises'
-import { dirname } from 'path'
+import { chmod, mkdir, unlink } from 'fs/promises'
+import { createRequire } from 'module'
 import {
   getControlSocketPath,
   getDaemonInstanceDir,
@@ -24,6 +24,7 @@ import {
 } from './bgWorker.js'
 import { jsonParse, jsonStringify } from '../utils/slowOperations.js'
 import { logEvent } from '../services/analytics/index.js'
+import { logForDebugging } from '../utils/debug.js'
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -191,7 +192,15 @@ export async function startControlSocket(
         server.once('error', onErr)
         server.listen(socketPath, () => {
           server.removeListener('error', onErr)
-          resolve()
+          if (process.platform !== 'win32') {
+            void chmod(socketPath, 0o600)
+              .catch(() => {
+                // Best-effort permission tightening; parent dir is already 0o700
+              })
+              .finally(resolve)
+          } else {
+            resolve()
+          }
         })
       })
       bindSettled = true
@@ -279,14 +288,140 @@ async function probeControlSocketLive(
 // Peer UID validation — official VG4
 // ---------------------------------------------------------------------------
 
-function validatePeerUid(socket: Socket): string | null {
+type PeerUidBackend =
+  | {
+      kind: 'darwin'
+      getpeereid: (fd: number, euid: Uint32Array, egid: Uint32Array) => number
+    }
+  | {
+      kind: 'linux'
+      getsockopt: (
+        fd: number,
+        level: number,
+        optname: number,
+        optval: Uint32Array,
+        optlen: Uint32Array,
+      ) => number
+    }
+  | { kind: 'unavailable' }
+
+let cachedPeerUidBackend: PeerUidBackend | undefined
+let peerUidFallbackLogged = false
+
+function loadPeerUidBackend(): PeerUidBackend {
+  if (cachedPeerUidBackend !== undefined) return cachedPeerUidBackend
+  if (process.platform !== 'darwin' && process.platform !== 'linux') {
+    cachedPeerUidBackend = { kind: 'unavailable' }
+    return cachedPeerUidBackend
+  }
+  try {
+    const req = createRequire(import.meta.url)
+    const ffi = req('bun:ffi') as typeof import('bun:ffi')
+    if (process.platform === 'darwin') {
+      const lib = ffi.dlopen('/usr/lib/libSystem.B.dylib', {
+        getpeereid: { args: ['i32', 'ptr', 'ptr'], returns: 'i32' },
+      })
+      cachedPeerUidBackend = {
+        kind: 'darwin',
+        getpeereid: lib.symbols.getpeereid as unknown as (
+          fd: number,
+          euid: Uint32Array,
+          egid: Uint32Array,
+        ) => number,
+      }
+      return cachedPeerUidBackend
+    }
+    if (process.arch === 'x64' || process.arch === 'arm64') {
+      const candidates = [
+        'libc.so.6',
+        process.arch === 'arm64'
+          ? 'libc.musl-aarch64.so.1'
+          : 'libc.musl-x86_64.so.1',
+      ]
+      for (const libName of candidates) {
+        try {
+          const lib = ffi.dlopen(libName, {
+            getsockopt: {
+              args: ['i32', 'i32', 'i32', 'ptr', 'ptr'],
+              returns: 'i32',
+            },
+          })
+          cachedPeerUidBackend = {
+            kind: 'linux',
+            getsockopt: lib.symbols.getsockopt as unknown as (
+              fd: number,
+              level: number,
+              optname: number,
+              optval: Uint32Array,
+              optlen: Uint32Array,
+            ) => number,
+          }
+          return cachedPeerUidBackend
+        } catch {
+          // Try next libc candidate
+        }
+      }
+    }
+  } catch {
+    // bun:ffi unavailable (e.g., Node.js runtime); fall back to 0o700 dir + 0o600 socket perms.
+  }
+  cachedPeerUidBackend = { kind: 'unavailable' }
+  return cachedPeerUidBackend
+}
+
+function getSocketFd(socket: Socket): number | null {
+  const rec = socket as unknown as { _handle?: { fd?: unknown } }
+  const fd = rec._handle?.fd
+  return typeof fd === 'number' && Number.isInteger(fd) && fd >= 0 ? fd : null
+}
+
+/**
+ * Query the kernel peer effective UID of an accepted Unix domain socket via
+ * `getpeereid(2)` (macOS) or `SO_PEERCRED` (Linux x64/arm64) when `bun:ffi` is
+ * available. Returns `null` on Windows, under Node.js without `bun:ffi`, or if
+ * the underlying fd cannot be inspected.
+ */
+export function getUnixPeerUid(socket: Socket): number | null {
+  const fd = getSocketFd(socket)
+  if (fd === null) return null
+  const backend = loadPeerUidBackend()
+  if (backend.kind === 'darwin') {
+    const euid = new Uint32Array(1)
+    const egid = new Uint32Array(1)
+    return backend.getpeereid(fd, euid, egid) === 0 ? (euid[0] ?? null) : null
+  }
+  if (backend.kind === 'linux') {
+    // Linux x86_64 / arm64: SOL_SOCKET = 1, SO_PEERCRED = 17,
+    // struct ucred { pid_t pid; uid_t uid; gid_t gid; } (12 bytes).
+    const ucred = new Uint32Array(3)
+    const len = new Uint32Array([12])
+    return backend.getsockopt(fd, 1, 17, ucred, len) === 0 && (len[0] ?? 0) >= 8
+      ? (ucred[1] ?? null)
+      : null
+  }
+  if (!peerUidFallbackLogged) {
+    peerUidFallbackLogged = true
+    logForDebugging(
+      '[daemon] control socket peer UID check unavailable on this runtime/platform; relying on 0o700 dir + 0o600 socket permissions',
+    )
+  }
+  return null
+}
+
+export function validatePeerUid(
+  socket: Socket,
+  readPeerUid: (sock: Socket) => number | null = getUnixPeerUid,
+): string | null {
   const myUid = process.getuid?.()
   if (myUid == null) return null
 
-  // Node.js doesn't expose SO_PEERCRED directly, but on Linux/macOS
-  // the socket object may have a remoteFamily. For Unix domain sockets,
-  // we rely on directory permissions (0o700) for security.
-  // The official code uses a native binding; we skip this check gracefully.
+  const peerUid = readPeerUid(socket)
+  if (peerUid === null) {
+    return null
+  }
+  if (peerUid !== myUid) {
+    return `peer uid ${peerUid} does not match daemon uid ${myUid}`
+  }
   return null
 }
 
