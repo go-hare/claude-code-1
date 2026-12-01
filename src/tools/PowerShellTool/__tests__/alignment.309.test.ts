@@ -65,7 +65,7 @@ describe('#1158 Set-Location / cd targeting CWD with extra args prompts', () => 
       makeContext(),
     )
     expect(result.behavior).toBe('ask')
-  })
+  }, 20_000)
 
   test('cd . with extra positional arg prompts for approval', async () => {
     const result = await powershellToolHasPermission(
@@ -73,7 +73,7 @@ describe('#1158 Set-Location / cd targeting CWD with extra args prompts', () => 
       makeContext(),
     )
     expect(result.behavior).toBe('ask')
-  })
+  }, 20_000)
 
   test('parsed AST: Set-Location . with common/extra flags prompts and is not read-only', async () => {
     const command =

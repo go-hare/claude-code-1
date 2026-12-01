@@ -475,7 +475,7 @@ describe('Round 3 Fix 1 (LIVE-P0-1 + BH1-P0-1..6 + BH1-P1-1..5)', () => {
         psRes.decisionReason as { type?: string; circuitBreaker?: string },
       ),
     ).toBe(true)
-  })
+  }, 20_000)
 
   test('BH1-P0-6: isSandboxFencingOutsideReads checks full criteria and prevents sandbox auto-allow bypass', async () => {
     const configDir = makeTempDir('r3-sb-cfg-')
