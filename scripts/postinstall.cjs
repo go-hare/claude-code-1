@@ -123,7 +123,7 @@ function proxyEnvSet() {
 function tryPowerShellDownload(url, dest) {
   const u = url.replace(/'/g, "''")
   const d = dest.replace(/'/g, "''")
-  const cmd = `Invoke-WebRequest -Uri '${u}' -OutFile '${d}' -UseBasicParsing`
+  const cmd = `Invoke-WebRequest -Uri '${u}' -OutFile '${d}' -UseBasicParsing -TimeoutSec 30`
   const result = spawnSync(
     'powershell.exe',
     [
@@ -134,7 +134,7 @@ function tryPowerShellDownload(url, dest) {
       '-Command',
       cmd,
     ],
-    { stdio: 'pipe', windowsHide: true },
+    { stdio: 'pipe', windowsHide: true, timeout: 35_000 },
   )
   return result.status === 0 && existsSync(dest) && statSync(dest).size > 0
 }
@@ -143,18 +143,7 @@ function tryCurlDownload(url, dest) {
   const curl = process.platform === 'win32' ? 'curl.exe' : 'curl'
   const result = spawnSync(
     curl,
-    [
-      '-fsSL',
-      '-L',
-      '--fail',
-      '--connect-timeout',
-      '15',
-      '--max-time',
-      '30',
-      '-o',
-      dest,
-      url,
-    ],
+    ['-fsSL', '--connect-timeout', '15', '--max-time', '30', '-o', dest, url],
     {
       stdio: 'pipe',
       windowsHide: true,

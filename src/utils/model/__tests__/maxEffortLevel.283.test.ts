@@ -36,13 +36,18 @@ const { formatOrgEffortExceedMessage } = await import('../../effort.js')
 describe('maxEffortLevel densable 2.1.283', () => {
   test('settings cap applies on every provider including Bedrock', () => {
     sources = { userSettings: { maxEffortLevel: 'medium' } }
+    const origBedrock = process.env.CLAUDE_CODE_USE_BEDROCK
     process.env.CLAUDE_CODE_USE_BEDROCK = '1'
     try {
       expect(getSettingsMaxEffortLevel('claude-opus-5-5')).toBe('medium')
       expect(getCombinedMaxEffortLevel('claude-opus-5-5')).toBe('medium')
       expect(clampEffortToOrgLimit('xhigh', 'claude-opus-5-5')).toBe('medium')
     } finally {
-      delete process.env.CLAUDE_CODE_USE_BEDROCK
+      if (origBedrock === undefined) {
+        delete process.env.CLAUDE_CODE_USE_BEDROCK
+      } else {
+        process.env.CLAUDE_CODE_USE_BEDROCK = origBedrock
+      }
     }
   })
 

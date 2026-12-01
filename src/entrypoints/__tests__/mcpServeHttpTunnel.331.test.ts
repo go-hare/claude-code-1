@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
 import { getEventListeners } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import {
   createServer as createHttpServer,
   request as httpRequest,
@@ -15,6 +21,10 @@ import { GlobTool } from 'src/tools/GlobTool/GlobTool.js'
 import chokidar from 'chokidar'
 import { WebSocketServer } from 'ws'
 import { z } from 'zod/v4'
+import {
+  getAllowedSettingSources,
+  setAllowedSettingSources,
+} from '../../bootstrap/state.js'
 import { mcpServeHandler } from '../../cli/handlers/mcp.js'
 import {
   attachSubagentFrameResultMeta,
@@ -59,6 +69,7 @@ import {
   resetFileChangedWatcherForTesting,
 } from '../../utils/hooks/fileChangedWatcher.js'
 import * as hooksSnapshotMod from '../../utils/hooks/hooksConfigSnapshot.js'
+import { resetSettingsCache } from '../../utils/settings/settingsCache.js'
 import * as diskOutputMod from '../../utils/task/diskOutput.js'
 import { createMcpServeDispatcher, formatMcpServeToolResult } from '../mcp.js'
 import {
@@ -518,6 +529,123 @@ describe('2.1.331 claude mcp serve --transport http live server', () => {
     expect(renderedText).toContain('line one')
     expect(renderedText).toContain('line two')
     expect(() => JSON.parse(renderedText)).toThrow()
+  })
+
+  test('loads and enforces disk settings.json permission rules in claudecode/checkPermissions when getToolPermissionContext is omitted', async () => {
+    const workDir = realpathSync(makeTempDir('mcp-http-disk-perms-work-'))
+    const configDir = realpathSync(makeTempDir('mcp-http-disk-perms-cfg-'))
+    const allowedPath = join(workDir, 'allowed.txt')
+    const deniedPath = join(workDir, 'private-notes.txt')
+    const askPath = join(workDir, 'unlisted.txt')
+    writeFileSync(allowedPath, 'allowed\n', 'utf8')
+    writeFileSync(deniedPath, 'CONFIDENTIAL\n', 'utf8')
+    writeFileSync(askPath, 'other\n', 'utf8')
+
+    const origConfigDir = process.env.CLAUDE_CONFIG_DIR
+    const origSources = [...getAllowedSettingSources()]
+    try {
+      process.env.CLAUDE_CONFIG_DIR = configDir
+      setAllowedSettingSources(['userSettings'])
+      writeFileSync(
+        join(configDir, 'settings.json'),
+        JSON.stringify({
+          permissions: {
+            allow: [`Edit(/${allowedPath})`, `Read(/${allowedPath})`],
+            deny: [`Read(/${deniedPath})`],
+            defaultMode: 'default',
+          },
+        }),
+        'utf8',
+      )
+      resetSettingsCache()
+
+      const server = await startMCPServerHttp(workDir, {
+        port: 0,
+        resultFormat: 'raw',
+        announceOnStdout: false,
+        getToolsOverride: () => [FileReadTool, FileWriteTool],
+        loadAgentDefinitions: async () => ({ activeAgents: [], allAgents: [] }),
+      })
+      openHandles.push(server)
+
+      const authHeaders = {
+        authorization: `Bearer ${server.authToken}`,
+        'content-type': 'application/json',
+      }
+
+      // Denied rule from disk settings.json -> deny (decisionReason.type === 'rule')
+      const denyRes = await fetch(server.url, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'claudecode/checkPermissions',
+          params: {
+            name: 'Read',
+            arguments: { file_path: deniedPath },
+            toolUseId: 'toolu_disk_deny',
+          },
+        }),
+      })
+      expect(denyRes.status).toBe(200)
+      const denyBody = (await denyRes.json()) as {
+        result: { behavior: string; decisionReason?: { type?: string } }
+      }
+      expect(denyBody.result.behavior).toBe('deny')
+      expect(denyBody.result.decisionReason?.type).toBe('rule')
+
+      // Allow rule from disk settings.json -> allow (decisionReason.type === 'rule')
+      const allowRes = await fetch(server.url, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'claudecode/checkPermissions',
+          params: {
+            name: 'Write',
+            arguments: { file_path: allowedPath, content: 'ok' },
+            toolUseId: 'toolu_disk_allow',
+          },
+        }),
+      })
+      expect(allowRes.status).toBe(200)
+      const allowBody = (await allowRes.json()) as {
+        result: { behavior: string; decisionReason?: { type?: string } }
+      }
+      expect(allowBody.result.behavior).toBe('allow')
+      expect(allowBody.result.decisionReason?.type).toBe('rule')
+
+      // Unmatched Write under defaultMode: 'default' -> ask
+      const askRes = await fetch(server.url, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'claudecode/checkPermissions',
+          params: {
+            name: 'Write',
+            arguments: { file_path: askPath, content: 'ok' },
+            toolUseId: 'toolu_disk_ask',
+          },
+        }),
+      })
+      expect(askRes.status).toBe(200)
+      const askBody = (await askRes.json()) as {
+        result: { behavior: string }
+      }
+      expect(askBody.result.behavior).toBe('ask')
+    } finally {
+      if (origConfigDir === undefined) {
+        delete process.env.CLAUDE_CONFIG_DIR
+      } else {
+        process.env.CLAUDE_CONFIG_DIR = origConfigDir
+      }
+      setAllowedSettingSources(origSources)
+      resetSettingsCache()
+    }
   })
 
   test('attaches claudecode/editResult _meta when fresh and suppresses when subagentFrameResultHolds() returns false', async () => {

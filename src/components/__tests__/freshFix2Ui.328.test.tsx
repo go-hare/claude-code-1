@@ -83,6 +83,16 @@ function makeApp(bundleId: string, displayName: string, isSentinel = false): Res
   };
 }
 
+async function waitForCondition(predicate: () => boolean, description: string, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for: ${description}`);
+    }
+    await new Promise(r => setTimeout(r, 10));
+  }
+}
+
 describe('Fresh Fix 2 — UI B Regressions', () => {
   const unmounts: Array<() => void> = [];
 
@@ -278,18 +288,25 @@ describe('Fresh Fix 2 — UI B Regressions', () => {
       // After settle window expires, Enter submits the option navigated to during the settle window
       await new Promise(r => setTimeout(r, CONFIRM_SELECT_ARM_MS + 60));
       stdin.write('\r');
-      await new Promise(r => setTimeout(r, 40));
+      await waitForCondition(() => answers.length > 0, 'AutoDefaultNudgeDialog submit after arming window');
       expect(answers).toEqual(['declined']);
     }
 
     // 2. Bracketed paste captured into stray draft and locks Enter until navigation
     {
-      const { stdin, stdout } = makeTtyPair();
+      const { stdin, stdout, getOutput, clearOutput } = makeTtyPair();
       const answers: string[] = [];
+      let mounted = false;
+      function NudgeHarness(): React.ReactNode {
+        React.useEffect(() => {
+          mounted = true;
+        }, []);
+        return <AutoDefaultNudgeDialog currentMode="default" onAnswer={r => answers.push(r)} />;
+      }
       const instance = await render(
         <AppStateProvider>
           <KeybindingSetup>
-            <AutoDefaultNudgeDialog currentMode="default" onAnswer={r => answers.push(r)} />
+            <NudgeHarness />
           </KeybindingSetup>
         </AppStateProvider>,
         {
@@ -299,10 +316,18 @@ describe('Fresh Fix 2 — UI B Regressions', () => {
         },
       );
       unmounts.push(() => instance.unmount());
+      await waitForCondition(
+        () => mounted && stripAnsi(getOutput()).includes('Make auto mode your default permission mode?'),
+        'AutoDefaultNudgeDialog mount and initial render',
+      );
       await new Promise(r => setTimeout(r, CONFIRM_SELECT_ARM_MS + 60));
 
+      clearOutput();
       stdin.write('\x1b[200~pasted prompt\x1b[201~');
-      await new Promise(r => setTimeout(r, 40));
+      await waitForCondition(
+        () => stripAnsi(getOutput()).includes('pasted prompt'),
+        'AutoDefaultNudgeDialog paste capture render',
+      );
 
       // Enter is locked after paste
       stdin.write('\r');
@@ -310,10 +335,11 @@ describe('Fresh Fix 2 — UI B Regressions', () => {
       expect(answers).toEqual([]);
 
       // Down arrow unlocks Enter; Enter commits 'declined' and flushes pasted draft
+      clearOutput();
       stdin.write('\x1b[B');
-      await new Promise(r => setTimeout(r, 30));
+      await waitForCondition(() => getOutput().length > 0, 'AutoDefaultNudgeDialog navigation redraw after Down arrow');
       stdin.write('\r');
-      await new Promise(r => setTimeout(r, 40));
+      await waitForCondition(() => answers.length > 0, 'AutoDefaultNudgeDialog submit after Down unlock');
       expect(answers).toEqual(['declined']);
       expect(consumePendingAutoDefaultNudgeDraft()).toBe('pasted prompt');
     }
@@ -322,24 +348,24 @@ describe('Fresh Fix 2 — UI B Regressions', () => {
   test('B-P1-4 & B-P1-5: ApiKeyStep paste moves cursor to end, and isDisabled blocks submit/cancel during isCheckingSecret', async () => {
     // 1. Paste sets cursorOffset to trimmed.length so subsequent typing appends at the end
     {
-      const { stdin, stdout } = makeTtyPair();
+      const { stdin, stdout, getOutput } = makeTtyPair();
       const submitted: Array<unknown> = [];
-      let latestKey = '';
-      const waitForCondition = async (predicate: () => boolean, timeoutMs = 1500) => {
-        const deadline = Date.now() + timeoutMs;
-        while (!predicate() && Date.now() < deadline) {
-          await new Promise(r => setTimeout(r, 10));
-        }
-      };
+      let mounted = false;
+      let committedKey = '';
       function Harness(): React.ReactNode {
         const [key, setKey] = React.useState('');
+        React.useEffect(() => {
+          mounted = true;
+        }, []);
+        React.useEffect(() => {
+          committedKey = key;
+        }, [key]);
         return (
           <ApiKeyStep
             existingApiKey={null}
             useExistingKey={false}
             apiKeyOrOAuthToken={key}
             onApiKeyChange={next => {
-              latestKey = next;
               setKey(next);
             }}
             onToggleUseExistingKey={() => {}}
@@ -360,39 +386,51 @@ describe('Fresh Fix 2 — UI B Regressions', () => {
         },
       );
       unmounts.push(() => instance.unmount());
-      await new Promise(r => setTimeout(r, 30));
+      await waitForCondition(
+        () => mounted && stripAnsi(getOutput()).includes('Install GitHub App'),
+        'ApiKeyStep mount and initial render',
+      );
 
       stdin.write('\x1b[200~  sk-ant-123  \x1b[201~');
-      await waitForCondition(() => latestKey === 'sk-ant-123');
+      await waitForCondition(() => committedKey === 'sk-ant-123', 'ApiKeyStep pasted key React commit');
       stdin.write('X');
-      await waitForCondition(() => latestKey === 'sk-ant-123X');
+      await waitForCondition(() => committedKey === 'sk-ant-123X', 'ApiKeyStep appended X React commit');
       stdin.write('\r');
-      await waitForCondition(() => submitted.length > 0);
+      await waitForCondition(() => submitted.length > 0, 'ApiKeyStep submit after paste and append');
       expect(submitted).toEqual([{ selectedApiKeyOption: 'new', apiKeyOrOAuthToken: 'sk-ant-123X' }]);
     }
 
     // 2. isDisabled blocks submit and Esc while secret check is in flight
     {
-      const { stdin, stdout } = makeTtyPair();
+      const { stdin, stdout, getOutput } = makeTtyPair();
       let submitCount = 0;
       let cancelCount = 0;
+      let mounted = false;
+      function DisabledHarness(): React.ReactNode {
+        React.useEffect(() => {
+          mounted = true;
+        }, []);
+        return (
+          <ApiKeyStep
+            existingApiKey="sk-ant-existing"
+            useExistingKey={true}
+            apiKeyOrOAuthToken=""
+            onApiKeyChange={() => {}}
+            onToggleUseExistingKey={() => {}}
+            onSubmit={() => {
+              submitCount += 1;
+            }}
+            onCancel={() => {
+              cancelCount += 1;
+            }}
+            isDisabled={true}
+          />
+        );
+      }
       const instance = await render(
         <AppStateProvider>
           <KeybindingSetup>
-            <ApiKeyStep
-              existingApiKey="sk-ant-existing"
-              useExistingKey={true}
-              apiKeyOrOAuthToken=""
-              onApiKeyChange={() => {}}
-              onToggleUseExistingKey={() => {}}
-              onSubmit={() => {
-                submitCount += 1;
-              }}
-              onCancel={() => {
-                cancelCount += 1;
-              }}
-              isDisabled={true}
-            />
+            <DisabledHarness />
           </KeybindingSetup>
         </AppStateProvider>,
         {
@@ -402,7 +440,10 @@ describe('Fresh Fix 2 — UI B Regressions', () => {
         },
       );
       unmounts.push(() => instance.unmount());
-      await new Promise(r => setTimeout(r, 30));
+      await waitForCondition(
+        () => mounted && stripAnsi(getOutput()).includes('Install GitHub App'),
+        'disabled ApiKeyStep mount and initial render',
+      );
 
       stdin.write('\r');
       await new Promise(r => setTimeout(r, 30));

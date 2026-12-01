@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import {
   ATLAS_KEY_THRESHOLD,
   ATLAS_RESET_OSC,
@@ -14,6 +14,10 @@ import {
   setAtlasTrackingEnabled,
   trackAtlasKey,
 } from '../xtermAtlas.js'
+
+beforeEach(() => {
+  _resetXtermAtlasForTesting()
+})
 
 afterEach(() => {
   _resetXtermAtlasForTesting()

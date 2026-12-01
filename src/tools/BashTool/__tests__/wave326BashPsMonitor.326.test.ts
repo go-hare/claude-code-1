@@ -508,6 +508,7 @@ describe('Wave 326 Group 1 — Bash, PowerShell, Worktree, Shell & Monitor', () 
     expect(shellQuoteCompletionPath('plain.txt ')).toBe('plain.txt ')
 
     // #244 snapshot head-start tracks timestamp and invalidates after >20s
+    resetBashSnapshotHeadStartForTesting()
     let fakeNow = 10_000
     startBashSnapshotHeadStart(() => fakeNow)
     expect(getBashSnapshotHeadStartState().snapshotStartedAheadAt).toBe(10_000)

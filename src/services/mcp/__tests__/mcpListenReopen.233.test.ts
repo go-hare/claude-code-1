@@ -12,6 +12,7 @@ import {
 } from 'bun:test'
 import * as realGrowthbook from 'src/services/analytics/growthbook.js'
 import * as realAnalytics from 'src/services/analytics/index.js'
+import * as realDebug from 'src/utils/debug.js'
 import {
   analyticsMock,
   pushAnalyticsLogEvent,
@@ -25,6 +26,7 @@ import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
 const growthbookSnap = snapshotModuleExports(realGrowthbook)
 const analyticsSnap = snapshotModuleExports(realAnalytics)
+const debugSnap = snapshotModuleExports(realDebug)
 
 mock.module('src/services/analytics/growthbook.ts', growthbookMock)
 mock.module('src/services/analytics/growthbook.js', growthbookMock)
@@ -84,6 +86,12 @@ afterAll(() => {
   }))
   mock.module('src/services/analytics/index.js', () => ({
     ...analyticsSnap,
+  }))
+  mock.module('src/utils/debug.ts', () => ({
+    ...debugSnap,
+  }))
+  mock.module('src/utils/debug.js', () => ({
+    ...debugSnap,
   }))
 })
 

@@ -375,18 +375,19 @@ describe('waitAsyncLaneLinger (2.1.328)', () => {
         return () => listeners.delete(fn)
       },
       signal: ac.signal,
-      debounceMs: 40,
-      maxWaitMs: 100,
+      debounceMs: 150,
+      maxWaitMs: 400,
     })
 
-    // Repeatedly trigger news every 20ms so debounce keeps resetting until maxWaitMs
-    // (without maxWaitMs capping, this interval would keep delaying resolution forever)
+    // Repeatedly trigger news every 40ms so the 150ms debounce keeps resetting
+    // until maxWaitMs (400ms) caps it (without maxWaitMs capping, this interval
+    // would delay resolution forever).
     let ticks = 0
     const interval = setInterval(() => {
       ticks += 1
       news = true
       for (const fn of listeners) fn()
-    }, 20)
+    }, 40)
 
     try {
       await p
@@ -394,11 +395,12 @@ describe('waitAsyncLaneLinger (2.1.328)', () => {
       clearInterval(interval)
     }
     const elapsed = Date.now() - start
-    expect(ticks).toBeGreaterThanOrEqual(2)
-    expect(elapsed).toBeGreaterThanOrEqual(80)
-    // Generous ceiling for 2-vCPU CI GC/scheduler pauses while still proving
-    // maxWaitMs capped the wait instead of extending indefinitely
-    expect(elapsed).toBeLessThan(2_000)
+    expect(ticks).toBeGreaterThanOrEqual(3)
+    // Proves wait was not cut short at the initial 150ms debounce (> 2.3x debounceMs)
+    expect(elapsed).toBeGreaterThanOrEqual(350)
+    // 3.75x maxWaitMs ceiling: well below the 3,000ms default ASYNC_LANE_MAX_WAIT_MS
+    // while still absorbing 2-vCPU CI scheduler/GC jitter
+    expect(elapsed).toBeLessThan(1_500)
   })
 
   test('resolves immediately when signal aborts or settled + nothingToLingerFor', async () => {

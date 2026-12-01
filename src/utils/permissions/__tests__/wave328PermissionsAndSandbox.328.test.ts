@@ -480,12 +480,16 @@ describe('Wave 327-328 Permissions, Sandbox, Files & SecretScanner', () => {
     const origCheckDeps = BaseSandboxManager.checkDependencies
     const origIsSupported = BaseSandboxManager.isSupportedPlatform
     const origReset = BaseSandboxManager.reset
-    BaseSandboxManager.checkDependencies = () => ({ errors: [], warnings: [] })
-    BaseSandboxManager.isSupportedPlatform = () => true
-    BaseSandboxManager.reset = async () => {}
-    await SandboxManager.reset()
 
     try {
+      BaseSandboxManager.checkDependencies = () => ({
+        errors: [],
+        warnings: [],
+      })
+      BaseSandboxManager.isSupportedPlatform = () => true
+      BaseSandboxManager.reset = async () => {}
+      await SandboxManager.reset()
+
       const configDir = makeTempDir('wave328-sbx-fail-')
       setEnv('CLAUDE_CONFIG_DIR', configDir)
       setAllowedSettingSources(['userSettings'])

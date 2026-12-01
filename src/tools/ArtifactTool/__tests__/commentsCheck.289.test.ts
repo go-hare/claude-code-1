@@ -2,7 +2,15 @@
  * densable 2.1.289 Artifact comments checkPermissions — hosted subset.
  * Gold @210871235: a_/qR deny, Fee AE/Ow, md+Tu+dD, K_/k7/T7/Xle/zen. jAr KEEP.
  */
-import { afterAll, afterEach, describe, expect, mock, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from 'bun:test'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import * as realGrowthbook from '../../../services/analytics/growthbook.js'
 import { getEmptyToolPermissionContext } from '../../../Tool.js'
@@ -49,6 +57,14 @@ function clearCoworkEnv(): void {
   delete process.env.CLAUDE_CODE_CHILD_SESSION
   delete process.env.CLAUDECODE
 }
+
+beforeEach(() => {
+  delete process.env.CLAUDE_CODE_ARTIFACT_FIVE_CLASS_ASKS
+  clearCoworkEnv()
+  for (const key of Object.keys(flags)) delete flags[key]
+  resetConsentStateForTests()
+  resetArtifactAutoReactStoreForTests()
+})
 
 afterEach(() => {
   delete process.env.CLAUDE_CODE_ARTIFACT_FIVE_CLASS_ASKS

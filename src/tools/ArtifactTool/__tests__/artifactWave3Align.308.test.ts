@@ -2,7 +2,7 @@ import { createHash } from 'crypto'
 import { mkdtempSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { beforeEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import {
   ArtifactTool,
   classifyConflictResendUiMessage,
@@ -83,6 +83,10 @@ describe('Wave 3 #906 ArtifactTool optimistic-concurrency retry-prompt distincti
 
 describe('Wave 3 #1152 ArtifactTool pathPins, overwrite_unread, and force schema', () => {
   beforeEach(() => {
+    resetArtifactAutoReactStoreForTests()
+  })
+
+  afterEach(() => {
     resetArtifactAutoReactStoreForTests()
   })
 

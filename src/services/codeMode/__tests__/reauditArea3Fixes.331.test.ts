@@ -624,34 +624,35 @@ describe('Re-Audit Area 3 Fixes (All 12 Verified Findings)', () => {
           invokeTool: async () => ({}),
         })
 
-        // Wait 900ms inside a tool call on a 1200ms script, then spin:
-        // clamped turn gets remaining ~300ms (total ~1200ms), whereas an
-        // unclamped bug would grant a fresh 1200ms turn (post-resume >= 1200ms,
-        // total >= 2100ms).
+        // Wait 800ms inside a tool call on a 1300ms script, then spin:
+        // clamped turn gets remaining ~500ms (total ~1300ms), whereas an
+        // unclamped bug would grant a fresh 1300ms turn (post-resume >= 1300ms,
+        // total >= 2100ms). The 500ms buffer ensures the 800ms wait reliably
+        // completes before the script deadline even under 2-vCPU CI jitter.
         let resumeStartedAt: number | undefined
         const t0 = Date.now()
         const resumeRes = await executeCodeModeScript({
           code: 'await callTool("WaitTool", {}); while (true) {}',
-          timeoutMs: 1200,
+          timeoutMs: 1300,
           sessionKey,
           permissionMode: 'bypassPermissions',
           invokeTool: async () => {
-            await new Promise(resolve => setTimeout(resolve, 900))
+            await new Promise(resolve => setTimeout(resolve, 800))
             resumeStartedAt = Date.now()
             return { ok: true }
           },
         })
         const resumeFinishedAt = Date.now()
         expect(resumeRes.result).toContain(
-          'Code Mode script timed out after 1200ms',
+          'Code Mode script timed out after 1300ms',
         )
-        const postResumeElapsed =
-          resumeStartedAt !== undefined ? resumeFinishedAt - resumeStartedAt : 0
+        expect(resumeStartedAt).toBeDefined()
+        const postResumeElapsed = resumeFinishedAt - resumeStartedAt!
         expect(postResumeElapsed).toBeLessThan(1050)
-        expect(resumeFinishedAt - t0).toBeLessThan(2000)
+        expect(resumeFinishedAt - t0).toBeLessThan(2100)
 
-        // Timer callback firing at 900ms on a 1200ms script must also clamp its
-        // turn deadline to remaining ~300ms instead of a fresh 1200ms turn.
+        // Timer callback firing at 800ms on a 1300ms script must also clamp its
+        // turn deadline to remaining ~500ms instead of a fresh 1300ms turn.
         const t1 = Date.now()
         const timerRes = await executeCodeModeScript({
           code: `
@@ -659,23 +660,22 @@ describe('Re-Audit Area 3 Fixes (All 12 Verified Findings)', () => {
               setTimeout(() => {
                 console.log('TIMER_FIRED:' + Date.now());
                 while (true) {}
-              }, 900);
+              }, 800);
             });
           `,
-          timeoutMs: 1200,
+          timeoutMs: 1300,
           sessionKey,
           invokeTool: async () => ({}),
         })
         const timerFinishedAt = Date.now()
         expect(timerRes.result).toContain(
-          'Code Mode script timed out after 1200ms',
+          'Code Mode script timed out after 1300ms',
         )
         const firedMatch = timerRes.result.match(/TIMER_FIRED:(\d+)/)
-        if (firedMatch) {
-          const postTimerElapsed = timerFinishedAt - Number(firedMatch[1])
-          expect(postTimerElapsed).toBeLessThan(1050)
-        }
-        expect(timerFinishedAt - t1).toBeLessThan(2000)
+        expect(firedMatch).not.toBeNull()
+        const postTimerElapsed = timerFinishedAt - Number(firedMatch![1])
+        expect(postTimerElapsed).toBeLessThan(1050)
+        expect(timerFinishedAt - t1).toBeLessThan(2100)
       } finally {
         clearCodeModeVmSession(sessionKey)
       }
