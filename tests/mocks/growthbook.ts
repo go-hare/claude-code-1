@@ -106,5 +106,13 @@ export function growthbookMock() {
       value: applyGrowthbookFeatureGetters(n, d),
       source: 'fallback' as const,
     }),
+    getFeatureFlagsDisabledEnvVar: () =>
+      null as 'CLAUDE_CODE_DISABLE_FEATURE_FLAGS' | 'DISABLE_GROWTHBOOK' | null,
+    isDiskCacheReadableWhileDisabled: () => false,
+    growthbookFetch: async (
+      _input: string | URL | Request,
+      _init?: RequestInit,
+    ): Promise<Response> => new Response('{}', { status: 200 }),
+    configureGrowthBookFetchPolyfill: () => {},
   }
 }

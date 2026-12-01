@@ -8,23 +8,26 @@
  * 会**从总数里静默消失**，而不是显示为失败。即使导出齐全，被替换成假值也会让兄弟文件
  * 的断言错得莫名其妙。
  *
- * 本脚本找出所有「提供的导出少于真实导出」的 `mock.module` 工厂，并与 baseline 对比：
+ * 本脚本使用 TypeScript AST 扫描全部测试文件的 `mock.module` 调用（含
+ * `require.resolve(...)`、标识符工厂、`() => mockObj` / `() => fn()`、块体工厂、
+ * live namespace spread 与 `afterAll` 假还原检测），并与 baseline 对比：
  *
- *   - 出现 baseline 之外的新条目 → 退出码 1（拦住新增污染）
+ *   - 出现 `afterAll` 假还原（`fake-restore`）→ CRITICAL 错误，退出码 1
+ *   - 出现 baseline 之外的新部分 mock / live namespace spread → 退出码 1（拦住新增污染）
  *   - baseline 里的条目已被修好 → 只提示，不失败（修东西的人不该被罚）
  *
  * 修法：`import * as realX from '...'` + `snapshotModuleExports`（见 tests/mocks/settings.ts），
- * 然后 `mock.module(spec, () => ({ ...realXSnap, 只覆盖需要的 }))`。
- * 加 spread 不会弄坏污染者自己的测试 —— 新暴露的那些导出此前对它就是 undefined，
- * 它的代码路径从来没成功用过。
+ * 然后 `mock.module(spec, () => ({ ...realXSnap, 只覆盖需要的 }))`；
+ * `afterAll` 必须用 `() => ({ ...realXSnap })` 或 `restore*Mock` 还原，绝不能再传假 mock。
  *
  * 用法:
  *   bun scripts/check-partial-mocks.ts            # 人读的报告
  *   bun scripts/check-partial-mocks.ts --quiet    # 只在有问题时输出
- *   bun scripts/check-partial-mocks.ts --update    # 把当前结果写回 baseline
+ *   bun scripts/check-partial-mocks.ts --update   # 把当前部分 mock 结果写回 baseline
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
+import ts from 'typescript'
 
 const ROOT = process.cwd()
 const BASELINE_PATH = join(ROOT, 'scripts', 'partial-mocks-baseline.json')
@@ -33,11 +36,15 @@ const SCAN_ROOTS = ['src', 'packages', 'tests']
 const quiet = process.argv.includes('--quiet')
 const update = process.argv.includes('--update')
 
+type FindingKind = 'partial' | 'live-namespace' | 'fake-restore'
+
 type Finding = {
   /** 测试文件（仓库相对，正斜杠） */
   file: string
-  /** 被 mock 的模块（仓库相对，正斜杠） */
+  /** 被 mock 的模块（仓库相对，正斜杠；bare module 为原始 specifier） */
   target: string
+  /** 告警类别 */
+  kind: FindingKind
   /** 源码里写的 specifier，可能有多个写法指向同一模块 */
   specs: string[]
   provided: number
@@ -45,222 +52,8 @@ type Finding = {
   missing: string[]
 }
 
-// ── 收集测试文件 ──────────────────────────────────────────────────
-function walk(dir: string, out: string[] = []): string[] {
-  for (const name of readdirSync(dir)) {
-    if (name === 'node_modules' || name === 'dist' || name.startsWith('.')) {
-      continue
-    }
-    const p = join(dir, name)
-    if (statSync(p).isDirectory()) walk(p, out)
-    else if (/\.test\.tsx?$/.test(name)) out.push(p)
-  }
-  return out
-}
-
-// ── 提取对象字面量的顶层键 ────────────────────────────────────────
-/**
- * 从 `{` 开始扫到配对的 `}`，返回顶层键名。会跳过字符串/注释/嵌套结构。
- * 解析不出来（括号不配对等）返回 null —— 宁可漏报也不误报，因为这是构建闸门。
- */
-function topLevelKeys(src: string, openBrace: number): string[] | null {
-  const keys: string[] = []
-  let depth = 0
-  let atKeyPosition = true
-  let quote: string | null = null
-
-  for (let i = openBrace; i < src.length; i++) {
-    const c = src[i]!
-
-    if (quote) {
-      if (c === '\\') i++
-      else if (c === quote) quote = null
-      continue
-    }
-    if (c === '"' || c === "'" || c === '`') {
-      quote = c
-      continue
-    }
-    if (c === '/' && src[i + 1] === '/') {
-      const nl = src.indexOf('\n', i)
-      if (nl === -1) return null
-      i = nl
-      continue
-    }
-    if (c === '/' && src[i + 1] === '*') {
-      const end = src.indexOf('*/', i)
-      if (end === -1) return null
-      i = end + 1
-      continue
-    }
-
-    if (c === '{' || c === '(' || c === '[') {
-      depth++
-      if (depth === 1) atKeyPosition = true
-      continue
-    }
-    if (c === '}' || c === ')' || c === ']') {
-      depth--
-      if (depth === 0) return keys
-      if (depth < 0) return null
-      continue
-    }
-    if (depth !== 1) continue
-
-    if (c === ',') {
-      atKeyPosition = true
-      continue
-    }
-    if (!atKeyPosition || /\s/.test(c)) continue
-
-    if (c === '.') {
-      // spread：认为覆盖了剩余导出面
-      keys.push('...')
-      atKeyPosition = false
-      continue
-    }
-    const m = /^([A-Za-z_$][\w$]*)\s*[:,}]/.exec(src.slice(i))
-    if (m?.[1]) {
-      keys.push(m[1])
-      i += m[1].length - 1
-    }
-    atKeyPosition = false
-  }
-  return null
-}
-
-// ── specifier → 文件路径 ──────────────────────────────────────────
-function resolveSpec(spec: string, fromFile: string): string | null {
-  let base: string
-  if (spec.startsWith('.')) {
-    base = resolve(dirname(fromFile), spec)
-  } else if (SCAN_ROOTS.some(r => spec.startsWith(`${r}/`))) {
-    base = resolve(ROOT, spec)
-  } else {
-    return null // bare module（bun:bundle / axios / ...）不在体检范围
-  }
-
-  const stripped = base.replace(/\.(js|ts|tsx)$/, '')
-  for (const ext of ['.ts', '.tsx', '.js', '/index.ts', '/index.tsx']) {
-    const p = stripped + ext
-    if (existsSync(p) && statSync(p).isFile()) return p
-  }
-  if (existsSync(base) && statSync(base).isFile()) return base
-  return null
-}
-
-const realExportCache = new Map<string, string[] | null>()
-async function realExports(path: string): Promise<string[] | null> {
-  const cached = realExportCache.get(path)
-  if (cached !== undefined) return cached
-  let names: string[] | null = null
-  try {
-    const mod = (await import(path)) as Record<string, unknown>
-    names = Object.keys(mod).filter(k => k !== 'default' && k !== '__esModule')
-  } catch {
-    // 真实模块 import 不起来（缺 build define、需要 mock 的副作用等）：跳过而非误报
-    names = null
-  }
-  realExportCache.set(path, names)
-  return names
-}
-
-const rel = (p: string) => relative(ROOT, p).replace(/\\/g, '/')
-
-// ── 扫描 ──────────────────────────────────────────────────────────
-const files = SCAN_ROOTS.flatMap(r =>
-  existsSync(join(ROOT, r)) ? walk(join(ROOT, r)) : [],
-)
-
-/** key = `${file}\u0000${target}`，同一对多次 mock 只记最严重的一次 */
-const byKey = new Map<string, Finding>()
-
-for (const file of files) {
-  const src = readFileSync(file, 'utf8')
-  const namespaceImports = new Set(
-    [...src.matchAll(/import\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from/g)].map(
-      m => m[1]!,
-    ),
-  )
-  const snapshotted = new Set(
-    [
-      ...src.matchAll(
-        /snapshot(?:ModuleExports|Exports)\(\s*([A-Za-z_$][\w$]*)\s*\)/g,
-      ),
-    ].map(m => m[1]!),
-  )
-  const re = /mock\.module\(\s*(['"])([^'"]+)\1\s*,/g
-  let m: RegExpExecArray | null
-
-  while ((m = re.exec(src))) {
-    const spec = m[2]!
-    const target = resolveSpec(spec, file)
-    if (!target) continue
-
-    const brace = src.indexOf('{', re.lastIndex)
-    if (brace === -1) continue
-
-    // 只认 `() => ({ ... })` 这种直接返回对象字面量的写法：
-    //   - `mock.module(spec, sharedMockObject)` 不是字面量（tests/mocks 的共享 mock，合规）
-    //   - `() => { return {...} }` 的第一个 `{` 是函数体，按对象字面量解析会得到零个键，
-    //     那是假阳性，而这是构建闸门，不能误伤
-    // 两个条件合起来正好区分：`{` 之前只能是空白/箭头/括号，且紧邻的必须是 `(`。
-    const between = src.slice(re.lastIndex, brace).replace(/\basync\b/g, '')
-    if (!/^[\s()=>]*$/.test(between)) continue
-    if (!/\(\s*$/.test(between)) continue
-
-    const keys = topLevelKeys(src, brace)
-    if (!keys) continue
-    if (keys.includes('...')) {
-      // 有 spread，导出面够了 —— 但要确认 spread 的是快照而不是 live namespace。
-      // `import * as realX` 的 binding 在 mock 注册后会指回 mock，直接 spread 它
-      // 会把 override 折进"还原"里，等于永久留下假实现。
-      const spread = /\{[\s\S]{0,600}?\}\s*\)/.exec(src.slice(brace))?.[0] ?? ''
-      for (const s of spread.matchAll(/\.\.\.\s*([A-Za-z_$][\w$]*)/g)) {
-        const name = s[1]!
-        if (!namespaceImports.has(name) || snapshotted.has(name)) continue
-        const key = `${rel(file)}\u0000${rel(target)}`
-        byKey.set(key, {
-          file: rel(file),
-          target: rel(target),
-          specs: [`spread of live namespace \`${name}\``],
-          provided: -1,
-          real: -1,
-          missing: [`${name} 未经 snapshotModuleExports 快照`],
-        })
-      }
-      continue
-    }
-
-    const real = await realExports(target)
-    if (!real) continue
-
-    const missing = real.filter(k => !keys.includes(k))
-    if (missing.length === 0) continue
-
-    const key = `${rel(file)}\u0000${rel(target)}`
-    const prev = byKey.get(key)
-    if (prev) {
-      if (!prev.specs.includes(spec)) prev.specs.push(spec)
-      if (missing.length > prev.missing.length) {
-        prev.provided = keys.length
-        prev.missing = missing
-      }
-      continue
-    }
-    byKey.set(key, {
-      file: rel(file),
-      target: rel(target),
-      specs: [spec],
-      provided: keys.length,
-      real: real.length,
-      missing,
-    })
-  }
-}
-
 // ── tests/mocks 里的共享工厂 ───────────────────────────────────────
-// 共享 mock 是 `mock.module(spec, sharedFn)` 的形式，上面的字面量扫描看不到它，
+// 共享 mock 是 `mock.module(spec, sharedFn)` 的形式，字面量扫描看不到它，
 // 但它污染面最大（一份不完整的共享 mock 会同时坑掉所有引用它的文件）。
 // 这些工厂必须从真实模块派生，手列导出必然漂移。
 const SHARED_MOCKS: ReadonlyArray<readonly [string, string, string]> = [
@@ -312,6 +105,680 @@ const SHARED_MOCKS: ReadonlyArray<readonly [string, string, string]> = [
   ],
 ]
 
+const SHARED_MOCK_EXPORT_NAMES = new Set(
+  SHARED_MOCKS.map(([, exportName]) => exportName),
+)
+
+// ── 收集测试文件 ──────────────────────────────────────────────────
+function walk(dir: string, out: string[] = []): string[] {
+  for (const name of readdirSync(dir)) {
+    if (name === 'node_modules' || name === 'dist' || name.startsWith('.')) {
+      continue
+    }
+    const p = join(dir, name)
+    if (statSync(p).isDirectory()) walk(p, out)
+    else if (/\.(test|spec)\.tsx?$/.test(name)) out.push(p)
+  }
+  return out
+}
+
+// ── specifier → 文件路径 ──────────────────────────────────────────
+function resolveSpec(spec: string, fromFile: string): string | null {
+  let base: string
+  if (spec.startsWith('.')) {
+    base = resolve(dirname(fromFile), spec)
+  } else if (SCAN_ROOTS.some(r => spec.startsWith(`${r}/`))) {
+    base = resolve(ROOT, spec)
+  } else {
+    return null // bare module（bun:bundle / axios / ...）不在导出面体检范围
+  }
+
+  const stripped = base.replace(/\.(m|c)?(js|jsx|ts|tsx)$/, '')
+  for (const ext of ['.ts', '.tsx', '.js', '.jsx', '/index.ts', '/index.tsx']) {
+    const p = stripped + ext
+    if (existsSync(p) && statSync(p).isFile()) return p
+  }
+  if (existsSync(base) && statSync(base).isFile()) return base
+  return null
+}
+
+const realExportCache = new Map<string, string[] | null>()
+async function realExports(path: string): Promise<string[] | null> {
+  const cached = realExportCache.get(path)
+  if (cached !== undefined) return cached
+  let names: string[] | null = null
+  try {
+    const mod = (await import(path)) as Record<string, unknown>
+    names = Object.keys(mod).filter(k => k !== 'default' && k !== '__esModule')
+  } catch {
+    // 真实模块 import 不起来（缺 build define、需要 mock 的副作用等）：跳过而非误报
+    names = null
+  }
+  realExportCache.set(path, names)
+  return names
+}
+
+const rel = (p: string) => relative(ROOT, p).replace(/\\/g, '/')
+
+// ── AST 工具函数 ──────────────────────────────────────────────────
+function unwrapExpr(expr: ts.Expression): ts.Expression {
+  let cur = expr
+  while (true) {
+    if (ts.isParenthesizedExpression(cur)) {
+      cur = cur.expression
+    } else if (ts.isAsExpression(cur)) {
+      cur = cur.expression
+    } else if (ts.isSatisfiesExpression(cur)) {
+      cur = cur.expression
+    } else if (ts.isTypeAssertionExpression(cur)) {
+      cur = cur.expression
+    } else if (ts.isNonNullExpression(cur)) {
+      cur = cur.expression
+    } else {
+      return cur
+    }
+  }
+}
+
+function isMockModuleCall(node: ts.Node): node is ts.CallExpression {
+  return (
+    ts.isCallExpression(node) &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    ts.isIdentifier(node.expression.expression) &&
+    node.expression.expression.text === 'mock' &&
+    node.expression.name.text === 'module'
+  )
+}
+
+function extractStringLiteral(expr: ts.Expression): string | null {
+  const u = unwrapExpr(expr)
+  if (ts.isStringLiteral(u) || ts.isNoSubstitutionTemplateLiteral(u)) {
+    return u.text
+  }
+  return null
+}
+
+/**
+ * 提取 `mock.module(arg0, ...)` 第一个参数的模块 specifier：
+ *   - 字符串字面量 / 无插值模板字符串
+ *   - `require.resolve('...')` / `import.meta.resolve('...')`
+ *   - 顶层 `const SPEC = '...'` 或 `const SPEC = require.resolve('...')`
+ */
+function extractModuleSpec(
+  arg: ts.Expression,
+  topVars: Map<string, ts.Expression>,
+  depth = 0,
+): string | null {
+  if (depth > 3) return null
+  const u = unwrapExpr(arg)
+  const direct = extractStringLiteral(u)
+  if (direct !== null) return direct
+
+  if (
+    ts.isCallExpression(u) &&
+    u.arguments.length >= 1 &&
+    ts.isPropertyAccessExpression(u.expression) &&
+    u.expression.name.text === 'resolve'
+  ) {
+    const recv = u.expression.expression
+    const isRequireResolve = ts.isIdentifier(recv) && recv.text === 'require'
+    const isImportMetaResolve =
+      ts.isMetaProperty(recv) &&
+      recv.keywordToken === ts.SyntaxKind.ImportKeyword
+    if (isRequireResolve || isImportMetaResolve) {
+      return extractModuleSpec(u.arguments[0]!, topVars, depth + 1)
+    }
+  }
+
+  if (ts.isIdentifier(u)) {
+    const init = topVars.get(u.text)
+    if (init) return extractModuleSpec(init, topVars, depth + 1)
+  }
+
+  return null
+}
+
+function collectBlockReturns(body: ts.Block): ts.Expression[] {
+  const rets: ts.Expression[] = []
+  const visit = (node: ts.Node): void => {
+    if (ts.isFunctionLike(node)) return
+    if (ts.isReturnStatement(node) && node.expression) {
+      rets.push(node.expression)
+    }
+    ts.forEachChild(node, visit)
+  }
+  ts.forEachChild(body, visit)
+  return rets
+}
+
+type ObjectLiteralInfo = {
+  hasSpread: boolean
+  spreadIdents: string[]
+  spreadCallIdents: string[]
+  keys: string[]
+}
+
+function extractObjectLiteralInfo(
+  obj: ts.ObjectLiteralExpression,
+): ObjectLiteralInfo | null {
+  let hasSpread = false
+  const spreadIdents: string[] = []
+  const spreadCallIdents: string[] = []
+  const keys: string[] = []
+
+  for (const prop of obj.properties) {
+    if (ts.isSpreadAssignment(prop)) {
+      hasSpread = true
+      const se = unwrapExpr(prop.expression)
+      if (ts.isIdentifier(se)) {
+        spreadIdents.push(se.text)
+      } else if (ts.isCallExpression(se) && ts.isIdentifier(se.expression)) {
+        spreadCallIdents.push(se.expression.text)
+      }
+    } else if (ts.isShorthandPropertyAssignment(prop)) {
+      keys.push(prop.name.text)
+    } else if (
+      ts.isPropertyAssignment(prop) ||
+      ts.isMethodDeclaration(prop) ||
+      ts.isGetAccessorDeclaration(prop) ||
+      ts.isSetAccessorDeclaration(prop)
+    ) {
+      if (
+        ts.isIdentifier(prop.name) ||
+        ts.isStringLiteral(prop.name) ||
+        ts.isNumericLiteral(prop.name)
+      ) {
+        keys.push(prop.name.text)
+      } else if (!hasSpread) {
+        // 计算属性键且无 spread：宁可跳过也不误报
+        return null
+      }
+    }
+  }
+
+  return { hasSpread, spreadIdents, spreadCallIdents, keys }
+}
+
+type FileSymbols = {
+  /** `import * as realX` 与 `const realX = await import(...)` 等 live namespace */
+  namespaceImports: Set<string>
+  /** 从 `tests/mocks/*` 导入的本地标识符 → 导出名 */
+  sharedMockImports: Map<string, string>
+  /** 已传给 `snapshotModuleExports(x)` / `snapshotExports(x)` 的标识符 */
+  snapshotted: Set<string>
+  /** `const xSnap = snapshotModuleExports(...)` 得到的快照变量 */
+  snapshotVars: Set<string>
+  /** 顶层 `const`/`let`/`var` 声明 */
+  topVars: Map<string, ts.Expression>
+  /** 顶层 `function` 声明 */
+  topFns: Map<string, ts.FunctionDeclaration>
+}
+
+function isSharedMockImportSpec(spec: string, fromFile: string): boolean {
+  if (/(?:^|\/)tests\/mocks\//.test(spec)) return true
+  if (spec.startsWith('.')) {
+    const resolved = rel(resolve(dirname(fromFile), spec))
+    if (resolved.startsWith('tests/mocks/')) return true
+  }
+  return false
+}
+
+function collectFileSymbols(sf: ts.SourceFile, filePath: string): FileSymbols {
+  const namespaceImports = new Set<string>()
+  const sharedMockImports = new Map<string, string>()
+  const snapshotted = new Set<string>()
+  const snapshotVars = new Set<string>()
+  const topVars = new Map<string, ts.Expression>()
+  const topFns = new Map<string, ts.FunctionDeclaration>()
+
+  for (const stmt of sf.statements) {
+    if (
+      ts.isImportDeclaration(stmt) &&
+      ts.isStringLiteral(stmt.moduleSpecifier)
+    ) {
+      const spec = stmt.moduleSpecifier.text
+      const isShared = isSharedMockImportSpec(spec, filePath)
+      const clause = stmt.importClause
+      if (clause?.name && isShared) {
+        sharedMockImports.set(clause.name.text, 'default')
+      }
+      if (clause?.namedBindings) {
+        if (ts.isNamespaceImport(clause.namedBindings)) {
+          namespaceImports.add(clause.namedBindings.name.text)
+        } else if (ts.isNamedImports(clause.namedBindings) && isShared) {
+          for (const el of clause.namedBindings.elements) {
+            sharedMockImports.set(
+              el.name.text,
+              el.propertyName?.text ?? el.name.text,
+            )
+          }
+        }
+      }
+    } else if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) {
+          topVars.set(decl.name.text, decl.initializer)
+        }
+      }
+    } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
+      topFns.set(stmt.name.text, stmt)
+    }
+  }
+
+  const scanNodes = (node: ts.Node): void => {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer
+    ) {
+      const init = unwrapExpr(node.initializer)
+      if (
+        ts.isAwaitExpression(init) &&
+        ts.isCallExpression(init.expression) &&
+        init.expression.expression.kind === ts.SyntaxKind.ImportKeyword
+      ) {
+        namespaceImports.add(node.name.text)
+      }
+    }
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      (node.expression.text === 'snapshotModuleExports' ||
+        node.expression.text === 'snapshotExports')
+    ) {
+      const firstArg = node.arguments[0]
+      if (firstArg) {
+        const u = unwrapExpr(firstArg)
+        if (ts.isIdentifier(u)) {
+          snapshotted.add(u.text)
+        }
+      }
+      if (
+        ts.isVariableDeclaration(node.parent) &&
+        ts.isIdentifier(node.parent.name)
+      ) {
+        snapshotVars.add(node.parent.name.text)
+      }
+    }
+    ts.forEachChild(node, scanNodes)
+  }
+  scanNodes(sf)
+
+  return {
+    namespaceImports,
+    sharedMockImports,
+    snapshotted,
+    snapshotVars,
+    topVars,
+    topFns,
+  }
+}
+
+/**
+ * 解析传给 `mock.module(spec, factory)` 第二个参数的工厂表达式，
+ * 返回其产出的所有本地对象字面量（支持内联箭头/块体、顶层标识符、
+ * `() => objIdent`、`() => fn()`、`function factory() { return {...} }`）。
+ * 解析到 `tests/mocks/*` 共享工厂或 `snapshotModuleExports` 快照时返回空数组（已安全）。
+ */
+function resolveFactoryObjects(
+  expr: ts.Expression,
+  symbols: FileSymbols,
+  depth = 0,
+  seen = new Set<string>(),
+): ts.ObjectLiteralExpression[] {
+  if (depth > 4) return []
+  const u = unwrapExpr(expr)
+
+  if (ts.isObjectLiteralExpression(u)) {
+    return [u]
+  }
+  if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
+    if (ts.isBlock(u.body)) {
+      return collectBlockReturns(u.body).flatMap(ret =>
+        resolveValueObjects(ret, symbols, depth + 1, seen),
+      )
+    }
+    return resolveValueObjects(u.body, symbols, depth + 1, seen)
+  }
+  if (ts.isIdentifier(u)) {
+    if (
+      symbols.sharedMockImports.has(u.text) ||
+      symbols.snapshotVars.has(u.text)
+    ) {
+      return []
+    }
+    if (seen.has(u.text)) return []
+    const nextSeen = new Set(seen)
+    nextSeen.add(u.text)
+
+    const fn = symbols.topFns.get(u.text)
+    if (fn?.body) {
+      return collectBlockReturns(fn.body).flatMap(ret =>
+        resolveValueObjects(ret, symbols, depth + 1, nextSeen),
+      )
+    }
+    const init = symbols.topVars.get(u.text)
+    if (init) {
+      return resolveFactoryObjects(init, symbols, depth + 1, nextSeen)
+    }
+    return []
+  }
+  if (ts.isCallExpression(u) && ts.isIdentifier(u.expression)) {
+    const callee = u.expression.text
+    if (symbols.sharedMockImports.has(callee)) return []
+    if (seen.has(callee)) return []
+    const nextSeen = new Set(seen)
+    nextSeen.add(callee)
+
+    const fn = symbols.topFns.get(callee)
+    if (fn?.body) {
+      return collectBlockReturns(fn.body).flatMap(ret =>
+        resolveFactoryObjects(ret, symbols, depth + 1, nextSeen),
+      )
+    }
+    const init = symbols.topVars.get(callee)
+    if (init) {
+      const initU = unwrapExpr(init)
+      if (ts.isArrowFunction(initU) || ts.isFunctionExpression(initU)) {
+        const rets = ts.isBlock(initU.body)
+          ? collectBlockReturns(initU.body)
+          : [initU.body]
+        return rets.flatMap(ret =>
+          resolveFactoryObjects(ret, symbols, depth + 1, nextSeen),
+        )
+      }
+    }
+  }
+  return []
+}
+
+function resolveValueObjects(
+  expr: ts.Expression,
+  symbols: FileSymbols,
+  depth = 0,
+  seen = new Set<string>(),
+): ts.ObjectLiteralExpression[] {
+  if (depth > 4) return []
+  const u = unwrapExpr(expr)
+
+  if (ts.isObjectLiteralExpression(u)) {
+    return [u]
+  }
+  if (ts.isIdentifier(u)) {
+    if (
+      symbols.sharedMockImports.has(u.text) ||
+      symbols.snapshotVars.has(u.text)
+    ) {
+      return []
+    }
+    if (seen.has(u.text)) return []
+    const nextSeen = new Set(seen)
+    nextSeen.add(u.text)
+
+    const init = symbols.topVars.get(u.text)
+    if (init) {
+      return resolveValueObjects(init, symbols, depth + 1, nextSeen)
+    }
+    return []
+  }
+  if (ts.isCallExpression(u) && ts.isIdentifier(u.expression)) {
+    const callee = u.expression.text
+    if (symbols.sharedMockImports.has(callee)) return []
+    if (seen.has(callee)) return []
+    const nextSeen = new Set(seen)
+    nextSeen.add(callee)
+
+    const fn = symbols.topFns.get(callee)
+    if (fn?.body) {
+      return collectBlockReturns(fn.body).flatMap(ret =>
+        resolveValueObjects(ret, symbols, depth + 1, nextSeen),
+      )
+    }
+    const init = symbols.topVars.get(callee)
+    if (init) {
+      return resolveFactoryObjects(init, symbols, depth + 1, nextSeen)
+    }
+  }
+  return []
+}
+
+function collectActiveMockIdents(
+  factory: ts.Expression,
+  symbols: FileSymbols,
+  out: Set<string>,
+): void {
+  const u = unwrapExpr(factory)
+  if (ts.isIdentifier(u)) {
+    out.add(u.text)
+  } else if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
+    const rets = ts.isBlock(u.body) ? collectBlockReturns(u.body) : [u.body]
+    for (const r of rets) {
+      const ru = unwrapExpr(r)
+      if (ts.isIdentifier(ru)) {
+        out.add(ru.text)
+      } else if (ts.isCallExpression(ru) && ts.isIdentifier(ru.expression)) {
+        out.add(ru.expression.text)
+      }
+    }
+  }
+  // 顺便记录工厂返回的对象里通过 `...fooMock()` 展开的假 mock 名称
+  for (const obj of resolveFactoryObjects(factory, symbols)) {
+    const info = extractObjectLiteralInfo(obj)
+    if (!info) continue
+    for (const callee of info.spreadCallIdents) {
+      out.add(callee)
+    }
+  }
+}
+
+function isFakeMockIdentifier(
+  name: string,
+  symbols: FileSymbols,
+  activeMockIdents: Set<string>,
+): boolean {
+  if (symbols.snapshotVars.has(name)) return false
+  const importedName = symbols.sharedMockImports.get(name)
+  if (importedName !== undefined) {
+    if (/^restore/i.test(importedName)) return false
+    if (
+      SHARED_MOCK_EXPORT_NAMES.has(importedName) ||
+      /Mock$/i.test(importedName) ||
+      activeMockIdents.has(name)
+    ) {
+      return true
+    }
+    return false
+  }
+  return activeMockIdents.has(name)
+}
+
+/**
+ * 检测 `afterAll` 中的假还原：`mock.module(spec, mockVar)`、`() => mockVar`、
+ * `() => mockVar()` 或 `() => ({ ...mockVar() })` 误传了假 mock 而非快照/restore 函数。
+ */
+function detectFakeRestore(
+  factory: ts.Expression,
+  symbols: FileSymbols,
+  activeMockIdents: Set<string>,
+): string | null {
+  const u = unwrapExpr(factory)
+  if (ts.isIdentifier(u)) {
+    if (isFakeMockIdentifier(u.text, symbols, activeMockIdents)) {
+      return u.text
+    }
+    return null
+  }
+  if (ts.isArrowFunction(u) || ts.isFunctionExpression(u)) {
+    const rets = ts.isBlock(u.body) ? collectBlockReturns(u.body) : [u.body]
+    for (const r of rets) {
+      const ru = unwrapExpr(r)
+      if (ts.isIdentifier(ru)) {
+        if (isFakeMockIdentifier(ru.text, symbols, activeMockIdents)) {
+          return ru.text
+        }
+      } else if (ts.isCallExpression(ru) && ts.isIdentifier(ru.expression)) {
+        if (
+          isFakeMockIdentifier(ru.expression.text, symbols, activeMockIdents)
+        ) {
+          return `${ru.expression.text}()`
+        }
+      } else if (ts.isObjectLiteralExpression(ru)) {
+        const info = extractObjectLiteralInfo(ru)
+        if (!info) continue
+        for (const callee of info.spreadCallIdents) {
+          if (isFakeMockIdentifier(callee, symbols, activeMockIdents)) {
+            return `...${callee}()`
+          }
+        }
+        for (const ident of info.spreadIdents) {
+          if (isFakeMockIdentifier(ident, symbols, activeMockIdents)) {
+            return `...${ident}`
+          }
+        }
+      }
+    }
+  }
+  return null
+}
+
+// ── 扫描 ──────────────────────────────────────────────────────────
+const files = SCAN_ROOTS.flatMap(r =>
+  existsSync(join(ROOT, r)) ? walk(join(ROOT, r)) : [],
+)
+
+/** key = `${kind}\u0000${file}\u0000${target}`，同一对多次 mock 只记最严重的一次 */
+const byKey = new Map<string, Finding>()
+
+function recordFinding(finding: Finding): void {
+  const key = `${finding.kind}\u0000${finding.file}\u0000${finding.target}`
+  const prev = byKey.get(key)
+  if (!prev) {
+    byKey.set(key, finding)
+    return
+  }
+  for (const s of finding.specs) {
+    if (!prev.specs.includes(s)) prev.specs.push(s)
+  }
+  if (finding.missing.length > prev.missing.length) {
+    prev.provided = finding.provided
+    prev.real = finding.real
+    prev.missing = finding.missing
+  }
+}
+
+for (const file of files) {
+  const src = readFileSync(file, 'utf8')
+  if (!src.includes('mock.module')) continue
+
+  const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true)
+  const symbols = collectFileSymbols(sf, file)
+  const fileRel = rel(file)
+
+  const mockCalls: Array<{ node: ts.CallExpression; inAfterAll: boolean }> = []
+  const collectCalls = (node: ts.Node, inAfterAll: boolean): void => {
+    let nextInAfterAll = inAfterAll
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'afterAll'
+    ) {
+      nextInAfterAll = true
+    }
+    if (isMockModuleCall(node)) {
+      mockCalls.push({ node, inAfterAll })
+    }
+    ts.forEachChild(node, child => collectCalls(child, nextInAfterAll))
+  }
+  collectCalls(sf, false)
+
+  const activeMockIdents = new Set<string>()
+  for (const { node, inAfterAll } of mockCalls) {
+    if (inAfterAll) continue
+    const factory = node.arguments[1]
+    if (factory) {
+      collectActiveMockIdents(factory, symbols, activeMockIdents)
+    }
+  }
+
+  for (const { node, inAfterAll } of mockCalls) {
+    const [arg0, arg1] = node.arguments
+    if (!arg0 || !arg1) continue
+
+    const spec = extractModuleSpec(arg0, symbols.topVars)
+    if (!spec) continue
+
+    const target = resolveSpec(spec, file)
+    const targetRel = target ? rel(target) : spec
+
+    // 1) CRITICAL: afterAll 假还原检测（含 bare module 与仓库模块）
+    if (inAfterAll) {
+      const fakeName = detectFakeRestore(arg1, symbols, activeMockIdents)
+      if (fakeName) {
+        recordFinding({
+          file: fileRel,
+          target: targetRel,
+          kind: 'fake-restore',
+          specs: [spec],
+          provided: -1,
+          real: -1,
+          missing: [
+            `afterAll 中将假 mock \`${fakeName}\` 当作还原传给 mock.module（应改用 snapshot 或 restore*Mock）`,
+          ],
+        })
+      }
+    }
+
+    if (!target) continue
+
+    // 2) 工厂导出面与 live namespace spread 检查
+    const objs = resolveFactoryObjects(arg1, symbols)
+    for (const obj of objs) {
+      const info = extractObjectLiteralInfo(obj)
+      if (!info) continue
+
+      if (info.hasSpread) {
+        // 有 spread，导出面够了 —— 但要确认 spread 的是快照而不是 live namespace。
+        // `import * as realX` / `await import(...)` 的 binding 在 mock 注册后会指回 mock，
+        // 直接 spread 它会把 override 折进"还原"里，等于永久留下假实现。
+        for (const name of info.spreadIdents) {
+          if (
+            !symbols.namespaceImports.has(name) ||
+            symbols.snapshotted.has(name)
+          ) {
+            continue
+          }
+          recordFinding({
+            file: fileRel,
+            target: targetRel,
+            kind: 'live-namespace',
+            specs: [`spread of live namespace \`${name}\``],
+            provided: -1,
+            real: -1,
+            missing: [`${name} 未经 snapshotModuleExports 快照`],
+          })
+        }
+        continue
+      }
+
+      const real = await realExports(target)
+      if (!real) continue
+
+      const missing = real.filter(k => !info.keys.includes(k))
+      if (missing.length === 0) continue
+
+      recordFinding({
+        file: fileRel,
+        target: targetRel,
+        kind: 'partial',
+        specs: [spec],
+        provided: info.keys.length,
+        real: real.length,
+        missing,
+      })
+    }
+  }
+}
+
 for (const [mockPath, exportName, realPath] of SHARED_MOCKS) {
   const abs = join(ROOT, mockPath)
   if (!existsSync(abs)) continue
@@ -328,9 +795,10 @@ for (const [mockPath, exportName, realPath] of SHARED_MOCKS) {
   if (!real) continue
   const missing = real.filter(k => !provided.includes(k))
   if (missing.length === 0) continue
-  byKey.set(`${mockPath}\u0000${realPath}`, {
+  recordFinding({
     file: mockPath,
     target: realPath,
+    kind: 'partial',
     specs: [`${exportName}()`],
     provided: provided.length,
     real: real.length,
@@ -338,12 +806,15 @@ for (const [mockPath, exportName, realPath] of SHARED_MOCKS) {
   })
 }
 
-const findings = [...byKey.values()].sort(
+const allFindings = [...byKey.values()].sort(
   (a, b) =>
     b.missing.length - a.missing.length ||
     a.file.localeCompare(b.file) ||
     a.target.localeCompare(b.target),
 )
+
+const fakeRestores = allFindings.filter(f => f.kind === 'fake-restore')
+const findings = allFindings.filter(f => f.kind !== 'fake-restore')
 
 // ── baseline 对比 ─────────────────────────────────────────────────
 type Baseline = { known: string[] }
@@ -355,6 +826,12 @@ if (update) {
   console.log(
     `baseline 已更新：${payload.known.length} 条已知部分 mock → ${rel(BASELINE_PATH)}`,
   )
+  if (fakeRestores.length > 0) {
+    console.log(
+      `警告：另有 ${fakeRestores.length} 条 CRITICAL [fake-restore] 不可写入 baseline，必须直接修复。`,
+    )
+    process.exit(1)
+  }
   process.exit(0)
 }
 
@@ -369,12 +846,29 @@ const added = findings.filter(f => !known.has(keyOf(f)))
 const fixed = [...known].filter(k => !currentKeys.has(k)).sort()
 
 const out: string[] = []
+
+if (fakeRestores.length > 0) {
+  out.push(
+    `CRITICAL [fake-restore] 发现 ${fakeRestores.length} 条 afterAll 假还原——会把假 mock 永久留给后续测试：\n`,
+  )
+  for (const f of fakeRestores) {
+    out.push(`  ${f.file}`)
+    out.push(`    mock: ${f.specs.join(' , ')}  →  ${f.target}`)
+    out.push(`    ${f.missing[0]}`)
+    out.push('')
+  }
+  out.push(
+    '修法：afterAll 中使用 `restore*Mock`（如 `restoreAuthMock` / `restoreAnalyticsMock`）或预先 `snapshotModuleExports(realMod)` 得到的快照 `() => ({ ...snap })`。',
+  )
+  out.push('')
+}
+
 if (added.length > 0) {
   out.push(`新增部分 mock（${added.length} 条）——会污染整个测试进程：\n`)
   for (const f of added) {
     out.push(`  ${f.file}`)
     out.push(`    mock: ${f.specs.join(' , ')}  →  ${f.target}`)
-    if (f.real < 0) {
+    if (f.kind === 'live-namespace') {
       // live namespace spread：导出面不缺，缺的是快照
       out.push(`    ${f.missing[0]}`)
     } else {
@@ -406,10 +900,15 @@ if (fixed.length > 0) {
   out.push('跑 `bun run check:mocks -- --update` 把它们从 baseline 里摘掉。')
 }
 
-if (added.length === 0 && fixed.length === 0 && !quiet) {
+if (
+  fakeRestores.length === 0 &&
+  added.length === 0 &&
+  fixed.length === 0 &&
+  !quiet
+) {
   out.push(`部分 mock 体检：${findings.length} 条已知，无新增。`)
 }
 
 if (out.length > 0) console.log(out.join('\n'))
 
-process.exit(added.length > 0 ? 1 : 0)
+process.exit(fakeRestores.length > 0 || added.length > 0 ? 1 : 0)

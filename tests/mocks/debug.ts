@@ -18,8 +18,13 @@ export function debugMock() {
     setHasFormattedOutput: () => {},
     getHasFormattedOutput: () => false,
     flushDebugLogs: async () => {},
+    getDebugFileDroppedTotal: () => 0,
+    _resetDebugLoggerForTesting: () => {},
     logForDebugging: () => {},
     getDebugLogPath: () => '/tmp/mock-debug.log',
+    updateLatestDebugLogSymlinkForPath: async (
+      _debugLogPath: string,
+    ): Promise<boolean> => false,
     logAntError: () => {},
   }
 }
