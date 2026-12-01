@@ -6,7 +6,10 @@ import {
 } from '../../../utils/hooks/ssrfGuard.js'
 import { logMCPDebug } from '../../../utils/log.js'
 import { getSecureStorage } from '../../../utils/secureStorage/index.js'
-import type { SecureStorageData } from '../../../utils/secureStorage/types.js'
+import {
+  SECURE_STORAGE_READ_FAILED,
+  type SecureStorageData,
+} from '../../../utils/secureStorage/types.js'
 import { logEvent } from '../../analytics/index.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../analytics/metadata.js'
 import type { McpHTTPServerConfig, McpSSEServerConfig } from '../types.js'
@@ -372,8 +375,16 @@ export async function revokeServerTokens(
   const storage = getSecureStorage()
   const existingData = storage.read()
   if (existingData === null && storage.name === 'keychain') {
-    const strict = await storage.readAsyncStrict?.()
-    if (strict?.status === 'inaccessible') {
+    const strict = await storage.readAsyncStrict?.(undefined, {
+      inaccessibleAs: 'failure',
+    })
+    if (
+      strict === SECURE_STORAGE_READ_FAILED ||
+      (strict !== null &&
+        typeof strict === 'object' &&
+        'status' in strict &&
+        (strict as { status?: unknown }).status === 'inaccessible')
+    ) {
       return { cleared: false, reason: 'keychain_unreadable' }
     }
   }

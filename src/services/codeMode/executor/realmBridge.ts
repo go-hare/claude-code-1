@@ -31,6 +31,7 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
   return `const ${invokeSlotName} = (() => {
   'use strict';
   const _Object = Object;
+  const _Function = Function;
   const _Array = Array;
   const _Error = Error;
   const _TypeError = TypeError;
@@ -48,6 +49,7 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
   const _create = _Object.create;
   const _getPrototypeOf = _Object.getPrototypeOf;
   const _getOwnPropertyDescriptor = _Object.getOwnPropertyDescriptor;
+  const _getOwnPropertyNames = _Object.getOwnPropertyNames;
   const _mapSet = _Map.prototype.set;
   const _setAdd = _Set.prototype.add;
   const _promiseThen = _Promise.prototype.then;
@@ -67,17 +69,78 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
     _defineProperty(obj, key, desc);
   };
 
+  const _lockUndefinedProp = (obj, prop) => {
+    const desc = _create(null);
+    desc.value = undefined;
+    desc.writable = false;
+    desc.enumerable = false;
+    desc.configurable = false;
+    try {
+      _defineProperty(obj, prop, desc);
+    } catch {
+      // Already non-configurable
+    }
+  };
+
   // Security (P1-C2): Lock down WebAssembly inside the VM realm before any
   // user code executes (Bun does not honor \`codeGeneration: { wasm: false }\`).
-  const _wasmDesc = _create(null);
-  _wasmDesc.value = undefined;
-  _wasmDesc.writable = false;
-  _wasmDesc.enumerable = false;
-  _wasmDesc.configurable = false;
-  try {
-    _defineProperty(globalThis, 'WebAssembly', _wasmDesc);
-  } catch {
-    // Already non-configurable
+  _lockUndefinedProp(globalThis, 'WebAssembly');
+
+  // Lock down dangerous host-loop / shared-memory / JSC debug globals if present
+  // (matching official hardenVMIntrinsics).
+  const _disallowedGlobals = [
+    'ShadowRealm',
+    'FinalizationRegistry',
+    'Atomics',
+    'SharedArrayBuffer',
+    '$vm',
+    'gc',
+    'edenGC',
+    'fullGC',
+    'print',
+    'readFile',
+    'Loader',
+  ];
+  for (let i = 0; i < _disallowedGlobals.length; i++) {
+    const g = _disallowedGlobals[i];
+    if (_getOwnPropertyDescriptor(globalThis, g) !== undefined) {
+      _lockUndefinedProp(globalThis, g);
+    }
+  }
+
+  // Security (C1): Lock down \`Error.prepareStackTrace\` (and built-in Error
+  // subclasses) as non-writable, non-configurable \`undefined\` before any user
+  // script runs so VM code cannot install a \`prepareStackTrace\` hook to
+  // receive host-realm CallSite / Array objects and escape via
+  // \`sites.constructor.constructor('return process')()\`. Also verify no
+  // Error static method (including \`captureStackTrace\`) leaks a foreign/host
+  // Function realm.
+  const lockErrorCtor = (Ctor) => {
+    if (typeof Ctor !== 'function') return;
+    _lockUndefinedProp(Ctor, 'prepareStackTrace');
+    const propNames = _getOwnPropertyNames(Ctor);
+    for (let i = 0; i < propNames.length; i++) {
+      const prop = propNames[i];
+      if (prop === 'prototype' || prop === 'length' || prop === 'name') continue;
+      const d = _getOwnPropertyDescriptor(Ctor, prop);
+      if (
+        d !== undefined &&
+        typeof d.value === 'function' &&
+        (d.value.constructor !== _Function || !(d.value instanceof _Function))
+      ) {
+        _lockUndefinedProp(Ctor, prop);
+      }
+    }
+  };
+  lockErrorCtor(_Error);
+  lockErrorCtor(_TypeError);
+  lockErrorCtor(_RangeError);
+  lockErrorCtor(ReferenceError);
+  lockErrorCtor(SyntaxError);
+  lockErrorCtor(URIError);
+  lockErrorCtor(EvalError);
+  if (typeof AggregateError === 'function') {
+    lockErrorCtor(AggregateError);
   }
 
   // Immutable [Symbol.species] holder so user tampering with Promise[Symbol.species]

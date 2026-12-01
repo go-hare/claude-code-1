@@ -414,8 +414,11 @@ export const GrepTool = buildTool({
 
         return { result: true }
       },
-      async checkPermissions(input): Promise<PermissionDecision> {
-        noteApprovedFileToolPath(input.path ? expandPath(input.path) : getCwd())
+      async checkPermissions(input, callCtx): Promise<PermissionDecision> {
+        noteApprovedFileToolPath(
+          input.path ? expandPath(input.path) : getCwd(),
+          callCtx?.toolUseId,
+        )
         return checkReadPermissionForTool(GrepTool, input, deps.permissions())
       },
       async call(
@@ -523,7 +526,11 @@ export const GrepTool = buildTool({
         }
 
         const permissionContext = deps.permissions()
-        const approved = takeApprovedFileToolPath(absolutePath)
+        const approved = takeApprovedFileToolPath(
+          absolutePath,
+          callCtx.toolUseId,
+          'read',
+        )
         const root = await openSearchRoot(absolutePath, approved)
         let results: string[] = []
         if (root) {

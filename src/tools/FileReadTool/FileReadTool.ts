@@ -9,6 +9,7 @@ import {
 } from 'fs/promises'
 import * as path from 'path'
 import { posix, win32 } from 'path'
+import { StringDecoder } from 'string_decoder'
 import { z } from 'zod/v4'
 import {
   PDF_AT_MENTION_INLINE_THRESHOLD,
@@ -102,8 +103,10 @@ import {
 } from 'src/utils/permissions/filesystem.js'
 import type { PermissionDecision } from 'src/utils/permissions/PermissionResult.js'
 import {
+  decoupleSlicedString,
   FileTooLargeError,
   readFileInRange,
+  type ReadFileRangeResult,
 } from 'src/utils/readFileInRange.js'
 import {
   bindTaskOutputForRead,
@@ -859,9 +862,10 @@ export const FileReadTool = buildTool({
   renderToolUseErrorMessage,
   create(deps: ToolDeps) {
     return {
-      async checkPermissions(input): Promise<PermissionDecision> {
-        // densable UWt — snapshot ancestors before the permission check.
-        noteApprovedFileToolPath(input.file_path)
+      async checkPermissions(input, callCtx): Promise<PermissionDecision> {
+        // densable UWt — snapshot ancestors before the permission check,
+        // scoped by toolUseId so concurrent reads never evict each other.
+        noteApprovedFileToolPath(input.file_path, callCtx?.toolUseId)
         return checkReadPermissionForTool(
           FileReadTool,
           input,
@@ -1011,7 +1015,11 @@ export const FileReadTool = buildTool({
         // Use expandPath for consistent path normalization with FileEditTool/FileWriteTool
         // (especially handles whitespace trimming and Windows path separators)
         const fullFilePath = expandPath(file_path)
-        const approvedReadPaths = takeApprovedFileToolPath(fullFilePath)
+        const approvedReadPaths = takeApprovedFileToolPath(
+          fullFilePath,
+          callCtx.toolUseId,
+          'read',
+        )
 
         // Official 2.1.331 `Qji` (`09_cross_machine_transcript.js`): refuse reading
         // files saved from claude.ai chats (`artifact-chat.*`) for another machine.
@@ -1430,6 +1438,7 @@ async function callInner(
       maxTokens,
       undefined,
       callCtx.signal,
+      openedHandle,
     )
     deps.nestedMemoryAttachmentTriggers?.add(fullFilePath)
 
@@ -1620,13 +1629,24 @@ async function callInner(
     ext: getFileExtensionForAnalytics(fullFilePath) ?? ext,
   }
   const lineOffset = offset === 0 ? 0 : offset - 1
+  const readByteLimit = limit === undefined ? effectiveMaxSizeBytes : undefined
   const { content, lineCount, totalLines, totalBytes, readBytes, mtimeMs } =
-    await readFileInRange(
-      resolvedFilePath,
-      lineOffset,
-      limit,
-      limit === undefined ? effectiveMaxSizeBytes : undefined,
-      callCtx.signal,
+    await (openedHandle
+      ? readFileInRangeFromHandle(
+          openedHandle,
+          resolvedFilePath,
+          lineOffset,
+          limit,
+          readByteLimit,
+          callCtx.signal,
+        )
+      : readFileInRange(
+          resolvedFilePath,
+          lineOffset,
+          limit,
+          readByteLimit,
+          callCtx.signal,
+        )
     ).catch(err => {
       throw wrapAllowLargeError(err, allowLargeOpts)
     })
@@ -1832,12 +1852,204 @@ async function raceReadWithSignal<T>(
   })
 }
 
+const TEXT_HANDLE_FAST_PATH_MAX_SIZE = 10 * 1024 * 1024 // 10 MB
+const TEXT_HANDLE_STREAM_CHUNK_BYTES = 512 * 1024 // 512 KB
+
+function sliceTextInRange(
+  raw: string,
+  mtimeMs: number,
+  offset: number,
+  maxLines: number | undefined,
+): ReadFileRangeResult {
+  const endLine = maxLines !== undefined ? offset + maxLines : Infinity
+  const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw
+  const selectedLines: string[] = []
+  let lineIndex = 0
+  let startPos = 0
+  let newlinePos: number
+
+  while ((newlinePos = text.indexOf('\n', startPos)) !== -1) {
+    if (lineIndex >= offset && lineIndex < endLine) {
+      let line = text.slice(startPos, newlinePos)
+      if (line.endsWith('\r')) {
+        line = line.slice(0, -1)
+      }
+      selectedLines.push(line)
+    }
+    lineIndex++
+    startPos = newlinePos + 1
+  }
+
+  if (lineIndex >= offset && lineIndex < endLine) {
+    let line = text.slice(startPos)
+    if (line.endsWith('\r')) {
+      line = line.slice(0, -1)
+    }
+    selectedLines.push(line)
+  }
+  lineIndex++
+
+  const rawContent = selectedLines.join('\n')
+  const content =
+    selectedLines.length === 1 ? decoupleSlicedString(rawContent) : rawContent
+  return {
+    content,
+    lineCount: selectedLines.length,
+    totalLines: lineIndex,
+    totalBytes: Buffer.byteLength(text, 'utf8'),
+    readBytes: Buffer.byteLength(content, 'utf8'),
+    mtimeMs,
+  }
+}
+
+/**
+ * Security (M1): Reads lines `[offset, offset + maxLines)` directly from the
+ * already-opened, approval-bound `FileHandle` (using `fstat` + `handle.read`)
+ * without ever re-opening `displayPath` by pathname — closing the macOS /
+ * Windows symlink-swap TOCTOU window where `/proc/self/fd` is unavailable.
+ */
+async function readFileInRangeFromHandle(
+  handle: FileHandle,
+  displayPath: string,
+  offset = 0,
+  maxLines?: number,
+  maxBytes?: number,
+  signal?: AbortSignal,
+): Promise<ReadFileRangeResult> {
+  signal?.throwIfAborted()
+  const stats = await handle.stat()
+
+  if (stats.isDirectory()) {
+    throw new Error(
+      `EISDIR: illegal operation on a directory, read '${displayPath}'`,
+    )
+  }
+
+  const isRegularFile = stats.isFile()
+  const sizeOnDisk = isRegularFile ? stats.size : 0
+  if (isRegularFile && maxBytes !== undefined && stats.size > maxBytes) {
+    throw new FileTooLargeError(stats.size, maxBytes)
+  }
+
+  const isTargetedRead = offset > 0 || maxLines !== undefined
+  if (
+    isRegularFile &&
+    stats.size < TEXT_HANDLE_FAST_PATH_MAX_SIZE &&
+    !(isTargetedRead && stats.size > TEXT_HANDLE_FAST_PATH_MAX_SIZE / 4)
+  ) {
+    const raw = await handle.readFile({ encoding: 'utf8', signal })
+    const rawBytes = Buffer.byteLength(
+      raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw,
+      'utf8',
+    )
+    if (maxBytes !== undefined && rawBytes > maxBytes) {
+      throw new FileTooLargeError(Math.max(sizeOnDisk, rawBytes), maxBytes)
+    }
+    return sliceTextInRange(raw, stats.mtimeMs, offset, maxLines)
+  }
+
+  const endLine = maxLines !== undefined ? offset + maxLines : Infinity
+  const decoder = new StringDecoder('utf8')
+  const buf = Buffer.allocUnsafe(TEXT_HANDLE_STREAM_CHUNK_BYTES)
+  const selectedLines: string[] = []
+  let position = 0
+  let totalBytesRead = 0
+  let currentLineIndex = 0
+  let partial = ''
+  let isFirstChunk = true
+
+  const processChunk = (rawChunk: string): void => {
+    let chunk = rawChunk
+    if (isFirstChunk) {
+      isFirstChunk = false
+      if (chunk.charCodeAt(0) === 0xfeff) {
+        chunk = chunk.slice(1)
+      }
+    }
+    totalBytesRead += Buffer.byteLength(chunk, 'utf8')
+    if (maxBytes !== undefined && totalBytesRead > maxBytes) {
+      throw new FileTooLargeError(
+        Math.max(sizeOnDisk, totalBytesRead),
+        maxBytes,
+      )
+    }
+
+    const data = partial.length > 0 ? partial + chunk : chunk
+    partial = ''
+
+    let startPos = 0
+    let newlinePos: number
+    while ((newlinePos = data.indexOf('\n', startPos)) !== -1) {
+      if (currentLineIndex >= offset && currentLineIndex < endLine) {
+        let line = data.slice(startPos, newlinePos)
+        if (line.endsWith('\r')) {
+          line = line.slice(0, -1)
+        }
+        selectedLines.push(line)
+      }
+      currentLineIndex++
+      startPos = newlinePos + 1
+    }
+
+    if (startPos < data.length) {
+      if (currentLineIndex >= offset && currentLineIndex < endLine) {
+        partial = data.slice(startPos)
+      }
+    }
+  }
+
+  for (;;) {
+    signal?.throwIfAborted()
+    const { bytesRead } = await raceReadWithSignal(
+      handle.read(buf, 0, buf.length, isRegularFile ? position : null),
+      signal,
+    )
+    if (bytesRead === 0) break
+    if (isRegularFile) position += bytesRead
+    const decoded = decoder.write(buf.subarray(0, bytesRead))
+    if (decoded.length > 0) {
+      processChunk(decoded)
+    }
+  }
+
+  const tail = decoder.end()
+  if (tail.length > 0) {
+    processChunk(tail)
+  }
+
+  let finalLine = partial
+  if (finalLine.endsWith('\r')) {
+    finalLine = finalLine.slice(0, -1)
+  }
+  if (currentLineIndex >= offset && currentLineIndex < endLine) {
+    selectedLines.push(finalLine)
+  }
+  currentLineIndex++
+
+  const rawContent = selectedLines.join('\n')
+  const content =
+    selectedLines.length === 1 ? decoupleSlicedString(rawContent) : rawContent
+  return {
+    content,
+    lineCount: selectedLines.length,
+    totalLines: currentLineIndex,
+    totalBytes: totalBytesRead,
+    readBytes: Buffer.byteLength(content, 'utf8'),
+    mtimeMs: stats.mtimeMs,
+  }
+}
+
 async function readImageBytesNoFollow(
   filePath: string,
   maxBytes?: number,
   signal?: AbortSignal,
+  existingHandle?: FileHandle,
 ): Promise<Buffer> {
-  if (process.platform === 'win32' && maxBytes !== undefined) {
+  if (
+    existingHandle === undefined &&
+    process.platform === 'win32' &&
+    maxBytes !== undefined
+  ) {
     if (!(await lstat(filePath)).isFile()) {
       return Buffer.alloc(0)
     }
@@ -1846,7 +2058,8 @@ async function readImageBytesNoFollow(
     process.platform === 'win32'
       ? fsConstants.O_RDONLY
       : fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK
-  const handle = await open(filePath, flags)
+  const ownsHandle = existingHandle === undefined
+  const handle = existingHandle ?? (await open(filePath, flags))
   try {
     const st = await handle.stat()
     if (maxBytes !== undefined) {
@@ -1926,7 +2139,9 @@ async function readImageBytesNoFollow(
     }
     return Buffer.concat(chunks, total)
   } finally {
-    await handle.close()
+    if (ownsHandle) {
+      await handle.close()
+    }
   }
 }
 
@@ -1935,9 +2150,15 @@ export async function readImageWithTokenBudget(
   maxTokens: number = getDefaultFileReadingLimits().maxTokens,
   maxBytes?: number,
   signal?: AbortSignal,
+  existingHandle?: FileHandle,
 ): Promise<ImageResult> {
-  // Read file ONCE with O_NOFOLLOW — capped to maxBytes (or 128 MB default) to avoid OOM
-  const imageBuffer = await readImageBytesNoFollow(filePath, maxBytes, signal)
+  // Read file ONCE with O_NOFOLLOW (or reuse approval-bound FileHandle) — capped to maxBytes (or 128 MB default) to avoid OOM
+  const imageBuffer = await readImageBytesNoFollow(
+    filePath,
+    maxBytes,
+    signal,
+    existingHandle,
+  )
   const originalSize = imageBuffer.length
 
   if (originalSize === 0) {

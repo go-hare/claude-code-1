@@ -337,6 +337,15 @@ export async function performMCPOAuthFlow(
           const state = parsed.searchParams.get('state')
           const error = parsed.searchParams.get('error')
 
+          if (!code && !error) {
+            // Not a valid callback URL, ignore so the user can try again
+            return false
+          }
+
+          if (state !== oauthState) {
+            return false
+          }
+
           if (error) {
             const errorDescription =
               parsed.searchParams.get('error_description') || ''
@@ -346,11 +355,6 @@ export async function performMCPOAuthFlow(
           }
 
           if (!code) {
-            // Not a valid callback URL, ignore so the user can try again
-            return false
-          }
-
-          if (state !== oauthState) {
             return false
           }
 
@@ -447,15 +451,13 @@ export async function performMCPOAuthFlow(
                 .error_description as string
               const errorUri = parsedUrl.query.error_uri as string
 
-              // Validate OAuth state to prevent CSRF attacks
-              if (!error && state !== oauthState) {
+              // Validate OAuth state to prevent CSRF and stray-request DoS
+              // (official FLv): return HTTP 400 without tearing down the
+              // callback server so the legitimate browser redirect succeeds.
+              if (state !== oauthState) {
                 res.writeHead(400, { 'Content-Type': 'text/html' })
                 res.end(
                   `<h1>Authentication Error</h1><p>Invalid state parameter. Please try again.</p><p>You can close this window.</p>`,
-                )
-                cleanup()
-                rejectOnce(
-                  new Error('OAuth state mismatch - possible CSRF attack'),
                 )
                 return
               }
@@ -489,7 +491,18 @@ export async function performMCPOAuthFlow(
                 )
                 cleanup()
                 resolveOnce(code)
+                return
               }
+
+              res.writeHead(400, { 'Content-Type': 'text/html' })
+              res.end(
+                `<h1>Authentication Error</h1><p>Missing authorization code.</p><p>You can close this window.</p>`,
+              )
+            } else {
+              res.writeHead(404, { 'Content-Type': 'text/html' })
+              res.end(
+                `<h1>Not Found</h1><p>This is the Claude Code MCP OAuth callback listener. It only handles /callback.</p>`,
+              )
             }
           })
 

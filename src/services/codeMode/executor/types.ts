@@ -157,6 +157,8 @@ export type ExecuteCodeModeScriptOptions = {
   evalId?: number
   /** Official 2.1.331: optional overrides for REPL host-call DoS & input validation limits. */
   dosLimits?: ReplDosLimits
+  /** Security (S9a): optional custom `isOverMemory(isFirstRead)` predicate for memory-budget checks. */
+  isOverMemory?: (isFirstRead: boolean) => boolean
   /** Optional explicit root session for per-session VM/runtime state isolation. */
   session?: RemoteNativeToolSession
 }
@@ -294,8 +296,11 @@ export type CodeModeTurnState = {
   budget: number
   stopped: boolean
   budgetStopped: boolean
+  memoryStopped: boolean
+  memoryFirstRead: boolean
   clockStops: number
   budgetStops: number
+  memoryStops: number
 }
 
 export type CodeModeShellRunner = (
@@ -322,6 +327,7 @@ export type CodeModeEvalBinding = {
   turnCallBudget: ReplTurnCallBudget
   isStopped: () => boolean
   getStopMessage: () => string
+  isOverMemory: (isFirstRead: boolean) => boolean
   guardedCall: (toolName: unknown, input?: unknown) => Promise<unknown>
   dispatchDollar: (first: unknown, values: unknown[]) => CodeModeShellRunner
 }

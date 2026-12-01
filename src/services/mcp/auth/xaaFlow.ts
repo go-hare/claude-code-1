@@ -18,6 +18,19 @@ import {
 import { getMcpClientConfig } from './credentialStore.js'
 import { AuthenticationCancelledError, getServerKey } from './errorsAndKeys.js'
 
+const SENSITIVE_HEADER_NAME_RE =
+  /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api-key|x-access-token|x-session-token|x-csrf-token|x-xsrf-token)$|(?:auth|token|secret|key|cookie|password|credential|session)/i
+
+export function redactHeadersForLogging(
+  headers: Record<string, string> | undefined,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(headers ?? {}).map(([k, v]) =>
+      SENSITIVE_HEADER_NAME_RE.test(k) ? [k, '[REDACTED]'] : [k, v],
+    ),
+  )
+}
+
 type XaaFailureStage =
   | 'idp_login'
   | 'discovery'
@@ -130,11 +143,7 @@ export async function performMCPXaaAuth(
     const haveKeys = Object.keys(
       getSecureStorage().read()?.mcpOAuthClientConfig ?? {},
     )
-    const headersForLogging = Object.fromEntries(
-      Object.entries(serverConfig.headers ?? {}).map(([k, v]) =>
-        k.toLowerCase() === 'authorization' ? [k, '[REDACTED]'] : [k, v],
-      ),
-    )
+    const headersForLogging = redactHeadersForLogging(serverConfig.headers)
     logMCPDebug(
       serverName,
       `XAA: secret lookup miss. wanted=${wantedKey} have=[${haveKeys.join(', ')}] configHeaders=${jsonStringify(headersForLogging)}`,

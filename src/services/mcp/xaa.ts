@@ -25,6 +25,11 @@ import { z } from 'zod/v4'
 import { lazySchema } from '../../utils/lazySchema.js'
 import { logMCPDebug } from '../../utils/log.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
+import {
+  isLoopbackHttpUrl,
+  MAX_OIDC_RESPONSE_BYTES,
+  ssrfGuardedOidcFetch,
+} from './xaaIdpLogin.js'
 
 const XAA_REQUEST_TIMEOUT_MS = 30000
 
@@ -34,24 +39,46 @@ const ID_JAG_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:id-jag'
 const ID_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:id_token'
 
 /**
- * Creates a fetch wrapper that enforces the XAA request timeout and optionally
- * composes a caller-provided abort signal. Using AbortSignal.any ensures the
- * user's cancel (e.g. Esc in the auth menu) actually aborts in-flight requests
- * rather than being clobbered by the timeout signal.
+ * Creates a fetch wrapper backed by `ssrfGuardedOidcFetch` that enforces SSRF
+ * DNS-bound lookup, response size cap, HTTPS downgrade protection, optional
+ * cross-origin redirect refusal (for token POSTs), XAA request timeout, and
+ * caller abort signal composition.
  */
-function makeXaaFetch(abortSignal?: AbortSignal): FetchLike {
+function makeXaaFetch(
+  abortSignal?: AbortSignal,
+  opts?: {
+    forbidCrossOriginRedirects?: boolean
+    allowLoopback?: boolean
+    maxResponseBytes?: number
+  },
+): FetchLike {
   return (url, init) => {
     const timeout = AbortSignal.timeout(XAA_REQUEST_TIMEOUT_MS)
-    const signal = abortSignal
-      ? // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-        AbortSignal.any([timeout, abortSignal])
-      : timeout
-    // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-    return fetch(url, { ...init, signal })
+    const signals: AbortSignal[] = [timeout]
+    if (abortSignal) signals.push(abortSignal)
+    if (init?.signal) signals.push(init.signal)
+    const signal =
+      signals.length === 1
+        ? timeout
+        : // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+          AbortSignal.any(signals)
+    return ssrfGuardedOidcFetch(
+      url,
+      { ...init, signal },
+      {
+        forbidCrossOriginRedirects: opts?.forbidCrossOriginRedirects,
+        allowLoopback: opts?.allowLoopback,
+        maxResponseBytes: opts?.maxResponseBytes ?? MAX_OIDC_RESPONSE_BYTES,
+        errorPrefix: 'XAA',
+      },
+    )
   }
 }
 
 const defaultFetch = makeXaaFetch()
+const defaultTokenPostFetch = makeXaaFetch(undefined, {
+  forbidCrossOriginRedirects: true,
+})
 
 /**
  * RFC 8414 §3.3 / RFC 9728 §3.3 identifier comparison. Roundtrip through URL
@@ -177,8 +204,27 @@ export type AuthorizationServerMetadata = {
  */
 export async function discoverAuthorizationServer(
   asUrl: string,
-  opts?: { fetchFn?: FetchLike },
+  opts?: { fetchFn?: FetchLike; allowLoopbackHttp?: boolean },
 ): Promise<AuthorizationServerMetadata> {
+  // Security (S4): Validate untrusted PRM-advertised `asUrl` scheme BEFORE
+  // issuing any metadata fetch (RFC 8414 §3.3 / RFC 9728 §3 require HTTPS;
+  // loopback HTTP is allowed only when explicitly enabled for loopback dev).
+  let parsedAsUrl: URL
+  try {
+    parsedAsUrl = new URL(asUrl)
+  } catch {
+    throw new Error(
+      `XAA: AS metadata discovery failed: invalid authorization server URL ${asUrl}`,
+    )
+  }
+  const allowLoopbackAs =
+    opts?.allowLoopbackHttp === true && isLoopbackHttpUrl(parsedAsUrl)
+  if (parsedAsUrl.protocol !== 'https:' && !allowLoopbackAs) {
+    throw new Error(
+      `XAA: refusing non-HTTPS authorization server URL: ${asUrl}`,
+    )
+  }
+
   const meta = await discoverAuthorizationServerMetadata(asUrl, {
     fetchFn: opts?.fetchFn ?? defaultFetch,
   })
@@ -195,7 +241,10 @@ export async function discoverAuthorizationServer(
   // RFC 8414 §3.3 / RFC 9728 §3 require HTTPS. A PRM-advertised http:// AS
   // that self-consistently reports an http:// issuer would pass the mismatch
   // check above, then we'd POST id_token + client_secret over plaintext.
-  if (new URL(meta.token_endpoint).protocol !== 'https:') {
+  const tokenEndpointUrl = new URL(meta.token_endpoint)
+  const allowLoopbackToken =
+    allowLoopbackAs && isLoopbackHttpUrl(tokenEndpointUrl)
+  if (tokenEndpointUrl.protocol !== 'https:' && !allowLoopbackToken) {
     throw new Error(
       `XAA: refusing non-HTTPS token endpoint: ${meta.token_endpoint}`,
     )
@@ -240,7 +289,13 @@ export async function requestJwtAuthorizationGrant(opts: {
   scope?: string
   fetchFn?: FetchLike
 }): Promise<JwtAuthGrantResult> {
-  const fetchFn = opts.fetchFn ?? defaultFetch
+  const endpointUrl = new URL(opts.tokenEndpoint)
+  if (endpointUrl.protocol !== 'https:' && !isLoopbackHttpUrl(endpointUrl)) {
+    throw new Error(
+      `XAA: refusing non-HTTPS token endpoint: ${opts.tokenEndpoint}`,
+    )
+  }
+  const fetchFn = opts.fetchFn ?? defaultTokenPostFetch
   const params = new URLSearchParams({
     grant_type: TOKEN_EXCHANGE_GRANT,
     requested_token_type: ID_JAG_TOKEN_TYPE,
@@ -343,7 +398,13 @@ export async function exchangeJwtAuthGrant(opts: {
   scope?: string
   fetchFn?: FetchLike
 }): Promise<XaaTokenResult> {
-  const fetchFn = opts.fetchFn ?? defaultFetch
+  const endpointUrl = new URL(opts.tokenEndpoint)
+  if (endpointUrl.protocol !== 'https:' && !isLoopbackHttpUrl(endpointUrl)) {
+    throw new Error(
+      `XAA: refusing non-HTTPS token endpoint: ${opts.tokenEndpoint}`,
+    )
+  }
+  const fetchFn = opts.fetchFn ?? defaultTokenPostFetch
   const authMethod = opts.authMethod ?? 'client_secret_basic'
 
   const params = new URLSearchParams({
@@ -429,10 +490,24 @@ export async function performCrossAppAccess(
   serverName = 'xaa',
   abortSignal?: AbortSignal,
 ): Promise<XaaResult> {
-  const fetchFn = makeXaaFetch(abortSignal)
+  const serverIsLoopback = isLoopbackHttpUrl(new URL(serverUrl))
+  const idpIsLoopback = isLoopbackHttpUrl(new URL(config.idpTokenEndpoint))
+  const discoveryFetch = makeXaaFetch(abortSignal, {
+    allowLoopback: serverIsLoopback,
+  })
+  const idpTokenFetch = makeXaaFetch(abortSignal, {
+    forbidCrossOriginRedirects: true,
+    allowLoopback: idpIsLoopback,
+  })
+  const asTokenFetch = makeXaaFetch(abortSignal, {
+    forbidCrossOriginRedirects: true,
+    allowLoopback: serverIsLoopback,
+  })
 
   logMCPDebug(serverName, `XAA: discovering PRM for ${serverUrl}`)
-  const prm = await discoverProtectedResource(serverUrl, { fetchFn })
+  const prm = await discoverProtectedResource(serverUrl, {
+    fetchFn: discoveryFetch,
+  })
   logMCPDebug(
     serverName,
     `XAA: discovered resource=${prm.resource} ASes=[${prm.authorization_servers.join(', ')}]`,
@@ -446,7 +521,10 @@ export async function performCrossAppAccess(
   for (const asUrl of prm.authorization_servers) {
     let candidate: AuthorizationServerMetadata
     try {
-      candidate = await discoverAuthorizationServer(asUrl, { fetchFn })
+      candidate = await discoverAuthorizationServer(asUrl, {
+        fetchFn: discoveryFetch,
+        allowLoopbackHttp: serverIsLoopback,
+      })
     } catch (e) {
       if (abortSignal?.aborted) throw e
       asErrors.push(`${asUrl}: ${e instanceof Error ? e.message : String(e)}`)
@@ -492,7 +570,7 @@ export async function performCrossAppAccess(
     idToken: config.idpIdToken,
     clientId: config.idpClientId,
     clientSecret: config.idpClientSecret,
-    fetchFn,
+    fetchFn: idpTokenFetch,
   })
   logMCPDebug(serverName, `XAA: ID-JAG obtained`)
 
@@ -503,7 +581,7 @@ export async function performCrossAppAccess(
     clientId: config.clientId,
     clientSecret: config.clientSecret,
     authMethod,
-    fetchFn,
+    fetchFn: asTokenFetch,
   })
   logMCPDebug(serverName, `XAA: access_token obtained`)
 

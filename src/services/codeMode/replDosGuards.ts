@@ -30,6 +30,7 @@ import {
   REPL_CALL_TOO_LARGE_PLAIN_ERROR,
   REPL_CALL_TOO_LONG_NUMBERS_PLAIN_ERROR,
   REPL_CIRCULAR_TRANSFORM_ERROR,
+  REPL_MAX_MEMORY_DELTA_BYTES,
   REPL_MOST_DEPTH,
   REPL_MOST_DIGITS,
   REPL_MOST_ITEMS,
@@ -62,6 +63,8 @@ export type ReplDosLimits = {
   maxTurnCalls?: number
   /** Official `ct` (default 536_870_912). */
   maxTurnChars?: number
+  /** Max RSS growth in bytes allowed during an eval before `isOverMemory` triggers (default 512 MiB). */
+  maxMemoryBytes?: number
 }
 
 export type ResolvedReplDosLimits = {
@@ -73,6 +76,7 @@ export type ResolvedReplDosLimits = {
   maxWireDepth: number
   maxTurnCalls: number
   maxTurnChars: number
+  maxMemoryBytes: number
 }
 
 export function resolveReplDosLimits(
@@ -92,6 +96,44 @@ export function resolveReplDosLimits(
         : REPL_WIRE_MAX_DEPTH),
     maxTurnCalls: overrides?.maxTurnCalls ?? REPL_TURN_MAX_QUEUED_CALLS,
     maxTurnChars: overrides?.maxTurnChars ?? REPL_TURN_MAX_QUEUED_CHARS,
+    maxMemoryBytes: overrides?.maxMemoryBytes ?? REPL_MAX_MEMORY_DELTA_BYTES,
+  }
+}
+
+function readProcessRssBytes(): number {
+  if (typeof process.memoryUsage?.rss === 'function') {
+    return process.memoryUsage.rss()
+  }
+  if (typeof process.memoryUsage === 'function') {
+    return process.memoryUsage().rss
+  }
+  return 0
+}
+
+/**
+ * Security (S9a): Creates a per-eval `isOverMemory(isFirstRead)` guard backed
+ * by fast `process.memoryUsage.rss()` readings. Captures the eval's baseline
+ * RSS on creation (or on first read if unavailable) and returns `true` once
+ * RSS growth exceeds `maxMemoryDeltaBytes`.
+ */
+export function createReplMemoryGuard(options?: {
+  maxMemoryDeltaBytes?: number
+  readRssBytes?: () => number
+}): (isFirstRead: boolean) => boolean {
+  const limit = options?.maxMemoryDeltaBytes ?? REPL_MAX_MEMORY_DELTA_BYTES
+  const readRss = options?.readRssBytes ?? readProcessRssBytes
+  let baseline: number | undefined =
+    Number.isFinite(limit) && limit >= 0 ? readRss() : undefined
+  return (isFirstRead: boolean): boolean => {
+    if (!Number.isFinite(limit) || limit < 0) return false
+    const current = readRss()
+    if (baseline === undefined) {
+      baseline = current
+      if (isFirstRead) {
+        return current - baseline > limit
+      }
+    }
+    return current - baseline > limit
   }
 }
 

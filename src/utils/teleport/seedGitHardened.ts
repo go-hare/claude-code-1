@@ -13,7 +13,16 @@
  * `Re` @210540017, `Qo` @206912790, `gt` @210532563, `S` @209040451.
  */
 
-import { chmodSync, lstatSync, mkdirSync, readlinkSync, realpathSync } from 'fs'
+import {
+  accessSync,
+  chmodSync,
+  constants as fsConstants,
+  lstatSync,
+  mkdirSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from 'fs'
 import { homedir, tmpdir } from 'os'
 import {
   basename,
@@ -506,17 +515,84 @@ function seedGitHt(paths: string[]): string[] {
   return paths.filter(path => !seedGitWhichH(path, cwd))
 }
 
-/** densable `_825` `w` — `!1` is compiled-out false */
+/** densable `_825` `w` */
 function seedGitWhichW(cmd: string, found: string | null): string | null {
-  if (!found || false || isAbsolute(cmd)) return found
+  if (!found || isAbsolute(cmd)) return found
   return seedGitHt([found])[0] ?? null
+}
+
+function isExecutableFileSync(candidate: string): boolean {
+  try {
+    const st = statSync(candidate)
+    if (!st.isFile()) return false
+    if (process.platform !== 'win32') {
+      accessSync(candidate, fsConstants.X_OK)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Node.js PATH lookup fallback when `Bun.which` is unavailable: scans
+ * `pathValue` entries directly with `statSync`/`accessSync` (honoring
+ * `PATHEXT` on Windows) without spawning a subprocess.
+ */
+export function seedGitWhichOnPathNode(
+  cmd: string,
+  pathValue: string,
+): string | null {
+  if (!cmd || cmd.includes('\0')) return null
+  const isWin = process.platform === 'win32'
+  const pathext = isWin
+    ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD')
+        .split(';')
+        .map(ext => ext.trim())
+        .filter(Boolean)
+    : ['']
+  const hasKnownWinExt =
+    isWin && pathext.some(ext => cmd.toLowerCase().endsWith(ext.toLowerCase()))
+
+  if (isAbsolute(cmd) || cmd.includes('/') || (isWin && cmd.includes('\\'))) {
+    if (isExecutableFileSync(cmd)) return cmd
+    if (isWin && !hasKnownWinExt) {
+      for (const ext of pathext) {
+        const withExt = `${cmd}${ext}`
+        if (isExecutableFileSync(withExt)) return withExt
+      }
+    }
+    return null
+  }
+
+  for (const dir of pathValue.split(delimiter)) {
+    if (!dir) continue
+    if (isWin) {
+      if (hasKnownWinExt) {
+        const direct = join(dir, cmd)
+        if (isExecutableFileSync(direct)) return direct
+      }
+      for (const ext of pathext) {
+        const candidate = join(dir, `${cmd}${ext}`)
+        if (isExecutableFileSync(candidate)) return candidate
+      }
+    } else {
+      const candidate = join(dir, cmd)
+      if (isExecutableFileSync(candidate)) return candidate
+    }
+  }
+  return null
 }
 
 /** densable `_825` `Ft` */
 function seedGitFtWhich(cmd: string, pathValue: string): string | null {
-  const which = typeof Bun !== 'undefined' ? Bun.which : undefined
-  if (typeof which !== 'function') return null
-  const found = which(cmd, { PATH: pathValue })
+  const bunWhich =
+    typeof Bun !== 'undefined' && typeof Bun.which === 'function'
+      ? Bun.which
+      : undefined
+  const found = bunWhich
+    ? bunWhich(cmd, { PATH: pathValue })
+    : seedGitWhichOnPathNode(cmd, pathValue)
   return seedGitWhichW(cmd, found ?? null)
 }
 

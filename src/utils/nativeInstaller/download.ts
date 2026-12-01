@@ -452,6 +452,81 @@ export function isRetryableReleaseFetchError(error: unknown): boolean {
     : status === 429 || status >= 500
 }
 
+const MAX_RELEASE_REDIRECTS = 5
+const CROSS_ORIGIN_SENSITIVE_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+])
+
+type AxiosBeforeRedirectFn = NonNullable<AxiosRequestConfig['beforeRedirect']>
+
+/**
+ * Security (S5): Hardens axios redirects for release downloads/manifests:
+ * - Rejects disallowed URL schemes (only http:/https: allowed).
+ * - Forbids HTTPS -> HTTP protocol downgrade on any redirect hop.
+ * - Strips Authorization / Proxy-Authorization / Cookie headers and basic
+ *   `auth` credentials whenever a redirect crosses origins.
+ */
+export function createReleaseRedirectGuard(
+  initialUrl: string,
+  chainedBeforeRedirect?: AxiosBeforeRedirectFn,
+): AxiosBeforeRedirectFn {
+  let currentUrl = new URL(initialUrl)
+  return (
+    options: Record<string, unknown>,
+    responseDetails: { headers: Record<string, string>; statusCode: number },
+  ) => {
+    let nextUrl: URL
+    if (typeof options.href === 'string' && options.href.length > 0) {
+      nextUrl = new URL(options.href)
+    } else {
+      const protocol =
+        typeof options.protocol === 'string'
+          ? options.protocol
+          : currentUrl.protocol
+      const host =
+        typeof options.host === 'string' && options.host.length > 0
+          ? options.host
+          : typeof options.hostname === 'string'
+            ? options.port
+              ? `${options.hostname}:${String(options.port)}`
+              : options.hostname
+            : currentUrl.host
+      const pathname = typeof options.path === 'string' ? options.path : '/'
+      nextUrl = new URL(`${protocol}//${host}${pathname}`)
+    }
+
+    if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
+      throw new ClaudeError(
+        `Refusing redirect to disallowed scheme ${nextUrl.protocol}`,
+      )
+    }
+    if (currentUrl.protocol === 'https:' && nextUrl.protocol !== 'https:') {
+      throw new ClaudeError(
+        `Refusing HTTPS to HTTP redirect downgrade from ${currentUrl.origin} to ${nextUrl.origin}`,
+      )
+    }
+    if (nextUrl.origin !== currentUrl.origin) {
+      const headers = options.headers
+      if (headers && typeof headers === 'object') {
+        const headerRec = headers as Record<string, unknown>
+        for (const key of Object.keys(headerRec)) {
+          if (CROSS_ORIGIN_SENSITIVE_HEADERS.has(key.toLowerCase())) {
+            delete headerRec[key]
+          }
+        }
+      }
+      if ('auth' in options) {
+        delete options.auth
+      }
+    }
+
+    currentUrl = nextUrl
+    chainedBeforeRedirect?.(options, responseDetails)
+  }
+}
+
 export async function fetchReleaseWithRetry<T = unknown>(
   url: string,
   config: AxiosRequestConfig,
@@ -470,6 +545,8 @@ export async function fetchReleaseWithRetry<T = unknown>(
     try {
       const response: AxiosResponse<T> = await axios.get<T>(url, {
         ...config,
+        maxRedirects: config.maxRedirects ?? MAX_RELEASE_REDIRECTS,
+        beforeRedirect: createReleaseRedirectGuard(url, config.beforeRedirect),
         signal: opts.deadline ?? config.signal,
       })
       return { data: response.data, attempt }
@@ -564,11 +641,12 @@ export async function getLatestVersionFromBinaryRepo(
 export async function getLatestVersion(
   channelOrVersion: string,
 ): Promise<string> {
-  // Direct version - match internal format too (e.g. 1.0.30-dev.shaf4937ce)
-  if (/^v?\d+\.\d+\.\d+(-\S+)?$/.test(channelOrVersion)) {
-    const normalized = channelOrVersion.startsWith('v')
-      ? channelOrVersion.slice(1)
-      : channelOrVersion
+  // Direct version - allow optional leading 'v', validated strictly via semver
+  // (matches installer.ts and rejects path-traversal / non-semver pre-release strings)
+  const normalized = channelOrVersion.startsWith('v')
+    ? channelOrVersion.slice(1)
+    : channelOrVersion
+  if (isValidVersion(normalized)) {
     // 99.99.x is reserved for CI smoke-test fixtures on real GCS.
     // feature() is false in all shipped builds — DCE collapses this to an
     // unconditional throw. Only `bun --feature=ALLOW_TEST_VERSIONS` (the
@@ -885,11 +963,25 @@ async function downloadAndVerifyBinary(
         controller,
       )
 
+      const existingBeforeRedirect =
+        typeof requestConfig.beforeRedirect === 'function'
+          ? (requestConfig.beforeRedirect as AxiosBeforeRedirectFn)
+          : undefined
+      const configuredMaxRedirects =
+        typeof requestConfig.maxRedirects === 'number'
+          ? requestConfig.maxRedirects
+          : MAX_RELEASE_REDIRECTS
+
       const response = await axios.get(binaryUrl, {
         timeout: getDownloadDeadlineMs(),
         responseType: 'stream',
         signal: controller.signal,
         ...requestConfig,
+        maxRedirects: configuredMaxRedirects,
+        beforeRedirect: createReleaseRedirectGuard(
+          binaryUrl,
+          existingBeforeRedirect,
+        ),
       })
 
       const decompressedHash = createHash('sha256')

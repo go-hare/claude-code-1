@@ -17,6 +17,7 @@ import type { Tool } from '../../Tool.js'
 import {
   REPL_MAIN_THREAD_KEY,
   REPL_MAX_TIMEOUT_MS,
+  REPL_MEMORY_LIMIT_ERROR,
   REPL_SCRIPT_FILENAME,
   REPL_SYNC_RUN_MS,
   REPL_TOOL_CALL_CAP,
@@ -75,6 +76,7 @@ import {
 import { noteReplContextCreated } from './optIn.js'
 import {
   createReplCodec,
+  createReplMemoryGuard,
   decodeReplWireValue,
   formatThrownErrorHeader,
   mapReplPlainErrorLine,
@@ -186,12 +188,18 @@ export async function executeCodeModeScript(
     toolDescriptors,
     evalId,
     dosLimits,
+    isOverMemory: customIsOverMemory,
     session,
   } = options
 
   noteReplContextCreated()
 
   const resolvedDosLimits = resolveReplDosLimits(dosLimits)
+  const rawIsOverMemory =
+    customIsOverMemory ??
+    createReplMemoryGuard({
+      maxMemoryDeltaBytes: resolvedDosLimits.maxMemoryBytes,
+    })
   const turnCallBudget = new ReplTurnCallBudget(resolvedDosLimits)
   const clampedTimeout = Math.max(100, Math.min(timeoutMs, REPL_MAX_TIMEOUT_MS))
   const logs: string[] = []
@@ -233,6 +241,13 @@ export async function executeCodeModeScript(
   const getStopMessage = () =>
     stopped ? stopMessage : 'Code Mode script aborted'
 
+  const checkIsOverMemory = (isFirstRead: boolean): boolean => {
+    if (!rawIsOverMemory(isFirstRead)) return false
+    binding.noMoreCalls = true
+    triggerStop(REPL_MEMORY_LIMIT_ERROR)
+    return true
+  }
+
   const vmSession =
     sessionKey !== undefined
       ? getOrCreatePersistentVmSession(sessionKey, session)
@@ -270,6 +285,9 @@ export async function executeCodeModeScript(
     }
     if (isStopped()) {
       throw new Error(getStopMessage())
+    }
+    if (checkIsOverMemory(false)) {
+      throw new RangeError(REPL_MEMORY_LIMIT_ERROR)
     }
     // Official 2.1.331 (`be.answer` / `MNt`): tool name must be a string within `mostTextChars`.
     if (
@@ -619,6 +637,7 @@ export async function executeCodeModeScript(
     turnCallBudget,
     isStopped,
     getStopMessage,
+    isOverMemory: checkIsOverMemory,
     guardedCall,
     dispatchDollar,
   }
@@ -651,6 +670,7 @@ export async function executeCodeModeScript(
       turnState: postTurn,
       isStopped: () => false,
       getStopMessage: () => 'Code Mode post-eval formatting exceeded budget',
+      isOverMemory: () => false,
     }
     return vmSession.currentCall.run(postBinding, fn)
   }
@@ -788,6 +808,9 @@ export async function executeCodeModeScript(
 
     const settled = await Promise.race([runPromise, stopPromise])
     binding.noMoreCalls = true
+    if (stopped) {
+      throw new Error(stopMessage)
+    }
     if (!settled.ok) {
       throw settled.error
     }

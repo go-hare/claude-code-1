@@ -37,6 +37,7 @@ import { openBrowser } from '../../utils/browser.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { toError } from '../../utils/errors.js'
 import {
+  createSsrfGuardedLookup,
   isBlockedHostnameOrIp,
   ssrfGuardedLookup,
 } from '../../utils/hooks/ssrfGuard.js'
@@ -151,7 +152,7 @@ function saveIdpIdToken(
 const BASE64URL_SEGMENT_RE = /^[A-Za-z0-9_-]+$/
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
 
-function isLoopbackHttpUrl(u: URL): boolean {
+export function isLoopbackHttpUrl(u: URL): boolean {
   return u.protocol === 'http:' && LOOPBACK_HOSTS.has(u.hostname.toLowerCase())
 }
 
@@ -280,8 +281,12 @@ export function clearIdpClientSecret(idpIssuer: string): void {
 }
 
 const MAX_OIDC_REDIRECTS = 5
+export const MAX_OIDC_RESPONSE_BYTES = 4 * 1024 * 1024 // 4 MiB
 const OIDC_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
+const strictSsrfGuardedLookup = createSsrfGuardedLookup({
+  allowLoopback: false,
+})
 
 export const CROSS_ORIGIN_SENSITIVE_HEADERS = [
   'authorization',
@@ -391,15 +396,76 @@ async function serializeRequestBody(
   return Buffer.from(buf)
 }
 
+function enforceFetchResponseSizeCap(
+  res: Response,
+  maxBytes: number,
+  errorPrefix: string,
+): Response {
+  const clHeader = res.headers.get('content-length')
+  if (clHeader !== null) {
+    const cl = Number(clHeader)
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      void res.body?.cancel().catch(() => {})
+      throw new Error(
+        `${errorPrefix}: response body exceeded maximum size of ${maxBytes} bytes`,
+      )
+    }
+  }
+  if (!res.body || NULL_BODY_STATUSES.has(res.status)) {
+    return res
+  }
+  const source = res.body
+  let totalBytes = 0
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined
+  const boundedStream = new ReadableStream<Uint8Array>({
+    start() {
+      reader = source.getReader()
+    },
+    async pull(controller) {
+      if (!reader) {
+        controller.close()
+        return
+      }
+      const { done, value } = await reader.read()
+      if (done) {
+        controller.close()
+        return
+      }
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        const err = new Error(
+          `${errorPrefix}: response body exceeded maximum size of ${maxBytes} bytes`,
+        )
+        void reader.cancel(err).catch(() => {})
+        controller.error(err)
+        return
+      }
+      controller.enqueue(value)
+    },
+    cancel(reason) {
+      return reader?.cancel(reason)
+    },
+  })
+  // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+  return new Response(boundedStream, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  })
+}
+
 /**
  * Node `http`/`https` fetch adapter that binds `lookup` directly to the socket
  * connect call (used on Bun where built-in `fetch` ignores undici `dispatcher`
- * and as fallback when undici is unavailable). Eliminates DNS-rebinding TOCTOU.
+ * and as fallback when undici is unavailable). Eliminates DNS-rebinding TOCTOU
+ * and caps buffered response bytes.
  */
 async function nodeHttpFetchWithLookup(
   targetUrl: URL,
   init: RequestInit | undefined,
   lookup: typeof ssrfGuardedLookup,
+  maxResponseBytes: number = MAX_OIDC_RESPONSE_BYTES,
+  errorPrefix = 'XAA IdP',
 ): Promise<Response> {
   const method = (init?.method ?? 'GET').toUpperCase()
   // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
@@ -461,11 +527,35 @@ async function nodeHttpFetchWithLookup(
         },
       },
       res => {
+        const clRaw = res.headers['content-length']
+        if (clRaw !== undefined) {
+          const cl = Number(Array.isArray(clRaw) ? clRaw[0] : clRaw)
+          if (Number.isFinite(cl) && cl > maxResponseBytes) {
+            const err = new Error(
+              `${errorPrefix}: response body exceeded maximum size of ${maxResponseBytes} bytes`,
+            )
+            res.destroy(err)
+            req.destroy(err)
+            finish(() => reject(err))
+            return
+          }
+        }
         const chunks: Buffer[] = []
+        let totalBytes = 0
         res.on('data', (chunk: Buffer | string) => {
-          chunks.push(
-            typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk,
-          )
+          const buf =
+            typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+          totalBytes += buf.byteLength
+          if (totalBytes > maxResponseBytes) {
+            const err = new Error(
+              `${errorPrefix}: response body exceeded maximum size of ${maxResponseBytes} bytes`,
+            )
+            res.destroy(err)
+            req.destroy(err)
+            finish(() => reject(err))
+            return
+          }
+          chunks.push(buf)
         })
         res.on('error', err => {
           finish(() => reject(err))
@@ -486,7 +576,7 @@ async function nodeHttpFetchWithLookup(
               method === 'HEAD' || NULL_BODY_STATUSES.has(status)
             const bodyPayload = hasNullBody
               ? null
-              : new Uint8Array(Buffer.concat(chunks))
+              : new Uint8Array(Buffer.concat(chunks, totalBytes))
             // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
             resolve(
               new Response(bodyPayload, {
@@ -550,22 +640,28 @@ export async function executeSsrfBoundFetchHop(
     fetchFn?: FetchLike
     lookup?: typeof ssrfGuardedLookup
     errorPrefix?: string
+    allowLoopback?: boolean
+    maxResponseBytes?: number
   },
 ): Promise<Response> {
   const prefix = options?.errorPrefix ?? 'XAA IdP'
+  const allowLoopback = options?.allowLoopback ?? isLoopbackHttpUrl(targetUrl)
+  const maxResponseBytes = options?.maxResponseBytes ?? MAX_OIDC_RESPONSE_BYTES
   if (targetUrl.protocol !== 'https:' && targetUrl.protocol !== 'http:') {
     throw new Error(
       `${prefix}: disallowed URL scheme ${targetUrl.protocol} for ${targetUrl.href}`,
     )
   }
-  if (isBlockedHostnameOrIp(targetUrl.hostname, { allowLoopback: true })) {
+  if (isBlockedHostnameOrIp(targetUrl.hostname, { allowLoopback })) {
     throw new Error(`${prefix}: blocked SSRF target ${targetUrl.origin}`)
   }
 
   const customLookup = options?.lookup
   const useProxy =
     customLookup === undefined && isProxyActiveForOidcUrl(targetUrl.href)
-  const effectiveLookup = customLookup ?? ssrfGuardedLookup
+  const effectiveLookup =
+    customLookup ??
+    (allowLoopback ? ssrfGuardedLookup : strictSsrfGuardedLookup)
 
   if (options?.fetchFn) {
     if (!useProxy) {
@@ -586,12 +682,14 @@ export async function executeSsrfBoundFetchHop(
         reqInit.dispatcher = dispatcher
       }
     }
-    return options.fetchFn(targetUrl, reqInit)
+    const res = await options.fetchFn(targetUrl, reqInit)
+    return enforceFetchResponseSizeCap(res, maxResponseBytes, prefix)
   }
 
   if (useProxy) {
     // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-    return fetch(targetUrl, init)
+    const res = await fetch(targetUrl, init)
+    return enforceFetchResponseSizeCap(res, maxResponseBytes, prefix)
   }
 
   // Real network path: bind lookup directly to the socket connector so there is
@@ -604,19 +702,28 @@ export async function executeSsrfBoundFetchHop(
         dispatcher,
       }
       // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-      return fetch(targetUrl, reqInit)
+      const res = await fetch(targetUrl, reqInit)
+      return enforceFetchResponseSizeCap(res, maxResponseBytes, prefix)
     }
   }
 
-  return nodeHttpFetchWithLookup(targetUrl, init, effectiveLookup)
+  return nodeHttpFetchWithLookup(
+    targetUrl,
+    init,
+    effectiveLookup,
+    maxResponseBytes,
+    prefix,
+  )
 }
 
 /**
  * Fetch helper for XAA OIDC discovery & token exchange that binds
  * `ssrfGuardedLookup` directly into the socket connector on every hop,
- * forbids `https:// -> http://` protocol downgrade redirects, strips
+ * derives loopback allowance from the initial URL (preventing non-loopback
+ * endpoints from redirecting or DNS-rebinding to localhost), caps response
+ * bytes, forbids `https:// -> http://` protocol downgrade redirects, strips
  * `authorization`/`cookie`/`proxy-authorization` across origins, and
- * converts 301/302/303 non-GET/HEAD requests to GET without body (P1-E3).
+ * converts 301/302/303 non-GET/HEAD requests to GET without body (P1-E3 / S4).
  */
 export async function ssrfGuardedOidcFetch(
   input: string | URL,
@@ -625,9 +732,14 @@ export async function ssrfGuardedOidcFetch(
     fetchFn?: FetchLike
     lookup?: typeof ssrfGuardedLookup
     forbidCrossOriginRedirects?: boolean
+    allowLoopback?: boolean
+    maxResponseBytes?: number
+    errorPrefix?: string
   },
 ): Promise<Response> {
+  const prefix = options?.errorPrefix ?? 'XAA IdP'
   let currentUrl = new URL(String(input))
+  const allowLoopback = options?.allowLoopback ?? isLoopbackHttpUrl(currentUrl)
   let currentInit: RequestInit = { ...(init ?? {}), redirect: 'manual' }
   let currentMethod = (currentInit.method ?? 'GET').toUpperCase()
 
@@ -635,7 +747,9 @@ export async function ssrfGuardedOidcFetch(
     const res = await executeSsrfBoundFetchHop(currentUrl, currentInit, {
       fetchFn: options?.fetchFn,
       lookup: options?.lookup,
-      errorPrefix: 'XAA IdP',
+      errorPrefix: prefix,
+      allowLoopback,
+      maxResponseBytes: options?.maxResponseBytes,
     })
     const location = OIDC_REDIRECT_STATUSES.has(res.status)
       ? res.headers.get('location')
@@ -649,17 +763,17 @@ export async function ssrfGuardedOidcFetch(
       nextUrl = new URL(location, currentUrl)
     } catch {
       throw new Error(
-        `XAA IdP: invalid redirect location "${location}" from ${currentUrl.origin}`,
+        `${prefix}: invalid redirect location "${location}" from ${currentUrl.origin}`,
       )
     }
     if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
       throw new Error(
-        `XAA IdP: refusing redirect to disallowed scheme ${nextUrl.protocol}`,
+        `${prefix}: refusing redirect to disallowed scheme ${nextUrl.protocol}`,
       )
     }
     if (currentUrl.protocol === 'https:' && nextUrl.protocol === 'http:') {
       throw new Error(
-        `XAA IdP: refusing HTTPS to HTTP redirect downgrade from ${currentUrl.origin} to ${nextUrl.origin}`,
+        `${prefix}: refusing HTTPS to HTTP redirect downgrade from ${currentUrl.origin} to ${nextUrl.origin}`,
       )
     }
     if (
@@ -667,12 +781,12 @@ export async function ssrfGuardedOidcFetch(
       nextUrl.origin !== currentUrl.origin
     ) {
       throw new Error(
-        `XAA IdP: refusing cross-origin redirect from ${currentUrl.origin} to ${nextUrl.origin}`,
+        `${prefix}: refusing cross-origin redirect from ${currentUrl.origin} to ${nextUrl.origin}`,
       )
     }
     if (hop >= MAX_OIDC_REDIRECTS) {
       throw new Error(
-        `XAA IdP: too many redirects (>${MAX_OIDC_REDIRECTS}) at ${currentUrl.origin}`,
+        `${prefix}: too many redirects (>${MAX_OIDC_REDIRECTS}) at ${currentUrl.origin}`,
       )
     }
 
@@ -913,6 +1027,15 @@ function waitForCallback(
       const state = parsed.query.state as string | undefined
       const err = parsed.query.error as string | undefined
 
+      // Validate state BEFORE handling error/code so a stray or forged
+      // request with a missing/mismatched state returns 400 without tearing
+      // down the callback server prematurely (M2 / official OAuth callback).
+      if (state !== expectedState) {
+        res.writeHead(400, { 'Content-Type': 'text/html' })
+        res.end('<html><body><h3>State mismatch</h3></body></html>')
+        return
+      }
+
       if (err) {
         const desc = parsed.query.error_description as string | undefined
         const safeErr = xss(err)
@@ -925,17 +1048,9 @@ function waitForCallback(
         return
       }
 
-      if (state !== expectedState) {
-        res.writeHead(400, { 'Content-Type': 'text/html' })
-        res.end('<html><body><h3>State mismatch</h3></body></html>')
-        rejectOnce(new Error('XAA IdP: state mismatch (possible CSRF)'))
-        return
-      }
-
       if (!code) {
         res.writeHead(400, { 'Content-Type': 'text/html' })
         res.end('<html><body><h3>Missing code</h3></body></html>')
-        rejectOnce(new Error('XAA IdP: callback missing code'))
         return
       }
 

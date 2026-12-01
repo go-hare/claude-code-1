@@ -14,6 +14,7 @@ import {
 import type { RemoteNativeToolSession } from '../../../utils/toolCreateRuntime.js'
 import {
   REPL_MAIN_THREAD_KEY,
+  REPL_MEMORY_LIMIT_ERROR,
   REPL_SYNC_RUN_MS,
   REPL_UNKNOWN_OR_OVERSIZED_HOST_CALL_ERROR,
 } from '../constants.js'
@@ -162,8 +163,11 @@ export function makeTurnState(): CodeModeTurnState {
     budget: CODE_MODE_STEP_BUDGET,
     stopped: false,
     budgetStopped: false,
+    memoryStopped: false,
+    memoryFirstRead: true,
     clockStops: 0,
     budgetStops: 0,
+    memoryStops: 0,
   }
 }
 
@@ -187,15 +191,21 @@ export function startCodeModeTurn(
   s.rest = s.budget
   s.stopped = false
   s.budgetStopped = false
+  s.memoryStopped = false
+  s.memoryFirstRead = true
   s.left = 0
 }
 
 /**
- * Official 2.1.328 (the counter returned by `Uc`'s injected shim): charge one
- * step. Throws a RangeError when the turn's wall clock or step budget runs out.
+ * Official 2.1.328 (the counter returned by `Uc`'s injected shim) + S9a memory
+ * guard (`isOverMemory`): charge one step. Throws a RangeError when the turn's
+ * wall clock, step budget, or memory ceiling runs out.
  * Tool-call wait time is excluded because the turn is only re-armed on resume.
  */
-export function chargeCodeModeStep(turnState: CodeModeTurnState): void {
+export function chargeCodeModeStep(
+  turnState: CodeModeTurnState,
+  isOverMemory?: (isFirstRead: boolean) => boolean,
+): void {
   const s = turnState
   if (s.bound === 0) return
   s.left--
@@ -221,6 +231,18 @@ export function chargeCodeModeStep(turnState: CodeModeTurnState): void {
     // script overran its bound; keep the canonical "timed out after Xms" text
     // so callers see one consistent stop reason.
     throw new RangeError(`Code Mode script timed out after ${s.bound}ms`)
+  }
+  if (isOverMemory !== undefined) {
+    const isFirstRead = s.memoryFirstRead
+    s.memoryFirstRead = false
+    if (isOverMemory(isFirstRead)) {
+      s.left = 0
+      if (!s.memoryStopped) {
+        s.memoryStopped = true
+        s.memoryStops++
+      }
+      throw new RangeError(REPL_MEMORY_LIMIT_ERROR)
+    }
   }
   const stride =
     now - s.lastClock >= CODE_MODE_STRIDE_CLOCK_MS
@@ -256,6 +278,7 @@ function makeOutsideEvalBinding(): CodeModeEvalBinding {
     turnCallBudget: new ReplTurnCallBudget(),
     isStopped: () => true,
     getStopMessage: () => 'Code Mode script aborted',
+    isOverMemory: () => false,
     guardedCall: toolName => unavailable(String(toolName)),
     dispatchDollar: () => async () => unavailable('Bash'),
   }
@@ -344,8 +367,9 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
     codeGeneration: { strings: false, wasm: false },
   })
   // Initialize realm-side bridge capturing realm intrinsics and locking down
-  // WebAssembly before any user code runs. Uses a randomized per-session
-  // lexical invocation slot (never exposed on `sandbox`/`globalThis`).
+  // WebAssembly + Error.prepareStackTrace before any user code runs. Uses a
+  // randomized per-session lexical invocation slot (never exposed on
+  // `sandbox`/`globalThis`).
   const invokeSlotName = `__cm_run_${randomBytes(12).toString('hex')}`
   const rawBridge = new vm.Script(createRealmBridgeInitSource(invokeSlotName), {
     filename: 'code-mode-realm-init.js',
@@ -358,15 +382,16 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
     }),
   )
 
-  // Security (E3-P1-1 / E3-P2-6 / P1-C1): keep both the step-budget checker and
-  // the raw-literal marker off `sandbox`/`self`, inject them via per-eval
-  // factory parameters, and fail-closed whenever invoked outside an active eval.
+  // Security (E3-P1-1 / E3-P2-6 / P1-C1 / S9a): keep both the step-budget
+  // checker and the raw-literal marker off `sandbox`/`self`, inject them via
+  // per-eval factory parameters, enforce `isOverMemory`, and fail-closed
+  // whenever invoked outside an active eval.
   session.checkBudgetFn = session.bridge.wrapSyncHostFn(() => {
     const active = getBinding()
     if (active.outside || active.ended) {
       throw new Error(active.getStopMessage())
     }
-    chargeCodeModeStep(active.turnState)
+    chargeCodeModeStep(active.turnState, active.isOverMemory)
     if (active.isStopped()) {
       throw new Error(active.getStopMessage())
     }
@@ -422,7 +447,14 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
       )
     }
     const owner = getBinding()
-    if (owner.ended) return 0
+    if (
+      owner.outside ||
+      owner.ended ||
+      owner.noMoreCalls ||
+      owner.isStopped()
+    ) {
+      return 0
+    }
     if (owner.timers.size >= MAX_CODE_MODE_TIMERS_PER_EVAL) {
       throw new RangeError(
         `Code Mode timer limit exceeded (max ${MAX_CODE_MODE_TIMERS_PER_EVAL} active timers per eval)`,
@@ -432,26 +464,47 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
     const ms = repeat
       ? Math.max(10, Number(delayMs) || 10)
       : Math.max(0, Number(delayMs) || 0)
+    const cancelRepeat = (): void => {
+      if (repeat) {
+        const entry = timers.armed.get(id)
+        entry?.clear()
+        owner.timers.delete(id)
+        timers.armed.delete(id)
+      }
+    }
     const fire = (): void => {
       if (!repeat) {
         owner.timers.delete(id)
         timers.armed.delete(id)
       }
-      if (owner.ended || owner.isStopped()) {
-        if (repeat) {
-          const entry = timers.armed.get(id)
-          entry?.clear()
-          owner.timers.delete(id)
-          timers.armed.delete(id)
-        }
+      if (
+        owner.outside ||
+        owner.ended ||
+        owner.noMoreCalls ||
+        owner.isStopped()
+      ) {
+        cancelRepeat()
         return
       }
       currentCall.run(owner, () => {
         const getRemaining = evalRemainingMsGetterByBinding.get(owner)
-        const remainingTurnMs = Math.min(
-          owner.clampedTimeout,
-          Math.max(1, getRemaining ? getRemaining() : owner.clampedTimeout),
-        )
+        const rawRemainingMs = getRemaining
+          ? getRemaining()
+          : owner.clampedTimeout
+        if (
+          rawRemainingMs <= 0 ||
+          owner.outside ||
+          owner.ended ||
+          owner.noMoreCalls ||
+          owner.isStopped() ||
+          owner.turnState.memoryStopped ||
+          owner.turnState.budget <= 0 ||
+          owner.isOverMemory(false)
+        ) {
+          cancelRepeat()
+          return
+        }
+        const remainingTurnMs = Math.min(owner.clampedTimeout, rawRemainingMs)
         startCodeModeTurn(
           owner.turnState,
           remainingTurnMs,
@@ -463,6 +516,15 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
           ;(cb as (...a: unknown[]) => unknown)(...args)
         } catch {
           // Unhandled timer errors must not crash host process
+        }
+        if (
+          owner.ended ||
+          owner.noMoreCalls ||
+          owner.isStopped() ||
+          owner.turnState.stopped ||
+          owner.turnState.memoryStopped
+        ) {
+          cancelRepeat()
         }
       })
     }

@@ -5,6 +5,7 @@
  * giant strings, deeply nested trees, or circular structures inside the VM
  * cannot exhaust host memory during `console.log` or script output formatting.
  */
+import { types as utilTypes } from 'node:util'
 import { REPL_PART_CAP } from '../constants.js'
 import { MAX_FORMAT_DEPTH, MAX_LOG_ENTRY_CHARS } from './types.js'
 
@@ -114,10 +115,19 @@ function writeBoundedJsonValue(
   }
 
   const obj = value as object
-  const tag = Object.prototype.toString.call(obj)
-  if (tag === '[object Date]') {
+  // Security (S9a): Refuse to inspect Proxies (their traps can run arbitrary
+  // untrusted VM code, loop indefinitely, or fabricate endless nested objects).
+  if (utilTypes.isProxy(obj)) {
+    appendBounded(state, '"[Proxy]"')
+    return
+  }
+  // Security (S9a): Use internal-slot check (`utilTypes.isDate`) and native
+  // `Date.prototype.getTime.call` instead of `Object.prototype.toString` /
+  // `obj.getTime()` so untrusted `Symbol.toStringTag` or `.getTime` getters
+  // never execute during formatting.
+  if (utilTypes.isDate(obj)) {
     try {
-      const ms = (obj as Date).getTime()
+      const ms = Date.prototype.getTime.call(obj)
       const iso = Number.isFinite(ms) ? new Date(ms).toISOString() : null
       appendBounded(state, iso !== null ? JSON.stringify(iso) : 'null')
     } catch {
@@ -141,21 +151,34 @@ function writeBoundedJsonValue(
 
     if (Array.isArray(obj)) {
       const arr = obj as unknown[]
-      if (arr.length === 0) {
+      const len = arr.length
+      if (len === 0) {
         appendBounded(state, '[]')
         return
       }
       if (!appendBounded(state, '[\n')) return
-      for (let i = 0; i < arr.length; i++) {
+      for (let i = 0; i < len; i++) {
         if (i > 0 && !appendBounded(state, ',\n')) return
         if (!appendBounded(state, indent)) return
         let elem: unknown
+        let isAccessor = false
         try {
-          elem = arr[i]
+          const desc = Object.getOwnPropertyDescriptor(arr, i)
+          if (desc === undefined) {
+            elem = null
+          } else if ('get' in desc || 'set' in desc) {
+            isAccessor = true
+          } else {
+            elem = desc.value
+          }
         } catch {
           elem = '[Unreadable]'
         }
-        writeBoundedJsonValue(elem, state, depth + 1)
+        if (isAccessor) {
+          appendBounded(state, '"[Getter]"')
+        } else {
+          writeBoundedJsonValue(elem, state, depth + 1)
+        }
         if (state.truncated) return
       }
       appendBounded(state, `\n${closingIndent}]`)
@@ -173,14 +196,25 @@ function writeBoundedJsonValue(
     for (let i = 0; i < keys.length; i++) {
       const key = keys[i]!
       let propVal: unknown
+      let isAccessor = false
       try {
-        propVal = (obj as Record<string, unknown>)[key]
+        const desc = Object.getOwnPropertyDescriptor(obj, key)
+        if (desc === undefined) {
+          continue
+        }
+        if ('get' in desc || 'set' in desc) {
+          isAccessor = true
+        } else {
+          propVal = desc.value
+        }
       } catch {
         propVal = '[Unreadable]'
       }
-      const pt = typeof propVal
-      if (pt === 'undefined' || pt === 'function' || pt === 'symbol') {
-        continue
+      if (!isAccessor) {
+        const pt = typeof propVal
+        if (pt === 'undefined' || pt === 'function' || pt === 'symbol') {
+          continue
+        }
       }
       if (!wroteAny) {
         if (!appendBounded(state, '{\n')) return
@@ -197,7 +231,11 @@ function writeBoundedJsonValue(
         return
       }
       if (!appendBounded(state, ': ')) return
-      writeBoundedJsonValue(propVal, state, depth + 1)
+      if (isAccessor) {
+        appendBounded(state, '"[Getter]"')
+      } else {
+        writeBoundedJsonValue(propVal, state, depth + 1)
+      }
       if (state.truncated) return
     }
     if (!wroteAny) {
@@ -223,7 +261,15 @@ export function formatValueBounded(
   if (t === 'bigint' || t === 'symbol' || t === 'function') {
     let raw: string
     try {
-      raw = String(value)
+      if (t === 'function') {
+        raw = utilTypes.isProxy(value)
+          ? '[Proxy Function]'
+          : Function.prototype.toString.call(value)
+      } else if (t === 'symbol') {
+        raw = Symbol.prototype.toString.call(value)
+      } else {
+        raw = BigInt.prototype.toString.call(value)
+      }
     } catch {
       raw = '<unprintable>'
     }

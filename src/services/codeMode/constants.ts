@@ -55,6 +55,11 @@ export const REPL_TURN_MAX_QUEUED_CALLS = 65_536
 export const REPL_TURN_MAX_QUEUED_NOTIFY_CALLS = 2 * REPL_TURN_MAX_QUEUED_CALLS
 /** Official `ct = 536870912` (512 MiB chars): max cumulative string data queued in one turn. */
 export const REPL_TURN_MAX_QUEUED_CHARS = 536_870_912
+/** Default RSS growth ceiling per Code Mode eval before `isOverMemory` stops execution (512 MiB). */
+export const REPL_MAX_MEMORY_DELTA_BYTES = 512 * 1024 * 1024
+/** Error message raised when a Code Mode script exceeds its memory ceiling. */
+export const REPL_MEMORY_LIMIT_ERROR =
+  'REPL: script stopped because it exceeded the memory limit.'
 
 /** Official 2.1.331 error strings for REPL / Code Mode host-call guards. */
 export const REPL_CALL_NOT_MADE_PREFIX =

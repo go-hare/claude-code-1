@@ -101,12 +101,28 @@ export function pathIsApproved(
   }
 }
 
+type PendingApprovalEntry = {
+  hops: Set<string>
+  toolUseId?: string
+}
+
+type PendingApprovalStore = {
+  byPath: Map<string, PendingApprovalEntry[]>
+  byToolUse: Map<string, Set<string>>
+}
+
+const MAX_PENDING_PER_PATH = 64
+const MAX_PENDING_BY_TOOL_USE = 512
+
 const fallbackFileToolApprovedOpenSession = { root: {} as object }
-const pendingApprovalBySession = new RootSessionSlot<Map<string, Set<string>>>(
-  () => new Map(),
+const pendingApprovalBySession = new RootSessionSlot<PendingApprovalStore>(
+  () => ({
+    byPath: new Map(),
+    byToolUse: new Map(),
+  }),
 )
 
-function getPendingApprovalMap(): Map<string, Set<string>> {
+function getPendingApprovalStore(): PendingApprovalStore {
   try {
     const session = getBootstrapSession()
     if (session?.root) return pendingApprovalBySession.of(session)
@@ -114,6 +130,26 @@ function getPendingApprovalMap(): Map<string, Set<string>> {
     // Fall back when sessionRoot is mocked
   }
   return pendingApprovalBySession.of(fallbackFileToolApprovedOpenSession)
+}
+
+function pendingToolUseKey(toolUseId: string, absolute: string): string {
+  return `${toolUseId}\0${absolute}`
+}
+
+function removeFromPathQueue(
+  store: PendingApprovalStore,
+  absolute: string,
+  predicate: (entry: PendingApprovalEntry) => boolean,
+): PendingApprovalEntry | undefined {
+  const queue = store.byPath.get(absolute)
+  if (!queue || queue.length === 0) return undefined
+  const idx = queue.findIndex(predicate)
+  if (idx === -1) return undefined
+  const [removed] = queue.splice(idx, 1)
+  if (queue.length === 0) {
+    store.byPath.delete(absolute)
+  }
+  return removed
 }
 
 /** densable i3 expired throw @176443388 */
@@ -135,7 +171,39 @@ export function noteApprovedFileToolPath(
 ): void {
   const absolute = expandPath(filePath)
   const hops = approvedPathSetFor(absolute)
-  getPendingApprovalMap().set(absolute, hops)
+  const store = getPendingApprovalStore()
+
+  let queue = store.byPath.get(absolute)
+  if (!queue) {
+    queue = []
+    store.byPath.set(absolute, queue)
+  }
+  if (toolUseId !== undefined) {
+    // Replace any prior entry for the same (toolUseId, path) rather than duplicating
+    const existingIdx = queue.findIndex(e => e.toolUseId === toolUseId)
+    if (existingIdx !== -1) {
+      queue.splice(existingIdx, 1)
+    }
+    const key = pendingToolUseKey(toolUseId, absolute)
+    if (
+      !store.byToolUse.has(key) &&
+      store.byToolUse.size >= MAX_PENDING_BY_TOOL_USE
+    ) {
+      const oldestKey = store.byToolUse.keys().next().value
+      if (oldestKey !== undefined) {
+        store.byToolUse.delete(oldestKey)
+      }
+    }
+    store.byToolUse.set(key, hops)
+  }
+  if (queue.length >= MAX_PENDING_PER_PATH) {
+    const dropped = queue.shift()
+    if (dropped?.toolUseId !== undefined) {
+      store.byToolUse.delete(pendingToolUseKey(dropped.toolUseId, absolute))
+    }
+  }
+  queue.push({ hops, toolUseId })
+
   if (toolUseId !== undefined) {
     getBootstrapSession().writePermissionStash.stash(toolUseId, absolute, [
       ...hops,
@@ -144,8 +212,9 @@ export function noteApprovedFileToolPath(
 }
 
 /**
- * densable `i3` @176443367 — consume writePermissionStash, else pending Map,
- * else fresh hops (`Ao`).
+ * densable `i3` @176443367 — consume writePermissionStash, else per-toolUseId
+ * or ref-counted per-path pending snapshot (so concurrent reads/writes of the
+ * same path never evict each other's pre-permission snapshot), else fresh hops (`Ao`).
  */
 export function takeApprovedFileToolPath(
   filePath: string,
@@ -153,7 +222,7 @@ export function takeApprovedFileToolPath(
   lane: 'write' | 'read' = 'read',
 ): Set<string> {
   const absolute = expandPath(filePath)
-  const pendingApproval = getPendingApprovalMap()
+  const store = getPendingApprovalStore()
   if (toolUseId !== undefined && lane === 'write') {
     const consumed = getBootstrapSession().writePermissionStash.consume(
       toolUseId,
@@ -165,20 +234,46 @@ export function takeApprovedFileToolPath(
       )
     }
     if (consumed !== undefined) {
-      pendingApproval.delete(absolute)
+      store.byToolUse.delete(pendingToolUseKey(toolUseId, absolute))
+      removeFromPathQueue(store, absolute, e => e.toolUseId === toolUseId)
       return new Set(consumed)
     }
   }
-  const snap = pendingApproval.get(absolute)
-  if (snap) {
-    pendingApproval.delete(absolute)
-    return snap
+  if (toolUseId !== undefined) {
+    const key = pendingToolUseKey(toolUseId, absolute)
+    const byId = store.byToolUse.get(key)
+    if (byId !== undefined) {
+      store.byToolUse.delete(key)
+      removeFromPathQueue(store, absolute, e => e.toolUseId === toolUseId)
+      return byId
+    }
+    // Fall back only to an untagged entry (never steal another toolUseId's snapshot)
+    const untagged = removeFromPathQueue(
+      store,
+      absolute,
+      e => e.toolUseId === undefined,
+    )
+    if (untagged !== undefined) {
+      return untagged.hops
+    }
+    return approvedPathSetFor(absolute)
+  }
+  const entry =
+    removeFromPathQueue(store, absolute, e => e.toolUseId === undefined) ??
+    removeFromPathQueue(store, absolute, () => true)
+  if (entry !== undefined) {
+    if (entry.toolUseId !== undefined) {
+      store.byToolUse.delete(pendingToolUseKey(entry.toolUseId, absolute))
+    }
+    return entry.hops
   }
   return approvedPathSetFor(absolute)
 }
 
 export function clearApprovedFileToolPathsForTests(): void {
-  getPendingApprovalMap().clear()
+  const store = getPendingApprovalStore()
+  store.byPath.clear()
+  store.byToolUse.clear()
 }
 
 /** densable `jn(t)&&!Ds(t)||yr(t)` — UNC (not WSL) or NT-object. */
