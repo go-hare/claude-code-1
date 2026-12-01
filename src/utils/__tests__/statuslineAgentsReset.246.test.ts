@@ -24,9 +24,26 @@ import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 const srcRoot = join(import.meta.dir, '../..')
-const state = readFileSync(join(srcRoot, 'bootstrap/state.ts'), 'utf8')
+const state = readFileSync(
+  join(srcRoot, 'bootstrap/state/costAndBudget.ts'),
+  'utf8',
+)
+const allStateSrc = () => {
+  const dir = join(srcRoot, 'bootstrap/state')
+  return [
+    readFileSync(join(srcRoot, 'bootstrap/state.ts'), 'utf8'),
+    ...readdirSync(dir)
+      .filter(f => f.endsWith('.ts'))
+      .sort()
+      .map(f => readFileSync(join(dir, f), 'utf8')),
+  ].join('\n')
+}
 const tracker = readFileSync(join(srcRoot, 'cost-tracker.ts'), 'utf8')
 const repl = readFileSync(join(srcRoot, 'screens/REPL.tsx'), 'utf8')
+const replSessionLifecycle = readFileSync(
+  join(srcRoot, 'screens/repl/useReplSessionLifecycle.tsx'),
+  'utf8',
+)
 const agentViewDir = join(srcRoot, 'screens/agentView')
 const agentView = [
   readFileSync(join(srcRoot, 'screens/AgentView.tsx'), 'utf8'),
@@ -45,7 +62,7 @@ describe('HAVE #31 statusline agents reset (2.1.246)', () => {
     expect(tracker).toContain('saveCurrentSessionCosts')
     expect(tracker).toContain('restoreCostStateForSession')
     expect(state).toContain('export function resetCostState(')
-    expect(repl).toContain('resetCostState()')
+    expect(replSessionLifecycle).toContain('resetCostState()')
     expect(repl).toContain("repinScroll(true, 'agent-view-change')")
     const viewChange = repl.slice(
       repl.indexOf("repinScroll(true, 'agent-view-change')") - 400,
@@ -56,9 +73,10 @@ describe('HAVE #31 statusline agents reset (2.1.246)', () => {
     expect(viewChange).not.toContain('resetCostState')
     expect(agentView).not.toContain('resetCostState')
     expect(teammate).not.toContain('resetCostState')
-    expect(state).not.toContain('saveSessionCostsForTransition')
-    expect(state).not.toContain('restoreCostLedgerSnapshot')
-    expect(state).not.toContain('scopeCostLedgerToCurrentSession')
+    const allState = allStateSrc()
+    expect(allState).not.toContain('saveSessionCostsForTransition')
+    expect(allState).not.toContain('restoreCostLedgerSnapshot')
+    expect(allState).not.toContain('scopeCostLedgerToCurrentSession')
     expect(tracker).not.toContain('saveSessionCostsForTransition')
     expect(tracker).not.toContain('restoreCostLedgerSnapshot')
     expect(tracker).not.toContain('scopeCostLedgerToCurrentSession')

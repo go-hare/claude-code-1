@@ -8,6 +8,7 @@ import isEqual from 'lodash-es/isEqual.js'
 import type { SettingSource } from './constants.js'
 import type { SettingsJson } from './types.js'
 import type { SettingsWithErrors, ValidationError } from './validation.js'
+import { registerSettingsCacheInvalidator } from '../../bootstrap/state/settingsAndExtensions.js'
 import { getBootstrapSessionHost } from '../sessionHost.js'
 import { createSignal } from '../signal.js'
 import { isHoverRestOn } from '../storageV5/hoverRestPin.js'
@@ -397,6 +398,11 @@ export function setCachedParsedFile(path: string, value: ParsedSettings): void {
 /**
  * Official Yl(e) — fGt.invalidateAll via mGt.of(host).
  * Optional retain opts for Gqe/z re-seed path. Leftover callers keep this name.
+ *
+ * Note: because invalidation is registered with `settingsAndExtensions.ts` by
+ * callback value at module load, tests observing invalidation should use
+ * `getSettingsOwner().onInvalidate(...)` rather than
+ * `mock.module('settingsCache')`.
  */
 export function resetSettingsCache(e?: { userLayer?: string }): void {
   owner().invalidateAll(e)
@@ -443,3 +449,5 @@ export function setPluginSettingsBase(
 export function clearPluginSettingsBase(): void {
   owner().clearPluginBase()
 }
+
+registerSettingsCacheInvalidator(resetSettingsCache)

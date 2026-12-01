@@ -3,7 +3,7 @@
  * Gold: docs/upstream-extraction/v2.1.248/snippets/gold-248-stickyBetas.txt
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import { getBootstrapSession } from '../../utils/sessionHost.js'
@@ -19,7 +19,18 @@ import {
 } from '../state.js'
 
 const stateSrc = () =>
-  readFileSync(join(import.meta.dir, '../state.ts'), 'utf8')
+  readFileSync(join(import.meta.dir, '../state/requestAndLatches.ts'), 'utf8')
+
+const allStateSrc = () => {
+  const dir = join(import.meta.dir, '../state')
+  return [
+    readFileSync(join(import.meta.dir, '../state.ts'), 'utf8'),
+    ...readdirSync(dir)
+      .filter(f => f.endsWith('.ts'))
+      .sort()
+      .map(f => readFileSync(join(dir, f), 'utf8')),
+  ].join('\n')
+}
 
 describe('248 stickyBetas (oe / Yd / Pvt)', () => {
   afterEach(() => {
@@ -28,14 +39,15 @@ describe('248 stickyBetas (oe / Yd / Pvt)', () => {
 
   test('wrappers read/write conversationLatches; STATE dual-write cut', () => {
     const src = stateSrc()
+    const allSrc = allStateSrc()
     expect(src).toContain(
       'getBootstrapSession().conversationLatches.stickyBetas()',
     )
     expect(src).toContain(
       'getBootstrapSession().conversationLatches.unlatchStickyBetas()',
     )
-    expect(src).not.toContain('requestLatches.stickyBetas')
-    expect(src).not.toMatch(/\bSTATE\.stickyBetas/)
+    expect(allSrc).not.toContain('requestLatches.stickyBetas')
+    expect(allSrc).not.toMatch(/\bSTATE\.stickyBetas/)
   })
 
   test('stickySend / stickyReject / reset round-trip on bag', () => {

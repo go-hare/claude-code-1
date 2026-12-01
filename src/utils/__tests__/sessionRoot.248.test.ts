@@ -10,7 +10,7 @@
  * - sn @178548001
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import {
@@ -70,6 +70,17 @@ import { DEFAULT_SURFACE_CAPS } from '../sessionSlots.js'
 
 function src(rel: string): string {
   return readFileSync(join(import.meta.dir, rel), 'utf8')
+}
+
+function allStateSrc(): string {
+  const dir = join(import.meta.dir, '../../bootstrap/state')
+  return [
+    readFileSync(join(import.meta.dir, '../../bootstrap/state.ts'), 'utf8'),
+    ...readdirSync(dir)
+      .filter(f => f.endsWith('.ts'))
+      .sort()
+      .map(f => readFileSync(join(dir, f), 'utf8')),
+  ].join('\n')
 }
 
 const OFFICIAL_CLASS_NAMES = [
@@ -245,7 +256,7 @@ describe('densable 2.1.248 leftover Session is official n()', () => {
     expect(slots).toContain('scrollDraining()')
     expect(slots).toContain('markScrollActivity()')
     expect(slots).toContain('waitForScrollIdle()')
-    const state = src('../../bootstrap/state.ts')
+    const state = src('../../bootstrap/state/surfaceAndPresence.ts')
     expect(state).toContain(
       'function mde(){return n().userPresence.scrollDraining()}',
     )
@@ -260,7 +271,10 @@ describe('densable 2.1.248 leftover Session is official n()', () => {
   })
 
   test('leftover Ue/We/Ge wrappers and Be/mGt go through k.host', () => {
-    const state = src('../../bootstrap/state.ts')
+    const state = src('../../bootstrap/state/credentialsAndWiring.ts')
+    const telemetryState = src(
+      '../../bootstrap/state/telemetryAndDiagnostics.ts',
+    )
     expect(state).toContain(
       'function TL(){return n().host.mcpProcessWiring.strictConfig()}',
     )
@@ -273,7 +287,7 @@ describe('densable 2.1.248 leftover Session is official n()', () => {
     expect(state).toContain(
       'function bEr(){return n().host.proactivity.selectorGate()}',
     )
-    expect(state).toContain('n().host.telemetryHandles.installMeter')
+    expect(telemetryState).toContain('n().host.telemetryHandles.installMeter')
     const host = src('../sessionHost.ts')
     expect(host).toContain('telemetryHandles: new TelemetryHandles()')
     const cache = src('../settings/settingsCache.ts')
@@ -363,14 +377,15 @@ describe('densable 2.1.248 leftover Session is official n()', () => {
     expect(gw).not.toContain('let gatewayAuth:')
     expect(gw).toContain('credentialSlots.gatewayRefreshInFlight()')
     expect(gw).not.toContain('let gatewayRefreshInFlight:')
-    const state = src('../../bootstrap/state.ts')
+    const state = src('../../bootstrap/state/requestAndLatches.ts')
     expect(state).toContain(
       'n().host.requestLatches.midConvCachePromotionRejected()',
     )
     expect(state).toContain('markMidConvCachePromotionRejected()')
     expect(state).toContain('resetRequestLatches()')
-    expect(state).not.toContain('clearMidConvCachePromotionRejected()')
-    expect(state).not.toContain('setMidConvCachePromotionRejected')
+    const allState = allStateSrc()
+    expect(allState).not.toContain('clearMidConvCachePromotionRejected()')
+    expect(allState).not.toContain('setMidConvCachePromotionRejected')
     const session = {
       url: 'https://gw.example',
       jwt: 'tok',
@@ -407,18 +422,19 @@ describe('densable 2.1.248 leftover Session is official n()', () => {
   })
 
   test('leftover _e/qe/Ne credential request and housekeeping wrappers', () => {
-    const state = src('../../bootstrap/state.ts')
-    expect(state).toContain('oauthTokenFromBgSnapshot()')
-    expect(state).toContain('resetFdCredentialState()')
-    expect(state).toContain('stampAuthenticatedAccount')
-    expect(state).toContain('thinkingTypeOverrides()')
-    expect(state).toContain('recordServedModels')
-    expect(state).toContain('markEffortUnsupported')
-    expect(state).toContain('markStrictPrefixLockStoodDown')
-    expect(state).toContain('markPerTurnEffortOkEmitted')
-    expect(state).toContain('recordInferenceProfileBackingModel')
-    expect(state).toContain('backgroundHousekeeping.claim()')
-    expect(state).toContain('claimStagingReap()')
+    const credState = src('../../bootstrap/state/credentialsAndWiring.ts')
+    const reqState = src('../../bootstrap/state/requestAndLatches.ts')
+    expect(credState).toContain('oauthTokenFromBgSnapshot()')
+    expect(credState).toContain('resetFdCredentialState()')
+    expect(credState).toContain('stampAuthenticatedAccount')
+    expect(reqState).toContain('thinkingTypeOverrides()')
+    expect(reqState).toContain('recordServedModels')
+    expect(reqState).toContain('markEffortUnsupported')
+    expect(reqState).toContain('markStrictPrefixLockStoodDown')
+    expect(reqState).toContain('markPerTurnEffortOkEmitted')
+    expect(reqState).toContain('recordInferenceProfileBackingModel')
+    expect(credState).toContain('backgroundHousekeeping.claim()')
+    expect(credState).toContain('claimStagingReap()')
 
     expect(isOauthTokenFromBgSnapshot()).toBe(false)
     setOauthTokenFromBgSnapshot(true)
@@ -472,17 +488,24 @@ describe('densable 2.1.248 leftover Session is official n()', () => {
     expect(root).toContain('Official i7 @178495421')
     expect(root).toContain('CLAUDE_CODE_REMOTE_SESSION_ID')
     const prev = process.env.CLAUDE_CODE_REMOTE_SESSION_ID
-    process.env.CLAUDE_CODE_REMOTE_SESSION_ID = 'remote-align'
-    resetSessionHostForTests()
-    const first = getBootstrapSession().id
-    resetSessionHostForTests()
-    const second = getBootstrapSession().id
-    expect(first).toBe(second)
-    expect(first).toMatch(
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
-    )
-    if (prev === undefined) delete process.env.CLAUDE_CODE_REMOTE_SESSION_ID
-    else process.env.CLAUDE_CODE_REMOTE_SESSION_ID = prev
-    resetSessionHostForTests()
+    const prevChild = process.env.CLAUDE_CODE_CHILD_SESSION
+    try {
+      process.env.CLAUDE_CODE_REMOTE_SESSION_ID = 'remote-align'
+      delete process.env.CLAUDE_CODE_CHILD_SESSION
+      resetSessionHostForTests()
+      const first = getBootstrapSession().id
+      resetSessionHostForTests()
+      const second = getBootstrapSession().id
+      expect(first).toBe(second)
+      expect(first).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      )
+    } finally {
+      if (prev === undefined) delete process.env.CLAUDE_CODE_REMOTE_SESSION_ID
+      else process.env.CLAUDE_CODE_REMOTE_SESSION_ID = prev
+      if (prevChild === undefined) delete process.env.CLAUDE_CODE_CHILD_SESSION
+      else process.env.CLAUDE_CODE_CHILD_SESSION = prevChild
+      resetSessionHostForTests()
+    }
   })
 })

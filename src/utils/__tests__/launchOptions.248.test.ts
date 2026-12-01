@@ -10,7 +10,7 @@
  * - AL / Rwn @178553301
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import {
@@ -60,6 +60,17 @@ function src(rel: string): string {
   return readFileSync(join(import.meta.dir, rel), 'utf8')
 }
 
+function allStateSrc(): string {
+  const dir = join(import.meta.dir, '../../bootstrap/state')
+  return [
+    readFileSync(join(import.meta.dir, '../../bootstrap/state.ts'), 'utf8'),
+    ...readdirSync(dir)
+      .filter(f => f.endsWith('.ts'))
+      .sort()
+      .map(f => readFileSync(join(dir, f), 'utf8')),
+  ].join('\n')
+}
+
 beforeEach(() => {
   resetSessionHostForTests()
   resetForkReplayLaunchConfig()
@@ -93,7 +104,7 @@ describe('densable 2.1.248 leftover LaunchOptions is official Ie', () => {
   })
 
   test('Yk / c7e go through n().host.launchOptions.restrictedSession', () => {
-    const state = src('../../bootstrap/state.ts')
+    const state = src('../../bootstrap/state/launchOptions.ts')
     expect(state).toContain(
       'function Yk(){return n().host.launchOptions.restrictedSession()}',
     )
@@ -110,7 +121,7 @@ describe('densable 2.1.248 leftover LaunchOptions is official Ie', () => {
   })
 
   test('KEn / YEn go through host.todoToolsOptIn', () => {
-    const state = src('../../bootstrap/state.ts')
+    const state = src('../../bootstrap/state/launchOptions.ts')
     expect(state).toContain(
       'function KEn(){return n().host.launchOptions.todoToolsOptIn()}',
     )
@@ -175,7 +186,7 @@ describe('densable 2.1.248 leftover LaunchOptions is official Ie', () => {
   })
 
   test('leftover STATE wrappers go through host.launchOptions', () => {
-    const state = src('../../bootstrap/state.ts')
+    const state = src('../../bootstrap/state/launchOptions.ts')
     expect(state).toContain(
       'function De(){return!n().host.launchOptions.isInteractive()}',
     )
@@ -242,9 +253,10 @@ describe('densable 2.1.248 leftover LaunchOptions is official Ie', () => {
     expect(state).toContain(
       'function f7e(){return De()&&n().host.launchOptions.clientType()!=="claude-vscode"}',
     )
-    expect(state).not.toContain('isForceSessionPersistenceEnabled')
-    expect(state).not.toContain('export function getSessionStartType')
-    expect(state).not.toContain('export function setSessionStartType')
+    const allState = allStateSrc()
+    expect(allState).not.toContain('isForceSessionPersistenceEnabled')
+    expect(allState).not.toContain('export function getSessionStartType')
+    expect(allState).not.toContain('export function setSessionStartType')
 
     const opts = getBootstrapSessionHost().launchOptions
     expect(getIsInteractive()).toBe(false)

@@ -186,7 +186,7 @@ FEATURE_TOKEN_BUDGET=1 bun run dev
 |------|------|------|
 | `src/utils/tokenBudget.ts` | 73 | 正则解析 + 位置查找 + 续接消息生成 |
 | `src/query/tokenBudget.ts` | 93 | 预算追踪器 + continue/stop 决策 |
-| `src/bootstrap/state.ts:712-732` | 21 | turn 级 token 快照状态（委托 `turnBudget`） |
+| `src/bootstrap/state/costAndBudget.ts:138-158` | 21 | turn 级 token 快照状态（委托 `turnBudget`） |
 | `src/constants/prompts.ts:929-962` | 34 | `total_tokens_reminder` 系统段落 |
 | `src/utils/attachments/modeAndEffortReminders.ts:832-848` | 17 | `output_token_usage` attachment 生成 |
 | `src/utils/messages/attachmentNormalizer.ts:1061-1074` | 14 | `output_token_usage` 渲染为 `<system-reminder>` |

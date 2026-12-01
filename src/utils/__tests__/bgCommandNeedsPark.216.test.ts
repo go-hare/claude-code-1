@@ -130,7 +130,10 @@ describe('densable copy + CUt source contracts', () => {
   })
 
   test('setAttacherCaps emits subscribeAttacherCaps', () => {
-    const src = readFileSync(join(ROOT, 'bootstrap/state.ts'), 'utf8')
+    const src = readFileSync(
+      join(ROOT, 'bootstrap/state/surfaceAndPresence.ts'),
+      'utf8',
+    )
     expect(src).toContain('subscribeAttacherCaps')
     expect(src).toContain('attacherCapsListeners')
   })

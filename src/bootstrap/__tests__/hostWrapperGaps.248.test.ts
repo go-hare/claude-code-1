@@ -3,7 +3,7 @@
  * Gold: gold-248-ie-wrappers / gold-248-host-missing / gold-248-turn-map.
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import {
@@ -41,8 +41,19 @@ import {
   setWizardOperatorToolsEnabled,
 } from '../state.js'
 
-const stateSrc = () =>
-  readFileSync(join(import.meta.dir, '../state.ts'), 'utf8')
+const stateFile = (name: string) =>
+  readFileSync(join(import.meta.dir, '../state', name), 'utf8')
+
+const allStateSrc = () => {
+  const dir = join(import.meta.dir, '../state')
+  return [
+    readFileSync(join(import.meta.dir, '../state.ts'), 'utf8'),
+    ...readdirSync(dir)
+      .filter(f => f.endsWith('.ts'))
+      .sort()
+      .map(f => readFileSync(join(dir, f), 'utf8')),
+  ].join('\n')
+}
 
 describe('248 host wrapper gaps (Ie + requestJournal)', () => {
   afterEach(() => {
@@ -51,14 +62,14 @@ describe('248 host wrapper gaps (Ie + requestJournal)', () => {
   })
 
   test('promptIndex wrappers go through requestJournal; clear resets index', () => {
-    const src = stateSrc()
+    const src = stateFile('requestAndLatches.ts')
     expect(src).toContain(
       'function Dvt(){return n().requestJournal.promptIndex()}',
     )
     expect(src).toContain(
       'function mTn(){return n().requestJournal.incrementPromptIndex()}',
     )
-    expect(src).not.toMatch(/STATE\.promptIndex/)
+    expect(allStateSrc()).not.toMatch(/STATE\.promptIndex/)
 
     expect(getPromptIndex()).toBe(0)
     expect(incrementPromptIndex()).toBe(1)
@@ -72,7 +83,7 @@ describe('248 host wrapper gaps (Ie + requestJournal)', () => {
   })
 
   test('Ie leftover wrappers from gold-248-ie-wrappers / host-missing', () => {
-    const src = stateSrc()
+    const src = stateFile('launchOptions.ts')
     expect(src).toContain(
       'function xEn(){return n().host.launchOptions.printOutputFormat()}',
     )
@@ -94,7 +105,7 @@ describe('248 host wrapper gaps (Ie + requestJournal)', () => {
     expect(src).toContain(
       'function vg(){return n().host.launchOptions.disableSlashCommands()}',
     )
-    expect(src).not.toContain('export function getSessionStartType')
+    expect(allStateSrc()).not.toContain('export function getSessionStartType')
 
     const opts = getBootstrapSessionHost().launchOptions
     setPrintOutputFormat('stream-json')

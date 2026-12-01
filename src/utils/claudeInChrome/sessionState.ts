@@ -1,3 +1,7 @@
+import {
+  registerClaudeInChromeSessionHooks,
+  takeBootstrapClaudeInChromeSessionPromptActive,
+} from '../../bootstrap/state/settingsAndExtensions.js'
 import { getBootstrapSessionHost } from '../sessionHost.js'
 
 /**
@@ -69,9 +73,11 @@ export type ChromeBrowserHints = {
   hostPlatform?: 'darwin' | 'win32' | 'linux'
 }
 
-function createChromeInstallSessionState(): ChromeInstallSessionState {
+function createChromeInstallSessionState(
+  host: object,
+): ChromeInstallSessionState {
   return {
-    wiredThisSession: false,
+    wiredThisSession: takeBootstrapClaudeInChromeSessionPromptActive(host),
     installUpsellResolution: undefined,
     installUpsellBypassSuppressionCounted: false,
     bridgeBinding: undefined,
@@ -94,7 +100,7 @@ export function getChromeInstallSessionState(): ChromeInstallSessionState {
   const host = getBootstrapSessionHost()
   let state = stateByHost.get(host)
   if (!state) {
-    state = createChromeInstallSessionState()
+    state = createChromeInstallSessionState(host)
     stateByHost.set(host, state)
   }
   return state
@@ -203,3 +209,8 @@ export function hintedLocalDeviceIds(): Map<string, 'live'> | undefined {
 export function hintedHostPlatform(): 'darwin' | 'win32' | 'linux' | undefined {
   return getChromeInstallSessionState().browserHints?.hostPlatform
 }
+
+registerClaudeInChromeSessionHooks({
+  get: isClaudeInChromeWiredThisSession,
+  set: setClaudeInChromeWiredThisSession,
+})

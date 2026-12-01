@@ -3,7 +3,7 @@
  * Locks getters/setters that already mint official bags; residuals stay on STATE.
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import {
@@ -48,8 +48,19 @@ import {
   updateLastInteractionTime,
 } from '../state.js'
 
-const stateSrc = () =>
-  readFileSync(join(import.meta.dir, '../state.ts'), 'utf8')
+const stateFile = (name: string) =>
+  readFileSync(join(import.meta.dir, '../state', name), 'utf8')
+
+const allStateSrc = () => {
+  const dir = join(import.meta.dir, '../state')
+  return [
+    readFileSync(join(import.meta.dir, '../state.ts'), 'utf8'),
+    ...readdirSync(dir)
+      .filter(f => f.endsWith('.ts'))
+      .sort()
+      .map(f => readFileSync(join(dir, f), 'utf8')),
+  ].join('\n')
+}
 
 describe('248 leftover STATE bag rewires', () => {
   afterEach(() => {
@@ -57,7 +68,8 @@ describe('248 leftover STATE bag rewires', () => {
   })
 
   test('interaction time + onInteraction go through userPresence', () => {
-    const src = stateSrc()
+    const src = stateFile('surfaceAndPresence.ts')
+    const allSrc = allStateSrc()
     expect(src).toContain(
       'getBootstrapSession().userPresence.recordInteraction(immediate)',
     )
@@ -65,8 +77,8 @@ describe('248 leftover STATE bag rewires', () => {
     expect(src).toContain(
       'getBootstrapSession().userPresence.interactionFired.subscribe(listener)',
     )
-    expect(src).not.toContain('STATE.lastInteractionTime')
-    expect(src).not.toContain('interactionSignal')
+    expect(allSrc).not.toContain('STATE.lastInteractionTime')
+    expect(allSrc).not.toContain('interactionSignal')
 
     const before = getLastInteractionTime()
     let fired = 0
@@ -92,13 +104,13 @@ describe('248 leftover STATE bag rewires', () => {
     expect(getBootstrapSession().surfaceCapabilities.mainLoopBusy()).toBe(true)
     expect(getMainLoopBusy()).toBe(true)
     setMainLoopBusy(false)
-    expect(stateSrc()).not.toMatch(/STATE\.mainLoopBusy\s*=/)
+    expect(allStateSrc()).not.toMatch(/STATE\.mainLoopBusy\s*=/)
   })
 
   test('sessionCronTasks dual-write cut; getters read sessionCron', () => {
-    const src = stateSrc()
-    expect(src).not.toContain('STATE.sessionCronTasks')
-    expect(src).not.toContain('STATE.loopChainStartedAt')
+    const allSrc = allStateSrc()
+    expect(allSrc).not.toContain('STATE.sessionCronTasks')
+    expect(allSrc).not.toContain('STATE.loopChainStartedAt')
     addSessionCronTask({
       id: 't1',
       cron: '* * * * *',
@@ -112,9 +124,9 @@ describe('248 leftover STATE bag rewires', () => {
   })
 
   test('cachedClaudeMdContent + teleportedSessionInfo on sessionFlags', () => {
-    const src = stateSrc()
-    expect(src).not.toContain('STATE.cachedClaudeMdContent')
-    expect(src).not.toContain('STATE.teleportedSessionInfo')
+    const allSrc = allStateSrc()
+    expect(allSrc).not.toContain('STATE.cachedClaudeMdContent')
+    expect(allSrc).not.toContain('STATE.teleportedSessionInfo')
 
     setCachedClaudeMdContent('# hi')
     expect(getCachedClaudeMdContent()).toBe('# hi')
@@ -135,7 +147,7 @@ describe('248 leftover STATE bag rewires', () => {
   })
 
   test('registeredHooks live on hookRegistry holder only', () => {
-    expect(stateSrc()).not.toMatch(/STATE\.registeredHooks\s*=/)
+    expect(allStateSrc()).not.toMatch(/STATE\.registeredHooks\s*=/)
     registerHookCallbacks({
       PreToolUse: [{ matcher: 'Bash', hooks: [] }],
     } as never)
@@ -150,12 +162,13 @@ describe('248 leftover STATE bag rewires', () => {
   })
 
   test('cost getters read costLedger; reset/restore cut dead STATE writes', () => {
-    const src = stateSrc()
+    const src = stateFile('costAndBudget.ts')
+    const allSrc = allStateSrc()
     expect(src).toContain('s.costLedger.reset(s.id)')
     expect(src).toContain('costLedger.restore({')
-    expect(src).not.toMatch(/STATE\.totalCostUSD\s*=/)
-    expect(src).not.toMatch(/STATE\.hasUnknownModelCost\s*=/)
-    expect(src).not.toMatch(/STATE\.modelUsage\s*=/)
+    expect(allSrc).not.toMatch(/STATE\.totalCostUSD\s*=/)
+    expect(allSrc).not.toMatch(/STATE\.hasUnknownModelCost\s*=/)
+    expect(allSrc).not.toMatch(/STATE\.modelUsage\s*=/)
 
     setCostStateForRestore({
       totalCostUSD: 1.25,
@@ -177,7 +190,7 @@ describe('248 leftover STATE bag rewires', () => {
   })
 
   test('model override setter is bag-only', () => {
-    expect(stateSrc()).not.toMatch(/STATE\.mainLoopModelOverride\s*=/)
+    expect(allStateSrc()).not.toMatch(/STATE\.mainLoopModelOverride\s*=/)
     setMainLoopModelOverride('claude-opus-4-6' as never)
     expect(getBootstrapSession().modelSelection.mainLoopModelOverride()).toBe(
       'claude-opus-4-6',
@@ -185,20 +198,23 @@ describe('248 leftover STATE bag rewires', () => {
   })
 
   test('requestJournal lastMain/postCompaction bag-only; header latches KEEP STATE', () => {
-    const src = stateSrc()
-    expect(src).not.toMatch(/STATE\.lastMainRequestId/)
-    expect(src).not.toMatch(/STATE\.pendingPostCompaction/)
-    expect(src).not.toMatch(/STATE\.lastApiCompletionTimestamp/)
-    expect(src).toContain(
+    const reqSrc = stateFile('requestAndLatches.ts')
+    const featSrc = stateFile('sessionFeatures.ts')
+    const surfSrc = stateFile('surfaceAndPresence.ts')
+    const allSrc = allStateSrc()
+    expect(allSrc).not.toMatch(/STATE\.lastMainRequestId/)
+    expect(allSrc).not.toMatch(/STATE\.pendingPostCompaction/)
+    expect(allSrc).not.toMatch(/STATE\.lastApiCompletionTimestamp/)
+    expect(reqSrc).toContain(
       'getBootstrapSession().requestJournal.lastMainRequestId()',
     )
-    expect(src).toContain(
+    expect(reqSrc).toContain(
       'getBootstrapSession().requestJournal.replaceLastMainRequestId(requestId)',
     )
-    expect(src).toContain(
+    expect(reqSrc).toContain(
       'getBootstrapSession().requestJournal.replacePendingPostCompaction(true)',
     )
-    expect(src).toContain(
+    expect(reqSrc).toContain(
       'getBootstrapSession().requestJournal.pendingPostCompaction()',
     )
 
@@ -215,120 +231,137 @@ describe('248 leftover STATE bag rewires', () => {
     expect(consumePostCompaction()).toBe(false)
 
     // Zero STATE global bag — all remaining session/host latches moved to Session/SessionHost
-    expect(src).not.toMatch(/\bSTATE\./)
-    expect(src).not.toMatch(/function getInitialState\b/)
-    expect(src).toContain(
+    expect(allSrc).not.toMatch(/\bSTATE\./)
+    expect(allSrc).not.toMatch(/function getInitialState\b/)
+    expect(reqSrc).toContain(
       'getBootstrapSession().conversationLatches.promptCache1hEligible()',
     )
-    expect(src).toContain(
+    expect(reqSrc).toContain(
       'getBootstrapSession().conversationLatches.afkModeHeaderLatched()',
     )
-    expect(src).toContain(
+    expect(reqSrc).toContain(
       'getBootstrapSession().conversationLatches.fastModeHeaderLatched()',
     )
-    expect(src).toContain(
+    expect(reqSrc).toContain(
       'getBootstrapSession().conversationLatches.cacheEditingHeaderLatched()',
     )
-    expect(src).toContain('getHostTeleportedSessionIds()')
-    expect(src).toContain(
+    expect(featSrc).toContain('getHostTeleportedSessionIds()')
+    expect(surfSrc).toContain(
       'getBootstrapSession().surfaceCapabilities.replBridgeSessionId()',
     )
   })
 
   test('248 dead STATE type fields cut; bags own midConv/sticky/foundry/allowlist/directConnect/replBridge/hooks', () => {
-    const src = stateSrc()
+    const allSrc = allStateSrc()
+    const reqSrc = stateFile('requestAndLatches.ts')
+    const credSrc = stateFile('credentialsAndWiring.ts')
+    const surfSrc = stateFile('surfaceAndPresence.ts')
+    const featSrc = stateFile('sessionFeatures.ts')
+    const costSrc = stateFile('costAndBudget.ts')
     // type+init residue removed (LAND)
-    expect(src).not.toMatch(/midConvCachePromotionRejected:\s*boolean/)
-    expect(src).not.toMatch(/stickyBetas:\s*\{/)
-    expect(src).not.toMatch(/foundryDeploymentCapabilities:\s*Map/)
-    expect(src).not.toMatch(/promptCache1hAllowlist:\s*string/)
-    expect(src).not.toMatch(/directConnectServerUrl:\s*string/)
-    expect(src).not.toMatch(/replBridgeActive:\s*boolean/)
-    expect(src).not.toMatch(/mainThreadAgentHooks:\s*\n/)
-    expect(src).not.toMatch(/\bSTATE\./)
-    expect(src).not.toContain('foundryDeploymentCapabilities: new Map()')
-    expect(src).not.toContain('midConvCachePromotionRejected: false')
-    expect(src).not.toContain('directConnectServerUrl: undefined')
-    expect(src).not.toContain('replBridgeActive: false')
-    expect(src).not.toContain('promptCache1hAllowlist: null')
-    expect(src).not.toContain('totalCostUSD: 0')
-    expect(src).not.toContain('lastInteractionTime: Date.now()')
-    expect(src).not.toContain('mainLoopBusy: false')
-    expect(src).not.toContain('teleportedSessionInfo: null')
-    expect(src).not.toContain('loopChainStartedAt: {}')
-    expect(src).not.toContain(
+    expect(allSrc).not.toMatch(/midConvCachePromotionRejected:\s*boolean/)
+    expect(allSrc).not.toMatch(/stickyBetas:\s*\{/)
+    expect(allSrc).not.toMatch(/foundryDeploymentCapabilities:\s*Map/)
+    expect(allSrc).not.toMatch(/promptCache1hAllowlist:\s*string/)
+    expect(allSrc).not.toMatch(/directConnectServerUrl:\s*string/)
+    expect(allSrc).not.toMatch(/replBridgeActive:\s*boolean/)
+    expect(allSrc).not.toMatch(/mainThreadAgentHooks:\s*\n/)
+    expect(allSrc).not.toMatch(/\bSTATE\./)
+    expect(allSrc).not.toContain('foundryDeploymentCapabilities: new Map()')
+    expect(allSrc).not.toContain('midConvCachePromotionRejected: false')
+    expect(allSrc).not.toContain('directConnectServerUrl: undefined')
+    expect(allSrc).not.toContain('replBridgeActive: false')
+    expect(allSrc).not.toContain('promptCache1hAllowlist: null')
+    expect(allSrc).not.toContain('totalCostUSD: 0')
+    expect(allSrc).not.toContain('lastInteractionTime: Date.now()')
+    expect(allSrc).not.toContain('mainLoopBusy: false')
+    expect(allSrc).not.toContain('teleportedSessionInfo: null')
+    expect(allSrc).not.toContain('loopChainStartedAt: {}')
+    expect(allSrc).not.toContain(
       'stickyBetas: { sent: new Set(), rejected: new Set() }',
     )
-    expect(src).not.toMatch(/STATE\.sdkDialogHostActive\s*=/)
-    expect(src).not.toMatch(/STATE\.invokedSkills\./)
+    expect(allSrc).not.toMatch(/STATE\.sdkDialogHostActive\s*=/)
+    expect(allSrc).not.toMatch(/STATE\.invokedSkills\./)
 
     // accessors stay bag-only
-    expect(src).toContain(
+    expect(reqSrc).toContain(
       'getBootstrapSessionHost().requestLatches.midConvCachePromotionRejected()',
     )
-    expect(src).toContain(
+    expect(reqSrc).toContain(
       'getBootstrapSession().conversationLatches.stickyBetas()',
     )
-    expect(src).toContain(
+    expect(reqSrc).toContain(
       'getBootstrapSessionHost().requestLatches.foundryDeploymentCapabilities()',
     )
-    expect(src).toContain(
+    expect(reqSrc).toContain(
       'getBootstrapSessionHost().requestLatches.promptCache1hAllowlist()',
     )
-    expect(src).toContain(
+    expect(credSrc).toContain(
       'getBootstrapSessionHost().mcpProcessWiring.directConnectServerUrl()',
     )
-    expect(src).toContain(
+    expect(surfSrc).toContain(
       'getBootstrapSession().surfaceCapabilities.replBridgeActive()',
     )
-    expect(src).toContain(
+    expect(featSrc).toContain(
       'getBootstrapSession().hookRegistry.mainThreadAgentHooks()',
     )
-    expect(src).toContain('getBootstrapSession().costLedger.totalCostUSD()')
-    expect(src).toContain(
+    expect(costSrc).toContain('getBootstrapSession().costLedger.totalCostUSD()')
+    expect(surfSrc).toContain(
       'getBootstrapSession().userPresence.lastInteractionTime()',
     )
-    expect(src).toContain(
+    expect(surfSrc).toContain(
       'getBootstrapSession().surfaceCapabilities.mainLoopBusy()',
     )
-    expect(src).toContain(
+    expect(featSrc).toContain(
       'getBootstrapSession().sessionFlags.teleportedSessionInfo()',
     )
-    expect(src).toContain('getBootstrapSession().sessionCron.chainStartedAt')
+    expect(featSrc).toContain(
+      'getBootstrapSession().sessionCron.chainStartedAt',
+    )
 
     // dead STATE type fields cut completely (zero `type State =`)
-    expect(src).not.toMatch(/^type State =/m)
+    expect(allSrc).not.toMatch(/^type State =/m)
 
     // already-cut promptAssembly fields stay cut
-    expect(src).not.toContain('STATE.systemPromptSectionCache')
-    expect(src).not.toMatch(/STATE\.lastEmittedDate/)
+    expect(allSrc).not.toContain('STATE.systemPromptSectionCache')
+    expect(allSrc).not.toMatch(/STATE\.lastEmittedDate/)
   })
 
   test('diagnostics wrappers go through host bag; kairosActive stays STATE; sessionSource cut', () => {
-    const src = stateSrc()
-    expect(src).not.toContain('STATE.slowOperations')
-    expect(src).not.toMatch(/STATE\.inMemoryErrorLog/)
-    expect(src).not.toContain('STATE.isRemoteMode')
-    expect(src).not.toContain('STATE.systemPromptSectionCache')
-    expect(src).not.toMatch(/STATE\.lastEmittedDate/)
-    expect(src).toContain(
+    const allSrc = allStateSrc()
+    const diagSrc = stateFile('telemetryAndDiagnostics.ts')
+    const costSrc = stateFile('costAndBudget.ts')
+    const surfSrc = stateFile('surfaceAndPresence.ts')
+    const featSrc = stateFile('sessionFeatures.ts')
+    expect(allSrc).not.toContain('STATE.slowOperations')
+    expect(allSrc).not.toMatch(/STATE\.inMemoryErrorLog/)
+    expect(allSrc).not.toContain('STATE.isRemoteMode')
+    expect(allSrc).not.toContain('STATE.systemPromptSectionCache')
+    expect(allSrc).not.toMatch(/STATE\.lastEmittedDate/)
+    expect(diagSrc).toContain(
       'getBootstrapSessionHost().diagnostics.recordSlowOperation',
     )
-    expect(src).toContain(
+    expect(diagSrc).toContain(
       'getBootstrapSessionHost().diagnostics.slowOperations()',
     )
-    expect(src).toContain('getBootstrapSessionHost().diagnostics.recordError')
-    expect(src).toContain(
+    expect(diagSrc).toContain(
+      'getBootstrapSessionHost().diagnostics.recordError',
+    )
+    expect(diagSrc).toContain(
       'getBootstrapSessionHost().diagnostics.recordDevBarAlert',
     )
-    expect(src).toContain('getBootstrapSessionHost().diagnostics.devBarAlert')
-    expect(src).toContain('turnBudget.snapshotForTurn')
-    expect(src).toContain('turnBudget.incrementContinuation')
-    expect(src).toContain("surfaceCapabilities.caps().workspace === 'remote'")
-    expect(src).toContain('surfaceCapabilities.markRemote(value)')
-    expect(src).toContain('promptAssembly.recordSection(name, value)')
-    expect(src).toContain('pa.noteInvalidation()')
-    expect(src).not.toContain('cache.size >= 100')
+    expect(diagSrc).toContain(
+      'getBootstrapSessionHost().diagnostics.devBarAlert',
+    )
+    expect(costSrc).toContain('turnBudget.snapshotForTurn')
+    expect(costSrc).toContain('turnBudget.incrementContinuation')
+    expect(surfSrc).toContain(
+      "surfaceCapabilities.caps().workspace === 'remote'",
+    )
+    expect(surfSrc).toContain('surfaceCapabilities.markRemote(value)')
+    expect(surfSrc).toContain('promptAssembly.recordSection(name, value)')
+    expect(surfSrc).toContain('pa.noteInvalidation()')
+    expect(allSrc).not.toContain('cache.size >= 100')
 
     addSlowOperation('x', 1)
     expect(getSlowOperations()).toEqual([])
@@ -355,9 +388,11 @@ describe('248 leftover STATE bag rewires', () => {
     setIsRemoteMode(false)
     expect(getIsRemoteMode()).toBe(false)
 
-    expect(src).toContain('getBootstrapSession().sessionFlags.kairosActive()')
-    expect(src).not.toMatch(/\bSTATE\./)
-    expect(src).not.toContain('sessionSource')
-    expect(src).not.toContain('setSessionSource')
+    expect(featSrc).toContain(
+      'getBootstrapSession().sessionFlags.kairosActive()',
+    )
+    expect(allSrc).not.toMatch(/\bSTATE\./)
+    expect(allSrc).not.toContain('sessionSource')
+    expect(allSrc).not.toContain('setSessionSource')
   })
 })

@@ -267,7 +267,7 @@ describe('densable 2.1.222 #7 wire-up source', () => {
 
   test('bootstrap state exports Lzr pendingBranchLinks', () => {
     const src = readFileSync(
-      join(import.meta.dir, '../../../bootstrap/state.ts'),
+      join(import.meta.dir, '../../../bootstrap/state/sessionLifecycle.ts'),
       'utf8',
     )
     expect(src).toContain('pendingBranchLinks')

@@ -10,7 +10,7 @@
  * - G$ @178571899 / y7e @178572004
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { readdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 
 import {
@@ -63,6 +63,17 @@ function src(rel: string): string {
   return readFileSync(join(import.meta.dir, rel), 'utf8')
 }
 
+function allStateSrc(): string {
+  const dir = join(import.meta.dir, '../../bootstrap/state')
+  return [
+    readFileSync(join(import.meta.dir, '../../bootstrap/state.ts'), 'utf8'),
+    ...readdirSync(dir)
+      .filter(f => f.endsWith('.ts'))
+      .sort()
+      .map(f => readFileSync(join(dir, f), 'utf8')),
+  ].join('\n')
+}
+
 beforeEach(() => {
   resetSessionHostForTests()
   resetHoverRestPinForTests()
@@ -101,7 +112,7 @@ describe('densable 2.1.248 leftover Fe/Oe on k.host', () => {
   })
 
   test('leftover Fe wrappers go through n().host.settingsSource', () => {
-    const state = src('../../bootstrap/state.ts')
+    const state = src('../../bootstrap/state/settingsAndExtensions.ts')
     expect(state).toContain(
       'function xL(){return n().host.settingsSource.flagSettingsPath()}',
     )
@@ -132,12 +143,15 @@ describe('densable 2.1.248 leftover Fe/Oe on k.host', () => {
     expect(state).toContain(
       'function y7e(){return n().host.settingsSource.useCoworkPlugins()}',
     )
-    expect(state).toContain('resetSettingsCache()')
+    expect(state).toContain('invalidateSettingsCache()')
+    expect(src('../settings/settingsCache.ts')).toContain(
+      'registerSettingsCacheInvalidator(resetSettingsCache)',
+    )
     expect(state).toContain('mGt.of(host).invalidateAll()')
     // flag-settings expected/pinned content wrappers landed (hostWrapperGaps.248)
     expect(state).toContain('export function getFlagSettingsExpectedContent')
     expect(state).toContain('export function getFlagSettingsFilePinnedContent')
-    expect(state).not.toContain(
+    expect(allStateSrc()).not.toContain(
       'export function getParentManagedSettingsInvalid',
     )
 
@@ -173,7 +187,7 @@ describe('densable 2.1.248 leftover Fe/Oe on k.host', () => {
   })
 
   test('leftover Oe wrappers go through n().host.extensionsConfig', () => {
-    const state = src('../../bootstrap/state.ts')
+    const state = src('../../bootstrap/state/settingsAndExtensions.ts')
     expect(state).toContain(
       'function m7e(e){n().host.extensionsConfig.replaceInlinePlugins(e)}',
     )
@@ -222,10 +236,11 @@ describe('densable 2.1.248 leftover Fe/Oe on k.host', () => {
     expect(state).toContain(
       'function o3t(e){n().host.extensionsConfig.replaceHasDevChannels(e)}',
     )
-    expect(state).not.toContain('export function getSessionSkillAllowlist')
-    expect(state).not.toContain('export function setSessionSkillAllowlist')
-    expect(state).not.toContain('export function getTeammateAgentId')
-    expect(state).not.toContain('export function setTeammateAgentId')
+    const allState = allStateSrc()
+    expect(allState).not.toContain('export function getSessionSkillAllowlist')
+    expect(allState).not.toContain('export function setSessionSkillAllowlist')
+    expect(allState).not.toContain('export function getTeammateAgentId')
+    expect(allState).not.toContain('export function setTeammateAgentId')
 
     const ext = getBootstrapSessionHost().extensionsConfig
     setInlinePlugins(['/tmp/a'])
