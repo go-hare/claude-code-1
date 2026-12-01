@@ -97,7 +97,12 @@ import {
   subscribeAuthStateChanged,
 } from '../auth.js'
 import { clearBetasCaches, getAllModelBetas } from '../betas.js'
-import { enableConfigs, saveGlobalConfig } from '../config.js'
+import {
+  enableConfigs,
+  type GlobalConfig,
+  getGlobalConfig,
+  saveGlobalConfig,
+} from '../config.js'
 import { createFileStateCacheWithSizeLimit } from '../fileStateCache.js'
 import {
   createCacheSafeParams,
@@ -252,6 +257,7 @@ describe('Official 2.1.331 Wave 4 multi-host ALS isolation: GrowthBook, Auth, Ma
   > = {}
   const tempDirs: string[] = []
   const axiosHandle = setupAxiosMock()
+  let savedGlobalConfig: GlobalConfig | undefined
 
   async function makeTempDir(prefix: string): Promise<string> {
     const dir = await mkdtemp(join(tmpdir(), prefix))
@@ -267,6 +273,7 @@ describe('Official 2.1.331 Wave 4 multi-host ALS isolation: GrowthBook, Auth, Ma
   })
 
   beforeEach(async () => {
+    savedGlobalConfig = structuredClone(getGlobalConfig())
     for (const key of ENV_KEYS) {
       delete process.env[key]
     }
@@ -278,6 +285,17 @@ describe('Official 2.1.331 Wave 4 multi-host ALS isolation: GrowthBook, Auth, Ma
   })
 
   afterEach(() => {
+    if (savedGlobalConfig) {
+      // Restore TEST_GLOBAL_CONFIG_FOR_TESTING cleanly so oauthAccount / env / caches never leak across test files
+      const live = getGlobalConfig() as Record<string, unknown>
+      for (const key of Object.keys(live)) {
+        if (!(key in savedGlobalConfig)) {
+          delete live[key]
+        }
+      }
+      Object.assign(live, savedGlobalConfig)
+      savedGlobalConfig = undefined
+    }
     axiosHandle.useStubs = false
     resetGrowthBook()
     resetCurrentLimits()

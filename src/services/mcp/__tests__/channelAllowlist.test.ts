@@ -1,8 +1,4 @@
-import { describe, expect, mock, test } from 'bun:test'
-import { growthbookMock } from '../../../../tests/mocks/growthbook.js'
-
-mock.module('../../analytics/growthbook.js', growthbookMock)
-
+import { describe, expect, test } from 'bun:test'
 import { isChannelAllowlisted } from '../channelAllowlist.js'
 
 describe('isChannelAllowlisted', () => {

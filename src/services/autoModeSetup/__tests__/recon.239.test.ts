@@ -39,6 +39,8 @@ function denyCtx(rules: string[]): ToolPermissionContext {
 describe('gatherAutoModeRecon (densable i$m)', () => {
   let previousConfigDir: string | undefined
   let previousHistFile: string | undefined
+  let previousXdgDataHome: string | undefined
+  let previousAppData: string | undefined
   let prevCwd: string
   let prevOriginal: string
   let prevProject: string
@@ -47,6 +49,8 @@ describe('gatherAutoModeRecon (densable i$m)', () => {
   beforeEach(() => {
     previousConfigDir = process.env.CLAUDE_CONFIG_DIR
     previousHistFile = process.env.HISTFILE
+    previousXdgDataHome = process.env.XDG_DATA_HOME
+    previousAppData = process.env.APPDATA
     try {
       prevCwd = getCwdState()
     } catch {
@@ -65,7 +69,12 @@ describe('gatherAutoModeRecon (densable i$m)', () => {
     rmSync(TEST_ROOT, { recursive: true, force: true })
     mkdirSync(join(TEST_ROOT, 'repo'), { recursive: true })
     mkdirSync(join(TEST_ROOT, 'config'), { recursive: true })
+    mkdirSync(join(TEST_ROOT, 'xdg-data'), { recursive: true })
+    mkdirSync(join(TEST_ROOT, 'appdata'), { recursive: true })
     process.env.CLAUDE_CONFIG_DIR = join(TEST_ROOT, 'config')
+    process.env.XDG_DATA_HOME = join(TEST_ROOT, 'xdg-data')
+    process.env.APPDATA = join(TEST_ROOT, 'appdata')
+    delete process.env.HISTFILE
     // matchingRuleForInput uses getCwd() as pattern root when the deny
     // pattern is cwd-relative (`**/histfile`, `**/sess.jsonl`).
     setCwdState(TEST_ROOT)
@@ -86,6 +95,10 @@ describe('gatherAutoModeRecon (densable i$m)', () => {
     else process.env.CLAUDE_CONFIG_DIR = previousConfigDir
     if (previousHistFile === undefined) delete process.env.HISTFILE
     else process.env.HISTFILE = previousHistFile
+    if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME
+    else process.env.XDG_DATA_HOME = previousXdgDataHome
+    if (previousAppData === undefined) delete process.env.APPDATA
+    else process.env.APPDATA = previousAppData
     try {
       setCwdState(prevCwd ?? suiteCwd)
       setOriginalCwd(prevOriginal ?? suiteCwd)
@@ -276,6 +289,25 @@ describe('gatherAutoModeRecon (densable i$m)', () => {
   })
 
   test('shellHistory deny Read(**/histfile) skips command words (H3w jge)', async () => {
+    // Provide a deterministic allowed history source via XDG_DATA_HOME / APPDATA
+    // so clean CI runners without ~/.zsh_history or ~/.bash_history still render
+    // the shell-history tool list while skipping the denied $HISTFILE.
+    const allowedDir =
+      process.platform === 'win32'
+        ? join(
+            TEST_ROOT,
+            'appdata',
+            'Microsoft',
+            'Windows',
+            'PowerShell',
+            'PSReadLine',
+          )
+        : join(TEST_ROOT, 'xdg-data', 'powershell', 'PSReadLine')
+    mkdirSync(allowedDir, { recursive: true })
+    writeFileSync(
+      join(allowedDir, 'ConsoleHost_history.txt'),
+      'zzallowedhistcmd --version\n'.repeat(80),
+    )
     const histPath = join(TEST_ROOT, 'histfile')
     writeFileSync(
       histPath,
@@ -287,7 +319,9 @@ describe('gatherAutoModeRecon (densable i$m)', () => {
       { ...DEFAULT_RECON_FLAGS, shellHistory: true },
       denyCtx(['Read(**/histfile)']),
     )
+    expect(result).toContain('Status: partial')
     expect(result).toContain('#### Tools run outside Claude (shell history)')
+    expect(result).toContain('zzallowedhistcmd')
     expect(result).not.toContain('zzreconhistcmd')
   })
 

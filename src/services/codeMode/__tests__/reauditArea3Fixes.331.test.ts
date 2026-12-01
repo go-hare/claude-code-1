@@ -614,39 +614,71 @@ describe('Re-Audit Area 3 Fixes (All 12 Verified Findings)', () => {
     })
 
     test('clamps turn deadline on tool resume and timer fire so script cannot extend past remaining timeout', async () => {
-      // Wait 120ms inside a tool call on a 200ms script, then spin: must stop within remaining ~80ms, not a fresh 200ms!
-      const t0 = Date.now()
-      const resumeRes = await executeCodeModeScript({
-        code: 'await callTool("WaitTool", {}); while (true) {}',
-        timeoutMs: 200,
-        permissionMode: 'bypassPermissions',
-        invokeTool: async () => {
-          await new Promise(resolve => setTimeout(resolve, 120))
-          return { ok: true }
-        },
-      })
-      const elapsed = Date.now() - t0
-      expect(resumeRes.result).toContain(
-        'Code Mode script timed out after 200ms',
-      )
-      expect(elapsed).toBeLessThan(350)
+      // Pre-warm a VM session so cold VM creation / GC jitter on busy 2-vCPU CI
+      // runners does not skew the post-resume / post-timer clamping window.
+      const sessionKey = 'reaudit-p2-7-turn-deadline-clamp'
+      try {
+        await executeCodeModeScript({
+          code: 'return 1',
+          sessionKey,
+          invokeTool: async () => ({}),
+        })
 
-      // Timer callback firing at 100ms on a 180ms script must also clamp its turn deadline
-      const t1 = Date.now()
-      const timerRes = await executeCodeModeScript({
-        code: `
-          await new Promise(() => {
-            setTimeout(() => { while (true) {} }, 100);
-          });
-        `,
-        timeoutMs: 180,
-        invokeTool: async () => ({}),
-      })
-      const elapsedTimer = Date.now() - t1
-      expect(timerRes.result).toContain(
-        'Code Mode script timed out after 180ms',
-      )
-      expect(elapsedTimer).toBeLessThan(350)
+        // Wait 900ms inside a tool call on a 1200ms script, then spin:
+        // clamped turn gets remaining ~300ms (total ~1200ms), whereas an
+        // unclamped bug would grant a fresh 1200ms turn (post-resume >= 1200ms,
+        // total >= 2100ms).
+        let resumeStartedAt: number | undefined
+        const t0 = Date.now()
+        const resumeRes = await executeCodeModeScript({
+          code: 'await callTool("WaitTool", {}); while (true) {}',
+          timeoutMs: 1200,
+          sessionKey,
+          permissionMode: 'bypassPermissions',
+          invokeTool: async () => {
+            await new Promise(resolve => setTimeout(resolve, 900))
+            resumeStartedAt = Date.now()
+            return { ok: true }
+          },
+        })
+        const resumeFinishedAt = Date.now()
+        expect(resumeRes.result).toContain(
+          'Code Mode script timed out after 1200ms',
+        )
+        const postResumeElapsed =
+          resumeStartedAt !== undefined ? resumeFinishedAt - resumeStartedAt : 0
+        expect(postResumeElapsed).toBeLessThan(1050)
+        expect(resumeFinishedAt - t0).toBeLessThan(2000)
+
+        // Timer callback firing at 900ms on a 1200ms script must also clamp its
+        // turn deadline to remaining ~300ms instead of a fresh 1200ms turn.
+        const t1 = Date.now()
+        const timerRes = await executeCodeModeScript({
+          code: `
+            await new Promise(() => {
+              setTimeout(() => {
+                console.log('TIMER_FIRED:' + Date.now());
+                while (true) {}
+              }, 900);
+            });
+          `,
+          timeoutMs: 1200,
+          sessionKey,
+          invokeTool: async () => ({}),
+        })
+        const timerFinishedAt = Date.now()
+        expect(timerRes.result).toContain(
+          'Code Mode script timed out after 1200ms',
+        )
+        const firedMatch = timerRes.result.match(/TIMER_FIRED:(\d+)/)
+        if (firedMatch) {
+          const postTimerElapsed = timerFinishedAt - Number(firedMatch[1])
+          expect(postTimerElapsed).toBeLessThan(1050)
+        }
+        expect(timerFinishedAt - t1).toBeLessThan(2000)
+      } finally {
+        clearCodeModeVmSession(sessionKey)
+      }
     })
   })
 

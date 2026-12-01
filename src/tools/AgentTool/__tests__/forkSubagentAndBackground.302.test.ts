@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test'
-import { setIsInteractive } from 'src/bootstrap/state.js'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
+import { getIsInteractive, setIsInteractive } from 'src/bootstrap/state.js'
 import type { AssistantMessage } from 'src/types/message.js'
 import {
   buildForkedMessages,
@@ -13,10 +13,15 @@ import {
 
 const origForkEnv = process.env.CLAUDE_CODE_FORK_SUBAGENT
 const origEntrypoint = process.env.CLAUDE_CODE_ENTRYPOINT
+let savedIsInteractive = false
+
+beforeEach(() => {
+  savedIsInteractive = getIsInteractive()
+})
 
 afterEach(() => {
   resetForkSubagentProductSource()
-  setIsInteractive(true)
+  setIsInteractive(savedIsInteractive)
   if (origForkEnv === undefined) delete process.env.CLAUDE_CODE_FORK_SUBAGENT
   else process.env.CLAUDE_CODE_FORK_SUBAGENT = origForkEnv
   if (origEntrypoint === undefined) delete process.env.CLAUDE_CODE_ENTRYPOINT

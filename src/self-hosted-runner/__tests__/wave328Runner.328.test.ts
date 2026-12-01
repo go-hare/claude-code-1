@@ -209,12 +209,15 @@ describe('Wave 327-328 Self-Hosted Runner & Cloud Session', () => {
     const root = await realpath(await makeTempDir('shr-548-'))
     const baseDir = join(root, 'workspace')
     const homeDir = join(root, 'home')
+    const forbiddenTmpDir = join(root, 'tmp-forbidden')
+    const forbiddenTmpRepoDir = join(forbiddenTmpDir, 'app')
     const homeRepoDir = join(homeDir, 'repos', 'app')
     const homeDotDir = join(homeDir, '.config', 'app')
     const homeLibraryDir = join(homeDir, 'Library', 'app')
     const customDir = join(root, 'repos', 'app')
     const symlinkDir = join(root, 'repos', 'link')
     await mkdir(baseDir, { recursive: true })
+    await mkdir(forbiddenTmpRepoDir, { recursive: true })
     await mkdir(homeRepoDir, { recursive: true })
     await mkdir(homeDotDir, { recursive: true })
     await mkdir(homeLibraryDir, { recursive: true })
@@ -233,11 +236,16 @@ describe('Wave 327-328 Self-Hosted Runner & Cloud Session', () => {
       { repository: 'acme/app', dir: customDir },
     ])
 
+    // Explicit temporaryDirs avoids colliding with Linux's /tmp os.tmpdir() while
+    // still exercising temporary-directory overlap rejection below.
+    const temporaryDirs = [forbiddenTmpDir]
+
     await expect(
       validateRepositoryFolderSpecs(parsed.repositoryFolders!, {
         capacity: 1,
         baseDir,
         homeDir,
+        temporaryDirs,
       }),
     ).resolves.toBeUndefined()
 
@@ -245,27 +253,35 @@ describe('Wave 327-328 Self-Hosted Runner & Cloud Session', () => {
     await expect(
       validateRepositoryFolderSpecs(
         [parseRepositoryFolderSpec(`acme/app=${homeRepoDir}`)],
-        { capacity: 1, baseDir, homeDir },
+        { capacity: 1, baseDir, homeDir, temporaryDirs },
       ),
     ).resolves.toBeUndefined()
+
+    // Directories inside temporaryDirs are rejected
+    await expect(
+      validateRepositoryFolderSpecs(
+        [parseRepositoryFolderSpec(`acme/app=${forbiddenTmpRepoDir}`)],
+        { capacity: 1, baseDir, homeDir, temporaryDirs },
+      ),
+    ).rejects.toThrow(/overlaps/)
 
     // $HOME itself and home settings dirs (.*, Library, AppData) are rejected
     await expect(
       validateRepositoryFolderSpecs(
         [parseRepositoryFolderSpec(`acme/app=${homeDir}`)],
-        { capacity: 1, baseDir, homeDir },
+        { capacity: 1, baseDir, homeDir, temporaryDirs },
       ),
     ).rejects.toThrow(/home directory/)
     await expect(
       validateRepositoryFolderSpecs(
         [parseRepositoryFolderSpec(`acme/app=${homeDotDir}`)],
-        { capacity: 1, baseDir, homeDir },
+        { capacity: 1, baseDir, homeDir, temporaryDirs },
       ),
     ).rejects.toThrow(/settings/)
     await expect(
       validateRepositoryFolderSpecs(
         [parseRepositoryFolderSpec(`acme/app=${homeLibraryDir}`)],
-        { capacity: 1, baseDir, homeDir },
+        { capacity: 1, baseDir, homeDir, temporaryDirs },
       ),
     ).rejects.toThrow(/settings/)
 
@@ -274,13 +290,14 @@ describe('Wave 327-328 Self-Hosted Runner & Cloud Session', () => {
         capacity: 2,
         baseDir,
         homeDir,
+        temporaryDirs,
       }),
     ).rejects.toThrow(/--capacity 1/)
 
     await expect(
       validateRepositoryFolderSpecs(
         [parseRepositoryFolderSpec(`acme/app=${symlinkDir}`)],
-        { capacity: 1, baseDir, homeDir },
+        { capacity: 1, baseDir, homeDir, temporaryDirs },
       ),
     ).rejects.toThrow(/symbolic link/)
 
@@ -1016,16 +1033,17 @@ describe('Wave 327-328 Self-Hosted Runner & Cloud Session', () => {
     await mkdir(seedDir, { recursive: true })
 
     // Parent/child containment checks (#548 P2)
+    const temporaryDirs = [join(root, 'tmp-forbidden')]
     await expect(
       validateRepositoryFolderSpecs(
         [parseRepositoryFolderSpec(`acme/app=${nestedInBase}`)],
-        { capacity: 1, baseDir, homeDir },
+        { capacity: 1, baseDir, homeDir, temporaryDirs },
       ),
     ).rejects.toThrow(/overlaps/)
     await expect(
       validateRepositoryFolderSpecs(
         [parseRepositoryFolderSpec(`acme/app=${root}`)],
-        { capacity: 1, baseDir, homeDir },
+        { capacity: 1, baseDir, homeDir, temporaryDirs },
       ),
     ).rejects.toThrow(/overlaps/)
 

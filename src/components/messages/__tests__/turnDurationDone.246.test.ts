@@ -3,6 +3,25 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { formatTurnDoneAt } from '../../../utils/timeFormat.js'
 
+function withEnUsLocale(fn: () => void): void {
+  const saved = {
+    LC_ALL: process.env.LC_ALL,
+    LC_TIME: process.env.LC_TIME,
+    LANG: process.env.LANG,
+  }
+  delete process.env.LC_ALL
+  delete process.env.LC_TIME
+  process.env.LANG = 'en_US.UTF-8'
+  try {
+    fn()
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
 describe('turn duration done clock densable 2.1.246 (#3)', () => {
   test('TurnDurationMessage appends done-at clock from kVe', () => {
     const src = readFileSync(
@@ -15,30 +34,51 @@ describe('turn duration done clock densable 2.1.246 (#3)', () => {
   })
 
   test('kVe today clock follows locale (en-US → `6:05 PM`)', () => {
-    const lang = process.env.LANG
-    process.env.LANG = 'en_US.UTF-8'
-    try {
+    withEnUsLocale(() => {
       const at = new Date('2026-09-05T18:05:00')
-      expect(formatTurnDoneAt(at, at)).toBe('6:05 PM')
-    } finally {
-      process.env.LANG = lang
-    }
+      const formatted = formatTurnDoneAt(at, at)
+      const expected = new Intl.DateTimeFormat('en-US', {
+        hour: 'numeric',
+        minute: '2-digit',
+      }).format(at)
+      expect(formatted).toBe(expected)
+      expect(formatted).toMatch(/^6:05[\s\u202f]PM$/)
+    })
   })
 
   test('kVe prefixes weekday within a week and date when older', () => {
-    const lang = process.env.LANG
-    process.env.LANG = 'en_US.UTF-8'
-    try {
+    withEnUsLocale(() => {
       const at = new Date('2026-09-05T18:05:00')
-      expect(formatTurnDoneAt(at, new Date('2026-09-07T09:00:00'))).toBe(
-        'Saturday 6:05 PM',
+      const weekFormatted = formatTurnDoneAt(
+        at,
+        new Date('2026-09-07T09:00:00'),
       )
-      expect(formatTurnDoneAt(at, new Date('2026-09-20T09:00:00'))).toBe(
-        'Saturday, Sep 5 at 6:05 PM',
+      const expectedWeek = new Intl.DateTimeFormat('en-US', {
+        weekday: 'long',
+        hour: 'numeric',
+        minute: '2-digit',
+      }).format(at)
+      expect(weekFormatted).toBe(expectedWeek)
+      expect(weekFormatted).toMatch(/^Saturday(?:,| at)? 6:05[\s\u202f]PM$/)
+
+      // CLDR/ICU versions vary on the en-US date+time separator (", " vs " at ")
+      // and narrow no-break space (U+202F) before AM/PM.
+      const olderFormatted = formatTurnDoneAt(
+        at,
+        new Date('2026-09-20T09:00:00'),
       )
-    } finally {
-      process.env.LANG = lang
-    }
+      const expectedOlder = new Intl.DateTimeFormat('en-US', {
+        weekday: 'long',
+        month: 'short',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      }).format(at)
+      expect(olderFormatted).toBe(expectedOlder)
+      expect(olderFormatted).toMatch(
+        /^Saturday, Sep 5(?:, | at )6:05[\s\u202f]PM$/,
+      )
+    })
   })
 
   test('away_summary paints recap: prefix', () => {

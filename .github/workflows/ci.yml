@@ -96,5 +96,17 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Cache srt-win test-harness binary
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: packages/win-sandbox-native/target/release/srt-win
+          key: ${{ runner.os }}-srt-win-test-harness-${{ hashFiles('packages/win-sandbox-native/Cargo.toml', 'packages/win-sandbox-native/src-rust/**') }}
+
+      - name: Build srt-win test-harness binary
+        run: |
+          if [ ! -x packages/win-sandbox-native/target/release/srt-win ] && command -v cargo >/dev/null 2>&1; then
+            cargo build --release --features test-harness --manifest-path packages/win-sandbox-native/Cargo.toml
+          fi
+
       - name: Unit & integration tests (isolated batches, 100% repo coverage)
         run: bun run test:ci --shard=${{ matrix.shard }}/4

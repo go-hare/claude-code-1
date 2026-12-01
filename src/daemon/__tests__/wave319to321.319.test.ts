@@ -77,34 +77,75 @@ describe('Wave 319-321 daemon alignments (#1750, #1782, #1927)', () => {
     })
 
     test('shouldMarkGatewayRouted marks non-exec gateway dispatches and skips exec/host-managed', () => {
-      const baseDispatch: DispatchRequest = {
-        short: 'gw123456',
-        sessionId: '00000000-0000-4000-8000-000000000001',
-        intent: 'test',
-        cwd: tempDir,
-        respawnFlags: [],
-        source: 'cli',
-        createdAt: Date.now(),
-        env: { ANTHROPIC_BASE_URL: 'https://gw.corp.example' },
-        launch: { mode: 'prompt' },
+      const envKeys = [
+        'CLAUDE_CONFIG_DIR',
+        'ANTHROPIC_BASE_URL',
+        'ANTHROPIC_UNIX_SOCKET',
+        'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
+        'CLAUDE_CODE_HOST_AUTH_ENV_VAR',
+        'CLAUDE_CODE_USE_BEDROCK',
+        'CLAUDE_CODE_USE_VERTEX',
+        'CLAUDE_CODE_USE_FOUNDRY',
+        'CLAUDE_CODE_USE_ANTHROPIC_AWS',
+        'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+        'CLAUDE_CODE_USE_MANTLE',
+        'ANTHROPIC_FOUNDRY_BASE_URL',
+        'ANTHROPIC_BEDROCK_BASE_URL',
+        'ANTHROPIC_VERTEX_BASE_URL',
+        'ANTHROPIC_AWS_BASE_URL',
+        'ANTHROPIC_GOOGLE_CLOUD_BASE_URL',
+        'ANTHROPIC_BEDROCK_MANTLE_BASE_URL',
+      ] as const
+      const prevEnv = new Map<string, string | undefined>()
+      for (const k of envKeys) {
+        prevEnv.set(k, process.env[k])
+        delete process.env[k]
       }
-      expect(isBgGatewayMarkEnabled()).toBe(true)
-      expect(shouldMarkGatewayRouted(baseDispatch)).toBe(true)
-      expect(
-        shouldMarkGatewayRouted({
-          ...baseDispatch,
-          launch: { mode: 'exec', cmd: 'echo' },
-        }),
-      ).toBe(false)
-      expect(
-        shouldMarkGatewayRouted({
-          ...baseDispatch,
-          env: {
-            ...baseDispatch.env,
-            CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1',
-          },
-        }),
-      ).toBe(false)
+      process.env.CLAUDE_CONFIG_DIR = tempDir
+      process.env.ANTHROPIC_BASE_URL = 'https://gw.corp.example'
+      resetSettingsCache()
+      try {
+        const baseDispatch: DispatchRequest = {
+          short: 'gw123456',
+          sessionId: '00000000-0000-4000-8000-000000000001',
+          intent: 'test',
+          cwd: tempDir,
+          respawnFlags: [],
+          source: 'cli',
+          createdAt: Date.now(),
+          env: { ANTHROPIC_BASE_URL: 'https://gw.corp.example' },
+          launch: { mode: 'prompt' },
+        }
+        expect(isBgGatewayMarkEnabled()).toBe(true)
+        expect(shouldMarkGatewayRouted(baseDispatch)).toBe(true)
+        expect(
+          shouldMarkGatewayRouted({
+            ...baseDispatch,
+            env: { ANTHROPIC_BASE_URL: 'https://spoofed.corp.example' },
+          }),
+        ).toBe(false)
+        expect(
+          shouldMarkGatewayRouted({
+            ...baseDispatch,
+            launch: { mode: 'exec', cmd: 'echo' },
+          }),
+        ).toBe(false)
+        expect(
+          shouldMarkGatewayRouted({
+            ...baseDispatch,
+            env: {
+              ...baseDispatch.env,
+              CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: '1',
+            },
+          }),
+        ).toBe(false)
+      } finally {
+        for (const [k, v] of prevEnv) {
+          if (v === undefined) delete process.env[k]
+          else process.env[k] = v
+        }
+        resetSettingsCache()
+      }
     })
 
     test('BgWorker.respawnIfIdleStale defers respawn when heldOnGateway is true and strips gatewayRouted in cappedDispatch', async () => {

@@ -141,6 +141,13 @@ function restoreEnvVar(key: string, previous: string | undefined): void {
 describe('2.1.331 ALS Core Self-Review & ACP Multi-Host Edge Cases', () => {
   const tempDirs: string[] = []
   const activeSpies: Array<{ mockRestore(): void }> = []
+  const activeAgents: InstanceType<typeof AcpAgentCtor>[] = []
+
+  function createTrackedAgent(): InstanceType<typeof AcpAgentCtor> {
+    const agent = new AcpAgentCtor(makeConn())
+    activeAgents.push(agent)
+    return agent
+  }
   const savedClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR
   const savedTestPersistence = process.env.TEST_ENABLE_SESSION_PERSISTENCE
   const savedCustomHeaders = process.env.ANTHROPIC_CUSTOM_HEADERS
@@ -165,9 +172,19 @@ describe('2.1.331 ALS Core Self-Review & ACP Multi-Host Edge Cases', () => {
     exampleCommandsMod.refreshExampleCommands.cache.clear()
   })
 
-  afterEach(() => {
+  afterEach(async () => {
     captureModuleTopLevelEvents = false
     moduleTopLevelSwitchEvents.length = 0
+    while (activeAgents.length > 0) {
+      const agent = activeAgents.pop()!
+      for (const sessionId of [...agent.sessions.keys()]) {
+        try {
+          await agent.unstable_closeSession({ sessionId })
+        } catch {
+          // Best-effort teardown so multi-session sharedBackend leases never leak
+        }
+      }
+    }
     for (let i = activeSpies.length - 1; i >= 0; i--) {
       activeSpies[i]?.mockRestore()
     }
@@ -218,7 +235,7 @@ describe('2.1.331 ALS Core Self-Review & ACP Multi-Host Edge Cases', () => {
     })
 
     // 2) Multi-turn ACP prompt() check
-    const agent = new AcpAgentCtor(makeConn())
+    const agent = createTrackedAgent()
     await agent.initialize({ protocolVersion: 1 } as never)
     const { sessionId } = await agent.newSession({
       cwd: dirA,
@@ -413,8 +430,10 @@ describe('2.1.331 ALS Core Self-Review & ACP Multi-Host Edge Cases', () => {
       }),
     ])
 
-    // Confirm process-exit flush happens strictly OUTSIDE any ALS context
+    // Confirm process-exit flush happens strictly OUTSIDE any ALS context and
+    // with no leaked multi-session shared-backend lease active.
     expect(sessionRootMod.hasActiveSessionAls()).toBe(false)
+    expect(sessionRootMod.isSharedBackend()).toBe(false)
     await sessionStorageMod.flushSessionStorageAtExit()
 
     expect(drainObservedCwdA).toBe(dirHostA)
@@ -568,7 +587,7 @@ describe('2.1.331 ALS Core Self-Review & ACP Multi-Host Edge Cases', () => {
       }),
     )
 
-    const agent = new AcpAgentCtor(makeConn())
+    const agent = createTrackedAgent()
     await agent.initialize({ protocolVersion: 1 } as never)
 
     const resA = await agent.newSession({ cwd: repoA, mcpServers: [] })

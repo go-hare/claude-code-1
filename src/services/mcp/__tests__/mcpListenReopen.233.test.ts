@@ -10,6 +10,8 @@ import {
   mock,
   test,
 } from 'bun:test'
+import * as realGrowthbook from 'src/services/analytics/growthbook.js'
+import * as realAnalytics from 'src/services/analytics/index.js'
 import {
   analyticsMock,
   pushAnalyticsLogEvent,
@@ -19,6 +21,10 @@ import {
   growthbookMock,
   pushGrowthbookFeatureGetter,
 } from '../../../../tests/mocks/growthbook.js'
+import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
+
+const growthbookSnap = snapshotModuleExports(realGrowthbook)
+const analyticsSnap = snapshotModuleExports(realAnalytics)
 
 mock.module('src/services/analytics/growthbook.ts', growthbookMock)
 mock.module('src/services/analytics/growthbook.js', growthbookMock)
@@ -29,9 +35,6 @@ beforeAll(() => {
     if (k === 'tengu_mcp_listen_reopen_park_tuning') return null
     return d
   })
-})
-afterAll(() => {
-  popGrowthbook?.()
 })
 
 const logEvent = mock(
@@ -44,7 +47,7 @@ mock.module('src/services/analytics/index.js', analyticsMock)
 mock.module('src/utils/debug.ts', debugMock)
 mock.module('src/utils/debug.js', debugMock)
 
-import {
+const {
   computeMcpListenParkUntilMs,
   hashMcpServerKey,
   MCP_LISTEN_HEALTHY_MS,
@@ -55,7 +58,7 @@ import {
   resolveMcpListenParkTuning,
   shouldParkMcpListenReopen,
   tryReopenMcpListen,
-} from '../mcpListenReopen.js'
+} = await import('../mcpListenReopen.js')
 
 beforeAll(() => {
   popAnalyticsLogEvent = pushAnalyticsLogEvent((name, metadata) => {
@@ -68,7 +71,20 @@ afterEach(() => {
 })
 
 afterAll(() => {
+  popGrowthbook?.()
   popAnalyticsLogEvent?.()
+  mock.module('src/services/analytics/growthbook.ts', () => ({
+    ...growthbookSnap,
+  }))
+  mock.module('src/services/analytics/growthbook.js', () => ({
+    ...growthbookSnap,
+  }))
+  mock.module('src/services/analytics/index.ts', () => ({
+    ...analyticsSnap,
+  }))
+  mock.module('src/services/analytics/index.js', () => ({
+    ...analyticsSnap,
+  }))
 })
 
 describe('MCP listen re-open constants densable Q3r/YdS/ZdS', () => {

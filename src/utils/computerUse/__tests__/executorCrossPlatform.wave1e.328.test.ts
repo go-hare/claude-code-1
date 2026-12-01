@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import { createCrossPlatformExecutor } from '../executorCrossPlatform.js'
-import { getActiveHeldKeys, trackHeldChord } from '../keyChordSafety.js'
+import {
+  assertSafeKeyChord,
+  getActiveHeldKeys,
+  trackHeldChord,
+} from '../keyChordSafety.js'
 import type { loadPlatform } from '../platforms/index.js'
 
 type PlatformBackend = ReturnType<typeof loadPlatform>
@@ -117,7 +121,7 @@ describe('executorCrossPlatform keyChordSafety & tracking (P1-#40)', () => {
     expect(getActiveHeldKeys()).toEqual([])
   })
 
-  test('type refuses space while Control is held and tracks typed chars', async () => {
+  test('type refuses dangerous held-modifier chords and tracks typed chars', async () => {
     const events: string[] = []
     const exec = createCrossPlatformExecutor({
       getMouseAnimationEnabled: () => false,
@@ -125,13 +129,35 @@ describe('executorCrossPlatform keyChordSafety & tracking (P1-#40)', () => {
       platformOverride: makeStubPlatform(events),
     })
 
-    const release = trackHeldChord(['ctrl'])
+    // Cross-platform: meta+q is a restricted system shortcut on darwin, linux, and win32.
+    const releaseMeta = trackHeldChord(['meta'])
     try {
-      await expect(exec.type('a b', { viaClipboard: false })).rejects.toThrow(
-        /app launcher|refused/i,
+      await expect(exec.type('a q', { viaClipboard: false })).rejects.toThrow(
+        /system shortcut|refused/i,
       )
     } finally {
-      release()
+      releaseMeta()
+    }
+
+    // Platform-specific Control chord: macOS refuses Control+Space (app launcher);
+    // Linux/Windows refuse Control+Escape (system shortcut).
+    const releaseCtrl = trackHeldChord(['ctrl'])
+    try {
+      if (process.platform === 'darwin') {
+        await expect(exec.type('a b', { viaClipboard: false })).rejects.toThrow(
+          /app launcher|refused/i,
+        )
+      } else {
+        await expect(
+          exec.type('a\x1b', { viaClipboard: false }),
+        ).rejects.toThrow(/system shortcut|refused/i)
+        // Still verify macOS Control+Space app-launcher refusal explicitly on non-darwin CI.
+        expect(() =>
+          assertSafeKeyChord([' '], 'Typed text', { platform: 'darwin' }),
+        ).toThrow(/app launcher|refused/i)
+      }
+    } finally {
+      releaseCtrl()
     }
 
     await exec.type('hi', { viaClipboard: false })

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { SandboxManager as BaseSandboxManager } from '@anthropic-ai/sandbox-runtime'
 import {
   mkdtempSync,
   mkdirSync,
@@ -245,13 +246,52 @@ describe('Wave 327-328 Permissions, Sandbox, Files & SecretScanner', () => {
 
   test('#489: binary-search deepest ancestor on deeply nested missing POSIX paths & linear URL secret redaction', () => {
     const dir = makeTempDir('wave328-deep-')
+    const realRoot = join(dir, 'real')
+    const realSub = join(realRoot, 'sub')
+    const linkRoot = join(dir, 'link')
+    mkdirSync(realSub, { recursive: true })
+    symlinkSync(realRoot, linkRoot)
+
     const missingSegs = Array.from({ length: 120 }, (_, i) => `missing_${i}`)
-    const deepMissing = join(dir, ...missingSegs)
-    const resolved = resolveDeepestExistingAncestorSync(
-      getFsImplementation(),
-      deepMissing,
+
+    // 1. Deeply nested missing path under a symlinked ancestor (portable across
+    //    macOS where /var -> /private/var and Linux where /tmp is canonical).
+    //    Also counts lstatSync calls to verify O(log depth) binary search.
+    const realFs = getFsImplementation()
+    let lstatCalls = 0
+    const countingFs: FsOperations = {
+      ...realFs,
+      lstatSync(p: string) {
+        lstatCalls++
+        return realFs.lstatSync(p)
+      },
+    }
+    const deepThroughLinkSub = join(linkRoot, 'sub', ...missingSegs)
+    const resolvedThroughLinkSub = resolveDeepestExistingAncestorSync(
+      countingFs,
+      deepThroughLinkSub,
     )
-    expect(resolved).toBe(join(realpathSync(dir), ...missingSegs))
+    expect(resolvedThroughLinkSub).toBe(
+      join(realpathSync(realSub), ...missingSegs),
+    )
+    expect(lstatCalls).toBeLessThan(25)
+
+    // 2. Deeply nested missing path exceeding Linux PATH_MAX (4096 bytes) also
+    //    resolves cleanly via binary search (handling ENAMETOOLONG).
+    const veryDeepSegs = Array.from({ length: 500 }, (_, i) => `missing_${i}`)
+    const resolvedVeryDeep = resolveDeepestExistingAncestorSync(
+      realFs,
+      join(linkRoot, ...veryDeepSegs),
+    )
+    expect(resolvedVeryDeep).toBe(join(realpathSync(realRoot), ...veryDeepSegs))
+
+    // 3. Canonical path with no symlink in any ancestor returns undefined.
+    expect(
+      resolveDeepestExistingAncestorSync(
+        realFs,
+        join(realpathSync(realSub), ...missingSegs),
+      ),
+    ).toBeUndefined()
 
     // Very long text with URL-like scheme should redact in linear time (no ReDoS)
     const longFiller = 'a'.repeat(150_000)
@@ -434,47 +474,66 @@ describe('Wave 327-328 Permissions, Sandbox, Files & SecretScanner', () => {
   })
 
   test('#676: failed sandbox init refuses next command and disables sandbox for session when not required', async () => {
-    const configDir = makeTempDir('wave328-sbx-fail-')
-    setEnv('CLAUDE_CONFIG_DIR', configDir)
-    setAllowedSettingSources(['userSettings'])
-    writeFileSync(
-      join(configDir, 'settings.json'),
-      JSON.stringify({ sandbox: { enabled: true } }),
-    )
-    resetSettingsCache()
-    _setSandboxInitFailureForTesting('bwrap missing')
+    // Stub BaseSandboxManager dependency/platform probes so this test exercises
+    // failed-init handling deterministically even on Linux CI runners without
+    // socat/bwrap installed (where isSandboxingEnabled() would otherwise be false).
+    const origCheckDeps = BaseSandboxManager.checkDependencies
+    const origIsSupported = BaseSandboxManager.isSupportedPlatform
+    const origReset = BaseSandboxManager.reset
+    BaseSandboxManager.checkDependencies = () => ({ errors: [], warnings: [] })
+    BaseSandboxManager.isSupportedPlatform = () => true
+    BaseSandboxManager.reset = async () => {}
+    await SandboxManager.reset()
 
-    // Internal command (keepsSandboxOn: true) keeps sandbox on
-    let internalErr: unknown
     try {
-      await ensureInitializedForWrap({ keepsSandboxOn: true })
-    } catch (err) {
-      internalErr = err
-    }
-    expect(internalErr).toBeInstanceOf(SandboxInitFailedError)
-    expect((internalErr as Error).message).toContain(
-      "This command of Claude Code's own was not run; the sandbox stays on",
-    )
-    expect(isSandboxDisabledThisSession()).toBe(false)
+      const configDir = makeTempDir('wave328-sbx-fail-')
+      setEnv('CLAUDE_CONFIG_DIR', configDir)
+      setAllowedSettingSources(['userSettings'])
+      writeFileSync(
+        join(configDir, 'settings.json'),
+        JSON.stringify({ sandbox: { enabled: true } }),
+      )
+      resetSettingsCache()
+      _setSandboxInitFailureForTesting('bwrap missing')
 
-    // User/model Bash command (keepsSandboxOn: false) disables sandbox for rest of session
-    let bashErr: unknown
-    try {
-      await ensureInitializedForWrap({ keepsSandboxOn: false })
-    } catch (err) {
-      bashErr = err
-    }
-    expect(bashErr).toBeInstanceOf(SandboxInitFailedError)
-    expect((bashErr as Error).message).toContain(
-      'Sandboxing is disabled for the rest of this session; restart to retry.',
-    )
-    expect(isSandboxDisabledThisSession()).toBe(true)
-    expect(SandboxManager.isSandboxingEnabled()).toBe(false)
+      // Internal command (keepsSandboxOn: true) keeps sandbox on
+      let internalErr: unknown
+      try {
+        await ensureInitializedForWrap({ keepsSandboxOn: true })
+      } catch (err) {
+        internalErr = err
+      }
+      expect(internalErr).toBeInstanceOf(SandboxInitFailedError)
+      expect((internalErr as Error).message).toContain(
+        "This command of Claude Code's own was not run; the sandbox stays on",
+      )
+      expect(isSandboxDisabledThisSession()).toBe(false)
 
-    // Once disabled for the session, ensureInitializedForWrap returns cleanly without throwing
-    await expect(
-      ensureInitializedForWrap({ keepsSandboxOn: false }),
-    ).resolves.toBeUndefined()
+      // User/model Bash command (keepsSandboxOn: false) disables sandbox for rest of session
+      let bashErr: unknown
+      try {
+        await ensureInitializedForWrap({ keepsSandboxOn: false })
+      } catch (err) {
+        bashErr = err
+      }
+      expect(bashErr).toBeInstanceOf(SandboxInitFailedError)
+      expect((bashErr as Error).message).toContain(
+        'Sandboxing is disabled for the rest of this session; restart to retry.',
+      )
+      expect(isSandboxDisabledThisSession()).toBe(true)
+      expect(SandboxManager.isSandboxingEnabled()).toBe(false)
+
+      // Once disabled for the session, ensureInitializedForWrap returns cleanly without throwing
+      await expect(
+        ensureInitializedForWrap({ keepsSandboxOn: false }),
+      ).resolves.toBeUndefined()
+    } finally {
+      BaseSandboxManager.checkDependencies = origCheckDeps
+      BaseSandboxManager.isSupportedPlatform = origIsSupported
+      BaseSandboxManager.reset = origReset
+      _resetSandboxHeldStateForTesting()
+      await SandboxManager.reset().catch(() => {})
+    }
   })
 
   test('#489 regression: redactUrlUserinfoLinear redacts nested URL userinfo after query param', () => {

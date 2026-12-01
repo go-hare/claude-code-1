@@ -2,7 +2,15 @@
  * densable 2.1.251 #6 — UWt / DH / ao / Ut / I / aV (no /proc/self/fd ancestor walk).
  */
 import { afterEach, describe, expect, test } from 'bun:test'
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import {
@@ -134,6 +142,15 @@ describe('densable 2.1.251 #6 fileToolApprovedOpen', () => {
     await expect(openApprovedWrite(link, approved)).rejects.toThrow(
       refusingSymlinkLeafWriteMessage(link),
     )
+
+    // Also verify when parent directory is already canonical (Linux /tmp and
+    // macOS canonical paths) where parentApproved(landing) is true.
+    const canonicalRoot = await realpath(root)
+    const canonicalLink = join(canonicalRoot, 'leaf-link.txt')
+    const canonicalApproved = approvedPathSetFor(canonicalLink)
+    await expect(
+      openApprovedWrite(canonicalLink, canonicalApproved),
+    ).rejects.toThrow(refusingSymlinkLeafWriteMessage(canonicalLink))
   })
 
   test('DH leaf:replace rechecks dirname hops joined with the leaf', async () => {

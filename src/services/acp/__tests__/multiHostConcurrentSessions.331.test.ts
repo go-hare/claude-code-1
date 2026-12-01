@@ -84,6 +84,13 @@ function makeModelUsage(inputTokens: number, outputTokens: number): ModelUsage {
 describe('2.1.331 ACP multi-host concurrent sessions (AsyncLocalStorage)', () => {
   const tempDirs: string[] = []
   const activeSpies: Array<{ mockRestore(): void }> = []
+  const activeAgents: InstanceType<typeof AcpAgentCtor>[] = []
+
+  function createTrackedAgent(): InstanceType<typeof AcpAgentCtor> {
+    const agent = new AcpAgentCtor(makeConn())
+    activeAgents.push(agent)
+    return agent
+  }
 
   function makeTempProjectDir(prefix: string): string {
     const raw = mkdtempSync(join(tmpdir(), prefix))
@@ -99,7 +106,17 @@ describe('2.1.331 ACP multi-host concurrent sessions (AsyncLocalStorage)', () =>
     stateMod.resetStateForTests()
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    while (activeAgents.length > 0) {
+      const agent = activeAgents.pop()!
+      for (const sessionId of [...agent.sessions.keys()]) {
+        try {
+          await agent.unstable_closeSession({ sessionId })
+        } catch {
+          // Best-effort teardown so multi-session sharedBackend leases never leak
+        }
+      }
+    }
     for (let i = activeSpies.length - 1; i >= 0; i--) {
       activeSpies[i]?.mockRestore()
     }
@@ -136,7 +153,7 @@ describe('2.1.331 ACP multi-host concurrent sessions (AsyncLocalStorage)', () =>
     const outerOriginalCwdBefore = stateMod.getOriginalCwd()
     const processCwdBefore = process.cwd()
 
-    const agent = new AcpAgentCtor(makeConn())
+    const agent = createTrackedAgent()
     await agent.initialize({ protocolVersion: 1 } as never)
 
     const [resA, resB] = await Promise.all([
@@ -186,7 +203,7 @@ describe('2.1.331 ACP multi-host concurrent sessions (AsyncLocalStorage)', () =>
     const outerSessionIdBefore = stateMod.getSessionId()
     const outerOriginalCwdBefore = stateMod.getOriginalCwd()
 
-    const agent = new AcpAgentCtor(makeConn())
+    const agent = createTrackedAgent()
     await agent.initialize({ protocolVersion: 1 } as never)
 
     const [resA, resB] = await Promise.all([
@@ -394,7 +411,7 @@ describe('2.1.331 ACP multi-host concurrent sessions (AsyncLocalStorage)', () =>
     const dirA = makeTempProjectDir('acp-331-life-a-')
     const dirB = makeTempProjectDir('acp-331-life-b-')
 
-    const agent = new AcpAgentCtor(makeConn())
+    const agent = createTrackedAgent()
     await agent.initialize({ protocolVersion: 1 } as never)
 
     const resumeId = '11111111-1111-4111-8111-111111111111'

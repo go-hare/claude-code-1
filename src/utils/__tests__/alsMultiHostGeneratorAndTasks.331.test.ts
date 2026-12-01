@@ -5,6 +5,7 @@ import {
   beforeEach,
   describe,
   expect,
+  spyOn,
   test,
 } from 'bun:test'
 import { randomUUID, type UUID } from 'crypto'
@@ -22,6 +23,7 @@ import {
   setIsInteractive,
 } from '../../bootstrap/state.js'
 import { QueryEngine } from '../../QueryEngine.js'
+import * as vcrModule from '../../services/vcr.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
 import {
   backgroundExistingForegroundTask,
@@ -295,6 +297,9 @@ describe('Official 2.1.331 ALS boundary preservation: QueryEngine AsyncGenerator
   > = {}
   let sseServer: ReturnType<typeof Bun.serve>
   let seqCounter = 0
+  let vcrStreamSpy: ReturnType<typeof spyOn> | undefined
+  let vcrNonStreamSpy: ReturnType<typeof spyOn> | undefined
+  let vcrTokenCountSpy: ReturnType<typeof spyOn> | undefined
 
   async function makeTempDir(prefix: string): Promise<string> {
     const dir = await mkdtemp(join(tmpdir(), prefix))
@@ -374,9 +379,27 @@ describe('Official 2.1.331 ALS boundary preservation: QueryEngine AsyncGenerator
     await _clearOutputsForTest()
     _resetTaskOutputDirForTest()
     resetSessionHostForTests()
+    // Bypass VCR fixture lookup/recording so local sseServer works under CI=true
+    vcrStreamSpy = spyOn(vcrModule, 'withStreamingVCR').mockImplementation(
+      async function* (_msgs, fn) {
+        yield* fn()
+      },
+    )
+    vcrNonStreamSpy = spyOn(vcrModule, 'withVCR').mockImplementation(
+      async (_msgs, fn) => fn(),
+    )
+    vcrTokenCountSpy = spyOn(vcrModule, 'withTokenCountVCR').mockImplementation(
+      async (_msgs, _tools, fn) => fn(),
+    )
   })
 
   afterEach(async () => {
+    vcrStreamSpy?.mockRestore()
+    vcrStreamSpy = undefined
+    vcrNonStreamSpy?.mockRestore()
+    vcrNonStreamSpy = undefined
+    vcrTokenCountSpy?.mockRestore()
+    vcrTokenCountSpy = undefined
     resetQuietCheckinOwnersForTests()
     resetCommandQueue()
     resetProjectForTesting()

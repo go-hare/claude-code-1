@@ -554,11 +554,10 @@ describe('[P0-7 + P1-7] MCP OAuth RFC 8414 issuer-echo, deferred DCR, revocation
         },
       })
 
-      const origFetch = globalThis.fetch
       const origAxiosPost = axios.post
       const revokedTokens: string[] = []
 
-      globalThis.fetch = (async () =>
+      const metadataFetch = async () =>
         new Response(
           JSON.stringify({
             issuer: 'https://auth.revoke-test.example.com',
@@ -569,7 +568,17 @@ describe('[P0-7 + P1-7] MCP OAuth RFC 8414 issuer-echo, deferred DCR, revocation
             response_types_supported: ['code'],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
-        )) as unknown as typeof fetch
+        )
+
+      const mockLookup: NonNullable<
+        Parameters<typeof revokeReplacedServerTokens>[3]
+      >['lookup'] = (_hostname, opts, cb) => {
+        if (opts && typeof opts === 'object' && 'all' in opts && opts.all) {
+          cb(null, [{ address: '93.184.216.34', family: 4 }])
+        } else {
+          cb(null, '93.184.216.34', 4)
+        }
+      }
 
       const axiosPostSpy = mock(async (_url: string, data: unknown) => {
         if (data instanceof URLSearchParams) {
@@ -582,7 +591,10 @@ describe('[P0-7 + P1-7] MCP OAuth RFC 8414 issuer-echo, deferred DCR, revocation
       axios.post = axiosPostSpy as unknown as typeof axios.post
 
       try {
-        await revokeReplacedServerTokens(serverName, config, snap!)
+        await revokeReplacedServerTokens(serverName, config, snap!, {
+          fetchFn: metadataFetch,
+          lookup: mockLookup,
+        })
         expect(revokedTokens).toEqual([
           'refresh_token:old-refresh-token',
           'access_token:old-access-token',
@@ -592,7 +604,6 @@ describe('[P0-7 + P1-7] MCP OAuth RFC 8414 issuer-echo, deferred DCR, revocation
           'new-access-token',
         )
       } finally {
-        globalThis.fetch = origFetch
         axios.post = origAxiosPost
       }
     } finally {

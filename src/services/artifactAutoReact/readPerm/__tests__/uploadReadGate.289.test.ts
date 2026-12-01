@@ -9,7 +9,10 @@ import { createHash } from 'crypto'
 import { afterEach, describe, expect, test } from 'bun:test'
 import {
   linkSync,
+  mkdirSync,
   mkdtempSync,
+  realpathSync,
+  rmSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
@@ -233,14 +236,32 @@ describe('Gqe / hn (densable 2.1.289)', () => {
   })
 
   test('a missing path is read_denied when an ancestor spelling is denied', () => {
-    const spelled = join(tmpdir(), 'no-such-upload-289.png')
-    const read = readPinnedUploadBytes({
-      spelled,
-      byteLimit: 1024,
-      readVerdict: () => 'deny',
-    })
-    expect(read.kind).toBe('error')
-    if (read.kind === 'error') expect(read.reason).toBe('read_denied')
+    const root = mkdtempSync(join(tmpdir(), 'artifact-ancestor-deny-'))
+    try {
+      const targetDir = join(root, 'target')
+      const aliasDir = join(root, 'alias')
+      mkdirSync(targetDir)
+      symlinkSync(targetDir, aliasDir)
+      const spelled = join(aliasDir, 'no-such-upload-289.png')
+      const resolvedTarget = join(
+        realpathSync(targetDir),
+        'no-such-upload-289.png',
+      )
+      const seen: string[] = []
+      const read = readPinnedUploadBytes({
+        spelled,
+        byteLimit: 1024,
+        readVerdict: p => {
+          seen.push(p)
+          return p === resolvedTarget ? 'deny' : 'allow'
+        },
+      })
+      expect(seen).toContain(resolvedTarget)
+      expect(read.kind).toBe('error')
+      if (read.kind === 'error') expect(read.reason).toBe('read_denied')
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test('iQt accepts only the admitted sha256 of a regular file', () => {

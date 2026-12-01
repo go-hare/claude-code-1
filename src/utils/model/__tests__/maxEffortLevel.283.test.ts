@@ -37,10 +37,13 @@ describe('maxEffortLevel densable 2.1.283', () => {
   test('settings cap applies on every provider including Bedrock', () => {
     sources = { userSettings: { maxEffortLevel: 'medium' } }
     process.env.CLAUDE_CODE_USE_BEDROCK = '1'
-    expect(getSettingsMaxEffortLevel('claude-opus-5-5')).toBe('medium')
-    expect(getCombinedMaxEffortLevel('claude-opus-5-5')).toBe('medium')
-    expect(clampEffortToOrgLimit('xhigh', 'claude-opus-5-5')).toBe('medium')
-    delete process.env.CLAUDE_CODE_USE_BEDROCK
+    try {
+      expect(getSettingsMaxEffortLevel('claude-opus-5-5')).toBe('medium')
+      expect(getCombinedMaxEffortLevel('claude-opus-5-5')).toBe('medium')
+      expect(clampEffortToOrgLimit('xhigh', 'claude-opus-5-5')).toBe('medium')
+    } finally {
+      delete process.env.CLAUDE_CODE_USE_BEDROCK
+    }
   })
 
   test('lowest settings file wins; per-model replaces top-level', () => {

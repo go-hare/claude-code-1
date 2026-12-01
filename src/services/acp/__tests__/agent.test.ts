@@ -202,8 +202,17 @@ mockModulePreservingExports('../../../commands.ts', {
 
 // ── Import after mocks ────────────────────────────────────────────
 
-const { AcpAgent } = await import('../agent.js')
+const { AcpAgent: RawAcpAgent } = await import('../agent.js')
 const { forwardSessionUpdates } = await import('../bridge.js')
+
+const activeAgents: InstanceType<typeof RawAcpAgent>[] = []
+
+class AcpAgent extends RawAcpAgent {
+  constructor(...args: ConstructorParameters<typeof RawAcpAgent>) {
+    super(...args)
+    activeAgents.push(this)
+  }
+}
 
 // ── Helpers ───────────────────────────────────────────────────────
 
@@ -265,7 +274,17 @@ describe('AcpAgent', () => {
     )
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    while (activeAgents.length > 0) {
+      const agent = activeAgents.pop()!
+      for (const sessionId of [...agent.sessions.keys()]) {
+        try {
+          await agent.unstable_closeSession({ sessionId })
+        } catch {
+          // Best-effort teardown so multi-session sharedBackend leases never leak
+        }
+      }
+    }
     process.chdir(originalCwd)
   })
 

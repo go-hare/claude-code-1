@@ -83,7 +83,11 @@ function seedProbe(toolUseId: string, extra?: Record<string, unknown>): void {
 
 function session(mode = 'default', messages: unknown[] = []) {
   let appState: Record<string, unknown> = {
-    toolPermissionContext: { ...getEmptyToolPermissionContext(), mode },
+    toolPermissionContext: {
+      ...getEmptyToolPermissionContext(),
+      isBypassPermissionsModeAvailable: false,
+      mode,
+    },
   }
   return {
     appState: () => appState,

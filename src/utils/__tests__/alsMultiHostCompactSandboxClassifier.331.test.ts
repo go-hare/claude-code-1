@@ -374,8 +374,13 @@ describe('2.1.331 Multi-Host ALS Isolation: Classifier, Sandbox, Compact & Stop-
     resetSettingsCache()
 
     const origGetFsReadConfig = BaseSandboxManager.getFsReadConfig
+    const origGetConfig = BaseSandboxManager.getConfig
     const origCheckDeps = BaseSandboxManager.checkDependencies
     let hostReadCounter = 0
+    // Return a uniform glob-free config so Linux/WSL's #90 SEA glob short-circuit
+    // does not bypass the BaseSandboxManager.getFsReadConfig stub, and both hosts
+    // share the same cfg reference to rigorously test per-host fsReadConfigMemo.
+    BaseSandboxManager.getConfig = () => undefined
     BaseSandboxManager.getFsReadConfig = () => {
       hostReadCounter += 1
       return {
@@ -502,6 +507,7 @@ describe('2.1.331 Multi-Host ALS Isolation: Classifier, Sandbox, Compact & Stop-
       ])
     } finally {
       BaseSandboxManager.getFsReadConfig = origGetFsReadConfig
+      BaseSandboxManager.getConfig = origGetConfig
       BaseSandboxManager.checkDependencies = origCheckDeps
       if (prevConfigDir === undefined) {
         delete process.env.CLAUDE_CONFIG_DIR

@@ -321,6 +321,7 @@ describe('2.1.331 claude mcp serve --transport http live server', () => {
       announceOnStdout: false,
       getToolsOverride: () => [FileReadTool, GlobTool, FileWriteTool],
       loadAgentDefinitions: async () => ({ activeAgents: [], allAgents: [] }),
+      getToolPermissionContext: () => getEmptyToolPermissionContext(),
     })
     openHandles.push(rawServer)
 
