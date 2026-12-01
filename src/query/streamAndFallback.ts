@@ -122,6 +122,36 @@ function syncBackfillClones(backfillClones: BackfillClonePair[]): void {
   }
 }
 
+function recordAnsweredToolUseIds(
+  message: Message | undefined,
+  answered: Set<string>,
+): void {
+  if (!message || message.type !== 'user') return
+  const content = message.message?.content
+  if (!Array.isArray(content)) return
+  for (const block of content) {
+    if (
+      block &&
+      typeof block === 'object' &&
+      block.type === 'tool_result' &&
+      typeof block.tool_use_id === 'string'
+    ) {
+      answered.add(block.tool_use_id)
+    }
+  }
+}
+
+function collectAnsweredToolUseIds(
+  toolResults: readonly (UserMessage | AttachmentMessage)[],
+  yieldedToolResultIds: ReadonlySet<string>,
+): Set<string> {
+  const answered = new Set<string>(yieldedToolResultIds)
+  for (const tr of toolResults) {
+    recordAnsweredToolUseIds(tr, answered)
+  }
+  return answered
+}
+
 function* emitRefusalContinuationEnd(deps: {
   path: 'success' | 'error'
   loopState: RefusalFallbackLoopState
@@ -303,6 +333,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
   let streamingToolExecutor = deps.streamingToolExecutor
   let needsFollowUp = false
   let toolRequestedEndTurn: ToolEndTurnSource | false = false
+  const yieldedToolResultIds = new Set<string>()
 
   const appState = toolUseContext.getAppState()
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -332,6 +363,112 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
     withheldSafetyMonitorBlock: undefined,
     withheldSameModelRefusal: undefined,
     pendingCallerFallbackRequest: undefined,
+  }
+
+  function* handleRefusalFallbackDeclined(
+    choice: 'cancelled' | 'edit_prompt',
+    fbReq?: {
+      originalModel: string
+      apiRefusalCategory?: string | null
+    },
+    suppressReason?: string,
+  ): Generator<QueryLoopEvent, RunStreamingApiAttemptResult | undefined> {
+    yield* emitRefusalContinuationEnd({
+      path: 'error',
+      loopState,
+      queryChainIdForAnalytics,
+      queryDepth: queryTracking.depth,
+      querySource,
+      clearExactOnBareEnd: true,
+    })
+    if (choice === 'edit_prompt') {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { createAbortErrorReason } =
+          require('../utils/abortController.js') as typeof import('../utils/abortController.js')
+        toolUseContext.abortController.abort(
+          createAbortErrorReason('refusal-fallback-edit'),
+        )
+      } catch {
+        toolUseContext.abortController.abort()
+      }
+      if (streamingToolExecutor) {
+        streamingToolExecutor.discard()
+        clearActiveMcpStamps(toolUseContext.options, attributeMcpUsage)
+      }
+      assistantMessages.length = 0
+      toolResults.length = 0
+      toolUseBlocks.length = 0
+      yieldedToolResultIds.clear()
+      needsFollowUp = false
+      loopState.backfillClones.length = 0
+      return undefined
+    }
+
+    if (assistantMessages.length > 0) {
+      yield* yieldMissingToolResultBlocks(
+        assistantMessages,
+        'Model refusal fallback cancelled',
+        collectAnsweredToolUseIds(toolResults, yieldedToolResultIds),
+      )
+    }
+    if (streamingToolExecutor) {
+      streamingToolExecutor.discard()
+      clearActiveMcpStamps(toolUseContext.options, attributeMcpUsage)
+    }
+    assistantMessages.length = 0
+    toolResults.length = 0
+    toolUseBlocks.length = 0
+    yieldedToolResultIds.clear()
+    needsFollowUp = false
+    loopState.backfillClones.length = 0
+
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { buildRefusalNoFallbackEvent } =
+        require('../utils/refusalFallback.js') as typeof import('../utils/refusalFallback.js')
+      const reason =
+        suppressReason === 'no_consumer_capability'
+          ? 'no_consumer_capability'
+          : 'dialog_declined'
+      yield buildRefusalNoFallbackEvent(reason) as unknown as Message
+    } catch {
+      // densable optional
+    }
+
+    if (fbReq !== undefined && !toolUseContext.abortController.signal.aborted) {
+      try {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { getErrorMessageIfRefusal } =
+          require('../services/api/errors.js') as typeof import('../services/api/errors.js')
+        const refusalMsg = getErrorMessageIfRefusal(
+          'refusal',
+          fbReq.originalModel,
+          fbReq.apiRefusalCategory != null
+            ? { category: fbReq.apiRefusalCategory }
+            : undefined,
+        )
+        if (refusalMsg) {
+          yield refusalMsg
+          yield* leftoverDrainSpinnerModes()
+          return {
+            ok: false,
+            terminal: {
+              reason: 'api_error',
+              errorKind:
+                typeof refusalMsg.error === 'string'
+                  ? refusalMsg.error
+                  : 'invalid_request',
+              isTransient: false,
+              error: refusalMsg.error ?? 'invalid_request',
+            },
+          }
+        }
+      } catch {
+        // densable optional
+      }
+    }
+    return undefined
   }
 
   try {
@@ -640,6 +777,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             }
             if (result.message) {
               yield result.message
+              recordAnsweredToolUseIds(result.message, yieldedToolResultIds)
               const endTurn = endTurnSourceFromToolResult(result.message)
               if (endTurn) toolRequestedEndTurn = endTurn
               accumulateToolResultForMidTurn(
@@ -1033,6 +1171,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             assistantMessages.length = 0
             toolResults.length = 0
             toolUseBlocks.length = 0
+            yieldedToolResultIds.clear()
             needsFollowUp = false
             loopState.backfillClones.length = 0
 
@@ -1301,6 +1440,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
           const fbReq = loopState.pendingCallerFallbackRequest
           loopState.pendingCallerFallbackRequest = undefined
           let choice = loopState.refusalFallbackPreferenceChoice
+          let suppressReason: string | undefined
           if (
             choice === undefined &&
             !fbReq.silentArmAtTrigger &&
@@ -1333,12 +1473,22 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
                 },
               })
               choice = flow.choice
+              suppressReason = flow.suppressReason
             } catch {
               choice = 'retry_fallback'
             }
           }
           loopState.refusalFallbackPreferenceChoice = choice
-          if (choice === undefined || choice === 'retry_fallback') {
+          if (choice === 'cancelled' || choice === 'edit_prompt') {
+            const declinedOutcome = yield* handleRefusalFallbackDeclined(
+              choice,
+              fbReq,
+              suppressReason,
+            )
+            if (declinedOutcome !== undefined) {
+              return declinedOutcome
+            }
+          } else {
             throw new FallbackTriggeredError(
               fbReq.originalModel,
               fbReq.fallbackModel,
@@ -1367,23 +1517,13 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             loopState.refusalFallbackPreferenceChoice === 'cancelled' ||
             loopState.refusalFallbackPreferenceChoice === 'edit_prompt'
           ) {
-            if (loopState.refusalFallbackPreferenceChoice === 'edit_prompt') {
-              try {
-                // eslint-disable-next-line @typescript-eslint/no-require-imports
-                const { createAbortErrorReason } =
-                  require('../utils/abortController.js') as typeof import('../utils/abortController.js')
-                toolUseContext.abortController.abort(
-                  createAbortErrorReason('refusal-fallback-edit'),
-                )
-              } catch {
-                toolUseContext.abortController.abort()
-              }
+            const declinedOutcome = yield* handleRefusalFallbackDeclined(
+              loopState.refusalFallbackPreferenceChoice,
+              { originalModel: innerError.originalModel },
+            )
+            if (declinedOutcome !== undefined) {
+              return declinedOutcome
             }
-            assistantMessages.length = 0
-            toolResults.length = 0
-            toolUseBlocks.length = 0
-            needsFollowUp = false
-            loopState.backfillClones.length = 0
           } else {
             const switchTo =
               innerError.fallbackModel &&
@@ -1399,103 +1539,126 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             leftoverStampTurnEffort(switchTo)
             loopState.attemptWithFallback = true
 
-            const carriedFromError = (
-              innerError as {
-                carriedEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-              }
-            ).carriedEffort
-            const carriedLevel =
-              carriedFromError ??
-              (loopState.refusalFallbackEffort?.model === currentModel
-                ? loopState.refusalFallbackEffort.level
-                : undefined)
+            const fallbackReason =
+              'reason' in innerError &&
+              typeof (innerError as { reason?: unknown }).reason === 'string'
+                ? (innerError as { reason: string }).reason
+                : 'overloaded'
             const heldBySession = !toolUseContext.agentId
-            if (heldBySession) {
-              loopState.refusalFallbackEffort = undefined
-            } else if (carriedLevel !== undefined) {
-              loopState.refusalFallbackEffort = {
-                model: switchTo,
-                level: carriedLevel,
-              }
-            }
 
-            try {
-              // eslint-disable-next-line @typescript-eslint/no-require-imports
-              const {
-                planRefusalFallbackAppStateRebind,
-                applyRefusalFallbackAppStateRebind,
-                applyRefusalFallbackLatchArm,
-              } =
-                require('../utils/refusalFallback.js') as typeof import('../utils/refusalFallback.js')
-              // eslint-disable-next-line @typescript-eslint/no-require-imports
-              const {
-                getMainLoopModelOverride,
-                setMainLoopModelOverride,
-                setRefusalFallbackModelLatch,
-                markRefusalFallbackOccurred,
-              } =
-                require('../bootstrap/state.js') as typeof import('../bootstrap/state.js')
-              const curAppState = toolUseContext.getAppState()
-              applyRefusalFallbackLatchArm({
-                fallbackModel: switchTo,
-                previousOverride: getMainLoopModelOverride(),
-                previousAppStateModel: curAppState.mainLoopModel,
-                previousModelForSession: curAppState.mainLoopModelForSession,
-                setLatch: latch =>
-                  setRefusalFallbackModelLatch({
-                    ...(latch as Parameters<
-                      typeof setRefusalFallbackModelLatch
-                    >[0]),
-                    ...(heldBySession &&
-                      carriedLevel !== undefined && {
-                        carriedEffort: carriedLevel,
+            if (fallbackReason === 'refusal') {
+              const carriedFromError = (
+                innerError as {
+                  carriedEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+                }
+              ).carriedEffort
+              const carriedLevel =
+                carriedFromError ??
+                (loopState.refusalFallbackEffort?.model === currentModel
+                  ? loopState.refusalFallbackEffort.level
+                  : undefined)
+              if (heldBySession) {
+                loopState.refusalFallbackEffort = undefined
+              } else if (carriedLevel !== undefined) {
+                loopState.refusalFallbackEffort = {
+                  model: switchTo,
+                  level: carriedLevel,
+                }
+              }
+
+              if (heldBySession) {
+                try {
+                  // eslint-disable-next-line @typescript-eslint/no-require-imports
+                  const {
+                    planRefusalFallbackAppStateRebind,
+                    applyRefusalFallbackAppStateRebind,
+                    applyRefusalFallbackLatchArm,
+                  } =
+                    require('../utils/refusalFallback.js') as typeof import('../utils/refusalFallback.js')
+                  // eslint-disable-next-line @typescript-eslint/no-require-imports
+                  const {
+                    getMainLoopModelOverride,
+                    setMainLoopModelOverride,
+                    setRefusalFallbackModelLatch,
+                    markRefusalFallbackOccurred,
+                  } =
+                    require('../bootstrap/state.js') as typeof import('../bootstrap/state.js')
+                  const curAppState = toolUseContext.getAppState()
+                  applyRefusalFallbackLatchArm({
+                    fallbackModel: switchTo,
+                    previousOverride: getMainLoopModelOverride(),
+                    previousAppStateModel: curAppState.mainLoopModel,
+                    previousModelForSession:
+                      curAppState.mainLoopModelForSession,
+                    setLatch: latch =>
+                      setRefusalFallbackModelLatch({
+                        ...(latch as Parameters<
+                          typeof setRefusalFallbackModelLatch
+                        >[0]),
+                        ...(carriedLevel !== undefined && {
+                          carriedEffort: carriedLevel,
+                        }),
                       }),
-                  }),
-                setMainLoopModelOverride,
-                markOccurred: markRefusalFallbackOccurred,
-              })
-              const rebind = planRefusalFallbackAppStateRebind({
-                appStateModel: switchTo,
-                forSessionValue: null,
-                overrideValue: switchTo,
-                currentMainLoopModel: curAppState.mainLoopModel,
-                currentMainLoopModelForSession:
-                  curAppState.mainLoopModelForSession,
-                fastMode: curAppState.fastMode,
-              })
-              applyRefusalFallbackAppStateRebind({
-                plan: rebind,
-                setAppState: toolUseContext.setAppState as unknown as (
-                  f: (prev: {
-                    mainLoopModel?: string | null
-                    mainLoopModelForSession?: string | null
-                    fastMode?: boolean
-                    [k: string]: unknown
-                  }) => {
-                    mainLoopModel?: string | null
-                    mainLoopModelForSession?: string | null
-                    fastMode?: boolean
-                    [k: string]: unknown
-                  },
-                ) => void,
-                setMainLoopModelOverride,
-              })
-            } catch {
-              // BMg densable optional
+                    setMainLoopModelOverride,
+                    markOccurred: markRefusalFallbackOccurred,
+                  })
+                  const rebind = planRefusalFallbackAppStateRebind({
+                    appStateModel: switchTo,
+                    forSessionValue: null,
+                    overrideValue: switchTo,
+                    currentMainLoopModel: curAppState.mainLoopModel,
+                    currentMainLoopModelForSession:
+                      curAppState.mainLoopModelForSession,
+                    fastMode: curAppState.fastMode,
+                  })
+                  applyRefusalFallbackAppStateRebind({
+                    plan: rebind,
+                    setAppState: toolUseContext.setAppState as unknown as (
+                      f: (prev: {
+                        mainLoopModel?: string | null
+                        mainLoopModelForSession?: string | null
+                        fastMode?: boolean
+                        [k: string]: unknown
+                      }) => {
+                        mainLoopModel?: string | null
+                        mainLoopModelForSession?: string | null
+                        fastMode?: boolean
+                        [k: string]: unknown
+                      },
+                    ) => void,
+                    setMainLoopModelOverride,
+                  })
+                } catch {
+                  // BMg densable optional
+                }
+              }
             }
 
             yield* yieldMissingToolResultBlocks(
               assistantMessages,
               'Model fallback triggered',
+              collectAnsweredToolUseIds(toolResults, yieldedToolResultIds),
             )
             assistantMessages.length = 0
             toolResults.length = 0
             toolUseBlocks.length = 0
+            yieldedToolResultIds.clear()
             needsFollowUp = false
             loopState.backfillClones.length = 0
 
+            const nextPermissionLayers = toolUseContext.permissionLayers
+              ? [
+                  ...toolUseContext.permissionLayers.filter(
+                    layer => layer?.kind !== 'model',
+                  ),
+                  { kind: 'model' as const, mainLoopModel: switchTo },
+                ]
+              : undefined
             toolUseContext = {
               ...toolUseContext,
+              ...(nextPermissionLayers !== undefined
+                ? { permissionLayers: nextPermissionLayers }
+                : {}),
               options: {
                 ...toolUseContext.options,
                 mainLoopModel: switchTo,
@@ -1514,11 +1677,6 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
 
             messagesForQuery = stripSignatureBlocks(messagesForQuery)
 
-            const fallbackReason =
-              'reason' in innerError &&
-              typeof (innerError as { reason?: unknown }).reason === 'string'
-                ? (innerError as { reason: string }).reason
-                : 'overloaded'
             logEvent('tengu_model_fallback_triggered', {
               original_model:
                 innerError.originalModel as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -1542,18 +1700,20 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
               fallbackReason === 'permission_denied' ||
               fallbackReason === 'model_blocked'
             ) {
-              try {
-                // eslint-disable-next-line @typescript-eslint/no-require-imports
-                const { setMainLoopModelOverride } =
-                  require('../bootstrap/state.js') as typeof import('../bootstrap/state.js')
-                setMainLoopModelOverride(switchTo)
-                toolUseContext.setAppState(prev => ({
-                  ...prev,
-                  mainLoopModel: switchTo,
-                  mainLoopModelForSession: null,
-                }))
-              } catch {
-                // optional
+              if (heldBySession) {
+                try {
+                  // eslint-disable-next-line @typescript-eslint/no-require-imports
+                  const { setMainLoopModelOverride } =
+                    require('../bootstrap/state.js') as typeof import('../bootstrap/state.js')
+                  setMainLoopModelOverride(switchTo)
+                  toolUseContext.setAppState(prev => ({
+                    ...prev,
+                    mainLoopModel: switchTo,
+                    mainLoopModelForSession: null,
+                  }))
+                } catch {
+                  // optional
+                }
               }
               yield {
                 type: 'system' as const,
@@ -1651,7 +1811,11 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
       return { ok: false, terminal: { reason: 'image_error' } }
     }
 
-    yield* yieldMissingToolResultBlocks(assistantMessages, errMsg)
+    yield* yieldMissingToolResultBlocks(
+      assistantMessages,
+      errMsg,
+      collectAnsweredToolUseIds(toolResults, yieldedToolResultIds),
+    )
     yield createAssistantAPIErrorMessage({
       content: errMsg,
     })

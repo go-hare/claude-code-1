@@ -303,6 +303,7 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     reason: undefined as string | undefined,
   }
   let ae = false
+  let tearingDown = false
   let P = 0
 
   // densable sticky control fields (U/W/$/G + se) — applied in Me as
@@ -362,6 +363,23 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     H.done()
   }
 
+  function abortActiveTurn(reason?: string): void {
+    if (q && !q.signal.aborted) {
+      if (reason !== undefined) {
+        q.abort(
+          typeof DOMException !== 'undefined'
+            ? new DOMException(reason, 'AbortError')
+            : new Error(reason),
+        )
+      } else {
+        q.abort()
+      }
+    } else if (prepareInterrupt.preparing) {
+      prepareInterrupt.requested = true
+      prepareInterrupt.reason = reason
+    }
+  }
+
   /** densable Ke */
   function Ke(intent: HostEngineIntent): void {
     switch (intent.type) {
@@ -380,20 +398,7 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
         break
       }
       case 'interrupt': {
-        if (q && !q.signal.aborted) {
-          if (intent.reason !== undefined) {
-            q.abort(
-              typeof DOMException !== 'undefined'
-                ? new DOMException(intent.reason, 'AbortError')
-                : new Error(intent.reason),
-            )
-          } else {
-            q.abort()
-          }
-        } else if (prepareInterrupt.preparing) {
-          prepareInterrupt.requested = true
-          prepareInterrupt.reason = intent.reason
-        }
+        abortActiveTurn(intent.reason)
         break
       }
       case 'set_model': {
@@ -440,6 +445,9 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
   async function* Me(): AsyncGenerator<unknown, void, unknown> {
     // densable for await (Ze of H)
     for await (const Ze of H) {
+      if (tearingDown) {
+        return
+      }
       yield* drainLifecycleOutbox()
       if (options.shouldSkipTurn?.(Ze)) {
         L.shift()
@@ -494,6 +502,9 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
         continue
       } finally {
         prepareInterrupt.preparing = false
+      }
+      if (tearingDown) {
+        return
       }
 
       P++
@@ -553,6 +564,9 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
         try {
           let step = await wr.next()
           while (!step.done) {
+            if (tearingDown) {
+              break
+            }
             yield* drainLifecycleOutbox()
             const frame = step.value
             if (frame !== null && typeof frame === 'object') {
@@ -655,7 +669,14 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
       } finally {
         q = null
         log(`[engine] turn ${P} end`)
-        yield* drainLifecycleOutbox()
+        if (tearingDown) {
+          lifecycleOutbox.length = 0
+        } else {
+          yield* drainLifecycleOutbox()
+        }
+      }
+      if (tearingDown) {
+        return
       }
 
       // Official 2.1.328 HGt (chunk@306199530.js @83300-84900):
@@ -729,32 +750,40 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     yield* drainLifecycleOutbox()
   }
 
+  function finalizeTeardown(): void {
+    prepareInterrupt.preparing = false
+    prepareInterrupt.requested = false
+    prepareInterrupt.reason = undefined
+    // densable: cancel in-flight; discard remaining L
+    if (N !== null) {
+      emitLifecycle(N, 'cancelled')
+      N = null
+    }
+    for (const Ve of L) {
+      if (options.shouldSkipTurn?.(Ve)) {
+        if (Ve.uuid !== undefined) {
+          emitLifecycle(Ve.uuid, 'cancelled')
+        }
+        options.onTurnSkipped?.(Ve)
+      } else if (Ve.uuid !== undefined) {
+        emitLifecycle(Ve.uuid, 'discarded')
+      }
+      options.onDiscardTurn?.(Ve)
+    }
+    L.length = 0
+  }
+
   /** densable Ne */
   async function* Ne(): AsyncGenerator<unknown, void, unknown> {
     try {
       yield* Me()
     } finally {
-      prepareInterrupt.preparing = false
-      prepareInterrupt.requested = false
-      prepareInterrupt.reason = undefined
-      // densable: cancel in-flight; discard remaining L
-      if (N !== null) {
-        emitLifecycle(N, 'cancelled')
-        N = null
+      finalizeTeardown()
+      if (tearingDown) {
+        lifecycleOutbox.length = 0
+      } else {
+        yield* drainLifecycleOutbox()
       }
-      for (const Ve of L) {
-        if (options.shouldSkipTurn?.(Ve)) {
-          if (Ve.uuid !== undefined) {
-            emitLifecycle(Ve.uuid, 'cancelled')
-          }
-          options.onTurnSkipped?.(Ve)
-        } else if (Ve.uuid !== undefined) {
-          emitLifecycle(Ve.uuid, 'discarded')
-        }
-        options.onDiscardTurn?.(Ve)
-      }
-      L.length = 0
-      yield* drainLifecycleOutbox()
     }
   }
 
@@ -809,15 +838,31 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
     dispatch: Ke,
   }
 
-  // densable: pt.return/throw first Ye then original
+  // densable: pt.return/throw first Ye then original; abort active turn and
+  // suppress finally yields so return()/throw() never hang on in-flight I/O
+  // or suspend before Ne()'s finally cleanup completes.
   const engine = Object.assign(pt, controls, {
     return: async (value?: undefined) => {
+      tearingDown = true
       Ye()
-      return st(value)
+      abortActiveTurn('engine-return')
+      try {
+        return await st(value)
+      } finally {
+        finalizeTeardown()
+        lifecycleOutbox.length = 0
+      }
     },
     throw: async (err?: unknown) => {
+      tearingDown = true
       Ye()
-      return De(err)
+      abortActiveTurn('engine-throw')
+      try {
+        return await De(err)
+      } finally {
+        finalizeTeardown()
+        lifecycleOutbox.length = 0
+      }
     },
   }) as HostEngine
 

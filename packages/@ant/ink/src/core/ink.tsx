@@ -2042,6 +2042,7 @@ export default class Ink {
             endScreenReaderStartupQuiet();
             this.onRender();
           }, remainingMs);
+          this.srStartupQuietTimer.unref?.();
         }
         return;
       }
@@ -2244,6 +2245,7 @@ export default class Ink {
           this.srPreParkTimer = null;
           this.onRender();
         }, se);
+        this.srPreParkTimer.unref?.();
         return;
       }
     }
@@ -2282,6 +2284,7 @@ export default class Ink {
         this.srAnnouncementHoldTimer = null;
         this.onRender();
       }, holdMs);
+      this.srAnnouncementHoldTimer.unref?.();
     }
     this.prevScreenReaderLines = x;
     this.prevScreenReaderPark = q;
@@ -2610,6 +2613,9 @@ export default class Ink {
     const res = this.altScreenActive
       ? renderers.fullscreen.render(target, caps)
       : renderers.covering.render(this.shownOnMainScreen(), target, caps, prefixBytes);
+    if (this.altScreenActive) {
+      this.needsEraseBeforePaint = false;
+    }
     if (isDebugRepaintsEnabled() && res.changedRow !== undefined) {
       const chain = dom.findOwnerChainAtRow(this.rootNode, res.changedRow);
       this.logger.debug(`[REPAINT] full reset · row ${res.changedRow} · culprit: ${chain.join(' < ')}`, {
@@ -3045,6 +3051,8 @@ export default class Ink {
    * densable `pixelReportsLive` — DEC 1016 currently asserted.
    */
   pixelReportsLive = false;
+  /** Monotonic generation token guarding async flush().then() in syncMousePixels. */
+  private mousePixelsSyncGen = 0;
   /** densable `finePointerHolds` — retainFinePointer refcount. */
   private finePointerHolds = 0;
 
@@ -3067,9 +3075,11 @@ export default class Ink {
     const seq = on ? this.modes.set('mousePixels') : this.modes.reset('mousePixels');
     const write = seq !== '' && !this.isHandedOff;
     if (write) this.writeAfterKept(seq);
+    const gen = ++this.mousePixelsSyncGen;
     const querier = this.appRef.current?.querier;
     if (write && querier && this.appRef.current && this.appRef.current.rawModeEnabledCount > 0) {
       void querier.flush().then(() => {
+        if (this.isUnmounted || this.mousePixelsSyncGen !== gen) return;
         this.pixelReportsLive = on;
       });
     } else {
@@ -3391,6 +3401,24 @@ export default class Ink {
     this.isUnmounted = true;
     this.altScreenActive = false;
     this.altScreenMouseTracking = 'off';
+    this.mousePixelsSyncGen++;
+    this.pixelReportsLive = false;
+    if (this.srStartupQuietTimer !== null) {
+      clearTimeout(this.srStartupQuietTimer);
+      this.srStartupQuietTimer = null;
+    }
+    if (this.srPreParkTimer !== null) {
+      clearTimeout(this.srPreParkTimer);
+      this.srPreParkTimer = null;
+    }
+    if (this.srAnnouncementHoldTimer !== null) {
+      clearTimeout(this.srAnnouncementHoldTimer);
+      this.srAnnouncementHoldTimer = null;
+    }
+    this.unsubscribeExit();
+    this.cancelFinePointerSettle?.();
+    this.cancelFinePointerSettle = undefined;
+    this.restoreConsolePatches();
     // Cancel any pending paced frame so it doesn't fire between
     // cleanupTerminalModes() and process.exit() and write to main screen.
     this.scheduleRender.cancel?.();
@@ -4310,6 +4338,7 @@ export default class Ink {
       }
 
       this.isUnmounted = true;
+      this.mousePixelsSyncGen++;
       this.cancelFinePointerSettle = undefined;
       this.rootNode.onRender = undefined;
       this.rootNode.onImmediateRender = undefined;

@@ -219,7 +219,7 @@ export function runHeadlessStreaming<
 
   // Official 2.1.323 #1970: register 30s hook progress heartbeat sink on the
   // headless/SDK output stream so long-running hooks keep the host alive.
-  const unregisterHookHeartbeatSink =
+  const rawUnregisterHookHeartbeatSink =
     options.outputFormat === 'stream-json' || Boolean(options.sdkUrl)
       ? registerHookHeartbeatSink(event => {
           output.enqueue({
@@ -230,15 +230,31 @@ export function runHeadlessStreaming<
         })
       : undefined
 
+  let sessionListenersDisposed = false
+  let disposeSessionListeners = () => {}
+  const unregisterHookHeartbeatSink = () => {
+    rawUnregisterHookHeartbeatSink?.()
+    if (sessionListenersDisposed) return
+    sessionListenersDisposed = true
+    disposeSessionListeners()
+  }
+
   // densable Bbr — stream-json sessionStore parent peels transcript_mirror frames
+  let transcriptMirrorDisposed = false
+  let transcriptMirrorOutput: typeof output | null = output
+  let unsubscribeTranscriptMirror: (() => void) | undefined
   if (options.outputFormat === 'stream-json' && options.sessionMirror) {
-    addTranscriptMirror((filePath, entries) => {
-      output.enqueue({
+    const maybeUnsub: unknown = addTranscriptMirror((filePath, entries) => {
+      if (transcriptMirrorDisposed || transcriptMirrorOutput === null) return
+      transcriptMirrorOutput.enqueue({
         type: 'transcript_mirror',
         filePath,
         entries,
       })
     })
+    if (typeof maybeUnsub === 'function') {
+      unsubscribeTranscriptMirror = maybeUnsub as () => void
+    }
   }
 
   const pendingReRunSends = new PendingReRunSendsTracker()
@@ -594,7 +610,7 @@ export function runHeadlessStreaming<
       } as unknown as StdoutMessage)
     },
   })
-  rapidFollowupPreempt.install()
+  const unsubscribeRapidFollowupPreempt = rapidFollowupPreempt.install()
 
   const idleTimeout = createIdleTimeoutManager(() => !streamCtx.running)
 
@@ -894,7 +910,7 @@ export function runHeadlessStreaming<
 
   // Dump run()'s state at SIGTERM so a stuck session's healthsweep can name
   // the do/while(waitingForAgents) poll without reading the transcript.
-  registerCleanup(async () => {
+  const unregisterRunStateCleanup = registerCleanup(async () => {
     const bg: Record<string, number> = {}
     for (const t of getRunningTasks(getAppState())) {
       if (isBackgroundTask(t)) bg[t.type] = (bg[t.type] ?? 0) + 1
@@ -909,7 +925,7 @@ export function runHeadlessStreaming<
   })
 
   // Abort the current operation when a 'now' priority message arrives.
-  subscribeToCommandQueue(() => {
+  const unsubscribeCommandQueue = subscribeToCommandQueue(() => {
     if (
       streamCtx.abortController &&
       getCommandsByMaxPriority('now').length > 0
@@ -920,6 +936,20 @@ export function runHeadlessStreaming<
       void streamCtx.hostEngine.interrupt('interrupt')
     }
   })
+
+  disposeSessionListeners = () => {
+    transcriptMirrorDisposed = true
+    transcriptMirrorOutput = null
+    unsubscribeTranscriptMirror?.()
+    unsubscribeRapidFollowupPreempt()
+    unsubscribeCommandQueue()
+    process.off('SIGINT', sigintHandler)
+    process.off('SIGTERM', sigtermHandler)
+    unregisterRunStateCleanup()
+    setPermissionModeChangedListener(null)
+    setBackgroundCeilingProvider(undefined)
+    setSpawnedTurnTakenCallback(undefined)
+  }
 
   // Initialize MCP/plugin lifecycle, turn runner, UDS inbox, and Kairos cron
   initializeStreamingMcpAndPlugins(streamCtx)

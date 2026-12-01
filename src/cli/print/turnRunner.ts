@@ -1026,26 +1026,29 @@ export function createTurnRunner(
         })
         void run()
       } else {
-        // Wait for any in-flight push suggestion before closing the output stream.
-        if (streamCtx.suggestionState.inflightPromise) {
-          await Promise.race([
-            streamCtx.suggestionState.inflightPromise,
-            sleep(5000),
-          ])
+        try {
+          // Wait for any in-flight push suggestion before closing the output stream.
+          if (streamCtx.suggestionState.inflightPromise) {
+            await Promise.race([
+              streamCtx.suggestionState.inflightPromise,
+              sleep(5000),
+            ])
+          }
+          streamCtx.suggestionState.abortController?.abort()
+          streamCtx.suggestionState.abortController = null
+          await finalizePendingAsyncHooks()
+        } finally {
+          streamCtx.unsubscribeSkillChanges()
+          streamCtx.unsubscribeAuthStatus?.()
+          statusListeners.delete(streamCtx.rateLimitListener)
+          streamCtx.controlPlane.dispose()
+          streamCtx.hostEngine.close()
+          stopAllHookHeartbeatsForSession()
+          streamCtx.unregisterHookHeartbeatSink?.()
+          flushDeferredPrintTerminalCommandLifecycles(streamCtx)
+          streamCtx.drainPrintSdkEvents()
+          streamCtx.output.done()
         }
-        streamCtx.suggestionState.abortController?.abort()
-        streamCtx.suggestionState.abortController = null
-        await finalizePendingAsyncHooks()
-        streamCtx.unsubscribeSkillChanges()
-        streamCtx.unsubscribeAuthStatus?.()
-        statusListeners.delete(streamCtx.rateLimitListener)
-        streamCtx.controlPlane.dispose()
-        streamCtx.hostEngine.close()
-        stopAllHookHeartbeatsForSession()
-        streamCtx.unregisterHookHeartbeatSink?.()
-        flushDeferredPrintTerminalCommandLifecycles(streamCtx)
-        streamCtx.drainPrintSdkEvents()
-        streamCtx.output.done()
       }
     }
   }

@@ -47,6 +47,7 @@ export function collectPostToolBatchCalls(
 export function* yieldMissingToolResultBlocks(
   assistantMessages: AssistantMessage[],
   errorMessage: string,
+  answeredToolUseIds?: ReadonlySet<string>,
 ) {
   for (const assistantMessage of assistantMessages) {
     // Extract all tool use blocks from this assistant message
@@ -58,8 +59,11 @@ export function* yieldMissingToolResultBlocks(
       (content: { type: string }) => content.type === 'tool_use',
     ) as ToolUseBlock[]
 
-    // Emit an interruption message for each tool use
+    // Emit an interruption message for each tool use not already answered
     for (const toolUse of toolUseBlocks) {
+      if (answeredToolUseIds?.has(toolUse.id)) {
+        continue
+      }
       yield createUserMessage({
         content: [
           {

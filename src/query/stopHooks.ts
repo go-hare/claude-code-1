@@ -419,9 +419,10 @@ export async function* handleStopHooks(
         const stopMatchers = hooks.get('Stop')
         if (stopMatchers) {
           outer: for (const matcher of stopMatchers) {
+            if (matcher.skillRoot !== undefined) continue
             for (const hook of matcher.hooks) {
               if (
-                hook.type === 'prompt' &&
+                isGoalOwnedStopHook(hook) &&
                 hook.prompt === snapshotGoal.condition
               ) {
                 removedGoalStopHook = hook
@@ -430,6 +431,7 @@ export async function* handleStopHooks(
                   sessionId,
                   'Stop',
                   hook,
+                  { skillRoot: undefined, matchByIdentity: true },
                 )
                 break outer
               }

@@ -267,6 +267,35 @@ export function getThinkingConfigFromLayers(
   return config
 }
 
+/**
+ * Extract merged `flag_settings` overlay from `permissionLayers` (in-order
+ * shallow merge, later layers win per key). Returns `undefined` when no
+ * `flag_settings` layer is present.
+ */
+export function getFlagSettingsFromLayers(
+  toolUseContext: Pick<ToolUseContext, 'permissionLayers'>,
+): Record<string, unknown> | undefined {
+  const layers = toolUseContext.permissionLayers
+  if (!layers || layers.length === 0) return undefined
+  let merged: Record<string, unknown> | undefined
+  for (const layer of layers) {
+    if (layer && layer.kind === 'flag_settings') {
+      const settings = (layer as { settings?: unknown }).settings
+      if (
+        settings !== null &&
+        typeof settings === 'object' &&
+        !Array.isArray(settings)
+      ) {
+        merged = {
+          ...(merged ?? {}),
+          ...(settings as Record<string, unknown>),
+        }
+      }
+    }
+  }
+  return merged
+}
+
 /** densable yKr / getUltracodeRequested */
 export function getUltracodeRequestedFromLayers(
   toolUseContext: Pick<ToolUseContext, 'getAppState'>,

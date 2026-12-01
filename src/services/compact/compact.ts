@@ -1898,6 +1898,169 @@ export async function compactConversation(
  * Direction 'up_to': summarizes messages before the index, keeps later ones.
  *   Prompt cache is invalidated since the summary precedes the kept messages.
  */
+/**
+ * densable compact-path `lXn` — remint `poll_events` envelopes on the kept tail
+ * of a partial compact, folding each `queued_command` attachment into at most
+ * one `poll_events` attachment and removing consumed standalone `queued_command`
+ * entries so multiple `poll_events` never duplicate queued commands.
+ */
+export function remintKeptPollEventsAttachments(
+  messagesToKeep: Message[],
+  remintEnvelopes: (envelopes: string[]) => string[],
+): void {
+  const pollEventsIndices: number[] = []
+  for (let i = 0; i < messagesToKeep.length; i++) {
+    const msg = messagesToKeep[i]
+    if (msg?.type === 'attachment' && msg.attachment?.type === 'poll_events') {
+      pollEventsIndices.push(i)
+    }
+  }
+  if (pollEventsIndices.length === 0) {
+    return
+  }
+  type PollEventRow = {
+    envelope: string
+    kind: string
+    provenance: unknown
+    media: unknown[]
+    at: string
+  }
+  const queuedByPollIndex = new Map<number, PollEventRow[]>()
+  const consumedQueuedIndices: number[] = []
+  for (let j = 0; j < messagesToKeep.length; j++) {
+    const entry = messagesToKeep[j]
+    if (entry?.type !== 'attachment') {
+      continue
+    }
+    const queuedAttachment = entry.attachment
+    if (queuedAttachment?.type !== 'queued_command') {
+      continue
+    }
+    const at = entry.timestamp
+    if (typeof at !== 'string') {
+      continue
+    }
+    const prompt = queuedAttachment.prompt
+    const text =
+      typeof prompt === 'string'
+        ? prompt
+        : Array.isArray(prompt)
+          ? prompt
+              .filter(
+                (block): block is { type: 'text'; text: string } =>
+                  Boolean(block) &&
+                  typeof block === 'object' &&
+                  (block as { type?: string }).type === 'text' &&
+                  typeof (block as { text?: unknown }).text === 'string',
+              )
+              .map(block => block.text)
+              .join('\n')
+          : ''
+    if (text === '') {
+      continue
+    }
+    // Assign each queued_command to at most one poll_events attachment
+    // (most recent preceding poll_events, or the first if it precedes all)
+    // so multiple poll_events attachments never duplicate queued commands.
+    let targetPollIndex = pollEventsIndices[0]!
+    for (const pollIdx of pollEventsIndices) {
+      if (pollIdx <= j) {
+        targetPollIndex = pollIdx
+      } else {
+        break
+      }
+    }
+    const bucket = queuedByPollIndex.get(targetPollIndex) ?? []
+    bucket.push({
+      envelope: text,
+      kind: 'unknown',
+      provenance: null,
+      media: [] as unknown[],
+      at,
+    })
+    queuedByPollIndex.set(targetPollIndex, bucket)
+    consumedQueuedIndices.push(j)
+  }
+
+  for (const i of pollEventsIndices) {
+    const msg = messagesToKeep[i]
+    if (msg?.type !== 'attachment') {
+      continue
+    }
+    const attachment = msg.attachment
+    if (attachment?.type !== 'poll_events') {
+      continue
+    }
+    const envelopes = Array.isArray(attachment.envelopes)
+      ? attachment.envelopes.filter(
+          (envelope): envelope is string => typeof envelope === 'string',
+        )
+      : []
+    const kinds = Array.isArray(attachment.kinds)
+      ? attachment.kinds.filter(
+          (kind): kind is string => typeof kind === 'string',
+        )
+      : []
+    const provenance = Array.isArray(attachment.provenance)
+      ? attachment.provenance
+      : []
+    const media = Array.isArray(attachment.media) ? attachment.media : []
+    const merged: PollEventRow[] = envelopes.map((envelope, index) => {
+      const atMatch = /^<event\b[^>]*?\bat="([^"]*)"/.exec(envelope)
+      return {
+        envelope,
+        kind: kinds[index] ?? 'unknown',
+        provenance: provenance[index] ?? null,
+        media: (media[index] as unknown[] | undefined) ?? [],
+        at: (() => {
+          if (atMatch?.[1]) {
+            return atMatch[1]
+          }
+          if (typeof attachment.timestamp === 'string') {
+            return attachment.timestamp
+          }
+          if (typeof msg.timestamp === 'string') {
+            return msg.timestamp
+          }
+          return ''
+        })(),
+      }
+    })
+    const seenKeys = new Set(merged.map(row => `${row.at}\0${row.envelope}`))
+    const queued = (queuedByPollIndex.get(i) ?? []).filter(row => {
+      const key = `${row.at}\0${row.envelope}`
+      if (seenKeys.has(key)) {
+        return false
+      }
+      seenKeys.add(key)
+      return true
+    })
+    const rows = [...merged, ...queued].sort((left, right) => {
+      const leftAt = Date.parse(left.at)
+      const rightAt = Date.parse(right.at)
+      if (Number.isNaN(leftAt) || Number.isNaN(rightAt)) {
+        return 0
+      }
+      return leftAt - rightAt
+    })
+    const hasMedia = rows.some(row => row.media.length > 0)
+    messagesToKeep[i] = {
+      ...msg,
+      attachment: {
+        ...attachment,
+        envelopes: remintEnvelopes(rows.map(row => row.envelope)),
+        kinds: rows.map(row => row.kind),
+        provenance: rows.map(row => row.provenance),
+        ...(hasMedia && { media: rows.map(row => row.media) }),
+      },
+    }
+  }
+
+  for (let k = consumedQueuedIndices.length - 1; k >= 0; k--) {
+    messagesToKeep.splice(consumedQueuedIndices[k]!, 1)
+  }
+}
+
 export async function partialCompactConversation(
   allMessages: Message[],
   pivotIndex: number,
@@ -1971,123 +2134,19 @@ export async function partialCompactConversation(
     }
 
     // densable compact-path `lXn` — remint poll_events envelopes on the kept tail.
-    {
+    if (
+      messagesToKeep.some(
+        msg =>
+          msg?.type === 'attachment' && msg.attachment?.type === 'poll_events',
+      )
+    ) {
       const { remintPollEventsAttachmentEnvelopes } = await import(
         '../../utils/printControlState.js'
       )
-      for (let i = 0; i < messagesToKeep.length; i++) {
-        const msg = messagesToKeep[i]
-        if (msg?.type !== 'attachment') {
-          continue
-        }
-        const attachment = msg.attachment
-        if (attachment?.type !== 'poll_events') {
-          continue
-        }
-        const envelopes = Array.isArray(attachment.envelopes)
-          ? attachment.envelopes.filter(
-              (envelope): envelope is string => typeof envelope === 'string',
-            )
-          : []
-        const kinds = Array.isArray(attachment.kinds)
-          ? attachment.kinds.filter(
-              (kind): kind is string => typeof kind === 'string',
-            )
-          : []
-        const provenance = Array.isArray(attachment.provenance)
-          ? attachment.provenance
-          : []
-        const media = Array.isArray(attachment.media) ? attachment.media : []
-        const merged: Array<{
-          envelope: string
-          kind: string
-          provenance: unknown
-          media: unknown[]
-          at: string
-        }> = envelopes.map((envelope, index) => {
-          const atMatch = /^<event\b[^>]*?\bat="([^"]*)"/.exec(envelope)
-          return {
-            envelope,
-            kind: kinds[index] ?? 'unknown',
-            provenance: provenance[index] ?? null,
-            media: (media[index] as unknown[] | undefined) ?? [],
-            at: (() => {
-              if (atMatch?.[1]) {
-                return atMatch[1]
-              }
-              if (typeof attachment.timestamp === 'string') {
-                return attachment.timestamp
-              }
-              if (typeof msg.timestamp === 'string') {
-                return msg.timestamp
-              }
-              return ''
-            })(),
-          }
-        })
-        const queued = messagesToKeep.flatMap(entry => {
-          if (entry?.type !== 'attachment') {
-            return []
-          }
-          const queuedAttachment = entry.attachment
-          if (queuedAttachment?.type !== 'queued_command') {
-            return []
-          }
-          const at = entry.timestamp
-          if (typeof at !== 'string') {
-            return []
-          }
-          const prompt = queuedAttachment.prompt
-          const text =
-            typeof prompt === 'string'
-              ? prompt
-              : Array.isArray(prompt)
-                ? prompt
-                    .filter(
-                      (block): block is { type: 'text'; text: string } =>
-                        Boolean(block) &&
-                        typeof block === 'object' &&
-                        (block as { type?: string }).type === 'text' &&
-                        typeof (block as { text?: unknown }).text === 'string',
-                    )
-                    .map(block => block.text)
-                    .join('\n')
-                : ''
-          if (text === '') {
-            return []
-          }
-          return [
-            {
-              envelope: text,
-              kind: 'unknown',
-              provenance: null,
-              media: [] as unknown[],
-              at,
-            },
-          ]
-        })
-        const rows = [...merged, ...queued].sort((left, right) => {
-          const leftAt = Date.parse(left.at)
-          const rightAt = Date.parse(right.at)
-          if (Number.isNaN(leftAt) || Number.isNaN(rightAt)) {
-            return 0
-          }
-          return leftAt - rightAt
-        })
-        const hasMedia = rows.some(row => row.media.length > 0)
-        messagesToKeep[i] = {
-          ...msg,
-          attachment: {
-            ...attachment,
-            envelopes: remintPollEventsAttachmentEnvelopes(
-              rows.map(row => row.envelope),
-            ),
-            kinds: rows.map(row => row.kind),
-            provenance: rows.map(row => row.provenance),
-            ...(hasMedia && { media: rows.map(row => row.media) }),
-          },
-        }
-      }
+      remintKeptPollEventsAttachments(
+        messagesToKeep,
+        remintPollEventsAttachmentEnvelopes,
+      )
     }
 
     if (messagesToSummarize.length === 0) {

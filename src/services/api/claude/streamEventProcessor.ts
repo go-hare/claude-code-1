@@ -32,6 +32,7 @@ import type {
 } from '../../../types/message.js'
 import { markContext1mBetaRefusedForModel } from '../../../utils/betaRefusals.js'
 import { markOrgEffortCapNotified } from '../../../utils/effort.js'
+import { safeParseJSON } from '../../../utils/json.js'
 import {
   createAssistantAPIErrorMessage,
   createSystemMessage,
@@ -80,6 +81,13 @@ import {
 import { updateUsage } from './usage.js'
 
 const STALL_THRESHOLD_MS = 30_000 // 30 seconds
+
+/**
+ * Per-block accumulator for `server_tool_use` `input_json_delta` chunks so
+ * `BetaServerToolUseBlock.input` stays a valid `{ [key: string]: unknown }`
+ * object throughout streaming without an unsound `string` cast.
+ */
+const serverToolInputJsonChunks = new WeakMap<object, string[]>()
 
 export function createInitialEnvelopeState(): StreamEnvelopeState {
   return {
@@ -395,11 +403,16 @@ export async function* processStreamEvent(deps: {
             input: '',
           }
           break
-        case 'server_tool_use':
-          runtime.contentBlocks[part.index] = {
+        case 'server_tool_use': {
+          const serverToolBlock: Extract<
+            BetaContentBlock,
+            { type: 'server_tool_use' }
+          > = {
             ...part.content_block,
-            input: '' as unknown as { [key: string]: unknown },
+            input: {},
           }
+          serverToolInputJsonChunks.set(serverToolBlock, [])
+          runtime.contentBlocks[part.index] = serverToolBlock
           if ((part.content_block.name as string) === 'advisor') {
             runtime.isAdvisorInProgress = true
             logForDebugging(`[AdvisorTool] Advisor tool called`)
@@ -411,6 +424,7 @@ export async function* processStreamEvent(deps: {
             })
           }
           break
+        }
         case 'text':
           runtime.textDeltas.set(part.index, [])
           runtime.contentBlocks[part.index] = {
@@ -502,6 +516,24 @@ export async function* processStreamEvent(deps: {
                   contentBlock.type as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
               })
               throw new Error('Content block is not a input_json block')
+            }
+            if (contentBlock.type === 'server_tool_use') {
+              const chunks = serverToolInputJsonChunks.get(contentBlock)
+              if (!chunks) {
+                logEvent('tengu_streaming_error', {
+                  error_type:
+                    'content_block_input_not_string' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                  input_type:
+                    typeof contentBlock.input as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                })
+                throw new Error('Content block input is not a string')
+              }
+              chunks.push(
+                typeof delta.partial_json === 'string'
+                  ? delta.partial_json
+                  : String(delta.partial_json),
+              )
+              break
             }
             if (typeof contentBlock.input !== 'string') {
               logEvent('tengu_streaming_error', {
@@ -621,6 +653,20 @@ export async function* processStreamEvent(deps: {
       if (deltas) {
         ;(contentBlock as { text: string }).text = deltas.join('')
         runtime.textDeltas.delete(part.index)
+      }
+      if (contentBlock.type === 'server_tool_use') {
+        const inputChunks = serverToolInputJsonChunks.get(contentBlock)
+        if (inputChunks !== undefined) {
+          serverToolInputJsonChunks.delete(contentBlock)
+          const rawInput = inputChunks.join('')
+          const parsed = rawInput.length > 0 ? safeParseJSON(rawInput) : null
+          contentBlock.input =
+            parsed !== null &&
+            typeof parsed === 'object' &&
+            !Array.isArray(parsed)
+              ? (parsed as { [key: string]: unknown })
+              : {}
+        }
       }
       // densable {content,batchToolUses}=qXe(Owe([ar],…), r)
       const { content: Co, batchToolUses: Fo } = decomposeBatchedToolUses(
@@ -1056,27 +1102,29 @@ export async function* processStreamEvent(deps: {
                   if (e instanceof FallbackTriggeredError) throw e
                   // densable yield optional
                 }
-                try {
-                  const {
-                    getMainLoopModelOverride,
-                    markRefusalFallbackOccurred,
-                    setMainLoopModelOverride,
-                    setRefusalFallbackModelLatch,
-                  } =
-                    // eslint-disable-next-line @typescript-eslint/no-require-imports
-                    require('../../../bootstrap/state.js') as typeof import('../../../bootstrap/state.js')
-                  const { applyRefusalFallbackLatchArm } =
-                    // eslint-disable-next-line @typescript-eslint/no-require-imports
-                    require('../../../utils/refusalFallback.js') as typeof import('../../../utils/refusalFallback.js')
-                  applyRefusalFallbackLatchArm({
-                    fallbackModel: targetModel,
-                    previousOverride: getMainLoopModelOverride(),
-                    setLatch: setRefusalFallbackModelLatch,
-                    setMainLoopModelOverride,
-                    markOccurred: markRefusalFallbackOccurred,
-                  })
-                } catch {
-                  // bootstrap latch optional
+                if (isMainThread) {
+                  try {
+                    const {
+                      getMainLoopModelOverride,
+                      markRefusalFallbackOccurred,
+                      setMainLoopModelOverride,
+                      setRefusalFallbackModelLatch,
+                    } =
+                      // eslint-disable-next-line @typescript-eslint/no-require-imports
+                      require('../../../bootstrap/state.js') as typeof import('../../../bootstrap/state.js')
+                    const { applyRefusalFallbackLatchArm } =
+                      // eslint-disable-next-line @typescript-eslint/no-require-imports
+                      require('../../../utils/refusalFallback.js') as typeof import('../../../utils/refusalFallback.js')
+                    applyRefusalFallbackLatchArm({
+                      fallbackModel: targetModel,
+                      previousOverride: getMainLoopModelOverride(),
+                      setLatch: setRefusalFallbackModelLatch,
+                      setMainLoopModelOverride,
+                      markOccurred: markRefusalFallbackOccurred,
+                    })
+                  } catch {
+                    // bootstrap latch optional
+                  }
                 }
                 throw new FallbackTriggeredError(
                   options.model,

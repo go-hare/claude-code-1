@@ -786,9 +786,25 @@ async function* queryLoop(
       if (fableGate.action === 'return') {
         return fableGate.terminal
       }
+      const preFableModel = currentModel
       currentModel = fableGate.currentModel
       modelFacts = fableGate.modelFacts
-      toolUseContext = fableGate.toolUseContext
+      toolUseContext =
+        fableGate.currentModel !== preFableModel &&
+        fableGate.toolUseContext.permissionLayers
+          ? {
+              ...fableGate.toolUseContext,
+              permissionLayers: [
+                ...fableGate.toolUseContext.permissionLayers.filter(
+                  layer => layer?.kind !== 'model',
+                ),
+                {
+                  kind: 'model' as const,
+                  mainLoopModel: fableGate.currentModel,
+                },
+              ],
+            }
+          : fableGate.toolUseContext
 
       queryCheckpoint('query_setup_end')
 

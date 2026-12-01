@@ -44,6 +44,7 @@ type QueryEngineHostTurnInput<TOptions extends { uuid?: string }> = {
 type QueryEngineHostStickyResolved = {
   model?: string
   thinkingConfig?: ThinkingConfig
+  flagSettings?: Record<string, unknown>
 }
 
 export type QueryEngineHostTurnRuntime = {
@@ -81,6 +82,7 @@ function extractStickyControlFromLayers(
   if (!layers || layers.length === 0) return {}
   let model: string | undefined
   let thinkingConfig: ThinkingConfig | undefined
+  let flagSettings: Record<string, unknown> | undefined
 
   for (const layer of layers) {
     if (!layer || typeof layer !== 'object') continue
@@ -93,6 +95,18 @@ function extractStickyControlFromLayers(
       case 'max_thinking_tokens':
         thinkingConfig = thinkingConfigFromMaxTokens(layer.maxThinkingTokens)
         break
+      case 'flag_settings':
+        if (
+          layer.settings !== null &&
+          typeof layer.settings === 'object' &&
+          !Array.isArray(layer.settings)
+        ) {
+          flagSettings = {
+            ...(flagSettings ?? {}),
+            ...layer.settings,
+          }
+        }
+        break
       default:
         break
     }
@@ -101,6 +115,7 @@ function extractStickyControlFromLayers(
   return {
     ...(model !== undefined ? { model } : {}),
     ...(thinkingConfig !== undefined ? { thinkingConfig } : {}),
+    ...(flagSettings !== undefined ? { flagSettings } : {}),
   }
 }
 

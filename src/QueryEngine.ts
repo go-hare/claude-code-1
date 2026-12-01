@@ -1,6 +1,11 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import { EMPTY_USAGE, type NonNullableUsage } from '@ant/model-provider'
-import { getSessionId } from 'src/bootstrap/state.js'
+import {
+  getFlagSettingsInline,
+  getSessionId,
+  setFlagSettingsInline,
+  setMainLoopModelOverride,
+} from 'src/bootstrap/state.js'
 import type {
   SDKMessage,
   SDKPermissionDenial,
@@ -42,6 +47,8 @@ import type { Message } from './types/message.js'
 import { createAbortController } from './utils/abortController.js'
 import type { FileStateCache } from './utils/fileStateCache.js'
 import type { Session, SubconversationAlsContext } from './utils/sessionRoot.js'
+import { settingsChangeDetector } from './utils/settings/changeDetector.js'
+import { SettingsSchema } from './utils/settings/types.js'
 import { createTaskRegistry, type TaskRegistry } from './utils/taskRegistry.js'
 import { ToolStateSlots } from './utils/toolState.js'
 
@@ -214,6 +221,8 @@ export class QueryEngine {
           ) {
             this.config.thinkingConfig = undefined
           }
+        } else if (intent.type === 'apply_flag_settings') {
+          this.applyFlagSettingsOverlay(intent.settings)
         }
       },
       log: config.hostEngineLog,
@@ -286,11 +295,58 @@ export class QueryEngine {
     )
   }
 
+  private applyFlagSettingsOverlay(settings: Record<string, unknown>): void {
+    if (
+      typeof settings !== 'object' ||
+      settings === null ||
+      Array.isArray(settings)
+    ) {
+      return
+    }
+    const existing = getFlagSettingsInline() ?? {}
+    const merged: Record<string, unknown> = {
+      ...existing,
+      ...settings,
+    }
+    for (const key of Object.keys(merged)) {
+      if (merged[key] === null) {
+        delete merged[key]
+      }
+    }
+    const existingKeys = Object.keys(existing)
+    const mergedKeys = Object.keys(merged)
+    const unchanged =
+      existingKeys.length === mergedKeys.length &&
+      mergedKeys.every(
+        key =>
+          Object.hasOwn(existing, key) && Object.is(existing[key], merged[key]),
+      )
+    if (unchanged) {
+      return
+    }
+    // Official 2.1.325 #2296: validate merged patch against SettingsSchema
+    // before mutating inline flag settings so invalid keys never wipe prior valid settings.
+    const parsed = SettingsSchema().safeParse(merged)
+    if (!parsed.success) {
+      return
+    }
+    setFlagSettingsInline(merged)
+    if ('model' in settings) {
+      setMainLoopModelOverride(
+        settings.model != null ? String(settings.model) : undefined,
+      )
+    }
+    settingsChangeDetector.notifyChange('flagSettings')
+  }
+
   private async *submitMessageInner(
     prompt: string | ContentBlockParam[],
     options?: SubmitMessageOptions,
     hostTurnRuntime?: QueryEngineHostTurnRuntime,
   ): AsyncGenerator<SDKMessage, HostTurnReturn | undefined, unknown> {
+    if (hostTurnRuntime?.sticky.flagSettings !== undefined) {
+      this.applyFlagSettingsOverlay(hostTurnRuntime.sticky.flagSettings)
+    }
     const prep = yield* prepareQueryTurn(
       this.turnState,
       prompt,

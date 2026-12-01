@@ -2709,14 +2709,24 @@ export function dispatchPrintControlExtra(
           deps.sendError(listDenied('unsupported_name'))
           return
         }
-        if (
-          matchingRuleForInput(absPath, permissionContext, 'read', 'deny') !==
-            null ||
-          matchingRuleForInput(absPath, permissionContext, 'read', 'ask') !==
-            null
-        ) {
-          deps.sendError(listDenied('read_rule'))
-          return
+        for (const candidate of screen.pathsToCheck) {
+          if (
+            matchingRuleForInput(
+              candidate,
+              permissionContext,
+              'read',
+              'deny',
+            ) !== null ||
+            matchingRuleForInput(
+              candidate,
+              permissionContext,
+              'read',
+              'ask',
+            ) !== null
+          ) {
+            deps.sendError(listDenied('read_rule'))
+            return
+          }
         }
         // gold listDirectoryForRemote DT(workspace, path) → invalid_path
         if (!pathInAllowedWorkingPath(absPath, permissionContext)) {
@@ -2806,6 +2816,19 @@ export function dispatchPrintControlExtra(
         const canonical = await realpath(absPath).catch((err: unknown) => {
           throw err
         })
+        if (
+          matchingRuleForInput(canonical, permissionContext, 'read', 'deny') !==
+            null ||
+          matchingRuleForInput(canonical, permissionContext, 'read', 'ask') !==
+            null
+        ) {
+          deps.sendError(listDenied('read_rule'))
+          return
+        }
+        if (!pathInAllowedWorkingPath(canonical, permissionContext)) {
+          deps.sendError(listDenied('invalid_path'))
+          return
+        }
         const st = await stat(canonical)
         if (!st.isDirectory()) {
           deps.sendError(listDenied('not_a_directory'))
