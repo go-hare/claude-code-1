@@ -4,8 +4,15 @@ import {
 } from '../settings/settings.js'
 import { isModelAlias, isModelFamilyAlias } from './aliases.js'
 import { ALL_MODEL_CONFIGS, type ModelKey } from './configs.js'
-import { getCanonicalName, parseUserSpecifiedModel } from './model.js'
+import { getCanonicalName } from './getCanonicalName.js'
 import { resolveOverriddenModel } from './modelStrings.js'
+
+function resolveModelAlias(modelInput: string): string {
+  const { parseUserSpecifiedModel } =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('./model.js') as typeof import('./model.js')
+  return parseUserSpecifiedModel(modelInput)
+}
 
 /**
  * Check if a model belongs to a given family by checking if its name
@@ -17,7 +24,7 @@ function modelBelongsToFamily(model: string, family: string): boolean {
   }
   // Resolve aliases like "best" → "claude-opus-4-6" to check family membership
   if (isModelAlias(model)) {
-    const resolved = parseUserSpecifiedModel(model).toLowerCase()
+    const resolved = resolveModelAlias(model).toLowerCase()
     return resolved.includes(family)
   }
   return false
@@ -43,7 +50,7 @@ function prefixMatchesModel(modelName: string, prefix: string): boolean {
 function modelMatchesVersionPrefix(model: string, entry: string): boolean {
   // Resolve the input model to a full name if it's an alias
   const resolvedModel = isModelAlias(model)
-    ? parseUserSpecifiedModel(model).toLowerCase()
+    ? resolveModelAlias(model).toLowerCase()
     : model
 
   // Try the entry as-is (e.g. "claude-opus-4-5")
@@ -162,7 +169,7 @@ export function isModelAllowed(model: string): boolean {
   // For non-family entries, do bidirectional alias resolution
   // If model is an alias, resolve it and check if the resolved name is in the list
   if (isModelAlias(normalizedModel)) {
-    const resolved = parseUserSpecifiedModel(normalizedModel).toLowerCase()
+    const resolved = resolveModelAlias(normalizedModel).toLowerCase()
     if (normalizedAllowlist.includes(resolved)) {
       return true
     }
@@ -171,7 +178,7 @@ export function isModelAllowed(model: string): boolean {
   // If any non-family alias in the allowlist resolves to the input model
   for (const entry of normalizedAllowlist) {
     if (!isModelFamilyAlias(entry) && isModelAlias(entry)) {
-      const resolved = parseUserSpecifiedModel(entry).toLowerCase()
+      const resolved = resolveModelAlias(entry).toLowerCase()
       if (resolved === normalizedModel) {
         return true
       }
@@ -652,12 +659,12 @@ function isModelAllowedIgnoringExactGate(
     }
   }
   if (isModelAlias(normalizedModel)) {
-    const resolved = parseUserSpecifiedModel(normalizedModel).toLowerCase()
+    const resolved = resolveModelAlias(normalizedModel).toLowerCase()
     if (normalizedAllowlist.includes(resolved)) return true
   }
   for (const entry of normalizedAllowlist) {
     if (!isModelFamilyAlias(entry) && isModelAlias(entry)) {
-      const resolved = parseUserSpecifiedModel(entry).toLowerCase()
+      const resolved = resolveModelAlias(entry).toLowerCase()
       if (resolved === normalizedModel) return true
     }
   }
@@ -755,7 +762,6 @@ export function stepDownBlockedDefaultModel(
   if (!entitlementDenied && !policyBlocked) return null
 
   const {
-    getCanonicalName,
     getDefaultHaikuModel,
     getDefaultOpusModel,
     getDefaultSonnetModel,

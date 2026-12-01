@@ -10,8 +10,7 @@
 import { lstat, mkdir, rm, unlink, writeFile } from 'node:fs/promises'
 import { join, sep } from 'node:path'
 import { getErrnoCode } from '../utils/errors.js'
-import { withTimeoutMs } from './rootRunner.js'
-import { SEED_FS_OP_TIMEOUT_MS } from './sessionSeed.js'
+import { SEED_FS_OP_TIMEOUT_MS, withTimeoutMs } from './runnerUtils.js'
 
 /** densable `myg` — max script UTF-8 bytes */
 export const LAUNCHER_HOOK_SCRIPT_MAX_BYTES = 131_072

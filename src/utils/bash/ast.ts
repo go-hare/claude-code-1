@@ -19,7 +19,7 @@
  */
 
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
-import { hasUnquotedGlobInText } from '../worktreeGitIsolation.js'
+import { hasUnquotedGlobInText } from '../globText.js'
 import { SHELL_KEYWORDS } from './bashParser.js'
 import type { Node } from './parser.js'
 import { AsyncLocalStorage } from 'async_hooks'

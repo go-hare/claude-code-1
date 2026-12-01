@@ -82,10 +82,13 @@ describe('densable 2.1.247 leftover callee 接', () => {
   })
 
   test('Xi/Zt is k.host; slot classes not invented', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../../sessionHost.ts'),
-      'utf8',
-    )
+    const src = [
+      readFileSync(join(import.meta.dir, '../../sessionHost.ts'), 'utf8'),
+      readFileSync(
+        join(import.meta.dir, '../../sessionHostFactory.ts'),
+        'utf8',
+      ),
+    ].join('\n')
     expect(src).toContain('export class SessionHost')
     expect(src).toContain(
       'export function createSessionHost(opts?: { clock?: HostClock }): SessionHost',

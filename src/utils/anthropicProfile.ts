@@ -15,6 +15,7 @@ import {
   OAUTH_BETA_HEADER,
 } from 'src/constants/oauth.js'
 import { logEvent } from 'src/services/analytics/index.js'
+import { AnthropicProfileOauthError } from './anthropicProfileError.js'
 import { registerCleanup } from './cleanupRegistry.js'
 import { logForDebugging } from './debug.js'
 import { isBareMode, isEnvTruthy } from './envUtils.js'
@@ -396,27 +397,7 @@ export const getAnthropicProfileAccountInfo = memoizePerHost(
   },
 )
 
-/**
- * densable z_ / leftover 239 Cb — local credentials-file OAuth error.
- * oRr/DUr requires instanceof + statusCode === null.
- */
-export class AnthropicProfileOauthError extends Error {
-  statusCode: number | null
-  body: unknown
-  requestId: string | null
-  constructor(
-    message: string,
-    statusCode: number | null = null,
-    body: unknown = null,
-    requestId: string | null = null,
-  ) {
-    super(message)
-    this.name = 'AnthropicProfileOauthError'
-    this.statusCode = statusCode
-    this.body = body
-    this.requestId = requestId
-  }
-}
+export { AnthropicProfileOauthError } from './anthropicProfileError.js'
 
 /** densable oRr / leftover 239 DUr */
 export function isAnthropicProfileOauthExpiredError(err: unknown): boolean {

@@ -1,6 +1,6 @@
 import React, { useCallback, useState } from 'react';
 import { getOriginalCwd } from '../bootstrap/state.js';
-import { ExportFileExistsError, formatExportClipboardMessage, writeExportFile } from '../commands/export/export.js';
+import { ExportFileExistsError, formatExportClipboardMessage, writeExportFile } from '../utils/exportFile.js';
 import type { ExitState } from '../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { setClipboard, Box, Text, Byline, Dialog, KeyboardShortcutHint } from '@anthropic/ink';

@@ -21,7 +21,7 @@ import {
 import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { isSafeGitRevision, isSafeGitUrl } from './orchestrator.js'
-import { withTimeoutMs } from './rootRunner.js'
+import { withTimeoutMs } from './runnerUtils.js'
 import {
   isCheckoutHookSourceType,
   sourceCanonicalPath,

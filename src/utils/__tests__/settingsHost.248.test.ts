@@ -86,7 +86,10 @@ afterEach(() => {
 
 describe('densable 2.1.248 leftover Fe/Oe on k.host', () => {
   test('class bodies have official Fe/Oe slots and reset', () => {
-    const host = src('../sessionHost.ts')
+    const host = [
+      src('../sessionHost.ts'),
+      src('../sessionHostFactory.ts'),
+    ].join('\n')
     expect(host).toContain('Official Fe @178537943')
     expect(host).toContain('Official Oe @178538900')
     expect(host).toContain('Official tn @178538797')

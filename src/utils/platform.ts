@@ -1,7 +1,6 @@
+import { readFileSync } from 'fs'
 import { readdir, readFile } from 'fs/promises'
 import { release as osRelease } from 'os'
-import { getFsImplementation } from './fsOperations.js'
-import { logError } from './log.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 
 type HostMemoized<Args extends unknown[], Result> = ((
@@ -54,19 +53,15 @@ export const getPlatform = memoizePerHost((): Platform => {
     if (process.platform === 'linux') {
       // Check if running in WSL (Windows Subsystem for Linux)
       try {
-        const procVersion = getFsImplementation().readFileSync(
-          '/proc/version',
-          { encoding: 'utf8' },
-        )
+        const procVersion = readFileSync('/proc/version', { encoding: 'utf8' })
         if (
           procVersion.toLowerCase().includes('microsoft') ||
           procVersion.toLowerCase().includes('wsl')
         ) {
           return 'wsl'
         }
-      } catch (error) {
+      } catch {
         // Error reading /proc/version, assume regular Linux
-        logError(error)
       }
 
       // Regular Linux
@@ -75,8 +70,7 @@ export const getPlatform = memoizePerHost((): Platform => {
 
     // Unknown platform
     return 'unknown'
-  } catch (error) {
-    logError(error)
+  } catch {
     return 'unknown'
   }
 })
@@ -87,9 +81,7 @@ export const getWslVersion = memoizePerHost((): string | undefined => {
     return undefined
   }
   try {
-    const procVersion = getFsImplementation().readFileSync('/proc/version', {
-      encoding: 'utf8',
-    })
+    const procVersion = readFileSync('/proc/version', { encoding: 'utf8' })
 
     // First check for explicit WSL version markers (e.g., "WSL2", "WSL3", etc.)
     const wslVersionMatch = procVersion.match(/WSL(\d+)/i)
@@ -105,8 +97,7 @@ export const getWslVersion = memoizePerHost((): string | undefined => {
 
     // Not WSL or unable to determine version
     return undefined
-  } catch (error) {
-    logError(error)
+  } catch {
     return undefined
   }
 })
@@ -168,7 +159,7 @@ export async function detectVcs(dir?: string): Promise<string[]> {
   }
 
   try {
-    const targetDir = dir ?? getFsImplementation().cwd()
+    const targetDir = dir ?? process.cwd()
     const entries = new Set(await readdir(targetDir))
     for (const [marker, vcs] of VCS_MARKERS) {
       if (entries.has(marker)) {

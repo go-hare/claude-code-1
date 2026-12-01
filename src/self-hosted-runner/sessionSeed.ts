@@ -27,15 +27,14 @@ import {
   assertHooksDirIsPlainDirectory,
   isCcrLauncherHostSeedPath,
 } from './launcherHooks.js'
-import { withTimeoutMs } from './rootRunner.js'
+import { SEED_FS_OP_TIMEOUT_MS, withTimeoutMs } from './runnerUtils.js'
 import { assertNoSessionDirOverlap } from './sessionConfine.js'
 
 /** densable `wKn` — default fs op timeout for session seed writes */
 export const SESSION_SEED_FS_TIMEOUT_MS = 10_000
 /** densable `X2h` — host seed write stuck timeout */
 export const HOST_SEED_WRITE_TIMEOUT_MS = 60_000
-/** densable `J2h` — fs op stuck timeout (HV wrapper) */
-export const SEED_FS_OP_TIMEOUT_MS = 5_000
+export { SEED_FS_OP_TIMEOUT_MS }
 /** densable `ow_` — max byteLength of Kw path before Npr falls back to /tmp */
 export const KW_PATH_BYTE_LIMIT = 44
 

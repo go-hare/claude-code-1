@@ -28,7 +28,7 @@ import {
   getSubscriptionType,
   isClaudeAISubscriber,
 } from './auth.js'
-import { is1mContextDisabled } from './context.js'
+import { is1mContextDisabled } from './context1m.js'
 import { isEnvTruthy } from './envUtils.js'
 import {
   getDefaultMainLoopModelSetting,

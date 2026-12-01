@@ -6,7 +6,7 @@
  * (GHES etc.). WebSocket/PTY tunnels are explicitly unsupported.
  */
 import { readFile } from 'node:fs/promises'
-import { withTimeoutMs } from './rootRunner.js'
+import { withTimeoutMs } from './runnerUtils.js'
 import { truncateSessionErrorText } from './sessionText.js'
 
 /** densable `aqv` */

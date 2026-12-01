@@ -1,6 +1,6 @@
 import { HOOK_EVENTS, type HookEvent } from '../entrypoints/agentSdkTypes.js'
 import type { HookCommand } from '../utils/settings/types.js'
-import { isHookEqual } from '../utils/hooks/hooksSettings.js'
+import { isHookEqual } from '../utils/hooks/hookEquality.js'
 import type {
   FunctionHook,
   FunctionHookCallback,

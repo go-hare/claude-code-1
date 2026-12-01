@@ -19,7 +19,7 @@ import {
   hasActiveSessionAls,
 } from '../sessionHost.js'
 import type { HookCommand } from '../settings/types.js'
-import { isHookEqual } from './hooksSettings.js'
+import { isHookEqual } from './hookEquality.js'
 
 /**
  * Official 2.1.331 `class W` (`06_W_host_slot_class.js`) — lazy per-host/object

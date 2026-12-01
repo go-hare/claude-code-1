@@ -188,8 +188,11 @@ export function _isBeingDebugged(): boolean {
   // Check if inspector is available and active (indicates debugging)
   try {
     // Dynamic import would be better but is async - use global object instead
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const inspector = (global as any).require('inspector')
+    const globalRequire = (global as { require?: NodeRequire }).require
+    if (typeof globalRequire !== 'function') {
+      return hasInspectArg || hasInspectEnv
+    }
+    const inspector = globalRequire('inspector') as typeof import('inspector')
     const hasInspectorUrl = !!inspector.url()
     return hasInspectorUrl || hasInspectArg || hasInspectEnv
   } catch {

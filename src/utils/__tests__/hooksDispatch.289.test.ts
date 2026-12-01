@@ -447,13 +447,12 @@ describe('densable 289 hook dispatch', () => {
   })
 
   test('command arguments and MCP input participate in equality', () => {
-    const settings = readFileSync(
-      new URL('../hooks/hooksSettings.ts', import.meta.url),
+    const equality = readFileSync(
+      new URL('../hooks/hookEquality.ts', import.meta.url),
       'utf8',
     )
-    const body = settings.slice(
-      settings.indexOf('export function isHookEqual('),
-      settings.indexOf('/** Gold Sp/i6'),
+    const body = equality.slice(
+      equality.indexOf('export function isHookEqual('),
     )
     const equal = runInNewContext(
       transpiler.transformSync(body).replace('export ', '') + '\nisHookEqual',

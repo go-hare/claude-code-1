@@ -10,7 +10,7 @@ import {
   logEvent,
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
 } from '../services/analytics/index.js'
-import { AnthropicProfileOauthError } from './anthropicProfile.js'
+import { AnthropicProfileOauthError } from './anthropicProfileError.js'
 import { registerCleanup } from './cleanupRegistry.js'
 import { logForDebugging } from './debug.js'
 import { errorMessage, getErrnoCode } from './errors.js'

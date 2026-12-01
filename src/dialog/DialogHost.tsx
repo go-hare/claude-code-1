@@ -7,7 +7,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Box,
-  DialogIdContext,
   DialogWait,
   type DOMElement,
   stampFirstFrame,
@@ -19,6 +18,7 @@ import { useNotifyAfterTimeout } from '../hooks/useNotifyAfterTimeout.js';
 import { isFullscreenEnvEnabled } from '../utils/fullscreen.js';
 import { isScreenReaderModeEnabled } from '../utils/screenReaderGate.js';
 import type { ScrollDialogBounds, ScrollPin } from '../utils/scrollPin.js';
+import { CurrentDialogIdContext } from './CurrentDialogIdContext.js';
 import { useDialogStore, useTopDialog } from './DialogStoreContext.js';
 import { AX_BELL_CLAIM_KEY, claimIfChanged, noteAxBellNow } from './dialogHostBell.js';
 import { HOST_PARKED_TYPING_QUESTION, HOST_PARKED_TYPING_SUGGESTION, type HostParkMode } from './hostPark.js';
@@ -70,13 +70,7 @@ import {
 } from './specs/permissionKinds.js';
 import { resolveHostWaitingFor } from './permissionWaiting.js';
 
-/**
- * Official 2.1.328 `Nfe` (@307400470): alias to `@anthropic/ink`'s shared
- * `DialogIdContext` so `useWantEveryKey` (`DD`) and nested `<DialogWait />`
- * (inside `<Dialog>` / `<PermissionDialog>`) see the active DialogHost id
- * and avoid double-gating.
- */
-export const CurrentDialogIdContext = DialogIdContext;
+export { CurrentDialogIdContext };
 
 /** densable c_y / jR */
 export const DIALOG_ANSWER_SWAP_DEBOUNCE_MS = 150;

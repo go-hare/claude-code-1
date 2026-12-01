@@ -30,12 +30,8 @@ import {
 import { logEvent } from 'src/services/analytics/index.js'
 import { getCwd } from '../utils/cwd.js'
 import { logForDebugging } from './debug.js'
-import { getErrnoCode, isENOENT, isFsInaccessible } from './errors.js'
-import {
-  detectEncodingForResolvedPath,
-  detectLineEndingsForString,
-  type LineEndingType,
-} from './fileRead.js'
+import { getErrnoCode, isENOENT } from './errors.js'
+import { detectLineEndingsForString, type LineEndingType } from './fileRead.js'
 import { fileReadCache } from './fileReadCache.js'
 import {
   getFsImplementation,
@@ -117,25 +113,7 @@ export function writeTextContent(
   writeFileSyncAndFlush_DEPRECATED(filePath, toWrite, { encoding })
 }
 
-export function detectFileEncoding(filePath: string): BufferEncoding {
-  try {
-    const fs = getFsImplementation()
-    const { resolvedPath } = safeResolvePath(fs, filePath)
-    return detectEncodingForResolvedPath(resolvedPath)
-  } catch (error) {
-    if (isFsInaccessible(error)) {
-      logForDebugging(
-        `detectFileEncoding failed for expected reason: ${error.code}`,
-        {
-          level: 'debug',
-        },
-      )
-    } else {
-      logError(error)
-    }
-    return 'utf8'
-  }
-}
+export { detectFileEncoding } from './fileEncoding.js'
 
 export function detectLineEndings(
   filePath: string,

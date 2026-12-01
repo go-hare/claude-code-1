@@ -13,7 +13,7 @@
  */
 
 import { randomUUID } from 'crypto'
-import { validateBridgeId } from '../bridge/bridgeApi.js'
+import { validateBridgeId } from '../utils/bridgeId.js'
 import {
   clearTrustedDeviceTokenCache,
   getTrustedDeviceTokenIfGateOn,

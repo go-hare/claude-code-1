@@ -76,7 +76,10 @@ describe('densable 2.1.248 leftover Cwn / GC (not #1 Yk)', () => {
   })
 
   test('leftover host is official Ie slots, not class Yt', () => {
-    const host = src('../sessionHost.ts')
+    const host = [
+      src('../sessionHost.ts'),
+      src('../sessionHostFactory.ts'),
+    ].join('\n')
     expect(host).toContain('replaceForkRestrictedLaunchConfig')
     expect(host).toContain('forkRestrictedLaunchConfig()')
     expect(host).toContain('launchOptions: new LaunchOptions()')

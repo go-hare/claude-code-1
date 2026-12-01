@@ -8,9 +8,30 @@ import {
 } from 'fs'
 import lodashCloneDeep from 'lodash-es/cloneDeep.js'
 import { addSlowOperation } from '../bootstrap/state.js'
-import { logForDebugging } from './debug.js'
 import { HostSlot } from './hostSlot.js'
+import {
+  jsonParse as safeJsonParse,
+  jsonStringify as safeJsonStringify,
+} from './safeJson.js'
 import { getBootstrapSessionHost } from './sessionRoot.js'
+
+type SlowOperationDebugLogger = (
+  message: string,
+  options?: { level: 'verbose' | 'debug' | 'info' | 'warn' | 'error' },
+) => void
+
+let slowOperationDebugLogger: SlowOperationDebugLogger | undefined
+
+/**
+ * Registers the debug logger (`logForDebugging`) used by `AntSlowLogger` so
+ * `slowOperations.ts` does not statically import `debug.ts` (breaking the
+ * `slowOperations ↔ debug ↔ fsOperations` cycle).
+ */
+export function registerSlowOperationDebugLogger(
+  logger: SlowOperationDebugLogger | undefined,
+): void {
+  slowOperationDebugLogger = logger
+}
 
 // Extended WriteFileOptions to include 'flush' which is available in Node.js 20.1.0+
 // but not yet in @types/node
@@ -130,7 +151,7 @@ class AntSlowLogger {
       try {
         const description =
           buildDescription(this.args) + callerFrame(this.err.stack)
-        logForDebugging(
+        slowOperationDebugLogger?.(
           `[SLOW OPERATION DETECTED] ${description} (${duration.toFixed(1)}ms)`,
         )
         addSlowOperation(description, duration)
@@ -207,19 +228,10 @@ export function jsonStringify(
   space?: string | number,
 ): string {
   using _ = slowLogging`JSON.stringify(${value})`
-  const result = JSON.stringify(
+  return safeJsonStringify(
     value,
-    replacer as Parameters<typeof JSON.stringify>[1],
+    replacer as Parameters<typeof safeJsonStringify>[1],
     space,
-  )
-  // Escape DEL (\u007f), C1 controls (\u0080-\u009f), U+2028/U+2029, and
-  // Unicode format characters (\p{Cf}) as \uXXXX so JSON/stream-json output
-  // never emits raw control/format characters while parsed values remain identical.
-  return result?.replace(/[\u007F-\u009F\u2028\u2029\p{Cf}]/gu, ch =>
-    ch
-      .split('')
-      .map(c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'))
-      .join(''),
   )
 }
 
@@ -233,11 +245,7 @@ export function jsonStringify(
  */
 export const jsonParse: typeof JSON.parse = (text, reviver) => {
   using _ = slowLogging`JSON.parse(${text})`
-  // V8 de-opts JSON.parse when a second argument is passed, even if undefined.
-  // Branch explicitly so the common (no-reviver) path stays on the fast path.
-  return typeof reviver === 'undefined'
-    ? JSON.parse(text)
-    : JSON.parse(text, reviver)
+  return safeJsonParse(text, reviver)
 }
 
 /**

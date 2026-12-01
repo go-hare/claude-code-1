@@ -17,7 +17,6 @@ import {
   isSharedBackend,
   type NewHostSessionOptions,
   type RootSessionAlsContext,
-  runWithNewHostSession,
   runWithSession,
   runWithSubconversationContext,
   type SessionAlsContext,
@@ -25,8 +24,8 @@ import {
   setSharedBackendMode,
   type SubconversationAlsContext,
   type SubconversationStickyBetas,
-} from './sessionContextAls.js'
-import { createSessionHost, type SessionHost } from './sessionHost.js'
+} from './sessionAlsStore.js'
+import { createSessionHost, type SessionHost } from './sessionHostFactory.js'
 import {
   AutonomousLoopPreamble,
   BtwHistory,
@@ -73,7 +72,6 @@ export {
   type NewHostSessionOptions,
   type RootSessionAlsContext,
   RootSessionSlot,
-  runWithNewHostSession,
   runWithSession,
   runWithSubconversationContext,
   type SessionAlsContext,
@@ -459,6 +457,56 @@ export function createBootstrapSession(): Session {
   })
 }
 
+function resolveDefaultSessionCwd(): string {
+  if (typeof process === 'undefined' || typeof process.cwd !== 'function') {
+    return ''
+  }
+  const caller = process.env.CLAUDE_CODE_CALLER_CWD?.trim()
+  const raw = caller && caller.length > 0 ? caller : cwd()
+  try {
+    return raw.normalize('NFC') && realpathSync(raw).normalize('NFC')
+  } catch {
+    return raw.normalize('NFC')
+  }
+}
+
+/**
+ * Mint a brand-new isolated `SessionHost` + root `Session` and execute `fn(session)`
+ * within its `AsyncLocalStorage` context. Concurrent calls in the same process
+ * have completely independent `Session` and `SessionHost` instances.
+ */
+export function runWithNewHostSession<T>(
+  opts: NewHostSessionOptions,
+  fn: (session: Session) => T,
+): T {
+  const host = createSessionHost()
+  if (opts.isInteractive !== undefined) {
+    host.launchOptions.replaceIsInteractive(opts.isInteractive)
+  }
+  if (opts.diskless !== undefined) {
+    host.launchOptions.replaceDiskless(opts.diskless)
+  }
+  const baseCwd =
+    opts.originalCwd ??
+    opts.cwd ??
+    opts.projectRoot ??
+    (opts.diskless === true ? '/workspace' : resolveDefaultSessionCwd())
+  const originalCwd = (opts.originalCwd ?? baseCwd).normalize('NFC')
+  const projectRoot = (opts.projectRoot ?? originalCwd).normalize('NFC')
+  const sessionCwd = (opts.cwd ?? originalCwd).normalize('NFC')
+  const session = createRootSession({
+    host,
+    id: opts.id ?? randomUUID(),
+    parentId: opts.parentId,
+    project: {
+      originalCwd,
+      projectRoot,
+      cwd: sessionCwd,
+    },
+  })
+  return sessionContextAls.run({ session }, () => fn(session))
+}
+
 export type SessionContextReader = () => SessionAlsContext | undefined
 
 function sessionContextReaderSlot(): {
@@ -467,7 +515,7 @@ function sessionContextReaderSlot(): {
   const holder = sessionContextReaderSlot as unknown as {
     slot?: { reader: SessionContextReader | undefined }
   }
-  return (holder.slot ??= { reader: undefined })
+  return (holder.slot ??= { reader: getSessionAlsStore })
 }
 
 /**

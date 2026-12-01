@@ -14,7 +14,11 @@ import {
   stripAnthropicManagedGitEnv,
   type WrapperScriptPhase,
 } from '../utils/agentProxy/ghShim.js'
-import { redactLogText, withTimeoutMs } from './rootRunner.js'
+import {
+  DEFAULT_CHECKOUT_HOOK_TIMEOUT_MS,
+  redactLogText,
+  withTimeoutMs,
+} from './runnerUtils.js'
 import { remoteSessionUuidFromId } from './sessionChild.js'
 
 export {
@@ -421,7 +425,7 @@ export async function resolveHookPath(
   }
 }
 
-export const DEFAULT_CHECKOUT_HOOK_TIMEOUT_MS = 1_800_000
+export { DEFAULT_CHECKOUT_HOOK_TIMEOUT_MS }
 
 const CHECKOUT_HOOK_SIGTERM_GRACE_MS = 5_000
 const CHECKOUT_HOOK_ABANDON_SETTLE_MS = 1_000

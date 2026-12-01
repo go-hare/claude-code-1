@@ -18,12 +18,12 @@ import {
   has1mContext,
   is1mContextDisabled,
   modelSupports1M,
-} from '../context.js'
+} from '../context1m.js'
 import { isEnvTruthy } from '../envUtils.js'
 import { resolveCatalogFamilyModelString } from './catalogFamilyDefault.js'
 import { DENSABLE_EHL_CATALOG } from './densableEhlCatalog.219.js'
-import { getModelStrings, resolveOverriddenModel } from './modelStrings.js'
-import { formatModelPricing, getOpus46CostTier } from '../modelCost.js'
+import { getModelStrings } from './modelStrings.js'
+import { formatModelPricing, getOpus46CostTier } from '../modelCostTiers.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
 import type { PermissionMode } from '../permissions/PermissionMode.js'
 import {
@@ -54,7 +54,12 @@ import {
   firstPartyNameToCanonical,
   normalizeDotVersionedModelName,
 } from './canonicalName.js'
-export { firstPartyNameToCanonical, normalizeDotVersionedModelName }
+import { getCanonicalName } from './getCanonicalName.js'
+export {
+  firstPartyNameToCanonical,
+  getCanonicalName,
+  normalizeDotVersionedModelName,
+}
 
 export type ModelShortName = string
 export type ModelName = string
@@ -532,21 +537,9 @@ export function getDefaultMainLoopModel(): ModelName {
   return parseUserSpecifiedModel(getDefaultMainLoopModelSetting())
 }
 
-// firstPartyNameToCanonical and normalizeDotVersionedModelName live in
-// ./canonicalName.ts (leaf module) and are re-exported at the top of this file.
-
-/**
- * Maps a full model string to a shorter canonical version that's unified across 1P and 3P providers.
- * For example, 'claude-3-5-haiku-20241022' and 'us.anthropic.claude-3-5-haiku-20241022-v1:0'
- * would both be mapped to 'claude-3-5-haiku'.
- * @param fullModelName The full model name (e.g., 'claude-3-5-haiku-20241022')
- * @returns The short name (e.g., 'claude-3-5-haiku') if found, or the original name if no mapping exists
- */
-export function getCanonicalName(fullModelName: ModelName): ModelShortName {
-  // Resolve overridden model IDs (e.g. Bedrock ARNs) back to canonical names.
-  // resolved is always a 1P-format ID, so firstPartyNameToCanonical can handle it.
-  return firstPartyNameToCanonical(resolveOverriddenModel(fullModelName))
-}
+// firstPartyNameToCanonical, normalizeDotVersionedModelName, and
+// getCanonicalName live in ./canonicalName.ts and ./getCanonicalName.ts
+// (leaf modules) and are re-exported at the top of this file.
 
 // @[MODEL LAUNCH]: Update the default model description strings shown to users.
 /**

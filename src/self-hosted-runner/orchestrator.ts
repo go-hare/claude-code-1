@@ -34,7 +34,7 @@ import {
   type SelfHostedRunnerApi,
   type SpawnHint,
 } from './runnerApi.js'
-import { parseDenseInt, redactLogText, withTimeoutMs } from './rootRunner.js'
+import { parseDenseInt, redactLogText, withTimeoutMs } from './runnerUtils.js'
 import { runnerSessionUuidEnv } from './sessionHooks.js'
 import { assertOrchestratorProxyAuthUnset } from './egressProxyAuth.js'
 import {

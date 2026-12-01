@@ -52,7 +52,12 @@ import {
   isTruthyFlagValue,
   parseUseAnthropicGhEnv,
 } from './ghStandin.js'
-import { DEFAULT_CHECKOUT_HOOK_TIMEOUT_MS } from './sessionHooks.js'
+import {
+  DEFAULT_CHECKOUT_HOOK_TIMEOUT_MS,
+  parseDenseInt,
+  redactLogText,
+  withTimeoutMs,
+} from './runnerUtils.js'
 import {
   captureGovernedGitConfigSeed,
   codeSignArtifacts,
@@ -263,12 +268,7 @@ export type ProxyAuthorizationConfig = {
 
 // ── small densable helpers ─────────────────────────────────────────────────
 
-/** densable `Dd` — integer parse (NaN if invalid) */
-export function parseDenseInt(raw: string): number {
-  const n = Number(raw)
-  if (!Number.isFinite(n)) return Number.NaN
-  return Math.trunc(n)
-}
+export { parseDenseInt, redactLogText, withTimeoutMs }
 
 /** densable `MV` — positive ms from env; invalid/empty → 0 */
 export function readEnvMs(name: string): number {
@@ -698,30 +698,6 @@ export function sessionBoundCapacityWarning(
   )
 }
 
-/** densable `tR` — promise timeout */
-export async function withTimeoutMs<T>(
-  promise: Promise<T>,
-  ms: number,
-  label: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => {
-        reject(new Error(`${label} timed out after ${ms}ms`))
-      },
-      Math.min(ms, 2_147_483_647),
-    )
-  })
-  try {
-    return await Promise.race([promise, timeout])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-    // densable: e.catch(()=>{}) — swallow late rejection of original
-    promise.catch(() => {})
-  }
-}
-
 /** densable `EtE` — baseDir writability check timeout (ms). */
 export const BASE_DIR_CHECK_TIMEOUT_MS = 10_000
 
@@ -751,16 +727,6 @@ export async function ensureBaseDirWritable(
       `cannot create or write to base directory ${baseDir} (${getErrnoCode(err) ?? msg}); pass --base-dir <writable path> or set SELF_HOSTED_RUNNER_BASE_DIR`,
     )
   }
-}
-
-/** densable `TE` — redact secrets in log lines */
-export function redactLogText(text: string): string {
-  return text
-    .replace(/(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^@/\s]+@/gi, '$1***:***@')
-    .replace(
-      /((?:secret|key|token|password|credential)[^=:\s]*\s*[=:]\s*)\S+/gi,
-      '$1***',
-    )
 }
 
 function errMsg(err: unknown): string {

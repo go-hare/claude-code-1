@@ -21,7 +21,8 @@ import {
   runWithSession,
   type Session,
 } from './sessionRoot.js'
-import { jsonStringify } from './slowOperations.js'
+import { jsonStringify } from './safeJson.js'
+import { registerSlowOperationDebugLogger } from './slowOperations.js'
 
 export type DebugLogLevel = 'verbose' | 'debug' | 'info' | 'warn' | 'error'
 
@@ -725,3 +726,5 @@ export function logAntError(context: string, error: unknown): void {
     })
   }
 }
+
+registerSlowOperationDebugLogger?.(logForDebugging)

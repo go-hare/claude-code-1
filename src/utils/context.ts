@@ -4,7 +4,13 @@ import { readMergedClientData } from './clientDataUrlCore.js'
 import { isContext1mBetaRefusedForModel } from './betaRefusals.js'
 import { logForDebugging } from './debug.js'
 import { isEnvTruthy } from './envUtils.js'
-import { getCanonicalName } from './model/model.js'
+import {
+  has1mContext,
+  is1mContextDisabled,
+  modelSupports1M,
+} from './context1m.js'
+import { firstPartyNameToCanonical } from './model/canonicalName.js'
+import { getCanonicalName } from './model/getCanonicalName.js'
 import { resolveAntModel } from './model/antModels.js'
 import {
   CHATGPT_CODEX_MAX_OUTPUT_TOKENS,
@@ -20,9 +26,10 @@ import {
   getDensableCatalogModel,
   resolveCatalogIdFromProviderId,
 } from './model/modelCatalogCapabilities.js'
-import { firstPartyNameToCanonical } from './model/model.js'
 import { isFirstPartyAnthropicBaseUrl } from './model/providers.js'
 import { getBootstrapSession, RootSessionSlot } from './sessionHost.js'
+
+export { has1mContext, is1mContextDisabled, modelSupports1M }
 
 // Model context window size (200k tokens for all models right now)
 export const MODEL_CONTEXT_WINDOW_DEFAULT = 200_000
@@ -50,22 +57,6 @@ export const CAPPED_DEFAULT_MAX_TOKENS = 8_000
 export const ESCALATED_MAX_TOKENS = 64_000
 
 /**
- * Check if 1M context is disabled via environment variable.
- * Used by C4E admins to disable 1M context for HIPAA compliance.
- */
-export function is1mContextDisabled(): boolean {
-  // Official DISABLE_1M_CONTEXT densable.
-  try {
-    const { is1mContextEnvDisabled } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('./residualFinalEnvGates.js') as typeof import('./residualFinalEnvGates.js')
-    return is1mContextEnvDisabled()
-  } catch {
-    return isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT)
-  }
-}
-
-/**
  * densable 2.1.223 #17 — CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT.
  */
 export function isUnknownModelWindowEnforcementDisabled(): boolean {
@@ -79,13 +70,6 @@ export function isUnknownModelWindowEnforcementDisabled(): boolean {
       process.env.CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT,
     )
   }
-}
-
-export function has1mContext(model: string): boolean {
-  if (is1mContextDisabled()) {
-    return false
-  }
-  return /\[1m\]/i.test(model)
 }
 
 /**
@@ -107,27 +91,6 @@ export function catalogDeclaresNative1mWindow(model: string): boolean {
     })()
   return (
     entry?.context?.native_1m === true || stripped === 'claude-mythos-preview'
-  )
-}
-
-// @[MODEL LAUNCH]: Update this pattern if the new model supports 1M context
-// densable $q / supports_1m_beta catalog: opus-4-6/4-7/4-8 + sonnet 4/5 family
-// densable 2.1.223 #16: not only this list — capability / [1m] / ant windows
-// also clamp under DISABLE_1M via getContextWindowForModel final clamp.
-export function modelSupports1M(model: string): boolean {
-  if (is1mContextDisabled()) {
-    return false
-  }
-  const canonical = getCanonicalName(model)
-  return (
-    canonical.includes('claude-sonnet-5') ||
-    canonical.includes('claude-sonnet-4') ||
-    canonical.includes('opus-4-6') ||
-    canonical.includes('opus-4-7') ||
-    canonical.includes('opus-4-8') ||
-    // densable 2.1.223 #16 — newer native 1M Claude families beyond fixed 4.x list
-    canonical.includes('opus-5') ||
-    canonical.includes('fable')
   )
 }
 

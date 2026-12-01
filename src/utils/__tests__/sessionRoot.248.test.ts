@@ -140,7 +140,10 @@ describe('densable 2.1.248 leftover Session is official n()', () => {
   })
 
   test('sn mints official host bags including TelemetryHandles', () => {
-    const host = src('../sessionHost.ts')
+    const host = [
+      src('../sessionHost.ts'),
+      src('../sessionHostFactory.ts'),
+    ].join('\n')
     expect(host).toContain('Official sn @178548001')
     expect(host).toContain(
       'backgroundHousekeeping: new BackgroundHousekeeping()',
@@ -288,7 +291,10 @@ describe('densable 2.1.248 leftover Session is official n()', () => {
       'function bEr(){return n().host.proactivity.selectorGate()}',
     )
     expect(telemetryState).toContain('n().host.telemetryHandles.installMeter')
-    const host = src('../sessionHost.ts')
+    const host = [
+      src('../sessionHost.ts'),
+      src('../sessionHostFactory.ts'),
+    ].join('\n')
     expect(host).toContain('telemetryHandles: new TelemetryHandles()')
     const cache = src('../settings/settingsCache.ts')
     expect(cache).toContain('Official mGt')

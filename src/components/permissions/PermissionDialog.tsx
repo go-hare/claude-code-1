@@ -15,7 +15,7 @@ import {
   useModalOrTerminalSize,
   useTerminalSize,
 } from '@anthropic/ink';
-import { CurrentDialogIdContext } from '../../dialog/DialogHost.js';
+import { CurrentDialogIdContext } from '../../dialog/CurrentDialogIdContext.js';
 import { DialogStoreContext } from '../../dialog/DialogStoreContext.js';
 import { formatRequestSourceLabel, type PermissionRequestSource } from '../../dialog/permissionRequestSource.js';
 import { sanitizeDisplayText } from '../../utils/displaySanitize.js';

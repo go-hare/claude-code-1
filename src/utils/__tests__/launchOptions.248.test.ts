@@ -85,7 +85,10 @@ afterEach(() => {
 
 describe('densable 2.1.248 leftover LaunchOptions is official Ie', () => {
   test('class body has official Ie slots and reset, not Yt', () => {
-    const host = src('../sessionHost.ts')
+    const host = [
+      src('../sessionHost.ts'),
+      src('../sessionHostFactory.ts'),
+    ].join('\n')
     expect(host).toContain('Official Ie @178534988')
     expect(host).toContain('restrictedSession()')
     expect(host).toContain('replaceRestrictedSession')
