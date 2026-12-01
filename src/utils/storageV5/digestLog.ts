@@ -174,7 +174,8 @@ export type DigestHost = {
    */
   lockUnconditionalPublishes: boolean
   indexCache: Map<string, DigestIndexCacheEntry>
-  verifiedCache: Set<string>
+  /** @deprecated Unused; kept optional for backward compatibility with callers constructing DigestHost. */
+  verifiedCache?: Set<string>
   scanFilesCache: Map<
     string,
     { files: DigestStreamLayout; lockIdentity: string }
@@ -632,13 +633,6 @@ function isSameDigestLogIdentity(
 
 function digestInvalidateIndexCache(host: DigestHost, directory: string): void {
   host.indexCache.delete(directory)
-}
-
-function digestInvalidateVerifiedCache(
-  host: DigestHost,
-  directory: string,
-): void {
-  host.verifiedCache.delete(directory)
 }
 
 function normalizeRecordBytes(data: string | Uint8Array): Uint8Array {
@@ -1132,6 +1126,32 @@ async function verifyDigestEntriesAgainstLog(
   return ok(verifyRecordDigestsMatch(n.value, entries))
 }
 
+async function writeTempFileDurable(
+  path: string,
+  value: string | Uint8Array,
+  mode?: number,
+): Promise<void> {
+  const handle = await open(
+    path,
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC,
+    mode,
+  )
+  try {
+    if (typeof value === 'string') {
+      await handle.writeFile(value, { encoding: 'utf8' })
+    } else {
+      await handle.writeFile(value)
+    }
+    try {
+      await handle.sync()
+    } catch (error) {
+      if (!isUnsupportedFsOperation(error)) throw error
+    }
+  } finally {
+    await handle.close().catch(() => undefined)
+  }
+}
+
 async function rewriteDigestIndexWithHeader(
   layout: DigestStreamLayout,
   parsed: ParsedOps,
@@ -1151,8 +1171,9 @@ async function rewriteDigestIndexWithHeader(
         mode: layout.directoryMode,
       }),
     })
-    await writeFile(layout.index, t, {
+    await atomicWriteFile(layout.index, t, {
       ...(layout.createMode !== undefined && { mode: layout.createMode }),
+      flush: true,
     })
     return ok(undefined)
   } catch {
@@ -1176,8 +1197,83 @@ async function ensureDigestStreamDirectory(
   }
 }
 
+async function recoverPendingApplyMarker(
+  layout: DigestStreamLayout,
+): Promise<StorageV5Result<void>> {
+  let markerText: string
+  try {
+    markerText = await readFile(layout.marker, 'utf8')
+  } catch (error) {
+    if (isENOENT(error)) return ok(undefined)
+    return err('Failed')
+  }
+  let purgeId: string | undefined
+  try {
+    const parsed: unknown = JSON.parse(markerText)
+    if (typeof parsed === 'object' && parsed !== null) {
+      const candidate = (parsed as Record<string, unknown>).purgeId
+      if (
+        typeof candidate === 'string' &&
+        candidate.length > 0 &&
+        !candidate.includes('/') &&
+        !candidate.includes('\\') &&
+        !candidate.includes('..')
+      ) {
+        purgeId = candidate
+      }
+    }
+  } catch {
+    // Truncated/non-JSON marker: proceed to header/identity reconciliation.
+  }
+  if (purgeId !== undefined) {
+    const { logTemporary, indexTemporary } = buildPurgeTempPaths(
+      layout,
+      purgeId,
+    )
+    let indexTmpText: string | undefined
+    try {
+      indexTmpText = await readFile(indexTemporary, 'utf8')
+    } catch (error) {
+      if (!isENOENT(error)) return err('Failed')
+    }
+    if (indexTmpText !== undefined) {
+      const currentLogIdentity = await readDigestLogFileIdentity(layout.log)
+      if (!currentLogIdentity.ok) return currentLogIdentity
+      const parsedTmp = parseDigestIndexText(indexTmpText)
+      let recovered = false
+      if (
+        currentLogIdentity.value !== undefined &&
+        parsedTmp.headerValid &&
+        isSameDigestLogIdentity(parsedTmp.logIdentity, currentLogIdentity.value)
+      ) {
+        const logSize = await readDigestLogFileSize(layout.log)
+        if (!logSize.ok) return logSize
+        const built = await buildDigestIndexFromParsed(
+          parsedTmp,
+          logSize.value,
+          entries => verifyDigestEntriesAgainstLog(layout.log, entries),
+        )
+        if (!built.ok) return built
+        if (!built.value.unbridgedVerificationRejection) {
+          try {
+            await rename(indexTemporary, layout.index)
+            recovered = true
+          } catch {
+            return err('Failed')
+          }
+        }
+      }
+      if (!recovered) {
+        await unlink(indexTemporary).catch(() => undefined)
+      }
+    }
+    await unlink(logTemporary).catch(() => undefined)
+  }
+  return ok(undefined)
+}
+
 async function repairDigestIndexHeader(
-  host: DigestHost,
+  _host: DigestHost,
   layout: DigestStreamLayout,
 ): Promise<StorageV5Result<void>> {
   const n = await readDigestIndexFile(layout)
@@ -1188,14 +1284,13 @@ async function repairDigestIndexHeader(
   if (t.headerValid) return ok(undefined)
   const i = await readDigestLogFileIdentity(layout.log)
   if (!i.ok) return i
-  digestInvalidateVerifiedCache(host, layout.directory)
   if (i.value === undefined) return ok(undefined)
   return rewriteDigestIndexWithHeader(layout, t, i.value)
 }
 
 /** densable leftover `_g` @207403236. */
 export async function reconcileDigestIndexLogIdentity(
-  host: DigestHost,
+  _host: DigestHost,
   layout: DigestStreamLayout,
 ): Promise<StorageV5Result<void>> {
   const n = await readDigestIndexFile(layout)
@@ -1220,7 +1315,6 @@ export async function reconcileDigestIndexLogIdentity(
   if (t.logIdentity !== undefined && s.value.unbridgedVerificationRejection) {
     return err('Failed')
   }
-  digestInvalidateVerifiedCache(host, layout.directory)
   if (i.value === undefined) return ok(undefined)
   return rewriteDigestIndexWithHeader(layout, t, i.value)
 }
@@ -1238,9 +1332,29 @@ export async function digestWithStreamLock<T>(
   return withStorageLock(layout.index, () => run(), {
     lockfilePath: digestStreamLockPath(layout),
     parentMode: layout.directoryMode,
-    ifReentrant: () => ok(undefined),
+    ifReentrant: () => err('Unavailable'),
     ifContended: () => err('Unavailable'),
   })
+}
+
+async function syncDigestStreamLocked(
+  host: DigestHost,
+  layout: DigestStreamLayout,
+): Promise<StorageV5Result<void>> {
+  const i = await ensureDigestStreamDirectory(layout)
+  if (!i.ok) return i
+  const r = await recoverPendingApplyMarker(layout)
+  if (!r.ok) return r
+  const o = await repairDigestIndexHeader(host, layout)
+  if (!o.ok) return o
+  const rec = await reconcileDigestIndexLogIdentity(host, layout)
+  if (!rec.ok) return rec
+  try {
+    await unlink(layout.marker)
+  } catch (error) {
+    if (!isENOENT(error)) return err('Failed')
+  }
+  return ok(undefined)
 }
 
 /** densable leftover `sl` @207402947. */
@@ -1248,16 +1362,11 @@ export async function syncDigestStream(
   host: DigestHost,
   layout: DigestStreamLayout,
 ): Promise<StorageV5Result<void>> {
-  const t = await digestWithStreamLock(layout, async () => {
-    const i = await ensureDigestStreamDirectory(layout)
-    if (!i.ok) return i
-    const o = await repairDigestIndexHeader(host, layout)
-    if (!o.ok) return o
-    return reconcileDigestIndexLogIdentity(host, layout)
-  })
+  const t = await digestWithStreamLock(layout, () =>
+    syncDigestStreamLocked(host, layout),
+  )
   if (!t.ok) return t
   digestInvalidateIndexCache(host, layout.directory)
-  digestInvalidateVerifiedCache(host, layout.directory)
   return ok(undefined)
 }
 
@@ -1312,16 +1421,23 @@ export async function getCachedDigestIndex(
     (logIdentity === undefined ||
       isSameDigestLogIdentity(s.verifiedAgainst, logIdentity))
   ) {
+    host.indexCache.delete(layout.directory)
+    host.indexCache.set(layout.directory, s)
     return ok({ index: s.index })
   }
   const l = await loadDigestIndexFromDisk(layout)
   if (!l.ok) return l
   if (l.value === 'missing') return ok('missing')
+  host.indexCache.delete(layout.directory)
   host.indexCache.set(layout.directory, {
     identity: a,
     verifiedAgainst: logIdentity,
     index: l.value,
   })
+  if (host.indexCache.size > FG) {
+    const oldest = host.indexCache.keys().next()
+    if (!oldest.done) host.indexCache.delete(oldest.value)
+  }
   return ok({ index: l.value })
 }
 
@@ -1659,6 +1775,11 @@ export async function digestAppendRecordsLocked(
   const a = await withStorageLock(
     o.index,
     async l => {
+      if (await digestHasApplyMarker(o)) {
+        const synced = await syncDigestStreamLocked(host, o)
+        if (!synced.ok) return synced
+        digestInvalidateIndexCache(host, o.directory)
+      }
       const d = await digestPrepareAppendIndex(host, o)
       if (!d.ok) return d
       const { index: c, createdStream: f } = d.value
@@ -1680,7 +1801,6 @@ export async function digestAppendRecordsLocked(
         : await appendDigestIndexOpLine(o, E)
       if (!R.ok) return R
       digestInvalidateIndexCache(host, o.directory)
-      digestInvalidateVerifiedCache(host, o.directory)
       const S = await loadDigestIndex(host, o)
       if (!S.ok) return S
       const L = S.value === 'missing' ? undefined : S.value
@@ -1698,7 +1818,6 @@ export async function digestAppendRecordsLocked(
           })
         )
       ) {
-        digestInvalidateVerifiedCache(host, o.directory)
         digestInvalidateIndexCache(host, o.directory)
         return err('Unavailable')
       }
@@ -1712,7 +1831,7 @@ export async function digestAppendRecordsLocked(
     {
       lockfilePath: digestStreamLockPath(o),
       parentMode: o.directoryMode,
-      ifReentrant: () => ok(undefined),
+      ifReentrant: () => err('Unavailable'),
       ifContended: () => err('Unavailable'),
     },
   )
@@ -3050,24 +3169,31 @@ export async function tombstoneDigestRecords(
   if (isFramedDigestStreamKey(key)) return err('InvalidArgument')
   const layout = resolveDigestStreamLayout(host, key, logPath)
   if (!layout) return err('InvalidArgument')
-  await ensureDigestStreamDirectory(layout)
-  const loaded = await loadDigestIndex(host, layout)
-  if (!loaded.ok) return loaded
-  if (loaded.value === 'missing') {
-    return ok({ matched: recordIds.map(() => false), newly: [] })
-  }
-  const d = loaded.value
-  const matched = recordIds.map(h => d.byId.has(h))
-  const newly = recordIds.filter(h => d.byId.get(h)?.tombstoned === false)
-  if (newly.length === 0) return ok({ matched, newly })
-  const p = await appendDigestIndexOpLine(
-    layout,
-    formatDigestTombstoneOpLine(newly),
-  )
-  if (!p.ok) return p
-  digestInvalidateIndexCache(host, layout.directory)
-  digestInvalidateVerifiedCache(host, layout.directory)
-  return ok({ matched, newly })
+  return digestWithStreamLock(layout, async () => {
+    const dirRes = await ensureDigestStreamDirectory(layout)
+    if (!dirRes.ok) return dirRes
+    if (await digestHasApplyMarker(layout)) {
+      const synced = await syncDigestStreamLocked(host, layout)
+      if (!synced.ok) return synced
+      digestInvalidateIndexCache(host, layout.directory)
+    }
+    const loaded = await loadDigestIndex(host, layout)
+    if (!loaded.ok) return loaded
+    if (loaded.value === 'missing') {
+      return ok({ matched: recordIds.map(() => false), newly: [] })
+    }
+    const d = loaded.value
+    const matched = recordIds.map(h => d.byId.has(h))
+    const newly = recordIds.filter(h => d.byId.get(h)?.tombstoned === false)
+    if (newly.length === 0) return ok({ matched, newly })
+    const p = await appendDigestIndexOpLine(
+      layout,
+      formatDigestTombstoneOpLine(newly),
+    )
+    if (!p.ok) return p
+    digestInvalidateIndexCache(host, layout.directory)
+    return ok({ matched, newly })
+  })
 }
 
 /** densable leftover `Hn` — live (not tombstoned) entries. */
@@ -3128,12 +3254,19 @@ export async function compactTombstonedDigestLog(
   )
   const purgeId = randomUUID()
   const { logTemporary, indexTemporary } = buildPurgeTempPaths(layout, purgeId)
+  let logRenamed = false
   try {
     await mkdir(dirname(logTemporary), { recursive: true })
-    await writeFile(
+    await mkdir(layout.directory, {
+      recursive: true,
+      ...(layout.directoryMode !== undefined && {
+        mode: layout.directoryMode,
+      }),
+    })
+    await writeTempFileDurable(
       logTemporary,
       Buffer.concat(packed.map(p => Buffer.from(p.bytes))),
-      layout.createMode !== undefined ? { mode: layout.createMode } : undefined,
+      layout.createMode,
     )
     const ident = await digestLogIdentityAtPath(logTemporary)
     const header = formatDigestIndexHeaderLine(
@@ -3152,17 +3285,26 @@ export async function compactTombstonedDigestLog(
     const body = groupPackedEntriesBySeqRun(packed)
       .map(g => formatDigestAppendOpLine(g.priorLogEnd, g.entries))
       .join('')
-    await writeFile(indexTemporary, header + body)
-    await writeFile(layout.marker, digestJsonStringify({ purgeId }))
+    await writeTempFileDurable(indexTemporary, header + body, layout.createMode)
+    await atomicWriteFile(layout.marker, digestJsonStringify({ purgeId }), {
+      ...(layout.createMode !== undefined && { mode: layout.createMode }),
+      flush: true,
+    })
     await rename(logTemporary, layout.log)
+    logRenamed = true
     await rename(indexTemporary, layout.index)
     return ok({ purged })
   } catch {
-    await unlink(logTemporary).catch(() => undefined)
-    await unlink(indexTemporary).catch(() => undefined)
-    // Leave layout.marker if present: a half-published rename pair needs the
-    // next syncDigestStream to notice and repair. Full success clears it in
-    // purgeTombstonedDigestLog after this returns ok.
+    if (!logRenamed) {
+      await unlink(logTemporary).catch(() => undefined)
+      await unlink(indexTemporary).catch(() => undefined)
+      await unlink(layout.marker).catch(() => undefined)
+    }
+    // When logRenamed is true, layout.log already points to the compacted log
+    // inode while layout.index still has the pre-compaction index. Preserve
+    // indexTemporary and layout.marker so the next syncDigestStream finishes
+    // publishing indexTemporary -> layout.index. Full success clears the marker
+    // in purgeTombstonedDigestLog after this returns ok.
     return err('Failed')
   }
 }
@@ -3182,7 +3324,13 @@ export async function purgeTombstonedDigestLog(
   const layout = resolveDigestStreamLayout(host, key, logPath)
   if (!layout) return err('InvalidArgument')
   return digestWithStreamLock(layout, async () => {
-    await ensureDigestStreamDirectory(layout)
+    const dirRes = await ensureDigestStreamDirectory(layout)
+    if (!dirRes.ok) return dirRes
+    if (await digestHasApplyMarker(layout)) {
+      const synced = await syncDigestStreamLocked(host, layout)
+      if (!synced.ok) return synced
+      digestInvalidateIndexCache(host, layout.directory)
+    }
     const loaded = await loadDigestIndex(host, layout)
     if (!loaded.ok) return loaded
     if (loaded.value === 'missing') return err('NotFound')
@@ -3192,7 +3340,6 @@ export async function purgeTombstonedDigestLog(
     const rewritten = await compactTombstonedDigestLog(layout, loaded.value)
     if (rewritten.ok) {
       digestInvalidateIndexCache(host, layout.directory)
-      digestInvalidateVerifiedCache(host, layout.directory)
       // Consume the crash-recovery marker once the rewrite has published.
       // Leaving it would force every subsequent read through syncDigestStream.
       await unlink(layout.marker).catch(() => undefined)

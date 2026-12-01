@@ -15,7 +15,7 @@ import type {
   PermissionRule,
   PermissionRuleSource,
 } from '../../types/permissions.js'
-import { isAbortError } from '../../utils/errors.js'
+import { AbortError, isAbortError } from '../../utils/errors.js'
 import {
   LOCAL_ONLY_NATIVE_TOOL_NAMES,
   NativeToolElsewhereError,
@@ -35,6 +35,7 @@ export type RemoteNativeToolBridgeCallOptions = {
   signal?: AbortSignal
   toolUseId?: string
   agentId?: string
+  sessionId?: string
 }
 
 export type RemotePermissionInputSchema = {
@@ -574,6 +575,7 @@ export function createHttpRemoteNativeToolBridge(
       throw new NativeToolElsewhereError(
         `${toolName} was not run: request was aborted before dispatch.`,
         'NOT_RUN',
+        { aborted: true },
       )
     }
 
@@ -584,6 +586,9 @@ export function createHttpRemoteNativeToolBridge(
     }
     if (opts?.agentId !== undefined) {
       meta['claudecode/agentId'] = opts.agentId
+    }
+    if (opts?.sessionId !== undefined) {
+      meta['claudecode/sessionId'] = opts.sessionId
     }
     if (toolName === 'Edit') {
       meta['claudecode/editResult'] = '1'
@@ -618,9 +623,17 @@ export function createHttpRemoteNativeToolBridge(
         )
       }
       if (opts?.signal?.aborted || isAbortError(err)) {
-        throw err instanceof Error
-          ? err
-          : new NativeToolElsewhereError(`${toolName} was aborted.`)
+        if (err instanceof AbortError) {
+          throw err
+        }
+        if (err instanceof Error) {
+          throw new AbortError(err.message || `${toolName} was aborted.`)
+        }
+        throw new NativeToolElsewhereError(
+          `${toolName} was aborted.`,
+          undefined,
+          { aborted: true },
+        )
       }
       const code = isPreConnectSocketError(err) ? 'NOT_RUN' : undefined
       throw new NativeToolElsewhereError(
@@ -641,9 +654,17 @@ export function createHttpRemoteNativeToolBridge(
         )
       }
       if (opts?.signal?.aborted || isAbortError(err)) {
-        throw err instanceof Error
-          ? err
-          : new NativeToolElsewhereError(`${toolName} was aborted.`)
+        if (err instanceof AbortError) {
+          throw err
+        }
+        if (err instanceof Error) {
+          throw new AbortError(err.message || `${toolName} was aborted.`)
+        }
+        throw new NativeToolElsewhereError(
+          `${toolName} was aborted.`,
+          undefined,
+          { aborted: true },
+        )
       }
       // Post-send unreadable response body -> let dispatchRemoteNativeToolCall
       // fail output schema validation and raise ANSWER_LOST.
@@ -719,11 +740,27 @@ export function createHttpRemoteNativeToolBridge(
     const textContent = extractMcpTextContent(result.content)
 
     if (result.isError === true) {
-      throw new NativeToolElsewhereError(
-        sanitizeRemoteWireText(
-          textContent || `${toolName} failed on remote worker.`,
-        ),
+      const sanitizedMsg = sanitizeRemoteWireText(
+        textContent || `${toolName} failed on remote worker.`,
       )
+      const remoteErrorCode =
+        typeof resultMeta?.['claudecode/errorCode'] === 'string'
+          ? sanitizeRemoteWireText(resultMeta['claudecode/errorCode'], 128)
+          : undefined
+      const remoteErrorName =
+        typeof resultMeta?.['claudecode/errorName'] === 'string'
+          ? sanitizeRemoteWireText(resultMeta['claudecode/errorName'], 128)
+          : undefined
+      if (
+        resultMeta?.['claudecode/isInterrupt'] === true ||
+        remoteErrorName === 'AbortError'
+      ) {
+        throw new AbortError(sanitizedMsg)
+      }
+      throw new NativeToolElsewhereError(sanitizedMsg, undefined, {
+        ...(remoteErrorCode !== undefined ? { remoteErrorCode } : {}),
+        ...(remoteErrorName !== undefined ? { remoteErrorName } : {}),
+      })
     }
 
     let output: unknown
@@ -935,10 +972,16 @@ export function createHttpRemoteNativeToolBridge(
       context,
     ) => {
       const recordInput = isPlainRecord(input) ? input : {}
+      const sessionRecord = context.session as
+        | { readonly root: object; id?: unknown }
+        | undefined
+      const sessionId =
+        typeof sessionRecord?.id === 'string' ? sessionRecord.id : undefined
       return callTool(toolName, recordInput, {
         signal,
         toolUseId: context.toolUseId,
         agentId: context.agentId,
+        sessionId,
       })
     }
 

@@ -9,7 +9,13 @@ import type { SettingSource } from './constants.js'
 import type { SettingsJson } from './types.js'
 import type { SettingsWithErrors, ValidationError } from './validation.js'
 import { registerSettingsCacheInvalidator } from '../../bootstrap/state/settingsAndExtensions.js'
-import { getBootstrapSessionHost } from '../sessionHost.js'
+import {
+  getBootstrapSession,
+  getBootstrapSessionHost,
+  runWithSession,
+} from '../sessionHost.js'
+
+type TrackedSession = ReturnType<typeof getBootstrapSession>
 import { createSignal } from '../signal.js'
 import { isHoverRestOn } from '../storageV5/hoverRestPin.js'
 import type { SettingsPrimer } from './settingsPrimer.js'
@@ -314,6 +320,22 @@ export class SettingsOwner {
 }
 
 const liveSettingsOwners = new Set<WeakRef<SettingsOwner>>()
+const ownerSessionRefs = new WeakMap<SettingsOwner, WeakRef<TrackedSession>>()
+
+function recordOwnerSession(instance: SettingsOwner, hostKey: object): void {
+  try {
+    if (typeof getBootstrapSession !== 'function') return
+    const activeSession = getBootstrapSession()
+    if (activeSession?.host === hostKey) {
+      ownerSessionRefs.set(
+        instance,
+        new WeakRef(activeSession.root ?? activeSession),
+      )
+    }
+  } catch {
+    // Ignore when sessionHost is mocked in tests
+  }
+}
 
 function trackLiveSettingsOwner(instance: SettingsOwner): SettingsOwner {
   if (liveSettingsOwners.size > 64) {
@@ -352,12 +374,17 @@ function resolveSettingsHostKey(host?: object): object {
 }
 
 function owner(host?: object): SettingsOwner {
-  return settingsOwners.of(resolveSettingsHostKey(host))
+  const hostKey = resolveSettingsHostKey(host)
+  const instance = settingsOwners.of(hostKey)
+  recordOwnerSession(instance, hostKey)
+  return instance
 }
 
 /** Official v2r.of(host) — direct host-scoped SettingsOwner lookup. */
 export function getSettingsOwnerForHost(host: object): SettingsOwner {
-  return settingsOwners.of(host)
+  const instance = settingsOwners.of(host)
+  recordOwnerSession(instance, host)
+  return instance
 }
 
 /** Official ra() — mGt.of(z().host) */
@@ -426,8 +453,17 @@ export function resetAllLiveHostSettingsCaches(e?: {
     }
     if (target === activeOwner) {
       activeReset = true
+      target.invalidateAll(e)
+      continue
     }
-    target.invalidateAll(e)
+    const targetSession = ownerSessionRefs.get(target)?.deref()
+    if (targetSession !== undefined && typeof runWithSession === 'function') {
+      runWithSession(targetSession, () => {
+        target.invalidateAll(e)
+      })
+    } else {
+      target.invalidateAll(e)
+    }
   }
   if (!activeReset) {
     activeOwner.invalidateAll(e)

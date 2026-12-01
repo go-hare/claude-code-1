@@ -34,6 +34,7 @@ import type { LogOption } from 'src/types/logs.js'
 import { inspect } from 'util'
 import { resolveUserIntentSetting } from './config.js'
 import { logForDebugging } from './debug.js'
+import { isDisklessActive, logDisklessWriteSkipped } from './disklessGuards.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from './envUtils.js'
 import { getErrnoCode, isENOENT } from './errors.js'
 import { pathExists } from './file.js'
@@ -95,6 +96,9 @@ function isFileCheckpointingEnvDisabled(): boolean {
 }
 
 export function fileHistoryEnabled(): boolean {
+  if (isDisklessActive()) {
+    return false
+  }
   if (getIsNonInteractiveSession()) {
     return fileHistoryEnabledSdk()
   }
@@ -105,6 +109,9 @@ export function fileHistoryEnabled(): boolean {
 }
 
 function fileHistoryEnabledSdk(): boolean {
+  if (isDisklessActive()) {
+    return false
+  }
   // Official 2.1.331: In a session an SDK starts, only an administrator's false applies.
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -1542,6 +1549,10 @@ async function createBackup(
 
   const backupFileName = getBackupFileName(filePath, version)
   const backupPath = resolveBackupPath(backupFileName)
+  if (isDisklessActive()) {
+    logDisklessWriteSkipped('fileHistory', backupPath)
+    return { backupFileName: null, version, backupTime: new Date() }
+  }
 
   // Stat first: if the source is missing, record a null backup and skip the
   // copy. Separates "source missing" from "backup dir missing" cleanly —

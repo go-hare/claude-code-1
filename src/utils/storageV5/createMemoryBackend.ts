@@ -1542,6 +1542,10 @@ export function createMemoryStorageV5Backend(
     async close(): Promise<StorageV5Result<void>> {
       closed = true
       subscriptions.clear()
+      files.clear()
+      scopes.clear()
+      streams.clear()
+      leases.clear()
       return ok(undefined)
     },
 

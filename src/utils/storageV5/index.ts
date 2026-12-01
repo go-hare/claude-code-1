@@ -14,7 +14,11 @@ import {
   logEvent,
 } from '../../services/analytics/index.js'
 import { getGlobalClaudeFile, seedGlobalClaudeFile } from '../env.js'
-import { registerPinnedStorageV5Reader } from '../disklessGuards.js'
+import {
+  isDisklessActive,
+  logDisklessWriteSkipped,
+  registerPinnedStorageV5Reader,
+} from '../disklessGuards.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from '../envUtils.js'
 import { logForDebugging } from '../debug.js'
 import { logError } from '../log.js'
@@ -180,6 +184,10 @@ export function tryCreateLocalV5Backend(
   options: TryCreateLocalV5BackendOptions = {},
 ): StorageV5 | undefined {
   if (!isHoverRestOn()) return
+  if (isDisklessActive()) {
+    logDisklessWriteSkipped('storageV5', 'local-fs-backend')
+    return undefined
+  }
   let backend: StorageV5 | undefined
   try {
     if (options.globalConfigFile !== undefined) {

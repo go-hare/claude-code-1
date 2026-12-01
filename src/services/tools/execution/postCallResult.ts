@@ -42,7 +42,11 @@ import { count } from '../../../utils/array.js'
 import { createAttachmentMessage } from '../../../utils/attachments.js'
 import { getCwd } from '../../../utils/cwd.js'
 import { logForDebugging } from '../../../utils/debug.js'
-import { AbortError, errorMessage, ShellError } from '../../../utils/errors.js'
+import {
+  errorMessage,
+  isAbortError,
+  ShellError,
+} from '../../../utils/errors.js'
 import { shouldPreserveManagedToolHookPass } from '../../../utils/hooks/toolCallManagedPass.js'
 import { logError } from '../../../utils/log.js'
 import {
@@ -616,7 +620,13 @@ export async function handleToolCallError(opts: {
     })
   }
 
-  if (!(error instanceof AbortError)) {
+  // Determine if this was a user interrupt (including DOMException AbortError
+  // and pre-aborted / mid-flight aborted remote native tool calls).
+  const isInterrupt =
+    isAbortError(error) ||
+    (error instanceof NativeToolElsewhereError && error.aborted === true)
+
+  if (!isInterrupt) {
     const errorMsg = errorMessage(error)
     logForDebugging(
       `${tool.name} tool error (${durationMs}ms): ${errorMsg.slice(0, 200)}`,
@@ -673,9 +683,6 @@ export async function handleToolCallError(opts: {
     })
   }
   const content = formatError(error)
-
-  // Determine if this was a user interrupt
-  const isInterrupt = error instanceof AbortError
 
   // Run PostToolUseFailure hooks
   const hookMessages: MessageUpdateLazy<

@@ -1606,7 +1606,6 @@ export function createLocalFsBackend(
     lockUnconditionalPublishes:
       options.lockUnconditionalPublishes ?? defaultLockUnconditionalPublishes(),
     indexCache: new Map(),
-    verifiedCache: new Set(),
     scanFilesCache: new Map(),
     scanCountCache: new Map(),
     screenedSessionLogs: new Map(),
@@ -2229,6 +2228,10 @@ export function createLocalFsBackend(
     },
     async close() {
       closed = true
+      digestHost.indexCache.clear()
+      digestHost.scanFilesCache.clear()
+      digestHost.scanCountCache.clear()
+      digestHost.screenedSessionLogs.clear()
       return closeStorageSubscriptions(store)
     },
   }

@@ -2,6 +2,7 @@ import { createHash } from 'crypto'
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { logForDebugging } from './debug.js'
+import { isDisklessActive, logDisklessWriteSkipped } from './disklessGuards.js'
 import { getClaudeConfigHomeDir } from './envUtils.js'
 import { isENOENT } from './errors.js'
 
@@ -38,6 +39,10 @@ export async function storePastedText(
   hash: string,
   content: string,
 ): Promise<void> {
+  if (isDisklessActive()) {
+    logDisklessWriteSkipped('pasteStore', getPastePath(hash))
+    return
+  }
   try {
     const dir = getPasteStoreDir()
     await mkdir(dir, { recursive: true })
@@ -57,6 +62,9 @@ export async function storePastedText(
  * Returns null if not found or on error.
  */
 export async function retrievePastedText(hash: string): Promise<string | null> {
+  if (isDisklessActive()) {
+    return null
+  }
   try {
     const pastePath = getPastePath(hash)
     return await readFile(pastePath, { encoding: 'utf8' })
@@ -74,6 +82,9 @@ export async function retrievePastedText(hash: string): Promise<string | null> {
  * This is a simple time-based cleanup - removes files older than cutoffDate.
  */
 export async function cleanupOldPastes(cutoffDate: Date): Promise<void> {
+  if (isDisklessActive()) {
+    return
+  }
   const pasteDir = getPasteStoreDir()
 
   let files

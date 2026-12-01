@@ -26,7 +26,7 @@ import type {
   PermissionResult,
 } from '../types/permissions.js'
 import { getCwd } from './cwd.js'
-import { isAbortError } from './errors.js'
+import { AbortError, isAbortError } from './errors.js'
 import { FileStateCache } from './fileStateCache.js'
 import { RootSessionSlot } from './hostSlot.js'
 import { createSafeAsyncLocalStorage } from './sessionContextAls.js'
@@ -67,6 +67,12 @@ export type RemoteNativeToolSession = {
 
 export type NativeToolElsewhereErrorCode = 'NOT_RUN' | 'ANSWER_LOST'
 
+export type NativeToolElsewhereErrorOptions = {
+  aborted?: boolean
+  remoteErrorCode?: string
+  remoteErrorName?: string
+}
+
 /**
  * Official 2.1.331 `M6e` (`NativeToolElsewhereError`):
  * Raised when a remote native tool's execution target changed after its
@@ -76,11 +82,21 @@ export type NativeToolElsewhereErrorCode = 'NOT_RUN' | 'ANSWER_LOST'
  */
 export class NativeToolElsewhereError extends Error {
   readonly code?: NativeToolElsewhereErrorCode
+  readonly aborted?: boolean
+  readonly remoteErrorCode?: string
+  readonly remoteErrorName?: string
   noteBehindResult?: string
 
-  constructor(message: string, code?: NativeToolElsewhereErrorCode) {
+  constructor(
+    message: string,
+    code?: NativeToolElsewhereErrorCode,
+    opts?: NativeToolElsewhereErrorOptions,
+  ) {
     super(message)
     this.code = code
+    this.aborted = opts?.aborted
+    this.remoteErrorCode = opts?.remoteErrorCode
+    this.remoteErrorName = opts?.remoteErrorName
     this.name = 'NativeToolElsewhereError'
   }
 }
@@ -1263,11 +1279,16 @@ function normalizeRemoteNativeToolError(err: unknown): Error {
   if (
     err instanceof NativeToolElsewhereError ||
     err instanceof NeverRunsInThisProcessError ||
-    isAbortError(err)
+    err instanceof AbortError
   ) {
-    return err instanceof Error
-      ? err
-      : new NativeToolElsewhereError(String(err))
+    return err
+  }
+  if (isAbortError(err)) {
+    return err instanceof Error && err.name === 'AbortError'
+      ? new AbortError(err.message)
+      : err instanceof Error
+        ? err
+        : new AbortError(String(err))
   }
   const rawMessage =
     err instanceof Error

@@ -492,6 +492,7 @@ async function executeAgentCall(
   callCtx: ToolCallContext<Progress>,
 ): Promise<ToolResult<Output>> {
   const toolUseContext = resolveToolUseContext(deps, callCtx);
+  const getEffectiveCwd = (): string => deps.cwd?.() ?? getCwd();
   const canUseTool = callCtx.canUseTool ?? createDefaultCanUseTool();
   const assistantMessage = callCtx.parentMessage as AssistantMessage;
   const onProgress = callCtx.onProgress;
@@ -1062,7 +1063,7 @@ async function executeAgentCall(
     selectedAgent,
     effectiveIsolation,
     cwd,
-    parentCwd: getCwd(),
+    parentCwd: getEffectiveCwd(),
     parentAgentId: toolUseContext.agentId,
   };
   const sameCwdWriteCapableSibling = hasSameCwdWriteCapableSibling(sharesCwdSiblingInput);
@@ -1362,10 +1363,14 @@ async function executeAgentCall(
   if (isForkPath && worktreeInfo) {
     promptMessages.push(
       createUserMessage({
-        content: buildWorktreeNotice(getCwd(), worktreeInfo.worktreePath),
+        content: buildWorktreeNotice(getEffectiveCwd(), worktreeInfo.worktreePath),
       }),
     );
   }
+
+  const injectedDepsCwd = deps.cwd?.();
+  const injectedCwdOverride =
+    injectedDepsCwd !== undefined && injectedDepsCwd !== getCwd() ? injectedDepsCwd : undefined;
 
   const runAgentParams: Parameters<typeof runAgent>[0] = {
     agentDefinition:
@@ -1391,7 +1396,7 @@ async function executeAgentCall(
     // returns the override path.
     override: isForkPath
       ? { systemPrompt: forkParentSystemPrompt }
-      : enhancedSystemPrompt && !worktreeInfo && !cwd
+      : enhancedSystemPrompt && !worktreeInfo && !cwd && !injectedCwdOverride
         ? { systemPrompt: asSystemPrompt(enhancedSystemPrompt) }
         : undefined,
     availableTools: isForkPath ? filterParentToolsForFork(toolUseContext.options.tools) : workerTools,
@@ -1420,7 +1425,7 @@ async function executeAgentCall(
 
   // Helper to wrap execution with a cwd override: explicit cwd arg (KAIROS)
   // takes precedence over worktree isolation path.
-  const cwdOverridePath = cwd ?? worktreeInfo?.worktreePath;
+  const cwdOverridePath = cwd ?? worktreeInfo?.worktreePath ?? injectedCwdOverride;
   const wrapWithCwd = <T,>(fn: () => T): T => (cwdOverridePath ? runWithCwdOverride(cwdOverridePath, fn) : fn());
 
   // Helper to clean up worktree after agent completes
@@ -1558,7 +1563,7 @@ async function executeAgentCall(
       notificationTargetAgentId: asAgentId(ownerId),
       parentAgentId,
       spawnDepth: childSpawnDepth,
-      cwd: cwdOverridePath ?? getCwd(),
+      cwd: cwdOverridePath ?? getEffectiveCwd(),
       spawnedSubagent,
       webFetchSavedFiles: webFetchSavedFilesForAgent(selectedAgent),
       outputFileReadable: canReadOutputFile,
@@ -1780,7 +1785,7 @@ async function executeAgentCall(
               notificationTargetAgentId: asAgentId(fgOwnerId),
               parentAgentId: fgParentAgentId,
               spawnDepth: childSpawnDepth,
-              cwd: cwdOverridePath ?? getCwd(),
+              cwd: cwdOverridePath ?? getEffectiveCwd(),
               spawnedSubagent: recordSubagentSpawn({
                 agentType: selectedAgent.agentType,
                 runInBackground: run_in_background,

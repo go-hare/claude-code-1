@@ -9,6 +9,10 @@ import {
 import { registerCleanup } from './utils/cleanupRegistry.js'
 import type { HistoryEntry, PastedContent } from './utils/config.js'
 import { logForDebugging } from './utils/debug.js'
+import {
+  isDisklessActive,
+  logDisklessWriteSkipped,
+} from './utils/disklessGuards.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from './utils/envUtils.js'
 import { getErrnoCode } from './utils/errors.js'
 import { getAPIProvider } from './utils/model/providers.js'
@@ -782,6 +786,10 @@ async function* makeLogEntryReader(): AsyncGenerator<LogEntry> {
     yield historyState.pendingEntries[i]!
   }
 
+  if (isDisklessActive()) {
+    return
+  }
+
   // Read from global history file (shared across all projects)
   const historyPath = join(getClaudeConfigHomeDir(), 'history.jsonl')
 
@@ -1217,11 +1225,15 @@ async function immediateFlushHistory(
   if (state.pendingEntries.length === 0) {
     return true
   }
+  const historyPath = join(getClaudeConfigHomeDir(), 'history.jsonl')
+  if (isDisklessActive()) {
+    logDisklessWriteSkipped('history', historyPath)
+    return true
+  }
 
   // Snapshot — concurrent adds may push to pendingEntries during the write.
   const snapshot = state.pendingEntries.slice()
   state.inFlightFlushEntries = new Set(snapshot)
-  const historyPath = join(getClaudeConfigHomeDir(), 'history.jsonl')
   try {
     return await withHistoryFileWriteLock(historyPath, async () => {
       let release: (() => Promise<void>) | undefined
@@ -1275,6 +1287,13 @@ async function flushPromptHistory(
   retries: number,
 ): Promise<void> {
   if (state.isWriting || state.pendingEntries.length === 0) {
+    return
+  }
+  if (isDisklessActive()) {
+    logDisklessWriteSkipped(
+      'history',
+      join(getClaudeConfigHomeDir(), 'history.jsonl'),
+    )
     return
   }
 

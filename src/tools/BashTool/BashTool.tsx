@@ -11,7 +11,7 @@ import {
   formatNonInteractiveBgTimeoutToolDescription,
   resolveNonInteractiveBgTimeoutMs,
 } from 'src/QueryEngine.js';
-import { getCwd } from 'src/utils/cwd.js';
+import { getCwd, runWithCwd } from 'src/utils/cwd.js';
 import { TOOL_SUMMARY_MAX_LENGTH } from 'src/constants/toolLimits.js';
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -1417,6 +1417,13 @@ export const BashTool = Object.assign(
       };
     },
     create(deps: ToolDeps) {
+      const getEffectiveCwd = (): string => deps.cwd?.() ?? getCwd();
+      const withEffectiveCwd = <T,>(fn: () => T): T => {
+        if (!deps.cwd) return fn();
+        const effectiveCwd = deps.cwd();
+        if (effectiveCwd === getCwd()) return fn();
+        return runWithCwd(effectiveCwd, fn);
+      };
       return {
         async validateInput(input: BashToolInput, callCtx: ToolCallContext<BashProgress>): Promise<ValidationResult> {
           // densable BT() && dK(n).requested — named host is not forwarded (errorCode 11)
@@ -1445,7 +1452,7 @@ export const BashTool = Object.assign(
             const matchingBg = findMatchingBackgroundShellTask(
               {
                 command: input.command,
-                cwd: getCwd(),
+                cwd: getEffectiveCwd(),
                 agentId: deps.agentId,
                 toolUseId: callCtx.toolUseId,
               },
@@ -1465,374 +1472,382 @@ export const BashTool = Object.assign(
           input: BashToolInput,
           callCtx: ToolCallContext<BashProgress>,
         ): Promise<PermissionResult> {
-          const sandboxAtStart = shouldUseSandbox(input);
-          const permissionMode = deps.permissions().mode;
-          // Official 2.1.327 #475: head-start the Bash shell snapshot before approval
-          // resolves so the session's first Bash command starts faster.
-          startBashSnapshotHeadStart(Date.now, {
-            permissionMode,
-            isSubagent: Boolean(deps.agentId),
-            isSandboxEnabled: sandboxAtStart,
-          });
-          // Official 2.1.327 #488: in auto and bypassPermissions modes, pre-warm the
-          // repo edit-diff snapshot early so the diff is ready sooner.
-          const isBackgroundInput = 'run_in_background' in input && Boolean(input.run_in_background);
-          const isSimulatedSed = '_simulatedSedEdit' in input && Boolean(input._simulatedSedEdit);
-          const prewarmCwd = getCwd();
-          const shouldPrewarmEditDiff =
-            (permissionMode === 'auto' || permissionMode === 'bypassPermissions') &&
-            isBashEditDiffEnabled(permissionMode) &&
-            !isBackgroundInput &&
-            !isSimulatedSed &&
-            !isGitStateSwitchCommand(input.command);
-          if (shouldPrewarmEditDiff) {
-            void prewarmBashEditDiffSnapshot(prewarmCwd, callCtx.toolUseId);
-          }
-          try {
-            const permResult = await bashToolHasPermission(input, resolveToolUseContext(deps, callCtx));
-            if (shouldPrewarmEditDiff && permResult.behavior === 'deny') {
-              discardPrewarmedBashEditDiffSnapshot(prewarmCwd, callCtx.toolUseId);
-            }
-            return permResult;
-          } catch (err) {
+          return withEffectiveCwd(async () => {
+            const sandboxAtStart = shouldUseSandbox(input);
+            const permissionMode = deps.permissions().mode;
+            // Official 2.1.327 #475: head-start the Bash shell snapshot before approval
+            // resolves so the session's first Bash command starts faster.
+            startBashSnapshotHeadStart(Date.now, {
+              permissionMode,
+              isSubagent: Boolean(deps.agentId),
+              isSandboxEnabled: sandboxAtStart,
+            });
+            // Official 2.1.327 #488: in auto and bypassPermissions modes, pre-warm the
+            // repo edit-diff snapshot early so the diff is ready sooner.
+            const isBackgroundInput = 'run_in_background' in input && Boolean(input.run_in_background);
+            const isSimulatedSed = '_simulatedSedEdit' in input && Boolean(input._simulatedSedEdit);
+            const prewarmCwd = getEffectiveCwd();
+            const shouldPrewarmEditDiff =
+              (permissionMode === 'auto' || permissionMode === 'bypassPermissions') &&
+              isBashEditDiffEnabled(permissionMode) &&
+              !isBackgroundInput &&
+              !isSimulatedSed &&
+              !isGitStateSwitchCommand(input.command);
             if (shouldPrewarmEditDiff) {
-              discardPrewarmedBashEditDiffSnapshot(prewarmCwd, callCtx.toolUseId);
+              void prewarmBashEditDiffSnapshot(prewarmCwd, callCtx.toolUseId);
             }
-            throw err;
-          } finally {
-            // Official 2.1.326 #303 (`CSn`): record whether this call was checked as
-            // sandboxed so hook/SDK rewrites stay in the sandbox unless the approver
-            // explicitly sets `dangerouslyDisableSandbox: true`.
-            recordSandboxStateAtCheck(callCtx.toolUseId, input, sandboxAtStart || shouldUseSandbox(input));
-          }
+            try {
+              const permResult = await bashToolHasPermission(input, resolveToolUseContext(deps, callCtx));
+              if (shouldPrewarmEditDiff && permResult.behavior === 'deny') {
+                discardPrewarmedBashEditDiffSnapshot(prewarmCwd, callCtx.toolUseId);
+              }
+              return permResult;
+            } catch (err) {
+              if (shouldPrewarmEditDiff) {
+                discardPrewarmedBashEditDiffSnapshot(prewarmCwd, callCtx.toolUseId);
+              }
+              throw err;
+            } finally {
+              // Official 2.1.326 #303 (`CSn`): record whether this call was checked as
+              // sandboxed so hook/SDK rewrites stay in the sandbox unless the approver
+              // explicitly sets `dangerouslyDisableSandbox: true`.
+              recordSandboxStateAtCheck(callCtx.toolUseId, input, sandboxAtStart || shouldUseSandbox(input));
+            }
+          });
         },
         async call(input: BashToolInput, callCtx: ToolCallContext<BashProgress>) {
-          const toolUseContext = resolveToolUseContext(deps, callCtx);
-          const innerCall = callCtx.innerCall ?? deps.innerCall;
-          // Official 2.1.326 #303 (`aut` / `lut`): if the original command was
-          // checked as sandboxed and a hook/SDK host rewrote it without explicitly
-          // adding `dangerouslyDisableSandbox: true`, keep it in the sandbox.
-          const keepInSandboxSinceCheck = shouldKeepRewrittenCommandInSandbox(callCtx.toolUseId, input);
-          clearSandboxStateAtCheck(callCtx.toolUseId);
-          const effectiveUseSandbox = shouldUseSandbox(input, {
-            disableUnsandboxedCommands: keepInSandboxSinceCheck,
-          });
-          if (keepInSandboxSinceCheck && !effectiveUseSandbox) {
-            throw new SandboxPolicyRefusalError(SANDBOX_GONE_SINCE_CHECK_MESSAGE);
-          }
-          const keptInSandboxNote =
-            keepInSandboxSinceCheck && effectiveUseSandbox && !shouldUseSandbox(input) && innerCall !== true
-              ? KEPT_IN_SANDBOX_SINCE_CHECK_NOTE
-              : undefined;
-          const windowsRefusal = getWindowsBashSandboxRefusal();
-          if (windowsRefusal !== null) {
-            throw new SandboxPolicyRefusalError(windowsRefusal);
-          }
-          const policyRefusal = getSandboxPolicyRefusal(effectiveUseSandbox, input.command, false, 'bash');
-          if (policyRefusal !== null) {
-            throw new SandboxPolicyRefusalError(policyRefusal);
-          }
-
-          const { abortController, onProgress } = callCtx;
-          const { getAppState, setAppState, setToolJSX } = deps;
-          const outputCleanup = createOutputFileCleanup({ get: id => deps.tasks()[id] });
-
-          const stdoutAccumulator = new EndTruncatingAccumulator();
-          let stderrForShellReset = '';
-          let sandboxViolationSuffix = '';
-          let interpretationResult: ReturnType<typeof interpretCommandResult> | undefined;
-
-          let progressCounter = 0;
-          let wasInterrupted = false;
-          let result: ExecResult;
-
-          const isMainThread = !deps.agentId;
-          const preventCwdChanges = !isMainThread;
-          const permissionMode = deps.permissions().mode;
-          const captureEditDiff =
-            isBashEditDiffEnabled(permissionMode) && !input.run_in_background && !input._simulatedSedEdit;
-          const skipGitSwitch = captureEditDiff && isGitStateSwitchCommand(input.command);
-          const editDiffSnapshot =
-            captureEditDiff && !skipGitSwitch
-              ? await consumePrewarmedBashEditDiffSnapshot(getCwd(), callCtx.toolUseId)
-              : null;
-          const coordinatorWriteValidation = await validateCoordinatorBashWriteAccess(input.command, deps.agentId);
-          if (!coordinatorWriteValidation.result) {
-            return {
-              data: {
-                stdout: '',
-                stderr: `${coordinatorWriteValidation.message}\nExit code 1`,
-                interrupted: false,
-              },
-            };
-          }
-
-          let persistedOutputPath: string | undefined;
-          let persistedOutputSize: number | undefined;
-          let isImage = false;
-          let compressedStdout = '';
-          let strippedStdout = '';
-          let stdout = '';
-          try {
-            try {
-              // Use the new async generator version of runShellCommand
-              const commandGenerator = runShellCommand({
-                input,
-                abortController,
-                // Use the always-shared task channel so async agents' background
-                // bash tasks are actually registered (and killable on agent exit).
-                setAppState: deps.setAppStateForTasks ?? setAppState,
-                getAppState,
-                setToolJSX,
-                preventCwdChanges,
-                isMainThread,
-                toolUseId: callCtx.toolUseId,
-                agentId: deps.agentId,
-                agentContext: (
-                  toolUseContext as {
-                    agentContext?: {
-                      isAsync?: boolean;
-                      isMainSession?: boolean;
-                      agentId?: string;
-                    };
-                  }
-                ).agentContext,
-                innerCall,
-                // densable 2.1.217 VRu/ZRu — pin isolation worktree into shell gates
-                agentWorktree: toolUseContext.agentWorktree,
-                keepInSandboxSinceCheck,
-                immediateProgress: (toolUseContext as { immediateProgress?: boolean }).immediateProgress === true,
-              });
-
-              // Official 2.1.331 `Sle` / `xhs` / `tZt` — track foreground sleep/wait
-              // commands after background jobs finish and emit `tengu_bash_wait_after_jobs`.
-              const waitAfterJobsState = deps.toolState?.get(BashWaitAfterJobsState) ?? new BashWaitAfterJobsState();
-
-              // Consume the generator and capture the return value
-              let generatorResult;
-              do {
-                generatorResult = await commandGenerator.next();
-                if (!generatorResult.done) {
-                  maybeMoveBashWaitForCompletedJobs({
-                    state: waitAfterJobsState,
-                    toolUseId: callCtx.toolUseId,
-                    agentId: deps.agentId,
-                    getAppState,
-                    setAppState: deps.setAppStateForTasks ?? setAppState,
-                  });
-                }
-                if (!generatorResult.done && onProgress) {
-                  const progress = generatorResult.value;
-                  onProgress({
-                    toolUseID: `bash-progress-${progressCounter++}`,
-                    data: {
-                      type: 'bash_progress',
-                      output: progress.output,
-                      fullOutput: progress.fullOutput,
-                      elapsedTimeSeconds: progress.elapsedTimeSeconds,
-                      totalLines: progress.totalLines,
-                      totalBytes: progress.totalBytes,
-                      taskId: progress.taskId,
-                      timeoutMs: progress.timeoutMs,
-                    },
-                  });
-                }
-              } while (!generatorResult.done);
-
-              // Get the final result from the generator's return value
-              result = generatorResult.value;
-              recordBashWaitAfterJobsSettle(waitAfterJobsState, callCtx.toolUseId, result);
-              outputCleanup.track(result);
-
-              trackGitOperations(input.command, result.code, result.stdout);
-
-              const isInterrupt = result.interrupted && callCtx.signal.reason === 'interrupt';
-
-              // stderr is interleaved in stdout (merged fd) — result.stdout has both
-              stdoutAccumulator.append((result.stdout || '').trimEnd() + EOL);
-
-              // Interpret the command result using semantic rules
-              interpretationResult = interpretCommandResult(input.command, result.code, result.stdout || '', '');
-
-              // Check for git index.lock error (stderr is in stdout now)
-              if (result.stdout && result.stdout.includes(".git/index.lock': File exists")) {
-                logEvent('tengu_git_index_lock_error', {});
-              }
-
-              if (interpretationResult.isError && !isInterrupt) {
-                // Only add exit code if it's actually an error
-                if (result.code !== 0) {
-                  stdoutAccumulator.append(`Exit code ${result.code}`);
-                }
-              }
-
-              if (!preventCwdChanges) {
-                if (resetCwdIfOutsideProject(deps.permissions())) {
-                  stderrForShellReset = stdErrAppendShellResetMessage('');
-                }
-              }
-
-              // Annotate output with sandbox violations if any (stderr is in stdout)
-              const originalStdout = result.stdout || '';
-              const baseOutputWithSbFailures = SandboxManager.annotateStderrWithSandboxFailures(
-                input.command,
-                originalStdout,
-              );
-              // Official 2.1.325 #2261 (`XLo`): when a sandboxed git command hits
-              // sandbox-protected read-only paths (e.g. `.claude/`), append a note
-              // so Claude warns the user and avoids re-running outside the sandbox.
-              const sandboxGitNote =
-                shouldUseSandbox(input) && SandboxManager.isSandboxingEnabled()
-                  ? getSandboxedGitProtectedFileNote(originalStdout, result.code)
-                  : undefined;
-              const extraSandboxNotes = [sandboxGitNote, keptInSandboxNote].filter(Boolean).join('\n');
-              const outputWithSbFailures = extraSandboxNotes
-                ? `${baseOutputWithSbFailures}${baseOutputWithSbFailures && !baseOutputWithSbFailures.endsWith('\n') ? '\n' : ''}${extraSandboxNotes}`
-                : baseOutputWithSbFailures;
-              // densable 2.1.243 #35: keep the appended <sandbox_violations> (and
-              // #2261 sandbox git note) on success (exit 0) — error path already throws with the full annotate.
-              sandboxViolationSuffix = extractSandboxViolationSuffix(originalStdout, outputWithSbFailures);
-
-              if (result.preSpawnError) {
-                throw new Error(result.preSpawnError);
-              }
-              if (interpretationResult.isError && !isInterrupt) {
-                // stderr is merged into stdout (merged fd); outputWithSbFailures
-                // already has the full output. Pass '' for stdout to avoid
-                // duplication in getErrorParts() and processBashCommand.
-                throw new ShellError('', outputWithSbFailures, result.code, result.interrupted);
-              }
-              wasInterrupted = result.interrupted;
-            } finally {
-              if (setToolJSX) setToolJSX(null);
-            }
-
-            // Get final string from accumulator
-            stdout = stdoutAccumulator.toString();
-
-            // Large output: the file on disk has more than getMaxOutputLength() bytes.
-            // stdout already contains the first chunk (from getStdout()). Copy the
-            // output file to the tool-results dir so the model can read it via
-            // FileRead. If > 64 MB, truncate after copying.
-            const persisted = await persistLargeOutputFile(result, outputCleanup);
-            persistedOutputPath = persisted.persistedOutputPath;
-            persistedOutputSize = persisted.persistedOutputSize;
-
-            const commandType = input.command.split(' ')[0];
-
-            logEvent('tengu_bash_tool_command_executed', {
-              command_type: commandType as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-              stdout_length: stdout.length,
-              stderr_length: 0,
-              exit_code: result.code,
-              interrupted: wasInterrupted,
+          return withEffectiveCwd(async () => {
+            const toolUseContext = resolveToolUseContext(deps, callCtx);
+            const innerCall = callCtx.innerCall ?? deps.innerCall;
+            // Official 2.1.326 #303 (`aut` / `lut`): if the original command was
+            // checked as sandboxed and a hook/SDK host rewrote it without explicitly
+            // adding `dangerouslyDisableSandbox: true`, keep it in the sandbox.
+            const keepInSandboxSinceCheck = shouldKeepRewrittenCommandInSandbox(callCtx.toolUseId, input);
+            clearSandboxStateAtCheck(callCtx.toolUseId);
+            const effectiveUseSandbox = shouldUseSandbox(input, {
+              disableUnsandboxedCommands: keepInSandboxSinceCheck,
             });
-
-            // Log code indexing tool usage
-            const codeIndexingTool = detectCodeIndexingFromCommand(input.command);
-            if (codeIndexingTool) {
-              logEvent('tengu_code_indexing_tool_used', {
-                tool: codeIndexingTool as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                source: 'cli' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                success: result.code === 0,
-              });
+            if (keepInSandboxSinceCheck && !effectiveUseSandbox) {
+              throw new SandboxPolicyRefusalError(SANDBOX_GONE_SINCE_CHECK_MESSAGE);
+            }
+            const keptInSandboxNote =
+              keepInSandboxSinceCheck && effectiveUseSandbox && !shouldUseSandbox(input) && innerCall !== true
+                ? KEPT_IN_SANDBOX_SINCE_CHECK_NOTE
+                : undefined;
+            const windowsRefusal = getWindowsBashSandboxRefusal();
+            if (windowsRefusal !== null) {
+              throw new SandboxPolicyRefusalError(windowsRefusal);
+            }
+            const policyRefusal = getSandboxPolicyRefusal(effectiveUseSandbox, input.command, false, 'bash');
+            if (policyRefusal !== null) {
+              throw new SandboxPolicyRefusalError(policyRefusal);
             }
 
-            strippedStdout = stripEmptyLines(stdout);
+            const { abortController, onProgress } = callCtx;
+            const { getAppState, setAppState, setToolJSX } = deps;
+            const outputCleanup = createOutputFileCleanup({ get: id => deps.tasks()[id] });
 
-            // Claude Code hints protocol: CLIs/SDKs gated on CLAUDECODE=1 emit a
-            // `<claude-code-hint />` tag to stderr (merged into stdout here). Scan,
-            // record for useClaudeCodeHintRecommendation to surface, then strip
-            // so the model never sees the tag — a zero-token side channel.
-            // Stripping runs unconditionally (subagent output must stay clean too);
-            // only the dialog recording is main-thread-only.
-            const extracted = extractClaudeCodeHints(strippedStdout, input.command);
-            strippedStdout = extracted.stripped;
-            if (isMainThread && extracted.hints.length > 0) {
-              for (const hint of extracted.hints) maybeRecordPluginHint(hint);
+            const stdoutAccumulator = new EndTruncatingAccumulator();
+            let stderrForShellReset = '';
+            let sandboxViolationSuffix = '';
+            let interpretationResult: ReturnType<typeof interpretCommandResult> | undefined;
+
+            let progressCounter = 0;
+            let wasInterrupted = false;
+            let result: ExecResult;
+
+            const isMainThread = !deps.agentId;
+            const preventCwdChanges = !isMainThread;
+            const permissionMode = deps.permissions().mode;
+            const captureEditDiff =
+              isBashEditDiffEnabled(permissionMode) && !input.run_in_background && !input._simulatedSedEdit;
+            const skipGitSwitch = captureEditDiff && isGitStateSwitchCommand(input.command);
+            const editDiffSnapshot =
+              captureEditDiff && !skipGitSwitch
+                ? await consumePrewarmedBashEditDiffSnapshot(getEffectiveCwd(), callCtx.toolUseId)
+                : null;
+            const coordinatorWriteValidation = await validateCoordinatorBashWriteAccess(input.command, deps.agentId);
+            if (!coordinatorWriteValidation.result) {
+              return {
+                data: {
+                  stdout: '',
+                  stderr: `${coordinatorWriteValidation.message}\nExit code 1`,
+                  interrupted: false,
+                },
+              };
             }
 
-            isImage = isImageOutput(strippedStdout);
+            let persistedOutputPath: string | undefined;
+            let persistedOutputSize: number | undefined;
+            let isImage = false;
+            let compressedStdout = '';
+            let strippedStdout = '';
+            let stdout = '';
+            try {
+              try {
+                // Use the new async generator version of runShellCommand
+                const commandGenerator = runShellCommand({
+                  input,
+                  abortController,
+                  // Use the always-shared task channel so async agents' background
+                  // bash tasks are actually registered (and killable on agent exit).
+                  setAppState: deps.setAppStateForTasks ?? setAppState,
+                  getAppState,
+                  setToolJSX,
+                  preventCwdChanges,
+                  isMainThread,
+                  toolUseId: callCtx.toolUseId,
+                  agentId: deps.agentId,
+                  agentContext: (
+                    toolUseContext as {
+                      agentContext?: {
+                        isAsync?: boolean;
+                        isMainSession?: boolean;
+                        agentId?: string;
+                      };
+                    }
+                  ).agentContext,
+                  innerCall,
+                  // densable 2.1.217 VRu/ZRu — pin isolation worktree into shell gates
+                  agentWorktree: toolUseContext.agentWorktree,
+                  keepInSandboxSinceCheck,
+                  immediateProgress: (toolUseContext as { immediateProgress?: boolean }).immediateProgress === true,
+                });
 
-            // Cap image dimensions + size if present (CC-304 — see
-            // resizeShellImageOutput). Scope the decoded buffer so it can be reclaimed
-            // before we build the output Out object.
-            compressedStdout = strippedStdout;
-            if (isImage) {
-              const resized = await resizeShellImageOutput(strippedStdout, result.outputFilePath, persistedOutputSize);
-              if (resized) {
-                compressedStdout = resized;
-              } else {
-                // Parse failed or file too large (e.g. exceeds MAX_IMAGE_FILE_SIZE).
-                // Keep isImage in sync with what we actually send so the UI label stays
-                // accurate — mapToolResultToToolResultBlockParam's defensive
-                // fallthrough will send text, not an image block.
-                isImage = false;
-              }
-            }
-          } finally {
-            await outputCleanup.dispose();
-          }
+                // Official 2.1.331 `Sle` / `xhs` / `tZt` — track foreground sleep/wait
+                // commands after background jobs finish and emit `tengu_bash_wait_after_jobs`.
+                const waitAfterJobsState = deps.toolState?.get(BashWaitAfterJobsState) ?? new BashWaitAfterJobsState();
 
-          const backgroundEndsWithFinalResponse = backgroundShellReapedAtFinalResponse(
-            result.backgroundTaskId,
-            getAgentContext(),
-          )
-            ? (true as const)
-            : undefined;
-          const backgroundCwdHint =
-            result.backgroundTaskId && commandHasAnyCd(input.command)
-              ? `Session cwd remains ${getCwd()}; directory changes made by the backgrounded command do not apply to subsequent commands.`
-              : undefined;
-          if (!result.backgroundTaskId && !wasInterrupted) {
-            await trackBashSingleFileReads(
-              input.command,
-              deps.readFileState,
-              callCtx.signal,
-              result.code,
-              persistedOutputPath !== undefined || isImage ? undefined : compressedStdout,
-              deps.nestedMemoryAttachmentTriggers
-                ? {
-                    triggers: deps.nestedMemoryAttachmentTriggers,
-                    permissions: () => deps.permissions(),
+                // Consume the generator and capture the return value
+                let generatorResult;
+                do {
+                  generatorResult = await commandGenerator.next();
+                  if (!generatorResult.done) {
+                    maybeMoveBashWaitForCompletedJobs({
+                      state: waitAfterJobsState,
+                      toolUseId: callCtx.toolUseId,
+                      agentId: deps.agentId,
+                      getAppState,
+                      setAppState: deps.setAppStateForTasks ?? setAppState,
+                    });
                   }
-                : undefined,
-            );
-          }
+                  if (!generatorResult.done && onProgress) {
+                    const progress = generatorResult.value;
+                    onProgress({
+                      toolUseID: `bash-progress-${progressCounter++}`,
+                      data: {
+                        type: 'bash_progress',
+                        output: progress.output,
+                        fullOutput: progress.fullOutput,
+                        elapsedTimeSeconds: progress.elapsedTimeSeconds,
+                        totalLines: progress.totalLines,
+                        totalBytes: progress.totalBytes,
+                        taskId: progress.taskId,
+                        timeoutMs: progress.timeoutMs,
+                      },
+                    });
+                  }
+                } while (!generatorResult.done);
 
-          const data: Out = {
-            stdout: compressedStdout,
-            stderr: mergeBashStderr(stderrForShellReset, sandboxViolationSuffix, EOL),
-            interrupted: wasInterrupted,
-            isImage,
-            returnCodeInterpretation: interpretationResult?.message,
-            noOutputExpected: isSilentBashCommand(input.command),
-            backgroundTaskId: result.backgroundTaskId,
-            backgroundedByUser: result.backgroundedByUser,
-            assistantAutoBackgrounded: result.assistantAutoBackgrounded,
-            backgroundedToDeliverMessage: result.backgroundedToDeliverMessage,
-            backgroundedByTurnAbort: result.backgroundedByTurnAbort,
-            timedOutAfterMs: result.timedOutAfterMs,
-            backgroundEndsWithFinalResponse,
-            backgroundCwdHint,
-            dangerouslyDisableSandbox:
-              'dangerouslyDisableSandbox' in input
-                ? (input.dangerouslyDisableSandbox as boolean | undefined)
-                : undefined,
-            persistedOutputPath,
-            persistedOutputSize,
-            bashEditDiff: skipGitSwitch
-              ? { files: [], moreFiles: 0, skipped: true }
-              : editDiffSnapshot === 'unavailable'
-                ? { files: [], moreFiles: 0, unavailable: true }
-                : editDiffSnapshot && !wasInterrupted && !result.backgroundTaskId
-                  ? await diffBashEditDiffSnapshot(editDiffSnapshot)
+                // Get the final result from the generator's return value
+                result = generatorResult.value;
+                recordBashWaitAfterJobsSettle(waitAfterJobsState, callCtx.toolUseId, result);
+                outputCleanup.track(result);
+
+                trackGitOperations(input.command, result.code, result.stdout);
+
+                const isInterrupt = result.interrupted && callCtx.signal.reason === 'interrupt';
+
+                // stderr is interleaved in stdout (merged fd) — result.stdout has both
+                stdoutAccumulator.append((result.stdout || '').trimEnd() + EOL);
+
+                // Interpret the command result using semantic rules
+                interpretationResult = interpretCommandResult(input.command, result.code, result.stdout || '', '');
+
+                // Check for git index.lock error (stderr is in stdout now)
+                if (result.stdout && result.stdout.includes(".git/index.lock': File exists")) {
+                  logEvent('tengu_git_index_lock_error', {});
+                }
+
+                if (interpretationResult.isError && !isInterrupt) {
+                  // Only add exit code if it's actually an error
+                  if (result.code !== 0) {
+                    stdoutAccumulator.append(`Exit code ${result.code}`);
+                  }
+                }
+
+                if (!preventCwdChanges) {
+                  if (resetCwdIfOutsideProject(deps.permissions())) {
+                    stderrForShellReset = stdErrAppendShellResetMessage('');
+                  }
+                }
+
+                // Annotate output with sandbox violations if any (stderr is in stdout)
+                const originalStdout = result.stdout || '';
+                const baseOutputWithSbFailures = SandboxManager.annotateStderrWithSandboxFailures(
+                  input.command,
+                  originalStdout,
+                );
+                // Official 2.1.325 #2261 (`XLo`): when a sandboxed git command hits
+                // sandbox-protected read-only paths (e.g. `.claude/`), append a note
+                // so Claude warns the user and avoids re-running outside the sandbox.
+                const sandboxGitNote =
+                  shouldUseSandbox(input) && SandboxManager.isSandboxingEnabled()
+                    ? getSandboxedGitProtectedFileNote(originalStdout, result.code)
+                    : undefined;
+                const extraSandboxNotes = [sandboxGitNote, keptInSandboxNote].filter(Boolean).join('\n');
+                const outputWithSbFailures = extraSandboxNotes
+                  ? `${baseOutputWithSbFailures}${baseOutputWithSbFailures && !baseOutputWithSbFailures.endsWith('\n') ? '\n' : ''}${extraSandboxNotes}`
+                  : baseOutputWithSbFailures;
+                // densable 2.1.243 #35: keep the appended <sandbox_violations> (and
+                // #2261 sandbox git note) on success (exit 0) — error path already throws with the full annotate.
+                sandboxViolationSuffix = extractSandboxViolationSuffix(originalStdout, outputWithSbFailures);
+
+                if (result.preSpawnError) {
+                  throw new Error(result.preSpawnError);
+                }
+                if (interpretationResult.isError && !isInterrupt) {
+                  // stderr is merged into stdout (merged fd); outputWithSbFailures
+                  // already has the full output. Pass '' for stdout to avoid
+                  // duplication in getErrorParts() and processBashCommand.
+                  throw new ShellError('', outputWithSbFailures, result.code, result.interrupted);
+                }
+                wasInterrupted = result.interrupted;
+              } finally {
+                if (setToolJSX) setToolJSX(null);
+              }
+
+              // Get final string from accumulator
+              stdout = stdoutAccumulator.toString();
+
+              // Large output: the file on disk has more than getMaxOutputLength() bytes.
+              // stdout already contains the first chunk (from getStdout()). Copy the
+              // output file to the tool-results dir so the model can read it via
+              // FileRead. If > 64 MB, truncate after copying.
+              const persisted = await persistLargeOutputFile(result, outputCleanup);
+              persistedOutputPath = persisted.persistedOutputPath;
+              persistedOutputSize = persisted.persistedOutputSize;
+
+              const commandType = input.command.split(' ')[0];
+
+              logEvent('tengu_bash_tool_command_executed', {
+                command_type: commandType as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                stdout_length: stdout.length,
+                stderr_length: 0,
+                exit_code: result.code,
+                interrupted: wasInterrupted,
+              });
+
+              // Log code indexing tool usage
+              const codeIndexingTool = detectCodeIndexingFromCommand(input.command);
+              if (codeIndexingTool) {
+                logEvent('tengu_code_indexing_tool_used', {
+                  tool: codeIndexingTool as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                  source: 'cli' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                  success: result.code === 0,
+                });
+              }
+
+              strippedStdout = stripEmptyLines(stdout);
+
+              // Claude Code hints protocol: CLIs/SDKs gated on CLAUDECODE=1 emit a
+              // `<claude-code-hint />` tag to stderr (merged into stdout here). Scan,
+              // record for useClaudeCodeHintRecommendation to surface, then strip
+              // so the model never sees the tag — a zero-token side channel.
+              // Stripping runs unconditionally (subagent output must stay clean too);
+              // only the dialog recording is main-thread-only.
+              const extracted = extractClaudeCodeHints(strippedStdout, input.command);
+              strippedStdout = extracted.stripped;
+              if (isMainThread && extracted.hints.length > 0) {
+                for (const hint of extracted.hints) maybeRecordPluginHint(hint);
+              }
+
+              isImage = isImageOutput(strippedStdout);
+
+              // Cap image dimensions + size if present (CC-304 — see
+              // resizeShellImageOutput). Scope the decoded buffer so it can be reclaimed
+              // before we build the output Out object.
+              compressedStdout = strippedStdout;
+              if (isImage) {
+                const resized = await resizeShellImageOutput(
+                  strippedStdout,
+                  result.outputFilePath,
+                  persistedOutputSize,
+                );
+                if (resized) {
+                  compressedStdout = resized;
+                } else {
+                  // Parse failed or file too large (e.g. exceeds MAX_IMAGE_FILE_SIZE).
+                  // Keep isImage in sync with what we actually send so the UI label stays
+                  // accurate — mapToolResultToToolResultBlockParam's defensive
+                  // fallthrough will send text, not an image block.
+                  isImage = false;
+                }
+              }
+            } finally {
+              await outputCleanup.dispose();
+            }
+
+            const backgroundEndsWithFinalResponse = backgroundShellReapedAtFinalResponse(
+              result.backgroundTaskId,
+              getAgentContext(),
+            )
+              ? (true as const)
+              : undefined;
+            const backgroundCwdHint =
+              result.backgroundTaskId && commandHasAnyCd(input.command)
+                ? `Session cwd remains ${getEffectiveCwd()}; directory changes made by the backgrounded command do not apply to subsequent commands.`
+                : undefined;
+            if (!result.backgroundTaskId && !wasInterrupted) {
+              await trackBashSingleFileReads(
+                input.command,
+                deps.readFileState,
+                callCtx.signal,
+                result.code,
+                persistedOutputPath !== undefined || isImage ? undefined : compressedStdout,
+                deps.nestedMemoryAttachmentTriggers
+                  ? {
+                      triggers: deps.nestedMemoryAttachmentTriggers,
+                      permissions: () => deps.permissions(),
+                    }
                   : undefined,
-          };
+              );
+            }
 
-          return {
-            data,
-          };
+            const data: Out = {
+              stdout: compressedStdout,
+              stderr: mergeBashStderr(stderrForShellReset, sandboxViolationSuffix, EOL),
+              interrupted: wasInterrupted,
+              isImage,
+              returnCodeInterpretation: interpretationResult?.message,
+              noOutputExpected: isSilentBashCommand(input.command),
+              backgroundTaskId: result.backgroundTaskId,
+              backgroundedByUser: result.backgroundedByUser,
+              assistantAutoBackgrounded: result.assistantAutoBackgrounded,
+              backgroundedToDeliverMessage: result.backgroundedToDeliverMessage,
+              backgroundedByTurnAbort: result.backgroundedByTurnAbort,
+              timedOutAfterMs: result.timedOutAfterMs,
+              backgroundEndsWithFinalResponse,
+              backgroundCwdHint,
+              dangerouslyDisableSandbox:
+                'dangerouslyDisableSandbox' in input
+                  ? (input.dangerouslyDisableSandbox as boolean | undefined)
+                  : undefined,
+              persistedOutputPath,
+              persistedOutputSize,
+              bashEditDiff: skipGitSwitch
+                ? { files: [], moreFiles: 0, skipped: true }
+                : editDiffSnapshot === 'unavailable'
+                  ? { files: [], moreFiles: 0, unavailable: true }
+                  : editDiffSnapshot && !wasInterrupted && !result.backgroundTaskId
+                    ? await diffBashEditDiffSnapshot(editDiffSnapshot)
+                    : undefined,
+            };
+
+            return {
+              data,
+            };
+          });
         },
       };
     },

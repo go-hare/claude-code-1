@@ -8,7 +8,7 @@ import {
   type ToolResult,
   type ValidationResult,
 } from 'src/Tool.js'
-import { getCwd } from 'src/utils/cwd.js'
+import { getCwd, runWithCwd } from 'src/utils/cwd.js'
 import { isENOENT } from 'src/utils/errors.js'
 import { FILE_NOT_FOUND_CWD_NOTE, suggestPathUnderCwd } from 'src/utils/file.js'
 import { getFsImplementation } from 'src/utils/fsOperations.js'
@@ -115,6 +115,13 @@ export const GlobTool = buildTool({
     return filenames.join('\n')
   },
   create(deps: ToolDeps) {
+    const getEffectiveCwd = (): string => deps.cwd?.() ?? getCwd()
+    const getEffectivePath = (path: string | undefined): string => {
+      if (isNativeToolDisabledInThisProcess(GLOB_TOOL_NAME, deps.session)) {
+        return path ?? ''
+      }
+      return path ? expandPath(path, getEffectiveCwd()) : getEffectiveCwd()
+    }
     return {
       async validateInput(input): Promise<ValidationResult> {
         // densable BT() && xd(n) — named host is not forwarded (errorCode 3)
@@ -124,7 +131,8 @@ export const GlobTool = buildTool({
         // If path is provided, validate that it exists and is a directory
         if (path) {
           const fs = getFsImplementation()
-          const absolutePath = expandPath(path)
+          const effectiveCwd = getEffectiveCwd()
+          const absolutePath = expandPath(path, effectiveCwd)
 
           // SECURITY: Skip filesystem operations for UNC paths to prevent NTLM credential leaks.
           if (
@@ -139,8 +147,12 @@ export const GlobTool = buildTool({
             stats = await fs.stat(absolutePath)
           } catch (e: unknown) {
             if (isENOENT(e)) {
-              const cwdSuggestion = await suggestPathUnderCwd(absolutePath)
-              let message = `Directory does not exist: ${path}. ${FILE_NOT_FOUND_CWD_NOTE} ${getCwd()}.`
+              const cwdSuggestion = await (deps.cwd
+                ? runWithCwd(effectiveCwd, () =>
+                    suggestPathUnderCwd(absolutePath),
+                  )
+                : suggestPathUnderCwd(absolutePath))
+              let message = `Directory does not exist: ${path}. ${FILE_NOT_FOUND_CWD_NOTE} ${effectiveCwd}.`
               if (cwdSuggestion) {
                 message += ` Did you mean ${cwdSuggestion}?`
               }
@@ -165,25 +177,36 @@ export const GlobTool = buildTool({
         return { result: true }
       },
       async checkPermissions(input): Promise<PermissionDecision> {
-        noteApprovedFileToolPath(GlobTool.getPath(input))
+        const resolvedPath = getEffectivePath(input.path)
+        noteApprovedFileToolPath(resolvedPath)
         if (isAbsolute(input.pattern)) {
           const { baseDir } = extractGlobBaseDirectory(input.pattern)
           if (baseDir) noteApprovedFileToolPath(baseDir)
         }
-        return checkReadPermissionForTool(GlobTool, input, deps.permissions())
+        const resolvedInput = deps.cwd
+          ? { ...input, path: resolvedPath }
+          : input
+        return checkReadPermissionForTool(
+          GlobTool,
+          resolvedInput,
+          deps.permissions(),
+        )
       },
       async call(input, callCtx): Promise<ToolResult<Output>> {
         const start = Date.now()
         const limit = callCtx.globLimits?.maxResults ?? 100
+        const effectiveCwd = getEffectiveCwd()
         const { files, truncated } = await glob(
           input.pattern,
-          GlobTool.getPath(input),
+          getEffectivePath(input.path),
           { limit, offset: 0 },
           callCtx.signal,
           deps.permissions(),
         )
         // Relativize paths under cwd to save tokens (same as GrepTool)
-        const filenames = files.map(toRelativePath)
+        const filenames = deps.cwd
+          ? runWithCwd(effectiveCwd, () => files.map(toRelativePath))
+          : files.map(toRelativePath)
         const output: Output = {
           filenames,
           durationMs: Date.now() - start,

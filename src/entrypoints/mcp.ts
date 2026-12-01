@@ -32,8 +32,9 @@ import {
   createAbortErrorReason,
   createDetachableChildAbortController,
 } from '../utils/abortController.js'
+import { pwd, runWithCwd } from '../utils/cwd.js'
 import { logForDebugging } from '../utils/debug.js'
-import { errorMessage } from '../utils/errors.js'
+import { errorMessage, isAbortError } from '../utils/errors.js'
 import { createFileStateCacheWithSizeLimit } from '../utils/fileStateCache.js'
 import {
   isAgentHooksOriginTrusted,
@@ -48,6 +49,11 @@ import {
   hasPermissionsToUseTool,
 } from '../utils/permissions/permissions.js'
 import { loadAllPermissionRulesFromDisk } from '../utils/permissions/permissionsLoader.js'
+import {
+  getActiveSessionFromAls,
+  hasActiveSessionAls,
+  isSharedBackend,
+} from '../utils/sessionHost.js'
 import { settingsChangeDetector } from '../utils/settings/changeDetector.js'
 import { onRemoteSettingsLoadStatusChanged } from '../utils/settings/remoteSettingsState.js'
 import { getInitialSettings } from '../utils/settings/settings.js'
@@ -385,6 +391,7 @@ export type McpServeToolDispatcher = {
     },
     options?: {
       signal?: AbortSignal
+      sessionId?: string
       sendNotification?: (
         notification: McpProgressNotification,
       ) => Promise<void>
@@ -398,12 +405,14 @@ export type McpServeToolDispatcher = {
     },
     options?: {
       signal?: AbortSignal
+      sessionId?: string
     },
   ) => Promise<Record<string, unknown>>
   handleJsonRpc: (
     request: JsonRpcRequest,
     options?: {
       signal?: AbortSignal
+      sessionId?: string
       sendNotification?: (
         notification: McpProgressNotification,
       ) => Promise<void>
@@ -431,17 +440,11 @@ function extractProgressToken(meta: unknown): string | number | undefined {
     : undefined
 }
 
-function extractToolUseId(meta: unknown): string | undefined {
-  if (
-    typeof meta !== 'object' ||
-    meta === null ||
-    !('claudecode/toolUseId' in meta)
-  ) {
+function extractMetaIdentifier(meta: unknown, key: string): string | undefined {
+  if (typeof meta !== 'object' || meta === null || !(key in meta)) {
     return undefined
   }
-  const raw = (meta as { 'claudecode/toolUseId'?: unknown })[
-    'claudecode/toolUseId'
-  ]
+  const raw = (meta as Record<string, unknown>)[key]
   if (
     typeof raw === 'string' &&
     raw.trim().length > 0 &&
@@ -450,6 +453,46 @@ function extractToolUseId(meta: unknown): string | undefined {
     return raw
   }
   return undefined
+}
+
+function extractToolUseId(meta: unknown): string | undefined {
+  return extractMetaIdentifier(meta, 'claudecode/toolUseId')
+}
+
+function extractSessionScopeKey(
+  meta: unknown,
+  explicitSessionId?: string,
+): string | undefined {
+  if (
+    typeof explicitSessionId === 'string' &&
+    explicitSessionId.trim().length > 0 &&
+    explicitSessionId.length <= MAX_TOOL_USE_ID_LENGTH
+  ) {
+    return `session:${explicitSessionId}`
+  }
+  const metaSessionId = extractMetaIdentifier(meta, 'claudecode/sessionId')
+  if (metaSessionId !== undefined) {
+    return `session:${metaSessionId}`
+  }
+  const metaAgentId = extractMetaIdentifier(meta, 'claudecode/agentId')
+  if (metaAgentId !== undefined) {
+    return `agent:${metaAgentId}`
+  }
+  if (hasActiveSessionAls()) {
+    const activeSession = getActiveSessionFromAls()
+    if (activeSession?.root?.id) {
+      return `als:${activeSession.root.id}`
+    }
+  }
+  return undefined
+}
+
+const MAX_MCP_SESSION_SCOPES = 64
+
+type McpSessionScope = {
+  readFileState: ReturnType<typeof createFileStateCacheWithSizeLimit>
+  toolState: ToolStateSlots
+  cwd: string
 }
 
 /**
@@ -473,11 +516,41 @@ export function createMcpServeDispatcher(
   // Use size-limited LRU cache for readFileState to prevent unbounded memory growth
   // 100 files and 25MB limit should be sufficient for MCP server operations
   const READ_FILE_STATE_CACHE_SIZE = 100
-  const readFileStateCache = createFileStateCacheWithSizeLimit(
-    READ_FILE_STATE_CACHE_SIZE,
-  )
-  const toolState = new ToolStateSlots()
-  setCwd(cwd)
+  const createSessionScope = (): McpSessionScope => ({
+    readFileState: createFileStateCacheWithSizeLimit(
+      READ_FILE_STATE_CACHE_SIZE,
+    ),
+    toolState: new ToolStateSlots(),
+    cwd,
+  })
+  const defaultScope = createSessionScope()
+  const sessionScopes = new Map<string, McpSessionScope>()
+  const resolveSessionScope = (scopeKey?: string): McpSessionScope => {
+    if (scopeKey === undefined) {
+      return defaultScope
+    }
+    const existing = sessionScopes.get(scopeKey)
+    if (existing !== undefined) {
+      sessionScopes.delete(scopeKey)
+      sessionScopes.set(scopeKey, existing)
+      return existing
+    }
+    const created = createSessionScope()
+    sessionScopes.set(scopeKey, created)
+    if (sessionScopes.size > MAX_MCP_SESSION_SCOPES) {
+      const oldest = sessionScopes.keys().next()
+      if (!oldest.done) {
+        sessionScopes.delete(oldest.value)
+      }
+    }
+    return created
+  }
+  // Only mutate process-global cwd for standalone single-session `mcp serve`.
+  // When session isolation / shared backend is active, per-call `runWithCwd`
+  // scopes cwd without clobbering sibling sessions or the host process.
+  if (!hasActiveSessionAls() && !isSharedBackend()) {
+    setCwd(cwd)
+  }
   // Official 2.1.302 #924: `claude mcp serve` never offers fork subagents.
   disableForkSubagent()
   // Official 2.1.326 #304: `claude mcp serve` ignores `sandbox.excludedCommands`.
@@ -516,201 +589,6 @@ export function createMcpServeDispatcher(
       ? opts.getToolsOverride()
       : getTools(getEmptyToolPermissionContext())
 
-  const buildToolUseContext = (
-    tools: Tools,
-    abortController: AbortController,
-    extra?: {
-      toolUseId?: string
-      forRemoteExecution?: boolean
-      toolPermissionContext?: ToolPermissionContext
-    },
-  ): ToolUseContext => ({
-    abortController,
-    options: {
-      commands: MCP_COMMANDS,
-      tools,
-      mainLoopModel: getMainLoopModel(),
-      // densable Vm: MCP tools/call host thinkingConfig {type:"disabled",mechanical:!0}
-      thinkingConfig: { type: 'disabled', mechanical: true },
-      mcpClients: [],
-      mcpResources: {},
-      isNonInteractiveSession: true,
-      debug,
-      verbose,
-      agentDefinitions,
-    },
-    getAppState: () => {
-      const base = getDefaultAppState()
-      if (extra?.toolPermissionContext === undefined) {
-        return base
-      }
-      return {
-        ...base,
-        toolPermissionContext: extra.toolPermissionContext,
-      }
-    },
-    setAppState: () => {},
-    // densable y8r no-ops for MCP-exported tool path (no session UI)
-    setToolPermissionContext: () => {},
-    setSessionToolPermissionContext: () => {},
-    messages: [],
-    readFileState: readFileStateCache,
-    toolState,
-    setInProgressToolUseIDs: () => {},
-    setResponseLength: () => {},
-    updateFileHistoryState: () => {},
-    storageV5: persist.storageV5,
-    credentials: persist.credentials,
-    ...(extra?.toolUseId !== undefined ? { toolUseId: extra.toolUseId } : {}),
-    ...(extra?.forRemoteExecution !== undefined
-      ? { forRemoteExecution: extra.forRemoteExecution }
-      : {}),
-  })
-
-  const listTools: McpServeToolDispatcher['listTools'] = async () => {
-    await agentDefinitionsReady
-    // TODO: Also re-expose any MCP tools
-    const toolPermissionContext = getEmptyToolPermissionContext()
-    const tools = resolveServedTools()
-    const listed = await Promise.all(
-      tools.map(async tool => {
-        let outputSchema: McpToolOutputSchema | undefined
-        if (tool.outputSchema) {
-          const convertedSchema = zodToJsonSchema(tool.outputSchema)
-          // MCP SDK requires outputSchema to have type: "object" at root level
-          // Skip schemas with anyOf/oneOf at root (from z.union, z.discriminatedUnion, etc.)
-          // See: https://github.com/anthropics/claude-code/issues/8014
-          if (
-            typeof convertedSchema === 'object' &&
-            convertedSchema !== null &&
-            'type' in convertedSchema &&
-            convertedSchema.type === 'object'
-          ) {
-            outputSchema = convertedSchema as McpToolOutputSchema
-          }
-        }
-        const inputSchema = zodToJsonSchema(
-          tool.inputSchema,
-        ) as McpToolInputSchema
-        // densable/v2 wire: root must be object (zodToJsonSchema may widen)
-        inputSchema.type = 'object'
-        return {
-          name: tool.name,
-          description: await tool.prompt({
-            getToolPermissionContext: async () => toolPermissionContext,
-            tools,
-            agents: agentDefinitions.activeAgents,
-          }),
-          inputSchema,
-          ...(outputSchema ? { outputSchema } : {}),
-        }
-      }),
-    )
-    // Nested property schemas stay structural; boundary via listToolsResult.
-    return listToolsResult(listed)
-  }
-
-  const callTool: McpServeToolDispatcher['callTool'] = async (
-    params,
-    callOpts,
-  ): Promise<CallToolResult> => {
-    await agentDefinitionsReady
-    const name = params.name ?? ''
-    const args = params.arguments
-    const tools = resolveServedTools()
-    const tool = findToolByName(tools, name)
-    if (!tool) {
-      throw new JsonRpcInvalidParamsError(`Tool ${name} not found`)
-    }
-
-    const progressToken = extractProgressToken(params._meta)
-    const { abortController, detach } = createLinkedMcpCallAbortController(
-      serverAbortController,
-      callOpts?.signal,
-    )
-    const toolUseId = extractToolUseId(params._meta) ?? randomUUID()
-    const toolUseContext = buildToolUseContext(tools, abortController, {
-      toolUseId,
-    })
-
-    let heartbeat: McpProgressHeartbeat | undefined
-    // densable main loop (toolExecution): coerceInput → safeParse → validateInput → call.
-    // Same path for MCP-exported built-ins — no invent gateway, no args as never.
-    try {
-      if (!tool.isEnabled()) {
-        throw new Error(`Tool ${name} is not enabled`)
-      }
-      let parseTarget: unknown = args ?? {}
-      if (tool.coerceInput) {
-        const coerced = tool.coerceInput(parseTarget)
-        if (coerced !== null) {
-          parseTarget = coerced.input
-        }
-      }
-      const parsedInput = tool.inputSchema.safeParse(parseTarget)
-      if (!parsedInput.success) {
-        throw new Error(
-          `Tool ${name} input is invalid: ${formatZodValidationError(name, parsedInput.error)}`,
-        )
-      }
-      const validationResult = await tool.validateInput?.(
-        parsedInput.data,
-        toolUseContext,
-      )
-      if (validationResult && !validationResult.result) {
-        throw new Error(
-          `Tool ${name} input is invalid: ${'message' in validationResult ? validationResult.message : String(validationResult)}`,
-        )
-      }
-
-      if (callOpts?.sendNotification) {
-        heartbeat = startMcpProgressHeartbeat(
-          progressToken,
-          callOpts.sendNotification,
-          opts.progressHeartbeatIntervalMs ??
-            MCP_PROGRESS_HEARTBEAT_INTERVAL_MS,
-        )
-      }
-
-      const finalResult = await tool.call(
-        parsedInput.data,
-        toolUseContext,
-        hasPermissionsToUseTool,
-        createAssistantMessage({
-          content: [],
-        }),
-      )
-
-      return await finalizeMcpCallToolResult(
-        tool,
-        finalResult,
-        resultFormat,
-        toolUseId,
-        params._meta,
-        abortController.signal,
-      )
-    } catch (error) {
-      logError(error)
-
-      const parts =
-        error instanceof Error ? getErrorParts(error) : [String(error)]
-      const errorText = parts.filter(Boolean).join('\n').trim() || 'Error'
-
-      return {
-        isError: true,
-        content: [
-          {
-            type: 'text',
-            text: errorText,
-          },
-        ],
-      }
-    } finally {
-      heartbeat?.stop()
-      detach()
-    }
-  }
-
   const resolveEffectivePermissionContext = ():
     | { loaded: true; context: ToolPermissionContext }
     | { loaded: false } => {
@@ -741,67 +619,328 @@ export function createMcpServeDispatcher(
     }
   }
 
+  const buildToolUseContext = (
+    tools: Tools,
+    abortController: AbortController,
+    extra?: {
+      toolUseId?: string
+      forRemoteExecution?: boolean
+      toolPermissionContext?: ToolPermissionContext
+      scope?: McpSessionScope
+    },
+  ): ToolUseContext => {
+    const scope = extra?.scope ?? defaultScope
+    return {
+      abortController,
+      options: {
+        commands: MCP_COMMANDS,
+        tools,
+        mainLoopModel: getMainLoopModel(),
+        // densable Vm: MCP tools/call host thinkingConfig {type:"disabled",mechanical:!0}
+        thinkingConfig: { type: 'disabled', mechanical: true },
+        mcpClients: [],
+        mcpResources: {},
+        isNonInteractiveSession: true,
+        debug,
+        verbose,
+        agentDefinitions,
+      },
+      getAppState: () => {
+        const base = getDefaultAppState()
+        if (extra?.toolPermissionContext === undefined) {
+          return base
+        }
+        return {
+          ...base,
+          toolPermissionContext: extra.toolPermissionContext,
+        }
+      },
+      setAppState: () => {},
+      // densable y8r no-ops for MCP-exported tool path (no session UI)
+      setToolPermissionContext: () => {},
+      setSessionToolPermissionContext: () => {},
+      messages: [],
+      readFileState: scope.readFileState,
+      toolState: scope.toolState,
+      setInProgressToolUseIDs: () => {},
+      setResponseLength: () => {},
+      updateFileHistoryState: () => {},
+      storageV5: persist.storageV5,
+      credentials: persist.credentials,
+      ...(extra?.toolUseId !== undefined ? { toolUseId: extra.toolUseId } : {}),
+      ...(extra?.forRemoteExecution !== undefined
+        ? { forRemoteExecution: extra.forRemoteExecution }
+        : {}),
+    }
+  }
+
+  const listTools: McpServeToolDispatcher['listTools'] = async () =>
+    runWithCwd(cwd, async () => {
+      await agentDefinitionsReady
+      // TODO: Also re-expose any MCP tools
+      const effectivePerms = resolveEffectivePermissionContext()
+      const toolPermissionContext = effectivePerms.loaded
+        ? effectivePerms.context
+        : getEmptyToolPermissionContext()
+      const tools = resolveServedTools()
+      const listed = await Promise.all(
+        tools.map(async tool => {
+          let outputSchema: McpToolOutputSchema | undefined
+          if (tool.outputSchema) {
+            const convertedSchema = zodToJsonSchema(tool.outputSchema)
+            // MCP SDK requires outputSchema to have type: "object" at root level
+            // Skip schemas with anyOf/oneOf at root (from z.union, z.discriminatedUnion, etc.)
+            // See: https://github.com/anthropics/claude-code/issues/8014
+            if (
+              typeof convertedSchema === 'object' &&
+              convertedSchema !== null &&
+              'type' in convertedSchema &&
+              convertedSchema.type === 'object'
+            ) {
+              outputSchema = convertedSchema as McpToolOutputSchema
+            }
+          }
+          const inputSchema = zodToJsonSchema(
+            tool.inputSchema,
+          ) as McpToolInputSchema
+          // densable/v2 wire: root must be object (zodToJsonSchema may widen)
+          inputSchema.type = 'object'
+          return {
+            name: tool.name,
+            description: await tool.prompt({
+              getToolPermissionContext: async () => toolPermissionContext,
+              tools,
+              agents: agentDefinitions.activeAgents,
+            }),
+            inputSchema,
+            ...(outputSchema ? { outputSchema } : {}),
+          }
+        }),
+      )
+      // Nested property schemas stay structural; boundary via listToolsResult.
+      return listToolsResult(listed)
+    })
+
+  const callTool: McpServeToolDispatcher['callTool'] = async (
+    params,
+    callOpts,
+  ): Promise<CallToolResult> => {
+    const scope = resolveSessionScope(
+      extractSessionScopeKey(params._meta, callOpts?.sessionId),
+    )
+    return runWithCwd(scope.cwd, async () => {
+      await agentDefinitionsReady
+      const name = params.name ?? ''
+      const args = params.arguments
+      const tools = resolveServedTools()
+      const tool = findToolByName(tools, name)
+      if (!tool) {
+        throw new JsonRpcInvalidParamsError(`Tool ${name} not found`)
+      }
+
+      const progressToken = extractProgressToken(params._meta)
+      const { abortController, detach } = createLinkedMcpCallAbortController(
+        serverAbortController,
+        callOpts?.signal,
+      )
+      const toolUseId = extractToolUseId(params._meta) ?? randomUUID()
+      const effectivePerms = resolveEffectivePermissionContext()
+      const toolUseContext = buildToolUseContext(tools, abortController, {
+        toolUseId,
+        scope,
+        ...(effectivePerms.loaded
+          ? { toolPermissionContext: effectivePerms.context }
+          : {}),
+      })
+
+      let heartbeat: McpProgressHeartbeat | undefined
+      // densable main loop (toolExecution): coerceInput → safeParse → validateInput → call.
+      // Same path for MCP-exported built-ins — no invent gateway, no args as never.
+      try {
+        if (!tool.isEnabled()) {
+          throw new Error(`Tool ${name} is not enabled`)
+        }
+        let parseTarget: unknown = args ?? {}
+        if (tool.coerceInput) {
+          const coerced = tool.coerceInput(parseTarget)
+          if (coerced !== null) {
+            parseTarget = coerced.input
+          }
+        }
+        const parsedInput = tool.inputSchema.safeParse(parseTarget)
+        if (!parsedInput.success) {
+          throw new Error(
+            `Tool ${name} input is invalid: ${formatZodValidationError(name, parsedInput.error)}`,
+          )
+        }
+        const validationResult = await tool.validateInput?.(
+          parsedInput.data,
+          toolUseContext,
+        )
+        if (validationResult && !validationResult.result) {
+          throw new Error(
+            `Tool ${name} input is invalid: ${'message' in validationResult ? validationResult.message : String(validationResult)}`,
+          )
+        }
+
+        // Enforce worker-side permission deny rules so remote callers cannot
+        // bypass worker/policy deny rules by invoking tools/call directly.
+        if (effectivePerms.loaded) {
+          const permDecision = await hasPermissionsToUseTool(
+            tool,
+            parsedInput.data,
+            toolUseContext,
+            createAssistantMessage({ content: [] }),
+            toolUseId,
+          )
+          if (permDecision.behavior === 'deny') {
+            const deniedErr = new Error(
+              permDecision.message ||
+                `Permission to use ${name} has been denied.`,
+            ) as Error & { code?: string }
+            deniedErr.code = 'PERMISSION_DENIED'
+            throw deniedErr
+          }
+        }
+
+        if (callOpts?.sendNotification) {
+          heartbeat = startMcpProgressHeartbeat(
+            progressToken,
+            callOpts.sendNotification,
+            opts.progressHeartbeatIntervalMs ??
+              MCP_PROGRESS_HEARTBEAT_INTERVAL_MS,
+          )
+        }
+
+        const finalResult = await tool.call(
+          parsedInput.data,
+          toolUseContext,
+          hasPermissionsToUseTool,
+          createAssistantMessage({
+            content: [],
+          }),
+        )
+
+        return await finalizeMcpCallToolResult(
+          tool,
+          finalResult,
+          resultFormat,
+          toolUseId,
+          params._meta,
+          abortController.signal,
+        )
+      } catch (error) {
+        logError(error)
+
+        const parts =
+          error instanceof Error ? getErrorParts(error) : [String(error)]
+        const errorText = parts.filter(Boolean).join('\n').trim() || 'Error'
+        const errorCode =
+          typeof error === 'object' &&
+          error !== null &&
+          'code' in error &&
+          typeof (error as { code?: unknown }).code === 'string'
+            ? (error as { code: string }).code
+            : undefined
+        const errorName =
+          error instanceof Error && error.name ? error.name : undefined
+        const isInterrupt =
+          isAbortError(error) || abortController.signal.aborted
+        const errorMeta: Record<string, unknown> = {
+          ...(errorCode !== undefined
+            ? { 'claudecode/errorCode': errorCode }
+            : {}),
+          ...(errorName !== undefined
+            ? { 'claudecode/errorName': errorName }
+            : {}),
+          ...(isInterrupt ? { 'claudecode/isInterrupt': true } : {}),
+        }
+
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: errorText,
+            },
+          ],
+          ...(Object.keys(errorMeta).length > 0 ? { _meta: errorMeta } : {}),
+        }
+      } finally {
+        scope.cwd = pwd()
+        heartbeat?.stop()
+        detach()
+      }
+    })
+  }
+
   const checkPermissions: McpServeToolDispatcher['checkPermissions'] = async (
     params,
     callOpts,
   ) => {
-    await agentDefinitionsReady
-    const name = params.name ?? ''
-    const tools = resolveServedTools()
-    const tool = findToolByName(tools, name)
-    if (!tool) {
-      throw new JsonRpcInvalidParamsError(`Tool ${name} not found`)
-    }
-    const toolUseId = params.toolUseId ?? randomUUID()
-    const { abortController, detach } = createLinkedMcpCallAbortController(
-      serverAbortController,
-      callOpts?.signal,
+    const scope = resolveSessionScope(
+      extractSessionScopeKey(undefined, callOpts?.sessionId),
     )
-    try {
-      if (!tool.isEnabled()) {
-        return {
-          behavior: 'deny',
-          message: `Tool ${name} is not enabled`,
-        }
+    return runWithCwd(scope.cwd, async () => {
+      await agentDefinitionsReady
+      const name = params.name ?? ''
+      const tools = resolveServedTools()
+      const tool = findToolByName(tools, name)
+      if (!tool) {
+        throw new JsonRpcInvalidParamsError(`Tool ${name} not found`)
       }
-
-      let parseTarget: unknown = params.arguments ?? {}
-      if (tool.coerceInput) {
-        const coerced = tool.coerceInput(parseTarget)
-        if (coerced !== null) {
-          parseTarget = coerced.input
-        }
-      }
-      const parsedInput = tool.inputSchema.safeParse(parseTarget)
-      if (!parsedInput.success) {
-        return {
-          behavior: 'deny',
-          message: `Tool ${name} input is invalid: ${formatZodValidationError(name, parsedInput.error)}`,
-        }
-      }
-
-      const effectivePerms = resolveEffectivePermissionContext()
-      if (!effectivePerms.loaded) {
-        return { doesNotDecide: true }
-      }
-
-      const toolUseContext = buildToolUseContext(tools, abortController, {
-        toolUseId,
-        forRemoteExecution: true,
-        toolPermissionContext: effectivePerms.context,
-      })
-
-      const decision = await hasPermissionsToUseTool(
-        tool,
-        parsedInput.data,
-        toolUseContext,
-        createAssistantMessage({ content: [] }),
-        toolUseId,
+      const toolUseId = params.toolUseId ?? randomUUID()
+      const { abortController, detach } = createLinkedMcpCallAbortController(
+        serverAbortController,
+        callOpts?.signal,
       )
-      return decision as unknown as Record<string, unknown>
-    } finally {
-      detach()
-    }
+      try {
+        if (!tool.isEnabled()) {
+          return {
+            behavior: 'deny',
+            message: `Tool ${name} is not enabled`,
+          }
+        }
+
+        let parseTarget: unknown = params.arguments ?? {}
+        if (tool.coerceInput) {
+          const coerced = tool.coerceInput(parseTarget)
+          if (coerced !== null) {
+            parseTarget = coerced.input
+          }
+        }
+        const parsedInput = tool.inputSchema.safeParse(parseTarget)
+        if (!parsedInput.success) {
+          return {
+            behavior: 'deny',
+            message: `Tool ${name} input is invalid: ${formatZodValidationError(name, parsedInput.error)}`,
+          }
+        }
+
+        const effectivePerms = resolveEffectivePermissionContext()
+        if (!effectivePerms.loaded) {
+          return { doesNotDecide: true }
+        }
+
+        const toolUseContext = buildToolUseContext(tools, abortController, {
+          toolUseId,
+          forRemoteExecution: true,
+          toolPermissionContext: effectivePerms.context,
+          scope,
+        })
+
+        const decision = await hasPermissionsToUseTool(
+          tool,
+          parsedInput.data,
+          toolUseContext,
+          createAssistantMessage({ content: [] }),
+          toolUseId,
+        )
+        return decision as unknown as Record<string, unknown>
+      } finally {
+        detach()
+      }
+    })
   }
 
   const handleJsonRpc: McpServeToolDispatcher['handleJsonRpc'] = async (
@@ -918,7 +1057,7 @@ export function createMcpServeDispatcher(
                   ? params.toolUseId
                   : undefined,
             },
-            { signal: callOpts?.signal },
+            { signal: callOpts?.signal, sessionId: callOpts?.sessionId },
           )
           return {
             jsonrpc: '2.0',
@@ -955,6 +1094,7 @@ export function createMcpServeDispatcher(
   const dispose = (): void => {
     if (disposed) return
     disposed = true
+    sessionScopes.clear()
     serverAbortController.abort(createAbortErrorReason('shutdown'))
   }
 

@@ -10,6 +10,7 @@ import {
   parseDebugFilter,
   shouldShowDebugMessage,
 } from './debugFilter.js'
+import { isDisklessActive } from './disklessGuards.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from './envUtils.js'
 import { getFsImplementation } from './fsOperations.js'
 import { HostSlot } from './hostSlot.js'
@@ -392,6 +393,9 @@ async function appendGroup(
   needMkdir: boolean,
   sessionId: string,
 ): Promise<void> {
+  if (isDisklessActive()) {
+    return
+  }
   if (needMkdir) {
     await mkdir(dirname(target), { recursive: true }).catch(noop)
   }
@@ -451,7 +455,7 @@ function drainSyncImpl(state: DebugHostState): void {
   const { unflushedChunks, backlog } = state
   if (unflushedChunks.length === 0) return
   backlog.length = 0
-  if (isAppendStuck(state)) {
+  if (isDisklessActive() || isAppendStuck(state)) {
     unflushedChunks.length = 0
     return
   }
@@ -533,6 +537,9 @@ function getDebugWriter(state: DebugHostState): BufferedWriter {
     state.debugWriter = createBufferedWriter({
       writeFn: content => {
         const execWrite = () => {
+          if (isDisklessActive()) {
+            return
+          }
           const target = getDebugLogPath()
           const sessionId = getSessionId()
           state.lastSessionId = sessionId
@@ -662,6 +669,9 @@ export function logForDebugging(
     writeToStderr(output, { mayDrop: true })
     return
   }
+  if (isDisklessActive()) {
+    return
+  }
 
   getDebugWriter(state).write(output)
 }
@@ -690,6 +700,9 @@ export function getDebugLogPath(): string {
 export async function updateLatestDebugLogSymlinkForPath(
   debugLogPath: string,
 ): Promise<boolean> {
+  if (isDisklessActive()) {
+    return false
+  }
   try {
     if (basename(debugLogPath).toLowerCase() === 'latest') {
       return false

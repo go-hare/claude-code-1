@@ -464,7 +464,14 @@ async function listLeasesSd(
         continue
       }
       if (l.record.expiresAtMs > i) items.push(stripToken(l.record))
-    } catch {}
+    } catch (error) {
+      if (!isENOENT(error)) {
+        logForDebugging(
+          `storage: failed to read lease record ${name}: ${String(error)}`,
+          { level: 'warn' },
+        )
+      }
+    }
   }
   return ok(items)
 }
