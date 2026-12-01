@@ -17,6 +17,7 @@ import {
   getOriginalCwd,
 } from '../../../bootstrap/state.js'
 import { getCwd } from '../../cwd.js'
+import { logForDebugging } from '../../debug.js'
 import { getPlatform } from '../../platform.js'
 import { getSettings_DEPRECATED } from '../../settings/settings.js'
 import { recheckReadDenyAndCredentialMasksBeforeWrap } from '../readDenyRecheck.js'
@@ -408,9 +409,13 @@ export type WindowsDeniesConfigNormalized = {
   denyRead: string[]
   denyWrite: string[]
   allowWrite: string[]
+  warnings?: string[]
+  fallbackDenyRead?: string[]
+  fallbackDenyWrite?: string[]
 }
 
 const WIN_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]/
+const WIN_DRIVE_ROOT_ONLY_RE = /^[A-Za-z]:[\\/]?$/
 const TRAILING_DIR_GLOB_RE = /[\\/]\*\*?$/
 
 function hasAsciiControlChar(p: string): boolean {
@@ -482,15 +487,57 @@ function globPatternToRegExp(glob: string): RegExp {
   return new RegExp(out, 'i')
 }
 
+function extractSafeStaticWildcardPrefix(
+  expandedGlob: string,
+  winHome: string | undefined,
+): string | null {
+  if (!isWindowsDriveRootedPath(expandedGlob)) return null
+  const segments = expandedGlob.replace(/\//g, '\\').split('\\')
+  const staticSegments: string[] = []
+  for (const seg of segments) {
+    if (hasGlobWildcard(seg)) break
+    if (seg.length === 0 && staticSegments.length > 0) continue
+    staticSegments.push(seg)
+  }
+  // Reject bare drive root (`C:`) so we never deny an entire drive.
+  if (staticSegments.length < 2) return null
+  let prefix = win32Path.normalize(staticSegments.join('\\'))
+  if (prefix.length > 3 && prefix.endsWith('\\')) {
+    prefix = prefix.replace(/\\+$/, '')
+  }
+  if (WIN_DRIVE_ROOT_ONLY_RE.test(prefix)) return null
+  if (!isSafeSrtWinAbsolutePath(prefix)) return null
+  if (winHome) {
+    const normHome = win32Path
+      .normalize(winHome)
+      .replace(/\\+$/, '')
+      .toLowerCase()
+    const prefixLower = prefix.toLowerCase()
+    // Never deny the entire user profile directory or its ancestor (e.g. `C:\Users`).
+    if (prefixLower === normHome || normHome.startsWith(`${prefixLower}\\`)) {
+      return null
+    }
+  }
+  return prefix
+}
+
 function collectRelativeFilesUnderRoot(
   root: string,
   maxDepth = 6,
   maxEntries = 2000,
-): string[] {
+): { files: string[]; truncated: boolean } {
   const files: string[] = []
   let visited = 0
+  let truncated = false
   const walk = (dir: string, relPrefix: string, depth: number): void => {
-    if (depth > maxDepth || visited >= maxEntries) return
+    if (depth > maxDepth) {
+      truncated = true
+      return
+    }
+    if (visited >= maxEntries) {
+      truncated = true
+      return
+    }
     let entries: Array<{
       name: string | Buffer
       isSymbolicLink: () => boolean
@@ -503,13 +550,20 @@ function collectRelativeFilesUnderRoot(
       return
     }
     for (const entry of entries) {
-      if (visited >= maxEntries) break
+      if (visited >= maxEntries) {
+        truncated = true
+        break
+      }
       const name = String(entry.name)
       if (entry.isSymbolicLink()) continue
       visited++
       const rel = relPrefix ? `${relPrefix}/${name}` : name
       if (entry.isDirectory()) {
         if (name === 'node_modules' || rel === '.git/objects') continue
+        if (depth >= maxDepth) {
+          truncated = true
+          continue
+        }
         walk(`${dir}/${name}`, rel, depth + 1)
       } else if (entry.isFile()) {
         files.push(rel)
@@ -517,18 +571,23 @@ function collectRelativeFilesUnderRoot(
     }
   }
   walk(root, '', 0)
-  return files
+  return { files, truncated }
 }
 
 /**
- * P0-3: Normalize and filter a sandbox filesystem config before passing it to
- * Windows `srt-win.exe denies` (`EXIT_VALIDATION=3` rejects relative paths like
- * `'.'`, POSIX-root paths like `'/tmp/...'`, and `*`/`?` glob wildcards):
+ * P0-3 & S3: Normalize and filter a sandbox filesystem config before passing it
+ * to Windows `srt-win.exe denies` (`EXIT_VALIDATION=3` rejects relative paths
+ * like `'.'`, POSIX-root paths like `'/tmp/...'`, and `*`/`?` glob wildcards):
  * - Resolves relative paths (e.g. `'.'`, `'./out'`, `'.git/config'`) against `cwd`.
  * - Filters out POSIX-root-only paths (`'/tmp/...'`, `'/run/...'`) and UNC/device paths.
  * - Normalizes simple trailing directory globs (`C:\foo\**`, `C:\foo\*`) to concrete dirs.
  * - Materializes supported wildcard deny globs (e.g. `**\/.env`, `**\/.env*`) against
  *   concrete files under `cwd` and strips any remaining raw `*`/`?` patterns.
+ * - For wildcard deny rules rooted outside `cwd` or hitting walk bounds
+ *   (`maxDepth`/`maxEntries`), records explicit warnings and fails closed to
+ *   the enclosing non-root/non-home static prefix directory (applied directly
+ *   on walk truncation, and promoted into `denyRead`/`denyWrite` when
+ *   `failClosedWildcardPrefixFallback` is enabled, as in `wrapWithSandboxArgv`).
  * - Preserves all concrete Windows drive-rooted paths and deduplicates case-insensitively.
  */
 export function normalizeWindowsDeniesConfig(
@@ -536,7 +595,11 @@ export function normalizeWindowsDeniesConfig(
   cwd: string,
   options?: {
     existingRelativeFiles?: readonly string[]
+    existingRelativeFilesTruncated?: boolean
     homeDir?: string
+    maxDepth?: number
+    maxEntries?: number
+    failClosedWildcardPrefixFallback?: boolean
   },
 ): WindowsDeniesConfigNormalized {
   const trimmedCwd = cwd.trim()
@@ -551,18 +614,28 @@ export function normalizeWindowsDeniesConfig(
       ? win32Path.normalize(rawHome)
       : undefined
 
-  let cachedRelFiles: string[] | undefined
-  const getRelativeFiles = (): readonly string[] => {
+  let cachedWalk: { files: readonly string[]; truncated: boolean } | undefined
+  const getRelativeWalk = (): {
+    files: readonly string[]
+    truncated: boolean
+  } => {
     if (options?.existingRelativeFiles !== undefined) {
-      return options.existingRelativeFiles
+      return {
+        files: options.existingRelativeFiles,
+        truncated: options.existingRelativeFilesTruncated === true,
+      }
     }
-    if (cachedRelFiles === undefined) {
-      cachedRelFiles =
+    if (cachedWalk === undefined) {
+      cachedWalk =
         trimmedCwd && existsSync(trimmedCwd)
-          ? collectRelativeFilesUnderRoot(trimmedCwd)
-          : []
+          ? collectRelativeFilesUnderRoot(
+              trimmedCwd,
+              options?.maxDepth,
+              options?.maxEntries,
+            )
+          : { files: [], truncated: false }
     }
-    return cachedRelFiles
+    return cachedWalk
   }
 
   const expandHomePrefix = (entry: string): string | null => {
@@ -603,11 +676,23 @@ export function normalizeWindowsDeniesConfig(
     }
   }
 
+  const warnings: string[] = []
+  const fallbackDenyRead: string[] = []
+  const fallbackDenyReadSeen = new Set<string>()
+  const fallbackDenyWrite: string[] = []
+  const fallbackDenyWriteSeen = new Set<string>()
+
   const normalizeDenyList = (
     entries: readonly string[] | undefined,
+    kind: 'denyRead' | 'denyWrite',
   ): string[] => {
     const out: string[] = []
     const seen = new Set<string>()
+    const fallbackOut =
+      kind === 'denyRead' ? fallbackDenyRead : fallbackDenyWrite
+    const fallbackSeen =
+      kind === 'denyRead' ? fallbackDenyReadSeen : fallbackDenyWriteSeen
+
     for (const raw of entries ?? []) {
       const trimmed = raw.trim()
       if (!trimmed || hasAsciiControlChar(trimmed)) continue
@@ -632,31 +717,93 @@ export function normalizeWindowsDeniesConfig(
       }
 
       // General wildcard glob (e.g. `**/.env`, `**/.env*`, `C:\work\**\*.pem`):
-      // materialize concrete matching files under cwd and strip the raw wildcard.
-      if (!cwdIsWin) continue
+      // materialize concrete matching files under cwd, and fail closed to the
+      // enclosing static prefix (or warn explicitly) for outside-cwd globs or
+      // walk-bound truncation.
       const expandedGlob = expandHomePrefix(trimmed)
-      if (expandedGlob === null) continue
+      if (expandedGlob === null) {
+        warnings.push(
+          `[sandbox] ${kind} wildcard '${trimmed}' could not be expanded (unresolved home directory)`,
+        )
+        continue
+      }
+
       let relGlob = expandedGlob.replace(/\\/g, '/')
+      let rootedOutsideCwd = false
       if (isWindowsDriveRootedPath(expandedGlob)) {
         const lower = relGlob.toLowerCase()
-        if (lower.startsWith(`${cwdForwardLower}/`)) {
+        if (cwdIsWin && lower.startsWith(`${cwdForwardLower}/`)) {
           relGlob = relGlob.slice(cwdForward.length + 1)
         } else {
-          // Wildcard rooted outside cwd cannot be safely expanded without full-disk walk
-          continue
+          rootedOutsideCwd = true
         }
       } else {
+        if (!cwdIsWin) {
+          warnings.push(
+            `[sandbox] ${kind} wildcard '${trimmed}' could not be expanded (cwd is not a Windows drive path)`,
+          )
+          continue
+        }
         relGlob = relGlob.replace(/^\.\//, '')
       }
+
+      if (rootedOutsideCwd) {
+        const staticPrefix = extractSafeStaticWildcardPrefix(
+          expandedGlob,
+          winHome,
+        )
+        if (staticPrefix) {
+          dedupePush(fallbackOut, fallbackSeen, staticPrefix)
+          if (options?.failClosedWildcardPrefixFallback) {
+            dedupePush(out, seen, staticPrefix)
+          }
+          warnings.push(
+            `[sandbox] ${kind} wildcard '${trimmed}' is rooted outside cwd; failing closed to enclosing prefix '${staticPrefix}'`,
+          )
+        } else {
+          warnings.push(
+            `[sandbox] ${kind} wildcard '${trimmed}' is rooted outside cwd with no safe non-root/non-home prefix and cannot be expanded`,
+          )
+        }
+        continue
+      }
+
       if (!relGlob) continue
 
+      const walk = getRelativeWalk()
       const re = globPatternToRegExp(relGlob)
-      for (const relFile of getRelativeFiles()) {
+      for (const relFile of walk.files) {
         const cleanRel = relFile.replace(/\\/g, '/').replace(/^\.\//, '')
         if (!cleanRel || !re.test(cleanRel)) continue
         const abs = win32Path.resolve(normalizedCwd, cleanRel)
         if (isSafeSrtWinAbsolutePath(abs)) {
           dedupePush(out, seen, abs)
+        }
+      }
+
+      if (walk.truncated) {
+        const absGlob = isWindowsDriveRootedPath(expandedGlob)
+          ? expandedGlob
+          : win32Path.join(normalizedCwd, relGlob)
+        const staticPrefix = extractSafeStaticWildcardPrefix(absGlob, winHome)
+        const prefixForwardLower = staticPrefix
+          ?.replace(/\\/g, '/')
+          .replace(/\/+$/, '')
+          .toLowerCase()
+        if (
+          staticPrefix &&
+          prefixForwardLower &&
+          prefixForwardLower.startsWith(`${cwdForwardLower}/`)
+        ) {
+          dedupePush(out, seen, staticPrefix)
+          dedupePush(fallbackOut, fallbackSeen, staticPrefix)
+          warnings.push(
+            `[sandbox] ${kind} wildcard '${trimmed}' hit walk bounds; failing closed to enclosing prefix '${staticPrefix}'`,
+          )
+        } else {
+          warnings.push(
+            `[sandbox] ${kind} wildcard '${trimmed}' hit walk bounds (maxDepth/maxEntries); deeper matches may not be individually denied`,
+          )
         }
       }
     }
@@ -684,10 +831,17 @@ export function normalizeWindowsDeniesConfig(
     return out
   }
 
+  const denyRead = normalizeDenyList(fs?.denyRead, 'denyRead')
+  const denyWrite = normalizeDenyList(fs?.denyWrite, 'denyWrite')
+  const allowWrite = normalizeAllowList(fs?.allowWrite)
+
   return {
-    denyRead: normalizeDenyList(fs?.denyRead),
-    denyWrite: normalizeDenyList(fs?.denyWrite),
-    allowWrite: normalizeAllowList(fs?.allowWrite),
+    denyRead,
+    denyWrite,
+    allowWrite,
+    ...(warnings.length > 0 ? { warnings } : {}),
+    ...(fallbackDenyRead.length > 0 ? { fallbackDenyRead } : {}),
+    ...(fallbackDenyWrite.length > 0 ? { fallbackDenyWrite } : {}),
   }
 }
 
@@ -778,14 +932,24 @@ export async function wrapWithSandboxArgv(
           getWindowsSandboxNativeProvider() ??
           ensureDefaultWindowsSandboxNativeProvider()
         if (provider?.applyDenies) {
-          // P0-3: Normalize/filter relative paths, POSIX-only paths, and raw
-          // wildcards before invoking srt-win (EXIT_VALIDATION=3).
+          // P0-3 & S3: Normalize/filter relative paths, POSIX-only paths, and
+          // raw wildcards before invoking srt-win (EXIT_VALIDATION=3), failing
+          // closed to enclosing static prefix directories for outside-cwd or
+          // walk-truncated wildcard deny rules.
           const normalizedDenies = normalizeWindowsDeniesConfig(
             mergedFs,
             effectiveCwd,
+            { failClosedWildcardPrefixFallback: true },
           )
+          for (const warning of normalizedDenies.warnings ?? []) {
+            logForDebugging(warning, { level: 'warn' })
+          }
           // Fail closed: any error applying NTFS denies aborts command wrap.
-          await provider.applyDenies(normalizedDenies)
+          await provider.applyDenies({
+            denyRead: normalizedDenies.denyRead,
+            denyWrite: normalizedDenies.denyWrite,
+            allowWrite: normalizedDenies.allowWrite,
+          })
         }
       }
     }
@@ -811,9 +975,21 @@ export async function wrapWithSandboxArgv(
     abortSignal,
     wrapOptions,
   )
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  if (plat === 'linux' || plat === 'wsl') {
+    const customAllowNested = (
+      customConfig as { allowNestedUserNamespaces?: boolean } | undefined
+    )?.allowNestedUserNamespaces
+    const allowNested =
+      customAllowNested === false
+        ? false
+        : resolveTrustedSandboxSettings(getSettings_DEPRECATED())
+            .allowNestedUserNamespaces === true
+    env[SRT_ALLOW_NESTED_USERNS_ENV] = allowNested ? '1' : '0'
+  }
   return {
     argv: [binShell ?? '/bin/sh', '-c', wrapped],
-    env: { ...process.env },
+    env,
   }
 }
 

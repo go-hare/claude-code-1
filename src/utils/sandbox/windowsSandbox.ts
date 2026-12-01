@@ -22,14 +22,16 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readSync,
+  realpathSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   createSrtWinNativeProvider,
   resolveSrtWinBinaryPath,
@@ -1361,8 +1363,220 @@ function generateSelfSignedCaCertAndKey(opts: {
   }
 }
 
+const WINDOWS_DRIVE_PREFIX_RE = /^[A-Za-z]:[\\/]/
+
+function isSafeWindowsEnvRootPath(raw: string | undefined): raw is string {
+  if (!raw) return false
+  const trimmed = raw.trim()
+  if (!trimmed || !WINDOWS_DRIVE_PREFIX_RE.test(trimmed)) return false
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return false
+  }
+  const normalized = trimmed.replace(/\//g, '\\')
+  if (normalized.startsWith('\\\\') || normalized.startsWith('\\??\\')) {
+    return false
+  }
+  if (normalized.split('\\').some(seg => seg === '..')) {
+    return false
+  }
+  return true
+}
+
+function resolveTrustedWindowsSystemRoot(
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const candidate = process.env.SystemRoot
+  if (isSafeWindowsEnvRootPath(candidate)) {
+    const trimmed = candidate.trim()
+    if (platform === 'win32' && process.platform === 'win32') {
+      try {
+        rejectWindowsCaSymlinksAndReparsePoints(trimmed, { platform })
+        return trimmed
+      } catch {
+        return 'C:\\Windows'
+      }
+    }
+    return trimmed
+  }
+  return 'C:\\Windows'
+}
+
+function resolveTrustedWindowsProgramData(
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const candidate = process.env.ProgramData
+  if (isSafeWindowsEnvRootPath(candidate)) {
+    const trimmed = candidate.trim()
+    if (platform === 'win32' && process.platform === 'win32') {
+      try {
+        rejectWindowsCaSymlinksAndReparsePoints(trimmed, { platform })
+        return trimmed
+      } catch {
+        return 'C:\\ProgramData'
+      }
+    }
+    return trimmed
+  }
+  const testPosixCandidate = process.env.ProgramData
+  if (
+    process.platform !== 'win32' &&
+    process.env.NODE_ENV === 'test' &&
+    typeof testPosixCandidate === 'string'
+  ) {
+    const trimmed = testPosixCandidate.trim()
+    let hasControl = false
+    for (let i = 0; i < trimmed.length; i++) {
+      const code = trimmed.charCodeAt(i)
+      if (code <= 0x1f || code === 0x7f) {
+        hasControl = true
+        break
+      }
+    }
+    if (
+      trimmed.startsWith('/') &&
+      !trimmed.split('/').some(seg => seg === '..') &&
+      !hasControl
+    ) {
+      return trimmed
+    }
+  }
+  return 'C:\\ProgramData'
+}
+
+function isMacOsTopLevelSystemLink(p: string): boolean {
+  return (
+    process.platform === 'darwin' &&
+    (p === '/var' || p === '/tmp' || p === '/etc')
+  )
+}
+
+function normalizeWinPathForComparison(p: string): string {
+  let s = p.replace(/\//g, '\\')
+  if (s.startsWith('\\\\?\\')) {
+    s = s.slice(4)
+  }
+  while (s.length > 3 && s.endsWith('\\')) {
+    s = s.slice(0, -1)
+  }
+  return s.toLowerCase()
+}
+
+/**
+ * S1: Reject symlinks and NTFS reparse points / junctions on `targetPath` and
+ * every existing ancestor component BEFORE invoking `icacls.exe` or reading /
+ * writing persistent Windows CA state.
+ */
+export function rejectWindowsCaSymlinksAndReparsePoints(
+  targetPath: string,
+  opts?: { platform?: NodeJS.Platform },
+): void {
+  const trimmed = targetPath.trim()
+  if (!trimmed) {
+    throw new WindowsSandboxError(
+      'ca_acl_failed',
+      'Refusing Windows CA operation on empty path',
+      'ca',
+    )
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) {
+      throw new WindowsSandboxError(
+        'ca_acl_failed',
+        `Refusing Windows CA operation on '${targetPath}': contains control characters`,
+        'ca',
+      )
+    }
+  }
+  const normalizedBackslash = trimmed.replace(/\//g, '\\')
+  if (
+    normalizedBackslash.startsWith('\\\\') ||
+    normalizedBackslash.startsWith('\\??\\')
+  ) {
+    throw new WindowsSandboxError(
+      'ca_acl_failed',
+      `Refusing Windows CA operation on '${targetPath}': UNC or device paths are disallowed`,
+      'ca',
+    )
+  }
+  if (normalizedBackslash.split('\\').some(seg => seg === '..')) {
+    throw new WindowsSandboxError(
+      'ca_acl_failed',
+      `Refusing Windows CA operation on '${targetPath}': '..' traversal is disallowed`,
+      'ca',
+    )
+  }
+
+  let current = trimmed
+  const visited = new Set<string>()
+  while (current && !visited.has(current)) {
+    visited.add(current)
+    const parent = dirname(current)
+    const isRoot = parent === current
+    if (!isMacOsTopLevelSystemLink(current)) {
+      try {
+        const st = lstatSync(current)
+        if (st.isSymbolicLink()) {
+          throw new WindowsSandboxError(
+            'ca_acl_failed',
+            `Refusing Windows CA operation on '${targetPath}': component '${current}' is a symbolic link or NTFS reparse point`,
+            'ca',
+          )
+        }
+      } catch (err) {
+        if (err instanceof WindowsSandboxError) {
+          throw err
+        }
+        const code = (err as NodeJS.ErrnoException | undefined)?.code
+        if (code !== 'ENOENT' && !isRoot) {
+          throw new WindowsSandboxError(
+            'ca_acl_failed',
+            `Refusing Windows CA operation on '${targetPath}': cannot inspect '${current}' (${errorMessage(err)})`,
+            'ca',
+          )
+        }
+      }
+    }
+    if (isRoot) {
+      break
+    }
+    current = parent
+  }
+
+  const effectivePlatform = opts?.platform ?? process.platform
+  if (
+    effectivePlatform === 'win32' &&
+    process.platform === 'win32' &&
+    existsSync(trimmed)
+  ) {
+    try {
+      const real = realpathSync.native(trimmed)
+      if (
+        normalizeWinPathForComparison(real) !==
+        normalizeWinPathForComparison(trimmed)
+      ) {
+        throw new WindowsSandboxError(
+          'ca_acl_failed',
+          `Refusing Windows CA operation on '${targetPath}': path resolves through an NTFS junction or reparse point to '${real}'`,
+          'ca',
+        )
+      }
+    } catch (err) {
+      if (err instanceof WindowsSandboxError) {
+        throw err
+      }
+      throw new WindowsSandboxError(
+        'ca_acl_failed',
+        `Refusing Windows CA operation on '${targetPath}': failed to verify real path (${errorMessage(err)})`,
+        'ca',
+      )
+    }
+  }
+}
+
 function getDefaultWindowsCaDir(): string {
-  const programData = process.env.ProgramData || 'C:\\ProgramData'
+  const programData = resolveTrustedWindowsProgramData()
   return join(programData, 'sandbox-runtime', 'ca')
 }
 
@@ -1377,11 +1591,15 @@ function writeFileAtomically(
   content: string,
   mode: number,
   beforeRename?: (tmpPath: string) => void,
+  platform?: NodeJS.Platform,
 ): void {
+  rejectWindowsCaSymlinksAndReparsePoints(targetPath, { platform })
   const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(12).toString('hex')}`
   try {
     writeFileSync(tmpPath, content, { encoding: 'utf8', mode, flag: 'wx' })
+    rejectWindowsCaSymlinksAndReparsePoints(tmpPath, { platform })
     beforeRename?.(tmpPath)
+    rejectWindowsCaSymlinksAndReparsePoints(targetPath, { platform })
     renameSync(tmpPath, targetPath)
   } catch (err) {
     try {
@@ -1405,7 +1623,7 @@ function resolveWindowsRealUserSid(
     return undefined
   }
   try {
-    const systemRoot = process.env.SystemRoot || 'C:\\Windows'
+    const systemRoot = resolveTrustedWindowsSystemRoot(platform)
     const whoamiPath = join(systemRoot, 'System32', 'whoami.exe')
     const out = execFileSync(whoamiPath, ['/user', '/fo', 'csv', '/nh'], {
       encoding: 'utf8',
@@ -1478,12 +1696,16 @@ export function hardenWindowsCaDirAcl(
   if (platform !== 'win32') {
     return
   }
-  const systemRoot = process.env.SystemRoot || 'C:\\Windows'
+  rejectWindowsCaSymlinksAndReparsePoints(dirPath, { platform })
+  const systemRoot = resolveTrustedWindowsSystemRoot(platform)
   const icaclsPath = join(systemRoot, 'System32', 'icacls.exe')
   const runner = opts?.icaclsRunner ?? defaultWindowsIcaclsRunner
   const resolvedSid = resolveWindowsRealUserSid(realUserSid, platform)
   try {
-    runner(icaclsPath, buildWindowsCaDirIcaclsArgs(dirPath, resolvedSid))
+    runner(icaclsPath, [
+      ...buildWindowsCaDirIcaclsArgs(dirPath, resolvedSid),
+      '/L',
+    ])
   } catch (err) {
     throw new WindowsSandboxError(
       'ca_acl_failed',
@@ -1505,12 +1727,16 @@ export function hardenWindowsKeyFileAcl(
   if (platform !== 'win32') {
     return
   }
-  const systemRoot = process.env.SystemRoot || 'C:\\Windows'
+  rejectWindowsCaSymlinksAndReparsePoints(keyPath, { platform })
+  const systemRoot = resolveTrustedWindowsSystemRoot(platform)
   const icaclsPath = join(systemRoot, 'System32', 'icacls.exe')
   const runner = opts?.icaclsRunner ?? defaultWindowsIcaclsRunner
   const resolvedSid = resolveWindowsRealUserSid(realUserSid, platform)
   try {
-    runner(icaclsPath, buildWindowsKeyFileIcaclsArgs(keyPath, resolvedSid))
+    runner(icaclsPath, [
+      ...buildWindowsKeyFileIcaclsArgs(keyPath, resolvedSid),
+      '/L',
+    ])
   } catch (err) {
     throw new WindowsSandboxError(
       'ca_acl_failed',
@@ -1552,8 +1778,21 @@ export async function ensurePersistentWindowsCa(
     opts?.regenerateWithinDays ?? DEFAULT_CA_REGENERATE_WITHIN_DAYS
   const validityDays = opts?.validityDays ?? DEFAULT_CA_VALIDITY_DAYS
   const nowMs = opts?.nowMs ?? Date.now()
+  const effectivePlatform = opts?.platform ?? process.platform
+
+  // S1: Reject symlinks/junctions on CA dir and its ancestors BEFORE reading or creating anything.
+  rejectWindowsCaSymlinksAndReparsePoints(dir, { platform: effectivePlatform })
 
   if (existsSync(metaPath) && existsSync(certPath) && existsSync(keyPath)) {
+    rejectWindowsCaSymlinksAndReparsePoints(certPath, {
+      platform: effectivePlatform,
+    })
+    rejectWindowsCaSymlinksAndReparsePoints(keyPath, {
+      platform: effectivePlatform,
+    })
+    rejectWindowsCaSymlinksAndReparsePoints(metaPath, {
+      platform: effectivePlatform,
+    })
     try {
       const certBytes = readBoundedFileBytes(
         certPath,
@@ -1613,11 +1852,12 @@ export async function ensurePersistentWindowsCa(
   }
 
   mkdirSync(dir, { recursive: true, mode: 0o700 })
+  rejectWindowsCaSymlinksAndReparsePoints(dir, { platform: effectivePlatform })
   const aclOpts =
     opts?.platform !== undefined || opts?.icaclsRunner !== undefined
       ? { platform: opts?.platform, icaclsRunner: opts?.icaclsRunner }
       : undefined
-  // R3-P0-4: Harden ca/ directory ACL BEFORE writing any key.pem temp file on Windows.
+  // R3-P0-4 & S1: Harden ca/ directory ACL BEFORE writing any key.pem temp file on Windows.
   hardenWindowsCaDirAcl(dir, status.user.realUserSid, aclOpts)
 
   const generated = generateSelfSignedCaCertAndKey({ nowMs, validityDays })
@@ -1628,11 +1868,29 @@ export async function ensurePersistentWindowsCa(
     expiresAt: generated.notAfter.toISOString(),
   }
 
-  writeFileAtomically(keyPath, generated.keyPem, 0o600, tmpPath => {
-    hardenWindowsKeyFileAcl(tmpPath, status.user.realUserSid, aclOpts)
-  })
-  writeFileAtomically(certPath, generated.certPem, 0o644)
-  writeFileAtomically(metaPath, `${JSON.stringify(metadata, null, 2)}\n`, 0o644)
+  writeFileAtomically(
+    keyPath,
+    generated.keyPem,
+    0o600,
+    tmpPath => {
+      hardenWindowsKeyFileAcl(tmpPath, status.user.realUserSid, aclOpts)
+    },
+    effectivePlatform,
+  )
+  writeFileAtomically(
+    certPath,
+    generated.certPem,
+    0o644,
+    undefined,
+    effectivePlatform,
+  )
+  writeFileAtomically(
+    metaPath,
+    `${JSON.stringify(metadata, null, 2)}\n`,
+    0o644,
+    undefined,
+    effectivePlatform,
+  )
 
   windowsSandboxStartStore.get().installedCaFingerprint = fingerprint
   return {

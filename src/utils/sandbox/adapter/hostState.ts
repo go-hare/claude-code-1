@@ -13,6 +13,7 @@
 import type {
   FsReadRestrictionConfig,
   SandboxAskCallback,
+  SandboxDependencyCheck,
   SandboxRuntimeConfig,
 } from '@anthropic-ai/sandbox-runtime'
 import { isIP } from 'node:net'
@@ -21,6 +22,7 @@ import {
   getBootstrapSessionHost,
   hasActiveSessionAls,
   HostSlot,
+  runWithSession,
 } from '../../sessionHost.js'
 import type { Session } from '../../sessionRoot.js'
 import {
@@ -62,6 +64,9 @@ export type SandboxHostState = {
   fsReadConfigMemo:
     | { cfg: unknown; result: FsReadRestrictionConfig }
     | undefined
+  baseCheckDependenciesMemo: SandboxDependencyCheck | undefined
+  baseIsSupportedPlatformMemo: boolean | undefined
+  srtAllowNestedUserns: '0' | '1' | undefined
   createdLinuxPlaceholderFiles: Set<string>
   placeholderCleanupRegistered: boolean
   gitDirSnapshotsBeforeWrap: Map<string, GitDirSnapshotEntry>
@@ -157,6 +162,9 @@ const sandboxStateByHost = new HostSlot<SandboxHostState>(() => {
     lastSandboxAskCallback: undefined,
     sandboxRootMoveHold: initialHold,
     fsReadConfigMemo: undefined,
+    baseCheckDependenciesMemo: undefined,
+    baseIsSupportedPlatformMemo: undefined,
+    srtAllowNestedUserns: undefined,
     createdLinuxPlaceholderFiles: new Set<string>(),
     placeholderCleanupRegistered: false,
     gitDirSnapshotsBeforeWrap: new Map<string, GitDirSnapshotEntry>(),
@@ -180,10 +188,13 @@ export function getSandboxHostState(): SandboxHostState {
 }
 
 /**
- * Merge `sessionAllowedHosts` across all live `SandboxHostState` instances when
- * syncing config into the process-singleton `BaseSandboxManager`, so one host's
- * `addSessionAllowedHost()` / `refreshConfig()` never drops another live host's
- * allowed domains. Skipped under `allowManagedDomainsOnly`.
+ * Merge `sessionAllowedHosts` across live started `SandboxHostState` instances
+ * when syncing config into the process-singleton `BaseSandboxManager`, so one
+ * host's `addSessionAllowedHost()` / `refreshConfig()` never drops another
+ * live started host's allowed domains while guarding against:
+ * - unstarted or disabled hosts leaking `sessionAllowedHosts`
+ * - hosts locked under `allowManagedDomainsOnly`
+ * - peer hosts that conflict with the current config's `deniedDomains`
  */
 export function withMergedLiveSessionAllowedHosts(
   cfg: SandboxRuntimeConfig,
@@ -191,18 +202,50 @@ export function withMergedLiveSessionAllowedHosts(
   if (shouldAllowManagedSandboxDomainsOnly()) {
     return cfg
   }
+  const currentState = getSandboxHostState()
   const baseAllowed = cfg.network?.allowedDomains ?? []
-  const merged = new Set<string>(baseAllowed)
-  let added = false
+  const deniedLower = new Set(
+    (cfg.network?.deniedDomains ?? []).map(d => d.toLowerCase()),
+  )
+  const currentSessionLower = new Set(
+    [...currentState.sessionAllowedHosts].map(h => h.toLowerCase()),
+  )
+  const merged = new Set<string>()
+  let changed = false
+  for (const domain of baseAllowed) {
+    const lower = domain.toLowerCase()
+    if (deniedLower.has(lower) && currentSessionLower.has(lower)) {
+      changed = true
+      continue
+    }
+    merged.add(domain)
+  }
   for (const state of getLiveSandboxHostStates()) {
+    if (state !== currentState) {
+      if (!state.sandboxStartedOnce || state.sandboxDisabledThisSession) {
+        continue
+      }
+      const peerSession = state.sessionRef?.deref()
+      const peerManagedOnly = peerSession
+        ? runWithSession(peerSession, () =>
+            shouldAllowManagedSandboxDomainsOnly(),
+          )
+        : false
+      if (peerManagedOnly) {
+        continue
+      }
+    }
     for (const host of state.sessionAllowedHosts) {
+      if (deniedLower.has(host.toLowerCase())) {
+        continue
+      }
       if (!merged.has(host)) {
         merged.add(host)
-        added = true
+        changed = true
       }
     }
   }
-  if (!added) {
+  if (!changed) {
     return cfg
   }
   return {
@@ -214,12 +257,32 @@ export function withMergedLiveSessionAllowedHosts(
   }
 }
 
-export function resolveActiveSandboxAskCallback():
-  | SandboxAskCallback
+export type ResolvedSandboxAskTarget = {
+  callback: SandboxAskCallback
+  hostState: SandboxHostState
+}
+
+/**
+ * Resolve the active sandbox ask callback and its owning `SandboxHostState`.
+ *
+ * - If the current ALS host is started and has its own callback, route strictly
+ *   to that host.
+ * - If running inside an unrelated ALS host that is NOT the proxy owner, fail
+ *   closed (`undefined`).
+ * - If the proxy owner was reset or initialized without a callback (or when
+ *   invoked outside ALS), delegate ONLY when there is a single unambiguous
+ *   surviving started host with a callback; if multiple tenants are active
+ *   concurrently, fail closed (`undefined`) to prevent cross-tenant leakage.
+ */
+export function resolveActiveSandboxAskTarget():
+  | ResolvedSandboxAskTarget
   | undefined {
   const currentState = getSandboxHostState()
-  if (currentState.lastSandboxAskCallback) {
-    return currentState.lastSandboxAskCallback
+  if (currentState.sandboxStartedOnce && currentState.lastSandboxAskCallback) {
+    return {
+      callback: currentState.lastSandboxAskCallback,
+      hostState: currentState,
+    }
   }
   if (
     hasActiveSessionAls() &&
@@ -227,12 +290,30 @@ export function resolveActiveSandboxAskCallback():
   ) {
     return undefined
   }
+  let soleTarget: ResolvedSandboxAskTarget | undefined
   for (const state of getLiveSandboxHostStates()) {
-    if (state.sandboxStartedOnce && state.lastSandboxAskCallback) {
-      return state.lastSandboxAskCallback
+    if (
+      state !== currentState &&
+      state.sandboxStartedOnce &&
+      !state.sandboxDisabledThisSession &&
+      state.lastSandboxAskCallback
+    ) {
+      if (soleTarget !== undefined) {
+        return undefined
+      }
+      soleTarget = {
+        callback: state.lastSandboxAskCallback,
+        hostState: state,
+      }
     }
   }
-  return undefined
+  return soleTarget
+}
+
+export function resolveActiveSandboxAskCallback():
+  | SandboxAskCallback
+  | undefined {
+  return resolveActiveSandboxAskTarget()?.callback
 }
 
 /** densable `KXt` — bracket bare IPv6 for domain list / rule content. */
@@ -283,6 +364,9 @@ export function _resetSandboxHeldStateForTesting(): void {
   hostState.forcedInitFailureForTesting = undefined
   hostState.lastSandboxAskCallback = undefined
   hostState.fsReadConfigMemo = undefined
+  hostState.baseCheckDependenciesMemo = undefined
+  hostState.baseIsSupportedPlatformMemo = undefined
+  hostState.srtAllowNestedUserns = undefined
 }
 
 export function isSandboxDisabledThisSession(): boolean {

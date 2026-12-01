@@ -879,6 +879,19 @@ async function execSrtWinChecked(params: {
 const SENSITIVE_ENV_KEY_RE =
   /^(?:SRT_WIN_SANDBOX_PASSWORD|ANTHROPIC_API_KEY|ANTHROPIC_AUTH_TOKEN|CLAUDE_CODE_OAUTH_TOKEN|CLAUDE_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY|AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN|AZURE_CLIENT_SECRET|GCP_SERVICE_ACCOUNT_KEY)$|_(?:API_KEY|SECRET_KEY|ACCESS_KEY|SECRET|PASSWORD|TOKEN|PRIVATE_KEY)$/i
 
+const PRIVILEGED_HOST_CONTROL_ENV_KEYS = new Set([
+  'SYSTEMROOT',
+  'WINDIR',
+  'PROGRAMDATA',
+  'LOCALAPPDATA',
+  'USERPROFILE',
+  'COMSPEC',
+  'PATHEXT',
+  'SRT_WIN_SANDBOX_USER',
+  'SRT_WIN_TEST_STATE_DIR',
+  'CLAUDE_CODE_SRT_WIN_PATH',
+])
+
 function isSafeExplicitEnvOverride(key: string, value: string): boolean {
   if (
     !key ||
@@ -890,7 +903,11 @@ function isSafeExplicitEnvOverride(key: string, value: string): boolean {
   ) {
     return false
   }
-  if (key.toUpperCase().startsWith('SRT_WIN_TEST_')) {
+  const upper = key.toUpperCase()
+  if (
+    upper.startsWith('SRT_WIN_TEST_') ||
+    PRIVILEGED_HOST_CONTROL_ENV_KEYS.has(upper)
+  ) {
     return false
   }
   return !SENSITIVE_ENV_KEY_RE.test(key)
@@ -1114,15 +1131,14 @@ export function createSrtWinNativeProvider(
       }
       args.push('--', opts.command, ...(opts.args ?? []))
 
-      const mergedEnv: NodeJS.ProcessEnv = {
-        ...baseEnv,
-        ...(opts.env ?? {}),
-      }
-
+      // S1: Never merge untrusted child `opts.env` into `srt-win`'s own process
+      // environment (which could tamper with SystemRoot/ProgramData/COMSPEC/
+      // PATHEXT/SRT_WIN_SANDBOX_USER/SRT_WIN_TEST_STATE_DIR). Safe child env
+      // overrides are forwarded strictly through `--env KEY=VAL` above.
       const result = await execSrtWin({
         spec: srtWinCommand,
         args,
-        env: mergedEnv,
+        env: baseEnv,
         timeoutMs: opts.timeoutMs ?? defaultTimeoutMs,
         maxOutputBytes: opts.maxOutputBytes ?? defaultMaxOutputBytes,
         stdin: opts.stdin,

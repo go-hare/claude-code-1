@@ -11,7 +11,6 @@ import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
 import { WEB_FETCH_TOOL_NAME } from 'src/tools/WebFetchTool/prompt.js'
 import { spawnSync } from 'child_process'
 import { readFileSync } from 'fs'
-import { memoize } from 'lodash-es'
 import { isIP } from 'node:net'
 import { URL as NodeURL } from 'node:url'
 import { logForDebugging } from '../../debug.js'
@@ -202,7 +201,7 @@ export function detectLinuxAppArmorUsernsRestriction(
   }
 }
 
-export const baseCheckDependencies = memoize((): SandboxDependencyCheck => {
+function computeBaseCheckDependencies(): SandboxDependencyCheck {
   const { rgPath, rgArgs } = ripgrepCommand()
   const base = withStrippedSandboxHelperEnvSync(() =>
     BaseSandboxManager.checkDependencies({
@@ -222,7 +221,30 @@ export const baseCheckDependencies = memoize((): SandboxDependencyCheck => {
     }
   }
   return base
-})
+}
+
+/**
+ * Per-SessionHost memoized dependency check (isolated inside `SandboxHostState`
+ * so concurrent hosts and randomized tests never share stale dependency caches).
+ */
+export const baseCheckDependencies: (() => SandboxDependencyCheck) & {
+  cache: { clear: () => void }
+} = Object.assign(
+  (): SandboxDependencyCheck => {
+    const hostState = getSandboxHostState()
+    if (hostState.baseCheckDependenciesMemo === undefined) {
+      hostState.baseCheckDependenciesMemo = computeBaseCheckDependencies()
+    }
+    return hostState.baseCheckDependenciesMemo
+  },
+  {
+    cache: {
+      clear: (): void => {
+        getSandboxHostState().baseCheckDependenciesMemo = undefined
+      },
+    },
+  },
+)
 
 export function checkDependencies(): SandboxDependencyCheck {
   if (getPlatform() === 'windows') {
@@ -411,13 +433,29 @@ export function isSandboxRequired(): boolean {
 }
 
 /**
- * Check if the current platform is supported for sandboxing (memoized)
+ * Check if the current platform is supported for sandboxing (per-SessionHost memoized).
  * Supports: macOS, Linux, WSL2+ (WSL1 is not supported), and Windows (when
  * a Windows sandbox native provider or MXC SDK is present).
  */
-export const baseIsSupportedPlatform = memoize((): boolean => {
-  return BaseSandboxManager.isSupportedPlatform()
-})
+export const baseIsSupportedPlatform: (() => boolean) & {
+  cache: { clear: () => void }
+} = Object.assign(
+  (): boolean => {
+    const hostState = getSandboxHostState()
+    if (hostState.baseIsSupportedPlatformMemo === undefined) {
+      hostState.baseIsSupportedPlatformMemo =
+        BaseSandboxManager.isSupportedPlatform()
+    }
+    return hostState.baseIsSupportedPlatformMemo
+  },
+  {
+    cache: {
+      clear: (): void => {
+        getSandboxHostState().baseIsSupportedPlatformMemo = undefined
+      },
+    },
+  },
+)
 
 export function isSupportedPlatform(): boolean {
   if (getPlatform() === 'windows') {

@@ -2,11 +2,13 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { createHash, generateKeyPairSync, X509Certificate } from 'node:crypto'
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -53,11 +55,14 @@ import {
   windowsArgvTooLongError,
   windowsSandboxStartStore,
 } from '../sandbox-adapter.js'
+import { normalizeWindowsDeniesConfig } from '../adapter/wrapCommands.js'
 import {
   adaptSrtWinNativeProvider,
   buildWindowsCaDirIcaclsArgs,
   buildWindowsKeyFileIcaclsArgs,
   ensureDefaultWindowsSandboxNativeProvider,
+  hardenWindowsCaDirAcl,
+  hardenWindowsKeyFileAcl,
 } from '../windowsSandbox.js'
 
 const tempDirs: string[] = []
@@ -1634,5 +1639,105 @@ describe('Windows sandbox security hardening regressions (P0-2, P1-1, P1-4, P1-8
       registerWindowsSandboxNativeProvider(null)
       expect(ensureDefaultWindowsSandboxNativeProvider()).toBeUndefined()
     })
+  })
+
+  test('S1: hardenWindowsCaDirAcl, hardenWindowsKeyFileAcl & ensurePersistentWindowsCa reject symlinks before icacls and pass /L', async () => {
+    const base = makeTempDir('win-ca-s1-symlink-')
+    const realTarget = join(base, 'real-target')
+    const linkDir = join(base, 'link-ca')
+    mkdirSync(realTarget, { recursive: true })
+    symlinkSync(realTarget, linkDir)
+
+    let icaclsInvoked = 0
+    const countingRunner = () => {
+      icaclsInvoked += 1
+    }
+
+    // 1. Direct symlink target must be rejected BEFORE calling icacls
+    expect(() =>
+      hardenWindowsCaDirAcl(linkDir, 'S-1-5-21-1-2-3-1001', {
+        platform: 'win32',
+        icaclsRunner: countingRunner,
+      }),
+    ).toThrow(/symbolic link|reparse point/i)
+    expect(icaclsInvoked).toBe(0)
+
+    // 2. Child under symlink ancestor must also be rejected BEFORE calling icacls
+    expect(() =>
+      hardenWindowsKeyFileAcl(join(linkDir, 'key.pem'), 'S-1-5-21-1-2-3-1001', {
+        platform: 'win32',
+        icaclsRunner: countingRunner,
+      }),
+    ).toThrow(/symbolic link|reparse point/i)
+    expect(icaclsInvoked).toBe(0)
+
+    // 3. ensurePersistentWindowsCa refuses a symlinked CA dir before creating files or running icacls
+    await expect(
+      ensurePersistentWindowsCa({
+        dir: join(linkDir, 'nested'),
+        status: makeProvisionedStatus(),
+        platform: 'win32',
+        icaclsRunner: countingRunner,
+      }),
+    ).rejects.toMatchObject({
+      name: 'WindowsSandboxError',
+      code: 'ca_acl_failed',
+    })
+    expect(icaclsInvoked).toBe(0)
+
+    // 4. Legitimate non-symlink path invokes icacls with /L switch
+    const seenArgs: string[][] = []
+    hardenWindowsCaDirAcl(realTarget, 'S-1-5-21-1-2-3-1001', {
+      platform: 'win32',
+      icaclsRunner: (_exe, args) => {
+        seenArgs.push(args)
+      },
+    })
+    expect(seenArgs).toHaveLength(1)
+    expect(seenArgs[0]).toContain('/L')
+  })
+
+  test('S3: normalizeWindowsDeniesConfig fails closed on outside-cwd and walk-truncated wildcard deny rules', () => {
+    const cwd = 'C:\\Users\\alice\\repo'
+
+    // 1. Outside-cwd wildcards record explicit warnings & fallback prefixes, and promote non-root/non-home
+    //    static prefixes directly into denyRead/denyWrite when failClosedWildcardPrefixFallback is enabled.
+    const failClosed = normalizeWindowsDeniesConfig(
+      {
+        denyRead: [
+          'D:\\vault\\prod\\**\\*.key',
+          'C:\\Users\\alice\\*.pem', // prefix is homeDir -> must NOT deny entire homeDir, emits warning
+          'C:\\**\\*.secret', // prefix is drive root -> must NOT deny entire C:\, emits warning
+        ],
+        denyWrite: [
+          'E:\\protected\\certs\\*.crt',
+          'secrets\\**\\*.env', // inside cwd + walk truncated -> fails closed to C:\Users\alice\repo\secrets
+          '**\\*.token', // inside cwd + walk truncated, prefix == cwd -> warns explicitly
+        ],
+      },
+      cwd,
+      {
+        homeDir: 'C:\\Users\\alice',
+        existingRelativeFiles: ['secrets/a.env'],
+        existingRelativeFilesTruncated: true,
+        failClosedWildcardPrefixFallback: true,
+      },
+    )
+
+    expect(failClosed.denyRead).toContain('D:\\vault\\prod')
+    expect(failClosed.denyRead).not.toContain('C:\\Users\\alice')
+    expect(failClosed.denyRead).not.toContain('C:\\')
+    expect(failClosed.denyWrite).toContain('E:\\protected\\certs')
+    expect(failClosed.denyWrite).toContain('C:\\Users\\alice\\repo\\secrets')
+    expect(failClosed.denyWrite).toContain(
+      'C:\\Users\\alice\\repo\\secrets\\a.env',
+    )
+    expect(failClosed.denyWrite).not.toContain(cwd)
+    expect(failClosed.warnings?.length).toBeGreaterThanOrEqual(5)
+    expect(failClosed.fallbackDenyRead).toContain('D:\\vault\\prod')
+    expect(failClosed.fallbackDenyWrite).toContain('E:\\protected\\certs')
+    expect(failClosed.fallbackDenyWrite).toContain(
+      'C:\\Users\\alice\\repo\\secrets',
+    )
   })
 })

@@ -672,7 +672,8 @@ describe('win-sandbox-native (srt-win 2.1.331)', () => {
     })
     expect(crlfRun.exitCode).toBe(SRT_WIN_EXIT_CODES.VALIDATION)
 
-    // R3-P0-1: cmd_run fails closed with exit 19 (WFP_ERROR) when WFP state != installed unless --no-net
+    // R3-P0-1 & S2: cmd_run fails closed with exit 19 (WFP_ERROR) when WFP state != installed,
+    // INCLUDING under --no-net (which relies on WFP outbound block filters).
     const stateFile = join(stateDir, 'state.json')
     const rawState = JSON.parse(readFileSync(stateFile, 'utf8')) as Record<
       string,
@@ -687,13 +688,27 @@ describe('win-sandbox-native (srt-win 2.1.331)', () => {
     })
     expect(wfpFailRun.exitCode).toBe(SRT_WIN_EXIT_CODES.WFP_ERROR)
 
+    const noNetWfpFailRun = await provider.spawnSandboxed({
+      command: '/bin/sh',
+      args: ['-c', 'printf should-not-run'],
+      noNet: true,
+    })
+    expect(noNetWfpFailRun.exitCode).toBe(SRT_WIN_EXIT_CODES.WFP_ERROR)
+
+    // Restoring WFP state allows --no-net and strips proxy/NO_PROXY env vars
+    rawState.wfpState = 'installed'
+    writeFileSync(stateFile, JSON.stringify(rawState))
     const noNetRun = await provider.spawnSandboxed({
       command: '/bin/sh',
-      args: ['-c', 'printf ok'],
+      args: [
+        '-c',
+        'printf "%s|%s|%s" "${HTTP_PROXY:-unset}" "${HTTPS_PROXY:-unset}" "${NO_PROXY:-unset}"',
+      ],
+      proxyPort: 60082,
       noNet: true,
     })
     expect(noNetRun.exitCode).toBe(0)
-    expect(noNetRun.stdout).toBe('ok')
+    expect(noNetRun.stdout).toBe('unset|unset|unset')
 
     // R3-P0-6: resolveSrtWinBinaryPath finds vendor/win-sandbox/srt-win.exe next to compiled execPath
     const fakeBundleRoot = join(stateDir, 'compiled-pkg')
@@ -792,5 +807,89 @@ describe('win-sandbox-native (srt-win 2.1.331)', () => {
         deadlineMs: 0,
       }),
     ).rejects.toThrow(/Deadline expired|Unguarded deny target/)
+  })
+
+  test('S1 & S2: strips privileged host-control env vars from srt-win spawn env, enforces --no-allow-loopback vs WFP, strips NO_PROXY, and checks sublayerGuid', async () => {
+    const binPath = resolveSrtWinBinaryPath()
+    expect(binPath).not.toBeNull()
+
+    const otherStateDir = mkdtempSync(join(tmpdir(), 'srt-win-attacker-state-'))
+    try {
+      const provider = createSrtWinNativeProvider({
+        srtWin: { exe: binPath!, prependArgs: [] },
+        env: {
+          SRT_WIN_TEST_STATE_DIR: stateDir,
+          NO_PROXY: 'localhost,127.0.0.1,internal.corp',
+          no_proxy: 'localhost,127.0.0.1',
+        },
+      })
+      const installedGuid = 'c1d2e3f4-a5b6-4789-8abc-def012345678'
+      await provider.install({
+        sublayerGuid: installedGuid,
+        allowLoopback: true,
+      })
+
+      // S1: Malicious opts.env must NOT redirect srt-win's own SRT_WIN_TEST_STATE_DIR
+      // or inject SystemRoot/ProgramData/COMSPEC/PATHEXT/LOCALAPPDATA/SRT_WIN_SANDBOX_USER.
+      const envIsolationRun = await provider.spawnSandboxed({
+        command: '/bin/sh',
+        args: [
+          '-c',
+          'printf "%s|%s|%s|%s" "${SRT_WIN_TEST_STATE_DIR:-none}" "${SystemRoot:-none}" "${ProgramData:-none}" "${CUSTOM_OK:-none}"',
+        ],
+        env: {
+          SRT_WIN_TEST_STATE_DIR: otherStateDir,
+          SRT_WIN_SANDBOX_USER: 'Administrator',
+          SystemRoot: 'C:\\AttackerWindows',
+          ProgramData: 'C:\\AttackerProgramData',
+          PROGRAMDATA: 'C:\\AttackerProgramData',
+          LOCALAPPDATA: 'C:\\AttackerLocal',
+          COMSPEC: 'C:\\Attacker\\evil.exe',
+          PATHEXT: '.EVIL',
+          CUSTOM_OK: 'safe-value',
+        },
+      })
+      expect(envIsolationRun.exitCode).toBe(0)
+      expect(envIsolationRun.stdout).toBe(`${stateDir}|none|none|safe-value`)
+
+      // S2: --no-allow-loopback fails closed with exit 19 when WFP install has allowLoopback=true
+      const loopbackConflict = await provider.spawnSandboxed({
+        command: '/bin/sh',
+        args: ['-c', 'echo should-not-run'],
+        allowLoopback: false,
+      })
+      expect(loopbackConflict.exitCode).toBe(SRT_WIN_EXIT_CODES.WFP_ERROR)
+
+      // S2: Mismatched sublayerGuid fails closed with exit 19
+      const badGuidRun = await provider.spawnSandboxed({
+        command: '/bin/sh',
+        args: ['-c', 'echo should-not-run'],
+        sublayerGuid: '11111111-2222-3333-4444-555555555555',
+      })
+      expect(badGuidRun.exitCode).toBe(SRT_WIN_EXIT_CODES.WFP_ERROR)
+
+      // S2: Reinstall with allowLoopback=false -> --no-allow-loopback succeeds AND strips NO_PROXY/no_proxy
+      await provider.install({
+        sublayerGuid: installedGuid,
+        allowLoopback: false,
+      })
+      const noLoopbackOk = await provider.spawnSandboxed({
+        command: '/bin/sh',
+        args: [
+          '-c',
+          'printf "%s|%s|%s" "${HTTP_PROXY:-unset}" "${NO_PROXY:-unset}" "${no_proxy:-unset}"',
+        ],
+        proxyPort: 60082,
+        allowLoopback: false,
+        env: {
+          NO_PROXY: '127.0.0.1,localhost',
+          no_proxy: '127.0.0.1',
+        },
+      })
+      expect(noLoopbackOk.exitCode).toBe(0)
+      expect(noLoopbackOk.stdout).toBe('http://127.0.0.1:60082|unset|unset')
+    } finally {
+      rmSync(otherStateDir, { recursive: true, force: true })
+    }
   })
 })

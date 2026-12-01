@@ -17,7 +17,11 @@ import {
   recordSandboxStateAtCheck,
   shouldKeepRewrittenCommandInSandbox,
 } from 'src/tools/BashTool/shouldUseSandbox.js'
-import { SandboxManager as BaseSandboxManager } from '@anthropic-ai/sandbox-runtime'
+import {
+  SandboxManager as BaseSandboxManager,
+  type SandboxAskCallback,
+  type SandboxRuntimeConfig,
+} from '@anthropic-ai/sandbox-runtime'
 import {
   createAutoDreamRunner,
   executeAutoDream,
@@ -106,8 +110,13 @@ import {
   isSandboxDisabledThisSession,
   SandboxInitFailedError,
   SandboxManager,
+  SRT_ALLOW_NESTED_USERNS_ENV,
 } from '../sandbox/sandbox-adapter.js'
-import { getBootstrapSession, runWithNewHostSession } from '../sessionHost.js'
+import {
+  getBootstrapSession,
+  runWithNewHostSession,
+  runWithSession,
+} from '../sessionHost.js'
 import { resetSettingsCache } from '../settings/settingsCache.js'
 
 afterEach(() => {
@@ -392,6 +401,7 @@ describe('2.1.331 Multi-Host ALS Isolation: Classifier, Sandbox, Compact & Stop-
       errors: [],
       warnings: [],
     })
+    await SandboxManager.reset()
 
     try {
       const askA = async () => true
@@ -509,6 +519,7 @@ describe('2.1.331 Multi-Host ALS Isolation: Classifier, Sandbox, Compact & Stop-
       BaseSandboxManager.getFsReadConfig = origGetFsReadConfig
       BaseSandboxManager.getConfig = origGetConfig
       BaseSandboxManager.checkDependencies = origCheckDeps
+      await SandboxManager.reset().catch(() => {})
       if (prevConfigDir === undefined) {
         delete process.env.CLAUDE_CONFIG_DIR
       } else {
@@ -873,6 +884,185 @@ describe('2.1.331 Multi-Host ALS Isolation: Classifier, Sandbox, Compact & Stop-
       } else {
         process.env.USER_TYPE = prevUserType
       }
+    }
+  })
+
+  test('C2 & M-ALS1: per-host dependency memo isolation, reset clears current host cache even with peer active, no global SRT_ALLOW_NESTED_USERNS leak, and multi-tenant askCallback/sessionAllowedHosts guards', async () => {
+    if (!SandboxManager.isSupportedPlatform()) {
+      return
+    }
+
+    const tempConfigDir = mkdtempSync(join(tmpdir(), 'als-sbx-c2-mals1-'))
+    mkdirSync(tempConfigDir, { recursive: true })
+    writeFileSync(
+      join(tempConfigDir, 'settings.json'),
+      JSON.stringify({
+        sandbox: {
+          enabled: true,
+          network: { deniedDomains: ['blocked.example'] },
+        },
+      }),
+    )
+    const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
+    const prevNestedEnv = process.env[SRT_ALLOW_NESTED_USERNS_ENV]
+    delete process.env[SRT_ALLOW_NESTED_USERNS_ENV]
+    process.env.CLAUDE_CONFIG_DIR = tempConfigDir
+    resetSettingsCache()
+
+    const origInitialize = BaseSandboxManager.initialize
+    const origUpdateConfig = BaseSandboxManager.updateConfig
+    const origReset = BaseSandboxManager.reset
+    const origCheckDeps = BaseSandboxManager.checkDependencies
+
+    let capturedAsk: SandboxAskCallback | undefined
+    const syncedConfigs: SandboxRuntimeConfig[] = []
+    let depErrorsForNextCall: string[] = []
+
+    BaseSandboxManager.checkDependencies = () => ({
+      errors: [...depErrorsForNextCall],
+      warnings: [],
+    })
+    BaseSandboxManager.initialize = async (
+      cfg: SandboxRuntimeConfig,
+      ask?: SandboxAskCallback,
+    ) => {
+      syncedConfigs.push(cfg)
+      capturedAsk = ask
+    }
+    BaseSandboxManager.updateConfig = (cfg: SandboxRuntimeConfig) => {
+      syncedConfigs.push(cfg)
+    }
+    BaseSandboxManager.reset = async () => {
+      capturedAsk = undefined
+    }
+
+    await SandboxManager.reset()
+
+    try {
+      // 1. C2: Host A caches missing deps error -> Host B gets its OWN fresh cache (empty errors)
+      await runWithNewHostSession(
+        { id: 'sess-c2-a', cwd: '/c2-a', originalCwd: '/c2-a' },
+        async () => {
+          depErrorsForNextCall = ['bwrap missing on host A']
+          expect(SandboxManager.checkDependencies().errors).toEqual([
+            'bwrap missing on host A',
+          ])
+
+          // Host B sees clean deps instead of Host A's stale error
+          let sessionC2B: ReturnType<typeof getBootstrapSession> | undefined
+          await runWithNewHostSession(
+            { id: 'sess-c2-b', cwd: '/c2-b', originalCwd: '/c2-b' },
+            async sB => {
+              sessionC2B = sB
+              depErrorsForNextCall = []
+              expect(SandboxManager.checkDependencies().errors).toEqual([])
+              await SandboxManager.initialize(async () => true)
+            },
+          )
+
+          // Resetting Host A while Host B is active STILL clears Host A's dependency memo!
+          depErrorsForNextCall = []
+          await SandboxManager.reset()
+          expect(SandboxManager.checkDependencies().errors).toEqual([])
+
+          // Clean up Host B inside its own ALS before scenario 2
+          if (sessionC2B) {
+            await runWithSession(sessionC2B, () => SandboxManager.reset())
+          }
+        },
+      )
+
+      // 2. M-ALS1: askCallback executes under owning host's ALS, fails closed when multiple survivors conflict,
+      //    never leaks SRT_ALLOW_NESTED_USERNS to global process.env, and blocks unstarted/denied sessionAllowedHosts.
+      const observedSessionIdsInB: string[] = []
+      const askA: SandboxAskCallback = async () => true
+      const askB: SandboxAskCallback = async () => {
+        observedSessionIdsInB.push(getBootstrapSession().id)
+        return true
+      }
+      const askC: SandboxAskCallback = async () => true
+
+      await runWithNewHostSession(
+        { id: 'sess-mals-a', cwd: '/mals-a', originalCwd: '/mals-a' },
+        async sessionA => {
+          depErrorsForNextCall = []
+          await SandboxManager.initialize(askA)
+          expect(process.env[SRT_ALLOW_NESTED_USERNS_ENV]).toBeUndefined()
+          // Peer Host A adds a denied domain — must NOT bleed into Host B's synced proxy config
+          addSessionAllowedHost('blocked.example')
+
+          // Unstarted host D adds a host — must NOT bleed into started hosts' merged proxy config
+          runWithNewHostSession(
+            { id: 'sess-mals-unstarted', cwd: '/mals-d' },
+            () => {
+              addSessionAllowedHost('unstarted-leak.example')
+            },
+          )
+
+          await runWithNewHostSession(
+            { id: 'sess-mals-b', cwd: '/mals-b', originalCwd: '/mals-b' },
+            async sessionB => {
+              await SandboxManager.initialize(askB)
+              addSessionAllowedHost('allowed-b.example')
+              addSessionAllowedHost('blocked.example')
+
+              const lastCfg = syncedConfigs[syncedConfigs.length - 1]
+              expect(lastCfg?.network?.allowedDomains).toContain(
+                'allowed-b.example',
+              )
+              expect(lastCfg?.network?.allowedDomains).not.toContain(
+                'unstarted-leak.example',
+              )
+              expect(lastCfg?.network?.allowedDomains).not.toContain(
+                'blocked.example',
+              )
+
+              // Host A resets -> ONLY Host B survives -> askB runs inside Host B's ALS (NOT Host A's!)
+              await runWithSession(sessionA, () => SandboxManager.reset())
+              expect(capturedAsk).toBeDefined()
+              const soleRes = await runWithSession(sessionA, () =>
+                capturedAsk!({ host: 'sole-survivor.example', port: 443 }),
+              )
+              expect(soleRes).toBe(true)
+              expect(observedSessionIdsInB).toEqual([sessionB.id])
+
+              // Now Host C ALSO starts -> TWO surviving tenants (B and C) while proxy owner A is reset
+              // -> ambiguous proxy callback under A's captured ALS MUST fail closed!
+              await runWithNewHostSession(
+                { id: 'sess-mals-c', cwd: '/mals-c', originalCwd: '/mals-c' },
+                async () => {
+                  await SandboxManager.initialize(askC)
+                  const ambiguousRes = await runWithSession(sessionA, () =>
+                    capturedAsk!({ host: 'ambiguous.example', port: 443 }),
+                  )
+                  expect(ambiguousRes).toBe(false)
+                  await SandboxManager.reset()
+                },
+              )
+
+              await SandboxManager.reset()
+            },
+          )
+        },
+      )
+    } finally {
+      BaseSandboxManager.initialize = origInitialize
+      BaseSandboxManager.updateConfig = origUpdateConfig
+      BaseSandboxManager.reset = origReset
+      BaseSandboxManager.checkDependencies = origCheckDeps
+      await SandboxManager.reset().catch(() => {})
+      if (prevNestedEnv === undefined) {
+        delete process.env[SRT_ALLOW_NESTED_USERNS_ENV]
+      } else {
+        process.env[SRT_ALLOW_NESTED_USERNS_ENV] = prevNestedEnv
+      }
+      if (prevConfigDir === undefined) {
+        delete process.env.CLAUDE_CONFIG_DIR
+      } else {
+        process.env.CLAUDE_CONFIG_DIR = prevConfigDir
+      }
+      resetSettingsCache()
+      rmSync(tempConfigDir, { recursive: true, force: true })
     }
   })
 })

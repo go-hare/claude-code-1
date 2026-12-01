@@ -65,7 +65,7 @@ import {
   getLiveSandboxHostStates,
   getSandboxHostState,
   normalizeSandboxSessionHost,
-  resolveActiveSandboxAskCallback,
+  resolveActiveSandboxAskTarget,
   type SandboxHostState,
   SandboxInitFailedError,
   setProxyOwnerHostState,
@@ -93,7 +93,10 @@ function installHostSettingsSubscriptions(hostState: SandboxHostState): void {
       const nextConfig = convertToSandboxRuntimeConfig(settings)
       const currentPlat = getPlatform()
       if (currentPlat === 'linux' || currentPlat === 'wsl') {
-        process.env[SRT_ALLOW_NESTED_USERNS_ENV] =
+        // Scope SRT_ALLOW_NESTED_USERNS per SessionHost instead of mutating
+        // global process.env across concurrent hosts; wrapCommands propagates
+        // it per wrapped command / env copy.
+        hostState.srtAllowNestedUserns =
           getSrtAllowNestedUsernsEnv(settings)[SRT_ALLOW_NESTED_USERNS_ENV]
       }
       applySandboxRuntimeConfig(nextConfig, cfg => {
@@ -193,28 +196,36 @@ export async function initialize(
 
   // Always install a delegating callback on the singleton BaseSandboxManager so
   // that if Host A initializes without a callback and Host B later joins with
-  // askB, Host B's callback is live. Also enforces allowManagedDomainsOnly +
-  // densable 2.1.219 strictAllowlist (deny without prompt).
+  // askB, Host B's callback is live. Evaluates policy gates and executes the
+  // target callback strictly inside the owning host's ALS so Tenant B's ask
+  // callback never runs under Tenant A's ALS or policy context.
   const wrappedCallback: SandboxAskCallback = async (
     hostPattern: NetworkHostPattern,
   ) => {
-    if (shouldAllowManagedSandboxDomainsOnly()) {
-      logForDebugging(
-        `[sandbox] Blocked network request to ${hostPattern.host} (allowManagedDomainsOnly)`,
-      )
+    const target = resolveActiveSandboxAskTarget()
+    if (!target) {
       return false
     }
-    if (resolveSandboxStrictAllowlist()) {
-      logForDebugging(
-        `[sandbox] Blocked network request to ${hostPattern.host} (strictAllowlist)`,
-      )
-      return false
+    const invokeForTarget = async (): Promise<boolean> => {
+      if (shouldAllowManagedSandboxDomainsOnly()) {
+        logForDebugging(
+          `[sandbox] Blocked network request to ${hostPattern.host} (allowManagedDomainsOnly)`,
+        )
+        return false
+      }
+      if (resolveSandboxStrictAllowlist()) {
+        logForDebugging(
+          `[sandbox] Blocked network request to ${hostPattern.host} (strictAllowlist)`,
+        )
+        return false
+      }
+      return target.callback(hostPattern)
     }
-    const activeAsk = resolveActiveSandboxAskCallback()
-    if (!activeAsk) {
-      return false
+    const targetSession = target.hostState.sessionRef?.deref()
+    if (targetSession && target.hostState !== getSandboxHostState()) {
+      return runWithSession(targetSession, invokeForTarget)
     }
-    return activeAsk(hostPattern)
+    return invokeForTarget()
   }
 
   // Create the initialization promise synchronously (before any await) to prevent
@@ -244,7 +255,7 @@ export async function initialize(
       const runtimeConfig = convertToSandboxRuntimeConfig(settings)
       const platForInit = getPlatform()
       if (platForInit === 'linux' || platForInit === 'wsl') {
-        process.env[SRT_ALLOW_NESTED_USERNS_ENV] =
+        hostState.srtAllowNestedUserns =
           getSrtAllowNestedUsernsEnv(settings)[SRT_ALLOW_NESTED_USERNS_ENV]
       }
       const hasNetworkLists =
@@ -346,6 +357,9 @@ export async function reset(): Promise<void> {
   hostState.bareGitRepoScrubPaths.length = 0
   hostState.disabledFsDiagnostic = null
   hostState.fsReadConfigMemo = undefined
+  hostState.baseCheckDependenciesMemo = undefined
+  hostState.baseIsSupportedPlatformMemo = undefined
+  hostState.srtAllowNestedUserns = undefined
   resetSymlinkedDenyScrubState()
   // densable mSb drops whole CFd (sessionAllowedHosts with it)
   hostState.sessionAllowedHosts.clear()
