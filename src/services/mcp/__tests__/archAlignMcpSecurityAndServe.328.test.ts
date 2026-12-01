@@ -7,7 +7,6 @@ import {
   InMemoryTransport,
   UnauthorizedError,
 } from '@modelcontextprotocol/client'
-import axios from 'axios'
 import { z } from 'zod/v4'
 import {
   checkAgentInlineMcpUrlSsrf,
@@ -49,9 +48,12 @@ import {
   IssuerEchoCrossOriginError,
   maybeAppendOfflineAccess,
   McpClientRegistrationDeferredError,
+  type McpRevocationFetchOptions,
   revokeReplacedServerTokens,
+  revokeServerTokens,
   snapshotServerTokens,
 } from '../auth.js'
+import { revokeTokensAtServer } from '../auth/revocation.js'
 import {
   completeResourceTemplate,
   composeMcpTool,
@@ -554,11 +556,29 @@ describe('[P0-7 + P1-7] MCP OAuth RFC 8414 issuer-echo, deferred DCR, revocation
         },
       })
 
-      const origAxiosPost = axios.post
       const revokedTokens: string[] = []
+      const seenRequests: Array<{ method: string; url: string }> = []
+      let lookupCalls = 0
 
-      const metadataFetch = async () =>
-        new Response(
+      const authFetchFn: NonNullable<
+        McpRevocationFetchOptions['fetchFn']
+      > = async (url, init) => {
+        const urlStr = String(url)
+        const method = (init?.method ?? 'GET').toUpperCase()
+        seenRequests.push({ method, url: urlStr })
+        if (
+          method === 'POST' &&
+          urlStr === 'https://auth.revoke-test.example.com/revoke'
+        ) {
+          const body = new URLSearchParams(
+            typeof init?.body === 'string' ? init.body : '',
+          )
+          revokedTokens.push(
+            `${body.get('token_type_hint')}:${body.get('token')}`,
+          )
+          return new Response('', { status: 200 })
+        }
+        return new Response(
           JSON.stringify({
             issuer: 'https://auth.revoke-test.example.com',
             authorization_endpoint:
@@ -569,10 +589,14 @@ describe('[P0-7 + P1-7] MCP OAuth RFC 8414 issuer-echo, deferred DCR, revocation
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         )
+      }
 
-      const mockLookup: NonNullable<
-        Parameters<typeof revokeReplacedServerTokens>[3]
-      >['lookup'] = (_hostname, opts, cb) => {
+      const mockLookup: NonNullable<McpRevocationFetchOptions['lookup']> = (
+        _hostname,
+        opts,
+        cb,
+      ) => {
+        lookupCalls++
         if (opts && typeof opts === 'object' && 'all' in opts && opts.all) {
           cb(null, [{ address: '93.184.216.34', family: 4 }])
         } else {
@@ -580,32 +604,162 @@ describe('[P0-7 + P1-7] MCP OAuth RFC 8414 issuer-echo, deferred DCR, revocation
         }
       }
 
-      const axiosPostSpy = mock(async (_url: string, data: unknown) => {
-        if (data instanceof URLSearchParams) {
-          revokedTokens.push(
-            `${data.get('token_type_hint')}:${data.get('token')}`,
-          )
-        }
-        return { status: 200, data: {} }
+      await revokeReplacedServerTokens(serverName, config, snap!, {
+        fetchFn: authFetchFn,
+        lookup: mockLookup,
       })
-      axios.post = axiosPostSpy as unknown as typeof axios.post
+      expect(revokedTokens).toEqual([
+        'refresh_token:old-refresh-token',
+        'access_token:old-access-token',
+      ])
+      // Both metadata discovery GET and revocation POSTs went through fetchFn & SSRF lookup
+      expect(seenRequests.some(r => r.method === 'GET')).toBe(true)
+      expect(
+        seenRequests.filter(
+          r =>
+            r.method === 'POST' &&
+            r.url === 'https://auth.revoke-test.example.com/revoke',
+        ),
+      ).toHaveLength(2)
+      expect(lookupCalls).toBeGreaterThanOrEqual(3)
+      // New tokens in storage remain intact
+      expect(storage.read()?.mcpOAuth?.[key]?.accessToken).toBe(
+        'new-access-token',
+      )
+    } finally {
+      storageSpy.mockRestore()
+    }
+  })
 
-      try {
-        await revokeReplacedServerTokens(serverName, config, snap!, {
-          fetchFn: metadataFetch,
-          lookup: mockLookup,
-        })
-        expect(revokedTokens).toEqual([
-          'refresh_token:old-refresh-token',
-          'access_token:old-access-token',
-        ])
-        // New tokens in storage remain intact
-        expect(storage.read()?.mcpOAuth?.[key]?.accessToken).toBe(
-          'new-access-token',
-        )
-      } finally {
-        axios.post = origAxiosPost
+  test('[H3/L2] token revocation blocks SSRF and non-HTTPS revocation_endpoint and threads options through revokeServerTokens', async () => {
+    const serverName = 'revoke-ssrf-test'
+    const config = {
+      type: 'http' as const,
+      url: 'https://mcp.ssrf-revoke.example.com/mcp',
+    }
+    const mockLookup: NonNullable<McpRevocationFetchOptions['lookup']> = (
+      _hostname,
+      opts,
+      cb,
+    ) => {
+      if (opts && typeof opts === 'object' && 'all' in opts && opts.all) {
+        cb(null, [{ address: '93.184.216.34', family: 4 }])
+      } else {
+        cb(null, '93.184.216.34', 4)
       }
+    }
+
+    for (const blockedEndpoint of [
+      'http://169.254.169.254/revoke',
+      'https://169.254.169.254/revoke',
+      'http://auth.example.com/revoke',
+    ]) {
+      const postTargets: string[] = []
+      const fetchFn: NonNullable<McpRevocationFetchOptions['fetchFn']> = async (
+        url,
+        init,
+      ) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'POST') {
+          postTargets.push(String(url))
+          return new Response('', { status: 200 })
+        }
+        return new Response(
+          JSON.stringify({
+            issuer: 'https://auth.ssrf-revoke.example.com',
+            authorization_endpoint:
+              'https://auth.ssrf-revoke.example.com/authorize',
+            token_endpoint: 'https://auth.ssrf-revoke.example.com/token',
+            revocation_endpoint: blockedEndpoint,
+            response_types_supported: ['code'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+
+      const failure = await revokeTokensAtServer(
+        serverName,
+        config,
+        {
+          accessToken: 'secret-access',
+          refreshToken: 'secret-refresh',
+          clientId: 'cid-ssrf',
+          discoveryState: {
+            authorizationServerUrl: 'https://auth.ssrf-revoke.example.com',
+          },
+        },
+        { fetchFn, lookup: mockLookup },
+      )
+      expect(failure).toBe('server_revoke_failed')
+      expect(postTargets).toEqual([])
+    }
+
+    // Also verify revokeServerTokens forwards fetchFn/lookup and handles 401 Bearer fallback
+    const key = getServerKey(serverName, config)
+    let memData: SecureStorageData = {
+      mcpOAuth: {
+        [key]: {
+          serverName,
+          serverUrl: config.url,
+          accessToken: 'bearer-tok',
+          refreshToken: 'refresh-tok',
+          expiresAt: Date.now() + 60_000,
+          clientId: 'cid-clear',
+          discoveryState: {
+            authorizationServerUrl: 'https://auth.ssrf-revoke.example.com',
+          },
+        },
+      },
+    }
+    const storage: SecureStorage = {
+      name: 'memory-test',
+      read: () => memData,
+      readAsync: async () => memData,
+      update: d => {
+        memData = d
+        return { success: true }
+      },
+      delete: () => true,
+    }
+    const storageSpy = spyOn(
+      secureStorageMod,
+      'getSecureStorage',
+    ).mockReturnValue(storage)
+    try {
+      let postAttempt = 0
+      const authHeadersSeen: Array<string | null> = []
+      const fetchFn: NonNullable<McpRevocationFetchOptions['fetchFn']> = async (
+        _url,
+        init,
+      ) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'POST') {
+          postAttempt++
+          const hdrs = new Headers(init?.headers)
+          authHeadersSeen.push(hdrs.get('authorization'))
+          if (postAttempt === 1) {
+            return new Response('', { status: 401 })
+          }
+          return new Response('', { status: 200 })
+        }
+        return new Response(
+          JSON.stringify({
+            issuer: 'https://auth.ssrf-revoke.example.com',
+            authorization_endpoint:
+              'https://auth.ssrf-revoke.example.com/authorize',
+            token_endpoint: 'https://auth.ssrf-revoke.example.com/token',
+            revocation_endpoint: 'https://auth.ssrf-revoke.example.com/revoke',
+            response_types_supported: ['code'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      const res = await revokeServerTokens(serverName, config, {
+        fetchFn,
+        lookup: mockLookup,
+      })
+      expect(res.cleared).toBe(true)
+      // Attempt 1 (refresh, 401) -> Attempt 2 (refresh retry with Bearer) -> Attempt 3 (access)
+      expect(postAttempt).toBe(3)
+      expect(authHeadersSeen[1]).toBe('Bearer bearer-tok')
     } finally {
       storageSpy.mockRestore()
     }

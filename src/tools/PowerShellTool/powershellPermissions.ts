@@ -57,6 +57,8 @@ import {
 import { powershellCommandIsSafe } from './powershellSecurity.js'
 import {
   argLeaksValue,
+  hasUnsafePopLocationArgs,
+  hasUnsafePushLocationArgs,
   hasUnsafeSetLocationArgs,
   isAllowlistedCommand,
   isCwdChangingCmdlet,
@@ -1359,23 +1361,43 @@ export async function powershellToolHasPermission(
     })
   }
 
-  // SEA #1158: Set-Location / cd carrying extra arguments (extra positional
-  // args like `cd . extraArg`, common/variable-writing parameters like
-  // `-ErrorAction SilentlyContinue -OutVariable foo`, or duplicate/unknown
-  // flags) must prompt for approval rather than auto-allowing. Placed in
-  // decisions[] so explicit deny rules still win under collect-then-reduce.
-  if (
-    getFeatureValue_CACHED_MAY_BE_STALE('tengu_plumb_kestrel', true) &&
-    allSubCommands.some(
-      ({ element }) =>
-        element.nameType !== 'application' &&
-        resolveToCanonical(element.name) === 'set-location' &&
-        hasUnsafeSetLocationArgs(element),
+  const exactAllowApproved =
+    exactMatchResult.behavior === 'allow' &&
+    allSubCommands[0] !== undefined &&
+    allSubCommands.every(
+      sc =>
+        sc.element.nameType !== 'application' &&
+        !argLeaksValue(sc.text, sc.element),
     )
+
+  // SEA #1158: Set-Location / Push-Location / Pop-Location (and aliases
+  // cd/sl/chdir/pushd/popd) carrying extra arguments (extra positional
+  // args like `cd . extraArg`, common/variable-writing parameters like
+  // `-ErrorAction SilentlyContinue -OutVariable foo`, ArrayLiteralAst
+  // `Set-Location a, b`, dynamic/splatted args, or duplicate/unknown
+  // flags) must prompt for approval rather than auto-allowing or being
+  // silently allowed by a wildcard prefix rule like `PowerShell(Set-Location:*)`.
+  // Placed in decisions[] so explicit deny rules still win under
+  // collect-then-reduce. Honor an explicit exact-command allow rule
+  // (`exactAllowApproved`) so accepting `suggestionForExactCommand(command)`
+  // does not cause an infinite re-prompt loop.
+  if (
+    !exactAllowApproved &&
+    getFeatureValue_CACHED_MAY_BE_STALE('tengu_plumb_kestrel', true) &&
+    allSubCommands.some(({ element }) => {
+      if (element.nameType === 'application') return false
+      const canonical = resolveToCanonical(element.name)
+      return (
+        (canonical === 'set-location' && hasUnsafeSetLocationArgs(element)) ||
+        (canonical === 'push-location' && hasUnsafePushLocationArgs(element)) ||
+        (canonical === 'pop-location' && hasUnsafePopLocationArgs(element))
+      )
+    })
   ) {
     const decisionReason: PermissionDecisionReason = {
       type: 'other' as const,
-      reason: 'Set-Location / cd with extra arguments requires approval',
+      reason:
+        'Set-Location / Push-Location / Pop-Location with extra arguments requires approval',
     }
     decisions.push({
       behavior: 'ask',
@@ -1588,15 +1610,7 @@ export async function powershellToolHasPermission(
   // `PowerShell(code .\build.ps1)`. Checking only allSubCommands[0] lets the
   // second statement (nameType=application, a script path) through. Require
   // EVERY subcommand to have nameType !== 'application'.
-  if (
-    exactMatchResult.behavior === 'allow' &&
-    allSubCommands[0] !== undefined &&
-    allSubCommands.every(
-      sc =>
-        sc.element.nameType !== 'application' &&
-        !argLeaksValue(sc.text, sc.element),
-    )
-  ) {
+  if (exactAllowApproved) {
     decisions.push(exactMatchResult)
   }
 

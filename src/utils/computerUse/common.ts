@@ -57,11 +57,12 @@ export const CLI_CU_CAPABILITIES: Omit<
   'hostBundleId'
 > = {
   screenshotFiltering: process.platform === 'darwin' ? 'native' : 'none',
-  platform: (process.platform === 'win32'
-    ? 'win32'
-    : process.platform === 'linux'
-      ? 'linux'
-      : 'darwin') as ComputerExecutor['capabilities']['platform'],
+  platform:
+    process.platform === 'win32'
+      ? 'win32'
+      : process.platform === 'linux'
+        ? 'linux'
+        : 'darwin',
 }
 
 export function isComputerUseMCPServer(name: string): boolean {

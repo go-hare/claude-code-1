@@ -9,7 +9,7 @@
 
 import { constants } from 'fs'
 import { homedir } from 'os'
-import { lstat, mkdir, open, readlink, type FileHandle } from 'fs/promises'
+import fsPromises, { type FileHandle, open, readlink } from 'fs/promises'
 import { basename, dirname, isAbsolute, join, resolve } from 'path'
 import { getErrnoCode } from './errors.js'
 import {
@@ -397,7 +397,7 @@ export async function snapshotApprovedReadIdentity(
       continue
     }
     try {
-      const st = await lstat(candidate, { bigint: true })
+      const st = await fsPromises.lstat(candidate, { bigint: true })
       if (st.isFile()) {
         return { dev: st.dev, ino: st.ino }
       }
@@ -532,7 +532,8 @@ export async function openApprovedRead(
     openPath: string,
     skipMacosSymlink: boolean,
   ): Promise<ApprovedRead> => {
-    if ((await lstat(openPath)).isSymbolicLink()) throw readRefusal(filePath)
+    if ((await fsPromises.lstat(openPath)).isSymbolicLink())
+      throw readRefusal(filePath)
     const handle = await openAbortable(
       openPath,
       withNofollow,
@@ -754,6 +755,23 @@ export async function openApprovedWrite(
     }
   }
 
+  const assertLeafNotSymlink = async (targetPath: string): Promise<void> => {
+    let isLink = false
+    try {
+      const st = await fsPromises.lstat(targetPath)
+      isLink = st.isSymbolicLink()
+    } catch (err) {
+      if (getErrnoCode(err) !== 'ENOENT') {
+        throw err
+      }
+    }
+    if (isLink) {
+      throw new SymlinkResolutionChangedError(
+        refusingSymlinkLeafWriteMessage(filePath),
+      )
+    }
+  }
+
   const openViaPath = async (): Promise<ApprovedWrite> => {
     if (opts?.createParents) {
       await getFsImplementation().mkdir(dirname(filePath))
@@ -768,16 +786,22 @@ export async function openApprovedWrite(
         isNetworkSpecialPath(join(parent.resolvedPath, leaf), platform)
       )
     ) {
-      if (!parent.isSymlink) await lstat(dirname(filePath))
+      if (!parent.isSymlink) await fsPromises.lstat(dirname(filePath))
       throw writeRefusal(filePath)
     }
     const resolvedParent = parent.resolvedPath
     if (!parentApproved(resolvedParent)) throw writeRefusal(filePath)
+    if (opts?.leaf !== 'replace') {
+      await assertLeafNotSymlink(filePath)
+    }
     return {
       ioPath: filePath,
       canonicalPath: join(resolvedParent, leaf),
       recheckBeforeWrite: async () => {
         recheck()
+        if (opts?.leaf !== 'replace') {
+          await assertLeafNotSymlink(filePath)
+        }
       },
       close: async () => {},
     }
@@ -826,7 +850,7 @@ export async function openApprovedWrite(
         for (let cur = parent; ; cur = dirname(cur)) {
           const got = safeResolvePath(getFsImplementation(), cur)
           if (got.isCanonical) {
-            await lstat(join(got.resolvedPath, chain[0]!))
+            await fsPromises.lstat(join(got.resolvedPath, chain[0]!))
             break
           }
           if (dirname(cur) === cur) break
@@ -866,19 +890,8 @@ export async function openApprovedWrite(
     }
     let resolvedDir = await dirOf(dirHandle, cursor)
     const landing = join(resolvedDir, ...missing)
-    const assertLeafNotSymlink = async (targetPath: string): Promise<void> => {
-      const isLink = await lstat(targetPath).then(
-        st => st.isSymbolicLink(),
-        () => false,
-      )
-      if (isLink) {
-        throw new SymlinkResolutionChangedError(
-          refusingSymlinkLeafWriteMessage(filePath),
-        )
-      }
-    }
     if (!parentApproved(landing)) {
-      if (missing.length === 0) {
+      if (missing.length === 0 && opts?.leaf !== 'replace') {
         const leafPath = join(
           viaProc ? `/proc/self/fd/${dirHandle.fd}` : resolvedDir,
           leaf,
@@ -887,18 +900,11 @@ export async function openApprovedWrite(
       }
       throw writeRefusal(filePath)
     }
-    if (missing.length === 0 && opts?.leaf !== 'replace') {
-      const leafPath = join(
-        viaProc ? `/proc/self/fd/${dirHandle.fd}` : resolvedDir,
-        leaf,
-      )
-      await assertLeafNotSymlink(leafPath)
-    }
     for (const segment of missing) {
       const from = viaProc ? `/proc/self/fd/${dirHandle.fd}` : resolvedDir
       let mkdirErr: unknown = null
       try {
-        await mkdir(join(from, segment))
+        await fsPromises.mkdir(join(from, segment))
       } catch (err) {
         mkdirErr = err
         if (getErrnoCode(err) !== 'EEXIST') throw err
@@ -920,6 +926,13 @@ export async function openApprovedWrite(
       const expected = join(resolvedDir, segment)
       resolvedDir = await dirOf(dirHandle, expected)
       if (resolvedDir !== expected) throw writeRefusal(filePath)
+    }
+    if (opts?.leaf !== 'replace') {
+      const leafPath = join(
+        viaProc ? `/proc/self/fd/${dirHandle.fd}` : resolvedDir,
+        leaf,
+      )
+      await assertLeafNotSymlink(leafPath)
     }
     if (!viaProc) {
       recheck()

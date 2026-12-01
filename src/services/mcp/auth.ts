@@ -60,6 +60,7 @@ export {
   wrapFetchWithStepUpDetection,
 } from './auth/provider.js'
 export {
+  type McpRevocationFetchOptions,
   revokeReplacedMcpTokens,
   revokeReplacedServerTokens,
   revokeServerTokens,

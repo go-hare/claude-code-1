@@ -127,6 +127,9 @@ export const WMI_CIM_CMDLETS = new Set([
  * asserts this set covers every additionalCommandIsDangerousCallback entry.
  */
 export const ARG_GATED_CMDLETS = new Set([
+  'set-location',
+  'push-location',
+  'pop-location',
   'select-object',
   'sort-object',
   'group-object',

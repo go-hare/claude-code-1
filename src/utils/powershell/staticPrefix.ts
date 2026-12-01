@@ -27,7 +27,7 @@ import {
  * Returns null for commands we won't suggest (shells, eval cmdlets, path-like
  * invocations) or can't extract a meaningful prefix from.
  */
-async function extractPrefixFromElement(
+export async function extractPrefixFromElement(
   cmd: ParsedCommandElement,
 ): Promise<string | null> {
   // nameType === 'application' means the raw name had path chars (./x, x\y,

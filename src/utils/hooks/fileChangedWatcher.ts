@@ -207,12 +207,21 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
     // polling for the explicit matcher file list on Linux+Bun.
     const usePolling =
       process.platform === 'linux' && typeof process.versions?.bun === 'string'
+    const pollInterval = 200
     const current = chokidar.watch(paths, {
       persistent: true,
       ignoreInitial: true,
-      awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 200 },
+      awaitWriteFinish: { stabilityThreshold: 500, pollInterval },
       ignorePermissionErrors: true,
-      ...(usePolling ? { usePolling: true, interval: 200 } : {}),
+      ...(usePolling
+        ? {
+            usePolling: true,
+            interval: pollInterval,
+            binaryInterval: pollInterval,
+            depth: 0,
+            ignored: /(^|[/\\])(node_modules|\.git)([/\\]|$)/,
+          }
+        : {}),
     })
     watcher = current
 

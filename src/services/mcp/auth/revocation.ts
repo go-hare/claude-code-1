@@ -1,7 +1,9 @@
 import type { FetchLike } from '@modelcontextprotocol/client'
-import axios from 'axios'
 import { errorMessage } from '../../../utils/errors.js'
-import type { ssrfGuardedLookup } from '../../../utils/hooks/ssrfGuard.js'
+import {
+  isLoopbackAddressOrHostname,
+  type ssrfGuardedLookup,
+} from '../../../utils/hooks/ssrfGuard.js'
 import { logMCPDebug } from '../../../utils/log.js'
 import { getSecureStorage } from '../../../utils/secureStorage/index.js'
 import type { SecureStorageData } from '../../../utils/secureStorage/types.js'
@@ -17,9 +19,15 @@ import {
 import {
   createAuthFetch,
   fetchAuthServerMetadata,
-  getAuthConfiguredHeadersForUrl,
   wrapAuthFetchWithHeaders,
 } from './fetchAndDiscovery.js'
+
+export type McpRevocationFetchOptions = {
+  fetchFn?: FetchLike
+  lookup?: typeof ssrfGuardedLookup
+}
+
+const REVOCATION_REQUEST_TIMEOUT_MS = 30_000
 
 /**
  * Revokes a single token on the OAuth server.
@@ -46,7 +54,7 @@ async function revokeToken({
   clientSecret,
   accessToken,
   authMethod = 'client_secret_basic',
-  configuredHeaders,
+  authFetch,
 }: {
   serverName: string
   endpoint: string
@@ -56,14 +64,13 @@ async function revokeToken({
   clientSecret?: string
   accessToken?: string
   authMethod?: 'client_secret_basic' | 'client_secret_post'
-  configuredHeaders?: Record<string, string>
+  authFetch: FetchLike
 }): Promise<void> {
   const params = new URLSearchParams()
   params.set('token', token)
   params.set('token_type_hint', tokenTypeHint)
 
   const headers: Record<string, string> = {
-    ...configuredHeaders,
     'Content-Type': 'application/x-www-form-urlencoded',
   }
 
@@ -89,35 +96,48 @@ async function revokeToken({
     )
   }
 
-  try {
-    await axios.post(endpoint, params, { headers })
+  const response = await authFetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: params.toString(),
+    signal: AbortSignal.timeout(REVOCATION_REQUEST_TIMEOUT_MS),
+  })
+  void response.body?.cancel().catch(() => {})
+  if (response.ok) {
     logMCPDebug(serverName, `Successfully revoked ${tokenTypeHint}`)
-  } catch (error: unknown) {
-    // Fallback for non-RFC-7009-compliant servers that require Bearer auth
-    if (
-      axios.isAxiosError(error) &&
-      error.response?.status === 401 &&
-      accessToken
-    ) {
-      logMCPDebug(
-        serverName,
-        `Got 401, retrying ${tokenTypeHint} revocation with Bearer auth`,
-      )
-      // RFC 6749 §2.3.1: must not send more than one auth method. The retry
-      // switches to Bearer — clear any client creds from the body.
-      params.delete('client_id')
-      params.delete('client_secret')
-      await axios.post(endpoint, params, {
-        headers: { ...headers, Authorization: `Bearer ${accessToken}` },
-      })
-      logMCPDebug(
-        serverName,
-        `Successfully revoked ${tokenTypeHint} with Bearer auth`,
-      )
-    } else {
-      throw error
-    }
+    return
   }
+
+  // Fallback for non-RFC-7009-compliant servers that require Bearer auth
+  if (response.status === 401 && accessToken) {
+    logMCPDebug(
+      serverName,
+      `Got 401, retrying ${tokenTypeHint} revocation with Bearer auth`,
+    )
+    // RFC 6749 §2.3.1: must not send more than one auth method. The retry
+    // switches to Bearer — clear any client creds from the body.
+    params.delete('client_id')
+    params.delete('client_secret')
+    const retryResponse = await authFetch(endpoint, {
+      method: 'POST',
+      headers: { ...headers, Authorization: `Bearer ${accessToken}` },
+      body: params.toString(),
+      signal: AbortSignal.timeout(REVOCATION_REQUEST_TIMEOUT_MS),
+    })
+    void retryResponse.body?.cancel().catch(() => {})
+    if (!retryResponse.ok) {
+      throw new Error(
+        `Token revocation retry failed with HTTP ${retryResponse.status}`,
+      )
+    }
+    logMCPDebug(
+      serverName,
+      `Successfully revoked ${tokenTypeHint} with Bearer auth`,
+    )
+    return
+  }
+
+  throw new Error(`Token revocation failed with HTTP ${response.status}`)
 }
 
 export async function snapshotMcpOAuthTokens(
@@ -155,10 +175,7 @@ export async function revokeTokensAtServer(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
   tokens: McpOAuthTokenSnapshot,
-  options?: {
-    fetchFn?: FetchLike
-    lookup?: typeof ssrfGuardedLookup
-  },
+  options?: McpRevocationFetchOptions,
 ): Promise<string | undefined> {
   let failure: string | undefined
   try {
@@ -188,11 +205,18 @@ export async function revokeTokensAtServer(
         failure = 'no_revocation_endpoint'
       } else {
         const revocationEndpointStr = String(revocationEndpoint)
-        const configuredHeaders = await getAuthConfiguredHeadersForUrl(
-          serverName,
-          serverConfig,
-          revocationEndpointStr,
-        )
+        const revocationUrl = new URL(revocationEndpointStr)
+        const asUrlParsed = new URL(asUrl)
+        const allowLoopbackHttp =
+          revocationUrl.protocol === 'http:' &&
+          isLoopbackAddressOrHostname(revocationUrl.hostname) &&
+          asUrlParsed.protocol === 'http:' &&
+          isLoopbackAddressOrHostname(asUrlParsed.hostname)
+        if (revocationUrl.protocol !== 'https:' && !allowLoopbackHttp) {
+          throw new Error(
+            `Refusing token revocation to non-HTTPS endpoint: ${revocationUrl.origin}`,
+          )
+        }
         const authMethods =
           ('revocation_endpoint_auth_methods_supported' in metadata
             ? metadata.revocation_endpoint_auth_methods_supported
@@ -221,7 +245,7 @@ export async function revokeTokensAtServer(
               clientSecret: tokens.clientSecret,
               accessToken: tokens.accessToken,
               authMethod,
-              configuredHeaders,
+              authFetch,
             })
           } catch (error: unknown) {
             logMCPDebug(
@@ -242,7 +266,7 @@ export async function revokeTokensAtServer(
               clientSecret: tokens.clientSecret,
               accessToken: tokens.accessToken,
               authMethod,
-              configuredHeaders,
+              authFetch,
             })
           } catch (error: unknown) {
             logMCPDebug(
@@ -273,10 +297,7 @@ export async function revokeReplacedMcpTokens(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
   previous: McpOAuthTokenSnapshot,
-  options?: {
-    fetchFn?: FetchLike
-    lookup?: typeof ssrfGuardedLookup
-  },
+  options?: McpRevocationFetchOptions,
 ): Promise<void> {
   let failure: string | undefined
   try {
@@ -342,7 +363,11 @@ type RevokeTokensResult = {
 export async function revokeServerTokens(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
-  { preserveStepUpState = false }: { preserveStepUpState?: boolean } = {},
+  {
+    preserveStepUpState = false,
+    fetchFn,
+    lookup,
+  }: { preserveStepUpState?: boolean } & McpRevocationFetchOptions = {},
 ): Promise<RevokeTokensResult> {
   const storage = getSecureStorage()
   const existingData = storage.read()
@@ -359,20 +384,25 @@ export async function revokeServerTokens(
 
   // Attempt server-side revocation if there are tokens to revoke (best-effort)
   if (tokenData?.accessToken || tokenData?.refreshToken) {
-    await revokeTokensAtServer(serverName, serverConfig, {
-      accessToken: tokenData.accessToken || undefined,
-      refreshToken: tokenData.refreshToken,
-      clientId: tokenData.clientId,
-      clientSecret: tokenData.clientSecret,
-      ...(tokenData.discoveryState
-        ? {
-            discoveryState: {
-              authorizationServerUrl:
-                tokenData.discoveryState.authorizationServerUrl,
-            },
-          }
-        : {}),
-    })
+    await revokeTokensAtServer(
+      serverName,
+      serverConfig,
+      {
+        accessToken: tokenData.accessToken || undefined,
+        refreshToken: tokenData.refreshToken,
+        clientId: tokenData.clientId,
+        clientSecret: tokenData.clientSecret,
+        ...(tokenData.discoveryState
+          ? {
+              discoveryState: {
+                authorizationServerUrl:
+                  tokenData.discoveryState.authorizationServerUrl,
+              },
+            }
+          : {}),
+      },
+      fetchFn || lookup ? { fetchFn, lookup } : undefined,
+    )
   } else {
     logMCPDebug(serverName, 'No tokens to revoke')
   }

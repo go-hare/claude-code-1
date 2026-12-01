@@ -11,6 +11,7 @@ import type {
 
 type ParsedStatement = ParsedPowerShellCommand['statements'][number]
 
+import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { getPlatform } from 'src/utils/platform.js'
 import {
   COMMON_ALIASES,
@@ -206,17 +207,48 @@ export const CMDLET_ALLOWLIST: Record<string, CommandConfig> = Object.assign(
     // PowerShell Cmdlets - Navigation (read-only, just changes working directory)
     // =========================================================================
     'set-location': {
-      safeFlags: ['-Path', '-LiteralPath', '-PassThru', '-StackName'],
+      safeFlags: [
+        '-Path',
+        '-LiteralPath',
+        '-LP',
+        '-PSPath',
+        '-PassThru',
+        '-StackName',
+      ],
       additionalCommandIsDangerousCallback: (
         _cmd: string,
         element?: ParsedCommandElement,
-      ) => element !== undefined && hasUnsafeSetLocationArgs(element),
+      ) =>
+        isPlumbKestrelEnabled() &&
+        element !== undefined &&
+        hasUnsafeSetLocationArgs(element),
     },
     'push-location': {
-      safeFlags: ['-Path', '-LiteralPath', '-PassThru', '-StackName'],
+      safeFlags: [
+        '-Path',
+        '-LiteralPath',
+        '-LP',
+        '-PSPath',
+        '-PassThru',
+        '-StackName',
+      ],
+      additionalCommandIsDangerousCallback: (
+        _cmd: string,
+        element?: ParsedCommandElement,
+      ) =>
+        isPlumbKestrelEnabled() &&
+        element !== undefined &&
+        hasUnsafePushLocationArgs(element),
     },
     'pop-location': {
       safeFlags: ['-PassThru', '-StackName'],
+      additionalCommandIsDangerousCallback: (
+        _cmd: string,
+        element?: ParsedCommandElement,
+      ) =>
+        isPlumbKestrelEnabled() &&
+        element !== undefined &&
+        hasUnsafePopLocationArgs(element),
     },
 
     // =========================================================================
@@ -1041,21 +1073,103 @@ export function isCwdChangingCmdlet(name: string): boolean {
   )
 }
 
-/**
- * SEA #1158: Returns `true` when a `Set-Location` / `cd` invocation carries
- * extra positional arguments, common/variable-writing parameters (such as
- * `-ErrorAction` or `-OutVariable`), duplicate/conflicting target parameters,
- * or unknown flags beyond a single path (or `-StackName`) target (with
- * optional `-PassThru`).
- */
-export function hasUnsafeSetLocationArgs(
+function isPlumbKestrelEnabled(): boolean {
+  return getFeatureValue_CACHED_MAY_BE_STALE('tengu_plumb_kestrel', true)
+}
+
+type LocationCmdletKind = 'set-location' | 'push-location' | 'pop-location'
+type ParsedElementType = NonNullable<
+  ParsedCommandElement['elementTypes']
+>[number]
+
+const LOCATION_PATH_PARAMS = new Set([
+  '-path',
+  '-literalpath',
+  '-lp',
+  '-pspath',
+])
+
+function isLocationParamToken(
+  arg: string,
+  argType: ParsedElementType | undefined,
+): boolean {
+  // PowerShell 7+ `cd -` / `Set-Location -` navigates to the previous
+  // directory. When AST elementTypes is present, `-` is 'StringConstant';
+  // when elementTypes is absent, treat bare `-` as a positional/value token
+  // rather than an unknown flag.
+  if (arg === '-' && argType === undefined) {
+    return false
+  }
+  return isPowerShellParameter(arg, argType)
+}
+
+function isUnsafeLocationValueArg(
+  arg: string,
+  argType: ParsedElementType | undefined,
+): boolean {
+  // When AST elementTypes is present, only literal StringConstant values are
+  // safe. This rejects ArrayLiteralAst ('Other', e.g. `Set-Location a, b`),
+  // splatting/variables ('Variable'), subexpressions ('SubExpression'),
+  // expandable strings ('ExpandableString'), scriptblocks ('ScriptBlock'),
+  // and member invocations ('MemberInvocation').
+  if (argType !== undefined) {
+    return argType !== 'StringConstant'
+  }
+  // Fallback when elementTypes is absent (standalone calls without AST types):
+  // reject splatting (`@params`), dynamic variables/expressions/metachars, and
+  // unquoted comma-separated array literals (`a, b`).
+  const trimmed = arg.trim()
+  if (trimmed.length === 0) {
+    return false
+  }
+  if (/^@\w/.test(trimmed) || /[$({[]|@[({]/.test(arg)) {
+    return true
+  }
+  const isSingleQuoted =
+    trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")
+  const isDoubleQuoted =
+    trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')
+  if (isDoubleQuoted && /[$`]/.test(trimmed)) {
+    return true
+  }
+  if (!isSingleQuoted && !isDoubleQuoted && arg.includes(',')) {
+    return true
+  }
+  return false
+}
+
+function isUnsafeLocationColonValue(
+  normalizedArg: string,
+  colonIdx: number,
+  paramChildren:
+    | NonNullable<ParsedCommandElement['children']>[number]
+    | undefined,
+): boolean {
+  const valueText = normalizedArg.slice(colonIdx + 1)
+  if (valueText.length === 0) {
+    return true
+  }
+  if (paramChildren !== undefined) {
+    return paramChildren.some(c => c.type !== 'StringConstant')
+  }
+  return isUnsafeLocationValueArg(valueText, undefined)
+}
+
+function hasUnsafeLocationArgs(
   element: ParsedCommandElement,
+  kind: LocationCmdletKind,
 ): boolean {
   const args = element.args
   if (args.length === 0) {
     return false
   }
   const elementTypes = element.elementTypes
+  const children = element.children
+  const acceptsPath = kind !== 'pop-location'
+  // Set-Location's -Path/-LiteralPath and -StackName belong to mutually
+  // exclusive parameter sets; Push-Location accepts both together.
+  const pathMutuallyExclusiveWithStack = kind === 'set-location'
+
   let targetCount = 0
   let hasStackName = false
   let hasPassThru = false
@@ -1063,20 +1177,23 @@ export function hasUnsafeSetLocationArgs(
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!
     const argType = elementTypes?.[i + 1]
-    if (isPowerShellParameter(arg, argType)) {
+    if (isLocationParamToken(arg, argType)) {
       const normalized = '-' + arg.slice(1)
       const colonIdx = normalized.indexOf(':', 1)
       const paramLower = (
         colonIdx > 0 ? normalized.slice(0, colonIdx) : normalized
       ).toLowerCase()
 
-      if (paramLower === '-path' || paramLower === '-literalpath') {
+      if (acceptsPath && LOCATION_PATH_PARAMS.has(paramLower)) {
         targetCount++
-        if (targetCount > 1 || hasStackName) {
+        if (
+          targetCount > 1 ||
+          (pathMutuallyExclusiveWithStack && hasStackName)
+        ) {
           return true
         }
         if (colonIdx > 0) {
-          if (normalized.slice(colonIdx + 1).length === 0) {
+          if (isUnsafeLocationColonValue(normalized, colonIdx, children?.[i])) {
             return true
           }
         } else {
@@ -1084,7 +1201,8 @@ export function hasUnsafeSetLocationArgs(
           const nextType = elementTypes?.[i + 2]
           if (
             nextVal === undefined ||
-            isPowerShellParameter(nextVal, nextType)
+            isLocationParamToken(nextVal, nextType) ||
+            isUnsafeLocationValueArg(nextVal, nextType)
           ) {
             return true
           }
@@ -1094,12 +1212,15 @@ export function hasUnsafeSetLocationArgs(
       }
 
       if (paramLower === '-stackname') {
-        if (hasStackName || targetCount > 0) {
+        if (
+          hasStackName ||
+          (pathMutuallyExclusiveWithStack && targetCount > 0)
+        ) {
           return true
         }
         hasStackName = true
         if (colonIdx > 0) {
-          if (normalized.slice(colonIdx + 1).length === 0) {
+          if (isUnsafeLocationColonValue(normalized, colonIdx, children?.[i])) {
             return true
           }
         } else {
@@ -1107,7 +1228,8 @@ export function hasUnsafeSetLocationArgs(
           const nextType = elementTypes?.[i + 2]
           if (
             nextVal === undefined ||
-            isPowerShellParameter(nextVal, nextType)
+            isLocationParamToken(nextVal, nextType) ||
+            isUnsafeLocationValueArg(nextVal, nextType)
           ) {
             return true
           }
@@ -1127,15 +1249,61 @@ export function hasUnsafeSetLocationArgs(
       return true
     }
 
-    // Positional argument: Set-Location accepts at most one positional path
-    // and cannot combine it with -Path, -LiteralPath, or -StackName.
+    if (!acceptsPath) {
+      // Pop-Location accepts zero positional arguments.
+      return true
+    }
+
+    if (isUnsafeLocationValueArg(arg, argType)) {
+      return true
+    }
+
+    // Positional argument: Set-Location / Push-Location accept at most one
+    // positional path target.
     targetCount++
-    if (targetCount > 1 || hasStackName) {
+    if (targetCount > 1 || (pathMutuallyExclusiveWithStack && hasStackName)) {
       return true
     }
   }
 
   return false
+}
+
+/**
+ * SEA #1158: Returns `true` when a `Set-Location` / `cd` invocation carries
+ * extra positional arguments, common/variable-writing parameters (such as
+ * `-ErrorAction` or `-OutVariable`), ArrayLiteralAst / splatted / dynamic
+ * values, duplicate/conflicting target parameters, or unknown flags beyond a
+ * single path (or `-StackName`) target (with optional `-PassThru`).
+ */
+export function hasUnsafeSetLocationArgs(
+  element: ParsedCommandElement,
+): boolean {
+  return hasUnsafeLocationArgs(element, 'set-location')
+}
+
+/**
+ * Returns `true` when a `Push-Location` / `pushd` invocation carries extra
+ * positional arguments, unsafe/dynamic values, common/variable-writing
+ * parameters, duplicate flags, or unknown flags beyond a single path target
+ * and optional `-StackName` / `-PassThru`.
+ */
+export function hasUnsafePushLocationArgs(
+  element: ParsedCommandElement,
+): boolean {
+  return hasUnsafeLocationArgs(element, 'push-location')
+}
+
+/**
+ * Returns `true` when a `Pop-Location` / `popd` invocation carries any
+ * positional arguments, unsafe/dynamic values, common/variable-writing
+ * parameters, duplicate flags, or unknown flags beyond optional `-StackName`
+ * and `-PassThru`.
+ */
+export function hasUnsafePopLocationArgs(
+  element: ParsedCommandElement,
+): boolean {
+  return hasUnsafeLocationArgs(element, 'pop-location')
 }
 
 /**

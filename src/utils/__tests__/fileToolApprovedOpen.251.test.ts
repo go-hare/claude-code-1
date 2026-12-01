@@ -1,8 +1,8 @@
 /**
  * densable 2.1.251 #6 — UWt / DH / ao / Ut / I / aV (no /proc/self/fd ancestor walk).
  */
-import { afterEach, describe, expect, test } from 'bun:test'
-import {
+import { afterEach, describe, expect, spyOn, test } from 'bun:test'
+import fsPromises, {
   mkdir,
   mkdtemp,
   readFile,
@@ -215,6 +215,56 @@ describe('densable 2.1.251 #6 fileToolApprovedOpen', () => {
       expect(await readFile(file, 'utf8')).toBe('nested')
     } finally {
       await opened.close()
+    }
+  })
+
+  test('[M1] DH createParents refuses symlink leaf raced into existence with missing parent', async () => {
+    if (process.platform === 'win32') return
+    const root = await realpath(await tmp())
+    const victim = join(root, 'victim.txt')
+    await writeFile(victim, 'secret')
+    const racedDir = join(root, 'raced-nest')
+    const file = join(racedDir, 'out.txt')
+    noteApprovedFileToolPath(file)
+    const approved = takeApprovedFileToolPath(file)
+
+    const origMkdir = fsPromises.mkdir.bind(fsPromises)
+    const mkdirSpy = spyOn(fsPromises, 'mkdir').mockImplementationOnce((async (
+      p: Parameters<typeof fsPromises.mkdir>[0],
+      options?: Parameters<typeof fsPromises.mkdir>[1],
+    ) => {
+      // Simulate a concurrent process creating the missing directory and
+      // planting a symlink at the leaf before openApprovedWrite's mkdir runs.
+      await origMkdir(racedDir)
+      await symlink(victim, file, 'file')
+      return origMkdir(p, options)
+    }) as typeof fsPromises.mkdir)
+    try {
+      await expect(
+        openApprovedWrite(file, approved, { createParents: true }),
+      ).rejects.toThrow(refusingSymlinkLeafWriteMessage(file))
+    } finally {
+      mkdirSpy.mockRestore()
+    }
+  })
+
+  test('[M1/L3] DH assertLeafNotSymlink fails closed on non-ENOENT lstat errors', async () => {
+    if (process.platform === 'win32') return
+    const root = await realpath(await tmp())
+    const file = join(root, 'unstatable.txt')
+    await writeFile(file, 'data')
+    const approved = approvedPathSetFor(file)
+
+    const eacces = Object.assign(new Error('EACCES: permission denied'), {
+      code: 'EACCES',
+    })
+    const lstatSpy = spyOn(fsPromises, 'lstat').mockRejectedValueOnce(eacces)
+    try {
+      await expect(openApprovedWrite(file, approved)).rejects.toThrow(
+        'EACCES: permission denied',
+      )
+    } finally {
+      lstatSpy.mockRestore()
     }
   })
 })

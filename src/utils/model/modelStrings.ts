@@ -298,7 +298,7 @@ export function resolveOverriddenModel(modelId: string): string {
   return modelId
 }
 
-const updateBedrockModelStrings = sequential(async () => {
+async function updateBedrockModelStringsOnce(attempt = 0): Promise<void> {
   if (getModelStringsState() !== null || getAPIProvider() !== 'bedrock') {
     // Already initialized (or provider moved off Bedrock). Doing the check here,
     // combined with `sequential`, allows the test suite to reset the state
@@ -312,18 +312,28 @@ const updateBedrockModelStrings = sequential(async () => {
     const routeChanged =
       routeAfter.length !== routeBefore.length ||
       routeAfter.some((val, i) => val !== routeBefore[i])
-    if (
-      routeChanged ||
-      getAPIProvider() !== 'bedrock' ||
-      getModelStringsState() !== null
-    ) {
+    if (routeChanged) {
+      if (
+        attempt < 1 &&
+        getAPIProvider() === 'bedrock' &&
+        getModelStringsState() === null
+      ) {
+        await updateBedrockModelStringsOnce(attempt + 1)
+      }
+      return
+    }
+    if (getAPIProvider() !== 'bedrock' || getModelStringsState() !== null) {
       return
     }
     setModelStringsState(ms)
   } catch (error) {
     logError(error as Error)
   }
-})
+}
+
+const updateBedrockModelStrings = sequential(() =>
+  updateBedrockModelStringsOnce(0),
+)
 
 function initModelStrings(): void {
   const ms = getModelStringsState()
@@ -393,6 +403,7 @@ export const PROVIDER_BOUND_ROUTE_ENV_KEYS = [
   'ANTHROPIC_BASE_URL',
   '_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL',
   'ANTHROPIC_BEDROCK_BASE_URL',
+  'ANTHROPIC_BEDROCK_REGION_PREFIX',
   'ANTHROPIC_VERTEX_BASE_URL',
   'ANTHROPIC_FOUNDRY_BASE_URL',
   'ANTHROPIC_AWS_BASE_URL',
