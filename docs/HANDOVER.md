@@ -44,19 +44,19 @@ ACP、微信集成等）。
   在对齐文档里作为"锚点"使用，**不要重命名**
 - 43 条 Biome lint 规则被主动关闭（`biome.json`），因为反编译代码不适合严格 lint
 
-### 1.2 规模统计（2026-11-30 实测）
+### 1.2 规模统计（2026-12-01 实测）
 
 | 指标 | 数值 |
 |------|------|
-| TS/TSX 文件数（src + packages，排除 node_modules/dist） | **7,458** |
-| 总行数 | **2,213,330** |
+| TS/TSX 文件数（src + packages，排除 node_modules/dist） | **7,502** |
+| 总行数 | **2,214,313** |
 | 测试文件数（`*.test/spec.ts(x)`，含 `tests/` 与 `scripts/__tests__/`） | **3,107** |
-| 测试代码行数 | **639,702** |
+| 测试代码行数 | **639,786** |
 | workspace packages | **25 个**（17 个源码包，含 `packages/win-sandbox-native` + 8 个 `@go-hare/claude-code-<platform>` 产物包；原 `packages/builtin-tools` / `agent-tools` / `mcp-client` 已回收至 `src/`，`packages/* → src/` 静态与动态反向引用均为 **0**，并由 `bun run check:arch` 在 CI 锁死） |
 
-### 1.3 最大的几个文件（2026-11-30 实测，排除测试文件）
+### 1.3 最大的几个文件（2026-12-01 实测，排除测试文件）
 
-> 原先 3,500–13,000 行的第一、二、三批巨石业务文件及 `bootstrap/state.ts` 均已完成模块化拆分为薄入口 + 无环子目录，当前全库已无 5,000+ 行文件，17 大核心子域内部静态值循环依赖全部归零（**0 SCC**），且 `{utils,services} → src/cli` 与非 UI `{utils,services}/*.ts → src/components` 向上倒挂均为 **0**（均由 `scripts/check-architecture.ts` 接入 CI 强制守卫）。
+> 原先 3,500–13,000 行的第一、二、三批巨石业务文件及 `bootstrap/state.ts` 均已完成模块化拆分为薄入口 + 无环子目录，当前全库已无 5,000+ 行文件，**32 大核心子域**内部静态值循环依赖全部归零（**0 SCC**，全库 `src/` 跨子域 SCC 已从 15 收口并棘轮锁死在 **2** 个），10 条分层向上倒挂规则（`{utils,services,components,tools,commands,hooks} → cli`、`{utils,services,hooks} → commands`、`{utils,services}/*.ts → components`、`state → {components,services}`、`utils → dialog`、`types → 非 types`、`bootstrap/state → upper layers`）**静态与动态倒挂均已全部归零（0/0）**，手写生产代码 `as any` / `as any[]` 全部归零（**0**，排除 `src/types/generated/`），以上 **6 项架构红线** 均由 `scripts/check-architecture.ts` 接入 CI 强制守卫。
 
 | 行数 | 文件 | 说明 |
 |------|------|------|
@@ -65,10 +65,10 @@ ACP、微信集成等）。
 | 4,660 | `src/utils/bash/ast.ts` | Bash AST 类型与遍历器 |
 | 4,629 | `packages/@ant/ink/src/core/ink.tsx` | Ink 终端渲染核心引擎 |
 | 4,544 | `src/utils/storageV5/digestLog.ts` | StorageV5 摘要日志与并发一致性 |
-| 4,092 | `src/cli/printControlExtras.ts` | 无头打印模式控制流扩展 |
 | 3,965 | `src/daemon/bgWorker.ts` | 后台常驻任务工作进程 |
-| 3,930 | `src/self-hosted-runner/rootRunner.ts` | 自托管 Runner 主循环 |
 | 3,910 | `src/cli/extraReach.ts` | CLI 扩展可达性/路由逻辑 |
+| 3,896 | `src/self-hosted-runner/rootRunner.ts` | 自托管 Runner 主循环 |
+| 3,887 | `src/cli/printControlExtras.ts` | 无头打印模式控制流扩展 |
 | 3,718 | `src/utils/plugins/validatePlugin.ts` | 插件清单与结构严格校验 |
 
 已拆分的核心入口（薄入口 + 无环子模块目录）：
@@ -2084,12 +2084,12 @@ include：`src/**`、`packages/**`；exclude：`node_modules`、RCS web UI
 
 ### 13.7 CI 现状
 
-已恢复 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 `push` / `pull_request` 到 `main` 以及 `workflow_dispatch` 时使用锁定版本 `bun 1.3.11` 并行执行两大 job：
+已恢复 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 `push` / `pull_request` 到 `main` 以及 `workflow_dispatch` 时使用锁定版本 `bun 1.3.11`（配合 `actions/cache` 缓存 `~/.bun/install/cache`）并行执行两大 job：
 - **静态门禁 & 构建（`checks`）**：
   1. `bun run typecheck`（`NODE_OPTIONS=--max-old-space-size=6144`）+ `bun run typecheck:scripts` + `packages/acp-link` typecheck
   2. `bun run check:ci`（`biome ci .`）
   3. `bun run docs:check --quiet`（文档引用 + Feature Flag 同步校验）
-  4. `bun run check:arch && bun run check:mocks`（5 项永久架构红线 + AST 部分 mock / 假恢复护栏）
+  4. `bun run check:arch && bun run check:mocks`（6 项永久架构红线：32 子域 0 SCC + 全局 SCC 棘轮 2/2、10 规则静态与动态倒挂全 0/0、手写生产 `as any` = 0 等 + AST 部分 mock / 假恢复护栏）
   5. `bun run build && bun run check:bundle` + `bun run test:ci --dry-run --total-shards=4`
 - **4 路并行全库测试（`test` matrix `shard: [1, 2, 3, 4]`）**：
   - `bun run test:ci --shard=${{ matrix.shard }}/4`（`scripts/run-ci-tests.ts` 动态发现全部 **3,107** 个测试文件并按子系统隔离为 **116** 个独立 Bun 进程批次，100% 全库覆盖，避免进程全局 `mock.module` 跨目录污染）
@@ -2108,7 +2108,7 @@ include：`src/**`、`packages/**`；exclude：`node_modules`、RCS web UI
 | `dev.ts` | dev 启动器：`-d` MACRO + `--feature` flags |
 | `dev-debug.ts` | 带 `BUN_INSPECT` 的 dev |
 | `publish.ts` | 原生编译 + 发布流水线 |
-| `check-architecture.ts` | 永久架构适应度门禁（`bun run check:arch`，5 项红线 + 动态上行棘轮） |
+| `check-architecture.ts` | 永久架构适应度门禁（`bun run check:arch`，6 项红线：32 子域 0 SCC、全局 SCC 2/2、10 规则静态+动态倒挂全 0、生产 `as any` = 0 等） |
 | `check-partial-mocks.ts` | AST 部分 mock & `afterAll` 假恢复门禁（`bun run check:mocks`） |
 | `check-bundle-integrity.ts` | 产物完整性校验（`bun run check:bundle`） |
 | `docs-check.ts` | 文档路径/行号 + Feature Flag 同步校验（`bun run docs:check`） |
