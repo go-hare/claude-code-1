@@ -73,6 +73,7 @@ _tmp_*.py
 .test-progress.md
 .squash-tmp/
 .git.*-backup
-# Platform-native CLI binaries (built by scripts/publish.ts; never commit)
+# Platform-native CLI binaries & copied vendor assets (built/copied by scripts/publish.ts; never commit duplicates)
 packages/@go-hare/claude-code-*/claude
 packages/@go-hare/claude-code-*/claude.exe
+packages/@go-hare/claude-code-*/vendor/

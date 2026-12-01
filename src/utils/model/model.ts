@@ -148,7 +148,7 @@ export function getUserSpecifiedModelSetting(): ModelSetting | undefined {
   return specifiedModel
 }
 
-registerUserSpecifiedModelSettingGetter?.(getUserSpecifiedModelSetting)
+registerUserSpecifiedModelSettingGetter(getUserSpecifiedModelSetting)
 
 /**
  * Get the main loop model to use for the current session.

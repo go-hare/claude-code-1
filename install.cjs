@@ -53,19 +53,6 @@ const PLATFORMS = {
     pkg: PACKAGE_PREFIX + '-linux-arm64-musl',
     bin: BINARY_NAME,
   },
-  'linux-arm64-android': {
-    pkg: PACKAGE_PREFIX + '-linux-arm64-android',
-    bin: BINARY_NAME,
-  },
-  'linux-x64-android': {
-    pkg: PACKAGE_PREFIX + '-linux-x64-android',
-    bin: BINARY_NAME,
-  },
-  'freebsd-x64': { pkg: PACKAGE_PREFIX + '-freebsd-x64', bin: BINARY_NAME },
-  'freebsd-arm64': {
-    pkg: PACKAGE_PREFIX + '-freebsd-arm64',
-    bin: BINARY_NAME,
-  },
   'win32-x64': {
     pkg: PACKAGE_PREFIX + '-win32-x64',
     bin: BINARY_NAME + '.exe',
@@ -88,7 +75,6 @@ function detectMusl() {
 function getPlatformKey() {
   const platform = process.platform
   let cpu = arch()
-  if (platform === 'android') return 'linux-' + cpu + '-android'
   if (platform === 'linux')
     return 'linux-' + cpu + (detectMusl() ? '-musl' : '')
   if (platform === 'darwin' && cpu === 'x64') {

@@ -247,7 +247,7 @@ const upstreamProxyEnvHostSlot = new HostSlot<{
  * module has been lazily loaded. Must be called before any subprocess is spawned.
  */
 export function registerUpstreamProxyEnvFn(
-  fn: () => Record<string, string>,
+  fn: (() => Record<string, string>) | undefined,
 ): void {
   upstreamProxyEnvHostSlot.of(getBootstrapSessionHost()).getUpstreamProxyEnv =
     fn

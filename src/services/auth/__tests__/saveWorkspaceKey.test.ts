@@ -6,7 +6,7 @@
  * TEST_GLOBAL_CONFIG_FOR_TESTING in-memory, no disk I/O needed).
  * The tryChmod600 step may log an error (non-existent test file) — that is fine.
  */
-import { afterAll, describe, expect, test, mock } from 'bun:test'
+import { afterAll, beforeEach, describe, expect, test, mock } from 'bun:test'
 import { logMock } from '../../../../tests/mocks/log'
 import { debugMock } from '../../../../tests/mocks/debug'
 
@@ -61,16 +61,6 @@ function configMock() {
 mock.module('src/utils/config.ts', configMock)
 mock.module('src/utils/config.js', configMock)
 
-afterAll(() => {
-  _useMockForConfig = false
-  _mockGetGlobalConfig = () => ({ workspaceApiKey: undefined })
-  _mockSaveGlobalConfig = () => undefined
-  mock.module('src/utils/config.ts', () => ({ ...configSnap }))
-  mock.module('src/utils/config.js', () => ({ ...configSnap }))
-  restoreSettingsMockWith(mock.module, settingsSnap, [
-    'src/utils/settings/settings.js',
-  ])
-})
 // Provide a stable path so tryChmod600 at least knows which file to chmod
 // (it will fail gracefully for a non-existent file and log via logError)
 const _realEnv = await import('src/utils/env.js')
@@ -81,7 +71,24 @@ mock.module('src/utils/env.ts', () => ({
   getClaudeConfigHomeDir: () => '/tmp/.claude-test',
 }))
 
+afterAll(() => {
+  _useMockForConfig = false
+  _mockGetGlobalConfig = () => ({ workspaceApiKey: undefined })
+  _mockSaveGlobalConfig = () => undefined
+  mock.module('src/utils/config.ts', () => ({ ...configSnap }))
+  mock.module('src/utils/config.js', () => ({ ...configSnap }))
+  mock.module('src/utils/env.ts', () => ({ ...envSnap }))
+  restoreSettingsMockWith(mock.module, settingsSnap, [
+    'src/utils/settings/settings.js',
+  ])
+})
+
 describe('saveWorkspaceKey', () => {
+  beforeEach(() => {
+    _useMockForConfig = true
+    _mockGetGlobalConfig = () => ({ workspaceApiKey: undefined })
+    _mockSaveGlobalConfig = () => undefined
+  })
   test('saves valid sk-ant-api03-* key successfully', async () => {
     const { saveWorkspaceKey } = await import('../saveWorkspaceKey.js')
     const key = 'sk-ant-api03-' + 'A'.repeat(80)

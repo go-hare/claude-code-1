@@ -1,4 +1,3 @@
-import { feature } from 'bun:bundle'
 import { shouldAutoEnableClaudeInChrome } from 'src/utils/claudeInChrome/setup.js'
 import { registerBatchSkill } from './batch.js'
 import { registerClaudeInChromeSkill } from './claudeInChrome.js'
@@ -76,12 +75,6 @@ export function initBundledSkills(): void {
       require('./scheduleRemoteAgents.js') as typeof import('./scheduleRemoteAgents.js')
     /* eslint-enable @typescript-eslint/no-require-imports */
     registerScheduleRemoteAgentsSkill()
-  }
-  if (feature('REVIEW_ARTIFACT')) {
-    /* eslint-disable @typescript-eslint/no-require-imports */
-    const { registerHunterSkill } = require('./hunter.js')
-    /* eslint-enable @typescript-eslint/no-require-imports */
-    registerHunterSkill()
   }
   // Gold zas / Oy0 — always register; CLAUDE_CODE_DISABLE_CLAUDE_API_SKILL
   // gates isEnabled (not feature('BUILDING_CLAUDE_APPS')).

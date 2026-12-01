@@ -10,16 +10,18 @@
  *       - {src/utils, src/services, src/hooks, src/state} → src/commands 必须为 0
  *       - {src/utils, src/services, src/tools, src/components, src/hooks, src/commands, src/state} → src/screens 必须为 0
  *       - {src/services, src/tools, src/components, src/hooks, src/commands, src/state} → src/entrypoints 必须为 0
+ *       - src/utils → src/entrypoints 严格棘轮锁定既有 7 条精确边（禁止新增任意静态或动态边）
  *       - src/state → {src/components, src/services} 必须为 0
+ *       - src/state → {src/hooks, src/tasks} 严格棘轮锁定既有 5 条精确边（禁止新增任意静态或动态边）
  *       - src/utils → src/dialog 必须为 0
  *       - src/types → src/(非 types) 静态值与动态引用必须为 0
  *       - 非 UI {src/utils, src/services}/**\/*.ts → src/components 必须为 0
  *       - src/bootstrap → 除 src/bootstrap、src/types 及 3 个 L0 内核模块（sessionHost.ts / signal.ts / crypto.ts）外的所有 src/* 必须为 0
  *       - {src/utils, src/services}/**\/*.tsx → src/components 严格棘轮锁定既有 15 条精确边（禁止新增任意组件边）
  *       - 动态向上倒挂边已清零（0/0，禁止新增任何动态向上边）
- *   [4] 非测试源文件行数硬上限（< 5,000 行，覆盖 src/ 与 packages/ 全量 CODE_EXTS）
+ *   [4] 非测试源文件行数硬上限（< 5,000 行，覆盖 src/ 与 packages/ 全量 CODE_EXTS 及 packages/ Rust `.rs` 源码）
  *   [5] 全库残留 `Auto-generated ... stub` 标记必须为 0（覆盖 src/ 与 packages/ 全量 CODE_EXTS）
- *   [6] 全库手写生产代码嵌套 `any` 类型断言/satisfies（递归 AST 扫描，排除 `src/types/generated/`）必须为 0
+ *   [6] 全库手写生产代码嵌套 `any` 类型断言/satisfies（递归 AST 扫描，排除 `src/types/generated/`）必须为 0 + `[6b]` 手写生产 `AnyKeyword` 注解棘轮锁定
  *
  * 用法：
  *   bun run check:arch
@@ -46,8 +48,11 @@ const SKIP_DIRS = new Set([
 ])
 
 const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'])
+const RUST_EXTS = new Set(['.rs'])
 
 const MAX_NON_TEST_FILE_LINES = 5000
+/** 全库手写生产代码 AnyKeyword 注解上限棘轮（只允许持平或下降，禁止新增 `any` 注解） */
+const MAX_PROD_ANY_KEYWORD_COUNT = 68
 /** 全库跨子域静态 SCC 数量 + 各 SCC 节点体积双重降序棘轮上限（禁止数量增加或任一既有环膨胀） */
 const MAX_GLOBAL_SRC_SCC_SIZES = [632, 37] as const
 const AUTO_GENERATED_STUB_RE = /Auto-generated(?:\s+\w+)?\s+stub/i
@@ -116,6 +121,30 @@ const ALLOWED_TSX_TO_COMPONENT_EDGES = new Set([
 ])
 
 /**
+ * 既有 src/utils → src/entrypoints 精确静态边白名单（共 7 条，均为 SDK schema/type 导出；禁止新增）。
+ */
+const ALLOWED_UTILS_TO_ENTRYPOINTS_EDGES = new Set([
+  'src/utils/hooks/hookEvents.ts -> src/entrypoints/sdk/coreTypes.ts',
+  'src/utils/hooks/registerFrontmatterHooks.ts -> src/entrypoints/agentSdkTypes.ts',
+  'src/utils/hooks/registerSkillHooks.ts -> src/entrypoints/agentSdkTypes.ts',
+  'src/utils/plugins/functionHooks/constants.ts -> src/entrypoints/sdk/coreSchemas.ts',
+  'src/utils/settings/types.ts -> src/entrypoints/sandboxTypes.ts',
+  'src/utils/status.tsx -> src/entrypoints/agentSdkTypes.ts',
+  'src/utils/teammateMailbox.ts -> src/entrypoints/sdk/coreSchemas.ts',
+])
+
+/**
+ * 既有 src/state → {src/hooks, src/tasks} 精确静态边白名单（共 5 条；禁止新增）。
+ */
+const ALLOWED_STATE_TO_HOOKS_OR_TASKS_EDGES = new Set([
+  'src/state/AppState.tsx -> src/hooks/useSettingsChange.ts',
+  'src/state/AppState.tsx -> src/hooks/useTasksV2.ts',
+  'src/state/leftoverIhrStore.tsx -> src/hooks/useTerminalSize.ts',
+  'src/state/onChangeAppState.ts -> src/tasks/LocalAgentTask/LocalAgentTask.tsx',
+  'src/state/selectors.ts -> src/tasks/InProcessTeammateTask/types.ts',
+])
+
+/**
  * 动态向上倒挂依赖白名单（已全部清零，严格锁死为 0：禁止新增任何动态向上边）。
  */
 const ALLOWED_DYNAMIC_UPWARD_EDGES = new Set<string>([])
@@ -132,7 +161,11 @@ function toPosix(p: string): string {
 }
 
 function isTestFile(name: string): boolean {
-  return name.includes('.test.') || name.includes('.spec.')
+  return (
+    name.includes('.test.') ||
+    name.includes('.spec.') ||
+    name.endsWith('.runner.ts')
+  )
 }
 
 function isDtsFile(name: string): boolean {
@@ -166,6 +199,7 @@ type ModuleEdges = {
   staticTypeSpecs: string[]
   dynamicSpecs: string[]
   asAnyLines: number[]
+  anyKeywordCount: number
 }
 
 function containsAnyKeyword(node: ts.Node): boolean {
@@ -194,6 +228,7 @@ function extractModuleEdges(filePath: string, content: string): ModuleEdges {
   const staticTypeSpecs: string[] = []
   const dynamicSpecs: string[] = []
   const asAnyLines: number[] = []
+  let anyKeywordCount = 0
 
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt)) {
@@ -251,6 +286,9 @@ function extractModuleEdges(filePath: string, content: string): ModuleEdges {
   // Walk AST for `import('...')`, `require('...')`, `import.meta.require('...')`,
   // `import x = require('...')`, and `import('...').Type`
   const visit = (node: ts.Node): void => {
+    if (node.kind === ts.SyntaxKind.AnyKeyword) {
+      anyKeywordCount++
+    }
     if (
       ts.isImportEqualsDeclaration(node) &&
       ts.isExternalModuleReference(node.moduleReference) &&
@@ -307,7 +345,13 @@ function extractModuleEdges(filePath: string, content: string): ModuleEdges {
   }
   visit(sf)
 
-  return { staticValueSpecs, staticTypeSpecs, dynamicSpecs, asAnyLines }
+  return {
+    staticValueSpecs,
+    staticTypeSpecs,
+    dynamicSpecs,
+    asAnyLines,
+    anyKeywordCount,
+  }
 }
 
 function resolveToKnownFile(
@@ -387,12 +431,17 @@ function isPackageBackImport(fromFile: string, spec: string): boolean {
   return isUnderSrcRoot(resolveAnyPath(fromFile, spec))
 }
 
-function classifyUpwardEdge(srcRel: string, tgtRel: string): string | null {
+function classifyUpwardEdge(
+  srcRel: string,
+  tgtRel: string,
+  isDynamic = false,
+): string | null {
   const srcParts = srcRel.split('/')
   const srcTop = `${srcParts[0]}/${srcParts[1]}`
   const tgtParts = tgtRel.split('/')
   const tgtTop = `${tgtParts[0]}/${tgtParts[1]}`
   const isTsx = srcRel.endsWith('.tsx')
+  const pair = `${srcRel} -> ${tgtRel}`
 
   if (
     (srcTop === 'src/utils' ||
@@ -439,11 +488,26 @@ function classifyUpwardEdge(srcRel: string, tgtRel: string): string | null {
   ) {
     return `${srcTop} -> src/entrypoints`
   }
+  if (srcTop === 'src/utils' && tgtTop === 'src/entrypoints') {
+    if (isDynamic || !ALLOWED_UTILS_TO_ENTRYPOINTS_EDGES.has(pair)) {
+      return isDynamic
+        ? 'src/utils -> src/entrypoints'
+        : 'new src/utils -> src/entrypoints'
+    }
+  }
   if (
     srcTop === 'src/state' &&
     (tgtTop === 'src/components' || tgtTop === 'src/services')
   ) {
     return `src/state -> ${tgtTop}`
+  }
+  if (
+    srcTop === 'src/state' &&
+    (tgtTop === 'src/hooks' || tgtTop === 'src/tasks')
+  ) {
+    if (isDynamic || !ALLOWED_STATE_TO_HOOKS_OR_TASKS_EDGES.has(pair)) {
+      return isDynamic ? `src/state -> ${tgtTop}` : `new src/state -> ${tgtTop}`
+    }
   }
   if (srcTop === 'src/utils' && tgtTop === 'src/dialog') {
     return 'src/utils -> src/dialog'
@@ -458,7 +522,7 @@ function classifyUpwardEdge(srcRel: string, tgtRel: string): string | null {
     if (!isTsx) {
       return `non-UI ${srcTop} -> src/components`
     }
-    if (!ALLOWED_TSX_TO_COMPONENT_EDGES.has(`${srcRel} -> ${tgtRel}`)) {
+    if (!ALLOWED_TSX_TO_COMPONENT_EDGES.has(pair)) {
       return `new TSX ${srcTop} -> src/components`
     }
   }
@@ -528,6 +592,10 @@ function main(): void {
   walkProdFiles(PACKAGES_ROOT, CODE_EXTS, pkgFiles, true)
   pkgFiles.sort()
 
+  const pkgRustFiles: string[] = []
+  walkProdFiles(PACKAGES_ROOT, RUST_EXTS, pkgRustFiles)
+  pkgRustFiles.sort()
+
   const srcSet = new Set(srcFiles)
 
   // Parse all src/ production files once
@@ -535,6 +603,7 @@ function main(): void {
   const oversizedFiles: Array<{ rel: string; lines: number }> = []
   const stubFiles: string[] = []
   const asAnyViolations: Array<{ rel: string; line: number }> = []
+  let totalProdAnyKeywords = 0
 
   for (const fp of srcFiles) {
     const content = readFileSync(fp, 'utf8')
@@ -549,6 +618,7 @@ function main(): void {
       stubFiles.push(rel)
     }
     if (!rel.startsWith('src/types/generated/')) {
+      totalProdAnyKeywords += edges.anyKeywordCount
       for (const line of edges.asAnyLines) {
         asAnyViolations.push({ rel, line })
       }
@@ -571,9 +641,15 @@ function main(): void {
         stubFiles.push(rel)
       }
     }
-    const { staticValueSpecs, staticTypeSpecs, dynamicSpecs, asAnyLines } =
-      extractModuleEdges(fp, content)
+    const {
+      staticValueSpecs,
+      staticTypeSpecs,
+      dynamicSpecs,
+      asAnyLines,
+      anyKeywordCount,
+    } = extractModuleEdges(fp, content)
     if (!dts) {
+      totalProdAnyKeywords += anyKeywordCount
       for (const line of asAnyLines) {
         asAnyViolations.push({ rel, line })
       }
@@ -592,6 +668,17 @@ function main(): void {
       if (isPackageBackImport(fp, spec)) {
         pkgBackImports.push({ rel, kind: 'dynamic', spec })
       }
+    }
+  }
+
+  // [4-rust] packages/* Rust `.rs` 源码行数硬上限检查
+  for (const fp of pkgRustFiles) {
+    if (!statSync(fp).isFile()) continue
+    const content = readFileSync(fp, 'utf8')
+    const rel = toPosix(relative(ROOT, fp))
+    const lines = countLines(content)
+    if (lines >= MAX_NON_TEST_FILE_LINES) {
+      oversizedFiles.push({ rel, lines })
     }
   }
 
@@ -644,23 +731,31 @@ function main(): void {
     }
   }
 
-  // [3] Upward layer-inversion checks (static = 0, dynamic = strict ratchet)
+  // [3] Upward layer-inversion checks (static = 0 + ratchets, dynamic = strict ratchet)
   const layerViolations: string[] = []
   const observedDynamicUpward = new Set<string>()
+  const observedStaticRatchet = new Set<string>()
   for (const fp of srcFiles) {
     const srcRel = toPosix(relative(ROOT, fp))
 
     for (const tgt of globalAdj.get(fp) ?? []) {
       const tgtRel = toPosix(relative(ROOT, tgt))
-      const rule = classifyUpwardEdge(srcRel, tgtRel)
+      const pair = `${srcRel} -> ${tgtRel}`
+      if (
+        ALLOWED_UTILS_TO_ENTRYPOINTS_EDGES.has(pair) ||
+        ALLOWED_STATE_TO_HOOKS_OR_TASKS_EDGES.has(pair)
+      ) {
+        observedStaticRatchet.add(pair)
+      }
+      const rule = classifyUpwardEdge(srcRel, tgtRel, false)
       if (rule) {
-        layerViolations.push(`[${rule}] ${srcRel} -> ${tgtRel}`)
+        layerViolations.push(`[${rule}] ${pair}`)
       }
     }
 
     for (const tgt of dynamicAdj.get(fp) ?? []) {
       const tgtRel = toPosix(relative(ROOT, tgt))
-      const rule = classifyUpwardEdge(srcRel, tgtRel)
+      const rule = classifyUpwardEdge(srcRel, tgtRel, true)
       if (rule) {
         const pair = `${srcRel} -> ${tgtRel}`
         observedDynamicUpward.add(pair)
@@ -693,6 +788,17 @@ function main(): void {
   const staleDynamicRatchet = [...ALLOWED_DYNAMIC_UPWARD_EDGES]
     .filter(pair => !observedDynamicUpward.has(pair))
     .sort()
+  const allStaticRatchetEdges = [
+    ...ALLOWED_UTILS_TO_ENTRYPOINTS_EDGES,
+    ...ALLOWED_STATE_TO_HOOKS_OR_TASKS_EDGES,
+  ]
+  const staleStaticRatchet = allStaticRatchetEdges
+    .filter(pair => !observedStaticRatchet.has(pair))
+    .sort()
+  const anyKeywordRatchetExcess = Math.max(
+    0,
+    totalProdAnyKeywords - MAX_PROD_ANY_KEYWORD_COUNT,
+  )
 
   const totalErrors =
     pkgBackImports.length +
@@ -701,11 +807,12 @@ function main(): void {
     layerViolations.length +
     oversizedFiles.length +
     stubFiles.length +
-    asAnyViolations.length
+    asAnyViolations.length +
+    (anyKeywordRatchetExcess > 0 ? 1 : 0)
 
   if (!QUIET || totalErrors > 0) {
     console.log(
-      `架构适应度体检 — src 生产文件 ${srcFiles.length} 个 · packages 源码文件 ${pkgFiles.length} 个 · 护栏子域 ${ZERO_SCC_SUBSYSTEMS.length} 个\n`,
+      `架构适应度体检 — src 生产文件 ${srcFiles.length} 个 · packages 源码文件 ${pkgFiles.length} 个 (+ ${pkgRustFiles.length} Rust) · 护栏子域 ${ZERO_SCC_SUBSYSTEMS.length} 个\n`,
     )
     console.log(
       `[1] packages/* → src/ 跨界反向引用 (静态值+类型+动态, 含 .d.ts): ${pkgBackImports.length}`,
@@ -740,10 +847,18 @@ function main(): void {
     }
 
     console.log(
-      `[3] 层间向上倒挂依赖违例 (动态棘轮 ${observedDynamicUpward.size}/${ALLOWED_DYNAMIC_UPWARD_EDGES.size}): ${layerViolations.length}`,
+      `[3] 层间向上倒挂依赖违例 (静态棘轮 ${observedStaticRatchet.size}/${allStaticRatchetEdges.length}, 动态棘轮 ${observedDynamicUpward.size}/${ALLOWED_DYNAMIC_UPWARD_EDGES.size}): ${layerViolations.length}`,
     )
     for (const v of layerViolations) {
       console.log(`      ✗ ${v}`)
+    }
+    if (staleStaticRatchet.length > 0) {
+      console.log(
+        `      ℹ 静态层间棘轮可收缩（已清理 ${staleStaticRatchet.length} 条）：`,
+      )
+      for (const pair of staleStaticRatchet) {
+        console.log(`        - ${pair}`)
+      }
     }
     if (staleDynamicRatchet.length > 0) {
       console.log(
@@ -755,7 +870,7 @@ function main(): void {
     }
 
     console.log(
-      `[4] 非测试单文件超过 ${MAX_NON_TEST_FILE_LINES} 行上限: ${oversizedFiles.length}`,
+      `[4] 非测试单文件超过 ${MAX_NON_TEST_FILE_LINES} 行上限 (TS/JS + Rust): ${oversizedFiles.length}`,
     )
     for (const f of oversizedFiles) {
       console.log(`      ✗ ${f.rel} (${f.lines} 行)`)
@@ -771,6 +886,18 @@ function main(): void {
     )
     for (const hit of asAnyViolations) {
       console.log(`      ✗ ${hit.rel}:${hit.line}`)
+    }
+    console.log(
+      `[6b] 手写生产代码 AnyKeyword 注解棘轮: ${totalProdAnyKeywords} ≤ ${MAX_PROD_ANY_KEYWORD_COUNT}`,
+    )
+    if (anyKeywordRatchetExcess > 0) {
+      console.log(
+        `      ✗ 生产代码 AnyKeyword 注解数超出棘轮上限: ${totalProdAnyKeywords} > ${MAX_PROD_ANY_KEYWORD_COUNT}`,
+      )
+    } else if (totalProdAnyKeywords < MAX_PROD_ANY_KEYWORD_COUNT) {
+      console.log(
+        `      ℹ AnyKeyword 棘轮可收缩（当前 ${totalProdAnyKeywords} < 上限 ${MAX_PROD_ANY_KEYWORD_COUNT}）`,
+      )
     }
 
     console.log(

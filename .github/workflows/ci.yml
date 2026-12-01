@@ -66,22 +66,31 @@ jobs:
       - name: Build & verify bundle integrity
         run: bun run build && bun run check:bundle
 
+      - name: Node.js dual-runtime smoke test
+        run: |
+          node --version
+          node dist/cli.js --version
+          node dist/cli.js --help >/dev/null
+
       - name: Verify 100% test shard plan
         run: bun run test:ci --dry-run --total-shards=4
 
   build-srt-win:
-    name: Build srt-win test-harness binary
+    name: Build & test srt-win (Rust)
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Run Rust unit tests (win-sandbox-native)
+        run: cargo test --manifest-path packages/win-sandbox-native/Cargo.toml
 
       - name: Cache srt-win test-harness binary
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: packages/win-sandbox-native/target/release/srt-win
-          key: ${{ runner.os }}-${{ runner.arch }}-srt-win-test-harness-${{ hashFiles('packages/win-sandbox-native/Cargo.toml', 'packages/win-sandbox-native/Cargo.lock', 'packages/win-sandbox-native/src-rust/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-srt-win-test-harness-${{ hashFiles('packages/win-sandbox-native/Cargo.toml', 'packages/win-sandbox-native/src-rust/**') }}
 
       - name: Build srt-win test-harness binary
         run: |
@@ -126,7 +135,7 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: packages/win-sandbox-native/target/release/srt-win
-          key: ${{ runner.os }}-${{ runner.arch }}-srt-win-test-harness-${{ hashFiles('packages/win-sandbox-native/Cargo.toml', 'packages/win-sandbox-native/Cargo.lock', 'packages/win-sandbox-native/src-rust/**') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-srt-win-test-harness-${{ hashFiles('packages/win-sandbox-native/Cargo.toml', 'packages/win-sandbox-native/src-rust/**') }}
           fail-on-cache-miss: true
 
       - name: Verify srt-win test-harness binary

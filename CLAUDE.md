@@ -56,9 +56,9 @@ bun run check:ci          # 非改写复核，等同 CI 的 `biome ci .`（prech
 bun run check:unused
 
 # 产物完整性与架构护栏
-bun run check:bundle
-bun run check:arch        # 架构适应度护栏（6 项红线：0 packages->src、32 子域 0 SCC + 全局 SCC 棘轮 ≤2、0/0 层间倒挂、5k 行上限、0 stub 残留、0 生产 as any）
-bun run check:mocks       # 部分 mock.module() 污染体检（必须 0 告警）
+bun run check:bundle      # 产物完整性体检（断链、未打包三方依赖、未受保护 import.meta.dir）
+bun run check:arch        # 架构适应度护栏（6 项红线：0 packages->src、32 子域 0 SCC + 全局 SCC 棘轮 ≤2、0/0 层间倒挂 + 静态边棘轮、5k 行上限含 packages/ Rust `.rs`、0 stub 残留、0 生产嵌套 as any + AnyKeyword 注解棘轮）
+bun run check:mocks       # 部分 mock.module() 污染体检（含收紧 spread 检查与未还原 mock 棘轮，必须 0 新增告警）
 
 # Full check (typecheck + lint fix + test + docs) — 任务完成后必须运行
 bun run precheck
@@ -82,7 +82,7 @@ bun run docs:dev
 ### Runtime & Build
 
 - **Runtime**: Bun (not Node.js). All imports, builds, and execution use Bun APIs.
-- **Build**: 单轨 Bun 原生构建（对齐官方，已移除历史 Vite 备选流水线）。`build.ts` 执行 `Bun.build({ target: 'node', splitting: true })`，入口 `src/entrypoints/cli.tsx`，输出 `dist/cli.js` + chunk files。Build 默认启用 46 个 feature（见下方 Feature Flag 段）。构建后自动兼容处理 `import.meta.require` 与 `globalThis.Bun` 解构（产物 bun/node 都可运行）。构建时会将 `vendor/audio-capture/`、`src/utils/vendor/ripgrep/` 与 `vendor/clipboard-image/` 复制到 `dist/vendor/` 下，存在可选 Windows `win-sandbox`（`srt-win.exe`）时亦复制到 `dist/vendor/win-sandbox/`。原生平台二进制由 `scripts/publish.ts`（`bun build --compile`）生成。
+- **Build**: 单轨 Bun 原生构建（对齐官方，已移除历史 Vite 备选流水线）。`build.ts` 执行 `Bun.build({ target: 'node', splitting: true })`，入口 `src/entrypoints/cli.tsx`，输出 `dist/cli.js` + chunk files。Build 默认启用 46 个 feature（见下方 Feature Flag 段）。构建后自动兼容处理 `import.meta.require` 与 `globalThis.Bun` 解构（产物 bun/node 都可运行；生产代码禁止未受保护的 Bun 专用 `import.meta.dir`，路径解析统一使用 `dirname(fileURLToPath(import.meta.url))` 或 `distRoot`，由 `bun run check:bundle` 与 CI Node.js 冒烟门禁强制校验）。构建时会将 `vendor/audio-capture/`、`src/utils/vendor/ripgrep/`、`vendor/clipboard-image/`、`vendor/claude-code-mods/` 与 `src/workflow/bundled/*.js` 复制到 `dist/` 下，存在可选 Windows `win-sandbox`（`srt-win.exe`）时亦复制到 `dist/vendor/win-sandbox/`。原生平台二进制由 `scripts/publish.ts`（`bun build --compile`）生成。
 - **Vendor 路径解析**: 构建后 chunk 文件位于 `dist/` 下，vendor 二进制在 `dist/vendor/`。`src/utils/distRoot.ts` 提供共享的 `distRoot` 函数，通过 `import.meta.url` 路径中 `lastIndexOf('dist')` 或 `lastIndexOf('src')` 定位根目录。`ripgrep.ts`、`computerUse/setup.ts`、`claudeInChrome/setup.ts`、`updateCCB.ts` 均使用 `distRoot` 而非内联 `import.meta.url` 路径推算。`packages/audio-capture-napi/src/index.ts` 有独立的 `lastIndexOf('dist')` 逻辑，功能等价。
 - **为什么必须保持 `splitting: true`**: Bun/JSC 会全量解析单个大 JS 文件的 bytecode 和 JIT，单文件 17MB 产物导致 RSS 暴涨至 ~1GB（Node/V8 懒解析仅需 ~220MB）。代码分割为小 chunk 后 Bun 按需加载，`--version` RSS 从 966MB 降至 35MB，完整加载从 1GB+ 降至 ~500MB。
 - **Dev mode**: `scripts/dev.ts` 通过 Bun `-d` flag 注入 `MACRO.*` defines，运行 `src/entrypoints/cli.tsx`。默认启用全部 feature。
@@ -91,7 +91,7 @@ bun run docs:dev
 - **Lint/Format**: Biome (`biome.json`)。覆盖 `src/`、`scripts/`、`packages/` 全项目（含 `packages/@ant/`）。`bun run lint` / `bun run lint:fix` / `bun run format` / `bun run check` / `bun run check:fix`。43 条规则因 decompiled 代码被关闭，仅保留 `recommended` 基线。
 - **Pre-commit**: husky + lint-staged。提交时自动对暂存文件执行 `biome check --fix`（TS/JS）和 `biome format --write`（JSON）。
 - **Defines**: 集中管理在 `scripts/defines.ts`，`MACRO.VERSION` **从 `package.json` 读取**以避免版本漂移。改版本号只改 `package.json`。
-- **CI**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `push` / `pull_request` 到 `main` 时使用锁定版本 `bun 1.3.11` 并行执行静态门禁 job（`typecheck` + `typecheck:scripts` + `acp-link`、`bun run check:ci`、`bun run docs:check --quiet`、`bun run check:arch`、`bun run check:mocks`、`bun run build && bun run check:bundle`）与 4 路 `strategy.matrix` 全库分片隔离测试门禁（`bun run test:ci --shard=1..4/4`，动态扫描 100% 覆盖全部 **3,107** 个测试文件 / **116** 个子系统隔离批次，杜绝 Bun 进程全局 `mock.module` 跨目录污染）；本地提交前仍应执行 `bun run precheck`。
+- **CI**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `push` / `pull_request` 到 `main` 时使用锁定版本 `bun 1.3.11` 并行执行静态门禁 job（`typecheck` + `typecheck:scripts` + `acp-link`、`bun run check:ci`、`bun run docs:check --quiet`、`bun run check:arch`、`bun run check:mocks`、`bun run build && bun run check:bundle` + Node.js 双运行时冒烟 `node dist/cli.js --version && node dist/cli.js --help`）、Rust 单元测试与 `srt-win` 构建 job（`cargo test` + `cargo build --release --features test-harness`），以及 4 路 `strategy.matrix` 全库分片隔离测试门禁（`bun run test:ci --shard=1..4/4 --randomize`，动态扫描 100% 覆盖全部 **3,125** 个测试文件 / **116** 个子系统隔离批次，杜绝 Bun 进程全局 `mock.module` 跨目录污染）；本地提交前仍应执行 `bun run precheck`。
 
 ### Entry & Bootstrap
 
@@ -453,8 +453,8 @@ bun run precheck
 ```
 
 **类型规范**：
-- 生产代码禁止 `as any`；测试文件中 mock 数据可用 `as any`
-- 类型不匹配优先用 `as unknown as SpecificType` 双重断言，或补充 interface
+- 生产代码禁止 `as any`（以及嵌套 `any` 断言/satisfies）；测试文件中 mock 数据可用 `as any`
+- 类型不匹配优先补充精确 interface、泛型约束或类型守卫（type guard）收窄；不要盲目使用无依据的 `as unknown as SpecificType` 双重强转（仅在反编译/外部边界确实无法表达时才局部使用并核对运行时不变量）
 - 未知结构对象用 `Record<string, unknown>` 替代 `any`
 - 联合类型用类型守卫（type guard）收窄，不要强转
 - `msg.request` 属性访问：`const req = msg.request as Record<string, unknown>`
@@ -468,7 +468,7 @@ bun run precheck
 - **`bun:bundle` import** — `import { feature } from 'bun:bundle'` 是 Bun 内置模块，由运行时/构建器解析。不要用自定义函数替代它。**`feature()` 只能直接用在 `if` 语句或三元表达式的条件位置**（Bun 编译器限制），不能赋值给变量、不能放在箭头函数体里、不能作为 `&&` 链的一部分。正确：`if (feature('X')) {}` 或 `feature('X') ? a : b`。
 - **`src/` path alias** — tsconfig maps `src/*` to `./src/*`. Imports like `import { ... } from 'src/utils/...'` are valid.
 - **MACRO defines** — 集中管理在 `scripts/defines.ts`。Dev mode 通过 `bun -d` 注入，build 通过 `Bun.build({ define })` 注入。修改版本号等常量只改这个文件。
-- **构建产物兼容 Node.js** — `build.ts` 会自动后处理 `import.meta.require`，产物可直接用 `node dist/cli.js` 运行。
+- **构建产物兼容 Node.js** — `build.ts` 会自动后处理 `import.meta.require` 与 `globalThis.Bun` 解构，产物可直接用 `node dist/cli.js` 运行。生产代码禁止使用 Bun 专用 `import.meta.dir`（Node.js 下为 `undefined`），路径解析必须使用 `dirname(fileURLToPath(import.meta.url))` 或共享 `distRoot`（`src/utils/distRoot.ts`），并由 `bun run check:bundle` 门禁永久守卫。
 - **Biome 配置** — 43 条 lint 规则因 decompiled 代码被关闭，仅保留 `recommended` 基线。格式化覆盖全项目（`src/`、`scripts/`、`packages/`，含 `packages/@ant/`）。`.tsx` 文件用 120 行宽 + 强制分号；其他文件 80 行宽 + 按需分号。JSON 格式化已启用。`.editorconfig` 与 Biome 配置对齐（2-space 缩进）。修改任何代码后应运行 `bun run precheck` 确认无类型/lint/格式/测试问题，pre-commit hook 会自动拦截不合格提交。
 - **tsc 与 Biome 冲突处理** — 当 tsc 要求声明属性（赋值使用）但 biome 报 `noUnusedPrivateClassMembers`（只写不读）时，用 `// biome-ignore lint/correctness/noUnusedPrivateClassMembers: <原因>` 抑制 lint 警告，保留类型声明。`biome ci` 必须零 warnings。
 - **`@ts-expect-error` 维护** — 只在下方代码确实有类型错误时保留 `@ts-expect-error`。如果类型系统已更新导致 directive 变为 unused（TS2578），直接移除注释。MACRO 替换产生的永假比较（如 `'production' === 'development'`）仍需保留 `@ts-expect-error`。

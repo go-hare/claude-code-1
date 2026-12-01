@@ -8,6 +8,7 @@ import {
   leftoverComplianceTaintsSettled,
   leftoverTaintsInclude,
 } from '../../cli/leftoverTulip.js'
+import { distRoot } from '../../utils/distRoot.js'
 import { leftoverFu } from '../../utils/plugins/functionHooksModules.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { registerBuiltinPlugin } from '../builtinPlugins.js'
@@ -40,10 +41,7 @@ export function registerYouShouldKnowBuiltinPlugin(): void {
     defaultEnabled: false,
     isAvailable: isYouShouldKnowPluginAvailable,
     hooksModule: leftoverFu(
-      join(
-        import.meta.dir,
-        '../../../vendor/claude-code-mods/mods/cc-plugin-you-should-know',
-      ),
+      join(distRoot, 'vendor/claude-code-mods/mods/cc-plugin-you-should-know'),
       {
         register: (...args: unknown[]) => {
           const mod =

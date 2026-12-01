@@ -110,11 +110,17 @@ const display: DisplayPlatform = {
 // Apps — delegate to @ant/computer-use-swift
 // ---------------------------------------------------------------------------
 
+type SwiftAppEntry = {
+  bundleId?: string
+  displayName?: string
+  path?: string
+}
+
 const apps: AppsPlatform = {
   listRunning(): WindowHandle[] {
     const swift = requireComputerUseSwift()
-    const running = swift.apps.listRunning()
-    return running.map((app: any) => ({
+    const running = swift.apps.listRunning() as SwiftAppEntry[]
+    return running.map(app => ({
       id: app.bundleId ?? '',
       pid: 0, // macOS listRunning doesn't expose PID through this API
       title: app.displayName ?? '',
@@ -123,8 +129,8 @@ const apps: AppsPlatform = {
 
   async listInstalled() {
     const swift = requireComputerUseSwift()
-    const installed = await swift.apps.listInstalled()
-    return installed.map((app: any) => ({
+    const installed = (await swift.apps.listInstalled()) as SwiftAppEntry[]
+    return installed.map(app => ({
       id: app.bundleId ?? '',
       displayName: app.displayName ?? '',
       path: app.path ?? '',

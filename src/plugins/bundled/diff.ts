@@ -9,6 +9,7 @@ import {
 } from '../../services/analytics/growthbook.js'
 import { getGlobalConfig } from '../../utils/config.js'
 import { logForDebugging } from '../../utils/debug.js'
+import { distRoot } from '../../utils/distRoot.js'
 import {
   getLoadedFunctionHooksModules,
   handleHostOp,
@@ -164,7 +165,7 @@ export function registerDiffBuiltinPlugin(): void {
     description: DIFF_PLUGIN_DESCRIPTION,
     isAvailable: isDiffPluginAvailable,
     hooksModule: leftoverFu(
-      join(import.meta.dir, '../../../vendor/claude-code-mods/mods/diff'),
+      join(distRoot, 'vendor/claude-code-mods/mods/diff'),
       {
         register: (...args: unknown[]) => {
           const mod =

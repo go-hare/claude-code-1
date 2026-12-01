@@ -4,6 +4,8 @@
 // Normally the postinstall script copies the native binary over bin/claude.exe,
 // so this file is never invoked. It exists for environments where postinstall
 // doesn't run (--ignore-scripts).
+//
+// Platform detection + PLATFORMS map is duplicated in install.cjs — keep in sync.
 
 const { spawnSync } = require('child_process')
 const { arch, constants } = require('os')

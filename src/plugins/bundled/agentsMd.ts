@@ -1,5 +1,6 @@
 import { join } from 'path'
 import { getPinnedFeatureValue } from '../../services/analytics/growthbook.js'
+import { distRoot } from '../../utils/distRoot.js'
 import { leftoverFu } from '../../utils/plugins/functionHooksModules.js'
 import { USER_CONFIG } from '../../../vendor/claude-code-mods/mods/agents-md/hooks/register.js'
 import { registerBuiltinPlugin } from '../builtinPlugins.js'
@@ -28,7 +29,7 @@ export function registerAgentsMdBuiltinPlugin(): void {
       },
     },
     hooksModule: leftoverFu(
-      join(import.meta.dir, '../../../vendor/claude-code-mods/mods/agents-md'),
+      join(distRoot, 'vendor/claude-code-mods/mods/agents-md'),
       {
         register: (...args: unknown[]) => {
           const mod =

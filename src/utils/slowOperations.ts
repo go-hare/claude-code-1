@@ -22,39 +22,67 @@ type SlowOperationDebugLogger = (
 
 const MAX_PENDING_SLOW_DEBUG_LOGS = 64
 
+type SlowOperationsHostState = {
+  isLogging: boolean
+  pendingDebugLogs: string[]
+}
+
+// Host-scoped re-entrancy guard & pre-registration debug log buffer (official 2.1.331 `[W-5]`).
+// logForDebugging writes to a debug file via appendFileSync, which goes through
+// slowLogging again. Without this guard, a slow appendFileSync → dispose →
+// logForDebugging → appendFileSync → dispose → ...
+const slowOperationsHostSlot = new HostSlot<SlowOperationsHostState>(() => ({
+  isLogging: false,
+  pendingDebugLogs: [],
+}))
+
+function getSlowOperationsHostState(): SlowOperationsHostState {
+  return slowOperationsHostSlot.of(getBootstrapSessionHost())
+}
+
 let slowOperationDebugLogger: SlowOperationDebugLogger | undefined
-const pendingSlowDebugLogs: string[] = []
 
 function emitSlowOperationDebugLog(message: string): void {
+  const state = getSlowOperationsHostState()
   if (slowOperationDebugLogger) {
+    if (state.pendingDebugLogs.length > 0) {
+      const queued = state.pendingDebugLogs.splice(
+        0,
+        state.pendingDebugLogs.length,
+      )
+      for (const pending of queued) {
+        slowOperationDebugLogger(pending)
+      }
+    }
     slowOperationDebugLogger(message)
     return
   }
-  if (pendingSlowDebugLogs.length >= MAX_PENDING_SLOW_DEBUG_LOGS) {
-    pendingSlowDebugLogs.shift()
+  if (state.pendingDebugLogs.length >= MAX_PENDING_SLOW_DEBUG_LOGS) {
+    state.pendingDebugLogs.shift()
   }
-  pendingSlowDebugLogs.push(message)
+  state.pendingDebugLogs.push(message)
 }
 
 /**
  * Registers the debug logger (`logForDebugging`) used by `AntSlowLogger` so
  * `slowOperations.ts` does not statically import `debug.ts` (breaking the
  * `slowOperations ↔ debug ↔ fsOperations` cycle). Any slow-operation messages
- * recorded before registration are buffered (bounded ring buffer, max 64) and
- * flushed in order once registered.
+ * recorded before registration are buffered per `SessionHost` (bounded ring
+ * buffer, max 64) and flushed in order for the active host once registered so
+ * multi-tenant logs never leak across hosts.
  */
 export function registerSlowOperationDebugLogger(
   logger: SlowOperationDebugLogger | undefined,
 ): void {
   slowOperationDebugLogger = logger
-  if (!logger || pendingSlowDebugLogs.length === 0) {
+  if (!logger) {
     return
   }
-  const queued = pendingSlowDebugLogs.splice(0, pendingSlowDebugLogs.length)
-  const state = getSlowOperationsHostState()
-  if (state.isLogging) {
+  const state = slowOperationsHostSlot.peek(getBootstrapSessionHost())
+  if (!state || state.pendingDebugLogs.length === 0 || state.isLogging) {
     return
   }
+  const queued = state.pendingDebugLogs.splice(0, state.pendingDebugLogs.length)
   state.isLogging = true
   try {
     for (const message of queued) {
@@ -107,18 +135,6 @@ const SLOW_OPERATION_THRESHOLD_MS = (() => {
 
 // Re-export for callers that still need the threshold value directly
 export { SLOW_OPERATION_THRESHOLD_MS }
-
-// Host-scoped re-entrancy guard (official 2.1.331 `[W-5]`).
-// logForDebugging writes to a debug file via appendFileSync, which goes through
-// slowLogging again. Without this guard, a slow appendFileSync → dispose →
-// logForDebugging → appendFileSync → dispose → ...
-const slowOperationsHostSlot = new HostSlot<{ isLogging: boolean }>(() => ({
-  isLogging: false,
-}))
-
-function getSlowOperationsHostState(): { isLogging: boolean } {
-  return slowOperationsHostSlot.of(getBootstrapSessionHost())
-}
 
 /**
  * Extract the first stack frame outside this file, so the DevBar warning

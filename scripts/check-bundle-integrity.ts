@@ -15,6 +15,7 @@
 import { readdir, readFile } from 'fs/promises'
 import { join, resolve, dirname } from 'path'
 import { fileURLToPath } from 'url'
+import ts from 'typescript'
 
 // ─── 从 package.json 读取 dependencies 作为白名单 ────────────────
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -169,6 +170,47 @@ function findDynamicImportLine(lines: string[], mod: string): number {
   return 1
 }
 
+function findUnguardedImportMetaDirLines(
+  filePath: string,
+  content: string,
+): number[] {
+  if (!content.includes('import.meta.dir')) return []
+  const sf = ts.createSourceFile(
+    filePath,
+    content,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS,
+  )
+  const hitLines: number[] = []
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isPropertyAccessExpression(node) &&
+      node.name.text === 'dir' &&
+      ts.isMetaProperty(node.expression) &&
+      node.expression.keywordToken === ts.SyntaxKind.ImportKeyword
+    ) {
+      const parent = node.parent
+      const guarded =
+        ts.isTypeOfExpression(parent) ||
+        (ts.isBinaryExpression(parent) &&
+          parent.left === node &&
+          (parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken ||
+            parent.operatorToken.kind === ts.SyntaxKind.BarBarToken)) ||
+        (ts.isConditionalExpression(parent) && parent.condition === node) ||
+        (ts.isIfStatement(parent) && parent.expression === node)
+      if (!guarded) {
+        const line =
+          sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+        hitLines.push(line)
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return hitLines
+}
+
 interface Finding {
   type:
     | 'broken-chunk-ref'
@@ -176,6 +218,7 @@ interface Finding {
     | 'third-party-import'
     | 'third-party-static-import'
     | 'third-party-node-require'
+    | 'bun-import-meta-dir'
     | 'optional-native-import'
     | 'bun-runtime-only'
   severity: 'error' | 'warning'
@@ -272,6 +315,18 @@ async function main() {
       }
     }
 
+    // 2e. AST 检查未受保护的 Bun 专用 `import.meta.dir`（Node.js 下为 undefined）
+    for (const lineNum of findUnguardedImportMetaDirLines(filePath, content)) {
+      findings.push({
+        type: 'bun-import-meta-dir',
+        severity: 'error',
+        file,
+        line: lineNum,
+        module: 'import.meta.dir',
+        snippet: (lines[lineNum - 1] ?? 'import.meta.dir').trim().slice(0, 120),
+      })
+    }
+
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i]
       const lineNum = i + 1
@@ -365,6 +420,7 @@ async function main() {
   const thirdPartyNodeRequires = errors.filter(
     f => f.type === 'third-party-node-require',
   )
+  const bunImportMetaDir = errors.filter(f => f.type === 'bun-import-meta-dir')
   const bunRuntimeOnly = warnings.filter(f => f.type === 'bun-runtime-only')
 
   if (brokenRefs.length > 0) {
@@ -420,6 +476,16 @@ async function main() {
         console.log(`     ${f.file}:${f.line}`)
       }
       if (items.length > 5) console.log(`     ... 还有 ${items.length - 5} 处`)
+    }
+    console.log()
+  }
+
+  if (bunImportMetaDir.length > 0) {
+    console.log(
+      '❌ 未受保护的 Bun 专用 import.meta.dir（Node.js 下为 undefined）:',
+    )
+    for (const f of bunImportMetaDir) {
+      console.log(`   ${f.file}:${f.line} — ${f.snippet}`)
     }
     console.log()
   }

@@ -12,6 +12,7 @@ import {
   createSdkMcpServer,
   tool,
 } from '../../entrypoints/sdk/createSdkMcpServer.js'
+import { distRoot } from '../../utils/distRoot.js'
 import { leftoverHooksModulesOn } from '../../utils/plugins/pluginDevMods.js'
 import { createPluginAuthoringSkill } from '../../skills/bundled/goldOfficialMissingSkills.js'
 import { registerBuiltinPlugin } from '../builtinPlugins.js'
@@ -1418,10 +1419,7 @@ export function registerPluginAuthoringBuiltinPlugin(): void {
     // gold uS omits defaultEnabled → PZ ?? true
     isAvailable: isPluginAuthoringPluginAvailable,
     hooksModule: leftoverFu(
-      join(
-        import.meta.dir,
-        '../../../vendor/claude-code-mods/mods/cc-plugin-plugin-authoring',
-      ),
+      join(distRoot, 'vendor/claude-code-mods/mods/cc-plugin-plugin-authoring'),
       {
         register: (on: unknown) => {
           registerPluginAuthoringHooks(

@@ -21,17 +21,23 @@ import { createLocalFsBackend } from '../../../utils/storageV5/createLocalFsBack
 
 describe('densable 2.1.248 fleet launcher draft (qd / AIt / BLn)', () => {
   let configHome: string
+  let origConfigDir: string | undefined
 
   beforeEach(() => {
     resetHoverRestPinForTests()
+    origConfigDir = process.env.CLAUDE_CONFIG_DIR
     configHome = mkdtempSync(join(tmpdir(), 'fleet-draft-'))
     mkdirSync(join(configHome, 'jobs'), { recursive: true })
-    process.env.CLAUDE_CONFIG_HOME = configHome
+    process.env.CLAUDE_CONFIG_DIR = configHome
   })
 
   afterEach(() => {
     resetHoverRestPinForTests()
-    delete process.env.CLAUDE_CONFIG_HOME
+    if (origConfigDir === undefined) {
+      delete process.env.CLAUDE_CONFIG_DIR
+    } else {
+      process.env.CLAUDE_CONFIG_DIR = origConfigDir
+    }
     rmSync(configHome, { recursive: true, force: true })
   })
 

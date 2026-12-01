@@ -1,3 +1,6 @@
+// Kept `any` because unowned callers (`mcp/auth/revocation.ts`, `mcpbHandler.ts`,
+// `pluginOptionsStorage.ts`) rely on both narrowed reads (`UserConfigValues`) and
+// widened writes (`Record<string, unknown>`) plus `strict?.status` over `unique symbol`.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type SecureStorageData = any
 

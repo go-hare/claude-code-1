@@ -869,4 +869,4 @@ export function shouldEmitModelPolicyCatalogNotesOnStartup(
   return !isPrintMode
 }
 
-registerModelAllowlistCheck?.(isModelAllowed)
+registerModelAllowlistCheck(isModelAllowed)

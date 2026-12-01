@@ -7,11 +7,15 @@ import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import * as realMessageQueue from 'src/utils/messageQueueManager.js'
 import { createMessageQueueManagerMock } from '../../../../tests/mocks/messageQueueManager.js'
 
-import { analyticsMock } from '../../../../tests/mocks/analytics.js'
+import {
+  analyticsMock,
+  restoreAnalyticsMock,
+} from '../../../../tests/mocks/analytics.js'
 import {
   abortControllerMock,
   cleanupRegistryMock,
   collapseReadSearchMock,
+  restoreCleanupRegistryModule,
   speculationMock,
   xmlMock,
 } from '../../../../tests/mocks/taskSurface.js'
@@ -100,30 +104,27 @@ function bootstrapStateMock() {
 }
 mock.module('src/bootstrap/state.js', bootstrapStateMock)
 mock.module('../../bootstrap/state.js', bootstrapStateMock)
-afterAll(() => {
-  mock.module('src/bootstrap/state.js', () => ({ ...bootstrapSnap }))
-  mock.module('../../bootstrap/state.js', () => ({ ...bootstrapSnap }))
-  mock.module('src/utils/task/diskOutput.js', () => ({ ...diskOutputSnap }))
-  mock.module('../../utils/task/diskOutput.js', () => ({ ...diskOutputSnap }))
-  // Restore real messageQueueManager for co-suites (process-global mock.module).
-  mock.module('src/utils/messageQueueManager.js', () => ({ ...mqmSnap }))
-  mock.module('src/utils/sessionStorage.js', () => ({ ...sessionStorageSnap }))
-  mock.module('src/utils/sdkEventQueue.js', () => ({ ...sdkEventQueueSnap }))
-  mock.module('src/constants/xml.js', () => ({ ...xmlSnap }))
-})
 
+const realSpeculation = await import(
+  'src/services/PromptSuggestion/speculation.js'
+)
+const speculationSnap = snapshotModuleExports(realSpeculation)
 mock.module('src/services/PromptSuggestion/speculation.js', speculationMock)
 
-const cleanupFns: (() => void)[] = []
 mock.module('src/utils/cleanupRegistry.js', () =>
   cleanupRegistryMock({
     registerCleanup: () => noop,
   }),
 )
 
+const realAbortController = await import('src/utils/abortController.js')
+const abortControllerSnap = snapshotModuleExports(realAbortController)
 mock.module('src/utils/abortController.js', abortControllerMock)
 
+const realSdkProgress = await import('src/utils/task/sdkProgress.js')
+const sdkProgressSnap = snapshotModuleExports(realSdkProgress)
 mock.module('src/utils/task/sdkProgress.js', () => ({
+  ...sdkProgressSnap,
   emitTaskProgress: noop,
 }))
 
@@ -155,7 +156,33 @@ mock.module('src/constants/xml.js', () =>
 
 mock.module('src/services/analytics/index.js', analyticsMock)
 
+const realCollapseReadSearch = await import('src/utils/collapseReadSearch.js')
+const collapseReadSearchSnap = snapshotModuleExports(realCollapseReadSearch)
 mock.module('src/utils/collapseReadSearch.js', collapseReadSearchMock)
+
+afterAll(() => {
+  mock.module('src/bootstrap/state.js', () => ({ ...bootstrapSnap }))
+  mock.module('../../bootstrap/state.js', () => ({ ...bootstrapSnap }))
+  mock.module('src/utils/task/diskOutput.js', () => ({ ...diskOutputSnap }))
+  mock.module('../../utils/task/diskOutput.js', () => ({ ...diskOutputSnap }))
+  // Restore real messageQueueManager for co-suites (process-global mock.module).
+  mock.module('src/utils/messageQueueManager.js', () => ({ ...mqmSnap }))
+  mock.module('src/utils/sessionStorage.js', () => ({ ...sessionStorageSnap }))
+  mock.module('src/services/PromptSuggestion/speculation.js', () => ({
+    ...speculationSnap,
+  }))
+  mock.module('src/utils/cleanupRegistry.js', restoreCleanupRegistryModule)
+  mock.module('src/utils/abortController.js', () => ({
+    ...abortControllerSnap,
+  }))
+  mock.module('src/utils/task/sdkProgress.js', () => ({ ...sdkProgressSnap }))
+  mock.module('src/utils/sdkEventQueue.js', () => ({ ...sdkEventQueueSnap }))
+  mock.module('src/constants/xml.js', () => ({ ...xmlSnap }))
+  mock.module('src/services/analytics/index.js', restoreAnalyticsMock)
+  mock.module('src/utils/collapseReadSearch.js', () => ({
+    ...collapseReadSearchSnap,
+  }))
+})
 
 // ─── Import after mocks ───
 

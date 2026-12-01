@@ -488,6 +488,11 @@ function main() {
       console.error(`Unknown platform: ${targetPlatform}`)
       process.exit(1)
     }
+    if (publishOnly) {
+      copyRipgrepToPlatformPkg(targetPlatform)
+      copyClipboardImageToPlatformPkg(targetPlatform)
+      copyWinSandboxToPlatformPkg(targetPlatform)
+    }
     publishPkg(join(ROOT, info.pkgDir))
 
     if (withMain) {

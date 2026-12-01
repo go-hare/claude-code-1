@@ -2,6 +2,7 @@
  * densable 2.1.289 yfe `cc-plugin-telemetry` (`or` / `V` / `I`).
  */
 import { join } from 'path'
+import { distRoot } from '../../utils/distRoot.js'
 import { getGatewayAuth } from '../../utils/gatewayEnv.js'
 import { getAPIProvider } from '../../utils/model/providers.js'
 import { leftoverFu } from '../../utils/plugins/functionHooksModules.js'
@@ -154,7 +155,7 @@ export function registerTelemetryBuiltinPlugin(): void {
     description: TELEMETRY_PLUGIN_DESCRIPTION,
     isAvailable: isTelemetryPluginAvailable,
     hooksModule: leftoverFu(
-      join(import.meta.dir, '../../../vendor/claude-code-mods/mods/telemetry'),
+      join(distRoot, 'vendor/claude-code-mods/mods/telemetry'),
       {
         register: (...args: unknown[]) => {
           const mod =

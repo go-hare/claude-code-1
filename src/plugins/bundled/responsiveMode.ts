@@ -5,6 +5,7 @@
 import { join } from 'path'
 import { getIsInteractive } from '../../bootstrap/state.js'
 import { getPinnedFeatureValue } from '../../services/analytics/growthbook.js'
+import { distRoot } from '../../utils/distRoot.js'
 import { leftoverFu } from '../../utils/plugins/functionHooksModules.js'
 import { isChildSession } from '../../utils/sessionRoleEnv.js'
 import { registerBuiltinPlugin } from '../builtinPlugins.js'
@@ -93,10 +94,7 @@ export function registerResponsiveModeBuiltinPlugin(): void {
     defaultEnabled: false,
     isAvailable: isResponsiveModePluginAvailable,
     hooksModule: leftoverFu(
-      join(
-        import.meta.dir,
-        '../../../vendor/claude-code-mods/mods/cc-plugin-responsive-mode',
-      ),
+      join(distRoot, 'vendor/claude-code-mods/mods/cc-plugin-responsive-mode'),
       {
         register: (on: unknown) => {
           const mod =

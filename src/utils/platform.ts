@@ -17,17 +17,24 @@ const defaultPlatformFs: PlatformFs = {
 }
 
 let platformFsProvider: PlatformFsProvider | undefined
+let platformFsProviderVersion = 0
 let platformErrorLogger: PlatformErrorLogger | undefined
 
 /**
  * Registers `getFsImplementation` from `src/utils/fsOperations.ts` so
  * `platform.ts` respects virtual/mock FS implementations without creating a
  * `platform ↔ fsOperations` cycle.
+ *
+ * Invalidates `getPlatform` / `getWslVersion` memoization across all hosts so
+ * early calls made before `fsOperations.ts` loads never poison the memo cache.
  */
 export function registerPlatformFsProvider(
   provider: PlatformFsProvider | undefined,
 ): void {
   platformFsProvider = provider
+  platformFsProviderVersion += 1
+  getPlatform.cache.clear()
+  getWslVersion.cache.clear()
 }
 
 /**
@@ -56,13 +63,26 @@ type HostMemoized<Args extends unknown[], Result> = ((
 
 function memoizePerHost<Args extends unknown[], Result>(
   fn: (...args: Args) => Result,
+  getVersion?: () => number,
 ): HostMemoized<Args, Result> {
-  const slot = new HostSlot<{ cache: Map<unknown, Result> }>(() => ({
-    cache: new Map<unknown, Result>(),
-  }))
+  const slot = new HostSlot<{ cache: Map<unknown, Result>; version: number }>(
+    () => ({
+      cache: new Map<unknown, Result>(),
+      version: getVersion?.() ?? 0,
+    }),
+  )
+  const getHostCache = (): Map<unknown, Result> => {
+    const entry = slot.of(getBootstrapSessionHost())
+    const version = getVersion?.() ?? 0
+    if (entry.version !== version) {
+      entry.cache.clear()
+      entry.version = version
+    }
+    return entry.cache
+  }
   const memoized = (...args: Args): Result => {
     const key = args[0]
-    const cache = slot.of(getBootstrapSessionHost()).cache
+    const cache = getHostCache()
     if (cache.has(key)) {
       return cache.get(key) as Result
     }
@@ -71,9 +91,11 @@ function memoizePerHost<Args extends unknown[], Result>(
     return result
   }
   Object.defineProperty(memoized, 'cache', {
-    get: () => slot.of(getBootstrapSessionHost()).cache,
+    get: () => getHostCache(),
     set: (next: Map<unknown, Result>) => {
-      slot.of(getBootstrapSessionHost()).cache = next
+      const entry = slot.of(getBootstrapSessionHost())
+      entry.cache = next
+      entry.version = getVersion?.() ?? 0
     },
     configurable: true,
     enumerable: true,
@@ -85,74 +107,80 @@ export type Platform = 'macos' | 'windows' | 'wsl' | 'linux' | 'unknown'
 
 export const SUPPORTED_PLATFORMS: Platform[] = ['macos', 'wsl']
 
-export const getPlatform = memoizePerHost((): Platform => {
-  try {
-    if (process.platform === 'darwin') {
-      return 'macos'
-    }
-
-    if (process.platform === 'win32') {
-      return 'windows'
-    }
-
-    if (process.platform === 'linux') {
-      // Check if running in WSL (Windows Subsystem for Linux)
-      try {
-        const procVersion = getPlatformFs().readFileSync('/proc/version', {
-          encoding: 'utf8',
-        })
-        if (
-          procVersion.toLowerCase().includes('microsoft') ||
-          procVersion.toLowerCase().includes('wsl')
-        ) {
-          return 'wsl'
-        }
-      } catch (error) {
-        // Error reading /proc/version, assume regular Linux
-        logPlatformError(error)
+export const getPlatform = memoizePerHost(
+  (): Platform => {
+    try {
+      if (process.platform === 'darwin') {
+        return 'macos'
       }
 
-      // Regular Linux
-      return 'linux'
+      if (process.platform === 'win32') {
+        return 'windows'
+      }
+
+      if (process.platform === 'linux') {
+        // Check if running in WSL (Windows Subsystem for Linux)
+        try {
+          const procVersion = getPlatformFs().readFileSync('/proc/version', {
+            encoding: 'utf8',
+          })
+          if (
+            procVersion.toLowerCase().includes('microsoft') ||
+            procVersion.toLowerCase().includes('wsl')
+          ) {
+            return 'wsl'
+          }
+        } catch (error) {
+          // Error reading /proc/version, assume regular Linux
+          logPlatformError(error)
+        }
+
+        // Regular Linux
+        return 'linux'
+      }
+
+      // Unknown platform
+      return 'unknown'
+    } catch (error) {
+      logPlatformError(error)
+      return 'unknown'
     }
+  },
+  () => platformFsProviderVersion,
+)
 
-    // Unknown platform
-    return 'unknown'
-  } catch (error) {
-    logPlatformError(error)
-    return 'unknown'
-  }
-})
-
-export const getWslVersion = memoizePerHost((): string | undefined => {
-  // Only check for WSL on Linux systems
-  if (process.platform !== 'linux') {
-    return undefined
-  }
-  try {
-    const procVersion = getPlatformFs().readFileSync('/proc/version', {
-      encoding: 'utf8',
-    })
-
-    // First check for explicit WSL version markers (e.g., "WSL2", "WSL3", etc.)
-    const wslVersionMatch = procVersion.match(/WSL(\d+)/i)
-    if (wslVersionMatch && wslVersionMatch[1]) {
-      return wslVersionMatch[1]
+export const getWslVersion = memoizePerHost(
+  (): string | undefined => {
+    // Only check for WSL on Linux systems
+    if (process.platform !== 'linux') {
+      return undefined
     }
+    try {
+      const procVersion = getPlatformFs().readFileSync('/proc/version', {
+        encoding: 'utf8',
+      })
 
-    // If no explicit WSL version but contains Microsoft, assume WSL1
-    // This handles the original WSL1 format: "4.4.0-19041-Microsoft"
-    if (procVersion.toLowerCase().includes('microsoft')) {
-      return '1'
+      // First check for explicit WSL version markers (e.g., "WSL2", "WSL3", etc.)
+      const wslVersionMatch = procVersion.match(/WSL(\d+)/i)
+      if (wslVersionMatch && wslVersionMatch[1]) {
+        return wslVersionMatch[1]
+      }
+
+      // If no explicit WSL version but contains Microsoft, assume WSL1
+      // This handles the original WSL1 format: "4.4.0-19041-Microsoft"
+      if (procVersion.toLowerCase().includes('microsoft')) {
+        return '1'
+      }
+
+      // Not WSL or unable to determine version
+      return undefined
+    } catch (error) {
+      logPlatformError(error)
+      return undefined
     }
-
-    // Not WSL or unable to determine version
-    return undefined
-  } catch (error) {
-    logPlatformError(error)
-    return undefined
-  }
-})
+  },
+  () => platformFsProviderVersion,
+)
 
 export type LinuxDistroInfo = {
   linuxDistroId?: string

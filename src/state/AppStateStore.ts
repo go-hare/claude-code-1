@@ -807,7 +807,10 @@ export function getDefaultSessionAppState(): SessionAppState {
       const raw = process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION
       if (isEnvDefinedFalsy(raw)) return false
       if (isEnvTruthy(raw)) return true
-      return getInitialSettings()?.promptSuggestionEnabled !== false
+      // Align with official shouldEnablePromptSuggestion(): GrowthBook
+      // tengu_chomp_inflection defaults to false when promptSuggestion.ts is
+      // not loaded yet, so fail closed unless explicitly enabled via env.
+      return false
     })(),
     awaySummaryEnabled: (() => {
       const envVal = process.env.CLAUDE_CODE_ENABLE_AWAY_SUMMARY

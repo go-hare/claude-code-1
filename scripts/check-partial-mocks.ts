@@ -36,7 +36,17 @@ const SCAN_ROOTS = ['src', 'packages', 'tests']
 const quiet = process.argv.includes('--quiet')
 const update = process.argv.includes('--update')
 
-type FindingKind = 'partial' | 'live-namespace' | 'fake-restore'
+type FindingKind =
+  | 'partial'
+  | 'live-namespace'
+  | 'fake-restore'
+  | 'missing-restore'
+
+/** 进程级基础设施共享 mock（按 CLAUDE.md 规范无需逐文件 afterAll 还原） */
+const EXEMPT_MISSING_RESTORE_TARGETS = new Set([
+  'src/utils/log.ts',
+  'src/utils/debug.ts',
+])
 
 type Finding = {
   /** 测试文件（仓库相对，正斜杠） */
@@ -641,6 +651,32 @@ function detectFakeRestore(
   return null
 }
 
+function isTrustedModuleSpread(
+  info: ObjectLiteralInfo,
+  symbols: FileSymbols,
+): boolean {
+  for (const name of info.spreadIdents) {
+    if (
+      symbols.snapshotVars.has(name) ||
+      /snap(?:shot)?$/i.test(name) ||
+      (/^real/i.test(name) && !symbols.namespaceImports.has(name))
+    ) {
+      return true
+    }
+  }
+  for (const callee of info.spreadCallIdents) {
+    if (
+      symbols.sharedMockImports.has(callee) ||
+      callee === 'snapshotModuleExports' ||
+      callee === 'snapshotExports' ||
+      callee === 'require'
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 // ── 扫描 ──────────────────────────────────────────────────────────
 const files = SCAN_ROOTS.flatMap(r =>
   existsSync(join(ROOT, r)) ? walk(join(ROOT, r)) : [],
@@ -675,12 +711,95 @@ for (const file of files) {
   const fileRel = rel(file)
 
   const mockCalls: Array<{ node: ts.CallExpression; inAfterAll: boolean }> = []
+  const restoredViaHelpers = new Set<string>()
+  const afterAllHelperNames = new Set<string>()
+
+  const markSettingsRestored = (callNode: ts.CallExpression): void => {
+    const defaultTarget = resolveSpec('src/utils/settings/settings.js', file)
+    if (defaultTarget) restoredViaHelpers.add(rel(defaultTarget))
+    const arg2 = callNode.arguments[2]
+    if (arg2) {
+      const u2 = unwrapExpr(arg2)
+      if (ts.isArrayLiteralExpression(u2)) {
+        for (const el of u2.elements) {
+          if (ts.isExpression(el)) {
+            const s = extractModuleSpec(el, symbols.topVars)
+            if (s) {
+              const t = resolveSpec(s, file)
+              if (t) restoredViaHelpers.add(rel(t))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Pass 1: find all top-level helper functions/arrows invoked inside afterAll(...)
+  // so their own bodies are treated as inAfterAll on Pass 2 (and never misclassified
+  // as active mock setup calls).
+  const collectAfterAllHelpers = (node: ts.Node, inAfterAll: boolean): void => {
+    let nextInAfterAll = inAfterAll
+    if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === 'afterAll'
+    ) {
+      nextInAfterAll = true
+      const cb = node.arguments[0]
+      if (cb) {
+        const ucb = unwrapExpr(cb)
+        if (
+          ts.isIdentifier(ucb) &&
+          (symbols.topFns.has(ucb.text) || symbols.topVars.has(ucb.text))
+        ) {
+          afterAllHelperNames.add(ucb.text)
+        }
+      }
+    }
+    if (
+      inAfterAll &&
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression)
+    ) {
+      const calleeName = node.expression.text
+      if (calleeName === 'restoreSettingsMockWith') {
+        markSettingsRestored(node)
+      } else if (
+        (symbols.topFns.has(calleeName) || symbols.topVars.has(calleeName)) &&
+        !afterAllHelperNames.has(calleeName)
+      ) {
+        afterAllHelperNames.add(calleeName)
+        const fn = symbols.topFns.get(calleeName)
+        if (fn?.body) collectAfterAllHelpers(fn.body, true)
+        const init = symbols.topVars.get(calleeName)
+        if (init) collectAfterAllHelpers(init, true)
+      }
+    }
+    ts.forEachChild(node, child =>
+      collectAfterAllHelpers(child, nextInAfterAll),
+    )
+  }
+  collectAfterAllHelpers(sf, false)
+
+  // Pass 2: collect all mock.module() calls with accurate inAfterAll classification.
   const collectCalls = (node: ts.Node, inAfterAll: boolean): void => {
     let nextInAfterAll = inAfterAll
     if (
       ts.isCallExpression(node) &&
       ts.isIdentifier(node.expression) &&
       node.expression.text === 'afterAll'
+    ) {
+      nextInAfterAll = true
+    } else if (
+      ts.isFunctionDeclaration(node) &&
+      node.name &&
+      afterAllHelperNames.has(node.name.text)
+    ) {
+      nextInAfterAll = true
+    } else if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      afterAllHelperNames.has(node.name.text)
     ) {
       nextInAfterAll = true
     }
@@ -692,6 +811,8 @@ for (const file of files) {
   collectCalls(sf, false)
 
   const activeMockIdents = new Set<string>()
+  const mockedRepoTargets = new Map<string, string[]>()
+  const restoredRepoTargets = new Set<string>(restoredViaHelpers)
   for (const { node, inAfterAll } of mockCalls) {
     if (inAfterAll) continue
     const factory = node.arguments[1]
@@ -709,6 +830,16 @@ for (const file of files) {
 
     const target = resolveSpec(spec, file)
     const targetRel = target ? rel(target) : spec
+
+    if (target) {
+      if (inAfterAll) {
+        restoredRepoTargets.add(targetRel)
+      } else {
+        const specs = mockedRepoTargets.get(targetRel) ?? []
+        if (!specs.includes(spec)) specs.push(spec)
+        mockedRepoTargets.set(targetRel, specs)
+      }
+    }
 
     // 1) CRITICAL: afterAll 假还原检测（含 bare module 与仓库模块）
     if (inAfterAll) {
@@ -737,9 +868,10 @@ for (const file of files) {
       if (!info) continue
 
       if (info.hasSpread) {
-        // 有 spread，导出面够了 —— 但要确认 spread 的是快照而不是 live namespace。
+        // 先检查是否误 spread 了未快照的 live namespace。
         // `import * as realX` / `await import(...)` 的 binding 在 mock 注册后会指回 mock，
         // 直接 spread 它会把 override 折进"还原"里，等于永久留下假实现。
+        let hasLiveNamespaceLeak = false
         for (const name of info.spreadIdents) {
           if (
             !symbols.namespaceImports.has(name) ||
@@ -747,6 +879,7 @@ for (const file of files) {
           ) {
             continue
           }
+          hasLiveNamespaceLeak = true
           recordFinding({
             file: fileRel,
             target: targetRel,
@@ -757,7 +890,11 @@ for (const file of files) {
             missing: [`${name} 未经 snapshotModuleExports 快照`],
           })
         }
-        continue
+        // 仅当 spread 来自可信模块快照 / 共享工厂（*Snap / snapshotModuleExports / sharedMock() / 非 live namespace real*）
+        // 时才跳过导出完整性检查；任意 `{ ...foo }` 不得绕过导出面体检。
+        if (hasLiveNamespaceLeak || isTrustedModuleSpread(info, symbols)) {
+          continue
+        }
       }
 
       const real = await realExports(target)
@@ -776,6 +913,23 @@ for (const file of files) {
         missing,
       })
     }
+  }
+
+  // 3) 顶层 mock.module() 缺少 afterAll 还原检测（排除 log/debug 基础设施 mock）
+  for (const [targetRel, specs] of mockedRepoTargets) {
+    if (EXEMPT_MISSING_RESTORE_TARGETS.has(targetRel)) continue
+    if (restoredRepoTargets.has(targetRel)) continue
+    recordFinding({
+      file: fileRel,
+      target: targetRel,
+      kind: 'missing-restore',
+      specs,
+      provided: -1,
+      real: -1,
+      missing: [
+        '缺少 afterAll(() => mock.module(..., () => ({ ...snap }))) 还原',
+      ],
+    })
   }
 }
 
@@ -814,17 +968,23 @@ const allFindings = [...byKey.values()].sort(
 )
 
 const fakeRestores = allFindings.filter(f => f.kind === 'fake-restore')
-const findings = allFindings.filter(f => f.kind !== 'fake-restore')
+const missingRestores = allFindings.filter(f => f.kind === 'missing-restore')
+const findings = allFindings.filter(
+  f => f.kind !== 'fake-restore' && f.kind !== 'missing-restore',
+)
 
 // ── baseline 对比 ─────────────────────────────────────────────────
-type Baseline = { known: string[] }
+type Baseline = { known: string[]; missingRestore?: string[] }
 const keyOf = (f: Finding) => `${f.file} -> ${f.target}`
 
 if (update) {
-  const payload: Baseline = { known: findings.map(keyOf).sort() }
+  const payload: Baseline = {
+    known: findings.map(keyOf).sort(),
+    missingRestore: missingRestores.map(keyOf).sort(),
+  }
   await Bun.write(BASELINE_PATH, `${JSON.stringify(payload, null, 2)}\n`)
   console.log(
-    `baseline 已更新：${payload.known.length} 条已知部分 mock → ${rel(BASELINE_PATH)}`,
+    `baseline 已更新：${payload.known.length} 条已知部分 mock、${payload.missingRestore?.length ?? 0} 条已知未还原 mock → ${rel(BASELINE_PATH)}`,
   )
   if (fakeRestores.length > 0) {
     console.log(
@@ -836,14 +996,24 @@ if (update) {
 }
 
 let known = new Set<string>()
+let knownMissingRestore = new Set<string>()
 if (existsSync(BASELINE_PATH)) {
   const parsed = JSON.parse(readFileSync(BASELINE_PATH, 'utf8')) as Baseline
   known = new Set(parsed.known ?? [])
+  knownMissingRestore = new Set(parsed.missingRestore ?? [])
 }
 
 const currentKeys = new Set(findings.map(keyOf))
 const added = findings.filter(f => !known.has(keyOf(f)))
 const fixed = [...known].filter(k => !currentKeys.has(k)).sort()
+
+const currentMissingRestoreKeys = new Set(missingRestores.map(keyOf))
+const addedMissingRestore = missingRestores.filter(
+  f => !knownMissingRestore.has(keyOf(f)),
+)
+const fixedMissingRestore = [...knownMissingRestore]
+  .filter(k => !currentMissingRestoreKeys.has(k))
+  .sort()
 
 const out: string[] = []
 
@@ -893,9 +1063,34 @@ if (added.length > 0) {
   out.push('或按真实签名补齐缺失导出。')
 }
 
+if (addedMissingRestore.length > 0) {
+  out.push(
+    `新增未在 afterAll 还原的 mock.module（${addedMissingRestore.length} 条）——会跨文件污染同进程测试：\n`,
+  )
+  for (const f of addedMissingRestore) {
+    out.push(`  ${f.file}`)
+    out.push(`    mock: ${f.specs.join(' , ')}  →  ${f.target}`)
+    out.push(`    ${f.missing[0]}`)
+    out.push('')
+  }
+  out.push(
+    '修法：在 afterAll 中用预先 `snapshotModuleExports(realMod)` 得到的快照 `mock.module(spec, () => ({ ...snap }))` 或 `restore*Mock` 还原。',
+  )
+  out.push('')
+}
+
 if (fixed.length > 0) {
-  out.push(`已修好 ${fixed.length} 条（baseline 可收缩）：`)
+  out.push(`已修好 ${fixed.length} 条部分 mock（baseline 可收缩）：`)
   for (const k of fixed) out.push(`  ${k}`)
+  out.push('')
+  out.push('跑 `bun run check:mocks -- --update` 把它们从 baseline 里摘掉。')
+}
+
+if (fixedMissingRestore.length > 0) {
+  out.push(
+    `已修好 ${fixedMissingRestore.length} 条未还原 mock（missingRestore baseline 可收缩）：`,
+  )
+  for (const k of fixedMissingRestore) out.push(`  ${k}`)
   out.push('')
   out.push('跑 `bun run check:mocks -- --update` 把它们从 baseline 里摘掉。')
 }
@@ -903,12 +1098,20 @@ if (fixed.length > 0) {
 if (
   fakeRestores.length === 0 &&
   added.length === 0 &&
+  addedMissingRestore.length === 0 &&
   fixed.length === 0 &&
+  fixedMissingRestore.length === 0 &&
   !quiet
 ) {
-  out.push(`部分 mock 体检：${findings.length} 条已知，无新增。`)
+  out.push(
+    `部分 mock 体检：${findings.length} 条已知部分 mock，${missingRestores.length} 条棘轮锁定未还原 mock，无新增。`,
+  )
 }
 
 if (out.length > 0) console.log(out.join('\n'))
 
-process.exit(fakeRestores.length > 0 || added.length > 0 ? 1 : 0)
+process.exit(
+  fakeRestores.length > 0 || added.length > 0 || addedMissingRestore.length > 0
+    ? 1
+    : 0,
+)

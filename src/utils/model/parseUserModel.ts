@@ -65,13 +65,39 @@ function getEffectiveUserSpecifiedModelSetting(): ModelSetting | undefined {
   if (userSpecifiedModelSettingGetter) {
     return userSpecifiedModelSettingGetter()
   }
-  const specified =
-    getMainLoopModelOverride() ??
-    process.env.ANTHROPIC_MODEL ??
-    (getSettings_DEPRECATED() || {}).model ??
-    undefined
-  if (specified && modelAllowlistCheck && !modelAllowlistCheck(specified)) {
-    return undefined
+  let specified: ModelSetting | undefined
+  const modelOverride = getMainLoopModelOverride()
+  if (modelOverride !== undefined) {
+    specified = modelOverride
+  } else if (process.env.ANTHROPIC_MODEL) {
+    specified = process.env.ANTHROPIC_MODEL
+  } else {
+    try {
+      const {
+        shouldOrgDefaultOverrideUserSelection,
+        resolveOrgDefaultSetting,
+      } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('./orgDefaultModel.js') as typeof import('./orgDefaultModel.js')
+      if (shouldOrgDefaultOverrideUserSelection()) {
+        const orgDefault = resolveOrgDefaultSetting()
+        if (orgDefault) {
+          specified = orgDefault
+        }
+      }
+    } catch {
+      // Cannot verify org-default overrides before model.ts/orgDefaultModel.ts
+      // is available — fail closed rather than silently bypassing org overrides.
+      return undefined
+    }
+    if (specified === undefined) {
+      specified = (getSettings_DEPRECATED() || {}).model || undefined
+    }
+  }
+  if (specified) {
+    if (!modelAllowlistCheck || !modelAllowlistCheck(specified)) {
+      return undefined
+    }
   }
   return specified
 }
@@ -81,7 +107,9 @@ export function getBestModel(): ModelName {
   const bestFamily: string = DENSABLE_EHL_CATALOG.best
   if (bestFamily === 'fable') {
     const fable = getDefaultFableModel()
-    if (!modelAllowlistCheck || modelAllowlistCheck(fable)) {
+    // Fail closed when modelAllowlistCheck is unregistered so early callers
+    // cannot bypass availableModels / deniedModels policy.
+    if (modelAllowlistCheck?.(fable)) {
       return fable
     }
   }
@@ -118,6 +146,8 @@ function isClaudeFamilySpecialId(model: string): boolean {
   return CLAUDE_FAMILY_ALIASES.has(raw) || raw.startsWith('claude-')
 }
 
+let resolvingCustomHostFamily = false
+
 /**
  * Leftover custom-host remap. Official first-party keeps Claude family
  * ids. Anthropic-compatible proxies often write ANTHROPIC_DEFAULT_*_MODEL
@@ -128,12 +158,18 @@ function isClaudeFamilySpecialId(model: string): boolean {
 function resolveCustomHostFamilyModel(
   familyEnvModel: string,
 ): ModelName | undefined {
+  if (resolvingCustomHostFamily) return undefined
   if (isFirstPartyAnthropicBaseUrl()) return undefined
   if (!isClaudeFamilySpecialId(familyEnvModel)) return undefined
-  const specified = getEffectiveUserSpecifiedModelSetting()
-  if (specified == null) return undefined
-  if (isClaudeFamilySpecialId(String(specified))) return undefined
-  return parseUserSpecifiedModel(specified)
+  resolvingCustomHostFamily = true
+  try {
+    const specified = getEffectiveUserSpecifiedModelSetting()
+    if (specified == null) return undefined
+    if (isClaudeFamilySpecialId(String(specified))) return undefined
+    return parseUserSpecifiedModel(specified)
+  } finally {
+    resolvingCustomHostFamily = false
+  }
 }
 
 // @[MODEL LAUNCH]: Update the default Opus model (3P providers may lag so keep defaults unchanged).
@@ -246,9 +282,14 @@ export function getDefaultHaikuModel(): ModelName {
   // Custom Anthropic-compatible host (not api.anthropic.com): Haiku IDs
   // usually 404. Title / side queries must use the model the user actually
   // configured — official auto-title works because it always has Haiku.
-  if (!isFirstPartyAnthropicBaseUrl()) {
-    const specified = getEffectiveUserSpecifiedModelSetting()
-    if (specified) return parseUserSpecifiedModel(specified)
+  if (!resolvingCustomHostFamily && !isFirstPartyAnthropicBaseUrl()) {
+    resolvingCustomHostFamily = true
+    try {
+      const specified = getEffectiveUserSpecifiedModelSetting()
+      if (specified) return parseUserSpecifiedModel(specified)
+    } finally {
+      resolvingCustomHostFamily = false
+    }
   }
 
   // Official 2.1.293 #285: Haiku 5.5 is the default Haiku on first-party API;

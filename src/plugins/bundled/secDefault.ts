@@ -5,6 +5,7 @@ import { join } from 'path'
 import type { LoadedPlugin } from '../../types/plugin.js'
 import { getSubscriptionType } from '../../utils/auth.js'
 import { logForDebugging } from '../../utils/debug.js'
+import { distRoot } from '../../utils/distRoot.js'
 import { leftoverFu } from '../../utils/plugins/functionHooksModules.js'
 import {
   foldPluginName,
@@ -445,10 +446,7 @@ export function registerSecDefaultBuiltinPlugin(): void {
     enabledFromPolicyOnly: true,
     isAvailable: isSecDefaultPluginAvailable,
     hooksModule: leftoverFu(
-      join(
-        import.meta.dir,
-        '../../../vendor/claude-code-mods/mods/sec-default',
-      ),
+      join(distRoot, 'vendor/claude-code-mods/mods/sec-default'),
       {
         register: (...args: unknown[]) => {
           const mod =

@@ -3,7 +3,9 @@ import type { HookCallbackMatcher } from 'src/types/hooks.js'
 import {
   getActiveSubconversation,
   getBootstrapSession,
+  getBootstrapSessionHost,
   getHostTeleportedSessionIds,
+  HostSlot,
 } from 'src/utils/sessionHost.js'
 import type {
   HooksSettings,
@@ -76,6 +78,9 @@ export type LoopChainState = {
 }
 
 let loopCronTaskRemovedHook: (() => void) | null = null
+const pendingLoopCronRemovalHostSlot = new HostSlot<{ pending: boolean }>(
+  () => ({ pending: false }),
+)
 
 /**
  * Register a callback invoked when `removeSessionCronTasks` removes a
@@ -85,11 +90,23 @@ let loopCronTaskRemovedHook: (() => void) | null = null
  * `src/bootstrap/` has zero upward dependency on `src/utils/orphanCronResume.ts`
  * or `src/utils/sessionNameJobSidecar.ts`.
  *
+ * If a loop task was removed on the current host before registration, flushes
+ * the callback immediately for that host (without leaking across hosts).
+ *
  * Returns an unregister callback that clears the registration only if `fn` is
  * still the active hook.
  */
 export function registerLoopCronTaskRemovedHook(fn: () => void): () => void {
   loopCronTaskRemovedHook = fn
+  const state = pendingLoopCronRemovalHostSlot.peek(getBootstrapSessionHost())
+  if (state?.pending) {
+    state.pending = false
+    try {
+      fn()
+    } catch {
+      // optional in isolated unit tests
+    }
+  }
   return () => {
     if (loopCronTaskRemovedHook === fn) {
       loopCronTaskRemovedHook = null
@@ -126,10 +143,21 @@ export function removeSessionCronTasks(
     current.some(t => t.kind === 'loop' && idSet.has(t.id))
   cron.replaceTasks(remaining)
   if (removedLoop) {
-    try {
-      loopCronTaskRemovedHook?.()
-    } catch {
-      // optional in isolated unit tests
+    if (loopCronTaskRemovedHook) {
+      const state = pendingLoopCronRemovalHostSlot.peek(
+        getBootstrapSessionHost(),
+      )
+      if (state) {
+        state.pending = false
+      }
+      try {
+        loopCronTaskRemovedHook()
+      } catch {
+        // optional in isolated unit tests
+      }
+    } else {
+      pendingLoopCronRemovalHostSlot.of(getBootstrapSessionHost()).pending =
+        true
     }
   }
   return removed

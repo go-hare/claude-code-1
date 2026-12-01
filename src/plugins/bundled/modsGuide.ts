@@ -5,6 +5,7 @@
  */
 import { join } from 'path'
 import { getPinnedFeatureValue } from '../../services/analytics/growthbook.js'
+import { distRoot } from '../../utils/distRoot.js'
 import { leftoverFu } from '../../utils/plugins/functionHooksModules.js'
 import { isScreenReaderModeEnabled } from '../../utils/screenReaderGate.js'
 import { registerBuiltinPlugin } from '../builtinPlugins.js'
@@ -25,10 +26,7 @@ export function registerModsGuideBuiltinPlugin(): void {
     description: MODS_GUIDE_PLUGIN_DESCRIPTION,
     isAvailable: isModsGuidePluginAvailable,
     hooksModule: leftoverFu(
-      join(
-        import.meta.dir,
-        '../../../vendor/claude-code-mods/mods/cc-plugin-mods-guide',
-      ),
+      join(distRoot, 'vendor/claude-code-mods/mods/cc-plugin-mods-guide'),
       {
         register: (...args: unknown[]) => {
           const mod =

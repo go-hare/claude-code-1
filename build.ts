@@ -53,7 +53,7 @@ for (const file of files) {
   if (content.includes(IMPORT_META_REQUIRE)) {
     await writeFile(
       filePath,
-      content.replace(IMPORT_META_REQUIRE, COMPAT_REQUIRE),
+      content.replaceAll(IMPORT_META_REQUIRE, COMPAT_REQUIRE),
     )
     patched++
   }
@@ -69,7 +69,9 @@ for (const file of files) {
   if (!file.endsWith('.js')) continue
   const filePath = join(outdir, file)
   const content = await readFile(filePath, 'utf-8')
+  BUN_DESTRUCTURE.lastIndex = 0
   if (BUN_DESTRUCTURE.test(content)) {
+    BUN_DESTRUCTURE.lastIndex = 0
     await writeFile(
       filePath,
       content.replace(BUN_DESTRUCTURE, BUN_DESTRUCTURE_SAFE),
@@ -102,6 +104,23 @@ if (existsSync(ripgrepSrc)) {
 const clipboardImageDir = join(outdir, 'vendor', 'clipboard-image')
 await cp('vendor/clipboard-image', clipboardImageDir, { recursive: true })
 console.log(`Copied vendor/clipboard-image/ → ${clipboardImageDir}/`)
+
+const bundledWorkflowDir = join(outdir, 'workflow', 'bundled')
+await mkdir(bundledWorkflowDir, { recursive: true })
+for (const script of ['deep-research.js', 'code-review.js']) {
+  const srcScript = join('src', 'workflow', 'bundled', script)
+  if (existsSync(srcScript)) {
+    await cp(srcScript, join(bundledWorkflowDir, script))
+  }
+}
+console.log(`Copied src/workflow/bundled/*.js → ${bundledWorkflowDir}/`)
+
+const claudeCodeModsSrc = 'vendor/claude-code-mods'
+const claudeCodeModsDir = join(outdir, 'vendor', 'claude-code-mods')
+if (existsSync(claudeCodeModsSrc)) {
+  await cp(claudeCodeModsSrc, claudeCodeModsDir, { recursive: true })
+  console.log(`Copied ${claudeCodeModsSrc}/ → ${claudeCodeModsDir}/`)
+}
 
 // Copy optional win-sandbox-native Windows PE binary (`srt-win.exe`) ONLY — never
 // ship non-Windows macOS/Linux `srt-win` binaries into `dist/vendor/win-sandbox/`.

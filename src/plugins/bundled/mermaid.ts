@@ -7,6 +7,7 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../../services/analytics/index.js'
+import { distRoot } from '../../utils/distRoot.js'
 import { leftoverFu } from '../../utils/plugins/functionHooksModules.js'
 import { leftoverHooksModulesOn } from '../../utils/plugins/pluginDevMods.js'
 import { isScreenReaderModeEnabled } from '../../utils/screenReaderGate.js'
@@ -52,10 +53,7 @@ export function registerMermaidBuiltinPlugin(): void {
     // gold uS omits defaultEnabled → PZ ?? true
     isAvailable: isMermaidPluginAvailable,
     hooksModule: leftoverFu(
-      join(
-        import.meta.dir,
-        '../../../vendor/claude-code-mods/mods/cc-plugin-mermaid',
-      ),
+      join(distRoot, 'vendor/claude-code-mods/mods/cc-plugin-mermaid'),
       {
         register: (on: unknown) => {
           const mod =

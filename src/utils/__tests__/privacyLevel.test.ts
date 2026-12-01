@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import {
   getPrivacyLevel,
   isEssentialTrafficOnly,
@@ -7,28 +7,34 @@ import {
   getPrivacyDisableReason,
 } from '../privacyLevel'
 
+const PRIVACY_ENV_KEYS = [
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+  'DISABLE_TELEMETRY',
+  'DO_NOT_TRACK',
+] as const
+
+const savedEnv = new Map<string, string | undefined>()
+
+beforeEach(() => {
+  savedEnv.clear()
+  for (const key of PRIVACY_ENV_KEYS) {
+    savedEnv.set(key, process.env[key])
+    delete process.env[key]
+  }
+})
+
+afterEach(() => {
+  for (const key of PRIVACY_ENV_KEYS) {
+    const prev = savedEnv.get(key)
+    if (prev === undefined) {
+      delete process.env[key]
+    } else {
+      process.env[key] = prev
+    }
+  }
+})
+
 describe('getPrivacyLevel', () => {
-  const originalDisableNonessential =
-    process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-  const originalDisableTelemetry = process.env.DISABLE_TELEMETRY
-  const originalDoNotTrack = process.env.DO_NOT_TRACK
-
-  afterEach(() => {
-    delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-    delete process.env.DISABLE_TELEMETRY
-    delete process.env.DO_NOT_TRACK
-    if (originalDisableNonessential !== undefined) {
-      process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC =
-        originalDisableNonessential
-    }
-    if (originalDisableTelemetry !== undefined) {
-      process.env.DISABLE_TELEMETRY = originalDisableTelemetry
-    }
-    if (originalDoNotTrack !== undefined) {
-      process.env.DO_NOT_TRACK = originalDoNotTrack
-    }
-  })
-
   test("returns 'default' when no env vars set (densable Ivt)", () => {
     delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
     delete process.env.DISABLE_TELEMETRY
@@ -73,40 +79,22 @@ describe('getPrivacyLevel', () => {
 })
 
 describe('isEssentialTrafficOnly', () => {
-  const original = process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-
-  afterEach(() => {
-    delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-    if (original !== undefined)
-      process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = original
-  })
-
   test("returns true for 'essential-traffic' level", () => {
     process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
     expect(isEssentialTrafficOnly()).toBe(true)
   })
 
   test("returns false for 'default' level", () => {
-    delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-    delete process.env.DISABLE_TELEMETRY
-    delete process.env.DO_NOT_TRACK
     expect(isEssentialTrafficOnly()).toBe(false)
   })
 
   test("returns false for 'no-telemetry' level", () => {
-    delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
     process.env.DISABLE_TELEMETRY = '1'
     expect(isEssentialTrafficOnly()).toBe(false)
   })
 })
 
 describe('isTelemetryDisabled', () => {
-  afterEach(() => {
-    delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-    delete process.env.DISABLE_TELEMETRY
-    delete process.env.DO_NOT_TRACK
-  })
-
   test("returns true for 'no-telemetry' level", () => {
     process.env.DISABLE_TELEMETRY = '1'
     expect(isTelemetryDisabled()).toBe(true)
@@ -128,10 +116,6 @@ describe('isTelemetryDisabled', () => {
 })
 
 describe('getEssentialTrafficOnlyReason', () => {
-  afterEach(() => {
-    delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-  })
-
   test('returns env var name when restricted', () => {
     process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
     expect(getEssentialTrafficOnlyReason()).toBe(
@@ -140,18 +124,11 @@ describe('getEssentialTrafficOnlyReason', () => {
   })
 
   test('returns null when unrestricted', () => {
-    delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
     expect(getEssentialTrafficOnlyReason()).toBeNull()
   })
 })
 
 describe('getPrivacyDisableReason (densable IOo)', () => {
-  afterEach(() => {
-    delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-    delete process.env.DISABLE_TELEMETRY
-    delete process.env.DO_NOT_TRACK
-  })
-
   test('returns CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC first', () => {
     process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'
     process.env.DISABLE_TELEMETRY = '1'
@@ -167,7 +144,6 @@ describe('getPrivacyDisableReason (densable IOo)', () => {
   })
 
   test('returns DO_NOT_TRACK when that is the signal', () => {
-    delete process.env.DISABLE_TELEMETRY
     process.env.DO_NOT_TRACK = 'yes'
     expect(getPrivacyDisableReason()).toBe('DO_NOT_TRACK')
   })
@@ -183,19 +159,12 @@ describe('getPrivacyDisableReason (densable IOo)', () => {
 })
 
 describe('isTelemetryDisabled DO_NOT_TRACK', () => {
-  afterEach(() => {
-    delete process.env.DO_NOT_TRACK
-    delete process.env.DISABLE_TELEMETRY
-    delete process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
-  })
-
   test('truthy DO_NOT_TRACK disables telemetry', () => {
     process.env.DO_NOT_TRACK = '1'
     expect(isTelemetryDisabled()).toBe(true)
   })
 
   test('falsy DO_NOT_TRACK does not disable telemetry alone', () => {
-    delete process.env.DISABLE_TELEMETRY
     process.env.DO_NOT_TRACK = '0'
     expect(isTelemetryDisabled()).toBe(false)
   })

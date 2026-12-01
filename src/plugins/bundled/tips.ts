@@ -20,6 +20,7 @@ import {
 } from '../../services/tips/tipScheduler.js'
 import type { Tip, TipContext } from '../../services/tips/types.js'
 import { logForDebugging } from '../../utils/debug.js'
+import { distRoot } from '../../utils/distRoot.js'
 import { toError, withTelemetryMessage } from '../../utils/errors.js'
 import { logError } from '../../utils/log.js'
 import {
@@ -274,10 +275,7 @@ export function registerTipsBuiltinPlugin(): void {
     // gold uS omits defaultEnabled → PZ ?? true
     isAvailable: isTipsPluginAvailable,
     hooksModule: leftoverFu(
-      join(
-        import.meta.dir,
-        '../../../vendor/claude-code-mods/mods/cc-plugin-tips',
-      ),
+      join(distRoot, 'vendor/claude-code-mods/mods/cc-plugin-tips'),
       hostModule,
       () => ({
         scan: {

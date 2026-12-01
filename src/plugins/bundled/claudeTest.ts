@@ -34,6 +34,7 @@ import type { BundledSkillDefinition } from '../../skills/bundledSkills.js'
 import { substituteArguments } from '../../utils/argumentSubstitution.js'
 import { getCwd } from '../../utils/cwd.js'
 import { logForDebugging } from '../../utils/debug.js'
+import { distRoot } from '../../utils/distRoot.js'
 import { isBareMode } from '../../utils/envUtils.js'
 import { errorMessage, getErrnoCode } from '../../utils/errors.js'
 import { parseFrontmatter } from '../../utils/frontmatterParser.js'
@@ -950,10 +951,7 @@ export function registerClaudeTestBuiltinPlugin(): void {
         : undefined
     },
     hooksModule: leftoverFu(
-      join(
-        import.meta.dir,
-        '../../../vendor/claude-code-mods/mods/cc-plugin-claude-test',
-      ),
+      join(distRoot, 'vendor/claude-code-mods/mods/cc-plugin-claude-test'),
       { register: registerClaudeTestHooks },
       () => ({
         scan: {

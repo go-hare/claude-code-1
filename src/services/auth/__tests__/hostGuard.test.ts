@@ -11,69 +11,34 @@
  * other test files — it would replace the real module in the process-level cache.
  */
 
-import { afterEach, beforeAll, describe, expect, mock, test } from 'bun:test'
-import * as realHostGuard from '../hostGuard.js'
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from 'bun:test'
 import { debugMock } from '../../../../tests/mocks/debug.js'
 import { logMock } from '../../../../tests/mocks/log.js'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
-const hostGuardSnap = snapshotModuleExports(realHostGuard)
+// Snapshot side-effect modules before mocking so afterAll restores cleanly.
+const _realLog = await import('src/utils/log.js')
+const logSnap = snapshotModuleExports(_realLog)
+const _realDebug = await import('src/utils/debug.js')
+const debugSnap = snapshotModuleExports(_realDebug)
 
-// Side-effect module mocks must come first
+// Side-effect module mocks must come before importing the real hostGuard module.
 mock.module('src/utils/log.ts', logMock)
 mock.module('src/utils/debug.ts', debugMock)
 
-// Re-register hostGuard to override pollution from other test files.
-// schedule/__tests__/api.test.ts mocks this module with no-op functions,
-// which persists into this file via Bun's process-global mock.module.
-const WORKSPACE_API_HOST = 'api.anthropic.com'
-
-mock.module('src/services/auth/hostGuard.ts', () => ({
-  ...hostGuardSnap,
-  assertWorkspaceHost(url: string): void {
-    let hostname: string
-    try {
-      hostname = new URL(url).hostname
-    } catch {
-      throw new Error(
-        `assertWorkspaceHost: invalid URL "${url}". Workspace API key requests must target ${WORKSPACE_API_HOST}.`,
-      )
-    }
-    if (hostname !== WORKSPACE_API_HOST) {
-      throw new Error(
-        `assertWorkspaceHost: refusing to send workspace API key to non-Anthropic host "${hostname}". ` +
-          `Workspace API key requests must target ${WORKSPACE_API_HOST}. ` +
-          `If you are using a custom base URL, workspace endpoints are only available on the Anthropic API.`,
-      )
-    }
-  },
-  assertSubscriptionBaseUrl(url: string): void {
-    let hostname: string
-    try {
-      hostname = new URL(url).hostname
-    } catch {
-      throw new Error(
-        `assertSubscriptionBaseUrl: invalid URL "${url}". Subscription OAuth requests must target ${WORKSPACE_API_HOST}.`,
-      )
-    }
-    if (hostname !== WORKSPACE_API_HOST) {
-      throw new Error(
-        `assertSubscriptionBaseUrl: refusing subscription OAuth request to non-Anthropic host "${hostname}". ` +
-          `Subscription OAuth requests must target ${WORKSPACE_API_HOST}.`,
-      )
-    }
-  },
-  assertNoAnthropicEnvForOpenAI(): void {
-    const hasOpenAIMode =
-      process.env['CLAUDE_CODE_USE_OPENAI'] === '1' ||
-      Boolean(process.env['OPENAI_API_KEY'])
-    const hasAnthropicKey = Boolean(process.env['ANTHROPIC_API_KEY'])
-    if (hasOpenAIMode && hasAnthropicKey) {
-      // Uses logError which is mocked — just no-op here since the test
-      // only verifies the function doesn't throw.
-    }
-  },
-}))
+afterAll(() => {
+  mock.module('src/utils/log.ts', () => ({ ...logSnap }))
+  mock.module('src/utils/debug.ts', () => ({ ...debugSnap }))
+})
 
 let assertWorkspaceHost: typeof import('../hostGuard.js').assertWorkspaceHost
 let assertSubscriptionBaseUrl: typeof import('../hostGuard.js').assertSubscriptionBaseUrl
@@ -190,9 +155,18 @@ describe('assertSubscriptionBaseUrl', () => {
 // ── assertNoAnthropicEnvForOpenAI ───────────────────────────────────────────
 
 describe('assertNoAnthropicEnvForOpenAI', () => {
-  const origAnthropicKey = process.env['ANTHROPIC_API_KEY']
-  const origOpenAIKey = process.env['OPENAI_API_KEY']
-  const origOpenAIMode = process.env['CLAUDE_CODE_USE_OPENAI']
+  let origAnthropicKey: string | undefined
+  let origOpenAIKey: string | undefined
+  let origOpenAIMode: string | undefined
+
+  beforeEach(() => {
+    origAnthropicKey = process.env['ANTHROPIC_API_KEY']
+    origOpenAIKey = process.env['OPENAI_API_KEY']
+    origOpenAIMode = process.env['CLAUDE_CODE_USE_OPENAI']
+    delete process.env['ANTHROPIC_API_KEY']
+    delete process.env['OPENAI_API_KEY']
+    delete process.env['CLAUDE_CODE_USE_OPENAI']
+  })
 
   afterEach(() => {
     // Restore env vars

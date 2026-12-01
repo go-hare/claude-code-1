@@ -1,22 +1,25 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "entry": ["src/entrypoints/cli.tsx"],
-  "project": ["src/**/*.{ts,tsx}"],
-  "ignore": ["src/types/**", "src/**/*.d.ts"],
-  "ignoreDependencies": [
-    "@ant/*",
-    "react-compiler-runtime",
-    "@anthropic-ai/mcpb",
-    "@anthropic-ai/sandbox-runtime"
-  ],
-  "ignoreBinaries": ["bun"],
+  "ignoreDependencies": ["@ant/*", "react-compiler-runtime"],
   "workspaces": {
+    ".": {
+      "entry": ["src/entrypoints/cli.tsx"],
+      "project": [
+        "src/**/*.{ts,tsx}",
+        "!src/**/__tests__/**",
+        "!src/**/*.test.{ts,tsx}",
+        "!src/**/*.spec.{ts,tsx}",
+        "!src/**/*.runner.ts",
+        "!src/types/**",
+        "!src/**/*.d.ts",
+        "!src/skills/bundled/plugin-authoring/examples/**"
+      ]
+    },
     "packages/*": {
-      "entry": ["src/index.ts"],
-      "project": ["src/**/*.ts"]
+      "project": ["src/**/*.ts", "!src/**/__tests__/**"]
     },
     "packages/@ant/*": {
-      "ignore": ["**"]
+      "project": ["src/**/*.{ts,tsx}", "!src/**/__tests__/**"]
     }
   }
 }

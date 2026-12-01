@@ -1,9 +1,23 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from 'bun:test'
+import {
+  afterAll,
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  mock,
+  test,
+} from 'bun:test'
+import * as realBanner from '../banner.js'
+import * as realGithubRepoPathMapping from '../../githubRepoPathMapping.js'
 import * as realParseDeepLink from '../parseDeepLink.js'
 import * as realRegisterProtocol from '../registerProtocol.js'
 import * as realTerminalLauncher from '../terminalLauncher.js'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
+const bannerSnap = snapshotModuleExports(realBanner)
+const githubRepoPathMappingSnap = snapshotModuleExports(
+  realGithubRepoPathMapping,
+)
 const parseDeepLinkSnap = snapshotModuleExports(realParseDeepLink)
 const registerProtocolSnap = snapshotModuleExports(realRegisterProtocol)
 const terminalLauncherSnap = snapshotModuleExports(realTerminalLauncher)
@@ -29,16 +43,28 @@ mock.module('../terminalLauncher.js', () => ({
   launchInTerminal: mockLaunchInTerminal,
 }))
 mock.module('../banner.js', () => ({
+  ...bannerSnap,
   readLastFetchTime: async () => undefined,
   buildDeepLinkBanner: () => '',
 }))
 mock.module('../../githubRepoPathMapping.js', () => ({
+  ...githubRepoPathMappingSnap,
   updateGithubRepoPathMapping: async () => {},
   getKnownPathsForRepo: () => [],
   filterExistingPaths: async () => [],
   validateRepoAtPath: async () => false,
   removePathFromRepo: () => {},
 }))
+
+afterAll(() => {
+  mock.module('../parseDeepLink.js', () => ({ ...parseDeepLinkSnap }))
+  mock.module('../registerProtocol.js', () => ({ ...registerProtocolSnap }))
+  mock.module('../terminalLauncher.js', () => ({ ...terminalLauncherSnap }))
+  mock.module('../banner.js', () => ({ ...bannerSnap }))
+  mock.module('../../githubRepoPathMapping.js', () => ({
+    ...githubRepoPathMappingSnap,
+  }))
+})
 
 const { handleDeepLinkUri, handleUrlSchemeLaunch } = await import(
   '../protocolHandler.js'

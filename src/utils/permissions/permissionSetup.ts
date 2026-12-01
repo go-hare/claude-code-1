@@ -2412,11 +2412,13 @@ export function setPermissionModeWithGuards(
  * so Sce's session-launch check does not block lead-pushed bypass; settings
  * disable (UM) still rejects.
  */
-export function applyInheritedPermissionMode(
+export function applyInheritedPermissionMode<
+  S extends { toolPermissionContext: ToolPermissionContext },
+>(
   modeInput: string,
   context: ToolPermissionContext,
   // AppState setter; avoid circular import on AppState type
-  setAppState: (updater: (prev: any) => any) => void,
+  setAppState: (updater: (prev: S) => S) => void,
 ): SetPermissionModeResult {
   const parsed = permissionModeFromString(modeInput)
   const mode: PermissionMode = isExternalPermissionMode(parsed)
@@ -2431,7 +2433,7 @@ export function applyInheritedPermissionMode(
 
   return setPermissionModeWithGuards(mode, guardedContext, updater => {
     setAppState(prev => {
-      const prevCtx = prev.toolPermissionContext as ToolPermissionContext
+      const prevCtx = prev.toolPermissionContext
       const ctxForUpdate =
         forceBypassAvailable && !prevCtx.isBypassPermissionsModeAvailable
           ? { ...prevCtx, isBypassPermissionsModeAvailable: true }

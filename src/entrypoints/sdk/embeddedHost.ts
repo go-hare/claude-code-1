@@ -54,12 +54,14 @@ import {
   type ToolsMachineInfo,
 } from '../../utils/sessionHost.js'
 import { createRootSession, type Session } from '../../utils/sessionRoot.js'
+import '../../utils/orphanCronResume.js'
 import {
   createMemoryStorageV5Backend,
   pinCredentialsStore,
   pinInjectedStorageV5,
   type StorageV5,
 } from '../../utils/storageV5/index.js'
+import { registerUpstreamProxyEnvFn } from '../../utils/subprocessEnv.js'
 import {
   assertNativeToolCanRunLocally,
   createDefaultCanUseTool,
@@ -163,6 +165,8 @@ export type EmbeddedHostOptions = {
   gatewayRequiredByHostPolicy?: (host: string) => boolean
   strictGatewayHosts?: readonly string[]
   tenantMcpClientsAccessor?: () => readonly unknown[]
+  /** Optional per-host upstream proxy env provider for child subprocesses. */
+  upstreamProxyEnv?: () => Record<string, string>
   /**
    * Opt this host into shared-backend mode (acquires a ref-counted lease while
    * active, released cleanly on `dispose()`). Defaults to `true`.
@@ -383,6 +387,9 @@ export function createEmbeddedHost(
     }
     if (options.tenantMcpClientsAccessor !== undefined) {
       setTenantMcpClientsAccessor(options.tenantMcpClientsAccessor)
+    }
+    if (options.upstreamProxyEnv !== undefined) {
+      registerUpstreamProxyEnvFn(options.upstreamProxyEnv)
     }
   })
 
@@ -830,6 +837,7 @@ export function createEmbeddedHost(
             }
             setHostOtelState(undefined)
             setHostRendersChromeSetupOffer(false)
+            registerUpstreamProxyEnvFn(undefined)
           })
         } catch (err) {
           recordError(err)

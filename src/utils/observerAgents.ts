@@ -195,6 +195,8 @@ export function buildObserverActivityEnvelope(input: {
 // Official observer pairing registry (sge / WOu / RZi densable subset)
 // ---------------------------------------------------------------------------
 
+export type ObserverSetAppState = (...args: never[]) => unknown
+
 export type ObserverPairingState = 'armed' | 'stopped' | 'retired' | 'denied'
 
 export type ObserverActivityBufferItem = {
@@ -241,10 +243,10 @@ export type ObserverPairing = {
   canUseTool?: unknown
   /**
    * Root setAppState for registerAsyncAgent / queuePendingMessage / kill.
-   * Runtime-only; not persisted. Typed loosely so AppState updaters fit.
+   * Runtime-only; not persisted. Contravariant args (`never[]`) accept any
+   * AppState setter signature without using `any`.
    */
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  setAppState?: (...args: any[]) => void
+  setAppState?: ObserverSetAppState
   /**
    * When true, a concurrent enqueue happened while delivering; SOg re-kicks
    * after the current drain finishes (busy-starvation densable fix).
@@ -917,8 +919,7 @@ export type ObserverRuntimeHost = {
    */
   abortObserver?: (input: {
     observerTaskId: string
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    setAppState?: (...args: any[]) => void
+    setAppState?: ObserverSetAppState
   }) => void
 }
 
@@ -993,8 +994,7 @@ export function planObserverPairingInstall(input: {
   /** Official armingToolUseContext snapshot for multi-pairing host. */
   armingToolUseContext?: unknown
   canUseTool?: unknown
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  setAppState?: (...args: any[]) => void
+  setAppState?: ObserverSetAppState
 }): ObserverPairing {
   const reattach = input.reattachObserverTaskId
   const isHotReattach =
@@ -1067,8 +1067,7 @@ export async function installObserverPairing(input: {
   generateObserverTaskId?: () => string
   armingToolUseContext?: unknown
   canUseTool?: unknown
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  setAppState?: (...args: any[]) => void
+  setAppState?: ObserverSetAppState
   /**
    * Official arm-time gate (wZi). When "deny", pairing is not armed (except
    * main session records denied state densable when mainSessionKey matches).
@@ -1268,8 +1267,7 @@ export async function ensureMainSessionObserver(input: {
   armingPermissionMode?: string
   armingToolUseContext?: unknown
   canUseTool?: unknown
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  setAppState?: (...args: any[]) => void
+  setAppState?: ObserverSetAppState
   armGate?: () =>
     | 'allow'
     | 'deny'
@@ -1523,8 +1521,7 @@ export async function ensureObservedAgentObserver(input: {
   gbValue?: boolean
   armingToolUseContext?: unknown
   canUseTool?: unknown
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  setAppState?: (...args: any[]) => void
+  setAppState?: ObserverSetAppState
   armGate?: () =>
     | 'allow'
     | 'deny'

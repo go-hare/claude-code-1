@@ -2,15 +2,19 @@
 /**
  * Postinstall script — runs automatically after `bun install` or `npm install`.
  *
- * Downloads ripgrep binary (idempotent, skips if exists).
+ * Downloads ripgrep binary (idempotent, skips if exists) and verifies its
+ * SHA-256 digest against official microsoft/ripgrep-prebuilt release hashes.
  * Works in dev mode (src/ exists), published mode (dist/ exists), with bun or node.
  *
+ * Set RIPGREP_DOWNLOAD_BASE to opt into a custom mirror base URL.
+ *
  * Usage:
- *   node scripts/postinstall.js
- *   node scripts/postinstall.js --force
- *   bun run scripts/postinstall.js
+ *   node scripts/postinstall.cjs
+ *   node scripts/postinstall.cjs --force
+ *   bun run scripts/postinstall.cjs
  */
 
+const { createHash } = require('crypto')
 const {
   existsSync,
   mkdirSync,
@@ -37,10 +41,42 @@ try {
 
 const RG_VERSION = '15.0.1'
 const DEFAULT_RELEASE_BASE = `https://github.com/microsoft/ripgrep-prebuilt/releases/download/v${RG_VERSION}`
-const MIRROR_RELEASE_BASE = `https://ghproxy.net/https://github.com/microsoft/ripgrep-prebuilt/releases/download/v${RG_VERSION}`
 const RELEASE_BASE = (
   process.env.RIPGREP_DOWNLOAD_BASE ?? DEFAULT_RELEASE_BASE
 ).replace(/\/$/, '')
+
+// Official SHA-256 digests from microsoft/ripgrep-prebuilt v15.0.1 release assets.
+const EXPECTED_SHA256 = Object.freeze({
+  'ripgrep-v15.0.1-aarch64-apple-darwin.tar.gz':
+    '2fa16464fd8638588a67c7fc172d3c4b57fbdc65dff366e10b0b0e90734628a6',
+  'ripgrep-v15.0.1-x86_64-apple-darwin.tar.gz':
+    '591c693e80bb444ef1907b2a906feb9c77bcafe1cdf509107cc75dcf0e875bd2',
+  'ripgrep-v15.0.1-x86_64-pc-windows-msvc.zip':
+    'bd28761f4918ea8fcb7a95f636b4422a915d55af268d9805be82d8ce0fdfc823',
+  'ripgrep-v15.0.1-aarch64-pc-windows-msvc.zip':
+    'cc36bae403f25c838d25a3c65ba64f38cc00904652e89d6377b5ceaf66df8432',
+  'ripgrep-v15.0.1-x86_64-unknown-linux-musl.tar.gz':
+    '4499958bfd5252df3d9e7504127fd448e4a14fbf2805ef4f14baaa1bcf775188',
+  'ripgrep-v15.0.1-aarch64-unknown-linux-musl.tar.gz':
+    'dd3738a4b6e8df0fb3bc3edc5af352c4c39e0d97ad118a23e5176bdc5d48ba08',
+  'ripgrep-v15.0.1-aarch64-unknown-linux-gnu.tar.gz':
+    '301eaf7e580272acb9e370d7b9f4ed9ba0b0fa8c3479e7282a895bbfe0f1076c',
+})
+
+function verifyArchiveSha256(assetName, buffer) {
+  const expected = EXPECTED_SHA256[assetName]
+  if (!expected) {
+    throw new Error(
+      `No pinned SHA-256 checksum for ${assetName}; refusing to extract unverified binary`,
+    )
+  }
+  const actual = createHash('sha256').update(buffer).digest('hex')
+  if (actual !== expected) {
+    throw new Error(
+      `SHA-256 checksum mismatch for ${assetName}: expected ${expected}, got ${actual}`,
+    )
+  }
+}
 
 const scriptDir = path.dirname(__filename)
 const projectRoot = path.resolve(scriptDir, '..')
@@ -337,32 +373,14 @@ async function downloadAndExtract() {
 
   const extractedBinary = process.platform === 'win32' ? 'rg.exe' : 'rg'
 
-  const mirrors = [RELEASE_BASE]
-  if (RELEASE_BASE === DEFAULT_RELEASE_BASE.replace(/\/$/, '')) {
-    mirrors.push(MIRROR_RELEASE_BASE.replace(/\/$/, ''))
-  }
-
-  let buffer
-  let lastError
-  for (const base of mirrors) {
-    const url = `${base}/${assetName}`
-    try {
-      console.log(`[ripgrep] Trying ${url}`)
-      buffer = await downloadUrlToBufferWithFallback(url)
-      break
-    } catch (e) {
-      console.warn(
-        `[ripgrep] Download from ${base} failed: ${e instanceof Error ? e.message : e}`,
-      )
-      lastError = e
-    }
-  }
-  if (!buffer) {
-    throw lastError
-  }
+  const url = `${RELEASE_BASE}/${assetName}`
+  console.log(`[ripgrep] Trying ${url}`)
+  const buffer = await downloadUrlToBufferWithFallback(url)
 
   try {
     console.log(`[ripgrep] Downloaded ${Math.round(buffer.length / 1024)} KB`)
+    verifyArchiveSha256(assetName, buffer)
+    console.log(`[ripgrep] Verified SHA-256 for ${assetName}`)
 
     mkdirSync(binaryDir, { recursive: true })
 

@@ -5,6 +5,7 @@ import { patchBgJobState } from '../../daemon/jobState.js';
 import { killJobConfirmed } from '../../daemon/xyrRespawn.js';
 import { patchSessionByPid } from '../../utils/concurrentSessions.js';
 import { saveGlobalConfig } from '../../utils/config.js';
+import { logError } from '../../utils/log.js';
 import { noteDeleteRefusal } from '../fleetView/fhFields.js';
 import { normalizeFleetGroupName, planFleetReorder } from '../fleetView/helpers.js';
 import { pinnedSessionKey, RESERVED_GROUP_NAMES, UNGROUPED_LABEL } from './helpers.js';
@@ -69,21 +70,31 @@ export function useAgentViewRowActions(p: UseAgentViewActionsParams) {
       const { join } = await import('path');
       const { readFile, writeFile, mkdir } = await import('fs/promises');
       const { getClaudeConfigHomeDir } = await import('../../utils/envUtils.js');
-      const pinsPath = join(getClaudeConfigHomeDir(), 'pins.json');
+      const configHome = getClaudeConfigHomeDir();
+      const pinsPath = join(configHome, 'pins.json');
       let pins: string[] = [];
       try {
         const raw = await readFile(pinsPath, 'utf-8');
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) pins = parsed.filter((s: unknown) => typeof s === 'string');
-      } catch {}
+      } catch {
+        // Missing or unreadable pins.json starts from an empty pin list.
+      }
       if (pins.includes(short)) {
         pins = pins.filter(s => s !== short);
       } else {
         pins.push(short);
       }
-      await mkdir(join(getClaudeConfigHomeDir()), { recursive: true }).catch(() => {});
+      await mkdir(configHome, { recursive: true });
       await writeFile(pinsPath, JSON.stringify(pins, null, 2));
-    } catch {}
+    } catch (err) {
+      logError(err);
+      setError(
+        `Couldn't ${session.pinned ? 'unpin' : 'pin'} \u2014 ${err instanceof Error ? err.message : String(err)}`,
+      );
+      await refresh();
+      return;
+    }
     // Also patch job state for immediate UI update
     if (session.pinned) {
       const key = pinnedSessionKey(session);
@@ -93,8 +104,9 @@ export function useAgentViewRowActions(p: UseAgentViewActionsParams) {
       if (session.sessionId) userRemovedPinnedRef.current.delete(session.sessionId);
     }
     patchBgJobState(short, { pinned: !session.pinned });
+    setError(null);
     await refresh();
-  }, [getSelectedSession, refresh, pinnedSessionsRef, userRemovedPinnedRef]);
+  }, [getSelectedSession, refresh, pinnedSessionsRef, userRemovedPinnedRef, setError]);
 
   const handleRenameStart = useCallback(() => {
     const session = getSelectedSession();

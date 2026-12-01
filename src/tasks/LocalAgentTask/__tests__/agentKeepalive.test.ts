@@ -6,10 +6,14 @@ import { debugMock } from '../../../../tests/mocks/debug.js'
 import { logMock } from '../../../../tests/mocks/log.js'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
-import { analyticsMock } from '../../../../tests/mocks/analytics.js'
+import {
+  analyticsMock,
+  restoreAnalyticsMock,
+} from '../../../../tests/mocks/analytics.js'
 import {
   abortControllerMock,
   cleanupRegistryMock,
+  restoreCleanupRegistryModule,
   speculationMock,
 } from '../../../../tests/mocks/taskSurface.js'
 const noop = () => {}
@@ -84,6 +88,51 @@ function bootstrapStateMock() {
 }
 mock.module('src/bootstrap/state.js', bootstrapStateMock)
 mock.module('../../bootstrap/state.js', bootstrapStateMock)
+
+const realSpeculation = await import(
+  'src/services/PromptSuggestion/speculation.js'
+)
+const speculationSnap = snapshotModuleExports(realSpeculation)
+mock.module('src/services/PromptSuggestion/speculation.js', speculationMock)
+mock.module('src/services/analytics/index.js', analyticsMock)
+mock.module('src/utils/cleanupRegistry.js', () =>
+  cleanupRegistryMock({
+    registerCleanup: () => noop,
+  }),
+)
+const realAbortController = await import('src/utils/abortController.js')
+const abortControllerSnap = snapshotModuleExports(realAbortController)
+mock.module('src/utils/abortController.js', abortControllerMock)
+// Spread real sdkEventQueue — drainSdkEvents:()=>[] without restore empties
+// workflow notifications co-suite under process-global mock.module.
+const realSdkEventQueue = await import('src/utils/sdkEventQueue.js')
+const sdkEventQueueSnap = snapshotModuleExports(realSdkEventQueue)
+mock.module('src/utils/sdkEventQueue.js', () => ({
+  ...sdkEventQueueSnap,
+  enqueueSdkEvent: noop,
+  emitTaskTerminatedSdk: () => true,
+}))
+const realSdkProgress = await import('src/utils/task/sdkProgress.js')
+const sdkProgressSnap = snapshotModuleExports(realSdkProgress)
+mock.module('src/utils/task/sdkProgress.js', () => ({
+  ...sdkProgressSnap,
+  emitTaskProgress: noop,
+}))
+const realWorkerResultValidator = await import(
+  'src/coordinator/workerResultValidator.js'
+)
+const workerResultValidatorSnap = snapshotModuleExports(
+  realWorkerResultValidator,
+)
+mock.module('src/coordinator/workerResultValidator.js', () => ({
+  ...workerResultValidatorSnap,
+  // densable-shaped result object — escapeXml(result) requires a string
+  validateWorkerResult: (finalMessage?: string) => ({
+    result: finalMessage ?? '',
+    wasTruncated: false,
+  }),
+}))
+
 afterAll(() => {
   mock.module('src/bootstrap/state.js', () => ({ ...bootstrapSnap }))
   mock.module('../../bootstrap/state.js', () => ({ ...bootstrapSnap }))
@@ -95,35 +144,20 @@ afterAll(() => {
   mock.module('../../utils/tasks.js', () => ({ ...tasksSnap }))
   mock.module('../../../utils/tasks.js', () => ({ ...tasksSnap }))
   mock.module('src/utils/sessionStorage.js', () => ({ ...sessionStorageSnap }))
+  mock.module('src/services/PromptSuggestion/speculation.js', () => ({
+    ...speculationSnap,
+  }))
+  mock.module('src/services/analytics/index.js', restoreAnalyticsMock)
+  mock.module('src/utils/cleanupRegistry.js', restoreCleanupRegistryModule)
+  mock.module('src/utils/abortController.js', () => ({
+    ...abortControllerSnap,
+  }))
   mock.module('src/utils/sdkEventQueue.js', () => ({ ...sdkEventQueueSnap }))
+  mock.module('src/utils/task/sdkProgress.js', () => ({ ...sdkProgressSnap }))
+  mock.module('src/coordinator/workerResultValidator.js', () => ({
+    ...workerResultValidatorSnap,
+  }))
 })
-mock.module('src/services/PromptSuggestion/speculation.js', speculationMock)
-mock.module('src/services/analytics/index.js', analyticsMock)
-mock.module('src/utils/cleanupRegistry.js', () =>
-  cleanupRegistryMock({
-    registerCleanup: () => noop,
-  }),
-)
-mock.module('src/utils/abortController.js', abortControllerMock)
-// Spread real sdkEventQueue — drainSdkEvents:()=>[] without restore empties
-// workflow notifications co-suite under process-global mock.module.
-const realSdkEventQueue = await import('src/utils/sdkEventQueue.js')
-const sdkEventQueueSnap = snapshotModuleExports(realSdkEventQueue)
-mock.module('src/utils/sdkEventQueue.js', () => ({
-  ...sdkEventQueueSnap,
-  enqueueSdkEvent: noop,
-  emitTaskTerminatedSdk: () => true,
-}))
-mock.module('src/utils/task/sdkProgress.js', () => ({
-  emitTaskProgress: noop,
-}))
-mock.module('src/coordinator/workerResultValidator.js', () => ({
-  // densable-shaped result object — escapeXml(result) requires a string
-  validateWorkerResult: (finalMessage?: string) => ({
-    result: finalMessage ?? '',
-    wasTruncated: false,
-  }),
-}))
 // Do not mock tokenEstimation — constant 0 / fixed returns break
 // LocalAgentTask estimateContentTokensCached cache-invalidation tests
 // under Bun process-global mock.module.
