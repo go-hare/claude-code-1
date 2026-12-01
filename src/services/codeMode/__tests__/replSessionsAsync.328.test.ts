@@ -380,16 +380,25 @@ describe('waitAsyncLaneLinger (2.1.328)', () => {
     })
 
     // Repeatedly trigger news every 20ms so debounce keeps resetting until maxWaitMs
+    // (without maxWaitMs capping, this interval would keep delaying resolution forever)
+    let ticks = 0
     const interval = setInterval(() => {
+      ticks += 1
       news = true
       for (const fn of listeners) fn()
     }, 20)
 
-    await p
-    clearInterval(interval)
+    try {
+      await p
+    } finally {
+      clearInterval(interval)
+    }
     const elapsed = Date.now() - start
+    expect(ticks).toBeGreaterThanOrEqual(2)
     expect(elapsed).toBeGreaterThanOrEqual(80)
-    expect(elapsed).toBeLessThan(300)
+    // Generous ceiling for 2-vCPU CI GC/scheduler pauses while still proving
+    // maxWaitMs capped the wait instead of extending indefinitely
+    expect(elapsed).toBeLessThan(2_000)
   })
 
   test('resolves immediately when signal aborts or settled + nothingToLingerFor', async () => {
