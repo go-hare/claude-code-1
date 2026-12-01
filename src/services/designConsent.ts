@@ -242,7 +242,7 @@ async function designLoginTokens(
   await checkAndRefreshOAuthTokenIfNeeded(0, false, credentials)
   if (isHoverRestOn() && credentials !== undefined) {
     const { readClaudeAiOauthFromCredentials } = await import(
-      '../cli/handlers/designOauth.js'
+      './oauth/designOauthCore.js'
     )
     return readClaudeAiOauthFromCredentials(credentials)
   }
@@ -265,7 +265,7 @@ export async function resolveDesignAccessToken(
   ) {
     return login.accessToken
   }
-  const { readDesignOauth } = await import('../cli/handlers/designOauth.js')
+  const { readDesignOauth } = await import('./oauth/designOauthCore.js')
   const design = await readDesignOauth(credentials)
   if (design?.accessToken) return design.accessToken
   return login?.accessToken ?? null

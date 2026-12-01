@@ -215,3 +215,49 @@ export function deriveBackgroundSeed(
     detail,
   }
 }
+
+/**
+ * Official Vdt / formatBgHints — post-spawn usage lines for bg sessions.
+ */
+export function formatBgHints(
+  shortId: string,
+  idleHint?: string,
+  nameOrIntent?: string,
+): string {
+  const line = (cmd: string, desc: string) => `  ${cmd.padEnd(26)}${desc}`
+  const header = [
+    `backgrounded · ${shortId}`,
+    nameOrIntent ? ` · ${nameOrIntent}` : '',
+    idleHint ? ` ${idleHint}` : '',
+  ].join('')
+  return [
+    header,
+    line('claude agents', 'list sessions'),
+    line(`claude attach ${shortId}`, 'open in this terminal'),
+    line(`claude logs ${shortId}`, 'show recent output'),
+    line(`claude stop ${shortId}`, 'stop this session'),
+  ].join('\n')
+}
+
+/**
+ * Official mOo / canBackgroundSession — pure gate over feature flags + seed.
+ */
+export function canBackgroundSession(
+  messages: readonly BackgroundSeedMessage[],
+  gates: {
+    featureEnabled: boolean
+    isBgSession: boolean
+    skipHistory: boolean
+    adoptDisabled: boolean
+  },
+  fallbackIntent = '',
+  seedOptions?: Parameters<typeof deriveBackgroundSeed>[2],
+): boolean {
+  return (
+    gates.featureEnabled &&
+    !gates.isBgSession &&
+    !gates.skipHistory &&
+    !gates.adoptDisabled &&
+    deriveBackgroundSeed(messages, fallbackIntent, seedOptions) !== null
+  )
+}

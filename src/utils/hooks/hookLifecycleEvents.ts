@@ -7,10 +7,10 @@ import {
 import type { AppState } from '../../state/AppState.js'
 import type { ToolUseContext } from '../../Tool.js'
 import {
-  hookJSONOutputSchema,
   isAsyncHookJSONOutput,
   isSyncHookJSONOutput,
 } from '../../types/hooks.js'
+import { hookJSONOutputSchema } from './hookSchemas.js'
 import type { AssistantMessage } from '../../types/message.js'
 import { getAgentContext, isDelegatedObservation } from '../agentContext.js'
 import { logForDebugging } from '../debug.js'

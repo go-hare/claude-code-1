@@ -57,15 +57,10 @@ export async function call(
 
   // For all other subcommands, capture console output and return via onDone
   const lines = await captureConsole(async () => {
-    if (sub === 'bg') {
-      const bg = await import('../../cli/bg.js');
-      await bg.handleBgStart(parts.slice(1));
-    } else {
-      const { daemonMain } = await import('../../daemon/main.js');
-      // Strip --yes for install so daemonMain sees plain install
-      const rest = sub === 'install' ? parts.slice(1).filter(p => p !== '--yes') : parts.slice(1);
-      await daemonMain([sub, ...rest]);
-    }
+    const { daemonMain } = await import('../../daemon/main.js');
+    // Strip --yes for install so daemonMain sees plain install
+    const rest = sub === 'install' ? parts.slice(1).filter(p => p !== '--yes') : parts.slice(1);
+    await daemonMain([sub, ...rest]);
   });
 
   onDone(lines.join('\n') || 'Done.', { display: 'system' });

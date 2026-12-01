@@ -23,9 +23,9 @@ mock.module('src/utils/auth.js', () => ({
   getClaudeAIOAuthTokens: () => login,
 }))
 
-const realDesignOauth = await import('src/cli/handlers/designOauth.js')
+const realDesignOauth = await import('src/services/oauth/designOauthCore.js')
 const designOauthSnap = snapshotModuleExports(realDesignOauth)
-mock.module('src/cli/handlers/designOauth.js', () => ({
+mock.module('src/services/oauth/designOauthCore.js', () => ({
   ...designOauthSnap,
   readDesignOauth: async () => designSlot,
 }))
@@ -33,7 +33,9 @@ mock.module('src/cli/handlers/designOauth.js', () => ({
 afterAll(() => {
   resetHoverRestPinForTests()
   mock.module('src/utils/auth.js', restoreAuthMock)
-  mock.module('src/cli/handlers/designOauth.js', () => ({ ...designOauthSnap }))
+  mock.module('src/services/oauth/designOauthCore.js', () => ({
+    ...designOauthSnap,
+  }))
 })
 
 const { designRequestAuth, resolveDesignAccessToken } = await import(

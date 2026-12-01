@@ -1,26 +1,13 @@
 /**
  * densable Qg / Bgp / NEv / $Ev — typed requestDialog over a dialog mailbox.
  */
-import type { z } from 'zod/v4'
+import {
+  type DialogKindSpec,
+  defineDialogSpec,
+} from '../utils/dialogJsuKinds.js'
 import type { DialogMailbox, DialogRequestOptions } from './dialogMailbox.js'
 
-export type DialogKindSpec<TPayload, TResult> = {
-  kind: string
-  payload: () => z.ZodType<TPayload>
-  result: () => z.ZodType<TResult>
-  default: TResult
-  /** densable holdsTop — W7 engine top. */
-  holdsTop?: boolean
-  /** densable userInvoked — slash/local_jsx. */
-  userInvoked?: boolean
-}
-
-/** densable Qg — identity */
-export function defineDialogSpec<TPayload, TResult>(
-  spec: DialogKindSpec<TPayload, TResult>,
-): DialogKindSpec<TPayload, TResult> {
-  return spec
-}
+export { type DialogKindSpec, defineDialogSpec }
 
 export type RequestDialog = <TPayload, TResult>(
   spec: DialogKindSpec<TPayload, TResult>,

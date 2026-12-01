@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Box, Text, useInput } from '@anthropic/ink';
 import { Dialog } from '@anthropic/ink';
 import { useRegisterOverlay } from '../../context/overlayContext.js';
-import type { LocalJSXCommandOnDone } from '../../types/command.js';
+import type { LocalJSXCommandContext, LocalJSXCommandOnDone } from '../../types/command.js';
 import { isSkillLearningEnabled } from '../../services/skillLearning/featureCheck.js';
 
 type SkillAction = {
@@ -186,7 +186,7 @@ export async function call(onDone: LocalJSXCommandOnDone, _context: unknown, arg
 
   if (trimmed) {
     const { call: textCall } = await import('./skill-learning.js');
-    const result = await textCall(trimmed, {} as any);
+    const result = await textCall(trimmed, {} as unknown as LocalJSXCommandContext);
     if (result && typeof result === 'object' && 'value' in result) {
       onDone((result as { value: string }).value, { display: 'system' });
     }

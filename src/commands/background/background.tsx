@@ -1,8 +1,8 @@
 import React, { useEffect, useRef } from 'react';
 import { Box, Text } from '@anthropic/ink';
 import { getMainLoopBusy, getOriginalCwd, getSessionId, isSessionPersistenceDisabled } from '../../bootstrap/state.js';
-import { type BackgroundSeed, deriveBackgroundSeed, formatBgHints } from '../../cli/bg/helpers.js';
-import { settleBackgroundSeedName } from '../../cli/bg/jobNameSettle.js';
+import { type BackgroundSeed, deriveBackgroundSeed, formatBgHints } from '../../utils/bgSessionHelpers.js';
+import { settleBackgroundSeedName } from '../../utils/bgJobNameSettle.js';
 import { BackgroundAndExit, runExitBackgroundHandoff } from '../../components/BackgroundAndExit.js';
 import { requestBgDetach } from '../../daemon/rendezvousServer.js';
 import { logEvent } from '../../services/analytics/index.js';

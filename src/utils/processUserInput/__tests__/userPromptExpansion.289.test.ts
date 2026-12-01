@@ -11,7 +11,7 @@ import {
   UserPromptExpansionHookSpecificOutputSchema,
 } from '../../../entrypoints/sdk/coreSchemas.js'
 import { HOOK_EVENTS as typeEvents } from '../../../entrypoints/sdk/coreTypes.js'
-import { hookJSONOutputSchema } from '../../../types/hooks.js'
+import { hookJSONOutputSchema } from '../../hooks/hookSchemas.js'
 
 const root = join(import.meta.dir, '../../..')
 

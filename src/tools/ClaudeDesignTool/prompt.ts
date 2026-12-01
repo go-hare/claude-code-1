@@ -1,4 +1,4 @@
-import { isPolicyLimitsAllowed } from 'src/cli/leftoverTulip.js'
+import { isPolicyLimitsAllowed } from 'src/utils/policyLimitsCore.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { isHipaaPolicy } from 'src/utils/midConversationSystem.js'
 import { getAPIProvider } from 'src/utils/model/providers.js'

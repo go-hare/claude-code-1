@@ -3,9 +3,9 @@ import type { FileSuggestionCommandInput } from '../../types/fileSuggestion.js'
 import {
   isAsyncHookJSONOutput,
   type PromptRequest,
-  promptRequestSchema,
   type PromptResponse,
 } from '../../types/hooks.js'
+import { promptRequestSchema } from './hookSchemas.js'
 import type { StatusLineCommandInput } from '../../types/statusLine.js'
 import { formatShellPrefixCommand } from '../bash/shellPrefix.js'
 import { getCwd } from '../cwd.js'

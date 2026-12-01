@@ -1,5 +1,5 @@
 import type { Command } from '../../commands.js'
-import { isDesignLoginAvailable } from '../../cli/handlers/designOauth.js'
+import { isDesignLoginAvailable } from '../../services/oauth/designOauthCore.js'
 
 /** densable `g8t` — `/design-login` local-jsx (VS Code host is separate). */
 const designLogin = {

@@ -170,10 +170,10 @@ describe('densable 2.1.289 Syo leftoverQrr fetch map', () => {
       'utf8',
     )
     expect(startup).toContain('setFetchesClientData(!bareMode)')
-    const logout = readFileSync(
-      join(ROOT, 'src/commands/logout/logout.tsx'),
-      'utf8',
-    )
+    const logout = [
+      readFileSync(join(ROOT, 'src/commands/logout/logout.tsx'), 'utf8'),
+      readFileSync(join(ROOT, 'src/utils/logoutCore.ts'), 'utf8'),
+    ].join('\n')
     expect(logout).toContain('clearClientDataFetches')
   })
 })

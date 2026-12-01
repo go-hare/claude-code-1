@@ -1,10 +1,8 @@
 import figures from 'figures';
 import React from 'react';
-import { envDynamic } from 'src/utils/envDynamic.js';
 import { Box, Dialog, KeyboardShortcutHint, Text, type Theme } from '@anthropic/ink';
 import { useRegisterOverlay } from '../context/overlayContext.js';
 import { useKeybindings } from '../keybindings/useKeybinding.js';
-import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js';
 import { env } from '../utils/env.js';
 import {
   getTerminalIdeType,
@@ -12,6 +10,9 @@ import {
   isJetBrainsIde,
   toIDEDisplayName,
 } from '../utils/ide.js';
+import { hasIdeOnboardingDialogBeenShown, markIdeOnboardingDialogShown } from '../utils/ideOnboardingState.js';
+
+export { hasIdeOnboardingDialogBeenShown };
 
 interface Props {
   onDone: () => void;
@@ -54,7 +55,7 @@ function BulletItem({ children, color }: { children: React.ReactNode; color?: ke
 
 export function IdeOnboardingDialog({ onDone, installationStatus }: Props): React.ReactNode {
   useRegisterOverlay('ide-onboarding-dialog');
-  markDialogAsShown();
+  markIdeOnboardingDialogShown();
 
   // Handle Enter/Escape to dismiss
   useKeybindings(
@@ -114,24 +115,4 @@ export function IdeOnboardingDialog({ onDone, installationStatus }: Props): Reac
       </Box>
     </>
   );
-}
-
-export function hasIdeOnboardingDialogBeenShown(): boolean {
-  const config = getGlobalConfig();
-  const terminal = envDynamic.terminal || 'unknown';
-  return config.hasIdeOnboardingBeenShown?.[terminal] === true;
-}
-
-function markDialogAsShown(): void {
-  if (hasIdeOnboardingDialogBeenShown()) {
-    return;
-  }
-  const terminal = envDynamic.terminal || 'unknown';
-  saveGlobalConfig(current => ({
-    ...current,
-    hasIdeOnboardingBeenShown: {
-      ...current.hasIdeOnboardingBeenShown,
-      [terminal]: true,
-    },
-  }));
 }

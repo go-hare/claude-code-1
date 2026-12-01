@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Box } from '@anthropic/ink';
 import { getMainThreadAgentId } from '../bootstrap/state.js';
-import { leftoverZxt } from '../components/Spinner/leftoverZxt.js';
+import { leftoverZxt } from '../utils/leftoverZxtCore.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import {
   leftoverHhr,

@@ -1,5 +1,5 @@
 import React, { useCallback, useMemo } from 'react';
-import { Box, Text, useTheme } from '@anthropic/ink';
+import { Box, Text, type TextProps, useTheme } from '@anthropic/ink';
 import { getTheme } from '../../../utils/theme.js';
 import { env } from '../../../utils/env.js';
 import { shouldShowAlwaysAllowOptions } from '../../../utils/permissions/permissionsLoader.js';
@@ -148,7 +148,7 @@ export function MonitorPermissionRequest({
     <PermissionDialog title="Monitor" workerBadge={workerBadge}>
       <Box flexDirection="column" gap={1}>
         <Box flexDirection="column">
-          <Text bold color={theme.permission as any}>
+          <Text bold color={theme.permission as TextProps['color']}>
             {input.description}
           </Text>
           {/* densable 2.1.223 #5 — Jg display so TAB/invisibles cannot hide the command */}

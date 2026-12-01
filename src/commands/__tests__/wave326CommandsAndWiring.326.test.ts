@@ -198,10 +198,10 @@ describe('Wave 326 Group 4D: Commands & Sub-Wave 326-I Wiring', () => {
   })
 
   test('#238, #67, #16, #51, #299, #101, #323: production main call-chain wiring verification', () => {
-    const logoutSrc = readFileSync(
-      join(import.meta.dir, '../logout/logout.tsx'),
-      'utf8',
-    )
+    const logoutSrc = [
+      readFileSync(join(import.meta.dir, '../logout/logout.tsx'), 'utf8'),
+      readFileSync(join(import.meta.dir, '../../utils/logoutCore.ts'), 'utf8'),
+    ].join('\n')
     expect(logoutSrc).toContain('revokeOAuthRefreshTokenWithRetry')
     expect(logoutSrc).toContain('formatRevokeUnconfirmedMessage')
     expect(logoutSrc).toContain('finalMessage:')

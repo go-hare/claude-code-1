@@ -3,10 +3,8 @@ import type {
   HookEvent,
   SyncHookJSONOutput,
 } from 'src/entrypoints/agentSdkTypes.js'
-import {
-  hookJSONOutputSchema,
-  isSyncHookJSONOutput,
-} from '../../types/hooks.js'
+import { isSyncHookJSONOutput } from '../../types/hooks.js'
+import { hookJSONOutputSchema } from './hookSchemas.js'
 import { logForDebugging } from '../debug.js'
 import type { ShellCommand } from '../ShellCommand.js'
 import { invalidateSessionEnvCache } from '../sessionEnvironment.js'

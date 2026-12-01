@@ -237,7 +237,7 @@ async function prepareBridgeSkipArchive(
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const { buildBridgeReattachEnv, resolveBridgeReattachOwnerMeta } =
-        require('../../cli/bg/leftArrowAgents.js') as typeof import('../../cli/bg/leftArrowAgents.js')
+        require('../../utils/leftArrowAgentsCore.js') as typeof import('../../utils/leftArrowAgentsCore.js')
       // official s5(S, E, I, T, kGe) — leftover rit + leftover kGe
       const { getPersistedBridgeSession } =
         require('../../bridge/bridgeSessionMeta.js') as typeof import('../../bridge/bridgeSessionMeta.js')

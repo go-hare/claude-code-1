@@ -59,7 +59,7 @@ import {
   monitorWebSocketPrecondition,
   spawnMonitorWebSocket,
 } from 'src/utils/monitorWsSpawn.js';
-import { leftoverPolicyLimitsDp } from 'src/cli/leftoverTulip.js';
+import { leftoverPolicyLimitsDp } from 'src/utils/policyLimitsCore.js';
 import { getPlatform } from 'src/utils/platform.js';
 import {
   isWindowsBackendUnset,

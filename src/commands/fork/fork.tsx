@@ -209,7 +209,7 @@ export async function call(
   } catch {
     agentColor = undefined;
   }
-  const seed = deriveForkSessionSeed(context.messages as any, prompt, {
+  const seed = deriveForkSessionSeed(context.messages, prompt, {
     sessionTitle,
     sessionAiTitle,
     agentColor,

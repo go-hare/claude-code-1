@@ -127,7 +127,10 @@ describe('densable 2.1.283 B9 desktop/vscode/cowork commander', () => {
     expect(status.reason).toBe(
       'The Claude Design sign-in is not configured in this build.',
     )
-    const oauth = src('src/cli/handlers/designOauth.ts')
+    const oauth = [
+      src('src/cli/handlers/designOauth.ts'),
+      src('src/services/oauth/designOauthCore.ts'),
+    ].join('\n')
     expect(oauth).toContain('CLAUDE_CODE_DESIGN_OAUTH_CLIENT_ID')
     expect(oauth).toContain("startsWith('00000000-')")
     expect(oauth).toContain('allow_design_sync')

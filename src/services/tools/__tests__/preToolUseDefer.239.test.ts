@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { hookJSONOutputSchema } from '../../../types/hooks.js'
+import { hookJSONOutputSchema } from '../../../utils/hooks/hookSchemas.js'
 import { findUnresolvedDeferredToolUse } from '../../../utils/queryHelpers.js'
 import {
   extractTraceparentContext,

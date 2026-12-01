@@ -75,6 +75,28 @@ export type LoopChainState = {
   agedOut?: boolean
 }
 
+let loopCronTaskRemovedHook: (() => void) | null = null
+
+/**
+ * Register a callback invoked when `removeSessionCronTasks` removes a
+ * `kind: 'loop'` task without `{ handOff: true }`.
+ *
+ * Registered by `src/utils/orphanCronResume.ts` at module load so
+ * `src/bootstrap/` has zero upward dependency on `src/utils/orphanCronResume.ts`
+ * or `src/utils/sessionNameJobSidecar.ts`.
+ *
+ * Returns an unregister callback that clears the registration only if `fn` is
+ * still the active hook.
+ */
+export function registerLoopCronTaskRemovedHook(fn: () => void): () => void {
+  loopCronTaskRemovedHook = fn
+  return () => {
+    if (loopCronTaskRemovedHook === fn) {
+      loopCronTaskRemovedHook = null
+    }
+  }
+}
+
 export function getSessionCronTasks(): SessionCronTask[] {
   return getBootstrapSession().sessionCron.tasks() as SessionCronTask[]
 }
@@ -105,16 +127,7 @@ export function removeSessionCronTasks(
   cron.replaceTasks(remaining)
   if (removedLoop) {
     try {
-      const { getBgJobDirectory } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../utils/sessionNameJobSidecar.js') as typeof import('../../utils/sessionNameJobSidecar.js')
-      const jobDir = getBgJobDirectory()
-      if (jobDir) {
-        const { writePendingWakeup } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../../utils/orphanCronResume.js') as typeof import('../../utils/orphanCronResume.js')
-        void writePendingWakeup(jobDir, undefined).catch(() => {})
-      }
+      loopCronTaskRemovedHook?.()
     } catch {
       // optional in isolated unit tests
     }

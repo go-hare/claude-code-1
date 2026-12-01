@@ -3,7 +3,7 @@ import { Box, Text, useInput } from '@anthropic/ink';
 import { Dialog } from '@anthropic/ink';
 import { useRegisterOverlay } from '../context/overlayContext.js';
 import type { LocalJSXCommandOnDone } from '../types/command.js';
-import { getAutonomyCommandText, getAutonomyDeepSectionText, getAutonomyStatusText } from '../cli/handlers/autonomy.js';
+import { getAutonomyCommandText, getAutonomyDeepSectionText, getAutonomyStatusText } from '../utils/autonomyText.js';
 import { listAutonomyFlows, type AutonomyFlowRecord } from '../utils/autonomyFlows.js';
 
 type AutonomyAction = {

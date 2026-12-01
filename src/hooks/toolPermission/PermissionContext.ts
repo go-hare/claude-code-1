@@ -314,7 +314,9 @@ function createPermissionContext(
         input,
         toolUseContext,
         permissionMode,
-        suggestions as any,
+        suggestions as unknown as Parameters<
+          typeof executePermissionRequestHooks
+        >[5],
         toolUseContext.abortController.signal,
       )) {
         if (hookResult.permissionRequestResult) {

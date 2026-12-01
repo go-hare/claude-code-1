@@ -8,7 +8,7 @@ import {
   dequeuePermissionConfirm,
   enqueuePermissionConfirm,
 } from './toolPermission/PermissionContext.js'
-import { isViolinWoodEnabledSync } from '../cli/violinWood.js'
+import { isViolinWoodEnabledSync } from '../utils/violinWoodCore.js'
 import {
   type RemotePermissionResponse,
   type RemoteSessionConfig,

@@ -77,17 +77,11 @@ function getIdeSearchHostState(): IdeSearchHostState {
   return ideSearchHostSlot.of(getBootstrapSessionHost())
 }
 
-// Lazy: IdeOnboardingDialog.tsx pulls React/ink; only needed in interactive onboarding path
-/* eslint-disable @typescript-eslint/no-require-imports */
-const ideOnboardingDialog =
-  (): typeof import('src/components/IdeOnboardingDialog.js') =>
-    require('src/components/IdeOnboardingDialog.js')
-
 import { createAbortController } from './abortController.js'
 import { logForDebugging } from './debug.js'
 import { envDynamic } from './envDynamic.js'
 import { errorMessage, isFsInaccessible } from './errors.js'
-/* eslint-enable @typescript-eslint/no-require-imports */
+import { hasIdeOnboardingDialogBeenShown } from './ideOnboardingState.js'
 import {
   checkWSLDistroMatch,
   WindowsToWSLConverter,
@@ -1494,7 +1488,7 @@ export async function initializeIdeIntegration(
             if (
               !status?.previouslyInstalled &&
               status?.installed === true &&
-              !ideOnboardingDialog().hasIdeOnboardingDialogBeenShown()
+              !hasIdeOnboardingDialogBeenShown()
             ) {
               onShowIdeOnboarding(status)
             }
@@ -1502,10 +1496,7 @@ export async function initializeIdeIntegration(
       } else if (isJetBrainsIde(ideType)) {
         // Always check installation to populate the sync cache used by status notices
         void isIDEExtensionInstalled(ideType).then(async installed => {
-          if (
-            installed &&
-            !ideOnboardingDialog().hasIdeOnboardingDialogBeenShown()
-          ) {
+          if (installed && !hasIdeOnboardingDialogBeenShown()) {
             onShowIdeOnboarding(null)
           }
         })

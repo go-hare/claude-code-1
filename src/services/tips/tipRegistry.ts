@@ -10,7 +10,7 @@ import {
   getSettings_DEPRECATED,
   getSettingsForSource,
 } from 'src/utils/settings/settings.js'
-import { shouldOfferTerminalSetup } from '../../commands/terminalSetup/terminalSetup.js'
+import { shouldOfferTerminalSetup } from '../../utils/terminalSetupCheck.js'
 import { color } from '@anthropic/ink'
 import {
   getDesktopUpsellConfig,

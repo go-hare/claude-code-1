@@ -3,7 +3,7 @@
  * Hook execution stays on existing executeHooks (local z_/Xxt/Qxt).
  */
 import { randomUUID } from 'crypto'
-import { promptCacheCommandFields } from '../../commands/cost/promptCacheStatus.js'
+import { promptCacheCommandFields } from '../promptCacheStatusCore.js'
 import type {
   AssistantMessage,
   HookResultMessage,

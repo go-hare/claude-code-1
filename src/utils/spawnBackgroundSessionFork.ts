@@ -577,7 +577,7 @@ async function spawnBackgroundSessionForkImpl(
 
   // densable pqb: carry task list (best-effort)
   try {
-    const { carryTaskListToFork } = await import('../cli/bg/leftArrowAgents.js')
+    const { carryTaskListToFork } = await import('./leftArrowAgentsCore.js')
     await carryTaskListToFork(providedSessionId, parentSessionId)
   } catch {
     /* best-effort */

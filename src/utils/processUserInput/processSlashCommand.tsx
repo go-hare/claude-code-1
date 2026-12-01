@@ -130,7 +130,7 @@ import type {
 } from './processUserInput.js';
 import { parseStackedSlashCommands, shouldParseStackedSlash, STACKED_SLASH_LIMIT } from './stackedSlashExpansion.js';
 import { getDisabledCommandReason } from '../status.js';
-import { formatCodeReviewForegroundForkResult } from '../../commands/codeReview.js';
+import { formatCodeReviewForegroundForkResult } from '../codeReviewFormat.js';
 
 const COMMANDS_ANSWERING_OWN_HELP = new Set([
   'model',

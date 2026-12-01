@@ -7,9 +7,11 @@
  */
 
 import { registerEnsureConnectedClient } from '../../bootstrap/state.js'
+import { registerMcpRootsListChangedNotifier } from '../../state/mcpRootsNotifier.js'
 import { connectToServerImpl } from './client/connect.js'
 import {
   ensureConnectedClient,
+  notifyMcpRootsListChanged,
   registerMcpClientImpls,
 } from './client/hostState.js'
 import {
@@ -27,6 +29,9 @@ registerMcpClientImpls({
 
 // Official w7e — register dial path on host.mcpProcessWiring for vx() callers.
 registerEnsureConnectedClient(ensureConnectedClient)
+
+// Official 2.1.328 gIr — register MCP roots notifier for onChangeAppState.
+registerMcpRootsListChangedNotifier(notifyMcpRootsListChanged)
 
 export {
   LegacyDialectToleratingValidator,

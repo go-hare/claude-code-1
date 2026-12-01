@@ -7,11 +7,13 @@
  * scheduler; only session-memory crons need transcript resurrection.
  */
 
+import { registerLoopCronTaskRemovedHook } from '../bootstrap/state/sessionFeatures.js'
 import {
   DEFAULT_CRON_JITTER_CONFIG,
   oneShotJitteredNextCronRunMs,
   type CronJitterConfig,
 } from './cronTasks.js'
+import { getBgJobDirectory } from './sessionNameJobSidecar.js'
 
 const CRON_CREATE_NAMES = new Set(['CronCreate'])
 const CRON_DELETE_NAMES = new Set(['CronDelete'])
@@ -351,6 +353,13 @@ export async function writePendingWakeup(
   }
   await writeFile(filePath, JSON.stringify(record), 'utf8')
 }
+
+registerLoopCronTaskRemovedHook(() => {
+  const jobDir = getBgJobDirectory()
+  if (jobDir) {
+    void writePendingWakeup(jobDir, undefined).catch(() => {})
+  }
+})
 
 export type ScannedPendingWakeups = {
   wakeupCalls: PendingWakeupCall[]

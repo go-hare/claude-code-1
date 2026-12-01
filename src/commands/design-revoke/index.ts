@@ -1,5 +1,5 @@
 import type { Command } from '../../commands.js'
-import { isDesignLoginAvailable } from '../../cli/handlers/designOauth.js'
+import { isDesignLoginAvailable } from '../../services/oauth/designOauthCore.js'
 
 /** densable `m8t` — hidden local `/design-revoke`. */
 const designRevoke = {

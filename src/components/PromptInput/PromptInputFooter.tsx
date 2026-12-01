@@ -22,7 +22,7 @@ import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js';
 import { getPipeDisplayRole, isPipeControlled } from '../../utils/pipeTransport.js';
 import { isUndercover } from '../../utils/undercover.js';
 import { memoryToggledOff } from '../../bootstrap/state.js';
-import { leftoverTaintsInclude } from '../../cli/leftoverTulip.js';
+import { leftoverTaintsInclude } from '../../utils/policyLimitsCore.js';
 import { hasMatchingFunctionHook } from '../../utils/plugins/functionHooksModules.js';
 import { getRenderVersion, subscribeRenderInvalidation } from '../../utils/render/invalidateAllRenders.js';
 import { CoordinatorTaskPanel, useCoordinatorTaskCount } from '../CoordinatorAgentStatus.js';

@@ -1,5 +1,5 @@
 import type { HookJSONOutput } from 'src/entrypoints/agentSdkTypes.js'
-import { hookJSONOutputSchema } from '../../types/hooks.js'
+import { hookJSONOutputSchema } from './hookSchemas.js'
 import { logForDebugging } from '../debug.js'
 import { errorMessage } from '../errors.js'
 import { jsonParse, jsonStringify, slowLogging } from '../slowOperations.js'

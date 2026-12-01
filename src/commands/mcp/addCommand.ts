@@ -4,7 +4,7 @@
  * Extracted from main.tsx to enable direct testing.
  */
 import { type Command, type Help, Option } from '@commander-js/extra-typings'
-import { cliError, cliOk } from '../../cli/exit.js'
+import { cliError, cliOk } from '../../utils/cliExit.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,

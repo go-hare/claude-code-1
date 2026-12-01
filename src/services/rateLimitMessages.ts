@@ -14,6 +14,7 @@ import {
   isReplBridgeActive,
 } from '../bootstrap/state.js'
 import { isEnvTruthy } from '../utils/envUtils.js'
+import { formatGroupPoolBudgetResetSuffix } from '../utils/extraUsageBudgetFormat.js'
 import { formatResetTime } from '../utils/format.js'
 import { getSessionIngressAuthToken } from '../utils/sessionIngressAuth.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from './analytics/growthbook.js'
@@ -332,9 +333,6 @@ function getLimitReachedText(
   // omit "ask your admin to raise it" in cloud / RC.
   if (!usageBased && limits.overageScope === 'group_pool') {
     const sessionWeeklyHint = formatSessionOrWeeklyResetHint(limits)
-    const { formatGroupPoolBudgetResetSuffix } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../commands/extra-usage/extra-usage-core.js') as typeof import('../commands/extra-usage/extra-usage-core.js')
     const resetSuffix = formatGroupPoolBudgetResetSuffix(limits)
     const suffix = isCloudOrRemoteControlSession()
       ? ''

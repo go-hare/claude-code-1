@@ -7,7 +7,11 @@ import { Box, KeyboardShortcutHint, Link, Text, useInput } from '@anthropic/ink'
 import type * as React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import type { LocalJSXCommandOnDone } from '../../types/command.js';
-import { isDesignLoginAvailable, isDesignLoginRemote, runDesignOAuthFlow } from '../../cli/handlers/designOauth.js';
+import {
+  isDesignLoginAvailable,
+  isDesignLoginRemote,
+  runDesignOAuthFlow,
+} from '../../services/oauth/designOauthCore.js';
 
 const PASTE_PROMPT = 'Paste code here if prompted > ';
 

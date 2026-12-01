@@ -53,7 +53,10 @@ describe('Deep 1:1 call-chain alignment (#193, #243, #428)', () => {
       "action: 'login', success: true, authMethod: 'oauth'",
     )
 
-    const auth = readFileSync(join(ROOT, 'src/cli/handlers/auth.ts'), 'utf8')
+    const auth = [
+      readFileSync(join(ROOT, 'src/cli/handlers/auth.ts'), 'utf8'),
+      readFileSync(join(ROOT, 'src/utils/auth/installOAuthTokens.ts'), 'utf8'),
+    ].join('\n')
     expect(auth).toContain('logOTelAuthEvent')
     expect(auth).toContain(
       "action: 'login', success: true, authMethod: 'oauth'",
@@ -63,10 +66,10 @@ describe('Deep 1:1 call-chain alignment (#193, #243, #428)', () => {
       "action: 'logout', success: true, authMethod: 'oauth'",
     )
 
-    const logout = readFileSync(
-      join(ROOT, 'src/commands/logout/logout.tsx'),
-      'utf8',
-    )
+    const logout = [
+      readFileSync(join(ROOT, 'src/commands/logout/logout.tsx'), 'utf8'),
+      readFileSync(join(ROOT, 'src/utils/logoutCore.ts'), 'utf8'),
+    ].join('\n')
     expect(logout).toContain('logOTelAuthEvent')
     expect(logout).toContain(
       "action: 'logout', success: true, authMethod: 'oauth'",

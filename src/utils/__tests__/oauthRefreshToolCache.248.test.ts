@@ -31,10 +31,13 @@ const cacheSrc = readFileSync(
 )
 const authTreeSrc = readAuthSourceTree()
 const oauthTokensSrc = readAuthSubmodule('oauthTokens.ts')
-const logoutSrc = readFileSync(
-  join(import.meta.dir, '../../commands/logout/logout.tsx'),
-  'utf8',
-)
+const logoutSrc = [
+  readFileSync(
+    join(import.meta.dir, '../../commands/logout/logout.tsx'),
+    'utf8',
+  ),
+  readFileSync(join(import.meta.dir, '../logoutCore.ts'), 'utf8'),
+].join('\n')
 
 const SCHEMA: CachedSchema = {
   name: 'x',

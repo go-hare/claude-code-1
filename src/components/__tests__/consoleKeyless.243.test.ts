@@ -19,10 +19,13 @@ describe('console keyless 243', () => {
   })
 
   test('installOAuthTokens can skip API key creation', () => {
-    const src = readFileSync(
-      join(import.meta.dir, '../../cli/handlers/auth.ts'),
-      'utf8',
-    )
+    const src = [
+      readFileSync(join(import.meta.dir, '../../cli/handlers/auth.ts'), 'utf8'),
+      readFileSync(
+        join(import.meta.dir, '../../utils/auth/installOAuthTokens.ts'),
+        'utf8',
+      ),
+    ].join('\n')
     expect(src).toContain('skipApiKey?: boolean')
     expect(src).toContain('options?.skipApiKey')
   })

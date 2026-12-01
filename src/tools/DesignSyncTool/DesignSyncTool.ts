@@ -16,7 +16,7 @@ import { isArtifactToolRegistered } from 'src/utils/artifactUrl.js'
 import { getCwd } from 'src/utils/cwd.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { AbortError, errorMessage } from 'src/utils/errors.js'
-import { isPolicyLimitsAllowed } from 'src/cli/leftoverTulip.js'
+import { isPolicyLimitsAllowed } from 'src/utils/policyLimitsCore.js'
 import { isEssentialTrafficOnly } from 'src/utils/privacyLevel.js'
 import { getAPIProvider } from 'src/utils/model/providers.js'
 import { isHipaaPolicy } from 'src/utils/midConversationSystem.js'
@@ -24,7 +24,7 @@ import {
   isDesignLoginRemote,
   isDesignOAuthClientConfigured,
   runDesignOAuthFlow,
-} from 'src/cli/handlers/designOauth.js'
+} from 'src/services/oauth/designOauthCore.js'
 import {
   DESIGN_CONSENT_BIT,
   designConsentNoPromptMessage,

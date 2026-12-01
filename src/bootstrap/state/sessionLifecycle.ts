@@ -127,7 +127,9 @@ export function regenerateSessionId(
   clearRefusalFallbackOccurred()
   // Fable key-less consent is conversation-session scoped (/clear starts fresh).
   setFableSessionFallbackConsented(false)
-  const latchReset = consumeRefusalFallbackModelLatch()
+  // Override is already restored by consumeRefusalFallbackModelLatch() when
+  // still on the refusal fallback model; AppState hosts rebind via BMg directly.
+  void consumeRefusalFallbackModelLatch()
   // Regenerated sessions live in the current project: reset projectDir to
   // null so getTranscriptPath() derives from originalCwd.
   const nextId = randomUUID() as SessionId
@@ -135,23 +137,6 @@ export function regenerateSessionId(
   session.identity.replaceProjectDir(null)
   // official uwn  - requestJournal.replacePromptIndex(0) on clear/regenerate
   session.requestJournal.replacePromptIndex(0)
-  // Official BMg densable  - pure rebind plan available via latchReset for
-  // callers with setAppState; override already restored by consume above.
-  if (latchReset) {
-    try {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { planRefusalFallbackAppStateRebind } =
-        require('../../utils/refusalFallback.js') as typeof import('../../utils/refusalFallback.js')
-      // Override already restored; emit plan for optional AppState hosts.
-      void planRefusalFallbackAppStateRebind({
-        appStateModel: latchReset.appStateModel,
-        forSessionValue: latchReset.forSessionValue,
-        overrideValue: latchReset.overrideValue,
-      })
-    } catch {
-      // densable optional
-    }
-  }
   // leftover 239 oU('clear')  - /clear uses regenerate, not switchSession.
   emitSessionSwitchForSession(session, nextId, 'clear')
   return nextId

@@ -72,6 +72,7 @@ import { getProjectMcpServerStatusStrict } from 'src/services/mcp/utils.js'
 import { isClaudeInChromeMCPServer } from 'src/utils/claudeInChrome/common.js'
 import { isComputerUseMCPServer } from 'src/utils/computerUse/common.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
+import { advanceSharedPrintBgWaitFirstIdle } from 'src/utils/printBgWaitCore.js'
 import {
   assertHostNotSsrfBlocked,
   isBlockedHostnameOrIp,
@@ -2762,10 +2763,6 @@ async function* runAgentInner({
         name: 'keepaliveFirstIdle',
         run: () => {
           if (!keepaliveGated || !isLocalAgentTask(liveAgentTask)) return
-          /* eslint-disable @typescript-eslint/no-require-imports */
-          const { advanceSharedPrintBgWaitFirstIdle } =
-            require('src/cli/printBgWait.js') as typeof import('src/cli/printBgWait.js')
-          /* eslint-enable @typescript-eslint/no-require-imports */
           const parentTask = liveAgentTask.parentAgentId
             ? allTasks[liveAgentTask.parentAgentId]
             : undefined

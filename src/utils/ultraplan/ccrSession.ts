@@ -5,10 +5,16 @@
 // teleportToRemote's CreateSession events array.
 
 import type {
+  ContentBlock,
+  ContentBlockParam,
   ToolResultBlockParam,
   ToolUseBlock,
 } from '@anthropic-ai/sdk/resources'
-import type { SDKMessage } from '../../entrypoints/agentSdkTypes.js'
+import type {
+  SDKAssistantMessage,
+  SDKMessage,
+  SDKUserMessage,
+} from '../../entrypoints/agentSdkTypes.js'
 import { EXIT_PLAN_MODE_V2_TOOL_NAME } from 'src/tools/ExitPlanModeTool/constants.js'
 import { logForDebugging } from '../debug.js'
 import { sleep } from '../sleep.js'
@@ -101,7 +107,12 @@ export class ExitPlanModeScanner {
   ingest(newEvents: SDKMessage[]): ScanResult {
     for (const m of newEvents) {
       if (m.type === 'assistant') {
-        for (const block of (m as any).message.content) {
+        const content = (m as SDKAssistantMessage).message?.content
+        if (!Array.isArray(content)) continue
+        for (const block of content as readonly (
+          | ContentBlock
+          | ContentBlockParam
+        )[]) {
           if (block.type !== 'tool_use') continue
           const tu = block as ToolUseBlock
           if (tu.name === EXIT_PLAN_MODE_V2_TOOL_NAME) {
@@ -109,9 +120,12 @@ export class ExitPlanModeScanner {
           }
         }
       } else if (m.type === 'user') {
-        const content = (m as any).message.content
+        const content = (m as SDKUserMessage).message?.content
         if (!Array.isArray(content)) continue
-        for (const block of content) {
+        for (const block of content as readonly (
+          | ContentBlock
+          | ContentBlockParam
+        )[]) {
           if (block.type === 'tool_result') {
             this.results.set(block.tool_use_id, block)
           }

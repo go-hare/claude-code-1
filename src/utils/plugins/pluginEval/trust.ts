@@ -5,7 +5,7 @@
  */
 
 import { createInterface } from 'readline'
-import { acceptTrustForDirectory } from '../../../commands/cd/cdCommand.js'
+import { acceptTrustForDirectory } from '../../directoryTrust.js'
 import { findCanonicalGitRootUncached } from '../../git.js'
 import { isPathTrusted } from '../../config.js'
 import { logForDebugging } from '../../debug.js'

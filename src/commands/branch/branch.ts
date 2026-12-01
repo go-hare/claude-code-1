@@ -39,19 +39,21 @@ type TranscriptEntry = TranscriptMessage & {
  * otherwise flow into the saved title and break the resume hint.
  */
 export function deriveFirstPrompt(
-  firstUserMessage: Extract<SerializedMessage, { type: 'user' }> | undefined,
+  firstUserMessage: SerializedMessage | undefined,
 ): string {
-  const content = (firstUserMessage as any)?.message?.content
+  const content = firstUserMessage?.message?.content
   if (!content) return 'Branched conversation'
-  const raw =
-    typeof content === 'string'
-      ? content
-      : content.find(
-          (block: {
-            type: string
-            text?: string
-          }): block is { type: 'text'; text: string } => block.type === 'text',
-        )?.text
+  let raw: string | undefined
+  if (typeof content === 'string') {
+    raw = content
+  } else {
+    for (const block of content) {
+      if (block.type === 'text') {
+        raw = block.text
+        break
+      }
+    }
+  }
   if (!raw) return 'Branched conversation'
   return (
     raw.replace(/\s+/g, ' ').trim().slice(0, 100) || 'Branched conversation'
@@ -311,9 +313,7 @@ export async function call(
     // Build LogOption for resume
     const now = new Date()
     const firstPrompt = deriveFirstPrompt(
-      serializedMessages.find(m => m.type === 'user') as
-        | Extract<SerializedMessage, { type: 'user' }>
-        | undefined,
+      serializedMessages.find(m => m.type === 'user'),
     )
 
     // Save custom title - use provided title, parent session custom title, or firstPrompt

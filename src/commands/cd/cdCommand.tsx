@@ -5,7 +5,7 @@
  * Move session working directory; show trust dialog when target is untrusted.
  */
 import { realpath, stat } from 'fs/promises';
-import { basename, dirname, parse as pathParse, resolve } from 'path';
+import { basename, dirname, parse as pathParse } from 'path';
 import { randomUUID } from 'crypto';
 import React from 'react';
 import {
@@ -18,14 +18,15 @@ import {
 } from '../../bootstrap/state.js';
 import type { LocalJSXCommandCall } from '../../types/command.js';
 import type { ToolPermissionContext } from '../../Tool.js';
-import { getGlobalConfig, getProjectPathForConfig, isPathTrusted, saveGlobalConfig } from '../../utils/config.js';
+import { getProjectPathForConfig } from '../../utils/config.js';
+import { acceptTrustForDirectory, isDirectoryTrusted, projectTrustConfigKey } from '../../utils/directoryTrust.js';
 import { getCwd, hasScopedCwd, setCwd } from '../../utils/cwd.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { hasActiveSessionAls } from '../../utils/sessionHost.js';
 import { findCanonicalGitRootUncached, findGitRootUncached, getIsGit } from '../../utils/git.js';
 import { clearResolveGitDirCache, reanchorGitFileWatcher } from '../../utils/git/gitFilesystem.js';
 import { uniq } from '../../utils/array.js';
-import { expandPath, normalizePathForConfigKey } from '../../utils/path.js';
+import { expandPath } from '../../utils/path.js';
 import { getSettingsForSource } from '../../utils/settings/settings.js';
 import { logEvent } from '../../services/analytics/index.js';
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../services/analytics/index.js';
@@ -75,16 +76,7 @@ function meta(s: string): AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEP
   return s as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS;
 }
 
-/**
- * densable Frn / aq — project config key for trust latch.
- * `aMe(I8e(dir) ?? resolve(dir))` where I8e = findCanonicalGitRootUncached
- * (densable RYt/W9). Uncached so a negative LRU from "dir first seen before
- * repo existed" cannot pin the wrong (non-repo) trust key (2.1.234 #23).
- * No findGitRoot fallback (densable only uses canonical git root).
- */
-export function projectTrustConfigKey(directory: string): string {
-  return normalizePathForConfigKey(findCanonicalGitRootUncached(directory) ?? resolve(directory));
-}
+export { acceptTrustForDirectory, isDirectoryTrusted, projectTrustConfigKey };
 
 /**
  * densable Omt + settings detector trustFlip — only after a successful relocate.
@@ -94,43 +86,6 @@ function persistTrustAfterSuccessfulMove(directory: string): void {
   acceptTrustForDirectory(directory);
   updateHooksConfigSnapshot();
   settingsChangeDetector.notifyChange('projectSettings', { trustFlip: true });
-}
-
-/** densable Omt — persist hasTrustDialogAccepted under aq(directory). */
-export function acceptTrustForDirectory(directory: string): void {
-  const key = projectTrustConfigKey(directory);
-  saveGlobalConfig(current => {
-    const existing = current.projects?.[key];
-    if (existing?.hasTrustDialogAccepted) return current;
-    return {
-      ...current,
-      projects: {
-        ...current.projects,
-        [key]: {
-          allowedTools: existing?.allowedTools ?? [],
-          mcpContextUris: existing?.mcpContextUris ?? [],
-          mcpServers: existing?.mcpServers ?? {},
-          projectOnboardingSeenCount: existing?.projectOnboardingSeenCount ?? 0,
-          ...existing,
-          hasTrustDialogAccepted: true,
-        },
-      },
-    };
-  });
-}
-
-/**
- * densable EUe — trusted if aq(dir) is latched, else ancestor walk (isPathTrusted).
- * skipCanonicalKeyProbe skips the aq first probe (densable option).
- */
-export function isDirectoryTrusted(directory: string, opts?: { skipCanonicalKeyProbe?: boolean }): boolean {
-  if (!opts?.skipCanonicalKeyProbe) {
-    const config = getGlobalConfig();
-    if (config.projects?.[projectTrustConfigKey(directory)]?.hasTrustDialogAccepted) {
-      return true;
-    }
-  }
-  return isPathTrusted(directory);
 }
 
 /**

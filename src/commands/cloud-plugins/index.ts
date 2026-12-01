@@ -1,5 +1,5 @@
-import { isCloudPluginForwardingOptedOut } from '../../cli/cloudPluginForward.js'
-import { isViolinWoodEnabledSync } from '../../cli/violinWood.js'
+import { isCloudPluginForwardingOptedOut } from '../../utils/cloudPluginForwardCore.js'
+import { isViolinWoodEnabledSync } from '../../utils/violinWoodCore.js'
 import type { Command } from '../../commands.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 

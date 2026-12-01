@@ -3,6 +3,7 @@ import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs
 import type { BetaUsage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs';
 import { getIsNonInteractiveSession, getSdkAgentProgressSummariesEnabled } from '../../bootstrap/state.js';
 import { shouldSubagentWaitForOwnSubagents } from '../../utils/forkSubagentGate.js';
+import { advanceSharedPrintBgWaitFirstIdle } from '../../utils/printBgWaitCore.js';
 import {
   OUTPUT_FILE_TAG,
   STATUS_TAG,
@@ -2613,18 +2614,11 @@ export function completeAgentTask(result: AgentToolResult, registry: TaskRegistr
         isLocalAgentTask(parentTask) && parentTask.backgroundWaitFirstIdle != null
           ? parentTask.backgroundWaitFirstIdle
           : (task.backgroundWaitFirstIdle ?? null);
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { advanceSharedPrintBgWaitFirstIdle } =
-          require('../../cli/printBgWait.js') as typeof import('../../cli/printBgWait.js');
-        sharedBackgroundWaitFirstIdle = advanceSharedPrintBgWaitFirstIdle({
-          firstIdleAt: inheritedFirstIdle,
-          hasRunningBgTasks: true,
-          now: Date.now(),
-        });
-      } catch {
-        sharedBackgroundWaitFirstIdle = inheritedFirstIdle ?? Date.now();
-      }
+      sharedBackgroundWaitFirstIdle = advanceSharedPrintBgWaitFirstIdle({
+        firstIdleAt: inheritedFirstIdle,
+        hasRunningBgTasks: true,
+        now: Date.now(),
+      });
     }
 
     const next = {

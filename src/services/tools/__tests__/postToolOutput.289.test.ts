@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { z } from 'zod/v4'
 import type { Tool } from '../../../Tool.js'
 import { remapPostToolOutput } from '../postToolOutput.js'
-import { hookJSONOutputSchema } from '../../../types/hooks.js'
+import { hookJSONOutputSchema } from '../../../utils/hooks/hookSchemas.js'
 import {
   capHostClassifierContext,
   resolveHostClassifierContext,

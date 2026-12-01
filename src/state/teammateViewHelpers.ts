@@ -1,7 +1,7 @@
-import { logEvent } from '../services/analytics/index.js'
 import { isTerminalTaskStatus } from '../Task.js'
 import type { InProcessTeammateTaskState } from '../tasks/InProcessTeammateTask/types.js'
 import type { LocalAgentTaskState } from '../tasks/LocalAgentTask/LocalAgentTask.js'
+import { logTeammateViewEvent } from '../utils/teammateViewTelemetry.js'
 
 // Inlined from framework.ts — importing creates a cycle through
 // BackgroundTasksDialog. Keep in sync with PANEL_GRACE_MS there.
@@ -84,7 +84,7 @@ export function enterTeammateView(
   taskId: string,
   setAppState: (updater: (prev: AppState) => AppState) => void,
 ): void {
-  logEvent('tengu_transcript_view_enter', {})
+  logTeammateViewEvent('tengu_transcript_view_enter')
   setAppState(prev => {
     const task = prev.tasks[taskId]
     // Unknown id: do not set viewingAgentTaskId — auto-exit would bounce
@@ -128,7 +128,7 @@ export function enterTeammateView(
 export function exitTeammateView(
   setAppState: (updater: (prev: AppState) => AppState) => void,
 ): void {
-  logEvent('tengu_transcript_view_exit', {})
+  logTeammateViewEvent('tengu_transcript_view_exit')
   setAppState(prev => {
     const id = prev.viewingAgentTaskId
     const cleared = {

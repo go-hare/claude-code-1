@@ -22,45 +22,7 @@ export * from './coreTypes.generated.js'
 export type { NonNullableUsage } from './sdkUtilityTypes.js'
 
 // Const arrays for runtime usage
-export const HOOK_EVENTS = [
-  'PreToolUse',
-  'PostToolUse',
-  'PostToolUseFailure',
-  // densable 2.1.289 Acn / YH — after PostToolUseFailure
-  'PostToolBatch',
-  'Notification',
-  'UserPromptSubmit',
-  // densable 2.1.289 Ze / QH — after UserPromptSubmit
-  'UserPromptExpansion',
-  'SessionStart',
-  'SessionEnd',
-  'Stop',
-  'StopFailure',
-  'SubagentStart',
-  'SubagentStop',
-  'PreCompact',
-  'PostCompact',
-  // densable 2.1.251 #1 — mBn registry keys, after PostCompact
-  'PreModelSwitch',
-  'PostModelSwitch',
-  'PermissionRequest',
-  'PermissionDenied',
-  'Setup',
-  'TeammateIdle',
-  'TaskCreated',
-  'TaskCompleted',
-  'Elicitation',
-  'ElicitationResult',
-  'ConfigChange',
-  'WorktreeCreate',
-  'WorktreeRemove',
-  'InstructionsLoaded',
-  'CwdChanged',
-  'FileChanged',
-  // densable 2.1.219 #3
-  'DirectoryAdded',
-  'MessageDisplay',
-] as const
+export { HOOK_EVENTS } from '../../types/hookEvents.js'
 
 export const EXIT_REASONS = [
   'clear',

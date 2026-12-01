@@ -5,9 +5,9 @@ import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 
 mock.module('src/utils/auth.js', authMock)
 
-const realDesignOauth = await import('src/cli/handlers/designOauth.js')
+const realDesignOauth = await import('src/services/oauth/designOauthCore.js')
 const designOauthSnap = snapshotModuleExports(realDesignOauth)
-mock.module('src/cli/handlers/designOauth.js', () => ({
+mock.module('src/services/oauth/designOauthCore.js', () => ({
   ...designOauthSnap,
   readDesignOauth: async () => ({
     accessToken: 'design-token-secret',
@@ -35,7 +35,7 @@ beforeAll(() => {
 afterAll(() => {
   axiosHandle.useStubs = false
   mock.module('src/utils/auth.js', restoreAuthMock)
-  mock.module('src/cli/handlers/designOauth.js', () => ({
+  mock.module('src/services/oauth/designOauthCore.js', () => ({
     ...designOauthSnap,
   }))
 })

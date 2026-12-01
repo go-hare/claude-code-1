@@ -101,10 +101,13 @@ describe('Wave 326 Group 4B — Git / PR / Notebook / Output / UI', () => {
     expect(helpSrc).toContain('HELP_COLUMN_PADDING_RIGHT = 2')
     expect(helpSrc).toContain('paddingRight={HELP_COLUMN_PADDING_RIGHT}')
 
-    const zxtSrc = readFileSync(
-      join(ROOT, 'src/components/Spinner/leftoverZxt.tsx'),
-      'utf8',
-    )
+    const zxtSrc = [
+      readFileSync(
+        join(ROOT, 'src/components/Spinner/leftoverZxt.tsx'),
+        'utf8',
+      ),
+      readFileSync(join(ROOT, 'src/utils/leftoverZxtCore.tsx'), 'utf8'),
+    ].join('\n')
     expect(zxtSrc).toContain('retrying…')
     // Official 2.1.328 `b2t` lowercases "retrying in …"
     expect(zxtSrc).toContain('retrying in')

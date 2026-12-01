@@ -49,6 +49,18 @@ import { isObserverAgentTask } from '../tasks/LocalAgentTask/LocalAgentTask.js'
 import type { TaskState } from '../tasks/types.js'
 import { getBootstrapSession, RootSessionSlot } from '../utils/sessionHost.js'
 import type { AppState, SessionAppState, UIAppState } from './AppStateStore.js'
+import {
+  getMcpRootsListChangedNotifier,
+  type McpRootsClientConnection,
+  type McpRootsListChangedNotifier,
+  registerMcpRootsListChangedNotifier,
+} from './mcpRootsNotifier.js'
+
+export {
+  registerMcpRootsListChangedNotifier,
+  type McpRootsClientConnection,
+  type McpRootsListChangedNotifier,
+}
 
 /**
  * densable 2.1.211 Kw / 2.1.289 yg — live background membership for stream
@@ -484,32 +496,12 @@ function additionalWorkingDirKeysChanged(
  * roots change.
  */
 function notifyMcpRootsListChangedForState(state: AppState): void {
-  try {
-    const mcpClientMod =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../services/mcp/client.js') as {
-        notifyMcpRootsListChanged?: (
-          extraConnections?: ReadonlyArray<{
-            type: string
-            name?: string
-            client?: { sendRootsListChanged?: () => Promise<void> }
-          }>,
-        ) => void
-      }
-    if (typeof mcpClientMod.notifyMcpRootsListChanged === 'function') {
-      mcpClientMod.notifyMcpRootsListChanged(
-        state.mcp?.clients as
-          | ReadonlyArray<{
-              type: string
-              name?: string
-              client?: { sendRootsListChanged?: () => Promise<void> }
-            }>
-          | undefined,
-      )
-      return
-    }
-  } catch {
-    // fall through to AppState connected MCP clients
+  const notifier = getMcpRootsListChangedNotifier()
+  if (notifier) {
+    notifier(
+      state.mcp?.clients as ReadonlyArray<McpRootsClientConnection> | undefined,
+    )
+    return
   }
   const clients = state.mcp?.clients
   if (!Array.isArray(clients)) return

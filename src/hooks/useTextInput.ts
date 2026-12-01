@@ -2,7 +2,7 @@ import { isInputModeCharacter } from 'src/components/PromptInput/inputModes.js'
 import { useNotifications } from 'src/context/notifications.js'
 import { useEffect, useRef } from 'react'
 import stripAnsi from 'strip-ansi'
-import { markBackslashReturnUsed } from '../commands/terminalSetup/terminalSetup.js'
+import { markBackslashReturnUsed } from '../utils/terminalSetupCheck.js'
 import { addToHistory } from '../history.js'
 import type { InputEvent, Key } from '@anthropic/ink'
 import type {

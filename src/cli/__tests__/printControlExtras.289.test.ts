@@ -276,10 +276,13 @@ describe('densable 2.1.289 print extras unique English', () => {
     ])
     expect(reminted[0]).toContain('<event nonce="')
     expect(reminted[0]).not.toContain('nonce="abc"')
-    const extras = readFileSync(
-      join(import.meta.dir, '../printControlExtras.ts'),
-      'utf8',
-    )
+    const extras = [
+      readFileSync(join(import.meta.dir, '../printControlExtras.ts'), 'utf8'),
+      readFileSync(
+        join(import.meta.dir, '../../utils/printControlState.ts'),
+        'utf8',
+      ),
+    ].join('\n')
     expect(extras).not.toContain('export class Rl')
     expect(extras).not.toContain('export type pollEmptyDispatch')
     const print = readModuleTree(
@@ -534,10 +537,13 @@ describe('densable 2.1.289 print extras unique English', () => {
     expect(queued[0]?.pollEvent?.envelope).toBe(queued[0]?.value)
     expect(queued[0]?.pollEvent?.envelope).toContain('tick')
     expect(queued[0]?.pollEvent?.envelope).toContain('<event nonce="')
-    const extrasSrc = readFileSync(
-      join(import.meta.dir, '../printControlExtras.ts'),
-      'utf8',
-    )
+    const extrasSrc = [
+      readFileSync(join(import.meta.dir, '../printControlExtras.ts'), 'utf8'),
+      readFileSync(
+        join(import.meta.dir, '../../utils/printControlState.ts'),
+        'utf8',
+      ),
+    ].join('\n')
     const printSrc = readModuleTree(
       join(import.meta.dir, '../print.ts'),
       join(import.meta.dir, '../print'),

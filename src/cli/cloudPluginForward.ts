@@ -9,6 +9,9 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../services/analytics/index.js'
+import { isCloudPluginForwardingOptedOut } from '../utils/cloudPluginForwardCore.js'
+
+export { isCloudPluginForwardingOptedOut }
 
 /** gold `FQn` */
 const CLOUD_PLUGIN_CONSENT_PIN_TIMEOUT_MS = 5000
@@ -73,14 +76,6 @@ const defaultCloudPluginConsentClock: CloudPluginConsentClock = {
 /** gold `re(g, 200)` — length cap on admission copy */
 function truncateAdmissionMessage(text: string, max = 200): string {
   return text.length > max ? text.slice(0, max) : text
-}
-
-/**
- * gold `ln` optedOut seam:
- * `()=>Boolean(a.CLAUDE_CODE_DISABLE_PLUGIN_FORWARDING)`
- */
-export function isCloudPluginForwardingOptedOut(): boolean {
-  return Boolean(process.env.CLAUDE_CODE_DISABLE_PLUGIN_FORWARDING)
 }
 
 /**

@@ -25,7 +25,7 @@ import {
   DEFAULT_GRANT_FLAGS,
   type ScreenshotDims,
 } from '@ant/computer-use-mcp';
-import { computerUseApprovalSpec } from '../../dialog/specs/jsuKinds.js';
+import { computerUseApprovalSpec } from '../dialogJsuKinds.js';
 import { getSessionId } from '../../bootstrap/state.js';
 import type { Tool, ToolUseContext } from '../../Tool.js';
 import { logForDebugging } from '../debug.js';

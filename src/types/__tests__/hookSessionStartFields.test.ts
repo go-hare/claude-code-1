@@ -2,7 +2,7 @@
  * Official 2.1.x: SessionStart reloadSkills/sessionTitle and UPS sessionTitle schema.
  */
 import { describe, expect, test } from 'bun:test'
-import { hookJSONOutputSchema } from '../hooks.js'
+import { hookJSONOutputSchema } from '../../utils/hooks/hookSchemas.js'
 
 describe('SessionStart hookSpecificOutput schema', () => {
   test('accepts reloadSkills and sessionTitle', () => {

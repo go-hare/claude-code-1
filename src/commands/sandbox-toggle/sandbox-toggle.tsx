@@ -2,7 +2,7 @@ import { relative } from 'path';
 import React from 'react';
 import { color } from '@anthropic/ink';
 import { getCwdState } from '../../bootstrap/state.js';
-import { runSandboxInstallAsync } from '../../cli/handlers/sandbox.js';
+import { runSandboxInstallAsync } from '../../utils/sandboxInstall.js';
 import { formatSandboxSaveResult, SandboxSettings } from '../../components/sandbox/SandboxSettings.js';
 import type { CommandResultDisplay } from '../../types/command.js';
 import { getPlatform } from '../../utils/platform.js';

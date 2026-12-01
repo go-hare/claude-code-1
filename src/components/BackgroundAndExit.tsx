@@ -23,8 +23,8 @@ import {
   deriveBackgroundSeed,
   formatBgHints,
   type BackgroundSeedMessage,
-} from '../cli/bg/helpers.js';
-import { settleBackgroundSeedName } from '../cli/bg/jobNameSettle.js';
+} from '../utils/bgSessionHelpers.js';
+import { settleBackgroundSeedName } from '../utils/bgJobNameSettle.js';
 import { getOriginalCwd, getSessionId, isSessionPersistenceDisabled } from '../bootstrap/state.js';
 import { requestBgDetach } from '../daemon/rendezvousServer.js';
 import { logEvent } from '../services/analytics/index.js';

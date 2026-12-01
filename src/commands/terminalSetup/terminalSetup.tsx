@@ -28,6 +28,9 @@ import { addItemToJSONCArray, safeParseJSONC } from '../../utils/json.js';
 import { logError } from '../../utils/log.js';
 import { getPlatform } from '../../utils/platform.js';
 import { jsonParse, jsonStringify } from '../../utils/slowOperations.js';
+import { markBackslashReturnUsed, shouldOfferTerminalSetup } from '../../utils/terminalSetupCheck.js';
+
+export { markBackslashReturnUsed, shouldOfferTerminalSetup };
 
 const EOL = '\n';
 
@@ -250,20 +253,6 @@ function formatPathLink(filePath: string): string {
   return `\x1b]8;;${fileUrl}\x07${filePath}\x1b]8;;\x07`;
 }
 
-export function shouldOfferTerminalSetup(): boolean {
-  // iTerm2, WezTerm, Ghostty, Kitty, and Warp natively support CSI u / Kitty
-  // keyboard protocol, which Claude Code already parses. No setup needed for
-  // these terminals.
-  return (
-    (platform() === 'darwin' && env.terminal === 'Apple_Terminal') ||
-    env.terminal === 'vscode' ||
-    env.terminal === 'cursor' ||
-    env.terminal === 'windsurf' ||
-    env.terminal === 'alacritty' ||
-    env.terminal === 'zed'
-  );
-}
-
 export async function setupTerminal(theme: ThemeName): Promise<string> {
   let result = '';
 
@@ -317,16 +306,6 @@ export function isShiftEnterKeyBindingInstalled(): boolean {
 
 export function hasUsedBackslashReturn(): boolean {
   return getGlobalConfig().hasUsedBackslashReturn === true;
-}
-
-export function markBackslashReturnUsed(): void {
-  const config = getGlobalConfig();
-  if (!config.hasUsedBackslashReturn) {
-    saveGlobalConfig(current => ({
-      ...current,
-      hasUsedBackslashReturn: true,
-    }));
-  }
 }
 
 export async function call(

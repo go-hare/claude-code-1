@@ -21,7 +21,7 @@ import type { ToolUseContext, Tool } from '../../Tool.js'
 import {
   chromeInstallSetupSpec,
   chromeInstallUpsellSpec,
-} from '../../dialog/specs/jsuKinds.js'
+} from '../dialogJsuKinds.js'
 import type { AppState } from '../../state/AppStateStore.js'
 import type { Command } from '../../types/command.js'
 import {

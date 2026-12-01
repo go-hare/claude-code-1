@@ -27,10 +27,13 @@ describe('densable 2.1.228 #15 SpinnerAnimationRow retry vs compact', () => {
 
   test('stalled retry copy and error retry copy both present', () => {
     expect(src).toContain('leftoverZxt({ status: retryStatus, columns })')
-    const zxt = readFileSync(
-      join(import.meta.dir, '../leftoverZxt.tsx'),
-      'utf8',
-    )
+    const zxt = [
+      readFileSync(join(import.meta.dir, '../leftoverZxt.tsx'), 'utf8'),
+      readFileSync(
+        join(import.meta.dir, '../../../utils/leftoverZxtCore.tsx'),
+        'utf8',
+      ),
+    ].join('\n')
     expect(zxt).toContain("t.kind === 'stalled'")
     expect(zxt).toContain('will retry in')
     expect(zxt).toContain('check your network')

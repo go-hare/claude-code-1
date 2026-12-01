@@ -2069,7 +2069,7 @@ export function getOrgNewArtifactCreateNotice(): string | null {
     }
     const { leftoverPolicyLimitsHost } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('src/cli/leftoverTulip.js') as typeof import('src/cli/leftoverTulip.js')
+      require('src/utils/policyLimitsCore.js') as typeof import('src/utils/policyLimitsCore.js')
     const hostCache = leftoverPolicyLimitsHost().sessionCache as
       | { artifact_create_notice?: { text?: unknown } | null }
       | null

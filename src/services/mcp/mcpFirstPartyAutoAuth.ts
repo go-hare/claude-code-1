@@ -98,7 +98,7 @@ export function isFirstPartyApiProvider(): boolean {
 export async function hasDesignOauthCredential(
   credentials?: unknown,
 ): Promise<boolean> {
-  const { readDesignOauth } = await import('../../cli/handlers/designOauth.js')
+  const { readDesignOauth } = await import('../oauth/designOauthCore.js')
   const slot = await readDesignOauth(credentials)
   return !!slot?.accessToken
 }
@@ -139,9 +139,7 @@ async function resolveFirstPartyMcpBearer(
       return undefined
     }
     const { resolveDesignAccessToken } = await import('../designConsent.js')
-    const { readDesignOauth } = await import(
-      '../../cli/handlers/designOauth.js'
-    )
+    const { readDesignOauth } = await import('../oauth/designOauthCore.js')
     const token = await resolveDesignAccessToken()
     if (!token) return undefined
     const login = getClaudeAIOAuthTokens()
