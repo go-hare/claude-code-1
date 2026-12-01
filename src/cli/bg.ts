@@ -1,18 +1,21 @@
 import { feature } from 'bun:bundle'
-import { readdir, readFile, unlink } from 'fs/promises'
+import { unlink } from 'fs/promises'
 import { join } from 'path'
 import { randomUUID } from 'crypto'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../services/analytics/index.js'
 import { logEventAsync } from '../services/analytics/index.js'
 import { getDispatcherAccountFromOauthToken } from '../utils/auth.js'
 import { dispatcherReattachEnv } from '../utils/bgDispatcherAccount.js'
+import {
+  getSessionsDir,
+  listLiveSessions,
+  type SessionEntry,
+} from '../utils/bgSessionHelpers.js'
 import { tryProcessCwd } from '../utils/cachePaths.js'
 import { getClaudeConfigHomeDir } from '../utils/envUtils.js'
 import { isProcessRunning } from '../utils/genericProcessUtils.js'
 import { rewriteAddDirForBgWorktree } from '../utils/permissions/permissionSetup.js'
-import { jsonParse } from '../utils/slowOperations.js'
 import { selectEngine } from './bg/engines/index.js'
-import type { SessionEntry } from './bg/engine.js'
 import {
   formatBgHints,
   shouldOpenAgentsViewOnDetach,
@@ -355,42 +358,10 @@ export function mayDispatchSubcommand(
   return false
 }
 
-export type { SessionEntry } from './bg/engine.js'
-
-function getSessionsDir(): string {
-  return join(getClaudeConfigHomeDir(), 'sessions')
-}
-
-export async function listLiveSessions(): Promise<SessionEntry[]> {
-  const dir = getSessionsDir()
-  let files: string[]
-  try {
-    files = await readdir(dir)
-  } catch {
-    return []
-  }
-
-  const sessions: SessionEntry[] = []
-  for (const file of files) {
-    if (!/^\d+\.json$/.test(file)) continue
-    const pid = parseInt(file.slice(0, -5), 10)
-
-    if (!isProcessRunning(pid)) {
-      void unlink(join(dir, file)).catch(() => {})
-      continue
-    }
-
-    try {
-      const raw = await readFile(join(dir, file), 'utf-8')
-      const entry = jsonParse(raw) as SessionEntry
-      sessions.push(entry)
-    } catch {
-      // Corrupt file — skip
-    }
-  }
-
-  return sessions
-}
+export {
+  listLiveSessions,
+  type SessionEntry,
+} from '../utils/bgSessionHelpers.js'
 
 export function findSession(
   sessions: SessionEntry[],

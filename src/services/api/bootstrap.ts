@@ -189,7 +189,7 @@ async function fetchBootstrapDataBody(): Promise<void> {
     try {
       const { mergeLoadedClientDataInto } =
         // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../../cli/clientDataUrl.js') as typeof import('../../cli/clientDataUrl.js')
+        require('../../utils/clientDataUrlCore.js') as typeof import('../../utils/clientDataUrlCore.js')
       clientData = mergeLoadedClientDataInto(clientData)
     } catch {
       // isolation — optional

@@ -9,7 +9,7 @@ import type {
 } from '@anthropic-ai/sdk/resources/index.mjs'
 import { TASK_STOP_TOOL_NAME } from 'src/tools/TaskStopTool/prompt.js'
 import { isDeepStrictEqual } from 'util'
-import { getCurrentStructuredIO } from '../../../cli/structuredIO.js'
+import { getCurrentStructuredIO } from '../../../utils/structuredIOState.js'
 import type { CanUseToolFn } from '../../../hooks/useCanUseTool.js'
 import type { Tool, ToolUseContext } from '../../../Tool.js'
 import type { AssistantMessage, UserMessage } from '../../../types/message.js'

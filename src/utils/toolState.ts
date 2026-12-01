@@ -408,7 +408,7 @@ export function createSessionRemoteToolTransport(
         probe: async () => {
           if (opts.signal.aborted) return 'cancelled'
           const { getCurrentStructuredIO } =
-            require('../cli/structuredIO.js') as typeof import('../cli/structuredIO.js')
+            require('./structuredIOState.js') as typeof import('./structuredIOState.js')
           const io = getCurrentStructuredIO()
           if (!io?.requestRemoteToolsProbe) return 'unsent'
           const answer = await io.requestRemoteToolsProbe({
@@ -438,7 +438,7 @@ export function createSessionRemoteToolTransport(
         rebind: () => lifecycle?.rebind(),
         send: request => {
           const { getCurrentStructuredIO } =
-            require('../cli/structuredIO.js') as typeof import('../cli/structuredIO.js')
+            require('./structuredIOState.js') as typeof import('./structuredIOState.js')
           return (
             getCurrentStructuredIO()?.requestRemoteToolCall(request) ??
             Promise.resolve(undefined)

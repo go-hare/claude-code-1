@@ -11,8 +11,29 @@ import { createHash, createPublicKey } from 'crypto'
 import { mkdir, open, readFile } from 'fs/promises'
 import { join, resolve } from 'path'
 import { fileURLToPath } from 'url'
-import { stripVTControlCharacters } from 'util'
 import { z } from 'zod/v4'
+import {
+  type ClientDataDocument,
+  type ClientDataEntry,
+  type ClientDataFailure,
+  type ClientDataUrlHostState,
+  type HostedFetchFn,
+  type HostedFetchResult,
+  type PublishedCatalogFloorMark,
+  clientDataForModel,
+  coverClientDataDocument,
+  describeLoadedClientDataStatus,
+  getClientDataUrlHostState,
+  getEffectiveLoadedClientDataDocument,
+  getLoadedClientDataDocument,
+  mergeLoadedClientDataInto,
+  readMergedClientData,
+  resetClientDataUrlStateForTests,
+  setClientDataHostedFetchForTests,
+  setClientDataVersionFloorForTests,
+  setLoadedClientDataDocumentForTests,
+  sessionModel,
+} from '../utils/clientDataUrlCore.js'
 import { logForDebugging } from '../utils/debug.js'
 import { classifyAxiosError, isENOENT } from '../utils/errors.js'
 import { getClaudeConfigHomeDir, isEnvDefinedFalsy } from '../utils/envUtils.js'
@@ -22,10 +43,6 @@ import { logError } from '../utils/log.js'
 import { getAPIProvider, type APIProvider } from '../utils/model/providers.js'
 import {
   getActiveSessionFromAls,
-  getBootstrapSessionHost,
-  hasActiveSessionAls,
-  HostSlot,
-  ofDefaultHost,
   runWithSession,
 } from '../utils/sessionHost.js'
 import { jsonStringify } from '../utils/slowOperations.js'
@@ -34,6 +51,23 @@ import {
   CLIENT_DATA_URL_ERROR_PREFIX,
   CLIENT_DATA_URL_ERROR_SUFFIX,
 } from './leftoverCliFlags.js'
+
+export {
+  type ClientDataDocument,
+  type ClientDataEntry,
+  type ClientDataFailure,
+  type HostedFetchFn,
+  clientDataForModel,
+  coverClientDataDocument,
+  describeLoadedClientDataStatus,
+  getLoadedClientDataDocument,
+  mergeLoadedClientDataInto,
+  readMergedClientData,
+  resetClientDataUrlStateForTests,
+  setClientDataHostedFetchForTests,
+  setClientDataVersionFloorForTests,
+  setLoadedClientDataDocumentForTests,
+}
 
 const SIGNING_CONTEXT_PREFIX = 'claude-code-client-data-v1\0'
 const PATHNAME_RE = /^\/[A-Za-z0-9_./-]{1,300}$/
@@ -62,39 +96,6 @@ export const CLIENT_DATA_COMPILED_ROOTS: readonly {
   },
 ]
 
-export type ClientDataFailure =
-  | 'invalid_url'
-  | 'remote_session'
-  | 'third_party_provider'
-  | 'policy_denied'
-  | 'not_found'
-  | 'http_status'
-  | 'timeout'
-  | 'network'
-  | 'read_failed'
-  | 'too_large'
-  | 'unsigned'
-  | 'sidecar_invalid'
-  | 'bad_signature'
-  | 'parse_failed'
-  | 'unknown_key'
-  | 'key_unusable'
-  | 'unsupported_schema'
-  | 'replayed_version'
-  | 'exception'
-
-export type ClientDataEntry = {
-  pattern: RegExp
-  clientData: Record<string, unknown>
-}
-
-export type ClientDataDocument = {
-  version: number
-  entries: ClientDataEntry[]
-  /** gold cet `r.issued_at` — optional on the signed JSON. */
-  issued_at?: string
-}
-
 export type ClientDataUrlSource = {
   url: string
   signingContext: string
@@ -106,26 +107,6 @@ export type ClientDataUrlResolution =
   | { kind: 'unset' }
   | { kind: 'invalid_url' }
   | { kind: 'ok'; source: ClientDataUrlSource }
-
-type HostedFetchResult =
-  | {
-      status: 'ok'
-      documentBytes: Uint8Array
-      sidecar: unknown
-      hasSidecar: boolean
-      sidecarHttpStatus: number | undefined
-      httpStatus: number | undefined
-    }
-  | {
-      status: 'error'
-      reason: ClientDataFailure
-      httpStatus?: number
-    }
-
-export type HostedFetchFn = (args: {
-  url: string
-  sidecarUrl: string
-}) => Promise<HostedFetchResult>
 
 const documentSchema = lazySchema(() =>
   z
@@ -163,44 +144,9 @@ const PUBLISHED_FLOOR_SCHEMA_VERSION = 1
 const PUBLISHED_FLOOR_MAX_SOURCES = 32
 const PUBLISHED_FLOOR_MAX_BYTES = 65536
 
-type PublishedCatalogFloorMark = {
-  version: number
-  issuedAt: string
-  recordedAt: number
-}
-
-type ClientDataUrlHostState = {
-  /** `undefined` = inherit process-default host; `null` = explicitly cleared in isolated host */
-  loadedDocument: ClientDataDocument | null | undefined
-  hostedFetchOverride: HostedFetchFn | undefined
-  publishedCatalogFloorMarks: Map<string, PublishedCatalogFloorMark>
-  publishedCatalogFloorRead: Promise<void> | undefined
-}
-
-const clientDataUrlHostSlot = new HostSlot<ClientDataUrlHostState>(() => ({
-  loadedDocument: undefined,
-  hostedFetchOverride: undefined,
-  publishedCatalogFloorMarks: new Map(),
-  publishedCatalogFloorRead: undefined,
-}))
-
 // Process-global per-floor-file write queue so concurrent ALS hosts targeting
 // the same published-floor.json serialize read-merge-write without losing marks.
 const publishedCatalogFloorWritesByPath = new Map<string, Promise<void>>()
-
-function getClientDataUrlHostState(): ClientDataUrlHostState {
-  return clientDataUrlHostSlot.of(getBootstrapSessionHost())
-}
-
-function getEffectiveLoadedClientDataDocument():
-  | ClientDataDocument
-  | undefined {
-  const local = clientDataUrlHostSlot.peek(getBootstrapSessionHost())
-  if (local !== undefined && local.loadedDocument !== undefined) {
-    return local.loadedDocument ?? undefined
-  }
-  return ofDefaultHost(clientDataUrlHostSlot).loadedDocument ?? undefined
-}
 
 const publishedFloorFileSchema = lazySchema(() =>
   z.object({
@@ -215,42 +161,6 @@ const publishedFloorFileSchema = lazySchema(() =>
     ),
   }),
 )
-
-export function resetClientDataUrlStateForTests(): void {
-  const hostState = getClientDataUrlHostState()
-  hostState.loadedDocument = hasActiveSessionAls() ? null : undefined
-  hostState.hostedFetchOverride = undefined
-  hostState.publishedCatalogFloorMarks.clear()
-  hostState.publishedCatalogFloorRead = undefined
-}
-
-export function setClientDataHostedFetchForTests(
-  fetchFn: HostedFetchFn | undefined,
-): void {
-  getClientDataUrlHostState().hostedFetchOverride = fetchFn
-}
-
-export function getLoadedClientDataDocument(): ClientDataDocument | undefined {
-  return getEffectiveLoadedClientDataDocument()
-}
-
-export function setLoadedClientDataDocumentForTests(
-  document: ClientDataDocument | undefined,
-): void {
-  getClientDataUrlHostState().loadedDocument =
-    document ?? (hasActiveSessionAls() ? null : undefined)
-}
-
-export function setClientDataVersionFloorForTests(
-  cacheKey: string,
-  version: number,
-): void {
-  getClientDataUrlHostState().publishedCatalogFloorMarks.set(cacheKey, {
-    version,
-    issuedAt: '',
-    recordedAt: 0,
-  })
-}
 
 /** gold `Tx()` + `Ydr` — `~/.claude/cache/model-catalog/published-floor.json`. */
 export function getPublishedCatalogFloorPath(): string {
@@ -432,13 +342,6 @@ function signingContextFor(pathname: string): string {
   return `${SIGNING_CONTEXT_PREFIX}${pathname}\0`
 }
 
-const CONTROL_OR_FORMAT_RE = /[\p{Cc}\p{Cf}\u2028\u2029]+/gu
-
-function sanitizeClientDataText(value: string): string {
-  // gold `An` @175826587: replace Cc/Cf/LS/PS with space
-  return stripVTControlCharacters(value).replace(CONTROL_OR_FORMAT_RE, ' ')
-}
-
 export function formatClientDataUrlError(detail: string): string {
   return `${CLIENT_DATA_URL_ERROR_PREFIX}${detail}${CLIENT_DATA_URL_ERROR_SUFFIX}`
 }
@@ -559,91 +462,6 @@ export function parseClientDataDocument(
       ...(typeof issuedAt === 'string' ? { issued_at: issuedAt } : {}),
     },
   }
-}
-
-export function clientDataForModel(
-  document: ClientDataDocument,
-  model: string,
-): Record<string, unknown> | null {
-  return (
-    document.entries.find(entry => entry.pattern.test(model))?.clientData ??
-    null
-  )
-}
-
-function coveredPatternsLabel(document: ClientDataDocument): string {
-  return sanitizeClientDataText(
-    document.entries.map(entry => entry.pattern.source).join(', '),
-  )
-}
-
-function sessionModel(): string {
-  const { getMainLoopModel } =
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    require('../utils/model/model.js') as typeof import('../utils/model/model.js')
-  return getMainLoopModel()
-}
-
-export function coverClientDataDocument(
-  document: ClientDataDocument,
-  model: string,
-): string | undefined {
-  if (clientDataForModel(document, model) !== null) return
-  const patterns = coveredPatternsLabel(document)
-  if (patterns === '') {
-    return 'the document covers no models; it has been switched off'
-  }
-  return `the document covers models matching ${patterns}, and this session runs ${sanitizeClientDataText(model)}; pass the matching --model`
-}
-
-/**
- * gold `Iso` @190505174 — merge signed document client_data for this model
- * over bootstrap/settings client_data. Returns `base` unchanged when the
- * document is missing or does not cover the model.
- */
-export function mergeLoadedClientDataInto(
-  base: Record<string, unknown> | null | undefined,
-  model: string = sessionModel(),
-): Record<string, unknown> | null | undefined {
-  const loadedDocument = getEffectiveLoadedClientDataDocument()
-  if (loadedDocument === undefined) return base
-  const extra = clientDataForModel(loadedDocument, model)
-  if (extra === null) return base
-  return { ...(base ?? {}), ...extra }
-}
-
-/** gold `t$r` after QFr — bootstrap cache merged with Iso document. */
-export function readMergedClientData(
-  model: string = sessionModel(),
-): Record<string, unknown> | null | undefined {
-  let base: Record<string, unknown> | null | undefined
-  try {
-    const { getGlobalConfig } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../utils/config.js') as typeof import('../utils/config.js')
-    const cache = getGlobalConfig().clientDataCache
-    base =
-      cache && typeof cache === 'object'
-        ? (cache as Record<string, unknown>)
-        : cache
-  } catch {
-    base = null
-  }
-  return mergeLoadedClientDataInto(base, model)
-}
-
-/**
- * gold `Hso` @190505288 — `/status` "Client data" value, or undefined
- * when no document is loaded.
- */
-export function describeLoadedClientDataStatus(
-  model: string = sessionModel(),
-): string | undefined {
-  const loadedDocument = getEffectiveLoadedClientDataDocument()
-  if (loadedDocument === undefined) return
-  return clientDataForModel(loadedDocument, model) !== null
-    ? `applied to ${sanitizeClientDataText(model)} (document v${loadedDocument.version})`
-    : `loaded, not applied to ${sanitizeClientDataText(model)}: it covers models matching ${coveredPatternsLabel(loadedDocument)}`
 }
 
 function toBytes(data: unknown): Uint8Array {

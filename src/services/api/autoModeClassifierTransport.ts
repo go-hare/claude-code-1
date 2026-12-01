@@ -7,7 +7,7 @@
  */
 import { feature } from 'bun:bundle'
 
-import { leftoverTaintsInclude } from '../../cli/leftoverTulip.js'
+import { leftoverTaintsInclude } from '../../utils/policyLimitsCore.js'
 import { DANGEROUS_TOOL_USE_BETA_HEADER } from '../../constants/betas.js'
 import type { PermissionMode } from '../../types/permissions.js'
 import {

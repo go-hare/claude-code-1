@@ -5,7 +5,10 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 
-const src = readFileSync(join(import.meta.dir, '../violinWood.ts'), 'utf8')
+const src = [
+  readFileSync(join(import.meta.dir, '../violinWood.ts'), 'utf8'),
+  readFileSync(join(import.meta.dir, '../../utils/violinWoodCore.ts'), 'utf8'),
+].join('\n')
 
 describe('violinWood 283 Wd / es', () => {
   test('source-locks gold GB twins, remote_desktop pegbox AND, catch→false', () => {

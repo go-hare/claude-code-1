@@ -73,7 +73,13 @@ const {
   unspecifiedToolHostAttestationBag,
 } = await import('../leftoverTulip.js')
 
-const src = readFileSync(join(import.meta.dir, '../leftoverTulip.ts'), 'utf8')
+const src = [
+  readFileSync(join(import.meta.dir, '../leftoverTulip.ts'), 'utf8'),
+  readFileSync(
+    join(import.meta.dir, '../../utils/policyLimitsCore.ts'),
+    'utf8',
+  ),
+].join('\n')
 
 let restoreAnalytics: (() => void) | undefined
 beforeEach(() => {

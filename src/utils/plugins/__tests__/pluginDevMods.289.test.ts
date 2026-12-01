@@ -177,10 +177,10 @@ describe('densable 2.1.289 plugin_dev_mods', () => {
     expect(health).toContain("'drain',\n  'materialize',\n  'adopt',\n]")
     expect(health).not.toContain("'append',\n  'dev_mods'")
 
-    const tulipSrc = readFileSync(
-      join(root, 'src/cli/leftoverTulip.ts'),
-      'utf8',
-    )
+    const tulipSrc = [
+      readFileSync(join(root, 'src/cli/leftoverTulip.ts'), 'utf8'),
+      readFileSync(join(root, 'src/utils/policyLimitsCore.ts'), 'utf8'),
+    ].join('\n')
     expect(tulipSrc).toContain('leftoverRegisterPolicyLimitsVerdict')
     expect(tulipSrc).toContain('function leftoverCer')
     expect(tulipSrc).toContain('complianceTaintsSettled: leftoverCer')
@@ -279,8 +279,9 @@ describe('densable 2.1.289 plugin_dev_mods', () => {
     )
     expect(hooks).toContain('leftoverDevModsCatchUpSlot')
 
-    const tulip = readFileSync(join(root, 'src/cli/leftoverTulip.ts'), 'utf8')
-    expect(tulip).toContain('leftoverComplianceTaintsSettled')
+    expect(tulipSrc).toContain(
+      'export function leftoverComplianceTaintsSettled',
+    )
 
     const query = readFileSync(join(root, 'src/query.ts'), 'utf8')
     const queryTurnHelpers = readFileSync(

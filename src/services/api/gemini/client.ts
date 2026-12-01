@@ -1,4 +1,4 @@
-import { parseSSEFrames } from 'src/cli/transports/SSETransport.js'
+import { parseSSEFrames } from 'src/utils/sseParser.js'
 import { errorMessage } from 'src/utils/errors.js'
 import { getProxyFetchOptions } from 'src/utils/proxy.js'
 import type {

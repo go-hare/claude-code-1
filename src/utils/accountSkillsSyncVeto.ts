@@ -12,7 +12,7 @@ import { join } from 'path'
 import {
   leftoverPolicyLimitsHost,
   type PolicyLimitsHostCache,
-} from '../cli/leftoverTulip.js'
+} from './policyLimitsCore.js'
 import { getErrnoCode } from './errors.js'
 import { logForDebugging } from './debug.js'
 import { resolveSyncReuseWithinMs } from './residualFinalEnvGates.js'

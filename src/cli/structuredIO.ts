@@ -43,7 +43,12 @@ import { createCombinedAbortSignal } from 'src/utils/combinedAbortSignal.js'
 import { stampIdLessAssistantEntry } from 'src/utils/conversationRecovery.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { logForDiagnosticsNoPII } from 'src/utils/diagLogs.js'
-import { getBootstrapSessionHost, HostSlot } from 'src/utils/sessionHost.js'
+import {
+  getCurrentStructuredIO as getCurrentStructuredIOState,
+  SANDBOX_NETWORK_ACCESS_TOOL_NAME,
+  setCurrentStructuredIO as setCurrentStructuredIOState,
+  type StructuredIOHandle,
+} from 'src/utils/structuredIOState.js'
 import {
   AbortError,
   ControlStreamClosedError,
@@ -233,12 +238,7 @@ export function tryUnwrapNestedUserMessage(
   }
 }
 
-/**
- * Synthetic tool name used when forwarding sandbox network permission
- * requests via the can_use_tool control_request protocol. SDK hosts
- * see this as a normal tool permission prompt.
- */
-export const SANDBOX_NETWORK_ACCESS_TOOL_NAME = 'SandboxNetworkAccess'
+export { SANDBOX_NETWORK_ACCESS_TOOL_NAME } from 'src/utils/structuredIOState.js'
 
 function serializeDecisionReason(
   reason: PermissionDecisionReason | undefined,
@@ -325,22 +325,16 @@ export function isJsonRpcRequestMessage(message: JSONRPCMessage): boolean {
   return message.id !== null
 }
 
-const structuredIOHostSlot = new HostSlot<{
-  current: StructuredIO | undefined
-}>(() => ({
-  current: undefined,
-}))
-
 /** densable `r` for the live headless stream. prompt.read sends through it. */
 export function setCurrentStructuredIO(io: StructuredIO | undefined): void {
-  structuredIOHostSlot.of(getBootstrapSessionHost()).current = io
+  setCurrentStructuredIOState(io)
 }
 
 export function getCurrentStructuredIO(): StructuredIO | undefined {
-  return structuredIOHostSlot.of(getBootstrapSessionHost()).current
+  return getCurrentStructuredIOState() as StructuredIO | undefined
 }
 
-export class StructuredIO {
+export class StructuredIO implements StructuredIOHandle {
   readonly structuredInput: AsyncGenerator<
     StdinMessage | SDKControlCancelRequest | SDKMessage
   >

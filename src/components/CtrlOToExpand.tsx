@@ -1,10 +1,9 @@
-import chalk from 'chalk';
 import React, { useContext } from 'react';
-import { Text } from '@anthropic/ink';
-import { getShortcutDisplay } from '../keybindings/shortcutFormat.js';
+import { KeyboardShortcutHint, Text } from '@anthropic/ink';
 import { useShortcutDisplay } from '../keybindings/useShortcutDisplay.js';
-import { KeyboardShortcutHint } from '@anthropic/ink';
 import { InVirtualListContext } from './messageActions.js';
+
+export { ctrlOToExpand } from '../utils/ctrlOToExpand.js';
 
 // Context to track if we're inside a sub agent
 // Similar to MessageResponseContext, this helps us avoid showing
@@ -27,9 +26,4 @@ export function CtrlOToExpand(): React.ReactNode {
       <KeyboardShortcutHint shortcut={expandShortcut} action="expand" parens />
     </Text>
   );
-}
-
-export function ctrlOToExpand(): string {
-  const shortcut = getShortcutDisplay('app:toggleTranscript', 'Global', 'ctrl+o');
-  return chalk.dim(`(${shortcut} to expand)`);
 }

@@ -8,7 +8,7 @@ import {
   recoverTrustedDeviceTokenAfterUntrusted,
 } from 'src/bridge/trustedDevice.js'
 import { getOauthConfig } from 'src/constants/oauth.js'
-import { isViolinWoodEnabled } from 'src/cli/violinWood.js'
+import { isViolinWoodEnabled } from '../violinWoodCore.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,

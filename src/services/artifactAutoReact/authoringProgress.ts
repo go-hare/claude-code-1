@@ -14,7 +14,7 @@ import {
   leftoverPolicyLimitsIe,
   leftoverPolicyLimitsRh,
   leftoverTaintsInclude,
-} from '../../cli/leftoverTulip.js'
+} from '../../utils/policyLimitsCore.js'
 import {
   getArtifactSdkDefaultOffReason,
   isArtifactToolDisabled,

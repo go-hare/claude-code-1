@@ -9,7 +9,7 @@
  * densable mrf only collapses in_process_teammate when idle — local_agent isIdle
  * means "waiting on nested Agent" (Yqe D), not panel idle collapse.
  */
-import { isTerminalStatus } from '../components/tasks/taskStatusUtils.js'
+import { isTerminalStatus } from './taskStatusHelpers.js'
 import {
   isInProcessTeammateTask,
   type InProcessTeammateTaskState,

@@ -20,7 +20,7 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../services/analytics/index.js'
-import { readMergedClientData } from '../cli/clientDataUrl.js'
+import { readMergedClientData } from './clientDataUrlCore.js'
 import { logForDebugging } from './debug.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from './envUtils.js'
 import { logError } from './log.js'

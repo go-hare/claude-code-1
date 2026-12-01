@@ -14,7 +14,7 @@ import type { PermissionMode } from '../../types/permissions.js'
 import { isSessionBypassClass } from '../permissions/planBypass.js'
 import { count } from '../array.js'
 import { logForDebugging } from '../debug.js'
-import { SANDBOX_NETWORK_ACCESS_TOOL_NAME } from '../../cli/structuredIO.js'
+import { SANDBOX_NETWORK_ACCESS_TOOL_NAME } from '../structuredIOState.js'
 import {
   classifyYoloAction,
   formatActionForClassifier,

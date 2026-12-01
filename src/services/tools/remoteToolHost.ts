@@ -6,7 +6,7 @@
  */
 
 import { createHash } from 'crypto'
-import { isViolinWoodEnabledSync } from '../../cli/violinWood.js'
+import { isViolinWoodEnabledSync } from '../../utils/violinWoodCore.js'
 import { checkGate_CACHED_OR_BLOCKING } from '../analytics/growthbook.js'
 import {
   getCapturedCcrIngressBase,

@@ -725,7 +725,9 @@ export async function runUiHost(
     )
     if (clients.length > 0) {
       // densable N$t: Promise.any — the first non-empty selection wins.
-      const { getCurrentStructuredIO } = await import('src/cli/structuredIO.js')
+      const { getCurrentStructuredIO } = await import(
+        '../../structuredIOState.js'
+      )
       const io = getCurrentStructuredIO()
       if (io) {
         const first = await Promise.any(
@@ -769,7 +771,9 @@ export async function runUiHost(
     if (typeof surface === 'string' && surface !== 'terminal') {
       // densable vko: the client that named ui_copy on this surface answers.
       const client = attachedClientAnswering('ui_copy', surface)
-      const { getCurrentStructuredIO } = await import('src/cli/structuredIO.js')
+      const { getCurrentStructuredIO } = await import(
+        '../../structuredIOState.js'
+      )
       const copied =
         client !== undefined &&
         (await getCurrentStructuredIO()?.requestUiCopy(

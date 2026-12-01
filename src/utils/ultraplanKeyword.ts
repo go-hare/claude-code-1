@@ -6,7 +6,7 @@ import {
   isPolicyEnforcedOrHintedByRefusedCache,
   leftoverPolicyLimitsDu,
   REQUIRE_TRUSTED_DEVICES,
-} from '../cli/leftoverTulip.js'
+} from './policyLimitsCore.js'
 import { parseReferences } from '../history.js'
 import {
   getFeatureFlagsDisabledEnvVar,

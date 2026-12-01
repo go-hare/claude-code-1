@@ -26,7 +26,7 @@ import {
 } from './monitorStreamNotify.js'
 import { getWebSocketTLSOptions } from './mtls.js'
 import { getWebSocketProxyAgent, getWebSocketProxyUrl } from './proxy.js'
-import { leftoverPolicyLimitsDp } from '../cli/leftoverTulip.js'
+import { leftoverPolicyLimitsDp } from './policyLimitsCore.js'
 import { shouldAllowManagedSandboxDomainsOnly } from './sandbox/sandbox-adapter.js'
 import {
   getSettings_DEPRECATED,

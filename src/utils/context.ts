@@ -1,6 +1,6 @@
 // biome-ignore-all assist/source/organizeImports: ANT-ONLY import markers must not be reordered
 import { CONTEXT_1M_BETA_HEADER } from '../constants/betas.js'
-import { readMergedClientData } from '../cli/clientDataUrl.js'
+import { readMergedClientData } from './clientDataUrlCore.js'
 import { isContext1mBetaRefusedForModel } from './betaRefusals.js'
 import { logForDebugging } from './debug.js'
 import { isEnvTruthy } from './envUtils.js'

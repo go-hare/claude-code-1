@@ -53,7 +53,7 @@ import {
   leftoverPolicyLimitsHost,
   policyLimitsFeatureCopy,
   type PolicyLimitsFetchOutcome,
-} from '../../cli/leftoverTulip.js'
+} from '../../utils/policyLimitsCore.js'
 
 export { isPolicyLimitsEligible }
 

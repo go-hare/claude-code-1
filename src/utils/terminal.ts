@@ -1,6 +1,6 @@
 import chalk from 'chalk'
 import stripAnsi from 'strip-ansi'
-import { ctrlOToExpand } from '../components/CtrlOToExpand.js'
+import { ctrlOToExpand } from './ctrlOToExpand.js'
 import { stringWidth } from '@anthropic/ink'
 import sliceAnsi from './sliceAnsi.js'
 

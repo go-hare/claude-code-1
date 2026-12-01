@@ -7,42 +7,12 @@ import {
   getCachedOverageCreditGrant,
   refreshOverageCreditGrantCache,
 } from '../../services/api/overageCreditGrant.js';
-import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js';
+import { saveGlobalConfig } from '../../utils/config.js';
 import { truncate } from '../../utils/format.js';
+import { isEligibleForOverageCreditGrant, shouldShowOverageCreditUpsell } from '../../utils/upsellEligibility.js';
 import type { FeedConfig } from './Feed.js';
 
-const MAX_IMPRESSIONS = 3;
-
-/**
- * Whether to show the overage credit upsell on any surface.
- *
- * Eligibility comes entirely from the backend GET /overage_credit_grant
- * response — the CLI doesn't replicate tier/threshold/role checks. The
- * backend returns available: false for Team members who aren't admins,
- * so they don't see an upsell they can't act on.
- *
- * isEligibleForOverageCreditGrant — just the backend eligibility. Use for
- *   persistent reference surfaces (/usage) where the info should show
- *   whenever eligible, no impression cap.
- * shouldShowOverageCreditUpsell — adds the 3-impression cap and
- *   hasVisitedExtraUsage dismiss. Use for promotional surfaces
- *   (welcome feed, tips).
- */
-export function isEligibleForOverageCreditGrant(): boolean {
-  const info = getCachedOverageCreditGrant();
-  if (!info || !info.available || info.granted) return false;
-  return formatGrantAmount(info) !== null;
-}
-
-export function shouldShowOverageCreditUpsell(): boolean {
-  if (!isEligibleForOverageCreditGrant()) return false;
-
-  const config = getGlobalConfig();
-  if (config.hasVisitedExtraUsage) return false;
-  if ((config.overageCreditUpsellSeenCount ?? 0) >= MAX_IMPRESSIONS) return false;
-
-  return true;
-}
+export { isEligibleForOverageCreditGrant, shouldShowOverageCreditUpsell };
 
 /**
  * Kick off a background fetch if the cache is empty. Safe to call

@@ -31,7 +31,7 @@ import {
   deriveBackgroundSeed,
   type BackgroundSeed,
   type BackgroundSeedMessage,
-} from '../cli/bg/helpers.js'
+} from './bgSessionHelpers.js'
 import { isBareMode } from './envUtils.js'
 import { logForDebugging } from './debug.js'
 import { errorMessage } from './errors.js'

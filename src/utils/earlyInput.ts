@@ -11,7 +11,7 @@
  * 3. stopCapturingEarlyInput() is called automatically when input is consumed
  */
 
-import { shouldSkipEarlyInputForPipedHelp } from '../cli/promptAfterListOption.js'
+import { shouldSkipEarlyInputForPipedHelp } from './pipedHelpDetection.js'
 import { lastGrapheme } from './intl.js'
 import {
   getActiveSessionFromAls,

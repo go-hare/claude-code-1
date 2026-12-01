@@ -11,7 +11,7 @@ import {
   leftoverPolicyLimitsHost,
   leftoverPolicyLimitsRh,
   policyLimitsFeatureCopy,
-} from '../cli/leftoverTulip.js'
+} from './policyLimitsCore.js'
 import { logForDebugging } from './debug.js'
 import { getErrnoCode, isENOENT } from './errors.js'
 import type { LoopUsageRow } from './loopUsage.js'

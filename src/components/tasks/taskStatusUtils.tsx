@@ -10,12 +10,7 @@ import { isBackgroundTask, type TaskState } from 'src/tasks/types.js';
 import type { DeepImmutable } from 'src/types/utils.js';
 import { summarizeRecentActivities } from 'src/utils/collapseReadSearch.js';
 
-/**
- * Returns true if the given task status represents a terminal (finished) state.
- */
-export function isTerminalStatus(status: TaskStatus): boolean {
-  return status === 'completed' || status === 'failed' || status === 'killed';
-}
+export { isTerminalStatus } from 'src/utils/taskStatusHelpers.js';
 
 /**
  * Returns the appropriate icon for a task based on status and state flags.

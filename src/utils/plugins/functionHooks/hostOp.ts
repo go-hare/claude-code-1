@@ -642,7 +642,9 @@ async function handleHostOpInner(
     // else the local box. Unanswered → empty box.
     const client = attachedClientAnswering('ui_prompt_read')
     if (client) {
-      const { getCurrentStructuredIO } = await import('src/cli/structuredIO.js')
+      const { getCurrentStructuredIO } = await import(
+        '../../structuredIOState.js'
+      )
       const answer = await getCurrentStructuredIO()?.requestUiPromptRead(
         client.surface,
         client.clientId,
@@ -671,7 +673,9 @@ async function handleHostOpInner(
     if (text.length > UI_HOST_TEXT_MAX) return { isFilled: false }
     const client = attachedClientAnswering('ui_prompt_fill')
     if (client) {
-      const { getCurrentStructuredIO } = await import('src/cli/structuredIO.js')
+      const { getCurrentStructuredIO } = await import(
+        '../../structuredIOState.js'
+      )
       const mode =
         rec?.mode === 'append' || rec?.mode === 'insert' ? rec.mode : 'replace'
       const filled = await getCurrentStructuredIO()?.requestUiPromptFill({
@@ -694,7 +698,9 @@ async function handleHostOpInner(
     const text = typeof rec?.text === 'string' ? rec.text : ''
     const client = attachedClientAnswering('ui_prompt_suggest')
     if (!client || text.length > UI_HOST_TEXT_MAX) return { isShown: false }
-    const { getCurrentStructuredIO } = await import('src/cli/structuredIO.js')
+    const { getCurrentStructuredIO } = await import(
+      '../../structuredIOState.js'
+    )
     const shown = await getCurrentStructuredIO()?.requestUiPromptSuggest(
       client.surface,
       client.clientId,

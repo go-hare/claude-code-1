@@ -1,6 +1,6 @@
 import { readdir } from 'fs/promises'
 import { queryDaemonStatus } from '../daemon/state.js'
-import { listLiveSessions } from '../cli/bg.js'
+import { listLiveSessions } from './bgSessionHelpers.js'
 import {
   type AutonomyFlowRecord,
   formatAutonomyFlowsStatus,

@@ -456,7 +456,7 @@ export function leftoverQrrInstallOverride(): void {
     try {
       /* eslint-disable @typescript-eslint/no-require-imports */
       const { mergeLoadedClientDataInto } =
-        require('../../cli/clientDataUrl.js') as typeof import('../../cli/clientDataUrl.js')
+        require('../clientDataUrlCore.js') as typeof import('../clientDataUrlCore.js')
       /* eslint-enable @typescript-eslint/no-require-imports */
       const merged = mergeLoadedClientDataInto(data, model)
       return merged === undefined ? data : merged

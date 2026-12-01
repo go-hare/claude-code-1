@@ -6,66 +6,9 @@
  *   DetachedEngine — Windows, or macOS/Linux without tmux (fallback)
  */
 
-export interface SessionEntry {
-  pid: number
-  sessionId: string
-  cwd: string
-  startedAt: number
-  kind: string
-  name?: string
-  logPath?: string
-  entrypoint?: string
-  status?: string
-  waitingFor?: string
-  updatedAt?: number
-  bridgeSessionId?: string
-  agent?: string
-  tmuxSessionName?: string
-  engine?: 'tmux' | 'detached'
-  pinned?: boolean
-  gitBranch?: string
-  prNumber?: number
-  prRepository?: string
-  /** PR review state — set when session has open PR needing review */
-  prReviewState?: 'pending' | 'changes_requested' | 'approved' | 'draft'
-  /** First PR child href (for artifact column / PrBadge). */
-  prUrl?: string
-  /** Non-frame PR children count (official zhO multi-PR label). */
-  prCount?: number
-  /**
-   * Daemon job short id (`~/.claude/jobs/<short>/`). Prefer over sessionId
-   * prefix when attaching (official attach short).
-   */
-  short?: string
-  messagingSocketPath?: string
-  lastMessage?: string
-  /** Custom FleetView group label (job.state.group) */
-  group?: string
-  /** Soft-archived — hidden from main list unless Earlier expanded */
-  archived?: boolean
-  /** Manual sort order override (lower = higher) */
-  sortOrder?: number
-  /** densable V0n — state-mode unpinned order (not directory pOs). */
-  stateSortOrder?: number
-  /** densable firstTerminalAt — V0n fallback when group==="done". */
-  firstTerminalAt?: number
-  /** densable job.state.backend — RqA only swaps daemon rows. */
-  backend?: 'daemon' | 'peer' | 'remote'
-  /** densable resumeSessionId — terminalHolderOf key + dead-epoch R. */
-  resumeSessionId?: string
-  /** densable 2.1.248 #17 deadEpochReapedAt */
-  deadEpochReapedAt?: string
-  /** densable job.state.template — sS exec gate. */
-  template?: string
-  /** densable job.state.respawnFlags — sS exec gate. */
-  respawnFlags?: string[]
-  /** densable job.state.tempo — Di with state. */
-  tempo?: 'active' | 'idle' | 'blocked'
-  /** densable job.state.state — Di / Nw (not the mapped status). */
-  daemonState?: string
-  /** densable job.state.children — official Oo / zhO. */
-  children?: Array<{ id?: string; href: string; kind?: string }> | null
-}
+import type { SessionEntry } from '../../utils/bgSessionHelpers.js'
+
+export type { SessionEntry }
 
 export interface BgStartOptions {
   sessionName: string
