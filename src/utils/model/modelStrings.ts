@@ -299,15 +299,26 @@ export function resolveOverriddenModel(modelId: string): string {
 }
 
 const updateBedrockModelStrings = sequential(async () => {
-  if (getModelStringsState() !== null) {
-    // Already initialized. Doing the check here, combined with
-    // `sequential`, allows the test suite to reset the state
-    // between tests while still preventing multiple API calls
-    // in production.
+  if (getModelStringsState() !== null || getAPIProvider() !== 'bedrock') {
+    // Already initialized (or provider moved off Bedrock). Doing the check here,
+    // combined with `sequential`, allows the test suite to reset the state
+    // between tests while still preventing multiple API calls in production.
     return
   }
+  const routeBefore = getProviderBoundRouteSnapshot()
   try {
     const ms = await getBedrockModelStrings()
+    const routeAfter = getProviderBoundRouteSnapshot()
+    const routeChanged =
+      routeAfter.length !== routeBefore.length ||
+      routeAfter.some((val, i) => val !== routeBefore[i])
+    if (
+      routeChanged ||
+      getAPIProvider() !== 'bedrock' ||
+      getModelStringsState() !== null
+    ) {
+      return
+    }
     setModelStringsState(ms)
   } catch (error) {
     logError(error as Error)

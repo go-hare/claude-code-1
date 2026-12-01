@@ -207,6 +207,10 @@ export const CMDLET_ALLOWLIST: Record<string, CommandConfig> = Object.assign(
     // =========================================================================
     'set-location': {
       safeFlags: ['-Path', '-LiteralPath', '-PassThru', '-StackName'],
+      additionalCommandIsDangerousCallback: (
+        _cmd: string,
+        element?: ParsedCommandElement,
+      ) => element !== undefined && hasUnsafeSetLocationArgs(element),
     },
     'push-location': {
       safeFlags: ['-Path', '-LiteralPath', '-PassThru', '-StackName'],
@@ -1035,6 +1039,103 @@ export function isCwdChangingCmdlet(name: string): boolean {
     (getPlatform() === 'windows' &&
       (canonical === 'ndr' || canonical === 'mount'))
   )
+}
+
+/**
+ * SEA #1158: Returns `true` when a `Set-Location` / `cd` invocation carries
+ * extra positional arguments, common/variable-writing parameters (such as
+ * `-ErrorAction` or `-OutVariable`), duplicate/conflicting target parameters,
+ * or unknown flags beyond a single path (or `-StackName`) target (with
+ * optional `-PassThru`).
+ */
+export function hasUnsafeSetLocationArgs(
+  element: ParsedCommandElement,
+): boolean {
+  const args = element.args
+  if (args.length === 0) {
+    return false
+  }
+  const elementTypes = element.elementTypes
+  let targetCount = 0
+  let hasStackName = false
+  let hasPassThru = false
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!
+    const argType = elementTypes?.[i + 1]
+    if (isPowerShellParameter(arg, argType)) {
+      const normalized = '-' + arg.slice(1)
+      const colonIdx = normalized.indexOf(':', 1)
+      const paramLower = (
+        colonIdx > 0 ? normalized.slice(0, colonIdx) : normalized
+      ).toLowerCase()
+
+      if (paramLower === '-path' || paramLower === '-literalpath') {
+        targetCount++
+        if (targetCount > 1 || hasStackName) {
+          return true
+        }
+        if (colonIdx > 0) {
+          if (normalized.slice(colonIdx + 1).length === 0) {
+            return true
+          }
+        } else {
+          const nextVal = args[i + 1]
+          const nextType = elementTypes?.[i + 2]
+          if (
+            nextVal === undefined ||
+            isPowerShellParameter(nextVal, nextType)
+          ) {
+            return true
+          }
+          i++
+        }
+        continue
+      }
+
+      if (paramLower === '-stackname') {
+        if (hasStackName || targetCount > 0) {
+          return true
+        }
+        hasStackName = true
+        if (colonIdx > 0) {
+          if (normalized.slice(colonIdx + 1).length === 0) {
+            return true
+          }
+        } else {
+          const nextVal = args[i + 1]
+          const nextType = elementTypes?.[i + 2]
+          if (
+            nextVal === undefined ||
+            isPowerShellParameter(nextVal, nextType)
+          ) {
+            return true
+          }
+          i++
+        }
+        continue
+      }
+
+      if (paramLower === '-passthru' && colonIdx < 0 && !hasPassThru) {
+        hasPassThru = true
+        continue
+      }
+
+      // Any other parameter (including common/variable-writing parameters
+      // like -ErrorAction / -OutVariable, abbreviations, or unknown flags)
+      // must prompt rather than auto-allow.
+      return true
+    }
+
+    // Positional argument: Set-Location accepts at most one positional path
+    // and cannot combine it with -Path, -LiteralPath, or -StackName.
+    targetCount++
+    if (targetCount > 1 || hasStackName) {
+      return true
+    }
+  }
+
+  return false
 }
 
 /**

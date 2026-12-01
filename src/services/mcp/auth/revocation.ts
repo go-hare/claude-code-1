@@ -1,5 +1,7 @@
+import type { FetchLike } from '@modelcontextprotocol/client'
 import axios from 'axios'
 import { errorMessage } from '../../../utils/errors.js'
+import type { ssrfGuardedLookup } from '../../../utils/hooks/ssrfGuard.js'
 import { logMCPDebug } from '../../../utils/log.js'
 import { getSecureStorage } from '../../../utils/secureStorage/index.js'
 import type { SecureStorageData } from '../../../utils/secureStorage/types.js'
@@ -153,6 +155,10 @@ export async function revokeTokensAtServer(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
   tokens: McpOAuthTokenSnapshot,
+  options?: {
+    fetchFn?: FetchLike
+    lookup?: typeof ssrfGuardedLookup
+  },
 ): Promise<string | undefined> {
   let failure: string | undefined
   try {
@@ -161,7 +167,7 @@ export async function revokeTokensAtServer(
     const authFetch = wrapAuthFetchWithHeaders(
       serverName,
       serverConfig,
-      createAuthFetch(),
+      createAuthFetch(options),
     )
     const metadata = await fetchAuthServerMetadata(
       serverName,
@@ -267,6 +273,10 @@ export async function revokeReplacedMcpTokens(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
   previous: McpOAuthTokenSnapshot,
+  options?: {
+    fetchFn?: FetchLike
+    lookup?: typeof ssrfGuardedLookup
+  },
 ): Promise<void> {
   let failure: string | undefined
   try {
@@ -290,7 +300,12 @@ export async function revokeReplacedMcpTokens(
       logEvent('mcp_oauth_revoke', {})
       return
     }
-    failure = await revokeTokensAtServer(serverName, serverConfig, toRevoke)
+    failure = await revokeTokensAtServer(
+      serverName,
+      serverConfig,
+      toRevoke,
+      options,
+    )
   } catch (error: unknown) {
     logMCPDebug(
       serverName,

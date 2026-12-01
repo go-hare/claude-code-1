@@ -866,23 +866,33 @@ export async function openApprovedWrite(
     }
     let resolvedDir = await dirOf(dirHandle, cursor)
     const landing = join(resolvedDir, ...missing)
+    const assertLeafNotSymlink = async (targetPath: string): Promise<void> => {
+      const isLink = await lstat(targetPath).then(
+        st => st.isSymbolicLink(),
+        () => false,
+      )
+      if (isLink) {
+        throw new SymlinkResolutionChangedError(
+          refusingSymlinkLeafWriteMessage(filePath),
+        )
+      }
+    }
     if (!parentApproved(landing)) {
       if (missing.length === 0) {
         const leafPath = join(
           viaProc ? `/proc/self/fd/${dirHandle.fd}` : resolvedDir,
           leaf,
         )
-        const isLink = await lstat(leafPath).then(
-          st => st.isSymbolicLink(),
-          () => false,
-        )
-        if (isLink) {
-          throw new SymlinkResolutionChangedError(
-            refusingSymlinkLeafWriteMessage(filePath),
-          )
-        }
+        await assertLeafNotSymlink(leafPath)
       }
       throw writeRefusal(filePath)
+    }
+    if (missing.length === 0 && opts?.leaf !== 'replace') {
+      const leafPath = join(
+        viaProc ? `/proc/self/fd/${dirHandle.fd}` : resolvedDir,
+        leaf,
+      )
+      await assertLeafNotSymlink(leafPath)
     }
     for (const segment of missing) {
       const from = viaProc ? `/proc/self/fd/${dirHandle.fd}` : resolvedDir
@@ -920,15 +930,23 @@ export async function openApprovedWrite(
         canonicalPath: ioPath,
         recheckBeforeWrite: async () => {
           recheck()
+          if (opts?.leaf !== 'replace') {
+            await assertLeafNotSymlink(ioPath)
+          }
         },
         close: () => held.close(),
       }
     }
     const held = dirHandle
+    const ioPath = `/proc/self/fd/${held.fd}/${leaf}`
     return {
-      ioPath: `/proc/self/fd/${held.fd}/${leaf}`,
+      ioPath,
       canonicalPath: join(landing, leaf),
-      recheckBeforeWrite: async () => {},
+      recheckBeforeWrite: async () => {
+        if (opts?.leaf !== 'replace') {
+          await assertLeafNotSymlink(ioPath)
+        }
+      },
       close: () => held.close(),
     }
   } catch (err) {

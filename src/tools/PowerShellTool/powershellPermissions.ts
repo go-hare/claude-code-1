@@ -57,6 +57,7 @@ import {
 import { powershellCommandIsSafe } from './powershellSecurity.js'
 import {
   argLeaksValue,
+  hasUnsafeSetLocationArgs,
   isAllowlistedCommand,
   isCwdChangingCmdlet,
   isProvablySafeStatement,
@@ -1355,6 +1356,35 @@ export async function powershellToolHasPermission(
       behavior: 'ask',
       message:
         'Compound commands with cd/Set-Location and git require approval to prevent bare repository attacks',
+    })
+  }
+
+  // SEA #1158: Set-Location / cd carrying extra arguments (extra positional
+  // args like `cd . extraArg`, common/variable-writing parameters like
+  // `-ErrorAction SilentlyContinue -OutVariable foo`, or duplicate/unknown
+  // flags) must prompt for approval rather than auto-allowing. Placed in
+  // decisions[] so explicit deny rules still win under collect-then-reduce.
+  if (
+    getFeatureValue_CACHED_MAY_BE_STALE('tengu_plumb_kestrel', true) &&
+    allSubCommands.some(
+      ({ element }) =>
+        element.nameType !== 'application' &&
+        resolveToCanonical(element.name) === 'set-location' &&
+        hasUnsafeSetLocationArgs(element),
+    )
+  ) {
+    const decisionReason: PermissionDecisionReason = {
+      type: 'other' as const,
+      reason: 'Set-Location / cd with extra arguments requires approval',
+    }
+    decisions.push({
+      behavior: 'ask',
+      message: createPermissionRequestMessage(
+        POWERSHELL_TOOL_NAME,
+        decisionReason,
+      ),
+      decisionReason,
+      suggestions: suggestionForExactCommand(command),
     })
   }
 

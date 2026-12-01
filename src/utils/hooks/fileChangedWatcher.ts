@@ -201,11 +201,18 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
     )
     trackLiveFileChangedWatcher(instance)
     logForDebugging(`FileChanged: watching ${paths.length} paths`)
+    // On Linux under Bun, `fs.watch(dir)` (inotify) silently drops events for
+    // dotfiles (e.g. `.envrc`, `.env`), so Chokidar's parent-directory watch
+    // never detects newly created or atomically replaced dotfiles. Use stat
+    // polling for the explicit matcher file list on Linux+Bun.
+    const usePolling =
+      process.platform === 'linux' && typeof process.versions?.bun === 'string'
     const current = chokidar.watch(paths, {
       persistent: true,
       ignoreInitial: true,
       awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 200 },
       ignorePermissionErrors: true,
+      ...(usePolling ? { usePolling: true, interval: 200 } : {}),
     })
     watcher = current
 
