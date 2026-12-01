@@ -634,30 +634,30 @@ export async function daemonMain(args: string[]): Promise<void> {
       await showUnifiedStatus()
       break
 
-    // --- Session management (delegates to bg.ts) ---
+    // --- Session management (delegates to bgHandlers.ts) ---
     case 'bg': {
-      const bg = await import('../cli/bg.js')
+      const bg = await import('./bgHandlers.js')
       await bg.handleBgStart(args.slice(1))
       break
     }
     case 'attach': {
-      const bg = await import('../cli/bg.js')
+      const bg = await import('./bgHandlers.js')
       await bg.attachHandler(args[1])
       break
     }
     case 'logs': {
-      const bg = await import('../cli/bg.js')
+      const bg = await import('./bgHandlers.js')
       await bg.logsHandler(args[1])
       break
     }
     case 'kill': {
-      const bg = await import('../cli/bg.js')
+      const bg = await import('./bgHandlers.js')
       await bg.killHandler(args[1])
       break
     }
     // densable gJ_ also reachable as `claude daemon rm <id>`
     case 'rm': {
-      const bg = await import('../cli/bg.js')
+      const bg = await import('./bgHandlers.js')
       await bg.rmHandler(args[1])
       break
     }
@@ -739,7 +739,7 @@ async function showUnifiedStatus(): Promise<void> {
 
   // 2. Background sessions
   console.log('\n=== Background Sessions ===')
-  const bg = await import('../cli/bg.js')
+  const bg = await import('./bgHandlers.js')
   await bg.psHandler([])
 }
 

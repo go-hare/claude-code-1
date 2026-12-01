@@ -2,7 +2,7 @@
  * Zod schemas for permission updates.
  *
  * This file is intentionally kept minimal with no complex dependencies
- * so it can be safely imported by src/types/hooks.ts without creating
+ * so it can be safely imported by src/utils/hooks/hookSchemas.ts without creating
  * circular dependencies.
  */
 import z from 'zod/v4'

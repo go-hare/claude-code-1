@@ -92,10 +92,20 @@ mock.module('src/utils/debug.ts', debugMock)
 mock.module('src/services/analytics/growthbook.js', growthbookMock)
 mock.module('bun:bundle', bunBundleMock)
 mock.module('src/constants/systemPromptSections.js', () => ({
-  systemPromptSection: (_name: string, fn: () => any) => fn(),
-  DANGEROUS_uncachedSystemPromptSection: (_name: string, fn: () => any) => fn(),
-  resolveSystemPromptSections: async (sections: any[]) =>
-    sections.filter(s => s !== null),
+  systemPromptSection: (
+    _name: string,
+    fn: () => string | null | Promise<string | null>,
+  ) => fn(),
+  DANGEROUS_uncachedSystemPromptSection: (
+    _name: string,
+    fn: () => string | null | Promise<string | null>,
+  ) => fn(),
+  resolveSystemPromptSections: async (
+    sections: Array<string | null | Promise<string | null>>,
+  ) => {
+    const resolved = await Promise.all(sections)
+    return resolved.filter((s): s is string => s !== null)
+  },
 }))
 
 // 工具常量 mock
@@ -177,24 +187,54 @@ import {
   computeSimpleEnvInfo,
   getScratchpadInstructions,
 } from './prompts.js'
-import type { Tools } from '../Tool.js'
+import { z } from 'zod/v4'
+import type { Tool, Tools } from '../Tool.js'
 import { bunBundleMock } from '../../tests/mocks/bunBundle.js'
 import { debugMock } from '../../tests/mocks/debug.js'
 import { growthbookMock } from '../../tests/mocks/growthbook.js'
 
 // --- 辅助 ---
 
+const emptyToolInputSchema = z.object({})
+
+function makeStubTool(name: string): Tool {
+  return {
+    name,
+    inputSchema: emptyToolInputSchema,
+    maxResultSizeChars: 100_000,
+    isEnabled: () => true,
+    isConcurrencySafe: () => false,
+    isReadOnly: () => false,
+    isDestructive: () => false,
+    userFacingName: () => name,
+    toAutoClassifierInput: () => '',
+    description: async () => '',
+    prompt: async () => '',
+    checkPermissions: async input => ({
+      behavior: 'allow',
+      updatedInput: input,
+    }),
+    call: async () => ({ data: undefined }),
+    renderToolUseMessage: () => null,
+    mapToolResultToToolResultBlockParam: (_content, toolUseID) => ({
+      tool_use_id: toolUseID,
+      type: 'tool_result',
+      content: '',
+    }),
+  }
+}
+
 const standardTools: Tools = [
-  { name: 'Bash' },
-  { name: 'Read' },
-  { name: 'Edit' },
-  { name: 'Write' },
-  { name: 'Glob' },
-  { name: 'Grep' },
-  { name: 'Agent' },
-  { name: 'AskUserQuestion' },
-  { name: 'TaskCreate' },
-] as unknown as Tools
+  'Bash',
+  'Read',
+  'Edit',
+  'Write',
+  'Glob',
+  'Grep',
+  'Agent',
+  'AskUserQuestion',
+  'TaskCreate',
+].map(makeStubTool)
 
 async function getFullPrompt(
   tools: Tools = standardTools,

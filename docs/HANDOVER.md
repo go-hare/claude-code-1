@@ -48,15 +48,15 @@ ACP、微信集成等）。
 
 | 指标 | 数值 |
 |------|------|
-| TS/TSX 文件数（src + packages，排除 node_modules/dist） | **7,502** |
-| 总行数 | **2,214,313** |
-| 测试文件数（`*.test/spec.ts(x)`，含 `tests/` 与 `scripts/__tests__/`） | **3,107** |
-| 测试代码行数 | **639,786** |
-| workspace packages | **25 个**（17 个源码包，含 `packages/win-sandbox-native` + 8 个 `@go-hare/claude-code-<platform>` 产物包；原 `packages/builtin-tools` / `agent-tools` / `mcp-client` 已回收至 `src/`，`packages/* → src/` 静态与动态反向引用均为 **0**，并由 `bun run check:arch` 在 CI 锁死） |
+| TS/TSX 文件数（src + packages，排除 node_modules/dist） | **7,515** |
+| 总行数 | **2,216,689** |
+| 测试文件数（`*.test/spec.ts(x)`，含 `tests/` 与 `scripts/__tests__/`） | **3,108** |
+| 测试代码行数 | **641,322** |
+| workspace packages | **25 个**（17 个源码包，含 `packages/win-sandbox-native` + 8 个 `@go-hare/claude-code-<platform>` 产物包；原 `packages/builtin-tools` / `agent-tools` / `mcp-client` 已回收至 `src/`，`packages/* → src/` 静态、类型与动态反向引用（含 `.d.ts` 与 workspace 自引）均为 **0**，并由 `bun run check:arch` 在 CI 锁死） |
 
 ### 1.3 最大的几个文件（2026-12-01 实测，排除测试文件）
 
-> 原先 3,500–13,000 行的第一、二、三批巨石业务文件及 `bootstrap/state.ts` 均已完成模块化拆分为薄入口 + 无环子目录，当前全库已无 5,000+ 行文件，**32 大核心子域**内部静态值循环依赖全部归零（**0 SCC**，全库 `src/` 跨子域 SCC 已从 15 收口并棘轮锁死在 **2** 个），10 条分层向上倒挂规则（`{utils,services,components,tools,commands,hooks} → cli`、`{utils,services,hooks} → commands`、`{utils,services}/*.ts → components`、`state → {components,services}`、`utils → dialog`、`types → 非 types`、`bootstrap/state → upper layers`）**静态与动态倒挂均已全部归零（0/0）**，手写生产代码 `as any` / `as any[]` 全部归零（**0**，排除 `src/types/generated/`），以上 **6 项架构红线** 均由 `scripts/check-architecture.ts` 接入 CI 强制守卫。
+> 原先 3,500–13,000 行的第一、二、三批巨石业务文件及 `bootstrap/state.ts` 均已完成模块化拆分为薄入口 + 无环子目录，当前全库已无 5,000+ 行文件，**32 大核心子域**内部静态值循环依赖全部归零（**0 SCC**，全库 `src/` 跨子域 SCC 数量与节点体积双重棘轮锁死在 **`2` 个 / `≤ [632, 37]`**），已纳管的向上倒挂走廊（`{utils,services,components,tools,commands,hooks,daemon,state} → cli`、`{utils,services,hooks,state} → commands`、`{utils,services,tools,components,hooks,commands,state} → screens`、`{services,tools,components,hooks,commands,state} → entrypoints`、`{utils,services}/*.ts → components`、`state → {components,services}`、`utils → dialog`、`types → 非 types`、`bootstrap → 除 bootstrap/types/3个L0内核外全部 src/*`）**静态与动态倒挂均已全部归零（0/0，既有 `.tsx → components` 锁定在 15 条精确边）**，手写生产代码嵌套 `any` 断言/`satisfies` 递归 AST 扫描归零（**0**，排除 `src/types/generated/`），以上 **6 项架构红线** 均由 `scripts/check-architecture.ts` 接入 CI 强制守卫。
 
 | 行数 | 文件 | 说明 |
 |------|------|------|
@@ -2084,15 +2084,16 @@ include：`src/**`、`packages/**`；exclude：`node_modules`、RCS web UI
 
 ### 13.7 CI 现状
 
-已恢复 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 `push` / `pull_request` 到 `main` 以及 `workflow_dispatch` 时使用锁定版本 `bun 1.3.11`（配合 `actions/cache` 缓存 `~/.bun/install/cache`）并行执行两大 job：
+已恢复 [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)，在 `push` / `pull_request` 到 `main` 以及 `workflow_dispatch` 时使用锁定版本 `bun 1.3.11`（配合 `actions/cache@v6.1.0` 缓存 `~/.bun/install/cache` 与 `srt-win` 测试二进制）并行执行三大 job：
 - **静态门禁 & 构建（`checks`）**：
   1. `bun run typecheck`（`NODE_OPTIONS=--max-old-space-size=6144`）+ `bun run typecheck:scripts` + `packages/acp-link` typecheck
   2. `bun run check:ci`（`biome ci .`）
   3. `bun run docs:check --quiet`（文档引用 + Feature Flag 同步校验）
-  4. `bun run check:arch && bun run check:mocks`（6 项永久架构红线：32 子域 0 SCC + 全局 SCC 棘轮 2/2、10 规则静态与动态倒挂全 0/0、手写生产 `as any` = 0 等 + AST 部分 mock / 假恢复护栏）
+  4. `bun run check:arch && bun run check:mocks`（6 项永久架构红线：32 子域 0 SCC + 全局 SCC 数量/体积双重棘轮 `[632, 37]`、全纳管分层静态与动态倒挂 0/0、递归 AST 嵌套 `any` 断言 = 0 等 + AST 部分 mock / 假恢复护栏）
   5. `bun run build && bun run check:bundle` + `bun run test:ci --dry-run --total-shards=4`
-- **4 路并行全库测试（`test` matrix `shard: [1, 2, 3, 4]`）**：
-  - `bun run test:ci --shard=${{ matrix.shard }}/4`（`scripts/run-ci-tests.ts` 动态发现全部 **3,107** 个测试文件并按子系统隔离为 **116** 个独立 Bun 进程批次，100% 全库覆盖，避免进程全局 `mock.module` 跨目录污染）
+- **单写者 Rust 预编译（`build-srt-win`）**：编译并缓存 `packages/win-sandbox-native/target/release/srt-win`（`Cargo.toml` + `Cargo.lock` + `src-rust/**` 键控，缺失 `cargo` 显式报错）
+- **4 路并行全库随机化测试（`test` matrix `shard: [1, 2, 3, 4]`，`needs: [build-srt-win]`）**：
+  - `bun run test:ci --shard=${{ matrix.shard }}/4 --randomize`（`scripts/run-ci-tests.ts` 动态发现全部 **3,108** 个测试文件并按子系统隔离为 **116** 个独立 Bun 进程批次，100% 全库覆盖，随机顺序捕捉批内跨文件状态泄露）
 
 ### 13.8 已删除的失效 npm scripts
 
@@ -2108,7 +2109,7 @@ include：`src/**`、`packages/**`；exclude：`node_modules`、RCS web UI
 | `dev.ts` | dev 启动器：`-d` MACRO + `--feature` flags |
 | `dev-debug.ts` | 带 `BUN_INSPECT` 的 dev |
 | `publish.ts` | 原生编译 + 发布流水线 |
-| `check-architecture.ts` | 永久架构适应度门禁（`bun run check:arch`，6 项红线：32 子域 0 SCC、全局 SCC 2/2、10 规则静态+动态倒挂全 0、生产 `as any` = 0 等） |
+| `check-architecture.ts` | 永久架构适应度门禁（`bun run check:arch`，6 项红线：32 子域 0 SCC、全局 SCC `[632, 37]` 体积棘轮、静态+动态倒挂全 0、递归 AST `any` 断言 = 0 等） |
 | `check-partial-mocks.ts` | AST 部分 mock & `afterAll` 假恢复门禁（`bun run check:mocks`） |
 | `check-bundle-integrity.ts` | 产物完整性校验（`bun run check:bundle`） |
 | `docs-check.ts` | 文档路径/行号 + Feature Flag 同步校验（`bun run docs:check`） |

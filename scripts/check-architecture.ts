@@ -3,21 +3,23 @@
  * 架构适应度护栏（Architecture Fitness Gate）
  *
  * 永久锁定核心架构红线，接入 CI（`bun run check:arch`）防止后续 PR 回退：
- *   [1] packages/* → src/ 跨界反向引用（静态值 + 静态类型 + 动态）必须为 0
- *   [2] 32 大核心子域内部静态值循环依赖（Tarjan SCC）必须为 0 + 全库跨子域 SCC 严格棘轮锁定（≤ 2）
+ *   [1] packages/* → src/ 跨界反向引用（静态值 + 静态类型 + 动态，含 .d.ts 与 workspace 自引）必须为 0
+ *   [2] 32 大核心子域内部静态值循环依赖（Tarjan SCC）必须为 0 + 全库跨子域 SCC 数量与节点体积双重棘轮锁定（≤ [632, 37]）
  *   [3] 层间向上倒挂守卫（静态 + 动态全 0 违例）：
- *       - {src/utils, src/services, src/components, src/tools, src/commands, src/hooks} → src/cli 必须为 0
- *       - {src/utils, src/services, src/hooks} → src/commands 必须为 0
+ *       - {src/utils, src/services, src/components, src/tools, src/commands, src/hooks, src/daemon, src/state} → src/cli 必须为 0
+ *       - {src/utils, src/services, src/hooks, src/state} → src/commands 必须为 0
+ *       - {src/utils, src/services, src/tools, src/components, src/hooks, src/commands, src/state} → src/screens 必须为 0
+ *       - {src/services, src/tools, src/components, src/hooks, src/commands, src/state} → src/entrypoints 必须为 0
  *       - src/state → {src/components, src/services} 必须为 0
  *       - src/utils → src/dialog 必须为 0
  *       - src/types → src/(非 types) 静态值与动态引用必须为 0
  *       - 非 UI {src/utils, src/services}/**\/*.ts → src/components 必须为 0
- *       - src/bootstrap → src/utils 仅允许 3 个 L0 内核模块（sessionHost.ts / signal.ts / crypto.ts）
- *       - {src/utils, src/services}/**\/*.tsx → src/components 严格棘轮锁定既有 9 个 Ink JSX 渲染器
+ *       - src/bootstrap → 除 src/bootstrap、src/types 及 3 个 L0 内核模块（sessionHost.ts / signal.ts / crypto.ts）外的所有 src/* 必须为 0
+ *       - {src/utils, src/services}/**\/*.tsx → src/components 严格棘轮锁定既有 15 条精确边（禁止新增任意组件边）
  *       - 动态向上倒挂边已清零（0/0，禁止新增任何动态向上边）
  *   [4] 非测试源文件行数硬上限（< 5,000 行，覆盖 src/ 与 packages/ 全量 CODE_EXTS）
- *   [5] 全库残留 `Auto-generated stub` 标记必须为 0（覆盖 src/ 与 packages/ 全量 CODE_EXTS）
- *   [6] 全库手写生产代码 `as any` / `as any[]`（AST 扫描，排除 `src/types/generated/`）必须为 0
+ *   [5] 全库残留 `Auto-generated ... stub` 标记必须为 0（覆盖 src/ 与 packages/ 全量 CODE_EXTS）
+ *   [6] 全库手写生产代码嵌套 `any` 类型断言/satisfies（递归 AST 扫描，排除 `src/types/generated/`）必须为 0
  *
  * 用法：
  *   bun run check:arch
@@ -46,7 +48,9 @@ const SKIP_DIRS = new Set([
 const CODE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'])
 
 const MAX_NON_TEST_FILE_LINES = 5000
-const MAX_GLOBAL_SRC_SCCS = 2
+/** 全库跨子域静态 SCC 数量 + 各 SCC 节点体积双重降序棘轮上限（禁止数量增加或任一既有环膨胀） */
+const MAX_GLOBAL_SRC_SCC_SIZES = [632, 37] as const
+const AUTO_GENERATED_STUB_RE = /Auto-generated(?:\s+\w+)?\s+stub/i
 
 const ZERO_SCC_SUBSYSTEMS = [
   'src/bootstrap',
@@ -91,18 +95,24 @@ const ALLOWED_BOOTSTRAP_TO_UTILS = new Set([
 ])
 
 /**
- * 既有合法的 Ink JSX 渲染器白名单（棘轮锁定，共 9 个：禁止新增任何 utils/services → components 依赖）。
+ * 既有合法的 Ink JSX 渲染器边白名单（精确到 srcRel -> tgtRel 边，共 15 条：禁止新增任意组件依赖）。
  */
-const ALLOWED_TSX_TO_COMPONENTS = new Set([
-  'src/services/mcpServerApproval.tsx',
-  'src/utils/claudeInChrome/toolRendering.tsx',
-  'src/utils/computerUse/toolRendering.tsx',
-  'src/utils/exportRenderer.tsx',
-  'src/utils/preflightChecks.tsx',
-  'src/utils/processUserInput/processBashCommand.tsx',
-  'src/utils/statusNoticeDefinitions.tsx',
-  'src/utils/swarm/It2SetupPrompt.tsx',
-  'src/utils/teleport.tsx',
+const ALLOWED_TSX_TO_COMPONENT_EDGES = new Set([
+  'src/services/mcpServerApproval.tsx -> src/components/MCPServerApprovalDialog.tsx',
+  'src/services/mcpServerApproval.tsx -> src/components/MCPServerMultiselectDialog.tsx',
+  'src/utils/claudeInChrome/toolRendering.tsx -> src/components/MessageResponse.tsx',
+  'src/utils/computerUse/toolRendering.tsx -> src/components/MessageResponse.tsx',
+  'src/utils/exportRenderer.tsx -> src/components/Messages.tsx',
+  'src/utils/preflightChecks.tsx -> src/components/Spinner.tsx',
+  'src/utils/processUserInput/processBashCommand.tsx -> src/components/BashModeProgress.tsx',
+  'src/utils/statusNoticeDefinitions.tsx -> src/components/LogoV2/ChannelsNotice.tsx',
+  'src/utils/statusNoticeDefinitions.tsx -> src/components/LogoV2/EmergencyTip.tsx',
+  'src/utils/statusNoticeDefinitions.tsx -> src/components/LogoV2/GuestPassesUpsell.tsx',
+  'src/utils/statusNoticeDefinitions.tsx -> src/components/PluginRasterPanes.tsx',
+  'src/utils/statusNoticeDefinitions.tsx -> src/components/hooks/useUiRenderHost.ts',
+  'src/utils/swarm/It2SetupPrompt.tsx -> src/components/CustomSelect/index.ts',
+  'src/utils/swarm/It2SetupPrompt.tsx -> src/components/Spinner.tsx',
+  'src/utils/teleport.tsx -> src/components/TeleportError.tsx',
 ])
 
 /**
@@ -121,24 +131,30 @@ function toPosix(p: string): string {
   return p.replace(/\\/g, '/')
 }
 
-function isTestOrDts(name: string): boolean {
+function isTestFile(name: string): boolean {
+  return name.includes('.test.') || name.includes('.spec.')
+}
+
+function isDtsFile(name: string): boolean {
   return (
-    name.endsWith('.d.ts') ||
-    name.endsWith('.d.mts') ||
-    name.endsWith('.d.cts') ||
-    name.includes('.test.') ||
-    name.includes('.spec.')
+    name.endsWith('.d.ts') || name.endsWith('.d.mts') || name.endsWith('.d.cts')
   )
 }
 
-function walkProdFiles(dir: string, exts: Set<string>, out: string[]): void {
+function walkProdFiles(
+  dir: string,
+  exts: Set<string>,
+  out: string[],
+  includeDts = false,
+): void {
   if (!existsSync(dir)) return
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue
-      walkProdFiles(join(dir, entry.name), exts, out)
+      walkProdFiles(join(dir, entry.name), exts, out, includeDts)
     } else if (entry.isFile()) {
-      if (isTestOrDts(entry.name)) continue
+      if (isTestFile(entry.name)) continue
+      if (!includeDts && isDtsFile(entry.name)) continue
       if (!exts.has(extname(entry.name))) continue
       out.push(join(dir, entry.name))
     }
@@ -152,12 +168,19 @@ type ModuleEdges = {
   asAnyLines: number[]
 }
 
-function isAnyCastType(typeNode: ts.TypeNode): boolean {
-  return (
-    typeNode.kind === ts.SyntaxKind.AnyKeyword ||
-    (ts.isArrayTypeNode(typeNode) &&
-      typeNode.elementType.kind === ts.SyntaxKind.AnyKeyword)
-  )
+function containsAnyKeyword(node: ts.Node): boolean {
+  if (node.kind === ts.SyntaxKind.AnyKeyword) return true
+  let found = false
+  const walk = (child: ts.Node): void => {
+    if (found) return
+    if (child.kind === ts.SyntaxKind.AnyKeyword) {
+      found = true
+      return
+    }
+    ts.forEachChild(child, walk)
+  }
+  ts.forEachChild(node, walk)
+  return found
 }
 
 function extractModuleEdges(filePath: string, content: string): ModuleEdges {
@@ -272,8 +295,10 @@ function extractModuleEdges(filePath: string, content: string): ModuleEdges {
         }
       }
     } else if (
-      (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) &&
-      isAnyCastType(node.type)
+      (ts.isAsExpression(node) ||
+        ts.isTypeAssertionExpression(node) ||
+        ts.isSatisfiesExpression(node)) &&
+      containsAnyKeyword(node.type)
     ) {
       const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
       asAnyLines.push(line)
@@ -352,6 +377,16 @@ function isUnderSrcRoot(resolved: string | null): boolean {
   )
 }
 
+function isPackageBackImport(fromFile: string, spec: string): boolean {
+  if (
+    spec === '@go-hare/claude-code' ||
+    spec.startsWith('@go-hare/claude-code/')
+  ) {
+    return true
+  }
+  return isUnderSrcRoot(resolveAnyPath(fromFile, spec))
+}
+
 function classifyUpwardEdge(srcRel: string, tgtRel: string): string | null {
   const srcParts = srcRel.split('/')
   const srcTop = `${srcParts[0]}/${srcParts[1]}`
@@ -365,7 +400,9 @@ function classifyUpwardEdge(srcRel: string, tgtRel: string): string | null {
       srcTop === 'src/components' ||
       srcTop === 'src/tools' ||
       srcTop === 'src/commands' ||
-      srcTop === 'src/hooks') &&
+      srcTop === 'src/hooks' ||
+      srcTop === 'src/daemon' ||
+      srcTop === 'src/state') &&
     tgtTop === 'src/cli'
   ) {
     return `${srcTop} -> src/cli`
@@ -373,10 +410,34 @@ function classifyUpwardEdge(srcRel: string, tgtRel: string): string | null {
   if (
     (srcTop === 'src/utils' ||
       srcTop === 'src/services' ||
-      srcTop === 'src/hooks') &&
+      srcTop === 'src/hooks' ||
+      srcTop === 'src/state') &&
     tgtTop === 'src/commands'
   ) {
     return `${srcTop} -> src/commands`
+  }
+  if (
+    (srcTop === 'src/utils' ||
+      srcTop === 'src/services' ||
+      srcTop === 'src/tools' ||
+      srcTop === 'src/components' ||
+      srcTop === 'src/hooks' ||
+      srcTop === 'src/commands' ||
+      srcTop === 'src/state') &&
+    tgtTop === 'src/screens'
+  ) {
+    return `${srcTop} -> src/screens`
+  }
+  if (
+    (srcTop === 'src/services' ||
+      srcTop === 'src/tools' ||
+      srcTop === 'src/components' ||
+      srcTop === 'src/hooks' ||
+      srcTop === 'src/commands' ||
+      srcTop === 'src/state') &&
+    tgtTop === 'src/entrypoints'
+  ) {
+    return `${srcTop} -> src/entrypoints`
   }
   if (
     srcTop === 'src/state' &&
@@ -397,16 +458,17 @@ function classifyUpwardEdge(srcRel: string, tgtRel: string): string | null {
     if (!isTsx) {
       return `non-UI ${srcTop} -> src/components`
     }
-    if (!ALLOWED_TSX_TO_COMPONENTS.has(srcRel)) {
+    if (!ALLOWED_TSX_TO_COMPONENT_EDGES.has(`${srcRel} -> ${tgtRel}`)) {
       return `new TSX ${srcTop} -> src/components`
     }
   }
   if (
     srcTop === 'src/bootstrap' &&
-    tgtTop === 'src/utils' &&
+    tgtTop !== 'src/bootstrap' &&
+    tgtTop !== 'src/types' &&
     !ALLOWED_BOOTSTRAP_TO_UTILS.has(tgtRel)
   ) {
-    return 'src/bootstrap -> src/utils'
+    return `src/bootstrap -> ${tgtTop}`
   }
   return null
 }
@@ -463,7 +525,7 @@ function main(): void {
   srcFiles.sort()
 
   const pkgFiles: string[] = []
-  walkProdFiles(PACKAGES_ROOT, CODE_EXTS, pkgFiles)
+  walkProdFiles(PACKAGES_ROOT, CODE_EXTS, pkgFiles, true)
   pkgFiles.sort()
 
   const srcSet = new Set(srcFiles)
@@ -483,7 +545,7 @@ function main(): void {
     if (lines >= MAX_NON_TEST_FILE_LINES) {
       oversizedFiles.push({ rel, lines })
     }
-    if (content.includes('Auto-generated stub')) {
+    if (AUTO_GENERATED_STUB_RE.test(content)) {
       stubFiles.push(rel)
     }
     if (!rel.startsWith('src/types/generated/')) {
@@ -493,36 +555,41 @@ function main(): void {
     }
   }
 
-  // [1] packages/* → src/ (static value + static type + dynamic) + oversized/stub/as-any checks
+  // [1] packages/* → src/ (static value + static type + dynamic, incl. .d.ts & workspace self-imports) + oversized/stub/as-any checks
   const pkgBackImports: Array<{ rel: string; kind: string; spec: string }> = []
   for (const fp of pkgFiles) {
     if (!statSync(fp).isFile()) continue
     const content = readFileSync(fp, 'utf8')
     const rel = toPosix(relative(ROOT, fp))
-    const lines = countLines(content)
-    if (lines >= MAX_NON_TEST_FILE_LINES) {
-      oversizedFiles.push({ rel, lines })
-    }
-    if (content.includes('Auto-generated stub')) {
-      stubFiles.push(rel)
+    const dts = isDtsFile(rel)
+    if (!dts) {
+      const lines = countLines(content)
+      if (lines >= MAX_NON_TEST_FILE_LINES) {
+        oversizedFiles.push({ rel, lines })
+      }
+      if (AUTO_GENERATED_STUB_RE.test(content)) {
+        stubFiles.push(rel)
+      }
     }
     const { staticValueSpecs, staticTypeSpecs, dynamicSpecs, asAnyLines } =
       extractModuleEdges(fp, content)
-    for (const line of asAnyLines) {
-      asAnyViolations.push({ rel, line })
+    if (!dts) {
+      for (const line of asAnyLines) {
+        asAnyViolations.push({ rel, line })
+      }
     }
     for (const spec of staticValueSpecs) {
-      if (isUnderSrcRoot(resolveAnyPath(fp, spec))) {
+      if (isPackageBackImport(fp, spec)) {
         pkgBackImports.push({ rel, kind: 'static', spec })
       }
     }
     for (const spec of staticTypeSpecs) {
-      if (isUnderSrcRoot(resolveAnyPath(fp, spec))) {
+      if (isPackageBackImport(fp, spec)) {
         pkgBackImports.push({ rel, kind: 'type', spec })
       }
     }
     for (const spec of dynamicSpecs) {
-      if (isUnderSrcRoot(resolveAnyPath(fp, spec))) {
+      if (isPackageBackImport(fp, spec)) {
         pkgBackImports.push({ rel, kind: 'dynamic', spec })
       }
     }
@@ -604,8 +671,24 @@ function main(): void {
     }
   }
 
-  const globalSccs = findSccs(srcFiles, globalAdj)
-  const globalSccOverflow = Math.max(0, globalSccs.length - MAX_GLOBAL_SRC_SCCS)
+  const globalSccs = findSccs(srcFiles, globalAdj).sort(
+    (a, b) => b.length - a.length,
+  )
+  const globalSccSizes = globalSccs.map(c => c.length)
+  const globalSccViolations: string[] = []
+  if (globalSccs.length > MAX_GLOBAL_SRC_SCC_SIZES.length) {
+    globalSccViolations.push(
+      `SCC 数量超上限: ${globalSccs.length} > ${MAX_GLOBAL_SRC_SCC_SIZES.length}`,
+    )
+  }
+  for (let i = 0; i < globalSccs.length; i++) {
+    const cap = MAX_GLOBAL_SRC_SCC_SIZES[i]
+    if (cap !== undefined && globalSccs[i]!.length > cap) {
+      globalSccViolations.push(
+        `第 #${i + 1} 大 SCC 体积膨胀: ${globalSccs[i]!.length} > ${cap}`,
+      )
+    }
+  }
 
   const staleDynamicRatchet = [...ALLOWED_DYNAMIC_UPWARD_EDGES]
     .filter(pair => !observedDynamicUpward.has(pair))
@@ -614,7 +697,7 @@ function main(): void {
   const totalErrors =
     pkgBackImports.length +
     subsystemCycles.reduce((acc, s) => acc + s.cycles.length, 0) +
-    globalSccOverflow +
+    globalSccViolations.length +
     layerViolations.length +
     oversizedFiles.length +
     stubFiles.length +
@@ -625,7 +708,7 @@ function main(): void {
       `架构适应度体检 — src 生产文件 ${srcFiles.length} 个 · packages 源码文件 ${pkgFiles.length} 个 · 护栏子域 ${ZERO_SCC_SUBSYSTEMS.length} 个\n`,
     )
     console.log(
-      `[1] packages/* → src/ 跨界反向引用 (静态值+类型+动态): ${pkgBackImports.length}`,
+      `[1] packages/* → src/ 跨界反向引用 (静态值+类型+动态, 含 .d.ts): ${pkgBackImports.length}`,
     )
     for (const hit of pkgBackImports) {
       console.log(`      ✗ [${hit.kind}] ${hit.rel} → ${hit.spec}`)
@@ -636,14 +719,17 @@ function main(): void {
       0,
     )
     console.log(
-      `[2] ${ZERO_SCC_SUBSYSTEMS.length} 大核心子域内部静态值循环 (SCC): ${totalSubCycles} · 全库跨子域 SCC 棘轮: ${globalSccs.length}/${MAX_GLOBAL_SRC_SCCS}`,
+      `[2] ${ZERO_SCC_SUBSYSTEMS.length} 大核心子域内部静态值循环 (SCC): ${totalSubCycles} · 全库跨子域 SCC 棘轮: ${globalSccs.length}/${MAX_GLOBAL_SRC_SCC_SIZES.length} (体积 [${globalSccSizes.join(', ')}] ≤ [${MAX_GLOBAL_SRC_SCC_SIZES.join(', ')}])`,
     )
     for (const s of subsystemCycles) {
       for (const c of s.cycles) {
         console.log(`      ✗ ${s.dir} (${c.length} 文件): ${c.join(' ↔ ')}`)
       }
     }
-    if (globalSccOverflow > 0) {
+    for (const msg of globalSccViolations) {
+      console.log(`      ✗ ${msg}`)
+    }
+    if (globalSccViolations.length > 0) {
       for (const c of globalSccs) {
         const sample = c
           .slice(0, 5)
@@ -681,7 +767,7 @@ function main(): void {
     }
 
     console.log(
-      `[6] 手写生产代码 as any / as any[] (AST): ${asAnyViolations.length}`,
+      `[6] 手写生产代码嵌套 any 断言/satisfies (递归 AST): ${asAnyViolations.length}`,
     )
     for (const hit of asAnyViolations) {
       console.log(`      ✗ ${hit.rel}:${hit.line}`)

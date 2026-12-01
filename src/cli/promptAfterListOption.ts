@@ -10,70 +10,25 @@
  */
 
 import {
+  detectPromptReadAsOptionValue,
   eagerFindCliArg,
   eagerHasCliFlag,
   findFirstPositionalIndex,
+  type PromptReadAsOptionWarning,
   shouldSkipEarlyInputForPipedHelp,
   stepCliArgIndex,
   VARIADIC_LIST_OPTIONS,
 } from '../utils/pipedHelpDetection.js'
 
 export {
+  detectPromptReadAsOptionValue,
   eagerFindCliArg,
   eagerHasCliFlag,
   findFirstPositionalIndex,
+  type PromptReadAsOptionWarning,
   shouldSkipEarlyInputForPipedHelp,
   stepCliArgIndex,
   VARIADIC_LIST_OPTIONS,
-}
-
-const HAS_SPACE_OR_NON_ASCII = /\s|\P{ASCII}/u
-const LOOKS_LIKE_PATH_OR_JSON_OR_URI = /^(?:[.~{\\]|\/[^\s/]*\/|\w+:\S)/
-const HAS_NON_TOOL_WORD = /(?:^|[\s,])(?![A-Z\s,]|mcp__|$)/
-
-function collapseWs(text: string): string {
-  return text.replace(/\s+/g, ' ').trim()
-}
-
-function truncateChars(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max - 1)}\u2026`
-}
-
-export type PromptReadAsOptionWarning = {
-  problem: string
-  fix: string
-}
-
-/**
- * Official 2.1.326 #45 (`oTt`) — returns a warning when argv has no positional
- * prompt AND a variadic list option (`--add-dir`, `--allowedTools`, etc.)
- * consumed more than one value whose last token looks like natural-language
- * prompt text rather than a path, JSON object, URI, or tool name list.
- */
-export function detectPromptReadAsOptionValue(
-  argv: readonly string[] = process.argv.slice(2),
-): PromptReadAsOptionWarning | undefined {
-  if (findFirstPositionalIndex(argv) !== -1) return undefined
-  for (let i = 0; i < argv.length; i++) {
-    const opt = argv[i]!
-    const end = stepCliArgIndex(argv, i)
-    const lastValue = argv[end]?.trim()
-    if (
-      VARIADIC_LIST_OPTIONS.has(opt) &&
-      end > i + 1 &&
-      lastValue !== undefined &&
-      HAS_SPACE_OR_NON_ASCII.test(lastValue) &&
-      !LOOKS_LIKE_PATH_OR_JSON_OR_URI.test(lastValue) &&
-      HAS_NON_TOOL_WORD.test(lastValue.replace(/\(.*\)/s, ''))
-    ) {
-      return {
-        problem: `"${truncateChars(collapseWs(lastValue), 40)}" was read as a value of ${opt}, not as a prompt`,
-        fix: `put a prompt before ${opt} or after --`,
-      }
-    }
-    i = end
-  }
-  return undefined
 }
 
 /**

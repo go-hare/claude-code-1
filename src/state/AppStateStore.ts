@@ -10,7 +10,7 @@ import type {
   ServerResourceTemplate,
   SuppressedPluginMcpServer,
 } from '../services/mcp/types.js'
-import { shouldEnablePromptSuggestion } from '../utils/promptSuggestionEnabled.js'
+import { getPromptSuggestionEnabledChecker } from './promptSuggestionProvider.js'
 import {
   getEmptyToolPermissionContext,
   type Tool,
@@ -801,7 +801,14 @@ export function getDefaultSessionAppState(): SessionAppState {
       queue: [] as ElicitationRequestEvent[],
     },
     thinkingEnabled: shouldEnableThinkingByDefault(),
-    promptSuggestionEnabled: shouldEnablePromptSuggestion(),
+    promptSuggestionEnabled: (() => {
+      const checker = getPromptSuggestionEnabledChecker()
+      if (checker) return checker()
+      const raw = process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION
+      if (isEnvDefinedFalsy(raw)) return false
+      if (isEnvTruthy(raw)) return true
+      return getInitialSettings()?.promptSuggestionEnabled !== false
+    })(),
     awaySummaryEnabled: (() => {
       const envVal = process.env.CLAUDE_CODE_ENABLE_AWAY_SUMMARY
       if (isEnvDefinedFalsy(envVal)) return false

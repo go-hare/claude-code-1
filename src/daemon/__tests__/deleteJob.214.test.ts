@@ -69,7 +69,7 @@ describe('densable C2e / gJ_ source contract #28', () => {
   })
 
   test('bg rmHandler is densable gJ_ messaging', () => {
-    const src = readFileSync(join(SRC_ROOT, 'cli/bg.ts'), 'utf8')
+    const src = readFileSync(join(SRC_ROOT, 'daemon/bgHandlers.ts'), 'utf8')
     expect(src).toContain('export async function rmHandler')
     expect(src).toContain('Usage: claude rm <id>')
     expect(src).toContain('worktree kept at')

@@ -960,6 +960,9 @@ export async function getAnthropicClient({
     const vertexArgs: ConstructorParameters<typeof AnthropicVertex>[0] = {
       ...ARGS,
       region: getVertexRegionForModel(model),
+      // Boundary cast required: @anthropic-ai/vertex-sdk declares GoogleAuth<JSONClient>
+      // from its bundled google-auth-library types (distinct `#private` brand) whereas
+      // root installs google-auth-library v10 (GoogleAuth<AuthClient>).
       googleAuth: googleAuth as unknown as NonNullable<
         ConstructorParameters<typeof AnthropicVertex>[0]
       >['googleAuth'],

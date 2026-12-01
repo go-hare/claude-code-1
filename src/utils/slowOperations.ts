@@ -20,17 +20,49 @@ type SlowOperationDebugLogger = (
   options?: { level: 'verbose' | 'debug' | 'info' | 'warn' | 'error' },
 ) => void
 
+const MAX_PENDING_SLOW_DEBUG_LOGS = 64
+
 let slowOperationDebugLogger: SlowOperationDebugLogger | undefined
+const pendingSlowDebugLogs: string[] = []
+
+function emitSlowOperationDebugLog(message: string): void {
+  if (slowOperationDebugLogger) {
+    slowOperationDebugLogger(message)
+    return
+  }
+  if (pendingSlowDebugLogs.length >= MAX_PENDING_SLOW_DEBUG_LOGS) {
+    pendingSlowDebugLogs.shift()
+  }
+  pendingSlowDebugLogs.push(message)
+}
 
 /**
  * Registers the debug logger (`logForDebugging`) used by `AntSlowLogger` so
  * `slowOperations.ts` does not statically import `debug.ts` (breaking the
- * `slowOperations ↔ debug ↔ fsOperations` cycle).
+ * `slowOperations ↔ debug ↔ fsOperations` cycle). Any slow-operation messages
+ * recorded before registration are buffered (bounded ring buffer, max 64) and
+ * flushed in order once registered.
  */
 export function registerSlowOperationDebugLogger(
   logger: SlowOperationDebugLogger | undefined,
 ): void {
   slowOperationDebugLogger = logger
+  if (!logger || pendingSlowDebugLogs.length === 0) {
+    return
+  }
+  const queued = pendingSlowDebugLogs.splice(0, pendingSlowDebugLogs.length)
+  const state = getSlowOperationsHostState()
+  if (state.isLogging) {
+    return
+  }
+  state.isLogging = true
+  try {
+    for (const message of queued) {
+      logger(message)
+    }
+  } finally {
+    state.isLogging = false
+  }
 }
 
 // Extended WriteFileOptions to include 'flush' which is available in Node.js 20.1.0+
@@ -151,7 +183,7 @@ class AntSlowLogger {
       try {
         const description =
           buildDescription(this.args) + callerFrame(this.err.stack)
-        slowOperationDebugLogger?.(
+        emitSlowOperationDebugLog(
           `[SLOW OPERATION DETECTED] ${description} (${duration.toFixed(1)}ms)`,
         )
         addSlowOperation(description, duration)

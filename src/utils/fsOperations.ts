@@ -13,7 +13,7 @@ import {
 import { homedir } from 'os'
 import * as nodePath from 'path'
 import { getErrnoCode } from './errors.js'
-import { getPlatform } from './platform.js'
+import { getPlatform, registerPlatformFsProvider } from './platform.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 import { slowLogging } from './slowOperations.js'
 
@@ -1232,3 +1232,5 @@ export async function* readLinesReverse(
     await fileHandle.close()
   }
 }
+
+registerPlatformFsProvider?.(getFsImplementation)

@@ -430,7 +430,7 @@ export async function deleteJob(
     let live: LiveSessionLike[] = []
     let liveSessionsUnread = false
     try {
-      const { listLiveSessions } = await import('../cli/bg.js')
+      const { listLiveSessions } = await import('../utils/bgSessionHelpers.js')
       live = (await listLiveSessions()) as LiveSessionLike[]
     } catch (error) {
       liveSessionsUnread = true

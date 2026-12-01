@@ -21,6 +21,7 @@ import { CACHE_PATHS } from './cachePaths.js'
 import { stripDisplayTags, stripDisplayTagsAllowEmpty } from './displayTags.js'
 import { isEnvTruthy } from './envUtils.js'
 import { toError, shortErrorStack } from './errors.js'
+import { registerPlatformErrorLogger } from './platform.js'
 import { isEssentialTrafficOnly } from './privacyLevel.js'
 import { jsonParse } from './safeJson.js'
 
@@ -396,3 +397,5 @@ export function _resetErrorLogForTesting(): void {
   state.hardFailMode = undefined
   getBootstrapSessionHost().diagnostics.reset()
 }
+
+registerPlatformErrorLogger?.(logError)

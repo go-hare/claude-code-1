@@ -253,11 +253,16 @@ export async function initialize(
       setSandboxCommandNetworkListsOffered(hasNetworkLists)
 
       const mergedConfig = withMergedLiveSessionAllowedHosts(runtimeConfig)
-      if (platForInit === 'windows' && process.platform !== 'win32') {
-        // Cross-platform simulated Windows mode (e.g. tests overriding
-        // getPlatform() to 'windows' on Linux/macOS): BaseSandboxManager checks
-        // process.platform directly and would probe host OS deps (like Linux
-        // socat/bwrap) instead of Windows. Seed its config directly.
+      if (
+        process.env.NODE_ENV === 'test' &&
+        platForInit === 'windows' &&
+        process.platform !== 'win32'
+      ) {
+        // Test-only simulated Windows mode: cross-platform unit tests override
+        // getPlatform() to 'windows' on macOS/Linux CI where
+        // @anthropic-ai/sandbox-runtime checks process.platform directly and
+        // would probe host OS deps (like Linux socat/bwrap) instead of Windows.
+        // Seed its config directly; real production never enters this branch.
         BaseSandboxManager.updateConfig(mergedConfig)
       } else {
         // Log monitor is automatically enabled for macOS

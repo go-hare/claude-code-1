@@ -3,6 +3,51 @@ import { readdir, readFile } from 'fs/promises'
 import { release as osRelease } from 'os'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 
+export type PlatformFs = {
+  readFileSync(path: string, options: { encoding: BufferEncoding }): string
+  cwd(): string
+}
+
+type PlatformFsProvider = () => PlatformFs
+type PlatformErrorLogger = (error: unknown) => void
+
+const defaultPlatformFs: PlatformFs = {
+  readFileSync: (path, options) => readFileSync(path, options),
+  cwd: () => process.cwd(),
+}
+
+let platformFsProvider: PlatformFsProvider | undefined
+let platformErrorLogger: PlatformErrorLogger | undefined
+
+/**
+ * Registers `getFsImplementation` from `src/utils/fsOperations.ts` so
+ * `platform.ts` respects virtual/mock FS implementations without creating a
+ * `platform ↔ fsOperations` cycle.
+ */
+export function registerPlatformFsProvider(
+  provider: PlatformFsProvider | undefined,
+): void {
+  platformFsProvider = provider
+}
+
+/**
+ * Registers `logError` from `src/utils/log.ts` so `platform.ts` logs platform
+ * probe errors without creating a cycle through `log.ts`.
+ */
+export function registerPlatformErrorLogger(
+  logger: PlatformErrorLogger | undefined,
+): void {
+  platformErrorLogger = logger
+}
+
+function getPlatformFs(): PlatformFs {
+  return platformFsProvider ? platformFsProvider() : defaultPlatformFs
+}
+
+function logPlatformError(error: unknown): void {
+  platformErrorLogger?.(error)
+}
+
 type HostMemoized<Args extends unknown[], Result> = ((
   ...args: Args
 ) => Result) & {
@@ -53,15 +98,18 @@ export const getPlatform = memoizePerHost((): Platform => {
     if (process.platform === 'linux') {
       // Check if running in WSL (Windows Subsystem for Linux)
       try {
-        const procVersion = readFileSync('/proc/version', { encoding: 'utf8' })
+        const procVersion = getPlatformFs().readFileSync('/proc/version', {
+          encoding: 'utf8',
+        })
         if (
           procVersion.toLowerCase().includes('microsoft') ||
           procVersion.toLowerCase().includes('wsl')
         ) {
           return 'wsl'
         }
-      } catch {
+      } catch (error) {
         // Error reading /proc/version, assume regular Linux
+        logPlatformError(error)
       }
 
       // Regular Linux
@@ -70,7 +118,8 @@ export const getPlatform = memoizePerHost((): Platform => {
 
     // Unknown platform
     return 'unknown'
-  } catch {
+  } catch (error) {
+    logPlatformError(error)
     return 'unknown'
   }
 })
@@ -81,7 +130,9 @@ export const getWslVersion = memoizePerHost((): string | undefined => {
     return undefined
   }
   try {
-    const procVersion = readFileSync('/proc/version', { encoding: 'utf8' })
+    const procVersion = getPlatformFs().readFileSync('/proc/version', {
+      encoding: 'utf8',
+    })
 
     // First check for explicit WSL version markers (e.g., "WSL2", "WSL3", etc.)
     const wslVersionMatch = procVersion.match(/WSL(\d+)/i)
@@ -97,7 +148,8 @@ export const getWslVersion = memoizePerHost((): string | undefined => {
 
     // Not WSL or unable to determine version
     return undefined
-  } catch {
+  } catch (error) {
+    logPlatformError(error)
     return undefined
   }
 })
@@ -159,7 +211,7 @@ export async function detectVcs(dir?: string): Promise<string[]> {
   }
 
   try {
-    const targetDir = dir ?? process.cwd()
+    const targetDir = dir ?? getPlatformFs().cwd()
     const entries = new Set(await readdir(targetDir))
     for (const [marker, vcs] of VCS_MARKERS) {
       if (entries.has(marker)) {

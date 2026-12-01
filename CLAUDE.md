@@ -57,7 +57,7 @@ bun run check:unused
 
 # 产物完整性与架构护栏
 bun run check:bundle
-bun run check:arch        # 架构适应度护栏（0 packages->src、17 子域 0 SCC、层间倒挂、5k 行上限、0 stub 残留）
+bun run check:arch        # 架构适应度护栏（6 项红线：0 packages->src、32 子域 0 SCC + 全局 SCC 棘轮 ≤2、0/0 层间倒挂、5k 行上限、0 stub 残留、0 生产 as any）
 bun run check:mocks       # 部分 mock.module() 污染体检（必须 0 告警）
 
 # Full check (typecheck + lint fix + test + docs) — 任务完成后必须运行

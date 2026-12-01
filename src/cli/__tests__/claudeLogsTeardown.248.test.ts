@@ -18,7 +18,7 @@ import {
   formatClaudeLogsReplay,
   replayBgLogsStream,
 } from '../bg/logsReplay.js'
-import * as realLogsSubscribe from '../bg/logsSubscribe.js'
+import * as realLogsSubscribe from '../../daemon/bg/logsSubscribe.js'
 
 const deleteJobSnap = snapshotModuleExports(realDeleteJob)
 const logsSubscribeSnap = snapshotModuleExports(realLogsSubscribe)
@@ -50,7 +50,7 @@ const subscribeJobStreamTailMock = mock(
   },
 )
 
-mock.module('../bg/logsSubscribe.js', () => ({
+mock.module('../../daemon/bg/logsSubscribe.js', () => ({
   ...logsSubscribeSnap,
   subscribeJobStreamTail: subscribeJobStreamTailMock,
   sanitizeDaemonControlError: (text: string) => text,
@@ -59,12 +59,17 @@ mock.module('../bg/logsSubscribe.js', () => ({
 
 afterAll(() => {
   mock.module('../../daemon/deleteJob.js', () => ({ ...deleteJobSnap }))
-  mock.module('../bg/logsSubscribe.js', () => ({ ...logsSubscribeSnap }))
+  mock.module('../../daemon/bg/logsSubscribe.js', () => ({
+    ...logsSubscribeSnap,
+  }))
 })
 
-const BG_SRC = readFileSync(join(import.meta.dir, '../bg.ts'), 'utf8')
+const BG_SRC = readFileSync(
+  join(import.meta.dir, '../../daemon/bgHandlers.ts'),
+  'utf8',
+)
 const REPLAY_SRC = readFileSync(
-  join(import.meta.dir, '../bg/logsReplay.ts'),
+  join(import.meta.dir, '../../daemon/bg/logsReplay.ts'),
   'utf8',
 )
 

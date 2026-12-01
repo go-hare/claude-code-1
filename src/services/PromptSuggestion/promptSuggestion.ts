@@ -1,5 +1,8 @@
+import { getIsNonInteractiveSession } from '../../bootstrap/state.js'
 import type { AppState } from '../../state/AppState.js'
+import { registerPromptSuggestionEnabledChecker } from '../../state/promptSuggestionProvider.js'
 import type { Message } from '../../types/message.js'
+import { isAgentSwarmsEnabled } from '../../utils/agentSwarmsEnabled.js'
 import { count } from '../../utils/array.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from '../../utils/envUtils.js'
 import { toError } from '../../utils/errors.js'
@@ -15,20 +18,89 @@ import {
   createUserMessage,
   getLastAssistantMessage,
 } from '../../utils/messages.js'
-import { shouldEnablePromptSuggestion } from '../../utils/promptSuggestionEnabled.js'
 import {
   getBootstrapSession,
   RootSessionSlot,
 } from '../../utils/sessionHost.js'
 import { getInitialSettings } from '../../utils/settings/settings.js'
-
-export { shouldEnablePromptSuggestion }
+import { isTeammate } from '../../utils/teammate.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../analytics/index.js'
 import { currentLimits } from '../claudeAiLimits.js'
+
+export function shouldEnablePromptSuggestion(): boolean {
+  // Official ENABLE_PROMPT_SUGGESTION densable pure env half.
+  let envOverride: boolean | null = null
+  try {
+    const { resolvePromptSuggestionEnvOverride } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../utils/residualFinalEnvGates.js') as typeof import('../../utils/residualFinalEnvGates.js')
+    envOverride = resolvePromptSuggestionEnvOverride()
+  } catch {
+    const raw = process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION
+    if (isEnvDefinedFalsy(raw)) envOverride = false
+    else if (isEnvTruthy(raw)) envOverride = true
+  }
+  if (envOverride === false) {
+    logEvent('tengu_prompt_suggestion_init', {
+      enabled: false,
+      source:
+        'env' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    })
+    return false
+  }
+  if (envOverride === true) {
+    logEvent('tengu_prompt_suggestion_init', {
+      enabled: true,
+      source:
+        'env' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    })
+    return true
+  }
+
+  // Keep default in sync with Config.tsx (settings toggle visibility)
+  if (!getFeatureValue_CACHED_MAY_BE_STALE('tengu_chomp_inflection', false)) {
+    logEvent('tengu_prompt_suggestion_init', {
+      enabled: false,
+      source:
+        'growthbook' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    })
+    return false
+  }
+
+  // Disable in non-interactive mode (print mode, piped input, SDK)
+  if (getIsNonInteractiveSession()) {
+    logEvent('tengu_prompt_suggestion_init', {
+      enabled: false,
+      source:
+        'non_interactive' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    })
+    return false
+  }
+
+  // Disable for swarm teammates (only leader should show suggestions)
+  if (isAgentSwarmsEnabled() && isTeammate()) {
+    logEvent('tengu_prompt_suggestion_init', {
+      enabled: false,
+      source:
+        'swarm_teammate' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    })
+    return false
+  }
+
+  const enabled = getInitialSettings()?.promptSuggestionEnabled !== false
+  logEvent('tengu_prompt_suggestion_init', {
+    enabled,
+    source:
+      'setting' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  })
+  return enabled
+}
+
+registerPromptSuggestionEnabledChecker?.(shouldEnablePromptSuggestion)
 
 /**
  * Official 2.1.325 #2366 (`M = 8`, `I(e, n)`, `h8i`):

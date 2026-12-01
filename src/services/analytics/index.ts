@@ -79,6 +79,7 @@ export type AnalyticsSink = {
   ) => Promise<void>
 }
 
+import { registerTeammateViewTelemetryLogger } from '../../state/teammateViewTelemetry.js'
 import { HostSlot } from '../../utils/hostSlot.js'
 import {
   getActiveSessionFromAls,
@@ -222,3 +223,5 @@ export function _resetForTesting(): void {
   state.droppedEventCount = 0
   void state.droppedEventCount
 }
+
+registerTeammateViewTelemetryLogger?.(event => logEvent(event, {}))

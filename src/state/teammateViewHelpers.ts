@@ -1,7 +1,7 @@
 import { isTerminalTaskStatus } from '../Task.js'
 import type { InProcessTeammateTaskState } from '../tasks/InProcessTeammateTask/types.js'
 import type { LocalAgentTaskState } from '../tasks/LocalAgentTask/LocalAgentTask.js'
-import { logTeammateViewEvent } from '../utils/teammateViewTelemetry.js'
+import { logTeammateViewEvent } from './teammateViewTelemetry.js'
 
 // Inlined from framework.ts — importing creates a cycle through
 // BackgroundTasksDialog. Keep in sync with PANEL_GRACE_MS there.

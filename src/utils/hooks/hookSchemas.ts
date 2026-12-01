@@ -5,6 +5,7 @@
  * value imports from `src/utils/` or `src/entrypoints/`).
  */
 import { z } from 'zod/v4'
+import type { PromptRequest } from '../../types/hooks.js'
 import { lazySchema } from '../lazySchema.js'
 import { permissionUpdateSchema } from '../permissions/PermissionUpdateSchema.js'
 
@@ -23,6 +24,18 @@ export const promptRequestSchema = lazySchema(() =>
     ),
   }),
 )
+
+type AssertEqual<A, B> = [A] extends [B]
+  ? [B] extends [A]
+    ? true
+    : false
+  : false
+type AssertTrue<T extends true> = T
+// Compile-time bidirectional equivalence guard between `PromptRequest` (in
+// `src/types/hooks.ts`) and `promptRequestSchema` so they can never drift.
+type _AssertPromptRequestSchemaSync = AssertTrue<
+  AssertEqual<PromptRequest, z.infer<ReturnType<typeof promptRequestSchema>>>
+>
 
 // Sync hook response schema
 export const syncHookResponseSchema = lazySchema(() =>

@@ -53,7 +53,7 @@ describe('densable IHn cache-path cwd (236 #4)', () => {
   test('clipboard/bg spawn sites use tryProcessCwd not bare process.cwd', () => {
     const files = [
       join(import.meta.dir, '../execFileNoThrow.ts'),
-      join(import.meta.dir, '../../cli/bg.ts'),
+      join(import.meta.dir, '../../daemon/bgHandlers.ts'),
       join(import.meta.dir, '../../daemon/xSeSpawn.ts'),
       join(import.meta.dir, '../../daemon/daemonLock.ts'),
       join(import.meta.dir, '../../daemon/main.ts'),

@@ -1,4 +1,4 @@
-import { type Options as ExecaOptions, execaSync } from 'execa'
+import { type SyncOptions, execaSync } from 'execa'
 import { getCwd } from '../utils/cwd.js'
 import { slowLogging } from './slowOperations.js'
 
@@ -9,7 +9,7 @@ type ExecSyncOptions = {
   abortSignal?: AbortSignal
   timeout?: number
   input?: string
-  stdio?: ExecaOptions['stdio']
+  stdio?: SyncOptions['stdio']
 }
 
 /**
@@ -69,11 +69,7 @@ export function execSyncWithDefaults_DEPRECATED(
   abortSignal?.throwIfAborted()
   using _ = slowLogging`exec: ${command.slice(0, 200)}`
   try {
-    const execSync = execaSync as unknown as (
-      file: string,
-      options: Record<string, unknown>,
-    ) => { stdout?: string }
-    const result = execSync(command, {
+    const result = execaSync(command, {
       env: process.env,
       maxBuffer: 1_000_000,
       timeout: finalTimeout,
@@ -83,7 +79,7 @@ export function execSyncWithDefaults_DEPRECATED(
       reject: false, // Don't throw on non-zero exit codes
       input,
     })
-    if (!result.stdout) {
+    if (typeof result.stdout !== 'string' || !result.stdout) {
       return null
     }
     return result.stdout.trim() || null

@@ -486,6 +486,11 @@ async function main(): Promise<void> {
     setShellIfWindows();
     const { initSinks } = await import('../utils/sinks.js');
     initSinks();
+    const { registerAgentsViewOpener } = await import('../daemon/bg/agentsViewOpener.js');
+    registerAgentsViewOpener(async () => {
+      const { agentsMain } = await import('../cli/agents.js');
+      await agentsMain([]);
+    });
     const { daemonMain } = await import('../daemon/main.js');
     await daemonMain(args.slice(1));
     return;
@@ -627,6 +632,11 @@ async function main(): Promise<void> {
           await bg.respawnHandler(bgRestArgs[0]);
           process.exit(process.exitCode ?? 0);
         }
+        const { registerAgentsViewOpener } = await import('../daemon/bg/agentsViewOpener.js');
+        registerAgentsViewOpener(async () => {
+          const { agentsMain } = await import('../cli/agents.js');
+          await agentsMain([]);
+        });
         const { daemonMain } = await import('../daemon/main.js');
         await daemonMain([bgVerb === 'ps' ? 'status' : bgVerb, ...bgRestArgs]);
         return;

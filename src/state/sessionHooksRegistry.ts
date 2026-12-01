@@ -1,4 +1,4 @@
-import { HOOK_EVENTS, type HookEvent } from '../entrypoints/agentSdkTypes.js'
+import { HOOK_EVENTS, type HookEvent } from '../types/hookEvents.js'
 import type { HookCommand } from '../utils/settings/types.js'
 import { isHookEqual } from '../utils/hooks/hookEquality.js'
 import type {
