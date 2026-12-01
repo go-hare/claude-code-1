@@ -324,6 +324,13 @@ describe('Fresh Fix 2 — UI B Regressions', () => {
     {
       const { stdin, stdout } = makeTtyPair();
       const submitted: Array<unknown> = [];
+      let latestKey = '';
+      const waitForCondition = async (predicate: () => boolean, timeoutMs = 1500) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!predicate() && Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 10));
+        }
+      };
       function Harness(): React.ReactNode {
         const [key, setKey] = React.useState('');
         return (
@@ -331,7 +338,10 @@ describe('Fresh Fix 2 — UI B Regressions', () => {
             existingApiKey={null}
             useExistingKey={false}
             apiKeyOrOAuthToken={key}
-            onApiKeyChange={setKey}
+            onApiKeyChange={next => {
+              latestKey = next;
+              setKey(next);
+            }}
             onToggleUseExistingKey={() => {}}
             onSubmit={override => submitted.push(override)}
           />
@@ -353,11 +363,11 @@ describe('Fresh Fix 2 — UI B Regressions', () => {
       await new Promise(r => setTimeout(r, 30));
 
       stdin.write('\x1b[200~  sk-ant-123  \x1b[201~');
-      await new Promise(r => setTimeout(r, 40));
+      await waitForCondition(() => latestKey === 'sk-ant-123');
       stdin.write('X');
-      await new Promise(r => setTimeout(r, 30));
+      await waitForCondition(() => latestKey === 'sk-ant-123X');
       stdin.write('\r');
-      await new Promise(r => setTimeout(r, 40));
+      await waitForCondition(() => submitted.length > 0);
       expect(submitted).toEqual([{ selectedApiKeyOption: 'new', apiKeyOrOAuthToken: 'sk-ant-123X' }]);
     }
 

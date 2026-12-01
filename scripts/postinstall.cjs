@@ -141,24 +141,46 @@ function tryPowerShellDownload(url, dest) {
 
 function tryCurlDownload(url, dest) {
   const curl = process.platform === 'win32' ? 'curl.exe' : 'curl'
-  const result = spawnSync(curl, ['-fsSL', '-L', '--fail', '-o', dest, url], {
-    stdio: 'pipe',
-    windowsHide: true,
-  })
+  const result = spawnSync(
+    curl,
+    [
+      '-fsSL',
+      '-L',
+      '--fail',
+      '--connect-timeout',
+      '15',
+      '--max-time',
+      '30',
+      '-o',
+      dest,
+      url,
+    ],
+    {
+      stdio: 'pipe',
+      windowsHide: true,
+      timeout: 35_000,
+    },
+  )
   return result.status === 0 && existsSync(dest) && statSync(dest).size > 0
 }
 
 async function fetchRelease(url) {
+  const signal =
+    typeof AbortSignal !== 'undefined' &&
+    typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(30_000)
+      : undefined
   if (proxyEnvSet()) {
     // Dynamic require so it works in node without bundling issues
     const undici = require('undici')
     return await undici.fetch(url, {
       redirect: 'follow',
       dispatcher: new undici.EnvHttpProxyAgent(),
+      signal,
     })
   }
   // Node 18+ has global fetch, Bun has it too
-  return await fetch(url, { redirect: 'follow' })
+  return await fetch(url, { redirect: 'follow', signal })
 }
 
 async function downloadUrlToBuffer(url) {
