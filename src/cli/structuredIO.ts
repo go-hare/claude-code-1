@@ -301,6 +301,86 @@ type PendingRequest<T> = {
   reject: (error: unknown) => void
   schema?: z.Schema
   request: SDKControlRequest
+  holdHostOnlyWait?: () => void
+  endHostOnlyWait?: () => void
+}
+
+const HOST_PROMPT_OPEN_DEFAULT_TIMEOUT_MS = 90_000
+
+/**
+ * Official 2.1.332 (#20 `Jxs` in `chunk-2vkazhey.js`): debounced refcount
+ * tracker for dialogs / MCP elicitations waiting exclusively on the host
+ * (desktop app, VS Code, or Agent SDK) while a Remote Control bridge is
+ * attached. Reports blocking dialog after 1s hold and clears after 500ms
+ * release so brief transitions do not flicker Remote Control status.
+ */
+export class HostOnlyWaitTracker {
+  private onEnter?: () => () => void
+  private count = 0
+  private leave?: () => void
+  private timer?: ReturnType<typeof setTimeout>
+
+  connect(onEnter: () => () => void): void {
+    this.teardown()
+    this.onEnter = onEnter
+    this.sync()
+  }
+
+  disconnect(): void {
+    this.onEnter = undefined
+    this.teardown()
+  }
+
+  get activeHoldCount(): number {
+    return this.count
+  }
+
+  hold(): () => void {
+    this.count += 1
+    this.sync()
+    let active = true
+    return () => {
+      if (!active) return
+      active = false
+      this.count -= 1
+      this.sync()
+    }
+  }
+
+  private sync(): void {
+    const want = this.count > 0 && this.onEnter !== undefined
+    if (want === (this.leave !== undefined)) {
+      if (this.timer !== undefined) {
+        clearTimeout(this.timer)
+        this.timer = undefined
+      }
+      return
+    }
+    if (this.timer !== undefined) return
+    const t = setTimeout(
+      () => {
+        this.timer = undefined
+        const enter = this.onEnter
+        if (enter !== undefined && this.count > 0) {
+          this.leave ??= enter()
+          return
+        }
+        this.teardown()
+      },
+      want ? 1000 : 500,
+    )
+    t.unref?.()
+    this.timer = t
+  }
+
+  private teardown(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+    this.leave?.()
+    this.leave = undefined
+  }
 }
 
 /**
@@ -333,6 +413,42 @@ export function setCurrentStructuredIO(io: StructuredIO | undefined): void {
 
 export function getCurrentStructuredIO(): StructuredIO | undefined {
   return getCurrentStructuredIOState() as StructuredIO | undefined
+}
+
+/**
+ * Official 2.1.332 (#95 `re(e)` in `chunk-a43smy83.js`): for large `initialize`
+ * JSON lines (>= 32 KiB) with sparse non-ASCII characters (<= 1.5625% UTF-8
+ * expansion), escape non-latin1 code units as `\uXXXX` and convert to a latin1
+ * 8-bit string before `JSON.parse` so JSC/Bun avoids 2-byte UTF-16 string
+ * doubling at the start of `claude -p` / SDK-hosted conversations.
+ */
+export function compactLargeInitializeLine(line: string): string {
+  if (
+    line.length < 32768 ||
+    !line.slice(0, 256).includes('"subtype":"initialize"')
+  ) {
+    return line
+  }
+  const extraUtf8Bytes = Buffer.byteLength(line, 'utf8') - line.length
+  if (extraUtf8Bytes === 0 || extraUtf8Bytes > line.length * 0.015625) {
+    return line
+  }
+  try {
+    let hasOddEscape = false
+    const escaped = line.replace(/[^\0-\xff]/g, (ch, offset: number) => {
+      let backslashes = 0
+      while (line.charCodeAt(offset - 1 - backslashes) === 92) {
+        backslashes++
+      }
+      hasOddEscape ||= backslashes % 2 === 1
+      return `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`
+    })
+    return hasOddEscape
+      ? line
+      : Buffer.from(escaped, 'latin1').toString('latin1')
+  } catch {
+    return line
+  }
 }
 
 export class StructuredIO implements StructuredIOHandle {
@@ -388,8 +504,17 @@ export class StructuredIO implements StructuredIOHandle {
   // error from the API.
   private readonly resolvedToolUseIds = new Set<string>()
   private prependedLines: string[] = []
-  private onControlRequestSent?: (request: SDKControlRequest) => void
+  private onControlRequestSent?: (request: SDKControlRequest) => boolean | void
   private onControlRequestResolved?: (requestId: string) => void
+
+  /**
+   * Official 2.1.332 (#20): refcount tracker for dialogs / elicitations parked
+   * exclusively on the host (Desktop, VS Code, Agent SDK) so Remote Control
+   * does not falsely display the session as running while waiting on the host.
+   */
+  readonly hostOnlyWait = new HostOnlyWaitTracker()
+  private endHostPromptWait?: () => void
+  private hostPromptLapse?: ReturnType<typeof setTimeout>
 
   /**
    * Official onUserDialogParked — fired when a request_user_dialog parks
@@ -712,7 +837,7 @@ export class StructuredIO implements StructuredIOHandle {
    * requests to claude.ai.
    */
   setOnControlRequestSent(
-    callback: ((request: SDKControlRequest) => void) | undefined,
+    callback: ((request: SDKControlRequest) => boolean | void) | undefined,
   ): void {
     this.onControlRequestSent = callback
   }
@@ -728,6 +853,41 @@ export class StructuredIO implements StructuredIOHandle {
     this.onControlRequestResolved = callback
   }
 
+  /** Official 2.1.332 (#20): mark a pending request as waiting on host UI only. */
+  holdHostOnlyWait(requestId: string): void {
+    this.pendingRequests.get(requestId)?.holdHostOnlyWait?.()
+  }
+
+  /** Official 2.1.332 (#20): release a host-only wait hold for a pending request. */
+  endHostOnlyWait(requestId: string): void {
+    this.pendingRequests.get(requestId)?.endHostOnlyWait?.()
+  }
+
+  /**
+   * Official 2.1.332 (#20 `setHostPromptOpen`): called on inbound
+   * `set_host_prompt_open` control request when Desktop/VS Code/SDK opens or
+   * closes a host-only dialog. Auto-clears after `timeoutMs` (default 90s).
+   */
+  setHostPromptOpen(
+    open: boolean,
+    timeoutMs: number = HOST_PROMPT_OPEN_DEFAULT_TIMEOUT_MS,
+  ): void {
+    if (this.hostPromptLapse !== undefined) {
+      clearTimeout(this.hostPromptLapse)
+      this.hostPromptLapse = undefined
+    }
+    if (open) {
+      this.endHostPromptWait ??= this.hostOnlyWait.hold()
+      this.hostPromptLapse = setTimeout(() => {
+        this.setHostPromptOpen(false)
+      }, timeoutMs)
+      this.hostPromptLapse.unref?.()
+      return
+    }
+    this.endHostPromptWait?.()
+    this.endHostPromptWait = undefined
+  }
+
   private async processLine(
     line: string,
   ): Promise<StdinMessage | SDKControlCancelRequest | SDKMessage | undefined> {
@@ -736,10 +896,9 @@ export class StructuredIO implements StructuredIOHandle {
       return undefined
     }
     try {
-      const message = normalizeControlMessageKeys(jsonParse(line)) as
-        | StdinMessage
-        | SDKControlCancelRequest
-        | SDKMessage
+      const message = normalizeControlMessageKeys(
+        jsonParse(compactLargeInitializeLine(line)),
+      ) as StdinMessage | SDKControlCancelRequest | SDKMessage
       if (message.type === 'keep_alive') {
         // Silently ignore keep-alive messages
         return undefined
@@ -1009,6 +1168,13 @@ export class StructuredIO implements StructuredIOHandle {
         ;(message as { message: unknown }).message = unwrap.inner
         logForDebugging('Repaired a nested user message (one level)')
       }
+      // Official 2.1.334 (#499): a stream-json user message whose `uuid` is
+      // null is handled as one without a uuid.
+      const userWithMaybeNullUuid = message as SDKMessage & { uuid?: unknown }
+      if (userWithMaybeNullUuid.uuid === null) {
+        const { uuid: _nullUuid, ...rest } = userWithMaybeNullUuid
+        return rest as SDKMessage
+      }
       return message
     } catch (error) {
       console.error(`Error parsing streaming input line: ${line}: ${error}`)
@@ -1049,11 +1215,37 @@ export class StructuredIO implements StructuredIOHandle {
         this.outbound.queued > 0 ? 'queued' : 'in_flight',
       )
     }
+    // Official 2.1.332 (#20): track host-only waits for dialogs / elicitations
+    // and unforwarded can_use_tool prompts so Remote Control shows waiting
+    // instead of running.
+    let releaseHostOnlyWait: (() => void) | undefined
+    const holdHostOnlyWait = () => {
+      releaseHostOnlyWait ??= this.hostOnlyWait.hold()
+    }
+    const endHostOnlyWait = () => {
+      releaseHostOnlyWait?.()
+      releaseHostOnlyWait = undefined
+    }
+    const isInteractiveHostRequest =
+      subtype === 'can_use_tool' ||
+      subtype === 'elicitation' ||
+      subtype === 'request_user_dialog'
     if (
-      (request as { subtype?: string }).subtype === 'can_use_tool' &&
-      this.onControlRequestSent
+      subtype === 'can_use_tool' &&
+      this.onControlRequestSent &&
+      this.onControlRequestSent(message) === false
     ) {
-      this.onControlRequestSent(message)
+      holdHostOnlyWait()
+    }
+    if (
+      isInteractiveHostRequest &&
+      subtype !== 'can_use_tool' &&
+      !(
+        subtype === 'request_user_dialog' &&
+        (request as { dialog_kind?: string }).dialog_kind === 'mcp_auth'
+      )
+    ) {
+      holdHostOnlyWait()
     }
     const aborted = () => {
       this.outbound.enqueue({
@@ -1131,9 +1323,12 @@ export class StructuredIO implements StructuredIOHandle {
           },
           reject,
           schema,
+          holdHostOnlyWait,
+          endHostOnlyWait,
         })
       })
     } finally {
+      endHostOnlyWait()
       if (!this.heldRequests.has(requestId)) {
         clearHold()
         this.pendingRequests.delete(requestId)
@@ -2159,7 +2354,21 @@ export async function executePermissionRequestHooksForSDK(
               )
             : permissionUpdates
           if (updatesToPersist.length > 0) {
-            persistPermissionUpdates(updatesToPersist)
+            const persistRes = persistPermissionUpdates(updatesToPersist)
+            if (persistRes.warning !== undefined) {
+              // Official 2.1.333 (#253 `zQi`): inform SDK host when a
+              // PermissionRequest hook's "Always allow" rules could not be saved.
+              const { enqueueSdkEvent } =
+                // eslint-disable-next-line @typescript-eslint/no-require-imports
+                require('../utils/sdkEventQueue.js') as typeof import('../utils/sdkEventQueue.js')
+              enqueueSdkEvent({
+                type: 'system',
+                subtype: 'informational',
+                content: persistRes.warning,
+                level: 'warning',
+                tag: 'permission_rule_not_saved',
+              })
+            }
             const currentAppState = toolUseContext.getAppState()
             const updatedContext = applyPermissionUpdates(
               currentAppState.toolPermissionContext,

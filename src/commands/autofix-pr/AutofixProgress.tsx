@@ -21,24 +21,34 @@ interface AutofixProgressProps {
 }
 
 /**
- * Official 2.1.327 (#447) `ee`: cancellation message shown immediately when Esc
- * closes `/autofix-pr`. Before spawning begins, says only "Autofix PR cancelled";
- * once launching may have started a cloud session, explains that stopping runs
- * in the background and any failure will be reported afterwards with a link.
+ * Official 2.1.327 (#447) + 2.1.333 (#276) `ne`/`$e`: cancellation message shown
+ * immediately when Esc closes `/autofix-pr`. Before spawning begins, says only
+ * "Autofix PR cancelled"; once launching may have started a cloud session,
+ * explains that Claude Code will stop it if one started, or report here if it can't.
  */
 export function formatAutofixCancelMessage(phase: AutofixPhase | 'checking' | 'spawning' | 'subscribing'): string {
   if (phase === 'detecting' || phase === 'checking' || phase === 'checking_eligibility') {
     return 'Autofix PR cancelled';
   }
-  return 'Autofix PR cancelled. Any cloud session it started will be stopped. If that fails, a link to stop it yourself will appear here.';
+  return 'Autofix PR cancelled. Claude Code will stop the cloud session if one started, or say so here if it can\u2019t.';
 }
 
 /**
- * Official 2.1.327 (#447) `ue`: message reported afterwards if stopping a
- * started cloud session failed after Esc closed the dialog.
+ * Official 2.1.327 (#447) + 2.1.333 (#276) `le`: message reported afterwards if
+ * stopping a started cloud session failed — directs the user to archive it.
  */
 export function formatAutofixStopFailedMessage(sessionUrl: string): string {
-  return `A cloud session had already started and Claude Code couldn't stop it, so it may still work on the PR. Stop it here: ${sessionUrl}`;
+  return `Claude Code couldn\u2019t stop the cloud autofix session it started, which may still work on the PR. To stop it, archive it: ${sessionUrl}`;
+}
+
+/**
+ * Official 2.1.333 (#276): message reported when Esc cancelled `/autofix-pr`
+ * after the session creation request had already been sent and no session ID
+ * came back, so a cloud session may have started anyway.
+ */
+export function formatAutofixMaybeStartedMessage(target: string, claudeAiOrigin = 'https://claude.ai'): string {
+  const origin = claudeAiOrigin.replace(/\/$/, '');
+  return `The cloud session may have started even though /autofix-pr was cancelled, and it may work on ${target}. Check ${origin}/code. If it\u2019s there, archive it.`;
 }
 
 const PHASE_LABELS: Record<AutofixPhase, string> = {

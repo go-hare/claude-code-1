@@ -26,9 +26,23 @@ import {
   shouldSkipAgentProxyGitSetupInChildSession,
 } from '../utils/agentProxy/ghShim.js'
 
-/** densable `f2h` */
+/**
+ * Official 2.1.333 (#285) `rOr` — POSIX shell snippet that reloads a refreshed
+ * session access token from `$CLAUDE_SESSION_INGRESS_TOKEN_FILE` (when set,
+ * a regular non-symlink file, and containing only safe token characters).
+ * Wrappers must expose the token file's directory (not a copy or single-file
+ * mount) so atomic replacements inside that directory are immediately visible.
+ */
+export function buildSessionTokenFileReloadSnippet(
+  envVar: string = 'CLAUDE_CODE_SESSION_ACCESS_TOKEN',
+): string {
+  return `if [ -n "\${${envVar}:-}" ] && [ -f "\${CLAUDE_SESSION_INGRESS_TOKEN_FILE:-}" ] && [ ! -h "\${CLAUDE_SESSION_INGRESS_TOKEN_FILE:-}" ]; then __ccr_session_token=; { IFS= read -r __ccr_session_token < "\${CLAUDE_SESSION_INGRESS_TOKEN_FILE:-}" || :; } 2>/dev/null; case "$__ccr_session_token" in ""|*[!A-Za-z0-9._-]*) ;; *) ${envVar}="$__ccr_session_token" ;; esac; unset __ccr_session_token; fi`
+}
+
+/** densable `f2h` / official 2.1.333 `j6d` (#285) */
 export const GIT_PROXY_CRED_HELPER_CONTENT = `#!/bin/sh
 test "$1" = get || exit 0
+${buildSessionTokenFileReloadSnippet('CLAUDE_CODE_SESSION_ACCESS_TOKEN')}
 printf "username=unused\\npassword=%s\\n" "$CLAUDE_CODE_SESSION_ACCESS_TOKEN"
 `
 
@@ -67,6 +81,34 @@ exit 0
 
 /** densable `MJl` */
 export const MIN_GIT_VERSION_FOR_SSH_SIGN: readonly [number, number] = [2, 34]
+
+/** Official 2.1.332 (#56) `K` — default timeout for `git --version`. */
+export const DEFAULT_GIT_VERSION_TIMEOUT_MS = 15_000
+
+/** Official 2.1.332 (#56) `cQ` — thrown when `git --version` hangs past its timeout. */
+export class GitVersionTimeoutError extends Error {
+  readonly op: string
+  readonly timeoutMs: number
+
+  constructor(op: string, timeoutMs: number) {
+    super(`${op} timed out after ${timeoutMs}ms`)
+    this.name = 'GitVersionTimeoutError'
+    this.op = op
+    this.timeoutMs = timeoutMs
+  }
+}
+
+/**
+ * Official 2.1.332 (#56): thrown by `configureGitSigning` when `checkGitForSigning`
+ * detects a hung `git --version` or unsupported git version, so startup reports
+ * that reason directly instead of claiming git isn't on PATH.
+ */
+export class GitConfigureCheckError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'GitConfigureCheckError'
+  }
+}
 
 /** densable `g2h` */
 export const GENERIC_HOOK_NAMES = [
@@ -189,7 +231,12 @@ export function governedSigningEntries(
 async function runGit(
   args: string[],
   opts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
-): Promise<{ stdout: string; stderr: string; code: number | null }> {
+): Promise<{
+  stdout: string
+  stderr: string
+  code: number | null
+  timedOut?: boolean
+}> {
   return await new Promise((resolve, reject) => {
     const child = spawn('git', args, {
       cwd: undefined,
@@ -199,6 +246,7 @@ async function runGit(
     })
     let stdout = ''
     let stderr = ''
+    let timedOut = false
     child.stdout?.on('data', d => {
       stdout += String(d)
     })
@@ -207,6 +255,7 @@ async function runGit(
     })
     const timeout = setTimeout(
       () => {
+        timedOut = true
         try {
           child.kill('SIGKILL')
         } catch {
@@ -222,9 +271,73 @@ async function runGit(
     })
     child.on('close', code => {
       clearTimeout(timeout)
-      resolve({ stdout, stderr, code })
+      resolve({ stdout, stderr, code, timedOut })
     })
   })
+}
+
+/**
+ * Official 2.1.332 (#56) `j(e)` — run `git --version` with a hard SIGKILL
+ * timeout and throw `GitVersionTimeoutError` (`cQ`) if it hangs instead of
+ * misreporting it as a missing `git` on PATH.
+ */
+export async function readGitVersion(
+  timeoutMs: number = DEFAULT_GIT_VERSION_TIMEOUT_MS,
+  execGit: (
+    args: string[],
+    opts?: { env?: NodeJS.ProcessEnv; timeoutMs?: number },
+  ) => Promise<{
+    stdout: string
+    stderr: string
+    code: number | null
+    timedOut?: boolean
+  }> = runGit,
+): Promise<string> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const res = await Promise.race([
+      execGit(['--version'], { timeoutMs }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new GitVersionTimeoutError('git --version', timeoutMs))
+        }, timeoutMs)
+      }),
+    ])
+    if (res.timedOut) {
+      throw new GitVersionTimeoutError('git --version', timeoutMs)
+    }
+    return res.stdout
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/**
+ * Official 2.1.332 (#56) `uYd` — pre-check `git --version` for `--configure-git`.
+ * Returns an actionable error string on timeout or git < 2.34, or `undefined` if ok.
+ */
+export async function checkGitForSigning(
+  onStatus: (msg: string) => void,
+  timeoutMs: number = DEFAULT_GIT_VERSION_TIMEOUT_MS,
+  readVersionFn: (ms: number) => Promise<string> = readGitVersion,
+): Promise<string | undefined> {
+  let versionStdout: string
+  try {
+    versionStdout = await readVersionFn(timeoutMs)
+  } catch (err) {
+    if (!(err instanceof GitVersionTimeoutError)) throw err
+    return `\`git --version\` did not answer within ${timeoutMs / 1000} s. Check for a git wrapper that waits, or a mount that hangs`
+  }
+  const ok = gitSupportsSshSign(versionStdout)
+  if (ok === null) {
+    onStatus(
+      `[runner:git] --configure-git: could not parse git version from "${versionStdout.trim()}"; proceeding without version check`,
+    )
+  } else if (!ok) {
+    const [c, u] = MIN_GIT_VERSION_FOR_SSH_SIGN
+    return `--configure-git requires git >= ${c}.${u} for SSH commit signing (found: ${versionStdout.trim()}). Upgrade git in your runner image, or omit --configure-git and manage git identity yourself`
+  }
+  return undefined
 }
 
 const WIPABLE_DIR_ERROR_CODES = new Set([
@@ -490,18 +603,14 @@ export async function configureGitSigning(opts: {
   execPath: string
   gitConfigPath?: string
   onStatus: (msg: string) => void
+  versionTimeoutMs?: number
 }): Promise<string> {
-  const ver = await runGit(['--version'])
-  const ok = gitSupportsSshSign(ver.stdout)
-  if (ok === null) {
-    opts.onStatus(
-      `[runner:git] --configure-git: could not parse git version from "${ver.stdout.trim()}"; proceeding without version check`,
-    )
-  } else if (!ok) {
-    const [c, u] = MIN_GIT_VERSION_FOR_SSH_SIGN
-    throw new Error(
-      `--configure-git requires git >= ${c}.${u} for SSH commit signing (found: ${ver.stdout.trim()}). Upgrade git in your runner image, or omit --configure-git and manage git identity yourself`,
-    )
+  const checkFailure = await checkGitForSigning(
+    opts.onStatus,
+    opts.versionTimeoutMs ?? DEFAULT_GIT_VERSION_TIMEOUT_MS,
+  )
+  if (checkFailure !== undefined) {
+    throw new GitConfigureCheckError(checkFailure)
   }
   const runnerDir = join(opts.baseDir, '.runner')
   await mkdir(runnerDir, { recursive: true })

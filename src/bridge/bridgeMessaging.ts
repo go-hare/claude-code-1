@@ -596,6 +596,8 @@ export type ServerControlRequestHandlers = {
   }>
   sideQuestionDeadlineMs?: number
   cancellableRequests?: Map<string, AbortController>
+  /** Official 2.1.333 #225: deduplicate replayed interrupt requests after reconnect so Stop never applies twice. */
+  seenInterruptRequestIds?: BoundedUUIDSet
 }
 
 export const SIDE_QUESTION_TIMEOUT_MS = 660_000
@@ -753,6 +755,7 @@ export function handleServerControlRequest(
     onSideQuestion,
     sideQuestionDeadlineMs,
     cancellableRequests,
+    seenInterruptRequestIds,
   } = handlers
   if (!transport) {
     logForDebugging(
@@ -970,7 +973,22 @@ export function handleServerControlRequest(
     }
 
     case 'interrupt':
-      onInterrupt?.()
+      // Official 2.1.333 #225: if a Stop (interrupt) control_request with the
+      // same request_id is replayed after reconnect, ack it without firing
+      // onInterrupt a second time.
+      if (
+        request.request_id &&
+        seenInterruptRequestIds?.has(request.request_id)
+      ) {
+        logForDebugging(
+          `[bridge:repl] Ignoring replayed interrupt control_request request_id=${request.request_id}`,
+        )
+      } else {
+        if (request.request_id) {
+          seenInterruptRequestIds?.add(request.request_id)
+        }
+        onInterrupt?.()
+      }
       response = {
         type: 'control_response',
         response: {

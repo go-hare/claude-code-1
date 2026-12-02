@@ -141,7 +141,7 @@ describe('RemoteTriggerTool audit', () => {
     expect(result.data.status).toBe(200)
     expect(result.data.json).toContain('trigger-1')
     expect(result.data.summary).toContain(
-      'no run sessions recorded for this routine',
+      'no run sessions recorded for this scheduled task',
     )
   })
 

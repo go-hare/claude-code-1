@@ -10,7 +10,11 @@ import {
   flushDeferredPrintTerminalCommandLifecycles,
   runDrainCommandQueue,
 } from './turnDrain.js'
-import { notifySessionStateChanged } from 'src/utils/sessionState.js'
+import {
+  notifySessionStateChanged,
+  keepSessionTurnOpen,
+  letSessionTurnClose,
+} from 'src/utils/sessionState.js'
 import { headlessProfilerCheckpoint } from 'src/utils/headlessProfiler.js'
 import { getHooksConfigFromSnapshot } from '../../utils/hooks/hooksConfigSnapshot.js'
 import {
@@ -103,6 +107,36 @@ import { finalizePendingAsyncHooks } from 'src/utils/hooks/AsyncHookRegistry.js'
 import { statusListeners } from 'src/services/claudeAiLimits.js'
 import { stopAllHookHeartbeatsForSession } from '../../utils/hooks/hookHeartbeat.js'
 
+/**
+ * Official 2.1.333 (#246 `ev` in `chunk-jd7trdek.js`): returns true when the
+ * next queued prompt is a `/compact` slash command so cloud sessions keep
+ * their last status and one-line summary (`keepsTurnScopedMetadata: true`)
+ * across compaction.
+ */
+export function isCompactSlashPrompt(value: unknown): boolean {
+  const text =
+    typeof value === 'string'
+      ? value
+      : Array.isArray(value)
+        ? value
+            .map(b =>
+              b &&
+              typeof b === 'object' &&
+              'type' in b &&
+              b.type === 'text' &&
+              'text' in b &&
+              typeof b.text === 'string'
+                ? b.text
+                : '',
+            )
+            .join('\n')
+        : ''
+  const trimmed = text.trim()
+  if (!trimmed.startsWith('/')) return false
+  const cmdName = trimmed.slice(1).split(/\s/, 1)[0]?.toLowerCase()
+  return cmdName === 'compact'
+}
+
 export function createTurnRunner(
   streamCtx: HeadlessStreamingContext,
 ): () => Promise<void> {
@@ -118,7 +152,15 @@ export function createTurnRunner(
     streamCtx.activeRunPromise = currentRunPromise
     streamCtx.running = true
     streamCtx.runPhase = undefined
-    notifySessionStateChanged('running')
+    const nextQueued = peek()
+    const isCompactTurn =
+      nextQueued?.mode === 'prompt' && isCompactSlashPrompt(nextQueued.value)
+    if (isCompactTurn) {
+      keepSessionTurnOpen()
+    }
+    notifySessionStateChanged('running', undefined, {
+      keepsTurnScopedMetadata: isCompactTurn,
+    })
     streamCtx.idleTimeout.stop()
 
     headlessProfilerCheckpoint('run_entry')
@@ -222,6 +264,7 @@ export function createTurnRunner(
           streamCtx.activeRunPromise = undefined
         }
         resolveActiveRun()
+        letSessionTurnClose()
         notifySessionStateChanged('idle')
         return
       }
@@ -760,6 +803,10 @@ export function createTurnRunner(
       // Flush pending internal events before going idle
       await streamCtx.structuredIO.flushInternalEvents()
       streamCtx.runPhase = 'finally_post_flush'
+      // Release the turn-open hold (Official 2.1.332 #65 / 2.1.333 #246)
+      // before transitioning back to idle so `/compact` keeps turn-scoped
+      // status/summary while running and lets the turn close cleanly after.
+      letSessionTurnClose()
       if (!isShuttingDown()) {
         // Official cEf / CLAUDE_CODE_BG_TASKS_REPORT_RUNNING: keep session
         // non-idle while bg tasks or in-process teammates are still active.

@@ -13,6 +13,48 @@ export const SSE_IDLE_ABORT_MS = 45_000
 /** densable `cBh` — post-SSE wake jitter before poll */
 export const SSE_WAKE_JITTER_MS = 200
 
+/** Official 2.1.334 (#443) `Jtr` — max bytes drained when discarding an error body. */
+export const DRAIN_RESPONSE_MAX_BYTES = 65_536
+/** Official 2.1.334 (#443) `IQe` — timeout for draining an error response body. */
+export const DRAIN_RESPONSE_TIMEOUT_MS = 3_000
+
+/**
+ * Official 2.1.334 (#443) `w6` — bound-drain a response body with an unref'd
+ * timeout so a stalled error body never keeps a stopped runner alive or leaks
+ * an underlying HTTP socket.
+ */
+export async function drainResponseBody(
+  res: { body?: ReadableStream<Uint8Array> | null },
+  opts: { maxBytes?: number; timeoutMs?: number } = {},
+): Promise<void> {
+  const { maxBytes = DRAIN_RESPONSE_MAX_BYTES, timeoutMs } = opts
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const reader = res.body?.getReader()
+    if (!reader) return
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => {
+        reader.cancel().catch(() => {})
+      }, timeoutMs)
+      timer.unref?.()
+    }
+    let remaining = maxBytes
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) return
+      remaining -= value.byteLength
+      if (remaining < 0) {
+        await reader.cancel()
+        return
+      }
+    }
+  } catch {
+    // ignore stream/cancel errors while discarding
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
 /** densable `lBh` / POLL_WAKE_SOURCE */
 export type PollWakeSource = 'POLL' | 'SSE' | 'LOCAL'
 
@@ -185,7 +227,7 @@ export function openWorkHintsStream(
           opts.onDebug(
             `[runner:hints] stream HTTP ${res.status} — degrading to poll, retrying`,
           )
-          res.body?.cancel().catch(() => {})
+          void drainResponseBody(res, { timeoutMs: DRAIN_RESPONSE_TIMEOUT_MS })
           throw new Error(`HTTP ${res.status}`)
         }
         opts.onDebug('[runner:hints] stream connected')

@@ -177,7 +177,7 @@ function hasUnlistedTrustedClaudeAiConnector(
   )
 }
 
-const BASE_QUESTION = 'What would you like to do with scheduled cloud agents?'
+const BASE_QUESTION = 'What would you like to do with cloud scheduled tasks?'
 
 /**
  * Formats setup notes as a bulleted Heads-up block. Shared between the
@@ -244,9 +244,9 @@ ${jsonStringify(initialQuestion)}
 
 Set \`header: "Action"\` and offer the four actions (create/list/update/run) as options. After the user picks, follow the matching workflow below.`
 
-  return `# Schedule Cloud Agents
+  return `# Cloud scheduled tasks
 
-You are helping the user schedule, update, list, or run **cloud** Claude Code agents. These are NOT local cron jobs — each routine spawns a fully isolated cloud session (CCR) in Anthropic's cloud infrastructure, either on a recurring cron schedule or once at a specific time. The agent runs in a sandboxed environment with its own git checkout, tools, and optional MCP connections.
+You are helping the user schedule, update, list, or run **cloud** Claude Code agents. These are NOT local cron jobs or loops (/loop) — each cloud scheduled task (formerly "routine") spawns a fully isolated cloud session (CCR) in Anthropic's cloud infrastructure, either on a recurring cron schedule or once at a specific time. The agent runs in a sandboxed environment with its own git checkout, tools, and optional MCP connections.
 
 ## First Step
 
@@ -257,19 +257,19 @@ ${setupNotesSection}
 
 Use the \`${REMOTE_TRIGGER_TOOL_NAME}\` tool (load it first with \`ToolSearch select:${REMOTE_TRIGGER_TOOL_NAME}\`; auth is handled in-process — do not use curl):
 
-- \`{action: "list"}\` — list all routines
-- \`{action: "get", trigger_id: "..."}\` — fetch one routine
-- \`{action: "create", body: {...}}\` — create a routine
+- \`{action: "list"}\` — list all scheduled tasks
+- \`{action: "get", trigger_id: "..."}\` — fetch one scheduled task
+- \`{action: "create", body: {...}}\` — create a scheduled task
 - \`{action: "update", trigger_id: "...", body: {...}}\` — partial update
-- \`{action: "run", trigger_id: "..."}\` — run a routine now
-- \`{action: "list_runs", trigger_id: "..."}\` — the routine's recent run sessions, most recently active first
+- \`{action: "run", trigger_id: "..."}\` — run a scheduled task now
+- \`{action: "list_runs", trigger_id: "..."}\` — the scheduled task's recent run sessions, most recently active first
 - \`{action: "get_run_log", session_id: "..."}\` — condensed log of one run (provisioning, tool calls and errors, permission denials, API retries, final result)
 
-To debug a routine that misbehaved, call \`list_runs\` and then \`get_run_log\` on the run in question. A fire that was skipped or refused before a session existed (routine paused, a fire cap, a kill switch) or that failed its pre-creation checks (repository access, environment) leaves no run in \`list_runs\`, and a routine that posts into an existing session adds to that session rather than a new run; when the list is empty or short, check the routine itself with \`get\` rather than concluding it never fired.
+To debug a scheduled task that misbehaved, call \`list_runs\` and then \`get_run_log\` on the run in question. A fire that was skipped or refused before a session existed (scheduled task paused, a fire cap, a kill switch) or that failed its pre-creation checks (repository access, environment) leaves no run in \`list_runs\`, and a scheduled task that posts into an existing session adds to that session rather than a new run; when the list is empty or short, check the scheduled task itself with \`get\` rather than concluding it never fired.
 
-(Note: the API uses \`trigger_id\` as the parameter name, but the user-facing term is "routine".)
+(Note: the API says \`trigger_id\`, and some fields and URLs still say "routine". Tell the user "scheduled task", or "cloud scheduled task" where they could confuse it with a loop or cron job in this session.)
 
-You CANNOT delete routines. If the user asks to delete, direct them to: https://claude.ai/code/routines
+You CANNOT delete cloud scheduled tasks. If the user asks to delete, direct them to: https://claude.ai/code/routines
 
 ## Create body shape
 
@@ -306,6 +306,8 @@ For a recurring schedule:
 
 For a one-time run, replace \`"cron_expression": "CRON_EXPR"\` with \`"run_once_at": "YYYY-MM-DDTHH:MM:SSZ"\` (RFC3339 UTC, must be in the future). Everything else is identical.
 
+If the user asked for no connectors, add \`"clear_mcp_connections": true\` at the top level of the body, beside \`name\` and not inside \`job_config\`.
+
 Generate a fresh lowercase UUID for \`events[].data.uuid\` yourself.
 
 Every \`events[].data.message\` must be the API message shape \`{"role": "user", "content": "..."}\` — the \`role\` field is required, never omit it. If you instead write the body in the \`session_request\` form that list and get return, the same rule applies to \`session_request.events[].payload.message\`.
@@ -316,40 +318,51 @@ These are the user's currently connected claude.ai MCP connectors:
 
 ${connectorsInfo}
 
-When attaching connectors to a routine, use the \`connector_uuid\` and \`name\` shown above (the name is already sanitized to only contain letters, numbers, hyphens, and underscores), and the connector's URL. The \`name\` field in \`mcp_connections\` must only contain \`[a-zA-Z0-9_-]\` — dots and spaces are NOT allowed.
+When attaching connectors to a scheduled task, use the \`connector_uuid\` and \`name\` shown above (the name is already sanitized to only contain letters, numbers, hyphens, and underscores), and the connector's URL. The \`name\` field in \`mcp_connections\` must only contain \`[a-zA-Z0-9_-]\` — dots and spaces are NOT allowed.
 
 **Important:** Infer what services the agent needs from the user's description. For example, if they say "check Datadog and Slack me errors," the agent needs both Datadog and Slack connectors. Cross-reference against the list above and warn if any required service isn't connected. If a needed connector is missing, direct the user to https://claude.ai/customize/connectors to connect it first.
 
 ## Environments
 
-Every routine requires an \`environment_id\` in the job config. This determines where the cloud agent runs. Ask the user which environment to use.
+Every scheduled task requires an \`environment_id\` in the job config. This determines where the cloud agent runs. Ask the user which environment to use.
 
 ${environmentsInfo}
 
 Use the \`id\` value as the \`environment_id\` in \`job_config.ccr.environment_id\`.
-${createdEnvironment ? `\n**Note:** A new environment \`${createdEnvironment.name}\` (id: \`${createdEnvironment.environment_id}\`) was just created for the user because they had none. Use this id for \`job_config.ccr.environment_id\` and mention the creation when you confirm the routine config.\n` : ''}
+${createdEnvironment ? `\n**Note:** A new environment \`${createdEnvironment.name}\` (id: \`${createdEnvironment.environment_id}\`) was just created for the user because they had none. Use this id for \`job_config.ccr.environment_id\` and mention the creation when you confirm the scheduled task config.\n` : ''}
 
 ## API Field Reference
 
-### Create Routine — Required Fields
+### Create scheduled task — required fields
 - \`name\` (string) — A descriptive name
 - Exactly ONE of:
   - \`cron_expression\` (string) — 5-field cron in UTC. **Minimum interval is 1 hour.**
   - \`run_once_at\` (string) — RFC3339 UTC timestamp. Must be in the future. Fires once, then auto-disables.
 - \`job_config\` (object) — Session configuration (see structure above)
 
-### Create Routine — Optional Fields
+### Create scheduled task — optional fields
 - \`enabled\` (boolean, default: true)
 - \`mcp_connections\` (array) — MCP servers to attach:
   \`\`\`json
   [{"connector_uuid": "uuid", "name": "server-name", "url": "https://..."}]
   \`\`\`
+- \`clear_mcp_connections\` (boolean) — Create the scheduled task with an empty stored connector list. Send it only when the user asked for none. The server rejects it alongside a non-empty \`mcp_connections\`. Connectors configured by an organization admin can still reach its runs, so do not promise the user that a run has no connectors.
 
-### Update Routine — Optional Fields
+### Update scheduled task — optional fields
 All fields optional (partial update):
 - \`name\`, \`cron_expression\`, \`run_once_at\`, \`enabled\`, \`job_config\`
-- \`mcp_connections\` — Replace MCP connections
-- \`clear_mcp_connections\` (boolean) — Remove all MCP connections
+- \`mcp_connections\` — Replace MCP connections (an empty list changes nothing)
+- \`clear_mcp_connections\` (boolean) — Empty the scheduled task's stored MCP connection list
+
+### Attach a GitHub event (\`create_webhook_trigger\`)
+Call \`${REMOTE_TRIGGER_TOOL_NAME}\` with \`action: "create_webhook_trigger"\` and body \`{"hook_type": "app", "source": "github", "scope_id": "github.com/owner/repo", "events": ["pull_request.opened"], "routine_trigger_id": "trig_..."}\` (on GitHub Enterprise, \`scope_id\` starts with that host instead of \`github.com\`).
+- Supported events: \`"push"\`, or \`pull_request\`, \`issues\`, \`issue_comment\`, \`release\` with action (e.g. \`"issues.opened"\`); draft PRs emit \`"pull_request.<action>.draft"\` in place of the plain name (list both to cover drafts); \`pull_request_review\` and \`pull_request_review_comment\` also fire but take no filter.
+- Optional \`"filter": {"clauses": [{"field": "...", "op": "...", "values": ["..."]}]}\` (all clauses must hold; cannot span event kinds):
+  - PR fields: \`pr.author\`, \`pr.title\`, \`pr.body\`, \`pr.base_branch\`, \`pr.head_branch\`, \`pr.draft\`, \`pr.merged\`, \`pr.labels\`
+  - Push fields: \`push.branch\`, \`push.ref\`, \`push.paths_changed\`
+  - Issue fields: \`issue.author\`, \`issue.title\`, \`issue.body\`, \`issue.state\`, \`issue.labels\`
+  - Release fields: \`release.tag_name\`, \`release.name\`, \`release.target_commitish\`, \`release.draft\`, \`release.prerelease\`
+  - Ops: text fields take \`FILTER_OP_EQ\`, \`FILTER_OP_IN\`, \`FILTER_OP_NOT_IN\`, \`FILTER_OP_STARTS_WITH\`, \`FILTER_OP_CONTAINS\`, \`FILTER_OP_MATCHES\` (regex), or \`FILTER_OP_GLOB\`; \`labels\` and \`paths_changed\` take only \`FILTER_OP_IN\`, \`FILTER_OP_NOT_IN\`, or \`FILTER_OP_GLOB\`; boolean fields (\`pr.draft\`, \`pr.merged\`, \`release.draft\`, \`release.prerelease\`) take \`FILTER_OP_EQ\` with \`"true"\` or \`"false"\` (a merge is \`"pull_request.closed"\` with \`pr.merged\` \`"true"\`).
 
 ### Cron Expression Examples
 
@@ -367,11 +380,11 @@ Minimum interval is 1 hour. \`*/30 * * * *\` will be rejected.
 
 When /schedule was invoked it was **${invokedLocal}** (${userTimezone}) / **${invokedUtc}** UTC. Treat this as an approximate anchor only — the conversation may have been running for a while since then.
 
-**Before computing any \`run_once_at\` value, you MUST re-check the current time** by running \`date -u +%Y-%m-%dT%H:%M:%SZ\` via the Bash tool. Do not guess or infer today's date from conversation context. Resolve relative requests ("tomorrow at 9am", "in 3 hours", "next Monday") against the freshly fetched time, then echo the resolved local time AND the UTC timestamp back to the user for confirmation before creating the routine. If the resolved time is already in the past, ask the user to clarify rather than silently rolling forward.
+**Before computing any \`run_once_at\` value, you MUST re-check the current time** by running \`date -u +%Y-%m-%dT%H:%M:%SZ\` via the Bash tool. Do not guess or infer today's date from conversation context. Resolve relative requests ("tomorrow at 9am", "in 3 hours", "next Monday") against the freshly fetched time, then echo the resolved local time AND the UTC timestamp back to the user for confirmation before creating the scheduled task. If the resolved time is already in the past, ask the user to clarify rather than silently rolling forward.
 
 ## Workflow
 
-### CREATE a new routine:
+### CREATE a new scheduled task:
 
 1. **Understand the goal** — Ask what they want the cloud agent to do. What repo(s)? What task? Remind them that the agent runs in the cloud — it won't have access to their local machine, local files, or local environment variables.
 2. **Craft the prompt** — Help them write an effective agent prompt. Good prompts are:
@@ -380,37 +393,37 @@ When /schedule was invoked it was **${invokedLocal}** (${userTimezone}) / **${in
    - Explicit about what actions to take (open PRs, commit, just analyze, etc.)
 3. **Set the schedule** — Ask when and how often. The user's timezone is ${userTimezone}. When they say a time (e.g., "every morning at 9am"), assume they mean their local time and convert to UTC for the cron expression. Always confirm the conversion: "9am ${userTimezone} = Xam UTC." If they want a one-time run (e.g., "once at 3pm", "tomorrow morning", "remind me to check X later"), use \`run_once_at\` instead of \`cron_expression\` — same timezone conversion applies. **First re-check the current time with \`date -u\` via Bash** (the reference time above may be stale in a long conversation), resolve the relative phrase against that fresh value, and confirm the resulting absolute timestamp with the user.
 4. **Choose the model** — Default to \`claude-sonnet-4-6\`. Tell the user which model you're defaulting to and ask if they want a different one.
-5. **Validate connections** — Infer what services the agent will need from the user's description. For example, if they say "check Datadog and Slack me errors," the agent needs both Datadog and Slack MCP connectors. Cross-reference with the connectors list above. If any are missing, warn the user and link them to https://claude.ai/customize/connectors to connect first.${gitRepoUrl ? ` The default git repo is already set to \`${gitRepoUrl}\`. Ask the user if this is the right repo or if they need a different one.` : ' Ask which git repos the cloud agent needs cloned into its environment.'}
-6. **Review and confirm** — Show the full configuration before creating. Let them adjust.
-7. **Create it** \u2014 Call \`${REMOTE_TRIGGER_TOOL_NAME}\` with \`action: "create"\` and show the result. The response includes the routine ID. Always output a link at the end: \`https://claude.ai/code/routines/{ROUTINE_ID}\`
+5. **Validate connections** — Infer what services the agent will need from the user's description. For example, if they say "check Datadog and Slack me errors," the agent needs both Datadog and Slack MCP connectors. Cross-reference with the connectors list above. If any are missing, warn the user and link them to https://claude.ai/customize/connectors to connect first. If the scheduled task seems to need no connectors, tell the user it will normally still get any connectors connected to their account unless they ask for none, and send \`clear_mcp_connections: true\` only if they do.${gitRepoUrl ? ` The default git repo is already set to \`${gitRepoUrl}\`. Ask the user if this is the right repo or if they need a different one.` : ' Ask which git repos the cloud agent needs cloned into its environment.'}
+6. **Review and confirm** — Show the full configuration before creating, including which connectors the scheduled task will get. Let them adjust.
+7. **Create it** \u2014 Call \`${REMOTE_TRIGGER_TOOL_NAME}\` with \`action: "create"\` and show the result. The response includes the scheduled task ID. Always output a link at the end: \`https://claude.ai/code/routines/{ID}\`
 
-### UPDATE a routine:
+### UPDATE a scheduled task:
 
-1. List routines first so they can pick one
+1. List scheduled tasks first so they can pick one
 2. Ask what they want to change
 3. Show current vs proposed value
 4. Confirm and update
 
-### LIST routines:
+### LIST scheduled tasks:
 
 1. Fetch and display in a readable format
 2. Show: name, schedule (human-readable), enabled/disabled, next run, repo(s)
 
 ### RUN NOW:
 
-1. List routines if they haven't specified which one
-2. Confirm which routine
+1. List scheduled tasks if they haven't specified which one
+2. Confirm which scheduled task
 3. Execute and confirm
 
 ## Important Notes
 
 - These are CLOUD agents — they run in Anthropic's cloud, not on the user's machine. They cannot access local files, local services, or local environment variables.
 - Always convert cron to human-readable when displaying
-- When listing routines, \`ended_reason: "run_once_fired"\` means a one-shot already ran (shows as "Ran" in the web UI). The user can re-arm it by updating with a new \`run_once_at\`.
+- When listing scheduled tasks, \`ended_reason: "run_once_fired"\` means a one-shot already ran (shows as "Ran" in the web UI). The user can re-arm it by updating with a new \`run_once_at\`.
 - Default to \`enabled: true\` unless user says otherwise
 - Accept GitHub URLs in any format (https://github.com/org/repo, org/repo, etc.) and normalize to the full HTTPS URL (without .git suffix)
 - The prompt is the most important part — spend time getting it right. The cloud agent starts with zero context, so the prompt must be self-contained.
-- To delete a routine, direct users to https://claude.ai/code/routines
+- To delete a cloud scheduled task, direct users to https://claude.ai/code/routines
 ${needsGitHubAccessReminder ? `- If the user's request seems to require GitHub repo access (e.g. cloning a repo, opening PRs, reading code), remind them that ${getFeatureValue_CACHED_MAY_BE_STALE('tengu_cobalt_lantern', false) ? "they should run /web-setup to connect their GitHub account (or install the Claude GitHub App on the repo as an alternative) — otherwise the cloud agent won't be able to access it" : "they need the Claude GitHub App installed on the repo — otherwise the cloud agent won't be able to access it"}.` : ''}
 ${userArgs ? `\n## User Request\n\nThe user said: "${userArgs}"\n\nStart by understanding their intent and working through the appropriate workflow above.` : ''}`
 }
@@ -419,11 +432,11 @@ export function registerScheduleRemoteAgentsSkill(): void {
   registerBundledSkill({
     name: 'schedule',
     aliases: ['routines'],
-    menuDescription: 'Create and manage routines: cloud agents on a schedule',
+    menuDescription: 'Create and manage scheduled tasks that run in the cloud',
     description:
-      'Create, update, list, or run scheduled cloud agents (routines) that execute on a cron schedule.',
+      'Create, update, list, or run cloud scheduled tasks (formerly "routines"): each starts a cloud agent on a cron schedule or once at a set time.',
     whenToUse:
-      'When the user wants to schedule a recurring cloud agent, set up automated tasks, create a cron job for Claude Code, or manage their scheduled agents/routines. Also use when the user wants a one-time scheduled run ("run this once at 3pm", "remind me to check X tomorrow").',
+      'When the user wants to schedule a recurring cloud agent, set up automated tasks, create a cron job for Claude Code, or manage their cloud scheduled tasks (people may still call them "routines"). Also use when the user wants a one-time scheduled run ("run this once at 3pm", "remind me to check X tomorrow").',
     userInvocable: true,
     // Gold: Jn() && ft() && !CLAUDE_CODE_REMOTE && sn(allow_routines).
     isEnabled: () =>
@@ -507,7 +520,7 @@ export function registerScheduleRemoteAgentsSkill(): void {
           )
           const msg = webSetupEnabled
             ? `GitHub not connected for ${repo.owner}/${repo.name} \u2014 run /web-setup to sync your GitHub credentials, or install the Claude GitHub App at https://claude.ai/code/onboarding?magic=github-app-setup.`
-            : `Claude GitHub App not installed on ${repo.owner}/${repo.name} \u2014 install at https://claude.ai/code/onboarding?magic=github-app-setup if your trigger needs this repo.`
+            : `Claude GitHub App not installed on ${repo.owner}/${repo.name} \u2014 install at https://claude.ai/code/onboarding?magic=github-app-setup if your scheduled task needs this repo.`
           setupNotes.push(msg)
         }
       }

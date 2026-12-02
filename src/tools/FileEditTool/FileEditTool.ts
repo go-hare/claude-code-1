@@ -80,6 +80,7 @@ import {
   matchingRuleForInput,
   matchesPathRule,
 } from 'src/utils/permissions/filesystem.js'
+import { refuseCoworkMountPathWrite } from 'src/utils/filePersistence/filePersistence.js'
 import type { PermissionDecision } from 'src/utils/permissions/PermissionResult.js'
 import { validateInputForSettingsFileEdit } from 'src/utils/settings/validateEditTool.js'
 import { NOTEBOOK_EDIT_TOOL_NAME } from '../NotebookEditTool/constants.js'
@@ -273,6 +274,13 @@ export const FileEditTool = buildTool({
         const hostRefusal = remoteHostForwardRefusal(input, FILE_EDIT_TOOL_NAME)
         if (hostRefusal) return { ...hostRefusal, errorCode: 14 }
         const { file_path, old_string, new_string, replace_all = false } = input
+        // Official 2.1.333 (#274 `syn`): refuse Cowork connected-folder mount paths
+        const coworkMountRefusal = refuseCoworkMountPathWrite(
+          FILE_EDIT_TOOL_NAME,
+          'file_path',
+          file_path,
+        )
+        if (coworkMountRefusal) return coworkMountRefusal
         // Use expandPath for consistent path normalization (especially on Windows
         // where "/" vs "\" can cause readFileState lookup mismatches)
         const fullFilePath = expandPath(file_path, deps.cwd?.())
@@ -759,6 +767,8 @@ export const FileEditTool = buildTool({
               updateFileHistoryState,
               absoluteFilePath,
               parentMessage.uuid,
+              // Official 2.1.333 (#216): Edit only creates a file when old_string === ''.
+              input.old_string === '',
             )
           }
 

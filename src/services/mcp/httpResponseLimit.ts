@@ -11,6 +11,33 @@ import {
 
 export const HTTP_MCP_MAX_RESPONSE_BYTES = 16777216 // 16 MiB (hke)
 export const HTTP_MCP_MAX_SSE_EVENT_BYTES = 4 * HTTP_MCP_MAX_RESPONSE_BYTES // 64 MiB (rd)
+/** Official 2.1.334 (#475) `sh = 25` ms minimum interval between rapid GET SSE reconnects. */
+export const SSE_RECONNECT_MIN_INTERVAL_MS = 25
+/** Official 2.1.334 (#475) `ih = 3` burst threshold before pacing rapid GET SSE reconnects. */
+export const SSE_RECONNECT_QUICK_BURST_LIMIT = 3
+
+function sleepWithSignal(
+  ms: number,
+  signal?: AbortSignal | null,
+): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason ?? new DOMException('Aborted', 'AbortError'),
+    )
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 const SSE_CONTENT_TYPE_RE = /^\s*text\/event-stream\s*(?:;|$)/i
 const SSE_MEMCHR_THRESHOLD = 32
@@ -104,11 +131,44 @@ export function createResponseSizeLimitTransform(
 
 export function wrapFetchWithResponseLimit(
   baseFetch: FetchLike,
-  options: { refusesCodings?: boolean } = {},
+  options: {
+    refusesCodings?: boolean
+    minSseIntervalMs?: number
+    quickBurstLimit?: number
+    now?: () => number
+    sleep?: (ms: number, signal?: AbortSignal | null) => Promise<void>
+  } = {},
 ): FetchLike {
   const refusesCodings = options.refusesCodings === true
+  const minIntervalMs =
+    options.minSseIntervalMs ?? SSE_RECONNECT_MIN_INTERVAL_MS
+  const quickBurstLimit =
+    options.quickBurstLimit ?? SSE_RECONNECT_QUICK_BURST_LIMIT
+  const nowFn = options.now ?? (() => performance.now())
+  const sleepFn = options.sleep ?? sleepWithSignal
+  // Official 2.1.334 (#475) `Ao` (`chunk-qr1speva.js @63038`): pace rapid GET
+  // `text/event-stream` reconnect loops (e.g. server sends `retry: 0` and
+  // keeps closing the stream), tracked separately for with/without Last-Event-ID.
+  const withoutLastEventId = { lastAt: -Infinity, quick: 0 }
+  const withLastEventId = { lastAt: -Infinity, quick: 0 }
+
   return async (input: string | URL, init?: RequestInit) => {
     const method = (init?.method ?? 'GET').toUpperCase()
+    const reqHeaders = new Headers(init?.headers)
+    if (
+      method === 'GET' &&
+      reqHeaders.get('accept')?.includes('text/event-stream')
+    ) {
+      const tracker = reqHeaders.has('last-event-id')
+        ? withLastEventId
+        : withoutLastEventId
+      const waitMs = tracker.lastAt + minIntervalMs - nowFn()
+      tracker.quick = waitMs > 0 ? tracker.quick + 1 : 0
+      if (tracker.quick > quickBurstLimit) {
+        await sleepFn(waitMs, init?.signal)
+      }
+      tracker.lastAt = nowFn()
+    }
     const canDecompress = typeof DecompressionStream !== 'undefined'
     const response = await baseFetch(input, {
       ...init,
@@ -157,7 +217,6 @@ export function wrapFetchWithResponseLimit(
         )
       : response.body
 
-    const reqHeaders = new Headers(init?.headers)
     let maxBodyBytes = HTTP_MCP_MAX_RESPONSE_BYTES
     if (
       response.ok &&

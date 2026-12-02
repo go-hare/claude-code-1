@@ -1,4 +1,5 @@
 import chalk from 'chalk'
+import { fstatSync } from 'fs'
 import { toString as qrToString } from 'qrcode'
 import {
   BRIDGE_FAILED_INDICATOR,
@@ -39,15 +40,45 @@ async function generateQr(url: string): Promise<string[]> {
   return qr.split('\n').filter((line: string) => line.length > 0)
 }
 
+/**
+ * Official 2.1.333 #295: detect when stdout is a regular file or the systemd
+ * journal so unchanged status blocks are not re-emitted every second.
+ */
+export function isStdoutFileOrJournal(
+  fstatFn: (fd: number) => {
+    isFile(): boolean
+    dev: number
+    ino: number
+  } = fstatSync,
+  journalStream: string | undefined = process.env.JOURNAL_STREAM,
+): boolean {
+  try {
+    const st = fstatFn(1)
+    return (
+      st.isFile() ||
+      (journalStream !== undefined && journalStream === `${st.dev}:${st.ino}`)
+    )
+  } catch {
+    return false
+  }
+}
+
 export function createBridgeLogger(options: {
   verbose: boolean
   write?: (s: string) => void
+  /** Official 2.1.333 #295: override file/journal unchanged-block deduplication (for tests). */
+  dedupeUnchanged?: boolean
 }): BridgeLogger {
-  const write = options.write ?? ((s: string) => process.stdout.write(s))
+  let write = options.write ?? ((s: string) => process.stdout.write(s))
   const verbose = options.verbose
+  const dedupeUnchanged =
+    options.dedupeUnchanged ??
+    (options.write === undefined ? isStdoutFileOrJournal() : false)
 
   // Track how many status lines are currently displayed at the bottom
   let statusLineCount = 0
+  // Official 2.1.333 #295 (`C`): last rendered status block for file/journal dedup
+  let lastRenderedBlock: string | undefined
 
   // Status state machine
   let currentState: StatusState = 'idle'
@@ -65,6 +96,7 @@ export function createBridgeLogger(options: {
   // QR code lines for the current URL
   let qrLines: string[] = []
   let qrVisible = false
+  let lastQrUrl = ''
 
   // Tool activity for the second status line
   let lastToolSummary: string | null = null
@@ -122,6 +154,7 @@ export function createBridgeLogger(options: {
 
   /** Clear any currently displayed status lines. */
   function clearStatusLines(): void {
+    lastRenderedBlock = undefined
     if (statusLineCount <= 0) return
     logForDebugging(`[bridge:ui] clearStatusLines count=${statusLineCount}`)
     // Move cursor up to the start of the status block, then erase everything below
@@ -138,6 +171,8 @@ export function createBridgeLogger(options: {
 
   /** Regenerate the QR code with the given URL. */
   function regenerateQr(url: string): void {
+    if (url === lastQrUrl) return
+    lastQrUrl = url
     generateQr(url)
       .then(lines => {
         qrLines = lines
@@ -193,14 +228,13 @@ export function createBridgeLogger(options: {
       return
     }
 
-    clearStatusLines()
-
+    const lines: string[] = []
     const isIdle = currentState === 'idle'
 
     // QR code above the status line
     if (qrVisible) {
       for (const line of qrLines) {
-        writeStatus(`${chalk.dim(line)}\n`)
+        lines.push(`${chalk.dim(line)}\n`)
       }
     }
 
@@ -222,11 +256,11 @@ export function createBridgeLogger(options: {
     }
 
     if (process.env.USER_TYPE === 'ant' && debugLogPath) {
-      writeStatus(
+      lines.push(
         `${chalk.yellow('[ANT-ONLY] Logs:')} ${chalk.dim(debugLogPath)}\n`,
       )
     }
-    writeStatus(`${indicatorColor(indicator)} ${stateText}${suffix}\n`)
+    lines.push(`${indicatorColor(indicator)} ${stateText}${suffix}\n`)
 
     // Session count and per-session list (multi-session mode only)
     if (sessionMax > 1) {
@@ -234,7 +268,7 @@ export function createBridgeLogger(options: {
         spawnMode === 'worktree'
           ? 'New sessions will be created in an isolated worktree'
           : 'New sessions will be created in the current directory'
-      writeStatus(
+      lines.push(
         `    ${chalk.dim(`Capacity: ${sessionActive}/${sessionMax} \u00b7 ${modeHint}`)}\n`,
       )
       for (const [, info] of sessionDisplayInfo) {
@@ -247,8 +281,7 @@ export function createBridgeLogger(options: {
         const actText = showAct
           ? chalk.dim(` ${truncatePrompt(act.summary, 40)}`)
           : ''
-        writeStatus(`    ${titleLinked}${actText}
-`)
+        lines.push(`    ${titleLinked}${actText}\n`)
       }
     }
 
@@ -260,7 +293,7 @@ export function createBridgeLogger(options: {
           : spawnMode === 'worktree'
             ? `Capacity: ${sessionActive}/1 \u00b7 New sessions will be created in an isolated worktree`
             : `Capacity: ${sessionActive}/1 \u00b7 New sessions will be created in the current directory`
-      writeStatus(`    ${chalk.dim(modeText)}\n`)
+      lines.push(`    ${chalk.dim(modeText)}\n`)
     }
 
     // Tool activity line for single-session mode
@@ -270,13 +303,13 @@ export function createBridgeLogger(options: {
       lastToolSummary &&
       Date.now() - lastToolTime < TOOL_DISPLAY_EXPIRY_MS
     ) {
-      writeStatus(`  ${chalk.dim(truncatePrompt(lastToolSummary, 60))}\n`)
+      lines.push(`  ${chalk.dim(truncatePrompt(lastToolSummary, 60))}\n`)
     }
 
     // Blank line separator before footer
     const url = activeSessionUrl ?? connectUrl
     if (url) {
-      writeStatus('\n')
+      lines.push('\n')
       const footerText = isIdle
         ? buildIdleFooterText(url)
         : buildActiveFooterText(url)
@@ -286,9 +319,19 @@ export function createBridgeLogger(options: {
       const toggleHint = spawnModeDisplay
         ? chalk.dim.italic(' \u00b7 w to toggle spawn mode')
         : ''
-      writeStatus(`${chalk.dim(footerText)}\n`)
-      writeStatus(`${qrHint}${toggleHint}\n`)
+      lines.push(`${chalk.dim(footerText)}\n`)
+      lines.push(`${qrHint}${toggleHint}\n`)
     }
+
+    const rendered = lines.join('')
+    if (dedupeUnchanged && rendered === lastRenderedBlock) {
+      return
+    }
+    clearStatusLines()
+    for (const line of lines) {
+      writeStatus(line)
+    }
+    lastRenderedBlock = rendered
   }
 
   return {
@@ -355,6 +398,15 @@ export function createBridgeLogger(options: {
 
     logError(message: string): void {
       printLog(chalk.red(`[${timestamp()}] Error: ${message}`) + '\n')
+    },
+
+    logWarning(message: string): void {
+      printLog(chalk.yellow(`[${timestamp()}] Warning: ${message}`) + '\n')
+    },
+
+    detachTerminal(): void {
+      stopConnecting()
+      write = () => {}
     },
 
     logReconnected(disconnectedMs: number): void {

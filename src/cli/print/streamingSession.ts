@@ -28,9 +28,10 @@ import {
   modelSupportsAdaptiveThinking,
 } from 'src/utils/thinking.js'
 import type { SDKStatus } from 'src/entrypoints/agentSdkTypes.js'
-import type {
-  OverdueSessionStartHooks,
-  TurnInterruptionState,
+import {
+  hasStoredPromptOrReply,
+  type OverdueSessionStartHooks,
+  type TurnInterruptionState,
 } from 'src/utils/conversationRecovery.js'
 import type { PlanModeOnResume } from 'src/utils/permissions/planModeResume.js'
 import type { HookDeferredToolAttachment } from 'src/utils/attachments.js'
@@ -55,6 +56,9 @@ import {
 import {
   setPermissionModeChangedListener,
   notifyInternalMetadataChanged,
+  notifySessionStateChanged,
+  keepSessionTurnOpen,
+  letSessionTurnClose,
   getSessionState,
 } from 'src/utils/sessionState.js'
 import { feature } from 'bun:bundle'
@@ -393,14 +397,16 @@ export function runHeadlessStreaming<
   }
   const shouldReplyOnResume =
     resumeInterruptedTurnEnv || Boolean(options.replyOnResume)
-  // Official 2.1.323 #2078 & #2144 & 2.1.325 #2316: never auto-resume a turn
-  // stopped by a hook returning `continue: false`, nor a trailing no-reply
-  // file arrival note right after a completed first reply, nor a Code Mode
-  // session that ended mid-script (`waitForNextPrompt === true`).
+  // Official 2.1.323 #2078 & #2144 & 2.1.325 #2316 & 2.1.333 #214: never
+  // auto-resume a turn stopped by a hook returning `continue: false`, nor a
+  // trailing no-reply file arrival note right after a completed first reply,
+  // nor a Code Mode session that ended mid-script (`waitForNextPrompt === true`),
+  // nor a session that has no stored prompt or reply at all.
   const resumeBlockedByHookOrNoReplyNote =
     wasTurnStoppedByHook(mutableMessages) ||
     isTrailingNoReplyNote(mutableMessages) ||
-    options.codeModeWaitForNextPrompt === true
+    options.codeModeWaitForNextPrompt === true ||
+    !hasStoredPromptOrReply(mutableMessages)
   if (
     turnInterruptionState &&
     turnInterruptionState.kind !== 'none' &&
@@ -678,6 +684,17 @@ export function runHeadlessStreaming<
     dropsUnavailableDeferredTool: false,
     isPersistedTransport: Boolean(options.sdkUrl),
     setSDKStatus: status => {
+      // Official 2.1.332 (#65) & 2.1.333 (#246): keep Remote Control / Desktop
+      // / VS Code sessions showing as running (not idle) while `/compact` runs,
+      // and preserve turn-scoped status & summary across compaction.
+      if (status === 'compacting') {
+        keepSessionTurnOpen()
+        notifySessionStateChanged('running', undefined, {
+          keepsTurnScopedMetadata: true,
+        })
+      } else if (status === null) {
+        letSessionTurnClose()
+      }
       output.enqueue({
         type: 'system',
         subtype: 'status',

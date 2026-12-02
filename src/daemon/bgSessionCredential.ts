@@ -217,8 +217,9 @@ export function computeBgSessionCredentialAnchor(
 } {
   const oauthToken = env.CLAUDE_CODE_OAUTH_TOKEN?.trim()
   if (oauthToken) {
-    // Setup tokens (`sk-ant-oat01-...` vs general OAuth env token): non-setup
-    // tokens cannot be safely forwarded to the background daemon (#1995).
+    // Setup tokens (`sk-ant-oat01-...` / `sk-ant-oat02-...` vs general OAuth
+    // env token — #108): non-setup tokens cannot be safely forwarded to the
+    // background daemon (#1995).
     const isSetupToken = env.CLAUDE_CODE_SETUP_TOKEN === '1'
     if (!isSetupToken) {
       return {

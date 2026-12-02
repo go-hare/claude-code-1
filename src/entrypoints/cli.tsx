@@ -653,12 +653,18 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Fast-path for --worktree --tmux: exec into tmux before loading full CLI
-  const hasTmuxFlag = args.includes('--tmux') || args.includes('--tmux=classic');
-  if (
-    hasTmuxFlag &&
-    (args.includes('-w') || args.includes('--worktree') || args.some(a => a.startsWith('--worktree=')))
-  ) {
+  // Fast-path for --worktree --tmux: exec into tmux before loading full CLI.
+  // Official 2.1.334 (#527): stop at `--` and skip option values via
+  // eagerFindCliArg so `--tmux` / `--worktree` after `--` or as another flag's
+  // value are not misread as flags.
+  let hasTmuxWorktreeFlags = false;
+  if (args.includes('--tmux') || args.includes('--tmux=classic')) {
+    const { eagerFindCliArg } = await import('../utils/pipedHelpDetection.js');
+    hasTmuxWorktreeFlags =
+      eagerFindCliArg(a => a === '--tmux' || a === '--tmux=classic', args) !== -1 &&
+      eagerFindCliArg(a => a === '-w' || a === '--worktree' || a.startsWith('--worktree='), args) !== -1;
+  }
+  if (hasTmuxWorktreeFlags) {
     const { formatInitializeConflictError } = await import('../cli/promptAfterListOption.js');
     const initConflict = formatInitializeConflictError(args);
     if (initConflict) {

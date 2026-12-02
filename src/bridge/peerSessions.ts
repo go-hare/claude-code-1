@@ -62,14 +62,24 @@ function useCcrV2SessionCrud(): boolean {
   )
 }
 
-/** densable JGv */
-function isBridgeEnvironmentKind(kind: unknown): kind is string {
+/** densable JGv + 2.1.333 #261 (`ccs`) */
+export function isBridgeEnvironmentKind(kind: unknown): kind is string {
   return (
     kind === 'bridge' ||
     kind === 'anthropic_cloud' ||
     kind === 'byoc' ||
-    kind === 'snap'
+    kind === 'snap' ||
+    kind === 'ccs'
   )
+}
+
+/**
+ * Official 2.1.333 #261 (`Sbt`): any recognized non-`'bridge'` environment kind
+ * (including `'ccs'`, `'anthropic_cloud'`, `'byoc'`, `'snap'`) is a cloud session,
+ * NOT an offline Remote Control session.
+ */
+export function isCloudEnvironmentKind(kind: unknown): boolean {
+  return typeof kind === 'string' && kind !== 'bridge'
 }
 
 /** densable Pm / strip session_/cse_ for identity compare */
@@ -308,6 +318,58 @@ export type PostInterClaudeMessageOptions = {
   fromMode?: 'bypass' | 'prompting'
   inboundHopChain?: readonly string[]
   fromPlugin?: string
+  /** Optional AbortSignal for retry waits during a short service pause (#262). */
+  signal?: AbortSignal
+  /** @internal Override sleep for deterministic unit tests (#262). */
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>
+}
+
+/** Official 2.1.333 #262 (`ve`/`be`/`Se`/`Ee`): retry constants during a short service pause. */
+export const PEER_SEND_FALLBACK_RETRY_MS = 1_000
+export const PEER_SEND_MAX_RETRY_AFTER_MS = 20_000
+export const PEER_SEND_MAX_RETRIES = 3
+export const PEER_SEND_RETRY_BUDGET_MS = 60_000
+
+/**
+ * Official 2.1.333 #262 (`znr`): parse a Retry-After header (seconds or HTTP date)
+ * into a positive delay in milliseconds.
+ */
+export function parseRetryAfterMs(header: unknown): number | undefined {
+  const raw = Array.isArray(header) ? header[0] : header
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return Math.round(raw * 1000)
+  }
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed)
+    return Number.isFinite(secs) && secs > 0
+      ? Math.round(secs * 1000)
+      : undefined
+  }
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - Date.now()
+    return delta > 0 ? delta : undefined
+  }
+  return undefined
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(t)
+      resolve()
+    }
+    const t = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    t.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 export type PostInterClaudeMessageResult =
@@ -408,31 +470,119 @@ export async function postInterClaudeMessage(
     })
 
     const url = `${baseUrl}/v1/sessions/${encodeURIComponent(compatTarget)}/messages`
-
-    const response = await axios.post(
-      url,
-      {
-        type: 'peer_message',
-        from,
-        content,
-        ...(opts?.fromPlugin !== undefined
-          ? { from_plugin: opts.fromPlugin }
-          : {}),
+    const payload = {
+      type: 'peer_message',
+      from,
+      content,
+      ...(opts?.fromPlugin !== undefined
+        ? { from_plugin: opts.fromPlugin }
+        : {}),
+    }
+    const reqConfig = {
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        'anthropic-version': '2023-06-01',
+        'anthropic-client-platform': getAnthropicClientPlatform(),
       },
-      {
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-          'Content-Type': 'application/json',
-          'anthropic-version': '2023-06-01',
-          'anthropic-client-platform': getAnthropicClientPlatform(),
-        },
-        timeout: 10_000,
-        maxRedirects: 0,
-        validateStatus: (s: number) => s < 500,
-      },
-    )
+      timeout: 10_000,
+      maxRedirects: 0,
+      validateStatus: (s: number) => s < 500,
+    }
+    const waitMs = opts?.sleepFn ?? sleepWithAbort
 
-    if (response.status === 200 || response.status === 204) {
+    const sendOnce = () => axios.post(url, payload, reqConfig)
+    let response: Awaited<ReturnType<typeof sendOnce>>
+    try {
+      response = await sendOnce()
+    } catch (firstErr: unknown) {
+      // Official 2.1.333 #262 (`de`): wait up to 60s and retry when the service
+      // is briefly paused (503 with Retry-After ≤ 20s, up to 3 tries) or on a
+      // single transient/ambiguous error (1s backoff).
+      let lastErr: unknown = firstErr
+      let totalWaitedMs = 0
+      let recovered: Awaited<ReturnType<typeof sendOnce>> | undefined
+      for (let attempt = 1; attempt <= PEER_SEND_MAX_RETRIES; attempt++) {
+        if (opts?.signal?.aborted) break
+        const errResp:
+          | { status?: number; headers?: Record<string, unknown> }
+          | undefined =
+          lastErr && typeof lastErr === 'object' && 'response' in lastErr
+            ? (
+                lastErr as {
+                  response?: {
+                    status?: number
+                    headers?: Record<string, unknown>
+                  }
+                }
+              ).response
+            : undefined
+        const retryAfterMs =
+          errResp && errResp.status === 503
+            ? parseRetryAfterMs(
+                errResp.headers?.['retry-after'] ??
+                  errResp.headers?.['Retry-After'],
+              )
+            : undefined
+        if (
+          retryAfterMs !== undefined &&
+          retryAfterMs <= PEER_SEND_MAX_RETRY_AFTER_MS
+        ) {
+          const delay = retryAfterMs * attempt
+          if (totalWaitedMs + delay > PEER_SEND_RETRY_BUDGET_MS) break
+          totalWaitedMs += delay
+          await waitMs(delay, opts?.signal)
+          if (opts?.signal?.aborted) break
+        } else if (
+          attempt === 1 &&
+          (errResp?.status === 503 ||
+            (() => {
+              const code =
+                lastErr && typeof lastErr === 'object' && 'code' in lastErr
+                  ? String((lastErr as { code?: unknown }).code)
+                  : ''
+              return (
+                code === 'ECONNABORTED' ||
+                code === 'ETIMEDOUT' ||
+                code === 'ECONNRESET' ||
+                code === 'EPIPE'
+              )
+            })())
+        ) {
+          totalWaitedMs += PEER_SEND_FALLBACK_RETRY_MS
+          await waitMs(PEER_SEND_FALLBACK_RETRY_MS, opts?.signal)
+          if (opts?.signal?.aborted) break
+        } else {
+          break
+        }
+        try {
+          const retryRes = await sendOnce()
+          logForDebugging(`[bridge:peers] posted again: ${retryRes.status}`)
+          if (
+            retryRes.status === 200 ||
+            retryRes.status === 201 ||
+            retryRes.status === 204
+          ) {
+            recovered = retryRes
+            break
+          }
+          // Non-2xx after retry: preserve original ambiguity/error semantics
+          break
+        } catch (retryErr: unknown) {
+          lastErr = retryErr
+        }
+      }
+      if (!recovered) {
+        throw lastErr
+      }
+      response = recovered
+    }
+
+    if (
+      response.status === 200 ||
+      response.status === 201 ||
+      response.status === 204
+    ) {
       logForDebugging(
         `[bridge:peer] Message sent to ${compatTarget} (${response.status})`,
       )

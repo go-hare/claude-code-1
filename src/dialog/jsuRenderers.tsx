@@ -127,6 +127,8 @@ const peerInboundRenderer: DialogRenderer = ({ payload, answer }) => {
     verifiedPeerPid?: number;
     holdCause?: unknown;
     preview?: string;
+    settingInConfig?: boolean;
+    always?: { scope: 'mine' | 'anyone'; sessionClass: 'bypass' | 'prompting' };
   };
   if (!p?.holdCause || typeof p.preview !== 'string') {
     return <MalformedDialogDismiss onDismiss={() => answer({ behavior: 'cancelled' })} />;
@@ -139,8 +141,10 @@ const peerInboundRenderer: DialogRenderer = ({ payload, answer }) => {
         verifiedPeerPid: p.verifiedPeerPid,
         holdCause: p.holdCause as never,
         preview: p.preview,
+        settingInConfig: p.settingInConfig,
+        always: p.always,
       }}
-      onAnswer={result => answer({ behavior: result })}
+      onAnswer={result => answer(typeof result === 'string' ? { behavior: result } : result)}
     />
   );
 };

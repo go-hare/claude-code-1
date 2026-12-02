@@ -1086,9 +1086,46 @@ export async function handleRemoteAndSessionControlRequest(
               },
             )
             // Forward permission requests to the bridge
-            streamCtx.structuredIO.setOnControlRequestSent(request => {
-              handle.sendControlRequest(request)
-            })
+            streamCtx.structuredIO.setOnControlRequestSent(request =>
+              handle.sendControlRequest(request),
+            )
+            // Official 2.1.332 (#20): report blocking dialog to Remote Control
+            // whenever the host (Desktop, VS Code, Agent SDK) is waiting on a
+            // host-only dialog, unforwarded permission prompt, or MCP elicitation.
+            for (const pending of [
+              ...streamCtx.structuredIO.getPendingPermissionRequests(),
+              ...streamCtx.structuredIO.getPendingUserDialogRequests(),
+            ]) {
+              const forwarded = handle.sendControlRequest(pending) as unknown
+              if (
+                forwarded === false &&
+                (pending.request as { subtype?: string }).subtype ===
+                  'can_use_tool'
+              ) {
+                streamCtx.structuredIO.holdHostOnlyWait(pending.request_id)
+              } else {
+                streamCtx.structuredIO.endHostOnlyWait(pending.request_id)
+              }
+            }
+            const handleWithDialogReport = handle as unknown as {
+              reportBlockingDialog?: (kind: string, open: boolean) => void
+            }
+            if (
+              typeof handleWithDialogReport.reportBlockingDialog === 'function'
+            ) {
+              streamCtx.structuredIO.hostOnlyWait.connect(() => {
+                handleWithDialogReport.reportBlockingDialog?.(
+                  'host_prompt',
+                  true,
+                )
+                return () => {
+                  handleWithDialogReport.reportBlockingDialog?.(
+                    'host_prompt',
+                    false,
+                  )
+                }
+              })
+            }
             // Cancel stale bridge permission prompts when the SDK
             // consumer resolves a can_use_tool request first.
             streamCtx.structuredIO.setOnControlRequestResolved(requestId => {
@@ -1115,6 +1152,7 @@ export async function handleRemoteAndSessionControlRequest(
       if (streamCtx.bridgeHandle) {
         streamCtx.structuredIO.setOnControlRequestSent(undefined)
         streamCtx.structuredIO.setOnControlRequestResolved(undefined)
+        streamCtx.structuredIO.hostOnlyWait.disconnect()
         await streamCtx.bridgeHandle.teardown()
         streamCtx.bridgeHandle = null
       }

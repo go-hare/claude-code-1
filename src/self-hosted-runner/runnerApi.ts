@@ -2,7 +2,11 @@
  * densable 2.1.224 self-hosted-runner HTTP client (LUi + OJl/dGr/pGr/Oae/ere).
  * 1:1 from SEA — no poll-loop invent; pure API surface for root/orchestrator.
  */
-import axios, { type AxiosInstance } from 'axios'
+import axios, {
+  AxiosError,
+  type AxiosInstance,
+  type AxiosRequestConfig,
+} from 'axios'
 import {
   destroyAllFreeSockets,
   isServerErrorClosingStatus,
@@ -12,6 +16,53 @@ const ANTHROPIC_VERSION = '2023-06-01'
 
 /** densable `Zdu` — pollWork HTTP timeout (not the 30s spawn-hint timeout) */
 export const POLL_WORK_TIMEOUT_MS = 10_000
+
+/**
+ * Official 2.1.334 (#443) `Fn` — hard wall-clock ceiling for every runner and
+ * orchestrator API call (60 seconds by default) so a call that never finishes
+ * cannot wedge the process or keep a stopped runner alive.
+ */
+export const DEFAULT_RUNNER_API_CALL_LIMIT_MS = 60_000
+
+/**
+ * Official 2.1.334 (#443) `xr` — compose a caller `AbortSignal` with a wall-clock
+ * timeout into a fresh `AbortSignal` and explicit `cleanup()`.
+ */
+export function createCallTimedSignal(
+  callerSignal: AbortSignal | undefined,
+  opts: { timeoutMs: number; refTimer?: boolean },
+): { signal: AbortSignal; cleanup: () => void } {
+  const ac = new AbortController()
+  const onCallerAbort = (): void => {
+    ac.abort(callerSignal?.reason)
+  }
+  if (callerSignal?.aborted) {
+    ac.abort(callerSignal.reason)
+  } else if (callerSignal) {
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  if (
+    !ac.signal.aborted &&
+    Number.isFinite(opts.timeoutMs) &&
+    opts.timeoutMs > 0
+  ) {
+    timer = setTimeout(() => {
+      ac.abort(new Error(`timed out after ${opts.timeoutMs}ms`))
+    }, opts.timeoutMs)
+    if (!opts.refTimer) {
+      timer.unref?.()
+    }
+  }
+  const cleanup = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    callerSignal?.removeEventListener('abort', onCallerAbort)
+  }
+  return { signal: ac.signal, cleanup }
+}
 
 /** densable `Z6v` / official `ft` — id safety for path segments */
 const SAFE_ID_RE = /^[a-zA-Z0-9_-]+$/
@@ -466,6 +517,8 @@ export type CreateSelfHostedRunnerApiOpts = {
   onDebug?: (msg: string) => void
   http?: AxiosInstance
   runnerVersion?: string
+  /** Official 2.1.334 (#443): override the 60s default per-call wall-clock ceiling. */
+  callLimitMs?: number
 }
 
 function normalizeHint(raw: Record<string, unknown>): SpawnHint {
@@ -486,9 +539,79 @@ export function createSelfHostedRunnerApi(
 ): SelfHostedRunnerApi {
   const baseUrl = opts.baseUrl.replace(/\/+$/, '')
   const runnerVersion = opts.runnerVersion ?? resolveRunnerVersion()
-  const http = opts.http ?? axios
+  const rawHttp = opts.http ?? axios
+  const defaultCallLimitMs =
+    opts.callLimitMs ?? DEFAULT_RUNNER_API_CALL_LIMIT_MS
   const debug = (msg: string): void => {
     opts.onDebug?.(msg)
+  }
+
+  /**
+   * Official 2.1.334 (#443) `jn` — wrap every runner/orchestrator HTTP call
+   * with a hard wall-clock AbortSignal (`callLimitMs`, default 60s).
+   */
+  async function runTimedCall<T>(
+    cfg: AxiosRequestConfig & { limitMs?: number },
+    exec: (nextCfg: AxiosRequestConfig) => Promise<T>,
+  ): Promise<T> {
+    const { signal: callerSignal, limitMs = defaultCallLimitMs, ...rest } = cfg
+    const timed = createCallTimedSignal(
+      callerSignal instanceof AbortSignal ? callerSignal : undefined,
+      { timeoutMs: limitMs, refTimer: true },
+    )
+    const callPromise = exec({ ...rest, signal: timed.signal })
+    let onTimedAbort: (() => void) | undefined
+    const abortRace = new Promise<never>((_, reject) => {
+      onTimedAbort = () => {
+        if (callerSignal?.aborted) {
+          reject(new AxiosError('canceled', AxiosError.ERR_CANCELED))
+        } else {
+          reject(
+            new AxiosError(
+              `no whole answer within ${limitMs / 1000} seconds; if this host goes out through a proxy, check that the proxy answers`,
+              AxiosError.ETIMEDOUT,
+            ),
+          )
+        }
+      }
+      if (timed.signal.aborted) {
+        onTimedAbort()
+      } else {
+        timed.signal.addEventListener('abort', onTimedAbort, { once: true })
+      }
+    })
+    try {
+      return await Promise.race([callPromise, abortRace])
+    } catch (err) {
+      callPromise.catch(() => {})
+      if (timed.signal.aborted && !callerSignal?.aborted) {
+        throw new AxiosError(
+          `no whole answer within ${limitMs / 1000} seconds; if this host goes out through a proxy, check that the proxy answers`,
+          AxiosError.ETIMEDOUT,
+        )
+      }
+      throw err
+    } finally {
+      if (onTimedAbort) {
+        timed.signal.removeEventListener('abort', onTimedAbort)
+      }
+      timed.cleanup()
+    }
+  }
+
+  const http = {
+    get: (url: string, cfg: AxiosRequestConfig & { limitMs?: number }) =>
+      runTimedCall(cfg, next => rawHttp.get(url, next)),
+    post: (
+      url: string,
+      data: unknown,
+      cfg: AxiosRequestConfig & { limitMs?: number },
+    ) => runTimedCall(cfg, next => rawHttp.post(url, data, next)),
+    put: (
+      url: string,
+      data: unknown,
+      cfg: AxiosRequestConfig & { limitMs?: number },
+    ) => runTimedCall(cfg, next => rawHttp.put(url, data, next)),
   }
 
   // densable empty-poll counter (r) + log every n=30

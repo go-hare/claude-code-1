@@ -191,6 +191,16 @@ export function renderToolResultMessage(
  * 2. If JSON is a small flat-ish object, render as aligned key: value.
  * 3. Otherwise fall through to OutputLine (pretty-print + truncate).
  */
+/**
+ * Official 2.1.334 (#481 MCP UI part): pad a key to `targetWidth` display
+ * columns using `stringWidth` instead of UTF-16 `.length` so keys containing
+ * wide characters (e.g. CJK / emoji) align cleanly with ASCII keys.
+ */
+export function padKeyToDisplayWidth(key: string, targetWidth: number): string {
+  const pad = Math.max(0, targetWidth - stringWidth(key));
+  return pad > 0 ? key + ' '.repeat(pad) : key;
+}
+
 function MCPTextOutput({ content, verbose }: { content: string; verbose: boolean }): React.ReactNode {
   const unwrapped = tryUnwrapTextPayload(content);
   if (unwrapped !== null) {
@@ -213,7 +223,7 @@ function MCPTextOutput({ content, verbose }: { content: string; verbose: boolean
         <Box flexDirection="column">
           {flat.map(([key, value], i) => (
             <Text key={i}>
-              <Text dimColor>{key.padEnd(maxKeyWidth)}: </Text>
+              <Text dimColor>{padKeyToDisplayWidth(key, maxKeyWidth)}: </Text>
               <Ansi>{linkifyUrlsInText(value)}</Ansi>
             </Text>
           ))}

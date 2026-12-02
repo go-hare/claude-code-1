@@ -954,6 +954,31 @@ export function stampIdLessAssistantMessages<T>(messages: readonly T[]): T[] {
   return next
 }
 
+/**
+ * Official 2.1.333 (#214): returns true if the loaded transcript contains at
+ * least one stored user prompt or assistant reply (not just system/metadata/
+ * synthetic entries). When false, `CLAUDE_CODE_RESUME_INTERRUPTED_TURN` must
+ * not synthesize a "Continue from where you left off." turn out of thin air.
+ */
+export function hasStoredPromptOrReply(messages: readonly Message[]): boolean {
+  for (const msg of messages) {
+    if (msg.type === 'assistant') {
+      if (msg.isApiErrorMessage) continue
+      return true
+    }
+    if (msg.type === 'user') {
+      if (msg.isMeta || msg.isCompactSummary) continue
+      const content = msg.message?.content
+      if (typeof content === 'string') {
+        if (content.trim().length > 0) return true
+      } else if (Array.isArray(content) && content.length > 0) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 export function deserializeMessages(serializedMessages: Message[]): Message[] {
   return deserializeMessagesWithInterruptDetection(serializedMessages).messages
 }
@@ -1279,6 +1304,17 @@ export function deserializeMessagesWithInterruptDetection(
         }
         turnInterruptionState = { kind: 'none' }
       } else if (refusedForLaterCommand) {
+        turnInterruptionState = { kind: 'none' }
+      } else if (
+        internalState.kind === 'interrupted_turn' &&
+        !hasStoredPromptOrReply(filteredMessages)
+      ) {
+        // Official 2.1.333 (#214 `Bf = Dl?.rowsOpenNoTurn === true`):
+        // A session with no stored user prompt or assistant reply must not
+        // synthesize a continuation turn under CLAUDE_CODE_RESUME_INTERRUPTED_TURN.
+        logForDebugging(
+          '[conversationRecovery] Skipping interrupted-turn resume: session has no stored prompt or reply',
+        )
         turnInterruptionState = { kind: 'none' }
       } else if (internalState.kind === 'interrupted_turn') {
         // Transform mid-turn interruptions into interrupted_prompt by appending

@@ -222,14 +222,9 @@ export function buildBehaviorAndIntegrationsRows(n: ConfigHkeBag, agentsState: A
       setGlobalConfig({ ...globalConfig, remoteControlAtStartup: enabled });
     }
     const resolved = getRemoteControlAtStartup();
-    setAppState(prev => {
-      if (prev.replBridgeEnabled === resolved && !prev.replBridgeOutboundOnly) return prev;
-      return {
-        ...prev,
-        replBridgeEnabled: resolved,
-        replBridgeOutboundOnly: false,
-      };
-    });
+    const { applyRemoteControlAppStateToggle } =
+      require('../../../hooks/useReplBridge.js') as typeof import('../../../hooks/useReplBridge.js');
+    setAppState(prev => applyRemoteControlAppStateToggle(prev, resolved));
     return undefined;
   }
 

@@ -1,6 +1,7 @@
 import type { Tool, ToolUseContext } from 'src/Tool.js'
 import z from 'zod/v4'
 import { logForDebugging } from '../debug.js'
+import { enqueueSdkEvent } from '../sdkEventQueue.js'
 import { lazySchema } from '../lazySchema.js'
 import type {
   PermissionDecision,
@@ -120,7 +121,18 @@ export function permissionPromptToolResultToPermissionDecision(
           updatesToPersist,
         ),
       }))
-      persistPermissionUpdates(updatesToPersist)
+      const persistRes = persistPermissionUpdates(updatesToPersist)
+      // Official 2.1.333 (#253 `zQi`): inform Desktop / SDK hosts when
+      // "Always allow" rules could not be saved to their settings file.
+      if (persistRes.warning !== undefined) {
+        enqueueSdkEvent({
+          type: 'system',
+          subtype: 'informational',
+          content: persistRes.warning,
+          level: 'warning',
+          tag: 'permission_rule_not_saved',
+        })
+      }
     }
     // Mobile clients responding from a push notification don't have the
     // original tool input, so they send `{}` to satisfy the schema. Treat an

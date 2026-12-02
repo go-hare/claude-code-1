@@ -1166,3 +1166,25 @@ function extractCliName(command: string | undefined): string | undefined {
   }
   return undefined
 }
+
+/**
+ * Official 2.1.333 (#255): build an explicit `is_error: true` tool_result block
+ * when a read-only MCP tool call is skipped after a late permission answer in a
+ * cloud session, so Claude never mistakes it for a completed call returning nothing.
+ */
+export function buildSkippedLatePermissionToolResult(
+  toolUseId: string,
+  toolName: string,
+): {
+  type: 'tool_result'
+  tool_use_id: string
+  is_error: true
+  content: string
+} {
+  return {
+    type: 'tool_result',
+    tool_use_id: toolUseId,
+    is_error: true,
+    content: `The call to ${toolName} was not run because its turn was superseded after a late permission answer. If the result is still needed, call it again.`,
+  }
+}

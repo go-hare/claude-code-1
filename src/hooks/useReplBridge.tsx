@@ -193,6 +193,55 @@ const AUTH_FAIL_TOKEN_LOADING = Symbol('authFailTokenLoading');
  * Inbound messages from claude.ai are injected into the REPL via queuedCommands.
  */
 /**
+ * Official 2.1.334 #449 (`Fka`): transition AppState when Remote Control is
+ * toggled in `/config`. Turning it off (`enabled === false`) ALWAYS clears
+ * `replBridgeError` and `replBridgeErrorKind` — even when `replBridgeEnabled`
+ * was already flipped to `false` by a prior sign-in failure — so the
+ * auth-revive watcher does not turn Remote Control back on by itself.
+ */
+export function applyRemoteControlAppStateToggle<
+  T extends {
+    replBridgeEnabled: boolean;
+    replBridgeOutboundOnly: boolean;
+    replBridgeSessionGroupingId?: string;
+    replBridgeError?: string;
+    replBridgeErrorKind?: string;
+  },
+>(prev: T, enabled: boolean): T {
+  if (prev.replBridgeOutboundOnly && !enabled) {
+    return prev.replBridgeSessionGroupingId !== undefined ? { ...prev, replBridgeSessionGroupingId: undefined } : prev;
+  }
+  if (prev.replBridgeEnabled === enabled && !prev.replBridgeOutboundOnly) {
+    if (enabled) return prev;
+    if (
+      prev.replBridgeSessionGroupingId === undefined &&
+      prev.replBridgeError === undefined &&
+      prev.replBridgeErrorKind === undefined
+    ) {
+      return prev;
+    }
+    return {
+      ...prev,
+      replBridgeSessionGroupingId: undefined,
+      replBridgeError: undefined,
+      replBridgeErrorKind: undefined,
+    };
+  }
+  return {
+    ...prev,
+    replBridgeEnabled: enabled,
+    replBridgeOutboundOnly: false,
+    ...(!enabled
+      ? {
+          replBridgeSessionGroupingId: undefined,
+          replBridgeError: undefined,
+          replBridgeErrorKind: undefined,
+        }
+      : {}),
+  };
+}
+
+/**
  * Official 2.1.326 #93: returns true when any background subagent task
  * (`local_agent` / `remote_agent`) is currently running so Remote Control
  * keeps the terminal session in `'running'` state instead of `'idle'`.

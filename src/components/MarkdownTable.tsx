@@ -4,7 +4,7 @@ import stripAnsi from 'strip-ansi';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { Ansi, stringWidth, useTheme, wrapAnsi } from '@anthropic/ink';
 import type { CliHighlight } from '../utils/cliHighlight.js';
-import { formatToken, padAligned } from '../utils/markdown.js';
+import { expandTableCellTabs, formatToken, padAligned } from '../utils/markdown.js';
 import { isScreenReaderModeEnabled } from '../utils/screenReaderGate.js';
 import { plural } from '../utils/stringUtils.js';
 
@@ -173,7 +173,9 @@ export const MarkdownTable = React.memo(function MarkdownTable({
   function formatCell(tokens: Token[] | undefined): string {
     const cached = formatCache.get(tokens);
     if (cached !== undefined) return cached;
-    const result = tokens?.map(_ => formatToken(_, theme, 0, null, null, highlight)).join('') ?? '';
+    const raw = tokens?.map(_ => formatToken(_, theme, 0, null, null, highlight)).join('') ?? '';
+    // Official 2.1.334 (#481 `Epe`): expand tabs before width measurement/wrapping
+    const result = expandTableCellTabs(raw);
     formatCache.set(tokens, result);
     return result;
   }
@@ -197,19 +199,23 @@ export const MarkdownTable = React.memo(function MarkdownTable({
     return <Ansi>{text}</Ansi>;
   }
 
-  // Get the longest word width in a cell (minimum width to avoid breaking words)
+  // Get the longest word width in a cell (minimum width to avoid breaking words).
+  // Official 2.1.334 (#481): only ASCII space and newline break words during
+  // wrap-ansi — ideographic space (\u3000) and no-break space (\u00a0) do NOT
+  // break, so splitting on /\s+/ or segment.trim() === '' underestimated column
+  // width and pushed table borders out of alignment.
   function getMinWidth(tokens: Token[] | undefined): number {
     const text = getPlainText(tokens);
     let words: string[];
     if (NON_ASCII_RE.test(text)) {
       words = [''];
       for (const { segment } of GRAPHEME_SEGMENTER.segment(text)) {
-        if (segment.trim() === '') words.push('');
+        if (segment === ' ' || segment === '\n') words.push('');
         else words[words.length - 1] += segment;
       }
       words = words.filter(w => w.length > 0);
     } else {
-      words = text.split(/\s+/).filter(w => w.length > 0);
+      words = text.split(/[ \n]/).filter(w => w.length > 0);
     }
     if (words.length === 0) return MIN_COLUMN_WIDTH;
     return Math.max(...words.map(w => stringWidth(w)), MIN_COLUMN_WIDTH);

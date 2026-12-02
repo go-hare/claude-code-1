@@ -293,9 +293,9 @@ describe('callAutofixPr', () => {
     await callAutofixPr(onDone, makeContext(), 'stop')
     expect(getActiveMonitor()).toBeNull()
     const firstArg = onDone.mock.calls[0]?.[0] as string
-    expect(firstArg).toContain("Claude Code couldn't stop it")
+    expect(firstArg).toContain('Claude Code couldn\u2019t stop')
     expect(firstArg).toContain(
-      'Stop it here: https://claude.ai/session/session-123',
+      'To stop it, archive it: https://claude.ai/session/session-123',
     )
   })
 

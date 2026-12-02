@@ -32,6 +32,9 @@ type ImportFailure = {
   reason: string;
 };
 
+import { resolveDesktopImportServerName } from '../utils/claudeDesktop.js';
+export { resolveDesktopImportServerName } from '../utils/claudeDesktop.js';
+
 export function MCPServerDesktopImportDialog({ servers, scope, onDone }: Props): React.ReactNode {
   const serverNames = Object.keys(servers);
   const [existingServers, setExistingServers] = useState<Record<string, ScopedMcpServerConfig>>({});
@@ -68,17 +71,9 @@ export function MCPServerDesktopImportDialog({ servers, scope, onDone }: Props):
   };
 
   const resolveFinalName = useCallback(
-    (serverName: string): string => {
-      if (existingServers[serverName] === undefined) {
-        return serverName;
-      }
-      let counter = 1;
-      while (existingServers[`${serverName}_${counter}`] !== undefined) {
-        counter++;
-      }
-      return `${serverName}_${counter}`;
-    },
-    [existingServers],
+    (serverName: string, allocatedNames?: ReadonlySet<string>): string =>
+      resolveDesktopImportServerName(serverName, existingServers, servers, allocatedNames),
+    [existingServers, servers],
   );
 
   const finishImport = useCallback(
@@ -102,12 +97,15 @@ export function MCPServerDesktopImportDialog({ servers, scope, onDone }: Props):
   async function onSubmit(selectedServers: string[]) {
     const failures: ImportFailure[] = [];
     let importedCount = 0;
+    const allocatedNames = new Set<string>();
 
     for (const serverName of selectedServers) {
       const serverConfig = servers[serverName];
       if (!serverConfig) continue;
+      const finalName = resolveFinalName(serverName, allocatedNames);
+      allocatedNames.add(finalName);
       try {
-        await addMcpConfig(resolveFinalName(serverName), serverConfig, scope);
+        await addMcpConfig(finalName, serverConfig, scope);
         importedCount++;
       } catch (err) {
         failures.push({ serverName, reason: errorMessage(err) });

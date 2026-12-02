@@ -17,6 +17,8 @@ export const GH_STANDIN_FLAG = '--gh-standin'
 export const GH_STANDIN_ANY_HOST = '--any-host'
 export const GH_STANDIN_STANDALONE_PROXY = 'standalone-proxy'
 export const GH_STANDIN_ANY_HOSTS_SENTINEL = 'any' as const
+/** Official 2.1.334 (#443) `he` — request timeout (ms) for built-in `gh api`. */
+export const GH_STANDIN_REQUEST_TIMEOUT_MS = 300_000
 
 export type UseAnthropicGhSetting = boolean | 'default'
 
@@ -778,6 +780,7 @@ export async function ghStandinMain(
           maxRedirects: 0,
           maxContentLength: MAX_RESPONSE_BYTES,
           maxBodyLength: MAX_BODY_BYTES,
+          timeout: GH_STANDIN_REQUEST_TIMEOUT_MS,
           proxy: false,
           httpsAgent: req.httpsAgent,
         })

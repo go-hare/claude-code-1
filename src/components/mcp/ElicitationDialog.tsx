@@ -27,6 +27,12 @@ import {
   elicitationSubtitlePad,
   elicitationValueWidth,
   formatElicitationTitle,
+  needsDateTimeAsyncResolution,
+  shouldApplyAsyncDateResolution,
+} from './elicitationLayout.js';
+export {
+  needsDateTimeAsyncResolution,
+  shouldApplyAsyncDateResolution,
 } from './elicitationLayout.js';
 import { truncateToWidth } from '../../utils/truncate.js';
 import type { ElicitationRequestEvent } from '../../services/mcp/elicitationHandler.js';
@@ -326,6 +332,8 @@ function ElicitationFormDialog({
   }, [requestedSchema]);
 
   const [currentFieldIndex, setCurrentFieldIndex] = useState<number | undefined>(hasFields ? 0 : undefined);
+  const currentFieldIndexRef = useRef<number | undefined>(currentFieldIndex);
+  currentFieldIndexRef.current = currentFieldIndex;
   const [textInputValue, setTextInputValue] = useState(() => {
     // Initialize from the first field's value if it's a text field
     const firstField = schemaFields[0];
@@ -405,9 +413,9 @@ function ElicitationFormDialog({
     [schemaFields, formValues],
   );
 
-  function validateMultiSelect(fieldName: string, schema: PrimitiveSchemaDefinition) {
+  function validateMultiSelect(fieldName: string, schema: PrimitiveSchemaDefinition, overrideSelected?: string[]) {
     if (!isMultiSelectEnumSchema(schema)) return;
-    const selected = (formValues[fieldName] as string[] | undefined) ?? [];
+    const selected = overrideSelected ?? (formValues[fieldName] as string[] | undefined) ?? [];
     const fieldRequired = schemaFields.find(f => f.name === fieldName)?.isRequired ?? false;
     const min = schema.minItems;
     const max = schema.maxItems;
@@ -421,10 +429,12 @@ function ElicitationFormDialog({
     }
   }
 
-  function handleNavigation(direction: 'up' | 'down'): void {
+  function handleNavigation(direction: 'up' | 'down', options?: { skipMultiSelectValidation?: boolean }): void {
     // Collapse accordion and validate on navigate away
     if (currentField && isMultiSelectEnumSchema(currentField.schema)) {
-      validateMultiSelect(currentField.name, currentField.schema);
+      if (!options?.skipMultiSelectValidation) {
+        validateMultiSelect(currentField.name, currentField.schema);
+      }
       setExpandedAccordion(undefined);
     } else if (currentField && isEnumSchema(currentField.schema)) {
       setExpandedAccordion(undefined);
@@ -444,7 +454,7 @@ function ElicitationFormDialog({
       if (
         isDateTimeSchema(currentField.schema) &&
         textInputValue.trim() !== '' &&
-        validationErrors[currentField.name]
+        (validationErrors[currentField.name] || needsDateTimeAsyncResolution(currentField.schema, textInputValue))
       ) {
         resolveFieldAsync(currentField.name, currentField.schema, textInputValue);
       }
@@ -499,8 +509,22 @@ function ElicitationFormDialog({
     });
   }
 
+  function abortFieldResolution(fieldName: string) {
+    const existing = resolveAbortRef.current.get(fieldName);
+    if (!existing) return;
+    existing.abort();
+    resolveAbortRef.current.delete(fieldName);
+    setResolvingFields(prev => {
+      if (!prev.has(fieldName)) return prev;
+      const next = new Set(prev);
+      next.delete(fieldName);
+      return next;
+    });
+  }
+
   function unsetField(fieldName: string) {
     if (!fieldName) return;
+    abortFieldResolution(fieldName);
     setField(fieldName, undefined);
     updateValidationError(fieldName);
     setTextInputValue('');
@@ -508,6 +532,10 @@ function ElicitationFormDialog({
   }
 
   function commitTextField(fieldName: string, schema: PrimitiveSchemaDefinition, value: string) {
+    // Official 2.1.334 (#483) `or` -> `Zr(ss)`: cancel any in-flight async date
+    // resolution whenever the user edits the field so an older answer cannot
+    // overwrite a freshly typed date.
+    abortFieldResolution(fieldName);
     const trimmedValue = value.trim();
 
     // Empty input for non-plain-string types means unset
@@ -534,37 +562,38 @@ function ElicitationFormDialog({
   }
 
   function resolveFieldAsync(fieldName: string, schema: PrimitiveSchemaDefinition, rawValue: string) {
-    if (!signal) return;
-
     // Abort any existing resolution for this field
-    const existing = resolveAbortRef.current.get(fieldName);
-    if (existing) {
-      existing.abort();
-    }
+    abortFieldResolution(fieldName);
 
     const controller = new AbortController();
     resolveAbortRef.current.set(fieldName, controller);
+    const effectiveSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
 
     setResolvingFields(prev => new Set(prev).add(fieldName));
 
-    void validateElicitationInputAsync(rawValue, schema, controller.signal).then(
+    void validateElicitationInputAsync(rawValue, schema, effectiveSignal).then(
       result => {
-        resolveAbortRef.current.delete(fieldName);
-        setResolvingFields(prev => {
-          const next = new Set(prev);
-          next.delete(fieldName);
-          return next;
-        });
         if (controller.signal.aborted) return;
+        abortFieldResolution(fieldName);
 
         if (result.isValid) {
           setField(fieldName, result.value);
           updateValidationError(fieldName);
-          // Update the text input if we're still on this field
+          // Update the text input only if still focused on this field AND untouched
+          const activeIdx = currentFieldIndexRef.current;
+          const activeFieldName = activeIdx !== undefined ? schemaFields[activeIdx]?.name : undefined;
+          if (activeFieldName !== fieldName) return;
           const isoText = String(result.value);
           setTextInputValue(prev => {
-            // Only replace if the field is still showing the raw input
-            if (prev === rawValue) {
+            if (
+              shouldApplyAsyncDateResolution({
+                aborted: controller.signal.aborted,
+                currentFieldName: activeFieldName,
+                targetFieldName: fieldName,
+                currentTextValue: prev,
+                submittedRawValue: rawValue,
+              })
+            ) {
               setTextInputCursorOffset(isoText.length);
               return isoText;
             }
@@ -576,12 +605,9 @@ function ElicitationFormDialog({
         }
       },
       () => {
-        resolveAbortRef.current.delete(fieldName);
-        setResolvingFields(prev => {
-          const next = new Set(prev);
-          next.delete(fieldName);
-          return next;
-        });
+        if (!controller.signal.aborted) {
+          abortFieldResolution(fieldName);
+        }
       },
     );
   }
@@ -597,7 +623,11 @@ function ElicitationFormDialog({
         clearTimeout(dateDebounceRef.current);
         dateDebounceRef.current = undefined;
       }
-      if (isDateTimeSchema(currentField.schema) && newValue.trim() !== '' && validationErrors[currentField.name]) {
+      if (
+        isDateTimeSchema(currentField.schema) &&
+        newValue.trim() !== '' &&
+        (validationErrors[currentField.name] || needsDateTimeAsyncResolution(currentField.schema, newValue))
+      ) {
         const fieldName = currentField.name;
         const schema = currentField.schema;
         dateDebounceRef.current = setTimeout(
@@ -715,11 +745,16 @@ function ElicitationFormDialog({
         if (key.return) {
           // Check (not toggle) the focused item, then collapse and advance
           const optionValue = msValues[accordionOptionIndex];
-          if (optionValue !== undefined && !selected.includes(optionValue)) {
-            setField(currentField.name, [...selected, optionValue]);
+          const nextSelected =
+            optionValue !== undefined && !selected.includes(optionValue) ? [...selected, optionValue] : selected;
+          if (nextSelected !== selected) {
+            setField(currentField.name, nextSelected);
           }
+          // Official 2.1.334 (#483): validate against the newly picked array so
+          // handleNavigation doesn't re-validate stale formValues and block Accept.
+          validateMultiSelect(currentField.name, msSchema, nextSelected);
           setExpandedAccordion(undefined);
-          handleNavigation('down');
+          handleNavigation('down', { skipMultiSelectValidation: true });
           return;
         }
         if (_input) {
@@ -761,6 +796,7 @@ function ElicitationFormDialog({
           const optionValue = enumValues[accordionOptionIndex];
           if (optionValue !== undefined) {
             setField(currentField.name, optionValue);
+            updateValidationError(currentField.name);
           }
           setExpandedAccordion(undefined);
           return;
@@ -770,6 +806,7 @@ function ElicitationFormDialog({
           const optionValue = enumValues[accordionOptionIndex];
           if (optionValue !== undefined) {
             setField(currentField.name, optionValue);
+            updateValidationError(currentField.name);
           }
           setExpandedAccordion(undefined);
           handleNavigation('down');

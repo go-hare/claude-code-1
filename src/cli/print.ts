@@ -115,6 +115,7 @@ import { getCanUseToolFn } from './print/hooksAndPermissions.js'
 import { restoreTaskListOnSelfHostedRunnerResume } from 'src/utils/tasks.js'
 import {
   registerProcessOutputErrorHandlers,
+  writeJobExitCauseAndDetail,
   writeToStdout,
 } from 'src/utils/process.js'
 import { restoreMemoryToggleFromWorkerState } from 'src/utils/restoreMemoryToggle.js'
@@ -673,10 +674,11 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
             ]) as StdoutMessage,
           )
         }
-        process.stderr.write(
-          `\nError: sandbox required but unavailable: ${sandboxUnavailableReason}\n` +
-            `  sandbox.failIfUnavailable is set — refusing to start without a working sandbox.\n\n`,
-        )
+        const sandboxMsg =
+          `Error: sandbox required but unavailable: ${sandboxUnavailableReason}\n` +
+          `  Refusing to start without a working sandbox (see sandbox.failIfUnavailable).`
+        writeJobExitCauseAndDetail('sandbox_unavailable', sandboxMsg)
+        process.stderr.write(`\n${sandboxMsg}\n\n`)
         gracefulShutdownSync(1)
         return
       }
@@ -720,7 +722,9 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
           }),
         )
       } catch (err) {
-        process.stderr.write(`\n❌ Sandbox Error: ${errorMessage(err)}\n`)
+        const initErrMsg = `❌ Sandbox Error: ${errorMessage(err)}`
+        writeJobExitCauseAndDetail('sandbox_unavailable', initErrMsg)
+        process.stderr.write(`\n${initErrMsg}\n`)
         gracefulShutdownSync(1, 'other')
         return
       }

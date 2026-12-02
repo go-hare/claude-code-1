@@ -65,6 +65,8 @@ import {
   configureAnthropicGitProxy,
   configureGitSigning,
   GIT_PROXY_CRED_HELPER_CONTENT,
+  GitConfigureCheckError,
+  GitVersionTimeoutError,
   gitProxyCredHelperPath,
   wipeHomeGitConfigForProxy,
   type GitArtifactFile,
@@ -3725,6 +3727,15 @@ export async function selfHostedRunnerMain(
         configureGitHookStubs = coauthorHookStubs(args.baseDir)
         configureGitSigningArtifacts = codeSignArtifacts(args.baseDir, execPath)
       } catch (err) {
+        if (
+          err instanceof GitConfigureCheckError ||
+          err instanceof GitVersionTimeoutError
+        ) {
+          throw new StartupFatalError(
+            'configure_git_failed',
+            `--configure-git failed: ${errMsg(err)}.`,
+          )
+        }
         throw new StartupFatalError(
           'configure_git_failed',
           `--configure-git failed: ${errMsg(err)}. Check git is on PATH and ${gitProxyGlobalConfigPath ?? '~/.gitconfig'} is writable.`,

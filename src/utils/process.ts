@@ -1,4 +1,6 @@
 import { AsyncLocalStorage } from 'async_hooks'
+import { rmSync, writeFileSync } from 'fs'
+import { join } from 'path'
 import { withTimeout } from './sleep.js'
 
 const runInRootContext: <T>(fn: () => T) => T =
@@ -138,6 +140,7 @@ let stdoutReaderGoneAt: number | null = null
 /** densable `R_m` / `sdi` — external clock (failsafe path) */
 let externalClockPromise: Promise<void> | undefined
 let externalClockResolve: (() => void) | undefined
+let externallyClocked = false
 const stderrBuffer = new StderrBackpressureTracker()
 /** Process-wide guard preventing duplicate stream error listener registration. */
 let outputErrorHandlersRegistered = false
@@ -249,10 +252,21 @@ export function markStdoutReaderError(code?: string, now = Date.now()): void {
 }
 
 /**
- * densable `zRn` — drain budget ms scaled to pending queue:
- * min(30_000, max(base, ceil(pendingBytes * 1000 / 262144)))
+ * densable `zRn` / `PAi` — drain budget ms scaled to pending queue:
+ * on clean exit on macOS/Linux with pending stdout bytes (#198), wait up to 30s;
+ * otherwise min(30_000, max(base, ceil(pendingBytes * 1000 / 262144))).
  */
-export function getStdoutDrainBudgetMs(baseMs = STDOUT_DRAIN_BASE_MS): number {
+export function getStdoutDrainBudgetMs(
+  baseMs = STDOUT_DRAIN_BASE_MS,
+  isCleanExit = false,
+): number {
+  if (
+    isCleanExit &&
+    process.platform !== 'win32' &&
+    getPendingStdoutBytes() > 0
+  ) {
+    return STDOUT_DRAIN_MAX_MS
+  }
   return Math.min(
     STDOUT_DRAIN_MAX_MS,
     Math.max(
@@ -295,13 +309,19 @@ function ensureExternalClock(): Promise<void> {
 }
 
 /**
- * densable `XDe` — mark that an external path (failsafe) has already
+ * densable `XDe` / `$we` — mark that an external path (failsafe) has already
  * started the drain clock so D_m can race base sleep after resolve.
  */
 export function markStdoutDrainExternallyClocked(): void {
+  externallyClocked = true
   ensureExternalClock()
   externalClockResolve?.()
   externalClockResolve = undefined
+}
+
+/** Official 2.1.333 (`IAi`) — whether stdout drain was externally clocked (failsafe). */
+export function isStdoutDrainExternallyClocked(): boolean {
+  return externallyClocked
 }
 
 function sleepMs(ms: number): Promise<void> {
@@ -318,17 +338,19 @@ function waitExternalClockThenSleep(baseMs: number): Promise<void> {
 }
 
 /**
- * densable `fVt` — end + drain stdout before process exit.
+ * densable `fVt` / `mwo` — end + drain stdout before process exit.
  *
- * When `scaleBudgetToQueue` is true (default), budget = zRn(base) so large
- * stream-json queues get more than fixed 2s. Race also includes external
- * clock + base sleep so failsafe can cut short.
+ * When `scaleBudgetToQueue` is true (default), budget = PAi(base, isCleanExit)
+ * so large stream-json queues or lagging pipe readers on a clean exit (#198)
+ * get up to 30s. If bytes are still unread on a clean exit timeout, warns on
+ * stderr. Race also includes external clock + base sleep so failsafe can cut short.
  */
 export async function drainStdoutBeforeExit(
   baseMs = STDOUT_DRAIN_BASE_MS,
-  options: { scaleBudgetToQueue?: boolean } = {},
+  options: { scaleBudgetToQueue?: boolean; isCleanExit?: boolean } = {},
 ): Promise<void> {
   const scaleBudgetToQueue = options.scaleBudgetToQueue ?? true
+  const isCleanExit = options.isCleanExit ?? false
   const r = process.stdout
   if (stdoutEndPromise === undefined) {
     // densable: TTY / already ended / never wrote → no-op
@@ -343,10 +365,25 @@ export async function drainStdoutBeforeExit(
   const work = scaleBudgetToQueue
     ? Promise.race([n, waitExternalClockThenSleep(baseMs)])
     : n
-  const budget = scaleBudgetToQueue ? getStdoutDrainBudgetMs(baseMs) : baseMs
-  await withTimeout(work, budget, 'stdout drain timeout (exit)').catch(() => {
-    // densable: swallow timeout — exit must proceed
-  })
+  const budget = scaleBudgetToQueue
+    ? getStdoutDrainBudgetMs(baseMs, isCleanExit)
+    : baseMs
+  await withTimeout(work, budget, 'stdout drain timeout (exit)')
+    .catch(() => {
+      // Official 2.1.333 (#198): warn on stderr when clean exit drops unread stdout
+      if (
+        isCleanExit &&
+        !isStdoutDrainExternallyClocked() &&
+        getPendingStdoutBytes() > 0
+      ) {
+        writeToStderr(
+          `Warning: the end of the output was dropped, because the program reading it had not caught up after ${Math.round(budget / 1000)} seconds.\n`,
+        )
+      }
+    })
+    .catch(() => {
+      // swallow any secondary write error — exit must proceed
+    })
 }
 
 /** densable pVt — stdin unusable by code */
@@ -407,6 +444,37 @@ export function peekForStdinData(
   })
 }
 
+/**
+ * Official 2.1.333 (`MH` / `uwo` in `chunk-c2vsf1ya.js`): write `exit-cause` and
+ * `exit-detail` into `CLAUDE_JOB_DIR` so background sessions surface fatal
+ * startup reasons (e.g. `sandbox_unavailable` for #207).
+ */
+export function writeJobExitCauseAndDetail(
+  cause: string,
+  detail: string,
+  jobDir = process.env.CLAUDE_JOB_DIR,
+): void {
+  if (!jobDir) return
+  const trimmed = detail.trim()
+  const writeExclusive = (filePath: string, content: string): void => {
+    // eslint-disable-next-line custom-rules/no-sync-fs -- fatal pre-exit diagnostic file
+    rmSync(filePath, { force: true })
+    // eslint-disable-next-line custom-rules/no-sync-fs -- fatal pre-exit diagnostic file
+    writeFileSync(filePath, content, { mode: 0o600, flag: 'wx' })
+  }
+  try {
+    writeExclusive(join(jobDir, 'exit-cause'), cause)
+  } catch {
+    // best-effort
+  }
+  if (!trimmed || trimmed.length > 20_000) return
+  try {
+    writeExclusive(join(jobDir, 'exit-detail'), `${cause}\n${trimmed}`)
+  } catch {
+    // best-effort
+  }
+}
+
 /** Testing-only: reset byte accounting / latches between tests. */
 export function _resetStdoutDrainStateForTesting(): void {
   wroteToStdout = false
@@ -419,6 +487,7 @@ export function _resetStdoutDrainStateForTesting(): void {
   stdoutReaderGoneAt = null
   externalClockPromise = undefined
   externalClockResolve = undefined
+  externallyClocked = false
 }
 
 /**

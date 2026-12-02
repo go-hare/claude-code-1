@@ -15,7 +15,10 @@ import {
   wrapLegacyHttpSseGet401Guard,
   createLegacyHttpSseFallbackFetches,
 } from '../mcpConnectTimeout.js'
-import { wrapFetchWithResponseLimit } from '../httpResponseLimit.js'
+import {
+  HTTP_MCP_MAX_RESPONSE_BYTES,
+  wrapFetchWithResponseLimit,
+} from '../httpResponseLimit.js'
 import mapValues from 'lodash-es/mapValues.js'
 import { getProjectRoot, getSessionId } from '../../../bootstrap/state.js'
 import { getOauthConfig } from '../../../constants/oauth.js'
@@ -92,6 +95,166 @@ export type McpTransportBuildState = {
 export type InitialMcpTransportResult = {
   transport: Transport
   legacySseFallback: LegacySseFallbackFactory | undefined
+}
+
+/**
+ * Official 2.1.332 (#16) `Ei` (`chunk-1yjfm3ma.js`): yield to the event loop
+ * so stdin & SIGINT (Ctrl+C) remain responsive when a local stdio MCP server
+ * floods stdout.
+ */
+export function yieldToEventLoop(): Promise<void> {
+  if (typeof setImmediate === 'function') {
+    return new Promise<void>(resolve => {
+      setImmediate(resolve)
+    })
+  }
+  if (typeof MessageChannel === 'function') {
+    return new Promise<void>(resolve => {
+      const ch = new MessageChannel()
+      ch.port1.onmessage = () => {
+        ch.port1.close()
+        resolve()
+      }
+      ch.port2.postMessage(null)
+    })
+  }
+  return new Promise<void>(resolve => {
+    setTimeout(resolve, 0)
+  })
+}
+
+/**
+ * Official 2.1.332 (#16) `ec(e)` (`chunk-qr1speva.js @66600`): pause a stdio
+ * child's stdout on every `'data'` event and resume after yielding to the event
+ * loop so flooded stdout cannot freeze the terminal or starve Ctrl+C.
+ */
+export function paceStdioStdout(stdout: {
+  on(event: 'data', listener: () => void): unknown
+  pause(): unknown
+  resume(): unknown
+}): void {
+  stdout.on('data', () => {
+    stdout.pause()
+    void yieldToEventLoop().then(() => {
+      stdout.resume()
+    })
+  })
+}
+
+/**
+ * Official 2.1.332 (#16) `class pr` (`chunk-qr1speva.js @67294`): thrown when a
+ * stdio MCP server exceeds the stdout line buffer cap without a newline.
+ */
+export class StdoutOverflowError extends Error {
+  constructor(capBytes: number = HTTP_MCP_MAX_RESPONSE_BYTES) {
+    super(
+      `wrote >${Math.round(capBytes / 1024 / 1024)}MB to stdout without a JSON-RPC message boundary. The server is likely writing logs or other non-protocol data to stdout instead of stderr. Disconnecting to prevent unbounded memory growth.`,
+    )
+    this.name = 'StdoutOverflowError'
+  }
+}
+
+/**
+ * Official 2.1.332 (#16) `class Js` (`chunk-qr1speva.js @67550`): bounded stdio
+ * JSON-RPC read buffer that trips `onOverflow` and drops buffered chunks when
+ * stdout grows past `capBytes` without a newline.
+ */
+export class BoundedReadBuffer {
+  readonly capBytes: number
+  readonly onOverflow: (err: StdoutOverflowError) => void
+  private chunks: Buffer[] = []
+  private byteLength = 0
+  private overflowed = false
+  private overflowThrown = false
+
+  constructor(
+    capBytes: number,
+    onOverflow: (err: StdoutOverflowError) => void,
+  ) {
+    this.capBytes = capBytes
+    this.onOverflow = onOverflow
+  }
+
+  append(chunk: Buffer): void {
+    if (this.overflowed) return
+    if (this.byteLength + chunk.length > this.capBytes) {
+      this.chunks = []
+      this.byteLength = 0
+      this.overflowed = true
+      this.onOverflow(new StdoutOverflowError(this.capBytes))
+      return
+    }
+    this.chunks.push(chunk)
+    this.byteLength += chunk.length
+  }
+
+  readMessage(): unknown {
+    if (this.overflowed) {
+      if (this.overflowThrown) return null
+      this.overflowThrown = true
+      throw new StdoutOverflowError(this.capBytes)
+    }
+    if (this.chunks.length === 0) return null
+    const last = this.chunks[this.chunks.length - 1]!
+    const nl = last.indexOf(10)
+    if (nl === -1) return null
+    const combined =
+      this.chunks.length === 1 ? last : Buffer.concat(this.chunks)
+    const splitAt = combined.length - last.length + nl
+    const line = combined.toString('utf8', 0, splitAt).replace(/\r$/, '')
+    const rest = combined.subarray(splitAt + 1)
+    this.chunks = rest.length > 0 ? [rest] : []
+    this.byteLength = rest.length
+    return JSON.parse(line)
+  }
+
+  clear(): void {
+    this.chunks = []
+    this.byteLength = 0
+  }
+}
+
+/**
+ * Official 2.1.332 (#16) `class _n extends StdioClientTransport`:
+ * paces child stdout (`paceStdioStdout`) to prevent terminal freezes & Ctrl+C
+ * starvation on stdout floods, and enforces a 16 MiB bounded read buffer.
+ */
+export class BoundedStdioClientTransport extends StdioClientTransport {
+  overflowError: StdoutOverflowError | undefined
+
+  constructor(
+    params: ConstructorParameters<typeof StdioClientTransport>[0],
+    capBytes: number = HTTP_MCP_MAX_RESPONSE_BYTES,
+  ) {
+    super(params)
+    Reflect.set(
+      this,
+      '_readBuffer',
+      new BoundedReadBuffer(capBytes, err => {
+        this.overflowError = err
+        this.onerror?.(err)
+        queueMicrotask(() => {
+          void this.close().catch(() => {})
+        })
+      }),
+    )
+  }
+
+  override async start(): Promise<void> {
+    await super.start()
+    const proc = Reflect.get(this, '_process') as
+      | {
+          stdout?: {
+            on(event: 'data', listener: () => void): unknown
+            pause(): unknown
+            resume(): unknown
+          } | null
+        }
+      | undefined
+    if (proc?.stdout) {
+      paceStdioStdout(proc.stdout)
+    }
+  }
 }
 
 export async function buildInitialMcpTransport(
@@ -185,12 +348,12 @@ export async function buildInitialMcpTransport(
         },
       })
     }
-    // Gold: v?Trn(ve,v):X?Bt(ve,u,he):ve — L wrap, not timeout (GET SSE).
+    // Gold: Ao(v?Trn(ve,v):X?Bt(ve,u,he):ve) — response limit + rapid SSE retry pacer (#475).
     const sseFetch = firstPartyBag
       ? wrapFirstPartyAutoAuthFetch(sseEventSourceFetch, firstPartyBag)
       : sseEventSourceFetch
     transportOptions.eventSourceInit = {
-      fetch: sseFetch,
+      fetch: wrapFetchWithResponseLimit(sseFetch),
     }
 
     transport = new SSEClientTransport(new URL(serverRef.url), transportOptions)
@@ -617,7 +780,7 @@ export async function buildInitialMcpTransport(
       }
     }
     unsetEmptyAwsBearerTokenBedrock(stdioEnv)
-    transport = new StdioClientTransport({
+    transport = new BoundedStdioClientTransport({
       command: finalCommand,
       args: finalArgs,
       env: stdioEnv,
@@ -789,7 +952,7 @@ export async function recreateMcpTransportForPinnedLegacy(
     }
   }
   unsetEmptyAwsBearerTokenBedrock(stdioEnv)
-  return new StdioClientTransport({
+  return new BoundedStdioClientTransport({
     command: finalCommand,
     args: finalArgs,
     env: stdioEnv,

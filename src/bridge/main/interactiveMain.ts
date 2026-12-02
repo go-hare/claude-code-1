@@ -882,6 +882,8 @@ export async function bridgeMainImpl(args: string[]): Promise<void> {
     spawn_mode: config.spawnMode,
   })
 
+  const logger = createBridgeLogger({ verbose })
+
   const spawner = createSessionSpawner({
     execPath: process.execPath,
     scriptArgs: spawnScriptArgs(),
@@ -899,14 +901,20 @@ export async function bridgeMainImpl(args: string[]): Promise<void> {
         `[bridge:activity] sessionId=${sessionId} ${activity.type} ${activity.summary}`,
       )
     },
+    // Official 2.1.333 #290: surface held/released/dropped peer & script message notices in terminal.
+    onChildWarning: (_sessionId, warning) => {
+      if (logger.logWarning) {
+        logger.logWarning(warning)
+      } else {
+        logger.logStatus(`Warning: ${warning}`)
+      }
+    },
     onPermissionRequest: (sessionId, request, _accessToken) => {
       logForDebugging(
         `[bridge:perm] sessionId=${sessionId} tool=${request.request.tool_name} request_id=${request.request_id} (not auto-approving)`,
       )
     },
   })
-
-  const logger = createBridgeLogger({ verbose })
   const { parseGitHubRepository } = await import(
     '../../utils/detectRepository.js'
   )
@@ -976,8 +984,35 @@ export async function bridgeMainImpl(args: string[]): Promise<void> {
     logForDebugging('[bridge:shutdown] SIGTERM received, shutting down')
     controller.abort()
   }
+  // Official 2.1.333 #245: handle SIGHUP and stdio stream errors gracefully
+  // (detach terminal writes and trigger clean deregister shutdown instead of
+  // crashing on EPIPE and leaving the machine shown as online).
+  const onSighup = (): void => {
+    logForDebugging('[bridge:shutdown] SIGHUP received, shutting down')
+    logger.detachTerminal?.()
+    process.stdin.off('data', onStdinData)
+    process.stdin.pause()
+    controller.abort()
+  }
+  const onStdioError = (err: unknown): void => {
+    logger.detachTerminal?.()
+    if (controller.signal.aborted) return
+    controller.abort()
+    const msg = `Stopping Remote Control: lost its input or output (${errorMessage(err)})`
+    logForDebugging(`[bridge:shutdown] ${msg}`, { level: 'error' })
+    try {
+      process.stderr.write(`${msg}\n`)
+    } catch {
+      // stderr itself may be the closed pipe
+    }
+  }
   process.on('SIGINT', onSigint)
   process.on('SIGTERM', onSigterm)
+  process.on('SIGHUP', onSighup)
+  const watchedStreams = [process.stdin, process.stdout, process.stderr]
+  for (const stream of watchedStreams) {
+    stream.on('error', onStdioError)
+  }
 
   // Auto-create an empty session so the user has somewhere to type
   // immediately (matching /remote-control behavior). Controlled by
@@ -1114,9 +1149,17 @@ export async function bridgeMainImpl(args: string[]): Promise<void> {
     }
     process.off('SIGINT', onSigint)
     process.off('SIGTERM', onSigterm)
+    process.off('SIGHUP', onSighup)
+    for (const stream of watchedStreams) {
+      stream.off('error', onStdioError)
+    }
     process.stdin.off('data', onStdinData)
     if (process.stdin.isTTY) {
-      process.stdin.setRawMode(false)
+      try {
+        process.stdin.setRawMode(false)
+      } catch {
+        // terminal may already be gone on SIGHUP/EPIPE
+      }
     }
     process.stdin.pause()
   }

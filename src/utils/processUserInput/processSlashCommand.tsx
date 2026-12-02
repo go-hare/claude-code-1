@@ -477,6 +477,10 @@ async function executeForkedSlashCommand(
             getAttachmentMessages(skillContent, ctx, null, [], ctx.messages, 'repl_main_thread', {
               skipSkillDiscovery: true,
               skipAtMentions: false,
+              // Official 2.1.334 (#478): skill/slash prompt extraction only
+              // resolves @-mentions and nested memory — never re-emit
+              // agent_listing_delta or mcp_instructions_delta.
+              inputMentionsOnly: true,
             }),
         }
       : {}),
@@ -2626,6 +2630,9 @@ async function getMessagesForPromptSlashCommand(
           skipSkillDiscovery: true,
           skipAtMentions,
           planSlugSeed: args,
+          // Official 2.1.334 (#478): avoid re-emitting turn-level agent list
+          // and MCP server instructions for each Skill call in the same reply.
+          inputMentionsOnly: true,
         } as GetAttachmentsOptions,
       ),
     );

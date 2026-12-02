@@ -609,15 +609,18 @@ ${skillsContent}${reloadFooter}`,
           ? { kind: 'task-notification' }
           : undefined)) as MessageOrigin | undefined
 
-      // Official 2.1.328 (`chunk@294254613.js:6027830`, `zu(Q)` =
-      // `Q === undefined || Q.kind === 'human'`):
-      // Only hide from the transcript if the queued command was non-human
-      // system-generated or explicitly marked `isMeta`. Human input drained
-      // mid-turn (with `origin === undefined` or `origin.kind === 'human'`)
-      // stays visible in transcript and brief mode.
-      const isHumanOrigin = origin === undefined || origin.kind === 'human'
+      // Official 2.1.328 (`zu(Q)` = `Q === undefined || Q.kind === 'human'`) &
+      // Official 2.1.332 (#104): mark relayed text `isSynthetic: true` as meta;
+      // otherwise human input drained mid-turn (with `origin === undefined` or
+      // `origin.kind === 'human'`) stays visible as the user's own message.
+      const isSyntheticRelayed =
+        (attachment as { isSynthetic?: boolean }).isSynthetic === true
+      const isHumanOrigin =
+        !isSyntheticRelayed && (origin === undefined || origin.kind === 'human')
       const metaProp =
-        (origin !== undefined && !isHumanOrigin) || attachment.isMeta
+        isSyntheticRelayed ||
+        (origin !== undefined && !isHumanOrigin) ||
+        attachment.isMeta
           ? ({ isMeta: true } as const)
           : {}
 

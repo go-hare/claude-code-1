@@ -137,6 +137,15 @@ export type Sep2663ServerTaskRef = {
   ttlExpiresAt?: number
 }
 
+import {
+  MCP_TASK_ID_MAX_LENGTH,
+  validateMcpTaskId,
+} from '../tasks/McpTask/McpTask.js'
+export {
+  MCP_TASK_ID_MAX_LENGTH,
+  validateMcpTaskId,
+} from '../tasks/McpTask/McpTask.js'
+
 /**
  * Official 325 (#1701) — detect a SEP-2663 server task response returned by an
  * MCP server (`{ task: { taskId, status, ... } }` or
@@ -159,10 +168,7 @@ export function extractSep2663ServerTask(
           ] as Record<string, unknown> | undefined)
         : undefined
   if (!taskObj || typeof taskObj !== 'object') return undefined
-  const mcpTaskId =
-    typeof taskObj.taskId === 'string' && taskObj.taskId.length > 0
-      ? taskObj.taskId
-      : undefined
+  const mcpTaskId = validateMcpTaskId(taskObj.taskId)
   if (!mcpTaskId) return undefined
   const status = typeof taskObj.status === 'string' ? taskObj.status : 'working'
   if (status === 'completed' || status === 'failed' || status === 'cancelled') {

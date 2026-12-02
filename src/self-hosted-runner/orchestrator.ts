@@ -340,6 +340,8 @@ export type OrchestratorArgs = {
   apiUrl: string
   hooksDir: string | undefined
   healthPort: number
+  /** Official 2.1.334 (#422): optional `--health-host 127.0.0.1` loopback bind. */
+  healthHost?: '127.0.0.1'
   hookConcurrency: number
   hookTimeoutMs: number
   expectedSpawnSeconds: number
@@ -621,6 +623,15 @@ export function parseOrchestratorArgs(argv: string[]): OrchestratorArgs {
           t.healthPort = d
           i++
         }
+        break
+      case '--health-host':
+        if (val !== '127.0.0.1') {
+          throw new Error(
+            '--health-host must be 127.0.0.1 (leave it out to listen on every network interface)',
+          )
+        }
+        t.healthHost = val
+        i++
         break
       case '--hook-concurrency':
         if (val) {
@@ -1551,6 +1562,7 @@ export function startOrchestratorHealthServer(
   port: number,
   state: OrchestratorHealthState,
   onStatus: (msg: string) => void,
+  healthHost?: string,
 ): Server {
   const server = createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/metrics') {
@@ -1618,6 +1630,10 @@ export function startOrchestratorHealthServer(
     res.end(body)
   })
   server.unref()
+  const listenOpts: { port: number; host?: string } = {
+    port,
+    host: healthHost,
+  }
   let addrInUseRetried = 0
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE' && addrInUseRetried === 0) {
@@ -1626,7 +1642,7 @@ export function startOrchestratorHealthServer(
         `[runner:warn] /healthz port ${port} busy, retrying in ${ORCH_HEALTH_ADDRINUSE_RETRY_MS}ms`,
       )
       setTimeout(() => {
-        server.listen(port)
+        server.listen(listenOpts)
       }, ORCH_HEALTH_ADDRINUSE_RETRY_MS).unref()
       return
     }
@@ -1638,10 +1654,10 @@ export function startOrchestratorHealthServer(
     const addr = server.address()
     const p = typeof addr === 'object' && addr !== null ? addr.port : port
     onStatus(
-      `[runner:health] orchestrator /healthz and /metrics listening on :${p}`,
+      `[runner:health] orchestrator /healthz and /metrics listening on ${healthHost ?? ''}:${p}`,
     )
   })
-  server.listen(port)
+  server.listen(listenOpts)
   return server
 }
 
@@ -2049,6 +2065,9 @@ SCM connector (optional):
 Runtime:
   --health-port <port>        Port for /healthz (default: ${ORCH_DEFAULT_HEALTH_PORT}). 0 disables.
                               [env: SELF_HOSTED_RUNNER_HEALTH_PORT]
+  --health-host 127.0.0.1     Let only this host (or pod) open /healthz and /metrics, which ask for
+                              no password. No other value is accepted. Default: every network
+                              interface, as probes and Prometheus over the network need.
   --log-level <level>         info or debug (default: info)
   --debug-dir <path>          DEV ONLY work-order dumps
                               [env: SELF_HOSTED_RUNNER_DEBUG_DIR]
@@ -2191,7 +2210,12 @@ export async function selfHostedRunnerOrchestratorMain(
   // densable JFh — /healthz + /metrics
   const healthServer =
     args.healthPort > 0
-      ? startOrchestratorHealthServer(args.healthPort, healthState, onStatus)
+      ? startOrchestratorHealthServer(
+          args.healthPort,
+          healthState,
+          onStatus,
+          args.healthHost,
+        )
       : undefined
 
   // densable kFh — SCM connector tunnel (orch-side)

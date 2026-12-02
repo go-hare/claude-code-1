@@ -606,14 +606,29 @@ const listAgentsRuntime = {
     for (const row of accountBridge) {
       const body = stripSessionPrefix(row.id)
       if (localBridgeBodies.has(body)) continue
-      addPeer({
-        address: `bridge:${row.id}`,
-        name: row.title?.trim() || undefined,
-        transport: 'bridge',
-        connected: row.connected,
-        status: row.connected === false ? 'offline' : row.status,
-        listingId: row.id,
-      })
+      // Official 2.1.333 #261 (`Sbt`/`rKs`): any recognized non-'bridge'
+      // environmentKind (e.g. 'ccs', 'anthropic_cloud', 'byoc', 'snap') is a
+      // cloud session, NOT an offline Remote Control session.
+      const isCloudRow = bridgePeers.isCloudEnvironmentKind(row.environmentKind)
+      if (isCloudRow) {
+        addPeer({
+          address: `cloud:${row.id}`,
+          name: row.title?.trim() || undefined,
+          transport: 'cloud',
+          connected: true,
+          status: 'cloud',
+          listingId: row.id,
+        })
+      } else {
+        addPeer({
+          address: `bridge:${row.id}`,
+          name: row.title?.trim() || undefined,
+          transport: 'bridge',
+          connected: row.connected,
+          status: row.connected === false ? 'offline' : row.status,
+          listingId: row.id,
+        })
+      }
     }
 
     for (const row of cloudList.sessions) {

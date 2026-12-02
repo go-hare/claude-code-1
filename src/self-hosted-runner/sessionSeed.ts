@@ -3,12 +3,14 @@
  *   njv host-config write, WJl session-ingress fence, G2h/oBh child cwd,
  *   F2h debug token write, D trust seed, mcp_config write, sG/Kw/f2t EKn.
  */
+import { randomUUID } from 'node:crypto'
 import { realpathSync } from 'node:fs'
 import {
   lstat,
   mkdir,
   readFile,
   realpath,
+  rename,
   unlink,
   writeFile,
 } from 'node:fs/promises'
@@ -421,7 +423,20 @@ export async function writeSessionIngressToken(
         )
       throw err
     }
-    const writeP = writeFile(path, token, { mode: 0o600 })
+    // Official 2.1.333 (#285): write atomically via a temp file in the same
+    // directory + rename so credential helpers reading $CLAUDE_SESSION_INGRESS_TOKEN_FILE
+    // never observe a truncated file on refresh (wrappers must expose the folder,
+    // not a copy or single-file mount).
+    const tmpPath = `${path}.tmp.${process.pid}.${randomUUID()}`
+    const writeP = (async () => {
+      try {
+        await writeFile(tmpPath, token, { mode: 0o600 })
+        await rename(tmpPath, path)
+      } catch (err) {
+        await unlink(tmpPath).catch(() => {})
+        throw err
+      }
+    })()
     settled = false
     writeP.then(
       () => {

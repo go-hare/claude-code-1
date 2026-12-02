@@ -649,6 +649,25 @@ export async function runDefaultAction(params: {
     }
   }
 
+  // Official 2.1.333 (#325 `Hgt`): stop launch before granting tools when
+  // `--allowedTools` or `--tools` consumed several values that look like a
+  // prompt or non-tool tokens (unless input is stream-json or bg session).
+  if (
+    inputFormat !== 'stream-json' &&
+    process.env.CLAUDE_CODE_SESSION_KIND !== 'bg'
+  ) {
+    const { formatToolListLaunchStopError } = await import(
+      '../toolListWarnings.js'
+    )
+    const toolListStopError = formatToolListLaunchStopError(
+      process.argv.slice(2),
+    )
+    if (toolListStopError !== undefined) {
+      console.error(toolListStopError)
+      process.exit(1)
+    }
+  }
+
   const teleport = options.teleport ?? null
 
   // densable os() @191780828 — `--cloud` / `--remote` alias / `--environment`
@@ -715,6 +734,22 @@ export async function runDefaultAction(params: {
   const clientDataUrl = options.clientDataUrl
   if (clientDataUrl) {
     process.env.CLAUDE_CODE_CLIENT_DATA_URL = clientDataUrl
+  }
+
+  // Official 2.1.332 (#46 `Fcr`): when running under Remote Control
+  // (`CLAUDE_CODE_REMOTE_SESSION_ID`), adopt the deterministic UUIDv5 derived
+  // from that ID before MCP servers start so local MCP servers see the same
+  // session ID after a Remote Control process restart.
+  if (!sessionId && !options.continue && !options.resume) {
+    const { deriveRootSessionIdFromRemoteEnv } = await import(
+      '../../utils/sessionUrl.js'
+    )
+    const derivedRemoteId = deriveRootSessionIdFromRemoteEnv()
+    if (derivedRemoteId !== null && derivedRemoteId !== getSessionId()) {
+      const { switchSession } = await import('../../bootstrap/state.js')
+      const { asSessionId } = await import('../../types/ids.js')
+      switchSession(asSessionId(derivedRemoteId), null, 'remote_attach')
+    }
   }
 
   // Validate session ID if provided

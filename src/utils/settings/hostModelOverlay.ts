@@ -15,6 +15,7 @@
 
 import { isEnvTruthy } from '../envUtils.js'
 import * as pluginPolicyModule from '../plugins/pluginPolicy.js'
+import { parseAutoCompactWindowEnvValue } from '../residualFinalEnvGates.js'
 import type { SettingsJson } from './types.js'
 
 /**
@@ -123,6 +124,70 @@ export function stripNonClaudeModelsBesideGateway(
   const strippedKeys: string[] = []
   for (const [k, v] of Object.entries(env)) {
     if (keysToStrip.has(k.toUpperCase())) {
+      strippedKeys.push(k)
+    } else {
+      filtered[k] = v
+    }
+  }
+  return { env: filtered, strippedKeys }
+}
+
+/** Official 2.1.332 (#111 `It` = 200_000): minimum window kept in Desktop Code tab beside a gateway URL. */
+export const DESKTOP_REPLACED_ADDRESS_MIN_WINDOW_TOKENS = 200_000
+
+/**
+ * Official 2.1.332 (#111 `withoutWindowOfAReplacedAddress`): in Claude
+ * Desktop's Code tab on Anthropic's API, ignore a `CLAUDE_CODE_AUTO_COMPACT_WINDOW`
+ * under 200K in user/project/local settings when those settings also specify a
+ * non-Anthropic gateway `ANTHROPIC_BASE_URL` that was replaced by the host's
+ * first-party address (use `/autocompact` instead).
+ */
+export function stripSmallAutoCompactWindowBesideGateway(
+  env: Record<string, string>,
+  opts: {
+    firstPartyCodeTab: boolean
+    source?: string
+    hostSpawnHadAnthropicBaseUrl?: boolean
+    activeProviderIsGateway?: boolean
+    rawSettingsEnv?: Record<string, string>
+  },
+): { env: Record<string, string>; strippedKeys: string[] } {
+  const managedSources = new Set(['policySettings', 'flagSettings'])
+  if (
+    !opts.firstPartyCodeTab ||
+    (opts.source !== undefined && managedSources.has(opts.source)) ||
+    opts.hostSpawnHadAnthropicBaseUrl === false ||
+    opts.activeProviderIsGateway === true
+  ) {
+    return { env, strippedKeys: [] }
+  }
+  const sourceEnvForBaseUrl = opts.rawSettingsEnv ?? env
+  const baseUrlEntry = Object.entries(sourceEnvForBaseUrl).find(
+    ([k]) => k.toUpperCase() === 'ANTHROPIC_BASE_URL',
+  )
+  if (!isNonAnthropicGatewayUrl(baseUrlEntry?.[1])) {
+    return { env, strippedKeys: [] }
+  }
+
+  const keysToStrip = new Set<string>()
+  for (const [key, rawVal] of Object.entries(env)) {
+    if (key.toUpperCase() !== 'CLAUDE_CODE_AUTO_COMPACT_WINDOW') continue
+    const parsed = parseAutoCompactWindowEnvValue(String(rawVal))
+    const tokens =
+      parsed.kind === 'in_range' || parsed.kind === 'below_minimum'
+        ? parsed.tokens
+        : Number.POSITIVE_INFINITY
+    if (tokens < DESKTOP_REPLACED_ADDRESS_MIN_WINDOW_TOKENS) {
+      keysToStrip.add(key)
+    }
+  }
+  if (keysToStrip.size === 0) {
+    return { env, strippedKeys: [] }
+  }
+  const filtered: Record<string, string> = {}
+  const strippedKeys: string[] = []
+  for (const [k, v] of Object.entries(env)) {
+    if (keysToStrip.has(k)) {
       strippedKeys.push(k)
     } else {
       filtered[k] = v

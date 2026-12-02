@@ -61,7 +61,7 @@ import {
   OAuthAccountOnHoldError,
 } from '../../utils/accountOnHold.js'
 import { getAWSRegion, isEnvTruthy } from '../../utils/envUtils.js'
-import { errorMessage } from '../../utils/errors.js'
+import { AbortError, errorMessage } from '../../utils/errors.js'
 import {
   isHostAuthTokenRefreshAvailable,
   tryHostAuth401Recovery,
@@ -1702,12 +1702,42 @@ export async function* withRetry<T>(
                 | 'unchanged'
                 | 'failed'
                 | undefined
-              await handleOAuth401Error(failedAccessToken, {
+              const refreshPromise = handleOAuth401Error(failedAccessToken, {
                 adoptOnly: oauth401ForcedRefreshDone,
                 onForcedRefreshOutcome: outcome => {
                   forcedOutcome = outcome
                 },
               })
+              // Official 2.1.334 (#458): in cloud sessions (`CLAUDE_CODE_REMOTE_SESSION_ID`),
+              // OAuth 401 rotation can wait up to 60s for refreshed credentials.
+              // Race the wait against `options.signal` so Stop takes effect immediately.
+              if (options.signal && process.env.CLAUDE_CODE_REMOTE_SESSION_ID) {
+                const sig = options.signal
+                const suppressLate = () => {
+                  refreshPromise.catch(() => {})
+                }
+                if (sig.aborted) {
+                  suppressLate()
+                  throw new AbortError()
+                }
+                let onAbort = () => {}
+                try {
+                  await Promise.race([
+                    refreshPromise,
+                    new Promise<never>((_resolve, reject) => {
+                      onAbort = () => reject(new AbortError())
+                      sig.addEventListener('abort', onAbort, { once: true })
+                    }),
+                  ])
+                } catch (err) {
+                  suppressLate()
+                  throw err
+                } finally {
+                  sig.removeEventListener('abort', onAbort)
+                }
+              } else {
+                await refreshPromise
+              }
               if (forcedOutcome === 'refreshed' || forcedOutcome === 'failed') {
                 oauth401ForcedRefreshDone = true
               }

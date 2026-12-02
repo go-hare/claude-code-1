@@ -1407,7 +1407,18 @@ export function scheduleManagedExternalPluginBackgroundFetch(
 export async function migrateFromEnabledPlugins(opts?: {
   /** Official 2.1.328 (#643): fetch missing managed external git plugins in background. Default true. */
   fetchMissing?: boolean
+  /**
+   * Official 2.1.334 (#432 `jHi(e, canRecordNow)`): when provided, only merge
+   * newly materialized/found records that are still absent from disk, and
+   * abort early if `canRecordNow()` returns false.
+   */
+  canRecordNow?: () => boolean
 }): Promise<void> {
+  if (opts?.canRecordNow?.() === false) {
+    return
+  }
+  const recordMissingOnly = opts?.canRecordNow !== undefined
+
   // Use merged settings for shouldSkipSync check
   const settings = getSettings_DEPRECATED()
   const enabledPlugins = settings.enabledPlugins || {}
@@ -1445,9 +1456,35 @@ export async function migrateFromEnabledPlugins(opts?: {
       projectPath,
     })
 
+  // Official 2.1.334 (#432): verify an existing install record's cache path
+  // actually exists on disk so the second start of a new machine heals/loads
+  // plugins enabled via --settings or userSettings instead of skipping.
+  const hasMaterializedInstallRecord = (
+    installations: PluginInstallationEntry[] | undefined,
+    scopeInfo: { scope: PluginScope; projectPath?: string },
+    isManaged: boolean,
+  ): boolean => {
+    if (!hasMatchingInstallRecord(installations, scopeInfo, isManaged)) {
+      return false
+    }
+    const matching = installations?.find(
+      entry =>
+        entry.scope === scopeInfo.scope &&
+        (scopeInfo.scope === 'user' ||
+          scopeInfo.scope === 'managed' ||
+          entry.projectPath === scopeInfo.projectPath),
+    )
+    if (!matching?.installPath) return false
+    try {
+      return getFsImplementation().existsSync(matching.installPath)
+    } catch {
+      return false
+    }
+  }
+
   // If file exists with V2 format, check if we can skip the expensive migration
-  if (isV2Format && rawFileData) {
-    // Check if all plugins from settings already exist
+  if (isV2Format && rawFileData && !recordMissingOnly) {
+    // Check if all plugins from settings already exist AND have materialized cache paths
     // (The expensive getPluginById/getGitCommitSha only runs for missing plugins)
     const existingData = InstalledPluginsFileSchemaV2().safeParse(
       rawFileData.data,
@@ -1456,10 +1493,10 @@ export async function migrateFromEnabledPlugins(opts?: {
     if (existingData?.success) {
       const plugins = existingData.data.plugins
       // densable Gry skip: managed → single managed entry; else matching
-      // scope+projectPath must already exist (length>0 alone corrupts multi-project).
+      // scope+projectPath must already exist and be materialized on disk.
       const allPluginsExist = [...pluginScopeFromSettings.entries()].every(
         ([id, scopeInfo]) =>
-          hasMatchingInstallRecord(
+          hasMaterializedInstallRecord(
             plugins[id],
             scopeInfo,
             scopeInfo.scope === 'managed',
@@ -1500,6 +1537,73 @@ export async function migrateFromEnabledPlugins(opts?: {
     const existingInstallations = v2Plugins[pluginId]
 
     if (existingInstallations && existingInstallations.length > 0) {
+      // Official 2.1.334 (#432): if the matching installation's cached path is
+      // missing on disk (e.g. second start on a new machine where an earlier
+      // pass recorded installPath before materializing cache), heal it from the
+      // marketplace instead of silently keeping an uncached path.
+      const existingMatching = existingInstallations.find(
+        entry =>
+          entry.scope === scopeInfo.scope &&
+          (scopeInfo.scope === 'user' ||
+            scopeInfo.scope === 'managed' ||
+            entry.projectPath === scopeInfo.projectPath),
+      )
+      const needsCacheHeal =
+        existingMatching !== undefined &&
+        (scopeInfo.scope === 'user' ||
+          scopeInfo.scope === 'managed' ||
+          flagOnlyPluginIds.has(pluginId)) &&
+        (!existingMatching.installPath ||
+          !getFsImplementation().existsSync(existingMatching.installPath))
+
+      if (needsCacheHeal) {
+        try {
+          marketplaceManagerModule ??= await import('./marketplaceManager.js')
+          const pluginInfo =
+            await marketplaceManagerModule.getPluginById(pluginId)
+          if (pluginInfo && typeof pluginInfo.entry.source === 'string') {
+            const marketplaceDir = pluginInfo.marketplaceInstallLocation
+            const sourcePluginPath = join(
+              marketplaceDir,
+              pluginInfo.entry.source,
+            )
+            let healedVersion = getPluginVersionFromManifest(
+              sourcePluginPath,
+              pluginId,
+            )
+            const healedSha = await getGitCommitSha(sourcePluginPath)
+            if (healedVersion === 'unknown' && pluginInfo.entry.version) {
+              healedVersion = pluginInfo.entry.version
+            }
+            if (healedVersion === 'unknown' && healedSha) {
+              healedVersion = healedSha.substring(0, 12)
+            }
+            const healedPath = await copyPluginToVersionedCache(
+              sourcePluginPath,
+              pluginId,
+              healedVersion,
+              pluginInfo.entry,
+              marketplaceDir,
+              copyPluginCacheOptionsFromPin(),
+            )
+            existingMatching.installPath = healedPath
+            existingMatching.version = healedVersion
+            if (healedSha) {
+              existingMatching.gitCommitSha = healedSha
+            }
+            existingMatching.lastUpdated = now
+            updatedCount++
+            logForDebugging(
+              `Healed missing plugin cache for ${pluginId} at ${healedPath}`,
+            )
+          }
+        } catch (healErr) {
+          logForDebugging(
+            `Could not heal missing plugin cache for ${pluginId}: ${errorMessage(healErr)}`,
+          )
+        }
+      }
+
       // densable 2.1.224 #13 / Gry: never overwrite installations[0] when another
       // project already has a record — find/push by scope+projectPath instead.
       const { next, changed } = syncExistingInstallationsForScope(
@@ -1561,10 +1665,17 @@ export async function migrateFromEnabledPlugins(opts?: {
             version = gitCommitSha.substring(0, 12)
           }
 
-          // densable LPt: --settings-enabled plugins must be copied into the
-          // versioned cache so the session can load them without a prior
-          // /plugin install write to user settings.
-          if (flagOnlyPluginIds.has(pluginId)) {
+          // Official 2.1.334 (#432) + densable LPt: plugins enabled via
+          // --settings, userSettings, or policySettings must be materialized
+          // into the versioned cache when missing so the second start of a new
+          // machine (including resumed and background sessions) actually loads them.
+          const candidateCachePath = getVersionedCachePath(pluginId, version)
+          if (
+            flagOnlyPluginIds.has(pluginId) ||
+            scopeInfo.scope === 'user' ||
+            scopeInfo.scope === 'managed' ||
+            !getFsImplementation().existsSync(candidateCachePath)
+          ) {
             try {
               installPath = await copyPluginToVersionedCache(
                 sourcePluginPath,
@@ -1576,12 +1687,12 @@ export async function migrateFromEnabledPlugins(opts?: {
               )
             } catch (materializeError) {
               logForDebugging(
-                `Cannot materialize versioned cache for --settings-enabled ${pluginId} from ${sourcePluginPath}: ${errorMessage(materializeError)}, skipping`,
+                `Cannot materialize versioned cache for ${pluginId} from ${sourcePluginPath}: ${errorMessage(materializeError)}, skipping`,
               )
               continue
             }
           } else {
-            installPath = getVersionedCachePath(pluginId, version)
+            installPath = candidateCachePath
           }
         } else {
           const cachePath = getPluginCachePath()

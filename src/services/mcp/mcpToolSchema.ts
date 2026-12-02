@@ -18,7 +18,7 @@ import type {
   jsonSchemaValidator,
 } from '@modelcontextprotocol/client'
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/client/validators/ajv'
-import Ajv2020, { type ValidateFunction } from 'ajv/dist/2020.js'
+import type { ValidateFunction } from 'ajv/dist/2020.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../analytics/metadata.js'
 import { logEvent } from '../analytics/index.js'
 import {
@@ -515,16 +515,184 @@ function firstInvalidPropertyKey(schema: unknown): string | null {
   return null
 }
 
-/** densable vRS — lazy Ajv2020 draft 2020-12 meta-validator; fail-open. */
+const FAST_SCHEMA_MAX_DEPTH = 32
+const FAST_SCHEMA_TYPES: ReadonlySet<unknown> = new Set([
+  'array',
+  'boolean',
+  'integer',
+  'null',
+  'number',
+  'object',
+  'string',
+])
+const FAST_SCHEMA_ANCHOR_RE = /^[A-Za-z_][-A-Za-z0-9._]*$/u
+const FAST_SCHEMA_ID_RE = /^[^#]*#?$/u
+
+/**
+ * Official 2.1.332 (#94) `Edo(schema, depth = 0)` (`chunk-g5zwmsk0.js`):
+ * lightweight structural fast-path validator for JSON Schema Draft 2020-12.
+ * Returns `true` for standard MCP tool schemas without ever loading or
+ * compiling `Ajv2020`, dramatically reducing startup memory when MCP servers
+ * list many tools. Returns `false` to fall back to full Ajv2020 validation.
+ */
+export function isFastPathValidJsonSchema202012(
+  schema: unknown,
+  depth = 0,
+): boolean {
+  if (typeof schema === 'boolean') return true
+  if (!isPlainObject(schema) || depth > FAST_SCHEMA_MAX_DEPTH) return false
+  for (const key in schema) {
+    const val = schema[key]
+    switch (key) {
+      case 'type':
+        if (FAST_SCHEMA_TYPES.has(val)) break
+        if (
+          !Array.isArray(val) ||
+          val.length === 0 ||
+          new Set(val).size !== val.length
+        ) {
+          return false
+        }
+        for (const item of val) {
+          if (!FAST_SCHEMA_TYPES.has(item)) return false
+        }
+        break
+      case 'title':
+      case 'description':
+      case 'format':
+      case 'pattern':
+      case '$comment':
+      case '$schema':
+      case '$ref':
+      case '$dynamicRef':
+      case '$recursiveRef':
+      case 'contentEncoding':
+      case 'contentMediaType':
+        if (typeof val !== 'string') return false
+        break
+      case '$id':
+        if (typeof val !== 'string' || !FAST_SCHEMA_ID_RE.test(val)) {
+          return false
+        }
+        break
+      case '$anchor':
+      case '$dynamicAnchor':
+      case '$recursiveAnchor':
+        if (typeof val !== 'string' || !FAST_SCHEMA_ANCHOR_RE.test(val)) {
+          return false
+        }
+        break
+      case 'properties':
+      case 'patternProperties':
+      case 'dependentSchemas':
+      case '$defs':
+      case 'definitions':
+        if (!isPlainObject(val)) return false
+        for (const subKey in val) {
+          if (!isFastPathValidJsonSchema202012(val[subKey], depth + 1)) {
+            return false
+          }
+        }
+        break
+      case 'items':
+      case 'contains':
+      case 'additionalProperties':
+      case 'propertyNames':
+      case 'if':
+      case 'then':
+      case 'else':
+      case 'not':
+      case 'unevaluatedItems':
+      case 'unevaluatedProperties':
+      case 'contentSchema':
+        if (!isFastPathValidJsonSchema202012(val, depth + 1)) return false
+        break
+      case 'prefixItems':
+      case 'allOf':
+      case 'anyOf':
+      case 'oneOf':
+        if (!Array.isArray(val) || val.length === 0) return false
+        for (const item of val) {
+          if (!isFastPathValidJsonSchema202012(item, depth + 1)) return false
+        }
+        break
+      case 'required':
+        if (!Array.isArray(val) || new Set(val).size !== val.length) {
+          return false
+        }
+        for (const item of val) {
+          if (typeof item !== 'string') return false
+        }
+        break
+      case 'enum':
+      case 'examples':
+        if (!Array.isArray(val)) return false
+        break
+      case 'minimum':
+      case 'maximum':
+      case 'exclusiveMinimum':
+      case 'exclusiveMaximum':
+        if (!Number.isFinite(val)) return false
+        break
+      case 'maxLength':
+      case 'minLength':
+      case 'maxItems':
+      case 'minItems':
+      case 'maxContains':
+      case 'minContains':
+      case 'maxProperties':
+      case 'minProperties':
+        if (!Number.isInteger(val) || Number(val) < 0) return false
+        break
+      case 'uniqueItems':
+      case 'deprecated':
+      case 'readOnly':
+      case 'writeOnly':
+        if (typeof val !== 'boolean') return false
+        break
+      case 'const':
+      case 'default':
+        break
+      case 'multipleOf':
+        if (!Number.isFinite(val) || Number(val) <= 0) return false
+        break
+      case 'dependentRequired':
+      case 'dependencies':
+      case '$vocabulary':
+        return false
+      default:
+        break
+    }
+  }
+  return true
+}
+
+/** densable vRS / F() — lazy Ajv2020 draft 2020-12 meta-validator; fail-open. */
 export function getMcpDraft202012Validator(): ValidateFunction | null {
   const state = getHostMcpToolSchemaState()
   if (state.metaValidator !== undefined) return state.metaValidator
   try {
-    state.metaValidator =
-      new Ajv2020({
-        allErrors: false,
-        validateFormats: false,
-      }).getSchema(DRAFT_2020_12) ?? null
+    // Official 2.1.332 (#94): lazily load Ajv2020 only when a schema misses the
+    // fast path so startup with large MCP tool lists avoids Ajv2020 memory cost.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const ajvMod = require('ajv/dist/2020.js') as
+      | {
+          default?: new (opts: {
+            allErrors: boolean
+            validateFormats: boolean
+          }) => { getSchema(uri: string): ValidateFunction | undefined }
+        }
+      | (new (opts: {
+          allErrors: boolean
+          validateFormats: boolean
+        }) => { getSchema(uri: string): ValidateFunction | undefined })
+    const Ajv2020Ctor = typeof ajvMod === 'function' ? ajvMod : ajvMod.default
+    state.metaValidator = Ajv2020Ctor
+      ? (new Ajv2020Ctor({
+          allErrors: false,
+          validateFormats: false,
+        }).getSchema(DRAFT_2020_12) ?? null)
+      : null
   } catch {
     state.metaValidator = null
   }
@@ -548,7 +716,8 @@ export function resetMcpDraft202012ValidatorForTests(): void {
 }
 
 /**
- * densable wxi / ERS — property-key first, then draft 2020-12 meta.
+ * densable wxi / ERS — property-key first, then fast-path Edo (#94), then
+ * lazy draft 2020-12 meta-validation via Ajv2020.
  */
 export function validateMcpToolInputSchema(
   schema: unknown,
@@ -561,8 +730,6 @@ export function validateMcpToolInputSchema(
       detail: `property key ${JSON.stringify(badKey.slice(0, 80))} does not match ${PROPERTY_KEY}`,
     }
   }
-  const validator = getMcpDraft202012Validator()
-  if (validator === null) return { valid: true }
   let candidate: unknown = schema
   if (isPlainObject(schema)) {
     let entries = Object.entries(schema)
@@ -588,6 +755,12 @@ export function validateMcpToolInputSchema(
     }
   }
   try {
+    // Official 2.1.332 (#94): bypass Ajv2020 compilation when schema passes fast path.
+    if (isFastPathValidJsonSchema202012(candidate)) {
+      return { valid: true }
+    }
+    const validator = getMcpDraft202012Validator()
+    if (validator === null) return { valid: true }
     if (validator(candidate)) return { valid: true }
     const err = validator.errors?.[0]
     return {

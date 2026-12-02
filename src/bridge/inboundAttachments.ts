@@ -129,19 +129,21 @@ function featureBad(name: string, errorCode: string): void {
   })
 }
 
-const attachmentSchema = lazySchema(() =>
-  z.object({
-    file_uuid: z.string(),
-    file_name: z.string(),
-    is_image: z.boolean().nullish(),
-    // densable: sha256 nullish().catch(null) — bad values become null (no integrity).
-    sha256: z.string().nullish().catch(null),
-    file_size: z.number().nullish().catch(undefined),
-  }),
-)
-const attachmentsArraySchema = lazySchema(() => z.array(attachmentSchema()))
+import {
+  extractInboundAttachments,
+  extractSilentResendAttachments,
+  type InboundAttachment,
+  inboundAttachmentSchema,
+} from './inboundAttachmentExtract.js'
+export {
+  extractInboundAttachments,
+  extractSilentResendAttachments,
+  type InboundAttachment,
+} from './inboundAttachmentExtract.js'
 
-export type InboundAttachment = z.infer<ReturnType<typeof attachmentSchema>>
+const attachmentsArraySchema = lazySchema(() =>
+  z.array(inboundAttachmentSchema()),
+)
 
 type ResolveFailure = 'download' | 'digest_mismatch' | 'write'
 
@@ -154,21 +156,6 @@ const FAILURE_REASONS: Record<ResolveFailure, string> = {
   download: 'it could not be downloaded',
   digest_mismatch: 'it failed integrity verification',
   write: 'it could not be written to the uploads directory',
-}
-
-/** densable DDt — pull file_attachments off a loosely-typed inbound message. */
-export function extractInboundAttachments(msg: unknown): InboundAttachment[] {
-  if (typeof msg !== 'object' || msg === null || !('file_attachments' in msg)) {
-    return []
-  }
-  const raw = (msg as { file_attachments: unknown }).file_attachments
-  if (!Array.isArray(raw)) return []
-  // densable flatMaps per-item safeParse so one bad entry doesn't drop the rest.
-  const schema = attachmentSchema()
-  return raw.flatMap(item => {
-    const parsed = schema.safeParse(item)
-    return parsed.success ? [parsed.data] : []
-  })
 }
 
 /**
@@ -883,7 +870,22 @@ export async function resolveAndPrepend(
   allowInline = true,
 ): Promise<string | Array<ContentBlockParam>> {
   const base = content ?? ''
-  const attachments = extractInboundAttachments(msg)
+  const directAttachments = extractInboundAttachments(msg)
+  const inboundOrigin =
+    typeof msg === 'object' && msg !== null && 'inbound_origin' in msg
+      ? (msg as { inbound_origin?: unknown }).inbound_origin
+      : undefined
+  // Official 2.1.334 #540 (`wMo`): fall back to `silent_resend_files` when a
+  // cloud session migrated containers mid-turn and resent the message without
+  // `file_attachments`.
+  const silentResendAttachments =
+    directAttachments.length === 0 &&
+    allowInline &&
+    (inboundOrigin === undefined || inboundOrigin === null)
+      ? extractSilentResendAttachments(msg)
+      : []
+  const attachments =
+    directAttachments.length > 0 ? directAttachments : silentResendAttachments
   if (attachments.length === 0) return base
 
   // densable WLi: i=r&&!(typeof n==="string"&&qvt(n))

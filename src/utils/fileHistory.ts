@@ -153,6 +153,7 @@ export async function fileHistoryTrackEdit(
   ) => void,
   filePath: string,
   messageId: UUID,
+  fileWillBeCreated: boolean = true,
 ): Promise<void> {
   if (!fileHistoryEnabled()) {
     return
@@ -191,6 +192,13 @@ export async function fileHistoryTrackEdit(
     return
   }
   const isAddingFile = backup.backupFileName === null
+  // Official 2.1.333 (#216 `$7n` in `chunk-gd6s5pqh.js`): if the file was
+  // missing when an edit tool (that does not create new files) ran, do NOT
+  // record a `backupFileName: null` sentinel — otherwise a failed edit followed
+  // by restoring the file would make `/rewind` delete that file.
+  if (isAddingFile && !fileWillBeCreated) {
+    return
+  }
 
   // Phase 3: commit. Re-check tracked (another trackEdit may have raced).
   updateFileHistoryState((state: FileHistoryState) => {

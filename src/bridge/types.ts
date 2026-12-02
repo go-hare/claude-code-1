@@ -279,6 +279,10 @@ export type BridgeLogger = {
   logStatus(message: string): void
   logVerbose(message: string): void
   logError(message: string): void
+  /** Official 2.1.333 #290: print a warning from a child session (e.g. held/released/dropped peer message). */
+  logWarning?(message: string): void
+  /** Official 2.1.333 #245: stop writing to stdout after terminal/pipe loss so shutdown cleanly deregisters. */
+  detachTerminal?(): void
   /** Log a reconnection success event after recovering from connection errors. */
   logReconnected(disconnectedMs: number): void
   /** Show idle status with repo/branch info and shimmer animation. */

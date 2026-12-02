@@ -6,6 +6,7 @@ import {
   logEvent,
 } from 'src/services/analytics/index.js';
 import { logForDebugging } from 'src/utils/debug.js';
+import { logError } from 'src/utils/log.js';
 import { Box, Text, Dialog } from '@anthropic/ink';
 import { hasScopedCwd } from '../utils/cwd.js';
 import { execFileNoThrow } from '../utils/execFileNoThrow.js';
@@ -138,7 +139,24 @@ export function WorktreeExitDialog({ onDone, onCancel }: Props): React.ReactNode
 
   async function handleSelect(value: string) {
     if (!worktreeSession) return;
+    try {
+      await runWorktreeExitAction(value, worktreeSession);
+    } catch (error) {
+      // Official 2.1.334 (#524 `zi` in `chunk-2jzab4yg.js`): never leave the
+      // exit dialog hung if a post-choice step (e.g. chdir, tmux kill, or
+      // worktree cleanup) throws.
+      logError(error);
+      setResultMessage(
+        `A worktree exit step failed. Check whether the worktree is still at ${worktreeSession.worktreePath}`,
+      );
+      setStatus('done');
+    }
+  }
 
+  async function runWorktreeExitAction(
+    value: string,
+    worktreeSession: NonNullable<ReturnType<typeof getCurrentWorktreeSession>>,
+  ) {
     const hasTmux = Boolean(worktreeSession.tmuxSessionName);
 
     if (value === 'keep' || value === 'keep-with-tmux') {

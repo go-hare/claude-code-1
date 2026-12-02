@@ -47,6 +47,7 @@ export async function withTimeoutMs<T>(
 export function redactLogText(text: string): string {
   return text
     .replace(/(\b[a-z][a-z0-9+.-]{0,31}:\/\/)[^@/\s]+@/gi, '$1***:***@')
+    .replace(/sk-ant-[A-Za-z0-9_.-]+/g, '[REDACTED]')
     .replace(
       /((?:secret|key|token|password|credential)[^=:\s]*\s*[=:]\s*)\S+/gi,
       '$1***',

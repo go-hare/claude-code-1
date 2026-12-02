@@ -14,7 +14,7 @@ import {
 } from '../scheduleConnectorsCopy.js'
 
 const NOTE =
-  'Note that MCP servers configured directly in Claude Code (e.g. with `claude mcp add`) cannot be attached to cloud routines — routines can only use claude.ai connectors.'
+  'Note that MCP servers configured directly in Claude Code (e.g. with `claude mcp add`) cannot be attached to cloud scheduled tasks, which can only use claude.ai connectors.'
 
 const CONNECT_TIP =
   'Connect one at https://claude.ai/customize/connectors if needed.'
@@ -37,10 +37,10 @@ describe('densable 2.1.251 #49 schedule connector copy', () => {
 
   test('local MCP count uses the we sentence + default connect tip', () => {
     expect(formatScheduleNoConnectorNote(1)).toBe(
-      `No MCP connectors for cloud routines — 1 MCP server configured in Claude Code can't be attached to routines (run /mcp to see it); routines can only use claude.ai connectors. ${CONNECT_TIP}`,
+      `No MCP connectors for cloud scheduled tasks, which can only use claude.ai connectors. 1 MCP server configured in Claude Code can't be attached (run /mcp to see it). ${CONNECT_TIP}`,
     )
     expect(formatScheduleNoConnectorNote(2)).toBe(
-      `No MCP connectors for cloud routines — 2 MCP servers configured in Claude Code can't be attached to routines (run /mcp to see them); routines can only use claude.ai connectors. ${CONNECT_TIP}`,
+      `No MCP connectors for cloud scheduled tasks, which can only use claude.ai connectors. 2 MCP servers configured in Claude Code can't be attached (run /mcp to see them). ${CONNECT_TIP}`,
     )
   })
 
@@ -95,9 +95,9 @@ describe('densable 2.1.251 #49 schedule connector copy', () => {
       0,
       name => name.replace(/[^a-zA-Z0-9_-]/g, '-'),
     )
-    expect(text.startsWith('Available connectors (usable by routines):')).toBe(
-      true,
-    )
+    expect(
+      text.startsWith('Available connectors (usable by scheduled tasks):'),
+    ).toBe(true)
     expect(text).toContain('connector_uuid: u1')
     expect(text).not.toContain(NOTE)
   })

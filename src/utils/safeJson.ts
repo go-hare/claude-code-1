@@ -42,11 +42,21 @@ export function jsonStringify(
 }
 
 /**
+ * Official 2.1.334 (#492): strip a leading UTF-8 byte-order mark (`\uFEFF`)
+ * so files saved with UTF-8 BOM (e.g. `.mcp.json`, custom themes, `.lsp.json`,
+ * gateway managed settings) are parsed cleanly instead of failing JSON.parse.
+ */
+export function stripUtf8Bom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+}
+
+/**
  * Fast-path `JSON.parse` wrapper. Branches explicitly on `reviver` because V8
  * de-opts `JSON.parse` when a second argument is passed, even if `undefined`.
  */
 export const jsonParse: typeof JSON.parse = (text, reviver) => {
+  const clean = typeof text === 'string' ? stripUtf8Bom(text) : text
   return typeof reviver === 'undefined'
-    ? JSON.parse(text)
-    : JSON.parse(text, reviver)
+    ? JSON.parse(clean)
+    : JSON.parse(clean, reviver)
 }

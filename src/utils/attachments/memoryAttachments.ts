@@ -13,7 +13,10 @@ import {
   getOriginalCwd,
 } from '../../bootstrap/state.js'
 import { getCwd } from 'src/utils/cwd.js'
-import { relative, dirname, resolve, parse } from 'path'
+import { relative, dirname, resolve, parse, join, sep, basename } from 'path'
+import { findCanonicalGitRoot, findGitRoot } from '../git.js'
+import { normalizePathForComparison } from '../file.js'
+import { pathInWorkingPath } from '../permissions/filesystem/workingDirectories.js'
 import {
   type InstructionsMemoryType,
   hasInstructionsLoadedHook,
@@ -85,49 +88,156 @@ export function filterWithheldMemoryDuplicates(
   })
 }
 
+function isPathWithinDir(target: string, dir: string): boolean {
+  return (
+    target === dir || target.startsWith(dir.endsWith(sep) ? dir : dir + sep)
+  )
+}
+
+/**
+ * Official 2.1.332 (#22 `eRe`): if `dir` is directly under
+ * `<checkout>/.claude/worktrees/<slug>`, return `<checkout>`; else `null`.
+ */
+function getManagedWorktreeCheckoutOwner(dir: string): string | null {
+  const parent = dirname(dir)
+  if (parent === dir || basename(parent) !== 'worktrees') return null
+  const dotClaude = dirname(parent)
+  if (dotClaude === parent || basename(dotClaude) !== '.claude') return null
+  const checkout = dirname(dotClaude)
+  if (checkout === dotClaude) return null
+  return checkout
+}
+
+/**
+ * Official 2.1.332 (#22 `Lot` in `chunk-gd6s5pqh.js`): detect when `fileDir`
+ * lies inside a managed worktree (`<checkout>/.claude/worktrees/<slug>`)
+ * relative to `originalCwd` so nested memory traversal maps the worktree root
+ * onto `checkout` and does not re-send the repo's CLAUDE.md and rules a second time.
+ */
+export function findManagedWorktreeOverlay(
+  fileDir: string,
+  originalCwd: string,
+): { worktreeRoot: string; checkout: string } | null {
+  let found: { worktreeRoot: string; checkout: string } | null = null
+  for (
+    let cur = fileDir;
+    cur !== originalCwd && cur !== dirname(cur);
+    cur = dirname(cur)
+  ) {
+    const checkout = getManagedWorktreeCheckoutOwner(cur)
+    if (
+      checkout !== null &&
+      (isPathWithinDir(checkout, originalCwd) ||
+        (isPathWithinDir(originalCwd, checkout) &&
+          !isPathWithinDir(
+            originalCwd,
+            join(checkout, '.claude', 'worktrees'),
+          )))
+    ) {
+      found = { worktreeRoot: cur, checkout }
+    }
+  }
+  return found
+}
+
+/** Official 2.1.332 (#22 `YOe`): map a path inside a worktree to its checkout twin. */
+export function mapWorktreePathToCheckout(
+  p: string,
+  worktree: { worktreeRoot: string; checkout: string } | null,
+): string {
+  if (worktree !== null && isPathWithinDir(p, worktree.worktreeRoot)) {
+    return join(worktree.checkout, relative(worktree.worktreeRoot, p))
+  }
+  return p
+}
+
+/** Official 2.1.332 (#22 `lnn`): map a checkout subdirectory back into the worktree. */
+function mapCheckoutDirToWorktree(
+  dir: string,
+  worktree: { worktreeRoot: string; checkout: string } | null,
+): string {
+  if (
+    worktree !== null &&
+    dir !== worktree.checkout &&
+    isPathWithinDir(dir, worktree.checkout)
+  ) {
+    return join(worktree.worktreeRoot, relative(worktree.checkout, dir))
+  }
+  return dir
+}
+
+/** Official 2.1.332 (#22 `ikn` / `t7t`): nested worktree bounds for cwdLevelDirs filtering. */
+function isAncestorInMainRepoOutsideWorktree(
+  dir: string,
+  bounds: { worktreeRoot: string; mainRepoRoot: string } | null,
+): boolean {
+  return (
+    bounds !== null &&
+    pathInWorkingPath(dir, bounds.mainRepoRoot) &&
+    !pathInWorkingPath(dir, bounds.worktreeRoot)
+  )
+}
+
 /**
  * Computes the directories to process for nested memory file loading.
  * Returns two lists:
  * - nestedDirs: Directories between CWD and targetPath (processed for CLAUDE.md + all rules)
  * - cwdLevelDirs: Directories from root to CWD (processed for conditional rules only)
  *
- * @param targetPath The target file path
- * @param originalCwd The original current working directory
- * @returns Object with nestedDirs and cwdLevelDirs arrays, both ordered from parent to child
+ * Official 2.1.332 (#22 `h6t`): when `targetPath` is inside a managed worktree
+ * under `.claude/worktrees/<slug>`, map the walk onto its checkout owner so
+ * `<repo>/.claude/worktrees/<slug>/CLAUDE.md` and `.claude/rules/` are not
+ * sent to the model a second time; and when resumed inside a nested worktree,
+ * skip `cwdLevelDirs` belonging to the main repo outside the worktree.
  */
-function getDirectoriesToProcess(
+export function getDirectoriesToProcess(
   targetPath: string,
   originalCwd: string,
-): { nestedDirs: string[]; cwdLevelDirs: string[] } {
-  // Build list of directories from original CWD to targetPath's directory
+): {
+  nestedDirs: string[]
+  cwdLevelDirs: string[]
+  worktree: { worktreeRoot: string; checkout: string } | null
+} {
   const targetDir = dirname(resolve(targetPath))
+  const worktree = findManagedWorktreeOverlay(targetDir, originalCwd)
+  const mappedStartDir = mapWorktreePathToCheckout(targetDir, worktree)
+
   const nestedDirs: string[] = []
-  let currentDir = targetDir
-
-  // Walk up from target directory to original CWD
-  while (currentDir !== originalCwd && currentDir !== parse(currentDir).root) {
-    if (currentDir.startsWith(originalCwd)) {
-      nestedDirs.push(currentDir)
+  for (
+    let cur = mappedStartDir;
+    cur !== originalCwd && cur !== parse(cur).root;
+    cur = dirname(cur)
+  ) {
+    if (isPathWithinDir(cur, originalCwd)) {
+      nestedDirs.push(mapCheckoutDirToWorktree(cur, worktree))
     }
-    currentDir = dirname(currentDir)
   }
-
-  // Reverse to get order from CWD down to target
   nestedDirs.reverse()
 
-  // Build list of directories from root to CWD (for conditional rules only)
-  const cwdLevelDirs: string[] = []
-  currentDir = originalCwd
-
+  const cwdLevelRaw: string[] = []
+  let currentDir = originalCwd
   while (currentDir !== parse(currentDir).root) {
-    cwdLevelDirs.push(currentDir)
+    cwdLevelRaw.push(currentDir)
     currentDir = dirname(currentDir)
   }
+  cwdLevelRaw.reverse()
 
-  // Reverse to get order from root to CWD
-  cwdLevelDirs.reverse()
+  const gitRoot = findGitRoot(originalCwd)
+  const canonicalRoot = findCanonicalGitRoot(originalCwd)
+  const bounds =
+    gitRoot !== null &&
+    canonicalRoot !== null &&
+    normalizePathForComparison(gitRoot) !==
+      normalizePathForComparison(canonicalRoot) &&
+    pathInWorkingPath(gitRoot, canonicalRoot)
+      ? { worktreeRoot: gitRoot, mainRepoRoot: canonicalRoot }
+      : null
 
-  return { nestedDirs, cwdLevelDirs }
+  const cwdLevelDirs = cwdLevelRaw.filter(
+    d => !isAncestorInMainRepoOutsideWorktree(d, bounds),
+  )
+
+  return { nestedDirs, cwdLevelDirs, worktree }
 }
 
 /**
@@ -196,13 +306,31 @@ export function memoryFilesToAttachments(
   )
 
   for (const memoryFile of memoryFiles) {
+    // Official 2.1.332 (#22 `tce`): map a path inside `.claude/worktrees/<slug>`
+    // to its main-checkout twin so a CLAUDE.md or rule already sent from the
+    // main checkout is not sent a second time after EnterWorktree.
+    const checkoutTwinPath = mapWorktreePathToCheckout(
+      memoryFile.path,
+      findManagedWorktreeOverlay(
+        dirname(memoryFile.path),
+        parse(memoryFile.path).root,
+      ),
+    )
     // Dedup: loadedNestedMemoryPaths is a non-evicting Set; readFileState
     // is a 100-entry LRU that drops entries in busy sessions, so relying
     // on it alone re-injects the same CLAUDE.md on every eviction cycle.
-    if (toolUseContext.loadedNestedMemoryPaths?.has(memoryFile.path)) {
+    if (
+      toolUseContext.loadedNestedMemoryPaths?.has(memoryFile.path) ||
+      (checkoutTwinPath !== memoryFile.path &&
+        toolUseContext.loadedNestedMemoryPaths?.has(checkoutTwinPath))
+    ) {
       continue
     }
-    if (!toolUseContext.readFileState.has(memoryFile.path)) {
+    if (
+      !toolUseContext.readFileState.has(memoryFile.path) &&
+      (checkoutTwinPath === memoryFile.path ||
+        !toolUseContext.readFileState.has(checkoutTwinPath))
+    ) {
       const trimmed = memoryFile.content.trim()
       const isTruncated =
         memoryFile.type !== 'Managed' && trimmed.length > charLimit

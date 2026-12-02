@@ -11,7 +11,14 @@
  *                      → blocked → working (when user replies)
  */
 
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'fs'
+import {
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  existsSync,
+} from 'fs'
 import { readdir, readFile, rm } from 'fs/promises'
 import { join } from 'path'
 import { getClaudeConfigHomeDir } from '../utils/envUtils.js'
@@ -217,7 +224,23 @@ export function readBgJobState(short: string): BgJobState | null {
 export function writeBgJobState(short: string, state: BgJobState): void {
   const dir = getJobDirPath(short)
   mkdirSync(dir, { recursive: true })
-  writeFileSync(join(dir, 'state.json'), jsonStringify(state), 'utf-8')
+  const dest = join(dir, 'state.json')
+  const tmp = join(
+    dir,
+    `state.json.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`,
+  )
+  writeFileSync(tmp, jsonStringify(state), 'utf-8')
+  try {
+    renameSync(tmp, dest)
+  } catch {
+    // Fallback if atomic rename fails (e.g. mocked fs in unit tests)
+    writeFileSync(dest, jsonStringify(state), 'utf-8')
+    try {
+      unlinkSync(tmp)
+    } catch {
+      // ignore cleanup error
+    }
+  }
 }
 
 /**
@@ -293,6 +316,132 @@ export function patchBgJobState(
   }
   writeBgJobState(short, updated)
   return updated
+}
+
+/**
+ * Official 2.1.334 (#528) atomic locked field merge under `withOwnJobStateLock`
+ * (`kie`): re-reads fresh `state.json` inside the per-job lock, merges only
+ * the fields returned by `patchOrUpdater`, and writes atomically so a `/clear`
+ * or `/cd` save never undoes a concurrent status/tempo transition.
+ */
+export function patchBgJobStateLocked(
+  short: string,
+  patchOrUpdater:
+    | Partial<BgJobState>
+    | ((current: BgJobState) => Partial<BgJobState> | null | undefined),
+): Promise<BgJobState | null> {
+  return withOwnJobStateLock(short, () => {
+    const current = readBgJobState(short)
+    if (!current) return null
+    const patch =
+      typeof patchOrUpdater === 'function'
+        ? patchOrUpdater(current)
+        : patchOrUpdater
+    if (!patch) return current
+    const updated: BgJobState = {
+      ...current,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    }
+    for (const key of Object.keys(patch) as Array<keyof BgJobState>) {
+      if (patch[key] === undefined) {
+        delete updated[key]
+      }
+    }
+    writeBgJobState(short, updated)
+    return updated
+  })
+}
+
+/**
+ * Official 2.1.334 (#528) `JWo` (`chunk-tapxtwep.js @42256`): update a
+ * background session's `cwd` (and `originCwd` when not in a worktree) inside
+ * `withOwnJobStateLock` so `/cd` never clobbers a concurrent status save.
+ */
+export function updateJobCwdLocked(
+  short: string,
+  cwd: string,
+): Promise<BgJobState | null> {
+  return patchBgJobStateLocked(short, current => {
+    const nextOriginCwd = current.worktreePath ? current.originCwd : cwd
+    if (current.cwd === cwd && current.originCwd === nextOriginCwd) {
+      return null
+    }
+    return {
+      cwd,
+      originCwd: nextOriginCwd,
+    }
+  })
+}
+
+/**
+ * Official 2.1.334 (#528) `$la` (`chunk-tapxtwep.js @42450`): update a
+ * background session's `resumeSessionId` and `linkScanPath` inside
+ * `withOwnJobStateLock` so `/clear` never clobbers a concurrent status save.
+ */
+export function updateJobResumeSessionIdLocked(
+  short: string,
+  resumeSessionId: string,
+  linkScanPath?: string,
+): Promise<BgJobState | null> {
+  return patchBgJobStateLocked(short, current => {
+    if (
+      current.resumeSessionId === resumeSessionId &&
+      current.linkScanPath === linkScanPath
+    ) {
+      return null
+    }
+    return {
+      resumeSessionId,
+      linkScanPath,
+      linkScanOffset: 0,
+    }
+  })
+}
+
+/**
+ * Official 2.1.333/2.1.334 (#294) `hit` (`chunk-tapxtwep.js @42682`): update
+ * `inFlight` inside `withOwnJobStateLock`, optionally including settled
+ * sessions (`includeSettled: true`) so a finished task updates `inFlight` and
+ * lets `retireIfSettled` reclaim an idle background worker.
+ */
+export function updateJobInFlightLocked(
+  short: string,
+  next: {
+    count: number
+    kinds: readonly string[]
+    drainableMonitors?: number
+    queued?: number
+  },
+  opts?: { includeSettled?: boolean },
+): Promise<BgJobState | null> {
+  const includeSettled = opts?.includeSettled ?? false
+  return patchBgJobStateLocked(short, current => {
+    if (!current.inFlight) return null
+    if (isBhSettled(current) && !includeSettled) return null
+    if (current.tempo === 'active') return null
+    const prev = current.inFlight
+    const nextQueued = next.queued ?? prev.queued
+    if (
+      next.count === prev.tasks &&
+      nextQueued === prev.queued &&
+      (next.drainableMonitors ?? 0) === (prev.drainableMonitors ?? 0) &&
+      next.kinds.length === prev.kinds.length &&
+      next.kinds.every(k => prev.kinds.includes(k))
+    ) {
+      return null
+    }
+    return {
+      inFlight: {
+        tasks: next.count,
+        queued: nextQueued,
+        kinds: [...next.kinds],
+        ...(next.drainableMonitors !== undefined && next.drainableMonitors > 0
+          ? { drainableMonitors: next.drainableMonitors }
+          : {}),
+      },
+    }
+  })
 }
 
 // ---------------------------------------------------------------------------

@@ -338,17 +338,44 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       historySuppressed,
     } = await loadTranscriptFile(sessionFile)
 
-    if (messages.size === 0) {
-      const fallbackGoal = log.sessionId
-        ? goals.get(log.sessionId as UUID)
+    // Official 2.1.334 (#460 `Wut` in `chunk-gd6s5pqh.js`): when a transcript
+    // has no user/assistant messages or no leaf (e.g. a session that held only
+    // slash commands), still restore session-level metadata including
+    // permissionMode and worktreeState so `--continue` restores them.
+    const hydrateEmptySessionMetadata = (): LogOption => {
+      const sid = log.sessionId as UUID | undefined
+      if (!sid) return log
+      const fallbackGoal = goals.get(sid)
+      const relocated = relocatedCwds.get(sid)
+      const suppressed = historySuppressed.has(sid)
+      const restoredCustomTitle = customTitles.get(sid)
+      const restoredAiTitle = aiTitles.get(sid)
+      const restoredTag = tags.get(sid)
+      const restoredAgentName = agentNames.get(sid)
+      const restoredAgentColor = agentColors.get(sid)
+      const restoredAgentSetting = agentSettings.get(sid)
+      const restoredMode = modes.get(sid) as LogOption['mode'] | undefined
+      const restoredPermissionMode = permissionModes.get(sid)
+      const restoredSessionModel = sessionModels.get(sid)
+      const restoredWorktreeState = worktreeStates.has(sid)
+        ? worktreeStates.get(sid)
         : undefined
-      const relocated =
-        log.sessionId != null
-          ? relocatedCwds.get(log.sessionId as UUID)
-          : undefined
-      const suppressed =
-        log.sessionId != null && historySuppressed.has(log.sessionId as UUID)
-      if (!fallbackGoal && !relocated && !suppressed) return log
+      const restoredReplMode = replModes.has(sid)
+        ? replModes.get(sid)
+        : undefined
+      const restoredDevModsFolder = devModsFolders.get(sid)
+      const restoredPrNumber = prNumbers.get(sid)
+      const restoredPrUrl = prUrls.get(sid)
+      const restoredPrRepository = prRepositories.get(sid)
+      const restoredBridgeSessionId = bridgeSessionIds.get(sid)
+      const restoredBridgeLastSeq = bridgeLastSeqs.get(sid)
+      const restoredBridgeDialogKinds = bridgeDialogKindsBySession.get(sid)
+      const restoredBridgeSessionGroupingId = bridgeSessionGroupingIds.get(sid)
+      const restoredBridgeNoBackfill = bridgeNoBackfill.get(sid)
+      const restoredBridgeOwnerAccountUuid = bridgeOwnerAccountUuids.get(sid)
+      const restoredBridgeOwnerOrganizationUuid =
+        bridgeOwnerOrganizationUuids.get(sid)
+
       return {
         ...log,
         ...(fallbackGoal ? { goal: fallbackGoal } : {}),
@@ -356,7 +383,71 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
           ? { relocatedCwd: relocated, projectPath: relocated }
           : {}),
         ...(suppressed ? { sessionHistorySuppressed: true } : {}),
+        ...(restoredCustomTitle !== undefined
+          ? { customTitle: restoredCustomTitle }
+          : {}),
+        ...(restoredAiTitle !== undefined ? { aiTitle: restoredAiTitle } : {}),
+        ...(restoredTag !== undefined ? { tag: restoredTag } : {}),
+        ...(restoredAgentName !== undefined
+          ? { agentName: restoredAgentName }
+          : {}),
+        ...(restoredAgentColor !== undefined
+          ? { agentColor: restoredAgentColor }
+          : {}),
+        ...(restoredAgentSetting !== undefined
+          ? { agentSetting: restoredAgentSetting }
+          : {}),
+        ...(restoredMode !== undefined ? { mode: restoredMode } : {}),
+        ...(restoredPermissionMode !== undefined
+          ? { permissionMode: restoredPermissionMode }
+          : {}),
+        ...(restoredSessionModel !== undefined
+          ? { sessionModel: restoredSessionModel }
+          : {}),
+        ...(worktreeStates.has(sid)
+          ? { worktreeSession: restoredWorktreeState }
+          : {}),
+        ...(restoredReplMode !== undefined
+          ? { replMode: restoredReplMode }
+          : {}),
+        ...(restoredDevModsFolder !== undefined
+          ? { devModsFolder: restoredDevModsFolder }
+          : {}),
+        ...(restoredPrNumber !== undefined
+          ? { prNumber: restoredPrNumber }
+          : {}),
+        ...(restoredPrUrl !== undefined ? { prUrl: restoredPrUrl } : {}),
+        ...(restoredPrRepository !== undefined
+          ? { prRepository: restoredPrRepository }
+          : {}),
+        ...(restoredBridgeSessionId !== undefined
+          ? { bridgeSessionId: restoredBridgeSessionId }
+          : {}),
+        ...(restoredBridgeLastSeq !== undefined
+          ? { bridgeLastSeq: restoredBridgeLastSeq }
+          : {}),
+        ...(restoredBridgeDialogKinds !== undefined
+          ? { bridgeDialogKinds: restoredBridgeDialogKinds }
+          : {}),
+        ...(restoredBridgeSessionGroupingId !== undefined
+          ? { bridgeSessionGroupingId: restoredBridgeSessionGroupingId }
+          : {}),
+        ...(restoredBridgeNoBackfill !== undefined
+          ? { bridgeNoBackfill: restoredBridgeNoBackfill }
+          : {}),
+        ...(restoredBridgeOwnerAccountUuid !== undefined
+          ? { bridgeOwnerAccountUuid: restoredBridgeOwnerAccountUuid }
+          : {}),
+        ...(restoredBridgeOwnerOrganizationUuid !== undefined
+          ? {
+              bridgeOwnerOrganizationUuid: restoredBridgeOwnerOrganizationUuid,
+            }
+          : {}),
       }
+    }
+
+    if (messages.size === 0) {
+      return hydrateEmptySessionMetadata()
     }
 
     // Find the most recent user/assistant leaf message from the transcript
@@ -367,26 +458,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
         (msg.type === 'user' || msg.type === 'assistant'),
     )
     if (!mostRecentLeaf) {
-      // densable 2.1.223 #8 — no-leaf still hydrates relocated stamp (same as
-      // empty-messages early return) so resume restore can reAppend.
-      const fallbackGoal = log.sessionId
-        ? goals.get(log.sessionId as UUID)
-        : undefined
-      const relocated =
-        log.sessionId != null
-          ? relocatedCwds.get(log.sessionId as UUID)
-          : undefined
-      const suppressed =
-        log.sessionId != null && historySuppressed.has(log.sessionId as UUID)
-      if (!fallbackGoal && !relocated && !suppressed) return log
-      return {
-        ...log,
-        ...(fallbackGoal ? { goal: fallbackGoal } : {}),
-        ...(relocated
-          ? { relocatedCwd: relocated, projectPath: relocated }
-          : {}),
-        ...(suppressed ? { sessionHistorySuppressed: true } : {}),
-      }
+      return hydrateEmptySessionMetadata()
     }
 
     // Build the conversation chain from this leaf

@@ -139,8 +139,75 @@ const RESPAWN_BACKOFF_MS = 10_000
 /** Ring buffer max string length — official EV_ (reused from ptyHost) */
 const RING_MAX_BYTES = RING_BUFFER_SIZE
 
-/** preInitErrorTail max chars — official s64 */
+/** preInitErrorTail max chars — official s64 / Ae */
 const PRE_INIT_ERROR_TAIL_MAX = 200
+
+/**
+ * Official 2.1.333 (#308) `ni` in `chunk-qfrts67j.js`: matches macOS TCC /
+ * Privacy & Security folder refusal errors emitted during spare post-claim init.
+ */
+export const MACOS_SPARE_EPERM_RE =
+  /\[bg-spare\] post-claim init failed: EPERM: .{0,300}?(?:, chdir '|\b(?:uv_cwd|getcwd)\b)/
+
+/**
+ * Official 2.1.333 (#308) `chunk-qfrts67j.js @67980`: build the macOS Privacy &
+ * Security hint suffix when a spare worker fails pre-init with EPERM on cwd.
+ */
+export function formatMacOsPreInitPrivacyHint(opts: {
+  exitCause: string | undefined
+  preInitOutputText: string | undefined
+  cwd: string
+  platform?: NodeJS.Platform
+}): string {
+  const plat = opts.platform ?? process.platform
+  if (
+    opts.exitCause === 'spare_postclaim:EPERM' &&
+    plat === 'darwin' &&
+    opts.preInitOutputText !== undefined &&
+    MACOS_SPARE_EPERM_RE.test(opts.preInitOutputText)
+  ) {
+    return ` — Check macOS Privacy & Security for this folder: ${opts.cwd}`
+  }
+  return ''
+}
+
+/** Official 2.1.333 (#308) `Dt` — max startup output characters logged to `daemon.log`. */
+export const DAEMON_STARTUP_OUTPUT_MAX_CHARS = 2000
+
+/**
+ * Official 2.1.333 (#308) `chunk-w50001e3.js @55063`: format the `daemon.log`
+ * settle line so start-up crashes on macOS and Linux surface the beginning of
+ * the pre-init output alongside the crash detail.
+ */
+export function formatDaemonSettleLogLine(opts: {
+  short: string
+  outcome: string
+  detail?: string
+  preInitOutput?: string
+  maxStartupChars?: number
+}): string {
+  const cap = opts.maxStartupChars ?? DAEMON_STARTUP_OUTPUT_MAX_CHARS
+  const crashDetail =
+    opts.outcome === 'crashed' && opts.detail
+      ? opts.detail
+          .replace(/; respawning$/, '')
+          .replace(/\s*\n\s*/g, ' \u00b7 ')
+      : ''
+  const preInit = opts.preInitOutput
+  let startupOutput = ''
+  if (
+    opts.outcome === 'crashed' &&
+    preInit &&
+    !opts.detail?.includes(preInit)
+  ) {
+    const normalized = preInit.replace(/\s+/g, ' ').trim()
+    startupOutput =
+      normalized.length > cap
+        ? `${normalized.slice(0, cap - 1)}\u2026`
+        : normalized
+  }
+  return `bg settled ${opts.short} (${opts.outcome})${crashDetail ? `: ${crashDetail}` : ''}${startupOutput ? ` \u00b7 start-up output: ${startupOutput}` : ''}`
+}
 
 /** cappedDispatch max string length — official t64 */
 const CAPPED_DISPATCH_MAX_STR = 4096
@@ -1929,6 +1996,8 @@ export class BgWorker {
   attempt = 0
   private lastSpawnAt = 0
   private fastCrashStreak = 0
+  private preInitOutputText: string | undefined
+  private hasDrawn = false
   private lastExitCause: string | undefined
   private backoffTimer: ReturnType<typeof setTimeout> | null = null
   private pidPoll: ReturnType<typeof setInterval> | null = null
@@ -2322,9 +2391,14 @@ export class BgWorker {
     return this.ring
   }
 
+  get preInitOutput(): string | undefined {
+    return this.hasDrawn ? undefined : this.preInitOutputText
+  }
+
   preInitErrorTail(): string | undefined {
     const raw = this.ring.slice(this.ringSpawnMark).join('')
     const clean = stripAnsi(raw).replace(/\s+/g, ' ').trim()
+    this.preInitOutputText = clean || undefined
     if (!clean) return undefined
     return clean.length > PRE_INIT_ERROR_TAIL_MAX
       ? `…${clean.slice(-PRE_INIT_ERROR_TAIL_MAX)}`
@@ -2932,6 +3006,7 @@ export class BgWorker {
   async doSpawn(reattachEnv?: Record<string, string>): Promise<void> {
     this.attempt++
     this.workerReady = false
+    this.preInitOutputText = undefined
     this.resizeDeferred = false
     this.ringSpawnMark = this.ring.length
     this.lastSpawnAt = Date.now()
@@ -3171,13 +3246,19 @@ export class BgWorker {
     this.pty = conn
     this.transitionTo({ kind: 'running' })
     this.decModes = createDecModeTracker()
+    this.hasDrawn = false
 
     conn.onResume?.(() => {
       this.rv?.send({ type: 'repaint' })
     })
 
     this.offData = conn.onData((data: string) => {
-      if (this.decModes.feed(data) && this.record.pid) {
+      if (
+        this.decModes.feed(data, () => {
+          this.hasDrawn = true
+        }) &&
+        this.record.pid
+      ) {
         this.onState.emit({ pid: this.record.pid })
       }
       this.execTracker?.feed(data)
@@ -3243,6 +3324,7 @@ export class BgWorker {
 
     const tooManyFastCrashes = this.fastCrashStreak >= 3
     const jobDir = getJobDirPath(this.dispatch.short)
+    this.preInitOutputText = undefined
     const preInitError = this.workerReady ? undefined : this.preInitErrorTail()
     const exitCause = code !== 0 ? readExitCause(jobDir) : undefined
     const exitDetailRaw = exitCause
@@ -3358,9 +3440,14 @@ export class BgWorker {
 
     // Pre-init crash or too many attempts
     if (!this.workerReady && (this.attempt >= 2 || preInitError)) {
+      const privacyHint = formatMacOsPreInitPrivacyHint({
+        exitCause,
+        preInitOutputText: this.preInitOutputText,
+        cwd: this.dispatch.cwd,
+      })
       this.patch({
         state: 'crashed',
-        detail: `${exitDesc} before init${detail}`,
+        detail: `${exitDesc} before init${privacyHint || detail}`,
       })
       this.settle('crashed')
       return

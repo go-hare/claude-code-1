@@ -117,6 +117,35 @@ export function isForkSubagentForceAsyncEnabled(): boolean {
 }
 
 /**
+ * Official 2.1.332 (#45): decide whether an Agent tool call should default to
+ * background execution. In headless and cloud sessions where fork subagent
+ * gating does NOT force async (`forceAsync === false`), a foreground fork
+ * (`isForkPath === true` without explicit `run_in_background: true`) must run
+ * in the foreground instead of returning `async_launched` immediately.
+ */
+export function resolveDefaultBackgroundForAgentCall(params: {
+  isCoordinator: boolean
+  callerIsInProcessTeammate: boolean
+  callerIsHeadlessSubagent: boolean
+  forceAsync: boolean
+  isForkPath: boolean
+  runInBackground: boolean | undefined
+}): boolean {
+  if (params.isCoordinator && !params.callerIsInProcessTeammate) {
+    return true
+  }
+  if (params.forceAsync) {
+    return true
+  }
+  if (params.isForkPath) {
+    return params.runInBackground === true
+  }
+  const callerBlocksDefaultBg =
+    params.callerIsInProcessTeammate || params.callerIsHeadlessSubagent
+  return !callerBlocksDefaultBg && params.runInBackground !== false
+}
+
+/**
  * densable cHr — `!ePe() && CLAUDE_CODE_FORK_SUBAGENT !== false`.
  * Cn treats an inner/script call as fork-capable when this is on, even if
  * Yne is off because the session is non-interactive.

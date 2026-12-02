@@ -282,41 +282,141 @@ export function localCommandOutputToSDKAssistantMessage(
   }
 }
 
+const ALLOWED_RATE_LIMIT_FALLBACK: Pick<
+  ClaudeAILimits,
+  'status' | 'isUsingOverage'
+> = {
+  status: 'allowed',
+  isUsingOverage: false,
+}
+
+type RateLimitWindowEntry = { resetsAt: number; [key: string]: unknown }
+
+function pruneExpiredUnifiedWindows<
+  T extends {
+    unifiedWindows?: Record<string, RateLimitWindowEntry | undefined>
+  },
+>(info: T, nowSec: number): T {
+  const { unifiedWindows, ...rest } = info
+  if (unifiedWindows === undefined) return info
+  const kept: Record<string, RateLimitWindowEntry> = {}
+  let total = 0
+  let keptCount = 0
+  for (const [key, entry] of Object.entries(unifiedWindows)) {
+    total++
+    if (entry !== undefined && entry.resetsAt > nowSec) {
+      kept[key] = entry
+      keptCount++
+    }
+  }
+  if (keptCount === 0) return rest as T
+  return keptCount === total ? info : ({ ...rest, unifiedWindows: kept } as T)
+}
+
+export type NormalizedRateLimitResult = {
+  info: ClaudeAILimits
+  degradation: 'none' | 'overage_strip' | 'clear'
+}
+
+/**
+ * Official 2.1.332 (#21 `Uo` in `chunk-215r6g14.js`): clear or strip expired
+ * usage limits whose `resetsAt` / `overageResetsAt` has already passed so
+ * Remote Control, IDE, and SDK clients are never told a limit is still reached
+ * after it already reset.
+ */
+export function normalizeRateLimitForClient(
+  limits: ClaudeAILimits,
+  nowSec: number = Date.now() / 1000,
+): NormalizedRateLimitResult {
+  const pruned = pruneExpiredUnifiedWindows(
+    limits as ClaudeAILimits & {
+      unifiedWindows?: Record<string, RateLimitWindowEntry | undefined>
+      limitScope?: unknown
+      memberSpendLimit?: unknown
+      adminRequestOffer?: unknown
+    },
+    nowSec,
+  )
+  const primaryReset =
+    limits.resetsAt !== undefined && limits.resetsAt <= nowSec
+  const overageReset =
+    limits.overageResetsAt !== undefined && limits.overageResetsAt <= nowSec
+  const overageRejectedReset =
+    limits.status === 'rejected' &&
+    limits.overageStatus === 'rejected' &&
+    overageReset
+  if (primaryReset || overageRejectedReset) {
+    return {
+      info: {
+        ...ALLOWED_RATE_LIMIT_FALLBACK,
+        ...(pruned.unifiedWindows !== undefined && {
+          unifiedWindows: pruned.unifiedWindows,
+        }),
+      } as ClaudeAILimits,
+      degradation: 'clear',
+    }
+  }
+  if (overageReset) {
+    const {
+      overageStatus: _os,
+      overageResetsAt: _or,
+      overageDisabledReason: _od,
+      limitScope: _ls,
+      memberSpendLimit: _ms,
+      adminRequestOffer: _ao,
+      ...rest
+    } = pruned
+    return {
+      info: {
+        ...rest,
+        isUsingOverage: rest.isUsingOverage ?? false,
+      } as ClaudeAILimits,
+      degradation: 'overage_strip',
+    }
+  }
+  return { info: pruned as ClaudeAILimits, degradation: 'none' }
+}
+
 /**
  * Maps internal ClaudeAILimits to the SDK-facing SDKRateLimitInfo type,
- * stripping internal-only fields like unifiedRateLimitFallbackAvailable.
+ * stripping internal-only fields like unifiedRateLimitFallbackAvailable and
+ * clearing usage limits whose reset timestamp has already passed (#21).
  */
 export function toSDKRateLimitInfo(
   limits: ClaudeAILimits | undefined,
-  options?: { overageEnabled?: boolean },
+  options?: { overageEnabled?: boolean; nowSec?: number },
 ): SDKRateLimitInfo | undefined {
   if (!limits) {
     return undefined
   }
+  const normalized = normalizeRateLimitForClient(
+    limits,
+    options?.nowSec ?? Date.now() / 1000,
+  ).info
   return {
     type: 'rate_limit',
-    status: limits.status,
-    ...(limits.resetsAt !== undefined && { resetsAt: limits.resetsAt }),
-    ...(limits.rateLimitType !== undefined && {
-      rateLimitType: limits.rateLimitType,
+    status: normalized.status,
+    ...(normalized.resetsAt !== undefined && { resetsAt: normalized.resetsAt }),
+    ...(normalized.rateLimitType !== undefined && {
+      rateLimitType: normalized.rateLimitType,
     }),
-    ...(limits.utilization !== undefined && {
-      utilization: limits.utilization,
+    ...(normalized.utilization !== undefined && {
+      utilization: normalized.utilization,
     }),
-    ...(limits.overageStatus !== undefined && {
-      overageStatus: limits.overageStatus,
+    ...(normalized.overageStatus !== undefined && {
+      overageStatus: normalized.overageStatus,
     }),
-    ...(limits.overageResetsAt !== undefined && {
-      overageResetsAt: limits.overageResetsAt,
+    ...(normalized.overageResetsAt !== undefined && {
+      overageResetsAt: normalized.overageResetsAt,
     }),
-    ...(limits.overageDisabledReason !== undefined && {
-      overageDisabledReason: limits.overageDisabledReason,
+    ...(normalized.overageDisabledReason !== undefined && {
+      overageDisabledReason: normalized.overageDisabledReason,
     }),
-    ...(limits.isUsingOverage !== undefined && {
-      isUsingOverage: limits.isUsingOverage,
+    ...(normalized.isUsingOverage !== undefined && {
+      isUsingOverage: normalized.isUsingOverage,
     }),
-    ...(limits.surpassedThreshold !== undefined && {
-      surpassedThreshold: limits.surpassedThreshold,
+    ...(normalized.surpassedThreshold !== undefined && {
+      surpassedThreshold: normalized.surpassedThreshold,
     }),
     ...(options?.overageEnabled !== undefined && {
       overageEnabled: options.overageEnabled,

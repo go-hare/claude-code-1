@@ -10,11 +10,60 @@
 import { z } from 'zod/v4'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { formatMcpServerLabel } from './formatMcpServerLabel.js'
+import type { ScopedMcpServerConfig } from './types.js'
 
 export type McpRemedyClient = {
   name: string
   type: string
   errorCode?: string
+  config?: ScopedMcpServerConfig
+}
+
+const BUILTIN_ACCOUNT_GATED_SERVERS = new Set([
+  'claude-artifacts',
+  'artifacts',
+  'remote-devices',
+])
+
+/**
+ * Official 2.1.332 (#73) `uae(e)` (`chunk-dtyscqef.js`): pure leaf predicate
+ * matching built-in account-gated MCP servers that aren't turned on for the
+ * account (`claude-artifacts`/`artifacts` 404 or `remote-devices` 410).
+ */
+export function isAccountDisabledBuiltinMcpClient(
+  client: McpRemedyClient,
+): boolean {
+  if (client.type !== 'failed') return false
+  if (!BUILTIN_ACCOUNT_GATED_SERVERS.has(client.name)) return false
+  const code = client.errorCode
+  if (
+    (client.name === 'claude-artifacts' || client.name === 'artifacts') &&
+    (code === '404' || code === 'ENDPOINT_NOT_FOUND')
+  ) {
+    return (
+      client.config === undefined ||
+      client.config.scope === 'dynamic' ||
+      client.config.scope === 'claudeai' ||
+      client.config.type === 'http' ||
+      client.config.type === 'claudeai-proxy'
+    )
+  }
+  if (client.name === 'remote-devices' && code === '410') {
+    return client.config === undefined || client.config.scope === 'dynamic'
+  }
+  return false
+}
+
+/**
+ * Official 2.1.332 (#73) `ws(J)` (`chunk-1k1y1jhx.js @59375` / `chunk-xhh1ngmv.js`):
+ * Exclude the synthetic `ide` client and built-in account-gated servers that
+ * aren't enabled for this account (`uae`) from `/mcp reconnect all` and
+ * `/mcp disable all` counts and targets.
+ */
+export function isVisibleMcpServerForInlineCommand(
+  client: McpRemedyClient,
+): boolean {
+  return client.name !== 'ide' && !isAccountDisabledBuiltinMcpClient(client)
 }
 
 const STATUS_LABEL: Record<string, string> = {
@@ -195,7 +244,7 @@ export function reconnectDisabledElsewhereResult(
   target: string,
   isDisabled: (name: string) => boolean,
 ): string | null {
-  const visible = clients.filter(client => client.name !== 'ide')
+  const visible = clients.filter(isVisibleMcpServerForInlineCommand)
   const selected =
     target === 'all'
       ? visible
@@ -212,7 +261,7 @@ export function planMcpReconnect(
   target: string,
   isDisabled: (name: string) => boolean,
 ): McpReconnectPlan {
-  const visible = clients.filter(client => client.name !== 'ide')
+  const visible = clients.filter(isVisibleMcpServerForInlineCommand)
   const selected =
     target === 'all'
       ? visible

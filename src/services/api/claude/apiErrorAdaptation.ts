@@ -591,6 +591,10 @@ export function createApiErrorAdapter(deps: {
     // tools and busts the prompt cache).
     if (error instanceof APIError && error.status === 400) {
       const mediaLoc = parseMediaErrorLocation(error.message)
+      const boundedErrMsg =
+        error.message.length > 16_384
+          ? error.message.slice(0, 16_384)
+          : error.message
       if (
         mediaLoc &&
         mediaLoc.messageIdx !== undefined &&
@@ -611,7 +615,7 @@ export function createApiErrorAdapter(deps: {
             nestedContentIdx: effectiveNestedIdx,
             kind: mediaLoc.kind,
           },
-          error.message,
+          boundedErrMsg,
         )
         if (stripped.removed) {
           // Official 2.1.334 (#470): record the rejected block's fingerprint
@@ -649,7 +653,7 @@ export function createApiErrorAdapter(deps: {
                   nestedContentIdx: effectiveNestedIdx,
                   kind: mediaLoc.kind,
                 },
-                error.message,
+                boundedErrMsg,
               ).messages as NormalizedApiMessage[]
           }
           if (effectiveNestedIdx !== undefined) {
@@ -668,16 +672,16 @@ export function createApiErrorAdapter(deps: {
       } else if (
         mediaLoc?.kind === 'image' ||
         mediaLoc?.kind === 'document' ||
-        /could not process (?:image|pdf)/i.test(error.message)
+        /could not process (?:image|pdf)/i.test(boundedErrMsg)
       ) {
         // Official 2.1.334 (#470): when the API rejects an image or PDF
         // (e.g. inside a Code Mode REPL tool_result) without specifying a
         // message/content index, strip the latest matching media block and
         // record its fingerprint so it is not sent again.
         const fallbackKind =
-          mediaLoc?.kind === 'document' || /pdf/i.test(error.message)
+          mediaLoc?.kind === 'document' || /pdf/i.test(boundedErrMsg)
             ? 'document'
-            : mediaLoc?.kind === 'image' || /image/i.test(error.message)
+            : mediaLoc?.kind === 'image' || /image/i.test(boundedErrMsg)
               ? 'image'
               : 'both'
         const stripped = stripLatestRejectedMediaBlock(

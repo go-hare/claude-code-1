@@ -781,6 +781,22 @@ export function startControlInputLoop(
               cancelRes as unknown as Record<string, unknown>,
             )
           } else if (
+            (msg.request as { subtype: string }).subtype ===
+            'set_host_prompt_open'
+          ) {
+            // Official 2.1.332 (#20): host (Desktop / VS Code / SDK) opened or
+            // closed a host-only dialog — hold/release Remote Control wait.
+            const openVal = (msg.request as { open?: unknown }).open
+            if (typeof openVal !== 'boolean') {
+              streamCtx.sendControlResponseError(
+                msg,
+                'Invalid set_host_prompt_open: open must be true or false',
+              )
+              continue
+            }
+            streamCtx.structuredIO.setHostPromptOpen(openVal)
+            streamCtx.sendControlResponseSuccess(msg)
+          } else if (
             await handleRemoteAndSessionControlRequest(streamCtx, {
               msg,
               req,
@@ -974,6 +990,10 @@ export function startControlInputLoop(
         rawUserMsg.origin && typeof rawUserMsg.origin === 'object'
           ? (rawUserMsg.origin as QueuedCommand['origin'])
           : undefined
+      // Official 2.1.332 (#104): relayed/synthetic SDK user messages carry
+      // `isSynthetic: true` so they are marked `isMeta: true` and not counted
+      // as the user's own mid-turn prompt.
+      const isSyntheticUserMsg = rawUserMsg.isSynthetic === true
 
       const enqueueInboundUserMessage = async (extra?: {
         skipSubmissionHooks?: boolean
@@ -997,11 +1017,15 @@ export function startControlInputLoop(
           // file_attachments rides the protobuf catchall from the web composer.
           // Same-ref no-op when absent (no 'file_attachments' key).
           value: valueWithHookContext,
-          uuid: userMsg.uuid as `${string}-${string}-${string}-${string}-${string}`,
+          uuid:
+            typeof userMsg.uuid === 'string'
+              ? (userMsg.uuid as `${string}-${string}-${string}-${string}-${string}`)
+              : undefined,
           priority: (userMsg as { priority?: string })
             .priority as import('src/types/textInputTypes.js').QueuePriority,
           // densable inbound D7 @202257989 — stamp file_attachments onto the queued command.
           fileAttachments: parseInboundFileAttachments(userMsg),
+          ...(isSyntheticUserMsg ? { isMeta: true } : {}),
           ...(extra?.skipSubmissionHooks === true
             ? { skipSubmissionHooks: true }
             : {}),

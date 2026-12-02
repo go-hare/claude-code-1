@@ -173,6 +173,7 @@ import {
   isForkSubagentProductEnabled,
   isForkSubagentScriptCallEnabled,
   isInForkChild,
+  resolveDefaultBackgroundForAgentCall,
 } from './forkSubagent.js';
 import {
   formatAvailableAgentTypes,
@@ -1068,8 +1069,14 @@ async function executeAgentCall(
   };
   const sameCwdWriteCapableSibling = hasSameCwdWriteCapableSibling(sharesCwdSiblingInput);
   const sharesCwd = resolveSharesCwdStamp(sharesCwdSiblingInput);
-  const h = callerIsInProcessTeammate || callerIsHeadlessSubagent;
-  const b = (isCoordinator && !callerIsInProcessTeammate) || forceAsync || (!h && run_in_background !== false);
+  const b = resolveDefaultBackgroundForAgentCall({
+    isCoordinator,
+    callerIsInProcessTeammate,
+    callerIsHeadlessSubagent,
+    forceAsync,
+    isForkPath,
+    runInBackground: run_in_background,
+  });
   const D = run_in_background === true || selectedAgent.background === true || (!isWebFetchSpawn && b);
   const shouldRunAsync = isRemoteIsolation || (D && !spawnBackgroundTasksDisabled);
   if (hookRan && cwd !== undefined && cwd !== originalSpawnCwd && effectiveIsolation === 'worktree') {

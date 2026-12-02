@@ -9,12 +9,14 @@ import type {
   HeldPeerInboundMessage,
   PeerInboundHoldCause,
   PeerInboundReleaseReason,
+  PermissionModeClass,
 } from './crossSessionInbound.js'
 import {
   peerInboundHoldCauseMessage,
   peerInboundReleaseReasonMessage,
 } from './crossSessionInbound.js'
-import { dialogExpiryToMs } from './settings/settings.js'
+import { isSettingSourceEnabled } from './settings/constants.js'
+import { dialogExpiryToMs, getSettingsForSource } from './settings/settings.js'
 
 export const UNIDENTIFIED_PEER_SESSION = 'an unidentified session'
 
@@ -203,4 +205,46 @@ export function shouldPromptPeerInboundApproval(
   cause: PeerInboundHoldCause,
 ): boolean {
   return cause === 'mode-mismatch' || cause === 'no-mode-asserted'
+}
+
+/**
+ * Official 2.1.333 #155 (`Plo`): notice emitted when a held peer message
+ * expires unanswered. Suggests changing "Dialog expiry" in `/config` only
+ * when userSettings owns `dialogExpiry` and no env override is active.
+ */
+export function formatPeerInboundExpiredNotice(opts?: {
+  dialogExpiryOverriddenByPolicyOrFlag?: boolean
+  userSettingsEnabled?: boolean
+  envTimeoutOverride?: string | undefined
+}): string {
+  const overridden =
+    opts?.dialogExpiryOverriddenByPolicyOrFlag ??
+    ((isSettingSourceEnabled('policySettings') &&
+      getSettingsForSource('policySettings')?.dialogExpiry !== undefined) ||
+      (isSettingSourceEnabled('flagSettings') &&
+        getSettingsForSource('flagSettings')?.dialogExpiry !== undefined))
+  const userEditable =
+    (opts?.userSettingsEnabled ?? isSettingSourceEnabled('userSettings')) &&
+    !overridden
+  const envVal =
+    opts && Object.hasOwn(opts, 'envTimeoutOverride')
+      ? opts.envTimeoutOverride
+      : process.env.CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS
+  const hint =
+    userEditable && envVal === undefined
+      ? ' To wait longer, change "Dialog expiry" in /config.'
+      : ''
+  return `A held message was dropped because nobody answered in time.${hint}`
+}
+
+/**
+ * Official 2.1.332 #3 (`THr`): risk copy describing what "Always deliver" does
+ * for the current session permission mode class.
+ */
+export function formatAlwaysDeliverRiskCopy(
+  sessionClass: PermissionModeClass,
+): string {
+  return sessionClass === 'bypass'
+    ? 'reach Claude without your review, and this session runs commands without asking.'
+    : 'reach Claude without your review, and some modes edit files or run commands without asking.'
 }

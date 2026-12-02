@@ -1148,6 +1148,13 @@ export type SelectProps<T> = {
   readonly stopsAtLastRow?: boolean;
 
   /**
+   * Official 2.1.332 (#113): when true and `declineValue` is set, jump keys
+   * (Home, End, PgUp, PgDn) focus `declineValue` instead of jumping onto a
+   * destructive confirm option.
+   */
+  readonly jumpsGoToNo?: boolean;
+
+  /**
    * When true, Up arrow stays on the first row instead of wrapping around.
    */
   readonly holdsFirstRow?: boolean;
@@ -1261,6 +1268,7 @@ export function Select<T>({
   onRemoveImage,
   onRowKeyDown,
   stopsAtLastRow: stopsAtLastRowProp,
+  jumpsGoToNo = false,
   holdsFirstRow = false,
 }: SelectProps<T>): React.ReactNode {
   // Image selection mode state
@@ -1868,6 +1876,7 @@ export function Select<T>({
     disablePrintableKeybindings,
     declineValue,
     stopsAtLastRow: effectiveStopsAtLastRow,
+    jumpsGoToNo,
     state,
     options,
     isMultiSelect: false, // Select is always single-choice

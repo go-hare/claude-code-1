@@ -1301,15 +1301,21 @@ export function formatToken(
     case 'table': {
       const tableToken = token as Tokens.Table
 
-      // Helper function to get the text content that will be displayed (after stripAnsi)
-      function getDisplayText(tokens: Token[] | undefined): string {
-        return stripAnsi(
+      // Official 2.1.334 (#481 `Epe`): expand tabs in rendered cells to 8-col
+      // tab stops before measuring display width or emitting borders.
+      function renderCell(tokens: Token[] | undefined): string {
+        return expandTableCellTabs(
           tokens
             ?.map(_ =>
               formatToken(_, theme, 0, null, null, highlight, childOpts()),
             )
             .join('') ?? '',
         )
+      }
+
+      // Helper function to get the text content that will be displayed (after stripAnsi)
+      function getDisplayText(tokens: Token[] | undefined): string {
+        return stripAnsi(renderCell(tokens))
       }
 
       // Determine column widths based on displayed content (without formatting)
@@ -1325,12 +1331,7 @@ export function formatToken(
       // Format header row
       let tableOutput = '| '
       tableToken.header.forEach((header, index) => {
-        const content =
-          header.tokens
-            ?.map(_ =>
-              formatToken(_, theme, 0, null, null, highlight, childOpts()),
-            )
-            .join('') ?? ''
+        const content = renderCell(header.tokens)
         const displayText = getDisplayText(header.tokens)
         const width = columnWidths[index]!
         const align = tableToken.align?.[index]
@@ -1350,21 +1351,16 @@ export function formatToken(
 
       // Format data rows
       tableToken.rows.forEach(row => {
-        tableOutput += '| '
+        let rowOutput = '| '
         row.forEach((cell, index) => {
-          const content =
-            cell.tokens
-              ?.map(_ =>
-                formatToken(_, theme, 0, null, null, highlight, childOpts()),
-              )
-              .join('') ?? ''
+          const content = renderCell(cell.tokens)
           const displayText = getDisplayText(cell.tokens)
           const width = columnWidths[index]!
           const align = tableToken.align?.[index]
-          tableOutput +=
+          rowOutput +=
             padAligned(content, stringWidth(displayText), width, align) + ' | '
         })
-        tableOutput = tableOutput.trimEnd() + EOL
+        tableOutput += rowOutput.trimEnd() + EOL
       })
 
       return tableOutput + EOL
@@ -1596,6 +1592,53 @@ export function listItemNeedsBlankBefore(item: Tokens.ListItem): boolean {
  * visible width of `content` (caller computes this, e.g. via stringWidth on
  * stripAnsi'd text, so ANSI codes in `content` don't affect padding).
  */
+const TABLE_ANSI_ESCAPE_SPLIT_RE =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: matches ANSI CSI/OSC escape sequences
+  /(\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g
+
+/**
+ * Official 2.1.334 (#481 `Epe` / `cqa`): expand ASCII tab characters to spaces
+ * at 8-column tab stops (preserving ANSI escape sequences) so Markdown table
+ * cell width measurement matches terminal rendering.
+ */
+export function expandTableCellTabs(text: string, tabWidth = 8): string {
+  if (!text.includes('\t')) {
+    return text
+  }
+  const lines = text.split('\n')
+  return lines
+    .map(line => {
+      if (!line.includes('\t')) return line
+      let col = 0
+      let out = ''
+      // Split preserving ANSI escape sequences so escape bytes don't advance column
+      const parts = line.split(TABLE_ANSI_ESCAPE_SPLIT_RE)
+      for (let i = 0; i < parts.length; i++) {
+        const part = parts[i]!
+        if (!part) continue
+        if (i % 2 === 1) {
+          out += part
+          continue
+        }
+        const segments = part.split('\t')
+        for (let s = 0; s < segments.length; s++) {
+          const seg = segments[s]!
+          if (seg) {
+            out += seg
+            col += stringWidth(seg)
+          }
+          if (s < segments.length - 1) {
+            const spaces = tabWidth - (col % tabWidth)
+            out += ' '.repeat(spaces)
+            col += spaces
+          }
+        }
+      }
+      return out
+    })
+    .join('\n')
+}
+
 export function padAligned(
   content: string,
   displayWidth: number,

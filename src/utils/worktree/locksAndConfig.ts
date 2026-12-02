@@ -15,7 +15,7 @@ import {
 import {
   findCanonicalGitRoot,
   findGitRoot,
-  getDefaultBranch,
+  getDefaultBranchForDir,
   gitExe,
 } from '../git.js'
 import {
@@ -1013,8 +1013,10 @@ export async function resetResumedWorktreeIfFullyUpstream(
   currentHead: string,
   baseline: string | null,
 ): Promise<string | null> {
+  // Official 2.1.334 (#429): use `getDefaultBranchForDir(gitRoot)` instead of
+  // `getDefaultBranch()` (which reads process.cwd()).
   const [defaultBranch, gitDir] = await Promise.all([
-    getDefaultBranch(),
+    getDefaultBranchForDir(gitRoot),
     resolveGitDir(gitRoot),
   ])
   const branch =
@@ -1038,7 +1040,32 @@ export async function resetResumedWorktreeIfFullyUpstream(
     { cwd: worktreePath, env: gitWorktreeEnv() },
   )
   if (status.code !== 0 || status.stdout.trim().length > 0) return null
-  if (!(baseline !== null && currentHead === baseline)) {
+  if (baseline !== null && currentHead === baseline) {
+    // Official 2.1.334 (#430 in `chunk-gd6s5pqh.js` @1410771): even when a
+    // resumed worktree is unchanged (`HEAD === baseline`), never reset if no
+    // other non-worktree branch or remote holds its starting commit (otherwise
+    // an unpushed commit that only this worktree's branch still had is dropped).
+    const otherRefCheck = await execFileNoThrowWithCwd(
+      gitExe(),
+      [
+        'rev-list',
+        '--max-count=1',
+        'HEAD',
+        '--not',
+        '--exclude=worktree-*',
+        '--branches',
+        '--remotes',
+        '--',
+      ],
+      { cwd: worktreePath, env: gitWorktreeEnv() },
+    )
+    if (otherRefCheck.code !== 0 || otherRefCheck.stdout.trim() !== '') {
+      logForDebugging(
+        `[worktree] fast-resume reset skipped for ${worktreePath}: no other branch has its starting commit (or git could not say)`,
+      )
+      return null
+    }
+  } else {
     const originHead = await resolveOriginHeadRef(gitRoot)
     if (
       originHead === null ||

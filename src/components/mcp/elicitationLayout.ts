@@ -4,6 +4,11 @@
 // Do not invent Tk/oge sanitizer, zRr rewrite, or (task …) title suffix.
 
 import { stringWidth } from '@anthropic/ink'
+import type { PrimitiveSchemaDefinition } from '../../services/mcp/types.js'
+import {
+  isDateTimeSchema,
+  validateElicitationInput,
+} from '../../utils/mcp/elicitationValidation.js'
 import { truncateToWidth } from '../../utils/truncate.js'
 
 /** dKc — default wrapped message lines before +1 budget. */
@@ -305,4 +310,35 @@ export function clampElicitationText(
   clampFieldRows: boolean,
 ): string {
   return clampFieldRows ? truncateToWidth(text, width) : text
+}
+
+/**
+ * Official 2.1.334 (#483) `N3o(schema, value)` (`chunk-2jzab4yg.js @1278300`):
+ * Synchronously determine whether a date/date-time text input failed sync ISO
+ * validation and should trigger async natural-language parsing (e.g. pasted
+ * `"tomorrow"`), without relying on stale `validationErrors` React state.
+ */
+export function needsDateTimeAsyncResolution(
+  schema: PrimitiveSchemaDefinition,
+  value: string,
+): boolean {
+  if (!isDateTimeSchema(schema)) return false
+  if (value.trim() === '') return false
+  return !validateElicitationInput(value, schema).isValid
+}
+
+/**
+ * Official 2.1.334 (#483) `chunk-2jzab4yg.js`: guard applying an async NL date
+ * parse result so a slower older parse never overwrites a newer typed value.
+ */
+export function shouldApplyAsyncDateResolution(opts: {
+  aborted: boolean
+  currentFieldName: string | undefined
+  targetFieldName: string
+  currentTextValue: string
+  submittedRawValue: string
+}): boolean {
+  if (opts.aborted) return false
+  if (opts.currentFieldName !== opts.targetFieldName) return false
+  return opts.currentTextValue === opts.submittedRawValue
 }

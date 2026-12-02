@@ -48,6 +48,8 @@ import {
   saveMode,
   hydrateFromCCRv2InternalEvents,
   hydrateRemoteSession,
+  searchSessionsByCustomTitle,
+  getSessionIdFromLog,
 } from 'src/utils/sessionStorage.js'
 import {
   restoreSessionStateFromLog,
@@ -115,6 +117,38 @@ export function emitLoadError(
     process.stdout.write(jsonStringify(errorResult) + '\n')
   } else {
     process.stderr.write(message + '\n')
+  }
+}
+
+/**
+ * Official 2.1.334 (#507) `Jj(e, phase)` — format a transcript load error for
+ * `claude -p --continue` / `--resume` so symlink, non-regular file, oversize,
+ * and transient read failures explain why the conversation could not be loaded.
+ */
+export function formatResumeLoadError(
+  error: unknown,
+  phase: 'load_error' | 'processing_error',
+): string {
+  const msg = errorMessage(error)
+  if (phase !== 'load_error') return msg
+  const code =
+    error !== null &&
+    typeof error === 'object' &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code
+      : undefined
+  switch (code) {
+    case 'ELOOP':
+      return "this session's transcript is a symbolic link, which session storage does not read through. If you made that link yourself, put the original file back in its place; otherwise remove the link."
+    case 'ENXIO':
+      return "this session's transcript path is not a regular file (a folder, pipe, socket or device sits where the transcript file should be), which session storage does not read. Remove whatever replaced the file; the session cannot be resumed from it."
+    case 'EFBIG':
+      return "this session's transcript is over the size limits session storage applies when loading one (the whole transcript, a single entry in it, or the number of entries), so it cannot be resumed here."
+    case 'EAGAIN':
+      return "this session's transcript could not be read in one consistent pass (it changed, or was briefly unavailable, while being read); run the command again."
+    default:
+      return msg
   }
 }
 
@@ -186,6 +220,7 @@ export async function loadInitialMessages<
   const persistSession = !isSessionPersistenceDisabled()
   // Handle continue in print mode
   if (options.continue) {
+    let continuePhase: 'load_error' | 'processing_error' = 'load_error'
     try {
       logEvent('tengu_continue_print', {})
 
@@ -216,6 +251,7 @@ export async function loadInitialMessages<
             : {}),
         },
       )
+      continuePhase = 'processing_error'
       if (result) {
         // Match coordinator mode to the resumed session's mode.
         // When lazy require yields an incomplete namespace, still flip env so
@@ -347,6 +383,12 @@ export async function loadInitialMessages<
       }
     } catch (error) {
       logError(error)
+      // Official 2.1.334 (#507): emit the load/processing failure message
+      // instead of exiting silently when `claude -p --continue` cannot load.
+      emitLoadError(
+        `Failed to resume session: ${formatResumeLoadError(error, continuePhase)}`,
+        options.outputFormat,
+      )
       gracefulShutdownSync(1)
       return { messages: [] }
     }
@@ -411,19 +453,45 @@ export async function loadInitialMessages<
     try {
       logEvent('tengu_resume_print', {})
 
-      // In print mode - we require a valid session ID, JSONL file or URL
-      const parsedSessionId = parseSessionIdentifier(
-        typeof options.resume === 'string' ? options.resume : '',
-      )
+      // In print mode - accept a valid session ID, JSONL file, URL, or exact
+      // session title (Official 2.1.334 #455).
+      const trimmedResume =
+        typeof options.resume === 'string' ? options.resume.trim() : ''
+      let parsedSessionId = parseSessionIdentifier(trimmedResume)
       let restored: RestoredWorkerState = null
 
-      if (!parsedSessionId) {
-        let errorMessage =
-          'Error: --resume requires a valid session ID when used with --print. Usage: claude -p --resume <session-id>'
-        if (typeof options.resume === 'string') {
-          errorMessage += `. Session IDs must be in UUID format (e.g., 550e8400-e29b-41d4-a716-446655440000). Provided value "${options.resume}" is not a valid UUID`
+      if (!parsedSessionId && trimmedResume) {
+        const titleMatches = await searchSessionsByCustomTitle(trimmedResume, {
+          exact: true,
+        })
+        if (titleMatches.length === 1) {
+          const matchedId = getSessionIdFromLog(titleMatches[0]!)
+          if (matchedId) {
+            parsedSessionId = parseSessionIdentifier(matchedId)
+          }
+        } else if (titleMatches.length > 1) {
+          const list = titleMatches
+            .map(
+              m =>
+                `  ${getSessionIdFromLog(m) ?? '(unknown)'}  (modified ${m.modified.toISOString()})`,
+            )
+            .join('\n')
+          emitLoadError(
+            `Error: --resume "${trimmedResume}" matches ${titleMatches.length} sessions. Pass one of these session IDs to disambiguate:\n${list}`,
+            options.outputFormat,
+          )
+          gracefulShutdownSync(1)
+          return { messages: [] }
         }
-        emitLoadError(errorMessage, options.outputFormat)
+      }
+
+      if (!parsedSessionId) {
+        let errText =
+          'Error: --resume requires a valid session ID or session title when used with --print. Usage: claude -p --resume <session-id|title>'
+        if (trimmedResume) {
+          errText += `. Provided value "${trimmedResume}" is not a UUID and does not match any session title.`
+        }
+        emitLoadError(errText, options.outputFormat)
         gracefulShutdownSync(1)
         return { messages: [] }
       }

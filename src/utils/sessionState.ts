@@ -106,6 +106,8 @@ type SessionStateHostState = {
    */
   nestedChainIdleTracker: NestedChainIdleTracker
   hasPendingAction: boolean
+  isTurnKeptOpen: boolean
+  wipeOwedAfterCompact: boolean
   currentState: SessionState
   currentAutomationState: AutomationStateMetadata | null
   currentMetadata: SessionExternalMetadata
@@ -127,6 +129,8 @@ const sessionStateHostSlot = new HostSlot<SessionStateHostState>(() => {
       },
     }),
     hasPendingAction: false,
+    isTurnKeptOpen: false,
+    wipeOwedAfterCompact: false,
     currentState: 'idle',
     currentAutomationState: null,
     currentMetadata: {},
@@ -283,11 +287,51 @@ export function getSessionState(): SessionState {
   return getSessionStateHost().currentState
 }
 
+/** Official 2.1.332 (#65): keep turn open (e.g. while `/compact` or parked prompt runs). */
+export function keepSessionTurnOpen(): void {
+  getSessionStateHost().isTurnKeptOpen = true
+}
+
+/** Official 2.1.332 (#65): allow turn to close on idle again. */
+export function letSessionTurnClose(): void {
+  getSessionStateHost().isTurnKeptOpen = false
+}
+
+/** Official 2.1.332 (#65): whether the turn is pinned open. */
+export function isSessionTurnKeptOpen(): boolean {
+  return getSessionStateHost().isTurnKeptOpen
+}
+
+/**
+ * Official 2.1.333 (#246 `wipeTurnScopedMetadata`): clear turn-scoped status
+ * and summary metadata when starting a non-compact turn.
+ */
+export function wipeTurnScopedMetadata(): void {
+  const hostState = getSessionStateHost()
+  hostState.wipeOwedAfterCompact = false
+  if (
+    hostState.currentMetadata.post_turn_summary !== undefined ||
+    hostState.currentMetadata.task_summary !== undefined
+  ) {
+    notifySessionMetadataChanged({
+      post_turn_summary: null,
+      task_summary: null,
+    })
+  }
+}
+
 export function notifySessionStateChanged(
   state: SessionState,
   details?: RequiresActionDetails,
+  options?: { keepsTurnScopedMetadata?: boolean },
 ): void {
   const hostState = getSessionStateHost()
+  // Official 2.1.332 (#65): if a turn is pinned open (e.g. `/compact` in
+  // progress), suppress premature `idle` transitions so Remote Control hosts
+  // don't show the session as idle while compaction is running.
+  if (state === 'idle' && hostState.isTurnKeptOpen) {
+    return
+  }
   hostState.currentState = state
   // Official Imn.notifyStateChanged — keep nested-chain waitingOnUser in sync.
   hostState.nestedChainIdleTracker.setState(state)
@@ -326,11 +370,25 @@ export function notifySessionStateChanged(
     })
   }
 
+  // Official 2.1.333 (#246): entering `running` wipes turn-scoped metadata
+  // unless `keepsTurnScopedMetadata` is true (during `/compact`), preserving
+  // the session's last status and one-line summary across `/compact`.
+  if (state === 'running') {
+    if (options?.keepsTurnScopedMetadata) {
+      hostState.wipeOwedAfterCompact = true
+    } else if (hostState.wipeOwedAfterCompact) {
+      wipeTurnScopedMetadata()
+    }
+  }
+
   // densable 2.1.211: clear task_summary at idle (hasTaskSummary path) so the
   // next turn doesn't briefly show prior progress. Non-null mid-turn writer is
   // not in official 211 either — only mirror + this clear. Completed-turn
   // densable: heuristic post_turn_summary immediately; optional LLM upgrade.
-  if (state === 'idle') {
+  // Official 2.1.333 (#246): when returning to idle after `/compact`
+  // (`wipeOwedAfterCompact === true`), preserve the existing last status and
+  // one-line summary (`post_turn_summary` / `task_summary`) instead of wiping.
+  if (state === 'idle' && !hostState.wipeOwedAfterCompact) {
     let completedSummary: SessionExternalMetadata['post_turn_summary']
     // Capture any prior task_summary before clear (LLM completed context).
     const priorTaskSummary =

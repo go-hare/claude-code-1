@@ -321,6 +321,23 @@ export type JFaStampInput = {
   tasksV2?: Task[] | null
   /** densable PCt — override queue length (tests) */
   queued?: number
+  /** Official 2.1.333 (#294): override live command-queue predicate (tests) */
+  hasQueued?: () => boolean
+}
+
+/**
+ * Official 2.1.333 (#294) `KQo` (`chunk-2jzab4yg.js @1163250`): true when any
+ * running `local_bash` task belongs to a subagent (`agentId !== undefined`).
+ */
+export function hasRunningSubagentShell(
+  tasks: Record<string, TaskState>,
+): boolean {
+  return Object.values(tasks).some(
+    t =>
+      t.type === 'local_bash' &&
+      t.status === 'running' &&
+      (t as { agentId?: string }).agentId !== undefined,
+  )
 }
 
 /**
@@ -333,19 +350,27 @@ export function buildJFaInFlightSnapshot(
 ): BgInFlightSnapshot {
   const w6e = computeW6e(input.tasks)
   let queued = input.queued
-  if (queued === undefined) {
+  let hasQueued = input.hasQueued
+  if (queued === undefined || hasQueued === undefined) {
     try {
       // densable PCt() — full command queue length
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { getCommandQueueLength } =
-        require('../messageQueueManager.js') as {
-          getCommandQueueLength: () => number
-        }
-      queued = getCommandQueueLength()
+      const mq = require('../messageQueueManager.js') as {
+        getCommandQueueLength: () => number
+        hasCommandsInQueue?: () => boolean
+      }
+      if (queued === undefined) {
+        queued = mq.getCommandQueueLength()
+      }
+      if (hasQueued === undefined) {
+        hasQueued =
+          mq.hasCommandsInQueue ?? (() => mq.getCommandQueueLength() > 0)
+      }
     } catch {
-      queued = 0
+      if (queued === undefined) queued = 0
     }
   }
+  const hasSubagentShell = hasRunningSubagentShell(input.tasks)
   const items: FanItem[] = [
     ...mapTasksToFanItems(input.tasks),
     ...mapTodosToFanItems(input.todos),
@@ -355,6 +380,8 @@ export function buildJFaInFlightSnapshot(
   return {
     tasks: w6e.count,
     queued,
+    hasQueued,
+    hasSubagentShell,
     kinds: w6e.kinds,
     items: items as unknown as Array<Record<string, unknown>>,
     budget,

@@ -81,6 +81,49 @@ const BRIEF_TOOL_NAME: string | null =
 
 const INLINE_NOTIFICATION_MODES = new Set(['prompt', 'task-notification'])
 
+import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
+import { isEnvTruthy } from '../envUtils.js'
+
+/**
+ * Official 2.1.332 (#104 `j7o` in `chunk-gd6s5pqh.js`):
+ * Returns true when SDK / `claude -p` mid-turn messages should count as the
+ * user's own (from Opus 4.8 on), defaulting to `true` even when feature flags
+ * aren't fetched (e.g. on clouds or with telemetry off).
+ */
+export function isDeepTwilightEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const override = env.CLAUDE_CODE_DEEP_TWILIGHT
+  if (override !== undefined && override !== '') {
+    return isEnvTruthy(override)
+  }
+  return (
+    getFeatureValue_CACHED_MAY_BE_STALE('tengu_deep_twilight', true) !== false
+  )
+}
+
+/**
+ * Official 2.1.332 (#104 `kdr`): returns true for models from Opus 4.8 on
+ * (including Opus 4.8+, Opus 5+, Sonnet 5+, Fable/Mythos 5+) where non-synthetic
+ * mid-turn SDK / `claude -p` messages count as the user's.
+ */
+export function modelSupportsMidTurnUserAsHuman(
+  model: string | undefined,
+): boolean {
+  if (!model) return false
+  const lower = model.toLowerCase()
+  const opusMatch = /claude-opus-(\d+)-(\d+)/.exec(lower)
+  if (opusMatch) {
+    const major = Number(opusMatch[1])
+    const minor = Number(opusMatch[2])
+    if (major > 4 || (major === 4 && minor >= 8)) return true
+  }
+  if (/claude-(?:opus|sonnet|fable|mythos)-[5-9]/.test(lower)) {
+    return true
+  }
+  return false
+}
+
 export async function getQueuedCommandAttachments(
   queuedCommands: QueuedCommand[],
 ): Promise<Attachment[]> {

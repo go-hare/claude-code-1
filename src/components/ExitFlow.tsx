@@ -11,6 +11,7 @@ import React, { useCallback, useState } from 'react';
 import { writeSync } from 'fs';
 import { getMainLoopBusy } from '../bootstrap/state.js';
 import { markSessionExiting } from '../dialog/useDialogMailboxBridge.js';
+import { logForDebugging } from '../utils/debug.js';
 import type { ExitBackgroundWorkItem } from '../utils/exitBackgroundItems.js';
 import { exitPromptShutdown } from '../utils/exitPromptShutdown.js';
 import { isFullscreenActive } from '../utils/fullscreen.js';
@@ -110,7 +111,11 @@ export function ExitFlow({
   const finishExit = useCallback(
     async (resultMessage?: string) => {
       markSessionExiting();
-      await onBeforeExit?.();
+      try {
+        await onBeforeExit?.();
+      } catch (err) {
+        logForDebugging(`ExitFlow: onBeforeExit failed (continuing exit): ${err}`, { level: 'warn' });
+      }
       // Official 2.1.327 (#469): in fullscreen alt-screen mode, schedule a
       // post-alt-screen stdout notice so "Worktree kept..." is not lost when
       // leaving the alternate screen buffer.

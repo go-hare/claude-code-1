@@ -36,11 +36,22 @@ export type CreateTokenRefreshOpts = {
   onLog?: (msg: string, meta?: { level?: string }) => void
 }
 
-/** densable `hB` — decode JWT payload (strips optional `sk-ant-<kind>-` prefix) */
+/**
+ * Official 2.1.332 (#108): `CLAUDE_CODE_OAUTH_TOKEN` prefix can end in
+ * `oat02-` as well as `oat01-` (matches any `sk-ant-oat<digits>-` token).
+ */
+export const ANTHROPIC_OAUTH_TOKEN_PREFIX_RE = /^sk-ant-oat\d+-/
+
+/** Official 2.1.332 (#108): true for both `sk-ant-oat01-` and `sk-ant-oat02-` tokens. */
+export function isAnthropicOAuthToken(token: string): boolean {
+  return ANTHROPIC_OAUTH_TOKEN_PREFIX_RE.test(token)
+}
+
+/** densable `hB` — decode JWT payload (strips optional `sk-ant-<kind>-` prefix, incl. `oat01-`/`oat02-`) */
 export function decodeJwtPayload(
   token: string,
 ): Record<string, unknown> | null {
-  const raw = token.replace(/^sk-ant-[a-z]+-/, '')
+  const raw = token.replace(/^sk-ant-[a-z0-9]+-/, '')
   const parts = raw.split('.')
   if (parts.length !== 3 || !parts[1]) return null
   try {
@@ -70,10 +81,10 @@ export function decodeJwtExpirySeconds(token: string): number | null {
 }
 
 /**
- * densable `jJl` — strip `sk-ant-<kind>-` then decode exp.
+ * densable `jJl` — strip `sk-ant-<kind>-` (incl. `oat01-`/`oat02-`) then decode exp.
  */
 export function decodeRunnerTokenExpirySeconds(token: string): number | null {
-  return decodeJwtExpirySeconds(token.replace(/^sk-ant-[a-z]+-/, ''))
+  return decodeJwtExpirySeconds(token.replace(/^sk-ant-[a-z0-9]+-/, ''))
 }
 
 /** densable `Ws` subset — compact delay string for logs */
@@ -145,7 +156,7 @@ export function createTokenRefreshScheduler(
     }
     failCounts.delete(sessionId)
     log(
-      `[${opts.label}:token] Refreshing token for sessionId=${sessionId}: new token prefix=${token.slice(0, 15)}…`,
+      `[${opts.label}:token] Refreshing token for sessionId=${sessionId}: new token=[REDACTED]`,
     )
     opts.onRefresh(sessionId, token)
     if (rescheduleFromNewToken && decodeExpiry(token)) {
@@ -197,7 +208,7 @@ export function createTokenRefreshScheduler(
     const exp = decodeExpiry(token)
     if (!exp) {
       log(
-        `[${opts.label}:token] Could not decode JWT expiry for sessionId=${sessionId}, token prefix=${token.slice(0, 15)}…, keeping existing timer`,
+        `[${opts.label}:token] Could not decode JWT expiry for sessionId=${sessionId}, token=[REDACTED], keeping existing timer`,
       )
       return
     }

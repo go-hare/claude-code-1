@@ -306,9 +306,12 @@ export function TreeSelect<T>({
   // Handle focus changes
   const handleFocus = React.useCallback(
     (nodeId: string | number) => {
-      // Skip if this is a programmatic focus change
+      // Skip if this is a programmatic focus change, but keep lastFocusedIdRef
+      // in sync so reopening a collapsed group and re-focusing a child still
+      // fires onFocus (#526).
       if (isProgrammaticFocusRef.current) {
         isProgrammaticFocusRef.current = false;
+        lastFocusedIdRef.current = nodeId;
         return;
       }
 

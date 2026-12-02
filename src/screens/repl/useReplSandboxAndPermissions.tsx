@@ -22,7 +22,9 @@ import type { Message as MessageType } from '../../types/message.js';
 import { isAgentSwarmsEnabled } from '../../utils/agentSwarmsEnabled.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { errorMessage } from '../../utils/errors.js';
-import { gracefulShutdownSync } from '../../utils/gracefulShutdown.js';
+import { cleanupTerminalModes, gracefulShutdownSync } from '../../utils/gracefulShutdown.js';
+import { writeJobExitCauseAndDetail } from '../../utils/process.js';
+import { isShutdownCommitted } from '../../utils/shutdownCommitted.js';
 import type { SetAppState } from '../../utils/messageQueueManager.js';
 import { applyPermissionUpdate, persistPermissionUpdate } from '../../utils/permissions/PermissionUpdate.js';
 import { createAppStatePermissionContextSetters } from '../../utils/permissions/permissionContextSetters.js';
@@ -40,6 +42,22 @@ import {
   sendSandboxPermissionRequestViaMailbox,
 } from '../../utils/swarm/permissionSync.js';
 import type { PromptQueueItem } from './types.js';
+
+/**
+ * Official 2.1.333 (#207) `R8e`: exit fullscreen/alt-screen before printing
+ * the sandbox failure reason, and record `sandbox_unavailable` in
+ * `CLAUDE_JOB_DIR` so background sessions surface why they exited.
+ */
+export function exitForSandboxFailure(message: string): void {
+  if (isShutdownCommitted()) {
+    logForDebugging(message, { level: 'error' });
+  } else {
+    writeJobExitCauseAndDetail('sandbox_unavailable', message);
+    cleanupTerminalModes();
+    process.stderr.write(`\n${message}\n\n`);
+  }
+  gracefulShutdownSync(1, 'other');
+}
 
 /**
  * Manages sandbox network-access asking + initialization (with Stage-1
@@ -192,11 +210,10 @@ export function useReplSandboxAndPermissions(params: {
     }
     if (reason) {
       if (SandboxManager.isSandboxRequired()) {
-        process.stderr.write(
-          `\nError: sandbox required but unavailable: ${reason}\n` +
-            `  sandbox.failIfUnavailable is set — refusing to start without a working sandbox.\n\n`,
+        exitForSandboxFailure(
+          `Error: sandbox required but unavailable: ${reason}\n` +
+            `  Refusing to start without a working sandbox (see sandbox.failIfUnavailable).`,
         );
-        gracefulShutdownSync(1, 'other');
         return;
       }
       logForDebugging(`sandbox disabled: ${reason}`, { level: 'warn' });
@@ -221,8 +238,7 @@ export function useReplSandboxAndPermissions(params: {
   useEffect(() => {
     if (SandboxManager.isSandboxingEnabled()) {
       SandboxManager.initialize(sandboxAskCallback).catch(err => {
-        process.stderr.write(`\n❌ Sandbox Error: ${errorMessage(err)}\n`);
-        gracefulShutdownSync(1, 'other');
+        exitForSandboxFailure(`❌ Sandbox Error: ${errorMessage(err)}`);
       });
     }
   }, [sandboxAskCallback]);

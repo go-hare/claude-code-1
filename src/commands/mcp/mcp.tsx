@@ -3,6 +3,7 @@ import { getIsInteractive } from '../../bootstrap/state.js';
 import { MCPSettings } from '../../components/mcp/index.js';
 import { MCPReconnect } from '../../components/mcp/MCPReconnect.js';
 import { useMcpToggleEnabled } from '../../services/mcp/MCPConnectionManager.js';
+import { isVisibleMcpServerForInlineCommand } from '../../services/mcp/mcpReconnectRemedy.js';
 import { useAppState } from '../../state/AppState.js';
 import type { LocalJSXCommandOnDone } from '../../types/command.js';
 import { isBgSessionWithoutTerminal } from '../../utils/concurrentSessions.js';
@@ -51,7 +52,7 @@ function MCPToggle({
     didRun.current = true;
 
     const isEnabling = action === 'enable';
-    const clients = mcpClients.filter(c => c.name !== 'ide');
+    const clients = mcpClients.filter(isVisibleMcpServerForInlineCommand);
 
     if (target !== 'all') {
       const match = clients.find(c => c.name === target);

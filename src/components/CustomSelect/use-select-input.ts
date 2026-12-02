@@ -359,6 +359,13 @@ export type UseSelectProps<T> = {
    * focus to `declineValue`.
    */
   stopsAtLastRow?: boolean
+
+  /**
+   * Official 2.1.332 (#113): when true and `declineValue` is set, jump keys
+   * (Home, End, PgUp, PgDn) focus `declineValue` instead of jumping onto an
+   * affirmative/destructive first option (e.g. `/clear` from an agent's view).
+   */
+  jumpsGoToNo?: boolean
 }
 
 export const useSelectInput = <T>({
@@ -376,6 +383,7 @@ export const useSelectInput = <T>({
   disablePrintableKeybindings = false,
   declineValue,
   stopsAtLastRow = false,
+  jumpsGoToNo = false,
 }: UseSelectProps<T>) => {
   ensureSigcontListener()
   const inputClock = useInputNow()
@@ -608,27 +616,48 @@ export const useSelectInput = <T>({
       }
 
       if (key.home) {
-        const firstOption = options[0]
-        if (firstOption) state.focusOption(firstOption.value)
+        // Official 2.1.332 (#113): when jumpsGoToNo is set alongside declineValue
+        // (e.g. destructive confirmation questions such as `/clear` from an agent's view),
+        // Home focuses declineValue (No) instead of the first option (Yes).
+        if (jumpsGoToNo && declineValue !== undefined) {
+          state.focusOption(declineValue)
+        } else {
+          const firstOption = options[0]
+          if (firstOption) state.focusOption(firstOption.value)
+        }
         event.stopImmediatePropagation()
         return
       }
 
       if (key.end) {
-        const lastOption = options[options.length - 1]
-        if (lastOption) state.focusOption(lastOption.value)
+        if (jumpsGoToNo && declineValue !== undefined) {
+          state.focusOption(declineValue)
+        } else {
+          const lastOption = options[options.length - 1]
+          if (lastOption) state.focusOption(lastOption.value)
+        }
         event.stopImmediatePropagation()
         return
       }
 
       if (key.pageDown) {
-        state.focusNextPage()
+        if (jumpsGoToNo && declineValue !== undefined) {
+          state.focusOption(declineValue)
+        } else {
+          state.focusNextPage()
+        }
         event.stopImmediatePropagation()
         return
       }
 
       if (key.pageUp) {
-        state.focusPreviousPage()
+        // Official 2.1.332 (#113): PgUp goes to No (declineValue) on destructive
+        // questions when jumpsGoToNo is enabled.
+        if (jumpsGoToNo && declineValue !== undefined) {
+          state.focusOption(declineValue)
+        } else {
+          state.focusPreviousPage()
+        }
         event.stopImmediatePropagation()
         return
       }

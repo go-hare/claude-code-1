@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 import {
   mkdir,
   readdir,
@@ -52,6 +53,23 @@ export type McpTaskState = TaskStateBase & {
     summary?: string
     resource_links?: unknown[]
   }
+}
+
+/**
+ * Official 2.1.332 (#55) `$C = z.string().min(1).max(1024).regex(/^\P{Cc}+$/u)`:
+ * MCP server task IDs of up to 1,024 non-control characters are valid (raised
+ * from 128 characters).
+ */
+export const MCP_TASK_ID_MAX_LENGTH = 1024
+const MCP_TASK_ID_RE = /^\P{Cc}+$/u
+
+export function validateMcpTaskId(taskId: unknown): string | undefined {
+  if (typeof taskId !== 'string') return undefined
+  if (taskId.length < 1 || taskId.length > MCP_TASK_ID_MAX_LENGTH) {
+    return undefined
+  }
+  if (!MCP_TASK_ID_RE.test(taskId)) return undefined
+  return taskId
 }
 
 export function isMcpTask(task: unknown): task is McpTaskState {
@@ -440,8 +458,13 @@ function safeResolveSep2663ProjectDir(): string | undefined {
   }
 }
 
-function sanitizeSidecarTaskId(taskId: string): string {
-  return taskId.replace(/[^a-zA-Z0-9._-]/g, '_')
+export function sanitizeSidecarTaskId(taskId: string): string {
+  const safe = taskId.replace(/[^a-zA-Z0-9._-]/g, '_')
+  // Official 2.1.332 (#55): task IDs up to 1,024 chars must still produce
+  // valid OS filenames (< 255 bytes) for `mcp-task-<id>.meta.json`.
+  if (safe.length <= 100) return safe
+  const digest = createHash('sha256').update(taskId).digest('hex').slice(0, 16)
+  return `${safe.slice(0, 80)}-${digest}`
 }
 
 /**

@@ -5,7 +5,7 @@
  * Move session working directory; show trust dialog when target is untrusted.
  */
 import { realpath, stat } from 'fs/promises';
-import { basename, dirname, parse as pathParse } from 'path';
+import { basename, dirname, parse as pathParse, resolve } from 'path';
 import { randomUUID } from 'crypto';
 import React from 'react';
 import {
@@ -116,18 +116,23 @@ export function rehomeBgJobCwd(directory: string): void {
  * densable pCb — load CLAUDE.md / rules along the new directory chain and
  * format via getClaudeMds (Guo). Continues empty on DISABLE / failure.
  */
-export async function loadCdMemoryContext(directory: string): Promise<string> {
+export async function loadCdMemoryContext(directory: string, priorLoadedPaths?: ReadonlySet<string>): Promise<string> {
   if (isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_CLAUDE_MDS)) {
     return '';
   }
-  // densable: seed processedPaths from already-loaded UH() memory files.
-  const processedPaths = new Set<string>();
-  try {
-    for (const f of await getMemoryFiles()) {
-      processedPaths.add(f.path);
+  // Official 2.1.334 (#454): seed processedPaths from memory files that were
+  // already loaded BEFORE `/cd` changed cwd and cleared caches — NOT from a
+  // fresh `getMemoryFiles()` call in `directory` (which would mark the new
+  // folder's own CLAUDE.md as already processed and skip it!).
+  const processedPaths = new Set<string>(priorLoadedPaths ?? []);
+  if (priorLoadedPaths === undefined) {
+    try {
+      for (const f of await getMemoryFiles()) {
+        processedPaths.add(f.path);
+      }
+    } catch {
+      // continue with empty seed
     }
-  } catch {
-    // continue with empty seed
   }
   const chain: string[] = [];
   let n = directory;
@@ -194,6 +199,17 @@ export async function relocateSessionCwd(
 }> {
   const previous = getCwd();
   const previousOriginal = getOriginalCwd();
+  // Official 2.1.334 (#454): snapshot already-loaded memory paths BEFORE
+  // `setCwd(directory)` and `clearMemoryFileCaches()` so `/cd` loads the new
+  // folder's CLAUDE.md even after entering and leaving a worktree.
+  const priorLoadedMemoryPaths = new Set<string>();
+  try {
+    for (const f of await getMemoryFiles()) {
+      priorLoadedMemoryPaths.add(f.path);
+    }
+  } catch {
+    // ignore memory prefetch failure
+  }
   const departedAdditionalDirectories = collectDepartedAdditionalDirectories(previousOriginal, previous);
   // Official 2.1.326 #299: hold sandbox across cross-root moves unless explicitly released by user /cd.
   if (projectTrustConfigKey(previousOriginal) !== projectTrustConfigKey(directory)) {
@@ -230,6 +246,28 @@ export async function relocateSessionCwd(
       setOriginalCwd(previousOriginal);
       throw e;
     }
+  }
+
+  // Official 2.1.333 (#217 `UW(S ? a : null)` in `chunk-aeyevyrh.js`): if this
+  // session was in a worktree and moved out of it (e.g. via Code tab `set_cwd`
+  // or `/cd`), clear the persisted `worktree-state` so restarting the session
+  // does not go back to the worktree it was moved out of.
+  try {
+    const { getCurrentWorktreeSession } = await import('../../utils/worktree.js');
+    const activeWorktree = getCurrentWorktreeSession();
+    if (activeWorktree !== null) {
+      const normalizedDest = resolve(getCwd());
+      const normalizedWt = resolve(activeWorktree.worktreePath);
+      const stillInWorktree =
+        normalizedDest === normalizedWt ||
+        normalizedDest.startsWith(normalizedWt.endsWith('/') ? normalizedWt : `${normalizedWt}/`);
+      if (!stillInWorktree) {
+        const { saveWorktreeState } = await import('../../utils/sessionStorage.js');
+        saveWorktreeState(null);
+      }
+    }
+  } catch (e) {
+    logForDebugging(`directory move: saving the worktree record failed (continuing): ${e}`, { level: 'error' });
   }
 
   try {
@@ -348,7 +386,7 @@ export async function relocateSessionCwd(
 
   let memory = '';
   try {
-    memory = await loadCdMemoryContext(directory);
+    memory = await loadCdMemoryContext(directory, priorLoadedMemoryPaths);
   } catch (e) {
     logForDebugging(`directory move: loading the new directory's memory context failed (continuing without it): ${e}`, {
       level: 'error',

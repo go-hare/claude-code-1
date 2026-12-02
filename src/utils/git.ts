@@ -623,6 +623,41 @@ export async function getDefaultBranchForDir(cwd: string): Promise<string> {
       return candidate
     }
   }
+  // Official 2.1.334 (#429 `oZe` / `Q$`): in bare repositories (including
+  // bare repos whose HEAD is `refs/heads/.invalid` or points to a non-`main`
+  // default branch such as `develop` or `trunk`), probe the remote HEAD symref
+  // or local HEAD symref before falling back to `main`.
+  // Note: for bare repositories, `resolveGitDir(cwd)` may return null because
+  // `HEAD` lives directly in `cwd` rather than `<cwd>/.git`.
+  const effectiveGitDir = gitDir ?? cwd
+  const localHead = await readRawSymref(effectiveGitDir, 'HEAD', 'refs/heads/')
+  if (localHead && localHead !== '.invalid' && isSafeRefName(localHead)) {
+    const hasRemote = gitDir
+      ? await resolveRef(gitDir, `refs/remotes/origin/${localHead}`)
+      : null
+    if (hasRemote) {
+      return localHead
+    }
+  }
+  const { stdout: lsOut, code: lsCode } = await execFileNoThrowWithCwd(
+    gitExe(),
+    [...gitFastConfigArgs(), 'ls-remote', '--symref', 'origin', 'HEAD'],
+    {
+      cwd,
+      env: gitSubprocessEnv(),
+      preserveOutputOnError: false,
+      timeout: 5000,
+    },
+  )
+  if (lsCode === 0 && lsOut) {
+    const symMatch = /^ref:\s+refs\/heads\/([^\s]+)\tHEAD$/m.exec(lsOut)
+    if (symMatch?.[1] && isSafeRefName(symMatch[1])) {
+      return symMatch[1]
+    }
+  }
+  if (localHead && localHead !== '.invalid' && isSafeRefName(localHead)) {
+    return localHead
+  }
   const { code: mainCode } = await execFileNoThrowWithCwd(
     gitExe(),
     [

@@ -3,7 +3,7 @@
  * Plan + delete project-scoped Claude Code state using existing path helpers.
  */
 import { closeSync, openSync } from 'fs'
-import { readdir, readFile, rm, stat, writeFile } from 'fs/promises'
+import { lstat, readdir, readFile, rm, stat, writeFile } from 'fs/promises'
 import { join, resolve } from 'path'
 import { createInterface } from 'readline'
 import type { Readable, Writable } from 'stream'
@@ -530,6 +530,29 @@ async function deleteItem(
   if (item.kind === 'history') {
     const hp = historyPath()
     try {
+      // Official 2.1.334 (#456 `ve` / `$e` in `chunk-2vjtc0b9.js`): refuse to
+      // rewrite `history.jsonl` if it is a symlink; report it as not deleted
+      // and tell the user where to remove the prompts.
+      let isSymlink = false
+      try {
+        isSymlink = (await lstat(hp)).isSymbolicLink()
+      } catch (statErr) {
+        const statCode =
+          typeof statErr === 'object' &&
+          statErr !== null &&
+          'code' in statErr &&
+          typeof (statErr as { code?: unknown }).code === 'string'
+            ? (statErr as { code: string }).code
+            : undefined
+        if (statCode === 'ENOENT') return null
+      }
+      if (isSymlink) {
+        return {
+          message:
+            'history.jsonl was not rewritten — it is a symlink. Remove the prompts from the file that it points to.',
+          code: 'history_rewrite_refused',
+        }
+      }
       const raw = await readFile(hp, 'utf8')
       const kept: string[] = []
       for (const line of raw.split('\n')) {

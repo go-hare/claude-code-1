@@ -225,6 +225,12 @@ async function startDispatchWatcher(
 // roster, and clean up sockets.
 // ---------------------------------------------------------------------------
 
+/** Official 2.1.333 (#308) `Dt = 2000` in `chunk-w50001e3.js`. */
+const DAEMON_STARTUP_OUTPUT_MAX_CHARS = 2000
+
+export { formatDaemonSettleLogLine } from './bgWorker.js'
+import { formatDaemonSettleLogLine } from './bgWorker.js'
+
 function wireWorkerLifecycle(
   handles: Map<string, BgWorker>,
   worker: BgWorker,
@@ -239,7 +245,14 @@ function wireWorkerLifecycle(
   }
 
   worker.onSettle.subscribe((outcome: string) => {
-    log(`bg settled ${worker.record.short} (${outcome})`)
+    log(
+      formatDaemonSettleLogLine({
+        short: worker.record.short,
+        outcome,
+        detail: worker.record.detail,
+        preInitOutput: worker.preInitOutput,
+      }),
+    )
     const jobDir = getJobDirPath(worker.record.short)
     const finalState =
       outcome === 'done' ? 'done' : outcome === 'killed' ? 'stopped' : 'failed'

@@ -18,8 +18,17 @@ import {
   unlink,
   writeFile,
 } from 'node:fs/promises'
-import { basename, dirname, join, relative, resolve, sep } from 'node:path'
+import {
+  basename,
+  dirname,
+  join,
+  parse as parsePath,
+  relative,
+  resolve,
+  sep,
+} from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { buildSessionTokenFileReloadSnippet } from './gitConfigure.js'
 import { isSafeGitRevision, isSafeGitUrl } from './orchestrator.js'
 import { withTimeoutMs } from './runnerUtils.js'
 import {
@@ -352,6 +361,8 @@ export type GitRepoCtx = {
   repoPath: string
   gitURL: string
   authURL: string
+  /** Official 2.1.332 (#50): upstream origin URL when distinct from fetch/mount URL. */
+  originURL?: string
   token?: string
   getAuthToken?: () => string
   governedMount?: boolean
@@ -603,9 +614,28 @@ export function gitVerb(args: string[]): string | undefined {
   return undefined
 }
 
-/** densable `K7s` — credential helper shell snippet reading env var */
-export function proxyTokenCredHelperSnippet(envName: string): string {
-  return `!f() { if test "$1" = get; then printf 'username=unused\\npassword=%s\\n' "$${envName}"; fi; }; f`
+/**
+ * densable `K7s` / official 2.1.333 `eKi`/`Nt` (#285) — credential helper shell
+ * snippet reading env var. When reading `CLAUDE_CODE_SESSION_ACCESS_TOKEN`,
+ * reloads from `$CLAUDE_SESSION_INGRESS_TOKEN_FILE` first so long-running
+ * processes pick up refreshed session tokens.
+ */
+export function proxyTokenCredHelperSnippet(
+  envName: string,
+  username: string = 'unused',
+): string {
+  const reload =
+    envName === 'CLAUDE_CODE_SESSION_ACCESS_TOKEN'
+      ? `${buildSessionTokenFileReloadSnippet(envName)}; `
+      : ''
+  return `!f() { if test "$1" = get; then ${reload}printf 'username=${username}\\npassword=%s\\n' "$${envName}"; fi; }; f`
+}
+
+/** Official 2.1.333 (#285) `oOr` — inline credential helper for governed git mount (`x-access-token`). */
+export function mountCredHelperSnippet(
+  envName: string = 'CLAUDE_CODE_SESSION_ACCESS_TOKEN',
+): string {
+  return proxyTokenCredHelperSnippet(envName, 'x-access-token')
 }
 
 /** densable `E4o` */
@@ -1049,7 +1079,7 @@ export async function runGitPrepare(
   args: string[],
   extraEnv?: NodeJS.ProcessEnv,
   hardCapMs: number = GIT_HARD_CAP_MS,
-  exitInfo?: { exitCode?: number | null },
+  exitInfo?: { exitCode?: number | null; wroteStderr?: boolean },
 ): Promise<string> {
   const hasProxyAuth = ctx.getAuthToken !== undefined
   const verb = gitVerb(args)
@@ -1294,7 +1324,10 @@ export async function runGitPrepare(
         spawnErr = re
       })
       child.on('close', (code, sig) => {
-        if (exitInfo) exitInfo.exitCode = code
+        if (exitInfo) {
+          exitInfo.exitCode = code
+          exitInfo.wroteStderr = stderrTail.length > 0
+        }
         if (escalated) return
         escalated = true
         clearTimeout(silenceTimer)
@@ -1459,32 +1492,205 @@ export async function validateRepoAccess(
   })
 }
 
+/**
+ * Official 2.1.332 (#50) `Ot` — isolated git config env that suppresses host
+ * system/global config (including `includeIf "gitdir:"` and `"onbranch:"`).
+ */
+export const GIT_NO_HOST_CONFIG_ENV: NodeJS.ProcessEnv = {
+  GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null',
+  GIT_CONFIG_COUNT: '0',
+  GIT_CONFIG_PARAMETERS: '',
+}
+
+const NOT_A_GIT_REPO_WITH_DIR_RE =
+  /^git rev-parse failed: fatal: not a git repository: '/i
+const NOT_A_GIT_REPO_ROOT_RE =
+  /^git rev-parse failed: fatal: not a git repository \(or any /i
+const ORIGIN_FIX_MAX_TRIES = 7
+
+/** Official 2.1.332 (#50) `gt` — true iff `git rev-parse --git-dir` fails with `re`. */
+export async function isNotAGitRepo(
+  ctx: GitRepoCtx,
+  cwd: string,
+  prefixArgs: string[],
+  re: RegExp,
+  runGit: typeof runGitPrepare = runGitPrepare,
+): Promise<boolean> {
+  return runGit(ctx, cwd, [...prefixArgs, 'rev-parse', '--git-dir']).then(
+    () => false,
+    err => re.test(errText(err)),
+  )
+}
+
+/** Official 2.1.332 (#50) `pt` — read git config entries for existing clone origin check. */
+async function readCloneOriginConfig(
+  ctx: GitRepoCtx,
+  gitDir: string,
+  configArgs: string[],
+  extraEnv: NodeJS.ProcessEnv | undefined,
+  overrideCwd: string | undefined,
+  runGit: typeof runGitPrepare = runGitPrepare,
+): Promise<string | undefined> {
+  const exitInfo: { exitCode?: number | null; wroteStderr?: boolean } = {}
+  return runGit(
+    ctx,
+    overrideCwd ?? '',
+    [
+      ...(overrideCwd === undefined ? ['--git-dir', gitDir] : []),
+      'config',
+      ...configArgs,
+    ],
+    extraEnv,
+    undefined,
+    exitInfo,
+  ).catch(err => {
+    if (exitInfo.exitCode === 1) return undefined
+    if (ctx.signal?.aborted) throw err
+    throw new Error(
+      `Could not read remote.origin.url from ${gitDir}/config (${errText(err)}). The clone was left as it is: repair that file, or remove the clone when no session is using it; the next session will clone it again.`,
+    )
+  })
+}
+
+/**
+ * Official 2.1.332 (#50) `Xn` — check/repair `remote.origin.url` before a
+ * managed-git clone without failing on host `includeIf "gitdir:"` or (git
+ * 2.44–2.46) `"onbranch:"` sections when `<repoPath>/.git` does not exist yet.
+ *
+ * Returns `false` when no clone exists yet (fresh clone should proceed), or
+ * `true` when an existing clone's `remote.origin.url` matches or was repaired.
+ */
+export async function ensureCloneOriginUrl(
+  ctx: GitRepoCtx & { originURL: string },
+  runGit: typeof runGitPrepare = runGitPrepare,
+): Promise<boolean> {
+  const gitDir = join(ctx.repoPath, '.git')
+  const { root } = parsePath(resolve(gitDir))
+  const repoMissing =
+    (await isNotAGitRepo(
+      ctx,
+      '',
+      ['--git-dir', gitDir],
+      NOT_A_GIT_REPO_WITH_DIR_RE,
+      runGit,
+    )) && (await isNotAGitRepo(ctx, root, [], NOT_A_GIT_REPO_ROOT_RE, runGit))
+  const rawOrigin = await readCloneOriginConfig(
+    ctx,
+    gitDir,
+    ['--get-all', 'remote.origin.url'],
+    undefined,
+    repoMissing ? root : undefined,
+    runGit,
+  )
+  if (rawOrigin === undefined) {
+    const noConfigProbe = readCloneOriginConfig(
+      ctx,
+      gitDir,
+      ['--get-regexp', '^remote\\.origin\\.'],
+      GIT_NO_HOST_CONFIG_ENV,
+      undefined,
+      runGit,
+    )
+    const noOriginSection = await noConfigProbe.then(
+      val => val === undefined,
+      err => {
+        if (!repoMissing || ctx.signal?.aborted) throw err
+        return false
+      },
+    )
+    if (noOriginSection) return false
+    const isolatedInfo: { exitCode?: number | null; wroteStderr?: boolean } = {}
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      ...GIT_NO_HOST_CONFIG_ENV,
+      HOME: root,
+      XDG_CONFIG_HOME: root,
+    }
+    const stillHasOrigin = await runGit(
+      ctx,
+      '',
+      ['--git-dir', gitDir, 'config', '--get-regexp', '^remote\\.origin\\.'],
+      isolatedEnv,
+      undefined,
+      isolatedInfo,
+    ).then(
+      () => true,
+      err => {
+        if (ctx.signal?.aborted) throw err
+        return isolatedInfo.exitCode !== 1 || isolatedInfo.wroteStderr !== false
+      },
+    )
+    if (!stillHasOrigin) return false
+    await noConfigProbe
+  }
+  const urls = (rawOrigin ?? '').split('\n').filter(line => line.length > 0)
+  if (urls.length === 1 && urls[0] === ctx.originURL) return true
+  for (let attempt = 1; ; attempt++) {
+    const replaceErr = await runGit(ctx, ctx.repoPath, [
+      '--git-dir',
+      gitDir,
+      'config',
+      '--replace-all',
+      'remote.origin.url',
+      ctx.originURL,
+    ]).then(
+      () => undefined,
+      err => err ?? new Error('git config failed'),
+    )
+    if (replaceErr === undefined) {
+      ctx.onDebug(
+        `[byoc:git] remote.origin.url in ${ctx.repoPath} did not hold the upstream address; corrected`,
+      )
+      return true
+    }
+    if (ctx.signal?.aborted) throw replaceErr
+    if (attempt === ORIGIN_FIX_MAX_TRIES) {
+      throw new Error(
+        `Could not correct remote.origin.url in ${gitDir}/config after ${ORIGIN_FIX_MAX_TRIES} tries over about six seconds (${errText(replaceErr)}).`,
+      )
+    }
+    await abortableSleep(1000, ctx.signal, { throwOnAbort: true })
+  }
+}
+
 /** densable `Ujy` — ensure local repo (prefetched or fresh init) */
 export async function ensureRepository(
   ctx: GitRepoCtx,
   baseDir: string,
 ): Promise<boolean> {
-  try {
-    await runGitPrepare(ctx, ctx.repoPath, [
-      '--git-dir',
-      join(ctx.repoPath, '.git'),
-      'remote',
-      'set-url',
-      'origin',
-      ctx.authURL,
-    ])
-    await runGitPrepare(ctx, ctx.repoPath, [
-      '--git-dir',
-      join(ctx.repoPath, '.git'),
-      'config',
-      '--unset-all',
-      'remote.origin.pushurl',
-    ]).catch(() => {})
-    await normalizeOriginFetch(ctx)
-    ctx.onDebug(`[byoc:git] Prefetched repo found at ${ctx.repoPath}`)
-    return true
-  } catch {
-    /* fall through to init */
+  if (ctx.originURL) {
+    const existed = await ensureCloneOriginUrl({
+      ...ctx,
+      originURL: ctx.originURL,
+    })
+    if (existed) {
+      await normalizeOriginFetch(ctx)
+      ctx.onDebug(`[byoc:git] Prefetched repo found at ${ctx.repoPath}`)
+      return true
+    }
+  } else {
+    try {
+      await runGitPrepare(ctx, ctx.repoPath, [
+        '--git-dir',
+        join(ctx.repoPath, '.git'),
+        'remote',
+        'set-url',
+        'origin',
+        ctx.authURL,
+      ])
+      await runGitPrepare(ctx, ctx.repoPath, [
+        '--git-dir',
+        join(ctx.repoPath, '.git'),
+        'config',
+        '--unset-all',
+        'remote.origin.pushurl',
+      ]).catch(() => {})
+      await normalizeOriginFetch(ctx)
+      ctx.onDebug(`[byoc:git] Prefetched repo found at ${ctx.repoPath}`)
+      return true
+    } catch {
+      /* fall through to init */
+    }
   }
   ctx.onDebug(`[byoc:git] No prefetched repo, fresh init at ${ctx.repoPath}`)
   await withTimeoutMs(

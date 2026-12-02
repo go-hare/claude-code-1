@@ -223,7 +223,7 @@ export const autoModeFlaggedAllowSpec = defineDialogSpec({
   default: 'cancelled' as const,
 })
 
-/** densable UOo */
+/** densable UOo / 2.1.332 #3 */
 export const peerInboundApprovalSpec = defineDialogSpec({
   kind: PEER_INBOUND_APPROVAL_KIND,
   payload: () =>
@@ -231,6 +231,7 @@ export const peerInboundApprovalSpec = defineDialogSpec({
   result: () =>
     z.object({
       behavior: z.enum(['approve', 'deny', 'cancelled']),
+      always: z.enum(['session', 'computer']).optional(),
     }),
   default: { behavior: 'cancelled' as const },
 })

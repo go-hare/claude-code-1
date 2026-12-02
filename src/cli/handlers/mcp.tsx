@@ -754,11 +754,25 @@ export async function mcpAddFromDesktopHandler(options: { scope?: string }): Pro
       source: 'desktop' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     });
 
-    const { readClaudeDesktopMcpServers } = await import('../../utils/claudeDesktop.js');
-    const servers = await readClaudeDesktopMcpServers();
+    const { formatWslLeftOutServersMessage, readClaudeDesktopMcpServers } = await import(
+      '../../utils/claudeDesktop.js'
+    );
+    const { servers, leftOut, configPath } = await readClaudeDesktopMcpServers();
+    const leftOutMsg = leftOut.length > 0 ? formatWslLeftOutServersMessage(leftOut) : undefined;
+
+    if (platform === 'wsl' && configPath) {
+      process.stderr.write(`Importing from ${configPath}\n`);
+    }
 
     if (Object.keys(servers).length === 0) {
-      cliOk('No MCP servers found in Claude Desktop configuration or configuration file does not exist.');
+      if (leftOutMsg) {
+        cliError(formatCliError(leftOutMsg, ''));
+      }
+      cliOk("No MCP servers found in the Claude Desktop config, or the file doesn't exist.");
+    }
+
+    if (leftOutMsg) {
+      process.stderr.write(`${formatCliWarning(leftOutMsg, '')}\n`);
     }
 
     const { unmount } = await render(

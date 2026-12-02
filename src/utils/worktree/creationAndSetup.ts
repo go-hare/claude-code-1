@@ -19,7 +19,7 @@ import {
   resolveGitDir,
   resolveRef,
 } from '../git/gitFilesystem.js'
-import { findCanonicalGitRoot, getDefaultBranch, gitExe } from '../git.js'
+import { findCanonicalGitRoot, getDefaultBranchForDir, gitExe } from '../git.js'
 import {
   assertIsolationWorktreeAllowed,
   liveLaunchDirs,
@@ -179,7 +179,15 @@ export async function getOrCreateWorktree(
   let baseSource: WorktreeBaseSource = 'head'
   let baseSha: string | null = null
   let revParseCwd = repoRoot
-  if (options?.prNumber) {
+  // Official 2.1.334 (#429 `m_t`): respect `worktree.baseRef === 'head'` for
+  // new worktrees too, resolving `HEAD` from `fromCwd ?? repoRoot`.
+  const useLocalHeadBase =
+    !options?.prNumber && getInitialSettings().worktree?.baseRef === 'head'
+  if (useLocalHeadBase) {
+    baseBranch = 'HEAD'
+    baseSource = 'head'
+    revParseCwd = options?.fromCwd ?? repoRoot
+  } else if (options?.prNumber) {
     // densable 2.1.233 #1: provider-aware fetch refs (NEr/Hod/Oxr).
     // gitlab → merge-requests only; github → pull only; other → [pull, mr].
     const fetchSpecs = await resolvePrFetchSpecs(repoRoot, options.prNumber)
@@ -217,8 +225,11 @@ export async function getOrCreateWorktree(
     // the user can pull in the worktree if they want latest.
     // resolveRef reads the loose/packed ref directly; when it succeeds we
     // already have the SHA, so the later rev-parse is skipped entirely.
+    // Official 2.1.334 (#429): resolve default branch for `repoRoot` (not
+    // process.cwd()) so moving into another repository or using `--worktree`
+    // in a bare repo whose default branch isn't `main` starts from the right branch.
     const [defaultBranch, gitDir] = await Promise.all([
-      getDefaultBranch(),
+      getDefaultBranchForDir(repoRoot),
       resolveGitDir(repoRoot),
     ])
     const safeDefaultBranch =

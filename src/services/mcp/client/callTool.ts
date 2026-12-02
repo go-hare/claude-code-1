@@ -436,8 +436,10 @@ async function callMCPTool({
   const toolStartTime = Date.now()
   let progressInterval: NodeJS.Timeout | undefined
   let idleTimeoutId: NodeJS.Timeout | undefined
+  let answerStreamEndTimer: NodeJS.Timeout | undefined
   let armIdleWatchdog: (() => void) | undefined
   // Official S={armedAt:0} registered on transportErrorState for mid-call drop.
+  const trackedRequests = new Map<string, 'sent' | 'taken'>()
   const callWatchdog: McpCallWatchdog = { armedAt: 0, openQuestions: 0 }
   const transportState = transportErrorState
   transportState?.activeCallWatchdogs.add(callWatchdog)
@@ -445,6 +447,49 @@ async function callMCPTool({
   const transportDropPromise = new Promise<never>((_, reject) => {
     rejectTransportDrop = reject
   })
+  // Official 2.1.333 (#201) `chunk-qr1speva.js @317159`: when an HTTP MCP
+  // server without a GET stream closes a POST response stream without an
+  // answer, fail after Mmd (1000ms) instead of hanging up to 5 minutes.
+  callWatchdog.requestSent = requestId => {
+    trackedRequests.set(String(requestId), 'sent')
+  }
+  callWatchdog.requestTaken = requestId => {
+    const key = String(requestId)
+    if (trackedRequests.has(key)) trackedRequests.set(key, 'taken')
+  }
+  callWatchdog.requestAnswered = requestId => {
+    trackedRequests.delete(String(requestId))
+  }
+  callWatchdog.requestNotRun = requestId => {
+    trackedRequests.delete(String(requestId))
+  }
+  const isRequestStillPending = (requestId: string | number): boolean =>
+    trackedRequests.has(String(requestId)) &&
+    (transportState === undefined ||
+      transportState.activeCallWatchdogs.has(callWatchdog))
+  callWatchdog.answerStreamEnded = (requestId, isStillOpen) => {
+    if (!isRequestStillPending(requestId)) return
+    if (answerStreamEndTimer) clearTimeout(answerStreamEndTimer)
+    answerStreamEndTimer = setTimeout(() => {
+      if (!isRequestStillPending(requestId) || isStillOpen?.()) return
+      logMCPDebug(
+        name,
+        `Tool '${tool}' aborting: its answer stream ended with no answer`,
+      )
+      rejectTransportDrop?.(
+        Object.assign(
+          new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
+            `MCP server "${name}": the answer stream for tool "${tool}" ended with no answer`,
+            'MCP answer stream ended mid-call',
+          ),
+          {
+            code: MCP_ANSWER_STREAM_ENDED_CODE,
+            mcpErrorSource: 'downstream_unreachable',
+          },
+        ),
+      )
+    }, MCP_ANSWER_STREAM_ENDED_GRACE_MS)
+  }
 
   try {
     logMCPDebug(name, `Calling MCP tool: ${tool}`)
@@ -785,6 +830,25 @@ async function callMCPTool({
     if (progressInterval !== undefined) {
       clearInterval(progressInterval)
     }
+    if (answerStreamEndTimer !== undefined) {
+      clearTimeout(answerStreamEndTimer)
+    }
     transportState?.activeCallWatchdogs.delete(callWatchdog)
   }
+}
+
+/** Official 2.1.333 (#201) `fCd` in `chunk-1kjhz24k.js`. */
+export const MCP_ANSWER_STREAM_ENDED_CODE = 'mcp_answer_stream_ended'
+/** Official 2.1.333 (#201) `Mmd = 1000` in `chunk-msxv5eky.js`. */
+export const MCP_ANSWER_STREAM_ENDED_GRACE_MS = 1000
+/** Official 2.1.333 (#201) `JCt` in `chunk-1kjhz24k.js`. */
+export const MCP_UNKNOWN_OUTCOME_SUFFIX =
+  'The outcome is unknown: the call may have finished, may still be running, or may never have started. Check what it did before you repeat it.'
+
+/** Official 2.1.333 (#201) `B9r(serverName, toolName)` in `chunk-msxv5eky.js`. */
+export function formatMcpServerNeverAnsweredError(
+  serverName: string,
+  toolName: string,
+): string {
+  return `MCP server "${serverName}" never answered tool "${toolName}". ${MCP_UNKNOWN_OUTCOME_SUFFIX}`
 }

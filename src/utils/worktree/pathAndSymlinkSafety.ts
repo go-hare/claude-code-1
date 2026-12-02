@@ -833,7 +833,59 @@ async function readWorktreeIncludeFileSafe(
   }
 }
 
-async function copyWorktreeIncludeFiles(
+const NON_ASCII_RE = /[\u0080-\uffff]/
+const NON_ASCII_WHITESPACE_RE = /(?![\0-\x7f])\s/
+
+function isValidUtf8Bytes(buf: Buffer): boolean {
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(buf)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Official 2.1.334 (#468 `n0n` in `chunk-gd6s5pqh.js`): list gitignored files
+ * with `-c core.quotePath=false` so filenames containing non-ASCII characters
+ * are not octal-escaped by git and silently skipped by `.worktreeinclude`.
+ */
+export async function listWorktreeIncludeGitignoredEntries(
+  repoRoot: string,
+  extraArgs: string[] = [],
+): Promise<string[]> {
+  const res = await execFileNoThrowWithCwd(
+    gitExe(),
+    [
+      '-c',
+      'core.quotePath=false',
+      'ls-files',
+      '--others',
+      '--ignored',
+      '--exclude-standard',
+      ...extraArgs,
+    ],
+    { cwd: repoRoot, env: gitWorktreeEnv() },
+  )
+  if (res.code !== 0 || !res.stdout) {
+    return []
+  }
+  const out: string[] = []
+  for (const line of res.stdout.split('\n')) {
+    if (!line) continue
+    if (NON_ASCII_RE.test(line)) {
+      const buf = Buffer.from(line, 'utf8')
+      if (isValidUtf8Bytes(buf)) {
+        out.push(line)
+      }
+    } else {
+      out.push(line)
+    }
+  }
+  return out
+}
+
+export async function copyWorktreeIncludeFiles(
   repoRoot: string,
   worktreePath: string,
   realRepoRoot: string,
@@ -860,25 +912,76 @@ async function copyWorktreeIncludeFiles(
 
   // Single pass with --directory: collapses fully-gitignored dirs (node_modules/,
   // .turbo/, etc.) into single entries instead of listing every file inside.
-  // In a large repo this cuts ~500k entries/~7s down to ~hundreds of entries/~100ms.
-  const gitignored = await execFileNoThrowWithCwd(
-    gitExe(),
-    ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory'],
-    { cwd: repoRoot, env: gitWorktreeEnv() },
-  )
-  if (gitignored.code !== 0 || !gitignored.stdout.trim()) {
+  // Official 2.1.334 (#468): pass `-c core.quotePath=false` so non-ASCII
+  // filenames aren't octal-escaped and skipped.
+  const entries = await listWorktreeIncludeGitignoredEntries(repoRoot, [
+    '--directory',
+  ])
+  if (entries.length === 0) {
     return []
   }
 
-  const entries = gitignored.stdout.trim().split('\n').filter(Boolean)
-  // Official 2.1.207: only compilable patterns enter `ignore()` (bad bracket
-  // globs etc. are dropped with a warn rather than throwing).
+  // Official 2.1.207 + 2.1.334 (#468 `dJr`): match against both raw patterns
+  // and NFC-normalized patterns for macOS NFD / NFC non-ASCII filenames.
   const matcher = ignore().add(patterns)
+  const nfcPatterns = filterCompilableIgnorePatterns(
+    includeContent
+      .normalize('NFC')
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(line => line.length > 0 && !line.startsWith('#')),
+    'worktreeinclude',
+  )
+  let nfcMatcher: ReturnType<typeof ignore> | undefined
+  const getNfcMatcher = () => {
+    nfcMatcher ??= ignore().add(nfcPatterns)
+    return nfcMatcher
+  }
+  const hasReplacementChar = includeContent.includes('\uFFFD')
+  let quotePathExplicitlyFalse: Promise<boolean> | undefined
+  const isQuotePathExplicitlyFalse = () => {
+    quotePathExplicitlyFalse ??= execFileNoThrowWithCwd(
+      gitExe(),
+      ['config', '--bool', '--get', 'core.quotePath'],
+      { cwd: repoRoot, env: gitWorktreeEnv() },
+    ).then(r => r.code === 0 && r.stdout.trim() === 'false')
+    return quotePathExplicitlyFalse
+  }
+  const matchWorktreeIncludeEntries = async (
+    candidates: string[],
+    hasPathspecColon = false,
+  ): Promise<string[]> => {
+    const matched: string[] = []
+    for (const candidate of candidates) {
+      const rawMatches = matcher.ignores(candidate)
+      if (!NON_ASCII_RE.test(candidate)) {
+        if (rawMatches) matched.push(candidate)
+        continue
+      }
+      const nfcMatches =
+        !hasReplacementChar &&
+        !NON_ASCII_WHITESPACE_RE.test(candidate) &&
+        getNfcMatcher().ignores(candidate.normalize('NFC'))
+      if (
+        (rawMatches && nfcMatches) ||
+        (nfcMatches && !hasReplacementChar) ||
+        (rawMatches &&
+          !hasPathspecColon &&
+          !candidate.startsWith('\uFEFF') &&
+          (await isQuotePathExplicitlyFalse()))
+      ) {
+        matched.push(candidate)
+      }
+    }
+    return matched
+  }
 
   // --directory emits collapsed dirs with a trailing slash; everything else is
   // an individual file.
   const collapsedDirs = entries.filter(e => e.endsWith('/'))
-  const files = entries.filter(e => !e.endsWith('/') && matcher.ignores(e))
+  const files = await matchWorktreeIncludeEntries(
+    entries.filter(e => !e.endsWith('/')),
+  )
 
   // Edge case: a .worktreeinclude pattern targets a path inside a collapsed dir
   // (e.g. pattern `config/secrets/api.key` when all of `config/secrets/` is
@@ -890,23 +993,17 @@ async function copyWorktreeIncludeFiles(
     shouldExpandCollapsedWorktreeIncludeDir(dir, patterns, matcher),
   )
   if (dirsToExpand.length > 0) {
-    const expanded = await execFileNoThrowWithCwd(
-      gitExe(),
-      [
-        'ls-files',
-        '--others',
-        '--ignored',
-        '--exclude-standard',
-        '--',
-        ...dirsToExpand,
-      ],
-      { cwd: repoRoot, env: gitWorktreeEnv() },
+    const expandedEntries = await listWorktreeIncludeGitignoredEntries(
+      repoRoot,
+      ['--', ...dirsToExpand],
     )
-    if (expanded.code === 0 && expanded.stdout.trim()) {
-      for (const f of expanded.stdout.trim().split('\n').filter(Boolean)) {
-        if (matcher.ignores(f)) {
-          files.push(f)
-        }
+    if (expandedEntries.length > 0) {
+      const expandedMatched = await matchWorktreeIncludeEntries(
+        expandedEntries,
+        dirsToExpand.some(d => d.startsWith(':')),
+      )
+      for (const f of expandedMatched) {
+        files.push(f)
       }
     }
   }

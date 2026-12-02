@@ -487,7 +487,19 @@ async function maybePersistLargeToolResult(
   // boundary. Several tools can legitimately produce empty output (silent-success
   // shell commands, MCP servers returning content:[], REPL statements, etc.).
   // Inject a short marker so the model always has something to react to.
+  //
+  // Official 2.1.333 (#255): if the tool_result is already an error/skipped
+  // sentinel (e.g. a read-only MCP tool call skipped after a late permission
+  // answer in a cloud session), do NOT replace empty content with
+  // "(<tool> completed with no output)" — that misleads Claude into reporting
+  // that the tool ran and returned nothing.
   if (isToolResultContentEmpty(content)) {
+    if (toolResultBlock.is_error === true) {
+      return {
+        ...toolResultBlock,
+        content: `(${toolName} was not run)`,
+      }
+    }
     logEvent('tengu_tool_empty_result', {
       toolName: sanitizeToolNameForAnalytics(toolName),
     })

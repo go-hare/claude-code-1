@@ -45,6 +45,7 @@ import {
   checkBlockWritesOutsideWorkingDirectories,
   checkWritePermissionForTool,
 } from 'src/utils/permissions/filesystem.js'
+import { refuseCoworkMountPathWrite } from 'src/utils/filePersistence/filePersistence.js'
 import type { PermissionDecision } from 'src/utils/permissions/PermissionResult.js'
 import { jsonParse, jsonStringify } from 'src/utils/slowOperations.js'
 import { NOTEBOOK_EDIT_TOOL_NAME } from './constants.js'
@@ -393,6 +394,13 @@ export const NotebookEditTool = buildTool({
         cell_id,
         edit_mode = 'replace',
       }) {
+        // Official 2.1.333 (#274 `syn`): refuse Cowork connected-folder mount paths
+        const coworkMountRefusal = refuseCoworkMountPathWrite(
+          NOTEBOOK_EDIT_TOOL_NAME,
+          'notebook_path',
+          notebook_path,
+        )
+        if (coworkMountRefusal) return coworkMountRefusal
         const fullPath = expandPath(notebook_path, deps.cwd?.())
 
         // densable 2.1.217 #5 hsr — bg / worktree isolation containment (errorCode 12)
@@ -564,6 +572,8 @@ export const NotebookEditTool = buildTool({
               updateFileHistoryState,
               fullPath,
               parentMessage.uuid,
+              // Official 2.1.333 (#216): NotebookEdit edits an existing notebook, never creates a missing file.
+              false,
             )
           }
 

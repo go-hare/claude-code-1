@@ -347,6 +347,15 @@ export type McpJsonConfig = z.infer<ReturnType<typeof McpJsonConfigSchema>>
 export type McpCallWatchdog = {
   armedAt: number
   openQuestions?: number
+  /** Official 2.1.333 (#201) `Fe`: per-call JSON-RPC request tracking. */
+  requestSent?: (requestId: string | number) => void
+  requestTaken?: (requestId: string | number) => void
+  requestAnswered?: (requestId: string | number) => void
+  requestNotRun?: (requestId: string | number) => void
+  answerStreamEnded?: (
+    requestId: string | number,
+    isStillOpen?: () => boolean,
+  ) => void
 }
 
 export type McpTransportErrorState = {

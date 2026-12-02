@@ -1685,7 +1685,11 @@ const SDKUserMessageContentSchema = lazySchema(() =>
 
 export const SDKUserMessageSchema = lazySchema(() =>
   SDKUserMessageContentSchema().extend({
-    uuid: UUIDPlaceholder().optional(),
+    // Official 2.1.334 (#499): accept `uuid: null` as absent.
+    uuid: z.preprocess(
+      val => (val === null ? undefined : val),
+      UUIDPlaceholder().optional(),
+    ),
     session_id: z.string().optional(),
   }),
 )

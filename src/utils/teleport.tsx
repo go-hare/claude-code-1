@@ -1214,6 +1214,12 @@ export async function teleportToRemote(options: {
    */
   githubPr?: { owner: string; repo: string; number: number };
   /**
+   * Official 2.1.333 #276: progress callback fired with `{ kind: 'request_sent' }`
+   * immediately before the `/v1/sessions` POST is dispatched so callers can warn
+   * on abort that the cloud session may have started anyway.
+   */
+  onProgress?: (event: { kind: 'request_sent' }) => void;
+  /**
    * Identifies which command/flow originated this teleport. CCR backend
    * uses this for routing/observability. Known values: 'autofix_pr',
    * 'ultrareview'. Pass-through field — not interpreted
@@ -2001,6 +2007,9 @@ export async function teleportToRemote(options: {
 
     logForDebugging(`Creating session with payload: ${jsonStringify(requestBody, null, 2)}`);
 
+    if (!signal.aborted) {
+      options.onProgress?.({ kind: 'request_sent' });
+    }
     const response = await axios.post(url, requestBody, {
       headers,
       signal,

@@ -115,9 +115,55 @@ import {
 } from './hostState.js'
 import {
   type McpTransportBuildState,
+  StdoutOverflowError,
   buildInitialMcpTransport,
   recreateMcpTransportForPinnedLegacy,
 } from './connectTransports.js'
+
+/**
+ * Official 2.1.332 (#19) `chunk-qr1speva.js @220650`:
+ * Guard SSE transports after an `SseError` so:
+ *  - If the event stream reconnects on a different `_endpoint`, close the
+ *    transport (`event stream lost`) so the next call cleanly reconnects.
+ *  - If `error.code !== undefined` (server rejected the reconnect or stream
+ *    failed with an HTTP status), immediately close (`event stream lost`).
+ */
+export function handleSseErrorEndpointGuard(opts: {
+  transportType: string
+  transport: unknown
+  error: Error
+  onEventStreamLost: (reason: string) => void
+}): boolean {
+  if (opts.transportType === 'sse-ide') return false
+  const isSseErr =
+    opts.error instanceof SseError || opts.error.name === 'SseError'
+  if (!isSseErr) return false
+  let triggered = false
+  if (
+    opts.transport !== undefined &&
+    opts.transport !== null &&
+    typeof opts.transport === 'object'
+  ) {
+    const initialEndpoint = Reflect.get(opts.transport, '_endpoint')
+    Object.defineProperty(opts.transport, '_endpoint', {
+      configurable: true,
+      get: () => initialEndpoint,
+      set: (next: unknown) => {
+        if (String(next) !== String(initialEndpoint)) {
+          opts.onEventStreamLost('event stream lost')
+        }
+      },
+    })
+  }
+  if (
+    'code' in opts.error &&
+    (opts.error as { code?: unknown }).code !== undefined
+  ) {
+    opts.onEventStreamLost('event stream lost')
+    triggered = true
+  }
+  return triggered
+}
 
 /**
  * TODO (ollie): The memoization here increases complexity by a lot, and im not sure it really improves performance
@@ -910,6 +956,11 @@ export async function connectToServerImpl(
     // onerror again before the close chain completes.
     let hasTriggeredClose = false
 
+    // Official 2.1.334 (#475): declare cleanupUnregister before client.onclose
+    // so dropped connections unregister their process-exit cleanup closure and
+    // do not leak memory on each disconnect/reconnect cycle.
+    let cleanupUnregister: (() => void) | undefined
+
     // client.close() → transport.close() → transport.onclose → SDK's _onclose():
     // rejects all pending request handlers (so hung callTool() promises fail with
     // McpError -32000 "Connection closed") and then invokes our client.onclose
@@ -919,15 +970,108 @@ export async function connectToServerImpl(
     const closeTransportAndRejectPending = (reason: string) => {
       if (hasTriggeredClose) return
       hasTriggeredClose = true
+      transportErrorState.closeReason = reason
       logMCPDebug(name, `Closing transport (${reason})`)
       void client.close().catch(e => {
         logMCPDebug(name, `Error during close: ${errorMessage(e)}`)
       })
     }
 
+    // Official 2.1.333 (#201) `chunk-qr1speva.js @222947`: wrap HTTP transport
+    // `send` and `onmessage` to forward `onRequestStreamEnd` into active tool
+    // call watchdogs so closed response streams without a GET stream fail fast
+    // instead of hanging up to 5 minutes.
+    if (
+      (serverRef.type === 'http' || serverRef.type === 'claudeai-proxy') &&
+      client.transport
+    ) {
+      const boundTransport = client.transport as Transport & {
+        send: (
+          message: unknown,
+          options?: Record<string, unknown>,
+        ) => Promise<void>
+      }
+      const origSend = boundTransport.send.bind(boundTransport)
+      boundTransport.send = async (message, sendOpts) => {
+        const msgObj =
+          message && typeof message === 'object'
+            ? (message as { id?: string | number; method?: unknown })
+            : undefined
+        const reqId =
+          msgObj?.id !== undefined && msgObj?.method === 'tools/call'
+            ? msgObj.id
+            : undefined
+        if (reqId === undefined) {
+          return origSend(message, sendOpts)
+        }
+        const activeWatchdogs = [...transportErrorState.activeCallWatchdogs]
+        for (const wd of activeWatchdogs) {
+          wd.requestSent?.(reqId)
+        }
+        const origOnRequestStreamEnd =
+          sendOpts && typeof sendOpts.onRequestStreamEnd === 'function'
+            ? (sendOpts.onRequestStreamEnd as () => void)
+            : undefined
+        try {
+          await origSend(message, {
+            ...sendOpts,
+            onRequestStreamEnd: () => {
+              origOnRequestStreamEnd?.()
+              for (const wd of transportErrorState.activeCallWatchdogs) {
+                wd.answerStreamEnded?.(reqId)
+              }
+            },
+          })
+          for (const wd of activeWatchdogs) {
+            wd.requestTaken?.(reqId)
+          }
+        } catch (sendErr) {
+          for (const wd of activeWatchdogs) {
+            wd.requestNotRun?.(reqId)
+          }
+          throw sendErr
+        }
+      }
+      const origOnMessage = boundTransport.onmessage
+      boundTransport.onmessage = (msg, extra) => {
+        if (transportErrorState.consecutiveErrors !== 0) {
+          transportErrorState.consecutiveErrors = 0
+        }
+        if (
+          msg &&
+          typeof msg === 'object' &&
+          'id' in msg &&
+          !('method' in msg) &&
+          (msg as { id?: string | number }).id !== undefined
+        ) {
+          const answeredId = (msg as { id: string | number }).id
+          for (const wd of transportErrorState.activeCallWatchdogs) {
+            wd.requestAnswered?.(answeredId)
+          }
+        }
+        origOnMessage?.(msg, extra)
+      }
+    }
+
     // Enhanced error handler with detailed logging
     client.onerror = (error: Error) => {
       const transportType = serverRef.type || 'stdio'
+      if (transportType === 'stdio' && error instanceof StdoutOverflowError) {
+        logMCPError(name, error.message)
+        hasErrorOccurred = true
+        closeTransportAndRejectPending('stdout overflow')
+        if (originalOnerror) {
+          originalOnerror(error)
+        }
+        return
+      }
+      // Official 2.1.332 (#19): trap SSE endpoint change or coded SseError
+      handleSseErrorEndpointGuard({
+        transportType,
+        transport: client.transport,
+        error,
+        onEventStreamLost: closeTransportAndRejectPending,
+      })
       if (
         (transportType === 'sse' ||
           transportType === 'http' ||
@@ -1069,6 +1213,11 @@ export async function connectToServerImpl(
 
       // Clear the memoization cache so next operation reconnects
       const key = getServerCacheKey(name, serverRef)
+
+      // Official 2.1.334 (#475) `chunk-qr1speva.js @224172`: release liveClient
+      // and process-exit cleanup handler on close so reconnects do not leak memory.
+      hostState.liveMcpClients.delete(client)
+      cleanupUnregister?.()
 
       // Also clear fetch caches (keyed by server name). Reconnection
       // creates a new connection object; without clearing, the next
@@ -1254,7 +1403,7 @@ export async function connectToServerImpl(
 
     // Register cleanup for all transport types - even network transports might need cleanup
     // This ensures all MCP servers get properly terminated, not just stdio ones
-    const cleanupUnregister = registerCleanup(cleanup)
+    cleanupUnregister = registerCleanup(cleanup)
 
     // Create the wrapped cleanup that includes unregistering
     const wrappedCleanup = async () => {

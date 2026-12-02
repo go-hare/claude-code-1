@@ -61,6 +61,7 @@ import {
   matchingRuleForInput,
   matchesPathRule,
 } from 'src/utils/permissions/filesystem.js'
+import { refuseCoworkMountPathWrite } from 'src/utils/filePersistence/filePersistence.js'
 import type { PermissionDecision } from 'src/utils/permissions/PermissionResult.js'
 import { FILE_UNEXPECTEDLY_MODIFIED_ERROR } from '../FileEditTool/constants.js'
 import { gitDiffSchema, hunkSchema } from '../FileEditTool/types.js'
@@ -431,6 +432,13 @@ export const FileWriteTool = buildTool({
           FILE_WRITE_TOOL_NAME,
         )
         if (hostRefusal) return { ...hostRefusal, errorCode: 14 }
+        // Official 2.1.333 (#274 `syn`): refuse Cowork connected-folder mount paths
+        const coworkMountRefusal = refuseCoworkMountPathWrite(
+          FILE_WRITE_TOOL_NAME,
+          'file_path',
+          file_path,
+        )
+        if (coworkMountRefusal) return coworkMountRefusal
         const fullFilePath = expandPath(file_path, deps.cwd?.())
 
         // Official 2.1.326 #307 / #309: refuse writes to Claude sign-in files or

@@ -975,6 +975,13 @@ export async function initEnvLessBridgeCore(
   // Defensive dedup for re-delivered inbound prompts (seq-num negotiation
   // edge cases, server history replay after transport swap).
   const recentInboundUUIDs = new BoundedUUIDSet(cfg.uuid_dedup_buffer_size)
+  // Official 2.1.333 #225: deduplicate replayed interrupt control_requests across reconnects.
+  const seenInterruptRequestIds = new BoundedUUIDSet(cfg.uuid_dedup_buffer_size)
+  // Official 2.1.333 #225 (`ds` / `tl = 20000`): backoff when SSE keeps rejecting fresh credentials
+  // with 401 before delivering any frame, preventing a tight CPU spin.
+  let consecutiveEmpty401s = 0
+  let seenFrameOnCurrentTransport = false
+  const EMPTY_401_BACKOFF_CAP_MS = 20_000
 
   // FlushGate: queue live writes while the history flush POST is in flight,
   // so the server receives [history..., live...] in order.
@@ -1276,6 +1283,8 @@ export async function initEnvLessBridgeCore(
     })
 
     transport.setOnData((data: string) => {
+      seenFrameOnCurrentTransport = true
+      consecutiveEmpty401s = 0
       handleIngressMessage(
         data,
         recentPostedUUIDs,
@@ -1310,6 +1319,7 @@ export async function initEnvLessBridgeCore(
                   getBridgeInitializeCommands(params.getInitializeCommands!())
               : undefined,
             outboundOnly,
+            seenInterruptRequestIds,
           }),
       )
     })
@@ -1495,6 +1505,10 @@ export async function initEnvLessBridgeCore(
     // no-ops (closed uploader after 409) → permanent silent message loss.
     flushGate.start()
     try {
+      if (seenFrameOnCurrentTransport) {
+        consecutiveEmpty401s = 0
+      }
+      seenFrameOnCurrentTransport = false
       const seq = transport.getLastSequenceNum()
       // Invalidate old onClose callbacks before close (sse.close may not fire
       // onClose, but epoch-mismatch / hybrid paths can). Stale gen → ignore.
@@ -1590,6 +1604,30 @@ export async function initEnvLessBridgeCore(
     const startedAt = Date.now()
     let remintAttempts = 0
     try {
+      // Official 2.1.333 #225 (`ds` / `tl = 20000`): if SSE keeps returning 401
+      // without delivering any frame, back off before re-minting again to avoid
+      // a 100% CPU spin loop.
+      if (
+        code === 401 &&
+        !seenFrameOnCurrentTransport &&
+        ++consecutiveEmpty401s > 1
+      ) {
+        onStateChange?.('reconnecting', 'Connection refused again — retrying')
+        const backoffMs = Math.min(
+          oauthAdoptBackoffMs(
+            consecutiveEmpty401s - 1,
+            cfg.oauth_retry_base_delay_ms,
+            cfg.init_retry_jitter_fraction,
+          ),
+          EMPTY_401_BACKOFF_CAP_MS,
+        )
+        await sleep(backoffMs)
+        if (tornDown || recoveryFlight.state.activeGen !== flightGen) return
+        if (isTeleportedSessionId(sessionId)) {
+          if (!tornDown) onStateChange?.('failed', SESSION_TELEPORTED_DETAIL)
+          return
+        }
+      }
       if (delayMs !== undefined && delayMs > 0) {
         await sleep(delayMs)
         if (tornDown || recoveryFlight.state.activeGen !== flightGen) return

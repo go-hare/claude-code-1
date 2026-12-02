@@ -1661,7 +1661,8 @@ export async function gracefulShutdown(
   // headroom is not truncated by a fixed 5s; failsafe body drains 500ms
   // unscaled before forceExit (scaleBudgetToQueue:false).
   // Local also keeps sessionEndHooks budget: max(5s, hooks+3.5s, drain+1.5s).
-  const drainBudgetMs = getStdoutDrainBudgetMs()
+  const isCleanExit = exitCode === 0
+  const drainBudgetMs = getStdoutDrainBudgetMs(undefined, isCleanExit)
   const FAILSAFE_DRAIN_HEADROOM_MS = 1500 // densable P8y
   const baseFailsafeMs = Math.max(
     5000,
@@ -1914,7 +1915,7 @@ export async function gracefulShutdown(
   // stream-json queue depth so large result payloads are not truncated
   // by a fixed 2s budget (2.1.214 #19).
   try {
-    await drainStdoutBeforeExit()
+    await drainStdoutBeforeExit(undefined, { isCleanExit })
   } catch {
     // drain never throws by design; belt-and-suspenders
   }

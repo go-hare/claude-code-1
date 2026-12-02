@@ -32,6 +32,7 @@ import {
   type AutofixPhase,
   AutofixProgress,
   formatAutofixCancelMessage,
+  formatAutofixMaybeStartedMessage,
   formatAutofixStopFailedMessage,
 } from './AutofixProgress.js'
 import { createAutofixTeammate } from './inProcessAgent.js'
@@ -394,7 +395,10 @@ If no fix was needed, omit <commits-pushed> and <files-changed> and explain in <
     // 4.8 teleport — wire BOTH onBundleFail and onCreateFail so HTTP-layer
     // failures (4xx/5xx, expired token, invalid PR ref) reach the user with
     // the upstream message instead of the generic fallback.
+    // Official 2.1.333 #276: track whether the create request was sent so an
+    // Esc cancel during spawning warns that the session may have started anyway.
     let teleportFailMsg: string | undefined
+    let requestSent = false
     const captureFailMsg = (msg: string) => {
       teleportFailMsg = msg
     }
@@ -412,10 +416,18 @@ If no fix was needed, omit <commits-pushed> and <files-changed> and explain in <
         githubPr: { owner, repo, number: prNumber },
         onBundleFail: captureFailMsg,
         onCreateFail: captureFailMsg,
+        onProgress({ kind }) {
+          if (kind === 'request_sent') requestSent = true
+        },
       })
     } catch (teleErr: unknown) {
       clearActiveMonitor(teammate.taskId)
-      if (cancelController.isCancelled()) return null
+      if (cancelController.isCancelled()) {
+        if (requestSent) {
+          wireLateStopFailure(context)(formatAutofixMaybeStartedMessage(target))
+        }
+        return null
+      }
       const teleMsg =
         teleErr instanceof Error ? teleErr.message : String(teleErr)
       const msg = makeErrorText(
@@ -430,7 +442,12 @@ If no fix was needed, omit <commits-pushed> and <files-changed> and explain in <
 
     if (!session) {
       clearActiveMonitor(teammate.taskId)
-      if (cancelController.isCancelled()) return null
+      if (cancelController.isCancelled()) {
+        if (requestSent) {
+          wireLateStopFailure(context)(formatAutofixMaybeStartedMessage(target))
+        }
+        return null
+      }
       const msg = makeErrorText(
         teleportFailMsg ?? 'remote session creation failed.',
         'session_create_failed',
@@ -478,10 +495,10 @@ If no fix was needed, omit <commits-pushed> and <files-changed> and explain in <
       try {
         const stopped = await archiveRemoteSession(session.id)
         if (!stopped) {
-          stopFailureNote = ` A cloud session had already started and Claude Code couldn't stop it, so it may still work on the PR. Stop it here: ${getRemoteTaskSessionUrl(session.id)}`
+          stopFailureNote = ` ${formatAutofixStopFailedMessage(getRemoteTaskSessionUrl(session.id))}`
         }
       } catch {
-        stopFailureNote = ` A cloud session had already started and Claude Code couldn't stop it, so it may still work on the PR. Stop it here: ${getRemoteTaskSessionUrl(session.id)}`
+        stopFailureNote = ` ${formatAutofixStopFailedMessage(getRemoteTaskSessionUrl(session.id))}`
       }
       const msg = makeErrorText(
         `task registration failed: ${regMsg}.${stopFailureNote}`,
@@ -626,10 +643,9 @@ export const callAutofixPr: LocalJSXCommandCall = async (
           return null
         }
         const sessionUrl = getRemoteTaskSessionUrl(m.sessionId)
-        onDone(
-          `A cloud session had already started and Claude Code couldn't stop it, so it may still work on the PR. Stop it here: ${sessionUrl}`,
-          { display: 'system' },
-        )
+        onDone(formatAutofixStopFailedMessage(sessionUrl), {
+          display: 'system',
+        })
         return null
       }
       onDone(`Stopped local monitoring of ${m.repo}#${m.prNumber}.`, {

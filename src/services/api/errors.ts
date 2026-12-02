@@ -454,10 +454,46 @@ const DOCUMENT_REJECTION_HINTS = [
   'maximum of',
 ]
 
+/**
+ * Official 2.1.333 (#269 `xMe`): sanitize and cap an API 400 error reason
+ * before embedding it into a media-removal placeholder.
+ *
+ * Uses a line-anchored regex (`/^.../m`), linear trailing `"}` stripping (no
+ * backtracking `/["}]+\s*$/`), and a 200-char cap so a gateway 400 error that
+ * quotes an entire multi-MB image/PDF request body never freezes the event loop
+ * or bloats the conversation.
+ */
+export function formatMediaRemovedReasonText(reasonText: string): string {
+  // Scan only a bounded prefix for the path prefix and reason snippet so a
+  // multi-MB gateway error quoting the whole base64 payload cannot stall.
+  const bounded =
+    reasonText.length > 8192 ? reasonText.slice(0, 8192) : reasonText
+  const strippedPrefix = bounded.replace(
+    /^.*messages[.[]\d+[\].]+content[.[]\d+[\].]+\S*:?\s*/m,
+    '',
+  )
+  let end = strippedPrefix.trimEnd().length
+  while (
+    end > 0 &&
+    (strippedPrefix[end - 1] === '"' || strippedPrefix[end - 1] === '}')
+  ) {
+    end--
+  }
+  const normalized = strippedPrefix.slice(0, end).replace(/\s+/g, ' ').trim()
+  return normalized.length > 200
+    ? `${normalized.slice(0, 199)}\u2026`
+    : normalized
+}
+
 export function parseMediaErrorLocation(
   errorMessage: string,
 ): MediaErrorLocation | undefined {
-  const match = errorMessage.match(
+  // Official 2.1.333 (#269): bound error.message scanning so a gateway 400
+  // error quoting an entire multi-MB image/PDF request back does not freeze
+  // regex/toLowerCase processing.
+  const bounded =
+    errorMessage.length > 16_384 ? errorMessage.slice(0, 16_384) : errorMessage
+  const match = bounded.match(
     /messages[.[](\d+)[\].]+content[.[](\d+)[\].]+(?:tool_result[.[]content[.[](\d+)[\].]+)?(image|document|pdf)/i,
   )
   if (match) {
@@ -468,7 +504,7 @@ export function parseMediaErrorLocation(
       kind: match[4]!.toLowerCase() === 'image' ? 'image' : 'document',
     }
   }
-  const lower = errorMessage.toLowerCase()
+  const lower = bounded.toLowerCase()
   if (IMAGE_REJECTION_HINTS.some(h => lower.includes(h))) {
     return { kind: 'image' }
   }
@@ -499,8 +535,11 @@ export function stripTargetedMediaBlock<T extends Message>(
   }
 
   const label = loc.kind === 'document' ? 'PDF document' : 'image'
-  const replacementText = reasonText
-    ? `[${label} removed because the API rejected it: ${reasonText}]`
+  const sanitizedReason = reasonText
+    ? formatMediaRemovedReasonText(reasonText)
+    : ''
+  const replacementText = sanitizedReason
+    ? `[${label} removed because the API rejected it: ${sanitizedReason}]`
     : `[${label} removed because the API rejected it]`
   const replacement = { type: 'text' as const, text: replacementText }
 

@@ -8,6 +8,7 @@
 import type { Command as CommanderCommand } from '@commander-js/extra-typings'
 import { readFile, stat } from 'node:fs/promises'
 import { resolve } from 'node:path'
+import { stripUtf8Bom } from '../../utils/safeJson.js'
 import {
   type GatewayManagedPolicyEntry,
   validateClaudeAppsGatewayStartupConfig,
@@ -90,7 +91,7 @@ export async function validateGatewayConfigPath(
         error: `Gateway config path is not a file: ${resolvedPath}`,
       }
     }
-    const content = await readFile(resolvedPath, 'utf8')
+    const content = stripUtf8Bom(await readFile(resolvedPath, 'utf8'))
     if (content.trim().length === 0) {
       return {
         ok: false,

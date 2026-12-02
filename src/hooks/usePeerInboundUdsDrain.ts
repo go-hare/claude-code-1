@@ -24,10 +24,13 @@ import {
   buildHeldPeerMessageToast,
   buildPeerInboundHoldPreview,
   buildReleasedPeerMessagesToast,
+  formatPeerInboundExpiredNotice,
   resolvePeerInboundDialogTimeoutMs,
   shouldPromptPeerInboundApproval,
   UNIDENTIFIED_PEER_SESSION,
 } from '../utils/peerInboundHoldUi.js'
+import { isSettingSourceEnabled } from '../utils/settings/constants.js'
+import { updateSettingsForSource } from '../utils/settings/settings.js'
 import { jsonStringify } from '../utils/slowOperations.js'
 
 export type UsePeerInboundUdsDrainOptions = {
@@ -62,6 +65,9 @@ export function usePeerInboundUdsDrain(
       shouldHonorPeerFromMode,
       clearPeerInboundModeGetter,
       clearPeerInboundHoldBuffer,
+      getPeerInboundAlwaysDeliverScopeForMessage,
+      getPeerInboundCurrentModeClass,
+      setPeerInboundAlwaysDeliver,
     } =
       require('../utils/crossSessionInbound.js') as typeof import('../utils/crossSessionInbound.js')
     type PermissionModeClass =
@@ -130,6 +136,14 @@ export function usePeerInboundUdsDrain(
               }, timeoutMs)
             : null
 
+        const alwaysScope = getPeerInboundAlwaysDeliverScopeForMessage(
+          entry.message,
+        )
+        const alwaysConfig = {
+          scope: alwaysScope,
+          sessionClass: getPeerInboundCurrentModeClass(),
+        }
+        const settingInConfig = isSettingSourceEnabled('userSettings')
         const payload = {
           fromAddress:
             d.address === UNIDENTIFIED_PEER_SESSION ? undefined : d.address,
@@ -137,6 +151,8 @@ export function usePeerInboundUdsDrain(
           verifiedPeerPid: d.verifiedPeerPid,
           holdCause: cause,
           preview: d.dialogBody,
+          settingInConfig,
+          always: alwaysConfig,
         }
 
         // densable n(UOo, …, {signal, queueBehind:!0}).then → ctn
@@ -153,10 +169,19 @@ export function usePeerInboundUdsDrain(
             if (hold.superseded) return
             // gold: cancelled + expired → expire; cancelled → deny
             if (k.behavior === 'cancelled') {
-              resolveHeldPeerInboundMessage(
+              const outcome = resolveHeldPeerInboundMessage(
                 entry as HeldPeerInboundMessage,
                 hold.expired() ? 'expire' : 'deny',
               )
+              // Official 2.1.333 #155: emit notice when held message expires unanswered
+              if (hold.expired() && outcome === 'dropped') {
+                addNotification({
+                  key: `peer-inbound-expired-${Date.now()}`,
+                  text: formatPeerInboundExpiredNotice(),
+                  color: 'warning',
+                  priority: 'high',
+                })
+              }
               return
             }
             const outcome = resolveHeldPeerInboundMessage(
@@ -171,16 +196,55 @@ export function usePeerInboundUdsDrain(
                 color: 'warning',
                 priority: 'high',
               })
+              return
+            }
+            // Official 2.1.332 #3: apply "Always deliver" choice on approve
+            if (k.behavior !== 'approve' || outcome === 'gone') return
+            if (k.always === 'session') {
+              setPeerInboundAlwaysDeliver({
+                scope: alwaysConfig.scope,
+                madeIn: alwaysConfig.sessionClass,
+              })
+              addNotification({
+                key: `peer-inbound-always-session-${Date.now()}`,
+                text: `Always deliver is on for this session, for messages from ${alwaysConfig.scope === 'mine' ? 'any program running as you on this computer' : 'anyone'}. To turn it off, change "Always deliver in this session" in /config.`,
+                color: 'warning',
+                priority: 'high',
+              })
+            } else if (k.always === 'computer' && settingInConfig) {
+              const res = updateSettingsForSource('userSettings', {
+                crossSessionInbound: 'accept',
+              })
+              const saved = res.error === null
+              if (saved) {
+                releaseHeldPeerInboundMessages('policy-accepts')
+              }
+              addNotification({
+                key: `peer-inbound-always-computer-${Date.now()}`,
+                text: saved
+                  ? 'Always deliver is on for every session on this computer. To turn it off, change "Messages from your other sessions" in /config.'
+                  : "Couldn't save that setting, so later messages will still be held. Try again from /config.",
+                color: 'warning',
+                priority: 'high',
+              })
             }
           })
           .catch(() => {
             if (timer) clearTimeout(timer)
             controllers.delete(entry as object)
             if (hold.superseded) return
-            resolveHeldPeerInboundMessage(
+            const outcome = resolveHeldPeerInboundMessage(
               entry as HeldPeerInboundMessage,
               hold.expired() ? 'expire' : 'deny',
             )
+            if (hold.expired() && outcome === 'dropped') {
+              addNotification({
+                key: `peer-inbound-expired-${Date.now()}`,
+                text: formatPeerInboundExpiredNotice(),
+                color: 'warning',
+                priority: 'high',
+              })
+            }
           })
       },
       onReleased: (entries, reason) => {

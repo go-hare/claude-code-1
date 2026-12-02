@@ -39,15 +39,25 @@ describe('gold 2.1.289 RemoteTrigger analog', () => {
       await RemoteTriggerTool.checkPermissions(input, ctx('auto')),
     ).toEqual({
       behavior: 'passthrough',
-      message: 'Remote trigger management requires classifier review.',
+      message: 'Managing cloud scheduled tasks requires classifier review.',
     })
     expect(
       await RemoteTriggerTool.checkPermissions(input, ctx('default')),
-    ).toEqual({ behavior: 'allow', updatedInput: input })
+    ).toEqual({
+      behavior: 'ask',
+      message:
+        'Creating, changing or running a cloud scheduled task needs your approval: it runs Claude under your claude.ai account.',
+    })
+    expect(
+      await RemoteTriggerTool.checkPermissions(
+        { action: 'list' },
+        ctx('default'),
+      ),
+    ).toEqual({ behavior: 'allow', updatedInput: { action: 'list' } })
   })
 
-  test('searchHint is gold cloud-routines copy', () => {
-    expect(RemoteTriggerTool.searchHint).toContain('cloud agent routines')
+  test('searchHint is gold cloud scheduled tasks copy', () => {
+    expect(RemoteTriggerTool.searchHint).toContain('cloud scheduled tasks')
     expect(RemoteTriggerTool.searchHint).toContain('run history')
   })
 })

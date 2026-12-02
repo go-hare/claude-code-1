@@ -1,6 +1,10 @@
 import { randomUUID, type UUID } from 'crypto'
 import { mkdir, readFile, writeFile } from 'fs/promises'
-import { getOriginalCwd, getSessionId } from '../../bootstrap/state.js'
+import {
+  getMainThreadAgentType,
+  getOriginalCwd,
+  getSessionId,
+} from '../../bootstrap/state.js'
 import type { LocalJSXCommandContext } from '../../commands.js'
 import { logEvent } from '../../services/analytics/index.js'
 import type { LocalJSXCommandOnDone } from '../../types/command.js'
@@ -69,6 +73,7 @@ async function createFork(customTitle?: string): Promise<{
   sessionId: UUID
   title: string | undefined
   parentCustomTitle: string | undefined
+  agentSetting: string | undefined
   forkPath: string
   serializedMessages: SerializedMessage[]
   contentReplacementRecords: ContentReplacementEntry['replacements']
@@ -99,6 +104,7 @@ async function createFork(customTitle?: string): Promise<{
   const entries = parseJSONL<Entry>(transcriptContent)
 
   let parentCustomTitle: string | undefined
+  let parentAgentSetting: string | undefined
   for (const entry of entries) {
     if (
       entry.type === 'custom-title' &&
@@ -108,7 +114,19 @@ async function createFork(customTitle?: string): Promise<{
     ) {
       parentCustomTitle = entry.customTitle
     }
+    if (
+      entry.type === 'agent-setting' &&
+      'agentSetting' in entry &&
+      typeof entry.agentSetting === 'string' &&
+      entry.agentSetting.trim() !== ''
+    ) {
+      parentAgentSetting = entry.agentSetting
+    }
   }
+  // Official 2.1.334 (#461): preserve `--agent` setting across `/branch` so
+  // resuming the branched session keeps the active agent.
+  const effectiveAgentSetting =
+    getMainThreadAgentType() ?? parentAgentSetting ?? undefined
 
   // Filter to only main conversation messages (exclude sidechains and non-message entries)
   const mainConversationEntries = entries.filter(
@@ -234,6 +252,18 @@ async function createFork(customTitle?: string): Promise<{
     lines.push(jsonStringify(forkedReplacementEntry))
   }
 
+  // Official 2.1.334 (#461): persist agent-setting onto the branched session
+  // file so `--resume` / `/resume` restores the `--agent` that created it.
+  if (effectiveAgentSetting) {
+    lines.push(
+      jsonStringify({
+        type: 'agent-setting',
+        agentSetting: effectiveAgentSetting,
+        sessionId: forkSessionId,
+      }),
+    )
+  }
+
   // Write the fork session file
   await writeFile(forkSessionPath, lines.join('\n') + '\n', {
     encoding: 'utf8',
@@ -244,6 +274,7 @@ async function createFork(customTitle?: string): Promise<{
     sessionId: forkSessionId,
     title: customTitle,
     parentCustomTitle,
+    agentSetting: effectiveAgentSetting,
     forkPath: forkSessionPath,
     serializedMessages,
     contentReplacementRecords,
@@ -304,6 +335,7 @@ export async function call(
       sessionId,
       title,
       parentCustomTitle,
+      agentSetting,
       forkPath,
       serializedMessages,
       contentReplacementRecords,
@@ -339,6 +371,7 @@ export async function call(
       isSidechain: false,
       sessionId,
       customTitle: effectiveTitle,
+      ...(agentSetting !== undefined ? { agentSetting } : {}),
       contentReplacements: contentReplacementRecords,
       ...(fileHistorySnapshots.length > 0 ? { fileHistorySnapshots } : {}),
       forkedFromSessionId: originalSessionId,

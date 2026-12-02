@@ -318,17 +318,15 @@ export class RemoteIO extends StructuredIO {
     // Register for graceful shutdown cleanup
     registerCleanup(async () => this.close())
 
-    // If initial prompt is provided, send it through the input stream
+    // If initial prompt is provided, send it through the input stream.
+    // Official 2.1.334 (#452 `li` in `chunk-ar3kyfc6.js`): buffer chunks until
+    // newline (or a complete JSON object / max line budget) so a host message
+    // arriving in two parts does not get split with an artificial newline.
     if (initialPrompt) {
-      // Convert the initial prompt to the input stream format.
-      // Chunks from stdin may already contain trailing newlines, so strip
-      // them before appending our own to avoid double-newline issues that
-      // cause structuredIO to parse empty lines. String() handles both
-      // string chunks and Buffer objects from process.stdin.
       const stream = this.inputStream
       void (async () => {
-        for await (const chunk of initialPrompt) {
-          stream.write(String(chunk).replace(/\n$/, '') + '\n')
+        for await (const framed of frameRemoteStdinChunks(initialPrompt)) {
+          stream.write(framed + '\n')
         }
       })()
     }
@@ -417,6 +415,50 @@ export class RemoteIO extends StructuredIO {
     }
     this.transport.close()
     this.inputStream.end()
+  }
+}
+
+/** Official 2.1.334 (#452 `cDi` / `ui` / `li` in `chunk-ar3kyfc6.js`). */
+const REMOTE_STDIN_LINE_BUFFER_LIMIT = 4 * 1024 * 1024
+
+function looksLikeCompleteJsonObject(buf: string): boolean {
+  if (buf.length > 65536 || !buf.endsWith('}')) {
+    return false
+  }
+  try {
+    JSON.parse(buf)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Official 2.1.334 (#452 `li`): frame an async stream of raw stdin chunks into
+ * newline-delimited logical lines without prematurely splitting a single host
+ * JSON message that arrived in two parts.
+ */
+export async function* frameRemoteStdinChunks(
+  chunks: AsyncIterable<string | Buffer>,
+  maxBufferChars: number = REMOTE_STDIN_LINE_BUFFER_LIMIT,
+): AsyncGenerator<string> {
+  let buf = ''
+  for await (const raw of chunks) {
+    const chunk = String(raw)
+    const lastNl = chunk.lastIndexOf('\n')
+    if (lastNl === -1) {
+      buf += chunk
+    } else {
+      yield buf + chunk.slice(0, lastNl)
+      buf = chunk.slice(lastNl + 1)
+    }
+    if (buf.length > maxBufferChars || looksLikeCompleteJsonObject(buf)) {
+      yield buf
+      buf = ''
+    }
+  }
+  if (buf !== '') {
+    yield buf
   }
 }
 

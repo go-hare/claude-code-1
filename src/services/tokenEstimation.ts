@@ -42,6 +42,70 @@ import { withTokenCountVCR } from './vcr.js'
 const TOKEN_COUNT_THINKING_BUDGET = 1024
 const TOKEN_COUNT_MAX_TOKENS = 2048
 
+// Official 2.1.333 (#200 `WHr`, `GHr`, `jHr`, `VTn`): bounded per-request and
+// overall deadlines for token count API calls so reading large files, large MCP
+// results, `@` mentions, and `/context` never hang for 10+ minutes when the
+// token count endpoint does not answer.
+export const TOKEN_COUNT_REQUEST_BASE_TIMEOUT_MS = 20_000
+export const TOKEN_COUNT_TOTAL_BASE_TIMEOUT_MS = 45_000
+export const TOKEN_COUNT_BETA_PROBE_TIMEOUT_MS = 10_000
+const TOKEN_COUNT_BYTES_PER_EXTRA_SECOND = 1024 * 1024
+
+export function computeTokenCountTimeouts(payload: unknown): {
+  requestTimeoutMs: number
+  totalTimeoutMs: number
+} {
+  let payloadBytes = 0
+  try {
+    payloadBytes = Buffer.byteLength(jsonStringify(payload))
+  } catch {
+    payloadBytes = 0
+  }
+  const extraMs =
+    Math.floor(payloadBytes / TOKEN_COUNT_BYTES_PER_EXTRA_SECOND) * 1000
+  return {
+    requestTimeoutMs: TOKEN_COUNT_REQUEST_BASE_TIMEOUT_MS + extraMs,
+    totalTimeoutMs: TOKEN_COUNT_TOTAL_BASE_TIMEOUT_MS + 2 * extraMs,
+  }
+}
+
+/**
+ * Official 2.1.333 (#200 `VTn`): run a token count request under a bounded
+ * AbortSignal deadline (`45s + 2s/MiB` total, `20s + 1s/MiB` per-request).
+ */
+export async function withTokenCountTimeout<T>(
+  payload: unknown,
+  fn: (signal: AbortSignal, requestTimeoutMs: number) => Promise<T>,
+  overrideTimeouts?: { requestTimeoutMs?: number; totalTimeoutMs?: number },
+): Promise<T> {
+  const computed = computeTokenCountTimeouts(payload)
+  const requestTimeoutMs =
+    overrideTimeouts?.requestTimeoutMs ?? computed.requestTimeoutMs
+  const totalTimeoutMs =
+    overrideTimeouts?.totalTimeoutMs ?? computed.totalTimeoutMs
+
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error('no count within the time limit')
+      controller.abort(err)
+      reject(err)
+    }, totalTimeoutMs)
+  })
+
+  try {
+    return await Promise.race([
+      fn(controller.signal, requestTimeoutMs),
+      timeoutPromise,
+    ])
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+    }
+  }
+}
+
 /**
  * Official DJe(e, n = e) (2.1.296 #498):
  * Use adaptive thinking for Haiku 5.5 and other adaptive-only models when
@@ -212,19 +276,30 @@ export async function countMessagesTokensWithAPI(
           ? betas.filter(b => VERTEX_COUNT_TOKENS_ALLOWED_BETAS.has(b))
           : betas
 
-      const response = await anthropic.beta.messages.countTokens({
+      const countTokensBody = {
         model: normalizeModelStringForAPI(model),
         messages:
           // When we pass tools and no messages, we need to pass a dummy message
           // to get an accurate tool token count.
-          messages.length > 0 ? messages : [{ role: 'user', content: 'foo' }],
+          messages.length > 0
+            ? messages
+            : [{ role: 'user' as const, content: 'foo' }],
         tools,
         ...(filteredBetas.length > 0 && { betas: filteredBetas }),
         // Enable thinking if messages contain thinking blocks
         ...(containsThinking && {
           thinking: getTokenCountThinkingConfig(model),
         }),
-      })
+      }
+
+      const response = await withTokenCountTimeout(
+        countTokensBody,
+        (signal, requestTimeoutMs) =>
+          anthropic.beta.messages.countTokens(countTokensBody, {
+            signal,
+            timeout: Math.min(anthropic.timeout, requestTimeoutMs),
+          }),
+      )
 
       if (typeof response.input_tokens !== 'number') {
         // Vertex client throws
@@ -361,7 +436,7 @@ export async function countTokensViaHaikuFallback(
         name: 'token-estimation',
       })
     : null
-  const response = await anthropic.beta.messages.create({
+  const haikuBody = {
     model: normalizeModelStringForAPI(model),
     max_tokens: containsThinking ? TOKEN_COUNT_MAX_TOKENS : 1,
     messages: messagesToSend,
@@ -373,7 +448,16 @@ export async function countTokensViaHaikuFallback(
     ...(containsThinking && {
       thinking: getTokenCountThinkingConfig(model),
     }),
-  })
+  }
+
+  const response = await withTokenCountTimeout(
+    haikuBody,
+    (signal, requestTimeoutMs) =>
+      anthropic.beta.messages.create(haikuBody, {
+        signal,
+        timeout: Math.min(anthropic.timeout, requestTimeoutMs),
+      }),
+  )
 
   const usage = response.usage
   const inputTokens = usage.input_tokens
@@ -607,7 +691,9 @@ async function countTokensWithBedrock({
         },
       },
     }
-    const response = await client.send(new CountTokensCommand(input))
+    const response = await withTokenCountTimeout(requestBody, signal =>
+      client.send(new CountTokensCommand(input), { abortSignal: signal }),
+    )
     const tokenCount = response.inputTokens ?? null
     return tokenCount
   } catch (error) {

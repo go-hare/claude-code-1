@@ -6,8 +6,16 @@
  * are product surface outside this CLI entry; wizard only enables their names.
  */
 import { spawnSync } from 'node:child_process'
+import { constants as fsConstants } from 'node:fs'
+import { open, rm, type FileHandle } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { Writable } from 'node:stream'
+import { isatty } from 'node:tty'
 import { getOauthConfig } from '../constants/oauth.js'
 import { resolveExec } from './rootRunner.js'
+import { decodeJwtPayload } from './tokenRefresh.js'
 
 /** densable `Pqv` — setup tool allowlist CSV */
 export const SETUP_TOOLS = [
@@ -52,6 +60,19 @@ export const DOCTOR_TOOLS = [
 export const SETUP_FIRST_MESSAGE =
   'Start the self-hosted runner setup wizard. Greet me and begin Phase 1 (create an environment in the Admin UI). Walk me through one step at a time.'
 
+/** Official 2.1.332 (#109) `q` — initial message when key was saved pre-launch. */
+export const SETUP_FIRST_MESSAGE_WITH_KEY =
+  'Start the self-hosted runner setup. My environment exists and its key is saved, so begin at Phase 1, step 2, and walk me through one step at a time.'
+
+/** Official 2.1.332 (#109) `F` — retry hint suffix during pre-launch key prompt. */
+const SETUP_KEY_RETRY_SUFFIX =
+  'or type help and press Enter to go on without it.'
+
+export type SavedSetupKey = {
+  environmentId: string
+  file: string
+}
+
 /** densable `Mqv` */
 export const DOCTOR_FIRST_MESSAGE =
   'Start the self-hosted runner doctor wizard. Greet me, then ask me to describe the symptom or pick from the 8 diagnostic categories. Work through it one step at a time.'
@@ -84,7 +105,7 @@ const DOCTOR_PROMPT_TEMPLATE =
   PH_E +
   '` | `ANTHROPIC_BASE_URL` mis-set | Fix or unset `ANTHROPIC_BASE_URL` |\n| `Rate limited (429). Polling too frequently.` on PollWork | Custom poll interval below 5s? Many replicas sharing one environment? | Backend rate-limiting | Restore default poll interval; reduce replica fan-out |\n| Mid-run `poll auth failed` on an otherwise-healthy runner | `date -u` vs `curl -sI ' +
   PH_E +
-  "/ \\| grep -i '^date:'` | Runner clock skew throws off the 80%-TTL refresh schedule | Fix NTP on the host |\n\n### 3. Runner lifecycle\n\n| Signature | Check | Root cause | Fix |\n|---|---|---|---|\n| Process exits 0; last log line `account workload drained` | — | Expected — runner was account-locked, that account's last session finished | Orchestrator should restart it |\n| Process exits 0; last log line `[runner:exit] idle <N>min with no work — exiting for autoscaler scale-down` | `--exit-if-unused-min` value | Intended idle exit | Raise/remove `--exit-if-unused-min` |\n| Process exits 0; last log line `[runner:exit] retire time passed and no active sessions` (preceded by `[runner:retire] …` lines) | `--retire-at` / `SELF_HOSTED_RUNNER_RETIRE_AT` value vs the host's kill time | Intended retire exit — active sessions were released (parked, resumable) before the host's hard kill | Expected; if sessions are still dying at the host kill, move `--retire-at` earlier |\n| `kubectl describe pod` → `OOMKilled` / exit 137 | Pod memory limit vs `--capacity` × child footprint | Runner + N child sessions exceeded the limit | Raise memory limit or lower `--capacity` |\n| Pod evicted / restarted by liveness probe | `kubectl get events`; is `/healthz` reachable from the probe? | Liveness probe targets wrong port/path | Point probe at `GET :{health-port}/healthz` |\n| Sessions killed mid-run during a deploy | `terminationGracePeriodSeconds` vs observed drain time | SIGTERM→SIGKILL before drain finished | Raise `terminationGracePeriodSeconds` |\n\n### 4. Session execution\n\n| Signature | Check | Root cause | Fix |\n|---|---|---|---|\n| `failure_log`: `could not read Username for` (or `Password for`) | The check in **Git sign-in** below | The runner's machine has no git credential that works with no prompt for the server in git's message (in the Password form it can be a proxy whose URL has a user and no password) | A cure from **Git sign-in** below |\n| `failure_log`: `command not found` | `which <tool>` inside runner image | Tool missing | Install in the image |\n| `failure_log`: `ENOSPC` | `df -h` on runner host | Disk full | Clean `--base-dir` / mount larger volume |\n| Child `claude` exits immediately, no output | Inspect `--exec-path` wrapper | Wrapper broken | `chmod +x`; test standalone |\n| Session aborted after N min wall-clock | `--kill-session-after-min` value | Max-lifetime watchdog fired on a single child session | Raise if too aggressive |\n| `[runner:session] <sid> no child output for <N> — releasing` | `--startup-timeout-min` value (default 15) | Startup-timeout clock fired — child produced no output (slow MCP connect / large `--resume` hydration / no pending input) | Raise `--startup-timeout-min` or set `0` to disable |\n| `failure_log`: `Another runner has taken over this session` (409) | Network blips / long pauses before? | Lease expired, another runner claimed it | Usually self-resolves |\n| Session shows **Stuck** in Queue tab (`excluded_runner_ids` length ≥ 3) | `self_hosted_runner_list_sessions` → check `failure_log` + `excluded_runner_ids` | Failed on 3 different runners — usually the session, not the infra | Investigate the session; if you've confirmed the infra is healthy and want to retry on a fresh runner, `self_hosted_runner_requeue_session({session_id, runner_id})` clears the block (pass the last runner in excluded_runner_ids as runner_id) |\n| `EACCES` writing to base-dir | `ls -ld $BASE_DIR`; `id` | Wrong UID | Fix ownership or point `--base-dir` at a writable path |\n\n**Git sign-in** (the `could not read Username for` row):\n- **Check.** As the runner's user, in the runner's own container or service environment: `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GIT_ALLOW_PROTOCOL=https:http:ssh git -C / -c protocol.ext.allow=never -c core.askPass= ls-remote --heads -- '<repo HTTPS URL>' HEAD` (it does not see `--git-ssh-rewrite`). Keep `-C /`: inside a session's checkout, git config that the session wrote would apply. The address was chosen by whoever created the session, so do not trust it: **put it in only if it starts with `https://` and the rest holds nothing but letters, digits and `. _ ~ % : / -`. Otherwise do not run it**, and tell the operator what in the address stopped you.\n- **Cures.** Give every runner a credential for that server that works with no prompt: a credential helper, an askpass program named in `GIT_ASKPASS`, or an SSH key with `--git-ssh-rewrite <host>`. Or use a `checkout` hook. The runner clears `core.askPass`, so an askpass program set there in git config never runs: move it to `GIT_ASKPASS`. The `--exec-path` wrapper runs after the clone and cannot help.\n- **The Anthropic git proxy.** If every repository the sessions use is on github.com, restarting every runner with `--use-anthropic-git-proxy` is a cure too (needs Claude Code 2.1.267+, `--capacity 1` and git 2.32+). **If you suggest the proxy, first tell the operator that it deletes the global git config of the user the runner runs as** (`~/.gitconfig` and `~/.config/git/` by default), at startup and before each session, with no backup. **Suggest it only for a runner that runs as a dedicated user, or in a container that doesn't mount the operator's home directory.**\n- **After any fix**, new sessions work. For the session that failed, restart the runners (one that already failed it is not offered it again) or start a new session.\n\n### 5. Queue / placement\n\n| Signature | Check | Root cause | Fix |\n|---|---|---|---|\n| Sessions stay **Queued** forever; runners alive | `get_pool` → `unplaceable_session_count > 0`; `list_runners` → every `locked_account_id` set | All runners account-locked to *other* users | Scale up; or wait for locked runners to drain |\n| Queued; `available_capacity_total == 0` | Runner `--capacity` vs `active_sessions` | At capacity | Scale up replicas or raise `--capacity` |\n| Queued; `pending_session_count == 0` on this environment | List **all** environments and their `pending_session_count` | Session created against a *different* environment | Point user at the right environment |\n| Queued; `alive_runner_count == 0` | — | No runners at all | Go to §1/§2/§3 |\n| Queued (autoscaling environment); `get_pool` → `circuit_broken_count > 0` or `backing_off_count > 0` | — | spawn-runner hook failing — sessions are paused/backing off, not unplaceable | Go to §9 rows 6–7 |\n\n### 6. Version / compatibility\n\n| Signature | Check | Root cause | Fix |\n|---|---|---|---|\n| `runner version <X> is below minimum <Y>` | `claude --version` vs server floor | Runner build too old | Update the self-hosted-runner build |\n| Unexpected 400s / fields missing from responses | Runner version vs current release | Backend rolled forward past this runner | Update the build |\n\n### 7. Observability gaps\n\n| Signature | Fix |\n|---|---|\n| No `--log-file` set | Restart with `--log-file /var/log/self-hosted-runner.log` |\n| `/healthz` unreachable | Check `--health-port`; open firewall |\n| `[runner:warn] /healthz listener failed on port <p>: EADDRINUSE` | Set `--health-port` to a free port |\n| `/metrics` not scraped | Point a `PodMonitor` at the pods; gauges: `claude_code_self_hosted_runner_{capacity,active_sessions,locked_account,last_poll_age_seconds,info}` |\n\n### 8. Webhook\n\nWebhook delivery is in design — Anthropic is gathering input from early-access operators on the payload shape before shipping. If you have requirements, share them with your account team. Until then, use `self_hosted_runner_get_pool` for queue depth.\n\n### 9. Orchestrator (autoscaling)\n\nIf the operator runs `claude self-hosted-runner orchestrator` to consume spawn requests, probe its `/healthz` (default `--health-port` 8080; same port as the runner, so on a shared host check which process owns it). The endpoint **always returns 200** — read the body for state. From an operator laptop, port-forward first: `kubectl port-forward deploy/<orchestrator> 8080`.\n\n```bash\ncurl -s http://localhost:8080/healthz | jq .\n```\n\n| Signature | Check | Root cause | Fix |\n|---|---|---|---|\n| `/healthz` unreachable (`curl` connection refused) | Is the orchestrator process up? `--health-port` set to something other than 8080, or `0`? | Process down, wrong port, or listener disabled | Start it / point at the right port |\n| `\"connected\": false` | `last_error` field in the same body | Can't reach `" +
+  "/ \\| grep -i '^date:'` | Runner clock skew throws off the 80%-TTL refresh schedule | Fix NTP on the host |\n\n### 3. Runner lifecycle\n\n| Signature | Check | Root cause | Fix |\n|---|---|---|---|\n| Process exits 0; last log line `account workload drained` | — | Expected — runner was account-locked, that account's last session finished | Orchestrator should restart it |\n| Process exits 0; last log line `[runner:exit] idle <N>min with no work — exiting for autoscaler scale-down` | `--exit-if-unused-min` value | Intended idle exit | Raise/remove `--exit-if-unused-min` |\n| Process exits 0; last log line `[runner:exit] retire time passed and no active sessions` (preceded by `[runner:retire] …` lines) | `--retire-at` / `SELF_HOSTED_RUNNER_RETIRE_AT` value vs the host's kill time | Intended retire exit — active sessions were released (parked, resumable) before the host's hard kill | Expected; if sessions are still dying at the host kill, move `--retire-at` earlier |\n| `kubectl describe pod` → `OOMKilled` / exit 137 | Pod memory limit vs `--capacity` × child footprint | Runner + N child sessions exceeded the limit | Raise memory limit or lower `--capacity` |\n| Pod evicted / restarted by liveness probe | `kubectl get events`; is `/healthz` reachable from the probe? | Liveness probe targets wrong port/path | Point probe at `GET :{health-port}/healthz` |\n| Sessions killed mid-run during a deploy | `terminationGracePeriodSeconds` vs observed drain time | SIGTERM→SIGKILL before drain finished | Raise `terminationGracePeriodSeconds` |\n\n### 4. Session execution\n\n| Signature | Check | Root cause | Fix |\n|---|---|---|---|\n| `failure_log`: `could not read Username for` (or `Password for`) | The check in **Git sign-in** below | The runner's machine has no git credential that works with no prompt for the server in git's message (in the Password form it can be a proxy whose URL has a user and no password) | A cure from **Git sign-in** below |\n| `failure_log`: `command not found` | `which <tool>` inside runner image | Tool missing | Install in the image |\n| `failure_log`: `ENOSPC` | `df -h` on runner host | Disk full | Clean `--base-dir` / mount larger volume |\n| Child `claude` exits immediately, no output | Inspect `--exec-path` wrapper | Wrapper broken | `chmod +x`; test standalone |\n| Session aborted after N min wall-clock | `--kill-session-after-min` value | Max-lifetime watchdog fired on a single child session | Raise if too aggressive |\n| `[runner:session] <sid> no child output for <N> — releasing` | `--startup-timeout-min` value (default 15) | Startup-timeout clock fired — child produced no output (slow MCP connect / large `--resume` hydration / no pending input) | Raise `--startup-timeout-min` or set `0` to disable |\n| `failure_log`: `Another runner has taken over this session` (409) | Network blips / long pauses before? | Lease expired, another runner claimed it | Usually self-resolves |\n| Session shows **Stuck** in Queue tab (`excluded_runner_ids` length ≥ 3) | `self_hosted_runner_list_sessions` → check `failure_log` + `excluded_runner_ids` | Failed on 3 different runners — usually the session, not the infra | Investigate the session; if you've confirmed the infra is healthy and want to retry on a fresh runner, `self_hosted_runner_requeue_session({session_id, runner_id})` clears the block (pass the last runner in excluded_runner_ids as runner_id) |\n| `EACCES` writing to base-dir | `ls -ld $BASE_DIR`; `id` | Wrong UID | Fix ownership or point `--base-dir` at a writable path |\n\n**Git sign-in** (the `could not read Username for` row):\n- **Check.** As the runner's user, in the runner's own container or service environment: `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GIT_ALLOW_PROTOCOL=https:http:ssh git -C / -c protocol.ext.allow=never -c core.askPass= ls-remote --heads -- '<repo HTTPS URL>' HEAD` (it does not see `--git-ssh-rewrite`). Keep `-C /`: inside a session's checkout, git config that the session wrote would apply. The address was chosen by whoever created the session, so do not trust it: **put it in only if it starts with `https://` and the rest holds nothing but letters, digits and `. _ ~ % : / -`. Otherwise do not run it**, and tell the operator what in the address stopped you.\n- **Cures.** Give every runner a credential for that server that works with no prompt: a credential helper, an askpass program named in `GIT_ASKPASS`, or an SSH key with `--git-ssh-rewrite <host>`. Or use a `checkout` hook. The runner clears `core.askPass`, so an askpass program set there in git config never runs: move it to `GIT_ASKPASS`. The `--exec-path` wrapper runs after the clone and cannot help.\n- **The Anthropic git proxy.** If every repository the sessions use is on github.com, restarting every runner with `--use-anthropic-git-proxy` is a cure too (needs Claude Code 2.1.267+, `--capacity 1` and git 2.32+). **If you suggest the proxy, first tell the operator that it deletes the global git config of the user the runner runs as** (`~/.gitconfig` and `~/.config/git/` by default), at startup and before each session, with no backup. **Suggest it only for a runner that runs as a dedicated user, or in a container that doesn't mount the operator's home directory.**\n- **After any fix**, new sessions work. For the session that failed, restart the runners (one that already failed it is not offered it again) or start a new session.\n\n### 5. Queue / placement\n\n| Signature | Check | Root cause | Fix |\n|---|---|---|---|\n| Sessions stay **Queued** forever; runners alive | `get_pool` → `unplaceable_session_count > 0`; `list_runners` → every `locked_account_id` set | All runners account-locked to *other* users | Scale up; or wait for locked runners to drain |\n| Queued; `available_capacity_total == 0` | Runner `--capacity` vs `active_sessions` | At capacity | Scale up replicas or raise `--capacity` |\n| Queued; `pending_session_count == 0` on this environment | List **all** environments and their `pending_session_count` | Session created against a *different* environment | Point user at the right environment |\n| Queued; `alive_runner_count == 0` | — | No runners at all | Go to §1/§2/§3 |\n| Queued (autoscaling environment); `get_pool` → `circuit_broken_count > 0` or `backing_off_count > 0` | — | spawn-runner hook failing — sessions are paused/backing off, not unplaceable | Go to §9 rows 6–7 |\n\n### 6. Version / compatibility\n\n| Signature | Check | Root cause | Fix |\n|---|---|---|---|\n| `runner version <X> is below minimum <Y>` | `claude --version` vs server floor | Runner build too old | Update the self-hosted-runner build |\n| Unexpected 400s / fields missing from responses | Runner version vs current release | Backend rolled forward past this runner | Update the build |\n\n### 7. Observability gaps\n\n| Signature | Fix |\n|---|---|\n| No `--log-file` set | Restart with `--log-file /var/log/self-hosted-runner.log` |\n| `/healthz` unreachable | Check `--health-port`; open firewall |\n| `[runner:warn] /healthz listener failed on port <p>: EADDRINUSE` | Set `--health-port` to a free port |\n| `/metrics` not scraped | Point a `PodMonitor` at the pods; gauges: `claude_code_self_hosted_runner_{capacity,active_sessions,locked_account,last_poll_age_seconds,info}` |\n\n### 8. Webhook\n\nWebhook delivery is in design — Anthropic is gathering input from early-access operators on the payload shape before shipping. If you have requirements, share them with your account team. Until then, use `self_hosted_runner_get_pool` for queue depth.\n\n### 9. Orchestrator (autoscaling)\n\nIf the operator runs `claude self-hosted-runner orchestrator` to consume spawn requests, probe its `/healthz` (default `--health-port` 8080; same port as the runner, so on a shared host check which process owns it). The endpoint **always returns 200** — read the body for state. From an operator laptop, port-forward first: `kubectl port-forward deploy/<orchestrator> 8080`.\n\n```bash\ncurl -s http://localhost:8080/healthz | jq .\n```\n\n| Signature | Check | Root cause | Fix |\n|---|---|---|---|\n| `/healthz` unreachable (`curl` connection refused, an `httpGet` probe fails, or Prometheus cannot scrape `/metrics`) | Is the orchestrator process up? `--health-port` set to something other than 8080, or `0`? `--health-host 127.0.0.1` set? Then only a `curl` on the orchestrator's host, or inside its container or pod, gets through; an `httpGet` probe or a scrape over the network never does | Process down, wrong port, listener disabled, or open only to its own host, container or pod | Start it / point at the right port / with `--health-host`: reach it through `kubectl exec` or `kubectl port-forward`, replace the `httpGet` probe with an `exec` probe, or remove the flag if Prometheus must scrape over the network |\n| `\"connected\": false` | `last_error` field in the same body | Can't reach `" +
   PH_T +
   '` (network/DNS/TLS — see §2) or environment secret rejected (see §1) | Fix per the referenced section; the orchestrator exits non-zero on 400/401/403/404/426 so a restart loop here means a permanent config/auth/version problem (400 = invalid request body, usually a flag mismatch) |\n| `"clock_skew_ms"` ≥ 60000 (or ≤ −60000) | `date -u` on the orchestrator host vs `curl -sI ' +
   PH_E +
@@ -125,11 +146,183 @@ export function resolveDoctorApiBase(): string {
   return 'https://api.anthropic.com'
 }
 
-/** densable `t2h` */
+/** Official 2.1.332 (#109) `L(e)` — validate an environment key & extract `ccr:pool_id`. */
+export function validateEnvironmentKeyForSetup(key: string): string | null {
+  if (!/^sk-ant-[a-z0-9]+-[\w-]+\.[\w-]+\.[\w-]+$/.test(key)) return null
+  const payload = decodeJwtPayload(key)
+  if (!payload || payload['ccr:role'] !== 'pool_member') return null
+  const poolId = payload['ccr:pool_id']
+  return typeof poolId === 'string' && /^ccpool_\w{6,64}$/.test(poolId)
+    ? poolId
+    : null
+}
+
+async function ensurePrivateKeyFileMode(fh: FileHandle): Promise<boolean> {
+  await fh.chmod(0o600).catch(() => {})
+  return ((await fh.stat()).mode & 0o077) === 0
+}
+
+async function existingKeyFileMatches(
+  fullPath: string,
+  expectedKey: string,
+): Promise<boolean> {
+  let fh: FileHandle | undefined
+  try {
+    const flags =
+      fsConstants.O_RDONLY |
+      (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0)
+    fh = await open(fullPath, flags)
+    const content = await fh.readFile({ encoding: 'utf8' })
+    return (
+      content.trim() === expectedKey && (await ensurePrivateKeyFileMode(fh))
+    )
+  } catch {
+    return false
+  } finally {
+    await fh?.close().catch(() => {})
+  }
+}
+
+/**
+ * Official 2.1.332 (#109) `O(e)` — validate and exclusively save a pasted
+ * environment key to `~/claude-runner-<last6>.key` with mode `0600`.
+ */
+export async function saveSetupEnvironmentKey(
+  key: string,
+  homeDirPath: string = homedir(),
+): Promise<SavedSetupKey | string> {
+  const environmentId = validateEnvironmentKeyForSetup(key)
+  if (environmentId === null) {
+    return 'That doesn’t look like a complete environment key. Paste it again,'
+  }
+  const fileName = `claude-runner-${environmentId.slice(-6)}.key`
+  const fullPath = join(homeDirPath, fileName)
+  const displayPath = `~/${fileName}`
+  try {
+    const fh = await open(fullPath, 'wx', 0o600)
+    try {
+      if (!(await ensurePrivateKeyFileMode(fh))) {
+        await rm(fullPath, { force: true })
+        return `Couldn’t make ${displayPath} private, so the key wasn’t saved. Check that your home folder’s disk keeps file permissions, then paste the key again,`
+      }
+      await fh.writeFile(`${key}\n`)
+    } catch (err) {
+      await rm(fullPath, { force: true })
+      throw err
+    } finally {
+      await fh.close()
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code
+    if (code !== 'EEXIST') {
+      return `Couldn’t save the key in ${displayPath}. Check that you can write to your home folder, then paste the key again,`
+    }
+    if (!(await existingKeyFileMatches(fullPath, key))) {
+      return `${displayPath} already exists and can’t be used for this key. Move or delete it, then paste the key again,`
+    }
+  }
+  return { environmentId, file: displayPath }
+}
+
+export type PromptForSetupKeyDeps = {
+  platform?: NodeJS.Platform
+  isTtyFn?: (fd: number) => boolean
+  input?: NodeJS.ReadableStream
+  homeDir?: string
+  saveKeyFn?: (key: string) => Promise<SavedSetupKey | string>
+}
+
+/**
+ * Official 2.1.332 (#109) `f(e, t)` — on macOS and Linux with TTY stdio, ask
+ * for the environment key before Claude starts, hiding pasted characters via a
+ * silent Writable output stream, and save it in `~/claude-runner-<last6>.key`.
+ */
+export async function promptForSetupEnvironmentKey(
+  origin: string,
+  writeLine: (msg: string) => void,
+  deps: PromptForSetupKeyDeps = {},
+): Promise<SavedSetupKey | 'quit' | null> {
+  const platform = deps.platform ?? process.platform
+  const isTtyFn = deps.isTtyFn ?? isatty
+  if (platform === 'win32' || ![0, 1, 2].every(fd => isTtyFn(fd))) {
+    return null
+  }
+  const silentOut = new Writable({
+    write(_chunk, _enc, cb) {
+      cb()
+    },
+  })
+  const rl = createInterface({
+    input: deps.input ?? process.stdin,
+    output: silentOut,
+    terminal: true,
+    historySize: 0,
+  })
+  let interrupted = false
+  rl.on('SIGINT', () => {
+    interrupted = true
+    rl.close()
+  })
+  rl.on('SIGTSTP', () => {})
+  writeLine(`A self-hosted runner needs an environment and its key.
+If you already have an environment key, paste it here and press Enter. Otherwise:
+
+1. In a browser, open ${origin}/admin-settings/cloud-environments and
+   make sure the Allow self-hosted environments setting is on.
+2. In the Self-hosted environments section, click New, enter a name, and click Create.
+3. Click Copy environment key, paste the key here, and press Enter.
+
+Nothing shows as you paste, and the key isn’t sent to Claude.
+
+If the key is in a file, you’ve lost it, or you’d like help from Claude,
+type help and press Enter.`)
+  const saveFn =
+    deps.saveKeyFn ?? ((k: string) => saveSetupEnvironmentKey(k, deps.homeDir))
+  try {
+    for await (const line of rl) {
+      const trimmed = line.trim()
+      if (trimmed === '') continue
+      if (trimmed.toLowerCase() === 'help') break
+      const saved = await saveFn(trimmed)
+      if (typeof saved !== 'string') {
+        writeLine(`Saved the key in ${saved.file}. If the browser still shows the key, check the box
+that says it’s saved, and click Finish or Done. From here on, what you type goes to Claude,
+so don’t paste the key again.`)
+        return saved
+      }
+      writeLine(`${saved} ${SETUP_KEY_RETRY_SUFFIX}`)
+    }
+  } finally {
+    rl.close()
+  }
+  if (interrupted) return 'quit'
+  writeLine(
+    'Going on without a key. From here on, what you type goes to Claude, so don’t paste the key.',
+  )
+  return null
+}
+
+/** Official 2.1.332 (#109) `H({ environmentId, file })` */
+function formatSavedKeyPhase1Step1(saved: SavedSetupKey): string {
+  return `1. **The environment exists.** Before this session, the operator pasted its key into setup, which saved the key in \`${saved.file}\`, which you cannot read and do not need to. Its **Environment ID** is \`${saved.environmentId}\`. If the browser still shows the key, have them check the box that says it is saved and click **Finish** (**Done** for a newly issued key). It may be an environment that others use. If step 2 finds runners, tell the operator; then look for the count of runners to rise or fall by one, don't wait for an empty queue, and say that another runner may take their session.`
+}
+
+/** Official 2.1.332 (#109) `d(e)` — Read/Edit tool deny rules protecting `claude-runner-*.key`. */
+export function buildSetupKeyDenyRules(prefix: string): string[] {
+  return ['Read', 'Edit'].map(tool => `${tool}(${prefix}claude-runner-*.key)`)
+}
+
+/** densable `t2h` / official 2.1.332 `w(e, t)` (#109) */
 export function buildSetupSystemPrompt(
   origin: string = resolveClaudeAiOrigin(),
+  savedKey: SavedSetupKey | null = null,
 ): string {
-  return SETUP_PROMPT_TEMPLATE.split(PH_E).join(origin)
+  const rendered = SETUP_PROMPT_TEMPLATE.split(PH_E).join(origin)
+  if (savedKey === null) return rendered
+  return rendered.replace(
+    /1\. \*\*Create the environment in the Admin UI \(operator action\)\.\*\*[\s\S]*?(?=\n\n2\. \*\*Verify the environment with the API\.\*\*)/,
+    formatSavedKeyPhase1Step1(savedKey),
+  )
 }
 
 /** densable `i2h` — e = API base URL; t = host */
@@ -147,6 +340,15 @@ export function buildDoctorSystemPrompt(
 
 export function formatSetupHelp(): string {
   return `Usage: claude self-hosted-runner setup [args...]
+
+Interactive wizard: walks you from zero to a working self-hosted runner
+environment for Claude Code cloud sessions. Helps you create an environment or use
+one you have, starts a local runner, checks that it shows on the Cloud environments
+page, and writes a CHEAT-SHEET.md.
+
+With no args, on macOS and Linux, it first asks for the environment key, hides it,
+and saves it in a file in your home folder.
+
 Any extra args are passed to the underlying Claude Code session.`
 }
 
@@ -160,6 +362,8 @@ export type SetupDoctorSpawnOpts = {
   argv: string[]
   execPath?: string
   execArgs?: string[]
+  /** Official 2.1.332 (#109): pre-saved environment key when prompted before launch. */
+  savedKey?: SavedSetupKey | null
   /** inject for tests */
   spawnSyncFn?: typeof spawnSync
 }
@@ -170,15 +374,35 @@ export type SetupDoctorSpawnOpts = {
 export function buildSetupDoctorChildArgs(
   opts: SetupDoctorSpawnOpts,
 ): string[] {
-  const { kind, argv } = opts
+  const { kind, argv, savedKey = null } = opts
   const prompt =
-    kind === 'setup' ? buildSetupSystemPrompt() : buildDoctorSystemPrompt()
+    kind === 'setup'
+      ? buildSetupSystemPrompt(resolveClaudeAiOrigin(), savedKey)
+      : buildDoctorSystemPrompt()
   const tools = kind === 'setup' ? SETUP_TOOLS : DOCTOR_TOOLS
-  const firstMsg = kind === 'setup' ? SETUP_FIRST_MESSAGE : DOCTOR_FIRST_MESSAGE
+  const firstMsg =
+    kind === 'setup'
+      ? savedKey !== null
+        ? SETUP_FIRST_MESSAGE_WITH_KEY
+        : SETUP_FIRST_MESSAGE
+      : DOCTOR_FIRST_MESSAGE
   const { execArgs } = resolveExec(opts.execPath)
   const resolvedExecArgs = opts.execArgs ?? execArgs
   // densable: if first arg does not start with `-`, skip default first message
   const first = argv.length > 0 && !argv[0]!.startsWith('-') ? [] : [firstMsg]
+  const keyDenyArgs =
+    kind === 'setup'
+      ? [
+          ...[
+            ...buildSetupKeyDenyRules('~/'),
+            ...buildSetupKeyDenyRules('//**/'),
+          ].map(rule => `--disallowedTools=${rule}`),
+          '--settings',
+          JSON.stringify({
+            permissions: { deny: buildSetupKeyDenyRules('~/') },
+          }),
+        ]
+      : []
   return [
     ...resolvedExecArgs,
     ...first,
@@ -188,16 +412,21 @@ export function buildSetupDoctorChildArgs(
     tools,
     '--permission-mode',
     'default',
+    ...keyDenyArgs,
     ...argv,
   ]
 }
 
-function runWizard(kind: 'setup' | 'doctor', argv: string[]): void {
+function runWizard(
+  kind: 'setup' | 'doctor',
+  argv: string[],
+  savedKey: SavedSetupKey | null = null,
+): void {
   if (argv.includes('--help') || argv.includes('-h')) {
     console.log(kind === 'setup' ? formatSetupHelp() : formatDoctorHelp())
     return
   }
-  const childArgs = buildSetupDoctorChildArgs({ kind, argv })
+  const childArgs = buildSetupDoctorChildArgs({ kind, argv, savedKey })
   const label = kind === 'setup' ? 'setup' : 'doctor'
   if (process.env.DEBUG) {
     console.error(
@@ -232,9 +461,22 @@ function runWizard(kind: 'setup' | 'doctor', argv: string[]): void {
   process.exit(result.status !== null ? result.status : 1)
 }
 
-/** densable `Dqv` */
+/** densable `Dqv` / official 2.1.332 `be` (#109) */
 export async function selfHostedRunnerSetupMain(argv: string[]): Promise<void> {
-  runWizard('setup', argv)
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(formatSetupHelp())
+    return
+  }
+  const savedKey =
+    argv.length > 0
+      ? null
+      : await promptForSetupEnvironmentKey(resolveClaudeAiOrigin(), line =>
+          console.error(line),
+        )
+  if (savedKey === 'quit') {
+    process.exit(130)
+  }
+  runWizard('setup', argv, savedKey)
 }
 
 /** densable `Lqv` */

@@ -293,6 +293,10 @@ export type BgInFlightSnapshot = {
   tasks: number
   queued: number
   kinds: string[]
+  /** Official 2.1.333 (#294): live command-queue predicate from `messageQueueManager`. */
+  hasQueued?: () => boolean
+  /** Official 2.1.333 (#294) `KQo`: true while a subagent background shell is running. */
+  hasSubagentShell?: boolean
   /** densable t7r.items — fan-out items when present */
   items?: Array<Record<string, unknown>>
   budget?: unknown
@@ -308,6 +312,24 @@ export function snapshotInFlight(): {
   return { tasks: t7r.tasks, queued: t7r.queued, kinds: [...t7r.kinds] }
 }
 
+/**
+ * Official 2.1.333 (#294) `chunk-mqrrn0sk.js @50788`:
+ * `{ ...EKn(), ...(ie.hasQueued?.() === false && !ie.hasSubagentShell && { queued: 0 }) }`.
+ * When an idle background session was woken by a finished task, clamps stale
+ * non-zero `queued` back to `0` once the command queue is empty and no subagent
+ * shell is running, so `retireIfSettled` can retire the session.
+ */
+export function snapshotInFlightForTurnEnd(): {
+  tasks: number
+  queued: number
+  kinds: string[]
+} {
+  const t7r = getBgNeedsState().t7r
+  const queued =
+    t7r.hasQueued?.() === false && !t7r.hasSubagentShell ? 0 : t7r.queued
+  return { tasks: t7r.tasks, queued, kinds: [...t7r.kinds] }
+}
+
 /** densable Ror() — full registry clone for u7u fan/budget compare */
 export function getBgInFlightRegistry(): BgInFlightSnapshot {
   const t7r = getBgNeedsState().t7r
@@ -315,6 +337,8 @@ export function getBgInFlightRegistry(): BgInFlightSnapshot {
     tasks: t7r.tasks,
     queued: t7r.queued,
     kinds: [...t7r.kinds],
+    hasQueued: t7r.hasQueued,
+    hasSubagentShell: t7r.hasSubagentShell,
     // densable t7r always has items:[] (not undefined)
     items: t7r.items ? [...t7r.items] : [],
     budget: t7r.budget,
@@ -332,6 +356,8 @@ export function setBgInFlightRegistry(next: BgInFlightSnapshot): void {
     tasks: next.tasks,
     queued: next.queued,
     kinds: [...(next.kinds ?? [])],
+    hasQueued: next.hasQueued,
+    hasSubagentShell: next.hasSubagentShell,
     items: next.items ? [...next.items] : [],
     budget: next.budget,
   }
@@ -599,38 +625,43 @@ export async function writeBgFanBudgetToJobState(): Promise<void> {
   const id = resolveBgShort()
   if (!id) return
   try {
-    const { readBgJobState, writeBgJobState, isTerminalState } = await import(
-      '../daemon/jobState.js'
-    )
-    const current = readBgJobState(id)
-    if (!current) return
-    if (isTerminalState(current) || current.state === 'crashed') return
-    if (current.tempo === 'blocked') return
-    const reg = getBgInFlightRegistry()
-    const items = reg.items ?? []
-    // densable: empty items → nextFan void 0 → fanSame always true (keep fan)
-    const nextFan = items.length > 0 ? items : undefined
-    const fanSame =
-      nextFan === undefined ||
-      fanItemsKey(nextFan) ===
-        fanItemsKey(current.fan as Array<Record<string, unknown>> | undefined)
-    const nextBudget = reg.budget as
-      | { spent: number; target: number }
-      | undefined
-    const budgetSame =
-      budgetProgressKey(nextBudget) ===
-      budgetProgressKey(
-        current.budget as { spent?: number; target?: number } | undefined,
-      )
-    if (fanSame && budgetSame) return
-    // densable elt: fan:i?r.fan:o — when nextFan void 0 and !fanSame never happens;
-    // when budget changes alone, fan stays current.fan; budget may clear to void 0.
-    writeBgJobState(id, {
-      ...current,
-      fan: fanSame ? current.fan : nextFan,
-      budget: budgetSame ? current.budget : nextBudget,
-      inFlight: snapshotInFlight(),
-      updatedAt: new Date().toISOString(),
+    const {
+      readBgJobState,
+      writeBgJobState,
+      withOwnJobStateLock,
+      isTerminalState,
+    } = await import('../daemon/jobState.js')
+    await withOwnJobStateLock(id, () => {
+      const current = readBgJobState(id)
+      if (!current) return
+      if (isTerminalState(current) || current.state === 'crashed') return
+      if (current.tempo === 'blocked') return
+      const reg = getBgInFlightRegistry()
+      const items = reg.items ?? []
+      // densable: empty items → nextFan void 0 → fanSame always true (keep fan)
+      const nextFan = items.length > 0 ? items : undefined
+      const fanSame =
+        nextFan === undefined ||
+        fanItemsKey(nextFan) ===
+          fanItemsKey(current.fan as Array<Record<string, unknown>> | undefined)
+      const nextBudget = reg.budget as
+        | { spent: number; target: number }
+        | undefined
+      const budgetSame =
+        budgetProgressKey(nextBudget) ===
+        budgetProgressKey(
+          current.budget as { spent?: number; target?: number } | undefined,
+        )
+      if (fanSame && budgetSame) return
+      // densable elt: fan:i?r.fan:o — when nextFan void 0 and !fanSame never happens;
+      // when budget changes alone, fan stays current.fan; budget may clear to void 0.
+      writeBgJobState(id, {
+        ...current,
+        fan: fanSame ? current.fan : nextFan,
+        budget: budgetSame ? current.budget : nextBudget,
+        inFlight: snapshotInFlightForTurnEnd(),
+        updatedAt: new Date().toISOString(),
+      })
     })
   } catch {
     // never throw

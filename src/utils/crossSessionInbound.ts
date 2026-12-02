@@ -43,6 +43,14 @@ export type PeerInboundReleaseReason =
   | 'mode-changed'
   | 'policy-accepts'
   | 'approved'
+  | 'always-deliver'
+
+export type AlwaysDeliverScope = 'mine' | 'anyone'
+
+export type AlwaysDeliverState = {
+  scope: AlwaysDeliverScope
+  madeIn: PermissionModeClass
+}
 
 export type PeerModeSnapshot = {
   mode: PermissionMode
@@ -193,6 +201,7 @@ type CrossSessionInboundSessionState = {
   modeGetter: PeerModeGetter | null
   holdBuffer: HeldPeerInboundMessage[]
   holdListeners: HoldListeners<unknown>
+  alwaysDeliver: AlwaysDeliverState | undefined
   sessionSendLimiter: CrossSessionSendLimiter
   sessionRelayCounters: CrossSessionRelayCounters
 }
@@ -202,6 +211,7 @@ const crossSessionInboundSessionSlot =
     modeGetter: null,
     holdBuffer: [],
     holdListeners: {},
+    alwaysDeliver: undefined,
     sessionSendLimiter: new CrossSessionSendLimiter(),
     sessionRelayCounters: {
       forwardsSincePrompt: 0,
@@ -294,8 +304,101 @@ export function setPeerInboundHoldListeners<T = unknown>(
     listeners as HoldListeners<unknown>
 }
 
+/**
+ * Official 2.1.332 #3 (`rqt` / `Pyn` / `Cje` / `jCr`): session-scoped "Always deliver" state.
+ * If enabled while prompting and the session later enters bypass mode, returns `'paused'`
+ * so bypass mode is not silently opened by a prompting-mode grant.
+ */
+export function getPeerInboundCurrentModeClass(): PermissionModeClass {
+  const self = getPeerInboundSelfMode()
+  return self === null ? 'bypass' : permissionModeClassOf(self)
+}
+
+export function getPeerInboundAlwaysDeliverScope():
+  | AlwaysDeliverScope
+  | 'paused'
+  | undefined {
+  const entry = getCrossSessionInboundState().alwaysDeliver
+  if (!entry) return undefined
+  if (
+    entry.madeIn === 'prompting' &&
+    getPeerInboundCurrentModeClass() === 'bypass'
+  ) {
+    return 'paused'
+  }
+  return entry.scope
+}
+
+export function setPeerInboundAlwaysDeliver(
+  next: AlwaysDeliverState | undefined,
+): void {
+  getCrossSessionInboundState().alwaysDeliver = next
+  if (next !== undefined) {
+    releaseHeldPeerInboundMessages('always-deliver')
+  }
+}
+
+export function clearPeerInboundAlwaysDeliver(): void {
+  getCrossSessionInboundState().alwaysDeliver = undefined
+}
+
+/**
+ * Official 2.1.332 #3 (`jCr`): determine whether a held peer message qualifies
+ * for `'mine'` (verified local process running as this user) or `'anyone'`.
+ */
+export function getPeerInboundAlwaysDeliverScopeForMessage(
+  message: unknown,
+): AlwaysDeliverScope {
+  if (message && typeof message === 'object') {
+    const origin = (
+      message as {
+        origin?: { kind?: string; verifiedPeerPid?: number; sender?: string }
+      }
+    ).origin
+    if (origin?.kind === 'peer') {
+      if (origin.sender === 'mine') return 'mine'
+      if (
+        typeof origin.verifiedPeerPid === 'number' &&
+        Number.isInteger(origin.verifiedPeerPid) &&
+        origin.verifiedPeerPid > 0
+      ) {
+        return 'mine'
+      }
+    }
+  }
+  return 'anyone'
+}
+
+/**
+ * Official 2.1.332 #3 (`YTl`): return held messages that would be delivered
+ * immediately if the user chooses the given always-deliver scope (`'mine'`,
+ * `'anyone'`, or `'accept'` for computer-wide).
+ */
+export function getHeldPeerMessagesForAlwaysDeliverScope(
+  scope: AlwaysDeliverScope | 'accept',
+): HeldPeerInboundMessage[] {
+  const { holdBuffer } = getCrossSessionInboundState()
+  return holdBuffer.filter(entry => {
+    if (scope === 'accept') return true
+    if (
+      entry.holdCause === 'explicit-setting' ||
+      entry.holdCause === 'invalid-setting'
+    ) {
+      return false
+    }
+    if (scope === 'mine') {
+      return (
+        getPeerInboundAlwaysDeliverScopeForMessage(entry.message) === 'mine'
+      )
+    }
+    return true
+  })
+}
+
 export function clearPeerInboundHoldBuffer(): void {
-  getCrossSessionInboundState().holdBuffer.length = 0
+  const state = getCrossSessionInboundState()
+  state.holdBuffer.length = 0
+  state.alwaysDeliver = undefined
 }
 
 /** Test / teardown helper — drop mode getter without release. */
@@ -442,6 +545,24 @@ export function gatePeerInboundMessage<T>(
     origin,
     honorFromMode,
   })
+  if (
+    decision.policy === 'hold' &&
+    decision.holdCause !== 'explicit-setting' &&
+    decision.holdCause !== 'invalid-setting' &&
+    decision.holdCause !== 'mode-unknown'
+  ) {
+    const alwaysScope = getPeerInboundAlwaysDeliverScope()
+    const msgScope = getPeerInboundAlwaysDeliverScopeForMessage(message)
+    if (
+      alwaysScope === 'anyone' ||
+      (alwaysScope === 'mine' && msgScope === 'mine')
+    ) {
+      return applyPeerInboundPolicy(message, {
+        policy: 'accept',
+        holdCause: decision.holdCause,
+      })
+    }
+  }
   return applyPeerInboundPolicy(message, decision)
 }
 
@@ -523,9 +644,25 @@ export function releaseHeldPeerInboundMessages(
       origin: peerOriginMetaFromMessage(entry.message),
       honorFromMode,
     })
-    if (decision.policy === 'accept') {
+    let effectivePolicy = decision.policy
+    if (
+      effectivePolicy === 'hold' &&
+      decision.holdCause !== 'explicit-setting' &&
+      decision.holdCause !== 'invalid-setting' &&
+      decision.holdCause !== 'mode-unknown'
+    ) {
+      const alwaysScope = getPeerInboundAlwaysDeliverScope()
+      const msgScope = getPeerInboundAlwaysDeliverScopeForMessage(entry.message)
+      if (
+        alwaysScope === 'anyone' ||
+        (alwaysScope === 'mine' && msgScope === 'mine')
+      ) {
+        effectivePolicy = 'accept'
+      }
+    }
+    if (effectivePolicy === 'accept') {
       released.push(entry)
-    } else if (decision.policy === 'refuse') {
+    } else if (effectivePolicy === 'refuse') {
       dropped += 1
       holdListeners.onState?.(entry, 'denied')
       firePeerReceipt(entry.message, 'denied')
@@ -625,6 +762,8 @@ export function peerInboundReleaseReasonMessage(
       return 'crossSessionInbound now accepts'
     case 'approved':
       return 'you approved it'
+    case 'always-deliver':
+      return 'always deliver is on for this session'
     default:
       return String(reason)
   }

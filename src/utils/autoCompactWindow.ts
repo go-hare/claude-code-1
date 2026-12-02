@@ -7,6 +7,10 @@ import {
   getAutoCompactWindowEnvWarning,
   resolveAutoCompactWindowOverride,
 } from './residualFinalEnvGates.js'
+import {
+  DESKTOP_REPLACED_ADDRESS_MIN_WINDOW_TOKENS,
+  stripSmallAutoCompactWindowBesideGateway,
+} from './settings/hostModelOverlay.js'
 import { logForDebugging } from './debug.js'
 import { getAutoCompactWindowSurface, getSdkBetas } from '../bootstrap/state.js'
 import { getBootstrapSessionHost } from './sessionRoot.js'
@@ -114,6 +118,11 @@ export const AUTO_COMPACT_WINDOW_MIN = 100_000
 export const AUTO_COMPACT_WINDOW_MAX = 1_000_000
 /** densable dialog step zQr */
 export const AUTO_COMPACT_WINDOW_STEP = 100_000
+
+export {
+  DESKTOP_REPLACED_ADDRESS_MIN_WINDOW_TOKENS,
+  stripSmallAutoCompactWindowBesideGateway,
+}
 
 /**
  * Official 2.1.334 #548 (`oK`, `cus`, `uus`): per-model auto-compact auto window

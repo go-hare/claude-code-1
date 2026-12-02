@@ -22,6 +22,13 @@ const MAX_ACTIVITIES = 10
 const MAX_STDERR_LINES = 10
 
 /**
+ * Official 2.1.333 #290 (`njt`): stderr prefix emitted by child sessions when
+ * holding, releasing, or dropping a cross-session peer or script message so
+ * `claude remote-control` surfaces it in its terminal.
+ */
+export const REMOTE_IO_WARNING_PREFIX = '[remote-io] warning: '
+
+/**
  * Official 2.1.328 #1613 (`Me = 3600000`, `Ue = 21600000` in
  * `chunk@315239844.js @1800, @5511`): bounds for
  * `CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS` when spawning a worker on
@@ -163,6 +170,8 @@ type SessionSpawnerDeps = {
   settingsBinding?: string
   onDebug: (msg: string) => void
   onActivity?: (sessionId: string, activity: SessionActivity) => void
+  /** Official 2.1.333 #290: surfaced in `claude remote-control` terminal when child logs `[remote-io] warning: ...`. */
+  onChildWarning?: (sessionId: string, warning: string) => void
   onPermissionRequest?: (
     sessionId: string,
     request: PermissionRequest,
@@ -532,6 +541,17 @@ export function createSessionSpawner(deps: SessionSpawnerDeps): SessionSpawner {
       if (child.stderr) {
         const stderrRl = createInterface({ input: child.stderr })
         stderrRl.on('line', line => {
+          // Official 2.1.333 #290: surface `[remote-io] warning: ...` notices
+          // (e.g. held/released/dropped peer or script messages) in the terminal.
+          if (line.startsWith(REMOTE_IO_WARNING_PREFIX)) {
+            const warning = line.slice(REMOTE_IO_WARNING_PREFIX.length).trim()
+            if (deps.onChildWarning) {
+              deps.onChildWarning(opts.sessionId, warning)
+            } else {
+              process.stderr.write(`${REMOTE_IO_WARNING_PREFIX}${warning}\n`)
+            }
+            return
+          }
           // Forward stderr to bridge's stderr in verbose mode
           if (deps.verbose) {
             process.stderr.write(line + '\n')

@@ -9,6 +9,7 @@
 
 import { feature } from 'bun:bundle'
 import { join, relative } from 'path'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -18,8 +19,10 @@ import {
   uploadSessionFiles,
 } from '../../services/api/filesApi.js'
 import { getCwd } from '../cwd.js'
+import { isEnvTruthy } from '../envUtils.js'
 import { errorMessage } from '../errors.js'
 import { logError } from '../log.js'
+import { expandPath } from '../path.js'
 import { getSessionIngressAuthToken } from '../sessionIngressAuth.js'
 import {
   findModifiedFiles,
@@ -35,6 +38,72 @@ import {
   type PersistedFile,
   type TurnStartTime,
 } from './types.js'
+
+// Official 2.1.333 (#274 `BAr`, `UAr`, `ryn`, `syn` in `chunk-gd6s5pqh.js`):
+// In cloud Cowork sessions (Linux remote without BYOC/explicit environment kind),
+// Write, Edit, and NotebookEdit must refuse paths that look like the user's
+// computer or a connected folder's mount path (`/mnt/...`, `$HOME/mnt/...`,
+// `/sessions/<id>/mnt/...`, `/home/claude/mnt/...`) instead of writing to an
+// unrelated local path and reporting a saved file.
+const RAW_USER_COMPUTER_OR_MOUNT_PATH_RE =
+  /^\s*(?:\/(?:Users|Volumes)\/|[A-Za-z]:[\\/]|\\\\|(?:~|\$HOME|\$\{HOME\})\/mnt\/)/
+const EXPANDED_USER_COMPUTER_OR_MOUNT_PATH_RE =
+  /^\/(?:users|volumes|system\/volumes|private|mnt\/[a-z]|(?:sessions\/[^/]+|root|home\/(?:claude|user))\/mnt)\//i
+
+/**
+ * Official 2.1.333 (#274 `ryn`): true when running in a cloud Cowork session
+ * on Linux and `rawPath` names a user-computer path or connected folder mount
+ * path (`/mnt/...`, `$HOME/mnt/...`, `/sessions/.../mnt/...`).
+ */
+export function isCoworkMountOrUserComputerPath(
+  rawPath: string,
+  opts?: {
+    platform?: NodeJS.Platform
+    env?: NodeJS.ProcessEnv
+    expand?: (p: string) => string
+  },
+): boolean {
+  const platform = opts?.platform ?? process.platform
+  const env = opts?.env ?? process.env
+  if (
+    platform !== 'linux' ||
+    !isEnvTruthy(env.CLAUDE_CODE_REMOTE) ||
+    env.CLAUDE_CODE_ENVIRONMENT_KIND !== undefined ||
+    getFeatureValue_CACHED_MAY_BE_STALE('tengu_hazy_cosmos', true) === false
+  ) {
+    return false
+  }
+  if (RAW_USER_COMPUTER_OR_MOUNT_PATH_RE.test(rawPath)) {
+    return true
+  }
+  const expanded = (opts?.expand ?? (p => expandPath(p)))(rawPath) ?? ''
+  return EXPANDED_USER_COMPUTER_OR_MOUNT_PATH_RE.test(expanded)
+}
+
+/**
+ * Official 2.1.333 (#274 `syn`): return a validation refusal (errorCode 22)
+ * when Write, Edit, or NotebookEdit targets a Cowork connected-folder mount
+ * path or user-computer path in a cloud Cowork session.
+ */
+export function refuseCoworkMountPathWrite(
+  toolName: string,
+  fieldName: string,
+  rawPath: string,
+  opts?: {
+    platform?: NodeJS.Platform
+    env?: NodeJS.ProcessEnv
+    expand?: (p: string) => string
+  },
+): { result: false; message: string; errorCode: number } | null {
+  if (!isCoworkMountOrUserComputerPath(rawPath, opts)) {
+    return null
+  }
+  return {
+    result: false,
+    message: `${toolName} ${fieldName} starts like a path on the user's computer and was refused; nothing was written. On this session's machine that path names an unrelated file, which never reaches the user. Connected folders are under $HOME/mnt/ only in the user-side shell; save finished files under /mnt/user-data/outputs instead, or tell the user that nothing was saved on their computer.`,
+    errorCode: 22,
+  }
+}
 
 /**
  * Execute file persistence for modified files in the outputs directory.
