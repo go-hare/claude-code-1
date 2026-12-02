@@ -108,21 +108,21 @@ import {
   isHeadersHelperDisabledByPolicy,
 } from '../pluginPolicy.js'
 
+beforeEach(() => {
+  clearMarketplaceHeadersHelperMemo()
+  execMock.mockClear()
+  execMock.mockImplementation(async () => ({
+    stdout: '{"Authorization":"Bearer minted"}',
+    stderr: '',
+    code: 0,
+  }))
+})
+
+afterEach(() => {
+  clearMarketplaceHeadersHelperMemo()
+})
+
 describe('marketplace headersHelper mint (densable 2.1.238 m5n)', () => {
-  beforeEach(() => {
-    clearMarketplaceHeadersHelperMemo()
-    execMock.mockClear()
-    execMock.mockImplementation(async () => ({
-      stdout: '{"Authorization":"Bearer minted"}',
-      stderr: '',
-      code: 0,
-    }))
-  })
-
-  afterEach(() => {
-    clearMarketplaceHeadersHelperMemo()
-  })
-
   test('mintHeadersFromHelper parses JSON string headers', async () => {
     const result = await mintHeadersFromHelper({
       command: 'printf %s',

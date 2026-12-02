@@ -38,6 +38,7 @@ import {
 } from '../pluginArchive.js'
 import {
   isLocalMarketplaceSource,
+  isValidGitHubRepoSlug,
   type MarketplaceSource,
   type PluginMarketplace,
   PluginMarketplaceSchema,
@@ -314,12 +315,8 @@ export async function resolveMarketplaceManifestPathInCache(
 ): Promise<string> {
   const effectiveRel = relPath || '.claude-plugin/marketplace.json'
   const candidate = validatePathWithinBase(cacheRoot, effectiveRel)
-  let realBase: string
-  try {
-    realBase = await realpath(cacheRoot)
-  } catch {
-    return candidate
-  }
+  // Fail closed if cacheRoot itself cannot be resolved
+  const realBase = await realpath(cacheRoot)
   const basePrefix = realBase.endsWith(sep) ? realBase : realBase + sep
   try {
     const realCandidate = await realpath(candidate)
@@ -331,21 +328,31 @@ export async function resolveMarketplaceManifestPathInCache(
     return realCandidate
   } catch (err) {
     if (isENOENT(err)) {
-      // File may not exist yet (downstream reports friendly missing-manifest error),
-      // still verify its parent directory (if present) does not escape via symlink.
-      try {
-        const realParent = await realpath(dirname(candidate))
-        if (realParent !== realBase && !realParent.startsWith(basePrefix)) {
-          throw new Error(
-            `Marketplace path '${effectiveRel}' traverses a symlink outside the marketplace repository root`,
-          )
-        }
-      } catch (parentErr) {
-        if (!isENOENT(parentErr)) {
-          throw parentErr
+      // File may not exist yet (downstream reports friendly missing-manifest error);
+      // walk up to the nearest existing ancestor and verify it stays within realBase.
+      let cur = dirname(candidate)
+      while (true) {
+        try {
+          const realAnc = await realpath(cur)
+          if (realAnc !== realBase && !realAnc.startsWith(basePrefix)) {
+            throw new Error(
+              `Marketplace path '${effectiveRel}' traverses a symlink outside the marketplace repository root`,
+            )
+          }
+          return candidate
+        } catch (ancErr) {
+          if (!isENOENT(ancErr)) {
+            throw ancErr
+          }
+          const parent = dirname(cur)
+          if (parent === cur) {
+            throw new Error(
+              `Marketplace path '${effectiveRel}' could not be verified within the marketplace repository root`,
+            )
+          }
+          cur = parent
         }
       }
-      return candidate
     }
     throw err
   }
@@ -425,6 +432,9 @@ export async function loadAndCacheMarketplace(
       }
 
       case 'github': {
+        if (!isValidGitHubRepoSlug(source.repo)) {
+          throw new Error(`Invalid GitHub repository slug: ${source.repo}`)
+        }
         // Smart SSH/HTTPS selection: check if SSH is configured before trying it
         // This avoids waiting for timeout on SSH when it's not configured
         const sshUrl = `git@github.com:${source.repo}.git`

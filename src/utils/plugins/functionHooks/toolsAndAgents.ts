@@ -2176,6 +2176,9 @@ async function registerPluginTool(
 
   const owned = ownPluginRegisteredTools(prefix)
   const tools = [...new Map(owned).set(name, spec).values()]
+  if (typeof registrar.ready === 'function') {
+    await registrar.ready()
+  }
   const { key, config } = registrar(prefix, tools)
 
   // densable r_o — conflict if another MCP server already uses this key;

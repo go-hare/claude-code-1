@@ -509,8 +509,8 @@ export async function gitSubmoduleUpdate(
     gitExe(),
     [
       ...GIT_LONGPATHS_ARGS,
-      '-c',
-      'core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes',
+      ...GIT_HARDENED_CONFIG_ARGS,
+      ...GIT_NO_FILE_PROTOCOL_ARGS,
       ...credentialArgs,
       ...(selection === 'all' ? ['-c', 'submodule.active=.'] : []),
       'submodule',

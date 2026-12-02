@@ -15,31 +15,54 @@ const envFeatures = Object.keys(process.env)
   .map(k => k.replace('FEATURE_', ''))
 const features = [...new Set([...DEFAULT_BUILD_FEATURES, ...envFeatures])]
 
+const macroDefines = getMacroDefines()
+const buildDefine = {
+  ...macroDefines,
+  // React production mode — eliminates _debugStack Error objects
+  // (6,889 objects × ~1.7KB = 12MB in development builds) and removes
+  // prop-type / key warnings not useful in a production CLI tool.
+  'process.env.NODE_ENV': JSON.stringify('production'),
+}
+
 const result = await Bun.build({
-  entrypoints: [
-    'src/entrypoints/cli.tsx',
-    'src/utils/plugins/functionHooksWorker.ts',
-  ],
+  entrypoints: ['src/entrypoints/cli.tsx'],
   outdir,
   naming: {
-    entry: '[name].[ext]',
+    entry: 'cli-entry.[ext]',
   },
   target: 'node',
   splitting: true,
   sourcemap: 'linked',
-  define: {
-    ...getMacroDefines(),
-    // React production mode — eliminates _debugStack Error objects
-    // (6,889 objects × ~1.7KB = 12MB in development builds) and removes
-    // prop-type / key warnings not useful in a production CLI tool.
-    'process.env.NODE_ENV': JSON.stringify('production'),
-  },
+  define: buildDefine,
   features,
 })
 
 if (!result.success) {
   console.error('Build failed:')
   for (const log of result.logs) {
+    console.error(log)
+  }
+  process.exit(1)
+}
+
+// Build functionHooksWorker in an isolated pass so it never forces Bun's
+// code-splitter to hoist a giant shared chunk into dist/cli.js's fast path.
+const workerResult = await Bun.build({
+  entrypoints: ['src/utils/plugins/functionHooksWorker.ts'],
+  outdir,
+  naming: {
+    entry: '[name].[ext]',
+  },
+  target: 'node',
+  splitting: false,
+  sourcemap: 'linked',
+  define: buildDefine,
+  features,
+})
+
+if (!workerResult.success) {
+  console.error('Worker build failed:')
+  for (const log of workerResult.logs) {
     console.error(log)
   }
   process.exit(1)
@@ -87,7 +110,7 @@ for (const file of files) {
 BUN_DESTRUCTURE.lastIndex = 0
 
 console.log(
-  `Bundled ${result.outputs.length} files to ${outdir}/ (patched ${patched} for import.meta.require, ${bunPatched} for Bun destructure)`,
+  `Bundled ${result.outputs.length + workerResult.outputs.length} files to ${outdir}/ (patched ${patched} for import.meta.require, ${bunPatched} for Bun destructure)`,
 )
 
 // Step 4: Copy native .node addon files (audio-capture) and vendored binaries (ripgrep)
@@ -217,16 +240,42 @@ if (srcPath && existsSync(srcPath)) {
   }
 }
 
-// Step 5: Generate cli-bun and cli-node executable entry points
+// Step 5: Generate zero-import dist/cli.js fast-path wrapper plus cli-bun and cli-node entry points.
+// Keeping --version/-v/-V in a tiny entry wrapper avoids eagerly parsing the shared
+// sessionHost chunk before checking version flags, preserving the ~35 MB RSS fast path.
+const cliJs = join(outdir, 'cli.js')
 const cliBun = join(outdir, 'cli-bun.js')
 const cliNode = join(outdir, 'cli-node.js')
+const versionLiteral = macroDefines['MACRO.VERSION'] ?? '""'
+const gitShaLiteral = macroDefines['MACRO.GIT_SHA'] ?? '""'
+
+await writeFile(
+  cliJs,
+  `#!/usr/bin/env bun
+const args = process.argv.slice(2);
+if (
+  (args.length === 1 || (args.length === 2 && args[1] === "--verbose")) &&
+  (args[0] === "--version" || args[0] === "-v" || args[0] === "-V")
+) {
+  console.log(\`\${${versionLiteral}} (Claude Code)\`);
+  if (args.length === 2 && ${gitShaLiteral}) {
+    console.log(\`Commit: \${${gitShaLiteral}}\`);
+  }
+} else {
+  await import("./cli-entry.js");
+}
+`,
+)
 
 await writeFile(cliBun, '#!/usr/bin/env bun\nimport "./cli.js"\n')
 
 await writeFile(cliNode, '#!/usr/bin/env node\nimport "./cli.js"\n')
 
-// Make both executable
+// Make entry points executable
+chmodSync(cliJs, 0o755)
 chmodSync(cliBun, 0o755)
 chmodSync(cliNode, 0o755)
 
-console.log(`Generated ${cliBun} (shebang: bun) and ${cliNode} (shebang: node)`)
+console.log(
+  `Generated ${cliJs}, ${cliBun} (shebang: bun) and ${cliNode} (shebang: node)`,
+)

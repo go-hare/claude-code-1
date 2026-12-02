@@ -1330,6 +1330,52 @@ function transpileModuleToCommonJs(file: string, source: string): string {
   }).outputText
 }
 
+type SurfaceCjsRunner = {
+  push: (fn: unknown, exp: unknown, req: unknown, mod: unknown) => number
+  drop: (token: number) => void
+}
+
+const surfaceCjsRunners = new WeakMap<Context, SurfaceCjsRunner>()
+
+function getOrCreateSurfaceCjsRunner(context: Context): SurfaceCjsRunner {
+  const existing = surfaceCjsRunners.get(context)
+  if (existing) return existing
+  const created = runInContext(
+    `(() => {
+      const _Object = Object
+      const stack = []
+      let seq = 0
+      _Object.defineProperty(globalThis, '__claude_surface_cjs_run__', {
+        value: () => {
+          const entry = stack.pop()
+          if (entry !== undefined) entry.run()
+        },
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      })
+      return {
+        push: (fn, exp, req, mod) => {
+          const id = ++seq
+          stack.push({ id, run: () => fn(exp, req, mod) })
+          return id
+        },
+        drop: id => {
+          for (let i = stack.length - 1; i >= 0; i -= 1) {
+            if (stack[i].id === id) {
+              stack.splice(i, 1)
+              break
+            }
+          }
+        },
+      }
+    })()`,
+    context,
+  ) as SurfaceCjsRunner
+  surfaceCjsRunners.set(context, created)
+  return created
+}
+
 async function loadSurfaceFile(
   pluginName: string,
   root: string,
@@ -1343,6 +1389,7 @@ async function loadSurfaceFile(
   if (typeof vm.SourceTextModule !== 'function') {
     const cjsCache = new Map<string, Record<string, unknown>>()
     const sources = new Map<string, string>([[modulePath, source]])
+    const cjsRunner = getOrCreateSurfaceCjsRunner(context)
 
     const evaluateCjs = (id: string, code: string): Record<string, unknown> => {
       const existing = cjsCache.get(id)
@@ -1401,12 +1448,21 @@ async function loadSurfaceFile(
       const wrapper = new Script(
         `(function(exports, require, module) {\n${code}\n})`,
         { filename: id },
-      ).runInContext(context, { timeout: SURFACE_EVALUATE_MS }) as (
-        exports: unknown,
-        require: unknown,
-        module: unknown,
-      ) => void
-      wrapper(modRecord.exports, vmReq(hostReq), modRecord)
+      ).runInContext(context, { timeout: SURFACE_EVALUATE_MS })
+      const runScript = new Script('__claude_surface_cjs_run__()', {
+        filename: id,
+      })
+      const token = cjsRunner.push(
+        wrapper,
+        modRecord.exports,
+        vmReq(hostReq),
+        modRecord,
+      )
+      try {
+        runScript.runInContext(context, { timeout: SURFACE_EVALUATE_MS })
+      } finally {
+        cjsRunner.drop(token)
+      }
       cjsCache.set(id, modRecord.exports)
       return modRecord.exports
     }
@@ -1421,6 +1477,18 @@ async function loadSurfaceFile(
       transpileModuleToCommonJs(modulePath, rewritten),
     )
   }
+
+  const makeVmError = runInContext(
+    `((err) => {
+      const _Error = Error
+      const msg =
+        err && typeof err === 'object' && 'message' in err
+          ? String(err.message)
+          : String(err)
+      return new _Error(msg)
+    })`,
+    context,
+  ) as (err: unknown) => Error
 
   const modules = new Map<string, SourceTextModule>()
   const sources = new Map<string, string>([[modulePath, source]])
@@ -1466,12 +1534,16 @@ async function loadSurfaceFile(
         meta.url = pathToFileURL(file).href
       },
       async importModuleDynamically(specifier, referrer) {
-        const linked = await link(specifier, referrer)
-        if (linked.status === 'unlinked') await linked.link(link)
-        if (linked.status === 'linked') {
-          await linked.evaluate({ timeout: SURFACE_EVALUATE_MS })
+        try {
+          const linked = await link(specifier, referrer)
+          if (linked.status === 'unlinked') await linked.link(link)
+          if (linked.status === 'linked') {
+            await linked.evaluate({ timeout: SURFACE_EVALUATE_MS })
+          }
+          return linked
+        } catch (err) {
+          throw makeVmError(err)
         }
-        return linked
       },
     })
     modules.set(file, created)

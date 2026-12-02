@@ -71,6 +71,23 @@ function posixQuoteArg(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`
 }
 
+// PowerShell treats ASCII `'` and smart/curly single quotes U+2018..U+201B as
+// single-quote string delimiters; doubling any of them escapes it safely.
+const PS_SINGLE_QUOTE_RE = /['\u2018\u2019\u201A\u201B]/g
+const PS_SINGLE_QUOTES = new Set(["'", '\u2018', '\u2019', '\u201A', '\u201B'])
+const PS_DOUBLE_QUOTES = new Set(['"', '\u201C', '\u201D', '\u201E'])
+
+function escapePowerShellSingleQuoted(value: string): string {
+  return value.replace(PS_SINGLE_QUOTE_RE, '$&$&')
+}
+
+function powerShellQuoteArg(arg: string): string {
+  return `'${escapePowerShellSingleQuoted(arg)}'`
+}
+
+const PS_BARE_PATH_STOP_RE =
+  /[\s"'`;&|<>()$\u2018\u2019\u201A\u201B\u201C\u201D\u201E]/
+
 /**
  * Rewrites `${CLAUDE_PLUGIN_ROOT}` / `${CLAUDE_PLUGIN_DATA}` in shell-form hook
  * commands into safe environment-variable expansions so paths containing shell
@@ -90,67 +107,239 @@ export function rewriteShellPluginPlaceholders(
   if (!tokens.some(t => command.includes(t))) {
     return command
   }
-  let out = ''
-  let quote: "'" | '"' | null = null
-  let i = 0
-  while (i < command.length) {
-    const ch = command[i]!
-    if (
-      !isPowerShell &&
-      ch === '\\' &&
-      quote !== "'" &&
-      i + 1 < command.length
-    ) {
-      out += command.slice(i, i + 2)
-      i += 2
-      continue
-    }
-    if (isPowerShell && ch === '`' && quote !== "'" && i + 1 < command.length) {
-      out += command.slice(i, i + 2)
-      i += 2
-      continue
-    }
-    if (quote === null && (ch === "'" || ch === '"')) {
-      quote = ch
-      out += ch
-      i++
-      continue
-    }
-    if (quote !== null && ch === quote) {
-      quote = null
-      out += ch
-      i++
-      continue
-    }
-    let matched: string | null = null
+
+  const matchTokenAt = (pos: number): string | null => {
     for (const tok of tokens) {
-      if (command.startsWith(tok, i)) {
-        matched = tok
-        break
-      }
+      if (command.startsWith(tok, pos)) return tok
     }
-    if (matched) {
-      const isRoot = matched === '${CLAUDE_PLUGIN_ROOT}'
-      const varName = isRoot ? 'CLAUDE_PLUGIN_ROOT' : 'CLAUDE_PLUGIN_DATA'
-      const rawVal = isRoot ? rootPath : (dataPath ?? '')
-      if (isPowerShell) {
+    return null
+  }
+
+  if (isPowerShell) {
+    let out = ''
+    let quote: "'" | '"' | null = null
+    let i = 0
+    while (i < command.length) {
+      const ch = command[i]!
+      if (ch === '`' && quote !== "'" && i + 1 < command.length) {
+        out += command.slice(i, i + 2)
+        i += 2
+        continue
+      }
+      if (quote === null && PS_SINGLE_QUOTES.has(ch)) {
+        quote = "'"
+        out += ch
+        i++
+        continue
+      }
+      if (quote === null && PS_DOUBLE_QUOTES.has(ch)) {
+        quote = '"'
+        out += ch
+        i++
+        continue
+      }
+      if (quote === "'" && PS_SINGLE_QUOTES.has(ch)) {
+        // Doubled PowerShell single quote inside `'...'` is an escaped literal.
+        if (i + 1 < command.length && PS_SINGLE_QUOTES.has(command[i + 1]!)) {
+          out += command.slice(i, i + 2)
+          i += 2
+          continue
+        }
+        quote = null
+        out += ch
+        i++
+        continue
+      }
+      if (quote === '"' && PS_DOUBLE_QUOTES.has(ch)) {
+        // Doubled PowerShell double quote inside `"..."` is an escaped literal.
+        if (i + 1 < command.length && PS_DOUBLE_QUOTES.has(command[i + 1]!)) {
+          out += command.slice(i, i + 2)
+          i += 2
+          continue
+        }
+        quote = null
+        out += ch
+        i++
+        continue
+      }
+      const matched = matchTokenAt(i)
+      if (matched) {
+        const isRoot = matched === '${CLAUDE_PLUGIN_ROOT}'
+        const varName = isRoot ? 'CLAUDE_PLUGIN_ROOT' : 'CLAUDE_PLUGIN_DATA'
+        const rawVal = isRoot ? rootPath : (dataPath ?? '')
         if (quote === "'") {
-          // Inside PowerShell single quotes, only `'` is special (escaped as `''`).
-          out += rawVal.replace(/'/g, "''")
+          out += escapePowerShellSingleQuoted(rawVal)
+          i += matched.length
         } else if (quote === '"') {
           out += `\${env:${varName}}`
+          i += matched.length
         } else {
-          out += `"\${env:${varName}}"`
+          // Unquoted PowerShell path token: wrap the entire contiguous path
+          // token in double quotes (e.g. "${env:CLAUDE_PLUGIN_ROOT}/run.ps1")
+          // instead of emitting `"${env:CLAUDE_PLUGIN_ROOT}"/run.ps1` which
+          // PowerShell parses as string division.
+          let chunk = `\${env:${varName}}`
+          i += matched.length
+          while (i < command.length) {
+            const nextTok = matchTokenAt(i)
+            if (nextTok) {
+              const nextVar =
+                nextTok === '${CLAUDE_PLUGIN_ROOT}'
+                  ? 'CLAUDE_PLUGIN_ROOT'
+                  : 'CLAUDE_PLUGIN_DATA'
+              chunk += `\${env:${nextVar}}`
+              i += nextTok.length
+              continue
+            }
+            const c = command[i]!
+            if (PS_BARE_PATH_STOP_RE.test(c)) break
+            chunk += c
+            i++
+          }
+          out += `"${chunk}"`
         }
-      } else {
-        if (quote === '"') {
-          out += `\${${varName}}`
-        } else if (quote === "'") {
-          out += `'"\${${varName}}"'`
-        } else {
-          out += `"\${${varName}}"`
-        }
+        continue
       }
+      out += ch
+      i++
+    }
+    return out
+  }
+
+  // Bash / POSIX shell mode: track nested `$(...)` quote frames and ANSI-C `$'...'`
+  // backslash escapes so inner quotes inside `$(...)` never flip outer double-quote state.
+  type BashFrame = {
+    quote: "'" | '"' | "$'" | null
+    inCmdSub: boolean
+    parenDepth: number
+  }
+  const stack: BashFrame[] = [{ quote: null, inCmdSub: false, parenDepth: 0 }]
+  let out = ''
+  let i = 0
+  while (i < command.length) {
+    const top = stack[stack.length - 1]!
+    const ch = command[i]!
+
+    if (top.quote === "$'") {
+      if (ch === '\\' && i + 1 < command.length) {
+        out += command.slice(i, i + 2)
+        i += 2
+        continue
+      }
+      if (ch === "'") {
+        top.quote = null
+        out += ch
+        i++
+        continue
+      }
+      const matched = matchTokenAt(i)
+      if (matched) {
+        const varName =
+          matched === '${CLAUDE_PLUGIN_ROOT}'
+            ? 'CLAUDE_PLUGIN_ROOT'
+            : 'CLAUDE_PLUGIN_DATA'
+        out += `'"\${${varName}}"$'`
+        i += matched.length
+        continue
+      }
+      out += ch
+      i++
+      continue
+    }
+
+    if (top.quote === "'") {
+      if (ch === "'") {
+        top.quote = null
+        out += ch
+        i++
+        continue
+      }
+      const matched = matchTokenAt(i)
+      if (matched) {
+        const varName =
+          matched === '${CLAUDE_PLUGIN_ROOT}'
+            ? 'CLAUDE_PLUGIN_ROOT'
+            : 'CLAUDE_PLUGIN_DATA'
+        out += `'"\${${varName}}"'`
+        i += matched.length
+        continue
+      }
+      out += ch
+      i++
+      continue
+    }
+
+    if (ch === '\\' && i + 1 < command.length) {
+      out += command.slice(i, i + 2)
+      i += 2
+      continue
+    }
+
+    if (ch === '$' && command[i + 1] === '(') {
+      stack.push({ quote: null, inCmdSub: true, parenDepth: 0 })
+      out += '$('
+      i += 2
+      continue
+    }
+
+    if (top.quote === '"') {
+      if (ch === '"') {
+        top.quote = null
+        out += ch
+        i++
+        continue
+      }
+      const matched = matchTokenAt(i)
+      if (matched) {
+        const varName =
+          matched === '${CLAUDE_PLUGIN_ROOT}'
+            ? 'CLAUDE_PLUGIN_ROOT'
+            : 'CLAUDE_PLUGIN_DATA'
+        out += `\${${varName}}`
+        i += matched.length
+        continue
+      }
+      out += ch
+      i++
+      continue
+    }
+
+    // Unquoted Bash context
+    if (ch === '$' && command[i + 1] === "'") {
+      top.quote = "$'"
+      out += "$'"
+      i += 2
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      top.quote = ch
+      out += ch
+      i++
+      continue
+    }
+    if (top.inCmdSub && ch === '(') {
+      top.parenDepth++
+      out += ch
+      i++
+      continue
+    }
+    if (top.inCmdSub && ch === ')') {
+      if (top.parenDepth > 0) {
+        top.parenDepth--
+      } else if (stack.length > 1) {
+        stack.pop()
+      }
+      out += ch
+      i++
+      continue
+    }
+    const matched = matchTokenAt(i)
+    if (matched) {
+      const varName =
+        matched === '${CLAUDE_PLUGIN_ROOT}'
+          ? 'CLAUDE_PLUGIN_ROOT'
+          : 'CLAUDE_PLUGIN_DATA'
+      out += `"\${${varName}}"`
       i += matched.length
       continue
     }
@@ -515,6 +704,36 @@ export async function execCommandHook(
     }
   }
 
+  const wrapHookCommandSandboxedArgv = async (
+    cmd: string,
+    binShell?: string,
+  ): Promise<{ argv: string[]; env: NodeJS.ProcessEnv }> => {
+    try {
+      const wrapped = await SandboxManager.wrapWithSandboxArgv(
+        cmd,
+        binShell,
+        hookSandboxConfig,
+        signal,
+        safeCwd,
+      )
+      usedSandbox = true
+      logForDebugging(
+        `Hook command sandboxed via native argv (network-only): ${hook.command}`,
+        { level: 'verbose' },
+      )
+      return wrapped
+    } catch (sandboxError) {
+      const msg = errorMessage(sandboxError)
+      logForDebugging(
+        `Failed to sandbox hook command, refusing unsandboxed execution: ${msg}`,
+        { level: 'error' },
+      )
+      throw new Error(
+        `Failed to sandbox hook command "${hook.command}": ${msg}`,
+      )
+    }
+  }
+
   if (
     isExecForm &&
     typeof command === 'string' &&
@@ -532,16 +751,46 @@ export async function execCommandHook(
   let child: ChildProcessWithoutNullStreams
   if (isExecForm) {
     if (sandboxingEnabled) {
-      const quotedExec = [command, ...(execArgs ?? [])]
-        .map(posixQuoteArg)
-        .join(' ')
-      const wrappedExec = await wrapHookCommandSandboxed(quotedExec)
-      child = spawn(wrappedExec, [], {
-        env: envVars,
-        cwd: safeCwd,
-        shell: resolveBashShell(),
-        windowsHide: true,
-      }) as ChildProcessWithoutNullStreams
+      if (isWindows) {
+        const gitBashPath = findGitBashPathOrNull()
+        if (gitBashPath) {
+          const quotedExec = [command, ...(execArgs ?? [])]
+            .map(posixQuoteArg)
+            .join(' ')
+          const wrapped = await wrapHookCommandSandboxedArgv(
+            quotedExec,
+            gitBashPath,
+          )
+          child = spawn(wrapped.argv[0]!, wrapped.argv.slice(1), {
+            env: { ...wrapped.env, ...envVars },
+            cwd: safeCwd,
+            windowsHide: true,
+          }) as ChildProcessWithoutNullStreams
+        } else {
+          const pwshPath = await getCachedPowerShellPath()
+          const psExec = `& ${[command, ...(execArgs ?? [])].map(powerShellQuoteArg).join(' ')}`
+          const wrapped = await wrapHookCommandSandboxedArgv(
+            psExec,
+            pwshPath ?? undefined,
+          )
+          child = spawn(wrapped.argv[0]!, wrapped.argv.slice(1), {
+            env: { ...wrapped.env, ...envVars },
+            cwd: safeCwd,
+            windowsHide: true,
+          }) as ChildProcessWithoutNullStreams
+        }
+      } else {
+        const quotedExec = [command, ...(execArgs ?? [])]
+          .map(posixQuoteArg)
+          .join(' ')
+        const wrappedExec = await wrapHookCommandSandboxed(quotedExec)
+        child = spawn(wrappedExec, [], {
+          env: envVars,
+          cwd: safeCwd,
+          shell: resolveBashShell(),
+          windowsHide: true,
+        }) as ChildProcessWithoutNullStreams
+      }
     } else {
       child = spawn(command, execArgs ?? [], {
         env: envVars,
@@ -566,14 +815,25 @@ export async function execCommandHook(
     )
     const psArgs = buildPowerShellArgs(psCommand)
     if (sandboxingEnabled) {
-      const quotedPs = [pwshPath, ...psArgs].map(posixQuoteArg).join(' ')
-      const wrappedPs = await wrapHookCommandSandboxed(quotedPs)
-      child = spawn(wrappedPs, [], {
-        env: envVars,
-        cwd: safeCwd,
-        shell: resolveBashShell(),
-        windowsHide: true,
-      }) as ChildProcessWithoutNullStreams
+      if (isWindows) {
+        // On Windows, invoke the native Windows sandbox argv wrapper with
+        // PowerShell directly instead of forcing Git Bash via resolveBashShell().
+        const wrapped = await wrapHookCommandSandboxedArgv(psCommand, pwshPath)
+        child = spawn(wrapped.argv[0]!, wrapped.argv.slice(1), {
+          env: { ...wrapped.env, ...envVars },
+          cwd: safeCwd,
+          windowsHide: true,
+        }) as ChildProcessWithoutNullStreams
+      } else {
+        const quotedPs = [pwshPath, ...psArgs].map(posixQuoteArg).join(' ')
+        const wrappedPs = await wrapHookCommandSandboxed(quotedPs)
+        child = spawn(wrappedPs, [], {
+          env: envVars,
+          cwd: safeCwd,
+          shell: resolveBashShell(),
+          windowsHide: true,
+        }) as ChildProcessWithoutNullStreams
+      }
     } else {
       child = spawn(pwshPath, psArgs, {
         env: envVars,

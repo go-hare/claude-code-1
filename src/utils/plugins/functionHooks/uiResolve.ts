@@ -14,17 +14,32 @@ export function flattenUiResolveChildren(input: unknown): unknown[] {
   if (input === undefined || input === null || typeof input === 'boolean') {
     return []
   }
-  const raw = Array.isArray(input) ? input : [input]
-  return raw
-    .flat(Number.POSITIVE_INFINITY)
-    .filter(c => c !== null && c !== undefined && typeof c !== 'boolean')
-    .map(c => (typeof c === 'number' ? String(c) : c))
+  const out: unknown[] = []
+  const stack: unknown[] = [input]
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    if (cur === undefined || cur === null || typeof cur === 'boolean') {
+      continue
+    }
+    if (Array.isArray(cur)) {
+      for (let i = cur.length - 1; i >= 0; i -= 1) {
+        stack.push(cur[i])
+      }
+      continue
+    }
+    out.push(typeof cur === 'number' ? String(cur) : cur)
+  }
+  return out
 }
 
 function extractUiChildText(item: unknown): string {
   if (typeof item === 'string' || typeof item === 'number') return String(item)
   if (isEventRecord(item) && Array.isArray(item.children)) {
-    return item.children.map(extractUiChildText).join('')
+    const parts: string[] = []
+    for (let i = 0; i < item.children.length; i += 1) {
+      parts.push(extractUiChildText(item.children[i]))
+    }
+    return parts.join('')
   }
   return ''
 }

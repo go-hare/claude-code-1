@@ -23,6 +23,7 @@ import {
   isBlockedOfficialName,
   isLocalMarketplaceSource,
   isMarketplaceAutoUpdate,
+  isValidGitHubRepoSlug,
   type KnownMarketplace,
   type MarketplaceSource,
 } from '../schemas.js'
@@ -497,6 +498,9 @@ export async function refreshMarketplace(
       }
       // Git sources: do in-place git pull (preserves commit when SHA-pinned)
       if (source.source === 'github') {
+        if (!isValidGitHubRepoSlug(source.repo)) {
+          throw new Error(`Invalid GitHub repository slug: ${source.repo}`)
+        }
         // Same SSH/HTTPS fallback as loadAndCacheMarketplace: if the pull
         // succeeds the remote URL in .git/config is used, but a re-clone
         // needs a URL — pick the right protocol up-front and fall back.

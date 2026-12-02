@@ -71,17 +71,77 @@ export type EngineCreateAnalysisResult =
     }
 
 const MAX_ENGINE_SCAN_SCOPE_DEPTH = 2000
+const MAX_ENGINE_SCAN_AST_DEPTH = 2200
+const MAX_PREPARSE_EXPR_NESTING = 512
+
+/**
+ * Fast O(n) pre-parse nesting scan for `(` / `[` delimiters (ignoring strings
+ * and comments) so deeply nested expressions like `"(".repeat(4000)` are
+ * rejected before TypeScript's recursive-descent parser stack-overflows.
+ */
+export function findExcessiveExprNestingLine(
+  source: string,
+  maxDepth: number = MAX_PREPARSE_EXPR_NESTING,
+): number | undefined {
+  let depth = 0
+  let line = 1
+  let i = 0
+  const len = source.length
+  while (i < len) {
+    const ch = source[i]!
+    if (ch === '\n') {
+      line += 1
+      i += 1
+      continue
+    }
+    if (ch === '/' && source[i + 1] === '/') {
+      i += 2
+      while (i < len && source[i] !== '\n') i += 1
+      continue
+    }
+    if (ch === '/' && source[i + 1] === '*') {
+      i += 2
+      while (i < len && !(source[i] === '*' && source[i + 1] === '/')) {
+        if (source[i] === '\n') line += 1
+        i += 1
+      }
+      i += 2
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch
+      i += 1
+      while (i < len && source[i] !== q) {
+        if (source[i] === '\\') {
+          if (source[i + 1] === '\n') line += 1
+          i += 2
+          continue
+        }
+        if (source[i] === '\n') line += 1
+        i += 1
+      }
+      i += 1
+      continue
+    }
+    if (ch === '(' || ch === '[') {
+      depth += 1
+      if (depth > maxDepth) return line
+    } else if (ch === ')' || ch === ']') {
+      if (depth > 0) depth -= 1
+    }
+    i += 1
+  }
+  return undefined
+}
 
 export function loadTypeScript(): typeof TS | undefined {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    return require('typescript') as typeof TS
+    // Resolve dynamically at runtime so Bun's bundler does not inline the
+    // ~9 MB TypeScript compiler into dist/cli.js or dist/functionHooksWorker.js.
+    const spec = ['type', 'script'].join('')
+    return createRequire(import.meta.url)(spec) as typeof TS
   } catch {
-    try {
-      return createRequire(import.meta.url)('typescript') as typeof TS
-    } catch {
-      return undefined
-    }
+    return undefined
   }
 }
 
@@ -749,18 +809,41 @@ export function analyzeEngineCreateHookInSource(
   const ts = loadTypeScript()
   if (!ts) return undefined
 
-  const sf = ts.createSourceFile(
-    moduleName,
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-  )
+  const excessiveLine = findExcessiveExprNestingLine(source)
+  if (excessiveLine !== undefined) {
+    return {
+      isInForm: false,
+      file: moduleName,
+      line: excessiveLine,
+      part: 'scope-depth',
+      message: `${moduleName}:${excessiveLine}: code nested too deep to scan (more than ${MAX_PREPARSE_EXPR_NESTING} nested expression levels)`,
+    }
+  }
 
-  // Iterative scope-depth check before recursive AST walks to prevent stack overflow
+  let sf: TS.SourceFile
+  try {
+    sf = ts.createSourceFile(moduleName, source, ts.ScriptTarget.Latest, true)
+  } catch (err) {
+    if (err instanceof RangeError) {
+      return {
+        isInForm: false,
+        file: moduleName,
+        line: 1,
+        part: 'scope-depth',
+        message: `${moduleName}:1: code nested too deep to scan`,
+      }
+    }
+    throw err
+  }
+
+  // Iterative scope-depth AND total AST-depth check before recursive AST walks
+  // to prevent stack overflow from deeply nested expressions like `((((1))))`.
   {
-    const stack: Array<{ node: TS.Node; depth: number }> = [
-      { node: sf, depth: 0 },
-    ]
+    const stack: Array<{
+      node: TS.Node
+      scopeDepth: number
+      astDepth: number
+    }> = [{ node: sf, scopeDepth: 0, astDepth: 0 }]
     while (stack.length > 0) {
       const current = stack.pop()!
       const isScope =
@@ -773,8 +856,14 @@ export function analyzeEngineCreateHookInSource(
         ts.isDoStatement(current.node) ||
         ts.isSwitchStatement(current.node) ||
         ts.isCatchClause(current.node)
-      const nextDepth = isScope ? current.depth + 1 : current.depth
-      if (nextDepth > MAX_ENGINE_SCAN_SCOPE_DEPTH) {
+      const nextScopeDepth = isScope
+        ? current.scopeDepth + 1
+        : current.scopeDepth
+      const nextAstDepth = current.astDepth + 1
+      if (
+        nextScopeDepth > MAX_ENGINE_SCAN_SCOPE_DEPTH ||
+        nextAstDepth > MAX_ENGINE_SCAN_AST_DEPTH
+      ) {
         const line =
           sf.getLineAndCharacterOfPosition(current.node.getStart(sf)).line + 1
         return {
@@ -782,11 +871,18 @@ export function analyzeEngineCreateHookInSource(
           file: moduleName,
           line,
           part: 'scope-depth',
-          message: `${moduleName}:${line}: code nested too deep to scan (more than ${MAX_ENGINE_SCAN_SCOPE_DEPTH} scopes)`,
+          message:
+            nextScopeDepth > MAX_ENGINE_SCAN_SCOPE_DEPTH
+              ? `${moduleName}:${line}: code nested too deep to scan (more than ${MAX_ENGINE_SCAN_SCOPE_DEPTH} scopes)`
+              : `${moduleName}:${line}: code nested too deep to scan (more than ${MAX_ENGINE_SCAN_AST_DEPTH} AST levels)`,
         }
       }
       ts.forEachChild(current.node, child => {
-        stack.push({ node: child, depth: nextDepth })
+        stack.push({
+          node: child,
+          scopeDepth: nextScopeDepth,
+          astDepth: nextAstDepth,
+        })
       })
     }
   }

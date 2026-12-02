@@ -168,7 +168,18 @@ function engineConfig(
           ),
         )
       }
-      return hostOp(environmentId, 'config.set', [{ key, value }])
+      const normalizedValue = Array.isArray(value)
+        ? (() => {
+            const copy: string[] = []
+            for (let i = 0; i < value.length; i += 1) {
+              copy.push(value[i] as string)
+            }
+            return copy
+          })()
+        : value
+      return hostOp(environmentId, 'config.set', [
+        { key, value: normalizedValue },
+      ])
     },
   }
 }
@@ -515,15 +526,18 @@ function engineClock(
     sleep: (ms: unknown, opts?: unknown) => {
       const delay = clockMs(ms, plugin, 'sleep')
       const rec = isEventRecord(opts) ? opts : undefined
-      const signal =
-        rec?.signal !== undefined && isAbortSignal(rec.signal)
-          ? rec.signal
-          : undefined
+      if (rec?.signal !== undefined && !isAbortSignal(rec.signal)) {
+        return Promise.reject(
+          new Error(
+            `${plugin}: $.clock.sleep options.signal must be an AbortSignal`,
+          ),
+        )
+      }
       return hostOpWithSignal(
         environmentId,
         'clock.sleep',
         { ms: delay },
-        signal ?? (rec?.signal !== undefined ? rec.signal : undefined),
+        rec?.signal,
       )
     },
     after: (ms: unknown, fn: unknown) => schedule('after', ms, fn, false),
@@ -629,7 +643,12 @@ async function engineUiAsk(
     : isEventRecord(opts)
       ? opts
       : {}
-  const options = (Array.isArray(bag.options) ? bag.options : []).map(String)
+  const options: string[] = []
+  if (Array.isArray(bag.options)) {
+    for (let i = 0; i < bag.options.length; i += 1) {
+      options.push(String(bag.options[i]))
+    }
+  }
   if (options.length > UI_ASK_MAX_OPTIONS) {
     throw new Error(
       `${plugin}: $.ui.ask takes at most ${UI_ASK_MAX_OPTIONS} options (got ${options.length})`,
@@ -1157,27 +1176,33 @@ function hostOpWithSignal(
   payload: Record<string, unknown>,
   signal: unknown,
 ): Promise<unknown> {
+  const validSignal = isAbortSignal(signal) ? signal : undefined
   const port = fhState().hostOpPorts.get(environmentId)
   if (!port) {
     return handleHostOp(
       op,
-      [{ ...payload, ...(signal !== undefined && { signal }) }],
+      [
+        {
+          ...payload,
+          ...(validSignal !== undefined && { signal: validSignal }),
+        },
+      ],
       environmentId,
     )
   }
-  if (!isAbortSignal(signal)) {
+  if (validSignal === undefined) {
     return hostOp(environmentId, op, [payload])
   }
   const abortId = randomUUID()
   const sendAbort = () => {
     port.postMessage({ type: 'op_abort', abortId })
   }
-  if (signal.aborted) {
+  if (validSignal.aborted) {
     return Promise.reject(new Error(`${op} aborted`))
   }
-  signal.addEventListener('abort', sendAbort, { once: true })
+  validSignal.addEventListener('abort', sendAbort, { once: true })
   return hostOp(environmentId, op, [{ ...payload, abortId }]).finally(() => {
-    signal.removeEventListener('abort', sendAbort)
+    validSignal.removeEventListener('abort', sendAbort)
   })
 }
 
@@ -1250,6 +1275,18 @@ function hostTable(
   return table
 }
 
+const suppressedInterfaceMeta = new WeakMap<
+  object,
+  { noun: string; by: string }
+>()
+
+export function getSuppressedInterfaceMeta(
+  value: unknown,
+): { noun: string; by: string } | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  return suppressedInterfaceMeta.get(value)
+}
+
 /**
  * densable `Ct` — suppressed noun is a Proxy: any method rejects with Jxr.
  */
@@ -1258,7 +1295,7 @@ function suppressedInterface(
   by: string,
 ): Record<string, unknown> {
   const empty = Object.freeze(Object.create(null)) as Record<string, unknown>
-  return new Proxy(empty, {
+  const proxy = new Proxy(empty, {
     get(_target, prop) {
       if (typeof prop !== 'string' || SUPPRESSED_PROXY_SKIP.has(prop)) {
         return undefined
@@ -1268,6 +1305,8 @@ function suppressedInterface(
       }
     },
   })
+  suppressedInterfaceMeta.set(proxy, { noun, by })
+  return proxy
 }
 
 export function finalizeOwnedTable(
@@ -1430,23 +1469,20 @@ function storedValueOf(atom: FrozenAtom, value: unknown): unknown {
 
 type StateAccessor = {
   get?: (ref: unknown) => Promise<unknown>
-  set?: (
-    ref: unknown,
-    value: unknown,
-    opts?: { ifVersion?: number },
-  ) => Promise<unknown>
+  set?: (ref: unknown, value: unknown, opts?: unknown) => Promise<unknown>
 }
 
 async function readStateViaEngine(
   $: { state?: unknown } | undefined,
   ref: StateAtomRef,
+  toVmArg?: (v: unknown) => unknown,
 ): Promise<{ value?: unknown; version?: number }> {
   const stateObj = isEventRecord($?.state)
     ? ($?.state as StateAccessor)
     : undefined
   const held =
     typeof stateObj?.get === 'function'
-      ? await stateObj.get(ref)
+      ? await stateObj.get(toVmArg ? toVmArg(ref) : ref)
       : await handleHostOp('state.get', [ref])
   return (isEventRecord(held) ? held : {}) as {
     value?: unknown
@@ -1459,23 +1495,30 @@ async function writeStateViaEngine(
   ref: StateAtomRef,
   value: unknown,
   opts: { ifVersion: number },
+  ownerPlugin?: string,
+  toVmArg?: (v: unknown) => unknown,
 ): Promise<unknown> {
   const stateObj = isEventRecord($?.state)
     ? ($?.state as StateAccessor)
     : undefined
   if (typeof stateObj?.set === 'function') {
-    return stateObj.set(ref, value, opts)
+    return stateObj.set(
+      toVmArg ? toVmArg(ref) : ref,
+      toVmArg ? toVmArg(value) : value,
+      toVmArg ? toVmArg(opts) : opts,
+    )
   }
-  return handleHostOp('state.set', [ref, value, opts])
+  return handleHostOp('state.set', [ref, value, opts], ownerPlugin)
 }
 
 async function peekState(
   $: { state?: unknown } | undefined,
   source: unknown,
+  toVmArg?: (v: unknown) => unknown,
 ): Promise<{ value: unknown; versions: number[] }> {
   if (isAtom(source)) {
     // densable peek goes through $.state.get (Gpr missing → version 0)
-    const held = await readStateViaEngine($, source.ref)
+    const held = await readStateViaEngine($, source.ref, toVmArg)
     return {
       value: atomValueOf(source, held.value),
       versions: [held.version ?? 0],
@@ -1483,15 +1526,29 @@ async function peekState(
   }
   if (!isDerived(source)) {
     const ref = readStateRef(source, 'get')
-    const held = await readStateViaEngine($, ref)
+    const held = await readStateViaEngine($, ref, toVmArg)
     return { value: held.value, versions: [held.version ?? 0] }
   }
-  const parts = await Promise.all(source.sources.map(one => peekState($, one)))
-  const versions = parts.flatMap(part => part.versions)
+  const sourceList = source.sources
+  const partPromises: Array<Promise<{ value: unknown; versions: number[] }>> =
+    []
+  for (let i = 0; i < sourceList.length; i += 1) {
+    partPromises.push(peekState($, sourceList[i], toVmArg))
+  }
+  const parts = await Promise.all(partPromises)
+  const versions: number[] = []
+  const values: unknown[] = []
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!
+    for (let j = 0; j < part.versions.length; j += 1) {
+      versions.push(part.versions[j]!)
+    }
+    values.push(toVmArg ? toVmArg(part.value) : part.value)
+  }
   const key = versions.join(',')
   const memo = source.memo
   if (memo.versions !== key) {
-    memo.value = source.compute(...parts.map(part => part.value))
+    memo.value = source.compute(...values)
     memo.versions = key
   }
   return { value: memo.value, versions }
@@ -1504,6 +1561,7 @@ async function peekState(
  */
 export function createClaudeCodeExports(
   context?: Context,
+  pluginName?: string,
 ): Record<string, unknown> {
   const hostAtom = (
     ref: StateAtomRef,
@@ -1524,11 +1582,16 @@ export function createClaudeCodeExports(
     freezeArray: (arr: unknown[]) => readonly unknown[] = arr =>
       Object.freeze(arr),
   ): FrozenDerived => {
+    if (!Array.isArray(sources)) {
+      throw new TypeError('derive takes an array of sources')
+    }
     const memo: DerivedMemo = Object.create(null) as DerivedMemo
-    const mapped = sources.map(one => {
+    const mapped: unknown[] = []
+    for (let i = 0; i < sources.length; i += 1) {
+      const one = sources[i]
       const isMade = isAtom(one) || isDerived(one)
-      return isMade ? one : frozenRef(readStateRef(one, 'get'))
-    })
+      mapped.push(isMade ? one : frozenRef(readStateRef(one, 'get')))
+    }
     return Object.freeze(
       Object.assign(Object.create(null), {
         [DERIVED_BRAND]: memo,
@@ -1548,24 +1611,33 @@ export function createClaudeCodeExports(
           }),
         ) as FrozenAtom)
       : frozenRef(readStateRef(family, 'get'), event.requestId)
-  const hostRead = async ($: { state?: unknown }, source: unknown) =>
-    (await peekState($, source)).value
+  const hostRead = async (
+    $: { state?: unknown },
+    source: unknown,
+    toVmArg?: (v: unknown) => unknown,
+  ) => (await peekState($, source, toVmArg)).value
   const hostUpdate = async (
     $: { state?: unknown },
     target: unknown,
     change: (current: unknown) => unknown,
+    toVmArg?: (v: unknown) => unknown,
   ) => {
     const ref = isAtom(target) ? target.ref : readStateRef(target, 'set')
     for (let tries = 0; tries < UPDATE_TRIES_MAX; tries += 1) {
-      const held = await readStateViaEngine($, ref)
+      const held = await readStateViaEngine($, ref, toVmArg)
       const current = isAtom(target)
         ? atomValueOf(target, held.value)
         : held.value
-      const next = change(current)
+      const next = change(toVmArg ? toVmArg(current) : current)
       const stored = isAtom(target) ? storedValueOf(target, next) : next
-      const wrote = await writeStateViaEngine($, ref, stored, {
-        ifVersion: held.version ?? 0,
-      })
+      const wrote = await writeStateViaEngine(
+        $,
+        ref,
+        stored,
+        { ifVersion: held.version ?? 0 },
+        pluginName,
+        toVmArg,
+      )
       if (isEventRecord(wrote) && wrote.isSet === true) return next
     }
     throw new Error(
@@ -1578,8 +1650,12 @@ export function createClaudeCodeExports(
       atom: hostAtom,
       derive: hostDerive,
       memberOf: hostMemberOf,
-      read: hostRead,
-      update: hostUpdate,
+      read: ($: { state?: unknown }, source: unknown) => hostRead($, source),
+      update: (
+        $: { state?: unknown },
+        target: unknown,
+        change: (current: unknown) => unknown,
+      ) => hostUpdate($, target, change),
     }
   }
 
@@ -1591,37 +1667,55 @@ export function createClaudeCodeExports(
       const _Error = Error
       const _Object = Object
       const _Array = Array
+      const _Function = Function
       const _Promise = Promise
       const _WeakMap = WeakMap
       const wrapErr = err => new _Error(err && err.message ? String(err.message) : String(err))
-      const toVmValue = (v, seen = new _WeakMap()) => {
+      const toVmValue = (v, seen = new _WeakMap(), depth = 0) => {
+        if (depth > 32) return undefined
         if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return v
-        if (typeof v === 'function') return undefined
+        if (typeof v === 'function') return v instanceof _Function ? v : undefined
         if (seen.has(v)) return seen.get(v)
         if (_Array.isArray(v)) {
           if (v instanceof _Array) return v
           const out = []
           seen.set(v, out)
-          for (let i = 0; i < v.length; i += 1) out.push(toVmValue(v[i], seen))
+          for (let i = 0; i < v.length; i += 1) out.push(toVmValue(v[i], seen, depth + 1))
           return out
         }
         const proto = _Object.getPrototypeOf(v)
-        if (proto === null || v instanceof _Object) return v
-        const out = {}
+        if (v instanceof _Object) return v
+        const out = proto === null ? _Object.create(null) : {}
         seen.set(v, out)
-        for (const k of _Object.keys(v)) out[k] = toVmValue(v[k], seen)
+        const keys = _Object.keys(v)
+        for (let i = 0; i < keys.length; i += 1) {
+          const k = keys[i]
+          const desc = _Object.getOwnPropertyDescriptor(v, k)
+          if (!desc || typeof desc.get === 'function' || typeof desc.set === 'function') continue
+          out[k] = toVmValue(desc.value, seen, depth + 1)
+        }
+        if (proto === null) {
+          const syms = _Object.getOwnPropertySymbols(v)
+          for (let i = 0; i < syms.length; i += 1) {
+            const s = syms[i]
+            const desc = _Object.getOwnPropertyDescriptor(v, s)
+            if (!desc || !desc.enumerable || typeof desc.get === 'function' || typeof desc.set === 'function') continue
+            out[s] = toVmValue(desc.value, seen, depth + 1)
+          }
+        }
+        if (_Object.isFrozen(v)) _Object.freeze(out)
         return out
       }
       const makeVmFrozenArray = arr => {
         const out = []
-        for (let i = 0; i < arr.length; i += 1) out.push(arr[i])
+        for (let i = 0; i < arr.length; i += 1) out.push(toVmValue(arr[i]))
         return _Object.freeze(out)
       }
-      const atom = (...args) => { try { return hAtom(...args) } catch (e) { throw wrapErr(e) } }
-      const derive = (...args) => { try { return hDerive(args[0], args[1], makeVmFrozenArray) } catch (e) { throw wrapErr(e) } }
-      const memberOf = (...args) => { try { return hMemberOf(...args) } catch (e) { throw wrapErr(e) } }
-      const read = (...args) => _Promise.resolve().then(() => hRead(...args)).then(v => toVmValue(v)).catch(e => { throw wrapErr(e) })
-      const update = (...args) => _Promise.resolve().then(() => hUpdate(...args)).then(v => toVmValue(v)).catch(e => { throw wrapErr(e) })
+      const atom = (...args) => { try { return toVmValue(hAtom(...args)) } catch (e) { throw wrapErr(e) } }
+      const derive = (...args) => { try { return toVmValue(hDerive(args[0], args[1], makeVmFrozenArray)) } catch (e) { throw wrapErr(e) } }
+      const memberOf = (...args) => { try { return toVmValue(hMemberOf(...args)) } catch (e) { throw wrapErr(e) } }
+      const read = (...args) => _Promise.resolve().then(() => hRead(args[0], args[1], v => toVmValue(v))).then(v => toVmValue(v)).catch(e => { throw wrapErr(e) })
+      const update = (...args) => _Promise.resolve().then(() => hUpdate(args[0], args[1], args[2], v => toVmValue(v))).then(v => toVmValue(v)).catch(e => { throw wrapErr(e) })
       return _Object.freeze({ __proto__: null, atom: _Object.freeze(atom), derive: _Object.freeze(derive), memberOf: _Object.freeze(memberOf), read: _Object.freeze(read), update: _Object.freeze(update) })
     })`,
     context,
@@ -1630,8 +1724,11 @@ export function createClaudeCodeExports(
   return wrap(hostAtom, hostDerive, hostMemberOf, hostRead, hostUpdate)
 }
 
-export function claudeCodeModule(context: Context): SyntheticModule {
-  const exportsObj = createClaudeCodeExports(context)
+export function claudeCodeModule(
+  context: Context,
+  pluginName?: string,
+): SyntheticModule {
+  const exportsObj = createClaudeCodeExports(context, pluginName)
   const module = new vm.SyntheticModule(
     [...CLAUDE_CODE_EXPORTS],
     function () {

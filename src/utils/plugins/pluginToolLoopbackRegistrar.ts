@@ -52,6 +52,8 @@ export type PluginToolRegistrar = ((
   tools: PluginRegisteredToolSpec[],
 ) => PluginToolRegistrarResult) & {
   serves?: (url: string) => boolean
+  /** Resolves with the bound loopback port once the server is listening (required on Node.js). */
+  ready?: () => Promise<number>
 }
 
 type LoopbackState = {
@@ -60,6 +62,7 @@ type LoopbackState = {
 
 type LoopbackServer = {
   readonly port: number
+  readonly ready: Promise<number>
   stop(closeActiveConnections?: boolean): void
 }
 
@@ -495,6 +498,7 @@ async function handleNodeLoopbackRequest(
 function createNodeLoopbackServer(
   state: LoopbackState,
   activeScopes: Set<SessionLoopbackScope>,
+  onFatalError: () => void,
 ): LoopbackServer {
   const httpServer = createServer((req, res) => {
     if (
@@ -512,30 +516,68 @@ function createNodeLoopbackServer(
       socket.destroy()
     }
   })
+
+  let resolveReady!: (port: number) => void
+  let rejectReady!: (err: Error) => void
+  let settled = false
+  const ready = new Promise<number>((resolve, reject) => {
+    resolveReady = resolve
+    rejectReady = reject
+  })
+  // Prevent unhandled-rejection crashes when callers don't explicitly await ready()
+  ready.catch(() => {})
+
   httpServer.on('error', err => {
     logForDebugging(
       `$.tool.register: node loopback server error: ${err.message}`,
       { level: 'error' },
     )
+    state.port = 0
+    onFatalError()
+    try {
+      httpServer.close()
+    } catch {
+      // ignore close errors on a failed server
+    }
+    if (!settled) {
+      settled = true
+      rejectReady(err)
+    }
   })
-  // Always bind explicitly to 127.0.0.1 (never all interfaces 0.0.0.0 / ::).
-  // Under Bun, listen(0, '127.0.0.1') assigns the port synchronously.
-  // Under Node.js, passing a host defers bind via dns.lookup, so pre-pick an
-  // ephemeral loopback port to keep registrar startup synchronous and loopback-only.
+
+  // Always bind port 0 on 127.0.0.1 so the OS assigns an unoccupied ephemeral
+  // loopback port — never guess a random port that could collide with an
+  // unrelated local process (EADDRINUSE).
   let port = 0
-  if (typeof Bun !== 'undefined') {
-    httpServer.listen(0, '127.0.0.1')
-    const address = httpServer.address()
-    port = address !== null && typeof address === 'object' ? address.port : 0
-  } else {
-    port = 49152 + Math.floor(Math.random() * 15000)
-    httpServer.listen(port, '127.0.0.1')
-    httpServer.once('listening', () => {
-      const addr = httpServer.address()
-      if (addr !== null && typeof addr === 'object' && addr.port > 0) {
-        state.port = addr.port
+  httpServer.once('listening', () => {
+    const addr = httpServer.address()
+    if (addr !== null && typeof addr === 'object' && addr.port > 0) {
+      port = addr.port
+      state.port = addr.port
+      if (!settled) {
+        settled = true
+        resolveReady(addr.port)
       }
-    })
+    } else if (!settled) {
+      settled = true
+      state.port = 0
+      onFatalError()
+      rejectReady(new Error('loopback server failed to obtain a bound port'))
+    }
+  })
+  httpServer.listen(0, '127.0.0.1')
+  const syncAddress = httpServer.address()
+  if (
+    syncAddress !== null &&
+    typeof syncAddress === 'object' &&
+    syncAddress.port > 0
+  ) {
+    port = syncAddress.port
+    state.port = syncAddress.port
+    if (!settled) {
+      settled = true
+      resolveReady(syncAddress.port)
+    }
   }
   httpServer.unref()
   return {
@@ -546,6 +588,7 @@ function createNodeLoopbackServer(
       }
       return port
     },
+    ready,
     stop: (closeActiveConnections?: boolean) => {
       if (closeActiveConnections) {
         httpServer.closeAllConnections?.()
@@ -558,6 +601,7 @@ function createNodeLoopbackServer(
 function createLoopbackServer(
   state: LoopbackState,
   activeScopes: Set<SessionLoopbackScope>,
+  onFatalError: () => void,
   forceNode = false,
 ): LoopbackServer {
   if (
@@ -571,14 +615,16 @@ function createLoopbackServer(
       fetch: (req: Request) => handleLoopbackFetch(req, activeScopes),
     })
     bunServer.unref()
+    const boundPort = bunServer.port ?? 0
     return {
-      port: bunServer.port ?? 0,
+      port: boundPort,
+      ready: Promise.resolve(boundPort),
       stop: (closeActiveConnections?: boolean) => {
         bunServer.stop(closeActiveConnections)
       },
     }
   }
-  return createNodeLoopbackServer(state, activeScopes)
+  return createNodeLoopbackServer(state, activeScopes, onFatalError)
 }
 
 function ensureLoopbackListening(
@@ -589,7 +635,18 @@ function ensureLoopbackListening(
   const state: LoopbackState = { port: 0 }
   const scopesBySession = new WeakMap<object, SessionLoopbackScope>()
   const activeScopes = new Set<SessionLoopbackScope>()
-  const server = createLoopbackServer(state, activeScopes, forceNode)
+  let instanceRef: LoopbackInstance | undefined
+  const evictOnError = (): void => {
+    if (instanceRef && hostState.loopback === instanceRef) {
+      hostState.loopback = undefined
+    }
+  }
+  const server = createLoopbackServer(
+    state,
+    activeScopes,
+    evictOnError,
+    forceNode,
+  )
   registerCleanup(() => {
     stopLoopbackServerForState(hostState)
   })
@@ -600,6 +657,7 @@ function ensureLoopbackListening(
     scopesBySession,
     activeScopes,
   }
+  instanceRef = instance
   hostState.loopback = instance
   logForDebugging(
     `$.tool.register: loopback MCP server listening on 127.0.0.1:${state.port}`,
@@ -633,7 +691,10 @@ function createPluginToolRegistrar(forceNode: boolean): PluginToolRegistrar {
       const scope = getOrCreateSessionScope(instance)
       const next = (scope.generations.get(plugin) ?? 0) + 1
       scope.generations.set(plugin, next)
-      const port = instance.state.port
+      const port = instance.server.port || instance.state.port
+      if (port > 0 && instance.state.port !== port) {
+        instance.state.port = port
+      }
       logForDebugging(
         `$.tool.register (${plugin}): ${tools.length} tool(s) served at 127.0.0.1:${port}/${plugin} v${next}`,
       )
@@ -647,10 +708,19 @@ function createPluginToolRegistrar(forceNode: boolean): PluginToolRegistrar {
     {
       serves: (url: string): boolean => {
         const current = loopbackHostState().loopback
+        const port = current ? current.server.port || current.state.port : 0
         return (
           current !== undefined &&
-          parseUrlOrigin(url) === `http://127.0.0.1:${current.state.port}`
+          port > 0 &&
+          parseUrlOrigin(url) === `http://127.0.0.1:${port}`
         )
+      },
+      ready: async (): Promise<number> => {
+        const hostState = loopbackHostState()
+        const instance = ensureLoopbackListening(hostState, forceNode)
+        const port = await instance.server.ready
+        instance.state.port = port
+        return port
       },
     },
   )

@@ -248,16 +248,44 @@ export function formatMarketplaceLookalikeUpdateRefusal(
  */
 export const OFFICIAL_GITHUB_ORG = 'anthropics'
 
+const GITHUB_REPO_STRICT_RE = /^[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9._-]+$/i
+const GITHUB_OWNER_WILDCARD_RE = /^[a-z0-9](?:[a-z0-9-]{0,38})\/\*$/i
+
+export function isValidGitHubRepoSlug(repo: string): boolean {
+  if (!GITHUB_REPO_STRICT_RE.test(repo)) {
+    return false
+  }
+  const slash = repo.indexOf('/')
+  const repoName = repo.slice(slash + 1)
+  if (repoName === '.' || repoName === '..' || repoName.includes('..')) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Policy allowlist/blocklist matcher (strictKnownMarketplaces /
+ * allowedMarketplaces / blockedMarketplaces): accepts concrete `owner/repo`
+ * slugs plus the managed-settings owner-wildcard form `owner/*`.
+ */
+export function isValidGitHubRepoSlugOrOrgWildcard(repo: string): boolean {
+  return isValidGitHubRepoSlug(repo) || GITHUB_OWNER_WILDCARD_RE.test(repo)
+}
+
 /** densable `Is` — reserved-name git URL must be github.com/anthropics/. */
 export function isOfficialAnthropicsGitUrl(url: string): boolean {
   const trimmed = url.trim()
   if (!trimmed || trimmed.startsWith('-')) {
     return false
   }
-  // SCP-style SSH: git@github.com:anthropics/<repo>[.git]
+  // SCP-style SSH: git@github.com:anthropics/<repo>[.git][/]
   if (/^git@github\.com:/i.test(trimmed)) {
     const rest = trimmed.slice('git@github.com:'.length)
-    const segments = rest.split('/')
+    if (rest.includes('//') || rest.includes('\\')) {
+      return false
+    }
+    const normalizedRest = rest.endsWith('/') ? rest.slice(0, -1) : rest
+    const segments = normalizedRest.split('/')
     if (segments.length !== 2) {
       return false
     }
@@ -302,7 +330,7 @@ export function isOfficialAnthropicsGitUrl(url: string): boolean {
   if (parsed.port !== '' || parsed.search !== '' || parsed.hash !== '') {
     return false
   }
-  // Reject dot-segments on the raw path before WHATWG URL normalization collapses `..`
+  // Reject dot-segments and double slashes on the raw path before WHATWG URL normalization
   const schemeIdx = trimmed.indexOf('://')
   if (schemeIdx === -1) {
     return false
@@ -315,6 +343,7 @@ export function isOfficialAnthropicsGitUrl(url: string): boolean {
   const rawPath = afterScheme.slice(slashIdx)
   if (
     rawPath.includes('\\') ||
+    rawPath.includes('//') ||
     rawPath.split('/').some(seg => seg === '..' || seg === '.')
   ) {
     return false
@@ -368,12 +397,12 @@ export function validateOfficialNameSource(
 
   // Check for GitHub source type
   if (source.source === 'github') {
-    // Verify the repo is from the official org. `..` is refused the same as
-    // a foreign org — densable fke.
+    // Strictly validate two-segment GitHub owner/repo slug (rejects `%`, `\`,
+    // `..`, `#`, `?`, whitespace, extra slashes, etc.) and verify official org.
     const repo = source.repo || ''
     if (
-      !repo.toLowerCase().startsWith(`${OFFICIAL_GITHUB_ORG}/`) ||
-      repo.split('/').includes('..')
+      !isValidGitHubRepoSlug(repo) ||
+      !repo.toLowerCase().startsWith(`${OFFICIAL_GITHUB_ORG}/`)
     ) {
       return `The name '${name}' is reserved for official Anthropic marketplaces. Only repositories from 'github.com/${OFFICIAL_GITHUB_ORG}/' can use this name.`
     }
@@ -1628,7 +1657,13 @@ export const MarketplaceSourceSchema = lazySchema(() =>
     }),
     z.object({
       source: z.literal('github'),
-      repo: z.string().describe('GitHub repository in owner/repo format'),
+      repo: z
+        .string()
+        .refine(
+          isValidGitHubRepoSlugOrOrgWildcard,
+          'GitHub repository must be in valid owner/repo (or owner/* policy wildcard) format',
+        )
+        .describe('GitHub repository in owner/repo format'),
       ref: z
         .string()
         .optional()
@@ -1899,7 +1934,13 @@ export const PluginSourceSchema = lazySchema(() =>
     }),
     z.object({
       source: z.literal('github'),
-      repo: z.string().describe('GitHub repository in owner/repo format'),
+      repo: z
+        .string()
+        .refine(
+          isValidGitHubRepoSlug,
+          'GitHub repository must be in valid owner/repo format',
+        )
+        .describe('GitHub repository in owner/repo format'),
       ref: z
         .string()
         .optional()

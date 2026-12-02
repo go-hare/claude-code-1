@@ -1,8 +1,16 @@
 import type { McpbManifestAny as McpbManifest } from '@anthropic-ai/mcpb'
 import axios from 'axios'
 import { createHash } from 'crypto'
-import { chmod, lstat, readdir, rename, rm, writeFile } from 'fs/promises'
-import { dirname, join, resolve } from 'path'
+import {
+  chmod,
+  lstat,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  writeFile,
+} from 'fs/promises'
+import { dirname, join, resolve, sep } from 'path'
 import type { McpServerConfig } from '../../services/mcp/types.js'
 import { logForDebugging } from '../debug.js'
 import { parseAndValidateManifestFromBytes } from '../dxt/helpers.js'
@@ -27,6 +35,7 @@ import {
   isBlockedHostnameOrIp,
 } from '../hooks/ssrfGuard.js'
 import { getPluginsDirectory } from './pluginDirectories.js'
+import { validatePathWithinBase } from './pathGuard.js'
 import {
   loadPluginConfigFromAllowedSources,
   pluginConfigIdAliases,
@@ -957,7 +966,7 @@ async function extractMcpbContents(
     // file, then mkdir for `bin/server` would fail with ENOTDIR. The
     // mkdir(dirname(fullPath)) below creates parent dirs implicitly.
 
-    const fullPath = join(extractPath, filePath)
+    const fullPath = validatePathWithinBase(extractPath, filePath)
     const dir = dirname(fullPath)
 
     // Ensure directory exists (recursive handles already-existing)
@@ -1001,6 +1010,43 @@ async function extractMcpbContents(
   }
 }
 
+async function resolveSafeLocalMcpbPath(
+  pluginPath: string,
+  source: string,
+): Promise<string> {
+  const candidate = validatePathWithinBase(pluginPath, source)
+  const realBase = await realpath(pluginPath)
+  const basePrefix = realBase.endsWith(sep) ? realBase : realBase + sep
+  try {
+    const realTarget = await realpath(candidate)
+    if (realTarget !== realBase && !realTarget.startsWith(basePrefix)) {
+      throw new Error(
+        `MCPB path '${source}' resolves outside the plugin directory`,
+      )
+    }
+    return realTarget
+  } catch (err) {
+    if (!isENOENT(err)) throw err
+    let cur = dirname(candidate)
+    while (true) {
+      try {
+        const realAnc = await realpath(cur)
+        if (realAnc !== realBase && !realAnc.startsWith(basePrefix)) {
+          throw new Error(
+            `MCPB path '${source}' traverses a symlink outside the plugin directory`,
+          )
+        }
+        return candidate
+      } catch (ancErr) {
+        if (!isENOENT(ancErr)) throw ancErr
+        const parent = dirname(cur)
+        if (parent === cur) return candidate
+        cur = parent
+      }
+    }
+  }
+}
+
 /**
  * Check if an MCPB source has changed and needs re-extraction
  */
@@ -1009,6 +1055,10 @@ export async function checkMcpbChanged(
   pluginPath: string,
 ): Promise<boolean> {
   const fs = getFsImplementation()
+  // Always validate local path containment up front (even on cache miss)
+  const localPath = !isUrl(source)
+    ? await resolveSafeLocalMcpbPath(pluginPath, source)
+    : undefined
   const cacheDir = getMcpbCacheDir(pluginPath)
   const metadata = await loadCacheMetadata(cacheDir, source)
 
@@ -1034,8 +1084,7 @@ export async function checkMcpbChanged(
   }
 
   // For local files, check mtime
-  if (!isUrl(source)) {
-    const localPath = join(pluginPath, source)
+  if (localPath !== undefined) {
     let stats
     try {
       stats = await fs.stat(localPath)
@@ -1192,8 +1241,8 @@ export async function loadMcpbFile(
     mcpbFilePath = join(cacheDir, `${sourceHash}.mcpb`)
     mcpbData = await downloadMcpb(source, mcpbFilePath, onProgress)
   } else {
-    // Load from local path
-    const localPath = join(pluginPath, source)
+    // Load from local path (enforcing lexical + realpath containment within pluginPath)
+    const localPath = await resolveSafeLocalMcpbPath(pluginPath, source)
 
     if (onProgress) {
       onProgress(`Loading ${source}...`)

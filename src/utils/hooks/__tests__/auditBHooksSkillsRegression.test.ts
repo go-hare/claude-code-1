@@ -23,6 +23,7 @@ import { registerFrontmatterHooks } from '../registerFrontmatterHooks.js'
 import {
   MAX_SKILL_HOOKS_PER_SOURCE,
   checkSkillHooksBounds,
+  checkUnsafeSkillMatcher,
 } from '../registerSkillHooks.js'
 import {
   clearSessionHooks,
@@ -32,6 +33,7 @@ import {
 import {
   createSsrfGuardedLookup,
   isBlockedAddress,
+  isBlockedHostnameOrIp,
   isLoopbackAddressOrHostname,
 } from '../ssrfGuard.js'
 
@@ -77,7 +79,7 @@ describe('Audit B Regression — Hooks & Skills (B-H7, B-M2, B-M3, B-M6, B-L2, B
         '/tmp/data',
         true,
       ),
-    ).toBe('"${env:CLAUDE_PLUGIN_DATA}"/bin.ps1')
+    ).toBe('"${env:CLAUDE_PLUGIN_DATA}/bin.ps1"')
 
     // 2. Real execution with shell metacharacters in pluginRoot MUST NOT run injected command
     const dir = makeTempDir('audit-b-h7-')
@@ -453,5 +455,105 @@ describe('Audit B Regression — Hooks & Skills (B-H7, B-M2, B-M3, B-M6, B-L2, B
       })
     })
     expect(poisonedErr).not.toBeNull()
+  })
+
+  test('R2-H3, R2-H4, R2-M5, R2-L2: PowerShell Unicode quotes & bare paths, Bash nested $() & ANSI-C, Windows sandbox argv, ReDoS matchers, and SSRF edge cases', async () => {
+    // R2-H3a: PowerShell Unicode smart single-quote breakout must be escaped by doubling
+    const psInjected = rewriteShellPluginPlaceholders(
+      "Write-Host '${CLAUDE_PLUGIN_ROOT}/run.ps1'",
+      'C:\\bob\u2019 ; echo INJECTED #',
+      undefined,
+      true,
+    )
+    expect(psInjected).toBe(
+      "Write-Host 'C:\\bob\u2019\u2019 ; echo INJECTED #/run.ps1'",
+    )
+
+    // R2-H3b: PowerShell bare path quotes the whole token instead of splitting at `/`
+    expect(
+      rewriteShellPluginPlaceholders(
+        '${CLAUDE_PLUGIN_ROOT}/run.ps1 --flag',
+        'C:\\Users\\a b',
+        undefined,
+        true,
+      ),
+    ).toBe('"${env:CLAUDE_PLUGIN_ROOT}/run.ps1" --flag')
+
+    // R2-H3c: Bash nested double quotes inside $(...) preserve inner quoting
+    expect(
+      rewriteShellPluginPlaceholders(
+        'echo "$(cat "${CLAUDE_PLUGIN_ROOT}/file")"',
+        '/tmp/a b',
+        undefined,
+        false,
+      ),
+    ).toBe('echo "$(cat "${CLAUDE_PLUGIN_ROOT}/file")"')
+
+    // R2-H3d: Bash ANSI-C $'...' handles backslash-escaped single quote without desync
+    expect(
+      rewriteShellPluginPlaceholders(
+        "echo $'a\\'${CLAUDE_PLUGIN_ROOT}'",
+        '/tmp/a b',
+        undefined,
+        false,
+      ),
+    ).toBe(`echo $'a\\''"\${CLAUDE_PLUGIN_ROOT}"$''`)
+
+    // R2-H4: Windows sandboxed exec-form and PowerShell paths use wrapWithSandboxArgv without forcing resolveBashShell()
+    const runnerSrc = readFileSync(
+      resolve(process.cwd(), 'src/utils/hooks/hookShellRunner.ts'),
+      'utf8',
+    )
+    expect(runnerSrc).toContain('wrapHookCommandSandboxedArgv')
+    expect(runnerSrc).toContain('powerShellQuoteArg')
+
+    // R2-M5: strengthened ReDoS detection rejects nested groups, overlapping alternation, braced & adjacent quantifiers
+    for (const redos of [
+      '((a+))+$',
+      '(?:(a+))+$',
+      '(a|a)+$',
+      '(a{1,})+$',
+      'a+a+a+a+a+b',
+    ]) {
+      expect(checkUnsafeSkillMatcher(redos)).toBeDefined()
+    }
+    for (const safe of ['Bash|Read|Edit', 'mcp__.*', '^Write$', 'a+b+c+']) {
+      expect(checkUnsafeSkillMatcher(safe)).toBeUndefined()
+    }
+
+    // R2-L2: non-canonical IPv4, 6to4 loopback, RFC 6890 blocks, and IPv6 family inference when omitted
+    for (const nonCanonLoopback of [
+      '0177.0.0.1',
+      '2130706433',
+      '0x7f000001',
+      '127.1',
+    ]) {
+      expect(isLoopbackAddressOrHostname(nonCanonLoopback)).toBe(true)
+      expect(
+        isBlockedHostnameOrIp(nonCanonLoopback, { allowLoopback: false }),
+      ).toBe(true)
+    }
+    expect(isLoopbackAddressOrHostname('2002:7f00:0001::')).toBe(true)
+    for (const rfc6890 of [
+      '192.0.0.1',
+      '192.0.2.1',
+      '198.51.100.1',
+      '203.0.113.1',
+    ]) {
+      expect(isBlockedAddress(rfc6890)).toBe(true)
+    }
+    const omitFamilyLookup = createSsrfGuardedLookup({}, async () => [
+      { address: '2606:2800:220:1:248:1893:25c8:1946' },
+    ])
+    const inferred = await new Promise<{ address: string; family: number }>(
+      (res, rej) => {
+        omitFamilyLookup('v6only.example.com', { family: 6 }, (err, a, fam) => {
+          if (err) rej(err)
+          else res({ address: String(a), family: fam ?? 0 })
+        })
+      },
+    )
+    expect(inferred.family).toBe(6)
+    expect(inferred.address).toBe('2606:2800:220:1:248:1893:25c8:1946')
   })
 })

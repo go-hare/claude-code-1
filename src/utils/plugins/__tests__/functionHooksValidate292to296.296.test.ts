@@ -541,16 +541,19 @@ describe('v2.1.292-296 FunctionHooks & ValidatePlugin alignment', () => {
   })
 
   test('#511 $.http.fetch allows HEAD with Content-Length over 4 MiB while still refusing GET', async () => {
-    const origFetch = globalThis.fetch
-    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
-      const headers = new Headers({
+    const { setGuardedHttpTransportForTests } = await import(
+      '../functionHooks/processAndIo.js'
+    )
+    setGuardedHttpTransportForTests(async (_url, opts) => ({
+      status: 200,
+      headers: {
         'content-length': String(10 * 1024 * 1024),
-      })
-      return new Response(init?.method === 'HEAD' ? null : 'ok', {
-        status: 200,
-        headers,
-      })
-    }) as unknown as typeof fetch
+      },
+      readTextUpTo: async () => (opts.method === 'HEAD' ? '' : 'ok'),
+      readBytesStrict: async () =>
+        Buffer.from(opts.method === 'HEAD' ? '' : 'ok'),
+      discard: () => {},
+    }))
 
     try {
       const headRes = await handleHostOp(
@@ -568,7 +571,7 @@ describe('v2.1.292-296 FunctionHooks & ValidatePlugin alignment', () => {
         ),
       ).rejects.toThrow('over the 4194304-byte limit')
     } finally {
-      globalThis.fetch = origFetch
+      setGuardedHttpTransportForTests(undefined)
     }
   })
 })

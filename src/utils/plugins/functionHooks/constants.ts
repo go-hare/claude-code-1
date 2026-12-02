@@ -585,8 +585,16 @@ export function configValueCheck(value: unknown): string | undefined {
     typeof value === 'boolean' ||
     typeof value === 'string' ||
     Number.isFinite(value)
-  const list =
-    Array.isArray(value) && value.every(item => typeof item === 'string')
+  let list = false
+  if (Array.isArray(value)) {
+    list = true
+    for (let i = 0; i < value.length; i += 1) {
+      if (typeof value[i] !== 'string') {
+        list = false
+        break
+      }
+    }
+  }
   return scalar || list
     ? undefined
     : 'a value that is not a boolean, a string, a number or a list of strings'
@@ -687,7 +695,13 @@ export function pickAgentRegister(
   for (const key of AGENT_REGISTER_KEYS) {
     const value = input[key]
     if (value === undefined) continue
-    picked[key] = Array.isArray(value) ? [...value] : value
+    if (Array.isArray(value)) {
+      const copy: unknown[] = []
+      for (let i = 0; i < value.length; i += 1) copy.push(value[i])
+      picked[key] = copy
+    } else {
+      picked[key] = value
+    }
   }
   return picked
 }
@@ -905,7 +919,9 @@ function waitTimeoutMs(
         resolve()
       }
     }
-    signal?.addEventListener?.('abort', onAbort, { once: true })
+    if (signal instanceof AbortSignal) {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
     // gold `r?.unref && i.unref()` — IWn does not pass unref
     if (opts?.unref) {
       ;(timer as { unref?: () => void }).unref?.()
@@ -915,7 +931,17 @@ function waitTimeoutMs(
 
 /** densable `IWn` — `Z(e.ms, n, {...n && {abortError:()=>SNo(n)}})`. */
 export function waitClockMs(ms: number, signal: unknown): Promise<void> {
-  const abort = signal ? (signal as AbortLike) : undefined
+  let abort: AbortLike | undefined
+  if (isAbortSignal(signal)) {
+    abort = signal
+  } else if (
+    typeof signal === 'object' &&
+    signal !== null &&
+    signal instanceof Object &&
+    (signal as { aborted?: unknown }).aborted === true
+  ) {
+    abort = signal as AbortLike
+  }
   return waitTimeoutMs(ms, abort, {
     ...(abort && { abortError: () => waitAbortedError(abort) }),
   })
@@ -931,12 +957,7 @@ export function clockMs(value: unknown, plugin: string, op: string): number {
 }
 
 export function isAbortSignal(value: unknown): value is AbortSignal {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as AbortSignal).aborted === 'boolean' &&
-    typeof (value as AbortSignal).addEventListener === 'function'
-  )
+  return typeof AbortSignal === 'function' && value instanceof AbortSignal
 }
 
 /** densable `kV` / `uOe` — `$.fs.read` and `$.fs.write` 4 MiB byte cap. */
@@ -959,7 +980,11 @@ export function stringArg(value: unknown): string | undefined {
 }
 
 export function argvFrom(value: unknown): string[] {
-  if (Array.isArray(value)) return value.map(String)
+  if (Array.isArray(value)) {
+    const out: string[] = []
+    for (let i = 0; i < value.length; i += 1) out.push(String(value[i]))
+    return out
+  }
   if (typeof value === 'string') return value.split(/\s+/).filter(Boolean)
   return []
 }
@@ -998,35 +1023,61 @@ export const PROMPT_MEDIA_ABSENT = Object.freeze({
   deny: 'no prompt.submit in flight carries an attachment under that id',
 })
 
+function copyPromptBlockList(value: unknown): ModelPromptBlock[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const out: ModelPromptBlock[] = []
+  for (let i = 0; i < value.length; i += 1) {
+    const item: unknown = value[i]
+    if (
+      typeof item !== 'object' ||
+      item === null ||
+      !('text' in item) ||
+      typeof (item as { text: unknown }).text !== 'string'
+    ) {
+      return undefined
+    }
+    const rec = item as Record<string, unknown>
+    for (const [key, val] of Object.entries(rec)) {
+      if (
+        key !== 'text' &&
+        !(key === 'cache' && (val === undefined || typeof val === 'boolean'))
+      ) {
+        return undefined
+      }
+    }
+    const cache = rec.cache as boolean | undefined
+    out.push({
+      text: rec.text as string,
+      ...(cache !== undefined && { cache }),
+    })
+  }
+  return out
+}
+
 function isPromptBlockList(value: unknown): value is ModelPromptBlock[] {
-  return (
-    Array.isArray(value) &&
-    Array.from(value).every(
-      item =>
-        typeof item === 'object' &&
-        item !== null &&
-        'text' in item &&
-        typeof (item as { text: unknown }).text === 'string' &&
-        Object.entries(item as Record<string, unknown>).every(
-          ([key, val]) =>
-            key === 'text' ||
-            (key === 'cache' &&
-              (val === undefined || typeof val === 'boolean')),
-        ),
-    )
-  )
+  return copyPromptBlockList(value) !== undefined
 }
 
 export function normalizeModelCompleteInput(
   input: Record<string, unknown>,
 ): Record<string, unknown> {
   const { prompt, system, ...rest } = input
-  const normalizedPrompt = isPromptBlockList(prompt)
-    ? { prompt: prompt.map(b => b.text).join(''), promptBlocks: prompt }
-    : { prompt }
-  const normalizedSystem = isPromptBlockList(system)
-    ? { system: system.map(b => b.text).join(''), systemBlocks: system }
-    : { system }
+  const promptBlocks = copyPromptBlockList(prompt)
+  const normalizedPrompt =
+    promptBlocks !== undefined
+      ? {
+          prompt: promptBlocks.map(b => b.text).join(''),
+          promptBlocks,
+        }
+      : { prompt }
+  const systemBlocks = copyPromptBlockList(system)
+  const normalizedSystem =
+    systemBlocks !== undefined
+      ? {
+          system: systemBlocks.map(b => b.text).join(''),
+          systemBlocks,
+        }
+      : { system }
   const hasSystem = Boolean(system)
   return {
     ...rest,
@@ -1058,18 +1109,18 @@ export function validateModelCompleteInput(input: {
 export function toolResultTextFromContent(content: unknown): string {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
-  return content
-    .flatMap(block => {
-      if (
-        isEventRecord(block) &&
-        block.type === 'text' &&
-        typeof block.text === 'string'
-      ) {
-        return [block.text]
-      }
-      return []
-    })
-    .join('\n')
+  const parts: string[] = []
+  for (let i = 0; i < content.length; i += 1) {
+    const block: unknown = content[i]
+    if (
+      isEventRecord(block) &&
+      block.type === 'text' &&
+      typeof block.text === 'string'
+    ) {
+      parts.push(block.text)
+    }
+  }
+  return parts.join('\n')
 }
 
 /** densable yG — keepalive reason that alone means idle-window hold. */

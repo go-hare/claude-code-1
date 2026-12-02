@@ -4,8 +4,14 @@
  */
 import { spawn as childProcessSpawn } from 'child_process'
 import { realpath } from 'fs/promises'
+import http from 'node:http'
+import https from 'node:https'
+import { isIP } from 'node:net'
 import { logForDebugging } from '../../debug.js'
-import { assertHostNotSsrfBlocked } from '../../hooks/ssrfGuard.js'
+import {
+  createSsrfGuardedLookup,
+  isBlockedHostnameOrIp,
+} from '../../hooks/ssrfGuard.js'
 import { isProjectScopeBlockedEnvVar } from '../../managedEnvConstants.js'
 import { isPluginFsNetworkOrDevicePath } from '../../path.js'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path'
@@ -479,44 +485,6 @@ export async function* spawnProcessStream(
   }
 }
 
-async function readHttpFetchResponseBody(
-  response: Response,
-  maxBytes: number,
-  signal: AbortSignal,
-): Promise<string> {
-  const body = response.body
-  if (body === null) return ''
-  if (body === undefined || typeof body.getReader !== 'function') {
-    const text = await response.text()
-    const buf = Buffer.from(text, 'utf8')
-    return buf.byteLength > maxBytes
-      ? new TextDecoder().decode(buf.subarray(0, maxBytes))
-      : text
-  }
-  const reader = body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    for (;;) {
-      signal.throwIfAborted()
-      const { done, value } = await reader.read()
-      if (done) break
-      const remaining = maxBytes - total
-      if (value.byteLength >= remaining) {
-        chunks.push(value.subarray(0, remaining))
-        total += remaining
-        await reader.cancel()
-        break
-      }
-      chunks.push(value)
-      total += value.byteLength
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks))
-}
-
 const HTTP_FETCH_MAX_REDIRECTS = 5
 const SENSITIVE_CROSS_ORIGIN_HEADERS = new Set([
   'authorization',
@@ -524,6 +492,239 @@ const SENSITIVE_CROSS_ORIGIN_HEADERS = new Set([
   'cookie',
   'proxy-authorization',
 ])
+
+const pluginSsrfLookup = createSsrfGuardedLookup({ allowLoopback: false })
+
+export type GuardedHttpResponse = {
+  status: number
+  headers: Record<string, string>
+  readTextUpTo: (maxBytes: number, signal: AbortSignal) => Promise<string>
+  readBytesStrict: (
+    limit: number,
+    signal: AbortSignal,
+    limitMessage: string,
+  ) => Promise<Buffer>
+  discard: () => void
+}
+
+export type GuardedHttpTransport = (
+  url: URL,
+  opts: {
+    method: string
+    headers: Record<string, string>
+    body?: string
+    signal: AbortSignal
+  },
+) => Promise<GuardedHttpResponse>
+
+let guardedHttpTransportOverride: GuardedHttpTransport | undefined
+
+/** Test-only hook to stub the SSRF-guarded HTTP transport without external DNS. */
+export function setGuardedHttpTransportForTests(
+  transport: GuardedHttpTransport | undefined,
+): void {
+  guardedHttpTransportOverride = transport
+}
+
+function flattenIncomingHeaders(
+  raw: http.IncomingHttpHeaders,
+): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (v === undefined) continue
+    out[k.toLowerCase()] = Array.isArray(v) ? v.join(', ') : v
+  }
+  return out
+}
+
+function sendSsrfGuardedHttpRequest(
+  targetUrl: URL,
+  opts: {
+    method: string
+    headers: Record<string, string>
+    body?: string
+    signal: AbortSignal
+    dnsLookupOverride?: Parameters<typeof createSsrfGuardedLookup>[1]
+  },
+): Promise<GuardedHttpResponse> {
+  if (guardedHttpTransportOverride) {
+    return guardedHttpTransportOverride(targetUrl, {
+      method: opts.method,
+      headers: opts.headers,
+      body: opts.body,
+      signal: opts.signal,
+    })
+  }
+  const lookupFn = opts.dnsLookupOverride
+    ? createSsrfGuardedLookup({ allowLoopback: false }, opts.dnsLookupOverride)
+    : pluginSsrfLookup
+  return new Promise((resolveResponse, rejectResponse) => {
+    if (opts.signal.aborted) {
+      rejectResponse(new Error('aborted'))
+      return
+    }
+    const isHttps = targetUrl.protocol === 'https:'
+    const headers: Record<string, string> = { ...opts.headers }
+    if (opts.body !== undefined) {
+      const hasContentLength = Object.keys(headers).some(
+        k => k.toLowerCase() === 'content-length',
+      )
+      if (!hasContentLength) {
+        headers['content-length'] = String(Buffer.byteLength(opts.body))
+      }
+    }
+    const bareHost = targetUrl.hostname.replace(/^\[|\]$/g, '')
+    const reqOptions: https.RequestOptions = {
+      protocol: targetUrl.protocol,
+      hostname: bareHost,
+      port: targetUrl.port || undefined,
+      path: `${targetUrl.pathname}${targetUrl.search}`,
+      method: opts.method,
+      headers,
+      agent: false,
+      lookup: lookupFn as unknown as http.ClientRequestArgs['lookup'],
+      ...(isHttps && isIP(bareHost) === 0 ? { servername: bareHost } : {}),
+    }
+    let settled = false
+    const req = (isHttps ? https : http).request(reqOptions, res => {
+      if (settled) {
+        res.resume()
+        return
+      }
+      settled = true
+      opts.signal.removeEventListener('abort', onAbort)
+      const respHeaders = flattenIncomingHeaders(res.headers)
+      const status = res.statusCode ?? 0
+
+      const discard = (): void => {
+        res.destroy()
+      }
+
+      const readTextUpTo = (
+        maxBytes: number,
+        signal: AbortSignal,
+      ): Promise<string> =>
+        new Promise((resolveText, rejectText) => {
+          if (
+            opts.method === 'HEAD' ||
+            status === 204 ||
+            status === 205 ||
+            status === 304
+          ) {
+            res.resume()
+            resolveText('')
+            return
+          }
+          const chunks: Buffer[] = []
+          let total = 0
+          let done = false
+          const finish = (err?: Error): void => {
+            if (done) return
+            done = true
+            signal.removeEventListener('abort', onReadAbort)
+            if (err) {
+              res.destroy()
+              rejectText(err)
+            } else {
+              resolveText(
+                new TextDecoder().decode(Buffer.concat(chunks, total)),
+              )
+            }
+          }
+          const onReadAbort = (): void => finish(new Error('aborted'))
+          if (signal.aborted) {
+            finish(new Error('aborted'))
+            return
+          }
+          signal.addEventListener('abort', onReadAbort, { once: true })
+          res.on('data', (chunk: Buffer | string) => {
+            if (done) return
+            const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+            const remaining = maxBytes - total
+            if (buf.byteLength >= remaining) {
+              chunks.push(buf.subarray(0, remaining))
+              total += remaining
+              res.destroy()
+              finish()
+              return
+            }
+            chunks.push(buf)
+            total += buf.byteLength
+          })
+          res.on('end', () => finish())
+          res.on('close', () => finish())
+          res.on('error', err => finish(err))
+        })
+
+      const readBytesStrict = (
+        limit: number,
+        signal: AbortSignal,
+        limitMessage: string,
+      ): Promise<Buffer> =>
+        new Promise((resolveBuf, rejectBuf) => {
+          const chunks: Buffer[] = []
+          let total = 0
+          let done = false
+          const finish = (err?: Error): void => {
+            if (done) return
+            done = true
+            signal.removeEventListener('abort', onReadAbort)
+            if (err) {
+              res.destroy()
+              rejectBuf(err)
+            } else {
+              resolveBuf(Buffer.concat(chunks, total))
+            }
+          }
+          const onReadAbort = (): void => finish(new Error('aborted'))
+          if (signal.aborted) {
+            finish(new Error('aborted'))
+            return
+          }
+          signal.addEventListener('abort', onReadAbort, { once: true })
+          res.on('data', (chunk: Buffer | string) => {
+            if (done) return
+            const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+            total += buf.byteLength
+            if (total > limit) {
+              finish(new Error(limitMessage))
+              return
+            }
+            chunks.push(buf)
+          })
+          res.on('end', () => finish())
+          res.on('error', err => finish(err))
+        })
+
+      resolveResponse({
+        status,
+        headers: respHeaders,
+        readTextUpTo,
+        readBytesStrict,
+        discard,
+      })
+    })
+    const onAbort = (): void => {
+      if (!settled) {
+        settled = true
+        req.destroy()
+        rejectResponse(new Error('aborted'))
+      }
+    }
+    opts.signal.addEventListener('abort', onAbort, { once: true })
+    req.on('error', err => {
+      opts.signal.removeEventListener('abort', onAbort)
+      if (!settled) {
+        settled = true
+        rejectResponse(err)
+      }
+    })
+    if (opts.body !== undefined) {
+      req.write(opts.body)
+    }
+    req.end()
+  })
+}
 
 function isRedirectStatus(status: number): boolean {
   return (
@@ -533,43 +734,6 @@ function isRedirectStatus(status: number): boolean {
     status === 307 ||
     status === 308
   )
-}
-
-async function readBoundedResponseBytes(
-  response: Response,
-  limit: number,
-  signal: AbortSignal,
-  limitMessage: string,
-): Promise<Buffer> {
-  if (!response.body) {
-    const ab = await response.arrayBuffer()
-    if (ab.byteLength > limit) {
-      throw new Error(limitMessage)
-    }
-    return Buffer.from(ab)
-  }
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let total = 0
-  try {
-    while (true) {
-      if (signal.aborted) {
-        await reader.cancel().catch(() => {})
-        throw new Error('aborted')
-      }
-      const { done, value } = await reader.read()
-      if (done) break
-      total += value.byteLength
-      if (total > limit) {
-        await reader.cancel().catch(() => {})
-        throw new Error(limitMessage)
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  return Buffer.concat(chunks, total)
 }
 
 export async function fetchHttp(
@@ -665,37 +829,47 @@ export async function fetchHttp(
       typeof init?.body === 'string' ? init.body : undefined
     let currentHeaders: Record<string, string> = { ...mergedHeaders }
 
-    let response: Response | undefined
+    let response: GuardedHttpResponse | undefined
     for (let hop = 0; hop <= HTTP_FETCH_MAX_REDIRECTS; hop++) {
-      // Enforce SSRF guard (blocks loopback, private, link-local, IMDS, ULA, NAT64, Teredo)
-      try {
-        await assertHostNotSsrfBlocked(currentUrl.hostname, {
-          allowLoopback: false,
-        })
-      } catch (ssrfErr) {
+      // Fail fast on blocked literals/metadata hosts, then pin the validated IP
+      // inside a single DNS lookup via node:http/https + createSsrfGuardedLookup
+      // (eliminating DNS rebinding TOCTOU).
+      if (
+        isBlockedHostnameOrIp(currentUrl.hostname, { allowLoopback: false })
+      ) {
         throw new Error(
-          `${prefix}$.http.fetch: ${currentUrl.href} refused: ${ssrfErr instanceof Error ? ssrfErr.message : String(ssrfErr)}`,
+          `${prefix}$.http.fetch: ${currentUrl.href} refused: Request blocked by SSRF guard: ${currentUrl.hostname} is a private/link-local/non-routable address`,
         )
       }
-
-      response = await fetch(currentUrl.href, {
-        method: currentMethodRaw,
-        headers:
-          Object.keys(currentHeaders).length > 0 ? currentHeaders : undefined,
-        body: currentBody,
-        redirect: 'manual',
-        signal: controller.signal,
-      })
+      try {
+        response = await sendSsrfGuardedHttpRequest(currentUrl, {
+          method: currentMethodRaw ?? currentMethod,
+          headers: currentHeaders,
+          body: currentBody,
+          signal: controller.signal,
+        })
+      } catch (reqErr) {
+        if (
+          reqErr instanceof Error &&
+          (reqErr as NodeJS.ErrnoException).code ===
+            'ERR_HTTP_HOOK_BLOCKED_ADDRESS'
+        ) {
+          throw new Error(
+            `${prefix}$.http.fetch: ${currentUrl.href} refused: ${reqErr.message}`,
+          )
+        }
+        throw reqErr
+      }
 
       if (!isRedirectStatus(response.status)) {
         break
       }
-      const location = response.headers.get('location')
+      const location = response.headers.location
       if (!location) {
         break
       }
       if (hop === HTTP_FETCH_MAX_REDIRECTS) {
-        await response.body?.cancel().catch(() => {})
+        response.discard()
         throw new Error(
           `${prefix}$.http.fetch: ${parsedUrl.href} refused: too many redirects (max ${HTTP_FETCH_MAX_REDIRECTS})`,
         )
@@ -704,19 +878,19 @@ export async function fetchHttp(
       try {
         nextUrl = new URL(location, currentUrl)
       } catch {
-        await response.body?.cancel().catch(() => {})
+        response.discard()
         throw new Error(
           `${prefix}$.http.fetch: ${parsedUrl.href} refused: invalid redirect URL`,
         )
       }
       if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
-        await response.body?.cancel().catch(() => {})
+        response.discard()
         throw new Error(
           `${prefix}$.http.fetch: ${nextUrl.href} refused: redirect must use http or https`,
         )
       }
       if (nextUrl.username !== '' || nextUrl.password !== '') {
-        await response.body?.cancel().catch(() => {})
+        response.discard()
         throw new Error(
           `${prefix}$.http.fetch: ${nextUrl.host} refused: credentials in redirect URL`,
         )
@@ -726,7 +900,7 @@ export async function fetchHttp(
         nextUrl.protocol === 'http:' &&
         authEntry !== undefined
       ) {
-        await response.body?.cancel().catch(() => {})
+        response.discard()
         throw new Error(
           `${prefix}$.http.fetch: ${nextUrl.href} refused: HTTPS to HTTP redirect downgrade with credentials`,
         )
@@ -755,14 +929,14 @@ export async function fetchHttp(
         currentMethodRaw = 'GET'
         currentBody = undefined
       }
-      await response.body?.cancel().catch(() => {})
+      response.discard()
       currentUrl = nextUrl
     }
 
     if (!response) {
       throw new Error(`${prefix}$.http.fetch: no response`)
     }
-    const contentLength = Number(response.headers.get('content-length'))
+    const contentLength = Number(response.headers['content-length'])
     if (
       currentMethod !== 'HEAD' &&
       response.status !== 204 &&
@@ -771,20 +945,19 @@ export async function fetchHttp(
       Number.isFinite(contentLength) &&
       contentLength > HTTP_FETCH_BODY_LIMIT
     ) {
-      await response.body?.cancel()
+      response.discard()
       throw new Error(
         `${prefix}$.http.fetch: ${currentUrl.href} refused: body of ${contentLength} bytes is over the ${HTTP_FETCH_BODY_LIMIT}-byte limit`,
       )
     }
-    const text = await readHttpFetchResponseBody(
-      response,
+    const text = await response.readTextUpTo(
       HTTP_FETCH_BODY_LIMIT,
       controller.signal,
     )
     return {
-      ok: response.ok,
+      ok: response.status >= 200 && response.status < 300,
       status: response.status,
-      headers: Object.fromEntries(response.headers.entries()),
+      headers: response.headers,
       text,
     }
   } catch (err) {
@@ -994,51 +1167,69 @@ async function materializeAudioClip(
       callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
       if (callerSignal?.aborted) controller.abort()
       try {
-        let response: Response | undefined
+        let response: GuardedHttpResponse | undefined
         for (let hop = 0; hop <= HTTP_FETCH_MAX_REDIRECTS; hop++) {
-          await assertHostNotSsrfBlocked(currentUrl.hostname, {
-            allowLoopback: false,
-          })
-          response = await fetch(currentUrl.href, {
-            redirect: 'manual',
+          if (
+            isBlockedHostnameOrIp(currentUrl.hostname, { allowLoopback: false })
+          ) {
+            throw new Error(
+              `$.audio.play: clip.url refused: Request blocked by SSRF guard: ${currentUrl.hostname} is a private/link-local/non-routable address`,
+            )
+          }
+          response = await sendSsrfGuardedHttpRequest(currentUrl, {
+            method: 'GET',
+            headers: {},
             signal: controller.signal,
           })
           if (!isRedirectStatus(response.status)) break
-          const loc = response.headers.get('location')
+          const loc = response.headers.location
           if (!loc) break
           if (hop === HTTP_FETCH_MAX_REDIRECTS) {
-            await response.body?.cancel().catch(() => {})
+            response.discard()
             throw new Error(
               `$.audio.play: clip.url exceeded max redirects (${HTTP_FETCH_MAX_REDIRECTS})`,
             )
           }
-          const nextUrl = new URL(loc, currentUrl)
+          let nextUrl: URL
+          try {
+            nextUrl = new URL(loc, currentUrl)
+          } catch {
+            response.discard()
+            throw new Error(
+              `$.audio.play: clip.url redirect refused: invalid redirect URL`,
+            )
+          }
           if (nextUrl.protocol !== 'https:') {
-            await response.body?.cancel().catch(() => {})
+            response.discard()
             throw new Error(
               `$.audio.play: clip.url redirect refused: only https:// URLs are allowed`,
             )
           }
-          await response.body?.cancel().catch(() => {})
+          if (nextUrl.username !== '' || nextUrl.password !== '') {
+            response.discard()
+            throw new Error(
+              `$.audio.play: clip.url redirect refused: credentials in URL are not allowed`,
+            )
+          }
+          response.discard()
           currentUrl = nextUrl
         }
         if (!response) {
           throw new Error('$.audio.play: no response fetching clip.url')
         }
-        const declaredLen = Number(response.headers.get('content-length'))
+        const declaredLen = Number(response.headers['content-length'])
         if (Number.isFinite(declaredLen) && declaredLen > AUDIO_CLIP_BYTES) {
-          await response.body?.cancel().catch(() => {})
+          response.discard()
           throw new Error(
             `$.audio.play: the clip is over ${AUDIO_CLIP_BYTES} bytes`,
           )
         }
-        bytes = await readBoundedResponseBytes(
-          response,
+        bytes = await response.readBytesStrict(
           AUDIO_CLIP_BYTES,
           controller.signal,
           `$.audio.play: the clip is over ${AUDIO_CLIP_BYTES} bytes`,
         )
-        const mime = response.headers.get('content-type') ?? ''
+        const mime = response.headers['content-type'] ?? ''
         ext = audioExtensionOf(mime)
       } finally {
         clearTimeout(timer)

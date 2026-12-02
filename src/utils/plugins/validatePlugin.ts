@@ -24,6 +24,7 @@ import {
 } from './pluginEngineRange.js'
 import {
   analyzeEngineCreateHookInSource,
+  findExcessiveExprNestingLine,
   formatEngineCreateNounNotes,
   loadTypeScript,
   typeCheckPluginHooksModule,
@@ -1251,17 +1252,40 @@ export function analyzeGatingHooksInSource(
     return { gatingHooks: [], ownCommandRegistrations: [], notes: [] }
   }
 
-  const sf = ts.createSourceFile(
-    moduleName,
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-  )
-  // Iterative scope-depth guard before recursive walks to prevent stack overflow
-  {
-    const stack: Array<{ node: import('typescript').Node; depth: number }> = [
-      { node: sf, depth: 0 },
-    ]
+  const parseSourceFileSafe = (
+    fileLabel: string,
+    fileSource: string,
+  ): import('typescript').SourceFile => {
+    const deepLine = findExcessiveExprNestingLine(fileSource)
+    if (deepLine !== undefined) {
+      throw new Error(`${fileLabel}:${deepLine}: code nested too deep to scan`)
+    }
+    try {
+      return ts.createSourceFile(
+        fileLabel,
+        fileSource,
+        ts.ScriptTarget.Latest,
+        true,
+      )
+    } catch (err) {
+      if (err instanceof RangeError) {
+        throw new Error(`${fileLabel}: code nested too deep to scan`)
+      }
+      throw err
+    }
+  }
+
+  const sf = parseSourceFileSafe(moduleName, source)
+  // Iterative scope-depth AND total AST-depth guard before recursive walks to prevent stack overflow
+  const assertSafeAstDepth = (
+    sourceFile: import('typescript').SourceFile,
+    fileLabel: string,
+  ): void => {
+    const stack: Array<{
+      node: import('typescript').Node
+      scopeDepth: number
+      astDepth: number
+    }> = [{ node: sourceFile, scopeDepth: 0, astDepth: 0 }]
     while (stack.length > 0) {
       const current = stack.pop()!
       const isScope =
@@ -1274,17 +1298,30 @@ export function analyzeGatingHooksInSource(
         ts.isDoStatement(current.node) ||
         ts.isSwitchStatement(current.node) ||
         ts.isCatchClause(current.node)
-      const nextDepth = isScope ? current.depth + 1 : current.depth
-      if (nextDepth > MAX_SCAN_SCOPE_DEPTH) {
+      const nextScopeDepth = isScope
+        ? current.scopeDepth + 1
+        : current.scopeDepth
+      const nextAstDepth = current.astDepth + 1
+      if (nextScopeDepth > MAX_SCAN_SCOPE_DEPTH) {
         throw new Error(
-          `${moduleName}: code nested too deep to scan (more than ${MAX_SCAN_SCOPE_DEPTH} scopes)`,
+          `${fileLabel}: code nested too deep to scan (more than ${MAX_SCAN_SCOPE_DEPTH} scopes)`,
+        )
+      }
+      if (nextAstDepth > MAX_SCAN_SCOPE_DEPTH + 200) {
+        throw new Error(
+          `${fileLabel}: code nested too deep to scan (more than ${MAX_SCAN_SCOPE_DEPTH + 200} AST levels)`,
         )
       }
       ts.forEachChild(current.node, child => {
-        stack.push({ node: child, depth: nextDepth })
+        stack.push({
+          node: child,
+          scopeDepth: nextScopeDepth,
+          astDepth: nextAstDepth,
+        })
       })
     }
   }
+  assertSafeAstDepth(sf, moduleName)
   const fileCache = new Map<
     string,
     {
@@ -1304,12 +1341,8 @@ export function analyzeGatingHooksInSource(
     const hit = resolveImportFn?.(specifier, fromFile)
     if (!hit) return undefined
     if (!fileCache.has(hit.file)) {
-      const childSf = ts.createSourceFile(
-        hit.file,
-        hit.source,
-        ts.ScriptTarget.Latest,
-        true,
-      )
+      const childSf = parseSourceFileSafe(hit.file, hit.source)
+      assertSafeAstDepth(childSf, hit.file)
       fileCache.set(hit.file, {
         sf: childSf,
         meta: collectTsImportsAndExports(ts, childSf),
@@ -1603,6 +1636,21 @@ export function analyzeHookModuleStateAndMatchers(
     return { stateReads: [], stateWrites: [], matchers: [] }
   }
 
+  const deepExprLine = findExcessiveExprNestingLine(source)
+  if (deepExprLine !== undefined) {
+    return {
+      stateReads: [],
+      stateWrites: [],
+      matchers: [],
+      error: formatScanRefusalMessage(
+        moduleName,
+        sourceLines,
+        deepExprLine,
+        'code nested too deep to scan: excessive expression nesting depth',
+      ),
+    }
+  }
+
   let sf: import('typescript').SourceFile
   try {
     sf = ts.createSourceFile(moduleName, source, ts.ScriptTarget.Latest, true)
@@ -1626,9 +1674,11 @@ export function analyzeHookModuleStateAndMatchers(
   // Iterative scope-depth check (#400): refuse > 2000 nested scopes before
   // recursive AST walks can overflow the call stack.
   {
-    const stack: Array<{ node: import('typescript').Node; depth: number }> = [
-      { node: sf, depth: 0 },
-    ]
+    const stack: Array<{
+      node: import('typescript').Node
+      scopeDepth: number
+      astDepth: number
+    }> = [{ node: sf, scopeDepth: 0, astDepth: 0 }]
     while (stack.length > 0) {
       const current = stack.pop()!
       const isScope =
@@ -1641,8 +1691,14 @@ export function analyzeHookModuleStateAndMatchers(
         ts.isDoStatement(current.node) ||
         ts.isSwitchStatement(current.node) ||
         ts.isCatchClause(current.node)
-      const nextDepth = isScope ? current.depth + 1 : current.depth
-      if (nextDepth > MAX_SCAN_SCOPE_DEPTH) {
+      const nextScopeDepth = isScope
+        ? current.scopeDepth + 1
+        : current.scopeDepth
+      const nextAstDepth = current.astDepth + 1
+      if (
+        nextScopeDepth > MAX_SCAN_SCOPE_DEPTH ||
+        nextAstDepth > MAX_SCAN_SCOPE_DEPTH + 200
+      ) {
         const line =
           sf.getLineAndCharacterOfPosition(current.node.getStart(sf)).line + 1
         return {
@@ -1653,12 +1709,18 @@ export function analyzeHookModuleStateAndMatchers(
             moduleName,
             sourceLines,
             line,
-            `code nested too deep to scan: more than ${MAX_SCAN_SCOPE_DEPTH} scopes (functions, blocks, loops) open inside one another`,
+            nextScopeDepth > MAX_SCAN_SCOPE_DEPTH
+              ? `code nested too deep to scan: more than ${MAX_SCAN_SCOPE_DEPTH} scopes (functions, blocks, loops) open inside one another`
+              : `code nested too deep to scan: more than ${MAX_SCAN_SCOPE_DEPTH + 200} AST levels nested inside one another`,
           ),
         }
       }
       ts.forEachChild(current.node, child => {
-        stack.push({ node: child, depth: nextDepth })
+        stack.push({
+          node: child,
+          scopeDepth: nextScopeDepth,
+          astDepth: nextAstDepth,
+        })
       })
     }
   }
@@ -1670,10 +1732,98 @@ export function analyzeHookModuleStateAndMatchers(
   const stateCalls: Array<{
     call: import('typescript').CallExpression
     spelling: 'state.get' | 'state.set'
+    argIndex: 0 | 1
   }> = []
   const onCalls: import('typescript').CallExpression[] = []
   const libraryHelpers = new Set<string>(['atom', 'memberOf', 'derive'])
-  const libraryCallSet = new Set<import('typescript').Node>()
+  const claudeCodeReadNames = new Set<string>(['read'])
+  const claudeCodeUpdateNames = new Set<string>(['update'])
+  const claudeCodeNamespaceNames = new Set<string>()
+  const libraryCallSet = new Set<import('typescript').CallExpression>()
+  const stateAccessErrors: string[] = []
+
+  // Collect renamed / namespace imports from `claude-code` before walking calls
+  for (const stmt of sf.statements) {
+    if (
+      ts.isImportDeclaration(stmt) &&
+      ts.isStringLiteral(stmt.moduleSpecifier) &&
+      stmt.moduleSpecifier.text === 'claude-code' &&
+      stmt.importClause?.namedBindings
+    ) {
+      const nb = stmt.importClause.namedBindings
+      if (ts.isNamespaceImport(nb)) {
+        claudeCodeNamespaceNames.add(nb.name.text)
+      } else if (ts.isNamedImports(nb)) {
+        for (const el of nb.elements) {
+          const imported = (el.propertyName ?? el.name).text
+          const local = el.name.text
+          if (
+            imported === 'atom' ||
+            imported === 'memberOf' ||
+            imported === 'derive'
+          ) {
+            libraryHelpers.add(local)
+          } else if (imported === 'read') {
+            claudeCodeReadNames.add(local)
+          } else if (imported === 'update') {
+            claudeCodeUpdateNames.add(local)
+          }
+        }
+      }
+    }
+  }
+
+  const unwrapTransparentExpr = (
+    expr: import('typescript').Expression,
+  ): import('typescript').Expression => {
+    let cur = expr
+    while (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isSatisfiesExpression(cur) ||
+      ts.isTypeAssertionExpression(cur) ||
+      ts.isNonNullExpression(cur)
+    ) {
+      cur = cur.expression
+    }
+    return cur
+  }
+
+  const climbTransparentParents = (
+    node: import('typescript').Node,
+  ): import('typescript').Node => {
+    let cur = node
+    while (
+      cur.parent &&
+      (ts.isParenthesizedExpression(cur.parent) ||
+        ts.isAsExpression(cur.parent) ||
+        ts.isSatisfiesExpression(cur.parent) ||
+        ts.isTypeAssertionExpression(cur.parent) ||
+        ts.isNonNullExpression(cur.parent))
+    ) {
+      cur = cur.parent
+    }
+    return cur
+  }
+
+  const classifyClaudeCodeStateHelper = (
+    callee: import('typescript').Expression,
+  ): 'state.get' | 'state.set' | undefined => {
+    const inner = unwrapTransparentExpr(callee)
+    if (ts.isIdentifier(inner)) {
+      if (claudeCodeUpdateNames.has(inner.text)) return 'state.set'
+      if (claudeCodeReadNames.has(inner.text)) return 'state.get'
+    }
+    if (
+      ts.isPropertyAccessExpression(inner) &&
+      ts.isIdentifier(inner.expression) &&
+      claudeCodeNamespaceNames.has(inner.expression.text)
+    ) {
+      if (inner.name.text === 'update') return 'state.set'
+      if (inner.name.text === 'read') return 'state.get'
+    }
+    return undefined
+  }
 
   const pushMap = (
     map: Map<string, import('typescript').Identifier[]>,
@@ -1753,7 +1903,7 @@ export function analyzeHookModuleStateAndMatchers(
         pushMap(loopAssigned, id.text, id)
       }
     } else if (ts.isCallExpression(node)) {
-      const callee = node.expression
+      const callee = unwrapTransparentExpr(node.expression)
       if (ts.isIdentifier(callee) && callee.text === 'on') {
         onCalls.push(node)
       }
@@ -1762,15 +1912,31 @@ export function analyzeHookModuleStateAndMatchers(
       }
       if (
         ts.isPropertyAccessExpression(callee) &&
-        ts.isPropertyAccessExpression(callee.expression) &&
-        ts.isIdentifier(callee.expression.expression) &&
-        callee.expression.expression.text === '$' &&
-        callee.expression.name.text === 'state' &&
-        (callee.name.text === 'get' || callee.name.text === 'set')
+        ts.isPropertyAccessExpression(unwrapTransparentExpr(callee.expression))
       ) {
+        const stateAccess = unwrapTransparentExpr(
+          callee.expression,
+        ) as import('typescript').PropertyAccessExpression
+        const rootObj = unwrapTransparentExpr(stateAccess.expression)
+        if (
+          ts.isIdentifier(rootObj) &&
+          rootObj.text === '$' &&
+          stateAccess.name.text === 'state' &&
+          (callee.name.text === 'get' || callee.name.text === 'set')
+        ) {
+          stateCalls.push({
+            call: node,
+            spelling: `state.${callee.name.text}` as 'state.get' | 'state.set',
+            argIndex: 0,
+          })
+        }
+      }
+      const helperSpelling = classifyClaudeCodeStateHelper(callee)
+      if (helperSpelling !== undefined) {
         stateCalls.push({
           call: node,
-          spelling: `state.${callee.name.text}` as 'state.get' | 'state.set',
+          spelling: helperSpelling,
+          argIndex: 1,
         })
       }
     } else if (ts.isIdentifier(node)) {
@@ -1778,6 +1944,77 @@ export function analyzeHookModuleStateAndMatchers(
         pushMap(declared, node.text, node)
       } else if (!isNonValueId(node)) {
         pushMap(read, node.text, node)
+        if (node.text === '$') {
+          const cur = climbTransparentParents(node)
+          const p = cur.parent
+          if (p) {
+            if (ts.isPropertyAccessExpression(p) && p.expression === cur) {
+              if (p.name.text === 'state') {
+                const stateExpr = climbTransparentParents(p)
+                const sp = stateExpr.parent
+                if (
+                  sp &&
+                  ts.isPropertyAccessExpression(sp) &&
+                  sp.expression === stateExpr &&
+                  (sp.name.text === 'get' || sp.name.text === 'set')
+                ) {
+                  const methodExpr = climbTransparentParents(sp)
+                  const mp = methodExpr.parent
+                  if (
+                    !(
+                      mp &&
+                      ts.isCallExpression(mp) &&
+                      mp.expression === methodExpr
+                    )
+                  ) {
+                    stateAccessErrors.push(
+                      `$.state.${sp.name.text} cannot be aliased or detached; invoke $.state.${sp.name.text}(...) directly so state ownership can be verified.`,
+                    )
+                  }
+                } else {
+                  stateAccessErrors.push(
+                    '$.state cannot be dynamically accessed, aliased, or destructured; invoke $.state.get/$.state.set directly so state ownership can be verified.',
+                  )
+                }
+              }
+            } else if (
+              ts.isElementAccessExpression(p) &&
+              p.expression === cur
+            ) {
+              stateAccessErrors.push(
+                'dynamic element access on $ is not allowed; call $.state.get/$.state.set directly so state ownership can be verified.',
+              )
+            } else if (
+              ts.isCallExpression(p) &&
+              p.arguments[0] === cur &&
+              classifyClaudeCodeStateHelper(p.expression) !== undefined
+            ) {
+              // Permitted: `read($, ref)` / `update($, ref, fn)`
+            } else if (
+              (ts.isVariableDeclaration(p) && p.initializer === cur) ||
+              (ts.isBinaryExpression(p) &&
+                p.right === cur &&
+                (p.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+                  (p.operatorToken.kind >=
+                    ts.SyntaxKind.FirstCompoundAssignment &&
+                    p.operatorToken.kind <=
+                      ts.SyntaxKind.LastCompoundAssignment))) ||
+              ts.isCallExpression(p) ||
+              ts.isPropertyAssignment(p) ||
+              ts.isShorthandPropertyAssignment(p) ||
+              ts.isSpreadAssignment(p) ||
+              ts.isArrayLiteralExpression(p) ||
+              ts.isReturnStatement(p) ||
+              (ts.isArrowFunction(p) && p.body === cur) ||
+              (ts.isConditionalExpression(p) &&
+                (p.whenTrue === cur || p.whenFalse === cur))
+            ) {
+              stateAccessErrors.push(
+                '$ cannot be aliased, destructured, or passed to arbitrary functions; call $.state.get/$.state.set or read($, ...)/update($, ...) directly so state ownership can be verified.',
+              )
+            }
+          }
+        }
       }
     }
     ts.forEachChild(node, visit)
@@ -2129,7 +2366,7 @@ export function analyzeHookModuleStateAndMatchers(
 
   const apart = (
     name: string,
-    exceptSet: ReadonlySet<import('typescript').Node>,
+    exemptIds: ReadonlySet<import('typescript').Identifier>,
   ): {
     placed: Array<{ use: import('typescript').Identifier; at: number }>
     starts: number[]
@@ -2139,8 +2376,7 @@ export function analyzeHookModuleStateAndMatchers(
       []
     const starts: number[] = []
     uses.forEach((use, at) => {
-      const callAncestor = climbTo(use, n => exceptSet.has(n))
-      if (callAncestor !== undefined) return
+      if (exemptIds.has(use)) return
       placed.push({ use, at })
       starts.push(use.getStart(sf))
     })
@@ -2150,11 +2386,16 @@ export function analyzeHookModuleStateAndMatchers(
   const isMutatedPropertyAccess = (
     propNode: import('typescript').PropertyAccessExpression,
   ): boolean => {
-    // Climb parenthesized/chained property/element accesses (e.g., `(REF.key) = x`)
+    // Climb parenthesized, TS type-assertion/non-null, and chained property/element accesses
+    // (e.g., `(REF.key) = x`, `(REF.plugin as any) = x`, `(REF.plugin!) = x`)
     let target: import('typescript').Node = propNode
     while (
       target.parent &&
       (ts.isParenthesizedExpression(target.parent) ||
+        ts.isAsExpression(target.parent) ||
+        ts.isSatisfiesExpression(target.parent) ||
+        ts.isTypeAssertionExpression(target.parent) ||
+        ts.isNonNullExpression(target.parent) ||
         (ts.isPropertyAccessExpression(target.parent) &&
           target.parent.expression === target) ||
         (ts.isElementAccessExpression(target.parent) &&
@@ -2223,11 +2464,11 @@ export function analyzeHookModuleStateAndMatchers(
 
   const isPlainConstUse = (
     use: import('typescript').Identifier,
-    exceptSet: ReadonlySet<import('typescript').Node>,
+    exemptIds: ReadonlySet<import('typescript').Identifier>,
   ): boolean => {
     const p = use.parent
     if (!p) return false
-    if (climbTo(use, n => exceptSet.has(n)) !== undefined) return true
+    if (exemptIds.has(use)) return true
     if (ts.isSpreadAssignment(p) && ts.isObjectLiteralExpression(p.parent)) {
       return true
     }
@@ -2265,10 +2506,50 @@ export function analyzeHookModuleStateAndMatchers(
     return { init: binding.init, scope, isVar: binding.isVar }
   }
 
-  const exceptCalls = new Set<import('typescript').Node>([
-    ...stateCalls.map(s => s.call),
-    ...libraryCallSet,
-  ])
+  // Exempt ONLY the exact reference identifier node in the reference-argument
+  // position of `$.state.get`/`$.state.set`/`read`/`update`/`atom`/`memberOf`/`derive`
+  // — never arbitrary descendants (like arg 1 of `$.state.set(REF, (REF.plugin = 'x', 1))`).
+  const exemptRefIds = new Set<import('typescript').Identifier>()
+  const collectExemptRefIdsFromArg = (
+    expr: import('typescript').Expression | undefined,
+  ): void => {
+    if (!expr) return
+    const inner = unwrapTransparentExpr(expr)
+    if (ts.isIdentifier(inner)) {
+      exemptRefIds.add(inner)
+      return
+    }
+    if (ts.isCallExpression(inner)) {
+      const callee = unwrapTransparentExpr(inner.expression)
+      if (ts.isIdentifier(callee) && libraryHelpers.has(callee.text)) {
+        const a0 = inner.arguments[0]
+        if (callee.text === 'derive' && a0) {
+          const arr = unwrapTransparentExpr(a0)
+          if (ts.isArrayLiteralExpression(arr)) {
+            for (const el of arr.elements) collectExemptRefIdsFromArg(el)
+          }
+        } else {
+          collectExemptRefIdsFromArg(a0)
+        }
+      }
+    }
+  }
+  for (const { call, argIndex } of stateCalls) {
+    collectExemptRefIdsFromArg(call.arguments[argIndex])
+  }
+  for (const libCall of libraryCallSet) {
+    const callee = unwrapTransparentExpr(libCall.expression)
+    const name = ts.isIdentifier(callee) ? callee.text : undefined
+    const a0 = libCall.arguments[0]
+    if (name === 'derive' && a0) {
+      const arr = unwrapTransparentExpr(a0)
+      if (ts.isArrayLiteralExpression(arr)) {
+        for (const el of arr.elements) collectExemptRefIdsFromArg(el)
+      }
+    } else {
+      collectExemptRefIdsFromArg(a0)
+    }
+  }
 
   const stateConstsToCheck: Array<{
     read: import('typescript').Identifier
@@ -2384,14 +2665,24 @@ export function analyzeHookModuleStateAndMatchers(
     return out
   }
 
+  if (stateAccessErrors.length > 0) {
+    return {
+      stateReads: [],
+      stateWrites: [],
+      matchers: [],
+      error: stateAccessErrors[0],
+    }
+  }
+
   const stateReadsMap = new Map<string, HookModuleStateRef>()
   const stateWritesMap = new Map<string, HookModuleStateRef>()
   const matchers: Array<{ pattern: string; matcher: Record<string, unknown> }> =
     []
 
-  for (const { call, spelling } of stateCalls) {
-    const arg0 = call.arguments[0]
-    if (!arg0) {
+  for (const { call, spelling, argIndex } of stateCalls) {
+    const rawArg = call.arguments[argIndex]
+    const refArg = rawArg ? unwrapTransparentExpr(rawArg) : undefined
+    if (!refArg) {
       if (spelling === 'state.set') {
         return {
           stateReads: [],
@@ -2403,7 +2694,7 @@ export function analyzeHookModuleStateAndMatchers(
       }
       continue
     }
-    const resolved = resolveStateRef(arg0, spelling)
+    const resolved = resolveStateRef(refArg, spelling)
     if (resolved && 'error' in resolved) {
       return {
         stateReads: [],
@@ -2457,7 +2748,7 @@ export function analyzeHookModuleStateAndMatchers(
         h.use.getStart(sf) >= item.scope.getStart(sf) &&
         h.use.end <= item.scope.end,
     )
-    const badOwned = owned.find(h => !isPlainConstUse(h.use, exceptCalls))
+    const badOwned = owned.find(h => !isPlainConstUse(h.use, exemptRefIds))
     if (badOwned) {
       return {
         stateReads: [],
@@ -2466,13 +2757,13 @@ export function analyzeHookModuleStateAndMatchers(
         error: `the const ${name}, read as the reference of a $.${item.spelling} call, is also written through, handed on or exported here, and const does not freeze: what it holds at the call could not be listed.`,
       }
     }
-    const ap = apart(name, exceptCalls)
+    const ap = apart(name, exemptRefIds)
     const lo = binarySearchIntervalEnd(ap.starts, item.scope.getStart(sf) - 1)
     const hi = binarySearchIntervalEnd(ap.starts, item.scope.end - 1)
     const outside = ap.placed.slice(lo, hi)
     if (
       outside.length > 0 &&
-      outside.some(h => !isPlainConstUse(h.use, exceptCalls))
+      outside.some(h => !isPlainConstUse(h.use, exemptRefIds))
     ) {
       return {
         stateReads: [],

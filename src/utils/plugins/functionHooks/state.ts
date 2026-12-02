@@ -894,7 +894,7 @@ export function isStateOwnerMatch(
   refPlugin: string,
   caller: string | undefined,
 ): boolean {
-  if (caller === undefined || caller === '') return true
+  if (caller === undefined || caller === '') return false
   if (refPlugin === caller) {
     // Reject a non-builtin plugin trying to impersonate a loaded builtin plugin's bare name
     if (

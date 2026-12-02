@@ -21,9 +21,395 @@ export type SkillHooksBoundsFailure = 'count' | 'characters' | 'matcher'
 
 const SIMPLE_EXACT_MATCHER_RE = /^[a-zA-Z0-9_|, -]+$/
 const CLOUD_ALLOWED_MATCHER_RE = /^[a-zA-Z0-9_|, -]+$/
-// Detects nested quantifiers like `(a+)+`, `(?:a*)+`, `(.+){2,}`, backrefs, or lookarounds
-const UNSAFE_REGEX_CONSTRUCT_RE =
-  /\((?:[^()\\]|\\.)*[+*?](?:[^()\\]|\\.)*\)\s*(?:[+*?]|\{\d)|\((?:\?[=!<])|\\[1-9]/
+const MAX_REGEX_GROUP_DEPTH = 16
+
+type CharSetSummary = {
+  any: boolean
+  chars: Set<string>
+}
+
+function charSetWildcard(): CharSetSummary {
+  return { any: true, chars: new Set() }
+}
+
+function charSetSingle(ch: string): CharSetSummary {
+  return { any: false, chars: new Set([ch]) }
+}
+
+function charSetMerge(a: CharSetSummary, b: CharSetSummary): CharSetSummary {
+  if (a.any || b.any) return charSetWildcard()
+  const chars = new Set(a.chars)
+  for (const c of b.chars) chars.add(c)
+  return { any: false, chars }
+}
+
+function charSetsOverlap(a: CharSetSummary, b: CharSetSummary): boolean {
+  if (a.any || b.any) return true
+  for (const c of a.chars) {
+    if (b.chars.has(c)) return true
+  }
+  return false
+}
+
+function summarizeCharClass(content: string): CharSetSummary {
+  if (content.startsWith('^')) return charSetWildcard()
+  const chars = new Set<string>()
+  let i = 0
+  while (i < content.length) {
+    const ch = content[i]!
+    if (ch === '\\' && i + 1 < content.length) {
+      const next = content[i + 1]!
+      if ('dDwWsSpP'.includes(next)) return charSetWildcard()
+      chars.add(next)
+      i += 2
+      continue
+    }
+    if (i + 2 < content.length && content[i + 1] === '-') {
+      const start = ch.charCodeAt(0)
+      const end = content[i + 2]!.charCodeAt(0)
+      if (end >= start && end - start <= 128) {
+        for (let code = start; code <= end; code += 1) {
+          chars.add(String.fromCharCode(code))
+        }
+        i += 3
+        continue
+      }
+      return charSetWildcard()
+    }
+    chars.add(ch)
+    i += 1
+  }
+  return { any: false, chars }
+}
+
+function readQuantifier(
+  pattern: string,
+  pos: number,
+): {
+  nextPos: number
+  isRepeating: boolean
+  isUnbounded: boolean
+  isOptional: boolean
+} | null {
+  if (pos >= pattern.length) return null
+  const ch = pattern[pos]!
+  let nextPos = pos
+  let isRepeating = false
+  let isUnbounded = false
+  let isOptional = false
+  if (ch === '*') {
+    nextPos = pos + 1
+    isRepeating = true
+    isUnbounded = true
+    isOptional = true
+  } else if (ch === '+') {
+    nextPos = pos + 1
+    isRepeating = true
+    isUnbounded = true
+  } else if (ch === '?') {
+    nextPos = pos + 1
+    isOptional = true
+  } else if (ch === '{') {
+    const m = /^\{\s*(\d+)\s*(?:,\s*(\d*)\s*)?\}/.exec(pattern.slice(pos))
+    if (!m) return null
+    nextPos = pos + m[0].length
+    const min = Number(m[1])
+    const hasComma = m[2] !== undefined
+    const max = hasComma
+      ? m[2] === ''
+        ? Number.POSITIVE_INFINITY
+        : Number(m[2])
+      : min
+    isOptional = min === 0
+    isRepeating = max > 1
+    isUnbounded = !Number.isFinite(max) || max - min >= 2
+  } else {
+    return null
+  }
+  if (nextPos < pattern.length && pattern[nextPos] === '?') {
+    nextPos += 1
+  }
+  return { nextPos, isRepeating, isUnbounded, isOptional }
+}
+
+/**
+ * Static linear-time ReDoS analyzer for skill hook regex matchers.
+ * Rejects:
+ * - lookarounds (`(?=...)`, `(?!...)`, `(?<=...)`, `(?<!...)`) & backreferences (`\1`, `\k<...>`)
+ * - nested quantifiers at any group nesting depth (`((a+))+`, `(?:(a+))+`, `(a{1,})+`, `(.+){2,}`)
+ * - overlapping/nullable alternations under repetition (`(a|a)+`, `(a|ab)+`, `(|a)+`)
+ * - adjacent overlapping unbounded quantifiers (`a+a+`, `.*.*`, `\w+\w+`, `a+a+a+a+b`)
+ */
+export function checkUnsafeSkillMatcher(pattern: string): string | undefined {
+  let pos = 0
+  const len = pattern.length
+
+  type BranchInfo = {
+    unsafe: string | undefined
+    hasQuantifier: boolean
+    nullable: boolean
+    firstChars: CharSetSummary
+  }
+
+  const parseAlternation = (depth: number): BranchInfo => {
+    if (depth > MAX_REGEX_GROUP_DEPTH) {
+      return {
+        unsafe: 'excessive regex group nesting depth',
+        hasQuantifier: false,
+        nullable: false,
+        firstChars: charSetWildcard(),
+      }
+    }
+    const branches: BranchInfo[] = []
+    while (true) {
+      const branch = parseSequence(depth)
+      if (branch.unsafe) return branch
+      branches.push(branch)
+      if (pos < len && pattern[pos] === '|') {
+        pos += 1
+        continue
+      }
+      break
+    }
+    let hasQuantifier = false
+    let nullable = false
+    let firstChars: CharSetSummary = { any: false, chars: new Set() }
+    for (const b of branches) {
+      if (b.hasQuantifier) hasQuantifier = true
+      if (b.nullable) nullable = true
+      firstChars = charSetMerge(firstChars, b.firstChars)
+    }
+    return {
+      unsafe: undefined,
+      hasQuantifier,
+      nullable,
+      firstChars,
+    }
+  }
+
+  const parseSequence = (depth: number): BranchInfo => {
+    let hasQuantifier = false
+    let allNullable = true
+    let seqFirstChars: CharSetSummary = { any: false, chars: new Set() }
+    let prevUnbounded: CharSetSummary | null = null
+
+    while (pos < len) {
+      const ch = pattern[pos]!
+      if (ch === ')' || ch === '|') break
+
+      let atomHasQuantifier = false
+      let atomNullable = false
+      let atomFirstChars: CharSetSummary = charSetWildcard()
+      let atomBranches: BranchInfo[] | null = null
+
+      if (ch === '^' || ch === '$') {
+        pos += 1
+        atomNullable = true
+        atomFirstChars = { any: false, chars: new Set() }
+      } else if (ch === '\\') {
+        if (pos + 1 >= len) {
+          return {
+            unsafe: 'dangling escape',
+            hasQuantifier: false,
+            nullable: false,
+            firstChars: charSetWildcard(),
+          }
+        }
+        const esc = pattern[pos + 1]!
+        if ((esc >= '1' && esc <= '9') || esc === 'k') {
+          return {
+            unsafe: 'backreference is not allowed in skill matchers',
+            hasQuantifier: false,
+            nullable: false,
+            firstChars: charSetWildcard(),
+          }
+        }
+        pos += 2
+        if (esc === 'b' || esc === 'B') {
+          atomNullable = true
+          atomFirstChars = { any: false, chars: new Set() }
+        } else if ('dDwWsSpP'.includes(esc)) {
+          if (esc === 'p' || esc === 'P') {
+            const braceEnd = pattern.indexOf('}', pos)
+            if (braceEnd !== -1) pos = braceEnd + 1
+          }
+          atomFirstChars = charSetWildcard()
+        } else if (esc === 'x') {
+          pos += 2
+          atomFirstChars = charSetWildcard()
+        } else if (esc === 'u') {
+          if (pattern[pos] === '{') {
+            const braceEnd = pattern.indexOf('}', pos)
+            if (braceEnd !== -1) pos = braceEnd + 1
+          } else {
+            pos += 4
+          }
+          atomFirstChars = charSetWildcard()
+        } else {
+          atomFirstChars = charSetSingle(esc)
+        }
+      } else if (ch === '[') {
+        pos += 1
+        const start = pos
+        if (pos < len && pattern[pos] === '^') pos += 1
+        if (pos < len && pattern[pos] === ']') pos += 1
+        while (pos < len && pattern[pos] !== ']') {
+          if (pattern[pos] === '\\' && pos + 1 < len) {
+            pos += 2
+          } else {
+            pos += 1
+          }
+        }
+        const body = pattern.slice(start, pos)
+        if (pos < len && pattern[pos] === ']') pos += 1
+        atomFirstChars = summarizeCharClass(body)
+      } else if (ch === '(') {
+        pos += 1
+        if (pos < len && pattern[pos] === '?') {
+          const next1 = pattern[pos + 1]
+          const next2 = pattern[pos + 2]
+          if (
+            next1 === '=' ||
+            next1 === '!' ||
+            (next1 === '<' && (next2 === '=' || next2 === '!'))
+          ) {
+            return {
+              unsafe: 'lookaround is not allowed in skill matchers',
+              hasQuantifier: false,
+              nullable: false,
+              firstChars: charSetWildcard(),
+            }
+          }
+          if (next1 === ':') {
+            pos += 2
+          } else if (next1 === '<') {
+            const endName = pattern.indexOf('>', pos + 2)
+            if (endName !== -1) pos = endName + 1
+          } else {
+            // Modifier group e.g. (?i:...)
+            const colon = pattern.indexOf(':', pos + 1)
+            if (colon !== -1 && colon < pos + 8) pos = colon + 1
+          }
+        }
+        // Parse branches individually so we can check overlapping alternation
+        // when this group itself is repeated.
+        const groupBranches: BranchInfo[] = []
+        while (true) {
+          const b = parseSequence(depth + 1)
+          if (b.unsafe) return b
+          groupBranches.push(b)
+          if (pos < len && pattern[pos] === '|') {
+            pos += 1
+            continue
+          }
+          break
+        }
+        if (pos < len && pattern[pos] === ')') {
+          pos += 1
+        }
+        atomBranches = groupBranches
+        atomFirstChars = { any: false, chars: new Set() }
+        for (const b of groupBranches) {
+          if (b.hasQuantifier) atomHasQuantifier = true
+          if (b.nullable) atomNullable = true
+          atomFirstChars = charSetMerge(atomFirstChars, b.firstChars)
+        }
+      } else if (ch === '.') {
+        pos += 1
+        atomFirstChars = charSetWildcard()
+      } else {
+        pos += 1
+        atomFirstChars = charSetSingle(ch)
+      }
+
+      const quant = readQuantifier(pattern, pos)
+      if (quant) {
+        pos = quant.nextPos
+        // Nested quantifier: quantified expression inside a repeated group
+        if (quant.isRepeating && atomHasQuantifier) {
+          return {
+            unsafe: 'nested quantifier is not allowed in skill matchers',
+            hasQuantifier: true,
+            nullable: true,
+            firstChars: charSetWildcard(),
+          }
+        }
+        // Overlapping or nullable alternation under repetition: e.g. (a|a)+, (a|ab)+, (|a)+
+        if (quant.isRepeating && atomBranches && atomBranches.length >= 2) {
+          for (let i = 0; i < atomBranches.length; i += 1) {
+            if (atomBranches[i]!.nullable) {
+              return {
+                unsafe:
+                  'nullable alternation under quantifier is not allowed in skill matchers',
+                hasQuantifier: true,
+                nullable: true,
+                firstChars: charSetWildcard(),
+              }
+            }
+            for (let j = i + 1; j < atomBranches.length; j += 1) {
+              if (
+                charSetsOverlap(
+                  atomBranches[i]!.firstChars,
+                  atomBranches[j]!.firstChars,
+                )
+              ) {
+                return {
+                  unsafe:
+                    'overlapping alternation under quantifier is not allowed in skill matchers',
+                  hasQuantifier: true,
+                  nullable: true,
+                  firstChars: charSetWildcard(),
+                }
+              }
+            }
+          }
+        }
+        if (quant.isRepeating || quant.isUnbounded) {
+          hasQuantifier = true
+        }
+        if (quant.isOptional) {
+          atomNullable = true
+        }
+        if (quant.isUnbounded) {
+          if (prevUnbounded && charSetsOverlap(prevUnbounded, atomFirstChars)) {
+            return {
+              unsafe:
+                'adjacent overlapping quantifiers are not allowed in skill matchers',
+              hasQuantifier: true,
+              nullable: true,
+              firstChars: charSetWildcard(),
+            }
+          }
+          prevUnbounded = atomFirstChars
+        } else if (!atomNullable) {
+          prevUnbounded = null
+        }
+      } else {
+        if (atomHasQuantifier) hasQuantifier = true
+        if (!atomNullable) {
+          prevUnbounded = null
+        }
+      }
+
+      if (allNullable) {
+        seqFirstChars = charSetMerge(seqFirstChars, atomFirstChars)
+      }
+      if (!atomNullable) {
+        allNullable = false
+      }
+    }
+
+    return {
+      unsafe: undefined,
+      hasQuantifier,
+      nullable: allNullable,
+      firstChars: seqFirstChars,
+    }
+  }
+
+  const parsed = parseAlternation(0)
+  return parsed.unsafe
+}
 
 function isValidSkillHookMatcher(matcher: string | undefined): boolean {
   if (!matcher || matcher === '*') {
@@ -32,7 +418,7 @@ function isValidSkillHookMatcher(matcher: string | undefined): boolean {
   if (SIMPLE_EXACT_MATCHER_RE.test(matcher)) {
     return true
   }
-  if (UNSAFE_REGEX_CONSTRUCT_RE.test(matcher)) {
+  if (checkUnsafeSkillMatcher(matcher) !== undefined) {
     return false
   }
   if (

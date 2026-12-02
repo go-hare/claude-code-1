@@ -174,10 +174,48 @@ export function expandIPv6Groups(
   ]
 }
 
+function parseNonCanonicalIPv4Octets(
+  raw: string,
+): [number, number, number, number] | null {
+  if (raw === '' || raw.includes(':')) return null
+  const parts = raw.split('.')
+  if (parts.length < 1 || parts.length > 4) return null
+  const nums: number[] = []
+  for (const part of parts) {
+    if (!/^(?:0x[0-9a-f]+|0[0-7]*|[1-9][0-9]*)$/i.test(part)) return null
+    let val: number
+    if (part.startsWith('0x') || part.startsWith('0X')) {
+      val = Number.parseInt(part.slice(2), 16)
+    } else if (part.length > 1 && part.startsWith('0')) {
+      val = Number.parseInt(part.slice(1), 8)
+    } else {
+      val = Number.parseInt(part, 10)
+    }
+    if (!Number.isSafeInteger(val) || val < 0) return null
+    nums.push(val)
+  }
+  const last = nums[nums.length - 1]!
+  const maxLast = 256 ** (5 - nums.length)
+  if (last >= maxLast) return null
+  for (let i = 0; i < nums.length - 1; i += 1) {
+    if (nums[i]! > 255) return null
+  }
+  let addr = last
+  for (let i = 0; i < nums.length - 1; i += 1) {
+    addr += nums[i]! * 256 ** (3 - i)
+  }
+  return [
+    (addr >>> 24) & 0xff,
+    (addr >>> 16) & 0xff,
+    (addr >>> 8) & 0xff,
+    addr & 0xff,
+  ]
+}
+
 function isBlockedV4Octets(
   a: number,
   b: number,
-  _c: number,
+  c: number,
   _d: number,
   allowLoopback: boolean,
 ): boolean {
@@ -193,10 +231,18 @@ function isBlockedV4Octets(
   if (a === 169 && b === 254) return true
   // 172.16.0.0/12 — RFC 1918 private
   if (a === 172 && b >= 16 && b <= 31) return true
+  // 192.0.0.0/24 — RFC 6890 IETF Protocol Assignments
+  if (a === 192 && b === 0 && c === 0) return true
+  // 192.0.2.0/24 — RFC 5737 TEST-NET-1
+  if (a === 192 && b === 0 && c === 2) return true
   // 192.168.0.0/16 — RFC 1918 private
   if (a === 192 && b === 168) return true
   // 198.18.0.0/15 — RFC 2544 benchmarking / network interconnect testing
   if (a === 198 && (b === 18 || b === 19)) return true
+  // 198.51.100.0/24 — RFC 5737 TEST-NET-2
+  if (a === 198 && b === 51 && c === 100) return true
+  // 203.0.113.0/24 — RFC 5737 TEST-NET-3
+  if (a === 203 && b === 0 && c === 113) return true
   // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, 255.255.255.255 broadcast
   if (a >= 224) return true
   return false
@@ -338,6 +384,19 @@ export function isBlockedAddress(
     if (groups) {
       return isBlockedV6Groups(groups, allowLoopback)
     }
+    return false
+  }
+  // Handle non-canonical IPv4 literals (octal 0177.0.0.1, hex 0x7f000001,
+  // integer 2130706433, shorthand 127.1) for direct synchronous callers.
+  const nonCanonicalV4 = parseNonCanonicalIPv4Octets(normalized)
+  if (nonCanonicalV4) {
+    return isBlockedV4Octets(
+      nonCanonicalV4[0],
+      nonCanonicalV4[1],
+      nonCanonicalV4[2],
+      nonCanonicalV4[3],
+      allowLoopback,
+    )
   }
   return false
 }
@@ -354,7 +413,8 @@ export function isLoopbackAddressOrHostname(hostname: string): boolean {
   if (normalized === 'localhost' || normalized.endsWith('.localhost')) {
     return true
   }
-  const v4 = parseIPv4Octets(normalized)
+  const v4 =
+    parseIPv4Octets(normalized) ?? parseNonCanonicalIPv4Octets(normalized)
   if (v4) {
     return v4[0] === 127
   }
@@ -365,6 +425,9 @@ export function isLoopbackAddressOrHostname(hostname: string): boolean {
       g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0
     if (allZeroPrefix6 && g6 === 0 && g7 === 1) {
       return true
+    }
+    if (g0 === 0x2002) {
+      return ((g1 >> 8) & 0xff) === 127
     }
     const isIpv4Mapped =
       g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff
@@ -502,9 +565,18 @@ export function createSsrfGuardedLookup(
         }
       }
 
+      const resolveFamily = (a: {
+        address: string
+        family?: number
+      }): AddressFamily => {
+        if (a.family === 6) return 6
+        if (a.family === 4) return 4
+        return isIP(normalizeIpLiteral(a.address)) === 6 ? 6 : 4
+      }
+
       const matched =
         requestedFamily !== undefined
-          ? addresses.filter(a => (a.family === 6 ? 6 : 4) === requestedFamily)
+          ? addresses.filter(a => resolveFamily(a) === requestedFamily)
           : addresses
 
       const first = matched[0]
@@ -519,13 +591,13 @@ export function createSsrfGuardedLookup(
         return
       }
 
-      const family: AddressFamily = first.family === 6 ? 6 : 4
+      const family: AddressFamily = resolveFamily(first)
       if (wantsAll) {
         callback(
           null,
           matched.map(a => ({
             address: a.address,
-            family: a.family === 6 ? 6 : 4,
+            family: resolveFamily(a),
           })),
         )
       } else {

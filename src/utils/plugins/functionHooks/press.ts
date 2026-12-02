@@ -11,7 +11,11 @@ import { fhState, pressSlot, waitForWorkerReplacement } from './state.js'
 export function stampPluginOnDrawing(node: unknown, plugin: string): unknown {
   if (plugin === '') return node
   if (Array.isArray(node)) {
-    return node.map(child => stampPluginOnDrawing(child, plugin))
+    const out: unknown[] = []
+    for (let i = 0; i < node.length; i += 1) {
+      out.push(stampPluginOnDrawing(node[i], plugin))
+    }
+    return out
   }
   if (!isEventRecord(node)) return node
   const children =
@@ -140,17 +144,28 @@ export function releasePresses(
 /** densable `ae` @182867306 — extract `{ value: string }[]` (or `string[]`) from `<Select options>`. */
 function extractHeldSelectOptionValues(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw)) return undefined
-  if (raw.every(item => typeof item === 'string')) {
-    return raw
+  let allStrings = true
+  const strings: string[] = []
+  for (let i = 0; i < raw.length; i += 1) {
+    const item: unknown = raw[i]
+    if (typeof item !== 'string') {
+      allStrings = false
+      break
+    }
+    strings.push(item)
   }
-  const values = raw.map(item =>
-    typeof item === 'object' && item !== null && 'value' in item
-      ? (item as { value?: unknown }).value
-      : undefined,
-  )
-  return values.every((v): v is string => typeof v === 'string')
-    ? values
-    : undefined
+  if (allStrings) return strings
+  const values: string[] = []
+  for (let i = 0; i < raw.length; i += 1) {
+    const item: unknown = raw[i]
+    const v =
+      typeof item === 'object' && item !== null && 'value' in item
+        ? (item as { value?: unknown }).value
+        : undefined
+    if (typeof v !== 'string') return undefined
+    values.push(v)
+  }
+  return values
 }
 
 export function collectHeldPressButtons(tree: unknown): Map<

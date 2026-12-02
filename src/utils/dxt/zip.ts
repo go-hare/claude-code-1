@@ -61,6 +61,11 @@ export function isPathSafe(filePath: string): boolean {
     return false
   }
 
+  // Reject prototype-polluting path segments (`__proto__`)
+  if (filePath.split(/[/\\]/).some(seg => seg === '__proto__')) {
+    return false
+  }
+
   // Normalize the path to resolve any '.' segments
   const normalized = normalize(filePath)
 
@@ -123,26 +128,95 @@ export function validateZipFile(
 
 const STREAM_PUSH_CHUNK_BYTES = 16 * 1024
 
+type ValidatedCentralDirectory = {
+  expectedEntryCount: number
+  entryNameCounts: Map<string, number>
+}
+
+function findValidEocdOffset(zipData: Buffer): number {
+  if (zipData.length < 22) {
+    return -1
+  }
+  const minEocd = Math.max(0, zipData.length - 22 - 0xffff)
+  for (let i = zipData.length - 22; i >= minEocd; i--) {
+    if (zipData.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = zipData.readUInt16LE(i + 20)
+      if (i + 22 + commentLen === zipData.length) {
+        return i
+      }
+    }
+  }
+  return -1
+}
+
+function parseZip64EntryExtraField(
+  zipData: Buffer,
+  extraStart: number,
+  extraEnd: number,
+  rawUncompressed: number,
+  rawCompressed: number,
+  rawLocalOffset: number,
+): {
+  uncompressed: bigint
+  compressed: bigint
+  localOffset: bigint
+} | null {
+  let pos = extraStart
+  while (pos + 4 <= extraEnd) {
+    const headerId = zipData.readUInt16LE(pos)
+    const dataSize = zipData.readUInt16LE(pos + 2)
+    const dataStart = pos + 4
+    const dataEnd = dataStart + dataSize
+    if (dataEnd > extraEnd) {
+      return null
+    }
+    if (headerId === 0x0001) {
+      let cursor = dataStart
+      let uncompressed = BigInt(rawUncompressed)
+      let compressed = BigInt(rawCompressed)
+      let localOffset = BigInt(rawLocalOffset)
+      // PKZIP APPNOTE §4.5.3 order: uncompressed size, compressed size, local header offset
+      if (rawUncompressed === 0xffffffff) {
+        if (cursor + 8 > dataEnd) return null
+        uncompressed = zipData.readBigUInt64LE(cursor)
+        cursor += 8
+      }
+      if (rawCompressed === 0xffffffff) {
+        if (cursor + 8 > dataEnd) return null
+        compressed = zipData.readBigUInt64LE(cursor)
+        cursor += 8
+      }
+      if (rawLocalOffset === 0xffffffff) {
+        if (cursor + 8 > dataEnd) return null
+        localOffset = zipData.readBigUInt64LE(cursor)
+        cursor += 8
+      }
+      return { uncompressed, compressed, localOffset }
+    }
+    pos = dataEnd
+  }
+  return null
+}
+
 /**
  * Pre-validate the ZIP Central Directory before streaming inflation:
- * - Rejects non-ZIP / truncated buffers missing EOCD (`0x06054b50`).
+ * - Rejects non-ZIP / truncated buffers missing a valid EOCD (`0x06054b50`)
+ *   whose `eocd + 22 + commentLen === zipData.length`.
+ * - Parses ZIP64 EOCD and per-entry ZIP64 extra field (`0x0001`) using `BigInt`.
  * - Catches overlapping/shared-payload CD bombs (including spoofed `originalSize: 0`
  *   STORED entries referencing the same local header offset).
  * - Enforces `MAX_FILE_COUNT`, `isPathSafe`, `MAX_FILE_SIZE`, `MAX_TOTAL_SIZE`,
  *   and `MAX_COMPRESSION_RATIO` against Central Directory metadata.
+ * - Returns the validated entry count & name multiset so `unzipFile` rejects
+ *   any CD/LFH differential or fake-EOCD bypass.
  */
-function validateCentralDirectoryBeforeStream(zipData: Buffer): void {
+function validateCentralDirectoryBeforeStream(
+  zipData: Buffer,
+): ValidatedCentralDirectory {
   if (zipData.length < 22) {
     throw new Error('Invalid zip data: archive too small')
   }
-  const minEocd = Math.max(0, zipData.length - 22 - 0xffff)
-  let eocd = -1
-  for (let i = zipData.length - 22; i >= minEocd; i--) {
-    if (zipData.readUInt32LE(i) === 0x06054b50) {
-      eocd = i
-      break
-    }
-  }
+  const eocd = findValidEocdOffset(zipData)
   if (eocd === -1) {
     throw new Error('Invalid zip data: missing End of Central Directory')
   }
@@ -203,7 +277,8 @@ function validateCentralDirectoryBeforeStream(zipData: Buffer): void {
   }
 
   const compressedArchiveSize = zipData.length
-  const seenOffsets = new Set<number>()
+  const seenOffsets = new Set<bigint>()
+  const entryNameCounts = new Map<string, number>()
   let count = 0
   let totalDeclaredSize = 0
   let pos = cdOffset
@@ -214,17 +289,19 @@ function validateCentralDirectoryBeforeStream(zipData: Buffer): void {
       throw new Error('Invalid zip data: corrupt central directory header')
     }
     const method = zipData.readUInt16LE(pos + 10)
-    const entryCompressedSize = zipData.readUInt32LE(pos + 20)
-    const entryUncompressedSize = zipData.readUInt32LE(pos + 24)
+    const rawCompressedSize = zipData.readUInt32LE(pos + 20)
+    const rawUncompressedSize = zipData.readUInt32LE(pos + 24)
     const nameLen = zipData.readUInt16LE(pos + 28)
     const extraLen = zipData.readUInt16LE(pos + 30)
     const commentLen = zipData.readUInt16LE(pos + 32)
-    const localHeaderOffset = zipData.readUInt32LE(pos + 42)
+    const rawLocalHeaderOffset = zipData.readUInt32LE(pos + 42)
 
-    if (pos + 46 + nameLen > end) {
+    const extraStart = pos + 46 + nameLen
+    const extraEnd = extraStart + extraLen
+    if (extraEnd + commentLen > end) {
       throw new Error('Invalid zip data: truncated central directory entry')
     }
-    const name = zipData.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
+    const name = zipData.subarray(pos + 46, extraStart).toString('utf8')
     count++
 
     if (count > LIMITS.MAX_FILE_COUNT) {
@@ -238,18 +315,46 @@ function validateCentralDirectoryBeforeStream(zipData: Buffer): void {
       )
     }
 
+    let entryCompressedBig = BigInt(rawCompressedSize)
+    let entryUncompressedBig = BigInt(rawUncompressedSize)
+    let localHeaderOffsetBig = BigInt(rawLocalHeaderOffset)
+    if (
+      rawCompressedSize === 0xffffffff ||
+      rawUncompressedSize === 0xffffffff ||
+      rawLocalHeaderOffset === 0xffffffff
+    ) {
+      const z64 = parseZip64EntryExtraField(
+        zipData,
+        extraStart,
+        extraEnd,
+        rawUncompressedSize,
+        rawCompressedSize,
+        rawLocalHeaderOffset,
+      )
+      if (!z64) {
+        throw new Error(
+          `Invalid zip data: missing ZIP64 extended information extra field for "${name}"`,
+        )
+      }
+      entryUncompressedBig = z64.uncompressed
+      entryCompressedBig = z64.compressed
+      localHeaderOffsetBig = z64.localOffset
+    }
+
     // For STORED entries (method === 0), actual extracted bytes equal compressedSize
     // even when uncompressedSize is spoofed to 0.
-    const effectiveEntrySize =
-      method === 0
-        ? Math.max(entryUncompressedSize, entryCompressedSize)
-        : entryUncompressedSize
+    const effectiveEntrySizeBig =
+      method === 0 && entryCompressedBig > entryUncompressedBig
+        ? entryCompressedBig
+        : entryUncompressedBig
 
-    if (effectiveEntrySize > LIMITS.MAX_FILE_SIZE) {
+    if (effectiveEntrySizeBig > BigInt(LIMITS.MAX_FILE_SIZE)) {
+      const mb = Number(effectiveEntrySizeBig / 1048576n)
       throw new Error(
-        `File "${name}" is too large: ${Math.round(effectiveEntrySize / 1024 / 1024)}MB (max: ${Math.round(LIMITS.MAX_FILE_SIZE / 1024 / 1024)}MB)`,
+        `File "${name}" is too large: ${mb}MB (max: ${Math.round(LIMITS.MAX_FILE_SIZE / 1024 / 1024)}MB)`,
       )
     }
+    const effectiveEntrySize = Number(effectiveEntrySizeBig)
     totalDeclaredSize += effectiveEntrySize
     if (totalDeclaredSize > LIMITS.MAX_TOTAL_SIZE) {
       throw new Error(
@@ -268,16 +373,25 @@ function validateCentralDirectoryBeforeStream(zipData: Buffer): void {
       )
     }
 
-    // Reject overlapping/shared local-header offset zip bombs.
-    if (seenOffsets.has(localHeaderOffset)) {
+    // Reject overlapping/shared local-header offset zip bombs (using 64-bit offsets).
+    if (seenOffsets.has(localHeaderOffsetBig)) {
       throw new Error(
-        `Suspicious compression ratio detected: overlapping zip entries reference duplicate offset ${localHeaderOffset}. This may be a zip bomb.`,
+        `Suspicious compression ratio detected: overlapping zip entries reference duplicate offset ${localHeaderOffsetBig.toString()}. This may be a zip bomb.`,
       )
     }
-    seenOffsets.add(localHeaderOffset)
+    seenOffsets.add(localHeaderOffsetBig)
+    entryNameCounts.set(name, (entryNameCounts.get(name) ?? 0) + 1)
 
-    pos += 46 + nameLen + extraLen + commentLen
+    pos = extraEnd + commentLen
   }
+
+  if (count !== totalEntries) {
+    throw new Error(
+      `Invalid zip data: central directory declared ${totalEntries} entries but parsed ${count}`,
+    )
+  }
+
+  return { expectedEntryCount: count, entryNameCounts }
 }
 
 /**
@@ -293,7 +407,8 @@ function validateCentralDirectoryBeforeStream(zipData: Buffer): void {
 export async function unzipFile(
   zipData: Buffer,
 ): Promise<Record<string, Uint8Array>> {
-  validateCentralDirectoryBeforeStream(zipData)
+  const validatedCd = validateCentralDirectoryBeforeStream(zipData)
+  const remainingCdCounts = new Map(validatedCd.entryNameCounts)
 
   const { Unzip, UnzipInflate, UnzipPassThrough } = await import('fflate')
   const compressedSize = zipData.length
@@ -305,7 +420,10 @@ export async function unzipFile(
     errors: [],
   }
 
-  const result: Record<string, Uint8Array> = {}
+  const result: Record<string, Uint8Array> = Object.create(null) as Record<
+    string,
+    Uint8Array
+  >
   let actualFileCount = 0
   let actualTotalSize = 0
   let streamError: Error | undefined
@@ -323,6 +441,19 @@ export async function unzipFile(
 
   const unzipper = new Unzip(file => {
     if (streamError) return
+
+    // Enforce CD/LFH parity: reject any Local File Header entry absent from
+    // the validated Central Directory (closes fake-EOCD and differential attacks).
+    const allowedRemaining = remainingCdCounts.get(file.name) ?? 0
+    if (allowedRemaining <= 0) {
+      failStream(
+        new Error(
+          `Invalid zip data: local file header "${file.name}" is not listed in the central directory`,
+        ),
+      )
+      return
+    }
+    remainingCdCounts.set(file.name, allowedRemaining - 1)
 
     // Validate header metadata & path safety BEFORE starting decompression.
     const validationResult = validateZipFile(
@@ -458,6 +589,12 @@ export async function unzipFile(
     throw streamError
   }
 
+  if (actualFileCount !== validatedCd.expectedEntryCount) {
+    throw new Error(
+      `Invalid zip data: central directory declared ${validatedCd.expectedEntryCount} entries but extracted ${actualFileCount}`,
+    )
+  }
+
   logForDebugging(
     `Zip extraction completed: ${actualFileCount} files, ${Math.round(actualTotalSize / 1024)}KB uncompressed`,
   )
@@ -485,19 +622,14 @@ export async function unzipFile(
 export function parseZipModes(data: Uint8Array): Record<string, number> {
   // Buffer view for readUInt* methods — shares memory, no copy.
   const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength)
-  const modes: Record<string, number> = {}
+  const modes: Record<string, number> = Object.create(null) as Record<
+    string,
+    number
+  >
 
-  // 1. Find the End of Central Directory record (sig 0x06054b50). It lives in
-  //    the trailing 22 + 65535 bytes (fixed EOCD size + max comment length).
-  //    Scan backwards — the EOCD is typically the last 22 bytes.
-  const minEocd = Math.max(0, buf.length - 22 - 0xffff)
-  let eocd = -1
-  for (let i = buf.length - 22; i >= minEocd; i--) {
-    if (buf.readUInt32LE(i) === 0x06054b50) {
-      eocd = i
-      break
-    }
-  }
+  // 1. Find the End of Central Directory record (sig 0x06054b50) with exact
+  //    comment-length match so fake EOCD bytes in comments are ignored.
+  const eocd = findValidEocdOffset(buf)
   if (eocd < 0) return modes // malformed — let fflate's error surface elsewhere
 
   const entryCount = buf.readUInt16LE(eocd + 10)
@@ -512,11 +644,12 @@ export function parseZipModes(data: Uint8Array): Record<string, number> {
     const extraLen = buf.readUInt16LE(off + 30)
     const commentLen = buf.readUInt16LE(off + 32)
     const externalAttr = buf.readUInt32LE(off + 38)
+    if (off + 46 + nameLen > buf.length) break
     const name = buf.toString('utf8', off + 46, off + 46 + nameLen)
 
     // versionMadeBy high byte = host OS. 3 = Unix. For Unix zips, the high
     // 16 bits of externalAttr hold st_mode (file type + permission bits).
-    if (versionMadeBy >> 8 === 3) {
+    if (versionMadeBy >> 8 === 3 && isPathSafe(name)) {
       const mode = (externalAttr >>> 16) & 0xffff
       if (mode) modes[name] = mode
     }

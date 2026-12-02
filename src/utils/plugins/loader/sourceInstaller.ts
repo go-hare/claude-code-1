@@ -46,6 +46,8 @@ import type {
 import { createHash } from 'crypto'
 import { lstat, readFile, realpath, rename, rm } from 'fs/promises'
 import { isAbsolute, join, relative, resolve, sep } from 'path'
+import * as semver from 'semver'
+import { isBlockedHostnameOrIp } from '../../hooks/ssrfGuard.js'
 import { copyDir, getPluginCachePath } from './cachePaths.js'
 import { parsePluginManifestLenient } from './manifest.js'
 
@@ -83,16 +85,22 @@ export function validateGitUrl(url: string): string {
   if (!parsed.hostname || parsed.hostname.startsWith('-')) {
     throw new Error(`Invalid git URL host: ${url}`)
   }
+  if (parsed.username && parsed.username.startsWith('-')) {
+    throw new Error(`Invalid git URL username: ${url}`)
+  }
   return trimmed
 }
 
 const NPM_PACKAGE_NAME_RE =
   /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/
 
+const NPM_DIST_TAG_RE = /^[a-zA-Z][a-zA-Z0-9._-]*$/
+const NPM_VERSION_CHARSET_RE = /^[0-9a-zA-Z._^~<>=+*| -]+$/
+
 /**
  * Strictly validate an npm package name, optional version, and optional registry
  * before invoking `npm install`. Rejects CLI flags (leading `-`), shell chars,
- * local filesystem paths, and arbitrary git/file/http package URLs.
+ * local filesystem paths, arbitrary git/file/http package URLs, and SSRF / non-HTTPS registries.
  */
 export function validateNpmInstallSpec(
   packageName: string,
@@ -113,15 +121,23 @@ export function validateNpmInstallSpec(
   let version: string | undefined
   if (options.version !== undefined && options.version !== '') {
     const v = options.version.trim()
+    const hasBarePipe = /(?:^|[^|])\|(?:$|[^|])/.test(v)
+    const hasOptionFlag = /(?:^|\s)--?[a-zA-Z]/.test(v)
+    const isValidDistTag =
+      NPM_DIST_TAG_RE.test(v) && !v.includes('..') && !v.startsWith('-')
+    const isValidRange =
+      NPM_VERSION_CHARSET_RE.test(v) &&
+      !hasBarePipe &&
+      !hasOptionFlag &&
+      semver.validRange(v) !== null
     if (
       v !== options.version ||
       v.startsWith('-') ||
-      /(?:^|\s)-/.test(v) ||
-      /[\0\r\n`$;|&<>()\\]/.test(v) ||
+      /[\0\r\n`$;()\\&]/.test(v) ||
       v.includes('://') ||
       v.includes('..') ||
       /^(?:file|git|github|gitlab|bitbucket):/i.test(v) ||
-      !/^[0-9a-zA-Z._^~<>=+* -]+$/.test(v)
+      (!isValidDistTag && !isValidRange)
     ) {
       throw new Error(
         `Invalid npm package version: ${JSON.stringify(options.version)}`,
@@ -145,9 +161,14 @@ export function validateNpmInstallSpec(
         `Invalid npm registry URL: ${JSON.stringify(options.registry)}`,
       )
     }
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    if (parsed.protocol !== 'https:') {
       throw new Error(
-        `Invalid npm registry protocol: ${parsed.protocol}. Only HTTPS and HTTP registries are supported.`,
+        `Invalid npm registry protocol: ${parsed.protocol}. Only HTTPS registries are supported.`,
+      )
+    }
+    if (isBlockedHostnameOrIp(parsed.hostname, { allowLoopback: false })) {
+      throw new Error(
+        `Refused npm registry host: ${parsed.hostname} is a private, loopback, or metadata address.`,
       )
     }
     registry = parsed.toString()
@@ -188,7 +209,11 @@ export async function installFromNpm(
       args.push(`--registry=${registry}`)
     }
     args.push('--', packageSpec)
-    const result = await execFileNoThrow('npm', args, { useCwd: false })
+    const result = await execFileNoThrow('npm', args, {
+      useCwd: false,
+      timeout: getPluginGitTimeoutMs(),
+      stdin: 'ignore',
+    })
 
     if (result.code !== 0) {
       throw new Error(`Failed to install npm package: ${result.stderr}`)
@@ -637,14 +662,15 @@ async function installFromGitSubdir(
     }
 
     // Path traversal + symlink guard: verify every path segment is a real
-    // non-symlink inside cloneDir and realpath(subdir) stays within cloneDir
-    // before moving it out.
+    // non-symlink inside cloneDir, then copy via copyDir (not raw rename) so
+    // any escaping/broken symlinks or .mcpb-cache committed inside subdirPath
+    // are stripped before entering the plugin cache.
     try {
       const safeSubdir = await resolveSafeGitSubdirNoSymlinks(
         cloneDir,
         subdirPath,
       )
-      await rename(safeSubdir, targetPath)
+      await copyDir(safeSubdir, targetPath)
     } catch (e: unknown) {
       if (isENOENT(e)) {
         throw new Error(

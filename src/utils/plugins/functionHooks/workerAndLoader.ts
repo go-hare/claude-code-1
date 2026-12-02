@@ -44,10 +44,12 @@ import {
   MAX_HOOK_VM_DEPTH,
   MAX_SCAN_SCOPE_DEPTH,
   REGISTER_FILE,
+  SUPPRESSED_PROXY_SKIP,
   assertHookValueDepth,
   describeThrown,
   isEventRecord,
   parseFunctionHookPattern,
+  suppressedRemovedMessage,
 } from './constants.js'
 import {
   bumpFaultRenderFv,
@@ -61,7 +63,11 @@ import { PRESS_ANSWER_MS } from './heldPressStore.js'
 import { fillUnappliedRewriteEffect, noteHookSkipFirst } from './hookChain.js'
 import { handleHostOp } from './hostOp.js'
 import { notifyPanesListeners } from './panes.js'
-import { claudeCodeModule, createClaudeCodeExports } from './pluginEngine.js'
+import {
+  claudeCodeModule,
+  createClaudeCodeExports,
+  getSuppressedInterfaceMeta,
+} from './pluginEngine.js'
 import {
   clearSessionAuthHandles,
   forgetPluginSessionAuthHandles,
@@ -103,49 +109,51 @@ import type {
 import { flattenUiResolveChildren } from './uiResolve.js'
 import { checkMatcher, uiRenderMatcherNeverRuns } from './uiValidation.js'
 
-const WORKER_SCRUBBED_ENV_RE =
-  /(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE_?KEY|COOKIE|SESSION_?ID|SIGNING_?KEY|ACCESS_?KEY|CLIENT_?SECRET)(?:_|$)/i
-
-const WORKER_SCRUBBED_ENV_PREFIXES = [
-  'ANTHROPIC_',
-  'OPENAI_',
-  'GEMINI_',
-  'GROK_',
-  'XAI_',
-  'AWS_',
-  'AZURE_',
-  'GCP_',
-  'GOOGLE_API',
-  'GOOGLE_APPLICATION_CREDENTIALS',
-  'GH_',
-  'GITHUB_',
-  'GITLAB_',
-  'NPM_',
-  'PYPI_',
-  'DOCKER_',
-  'SSH_AUTH_SOCK',
-  'GPG_',
-  'KUBECONFIG',
-  'DATABASE_URL',
-  'REDIS_URL',
-] as const
+const WORKER_ALLOWED_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'USERNAME',
+  'USERPROFILE',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'PATHEXT',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'FORCE_COLOR',
+  'NODE_ENV',
+  'TZ',
+])
 
 /**
- * Build a scrubbed environment for the function-hooks worker thread so host
- * API keys, cloud tokens, and credentials are never present in worker `process.env`.
+ * Build a minimal allowlisted environment for the function-hooks worker thread
+ * so host API keys, database/proxy URLs, and credentials are never present in
+ * worker `process.env`.
  */
-export function buildScrubbedWorkerEnv(): Record<string, string> {
+export function buildScrubbedWorkerEnv(
+  explicitPluginEnv?: Record<string, string>,
+): Record<string, string> {
   const safe: Record<string, string> = {}
   for (const [key, val] of Object.entries(process.env)) {
     if (val === undefined) continue
     const upper = key.toUpperCase()
-    if (
-      WORKER_SCRUBBED_ENV_RE.test(upper) ||
-      WORKER_SCRUBBED_ENV_PREFIXES.some(prefix => upper.startsWith(prefix))
-    ) {
-      continue
+    if (WORKER_ALLOWED_ENV_KEYS.has(upper) || upper.startsWith('LC_')) {
+      safe[key] = val
     }
-    safe[key] = val
+  }
+  if (explicitPluginEnv) {
+    for (const [key, val] of Object.entries(explicitPluginEnv)) {
+      if (typeof val === 'string') safe[key] = val
+    }
   }
   return safe
 }
@@ -1873,10 +1881,13 @@ type RegisterVmMembrane = {
  */
 function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
   const vmSignalToHost = new WeakMap<object, unknown>()
+  const vmFnToHost = new WeakMap<Function, (...args: unknown[]) => unknown>()
   const vmToHostSnapshot = new WeakMap<
     object,
     { host: unknown; entries: Array<[string, unknown]> }
   >()
+  let wrapToVmRef: (value: unknown) => unknown = v => v
+  let isVmFnRef: (value: unknown) => boolean = () => false
 
   const isUnmodifiedSnapshot = (
     obj: object,
@@ -1892,12 +1903,53 @@ function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
     return true
   }
 
-  const unwrapFromVm = (value: unknown): unknown => {
+  const wrapVmCallbackForHost = (
+    fn: Function,
+  ): ((...args: unknown[]) => unknown) => {
+    const cached = vmFnToHost.get(fn)
+    if (cached) return cached
+    const bridged = (...callArgs: unknown[]): unknown => {
+      try {
+        const vmArgs: unknown[] = []
+        for (let i = 0; i < callArgs.length; i += 1) {
+          vmArgs.push(wrapToVmRef(callArgs[i]))
+        }
+        const res = Reflect.apply(fn, undefined, vmArgs)
+        if (
+          res !== null &&
+          (typeof res === 'object' || typeof res === 'function') &&
+          typeof (res as PromiseLike<unknown>).then === 'function'
+        ) {
+          return Promise.resolve(res).then(
+            val => unwrapFromVm(val),
+            err => {
+              throw toHostError(err)
+            },
+          )
+        }
+        return unwrapFromVm(res)
+      } catch (err) {
+        throw toHostError(err)
+      }
+    }
+    vmFnToHost.set(fn, bridged)
+    return bridged
+  }
+
+  const unwrapInner = (
+    value: unknown,
+    seen: WeakMap<object, unknown>,
+    depth: number,
+  ): unknown => {
     if (
+      depth > 32 ||
       value === null ||
       (typeof value !== 'object' && typeof value !== 'function')
     ) {
       return value
+    }
+    if (typeof value === 'function') {
+      return isVmFnRef(value) ? wrapVmCallbackForHost(value) : value
     }
     const obj = value as object
     if (vmSignalToHost.has(obj)) return vmSignalToHost.get(obj)
@@ -1905,36 +1957,51 @@ function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
     if (snap !== undefined && isUnmodifiedSnapshot(obj, snap)) {
       return snap.host
     }
-    if (typeof value === 'object' && !Array.isArray(value)) {
-      const rec = value as Record<string, unknown>
-      let replaced = false
-      for (const k of Object.keys(rec)) {
-        const prop = rec[k]
-        if (
-          prop !== null &&
-          typeof prop === 'object' &&
-          vmSignalToHost.has(prop)
-        ) {
-          replaced = true
-          break
-        }
+    if (seen.has(obj)) return seen.get(obj)
+    if (Array.isArray(value)) {
+      const copy: unknown[] = []
+      seen.set(obj, copy)
+      for (let i = 0; i < value.length; i += 1) {
+        copy.push(unwrapInner(value[i], seen, depth + 1))
       }
-      if (replaced) {
-        const copy: Record<string, unknown> = {}
-        for (const k of Object.keys(rec)) {
-          const prop = rec[k]
-          copy[k] =
-            prop !== null &&
-            typeof prop === 'object' &&
-            vmSignalToHost.has(prop)
-              ? vmSignalToHost.get(prop)
-              : prop
-        }
-        return copy
+      return copy
+    }
+    const rec = value as Record<string, unknown>
+    const keys = Object.keys(rec)
+    const proto = Object.getPrototypeOf(value)
+    const unwrappedProps: Array<[string, unknown]> = []
+    let changed = false
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i]!
+      const orig = rec[k]
+      const next = unwrapInner(orig, seen, depth + 1)
+      if (next !== orig) changed = true
+      unwrappedProps.push([k, next])
+    }
+    if (!changed) return value
+    const copy: Record<string, unknown> =
+      proto === null ? (Object.create(null) as Record<string, unknown>) : {}
+    seen.set(obj, copy)
+    for (let i = 0; i < unwrappedProps.length; i += 1) {
+      const [k, v] = unwrappedProps[i]!
+      copy[k] = v
+    }
+    if (proto === null) {
+      const syms = Object.getOwnPropertySymbols(value)
+      for (let i = 0; i < syms.length; i += 1) {
+        const s = syms[i]!
+        const desc = Object.getOwnPropertyDescriptor(value, s)
+        if (!desc || !desc.enumerable) continue
+        ;(copy as Record<symbol, unknown>)[s] = (
+          value as Record<symbol, unknown>
+        )[s]
       }
     }
-    return value
+    return copy
   }
+
+  const unwrapFromVm = (value: unknown): unknown =>
+    unwrapInner(value, new WeakMap(), 0)
 
   const recordSignal = (vmObj: object, hostObj: unknown): void => {
     vmSignalToHost.set(vmObj, hostObj)
@@ -1948,8 +2015,19 @@ function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
     vmToHostSnapshot.set(vmObj, { host: hostObj, entries })
   }
 
+  const getSuppressedInfo = (
+    value: unknown,
+  ): { noun: string; by: string } | undefined =>
+    getSuppressedInterfaceMeta(value)
+
+  const formatSuppressedMsg = (
+    noun: string,
+    prop: string,
+    by: string,
+  ): string => suppressedRemovedMessage(`${noun}.${prop}`, by)
+
   const builder = runInContext(
-    `((unwrapArg, recSignal, recSnap) => {
+    `((unwrapArg, recSignal, recSnap, getSuppressed, suppressedMsg, suppressedSkipList) => {
       const _Object = Object
       const _Array = Array
       const _Function = Function
@@ -1962,9 +2040,14 @@ function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
       const _RegExp = RegExp
       const _Map = Map
       const _Set = Set
+      const _Proxy = Proxy
       const _Uint8Array = Uint8Array
       const _ArrayBuffer = ArrayBuffer
       const _toString = _Object.prototype.toString
+      const suppressedSkip = new _Set()
+      for (let i = 0; i < suppressedSkipList.length; i += 1) {
+        suppressedSkip.add(suppressedSkipList[i])
+      }
 
       const wrapErr = err => {
         const msg =
@@ -2030,9 +2113,64 @@ function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
           }
           return out
         }
+        const suppressed = getSuppressed(v)
+        if (suppressed !== undefined) {
+          if (seen.has(v)) return seen.get(v)
+          const noun = String(suppressed.noun)
+          const by = String(suppressed.by)
+          const empty = _Object.freeze(_Object.create(null))
+          const proxy = new _Proxy(empty, {
+            get(_target, prop) {
+              if (typeof prop !== 'string' || suppressedSkip.has(prop)) {
+                return undefined
+              }
+              const msg = String(suppressedMsg(noun, prop, by))
+              return () => _Promise.reject(new _Error(msg))
+            },
+          })
+          seen.set(v, proxy)
+          return proxy
+        }
         const proto = _Object.getPrototypeOf(v)
-        if (proto === null || v instanceof _Object) return v
+        if (v instanceof _Object) return v
         if (seen.has(v)) return seen.get(v)
+        if (proto === null) {
+          const out = _Object.create(null)
+          seen.set(v, out)
+          const keys = _Object.keys(v)
+          const snapEntries = []
+          for (let i = 0; i < keys.length; i += 1) {
+            const k = keys[i]
+            const desc = _Object.getOwnPropertyDescriptor(v, k)
+            if (!desc) continue
+            if (typeof desc.get === 'function' || typeof desc.set === 'function') {
+              _Object.defineProperty(out, k, {
+                enumerable: desc.enumerable,
+                configurable: true,
+                ...(desc.get ? { get: () => wrapValue(desc.get.call(v), new _WeakMap(), v, depth + 1) } : {}),
+                ...(desc.set ? { set: val => { try { desc.set.call(v, unwrapArg(val)) } catch (e) { throw wrapErr(e) } } } : {}),
+              })
+            } else {
+              const wrappedProp = wrapValue(desc.value, seen, v, depth + 1)
+              out[k] = wrappedProp
+              snapEntries.push([k, wrappedProp])
+            }
+          }
+          const syms = _Object.getOwnPropertySymbols(v)
+          for (let i = 0; i < syms.length; i += 1) {
+            const s = syms[i]
+            const desc = _Object.getOwnPropertyDescriptor(v, s)
+            if (!desc || !desc.enumerable) continue
+            if (typeof desc.get !== 'function' && typeof desc.set !== 'function') {
+              out[s] = wrapValue(desc.value, seen, v, depth + 1)
+            }
+          }
+          if (_Object.isFrozen(v)) _Object.freeze(out)
+          if (snapEntries.length === keys.length && syms.length === 0) {
+            recSnap(out, v, snapEntries)
+          }
+          return out
+        }
         if (_ArrayBuffer.isView(v)) {
           const copy = new _Uint8Array(v.buffer, v.byteOffset, v.byteLength)
           const out = new _Uint8Array(copy.length)
@@ -2043,7 +2181,7 @@ function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
         const tag = _toString.call(v)
         if (tag === '[object Date]') return new _Date(v.getTime())
         if (tag === '[object RegExp]') return new _RegExp(v.source, v.flags)
-        if (tag === '[object Error]') return wrapErr(v)
+        if (tag === '[object Error]' || tag === '[object DOMException]') return wrapErr(v)
         if (tag === '[object Map]') {
           const out = new _Map()
           seen.set(v, out)
@@ -2108,14 +2246,66 @@ function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
           return iterObj
         }
         if (typeof v.aborted === 'boolean' && typeof v.addEventListener === 'function') {
+          const listenerMap = new _WeakMap()
+          const normalizeOpts = opts => {
+            if (typeof opts === 'boolean') return opts
+            if (opts && typeof opts === 'object') {
+              const clean = {}
+              if ('once' in opts) clean.once = Boolean(opts.once)
+              if ('capture' in opts) clean.capture = Boolean(opts.capture)
+              if ('passive' in opts) clean.passive = Boolean(opts.passive)
+              return clean
+            }
+            return undefined
+          }
           const sig = {
             get aborted() { return Boolean(v.aborted) },
             get reason() { return wrapValue(v.reason, new _WeakMap(), undefined, 0) },
             addEventListener(type, listener, opts) {
-              try { v.addEventListener(type, listener, opts) } catch (e) { throw wrapErr(e) }
+              if (listener === null || listener === undefined) return
+              if (
+                typeof listener !== 'function' &&
+                (typeof listener !== 'object' || typeof listener.handleEvent !== 'function')
+              ) {
+                return
+              }
+              const evType = String(type)
+              let byType = listenerMap.get(listener)
+              if (!byType) {
+                byType = new _Map()
+                listenerMap.set(listener, byType)
+              }
+              let wrapped = byType.get(evType)
+              if (!wrapped) {
+                wrapped = () => {
+                  const vmEvent = { type: evType, target: sig, currentTarget: sig }
+                  try {
+                    if (typeof listener === 'function') {
+                      _Reflect.apply(listener, sig, [vmEvent])
+                    } else {
+                      _Reflect.apply(listener.handleEvent, listener, [vmEvent])
+                    }
+                  } catch {}
+                }
+                byType.set(evType, wrapped)
+              }
+              try {
+                v.addEventListener(evType, wrapped, normalizeOpts(opts))
+              } catch (e) {
+                throw wrapErr(e)
+              }
             },
             removeEventListener(type, listener, opts) {
-              try { v.removeEventListener(type, listener, opts) } catch (e) { throw wrapErr(e) }
+              if (listener === null || listener === undefined) return
+              const evType = String(type)
+              const byType = listenerMap.get(listener)
+              const wrapped = byType ? byType.get(evType) : undefined
+              if (!wrapped) return
+              try {
+                v.removeEventListener(evType, wrapped, normalizeOpts(opts))
+              } catch (e) {
+                throw wrapErr(e)
+              }
             },
             throwIfAborted() {
               if (v.aborted) throw wrapErr(v.reason ?? new _Error('Aborted'))
@@ -2171,7 +2361,11 @@ function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
         return _Object.freeze(vmOn)
       }
 
-      return { wrapToVm: v => wrapValue(v), wrapOn }
+      return {
+        wrapToVm: v => wrapValue(v),
+        wrapOn,
+        isVmFn: v => typeof v === 'function' && v instanceof _Function,
+      }
     })`,
     context,
   ) as (
@@ -2182,12 +2376,25 @@ function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
       hostObj: unknown,
       entries: Array<[string, unknown]>,
     ) => void,
+    getSuppressed: (value: unknown) => { noun: string; by: string } | undefined,
+    suppressedMsg: (noun: string, prop: string, by: string) => string,
+    suppressedSkipList: string[],
   ) => {
     wrapToVm: (value: unknown) => unknown
     wrapOn: RegisterVmMembrane['wrapOn']
+    isVmFn: (value: unknown) => boolean
   }
 
-  const built = builder(unwrapFromVm, recordSignal, recordSnapshot)
+  const built = builder(
+    unwrapFromVm,
+    recordSignal,
+    recordSnapshot,
+    getSuppressedInfo,
+    formatSuppressedMsg,
+    [...SUPPRESSED_PROXY_SKIP],
+  )
+  wrapToVmRef = built.wrapToVm
+  isVmFnRef = built.isVmFn
   return {
     wrapToVm: built.wrapToVm,
     unwrapFromVm,
@@ -2225,6 +2432,8 @@ function wrapVmHookHandler(
   }
 }
 
+const REGISTER_EVALUATE_MS = 5000
+
 export async function loadRegisterNamespace(
   plugin: FunctionHookPlugin,
   modulePath: string,
@@ -2243,6 +2452,28 @@ export async function loadRegisterNamespace(
   })
   hardenVmIsolateContext(context)
 
+  const makeVmError = runInContext(
+    `((err) => {
+      const _Error = Error
+      const msg =
+        err && typeof err === 'object' && 'message' in err
+          ? String(err.message)
+          : String(err)
+      const out = new _Error(msg)
+      if (
+        err &&
+        typeof err === 'object' &&
+        typeof err.name === 'string' &&
+        err.name !== '' &&
+        err.name !== 'Error'
+      ) {
+        try { out.name = err.name } catch {}
+      }
+      return out
+    })`,
+    context,
+  ) as (err: unknown) => Error
+
   const hasVmModules =
     options?.forceCjsFallback !== true &&
     typeof vm.SourceTextModule === 'function' &&
@@ -2255,7 +2486,9 @@ export async function loadRegisterNamespace(
       specifier: string,
       referrer: { identifier: string },
     ) => {
-      if (specifier === 'claude-code') return claudeCodeModule(context)
+      if (specifier === 'claude-code') {
+        return claudeCodeModule(context, plugin.name)
+      }
       if (!specifier.startsWith('.')) {
         throw new Error(`${plugin.name}: bare import ${specifier}`)
       }
@@ -2301,10 +2534,16 @@ export async function loadRegisterNamespace(
           meta.url = pathToFileURL(file).href
         },
         async importModuleDynamically(specifier, referrer) {
-          const linked = await link(specifier, referrer)
-          if (linked.status === 'unlinked') await linked.link(link)
-          if (linked.status === 'linked') await linked.evaluate()
-          return linked
+          try {
+            const linked = await link(specifier, referrer)
+            if (linked.status === 'unlinked') await linked.link(link)
+            if (linked.status === 'linked') {
+              await linked.evaluate({ timeout: REGISTER_EVALUATE_MS })
+            }
+            return linked
+          } catch (err) {
+            throw makeVmError(err)
+          }
         },
       })
       modules.set(realFile, created)
@@ -2313,7 +2552,7 @@ export async function loadRegisterNamespace(
 
     const main = moduleFor(resolvedEntry, realEntry)
     await main.link(link)
-    await main.evaluate()
+    await main.evaluate({ timeout: REGISTER_EVALUATE_MS })
     return {
       namespace: main.namespace as { register?: unknown },
       context,
@@ -2321,15 +2560,15 @@ export async function loadRegisterNamespace(
   }
 
   // Node.js fallback (without --experimental-vm-modules): transpile ESM/TS to
-  // CommonJS via bundled TypeScript and execute inside the hardened VM context
-  // with a VM-realm require wrapper.
+  // CommonJS via runtime TypeScript and execute inside the hardened VM context
+  // with a VM-realm require wrapper and bounded evaluation timeout.
   const ts = loadTypeScript()
   if (!ts) {
     throw new Error(
       `${plugin.name}: vm.SourceTextModule is unavailable and typescript fallback could not be loaded`,
     )
   }
-  const claudeCodeExports = createClaudeCodeExports(context)
+  const claudeCodeExports = createClaudeCodeExports(context, plugin.name)
   const cjsModules = new Map<string, { exports: unknown }>()
 
   const makeModuleBox = runInContext(
@@ -2355,6 +2594,49 @@ export async function loadRegisterNamespace(
     })`,
     context,
   ) as (resolveHost: (specifier: unknown) => unknown) => unknown
+
+  const cjsRunner = runInContext(
+    `(() => {
+      const _Object = Object
+      const stack = []
+      let seq = 0
+      _Object.defineProperty(globalThis, '__claude_register_cjs_run__', {
+        value: () => {
+          const entry = stack.pop()
+          if (entry !== undefined) entry.run()
+        },
+        enumerable: false,
+        writable: false,
+        configurable: false,
+      })
+      return {
+        push: (fn, exp, req, mod, filename, dir) => {
+          const id = ++seq
+          stack.push({ id, run: () => fn(exp, req, mod, filename, dir) })
+          return id
+        },
+        drop: id => {
+          for (let i = stack.length - 1; i >= 0; i -= 1) {
+            if (stack[i].id === id) {
+              stack.splice(i, 1)
+              break
+            }
+          }
+        },
+      }
+    })()`,
+    context,
+  ) as {
+    push: (
+      fn: unknown,
+      exp: unknown,
+      req: unknown,
+      mod: unknown,
+      filename: string,
+      dir: string,
+    ) => number
+    drop: (token: number) => void
+  }
 
   const loadCjsFile = (file: string, realFile: string): unknown => {
     const existing = cjsModules.get(realFile)
@@ -2399,14 +2681,25 @@ export async function loadRegisterNamespace(
       `(function(exports, require, module, __filename, __dirname) {\n${transpiled}\n})`,
       { filename: file },
     )
-    const wrapperFn = wrapperScript.runInContext(context) as (
-      exports: unknown,
-      req: unknown,
-      mod: unknown,
-      filename: string,
-      dir: string,
-    ) => void
-    wrapperFn(box.exports, vmRequire, box.module, file, dirname(file))
+    const wrapperFn = wrapperScript.runInContext(context, {
+      timeout: REGISTER_EVALUATE_MS,
+    })
+    const runScript = new Script('__claude_register_cjs_run__()', {
+      filename: file,
+    })
+    const token = cjsRunner.push(
+      wrapperFn,
+      box.exports,
+      vmRequire,
+      box.module,
+      file,
+      dirname(file),
+    )
+    try {
+      runScript.runInContext(context, { timeout: REGISTER_EVALUATE_MS })
+    } finally {
+      cjsRunner.drop(token)
+    }
     return box.module.exports
   }
 

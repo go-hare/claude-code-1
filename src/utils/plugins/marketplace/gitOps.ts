@@ -21,7 +21,7 @@ import {
   shouldPreferPluginHttpsOrRemote,
 } from '../../residualMoreEnvGates.js'
 import { classifyFetchError, logPluginFetch } from '../fetchTelemetry.js'
-import type { MarketplaceSource } from '../schemas.js'
+import { isValidGitHubRepoSlug, type MarketplaceSource } from '../schemas.js'
 import { join } from 'path'
 import { marketplaceJsonExistsViaV5 } from './catalogParser.js'
 import {
@@ -52,6 +52,25 @@ import {
  * Provides helpful error messages for common failure scenarios.
  * If a ref is specified, fetches and checks out that specific branch or tag.
  */
+function isRemoteGitUrl(url: string): boolean {
+  return /^(?:https?|ssh|git):\/\/|^git@/i.test(url.trim())
+}
+
+async function isRemoteOriginRepo(
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): Promise<boolean> {
+  const originRes = await execFileNoThrowWithCwd(
+    gitExe(),
+    ['config', '--get', 'remote.origin.url'],
+    { cwd, timeout: getPluginGitTimeoutMs(), stdin: 'ignore', env },
+  )
+  if (originRes.code !== 0) return true
+  const originUrl = originRes.stdout.trim()
+  if (!originUrl) return true
+  return isRemoteGitUrl(originUrl)
+}
+
 export async function gitPull(
   cwd: string,
   ref?: string,
@@ -68,8 +87,11 @@ export async function gitPull(
     ...GIT_NO_PROMPT_ENV,
     ...(options?.skipLfs ? { GIT_LFS_SKIP_SMUDGE: '1' } : {}),
   }
+  const remoteOrigin = await isRemoteOriginRepo(cwd, env)
   const credentialArgs = [
+    ...GIT_LONGPATHS_ARGS,
     ...GIT_HARDENED_CONFIG_ARGS,
+    ...(remoteOrigin ? GIT_NO_FILE_PROTOCOL_ARGS : []),
     ...(options?.disableCredentialHelper ? ['-c', 'credential.helper='] : []),
   ]
 
@@ -401,14 +423,17 @@ async function gitClone(
       return { code: 1, stderr: errorMessage(err) }
     }
   }
-  const isRemoteUrl = /^(?:https?|ssh):\/\/|^git@/i.test(gitUrl.trim())
+  const isRemoteUrl = isRemoteGitUrl(gitUrl)
   const commitShaPin = isFullLowercaseCommitSha(ref) ? ref : undefined
-
-  const useSparse = sparsePaths && sparsePaths.length > 0
-  const args = [
+  const hardenedGitArgs = [
     ...GIT_LONGPATHS_ARGS,
     ...GIT_HARDENED_CONFIG_ARGS,
     ...(isRemoteUrl ? GIT_NO_FILE_PROTOCOL_ARGS : []),
+  ]
+
+  const useSparse = sparsePaths && sparsePaths.length > 0
+  const args = [
+    ...hardenedGitArgs,
     'clone',
     ...(commitShaPin === undefined ? ['--depth', '1'] : []),
   ]
@@ -456,6 +481,7 @@ async function gitClone(
     const fetchRes = await execFileNoThrowWithCwd(
       gitExe(),
       [
+        ...hardenedGitArgs,
         'fetch',
         '--no-tags',
         '--no-recurse-submodules',
@@ -555,7 +581,7 @@ async function gitClone(
           if (!useSparse) {
             const checkoutSha = await execFileNoThrowWithCwd(
               gitExe(),
-              ['checkout', '--detach', 'HEAD'],
+              [...hardenedGitArgs, 'checkout', '--detach', 'HEAD'],
               {
                 cwd: targetPath,
                 timeout: timeoutMs,
@@ -603,7 +629,7 @@ async function gitClone(
       )) {
         const sparseResult = await execFileNoThrowWithCwd(
           gitExe(),
-          sparseArgs,
+          [...hardenedGitArgs, ...sparseArgs],
           {
             cwd: targetPath,
             timeout: timeoutMs,
@@ -621,7 +647,7 @@ async function gitClone(
 
       const checkoutResult = await execFileNoThrowWithCwd(
         gitExe(),
-        ['read-tree', '-u', '--reset', 'HEAD'],
+        [...hardenedGitArgs, 'read-tree', '-u', '--reset', 'HEAD'],
         {
           cwd: targetPath,
           timeout: timeoutMs,
@@ -749,6 +775,9 @@ async function resolveMarketplaceCloneUrls(
   if (source.source !== 'github') {
     return []
   }
+  if (!isValidGitHubRepoSlug(source.repo)) {
+    throw new Error(`Invalid GitHub repository slug: ${source.repo}`)
+  }
   const httpsUrl = `https://github.com/${source.repo}.git`
   if (shouldPreferPluginHttpsOrRemote()) {
     return [httpsUrl]
@@ -840,18 +869,28 @@ async function reconcileSparseCheckout(
   const env = { ...process.env, ...GIT_NO_PROMPT_ENV }
 
   if (sparsePaths && sparsePaths.length > 0) {
+    const remoteOrigin = await isRemoteOriginRepo(cwd, env)
+    const sparseHardenedArgs = [
+      ...GIT_LONGPATHS_ARGS,
+      ...GIT_HARDENED_CONFIG_ARGS,
+      ...(remoteOrigin ? GIT_NO_FILE_PROTOCOL_ARGS : []),
+    ]
     // Official 2.1.325 #2310: preserve repository root files on git < 2.35 (e.g. 2.34)
     const supportsConeSet = await detectGitSparseConeSetSupport(cwd, env)
     for (const sparseArgs of buildSparseCheckoutCommands(
       sparsePaths,
       supportsConeSet,
     )) {
-      const res = await execFileNoThrowWithCwd(gitExe(), sparseArgs, {
-        cwd,
-        timeout: getPluginGitTimeoutMs(),
-        stdin: 'ignore',
-        env,
-      })
+      const res = await execFileNoThrowWithCwd(
+        gitExe(),
+        [...sparseHardenedArgs, ...sparseArgs],
+        {
+          cwd,
+          timeout: getPluginGitTimeoutMs(),
+          stdin: 'ignore',
+          env,
+        },
+      )
       if (res.code !== 0) return res
     }
     return { code: 0, stderr: '' }

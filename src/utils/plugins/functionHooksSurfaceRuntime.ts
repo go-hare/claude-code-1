@@ -97,6 +97,20 @@ export const SURFACE_TRAMPOLINE_SOURCE = `((host, limits) => {
   })
 
   const fail = (message, Ctor = _Error) => { throw new Ctor(message) }
+  const wrapHostError = err => {
+    const msg =
+      err && typeof err === 'object' && 'message' in err
+        ? _String(err.message)
+        : _String(err)
+    return new _Error(msg)
+  }
+  const callHost = (method, ...args) => {
+    try {
+      return host[method](...args)
+    } catch (err) {
+      throw wrapHostError(err)
+    }
+  }
   const instanceOf = id => instances.get(id) ?? fail('no client instance ' + id)
   const listener = (fn, what) =>
     typeof fn === 'function' ? fn : fail(what + ' takes a function', _TypeError)
@@ -112,7 +126,7 @@ export const SURFACE_TRAMPOLINE_SOURCE = `((host, limits) => {
         value: next => {
           instance.state = next
           if (!instance.scheduled) {
-            host.schedule(id)
+            callHost('schedule', id)
             instance.scheduled = true
           }
         },
@@ -123,10 +137,10 @@ export const SURFACE_TRAMPOLINE_SOURCE = `((host, limits) => {
           listener(fn, 'every')
           const interval =
             typeof ms === 'number' && _isFinite(ms) && ms > 0 ? ms : 0
-          const timer = host.startTimer(id, interval)
+          const timer = callHost('startTimer', id, interval)
           instance.timers.set(timer, fn)
           return () => {
-            if (instance.timers.delete(timer)) host.stopTimer(id, timer)
+            if (instance.timers.delete(timer)) callHost('stopTimer', id, timer)
           }
         },
         enumerable: true,
@@ -154,7 +168,7 @@ export const SURFACE_TRAMPOLINE_SOURCE = `((host, limits) => {
           if (typeof text !== 'string') {
             fail('post takes plain data, not ' + typeof data, _TypeError)
           }
-          host.post(id, text)
+          callHost('post', id, text)
         },
         enumerable: true,
       },
@@ -296,7 +310,7 @@ export const SURFACE_TRAMPOLINE_SOURCE = `((host, limits) => {
   // reason is thrown on whole, as it came out when nobody heard.
   const faulted = (id, error) => {
     if (typeof host.fault !== 'function') throw error
-    host.fault(id, reasonText(error))
+    callHost('fault', id, reasonText(error))
   }
 
   // What a user function returned, heard when it is a promise: an async

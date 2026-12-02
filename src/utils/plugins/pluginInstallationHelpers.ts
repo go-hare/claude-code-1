@@ -95,6 +95,7 @@ import {
 import { calculatePluginVersion } from './pluginVersioning.js'
 import {
   isLocalPluginSource,
+  isValidGitHubRepoSlug,
   type MarketplaceSource,
   type PluginMarketplaceEntry,
   type PluginScope,
@@ -212,6 +213,7 @@ function getGitUrlForPluginSource(
   if (typeof source === 'string') {
     if (!marketplaceSource) return null
     if (marketplaceSource.source === 'github') {
+      if (!isValidGitHubRepoSlug(marketplaceSource.repo)) return null
       return `https://github.com/${marketplaceSource.repo}.git`
     }
     if (marketplaceSource.source === 'git') {
@@ -221,6 +223,7 @@ function getGitUrlForPluginSource(
   }
   switch (source.source) {
     case 'github':
+      if (!isValidGitHubRepoSlug(source.repo)) return null
       return `https://github.com/${source.repo}.git`
     case 'url':
     case 'git-subdir':
