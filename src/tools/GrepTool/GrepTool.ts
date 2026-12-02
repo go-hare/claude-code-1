@@ -1,4 +1,4 @@
-import { isAbsolute, join } from 'path'
+import { isAbsolute, join, relative } from 'path'
 import { z } from 'zod/v4'
 import {
   buildTool,
@@ -362,6 +362,15 @@ export const GrepTool = buildTool({
     }
   },
   create(deps: ToolDeps) {
+    const getEffectiveCwd = (): string => deps.cwd?.() ?? getCwd()
+    const relativizeResultPath = (
+      filePath: string,
+      baseCwd: string,
+    ): string => {
+      if (!deps.cwd) return toRelativePath(filePath)
+      const rel = relative(baseCwd, filePath)
+      return rel.startsWith('..') ? filePath : rel
+    }
     return {
       async validateInput(input): Promise<ValidationResult> {
         // densable BT() && xd(n) — named host is not forwarded (errorCode 3)
@@ -383,7 +392,8 @@ export const GrepTool = buildTool({
         // If path is provided, validate that it exists
         if (path) {
           const fs = getFsImplementation()
-          const absolutePath = expandPath(path)
+          const effectiveCwd = getEffectiveCwd()
+          const absolutePath = expandPath(path, deps.cwd?.())
 
           // SECURITY: Skip filesystem operations for UNC paths to prevent NTLM credential leaks.
           if (
@@ -397,8 +407,11 @@ export const GrepTool = buildTool({
             await fs.stat(absolutePath)
           } catch (e: unknown) {
             if (isENOENT(e)) {
-              const cwdSuggestion = await suggestPathUnderCwd(absolutePath)
-              let message = `Path does not exist: ${path}. ${FILE_NOT_FOUND_CWD_NOTE} ${getCwd()}.`
+              const cwdSuggestion = await suggestPathUnderCwd(
+                absolutePath,
+                deps.cwd?.(),
+              )
+              let message = `Path does not exist: ${path}. ${FILE_NOT_FOUND_CWD_NOTE} ${effectiveCwd}.`
               if (cwdSuggestion) {
                 message += ` Did you mean ${cwdSuggestion}?`
               }
@@ -415,11 +428,19 @@ export const GrepTool = buildTool({
         return { result: true }
       },
       async checkPermissions(input, callCtx): Promise<PermissionDecision> {
-        noteApprovedFileToolPath(
-          input.path ? expandPath(input.path) : getCwd(),
-          callCtx?.toolUseId,
+        const resolvedPath = input.path
+          ? expandPath(input.path, deps.cwd?.())
+          : getEffectiveCwd()
+        noteApprovedFileToolPath(resolvedPath, callCtx?.toolUseId)
+        const resolvedInput =
+          deps.cwd && resolvedPath !== input.path
+            ? { ...input, path: resolvedPath }
+            : input
+        return checkReadPermissionForTool(
+          GrepTool,
+          resolvedInput,
+          deps.permissions(),
         )
-        return checkReadPermissionForTool(GrepTool, input, deps.permissions())
       },
       async call(
         {
@@ -440,7 +461,10 @@ export const GrepTool = buildTool({
         },
         callCtx,
       ) {
-        const absolutePath = path ? expandPath(path) : getCwd()
+        const effectiveCwd = getEffectiveCwd()
+        const absolutePath = path
+          ? expandPath(path, deps.cwd?.())
+          : effectiveCwd
         const args = ['--hidden']
 
         // Exclude VCS directories to avoid noise from version control metadata
@@ -636,7 +660,9 @@ export const GrepTool = buildTool({
               show_line_numbers || lineNoMatch === null
                 ? rest
                 : rest.substring(lineNoMatch[0].length)
-            return toRelativePath(filePath) + sep + formattedRest
+            return (
+              relativizeResultPath(filePath, effectiveCwd) + sep + formattedRest
+            )
           })
           const output = {
             mode: 'content' as const,
@@ -668,7 +694,7 @@ export const GrepTool = buildTool({
             if (colonIndex > 0) {
               const filePath = line.substring(0, colonIndex)
               const count = line.substring(colonIndex)
-              return toRelativePath(filePath) + count
+              return relativizeResultPath(filePath, effectiveCwd) + count
             }
             return line
           })
@@ -737,7 +763,9 @@ export const GrepTool = buildTool({
         )
 
         // Convert absolute paths to relative paths to save tokens
-        const relativeMatches = finalMatches.map(toRelativePath)
+        const relativeMatches = finalMatches.map(f =>
+          relativizeResultPath(f, effectiveCwd),
+        )
 
         const output = {
           mode: 'files_with_matches' as const,

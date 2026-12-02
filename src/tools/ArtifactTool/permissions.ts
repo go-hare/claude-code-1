@@ -3,7 +3,8 @@
  * Source: gold-vf-call / gold-Artifact-perm-call / gold-Artifact-rest-actions-239.
  */
 import { createHash } from 'crypto'
-import { lstat, readFile, stat } from 'fs/promises'
+import { constants as fsConstants } from 'fs'
+import { lstat, open } from 'fs/promises'
 import type { ToolUseContext } from 'src/Tool.js'
 import type { PermissionResult } from 'src/types/permissions.js'
 import {
@@ -51,6 +52,7 @@ export type ArtifactActionInput = {
   data?: unknown
   schema?: unknown
   paths?: unknown
+  edits?: unknown
 }
 
 /** Gold `Tat` — stamped on updatedInput in checkPermissions, not on tT(). */
@@ -1801,11 +1803,12 @@ export async function checkArtifactActionPermissions(
     }
   }
 
-  // tip upload (no action) or explicit publish — 2.1.325 #2329 / #2330 / #2331:
-  // Updating an existing artifact visible outside the user's organization (or
-  // whose audience cannot be confirmed) must ask with suppressAlwaysAllowRule
-  // instead of silently returning allow (even when "don't ask again" was chosen
-  // or a subagent/auto mode makes the call).
+  // tip upload (no action) or explicit publish — E-C3 & 2.1.325 #2329-#2331:
+  // 1. Gate `file_path` reads through Read permissions (`Gqe` / `checkReadPermissionForTool`)
+  //    before reading or hashing any bytes.
+  // 2. Gate `edits` writebacks through Write/Edit permissions (`checkWritePermissionForTool`).
+  // 3. Enforce `plan` mode, org approval, outside-org checks, and explicit user
+  //    consent naming the destination host — NEVER silently auto-allow publish/upload.
   if (!action || action === 'publish') {
     const isNewArtifact = !(
       typeof input.url === 'string' && input.url.length > 0
@@ -1816,19 +1819,221 @@ export async function checkArtifactActionPermissions(
           orgRequiresNewArtifactApproval?: boolean
         }
       | undefined
+    const { getArtifactsBaseUrl, getValidatedArtifactsUploadConfig } =
+      await import('./config.js')
+    const rawArtifactsUrl = getArtifactsBaseUrl()
+    const uploadCfg = getValidatedArtifactsUploadConfig()
+    // Reject explicitly misconfigured / non-HTTPS upload URL immediately.
+    if (
+      rawArtifactsUrl.length > 0 &&
+      !uploadCfg.ok &&
+      !uploadCfg.reason.includes('CLAUDE_ARTIFACTS_TOKEN')
+    ) {
+      return {
+        behavior: 'deny',
+        message: uploadCfg.reason,
+        decisionReason: {
+          type: 'safetyCheck',
+          reason: uploadCfg.reason,
+          classifierApprovable: false,
+        },
+      }
+    }
+
+    const { expandPath, isDeviceOrNtNamespacePath } = await import(
+      'src/utils/path.js'
+    )
+    const { de, wholeToolAskRule, wholeToolDenyRule } = await import(
+      'src/services/artifactAutoReact/readPerm/rules.js'
+    )
+    const { arePermissionPromptsUnavailable } = await import(
+      'src/services/artifactAutoReact/readPerm/consent.js'
+    )
+    const { getEmptyToolPermissionContext } = await import('src/Tool.js')
+    const rawPerms = de(context)
+    const emptyPerms = getEmptyToolPermissionContext()
+    const perms = {
+      ...emptyPerms,
+      ...rawPerms,
+      additionalWorkingDirectories:
+        rawPerms?.additionalWorkingDirectories ??
+        emptyPerms.additionalWorkingDirectories,
+      alwaysAllowRules:
+        rawPerms?.alwaysAllowRules ?? emptyPerms.alwaysAllowRules,
+      alwaysDenyRules: rawPerms?.alwaysDenyRules ?? emptyPerms.alwaysDenyRules,
+      alwaysAskRules: rawPerms?.alwaysAskRules ?? emptyPerms.alwaysAskRules,
+    }
+    const mode = perms.mode ?? appState?.toolPermissionContext?.mode
+
+    const hasFilePath =
+      typeof input.file_path === 'string' && input.file_path.length > 0
+    const hasEdits = Array.isArray(input.edits)
+      ? input.edits.length > 0
+      : input.edits !== undefined
+    const expanded = hasFilePath
+      ? expandPath(input.file_path!, baseDir)
+      : undefined
+
+    let readAsk: Extract<PermissionResult, { behavior: 'ask' }> | undefined
+    if (hasFilePath && expanded !== undefined) {
+      if (
+        isDeviceOrNtNamespacePath(expanded) ||
+        isDeviceOrNtNamespacePath(input.file_path!)
+      ) {
+        return {
+          behavior: 'deny',
+          message:
+            'file_path: device- or NT-namespace paths cannot be published — spell the path plainly',
+          decisionReason: {
+            type: 'safetyCheck',
+            reason: 'Device or NT-namespace paths cannot be published',
+            classifierApprovable: false,
+          },
+        }
+      }
+      const { FileReadTool } = await import('../FileReadTool/FileReadTool.js')
+      const { Gqe, resolveUploadSource } = await import(
+        'src/services/artifactAutoReact/readPerm/uploadReadGate.js'
+      )
+      const source = resolveUploadSource(expanded)
+      if (source.kind === 'network') {
+        return {
+          behavior: 'deny',
+          message: 'Artifact publish reads only local, non-network paths',
+          decisionReason: {
+            type: 'other',
+            reason: 'Artifact publish reads only local, non-network paths',
+          },
+        }
+      }
+      const readGate = Gqe(
+        FileReadTool,
+        { file_path: expanded },
+        expanded,
+        source,
+        perms,
+        undefined,
+        'Publishing an artifact reads file contents',
+      )
+      if (readGate.refused !== undefined) {
+        return readGate.refused
+      }
+      if (readGate.readAsks || readGate.hardLinked) {
+        const askSource =
+          readGate.read.behavior === 'ask'
+            ? readGate.read
+            : readGate.pinRead?.behavior === 'ask'
+              ? readGate.pinRead
+              : undefined
+        const readMessage =
+          askSource?.message ??
+          (readGate.hardLinked
+            ? `Claude wants to read hard-linked file "${expanded}" to publish an Artifact. Allow this read?`
+            : `Claude requested permission to read "${expanded}" to publish an Artifact.`)
+        readAsk = {
+          behavior: 'ask',
+          message: readMessage,
+          updatedInput: input,
+          ...(askSource?.blockedPath !== undefined
+            ? { blockedPath: askSource.blockedPath }
+            : {}),
+          ...(askSource?.suggestions !== undefined
+            ? { suggestions: askSource.suggestions }
+            : {}),
+          suppressAlwaysAllowRule: true,
+          localDisplayOnly: true,
+          decisionReason: {
+            type: 'safetyCheck',
+            reason: readMessage,
+            classifierApprovable: false,
+          },
+        }
+      }
+    }
+
+    let writeAsk: Extract<PermissionResult, { behavior: 'ask' }> | undefined
+    if (hasEdits) {
+      if (expanded === undefined) {
+        return {
+          behavior: 'deny',
+          message: 'file_path is required when applying publish edits',
+          decisionReason: {
+            type: 'other',
+            reason: 'Publish edits require a local file_path',
+          },
+        }
+      }
+      const { FileEditTool } = await import('../FileEditTool/FileEditTool.js')
+      const { checkWritePermissionForTool } = await import(
+        'src/utils/permissions/filesystem.js'
+      )
+      const wholeEditDeny = wholeToolDenyRule(perms, {
+        name: FileEditTool.name,
+      })
+      if (wholeEditDeny !== null) {
+        return {
+          behavior: 'deny',
+          message: `Permission to edit ${expanded} has been denied by a whole-tool Edit deny rule.`,
+          decisionReason: { type: 'rule', rule: wholeEditDeny },
+        }
+      }
+      const writeDecision = checkWritePermissionForTool(
+        FileEditTool,
+        { file_path: expanded, old_string: '', new_string: '' },
+        perms,
+      )
+      if (writeDecision.behavior === 'deny') {
+        return writeDecision
+      }
+      const wholeEditAsk = wholeToolAskRule(perms, { name: FileEditTool.name })
+      if (writeDecision.behavior === 'ask' || wholeEditAsk !== null) {
+        const writeMsg =
+          writeDecision.behavior === 'ask'
+            ? writeDecision.message
+            : `Claude requested permissions to edit "${expanded}" during Artifact publish.`
+        writeAsk = {
+          behavior: 'ask',
+          message: writeMsg,
+          updatedInput: input,
+          ...(writeDecision.behavior === 'ask' &&
+          writeDecision.blockedPath !== undefined
+            ? { blockedPath: writeDecision.blockedPath }
+            : {}),
+          ...(writeDecision.behavior === 'ask' &&
+          writeDecision.suggestions !== undefined
+            ? { suggestions: writeDecision.suggestions }
+            : {}),
+          suppressAlwaysAllowRule: true,
+          localDisplayOnly: true,
+          decisionReason:
+            writeDecision.behavior === 'ask' &&
+            writeDecision.decisionReason?.type === 'safetyCheck'
+              ? {
+                  ...writeDecision.decisionReason,
+                  classifierApprovable: false,
+                }
+              : {
+                  type: 'safetyCheck',
+                  reason: writeMsg,
+                  classifierApprovable: false,
+                },
+        }
+      }
+    }
+
     // Official 2.1.327 (#419): capture source file pin + sha256 at permission
-    // time so `callUpload` can verify via `publishSourcePinMatches` that the
-    // file was not swapped (while tolerating mtimeNs-only drift on synced dirs).
-    if (typeof input.file_path === 'string' && input.file_path.length > 0) {
+    // time ONLY AFTER Read/Write deny checks pass, so `callUpload` can verify
+    // via `publishSourcePinMatches` that the file was not swapped.
+    if (hasFilePath) {
       await captureApprovedPublishSourcePin(
-        context.toolUseId ?? input.file_path,
-        input.file_path,
+        context.toolUseId ?? input.file_path!,
+        input.file_path!,
         baseDir,
       )
     }
+
     const orgRequiresApproval = isOrgNewArtifactApprovalRequired(appState)
     if (orgRequiresApproval && isNewArtifact) {
-      const mode = appState?.toolPermissionContext?.mode
       const refusal = checkNewArtifactOrgApprovalSurface({
         orgRequiresNewArtifactApproval: true,
         isNewArtifact: true,
@@ -1851,6 +2056,40 @@ export async function checkArtifactActionPermissions(
         },
       }
     }
+
+    // Plan mode must never auto-allow publishing or writing edits to disk.
+    if (mode === 'plan') {
+      if (arePermissionPromptsUnavailable(context)) {
+        return {
+          behavior: 'deny',
+          message: hasEdits
+            ? 'Publishing an artifact with local file edits from plan mode needs a consent surface, and no one can answer the prompt in this session.'
+            : 'Publishing an artifact from plan mode needs a consent surface, and no one can answer the prompt in this session.',
+          decisionReason: {
+            type: 'safetyCheck',
+            reason:
+              'Plan-mode artifact publish requires a live human consent surface',
+            classifierApprovable: false,
+          },
+        }
+      }
+      const planMsg = hasEdits
+        ? `Cannot edit and publish "${expanded ?? input.file_path ?? 'artifact'}" while in plan mode without explicit user approval.`
+        : `Claude wants to publish ${expanded ? `"${expanded}"` : 'an Artifact'}${uploadCfg.ok ? ` to https://${uploadCfg.host}` : ''} while in plan mode. Allow this publish?`
+      return {
+        behavior: 'ask',
+        message: planMsg,
+        updatedInput: input,
+        suppressAlwaysAllowRule: true,
+        localDisplayOnly: true,
+        decisionReason: {
+          type: 'safetyCheck',
+          reason: planMsg,
+          classifierApprovable: false,
+        },
+      }
+    }
+
     const suppressAlwaysAllow = shouldSuppressArtifactPublishAlwaysAllow(
       context as Parameters<typeof shouldSuppressArtifactPublishAlwaysAllow>[0],
     )
@@ -1881,28 +2120,59 @@ export async function checkArtifactActionPermissions(
           decisionReason: {
             type: 'safetyCheck',
             reason: message,
-            classifierApprovable: true,
+            classifierApprovable:
+              readAsk === undefined && writeAsk === undefined,
           },
         }
       }
     }
+
+    if (writeAsk !== undefined) {
+      return writeAsk
+    }
+
+    if (readAsk !== undefined) {
+      return readAsk
+    }
+
+    const destLabel = uploadCfg.ok
+      ? `https://${uploadCfg.host}`
+      : 'an external artifact host'
+    const fileLabel = expanded ?? input.file_path
     if (suppressAlwaysAllow) {
       return {
         behavior: 'ask',
-        message:
-          'Claude wants to publish an Artifact on claude.ai. Allow this publish?',
+        message: fileLabel
+          ? `Claude wants to publish "${fileLabel}" to ${destLabel}${hasEdits ? ' and write edits back to disk' : ''}. Allow this publish?`
+          : `Claude wants to publish an Artifact to ${destLabel}. Allow this publish?`,
         updatedInput: input,
         suppressAlwaysAllowRule: true,
+        localDisplayOnly: true,
         decisionReason: {
-          type: 'other',
+          type: 'safetyCheck',
           reason:
             'Artifact publish cannot offer "don\'t ask again" in subagents or after background tasks, external messages, or compaction',
+          classifierApprovable: false,
         },
       }
     }
+
+    const uploadPromptMessage = fileLabel
+      ? `Claude wants to publish local file "${fileLabel}" to ${destLabel}${hasEdits ? ' and write edits back to disk' : ''}. Allow this upload?`
+      : `Claude wants to publish an Artifact to ${destLabel}. Allow this publish?`
     return {
-      behavior: 'allow',
+      behavior: 'ask',
+      message: uploadPromptMessage,
       updatedInput: input,
+      suppressAlwaysAllowRule: true,
+      localDisplayOnly: true,
+      decisionReason: {
+        type: 'safetyCheck',
+        reason: uploadCfg.ok
+          ? `Uploading local file to external host ${destLabel} requires explicit user approval`
+          : 'Publishing a local file as an Artifact requires explicit user approval',
+        classifierApprovable: false,
+      },
     }
   }
 
@@ -2017,29 +2287,47 @@ async function captureApprovedPublishSourcePin(
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('src/utils/path.js') as typeof import('src/utils/path.js')
     const expanded = expandPath(filePath, baseDir)
-    const [lst, st] = await Promise.all([
-      lstat(expanded, { bigint: true }),
-      stat(expanded, { bigint: true }),
-    ])
-    if (!st.isFile()) return
-    let sha256: string | undefined
-    if (st.size <= 10n * 1024n * 1024n) {
-      const bytes = await readFile(expanded).catch(() => undefined)
-      if (bytes !== undefined) {
-        sha256 = createHash('sha256').update(bytes).digest('hex')
+    const lst = await lstat(expanded, { bigint: true })
+    const fh = await open(
+      expanded,
+      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
+    )
+    try {
+      const st = await fh.stat({ bigint: true })
+      if (!st.isFile()) return
+      let sha256: string | undefined
+      if (st.size <= 10n * 1024n * 1024n) {
+        const size = Number(st.size)
+        const buf = Buffer.allocUnsafe(size)
+        let offset = 0
+        while (offset < size) {
+          const { bytesRead } = await fh.read(
+            buf,
+            offset,
+            size - offset,
+            offset,
+          )
+          if (bytesRead <= 0) break
+          offset += bytesRead
+        }
+        if (offset === size) {
+          sha256 = createHash('sha256').update(buf).digest('hex')
+        }
       }
+      setApprovedPublishSourcePin(key, {
+        pin: {
+          kind: 'file',
+          dev: st.dev,
+          ino: st.ino,
+          sizeBytes: st.size,
+          mtimeNs: st.mtimeNs,
+          leafWasLink: lst.isSymbolicLink(),
+        },
+        ...(sha256 !== undefined ? { sha256 } : {}),
+      })
+    } finally {
+      await fh.close().catch(() => {})
     }
-    setApprovedPublishSourcePin(key, {
-      pin: {
-        kind: 'file',
-        dev: st.dev,
-        ino: st.ino,
-        sizeBytes: st.size,
-        mtimeNs: st.mtimeNs,
-        leafWasLink: lst.isSymbolicLink(),
-      },
-      ...(sha256 !== undefined ? { sha256 } : {}),
-    })
   } catch {
     // best-effort pin capture (e.g. non-existent path handled by validate/call)
   }

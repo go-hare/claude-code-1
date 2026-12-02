@@ -6,7 +6,8 @@
  */
 import { createHash } from 'crypto'
 import { constants as fsConstants } from 'fs'
-import { lstat, open, readFile, stat } from 'fs/promises'
+import { lstat, open, realpath } from 'fs/promises'
+import { dirname } from 'path'
 import type {
   Tool,
   ToolDef,
@@ -44,7 +45,7 @@ import {
   hasEditOrWritePreToolUseHook,
   type PreToolUseHookContext,
 } from './quickstartRules.js'
-import { getArtifactsToken, getUploadUrl } from './config.js'
+import { getValidatedArtifactsUploadConfig } from './config.js'
 import {
   clearDbUndeclared,
   executeArtifactDbAction,
@@ -2896,7 +2897,12 @@ const PUBLISH_EDITS_MAX_WORK = 268435456
 const PUBLISH_EDITS_AMBIGUOUS_CAP = 100
 const DEFAULT_PUBLISH_EDITS_MAX_ERROR_CHARS = 20000
 
-const CHANGED_DURING_PUBLISH_ERRNOS = new Set(['ELOOP', 'ENXIO', 'EISDIR'])
+const CHANGED_DURING_PUBLISH_ERRNOS = new Set([
+  'ELOOP',
+  'EMLINK',
+  'ENXIO',
+  'EISDIR',
+])
 const NOT_WRITABLE_ERRNOS = new Set(['EACCES', 'EPERM', 'EROFS'])
 
 export type PublishEdit = {
@@ -3158,18 +3164,52 @@ function getErrnoCode(err: unknown): string | undefined {
 }
 
 /** Official `Jf` @314151000 — guarded disk writeback after publish succeeds. */
-async function writePublishEditsBack(opts: {
+export async function writePublishEditsBack(opts: {
   path: string
   origSize: number
   origSha256: string
   identity: { dev: bigint; ino: bigint }
+  expectedRealParentDir: string
+  leafWasLink: boolean
   bytes: Buffer
 }): Promise<
   { kind: 'written'; mtimeMs: number } | { kind: PublishEditsNotWrittenReason }
 > {
+  // Never write edits back through a leaf symlink.
+  if (opts.leafWasLink) {
+    return { kind: 'changed_during_publish' }
+  }
+  try {
+    const [preLinkStat, currentRealParent] = await Promise.all([
+      lstat(opts.path, { bigint: true }),
+      realpath(dirname(opts.path)),
+    ])
+    if (
+      preLinkStat.isSymbolicLink() ||
+      currentRealParent !== opts.expectedRealParentDir
+    ) {
+      return { kind: 'changed_during_publish' }
+    }
+  } catch (err) {
+    const code = getErrnoCode(err)
+    if (
+      code === 'ENOENT' ||
+      (code !== undefined && CHANGED_DURING_PUBLISH_ERRNOS.has(code))
+    ) {
+      return { kind: 'changed_during_publish' }
+    }
+    if (code !== undefined && NOT_WRITABLE_ERRNOS.has(code)) {
+      return { kind: 'not_writable' }
+    }
+    return { kind: 'write_failed' }
+  }
+
   let fh: Awaited<ReturnType<typeof open>>
   try {
-    fh = await open(opts.path, fsConstants.O_RDWR)
+    fh = await open(
+      opts.path,
+      fsConstants.O_RDWR | (fsConstants.O_NOFOLLOW ?? 0),
+    )
   } catch (err) {
     const code = getErrnoCode(err)
     if (
@@ -3191,6 +3231,19 @@ async function writePublishEditsBack(opts: {
       st.size !== BigInt(opts.origSize) ||
       st.dev !== opts.identity.dev ||
       st.ino !== opts.identity.ino
+    ) {
+      return { kind: 'changed_during_publish' }
+    }
+    // Post-open symlink containment & parent directory re-verification
+    const [postLinkStat, postRealParent] = await Promise.all([
+      lstat(opts.path, { bigint: true }),
+      realpath(dirname(opts.path)),
+    ])
+    if (
+      postLinkStat.isSymbolicLink() ||
+      postLinkStat.dev !== st.dev ||
+      postLinkStat.ino !== st.ino ||
+      postRealParent !== opts.expectedRealParentDir
     ) {
       return { kind: 'changed_during_publish' }
     }
@@ -3336,17 +3389,195 @@ async function callUpload(
     }
   }
 
+  const rawEdits = (input as { edits?: readonly PublishEdit[] }).edits
+  const edits =
+    rawEdits !== undefined && rawEdits.length === 0 ? undefined : rawEdits
+
+  // Defense-in-depth runtime Read & Write permission checks when permission context is present.
+  const permSource = artifactPermissionSource(context)
+  const getNormalizedPerms = async () => {
+    if (permSource === undefined) return undefined
+    const { de } = await import(
+      'src/services/artifactAutoReact/readPerm/rules.js'
+    )
+    const { getEmptyToolPermissionContext } = await import('src/Tool.js')
+    const rawPerms = de(permSource)
+    const emptyPerms = getEmptyToolPermissionContext()
+    return {
+      ...emptyPerms,
+      ...rawPerms,
+      additionalWorkingDirectories:
+        rawPerms?.additionalWorkingDirectories ??
+        emptyPerms.additionalWorkingDirectories,
+      alwaysAllowRules:
+        rawPerms?.alwaysAllowRules ?? emptyPerms.alwaysAllowRules,
+      alwaysDenyRules: rawPerms?.alwaysDenyRules ?? emptyPerms.alwaysDenyRules,
+      alwaysAskRules: rawPerms?.alwaysAskRules ?? emptyPerms.alwaysAskRules,
+    }
+  }
+  const normalizedPerms = await getNormalizedPerms()
+  if (normalizedPerms !== undefined) {
+    const { checkReadPermissionForTool, checkWritePermissionForTool } =
+      await import('src/utils/permissions/filesystem.js')
+    const { getDenyRuleForTool } = await import(
+      'src/utils/permissions/permissions.js'
+    )
+    const { FileReadTool } = await import('../FileReadTool/FileReadTool.js')
+    if (getDenyRuleForTool(normalizedPerms, FileReadTool) !== null) {
+      return emptyErr(
+        `Permission to read ${expanded} has been denied by a Read permission rule.`,
+      )
+    }
+    const readVerdict = checkReadPermissionForTool(
+      FileReadTool,
+      { file_path: expanded },
+      normalizedPerms,
+    )
+    if (readVerdict.behavior === 'deny') {
+      return emptyErr(readVerdict.message)
+    }
+    if (edits !== undefined) {
+      const { FileEditTool } = await import('../FileEditTool/FileEditTool.js')
+      if (getDenyRuleForTool(normalizedPerms, FileEditTool) !== null) {
+        return emptyErr(
+          `Permission to edit ${expanded} has been denied by an Edit permission rule.`,
+        )
+      }
+      const writeVerdict = checkWritePermissionForTool(
+        FileEditTool,
+        { file_path: expanded, old_string: '', new_string: '' },
+        normalizedPerms,
+      )
+      if (writeVerdict.behavior === 'deny') {
+        return emptyErr(writeVerdict.message)
+      }
+    }
+  }
+
+  // FD-pinned source read: open once, fstat + verify symlink/pin + read from the same fd (no TOCTOU).
   let size: number
   let fileDev: bigint
   let fileIno: bigint
   let fileMtimeNs: bigint
   let fileLeafWasLink = false
+  let expectedRealParentDir = ''
+  let origBytes: Buffer
   try {
-    const [linkStat, fileStat] = await Promise.all([
+    const [linkStat, realParent] = await Promise.all([
       lstat(expanded, { bigint: true }),
-      stat(expanded, { bigint: true }),
+      realpath(dirname(expanded)),
     ])
-    if (!fileStat.isFile()) {
+    fileLeafWasLink = linkStat.isSymbolicLink()
+    expectedRealParentDir = realParent
+
+    // If symlink, also re-check Read permission against resolved target when perms present.
+    if (fileLeafWasLink && normalizedPerms !== undefined) {
+      const resolvedReal = await realpath(expanded)
+      const { checkReadPermissionForTool } = await import(
+        'src/utils/permissions/filesystem.js'
+      )
+      const { FileReadTool } = await import('../FileReadTool/FileReadTool.js')
+      const resolvedVerdict = checkReadPermissionForTool(
+        FileReadTool,
+        { file_path: resolvedReal },
+        normalizedPerms,
+      )
+      if (resolvedVerdict.behavior === 'deny') {
+        return emptyErr(resolvedVerdict.message)
+      }
+    }
+
+    const fh = await open(
+      expanded,
+      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
+    )
+    try {
+      const fileStat = await fh.stat({ bigint: true })
+      if (!fileStat.isFile()) {
+        return {
+          data: {
+            id: '',
+            url: '',
+            expiresAt: '',
+            error: `Path is not a regular file: ${expanded}`,
+          },
+        }
+      }
+      size = Number(fileStat.size)
+      fileDev = fileStat.dev
+      fileIno = fileStat.ino
+      fileMtimeNs = fileStat.mtimeNs
+
+      // Official 2.1.327 (#419): verify the source file still matches the pin
+      // captured at permission-approval time (ignoring mtimeNs-only drift when
+      // sha256/heldSha256 is pinned).
+      const approvedSourcePin =
+        (context?.toolUseId
+          ? consumeApprovedPublishSourcePin(context.toolUseId)
+          : undefined) ??
+        consumeApprovedPublishSourcePin(file_path) ??
+        consumeApprovedPublishSourcePin(expanded)
+      if (
+        approvedSourcePin !== undefined &&
+        !publishSourcePinMatches(approvedSourcePin, {
+          kind: 'file',
+          dev: fileDev,
+          ino: fileIno,
+          sizeBytes: BigInt(size),
+          mtimeNs: fileMtimeNs,
+          leafWasLink: fileLeafWasLink,
+        })
+      ) {
+        return emptyErr(
+          `The source file ${file_path} changed between approval and publish; nothing was published. Re-read or re-approve before publishing again.`,
+        )
+      }
+
+      if (size > 10 * 1024 * 1024) {
+        return {
+          data: {
+            id: '',
+            url: '',
+            expiresAt: '',
+            error: `File is ${size} bytes; backend limit is 10MB.`,
+          },
+        }
+      }
+
+      const buf = Buffer.allocUnsafe(size)
+      let totalRead = 0
+      while (totalRead < size) {
+        const { bytesRead } = await fh.read(
+          buf,
+          totalRead,
+          size - totalRead,
+          totalRead,
+        )
+        if (bytesRead <= 0) break
+        totalRead += bytesRead
+      }
+      const extra = Buffer.alloc(1)
+      const extraRead = await fh.read(extra, 0, 1, size)
+      if (totalRead !== size || extraRead.bytesRead !== 0) {
+        return emptyErr(
+          `The source file ${file_path} changed while reading; nothing was published. Re-read or re-approve before publishing again.`,
+        )
+      }
+      origBytes = buf
+
+      const expectedSha =
+        approvedSourcePin?.sha256 ?? approvedSourcePin?.heldSha256
+      if (expectedSha !== undefined && sha256Hex(origBytes) !== expectedSha) {
+        return emptyErr(
+          `The source file ${file_path} changed between approval and publish; nothing was published. Re-read or re-approve before publishing again.`,
+        )
+      }
+    } finally {
+      await fh.close().catch(() => {})
+    }
+  } catch (err) {
+    const code = getErrnoCode(err)
+    if (code === 'EISDIR') {
       return {
         data: {
           id: '',
@@ -3356,12 +3587,6 @@ async function callUpload(
         },
       }
     }
-    size = Number(fileStat.size)
-    fileDev = fileStat.dev
-    fileIno = fileStat.ino
-    fileMtimeNs = fileStat.mtimeNs
-    fileLeafWasLink = linkStat.isSymbolicLink()
-  } catch {
     return {
       data: {
         id: '',
@@ -3371,67 +3596,8 @@ async function callUpload(
       },
     }
   }
-
-  // Official 2.1.327 (#419): verify the source file still matches the pin
-  // captured at permission-approval time (ignoring mtimeNs-only drift when
-  // sha256/heldSha256 is pinned).
-  const approvedSourcePin =
-    (context?.toolUseId
-      ? consumeApprovedPublishSourcePin(context.toolUseId)
-      : undefined) ??
-    consumeApprovedPublishSourcePin(file_path) ??
-    consumeApprovedPublishSourcePin(expanded)
-  if (
-    approvedSourcePin !== undefined &&
-    !publishSourcePinMatches(approvedSourcePin, {
-      kind: 'file',
-      dev: fileDev,
-      ino: fileIno,
-      sizeBytes: BigInt(size),
-      mtimeNs: fileMtimeNs,
-      leafWasLink: fileLeafWasLink,
-    })
-  ) {
-    return emptyErr(
-      `The source file ${file_path} changed between approval and publish; nothing was published. Re-read or re-approve before publishing again.`,
-    )
-  }
-
-  if (size > 10 * 1024 * 1024) {
-    return {
-      data: {
-        id: '',
-        url: '',
-        expiresAt: '',
-        error: `File is ${size} bytes; backend limit is 10MB.`,
-      },
-    }
-  }
-
-  let origBytes: Buffer
-  try {
-    origBytes = await readFile(expanded)
-  } catch {
-    return {
-      data: {
-        id: '',
-        url: '',
-        expiresAt: '',
-        error: `Failed to read file: ${expanded}`,
-      },
-    }
-  }
-  const expectedSha = approvedSourcePin?.sha256 ?? approvedSourcePin?.heldSha256
-  if (expectedSha !== undefined && sha256Hex(origBytes) !== expectedSha) {
-    return emptyErr(
-      `The source file ${file_path} changed between approval and publish; nothing was published. Re-read or re-approve before publishing again.`,
-    )
-  }
   let rawContent = decodePublishSourceBytes(origBytes)
 
-  const rawEdits = (input as { edits?: readonly PublishEdit[] }).edits
-  const edits =
-    rawEdits !== undefined && rawEdits.length === 0 ? undefined : rawEdits
   if (edits !== undefined) {
     const editResult = applyPublishEdits(rawContent, edits)
     if (!editResult.ok) {
@@ -3599,11 +3765,16 @@ async function callUpload(
       ? ((dbCap as Record<string, unknown>).rules as ArtifactDbAccessRule[])
       : undefined
 
+  const uploadCfg = getValidatedArtifactsUploadConfig()
+  if (!uploadCfg.ok) {
+    return emptyErr(uploadCfg.reason)
+  }
+
   try {
     const result = await uploadArtifact({
       html,
-      token: getArtifactsToken(),
-      uploadUrl: getUploadUrl(),
+      token: uploadCfg.token,
+      uploadUrl: uploadCfg.uploadUrl,
       hash,
       ttl,
     })
@@ -3647,29 +3818,56 @@ async function callUpload(
 
     let editsNotWritten: PublishEditsNotWrittenReason | undefined
     if (edits !== undefined) {
-      const writeResult = await writePublishEditsBack({
-        path: expanded,
-        origSize: origBytes.length,
-        origSha256: sha256Hex(origBytes),
-        identity: { dev: fileDev, ino: fileIno },
-        bytes: encodeWithOriginalBom(origBytes, rawContent),
-      })
-      if (writeResult.kind === 'written') {
-        if (context?.readFileState) {
-          const prev = context.readFileState.get(expanded)
-          context.readFileState.set(expanded, {
-            content: rawContent,
-            timestamp: Math.floor(writeResult.mtimeMs),
-            offset: undefined,
-            limit: undefined,
-            ...(prev?.isPartialView === true ? { isPartialView: true } : {}),
-            ...(prev === undefined || prev.contentNotInModelContext === true
-              ? { contentNotInModelContext: true }
-              : {}),
-          })
+      // Re-verify Write permissions immediately before touching local disk.
+      let writeAllowedForDisk = true
+      const freshPerms = await getNormalizedPerms()
+      if (freshPerms !== undefined) {
+        const { checkWritePermissionForTool } = await import(
+          'src/utils/permissions/filesystem.js'
+        )
+        const { FileEditTool } = await import('../FileEditTool/FileEditTool.js')
+        const writeVerdict = checkWritePermissionForTool(
+          FileEditTool,
+          { file_path: expanded, old_string: '', new_string: '' },
+          freshPerms,
+        )
+        if (writeVerdict.behavior === 'deny') {
+          writeAllowedForDisk = false
+          const swappedToSymlink = await lstat(expanded)
+            .then(st => st.isSymbolicLink())
+            .catch(() => false)
+          editsNotWritten = swappedToSymlink
+            ? 'changed_during_publish'
+            : 'not_writable'
         }
-      } else {
-        editsNotWritten = writeResult.kind
+      }
+      if (writeAllowedForDisk) {
+        const writeResult = await writePublishEditsBack({
+          path: expanded,
+          origSize: origBytes.length,
+          origSha256: sha256Hex(origBytes),
+          identity: { dev: fileDev, ino: fileIno },
+          expectedRealParentDir,
+          leafWasLink: fileLeafWasLink,
+          bytes: encodeWithOriginalBom(origBytes, rawContent),
+        })
+        if (writeResult.kind === 'written') {
+          if (context?.readFileState) {
+            const prev = context.readFileState.get(expanded)
+            context.readFileState.set(expanded, {
+              content: rawContent,
+              timestamp: Math.floor(writeResult.mtimeMs),
+              offset: undefined,
+              limit: undefined,
+              ...(prev?.isPartialView === true ? { isPartialView: true } : {}),
+              ...(prev === undefined || prev.contentNotInModelContext === true
+                ? { contentNotInModelContext: true }
+                : {}),
+            })
+          }
+        } else {
+          editsNotWritten = writeResult.kind
+        }
       }
     }
 

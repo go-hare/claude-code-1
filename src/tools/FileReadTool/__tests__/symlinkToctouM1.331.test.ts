@@ -18,8 +18,11 @@ import {
 import * as approvedOpenMod from '../../../utils/fileToolApprovedOpen.js'
 import {
   clearApprovedFileToolPathsForTests,
+  getPendingApprovalStoreStatsForTests,
   noteApprovedFileToolPath,
   openReadBoundToApproval,
+  PermissionCheckExpiredError,
+  permissionCheckExpiredReadMessage,
   refusingReadAfterPermissionMessage,
   takeApprovedFileToolPath,
 } from '../../../utils/fileToolApprovedOpen.js'
@@ -193,6 +196,108 @@ describe('M1: FileReadTool & fileToolApprovedOpen dual symlink-TOCTOU hardening'
     } finally {
       noteSpy.mockRestore()
       takeSpy.mockRestore()
+    }
+  })
+
+  test('A-M4: byToolUse eviction cleans paired byPath entry and fails CLOSED on read-lane', async () => {
+    const dir = await makeTempDir('m4-evict-')
+    const victimFile = join(dir, 'victim-0.txt')
+    const secretFile = join(dir, 'secret.txt')
+    await writeFile(victimFile, 'SAFE')
+    await writeFile(secretFile, 'SECRET')
+
+    // Insert 560 distinct (toolUseId, path) entries (> 512 MAX_PENDING_BY_TOOL_USE)
+    for (let i = 0; i < 560; i++) {
+      const p = i === 0 ? victimFile : join(dir, `file-${i}.txt`)
+      noteApprovedFileToolPath(p, `tu-evict-${i}`)
+    }
+
+    const stats = getPendingApprovalStoreStatsForTests()
+    expect(stats.byToolUseSize).toBeLessThanOrEqual(512)
+    expect(stats.byPathSize).toBeLessThanOrEqual(512)
+
+    // Evicted entry MUST fail CLOSED with PermissionCheckExpiredError on read lane
+    expect(() =>
+      takeApprovedFileToolPath(victimFile, 'tu-evict-0', 'read'),
+    ).toThrow(PermissionCheckExpiredError)
+    expect(() =>
+      takeApprovedFileToolPath(victimFile, 'tu-evict-0', 'read'),
+    ).toThrow(permissionCheckExpiredReadMessage(victimFile))
+
+    // Non-evicted recent entry still resolves cleanly
+    const recentPath = join(dir, 'file-559.txt')
+    const recentApproved = takeApprovedFileToolPath(
+      recentPath,
+      'tu-evict-559',
+      'read',
+    )
+    expect(recentApproved.has(recentPath)).toBe(true)
+  })
+
+  test('A-M4: FileReadTool macOS screenshot altPath fallback enforces Read deny rules and approved-open binding', async () => {
+    if (process.platform !== 'darwin') return
+
+    // Valid minimal 1x1 transparent PNG
+    const TINY_PNG = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+      'base64',
+    )
+    const dir = await makeTempDir('m4-screenshot-')
+    const requestedPath = join(dir, 'Screenshot 2026-01-01 at 10.00.00 AM.png')
+    const altPath = join(dir, 'Screenshot 2026-01-01 at 10.00.00\u202fAM.png')
+    await writeFile(altPath, TINY_PNG)
+
+    // 1. Deny rule targeting the alternate thin-space path MUST block fallback read
+    const denyDeps = createExplicitToolDeps({
+      permissions: () => ({
+        mode: 'default',
+        additionalWorkingDirectories: new Map([
+          [dir, { path: dir, source: 'session' }],
+        ]),
+        alwaysAllowRules: {},
+        alwaysDenyRules: {
+          userSettings: [`Read(/${altPath})`],
+        },
+        alwaysAskRules: {},
+        isBypassPermissionsModeAvailable: false,
+      }),
+    })
+    const deniedBound = FileReadTool.create(denyDeps)
+    const denyCtx = createToolCallContext({ toolUseId: 'tu-shot-deny' })
+    await deniedBound.checkPermissions?.({ file_path: requestedPath }, denyCtx)
+    await expect(
+      deniedBound.call({ file_path: requestedPath }, denyCtx),
+    ).rejects.toThrow(/denied|blocked|permission/i)
+
+    // 2. When permitted, fallback routes through openReadBoundToApproval on altPath
+    const openSpy = spyOn(approvedOpenMod, 'openReadBoundToApproval')
+    try {
+      const allowDeps = createExplicitToolDeps({
+        permissions: () => ({
+          mode: 'bypassPermissions',
+          additionalWorkingDirectories: new Map([
+            [dir, { path: dir, source: 'session' }],
+          ]),
+          alwaysAllowRules: {},
+          alwaysDenyRules: {},
+          alwaysAskRules: {},
+          isBypassPermissionsModeAvailable: true,
+        }),
+      })
+      const allowedBound = FileReadTool.create(allowDeps)
+      const allowCtx = createToolCallContext({ toolUseId: 'tu-shot-allow' })
+      await allowedBound.checkPermissions?.(
+        { file_path: requestedPath },
+        allowCtx,
+      )
+      const res = await allowedBound.call(
+        { file_path: requestedPath },
+        allowCtx,
+      )
+      expect(res.data.type).toBe('image')
+      expect(openSpy.mock.calls.some(call => call[0] === altPath)).toBe(true)
+    } finally {
+      openSpy.mockRestore()
     }
   })
 })

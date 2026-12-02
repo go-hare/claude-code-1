@@ -158,7 +158,7 @@ describe('Artifact verify / room_send / read_page_data gates (239)', () => {
     expect(isArtifactActionReadOnly({ action: 'list_assets' })).toBe(true)
   })
 
-  test('unknown action denies; tip upload (no action) still allows', async () => {
+  test('unknown action denies; tip upload (no action) requires explicit ask consent', async () => {
     const unknown = await checkArtifactActionPermissions(
       { action: 'explode', url: URL },
       fakeContext(),
@@ -172,7 +172,7 @@ describe('Artifact verify / room_send / read_page_data gates (239)', () => {
       { file_path: '/tmp/x.html' },
       fakeContext(),
     )
-    expect(upload.behavior).toBe('allow')
+    expect(upload.behavior).toBe('ask')
   })
 })
 

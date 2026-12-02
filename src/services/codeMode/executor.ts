@@ -29,6 +29,7 @@ import {
 } from './executor/autoVerdict.js'
 import {
   elideReplOutputPart,
+  formatThrownValueSafe,
   formatValueForOutput,
 } from './executor/boundedFormatting.js'
 import {
@@ -70,6 +71,7 @@ import {
   getOrCreatePersistentVmSession,
   makeTurnState,
   registerEvalRemainingMsGetter,
+  registerEvalStopTrigger,
   runVmFactoryWithTimeout,
   startCodeModeTurn,
 } from './executor/vmSession.js'
@@ -465,10 +467,25 @@ export async function executeCodeModeScript(
 
   // Official 2.1.326 #293 + 2.1.328 (`$c`/`zc`/`Fc`): `$` shell helper exposed
   // as a 100% realm-sealed callable with realm `$.escape` and realm Promise.
-  const mayLeaveUnquoted = (v: object): boolean =>
-    Object.keys(v).length === 1 &&
-    Object.hasOwn(v, 'raw') &&
-    vmSession.rawLiteralValues.get(v) === (v as { raw: unknown }).raw
+  // Security (H2): verify non-Proxy, own non-accessor string descriptor, and
+  // match the already-captured `rawText` against the literal snapshot.
+  const mayLeaveUnquoted = (v: object, rawText?: string): boolean => {
+    if (utilTypes.isProxy(v)) return false
+    if (Object.keys(v).length !== 1 || !Object.hasOwn(v, 'raw')) return false
+    const desc = Object.getOwnPropertyDescriptor(v, 'raw')
+    if (
+      desc === undefined ||
+      'get' in desc ||
+      'set' in desc ||
+      typeof desc.value !== 'string'
+    ) {
+      return false
+    }
+    const expected = vmSession.rawLiteralValues.get(v)
+    if (expected === undefined) return false
+    if (rawText !== undefined && rawText !== expected) return false
+    return desc.value === expected
+  }
 
   const createShellRunner = (
     command: string,
@@ -654,10 +671,15 @@ export async function executeCodeModeScript(
   registerEvalRemainingMsGetter(binding, () =>
     timerRef ? timerRef.getRemainingMs() : clampedTimeout,
   )
+  registerEvalStopTrigger(binding, msg => {
+    binding.noMoreCalls = true
+    triggerStop(msg)
+  })
 
-  // Security (P1-C1): Run post-eval value unwrapping and formatting inside an
-  // explicitly armed short-budget turn so a returned getter, Proxy trap, or
-  // malicious `toString()` can never spin indefinitely outside an active eval.
+  // Security (P1-C1 / M1): Run post-eval value unwrapping and formatting inside
+  // an explicitly armed short-budget turn WITH memory guard still enforced so a
+  // returned getter, Proxy trap, or malicious object can never spin or blow
+  // memory outside an active eval.
   const runWithPostEvalBudget = <T>(fn: () => T): T => {
     const postTurn = makeTurnState()
     postTurn.budget = 50_000
@@ -670,31 +692,15 @@ export async function executeCodeModeScript(
       turnState: postTurn,
       isStopped: () => false,
       getStopMessage: () => 'Code Mode post-eval formatting exceeded budget',
-      isOverMemory: () => false,
+      isOverMemory: checkIsOverMemory,
     }
     return vmSession.currentCall.run(postBinding, fn)
   }
 
   const formatThrownMessageSafe = (err: unknown): string =>
     runWithPostEvalBudget(() => {
-      if (err instanceof Error) {
-        try {
-          const errName =
-            typeof err.name === 'string' && err.name.length > 0
-              ? err.name
-              : 'Error'
-          const errMsg =
-            typeof err.message === 'string' ? err.message : String(err.message)
-          if (errName !== 'Error') {
-            return errMsg ? `${errName}: ${errMsg}` : errName
-          }
-          return errMsg
-        } catch {
-          return '<unprintable error>'
-        }
-      }
       try {
-        return String(err)
+        return formatThrownValueSafe(err)
       } catch {
         return '<unprintable thrown value>'
       }

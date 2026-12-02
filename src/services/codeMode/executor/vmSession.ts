@@ -5,6 +5,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
+import { types as utilTypes } from 'node:util'
 import * as vm from 'node:vm'
 import { getMainThreadAgentId } from '../../../bootstrap/state.js'
 import {
@@ -14,6 +15,7 @@ import {
 import type { RemoteNativeToolSession } from '../../../utils/toolCreateRuntime.js'
 import {
   REPL_MAIN_THREAD_KEY,
+  REPL_MAX_TIMEOUT_MS,
   REPL_MEMORY_LIMIT_ERROR,
   REPL_SYNC_RUN_MS,
   REPL_UNKNOWN_OR_OVERSIZED_HOST_CALL_ERROR,
@@ -32,6 +34,7 @@ import {
   formatValueForOutput,
 } from './boundedFormatting.js'
 import {
+  armVmCallbackInvoke,
   armVmFactoryInvoke,
   buildHostRealmBridge,
   createRealmBridgeInitSource,
@@ -113,16 +116,30 @@ const evalRemainingMsGetterByBinding = new WeakMap<
   () => number
 >()
 
+const evalStopTriggerByBinding = new WeakMap<
+  CodeModeEvalBinding,
+  (message: string) => void
+>()
+
 const invokeFactoryScriptBySession = new WeakMap<
   PersistentCodeModeVmSession,
   vm.Script
 >()
+
+const MAX_CODE_MODE_TIMER_DELAY_MS = 2_147_483_647
 
 export function registerEvalRemainingMsGetter(
   binding: CodeModeEvalBinding,
   getRemainingMs: () => number,
 ): void {
   evalRemainingMsGetterByBinding.set(binding, getRemainingMs)
+}
+
+export function registerEvalStopTrigger(
+  binding: CodeModeEvalBinding,
+  triggerStop: (message: string) => void,
+): void {
+  evalStopTriggerByBinding.set(binding, triggerStop)
 }
 
 /**
@@ -139,7 +156,7 @@ export function runVmFactoryWithTimeout(
   if (invokeScript === undefined) {
     throw new Error('Code Mode VM session missing factory invocation script')
   }
-  armVmFactoryInvoke(
+  const depth = armVmFactoryInvoke(
     session.bridge,
     factory,
     session.checkBudgetFn,
@@ -148,7 +165,31 @@ export function runVmFactoryWithTimeout(
   try {
     return invokeScript.runInContext(session.context, { timeout: timeoutMs })
   } finally {
-    disarmVmFactoryInvoke(session.bridge)
+    disarmVmFactoryInvoke(session.bridge, depth)
+  }
+}
+
+/**
+ * Security (M2): Invoke a VM callback (e.g. `setTimeout`/`setInterval` callback)
+ * through the private lexical invocation slot under `vm.Script` `{ timeout }`
+ * so uninstrumented single-op CPU hangs (like catastrophic regex backtracking)
+ * in async timer turns are forcibly interrupted by the native VM watchdog.
+ */
+export function runVmCallbackWithTimeout(
+  session: PersistentCodeModeVmSession,
+  cb: unknown,
+  args: readonly unknown[],
+  timeoutMs: number,
+): unknown {
+  const invokeScript = invokeFactoryScriptBySession.get(session)
+  if (invokeScript === undefined) {
+    throw new Error('Code Mode VM session missing callback invocation script')
+  }
+  const depth = armVmCallbackInvoke(session.bridge, cb, args)
+  try {
+    return invokeScript.runInContext(session.context, { timeout: timeoutMs })
+  } finally {
+    disarmVmFactoryInvoke(session.bridge, depth)
   }
 }
 
@@ -402,11 +443,21 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
       if (
         val !== null &&
         typeof val === 'object' &&
+        !utilTypes.isProxy(val) &&
         Object.keys(val).length === 1 &&
-        Object.hasOwn(val, 'raw') &&
-        typeof (val as { raw?: unknown }).raw === 'string'
+        Object.hasOwn(val, 'raw')
       ) {
-        rawLiteralValues.set(val, (val as { raw: string }).raw)
+        // Security (H2): snapshot own non-accessor string descriptor once so
+        // getter redefinition cannot cause a TOCTOU mismatch.
+        const desc = Object.getOwnPropertyDescriptor(val, 'raw')
+        if (
+          desc !== undefined &&
+          !('get' in desc) &&
+          !('set' in desc) &&
+          typeof desc.value === 'string'
+        ) {
+          rawLiteralValues.set(val, desc.value)
+        }
       }
       return val
     },
@@ -461,9 +512,15 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
       )
     }
     const id = timers.nextId++
-    const ms = repeat
-      ? Math.max(10, Number(delayMs) || 10)
-      : Math.max(0, Number(delayMs) || 0)
+    const minDelay = repeat ? 10 : 0
+    const numericDelay = Number(delayMs)
+    // Security (M2): clamp +Infinity / >2^31-1 delays to MAX_CODE_MODE_TIMER_DELAY_MS
+    // instead of letting Node/Bun 32-bit timer overflow coerce them to 1ms.
+    const ms = Number.isNaN(numericDelay)
+      ? minDelay
+      : numericDelay <= minDelay
+        ? minDelay
+        : Math.min(Math.floor(numericDelay), MAX_CODE_MODE_TIMER_DELAY_MS)
     const cancelRepeat = (): void => {
       if (repeat) {
         const entry = timers.armed.get(id)
@@ -510,11 +567,29 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
           remainingTurnMs,
           owner.clampedTimeout,
         )
-        // Security (E3-P1-1): never reset `owner.turnCallBudget` on timer fire
-        // so repeating/re-armed timers cannot bypass per-turn call/data DoS limits.
+        // Security (E3-P1-1 / M2): never reset `owner.turnCallBudget` on timer
+        // fire, and run the callback through `runVmCallbackWithTimeout` so
+        // uninstrumented single-op CPU hangs (e.g. ReDoS) are interrupted by
+        // the native VM watchdog.
+        const callbackBackstopTimeout = Math.min(
+          REPL_MAX_TIMEOUT_MS,
+          Math.max(1, remainingTurnMs) + 250,
+        )
         try {
-          ;(cb as (...a: unknown[]) => unknown)(...args)
-        } catch {
+          runVmCallbackWithTimeout(session, cb, args, callbackBackstopTimeout)
+        } catch (err) {
+          if (
+            err &&
+            typeof err === 'object' &&
+            (err as { code?: unknown }).code === 'ERR_SCRIPT_EXECUTION_TIMEOUT'
+          ) {
+            owner.noMoreCalls = true
+            owner.turnState.stopped = true
+            cancelRepeat()
+            evalStopTriggerByBinding.get(owner)?.(
+              `Code Mode script timed out after ${owner.clampedTimeout}ms`,
+            )
+          }
           // Unhandled timer errors must not crash host process
         }
         if (
@@ -538,9 +613,15 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
     return id
   }
   const clearTimerById = (id: unknown): void => {
+    const active = getBinding()
+    if (active.outside || active.ended) return
     const numId = typeof id === 'number' ? id : Number(id)
+    if (!Number.isFinite(numId)) return
     const entry = timers.armed.get(numId)
     if (entry === undefined) return
+    // Security (M2): enforce eval ownership so concurrent evals sharing a
+    // persistent VM session cannot cancel each other's timers.
+    if (entry.owner !== active) return
     entry.clear()
     entry.owner.timers.delete(numId)
     timers.armed.delete(numId)

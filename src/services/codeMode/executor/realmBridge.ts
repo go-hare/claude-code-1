@@ -7,6 +7,7 @@
  * across the VM boundary.
  */
 import { REPL_UNAWAITED_PROMISE_ERROR } from '../constants.js'
+import { formatThrownValueSafe } from './boundedFormatting.js'
 import type {
   PersistentCodeModeVmSession,
   RawRealmBridge,
@@ -141,6 +142,12 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
   lockErrorCtor(EvalError);
   if (typeof AggregateError === 'function') {
     lockErrorCtor(AggregateError);
+  }
+  if (typeof SuppressedError === 'function') {
+    lockErrorCtor(SuppressedError);
+  }
+  if (typeof DOMException === 'function') {
+    lockErrorCtor(DOMException);
   }
 
   // Immutable [Symbol.species] holder so user tampering with Promise[Symbol.species]
@@ -458,20 +465,42 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
     );
   };
 
-  // Security (P0-4): Private lexical invocation slot for compiled script
-  // factories (zero properties on globalThis/sandbox).
-  let _pendingFactory = null;
-  let _pendingArg0 = undefined;
-  let _pendingArg1 = undefined;
-  const armFactoryInvoke = (fn, arg0, arg1) => {
-    _pendingFactory = fn;
-    _pendingArg0 = arg0;
-    _pendingArg1 = arg1;
+  // Security (P0-4 / M2): Private lexical invocation stack for compiled script
+  // factories and timer callbacks (zero properties on globalThis/sandbox).
+  const _pendingCalls = new _Array();
+  const makeArgsFrom = (rawArgs) => {
+    const args = _create(null);
+    const len = rawArgs && typeof rawArgs.length === 'number' ? rawArgs.length : 0;
+    for (let i = 0; i < len; i++) {
+      args[i] = rawArgs[i];
+    }
+    args.length = len;
+    return args;
   };
-  const disarmFactoryInvoke = () => {
-    _pendingFactory = null;
-    _pendingArg0 = undefined;
-    _pendingArg1 = undefined;
+  const armFactoryInvoke = (fn, arg0, arg1) => {
+    const frame = _create(null);
+    frame.fn = fn;
+    frame.args = makeArgs2(arg0, arg1);
+    const depth = _pendingCalls.length + 1;
+    _pendingCalls[depth - 1] = frame;
+    return depth;
+  };
+  const armCallbackInvoke = (fn, rawArgs) => {
+    const frame = _create(null);
+    frame.fn = fn;
+    frame.args = makeArgsFrom(rawArgs);
+    const depth = _pendingCalls.length + 1;
+    _pendingCalls[depth - 1] = frame;
+    return depth;
+  };
+  const disarmFactoryInvoke = (expectedDepth) => {
+    if (typeof expectedDepth === 'number' && expectedDepth >= 1) {
+      if (_pendingCalls.length >= expectedDepth) {
+        _pendingCalls.length = expectedDepth - 1;
+      }
+    } else if (_pendingCalls.length > 0) {
+      _pendingCalls.length -= 1;
+    }
   };
 
   let _initBridge = {
@@ -492,6 +521,7 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
     createDollarFn,
     attachShellResultMethods,
     armFactoryInvoke,
+    armCallbackInvoke,
     disarmFactoryInvoke,
     settleResult,
     realmObjectPrototype: _objProto,
@@ -504,14 +534,11 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
       _initBridge = null;
       return b;
     }
-    const fn = _pendingFactory;
-    const a0 = _pendingArg0;
-    const a1 = _pendingArg1;
-    _pendingFactory = null;
-    _pendingArg0 = undefined;
-    _pendingArg1 = undefined;
-    if (typeof fn !== 'function') return undefined;
-    return _ReflectApply(fn, undefined, makeArgs2(a0, a1));
+    if (_pendingCalls.length === 0) return undefined;
+    const frame = _pendingCalls[_pendingCalls.length - 1];
+    _pendingCalls.length -= 1;
+    if (!frame || typeof frame.fn !== 'function') return undefined;
+    return _ReflectApply(frame.fn, undefined, frame.args);
   };
 })();
 ${invokeSlotName}();`
@@ -559,8 +586,9 @@ export function extractHostErrorInfo(err: unknown): {
 }
 
 type RawBridgeExtras = {
-  armFactoryInvoke?: (fn: unknown, arg0: unknown, arg1: unknown) => void
-  disarmFactoryInvoke?: () => void
+  armFactoryInvoke?: (fn: unknown, arg0: unknown, arg1: unknown) => number
+  armCallbackInvoke?: (fn: unknown, rawArgs: readonly unknown[]) => number
+  disarmFactoryInvoke?: (expectedDepth?: number) => void
   settleResult?: (
     val: unknown,
     onOk: (v: unknown) => void,
@@ -607,16 +635,31 @@ export function armVmFactoryInvoke(
   factory: unknown,
   arg0: unknown,
   arg1: unknown,
-): void {
+): number {
   const extras = rawBridgeExtrasByBridge.get(bridge)
   if (typeof extras?.armFactoryInvoke !== 'function') {
     throw new Error('Code Mode realm bridge missing armFactoryInvoke')
   }
-  extras.armFactoryInvoke(factory, arg0, arg1)
+  return extras.armFactoryInvoke(factory, arg0, arg1)
 }
 
-export function disarmVmFactoryInvoke(bridge: RealmBridge): void {
-  rawBridgeExtrasByBridge.get(bridge)?.disarmFactoryInvoke?.()
+export function armVmCallbackInvoke(
+  bridge: RealmBridge,
+  fn: unknown,
+  args: readonly unknown[],
+): number {
+  const extras = rawBridgeExtrasByBridge.get(bridge)
+  if (typeof extras?.armCallbackInvoke !== 'function') {
+    throw new Error('Code Mode realm bridge missing armCallbackInvoke')
+  }
+  return extras.armCallbackInvoke(fn, args)
+}
+
+export function disarmVmFactoryInvoke(
+  bridge: RealmBridge,
+  expectedDepth?: number,
+): void {
+  rawBridgeExtrasByBridge.get(bridge)?.disarmFactoryInvoke?.(expectedDepth)
 }
 
 /**
@@ -660,7 +703,10 @@ export function settleVmResult(
               finish({ ok: false, error: msg })
             }
           } else {
-            finish({ ok: false, error: rawErr })
+            // Security (M1): Never pass a raw VM object into host catch where
+            // `String(err)` or property access could run untrusted `toString()`
+            // or getters. Format safely without invoking getters/Proxy traps.
+            finish({ ok: false, error: formatThrownValueSafe(rawErr) })
           }
         },
       )
@@ -952,6 +998,7 @@ export function buildHostRealmBridge(rawBridge: RawRealmBridge): RealmBridge {
   const extendedRaw = rawBridge as RawRealmBridge & RawBridgeExtras
   rawBridgeExtrasByBridge.set(bridge, {
     armFactoryInvoke: extendedRaw.armFactoryInvoke,
+    armCallbackInvoke: extendedRaw.armCallbackInvoke,
     disarmFactoryInvoke: extendedRaw.disarmFactoryInvoke,
     settleResult: extendedRaw.settleResult,
   })

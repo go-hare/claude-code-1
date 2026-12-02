@@ -244,9 +244,13 @@ describe('2.1.331 alignment: P0-7 DiskTaskOutput triple symlink/hardlink securit
     const externalDir = await realpath(await makeTempDir('p0-7-out-'))
     process.env.CLAUDE_CONFIG_DIR = fakeConfig
     try {
-      const transcript = join(fakeConfig, 'transcript.jsonl')
+      const projectsDir = join(fakeConfig, 'projects', 'p0-7-proj')
+      await mkdir(projectsDir, { recursive: true })
+      const transcript = join(projectsDir, 'transcript.jsonl')
+      const configSecret = join(fakeConfig, 'settings.json')
       const outside = join(externalDir, 'outside.txt')
       await writeFile(transcript, '{"ok":true}\n')
+      await writeFile(configSecret, '{"secret":true}\n')
       await writeFile(outside, 'forbidden')
 
       const tasksDir = getTaskOutputDir()
@@ -273,11 +277,19 @@ describe('2.1.331 alignment: P0-7 DiskTaskOutput triple symlink/hardlink securit
         /unregistered symlink made during this session/,
       )
 
-      // 4. Pre-session inherited symlink pointing inside CLAUDE_CONFIG_DIR is allowed
-      //    when ctimeMs < linksInheritedBeforeFor(dir), while outside target is STILL refused!
+      // 4. Pre-session inherited symlink pointing inside CLAUDE_CONFIG_DIR/projects/.../*.jsonl
+      //    is allowed when ctimeMs < linksInheritedBeforeFor(dir), while non-project config
+      //    files (e.g. ~/.claude/settings.json) and outside targets are STILL refused!
       _setLinksInheritedBeforeForTest(Date.now() + 60_000)
       await expect(resolveTaskOutputReadPath(sessionLink)).resolves.toBe(
         transcript,
+      )
+
+      const secretConfigLink = join(tasksDir, `unreg-cfg-${Date.now()}.output`)
+      await symlink(configSecret, secretConfigLink)
+      createdFiles.push(secretConfigLink)
+      await expect(resolveTaskOutputReadPath(secretConfigLink)).rejects.toThrow(
+        /unregistered symlink of a shape this session does not create/,
       )
 
       const outsideLink = join(tasksDir, `unreg-out-${Date.now()}.output`)

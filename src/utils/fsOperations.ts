@@ -587,13 +587,29 @@ export function walkPermissionPaths(inputPath: string): PermissionPathWalk {
         throw error
       }
 
-      // Skip special file types that can cause issues
+      // Skip special file types that can cause issues, but still canonicalize
+      // their parent directory so symlinks like `dev-dir/zero -> /dev/zero`
+      // record the real device path before stopping.
       if (
         stats.isFIFO() ||
         stats.isSocket() ||
         stats.isCharacterDevice() ||
         stats.isBlockDevice()
       ) {
+        try {
+          const parentDir = nodePath.dirname(currentPath)
+          const base = nodePath.basename(currentPath)
+          if (parentDir && parentDir !== currentPath && base) {
+            const realParent = fsImpl.realpathSync(parentDir)
+            const canonicalDevicePath = nodePath.join(realParent, base)
+            pathSet.add(canonicalDevicePath)
+            if (isProcOrDevMagicLinkPath(canonicalDevicePath)) {
+              unresolved = true
+            }
+          }
+        } catch {
+          // Best-effort parent canonicalization only; never open the device itself.
+        }
         break
       }
 

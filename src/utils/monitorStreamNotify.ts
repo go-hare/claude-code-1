@@ -89,6 +89,7 @@ export type LineDebounceSchedule = (flush: () => void) => () => void
 
 function defaultSchedule(flush: () => void): () => void {
   const timer = setTimeout(flush, MONITOR_STREAM_DEBOUNCE_MS)
+  timer.unref?.()
   return () => clearTimeout(timer)
 }
 

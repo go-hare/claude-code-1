@@ -329,3 +329,101 @@ export function formatValueForOutput(
   if (maxChars <= suffix.length) return text.slice(0, maxChars)
   return `${text.slice(0, maxChars - suffix.length)}${suffix}`
 }
+
+function readSafeDataStringProp(
+  obj: object,
+  key: string,
+  maxChars: number,
+): string | undefined {
+  let cur: object | null = obj
+  for (let hop = 0; hop < 4 && cur !== null; hop++) {
+    if (utilTypes.isProxy(cur)) return undefined
+    let desc: PropertyDescriptor | undefined
+    try {
+      desc = Object.getOwnPropertyDescriptor(cur, key)
+    } catch {
+      return undefined
+    }
+    if (desc !== undefined) {
+      if ('get' in desc || 'set' in desc) return undefined
+      if (typeof desc.value !== 'string') return undefined
+      return desc.value.length > maxChars
+        ? desc.value.slice(0, maxChars)
+        : desc.value
+    }
+    try {
+      cur = Object.getPrototypeOf(cur)
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+/**
+ * Security (M1): Safely format any thrown value (host Error, reconstructed VM
+ * Error, or raw VM object/Proxy) without EVER invoking user-defined getters,
+ * Proxy traps, or `toString()` / `[Symbol.toPrimitive]` methods.
+ */
+export function formatThrownValueSafe(
+  err: unknown,
+  maxChars = MAX_LOG_ENTRY_CHARS,
+): string {
+  if (err === undefined) return 'undefined'
+  if (err === null) return 'null'
+  if (typeof err === 'string') {
+    return err.length > maxChars ? err.slice(0, maxChars) : err
+  }
+  const t = typeof err
+  if (t === 'number' || t === 'boolean' || t === 'bigint') {
+    return String(err)
+  }
+  if (t === 'symbol') {
+    try {
+      return Symbol.prototype.toString.call(err)
+    } catch {
+      return '<unprintable thrown value>'
+    }
+  }
+  if (t === 'function') {
+    return (
+      formatValueBounded(err, maxChars).text || '<unprintable thrown value>'
+    )
+  }
+  const obj = err as object
+  if (utilTypes.isProxy(obj)) {
+    return '[Proxy]'
+  }
+  if (obj instanceof Error) {
+    const errName = readSafeDataStringProp(obj, 'name', 256)
+    const errMsg = readSafeDataStringProp(obj, 'message', maxChars)
+    const resolvedName = errName && errName.length > 0 ? errName : 'Error'
+    const resolvedMsg = errMsg ?? ''
+    if (resolvedName !== 'Error') {
+      return resolvedMsg ? `${resolvedName}: ${resolvedMsg}` : resolvedName
+    }
+    return resolvedMsg
+  }
+  const dataName = readSafeDataStringProp(obj, 'name', 256)
+  const dataMsg = readSafeDataStringProp(obj, 'message', maxChars)
+  if (dataName !== undefined || dataMsg !== undefined) {
+    const resolvedName = dataName && dataName.length > 0 ? dataName : 'Error'
+    const resolvedMsg = dataMsg ?? ''
+    if (resolvedName !== 'Error') {
+      return resolvedMsg ? `${resolvedName}: ${resolvedMsg}` : resolvedName
+    }
+    return resolvedMsg
+  }
+  try {
+    if (
+      Object.getPrototypeOf(obj) === null &&
+      Object.getOwnPropertyNames(obj).length === 0 &&
+      Object.getOwnPropertySymbols(obj).length === 0
+    ) {
+      return '<unprintable thrown value>'
+    }
+  } catch {
+    return '<unprintable thrown value>'
+  }
+  return formatValueBounded(obj, maxChars).text || '<unprintable thrown value>'
+}

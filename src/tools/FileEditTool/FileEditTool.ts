@@ -63,6 +63,9 @@ import {
   noteApprovedFileToolPath,
   openApprovedRead,
   openApprovedWrite,
+  pathIsApproved,
+  refusingSymlinkLeafWriteMessage,
+  SymlinkResolutionChangedError,
   takeApprovedFileToolPath,
   type ApprovedRead,
 } from 'src/utils/fileToolApprovedOpen.js'
@@ -464,7 +467,10 @@ export const FileEditTool = buildTool({
           }
           // Try to find a similar file with a different extension
           const similarFilename = await findSimilarFile(fullFilePath)
-          const cwdSuggestion = await suggestPathUnderCwd(fullFilePath)
+          const cwdSuggestion = await suggestPathUnderCwd(
+            fullFilePath,
+            deps.cwd?.(),
+          )
           let message = `File does not exist. ${FILE_NOT_FOUND_CWD_NOTE} ${deps.cwd?.() ?? getCwd()}.`
 
           if (cwdSuggestion) {
@@ -903,7 +909,13 @@ export const FileEditTool = buildTool({
               })
 
           await openedWrite.recheckBeforeWrite()
-          writeTextContent(openedWrite.ioPath, updatedFile, encoding, endings)
+          writeTextContent(openedWrite.ioPath, updatedFile, encoding, endings, {
+            allowSymlinkTarget: target => pathIsApproved(approved, target),
+            onRefuseSymlink: () =>
+              new SymlinkResolutionChangedError(
+                refusingSymlinkLeafWriteMessage(absoluteFilePath),
+              ),
+          })
         } finally {
           await openedRead?.close()
           await openedWrite.close()

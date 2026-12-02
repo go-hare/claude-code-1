@@ -145,7 +145,7 @@ type CodeModeOptInHostState = {
   signedInAccount: CodeModeAccountIdentity | undefined
   stateVersion: number
   stateListeners: Set<() => void>
-  primitiveToolsResolver: CodeModePrimitiveToolsResolver | undefined
+  primitiveToolsResolver: CodeModePrimitiveToolsResolver | null | undefined
 }
 
 const codeModeOptInHostSlot = new HostSlot<CodeModeOptInHostState>(() => ({
@@ -1370,25 +1370,29 @@ export type CodeModePrimitiveToolsResolver<
   primitiveToolGrant?: ReadonlySet<string>,
 ) => readonly T[]
 
-// Process-wide default DI registration (registered once at module load by
-// src/tools.ts to break circular imports). Per-host calls inside an active ALS
-// session override only that SessionHost's HostSlot entry.
 let defaultPrimitiveToolsResolver: CodeModePrimitiveToolsResolver | undefined
+
+export function registerDefaultCodeModePrimitiveToolsResolver<
+  T extends CodeModeToolLike,
+>(resolver: CodeModePrimitiveToolsResolver<T> | undefined): () => void {
+  const cast = resolver as unknown as CodeModePrimitiveToolsResolver | undefined
+  const prevDefault = defaultPrimitiveToolsResolver
+  defaultPrimitiveToolsResolver = cast
+  return () => {
+    defaultPrimitiveToolsResolver = prevDefault
+  }
+}
 
 export function registerCodeModePrimitiveToolsResolver<
   T extends CodeModeToolLike,
->(resolver: CodeModePrimitiveToolsResolver<T>): () => void {
-  const cast = resolver as unknown as CodeModePrimitiveToolsResolver
+>(resolver: CodeModePrimitiveToolsResolver<T> | undefined): () => void {
+  const cast = resolver as unknown as CodeModePrimitiveToolsResolver | undefined
   if (!hasActiveSessionAls()) {
-    const prevDefault = defaultPrimitiveToolsResolver
-    defaultPrimitiveToolsResolver = cast
-    return () => {
-      defaultPrimitiveToolsResolver = prevDefault
-    }
+    return registerDefaultCodeModePrimitiveToolsResolver(cast)
   }
   const hostState = getOptInHostState()
   const prev = hostState.primitiveToolsResolver
-  hostState.primitiveToolsResolver = cast
+  hostState.primitiveToolsResolver = cast ?? null
   return () => {
     hostState.primitiveToolsResolver = prev
   }
@@ -1399,8 +1403,9 @@ export function resolveCodeModePrimitiveTools<T extends CodeModeToolLike>(
   permissionContext: unknown,
   primitiveToolGrant?: ReadonlySet<string>,
 ): readonly T[] {
+  const hostResolver = getOptInHostState().primitiveToolsResolver
   const resolver =
-    getOptInHostState().primitiveToolsResolver ?? defaultPrimitiveToolsResolver
+    hostResolver !== undefined ? hostResolver : defaultPrimitiveToolsResolver
   if (!resolver) return []
   return resolver(
     currentTools,

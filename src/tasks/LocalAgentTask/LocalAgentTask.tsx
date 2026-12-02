@@ -40,8 +40,10 @@ import { resetImageRereadState } from '../../utils/subagentCacheEvict.js';
 import type { ActiveTaskExecutionContext } from '../../utils/tasks.js';
 import { registerCleanup } from '../../utils/cleanupRegistry.js';
 import { getToolSearchOrReadInfo } from '../../utils/collapseReadSearch.js';
+import { isDisklessActive } from '../../utils/disklessGuards.js';
 import { dequeueAllMatching, enqueuePendingNotification, getCommandQueue } from '../../utils/messageQueueManager.js';
 import { logForDebugging } from '../../utils/debug.js';
+import { logError } from '../../utils/log.js';
 import { exclusiveCallQueuedBehind } from '../../services/tools/StreamingToolExecutor.js';
 import {
   getAgentTranscriptPath,
@@ -555,7 +557,7 @@ function getDeferredProgressRebuildState(): DeferredProgressRebuildSessionState 
 }
 
 /** Cancel deferred progress rebuild timers for one agent (complete/kill/fail). */
-export function clearDeferredAgentProgressRebuild(taskId: string): void {
+export function clearDeferredAgentProgressRebuild(taskId: string, opts?: { prune?: boolean }): void {
   const state = getDeferredProgressRebuildState();
   const timers = state.timers.get(taskId);
   if (timers) {
@@ -563,7 +565,21 @@ export function clearDeferredAgentProgressRebuild(taskId: string): void {
     state.timers.delete(taskId);
   }
   // Bump generation so already-queued microtasks no-op even if timers were empty.
-  state.generation.set(taskId, (state.generation.get(taskId) ?? 0) + 1);
+  const nextGen = (state.generation.get(taskId) ?? 0) + 1;
+  state.generation.set(taskId, nextGen);
+  if (opts?.prune) {
+    // Wait two microtask ticks (matching scheduleDeferredAgentProgressRebuild's
+    // two-tick queueMicrotask chain) before pruning the generation entry so no
+    // in-flight microtask can observe a recycled generation while preventing
+    // unbounded Map growth across long sessions.
+    queueMicrotask(() => {
+      queueMicrotask(() => {
+        if (state.generation.get(taskId) === nextGen && !state.timers.has(taskId)) {
+          state.generation.delete(taskId);
+        }
+      });
+    });
+  }
 }
 
 /** @internal test helper — clear all deferred rebuild timers. */
@@ -606,11 +622,8 @@ export function scheduleDeferredAgentProgressRebuild(
   };
   const run = (): void => {
     const session = rootSessionRef.deref();
-    if (session) {
-      runWithSession(session, runImpl);
-    } else {
-      runImpl();
-    }
+    if (!session) return;
+    runWithSession(session, runImpl);
   };
   // Two ticks: message_delta is applied after the yield returns into the
   // generator; a single queueMicrotask can still race the mutation.
@@ -618,6 +631,9 @@ export function scheduleDeferredAgentProgressRebuild(
     queueMicrotask(run);
   });
   const timers: ReturnType<typeof setTimeout>[] = [setTimeout(run, 0), setTimeout(run, 50), setTimeout(run, 250)];
+  for (const timer of timers) {
+    timer.unref?.();
+  }
   state.timers.set(taskId, timers);
 }
 
@@ -946,6 +962,9 @@ export function getAgentAskNoticeAttachment(
 }
 
 function initAgentTaskOutput(agentId: string): void {
+  if (isDisklessActive()) {
+    return;
+  }
   if (isTranscriptPersistenceDisabled()) {
     void initTaskOutput(agentId);
     return;
@@ -1718,7 +1737,7 @@ export async function enqueueAgentNotification({
         ? `Agent "${description}" failed: ${error || 'Unknown error'}`
         : `Agent "${description}" ${killedSummary}`;
 
-  const outputPath = getTaskOutputPath(taskId);
+  const outputPath = isDisklessActive() ? '' : getTaskOutputPath(taskId);
   const toolUseIdLine = toolUseId ? `\n<${TOOL_USE_ID_TAG}>${escapeXml(toolUseId)}</${TOOL_USE_ID_TAG}>` : '';
   const completionHint = await getLinkedTaskCompletionHint(taskId, status, linkedTaskListId);
   const resultWithHint = completionHint ? [finalMessage, completionHint].filter(Boolean).join('\n\n') : finalMessage;
@@ -2051,11 +2070,19 @@ export function killAsyncAgent(
       usage: preUsage,
       toolUseId: preToolUseId,
       ownerAgentId: preOwner,
+    }).catch(err => {
+      logError(err);
     });
   }
 
   let killed = false;
   let owner: string | undefined;
+  let wasCompletedStatus = false;
+  let spawnedSubagentToNotify: LocalAgentTaskState['spawnedSubagent'];
+  let abortControllerToAbort: AbortController | undefined;
+  let unregisterCleanupFn: (() => void) | undefined;
+
+  // Keep state updater pure — run abort/cleanup/spawnedSubagent side effects after update.
   registry.update<LocalAgentTaskState>(taskId, task => {
     const parked = isParkedKeepaliveAgent(task);
     if (task.status !== 'running' && !parked) {
@@ -2063,19 +2090,10 @@ export function killAsyncAgent(
     }
     killed = true;
     owner = task.ownerAgentId ?? task.notificationTargetAgentId;
-    // densable zA still stamps spawnedSubagent.killed even with
-    // lifecycleNotStarted (that flag only skips task_kill_missing_loop_entry).
-    if (task.status === 'completed') {
-      task.spawnedSubagent?.cancelledAfterCompletion();
-    } else {
-      task.spawnedSubagent?.killed(killedBy);
-    }
-    try {
-      task.abortController?.abort();
-    } catch {
-      /* ignore */
-    }
-    task.unregisterCleanup?.();
+    wasCompletedStatus = task.status === 'completed';
+    spawnedSubagentToNotify = task.spawnedSubagent;
+    abortControllerToAbort = task.abortController;
+    unregisterCleanupFn = task.unregisterCleanup;
     // Official XV: status killed + killedBy:r; notified = s.notified || YC(s).
     // densable XV does NOT clear Aye resuming — only S()/Sot/complete/fail do.
     // Clearing here races dual claim: stop mid-resume → resuming false → second
@@ -2095,10 +2113,24 @@ export function killAsyncAgent(
     };
   });
   if (killed) {
+    // densable zA still stamps spawnedSubagent.killed even with
+    // lifecycleNotStarted (that flag only skips task_kill_missing_loop_entry).
+    if (wasCompletedStatus) {
+      spawnedSubagentToNotify?.cancelledAfterCompletion();
+    } else {
+      spawnedSubagentToNotify?.killed(killedBy);
+    }
+    try {
+      abortControllerToAbort?.abort();
+    } catch {
+      /* ignore */
+    }
+    unregisterCleanupFn?.();
     registry.updateTranscript?.(taskId, tr =>
       tr.inProgressToolUseIDs.size === 0 ? tr : { ...tr, inProgressToolUseIDs: new Set<string>() },
     );
-    clearDeferredAgentProgressRebuild(taskId);
+    clearDeferredAgentProgressRebuild(taskId, { prune: true });
+    lastSubagentTokenFlushMsBySession.peek(getBootstrapSession())?.delete(taskId);
     clearAgentPermissionWaitsForAgent(taskId);
     resetImageRereadState(taskId);
     // Running kill: detach owner KA (local residual; densable pre-steps only
@@ -2203,6 +2235,14 @@ export function shouldThrottleSubagentTokenUpdate(options: {
     return true;
   }
   flushMs.set(options.taskId, now);
+  if (flushMs.size > 256) {
+    const staleCutoff = now - SUBAGENT_TOKEN_THROTTLE_INTERVAL_MS * 2;
+    for (const [id, ts] of flushMs) {
+      if (ts < staleCutoff) {
+        flushMs.delete(id);
+      }
+    }
+  }
   return false;
 }
 
@@ -2539,11 +2579,8 @@ export function armIdleWindowTimer(taskId: string, setAppState: SetAppState, get
   const rootSessionRef = new WeakRef(getBootstrapSession().root);
   const timer = setTimeout(() => {
     const session = rootSessionRef.deref();
-    if (session) {
-      runWithSession(session, () => expireIdleWindowKeepalive(taskId, setAppState, getAppState));
-    } else {
-      expireIdleWindowKeepalive(taskId, setAppState, getAppState);
-    }
+    if (!session) return;
+    runWithSession(session, () => expireIdleWindowKeepalive(taskId, setAppState, getAppState));
   }, IDLE_WINDOW_MS);
   // densable: u.unref?.()
   timer.unref?.();
@@ -2576,14 +2613,16 @@ export function completeAgentTask(result: AgentToolResult, registry: TaskRegistr
   const a = false;
   // densable DSu: s = (d.pendingMessages?.length ?? 0) > 0 → Weo.emit after update
   let hasPendingMessages = false;
+  let unregisterCleanupFn: (() => void) | undefined;
+  let spawnedSubagentToComplete: LocalAgentTaskState['spawnedSubagent'];
   registry.update<LocalAgentTaskState>(taskId, task => {
     if (task.status !== 'running') {
       return task;
     }
 
-    task.unregisterCleanup?.();
+    unregisterCleanupFn = task.unregisterCleanup;
+    spawnedSubagentToComplete = task.spawnedSubagent;
     completed = true;
-    task.spawnedSubagent?.completed();
     hasPendingMessages = (task.pendingMessages?.length ?? 0) > 0;
 
     // Footer reads progress.tokenCount even after completion. Sync from the
@@ -2654,10 +2693,13 @@ export function completeAgentTask(result: AgentToolResult, registry: TaskRegistr
     return next;
   });
   if (completed) {
+    unregisterCleanupFn?.();
+    spawnedSubagentToComplete?.completed();
     registry.updateTranscript?.(taskId, tr =>
       tr.inProgressToolUseIDs.size === 0 ? tr : { ...tr, inProgressToolUseIDs: new Set<string>() },
     );
-    clearDeferredAgentProgressRebuild(taskId);
+    clearDeferredAgentProgressRebuild(taskId, { prune: true });
+    lastSubagentTokenFlushMsBySession.peek(getBootstrapSession())?.delete(taskId);
     clearAgentPermissionWaitsForAgent(taskId);
     resetImageRereadState(taskId);
     evictAgentTaskOutputIfPersistent(taskId);
@@ -2668,7 +2710,9 @@ export function completeAgentTask(result: AgentToolResult, registry: TaskRegistr
       // Local fortification (not densable): child-first hang — children that
       // notified while we were still running left agent: holds + owner-queue
       // notifs. densable defers until resume; we settle notified children now.
-      void resolveParkedOwnerAfterChildrenSettled(taskId, registry);
+      void resolveParkedOwnerAfterChildrenSettled(taskId, registry).catch(err => {
+        logError(err);
+      });
     }
     // densable: if (o&&a) arm okg — gold a=!1 never enters (dead; keep for body parity)
     // densable: if (o&&s) Weo.emit(n) — stranded pending drain/resume (luf→Aye)
@@ -2688,15 +2732,17 @@ export function failAgentTask(taskId: string, error: string, registry: TaskRegis
   // densable eto: no idle-window arm; clear any prior timer defensively
   clearIdleWindowTimer(taskId);
   let failed = false;
+  let unregisterCleanupFn: (() => void) | undefined;
+  let spawnedSubagentToFail: LocalAgentTaskState['spawnedSubagent'];
   registry.update<LocalAgentTaskState>(taskId, task => {
     if (task.status !== 'running') {
       return task;
     }
     // clear Aye CAS if fail races mid-resume
 
-    task.unregisterCleanup?.();
+    unregisterCleanupFn = task.unregisterCleanup;
+    spawnedSubagentToFail = task.spawnedSubagent;
     failed = true;
-    task.spawnedSubagent?.failed();
 
     return {
       ...task,
@@ -2715,10 +2761,13 @@ export function failAgentTask(taskId: string, error: string, registry: TaskRegis
     };
   });
   if (failed) {
+    unregisterCleanupFn?.();
+    spawnedSubagentToFail?.failed();
     registry.updateTranscript?.(taskId, tr =>
       tr.inProgressToolUseIDs.size === 0 ? tr : { ...tr, inProgressToolUseIDs: new Set<string>() },
     );
-    clearDeferredAgentProgressRebuild(taskId);
+    clearDeferredAgentProgressRebuild(taskId, { prune: true });
+    lastSubagentTokenFlushMsBySession.peek(getBootstrapSession())?.delete(taskId);
     clearAgentPermissionWaitsForAgent(taskId);
     resetImageRereadState(taskId);
     evictAgentTaskOutputIfPersistent(taskId);
@@ -2854,10 +2903,13 @@ export function registerAsyncAgent({
     ...(cwd !== undefined ? { cwd } : {}),
   };
 
-  // Register cleanup handler
+  // Register cleanup handler (capture session ALS so shutdown kills against the owning host)
+  const capturedSession = getBootstrapSession();
   const unregisterCleanup = registerCleanup(async () => {
-    const ka = xm(setAppState, getAppState);
-    if (ka) killAsyncAgent(agentId, ka, 'user');
+    runWithSession(capturedSession, () => {
+      const ka = xm(setAppState, getAppState);
+      if (ka) killAsyncAgent(agentId, ka, 'user');
+    });
   });
 
   taskState.unregisterCleanup = unregisterCleanup;
@@ -2959,10 +3011,15 @@ export function registerAgentForeground({
   initAgentTaskOutput(agentId);
 
   const abortController = createAbortController();
+  const capturedSession = getBootstrapSession();
+
+  const taskBase = createTaskStateBase(agentId, 'local_agent', description, toolUseId);
 
   const unregisterCleanup = registerCleanup(async () => {
-    const ka = xm(setAppState, getAppState);
-    if (ka) killAsyncAgent(agentId, ka, 'user');
+    runWithSession(capturedSession, () => {
+      const ka = xm(setAppState, getAppState);
+      if (ka) killAsyncAgent(agentId, ka, 'user');
+    });
   });
 
   // densable OSu: ownerAgentId:t at register (no Gge until mid-bg).
@@ -2977,7 +3034,7 @@ export function registerAgentForeground({
   }
 
   const taskState: LocalAgentTaskState = {
-    ...createTaskStateBase(agentId, 'local_agent', description, toolUseId),
+    ...taskBase,
     type: 'local_agent',
     status: 'running',
     agentId,
@@ -3025,16 +3082,20 @@ export function registerAgentForeground({
   if (autoBackgroundMs !== undefined && autoBackgroundMs > 0) {
     let activeTimer: ReturnType<typeof setTimeout>;
     const onTimer = () => {
-      const registry = xm(setAppState, getAppState);
-      if (!registry) return;
-      const task = registry.get(agentId);
-      if (isLocalAgentTask(task) && getAutoBackgroundHoldReason(task) === 'response_streaming') {
-        activeTimer = setTimeout(onTimer, AUTO_BACKGROUND_RECHECK_MS);
-        return;
-      }
-      autoBackgroundAgentIfNotHeld(agentId, registry);
+      runWithSession(capturedSession, () => {
+        const registry = xm(setAppState, getAppState);
+        if (!registry) return;
+        const task = registry.get(agentId);
+        if (isLocalAgentTask(task) && getAutoBackgroundHoldReason(task) === 'response_streaming') {
+          activeTimer = setTimeout(onTimer, AUTO_BACKGROUND_RECHECK_MS);
+          activeTimer.unref?.();
+          return;
+        }
+        autoBackgroundAgentIfNotHeld(agentId, registry);
+      });
     };
     activeTimer = setTimeout(onTimer, autoBackgroundMs);
+    activeTimer.unref?.();
     cancelAutoBackground = () => clearTimeout(activeTimer);
   }
 

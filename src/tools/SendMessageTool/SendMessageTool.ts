@@ -30,6 +30,7 @@ import { isAutoModeActive } from 'src/utils/permissions/autoModeState.js'
 import { isInProcessTeammateTask } from 'src/tasks/InProcessTeammateTask/types.js'
 import { isMainSessionTask } from 'src/tasks/LocalMainSessionTask.js'
 import { asAgentId, toAgentId } from 'src/types/ids.js'
+import type { PermissionResult } from 'src/types/permissions.js'
 import { getAgentContext } from 'src/utils/agentContext.js'
 import { generateRequestId } from 'src/utils/agentId.js'
 import { isAgentSwarmsEnabled } from 'src/utils/agentSwarmsEnabled.js'
@@ -108,10 +109,12 @@ import {
 } from './constants.js'
 import {
   buildPeerCandidates,
+  classifySendMessagePin,
   formatAmbiguousMessage,
   findClosestPeerCandidates,
   listingRefMatchesCandidate,
   localClaimedRemoteBodies,
+  normalizeAgentName,
   parseNameRef,
   resolvePeerByName,
   resolveTeammateByBareName,
@@ -138,6 +141,590 @@ import { renderToolResultMessage, renderToolUseMessage } from './UI.js'
 
 /** densable D6 — reserved recipient routed to the main conversation queue. */
 export const MAIN_RECIPIENT = MAIN_RECIPIENT_NAME
+
+export type SendDeliveryScope = 'local' | 'cross-host'
+export type SendDeliveryRoute =
+  | 'mailbox'
+  | 'local-agent'
+  | 'uds'
+  | 'bridge'
+  | 'tcp'
+  | 'peer-discovery'
+
+export type StructuredDeliveryFailure = {
+  scope: SendDeliveryScope
+  route: SendDeliveryRoute
+  target: string
+  errorClass: string
+  detail: string
+}
+
+/**
+ * E-L2: Structured delivery failure logging distinguishing local vs cross-host
+ * routing failures across mailbox, local-agent, UDS, bridge, TCP, and peer discovery.
+ */
+export function logStructuredDeliveryFailure(
+  failure: StructuredDeliveryFailure,
+): void {
+  logForDebugging(
+    `[SendMessageTool] delivery_failure scope=${failure.scope} route=${failure.route} target=${failure.target} errorClass=${failure.errorClass} detail=${failure.detail}`,
+  )
+}
+
+export const PEER_MESSAGING_POLICY_DENIED_MESSAGE =
+  'Peer messaging is disabled by your organization policy (allow_mycelium). Nothing was sent.'
+
+export const ISOLATE_PEER_MACHINES_CONSENT_REQUIRED_MESSAGE =
+  'Cross-machine messaging is restricted by isolatePeerMachines and requires explicit user approval before sending to a peer session on another machine.'
+
+export const CROSS_MACHINE_BRIDGE_CONSENT_REQUIRED_MESSAGE =
+  'Sending to a Remote Control peer session on another machine requires explicit user approval. Re-send so the permission prompt can confirm the target session.'
+
+/** Internal pin stamped ONLY by checkPermissions on updatedInput for approved cross-machine targets. */
+export const BRIDGE_CONSENT_PIN_KEY = '__sendMessageBridgeConsentPin'
+
+export type BridgeConsentPin = {
+  bridgeSessionId: string
+  isolated: boolean
+}
+
+/**
+ * E-H4: Enforce organization policy limit `allow_mycelium` (HIPAA/ZDR peer messaging control).
+ * Fails closed on unexpected lookup errors.
+ */
+export function isPeerMessagingAllowedByPolicy(): boolean {
+  try {
+    /* eslint-disable @typescript-eslint/no-require-imports */
+    const { isPolicyAllowed } =
+      require('src/services/policyLimits/index.js') as typeof import('src/services/policyLimits/index.js')
+    /* eslint-enable @typescript-eslint/no-require-imports */
+    return isPolicyAllowed('allow_mycelium')
+  } catch (err) {
+    logStructuredDeliveryFailure({
+      scope: 'cross-host',
+      route: 'peer-discovery',
+      target: '*',
+      errorClass: 'policy_lookup_failed',
+      detail: errorMessage(err),
+    })
+    return false
+  }
+}
+
+function refuseIfPeerMessagingPolicyDenied(
+  scope: SendDeliveryScope,
+  route: SendDeliveryRoute,
+  target: string,
+  detail: string,
+): {
+  data: { success: false; message: string; errorClass: 'policy_denied' }
+} | null {
+  if (isPeerMessagingAllowedByPolicy()) return null
+  logStructuredDeliveryFailure({
+    scope,
+    route,
+    target,
+    errorClass: 'policy_denied',
+    detail,
+  })
+  return {
+    data: {
+      success: false,
+      message: PEER_MESSAGING_POLICY_DENIED_MESSAGE,
+      errorClass: 'policy_denied',
+    },
+  }
+}
+
+/**
+ * E-H4: Read restrictive `isolatePeerMachines` setting from merged settings.
+ * When enabled, cross-machine peer discovery is isolated unless explicitly approved
+ * and cross-machine permission prompts carry the unwaivable `isolatePeerMachines`
+ * circuit breaker.
+ */
+export function isIsolatePeerMachinesEnabled(): boolean {
+  try {
+    /* eslint-disable @typescript-eslint/no-require-imports */
+    const { getFlagSettingsInline } =
+      require('src/bootstrap/state/settingsAndExtensions.js') as typeof import('src/bootstrap/state/settingsAndExtensions.js')
+    const { getInitialSettings, getSettings_DEPRECATED } =
+      require('src/utils/settings/settings.js') as typeof import('src/utils/settings/settings.js')
+    /* eslint-enable @typescript-eslint/no-require-imports */
+    if (getFlagSettingsInline()?.isolatePeerMachines === true) return true
+    if (getInitialSettings()?.isolatePeerMachines === true) return true
+    if (getSettings_DEPRECATED()?.isolatePeerMachines === true) return true
+    return false
+  } catch (err) {
+    logForDebugging(
+      `[SendMessageTool] isolatePeerMachines lookup failed: ${errorMessage(err)}`,
+    )
+    return false
+  }
+}
+
+export function getBridgeConsentPin(
+  input: unknown,
+): BridgeConsentPin | undefined {
+  if (typeof input !== 'object' || input === null) return undefined
+  const raw = (input as Record<string, unknown>)[BRIDGE_CONSENT_PIN_KEY]
+  if (typeof raw !== 'object' || raw === null) return undefined
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.bridgeSessionId !== 'string' || !rec.bridgeSessionId) {
+    return undefined
+  }
+  return {
+    bridgeSessionId: rec.bridgeSessionId,
+    isolated: rec.isolated === true,
+  }
+}
+
+export function hasBridgeConsentForTarget(
+  input: unknown,
+  targetBridgeSessionId: string,
+): boolean {
+  const pin = getBridgeConsentPin(input)
+  return pin !== undefined && pin.bridgeSessionId === targetBridgeSessionId
+}
+
+export function buildCrossMachineBridgeAsk(
+  input: Input,
+  targetDisplay: string,
+  resolvedBridgeId: string,
+): Extract<PermissionResult, { behavior: 'ask' }> {
+  const isolated = isIsolatePeerMachinesEnabled()
+  return {
+    behavior: 'ask' as const,
+    message: isolated
+      ? `Send a message to Remote Control session ${targetDisplay}? isolatePeerMachines is enabled: explicit user approval is required before reaching a peer session on another machine via Anthropic's servers.`
+      : `Send a message to Remote Control session ${targetDisplay}? It arrives as a user prompt on the receiving Claude (possibly another machine) via Anthropic's servers.`,
+    updatedInput: {
+      ...input,
+      [BRIDGE_CONSENT_PIN_KEY]: {
+        bridgeSessionId: resolvedBridgeId,
+        isolated,
+      },
+    } as unknown as Record<string, unknown>,
+    suppressAlwaysAllowRule: true,
+    decisionReason: {
+      type: 'safetyCheck' as const,
+      reason: isolated
+        ? 'Cross-machine bridge message requires explicit user approval (isolatePeerMachines)'
+        : 'Cross-machine bridge message requires explicit user consent',
+      classifierApprovable: false,
+      ...(isolated ? { circuitBreaker: 'isolatePeerMachines' as const } : {}),
+    },
+  }
+}
+
+export function buildCrossMachineTcpAsk(
+  input: Input,
+  targetDisplay: string,
+): Extract<PermissionResult, { behavior: 'ask' }> {
+  const isolated = isIsolatePeerMachinesEnabled()
+  const addr = parseAddress(input.to)
+  return {
+    behavior: 'ask' as const,
+    message: isolated
+      ? `Send a message to LAN peer ${targetDisplay}? isolatePeerMachines is enabled: explicit user approval is required before connecting over TCP to another machine.`
+      : `Send a message to LAN peer ${targetDisplay}? This connects directly over TCP to a machine on your local network.`,
+    updatedInput: {
+      ...input,
+      [BRIDGE_CONSENT_PIN_KEY]: {
+        bridgeSessionId: `tcp:${addr.target}`,
+        isolated,
+      },
+    } as unknown as Record<string, unknown>,
+    suppressAlwaysAllowRule: true,
+    decisionReason: {
+      type: 'safetyCheck' as const,
+      reason: isolated
+        ? 'Cross-machine LAN message requires explicit user approval (isolatePeerMachines)'
+        : 'Cross-machine LAN message requires explicit user consent',
+      classifierApprovable: false,
+      ...(isolated ? { circuitBreaker: 'isolatePeerMachines' as const } : {}),
+    },
+  }
+}
+
+export type PeerDiscoverySources = {
+  listUdsPeers: () => Promise<
+    Array<{
+      name?: string
+      cwd?: string
+      messagingSocketPath?: string
+      bridgeSessionId?: string | null
+      kind?: string
+    }>
+  >
+  listBridgePeers: () => Promise<
+    Array<{ address: string; name?: string; cwd?: string }>
+  >
+  listAccountBridgePeers: (status: {
+    failed: boolean
+    truncated: boolean
+  }) => Promise<
+    Array<{
+      id: string
+      title: string | null
+      environmentKind?: string
+    }>
+  >
+  listCloudPeers: () => Promise<{
+    sessions: Array<{ id: string }>
+    truncated?: boolean
+  }>
+  listAllLiveSessions: () => Promise<Array<{ bridgeSessionId?: string | null }>>
+}
+
+export type PeerDiscoveryOutcome =
+  | {
+      blocked: true
+      reason: 'allow_mycelium_denied'
+      message: string
+    }
+  | {
+      blocked: false
+      isolatedRemotePeers: boolean
+      udsPeers: Awaited<ReturnType<PeerDiscoverySources['listUdsPeers']>>
+      bridgeList: Awaited<ReturnType<PeerDiscoverySources['listBridgePeers']>>
+      accountBridge: Awaited<
+        ReturnType<PeerDiscoverySources['listAccountBridgePeers']>
+      >
+      cloudList: Awaited<ReturnType<PeerDiscoverySources['listCloudPeers']>>
+      allLive: Awaited<ReturnType<PeerDiscoverySources['listAllLiveSessions']>>
+      accountStatus: { failed: boolean; truncated: boolean }
+    }
+
+/**
+ * E-H4: Shared peer-discovery gate enforcing `allow_mycelium` and `isolatePeerMachines`.
+ * - When `allow_mycelium` is denied, blocks ALL peer discovery (local UDS + remote bridge/cloud).
+ * - When `isolatePeerMachines` is enabled and `includeRemoteBridgePeers` is false,
+ *   isolates remote bridge/account/cloud peer discovery while keeping same-machine UDS peers.
+ */
+export async function discoverPeersForSend(opts: {
+  includeRemoteBridgePeers: boolean
+  sources: PeerDiscoverySources
+  targetForLog?: string
+}): Promise<PeerDiscoveryOutcome> {
+  if (!isPeerMessagingAllowedByPolicy()) {
+    logStructuredDeliveryFailure({
+      scope: 'cross-host',
+      route: 'peer-discovery',
+      target: opts.targetForLog ?? '*',
+      errorClass: 'policy_denied',
+      detail: 'allow_mycelium policy denied peer discovery',
+    })
+    return {
+      blocked: true,
+      reason: 'allow_mycelium_denied',
+      message: PEER_MESSAGING_POLICY_DENIED_MESSAGE,
+    }
+  }
+  const isolatedRemotePeers =
+    isIsolatePeerMachinesEnabled() && !opts.includeRemoteBridgePeers
+  const accountStatus = { failed: false, truncated: false }
+  const target = opts.targetForLog ?? '*'
+
+  const safeLocalUds = opts.sources.listUdsPeers().catch(err => {
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'peer-discovery',
+      target,
+      errorClass: 'local_uds_discovery_failed',
+      detail: errorMessage(err),
+    })
+    return [] as Awaited<ReturnType<PeerDiscoverySources['listUdsPeers']>>
+  })
+  const safeAllLive = opts.sources.listAllLiveSessions().catch(err => {
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'peer-discovery',
+      target,
+      errorClass: 'local_live_sessions_failed',
+      detail: errorMessage(err),
+    })
+    return [] as Awaited<
+      ReturnType<PeerDiscoverySources['listAllLiveSessions']>
+    >
+  })
+  const safeBridge = isolatedRemotePeers
+    ? Promise.resolve(
+        [] as Awaited<ReturnType<PeerDiscoverySources['listBridgePeers']>>,
+      )
+    : opts.sources.listBridgePeers().catch(err => {
+        logStructuredDeliveryFailure({
+          scope: 'cross-host',
+          route: 'peer-discovery',
+          target,
+          errorClass: 'cross_host_bridge_discovery_failed',
+          detail: errorMessage(err),
+        })
+        return [] as Awaited<
+          ReturnType<PeerDiscoverySources['listBridgePeers']>
+        >
+      })
+  const safeAccountBridge = isolatedRemotePeers
+    ? Promise.resolve(
+        [] as Awaited<
+          ReturnType<PeerDiscoverySources['listAccountBridgePeers']>
+        >,
+      )
+    : opts.sources.listAccountBridgePeers(accountStatus).catch(err => {
+        accountStatus.failed = true
+        logStructuredDeliveryFailure({
+          scope: 'cross-host',
+          route: 'peer-discovery',
+          target,
+          errorClass: 'cross_host_account_bridge_discovery_failed',
+          detail: errorMessage(err),
+        })
+        return [] as Awaited<
+          ReturnType<PeerDiscoverySources['listAccountBridgePeers']>
+        >
+      })
+  const safeCloud = isolatedRemotePeers
+    ? Promise.resolve({
+        sessions: [] as Array<{ id: string }>,
+        truncated: false,
+      })
+    : opts.sources.listCloudPeers().catch(err => {
+        logStructuredDeliveryFailure({
+          scope: 'cross-host',
+          route: 'peer-discovery',
+          target,
+          errorClass: 'cross_host_cloud_discovery_failed',
+          detail: errorMessage(err),
+        })
+        return { sessions: [] as Array<{ id: string }>, truncated: false }
+      })
+
+  const [udsPeers, bridgeList, accountBridge, cloudList, allLive] =
+    await Promise.all([
+      safeLocalUds,
+      safeBridge,
+      safeAccountBridge,
+      safeCloud,
+      safeAllLive,
+    ])
+
+  return {
+    blocked: false,
+    isolatedRemotePeers,
+    udsPeers,
+    bridgeList,
+    accountBridge,
+    cloudList,
+    allLive,
+    accountStatus,
+  }
+}
+
+/**
+ * E-H4: Evaluate peer send permissions for explicit `bridge:` / `uds:` / `tcp:`
+ * addresses AND bare-name (`scheme === 'other'`) targets that resolve to a
+ * cross-machine `bridge-session`, enforcing `allow_mycelium` and `isolatePeerMachines`.
+ */
+export async function evaluatePeerSendPermissions(
+  input: Input,
+  deps: Pick<ToolDeps, 'getAppState'> & { tasks?: ToolDeps['tasks'] },
+  opts?: {
+    lanPipesEnabled?: boolean
+    peerSources?: PeerDiscoverySources
+  },
+): Promise<PermissionResult | null> {
+  const addr = parseAddress(input.to)
+
+  if (
+    addr.scheme === 'bridge' ||
+    addr.scheme === 'uds' ||
+    addr.scheme === 'tcp'
+  ) {
+    if (!isPeerMessagingAllowedByPolicy()) {
+      return {
+        behavior: 'deny' as const,
+        message: PEER_MESSAGING_POLICY_DENIED_MESSAGE,
+        decisionReason: {
+          type: 'safetyCheck' as const,
+          reason:
+            'Peer messaging is disabled by organization policy (allow_mycelium)',
+          classifierApprovable: false,
+        },
+      }
+    }
+  }
+
+  if (addr.scheme === 'bridge') {
+    // densable: via==="remote-control" && H9b() → deny P9b (cloud → elevated RC).
+    if (isRemoteControlPeerUnreachableFromHere()) {
+      return {
+        behavior: 'deny' as const,
+        message: formatUnreachableElevatedRefusal(input.to),
+        decisionReason: {
+          type: 'other' as const,
+          reason:
+            'target is an elevated-security session unreachable from a cloud session',
+        },
+      }
+    }
+    return buildCrossMachineBridgeAsk(input, input.to, addr.target)
+  }
+
+  if (opts?.lanPipesEnabled && addr.scheme === 'tcp') {
+    return buildCrossMachineTcpAsk(input, input.to)
+  }
+
+  // Bare-name / `name [ref]` resolution check: ensure a bare name resolving to
+  // a cross-machine `bridge-session` NEVER bypasses the cross-machine consent gate.
+  if (
+    addr.scheme === 'other' &&
+    typeof input.message === 'string' &&
+    input.message.trim().length > 0 &&
+    input.to !== '*' &&
+    input.to !== MAIN_RECIPIENT
+  ) {
+    const appStateNow = deps.getAppState?.() as
+      | Partial<ReturnType<ToolDeps['getAppState']>>
+      | undefined
+    const tasks = appStateNow?.tasks ?? deps.tasks?.() ?? {}
+    const registry = appStateNow?.agentNameRegistry
+    // Local in-process subagent wins over peer resolution (bare name always wins).
+    const maybeAgentId =
+      registry?.get(input.to) ?? (input.to in tasks ? input.to : undefined)
+    if (maybeAgentId !== undefined && isLocalAgentTask(tasks[maybeAgentId])) {
+      return null
+    }
+    // Active same-session teammate wins over peer resolution.
+    const teamName = getTeamName(appStateNow?.teamContext)
+    const teamFile = teamName
+      ? await readTeamFileAsync(teamName).catch(() => null)
+      : null
+    const bareTeammate = resolveTeammateByBareName({
+      to: input.to,
+      teamName,
+      teamContextTeammates: appStateNow?.teamContext?.teammates,
+      teamFileMembers: teamFile?.members,
+      teamLeadName: TEAM_LEAD_NAME,
+    })
+    if (bareTeammate !== null) {
+      return null
+    }
+
+    const pins = appStateNow?.sendMessagePins ?? {}
+    const parsedRef = parseNameRef(input.to)
+    const pinKey = normalizeAgentName(parsedRef?.name ?? input.to)
+    const existingPin = Object.hasOwn(pins, pinKey) ? pins[pinKey] : undefined
+    const existingPinKind = classifySendMessagePin(existingPin)
+
+    if (!isPeerMessagingAllowedByPolicy()) {
+      // If pinned to a peer session, fail closed directly in checkPermissions.
+      if (existingPin !== undefined) {
+        return {
+          behavior: 'deny' as const,
+          message: PEER_MESSAGING_POLICY_DENIED_MESSAGE,
+          decisionReason: {
+            type: 'safetyCheck' as const,
+            reason:
+              'Peer messaging is disabled by organization policy (allow_mycelium)',
+            classifierApprovable: false,
+          },
+        }
+      }
+      return null
+    }
+
+    let sources = opts?.peerSources
+    if (!sources) {
+      /* eslint-disable @typescript-eslint/no-require-imports */
+      const udsClient =
+        require('src/utils/udsClient.js') as typeof import('src/utils/udsClient.js')
+      const bridgePeers =
+        require('src/bridge/peerSessions.js') as typeof import('src/bridge/peerSessions.js')
+      const cloudPeers =
+        require('src/utils/teleport/cloudPeerSessions.js') as typeof import('src/utils/teleport/cloudPeerSessions.js')
+      /* eslint-enable @typescript-eslint/no-require-imports */
+      sources = {
+        listUdsPeers: () => udsClient.listPeers(),
+        listBridgePeers: () => bridgePeers.listBridgePeers(),
+        listAccountBridgePeers: status =>
+          bridgePeers.listBridgePeerSessions(status),
+        listCloudPeers: () => cloudPeers.listCloudPeerSessions(),
+        listAllLiveSessions: () => udsClient.listAllLiveSessions(),
+      }
+    }
+
+    // During checkPermissions, inspect remote bridge candidates even when
+    // isolatePeerMachines is enabled so we can surface the unwaivable
+    // isolatePeerMachines consent prompt rather than letting bare names slip past.
+    const discovery = await discoverPeersForSend({
+      includeRemoteBridgePeers: true,
+      sources,
+      targetForLog: input.to,
+    })
+    if (discovery.blocked) {
+      return {
+        behavior: 'deny' as const,
+        message: discovery.message,
+        decisionReason: {
+          type: 'safetyCheck' as const,
+          reason:
+            'Peer messaging is disabled by organization policy (allow_mycelium)',
+          classifierApprovable: false,
+        },
+      }
+    }
+
+    const candidates = buildPeerCandidates({
+      udsPeers: discovery.udsPeers,
+      bridgePeers: discovery.bridgeList,
+      accountBridgePeers: discovery.accountBridge,
+    })
+    const resolved = resolvePeerByName({
+      to: input.to,
+      pins,
+      candidates,
+      localClaimed: localClaimedRemoteBodies(discovery.allLive),
+    })
+
+    if (
+      resolved.kind === 'ok' &&
+      resolved.candidate.kind === 'bridge-session'
+    ) {
+      const cand = resolved.candidate
+      if (isRemoteControlPeerUnreachableFromHere()) {
+        return {
+          behavior: 'deny' as const,
+          message: formatUnreachableElevatedRefusal(cand.name),
+          decisionReason: {
+            type: 'other' as const,
+            reason:
+              'target is an elevated-security session unreachable from a cloud session',
+          },
+        }
+      }
+      return buildCrossMachineBridgeAsk(
+        input,
+        `${cand.name} (${cand.address})`,
+        cand.id,
+      )
+    }
+
+    // If a pin explicitly targets a remote-control/cloud session that did not
+    // resolve locally (e.g. transient discovery lag), still gate with bridge ask.
+    if (
+      resolved.kind === 'not-found' &&
+      existingPin !== undefined &&
+      (existingPinKind === 'remote-control' || existingPinKind === 'cloud')
+    ) {
+      return buildCrossMachineBridgeAsk(
+        input,
+        `${existingPin.name} (bridge:${existingPin.id})`,
+        existingPin.id,
+      )
+    }
+  }
+
+  return null
+}
 
 type BridgePeerDropOutcome =
   | 'duplicate'
@@ -222,8 +809,10 @@ function classifyPeerDropOutcome(
     if (isUdsOutboundPacedError(err)) {
       return 'rate-limited'
     }
-  } catch {
-    // pacer helper optional
+  } catch (pacerErr) {
+    logForDebugging(
+      `[SendMessageTool] outbound pacer classification helper unavailable: ${errorMessage(pacerErr)}`,
+    )
   }
   const msg = typeof err === 'string' ? err : errorMessage(err)
   const lower = msg.toLowerCase()
@@ -260,8 +849,14 @@ function notifyBridgePeerMessageDropped(
       outcome,
       lane,
     })
-  } catch {
-    // bridge handle optional
+  } catch (notifyErr) {
+    logStructuredDeliveryFailure({
+      scope: lane === 'bridge' ? 'cross-host' : 'local',
+      route: lane === 'bridge' ? 'bridge' : 'uds',
+      target: from,
+      errorClass: 'drop_notify_failed',
+      detail: errorMessage(notifyErr),
+    })
   }
 }
 
@@ -1074,7 +1669,14 @@ async function maybeSubscribePeerIdle(opts: {
         ...(hit.features !== undefined ? { features: hit.features } : {}),
       }
     }
-  } catch {
+  } catch (registryErr) {
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'uds',
+      target: opts.to,
+      errorClass: 'peer_registry_unreadable',
+      detail: errorMessage(registryErr),
+    })
     peerRecord = null
   }
 
@@ -1138,8 +1740,15 @@ async function refuseIfObserverRecipient(
     if (meta?.isObserver === true) {
       return OBSERVER_RECIPIENT_REFUSE
     }
-  } catch {
+  } catch (metaErr) {
     // meta unreadable → refuse (cannot verify non-observer)
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'local-agent',
+      target: agentId,
+      errorClass: 'observer_metadata_unreadable',
+      detail: errorMessage(metaErr),
+    })
     return OBSERVER_RECIPIENT_REFUSE
   }
   return null
@@ -1308,6 +1917,13 @@ async function handleMessage(
   )
 
   if (msgId === undefined) {
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'mailbox',
+      target: recipientName,
+      errorClass: 'mailbox_write_failed',
+      detail: `writeToMailbox returned undefined for team=${teamName ?? 'default'}`,
+    })
     return {
       data: {
         success: false,
@@ -1397,6 +2013,13 @@ async function handleShutdownRequest(
 
   if (msgId === undefined) {
     removePendingShutdownRequest(requestId)
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'mailbox',
+      target: targetName,
+      errorClass: 'mailbox_write_failed',
+      detail: `shutdown_request writeToMailbox failed for requestId=${requestId}`,
+    })
     return {
       data: {
         success: false,
@@ -1517,6 +2140,15 @@ async function handleShutdownApproval(
     confirmMsgId === undefined
       ? "The confirmation could not be written to team-lead's inbox."
       : 'Sent confirmation to team-lead.'
+  if (confirmMsgId === undefined) {
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'mailbox',
+      target: TEAM_LEAD_NAME,
+      errorClass: 'mailbox_write_failed',
+      detail: `shutdown_approved confirmation write failed for requestId=${requestId} from=${agentName}`,
+    })
+  }
   const degraded =
     confirmMsgId === undefined
       ? ({ degradedClass: 'mailbox_write_failed' } as const)
@@ -1586,8 +2218,76 @@ async function handleShutdownRejection(
   requestId: string,
   reason: string,
 ): Promise<{ data: ResponseOutput }> {
+  /* eslint-disable @typescript-eslint/no-require-imports */
+  const { getTeammateContext } =
+    require('src/utils/teammateContext.js') as typeof import('src/utils/teammateContext.js')
+  /* eslint-enable @typescript-eslint/no-require-imports */
+  const teammateContext = getTeammateContext()
+  if (teammateContext === undefined && !getDynamicTeamContext()) {
+    throw new Error(
+      'Only a teammate can reject a shutdown request, and this session is not running as one. Nothing was sent.',
+    )
+  }
+
   const teamName = getTeamName()
+  const agentId = getAgentId()
   const agentName = getAgentName() || 'teammate'
+
+  // E-M2: Apply matching pending-request verification to handleShutdownRejection
+  // (parity with handleShutdownApproval) so forged or unknown requestIds are refused.
+  if (
+    (teammateContext !== undefined || getActiveLeadVerifyKey() !== undefined) &&
+    !hasPendingShutdownRequestForAddressee(
+      requestId,
+      teammateContext?.agentName ?? agentName,
+    )
+  ) {
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'mailbox',
+      target: TEAM_LEAD_NAME,
+      errorClass: 'shutdown_refused',
+      detail: `unverified shutdown rejection requestId=${requestId} agent=${teammateContext?.agentName ?? agentName}`,
+    })
+    return {
+      data: {
+        success: false,
+        message:
+          'No shutdown request with that ID from your team lead has reached this session, so nothing was sent. If your team lead asked you to shut down, reply with the requestId copied exactly from its message.',
+        request_id: requestId,
+        degradedClass: 'shutdown_refused',
+      },
+    }
+  }
+
+  if (teamName && agentId) {
+    const teamFile = await readTeamFileAsync(teamName)
+    const selfMember = teamFile?.members.find(m => m.agentId === agentId)
+    if (selfMember) {
+      const reqTsMatch = /^shutdown-(\d{10,20})@/.exec(requestId)
+      if (reqTsMatch?.[1]) {
+        const reqTsIso = new Date(Number(reqTsMatch[1])).toISOString()
+        if (await isShutdownFrameStale(teamName, agentId, reqTsIso)) {
+          logStructuredDeliveryFailure({
+            scope: 'local',
+            route: 'mailbox',
+            target: TEAM_LEAD_NAME,
+            errorClass: 'shutdown_refused',
+            detail: `stale shutdown rejection requestId=${requestId} agent=${agentId}`,
+          })
+          return {
+            data: {
+              success: false,
+              message:
+                'Ignoring stale shutdown request sent before this teammate joined. Nothing was sent.',
+              request_id: requestId,
+              degradedClass: 'shutdown_refused',
+            },
+          }
+        }
+      }
+    }
+  }
 
   const rejectedMessage = createShutdownRejectedMessage({
     requestId,
@@ -1607,6 +2307,13 @@ async function handleShutdownRejection(
   )
 
   if (msgId === undefined) {
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'mailbox',
+      target: TEAM_LEAD_NAME,
+      errorClass: 'mailbox_write_failed',
+      detail: `shutdown_rejected writeToMailbox failed for requestId=${requestId} from=${agentName}`,
+    })
     return {
       data: {
         success: false,
@@ -1751,10 +2458,18 @@ async function tryDeliverToLocalAgent(
         },
       }
     } catch (e) {
+      logStructuredDeliveryFailure({
+        scope: 'local',
+        route: 'local-agent',
+        target: to,
+        errorClass: 'local_agent_resume_failed',
+        detail: errorMessage(e),
+      })
       return {
         data: {
           success: false,
           message: `Agent "${to}" is stopped (${task.status}) and could not be resumed: ${errorMessage(e)}`,
+          errorClass: 'local_agent_resume_failed',
         },
       }
     }
@@ -1795,10 +2510,18 @@ async function tryDeliverToLocalAgent(
         },
       }
     } catch (e) {
+      logStructuredDeliveryFailure({
+        scope: 'local',
+        route: 'local-agent',
+        target: to,
+        errorClass: 'local_agent_evicted_resume_failed',
+        detail: errorMessage(e),
+      })
       return {
         data: {
           success: false,
           message: `Agent "${to}" is registered but has no transcript to resume. It may have been cleaned up. (${errorMessage(e)})`,
+          errorClass: 'local_agent_evicted_resume_failed',
         },
       }
     }
@@ -1865,6 +2588,13 @@ async function handlePlanApproval(
   )
 
   if (msgId === undefined) {
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'mailbox',
+      target: recipientName,
+      errorClass: 'mailbox_write_failed',
+      detail: `plan_approval writeToMailbox failed for requestId=${requestId}`,
+    })
     return {
       data: {
         success: false,
@@ -1920,6 +2650,13 @@ async function handlePlanRejection(
   )
 
   if (msgId === undefined) {
+    logStructuredDeliveryFailure({
+      scope: 'local',
+      route: 'mailbox',
+      target: recipientName,
+      errorClass: 'mailbox_write_failed',
+      detail: `plan_rejection writeToMailbox failed for requestId=${requestId}`,
+    })
     return {
       data: {
         success: false,
@@ -2065,42 +2802,33 @@ export const SendMessageTool = buildTool({
 function createSendMessageInstance(deps: ToolDeps) {
   return {
     async checkPermissions(input: Input) {
-      // Local safety (feature-gated OFF by default): bridge/LAN still ask.
-      // densable SEA core for SendMessage is only Pjs passthrough — no bridge/LAN.
-      if (feature('UDS_INBOX') && parseAddress(input.to).scheme === 'bridge') {
-        // densable: via==="remote-control" && H9b() → deny P9b (cloud → elevated RC).
-        if (isRemoteControlPeerUnreachableFromHere()) {
+      // E-H4: Enforce allow_mycelium, isolatePeerMachines, and cross-machine
+      // consent across BOTH explicit bridge:/tcp:/uds: addresses AND bare-name
+      // peer resolution (so bare names resolving to bridge-session NEVER bypass consent).
+      if (feature('UDS_INBOX')) {
+        const peerDecision = await evaluatePeerSendPermissions(input, deps, {
+          lanPipesEnabled: feature('LAN_PIPES') ? true : false,
+        })
+        if (peerDecision !== null) {
+          return peerDecision
+        }
+      } else if (
+        feature('LAN_PIPES') &&
+        parseAddress(input.to).scheme === 'tcp'
+      ) {
+        if (!isPeerMessagingAllowedByPolicy()) {
           return {
             behavior: 'deny' as const,
-            message: formatUnreachableElevatedRefusal(input.to),
+            message: PEER_MESSAGING_POLICY_DENIED_MESSAGE,
             decisionReason: {
-              type: 'other' as const,
+              type: 'safetyCheck' as const,
               reason:
-                'target is an elevated-security session unreachable from a cloud session',
+                'Peer messaging is disabled by organization policy (allow_mycelium)',
+              classifierApprovable: false,
             },
           }
         }
-        return {
-          behavior: 'ask' as const,
-          message: `Send a message to Remote Control session ${input.to}? It arrives as a user prompt on the receiving Claude (possibly another machine) via Anthropic's servers.`,
-          decisionReason: {
-            type: 'safetyCheck' as const,
-            reason:
-              'Cross-machine bridge message requires explicit user consent',
-            classifierApprovable: false,
-          },
-        }
-      }
-      if (feature('LAN_PIPES') && parseAddress(input.to).scheme === 'tcp') {
-        return {
-          behavior: 'ask' as const,
-          message: `Send a message to LAN peer ${input.to}? This connects directly over TCP to a machine on your local network.`,
-          decisionReason: {
-            type: 'safetyCheck' as const,
-            reason: 'Cross-machine LAN message requires explicit user consent',
-            classifierApprovable: false,
-          },
-        }
+        return buildCrossMachineTcpAsk(input, input.to)
       }
       // densable Pjs(mode): auto || (plan && isAutoModeActive) → classifier passthrough
       const mode = deps.permissions().mode
@@ -2431,6 +3159,21 @@ function createSendMessageInstance(deps: ToolDeps) {
             },
           }
         }
+        if (
+          pureIdleSubscribe &&
+          (addr.scheme === 'uds' ||
+            (addr.scheme === 'other' &&
+              input.to !== '*' &&
+              input.to !== MAIN_RECIPIENT))
+        ) {
+          const policyRefuse = refuseIfPeerMessagingPolicyDenied(
+            'local',
+            addr.scheme === 'uds' ? 'uds' : 'peer-discovery',
+            recipientForDisplay(input.to),
+            'allow_mycelium policy denied peer idle subscribe',
+          )
+          if (policyRefuse) return policyRefuse
+        }
         // Pure subscribe on explicit uds: — GTl first (QRw/eIw/R0m vs genuine subscribe).
         if (pureIdleSubscribe && addr.scheme === 'uds') {
           const gated = applyUdsBlankMessageGate(
@@ -2475,7 +3218,9 @@ function createSendMessageInstance(deps: ToolDeps) {
           /* eslint-enable @typescript-eslint/no-require-imports */
           const [udsPeers, bridgeList, allLive] = await Promise.all([
             udsClient.listPeers(),
-            bridgePeers.listBridgePeers(),
+            isIsolatePeerMachinesEnabled()
+              ? Promise.resolve([])
+              : bridgePeers.listBridgePeers(),
             udsClient.listAllLiveSessions(),
           ])
           const candidates = buildPeerCandidates({
@@ -2600,6 +3345,42 @@ function createSendMessageInstance(deps: ToolDeps) {
         // Explicit uds:/bridge:/tcp: schemes only here.
         // densable gIn bare-name / name [ref] peer resolve runs AFTER local_agent.
         if (addr.scheme === 'bridge') {
+          if (!isPeerMessagingAllowedByPolicy()) {
+            logStructuredDeliveryFailure({
+              scope: 'cross-host',
+              route: 'bridge',
+              target: input.to,
+              errorClass: 'policy_denied',
+              detail: 'allow_mycelium policy denied explicit bridge send',
+            })
+            return {
+              data: {
+                success: false,
+                message: PEER_MESSAGING_POLICY_DENIED_MESSAGE,
+                errorClass: 'policy_denied',
+              },
+            }
+          }
+          if (
+            isIsolatePeerMachinesEnabled() &&
+            !hasBridgeConsentForTarget(input, addr.target)
+          ) {
+            logStructuredDeliveryFailure({
+              scope: 'cross-host',
+              route: 'bridge',
+              target: input.to,
+              errorClass: 'isolate_peer_machines',
+              detail:
+                'explicit bridge send lacked isolatePeerMachines consent pin',
+            })
+            return {
+              data: {
+                success: false,
+                message: ISOLATE_PEER_MACHINES_CONSENT_REQUIRED_MESSAGE,
+                errorClass: 'isolate_peer_machines',
+              },
+            }
+          }
           // densable H9b/P9b — cloud session cannot reach elevated RC.
           if (isRemoteControlPeerUnreachableFromHere()) {
             return {
@@ -2678,6 +3459,13 @@ function createSendMessageInstance(deps: ToolDeps) {
           // address-string keys would pollute sendMessagePins and never match
           // ListAgents names (SEA: only two NKp call sites, both p.displayName).
           if (!result.ok) {
+            logStructuredDeliveryFailure({
+              scope: 'cross-host',
+              route: 'bridge',
+              target: input.to,
+              errorClass: 'cross_host_bridge_failed',
+              detail: result.error ?? 'unknown bridge error',
+            })
             if (!result.mayHaveArrived) {
               notifyBridgePeerMessageDropped(
                 input.to,
@@ -2689,6 +3477,7 @@ function createSendMessageInstance(deps: ToolDeps) {
               data: {
                 success: false,
                 message: formatInterClaudeSendFailure(input.to, result),
+                errorClass: 'cross_host_bridge_failed',
               },
             }
           }
@@ -2712,6 +3501,22 @@ function createSendMessageInstance(deps: ToolDeps) {
           }
         }
         if (addr.scheme === 'uds') {
+          if (!isPeerMessagingAllowedByPolicy()) {
+            logStructuredDeliveryFailure({
+              scope: 'local',
+              route: 'uds',
+              target: recipientForDisplay(input.to),
+              errorClass: 'policy_denied',
+              detail: 'allow_mycelium policy denied explicit UDS send',
+            })
+            return {
+              data: {
+                success: false,
+                message: PEER_MESSAGING_POLICY_DENIED_MESSAGE,
+                errorClass: 'policy_denied',
+              },
+            }
+          }
           if (typeof input.message === 'string') {
             const gated = applyUdsBlankMessageGate(
               input,
@@ -2826,6 +3631,18 @@ function createSendMessageInstance(deps: ToolDeps) {
             const { isUdsOutboundPacedError } =
               require('src/utils/udsOutboundPacer.js') as typeof import('src/utils/udsOutboundPacer.js')
             /* eslint-enable @typescript-eslint/no-require-imports */
+            const udsErrorClass = isUdsMessageTooLargeError(e)
+              ? 'message_too_large'
+              : isUdsOutboundPacedError(e)
+                ? e.errorClass
+                : 'local_uds_delivery_failed'
+            logStructuredDeliveryFailure({
+              scope: 'local',
+              route: 'uds',
+              target: recipient,
+              errorClass: udsErrorClass,
+              detail: errorMessage(e),
+            })
             return {
               data: {
                 success: false,
@@ -2834,16 +3651,47 @@ function createSendMessageInstance(deps: ToolDeps) {
                     ? `\nNothing was subscribed either (when a message rides along, the idle subscription is only made after that message is delivered).${idle.NOTIFY_WHEN_IDLE_NOT_DELIVERED_RETRY}`
                     : ''
                 }`,
-                ...(isUdsMessageTooLargeError(e)
-                  ? { errorClass: 'message_too_large' }
-                  : isUdsOutboundPacedError(e)
-                    ? { errorClass: e.errorClass }
-                    : {}),
+                errorClass: udsErrorClass,
               },
             }
           }
         }
         if (addr.scheme === 'tcp' && feature('LAN_PIPES')) {
+          if (!isPeerMessagingAllowedByPolicy()) {
+            logStructuredDeliveryFailure({
+              scope: 'cross-host',
+              route: 'tcp',
+              target: input.to,
+              errorClass: 'policy_denied',
+              detail: 'allow_mycelium policy denied TCP LAN send',
+            })
+            return {
+              data: {
+                success: false,
+                message: PEER_MESSAGING_POLICY_DENIED_MESSAGE,
+                errorClass: 'policy_denied',
+              },
+            }
+          }
+          if (
+            isIsolatePeerMachinesEnabled() &&
+            !hasBridgeConsentForTarget(input, `tcp:${addr.target}`)
+          ) {
+            logStructuredDeliveryFailure({
+              scope: 'cross-host',
+              route: 'tcp',
+              target: input.to,
+              errorClass: 'isolate_peer_machines',
+              detail: 'TCP LAN send lacked isolatePeerMachines consent pin',
+            })
+            return {
+              data: {
+                success: false,
+                message: ISOLATE_PEER_MACHINES_CONSENT_REQUIRED_MESSAGE,
+                errorClass: 'isolate_peer_machines',
+              },
+            }
+          }
           const { parseTcpTarget } =
             require('src/utils/peerAddress.js') as typeof import('src/utils/peerAddress.js')
           const { PipeClient } =
@@ -2854,6 +3702,7 @@ function createSendMessageInstance(deps: ToolDeps) {
               data: {
                 success: false,
                 message: `Invalid TCP target format: ${addr.target}. Expected host:port`,
+                errorClass: 'cross_host_tcp_invalid_target',
               },
             }
           }
@@ -2874,14 +3723,29 @@ function createSendMessageInstance(deps: ToolDeps) {
                 port: ep.port,
               })
             }
-          } catch {
+          } catch (beaconErr) {
             // beacon optional at tool-load; resolve fails closed below
+            logStructuredDeliveryFailure({
+              scope: 'cross-host',
+              route: 'tcp',
+              target: input.to,
+              errorClass: 'cross_host_tcp_beacon_failed',
+              detail: errorMessage(beaconErr),
+            })
           }
           if (!authToken) {
+            logStructuredDeliveryFailure({
+              scope: 'cross-host',
+              route: 'tcp',
+              target: `${ep.host}:${ep.port}`,
+              errorClass: 'cross_host_tcp_unauthenticated',
+              detail: 'no LAN peer advertised an auth token for this endpoint',
+            })
             return {
               data: {
                 success: false,
                 message: `Cannot send via TCP to ${ep.host}:${ep.port}: no LAN peer advertised an auth token for this endpoint (discover via /pipes or wait for beacon, then /attach). Host is matched case-insensitively with localhost↔127.0.0.1; hostname field also accepted.`,
+                errorClass: 'cross_host_tcp_unauthenticated',
               },
             }
           }
@@ -2912,10 +3776,18 @@ function createSendMessageInstance(deps: ToolDeps) {
               },
             }
           } catch (e) {
+            logStructuredDeliveryFailure({
+              scope: 'cross-host',
+              route: 'tcp',
+              target: input.to,
+              errorClass: 'cross_host_tcp_failed',
+              detail: errorMessage(e),
+            })
             return {
               data: {
                 success: false,
                 message: `Failed to send via TCP to ${input.to}: ${errorMessage(e)}`,
+                errorClass: 'cross_host_tcp_failed',
               },
             }
           }
@@ -2995,6 +3867,22 @@ function createSendMessageInstance(deps: ToolDeps) {
         if (typeof input.message === 'string') {
           localText = input.message
         } else if (input.message.type === 'plan_approval_response') {
+          // E-M2: Check team-lead authorization BEFORE routing plan_approval_response
+          // to tryDeliverToLocalAgent so teammates cannot spoof [Plan Approved]/[Plan Rejected].
+          const appStateForPlan = deps.getAppState()
+          const callerIsTeamLead = isTeamLead(appStateForPlan.teamContext)
+          const callerIsNonLead =
+            isTeammate() ||
+            getAgentContext()?.agentType === 'teammate' ||
+            deps.agentId !== undefined ||
+            (appStateForPlan.teamContext !== undefined && !callerIsTeamLead)
+          if (callerIsNonLead && !callerIsTeamLead) {
+            throw new Error(
+              input.message.approve
+                ? 'Only the team lead can approve plans. Teammates cannot approve their own or other plans.'
+                : 'Only the team lead can reject plans. Teammates cannot reject their own or other plans.',
+            )
+          }
           // Gold: local_agent gets Ejr text only. Mailbox tQg still inherits
           // leader mode (handlePlanApproval) — do not stamp selectedAgent here.
           localText = formatPlanApprovalForLocalAgent(
@@ -3059,6 +3947,23 @@ function createSendMessageInstance(deps: ToolDeps) {
           return delivered
         }
 
+        if (!isPeerMessagingAllowedByPolicy()) {
+          logStructuredDeliveryFailure({
+            scope: 'cross-host',
+            route: 'peer-discovery',
+            target: input.to,
+            errorClass: 'policy_denied',
+            detail: 'allow_mycelium policy denied bare-name peer send',
+          })
+          return {
+            data: {
+              success: false,
+              message: PEER_MESSAGING_POLICY_DENIED_MESSAGE,
+              errorClass: 'policy_denied',
+            },
+          }
+        }
+
         /* eslint-disable @typescript-eslint/no-require-imports */
         const udsClient =
           require('src/utils/udsClient.js') as typeof import('src/utils/udsClient.js')
@@ -3070,13 +3975,68 @@ function createSendMessageInstance(deps: ToolDeps) {
           require('src/utils/sessionListIncompleteCopy.js') as typeof import('src/utils/sessionListIncompleteCopy.js')
         /* eslint-enable @typescript-eslint/no-require-imports */
         const accountStatus = { failed: false, truncated: false }
+        const isolateRemotePeers =
+          isIsolatePeerMachinesEnabled() &&
+          getBridgeConsentPin(input) === undefined
         const [udsPeers, bridgeList, accountBridge, cloudList, allLive] =
           await Promise.all([
-            udsClient.listPeers(),
-            bridgePeers.listBridgePeers(),
-            bridgePeers.listBridgePeerSessions(accountStatus),
-            cloudPeers.listCloudPeerSessions(),
-            udsClient.listAllLiveSessions(),
+            udsClient.listPeers().catch(err => {
+              logStructuredDeliveryFailure({
+                scope: 'local',
+                route: 'peer-discovery',
+                target: input.to,
+                errorClass: 'local_uds_discovery_failed',
+                detail: errorMessage(err),
+              })
+              return []
+            }),
+            isolateRemotePeers
+              ? Promise.resolve([])
+              : bridgePeers.listBridgePeers().catch(err => {
+                  logStructuredDeliveryFailure({
+                    scope: 'cross-host',
+                    route: 'peer-discovery',
+                    target: input.to,
+                    errorClass: 'cross_host_bridge_discovery_failed',
+                    detail: errorMessage(err),
+                  })
+                  return []
+                }),
+            isolateRemotePeers
+              ? Promise.resolve([])
+              : bridgePeers.listBridgePeerSessions(accountStatus).catch(err => {
+                  accountStatus.failed = true
+                  logStructuredDeliveryFailure({
+                    scope: 'cross-host',
+                    route: 'peer-discovery',
+                    target: input.to,
+                    errorClass: 'cross_host_account_bridge_discovery_failed',
+                    detail: errorMessage(err),
+                  })
+                  return []
+                }),
+            isolateRemotePeers
+              ? Promise.resolve({ sessions: [], truncated: false })
+              : cloudPeers.listCloudPeerSessions().catch(err => {
+                  logStructuredDeliveryFailure({
+                    scope: 'cross-host',
+                    route: 'peer-discovery',
+                    target: input.to,
+                    errorClass: 'cross_host_cloud_discovery_failed',
+                    detail: errorMessage(err),
+                  })
+                  return { sessions: [], truncated: false }
+                }),
+            udsClient.listAllLiveSessions().catch(err => {
+              logStructuredDeliveryFailure({
+                scope: 'local',
+                route: 'peer-discovery',
+                target: input.to,
+                errorClass: 'local_live_sessions_failed',
+                detail: errorMessage(err),
+              })
+              return []
+            }),
           ])
         // densable Mhf / g(): searchTruncated = cloud.truncated || bridge.truncated
         const searchTruncated =
@@ -3157,6 +4117,31 @@ function createSendMessageInstance(deps: ToolDeps) {
           const cand = resolved.candidate
           const preview = input.summary || truncate(input.message, 50)
           if (cand.kind === 'bridge-session') {
+            // E-H4: NEVER dispatch a bare-name resolved bridge-session without
+            // an explicit cross-machine consent pin from checkPermissions (blocks
+            // bare-name consent bypass and TOCTOU peer swaps).
+            if (!hasBridgeConsentForTarget(input, cand.id)) {
+              const isolated = isIsolatePeerMachinesEnabled()
+              const errCls = isolated
+                ? 'isolate_peer_machines'
+                : 'cross_machine_consent_required'
+              logStructuredDeliveryFailure({
+                scope: 'cross-host',
+                route: 'bridge',
+                target: cand.name,
+                errorClass: errCls,
+                detail: `bare-name resolution to bridge-session ${cand.id} lacked consent pin`,
+              })
+              return {
+                data: {
+                  success: false,
+                  message: isolated
+                    ? ISOLATE_PEER_MACHINES_CONSENT_REQUIRED_MESSAGE
+                    : CROSS_MACHINE_BRIDGE_CONSENT_REQUIRED_MESSAGE,
+                  errorClass: errCls,
+                },
+              }
+            }
             // densable H9b/P9b — via remote-control from a cloud session.
             if (isRemoteControlPeerUnreachableFromHere()) {
               return {
@@ -3226,6 +4211,13 @@ function createSendMessageInstance(deps: ToolDeps) {
               },
             )
             if (!result.ok) {
+              logStructuredDeliveryFailure({
+                scope: 'cross-host',
+                route: 'bridge',
+                target: cand.name,
+                errorClass: 'cross_host_bridge_failed',
+                detail: result.error ?? 'unknown bridge error',
+              })
               if (!result.mayHaveArrived) {
                 notifyBridgePeerMessageDropped(
                   cand.name,
@@ -3240,6 +4232,7 @@ function createSendMessageInstance(deps: ToolDeps) {
                     cand.name,
                     result,
                   ),
+                  errorClass: 'cross_host_bridge_failed',
                 },
               }
             }
@@ -3399,15 +4392,23 @@ function createSendMessageInstance(deps: ToolDeps) {
             const { isUdsOutboundPacedError } =
               require('src/utils/udsOutboundPacer.js') as typeof import('src/utils/udsOutboundPacer.js')
             /* eslint-enable @typescript-eslint/no-require-imports */
+            const udsErrorClass = isUdsMessageTooLargeError(e)
+              ? 'message_too_large'
+              : isUdsOutboundPacedError(e)
+                ? e.errorClass
+                : 'local_uds_delivery_failed'
+            logStructuredDeliveryFailure({
+              scope: 'local',
+              route: 'uds',
+              target: cand.name,
+              errorClass: udsErrorClass,
+              detail: errorMessage(e),
+            })
             return {
               data: {
                 success: false,
                 message: `Failed to send to ${cand.name}: ${errorMessage(e)}`,
-                ...(isUdsMessageTooLargeError(e)
-                  ? { errorClass: 'message_too_large' }
-                  : isUdsOutboundPacedError(e)
-                    ? { errorClass: e.errorClass }
-                    : {}),
+                errorClass: udsErrorClass,
               },
             }
           }
@@ -3450,8 +4451,10 @@ function createSendMessageInstance(deps: ToolDeps) {
               isDesktop:
                 entrypoint === 'claude-desktop' || entrypoint === 'desktop',
             })
-          } catch {
-            // optional
+          } catch (rcNoteErr) {
+            logForDebugging(
+              `[SendMessageTool] buildRemoteControlOffNote unavailable: ${errorMessage(rcNoteErr)}`,
+            )
           }
           if (rcNote && typeof miss.data.message === 'string') {
             return {

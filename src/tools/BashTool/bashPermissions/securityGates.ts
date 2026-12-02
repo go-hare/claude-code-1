@@ -1,4 +1,4 @@
-import type { ToolPermissionContext } from 'src/Tool.js'
+import type { ToolPermissionContext, ToolUseContext } from 'src/Tool.js'
 import type {
   ParseForSecurityResult,
   SimpleCommand,
@@ -12,8 +12,18 @@ import {
 import { tryParseShellCommand } from 'src/utils/bash/shellQuote.js'
 import { resolve as resolvePath } from 'path'
 import { getCwd } from 'src/utils/cwd.js'
+import { AbortError } from 'src/utils/errors.js'
 import { expandTilde } from 'src/utils/permissions/pathValidation.js'
-import { isStdinCodeInterpreterArgv } from 'src/utils/permissions/outsideReads.js'
+import {
+  classifyBashCommand,
+  getBashPromptAskDescriptions,
+  getBashPromptDenyDescriptions,
+  isClassifierPermissionsEnabled,
+} from 'src/utils/permissions/bashClassifier.js'
+import {
+  isOutsideReadsBlockedReason,
+  isStdinCodeInterpreterArgv,
+} from 'src/utils/permissions/outsideReads.js'
 import type {
   PermissionDecisionReason,
   PermissionResult,
@@ -25,6 +35,7 @@ import {
   checkPathConstraints,
   validateOutputRedirections,
 } from '../pathValidation.js'
+import { commandWritesToGitInternalPaths } from '../readOnlyValidation.js'
 import { shouldUseSandbox } from '../shouldUseSandbox.js'
 import { BASH_TOOL_NAME } from '../toolName.js'
 import type { BashToolInput } from '../types.js'
@@ -37,7 +48,11 @@ import {
 import {
   argvTokensForDeny,
   commandHasAnyCd,
+  isNormalizedCdCommand,
+  isNormalizedGitCommand,
+  stripShellControlPrefixesForDeny,
   stripWrappersFromArgv,
+  suggestionForExactCommand,
 } from './wrapperStripping.js'
 import {
   bashToolCheckExactMatchPermission,
@@ -174,26 +189,129 @@ export function checkSandboxEnvAssignmentWhenAutoAllowOff(
   }
 }
 
+const SHELL_COMPOUND_OR_CONTROL_KEYWORDS = new Set([
+  'for',
+  'while',
+  'until',
+  'if',
+  'then',
+  'elif',
+  'else',
+  'fi',
+  'do',
+  'done',
+  'case',
+  'esac',
+  'select',
+  'coproc',
+  'function',
+  '!',
+  '{',
+  '}',
+  '[[',
+  '((',
+])
+
+const COMPOUND_GROUP_OPS = new Set(['(', ')', '<(', '>(', ';;', ';&', ';;&'])
+const COMMAND_SEP_OPS = new Set([';', '&&', '||', '|', '|&', '&'])
+const ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*\+?=.*$/
+
+/**
+ * Returns true when `command` uses shell compound statements, control flow,
+ * subshells, negation (`!`), or command/process substitution that cannot be
+ * reliably decomposed without a tree-sitter AST. Used to fail closed in
+ * `checkSandboxAutoAllow` when `astCommands` is unavailable.
+ */
+export function hasUnparsedCompoundOrControlSyntax(command: string): boolean {
+  const parsed = tryParseShellCommand(command)
+  if (!parsed.success) {
+    return true
+  }
+  const withoutSingleQuotes = command.replace(/'[^']*'/g, ' ')
+  if (/\$\(|`/.test(withoutSingleQuotes)) {
+    return true
+  }
+  let atCommandStart = true
+  for (const tok of parsed.tokens) {
+    if (typeof tok === 'object' && tok !== null && 'op' in tok) {
+      const op = String((tok as { op?: unknown }).op ?? '')
+      if (COMPOUND_GROUP_OPS.has(op)) {
+        return true
+      }
+      if (COMMAND_SEP_OPS.has(op)) {
+        atCommandStart = true
+      }
+      continue
+    }
+    if (typeof tok === 'string') {
+      if (atCommandStart) {
+        if (SHELL_COMPOUND_OR_CONTROL_KEYWORDS.has(tok)) {
+          return true
+        }
+        if (tok === 'time' || ENV_ASSIGN_TOKEN_RE.test(tok)) {
+          continue
+        }
+        atCommandStart = false
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Returns true when an `'ask'` decision represents an explicit rule, safety
+ * check, outside-reads fence, or non-working-dir security prompt that sandbox
+ * auto-allow MUST NEVER override.
+ */
+export function isNonSandboxOverridableAsk(
+  decision: PermissionResult | null | undefined,
+): boolean {
+  if (!decision || decision.behavior !== 'ask') return false
+  const reason = decision.decisionReason
+  if (!reason) return false
+  return (
+    reason.type === 'rule' ||
+    reason.type === 'safetyCheck' ||
+    reason.type === 'other' ||
+    isOutsideReadsBlockedReason(reason)
+  )
+}
+
+export function hasNonSandboxOverridableAsk(
+  subcommandDecisions: readonly PermissionResult[],
+  trackedCwdDecision: PermissionResult | null,
+  pathResult: PermissionResult,
+): boolean {
+  return (
+    isNonSandboxOverridableAsk(trackedCwdDecision) ||
+    isNonSandboxOverridableAsk(pathResult) ||
+    subcommandDecisions.some(d => isNonSandboxOverridableAsk(d))
+  )
+}
+
 /**
  * Checks if a command should be auto-allowed when sandboxed.
  * Returns early if there are explicit deny/ask rules that should be respected.
  *
- * NOTE: This function should only be called when sandboxing and auto-allow are enabled.
- *
- * @param input - The bash tool input
- * @param toolPermissionContext - The permission context
- * @returns PermissionResult with:
- *   - deny/ask if explicit rule exists (exact or prefix)
- *   - allow if no explicit rules (sandbox auto-allow applies)
- *   - passthrough should not occur since we're in auto-allow mode
+ * Evaluates against AST-extracted `astCommands` when available, and fails
+ * closed on compound/control-flow/subshell/negation commands when AST is
+ * unavailable so `for`/`if`/`!`/subshells can never bypass deny or ask rules.
  */
 export function checkSandboxAutoAllow(
   input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
+  astCommands?: readonly SimpleCommand[],
 ): PermissionResult {
   const command = input.command.trim()
 
-  // Check for explicit deny/ask rules on the full command (exact + prefix)
+  // Check for explicit exact + prefix deny/ask rules on the full command
+  const fullExact = bashToolCheckExactMatchPermission(
+    input,
+    toolPermissionContext,
+  )
+  if (fullExact.behavior === 'deny') {
+    return fullExact
+  }
   const { matchingDenyRules, matchingAskRules } = matchingRulesForInput(
     input,
     toolPermissionContext,
@@ -212,50 +330,79 @@ export function checkSandboxAutoAllow(
     }
   }
 
-  // SECURITY: For compound commands, check each subcommand against deny/ask
-  // rules. Prefix rules like Bash(rm:*) won't match the full compound command
-  // (e.g., "echo hello && rm -rf /" doesn't start with "rm"), so we must
-  // check each subcommand individually.
-  // IMPORTANT: Subcommand deny checks must run BEFORE full-command ask returns.
-  // Otherwise a wildcard ask rule matching the full command (e.g., Bash(*echo*))
-  // would return 'ask' before a prefix deny rule on a subcommand (e.g., Bash(rm:*))
-  // gets checked, downgrading a deny to an ask.
-  const subcommands = splitCommand(command)
-  if (subcommands.length > 1) {
-    let firstAskRule: PermissionRule | undefined
-    for (const sub of subcommands) {
-      const subResult = matchingRulesForInput(
-        { command: sub },
-        toolPermissionContext,
-        'prefix',
-      )
-      // Deny takes priority — return immediately
-      if (subResult.matchingDenyRules[0] !== undefined) {
-        return {
-          behavior: 'deny',
-          message: `Permission to use ${BASH_TOOL_NAME} with command ${command} has been denied.`,
-          decisionReason: {
-            type: 'rule',
-            rule: subResult.matchingDenyRules[0],
-          },
-        }
-      }
-      // Stash first ask match; don't return yet (deny across all subs takes priority)
-      firstAskRule ??= subResult.matchingAskRules[0]
-    }
-    if (firstAskRule) {
+  // SECURITY: Check EVERY subcommand (including single-command AST spans such
+  // as `! curl ...` or `for i in 1; do curl ...; done` where `astCommands` has
+  // length 1 but differs from the full command!) against deny/ask rules BEFORE
+  // any ask returns so deny across all subcommands always beats ask.
+  const subcommandItems: Array<{ text: string; astCommand?: SimpleCommand }> =
+    astCommands !== undefined
+      ? astCommands.map(cmd => ({ text: cmd.text, astCommand: cmd }))
+      : splitCommand(command).flatMap(sub => {
+          const stripped = stripShellControlPrefixesForDeny(sub)
+          return stripped && stripped !== sub
+            ? [{ text: sub }, { text: stripped }]
+            : [{ text: sub }]
+        })
+
+  let firstAskRule: PermissionRule | undefined
+  for (const item of subcommandItems) {
+    const subInput = { command: item.text }
+    const subExact = bashToolCheckExactMatchPermission(
+      subInput,
+      toolPermissionContext,
+      item.astCommand,
+    )
+    if (subExact.behavior === 'deny') {
       return {
-        behavior: 'ask',
-        message: createPermissionRequestMessage(BASH_TOOL_NAME),
+        behavior: 'deny',
+        message: `Permission to use ${BASH_TOOL_NAME} with command ${command} has been denied.`,
+        decisionReason: subExact.decisionReason,
+      }
+    }
+    const subResult = matchingRulesForInput(
+      subInput,
+      toolPermissionContext,
+      'prefix',
+      { astCommand: item.astCommand },
+    )
+    // Deny takes priority — return immediately
+    if (subResult.matchingDenyRules[0] !== undefined) {
+      return {
+        behavior: 'deny',
+        message: `Permission to use ${BASH_TOOL_NAME} with command ${command} has been denied.`,
         decisionReason: {
           type: 'rule',
-          rule: firstAskRule,
+          rule: subResult.matchingDenyRules[0],
         },
       }
+    }
+    // Stash first ask match; don't return yet (deny across all subs takes priority)
+    if (!firstAskRule) {
+      if (
+        subExact.behavior === 'ask' &&
+        subExact.decisionReason?.type === 'rule'
+      ) {
+        firstAskRule = subExact.decisionReason.rule
+      } else {
+        firstAskRule = subResult.matchingAskRules[0]
+      }
+    }
+  }
+  if (firstAskRule) {
+    return {
+      behavior: 'ask',
+      message: createPermissionRequestMessage(BASH_TOOL_NAME),
+      decisionReason: {
+        type: 'rule',
+        rule: firstAskRule,
+      },
     }
   }
 
   // Full-command ask check (after all deny sources have been exhausted)
+  if (fullExact.behavior === 'ask') {
+    return fullExact
+  }
   if (matchingAskRules[0] !== undefined) {
     return {
       behavior: 'ask',
@@ -266,13 +413,29 @@ export function checkSandboxAutoAllow(
       },
     }
   }
+
+  // Fail closed when AST is unavailable and command contains compound
+  // statements, control flow, subshells, negation, or substitutions.
+  if (
+    astCommands === undefined &&
+    hasUnparsedCompoundOrControlSyntax(command)
+  ) {
+    return {
+      behavior: 'passthrough',
+      message:
+        'Compound or control-flow command cannot be sandbox auto-allowed without AST analysis',
+    }
+  }
+
   // Official 2.1.326 #306/#231 (`Lpt` @295803007): never sandbox-auto-allow
   // commands with unsafe env-var prefixes, `+=` appends, non-allowlisted bare
   // env assignments, or `/dev/tcp`/`/dev/udp` redirects.
   const sandboxBareAssignNames = extractBareEnvAssignmentNames(command)
   if (
     hasUnsafeBareEnvAssignment(sandboxBareAssignNames, true) ||
-    subcommands.some(sub => hasUnsafeEnvVarPrefix(sub)) ||
+    subcommandItems.some(item =>
+      hasUnsafeEnvVarPrefix(item.text, item.astCommand),
+    ) ||
     /\/dev\/(?:tcp|udp)\//.test(command)
   ) {
     return {
@@ -283,7 +446,6 @@ export function checkSandboxAutoAllow(
   }
 
   // No explicit rules, so auto-allow with sandbox
-
   return {
     behavior: 'allow',
     updatedInput: input,
@@ -292,6 +454,121 @@ export function checkSandboxAutoAllow(
       reason: 'Auto-allowed with sandbox (autoAllowBashIfSandboxed enabled)',
     },
   }
+}
+
+/**
+ * Evaluate sandbox auto-allow for a plain unquoted heredoc AST (`#73`),
+ * ensuring prompt deny/ask rules, path constraints (`Read`/`Edit` deny &
+ * `safetyCheck`), `cd+git`, and AST-extracted subcommand deny/ask rules all
+ * execute before returning `allow`.
+ */
+export async function checkPlainHeredocSandboxAutoAllow(
+  input: BashToolInput,
+  context: ToolUseContext,
+  astCommands: readonly SimpleCommand[],
+  skipPromptClassifier: boolean,
+): Promise<PermissionResult> {
+  const toolPermissionContext = context.getAppState().toolPermissionContext
+  const astRedirects = astCommands.flatMap(c => c.redirects)
+  const subTexts = astCommands.map(c => c.text)
+  const cdCount = subTexts.filter(cmd => isNormalizedCdCommand(cmd)).length
+  const compoundCommandHasCd = cdCount > 0
+  const hasGit = subTexts.some(cmd => isNormalizedGitCommand(cmd.trim()))
+
+  const pathResult = checkPathConstraints(
+    input,
+    getCwd(),
+    toolPermissionContext,
+    compoundCommandHasCd,
+    astRedirects,
+    [...astCommands],
+  )
+  if (pathResult.behavior === 'deny') {
+    return pathResult
+  }
+
+  const sandboxResult = checkSandboxAutoAllow(
+    input,
+    toolPermissionContext,
+    astCommands,
+  )
+  if (sandboxResult.behavior === 'deny') {
+    return sandboxResult
+  }
+
+  if (isClassifierPermissionsEnabled() && !skipPromptClassifier) {
+    const denyDescriptions = getBashPromptDenyDescriptions(
+      toolPermissionContext,
+    )
+    const askDescriptions = getBashPromptAskDescriptions(toolPermissionContext)
+    if (denyDescriptions.length > 0 || askDescriptions.length > 0) {
+      const [denyResult, askResult] = await Promise.all([
+        denyDescriptions.length > 0
+          ? classifyBashCommand(
+              input.command,
+              getCwd(),
+              denyDescriptions,
+              'deny',
+              context.abortController.signal,
+              context.options.isNonInteractiveSession,
+            )
+          : null,
+        askDescriptions.length > 0
+          ? classifyBashCommand(
+              input.command,
+              getCwd(),
+              askDescriptions,
+              'ask',
+              context.abortController.signal,
+              context.options.isNonInteractiveSession,
+            )
+          : null,
+      ])
+      if (context.abortController.signal.aborted) {
+        throw new AbortError()
+      }
+      if (denyResult?.matches && denyResult.confidence === 'high') {
+        return {
+          behavior: 'deny',
+          message: `Denied by Bash prompt rule: "${denyResult.matchedDescription}"`,
+          decisionReason: {
+            type: 'other',
+            reason: `Denied by Bash prompt rule: "${denyResult.matchedDescription}"`,
+          },
+        }
+      }
+      if (askResult?.matches && askResult.confidence === 'high') {
+        return {
+          behavior: 'ask',
+          message: createPermissionRequestMessage(BASH_TOOL_NAME),
+          decisionReason: {
+            type: 'other',
+            reason: `Required by Bash prompt rule: "${askResult.matchedDescription}"`,
+            bashMissKind: 'prompt-ask-rule',
+          },
+          suggestions: suggestionForExactCommand(input.command),
+        }
+      }
+    }
+  }
+
+  if (sandboxResult.behavior !== 'allow') {
+    return sandboxResult
+  }
+  if (isNonSandboxOverridableAsk(pathResult)) {
+    return pathResult
+  }
+  if (
+    cdCount > 1 ||
+    (hasGit &&
+      (compoundCommandHasCd || commandWritesToGitInternalPaths(input.command)))
+  ) {
+    return {
+      behavior: 'passthrough',
+      message: 'Heredoc compound cd/git requires explicit approval',
+    }
+  }
+  return sandboxResult
 }
 
 /**
@@ -317,16 +594,144 @@ export function filterCdCwdSubcommands(
   return { subcommands, astCommandsByIdx }
 }
 
+function collectSubcommandCandidatesForDeny(
+  command: string,
+  astRoot?: Node | null,
+): string[] {
+  const candidates = new Set<string>()
+  const addSub = (raw: string): void => {
+    const trimmed = raw.trim()
+    if (!trimmed) return
+    candidates.add(trimmed)
+    const stripped = stripShellControlPrefixesForDeny(trimmed)
+    if (stripped) candidates.add(stripped)
+  }
+
+  if (astRoot) {
+    const stack: Node[] = [astRoot]
+    while (stack.length > 0) {
+      const node = stack.pop()!
+      if (node.type === 'command') {
+        addSub(node.text)
+      }
+      for (const ch of node.children) {
+        if (ch) stack.push(ch)
+      }
+    }
+  }
+
+  for (const sub of splitCommand(command)) {
+    addSub(sub)
+  }
+
+  // Also scan simple inline command substitutions `$(...)` and `` `...` `` so
+  // deny rules on inner commands still fire when AST is unavailable.
+  for (const match of command.matchAll(/\$\(([^()]+)\)/g)) {
+    if (match[1]) {
+      for (const sub of splitCommand(match[1])) {
+        addSub(sub)
+      }
+    }
+  }
+  for (const match of command.matchAll(/`([^`]+)`/g)) {
+    if (match[1]) {
+      for (const sub of splitCommand(match[1])) {
+        addSub(sub)
+      }
+    }
+  }
+
+  return Array.from(candidates)
+}
+
+function checkSubcommandsDenyOnly(
+  input: BashToolInput,
+  toolPermissionContext: ToolPermissionContext,
+  astRoot?: Node | null,
+): PermissionResult | null {
+  for (const sub of collectSubcommandCandidatesForDeny(
+    input.command,
+    astRoot,
+  )) {
+    const subInput = { ...input, command: sub }
+    const subExact = bashToolCheckExactMatchPermission(
+      subInput,
+      toolPermissionContext,
+    )
+    if (subExact.behavior === 'deny') {
+      return {
+        behavior: 'deny',
+        message: `Permission to use ${BASH_TOOL_NAME} with command ${input.command} has been denied.`,
+        decisionReason: subExact.decisionReason,
+      }
+    }
+    const subDeny = matchingRulesForInput(
+      subInput,
+      toolPermissionContext,
+      'prefix',
+    ).matchingDenyRules[0]
+    if (subDeny !== undefined) {
+      return {
+        behavior: 'deny',
+        message: `Permission to use ${BASH_TOOL_NAME} with command ${input.command} has been denied.`,
+        decisionReason: { type: 'rule', rule: subDeny },
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Enforce full-command, subcommand, and path-constraint `deny` rules BEFORE
+ * any early `ask` gate (`emptyVarRm`, `shellDashC`, `eutPeel`, `awk`,
+ * legacy misparsing, or fanout cap) so `deny` always wins over `ask`.
+ */
+export function checkPreGateDenyRules(
+  input: BashToolInput,
+  toolPermissionContext: ToolPermissionContext,
+): PermissionResult | null {
+  const exactMatchResult = bashToolCheckExactMatchPermission(
+    input,
+    toolPermissionContext,
+  )
+  if (exactMatchResult.behavior === 'deny') {
+    return exactMatchResult
+  }
+  const fullDeny = matchingRulesForInput(input, toolPermissionContext, 'prefix')
+    .matchingDenyRules[0]
+  if (fullDeny !== undefined) {
+    return {
+      behavior: 'deny',
+      message: `Permission to use ${BASH_TOOL_NAME} with command ${input.command} has been denied.`,
+      decisionReason: { type: 'rule', rule: fullDeny },
+    }
+  }
+  const subDeny = checkSubcommandsDenyOnly(input, toolPermissionContext)
+  if (subDeny !== null) {
+    return subDeny
+  }
+  const pathResult = checkPathConstraints(
+    input,
+    getCwd(),
+    toolPermissionContext,
+    commandHasAnyCd(input.command),
+  )
+  if (pathResult.behavior === 'deny') {
+    return pathResult
+  }
+  return null
+}
+
 /**
  * Early-exit deny enforcement for the AST too-complex and checkSemantics
- * paths. Returns the exact-match result if non-passthrough (deny/ask/allow),
- * then checks prefix/wildcard deny rules. Returns null if neither matched,
- * meaning the caller should fall through to ask. Extracted to keep
- * bashToolHasPermission under Bun's feature() DCE complexity threshold.
+ * paths. Checks exact-match deny, full-command prefix/wildcard deny,
+ * subcommand deny (from AST `command` nodes and split/control-flow-stripped
+ * subcommands), and redirect deny BEFORE honoring any exact-match ask/allow.
  */
 export function checkEarlyExitDeny(
   input: BashToolInput,
   toolPermissionContext: ToolPermissionContext,
+  astRoot?: Node | null,
 ): PermissionResult | null {
   const exactMatchResult = bashToolCheckExactMatchPermission(
     input,
@@ -346,6 +751,22 @@ export function checkEarlyExitDeny(
       message: `Permission to use ${BASH_TOOL_NAME} with command ${input.command} has been denied.`,
       decisionReason: { type: 'rule', rule: denyMatch },
     }
+  }
+  const subDeny = checkSubcommandsDenyOnly(
+    input,
+    toolPermissionContext,
+    astRoot,
+  )
+  if (subDeny !== null) {
+    return subDeny
+  }
+  const redirectDeny = checkTooComplexRedirectDeny(
+    astRoot ?? null,
+    input.command,
+    toolPermissionContext,
+  )
+  if (redirectDeny !== null) {
+    return redirectDeny
   }
   if (exactMatchResult.behavior !== 'passthrough') {
     return exactMatchResult

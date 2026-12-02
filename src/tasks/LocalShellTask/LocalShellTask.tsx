@@ -24,6 +24,7 @@ import type { LocalShellSpawnInput, SetAppState, Task, TaskContext, TaskHandle }
 import { createTaskStateBase } from '../../Task.js';
 import type { AgentId } from '../../types/ids.js';
 import { registerCleanup } from '../../utils/cleanupRegistry.js';
+import { isDisklessActive } from '../../utils/disklessGuards.js';
 import { tailFile } from '../../utils/fsOperations.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { logError } from '../../utils/log.js';
@@ -223,6 +224,15 @@ export function looksLikePrompt(tail: string): boolean {
   return PROMPT_PATTERNS.some(p => p.test(lastLine));
 }
 
+function safeShellTaskOutputPath(taskId: string): string {
+  if (isDisklessActive()) return '';
+  try {
+    return getTaskOutputPath(taskId);
+  } catch {
+    return '';
+  }
+}
+
 // Output-side analog of peekForStdinData (utils/process.ts): fire a one-shot
 // notification if output stops growing and the tail looks like a prompt.
 function startStallWatchdog(
@@ -232,9 +242,10 @@ function startStallWatchdog(
   toolUseId?: string,
   agentId?: AgentId,
 ): () => void {
-  if (kind === 'monitor') return () => {};
+  if (kind === 'monitor' || isDisklessActive()) return () => {};
   const capturedAls = captureCurrentShellAls();
-  const outputPath = getTaskOutputPath(taskId);
+  const outputPath = safeShellTaskOutputPath(taskId);
+  if (!outputPath) return () => {};
   let lastSize = 0;
   let lastGrowth = Date.now();
   let cancelled = false;
@@ -508,11 +519,11 @@ function evaluateQuietCheckinTick(
     .filter(item => item !== candidate)
     .map(
       item =>
-        `\n- ${item.watch.taskId} "${escapeXml(truncateNotificationSummary(item.watch.description))}": no new output for ${formatQuietDuration(now - item.watch.lastOutputAt)}, output file ${getTaskOutputPath(item.watch.taskId)}`,
+        `\n- ${item.watch.taskId} "${escapeXml(truncateNotificationSummary(item.watch.description))}": no new output for ${formatQuietDuration(now - item.watch.lastOutputAt)}, output file ${safeShellTaskOutputPath(item.watch.taskId)}`,
     )
     .join('');
   const nextWaitMs = thresholdMs * 2 ** Math.min(owner.checkins + 1, QUIET_CHECKIN_MAX_BACKOFF_EXP);
-  const outputPath = getTaskOutputPath(watch.taskId);
+  const outputPath = safeShellTaskOutputPath(watch.taskId);
   const toolUseIdLine = watch.toolUseId
     ? `\n<${TOOL_USE_ID_TAG}>${escapeXml(watch.toolUseId)}</${TOOL_USE_ID_TAG}>`
     : '';
@@ -973,16 +984,24 @@ export async function enqueueShellNotification(
   let monitorOutputBytes: number | undefined;
   if (feature('MONITOR_TOOL')) {
     if (kind === 'monitor' && status === 'completed') {
-      monitorOutputBytes = await getTaskOutputSize(taskId);
+      try {
+        monitorOutputBytes = await getTaskOutputSize(taskId);
+      } catch (err) {
+        logError(err);
+      }
     }
   }
-  const snapshotOutput =
-    kind !== 'monitor' && isBashTaskGetDeliveryEnabled() && !claimedTask?.isAdopted && status !== 'killed'
-      ? await readBashTaskSnapshotOutput(taskId)
-      : undefined;
+  let snapshotOutput: Awaited<ReturnType<typeof readBashTaskSnapshotOutput>> | undefined;
+  if (kind !== 'monitor' && isBashTaskGetDeliveryEnabled() && !claimedTask?.isAdopted && status !== 'killed') {
+    try {
+      snapshotOutput = await readBashTaskSnapshotOutput(taskId);
+    } catch (err) {
+      logError(err);
+    }
+  }
 
   // Official ADt: if(!u?.isAdopted) RW(`[exited with code ${r??"unknown"}]`)
-  if (shouldAppendLocalShellExitFooter(claimedTask)) {
+  if (shouldAppendLocalShellExitFooter(claimedTask) && !isDisklessActive()) {
     appendTaskOutput(taskId, formatLocalShellExitFooter(status, exitCode));
   }
 
@@ -998,7 +1017,14 @@ export async function enqueueShellNotification(
     const exitSuffix = exitCode !== undefined ? ` (exit ${exitCode})` : '';
     switch (status) {
       case 'completed': {
-        const outputBytes = monitorOutputBytes ?? (await getTaskOutputSize(taskId));
+        let outputBytes = monitorOutputBytes;
+        if (outputBytes === undefined) {
+          try {
+            outputBytes = await getTaskOutputSize(taskId);
+          } catch (err) {
+            logError(err);
+          }
+        }
         summary =
           outputBytes === 0
             ? `Monitor "${description}" ended without producing output${exitSuffix}`
@@ -1026,7 +1052,7 @@ export async function enqueueShellNotification(
     }
   }
 
-  const outputPath = getTaskOutputPath(taskId);
+  const outputPath = safeShellTaskOutputPath(taskId);
   const toolUseIdLine = toolUseId ? `\n<${TOOL_USE_ID_TAG}>${escapeXml(toolUseId)}</${TOOL_USE_ID_TAG}>` : '';
   const stopNoteLine = stopCause ? `\n<${NOTE_TAG}>${escapeXml(STOP_CAUSE_LONG[stopCause])}</${NOTE_TAG}>` : '';
   const message = `<${TASK_NOTIFICATION_TAG}>
@@ -1142,6 +1168,8 @@ export async function spawnShellTask(
   const { taskOutput } = shellCommand;
   const taskId = taskOutput.taskId;
 
+  const taskBase = createTaskStateBase(taskId, 'local_bash', description, toolUseId);
+
   const unregisterCleanup = registerCleanup(async () => {
     withCapturedShellAls(capturedAls, () => {
       killTask(taskId, registry);
@@ -1149,7 +1177,7 @@ export async function spawnShellTask(
   });
 
   const taskState: LocalShellTaskState = {
-    ...createTaskStateBase(taskId, 'local_bash', description, toolUseId),
+    ...taskBase,
     type: 'local_bash',
     status: 'running',
     command,
@@ -1170,80 +1198,137 @@ export async function spawnShellTask(
   // densable Ovu: Gge(agentId, bash|monitor:id) after register; dispose = tB
   const releaseShellKeepalive = attachShellKeepalive(taskId, agentId, kind, registry);
 
-  // Official $xu — main-thread bg shells only (not monitor / not agent-scoped)
-  const disposePressureReap = installShellPressureReap(taskId, description, registry, toolUseId, kind, agentId);
+  let disposePressureReap: () => void = () => {};
+  let disposeDeadline: (finalStatus?: 'completed' | 'failed' | 'killed') => void = () => {};
+  let cancelStallWatchdog: () => void = () => {};
+  let disposeQuietCheckin: () => void = () => {};
+  try {
+    // Official $xu — main-thread bg shells only (not monitor / not agent-scoped)
+    disposePressureReap = installShellPressureReap(taskId, description, registry, toolUseId, kind, agentId);
 
-  // Data flows through TaskOutput automatically — no stream listeners needed.
-  // Just transition to backgrounded state so the process keeps running.
-  // densable Ppt: background(u, { capMs: kind !== 'monitor' ? fkd(agentId) : void 0 })
-  shellCommand.background(taskId, {
-    capMs: kind !== 'monitor' ? resolveSubagentBgShellCapMs(agentId) : undefined,
-  });
+    // Data flows through TaskOutput automatically — no stream listeners needed.
+    // Just transition to backgrounded state so the process keeps running.
+    // densable Ppt: background(u, { capMs: kind !== 'monitor' ? fkd(agentId) : void 0 })
+    shellCommand.background(taskId, {
+      capMs: kind !== 'monitor' ? resolveSubagentBgShellCapMs(agentId) : undefined,
+    });
 
-  // densable xmn: h9n(timeout) timer; monitor skips.
-  const disposeDeadline =
-    kind !== 'monitor'
-      ? installBackgroundDeadline(taskId, description, registry, toolUseId, kind, agentId, timeout)
-      : () => {};
+    // densable xmn: h9n(timeout) timer; monitor skips.
+    disposeDeadline =
+      kind !== 'monitor'
+        ? installBackgroundDeadline(taskId, description, registry, toolUseId, kind, agentId, timeout)
+        : () => {};
 
-  const cancelStallWatchdog = startStallWatchdog(taskId, description, kind, toolUseId, agentId);
-  const disposeQuietCheckin = startQuietCheckin({
-    taskId,
-    description,
-    taskRegistry: registry,
-    toolUseId,
-    kind,
-    agentId,
-  });
+    cancelStallWatchdog = startStallWatchdog(taskId, description, kind, toolUseId, agentId);
+    disposeQuietCheckin = startQuietCheckin({
+      taskId,
+      description,
+      taskRegistry: registry,
+      toolUseId,
+      kind,
+      agentId,
+    });
+  } catch (setupErr) {
+    cancelStallWatchdog();
+    disposeQuietCheckin();
+    disposePressureReap();
+    disposeDeadline('killed');
+    releaseShellKeepalive();
+    unregisterCleanup();
+    throw setupErr;
+  }
 
-  const settled = shellCommand.result.then(result =>
-    withCapturedShellAls(capturedAls, async () => {
-      cancelStallWatchdog();
-      disposeQuietCheckin();
-      disposePressureReap();
-      await flushAndCleanup(shellCommand);
-      let wasKilled = false;
-      let settledExit = interpretShellExitResult(result, shell !== undefined ? { shell, command } : undefined);
+  const settled = shellCommand.result.then(
+    result =>
+      withCapturedShellAls(capturedAls, async () => {
+        let finalStatus: 'completed' | 'failed' | 'killed' = 'failed';
+        let cleanupFn: (() => void) | undefined = unregisterCleanup;
+        try {
+          cancelStallWatchdog();
+          disposeQuietCheckin();
+          disposePressureReap();
+          await flushAndCleanup(shellCommand);
+          let wasKilled = false;
+          let settledExit = interpretShellExitResult(result, shell !== undefined ? { shell, command } : undefined);
 
-      updateTaskState<LocalShellTaskState>(taskId, setAppState, task => {
-        if (task.status === 'killed') {
-          wasKilled = true;
-          return task;
+          updateTaskState<LocalShellTaskState>(taskId, setAppState, task => {
+            if (task.status === 'killed') {
+              wasKilled = true;
+              cleanupFn = task.unregisterCleanup ?? cleanupFn;
+              return task;
+            }
+            settledExit = interpretShellExitResult(result, task);
+            cleanupFn = task.unregisterCleanup ?? cleanupFn;
+
+            return {
+              ...task,
+              status: settledExit.status,
+              result: { code: result.code, interrupted: result.interrupted },
+              shellCommand: null,
+              unregisterCleanup: undefined,
+              endTime: Date.now(),
+            };
+          });
+
+          finalStatus = wasKilled ? 'killed' : settledExit.status;
+          const terminalNotification = await enqueueShellNotification(
+            taskId,
+            description,
+            finalStatus,
+            result.code,
+            registry,
+            toolUseId,
+            kind,
+            agentId,
+            wasKilled && result.killedByBackgroundCap ? 'deadline' : undefined,
+            wasKilled ? undefined : settledExit.exitNote,
+            capturedAls,
+          );
+          return { terminalNotification };
+        } catch (err) {
+          logError(err);
+          return { terminalNotification: undefined };
+        } finally {
+          cancelStallWatchdog();
+          disposeQuietCheckin();
+          disposePressureReap();
+          cleanupFn?.();
+          // densable bXi: l?.() releaseBgCap after notify (tB bash|monitor:id)
+          releaseShellKeepalive();
+          disposeDeadline(finalStatus);
+          void evictTaskOutput(taskId);
         }
-        settledExit = interpretShellExitResult(result, task);
-
-        return {
-          ...task,
-          status: settledExit.status,
-          result: { code: result.code, interrupted: result.interrupted },
-          shellCommand: null,
-          unregisterCleanup: undefined,
-          endTime: Date.now(),
-        };
-      });
-
-      const finalStatus = wasKilled ? 'killed' : settledExit.status;
-      const terminalNotification = await enqueueShellNotification(
-        taskId,
-        description,
-        finalStatus,
-        result.code,
-        registry,
-        toolUseId,
-        kind,
-        agentId,
-        wasKilled && result.killedByBackgroundCap ? 'deadline' : undefined,
-        wasKilled ? undefined : settledExit.exitNote,
-        capturedAls,
-      );
-
-      // densable bXi: l?.() releaseBgCap after notify (tB bash|monitor:id)
-      releaseShellKeepalive();
-      disposeDeadline(finalStatus);
-
-      void evictTaskOutput(taskId);
-      return { terminalNotification };
-    }),
+      }),
+    err =>
+      withCapturedShellAls(capturedAls, async () => {
+        logError(err);
+        let cleanupFn: (() => void) | undefined = unregisterCleanup;
+        try {
+          cancelStallWatchdog();
+          disposeQuietCheckin();
+          disposePressureReap();
+          await flushAndCleanup(shellCommand).catch(cleanupErr => logError(cleanupErr));
+          updateTaskState<LocalShellTaskState>(taskId, setAppState, task => {
+            cleanupFn = task.unregisterCleanup ?? cleanupFn;
+            if (task.status === 'killed') {
+              return task;
+            }
+            return {
+              ...task,
+              status: 'failed',
+              shellCommand: null,
+              unregisterCleanup: undefined,
+              endTime: Date.now(),
+            };
+          });
+        } finally {
+          cleanupFn?.();
+          releaseShellKeepalive();
+          disposeDeadline('failed');
+          void evictTaskOutput(taskId);
+        }
+        return { terminalNotification: undefined };
+      }),
   );
 
   return {
@@ -1277,6 +1362,8 @@ export function registerForeground(
 
   const taskId = shellCommand.taskOutput.taskId;
 
+  const taskBase = createTaskStateBase(taskId, 'local_bash', description, toolUseId);
+
   const unregisterCleanup = registerCleanup(async () => {
     // densable zN(id, Xm) — kill always has registry. Production callers pass getAppState.
     withCapturedShellAls(capturedAls, () => {
@@ -1285,7 +1372,7 @@ export function registerForeground(
   });
 
   const taskState: LocalShellTaskState = {
-    ...createTaskStateBase(taskId, 'local_bash', description, toolUseId),
+    ...taskBase,
     type: 'local_bash',
     status: 'running',
     command,
@@ -1350,78 +1437,138 @@ export function backgroundTask(
       return { ...prevTask, isBackgrounded: true, ...extras };
     });
     // densable `_un` s.update → updateTaskState already emits task_updated.
+    if (!didBackground) {
+      return false;
+    }
 
-    const cancelStallWatchdog = startStallWatchdog(taskId, description, kind, toolUseId, agentId);
-    const disposeQuietCheckin = startQuietCheckin({
-      taskId,
-      description,
-      taskRegistry: registry,
-      toolUseId,
-      kind,
-      agentId,
-    });
+    let cancelStallWatchdog: () => void = () => {};
+    let disposeQuietCheckin: () => void = () => {};
+    let disposePressureReap: () => void = () => {};
+    let disposeDeadline: (finalStatus?: 'completed' | 'failed' | 'killed') => void = () => {};
+    let releaseShellKeepalive: () => void = () => {};
+    try {
+      cancelStallWatchdog = startStallWatchdog(taskId, description, kind, toolUseId, agentId);
+      disposeQuietCheckin = startQuietCheckin({
+        taskId,
+        description,
+        taskRegistry: registry,
+        toolUseId,
+        kind,
+        agentId,
+      });
 
-    // densable xmn on Ctrl+B / tNr: pressure + h9n(undefined)
-    const disposePressureReap = installShellPressureReap(taskId, description, registry, toolUseId, kind, agentId);
-    const disposeDeadline = installBackgroundDeadline(taskId, description, registry, toolUseId, kind, agentId);
+      // densable xmn on Ctrl+B / tNr: pressure + h9n(undefined)
+      disposePressureReap = installShellPressureReap(taskId, description, registry, toolUseId, kind, agentId);
+      disposeDeadline = installBackgroundDeadline(taskId, description, registry, toolUseId, kind, agentId);
 
-    // densable Ovu on mid-bg: Gge only once the shell is backgrounded
-    const releaseShellKeepalive = attachShellKeepalive(taskId, agentId, kind, registry);
+      // densable Ovu on mid-bg: Gge only once the shell is backgrounded
+      releaseShellKeepalive = attachShellKeepalive(taskId, agentId, kind, registry);
+    } catch (setupErr) {
+      cancelStallWatchdog();
+      disposeQuietCheckin();
+      disposePressureReap();
+      disposeDeadline('killed');
+      releaseShellKeepalive();
+      throw setupErr;
+    }
 
     // Set up result handler
-    void shellCommand.result.then(result =>
-      withCapturedShellAls(capturedAls, async () => {
-        cancelStallWatchdog();
-        disposeQuietCheckin();
-        disposePressureReap();
-        await flushAndCleanup(shellCommand);
-        let wasKilled = false;
-        let cleanupFn: (() => void) | undefined;
-        let settledExit = interpretShellExitResult(result, task);
+    void shellCommand.result
+      .then(
+        result =>
+          withCapturedShellAls(capturedAls, async () => {
+            let finalStatus: 'completed' | 'failed' | 'killed' = 'failed';
+            let cleanupFn: (() => void) | undefined;
+            try {
+              cancelStallWatchdog();
+              disposeQuietCheckin();
+              disposePressureReap();
+              await flushAndCleanup(shellCommand);
+              let wasKilled = false;
+              let settledExit = interpretShellExitResult(result, task);
 
-        registry.update<LocalShellTaskState>(taskId, t => {
-          if (t.status === 'killed') {
-            wasKilled = true;
-            return t;
-          }
-          settledExit = interpretShellExitResult(result, t);
+              registry.update<LocalShellTaskState>(taskId, t => {
+                if (t.status === 'killed') {
+                  wasKilled = true;
+                  cleanupFn = t.unregisterCleanup;
+                  return t;
+                }
+                settledExit = interpretShellExitResult(result, t);
 
-          // Capture cleanup function to call outside of updater
-          cleanupFn = t.unregisterCleanup;
+                // Capture cleanup function to call outside of updater
+                cleanupFn = t.unregisterCleanup;
 
-          return {
-            ...t,
-            status: settledExit.status,
-            result: { code: result.code, interrupted: result.interrupted },
-            shellCommand: null,
-            unregisterCleanup: undefined,
-            endTime: Date.now(),
-          };
-        });
+                return {
+                  ...t,
+                  status: settledExit.status,
+                  result: { code: result.code, interrupted: result.interrupted },
+                  shellCommand: null,
+                  unregisterCleanup: undefined,
+                  endTime: Date.now(),
+                };
+              });
 
-        // Call cleanup outside of the state updater (avoid side effects in updater)
-        cleanupFn?.();
+              // Call cleanup outside of the state updater (avoid side effects in updater)
+              cleanupFn?.();
+              cleanupFn = undefined;
 
-        const finalStatus = wasKilled ? 'killed' : settledExit.status;
-        await enqueueShellNotification(
-          taskId,
-          description,
-          finalStatus,
-          result.code,
-          registry,
-          toolUseId,
-          kind,
-          agentId,
-          wasKilled && result.killedByBackgroundCap ? 'deadline' : undefined,
-          wasKilled ? undefined : settledExit.exitNote,
-          capturedAls,
-        );
-
-        releaseShellKeepalive();
-        disposeDeadline(finalStatus);
-        void evictTaskOutput(taskId);
-      }),
-    );
+              finalStatus = wasKilled ? 'killed' : settledExit.status;
+              await enqueueShellNotification(
+                taskId,
+                description,
+                finalStatus,
+                result.code,
+                registry,
+                toolUseId,
+                kind,
+                agentId,
+                wasKilled && result.killedByBackgroundCap ? 'deadline' : undefined,
+                wasKilled ? undefined : settledExit.exitNote,
+                capturedAls,
+              );
+            } catch (err) {
+              logError(err);
+            } finally {
+              cancelStallWatchdog();
+              disposeQuietCheckin();
+              disposePressureReap();
+              cleanupFn?.();
+              releaseShellKeepalive();
+              disposeDeadline(finalStatus);
+              void evictTaskOutput(taskId);
+            }
+          }),
+        err =>
+          withCapturedShellAls(capturedAls, async () => {
+            logError(err);
+            let cleanupFn: (() => void) | undefined;
+            try {
+              cancelStallWatchdog();
+              disposeQuietCheckin();
+              disposePressureReap();
+              await flushAndCleanup(shellCommand).catch(cleanupErr => logError(cleanupErr));
+              registry.update<LocalShellTaskState>(taskId, t => {
+                cleanupFn = t.unregisterCleanup;
+                if (t.status === 'killed') {
+                  return t;
+                }
+                return {
+                  ...t,
+                  status: 'failed',
+                  shellCommand: null,
+                  unregisterCleanup: undefined,
+                  endTime: Date.now(),
+                };
+              });
+            } finally {
+              cleanupFn?.();
+              releaseShellKeepalive();
+              disposeDeadline('failed');
+              void evictTaskOutput(taskId);
+            }
+          }),
+      )
+      .catch(logError);
 
     // Official densable NZ6 returns true after shell.background succeeds; if
     // AppState was already backgrounded (race), still true — shell left FG.
@@ -1561,99 +1708,150 @@ export function backgroundExistingForegroundTask(
       };
     });
     // Official 2.1 task_updated only when state actually flipped.
-    if (didBackground) {
-      try {
-        const { emitTaskUpdatedSdk } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('src/utils/sdkEventQueue.js') as typeof import('src/utils/sdkEventQueue.js');
-        emitTaskUpdatedSdk(taskId, { is_backgrounded: true });
-      } catch {
-        // optional
-      }
+    if (!didBackground) {
+      return false;
+    }
+    try {
+      const { emitTaskUpdatedSdk } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('src/utils/sdkEventQueue.js') as typeof import('src/utils/sdkEventQueue.js');
+      emitTaskUpdatedSdk(taskId, { is_backgrounded: true });
+    } catch {
+      // optional
     }
 
-    const cancelStallWatchdog = startStallWatchdog(taskId, description, undefined, toolUseId, agentId);
-
-    // Official YJn → $xu: pressure reap on auto-backgrounded foreground tasks
-    // densable xmn/Ovu always have Xm — do not skip Gge when owner keepalive should attach.
     const autoBgRegistry = createTaskRegistry(getAppState, setAppState);
-    const disposeQuietCheckin = startQuietCheckin({
-      taskId,
-      description,
-      taskRegistry: autoBgRegistry,
-      toolUseId,
-      agentId,
-    });
-    const disposePressureReap = installShellPressureReap(
-      taskId,
-      description,
-      autoBgRegistry,
-      toolUseId,
-      undefined,
-      agentId,
-    );
-    const disposeDeadline = installBackgroundDeadline(
-      taskId,
-      description,
-      autoBgRegistry,
-      toolUseId,
-      undefined,
-      agentId,
-    );
+    let cancelStallWatchdog: () => void = () => {};
+    let disposeQuietCheckin: () => void = () => {};
+    let disposePressureReap: () => void = () => {};
+    let disposeDeadline: (finalStatus?: 'completed' | 'failed' | 'killed') => void = () => {};
+    let releaseShellKeepalive: () => void = () => {};
+    try {
+      cancelStallWatchdog = startStallWatchdog(taskId, description, undefined, toolUseId, agentId);
 
-    // densable Ovu on auto-bg: YP(agentId, bash:id, Xm) once backgrounded
-    const releaseShellKeepalive = attachShellKeepalive(taskId, agentId, undefined, autoBgRegistry);
+      // Official YJn → $xu: pressure reap on auto-backgrounded foreground tasks
+      // densable xmn/Ovu always have Xm — do not skip Gge when owner keepalive should attach.
+      disposeQuietCheckin = startQuietCheckin({
+        taskId,
+        description,
+        taskRegistry: autoBgRegistry,
+        toolUseId,
+        agentId,
+      });
+      disposePressureReap = installShellPressureReap(
+        taskId,
+        description,
+        autoBgRegistry,
+        toolUseId,
+        undefined,
+        agentId,
+      );
+      disposeDeadline = installBackgroundDeadline(taskId, description, autoBgRegistry, toolUseId, undefined, agentId);
+
+      // densable Ovu on auto-bg: YP(agentId, bash:id, Xm) once backgrounded
+      releaseShellKeepalive = attachShellKeepalive(taskId, agentId, undefined, autoBgRegistry);
+    } catch (setupErr) {
+      cancelStallWatchdog();
+      disposeQuietCheckin();
+      disposePressureReap();
+      disposeDeadline('killed');
+      releaseShellKeepalive();
+      throw setupErr;
+    }
 
     // Set up result handler (mirrors backgroundTask's handler)
-    void shellCommand.result.then(result =>
-      withCapturedShellAls(capturedAls, async () => {
-        cancelStallWatchdog();
-        disposeQuietCheckin();
-        disposePressureReap();
-        await flushAndCleanup(shellCommand);
-        let wasKilled = false;
-        let cleanupFn: (() => void) | undefined;
-        let settledExit = interpretShellExitResult(result, isLocalShellTask(peek) ? peek : undefined);
+    void shellCommand.result
+      .then(
+        result =>
+          withCapturedShellAls(capturedAls, async () => {
+            let finalStatus: 'completed' | 'failed' | 'killed' = 'failed';
+            let cleanupFn: (() => void) | undefined;
+            try {
+              cancelStallWatchdog();
+              disposeQuietCheckin();
+              disposePressureReap();
+              await flushAndCleanup(shellCommand);
+              let wasKilled = false;
+              let settledExit = interpretShellExitResult(result, isLocalShellTask(peek) ? peek : undefined);
 
-        updateTaskState<LocalShellTaskState>(taskId, setAppState, t => {
-          if (t.status === 'killed') {
-            wasKilled = true;
-            return t;
-          }
-          settledExit = interpretShellExitResult(result, t);
-          cleanupFn = t.unregisterCleanup;
-          return {
-            ...t,
-            status: settledExit.status,
-            result: { code: result.code, interrupted: result.interrupted },
-            shellCommand: null,
-            unregisterCleanup: undefined,
-            endTime: Date.now(),
-          };
-        });
+              updateTaskState<LocalShellTaskState>(taskId, setAppState, t => {
+                if (t.status === 'killed') {
+                  wasKilled = true;
+                  cleanupFn = t.unregisterCleanup;
+                  return t;
+                }
+                settledExit = interpretShellExitResult(result, t);
+                cleanupFn = t.unregisterCleanup;
+                return {
+                  ...t,
+                  status: settledExit.status,
+                  result: { code: result.code, interrupted: result.interrupted },
+                  shellCommand: null,
+                  unregisterCleanup: undefined,
+                  endTime: Date.now(),
+                };
+              });
 
-        cleanupFn?.();
+              cleanupFn?.();
+              cleanupFn = undefined;
 
-        const finalStatus = wasKilled ? 'killed' : settledExit.status;
-        await enqueueShellNotification(
-          taskId,
-          description,
-          finalStatus,
-          result.code,
-          autoBgRegistry,
-          toolUseId,
-          undefined,
-          agentId,
-          wasKilled && result.killedByBackgroundCap ? 'deadline' : undefined,
-          wasKilled ? undefined : settledExit.exitNote,
-          capturedAls,
-        );
-
-        releaseShellKeepalive();
-        disposeDeadline(finalStatus);
-        void evictTaskOutput(taskId);
-      }),
-    );
+              finalStatus = wasKilled ? 'killed' : settledExit.status;
+              await enqueueShellNotification(
+                taskId,
+                description,
+                finalStatus,
+                result.code,
+                autoBgRegistry,
+                toolUseId,
+                undefined,
+                agentId,
+                wasKilled && result.killedByBackgroundCap ? 'deadline' : undefined,
+                wasKilled ? undefined : settledExit.exitNote,
+                capturedAls,
+              );
+            } catch (err) {
+              logError(err);
+            } finally {
+              cancelStallWatchdog();
+              disposeQuietCheckin();
+              disposePressureReap();
+              cleanupFn?.();
+              releaseShellKeepalive();
+              disposeDeadline(finalStatus);
+              void evictTaskOutput(taskId);
+            }
+          }),
+        err =>
+          withCapturedShellAls(capturedAls, async () => {
+            logError(err);
+            let cleanupFn: (() => void) | undefined;
+            try {
+              cancelStallWatchdog();
+              disposeQuietCheckin();
+              disposePressureReap();
+              await flushAndCleanup(shellCommand).catch(cleanupErr => logError(cleanupErr));
+              updateTaskState<LocalShellTaskState>(taskId, setAppState, t => {
+                cleanupFn = t.unregisterCleanup;
+                if (t.status === 'killed') {
+                  return t;
+                }
+                return {
+                  ...t,
+                  status: 'failed',
+                  shellCommand: null,
+                  unregisterCleanup: undefined,
+                  endTime: Date.now(),
+                };
+              });
+            } finally {
+              cleanupFn?.();
+              releaseShellKeepalive();
+              disposeDeadline('failed');
+              void evictTaskOutput(taskId);
+            }
+          }),
+      )
+      .catch(logError);
 
     return didBackground;
   });

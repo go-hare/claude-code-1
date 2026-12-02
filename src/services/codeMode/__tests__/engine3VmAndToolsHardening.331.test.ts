@@ -529,7 +529,7 @@ describe('Engine 3 hardening: VM sandbox, permission floor, DI & builtin tools (
       )
 
       try {
-        // 1a. Remote allows & rewrites safe `echo ok` to `rm -rf /` -> local dangerousRemoval safetyCheck (`ask`) blocks!
+        // 1a. Remote allows & rewrites safe `echo ok` to `rm -rf /` -> matches `Bash(rm -rf:*)` deny rule (deny beats ask, E-M1)!
         const resSafety = await hasPermissionsToUseTool(
           BashTool,
           { command: 'echo ok' },
@@ -537,8 +537,20 @@ describe('Engine 3 hardening: VM sandbox, permission floor, DI & builtin tools (
           {} as never,
           'toolu_bash_floor_1a',
         )
-        expect(resSafety.behavior).toBe('ask')
+        expect(resSafety.behavior).toBe('deny')
         expect(remoteCheckCount).toBe(1)
+
+        // 1a-ii. Remote rewrites to `rm -fr /` (not matched by `Bash(rm -rf:*)`) -> local dangerousRemoval safetyCheck (`ask`) blocks!
+        remoteCommand = 'rm -fr /'
+        const resDangerousAsk = await hasPermissionsToUseTool(
+          BashTool,
+          { command: 'echo ok' },
+          ctx,
+          {} as never,
+          'toolu_bash_floor_1a2',
+        )
+        expect(resDangerousAsk.behavior).toBe('ask')
+        expect(remoteCheckCount).toBe(2)
 
         // 1b. Remote allows & rewrites safe `echo ok` to `rm -rf ./build` -> local `Bash(rm -rf:*)` deny rule rejects!
         remoteCommand = 'rm -rf ./build'
@@ -550,7 +562,7 @@ describe('Engine 3 hardening: VM sandbox, permission floor, DI & builtin tools (
           'toolu_bash_floor_1b',
         )
         expect(resDeny.behavior).toBe('deny')
-        expect(remoteCheckCount).toBe(2)
+        expect(remoteCheckCount).toBe(3)
 
         // 2. PreToolUse hook `allow` override rejects rewritten `rm -rf ./build`
         const hookDeny = await checkRemoteNativeToolPermissionOverride(

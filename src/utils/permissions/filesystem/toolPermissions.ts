@@ -37,10 +37,14 @@ import {
   shouldHonorAllowForServedCall,
   unresolvedPathDeny,
 } from './pathHelpers.js'
-import { matchingRuleForInput } from './pathRuleMatching.js'
+import {
+  matchingAllowRuleForAllPaths,
+  matchingRuleForInput,
+} from './pathRuleMatching.js'
 import {
   checkPathSafetyForAutoEdit,
   claudeSegmentCountAfterCwd,
+  hasNonClaudeAutoEditSafetyBlock,
   hasSuspiciousWindowsPathPatternForTrust,
   isBlockedDeviceOrProcessPath,
   isClaudeSignInFilePath,
@@ -489,12 +493,13 @@ export function checkReadPermissionForTool(
     return internalReadResult
   }
 
-  // 8. Check for allow rules
-  const allowRule = matchingRuleForInput(
+  // 8. Check for allow rules — require ALL spellings (original + symlink targets)
+  // to satisfy allow-rule matching so symlinks inside an allowed root cannot escape.
+  const allowRule = matchingAllowRuleForAllPaths(
     path,
+    pathsToCheck,
     toolPermissionContext,
     'read',
-    'allow',
   )
   if (allowRule) {
     return {
@@ -536,9 +541,13 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
   // Official 2.1.326 #307 / #309: refuse file-tool writes to Claude Code's
   // sign-in files (e.g. `.credentials.json`, `.device-keys.json`) and blocked
   // device/process files (`/dev/*`, `/proc/*`).
+  let precomputedWalk: { paths: string[]; unresolved: boolean } | undefined
   if (typeof tool.getPath === 'function') {
     const rawTarget = tool.getPath(input)
     if (rawTarget) {
+      precomputedWalk = precomputedPathsToCheck
+        ? { paths: [...precomputedPathsToCheck], unresolved: false }
+        : walkPermissionPaths(rawTarget)
       if (isClaudeSignInFilePath(rawTarget)) {
         const msg = `Cannot write to Claude Code sign-in file ${rawTarget}. Sign-in files such as .credentials.json are protected from modification by file tools.`
         return {
@@ -553,7 +562,7 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
           blockedPath: rawTarget,
         }
       }
-      if (isBlockedDeviceOrProcessPath(rawTarget)) {
+      if (isBlockedDeviceOrProcessPath(rawTarget, precomputedWalk.paths)) {
         const msg = `Cannot write to device or process file ${rawTarget}.`
         return {
           behavior: 'deny',
@@ -584,6 +593,7 @@ export function checkWritePermissionForTool<Input extends AnyObject>(
     input,
     toolPermissionContext,
     precomputedPathsToCheck,
+    precomputedWalk,
   )
   // gold FileWrite/Edit/NotebookEdit: `h=NS(…); return h.behavior==="deny"?h:pct(s,g)??h`
   if (ns.behavior === 'deny') return ns
@@ -596,6 +606,7 @@ function nsWritePermissionForTool<Input extends AnyObject>(
   input: z.infer<Input>,
   toolPermissionContext: ToolPermissionContext,
   precomputedPathsToCheck?: readonly string[],
+  precomputedWalk?: { paths: string[]; unresolved: boolean },
 ): PermissionDecision {
   if (typeof tool.getPath !== 'function') {
     return {
@@ -606,9 +617,11 @@ function nsWritePermissionForTool<Input extends AnyObject>(
   const path = tool.getPath(input)
 
   // 1. Check for deny rules - check both the original path and resolved symlink path
-  const walk = precomputedPathsToCheck
-    ? { paths: [...precomputedPathsToCheck], unresolved: false }
-    : walkPermissionPaths(path)
+  const walk =
+    precomputedWalk ??
+    (precomputedPathsToCheck
+      ? { paths: [...precomputedPathsToCheck], unresolved: false }
+      : walkPermissionPaths(path))
   const pathsToCheck = walk.paths
   for (const pathToCheck of pathsToCheck) {
     const denyRule = matchingRuleForInput(
@@ -676,8 +689,9 @@ function nsWritePermissionForTool<Input extends AnyObject>(
   // write-allow conversion), that rule would be found first and its source check
   // below would fail. Scope the search to session-only rules so the dialog's
   // "allow Claude to edit its own settings for this session" option actually works.
-  const claudeFolderAllowRule = matchingRuleForInput(
+  const claudeFolderAllowRule = matchingAllowRuleForAllPaths(
     path,
+    pathsToCheck,
     {
       ...toolPermissionContext,
       alwaysAllowRules: {
@@ -685,21 +699,26 @@ function nsWritePermissionForTool<Input extends AnyObject>(
       },
     },
     'edit',
-    'allow',
   )
   if (claudeFolderAllowRule) {
     // Check if this rule is scoped under .claude/ (project or global).
     // Accepts both the broad patterns ('/.claude/**', '~/.claude/**') and
     // narrowed ones like '/.claude/skills/my-skill/**' so users can grant
     // session access to a single skill without also exposing settings.json
-    // or hooks/. The rule already matched the path via matchingRuleForInput;
-    // this is an additional scope check. Reject '..' to prevent a rule like
-    // '/.claude/../**' from leaking this bypass outside .claude/.
+    // or hooks/. ALL spellings (original + symlink targets) already matched
+    // the session rule via matchingAllowRuleForAllPaths; reject '..' and
+    // enforce non-.claude safety checks so sensitive files (.bashrc, .git/,
+    // .mcp.json, settings files under narrowed skill rules, etc.) still flow
+    // through checkPathSafetyForAutoEdit.
     const ruleContent = claudeFolderAllowRule.ruleValue.ruleContent
+    const isBroadClaudeRule =
+      ruleContent === CLAUDE_FOLDER_PERMISSION_PATTERN ||
+      ruleContent === GLOBAL_CLAUDE_FOLDER_PERMISSION_PATTERN
     // densable wit: session .claude allow is skipped while mode==="plan"
     // (plan must not auto-write via Edit(.claude/**) allow).
-    // gold NS: skip session .claude allow when TX(trusted) or Xa>1
-    // (.claude nested after cwd). Plan already skipped above.
+    // gold NS: skip session .claude allow when TX(trusted), Xa>1
+    // (.claude nested after cwd), or any non-.claude auto-edit safety block
+    // triggers. Plan already skipped above.
     const skipSessionClaudeAllow =
       pathsToCheck.some(spelling =>
         hasSuspiciousWindowsPathPatternForTrust(
@@ -707,7 +726,12 @@ function nsWritePermissionForTool<Input extends AnyObject>(
           toolPermissionContext.trustedNetworkDirectories,
         ),
       ) ||
-      pathsToCheck.some(spelling => claudeSegmentCountAfterCwd(spelling) > 1)
+      pathsToCheck.some(spelling => claudeSegmentCountAfterCwd(spelling) > 1) ||
+      hasNonClaudeAutoEditSafetyBlock(pathsToCheck, {
+        allowClaudeSettingsFile: isBroadClaudeRule,
+        trustedNetworkDirectories:
+          toolPermissionContext.trustedNetworkDirectories,
+      })
     if (
       toolPermissionContext.mode !== 'plan' &&
       !skipSessionClaudeAllow &&
@@ -858,12 +882,13 @@ function nsWritePermissionForTool<Input extends AnyObject>(
     }
   }
 
-  // 4. Check for allow rules
-  const allowRule = matchingRuleForInput(
+  // 4. Check for allow rules — require ALL spellings (original + symlink targets)
+  // to satisfy allow-rule matching so symlinks inside an allowed root cannot escape.
+  const allowRule = matchingAllowRuleForAllPaths(
     path,
+    pathsToCheck,
     toolPermissionContext,
     'edit',
-    'allow',
   )
   if (allowRule) {
     return {

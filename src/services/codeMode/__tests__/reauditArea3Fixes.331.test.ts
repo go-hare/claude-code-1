@@ -723,13 +723,23 @@ describe('Re-Audit Area 3 Fixes (All 12 Verified Findings)', () => {
         )
         expect(bashDeny.behavior).toBe('deny')
 
-        // 2. Bash dangerousRemoval safetyCheck (`rm -rf /`) MUST ask
-        const bashSafety = await hasPermissionsToUseTool(
+        // 2a. Bash `rm -rf /` matches `Bash(rm -rf:*)` deny rule -> deny wins over ask (E-M1)
+        const bashDenyRoot = await hasPermissionsToUseTool(
           BashTool,
           { command: 'rm -rf /' },
           ctx,
           {} as never,
           'tu_p07_2',
+        )
+        expect(bashDenyRoot.behavior).toBe('deny')
+
+        // 2b. Bash dangerousRemoval safetyCheck (`rm -fr /`, not matched by `Bash(rm -rf:*)`) MUST ask
+        const bashSafety = await hasPermissionsToUseTool(
+          BashTool,
+          { command: 'rm -fr /' },
+          ctx,
+          {} as never,
+          'tu_p07_2b',
         )
         expect(bashSafety.behavior).toBe('ask')
 

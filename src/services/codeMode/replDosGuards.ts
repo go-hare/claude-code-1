@@ -255,26 +255,76 @@ export function summarizeReplErrorLine(errorText: string): string {
   )
 }
 
-/**
- * Format a thrown value (host `Error` or cross-realm VM `Error`) to its
- * `Name: message` header matching official `H`.
- */
-export function formatThrownErrorHeader(err: unknown): string {
-  if (err instanceof Error) {
-    const name = typeof err.name === 'string' && err.name ? err.name : 'Error'
-    return err.message ? `${name}: ${err.message}` : name
-  }
-  if (typeof err === 'object' && err !== null) {
-    const rec = err as { name?: unknown; message?: unknown }
-    if (typeof rec.name === 'string' && typeof rec.message === 'string') {
-      return rec.message ? `${rec.name}: ${rec.message}` : rec.name
+function readSafeErrorDataString(obj: object, key: string): string | undefined {
+  let cur: object | null = obj
+  for (let hop = 0; hop < 4 && cur !== null; hop++) {
+    if (utilTypes.isProxy(cur)) return undefined
+    let desc: PropertyDescriptor | undefined
+    try {
+      desc = Object.getOwnPropertyDescriptor(cur, key)
+    } catch {
+      return undefined
+    }
+    if (desc !== undefined) {
+      if ('get' in desc || 'set' in desc) return undefined
+      return typeof desc.value === 'string' ? desc.value : undefined
+    }
+    try {
+      cur = Object.getPrototypeOf(cur)
+    } catch {
+      return undefined
     }
   }
-  try {
+  return undefined
+}
+
+/**
+ * Format a thrown value (host `Error` or cross-realm VM `Error`) to its
+ * `Name: message` header matching official `H`, without ever invoking
+ * untrusted getters, Proxy traps, or `toString()`.
+ */
+export function formatThrownErrorHeader(err: unknown): string {
+  if (err === undefined) return 'undefined'
+  if (err === null) return 'null'
+  if (typeof err === 'string') return err
+  if (
+    typeof err === 'number' ||
+    typeof err === 'boolean' ||
+    typeof err === 'bigint'
+  ) {
     return String(err)
-  } catch {
-    return 'Error'
   }
+  if (typeof err === 'symbol') {
+    try {
+      return Symbol.prototype.toString.call(err)
+    } catch {
+      return 'Error'
+    }
+  }
+  if (typeof err === 'object') {
+    if (utilTypes.isProxy(err)) return '[Proxy]'
+    if (err instanceof Error) {
+      const nameRaw = readSafeErrorDataString(err, 'name')
+      const message = readSafeErrorDataString(err, 'message') ?? ''
+      const name = nameRaw && nameRaw.length > 0 ? nameRaw : 'Error'
+      return message ? `${name}: ${message}` : name
+    }
+    const name = readSafeErrorDataString(err, 'name')
+    const message = readSafeErrorDataString(err, 'message')
+    if (name !== undefined && message !== undefined) {
+      return message ? `${name}: ${message}` : name
+    }
+    if (name !== undefined) return name || 'Error'
+    if (message !== undefined) return message ? `Error: ${message}` : 'Error'
+    try {
+      return Object.getPrototypeOf(err) === null
+        ? '<unprintable thrown value>'
+        : '[object Object]'
+    } catch {
+      return 'Error'
+    }
+  }
+  return 'Error'
 }
 
 // ============================================================================

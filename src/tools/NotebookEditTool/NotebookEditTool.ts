@@ -1,6 +1,6 @@
 import { feature } from 'bun:bundle'
 import { readFileSync } from 'fs'
-import { extname, isAbsolute, resolve } from 'path'
+import { extname } from 'path'
 import {
   detectBufferTextEncoding,
   formatNonTextFileRefusal,
@@ -19,19 +19,28 @@ import {
   type ToolResult,
 } from 'src/Tool.js'
 import type { NotebookCell, NotebookContent } from 'src/types/notebook.js'
-import { getCwd } from 'src/utils/cwd.js'
 import { checkBgIsolationWriteBlock } from 'src/utils/bgIsolationContainment.js'
 import { isENOENT } from 'src/utils/errors.js'
 import { getFileModificationTime, writeTextContent } from 'src/utils/file.js'
 import {
+  type ApprovedRead,
   noteApprovedFileToolPath,
+  openApprovedRead,
   openApprovedWrite,
+  pathIsApproved,
+  PermissionCheckExpiredError,
+  refusingSymlinkLeafWriteMessage,
+  SymlinkResolutionChangedError,
   takeApprovedFileToolPath,
 } from 'src/utils/fileToolApprovedOpen.js'
-import { readFileSyncWithMetadata } from 'src/utils/fileRead.js'
+import {
+  detectLineEndingsForString,
+  readFileSyncWithMetadata,
+} from 'src/utils/fileRead.js'
 import { safeParseJSON } from 'src/utils/json.js'
 import { lazySchema } from 'src/utils/lazySchema.js'
 import { parseCellId } from 'src/utils/notebook.js'
+import { expandPath } from 'src/utils/path.js'
 import {
   checkBlockWritesOutsideWorkingDirectories,
   checkWritePermissionForTool,
@@ -337,14 +346,17 @@ export const NotebookEditTool = buildTool({
   create(deps: ToolDeps) {
     return {
       async checkPermissions(input, callCtx): Promise<PermissionDecision> {
-        const approvedPath =
-          deps.cwd && !isAbsolute(input.notebook_path)
-            ? resolve(deps.cwd(), input.notebook_path)
-            : input.notebook_path
-        noteApprovedFileToolPath(approvedPath, callCtx.toolUseId)
+        const resolvedNotebookPath = deps.cwd
+          ? expandPath(input.notebook_path, deps.cwd())
+          : input.notebook_path
+        noteApprovedFileToolPath(resolvedNotebookPath, callCtx.toolUseId)
+        const resolvedInput =
+          resolvedNotebookPath !== input.notebook_path
+            ? { ...input, notebook_path: resolvedNotebookPath }
+            : input
         return checkWritePermissionForTool(
           NotebookEditTool,
-          input,
+          resolvedInput,
           deps.permissions(),
         )
       },
@@ -354,9 +366,7 @@ export const NotebookEditTool = buildTool({
         cell_id,
         edit_mode = 'replace',
       }) {
-        const fullPath = isAbsolute(notebook_path)
-          ? notebook_path
-          : resolve(deps.cwd?.() ?? getCwd(), notebook_path)
+        const fullPath = expandPath(notebook_path, deps.cwd?.())
 
         // densable 2.1.217 #5 hsr — bg / worktree isolation containment (errorCode 12)
         // Official 2.1.331: deps.agentWorktree (projected from toolUseContext.agentWorktree)
@@ -503,9 +513,7 @@ export const NotebookEditTool = buildTool({
       ): Promise<ToolResult<Output>> {
         const { readFileState, updateFileHistoryState } = deps
         const { parentMessage, toolUseId } = callCtx
-        const fullPath = isAbsolute(notebook_path)
-          ? notebook_path
-          : resolve(deps.cwd?.() ?? getCwd(), notebook_path)
+        const fullPath = expandPath(notebook_path, deps.cwd?.())
         const outsideWriteBlock = checkBlockWritesOutsideWorkingDirectories(
           fullPath,
           deps.permissions(),
@@ -532,13 +540,28 @@ export const NotebookEditTool = buildTool({
             )
           }
 
-          // readFileSyncWithMetadata gives content + encoding + line endings in
-          // one safeResolvePath + readFileSync pass, replacing the previous
-          // detectFileEncoding + readFile + detectLineEndings chain.
           let rawBytes: Buffer
+          let currentMtime: number
           try {
-            rawBytes = readFileSync(openedWrite.ioPath)
+            const openedRead = await openApprovedRead(
+              fullPath,
+              approved,
+              callCtx.signal,
+            )
+            try {
+              const openedStat = await openedRead.handle.stat()
+              currentMtime = Math.floor(openedStat.mtimeMs)
+              rawBytes = await openedRead.handle.readFile()
+            } finally {
+              await openedRead.close()
+            }
           } catch (readErr) {
+            if (
+              readErr instanceof SymlinkResolutionChangedError ||
+              readErr instanceof PermissionCheckExpiredError
+            ) {
+              throw readErr
+            }
             const msg =
               readErr instanceof Error ? readErr.message : String(readErr)
             if ((readErr as NodeJS.ErrnoException)?.code === 'ENOENT') {
@@ -554,10 +577,10 @@ export const NotebookEditTool = buildTool({
               formatNonTextFileRefusal(detected.notText),
             )
           }
-          const { content, encoding, lineEndings } = readFileSyncWithMetadata(
-            openedWrite.ioPath,
-          )
-          const currentMtime = getFileModificationTime(openedWrite.ioPath)
+          const encoding = detected.encoding
+          const raw = rawBytes.toString(encoding)
+          const lineEndings = detectLineEndingsForString(raw.slice(0, 4096))
+          const content = raw.replaceAll('\r\n', '\n')
 
           // Must use non-memoized jsonParse here: safeParseJSON caches by content
           // string and returns a shared object reference, but we mutate the
@@ -661,6 +684,13 @@ export const NotebookEditTool = buildTool({
             updatedContent,
             encoding,
             lineEndings,
+            {
+              allowSymlinkTarget: target => pathIsApproved(approved, target),
+              onRefuseSymlink: () =>
+                new SymlinkResolutionChangedError(
+                  refusingSymlinkLeafWriteMessage(fullPath),
+                ),
+            },
           )
           readFileState.set(fullPath, {
             content: updatedContent,
@@ -685,7 +715,11 @@ export const NotebookEditTool = buildTool({
         } catch (error) {
           // Official 2.1.321 #1914: throw ToolExecutionError on all failures rather
           // than returning a success payload with `error` set.
-          if (error instanceof NotebookEditExecutionError) {
+          if (
+            error instanceof SymlinkResolutionChangedError ||
+            error instanceof PermissionCheckExpiredError ||
+            error instanceof NotebookEditExecutionError
+          ) {
             throw error
           }
           if (error instanceof Error) {

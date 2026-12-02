@@ -109,16 +109,25 @@ type PendingApprovalEntry = {
 type PendingApprovalStore = {
   byPath: Map<string, PendingApprovalEntry[]>
   byToolUse: Map<string, Set<string>>
+  evictedToolUseKeys: Set<string>
+  evictedPoisoned: boolean
+  evictedUntaggedPaths: Set<string>
+  evictedUntaggedPoisoned: boolean
 }
 
 const MAX_PENDING_PER_PATH = 64
 const MAX_PENDING_BY_TOOL_USE = 512
+const MAX_EVICTED_TOOL_USE_KEYS = 4096
 
 const fallbackFileToolApprovedOpenSession = { root: {} as object }
 const pendingApprovalBySession = new RootSessionSlot<PendingApprovalStore>(
   () => ({
     byPath: new Map(),
     byToolUse: new Map(),
+    evictedToolUseKeys: new Set(),
+    evictedPoisoned: false,
+    evictedUntaggedPaths: new Set(),
+    evictedUntaggedPoisoned: false,
   }),
 )
 
@@ -134,6 +143,42 @@ function getPendingApprovalStore(): PendingApprovalStore {
 
 function pendingToolUseKey(toolUseId: string, absolute: string): string {
   return `${toolUseId}\0${absolute}`
+}
+
+function parsePendingToolUseKey(
+  key: string,
+): { toolUseId: string; absolute: string } | undefined {
+  const sep = key.indexOf('\0')
+  if (sep === -1) return undefined
+  return { toolUseId: key.slice(0, sep), absolute: key.slice(sep + 1) }
+}
+
+function recordEvictedToolUseKey(
+  store: PendingApprovalStore,
+  key: string,
+): void {
+  store.evictedToolUseKeys.add(key)
+  if (store.evictedToolUseKeys.size > MAX_EVICTED_TOOL_USE_KEYS) {
+    store.evictedPoisoned = true
+    const oldest = store.evictedToolUseKeys.values().next().value
+    if (oldest !== undefined) {
+      store.evictedToolUseKeys.delete(oldest)
+    }
+  }
+}
+
+function recordEvictedUntaggedPath(
+  store: PendingApprovalStore,
+  absolute: string,
+): void {
+  store.evictedUntaggedPaths.add(absolute)
+  if (store.evictedUntaggedPaths.size > MAX_EVICTED_TOOL_USE_KEYS) {
+    store.evictedUntaggedPoisoned = true
+    const oldest = store.evictedUntaggedPaths.values().next().value
+    if (oldest !== undefined) {
+      store.evictedUntaggedPaths.delete(oldest)
+    }
+  }
 }
 
 function removeFromPathQueue(
@@ -155,6 +200,10 @@ function removeFromPathQueue(
 /** densable i3 expired throw @176443388 */
 export function permissionCheckExpiredWriteMessage(filePath: string): string {
   return `Refusing to write ${filePath}: its permission check expired before it ran (too many concurrent file operations). Retry.`
+}
+
+export function permissionCheckExpiredReadMessage(filePath: string): string {
+  return `Refusing to read ${filePath}: its permission check expired before it ran (too many concurrent file operations). Retry.`
 }
 
 export class PermissionCheckExpiredError extends Error {
@@ -185,6 +234,7 @@ export function noteApprovedFileToolPath(
       queue.splice(existingIdx, 1)
     }
     const key = pendingToolUseKey(toolUseId, absolute)
+    store.evictedToolUseKeys.delete(key)
     if (
       !store.byToolUse.has(key) &&
       store.byToolUse.size >= MAX_PENDING_BY_TOOL_USE
@@ -192,14 +242,31 @@ export function noteApprovedFileToolPath(
       const oldestKey = store.byToolUse.keys().next().value
       if (oldestKey !== undefined) {
         store.byToolUse.delete(oldestKey)
+        // Security (M4): clean up the paired `byPath` entry so unconsumed paths
+        // never leak unboundedly, and record eviction so read-lane fails closed.
+        const parsed = parsePendingToolUseKey(oldestKey)
+        if (parsed !== undefined) {
+          removeFromPathQueue(
+            store,
+            parsed.absolute,
+            e => e.toolUseId === parsed.toolUseId,
+          )
+        }
+        recordEvictedToolUseKey(store, oldestKey)
       }
     }
     store.byToolUse.set(key, hops)
+  } else {
+    store.evictedUntaggedPaths.delete(absolute)
   }
   if (queue.length >= MAX_PENDING_PER_PATH) {
     const dropped = queue.shift()
     if (dropped?.toolUseId !== undefined) {
-      store.byToolUse.delete(pendingToolUseKey(dropped.toolUseId, absolute))
+      const droppedKey = pendingToolUseKey(dropped.toolUseId, absolute)
+      store.byToolUse.delete(droppedKey)
+      recordEvictedToolUseKey(store, droppedKey)
+    } else if (dropped !== undefined) {
+      recordEvictedUntaggedPath(store, absolute)
     }
   }
   queue.push({ hops, toolUseId })
@@ -214,7 +281,8 @@ export function noteApprovedFileToolPath(
 /**
  * densable `i3` @176443367 — consume writePermissionStash, else per-toolUseId
  * or ref-counted per-path pending snapshot (so concurrent reads/writes of the
- * same path never evict each other's pre-permission snapshot), else fresh hops (`Ao`).
+ * same path never evict each other's pre-permission snapshot). Evicted entries
+ * fail closed with `PermissionCheckExpiredError` on BOTH write and read lanes.
  */
 export function takeApprovedFileToolPath(
   filePath: string,
@@ -247,6 +315,15 @@ export function takeApprovedFileToolPath(
       removeFromPathQueue(store, absolute, e => e.toolUseId === toolUseId)
       return byId
     }
+    // Security (M4): fail CLOSED when this toolUseId's approval snapshot was
+    // evicted (never fall back to re-snapshotting the current on-disk symlink).
+    if (store.evictedToolUseKeys.has(key) || store.evictedPoisoned) {
+      throw new PermissionCheckExpiredError(
+        lane === 'write'
+          ? permissionCheckExpiredWriteMessage(absolute)
+          : permissionCheckExpiredReadMessage(absolute),
+      )
+    }
     // Fall back only to an untagged entry (never steal another toolUseId's snapshot)
     const untagged = removeFromPathQueue(
       store,
@@ -255,6 +332,16 @@ export function takeApprovedFileToolPath(
     )
     if (untagged !== undefined) {
       return untagged.hops
+    }
+    if (
+      store.evictedUntaggedPaths.delete(absolute) ||
+      store.evictedUntaggedPoisoned
+    ) {
+      throw new PermissionCheckExpiredError(
+        lane === 'write'
+          ? permissionCheckExpiredWriteMessage(absolute)
+          : permissionCheckExpiredReadMessage(absolute),
+      )
     }
     return approvedPathSetFor(absolute)
   }
@@ -267,6 +354,16 @@ export function takeApprovedFileToolPath(
     }
     return entry.hops
   }
+  if (
+    store.evictedUntaggedPaths.delete(absolute) ||
+    store.evictedUntaggedPoisoned
+  ) {
+    throw new PermissionCheckExpiredError(
+      lane === 'write'
+        ? permissionCheckExpiredWriteMessage(absolute)
+        : permissionCheckExpiredReadMessage(absolute),
+    )
+  }
   return approvedPathSetFor(absolute)
 }
 
@@ -274,6 +371,23 @@ export function clearApprovedFileToolPathsForTests(): void {
   const store = getPendingApprovalStore()
   store.byPath.clear()
   store.byToolUse.clear()
+  store.evictedToolUseKeys.clear()
+  store.evictedPoisoned = false
+  store.evictedUntaggedPaths.clear()
+  store.evictedUntaggedPoisoned = false
+}
+
+export function getPendingApprovalStoreStatsForTests(): {
+  byPathSize: number
+  byToolUseSize: number
+  evictedToolUseSize: number
+} {
+  const store = getPendingApprovalStore()
+  return {
+    byPathSize: store.byPath.size,
+    byToolUseSize: store.byToolUse.size,
+    evictedToolUseSize: store.evictedToolUseKeys.size,
+  }
 }
 
 /** densable `jn(t)&&!Ds(t)||yr(t)` — UNC (not WSL) or NT-object. */
@@ -867,6 +981,88 @@ export async function openApprovedWrite(
     }
   }
 
+  const assertLeafApprovedForReplace = async (
+    targetPath: string,
+    expectedCanonicalLeaf: string,
+  ): Promise<void> => {
+    let isLink = false
+    try {
+      const st = await fsPromises.lstat(targetPath)
+      isLink = st.isSymbolicLink()
+    } catch (err) {
+      if (getErrnoCode(err) !== 'ENOENT') {
+        throw err
+      }
+    }
+    if (!isLink) return
+    const fsImpl = getFsImplementation()
+    let cur = targetPath
+    const visited = new Set<string>()
+    let linkHops = 0
+    for (; linkHops < 64; linkHops++) {
+      if (visited.has(cur)) {
+        throw new SymlinkResolutionChangedError(
+          refusingSymlinkLeafWriteMessage(filePath),
+        )
+      }
+      visited.add(cur)
+      let rawTarget: string
+      try {
+        rawTarget = await readlink(cur)
+      } catch (err) {
+        if (linkHops > 0 && getErrnoCode(err) === 'EINVAL') break
+        throw new SymlinkResolutionChangedError(
+          refusingSymlinkLeafWriteMessage(filePath),
+        )
+      }
+      const baseDir = cur.startsWith('/proc/self/fd/')
+        ? dirname(expectedCanonicalLeaf)
+        : dirname(cur)
+      const next = isAbsolute(rawTarget)
+        ? rawTarget
+        : resolve(baseDir, rawTarget)
+      if (!pathIsApproved(hopsOk, next) || next === expectedCanonicalLeaf) {
+        throw new SymlinkResolutionChangedError(
+          refusingSymlinkLeafWriteMessage(filePath),
+        )
+      }
+      cur = next
+    }
+    if (linkHops === 0 || linkHops >= 64) {
+      throw new SymlinkResolutionChangedError(
+        refusingSymlinkLeafWriteMessage(filePath),
+      )
+    }
+    const resolved = safeResolvePath(fsImpl, cur)
+    if (
+      !resolved.isCanonical ||
+      !pathIsApproved(hopsOk, resolved.resolvedPath) ||
+      resolved.resolvedPath === expectedCanonicalLeaf
+    ) {
+      throw new SymlinkResolutionChangedError(
+        refusingSymlinkLeafWriteMessage(filePath),
+      )
+    }
+    try {
+      const targetStat = await fsPromises.lstat(resolved.resolvedPath)
+      if (targetStat.isSymbolicLink() || targetStat.isDirectory()) {
+        throw new SymlinkResolutionChangedError(
+          refusingSymlinkLeafWriteMessage(filePath),
+        )
+      }
+    } catch (err) {
+      if (err instanceof SymlinkResolutionChangedError) throw err
+      if (getErrnoCode(err) !== 'ENOENT') throw err
+      for (const anc of pathAncestors(dirname(expectedCanonicalLeaf))) {
+        if (resolved.resolvedPath === anc) {
+          throw new SymlinkResolutionChangedError(
+            refusingSymlinkLeafWriteMessage(filePath),
+          )
+        }
+      }
+    }
+  }
+
   const openViaPath = async (): Promise<ApprovedWrite> => {
     if (opts?.createParents) {
       await getFsImplementation().mkdir(dirname(filePath))
@@ -886,16 +1082,21 @@ export async function openApprovedWrite(
     }
     const resolvedParent = parent.resolvedPath
     if (!parentApproved(resolvedParent)) throw writeRefusal(filePath)
+    const canonicalPath = join(resolvedParent, leaf)
     if (opts?.leaf !== 'replace') {
       await assertLeafNotSymlink(filePath)
+    } else {
+      await assertLeafApprovedForReplace(filePath, canonicalPath)
     }
     return {
       ioPath: filePath,
-      canonicalPath: join(resolvedParent, leaf),
+      canonicalPath,
       recheckBeforeWrite: async () => {
         recheck()
         if (opts?.leaf !== 'replace') {
           await assertLeafNotSymlink(filePath)
+        } else {
+          await assertLeafApprovedForReplace(filePath, canonicalPath)
         }
       },
       close: async () => {},
@@ -1022,17 +1223,20 @@ export async function openApprovedWrite(
       resolvedDir = await dirOf(dirHandle, expected)
       if (resolvedDir !== expected) throw writeRefusal(filePath)
     }
+    const canonicalLeaf = join(landing, leaf)
+    const leafPath = join(
+      viaProc ? `/proc/self/fd/${dirHandle.fd}` : resolvedDir,
+      leaf,
+    )
     if (opts?.leaf !== 'replace') {
-      const leafPath = join(
-        viaProc ? `/proc/self/fd/${dirHandle.fd}` : resolvedDir,
-        leaf,
-      )
       await assertLeafNotSymlink(leafPath)
+    } else {
+      await assertLeafApprovedForReplace(leafPath, canonicalLeaf)
     }
     if (!viaProc) {
       recheck()
       const held = dirHandle
-      const ioPath = join(landing, leaf)
+      const ioPath = canonicalLeaf
       return {
         ioPath,
         canonicalPath: ioPath,
@@ -1040,6 +1244,8 @@ export async function openApprovedWrite(
           recheck()
           if (opts?.leaf !== 'replace') {
             await assertLeafNotSymlink(ioPath)
+          } else {
+            await assertLeafApprovedForReplace(ioPath, canonicalLeaf)
           }
         },
         close: () => held.close(),
@@ -1049,10 +1255,12 @@ export async function openApprovedWrite(
     const ioPath = `/proc/self/fd/${held.fd}/${leaf}`
     return {
       ioPath,
-      canonicalPath: join(landing, leaf),
+      canonicalPath: canonicalLeaf,
       recheckBeforeWrite: async () => {
         if (opts?.leaf !== 'replace') {
           await assertLeafNotSymlink(ioPath)
+        } else {
+          await assertLeafApprovedForReplace(ioPath, canonicalLeaf)
         }
       },
       close: () => held.close(),

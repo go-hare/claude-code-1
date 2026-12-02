@@ -1,9 +1,10 @@
 /**
  * densable `vIt` — Monitor({ws}) via `ws` (proxy / tls / maxPayload / cf-mitigated).
  */
+import type { LookupAddress } from 'dns'
 import { lookup as dnsLookup } from 'dns/promises'
 import type { Agent, IncomingMessage } from 'http'
-import { isIP } from 'net'
+import { isIP, type LookupFunction } from 'net'
 import type { ConnectionOptions } from 'tls'
 import WebSocket from 'ws'
 import { monitorSocketRegistry, oF } from '../services/artifactAutoReact/oF.js'
@@ -20,6 +21,7 @@ import { isEnvTruthy } from './envUtils.js'
 import { getErrnoCode } from './errors.js'
 import { isBlockedAddress } from './hooks/ssrfGuard.js'
 import {
+  MONITOR_STREAM_DEBOUNCE_MS,
   createMonitorStreamPump,
   monitorExpiredEvent,
   notifyMonitorStreamEvent,
@@ -28,6 +30,7 @@ import { getWebSocketTLSOptions } from './mtls.js'
 import { getWebSocketProxyAgent, getWebSocketProxyUrl } from './proxy.js'
 import { leftoverPolicyLimitsDp } from './policyLimitsCore.js'
 import { shouldAllowManagedSandboxDomainsOnly } from './sandbox/sandbox-adapter.js'
+import { getBootstrapSession, runWithSession } from './sessionHost.js'
 import {
   getSettings_DEPRECATED,
   getSettingsForSource,
@@ -298,6 +301,55 @@ export function isBlockedMonitorHostname(host: string): boolean {
  * `CLAUDE_CODE_PROXY_RESOLVES_HOSTS` is truthy, local lookup fails with
  * `EAI_AGAIN` or `ENOTFOUND`, and the hostname is not loopback/metadata/empty-label.
  */
+function createPinnedMonitorLookup(
+  expectedHost: string,
+  pinned: LookupAddress,
+): LookupFunction {
+  const normalizedExpected = expectedHost.trim().toLowerCase()
+  return (hostname, options, callback) => {
+    const cb =
+      typeof options === 'function'
+        ? (options as unknown as (
+            err: NodeJS.ErrnoException | null,
+            address: string | LookupAddress[],
+            family?: number,
+          ) => void)
+        : (callback as unknown as (
+            err: NodeJS.ErrnoException | null,
+            address: string | LookupAddress[],
+            family?: number,
+          ) => void)
+    const opts = typeof options === 'object' && options !== null ? options : {}
+    const reqHost = hostname
+      .trim()
+      .replace(/^\[|\]$/g, '')
+      .toLowerCase()
+    if (reqHost !== normalizedExpected) {
+      cb(
+        new MonitorWsPreconditionError(
+          `pinned lookup refused unexpected hostname ${hostname} (expected ${expectedHost})`,
+        ) as NodeJS.ErrnoException,
+        '',
+      )
+      return
+    }
+    if (isBlockedAddress(pinned.address)) {
+      cb(
+        new MonitorWsPreconditionError(
+          `${expectedHost} resolves to ${pinned.address}, which is in a private, link-local, or cloud-metadata range`,
+        ) as NodeJS.ErrnoException,
+        '',
+      )
+      return
+    }
+    if (opts.all) {
+      cb(null, [{ address: pinned.address, family: pinned.family }])
+    } else {
+      cb(null, pinned.address, pinned.family)
+    }
+  }
+}
+
 export async function resolveMonitorWsUrl(
   url: string,
   opts: ResolveMonitorWsOptions = {},
@@ -306,6 +358,7 @@ export async function resolveMonitorWsUrl(
   url: string
   headers?: Record<string, string>
   tls?: ConnectionOptions
+  lookup?: LookupFunction
 }> {
   let parsed: URL
   try {
@@ -356,10 +409,20 @@ export async function resolveMonitorWsUrl(
       )
     }
   }
-  if (opts.proxy || parsed.protocol === 'wss:') {
+  if (opts.proxy) {
     return { url, ...(opts.tls !== undefined ? { tls: opts.tls } : {}) }
   }
   const v4 = records.find(r => r.family === 4) ?? records[0]!
+  if (parsed.protocol === 'wss:') {
+    // Keep original URL so TLS SNI and certificate hostname verification use
+    // the real hostname, while pinning DNS resolution via custom `lookup` to
+    // prevent DNS-rebinding TOCTOU past `isBlockedAddress`.
+    return {
+      url,
+      lookup: createPinnedMonitorLookup(host, v4),
+      ...(opts.tls !== undefined ? { tls: opts.tls } : {}),
+    }
+  }
   const originalHost = parsed.host
   parsed.hostname = v4.family === 6 ? `[${v4.address}]` : v4.address
   return {
@@ -408,6 +471,12 @@ export async function spawnMonitorWebSocket(
       )
     }
   }
+  // Capture the active SessionHost ALS context so all socket listeners, timers,
+  // and shutdown cleanup callbacks access this host's monitorSocketRegistry,
+  // message queue, and task keepalives instead of falling back to default host.
+  const capturedSession = getBootstrapSession()
+  const inSession = <T>(fn: () => T): T => runWithSession(capturedSession, fn)
+
   const registry = input.taskRegistry
   const taskId = input.reuseTaskId ?? generateTaskId('monitor_ws')
   const startedAt = Date.now()
@@ -418,22 +487,32 @@ export async function spawnMonitorWebSocket(
     description: input.description,
     agentId: input.agentId,
     taskRef,
-    isStopped: () => {
-      const task = registry.get(taskId)
-      return task === undefined || task.status === 'killed'
+    schedule: flush => {
+      const timer = setTimeout(
+        () => inSession(flush),
+        MONITOR_STREAM_DEBOUNCE_MS,
+      )
+      timer.unref?.()
+      return () => clearTimeout(timer)
     },
-    killTask: () => {
-      if (
-        closeHandle === undefined ||
-        monitorSocketRegistry.get(taskId)?.close !== closeHandle
-      ) {
-        return false
-      }
-      oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
-        quiet: true,
-      })
-      return true
-    },
+    isStopped: () =>
+      inSession(() => {
+        const task = registry.get(taskId)
+        return task === undefined || task.status === 'killed'
+      }),
+    killTask: () =>
+      inSession(() => {
+        if (
+          closeHandle === undefined ||
+          monitorSocketRegistry.get(taskId)?.close !== closeHandle
+        ) {
+          return false
+        }
+        oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
+          quiet: true,
+        })
+        return true
+      }),
   })
 
   const proxyUrl =
@@ -450,23 +529,25 @@ export async function spawnMonitorWebSocket(
   const timeoutId = input.persistent
     ? undefined
     : setTimeout(() => {
-        if (pump.isClosed()) return
-        if (!input.quietLifecycle) {
-          pump.flush()
+        inSession(() => {
           if (pump.isClosed()) return
-          notifyMonitorStreamEvent(
-            input.description,
-            monitorExpiredEvent(
-              input.timeoutMs,
-              pump.eventCount(),
-              input.bounded === true,
-            ),
-            taskId,
-            { isHousekeeping: true, agentId: input.agentId },
-          )
-        }
-        oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
-          quiet: true,
+          if (!input.quietLifecycle) {
+            pump.flush()
+            if (pump.isClosed()) return
+            notifyMonitorStreamEvent(
+              input.description,
+              monitorExpiredEvent(
+                input.timeoutMs,
+                pump.eventCount(),
+                input.bounded === true,
+              ),
+              taskId,
+              { isHousekeeping: true, agentId: input.agentId },
+            )
+          }
+          oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
+            quiet: true,
+          })
         })
       }, input.timeoutMs)
   timeoutId?.unref?.()
@@ -497,7 +578,11 @@ export async function spawnMonitorWebSocket(
     addKeepaliveReason(input.agentId, monitorKeepaliveReason(taskId), registry)
   }
   const unregisterCleanup = registerCleanup(async () => {
-    oF(taskId, registry as unknown as Parameters<typeof oF>[1], { quiet: true })
+    inSession(() => {
+      oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
+        quiet: true,
+      })
+    })
   })
 
   try {
@@ -509,6 +594,7 @@ export async function spawnMonitorWebSocket(
         : agent !== undefined
           ? { agent }
           : {}),
+      ...(resolved.lookup ? { lookup: resolved.lookup } : {}),
       ...resolved.tls,
       ...(resolved.tls ? { tls: resolved.tls } : {}),
       headers: { ...extraHeaders, ...(resolved.headers ?? {}) },
@@ -517,20 +603,29 @@ export async function spawnMonitorWebSocket(
   } catch (error) {
     if (timeoutId) clearTimeout(timeoutId)
     unregisterCleanup()
+    if (input.agentId) {
+      removeKeepaliveReason(
+        input.agentId,
+        monitorKeepaliveReason(taskId),
+        registry,
+      )
+    }
     oF(taskId, registry as unknown as Parameters<typeof oF>[1], { quiet: true })
     throw error
   }
   const sock = socket
   const terminate = (): void => {
-    unregisterCleanup()
-    if (keepaliveTimer) clearInterval(keepaliveTimer)
-    if (timeoutId) clearTimeout(timeoutId)
-    pump.dropAndClose()
-    try {
-      sock.terminate()
-    } catch {
-      // already closed
-    }
+    inSession(() => {
+      unregisterCleanup()
+      if (keepaliveTimer) clearInterval(keepaliveTimer)
+      if (timeoutId) clearTimeout(timeoutId)
+      pump.dropAndClose()
+      try {
+        sock.terminate()
+      } catch {
+        // already closed
+      }
+    })
   }
   closeHandle = terminate
   // gold Hnr / `D=()=>E1n(i,l)` — register including CONNECTING so oF can close.
@@ -548,237 +643,269 @@ export async function spawnMonitorWebSocket(
     registry.get(taskId)?.status === 'running'
 
   sock.on('open', () => {
-    if (!stillRunning()) return
-    try {
-      input.onLifecycle?.('open', undefined, Date.now() - startedAt)
-    } catch {
-      // ignore
-    }
-    const ka = input.keepalive
-    if (ka) {
-      for (const frame of ka.openFrames ?? []) {
-        try {
-          sock.send(frame)
-        } catch {
-          // ignore
-        }
+    inSession(() => {
+      if (!stillRunning()) return
+      // Defense-in-depth: if the underlying socket exposes the connected peer IP
+      // (e.g. Node `ws`), verify it was not rebound to an SSRF-blocked address.
+      const peerAddr = (
+        sock as unknown as { _socket?: { remoteAddress?: string } }
+      )._socket?.remoteAddress
+      if (peerAddr && isBlockedAddress(peerAddr)) {
+        logForDebugging(
+          `[callWs] closing socket: peer address ${peerAddr} is in an SSRF-blocked range`,
+          { level: 'warn' },
+        )
+        oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
+          quiet: true,
+        })
+        return
       }
-      lastActivity = Date.now()
-      const stamp = { lastAt: lastActivity }
-      keepaliveTimer = setInterval(() => {
-        const now = Date.now()
-        if (ka.deadlineMs !== undefined && now - lastActivity > ka.deadlineMs) {
-          try {
-            sock.terminate()
-          } catch {
-            // ignore
-          }
-          return
-        }
-        let every = ka.sendEveryMs
-        try {
-          const dyn =
-            typeof ka.sendEveryMs === 'function'
-              ? (ka.sendEveryMs as () => number)()
-              : ka.sendEveryMs
-          every = dyn ?? ka.intervalMs
-        } catch {
-          every = ka.intervalMs
-        }
-        if (
-          !(
-            ka.deadlineMs !== undefined &&
-            now - lastActivity > ka.deadlineMs - every * 2
-          ) &&
-          now - stamp.lastAt < every - ka.intervalMs / 2
-        ) {
-          return
-        }
-        stamp.lastAt = now
-        const frames =
-          typeof ka.frame === 'function'
-            ? ka.frame()
-            : typeof ka.frame === 'string'
-              ? [ka.frame]
-              : ka.frame
-        for (const frame of frames) {
+      try {
+        input.onLifecycle?.('open', undefined, Date.now() - startedAt)
+      } catch {
+        // ignore
+      }
+      const ka = input.keepalive
+      if (ka) {
+        for (const frame of ka.openFrames ?? []) {
           try {
             sock.send(frame)
           } catch {
             // ignore
           }
         }
-      }, ka.intervalMs)
-      keepaliveTimer.unref?.()
-    }
-    if (input.onSender && stillRunning()) {
-      try {
-        input.onSender((frame: string) => {
-          sock.send(frame)
-        })
-      } catch {
-        // ignore
+        lastActivity = Date.now()
+        const stamp = { lastAt: lastActivity }
+        keepaliveTimer = setInterval(() => {
+          inSession(() => {
+            const now = Date.now()
+            if (
+              ka.deadlineMs !== undefined &&
+              now - lastActivity > ka.deadlineMs
+            ) {
+              try {
+                sock.terminate()
+              } catch {
+                // ignore
+              }
+              return
+            }
+            let every = ka.sendEveryMs
+            try {
+              const dyn =
+                typeof ka.sendEveryMs === 'function'
+                  ? (ka.sendEveryMs as () => number)()
+                  : ka.sendEveryMs
+              every = dyn ?? ka.intervalMs
+            } catch {
+              every = ka.intervalMs
+            }
+            if (
+              !(
+                ka.deadlineMs !== undefined &&
+                now - lastActivity > ka.deadlineMs - every * 2
+              ) &&
+              now - stamp.lastAt < every - ka.intervalMs / 2
+            ) {
+              return
+            }
+            stamp.lastAt = now
+            const frames =
+              typeof ka.frame === 'function'
+                ? ka.frame()
+                : typeof ka.frame === 'string'
+                  ? [ka.frame]
+                  : ka.frame
+            for (const frame of frames) {
+              try {
+                sock.send(frame)
+              } catch {
+                // ignore
+              }
+            }
+          })
+        }, ka.intervalMs)
+        keepaliveTimer.unref?.()
       }
-    }
+      if (input.onSender && stillRunning()) {
+        try {
+          input.onSender((frame: string) => {
+            sock.send(frame)
+          })
+        } catch {
+          // ignore
+        }
+      }
+    })
   })
 
   sock.on('ping', () => {
-    lastActivity = Date.now()
+    inSession(() => {
+      lastActivity = Date.now()
+    })
   })
 
   sock.on('message', (data, isBinary) => {
-    if (!stillRunning()) return
-    lastActivity = Date.now()
-    const n = frameBytes(data)
-    if (n > MAX_PAYLOAD) {
-      notifyMonitorStreamEvent(
-        input.description,
-        `[Dropped ${n}-byte frame (exceeds ${MAX_PAYLOAD}); closing]`,
-        taskId,
-        {
-          isHousekeeping: true,
-          agentId: input.agentId,
-          turnAttribution: 'none',
-        },
-      )
-      oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
-        quiet: true,
-      })
-      return
-    }
-    if (isBinary) {
-      if (typeof input.transform === 'function') return
-      pump.onData(`[binary frame, ${n} bytes]\n`)
-      return
-    }
-    let text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data)
-    if (typeof input.transform === 'function') {
-      let next: string | null
-      try {
-        next = input.transform(text)
-      } catch {
-        next = null
+    inSession(() => {
+      if (!stillRunning()) return
+      lastActivity = Date.now()
+      const n = frameBytes(data)
+      if (n > MAX_PAYLOAD) {
+        notifyMonitorStreamEvent(
+          input.description,
+          `[Dropped ${n}-byte frame (exceeds ${MAX_PAYLOAD}); closing]`,
+          taskId,
+          {
+            isHousekeeping: true,
+            agentId: input.agentId,
+            turnAttribution: 'none',
+          },
+        )
+        oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
+          quiet: true,
+        })
+        return
       }
-      if (next === null) return
-      text = next
-    }
-    pump.onData(`${text}\n`)
+      if (isBinary) {
+        if (typeof input.transform === 'function') return
+        pump.onData(`[binary frame, ${n} bytes]\n`)
+        return
+      }
+      let text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data)
+      if (typeof input.transform === 'function') {
+        let next: string | null
+        try {
+          next = input.transform(text)
+        } catch {
+          next = null
+        }
+        if (next === null) return
+        text = next
+      }
+      pump.onData(`${text}\n`)
+    })
   })
 
   // densable vIt @194298050 — register unconditionally (on Bun Windows 101 may
   // fire here too; `if (g === 101) return` ignores a working upgrade).
   sock.on('unexpected-response', (_req, res: IncomingMessage | undefined) => {
-    const g = res?.statusCode ?? 0
-    if (g === 101) return
-    const headers = res?.headers ?? {}
-    const cf = headers['cf-mitigated'] !== undefined
-    upgradeReject = upgradeRejectCode(g, cf)
-    logForDebugging(
-      `[callWs] upgrade rejected: status=${g} cf-mitigated=${String(headers['cf-mitigated'])} cf-ray=${String(headers['cf-ray'])}`,
-    )
-    res?.resume?.()
-    if (!input.quietLifecycle && stillRunning()) {
-      notifyMonitorStreamEvent(
-        input.description,
-        `[WebSocket upgrade rejected: HTTP ${g}]`,
-        taskId,
-        {
-          isHousekeeping: true,
-          agentId: input.agentId,
-          turnAttribution: 'none',
-        },
+    inSession(() => {
+      const g = res?.statusCode ?? 0
+      if (g === 101) return
+      const headers = res?.headers ?? {}
+      const cf = headers['cf-mitigated'] !== undefined
+      upgradeReject = upgradeRejectCode(g, cf)
+      logForDebugging(
+        `[callWs] upgrade rejected: status=${g} cf-mitigated=${String(headers['cf-mitigated'])} cf-ray=${String(headers['cf-ray'])}`,
       )
-    }
-    try {
-      sock.terminate()
-    } catch {
-      // ignore
-    }
+      res?.resume?.()
+      if (!input.quietLifecycle && stillRunning()) {
+        notifyMonitorStreamEvent(
+          input.description,
+          `[WebSocket upgrade rejected: HTTP ${g}]`,
+          taskId,
+          {
+            isHousekeeping: true,
+            agentId: input.agentId,
+            turnAttribution: 'none',
+          },
+        )
+      }
+      try {
+        sock.terminate()
+      } catch {
+        // ignore
+      }
+    })
   })
 
   sock.on('error', (err: Error) => {
-    if (keepaliveTimer) clearInterval(keepaliveTimer)
-    try {
-      input.onSenderClosed?.()
-    } catch {
-      // ignore
-    }
-    logForDebugging(`[callWs] socket error: ${err.message}`)
-    if (
-      !input.quietLifecycle &&
-      upgradeReject === undefined &&
-      stillRunning()
-    ) {
-      notifyMonitorStreamEvent(
-        input.description,
-        `[WebSocket error: ${err.message}]`,
-        taskId,
-        {
-          isHousekeeping: true,
-          agentId: input.agentId,
-          turnAttribution: 'none',
-        },
-      )
-    }
+    inSession(() => {
+      if (keepaliveTimer) clearInterval(keepaliveTimer)
+      try {
+        input.onSenderClosed?.()
+      } catch {
+        // ignore
+      }
+      logForDebugging(`[callWs] socket error: ${err.message}`)
+      if (
+        !input.quietLifecycle &&
+        upgradeReject === undefined &&
+        stillRunning()
+      ) {
+        notifyMonitorStreamEvent(
+          input.description,
+          `[WebSocket error: ${err.message}]`,
+          taskId,
+          {
+            isHousekeeping: true,
+            agentId: input.agentId,
+            turnAttribution: 'none',
+          },
+        )
+      }
+    })
   })
 
   const finish = (code: number, reason: Buffer): void => {
-    if (timeoutId) clearTimeout(timeoutId)
-    if (keepaliveTimer) clearInterval(keepaliveTimer)
-    const wasRunning = stillRunning()
-    if (wasRunning) pump.flushAndClose()
-    else pump.dropAndClose()
-    try {
-      input.onSenderClosed?.()
-    } catch {
-      // ignore
-    }
-    live = false
-    unregisterCleanup()
-    if (!wasRunning) {
-      if (monitorSocketRegistry.get(taskId)?.close === terminate) {
-        monitorSocketRegistry.delete(taskId)
+    inSession(() => {
+      if (timeoutId) clearTimeout(timeoutId)
+      if (keepaliveTimer) clearInterval(keepaliveTimer)
+      const wasRunning = stillRunning()
+      if (wasRunning) pump.flushAndClose()
+      else pump.dropAndClose()
+      try {
+        input.onSenderClosed?.()
+      } catch {
+        // ignore
       }
-      const current = registry.get(taskId)
-      if (
-        input.agentId &&
-        (!current ||
-          ('abortController' in current &&
-            current.abortController === abortController))
-      ) {
-        removeKeepaliveReason(
-          input.agentId,
-          monitorKeepaliveReason(taskId),
-          registry,
+      live = false
+      unregisterCleanup()
+      if (!wasRunning) {
+        if (monitorSocketRegistry.get(taskId)?.close === terminate) {
+          monitorSocketRegistry.delete(taskId)
+        }
+        const current = registry.get(taskId)
+        if (
+          input.agentId &&
+          (!current ||
+            ('abortController' in current &&
+              current.abortController === abortController))
+        ) {
+          removeKeepaliveReason(
+            input.agentId,
+            monitorKeepaliveReason(taskId),
+            registry,
+          )
+        }
+        return
+      }
+      try {
+        input.onLifecycle?.(
+          'close',
+          upgradeReject ?? String(code),
+          Date.now() - startedAt,
+        )
+      } catch {
+        // ignore
+      }
+      if (!input.quietLifecycle) {
+        const extra = reason.length ? ` ${reason.toString('utf8')}` : ''
+        notifyMonitorStreamEvent(
+          input.description,
+          `[WebSocket closed: ${code}${extra}]`,
+          taskId,
+          {
+            isHousekeeping: true,
+            agentId: input.agentId,
+            turnAttribution: 'none',
+          },
         )
       }
-      return
-    }
-    try {
-      input.onLifecycle?.(
-        'close',
-        upgradeReject ?? String(code),
-        Date.now() - startedAt,
-      )
-    } catch {
-      // ignore
-    }
-    if (!input.quietLifecycle) {
-      const extra = reason.length ? ` ${reason.toString('utf8')}` : ''
-      notifyMonitorStreamEvent(
-        input.description,
-        `[WebSocket closed: ${code}${extra}]`,
-        taskId,
-        {
-          isHousekeeping: true,
-          agentId: input.agentId,
-          turnAttribution: 'none',
-        },
-      )
-    }
-    oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
-      quiet: true,
-      connectionLost: true,
+      oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
+        quiet: true,
+        connectionLost: true,
+      })
     })
   }
   sock.on('close', finish)
@@ -790,24 +917,26 @@ export async function spawnMonitorWebSocket(
   if (input.ambient) {
     const handshakeMs = input.handshakeDeadlineMs ?? HANDSHAKE_MS
     const handshake = setTimeout(() => {
-      if (
-        sock.readyState === WebSocket.CONNECTING &&
-        monitorSocketRegistry.get(taskId)?.close === terminate
-      ) {
-        try {
-          input.onLifecycle?.(
-            'close',
-            'handshake_timeout',
-            Date.now() - startedAt,
-          )
-        } catch {
-          // ignore
+      inSession(() => {
+        if (
+          sock.readyState === WebSocket.CONNECTING &&
+          monitorSocketRegistry.get(taskId)?.close === terminate
+        ) {
+          try {
+            input.onLifecycle?.(
+              'close',
+              'handshake_timeout',
+              Date.now() - startedAt,
+            )
+          } catch {
+            // ignore
+          }
+          oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
+            quiet: true,
+            connectionLost: true,
+          })
         }
-        oF(taskId, registry as unknown as Parameters<typeof oF>[1], {
-          quiet: true,
-          connectionLost: true,
-        })
-      }
+      })
     }, handshakeMs)
     handshake.unref?.()
     abortController.signal.addEventListener(

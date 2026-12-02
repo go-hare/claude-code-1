@@ -194,7 +194,7 @@ import {
   CODE_MODE_ONLY_TOOLS,
   hideCodeModeOnlyTools,
   isCodeModeEnabled,
-  registerCodeModePrimitiveToolsResolver,
+  registerDefaultCodeModePrimitiveToolsResolver,
   wrapReplToolForCodeMode,
 } from './services/codeMode/index.js'
 import {
@@ -593,7 +593,7 @@ export function getMergedTools(
 // background subagents, and mod `$.tool.call` / `$.tool.check` can resolve
 // built-in tools hidden behind `REPL` while honoring deny rules, `--tools`,
 // `--restricted`, plugin `tool.list`, org-blocked MCP tools, and grants.
-registerCodeModePrimitiveToolsResolver<Tool>(
+registerDefaultCodeModePrimitiveToolsResolver<Tool>(
   (currentTools, permissionContext, primitiveToolGrant) => {
     const permCtx = permissionContext as ToolPermissionContext | undefined
     const filterSet = (list: readonly Tool[]): Tool[] =>

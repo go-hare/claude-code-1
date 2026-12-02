@@ -403,6 +403,20 @@ async function recordTargetIdentity(
   }
 }
 
+const MAX_TRACKED_LINKED_OUTPUTS = 2000
+
+function pruneLinkedOutputsMap(state: HostDiskOutputState): void {
+  while (state.linkedOutputs.size > MAX_TRACKED_LINKED_OUTPUTS) {
+    const oldestKey = state.linkedOutputs.keys().next().value
+    if (oldestKey === undefined) break
+    const oldestTarget = state.linkedOutputs.get(oldestKey)
+    state.linkedOutputs.delete(oldestKey)
+    if (oldestTarget !== undefined) {
+      state.outputPathBindings.delete(oldestTarget)
+    }
+  }
+}
+
 async function registerLinkedOutput(
   linkPath: string,
   targetPath: string,
@@ -415,6 +429,7 @@ async function registerLinkedOutput(
     canonicalizeTaskOutputPath(linkPath, state),
     targetPath,
   )
+  pruneLinkedOutputsMap(state)
 }
 
 function getRecordedTargetIdentity(
@@ -434,9 +449,46 @@ function getRecordedTargetIdentity(
   return id
 }
 
+async function isAllowedPreSessionProjectTranscriptTarget(
+  rawTarget: string,
+): Promise<boolean> {
+  if (
+    !isAbsolute(rawTarget) ||
+    rawTarget.includes('\0') ||
+    rawTarget.split(/[\\/]/).includes('..')
+  ) {
+    return false
+  }
+  const configRoot = resolve(getClaudeConfigHomeDir())
+  const projectsRoot = join(configRoot, 'projects')
+  const normalizedTarget = resolve(rawTarget)
+  if (
+    !normalizedTarget.startsWith(projectsRoot + sep) ||
+    !normalizedTarget.toLowerCase().endsWith('.jsonl')
+  ) {
+    return false
+  }
+  // If the target already exists, verify its realpath also stays strictly inside
+  // <configRoot>/projects/ and ends with .jsonl (preventing symlink bounce out of projects/).
+  const [realProjectsRoot, realTarget] = await Promise.all([
+    realpath(projectsRoot).catch(() => null),
+    realpath(normalizedTarget).catch(() => null),
+  ])
+  if (realTarget !== null) {
+    if (
+      realProjectsRoot === null ||
+      !realTarget.startsWith(realProjectsRoot + sep) ||
+      !realTarget.toLowerCase().endsWith('.jsonl')
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 /**
  * Official 2.1.331 `pt(e, n, r)` — allow inheriting an unregistered symlink ONLY
- * when its target is absolute and inside the tasks root or `CLAUDE_CONFIG_DIR`
+ * when its target is absolute and inside the tasks root or `<CLAUDE_CONFIG_DIR>/projects/.../*.jsonl`
  * AND the symlink's `ctimeMs` strictly predates `linksInheritedBeforeFor(dir)`.
  */
 async function inheritPreSessionOutputSymlink(
@@ -445,13 +497,14 @@ async function inheritPreSessionOutputSymlink(
   rawTarget: string,
   state: HostDiskOutputState,
 ): Promise<string> {
-  const configRoot = resolve(getClaudeConfigHomeDir())
-  const inConfigDir =
-    isAbsolute(rawTarget) && resolve(rawTarget).startsWith(configRoot + sep)
-  if (
-    !isAbsolute(rawTarget) ||
-    (!isUnderTaskOutputRoot(rawTarget) && !inConfigDir)
-  ) {
+  const hasTraversal =
+    rawTarget.includes('\0') || rawTarget.split(/[\\/]/).includes('..')
+  const inTasksRoot =
+    !hasTraversal && isAbsolute(rawTarget) && isUnderTaskOutputRoot(rawTarget)
+  const inProjectsTranscript =
+    !inTasksRoot &&
+    (await isAllowedPreSessionProjectTranscriptTarget(rawTarget))
+  if (!inTasksRoot && !inProjectsTranscript) {
     throw new TaskOutputSwapRefusedError(
       canonicalLinkPath,
       'output is an unregistered symlink of a shape this session does not create',
@@ -799,19 +852,75 @@ async function ensureOutputDir(
   await pinWriteTarget(dir)
 }
 
+const TASK_ID_MAX_LEN = 200
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
+/**
+ * Validate `taskId` before joining into `<tasksDir>/<taskId>.output`.
+ * Rejects path separators, traversal segments (`..`, `.`), NUL/control bytes,
+ * Windows drive/ADS colons, and empty/overlong IDs.
+ */
+export function validateTaskOutputId(taskId: string): void {
+  if (
+    typeof taskId !== 'string' ||
+    taskId.length === 0 ||
+    taskId.length > TASK_ID_MAX_LEN ||
+    taskId === '.' ||
+    taskId === '..' ||
+    taskId.includes('/') ||
+    taskId.includes('\\') ||
+    taskId.includes('..') ||
+    taskId.includes(':') ||
+    hasControlChar(taskId)
+  ) {
+    throw new Error(
+      `Invalid task ID for task output: ${JSON.stringify(taskId)}`,
+    )
+  }
+}
+
 function getTaskOutputPathForState(
   taskId: string,
   state: HostDiskOutputState,
 ): string {
-  return join(getTaskOutputDirForState(state), `${taskId}.output`)
+  validateTaskOutputId(taskId)
+  const dir = getTaskOutputDirForState(state)
+  const fileName = `${taskId}.output`
+  const joined = join(dir, fileName)
+  if (dirname(joined) !== dir || basename(joined) !== fileName) {
+    throw new Error(
+      `Invalid task ID for task output: ${JSON.stringify(taskId)}`,
+    )
+  }
+  return joined
 }
 
 /**
  * Get the output file path for a task
  */
 export function getTaskOutputPath(taskId: string): string {
+  validateTaskOutputId(taskId)
   if (isDisklessActive()) {
     throw new Error('Task output is not written to disk in a diskless session')
+  }
+  return getTaskOutputPathForState(taskId, getHostDiskOutputState())
+}
+
+/**
+ * Safe helper for notification/UI callers that need the output path when on
+ * disk or an empty string in diskless mode without throwing.
+ */
+export function getTaskOutputPathOrEmpty(taskId: string): string {
+  validateTaskOutputId(taskId)
+  if (isDisklessActive()) {
+    return ''
   }
   return getTaskOutputPathForState(taskId, getHostDiskOutputState())
 }
@@ -822,6 +931,7 @@ const TASK_OUTPUT_NOT_REGULAR = 'not a regular nlink-1 file'
 async function resolveTaskOutputReadPathWithState(
   path: string,
   depth: number,
+  relooked: boolean,
   state: HostDiskOutputState,
 ): Promise<string | null> {
   const canonical = canonicalizeTaskOutputPath(path, state)
@@ -835,13 +945,19 @@ async function resolveTaskOutputReadPathWithState(
       state,
     )
     if (target === null) {
-      return resolveTaskOutputReadPathWithState(path, depth, state)
+      if (relooked) {
+        throw new TaskOutputSwapRefusedError(
+          canonical,
+          'output leaf changed during resolve',
+        )
+      }
+      return resolveTaskOutputReadPathWithState(canonical, depth, true, state)
     }
     if (isUnderTaskOutputRoot(target)) {
       if (depth > 0) {
         throw new TaskOutputSwapRefusedError(canonical, 'output links chain')
       }
-      return resolveTaskOutputReadPathWithState(target, depth + 1, state)
+      return resolveTaskOutputReadPathWithState(target, depth + 1, false, state)
     }
     let resolvedTarget: string
     try {
@@ -889,6 +1005,7 @@ export async function resolveTaskOutputReadPath(
   return resolveTaskOutputReadPathWithState(
     path,
     depth,
+    false,
     getHostDiskOutputState(),
   )
 }
@@ -1308,7 +1425,7 @@ async function readTaskOutputRange(
 }
 
 /** Tail last maxBytes through densable XX open-read. */
-async function tailTaskOutput(
+export async function tailTaskOutput(
   path: string,
   maxBytes: number,
 ): Promise<{ content: string; bytesRead: number; bytesTotal: number }> {
@@ -1393,18 +1510,25 @@ export class DiskTaskOutput {
   #flushResolve: (() => void) | null = null
 
   constructor(taskId: string, outputPath?: string) {
+    if (outputPath === undefined) {
+      validateTaskOutputId(taskId)
+    }
     this.#hostState = getHostDiskOutputState()
-    this.#path =
-      outputPath ?? getTaskOutputPathForState(taskId, this.#hostState)
+    if (outputPath !== undefined) {
+      this.#path = outputPath
+    } else if (isDisklessActive()) {
+      this.#path = ''
+    } else {
+      this.#path = getTaskOutputPathForState(taskId, this.#hostState)
+    }
   }
 
   append(content: string): void {
-    if (this.#capped) {
+    if (this.#capped || isDisklessActive() || !this.#path) {
       return
     }
-    // content.length (UTF-16 code units) undercounts UTF-8 bytes by at most ~3×.
-    // Acceptable for a coarse disk-fill guard — avoids re-scanning every chunk.
-    this.#bytesWritten += content.length
+    // Enforce exact UTF-8 byte cap so multi-byte UTF-8 cannot amplify disk usage up to 3×.
+    this.#bytesWritten += Buffer.byteLength(content, 'utf8')
     if (this.#bytesWritten > MAX_TASK_OUTPUT_BYTES) {
       this.#capped = true
     }
@@ -1422,6 +1546,9 @@ export class DiskTaskOutput {
   }
 
   appendTrailer(content: string, kind: TaskOutputTrailerKind): void {
+    if (isDisklessActive() || !this.#path) {
+      return
+    }
     if (!this.#capped) {
       this.#trailerKind = kind
     }
@@ -1466,13 +1593,39 @@ export class DiskTaskOutput {
         }
         while (true) {
           const generation = this.#generation
+          const batchTrailerKind = this.#trailerKind
+          const preserveBatchForEbusy = batchTrailerKind !== null
+          let savedBatch: string[] | null = null
+          let savedChars = 0
           try {
+            if (preserveBatchForEbusy) {
+              savedBatch = [...this.#queue]
+              savedChars = this.#unwrittenChars
+            }
             await this.#writeAllChunks()
+            savedBatch = null
           } catch (t) {
             if (this.#generation === generation) {
-              this.#lostOutput = true
-              this.#queue.unshift(UNWRITTEN_OUTPUT_NOTICE)
-              this.#unwrittenChars += UNWRITTEN_OUTPUT_NOTICE.length
+              const isWinEbusy =
+                (process.platform === 'win32' || getPlatform() === 'windows') &&
+                getErrnoCode(t) === 'EBUSY'
+              if (
+                isWinEbusy &&
+                batchTrailerKind !== null &&
+                savedBatch !== null
+              ) {
+                // Restore the trailer batch and kind so #drain enters the EBUSY
+                // backoff retry loop instead of losing the closing line.
+                this.#queue.unshift(...savedBatch)
+                this.#unwrittenChars += savedChars
+                if (this.#trailerKind === null) {
+                  this.#trailerKind = batchTrailerKind
+                }
+              } else {
+                this.#lostOutput = true
+                this.#queue.unshift(UNWRITTEN_OUTPUT_NOTICE)
+                this.#unwrittenChars += UNWRITTEN_OUTPUT_NOTICE.length
+              }
             }
             throw t
           }
@@ -1596,7 +1749,8 @@ export class DiskTaskOutput {
   }
 
   #ebusyTrailerKind(e: unknown): TaskOutputTrailerKind | null {
-    return process.platform === 'win32' && getErrnoCode(e) === 'EBUSY'
+    return (process.platform === 'win32' || getPlatform() === 'windows') &&
+      getErrnoCode(e) === 'EBUSY'
       ? this.#trailerKind
       : null
   }
@@ -1668,9 +1822,12 @@ export async function _clearOutputsForTest(): Promise<void> {
     await Promise.allSettled([...state.pendingOutputOps])
   }
   state.diskOutputs.clear()
+  state.linkedOutputs.clear()
+  state.outputPathBindings.clear()
 }
 
 function getOrCreateOutput(taskId: string): DiskTaskOutput {
+  validateTaskOutputId(taskId)
   const { diskOutputs } = getHostDiskOutputState()
   let output = diskOutputs.get(taskId)
   if (!output) {
@@ -1685,6 +1842,10 @@ function getOrCreateOutput(taskId: string): DiskTaskOutput {
  * Creates the file if it doesn't exist.
  */
 export function appendTaskOutput(taskId: string, content: string): void {
+  validateTaskOutputId(taskId)
+  if (isDisklessActive()) {
+    return
+  }
   getOrCreateOutput(taskId).append(content)
 }
 
@@ -1696,6 +1857,10 @@ export function appendTaskOutputTrailer(
   taskId: string,
   outcome: 'killed' | { exitCode: number | null | undefined },
 ): void {
+  validateTaskOutputId(taskId)
+  if (isDisklessActive()) {
+    return
+  }
   const output = getOrCreateOutput(taskId)
   if (outcome === 'killed') {
     output.appendTrailer('\n[killed]\n', 'killed')
@@ -1738,6 +1903,25 @@ export function evictTaskOutput(taskId: string): Promise<void> {
         }
         state.diskOutputs.delete(taskId)
       }
+      if (!isDisklessActive()) {
+        try {
+          const outputPath = canonicalizeTaskOutputPath(
+            getTaskOutputPathForState(taskId, state),
+            state,
+          )
+          const st = await lstatOrNull(outputPath)
+          if (st === null || !st.isSymbolicLink()) {
+            const prevTarget = state.linkedOutputs.get(outputPath)
+            state.linkedOutputs.delete(outputPath)
+            if (prevTarget !== undefined) {
+              state.outputPathBindings.delete(prevTarget)
+            }
+          }
+          pruneLinkedOutputsMap(state)
+        } catch {
+          // Ignore invalid taskId during eviction cleanup
+        }
+      }
     })(),
     state,
   )
@@ -1752,6 +1936,10 @@ export async function getTaskOutputDelta(
   fromOffset: number,
   maxBytes: number = DEFAULT_MAX_READ_BYTES,
 ): Promise<{ content: string; newOffset: number }> {
+  validateTaskOutputId(taskId)
+  if (isDisklessActive()) {
+    return { content: '', newOffset: fromOffset }
+  }
   try {
     const result = await readTaskOutputRange(
       getTaskOutputPath(taskId),
@@ -1784,6 +1972,10 @@ export async function readTaskOutputTail(
   taskId: string,
   maxBytes: number,
 ): Promise<{ content: string; omittedBytes: number }> {
+  validateTaskOutputId(taskId)
+  if (isDisklessActive()) {
+    return { content: '', omittedBytes: 0 }
+  }
   try {
     const { content, bytesTotal, bytesRead } = await tailTaskOutput(
       getTaskOutputPath(taskId),
@@ -1804,6 +1996,10 @@ export async function getTaskOutput(
   taskId: string,
   maxBytes: number = DEFAULT_MAX_READ_BYTES,
 ): Promise<string> {
+  validateTaskOutputId(taskId)
+  if (isDisklessActive()) {
+    return ''
+  }
   try {
     const { content, bytesTotal, bytesRead } = await tailTaskOutput(
       getTaskOutputPath(taskId),
@@ -1827,6 +2023,10 @@ export async function getTaskOutput(
  * Get the current size (offset) of a task's output file.
  */
 export async function getTaskOutputSize(taskId: string): Promise<number> {
+  validateTaskOutputId(taskId)
+  if (isDisklessActive()) {
+    return 0
+  }
   try {
     const fh = await openTaskOutputRead(getTaskOutputPath(taskId))
     if (fh === null) {
@@ -1945,6 +2145,7 @@ export function initTaskOutputAsSymlink(
           await recordTargetIdentity(targetPath, state)
         }
         state.linkedOutputs.set(outputPath, targetPath)
+        pruneLinkedOutputsMap(state)
         try {
           try {
             await symlink(targetPath, outputPath)

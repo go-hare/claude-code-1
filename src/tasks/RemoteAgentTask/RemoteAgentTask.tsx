@@ -20,12 +20,20 @@ import {
   checkBackgroundRemoteSessionEligibility,
 } from '../../utils/background/remote/remoteSession.js';
 export type { BackgroundRemoteSessionPrecondition };
+import { registerCleanup } from '../../utils/cleanupRegistry.js';
 import { logForDebugging } from '../../utils/debug.js';
+import { isDisklessActive } from '../../utils/disklessGuards.js';
 import { logError } from '../../utils/log.js';
 import { enqueuePendingNotification } from '../../utils/messageQueueManager.js';
 import { extractTag, extractTextContent } from '../../utils/messages.js';
 import { emitTaskTerminatedSdk } from '../../utils/sdkEventQueue.js';
-import { getBootstrapSessionHost, hasActiveSessionAls, HostSlot } from '../../utils/sessionHost.js';
+import {
+  getBootstrapSession,
+  getBootstrapSessionHost,
+  hasActiveSessionAls,
+  HostSlot,
+  runWithSession,
+} from '../../utils/sessionHost.js';
 import {
   deleteRemoteAgentMetadata,
   listRemoteAgentMetadata,
@@ -34,7 +42,13 @@ import {
 } from '../../utils/sessionPaths.js';
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js';
 import { jsonStringify } from '../../utils/slowOperations.js';
-import { appendTaskOutput, evictTaskOutput, getTaskOutputPath, initTaskOutput } from '../../utils/task/diskOutput.js';
+import {
+  appendTaskOutput,
+  evictTaskOutput,
+  getTaskOutputPath,
+  initTaskOutput,
+  validateTaskOutputId,
+} from '../../utils/task/diskOutput.js';
 import { registerTask, updateTaskState } from '../../utils/task/framework.js';
 import { fetchSession } from '../../utils/teleport/api.js';
 import { archiveRemoteSession, pollRemoteSessionEvents } from '../../utils/teleport.js';
@@ -126,6 +140,7 @@ type RemoteAgentTaskRegistriesHostState = {
   completionCheckers: Map<RemoteTaskType, RemoteTaskCompletionChecker>;
   completionHooks: Map<RemoteTaskType, RemoteTaskCompletionHook>;
   contentExtractors: Map<RemoteTaskType, RemoteTaskContentExtractor>;
+  activePollers: Map<string, () => void>;
 };
 
 // Boot-default registries populated when registration runs outside ALS (module
@@ -139,6 +154,7 @@ const remoteAgentRegistriesByHost = new HostSlot<RemoteAgentTaskRegistriesHostSt
   completionCheckers: new Map<RemoteTaskType, RemoteTaskCompletionChecker>(bootDefaultCompletionCheckers),
   completionHooks: new Map<RemoteTaskType, RemoteTaskCompletionHook>(bootDefaultCompletionHooks),
   contentExtractors: new Map<RemoteTaskType, RemoteTaskContentExtractor>(bootDefaultContentExtractors),
+  activePollers: new Map<string, () => void>(),
 }));
 
 function getRemoteAgentRegistries(): RemoteAgentTaskRegistriesHostState {
@@ -330,6 +346,15 @@ export function formatPreconditionError(error: BackgroundRemoteSessionPreconditi
   }
 }
 
+function safeRemoteTaskOutputPath(taskId: string): string {
+  if (isDisklessActive()) return '';
+  try {
+    return getTaskOutputPath(taskId);
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Enqueue a remote task notification to the message queue.
  */
@@ -340,14 +365,14 @@ function enqueueRemoteNotification(
   setAppState: SetAppState,
   toolUseId?: string,
 ): void {
+  // Compute outputPath before flipping notified so a failure never suppresses delivery.
+  const outputPath = safeRemoteTaskOutputPath(taskId);
   // Atomically check and set notified flag to prevent duplicate notifications.
   if (!markTaskNotified(taskId, setAppState)) return;
 
   const statusText = status === 'completed' ? 'completed successfully' : status === 'failed' ? 'failed' : 'was stopped';
 
   const toolUseIdLine = toolUseId ? `\n<${TOOL_USE_ID_TAG}>${escapeXml(toolUseId)}</${TOOL_USE_ID_TAG}>` : '';
-
-  const outputPath = getTaskOutputPath(taskId);
   const summary = `Remote task "${title}" ${statusText}`;
   const message = `<${TASK_NOTIFICATION_TAG}>
 <${TASK_ID_TAG}>${escapeXml(taskId)}</${TASK_ID_TAG}>${toolUseIdLine}
@@ -384,11 +409,11 @@ function enqueueRichRemoteNotification(
   setAppState: SetAppState,
   toolUseId?: string,
 ): void {
+  const outputPath = safeRemoteTaskOutputPath(taskId);
   if (!markTaskNotified(taskId, setAppState)) return;
 
   const statusText = status === 'completed' ? 'completed successfully' : status === 'failed' ? 'failed' : 'was stopped';
   const toolUseIdLine = toolUseId ? `\n<${TOOL_USE_ID_TAG}>${escapeXml(toolUseId)}</${TOOL_USE_ID_TAG}>` : '';
-  const outputPath = getTaskOutputPath(taskId);
   const summary = `Remote task "${title}" ${statusText}`;
 
   const message = `<${TASK_NOTIFICATION_TAG}>
@@ -671,7 +696,9 @@ export function registerRemoteAgentTask(options: {
   // Create the output file before registering the task.
   // RemoteAgentTask uses appendTaskOutput() (not TaskOutput), so
   // the file must exist for readers before any output arrives.
-  void initTaskOutput(taskId);
+  if (!isDisklessActive()) {
+    void initTaskOutput(taskId).catch(err => logForDebugging(`RemoteAgentTask initTaskOutput failed: ${String(err)}`));
+  }
 
   const taskState: RemoteAgentTaskState = {
     ...createTaskStateBase(taskId, 'remote_agent', session.title, toolUseId),
@@ -769,6 +796,13 @@ async function restoreRemoteAgentTasksImpl(context: TaskContext): Promise<void> 
       continue;
     }
 
+    try {
+      validateTaskOutputId(meta.taskId);
+    } catch {
+      logForDebugging(`restoreRemoteAgentTasks: skipping invalid taskId ${JSON.stringify(meta.taskId)}`);
+      continue;
+    }
+
     const taskState: RemoteAgentTaskState = {
       ...createTaskStateBase(meta.taskId, 'remote_agent', meta.title, meta.toolUseId),
       type: 'remote_agent',
@@ -790,17 +824,30 @@ async function restoreRemoteAgentTasksImpl(context: TaskContext): Promise<void> 
     };
 
     registerTask(taskState, context.setAppState);
-    void initTaskOutput(meta.taskId);
+    if (!isDisklessActive()) {
+      void initTaskOutput(meta.taskId).catch(err =>
+        logForDebugging(`restoreRemoteAgentTasks initTaskOutput failed: ${String(err)}`),
+      );
+    }
     startRemoteSessionPolling(meta.taskId, context);
   }
 }
+
+const MAX_REMOTE_LOG_EVENTS = 2000;
 
 /**
  * Start polling for remote session updates.
  * Returns a cleanup function to stop polling.
  */
 function startRemoteSessionPolling(taskId: string, context: TaskContext): () => void {
+  const capturedSession = getBootstrapSession();
+  const registries = getRemoteAgentRegistries();
+  // Stop any prior poller for the same taskId before starting a new one.
+  registries.activePollers.get(taskId)?.();
+
   let isRunning = true;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let unregisterCleanup: (() => void) | undefined;
   const POLL_INTERVAL_MS = 1000;
   const REMOTE_REVIEW_TIMEOUT_MS = 30 * 60 * 1000;
   // Remote sessions flip to 'idle' between tool turns. With 100+ rapid
@@ -809,12 +856,33 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
   const STABLE_IDLE_POLLS = 5;
   let consecutiveIdlePolls = 0;
   let lastEventId: string | null = null;
-  let accumulatedLog: SDKMessage[] = [];
+  const accumulatedLog: SDKMessage[] = [];
+  let hasSessionStartHook = false;
+  let hasAssistantEvents = false;
   // densable 2.1.246 pGn — created once per poll lifetime.
   const observer = createRemoteTodoObserver();
   // Cached across ticks so we don't re-scan the full log. Tag appears once
   // at end of run; scanning only the delta (response.newEvents) is O(new).
   let cachedReviewContent: string | null = null;
+
+  const stopPolling = (): void => {
+    isRunning = false;
+    if (pollTimer !== undefined) {
+      clearTimeout(pollTimer);
+      pollTimer = undefined;
+    }
+    const unreg = unregisterCleanup;
+    unregisterCleanup = undefined;
+    unreg?.();
+    if (registries.activePollers.get(taskId) === stopPolling) {
+      registries.activePollers.delete(taskId);
+    }
+  };
+
+  registries.activePollers.set(taskId, stopPolling);
+  unregisterCleanup = registerCleanup(async () => {
+    runWithSession(capturedSession, stopPolling);
+  });
 
   const poll = async (): Promise<void> => {
     if (!isRunning) return;
@@ -827,16 +895,32 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
         // Session left alive so the claude.ai URL stays valid — the run_hunt.sh
         // post_stage() calls land as assistant events there, and the user may
         // want to revisit them after closing the terminal. TTL reaps it.
+        stopPolling();
         return;
       }
 
       const response = await pollRemoteSessionEvents(task.sessionId, lastEventId);
+      if (!isRunning) return;
       lastEventId = response.lastEventId;
       const logGrew = response.newEvents.length > 0;
       if (logGrew) {
-        accumulatedLog = [...accumulatedLog, ...response.newEvents];
+        accumulatedLog.push(...response.newEvents);
+        if (accumulatedLog.length > MAX_REMOTE_LOG_EVENTS) {
+          accumulatedLog.splice(0, accumulatedLog.length - MAX_REMOTE_LOG_EVENTS);
+        }
         for (const ev of response.newEvents) {
           observer.observe(ev);
+          if (
+            !hasSessionStartHook &&
+            ev.type === 'system' &&
+            (ev.subtype === 'hook_started' || ev.subtype === 'hook_progress' || ev.subtype === 'hook_response') &&
+            (ev as { hook_event?: string }).hook_event === 'SessionStart'
+          ) {
+            hasSessionStartHook = true;
+          }
+          if (!hasAssistantEvents && ev.type === 'assistant') {
+            hasAssistantEvents = true;
+          }
         }
         const deltaText = response.newEvents
           .map(msg => {
@@ -851,7 +935,7 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
             return jsonStringify(msg);
           })
           .join('\n');
-        if (deltaText) {
+        if (deltaText && !isDisklessActive()) {
           appendTaskOutput(taskId, deltaText + '\n');
         }
       }
@@ -877,6 +961,7 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
         void evictTaskOutput(taskId);
         void removeRemoteAgentMetadata(taskId);
         runCompletionHook(taskId, task);
+        stopPolling();
         return;
       }
 
@@ -900,12 +985,14 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
         void evictTaskOutput(taskId);
         void removeRemoteAgentMetadata(taskId);
         runCompletionHook(taskId, task);
+        stopPolling();
         return;
       }
 
       const checker = getCompletionChecker(task.remoteTaskType);
       if (checker) {
         const completionResult = await checker(task.remoteTaskMetadata);
+        if (!isRunning) return;
         if (completionResult !== null) {
           updateTaskState<RemoteAgentTaskState>(taskId, context.setAppState, t =>
             t.status === 'running' ? { ...t, status: 'completed', endTime: Date.now() } : t,
@@ -926,6 +1013,7 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
           void evictTaskOutput(taskId);
           void removeRemoteAgentMetadata(taskId);
           runCompletionHook(taskId, task);
+          stopPolling();
           return;
         }
       }
@@ -1006,13 +1094,6 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
       // in prompt mode from blocking stableIdle — the code_review container
       // only registers SessionStart, but the 30min-hang failure mode is
       // worth defending against.
-      const hasSessionStartHook = accumulatedLog.some(
-        m =>
-          m.type === 'system' &&
-          (m.subtype === 'hook_started' || m.subtype === 'hook_progress' || m.subtype === 'hook_response') &&
-          (m as { hook_event?: string }).hook_event === 'SessionStart',
-      );
-      const hasAssistantEvents = accumulatedLog.some(m => m.type === 'assistant');
       const sessionDone =
         task.isRemoteReview &&
         (cachedReviewContent !== null || (!hasSessionStartHook && stableIdle && hasAssistantEvents));
@@ -1047,13 +1128,16 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
         return {
           ...prevTask,
           status: newStatus === 'starting' ? 'running' : newStatus,
-          log: accumulatedLog,
+          log: accumulatedLog.slice(),
           todoList,
           reviewProgress: newProgress ?? prevTask.reviewProgress,
           endTime: result || sessionDone || reviewTimedOut ? Date.now() : undefined,
         };
       });
-      if (raceTerminated) return;
+      if (raceTerminated) {
+        stopPolling();
+        return;
+      }
 
       // Send notification if task completed or timed out
       if (result || sessionDone || reviewTimedOut) {
@@ -1078,6 +1162,7 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
             void evictTaskOutput(taskId);
             void removeRemoteAgentMetadata(taskId);
             runCompletionHook(taskId, task);
+            stopPolling();
             return; // Stop polling
           }
 
@@ -1096,6 +1181,7 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
           void evictTaskOutput(taskId);
           void removeRemoteAgentMetadata(taskId);
           runCompletionHook(taskId, task);
+          stopPolling();
           return; // Stop polling
         }
 
@@ -1117,6 +1203,7 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
         void evictTaskOutput(taskId);
         void removeRemoteAgentMetadata(taskId);
         runCompletionHook(taskId, task);
+        stopPolling();
         return; // Stop polling
       }
     } catch (error) {
@@ -1142,6 +1229,8 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
           enqueueRemoteReviewFailureNotification(taskId, 'remote session exceeded 30 minutes', context.setAppState);
           void evictTaskOutput(taskId);
           void removeRemoteAgentMetadata(taskId);
+          runCompletionHook(taskId, task);
+          stopPolling();
           return; // Stop polling
         }
       } catch {
@@ -1151,7 +1240,13 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
 
     // Continue polling
     if (isRunning) {
-      setTimeout(poll, POLL_INTERVAL_MS);
+      pollTimer = setTimeout(() => {
+        pollTimer = undefined;
+        runWithSession(capturedSession, () => {
+          void poll();
+        });
+      }, POLL_INTERVAL_MS);
+      pollTimer.unref?.();
     }
   };
 
@@ -1159,9 +1254,7 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
   void poll();
 
   // Return cleanup function
-  return () => {
-    isRunning = false;
-  };
+  return stopPolling;
 }
 
 /**
@@ -1175,17 +1268,13 @@ export const RemoteAgentTask: Task = {
   name: 'RemoteAgentTask',
   type: 'remote_agent',
   async kill(taskId, registry) {
-    let toolUseId: string | undefined;
-    let description: string | undefined;
-    let sessionId: string | undefined;
+    let killedTask: RemoteAgentTaskState | undefined;
     let killed = false;
     registry.update<RemoteAgentTaskState>(taskId, task => {
       if (task.status !== 'running') {
         return task;
       }
-      toolUseId = task.toolUseId;
-      description = task.description;
-      sessionId = task.sessionId;
+      killedTask = task;
       killed = true;
       return {
         ...task,
@@ -1195,24 +1284,28 @@ export const RemoteAgentTask: Task = {
       };
     });
 
+    // Stop any active poll timer immediately for this task.
+    remoteAgentRegistriesByHost.peek(getBootstrapSessionHost())?.activePollers.get(taskId)?.();
+
     // Close the task_started bookend for SDK consumers. The poll loop's
     // early-return when status!=='running' won't emit a notification.
-    if (killed) {
+    if (killed && killedTask) {
       emitTaskTerminatedSdk(taskId, 'stopped', {
-        toolUseId,
-        summary: description,
+        toolUseId: killedTask.toolUseId,
+        summary: killedTask.description,
       });
       // Archive the remote session so it stops consuming cloud resources.
-      if (sessionId) {
-        void archiveRemoteSession(sessionId).catch(e =>
+      if (killedTask.sessionId) {
+        void archiveRemoteSession(killedTask.sessionId).catch(e =>
           logForDebugging(`RemoteAgentTask archive failed: ${String(e)}`),
         );
       }
+      runCompletionHook(taskId, killedTask);
     }
 
     void evictTaskOutput(taskId);
     void removeRemoteAgentMetadata(taskId);
-    logForDebugging(`RemoteAgentTask ${taskId} killed, archiving session ${sessionId ?? 'unknown'}`);
+    logForDebugging(`RemoteAgentTask ${taskId} killed, archiving session ${killedTask?.sessionId ?? 'unknown'}`);
   },
 };
 

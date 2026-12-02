@@ -100,13 +100,16 @@ import {
   buildUnparsedDangerousRmAsk,
   checkCompoundDirectoryChangesPathConstraints,
   checkEarlyExitDeny,
+  checkPlainHeredocSandboxAutoAllow,
+  checkPreGateDenyRules,
   checkSandboxAutoAllow,
   checkSandboxEnvAssignmentWhenAutoAllowOff,
   checkSemanticsDeny,
-  checkTooComplexRedirectDeny,
   enforceDangerouslyDisableSandboxAsk,
   filterCdCwdSubcommands,
   hasLegacyStdinCodeInterpreter,
+  hasNonSandboxOverridableAsk,
+  isNonSandboxOverridableAsk,
 } from './securityGates.js'
 
 // DCE cliff: Bun's feature() evaluator has a per-function complexity budget.
@@ -133,6 +136,16 @@ export async function bashToolHasPermission(
 
   // Official 2.1.331 `ZQ` + `Ukn` early gate — possibly-empty `$VAR/*` or
   // `$VAR/<root_child>` on rm/rmdir; rewrite with `${VAR:?}` when guarded gate is active.
+  // SECURITY (E-M1): always enforce explicit deny rules before returning any early ask.
+  const preGateAskOrDeny = (askResult: PermissionResult): PermissionResult => {
+    if (askResult.behavior === 'deny') return askResult
+    return (
+      checkPreGateDenyRules(
+        input,
+        context.getAppState().toolPermissionContext,
+      ) ?? askResult
+    )
+  }
   const emptyVarRm = detectDangerousVariableRm(input.command, {
     mayBeUnset: () => true,
   })
@@ -143,6 +156,13 @@ export async function bashToolHasPermission(
       `on possibly-empty variable path: ${emptyVarRm.target}`,
       emptyVarRm.removalRule,
     )
+    const preDeny = checkPreGateDenyRules(
+      input,
+      context.getAppState().toolPermissionContext,
+    )
+    if (preDeny) {
+      return preDeny
+    }
     if (
       askRes.behavior === 'ask' &&
       askRes.decisionReason?.type === 'safetyCheck'
@@ -162,19 +182,19 @@ export async function bashToolHasPermission(
   // densable 2.1.289 — unwrap bash/sh -c before allow/bypass can skip rm checks.
   const shellDashCDanger = checkDangerousRmInShellDashC(input.command)
   if (shellDashCDanger) {
-    return shellDashCDanger
+    return preGateAskOrDeny(shellDashCDanger)
   }
 
   // densable eut→RH — bare rm/rmdir after A6o/P6o/M6o peel (flock/script/env -S).
   const eutPeeledDanger = checkDangerousRmAfterEutPeel(input.command)
   if (eutPeeledDanger) {
-    return eutPeeledDanger
+    return preGateAskOrDeny(eutPeeledDanger)
   }
 
   // #673: refuse dangerous awk programs (system(), pipes, @load/@include/@indirect, extension(), /inet/)
   const awkDanger = checkDangerousAwkInCommand(input.command)
   if (awkDanger) {
-    return awkDanger
+    return preGateAskOrDeny(awkDanger)
   }
 
   // Official 2.1.326 #312 (`Ojo` / `Bpt`): check if variables/substitutions
@@ -185,7 +205,7 @@ export async function bashToolHasPermission(
     { hasNoInteractivePrompt: context.options?.isNonInteractiveSession },
   )
   if (preTooLongResult) {
-    return preTooLongResult
+    return preGateAskOrDeny(preTooLongResult)
   }
 
   const astCapture: { astResult?: ParseForSecurityResult } = {}
@@ -308,16 +328,15 @@ async function bashToolHasPermissionInner(
   if (astResult.kind === 'too-complex') {
     // Parse succeeded but found structure we can't statically analyze
     // (command substitution, expansion, control flow, parser differential).
-    // Respect exact-match deny/ask/allow, then prefix/wildcard deny. Only
-    // fall through to ask if no deny matched — don't downgrade deny to ask.
-    const earlyExit = checkEarlyExitDeny(input, appState.toolPermissionContext)
-    if (earlyExit !== null) return earlyExit
-    const redirectDeny = checkTooComplexRedirectDeny(
-      astRoot && astRoot !== PARSE_ABORTED ? astRoot : null,
-      input.command,
+    // Respect exact-match deny, full-command + subcommand prefix/wildcard deny,
+    // and redirect deny BEFORE any exact-match ask/allow or fallback ask.
+    const validAstRoot = astRoot && astRoot !== PARSE_ABORTED ? astRoot : null
+    const earlyExit = checkEarlyExitDeny(
+      input,
       appState.toolPermissionContext,
+      validAstRoot,
     )
-    if (redirectDeny !== null) return redirectDeny
+    if (earlyExit !== null) return earlyExit
     const outsideReadsBlockedAndUnfenced =
       appState.toolPermissionContext.blockReadsOutsideWorkingDirectories ===
         true &&
@@ -348,17 +367,22 @@ async function bashToolHasPermissionInner(
       SandboxManager.isAutoAllowBashIfSandboxedEnabled() &&
       shouldUseSandbox(input) &&
       getFeatureValue_CACHED_MAY_BE_STALE('tengu_amber_larch', true)
-    if (canTryPlainUnquotedHeredoc && astRoot) {
-      const plainResult = parseForSecurityFromAst(input.command, astRoot, {
+    if (canTryPlainUnquotedHeredoc && validAstRoot) {
+      const plainResult = parseForSecurityFromAst(input.command, validAstRoot, {
         plainUnquotedHeredocs: true,
       })
       if (
         plainResult.kind === 'simple' &&
         checkSemantics(plainResult.commands).ok
       ) {
-        const sandboxAutoAllowResult = checkSandboxAutoAllow(
+        const skipPromptClassifier = feature('TRANSCRIPT_CLASSIFIER')
+          ? appState.toolPermissionContext.mode === 'auto'
+          : false
+        const sandboxAutoAllowResult = await checkPlainHeredocSandboxAutoAllow(
           input,
-          appState.toolPermissionContext,
+          context,
+          plainResult.commands,
+          skipPromptClassifier,
         )
         if (sandboxAutoAllowResult.behavior !== 'passthrough') {
           return sandboxAutoAllowResult
@@ -542,24 +566,15 @@ async function bashToolHasPermissionInner(
       true &&
     !isSandboxFencingOutsideReadsForCall(input, appState.toolPermissionContext)
 
-  // Check sandbox auto-allow (which respects explicit deny/ask rules)
-  // Only call this if sandboxing and auto-allow are both enabled, and
-  // outside-reads block is either off or actually enforced by the sandbox.
-  if (
+  // Defer sandbox auto-allow until AFTER prompt deny/ask rules, subcommand
+  // deny/ask rules, checkPathConstraints (Read/Edit deny & safetyChecks), and
+  // cd+git checks so compound/control-flow payloads can never bypass them.
+  const sandboxAutoAllowEligible =
     !isSandboxAutoAllowSuspended &&
     !outsideReadsBlockedAndUnfencedForAutoAllow &&
     SandboxManager.isSandboxingEnabled() &&
     SandboxManager.isAutoAllowBashIfSandboxedEnabled() &&
     shouldUseSandbox(input)
-  ) {
-    const sandboxAutoAllowResult = checkSandboxAutoAllow(
-      input,
-      appState.toolPermissionContext,
-    )
-    if (sandboxAutoAllowResult.behavior !== 'passthrough') {
-      return sandboxAutoAllowResult
-    }
-  }
 
   // Check exact match first
   const exactMatchResult = bashToolCheckExactMatchPermission(
@@ -782,14 +797,35 @@ async function bashToolHasPermissionInner(
         astCommands,
       )
       if (pathResult.behavior !== 'passthrough') {
-        return pathResult
+        if (
+          pathResult.behavior === 'ask' &&
+          sandboxAutoAllowEligible &&
+          !isNonSandboxOverridableAsk(pathResult) &&
+          checkSandboxAutoAllow(
+            input,
+            appState.toolPermissionContext,
+            astCommands,
+          ).behavior === 'allow'
+        ) {
+          // Sandbox enforces working-dir write boundary; no deny or safetyCheck fired.
+        } else {
+          return pathResult
+        }
       }
     }
 
-    // When pipe segments return 'ask' (individual segments not allowed by rules),
-    // attach pending classifier check - may auto-approve before user responds.
+    // When pipe/operator processing returns 'ask' (e.g. shell-operators on a
+    // subshell like `(curl ...)`), enforce deny rules first so explicit deny
+    // rules can never be downgraded to 'ask' (E-C2 / E-M1).
     if (commandOperatorResult.behavior === 'ask') {
       appState = context.getAppState()
+      const opDeny = checkPreGateDenyRules(
+        input,
+        appState.toolPermissionContext,
+      )
+      if (opDeny !== null) {
+        return opDeny
+      }
       return {
         ...commandOperatorResult,
         ...(feature('BASH_CLASSIFIER')
@@ -833,9 +869,17 @@ async function bashToolHasPermissionInner(
         (remainderResult?.behavior === 'ask' &&
           remainderResult.isBashSecurityCheckForMisparsing)
       ) {
+        // Always enforce deny rules before legacy misparsing ask/allow.
+        appState = context.getAppState()
+        const misparseDeny = checkPreGateDenyRules(
+          input,
+          appState.toolPermissionContext,
+        )
+        if (misparseDeny !== null) {
+          return misparseDeny
+        }
         // Allow if the exact command has an explicit allow permission — the user
         // made a conscious choice to permit this specific command.
-        appState = context.getAppState()
         const exactMatchResult = bashToolCheckExactMatchPermission(
           input,
           appState.toolPermissionContext,
@@ -891,6 +935,13 @@ async function bashToolHasPermissionInner(
     astSubcommands === null &&
     subcommands.length > MAX_SUBCOMMANDS_FOR_SECURITY_CHECK
   ) {
+    const fanoutDeny = checkPreGateDenyRules(
+      input,
+      appState.toolPermissionContext,
+    )
+    if (fanoutDeny !== null) {
+      return fanoutDeny
+    }
     logForDebugging(
       `bashPermissions: ${subcommands.length} subcommands exceeds cap (${MAX_SUBCOMMANDS_FOR_SECURITY_CHECK}) — returning ask`,
       { level: 'debug' },
@@ -906,82 +957,16 @@ async function bashToolHasPermissionInner(
     }
   }
 
-  // Ask if there are multiple `cd` commands
+  // Track cd & git presence for compound guards — evaluated AFTER subcommand,
+  // tracked-cwd, and original-command deny checks so explicit deny rules always
+  // take precedence over multi-cd / cd-git-compound asks (E-M1).
   const cdCommands = subcommands.filter(subCommand =>
     isNormalizedCdCommand(subCommand),
   )
-  if (cdCommands.length > 1) {
-    // Official 2.1.321 #1849: check compound directory-change path constraints
-    // before returning the multi-cd 'ask' so an explicit deny rule along the
-    // chain (e.g. `pushd /etc && rm passwd && popd`) is never downgraded to 'ask'.
-    appState = context.getAppState()
-    const multiCdDeny = checkCompoundDirectoryChangesPathConstraints(
-      subcommands,
-      astCommandsByIdx,
-      cwd,
-      appState.toolPermissionContext,
-    )
-    if (multiCdDeny?.behavior === 'deny') {
-      return multiCdDeny
-    }
-    const decisionReason = {
-      type: 'other' as const,
-      reason:
-        'Multiple directory changes in one command require approval for clarity',
-      bashMissKind: 'multi-cd',
-    }
-    return {
-      behavior: 'ask',
-      decisionReason,
-      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
-    }
-  }
-
-  // Track if compound command contains cd for security validation
-  // This prevents bypassing path checks via: cd .claude/ && mv test.txt settings.json
   const compoundCommandHasCd = cdCommands.length > 0
   const hasGitCommand = subcommands.some(cmd =>
     isNormalizedGitCommand(cmd.trim()),
   )
-
-  // SECURITY: create bare-repo structure (HEAD/objects/refs/hooks) then run git.
-  // Official bashMissKind `cd-git-compound` covers this structure-create surface
-  // even without an explicit `cd` in the compound command.
-  if (hasGitCommand && commandWritesToGitInternalPaths(input.command)) {
-    const decisionReason = {
-      type: 'other' as const,
-      reason:
-        'This command creates git repository structure files (HEAD/objects/refs/hooks) and then runs git, which can execute hooks/fsmonitor from the created files.',
-      bashMissKind: 'cd-git-compound',
-    }
-    return {
-      behavior: 'ask',
-      decisionReason,
-      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
-    }
-  }
-
-  // SECURITY: Block compound commands that have both cd AND git
-  // This prevents sandbox escape via: cd /malicious/dir && git status
-  // where the malicious directory contains a bare git repo with core.fsmonitor.
-  // This check must happen HERE (before subcommand-level permission checks)
-  // because bashToolCheckPermission checks each subcommand independently via
-  // BashTool.isReadOnly(), which would re-derive compoundCommandHasCd=false
-  // from just "git status" alone, bypassing the readOnlyValidation.ts check.
-  if (compoundCommandHasCd && hasGitCommand) {
-    const decisionReason = {
-      type: 'other' as const,
-      // Official 2.1.x wording for the cd+git hook/fsmonitor surface.
-      reason:
-        'This command changes directory before running git, which can execute untrusted hooks from the target directory. Approve only if you trust it.',
-      bashMissKind: 'cd-git-compound',
-    }
-    return {
-      behavior: 'ask',
-      decisionReason,
-      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
-    }
-  }
 
   appState = context.getAppState() // re-compute the latest in case the user hit shift+tab
 
@@ -1060,6 +1045,73 @@ async function bashToolHasPermissionInner(
   )
   if (pathResult.behavior === 'deny') {
     return pathResult
+  }
+
+  // Ask if there are multiple `cd` commands (evaluated after all deny checks)
+  if (cdCommands.length > 1) {
+    const decisionReason = {
+      type: 'other' as const,
+      reason:
+        'Multiple directory changes in one command require approval for clarity',
+      bashMissKind: 'multi-cd',
+    }
+    return {
+      behavior: 'ask',
+      decisionReason,
+      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
+    }
+  }
+
+  // SECURITY: create bare-repo structure (HEAD/objects/refs/hooks) then run git.
+  if (hasGitCommand && commandWritesToGitInternalPaths(input.command)) {
+    const decisionReason = {
+      type: 'other' as const,
+      reason:
+        'This command creates git repository structure files (HEAD/objects/refs/hooks) and then runs git, which can execute hooks/fsmonitor from the created files.',
+      bashMissKind: 'cd-git-compound',
+    }
+    return {
+      behavior: 'ask',
+      decisionReason,
+      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
+    }
+  }
+
+  // SECURITY: Block compound commands that have both cd AND git
+  if (compoundCommandHasCd && hasGitCommand) {
+    const decisionReason = {
+      type: 'other' as const,
+      reason:
+        'This command changes directory before running git, which can execute untrusted hooks from the target directory. Approve only if you trust it.',
+      bashMissKind: 'cd-git-compound',
+    }
+    return {
+      behavior: 'ask',
+      decisionReason,
+      message: createPermissionRequestMessage(BASH_TOOL_NAME, decisionReason),
+    }
+  }
+
+  // Sandbox auto-allow (E-C2): evaluated ONLY after prompt deny/ask rules,
+  // subcommand deny/ask rules, path constraints (Read/Edit deny & safetyChecks),
+  // and multi-cd / cd+git guards have all executed, and using AST-extracted
+  // `astCommands` (failing closed on unparsed compound/control-flow commands).
+  if (
+    sandboxAutoAllowEligible &&
+    !hasNonSandboxOverridableAsk(
+      subcommandPermissionDecisions,
+      trackedCwdDecision,
+      pathResult,
+    )
+  ) {
+    const sandboxAutoAllowResult = checkSandboxAutoAllow(
+      input,
+      appState.toolPermissionContext,
+      astCommands,
+    )
+    if (sandboxAutoAllowResult.behavior !== 'passthrough') {
+      return sandboxAutoAllowResult
+    }
   }
 
   const askSubresult = subcommandPermissionDecisions.find(

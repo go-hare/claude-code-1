@@ -173,7 +173,7 @@ const PROC_SENSITIVE_LEAF_RE =
   /^\/proc\/[^/]+\/(environ|cmdline|auxv|maps|smaps|smaps_rollup|numa_maps|pagemap|mem|stat|statm|status|syscall|stack)$/
 const MAX_PROC_UNWRAP_STEPS = 8
 
-export function classifyBlockedDeviceOrProcessPath(
+function classifyBlockedDeviceOrProcessPathSingle(
   filePath: string,
 ): 'file' | 'links' | undefined {
   if (filePath.startsWith('/') && filePath.includes('/..')) {
@@ -222,8 +222,42 @@ export function classifyBlockedDeviceOrProcessPath(
   }
 }
 
-export function isBlockedDeviceOrProcessPath(filePath: string): boolean {
-  return classifyBlockedDeviceOrProcessPath(filePath) !== undefined
+export function classifyBlockedDeviceOrProcessPath(
+  filePath: string,
+  precomputedPathsToCheck?: readonly string[],
+): 'file' | 'links' | undefined {
+  const candidates = new Set<string>([filePath])
+  if (!filePath.startsWith('/') && !filePath.startsWith('~')) {
+    candidates.add(`${getCwd()}/${filePath}`)
+  }
+  const expanded = expandPath(filePath)
+  candidates.add(expanded)
+  candidates.add(resolvePathWithExistingAncestorRealpath(expanded))
+  const walkedPaths =
+    precomputedPathsToCheck ?? walkPermissionPaths(filePath).paths
+  for (const p of walkedPaths) {
+    candidates.add(p)
+    const expP = expandPath(p)
+    candidates.add(expP)
+    candidates.add(resolvePathWithExistingAncestorRealpath(expP))
+  }
+  for (const candidate of candidates) {
+    const classification = classifyBlockedDeviceOrProcessPathSingle(candidate)
+    if (classification !== undefined) {
+      return classification
+    }
+  }
+  return undefined
+}
+
+export function isBlockedDeviceOrProcessPath(
+  filePath: string,
+  precomputedPathsToCheck?: readonly string[],
+): boolean {
+  return (
+    classifyBlockedDeviceOrProcessPath(filePath, precomputedPathsToCheck) !==
+    undefined
+  )
 }
 
 /**
@@ -1017,4 +1051,92 @@ export function checkPathSafetyForAutoEdit(
 
   // All safety checks passed
   return { safe: true }
+}
+
+/**
+ * Returns true if any spelling in `pathsToCheck` triggers a safety block
+ * OTHER than simply living inside `.claude/` (e.g., `.bashrc`, `.gitconfig`,
+ * `.mcp.json`, `.git/`, `.vscode/`, `.idea/`, profile store, dev-mods,
+ * command-producer dirs, suspicious Windows paths, UNC paths, or — for
+ * narrowed rules like `.claude/skills/<name>/**` — Claude settings / drop-in
+ * JSON files). Used by session `.claude/**` allow to ensure it NEVER
+ * bypasses `checkPathSafetyForAutoEdit` for sensitive files or symlinks.
+ */
+export function hasNonClaudeAutoEditSafetyBlock(
+  pathsToCheck: readonly string[],
+  options: {
+    allowClaudeSettingsFile: boolean
+    trustedNetworkDirectories?: TrustedNetworkDirectories
+  },
+): boolean {
+  for (const pathToCheck of pathsToCheck) {
+    if (
+      hasSuspiciousWindowsPathPatternForTrust(
+        pathToCheck,
+        options.trustedNetworkDirectories,
+      )
+    ) {
+      return true
+    }
+    if (pathToCheck.startsWith('\\\\') || pathToCheck.startsWith('//')) {
+      return true
+    }
+    const absolutePath = expandPath(pathToCheck)
+    if (
+      isProfileStorePath(absolutePath) ||
+      isPathUnderDevModsRoot(absolutePath) ||
+      isPathUnderDeniedCommandProducer(
+        absolutePath,
+        getCommandProducerScanRoots(),
+        { maxAgeMs: 5000 },
+      )
+    ) {
+      return true
+    }
+    const pathSegments = absolutePath.split(sep)
+    for (const segment of pathSegments) {
+      const normSeg = normalizeCaseForComparison(segment)
+      for (const dir of DANGEROUS_DIRECTORIES) {
+        if (dir === '.claude') continue
+        if (normSeg === normalizeCaseForComparison(dir)) {
+          return true
+        }
+      }
+    }
+    const fileName = pathSegments.at(-1)
+    if (fileName) {
+      const normFile = normalizeCaseForComparison(fileName)
+      if (
+        (DANGEROUS_FILES as readonly string[]).some(
+          df => normalizeCaseForComparison(df) === normFile,
+        )
+      ) {
+        return true
+      }
+    }
+  }
+
+  if (isJsonOrSettingsPathForWriteBlock(pathsToCheck)) {
+    if (!options.allowClaudeSettingsFile) {
+      return true
+    }
+    // Even under broad session `Edit(/.claude/**)`, do not allow bypassing
+    // safety checks for symlinked settings targets outside `.claude/` or
+    // managed drop-ins when resolution fails.
+    const settingsLinkMap = getSettingsSymlinkTargetMap()
+    const foldedPaths = pathsToCheck.map(p =>
+      normalizeCaseForComparison(expandPath(p)),
+    )
+    const linkedSettingsFile = foldedPaths
+      .map(p => settingsLinkMap.get(p))
+      .find((s): s is string => s !== undefined)
+    if (
+      linkedSettingsFile !== undefined &&
+      !foldedPaths.includes(normalizeCaseForComparison(linkedSettingsFile))
+    ) {
+      return true
+    }
+  }
+
+  return false
 }

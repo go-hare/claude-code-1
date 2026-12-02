@@ -1,7 +1,7 @@
 import { unlink } from 'fs/promises'
 import { CircularBuffer } from '../CircularBuffer.js'
 import { logForDebugging } from '../debug.js'
-import { tailFile } from '../fsOperations.js'
+import { isDisklessActive } from '../disklessGuards.js'
 import {
   getBootstrapSession,
   getBootstrapSessionHost,
@@ -14,7 +14,10 @@ import {
   DiskTaskOutput,
   formatLostOutputNotice,
   getTaskOutputPath,
+  isTaskOutputSwapRefusal,
   openTaskOutputRead,
+  tailTaskOutput,
+  validateTaskOutputId,
 } from './diskOutput.js'
 
 const DEFAULT_MAX_MEMORY = 8 * 1024 * 1024 // 8MB
@@ -66,6 +69,7 @@ export class TaskOutput {
   #stdoutBuffer = ''
   #stderrBuffer = ''
   #disk: DiskTaskOutput | null = null
+  #disklessOverflowed = false
   #recentLines = new CircularBuffer<string>(1000)
   #totalLines = 0
   #totalBytes = 0
@@ -86,14 +90,15 @@ export class TaskOutput {
     maxMemory: number = DEFAULT_MAX_MEMORY,
   ) {
     this.taskId = taskId
-    this.path = getTaskOutputPath(taskId)
-    this.stdoutToFile = stdoutToFile
+    validateTaskOutputId(taskId)
+    this.path = isDisklessActive() ? '' : getTaskOutputPath(taskId)
+    this.stdoutToFile = stdoutToFile && !isDisklessActive() && this.path !== ''
     this.#maxMemory = maxMemory
     this.#onProgress = onProgress
 
     // Register for polling when stdout goes to a file and progress is needed.
     // Actual polling is started/stopped by React via startPolling/stopPolling.
-    if (stdoutToFile && onProgress) {
+    if (this.stdoutToFile && onProgress) {
       const state = getTaskOutputHostState()
       this.#ownerHostState = state
       state.registry.set(taskId, this)
@@ -124,13 +129,16 @@ export class TaskOutput {
           return
         }
         const session = rootSessionRef.deref()
-        if (session) {
-          runWithSession(session, () => {
-            TaskOutput.#tick(liveState)
-          })
-        } else {
-          TaskOutput.#tick(liveState)
+        if (!session) {
+          clearInterval(interval)
+          if (liveState.pollInterval === interval) {
+            liveState.pollInterval = null
+          }
+          return
         }
+        runWithSession(session, () => {
+          TaskOutput.#tick(liveState)
+        })
       }, POLL_INTERVAL_MS)
       interval.unref()
       state.pollInterval = interval
@@ -163,10 +171,10 @@ export class TaskOutput {
    */
   static #tick(state: TaskOutputHostState): void {
     for (const [, entry] of state.activePolling) {
-      if (!entry.#onProgress) {
+      if (!entry.#onProgress || !entry.path) {
         continue
       }
-      void tailFile(entry.path, PROGRESS_TAIL_BYTES).then(
+      void tailTaskOutput(entry.path, PROGRESS_TAIL_BYTES).then(
         ({ content, bytesRead, bytesTotal }) => {
           if (!entry.#onProgress) {
             return
@@ -211,8 +219,14 @@ export class TaskOutput {
             bytesRead < bytesTotal,
           )
         },
-        () => {
-          // File may not exist yet
+        err => {
+          if (isTaskOutputSwapRefusal(err)) {
+            logForDebugging(
+              `TaskOutput.#tick: refused swapped output file for ${entry.taskId}: ${err instanceof Error ? err.message : String(err)}`,
+              { level: 'warn' },
+            )
+          }
+          // File may not exist yet or was refused due to symlink/hardlink swap
         },
       )
     }
@@ -239,6 +253,9 @@ export class TaskOutput {
     // Write to disk if already overflowed
     if (this.#disk) {
       this.#disk.append(isStderr ? `[stderr] ${data}` : data)
+      return
+    }
+    if (this.#disklessOverflowed) {
       return
     }
 
@@ -312,7 +329,13 @@ export class TaskOutput {
   }
 
   #spillToDisk(stderrChunk: string | null, stdoutChunk: string | null): void {
-    this.#disk = new DiskTaskOutput(this.taskId)
+    if (isDisklessActive() || !this.path) {
+      this.#disklessOverflowed = true
+      this.#stdoutBuffer = ''
+      this.#stderrBuffer = ''
+      return
+    }
+    this.#disk = new DiskTaskOutput(this.taskId, this.path)
 
     // Flush existing buffers
     if (this.#stdoutBuffer) {
@@ -342,12 +365,13 @@ export class TaskOutput {
       return this.#readStdoutFromFile()
     }
     // Pipe mode (hooks) — use in-memory data
-    if (this.#disk) {
+    if (this.#disk || this.#disklessOverflowed) {
       const recent = this.#recentLines.getRecent(5)
       const tail = safeJoinLines(recent, '\n')
       const sizeKB = Math.round(this.#totalBytes / 1024)
-      const notice =
-        this.#disk.failing || this.#disk.lostOutput
+      const notice = this.#disklessOverflowed
+        ? `\nOutput truncated (${sizeKB}KB total; disk output disabled in diskless session).`
+        : this.#disk!.failing || this.#disk!.lostOutput
           ? `\n${formatLostOutputNotice(sizeKB, this.path)}`
           : `\nOutput truncated (${sizeKB}KB total). Full output saved to: ${this.path}`
       return tail ? tail + notice : notice.trimStart()
@@ -418,14 +442,14 @@ export class TaskOutput {
 
   /** Sync getter for ExecResult.stderr */
   getStderr(): string {
-    if (this.#disk) {
+    if (this.#disk || this.#disklessOverflowed) {
       return ''
     }
     return this.#stderrBuffer
   }
 
   get isOverflowed(): boolean {
-    return this.#disk !== null
+    return this.#disk !== null || this.#disklessOverflowed
   }
 
   get totalLines(): number {
@@ -467,6 +491,9 @@ export class TaskOutput {
 
   /** Delete the output file (fire-and-forget safe). */
   async deleteOutputFile(): Promise<void> {
+    if (!this.path || isDisklessActive()) {
+      return
+    }
     try {
       await unlink(this.path)
     } catch {

@@ -1417,11 +1417,13 @@ export const BashTool = Object.assign(
       };
     },
     create(deps: ToolDeps) {
+      const probedCtx = resolveToolUseContext(deps);
+      const isExplicitDeps = probedCtx !== resolveToolUseContext(deps);
       const getEffectiveCwd = (): string => deps.cwd?.() ?? getCwd();
       const withEffectiveCwd = <T,>(fn: () => T): T => {
         if (!deps.cwd) return fn();
         const effectiveCwd = deps.cwd();
-        if (effectiveCwd === getCwd()) return fn();
+        if (!isExplicitDeps && effectiveCwd === getCwd()) return fn();
         return runWithCwd(effectiveCwd, fn);
       };
       return {

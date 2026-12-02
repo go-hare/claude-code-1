@@ -1,3 +1,4 @@
+import { lstatSync, realpathSync } from 'fs'
 import ignore from 'ignore'
 import { homedir } from 'os'
 import { posix } from 'path'
@@ -13,7 +14,11 @@ import { windowsPathToPosixPath } from '../../windowsPaths.js'
 import type { PermissionRule, PermissionRuleSource } from '../PermissionRule.js'
 import { getRuleByContentsForToolName } from '../ruleMatching.js'
 import { matchWildcardPattern } from '../shellRuleMatching.js'
-import { DIR_SEP, relativePath } from './pathHelpers.js'
+import {
+  DIR_SEP,
+  relativePath,
+  resolvePathWithExistingAncestorRealpath,
+} from './pathHelpers.js'
 import { workingDirPathsForPermission } from './workingDirectories.js'
 
 /** densable `kJn` — settings/cwd root for a permission rule source. */
@@ -310,13 +315,53 @@ function getPatternsByRoot(
  *   `cd`), and every directory in `additionalWorkingDirectories` (plus their
  *   canonical symlink targets when distinct).
  */
+function getRealNonSymlinkDir(dirPath: string): string | null {
+  try {
+    // eslint-disable-next-line custom-rules/no-sync-fs -- permission check is sync
+    const st = lstatSync(dirPath)
+    if (st.isSymbolicLink()) return null
+    // eslint-disable-next-line custom-rules/no-sync-fs -- permission check is sync
+    const real = realpathSync(dirPath)
+    return real !== dirPath ? real : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve OS-level ancestor symlinks (e.g. macOS `/var` -> `/private/var`,
+ * `/tmp` -> `/private/tmp`) for an absolute (`//...`) allow pattern WITHOUT
+ * following symlinks at the rule's own directory or leaf file, so realpath
+ * containment works across macOS symlinked temp roots while blocking symlink
+ * escapes inside or at the allowed root.
+ */
+function canonicalizeAbsoluteAllowPattern(pattern: string): string | null {
+  if (!pattern.startsWith(DIR_SEP)) return null
+  if (pattern.endsWith('/**')) {
+    const dirPart = pattern.slice(0, -3)
+    if (!dirPart || dirPart === DIR_SEP || /[*?[\]]/.test(dirPart)) {
+      return null
+    }
+    const realDir = getRealNonSymlinkDir(dirPart)
+    if (realDir) return `${realDir}/**`
+    return null
+  }
+  if (/[*?[\]]/.test(pattern)) return null
+  const parentDir = posix.dirname(pattern)
+  if (!parentDir || parentDir === DIR_SEP) return null
+  const realParent = getRealNonSymlinkDir(parentDir)
+  if (!realParent) return null
+  return posix.join(realParent, posix.basename(pattern))
+}
+
 function getRelativeRuleCandidateRoots(
   behavior: 'allow' | 'deny' | 'ask',
   toolPermissionContext: ToolPermissionContext,
 ): string[] {
   const cwd = getCwd()
   if (behavior === 'allow') {
-    return [cwd]
+    const realCwd = getRealNonSymlinkDir(cwd)
+    return realCwd ? [cwd, realCwd] : [cwd]
   }
   const roots = new Set<string>([cwd, getOriginalCwd()])
   for (const addedDir of toolPermissionContext.additionalWorkingDirectories.keys()) {
@@ -365,13 +410,33 @@ export function matchingRuleForInput(
 
   // Check each root for a matching pattern
   for (const [root, patternMap] of patternsByRoot.entries()) {
+    // For filesystem-root (`//...`) allow rules, also index canonical OS
+    // ancestor-resolved variants (e.g. `/var/...` -> `/private/var/...` on
+    // macOS) without following symlinks at the rule directory or leaf.
+    const effectivePatternMap = new Map<string, PermissionRule>(patternMap)
+    if (allowMode && root === DIR_SEP) {
+      for (const [pattern, rule] of patternMap.entries()) {
+        const canonical = canonicalizeAbsoluteAllowPattern(pattern)
+        if (canonical && !effectivePatternMap.has(canonical)) {
+          effectivePatternMap.set(canonical, rule)
+        }
+      }
+    }
+
     // densable APs.getIg: o1d(_, behavior==="allow")
-    const patterns = Array.from(patternMap.keys()).map(pattern =>
+    const patterns = Array.from(effectivePatternMap.keys()).map(pattern =>
       adjustPermissionPatternForIgnore(pattern, allowMode),
     )
 
     const ig = ignore().add(patterns)
-    const candidateRoots = root !== null ? [root] : relativeRoots
+    let candidateRoots: string[]
+    if (root !== null) {
+      const realRoot =
+        allowMode && root !== DIR_SEP ? getRealNonSymlinkDir(root) : null
+      candidateRoots = realRoot ? [root, realRoot] : [root]
+    } else {
+      candidateRoots = relativeRoots
+    }
 
     for (const candidateRoot of candidateRoots) {
       // Use cross-platform relative path helper for POSIX-style patterns
@@ -380,7 +445,11 @@ export function matchingRuleForInput(
         fileAbsolutePath ?? getCwd(),
       )
 
-      if (relativePathStr.startsWith(`..${DIR_SEP}`)) {
+      if (
+        relativePathStr === '..' ||
+        relativePathStr.startsWith(`..${DIR_SEP}`) ||
+        posix.isAbsolute(relativePathStr)
+      ) {
         // The path is outside the root, so ignore it
         continue
       }
@@ -399,24 +468,54 @@ export function matchingRuleForInput(
         // For allow + single-segment (`/src` from `src/**`), do NOT recover via
         // bare `src/**` any-depth branch — only via leading-`/` reverse map.
         if (
-          patternMap.has(withWildcard) &&
+          effectivePatternMap.has(withWildcard) &&
           (matched.includes('/') || behavior !== 'allow')
         ) {
-          return patternMap.get(withWildcard) ?? null
+          return effectivePatternMap.get(withWildcard) ?? null
         }
         if (matched.startsWith('/')) {
           const singleSegmentOriginal = `${matched.slice(1)}/**`
-          if (patternMap.has(singleSegmentOriginal)) {
-            return patternMap.get(singleSegmentOriginal) ?? null
+          if (effectivePatternMap.has(singleSegmentOriginal)) {
+            return effectivePatternMap.get(singleSegmentOriginal) ?? null
           }
         }
-        return patternMap.get(matched) ?? null
+        return effectivePatternMap.get(matched) ?? null
       }
     }
   }
 
   // No matching rule found
   return null
+}
+
+/**
+ * Match an `allow` rule ONLY when ALL path spellings (original path, every
+ * symlink hop in `pathsToCheck`, and existing-ancestor realpath) satisfy an
+ * allow rule, enforcing symlink containment inside allowed roots.
+ */
+export function matchingAllowRuleForAllPaths(
+  rawPath: string,
+  pathsToCheck: readonly string[],
+  toolPermissionContext: ToolPermissionContext,
+  toolType: 'edit' | 'read',
+): PermissionRule | null {
+  const expanded = expandPath(rawPath)
+  const resolved = resolvePathWithExistingAncestorRealpath(expanded)
+  const allPaths = Array.from(new Set([rawPath, ...pathsToCheck, resolved]))
+  let firstMatch: PermissionRule | null = null
+  for (const candidate of allPaths) {
+    const match = matchingRuleForInput(
+      candidate,
+      toolPermissionContext,
+      toolType,
+      'allow',
+    )
+    if (!match) {
+      return null
+    }
+    firstMatch ??= match
+  }
+  return firstMatch
 }
 
 /**
@@ -443,7 +542,9 @@ export function matchesPathRule(pattern: string, path: string): boolean {
 
   if (
     relativePathStr &&
+    relativePathStr !== '..' &&
     !relativePathStr.startsWith(`..${DIR_SEP}`) &&
+    !posix.isAbsolute(relativePathStr) &&
     ignore().add(ignorePattern).test(relativePathStr).ignored
   ) {
     return true

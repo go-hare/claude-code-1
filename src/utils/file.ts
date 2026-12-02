@@ -3,11 +3,13 @@ import {
   closeSync,
   constants as fsConstants,
   fstatSync,
+  fsyncSync,
   writeFileSync as fsWriteFileSync,
   openSync,
   readFileSync,
   readlinkSync,
   type Stats,
+  writeSync,
 } from 'fs'
 import {
   open as fsOpen,
@@ -97,11 +99,17 @@ export async function getFileModificationTimeAsync(
   return Math.floor(s.mtimeMs)
 }
 
+export type WriteTextContentOptions = {
+  allowSymlinkTarget?: (resolvedTarget: string) => boolean
+  onRefuseSymlink?: (filePath: string) => Error
+}
+
 export function writeTextContent(
   filePath: string,
   content: string,
   encoding: BufferEncoding,
   endings: LineEndingType,
+  options?: WriteTextContentOptions,
 ): void {
   let toWrite = content
   if (endings === 'CRLF') {
@@ -110,7 +118,11 @@ export function writeTextContent(
     toWrite = content.replaceAll('\r\n', '\n').split('\n').join('\r\n')
   }
 
-  writeFileSyncAndFlush_DEPRECATED(filePath, toWrite, { encoding })
+  writeFileSyncAndFlush_DEPRECATED(filePath, toWrite, {
+    encoding,
+    allowSymlink: options?.allowSymlinkTarget ?? false,
+    onRefuseSymlink: options?.onRefuseSymlink,
+  })
 }
 
 export { detectFileEncoding } from './fileEncoding.js'
@@ -235,8 +247,9 @@ export const FILE_NOT_FOUND_CWD_NOTE = 'Note: your current working directory is'
  */
 export async function suggestPathUnderCwd(
   requestedPath: string,
+  baseCwd?: string,
 ): Promise<string | undefined> {
-  const cwd = getCwd()
+  const cwd = baseCwd ?? getCwd()
   const cwdParent = dirname(cwd)
 
   // Resolve symlinks in the requested path's parent directory (e.g., /tmp -> /private/tmp on macOS)
@@ -471,24 +484,76 @@ function restoreRollbackSnapshot(
 export function writeFileSyncAndFlush_DEPRECATED(
   filePath: string,
   content: string,
-  options: { encoding: BufferEncoding; mode?: number } = { encoding: 'utf-8' },
+  options: {
+    encoding: BufferEncoding
+    mode?: number
+    allowSymlink?: boolean | ((resolvedTarget: string) => boolean)
+    onRefuseSymlink?: (filePath: string) => Error
+  } = { encoding: 'utf-8' },
 ): void {
   const fs = getFsImplementation()
+  const allowSymlink = options.allowSymlink ?? true
+  const makeRefusal = (): Error =>
+    options.onRefuseSymlink
+      ? options.onRefuseSymlink(filePath)
+      : new Error(
+          `Refusing to write ${filePath}: it is a symbolic link. Write to the link's target path instead.`,
+        )
 
   // Check if the target file is a symlink to preserve it for all users
   // Note: We don't use safeResolvePath here because we need to manually handle
   // symlinks to ensure we write to the target while preserving the symlink itself
   let targetPath = filePath
+  let firstLinkTarget: string | undefined
   try {
-    // Try to read the symlink - if successful, it's a symlink
-    const linkTarget = fs.readlinkSync(filePath)
-    // Resolve to absolute path
-    targetPath = isAbsolute(linkTarget)
-      ? linkTarget
-      : resolve(dirname(filePath), linkTarget)
-    logForDebugging(`Writing through symlink: ${filePath} -> ${targetPath}`)
+    firstLinkTarget = fs.readlinkSync(filePath)
   } catch {
     // ENOENT (doesn't exist) or EINVAL (not a symlink) — keep targetPath = filePath
+  }
+  if (firstLinkTarget !== undefined) {
+    if (allowSymlink === false) {
+      throw makeRefusal()
+    }
+    if (typeof allowSymlink === 'function') {
+      let cur = filePath
+      const visited = new Set<string>()
+      let hops = 0
+      for (; hops < 64; hops++) {
+        if (visited.has(cur)) throw makeRefusal()
+        visited.add(cur)
+        let linkTarget: string
+        try {
+          linkTarget = hops === 0 ? firstLinkTarget : fs.readlinkSync(cur)
+        } catch (err) {
+          if (hops > 0 && getErrnoCode(err) === 'EINVAL') break
+          throw makeRefusal()
+        }
+        const next = isAbsolute(linkTarget)
+          ? linkTarget
+          : resolve(dirname(cur), linkTarget)
+        if (!allowSymlink(next) || next === filePath) {
+          throw makeRefusal()
+        }
+        cur = next
+      }
+      if (hops === 0 || hops >= 64) {
+        throw makeRefusal()
+      }
+      const resolved = safeResolvePath(fs, cur)
+      if (
+        !resolved.isCanonical ||
+        !allowSymlink(resolved.resolvedPath) ||
+        resolved.resolvedPath === filePath
+      ) {
+        throw makeRefusal()
+      }
+      targetPath = resolved.resolvedPath
+    } else {
+      targetPath = isAbsolute(firstLinkTarget)
+        ? firstLinkTarget
+        : resolve(dirname(filePath), firstLinkTarget)
+    }
+    logForDebugging(`Writing through symlink: ${filePath} -> ${targetPath}`)
   }
 
   // Try atomic write first
@@ -568,20 +633,40 @@ export function writeFileSyncAndFlush_DEPRECATED(
       : null
     logForDebugging(`Falling back to non-atomic write for ${targetPath}`)
     try {
-      const fallbackOptions: {
-        encoding: BufferEncoding
-        flush: boolean
-        mode?: number
-      } = {
-        encoding: options.encoding,
-        flush: true,
-      }
-      // Only set mode for new files
-      if (!targetExists && options.mode !== undefined) {
-        fallbackOptions.mode = options.mode
-      }
+      if (allowSymlink !== true && getPlatform() !== 'windows') {
+        const flags =
+          fsConstants.O_WRONLY |
+          fsConstants.O_CREAT |
+          fsConstants.O_TRUNC |
+          (fsConstants.O_NOFOLLOW ?? 0)
+        const fd = openSync(
+          targetPath,
+          flags,
+          !targetExists && options.mode !== undefined ? options.mode : 0o666,
+        )
+        try {
+          const encoded = Buffer.from(content, options.encoding)
+          writeSync(fd, encoded, 0, encoded.byteLength, 0)
+          fsyncSync(fd)
+        } finally {
+          closeSync(fd)
+        }
+      } else {
+        const fallbackOptions: {
+          encoding: BufferEncoding
+          flush: boolean
+          mode?: number
+        } = {
+          encoding: options.encoding,
+          flush: true,
+        }
+        // Only set mode for new files
+        if (!targetExists && options.mode !== undefined) {
+          fallbackOptions.mode = options.mode
+        }
 
-      fsWriteFileSync(targetPath, content, fallbackOptions)
+        fsWriteFileSync(targetPath, content, fallbackOptions)
+      }
       logForDebugging(
         `File ${targetPath} written successfully with non-atomic fallback`,
       )

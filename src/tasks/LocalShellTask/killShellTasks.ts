@@ -5,6 +5,7 @@
 import type { AppState } from '../../state/AppState.js'
 import type { AgentId } from '../../types/ids.js'
 import { logForDebugging } from '../../utils/debug.js'
+import { isDisklessActive } from '../../utils/disklessGuards.js'
 import { logError } from '../../utils/log.js'
 import { dequeueAllMatching } from '../../utils/messageQueueManager.js'
 import {
@@ -89,11 +90,24 @@ function trackKillBackstop(
     })
     const didSettle = await Promise.race([settled, timedOut])
     if (timer) clearTimeout(timer)
-    if (!didSettle && handle.pid !== undefined) {
-      try {
-        process.kill(handle.pid, 'SIGKILL')
-      } catch {
-        // Process already exited
+    if (!didSettle && handle.pid !== undefined && handle.pid > 1) {
+      if (process.platform !== 'win32' && handle.pid !== process.pid) {
+        try {
+          // Prefer process-group SIGKILL so detached grandchild processes are not orphaned.
+          process.kill(-handle.pid, 'SIGKILL')
+        } catch {
+          try {
+            process.kill(handle.pid, 'SIGKILL')
+          } catch {
+            // Process already exited
+          }
+        }
+      } else {
+        try {
+          process.kill(handle.pid, 'SIGKILL')
+        } catch {
+          // Process already exited
+        }
       }
     }
   })()
@@ -144,24 +158,25 @@ export function killTask(taskId: string, registry: TaskRegistry): void {
   let wasNotified = false
   let writeKilledFooter = false
   let killedTask: LocalShellTaskState | undefined
+  const captured: {
+    shellCommand: LocalShellTaskState['shellCommand']
+    unregisterCleanup: (() => void) | undefined
+    cleanupTimeout: ReturnType<typeof setTimeout> | undefined
+  } = {
+    shellCommand: null,
+    unregisterCleanup: undefined,
+    cleanupTimeout: undefined,
+  }
+
+  // Keep state updater pure (no process kill, timer clear, or cleanup side effects inside updater).
   registry.update(taskId, task => {
     if (!isLocalShellTask(task) || task.status !== 'running') {
       return task
     }
 
-    try {
-      logForDebugging(`LocalShellTask ${taskId} kill requested`)
-      task.shellCommand?.kill()
-      task.shellCommand?.cleanup()
-    } catch (error) {
-      logError(error)
-    }
-
-    task.unregisterCleanup?.()
-    if (task.cleanupTimeoutId) {
-      clearTimeout(task.cleanupTimeoutId)
-    }
-
+    captured.shellCommand = task.shellCommand
+    captured.unregisterCleanup = task.unregisterCleanup
+    captured.cleanupTimeout = task.cleanupTimeoutId
     wasNotified = task.notified
     killedTask = task
     ownerAgentId = task.agentId
@@ -179,47 +194,69 @@ export function killTask(taskId: string, registry: TaskRegistry): void {
       endTime: Date.now(),
     }
   })
-  if (killedTask && !wasNotified) {
-    if (writeKilledFooter) {
-      appendTaskOutput(taskId, formatLocalShellExitFooter('killed', undefined))
+
+  try {
+    if (killedTask) {
+      try {
+        logForDebugging(`LocalShellTask ${taskId} kill requested`)
+        captured.shellCommand?.kill()
+        captured.shellCommand?.cleanup()
+      } catch (error) {
+        logError(error)
+      }
+      captured.unregisterCleanup?.()
+      if (captured.cleanupTimeout) {
+        clearTimeout(captured.cleanupTimeout)
+      }
     }
-    emitTaskTerminatedSdk(taskId, 'stopped', {
-      toolUseId: killedTask.toolUseId,
-      summary: killedTask.description,
-      outputFile: getTaskOutputPath(taskId),
-    })
-  }
-  // TaskStop marks notified before the result callback. Retain the terminal
-  // GetTask snapshot here only when `!wasNotified` (`zN` @191163780), so
-  // `memory_pressure` / `deadline` snapshots recorded before `killTask` keep
-  // their `stopCause`.
-  if (
-    killedTask &&
-    !wasNotified &&
-    kind !== 'monitor' &&
-    isBashTaskGetDeliveryEnabled()
-  ) {
-    rememberBashTaskSnapshot(
-      taskId,
-      buildBashTaskDeliverySnapshot({
+
+    const safeOutputFile = isDisklessActive() ? '' : getTaskOutputPath(taskId)
+    if (killedTask && !wasNotified) {
+      if (writeKilledFooter && !isDisklessActive()) {
+        appendTaskOutput(
+          taskId,
+          formatLocalShellExitFooter('killed', undefined),
+        )
+      }
+      emitTaskTerminatedSdk(taskId, 'stopped', {
+        toolUseId: killedTask.toolUseId,
+        summary: killedTask.description,
+        outputFile: safeOutputFile,
+      })
+    }
+    // TaskStop marks notified before the result callback. Retain the terminal
+    // GetTask snapshot here only when `!wasNotified` (`zN` @191163780), so
+    // `memory_pressure` / `deadline` snapshots recorded before `killTask` keep
+    // their `stopCause`.
+    if (
+      killedTask &&
+      !wasNotified &&
+      kind !== 'monitor' &&
+      isBashTaskGetDeliveryEnabled()
+    ) {
+      rememberBashTaskSnapshot(
         taskId,
-        outcome: 'killed',
-        exitCode: undefined,
-        startTime: killedTask.startTime,
-        endTime: Date.now(),
-        outputFile: getTaskOutputPath(taskId),
-      }),
-      killedTask.agentId,
-    )
+        buildBashTaskDeliverySnapshot({
+          taskId,
+          outcome: 'killed',
+          exitCode: undefined,
+          startTime: killedTask.startTime,
+          endTime: Date.now(),
+          outputFile: safeOutputFile,
+        }),
+        killedTask.agentId,
+      )
+    }
+  } finally {
+    if (ownerAgentId) {
+      const reason =
+        kind === 'monitor'
+          ? monitorKeepaliveReason(taskId)
+          : bashKeepaliveReason(taskId)
+      removeKeepaliveReason(ownerAgentId, reason, registry)
+    }
+    void evictTaskOutput(taskId)
   }
-  if (ownerAgentId) {
-    const reason =
-      kind === 'monitor'
-        ? monitorKeepaliveReason(taskId)
-        : bashKeepaliveReason(taskId)
-    removeKeepaliveReason(ownerAgentId, reason, registry)
-  }
-  void evictTaskOutput(taskId)
 }
 
 /**

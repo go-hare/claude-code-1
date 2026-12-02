@@ -18,6 +18,7 @@ import {
 import type { TaskState } from '../../tasks/types.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { isAgentKillLoopSettled } from '../agentStopBag.js'
+import { isDisklessActive } from '../disklessGuards.js'
 import {
   enqueuePendingNotification,
   getCommandQueue,
@@ -344,13 +345,10 @@ function scheduleBgInFlightStamp(tasks: Record<string, TaskState>): void {
     state.tasks = null
     if (!snap) return
     const session = rootSessionRef.deref()
-    if (session) {
-      runWithSession(session, () => {
-        void stampBgInFlightFromLiveState(snap)
-      })
-    } else {
+    if (!session) return
+    runWithSession(session, () => {
       void stampBgInFlightFromLiveState(snap)
-    }
+    })
   })
 }
 
@@ -927,7 +925,9 @@ export function formatTaskNotificationXml(opts: {
  */
 function enqueueTaskNotification(attachment: TaskAttachment): void {
   const statusText = getStatusText(attachment.status)
-  const outputPath = getTaskOutputPath(attachment.taskId)
+  const outputPath = isDisklessActive()
+    ? ''
+    : getTaskOutputPath(attachment.taskId)
   const message = formatTaskNotificationXml({
     taskId: escapeXml(attachment.taskId),
     toolUseId: attachment.toolUseId
@@ -1007,7 +1007,7 @@ export function notifySweptBackgroundAgents(
       continue
     }
 
-    const outputPath = getTaskOutputPath(task.id)
+    const outputPath = isDisklessActive() ? '' : getTaskOutputPath(task.id)
     const summary = `Agent "${task.description}" ${reason}`
     const message = formatTaskNotificationXml({
       taskId: escapeXml(task.id),

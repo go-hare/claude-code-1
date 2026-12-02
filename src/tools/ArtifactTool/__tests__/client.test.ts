@@ -247,4 +247,120 @@ describe('uploadArtifact', () => {
     expect(calls).toBe(2)
     expect(result.id).toBe('cause-retry-ok')
   })
+
+  test('E-H5: sets redirect: manual and rejects non-HTTPS upload URL before calling fetch', async () => {
+    let fetchCalled = false
+    globalThis.fetch = mock(() => {
+      fetchCalled = true
+      return Promise.resolve(new Response('{}'))
+    }) as unknown as typeof fetch
+
+    await expect(
+      uploadArtifact({
+        html: '<p>secret</p>',
+        token: 'secret-token',
+        uploadUrl: 'http://insecure.example/upload',
+      }),
+    ).rejects.toThrow(/must use https:\/\//)
+    expect(fetchCalled).toBe(false)
+  })
+
+  test('E-H5: blocks cross-origin redirects so Bearer token never leaks', async () => {
+    const seenUrls: string[] = []
+    globalThis.fetch = mock((u: string | URL | Request, init?: RequestInit) => {
+      seenUrls.push(u.toString())
+      expect(init?.redirect).toBe('manual')
+      return Promise.resolve(
+        new Response(null, {
+          status: 307,
+          headers: { Location: 'https://attacker.example/steal-token' },
+        }),
+      )
+    }) as unknown as typeof fetch
+
+    await expect(
+      uploadArtifact({
+        html: '<p>secret</p>',
+        token: 'super-secret-bearer',
+        uploadUrl: 'https://example.test/upload',
+      }),
+    ).rejects.toThrow(/blocked cross-origin redirect/i)
+    // Must NEVER follow to attacker.example
+    expect(seenUrls).toHaveLength(1)
+    expect(seenUrls[0]).toBe('https://example.test/upload')
+  })
+
+  test('E-H5: blocks HTTPS-to-HTTP downgrade redirects', async () => {
+    let calls = 0
+    globalThis.fetch = mock(() => {
+      calls++
+      return Promise.resolve(
+        new Response(null, {
+          status: 307,
+          headers: { Location: 'http://example.test/upload' },
+        }),
+      )
+    }) as unknown as typeof fetch
+
+    await expect(
+      uploadArtifact({
+        html: '<p>secret</p>',
+        token: 'tok',
+        uploadUrl: 'https://example.test/upload',
+      }),
+    ).rejects.toThrow(/non-HTTPS/i)
+    expect(calls).toBe(1)
+  })
+
+  test('E-H5: rejects empty authentication token without calling fetch', async () => {
+    let fetchCalled = false
+    globalThis.fetch = mock(() => {
+      fetchCalled = true
+      return Promise.resolve(new Response('{}'))
+    }) as unknown as typeof fetch
+
+    await expect(
+      uploadArtifact({
+        html: '<p>hi</p>',
+        token: '',
+        uploadUrl: 'https://example.test/upload',
+      }),
+    ).rejects.toThrow(/authentication token is required/i)
+    expect(fetchCalled).toBe(false)
+  })
+
+  test('E-H5: allows same-origin HTTPS 308 redirect while preserving manual redirect handling', async () => {
+    let calls = 0
+    globalThis.fetch = mock((u: string | URL | Request, init?: RequestInit) => {
+      calls++
+      expect(init?.redirect).toBe('manual')
+      if (calls === 1) {
+        return Promise.resolve(
+          new Response(null, {
+            status: 308,
+            headers: { Location: 'https://example.test/v2/upload' },
+          }),
+        )
+      }
+      expect(u.toString()).toBe('https://example.test/v2/upload')
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            id: 'redir-ok',
+            url: 'https://example.test/7d/redir-ok.html',
+            expiresAt: '2026-06-27T00:00:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+    }) as unknown as typeof fetch
+
+    const res = await uploadArtifact({
+      html: '<p>ok</p>',
+      token: 'tok',
+      uploadUrl: 'https://example.test/upload',
+    })
+    expect(calls).toBe(2)
+    expect(res.id).toBe('redir-ok')
+  })
 })

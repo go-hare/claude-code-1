@@ -916,27 +916,19 @@ export async function powershellToolHasPermission(
     GET_MODULE_PARSE_FAILED_RE.test(commandBacktickStrippedForModule) ||
     GET_MODULE_PARSE_FAILED_RE.test(commandQuoteStrippedForModule)
 
-  if (
-    exactMatchResult.behavior === 'allow' &&
-    !parsed.valid &&
-    parsed.errors[0]?.errorId !== PS_UNSAFE_PARSE_TIME_CODE_LOAD_ERROR_ID &&
-    preParseAskDecision === null &&
-    classifyCommandName(command.split(/\s+/)[0] ?? '') !== 'application' &&
-    !mentionsGetModuleUnparsed
-  ) {
-    return exactMatchResult
-  }
-
   // 0. Check if command can be parsed - if not, require approval but don't suggest persisting
   // This matches Bash behavior: invalid syntax triggers a permission prompt but we don't
   // recommend saving invalid commands to settings
-  // NOTE: This check is intentionally AFTER deny/ask rules so explicit rules still work
-  // even when the parser fails (e.g., pwsh unavailable).
+  // NOTE: This check is intentionally AFTER full-command deny rules, and runs the
+  // fallback sub-command deny loop, parse-time code-load gate, outside-reads fence,
+  // and deferred pre-parse asks BEFORE honoring any parse-failed exact allow rule
+  // so an exact allow can NEVER bypass sub-command deny or blockReadsOutsideWorkingDirectories.
   if (!parsed.valid) {
     // SECURITY: Fallback sub-command deny scan for parse-failed path.
-    // The sub-command deny loop at L851+ needs the AST; when parsing fails
+    // The sub-command deny loop below needs the AST; when parsing fails
     // (command exceeds MAX_COMMAND_LENGTH, pwsh unavailable, timeout, bad
-    // JSON), we'd return 'ask' without ever checking sub-command deny rules.
+    // JSON), we'd return 'ask' (or 'allow' via exact rule) without ever checking
+    // sub-command deny rules.
     // Attack: `Get-ChildItem # <~2000 chars padding> ; Invoke-Expression evil`
     // → padding forces valid=false → generic ask prompt, deny(iex:*) never
     // fires. This fallback splits on PowerShell separators/grouping and runs
@@ -955,22 +947,11 @@ export async function powershellToolHasPermission(
     const backtickStripped = command
       .replace(/`[\r\n]+\s*/g, '')
       .replace(/`/g, '')
+    let hasApplicationFragment = false
+    let firstFragAskRule: PermissionRule | undefined
     for (const fragment of backtickStripped.split(/[;|\n\r{}()&]+/)) {
       const trimmedFrag = fragment.trim()
       if (!trimmedFrag) continue // skip empty fragments
-      // Skip the full command ONLY if it starts with a cmdlet name (no
-      // assignment prefix). The full command was already checked at 2a, but
-      // 2a uses the raw text — $x %= iex as first token `$x` misses the
-      // deny(iex:*) rule. If normalization would change the fragment
-      // (assignment prefix, dot-source), don't skip — let it be re-checked
-      // after normalization. (bug #10/#24)
-      if (
-        trimmedFrag === command &&
-        !/^\$[\w:]/.test(trimmedFrag) &&
-        !/^[&.]\s/.test(trimmedFrag)
-      ) {
-        continue
-      }
       // SECURITY: Normalize invocation-operator and assignment prefixes before
       // rule matching (findings #5/#22). The splitter gives us the raw fragment
       // text; matchingRulesForInput extracts the first token as the cmdlet name.
@@ -992,15 +973,13 @@ export async function powershellToolHasPermission(
       normalized = normalized.replace(/^[&.]\s+/, '') // & cmd, . cmd (dot-source)
       const rawFirst = normalized.split(/\s+/)[0] ?? ''
       const firstTok = rawFirst.replace(/^['"]|['"]$/g, '')
+      if (classifyCommandName(firstTok) === 'application') {
+        hasApplicationFragment = true
+      }
       const normalizedFrag = firstTok + normalized.slice(rawFirst.length)
-      // SECURITY: parse-independent dangerous-removal hard-deny. The
-      // isDangerousRemovalPath check in checkPathConstraintsForStatement
-      // requires a valid AST; when pwsh times out or is unavailable,
-      // `Remove-Item /` degrades from hard-deny to generic ask. Check
-      // raw positional args here so root/home/system deletion is denied
-      // regardless of parser availability. Conservative: only positional
-      // args (skip -Param tokens); over-deny in degraded state is safe
-      // (same deny-downgrade rationale as the sub-command scan above).
+      // SECURITY: parse-independent dangerous-removal hard-deny. Always check
+      // even for single-fragment commands so `Remove-Item /` is hard-denied
+      // regardless of parser availability or exact allow rules.
       if (resolveToCanonical(firstTok) === 'remove-item') {
         for (const arg of normalized.split(/\s+/).slice(1)) {
           if (PS_TOKENIZER_DASH_CHARS.has(arg[0] ?? '')) continue
@@ -1009,7 +988,20 @@ export async function powershellToolHasPermission(
           }
         }
       }
-      const { matchingDenyRules: fragDenyRules } = matchingRulesForInput(
+      // Skip duplicate full-command rule matching ONLY if it starts with a
+      // plain cmdlet name (already checked at step 2a). Still ran remove-item
+      // hard-deny and application classification above.
+      if (
+        trimmedFrag === command &&
+        !/^\$[\w:]/.test(trimmedFrag) &&
+        !/^[&.]\s/.test(trimmedFrag)
+      ) {
+        continue
+      }
+      const {
+        matchingDenyRules: fragDenyRules,
+        matchingAskRules: fragAskRules,
+      } = matchingRulesForInput(
         { command: normalizedFrag },
         toolPermissionContext,
         'prefix',
@@ -1021,6 +1013,7 @@ export async function powershellToolHasPermission(
           decisionReason: { type: 'rule', rule: fragDenyRules[0] },
         }
       }
+      firstFragAskRule ??= fragAskRules[0]
     }
     // Official 2.1.326 #317 (`o2r`): parse-time code-loading directives
     // (`using module`, `using assembly`, `#requires`, `Import-DscResource`)
@@ -1040,10 +1033,31 @@ export async function powershellToolHasPermission(
     }
     // Preserve pre-parse ask messaging when parse fails. The deferred ask
     // (2b prefix rule or UNC) carries a better decisionReason than the
-    // generic parse-error ask. Sub-command deny can't run the AST loop
-    // without a parse, so the fallback scan above is best-effort.
+    // generic parse-error ask. Sub-command deny ran above first so deny
+    // always takes precedence over ask and allow.
     if (preParseAskDecision !== null) {
       return preParseAskDecision
+    }
+    if (exactMatchResult.behavior === 'ask') {
+      return exactMatchResult
+    }
+    if (firstFragAskRule !== undefined) {
+      return {
+        behavior: 'ask',
+        message: createPermissionRequestMessage(POWERSHELL_TOOL_NAME),
+        decisionReason: { type: 'rule', rule: firstFragAskRule },
+      }
+    }
+    // 2c. Exact allow rules on parse-failed commands ONLY apply AFTER all
+    // sub-command deny/ask scans, dangerous-removal checks, parse-time
+    // code-load checks, and blockReadsOutsideWorkingDirectories have passed.
+    if (
+      exactMatchResult.behavior === 'allow' &&
+      !hasApplicationFragment &&
+      classifyCommandName(command.split(/\s+/)[0] ?? '') !== 'application' &&
+      !mentionsGetModuleUnparsed
+    ) {
+      return exactMatchResult
     }
     const decisionReason = {
       type: 'other' as const,

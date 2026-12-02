@@ -806,6 +806,25 @@ export function isNormalizedCdCommand(command: string): boolean {
 }
 
 /**
+ * Strip leading shell control-flow, negation, and grouping prefixes (such as
+ * `! `, `do `, `then `, `else `, `elif `, `if `, `while `, `until `, `coproc `,
+ * `{`, `(`) for deny/ask rule matching ONLY when legacy `splitCommand` leaves
+ * shell keywords attached to a subcommand. Never use for `allow` rules.
+ */
+const SHELL_CONTROL_PREFIX_FOR_DENY_RE =
+  /^(?:(?:!(?:\s+|(?=[({]))|(?:if|then|elif|else|do|while|until|coproc)\s+)|(?:\{|\()\s*)+/
+
+export function stripShellControlPrefixesForDeny(command: string): string {
+  let cur = command.trim()
+  for (let i = 0; i < 8; i++) {
+    const next = cur.replace(SHELL_CONTROL_PREFIX_FOR_DENY_RE, '').trim()
+    if (next === cur) break
+    cur = next
+  }
+  return cur.replace(/(?:\s*[})])+$/, '').trim()
+}
+
+/**
  * Checks if a compound command contains any cd command,
  * using normalized detection that handles env var prefixes and shell quotes.
  */

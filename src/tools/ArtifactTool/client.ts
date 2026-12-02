@@ -71,23 +71,87 @@ function markProcessKeepAliveBad(): void {
   }
 }
 
-async function uploadArtifactOnce(params: UploadParams): Promise<UploadResult> {
-  const url = new URL(params.uploadUrl)
-  if (params.hash) url.searchParams.set('hash', params.hash)
-  if (params.ttl) url.searchParams.set('ttl', String(params.ttl))
+const MAX_SAME_ORIGIN_REDIRECTS = 3
 
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${params.token}`,
-      'Content-Type': 'text/html',
-      // Belt-and-suspenders with keepalive:false (Bun pool).
-      Connection: 'close',
-    },
-    body: params.html,
-    // Bun: do not reuse a pooled keep-alive socket for this upload.
-    keepalive: false,
-  })
+async function uploadArtifactOnce(params: UploadParams): Promise<UploadResult> {
+  if (!params.token || params.token.trim().length === 0) {
+    throw new Error('Artifact upload failed: authentication token is required')
+  }
+  const initialUrl = new URL(params.uploadUrl)
+  if (initialUrl.protocol !== 'https:') {
+    throw new Error(
+      `Artifact upload URL must use https:// (got ${initialUrl.protocol})`,
+    )
+  }
+  if (params.hash) initialUrl.searchParams.set('hash', params.hash)
+  if (params.ttl) initialUrl.searchParams.set('ttl', String(params.ttl))
+
+  const initialOrigin = initialUrl.origin
+  let currentUrl = initialUrl
+  let response: Response | undefined
+
+  for (let hop = 0; hop <= MAX_SAME_ORIGIN_REDIRECTS; hop++) {
+    response = await fetch(currentUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${params.token}`,
+        'Content-Type': 'text/html',
+        // Belt-and-suspenders with keepalive:false (Bun pool).
+        Connection: 'close',
+      },
+      body: params.html,
+      // Never auto-follow redirects: prevents Bearer token leakage across origins.
+      redirect: 'manual',
+      // Bun: do not reuse a pooled keep-alive socket for this upload.
+      keepalive: false,
+    })
+
+    if (response.type === 'opaqueredirect') {
+      throw new Error('Artifact upload blocked redirect (opaque redirect)')
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location')
+      if (!location) {
+        throw new Error(
+          `Artifact upload failed: HTTP ${response.status} redirect without Location header`,
+        )
+      }
+      let nextUrl: URL
+      try {
+        nextUrl = new URL(location, currentUrl)
+      } catch {
+        throw new Error(
+          `Artifact upload blocked invalid redirect Location header`,
+        )
+      }
+      if (nextUrl.protocol !== 'https:') {
+        throw new Error(
+          `Artifact upload blocked redirect to non-HTTPS protocol (${nextUrl.protocol})`,
+        )
+      }
+      if (nextUrl.origin !== initialOrigin) {
+        throw new Error(
+          `Artifact upload blocked cross-origin redirect from ${initialOrigin} to ${nextUrl.origin}`,
+        )
+      }
+      if (
+        (response.status !== 307 && response.status !== 308) ||
+        hop >= MAX_SAME_ORIGIN_REDIRECTS
+      ) {
+        throw new Error(
+          `Artifact upload failed: unsupported or excessive redirect (HTTP ${response.status})`,
+        )
+      }
+      currentUrl = nextUrl
+      continue
+    }
+    break
+  }
+
+  if (!response) {
+    throw new Error('Artifact upload failed: no response received')
+  }
 
   // Deno Deploy proxy flattens upstream status to 200; the Worker embeds the
   // real error in the body as `{ "error": "<code>" }`. Always parse body first.

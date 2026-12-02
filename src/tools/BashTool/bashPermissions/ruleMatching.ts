@@ -54,6 +54,7 @@ import {
   argvTokensForDeny,
   eutPeelArgv,
   stripSafeWrappers,
+  stripShellControlPrefixesForDeny,
   suggestionForExactCommand,
   suggestionForPrefix,
 } from './wrapperStripping.js'
@@ -303,6 +304,8 @@ function filterRulesByContentsMatchingInput(
         addCandidate(stripAllLeadingEnvVars(cmd))
         // Try stripping safe wrappers
         addCandidate(stripSafeWrappers(cmd))
+        // Try stripping shell control-flow / negation / grouping prefixes (deny/ask only)
+        addCandidate(stripShellControlPrefixesForDeny(cmd))
       }
       startIdx = endIdx
     }

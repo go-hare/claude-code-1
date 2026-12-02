@@ -2,6 +2,7 @@
  * Code Mode `$` shell template rendering, quoting, `.env()` validation, and
  * prefixed `dangerousRemoval` circuit-breaker check (2.1.326 #232 & #293).
  */
+import { types as utilTypes } from 'node:util'
 import type { Tool, ToolUseContext } from '../../../Tool.js'
 
 // Official 2.1.326 #293 (`shell.prelude.js`): `$` shell helper refusal constants & patterns.
@@ -96,7 +97,7 @@ export function renderCodeModeShellTemplate(
   values: readonly unknown[],
   options: {
     shellKind?: 'bash' | 'powershell'
-    mayLeaveUnquoted?: (value: object) => boolean
+    mayLeaveUnquoted?: (value: object, rawText: string) => boolean
   } = {},
 ): string {
   const shellKind = options.shellKind ?? 'bash'
@@ -159,12 +160,24 @@ export function renderCodeModeShellTemplate(
     if (
       typeof v === 'object' &&
       v !== null &&
-      Object.hasOwn(v, 'raw') &&
-      typeof (v as { raw?: unknown }).raw === 'string'
+      !utilTypes.isProxy(v) &&
+      Object.hasOwn(v, 'raw')
     ) {
-      const rawText = (v as { raw: string }).raw
-      soFar.shape += rawText
-      return mayLeaveUnquoted(v) ? rawText : { why: UNWRITTEN_RAW, path: '' }
+      // Security (H2): inspect the own descriptor once and reject accessors
+      // so a getter on `{ raw }` cannot return a benign string during
+      // validation and unquoted shell syntax during interpolation (TOCTOU).
+      const rawDesc = Object.getOwnPropertyDescriptor(v, 'raw')
+      if (rawDesc !== undefined && ('get' in rawDesc || 'set' in rawDesc)) {
+        return { why: UNWRITTEN_RAW, path: '' }
+      }
+      if (rawDesc !== undefined && typeof rawDesc.value === 'string') {
+        const rawText = rawDesc.value
+        if (!mayLeaveUnquoted(v, rawText)) {
+          return { why: UNWRITTEN_RAW, path: '' }
+        }
+        soFar.shape += rawText
+        return rawText
+      }
     }
     if (
       typeof v === 'object' &&

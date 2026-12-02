@@ -77,6 +77,7 @@ function findArrowExpressionBodyEnd(code: string, start: number): number {
     if (ch === '/' && next === '/') {
       i += 2
       while (i < len && code[i] !== '\n') i++
+      emitted += ' '
       continue
     }
     if (ch === '/' && next === '*') {
@@ -93,6 +94,7 @@ function findArrowExpressionBodyEnd(code: string, start: number): number {
     }
     if (ch === '`') {
       i++
+      let hitInterpolation = false
       while (i < len) {
         if (code[i] === '\\') {
           i += 2
@@ -101,6 +103,7 @@ function findArrowExpressionBodyEnd(code: string, start: number): number {
         if (code[i] === '$' && code[i + 1] === '{') {
           i += 2
           templateBraceDepths.push(0)
+          hitInterpolation = true
           break
         }
         if (code[i] === '`') {
@@ -109,7 +112,7 @@ function findArrowExpressionBodyEnd(code: string, start: number): number {
         }
         i++
       }
-      emitted += '""'
+      emitted += hitInterpolation ? '(' : '""'
       continue
     }
     if (templateBraceDepths.length > 0) {
@@ -124,6 +127,7 @@ function findArrowExpressionBodyEnd(code: string, start: number): number {
         if (td === 0) {
           templateBraceDepths.pop()
           i++
+          let hitInterpolation = false
           while (i < len) {
             if (code[i] === '\\') {
               i += 2
@@ -132,6 +136,7 @@ function findArrowExpressionBodyEnd(code: string, start: number): number {
             if (code[i] === '$' && code[i + 1] === '{') {
               i += 2
               templateBraceDepths.push(0)
+              hitInterpolation = true
               break
             }
             if (code[i] === '`') {
@@ -140,7 +145,7 @@ function findArrowExpressionBodyEnd(code: string, start: number): number {
             }
             i++
           }
-          emitted += '""'
+          emitted += hitInterpolation ? ')(' : ')""'
           continue
         }
         templateBraceDepths[templateBraceDepths.length - 1] = td - 1
@@ -301,6 +306,7 @@ export function instrumentCodeModeLoops(
   checkBudgetName = '__checkBudget',
 ): string {
   let out = ''
+  let codeOnlyOut = ''
   let i = 0
   const len = source.length
   let braceDepth = 0
@@ -340,6 +346,7 @@ export function instrumentCodeModeLoops(
       i += 2
       while (i < len && source[i] !== '\n') i++
       out += source.slice(start, i)
+      codeOnlyOut += ' '
       continue
     }
     // Block comment
@@ -349,12 +356,14 @@ export function instrumentCodeModeLoops(
       while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i++
       i = Math.min(len, i + 2)
       out += source.slice(start, i)
+      codeOnlyOut += ' '
       continue
     }
     // Quoted string
     if (ch === "'" || ch === '"') {
       const end = scanStringLiteralEnd(source, i)
       out += source.slice(i, end)
+      codeOnlyOut += '""'
       i = end
       expectDoWhileTail = false
       lastColonWasTernary = false
@@ -364,6 +373,7 @@ export function instrumentCodeModeLoops(
     if (ch === '`') {
       const start = i
       i++
+      let hitInterpolation = false
       while (i < len) {
         if (source[i] === '\\') {
           i += 2
@@ -378,6 +388,7 @@ export function instrumentCodeModeLoops(
             ternaryDepth,
           })
           braceDepth++
+          hitInterpolation = true
           break
         }
         if (source[i] === '`') {
@@ -387,14 +398,16 @@ export function instrumentCodeModeLoops(
         i++
       }
       out += source.slice(start, i)
+      codeOnlyOut += hitInterpolation ? '`${' : '""'
       expectDoWhileTail = false
       lastColonWasTernary = false
       continue
     }
     // Regex literal
-    if (ch === '/' && canPrecedeRegexLiteral(out)) {
+    if (ch === '/' && canPrecedeRegexLiteral(codeOnlyOut)) {
       const end = scanRegexLiteralEnd(source, i)
       out += source.slice(i, end)
+      codeOnlyOut += '""'
       i = end
       expectDoWhileTail = false
       lastColonWasTernary = false
@@ -403,6 +416,7 @@ export function instrumentCodeModeLoops(
 
     if (/\s/.test(ch)) {
       out += ch
+      codeOnlyOut += ch
       i++
       continue
     }
@@ -410,6 +424,7 @@ export function instrumentCodeModeLoops(
     if (ch === '?') {
       if (next === '?') {
         out += '??'
+        codeOnlyOut += '??'
         i += 2
         expectDoWhileTail = false
         lastColonWasTernary = false
@@ -417,6 +432,7 @@ export function instrumentCodeModeLoops(
       }
       if (next === '.' && !/[0-9]/.test(source[i + 2] ?? '')) {
         out += '?.'
+        codeOnlyOut += '?.'
         i += 2
         expectDoWhileTail = false
         lastColonWasTernary = false
@@ -424,6 +440,7 @@ export function instrumentCodeModeLoops(
       }
       ternaryDepth++
       out += ch
+      codeOnlyOut += ch
       i++
       expectDoWhileTail = false
       lastColonWasTernary = false
@@ -443,6 +460,7 @@ export function instrumentCodeModeLoops(
         lastColonWasTernary = false
       }
       out += ch
+      codeOnlyOut += ch
       i++
       expectDoWhileTail = false
       continue
@@ -471,6 +489,7 @@ export function instrumentCodeModeLoops(
             })
             braceDepth++
             out += `(${instrumentCodeModeLoops(paramInner, checkBudgetName)})${source.slice(closeParen + 1, bodyIdx)}{ ${checkBudgetName}(); `
+            codeOnlyOut += `() { ${checkBudgetName}(); `
             i = bodyIdx + 1
             expectDoWhileTail = false
             lastColonWasTernary = false
@@ -480,6 +499,7 @@ export function instrumentCodeModeLoops(
       }
       parenDepth++
       out += ch
+      codeOnlyOut += ch
       i++
       expectDoWhileTail = false
       lastColonWasTernary = false
@@ -488,6 +508,7 @@ export function instrumentCodeModeLoops(
     if (ch === ')') {
       parenDepth = Math.max(0, parenDepth - 1)
       out += ch
+      codeOnlyOut += ch
       i++
       expectDoWhileTail = false
       lastColonWasTernary = false
@@ -496,6 +517,7 @@ export function instrumentCodeModeLoops(
     if (ch === '[') {
       bracketDepth++
       out += ch
+      codeOnlyOut += ch
       i++
       expectDoWhileTail = false
       lastColonWasTernary = false
@@ -504,6 +526,7 @@ export function instrumentCodeModeLoops(
     if (ch === ']') {
       bracketDepth = Math.max(0, bracketDepth - 1)
       out += ch
+      codeOnlyOut += ch
       i++
       expectDoWhileTail = false
       lastColonWasTernary = false
@@ -516,7 +539,11 @@ export function instrumentCodeModeLoops(
         classHeritageStack.pop()
         kind = 'class'
       } else if (
-        isObjectLiteralOpenBrace(out, braceKindStack, lastColonWasTernary)
+        isObjectLiteralOpenBrace(
+          codeOnlyOut,
+          braceKindStack,
+          lastColonWasTernary,
+        )
       ) {
         kind = 'object'
       } else {
@@ -525,6 +552,7 @@ export function instrumentCodeModeLoops(
       braceKindStack.push({ kind, parenDepth, bracketDepth, ternaryDepth })
       braceDepth++
       out += ch
+      codeOnlyOut += ch
       i++
       expectDoWhileTail = false
       lastColonWasTernary = false
@@ -537,6 +565,7 @@ export function instrumentCodeModeLoops(
       if (closed?.kind === 'template') {
         const resumeStart = i
         i++
+        let hitInterpolation = false
         while (i < len) {
           if (source[i] === '\\') {
             i += 2
@@ -551,6 +580,7 @@ export function instrumentCodeModeLoops(
               ternaryDepth,
             })
             braceDepth++
+            hitInterpolation = true
             break
           }
           if (source[i] === '`') {
@@ -560,10 +590,12 @@ export function instrumentCodeModeLoops(
           i++
         }
         out += source.slice(resumeStart, i)
+        codeOnlyOut += hitInterpolation ? '}${' : '}""'
         expectDoWhileTail = false
         continue
       }
       out += ch
+      codeOnlyOut += ch
       i++
       if (
         doBlockBraceDepths.length > 0 &&
@@ -582,7 +614,10 @@ export function instrumentCodeModeLoops(
       i++
       while (i < len && isIdentPart(source[i]!)) i++
       const word = source.slice(idStart, i)
-      const precededByDot = isPrecededByMemberDot(out, out.length)
+      const precededByDot = isPrecededByMemberDot(
+        codeOnlyOut,
+        codeOnlyOut.length,
+      )
       const afterWs = skipWsAndComments(source, i)
       const isObjectKey = source[afterWs] === ':'
       lastColonWasTernary = false
@@ -596,6 +631,7 @@ export function instrumentCodeModeLoops(
         classHeritageStack.push({ braceDepth, parenDepth, bracketDepth })
         expectDoWhileTail = false
         out += word
+        codeOnlyOut += word
         continue
       }
 
@@ -611,12 +647,14 @@ export function instrumentCodeModeLoops(
           })
           braceDepth++
           out += `${word}${source.slice(i, afterWs)}{ ${checkBudgetName}(); `
+          codeOnlyOut += `${word} { ${checkBudgetName}(); `
           i = afterWs + 1
           continue
         }
         // Single-statement `do stmt; while (cond)` — guard on the matching `while`
         doSingleStmtDepths.push(braceDepth)
         out += word
+        codeOnlyOut += word
         continue
       }
 
@@ -638,12 +676,14 @@ export function instrumentCodeModeLoops(
             )
             if (isDoBlockTail) {
               out += `${word}${source.slice(i, afterWs)}(${instrCond})`
+              codeOnlyOut += `${word} ()`
               i = closeParen + 1
               continue
             }
             if (isDoSingleTail) {
               doSingleStmtDepths.pop()
               out += `${word}${source.slice(i, afterWs)}((${checkBudgetName}(), (${instrCond})))`
+              codeOnlyOut += `${word} ()`
               i = closeParen + 1
               continue
             }
@@ -658,21 +698,25 @@ export function instrumentCodeModeLoops(
               })
               braceDepth++
               out += `${word}${source.slice(i, afterWs)}(${instrCond})${between}{ ${checkBudgetName}(); `
+              codeOnlyOut += `${word} () { ${checkBudgetName}(); `
               i = bodyIdx + 1
               continue
             }
             if (source[bodyIdx] === ';') {
               out += `${word}${source.slice(i, afterWs)}(${instrCond})${between}{ ${checkBudgetName}(); }`
+              codeOnlyOut += `${word} () { ${checkBudgetName}(); }`
               i = bodyIdx + 1
               continue
             }
             // Single-statement `while (cond) stmt`
             out += `${word}${source.slice(i, afterWs)}((${checkBudgetName}(), (${instrCond})))`
+            codeOnlyOut += `${word} ()`
             i = closeParen + 1
             continue
           }
         }
         out += word
+        codeOnlyOut += word
         continue
       }
 
@@ -706,11 +750,13 @@ export function instrumentCodeModeLoops(
               })
               braceDepth++
               out += `${word}${prefixBeforeParen}(${instrumentCodeModeLoops(headerInner, checkBudgetName)})${between}{ ${checkBudgetName}(); `
+              codeOnlyOut += `${word} () { ${checkBudgetName}(); `
               i = bodyIdx + 1
               continue
             }
             if (source[bodyIdx] === ';') {
               out += `${word}${prefixBeforeParen}(${instrumentCodeModeLoops(headerInner, checkBudgetName)})${between}{ ${checkBudgetName}(); }`
+              codeOnlyOut += `${word} () { ${checkBudgetName}(); }`
               i = bodyIdx + 1
               continue
             }
@@ -730,6 +776,7 @@ export function instrumentCodeModeLoops(
                   ? `(${checkBudgetName}(), (${instrumentCodeModeLoops(rawTest, checkBudgetName)}))`
                   : `(${checkBudgetName}(), true)`
               out += `${word}${prefixBeforeParen}(${initPart}; ${guardedTest}; ${updatePart})`
+              codeOnlyOut += `${word} ()`
               i = closeParen + 1
               continue
             }
@@ -737,11 +784,13 @@ export function instrumentCodeModeLoops(
             const stmtEnd = findSingleStatementEnd(source, bodyIdx)
             const stmtText = source.slice(bodyIdx, stmtEnd)
             out += `${word}${prefixBeforeParen}(${instrumentCodeModeLoops(headerInner, checkBudgetName)})${between}{ ${checkBudgetName}(); ${instrumentCodeModeLoops(stmtText, checkBudgetName)} }`
+            codeOnlyOut += `${word} () { }`
             i = stmtEnd
             continue
           }
         }
         out += word
+        codeOnlyOut += word
         continue
       }
 
@@ -770,17 +819,20 @@ export function instrumentCodeModeLoops(
               braceDepth++
               const paramInner = source.slice(scan + 1, closeParen)
               out += `${word}${source.slice(i, scan)}(${instrumentCodeModeLoops(paramInner, checkBudgetName)})${source.slice(closeParen + 1, bodyIdx)}{ ${checkBudgetName}(); `
+              codeOnlyOut += `${word} () { ${checkBudgetName}(); `
               i = bodyIdx + 1
               continue
             }
           }
         }
         out += word
+        codeOnlyOut += word
         continue
       }
 
       expectDoWhileTail = false
       out += word
+      codeOnlyOut += word
       continue
     }
 
@@ -798,6 +850,7 @@ export function instrumentCodeModeLoops(
         })
         braceDepth++
         out += `${source.slice(i, afterArrow)}{ ${checkBudgetName}(); `
+        codeOnlyOut += `=> { ${checkBudgetName}(); `
         i = afterArrow + 1
         continue
       }
@@ -806,10 +859,12 @@ export function instrumentCodeModeLoops(
       if (exprText.trim().length > 0) {
         const instrExpr = instrumentCodeModeLoops(exprText, checkBudgetName)
         out += `${source.slice(i, afterArrow)}(${checkBudgetName}(), (${instrExpr}))`
+        codeOnlyOut += '=> ()'
         i = exprEnd
         continue
       }
       out += '=>'
+      codeOnlyOut += '=>'
       i += 2
       continue
     }
@@ -817,6 +872,7 @@ export function instrumentCodeModeLoops(
     expectDoWhileTail = false
     lastColonWasTernary = false
     out += ch
+    codeOnlyOut += ch
     i++
   }
 
@@ -834,6 +890,7 @@ export function markCodeModeRawLiterals(
   markerName = '__markRawLiteral',
 ): string {
   let out = ''
+  let codeOnlyOut = ''
   let i = 0
   const len = source.length
   const templateBraceDepths: number[] = []
@@ -849,6 +906,7 @@ export function markCodeModeRawLiterals(
       i += 2
       while (i < len && source[i] !== '\n') i++
       out += source.slice(start, i)
+      codeOnlyOut += ' '
       continue
     }
     if (ch === '/' && next === '*') {
@@ -857,17 +915,20 @@ export function markCodeModeRawLiterals(
       while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i++
       i = Math.min(len, i + 2)
       out += source.slice(start, i)
+      codeOnlyOut += ' '
       continue
     }
     if (ch === "'" || ch === '"') {
       const end = scanStringLiteralEnd(source, i)
       out += source.slice(i, end)
+      codeOnlyOut += '""'
       i = end
       continue
     }
     if (ch === '`') {
       const start = i
       i++
+      let hitInterpolation = false
       while (i < len) {
         if (source[i] === '\\') {
           i += 2
@@ -876,6 +937,7 @@ export function markCodeModeRawLiterals(
         if (source[i] === '$' && source[i + 1] === '{') {
           i += 2
           templateBraceDepths.push(0)
+          hitInterpolation = true
           break
         }
         if (source[i] === '`') {
@@ -885,6 +947,7 @@ export function markCodeModeRawLiterals(
         i++
       }
       out += source.slice(start, i)
+      codeOnlyOut += hitInterpolation ? '`${' : '""'
       continue
     }
     if (templateBraceDepths.length > 0 && ch === '}') {
@@ -893,6 +956,7 @@ export function markCodeModeRawLiterals(
         templateBraceDepths.pop()
         const resumeStart = i
         i++
+        let hitInterpolation = false
         while (i < len) {
           if (source[i] === '\\') {
             i += 2
@@ -901,6 +965,7 @@ export function markCodeModeRawLiterals(
           if (source[i] === '$' && source[i + 1] === '{') {
             i += 2
             templateBraceDepths.push(0)
+            hitInterpolation = true
             break
           }
           if (source[i] === '`') {
@@ -910,16 +975,19 @@ export function markCodeModeRawLiterals(
           i++
         }
         out += source.slice(resumeStart, i)
+        codeOnlyOut += hitInterpolation ? '}${' : '}""'
         continue
       }
       templateBraceDepths[templateBraceDepths.length - 1] = td - 1
       out += ch
+      codeOnlyOut += ch
       i++
       continue
     }
-    if (ch === '/' && canPrecedeRegexLiteral(out)) {
+    if (ch === '/' && canPrecedeRegexLiteral(codeOnlyOut)) {
       const end = scanRegexLiteralEnd(source, i)
       out += source.slice(i, end)
+      codeOnlyOut += '""'
       i = end
       continue
     }
@@ -941,19 +1009,36 @@ export function markCodeModeRawLiterals(
             )
             if (parts.length === 1) {
               // Ensure `{` is in an expression position (e.g. after `(`, `,`, `=`, `:`, `[`, `?`, `return`, `${`, etc.)
-              let prevIdx = out.length - 1
-              while (prevIdx >= 0 && /\s/.test(out[prevIdx]!)) prevIdx--
-              const prevChar = prevIdx >= 0 ? out[prevIdx]! : ''
+              let prevIdx = codeOnlyOut.length - 1
+              while (prevIdx >= 0 && /\s/.test(codeOnlyOut[prevIdx]!)) prevIdx--
+              const prevChar = prevIdx >= 0 ? codeOnlyOut[prevIdx]! : ''
+              let isKeywordBeforeBrace = false
+              if (/[A-Za-z0-9_$]/.test(prevChar)) {
+                let wordStart = prevIdx
+                while (
+                  wordStart > 0 &&
+                  /[A-Za-z0-9_$]/.test(codeOnlyOut[wordStart - 1]!)
+                ) {
+                  wordStart--
+                }
+                if (!isPrecededByMemberDot(codeOnlyOut, wordStart)) {
+                  const slice = codeOnlyOut.slice(
+                    Math.max(0, wordStart - 1),
+                    prevIdx + 1,
+                  )
+                  isKeywordBeforeBrace =
+                    OBJECT_LITERAL_PREV_KEYWORD_RE.test(slice)
+                }
+              }
               const isExprPos =
                 prevChar === '' ||
                 '([,=?:!+-*/%&|^~{'.includes(prevChar) ||
-                (prevChar === '>' && out[prevIdx - 1] === '=') ||
-                /\b(?:return|yield|await|throw|of|in)$/.test(
-                  out.slice(Math.max(0, prevIdx - 10), prevIdx + 1),
-                )
+                (prevChar === '>' && codeOnlyOut[prevIdx - 1] === '=') ||
+                isKeywordBeforeBrace
               if (isExprPos) {
                 const valueExpr = inner.slice(afterKey + 1)
                 out += `${markerName}({ raw:${markCodeModeRawLiterals(valueExpr, markerName)}})`
+                codeOnlyOut += `${markerName}()`
                 i = closeIdx + 1
                 continue
               }
@@ -965,11 +1050,13 @@ export function markCodeModeRawLiterals(
         templateBraceDepths[templateBraceDepths.length - 1]! += 1
       }
       out += ch
+      codeOnlyOut += ch
       i++
       continue
     }
 
     out += ch
+    codeOnlyOut += ch
     i++
   }
 

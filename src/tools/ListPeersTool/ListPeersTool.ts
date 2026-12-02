@@ -501,18 +501,69 @@ const listAgentsRuntime = {
       require('../SendMessageTool/nameResolve.js') as typeof import('../SendMessageTool/nameResolve.js')
     /* eslint-enable @typescript-eslint/no-require-imports */
 
+    let peerDiscoveryAllowedByPolicy = true
+    let isolatePeerMachines = false
+    try {
+      /* eslint-disable @typescript-eslint/no-require-imports */
+      const { isPolicyAllowed } =
+        require('src/services/policyLimits/index.js') as typeof import('src/services/policyLimits/index.js')
+      if (isPolicyAllowed('allow_mycelium') === false) {
+        peerDiscoveryAllowedByPolicy = false
+      }
+      const { getFlagSettingsInline } =
+        require('src/bootstrap/state.js') as typeof import('src/bootstrap/state.js')
+      const { getInitialSettings, getSettings_DEPRECATED } =
+        require('src/utils/settings/settings.js') as typeof import('src/utils/settings/settings.js')
+      const merged = getSettings_DEPRECATED?.()
+      const initial = getInitialSettings?.()
+      const flagInline = getFlagSettingsInline?.()
+      isolatePeerMachines = Boolean(
+        flagInline?.isolatePeerMachines ??
+          merged?.isolatePeerMachines ??
+          initial?.isolatePeerMachines,
+      )
+      /* eslint-enable @typescript-eslint/no-require-imports */
+    } catch {
+      // optional in isolated unit tests
+    }
+
     const accountStatus = { failed: false, truncated: false }
-    const [udsList, localBridge, accountBridge, cloudList] = await Promise.all([
-      udsClient.listPeers(),
-      bridgePeers.listBridgePeers(),
-      bridgePeers.listBridgePeerSessions(accountStatus).catch(() => {
-        accountStatus.failed = true
-        return [] as Awaited<
-          ReturnType<typeof bridgePeers.listBridgePeerSessions>
-        >
-      }),
-      cloudPeers.listCloudPeerSessions(),
-    ])
+    const [udsList, localBridge, accountBridge, cloudList] =
+      !peerDiscoveryAllowedByPolicy
+        ? [
+            [] as Awaited<ReturnType<typeof udsClient.listPeers>>,
+            [] as Awaited<ReturnType<typeof bridgePeers.listBridgePeers>>,
+            [] as Awaited<
+              ReturnType<typeof bridgePeers.listBridgePeerSessions>
+            >,
+            { sessions: [], truncated: false } as Awaited<
+              ReturnType<typeof cloudPeers.listCloudPeerSessions>
+            >,
+          ]
+        : await Promise.all([
+            udsClient.listPeers(),
+            bridgePeers.listBridgePeers(),
+            isolatePeerMachines
+              ? Promise.resolve(
+                  [] as Awaited<
+                    ReturnType<typeof bridgePeers.listBridgePeerSessions>
+                  >,
+                )
+              : bridgePeers.listBridgePeerSessions(accountStatus).catch(() => {
+                  accountStatus.failed = true
+                  return [] as Awaited<
+                    ReturnType<typeof bridgePeers.listBridgePeerSessions>
+                  >
+                }),
+            isolatePeerMachines
+              ? Promise.resolve({
+                  sessions: [],
+                  truncated: false,
+                } as Awaited<
+                  ReturnType<typeof cloudPeers.listCloudPeerSessions>
+                >)
+              : cloudPeers.listCloudPeerSessions(),
+          ])
 
     for (const peer of udsList) {
       if (!peer.messagingSocketPath) continue

@@ -865,10 +865,17 @@ export const FileReadTool = buildTool({
       async checkPermissions(input, callCtx): Promise<PermissionDecision> {
         // densable UWt — snapshot ancestors before the permission check,
         // scoped by toolUseId so concurrent reads never evict each other.
-        noteApprovedFileToolPath(input.file_path, callCtx?.toolUseId)
+        const resolvedFilePath = deps.cwd
+          ? expandPath(input.file_path, deps.cwd())
+          : input.file_path
+        noteApprovedFileToolPath(resolvedFilePath, callCtx?.toolUseId)
+        const resolvedInput =
+          resolvedFilePath !== input.file_path
+            ? { ...input, file_path: resolvedFilePath }
+            : input
         return checkReadPermissionForTool(
           FileReadTool,
-          input,
+          resolvedInput,
           deps.permissions(),
         )
       },
@@ -903,7 +910,7 @@ export const FileReadTool = buildTool({
         }
 
         // Path expansion + deny rule check (no I/O)
-        const fullFilePath = expandPath(file_path)
+        const fullFilePath = expandPath(file_path, deps.cwd?.())
 
         // densable gno/read_file: Jw(e)||Jw(_s(e)) — NT-namespace rejected before FS
         if (
@@ -1014,7 +1021,7 @@ export const FileReadTool = buildTool({
         const ext = path.extname(file_path).toLowerCase().slice(1)
         // Use expandPath for consistent path normalization with FileEditTool/FileWriteTool
         // (especially handles whitespace trimming and Windows path separators)
-        const fullFilePath = expandPath(file_path)
+        const fullFilePath = expandPath(file_path, deps.cwd?.())
         const approvedReadPaths = takeApprovedFileToolPath(
           fullFilePath,
           callCtx.toolUseId,
@@ -1168,24 +1175,66 @@ export const FileReadTool = buildTool({
             const altPath = getAlternateScreenshotPath(fullFilePath)
             if (altPath) {
               try {
-                return await callInner(
-                  file_path,
-                  fullFilePath,
-                  altPath,
-                  ext,
-                  offset,
-                  limit,
-                  pages,
-                  maxSizeBytes,
-                  maxTokens,
-                  readFileState,
-                  deps,
-                  callCtx,
-                  parentMessage?.message?.id,
-                  undefined,
-                  room,
-                  allowLargeRoom,
+                // Security (M4): route macOS screenshot alternate path through
+                // permission checks, cross-machine chat check, and approved-open
+                // symlink binding rather than bypassing them in callInner.
+                noteApprovedFileToolPath(altPath, callCtx.toolUseId)
+                const altPermission = await checkReadPermissionForTool(
+                  FileReadTool,
+                  { file_path: altPath },
+                  deps.permissions(),
                 )
+                const altApprovedPaths = takeApprovedFileToolPath(
+                  altPath,
+                  callCtx.toolUseId,
+                  'read',
+                )
+                if (altPermission.behavior !== 'allow') {
+                  throw new Error(
+                    altPermission.message ||
+                      `Permission denied to read ${altPath}`,
+                  )
+                }
+                assertNotCrossMachineSavedChatRead(
+                  [altPath, ...altApprovedPaths],
+                  {
+                    remoteCall,
+                    forRemoteExecution: deps.forRemoteExecution,
+                    toolName: FILE_READ_TOOL_NAME,
+                  },
+                )
+                const altPinnedInode =
+                  getPlatform() === 'macos'
+                    ? await snapshotApprovedReadIdentity(altApprovedPaths)
+                    : undefined
+                const altOpened = await openReadBoundToApproval(
+                  altPath,
+                  altApprovedPaths,
+                  callCtx.signal,
+                  altPinnedInode,
+                )
+                try {
+                  return await callInner(
+                    file_path,
+                    fullFilePath,
+                    altOpened?.ioPath ?? altPath,
+                    ext,
+                    offset,
+                    limit,
+                    pages,
+                    maxSizeBytes,
+                    maxTokens,
+                    readFileState,
+                    deps,
+                    callCtx,
+                    parentMessage?.message?.id,
+                    altOpened?.handle,
+                    room,
+                    allowLargeRoom,
+                  )
+                } finally {
+                  await altOpened?.close()
+                }
               } catch (altError) {
                 if (!isENOENT(altError)) {
                   throw altError
@@ -1195,8 +1244,11 @@ export const FileReadTool = buildTool({
             }
 
             const similarFilename = await findSimilarFile(fullFilePath)
-            const cwdSuggestion = await suggestPathUnderCwd(fullFilePath)
-            let message = `File does not exist. ${FILE_NOT_FOUND_CWD_NOTE} ${getCwd()}.`
+            const cwdSuggestion = await suggestPathUnderCwd(
+              fullFilePath,
+              deps.cwd?.(),
+            )
+            let message = `File does not exist. ${FILE_NOT_FOUND_CWD_NOTE} ${deps.cwd?.() ?? getCwd()}.`
             if (cwdSuggestion) {
               message += ` Did you mean ${cwdSuggestion}?`
             } else if (similarFilename) {
