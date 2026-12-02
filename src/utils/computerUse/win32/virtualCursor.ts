@@ -18,7 +18,11 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { registerCleanup } from '../../cleanupRegistry.js'
 import { getBootstrapSessionHost, HostSlot } from '../../sessionHost.js'
-import { validateHwnd, getTmpDir } from './shared.js'
+import {
+  escapePowerShellSingleQuoted,
+  getTmpDir,
+  validateHwnd,
+} from './shared.js'
 
 const CURSOR_SIZE = 20
 const CURSOR_COLOR_R = 255
@@ -101,7 +105,7 @@ function hideVirtualCursorState(
 }
 
 function buildCursorScript(hwnd: string, stopFile: string): string {
-  const stopFileEscaped = stopFile.replace(/\\/g, '\\\\')
+  const stopFileEscaped = escapePowerShellSingleQuoted(stopFile)
   return `
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing

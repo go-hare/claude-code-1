@@ -37,7 +37,15 @@ const backend = loadBackend()
 
 export class ComputerUseAPI {
   apps = backend?.apps ?? {
-    async prepareDisplay() {
+    async prepareDisplay(
+      allowlistBundleIds: string[] = [],
+      surrogateHost: string = '',
+    ) {
+      if (allowlistBundleIds.length > 0 || surrogateHost.length > 0) {
+        throw new Error(
+          '@ant/computer-use-swift: display isolation (prepareDisplay) is not supported on this platform',
+        )
+      }
       return { activated: '', hidden: [] }
     },
     async previewHideSet() {

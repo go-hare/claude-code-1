@@ -81,6 +81,11 @@ import {
   rememberBuiltConfigAllowlist,
 } from '../symlinkedDenyScrub.js'
 import {
+  readTrustedWindowsRuntimeSettings,
+  resolveWindowsSrtWinExePath,
+  WINDOWS_SANDBOX_DEFAULT_PROXY_PORT_RANGE,
+} from '../windowsSandbox.js'
+import {
   ALLOW_WRITE_SYSTEM_DIRS,
   DENY_READ_ENV_GLOBS,
   DENY_READ_SOCKET_PATHS,
@@ -1232,6 +1237,26 @@ export function convertToSandboxRuntimeConfig(
     }
   }
 
+  let windowsConfig: SandboxRuntimeConfig['windows'] | undefined
+  if (currentPlat === 'windows') {
+    const trustedWin = readTrustedWindowsRuntimeSettings()
+    const srtWinPath = resolveWindowsSrtWinExePath()
+    const proxyPortRange: [number, number] = trustedWin.proxyPortRange ?? [
+      WINDOWS_SANDBOX_DEFAULT_PROXY_PORT_RANGE[0],
+      WINDOWS_SANDBOX_DEFAULT_PROXY_PORT_RANGE[1],
+    ]
+    windowsConfig = {
+      ...(srtWinPath !== undefined ? { srtWin: { path: srtWinPath } } : {}),
+      ...(trustedWin.sandboxUser !== undefined
+        ? { sandboxUser: trustedWin.sandboxUser }
+        : {}),
+      ...(trustedWin.sublayerGuid !== undefined
+        ? { sublayerGuid: trustedWin.sublayerGuid }
+        : {}),
+      proxyPortRange,
+    }
+  }
+
   // densable Pa: `Nu=!1`; WeakMap.set(Ya, Nu) then return Ya
   // Official 2.1.328 (`chunk@283546038.js@20294`, `chunk@290312616.js@926803`):
   // weakening flags (allowAppleEvents, allowNestedUserNamespaces,
@@ -1248,6 +1273,7 @@ export function convertToSandboxRuntimeConfig(
       ...(filesystemDisabled ? { disabled: true as const } : {}),
     },
     ...(credentials !== undefined ? { credentials } : {}),
+    ...(windowsConfig !== undefined ? { windows: windowsConfig } : {}),
     ignoreViolations: trusted.ignoreViolations,
     enableWeakerNestedSandbox: trusted.enableWeakerNestedSandbox,
     enableWeakerNetworkIsolation: trusted.enableWeakerNetworkIsolation,

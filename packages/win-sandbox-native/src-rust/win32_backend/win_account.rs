@@ -2,11 +2,12 @@ use super::common::*;
 use super::win_ffi::*;
 use crate::protocol::{json_escape_string, parse_json, JsonValue};
 use crate::security::{
-    canonicalize_path_best_effort, quote_windows_arg, reject_symlinks_and_reparse_points,
-    sanitize_path, validate_sandbox_username, validate_windows_sid, DEFAULT_SANDBOX_USERNAME,
+    build_windows_command_line, canonicalize_path_best_effort, parse_and_fingerprint_x509_cert,
+    quote_windows_arg, reject_symlinks_and_reparse_points, sanitize_path,
+    validate_sandbox_username, validate_windows_sid, DEFAULT_SANDBOX_USERNAME, MAX_X509_CERT_BYTES,
 };
 use std::ffi::c_void;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
@@ -175,11 +176,156 @@ fn verify_dir_handle_not_reparse(dir: &Path) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// H1: Converts a trusted constant well-known Windows SID (e.g. `S-1-5-32-544` Administrators
+/// or `S-1-16-8192` Medium Mandatory Level) into an 8-byte aligned `OwnedSid`.
+pub(super) fn well_known_sid_to_owned_sid(sid_str: &str) -> Result<OwnedSid, BackendError> {
+    let wide = to_wide_null(sid_str);
+    unsafe {
+        let mut raw_sid: *mut c_void = ptr::null_mut();
+        if ConvertStringSidToSidW(wide.as_ptr(), &mut raw_sid) == FALSE || raw_sid.is_null() {
+            return Err(BackendError::runtime(format!(
+                "ConvertStringSidToSidW failed for well-known SID '{sid_str}' with error {}",
+                GetLastError()
+            )));
+        }
+        let _guard = OwnedLocalAlloc(raw_sid);
+        let sid_len = GetLengthSid(raw_sid);
+        if sid_len == 0 {
+            return Err(BackendError::runtime(format!(
+                "GetLengthSid returned 0 for well-known SID '{sid_str}'"
+            )));
+        }
+        let u64_len = (sid_len as usize).div_ceil(std::mem::size_of::<u64>());
+        let mut buf = vec![0u64; u64_len];
+        ptr::copy_nonoverlapping(
+            raw_sid as *const u8,
+            buf.as_mut_ptr() as *mut u8,
+            sid_len as usize,
+        );
+        Ok(OwnedSid {
+            buf,
+            byte_len: sid_len,
+        })
+    }
+}
+
+/// H1: Opens `dir` with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, verifies
+/// on the live kernel handle that it is a real directory (not a reparse point/junction), takes
+/// ownership to `BUILTIN\Administrators` (`S-1-5-32-544`) when elevated, and verifies the owner
+/// is `SYSTEM` (`S-1-5-18`) or `Administrators` (`S-1-5-32-544`) so a pre-existing directory
+/// created by an unprivileged user never retains implicit `WRITE_DAC`.
+fn take_and_verify_trusted_state_dir_owner(dir: &Path) -> Result<(), BackendError> {
+    let elevated = is_process_elevated();
+    let desired_access = if elevated {
+        READ_CONTROL | WRITE_OWNER
+    } else {
+        READ_CONTROL
+    };
+    let wide = to_wide_null(&dir.to_string_lossy());
+    unsafe {
+        let h = CreateFileW(
+            wide.as_ptr(),
+            desired_access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return Err(BackendError::runtime(format!(
+                "Failed to open state directory '{}' for ownership verification (error {})",
+                dir.display(),
+                GetLastError()
+            )));
+        }
+        let _guard = OwnedHandle(h);
+        let mut info: ByHandleFileInformation = std::mem::zeroed();
+        if GetFileInformationByHandle(h, &mut info) == FALSE {
+            return Err(BackendError::runtime(format!(
+                "GetFileInformationByHandle failed for '{}' (error {})",
+                dir.display(),
+                GetLastError()
+            )));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(BackendError::validation(format!(
+                "Refusing state directory '{}': target is an NTFS reparse point / junction",
+                dir.display()
+            )));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(BackendError::validation(format!(
+                "Refusing state directory '{}': target is not a directory",
+                dir.display()
+            )));
+        }
+
+        if elevated {
+            let admin_sid = well_known_sid_to_owned_sid("S-1-5-32-544")?;
+            let set_rc = SetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                admin_sid.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            if set_rc != 0 {
+                return Err(BackendError::runtime(format!(
+                    "SetSecurityInfo(OWNER_SECURITY_INFORMATION) failed for '{}' (error {set_rc})",
+                    dir.display()
+                )));
+            }
+            let mut owner_sid: *mut c_void = ptr::null_mut();
+            let mut sd: *mut c_void = ptr::null_mut();
+            let get_rc = GetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner_sid,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut sd,
+            );
+            let _sd_guard = OwnedLocalAlloc(sd);
+            if get_rc != 0 {
+                return Err(BackendError::runtime(format!(
+                    "GetSecurityInfo(OWNER_SECURITY_INFORMATION) failed for '{}' (error {get_rc})",
+                    dir.display()
+                )));
+            }
+            let owner_str = sid_ptr_to_string(owner_sid).unwrap_or_default();
+            if !is_trusted_state_dir_owner_sid(&owner_str) {
+                return Err(BackendError::runtime(format!(
+                    "Refusing state directory '{}': untrusted owner SID '{owner_str}' (expected SYSTEM or Administrators)",
+                    dir.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn denies_state_dir() -> PathBuf {
+    state_dir().join("denies")
+}
+
+pub(super) fn denies_state_file() -> PathBuf {
+    denies_state_dir().join("denies.json")
+}
+
+pub(super) fn legacy_denies_state_file() -> PathBuf {
+    state_dir().join("denies.json")
+}
+
 pub(super) fn harden_state_dir_acl(
     dir: &Path,
     real_user_sid: Option<&str>,
 ) -> Result<(), BackendError> {
-    // S1: Reject symlinks and NTFS reparse points on target & ancestors BEFORE creating or invoking icacls.exe.
+    // S1 & H1: Reject symlinks and NTFS reparse points on target & ancestors BEFORE creating or invoking icacls.exe.
     reject_symlinks_and_reparse_points(dir).map_err(BackendError::validation)?;
     std::fs::create_dir_all(dir).map_err(|e| {
         BackendError::runtime(format!(
@@ -192,6 +338,9 @@ pub(super) fn harden_state_dir_acl(
         .map_err(BackendError::validation)?;
     reject_symlinks_and_reparse_points(&canon).map_err(BackendError::validation)?;
     verify_dir_handle_not_reparse(&canon)?;
+    // H1: Take and verify SYSTEM/Administrators ownership on `%ProgramData%\sandbox-runtime`
+    // BEFORE applying `/inheritance:r` so an unprivileged pre-creator never retains WRITE_DAC.
+    take_and_verify_trusted_state_dir_owner(&canon)?;
 
     let icacls = icacls_exe_path()?;
     let dir_str = canon.to_string_lossy();
@@ -211,6 +360,42 @@ pub(super) fn harden_state_dir_acl(
             "icacls.exe failed to harden state directory '{}' (exit {:?})",
             canon.display(),
             status.code()
+        )));
+    }
+
+    // H1: Create and harden dedicated `denies` subdirectory owned by Administrators where the
+    // validated real user has Modify-only `(OI)(CI)M` (no WRITE_DAC/WRITE_OWNER), keeping
+    // `%ProgramData%\sandbox-runtime` (and `wfp-config.json`) strictly read-only to non-elevated users.
+    let denies_dir = canon.join("denies");
+    reject_symlinks_and_reparse_points(&denies_dir).map_err(BackendError::validation)?;
+    std::fs::create_dir_all(&denies_dir).map_err(|e| {
+        BackendError::runtime(format!(
+            "Failed to create denies state subdirectory '{}': {e}",
+            denies_dir.display()
+        ))
+    })?;
+    reject_symlinks_and_reparse_points(&denies_dir).map_err(BackendError::validation)?;
+    let canon_denies = canonicalize_path_best_effort(&denies_dir.to_string_lossy())
+        .map_err(BackendError::validation)?;
+    reject_symlinks_and_reparse_points(&canon_denies).map_err(BackendError::validation)?;
+    take_and_verify_trusted_state_dir_owner(&canon_denies)?;
+    let denies_dir_str = canon_denies.to_string_lossy();
+    let denies_args = build_denies_subdir_icacls_args(&denies_dir_str, real_user_sid);
+    let denies_status = Command::new(&icacls)
+        .args(&denies_args)
+        .arg("/L")
+        .status()
+        .map_err(|e| {
+            BackendError::runtime(format!(
+                "Failed to invoke icacls.exe to harden denies subdir '{}': {e}",
+                canon_denies.display()
+            ))
+        })?;
+    if !denies_status.success() {
+        return Err(BackendError::runtime(format!(
+            "icacls.exe failed to harden denies subdir '{}' (exit {:?})",
+            canon_denies.display(),
+            denies_status.code()
         )));
     }
     Ok(())
@@ -288,13 +473,22 @@ pub(super) fn save_wfp_config(opts: &InstallOptions) -> Result<(), BackendError>
     let dir = state_dir();
     let real_sid = opts.real_user_sid.clone().or_else(current_user_sid);
     harden_state_dir_acl(&dir, real_sid.as_deref())?;
+    let install_proxy_filters = should_install_proxy_loopback_filters(
+        opts.allow_loopback,
+        opts.no_net,
+        opts.proxy_port_range_explicit,
+    );
+    let proxy_range_json = if install_proxy_filters {
+        format!("[{},{}]", opts.proxy_port_range[0], opts.proxy_port_range[1])
+    } else {
+        "null".to_string()
+    };
     let json = format!(
-        "{{\"sandboxUser\":{},\"sublayerGuid\":{},\"allowLoopback\":{},\"proxyPortRange\":[{},{}]}}",
+        "{{\"sandboxUser\":{},\"sublayerGuid\":{},\"allowLoopback\":{},\"proxyPortRange\":{}}}",
         json_escape_string(&opts.sandbox_user),
         json_escape_string(&opts.sublayer_guid),
         opts.allow_loopback,
-        opts.proxy_port_range[0],
-        opts.proxy_port_range[1],
+        proxy_range_json,
     );
     write_state_file_safely(&wfp_config_file(), &json)
 }
@@ -1162,4 +1356,166 @@ pub(super) unsafe fn create_sandbox_restricted_token(
     }
 
     Ok(owned)
+}
+
+pub(super) fn ca_trust_state_file() -> PathBuf {
+    denies_state_dir().join("ca-trust.json")
+}
+
+pub(super) fn acl_holders_state_file() -> PathBuf {
+    denies_state_dir().join("acl-holders.json")
+}
+
+pub(super) fn load_ca_trust_record() -> (Option<String>, Option<String>) {
+    let path = ca_trust_state_file();
+    if reject_symlinks_and_reparse_points(&path).is_err() {
+        return (None, None);
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return (None, None);
+    };
+    let Ok(val) = parse_json(&raw) else {
+        return (None, None);
+    };
+    let Some(map) = val.as_object() else {
+        return (None, None);
+    };
+    let thumb = map
+        .get("caCertThumb")
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string);
+    let pem = map
+        .get("caCertPem")
+        .and_then(JsonValue::as_str)
+        .map(ToString::to_string);
+    (thumb, pem)
+}
+
+pub(super) fn clear_ca_trust_record() {
+    let path = ca_trust_state_file();
+    if reject_symlinks_and_reparse_points(&path).is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+pub fn cmd_user_trust_ca(cert_path: &str) -> Result<(), BackendError> {
+    let clean_path = sanitize_path(cert_path).map_err(BackendError::validation)?;
+    let cert_ref = Path::new(&clean_path);
+    reject_symlinks_and_reparse_points(cert_ref).map_err(BackendError::validation)?;
+    let canon = canonicalize_path_best_effort(&clean_path).map_err(BackendError::validation)?;
+    reject_symlinks_and_reparse_points(&canon).map_err(BackendError::validation)?;
+    let canon_str = canon.to_string_lossy().into_owned();
+
+    let sandbox_user = configured_sandbox_username()?;
+    if !check_sandbox_user_exists(&sandbox_user) || !check_sandbox_cred_present(&sandbox_user) {
+        return Err(BackendError::runtime(format!(
+            "Sandbox user '{sandbox_user}' is not provisioned or credentials are missing; run 'srt-win install' first"
+        )));
+    }
+    let sandbox_sid = resolve_sandbox_user_sid(&sandbox_user)?;
+    ensure_not_current_user_sid(&sandbox_sid, current_user_sid().as_deref())?;
+
+    let mut raw_bytes = Vec::new();
+    let file = std::fs::File::open(&canon).map_err(|e| {
+        BackendError::runtime(format!("Failed to open CA certificate '{canon_str}': {e}"))
+    })?;
+    file.take((MAX_X509_CERT_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| {
+            BackendError::runtime(format!("Failed to read CA certificate '{canon_str}': {e}"))
+        })?;
+    let cert = parse_and_fingerprint_x509_cert(&raw_bytes).map_err(BackendError::validation)?;
+
+    let sys32 = resolve_trusted_system32_dir()?;
+    let certutil = sys32.join("certutil.exe");
+    reject_symlinks_and_reparse_points(&certutil).map_err(BackendError::validation)?;
+    let certutil_str = certutil.to_string_lossy().into_owned();
+
+    let icacls = icacls_exe_path()?;
+    let sid_arg = format!("*{sandbox_sid}");
+    let _ = Command::new(&icacls)
+        .arg(&canon_str)
+        .arg("/grant")
+        .arg(format!("{sid_arg}:R"))
+        .arg("/L")
+        .status();
+
+    let install_res = (|| -> Result<(), BackendError> {
+        let cert_args = vec![
+            "-user".to_string(),
+            "-f".to_string(),
+            "-addstore".to_string(),
+            "Root".to_string(),
+            canon_str.clone(),
+        ];
+        let cmdline =
+            build_windows_command_line(&certutil_str, &cert_args).map_err(BackendError::validation)?;
+        let app_w = to_wide_null(&certutil_str);
+        let mut cmdline_w = to_wide_null(&cmdline);
+        let mut pass_w = read_sandbox_password(&sandbox_user)?;
+        let user_w = to_wide_null(&sandbox_user);
+        let domain_w = to_wide_null(".");
+
+        unsafe {
+            let mut si: StartupInfoW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<StartupInfoW>() as Dword;
+            let mut pi: ProcessInformation = std::mem::zeroed();
+            let created = CreateProcessWithLogonW(
+                user_w.as_ptr(),
+                domain_w.as_ptr(),
+                pass_w.as_ptr(),
+                LOGON_WITH_PROFILE,
+                app_w.as_ptr(),
+                cmdline_w.as_mut_ptr(),
+                0,
+                ptr::null(),
+                ptr::null(),
+                &si,
+                &mut pi,
+            );
+            let create_err = if created == FALSE { GetLastError() } else { 0 };
+            zeroize_u16(&mut pass_w);
+            if created == FALSE {
+                return Err(BackendError::runtime(format!(
+                    "CreateProcessWithLogonW(certutil -user -addstore Root) failed with error {create_err}"
+                )));
+            }
+            let _proc_guard = OwnedHandle(pi.h_process);
+            let _thread_guard = OwnedHandle(pi.h_thread);
+            WaitForSingleObject(pi.h_process, 45_000);
+            let mut exit_code: Dword = 1;
+            GetExitCodeProcess(pi.h_process, &mut exit_code);
+            if exit_code != 0 {
+                return Err(BackendError::runtime(format!(
+                    "certutil -user -addstore Root exited with code {exit_code}"
+                )));
+            }
+        }
+        Ok(())
+    })();
+
+    let _ = Command::new(&icacls)
+        .arg(&canon_str)
+        .arg("/remove:g")
+        .arg(&sid_arg)
+        .arg("/L")
+        .status();
+
+    install_res?;
+
+    let dir = denies_state_dir();
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            BackendError::runtime(format!(
+                "Failed to create denies state directory '{}': {e}",
+                dir.display()
+            ))
+        })?;
+    }
+    let record_json = format!(
+        "{{\"caCertThumb\":{},\"caCertPem\":{}}}",
+        json_escape_string(&cert.sha1_thumb_upper),
+        json_escape_string(&cert.canonical_pem),
+    );
+    write_state_file_safely(&ca_trust_state_file(), &record_json)
 }

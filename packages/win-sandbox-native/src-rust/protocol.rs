@@ -407,6 +407,7 @@ pub fn json_opt_string(opt: &Option<String>) -> String {
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 pub fn json_string_array(items: &[String]) -> String {
     let mut out = String::from("[");
     for (i, item) in items.iter().enumerate() {
@@ -429,7 +430,76 @@ pub struct UserStatus {
     pub cred_present: bool,
     pub real_user_sid: Option<String>,
     pub sandbox_user: Option<String>,
+    pub sandbox_user_sid: Option<String>,
     pub seclogon_state: String,
+    pub ca_cert_thumb: Option<String>,
+    pub ca_cert_pem: Option<String>,
+}
+
+impl UserStatus {
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn absent() -> Self {
+        Self {
+            provisioned: false,
+            cred_present: false,
+            real_user_sid: None,
+            sandbox_user: None,
+            sandbox_user_sid: None,
+            seclogon_state: "unknown".to_string(),
+            ca_cert_thumb: None,
+            ca_cert_pem: None,
+        }
+    }
+
+    fn nested_account_json(&self) -> String {
+        let sid_json = if self.provisioned {
+            json_opt_string(&self.sandbox_user_sid)
+        } else {
+            "null".to_string()
+        };
+        format!(
+            "{{\"exists\":{},\"sid\":{},\"group_exists\":{},\"group_sid\":{},\"in_builtin_users\":false,\"in_sandbox_group\":{},\"hidden_from_logon\":{}}}",
+            self.provisioned,
+            sid_json,
+            self.provisioned,
+            sid_json,
+            self.provisioned,
+            self.provisioned,
+        )
+    }
+
+    /// Serializes `srt-win user status` JSON matching `@anthropic-ai/sandbox-runtime` `mapUserStatus`.
+    pub fn to_user_status_json(&self) -> String {
+        let marker = if self.provisioned { "1" } else { "null" };
+        format!(
+            "{{\"user\":{},\"cred_present\":{},\"marker_version\":{},\"real_user_sid\":{},\"ca_cert_thumb\":{},\"ca_cert_pem\":{}}}",
+            self.nested_account_json(),
+            self.cred_present,
+            marker,
+            json_opt_string(&self.real_user_sid),
+            json_opt_string(&self.ca_cert_thumb),
+            json_opt_string(&self.ca_cert_pem),
+        )
+    }
+
+    pub fn to_combined_status_json(&self) -> String {
+        let marker = if self.provisioned { "1" } else { "null" };
+        format!(
+            "{{\"provisioned\":{},\"credPresent\":{},\"realUserSid\":{},\"sandboxUser\":{},\"sandboxUserSid\":{},\"seclogonState\":{},\"user\":{},\"cred_present\":{},\"marker_version\":{},\"real_user_sid\":{},\"ca_cert_thumb\":{},\"ca_cert_pem\":{}}}",
+            self.provisioned,
+            self.cred_present,
+            json_opt_string(&self.real_user_sid),
+            json_opt_string(&self.sandbox_user),
+            json_opt_string(&self.sandbox_user_sid),
+            json_escape_string(&self.seclogon_state),
+            self.nested_account_json(),
+            self.cred_present,
+            marker,
+            json_opt_string(&self.real_user_sid),
+            json_opt_string(&self.ca_cert_thumb),
+            json_opt_string(&self.ca_cert_pem),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -438,6 +508,58 @@ pub struct WfpStatus {
     pub allow_loopback: bool,
     pub sublayer_guid: Option<String>,
     pub proxy_port_range: Option<[u16; 2]>,
+    pub filters: u32,
+    pub user_sid: Option<String>,
+    pub hint: Option<String>,
+}
+
+impl WfpStatus {
+    #[cfg_attr(windows, allow(dead_code))]
+    pub fn absent() -> Self {
+        Self {
+            state: "absent".to_string(),
+            allow_loopback: false,
+            sublayer_guid: None,
+            proxy_port_range: None,
+            filters: 0,
+            user_sid: None,
+            hint: None,
+        }
+    }
+
+    /// Serializes `srt-win wfp status` JSON matching `@anthropic-ai/sandbox-runtime` `mapWfpStatus`.
+    pub fn to_wfp_status_json(&self) -> String {
+        let port_range = match self.proxy_port_range {
+            Some([start, end]) => format!("[{start},{end}]"),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"state\":{},\"filters\":{},\"port_range\":{},\"user_sid\":{},\"hint\":{}}}",
+            json_escape_string(&self.state),
+            self.filters,
+            port_range,
+            json_opt_string(&self.user_sid),
+            json_opt_string(&self.hint),
+        )
+    }
+
+    pub fn to_combined_status_json(&self) -> String {
+        let port_range = match self.proxy_port_range {
+            Some([start, end]) => format!("[{start},{end}]"),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"state\":{},\"allowLoopback\":{},\"sublayerGuid\":{},\"proxyPortRange\":{},\"filters\":{},\"port_range\":{},\"user_sid\":{},\"hint\":{}}}",
+            json_escape_string(&self.state),
+            self.allow_loopback,
+            json_opt_string(&self.sublayer_guid),
+            port_range,
+            self.filters,
+            port_range,
+            json_opt_string(&self.user_sid),
+            json_opt_string(&self.hint),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,40 +569,19 @@ pub struct StatusResponse {
 }
 
 impl StatusResponse {
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn absent() -> Self {
         Self {
-            user: UserStatus {
-                provisioned: false,
-                cred_present: false,
-                real_user_sid: None,
-                sandbox_user: None,
-                seclogon_state: "unknown".to_string(),
-            },
-            wfp: WfpStatus {
-                state: "absent".to_string(),
-                allow_loopback: false,
-                sublayer_guid: None,
-                proxy_port_range: None,
-            },
+            user: UserStatus::absent(),
+            wfp: WfpStatus::absent(),
         }
     }
 
     pub fn to_json(&self) -> String {
-        let port_range = match self.wfp.proxy_port_range {
-            Some([start, end]) => format!("[{start},{end}]"),
-            None => "null".to_string(),
-        };
         format!(
-            "{{\"user\":{{\"provisioned\":{},\"credPresent\":{},\"realUserSid\":{},\"sandboxUser\":{},\"seclogonState\":{}}},\"wfp\":{{\"state\":{},\"allowLoopback\":{},\"sublayerGuid\":{},\"proxyPortRange\":{}}}}}",
-            self.user.provisioned,
-            self.user.cred_present,
-            json_opt_string(&self.user.real_user_sid),
-            json_opt_string(&self.user.sandbox_user),
-            json_escape_string(&self.user.seclogon_state),
-            json_escape_string(&self.wfp.state),
-            self.wfp.allow_loopback,
-            json_opt_string(&self.wfp.sublayer_guid),
-            port_range
+            "{{\"user\":{},\"wfp\":{}}}",
+            self.user.to_combined_status_json(),
+            self.wfp.to_combined_status_json(),
         )
     }
 }
@@ -618,6 +719,66 @@ impl DeniesResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclGrantRequest {
+    pub read: Vec<String>,
+    pub write: Vec<String>,
+}
+
+impl AclGrantRequest {
+    pub fn from_json(input: &str) -> Result<Self, String> {
+        let root = parse_json(input)?;
+        let map = root
+            .as_object()
+            .ok_or_else(|| "AclGrantRequest must be a JSON object".to_string())?;
+        Ok(Self {
+            read: extract_string_array(map, "read")?,
+            write: extract_string_array(map, "write")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclStampRequest {
+    pub deny_read: Vec<String>,
+    pub deny_write: Vec<String>,
+}
+
+impl AclStampRequest {
+    pub fn from_json(input: &str) -> Result<Self, String> {
+        let root = parse_json(input)?;
+        let map = root
+            .as_object()
+            .ok_or_else(|| "AclStampRequest must be a JSON object".to_string())?;
+        Ok(Self {
+            deny_read: extract_string_array(map, "denyRead")?,
+            deny_write: extract_string_array(map, "denyWrite")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclPathOutcome {
+    pub path: String,
+    pub status: String,
+}
+
+pub fn format_acl_outcomes_json(items: &[AclPathOutcome]) -> String {
+    let mut out = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"path\":{},\"status\":{}}}",
+            json_escape_string(&item.path),
+            json_escape_string(&item.status),
+        ));
+    }
+    out.push(']');
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MxcUiCapabilities {
     pub can_block_clipboard_read: bool,
     pub can_block_clipboard_write: bool,
@@ -687,13 +848,19 @@ mod tests {
                 cred_present: true,
                 real_user_sid: Some("S-1-5-21-1-2-3-1001".to_string()),
                 sandbox_user: Some("claude_srt".to_string()),
+                sandbox_user_sid: Some("S-1-5-21-1-2-3-2002".to_string()),
                 seclogon_state: "running".to_string(),
+                ca_cert_thumb: Some("AABBCCDD".to_string()),
+                ca_cert_pem: Some("-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n".to_string()),
             },
             wfp: WfpStatus {
                 state: "installed".to_string(),
                 allow_loopback: true,
                 sublayer_guid: Some("c8d1f2a4-5e7b-4a9c-8d12-3f6a9b0c1e2f".to_string()),
                 proxy_port_range: Some([60080, 60089]),
+                filters: 6,
+                user_sid: Some("S-1-5-21-1-2-3-2002".to_string()),
+                hint: None,
             },
         };
         let json = resp.to_json();
@@ -708,6 +875,14 @@ mod tests {
         );
         assert_eq!(user.get("sandboxUser").unwrap().as_str(), Some("claude_srt"));
         assert_eq!(user.get("seclogonState").unwrap().as_str(), Some("running"));
+        let nested_user = user.get("user").unwrap().as_object().unwrap();
+        assert_eq!(nested_user.get("exists").unwrap().as_bool(), Some(true));
+        assert_eq!(
+            nested_user.get("sid").unwrap().as_str(),
+            Some("S-1-5-21-1-2-3-2002")
+        );
+        assert_eq!(user.get("cred_present").unwrap().as_bool(), Some(true));
+        assert_eq!(user.get("ca_cert_thumb").unwrap().as_str(), Some("AABBCCDD"));
 
         let wfp = root.get("wfp").unwrap().as_object().unwrap();
         assert_eq!(wfp.get("state").unwrap().as_str(), Some("installed"));
@@ -719,6 +894,10 @@ mod tests {
         let range = wfp.get("proxyPortRange").unwrap().as_array().unwrap();
         assert_eq!(range[0].as_u64(), Some(60080));
         assert_eq!(range[1].as_u64(), Some(60089));
+        assert_eq!(wfp.get("filters").unwrap().as_u64(), Some(6));
+        let port_range = wfp.get("port_range").unwrap().as_array().unwrap();
+        assert_eq!(port_range[0].as_u64(), Some(60080));
+        assert_eq!(port_range[1].as_u64(), Some(60089));
     }
 
     #[test]

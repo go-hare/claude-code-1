@@ -104,9 +104,10 @@ function parseCaptureOutput(raw: string): CaptureResult | null {
 const WINDOW_CAPTURE_MAX_BUFFER = 64 * 1024 * 1024
 
 function runPs(script: string): string {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
   const result = spawnSync(
     'powershell',
-    ['-NoProfile', '-NonInteractive', '-Command', script],
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: WINDOW_CAPTURE_MAX_BUFFER,
@@ -121,9 +122,20 @@ function runPs(script: string): string {
  * Capture a window screenshot by its exact title.
  * Uses PrintWindow which works even for occluded/background windows.
  */
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) return true
+  }
+  return false
+}
+
 export function captureWindow(title: string): CaptureResult | null {
-  const escaped = title.replace(/'/g, "''")
-  const script = `${CAPTURE_BY_TITLE_PS}\n[WinCap]::Capture('${escaped}')`
+  if (hasControlChars(title)) {
+    return null
+  }
+  const b64 = Buffer.from(title, 'utf8').toString('base64')
+  const script = `${CAPTURE_BY_TITLE_PS}\n$title = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))\n[WinCap]::Capture($title)`
   const raw = runPs(script)
   return parseCaptureOutput(raw)
 }
@@ -132,6 +144,7 @@ export function captureWindow(title: string): CaptureResult | null {
  * Capture a window screenshot by its HWND handle.
  */
 export function captureWindowByHwnd(hwnd: number): CaptureResult | null {
+  if (!Number.isInteger(hwnd) || hwnd < 0) return null
   const script = `${CAPTURE_BY_HWND_PS}\n[WinCapH]::Capture([IntPtr]::new(${hwnd}))`
   const raw = runPs(script)
   return parseCaptureOutput(raw)

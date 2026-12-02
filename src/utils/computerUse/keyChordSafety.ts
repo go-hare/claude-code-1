@@ -7,49 +7,138 @@ import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 
 const MODIFIER_ALIASES: Record<string, 'ctrl' | 'alt' | 'shift' | 'meta'> = {
   meta: 'meta',
+  lmeta: 'meta',
+  rmeta: 'meta',
+  meta_l: 'meta',
+  meta_r: 'meta',
+  leftmeta: 'meta',
+  rightmeta: 'meta',
   super: 'meta',
+  lsuper: 'meta',
+  rsuper: 'meta',
+  super_l: 'meta',
+  super_r: 'meta',
+  leftsuper: 'meta',
+  rightsuper: 'meta',
   command: 'meta',
+  lcommand: 'meta',
+  rcommand: 'meta',
+  command_l: 'meta',
+  command_r: 'meta',
+  leftcommand: 'meta',
+  rightcommand: 'meta',
   cmd: 'meta',
+  lcmd: 'meta',
+  rcmd: 'meta',
+  cmd_l: 'meta',
+  cmd_r: 'meta',
+  leftcmd: 'meta',
+  rightcmd: 'meta',
   windows: 'meta',
+  lwindows: 'meta',
+  rwindows: 'meta',
   win: 'meta',
+  lwin: 'meta',
+  rwin: 'meta',
+  win_l: 'meta',
+  win_r: 'meta',
+  leftwin: 'meta',
+  rightwin: 'meta',
+  gui: 'meta',
+  lgui: 'meta',
+  rgui: 'meta',
+  os: 'meta',
+  los: 'meta',
+  ros: 'meta',
   ctrl: 'ctrl',
-  control: 'ctrl',
   lctrl: 'ctrl',
-  lcontrol: 'ctrl',
   rctrl: 'ctrl',
+  ctrl_l: 'ctrl',
+  ctrl_r: 'ctrl',
+  leftctrl: 'ctrl',
+  rightctrl: 'ctrl',
+  control: 'ctrl',
+  lcontrol: 'ctrl',
   rcontrol: 'ctrl',
+  control_l: 'ctrl',
+  control_r: 'ctrl',
+  leftcontrol: 'ctrl',
+  rightcontrol: 'ctrl',
   shift: 'shift',
   lshift: 'shift',
   rshift: 'shift',
+  shift_l: 'shift',
+  shift_r: 'shift',
+  leftshift: 'shift',
+  rightshift: 'shift',
   alt: 'alt',
+  lalt: 'alt',
+  ralt: 'alt',
+  alt_l: 'alt',
+  alt_r: 'alt',
+  leftalt: 'alt',
+  rightalt: 'alt',
+  altgr: 'alt',
+  alt_gr: 'alt',
   option: 'alt',
+  loption: 'alt',
+  roption: 'alt',
+  option_l: 'alt',
+  option_r: 'alt',
+  leftoption: 'alt',
+  rightoption: 'alt',
   opt: 'alt',
+  lopt: 'alt',
+  ropt: 'alt',
+  opt_l: 'alt',
+  opt_r: 'alt',
+  menu: 'alt',
+  lmenu: 'alt',
+  rmenu: 'alt',
 }
 
 const KEY_ALIASES: Record<string, string> = {
   esc: 'escape',
+  escape: 'escape',
   del: 'delete',
+  delete: 'delete',
+  forwarddelete: 'delete',
+  forward_delete: 'delete',
   ' ': 'space',
+  spacebar: 'space',
+  spc: 'space',
   '\t': 'tab',
+  iso_left_tab: 'tab',
   '\x1b': 'escape',
   '\x7f': 'delete',
+  page_up: 'pageup',
+  prior: 'pageup',
+  page_down: 'pagedown',
+  next: 'pagedown',
+  arrowup: 'up',
+  up_arrow: 'up',
+  arrowdown: 'down',
+  down_arrow: 'down',
+  arrowleft: 'left',
+  left_arrow: 'left',
+  arrowright: 'right',
+  right_arrow: 'right',
 }
 
 const MODIFIER_ORDER = ['ctrl', 'alt', 'shift', 'meta'] as const
 
 const ALL_MODIFIERS = new Set(Object.keys(MODIFIER_ALIASES))
-const SHIFT_ONLY_MODIFIERS = new Set(['shift', 'lshift', 'rshift'])
-const CTRL_OR_OPTION_MODIFIERS = new Set([
-  'control',
-  'ctrl',
-  'lcontrol',
-  'lctrl',
-  'rcontrol',
-  'rctrl',
-  'alt',
-  'option',
-  'opt',
-])
+const SHIFT_ONLY_MODIFIERS = new Set(
+  Object.entries(MODIFIER_ALIASES)
+    .filter(([, canonical]) => canonical === 'shift')
+    .map(([alias]) => alias),
+)
+const CTRL_OR_OPTION_MODIFIERS = new Set(
+  Object.entries(MODIFIER_ALIASES)
+    .filter(([, canonical]) => canonical === 'ctrl' || canonical === 'alt')
+    .map(([alias]) => alias),
+)
+const SAFE_KEY_NAME_RE = /^[a-z0-9_-]{1,32}$/i
 const NAV_KEYS = new Set([
   'up',
   'down',
@@ -78,6 +167,8 @@ export const MACOS_SYSTEM_KEY_COMBOS: ReadonlySet<string> = new Set([
   'meta+tab',
   'shift+meta+tab',
   'meta+space',
+  'meta+h',
+  'alt+meta+h',
   'ctrl+meta+q',
   'ctrl+f2',
   'ctrl+f3',
@@ -94,14 +185,17 @@ export const NON_MACOS_SYSTEM_KEY_COMBOS: ReadonlySet<string> = new Set([
   'alt+f4',
   'alt+tab',
   'alt+shift+tab',
+  'alt+escape',
   'ctrl+alt+tab',
   'ctrl+alt+shift+tab',
+  'ctrl+shift+escape',
   'meta+l',
   'meta+d',
   'meta+r',
   'meta+e',
   'meta+s',
   'meta+q',
+  'meta+tab',
   'ctrl+escape',
   'meta+i',
   'meta+u',
@@ -179,7 +273,12 @@ function cleanComponents(parts: readonly string[]): string[] {
 }
 
 function isSpaceOrInvisibleKey(key: string): boolean {
-  return key.toLowerCase() === 'space' || /^[\p{Zs}\p{Cf}]$/u.test(key)
+  const lower = key.toLowerCase()
+  return (
+    lower === 'space' ||
+    KEY_ALIASES[lower] === 'space' ||
+    /^[\p{Zs}\p{Cf}]$/u.test(key)
+  )
 }
 
 /**
@@ -264,7 +363,41 @@ export function assertSafeKeyChord(
   options: KeyChordValidationOptions = {},
 ): string[] {
   const platform = options.platform ?? process.platform
+  if (label !== 'Typed text') {
+    for (const raw of rawParts) {
+      if (/[\r\n\0]/.test(raw)) {
+        throw new Error(
+          `${label} ${formatChordForError(rawParts)} was refused and nothing was pressed: key names cannot contain newline or null characters.`,
+        )
+      }
+    }
+  }
   const parts = cleanComponents(rawParts)
+
+  if (label !== 'Typed text') {
+    for (const part of parts) {
+      const lower = part.toLowerCase()
+      if (ALL_MODIFIERS.has(lower) || KEY_ALIASES[lower] !== undefined) {
+        continue
+      }
+      if (SAFE_KEY_NAME_RE.test(part)) {
+        continue
+      }
+      const codePoints = [...part]
+      const cp = part.codePointAt(0)
+      if (
+        codePoints.length === 1 &&
+        cp !== undefined &&
+        cp >= 0x20 &&
+        cp !== 0x7f
+      ) {
+        continue
+      }
+      throw new Error(
+        `${label} ${formatChordForError(parts)} was refused and nothing was pressed: invalid key name ${JSON.stringify(part)}.`,
+      )
+    }
+  }
 
   if (parts.length > MAX_CHORD_COMPONENTS) {
     throw new Error(

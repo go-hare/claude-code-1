@@ -8,7 +8,9 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type {
   AppInfo,
   AppsAPI,
@@ -115,15 +117,22 @@ export const display: DisplayAPI = {
 
 export const apps: AppsAPI = {
   async prepareDisplay(
-    _allowlistBundleIds,
-    _surrogateHost,
+    allowlistBundleIds,
+    surrogateHost,
     _displayId,
   ): Promise<PrepareDisplayResult> {
+    if (allowlistBundleIds.length > 0 || surrogateHost.length > 0) {
+      throw new Error(
+        'Window isolation (prepareDisplay) is not supported on Linux; refusing to proceed without hiding non-allowlisted applications.',
+      )
+    }
     return { activated: '', hidden: [] }
   },
 
-  async previewHideSet(_bundleIds, _displayId): Promise<AppInfo[]> {
-    return []
+  async previewHideSet(bundleIds, _displayId): Promise<AppInfo[]> {
+    if (bundleIds.length === 0) return []
+    const exempt = new Set(bundleIds)
+    return this.listRunning().filter(app => !exempt.has(app.bundleId))
   },
 
   async findWindowDisplays(bundleIds): Promise<WindowDisplayInfo[]> {
@@ -131,14 +140,15 @@ export const apps: AppsAPI = {
   },
 
   async appUnderPoint(x, y): Promise<AppInfo | null> {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
     try {
       // Move mouse to point, get window under cursor
       const out = run([
         'xdotool',
         'mousemove',
         '--sync',
-        String(x),
-        String(y),
+        String(Math.round(x)),
+        String(Math.round(y)),
         'getmouselocation',
         '--shell',
       ])
@@ -313,33 +323,52 @@ export const apps: AppsAPI = {
 // ScreenshotAPI
 // ---------------------------------------------------------------------------
 
-const SCREENSHOT_PATH = '/tmp/cu-screenshot.png'
+async function withPrivateScreenshotDir<T>(
+  fn: (dir: string) => Promise<T>,
+): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), 'cu-screenshot-'))
+  await chmod(dir, 0o700)
+  try {
+    return await fn(dir)
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+  }
+}
 
 export const screenshot: ScreenshotAPI = {
   async captureExcluding(
-    _allowedBundleIds,
+    allowedBundleIds,
     _quality,
     _targetW,
     _targetH,
     _displayId,
   ): Promise<ScreenshotResult> {
+    if (allowedBundleIds.length > 0) {
+      throw new Error(
+        `Window-filtered screenshot capture (captureExcluding) is not supported on Linux; refusing unfiltered capture while exclusion for ${allowedBundleIds.length} allowed app(s) was requested.`,
+      )
+    }
     try {
-      await runAsync(['scrot', '-o', SCREENSHOT_PATH])
+      return await withPrivateScreenshotDir(async dir => {
+        const screenshotPath = join(dir, 'capture.png')
+        await runAsync(['scrot', '-o', screenshotPath])
+        await chmod(screenshotPath, 0o600).catch(() => {})
 
-      // Read the file as base64
-      const buffer = await readFile(SCREENSHOT_PATH)
-      const base64 = buffer.toString('base64')
+        // Read the file as base64
+        const buffer = await readFile(screenshotPath)
+        const base64 = buffer.toString('base64')
 
-      // Get dimensions from display info
-      const size = display.getSize(_displayId)
-      return { base64, width: size.width, height: size.height }
+        // Get dimensions from display info
+        const size = display.getSize(_displayId)
+        return { base64, width: size.width, height: size.height }
+      })
     } catch {
       return { base64: '', width: 0, height: 0 }
     }
   },
 
   async captureRegion(
-    _allowedBundleIds,
+    allowedBundleIds,
     x,
     y,
     w,
@@ -349,20 +378,37 @@ export const screenshot: ScreenshotAPI = {
     _quality,
     _displayId,
   ): Promise<ScreenshotResult> {
+    if (allowedBundleIds.length > 0) {
+      throw new Error(
+        `Window-filtered screenshot capture (captureRegion) is not supported on Linux; refusing unfiltered capture while exclusion for ${allowedBundleIds.length} allowed app(s) was requested.`,
+      )
+    }
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(w) ||
+      !Number.isFinite(h)
+    ) {
+      throw new Error('captureRegion coordinates must be finite numbers')
+    }
     try {
-      // scrot -a x,y,w,h captures a specific region
-      await runAsync([
-        'scrot',
-        '-a',
-        `${x},${y},${w},${h}`,
-        '-o',
-        SCREENSHOT_PATH,
-      ])
+      return await withPrivateScreenshotDir(async dir => {
+        const screenshotPath = join(dir, 'capture.png')
+        // scrot -a x,y,w,h captures a specific region
+        await runAsync([
+          'scrot',
+          '-a',
+          `${Math.round(x)},${Math.round(y)},${Math.round(w)},${Math.round(h)}`,
+          '-o',
+          screenshotPath,
+        ])
+        await chmod(screenshotPath, 0o600).catch(() => {})
 
-      const buffer = await readFile(SCREENSHOT_PATH)
-      const base64 = buffer.toString('base64')
+        const buffer = await readFile(screenshotPath)
+        const base64 = buffer.toString('base64')
 
-      return { base64, width: w, height: h }
+        return { base64, width: w, height: h }
+      })
     } catch {
       return { base64: '', width: 0, height: 0 }
     }

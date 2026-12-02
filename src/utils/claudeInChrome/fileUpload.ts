@@ -16,7 +16,10 @@ import {
   realpath as realpathAsync,
 } from 'fs/promises'
 import { basename, dirname, extname, join, sep } from 'path'
-import { BRIDGE_ONLY_BROWSER_TOOLS } from '@ant/claude-for-chrome-mcp'
+import {
+  BRIDGE_ONLY_BROWSER_TOOLS,
+  BROWSER_TOOLS,
+} from '@ant/claude-for-chrome-mcp'
 import { getSessionId } from '../../bootstrap/state.js'
 import type { ToolPermissionContext } from '../../Tool.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from '../envUtils.js'
@@ -39,6 +42,10 @@ import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 
 /** densable Fps */
 export const FILE_UPLOAD_MAX_TOTAL_BYTES = 10 * 1024 * 1024
+
+const ALLOWED_CHROME_BROWSER_TOOL_NAMES = new Set(
+  BROWSER_TOOLS.map(t => t.name),
+)
 
 const ATTACHMENT_DIGEST_CAP = 1024
 const ATTACHMENT_NAME_PREFIX = /^[A-Za-z0-9_-]{8}-/
@@ -897,6 +904,17 @@ export async function prepareChromeFileUploadInput(
       if (BRIDGE_ONLY_BROWSER_TOOLS.has(normalized)) {
         return {
           error: `browser_batch cannot include "${actionName}" (switch_browser / list_connected_browsers / select_browser are top-level only, not batchable).`,
+        }
+      }
+      if (normalized === 'set_permission_mode') {
+        return {
+          error:
+            'browser_batch cannot include "set_permission_mode" (permission mode is controlled exclusively by the host).',
+        }
+      }
+      if (!ALLOWED_CHROME_BROWSER_TOOL_NAMES.has(actionName)) {
+        return {
+          error: `browser_batch sub-action name "${actionName}" is not an allowed browser tool.`,
         }
       }
       if (actionName !== 'file_upload') {

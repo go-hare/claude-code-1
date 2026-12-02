@@ -15,11 +15,55 @@ export function validateHwnd(hwnd: string): string {
 
 const WIN32_PS_MAX_BUFFER = 32 * 1024 * 1024
 
-/** Run a PowerShell script synchronously, return stdout trimmed. */
+/**
+ * Escape ASCII apostrophe AND Unicode single-quote delimiters recognized by
+ * PowerShell's parser (`'`, `\u2018`, `\u2019`, `\u201a`, `\u201b`) by doubling
+ * each quote character inside a single-quoted PowerShell literal.
+ */
+export function escapePowerShellSingleQuoted(value: string): string {
+  if (value.includes('\0')) {
+    throw new Error('Null byte is not allowed in PowerShell string argument')
+  }
+  return value.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')
+}
+
+/**
+ * Reject ASCII control characters (including NUL, CR, LF, ESC) in paths or
+ * process identifiers interpolated into Windows automation commands.
+ */
+export function assertNoControlChars(value: string, label: string): string {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1f || code === 0x7f) {
+      throw new Error(`${label} must not contain control characters`)
+    }
+  }
+  return value
+}
+
+/**
+ * Encode an untrusted string into a PowerShell expression that decodes UTF-8
+ * bytes from a pure Base64 literal (`[A-Za-z0-9+/=]`). Completely prevents
+ * single-quote, Unicode smart-quote (`\u2018`-`\u201b`), and control-char breakout.
+ */
+export function psUtf8StringExpr(value: string): string {
+  if (value.includes('\0')) {
+    throw new Error('Null byte is not allowed in PowerShell string argument')
+  }
+  const b64 = Buffer.from(value, 'utf8').toString('base64')
+  return `[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))`
+}
+
+function encodePsCommand(script: string): string {
+  return Buffer.from(script, 'utf16le').toString('base64')
+}
+
+/** Run a PowerShell script synchronously via UTF-16LE -EncodedCommand, return stdout trimmed. */
 export function ps(script: string): string {
+  const encoded = encodePsCommand(script)
   const result = spawnSync(
     'powershell',
-    ['-NoProfile', '-NonInteractive', '-Command', script],
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: WIN32_PS_MAX_BUFFER,
@@ -31,12 +75,13 @@ export function ps(script: string): string {
   return result.stdout ? result.stdout.toString('utf8').trim() : ''
 }
 
-/** Run a PowerShell script synchronously, return null on failure. */
+/** Run a PowerShell script synchronously via UTF-16LE -EncodedCommand, return null on failure. */
 export function runPs(script: string): string | null {
   try {
+    const encoded = encodePsCommand(script)
     const result = spawnSync(
       'powershell',
-      ['-NoProfile', '-NonInteractive', '-Command', script],
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       {
         stdio: ['ignore', 'pipe', 'pipe'],
         maxBuffer: WIN32_PS_MAX_BUFFER,
@@ -51,12 +96,13 @@ export function runPs(script: string): string | null {
   }
 }
 
-/** Run a PowerShell script asynchronously. */
+/** Run a PowerShell script asynchronously via UTF-16LE -EncodedCommand. */
 export async function psAsync(script: string): Promise<string> {
+  const encoded = encodePsCommand(script)
   return new Promise((resolve, reject) => {
     const proc = spawn(
       'powershell',
-      ['-NoProfile', '-NonInteractive', '-Command', script],
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
       {
         stdio: ['ignore', 'pipe', 'pipe'],
         // LOCAL: suppress the conhost flash on Windows for headless PowerShell calls.

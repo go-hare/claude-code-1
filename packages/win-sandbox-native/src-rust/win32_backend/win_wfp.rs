@@ -1,6 +1,9 @@
 use super::common::*;
 use super::win_account::*;
-use super::win_acl::{load_tracked_denies, save_tracked_denies};
+use super::win_acl::{
+    load_tracked_denies_with_legacy_fallback, restore_low_integrity_to_medium_atomic,
+    save_tracked_denies,
+};
 use super::win_ffi::*;
 use crate::protocol::{
     ProfileForgetResponse, StatusResponse, UserStatus, WfpStatus, WfpVerifyResponse,
@@ -206,6 +209,7 @@ fn install_wfp_filters(
     sandbox_sid: &OwnedSid,
     proxy_port_range: [u16; 2],
     allow_loopback: bool,
+    install_proxy_loopback: bool,
 ) -> Result<(), BackendError> {
     let mut sd_owned = build_wfp_user_match_sd(sandbox_sid)?;
     let mut sd_blob = FwpByteBlob {
@@ -280,83 +284,106 @@ fn install_wfp_filters(
             &mut block_v6_conds,
         )?;
 
-        // 3. Permit loopback proxy port range IPv4 (weight 10)
-        let mut proxy_v4_conds = [
-            FwpmFilterCondition0 {
-                field_key: user_cond.field_key,
-                match_type: user_cond.match_type,
-                condition_value: user_cond.condition_value,
-            },
-            FwpmFilterCondition0 {
-                field_key: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                match_type: FWP_MATCH_EQUAL,
-                condition_value: FwpValue0 {
-                    value_type: FWP_V4_ADDR_MASK,
-                    data: FwpValueData {
-                        v4_addr_mask: &mut v4_loopback,
+        // 3 & 4. M5: Permit loopback TCP ONLY to the configured proxy port range when
+        // proxy loopback filters are enabled; omit & delete them under `--no-net` or
+        // `--no-allow-loopback` without an explicit proxy port range so ephemeral
+        // loopback ports [49152, 65535] are NOT unconditionally reachable.
+        if install_proxy_loopback {
+            let mut proxy_v4_conds = [
+                FwpmFilterCondition0 {
+                    field_key: user_cond.field_key,
+                    match_type: user_cond.match_type,
+                    condition_value: user_cond.condition_value,
+                },
+                FwpmFilterCondition0 {
+                    field_key: FWPM_CONDITION_IP_PROTOCOL,
+                    match_type: FWP_MATCH_EQUAL,
+                    condition_value: FwpValue0 {
+                        value_type: FWP_UINT8,
+                        data: FwpValueData { uint8: IPPROTO_TCP },
                     },
                 },
-            },
-            FwpmFilterCondition0 {
-                field_key: FWPM_CONDITION_IP_REMOTE_PORT,
-                match_type: FWP_MATCH_RANGE,
-                condition_value: FwpValue0 {
-                    value_type: FWP_RANGE_TYPE,
-                    data: FwpValueData {
-                        range_value: &mut port_range,
+                FwpmFilterCondition0 {
+                    field_key: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    match_type: FWP_MATCH_EQUAL,
+                    condition_value: FwpValue0 {
+                        value_type: FWP_V4_ADDR_MASK,
+                        data: FwpValueData {
+                            v4_addr_mask: &mut v4_loopback,
+                        },
                     },
                 },
-            },
-        ];
-        add_wfp_filter(
-            engine,
-            derived_filter_guid(sublayer_guid, 3),
-            *sublayer_guid,
-            FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-            "Claude Sandbox Permit Loopback Proxy IPv4",
-            10,
-            FWP_ACTION_PERMIT,
-            &mut proxy_v4_conds,
-        )?;
+                FwpmFilterCondition0 {
+                    field_key: FWPM_CONDITION_IP_REMOTE_PORT,
+                    match_type: FWP_MATCH_RANGE,
+                    condition_value: FwpValue0 {
+                        value_type: FWP_RANGE_TYPE,
+                        data: FwpValueData {
+                            range_value: &mut port_range,
+                        },
+                    },
+                },
+            ];
+            add_wfp_filter(
+                engine,
+                derived_filter_guid(sublayer_guid, 3),
+                *sublayer_guid,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                "Claude Sandbox Permit Loopback Proxy IPv4 TCP",
+                10,
+                FWP_ACTION_PERMIT,
+                &mut proxy_v4_conds,
+            )?;
 
-        // 4. Permit loopback proxy port range IPv6 (weight 10)
-        let mut proxy_v6_conds = [
-            FwpmFilterCondition0 {
-                field_key: user_cond.field_key,
-                match_type: user_cond.match_type,
-                condition_value: user_cond.condition_value,
-            },
-            FwpmFilterCondition0 {
-                field_key: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                match_type: FWP_MATCH_EQUAL,
-                condition_value: FwpValue0 {
-                    value_type: FWP_V6_ADDR_MASK,
-                    data: FwpValueData {
-                        v6_addr_mask: &mut v6_loopback,
+            let mut proxy_v6_conds = [
+                FwpmFilterCondition0 {
+                    field_key: user_cond.field_key,
+                    match_type: user_cond.match_type,
+                    condition_value: user_cond.condition_value,
+                },
+                FwpmFilterCondition0 {
+                    field_key: FWPM_CONDITION_IP_PROTOCOL,
+                    match_type: FWP_MATCH_EQUAL,
+                    condition_value: FwpValue0 {
+                        value_type: FWP_UINT8,
+                        data: FwpValueData { uint8: IPPROTO_TCP },
                     },
                 },
-            },
-            FwpmFilterCondition0 {
-                field_key: FWPM_CONDITION_IP_REMOTE_PORT,
-                match_type: FWP_MATCH_RANGE,
-                condition_value: FwpValue0 {
-                    value_type: FWP_RANGE_TYPE,
-                    data: FwpValueData {
-                        range_value: &mut port_range,
+                FwpmFilterCondition0 {
+                    field_key: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                    match_type: FWP_MATCH_EQUAL,
+                    condition_value: FwpValue0 {
+                        value_type: FWP_V6_ADDR_MASK,
+                        data: FwpValueData {
+                            v6_addr_mask: &mut v6_loopback,
+                        },
                     },
                 },
-            },
-        ];
-        add_wfp_filter(
-            engine,
-            derived_filter_guid(sublayer_guid, 4),
-            *sublayer_guid,
-            FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-            "Claude Sandbox Permit Loopback Proxy IPv6",
-            10,
-            FWP_ACTION_PERMIT,
-            &mut proxy_v6_conds,
-        )?;
+                FwpmFilterCondition0 {
+                    field_key: FWPM_CONDITION_IP_REMOTE_PORT,
+                    match_type: FWP_MATCH_RANGE,
+                    condition_value: FwpValue0 {
+                        value_type: FWP_RANGE_TYPE,
+                        data: FwpValueData {
+                            range_value: &mut port_range,
+                        },
+                    },
+                },
+            ];
+            add_wfp_filter(
+                engine,
+                derived_filter_guid(sublayer_guid, 4),
+                *sublayer_guid,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                "Claude Sandbox Permit Loopback Proxy IPv6 TCP",
+                10,
+                FWP_ACTION_PERMIT,
+                &mut proxy_v6_conds,
+            )?;
+        } else {
+            let _ = FwpmFilterDeleteByKey0(engine, &derived_filter_guid(sublayer_guid, 3));
+            let _ = FwpmFilterDeleteByKey0(engine, &derived_filter_guid(sublayer_guid, 4));
+        }
 
         // 5 & 6. Optional loopback permit for IPv4 & IPv6 (weight 5)
         if allow_loopback {
@@ -424,7 +451,10 @@ fn install_wfp_filters(
 }
 
 pub(super) enum WfpCheckState {
-    Installed { loopback_permit_present: bool },
+    Installed {
+        loopback_permit_present: bool,
+        proxy_loopback_permit_present: bool,
+    },
     Degraded,
     Absent,
     CannotRead,
@@ -478,6 +508,8 @@ pub(super) fn check_wfp_sublayer_state(sublayer_guid: &str) -> Result<WfpCheckSt
         let sublayer_present = get_rc == 0;
         let block_v4 = check_wfp_filter_exists(engine, &derived_filter_guid(&guid, 1));
         let block_v6 = check_wfp_filter_exists(engine, &derived_filter_guid(&guid, 2));
+        let proxy_v4 = check_wfp_filter_exists(engine, &derived_filter_guid(&guid, 3));
+        let proxy_v6 = check_wfp_filter_exists(engine, &derived_filter_guid(&guid, 4));
         let loop_v4 = check_wfp_filter_exists(engine, &derived_filter_guid(&guid, 5));
         let loop_v6 = check_wfp_filter_exists(engine, &derived_filter_guid(&guid, 6));
         FwpmEngineClose0(engine);
@@ -491,10 +523,13 @@ pub(super) fn check_wfp_sublayer_state(sublayer_guid: &str) -> Result<WfpCheckSt
         };
 
         let loopback_permit_present = matches!(loop_v4, Ok(true)) || matches!(loop_v6, Ok(true));
+        let proxy_loopback_permit_present =
+            matches!(proxy_v4, Ok(true)) || matches!(proxy_v6, Ok(true));
 
         if sublayer_present && v4_ok && v6_ok {
             Ok(WfpCheckState::Installed {
                 loopback_permit_present,
+                proxy_loopback_permit_present,
             })
         } else if sublayer_present || v4_ok || v6_ok {
             Ok(WfpCheckState::Degraded)
@@ -514,13 +549,19 @@ fn query_status_for(username: &str, sublayer_guid: &str) -> Result<StatusRespons
     let provisioned = check_sandbox_user_exists(effective_user);
     let cred_present = check_sandbox_cred_present(effective_user);
     let wfp_state_enum = check_wfp_sublayer_state(sublayer_guid)?;
-    let (wfp_state_str, wfp_present, live_loopback) = match wfp_state_enum {
+    let (wfp_state_str, wfp_present, live_loopback, live_proxy_loopback) = match wfp_state_enum {
         WfpCheckState::Installed {
             loopback_permit_present,
-        } => ("installed".to_string(), true, Some(loopback_permit_present)),
-        WfpCheckState::Degraded => ("degraded".to_string(), true, None),
-        WfpCheckState::CannotRead => ("cannot-read".to_string(), false, None),
-        WfpCheckState::Absent => ("absent".to_string(), false, None),
+            proxy_loopback_permit_present,
+        } => (
+            "installed".to_string(),
+            true,
+            Some(loopback_permit_present),
+            Some(proxy_loopback_permit_present),
+        ),
+        WfpCheckState::Degraded => ("degraded".to_string(), true, None, None),
+        WfpCheckState::CannotRead => ("cannot-read".to_string(), false, None, None),
+        WfpCheckState::Absent => ("absent".to_string(), false, None, None),
     };
 
     let allow_loopback = if let Some(live) = live_loopback {
@@ -530,11 +571,43 @@ fn query_status_for(username: &str, sublayer_guid: &str) -> Result<StatusRespons
     } else {
         false
     };
-    let proxy_port_range = if wfp_present {
+    let proxy_port_range = if wfp_present && live_proxy_loopback != Some(false) {
         persisted
             .as_ref()
             .and_then(|c| c.proxy_port_range)
-            .or(Some([DEFAULT_PROXY_PORT_START, DEFAULT_PROXY_PORT_END]))
+            .or_else(|| {
+                if allow_loopback || live_proxy_loopback == Some(true) {
+                    Some([DEFAULT_PROXY_PORT_START, DEFAULT_PROXY_PORT_END])
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
+
+    let sandbox_user_sid = if provisioned {
+        resolve_sandbox_user_sid(effective_user).ok()
+    } else {
+        None
+    };
+    let (ca_cert_thumb, ca_cert_pem) = if provisioned {
+        load_ca_trust_record()
+    } else {
+        (None, None)
+    };
+    let filters = compute_wfp_filter_count(
+        &wfp_state_str,
+        proxy_port_range.is_some(),
+        allow_loopback,
+    );
+    let hint = if wfp_state_str == "cannot-read" {
+        Some("Run from an elevated prompt to enumerate BFE filters.".to_string())
+    } else {
+        None
+    };
+    let wfp_user_sid = if wfp_state_str == "installed" {
+        sandbox_user_sid.clone()
     } else {
         None
     };
@@ -549,7 +622,10 @@ fn query_status_for(username: &str, sublayer_guid: &str) -> Result<StatusRespons
             } else {
                 None
             },
+            sandbox_user_sid,
             seclogon_state: query_seclogon_state(),
+            ca_cert_thumb,
+            ca_cert_pem,
         },
         wfp: WfpStatus {
             state: wfp_state_str,
@@ -560,6 +636,9 @@ fn query_status_for(username: &str, sublayer_guid: &str) -> Result<StatusRespons
                 None
             },
             proxy_port_range,
+            filters,
+            user_sid: wfp_user_sid,
+            hint,
         },
     })
 }
@@ -577,8 +656,39 @@ pub fn cmd_status(opts: &StatusOptions) -> Result<StatusResponse, BackendError> 
     query_status_for(&username, guid)
 }
 
+pub fn cmd_user_status() -> Result<UserStatus, BackendError> {
+    cmd_status(&StatusOptions::default()).map(|s| s.user)
+}
+
+pub fn cmd_wfp_status(opts: &StatusOptions) -> Result<WfpStatus, BackendError> {
+    cmd_status(opts).map(|s| s.wfp)
+}
+
 pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError> {
     validate_install_options(opts)?;
+
+    if !opts.force {
+        if let Some(prev) = load_wfp_config() {
+            if prev
+                .sublayer_guid
+                .as_deref()
+                .is_some_and(|g| g.eq_ignore_ascii_case(&opts.sublayer_guid))
+            {
+                let port_conflict = opts.proxy_port_range_explicit
+                    && prev.proxy_port_range != Some(opts.proxy_port_range);
+                let user_conflict = opts.sandbox_user_explicit
+                    && prev
+                        .sandbox_user
+                        .as_deref()
+                        .is_some_and(|u| !u.eq_ignore_ascii_case(&opts.sandbox_user));
+                if port_conflict || user_conflict {
+                    return Err(BackendError::install_conflict(
+                        "WFP filters already exist under this sublayer with a different port range or sandbox user; pass --force to replace",
+                    ));
+                }
+            }
+        }
+    }
 
     // R3-P0-5: Self-elevate via UAC (`ShellExecuteExW` "runas") when invoked non-elevated.
     if !opts.uac_child && !is_process_elevated() {
@@ -589,14 +699,25 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
             opts.sandbox_user.clone(),
             "--sublayer-guid".to_string(),
             opts.sublayer_guid.clone(),
-            "--proxy-port-range".to_string(),
-            format!("{}-{}", opts.proxy_port_range[0], opts.proxy_port_range[1]),
             if opts.allow_loopback {
                 "--allow-loopback".to_string()
             } else {
                 "--no-allow-loopback".to_string()
             },
         ];
+        if opts.proxy_port_range_explicit {
+            child_args.push("--proxy-port-range".to_string());
+            child_args.push(format!(
+                "{}-{}",
+                opts.proxy_port_range[0], opts.proxy_port_range[1]
+            ));
+        }
+        if opts.no_net {
+            child_args.push("--no-net".to_string());
+        }
+        if opts.force {
+            child_args.push("--force".to_string());
+        }
         let effective_sid = opts.real_user_sid.clone().or_else(current_user_sid);
         if let Some(sid) = effective_sid {
             child_args.push("--sid".to_string());
@@ -679,12 +800,18 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
                 }
             }
 
+            let install_proxy_loopback = should_install_proxy_loopback_filters(
+                opts.allow_loopback,
+                opts.no_net,
+                opts.proxy_port_range_explicit,
+            );
             install_wfp_filters(
                 engine,
                 &guid,
                 &sandbox_sid,
                 opts.proxy_port_range,
                 opts.allow_loopback,
+                install_proxy_loopback,
             )
         })();
 
@@ -703,8 +830,25 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
         tx_result?;
     }
 
-    // Persist actual WFP config metadata + harden state_dir() ACLs (R3-P0-3 & R3-P2-1 & S1)
+    // Persist actual WFP config metadata + harden state_dir() ACLs (R3-P0-3 & R3-P2-1 & S1 & H1)
     save_wfp_config(opts)?;
+    let installed_proxy_range = if should_install_proxy_loopback_filters(
+        opts.allow_loopback,
+        opts.no_net,
+        opts.proxy_port_range_explicit,
+    ) {
+        Some(opts.proxy_port_range)
+    } else {
+        None
+    };
+
+    let sb_sid_str = unsafe { sid_ptr_to_string(sandbox_sid.as_ptr()) };
+    let (ca_cert_thumb, ca_cert_pem) = load_ca_trust_record();
+    let filters = compute_wfp_filter_count(
+        "installed",
+        installed_proxy_range.is_some(),
+        opts.allow_loopback,
+    );
 
     Ok(StatusResponse {
         user: UserStatus {
@@ -712,13 +856,19 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
             cred_present: check_sandbox_cred_present(&opts.sandbox_user),
             real_user_sid: opts.real_user_sid.clone().or_else(current_user_sid),
             sandbox_user: Some(opts.sandbox_user.clone()),
+            sandbox_user_sid: sb_sid_str.clone(),
             seclogon_state: query_seclogon_state(),
+            ca_cert_thumb,
+            ca_cert_pem,
         },
         wfp: WfpStatus {
             state: "installed".to_string(),
             allow_loopback: opts.allow_loopback,
             sublayer_guid: Some(opts.sublayer_guid.clone()),
-            proxy_port_range: Some(opts.proxy_port_range),
+            proxy_port_range: installed_proxy_range,
+            filters,
+            user_sid: sb_sid_str,
+            hint: None,
         },
     })
 }
@@ -728,7 +878,7 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
 
     // R3-P0-5: Self-elevate via UAC (`ShellExecuteExW` "runas") when invoked non-elevated.
     if !opts.uac_child && !is_process_elevated() {
-        let child_args = vec![
+        let mut child_args = vec![
             "uninstall".to_string(),
             "--uac-child".to_string(),
             "--user".to_string(),
@@ -736,6 +886,9 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
             "--sublayer-guid".to_string(),
             opts.sublayer_guid.clone(),
         ];
+        if opts.keep_user {
+            child_args.push("--keep-user".to_string());
+        }
         let code = self_elevate_with_uac(&child_args)?;
         if code != 0 {
             return Err(BackendError {
@@ -756,11 +909,12 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
     let mut errors: Vec<String> = Vec::new();
     let current_sid = current_user_sid();
 
-    // R3-P1-5 & P0-1 & P1-E1 & P1-E2 & S3: Revoke all tracked allow_write grants (`A:`)
-    // (restoring Medium integrity level) and deny ACEs (`R:`/`W:`) before removing account,
-    // checking icacls exit statuses and preserving any entry whose ACE removal failed in denies.json.
-    let denies_file = state_dir().join("denies.json");
-    let loaded_denies = load_tracked_denies(&denies_file);
+    // R3-P1-5 & P0-1 & P1-E1 & P1-E2 & S3 & H1: Revoke tracked allow_write grants (`A:`)
+    // and deny ACEs (`R:`/`W:`) before removing account, checking icacls exit statuses,
+    // refusing protected OS paths/reparse points/privileged owners, and using atomic
+    // handle-bound Low->Medium IL restoration (NEVER blindly downgrading High/System IL).
+    let (denies_file, loaded_denies) = load_tracked_denies_with_legacy_fallback();
+    let legacy_denies_file = legacy_denies_state_file();
     let tracked = loaded_denies.entries;
     let tracked_identities = loaded_denies.identities;
     if !tracked.is_empty() {
@@ -800,35 +954,39 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
                                 }
                                 let mut entry_ok = true;
                                 if key.starts_with("A:") {
-                                    let rm_ok = Command::new(&icacls)
-                                        .arg(&clean_path)
-                                        .arg("/remove:g")
-                                        .arg(&sid_arg)
-                                        .arg("/L")
-                                        .status()
-                                        .map(|s| s.success())
-                                        .unwrap_or(false);
-                                    if !rm_ok {
-                                        entry_ok = false;
+                                    // H1: Never trust non-elevated denies.json entries to touch OS
+                                    // system paths or downgrade High/System IL targets.
+                                    if is_protected_system_path_for_il_restore(&clean_path) {
                                         errors.push(format!(
-                                            "icacls /remove:g failed for '{clean_path}'"
+                                            "Refused elevated allow_write/IL cleanup on protected system path '{clean_path}'"
                                         ));
+                                        continue;
                                     }
-                                    let il_arg =
-                                        icacls_integrity_label_arg("Medium", path_ref.is_dir());
-                                    let il_ok = Command::new(&icacls)
-                                        .arg(&clean_path)
-                                        .arg("/setintegritylevel")
-                                        .arg(&il_arg)
-                                        .arg("/L")
-                                        .status()
-                                        .map(|s| s.success())
-                                        .unwrap_or(false);
-                                    if !il_ok {
-                                        entry_ok = false;
-                                        errors.push(format!(
-                                            "icacls /setintegritylevel Medium failed for '{clean_path}'"
-                                        ));
+                                    match restore_low_integrity_to_medium_atomic(path_ref, None) {
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            entry_ok = false;
+                                            errors.push(format!(
+                                                "Skipped/failed atomic Low->Medium IL restore for '{clean_path}': {}",
+                                                err.message
+                                            ));
+                                        }
+                                    }
+                                    if entry_ok {
+                                        let rm_ok = Command::new(&icacls)
+                                            .arg(&clean_path)
+                                            .arg("/remove:g")
+                                            .arg(&sid_arg)
+                                            .arg("/L")
+                                            .status()
+                                            .map(|s| s.success())
+                                            .unwrap_or(false);
+                                        if !rm_ok {
+                                            entry_ok = false;
+                                            errors.push(format!(
+                                                "icacls /remove:g failed for '{clean_path}'"
+                                            ));
+                                        }
                                     }
                                 } else if key.starts_with("R:") || key.starts_with("W:") {
                                     let rm_ok = Command::new(&icacls)
@@ -872,9 +1030,14 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
         }
 
         if remaining_tracked.is_empty() {
-            if let Err(e) = std::fs::remove_file(&denies_file) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    errors.push(format!("Failed to remove denies.json: {e}"));
+            for candidate in [&denies_file, &legacy_denies_file] {
+                if let Err(e) = std::fs::remove_file(candidate) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        errors.push(format!(
+                            "Failed to remove '{}': {e}",
+                            candidate.display()
+                        ));
+                    }
                 }
             }
         } else {
@@ -947,24 +1110,34 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
             FwpmEngineClose0(engine);
         }
 
-        let target = to_wide_null(&cred_target_name(&opts.sandbox_user));
-        if CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) == FALSE {
-            let cerr = GetLastError();
-            if cerr != ERROR_NOT_FOUND {
+        if !opts.keep_user {
+            let target = to_wide_null(&cred_target_name(&opts.sandbox_user));
+            if CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) == FALSE {
+                let cerr = GetLastError();
+                if cerr != ERROR_NOT_FOUND {
+                    errors.push(format!(
+                        "CredDeleteW for '{}' failed with error {cerr}",
+                        opts.sandbox_user
+                    ));
+                }
+            }
+
+            let wide_user = to_wide_null(&opts.sandbox_user);
+            let del_rc = NetUserDel(ptr::null(), wide_user.as_ptr());
+            if del_rc != NERR_SUCCESS && del_rc != NERR_USER_NOT_FOUND {
                 errors.push(format!(
-                    "CredDeleteW for '{}' failed with error {cerr}",
+                    "NetUserDel for '{}' failed with code {del_rc}",
                     opts.sandbox_user
                 ));
             }
         }
+    }
 
-        let wide_user = to_wide_null(&opts.sandbox_user);
-        let del_rc = NetUserDel(ptr::null(), wide_user.as_ptr());
-        if del_rc != NERR_SUCCESS && del_rc != NERR_USER_NOT_FOUND {
-            errors.push(format!(
-                "NetUserDel for '{}' failed with code {del_rc}",
-                opts.sandbox_user
-            ));
+    if !opts.keep_user {
+        clear_ca_trust_record();
+        let holders = acl_holders_state_file();
+        if reject_symlinks_and_reparse_points(&holders).is_ok() {
+            let _ = std::fs::remove_file(holders);
         }
     }
 

@@ -118,19 +118,29 @@ $result -join "|"
 // ---------------------------------------------------------------------------
 
 export const apps: AppsAPI = {
-  async prepareDisplay(_allowlistBundleIds, _surrogateHost, _displayId) {
+  async prepareDisplay(allowlistBundleIds, surrogateHost, _displayId) {
+    if (allowlistBundleIds.length > 0 || surrogateHost.length > 0) {
+      throw new Error(
+        'Window isolation (prepareDisplay) is not supported on Windows; refusing to proceed without hiding non-allowlisted applications.',
+      )
+    }
     return { activated: '', hidden: [] }
   },
 
-  async previewHideSet(_bundleIds, _displayId) {
-    return []
+  async previewHideSet(bundleIds, _displayId) {
+    if (bundleIds.length === 0) return []
+    const exempt = new Set(bundleIds)
+    return this.listRunning().filter(app => !exempt.has(app.bundleId))
   },
 
   async findWindowDisplays(bundleIds) {
     return bundleIds.map(bundleId => ({ bundleId, displayIds: [0] }))
   },
 
-  async appUnderPoint(_x, _y) {
+  async appUnderPoint(x, y) {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+    const safeX = Math.trunc(x)
+    const safeY = Math.trunc(y)
     try {
       const out = ps(`
 Add-Type @'
@@ -143,7 +153,7 @@ public class WinPt {
 }
 '@
 $pt = New-Object WinPt+POINT
-$pt.X = ${_x}; $pt.Y = ${_y}
+$pt.X = ${safeX}; $pt.Y = ${safeY}
 $hwnd = [WinPt]::WindowFromPoint($pt)
 $winPid = [uint32]0
 [WinPt]::GetWindowThreadProcessId($hwnd, [ref]$winPid) | Out-Null
@@ -244,16 +254,25 @@ if ($proc) { [WinShow]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null; [WinSh
 
 export const screenshot: ScreenshotAPI = {
   async captureExcluding(
-    _allowedBundleIds,
+    allowedBundleIds,
     _quality,
     _targetW,
     _targetH,
     displayId,
   ) {
+    if (allowedBundleIds.length > 0) {
+      throw new Error(
+        `Window-filtered screenshot capture (captureExcluding) is not supported on Windows; refusing unfiltered capture while exclusion for ${allowedBundleIds.length} allowed app(s) was requested.`,
+      )
+    }
+    const safeDisplayId =
+      displayId !== undefined && Number.isFinite(displayId)
+        ? Math.trunc(displayId)
+        : -1
     const raw = await psAsync(`
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$screen = if (${displayId ?? -1} -ge 0) { [System.Windows.Forms.Screen]::AllScreens[${displayId ?? 0}] } else { [System.Windows.Forms.Screen]::PrimaryScreen }
+$screen = if (${safeDisplayId} -ge 0) { [System.Windows.Forms.Screen]::AllScreens[${Math.max(0, safeDisplayId)}] } else { [System.Windows.Forms.Screen]::PrimaryScreen }
 $bounds = $screen.Bounds
 $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -275,7 +294,7 @@ $ms.Dispose()
   },
 
   async captureRegion(
-    _allowedBundleIds,
+    allowedBundleIds,
     x,
     y,
     w,
@@ -285,24 +304,41 @@ $ms.Dispose()
     _quality,
     _displayId,
   ) {
+    if (allowedBundleIds.length > 0) {
+      throw new Error(
+        `Window-filtered screenshot capture (captureRegion) is not supported on Windows; refusing unfiltered capture while exclusion for ${allowedBundleIds.length} allowed app(s) was requested.`,
+      )
+    }
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(w) ||
+      !Number.isFinite(h)
+    ) {
+      throw new Error('captureRegion coordinates must be finite numbers')
+    }
+    const safeX = Math.trunc(x)
+    const safeY = Math.trunc(y)
+    const safeW = Math.trunc(w)
+    const safeH = Math.trunc(h)
     const raw = await psAsync(`
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$bmp = New-Object System.Drawing.Bitmap(${w}, ${h})
+$bmp = New-Object System.Drawing.Bitmap(${safeW}, ${safeH})
 $g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen(${x}, ${y}, 0, 0, (New-Object System.Drawing.Size(${w}, ${h})))
+$g.CopyFromScreen(${safeX}, ${safeY}, 0, 0, (New-Object System.Drawing.Size(${safeW}, ${safeH})))
 $g.Dispose()
 $ms = New-Object System.IO.MemoryStream
 $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
 $bmp.Dispose()
 $bytes = $ms.ToArray()
 $ms.Dispose()
-"${w},${h}," + [Convert]::ToBase64String($bytes)
+"${safeW},${safeH}," + [Convert]::ToBase64String($bytes)
 `)
     const firstComma = raw.indexOf(',')
     const secondComma = raw.indexOf(',', firstComma + 1)
     const base64 = raw.slice(secondComma + 1)
-    return { base64, width: w, height: h }
+    return { base64, width: safeW, height: safeH }
   },
 
   /**

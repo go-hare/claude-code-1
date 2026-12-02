@@ -282,16 +282,71 @@ fn enforces_self_sid_refusal_and_security_helpers() {
         None
     );
 
-    // R3-P0-3: state dir ACL hardening args
+    // R3-P0-3 & H1: state dir ACL hardening args (root dir read-only RX for real user; denies subdir Modify M)
     let acl_args =
         build_state_dir_icacls_args(r"C:\ProgramData\sandbox-runtime", Some(user_sid));
     assert!(acl_args.contains(&"/inheritance:r".to_string()));
     assert!(acl_args.contains(&"*S-1-5-18:(OI)(CI)F".to_string()));
     assert!(acl_args.contains(&"*S-1-5-32-544:(OI)(CI)F".to_string()));
-    assert!(acl_args.contains(&format!("*{user_sid}:(OI)(CI)F")));
+    assert!(acl_args.contains(&format!("*{user_sid}:(OI)(CI)RX")));
+    assert!(!acl_args.contains(&format!("*{user_sid}:(OI)(CI)F")));
+    let denies_acl_args = build_denies_subdir_icacls_args(
+        r"C:\ProgramData\sandbox-runtime\denies",
+        Some(user_sid),
+    );
+    assert!(denies_acl_args.contains(&format!("*{user_sid}:(OI)(CI)M")));
+    assert!(!denies_acl_args.contains(&format!("*{user_sid}:(OI)(CI)F")));
     let bad_acl_args =
         build_state_dir_icacls_args(r"C:\ProgramData\sandbox-runtime", Some("S-1-5-18"));
     assert_eq!(bad_acl_args.len(), 6);
+
+    // H1: Atomic IL restore guards — ONLY Low (0x1000) may be raised to Medium; NEVER downgrade High/System
+    assert_eq!(parse_mandatory_label_sid_rid("S-1-16-4096"), Some(0x1000));
+    assert_eq!(parse_mandatory_label_sid_rid("S-1-16-8192"), Some(0x2000));
+    assert_eq!(parse_mandatory_label_sid_rid("S-1-16-12288"), Some(0x3000));
+    assert_eq!(parse_mandatory_label_sid_rid("S-1-16-16384"), Some(0x4000));
+    assert_eq!(parse_mandatory_label_sid_rid("S-1-5-18"), None);
+    assert!(is_integrity_level_eligible_for_medium_restore(Some(0x1000)));
+    assert!(!is_integrity_level_eligible_for_medium_restore(None));
+    assert!(!is_integrity_level_eligible_for_medium_restore(Some(0x0000)));
+    assert!(!is_integrity_level_eligible_for_medium_restore(Some(0x2000)));
+    assert!(!is_integrity_level_eligible_for_medium_restore(Some(0x3000)));
+    assert!(!is_integrity_level_eligible_for_medium_restore(Some(0x4000)));
+    assert!(is_privileged_owner_sid("S-1-5-18"));
+    assert!(is_privileged_owner_sid("S-1-5-32-544"));
+    assert!(is_privileged_owner_sid("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"));
+    assert!(!is_privileged_owner_sid(user_sid));
+    assert!(is_trusted_state_dir_owner_sid("S-1-5-18"));
+    assert!(is_trusted_state_dir_owner_sid("S-1-5-32-544"));
+    assert!(!is_trusted_state_dir_owner_sid(user_sid));
+    assert!(is_protected_system_path_for_il_restore(r"C:\"));
+    assert!(is_protected_system_path_for_il_restore(r"C:\Windows\System32\cmd.exe"));
+    assert!(is_protected_system_path_for_il_restore(r"C:\Program Files\App\bin.exe"));
+    assert!(is_protected_system_path_for_il_restore(r"C:\ProgramData\sandbox-runtime\wfp-config.json"));
+    assert!(!is_protected_system_path_for_il_restore(r"C:\Users\Alice\project"));
+
+    // M5: INHERIT_ONLY_ACE must NEVER count as denying the directory itself
+    assert!(!deny_ace_applies_to_target(
+        WIN_OBJECT_INHERIT_ACE_FLAG | WIN_CONTAINER_INHERIT_ACE_FLAG | WIN_INHERIT_ONLY_ACE_FLAG,
+        true
+    ));
+    assert!(!deny_ace_applies_to_target(WIN_INHERIT_ONLY_ACE_FLAG, false));
+    assert!(deny_ace_applies_to_target(
+        WIN_OBJECT_INHERIT_ACE_FLAG | WIN_CONTAINER_INHERIT_ACE_FLAG,
+        true
+    ));
+    assert!(!deny_ace_applies_to_target(WIN_OBJECT_INHERIT_ACE_FLAG, true));
+    assert!(deny_ace_applies_to_target(0, false));
+
+    // M5: WFP filters 3 & 4 omitted under --no-net or --no-allow-loopback without explicit proxy range
+    assert!(!should_install_proxy_loopback_filters(false, false, false));
+    assert!(!should_install_proxy_loopback_filters(true, true, true));
+    assert!(should_install_proxy_loopback_filters(false, false, true));
+    assert!(should_install_proxy_loopback_filters(true, false, false));
+    assert!(enforce_no_net_wfp_policy(true, false, true).is_err());
+    assert!(enforce_no_net_wfp_policy(true, false, false).is_ok());
+    assert!(enforce_no_net_wfp_policy(true, true, true).is_ok());
+    assert!(enforce_no_net_wfp_policy(false, false, true).is_ok());
 
     // S3: Tracked ACL map + schema_version 4 + file identity & live ACE verification
     let legacy_arr =
@@ -534,10 +589,22 @@ fn windows_backend_invariants_s1_s2_s3_and_regressions() {
 
     // P0-1: cmd_uninstall must unwrap `.entries` from load_tracked_denies(&denies_file)
     assert!(win_src.contains("let tracked = loaded_denies.entries;"));
-    // P1-E1(a): Low IL applied to allow_write roots and Medium IL restored on revoke/uninstall
+    // P1-E1(a) & H1: Low IL applied to allow_write roots; Medium IL restored atomically on handle (NEVER downgrading High/System)
     assert!(win_src.contains(r#"icacls_integrity_label_arg("Low", is_dir)"#));
-    assert!(win_src.contains(r#"icacls_integrity_label_arg("Medium", old_path_ref.is_dir())"#));
-    assert!(win_src.contains(r#"icacls_integrity_label_arg("Medium", path_ref.is_dir())"#));
+    assert!(win_src.contains("restore_low_integrity_to_medium_atomic("));
+    assert!(win_src.contains("take_and_verify_trusted_state_dir_owner("));
+    assert!(win_src.contains("OWNER_SECURITY_INFORMATION"));
+    assert!(win_src.contains("LABEL_SECURITY_INFORMATION"));
+    assert!(win_src.contains("is_integrity_level_eligible_for_medium_restore"));
+    // M5: INHERIT_ONLY_ACE rejected, TCP-only proxy WFP filters, no-net WFP policy enforced
+    assert!(win_src.contains("deny_ace_applies_to_target(hdr.ace_flags, is_dir)"));
+    assert!(win_src.contains("should_install_proxy_loopback_filters("));
+    assert!(win_src.contains("enforce_no_net_wfp_policy("));
+    assert!(win_src.contains("FWPM_CONDITION_IP_PROTOCOL"));
+    // L4: No redundant case-insensitive http_proxy/https_proxy overwrites in win_process.rs
+    let win_process_src = include_str!("win_process.rs");
+    assert!(!win_process_src.contains(r#"set_final_var("http_proxy""#));
+    assert!(!win_process_src.contains(r#"set_final_var("https_proxy""#));
     // P1-E1(b): Granular write-only rights without SYNCHRONIZE
     assert_eq!(DENY_WRITE_PERM, "(WD,AD,WEA,WA,DE,DC,WDAC,WO)");
     // P1-E1(c): check_write_restricted_token_supported requests TOKEN_ADJUST_DEFAULT

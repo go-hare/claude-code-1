@@ -1,14 +1,18 @@
 use super::common::*;
 use crate::protocol::{
-    json_escape_string, json_opt_string, json_string_array, parse_json, DeniesRequest,
-    DeniesResponse, JsonValue, MxcProbeResponse, MxcProbes, MxcUiCapabilities,
-    ProfileForgetResponse, StatusResponse, UserStatus, WfpStatus, WfpVerifyResponse,
+    json_escape_string, json_opt_string, json_string_array, parse_json, AclGrantRequest,
+    AclPathOutcome, AclStampRequest, DeniesRequest, DeniesResponse, JsonValue, MxcProbeResponse,
+    MxcProbes, MxcUiCapabilities, ProfileForgetResponse, StatusResponse, UserStatus, WfpStatus,
+    WfpVerifyResponse,
 };
 use crate::security::{
-    canonicalize_path_best_effort, reject_symlinks_and_reparse_points, sanitize_path,
+    build_windows_command_line, canonicalize_path_best_effort, parse_and_fingerprint_x509_cert,
+    reject_batch_script_program, reject_symlinks_and_reparse_points, sanitize_path, validate_guid,
+    validate_proxy_port, validate_proxy_url, MAX_X509_CERT_BYTES,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
@@ -20,7 +24,10 @@ struct TestPersistedState {
     cred_present: bool,
     real_user_sid: Option<String>,
     sandbox_user: Option<String>,
+    sandbox_user_sid: Option<String>,
     seclogon_state: String,
+    ca_cert_thumb: Option<String>,
+    ca_cert_pem: Option<String>,
     wfp_state: String,
     allow_loopback: bool,
     sublayer_guid: Option<String>,
@@ -39,7 +46,10 @@ impl Default for TestPersistedState {
             cred_present: false,
             real_user_sid: None,
             sandbox_user: None,
+            sandbox_user_sid: None,
             seclogon_state: "unknown".to_string(),
+            ca_cert_thumb: None,
+            ca_cert_pem: None,
             wfp_state: "absent".to_string(),
             allow_loopback: false,
             sublayer_guid: None,
@@ -54,20 +64,55 @@ impl Default for TestPersistedState {
 }
 
 impl TestPersistedState {
+    fn effective_sandbox_sid(&self) -> Option<String> {
+        if !self.provisioned {
+            return None;
+        }
+        self.sandbox_user_sid.clone().or_else(|| {
+            Some(derive_distinct_sandbox_sid(
+                self.real_user_sid
+                    .as_deref()
+                    .unwrap_or(TEST_DEFAULT_REAL_USER_SID),
+            ))
+        })
+    }
+
     fn to_status(&self) -> StatusResponse {
+        let sb_sid = self.effective_sandbox_sid();
+        let filters = compute_wfp_filter_count(
+            &self.wfp_state,
+            self.proxy_port_range.is_some(),
+            self.allow_loopback,
+        );
+        let hint = if self.wfp_state == "cannot-read" {
+            Some("Run from an elevated prompt to enumerate BFE filters.".to_string())
+        } else {
+            None
+        };
+        let wfp_user_sid = if self.wfp_state == "installed" {
+            sb_sid.clone()
+        } else {
+            None
+        };
         StatusResponse {
             user: UserStatus {
                 provisioned: self.provisioned,
                 cred_present: self.cred_present,
                 real_user_sid: self.real_user_sid.clone(),
                 sandbox_user: self.sandbox_user.clone(),
+                sandbox_user_sid: sb_sid,
                 seclogon_state: self.seclogon_state.clone(),
+                ca_cert_thumb: self.ca_cert_thumb.clone(),
+                ca_cert_pem: self.ca_cert_pem.clone(),
             },
             wfp: WfpStatus {
                 state: self.wfp_state.clone(),
                 allow_loopback: self.allow_loopback,
                 sublayer_guid: self.sublayer_guid.clone(),
                 proxy_port_range: self.proxy_port_range,
+                filters,
+                user_sid: wfp_user_sid,
+                hint,
             },
         }
     }
@@ -91,12 +136,15 @@ impl TestPersistedState {
         }
         ids_json.push('}');
         format!(
-            "{{\"provisioned\":{},\"credPresent\":{},\"realUserSid\":{},\"sandboxUser\":{},\"seclogonState\":{},\"wfpState\":{},\"allowLoopback\":{},\"sublayerGuid\":{},\"proxyPortRange\":{},\"profileReadGranted\":{},\"denyRead\":{},\"denyWrite\":{},\"allowWrite\":{},\"denyIdentities\":{}}}",
+            "{{\"provisioned\":{},\"credPresent\":{},\"realUserSid\":{},\"sandboxUser\":{},\"sandboxUserSid\":{},\"seclogonState\":{},\"caCertThumb\":{},\"caCertPem\":{},\"wfpState\":{},\"allowLoopback\":{},\"sublayerGuid\":{},\"proxyPortRange\":{},\"profileReadGranted\":{},\"denyRead\":{},\"denyWrite\":{},\"allowWrite\":{},\"denyIdentities\":{}}}",
             self.provisioned,
             self.cred_present,
             json_opt_string(&self.real_user_sid),
             json_opt_string(&self.sandbox_user),
+            json_opt_string(&self.sandbox_user_sid),
             json_escape_string(&self.seclogon_state),
+            json_opt_string(&self.ca_cert_thumb),
+            json_opt_string(&self.ca_cert_pem),
             json_escape_string(&self.wfp_state),
             self.allow_loopback,
             json_opt_string(&self.sublayer_guid),
@@ -155,7 +203,10 @@ impl TestPersistedState {
             cred_present: get_bool("credPresent"),
             real_user_sid: get_opt_str("realUserSid"),
             sandbox_user: get_opt_str("sandboxUser"),
+            sandbox_user_sid: get_opt_str("sandboxUserSid"),
             seclogon_state: get_opt_str("seclogonState").unwrap_or_else(|| "unknown".into()),
+            ca_cert_thumb: get_opt_str("caCertThumb"),
+            ca_cert_pem: get_opt_str("caCertPem"),
             wfp_state: get_opt_str("wfpState").unwrap_or_else(|| "absent".into()),
             allow_loopback: get_bool("allowLoopback"),
             sublayer_guid: get_opt_str("sublayerGuid"),
@@ -260,9 +311,20 @@ pub fn cmd_status(opts: &StatusOptions) -> Result<StatusResponse, BackendError> 
             status.wfp.allow_loopback = false;
             status.wfp.sublayer_guid = None;
             status.wfp.proxy_port_range = None;
+            status.wfp.filters = 0;
+            status.wfp.user_sid = None;
+            status.wfp.hint = None;
         }
     }
     Ok(status)
+}
+
+pub fn cmd_user_status() -> Result<UserStatus, BackendError> {
+    cmd_status(&StatusOptions::default()).map(|s| s.user)
+}
+
+pub fn cmd_wfp_status(opts: &StatusOptions) -> Result<WfpStatus, BackendError> {
+    cmd_status(opts).map(|s| s.wfp)
 }
 
 pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError> {
@@ -273,20 +335,57 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
         ));
     };
     check_test_fault_injection()?;
+    let prev = load_state(&dir)?;
+    if !opts.force
+        && prev.wfp_state == "installed"
+        && prev
+            .sublayer_guid
+            .as_deref()
+            .is_some_and(|g| g.eq_ignore_ascii_case(&opts.sublayer_guid))
+    {
+        let port_conflict =
+            opts.proxy_port_range_explicit && prev.proxy_port_range != Some(opts.proxy_port_range);
+        let user_conflict = opts.sandbox_user_explicit
+            && prev
+                .sandbox_user
+                .as_deref()
+                .is_some_and(|u| !u.eq_ignore_ascii_case(&opts.sandbox_user));
+        if port_conflict || user_conflict {
+            return Err(BackendError::install_conflict(
+                "WFP filters already exist under this sublayer with a different port range or sandbox user; pass --force to replace",
+            ));
+        }
+    }
+    let real_sid = opts
+        .real_user_sid
+        .clone()
+        .unwrap_or_else(|| TEST_DEFAULT_REAL_USER_SID.to_string());
+    let sb_sid = derive_distinct_sandbox_sid(&real_sid);
+    let preserve_ca = prev
+        .sandbox_user
+        .as_deref()
+        .is_some_and(|u| u.eq_ignore_ascii_case(&opts.sandbox_user));
     let state = TestPersistedState {
         provisioned: true,
         cred_present: true,
-        real_user_sid: Some(
-            opts.real_user_sid
-                .clone()
-                .unwrap_or_else(|| TEST_DEFAULT_REAL_USER_SID.to_string()),
-        ),
+        real_user_sid: Some(real_sid),
         sandbox_user: Some(opts.sandbox_user.clone()),
+        sandbox_user_sid: Some(sb_sid),
         seclogon_state: "running".to_string(),
+        ca_cert_thumb: if preserve_ca { prev.ca_cert_thumb } else { None },
+        ca_cert_pem: if preserve_ca { prev.ca_cert_pem } else { None },
         wfp_state: "installed".to_string(),
         allow_loopback: opts.allow_loopback,
         sublayer_guid: Some(opts.sublayer_guid.clone()),
-        proxy_port_range: Some(opts.proxy_port_range),
+        proxy_port_range: if should_install_proxy_loopback_filters(
+            opts.allow_loopback,
+            opts.no_net,
+            opts.proxy_port_range_explicit,
+        ) {
+            Some(opts.proxy_port_range)
+        } else {
+            None
+        },
         profile_read_granted: true,
         deny_read: BTreeSet::new(),
         deny_write: BTreeSet::new(),
@@ -305,10 +404,23 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
         ));
     };
     check_test_fault_injection()?;
+    if opts.keep_user {
+        let mut state = load_state(&dir)?;
+        state.wfp_state = "absent".to_string();
+        state.allow_loopback = false;
+        state.sublayer_guid = None;
+        state.proxy_port_range = None;
+        save_state(&dir, &state)?;
+        return Ok(state.to_status());
+    }
     let path = state_file_path(&dir);
     if path.exists() {
         std::fs::remove_file(&path)
             .map_err(|e| BackendError::runtime(format!("Failed to remove test state: {e}")))?;
+    }
+    let holders_path = acl_holders_file_path(&dir);
+    if holders_path.exists() {
+        let _ = std::fs::remove_file(&holders_path);
     }
     Ok(StatusResponse::absent())
 }
@@ -603,8 +715,14 @@ pub fn cmd_run(opts: &RunOptions) -> Result<i32, BackendError> {
     if let Some(ref requested_guid) = validated.sublayer_guid {
         verify_persisted_wfp_for_cannot_read(state.sublayer_guid.as_deref(), requested_guid)?;
     }
-    // S2: Fail closed when `--no-allow-loopback` conflicts with persisted `allow_loopback: true`.
+    // S2 & M5: Fail closed when `--no-allow-loopback` conflicts with persisted `allow_loopback: true`,
+    // or when `--no-net --no-allow-loopback` conflicts with persisted proxy loopback filters (3 & 4).
     enforce_loopback_policy_match(opts.allow_loopback, state.allow_loopback)?;
+    enforce_no_net_wfp_policy(
+        opts.no_net,
+        opts.allow_loopback,
+        state.proxy_port_range.is_some(),
+    )?;
 
     let mut cmd = Command::new(&opts.program);
     cmd.args(&opts.args);
@@ -747,4 +865,392 @@ pub fn cmd_probe_mxc() -> Result<MxcProbeResponse, BackendError> {
             error: Some("Sandbox not provisioned in test state".to_string()),
         })
     }
+}
+
+fn acl_holders_file_path(dir: &Path) -> PathBuf {
+    dir.join("acl-holders.json")
+}
+
+fn load_acl_holders(dir: &Path) -> AclHoldersTable {
+    let path = acl_holders_file_path(dir);
+    std::fs::read_to_string(path)
+        .map(|raw| AclHoldersTable::from_json(&raw))
+        .unwrap_or_default()
+}
+
+fn save_acl_holders(dir: &Path, table: &AclHoldersTable) -> Result<(), BackendError> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| BackendError::runtime(format!("Failed to create test state dir: {e}")))?;
+    std::fs::write(acl_holders_file_path(dir), table.to_json())
+        .map_err(|e| BackendError::runtime(format!("Failed to write test ACL holders: {e}")))
+}
+
+fn is_macos_root_system_symlink(p: &Path) -> bool {
+    cfg!(target_os = "macos")
+        && (p == Path::new("/var") || p == Path::new("/tmp") || p == Path::new("/etc"))
+}
+
+fn reject_symlinks_except_macos_roots(path: &Path) -> Result<(), String> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() || is_macos_root_system_symlink(ancestor) {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing path '{}': component '{}' is a symbolic link",
+                        path.display(),
+                        ancestor.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) if ancestor.parent().is_none() => {}
+            Err(e) => {
+                return Err(format!(
+                    "Refusing path '{}': cannot inspect metadata of component '{}' ({e})",
+                    path.display(),
+                    ancestor.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a path in `test-harness` mode (`SRT_WIN_TEST_STATE_DIR` on Unix), accepting
+/// canonical Windows drive-rooted paths (`C:\...`), UNC literals (`\\server\share\...`), and
+/// POSIX absolute paths (`/tmp/...`, `/Users/...`) used when `process.platform === 'win32'` is
+/// simulated on Unix, while rejecting control chars, device prefixes, wildcards, and `..`.
+fn sanitize_test_harness_fs_path(
+    raw: &str,
+    check_host_symlinks: bool,
+) -> Result<(String, String), String> {
+    for ch in raw.chars() {
+        if ch == '\0' || ch.is_ascii_control() {
+            return Err("Path must not contain NUL or control characters".to_string());
+        }
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Path must not be empty".to_string());
+    }
+    if trimmed.contains('*') || trimmed.contains('?') {
+        return Err(format!(
+            "Path '{trimmed}' contains disallowed wildcard character"
+        ));
+    }
+
+    if let Ok(win_clean) = sanitize_path(trimmed) {
+        if check_host_symlinks {
+            reject_symlinks_except_macos_roots(Path::new(&win_clean))?;
+        }
+        let key = normalize_windows_path_key(&win_clean);
+        return Ok((key, win_clean));
+    }
+
+    let win_sep = trimmed.replace('/', "\\");
+    if win_sep.starts_with("\\\\")
+        && !win_sep.starts_with("\\\\?\\")
+        && !win_sep.starts_with("\\\\.\\")
+    {
+        let unc_parts: Vec<&str> = win_sep[2..].split('\\').filter(|s| !s.is_empty()).collect();
+        if unc_parts.len() >= 2 && !unc_parts.contains(&"..") && !check_host_symlinks {
+            let clean = format!("\\\\{}", unc_parts.join("\\"));
+            return Ok((clean.to_ascii_lowercase(), clean));
+        }
+    }
+
+    if trimmed.starts_with('/') && !trimmed.starts_with("//") {
+        let stripped = trimmed.trim_end_matches(['/', '\\']);
+        let posix_clean = if stripped.is_empty() { "/" } else { stripped };
+        let segments: Vec<&str> = posix_clean.split('/').filter(|s| !s.is_empty()).collect();
+        if !segments.is_empty() && !segments.contains(&"..") {
+            if check_host_symlinks {
+                reject_symlinks_except_macos_roots(Path::new(posix_clean))?;
+            }
+            return Ok((posix_clean.to_string(), posix_clean.to_string()));
+        }
+    }
+
+    Err(format!(
+        "Path '{trimmed}' is not a valid absolute path for sandbox ACL operation"
+    ))
+}
+
+pub fn cmd_user_trust_ca(cert_path: &str) -> Result<(), BackendError> {
+    let Some(dir) = test_state_dir() else {
+        return Err(BackendError::runtime(
+            "Windows native sandbox user trust-ca requires native Windows",
+        ));
+    };
+    check_test_fault_injection()?;
+    let mut state = load_state(&dir)?;
+    if !state.provisioned || !state.cred_present {
+        return Err(BackendError::runtime(
+            "Sandbox user is not provisioned; run 'install' first",
+        ));
+    }
+    let (_, clean_path) =
+        sanitize_test_harness_fs_path(cert_path, true).map_err(BackendError::validation)?;
+    let mut raw_bytes = Vec::new();
+    let file = std::fs::File::open(&clean_path).map_err(|e| {
+        BackendError::runtime(format!("Failed to open CA certificate '{clean_path}': {e}"))
+    })?;
+    file.take((MAX_X509_CERT_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| {
+            BackendError::runtime(format!("Failed to read CA certificate '{clean_path}': {e}"))
+        })?;
+    let cert = parse_and_fingerprint_x509_cert(&raw_bytes).map_err(BackendError::validation)?;
+    state.ca_cert_thumb = Some(cert.sha1_thumb_upper);
+    state.ca_cert_pem = Some(cert.canonical_pem);
+    save_state(&dir, &state)
+}
+
+pub fn cmd_acl_grant(
+    opts: &AclHolderOptions,
+    req: &AclGrantRequest,
+) -> Result<(), BackendError> {
+    let Some(dir) = test_state_dir() else {
+        return Err(BackendError::runtime(
+            "Windows native sandbox acl grant requires native Windows",
+        ));
+    };
+    let state = load_state(&dir)?;
+    validate_acl_holder_options(opts, state.real_user_sid.as_deref())?;
+    if !state.provisioned {
+        return Err(BackendError::runtime(
+            "Sandbox user is not provisioned; run 'install' first",
+        ));
+    }
+    let mut read_items = Vec::with_capacity(req.read.len());
+    for raw in &req.read {
+        read_items
+            .push(sanitize_test_harness_fs_path(raw, false).map_err(BackendError::validation)?);
+    }
+    let mut write_items = Vec::with_capacity(req.write.len());
+    for raw in &req.write {
+        write_items
+            .push(sanitize_test_harness_fs_path(raw, false).map_err(BackendError::validation)?);
+    }
+    let mut table = load_acl_holders(&dir);
+    for (key, orig) in read_items {
+        table.record_entry(&opts.sandbox_user_sid, opts.holder_pid, "GR", &key, &orig, false);
+    }
+    for (key, orig) in write_items {
+        table.record_entry(&opts.sandbox_user_sid, opts.holder_pid, "GW", &key, &orig, false);
+    }
+    save_acl_holders(&dir, &table)
+}
+
+pub fn cmd_acl_revoke(opts: &AclHolderOptions) -> Result<Vec<AclPathOutcome>, BackendError> {
+    let Some(dir) = test_state_dir() else {
+        return Ok(Vec::new());
+    };
+    let state = load_state(&dir)?;
+    validate_acl_holder_options(opts, state.real_user_sid.as_deref())?;
+    let mut table = load_acl_holders(&dir);
+    let steps = table.revoke_grants(&opts.sandbox_user_sid, opts.holder_pid);
+    save_acl_holders(&dir, &table)?;
+    Ok(steps.iter().map(RevokedGrantStep::to_outcome).collect())
+}
+
+pub fn cmd_acl_stamp(
+    opts: &AclHolderOptions,
+    req: &AclStampRequest,
+) -> Result<(), BackendError> {
+    let Some(dir) = test_state_dir() else {
+        return Err(BackendError::runtime(
+            "Windows native sandbox acl stamp requires native Windows",
+        ));
+    };
+    let state = load_state(&dir)?;
+    validate_acl_holder_options(opts, state.real_user_sid.as_deref())?;
+    if !state.provisioned {
+        return Err(BackendError::runtime(
+            "Sandbox user is not provisioned; run 'install' first",
+        ));
+    }
+    let mut dr_items = Vec::with_capacity(req.deny_read.len());
+    for raw in &req.deny_read {
+        dr_items.push(sanitize_test_harness_fs_path(raw, false).map_err(BackendError::validation)?);
+    }
+    let mut dw_items = Vec::with_capacity(req.deny_write.len());
+    for raw in &req.deny_write {
+        dw_items.push(sanitize_test_harness_fs_path(raw, false).map_err(BackendError::validation)?);
+    }
+    let mut table = load_acl_holders(&dir);
+    for (key, orig) in dr_items {
+        table.record_entry(&opts.sandbox_user_sid, opts.holder_pid, "DR", &key, &orig, false);
+    }
+    for (key, orig) in dw_items {
+        table.record_entry(&opts.sandbox_user_sid, opts.holder_pid, "DW", &key, &orig, false);
+    }
+    save_acl_holders(&dir, &table)
+}
+
+pub fn cmd_acl_restore(opts: &AclHolderOptions) -> Result<Vec<AclPathOutcome>, BackendError> {
+    let Some(dir) = test_state_dir() else {
+        return Ok(Vec::new());
+    };
+    let state = load_state(&dir)?;
+    validate_acl_holder_options(opts, state.real_user_sid.as_deref())?;
+    let mut table = load_acl_holders(&dir);
+    let steps = table.restore_stamps(&opts.sandbox_user_sid, opts.holder_pid);
+    save_acl_holders(&dir, &table)?;
+    Ok(steps.iter().map(RestoredStampStep::to_outcome).collect())
+}
+
+pub fn cmd_exec(opts: &ExecOptions) -> Result<i32, BackendError> {
+    let run = &opts.run;
+    reject_batch_script_program(&run.program).map_err(BackendError::validation)?;
+    if let Some(port) = run.proxy_port {
+        validate_proxy_port(port).map_err(BackendError::validation)?;
+    }
+    if let Some(ref guid) = run.sublayer_guid {
+        validate_guid(guid).map_err(BackendError::validation)?;
+    }
+    let explicit_http = match run.http_proxy.as_deref() {
+        Some(raw) => Some(validate_proxy_url(raw).map_err(BackendError::validation)?),
+        None => None,
+    };
+    let explicit_https = match run.https_proxy.as_deref() {
+        Some(raw) => Some(validate_proxy_url(raw).map_err(BackendError::validation)?),
+        None => None,
+    };
+    for (k, v) in &run.extra_env {
+        if k.is_empty()
+            || k.contains('=')
+            || k.contains('\0')
+            || k.contains('\r')
+            || k.contains('\n')
+            || v.contains('\0')
+        {
+            return Err(BackendError::validation(format!(
+                "Invalid environment override key '{k}'"
+            )));
+        }
+    }
+    let _cmdline =
+        build_windows_command_line(&run.program, &run.args).map_err(BackendError::validation)?;
+
+    let Some(dir) = test_state_dir() else {
+        if let Some(ref raw_cwd) = run.cwd {
+            sanitize_path(raw_cwd).map_err(BackendError::validation)?;
+        }
+        return Err(BackendError::runtime(
+            "Windows native sandbox exec requires native Windows",
+        ));
+    };
+    let validated_cwd = match run.cwd.as_deref() {
+        Some(raw_cwd) => {
+            let (_, clean) =
+                sanitize_test_harness_fs_path(raw_cwd, true).map_err(BackendError::validation)?;
+            Some(clean)
+        }
+        None => None,
+    };
+
+    let state = load_state(&dir)?;
+    if !state.provisioned {
+        return Err(BackendError::runtime(
+            "Sandbox user is not provisioned; run 'install' first",
+        ));
+    }
+    if state.wfp_state != "installed" {
+        return Err(BackendError::wfp(format!(
+            "WFP sandbox filters are not installed (state: '{}'); run 'install' first",
+            state.wfp_state
+        )));
+    }
+    if let Some(ref requested_guid) = run.sublayer_guid {
+        verify_persisted_wfp_for_cannot_read(state.sublayer_guid.as_deref(), requested_guid)?;
+    }
+    enforce_loopback_policy_match(run.allow_loopback, state.allow_loopback)?;
+    enforce_no_net_wfp_policy(
+        run.no_net,
+        run.allow_loopback,
+        state.proxy_port_range.is_some(),
+    )?;
+
+    let per_exec_holder = if !opts.deny_read.is_empty() || !opts.deny_write.is_empty() {
+        let sb_sid = state.effective_sandbox_sid().ok_or_else(|| {
+            BackendError::runtime("Sandbox user SID unavailable in test state")
+        })?;
+        let holder = AclHolderOptions {
+            holder_pid: std::process::id(),
+            sandbox_user_sid: sb_sid,
+        };
+        cmd_acl_stamp(
+            &holder,
+            &AclStampRequest {
+                deny_read: opts.deny_read.clone(),
+                deny_write: opts.deny_write.clone(),
+            },
+        )?;
+        Some(holder)
+    } else {
+        None
+    };
+
+    let exec_result = (|| -> Result<i32, BackendError> {
+        let mut cmd = Command::new(&run.program);
+        cmd.args(&run.args);
+        if let Some(ref cwd) = validated_cwd {
+            cmd.current_dir(cwd);
+        }
+        for (k, _) in std::env::vars() {
+            if is_sensitive_env_var(&k)
+                || ((!run.allow_loopback || run.no_net) && k.eq_ignore_ascii_case("NO_PROXY"))
+                || (run.no_net
+                    && (k.eq_ignore_ascii_case("HTTP_PROXY")
+                        || k.eq_ignore_ascii_case("HTTPS_PROXY")
+                        || k.eq_ignore_ascii_case("ALL_PROXY")))
+            {
+                cmd.env_remove(&k);
+            }
+        }
+        for (k, v) in &run.extra_env {
+            if k.eq_ignore_ascii_case("SRT_WIN_SANDBOX_PASSWORD") {
+                continue;
+            }
+            if (!run.allow_loopback || run.no_net) && k.eq_ignore_ascii_case("NO_PROXY") {
+                continue;
+            }
+            if run.no_net
+                && (k.eq_ignore_ascii_case("HTTP_PROXY")
+                    || k.eq_ignore_ascii_case("HTTPS_PROXY")
+                    || k.eq_ignore_ascii_case("ALL_PROXY"))
+            {
+                continue;
+            }
+            cmd.env(k, v);
+        }
+        let default_url = run
+            .proxy_port
+            .map(|port| format!("http://127.0.0.1:{port}"));
+        if !run.no_net {
+            if let Some(http) = explicit_http.or_else(|| default_url.clone()) {
+                cmd.env("HTTP_PROXY", &http);
+                cmd.env("http_proxy", &http);
+            }
+            if let Some(https) = explicit_https.or(default_url) {
+                cmd.env("HTTPS_PROXY", &https);
+                cmd.env("https_proxy", &https);
+            }
+        }
+        cmd.env("SRT_WIN_SANDBOXED", "1");
+        let status = cmd.status().map_err(|e| {
+            BackendError::runtime(format!("Failed to spawn '{}': {e}", run.program))
+        })?;
+        Ok(status.code().unwrap_or(1))
+    })();
+
+    if let Some(holder) = per_exec_holder {
+        let _ = cmd_acl_restore(&holder);
+    }
+
+    exec_result
 }

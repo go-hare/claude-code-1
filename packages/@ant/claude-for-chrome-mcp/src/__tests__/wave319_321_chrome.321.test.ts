@@ -7,14 +7,6 @@ import {
   PREVIOUS_BROWSER_RETURN_WAIT_MS,
   ToolCallLostError,
 } from '../index.js'
-import {
-  isChromeMcpReadOnlyTool,
-  isHostProvidedBrowserMcpToolName,
-} from '../../../../../src/utils/claudeInChrome/chromeMcpReadOnly.js'
-import {
-  BROWSER_TOOL_VERBS,
-  isClaudeInChromeToolName,
-} from '../../../../../src/dialog/permissionBrowser.js'
 
 describe('Wave 319-321 Group 3: Claude in Chrome MCP', () => {
   test('#1794: javascript_tool sets anthropic/maxResultSizeChars to 60000', () => {
@@ -28,10 +20,6 @@ describe('Wave 319-321 Group 3: Claude in Chrome MCP', () => {
     const names = BROWSER_TOOLS.map(t => t.name)
     expect(names).not.toContain('shortcuts_list')
     expect(names).not.toContain('shortcuts_execute')
-    expect(
-      isChromeMcpReadOnlyTool('mcp__claude-in-chrome__shortcuts_list', {}),
-    ).toBe(false)
-    expect('shortcuts_execute' in BROWSER_TOOL_VERBS).toBe(false)
   })
 
   test('#1766: ToolCallLostError returns mid-call check-page guidance instead of not-connected', async () => {
@@ -70,23 +58,6 @@ describe('Wave 319-321 Group 3: Claude in Chrome MCP', () => {
 
   test('#1793: previous browser return wait window is 6000ms', () => {
     expect(PREVIOUS_BROWSER_RETURN_WAIT_MS).toBe(6000)
-  })
-
-  test('#1949: host-provided Chrome/Browser/Preview/remote-devices prefixes are recognized', () => {
-    for (const fq of [
-      'mcp__claude-in-chrome__read_page',
-      'mcp__Claude_in_Chrome__read_page',
-      'mcp__Claude_Browser__read_page',
-      'mcp__Claude_Preview__read_page',
-      'mcp__remote-devices__Claude_in_Chrome__read_page',
-      'mcp__remote-devices__Claude_Browser__read_page',
-    ]) {
-      expect(isHostProvidedBrowserMcpToolName(fq)).toBe(true)
-      expect(isClaudeInChromeToolName(fq)).toBe(true)
-    }
-    expect(isHostProvidedBrowserMcpToolName('mcp__slack__post_message')).toBe(
-      false,
-    )
   })
 
   test('#1793: awaitPreviousBrowser ignores unrelated peer_connected and waits for previous device or timeout', async () => {

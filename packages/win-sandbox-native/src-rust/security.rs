@@ -12,6 +12,7 @@ pub const EXIT_USAGE: i32 = 2;
 pub const EXIT_VALIDATION: i32 = 3;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub const EXIT_UAC_CANCELLED: i32 = 10;
+pub const EXIT_INSTALL_CONFLICT: i32 = 13;
 pub const EXIT_WFP_ERROR: i32 = 19;
 
 const BLOCKED_SYSTEM_SIDS: &[&str] = &["S-1-5-18", "S-1-5-19", "S-1-5-20"];
@@ -330,6 +331,35 @@ pub fn validate_proxy_url(raw: &str) -> Result<String, String> {
     Ok(raw.to_string())
 }
 
+/// Detects `cmd.exe` invocations using `/s` + `/c` (or `/k`) where `cmd.exe` strips
+/// a single outer `"..."` pair verbatim without MSVCRT backslash-escaping.
+pub fn is_cmd_exe_slash_s_command(program: &str, args: &[String]) -> bool {
+    if args.len() < 3 {
+        return false;
+    }
+    let base = program
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(program)
+        .trim_end_matches(|c: char| c == '.' || c == ' ' || c == '\t');
+    if !base.eq_ignore_ascii_case("cmd") && !base.eq_ignore_ascii_case("cmd.exe") {
+        return false;
+    }
+    let flags = &args[..args.len() - 1];
+    if !flags.iter().all(|f| f.starts_with('/') || f.starts_with('-')) {
+        return false;
+    }
+    let has_slash_s = args[..args.len() - 2]
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case("/s") || f.eq_ignore_ascii_case("-s"));
+    let last_flag = &args[args.len() - 2];
+    let has_slash_c_or_k = last_flag.eq_ignore_ascii_case("/c")
+        || last_flag.eq_ignore_ascii_case("-c")
+        || last_flag.eq_ignore_ascii_case("/k")
+        || last_flag.eq_ignore_ascii_case("-k");
+    has_slash_s && has_slash_c_or_k
+}
+
 /// Builds a Win32 command line from `program` and `args`, enforcing NUL/CR/LF/ADS safety
 /// and the `CreateProcessW` 32,767 UTF-16 code-unit limit (including the terminating NUL).
 pub fn build_windows_command_line(program: &str, args: &[String]) -> Result<String, String> {
@@ -344,13 +374,28 @@ pub fn build_windows_command_line(program: &str, args: &[String]) -> Result<Stri
             "Program path '{program}' contains disallowed colon outside drive prefix"
         ));
     }
-    let mut cmdline = quote_windows_arg(program);
     for arg in args {
         if arg.contains('\0') || arg.contains('\r') || arg.contains('\n') {
             return Err("Command argument must not contain NUL, CR, or LF characters".to_string());
         }
+    }
+
+    let mut cmdline = quote_windows_arg(program);
+    if is_cmd_exe_slash_s_command(program, args) {
+        for flag in &args[..args.len() - 1] {
+            cmdline.push(' ');
+            cmdline.push_str(&quote_windows_arg(flag));
+        }
+        let command = &args[args.len() - 1];
         cmdline.push(' ');
-        cmdline.push_str(&quote_windows_arg(arg));
+        cmdline.push('"');
+        cmdline.push_str(command);
+        cmdline.push('"');
+    } else {
+        for arg in args {
+            cmdline.push(' ');
+            cmdline.push_str(&quote_windows_arg(arg));
+        }
     }
 
     let utf16_len = cmdline.encode_utf16().count();
@@ -557,6 +602,246 @@ pub fn validate_probe_target(target: &str) -> Result<(), String> {
         return Err(format!("Invalid probe target '{target}': port must be > 0"));
     }
     Ok(())
+}
+
+pub const MAX_X509_CERT_BYTES: usize = 65_536;
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut filtered = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        filtered.push(b);
+    }
+    if filtered.is_empty() || filtered.len() % 4 != 0 {
+        return Err("Invalid base64 certificate length".to_string());
+    }
+    let val_of = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("Invalid base64 character 0x{b:02x}")),
+        }
+    };
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    for (chunk_idx, chunk) in filtered.chunks_exact(4).enumerate() {
+        let is_last = (chunk_idx + 1) * 4 == filtered.len();
+        let pad = if chunk[3] == b'=' {
+            if !is_last {
+                return Err("Unexpected '=' padding before end of base64 block".to_string());
+            }
+            if chunk[2] == b'=' {
+                2
+            } else {
+                1
+            }
+        } else if chunk[2] == b'=' {
+            return Err("Invalid base64 '=' padding".to_string());
+        } else {
+            0
+        };
+        let a = val_of(chunk[0])?;
+        let b = val_of(chunk[1])?;
+        let c = if pad >= 2 { 0 } else { val_of(chunk[2])? };
+        let d = if pad >= 1 { 0 } else { val_of(chunk[3])? };
+        out.push((a << 2) | (b >> 4));
+        if pad < 2 {
+            out.push((b << 4) | (c >> 2));
+        }
+        if pad < 1 {
+            out.push((c << 6) | d);
+        }
+    }
+    Ok(out)
+}
+
+fn encode_base64_pem_cert(der: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+    for chunk in der.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        b64.push(TABLE[(b0 >> 2) as usize] as char);
+        b64.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            b64.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+        if chunk.len() > 2 {
+            b64.push(TABLE[(b2 & 0x3F) as usize] as char);
+        } else {
+            b64.push('=');
+        }
+    }
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    let bytes = b64.as_bytes();
+    for line in bytes.chunks(64) {
+        if let Ok(s) = std::str::from_utf8(line) {
+            pem.push_str(s);
+            pem.push('\n');
+        }
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+fn read_der_tlv(buf: &[u8], offset: usize) -> Result<(u8, usize, usize, usize), String> {
+    if offset + 2 > buf.len() {
+        return Err("Truncated ASN.1 DER element".to_string());
+    }
+    let tag = buf[offset];
+    let len_byte = buf[offset + 1];
+    let (header_len, content_len) = if (len_byte & 0x80) == 0 {
+        (2usize, len_byte as usize)
+    } else {
+        let count = (len_byte & 0x7F) as usize;
+        if count == 0 || count > 4 || offset + 2 + count > buf.len() {
+            return Err("Invalid ASN.1 DER length encoding".to_string());
+        }
+        let mut len = 0usize;
+        for &b in &buf[offset + 2..offset + 2 + count] {
+            len = (len << 8) | (b as usize);
+        }
+        (2 + count, len)
+    };
+    let next = offset
+        .checked_add(header_len)
+        .and_then(|v| v.checked_add(content_len))
+        .ok_or_else(|| "ASN.1 DER length overflow".to_string())?;
+    if next > buf.len() {
+        return Err("ASN.1 DER element exceeds certificate length".to_string());
+    }
+    Ok((tag, offset + header_len, content_len, next))
+}
+
+fn validate_x509_der_structure(der: &[u8]) -> Result<(), String> {
+    let (outer_tag, outer_body, outer_len, outer_end) = read_der_tlv(der, 0)?;
+    if outer_tag != 0x30 || outer_len == 0 || outer_end != der.len() {
+        return Err("Invalid X.509 DER outer Certificate SEQUENCE".to_string());
+    }
+    let inner = &der[outer_body..outer_end];
+    let (tbs_tag, _, tbs_len, sig_alg_off) = read_der_tlv(inner, 0)?;
+    if tbs_tag != 0x30 || tbs_len == 0 {
+        return Err("Invalid X.509 DER TBSCertificate SEQUENCE".to_string());
+    }
+    let (alg_tag, _, alg_len, sig_val_off) = read_der_tlv(inner, sig_alg_off)?;
+    if alg_tag != 0x30 || alg_len == 0 {
+        return Err("Invalid X.509 DER signatureAlgorithm SEQUENCE".to_string());
+    }
+    let (sig_tag, sig_body, sig_len, end_off) = read_der_tlv(inner, sig_val_off)?;
+    if sig_tag != 0x03 || sig_len < 2 || end_off != inner.len() || inner[sig_body] > 7 {
+        return Err("Invalid X.509 DER signatureValue BIT STRING".to_string());
+    }
+    Ok(())
+}
+
+/// Computes FIPS 180-4 SHA-1 uppercase hex digest matching `X509Certificate.fingerprint`
+/// and PowerShell `Cert:\CurrentUser\Root` thumbprints.
+fn sha1_uppercase_hex(data: &[u8]) -> String {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    format!("{h0:08X}{h1:08X}{h2:08X}{h3:08X}{h4:08X}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedX509Certificate {
+    pub sha1_thumb_upper: String,
+    pub canonical_pem: String,
+    pub der: Vec<u8>,
+}
+
+pub fn parse_and_fingerprint_x509_cert(raw_bytes: &[u8]) -> Result<ParsedX509Certificate, String> {
+    if raw_bytes.is_empty() {
+        return Err("Certificate file is empty".to_string());
+    }
+    if raw_bytes.len() > MAX_X509_CERT_BYTES {
+        return Err(format!(
+            "Certificate file exceeds maximum size of {MAX_X509_CERT_BYTES} bytes"
+        ));
+    }
+    let der = if let Ok(text) = std::str::from_utf8(raw_bytes) {
+        const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+        const END: &str = "-----END CERTIFICATE-----";
+        if let Some(start_idx) = text.find(BEGIN) {
+            let after_begin = &text[start_idx + BEGIN.len()..];
+            let Some(end_rel) = after_begin.find(END) else {
+                return Err("PEM certificate is missing '-----END CERTIFICATE-----'".to_string());
+            };
+            decode_base64(&after_begin[..end_rel])?
+        } else if raw_bytes.first() == Some(&0x30) {
+            raw_bytes.to_vec()
+        } else {
+            return Err("File is not a valid PEM or DER X.509 certificate".to_string());
+        }
+    } else if raw_bytes.first() == Some(&0x30) {
+        raw_bytes.to_vec()
+    } else {
+        return Err("File is not a valid PEM or DER X.509 certificate".to_string());
+    };
+
+    validate_x509_der_structure(&der)?;
+    let sha1_thumb_upper = sha1_uppercase_hex(&der);
+    let canonical_pem = encode_base64_pem_cert(&der);
+    Ok(ParsedX509Certificate {
+        sha1_thumb_upper,
+        canonical_pem,
+        der,
+    })
 }
 
 #[cfg(test)]
@@ -798,5 +1083,70 @@ mod tests {
         assert!(reject_batch_script_program(r"C:\scripts\run.bat::$DATA").is_err());
         assert!(reject_batch_script_program("evil.exe:stream").is_err());
         assert!(reject_batch_script_program("cmd.exe\r\nevil").is_err());
+    }
+
+    #[test]
+    fn quotes_cmd_exe_slash_s_slash_c_with_outer_quotes_without_msvcrt_escaping() {
+        let git_cmd = r#""C:\Program Files\Git\bin\git.exe" status"#.to_string();
+        let line = build_windows_command_line(
+            "cmd.exe",
+            &[
+                "/d".to_string(),
+                "/s".to_string(),
+                "/c".to_string(),
+                git_cmd.clone(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            line,
+            r#"cmd.exe /d /s /c ""C:\Program Files\Git\bin\git.exe" status""#
+        );
+
+        let full_cmd_path = r"C:\Windows\System32\cmd.exe";
+        let trailing_bs = r#"echo "hello" & dir C:\foo\"#.to_string();
+        let line2 = build_windows_command_line(
+            full_cmd_path,
+            &["/S".to_string(), "/C".to_string(), trailing_bs],
+        )
+        .unwrap();
+        assert_eq!(
+            line2,
+            r#"C:\Windows\System32\cmd.exe /S /C "echo "hello" & dir C:\foo\""#
+        );
+
+        let without_s = build_windows_command_line(
+            "cmd.exe",
+            &["/c".to_string(), r#"echo "hi""#.to_string()],
+        )
+        .unwrap();
+        assert_eq!(without_s, r#"cmd.exe /c "echo \"hi\"""#);
+    }
+
+    #[test]
+    fn parses_x509_cert_and_computes_sha1_uppercase_thumbprint() {
+        assert_eq!(
+            sha1_uppercase_hex(b"abc"),
+            "A9993E364706816ABA3E25717850C26C9CD0D89D"
+        );
+        // Minimal valid ASN.1 DER Certificate SEQUENCE { SEQUENCE{0x02,0x01,0x01}, SEQUENCE{0x05,0x00}, BIT STRING{0x00,0xAA} }
+        let minimal_der: &[u8] = &[
+            0x30, 0x0D, 0x30, 0x03, 0x02, 0x01, 0x01, 0x30, 0x02, 0x05, 0x00, 0x03, 0x02, 0x00,
+            0xAA,
+        ];
+        let pem = encode_base64_pem_cert(minimal_der);
+        let parsed_from_pem = parse_and_fingerprint_x509_cert(pem.as_bytes()).unwrap();
+        let parsed_from_der = parse_and_fingerprint_x509_cert(minimal_der).unwrap();
+        assert_eq!(parsed_from_pem.der, minimal_der);
+        assert_eq!(parsed_from_pem.canonical_pem, pem);
+        assert_eq!(
+            parsed_from_pem.sha1_thumb_upper,
+            parsed_from_der.sha1_thumb_upper
+        );
+        assert_eq!(parsed_from_pem.sha1_thumb_upper.len(), 40);
+
+        assert!(parse_and_fingerprint_x509_cert(b"").is_err());
+        assert!(parse_and_fingerprint_x509_cert(b"not a certificate").is_err());
+        assert!(parse_and_fingerprint_x509_cert(&[0x30, 0x02, 0x05, 0x00]).is_err());
     }
 }

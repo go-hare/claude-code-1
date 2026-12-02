@@ -5,6 +5,11 @@
  */
 
 import { spawnSync } from 'node:child_process'
+import {
+  assertNoControlChars,
+  escapePowerShellSingleQuoted,
+  psUtf8StringExpr,
+} from './shared.js'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -45,9 +50,10 @@ export interface AppendTextOptions {
 const COM_WORD_MAX_BUFFER = 32 * 1024 * 1024
 
 function runPs(script: string): string {
+  const encoded = Buffer.from(script, 'utf16le').toString('base64')
   const result = spawnSync(
     'powershell',
-    ['-NoProfile', '-NonInteractive', '-Command', script],
+    ['-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
     {
       stdio: ['ignore', 'pipe', 'pipe'],
       maxBuffer: COM_WORD_MAX_BUFFER,
@@ -67,9 +73,28 @@ function parseJsonOutput<T>(raw: string, fallback: T): T {
   }
 }
 
-/** Escape a string for safe embedding inside a PowerShell single-quoted string. */
+/** Escape a string for safe embedding inside a PowerShell single-quoted string (ASCII + Unicode \u2018-\u201b). */
 function psEscape(s: string): string {
-  return s.replace(/'/g, "''")
+  return escapePowerShellSingleQuoted(s)
+}
+
+/** Encode a file path as a runtime UTF-8 Base64 PowerShell expression after rejecting control chars. */
+function psPathExpr(filePath: string, label: string = 'File path'): string {
+  return psUtf8StringExpr(assertNoControlChars(filePath, label))
+}
+
+function assertFiniteInt(value: number, label: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new Error(`${label} must be a finite integer`)
+  }
+  return value
+}
+
+function assertFiniteNum(value: number, label: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`${label} must be a finite number`)
+  }
+  return value
 }
 
 // ---------------------------------------------------------------------------
@@ -83,7 +108,7 @@ function psEscape(s: string): string {
  */
 function wrapWordScript(body: string, openPath?: string): string {
   const openCmd = openPath
-    ? `$doc = $word.Documents.Open('${psEscape(openPath)}')`
+    ? `$openPath = ${psPathExpr(openPath)}\n    $doc = $word.Documents.Open($openPath)`
     : '$doc = $word.Documents.Add()'
 
   return `
@@ -106,12 +131,14 @@ try {
  * After body runs, $doc.Save() is called automatically.
  */
 function wrapWordScriptWithSave(body: string, openPath: string): string {
+  const openPathExpr = psPathExpr(openPath)
   return `
 $word = New-Object -ComObject Word.Application
 $word.Visible = $false
 $word.DisplayAlerts = 0
 try {
-    $doc = $word.Documents.Open('${psEscape(openPath)}')
+    $openPath = ${openPathExpr}
+    $doc = $word.Documents.Open($openPath)
     ${body}
     $doc.Save()
     Write-Output '{"ok":true}'
@@ -209,11 +236,11 @@ export async function readText(filePath: string): Promise<string> {
 // 3. appendText
 // ---------------------------------------------------------------------------
 
-export async function appendText(
+function buildAppendTextScript(
   filePath: string,
   text: string,
   opts?: AppendTextOptions,
-): Promise<boolean> {
+): string {
   const fontSetup = opts
     ? [
         opts.bold !== undefined
@@ -222,8 +249,12 @@ export async function appendText(
         opts.italic !== undefined
           ? `$sel.Font.Italic = ${opts.italic ? '-1' : '0'}`
           : '',
-        opts.fontSize !== undefined ? `$sel.Font.Size = ${opts.fontSize}` : '',
-        opts.fontName ? `$sel.Font.Name = '${psEscape(opts.fontName)}'` : '',
+        opts.fontSize !== undefined
+          ? `$sel.Font.Size = ${assertFiniteNum(opts.fontSize, 'fontSize')}`
+          : '',
+        opts.fontName
+          ? `$sel.Font.Name = ${psPathExpr(opts.fontName, 'fontName')}`
+          : '',
       ]
         .filter(Boolean)
         .join('\n    ')
@@ -233,10 +264,19 @@ export async function appendText(
     $sel = $word.Selection
     $sel.EndKey(6) | Out-Null
     ${fontSetup}
-    $sel.TypeText('${psEscape(text)}')
+    $appendText = ${psUtf8StringExpr(text)}
+    $sel.TypeText($appendText)
 `
 
-  const script = wrapWordScriptWithSave(body, filePath)
+  return wrapWordScriptWithSave(body, filePath)
+}
+
+export async function appendText(
+  filePath: string,
+  text: string,
+  opts?: AppendTextOptions,
+): Promise<boolean> {
+  const script = buildAppendTextScript(filePath, text, opts)
   const raw = runPs(script)
   return parseJsonOutput<{ ok: boolean }>(raw, { ok: false }).ok
 }
@@ -245,15 +285,25 @@ export async function appendText(
 // 4. insertText
 // ---------------------------------------------------------------------------
 
+function buildInsertTextScript(
+  filePath: string,
+  paraIndex: number,
+  text: string,
+): string {
+  const safeParaIndex = assertFiniteInt(paraIndex, 'paraIndex')
+  const body = `
+    $insertText = ${psUtf8StringExpr(text)}
+    $doc.Paragraphs.Item(${safeParaIndex}).Range.InsertBefore($insertText)
+`
+  return wrapWordScriptWithSave(body, filePath)
+}
+
 export async function insertText(
   filePath: string,
   paraIndex: number,
   text: string,
 ): Promise<boolean> {
-  const body = `
-    $doc.Paragraphs.Item(${paraIndex}).Range.InsertBefore('${psEscape(text)}')
-`
-  const script = wrapWordScriptWithSave(body, filePath)
+  const script = buildInsertTextScript(filePath, paraIndex, text)
   const raw = runPs(script)
   return parseJsonOutput<{ ok: boolean }>(raw, { ok: false }).ok
 }
@@ -262,14 +312,17 @@ export async function insertText(
 // 5. findReplace
 // ---------------------------------------------------------------------------
 
-export async function findReplace(
+function buildFindReplaceScript(
   filePath: string,
   find: string,
   replace: string,
   replaceAll?: boolean,
-): Promise<number> {
+): string {
   // wdReplaceAll=2, wdReplaceOne=1
   const replaceConst = replaceAll !== false ? 2 : 1
+  const openPathExpr = psPathExpr(filePath)
+  const findExpr = psUtf8StringExpr(find)
+  const replaceExpr = psUtf8StringExpr(replace)
 
   const body = `
     $content = $doc.Content
@@ -277,10 +330,13 @@ export async function findReplace(
     $findObj.ClearFormatting()
     $findObj.Replacement.ClearFormatting()
 
+    $findText = ${findExpr}
+    $replaceText = ${replaceExpr}
+
     # Count replacements by iterating
     $count = 0
-    $findObj.Text = '${psEscape(find)}'
-    $findObj.Replacement.Text = '${psEscape(replace)}'
+    $findObj.Text = $findText
+    $findObj.Replacement.Text = $replaceText
     $findObj.Forward = $true
     $findObj.Wrap = 0
     $findObj.Format = $false
@@ -291,21 +347,22 @@ export async function findReplace(
     if (${replaceConst} -eq 2) {
         # Count occurrences first using a clone of content
         $range2 = $doc.Content.Duplicate
-        while ($range2.Find.Execute('${psEscape(find)}')) { $count++ }
+        while ($range2.Find.Execute($findText)) { $count++ }
         # Now do the actual replace
-        $findObj.Execute('${psEscape(find)}', $false, $false, $false, $false, $false, $true, 0, $false, '${psEscape(replace)}', 2)
+        $findObj.Execute($findText, $false, $false, $false, $false, $false, $true, 0, $false, $replaceText, 2)
     } else {
-        $found = $findObj.Execute('${psEscape(find)}', $false, $false, $false, $false, $false, $true, 0, $false, '${psEscape(replace)}', 1)
+        $found = $findObj.Execute($findText, $false, $false, $false, $false, $false, $true, 0, $false, $replaceText, 1)
         if ($found) { $count = 1 }
     }
 `
 
-  const script = `
+  return `
 $word = New-Object -ComObject Word.Application
 $word.Visible = $false
 $word.DisplayAlerts = 0
 try {
-    $doc = $word.Documents.Open('${psEscape(filePath)}')
+    $openPath = ${openPathExpr}
+    $doc = $word.Documents.Open($openPath)
     ${body}
     $doc.Save()
     Write-Output ('{"count":' + $count + '}')
@@ -317,7 +374,15 @@ try {
     if ($word -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($word) | Out-Null }
 }
 `
+}
 
+export async function findReplace(
+  filePath: string,
+  find: string,
+  replace: string,
+  replaceAll?: boolean,
+): Promise<number> {
+  const script = buildFindReplaceScript(filePath, find, replace, replaceAll)
   const raw = runPs(script)
   return parseJsonOutput<{ count: number }>(raw, { count: 0 }).count
 }
@@ -326,21 +391,26 @@ try {
 // 6. insertTable
 // ---------------------------------------------------------------------------
 
-export async function insertTable(
+function buildInsertTableScript(
   filePath: string,
   rows: number,
   cols: number,
   data: string[][],
-): Promise<boolean> {
-  // Build PowerShell array literal for the data
+): string {
+  const safeRows = assertFiniteInt(rows, 'rows')
+  const safeCols = assertFiniteInt(cols, 'cols')
+  // Build PowerShell array literal for the data using Base64-decoded UTF-8 strings
   const psData = data
-    .map(row => ',@(' + row.map(cell => `'${psEscape(cell)}'`).join(',') + ')')
+    .map(
+      row =>
+        ',@(' + row.map(cell => `(${psUtf8StringExpr(cell)})`).join(',') + ')',
+    )
     .join('\n    ')
 
   const body = `
     $sel = $word.Selection
     $sel.EndKey(6) | Out-Null
-    $table = $doc.Tables.Add($sel.Range, ${rows}, ${cols})
+    $table = $doc.Tables.Add($sel.Range, ${safeRows}, ${safeCols})
     $data = @(${psData})
     for ($r = 0; $r -lt $data.Count; $r++) {
         for ($c = 0; $c -lt $data[$r].Count; $c++) {
@@ -349,7 +419,16 @@ export async function insertTable(
     }
 `
 
-  const script = wrapWordScriptWithSave(body, filePath)
+  return wrapWordScriptWithSave(body, filePath)
+}
+
+export async function insertTable(
+  filePath: string,
+  rows: number,
+  cols: number,
+  data: string[][],
+): Promise<boolean> {
+  const script = buildInsertTableScript(filePath, rows, cols, data)
   const raw = runPs(script)
   return parseJsonOutput<{ ok: boolean }>(raw, { ok: false }).ok
 }
@@ -358,24 +437,22 @@ export async function insertTable(
 // 7. saveWord
 // ---------------------------------------------------------------------------
 
-export async function saveWord(
-  filePath: string,
-  savePath?: string,
-): Promise<boolean> {
+function buildSaveWordScript(filePath: string, savePath?: string): string {
   if (!savePath || savePath === filePath) {
-    const script = wrapWordScriptWithSave('', filePath)
-    const raw = runPs(script)
-    return parseJsonOutput<{ ok: boolean }>(raw, { ok: false }).ok
+    return wrapWordScriptWithSave('', filePath)
   }
 
-  const body = `$doc.SaveAs('${psEscape(savePath)}')`
-  const script = `
+  const openPathExpr = psPathExpr(filePath)
+  const savePathExpr = psPathExpr(savePath, 'savePath')
+  return `
 $word = New-Object -ComObject Word.Application
 $word.Visible = $false
 $word.DisplayAlerts = 0
 try {
-    $doc = $word.Documents.Open('${psEscape(filePath)}')
-    ${body}
+    $openPath = ${openPathExpr}
+    $savePath = ${savePathExpr}
+    $doc = $word.Documents.Open($openPath)
+    $doc.SaveAs($savePath)
     Write-Output '{"ok":true}'
 } catch {
     Write-Output ('{"ok":false,"error":"' + ($_.Exception.Message -replace '"','\\"') + '"}')
@@ -385,6 +462,13 @@ try {
     if ($word -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($word) | Out-Null }
 }
 `
+}
+
+export async function saveWord(
+  filePath: string,
+  savePath?: string,
+): Promise<boolean> {
+  const script = buildSaveWordScript(filePath, savePath)
   const raw = runPs(script)
   return parseJsonOutput<{ ok: boolean }>(raw, { ok: false }).ok
 }
@@ -393,20 +477,19 @@ try {
 // 8. saveAsPdf
 // ---------------------------------------------------------------------------
 
-export async function saveAsPdf(
-  filePath: string,
-  pdfPath: string,
-): Promise<boolean> {
+function buildSaveAsPdfScript(filePath: string, pdfPath: string): string {
+  const openPathExpr = psPathExpr(filePath)
+  const pdfPathExpr = psPathExpr(pdfPath, 'pdfPath')
   // wdFormatPDF = 17
-  const body = `$doc.SaveAs2('${psEscape(pdfPath)}', 17)`
-
-  const script = `
+  return `
 $word = New-Object -ComObject Word.Application
 $word.Visible = $false
 $word.DisplayAlerts = 0
 try {
-    $doc = $word.Documents.Open('${psEscape(filePath)}')
-    ${body}
+    $openPath = ${openPathExpr}
+    $pdfPath = ${pdfPathExpr}
+    $doc = $word.Documents.Open($openPath)
+    $doc.SaveAs2($pdfPath, 17)
     Write-Output '{"ok":true}'
 } catch {
     Write-Output ('{"ok":false,"error":"' + ($_.Exception.Message -replace '"','\\"') + '"}')
@@ -416,6 +499,13 @@ try {
     if ($word -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($word) | Out-Null }
 }
 `
+}
+
+export async function saveAsPdf(
+  filePath: string,
+  pdfPath: string,
+): Promise<boolean> {
+  const script = buildSaveAsPdfScript(filePath, pdfPath)
   const raw = runPs(script)
   return parseJsonOutput<{ ok: boolean }>(raw, { ok: false }).ok
 }
@@ -424,14 +514,16 @@ try {
 // 9. createWord
 // ---------------------------------------------------------------------------
 
-export async function createWord(savePath: string): Promise<boolean> {
-  const script = `
+function buildCreateWordScript(savePath: string): string {
+  const savePathExpr = psPathExpr(savePath, 'savePath')
+  return `
 $word = New-Object -ComObject Word.Application
 $word.Visible = $false
 $word.DisplayAlerts = 0
 try {
+    $savePath = ${savePathExpr}
     $doc = $word.Documents.Add()
-    $doc.SaveAs('${psEscape(savePath)}')
+    $doc.SaveAs($savePath)
     Write-Output '{"ok":true}'
 } catch {
     Write-Output ('{"ok":false,"error":"' + ($_.Exception.Message -replace '"','\\"') + '"}')
@@ -441,6 +533,10 @@ try {
     if ($word -ne $null) { [System.Runtime.InteropServices.Marshal]::ReleaseComObject($word) | Out-Null }
 }
 `
+}
+
+export async function createWord(savePath: string): Promise<boolean> {
+  const script = buildCreateWordScript(savePath)
   const raw = runPs(script)
   return parseJsonOutput<{ ok: boolean }>(raw, { ok: false }).ok
 }
@@ -454,4 +550,17 @@ try {
  */
 export function closeWord(_filePath: string): void {
   // No-op: each function manages its own Word lifecycle
+}
+
+export const _test = {
+  psEscape,
+  wrapWordScript,
+  wrapWordScriptWithSave,
+  buildAppendTextScript,
+  buildInsertTextScript,
+  buildFindReplaceScript,
+  buildInsertTableScript,
+  buildSaveWordScript,
+  buildSaveAsPdfScript,
+  buildCreateWordScript,
 }

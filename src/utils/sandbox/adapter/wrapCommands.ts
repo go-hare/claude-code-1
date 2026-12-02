@@ -30,7 +30,9 @@ import {
   ensureDefaultWindowsSandboxNativeProvider,
   getWindowsSandboxNativeProvider,
   isWindowsBackendUnset,
+  isWindowsCmdExeSlashS,
   isWindowsCommandLineTooLong,
+  resolveWindowsBackendChoice,
   WINDOWS_BACKEND_UNSET_MESSAGE,
   WindowsSandboxError,
   windowsArgvTooLongError,
@@ -321,6 +323,104 @@ function quoteWindowsCommandArg(arg: string): string {
   return out
 }
 
+// cmd.exe /s /c strips only the outer quote pair and does not unescape MSVCRT `\"`.
+function formatWindowsWrappedCommandLine(argv: readonly string[]): string {
+  const dashDashIdx = argv.indexOf('--')
+  const cmdStart = dashDashIdx >= 0 ? dashDashIdx + 1 : 0
+  if (
+    cmdStart < argv.length &&
+    isWindowsCmdExeSlashS(argv[cmdStart]!, argv.slice(cmdStart + 1))
+  ) {
+    const prefix = argv.slice(0, -1).map(quoteWindowsCommandArg)
+    const cmdPayload = argv[argv.length - 1]!
+    return [...prefix, `"${cmdPayload}"`].join(' ')
+  }
+  return argv.map(quoteWindowsCommandArg).join(' ')
+}
+
+function prepareWindowsRuntimeExecCall(
+  command: string,
+  binShell: string | undefined,
+  customConfig: Partial<SandboxRuntimeConfig> | undefined,
+  effectiveCustomConfig: Partial<SandboxRuntimeConfig> | undefined,
+): {
+  command: string
+  binShell: string | { exe: string; args: string[] } | undefined
+  customConfig: Partial<SandboxRuntimeConfig> | undefined
+} {
+  let execCommand = command
+  let execBinShell: string | { exe: string; args: string[] } | undefined =
+    binShell
+  if (/[\r\n]/.test(command)) {
+    const systemRoot = process.env.SystemRoot ?? 'C:\\Windows'
+    const defaultPsExe = win32Path.join(
+      systemRoot,
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe',
+    )
+    if (binShell === undefined) {
+      execCommand = Buffer.from(command, 'utf16le').toString('base64')
+      execBinShell = {
+        exe: defaultPsExe,
+        args: ['-NoProfile', '-NonInteractive', '-EncodedCommand'],
+      }
+    } else {
+      const lowerShell = binShell.toLowerCase()
+      if (lowerShell.endsWith('cmd.exe') || lowerShell === 'cmd') {
+        throw new WindowsSandboxError(
+          'wrap_unsupported',
+          'Multi-line commands cannot be passed to cmd.exe under Windows sandbox (CR/LF rejected by srt-win); use PowerShell or bash.',
+          'exec',
+        )
+      }
+      if (lowerShell.includes('pwsh') || lowerShell.includes('powershell')) {
+        const psExe = win32Path.isAbsolute(binShell)
+          ? binShell
+          : lowerShell.startsWith('pwsh')
+            ? win32Path.join(
+                process.env.ProgramFiles ?? 'C:\\Program Files',
+                'PowerShell',
+                '7',
+                'pwsh.exe',
+              )
+            : defaultPsExe
+        execCommand = Buffer.from(command, 'utf16le').toString('base64')
+        execBinShell = {
+          exe: psExe,
+          args: ['-NoProfile', '-NonInteractive', '-EncodedCommand'],
+        }
+      } else {
+        const encoded = Buffer.from(command, 'utf8').toString('base64')
+        execCommand = `eval "$(printf '%s' '${encoded}' | base64 -d)"`
+      }
+    }
+  }
+
+  let execCustomConfig = effectiveCustomConfig
+  if (
+    customConfig?.filesystem?.allowRead === undefined &&
+    customConfig?.filesystem?.allowWrite === undefined &&
+    effectiveCustomConfig?.filesystem
+  ) {
+    const {
+      allowRead: _allowRead,
+      allowWrite: _allowWrite,
+      ...restFs
+    } = effectiveCustomConfig.filesystem
+    execCustomConfig = {
+      ...effectiveCustomConfig,
+      filesystem: restFs as SandboxRuntimeConfig['filesystem'],
+    }
+  }
+  return {
+    command: execCommand,
+    binShell: execBinShell,
+    customConfig: execCustomConfig,
+  }
+}
+
 function buildWindowsNativeWrapArgv(
   command: string,
   binShell?: string,
@@ -347,6 +447,10 @@ function buildWindowsNativeWrapArgv(
   const proxyPort = BaseSandboxManager.getProxyPort?.()
   if (typeof proxyPort === 'number' && proxyPort >= 1024) {
     args.push('--proxy-port', String(proxyPort))
+  } else {
+    // M5: when no proxy port is active/allowed, pass --no-net explicitly so
+    // srt-win strips proxy env vars and enforces no-network WFP policy.
+    args.push('--no-net')
   }
   if (!areWindowsLocalConnectionsOn()) {
     args.push('--no-allow-loopback')
@@ -919,6 +1023,17 @@ export async function wrapWithSandboxArgv(
         ? convertToSandboxRuntimeConfig(getSettings_DEPRECATED())
         : undefined)
 
+    const winBackend = resolveWindowsBackendChoice().backend
+    const configuredSrtWinPath =
+      customConfig?.windows?.srtWin?.path ??
+      BaseSandboxManager.getConfig?.()?.windows?.srtWin?.path
+    const useRuntimeWindowsExec =
+      process.platform === 'win32' &&
+      isSandboxingEnabled() &&
+      winBackend === 'sandboxuser' &&
+      Boolean(configuredSrtWinPath) &&
+      typeof BaseSandboxManager.wrapWithSandboxArgv === 'function'
+
     if (isSandboxingEnabled()) {
       const baseFs =
         activeConfigAfterPreflight?.filesystem ??
@@ -931,7 +1046,10 @@ export async function wrapWithSandboxArgv(
         const provider =
           getWindowsSandboxNativeProvider() ??
           ensureDefaultWindowsSandboxNativeProvider()
-        if (provider?.applyDenies) {
+        if (
+          provider?.applyDenies &&
+          !(useRuntimeWindowsExec && provider.kind === 'srt-win')
+        ) {
           // P0-3 & S3: Normalize/filter relative paths, POSIX-only paths, and
           // raw wildcards before invoking srt-win (EXIT_VALIDATION=3), failing
           // closed to enclosing static prefix directories for outside-cwd or
@@ -954,14 +1072,17 @@ export async function wrapWithSandboxArgv(
       }
     }
 
-    if (
-      process.platform === 'win32' &&
-      typeof BaseSandboxManager.wrapWithSandboxArgv === 'function'
-    ) {
-      return BaseSandboxManager.wrapWithSandboxArgv(
+    if (useRuntimeWindowsExec) {
+      const prepared = prepareWindowsRuntimeExecCall(
         command,
         binShell,
+        customConfig,
         effectiveCustomConfig,
+      )
+      return BaseSandboxManager.wrapWithSandboxArgv(
+        prepared.command,
+        prepared.binShell,
+        prepared.customConfig,
         abortSignal,
         effectiveCwd,
       )
@@ -1016,7 +1137,7 @@ export async function wrapWithSandbox(
       getCwd(),
       wrapOptions,
     )
-    return argv.map(quoteWindowsCommandArg).join(' ')
+    return formatWindowsWrappedCommandLine(argv)
   }
 
   let hostScopedConfig: SandboxRuntimeConfig | undefined

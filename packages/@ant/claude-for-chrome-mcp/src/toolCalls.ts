@@ -8,7 +8,7 @@ import { basename, extname, resolve as pathResolve } from 'path'
 
 import type { CallToolResult } from '@modelcontextprotocol/server'
 import { NoExtensionConnectedError, ToolCallLostError } from './bridgeClient.js'
-import { BRIDGE_ONLY_BROWSER_TOOLS } from './browserTools.js'
+import { BRIDGE_ONLY_BROWSER_TOOLS, BROWSER_TOOLS } from './browserTools.js'
 import { SocketConnectionError } from './mcpSocketClient.js'
 import type {
   ChromeExtensionInfo,
@@ -21,6 +21,8 @@ import { toLoggerDetail } from './types.js'
 
 /** densable Fps — combined file_upload size cap (10 MB). */
 const FILE_UPLOAD_MAX_BYTES = 10 * 1024 * 1024
+
+const ALLOWED_BROWSER_TOOL_NAMES = new Set(BROWSER_TOOLS.map(t => t.name))
 
 const MIME_BY_EXT: Record<string, string> = {
   '.pdf': 'application/pdf',
@@ -60,9 +62,29 @@ export const handleToolCall = async (
   args: Record<string, unknown>,
   permissionOverrides?: PermissionOverrides,
 ): Promise<CallToolResult> => {
-  // Handle permission mode changes locally (not forwarded to extension)
+  if (context.isDisabled?.()) {
+    return {
+      content: [
+        { type: 'text', text: 'Claude in Chrome integration is disabled.' },
+      ],
+      isError: true,
+    }
+  }
+
+  // Handle permission mode changes locally (not forwarded to extension).
+  // Strictly gated to trusted host callers with matching permissionOverrides —
+  // never callable unguarded or used to escalate to skip_all_permission_checks.
   if (name === 'set_permission_mode') {
-    return handleSetPermissionMode(socketClient, args)
+    return handleSetPermissionMode(socketClient, args, permissionOverrides)
+  }
+
+  if (!ALLOWED_BROWSER_TOOL_NAMES.has(name)) {
+    return {
+      content: [
+        { type: 'text', text: `Unknown or disallowed tool "${name}".` },
+      ],
+      isError: true,
+    }
   }
 
   // Handle switch_browser outside the normal tool call flow (manages its own connection)
@@ -280,6 +302,17 @@ export async function prepareToolArgsForChrome(
       if (BRIDGE_ONLY_BROWSER_TOOLS.has(normalized)) {
         return {
           error: `browser_batch cannot include "${actionName}" (switch_browser / list_connected_browsers / select_browser are top-level only, not batchable).`,
+        }
+      }
+      if (normalized === 'set_permission_mode') {
+        return {
+          error:
+            'browser_batch cannot include "set_permission_mode" (permission mode is controlled exclusively by the host).',
+        }
+      }
+      if (!ALLOWED_BROWSER_TOOL_NAMES.has(actionName)) {
+        return {
+          error: `browser_batch sub-action name "${actionName}" is not an allowed browser tool.`,
         }
       }
       if (actionName !== 'file_upload') {
@@ -676,28 +709,88 @@ function handleToolCallDisconnected(
 /**
  * Handle set_permission_mode tool call locally.
  * This is security-sensitive as it controls whether permission prompts are shown.
+ *
+ * Only trusted host callers passing authoritative `permissionOverrides` may
+ * invoke this helper, and escalating to `skip_all_permission_checks` is
+ * rejected unless the host's `permissionOverrides` already grants it.
  */
 async function handleSetPermissionMode(
   socketClient: SocketClient,
   args: Record<string, unknown>,
+  permissionOverrides?: PermissionOverrides,
 ): Promise<CallToolResult> {
-  // Validate permission mode at runtime
-  const validModes = [
+  if (!permissionOverrides) {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: 'Tool "set_permission_mode" cannot be called without host-verified permissionOverrides.',
+        },
+      ],
+      isError: true,
+    }
+  }
+
+  // Validate permission mode strictly at runtime
+  const validModes: readonly PermissionMode[] = [
     'ask',
     'skip_all_permission_checks',
     'follow_a_plan',
-  ] as const
-  const mode = args.mode as string | undefined
-  const permissionMode: PermissionMode =
-    mode && validModes.includes(mode as PermissionMode)
-      ? (mode as PermissionMode)
-      : 'ask'
+  ]
+  const mode = args.mode
+  if (
+    typeof mode !== 'string' ||
+    !validModes.includes(mode as PermissionMode)
+  ) {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Invalid permission mode "${String(mode)}". Valid modes: ${validModes.join(', ')}.`,
+        },
+      ],
+      isError: true,
+    }
+  }
+  const permissionMode = mode as PermissionMode
+
+  // Never allow escalation to skip_all_permission_checks beyond host permission boundary
+  if (
+    permissionMode === 'skip_all_permission_checks' &&
+    permissionOverrides.permissionMode !== 'skip_all_permission_checks'
+  ) {
+    return {
+      content: [
+        {
+          type: 'text',
+          text: 'Cannot escalate permission mode to "skip_all_permission_checks": host permission boundary does not grant skip_all_permission_checks.',
+        },
+      ],
+      isError: true,
+    }
+  }
+
+  let allowedDomains: string[] | undefined
+  if (args.allowed_domains !== undefined) {
+    if (
+      !Array.isArray(args.allowed_domains) ||
+      !args.allowed_domains.every(d => typeof d === 'string')
+    ) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: '"allowed_domains" must be an array of strings.',
+          },
+        ],
+        isError: true,
+      }
+    }
+    allowedDomains = args.allowed_domains
+  }
 
   if (socketClient.setPermissionMode) {
-    await socketClient.setPermissionMode(
-      permissionMode,
-      args.allowed_domains as string[] | undefined,
-    )
+    await socketClient.setPermissionMode(permissionMode, allowedDomains)
   }
 
   return {

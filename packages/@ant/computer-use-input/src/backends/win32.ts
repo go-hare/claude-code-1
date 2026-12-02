@@ -14,8 +14,29 @@ import type { FrontmostAppInfo, InputBackend } from '../types.js'
 // PowerShell helper — run a script and return trimmed stdout
 // ---------------------------------------------------------------------------
 
-function escapePowerShellSingleQuoted(value: string): string {
+export function escapePowerShellSingleQuoted(value: string): string {
+  if (value.includes('\0')) {
+    throw new Error('Null byte is not allowed in PowerShell string argument')
+  }
   return value.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')
+}
+
+/**
+ * Escape all System.Windows.Forms.SendKeys metacharacters (+, ^, %, ~, (, ),
+ * {, }, [, ]) in a single pass so typed text can never fire OS hotkeys or
+ * named SendKeys sequences like `%{F4}` or `^+%{ESC}`.
+ */
+export function escapeSendKeysText(text: string): string {
+  if (text.includes('\0')) {
+    throw new Error('Null byte is not allowed in typeText input')
+  }
+  return text.replace(/[+^%~(){}[\]]/g, ch => `{${ch}}`)
+}
+
+export function buildTypeTextPsScript(text: string): string {
+  const sendKeysSafe = escapeSendKeysText(text)
+  const b64 = Buffer.from(sendKeysSafe, 'utf8').toString('base64')
+  return `Add-Type -AssemblyName System.Windows.Forms; $text = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}')); [System.Windows.Forms.SendKeys]::SendWait($text)`
 }
 
 function ps(script: string): string {
@@ -287,10 +308,8 @@ export const keys: InputBackend['keys'] = async parts => {
 }
 
 export const typeText: InputBackend['typeText'] = async text => {
-  const escaped = escapePowerShellSingleQuoted(text)
-  ps(
-    `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('${escaped}')`,
-  )
+  if (text.length === 0) return
+  ps(buildTypeTextPsScript(text))
 }
 
 export const getFrontmostAppInfo: InputBackend['getFrontmostAppInfo'] = () => {

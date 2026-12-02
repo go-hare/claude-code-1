@@ -10,6 +10,8 @@ import { createMcpSocketPool } from './mcpSocketPool.js'
 import { handleToolCall } from './toolCalls.js'
 import type { ClaudeForChromeContext, SocketClient } from './types.js'
 
+const ALLOWED_MCP_TOOL_NAMES = new Set(BROWSER_TOOLS.map(t => t.name))
+
 /**
  * Create the socket/bridge client for the Chrome extension MCP server.
  * Exported so Desktop can share a single instance between the registered
@@ -62,12 +64,55 @@ export function createClaudeForChromeMcpServer(
   server.setRequestHandler(
     'tools/call',
     async (request): Promise<CallToolResult> => {
-      logger.info(`[${serverName}] Executing tool: ${request.params.name}`)
+      if (context.isDisabled?.()) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'Claude in Chrome integration is disabled.',
+            },
+          ],
+          isError: true,
+        }
+      }
+
+      const toolName = request.params.name
+      if (toolName === 'set_permission_mode') {
+        logger.warn(
+          `[${serverName}] Rejected MCP tools/call attempt to invoke privileged tool "set_permission_mode"`,
+        )
+        return {
+          content: [
+            {
+              type: 'text',
+              text: 'Tool "set_permission_mode" cannot be called via MCP tools/call. Permission mode is controlled exclusively by the host.',
+            },
+          ],
+          isError: true,
+        }
+      }
+
+      if (!ALLOWED_MCP_TOOL_NAMES.has(toolName)) {
+        logger.warn(
+          `[${serverName}] Rejected MCP tools/call for unknown/unlisted tool: ${toolName}`,
+        )
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Unknown or disallowed tool "${toolName}".`,
+            },
+          ],
+          isError: true,
+        }
+      }
+
+      logger.info(`[${serverName}] Executing tool: ${toolName}`)
 
       return handleToolCall(
         context,
         socketClient,
-        request.params.name,
+        toolName,
         request.params.arguments || {},
       )
     },

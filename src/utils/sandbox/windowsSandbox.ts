@@ -31,7 +31,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, win32 } from 'node:path'
 import {
   createSrtWinNativeProvider,
   resolveSrtWinBinaryPath,
@@ -383,6 +383,25 @@ export function getWindowsSandboxNativeProvider(
     return entry.provider
   }
   return processDefaultNativeProvider
+}
+
+export function hasExplicitNullWindowsSandboxProvider(host?: object): boolean {
+  const targetHost = host ?? getBootstrapSessionHost()
+  const entry = providerSlotByHost.peek(targetHost)
+  return entry?.hasOverride === true && entry.provider === undefined
+}
+
+export function resolveWindowsSrtWinExePath(): string | undefined {
+  const provider =
+    getWindowsSandboxNativeProvider() ??
+    ensureDefaultWindowsSandboxNativeProvider()
+  if (provider?.srtWinCommand?.exe) {
+    return provider.srtWinCommand.exe
+  }
+  if (hasExplicitNullWindowsSandboxProvider()) {
+    return undefined
+  }
+  return resolveSrtWinBinaryPath() ?? undefined
 }
 
 function mapSrtWinWfpState(
@@ -854,6 +873,63 @@ function readTrustedWindowsBackendSetting(): WindowsSandboxBackend | undefined {
     }
   }
   return undefined
+}
+
+export function readTrustedWindowsRuntimeSettings(): {
+  sandboxUser?: string
+  sublayerGuid?: string
+  proxyPortRange?: [number, number]
+} {
+  let sandboxUser: string | undefined
+  let sublayerGuid: string | undefined
+  let proxyPortRange: [number, number] | undefined
+
+  for (const src of trustedWindowsSandboxSources()) {
+    const winObj: unknown = src?.sandbox?.windows
+    if (typeof winObj !== 'object' || winObj === null) {
+      continue
+    }
+    const winRec = winObj as Record<string, unknown>
+    if (
+      sandboxUser === undefined &&
+      typeof winRec.sandboxUser === 'string' &&
+      winRec.sandboxUser.trim().length > 0
+    ) {
+      sandboxUser = winRec.sandboxUser.trim()
+    }
+    if (sublayerGuid === undefined) {
+      const rawGuid =
+        typeof winRec.sublayerGuid === 'string'
+          ? winRec.sublayerGuid
+          : typeof winRec.wfpSublayerGuid === 'string'
+            ? winRec.wfpSublayerGuid
+            : undefined
+      if (rawGuid && rawGuid.trim().length > 0) {
+        sublayerGuid = rawGuid.trim()
+      }
+    }
+    if (proxyPortRange === undefined && Array.isArray(winRec.proxyPortRange)) {
+      const [lo, hi] = winRec.proxyPortRange
+      if (
+        winRec.proxyPortRange.length === 2 &&
+        typeof lo === 'number' &&
+        typeof hi === 'number' &&
+        Number.isInteger(lo) &&
+        Number.isInteger(hi) &&
+        lo >= 1024 &&
+        lo <= hi &&
+        hi <= 65535
+      ) {
+        proxyPortRange = [lo, hi]
+      }
+    }
+  }
+
+  return {
+    ...(sandboxUser !== undefined ? { sandboxUser } : {}),
+    ...(sublayerGuid !== undefined ? { sublayerGuid } : {}),
+    ...(proxyPortRange !== undefined ? { proxyPortRange } : {}),
+  }
 }
 
 function readTrustedTlsTerminateSetting():
@@ -1383,23 +1459,101 @@ function isSafeWindowsEnvRootPath(raw: string | undefined): raw is string {
   return true
 }
 
-function resolveTrustedWindowsSystemRoot(
+const STRICT_WINDOWS_SYSTEM_ROOT_RE = /^[A-Za-z]:\\Windows$/i
+let cachedNativeWindowsSystemRoot: string | null | undefined
+
+function queryNativeWindowsSystemRootViaFfi(): string | null {
+  if (cachedNativeWindowsSystemRoot !== undefined) {
+    return cachedNativeWindowsSystemRoot
+  }
+  if (process.platform !== 'win32') {
+    cachedNativeWindowsSystemRoot = null
+    return null
+  }
+  try {
+    // Query kernel32!GetSystemDirectoryW directly (independent of mutable
+    // process.env.SystemRoot / WINDIR). Guarded in try/catch for Node.js.
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const ffi = require('bun:ffi') as typeof import('bun:ffi')
+    const kernel32 = ffi.dlopen('kernel32.dll', {
+      GetSystemDirectoryW: {
+        args: [ffi.FFIType.ptr, ffi.FFIType.u32],
+        returns: ffi.FFIType.u32,
+      },
+    })
+    try {
+      const capChars = 512
+      const buf = new Uint16Array(capChars)
+      const len = kernel32.symbols.GetSystemDirectoryW(ffi.ptr(buf), capChars)
+      if (len > 0 && len < capChars) {
+        const sys32Dir = Buffer.from(
+          buf.buffer,
+          buf.byteOffset,
+          len * 2,
+        ).toString('utf16le')
+        const winRoot = dirname(sys32Dir)
+        if (isSafeWindowsEnvRootPath(winRoot)) {
+          cachedNativeWindowsSystemRoot = winRoot
+          return winRoot
+        }
+      }
+    } finally {
+      kernel32.close()
+    }
+  } catch {
+    // Node.js or FFI unavailable — fall back to verified C:\Windows
+  }
+  cachedNativeWindowsSystemRoot = null
+  return null
+}
+
+function isVerifiedWindowsSystem32Root(systemRoot: string): boolean {
+  try {
+    const sys32Dir = win32.join(systemRoot, 'System32')
+    const icaclsPath = win32.join(sys32Dir, 'icacls.exe')
+    const kernelPath = win32.join(sys32Dir, 'ntoskrnl.exe')
+    rejectWindowsCaSymlinksAndReparsePoints(systemRoot, { platform: 'win32' })
+    rejectWindowsCaSymlinksAndReparsePoints(sys32Dir, { platform: 'win32' })
+    rejectWindowsCaSymlinksAndReparsePoints(icaclsPath, { platform: 'win32' })
+    rejectWindowsCaSymlinksAndReparsePoints(kernelPath, { platform: 'win32' })
+    const icaclsStat = lstatSync(icaclsPath)
+    const kernelStat = lstatSync(kernelPath)
+    return (
+      icaclsStat.isFile() &&
+      !icaclsStat.isSymbolicLink() &&
+      kernelStat.isFile() &&
+      !kernelStat.isSymbolicLink()
+    )
+  } catch {
+    return false
+  }
+}
+
+export function resolveTrustedWindowsSystemRoot(
   platform: NodeJS.Platform = process.platform,
 ): string {
-  const candidate = process.env.SystemRoot
-  if (isSafeWindowsEnvRootPath(candidate)) {
-    const trimmed = candidate.trim()
-    if (platform === 'win32' && process.platform === 'win32') {
-      try {
-        rejectWindowsCaSymlinksAndReparsePoints(trimmed, { platform })
-        return trimmed
-      } catch {
-        return 'C:\\Windows'
-      }
-    }
-    return trimmed
+  const defaultRoot = 'C:\\Windows'
+  if (platform !== 'win32' || process.platform !== 'win32') {
+    // Security (H3): never trust mutable process.env.SystemRoot when we cannot
+    // verify the OS root against kernel32 / on-disk System32 binaries.
+    return defaultRoot
   }
-  return 'C:\\Windows'
+  const nativeRoot = queryNativeWindowsSystemRootViaFfi()
+  if (nativeRoot && isVerifiedWindowsSystem32Root(nativeRoot)) {
+    return nativeRoot
+  }
+  if (isVerifiedWindowsSystem32Root(defaultRoot)) {
+    return defaultRoot
+  }
+  const candidate = process.env.SystemRoot?.trim().replace(/\//g, '\\')
+  if (
+    candidate &&
+    STRICT_WINDOWS_SYSTEM_ROOT_RE.test(candidate) &&
+    isVerifiedWindowsSystem32Root(candidate)
+  ) {
+    return candidate
+  }
+  return defaultRoot
 }
 
 function resolveTrustedWindowsProgramData(
@@ -1698,7 +1852,7 @@ export function hardenWindowsCaDirAcl(
   }
   rejectWindowsCaSymlinksAndReparsePoints(dirPath, { platform })
   const systemRoot = resolveTrustedWindowsSystemRoot(platform)
-  const icaclsPath = join(systemRoot, 'System32', 'icacls.exe')
+  const icaclsPath = win32.join(systemRoot, 'System32', 'icacls.exe')
   const runner = opts?.icaclsRunner ?? defaultWindowsIcaclsRunner
   const resolvedSid = resolveWindowsRealUserSid(realUserSid, platform)
   try {
@@ -1729,7 +1883,7 @@ export function hardenWindowsKeyFileAcl(
   }
   rejectWindowsCaSymlinksAndReparsePoints(keyPath, { platform })
   const systemRoot = resolveTrustedWindowsSystemRoot(platform)
-  const icaclsPath = join(systemRoot, 'System32', 'icacls.exe')
+  const icaclsPath = win32.join(systemRoot, 'System32', 'icacls.exe')
   const runner = opts?.icaclsRunner ?? defaultWindowsIcaclsRunner
   const resolvedSid = resolveWindowsRealUserSid(realUserSid, platform)
   try {
@@ -2089,6 +2243,44 @@ function quoteWindowsArgUtf16Length(arg: string): number {
   return len
 }
 
+export function isWindowsCmdExeSlashS(
+  program: string,
+  args: readonly string[],
+): boolean {
+  if (args.length < 3) {
+    return false
+  }
+  const base = program
+    .split(/[\\/]/)
+    .pop()!
+    .replace(/[. \t]+$/, '')
+    .toLowerCase()
+  if (base !== 'cmd' && base !== 'cmd.exe') {
+    return false
+  }
+  for (let i = 0; i < args.length - 1; i++) {
+    const flag = args[i]!
+    if (!flag.startsWith('/') && !flag.startsWith('-')) {
+      return false
+    }
+  }
+  let hasSlashS = false
+  for (let i = 0; i < args.length - 2; i++) {
+    const lower = args[i]!.toLowerCase()
+    if (lower === '/s' || lower === '-s') {
+      hasSlashS = true
+      break
+    }
+  }
+  const lastFlag = args[args.length - 2]!.toLowerCase()
+  const hasSlashCOrK =
+    lastFlag === '/c' ||
+    lastFlag === '-c' ||
+    lastFlag === '/k' ||
+    lastFlag === '-k'
+  return hasSlashS && hasSlashCOrK
+}
+
 /**
  * Computes the Windows `CreateProcessW` UTF-16 command-line length (excluding
  * the terminating NUL) for `command` plus optional `args`, accounting for
@@ -2100,8 +2292,15 @@ export function estimateWindowsCommandLineUtf16Length(
 ): number {
   let total = quoteWindowsArgUtf16Length(command)
   if (Array.isArray(args)) {
-    for (const item of args) {
-      if (typeof item === 'string') {
+    const strArgs = args.filter(
+      (item): item is string => typeof item === 'string',
+    )
+    const cmdSlashS = isWindowsCmdExeSlashS(command, strArgs)
+    for (let i = 0; i < strArgs.length; i++) {
+      const item = strArgs[i]!
+      if (cmdSlashS && i === strArgs.length - 1) {
+        total += 1 + 2 + item.length
+      } else {
         total += 1 + quoteWindowsArgUtf16Length(item)
       }
     }

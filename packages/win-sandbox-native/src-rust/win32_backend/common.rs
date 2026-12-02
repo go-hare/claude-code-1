@@ -1,12 +1,12 @@
-use crate::protocol::{json_escape_string, parse_json, DeniesRequest};
+use crate::protocol::{json_escape_string, parse_json, AclPathOutcome, DeniesRequest, JsonValue};
 use crate::security::{
     build_windows_command_line, reject_batch_script_program, sanitize_path, validate_guid,
     validate_probe_target, validate_proxy_port, validate_proxy_port_range, validate_proxy_url,
     validate_sandbox_username, validate_windows_sid, DEFAULT_PROXY_PORT_END,
     DEFAULT_PROXY_PORT_START, DEFAULT_SANDBOX_USERNAME, DEFAULT_WFP_SUBLAYER_GUID,
-    EXIT_RUNTIME_ERROR, EXIT_UAC_CANCELLED, EXIT_VALIDATION, EXIT_WFP_ERROR,
+    EXIT_INSTALL_CONFLICT, EXIT_RUNTIME_ERROR, EXIT_UAC_CANCELLED, EXIT_VALIDATION, EXIT_WFP_ERROR,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Canonical `%ProgramData%` subdirectory name aligned with `@anthropic-ai/sandbox-runtime`.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -77,6 +77,13 @@ impl BackendError {
             message: message.into(),
         }
     }
+
+    pub fn install_conflict(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: EXIT_INSTALL_CONFLICT,
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -87,10 +94,14 @@ pub struct StatusOptions {
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
     pub sandbox_user: String,
+    pub sandbox_user_explicit: bool,
     pub real_user_sid: Option<String>,
     pub sublayer_guid: String,
     pub proxy_port_range: [u16; 2],
+    pub proxy_port_range_explicit: bool,
     pub allow_loopback: bool,
+    pub no_net: bool,
+    pub force: bool,
     pub uac_child: bool,
 }
 
@@ -98,10 +109,14 @@ impl Default for InstallOptions {
     fn default() -> Self {
         Self {
             sandbox_user: DEFAULT_SANDBOX_USERNAME.to_string(),
+            sandbox_user_explicit: false,
             real_user_sid: None,
             sublayer_guid: DEFAULT_WFP_SUBLAYER_GUID.to_string(),
             proxy_port_range: [DEFAULT_PROXY_PORT_START, DEFAULT_PROXY_PORT_END],
+            proxy_port_range_explicit: false,
             allow_loopback: true,
+            no_net: false,
+            force: false,
             uac_child: false,
         }
     }
@@ -111,6 +126,7 @@ impl Default for InstallOptions {
 pub struct UninstallOptions {
     pub sandbox_user: String,
     pub sublayer_guid: String,
+    pub keep_user: bool,
     pub uac_child: bool,
 }
 
@@ -119,9 +135,25 @@ impl Default for UninstallOptions {
         Self {
             sandbox_user: DEFAULT_SANDBOX_USERNAME.to_string(),
             sublayer_guid: DEFAULT_WFP_SUBLAYER_GUID.to_string(),
+            keep_user: false,
             uac_child: false,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct AclHolderOptions {
+    pub holder_pid: u32,
+    pub sandbox_user_sid: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecOptions {
+    pub run: RunOptions,
+    #[allow(dead_code)]
+    pub quiet: bool,
+    pub deny_read: Vec<String>,
+    pub deny_write: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -429,9 +461,21 @@ pub fn icacls_integrity_label_arg(level: &str, is_dir: bool) -> String {
     }
 }
 
-/// Builds `icacls.exe` arguments to harden the `ProgramData\sandbox-runtime` state
-/// directory so only `SYSTEM`, `Administrators`, and the validated real user SID
-/// have access (removing inherited `Users` write access).
+/// H1: Windows Mandatory Integrity Level RID (`S-1-16-4096` = Low).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const SECURITY_MANDATORY_LOW_IL_RID: u32 = 0x0000_1000;
+/// M5: Windows `INHERIT_ONLY_ACE` flag (0x08).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const WIN_INHERIT_ONLY_ACE_FLAG: u8 = 0x08;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const WIN_OBJECT_INHERIT_ACE_FLAG: u8 = 0x01;
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const WIN_CONTAINER_INHERIT_ACE_FLAG: u8 = 0x02;
+
+/// H1: Builds `icacls.exe` arguments to harden `%ProgramData%\sandbox-runtime` so ONLY
+/// `SYSTEM` and `Administrators` have Full Control (write/DACL/owner) while the validated
+/// non-elevated real user SID receives strictly read-only `(OI)(CI)RX` access (preventing
+/// non-elevated tampering with `wfp-config.json` or directory ACLs).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn build_state_dir_icacls_args(dir: &str, real_user_sid: Option<&str>) -> Vec<String> {
     let mut args = vec![
@@ -445,10 +489,153 @@ pub fn build_state_dir_icacls_args(dir: &str, real_user_sid: Option<&str>) -> Ve
     if let Some(sid) = real_user_sid {
         if validate_windows_sid(sid).is_ok() {
             args.push("/grant:r".to_string());
-            args.push(format!("*{sid}:(OI)(CI)F"));
+            args.push(format!("*{sid}:(OI)(CI)RX"));
         }
     }
     args
+}
+
+/// H1: Builds `icacls.exe` arguments for the dedicated `denies` subdirectory so the
+/// validated real user SID can maintain `denies.json` with Modify `(OI)(CI)M` ONLY
+/// (never Full Control / `WRITE_DAC` / `WRITE_OWNER`), while `SYSTEM` & `Administrators`
+/// own the directory and retain Full Control.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn build_denies_subdir_icacls_args(dir: &str, real_user_sid: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        dir.to_string(),
+        "/inheritance:r".to_string(),
+        "/grant:r".to_string(),
+        "*S-1-5-18:(OI)(CI)F".to_string(),
+        "/grant:r".to_string(),
+        "*S-1-5-32-544:(OI)(CI)F".to_string(),
+    ];
+    if let Some(sid) = real_user_sid {
+        if validate_windows_sid(sid).is_ok() {
+            args.push("/grant:r".to_string());
+            args.push(format!("*{sid}:(OI)(CI)M"));
+        }
+    }
+    args
+}
+
+/// H1: Returns true if `owner_sid` is an elevated/system owner (`SYSTEM`, `Administrators`,
+/// `LocalService`, `NetworkService`, or `NT SERVICE\*` including `TrustedInstaller`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_privileged_owner_sid(owner_sid: &str) -> bool {
+    let lower = owner_sid.trim().to_ascii_lowercase();
+    lower == "s-1-5-18"
+        || lower == "s-1-5-19"
+        || lower == "s-1-5-20"
+        || lower == "s-1-5-32-544"
+        || lower.starts_with("s-1-5-80-")
+}
+
+/// H1: Returns true if `owner_sid` is an acceptable owner of `%ProgramData%\sandbox-runtime`
+/// (`SYSTEM` `S-1-5-18` or `Administrators` `S-1-5-32-544`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_trusted_state_dir_owner_sid(owner_sid: &str) -> bool {
+    let lower = owner_sid.trim().to_ascii_lowercase();
+    lower == "s-1-5-18" || lower == "s-1-5-32-544"
+}
+
+/// H1: Parses a Windows Mandatory Integrity Label SID (`S-1-16-<rid>`) into its numeric RID.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn parse_mandatory_label_sid_rid(sid: &str) -> Option<u32> {
+    let rid_str = sid
+        .trim()
+        .strip_prefix("S-1-16-")
+        .or_else(|| sid.trim().strip_prefix("s-1-16-"))?;
+    if rid_str.is_empty() || !rid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rid_str.parse::<u32>().ok()
+}
+
+/// H1: Only objects whose current live mandatory integrity level is explicitly `Low`
+/// (`S-1-16-4096`) may be raised back to `Medium` (`S-1-16-8192`). High, System,
+/// ProtectedProcess, Medium, and unlabeled objects are NEVER downgraded.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_integrity_level_eligible_for_medium_restore(current_il_rid: Option<u32>) -> bool {
+    current_il_rid == Some(SECURITY_MANDATORY_LOW_IL_RID)
+}
+
+/// H1: Rejects OS-critical Windows directories (`<Drive>:\`, `Windows`, `Program Files`,
+/// `Program Files (x86)`, `ProgramData\sandbox-runtime`, `ProgramData\Microsoft`) from
+/// elevated integrity-level or allow-grant restoration driven by `denies.json`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_protected_system_path_for_il_restore(path: &str) -> bool {
+    let norm = normalize_windows_path_key(path);
+    // Reject bare drive roots like `c:\`
+    if norm.len() <= 3 {
+        return true;
+    }
+    // Extract path after `<drive>:\`
+    let after_drive = match norm.as_bytes() {
+        [b, b':', b'\\', ..] if b.is_ascii_alphabetic() => &norm[3..],
+        _ => return true,
+    };
+    const PROTECTED_PREFIXES: &[&str] = &[
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata\\sandbox-runtime",
+        "programdata\\microsoft",
+        "system volume information",
+    ];
+    PROTECTED_PREFIXES.iter().any(|prefix| {
+        after_drive == *prefix
+            || after_drive
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
+/// M5: Verifies an `ACCESS_DENIED_ACE` header's flags apply directly to the target object
+/// (rejecting `INHERIT_ONLY_ACE` which applies only to future children, never the directory itself).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn deny_ace_applies_to_target(ace_flags: u8, is_dir: bool) -> bool {
+    if (ace_flags & WIN_INHERIT_ONLY_ACE_FLAG) != 0 {
+        return false;
+    }
+    if is_dir {
+        let required = WIN_OBJECT_INHERIT_ACE_FLAG | WIN_CONTAINER_INHERIT_ACE_FLAG;
+        (ace_flags & required) == required
+    } else {
+        true
+    }
+}
+
+/// M5: Determines whether persistent WFP filters 3 & 4 (loopback proxy-port TCP permit)
+/// should be installed during `srt-win install`.
+/// - Under `--no-net`: NEVER install loopback proxy permit filters.
+/// - Under `--no-allow-loopback` without an explicit `--proxy-port-range`: OMIT filters
+///   3 & 4 so ephemeral loopback ports `[49152, 65535]` are NOT left unconditionally open.
+/// - With `--allow-loopback` OR an explicitly configured `--proxy-port-range` (and not
+///   `--no-net`), install TCP-only filters 3 & 4 for `proxy_port_range`.
+pub fn should_install_proxy_loopback_filters(
+    allow_loopback: bool,
+    no_net: bool,
+    proxy_port_range_explicit: bool,
+) -> bool {
+    if no_net {
+        return false;
+    }
+    allow_loopback || proxy_port_range_explicit
+}
+
+/// M5: Fails closed if `srt-win run --no-net --no-allow-loopback` is invoked while persistent
+/// WFP loopback proxy-range filters (3 & 4) are still installed.
+pub fn enforce_no_net_wfp_policy(
+    no_net: bool,
+    allow_loopback: bool,
+    proxy_loopback_permit_present: bool,
+) -> Result<(), BackendError> {
+    if no_net && !allow_loopback && proxy_loopback_permit_present {
+        return Err(BackendError::wfp(
+            "WFP persistent loopback proxy-range filters (3 & 4) are installed, conflicting with '--no-net --no-allow-loopback'; re-run 'srt-win install --no-allow-loopback' (or '--no-net') as administrator",
+        ));
+    }
+    Ok(())
 }
 
 /// Normalizes a Windows path for case-insensitive key comparisons (`\` separators,
@@ -769,4 +956,331 @@ pub fn filter_safe_fallback_env(vars: Vec<(String, String)>) -> Vec<(String, Str
             SAFE_ALLOWLIST.contains(&upper.as_str()) && !is_sensitive_env_var(k)
         })
         .collect()
+}
+
+pub fn validate_acl_holder_options(
+    opts: &AclHolderOptions,
+    current_sid: Option<&str>,
+) -> Result<(), BackendError> {
+    if opts.holder_pid == 0 {
+        return Err(BackendError::validation(
+            "--holder-pid must be a positive process ID",
+        ));
+    }
+    ensure_not_current_user_sid(&opts.sandbox_user_sid, current_sid)
+}
+
+pub fn compute_wfp_filter_count(
+    state: &str,
+    has_proxy_range: bool,
+    allow_loopback: bool,
+) -> u32 {
+    match state {
+        "installed" => {
+            let mut count = 2u32;
+            if has_proxy_range {
+                count += 2;
+            }
+            if allow_loopback {
+                count += 2;
+            }
+            count
+        }
+        "degraded" => 1,
+        _ => 0,
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+pub fn derive_distinct_sandbox_sid(real_user_sid: &str) -> String {
+    if let Some((prefix, rid_str)) = real_user_sid.rsplit_once('-') {
+        if prefix.starts_with("S-1-5-21-") {
+            let rid = rid_str.parse::<u32>().unwrap_or(1001);
+            let sb_rid = if rid == 2002 { 2003 } else { 2002 };
+            return format!("{prefix}-{sb_rid}");
+        }
+    }
+    "S-1-5-21-3623811015-3361044348-30300820-2002".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AclHeldEntry {
+    pub sid_lower: String,
+    pub kind: String,
+    pub path_key: String,
+    pub original_path: String,
+    pub holders: BTreeSet<u32>,
+    pub created_placeholder: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AclHoldersTable {
+    pub entries: BTreeMap<String, AclHeldEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokedGrantStep {
+    pub original_path: String,
+    pub read_still_held: bool,
+    pub write_still_held: bool,
+    pub was_write_grant: bool,
+}
+
+impl RevokedGrantStep {
+    pub fn to_outcome(&self) -> AclPathOutcome {
+        let any_held = self.read_still_held || self.write_still_held;
+        AclPathOutcome {
+            path: self.original_path.clone(),
+            status: if any_held {
+                "stillHeld".to_string()
+            } else {
+                "revoked".to_string()
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredStampStep {
+    pub original_path: String,
+    pub deny_read_still_held: bool,
+    pub deny_write_still_held: bool,
+    pub created_placeholder: bool,
+}
+
+impl RestoredStampStep {
+    pub fn to_outcome(&self) -> AclPathOutcome {
+        let any_held = self.deny_read_still_held || self.deny_write_still_held;
+        AclPathOutcome {
+            path: self.original_path.clone(),
+            status: if any_held {
+                "stillHeld".to_string()
+            } else {
+                "revoked".to_string()
+            },
+        }
+    }
+}
+
+impl AclHoldersTable {
+    fn composite_key(sid_lower: &str, kind: &str, path_key: &str) -> String {
+        format!("{sid_lower}|{kind}|{path_key}")
+    }
+
+    pub fn record_entry(
+        &mut self,
+        sid: &str,
+        holder_pid: u32,
+        kind: &str,
+        path_key: &str,
+        original_path: &str,
+        created_placeholder: bool,
+    ) {
+        let sid_lower = sid.to_ascii_lowercase();
+        let key = Self::composite_key(&sid_lower, kind, path_key);
+        let entry = self.entries.entry(key).or_insert_with(|| AclHeldEntry {
+            sid_lower,
+            kind: kind.to_string(),
+            path_key: path_key.to_string(),
+            original_path: original_path.to_string(),
+            holders: BTreeSet::new(),
+            created_placeholder,
+        });
+        if created_placeholder {
+            entry.created_placeholder = true;
+        }
+        entry.holders.insert(holder_pid);
+    }
+
+    pub fn revoke_grants(&mut self, sid: &str, holder_pid: u32) -> Vec<RevokedGrantStep> {
+        let sid_lower = sid.to_ascii_lowercase();
+        let mut affected: BTreeMap<String, (String, bool)> = BTreeMap::new();
+
+        let keys: Vec<String> = self.entries.keys().cloned().collect();
+        for key in keys {
+            let mut drop_entry = false;
+            if let Some(entry) = self.entries.get_mut(&key) {
+                if entry.sid_lower == sid_lower
+                    && (entry.kind == "GR" || entry.kind == "GW")
+                    && entry.holders.remove(&holder_pid)
+                {
+                    let was_write = entry.kind == "GW";
+                    let rec = affected
+                        .entry(entry.path_key.clone())
+                        .or_insert_with(|| (entry.original_path.clone(), false));
+                    if was_write {
+                        rec.1 = true;
+                    }
+                    if entry.holders.is_empty() {
+                        drop_entry = true;
+                    }
+                }
+            }
+            if drop_entry {
+                self.entries.remove(&key);
+            }
+        }
+
+        let mut steps = Vec::with_capacity(affected.len());
+        for (path_key, (original_path, was_write_grant)) in affected {
+            let gr_key = Self::composite_key(&sid_lower, "GR", &path_key);
+            let gw_key = Self::composite_key(&sid_lower, "GW", &path_key);
+            let read_still_held = self
+                .entries
+                .get(&gr_key)
+                .is_some_and(|e| !e.holders.is_empty());
+            let write_still_held = self
+                .entries
+                .get(&gw_key)
+                .is_some_and(|e| !e.holders.is_empty());
+            steps.push(RevokedGrantStep {
+                original_path,
+                read_still_held,
+                write_still_held,
+                was_write_grant,
+            });
+        }
+        steps
+    }
+
+    pub fn restore_stamps(&mut self, sid: &str, holder_pid: u32) -> Vec<RestoredStampStep> {
+        let sid_lower = sid.to_ascii_lowercase();
+        let mut affected: BTreeMap<String, (String, bool)> = BTreeMap::new();
+
+        let keys: Vec<String> = self.entries.keys().cloned().collect();
+        for key in keys {
+            let mut drop_entry = false;
+            if let Some(entry) = self.entries.get_mut(&key) {
+                if entry.sid_lower == sid_lower
+                    && (entry.kind == "DR" || entry.kind == "DW")
+                    && entry.holders.remove(&holder_pid)
+                {
+                    let created_ph = entry.created_placeholder;
+                    let rec = affected
+                        .entry(entry.path_key.clone())
+                        .or_insert_with(|| (entry.original_path.clone(), false));
+                    if created_ph {
+                        rec.1 = true;
+                    }
+                    if entry.holders.is_empty() {
+                        drop_entry = true;
+                    }
+                }
+            }
+            if drop_entry {
+                self.entries.remove(&key);
+            }
+        }
+
+        let mut steps = Vec::with_capacity(affected.len());
+        for (path_key, (original_path, created_placeholder)) in affected {
+            let dr_key = Self::composite_key(&sid_lower, "DR", &path_key);
+            let dw_key = Self::composite_key(&sid_lower, "DW", &path_key);
+            let deny_read_still_held = self
+                .entries
+                .get(&dr_key)
+                .is_some_and(|e| !e.holders.is_empty());
+            let deny_write_still_held = self
+                .entries
+                .get(&dw_key)
+                .is_some_and(|e| !e.holders.is_empty());
+            steps.push(RestoredStampStep {
+                original_path,
+                deny_read_still_held,
+                deny_write_still_held,
+                created_placeholder,
+            });
+        }
+        steps
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut out = String::from("{\"entries\":[");
+        for (i, entry) in self.entries.values().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let holders_str = entry
+                .holders
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            out.push_str(&format!(
+                "{{\"sid\":{},\"kind\":{},\"pathKey\":{},\"originalPath\":{},\"holders\":[{}],\"placeholder\":{}}}",
+                json_escape_string(&entry.sid_lower),
+                json_escape_string(&entry.kind),
+                json_escape_string(&entry.path_key),
+                json_escape_string(&entry.original_path),
+                holders_str,
+                entry.created_placeholder,
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+
+    pub fn from_json(raw: &str) -> Self {
+        let Ok(val) = parse_json(raw) else {
+            return Self::default();
+        };
+        let Some(arr) = val
+            .as_object()
+            .and_then(|o| o.get("entries"))
+            .and_then(JsonValue::as_array)
+        else {
+            return Self::default();
+        };
+        let mut table = Self::default();
+        for item in arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(sid_lower) = obj.get("sid").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some(kind) = obj.get("kind").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some(path_key) = obj.get("pathKey").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some(original_path) = obj.get("originalPath").and_then(JsonValue::as_str) else {
+                continue;
+            };
+            let Some(holders_arr) = obj.get("holders").and_then(JsonValue::as_array) else {
+                continue;
+            };
+            let mut holders = BTreeSet::new();
+            for h in holders_arr {
+                if let Some(pid_u64) = h.as_u64() {
+                    if let Ok(pid) = u32::try_from(pid_u64) {
+                        if pid > 0 {
+                            holders.insert(pid);
+                        }
+                    }
+                }
+            }
+            if holders.is_empty() {
+                continue;
+            }
+            let created_placeholder = obj
+                .get("placeholder")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let key = Self::composite_key(sid_lower, kind, path_key);
+            table.entries.insert(
+                key,
+                AclHeldEntry {
+                    sid_lower: sid_lower.to_string(),
+                    kind: kind.to_string(),
+                    path_key: path_key.to_string(),
+                    original_path: original_path.to_string(),
+                    holders,
+                    created_placeholder,
+                },
+            );
+        }
+        table
+    }
 }

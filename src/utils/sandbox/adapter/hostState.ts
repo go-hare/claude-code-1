@@ -123,7 +123,7 @@ export function getLiveSandboxHostStates(): SandboxHostState[] {
 export function hasMultipleStartedSandboxHosts(): boolean {
   let startedCount = 0
   for (const state of getLiveSandboxHostStates()) {
-    if (state.sandboxStartedOnce) {
+    if (state.sandboxStartedOnce && !state.sandboxDisabledThisSession) {
       startedCount++
       if (startedCount > 1) return true
     }
@@ -265,20 +265,31 @@ export type ResolvedSandboxAskTarget = {
 /**
  * Resolve the active sandbox ask callback and its owning `SandboxHostState`.
  *
- * - If the current ALS host is started and has its own callback, route strictly
- *   to that host.
+ * - Security (H4): `BaseSandboxManager` runs a process-singleton HTTP proxy
+ *   whose `wrappedCallback` executes in the ALS context captured by the host
+ *   that initialized the proxy. Whenever multiple sandbox hosts are started
+ *   concurrently (`hasMultipleStartedSandboxHosts()`), the shared proxy cannot
+ *   attribute a request to Host A vs Host B, so we MUST fail closed (`undefined`)
+ *   BEFORE falling back to `currentState`.
+ * - When only a single host is started and the current ALS host is started and
+ *   has its own callback, route strictly to that host.
  * - If running inside an unrelated ALS host that is NOT the proxy owner, fail
  *   closed (`undefined`).
- * - If the proxy owner was reset or initialized without a callback (or when
- *   invoked outside ALS), delegate ONLY when there is a single unambiguous
- *   surviving started host with a callback; if multiple tenants are active
- *   concurrently, fail closed (`undefined`) to prevent cross-tenant leakage.
+ * - If the proxy owner was reset (or when invoked outside ALS), delegate ONLY
+ *   when there is a single unambiguous surviving started host with a callback.
  */
 export function resolveActiveSandboxAskTarget():
   | ResolvedSandboxAskTarget
   | undefined {
+  if (hasMultipleStartedSandboxHosts()) {
+    return undefined
+  }
   const currentState = getSandboxHostState()
-  if (currentState.sandboxStartedOnce && currentState.lastSandboxAskCallback) {
+  if (
+    currentState.sandboxStartedOnce &&
+    !currentState.sandboxDisabledThisSession &&
+    currentState.lastSandboxAskCallback
+  ) {
     return {
       callback: currentState.lastSandboxAskCallback,
       hostState: currentState,

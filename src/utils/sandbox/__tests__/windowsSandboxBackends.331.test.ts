@@ -55,7 +55,11 @@ import {
   windowsArgvTooLongError,
   windowsSandboxStartStore,
 } from '../sandbox-adapter.js'
-import { normalizeWindowsDeniesConfig } from '../adapter/wrapCommands.js'
+import { SandboxManager as BaseSandboxManager } from '@anthropic-ai/sandbox-runtime'
+import {
+  normalizeWindowsDeniesConfig,
+  wrapWithSandboxArgv,
+} from '../adapter/wrapCommands.js'
 import {
   adaptSrtWinNativeProvider,
   buildWindowsCaDirIcaclsArgs,
@@ -63,6 +67,7 @@ import {
   ensureDefaultWindowsSandboxNativeProvider,
   hardenWindowsCaDirAcl,
   hardenWindowsKeyFileAcl,
+  resolveTrustedWindowsSystemRoot,
 } from '../windowsSandbox.js'
 
 const tempDirs: string[] = []
@@ -1739,5 +1744,106 @@ describe('Windows sandbox security hardening regressions (P0-2, P1-1, P1-4, P1-8
     expect(failClosed.fallbackDenyWrite).toContain(
       'C:\\Users\\alice\\repo\\secrets',
     )
+  })
+
+  test('A-H3: resolveTrustedWindowsSystemRoot ignores attacker-controlled SystemRoot/WINDIR env vars', () => {
+    const prevSystemRoot = process.env.SystemRoot
+    const prevWindir = process.env.WINDIR
+    const dir = makeTempDir('h3-sysroot-')
+    const keyFile = join(dir, 'key.pem')
+    writeFileSync(keyFile, 'dummy', 'utf8')
+    try {
+      process.env.SystemRoot = 'C:\\Users\\attacker\\fakewin'
+      process.env.WINDIR = 'C:\\Users\\attacker\\fakewin2'
+
+      // Must NOT trust attacker-controlled SystemRoot or WINDIR
+      expect(resolveTrustedWindowsSystemRoot('win32')).toBe('C:\\Windows')
+
+      const invokedExes: string[] = []
+      hardenWindowsCaDirAcl(dir, 'S-1-5-21-1-2-3-1001', {
+        platform: 'win32',
+        icaclsRunner: exe => {
+          invokedExes.push(exe)
+        },
+      })
+      hardenWindowsKeyFileAcl(keyFile, 'S-1-5-21-1-2-3-1001', {
+        platform: 'win32',
+        icaclsRunner: exe => {
+          invokedExes.push(exe)
+        },
+      })
+      expect(invokedExes).toEqual([
+        'C:\\Windows\\System32\\icacls.exe',
+        'C:\\Windows\\System32\\icacls.exe',
+      ])
+    } finally {
+      if (prevSystemRoot === undefined) {
+        delete process.env.SystemRoot
+      } else {
+        process.env.SystemRoot = prevSystemRoot
+      }
+      if (prevWindir === undefined) {
+        delete process.env.WINDIR
+      } else {
+        process.env.WINDIR = prevWindir
+      }
+    }
+  })
+
+  test('A-M5: wrapWithSandboxArgv passes --no-net when no proxy port is active and --proxy-port when active', async () => {
+    const origGetProxyPort = BaseSandboxManager.getProxyPort
+    try {
+      await runWithNewHostSession({}, async () => {
+        getPlatform.cache.set(undefined, 'windows')
+        seedHostSettings({
+          userSettings: {
+            sandbox: {
+              enabled: false,
+              windows: { backend: 'sandboxuser' },
+            },
+          },
+          merged: {
+            sandbox: {
+              enabled: false,
+              windows: { backend: 'sandboxuser' },
+            },
+          },
+        })
+        registerWindowsSandboxNativeProvider(
+          makeMockProvider({
+            kind: 'srt-win',
+            srtWinCommand: { exe: 'srt-win.exe', prependArgs: [] },
+          }),
+        )
+
+        // 1. No proxy port -> MUST emit --no-net (and NOT --proxy-port)
+        BaseSandboxManager.getProxyPort = () => undefined
+        const noNetWrap = await wrapWithSandboxArgv(
+          'echo hi',
+          'cmd.exe',
+          undefined,
+          undefined,
+          'C:\\work',
+        )
+        expect(noNetWrap.argv).toContain('--no-net')
+        expect(noNetWrap.argv).not.toContain('--proxy-port')
+        expect(noNetWrap.argv).toContain('--no-allow-loopback')
+
+        // 2. Active proxy port -> MUST emit --proxy-port 60080 (and NOT --no-net)
+        BaseSandboxManager.getProxyPort = () => 60080
+        const proxyWrap = await wrapWithSandboxArgv(
+          'echo hi',
+          'cmd.exe',
+          undefined,
+          undefined,
+          'C:\\work',
+        )
+        expect(proxyWrap.argv).toContain('--proxy-port')
+        expect(proxyWrap.argv).toContain('60080')
+        expect(proxyWrap.argv).not.toContain('--no-net')
+      })
+    } finally {
+      BaseSandboxManager.getProxyPort = origGetProxyPort
+    }
   })
 })

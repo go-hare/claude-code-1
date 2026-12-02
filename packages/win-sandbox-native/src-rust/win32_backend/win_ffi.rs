@@ -53,17 +53,24 @@ pub(super) const FILE_FLAG_BACKUP_SEMANTICS: Dword = 0x0200_0000;
 pub(super) const FILE_FLAG_OPEN_REPARSE_POINT: Dword = 0x0020_0000;
 pub(super) const READ_CONTROL: Dword = 0x0002_0000;
 pub(super) const WRITE_DAC: Dword = 0x0004_0000;
+pub(super) const WRITE_OWNER: Dword = 0x0008_0000;
 
 pub(super) const SE_FILE_OBJECT: Dword = 1;
+pub(super) const OWNER_SECURITY_INFORMATION: Dword = 0x0000_0001;
 pub(super) const DACL_SECURITY_INFORMATION: Dword = 0x0000_0004;
+pub(super) const LABEL_SECURITY_INFORMATION: Dword = 0x0000_0010;
 pub(super) const PROTECTED_DACL_SECURITY_INFORMATION: Dword = 0x8000_0000;
 pub(super) const SE_DACL_PROTECTED: u16 = 0x1000;
 pub(super) const ACL_SIZE_INFORMATION_CLASS: Dword = 2;
 pub(super) const ACCESS_DENIED_ACE_TYPE: u8 = 1;
+pub(super) const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
+pub(super) const SYSTEM_MANDATORY_LABEL_NO_WRITE_UP: Dword = 0x0000_0001;
 pub(super) const OBJECT_INHERIT_ACE: u8 = 0x01;
 pub(super) const CONTAINER_INHERIT_ACE: u8 = 0x02;
+pub(super) const INHERIT_ONLY_ACE: u8 = 0x08;
 pub(super) const INHERITED_ACE: u8 = 0x10;
 pub(super) const MAXDWORD: Dword = 0xFFFF_FFFF;
+pub(super) const IPPROTO_TCP: u8 = 6;
 
 /// Required deny-read bits (`FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES | READ_CONTROL`).
 pub(super) const REQUIRED_DENY_READ_MASK: Dword = 0x0002_0089;
@@ -184,6 +191,12 @@ pub(super) const FWPM_CONDITION_IP_REMOTE_PORT: Guid = Guid {
     data2: 0xd22b,
     data3: 0x4e1a,
     data4: [0x91, 0xb4, 0x68, 0xf6, 0x74, 0xee, 0x67, 0x4b],
+};
+pub(super) const FWPM_CONDITION_IP_PROTOCOL: Guid = Guid {
+    data1: 0x3971_ef2b,
+    data2: 0x623e,
+    data3: 0x4f9a,
+    data4: [0x8c, 0xb1, 0x6e, 0x79, 0xb8, 0x06, 0xb9, 0xa7],
 };
 
 #[repr(C)]
@@ -701,6 +714,13 @@ extern "system" {
         ace_flags: Dword,
         access_mask: Dword,
         p_sid: *mut c_void,
+    ) -> Bool;
+    pub(super) fn AddMandatoryAce(
+        p_acl: *mut c_void,
+        dw_ace_revision: Dword,
+        ace_flags: Dword,
+        mandatory_policy: Dword,
+        p_label_sid: *mut c_void,
     ) -> Bool;
     pub(super) fn SetSecurityDescriptorDacl(
         p_security_descriptor: *mut c_void,

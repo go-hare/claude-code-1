@@ -43,8 +43,10 @@ import {
   hideAllIndicators,
 } from '../win32/inputIndicator.js'
 import {
+  assertNoControlChars,
   ps,
   psAsync,
+  psUtf8StringExpr,
   validateHwnd,
   VK_MAP,
   MODIFIER_KEYS,
@@ -101,22 +103,27 @@ public class CuWin32 {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
 
     // --- SendInput ---
+    // Outer Sequential INPUT wraps Explicit INPUTUNION so the union aligns
+    // properly on both x64 (offset 8, sizeof=40) and x86 (offset 4, sizeof=28).
     [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT {
         public int dx; public int dy; public int mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
-    }
-    [StructLayout(LayoutKind.Explicit)] public struct INPUT {
-        [FieldOffset(0)] public uint type;
-        [FieldOffset(4)] public MOUSEINPUT mi;
     }
     [StructLayout(LayoutKind.Sequential)] public struct KEYBDINPUT {
         public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
     }
-    [StructLayout(LayoutKind.Explicit)] public struct KINPUT {
-        [FieldOffset(0)] public uint type;
-        [FieldOffset(4)] public KEYBDINPUT ki;
+    [StructLayout(LayoutKind.Sequential)] public struct HARDWAREINPUT {
+        public uint uMsg; public ushort wParamL; public ushort wParamH;
+    }
+    [StructLayout(LayoutKind.Explicit)] public struct INPUTUNION {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public HARDWAREINPUT hi;
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct INPUT {
+        public uint type;
+        public INPUTUNION u;
     }
     [DllImport("user32.dll", SetLastError=true)] public static extern uint SendInput(uint n, INPUT[] i, int cb);
-    [DllImport("user32.dll", SetLastError=true)] public static extern uint SendInput(uint n, KINPUT[] i, int cb);
 
     // --- Keyboard ---
     [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
@@ -314,7 +321,7 @@ const input: InputPlatform = {
           ? 'MOUSEEVENTF_RIGHTUP'
           : 'MOUSEEVENTF_MIDDLEUP'
     ps(
-      `${WIN32_TYPES}; [CuWin32]::SetCursorPos(${Math.round(x)}, ${Math.round(y)}) | Out-Null; $i = New-Object CuWin32+INPUT; $i.type=[CuWin32]::INPUT_MOUSE; $i.mi.dwFlags=[CuWin32]::${downFlag}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null; $i.mi.dwFlags=[CuWin32]::${upFlag}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null`,
+      `${WIN32_TYPES}; [CuWin32]::SetCursorPos(${Math.round(x)}, ${Math.round(y)}) | Out-Null; $i = New-Object CuWin32+INPUT; $i.type=[CuWin32]::INPUT_MOUSE; $i.u.mi.dwFlags=[CuWin32]::${downFlag}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null; $i.u.mi.dwFlags=[CuWin32]::${upFlag}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null`,
     )
   },
 
@@ -393,8 +400,9 @@ public class WScroll {
     }
     const flag =
       direction === 'vertical' ? 'MOUSEEVENTF_WHEEL' : 'MOUSEEVENTF_HWHEEL'
+    const wheelDelta = Math.trunc(Number.isFinite(amount) ? amount : 0) * 120
     ps(
-      `${WIN32_TYPES}; $i = New-Object CuWin32+INPUT; $i.type=[CuWin32]::INPUT_MOUSE; $i.mi.dwFlags=[CuWin32]::${flag}; $i.mi.mouseData=${amount * 120}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null`,
+      `${WIN32_TYPES}; $i = New-Object CuWin32+INPUT; $i.type=[CuWin32]::INPUT_MOUSE; $i.u.mi.dwFlags=[CuWin32]::${flag}; $i.u.mi.mouseData=${wheelDelta}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null`,
     )
   },
 
@@ -536,6 +544,150 @@ function findExistingWindow(
   return null
 }
 
+/**
+ * Build the PowerShell launch script for `apps.open()` without single-quote
+ * interpolation: `launchName` is validated against control characters and
+ * passed as UTF-8 Base64 decoded at runtime (`psUtf8StringExpr`), preventing
+ * ASCII `'` and Unicode smart-quote (`\u2018`-`\u201b`) injection.
+ */
+export function buildOpenAppPsScript(launchName: string): string {
+  assertNoControlChars(launchName, 'Application name')
+  const targetExpr = psUtf8StringExpr(launchName)
+  return `
+${WIN32_TYPES}
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class CuLaunch {
+    public delegate bool EnumProc(IntPtr h, IntPtr lp);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int n);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
+    public const int SW_SHOWMINNOACTIVE = 7;
+    // Get all visible window HWNDs as array
+    public static long[] GetAllVisibleHwnds() {
+        var list = new System.Collections.Generic.List<long>();
+        EnumWindows((h, _) => {
+            if (IsWindowVisible(h)) list.Add(h.ToInt64());
+            return true;
+        }, IntPtr.Zero);
+        return list.ToArray();
+    }
+    // Get PID for a single HWND
+    public static uint GetPidForHwnd(long hwnd) {
+        uint pid; GetWindowThreadProcessId((IntPtr)hwnd, out pid);
+        return pid;
+    }
+    // Get title for a single HWND
+    public static string GetTitle(long hwnd) {
+        var sb = new StringBuilder(256);
+        GetWindowText((IntPtr)hwnd, sb, 256);
+        return sb.ToString();
+    }
+}
+'@
+# Launch strategy: all exe-based, no GUI dialogs.
+# 1) exact path  2) exe in PATH  3) registry install dir  4) raw name
+$target = ${targetExpr}
+$proc = $null
+
+# 1. Exact file path
+if (Test-Path -LiteralPath $target) {
+    $proc = Start-Process -FilePath $target -PassThru -ErrorAction SilentlyContinue
+}
+
+# 2. exe name in PATH (notepad.exe, code.exe, chrome.exe, etc.)
+if (-not $proc) {
+    # Try with .exe suffix if not already
+    $tryExe = if ($target -notmatch '[.]exe$') { "$target.exe" } else { $target }
+    $found = Get-Command $tryExe -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $found) { $found = Get-Command $target -ErrorAction SilentlyContinue | Select-Object -First 1 }
+    if ($found) { $proc = Start-Process -FilePath $found.Source -PassThru -ErrorAction SilentlyContinue }
+}
+
+# 3. Search registry for install location by display name → find .exe
+if (-not $proc) {
+    $regPaths = @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')
+    foreach ($p in $regPaths) {
+        $app = Get-ItemProperty $p -ErrorAction SilentlyContinue | Where-Object {
+            $_.DisplayName -and $_.DisplayName -match [regex]::Escape($target)
+        } | Select-Object -First 1
+        if ($app) {
+            # Try DisplayIcon (often the exe path), then InstallLocation
+            $exePath = $null
+            if ($app.DisplayIcon -and $app.DisplayIcon -match '[.]exe') {
+                $exePath = ($app.DisplayIcon -split ',')[0].Trim('"')
+            }
+            if (-not $exePath -and $app.InstallLocation) {
+                $exeFile = Get-ChildItem $app.InstallLocation -Filter '*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($exeFile) { $exePath = $exeFile.FullName }
+            }
+            if ($exePath -and (Test-Path -LiteralPath $exePath)) {
+                $proc = Start-Process -FilePath $exePath -PassThru -ErrorAction SilentlyContinue
+                break
+            }
+        }
+    }
+}
+
+# 4. Last resort: direct Start-Process (Windows may resolve it)
+if (-not $proc) { $proc = Start-Process -FilePath $target -PassThru -ErrorAction SilentlyContinue }
+
+if (-not $proc) { Write-Host "LAUNCH_FAILED"; exit }
+
+# Snapshot ALL visible window HWNDs before the new window appears
+$beforeHwnds = [CuLaunch]::GetAllVisibleHwnds()
+
+# Wait for a NEW window from our process PID
+$hwnd = 0
+for ($i = 0; $i -lt 50; $i++) {
+    Start-Sleep -Milliseconds 200
+    $afterHwnds = [CuLaunch]::GetAllVisibleHwnds()
+    # Find new windows (in after but not in before)
+    foreach ($h in $afterHwnds) {
+        if ($beforeHwnds -contains $h) { continue }
+        # New window found — check PID
+        $wPid = [CuLaunch]::GetPidForHwnd($h)
+        if ($wPid -eq [uint32]$proc.Id) {
+            $hwnd = $h; break  # exact PID match
+        }
+    }
+    if ($hwnd -ne 0) { break }
+    # PID didn't match (process redirect) — accept new window matching title hint
+    if ($i -gt 10) {
+        $hint = $target.Split('\\')[-1].Replace('.exe','')
+        foreach ($h in $afterHwnds) {
+            if ($beforeHwnds -contains $h) { continue }
+            $title = [CuLaunch]::GetTitle($h)
+            if ($title -and $title.IndexOf($hint, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $hwnd = $h; break
+            }
+        }
+        if ($hwnd -ne 0) { break }
+    }
+}
+if ($hwnd -eq 0) { Write-Host "HWND_NOT_FOUND|$($proc.Id)"; exit }
+# Move offscreen instead of minimizing — keeps window restored so
+# PrintWindow and SendMessage work without needing restore/re-minimize.
+# User cannot see the window at -32000,-32000.
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class CuPos {
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int h2, uint f);
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOZORDER = 0x0004;
+    public const uint SWP_NOACTIVATE = 0x0010;
+}
+'@
+[CuPos]::SetWindowPos([IntPtr]::new([long]$hwnd), [IntPtr]::Zero, -32000, -32000, 0, 0, [CuPos]::SWP_NOSIZE -bor [CuPos]::SWP_NOZORDER -bor [CuPos]::SWP_NOACTIVATE) | Out-Null
+Write-Host "$hwnd|$($proc.Id)"
+`
+}
+
 // ---------------------------------------------------------------------------
 // Apps — EnumWindows + registry + AppxPackage
 // ---------------------------------------------------------------------------
@@ -625,140 +777,7 @@ $apps | Select-Object -Unique | Select-Object -First 300
       bindWindow(existingHwnd.hwnd, existingHwnd.pid)
       return
     }
-    const escaped = launchName.replace(/'/g, "''")
-    const result = await psAsync(`
-${WIN32_TYPES}
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public class CuLaunch {
-    public delegate bool EnumProc(IntPtr h, IntPtr lp);
-    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc cb, IntPtr lp);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder sb, int n);
-    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
-    public const int SW_SHOWMINNOACTIVE = 7;
-    // Get all visible window HWNDs as array
-    public static long[] GetAllVisibleHwnds() {
-        var list = new System.Collections.Generic.List<long>();
-        EnumWindows((h, _) => {
-            if (IsWindowVisible(h)) list.Add(h.ToInt64());
-            return true;
-        }, IntPtr.Zero);
-        return list.ToArray();
-    }
-    // Get PID for a single HWND
-    public static uint GetPidForHwnd(long hwnd) {
-        uint pid; GetWindowThreadProcessId((IntPtr)hwnd, out pid);
-        return pid;
-    }
-    // Get title for a single HWND
-    public static string GetTitle(long hwnd) {
-        var sb = new StringBuilder(256);
-        GetWindowText((IntPtr)hwnd, sb, 256);
-        return sb.ToString();
-    }
-}
-'@
-# Launch strategy: all exe-based, no GUI dialogs.
-# 1) exact path  2) exe in PATH  3) registry install dir  4) raw name
-$target = '${escaped}'
-$proc = $null
-
-# 1. Exact file path
-if (Test-Path $target) {
-    $proc = Start-Process $target -PassThru -ErrorAction SilentlyContinue
-}
-
-# 2. exe name in PATH (notepad.exe, code.exe, chrome.exe, etc.)
-if (-not $proc) {
-    # Try with .exe suffix if not already
-    $tryExe = if ($target -notmatch '[.]exe$') { "$target.exe" } else { $target }
-    $found = Get-Command $tryExe -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $found) { $found = Get-Command $target -ErrorAction SilentlyContinue | Select-Object -First 1 }
-    if ($found) { $proc = Start-Process $found.Source -PassThru -ErrorAction SilentlyContinue }
-}
-
-# 3. Search registry for install location by display name → find .exe
-if (-not $proc) {
-    $regPaths = @('HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*')
-    foreach ($p in $regPaths) {
-        $app = Get-ItemProperty $p -ErrorAction SilentlyContinue | Where-Object {
-            $_.DisplayName -and $_.DisplayName -match [regex]::Escape($target)
-        } | Select-Object -First 1
-        if ($app) {
-            # Try DisplayIcon (often the exe path), then InstallLocation
-            $exePath = $null
-            if ($app.DisplayIcon -and $app.DisplayIcon -match '[.]exe') {
-                $exePath = ($app.DisplayIcon -split ',')[0].Trim('"')
-            }
-            if (-not $exePath -and $app.InstallLocation) {
-                $exeFile = Get-ChildItem $app.InstallLocation -Filter '*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($exeFile) { $exePath = $exeFile.FullName }
-            }
-            if ($exePath -and (Test-Path $exePath)) {
-                $proc = Start-Process $exePath -PassThru -ErrorAction SilentlyContinue
-                break
-            }
-        }
-    }
-}
-
-# 4. Last resort: direct Start-Process (Windows may resolve it)
-if (-not $proc) { $proc = Start-Process -FilePath $target -PassThru -ErrorAction SilentlyContinue }
-
-if (-not $proc) { Write-Host "LAUNCH_FAILED"; exit }
-
-# Snapshot ALL visible window HWNDs before the new window appears
-$beforeHwnds = [CuLaunch]::GetAllVisibleHwnds()
-
-# Wait for a NEW window from our process PID
-$hwnd = 0
-for ($i = 0; $i -lt 50; $i++) {
-    Start-Sleep -Milliseconds 200
-    $afterHwnds = [CuLaunch]::GetAllVisibleHwnds()
-    # Find new windows (in after but not in before)
-    foreach ($h in $afterHwnds) {
-        if ($beforeHwnds -contains $h) { continue }
-        # New window found — check PID
-        $wPid = [CuLaunch]::GetPidForHwnd($h)
-        if ($wPid -eq [uint32]$proc.Id) {
-            $hwnd = $h; break  # exact PID match
-        }
-    }
-    if ($hwnd -ne 0) { break }
-    # PID didn't match (process redirect) — accept new window matching title hint
-    if ($i -gt 10) {
-        $hint = '${escaped}'.Split('\\')[-1].Replace('.exe','')
-        foreach ($h in $afterHwnds) {
-            if ($beforeHwnds -contains $h) { continue }
-            $title = [CuLaunch]::GetTitle($h)
-            if ($title -and $title.IndexOf($hint, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                $hwnd = $h; break
-            }
-        }
-        if ($hwnd -ne 0) { break }
-    }
-}
-if ($hwnd -eq 0) { Write-Host "HWND_NOT_FOUND|$($proc.Id)"; exit }
-# Move offscreen instead of minimizing — keeps window restored so
-# PrintWindow and SendMessage work without needing restore/re-minimize.
-# User cannot see the window at -32000,-32000.
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public class CuPos {
-    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int h2, uint f);
-    public const uint SWP_NOSIZE = 0x0001;
-    public const uint SWP_NOZORDER = 0x0004;
-    public const uint SWP_NOACTIVATE = 0x0010;
-}
-'@
-[CuPos]::SetWindowPos([IntPtr]::new([long]$hwnd), [IntPtr]::Zero, -32000, -32000, 0, 0, [CuPos]::SWP_NOSIZE -bor [CuPos]::SWP_NOZORDER -bor [CuPos]::SWP_NOACTIVATE) | Out-Null
-Write-Host "$hwnd|$($proc.Id)"
-`)
+    const result = await psAsync(buildOpenAppPsScript(launchName))
     if (!result) {
       throw new Error(
         `open(): failed to launch '${name}' — no output from launcher script`,
@@ -951,13 +970,17 @@ if ([CuWinMgmt]::IsIconic($h)) {
     const { boundHwnd } = getWin32BindingState()
     if (!boundHwnd) return false
     const hwnd = boundHwnd
+    const safeX = Math.trunc(Number.isFinite(x) ? x : 0)
+    const safeY = Math.trunc(Number.isFinite(y) ? y : 0)
     if (width !== undefined && height !== undefined) {
+      const safeW = Math.trunc(Number.isFinite(width) ? width : 0)
+      const safeH = Math.trunc(Number.isFinite(height) ? height : 0)
       ps(
-        `${WINDOW_MGMT_TYPES}; [CuWinMgmt]::SetWindowPos([IntPtr]::new([long]${hwnd}), [IntPtr]::Zero, ${x}, ${y}, ${width}, ${height}, [CuWinMgmt]::SWP_NOZORDER -bor [CuWinMgmt]::SWP_NOACTIVATE)`,
+        `${WINDOW_MGMT_TYPES}; [CuWinMgmt]::SetWindowPos([IntPtr]::new([long]${hwnd}), [IntPtr]::Zero, ${safeX}, ${safeY}, ${safeW}, ${safeH}, [CuWinMgmt]::SWP_NOZORDER -bor [CuWinMgmt]::SWP_NOACTIVATE)`,
       )
     } else {
       ps(
-        `${WINDOW_MGMT_TYPES}; [CuWinMgmt]::SetWindowPos([IntPtr]::new([long]${hwnd}), [IntPtr]::Zero, ${x}, ${y}, 0, 0, [CuWinMgmt]::SWP_NOSIZE -bor [CuWinMgmt]::SWP_NOZORDER -bor [CuWinMgmt]::SWP_NOACTIVATE)`,
+        `${WINDOW_MGMT_TYPES}; [CuWinMgmt]::SetWindowPos([IntPtr]::new([long]${hwnd}), [IntPtr]::Zero, ${safeX}, ${safeY}, 0, 0, [CuWinMgmt]::SWP_NOSIZE -bor [CuWinMgmt]::SWP_NOZORDER -bor [CuWinMgmt]::SWP_NOACTIVATE)`,
       )
     }
     return true
@@ -1013,4 +1036,9 @@ export const platform: Platform = {
   display,
   apps,
   windowManagement,
+}
+
+export const _test = {
+  WIN32_TYPES,
+  buildOpenAppPsScript,
 }

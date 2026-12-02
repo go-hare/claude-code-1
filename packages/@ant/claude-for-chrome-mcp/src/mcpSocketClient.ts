@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto'
 import { promises as fsPromises } from 'fs'
 import { createConnection } from 'net'
 import type { Socket } from 'net'
@@ -12,6 +13,12 @@ import type {
 } from './types.js'
 import { localPlatformLabel, toLoggerDetail } from './types.js'
 
+/** Maximum permitted single JSON frame payload over the local socket (32 MiB). */
+export const MAX_SOCKET_MESSAGE_BYTES = 32 * 1024 * 1024
+
+/** Maximum buffered unread bytes allowed before rejecting and closing the socket. */
+export const MAX_SOCKET_BUFFER_BYTES = MAX_SOCKET_MESSAGE_BYTES + 64 * 1024
+
 export class SocketConnectionError extends Error {
   constructor(message: string) {
     super(message)
@@ -20,8 +27,10 @@ export class SocketConnectionError extends Error {
 }
 
 interface ToolRequest {
+  id?: string
   method: string // "execute_tool"
   params?: {
+    request_id?: string
     client_id?: string // "desktop" | "claude-code"
     tool?: string
     args?: Record<string, unknown>
@@ -29,8 +38,17 @@ interface ToolRequest {
 }
 
 interface ToolResponse {
+  id?: string
+  request_id?: string
   result?: unknown
   error?: string
+}
+
+interface PendingSocketRequest {
+  id: string
+  resolve: (response: ToolResponse) => void
+  reject: (error: Error) => void
+  timeout: NodeJS.Timeout
 }
 
 interface Notification {
@@ -52,7 +70,8 @@ class McpSocketClient {
   private socket: Socket | null = null
   private connected = false
   private connecting = false
-  private responseCallback: ((response: ToolResponse) => void) | null = null
+  private pendingRequests = new Map<string, PendingSocketRequest>()
+  private requestQueue: Promise<void> = Promise.resolve()
   private notificationHandler: ((notification: Notification) => void) | null =
     null
   private responseBuffer = Buffer.alloc(0)
@@ -119,43 +138,7 @@ class McpSocketClient {
     })
 
     this.socket.on('data', (data: Buffer) => {
-      this.responseBuffer = Buffer.concat([this.responseBuffer, data])
-
-      while (this.responseBuffer.length >= 4) {
-        const length = this.responseBuffer.readUInt32LE(0)
-
-        if (this.responseBuffer.length < 4 + length) {
-          break
-        }
-
-        const messageBytes = this.responseBuffer.slice(4, 4 + length)
-        this.responseBuffer = this.responseBuffer.slice(4 + length)
-
-        try {
-          const message = JSON.parse(
-            messageBytes.toString('utf-8'),
-          ) as SocketMessage
-
-          if (isNotification(message)) {
-            logger.info(
-              `[${serverName}] Received notification: ${message.method}`,
-            )
-            if (this.notificationHandler) {
-              this.notificationHandler(message)
-            }
-          } else if (isToolResponse(message)) {
-            logger.info(`[${serverName}] Received tool response: ${message}`)
-            this.handleResponse(message)
-          } else {
-            logger.info(`[${serverName}] Received unknown message: ${message}`)
-          }
-        } catch (error) {
-          logger.info(
-            `[${serverName}] Failed to parse message:`,
-            toLoggerDetail(error),
-          )
-        }
-      }
+      this.handleData(data)
     })
 
     this.socket.on('error', (error: Error & { code?: string }) => {
@@ -166,6 +149,12 @@ class McpSocketClient {
       )
       this.connected = false
       this.connecting = false
+      this.responseBuffer = Buffer.alloc(0)
+      this.failPendingRequests(
+        new SocketConnectionError(
+          `[${serverName}] Socket error: ${error.message}`,
+        ),
+      )
 
       if (
         error.code &&
@@ -186,8 +175,100 @@ class McpSocketClient {
       clearTimeout(connectTimeout)
       this.connected = false
       this.connecting = false
+      this.responseBuffer = Buffer.alloc(0)
+      this.failPendingRequests(
+        new SocketConnectionError(`[${serverName}] Socket closed`),
+      )
       this.scheduleReconnect()
     })
+  }
+
+  private handleData(data: Buffer): void {
+    const { serverName, logger } = this.context
+
+    // Reject impossible header sizes before buffering/copying the incoming chunk
+    if (this.responseBuffer.length === 0 && data.length >= 4) {
+      const firstLength = data.readUInt32LE(0)
+      if (firstLength === 0 || firstLength > MAX_SOCKET_MESSAGE_BYTES) {
+        const err = new SocketConnectionError(
+          `[${serverName}] Invalid socket message length: ${firstLength} (allowed: 1..${MAX_SOCKET_MESSAGE_BYTES} bytes)`,
+        )
+        logger.warn(err.message)
+        this.responseBuffer = Buffer.alloc(0)
+        this.failPendingRequests(err)
+        this.closeSocket()
+        this.scheduleReconnect()
+        return
+      }
+    }
+
+    if (this.responseBuffer.length + data.length > MAX_SOCKET_BUFFER_BYTES) {
+      const err = new SocketConnectionError(
+        `[${serverName}] Socket response buffer exceeded limit (${MAX_SOCKET_BUFFER_BYTES} bytes)`,
+      )
+      logger.warn(err.message)
+      this.responseBuffer = Buffer.alloc(0)
+      this.failPendingRequests(err)
+      this.closeSocket()
+      this.scheduleReconnect()
+      return
+    }
+
+    this.responseBuffer =
+      this.responseBuffer.length === 0
+        ? Buffer.from(data)
+        : Buffer.concat([this.responseBuffer, data])
+
+    while (this.responseBuffer.length >= 4) {
+      const length = this.responseBuffer.readUInt32LE(0)
+
+      if (length === 0 || length > MAX_SOCKET_MESSAGE_BYTES) {
+        const err = new SocketConnectionError(
+          `[${serverName}] Invalid socket message length: ${length} (allowed: 1..${MAX_SOCKET_MESSAGE_BYTES} bytes)`,
+        )
+        logger.warn(err.message)
+        this.responseBuffer = Buffer.alloc(0)
+        this.failPendingRequests(err)
+        this.closeSocket()
+        this.scheduleReconnect()
+        return
+      }
+
+      if (this.responseBuffer.length < 4 + length) {
+        break
+      }
+
+      const messageBytes = this.responseBuffer.subarray(4, 4 + length)
+      this.responseBuffer =
+        this.responseBuffer.length === 4 + length
+          ? Buffer.alloc(0)
+          : Buffer.from(this.responseBuffer.subarray(4 + length))
+
+      try {
+        const message = JSON.parse(
+          messageBytes.toString('utf-8'),
+        ) as SocketMessage
+
+        if (isNotification(message)) {
+          logger.info(
+            `[${serverName}] Received notification: ${message.method}`,
+          )
+          if (this.notificationHandler) {
+            this.notificationHandler(message)
+          }
+        } else if (isToolResponse(message)) {
+          logger.info(`[${serverName}] Received tool response`)
+          this.handleResponse(message)
+        } else {
+          logger.info(`[${serverName}] Received unknown message`)
+        }
+      } catch (error) {
+        logger.info(
+          `[${serverName}] Failed to parse message:`,
+          toLoggerDetail(error),
+        )
+      }
+    }
   }
 
   private scheduleReconnect(): void {
@@ -240,11 +321,63 @@ class McpSocketClient {
     }, delay)
   }
 
+  private failPendingRequests(error: Error): void {
+    if (this.pendingRequests.size === 0) {
+      return
+    }
+    const entries = [...this.pendingRequests.values()]
+    this.pendingRequests.clear()
+    for (const pending of entries) {
+      clearTimeout(pending.timeout)
+      pending.reject(error)
+    }
+  }
+
+  private enqueueRequest<T>(task: () => Promise<T>): Promise<T> {
+    const prev = this.requestQueue
+    let release!: () => void
+    this.requestQueue = new Promise<void>(resolve => {
+      release = resolve
+    })
+    return prev.then(async () => {
+      try {
+        return await task()
+      } finally {
+        release()
+      }
+    })
+  }
+
   private handleResponse(response: ToolResponse): void {
-    if (this.responseCallback) {
-      const callback = this.responseCallback
-      this.responseCallback = null
-      callback(response)
+    const responseId =
+      typeof response.id === 'string'
+        ? response.id
+        : typeof response.request_id === 'string'
+          ? response.request_id
+          : undefined
+
+    let pending: PendingSocketRequest | undefined
+    if (responseId !== undefined) {
+      pending = this.pendingRequests.get(responseId)
+      if (!pending) {
+        this.context.logger.warn(
+          `[${this.context.serverName}] Dropping tool response for unknown or expired request id: ${responseId}`,
+        )
+        return
+      }
+      this.pendingRequests.delete(responseId)
+    } else {
+      const oldestKey = this.pendingRequests.keys().next().value
+      if (oldestKey === undefined) {
+        return
+      }
+      pending = this.pendingRequests.get(oldestKey)
+      this.pendingRequests.delete(oldestKey)
+    }
+
+    if (pending) {
+      clearTimeout(pending.timeout)
+      pending.resolve(response)
     }
   }
 
@@ -298,17 +431,38 @@ class McpSocketClient {
   ): Promise<ToolResponse> {
     const { serverName } = this.context
 
-    if (!this.socket) {
+    if (!this.socket || this.socket.destroyed) {
       throw new SocketConnectionError(
         `[${serverName}] Cannot send request: not connected`,
       )
     }
 
     const socket = this.socket
+    const requestId = request.id ?? request.params?.request_id ?? randomUUID()
+    const wireRequest: ToolRequest = {
+      ...request,
+      id: requestId,
+      params: {
+        ...request.params,
+        request_id: requestId,
+      },
+    }
+
+    const requestJson = JSON.stringify(wireRequest)
+    const requestBytes = Buffer.from(requestJson, 'utf-8')
+    if (requestBytes.length > MAX_SOCKET_MESSAGE_BYTES) {
+      throw new SocketConnectionError(
+        `[${serverName}] Outgoing request exceeds maximum frame size (${requestBytes.length} > ${MAX_SOCKET_MESSAGE_BYTES} bytes)`,
+      )
+    }
+
+    const lengthPrefix = Buffer.allocUnsafe(4)
+    lengthPrefix.writeUInt32LE(requestBytes.length, 0)
+    const message = Buffer.concat([lengthPrefix, requestBytes])
 
     return new Promise((resolve, reject) => {
       const timeout = setTimeout(() => {
-        this.responseCallback = null
+        this.pendingRequests.delete(requestId)
         reject(
           new SocketConnectionError(
             `[${serverName}] Tool request timed out after ${timeoutMs}ms`,
@@ -316,19 +470,27 @@ class McpSocketClient {
         )
       }, timeoutMs)
 
-      this.responseCallback = response => {
-        clearTimeout(timeout)
-        resolve(response)
-      }
+      this.pendingRequests.set(requestId, {
+        id: requestId,
+        resolve,
+        reject,
+        timeout,
+      })
 
-      const requestJson = JSON.stringify(request)
-      const requestBytes = Buffer.from(requestJson, 'utf-8')
-
-      const lengthPrefix = Buffer.allocUnsafe(4)
-      lengthPrefix.writeUInt32LE(requestBytes.length, 0)
-
-      const message = Buffer.concat([lengthPrefix, requestBytes])
-      socket.write(message)
+      socket.write(message, writeErr => {
+        if (writeErr) {
+          const pending = this.pendingRequests.get(requestId)
+          if (pending) {
+            this.pendingRequests.delete(requestId)
+            clearTimeout(pending.timeout)
+            pending.reject(
+              new SocketConnectionError(
+                `[${serverName}] Failed to write tool request: ${writeErr.message}`,
+              ),
+            )
+          }
+        }
+      })
     })
   }
 
@@ -353,6 +515,10 @@ class McpSocketClient {
   /**
    * Send a request with automatic retry on connection errors.
    *
+   * Requests are serialized via `enqueueRequest` so concurrent `callTool`
+   * invocations never race on the shared socket or overwrite pending callbacks,
+   * while `pendingRequests` correlates responses by request ID when echoed.
+   *
    * On connection error or timeout, the native host may be a zombie (connected
    * to dead Chrome). Force reconnect to pick up a fresh native host process
    * and retry once.
@@ -361,24 +527,26 @@ class McpSocketClient {
     request: ToolRequest,
     timeoutMs = 30000,
   ): Promise<unknown> {
-    const { serverName, logger } = this.context
+    return this.enqueueRequest(async () => {
+      const { serverName, logger } = this.context
 
-    try {
-      return await this.sendRequest(request, timeoutMs)
-    } catch (error) {
-      if (!(error instanceof SocketConnectionError)) {
-        throw error
+      try {
+        return await this.sendRequest(request, timeoutMs)
+      } catch (error) {
+        if (!(error instanceof SocketConnectionError)) {
+          throw error
+        }
+
+        logger.info(
+          `[${serverName}] Connection error, forcing reconnect and retrying: ${error.message}`,
+        )
+
+        this.closeSocket()
+        await this.ensureConnected()
+
+        return await this.sendRequest(request, timeoutMs)
       }
-
-      logger.info(
-        `[${serverName}] Connection error, forcing reconnect and retrying: ${error.message}`,
-      )
-
-      this.closeSocket()
-      await this.ensureConnected()
-
-      return await this.sendRequest(request, timeoutMs)
-    }
+    })
   }
 
   public async setPermissionMode(
@@ -434,6 +602,12 @@ class McpSocketClient {
     }
     this.connected = false
     this.connecting = false
+    this.responseBuffer = Buffer.alloc(0)
+    this.failPendingRequests(
+      new SocketConnectionError(
+        `[${this.context.serverName}] Socket connection closed`,
+      ),
+    )
   }
 
   private cleanup(): void {
@@ -445,7 +619,6 @@ class McpSocketClient {
     this.closeSocket()
     this.reconnectAttempts = 0
     this.responseBuffer = Buffer.alloc(0)
-    this.responseCallback = null
   }
 
   public disconnect(): void {

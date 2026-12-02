@@ -12,7 +12,9 @@
  */
 
 import { spawn, spawnSync } from 'node:child_process'
-import { readFile } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { Platform } from './index.js'
 import type {
   InputPlatform,
@@ -241,25 +243,38 @@ const input: InputPlatform = {
 // Screenshot — scrot → JPEG conversion
 // ---------------------------------------------------------------------------
 
-const SCREENSHOT_TMP = '/tmp/cu-screenshot-tmp.png'
-const SCREENSHOT_JPG = '/tmp/cu-screenshot.jpg'
+async function withPrivateScreenshotDir<T>(
+  fn: (dir: string) => Promise<T>,
+): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), 'cu-screenshot-'))
+  await chmod(dir, 0o700)
+  try {
+    return await fn(dir)
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+  }
+}
 
 async function pngToJpegBase64(
+  dir: string,
   pngPath: string,
   width: number,
   height: number,
 ): Promise<ScreenshotResult> {
+  const jpgPath = join(dir, 'capture.jpg')
   // Try ImageMagick convert first
   if (commandExists('convert')) {
-    await runAsync(['convert', pngPath, '-quality', '75', SCREENSHOT_JPG])
-    const buffer = await readFile(SCREENSHOT_JPG)
+    await runAsync(['convert', pngPath, '-quality', '75', jpgPath])
+    await chmod(jpgPath, 0o600).catch(() => {})
+    const buffer = await readFile(jpgPath)
     return { base64: buffer.toString('base64'), width, height }
   }
 
   // Fallback: ffmpeg
   if (commandExists('ffmpeg')) {
-    await runAsync(['ffmpeg', '-y', '-i', pngPath, '-q:v', '5', SCREENSHOT_JPG])
-    const buffer = await readFile(SCREENSHOT_JPG)
+    await runAsync(['ffmpeg', '-y', '-i', pngPath, '-q:v', '5', jpgPath])
+    await chmod(jpgPath, 0o600).catch(() => {})
+    const buffer = await readFile(jpgPath)
     return { base64: buffer.toString('base64'), width, height }
   }
 
@@ -271,24 +286,40 @@ async function pngToJpegBase64(
 const screenshot: ScreenshotPlatform = {
   async captureScreen(displayId) {
     try {
-      await runAsync(['scrot', '-o', SCREENSHOT_TMP])
-      const size = display.getSize(displayId)
-      return pngToJpegBase64(SCREENSHOT_TMP, size.width, size.height)
+      return await withPrivateScreenshotDir(async dir => {
+        const pngPath = join(dir, 'capture.png')
+        await runAsync(['scrot', '-o', pngPath])
+        await chmod(pngPath, 0o600).catch(() => {})
+        const size = display.getSize(displayId)
+        return pngToJpegBase64(dir, pngPath, size.width, size.height)
+      })
     } catch {
       return { base64: '', width: 0, height: 0 }
     }
   },
 
   async captureRegion(x, y, w, h) {
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(w) ||
+      !Number.isFinite(h)
+    ) {
+      throw new Error('captureRegion coordinates must be finite numbers')
+    }
     try {
-      await runAsync([
-        'scrot',
-        '-a',
-        `${x},${y},${w},${h}`,
-        '-o',
-        SCREENSHOT_TMP,
-      ])
-      return pngToJpegBase64(SCREENSHOT_TMP, w, h)
+      return await withPrivateScreenshotDir(async dir => {
+        const pngPath = join(dir, 'capture.png')
+        await runAsync([
+          'scrot',
+          '-a',
+          `${Math.round(x)},${Math.round(y)},${Math.round(w)},${Math.round(h)}`,
+          '-o',
+          pngPath,
+        ])
+        await chmod(pngPath, 0o600).catch(() => {})
+        return pngToJpegBase64(dir, pngPath, w, h)
+      })
     } catch {
       return { base64: '', width: w, height: h }
     }
@@ -298,18 +329,21 @@ const screenshot: ScreenshotPlatform = {
     try {
       // Use xdotool to get window geometry, then import (ImageMagick) to capture
       if (commandExists('import')) {
-        const jpgPath = '/tmp/cu-window-capture.jpg'
-        await runAsync(['import', '-window', hwnd, '-quality', '75', jpgPath])
+        return await withPrivateScreenshotDir(async dir => {
+          const jpgPath = join(dir, 'window.jpg')
+          await runAsync(['import', '-window', hwnd, '-quality', '75', jpgPath])
+          await chmod(jpgPath, 0o600).catch(() => {})
 
-        // Get dimensions from xdotool
-        const geom = run(['xdotool', 'getwindowgeometry', '--shell', hwnd])
-        const wMatch = geom.match(/WIDTH=(\d+)/)
-        const hMatch = geom.match(/HEIGHT=(\d+)/)
-        const width = wMatch ? Number(wMatch[1]) : 0
-        const height = hMatch ? Number(hMatch[1]) : 0
+          // Get dimensions from xdotool
+          const geom = run(['xdotool', 'getwindowgeometry', '--shell', hwnd])
+          const wMatch = geom.match(/WIDTH=(\d+)/)
+          const hMatch = geom.match(/HEIGHT=(\d+)/)
+          const width = wMatch ? Number(wMatch[1]) : 0
+          const height = hMatch ? Number(hMatch[1]) : 0
 
-        const buffer = await readFile(jpgPath)
-        return { base64: buffer.toString('base64'), width, height }
+          const buffer = await readFile(jpgPath)
+          return { base64: buffer.toString('base64'), width, height }
+        })
       }
       return null
     } catch {

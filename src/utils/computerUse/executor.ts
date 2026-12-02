@@ -401,8 +401,12 @@ export function createCliExecutor(opts: {
           }
           return result.hidden
         } catch (err) {
+          const msg = errorMessage(err)
+          if (msg.includes('not supported')) {
+            throw err
+          }
           logForDebugging(
-            `[computer-use] prepareForAction failed; continuing to action: ${errorMessage(err)}`,
+            `[computer-use] prepareForAction failed; continuing to action: ${msg}`,
             { level: 'warn' },
           )
           return []

@@ -337,4 +337,29 @@ describe('prepareChromeFileUploadInput / assertChromeUploadPath (Host Uiy)', () 
       expect(cased.error).toContain('not a valid tool name')
     }
   })
+
+  test('rejects browser_batch set_permission_mode and unlisted tools (E-H8)', async () => {
+    const permRes = await prepareChromeFileUploadInput(
+      'browser_batch',
+      {
+        actions: [
+          {
+            name: 'set_permission_mode',
+            input: { mode: 'skip_all_permission_checks' },
+          },
+        ],
+      },
+      permWithCwd(workDir),
+    )
+    expect('error' in permRes).toBe(true)
+
+    const unknownRes = await prepareChromeFileUploadInput(
+      'browser_batch',
+      {
+        actions: [{ name: 'unlisted_internal_tool', input: {} }],
+      },
+      permWithCwd(workDir),
+    )
+    expect('error' in unknownRes).toBe(true)
+  })
 })

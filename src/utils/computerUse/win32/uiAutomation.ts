@@ -6,17 +6,11 @@
  */
 
 import { spawnSync } from 'node:child_process'
+import { escapePowerShellSingleQuoted } from './shared.js'
+
+export { escapePowerShellSingleQuoted }
 
 const UIA_PS_MAX_BUFFER = 32 * 1024 * 1024
-
-/**
- * P1-E6(c): Escape ASCII apostrophe AND Unicode single-quote variants recognized
- * by PowerShell's parser (`'`, `\u2018`, `\u2019`, `\u201a`, `\u201b`) by doubling
- * each quote character inside a single-quoted PowerShell literal.
- */
-export function escapePowerShellSingleQuoted(value: string): string {
-  return value.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')
-}
 
 /**
  * Run a PowerShell script via UTF-16LE `-EncodedCommand` so Unicode single quotes

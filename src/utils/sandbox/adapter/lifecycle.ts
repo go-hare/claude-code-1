@@ -204,9 +204,18 @@ export async function initialize(
   ) => {
     const target = resolveActiveSandboxAskTarget()
     if (!target) {
+      logForDebugging(
+        `[sandbox] Blocked network request to ${hostPattern.host} (no unambiguous sandbox ask target)`,
+      )
       return false
     }
     const invokeForTarget = async (): Promise<boolean> => {
+      if (
+        !target.hostState.sandboxStartedOnce ||
+        target.hostState.sandboxDisabledThisSession
+      ) {
+        return false
+      }
       if (shouldAllowManagedSandboxDomainsOnly()) {
         logForDebugging(
           `[sandbox] Blocked network request to ${hostPattern.host} (allowManagedDomainsOnly)`,
@@ -264,16 +273,19 @@ export async function initialize(
       setSandboxCommandNetworkListsOffered(hasNetworkLists)
 
       const mergedConfig = withMergedLiveSessionAllowedHosts(runtimeConfig)
+      const winBackend =
+        platForInit === 'windows'
+          ? resolveWindowsBackendChoice().backend
+          : undefined
       if (
-        process.env.NODE_ENV === 'test' &&
         platForInit === 'windows' &&
-        process.platform !== 'win32'
+        (winBackend === 'mxc' ||
+          (process.env.NODE_ENV === 'test' && process.platform !== 'win32'))
       ) {
-        // Test-only simulated Windows mode: cross-platform unit tests override
-        // getPlatform() to 'windows' on macOS/Linux CI where
-        // @anthropic-ai/sandbox-runtime checks process.platform directly and
-        // would probe host OS deps (like Linux socat/bwrap) instead of Windows.
-        // Seed its config directly; real production never enters this branch.
+        // MXC BaseContainer mode needs no srt-win user provisioning, and
+        // cross-platform unit tests override getPlatform() to 'windows' on
+        // macOS/Linux CI where @anthropic-ai/sandbox-runtime checks
+        // process.platform directly.
         BaseSandboxManager.updateConfig(mergedConfig)
       } else {
         // Log monitor is automatically enabled for macOS

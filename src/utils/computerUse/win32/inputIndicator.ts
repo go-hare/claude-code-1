@@ -18,7 +18,11 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { registerCleanup } from '../../cleanupRegistry.js'
 import { getBootstrapSessionHost, HostSlot } from '../../sessionHost.js'
-import { validateHwnd, getTmpDir } from './shared.js'
+import {
+  escapePowerShellSingleQuoted,
+  getTmpDir,
+  validateHwnd,
+} from './shared.js'
 
 const INDICATOR_WIDTH = 350
 const INDICATOR_HEIGHT = 28
@@ -104,7 +108,7 @@ function hideIndicatorState(
 }
 
 function buildIndicatorScript(hwnd: string, sf: string): string {
-  const sfEsc = sf.replace(/\\/g, '\\\\')
+  const sfEsc = escapePowerShellSingleQuoted(sf)
   return `
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing

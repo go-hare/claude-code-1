@@ -1,7 +1,9 @@
 use super::common::*;
 use super::win_account::*;
 use super::win_ffi::*;
-use crate::protocol::{DeniesRequest, DeniesResponse};
+use crate::protocol::{
+    AclGrantRequest, AclPathOutcome, AclStampRequest, DeniesRequest, DeniesResponse,
+};
 use crate::security::{
     canonicalize_path_best_effort, reject_symlinks_and_reparse_points, sanitize_path,
 };
@@ -108,11 +110,6 @@ fn inspect_file_identity_and_deny_aces(
             });
         }
 
-        let required_inherit = if is_dir {
-            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-        } else {
-            0
-        };
         let mut combined_deny_mask: Dword = 0;
         for idx in 0..size_info.ace_count {
             let mut ace_ptr: *mut c_void = ptr::null_mut();
@@ -123,7 +120,9 @@ fn inspect_file_identity_and_deny_aces(
             if hdr.ace_type != ACCESS_DENIED_ACE_TYPE || (hdr.ace_size as usize) < 12 {
                 continue;
             }
-            if (hdr.ace_flags & required_inherit) != required_inherit {
+            // M5: Reject INHERIT_ONLY_ACE (applies only to future children, not the directory itself)
+            // and require (OI)(CI) on directories.
+            if !deny_ace_applies_to_target(hdr.ace_flags, is_dir) {
                 continue;
             }
             let deny_ace = ace_ptr as *const AccessDeniedAce;
@@ -140,6 +139,200 @@ fn inspect_file_identity_and_deny_aces(
                 == REQUIRED_DENY_READ_MASK,
             has_deny_write: (combined_deny_mask & DENY_WRITE_ACCESS_MASK) == DENY_WRITE_ACCESS_MASK,
         })
+    }
+}
+
+/// H1: Atomically verifies on a live non-reparse kernel handle that `path` is NOT an OS-protected
+/// system path, NOT a reparse point, NOT owned by a privileged system principal (and matches
+/// `expected_owner_sid` when provided), and currently carries an explicit `Low` (`S-1-16-4096`)
+/// Mandatory Integrity Label — ONLY then raising the label to `Medium` (`S-1-16-8192`) directly
+/// on the same handle via `SetSecurityInfo(LABEL_SECURITY_INFORMATION)`.
+///
+/// Returns `Ok(true)` if raised from Low -> Medium, `Ok(false)` if no-op (not Low IL), or `Err`
+/// if rejected/failed. Never downgrades Medium/High/System IL targets.
+pub(super) fn restore_low_integrity_to_medium_atomic(
+    path: &Path,
+    expected_owner_sid: Option<&str>,
+) -> Result<bool, BackendError> {
+    let path_str = path.to_string_lossy();
+    if is_protected_system_path_for_il_restore(&path_str) {
+        return Err(BackendError::validation(format!(
+            "Refusing integrity-level restore on protected system path '{}'",
+            path.display()
+        )));
+    }
+    reject_symlinks_and_reparse_points(path).map_err(BackendError::validation)?;
+
+    let wide = to_wide_null(&path_str);
+    unsafe {
+        let h = CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL | WRITE_OWNER,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return Err(BackendError::runtime(format!(
+                "Failed to open '{}' for atomic IL verification/restore (error {})",
+                path.display(),
+                GetLastError()
+            )));
+        }
+        let _handle_guard = OwnedHandle(h);
+
+        let mut info: ByHandleFileInformation = std::mem::zeroed();
+        if GetFileInformationByHandle(h, &mut info) == FALSE {
+            return Err(BackendError::runtime(format!(
+                "GetFileInformationByHandle failed for '{}' (error {})",
+                path.display(),
+                GetLastError()
+            )));
+        }
+        if (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(BackendError::validation(format!(
+                "Refusing integrity-level restore on '{}': target is an NTFS reparse point",
+                path.display()
+            )));
+        }
+        let is_dir = (info.dw_file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+        let mut owner_sid: *mut c_void = ptr::null_mut();
+        let mut sacl: *mut c_void = ptr::null_mut();
+        let mut sd: *mut c_void = ptr::null_mut();
+        let sec_rc = GetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION,
+            &mut owner_sid,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sacl,
+            &mut sd,
+        );
+        let _sd_guard = OwnedLocalAlloc(sd);
+        if sec_rc != 0 {
+            return Err(BackendError::runtime(format!(
+                "GetSecurityInfo(OWNER|LABEL) failed for '{}' (error {sec_rc})",
+                path.display()
+            )));
+        }
+
+        let owner_str = sid_ptr_to_string(owner_sid).ok_or_else(|| {
+            BackendError::runtime(format!(
+                "Failed to read owner SID for '{}'; refusing IL restore",
+                path.display()
+            ))
+        })?;
+        if is_privileged_owner_sid(&owner_str) {
+            return Err(BackendError::validation(format!(
+                "Refusing integrity-level restore on '{}': owned by privileged SID '{owner_str}'",
+                path.display()
+            )));
+        }
+        if let Some(expected) = expected_owner_sid {
+            if !owner_str.eq_ignore_ascii_case(expected) {
+                return Err(BackendError::validation(format!(
+                    "Refusing integrity-level restore on '{}': owner '{owner_str}' does not match user SID '{expected}'",
+                    path.display()
+                )));
+            }
+        }
+
+        // Inspect live SACL mandatory label ACE (ignoring INHERIT_ONLY_ACE).
+        let mut current_il_rid: Option<u32> = None;
+        if !sacl.is_null() {
+            let mut size_info = AclSizeInformation {
+                ace_count: 0,
+                acl_bytes_in_use: 0,
+                acl_bytes_free: 0,
+            };
+            if GetAclInformation(
+                sacl,
+                &mut size_info as *mut AclSizeInformation as *mut c_void,
+                std::mem::size_of::<AclSizeInformation>() as Dword,
+                ACL_SIZE_INFORMATION_CLASS,
+            ) != FALSE
+            {
+                for idx in 0..size_info.ace_count {
+                    let mut ace_ptr: *mut c_void = ptr::null_mut();
+                    if GetAce(sacl, idx, &mut ace_ptr) == FALSE || ace_ptr.is_null() {
+                        continue;
+                    }
+                    let hdr = &*(ace_ptr as *const AceHeader);
+                    if hdr.ace_type != SYSTEM_MANDATORY_LABEL_ACE_TYPE
+                        || (hdr.ace_size as usize) < 12
+                        || (hdr.ace_flags & INHERIT_ONLY_ACE) != 0
+                    {
+                        continue;
+                    }
+                    // SYSTEM_MANDATORY_LABEL_ACE shares the exact Header+Mask+SidStart layout.
+                    let label_ace = ace_ptr as *const AccessDeniedAce;
+                    let sid_ptr = ptr::addr_of!((*label_ace).sid_start) as *const c_void;
+                    if let Some(label_sid_str) = sid_ptr_to_string(sid_ptr) {
+                        if let Some(rid) = parse_mandatory_label_sid_rid(&label_sid_str) {
+                            current_il_rid = Some(rid);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // H1: NEVER downgrade Medium/High/System/ProtectedProcess IL to Medium.
+        // Only raise targets whose live integrity label is explicitly Low (0x1000).
+        if !is_integrity_level_eligible_for_medium_restore(current_il_rid) {
+            return Ok(false);
+        }
+
+        let medium_sid = well_known_sid_to_owned_sid("S-1-16-8192")?;
+        let acl_bytes = ((16usize + medium_sid.byte_len as usize + 7) & !7) as Dword;
+        let mut new_sacl = vec![0u64; (acl_bytes as usize) / 8];
+        if InitializeAcl(new_sacl.as_mut_ptr() as *mut c_void, acl_bytes, ACL_REVISION) == FALSE {
+            return Err(BackendError::runtime(format!(
+                "InitializeAcl(SACL) failed for '{}' (error {})",
+                path.display(),
+                GetLastError()
+            )));
+        }
+        let ace_flags: Dword = if is_dir {
+            (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) as Dword
+        } else {
+            0
+        };
+        if AddMandatoryAce(
+            new_sacl.as_mut_ptr() as *mut c_void,
+            ACL_REVISION,
+            ace_flags,
+            SYSTEM_MANDATORY_LABEL_NO_WRITE_UP,
+            medium_sid.as_ptr(),
+        ) == FALSE
+        {
+            return Err(BackendError::runtime(format!(
+                "AddMandatoryAce(Medium) failed for '{}' (error {})",
+                path.display(),
+                GetLastError()
+            )));
+        }
+
+        let set_rc = SetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            new_sacl.as_mut_ptr() as *mut c_void,
+        );
+        if set_rc != 0 {
+            return Err(BackendError::runtime(format!(
+                "SetSecurityInfo(LABEL_SECURITY_INFORMATION) failed for '{}' (error {set_rc})",
+                path.display()
+            )));
+        }
+        Ok(true)
     }
 }
 
@@ -371,6 +564,25 @@ pub(super) fn load_tracked_denies(file: &Path) -> TrackedDeniesFile {
     parse_tracked_denies_file(&raw)
 }
 
+pub(super) fn load_tracked_denies_with_legacy_fallback() -> (std::path::PathBuf, TrackedDeniesFile) {
+    let primary = denies_state_file();
+    if primary.exists() {
+        return (primary.clone(), load_tracked_denies(&primary));
+    }
+    let legacy = legacy_denies_state_file();
+    if legacy.exists() {
+        return (primary, load_tracked_denies(&legacy));
+    }
+    (
+        primary,
+        TrackedDeniesFile {
+            schema_version: DENIES_SCHEMA_VERSION,
+            entries: BTreeMap::new(),
+            identities: BTreeMap::new(),
+        },
+    )
+}
+
 pub(super) fn save_tracked_denies(
     file: &Path,
     schema_version: u64,
@@ -380,7 +592,13 @@ pub(super) fn save_tracked_denies(
 ) {
     if let Some(parent) = file.parent() {
         if !parent.exists() {
-            if harden_state_dir_acl(parent, real_user_sid).is_err() {
+            if is_process_elevated() {
+                if let Some(root) = parent.parent() {
+                    if harden_state_dir_acl(root, real_user_sid).is_err() {
+                        return;
+                    }
+                }
+            } else if std::fs::create_dir_all(parent).is_err() {
                 return;
             }
         }
@@ -419,8 +637,7 @@ pub fn cmd_denies(req: &DeniesRequest) -> Result<DeniesResponse, BackendError> {
     let icacls = icacls_exe_path()?;
     let started = Instant::now();
     let deadline = req.deadline_ms.map(Duration::from_millis);
-    let state_file = state_dir().join("denies.json");
-    let loaded = load_tracked_denies(&state_file);
+    let (state_file, loaded) = load_tracked_denies_with_legacy_fallback();
     let loaded_schema_version = loaded.schema_version;
     let previous = loaded.entries;
     let previous_identities = loaded.identities;
@@ -732,22 +949,46 @@ pub fn cmd_denies(req: &DeniesRequest) -> Result<DeniesResponse, BackendError> {
                     continue;
                 }
                 if prefix == "A" {
-                    // R3-P1-5 & P1-E1(a): Revoke stale allow_write grant and restore Medium IL.
-                    let _ = Command::new(&icacls)
+                    // R3-P1-5 & P1-E1(a) & H1 & M5: Revoke stale allow_write grant and atomically
+                    // restore Low->Medium IL, checking BOTH statuses and retaining `old_key` in
+                    // denies.json if cleanup fails so Modify + Low IL grants never leak permanently.
+                    let rm_ok = Command::new(&icacls)
                         .arg(&old_path)
                         .arg("/remove:g")
                         .arg(&sid_arg)
                         .arg("/L")
-                        .status();
-                    if old_path_ref.exists() {
-                        let il_arg =
-                            icacls_integrity_label_arg("Medium", old_path_ref.is_dir());
-                        let _ = Command::new(&icacls)
-                            .arg(&old_path)
-                            .arg("/setintegritylevel")
-                            .arg(&il_arg)
-                            .arg("/L")
-                            .status();
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    let il_ok = if old_path_ref.exists() {
+                        match restore_low_integrity_to_medium_atomic(
+                            old_path_ref,
+                            current_sid.as_deref(),
+                        ) {
+                            Ok(_) => true,
+                            Err(err) => {
+                                unguarded_errors.push(format!(
+                                    "Failed to restore Medium IL for stale allow_write '{old_path}': {}",
+                                    err.message
+                                ));
+                                false
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    if !rm_ok {
+                        unguarded_errors.push(format!(
+                            "icacls /remove:g failed for stale allow_write '{old_path}'"
+                        ));
+                    }
+                    if rm_ok && il_ok {
+                        handed_back += 1;
+                    } else {
+                        next_tracked.insert(old_key.clone(), raw_old_path.clone());
+                        if let Some(old_id) = previous_identities.get(old_key) {
+                            next_identities.insert(old_key.clone(), old_id.clone());
+                        }
                     }
                     continue;
                 }
@@ -787,17 +1028,27 @@ pub fn cmd_denies(req: &DeniesRequest) -> Result<DeniesResponse, BackendError> {
                         ));
                     }
                 } else {
-                    let _ = replace_sandbox_deny_aces_atomic(old_path_ref, &sandbox_sid_owned, &[])
-                        .or_else(|_| {
-                            Command::new(&icacls)
+                    let removed_ok =
+                        replace_sandbox_deny_aces_atomic(old_path_ref, &sandbox_sid_owned, &[])
+                            .is_ok()
+                            || Command::new(&icacls)
                                 .arg(&old_path)
                                 .arg("/remove:d")
                                 .arg(&sid_arg)
                                 .arg("/L")
                                 .status()
-                                .map(|_| ())
-                                .map_err(|e| BackendError::runtime(e.to_string()))
-                        });
+                                .map(|s| s.success())
+                                .unwrap_or(false);
+                    if !removed_ok {
+                        next_tracked.insert(old_key.clone(), raw_old_path.clone());
+                        if let Some(old_id) = previous_identities.get(old_key) {
+                            next_identities.insert(old_key.clone(), old_id.clone());
+                        }
+                        unguarded_errors.push(format!(
+                            "Failed to remove stale deny ACE '{old_key}' for '{old_path}'"
+                        ));
+                        continue;
+                    }
                 }
                 handed_back += 1;
             }
@@ -835,4 +1086,377 @@ pub fn cmd_denies(req: &DeniesRequest) -> Result<DeniesResponse, BackendError> {
         stands,
         handed_back,
     })
+}
+
+fn load_win_acl_holders() -> AclHoldersTable {
+    let file = acl_holders_state_file();
+    if reject_symlinks_and_reparse_points(&file).is_err() {
+        return AclHoldersTable::default();
+    }
+    std::fs::read_to_string(&file)
+        .map(|raw| AclHoldersTable::from_json(&raw))
+        .unwrap_or_default()
+}
+
+fn save_win_acl_holders(table: &AclHoldersTable, real_user_sid: Option<&str>) -> Result<(), BackendError> {
+    let file = acl_holders_state_file();
+    if let Some(parent) = file.parent() {
+        if !parent.exists() {
+            if is_process_elevated() {
+                if let Some(root) = parent.parent() {
+                    harden_state_dir_acl(root, real_user_sid)?;
+                }
+            } else {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    BackendError::runtime(format!(
+                        "Failed to create ACL holders directory '{}': {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+        }
+    }
+    write_state_file_safely(&file, &table.to_json())
+}
+
+pub fn cmd_acl_grant(
+    opts: &AclHolderOptions,
+    req: &AclGrantRequest,
+) -> Result<(), BackendError> {
+    let current_sid = current_user_sid();
+    validate_acl_holder_options(opts, current_sid.as_deref())?;
+    let _sandbox_sid_owned = string_sid_to_owned_sid(&opts.sandbox_user_sid)?;
+    let icacls = icacls_exe_path()?;
+    let sid_arg = format!("*{}", opts.sandbox_user_sid);
+    let mut table = load_win_acl_holders();
+
+    for raw in &req.read {
+        let sanitized = sanitize_path(raw).map_err(BackendError::validation)?;
+        reject_symlinks_and_reparse_points(Path::new(&sanitized))
+            .map_err(BackendError::validation)?;
+        let canon = canonicalize_path_best_effort(&sanitized).map_err(BackendError::validation)?;
+        reject_symlinks_and_reparse_points(&canon).map_err(BackendError::validation)?;
+        if !canon.exists() {
+            continue;
+        }
+        let canon_str = canon.to_string_lossy().into_owned();
+        let is_dir = canon.is_dir();
+        let perm_arg = icacls_perm_arg(&sid_arg, "RX", is_dir);
+        let ok = Command::new(&icacls)
+            .arg(&canon)
+            .arg("/grant")
+            .arg(&perm_arg)
+            .arg("/L")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return Err(BackendError::runtime(format!(
+                "icacls /grant RX failed for '{canon_str}'"
+            )));
+        }
+        let key = normalize_windows_path_key(&canon_str);
+        table.record_entry(
+            &opts.sandbox_user_sid,
+            opts.holder_pid,
+            "GR",
+            &key,
+            &canon_str,
+            false,
+        );
+    }
+
+    for raw in &req.write {
+        let sanitized = sanitize_path(raw).map_err(BackendError::validation)?;
+        reject_symlinks_and_reparse_points(Path::new(&sanitized))
+            .map_err(BackendError::validation)?;
+        let canon = canonicalize_path_best_effort(&sanitized).map_err(BackendError::validation)?;
+        reject_symlinks_and_reparse_points(&canon).map_err(BackendError::validation)?;
+        if !canon.exists() {
+            continue;
+        }
+        let canon_str = canon.to_string_lossy().into_owned();
+        if is_protected_system_path_for_il_restore(&canon_str) {
+            return Err(BackendError::validation(format!(
+                "Refusing write grant on protected system path '{canon_str}'"
+            )));
+        }
+        let is_dir = canon.is_dir();
+        let perm_arg = icacls_perm_arg(&sid_arg, "M", is_dir);
+        let grant_ok = Command::new(&icacls)
+            .arg(&canon)
+            .arg("/grant")
+            .arg(&perm_arg)
+            .arg("/L")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !grant_ok {
+            return Err(BackendError::runtime(format!(
+                "icacls /grant M failed for '{canon_str}'"
+            )));
+        }
+        let il_arg = icacls_integrity_label_arg("Low", is_dir);
+        let il_ok = Command::new(&icacls)
+            .arg(&canon)
+            .arg("/setintegritylevel")
+            .arg(&il_arg)
+            .arg("/L")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !il_ok {
+            let _ = Command::new(&icacls)
+                .arg(&canon)
+                .arg("/remove:g")
+                .arg(&sid_arg)
+                .arg("/L")
+                .status();
+            return Err(BackendError::runtime(format!(
+                "icacls /setintegritylevel Low failed for '{canon_str}'"
+            )));
+        }
+        let key = normalize_windows_path_key(&canon_str);
+        table.record_entry(
+            &opts.sandbox_user_sid,
+            opts.holder_pid,
+            "GW",
+            &key,
+            &canon_str,
+            false,
+        );
+    }
+
+    save_win_acl_holders(&table, current_sid.as_deref())
+}
+
+pub fn cmd_acl_revoke(opts: &AclHolderOptions) -> Result<Vec<AclPathOutcome>, BackendError> {
+    let current_sid = current_user_sid();
+    validate_acl_holder_options(opts, current_sid.as_deref())?;
+    let icacls = icacls_exe_path()?;
+    let sid_arg = format!("*{}", opts.sandbox_user_sid);
+    let mut table = load_win_acl_holders();
+    let steps = table.revoke_grants(&opts.sandbox_user_sid, opts.holder_pid);
+
+    for step in &steps {
+        let Ok(clean) = sanitize_path(&step.original_path) else {
+            continue;
+        };
+        let path_ref = Path::new(&clean);
+        if !path_ref.exists() || reject_symlinks_and_reparse_points(path_ref).is_err() {
+            continue;
+        }
+        if !step.write_still_held && step.was_write_grant {
+            let _ = restore_low_integrity_to_medium_atomic(path_ref, current_sid.as_deref());
+        }
+        if !step.read_still_held && !step.write_still_held {
+            let _ = Command::new(&icacls)
+                .arg(&clean)
+                .arg("/remove:g")
+                .arg(&sid_arg)
+                .arg("/L")
+                .status();
+        } else if !step.write_still_held && step.read_still_held {
+            let perm_arg = icacls_perm_arg(&sid_arg, "RX", path_ref.is_dir());
+            let _ = Command::new(&icacls)
+                .arg(&clean)
+                .arg("/grant:r")
+                .arg(&perm_arg)
+                .arg("/L")
+                .status();
+        }
+    }
+
+    let _ = save_win_acl_holders(&table, current_sid.as_deref());
+    Ok(steps.iter().map(RevokedGrantStep::to_outcome).collect())
+}
+
+fn is_missing_unc_literal(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let norm = trimmed.replace('/', "\\");
+    if norm.starts_with(r"\\?\") || norm.starts_with(r"\\.\") || norm.starts_with(r"\??\") {
+        return false;
+    }
+    norm.starts_with(r"\\") && !Path::new(trimmed).exists()
+}
+
+fn materialize_deny_target_if_missing(raw: &str, clean_path: &Path) -> Result<bool, BackendError> {
+    if clean_path.exists() {
+        return Ok(false);
+    }
+    reject_symlinks_and_reparse_points(clean_path).map_err(BackendError::validation)?;
+    let is_dir_leaf = {
+        let t = raw.trim_end();
+        t.ends_with('\\') || t.ends_with('/')
+    };
+    if is_dir_leaf {
+        std::fs::create_dir_all(clean_path).map_err(|e| {
+            BackendError::runtime(format!(
+                "Failed to materialize deny directory placeholder '{}': {e}",
+                clean_path.display()
+            ))
+        })?;
+    } else {
+        if let Some(parent) = clean_path.parent() {
+            if !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    BackendError::runtime(format!(
+                        "Failed to create parent directory '{}' for deny placeholder: {e}",
+                        parent.display()
+                    ))
+                })?;
+            }
+            reject_symlinks_and_reparse_points(parent).map_err(BackendError::validation)?;
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(clean_path)
+            .map_err(|e| {
+                BackendError::runtime(format!(
+                    "Failed to materialize deny file placeholder '{}': {e}",
+                    clean_path.display()
+                ))
+            })?;
+    }
+    reject_symlinks_and_reparse_points(clean_path).map_err(BackendError::validation)?;
+    Ok(true)
+}
+
+pub fn cmd_acl_stamp(
+    opts: &AclHolderOptions,
+    req: &AclStampRequest,
+) -> Result<(), BackendError> {
+    let current_sid = current_user_sid();
+    validate_acl_holder_options(opts, current_sid.as_deref())?;
+    let _sandbox_sid_owned = string_sid_to_owned_sid(&opts.sandbox_user_sid)?;
+    let icacls = icacls_exe_path()?;
+    let sid_arg = format!("*{}", opts.sandbox_user_sid);
+    let mut table = load_win_acl_holders();
+
+    for raw in &req.deny_read {
+        if is_missing_unc_literal(raw) {
+            continue;
+        }
+        let sanitized = sanitize_path(raw).map_err(BackendError::validation)?;
+        let raw_ref = Path::new(&sanitized);
+        let created_ph = materialize_deny_target_if_missing(raw, raw_ref)?;
+        let canon = canonicalize_path_best_effort(&sanitized).map_err(BackendError::validation)?;
+        reject_symlinks_and_reparse_points(&canon).map_err(BackendError::validation)?;
+        let canon_str = canon.to_string_lossy().into_owned();
+        let perm_arg = icacls_perm_arg(&sid_arg, "R", canon.is_dir());
+        let ok = Command::new(&icacls)
+            .arg(&canon)
+            .arg("/deny")
+            .arg(&perm_arg)
+            .arg("/L")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return Err(BackendError::runtime(format!(
+                "icacls /deny R failed for '{canon_str}'"
+            )));
+        }
+        let key = normalize_windows_path_key(&canon_str);
+        table.record_entry(
+            &opts.sandbox_user_sid,
+            opts.holder_pid,
+            "DR",
+            &key,
+            &canon_str,
+            created_ph,
+        );
+    }
+
+    for raw in &req.deny_write {
+        if is_missing_unc_literal(raw) {
+            continue;
+        }
+        let sanitized = sanitize_path(raw).map_err(BackendError::validation)?;
+        let raw_ref = Path::new(&sanitized);
+        let created_ph = materialize_deny_target_if_missing(raw, raw_ref)?;
+        let canon = canonicalize_path_best_effort(&sanitized).map_err(BackendError::validation)?;
+        reject_symlinks_and_reparse_points(&canon).map_err(BackendError::validation)?;
+        let canon_str = canon.to_string_lossy().into_owned();
+        let perm_arg = icacls_perm_arg(&sid_arg, DENY_WRITE_PERM, canon.is_dir());
+        let ok = Command::new(&icacls)
+            .arg(&canon)
+            .arg("/deny")
+            .arg(&perm_arg)
+            .arg("/L")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return Err(BackendError::runtime(format!(
+                "icacls /deny write failed for '{canon_str}'"
+            )));
+        }
+        let key = normalize_windows_path_key(&canon_str);
+        table.record_entry(
+            &opts.sandbox_user_sid,
+            opts.holder_pid,
+            "DW",
+            &key,
+            &canon_str,
+            created_ph,
+        );
+    }
+
+    save_win_acl_holders(&table, current_sid.as_deref())
+}
+
+pub fn cmd_acl_restore(opts: &AclHolderOptions) -> Result<Vec<AclPathOutcome>, BackendError> {
+    let current_sid = current_user_sid();
+    validate_acl_holder_options(opts, current_sid.as_deref())?;
+    let sandbox_sid_owned = string_sid_to_owned_sid(&opts.sandbox_user_sid)?;
+    let icacls = icacls_exe_path()?;
+    let sid_arg = format!("*{}", opts.sandbox_user_sid);
+    let mut table = load_win_acl_holders();
+    let steps = table.restore_stamps(&opts.sandbox_user_sid, opts.holder_pid);
+
+    for step in &steps {
+        let Ok(clean) = sanitize_path(&step.original_path) else {
+            continue;
+        };
+        let path_ref = Path::new(&clean);
+        if !path_ref.exists() || reject_symlinks_and_reparse_points(path_ref).is_err() {
+            continue;
+        }
+        let mut remaining_masks = Vec::new();
+        if step.deny_read_still_held {
+            remaining_masks.push(DENY_READ_ACCESS_MASK);
+        }
+        if step.deny_write_still_held {
+            remaining_masks.push(DENY_WRITE_ACCESS_MASK);
+        }
+        if remaining_masks.is_empty() {
+            let removed = replace_sandbox_deny_aces_atomic(path_ref, &sandbox_sid_owned, &[])
+                .is_ok()
+                || Command::new(&icacls)
+                    .arg(&clean)
+                    .arg("/remove:d")
+                    .arg(&sid_arg)
+                    .arg("/L")
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+            if removed && step.created_placeholder {
+                if let Ok(meta) = std::fs::symlink_metadata(path_ref) {
+                    if meta.is_dir() {
+                        let _ = std::fs::remove_dir(path_ref);
+                    } else if meta.len() == 0 {
+                        let _ = std::fs::remove_file(path_ref);
+                    }
+                }
+            }
+        } else {
+            let _ =
+                replace_sandbox_deny_aces_atomic(path_ref, &sandbox_sid_owned, &remaining_masks);
+        }
+    }
+
+    let _ = save_win_acl_holders(&table, current_sid.as_deref());
+    Ok(steps.iter().map(RestoredStampStep::to_outcome).collect())
 }

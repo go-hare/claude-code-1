@@ -1,8 +1,9 @@
 use super::common::*;
 use super::win_account::*;
+use super::win_acl::{cmd_acl_restore, cmd_acl_stamp};
 use super::win_ffi::*;
 use super::win_wfp::{check_wfp_sublayer_state, WfpCheckState};
-use crate::protocol::{MxcProbeResponse, MxcProbes, MxcUiCapabilities};
+use crate::protocol::{AclStampRequest, MxcProbeResponse, MxcProbes, MxcUiCapabilities};
 use crate::security::{
     build_windows_command_line, strip_verbatim_prefix_checked, DEFAULT_WFP_SUBLAYER_GUID,
 };
@@ -76,6 +77,7 @@ fn build_windows_env_block(
     token: Handle,
     opts: &RunOptions,
     validated: &ValidatedRunOptions,
+    exec_mode: bool,
 ) -> Result<Vec<u16>, BackendError> {
     // P0-4 & R3-P1-4: Build child env from CreateEnvironmentBlock (b_inherit = FALSE) for the
     // sandbox token; if unavailable, fall back ONLY to a scrubbed minimal safe allowlist
@@ -91,8 +93,14 @@ fn build_windows_env_block(
         }
     };
 
-    let mut set_var = |key: &str, val: String| {
-        if is_sensitive_env_var(key) {
+    // Always scrub any sensitive credentials/tokens from base environment first.
+    vars.retain(|(k, _)| !is_sensitive_env_var(k));
+
+    let mut set_var = |key: &str, val: String, allow_masked_overlay: bool| {
+        if key.eq_ignore_ascii_case("SRT_WIN_SANDBOX_PASSWORD") {
+            return;
+        }
+        if !allow_masked_overlay && is_sensitive_env_var(key) {
             return;
         }
         if let Some(existing) = vars.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
@@ -105,17 +113,18 @@ fn build_windows_env_block(
     // R3-P1-4: Forward allowlisted CA trust-bundle and proxy vars from parent env.
     for (k, v) in std::env::vars() {
         if is_safe_ca_or_proxy_env_var(&k) && !is_sensitive_env_var(&k) {
-            set_var(&k, v);
+            set_var(&k, v, false);
         }
     }
 
-    // R3-P1-4: Merge explicit --env KEY=VAL overrides (scrubbed via is_sensitive_env_var).
+    // R3-P1-4: Merge explicit --env KEY=VAL overrides.
     for (k, v) in &opts.extra_env {
-        set_var(k, v.clone());
+        set_var(k, v.clone(), exec_mode);
     }
 
-    // Always scrub any sensitive credentials/tokens before injecting proxy settings.
-    vars.retain(|(k, _)| !is_sensitive_env_var(k));
+    if !exec_mode {
+        vars.retain(|(k, _)| !is_sensitive_env_var(k));
+    }
 
     // S2: When --no-allow-loopback or --no-net is set, strip inherited NO_PROXY/no_proxy
     // (and proxy env vars for --no-net) so child tools never bypass proxy/loopback policy.
@@ -138,15 +147,14 @@ fn build_windows_env_block(
         }
     };
     if !opts.no_net {
+        // L4: Windows environment keys are case-insensitive; set canonical uppercase once.
         if let Some(ref http) = validated.http_proxy {
             set_final_var("HTTP_PROXY", http.clone());
-            set_final_var("http_proxy", http.clone());
         }
         if let Some(ref https) = validated.https_proxy {
             set_final_var("HTTPS_PROXY", https.clone());
-            set_final_var("https_proxy", https.clone());
         }
-        if opts.allow_loopback {
+        if !exec_mode && opts.allow_loopback {
             set_final_var("NO_PROXY", "127.0.0.1,localhost".to_string());
         }
     }
@@ -165,7 +173,38 @@ fn build_windows_env_block(
     Ok(block)
 }
 
+pub fn cmd_exec(opts: &ExecOptions) -> Result<i32, BackendError> {
+    let per_exec_holder = if !opts.deny_read.is_empty() || !opts.deny_write.is_empty() {
+        let sandbox_user = configured_sandbox_username()?;
+        let sandbox_sid = resolve_sandbox_user_sid(&sandbox_user)?;
+        let holder = AclHolderOptions {
+            holder_pid: std::process::id(),
+            sandbox_user_sid: sandbox_sid,
+        };
+        cmd_acl_stamp(
+            &holder,
+            &AclStampRequest {
+                deny_read: opts.deny_read.clone(),
+                deny_write: opts.deny_write.clone(),
+            },
+        )?;
+        Some(holder)
+    } else {
+        None
+    };
+
+    let res = cmd_run_with_mode(&opts.run, true);
+    if let Some(holder) = per_exec_holder {
+        let _ = cmd_acl_restore(&holder);
+    }
+    res
+}
+
 pub fn cmd_run(opts: &RunOptions) -> Result<i32, BackendError> {
+    cmd_run_with_mode(opts, false)
+}
+
+fn cmd_run_with_mode(opts: &RunOptions, exec_mode: bool) -> Result<i32, BackendError> {
     let validated = validate_run_options(opts)?;
     let cmdline_w = to_wide_null(&validated.cmdline);
     // P2-5: Use trimmed & sanitized cwd from validate_run_options
@@ -179,16 +218,26 @@ pub fn cmd_run(opts: &RunOptions) -> Result<i32, BackendError> {
         .as_deref()
         .or_else(|| persisted.as_ref().and_then(|c| c.sublayer_guid.as_deref()))
         .unwrap_or(DEFAULT_WFP_SUBLAYER_GUID);
-    let wfp_allows_loopback = match check_wfp_sublayer_state(sublayer_guid)? {
+    let (wfp_allows_loopback, wfp_allows_proxy_loopback) = match check_wfp_sublayer_state(sublayer_guid)? {
         WfpCheckState::Installed {
             loopback_permit_present,
-        } => loopback_permit_present || persisted.as_ref().is_some_and(|c| c.allow_loopback),
+            proxy_loopback_permit_present,
+        } => (
+            loopback_permit_present || persisted.as_ref().is_some_and(|c| c.allow_loopback),
+            proxy_loopback_permit_present
+                || persisted.as_ref().is_some_and(|c| c.proxy_port_range.is_some()),
+        ),
         WfpCheckState::CannotRead => {
             verify_persisted_wfp_for_cannot_read(
                 persisted.as_ref().and_then(|c| c.sublayer_guid.as_deref()),
                 sublayer_guid,
             )?;
-            persisted.as_ref().is_some_and(|c| c.allow_loopback)
+            (
+                persisted.as_ref().is_some_and(|c| c.allow_loopback),
+                persisted
+                    .as_ref()
+                    .is_some_and(|c| c.proxy_port_range.is_some()),
+            )
         }
         WfpCheckState::Absent | WfpCheckState::Degraded => {
             return Err(BackendError::wfp(
@@ -196,8 +245,10 @@ pub fn cmd_run(opts: &RunOptions) -> Result<i32, BackendError> {
             ));
         }
     };
-    // S2: Fail closed if caller requested `--no-allow-loopback` while WFP allows loopback.
+    // S2 & M5: Fail closed if caller requested `--no-allow-loopback` while WFP allows loopback,
+    // or `--no-net --no-allow-loopback` while persistent proxy loopback filters (3 & 4) are installed.
     enforce_loopback_policy_match(opts.allow_loopback, wfp_allows_loopback)?;
+    enforce_no_net_wfp_policy(opts.no_net, opts.allow_loopback, wfp_allows_proxy_loopback)?;
 
     // P0-4: Retrieve sandbox user credential from Windows Credential Manager and fail closed
     // if missing or if LogonUserW fails (NEVER fall back to OpenProcessToken(GetCurrentProcess())).
@@ -260,7 +311,7 @@ pub fn cmd_run(opts: &RunOptions) -> Result<i32, BackendError> {
             )));
         }
 
-        let env_block = build_windows_env_block(restricted_token.0, opts, &validated)?;
+        let env_block = build_windows_env_block(restricted_token.0, opts, &validated, exec_mode)?;
 
         // R3-P0-5: Populate StartupInfoW with STARTF_USESTDHANDLES and inheritable stdio handles
         let h_stdin = GetStdHandle(STD_INPUT_HANDLE);

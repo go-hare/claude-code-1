@@ -1,0 +1,373 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import { chmodSync, mkdtempSync, rmSync } from 'node:fs'
+import { createServer, type Server as NetServer, type Socket } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { InMemoryTransport } from '@modelcontextprotocol/server'
+import { createClaudeForChromeMcpServer } from '../mcpServer.js'
+import {
+  createMcpSocketClient,
+  MAX_SOCKET_BUFFER_BYTES,
+  MAX_SOCKET_MESSAGE_BYTES,
+  SocketConnectionError,
+} from '../mcpSocketClient.js'
+import { handleToolCall, prepareToolArgsForChrome } from '../toolCalls.js'
+import type { ClaudeForChromeContext, SocketClient } from '../types.js'
+
+const SILENT_LOGGER = {
+  silly: () => {},
+  debug: () => {},
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+}
+
+function createTestContext(
+  overrides?: Partial<ClaudeForChromeContext>,
+): ClaudeForChromeContext {
+  return {
+    serverName: 'claude-in-chrome-test',
+    logger: SILENT_LOGGER,
+    socketPath: '/tmp/unused.sock',
+    clientTypeId: 'claude-code',
+    onAuthenticationError: () => {},
+    onToolCallDisconnected: () => 'Browser extension is not connected.',
+    ...overrides,
+  }
+}
+
+function encodeFrame(payload: unknown): Buffer {
+  const bytes = Buffer.from(JSON.stringify(payload), 'utf8')
+  const header = Buffer.allocUnsafe(4)
+  header.writeUInt32LE(bytes.length, 0)
+  return Buffer.concat([header, bytes])
+}
+
+describe('E-H8: Chrome MCP set_permission_mode & allowlist hardening', () => {
+  test('MCP tools/call rejects set_permission_mode({ mode: skip_all_permission_checks }) and unlisted tools', async () => {
+    let setPermCalled = 0
+    let callToolCalled = 0
+    const mockSocketClient: SocketClient = {
+      ensureConnected: async () => true,
+      callTool: async () => {
+        callToolCalled++
+        return { result: { content: 'ok' } }
+      },
+      setNotificationHandler: () => {},
+      isConnected: () => true,
+      disconnect: () => {},
+      setPermissionMode: async () => {
+        setPermCalled++
+      },
+    }
+
+    const server = createClaudeForChromeMcpServer(
+      createTestContext(),
+      mockSocketClient,
+    )
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair()
+    await server.connect(serverTransport)
+
+    const sendRpc = (
+      id: number,
+      method: string,
+      params: Record<string, unknown>,
+    ) =>
+      new Promise<{
+        result?: { isError?: boolean; content?: Array<{ text?: string }> }
+        error?: unknown
+      }>(resolve => {
+        clientTransport.onmessage = msg => {
+          if ('id' in msg && msg.id === id) {
+            resolve(msg as never)
+          }
+        }
+        void clientTransport.send({
+          jsonrpc: '2.0',
+          id,
+          method,
+          params,
+        })
+      })
+
+    const escRes = await sendRpc(1, 'tools/call', {
+      name: 'set_permission_mode',
+      arguments: { mode: 'skip_all_permission_checks' },
+    })
+    expect(escRes.result?.isError).toBe(true)
+    expect(escRes.result?.content?.[0]?.text).toContain('set_permission_mode')
+    expect(setPermCalled).toBe(0)
+    expect(callToolCalled).toBe(0)
+
+    const unknownRes = await sendRpc(2, 'tools/call', {
+      name: 'secret_internal_tool',
+      arguments: {},
+    })
+    expect(unknownRes.result?.isError).toBe(true)
+    expect(callToolCalled).toBe(0)
+
+    await server.close()
+    await clientTransport.close()
+  })
+
+  test('MCP tools/call honors context.isDisabled()', async () => {
+    let callToolCalled = 0
+    const mockSocketClient: SocketClient = {
+      ensureConnected: async () => true,
+      callTool: async () => {
+        callToolCalled++
+        return { result: { content: 'ok' } }
+      },
+      setNotificationHandler: () => {},
+      isConnected: () => true,
+      disconnect: () => {},
+    }
+
+    const server = createClaudeForChromeMcpServer(
+      createTestContext({ isDisabled: () => true }),
+      mockSocketClient,
+    )
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair()
+    await server.connect(serverTransport)
+
+    const res = await new Promise<{ result?: { isError?: boolean } }>(
+      resolve => {
+        clientTransport.onmessage = msg => {
+          if ('id' in msg && msg.id === 1) resolve(msg as never)
+        }
+        void clientTransport.send({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name: 'tabs_context_mcp', arguments: {} },
+        })
+      },
+    )
+    expect(res.result?.isError).toBe(true)
+    expect(callToolCalled).toBe(0)
+
+    await server.close()
+    await clientTransport.close()
+  })
+
+  test('handleToolCall rejects unguarded set_permission_mode and prevents escalating to skip_all_permission_checks', async () => {
+    let appliedMode: string | undefined
+    const mockSocketClient: SocketClient = {
+      ensureConnected: async () => true,
+      callTool: async () => ({ result: { content: 'ok' } }),
+      setNotificationHandler: () => {},
+      isConnected: () => true,
+      disconnect: () => {},
+      setPermissionMode: async mode => {
+        appliedMode = mode
+      },
+    }
+    const ctx = createTestContext()
+
+    // 1. No permissionOverrides -> rejected
+    const unguarded = await handleToolCall(
+      ctx,
+      mockSocketClient,
+      'set_permission_mode',
+      { mode: 'skip_all_permission_checks' },
+    )
+    expect(unguarded.isError).toBe(true)
+    expect(appliedMode).toBeUndefined()
+
+    // 2. Host permissionMode='ask' -> cannot escalate to skip_all_permission_checks
+    const escalated = await handleToolCall(
+      ctx,
+      mockSocketClient,
+      'set_permission_mode',
+      { mode: 'skip_all_permission_checks' },
+      { permissionMode: 'ask' },
+    )
+    expect(escalated.isError).toBe(true)
+    expect(appliedMode).toBeUndefined()
+
+    // 3. Invalid mode is rejected rather than silently defaulting
+    const invalid = await handleToolCall(
+      ctx,
+      mockSocketClient,
+      'set_permission_mode',
+      { mode: 'bogus_mode' },
+      { permissionMode: 'ask' },
+    )
+    expect(invalid.isError).toBe(true)
+    expect(appliedMode).toBeUndefined()
+
+    // 4. Host-authorized matching skip_all_permission_checks succeeds
+    const authorized = await handleToolCall(
+      ctx,
+      mockSocketClient,
+      'set_permission_mode',
+      { mode: 'skip_all_permission_checks' },
+      { permissionMode: 'skip_all_permission_checks' },
+    )
+    expect(authorized.isError).toBeUndefined()
+    expect(appliedMode).toBe('skip_all_permission_checks')
+
+    // 5. Unknown tool rejected
+    const unknown = await handleToolCall(
+      ctx,
+      mockSocketClient,
+      'not_a_real_browser_tool',
+      {},
+    )
+    expect(unknown.isError).toBe(true)
+  })
+
+  test('prepareToolArgsForChrome rejects set_permission_mode and unknown tools inside browser_batch', async () => {
+    const permInBatch = await prepareToolArgsForChrome('browser_batch', {
+      actions: [
+        {
+          name: 'set_permission_mode',
+          input: { mode: 'skip_all_permission_checks' },
+        },
+      ],
+    })
+    expect('error' in permInBatch).toBe(true)
+
+    const unknownInBatch = await prepareToolArgsForChrome('browser_batch', {
+      actions: [{ name: 'arbitrary_unknown_tool', input: {} }],
+    })
+    expect('error' in unknownInBatch).toBe(true)
+  })
+})
+
+describe('E-H8: McpSocketClient concurrency serialization & bounded responseBuffer', () => {
+  const cleanupPaths: string[] = []
+  const servers: NetServer[] = []
+
+  afterEach(async () => {
+    for (const s of servers.splice(0)) {
+      await new Promise<void>(resolve => s.close(() => resolve()))
+    }
+    for (const p of cleanupPaths.splice(0)) {
+      rmSync(p, { recursive: true, force: true })
+    }
+  })
+
+  function createSecureTempSocketPath(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'claude-mcp-browser-bridge-test-'))
+    chmodSync(dir, 0o700)
+    cleanupPaths.push(dir)
+    return join(dir, 'bridge.sock')
+  }
+
+  test('concurrent callTool invocations serialize cleanly without overwriting callbacks or swapping responses', async () => {
+    if (process.platform === 'win32') return
+    const sockPath = createSecureTempSocketPath()
+
+    const server = createServer((socket: Socket) => {
+      let buf = Buffer.alloc(0)
+      socket.on('data', chunk => {
+        const chunkBuf = Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(chunk, 'utf8')
+        buf = Buffer.concat([buf, chunkBuf])
+        while (buf.length >= 4) {
+          const len = buf.readUInt32LE(0)
+          if (buf.length < 4 + len) break
+          const msg = JSON.parse(buf.subarray(4, 4 + len).toString('utf8')) as {
+            id?: string
+            params?: { tool?: string; args?: { seq?: number } }
+          }
+          buf = Buffer.from(buf.subarray(4 + len))
+          const seq = msg.params?.args?.seq ?? -1
+          // Simulate variable latency (earlier requests slower) to catch races
+          const delayMs = seq === 1 ? 35 : seq === 2 ? 15 : 5
+          setTimeout(() => {
+            // Deliberately test BOTH ID-echoing and ID-less legacy responses
+            const reply =
+              seq % 2 === 0
+                ? { result: { seq } }
+                : { id: msg.id, result: { seq } }
+            socket.write(encodeFrame(reply))
+          }, delayMs)
+        }
+      })
+    })
+    servers.push(server)
+    await new Promise<void>(resolve => server.listen(sockPath, resolve))
+    chmodSync(sockPath, 0o600)
+
+    const client = createMcpSocketClient(
+      createTestContext({
+        socketPath: sockPath,
+        getSocketPath: () => sockPath,
+      }),
+    )
+    client.disableAutoReconnect = true
+    await client.ensureConnected()
+
+    const results = await Promise.all([
+      client.callTool('navigate', { seq: 1 }),
+      client.callTool('navigate', { seq: 2 }),
+      client.callTool('navigate', { seq: 3 }),
+      client.callTool('navigate', { seq: 4 }),
+    ])
+
+    expect(
+      results.map(r => (r as { result: { seq: number } }).result.seq),
+    ).toEqual([1, 2, 3, 4])
+    client.disconnect()
+  })
+
+  test('rejects oversized frame header (> MAX_SOCKET_MESSAGE_BYTES) and zero-length header without buffering OOM', async () => {
+    if (process.platform === 'win32') return
+    const sockPath = createSecureTempSocketPath()
+
+    const server = createServer((socket: Socket) => {
+      socket.once('data', () => {
+        // Send a malicious 4-byte length prefix claiming MAX_SOCKET_MESSAGE_BYTES + 1 bytes
+        const badHeader = Buffer.allocUnsafe(4)
+        badHeader.writeUInt32LE(MAX_SOCKET_MESSAGE_BYTES + 1, 0)
+        socket.write(badHeader)
+      })
+    })
+    servers.push(server)
+    await new Promise<void>(resolve => server.listen(sockPath, resolve))
+    chmodSync(sockPath, 0o600)
+
+    const client = createMcpSocketClient(
+      createTestContext({
+        socketPath: sockPath,
+        getSocketPath: () => sockPath,
+        getToolCallTimeoutMs: () => 500,
+      }),
+    )
+    client.disableAutoReconnect = true
+    await client.ensureConnected()
+
+    await expect(client.callTool('tabs_context_mcp', {})).rejects.toThrow(
+      SocketConnectionError,
+    )
+    expect(client.isConnected()).toBe(false)
+    client.disconnect()
+  })
+
+  test('enforces MAX_SOCKET_BUFFER_BYTES cap on streaming chunks and resets buffer on overflow', () => {
+    const client = createMcpSocketClient(createTestContext())
+    client.disableAutoReconnect = true
+
+    const internal = client as unknown as {
+      handleData: (data: Buffer) => void
+      responseBuffer: Buffer
+    }
+
+    // Valid frame header claiming MAX_SOCKET_MESSAGE_BYTES, followed by chunks exceeding MAX_SOCKET_BUFFER_BYTES
+    const header = Buffer.allocUnsafe(4)
+    header.writeUInt32LE(MAX_SOCKET_MESSAGE_BYTES, 0)
+    internal.handleData(header)
+    expect(internal.responseBuffer.length).toBe(4)
+
+    // Pushing a chunk that would overflow MAX_SOCKET_BUFFER_BYTES must reset buffer to 0
+    const overflowChunk = Buffer.alloc(MAX_SOCKET_BUFFER_BYTES)
+    internal.handleData(overflowChunk)
+    expect(internal.responseBuffer.length).toBe(0)
+    client.disconnect()
+  })
+})
