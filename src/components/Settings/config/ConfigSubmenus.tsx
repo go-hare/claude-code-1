@@ -693,9 +693,10 @@ export function ConfigSubmenus(props: ConfigSubmenusProps): React.ReactNode {
         <Dialog
           title={enumPickerSetting.label}
           subtitle={
-            enumPickerSetting.provided === undefined
+            enumPickerSetting.pickerNote ??
+            (enumPickerSetting.provided === undefined
               ? undefined
-              : `${enumPickerSetting.provided.description} · ${enumPickerSetting.provided.plugin}`
+              : `${enumPickerSetting.provided.description} · ${enumPickerSetting.provided.plugin}`)
           }
           onCancel={closeEnumPicker}
           hideBorder
@@ -704,7 +705,7 @@ export function ConfigSubmenus(props: ConfigSubmenusProps): React.ReactNode {
           <Select
             hideIndexes={!isScreenReaderModeEnabled()}
             options={enumPickerSetting.options.map(option => ({
-              label: option,
+              label: enumPickerSetting.optionLabel ? enumPickerSetting.optionLabel(option) : option,
               value: option,
             }))}
             defaultValue={String(enumPickerSetting.value)}

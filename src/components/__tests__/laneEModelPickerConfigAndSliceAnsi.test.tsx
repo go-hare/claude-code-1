@@ -148,6 +148,14 @@ describe('ModelPicker search overlay gating, Config Model deferEffortApply/rever
               onSelect={() => setShowModelPicker(false)}
               onCancel={() => setShowModelPicker(false)}
               isStandaloneCommand
+              options={[
+                { value: null, label: 'Default (recommended)', description: 'Default' },
+                ...Array.from({ length: 26 }, (_, i) => ({
+                  value: `claude-model-${i + 1}`,
+                  label: `Option ${i + 1}`,
+                  description: `Model option ${i + 1}`,
+                })),
+              ]}
             />
           ) : (
             <Text>Picker closed</Text>
@@ -174,11 +182,7 @@ describe('ModelPicker search overlay gating, Config Model deferEffortApply/rever
       expect(snapshot.overlayActive).toBe(true);
       expect(snapshot.modalOverlayActive).toBe(true);
 
-      stdin.write('/');
-      await sleep(60);
-      expect(snapshot.overlayActive).toBe(true);
-      expect(snapshot.modalOverlayActive).toBe(true);
-
+      // Official 2.1.334 #419: >25 models starts in search mode; type 'o' to filter
       stdin.write('o');
       await sleep(60);
       expect(readScreenText(stdout)).toContain('Esc to clear');
@@ -188,16 +192,15 @@ describe('ModelPicker search overlay gating, Config Model deferEffortApply/rever
       expect(modeCycleCount).toBe(0);
       expect(snapshot.permMode).toBe('default');
 
+      // First Esc clears the query while staying open in search mode
       stdin.write('\x1b');
       await sleep(80);
       expect(abortController.signal.aborted).toBe(false);
       expect(cancelCount).toBe(0);
       expect(readScreenText(stdout)).not.toContain('⌕ o');
-
-      stdin.write('\x1b');
-      await sleep(60);
       expect(snapshot.showModelPicker).toBe(true);
 
+      // Second Esc on empty search cancels/closes the picker
       stdin.write('\x1b');
       await sleep(60);
       expect(snapshot.showModelPicker).toBe(false);

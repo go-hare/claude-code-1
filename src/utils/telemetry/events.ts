@@ -317,6 +317,8 @@ const collectorParentContextAls =
   new AsyncLocalStorage<ActiveCollectorCallContext>()
 
 const MAX_WAITING_COLLECTOR_RECORDS = 100
+/** Official 2.1.333 #239: bound buffered collector-road bytes when content logging is on. */
+const MAX_WAITING_COLLECTOR_BYTES = 8 * 1024 * 1024
 
 function createDeferred<T>(): {
   promise: Promise<T>
@@ -385,6 +387,7 @@ function createInternalCollectorTelemetryRoad(
   let inFlight: Promise<void> | null = null
   let abortController = new AbortController()
   let waitingCount = 0
+  let waitingBytes = 0
 
   function resolveFallbackRoad(): InternalCollectorTelemetryRoad | null {
     if (ownRoadSet || !getDefaultRoad) return null
@@ -423,6 +426,7 @@ function createInternalCollectorTelemetryRoad(
       } else {
         waitingForRoad = false
         waitingCount = 0
+        waitingBytes = 0
         pendingRoad.resolve(road)
       }
     },
@@ -440,15 +444,34 @@ function createInternalCollectorTelemetryRoad(
       const roadMissing = getEffectiveRoad() === null
       if (!roadMissing) {
         waitingCount = 0
-      } else if (waitingCount >= MAX_WAITING_COLLECTOR_RECORDS) {
+        waitingBytes = 0
+      } else if (
+        waitingCount >= MAX_WAITING_COLLECTOR_RECORDS ||
+        waitingBytes >= MAX_WAITING_COLLECTOR_BYTES
+      ) {
         logForDebugging(
           '[3P telemetry] Event record dropped: no road installed and too many already waiting for one',
           { level: 'warn' },
         )
         return Promise.resolve()
       }
-      waitingCount += roadMissing ? 1 : 0
       const entry = buildEntry()
+      const entryBytes = Buffer.byteLength(
+        JSON.stringify(entry.attributes),
+        'utf8',
+      )
+      if (
+        roadMissing &&
+        waitingBytes + entryBytes > MAX_WAITING_COLLECTOR_BYTES
+      ) {
+        logForDebugging(
+          '[3P telemetry] Event record dropped: waiting collector byte budget exceeded',
+          { level: 'warn' },
+        )
+        return Promise.resolve()
+      }
+      waitingCount += roadMissing ? 1 : 0
+      waitingBytes += roadMissing ? entryBytes : 0
       const initialSpan = entry.span ? { ...entry.span } : undefined
       const item = {
         entry,

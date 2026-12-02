@@ -105,6 +105,7 @@ export type RootCliOptions = CloudCliOptions & {
   resumeDropsTurn?: string
   rewindFiles?: string
   model?: string
+  launchModelRequest?: string
   includeUnsupportedModels?: boolean
   effort?: ReturnType<typeof parseCliEffortArg>['level']
   fastMode?: 'on' | 'off'

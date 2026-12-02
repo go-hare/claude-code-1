@@ -1207,15 +1207,26 @@ export function useReplBridge(
               let prevFast: boolean | undefined;
               let nextFast: boolean | undefined;
               setAppState(prev => {
+                const { carryEffortTableAcrossRemoteModelSwitch } =
+                  require('../utils/effort.js') as typeof import('../utils/effort.js');
+                const { getDefaultMainLoopModel, parseUserSpecifiedModel } =
+                  require('../utils/model/model.js') as typeof import('../utils/model/model.js');
+                const fromModel = parseUserSpecifiedModel(
+                  prev.mainLoopModelForSession ?? prev.mainLoopModel ?? getDefaultMainLoopModel(),
+                );
+                const toModel = parseUserSpecifiedModel(decision.model ?? getDefaultMainLoopModel());
+                const nextEffortTable = carryEffortTableAcrossRemoteModelSwitch(prev, fromModel, toModel);
                 const applied = applyFastModeOnModelSwitch(decision.model, prev.fastMode, {
                   remoteSession: true,
                 });
                 prevFast = !!prev.fastMode;
                 nextFast = applied.nextFastMode;
                 const modelSame = prev.mainLoopModelForSession === decision.model;
-                if (modelSame && !applied.changed) return prev;
+                const tableSame = nextEffortTable === prev.settingsEffortTable;
+                if (modelSame && !applied.changed && tableSame) return prev;
                 return {
                   ...prev,
+                  settingsEffortTable: nextEffortTable,
                   mainLoopModelForSession: decision.model,
                   ...(applied.changed ? { fastMode: applied.nextFastMode } : null),
                 };

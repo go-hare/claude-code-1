@@ -608,7 +608,8 @@ export function splitSysPromptPrefix(
   }
   let attributionHeader: string | undefined
   let systemPromptPrefix: string | undefined
-  const rest: string[] = []
+  const staticParts: string[] = []
+  const dynamicParts: string[] = []
   const fallbackBoundaryIndex = systemPrompt.indexOf(
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
   )
@@ -621,22 +622,45 @@ export function splitSysPromptPrefix(
       attributionHeader = block
     } else if (CLI_SYSPROMPT_PREFIXES.has(block)) {
       systemPromptPrefix = block
+    } else if (fallbackBoundaryIndex !== -1 && i < fallbackBoundaryIndex) {
+      staticParts.push(splitStaticBreakpointBlocks(block).join(''))
     } else {
-      rest.push(
-        fallbackBoundaryIndex === -1 || i < fallbackBoundaryIndex
+      dynamicParts.push(
+        fallbackBoundaryIndex === -1
           ? splitStaticBreakpointBlocks(block).join('')
           : block,
       )
     }
   }
 
+  // Official 2.1.334 (#551) `mEa`: on Bedrock, Vertex/Agent Platform, Foundry,
+  // gateways, or with experimental betas off (`!useGlobalCacheFeature`), when a
+  // `--system-prompt` includes `__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__` with visible
+  // text on both sides, give the text above the boundary its own org-scoped
+  // cache breakpoint instead of merging everything into a single block.
+  const staticJoined = staticParts.join('\n\n')
+  const dynamicJoined = dynamicParts.join('\n\n')
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: official 2.1.334 `k4o` explicitly excludes ASCII control separators U+001C–U+001F and U+0085
+  const hasVisibleText = (s: string) => /[^\s\u001c-\u001f\u0085]/.test(s)
+  const splitAtBoundary =
+    fallbackBoundaryIndex !== -1 &&
+    hasVisibleText(staticJoined) &&
+    hasVisibleText(dynamicJoined)
+
   const result: SystemPromptBlock[] = []
   if (attributionHeader)
     result.push({ text: attributionHeader, cacheScope: null })
   if (systemPromptPrefix)
-    result.push({ text: systemPromptPrefix, cacheScope: 'org' })
-  const restJoined = rest.join('\n\n')
-  if (restJoined) result.push({ text: restJoined, cacheScope: 'org' })
+    result.push({
+      text: systemPromptPrefix,
+      cacheScope: splitAtBoundary ? null : 'org',
+    })
+  const chunks = splitAtBoundary
+    ? [staticJoined, `\n\n${dynamicJoined}`]
+    : [[...staticParts, ...dynamicParts].join('\n\n')]
+  for (const chunk of chunks) {
+    if (chunk) result.push({ text: chunk, cacheScope: 'org' })
+  }
   return result
 }
 

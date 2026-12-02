@@ -17,11 +17,57 @@ const validModelCacheHostSlot = new HostSlot<Map<string, boolean>>(
   () => new Map(),
 )
 
+/** Official 2.1.333 (#213) `T = 2500`: max retry window for overloaded 529 answers. */
+export const OVERLOADED_RETRY_WINDOW_MS = 2500
+
+export type ValidateModelOptions = {
+  /** Skip overloaded retry loop for automatic background probes. */
+  automatic?: boolean
+  signal?: AbortSignal
+  /** Override retry window (ms) for tests. Defaults to 2500ms. */
+  retryWindowMs?: number
+  /** Override sleep implementation for tests. */
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>
+  /** Override now() clock for tests. */
+  nowFn?: () => number
+}
+
 export type ValidateModelResult = {
   valid: boolean
   error?: string
   /** Official 2.1.325 #2286: true when model availability could not be checked due to network/offline failure. */
   checkFailed?: boolean
+  /** Official 2.1.333 #213: present when the API answered with a retryable 529 overloaded error. */
+  overloaded?: { retryAfter: string | null }
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve()
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function computeOverloadedRetryDelayMs(
+  attempt: number,
+  retryAfterHeader: string | null,
+): number {
+  if (retryAfterHeader) {
+    const seconds = Number(retryAfterHeader)
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.round(seconds * 1000)
+    }
+  }
+  const baseMs = 500 * 2 ** Math.max(0, attempt - 1)
+  return Math.min(baseMs, 2000)
 }
 
 /**
@@ -49,9 +95,12 @@ export function formatModelRestrictionOrCheckError(
 
 /**
  * Validates a model by attempting an actual API call.
+ * Official 2.1.333 (#213): retries overloaded (529) answers for up to 2.5s
+ * unless `options.automatic` is true or `options.signal` is aborted.
  */
 export async function validateModel(
   model: string,
+  options: ValidateModelOptions = {},
 ): Promise<ValidateModelResult> {
   const normalizedModel = model.trim()
 
@@ -85,33 +134,59 @@ export async function validateModel(
     return { valid: true }
   }
 
-  // Try to make an actual API call with minimal parameters
-  try {
-    await sideQuery({
-      model: normalizedModel,
-      max_tokens: 1,
-      maxRetries: 0,
-      querySource: 'model_validation',
-      messages: [
-        {
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: 'Hi',
-              cache_control: { type: 'ephemeral' },
-            },
-          ],
-        },
-      ],
-    })
+  const nowFn = options.nowFn ?? Date.now
+  const sleepFn = options.sleepFn ?? defaultSleep
+  const retryWindowMs = options.retryWindowMs ?? OVERLOADED_RETRY_WINDOW_MS
+  const startedAt = nowFn()
 
-    // If we got here, the model is valid
-    validModelCache.set(normalizedModel, true)
-    return { valid: true }
-  } catch (error) {
-    return handleValidationError(error, normalizedModel)
+  // Try to make an actual API call with minimal parameters, retrying overloaded
+  // (529) responses within the 2.5s window (official `eMs` loop).
+  let lastResult: ValidateModelResult
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await sideQuery({
+        model: normalizedModel,
+        max_tokens: 1,
+        maxRetries: 0,
+        querySource: 'model_validation',
+        ...(options.signal ? { signal: options.signal } : {}),
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: 'Hi',
+                cache_control: { type: 'ephemeral' },
+              },
+            ],
+          },
+        ],
+      })
+
+      validModelCache.set(normalizedModel, true)
+      return { valid: true }
+    } catch (error) {
+      lastResult = handleValidationError(error, normalizedModel)
+    }
+
+    if (lastResult.valid || !lastResult.overloaded || options.automatic) {
+      break
+    }
+    const delayMs = computeOverloadedRetryDelayMs(
+      attempt + 1,
+      lastResult.overloaded.retryAfter,
+    )
+    if (nowFn() - startedAt + delayMs >= retryWindowMs) {
+      break
+    }
+    await sleepFn(delayMs, options.signal)
+    if (options.signal?.aborted) {
+      break
+    }
   }
+
+  return lastResult
 }
 
 function handleValidationError(
@@ -131,10 +206,19 @@ function handleValidationError(
   // Official 2.1.325 #2286: distinguish connectivity failures (unable to check)
   // from organization/account model restrictions.
   if (error instanceof APIConnectionError) {
+    const causeStatus = (
+      error.cause as { status?: number; retryAfter?: string | null } | undefined
+    )?.status
+    const causeRetryAfter =
+      (error.cause as { retryAfter?: string | null } | undefined)?.retryAfter ??
+      null
     return {
       valid: false,
       checkFailed: true,
       error: `Could not check whether model '${modelName}' is available — check your network connection and try again.`,
+      ...(causeStatus === 529
+        ? { overloaded: { retryAfter: causeRetryAfter } }
+        : {}),
     }
   }
 
@@ -161,8 +245,21 @@ function handleValidationError(
       return { valid: false, error: `Model '${modelName}' not found` }
     }
 
+    const isOverloaded =
+      error.status === 529 && error.headers?.get?.('x-should-retry') !== 'false'
+
     // Generic API error
-    return { valid: false, error: `API error: ${error.message}` }
+    return {
+      valid: false,
+      error: `API error: ${error.message}`,
+      ...(isOverloaded
+        ? {
+            overloaded: {
+              retryAfter: error.headers?.get?.('retry-after') ?? null,
+            },
+          }
+        : {}),
+    }
   }
 
   // For unknown errors, be safe and reject

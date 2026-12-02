@@ -2484,22 +2484,60 @@ function uniqueCap(values: string[], cap: number): string[] {
 }
 
 /**
+ * Official 2.1.334 #451: policy keys that are denied specifically for API-key
+ * credentials (which cannot use claude.ai-only features like `/design-sync`)
+ * and therefore must NOT poison `hintedDeniedKeys` when a subsequent signed-in
+ * session reads a foreign cache written by an API-key process on the same machine.
+ */
+export const API_KEY_NON_TRANSFERABLE_POLICY_KEYS: ReadonlySet<string> =
+  new Set(['allow_design_sync'])
+
+/**
+ * Official 2.1.334 #451: strip API-key-only denials before persisting or
+ * hinting a policy-limits body written under an API-key credential (`kind === 'key'`),
+ * so a subsequent signed-in session on the same machine can still run `/design-sync`.
+ */
+export function stripNonTransferableApiKeyDenials(
+  restrictions: Record<string, { allowed?: boolean } | undefined>,
+  principalKind: 'org' | 'key' | 'wif' | 'token' | undefined,
+): Record<string, { allowed?: boolean } | undefined> {
+  if (principalKind !== 'key') return restrictions
+  const filtered: Record<string, { allowed?: boolean } | undefined> = {}
+  for (const [key, row] of Object.entries(restrictions)) {
+    if (
+      API_KEY_NON_TRANSFERABLE_POLICY_KEYS.has(key) &&
+      row?.allowed === false
+    ) {
+      continue
+    }
+    filtered[key] = row
+  }
+  return filtered
+}
+
+/**
  * leftover `hintFromRefusedBody` @179069478
  * Skip when sessionCache && sessionAttributed.
  * `compliance_taints` filtered by leftover `KDr` taint names.
  * denied = allowed===false && !se(key); enforced = allowed===true && se(key).
  */
-export function hintFromRefusedPolicyBody(e: {
-  restrictions?: Record<string, { allowed?: boolean } | undefined>
-  compliance_taints?: string[]
-}): void {
+export function hintFromRefusedPolicyBody(
+  e: {
+    restrictions?: Record<string, { allowed?: boolean } | undefined>
+    compliance_taints?: string[]
+  },
+  opts?: { stampKind?: 'org' | 'key' | 'wif' | 'token' },
+): void {
   const host = leftoverPolicyLimitsHost()
   if (host.sessionCache !== null && host.sessionAttributed) return
   const kdr = policyDeniedUnderPairs()
   const taints = (e.compliance_taints ?? []).filter(p =>
     kdr.some(([m]) => m === p),
   )
-  const restrictions = e.restrictions ?? {}
+  const restrictions = stripNonTransferableApiKeyDenials(
+    e.restrictions ?? {},
+    opts?.stampKind,
+  )
   const denied = Object.entries(restrictions)
     .filter(
       ([key, row]) =>

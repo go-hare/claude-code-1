@@ -15,6 +15,7 @@ import { FILE_READ_TOOL_NAME } from 'src/tools/FileReadTool/prompt.js'
 import { FILE_WRITE_TOOL_NAME } from 'src/tools/FileWriteTool/prompt.js'
 import { NOTEBOOK_EDIT_TOOL_NAME } from 'src/tools/NotebookEditTool/constants.js'
 import { POWERSHELL_TOOL_NAME } from 'src/tools/PowerShellTool/toolName.js'
+import { logToolAssistantResponseEvent } from 'src/services/api/logging.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -525,6 +526,18 @@ export async function recordToolSuccessTelemetry(opts: {
       decision_type: decisionInfo.decision,
     }),
     ...(mcpServerScope && { mcp_server_scope: mcpServerScope }),
+  })
+
+  // Official 2.1.332 #5 (`QPo`): emit OTEL assistant_response event for text
+  // sent through SendUserMessage or Cowork's message tool when response logging is on.
+  logToolAssistantResponseEvent({
+    tool,
+    toolUseID,
+    input: processedInput,
+    assistantMessage: {
+      uuid: messageId as AssistantMessage['uuid'],
+      requestId,
+    },
   })
 }
 

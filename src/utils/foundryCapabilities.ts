@@ -130,15 +130,24 @@ export function isFoundryDeploymentNotFoundError(error: unknown): boolean {
  */
 export function resolveFoundryFamilyFallbackModel(
   model: string,
+  nowMs?: number,
 ): string | undefined {
   const { DENSABLE_EHL_CATALOG } =
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     require('./model/densableEhlCatalog.219.js') as typeof import('./model/densableEhlCatalog.219.js')
+  const { isModelRetired } =
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    require('./model/deprecation.js') as typeof import('./model/deprecation.js')
   const canonical = getCanonicalName(model).replace(/\[1m\]$/i, '')
   const entry = DENSABLE_EHL_CATALOG.models.find(e => e.id === canonical)
   const fallback =
     entry && 'fallback_3p' in entry ? entry.fallback_3p : undefined
   if (!fallback || fallback === model || fallback === canonical) {
+    return undefined
+  }
+  // Official 2.1.332 (#102): stop stepping down once a Foundry model is retired
+  // (Sonnet 4, Opus 4, Opus 4.1).
+  if (isModelRetired(fallback, nowMs, 'foundry')) {
     return undefined
   }
   return fallback

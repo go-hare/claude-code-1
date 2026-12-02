@@ -20,6 +20,23 @@ import { clearAuthRelatedCaches, performLogout } from '../logoutCore.js'
 import { logOTelAuthEvent } from '../sessionSlots.js'
 import { clearOAuthTokenCache, saveOAuthTokensIfNeeded } from './oauthTokens.js'
 
+export type InstallOAuthTokensStorageOutcome = {
+  success: boolean
+  warning?: string
+  transient?: boolean
+  fallbackWritten?: boolean
+  fault?: {
+    at: 'lock' | 'file' | 'dir' | 'keychain'
+    code?: string
+    landed?: boolean
+  }
+  landedToken?: { accessToken: string }
+}
+
+export type InstallOAuthTokensResult = {
+  storage: InstallOAuthTokensStorageOutcome
+}
+
 /**
  * Shared post-token-acquisition logic. Saves tokens, fetches profile/roles,
  * and sets up the local auth state.
@@ -27,7 +44,7 @@ import { clearOAuthTokenCache, saveOAuthTokensIfNeeded } from './oauthTokens.js'
 export async function installOAuthTokens(
   tokens: OAuthTokens,
   options?: { skipApiKey?: boolean },
-): Promise<void> {
+): Promise<InstallOAuthTokensResult> {
   // Clear old state before saving new credentials
   await performLogout({ clearOnboarding: false })
 
@@ -89,4 +106,10 @@ export async function installOAuthTokens(
   }
 
   await clearAuthRelatedCaches()
+  return {
+    storage: {
+      ...storageResult,
+      landedToken: { accessToken: tokens.accessToken },
+    },
+  }
 }

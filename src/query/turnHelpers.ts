@@ -45,7 +45,11 @@ import { createAssistantAPIErrorMessage } from '../utils/messages.js'
 import { getModelFacts, type ModelFacts } from '../utils/model/modelFacts.js'
 import { getBootstrapSession, RootSessionSlot } from '../utils/sessionRoot.js'
 import {
+  COMPACT_MAX_OUTPUT_TOKENS_RESTATE_SUMMARY_PROMPT,
+  countConsecutiveOutputLimitResumeNudges,
   getMaxOutputTokensRecoveryPrompt,
+  MAIN_MAX_OUTPUT_TOKENS_RECOVERY_PROMPT,
+  MAX_OUTPUT_TOKENS_RECOVERY_LIMIT,
   querySourceFamilyOf,
 } from './queryHelpers.js'
 import type {
@@ -410,13 +414,16 @@ export function canResumeIncompleteThinking(
 }
 
 /**
- * Official 2.1.328 `O_` (`chunk@305854618.js @167100`): select specific
- * `max_tokens` recovery nudge (`tool_call_cut` / `reopen_block` / default).
+ * Official 2.1.328 `O_` + 2.1.332 `sb` (#12): select specific `max_tokens`
+ * recovery nudge (`tool_call_cut` / `reopen_block` / `restate_summary` /
+ * subagent `restate` / default resume nudge).
  */
 export function selectMaxOutputTokensRecoveryPrompt(
   responses: readonly AssistantMessage[],
   isSubagent: boolean,
   attempt: number,
+  querySource?: string,
+  requestMessages?: readonly Message[],
 ): string {
   const toolCallCut = responses.some(
     m =>
@@ -441,6 +448,22 @@ export function selectMaxOutputTokensRecoveryPrompt(
         (m as AssistantMessage & { cutInUnfinishedBlock?: boolean })
           .cutInUnfinishedBlock === true,
     )
+  // Official 2.1.332 `sb` (#12): for compaction summaries, the first two
+  // cut-off retries use the standard resume nudge (`cGt`); on the 3rd attempt
+  // after 2 consecutive resume nudges (3 cut-off replies total), ask for a
+  // shorter whole summary in one `<summary>` block (`qmo`).
+  if (querySource === 'compact') {
+    if (
+      endedInNonEmptyText &&
+      attempt === MAX_OUTPUT_TOKENS_RECOVERY_LIMIT &&
+      (requestMessages === undefined ||
+        countConsecutiveOutputLimitResumeNudges(requestMessages) ===
+          attempt - 1)
+    ) {
+      return COMPACT_MAX_OUTPUT_TOKENS_RESTATE_SUMMARY_PROMPT
+    }
+    return MAIN_MAX_OUTPUT_TOKENS_RECOVERY_PROMPT
+  }
   if (!isSubagent && endedInNonEmptyText) {
     return REOPEN_BLOCK_RECOVERY_PROMPT
   }

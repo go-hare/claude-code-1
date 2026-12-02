@@ -146,9 +146,13 @@ function isFableAdvisorFamily(model: string): boolean {
 export function modelSupportsAdvisor(model: string): boolean {
   const m = model.toLowerCase()
   return (
-    m.includes('opus-4-7') ||
     m.includes('opus-4-6') ||
+    m.includes('opus-4-7') ||
+    m.includes('opus-4-8') ||
+    m.includes('opus-5') ||
     m.includes('sonnet-4-6') ||
+    m.includes('sonnet-5') ||
+    m.includes('haiku-5-5') ||
     isFableAdvisorFamily(model) ||
     process.env.USER_TYPE === 'ant'
   )
@@ -158,11 +162,62 @@ export function modelSupportsAdvisor(model: string): boolean {
 export function isValidAdvisorModel(model: string): boolean {
   const m = model.toLowerCase()
   return (
-    m.includes('opus-4-7') ||
     m.includes('opus-4-6') ||
+    m.includes('opus-4-7') ||
+    m.includes('opus-4-8') ||
+    m.includes('opus-5') ||
     m.includes('sonnet-4-6') ||
+    m.includes('sonnet-5') ||
+    m.includes('haiku-5-5') ||
     isFableAdvisorFamily(model) ||
     process.env.USER_TYPE === 'ant'
+  )
+}
+
+/**
+ * Official 2.1.333 (#273): background / auxiliary query sources that must never
+ * consult the advisor tool (prompt suggestions, /btw side questions, /recap
+ * away summaries, memory extraction, compaction, etc.).
+ */
+const AUXILIARY_BACKGROUND_QUERY_SOURCES = new Set([
+  'prompt_suggestion',
+  'side_question',
+  'app_side_question',
+  'away_summary',
+  'recap',
+  'agent_summary',
+  'extract_memories',
+  'resume_cache_warm',
+  'hook_prompt',
+  'comparison_fork',
+  'compact',
+])
+
+export function isAuxiliaryBackgroundQuerySource(
+  querySource: string | undefined,
+): boolean {
+  if (!querySource) return false
+  if (AUXILIARY_BACKGROUND_QUERY_SOURCES.has(querySource)) return true
+  return (
+    querySource.startsWith('prompt_suggestion') ||
+    querySource.startsWith('side_question') ||
+    querySource.startsWith('away_summary') ||
+    querySource.startsWith('recap')
+  )
+}
+
+/**
+ * Official 2.1.333 (#273) `withdrawAdvisor` / auxiliary guard: returns true
+ * when the request should withdraw the advisor tool so background requests
+ * cannot consult the advisor even on Opus 4.8, Sonnet 5.5, and later models.
+ */
+export function shouldWithdrawAdvisorForRequest(opts: {
+  querySource?: string
+  withdrawAdvisor?: boolean
+}): boolean {
+  return (
+    opts.withdrawAdvisor === true ||
+    isAuxiliaryBackgroundQuerySource(opts.querySource)
   )
 }
 

@@ -37,11 +37,150 @@
 //     that fits; sets truncatedByBytes in the result.  Never throws.
 // ---------------------------------------------------------------------------
 
-import { createReadStream, fstat } from 'fs'
-import { stat as fsStat, readFile } from 'fs/promises'
+import { constants as fsConstants, createReadStream, fstat } from 'fs'
+import {
+  type FileHandle,
+  open as fsOpen,
+  stat as fsStat,
+  readFile,
+} from 'fs/promises'
+import { Readable } from 'stream'
 import { formatFileSize } from './format.js'
 
 const FAST_PATH_MAX_SIZE = 10 * 1024 * 1024 // 10 MB
+
+/**
+ * Official 2.1.332 #10 (`Wad = 20000` in `chunk-3bqxacbn.js`):
+ * Default maximum time to wait for a writer on a named pipe (FIFO), such as a
+ * `.env` mounted by a locked secrets manager, before failing the read.
+ */
+export const NAMED_PIPE_WRITER_WAIT_MS = 20_000
+export const NAMED_PIPE_NO_WRITER_MESSAGE =
+  'Nothing is writing to this pipe. Check that the app serving it is running and unlocked.'
+
+export class NamedPipeTimeoutError extends Error {
+  readonly shortMessage = 'Named pipe has no writer'
+  constructor(message = NAMED_PIPE_NO_WRITER_MESSAGE) {
+    super(message)
+    this.name = 'NamedPipeTimeoutError'
+  }
+}
+
+/**
+ * Official 2.1.332 #10 (`gba` in `chunk-3bqxacbn.js`): create a Readable stream
+ * over an open FIFO `FileHandle` opened with `O_NONBLOCK` that polls for data
+ * and fails with `NamedPipeTimeoutError` if no writer sends data within
+ * `writerWaitMs` (default 20 seconds).
+ */
+export function createPolledPipeReadable(
+  handle: FileHandle,
+  opts?: {
+    writerWaitMs?: number
+    signal?: AbortSignal
+    closeHandleOnClose?: boolean
+  },
+): Readable {
+  const writerWaitMs = opts?.writerWaitMs ?? NAMED_PIPE_WRITER_WAIT_MS
+  const signal = opts?.signal
+  const closeHandleOnClose = opts?.closeHandleOnClose ?? true
+  const buf = Buffer.allocUnsafe(64 * 1024)
+  let reading = false
+  let sawWriter = false
+  let timedOut = false
+  let eagainCount = 0
+  let pollTimer: ReturnType<typeof setTimeout> | undefined
+  let handleClosed = false
+
+  const closeHandle = (): void => {
+    if (!closeHandleOnClose || handleClosed) return
+    handleClosed = true
+    void handle.close().catch(() => {})
+  }
+
+  const stream = new Readable({
+    read() {
+      if (reading || stream.destroyed) return
+      reading = true
+      handle
+        .read(buf, 0, buf.length, null)
+        .then(({ bytesRead }) => {
+          reading = false
+          if (stream.destroyed) return
+          if (bytesRead === 0 && !sawWriter) {
+            if (timedOut) {
+              stream.destroy(new NamedPipeTimeoutError())
+              return
+            }
+            pollTimer = setTimeout(() => {
+              if (!stream.destroyed) stream._read(0)
+            }, 1)
+            pollTimer.unref?.()
+            return
+          }
+          sawWriter = true
+          eagainCount = 0
+          if (bytesRead === 0) {
+            stream.push(null)
+            return
+          }
+          stream.push(Buffer.from(buf.subarray(0, bytesRead)))
+        })
+        .catch((err: unknown) => {
+          reading = false
+          const code =
+            err && typeof err === 'object' && 'code' in err
+              ? (err as { code?: unknown }).code
+              : undefined
+          if (!stream.destroyed && code === 'EAGAIN') {
+            if (timedOut && !sawWriter) {
+              stream.destroy(new NamedPipeTimeoutError())
+              return
+            }
+            sawWriter = sawWriter || false
+            const delayMs = ++eagainCount > 30_000 ? 50 : 1
+            pollTimer = setTimeout(() => {
+              if (!stream.destroyed) stream._read(0)
+            }, delayMs)
+            pollTimer.unref?.()
+            return
+          }
+          stream.destroy(err instanceof Error ? err : new Error(String(err)))
+        })
+    },
+  })
+
+  const waitTimer = setTimeout(() => {
+    timedOut = true
+    if (!sawWriter && !stream.destroyed) {
+      stream.destroy(new NamedPipeTimeoutError())
+    }
+  }, writerWaitMs)
+  waitTimer.unref?.()
+
+  const onAbort = (): void => {
+    const reason = signal?.reason
+    stream.destroy(
+      reason instanceof Error ? reason : new Error('The operation was aborted'),
+    )
+  }
+
+  if (signal) {
+    if (signal.aborted) {
+      onAbort()
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true })
+    }
+  }
+
+  stream.once('close', () => {
+    clearTimeout(waitTimer)
+    if (pollTimer !== undefined) clearTimeout(pollTimer)
+    if (signal) signal.removeEventListener('abort', onAbort)
+    closeHandle()
+  })
+
+  return stream
+}
 
 /**
  * Official 2.1.321 #1879 (`QWe`):
@@ -87,7 +226,10 @@ export async function readFileInRange(
   maxLines?: number,
   maxBytes?: number,
   signal?: AbortSignal,
-  options?: { truncateOnByteLimit?: boolean },
+  options?: {
+    truncateOnByteLimit?: boolean
+    polledPipe?: { writerWaitMs?: number }
+  },
 ): Promise<ReadFileRangeResult> {
   signal?.throwIfAborted()
   const truncateOnByteLimit = options?.truncateOnByteLimit ?? false
@@ -100,6 +242,32 @@ export async function readFileInRange(
   if (stats.isDirectory()) {
     throw new Error(
       `EISDIR: illegal operation on a directory, read '${filePath}'`,
+    )
+  }
+
+  // Official 2.1.332 #10: open named pipes (FIFOs) non-blockingly and fail
+  // cleanly after 20s (or options.polledPipe.writerWaitMs) if nothing writes.
+  if (stats.isFIFO()) {
+    const openFlags =
+      process.platform === 'win32'
+        ? 'r'
+        : fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0)
+    const handle = await fsOpen(filePath, openFlags)
+    const pipeStream = createPolledPipeReadable(handle, {
+      writerWaitMs:
+        options?.polledPipe?.writerWaitMs ?? NAMED_PIPE_WRITER_WAIT_MS,
+      signal,
+      closeHandleOnClose: true,
+    })
+    pipeStream.setEncoding('utf8')
+    return readFileInRangeFromStream(
+      pipeStream,
+      stats.mtimeMs,
+      offset,
+      maxLines,
+      maxBytes,
+      truncateOnByteLimit,
+      0,
     )
   }
 
@@ -227,7 +395,7 @@ function readFileInRangeFast(
 // ---------------------------------------------------------------------------
 
 type StreamState = {
-  stream: ReturnType<typeof createReadStream>
+  stream: Readable
   offset: number
   endLine: number
   maxBytes: number | undefined
@@ -375,6 +543,41 @@ function streamOnEnd(this: StreamState): void {
       mtimeMs,
       ...(truncated ? { truncatedByBytes: true } : {}),
     })
+  })
+}
+
+function readFileInRangeFromStream(
+  stream: Readable,
+  mtimeMs: number,
+  offset: number,
+  maxLines: number | undefined,
+  maxBytes: number | undefined,
+  truncateOnByteLimit: boolean,
+  sizeOnDisk: number,
+): Promise<ReadFileRangeResult> {
+  return new Promise((resolve, reject) => {
+    const state: StreamState = {
+      stream,
+      offset,
+      endLine: maxLines !== undefined ? offset + maxLines : Infinity,
+      maxBytes,
+      sizeOnDisk,
+      truncateOnByteLimit,
+      resolve,
+      totalBytesRead: 0,
+      selectedBytes: 0,
+      truncatedByBytes: false,
+      currentLineIndex: 0,
+      selectedLines: [],
+      partial: '',
+      isFirstChunk: true,
+      resolveMtime: () => {},
+      mtimeReady: Promise.resolve(mtimeMs),
+    }
+
+    state.stream.on('data', streamOnData.bind(state))
+    state.stream.once('end', streamOnEnd.bind(state))
+    state.stream.once('error', reject)
   })
 }
 

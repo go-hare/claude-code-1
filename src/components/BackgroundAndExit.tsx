@@ -49,6 +49,37 @@ type Props = {
   getTasks?: () => Record<string, unknown> | null | undefined;
 };
 
+/**
+ * Official 2.1.333 (#203) `Rin` / `CLAUDE_BG_LAUNCH_MODEL_REQUEST`:
+ * Preserve whether the session started via `--model default` or a stepped-down
+ * family alias so a backgrounded or woken worker does not fail with a model
+ * error when the resolved concrete model is unavailable to the account.
+ */
+export function resolveBackgroundLaunchModelRequest(opts?: {
+  override?: string | null;
+  initialModel?: string | null;
+  envRequest?: string | undefined;
+}): string | undefined {
+  const envReq = opts?.envRequest ?? process.env.CLAUDE_BG_LAUNCH_MODEL_REQUEST;
+  if (envReq?.trim()) {
+    return envReq.trim();
+  }
+  const override = opts?.override;
+  if (override === null) {
+    return 'default';
+  }
+  if (typeof override === 'string') {
+    const trimmed = override.trim().toLowerCase();
+    if (trimmed === 'default' || ['sonnet', 'opus', 'haiku', 'fable'].includes(trimmed.replace(/\[1m\]$/i, ''))) {
+      return override.trim();
+    }
+  }
+  if (opts?.initialModel === null) {
+    return 'default';
+  }
+  return undefined;
+}
+
 export type BackgroundExitArgOptions = {
   /** Official fOo replyOnResume — true when exiting mid-turn. */
   replyOnResume?: boolean;
@@ -209,6 +240,16 @@ export async function runExitBackgroundHandoff(input: {
     /* best-effort Gx */
   }
 
+  const { getInitialMainLoopModel, getMainLoopModelOverride } = await import('../bootstrap/state.js');
+  const launchModelRequest = resolveBackgroundLaunchModelRequest({
+    override: getMainLoopModelOverride(),
+    initialModel: getInitialMainLoopModel(),
+  });
+  const baseReattachEnv = restrictedSpawnEnv();
+  const reattachEnv = launchModelRequest
+    ? { ...baseReattachEnv, CLAUDE_BG_LAUNCH_MODEL_REQUEST: launchModelRequest }
+    : baseReattachEnv;
+
   const { submitDispatch } = await import('../daemon/bgManager.js');
   try {
     const dispatch = await submitDispatch({
@@ -224,8 +265,9 @@ export async function runExitBackgroundHandoff(input: {
       extraArgs: [
         ...(input.isMidTurn ? ['--reply-on-resume'] : []),
         ...(isRestrictedSession() ? ['--restricted'] : []),
+        ...(launchModelRequest ? ['--launch-model-request', launchModelRequest] : []),
       ],
-      reattachEnv: restrictedSpawnEnv(),
+      reattachEnv,
     });
 
     // densable: if (n.ok) { if (t && r) t.disown(reg) }

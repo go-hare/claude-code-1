@@ -110,7 +110,13 @@ import {
   normalizeModelStringForAPI,
   parseUserSpecifiedModel,
 } from '../../utils/model/model.js'
-import { formatDeniedModelsBlockMessage } from '../../utils/model/modelAllowlist.js'
+import {
+  formatDeniedModelsBlockMessage,
+  isModelAllowed,
+  resolveFallbackModelList,
+  stepDownRestrictedFamilyAliasPick,
+  stepDownUnavailableDefaultModel,
+} from '../../utils/model/modelAllowlist.js'
 import { ensureModelStringsInitialized } from '../../utils/model/modelStrings.js'
 import { getAPIProvider } from '../../utils/model/providers.js'
 import {
@@ -1224,10 +1230,42 @@ export async function runDefaultAction(params: {
     await initializeGrowthBook()
   }
 
-  const userSpecifiedModel =
+  const launchModelRequest =
+    options.launchModelRequest ?? process.env.CLAUDE_BG_LAUNCH_MODEL_REQUEST
+  const isDefaultPick =
+    options.model === 'default' || launchModelRequest === 'default'
+  let userSpecifiedModel =
     options.model === 'default' ? getDefaultMainLoopModel() : options.model
+  // Official 2.1.332 (#101) / 2.1.333 (#203): when `--model default` or a
+  // carried launch request (`default` or a blocked family alias like `sonnet`)
+  // resolves to an unavailable/blocked model, step down to an older allowed
+  // model instead of stopping with an error.
+  if (userSpecifiedModel && !isModelAllowed(userSpecifiedModel)) {
+    const steppedFamily = stepDownRestrictedFamilyAliasPick(
+      launchModelRequest && launchModelRequest !== 'default'
+        ? launchModelRequest
+        : userSpecifiedModel,
+    )
+    if (steppedFamily !== null) {
+      userSpecifiedModel = steppedFamily
+    } else if (isDefaultPick) {
+      const steppedDefault = stepDownUnavailableDefaultModel(userSpecifiedModel)
+      if (steppedDefault !== null) {
+        userSpecifiedModel = steppedDefault
+      }
+    }
+  }
+  // Official 2.1.332 (#26) `Le`: resolve `--fallback-model` stepping down
+  // family names (e.g. `sonnet`) when `availableModels` allows only an older
+  // version of that family, instead of dropping them.
+  const resolvedFallbackList = fallbackModel
+    ? resolveFallbackModelList(fallbackModel, {
+        defaultModel: getDefaultMainLoopModel,
+      })
+    : undefined
   const userSpecifiedFallbackModel =
-    fallbackModel === 'default' ? getDefaultMainLoopModel() : fallbackModel
+    resolvedFallbackList?.[0] ??
+    (fallbackModel === 'default' ? getDefaultMainLoopModel() : fallbackModel)
 
   const currentCwd = worktreeEnabled ? getCwd() : preSetupCwd
   logForDebugging('[STARTUP] Loading commands and agents...')

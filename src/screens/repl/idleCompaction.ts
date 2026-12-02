@@ -81,6 +81,33 @@ export function isIdleCompactionSettingEnabled(): boolean {
   return getSettings_DEPRECATED()?.idleCompaction ?? true
 }
 
+/** Official 2.1.332 `ve` (#47): utilization threshold below which an
+ * `allowed_warning` (without `surpassedThreshold`) does NOT block idle compaction. */
+export const IDLE_COMPACT_RATE_LIMIT_UTILIZATION_THRESHOLD = 0.7
+
+/**
+ * Official 2.1.332 `xBr` (#47): returns true when rate-limit status indicates
+ * the subscriber is actually near/at their limit and should skip idle compaction.
+ * Subscribers with `status === 'allowed_warning'` who have no `surpassedThreshold`
+ * and whose utilization is still well under 70% (`< 0.7`) are NOT skipped.
+ */
+export function isNearRateLimitForIdleCompaction(limits: {
+  status?: string
+  utilization?: number
+  surpassedThreshold?: unknown
+}): boolean {
+  const status = limits.status ?? 'allowed'
+  return (
+    status !== 'allowed' &&
+    !(
+      status === 'allowed_warning' &&
+      limits.surpassedThreshold === undefined &&
+      limits.utilization !== undefined &&
+      limits.utilization < IDLE_COMPACT_RATE_LIMIT_UTILIZATION_THRESHOLD
+    )
+  )
+}
+
 export type IdleCompactionEligibilityContext = {
   autoCompactEnabled?: boolean
   idleCompactionEnabled?: boolean
@@ -90,6 +117,8 @@ export type IdleCompactionEligibilityContext = {
   cacheWarm?: boolean
   lastRequestAt?: number | null
   rateLimitStatus?: string
+  rateLimitUtilization?: number
+  rateLimitSurpassedThreshold?: number | undefined
   /**
    * Official 2.1.328 (`chunk@294254613.js:2206365` `QRe(y)`): fixed-load window
    * baseline tokens (`autoCompactWindow.loadTokens`). When present, idle
@@ -148,10 +177,25 @@ export function checkIdleCompactionEligibility(
   const lastReqAt = ctx.lastRequestAt ?? cache.lastRequest?.at ?? 0
   if (lastReqAt > turnEndMs) return 'newer_request'
 
-  // Official 2.1.328 (`chunk@294254613.js:2206410`): read live rate-limit status
-  // from `currentLimits.status` instead of hardcoding `'allowed'`.
+  // Official 2.1.332 `xBr` (#47): only skip idle compaction when actually near
+  // or at the limit; `allowed_warning` without `surpassedThreshold` and under
+  // 70% utilization does NOT skip idle compaction.
   const limitStatus = ctx.rateLimitStatus ?? currentLimits.status ?? 'allowed'
-  if (limitStatus !== 'allowed') return 'near_limit'
+  const limitUtilization =
+    ctx.rateLimitUtilization ??
+    (currentLimits as { utilization?: number }).utilization
+  const limitSurpassedThreshold =
+    ctx.rateLimitSurpassedThreshold ??
+    (currentLimits as { surpassedThreshold?: unknown }).surpassedThreshold
+  if (
+    isNearRateLimitForIdleCompaction({
+      status: limitStatus,
+      utilization: limitUtilization,
+      surpassedThreshold: limitSurpassedThreshold,
+    })
+  ) {
+    return 'near_limit'
+  }
 
   return null
 }

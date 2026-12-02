@@ -531,8 +531,11 @@ function AssistantTextMessageBody({
   }
 
   // Handle all rate limit error messages from getRateLimitErrorMessage
-  // Use the exported function to avoid fragile string coupling
-  if (isRateLimitErrorMessage(text)) {
+  // Official 2.1.332 #51 (`chunk-d5v37jqm.js @73675`: `if (b && Bia(F))`):
+  // Only render as a red rate-limit error when the message is actually an API
+  // error — normal assistant replies starting with "You've used" or
+  // "You've hit your" must render as regular markdown text.
+  if (isApiError && isRateLimitErrorMessage(text)) {
     return <RateLimitMessage text={text} onOpenRateLimitOptions={onOpenRateLimitOptions} />;
   }
 

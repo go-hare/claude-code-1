@@ -662,13 +662,19 @@ class Project implements SessionProjectHandle {
   }
 
   /**
-   * Official 2.1.325 #2266: flush turn entries promptly without waiting for
-   * the 100ms batching interval so an unclean exit does not lose recent turns.
+   * Official 2.1.325 #2266 + 2.1.332 #52: flush turn entries promptly without
+   * waiting for the 100ms batching interval so a crash or kill (especially on
+   * Bedrock, Google Cloud's Agent Platform, Foundry, and other third-party
+   * providers where there is no remote mirror) does not lose the last messages.
    */
   private scheduleImmediateDrain(): void {
     if (this.flushTimer) {
       clearTimeout(this.flushTimer)
       this.flushTimer = null
+    }
+    if (!this.activeDrain) {
+      void this.runScheduledDrain()
+      return
     }
     this.flushTimer = setTimeout(() => {
       void this.runScheduledDrain()

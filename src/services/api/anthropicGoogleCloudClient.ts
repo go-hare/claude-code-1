@@ -9,6 +9,10 @@ import Anthropic, {
   AnthropicError,
 } from '@anthropic-ai/sdk'
 import { GoogleAuth, type AuthClient } from 'google-auth-library'
+import {
+  patchGoogleAuthPluggableAuthHandler,
+  shouldSuppressMacosDesktopGceMetadata,
+} from '../../utils/auth/cloudCredentials.js'
 
 const CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform'
 const DEFAULT_LOCATION = 'global'
@@ -127,8 +131,15 @@ export class AnthropicGoogleCloudClient extends Anthropic {
     this.authClient = authClient
     this.authClientPromise = null
     if (!skipAuth && !authClient) {
+      void patchGoogleAuthPluggableAuthHandler()
       const auth =
         googleAuth ?? new GoogleAuth({ scopes: [CLOUD_PLATFORM_SCOPE] })
+      if (!googleAuth && shouldSuppressMacosDesktopGceMetadata()) {
+        Object.assign(auth, {
+          _checkIsGCE: async () => false,
+          getGCEProjectId: async () => null,
+        })
+      }
       this.googleAuth = auth
       this.authClientPromise = auth.getClient()
       void this.authClientPromise.catch(() => {})
@@ -140,12 +151,21 @@ export class AnthropicGoogleCloudClient extends Anthropic {
           scopes: [CLOUD_PLATFORM_SCOPE],
           ...(authClient ? { authClient } : {}),
         })
-      void auth.getProjectId().then(id => {
-        this.project = id
-        if (this.workspaceId) {
-          this.baseURL = invokeBaseURL(id, resolvedLocation, this.workspaceId)
-        }
-      })
+      if (!this.googleAuth && shouldSuppressMacosDesktopGceMetadata()) {
+        Object.assign(auth, {
+          _checkIsGCE: async () => false,
+          getGCEProjectId: async () => null,
+        })
+      }
+      void auth
+        .getProjectId()
+        .then(id => {
+          this.project = id
+          if (this.workspaceId) {
+            this.baseURL = invokeBaseURL(id, resolvedLocation, this.workspaceId)
+          }
+        })
+        .catch(() => {})
     }
   }
 

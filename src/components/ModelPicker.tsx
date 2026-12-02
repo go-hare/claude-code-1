@@ -124,6 +124,8 @@ export type Props = {
    * does not unpin launch pins or sticky effort.
    */
   deferEffortApply?: boolean;
+  /** Official 2.1.334 (`Qe` in `chunk-2jzab4yg.js`): optional explicit model option list. */
+  options?: ReturnType<typeof getModelOptions>;
 };
 
 const NO_PREFERENCE = '__NO_PREFERENCE__';
@@ -269,20 +271,50 @@ export function buildVisibleModelPickerOptions<T extends ModelPickerRowOption>(
   return [...primaryOpts, moreRow, ...(opts.expanded ? overflowOpts : [])];
 }
 
-/** Official 2.1.328 `z9e` (chunk@319736883.js @774558): filter model options by label or stripped description. */
-export function filterModelPickerOptions<T extends { label: string; description?: string }>(
+/** Official 2.1.334 `rbo` (#419): show the search box when primary model list exceeds 25 models. */
+export const MODEL_PICKER_SEARCH_THRESHOLD = 25;
+
+/**
+ * Official 2.1.334 `Rrt` (#419): true when the non-overflow model list has
+ * more than 25 models (`count(o => o.overflow !== true) > 25`).
+ */
+export function shouldShowModelPickerSearch(
+  options: ReadonlyArray<{ value?: string | null; label?: string; overflow?: boolean }>,
+): boolean {
+  let count = 0;
+  for (const opt of options) {
+    if (opt.overflow !== true) count++;
+  }
+  return count > MODEL_PICKER_SEARCH_THRESHOLD;
+}
+
+function normalizeModelSearchText(text: string): string {
+  return text.toLowerCase().replaceAll('.', '-');
+}
+
+/**
+ * Official 2.1.334 `Trt` + `_rt` (#419): filter model options matching names,
+ * descriptions, AND model IDs (excluding sentinel rows), splitting on
+ * whitespace and ignoring `$price` / 8-digit date noise for version tokens.
+ */
+export function filterModelPickerOptions<T extends { value?: string | null; label: string; description?: string }>(
   options: readonly T[],
   query: string,
 ): T[] {
   if (!query) return [...options];
-  const q = query.toLowerCase();
-  return options.filter(
-    opt =>
-      (typeof opt.label === 'string' ? opt.label : '').toLowerCase().includes(q) ||
-      stripAnsi(opt.description ?? '')
-        .toLowerCase()
-        .includes(q),
-  );
+  const tokens = normalizeModelSearchText(query).split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return [...options];
+  return options.filter(opt => {
+    const label = typeof opt.label === 'string' ? opt.label : '';
+    const desc = stripAnsi(opt.description ?? '');
+    const value =
+      typeof opt.value === 'string' && opt.value !== NO_PREFERENCE && opt.value !== MORE_MODELS_OPTION_VALUE
+        ? opt.value
+        : '';
+    const haystack = normalizeModelSearchText([label, desc, value].join(' '));
+    const versionHaystack = haystack.replace(/\$[\d-]+|\d{8}/g, '');
+    return tokens.every(tok => (/^\d\d?(-\d?\d?)?$/.test(tok) ? versionHaystack : haystack).includes(tok));
+  });
 }
 
 /**
@@ -374,6 +406,7 @@ export function ModelPicker({
   defaultOptionDescription,
   skipSettingsWrite,
   deferEffortApply,
+  options: optionsProp,
 }: Props): React.ReactNode {
   const setAppState = useSetAppState();
   useRegisterOverlay('model-picker');
@@ -385,12 +418,16 @@ export function ModelPicker({
   const isNarrow = columns <= 46;
   const isFastMode = useAppState(s => (isFastModeEnabled() ? s.fastMode : false));
   // Memoize all derived values to prevent re-renders
-  const modelOptions = useMemo(() => getModelOptions(isFastMode ?? false), [isFastMode]);
+  const modelOptions = useMemo(() => optionsProp ?? getModelOptions(isFastMode ?? false), [optionsProp, isFastMode]);
 
   const screenReader = useContext(AccessibilityContext) || isScreenReaderModeEnabled();
-  const canSearch = isStandaloneCommand === true && !screenReader;
-  const [isSearchMode, setIsSearchMode] = useState(false);
-  const isSearchModeRef = useRef(false);
+  // Official 2.1.334 #419 (`Rrt`, `sn`, `startInSearchMode: true`): show the
+  // search box and start focused in it when the list has > 25 primary models;
+  // press ↓ to move into the list for `s` and number keys.
+  const [hasManyModels] = useState(() => shouldShowModelPickerSearch(modelOptions));
+  const canSearch = hasManyModels && isStandaloneCommand === true && !screenReader;
+  const [isSearchMode, setIsSearchMode] = useState(() => canSearch);
+  const isSearchModeRef = useRef(canSearch);
   const exitSearchMode = useCallback(() => {
     isSearchModeRef.current = false;
     setIsSearchMode(false);
@@ -700,7 +737,7 @@ export function ModelPicker({
         }
         if (e.name === 'escape') {
           e.preventDefault();
-          exitSearchMode();
+          onCancel?.();
           return;
         }
       }

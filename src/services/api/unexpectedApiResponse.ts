@@ -161,14 +161,15 @@ const APIGEE_FAULT_PREFIXES = [
   'scripts',
 ]
 
-/** densable Abv */
+/** densable Abv / 2.1.334 ecs */
 export const BODY_KIND_LABELS = {
   empty: 'empty body',
   'event-stream':
     'body is an event stream (the non-streaming request was answered with a stream)',
   html: 'body is an HTML page',
   xml: 'body is an XML document',
-  'json-text': 'body is JSON served under a non-JSON content-type',
+  'json-text': 'body looks like JSON but does not parse',
+  'not-json': 'body is not valid JSON',
   'json-not-message': 'body is JSON but not a Message',
   'other-text': 'body is unrecognized text',
   other: 'body is unrecognized',
@@ -367,7 +368,7 @@ export function snapshotUnexpectedResponse(
   }
 }
 
-/** densable Sbv */
+/** densable Sbv / 2.1.334 Qus */
 export function classifyUnexpectedBody(data: unknown): BodyKind {
   if (data === null || data === undefined) return 'empty'
   if (typeof data === 'string') {
@@ -380,6 +381,7 @@ export function classifyUnexpectedBody(data: unknown): BodyKind {
     if (lead.startsWith('{') || lead.startsWith('[')) return 'json-text'
     return 'other-text'
   }
+  if (data instanceof SyntaxError) return 'not-json'
   return typeof data === 'object' ? 'json-not-message' : 'other'
 }
 

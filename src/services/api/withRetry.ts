@@ -23,6 +23,7 @@ import { logForDebugging } from 'src/utils/debug.js'
 import { logError } from 'src/utils/log.js'
 import { createSystemAPIErrorMessage } from 'src/utils/messages.js'
 import {
+  type APIProvider,
   getAPIProvider,
   getAPIProviderForStatsig,
   isFirstPartyAnthropicBaseUrl,
@@ -102,6 +103,8 @@ import {
 import { getClientTargetUrl } from './client.js'
 import {
   isBedrockModelAccessRefusalError,
+  isClientCertificate400Error,
+  isThinkingDisabledRefusedError,
   NAME_CONSTRAINT_CERT_ERROR_CODES,
   REPEATED_529_ERROR_MESSAGE,
 } from './errors.js'
@@ -969,38 +972,509 @@ export function resolveFableAvailabilityFallbackModel(
   return undefined
 }
 
+// ---------------------------------------------------------------------------
+// Official 2.1.334 #427 (`qwo` / `e2n` / `nEi`): disabled-thinking refusal latch
+// ---------------------------------------------------------------------------
+
+const disabledThinkingRefusedByHost = new HostSlot<Set<string>>(
+  () => new Set<string>(),
+)
+
+export function isDisabledThinkingRefused(model: string): boolean {
+  return disabledThinkingRefusedByHost
+    .of(getBootstrapSessionHost())
+    .has(model.trim().toLowerCase())
+}
+
+export function markDisabledThinkingRefused(model: string): void {
+  disabledThinkingRefusedByHost
+    .of(getBootstrapSessionHost())
+    .add(model.trim().toLowerCase())
+}
+
+export function clearDisabledThinkingRefused(): void {
+  disabledThinkingRefusedByHost.of(getBootstrapSessionHost()).clear()
+}
+
+// Clear learned disabled-thinking refusals on session switch (/clear, /resume, etc.)
+onSessionSwitch(
+  () => {
+    clearDisabledThinkingRefused()
+  },
+  { scope: 'global' },
+)
+
+// ---------------------------------------------------------------------------
+// Official 2.1.334 #433 (`Hno` / `Mxt` / `sle`): replayed-thinking probe for
+// gateways that rewrite API 400/422 errors.
+// ---------------------------------------------------------------------------
+
+export function hasReplayedThinkingBlocks(
+  messages: ReadonlyArray<{ content?: unknown }>,
+): boolean {
+  return messages.some(
+    msg =>
+      Array.isArray(msg.content) &&
+      msg.content.some(
+        (block: unknown) =>
+          typeof block === 'object' &&
+          block !== null &&
+          ((block as { type?: unknown }).type === 'thinking' ||
+            (block as { type?: unknown }).type === 'redacted_thinking'),
+      ),
+  )
+}
+
+export function isUnexplained400Or422ForReplayedThinking(
+  error: unknown,
+): boolean {
+  if (!(error instanceof APIError)) return false
+  if (error.status !== 400 && error.status !== 422) return false
+  const body =
+    error.error && typeof error.error === 'object'
+      ? (error.error as {
+          type?: unknown
+          error?: { type?: unknown; details?: { error_code?: unknown } }
+        })
+      : undefined
+  const errType =
+    (error as { type?: unknown }).type ?? body?.error?.type ?? body?.type
+  if (errType === 'billing_error' || errType === 'policy_blocked') return false
+  if (body?.error?.details?.error_code === 'dlp_request_denied') return false
+  if (isClientCertificate400Error(error)) return false
+  if (isThinkingDisabledRefusedError(error)) return false
+  if (parseApiMaxTokensCeilingError(error) !== null) return false
+  if (parseMaxTokensContextOverflowError(error) !== undefined) return false
+  if (isThinkingBoundToOtherConversation(error)) return false
+  if (isTopLevelSafeguardsRejected(error)) return false
+  const lower = (error.message ?? '').toLowerCase()
+  if (
+    lower.includes('prompt is too long') ||
+    lower.includes('input is too long') ||
+    lower.includes('could not process image') ||
+    lower.includes('could not process pdf') ||
+    lower.includes('credit balance is too low')
+  ) {
+    return false
+  }
+  return true
+}
+
+type ReplayedThinkingProbeState =
+  | { at: 'idle' }
+  | { at: 'repeating'; firstRefusal: unknown }
+  | { at: 'out'; firstRefusal: unknown }
+  | { at: 'refused'; firstRefusal: unknown; resendRefusal: unknown }
+  | { at: 'answered' }
+  | { at: 'superseded' }
+  | { at: 'forgone' }
+
 /**
- * Official 2.1.316 X$e — resolve an older model in the same family when
- * Vertex AI or Amazon Bedrock returns an availability / permission error.
+ * Official 2.1.334 `Mxt` (#433): when a gateway rewrites an API 400/422 error
+ * on a request carrying earlier thinking blocks, silently resend once (`repeat`),
+ * then resend without earlier thinking (`strip`). Disabled when
+ * `CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1` or on direct first-party
+ * Anthropic API without `ANTHROPIC_UNIX_SOCKET`.
+ */
+export class ReplayedThinkingProbe {
+  private state: ReplayedThinkingProbeState = { at: 'idle' }
+  private readonly isFirstPartyDirect: () => boolean
+  private readonly env: NodeJS.ProcessEnv
+
+  constructor(
+    public readonly acceptedBy: Set<string>,
+    public readonly model: string,
+    public readonly querySource: QuerySource | undefined,
+    opts?: {
+      isFirstPartyDirect?: () => boolean
+      env?: NodeJS.ProcessEnv
+    },
+  ) {
+    this.isFirstPartyDirect =
+      opts?.isFirstPartyDirect ??
+      (() =>
+        getAPIProvider() === 'firstParty' && isFirstPartyAnthropicBaseUrl())
+    this.env = opts?.env ?? process.env
+  }
+
+  private isEligible(messages: ReadonlyArray<{ content?: unknown }>): boolean {
+    if (isEnvTruthy(this.env.CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE)) {
+      return false
+    }
+    if (!hasReplayedThinkingBlocks(messages)) {
+      return false
+    }
+    return (
+      this.env.ANTHROPIC_UNIX_SOCKET !== undefined || !this.isFirstPartyDirect()
+    )
+  }
+
+  nextStep(
+    messages: ReadonlyArray<{ content?: unknown }>,
+  ): 'repeat' | 'strip' | undefined {
+    const step =
+      this.state.at === 'idle'
+        ? 'repeat'
+        : this.state.at === 'repeating'
+          ? 'strip'
+          : undefined
+    if (step === undefined) return undefined
+    if (this.acceptedBy.has(this.model)) return undefined
+    if (!this.isEligible(messages)) return undefined
+    return step
+  }
+
+  take(step: 'repeat' | 'strip', error: unknown): void {
+    this.state = {
+      at: step === 'repeat' ? 'repeating' : 'out',
+      firstRefusal:
+        this.state.at === 'repeating' ? this.state.firstRefusal : error,
+    }
+  }
+
+  isRefusedToo(error: unknown): boolean {
+    if (
+      this.state.at !== 'out' ||
+      !(error instanceof APIError) ||
+      (error.status !== 400 && error.status !== 422)
+    ) {
+      return false
+    }
+    this.state = {
+      at: 'refused',
+      firstRefusal: this.state.firstRefusal,
+      resendRefusal: error,
+    }
+    logEvent(
+      'tengu_api_replayed_thinking_probe' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      {
+        outcome:
+          'refused_too' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      },
+    )
+    return true
+  }
+
+  giveWay(): boolean {
+    if (this.state.at === 'idle') {
+      this.state = { at: 'forgone' }
+    }
+    if (this.state.at !== 'repeating' && this.state.at !== 'out') {
+      return false
+    }
+    const wasOut = this.state.at === 'out'
+    this.state = { at: 'superseded' }
+    logEvent(
+      'tengu_api_replayed_thinking_probe' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      {
+        outcome: (wasOut
+          ? 'superseded'
+          : 'superseded_at_repeat') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      },
+    )
+    return true
+  }
+
+  onReplyBegun(messages: ReadonlyArray<{ content?: unknown }>): void {
+    const wasOut = this.state.at === 'out'
+    if (this.state.at === 'repeating') {
+      this.state = { at: 'answered' }
+      logEvent(
+        'tengu_api_replayed_thinking_probe' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        {
+          outcome:
+            'passing_fault' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        },
+      )
+    }
+    if (wasOut) {
+      this.state = { at: 'answered' }
+      logEvent(
+        'tengu_api_replayed_thinking_probe' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        {
+          outcome:
+            'stripped_succeeded' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        },
+      )
+    }
+    if (wasOut || hasReplayedThinkingBlocks(messages)) {
+      this.acceptedBy.add(this.model)
+    }
+  }
+
+  errorToShow(error: unknown, isUnexplained: boolean): unknown {
+    if (
+      isUnexplained &&
+      (this.state.at === 'repeating' ||
+        (this.state.at === 'refused' && error === this.state.resendRefusal))
+    ) {
+      return this.state.firstRefusal
+    }
+    return error
+  }
+
+  hint(
+    isUnexplained: boolean,
+    messages: ReadonlyArray<{ content?: unknown }>,
+    isNonInteractive = false,
+  ): string | undefined {
+    if (
+      isUnexplained &&
+      (this.state.at === 'refused' || this.isEligible(messages))
+    ) {
+      return `If other sessions work and this one keeps failing, start a new session${isNonInteractive ? '' : ' (/clear)'}.`
+    }
+    return undefined
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Official 2.1.332 #28 / #29 / #30 (`hQo` / `Lqe` / `fke` / `$Ot` / `gua`):
+// 3P cloud model access fallback with non-enforced & enforced availableModels
+// and gateway custom-wording refusal step-down.
+// ---------------------------------------------------------------------------
+
+const THIRD_PARTY_ACCESS_FALLBACK_PROVIDERS = new Set([
+  'vertex',
+  'bedrock',
+  'foundry',
+  'anthropicGoogleCloud',
+  'anthropicAws',
+  'mantle',
+])
+
+const UNRECOGNIZED_MODEL_REFUSAL_EXCLUDED_STATUSES = new Set([
+  407, 408, 409, 413, 424, 429, 451,
+])
+
+function extractModelFamilyForFallback(model: string): string | undefined {
+  const lower = model.toLowerCase()
+  if (lower.includes('fable')) return 'fable'
+  if (lower.includes('opus')) return 'opus'
+  if (lower.includes('sonnet')) return 'sonnet'
+  if (lower.includes('haiku')) return 'haiku'
+  return undefined
+}
+
+function normalizeAvailableModelToken(model: string): string {
+  return model
+    .trim()
+    .toLowerCase()
+    .replace(/\[[^\]]+\]$/, '')
+}
+
+/**
+ * Official 2.1.332 #28 (`hQo`): returns true when stepping down from
+ * `currentModel` to `candidateModel` is permitted by `availableModels`.
+ * When `availableModels` is NOT enforced and names neither `currentModel` nor
+ * any older model of its family, allow stepping down to `candidateModel`.
+ */
+export function isModelAllowedByAvailableModelsFallback(
+  currentModel: string,
+  candidateModel: string,
+  opts: {
+    availableModels?: readonly string[]
+    isAvailableModelsEnforced?: boolean
+    olderFamilyModels?: readonly string[]
+  } = {},
+): boolean {
+  const list = opts.availableModels
+  if (!list || list.length === 0) return true
+  const normalizedList = list.map(normalizeAvailableModelToken)
+  const matches = (m: string): boolean => {
+    const norm = normalizeAvailableModelToken(m)
+    const canonical = firstPartyNameToCanonical(norm)
+    return normalizedList.some(entry => {
+      if (entry === norm || entry === canonical) return true
+      const fam = extractModelFamilyForFallback(norm)
+      return fam !== undefined && entry === fam
+    })
+  }
+  if (matches(candidateModel)) return true
+  if (opts.isAvailableModelsEnforced) return false
+  if (matches(currentModel)) return false
+  const older = opts.olderFamilyModels ?? []
+  return !older.some(matches)
+}
+
+/**
+ * Official 2.1.332 #29: when an enforced `availableModels` list contains
+ * multiple older models of the same family (listed newest first) on GCP Agent
+ * Platform / Foundry / Vertex / Bedrock, step down to the next model in that
+ * family after `currentModel`.
+ */
+export function resolveEnforcedAvailableModelsStepDown(
+  currentModel: string,
+  opts: {
+    availableModels?: readonly string[]
+    isAvailableModelsEnforced?: boolean
+    provider?: string
+  },
+): string | undefined {
+  if (!opts.isAvailableModelsEnforced || !opts.availableModels?.length) {
+    return undefined
+  }
+  const provider = opts.provider ?? getAPIProvider()
+  if (!THIRD_PARTY_ACCESS_FALLBACK_PROVIDERS.has(provider)) {
+    return undefined
+  }
+  const family = extractModelFamilyForFallback(currentModel)
+  if (!family) return undefined
+  const normCurrent = normalizeAvailableModelToken(currentModel)
+  const canonicalCurrent = firstPartyNameToCanonical(normCurrent)
+  const sameFamily = opts.availableModels.filter(
+    m => extractModelFamilyForFallback(m) === family,
+  )
+  const idx = sameFamily.findIndex(m => {
+    const norm = normalizeAvailableModelToken(m)
+    return (
+      norm === normCurrent ||
+      firstPartyNameToCanonical(norm) === canonicalCurrent
+    )
+  })
+  if (idx === -1 || idx + 1 >= sameFamily.length) return undefined
+  return sameFamily[idx + 1]
+}
+
+/**
+ * Official 2.1.316 X$e + 2.1.332 #28/#29/#30 (`Lqe` / `fke`): resolve an older
+ * model in the same family when a 3P cloud provider (Bedrock, Vertex, Foundry,
+ * Google Cloud Agent Platform, etc.) returns an availability / access error.
  */
 export function resolveAccessFallbackModel(options: {
   model: string
   accessFallbackModel?: string
+  provider?: string
+  availableModels?: readonly string[]
+  isAvailableModelsEnforced?: boolean
 }): string | undefined {
-  if (
-    options.accessFallbackModel !== undefined &&
-    options.accessFallbackModel !== options.model
-  ) {
-    return options.accessFallbackModel
-  }
-  const provider = getAPIProvider()
-  if (provider !== 'vertex' && provider !== 'bedrock') {
-    return undefined
-  }
   if (
     isEnvTruthy(process.env.CLAUDE_CODE_NO_MODEL_FALLBACK) ||
     isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_MODEL_ACCESS_FALLBACK)
   ) {
     return undefined
   }
+  const provider = options.provider ?? getAPIProvider()
+  if (
+    options.accessFallbackModel !== undefined &&
+    options.accessFallbackModel !== options.model
+  ) {
+    if (
+      isModelAllowedByAvailableModelsFallback(
+        options.model,
+        options.accessFallbackModel,
+        {
+          availableModels: options.availableModels,
+          isAvailableModelsEnforced: options.isAvailableModelsEnforced,
+        },
+      )
+    ) {
+      return options.accessFallbackModel
+    }
+    return undefined
+  }
+  if (!THIRD_PARTY_ACCESS_FALLBACK_PROVIDERS.has(provider)) {
+    return undefined
+  }
+  // #29: enforced availableModels list with older models in the same family (newest first)
+  const enforcedNext = resolveEnforcedAvailableModelsStepDown(options.model, {
+    availableModels: options.availableModels,
+    isAvailableModelsEnforced: options.isAvailableModelsEnforced,
+    provider,
+  })
+  if (enforcedNext !== undefined && enforcedNext !== options.model) {
+    return enforcedNext
+  }
   const entry = resolveCatalogEntryForModel(options.model)
   if (entry?.fallback_3p) {
-    const resolved = resolveCatalogFallbackModelId(entry.fallback_3p, provider)
-    if (resolved !== options.model) {
+    const resolved = resolveCatalogFallbackModelId(
+      entry.fallback_3p,
+      provider as APIProvider,
+    )
+    if (
+      resolved !== options.model &&
+      isModelAllowedByAvailableModelsFallback(options.model, resolved, {
+        availableModels: options.availableModels,
+        isAvailableModelsEnforced: options.isAvailableModelsEnforced,
+        olderFamilyModels: [resolved],
+      })
+    ) {
       return resolved
     }
   }
   return undefined
+}
+
+function hasCustomThirdPartyGatewayBaseUrl(provider: string): boolean {
+  if (provider === 'bedrock') {
+    return Boolean(process.env.ANTHROPIC_BEDROCK_BASE_URL)
+  }
+  if (provider === 'vertex' || provider === 'anthropicGoogleCloud') {
+    return Boolean(process.env.ANTHROPIC_VERTEX_BASE_URL)
+  }
+  if (provider === 'foundry') {
+    return Boolean(process.env.ANTHROPIC_FOUNDRY_BASE_URL)
+  }
+  return Boolean(process.env.ANTHROPIC_BASE_URL)
+}
+
+/**
+ * Official 2.1.332 #30 (`$Ot` / `gua`): returns a fallback model when a 3P
+ * provider (Bedrock, GCP Agent Platform, Foundry, Vertex) behind a gateway
+ * refuses a model in custom/unrecognized 4xx wording.
+ *
+ * Matches gold `$Ot` + `fke`: triggers when `accessFallbackModel` is supplied,
+ * or for `opus` / custom-gateway 3P sessions where an older same-family model
+ * is available, without hijacking ordinary non-gateway 403 permission errors.
+ */
+export function resolveUnrecognizedGatewayModelRefusalFallback(
+  options: {
+    model: string
+    fallbackModel?: string
+    accessFallbackModel?: string
+    isNonStreamingRequest?: boolean
+    isResumePrefillRequest?: boolean
+    provider?: string
+    availableModels?: readonly string[]
+    isAvailableModelsEnforced?: boolean
+  },
+  error: unknown,
+): string | undefined {
+  if (!(error instanceof APIError)) return undefined
+  const status = error.status
+  if (status === undefined || status < 400 || status >= 500) return undefined
+  if (UNRECOGNIZED_MODEL_REFUSAL_EXCLUDED_STATUSES.has(status)) return undefined
+  if (status === 404 && options.isNonStreamingRequest !== true) return undefined
+  if (options.fallbackModel !== undefined) return undefined
+  const provider = options.provider ?? getAPIProvider()
+  if (!THIRD_PARTY_ACCESS_FALLBACK_PROVIDERS.has(provider)) return undefined
+  if (
+    options.accessFallbackModel === undefined &&
+    extractModelFamilyForFallback(options.model) !== 'opus' &&
+    !hasCustomThirdPartyGatewayBaseUrl(provider)
+  ) {
+    return undefined
+  }
+  if (
+    isLastResortFallbackExcluded(error, {
+      isNonStreamingRequest: options.isNonStreamingRequest,
+      isResumePrefillRequest: options.isResumePrefillRequest,
+    })
+  ) {
+    // Allow 403/401 only when not a pure credential/billing/policy refusal
+    const mentionsModel = error.message
+      .toLowerCase()
+      .includes(options.model.toLowerCase())
+    if (status === 401 && !mentionsModel) return undefined
+    if (status !== 403 && status !== 401) return undefined
+  }
+  return resolveAccessFallbackModel({
+    model: options.model,
+    accessFallbackModel: options.accessFallbackModel,
+    provider,
+    availableModels: options.availableModels,
+    isAvailableModelsEnforced: options.isAvailableModelsEnforced,
+  })
 }
 
 /**
@@ -1068,6 +1542,9 @@ export async function* withRetry<T>(
   let streamNoResponseRetryCount = 0
   // densable y3b `h` — report mTLS material failure analytics at most once
   let mtlsReloadFailureReported = false
+  // Official 2.1.333 #212 + 2.1.334 #428 (`xo`): wait once on first HTTP 400
+  // client certificate page before reloading mTLS material from disk on the 2nd.
+  let clientCert400Attempts = 0
   // Official 2.1.319 (#1722): force-refresh OAuth at most once per request loop
   let oauth401ForcedRefreshDone = false
   // Official 2.1.319 (#1784): attempt TLS served-chain cert repair at most once
@@ -1378,6 +1855,56 @@ export async function* withRetry<T>(
         continue
       }
 
+      // Official 2.1.333 #212 + 2.1.334 #428 (`Jmo` + `xo < 2`):
+      // On the FIRST HTTP 400 client certificate error page, wait 500ms and
+      // retry without reloading disk files (so a single transient 400 never
+      // switches to expired/unusable cert files on disk). On the SECOND 400,
+      // reload rotated/newly-added mTLS material from disk and drop the client.
+      if (isClientCertificate400Error(error) && clientCert400Attempts < 2) {
+        clientCert400Attempts++
+        options.onRetryStatus?.(null)
+        if (clientCert400Attempts === 1) {
+          await sleep(BASE_DELAY_MS, options.signal, { abortError })
+          attempt--
+          continue
+        }
+        const { tryReloadMtlsOnStaleTlsConnection } = await import(
+          '../../utils/mtls.js'
+        )
+        const mtls = await tryReloadMtlsOnStaleTlsConnection({
+          reportFailure: !mtlsReloadFailureReported,
+          onMaterialChanged: () => {
+            disableKeepAlive()
+          },
+          logEventOk: () => {
+            logEvent(
+              'tengu_api_mtls_cert_reload' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              {},
+            )
+          },
+          logEventBad: code => {
+            logEvent(
+              'tengu_api_mtls_cert_reload_bad' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              {
+                error_code:
+                  code as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              },
+            )
+          },
+        })
+        if (mtls.reportedFailure) {
+          mtlsReloadFailureReported = true
+        }
+        if (options.signal?.aborted) {
+          throw new APIUserAbortError()
+        }
+        if (mtls.attempted) {
+          client = null
+          attempt--
+          continue
+        }
+      }
+
       // densable xco/uns — learn Foundry unsupported capabilities from 400s and
       // retry after strip (tool_search / structured_outputs). Empty map → no-op.
       const foundryCapRetry = handleFoundryCapabilityError(error, options.model)
@@ -1387,6 +1914,40 @@ export async function* withRetry<T>(
           { level: 'warn' },
         )
         continue
+      }
+
+      // Official 2.1.332 #28/#29/#30: Bedrock/Vertex/Foundry/GCP access refusal
+      // steps down to the next allowed older model in that family.
+      const isCloudAccessRefusal =
+        isBedrockModelAccessRefusalError(error) ||
+        (error instanceof APIError &&
+          (getAPIProvider() === 'vertex' ||
+            getAPIProvider() === 'anthropicGoogleCloud' ||
+            getAPIProvider() === 'foundry') &&
+          (error.status === 404 || error.status === 400) &&
+          (error.message.toLowerCase().includes('publisher model') ||
+            error.message.toLowerCase().includes('deploymentnotfound') ||
+            error.message.toLowerCase().includes('model not found')))
+      if (isCloudAccessRefusal) {
+        const accessFallback =
+          options.fallbackModel ?? resolveAccessFallbackModel(options)
+        if (accessFallback && accessFallback !== options.model) {
+          logEvent('tengu_api_model_not_found_fallback_triggered', {
+            original_model:
+              options.model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            fallback_model:
+              accessFallback as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            provider: getAPIProviderForStatsig(),
+            reason:
+              'model_access_refused' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          })
+          throw new FallbackTriggeredError(
+            options.model,
+            accessFallback,
+            'permission_denied',
+            error,
+          )
+        }
       }
 
       // Official 2.1.328 (`chunk@294254613.js:3281400-3281650`): permanent
@@ -1747,6 +2308,28 @@ export async function* withRetry<T>(
             error.status === 404 && isNotFoundErrorType(error)
               ? 'model_not_found'
               : 'last_resort',
+            error,
+          )
+        }
+        // Official 2.1.332 #30 (`IOt` / `Gio`): when a gateway in front of
+        // Bedrock / GCP Agent Platform / Foundry refuses a model in its own
+        // custom 4xx wording, step down to an older model in that family.
+        const unrecognizedFallback =
+          resolveUnrecognizedGatewayModelRefusalFallback(options, error)
+        if (unrecognizedFallback && unrecognizedFallback !== options.model) {
+          logEvent('tengu_api_model_not_found_fallback_triggered', {
+            original_model:
+              options.model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            fallback_model:
+              unrecognizedFallback as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            provider: getAPIProviderForStatsig(),
+            reason:
+              'model_access_unrecognized' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          })
+          throw new FallbackTriggeredError(
+            options.model,
+            unrecognizedFallback,
+            'last_resort',
             error,
           )
         }

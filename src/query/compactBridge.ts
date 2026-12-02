@@ -17,6 +17,7 @@ import {
 import {
   buildPostCompactMessages,
   compactConversation,
+  hasStrippableMedia,
 } from '../services/compact/compact.js'
 import { runPostCompactCleanup } from '../services/compact/postCompactCleanup.js'
 import {
@@ -671,8 +672,13 @@ export async function* executeReactiveCompactAttempt(deps: {
 
   const hasAttemptedReactiveCompact = state.hasAttemptedReactiveCompact
   const reactiveCompactDeeperPass = state.reactiveCompactDeeperPass ?? 'none'
+  // Official 2.1.332 #91: a 413 request_too_large behind a proxy/gateway on a
+  // conversation with no strippable media behaves like a size/PTL refusal and
+  // is eligible for the deeper compaction pass if the first pass was still 413.
+  const isSizeRefusalForDeeperPass =
+    isWithheld413 || (isWithheldMedia && !hasStrippableMedia(messagesForQuery))
   const isDeeperPass =
-    isWithheld413 &&
+    isSizeRefusalForDeeperPass &&
     hasAttemptedReactiveCompact &&
     reactiveCompactDeeperPass === 'available' &&
     state.transition?.reason === 'reactive_compact_retry'
@@ -778,7 +784,7 @@ export async function* executeReactiveCompactAttempt(deps: {
     ).length
     const nextDeeperPass: 'none' | 'available' | 'spent' = isDeeperPass
       ? 'spent'
-      : isWithheld413 &&
+      : isSizeRefusalForDeeperPass &&
           reactiveCompactDeeperPass === 'none' &&
           (postCompactGroups >= 3 ||
             (toolUseContext.contentReplacementState?.replacements?.size ?? 0) >

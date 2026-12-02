@@ -203,13 +203,12 @@ export function getDefaultOpusModel(): ModelName {
   // when the user configured a third-party provider.
   const primaryModel = getProviderPrimaryModel()
   if (primaryModel) return primaryModel
-  // densable 2.1.283 getDefaultOpusModel:
-  //   firstParty → zm().opus55 (claude-opus-5-5)
-  //   else (3P lag) → zm().opus47
-  if (provider !== 'firstParty') {
-    return getModelStrings().opus47
-  }
-  return getModelStrings().opus55
+  // Official 2.1.332 (#34, #98, #99) pn()/ed()/Pf(): resolve per-provider
+  // catalog alias target (e.g. Foundry opus → opus-5-5, gateway → opus-4-7).
+  const strings = getModelStrings()
+  return (
+    resolveCatalogFamilyModelString('opus', strings, provider) ?? strings.opus55
+  )
 }
 
 // @[MODEL LAUNCH]: Update the default Sonnet model (3P providers may lag so keep defaults unchanged).
@@ -242,11 +241,14 @@ export function getDefaultSonnetModel(): ModelName {
   // Anthropic when the user configured a third-party endpoint.
   const primaryModel = getProviderPrimaryModel()
   if (primaryModel) return primaryModel
-  if (provider !== 'firstParty') {
-    return getModelStrings().sonnet45
-  }
-  // densable 2.1.289: Sonnet 5.5 is the default Sonnet family model.
-  return getModelStrings().sonnet55
+  // Official 2.1.332 (#34, #98, #99): resolve per-provider sonnet alias:
+  //   firstParty/vertex/foundry → sonnet55, mantle → sonnet5,
+  //   bedrock → sonnet45, anthropicAws/gateway → sonnet46.
+  const strings = getModelStrings()
+  return (
+    resolveCatalogFamilyModelString('sonnet', strings, provider) ??
+    strings.sonnet55
+  )
 }
 
 // @[MODEL LAUNCH]: Update the default Haiku model (3P providers may lag so keep defaults unchanged).

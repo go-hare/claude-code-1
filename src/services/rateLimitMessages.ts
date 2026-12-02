@@ -46,6 +46,18 @@ export function isRateLimitErrorMessage(text: string): boolean {
   return RATE_LIMIT_ERROR_PREFIXES.some(prefix => text.startsWith(prefix))
 }
 
+/**
+ * Official 2.1.332 #51 (`chunk-d5v37jqm.js @73675`): normal assistant replies
+ * starting with phrases like "You've used" or "You've hit your" must NOT render
+ * as a red usage limit error unless the message is marked `isApiError`.
+ */
+export function shouldRenderAsRateLimitErrorMessage(
+  text: string,
+  isApiError: boolean,
+): boolean {
+  return isApiError && isRateLimitErrorMessage(text)
+}
+
 export type RateLimitMessage = {
   message: string
   severity: 'error' | 'warning'

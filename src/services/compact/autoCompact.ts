@@ -516,7 +516,7 @@ export function recordAutoCompactFailure(
     (tracking?.consecutiveUncountedFailures ?? 0) + (uncounted ? 1 : 0)
   if (consecutiveFailures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES) {
     logForDebugging(
-      `autocompact: circuit breaker tripped after ${consecutiveFailures} consecutive failures${opts?.routedThroughReactive ? ' (reactive path)' : ''} — skipping future attempts this session`,
+      `autocompact: circuit breaker tripped after ${consecutiveFailures} consecutive failures${opts?.routedThroughReactive ? ' (reactive path)' : ''} — skipping further attempts below the blocking limit this turn`,
       { level: 'warn' },
     )
     logEvent('tengu_auto_compact_circuit_breaker', {
@@ -982,6 +982,28 @@ export function findLargerPreviousModelForCompact(
   return prevModel
 }
 
+/**
+ * Official 2.1.332 `cud` (#11): GrowthBook kill-switch (`tengu_reflective_thimble`,
+ * default `true`) allowing one more auto-compaction attempt at the blocking limit
+ * even after the consecutive-failure circuit breaker has tripped.
+ */
+export function isAutoCompactBlockingLimitRetryEnabled(): boolean {
+  return getFeatureValue_CACHED_MAY_BE_STALE('tengu_reflective_thimble', true)
+}
+
+/**
+ * Official 2.1.332 `k9n` (#11): true when the current conversation is already
+ * at or above the model's blocking context limit.
+ */
+export function isAtAutoCompactBlockingLimit(
+  messages: readonly Message[],
+  model: string,
+  snipTokensFreed = 0,
+): boolean {
+  const tokenCount = tokenCountWithEstimation(messages) - snipTokensFreed
+  return calculateTokenWarningState(tokenCount, model).isAtBlockingLimit
+}
+
 export async function autoCompactIfNeeded(
   messages: Message[],
   toolUseContext: ToolUseContext,
@@ -1002,16 +1024,6 @@ export async function autoCompactIfNeeded(
     return { wasCompacted: false }
   }
 
-  // Circuit breaker: stop retrying after N consecutive failures.
-  // Without this, sessions where context is irrecoverably over the limit
-  // hammer the API with doomed compaction attempts on every turn.
-  if (
-    tracking?.consecutiveFailures !== undefined &&
-    tracking.consecutiveFailures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
-  ) {
-    return { wasCompacted: false }
-  }
-
   // Official 2.1.326 (#332): resolve runtime model for current permission mode
   // so plan mode with `opusplan` compacts using Opus (the active runtime model)
   // rather than the raw alias/non-plan model.
@@ -1021,6 +1033,21 @@ export async function autoCompactIfNeeded(
     mainLoopModel: toolUseContext.options.mainLoopModel,
     isSubagent: Boolean(toolUseContext.agentId),
   })
+
+  // Circuit breaker: stop retrying after N consecutive failures below the
+  // blocking limit. Official 2.1.332 (#11, `y2s` + `k9n` + `cud`): when the
+  // conversation has reached the blocking context limit, still allow one more
+  // compaction attempt rather than ending the turn in "Prompt is too long".
+  if (
+    tracking?.consecutiveFailures !== undefined &&
+    tracking.consecutiveFailures >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES &&
+    !(
+      isAtAutoCompactBlockingLimit(messages, model, snipTokensFreed ?? 0) &&
+      isAutoCompactBlockingLimitRetryEnabled()
+    )
+  ) {
+    return { wasCompacted: false }
+  }
   const shouldCompact = await shouldAutoCompact(
     messages,
     model,

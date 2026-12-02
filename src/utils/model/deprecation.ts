@@ -4,12 +4,14 @@
  * Contains information about deprecated models and their retirement dates.
  */
 
+import { firstPartyNameToCanonical } from './canonicalName.js'
 import { type APIProvider, getAPIProvider } from './providers.js'
 
 type DeprecatedModelInfo = {
   isDeprecated: true
   modelName: string
   retirementDate: string
+  isPast: boolean
 }
 
 type NotDeprecatedInfo = {
@@ -25,12 +27,65 @@ type DeprecationEntry = {
   retirementDates: Partial<Record<APIProvider, string | null>>
 }
 
+const ONE_DAY_MS = 24 * 60 * 60 * 1000
+
 /**
- * Deprecated models and their retirement dates by provider.
- * Keys are substrings to match in model IDs (case-insensitive).
- * To add a new deprecated model, add an entry to this object.
+ * Deprecated models and their retirement dates by provider (official 2.1.334 `DE`).
+ * Keys are canonical model IDs.
  */
 const DEPRECATED_MODELS: Record<string, DeprecationEntry> = {
+  'claude-opus-4-1': {
+    modelName: 'Claude Opus 4.1',
+    retirementDates: {
+      firstParty: null,
+      bedrock: null,
+      vertex: null,
+      foundry: 'August 5, 2026',
+      anthropicAws: null,
+      anthropicGoogleCloud: null,
+      mantle: null,
+      gateway: null,
+    },
+  },
+  'claude-opus-4-0': {
+    modelName: 'Claude Opus 4',
+    retirementDates: {
+      firstParty: 'June 15, 2026',
+      bedrock: 'May 31, 2026',
+      vertex: 'September 14, 2026',
+      foundry: 'June 15, 2026',
+      anthropicAws: null,
+      anthropicGoogleCloud: null,
+      mantle: null,
+      gateway: null,
+    },
+  },
+  'claude-sonnet-4-5': {
+    modelName: 'Claude Sonnet 4.5',
+    retirementDates: {
+      firstParty: 'November 30, 2026',
+      bedrock: null,
+      vertex: 'November 30, 2026',
+      foundry: 'November 30, 2026',
+      anthropicAws: 'November 30, 2026',
+      anthropicGoogleCloud: 'November 30, 2026',
+      mantle: null,
+      gateway: null,
+    },
+  },
+  'claude-sonnet-4-0': {
+    modelName: 'Claude Sonnet 4',
+    retirementDates: {
+      firstParty: 'June 15, 2026',
+      bedrock: 'October 14, 2026',
+      vertex: 'September 14, 2026',
+      foundry: 'June 15, 2026',
+      anthropicAws: null,
+      anthropicGoogleCloud: null,
+      mantle: null,
+      gateway: null,
+    },
+  },
   'claude-3-opus': {
     modelName: 'Claude 3 Opus',
     retirementDates: {
@@ -38,6 +93,10 @@ const DEPRECATED_MODELS: Record<string, DeprecationEntry> = {
       bedrock: 'January 15, 2026',
       vertex: 'January 5, 2026',
       foundry: 'January 5, 2026',
+      anthropicAws: null,
+      anthropicGoogleCloud: null,
+      mantle: null,
+      gateway: null,
     },
   },
   'claude-3-7-sonnet': {
@@ -47,6 +106,23 @@ const DEPRECATED_MODELS: Record<string, DeprecationEntry> = {
       bedrock: 'April 28, 2026',
       vertex: 'May 11, 2026',
       foundry: 'February 19, 2026',
+      anthropicAws: null,
+      anthropicGoogleCloud: null,
+      mantle: null,
+      gateway: null,
+    },
+  },
+  'claude-3-5-sonnet': {
+    modelName: 'Claude 3.5 Sonnet',
+    retirementDates: {
+      firstParty: 'October 28, 2025',
+      bedrock: null,
+      vertex: null,
+      foundry: null,
+      anthropicAws: null,
+      anthropicGoogleCloud: null,
+      mantle: null,
+      gateway: null,
     },
   },
   'claude-3-5-haiku': {
@@ -56,26 +132,80 @@ const DEPRECATED_MODELS: Record<string, DeprecationEntry> = {
       bedrock: null,
       vertex: null,
       foundry: null,
+      anthropicAws: null,
+      anthropicGoogleCloud: null,
+      mantle: null,
+      gateway: null,
     },
   },
 }
 
-/**
- * Check if a model is deprecated and get its deprecation info
- */
-function getDeprecatedModelInfo(modelId: string): DeprecationInfo {
-  const lowercaseModelId = modelId.toLowerCase()
-  const provider = getAPIProvider()
+function normalizeDeprecationCanonicalKey(modelId: string): string {
+  const stripped = modelId
+    .replace(/\[1m\]$/i, '')
+    .trim()
+    .toLowerCase()
+  const canonical = firstPartyNameToCanonical(stripped)
+  // Match canonical forms like "claude-opus-4" -> "claude-opus-4-0" and
+  // "claude-sonnet-4" -> "claude-sonnet-4-0" (Foundry / Bedrock / 1P ids).
+  if (canonical === 'claude-opus-4' || canonical === 'opus-4') {
+    return 'claude-opus-4-0'
+  }
+  if (canonical === 'claude-sonnet-4' || canonical === 'sonnet-4') {
+    return 'claude-sonnet-4-0'
+  }
+  if (
+    !canonical.startsWith('claude-') &&
+    Object.hasOwn(DEPRECATED_MODELS, `claude-${canonical}`)
+  ) {
+    return `claude-${canonical}`
+  }
+  return canonical
+}
 
-  for (const [key, value] of Object.entries(DEPRECATED_MODELS)) {
+function isRetirementDatePast(retirementDate: string, nowMs: number): boolean {
+  const utc = Date.parse(`${retirementDate} UTC`)
+  const cutoff =
+    Math.abs(nowMs - utc) >= ONE_DAY_MS ? utc : Date.parse(retirementDate)
+  return cutoff < nowMs
+}
+
+/**
+ * Check if a model is deprecated and get its deprecation info (official `bi`).
+ */
+export function getDeprecatedModelInfo(
+  modelId: string,
+  nowMs: number = Date.now(),
+  provider: APIProvider = getAPIProvider(),
+): DeprecationInfo {
+  const key = normalizeDeprecationCanonicalKey(modelId)
+  const direct = Object.hasOwn(DEPRECATED_MODELS, key)
+    ? DEPRECATED_MODELS[key]
+    : undefined
+  if (direct) {
+    const retirementDate = direct.retirementDates[provider]
+    if (retirementDate) {
+      return {
+        isDeprecated: true,
+        modelName: direct.modelName,
+        retirementDate,
+        isPast: isRetirementDatePast(retirementDate, nowMs),
+      }
+    }
+    return { isDeprecated: false }
+  }
+
+  const lowercaseModelId = modelId.toLowerCase()
+  for (const [entryKey, value] of Object.entries(DEPRECATED_MODELS)) {
     const retirementDate = value.retirementDates[provider]
-    if (!lowercaseModelId.includes(key) || !retirementDate) {
+    if (!lowercaseModelId.includes(entryKey) || !retirementDate) {
       continue
     }
     return {
       isDeprecated: true,
       modelName: value.modelName,
       retirementDate,
+      isPast: isRetirementDatePast(retirementDate, nowMs),
     }
   }
 
@@ -83,19 +213,35 @@ function getDeprecatedModelInfo(modelId: string): DeprecationInfo {
 }
 
 /**
- * Get a deprecation warning message for a model, or null if not deprecated
+ * Official 2.1.334 `AD(e)`: true when the model's retirement date for the
+ * current provider has already passed.
+ */
+export function isModelRetired(
+  modelId: string,
+  nowMs: number = Date.now(),
+  provider: APIProvider = getAPIProvider(),
+): boolean {
+  const info = getDeprecatedModelInfo(modelId, nowMs, provider)
+  return info.isDeprecated && info.isPast
+}
+
+/**
+ * Get a deprecation warning message for a model, or null if not deprecated (official `B1a`).
  */
 export function getModelDeprecationWarning(
   modelId: string | null,
+  nowMs: number = Date.now(),
+  provider: APIProvider = getAPIProvider(),
 ): string | null {
   if (!modelId) {
     return null
   }
 
-  const info = getDeprecatedModelInfo(modelId)
+  const info = getDeprecatedModelInfo(modelId, nowMs, provider)
   if (!info.isDeprecated) {
     return null
   }
 
-  return `⚠ ${info.modelName} will be retired on ${info.retirementDate}. Consider switching to a newer model.`
+  const verb = info.isPast ? 'was retired on' : 'will be retired on'
+  return `⚠ ${info.modelName} ${verb} ${info.retirementDate}. Consider switching to a newer model.`
 }

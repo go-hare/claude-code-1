@@ -9,6 +9,7 @@ import {
   logEvent,
 } from '../../services/analytics/index.js';
 import type { LocalJSXCommandOnDone } from '../../types/command.js';
+import { listAwsProfilesFromDisk } from '../../utils/aws.js';
 import {
   type BedrockAuthMethod,
   type BedrockVerifyResult,
@@ -36,6 +37,7 @@ function SetupBedrockWizard({ onDone }: { onDone: LocalJSXCommandOnDone }): Reac
   const [authIdx, setAuthIdx] = useState(0);
   const [region, setRegion] = useState(defaultRegion);
   const [profile, setProfile] = useState(process.env.AWS_PROFILE ?? 'default');
+  const [discoveredProfiles, setDiscoveredProfiles] = useState<string[]>([]);
   const [accessKeyId, setAccessKeyId] = useState('');
   const [secretAccessKey, setSecretAccessKey] = useState('');
   const [sessionToken, setSessionToken] = useState('');
@@ -51,6 +53,15 @@ function SetupBedrockWizard({ onDone }: { onDone: LocalJSXCommandOnDone }): Reac
     logEvent('tengu_oauth_bedrock_wizard_launched', {
       source: 'bedrock_wizard' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     });
+    let cancelled = false;
+    void listAwsProfilesFromDisk()
+      .then(list => {
+        if (!cancelled) setDiscoveredProfiles(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const cancel = useCallback(() => {
@@ -240,6 +251,12 @@ function SetupBedrockWizard({ onDone }: { onDone: LocalJSXCommandOnDone }): Reac
       {step === 'profile' && (
         <Box flexDirection="column" marginTop={1}>
           <Text>AWS profile name</Text>
+          {discoveredProfiles.length > 0 && (
+            <Text dimColor>
+              Found {discoveredProfiles.length} profile{discoveredProfiles.length === 1 ? '' : 's'} in ~/.aws/config and
+              ~/.aws/credentials: {discoveredProfiles.slice(0, 12).join(', ')}
+            </Text>
+          )}
           <Text>
             {'> '}
             {profile}

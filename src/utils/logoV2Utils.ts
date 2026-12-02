@@ -51,6 +51,100 @@ const PROVIDER_BILLING_LABELS: Record<
   grok: 'xAI Grok',
 }
 
+export type ProgramBadgeEntry = {
+  message: string
+  variant?: 'default' | 'warning' | string
+}
+
+export type ProgramBadgeInfo = {
+  text: string
+  isWarning: boolean
+}
+
+const programBadgesBySession = new RootSessionSlot<{
+  byModel: Map<string, ProgramBadgeEntry>
+}>(() => ({ byModel: new Map() }))
+
+/**
+ * Official 2.1.332 #8: record per-model Cyber Verification Program / program
+ * access-tier badges for the current session (populated from model catalog or
+ * account bootstrap metadata).
+ */
+export function setSessionModelProgramBadges(
+  entries: Record<string, ProgramBadgeEntry | undefined>,
+): void {
+  const slot = programBadgesBySession.of(getBootstrapSession())
+  slot.byModel.clear()
+  for (const [modelId, badge] of Object.entries(entries)) {
+    if (badge && typeof badge.message === 'string') {
+      slot.byModel.set(modelId.toLowerCase(), badge)
+    }
+  }
+}
+
+export function clearSessionModelProgramBadges(): void {
+  programBadgesBySession.of(getBootstrapSession()).byModel.clear()
+}
+
+/**
+ * Official 2.1.332 `ut` (#8, `chunk-hgmjaxv3.js`): resolve the Cyber
+ * Verification Program access tier badge to show beside the model name in the
+ * startup header when:
+ *   1) the user is on first-party claude.ai account (`getAPIProvider() === 'firstParty'` && `isClaudeAISubscriber()`),
+ *   2) a program badge applies to `model`, and
+ *   3) its sanitized text is non-empty.
+ */
+export function getModelProgramBadge(
+  model: string | undefined,
+  options?: {
+    programBadges?: Record<string, ProgramBadgeEntry | undefined>
+    provider?: APIProvider
+    isSubscriber?: boolean
+  },
+): ProgramBadgeInfo | undefined {
+  if (!model) return undefined
+  const provider = options?.provider ?? getAPIProvider()
+  if (provider !== 'firstParty') return undefined
+  const subscriber = options?.isSubscriber ?? isClaudeAISubscriber()
+  if (!subscriber) return undefined
+
+  const normalized = model.trim().toLowerCase()
+  let entry: ProgramBadgeEntry | undefined
+  if (options?.programBadges) {
+    for (const [key, value] of Object.entries(options.programBadges)) {
+      if (key.trim().toLowerCase() === normalized && value) {
+        entry = value
+        break
+      }
+    }
+  } else {
+    entry = programBadgesBySession
+      .of(getBootstrapSession())
+      .byModel.get(normalized)
+  }
+
+  if (!entry || typeof entry.message !== 'string') return undefined
+  const text = stripAnsi(entry.message)
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+  if (text === '') return undefined
+  return {
+    text,
+    isWarning: entry.variant === 'warning',
+  }
+}
+
+/**
+ * Official 2.1.332 `Ye` (#8, `chunk-hgmjaxv3.js`): format the program badge
+ * suffix rendered beside the model name in the startup header.
+ */
+export function formatProgramBadgeSuffix(
+  badge: ProgramBadgeInfo | undefined,
+): string {
+  if (badge === undefined) return ''
+  return ` · ${badge.isWarning ? '⚠ ' : ''}${badge.text}`
+}
+
 export type LayoutMode = 'horizontal' | 'compact'
 
 export type LayoutDimensions = {

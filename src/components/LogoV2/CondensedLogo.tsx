@@ -36,7 +36,9 @@ import { truncate } from '../../utils/format.js';
 import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js';
 import {
   formatModelAndBilling,
+  formatProgramBadgeSuffix,
   getLogoDisplayData,
+  getModelProgramBadge,
   hasUnseenReleaseVersion,
   sanitizeWelcomeAgentName,
   sanitizeWelcomeCwd,
@@ -644,10 +646,33 @@ export function CondensedLogo({ oneShotsAllowed = true }: Props = {}): ReactNode
     );
   }
 
+  // Official 2.1.332 #8 (`ut` / `Ye` in `chunk-hgmjaxv3.js`): Cyber Verification
+  // Program access tier beside the model name when signed in with claude.ai and
+  // the tier applies to this model.
+  const programBadge = getModelProgramBadge(resolvedModel);
+  const programBadgeWidth = stringWidth(formatProgramBadgeSuffix(programBadge));
+  const programBadgeNode: ReactNode = programBadge ? (
+    <Text>
+      {' · '}
+      {programBadge.isWarning ? (
+        <Text color="warning">
+          <StatusIcon status="warning" withSpace />
+          {programBadge.text}
+        </Text>
+      ) : (
+        programBadge.text
+      )}
+    </Text>
+  ) : null;
+
   const effortSuffix = getEffortSuffix(resolvedModel, effortValue, effectiveUltracode);
   const { shouldSplit, truncatedModel, truncatedBilling } = screenReader
     ? { shouldSplit: false, truncatedModel: modelDisplayName + effortSuffix, truncatedBilling: billingType }
-    : formatModelAndBilling(modelDisplayName + effortSuffix, billingType, Math.max(0, textWidth - trialBadgeWidth));
+    : formatModelAndBilling(
+        modelDisplayName + effortSuffix,
+        billingType,
+        Math.max(0, textWidth - trialBadgeWidth - programBadgeWidth),
+      );
 
   const rcWidthReserve = rcStatus ? 3 + stringWidth(formatRcPillLabel(rcStatus.label)) : 0;
   const separator = ' · ';
@@ -670,7 +695,10 @@ export function CondensedLogo({ oneShotsAllowed = true }: Props = {}): ReactNode
           </Text>
           {shouldSplit ? (
             <>
-              <Text dimColor>{truncatedModel}</Text>
+              <Text dimColor>
+                {truncatedModel}
+                {programBadgeNode}
+              </Text>
               <Text dimColor>
                 {truncatedBilling}
                 {trialBadge}
@@ -678,7 +706,8 @@ export function CondensedLogo({ oneShotsAllowed = true }: Props = {}): ReactNode
             </>
           ) : (
             <Text dimColor>
-              {truncatedModel} · {truncatedBilling}
+              {truncatedModel}
+              {programBadgeNode} · {truncatedBilling}
               {trialBadge}
             </Text>
           )}

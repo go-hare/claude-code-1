@@ -30,6 +30,7 @@ export function setMainLoopModelOverride(
     clearCarriedEffortFromLatch('model_change')
   }
   modelSelection.overrideMainLoopModel(model)
+  notifyRefusalLatchListeners(modelSelection)
 }
 
 export function setInitialMainLoopModel(model: ModelSetting): void {
@@ -99,6 +100,62 @@ export type RefusalFallbackModelLatch = {
 }
 
 const carriedEffortEndBySlot = new WeakMap<object, string>()
+const refusalLatchListenersBySlot = new WeakMap<object, Set<() => void>>()
+
+function notifyRefusalLatchListeners(modelSelection: object): void {
+  const listeners = refusalLatchListenersBySlot.get(modelSelection)
+  if (!listeners) return
+  for (const listener of listeners) {
+    listener()
+  }
+}
+
+/**
+ * Official 2.1.332 #4: subscribe to changes in the session's refusal-fallback
+ * model latch (and override updates) so the persistent footer notice updates
+ * immediately when a flagged message switches models or `/model` clears it.
+ */
+export function subscribeRefusalFallbackLatch(
+  listener: () => void,
+): () => void {
+  const { modelSelection } = getBootstrapSession()
+  let listeners = refusalLatchListenersBySlot.get(modelSelection)
+  if (!listeners) {
+    listeners = new Set()
+    refusalLatchListenersBySlot.set(modelSelection, listeners)
+  }
+  listeners.add(listener)
+  return () => {
+    listeners.delete(listener)
+  }
+}
+
+/**
+ * Official 2.1.332 `Z6e` (#4): returns the active refusal-fallback model switch
+ * when the current session model override still matches the latched fallback
+ * model (until the user selects a model with `/model`).
+ */
+export function getActiveRefusalFallbackModel():
+  | {
+      previousModel: ModelSetting | undefined
+      fallbackModel: string
+    }
+  | undefined {
+  const { modelSelection } = getBootstrapSession()
+  const latch = modelSelection.refusalFallbackModelLatch() as
+    | RefusalFallbackModelLatch
+    | undefined
+  const currentOverride = modelSelection.mainLoopModelOverride() as
+    | ModelSetting
+    | undefined
+  if (latch === undefined || currentOverride !== latch.fallbackModel) {
+    return undefined
+  }
+  return {
+    previousModel: latch.previousAppStateModel,
+    fallbackModel: latch.fallbackModel,
+  }
+}
 
 function replaceLatchWithCarriedEffortTracking(
   modelSelection: ReturnType<typeof getBootstrapSession>['modelSelection'],
@@ -116,6 +173,7 @@ function replaceLatchWithCarriedEffortTracking(
   } else {
     modelSelection.replaceRefusalFallbackModelLatch(next)
   }
+  notifyRefusalLatchListeners(modelSelection)
 }
 
 /**

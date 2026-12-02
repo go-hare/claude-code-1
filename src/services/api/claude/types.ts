@@ -413,6 +413,7 @@ export type ApiRequestAdaptationState = {
   strippedBedrockBetas: Set<string>
   rejectedBetas?: Set<string>
   lastSentThinkingDisplay: string | undefined
+  lastSentDisabledThinking?: boolean
   lastSentBindingControls: boolean
   lastSentTokenCount: boolean
   lastBindingControlsOnThirdParty: boolean

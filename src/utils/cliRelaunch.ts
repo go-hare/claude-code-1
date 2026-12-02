@@ -276,6 +276,7 @@ export const RELAUNCH_ALWAYS_DROP_ENV = [
   'CLAUDE_BRIDGE_REATTACH_OWNER_ORG',
   'CLAUDE_BRIDGE_REATTACH_NO_BACKFILL',
   'CLAUDE_CODE_RELAUNCH_TERMINAL_SIZE',
+  'CLAUDE_BG_LAUNCH_MODEL_REQUEST',
 ] as const
 
 export type TuiRelaunchTarget = 'fullscreen' | 'default' | string

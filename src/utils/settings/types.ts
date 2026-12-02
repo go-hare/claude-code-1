@@ -1349,19 +1349,50 @@ export const SettingsSchema = lazySchema(() =>
         .describe(
           'Curate the /model picker: an ordered list of models with your own labels, independent of the built-in lineup and of Claude Code releases. availableModels still applies to these rows. Honored from managed, --settings/SDK, and user settings only (not from a project checkout); the highest-precedence of those that defines modelPicker wins outright (no merging across sources). Typically set in managed settings by enterprise administrators.',
         ),
-      // densable 2.1.243 #4 — managed contracted rates (compile is managed-trusted only).
+      // Official 2.1.334 (#424) `R8a` — managed contracted rates with
+      // cacheWrite5m, cacheWrite1h, legacy cacheWrite fallback, and longPrompt.
       modelPricing: z
         .object({
-          multiplier: z.number().optional(),
+          multiplier: z.number().gt(0).lte(10).optional(),
           overrides: z
             .record(
               z.string(),
-              z.object({
-                input: z.number(),
-                output: z.number(),
-                cacheRead: z.number().optional(),
-                cacheWrite: z.number().optional(),
-              }),
+              z
+                .object({
+                  input: z.number().min(0),
+                  output: z.number().min(0),
+                  cacheRead: z.number().min(0).optional(),
+                  cacheWrite: z.number().min(0).optional(),
+                  cacheWrite5m: z.number().min(0).optional(),
+                  cacheWrite1h: z.number().min(0).optional(),
+                  longPrompt: z
+                    .object({
+                      abovePromptTokens: z.number().int().positive(),
+                      input: z.number().min(0),
+                      output: z.number().min(0),
+                      cacheRead: z.number().min(0),
+                      cacheWrite5m: z.number().min(0),
+                      cacheWrite1h: z.number().min(0),
+                    })
+                    .optional(),
+                })
+                .refine(
+                  row => {
+                    const hasAny =
+                      row.cacheWrite5m !== undefined ||
+                      row.cacheWrite1h !== undefined ||
+                      row.cacheWrite !== undefined
+                    if (!hasAny) return true
+                    return (
+                      (row.cacheWrite5m ?? row.cacheWrite) !== undefined &&
+                      (row.cacheWrite1h ?? row.cacheWrite) !== undefined
+                    )
+                  },
+                  {
+                    message:
+                      'set cacheWrite5m and cacheWrite1h, or cacheWrite as the price for whichever of them is not set',
+                  },
+                ),
             )
             .optional(),
         })

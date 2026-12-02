@@ -50,6 +50,7 @@ import { setCwd } from '../../utils/Shell.js'
 import {
   checkOutTeleportedSessionBranch,
   processMessagesForTeleportResume,
+  resolveRemoteSessionEffortLevel,
   teleportToRemote,
   teleportToRemoteWithErrorHandling,
   validateGitState,
@@ -482,6 +483,13 @@ export async function launchInteractiveCloudSession(params: {
     cloudLaunch.poolRef ??
     ((await getBranch()) || undefined)
   let poolCreateFailMessage: string | undefined
+  const remoteEffort = resolveRemoteSessionEffortLevel({
+    cliEffort:
+      initialState.sessionEffort.kind === 'level'
+        ? initialState.sessionEffort.value
+        : undefined,
+    envEffort: process.env.CLAUDE_CODE_EFFORT_LEVEL,
+  })
   const createdSession = cloudLaunch.poolId
     ? await teleportToRemote({
         initialMessage: hasInitialPrompt ? remote : null,
@@ -494,6 +502,7 @@ export async function launchInteractiveCloudSession(params: {
         poolId: cloudLaunch.poolId,
         correlationId: cloudLaunch.correlationId ?? undefined,
         sessionMetadata: cloudLaunch.sessionMetadata ?? undefined,
+        ...(remoteEffort ? { effort: remoteEffort } : {}),
         onCreateFail: message => {
           poolCreateFailMessage = message
           process.stderr.write(`\n${message}\n`)
@@ -504,6 +513,7 @@ export async function launchInteractiveCloudSession(params: {
         hasInitialPrompt ? remote : null,
         new AbortController().signal,
         currentBranch,
+        remoteEffort ? { effort: remoteEffort } : undefined,
       )
   if (!createdSession) {
     logEvent('tengu_remote_create_session_error', {

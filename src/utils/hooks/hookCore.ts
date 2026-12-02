@@ -113,8 +113,9 @@ export function createBaseHookInput(
   }
 }
 
-/** densable rd `ck(h, Pd(appState), Ly(permissionLayers))`. */
+/** densable rd `ck(h, Pd(appState), Ly(permissionLayers))` + 2.1.333 (#210) main-thread-only fallback effort. */
 function resolveBaseHookEffort(agentInfo: {
+  agentId?: string
   options?: { mainLoopModel?: string }
   getAppState?: () => AppState
   permissionLayers?: Array<{ kind: string; effort?: unknown }>
@@ -131,7 +132,10 @@ function resolveBaseHookEffort(agentInfo: {
       turnEffort = layer.effort as EffortValue
     }
   }
-  const applied = resolveHookStdinEffort(model, pd, turnEffort)
+  const isMainThread = agentInfo.agentId === undefined
+  const applied = resolveHookStdinEffort(model, pd, turnEffort, {
+    isMainThread,
+  })
   return {
     level: applied === undefined ? 'high' : convertEffortValueToLevel(applied),
   }

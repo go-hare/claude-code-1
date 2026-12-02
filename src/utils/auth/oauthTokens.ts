@@ -36,6 +36,11 @@ export function saveOAuthTokensIfNeeded(tokens: OAuthTokens): {
   warning?: string
   transient?: boolean
   fallbackWritten?: boolean
+  fault?: {
+    at: 'lock' | 'file' | 'dir' | 'keychain'
+    code?: string
+    landed?: boolean
+  }
 } {
   if (!shouldUseClaudeAIAuth(tokens.scopes)) {
     logEvent('tengu_oauth_tokens_not_claude_ai', {})

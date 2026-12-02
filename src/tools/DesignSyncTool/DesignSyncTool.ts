@@ -570,3 +570,138 @@ export const DesignSyncTool = buildTool({
     }
   },
 } satisfies ToolDef<ReturnType<typeof inputSchema>, DesignSyncResult>)
+
+/**
+ * Official 2.1.334 #553 (`chunk-m2hmr4re.js`):
+ * Explains in plain words why a session cannot publish a design system to a
+ * Design System artifact on claude.ai, and resolves the publish route (working
+ * with telemetry off as well, since `/design-sync` does not require telemetry
+ * or GrowthBook feature flags to publish).
+ */
+export type DesignSyncNoArtifactReason =
+  | 'cloud_session'
+  | 'organization_denied'
+  | 'driven_from_elsewhere'
+  | 'built_in_files_off'
+  | 'no_artifact_tool'
+  | 'tools_not_usable_yet'
+  | 'tools_absent'
+
+export type DesignSyncArtifactCapabilities = {
+  inCloud: boolean
+  isDrivenFromElsewhere: boolean
+  organizationDeniedArtifacts?: boolean
+  hasTools: boolean
+  isConnecting: boolean
+  hasBuiltIn: boolean
+  hasArtifactTool?: boolean
+  mayHaveTypesIfStartedNow: boolean
+  toolSet: 'mcp' | 'builtin' | null
+  artifactToolName?: string
+  artifactsServerName?: string
+}
+
+export type DesignSyncRoadResult =
+  | { to: 'artifact'; toolSet: 'mcp' | 'builtin' }
+  | { to: 'nowhere'; prompt: string; reason?: DesignSyncNoArtifactReason }
+  | {
+      to: 'standalone'
+      whyNoArtifact: string
+      reason: DesignSyncNoArtifactReason
+    }
+
+export function explainDesignSyncNoArtifactReason(
+  caps: Pick<
+    DesignSyncArtifactCapabilities,
+    | 'inCloud'
+    | 'isDrivenFromElsewhere'
+    | 'organizationDeniedArtifacts'
+    | 'hasTools'
+    | 'hasBuiltIn'
+    | 'hasArtifactTool'
+    | 'artifactToolName'
+    | 'artifactsServerName'
+  >,
+): { why: string; reason: DesignSyncNoArtifactReason } {
+  const artifactToolName = caps.artifactToolName ?? 'Artifact'
+  const artifactsServerName = caps.artifactsServerName ?? 'claude-artifacts'
+
+  if (caps.inCloud && !caps.isDrivenFromElsewhere) {
+    return {
+      reason: 'cloud_session',
+      why: "This is a cloud session, and /design-sync publishes to an artifact only from a Claude Code session on the user's own machine, where it acts as them and they answer its questions. They can run /design-sync there.",
+    }
+  }
+  if (caps.organizationDeniedArtifacts) {
+    return {
+      reason: 'organization_denied',
+      why: "The user's organization does not allow artifacts in Claude Code. Neither a new session nor any setting they can change in Claude Code will change that.",
+    }
+  }
+  if (caps.isDrivenFromElsewhere) {
+    return {
+      reason: 'driven_from_elsewhere',
+      why: 'This session is driven from elsewhere, over Remote Control or by a remote runner, and /design-sync publishes to an artifact only from a session that the user works in directly, on their own machine. They can run /design-sync there.',
+    }
+  }
+  if (caps.hasBuiltIn) {
+    return {
+      reason: 'built_in_files_off',
+      why: `The ${artifactToolName} tool is in this session, but it can't publish to a Design System artifact, and starting a new session won't change that. There are two likely causes: Design System artifacts aren't switched on for their account yet, or their environment sets CLAUDE_CODE_ARTIFACT_MULTI_FILE, CLAUDE_CODE_ARTIFACT_TYPES or CLAUDE_CODE_ARTIFACT_TYPE_CATALOG to 0. If you can tell which applies, say so.`,
+    }
+  }
+  if (caps.hasArtifactTool === false) {
+    return {
+      reason: 'no_artifact_tool',
+      why: `The ${artifactToolName} tool, which /design-sync publishes with, is not available in this session. As a rule it is available in a session on the user's own machine (not \`claude -p\` or the SDK, unless CLAUDE_CODE_ARTIFACT=1 is set) that is signed in with claude.ai on a paid plan, has Artifacts on in /config, has no /permissions rule that denies the tool, and whose organization allows artifacts. Once that holds, they can start a new session and run /design-sync again; if it all holds already, the cause is a rarer one that this list leaves out.`,
+    }
+  }
+  if (caps.hasTools) {
+    return {
+      reason: 'tools_not_usable_yet',
+      why: `The ${artifactsServerName} server is connected and its tools are here, but this session cannot publish files from this machine through them yet. /mcp and /permissions show nothing wrong. They can start a new session and run /design-sync again; if that session can't publish either, the cause is most likely on Anthropic's side.`,
+    }
+  }
+  return {
+    reason: 'tools_absent',
+    why: `The tools /design-sync publishes with are missing. Point them to /mcp, which shows whether the ${artifactsServerName} server is connected, and to /permissions, where a rule may deny one of its tools.`,
+  }
+}
+
+/**
+ * Official 2.1.334 #553 (`Dt` in `chunk-m2hmr4re.js`): resolve whether
+ * `/design-sync` publishes to an artifact (works with telemetry off too),
+ * stops with a clear explanation when `.design-sync/artifact.json` is present,
+ * or falls back to standalone mode with `whyNoArtifact`.
+ */
+export function resolveDesignSyncRoad(
+  caps: DesignSyncArtifactCapabilities,
+  opts?: { hasRepoArtifactJson?: boolean },
+): DesignSyncRoadResult {
+  const artifactToolName = caps.artifactToolName ?? 'Artifact'
+  if (caps.toolSet !== null) {
+    return { to: 'artifact', toolSet: caps.toolSet }
+  }
+  if (caps.isConnecting) {
+    return {
+      to: 'nowhere',
+      prompt:
+        "Claude Code is still connecting to the server that /design-sync uses to publish artifacts. Tell the user that, and ask them to wait about a minute, then run /design-sync again in this session. Tell them not to start a new session, because that restarts the connection and they'd have to wait again. Do nothing else.",
+    }
+  }
+  if (caps.hasBuiltIn && caps.mayHaveTypesIfStartedNow) {
+    return {
+      to: 'nowhere',
+      prompt: `/design-sync publishes to a Design System artifact on claude.ai with the ${artifactToolName} tool. In this session that tool can't make a Design System artifact or publish files to one. Claude Code checks what this tool can do only once, when it starts, using settings from Anthropic that may not have reached it yet. Tell the user this in plain words, and ask them to start a new session and run /design-sync again. In a terminal, /clear doesn't restart Claude Code, so they need to exit and start it again. If they say /design-sync has stopped at this point before, add that the cause is most likely on Anthropic's side. Change nothing, and sync nowhere else.`,
+    }
+  }
+  const { why, reason } = explainDesignSyncNoArtifactReason(caps)
+  if (opts?.hasRepoArtifactJson) {
+    return {
+      to: 'nowhere',
+      reason,
+      prompt: `This repo syncs its design system to a Design System artifact on claude.ai (it has a \`.design-sync/artifact.json\`, or one that cannot be checked), and this session cannot publish to one. ${why} Tell the user all of this in plain words. Change nothing, and sync nowhere else.`,
+    }
+  }
+  return { to: 'standalone', whyNoArtifact: why, reason }
+}

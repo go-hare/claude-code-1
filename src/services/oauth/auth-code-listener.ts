@@ -27,6 +27,7 @@ export class AuthCodeListener {
   private expectedState: string | null = null // State parameter for CSRF protection
   private pendingResponse: ServerResponse | null = null // Response object for final redirect
   private callbackPath: string // Configurable callback path
+  private codeReceived = false
 
   constructor(callbackPath: string = '/callback') {
     this.localServer = createServer()
@@ -130,8 +131,17 @@ export class AuthCodeListener {
     this.localServer.on('request', this.handleRedirect.bind(this))
     this.localServer.on('error', this.handleError.bind(this))
 
-    // Server is already listening, so we can call onReady immediately
-    void onReady()
+    // Official 2.1.334 #501 (`chunk-8d920w6f.js`): if showing the sign-in page
+    // fails before an auth code arrives, close the listener and reject so
+    // sign-in does not wait forever.
+    onReady().catch(err => {
+      if (!this.codeReceived) {
+        const error = err instanceof Error ? err : new Error(String(err))
+        logError(error)
+        this.close()
+        this.reject(error)
+      }
+    })
   }
 
   private handleRedirect(req: IncomingMessage, res: ServerResponse): void {
@@ -189,6 +199,7 @@ export class AuthCodeListener {
     }
 
     // Store the response for later redirect
+    this.codeReceived = true
     this.pendingResponse = res
 
     this.resolve(authCode)

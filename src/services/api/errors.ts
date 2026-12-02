@@ -54,6 +54,7 @@ import {
   PDF_TARGET_RAW_SIZE,
 } from '../../constants/apiLimits.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
+import { errorMessage } from '../../utils/errors.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { sanitizeInvisibleText } from '../../utils/plugins/escapeSafeText.js'
 import { formatFileSize } from '../../utils/format.js'
@@ -1228,6 +1229,167 @@ export function isBedrockModelAccessRefusalError(error: unknown): boolean {
     return true
   }
   return false
+}
+
+/**
+ * Official 2.1.332 #83 / 2.1.334 `mpi`: response decompression / HTTP framing
+ * error codes that should present a plain-language message instead of raw
+ * `ZlibError fetching ...` text.
+ */
+export const DECOMPRESSION_ERROR_CODES = new Set([
+  'ZlibError',
+  'BrotliDecompressionError',
+  'ZstdDecompressionError',
+  'InvalidHTTPResponse',
+])
+
+function stripHtmlErrorToTitle(text: string): string {
+  if (/<!DOCTYPE html|<html\b/i.test(text)) {
+    const m = text.match(/<title>([^<]+)<\/title>/i)
+    if (m?.[1]) return m[1].trim()
+    return ''
+  }
+  return text
+}
+
+/**
+ * Official 2.1.333 #212 / 2.1.334 `Jmo`: detect an HTTP 400 client-certificate
+ * error page returned by a server/reverse-proxy (e.g. nginx
+ * "400 No required SSL certificate was sent" or "400 The SSL certificate error").
+ */
+export function isClientCertificate400Error(error: unknown): boolean {
+  if (!(error instanceof APIError)) return false
+  if (error.status !== 400 || error.error !== undefined) return false
+  return /^(?:400 )?(?:No required SSL certificate was sent|The SSL certificate error)$/i.test(
+    stripHtmlErrorToTitle(error.message ?? ''),
+  )
+}
+
+/**
+ * Official 2.1.334 #427 `Ite` / `via`: detect HTTP 400 rejecting
+ * `thinking: { type: 'disabled' }` on models that do not accept turning thinking off.
+ */
+export function isThinkingDisabledRefusedError(error: unknown): boolean {
+  if (!(error instanceof APIError) || error.status !== 400) return false
+  const msg = error.message ?? ''
+  return (
+    /thinking\.type\.disabled[^a-z]{0,4}is not supported for this model/i.test(
+      msg,
+    ) ||
+    /turn thinking off on this model, send[\s\S]{0,80}between_tools[\s\S]{0,80}disabled/i.test(
+      msg,
+    ) ||
+    hasCapabilityRejectedToken(msg, 'thinking_disabled_unsupported')
+  )
+}
+
+/**
+ * Official 2.1.333 #314 `hPe` / `mcs` / `gcs`: extract a Bedrock inference
+ * profile region prefix (e.g. `eu`, `us`, `ap`, `global`, `us-gov`, `au`, `ca`, `jp`)
+ * and build an actionable hint when Bedrock reports "model identifier is invalid".
+ */
+const BEDROCK_REGION_PREFIX_RE = /^(global|us-gov|us|eu|ap|au|ca|jp)\./i
+
+export function extractBedrockRegionPrefix(
+  modelId: string,
+): string | undefined {
+  const m = BEDROCK_REGION_PREFIX_RE.exec(modelId)
+  return m?.[1]?.toLowerCase()
+}
+
+export function replaceBedrockRegionPrefix(
+  modelId: string,
+  newPrefix: string,
+): string {
+  const existing = extractBedrockRegionPrefix(modelId)
+  if (!existing) return modelId
+  return `${newPrefix}.${modelId.slice(existing.length + 1)}`
+}
+
+export type BedrockRegionPrefixDiagnosis = {
+  prefix: string
+  listedAs?: string
+  notListed?: boolean
+}
+
+export function diagnoseBedrockRegionPrefixMismatch(
+  modelId: string,
+  listedProfiles?: readonly string[],
+): BedrockRegionPrefixDiagnosis | undefined {
+  const prefix = extractBedrockRegionPrefix(modelId)
+  if (
+    !prefix ||
+    modelId.startsWith('arn:') ||
+    listedProfiles?.includes(modelId)
+  ) {
+    return undefined
+  }
+  if (listedProfiles && listedProfiles.length > 0) {
+    const bare = modelId.slice(prefix.length + 1).replace(/-v\d+(:\d+)?$/, '')
+    const match = listedProfiles.find(p => p.includes(bare))
+    return match ? { prefix, listedAs: match } : { prefix, notListed: true }
+  }
+  return prefix === 'us' ? undefined : { prefix }
+}
+
+export function formatBedrockRegionPrefixHint(opts: {
+  diagnosis: BedrockRegionPrefixDiagnosis
+  modelId: string
+  rawModel: string
+  fallbackSuggestionLine: string
+  isSessionModel: boolean
+  listedProfiles?: readonly string[]
+  env?: NodeJS.ProcessEnv
+}): string {
+  const {
+    diagnosis,
+    modelId,
+    rawModel,
+    fallbackSuggestionLine,
+    isSessionModel,
+    listedProfiles,
+    env = process.env,
+  } = opts
+  const suffix = rawModel.slice(modelId.length)
+  const switchCmd = getIsNonInteractiveSession() ? '--model' : '/model'
+  const formatPick = (target: string): string =>
+    !isSessionModel
+      ? `put ${target} wherever this model is set`
+      : switchCmd
+        ? `run ${switchCmd} ${target}`
+        : `set the model to ${target}`
+
+  if (diagnosis.listedAs) {
+    return `Your Bedrock inference profiles list this model as ${diagnosis.listedAs}${suffix}. To use it, ${formatPick(diagnosis.listedAs + suffix)}.`
+  }
+  if (diagnosis.notListed) {
+    return `Your Bedrock inference profiles for this region don't include this model.${isSessionModel ? fallbackSuggestionLine : ' Choose a different model.'}`
+  }
+
+  const canSuggestGlobal =
+    diagnosis.prefix !== 'global' && diagnosis.prefix !== 'us-gov'
+  const showPrefixEnvHint =
+    isSessionModel && env.ANTHROPIC_BEDROCK_REGION_PREFIX !== 'global'
+  const globalHint = canSuggestGlobal
+    ? ` If it has global.* profiles, ${formatPick(replaceBedrockRegionPrefix(modelId, 'global') + suffix)}${
+        showPrefixEnvHint
+          ? ', or set ANTHROPIC_BEDROCK_REGION_PREFIX=global and start a new session (this skips IDs you set yourself, including with /model)'
+          : ''
+      }.`
+    : ''
+  const permissionHint =
+    listedProfiles === undefined &&
+    !env.ANTHROPIC_BEDROCK_BASE_URL &&
+    !env.AWS_ENDPOINT_URL &&
+    !env.AWS_ENDPOINT_URL_BEDROCK_RUNTIME &&
+    !isEnvTruthy(env.CLAUDE_CODE_SKIP_BEDROCK_AUTH)
+      ? ` ${canSuggestGlobal ? 'Otherwise allow' : 'Allow'} bedrock:ListInferenceProfiles so a new session can check this ID.`
+      : ''
+  return `Claude Code couldn't confirm that your account has this ${diagnosis.prefix}.* profile.${globalHint}${permissionHint}${
+    isSessionModel
+      ? fallbackSuggestionLine
+      : ` ${globalHint || permissionHint ? 'Or choose' : 'Choose'} a different model.`
+  }`
 }
 
 /**
@@ -2442,15 +2604,44 @@ function buildAssistantMessageFromError(
   if (
     useBedrockErr &&
     error instanceof Error &&
-    error.message.toLowerCase().includes('model id')
+    (error.message.toLowerCase().includes('model id') ||
+      isBedrockModelAccessRefusalError(error))
   ) {
     const switchCmd = getIsNonInteractiveSession() ? '--model' : '/model'
     const fallbackSuggestion = get3PModelFallbackSuggestion(model)
+    const cleanErrMsg = error.message.replace(/[.!?…]+$/, '')
+    const fallbackLine = fallbackSuggestion
+      ? ` Try ${switchCmd} to switch to ${fallbackSuggestion}.`
+      : ` Run ${switchCmd} to pick a different model.`
+
+    // Official 2.1.333 #314 (`mcs`/`gcs`): when Bedrock returns 400 "model
+    // identifier is invalid" for a region-prefixed model (e.g. `eu.*`), explain
+    // that Claude Code couldn't confirm the prefix and how to fix it.
+    if (
+      error instanceof APIError &&
+      error.status === 400 &&
+      isBedrockModelAccessRefusalError(error)
+    ) {
+      const baseModelId = model.replace(/\[[^\]]+\]$/, '')
+      const diagnosis = diagnoseBedrockRegionPrefixMismatch(baseModelId)
+      if (diagnosis) {
+        const hint = formatBedrockRegionPrefixHint({
+          diagnosis,
+          modelId: baseModelId,
+          rawModel: model,
+          fallbackSuggestionLine: fallbackLine || ' Choose a different model.',
+          isSessionModel: true,
+        })
+        return createAssistantAPIErrorMessage({
+          content: `${API_ERROR_MESSAGE_PREFIX} (${baseModelId}): ${cleanErrMsg}. ${hint}`,
+          error: 'model_not_found',
+        })
+      }
+    }
+
     // densable 2.1.234: errorKind model_not_found (LMv model_unavailable clear)
     return createAssistantAPIErrorMessage({
-      content: fallbackSuggestion
-        ? `${API_ERROR_MESSAGE_PREFIX} (${model}): ${error.message}. Try ${switchCmd} to switch to ${fallbackSuggestion}.`
-        : `${API_ERROR_MESSAGE_PREFIX} (${model}): ${error.message}. Run ${switchCmd} to pick a different model.`,
+      content: `${API_ERROR_MESSAGE_PREFIX} (${model}): ${cleanErrMsg}.${fallbackLine}`,
       error: 'model_not_found',
     })
   }
@@ -2493,6 +2684,16 @@ function buildAssistantMessageFromError(
         error: 'unknown',
       })
     }
+    if (code !== undefined && DECOMPRESSION_ERROR_CODES.has(code)) {
+      const proxyHint =
+        isCCRMode() || getIsNonInteractiveSession()
+          ? ''
+          : ' If it keeps happening, check any proxy or gateway between Claude Code and the API.'
+      return createAssistantAPIErrorMessage({
+        content: `${API_ERROR_MESSAGE_PREFIX}: The response could not be read (${code}). Try again.${proxyHint}`,
+        error: 'unknown',
+      })
+    }
     let hint = ''
     if (
       code !== undefined &&
@@ -2527,6 +2728,44 @@ function buildAssistantMessageFromError(
       content: `${API_ERROR_MESSAGE_PREFIX}: ${formatted}${hint}`,
       error: 'unknown',
     })
+  }
+
+  // Official 2.1.333 #212 (`Jmo`): HTTP 400 client certificate error page.
+  if (isClientCertificate400Error(error)) {
+    const formatted = sanitizeGatewayErrorText(
+      error instanceof APIError ? formatAPIError(error) : errorMessage(error),
+    )
+    return createAssistantAPIErrorMessage({
+      content: `${API_ERROR_MESSAGE_PREFIX}: ${formatted}. ${
+        process.env.CLAUDE_CODE_CLIENT_CERT
+          ? "The server didn't get a valid client certificate. Check that the files in CLAUDE_CODE_CLIENT_CERT and CLAUDE_CODE_CLIENT_KEY exist and the certificate hasn't expired, then try again or start a new session. If that doesn't help, ask your IT team."
+          : "The server needs a valid client certificate, and CLAUDE_CODE_CLIENT_CERT isn't set. If a proxy supplies it, check the proxy. Otherwise, ask your IT team."
+      }`,
+      error: 'unknown',
+      apiError: 'client_certificate',
+    })
+  }
+
+  // Official 2.1.332 #83 (`mpi`): plain-language message for compressed
+  // response decode errors (ZlibError, BrotliDecompressionError, etc.).
+  {
+    const conn = extractConnectionErrorDetails(error)
+    const decodeCode =
+      conn && DECOMPRESSION_ERROR_CODES.has(conn.code)
+        ? conn.code
+        : error instanceof Error && DECOMPRESSION_ERROR_CODES.has(error.name)
+          ? error.name
+          : undefined
+    if (decodeCode !== undefined) {
+      const proxyHint =
+        isCCRMode() || getIsNonInteractiveSession()
+          ? ''
+          : ' If it keeps happening, check any proxy or gateway between Claude Code and the API.'
+      return createAssistantAPIErrorMessage({
+        content: `${API_ERROR_MESSAGE_PREFIX}: The response could not be read (${decodeCode}). Try again.${proxyHint}`,
+        error: 'unknown',
+      })
+    }
   }
 
   if (error instanceof Error) {

@@ -821,11 +821,35 @@ async function handleTeleportPrerequisites(root: Root, errorsToIgnore?: Set<Tele
  * @param branchName Optional branch name for the remote session to use
  * @returns Promise<TeleportToRemoteResponse | null> The created session or null if creation fails
  */
+/**
+ * Official 2.1.332 #44: resolve the effort level to forward when starting a
+ * remote `--environment` session. An explicit CLI `--effort` MUST always be
+ * forwarded even when local `CLAUDE_CODE_EFFORT_LEVEL` is set to the exact
+ * same level (because the local env var does not travel to the remote
+ * environment).
+ */
+export function resolveRemoteSessionEffortLevel(opts: {
+  cliEffort?: string | number;
+  envEffort?: string;
+  settingsEffort?: string;
+}): string | undefined {
+  if (opts.cliEffort !== undefined && String(opts.cliEffort).trim() !== '') {
+    return String(opts.cliEffort).trim();
+  }
+  const envVal = opts.envEffort?.trim();
+  if (envVal && envVal.toLowerCase() !== 'unset' && envVal.toLowerCase() !== 'auto') {
+    return envVal;
+  }
+  const settingsVal = opts.settingsEffort?.trim();
+  return settingsVal || undefined;
+}
+
 export async function teleportToRemoteWithErrorHandling(
   root: Root,
   description: string | null,
   signal: AbortSignal,
   branchName?: string,
+  opts?: { effort?: string },
 ): Promise<TeleportToRemoteResponse | null> {
   const errorsToIgnore = new Set<TeleportLocalErrorType>(['needsGitStash']);
   await handleTeleportPrerequisites(root, errorsToIgnore);
@@ -833,6 +857,7 @@ export async function teleportToRemoteWithErrorHandling(
     initialMessage: description,
     signal,
     branchName,
+    ...(opts?.effort ? { effort: opts.effort } : {}),
     onBundleFail: msg => process.stderr.write(`\n${msg}\n`),
   });
 }

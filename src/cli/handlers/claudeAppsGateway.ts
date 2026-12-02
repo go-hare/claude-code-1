@@ -19,6 +19,7 @@ export type GatewayMaxEffortLevel =
   (typeof VALID_GATEWAY_MAX_EFFORT_LEVELS)[number]
 
 export type GatewayManagedPolicyEntry = {
+  label?: string
   payload?: {
     settings?: Record<string, unknown>
   }
@@ -26,6 +27,168 @@ export type GatewayManagedPolicyEntry = {
 
 export type ClaudeAppsGatewayStartupConfig = {
   managedPolicies?: GatewayManagedPolicyEntry[]
+}
+
+/**
+ * Official 2.1.332 #103 (`om` / `im` / `Ofe` / `sut` / `Uo` in `chunk-nwvdh2a9.js`):
+ * Built-in model order for the Claude apps gateway.
+ * Sonnet 5.5 (`claude-sonnet-5-5`) replaces Sonnet 4.5 as the second model,
+ * so Claude Desktop starts on Sonnet 5.5 where a policy allows no Opus 4.6.
+ */
+export const GATEWAY_BUILTIN_MODELS: ReadonlyArray<{
+  id: string
+  display_name: string
+}> = [
+  { id: 'claude-opus-4-6', display_name: 'claude-opus-4-6' },
+  { id: 'claude-sonnet-5-5', display_name: 'claude-sonnet-5-5' },
+  {
+    id: 'claude-haiku-4-5-20251001',
+    display_name: 'claude-haiku-4-5-20251001',
+  },
+  { id: 'claude-fable-5-2', display_name: 'claude-fable-5-2' },
+  { id: 'claude-fable-5-1', display_name: 'claude-fable-5-1' },
+  { id: 'claude-fable-5', display_name: 'claude-fable-5' },
+  { id: 'claude-opus-5-5', display_name: 'claude-opus-5-5' },
+  { id: 'claude-opus-5', display_name: 'claude-opus-5' },
+  { id: 'claude-opus-4-8', display_name: 'claude-opus-4-8' },
+  { id: 'claude-opus-4-7', display_name: 'claude-opus-4-7' },
+  { id: 'claude-opus-4-1-20250805', display_name: 'claude-opus-4-1-20250805' },
+  { id: 'claude-sonnet-5', display_name: 'claude-sonnet-5' },
+  { id: 'claude-sonnet-4-6', display_name: 'claude-sonnet-4-6' },
+  {
+    id: 'claude-sonnet-4-5-20250929',
+    display_name: 'claude-sonnet-4-5-20250929',
+  },
+  { id: 'claude-haiku-5-5', display_name: 'claude-haiku-5-5' },
+]
+
+/**
+ * Official 2.1.332 #103: resolve the effective gateway model list (combining
+ * explicit configured models + built-in models when `autoIncludeBuiltinModels`
+ * is true) and filter by optional policy `availableModels` / `deniedModels`.
+ * When Opus 4.6 is disallowed by policy, the first model (Desktop default)
+ * becomes `claude-sonnet-5-5`.
+ */
+export function resolveGatewayBuiltinModelList(opts?: {
+  configuredModels?: ReadonlyArray<{ id: string; display_name?: string }>
+  autoIncludeBuiltinModels?: boolean
+  availableModels?: readonly string[]
+  deniedModels?: readonly string[]
+}): Array<{ id: string; display_name: string }> {
+  const autoInclude = opts?.autoIncludeBuiltinModels !== false
+  const byId = new Map<string, { id: string; display_name: string }>()
+  for (const m of opts?.configuredModels ?? []) {
+    byId.set(m.id, { id: m.id, display_name: m.display_name ?? m.id })
+  }
+  if (autoInclude) {
+    for (const m of GATEWAY_BUILTIN_MODELS) {
+      if (!byId.has(m.id)) {
+        byId.set(m.id, { ...m })
+      }
+    }
+  }
+  const availableSet =
+    opts?.availableModels && opts.availableModels.length > 0
+      ? new Set(opts.availableModels.map(s => s.toLowerCase()))
+      : null
+  const deniedSet =
+    opts?.deniedModels && opts.deniedModels.length > 0
+      ? new Set(opts.deniedModels.map(s => s.toLowerCase()))
+      : null
+  return [...byId.values()].filter(m => {
+    const lower = m.id.toLowerCase()
+    if (deniedSet && deniedSet.has(lower)) return false
+    if (availableSet && !availableSet.has(lower)) return false
+    return true
+  })
+}
+
+/**
+ * Official 2.1.334 #546 (`owi` in `chunk-spnkqmmf.js`): walk a managed MCP
+ * servers object up to depth 4 and yield `[path, value, isKey]` tuples.
+ */
+export function walkManagedMcpStrings(
+  value: unknown,
+  prefix = '',
+  depth = 0,
+): Array<[string, string, boolean]> {
+  if (typeof value === 'string') {
+    return [[prefix, value, false]]
+  }
+  if (depth > 4 || value === null || typeof value !== 'object') {
+    return []
+  }
+  const out: Array<[string, string, boolean]> = []
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const safeKey = k.replace(
+      /[\p{Cc}\p{Cf}]/gu,
+      ch => `\\u${ch.codePointAt(0)!.toString(16).padStart(4, '0')}`,
+    )
+    const nextPath = prefix ? `${prefix}.${safeKey}` : safeKey
+    out.push([nextPath, k, true])
+    out.push(...walkManagedMcpStrings(v, nextPath, depth + 1))
+  }
+  return out
+}
+
+/**
+ * Official 2.1.334 #546 (`chunk-nwvdh2a9.js @206781`): warn at startup when
+ * any `managedMcpServers` value contains a `${...}` placeholder that nothing
+ * expands so Claude Code would send it verbatim.
+ */
+export function validateManagedMcpPlaceholders(
+  managedPolicies: GatewayManagedPolicyEntry[] | undefined,
+): string[] {
+  const warnings: string[] = []
+  if (!Array.isArray(managedPolicies)) return warnings
+
+  for (const [policyIndex, policy] of managedPolicies.entries()) {
+    const settings = policy?.payload?.settings
+    if (!isPlainRecord(settings)) continue
+    const managedMcp = settings.managedMcpServers
+    if (!isPlainRecord(managedMcp)) continue
+    const label = policy.label ?? `managed policy ${policyIndex}`
+    for (const [fieldPath, strValue, isKey] of walkManagedMcpStrings(
+      managedMcp,
+    )) {
+      if (!isKey && strValue.includes('${')) {
+        warnings.push(
+          `${label}: managedMcpServers.${fieldPath} contains a "\${" placeholder. Nothing fills it in, so Claude Code uses the text as written. Replace it with the actual value.`,
+        )
+      }
+    }
+  }
+  return warnings
+}
+
+/**
+ * Official 2.1.334 #426: validate managed policy structure strictly (throwing
+ * before connecting to Postgres or starting the gateway server when a policy
+ * document is malformed).
+ */
+export function assertValidGatewayManagedPolicies(
+  managedPolicies: unknown,
+): void {
+  if (managedPolicies === undefined) return
+  if (!Array.isArray(managedPolicies)) {
+    throw new Error('managed.policies must be an array')
+  }
+  for (const [idx, entry] of managedPolicies.entries()) {
+    if (!isPlainRecord(entry)) {
+      throw new Error(`managed policy ${idx} invalid: expected an object`)
+    }
+    if (entry.payload !== undefined && !isPlainRecord(entry.payload)) {
+      throw new Error(
+        `managed policy ${idx} invalid: payload must be an object`,
+      )
+    }
+    const payload = entry.payload as Record<string, unknown> | undefined
+    if (payload?.settings !== undefined && !isPlainRecord(payload.settings)) {
+      throw new Error(
+        `managed policy ${idx} invalid: payload.settings must be an object`,
+      )
+    }
+  }
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -85,8 +248,12 @@ export function validateGatewayManagedPolicyEffortLevels(
 export function validateClaudeAppsGatewayStartupConfig(
   config: ClaudeAppsGatewayStartupConfig,
 ): { warnings: string[] } {
+  assertValidGatewayManagedPolicies(config.managedPolicies)
   return {
-    warnings: validateGatewayManagedPolicyEffortLevels(config.managedPolicies),
+    warnings: [
+      ...validateGatewayManagedPolicyEffortLevels(config.managedPolicies),
+      ...validateManagedMcpPlaceholders(config.managedPolicies),
+    ],
   }
 }
 

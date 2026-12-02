@@ -343,10 +343,11 @@ export function resolveMTLSConfigFromEnv(
   const certPath = env.CLAUDE_CODE_CLIENT_CERT
   if (certPath) {
     if (state.cachedClientCert?.path !== certPath) {
-      state.cachedClientCert = loadMtlsCertFileSync(
-        certPath,
-        'client certificate from CLAUDE_CODE_CLIENT_CERT',
-      )
+      state.cachedClientCert =
+        loadMtlsCertFileSync(
+          certPath,
+          'client certificate from CLAUDE_CODE_CLIENT_CERT',
+        ) ?? state.cachedClientCert
     }
     if (state.cachedClientCert?.path === certPath) {
       config.cert = state.cachedClientCert.content
@@ -356,10 +357,11 @@ export function resolveMTLSConfigFromEnv(
   const keyPath = env.CLAUDE_CODE_CLIENT_KEY
   if (keyPath) {
     if (state.cachedClientKey?.path !== keyPath) {
-      state.cachedClientKey = loadMtlsCertFileSync(
-        keyPath,
-        'client key from CLAUDE_CODE_CLIENT_KEY',
-      )
+      state.cachedClientKey =
+        loadMtlsCertFileSync(
+          keyPath,
+          'client key from CLAUDE_CODE_CLIENT_KEY',
+        ) ?? state.cachedClientKey
     }
     if (state.cachedClientKey?.path === keyPath) {
       config.key = state.cachedClientKey.content

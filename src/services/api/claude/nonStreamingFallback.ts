@@ -54,6 +54,7 @@ import { extractQuotaStatusFromError } from '../../claudeAiLimits.js'
 import { getAnthropicClient } from '../client.js'
 import {
   API_ERROR_MESSAGE_PREFIX,
+  DECOMPRESSION_ERROR_CODES,
   getAssistantMessageFromError,
   isOutputBlockedByContentFilterError,
 } from '../errors.js'
@@ -170,6 +171,40 @@ export async function verifyApiKey(
 }
 
 /**
+ * Official 2.1.332 #38 (`GCs`): if a proxy/gateway served valid JSON under a
+ * non-JSON content-type, parse the JSON string so non-streaming fallback can
+ * inspect it as a Message instead of treating it as raw text.
+ */
+export function tryParseJsonStringBody(data: unknown): unknown {
+  const trimmed = typeof data === 'string' ? data.trim() : undefined
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return data
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return data
+  }
+}
+
+/**
+ * Official 2.1.332 #38 (`$e`): detect raw DOMException / AbortError thrown by
+ * fetch/runtime (e.g. `"The operation was aborted."`) so non-streaming fallback
+ * maps user aborts to `APIUserAbortError` and fallback timeouts to
+ * `APIConnectionTimeoutError`.
+ */
+export function isRawAbortError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false
+  if (err.name === 'AbortError' || err.name === 'APIUserAbortError') return true
+  if (
+    typeof DOMException !== 'undefined' &&
+    err instanceof DOMException &&
+    err.name === 'AbortError'
+  ) {
+    return true
+  }
+  return err.message === 'The operation was aborted.'
+}
+
+/**
  * Helper generator for non-streaming API requests.
  * Encapsulates the common pattern of creating a withRetry generator,
  * iterating to yield system messages, and returning the final BetaMessage.
@@ -231,49 +266,96 @@ export async function* executeNonStreamingRequest(
         MAX_NON_STREAMING_TOKENS,
       )
 
+      const timeoutController = new AbortController()
+      const timeoutHandle = setTimeout(
+        () => timeoutController.abort(),
+        fallbackTimeoutMs,
+      )
+      timeoutHandle.unref?.()
+
       try {
-        // densable Cym: .withResponse() + OUf shape gate → Pai on malformed body
-        const withResp = await runWithActiveModelRedirectTracking(() =>
-          anthropic.beta.messages
-            .create(
-              {
-                ...adjustedParams,
-                model: normalizeModelStringForAPI(adjustedParams.model),
-              },
-              {
-                signal: retryOptions.signal,
-                timeout: fallbackTimeoutMs,
-              },
-            )
-            .withResponse(),
-        )
-        if (!isAnthropicMessageShape(withResp.data)) {
+        // Official 2.1.332 #38 (`zCs`): combine caller + timeout signal, catch
+        // SyntaxError from malformed JSON bodies into UnexpectedApiResponseError,
+        // and parse JSON served under a non-JSON content-type.
+        const combinedSignal =
+          typeof AbortSignal.any === 'function'
+            ? AbortSignal.any([retryOptions.signal, timeoutController.signal])
+            : retryOptions.signal
+        const withResp = await runWithActiveModelRedirectTracking(async () => {
+          const req = anthropic.beta.messages.create(
+            {
+              ...adjustedParams,
+              model: normalizeModelStringForAPI(adjustedParams.model),
+            },
+            {
+              signal: combinedSignal,
+              timeout: fallbackTimeoutMs,
+            },
+          )
+          return req.withResponse().catch(async (parseErr: unknown) => {
+            if (!(parseErr instanceof SyntaxError)) throw parseErr
+            const response =
+              typeof (req as { asResponse?: () => Promise<Response> })
+                .asResponse === 'function'
+                ? await (req as { asResponse: () => Promise<Response> })
+                    .asResponse()
+                    .catch(() => null)
+                : null
+            return {
+              data: parseErr,
+              response,
+              request_id: null,
+            }
+          })
+        })
+        const parsedData = tryParseJsonStringBody(withResp.data)
+        if (parsedData !== withResp.data) {
+          logForDebugging(
+            'Non-streaming fallback: parsed a JSON body served under a non-JSON content-type',
+          )
+          logForDiagnosticsNoPII(
+            'info',
+            'cli_nonstreaming_fallback_text_body_parsed',
+          )
+        }
+        if (!isAnthropicMessageShape(parsedData)) {
           throw new UnexpectedApiResponseError({
-            data: withResp.data,
+            data: parsedData,
             status: withResp.response?.status ?? null,
             headers: withResp.response?.headers ?? null,
             originating,
           })
         }
-        return withResp.data as BetaMessage
+        return parsedData as BetaMessage
       } catch (err) {
+        const normalizedErr = !isRawAbortError(err)
+          ? err
+          : retryOptions.signal.aborted
+            ? new APIUserAbortError()
+            : timeoutController.signal.aborted
+              ? new APIConnectionTimeoutError({
+                  message: 'Request timed out',
+                })
+              : err
         // User aborts are not errors — re-throw immediately without logging
-        if (err instanceof APIUserAbortError) throw err
+        if (normalizedErr instanceof APIUserAbortError) throw normalizedErr
 
         logForDiagnosticsNoPII('error', 'cli_nonstreaming_fallback_error')
         logEvent('tengu_nonstreaming_fallback_error', {
           model:
             clientOptions.model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
           error:
-            err instanceof Error
-              ? (err.name as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS)
+            normalizedErr instanceof Error
+              ? (normalizedErr.name as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS)
               : ('unknown' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS),
           attempt,
           timeout_ms: fallbackTimeoutMs,
           request_id: (originating?.requestId ??
             'unknown') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         })
-        throw err
+        throw normalizedErr
+      } finally {
+        clearTimeout(timeoutHandle)
       }
     },
     {
@@ -621,12 +703,39 @@ export async function* handleStreamingError(deps: {
   {
     const connDetails = extractConnectionErrorDetails(streamingError)
     const connCode = connDetails?.code
+    const decompressionCode =
+      connCode !== undefined && DECOMPRESSION_ERROR_CODES.has(connCode)
+        ? connCode
+        : streamingError instanceof Error &&
+            DECOMPRESSION_ERROR_CODES.has(streamingError.name)
+          ? streamingError.name
+          : undefined
     const isStaleConn =
       streamingError instanceof StreamTruncatedError ||
       (connCode !== undefined && STREAM_STALE_CONNECTION_CODES.has(connCode))
     const isNetworkDown =
       connCode !== undefined && STREAM_NETWORK_DOWN_CODES.has(connCode)
     const isStaleOrNetwork = isStaleConn || isNetworkDown
+    // Official 2.1.333 #263: trailing proxy decompression error after the
+    // message already completed (`stopReason` + `messageDeltaCompleted` + no open
+    // content block) must NOT fail the completed response.
+    if (decompressionCode !== undefined) {
+      const closePlan = planStreamCloseAfterComplete({
+        stopReason: runtime.stopReason,
+        messageDeltaCompleted: attempt.messageDeltaCompleted,
+        openContentBlockIndex: attempt.openContentBlockIndex,
+      })
+      if (closePlan.alreadyComplete) {
+        logForDebugging(
+          `Stream decompression error (${decompressionCode}) after message_delta (stop_reason=${runtime.stopReason}) — response already complete, no truncation`,
+          { level: 'info' },
+        )
+        yield* closeAbandonedStreamEnvelope(attempt.envelope, {
+          responseUnfinished: false,
+        })
+        return
+      }
+    }
     const isServerApiErrorPartial =
       streamingError instanceof APIError &&
       (streamingError as { type?: string }).type === 'api_error' &&

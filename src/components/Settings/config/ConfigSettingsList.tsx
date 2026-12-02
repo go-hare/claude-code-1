@@ -269,7 +269,9 @@ export function ConfigSettingsList(props: ConfigSettingsListProps): React.ReactN
                             dimColor={setting.lock !== undefined && !isSelected}
                             wrap="truncate-end"
                           >
-                            {formatConfigOnOffValue(setting.value.toString(), setting.provided !== undefined)}
+                            {setting.type === 'enum' && setting.optionLabel
+                              ? setting.optionLabel(setting.value)
+                              : formatConfigOnOffValue(setting.value.toString(), setting.provided !== undefined)}
                           </Text>
                           {setting.lock?.reason && (
                             <Text dimColor wrap="truncate-end">

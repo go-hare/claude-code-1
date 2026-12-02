@@ -1092,6 +1092,18 @@ export async function* runQueryTurnStreamLoop(
     }
   } finally {
     await queryGen.return?.(undefined as never)
+    // Official 2.1.332 #52: persist and flush buffered transcript entries
+    // before leaving the turn loop so a subsequent crash or kill (especially on
+    // Bedrock, GCP Agent Platform, Foundry, and other third-party providers)
+    // does not lose the last messages on resume.
+    if (persistSession) {
+      try {
+        await recordTranscript(state.mutableMessages)
+        await flushSessionStorage()
+      } catch {
+        // Best-effort turn-end durability flush
+      }
+    }
     releaseQueuedAfterTurn()
   }
 

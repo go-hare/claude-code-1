@@ -990,7 +990,28 @@ export async function handleRemoteAndSessionControlRequest(
                 clearFastModeCooldown()
               }
               // densable 2.1.218 #31 — bridge onSetModel uU/dU (remote)
+              // Official 2.1.332 (#118) `Wvo`: carry previous model's saved
+              // effort when none is saved for the new model.
               streamCtx.setAppState(prev => {
+                const { carryEffortTableAcrossRemoteModelSwitch } =
+                  // eslint-disable-next-line @typescript-eslint/no-require-imports
+                  require('../../utils/effort.js') as typeof import('../../utils/effort.js')
+                const { getDefaultMainLoopModel, parseUserSpecifiedModel } =
+                  // eslint-disable-next-line @typescript-eslint/no-require-imports
+                  require('../../utils/model/model.js') as typeof import('../../utils/model/model.js')
+                const fromModel = parseUserSpecifiedModel(
+                  prev.mainLoopModelForSession ??
+                    prev.mainLoopModel ??
+                    getDefaultMainLoopModel(),
+                )
+                const toModel = parseUserSpecifiedModel(
+                  decision.model ?? getDefaultMainLoopModel(),
+                )
+                const nextEffortTable = carryEffortTableAcrossRemoteModelSwitch(
+                  prev,
+                  fromModel,
+                  toModel,
+                )
                 const applied = applyFastModeOnModelSwitch(
                   decision.model,
                   prev.fastMode,
@@ -998,6 +1019,7 @@ export async function handleRemoteAndSessionControlRequest(
                 )
                 return {
                   ...prev,
+                  settingsEffortTable: nextEffortTable,
                   mainLoopModelForSession: decision.model,
                   ...(applied.changed
                     ? { fastMode: applied.nextFastMode }

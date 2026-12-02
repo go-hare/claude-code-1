@@ -1,7 +1,7 @@
 import chalk from 'chalk'
-import { execa } from 'execa'
 import { stat } from 'fs/promises'
 import { resolve } from 'path'
+import { execHelperCommandWithHardTimeout } from './apiKey.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -178,7 +178,9 @@ export async function getOtelHeadersFromHelperAsync(): Promise<
         // not a file path
       }
 
-      let result: Awaited<ReturnType<typeof execa>> | null = null
+      let result: Awaited<
+        ReturnType<typeof execHelperCommandWithHardTimeout>
+      > | null = null
       let cwd: string | null
       try {
         cwd = getCwd()
@@ -188,10 +190,11 @@ export async function getOtelHeadersFromHelperAsync(): Promise<
       const cwdOpt = cwd !== null ? { cwd } : {}
       if (isFile) {
         try {
-          const fileRun = await execa(trimmed, [], {
+          const fileRun = await execHelperCommandWithHardTimeout(trimmed, {
             ...cwdOpt,
-            timeout: 30_000,
-            reject: false,
+            shell: false,
+            args: [],
+            timeoutMs: 30_000,
           })
           const unstarted =
             fileRun.failed &&
@@ -204,11 +207,10 @@ export async function getOtelHeadersFromHelperAsync(): Promise<
         }
       }
       if (!result) {
-        result = await execa(otelHeadersHelper, {
+        result = await execHelperCommandWithHardTimeout(otelHeadersHelper, {
           ...cwdOpt,
           shell: true,
-          timeout: 30_000,
-          reject: false,
+          timeoutMs: 30_000,
         })
       }
 

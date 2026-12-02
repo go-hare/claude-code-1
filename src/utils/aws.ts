@@ -169,22 +169,161 @@ export function getStsEndpointUrl(region: string): string {
 }
 
 /**
- * densable 2.1.239 iYd — STS GetCallerIdentity through HTTPS_PROXY (NMt/pYt)
- * with region + stall guard. Used as the awsAuthRefresh pre-check.
+ * densable 2.1.239 iYd + 2.1.333 #284 (`oWa`): STS GetCallerIdentity through
+ * HTTPS_PROXY with region + stall guard and `ignoreCache: true` so sessions
+ * signed in with `aws login` see freshly refreshed tokens instead of stale
+ * cached credentials (avoiding spurious `awsAuthRefresh` reruns or expired
+ * session reports).
  */
 export async function checkStsCallerIdentity(): Promise<void> {
   const [
     { STSClient, GetCallerIdentityCommand },
-    { getAWSClientProxyConfig, AWS_SDK_REQUEST_TIMEOUT_MS },
-  ] = await Promise.all([import('@aws-sdk/client-sts'), import('./proxy.js')])
+    { fromNodeProviderChain },
+    {
+      getAWSClientProxyConfig,
+      getAwsSdkProxyRequestHandler,
+      AWS_SDK_REQUEST_TIMEOUT_MS,
+    },
+  ] = await Promise.all([
+    import('@aws-sdk/client-sts'),
+    import('@aws-sdk/credential-providers'),
+    import('./proxy.js'),
+  ])
   const region = getAWSRegion()
-  const proxyCfg = await getAWSClientProxyConfig({
-    url: getStsEndpointUrl(region),
-    region,
-    requestTimeoutMs: AWS_SDK_REQUEST_TIMEOUT_MS,
+  const stsUrl = getStsEndpointUrl(region)
+  const [proxyCfg, requestHandler] = await Promise.all([
+    getAWSClientProxyConfig({
+      url: stsUrl,
+      region,
+      requestTimeoutMs: AWS_SDK_REQUEST_TIMEOUT_MS,
+    }),
+    getAwsSdkProxyRequestHandler({
+      url: stsUrl,
+      requestTimeoutMs: AWS_SDK_REQUEST_TIMEOUT_MS,
+    }),
+  ])
+  const credentials = fromNodeProviderChain({
+    ignoreCache: true,
+    ...(requestHandler && {
+      clientConfig: { requestHandler },
+      parentClientConfig: { requestHandler, region },
+    }),
   })
-  const client = new STSClient({ region, ...proxyCfg })
+  const client = new STSClient({ region, credentials, ...proxyCfg })
   await resolveWithStallGuard(client.send(new GetCallerIdentityCommand({})))
+}
+
+/**
+ * Official 2.1.333 #284: read an `aws login` cached token file directly from
+ * disk (never through `@smithy/shared-ini-file-loader`'s memoized cache),
+ * matching gold `LoginCredentialsFetcher.loadToken` (`ignoreCache: true`).
+ */
+export async function readAwsLoginTokenFileFresh(
+  loginSession: string,
+  opts?: {
+    cacheDir?: string
+    readFile?: (path: string, enc: 'utf8') => Promise<string>
+  },
+): Promise<{
+  accessToken: {
+    accessKeyId: string
+    secretAccessKey: string
+    sessionToken: string
+    accountId: string
+    expiresAt: string
+  }
+  clientId: string
+  refreshToken: string
+  dpopKey: string
+}> {
+  const { createHash } = await import('crypto')
+  const { homedir } = await import('os')
+  const { join } = await import('path')
+  const { readFile } = await import('fs/promises')
+  const dir =
+    opts?.cacheDir ??
+    process.env.AWS_LOGIN_CACHE_DIRECTORY ??
+    join(homedir(), '.aws', 'login', 'cache')
+  const hash = createHash('sha256')
+    .update(Buffer.from(loginSession, 'utf8'))
+    .digest('hex')
+  const filePath = join(dir, `${hash}.json`)
+  const reader =
+    opts?.readFile ?? ((p: string, enc: 'utf8') => readFile(p, enc))
+  const raw = await reader(filePath, 'utf8')
+  const parsed = JSON.parse(raw) as Record<string, unknown>
+  const missing = ['accessToken', 'clientId', 'refreshToken', 'dpopKey'].filter(
+    k => !parsed[k],
+  )
+  const accessToken = parsed.accessToken as Record<string, unknown> | undefined
+  if (!accessToken?.accountId) missing.push('accountId')
+  if (missing.length > 0) {
+    throw Object.assign(
+      new Error(
+        `Token validation failed, missing fields: ${missing.join(', ')}`,
+      ),
+      { name: 'CredentialsProviderError' },
+    )
+  }
+  return parsed as {
+    accessToken: {
+      accessKeyId: string
+      secretAccessKey: string
+      sessionToken: string
+      accountId: string
+      expiresAt: string
+    }
+    clientId: string
+    refreshToken: string
+    dpopKey: string
+  }
+}
+
+/**
+ * Official 2.1.334 #518 (`chunk-gwcyqk19.js` `ne`): extract ONLY actual AWS
+ * profile names from `~/.aws/config` and `~/.aws/credentials`.
+ * In `~/.aws/config`, only `[profile <name>]` and `[default]` are profiles —
+ * non-profile sections like `[services ...]`, `[sso-session ...]`, `[plugins]`
+ * are ignored.
+ */
+export function parseAwsProfileNames(
+  configContent?: string,
+  credentialsContent?: string,
+): string[] {
+  const profiles = new Set<string>()
+  if (configContent) {
+    for (const m of configContent.matchAll(
+      /^\[(?:profile\s+([^\]]+)|(default)\s*)\]/gm,
+    )) {
+      const name = (m[1] ?? m[2])?.trim()
+      if (name && !name.startsWith('sso-session ')) {
+        profiles.add(name)
+      }
+    }
+  }
+  if (credentialsContent) {
+    for (const m of credentialsContent.matchAll(/^\[([^\]]+)\]/gm)) {
+      const name = m[1]?.trim()
+      if (name && !name.startsWith('sso-session ')) {
+        profiles.add(name)
+      }
+    }
+  }
+  return [...profiles].sort()
+}
+
+export async function listAwsProfilesFromDisk(
+  homeDir?: string,
+): Promise<string[]> {
+  const { readFile } = await import('fs/promises')
+  const { homedir } = await import('os')
+  const { join } = await import('path')
+  const home = homeDir ?? homedir()
+  const [configContent, credentialsContent] = await Promise.all([
+    readFile(join(home, '.aws', 'config'), 'utf8').catch(() => undefined),
+    readFile(join(home, '.aws', 'credentials'), 'utf8').catch(() => undefined),
+  ])
+  return parseAwsProfileNames(configContent, credentialsContent)
 }
 
 /**

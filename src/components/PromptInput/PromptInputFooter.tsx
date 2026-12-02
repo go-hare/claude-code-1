@@ -22,6 +22,8 @@ import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js';
 import { getPipeDisplayRole, isPipeControlled } from '../../utils/pipeTransport.js';
 import { isUndercover } from '../../utils/undercover.js';
 import { memoryToggledOff } from '../../bootstrap/state.js';
+import { getActiveRefusalFallbackModel, subscribeRefusalFallbackLatch } from '../../bootstrap/state/modelSelection.js';
+import { modelDisplayString } from '../../utils/model/model.js';
 import { leftoverTaintsInclude } from '../../utils/policyLimitsCore.js';
 import { hasMatchingFunctionHook } from '../../utils/plugins/functionHooksModules.js';
 import { getRenderVersion, subscribeRenderInvalidation } from '../../utils/render/invalidateAllRenders.js';
@@ -177,6 +179,11 @@ function PromptInputFooter({
       onHoverSuggestion,
     ],
   );
+  const refusalFallbackModel = useSyncExternalStore(
+    subscribeRefusalFallbackLatch,
+    () => getActiveRefusalFallbackModel()?.fallbackModel,
+    () => getActiveRefusalFallbackModel()?.fallbackModel,
+  );
   useSetPromptOverlay(overlayData);
 
   if (hasSuggestionContent && !isFullscreen) {
@@ -272,9 +279,37 @@ function PromptInputFooter({
           <FooterRightIndicators debug={debug} bridgeSelected={bridgeSelected} />
         </Box>
       </Box>
+      {refusalFallbackModel !== undefined && <RefusalFallbackFooterNotice fallbackModel={refusalFallbackModel} />}
       {/* densable MIe: panel count has no USER_TYPE ant gate. */}
       <CoordinatorTaskPanel />
     </>
+  );
+}
+
+/**
+ * Official 2.1.332 #4 (`czt` / `h1e = "refusal-fallback"`): persistent footer
+ * warning line shown while a flagged message has the session switched to a
+ * fallback model, until the user selects a model with `/model`.
+ */
+export function formatRefusalFallbackFooterText(fallbackModel: string): string {
+  return `switched to ${modelDisplayString(fallbackModel)} after a flagged message · /model`;
+}
+
+/**
+ * Official 2.1.332 #4 (`VKr`): full explanation string used alongside the
+ * model display in status/model views while latched to a refusal fallback.
+ */
+export function formatRefusalFallbackReason(previousModelDisplay: string): string {
+  return `automatically switched from ${previousModelDisplay} after a message was flagged — run /model to switch back`;
+}
+
+export function RefusalFallbackFooterNotice({ fallbackModel }: { fallbackModel: string }): React.ReactNode {
+  return (
+    <Box paddingX={2}>
+      <Text color="warning" wrap="wrap">
+        {formatRefusalFallbackFooterText(fallbackModel)}
+      </Text>
+    </Box>
   );
 }
 

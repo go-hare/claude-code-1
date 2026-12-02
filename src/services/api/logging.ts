@@ -25,7 +25,9 @@ import type { PermissionMode } from 'src/utils/permissions/PermissionMode.js'
 import { jsonStringify } from 'src/utils/slowOperations.js'
 import {
   formatAssistantResponseForOTel,
+  isAssistantResponseLoggingEnabled,
   logOTelEvent,
+  truncateOTelContent,
 } from 'src/utils/telemetry/events.js'
 import {
   buildOTelAttributionAttributes,
@@ -44,7 +46,11 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../analytics/index.js'
-import { sanitizeToolNameForAnalytics } from '../analytics/metadata.js'
+import {
+  isUserMessageToolForOtel,
+  type OtelUserMessageToolLike,
+  sanitizeToolNameForAnalytics,
+} from '../analytics/metadata.js'
 import { EMPTY_USAGE } from './emptyUsage.js'
 import { classifyAPIError } from './errors.js'
 import { extractConnectionErrorDetails } from './errorUtils.js'
@@ -905,4 +911,45 @@ export function logAPISuccessAndDuration({
     })
     markFirstTeleportMessageLogged()
   }
+}
+
+/**
+ * Official 2.1.332 #5 (`QPo` in `chunk-gd6s5pqh.js`): emit an OpenTelemetry
+ * `assistant_response` event for text Claude sends through `SendUserMessage`
+ * or Cowork's message tool (`mcp__cowork__send_user_message`), when assistant
+ * response logging (`OTEL_LOG_ASSISTANT_RESPONSES=1`) is on.
+ */
+export function logToolAssistantResponseEvent(params: {
+  tool: OtelUserMessageToolLike
+  toolUseID: string
+  input: unknown
+  assistantMessage: Pick<AssistantMessage, 'uuid' | 'requestId'> & {
+    message?: { model?: string }
+  }
+  querySource?: string
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  const { tool, toolUseID, input, assistantMessage, querySource, env } = params
+  if (!isUserMessageToolForOtel(tool)) return false
+  if (!isAssistantResponseLoggingEnabled(env)) return false
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return false
+  }
+  const message = (input as Record<string, unknown>).message
+  if (typeof message !== 'string') return false
+
+  void logOTelEvent('assistant_response', {
+    response_length: String(message.length),
+    response: truncateOTelContent(message).content,
+    ...(assistantMessage.requestId
+      ? { request_id: assistantMessage.requestId }
+      : {}),
+    'message.uuid': assistantMessage.uuid,
+    ...(assistantMessage.message?.model
+      ? { model: assistantMessage.message.model }
+      : {}),
+    ...(querySource ? { query_source: querySource } : {}),
+    tool_use_id: toolUseID,
+  })
+  return true
 }

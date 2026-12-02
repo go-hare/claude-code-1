@@ -336,6 +336,15 @@ describe('Official 2.1.328 UI Alignment — Worker U4 (Permissions, ModelPicker,
 
       const defaultCalls: Array<string | null> = [];
       const selectCalls: Array<string | null> = [];
+      // Official 2.1.334 #419: search box is shown when >25 primary models exist.
+      const manyModelOptions = [
+        { value: null, label: 'Default (recommended)', description: 'Use the default model' },
+        ...Array.from({ length: 26 }, (_, i) => ({
+          value: `claude-model-${i + 1}`,
+          label: `Model ${i + 1}`,
+          description: `Option ${i + 1}`,
+        })),
+      ];
 
       const ui = await mountUi(
         <ModelPicker
@@ -345,6 +354,7 @@ describe('Official 2.1.328 UI Alignment — Worker U4 (Permissions, ModelPicker,
           onCancel={() => {}}
           isStandaloneCommand
           showFastModeNotice
+          options={manyModelOptions}
         />,
         { columns: 100, rows: 35 },
       );
@@ -354,27 +364,27 @@ describe('Official 2.1.328 UI Alignment — Worker U4 (Permissions, ModelPicker,
       expect(initialText).toContain('Select model');
       expect(initialText).toContain('Your pick is the default for new sessions. For other models, use --model.');
       expect(initialText).toContain('Search models…');
-      // Shortcut order: `s to use this session only` appears before `Enter to set as default`
-      const sIdx = initialText.indexOf('s to use this session only');
-      const slashIdx = initialText.indexOf('/ to search');
-      const enterIdx = initialText.indexOf('Enter to set as default');
-      expect(sIdx).toBeGreaterThan(-1);
-      expect(slashIdx).toBeGreaterThan(sIdx);
-      expect(enterIdx).toBeGreaterThan(slashIdx);
 
-      // Interactive `/` search filter with zero matches shows `No models match "..."`
+      // Interactive search filter (starts in search mode for >25 models) shows `No models match "..."`
       ui.clearOutput();
-      ui.writeKey('/');
-      await flushUi(30);
       ui.writeKey('zzzznope');
       await flushUi(50);
       expect(ui.getText()).toContain('No models match "zzzznope"');
 
-      // Esc clears query; second Esc exits search mode cleanly back to list
+      // Esc clears query; ↓ moves from search box to list where `s` and `/ to search` appear
       ui.writeKey('\x1b');
       await flushUi(100);
-      ui.writeKey('\x1b');
+      ui.writeKey('\x1b[B');
       await flushUi(100);
+
+      const listText = ui.getText();
+      // Shortcut order: `s to use this session only` appears before `/ to search` and `Enter to set as default`
+      const sIdx = listText.indexOf('s to use this session only');
+      const slashIdx = listText.indexOf('/ to search');
+      const enterIdx = listText.indexOf('Enter to set as default');
+      expect(sIdx).toBeGreaterThan(-1);
+      expect(slashIdx).toBeGreaterThan(sIdx);
+      expect(enterIdx).toBeGreaterThan(slashIdx);
 
       // Press `s` (session-only) -> calls onSelect WITHOUT calling onSetDefault
       ui.writeKey('s');
@@ -382,7 +392,7 @@ describe('Official 2.1.328 UI Alignment — Worker U4 (Permissions, ModelPicker,
       expect(selectCalls.length).toBe(1);
       expect(defaultCalls.length).toBe(0);
 
-      // Mount second picker and press Enter -> calls BOTH onSetDefault and onSelect
+      // Mount second picker (<=25 models -> no search box) and press Enter -> calls BOTH onSetDefault and onSelect
       const ui2 = await mountUi(
         <ModelPicker
           initial={null}
@@ -394,6 +404,7 @@ describe('Official 2.1.328 UI Alignment — Worker U4 (Permissions, ModelPicker,
         { columns: 100, rows: 35 },
       );
       cleanups.push(ui2.unmount);
+      expect(ui2.getText()).not.toContain('Search models…');
       ui2.writeKey('\r');
       await flushUi(40);
       expect(defaultCalls.length).toBe(1);

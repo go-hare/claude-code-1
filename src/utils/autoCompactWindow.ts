@@ -17,6 +17,11 @@ import {
 } from './context.js'
 import { canonicalEffortModelKey } from './effort.js'
 import { getCanonicalName } from './model/model.js'
+import { getAPIProvider } from './model/providers.js'
+import { DENSABLE_EHL_CATALOG } from './model/densableEhlCatalog.219.js'
+import { isEnvTruthy } from './envUtils.js'
+import { isEssentialTrafficOnly } from './privacyLevel.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js'
 import {
   getInitialSettings,
   updateSettingsForSource,
@@ -109,6 +114,141 @@ export const AUTO_COMPACT_WINDOW_MIN = 100_000
 export const AUTO_COMPACT_WINDOW_MAX = 1_000_000
 /** densable dialog step zQr */
 export const AUTO_COMPACT_WINDOW_STEP = 100_000
+
+/**
+ * Official 2.1.334 #548 (`oK`, `cus`, `uus`): per-model auto-compact auto window
+ * near 400K on current 1M models (`-p`, SDK, CLI, VS Code, Desktop, GHA).
+ * On immediately when GrowthBook is out of reach (third-party providers or
+ * telemetry disabled), or driven by `tengu_glimmering_blanket` dynamic config.
+ */
+export const LOWER_AUTO_COMPACT_CONFIG_FLAG = 'tengu_glimmering_blanket'
+export const DEFAULT_LOWER_AUTO_COMPACT_WINDOW = 400_000
+export const LOWER_AUTO_COMPACT_ENTRYPOINTS = new Set([
+  'cli',
+  'claude-code-github-action',
+  'claude-desktop',
+  'claude-desktop-3p',
+  'claude-vscode',
+  'sdk-cli',
+  'sdk-py',
+  'sdk-ts',
+])
+
+export type LowerAutoCompactConfig = {
+  windows?: Record<string, number>
+  hostPercent?: number
+}
+
+/**
+ * Official 2.1.334 `CIn` (#548): true when GrowthBook rollout for
+ * `tengu_glimmering_blanket` is out of reach — i.e., running on a third-party
+ * provider (Bedrock / Vertex / Foundry / Mantle) OR telemetry/non-essential
+ * traffic is disabled.
+ */
+export function isLowerAutoCompactOutOfReach(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (getAPIProvider() !== 'firstParty') {
+    return true
+  }
+  return (
+    isEssentialTrafficOnly() ||
+    isEnvTruthy(env.DISABLE_TELEMETRY) ||
+    isEnvTruthy(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)
+  )
+}
+
+/**
+ * Official 2.1.334 `aUs` + `mus` + `A9e` + `hqn` (#548):
+ * resolve the automatic per-model lower auto-compact window (typically 400K)
+ * for current 1M-context models. Returns `undefined` if not applicable.
+ */
+export function resolveLowerAutoCompactWindow(
+  model: string,
+  options?: {
+    autoCompactEnabled?: boolean
+    env?: NodeJS.ProcessEnv
+    config?: LowerAutoCompactConfig | null
+    outOfReach?: boolean
+    entrypoint?: string
+  },
+): number | undefined {
+  const env = options?.env ?? process.env
+  const enabled = options?.autoCompactEnabled ?? true
+  if (!enabled) return undefined
+
+  const modelMax = getContextWindowForModel(model, getSdkBetas())
+  if (modelMax !== AUTO_COMPACT_WINDOW_MAX) return undefined
+
+  // Non-remote sessions with CLAUDE_AUTOCOMPACT_PCT_OVERRIDE ignore the lower
+  // auto window (`!b9e() && Lye() !== undefined` in gold `A9e`).
+  const isRemote = isEnvTruthy(env.CLAUDE_CODE_REMOTE)
+  if (!isRemote && env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE) {
+    return undefined
+  }
+
+  const settingsKey = canonicalEffortModelKey(model)
+  const canonicalId = getCanonicalName(model)
+
+  const outOfReach = options?.outOfReach ?? isLowerAutoCompactOutOfReach(env)
+  let rawConfig: LowerAutoCompactConfig | null | undefined = options?.config
+  if (rawConfig === undefined) {
+    const gb = getFeatureValue_CACHED_MAY_BE_STALE<unknown>(
+      LOWER_AUTO_COMPACT_CONFIG_FLAG,
+      null,
+    )
+    if (gb && typeof gb === 'object' && !Array.isArray(gb)) {
+      rawConfig = gb as LowerAutoCompactConfig
+    }
+  }
+
+  let effectiveConfig = rawConfig
+  if (effectiveConfig === undefined || effectiveConfig === null) {
+    if (!outOfReach) return undefined
+    const entrypoint =
+      options?.entrypoint ??
+      getAutoCompactWindowSurface() ??
+      env.CLAUDE_CODE_ENTRYPOINT ??
+      'cli'
+    if (!LOWER_AUTO_COMPACT_ENTRYPOINTS.has(entrypoint)) {
+      return undefined
+    }
+    const catalogEntry = DENSABLE_EHL_CATALOG.models.find(
+      m => m.id === canonicalId || m.id === settingsKey,
+    )
+    if (!catalogEntry) {
+      return undefined
+    }
+    effectiveConfig = {
+      windows: { default: DEFAULT_LOWER_AUTO_COMPACT_WINDOW },
+    }
+  }
+
+  if (
+    !effectiveConfig ||
+    typeof effectiveConfig !== 'object' ||
+    !effectiveConfig.windows ||
+    typeof effectiveConfig.windows !== 'object'
+  ) {
+    return undefined
+  }
+
+  const candidate = Object.hasOwn(effectiveConfig.windows, settingsKey)
+    ? effectiveConfig.windows[settingsKey]
+    : Object.hasOwn(effectiveConfig.windows, canonicalId)
+      ? effectiveConfig.windows[canonicalId]
+      : effectiveConfig.windows.default
+
+  if (
+    typeof candidate !== 'number' ||
+    !Number.isFinite(candidate) ||
+    candidate < AUTO_COMPACT_WINDOW_MIN ||
+    candidate >= AUTO_COMPACT_WINDOW_MAX
+  ) {
+    return undefined
+  }
+  return Math.floor(candidate)
+}
 
 export type AutoCompactWindowSource =
   | 'env'
@@ -359,17 +499,6 @@ export function resolveAutoCompactWindow(
     }
   }
 
-  // densable 2.1.247 I8o / EL model-default (after env/settings; skip
-  // clientdata/experiment — those helpers are not this bullet).
-  const modelDefault = lookupModelAutoCompactWindow(model)
-  if (modelDefault !== undefined) {
-    return {
-      window: Math.min(modelMax, modelDefault),
-      configured: modelDefault,
-      source: 'model-default',
-    }
-  }
-
   let autoCompactEnabled = true
   try {
     const { isAutoCompactEnabled } =
@@ -378,6 +507,30 @@ export function resolveAutoCompactWindow(
     autoCompactEnabled = isAutoCompactEnabled()
   } catch {
     autoCompactEnabled = true
+  }
+
+  // Official 2.1.334 `g7t` + `hqn` (#548): per-model auto setting (~400K) on
+  // current 1M models (rolling out via `tengu_glimmering_blanket`; active now
+  // for third-party providers or when telemetry is disabled).
+  const lowerAutoWindow = resolveLowerAutoCompactWindow(model, {
+    autoCompactEnabled,
+  })
+  if (lowerAutoWindow !== undefined) {
+    return {
+      window: Math.min(modelMax, lowerAutoWindow),
+      configured: lowerAutoWindow,
+      source: 'experiment',
+    }
+  }
+
+  // densable 2.1.247 I8o / EL model-default (after env/settings/experiment).
+  const modelDefault = lookupModelAutoCompactWindow(model)
+  if (modelDefault !== undefined) {
+    return {
+      window: Math.min(modelMax, modelDefault),
+      configured: modelDefault,
+      source: 'model-default',
+    }
   }
 
   if (
@@ -424,6 +577,9 @@ export function describeAutoCompactWindowSource(
   const capped =
     configured > window ? ` · capped to ${formatTokens(window)} by model` : ''
   if (source === 'auto') return 'auto'
+  if (source === 'experiment' || source === 'clientdata') {
+    return `auto (${formatTokens(configured)} tokens)${capped}`
+  }
   if (source === 'env') {
     return `${formatTokens(configured)} tokens (from CLAUDE_CODE_AUTO_COMPACT_WINDOW)${capped}`
   }

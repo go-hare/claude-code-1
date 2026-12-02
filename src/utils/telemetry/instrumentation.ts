@@ -1,5 +1,6 @@
 import { DiagLogLevel, diag, trace } from '@opentelemetry/api'
 import { logs } from '@opentelemetry/api-logs'
+import { ExportResultCode, type ExportResult } from '@opentelemetry/core'
 // OTLP/Prometheus exporters are dynamically imported inside the protocol
 // switch statements below. A process uses at most one protocol variant per
 // signal, but static imports would load all 6 (~1.2MB) on every startup.
@@ -12,6 +13,9 @@ import {
   BatchLogRecordProcessor,
   ConsoleLogRecordExporter,
   LoggerProvider,
+  type LogRecordExporter,
+  type ReadableLogRecord,
+  type SdkLogRecord,
 } from '@opentelemetry/sdk-logs'
 import {
   ConsoleMetricExporter,
@@ -79,6 +83,249 @@ import {
 const DEFAULT_METRICS_EXPORT_INTERVAL_MS = 60000
 const DEFAULT_LOGS_EXPORT_INTERVAL_MS = 5000
 const DEFAULT_TRACES_EXPORT_INTERVAL_MS = 5000
+
+/** Official 2.1.332 #106 (`Mve` / `Va` in `chunk-hscbqxh8.js` & `chunk-ps5sq02c.js`). */
+const DESKTOP_CODE_TAB_ENTRYPOINTS = new Set([
+  'claude-desktop',
+  'claude-desktop-3p',
+])
+
+export function isDesktopCodeTabSession(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const entrypoint = env.CLAUDE_CODE_ENTRYPOINT?.trim()
+  if (!entrypoint || !DESKTOP_CODE_TAB_ENTRYPOINTS.has(entrypoint)) {
+    return false
+  }
+  if (isEnvTruthy(env.CLAUDE_CODE_IS_COWORK)) {
+    return false
+  }
+  if (
+    isEnvTruthy(env.CLAUDE_CODE_IS_CHILD_SESSION) ||
+    Boolean(env.CLAUDE_CODE_PARENT_SESSION_ID)
+  ) {
+    return false
+  }
+  return true
+}
+
+/**
+ * Official 2.1.332 #106 (`xe()` in `chunk-ps5sq02c.js`): default OpenTelemetry
+ * `service.name` is `claude-code-desktop` for desktop Code tab sessions and
+ * `claude-code` otherwise. Overridable via `OTEL_SERVICE_NAME`.
+ */
+export function resolveDefaultOtelServiceName(
+  env: NodeJS.ProcessEnv = process.env,
+): 'claude-code-desktop' | 'claude-code' {
+  return isDesktopCodeTabSession(env) ? 'claude-code-desktop' : 'claude-code'
+}
+
+/**
+ * Official 2.1.333 #239 (`chunk-ps5sq02c.js` `wt`/`Xe`/`Ge`/`Ee` + `chunk-7czbsx7z.js` `L5n`):
+ * Byte-budgeted log batching and in-flight memory bounds so long sessions with
+ * OpenTelemetry content logging enabled do not grow by gigabytes while the
+ * collector is slow or unreachable.
+ */
+export const OTEL_LOG_BATCH_SOFT_MAX_BYTES = 1_500_000
+export const OTEL_LOG_BATCH_STRICT_MAX_BYTES = 950_000
+export const OTEL_LOG_MAX_PENDING_BYTES = 16 * 1024 * 1024
+export const OTEL_BLRP_MAX_QUEUE_BYTES = 32 * 1024 * 1024
+export const OTEL_MAX_CONCURRENT_EXPORTS = 30
+
+export function estimateLogRecordBytes(
+  record: Pick<ReadableLogRecord, 'body' | 'attributes'>,
+  includeProtoOverhead = false,
+): number {
+  let bytes = 0
+  if (typeof record.body === 'string') {
+    bytes += Buffer.byteLength(record.body, 'utf8')
+  } else if (record.body !== undefined) {
+    bytes += Buffer.byteLength(jsonStringify(record.body) ?? '', 'utf8')
+  }
+  const attrs = record.attributes
+  if (attrs) {
+    bytes += Buffer.byteLength(jsonStringify(attrs) ?? '', 'utf8')
+    if (includeProtoOverhead) {
+      bytes += 400 + 40 * Object.keys(attrs).length
+    }
+  }
+  return bytes
+}
+
+export function splitLogBatchByByteBudget<
+  T extends Pick<ReadableLogRecord, 'body' | 'attributes'>,
+>(
+  records: readonly T[],
+  maxBytes: number = OTEL_LOG_BATCH_SOFT_MAX_BYTES,
+  includeProtoOverhead = false,
+): T[][] {
+  if (records.length === 0) return []
+  const chunks: T[][] = [[]]
+  let currentBytes = 0
+  for (const rec of records) {
+    const size = estimateLogRecordBytes(rec, includeProtoOverhead)
+    if (currentBytes > 0 && currentBytes + size > maxBytes) {
+      chunks.push([])
+      currentBytes = 0
+    }
+    chunks[chunks.length - 1]!.push(rec)
+    currentBytes += size
+  }
+  return chunks
+}
+
+export function wrapLogExporterWithByteBounds(
+  exporter: LogRecordExporter,
+  opts?: {
+    maxPendingBytes?: number
+    maxConcurrentExports?: number
+    softMaxBatchBytes?: number
+    strictMaxBatchBytes?: number
+    onBytesReleased?: (bytes: number) => void
+  },
+): LogRecordExporter {
+  const maxPendingBytes = opts?.maxPendingBytes ?? OTEL_LOG_MAX_PENDING_BYTES
+  const maxConcurrent =
+    opts?.maxConcurrentExports ?? OTEL_MAX_CONCURRENT_EXPORTS
+  const softMaxBatchBytes =
+    opts?.softMaxBatchBytes ?? OTEL_LOG_BATCH_SOFT_MAX_BYTES
+  const strictMaxBatchBytes =
+    opts?.strictMaxBatchBytes ?? OTEL_LOG_BATCH_STRICT_MAX_BYTES
+  const rawExport = exporter.export.bind(exporter)
+  const rawShutdown = exporter.shutdown.bind(exporter)
+
+  let inFlightBytes = 0
+  let inFlightCount = 0
+  let useStrictSplit = false
+
+  return {
+    export(
+      logsBatch: ReadableLogRecord[],
+      resultCallback: (result: ExportResult) => void,
+    ): void {
+      const batchBytes = logsBatch.reduce(
+        (sum, rec) => sum + estimateLogRecordBytes(rec, useStrictSplit),
+        0,
+      )
+      if (
+        inFlightCount >= maxConcurrent ||
+        (inFlightBytes > 0 && inFlightBytes + batchBytes > maxPendingBytes)
+      ) {
+        opts?.onBytesReleased?.(batchBytes)
+        resultCallback({
+          code: ExportResultCode.FAILED,
+          error: new Error(
+            inFlightCount >= maxConcurrent
+              ? 'Concurrent export limit reached'
+              : 'OTLP log export pending byte budget exceeded; dropping batch to bound memory',
+          ),
+        })
+        return
+      }
+
+      const chunks = splitLogBatchByByteBudget(
+        logsBatch,
+        useStrictSplit ? strictMaxBatchBytes : softMaxBatchBytes,
+        useStrictSplit,
+      )
+      inFlightCount++
+      inFlightBytes += batchBytes
+
+      void (async () => {
+        let finalResult: ExportResult = { code: ExportResultCode.SUCCESS }
+        try {
+          const queue = [...chunks]
+          while (queue.length > 0) {
+            const chunk = queue.shift()!
+            const res = await new Promise<ExportResult>(resolve => {
+              try {
+                rawExport(chunk, resolve)
+              } catch (err) {
+                resolve({
+                  code: ExportResultCode.FAILED,
+                  error: err instanceof Error ? err : new Error(String(err)),
+                })
+              }
+            })
+            const statusCode =
+              res.error &&
+              typeof res.error === 'object' &&
+              'code' in res.error &&
+              typeof (res.error as { code?: unknown }).code === 'number'
+                ? (res.error as { code: number }).code
+                : undefined
+            if (statusCode === 413 && !useStrictSplit && chunk.length > 1) {
+              useStrictSplit = true
+              const resplit = splitLogBatchByByteBudget(
+                [...chunk, ...queue.flat()],
+                strictMaxBatchBytes,
+                true,
+              )
+              if (resplit[0] && resplit[0].length < chunk.length) {
+                queue.length = 0
+                queue.push(...resplit)
+                continue
+              }
+            }
+            if (res.code !== ExportResultCode.SUCCESS) {
+              finalResult = {
+                code: res.code,
+                error: res.error ?? finalResult.error,
+              }
+            }
+          }
+        } finally {
+          inFlightCount = Math.max(0, inFlightCount - 1)
+          inFlightBytes = Math.max(0, inFlightBytes - batchBytes)
+          opts?.onBytesReleased?.(batchBytes)
+        }
+        resultCallback(finalResult)
+      })()
+    },
+    shutdown(): Promise<void> {
+      return rawShutdown()
+    },
+    forceFlush(): Promise<void> {
+      return exporter.forceFlush?.() ?? Promise.resolve()
+    },
+  }
+}
+
+export function createBoundedBatchLogRecordProcessor(
+  exporter: LogRecordExporter,
+  opts?: {
+    scheduledDelayMillis?: number
+    maxQueueBytes?: number
+    maxPendingBytes?: number
+    maxConcurrentExports?: number
+  },
+): BatchLogRecordProcessor {
+  const maxQueueBytes = opts?.maxQueueBytes ?? OTEL_BLRP_MAX_QUEUE_BYTES
+  let queuedBytes = 0
+  const boundedExporter = wrapLogExporterWithByteBounds(exporter, {
+    maxPendingBytes: opts?.maxPendingBytes,
+    maxConcurrentExports: opts?.maxConcurrentExports,
+    onBytesReleased: bytes => {
+      queuedBytes = Math.max(0, queuedBytes - bytes)
+    },
+  })
+  const processor = new BatchLogRecordProcessor(boundedExporter, {
+    scheduledDelayMillis:
+      opts?.scheduledDelayMillis ?? DEFAULT_LOGS_EXPORT_INTERVAL_MS,
+  })
+  const origOnEmit = processor.onEmit.bind(processor)
+  processor.onEmit = (logRecord: SdkLogRecord) => {
+    const recBytes = estimateLogRecordBytes(
+      logRecord as unknown as Pick<ReadableLogRecord, 'body' | 'attributes'>,
+    )
+    if (queuedBytes + recBytes > maxQueueBytes) {
+      return
+    }
+    queuedBytes += recBytes
+    origOnEmit(logRecord)
+  }
+  return processor
+}
 
 /** Official 2.1.323 (#2121, `jt` @311250200): default OTLP protocol when an endpoint is set. */
 export const DEFAULT_OTLP_PROTOCOL = 'http/protobuf'
@@ -252,10 +499,11 @@ async function getOtlpReaders() {
     } else if (exporterType === 'otlp') {
       const protocol = resolveOtlpProtocol('metrics')
 
-      const { onlyConfigHeaders, ...httpConfig } = getOTLPExporterConfig(
-        protocol,
-        'metrics',
-      )
+      const {
+        onlyConfigHeaders,
+        followsHostCredential: _followsMetricsHostCredential,
+        ...httpConfig
+      } = getOTLPExporterConfig(protocol, 'metrics')
 
       switch (protocol) {
         case 'grpc': {
@@ -344,10 +592,11 @@ async function getOtlpLogExporters() {
     if (exporterType === 'console') {
       exporters.push(new ConsoleLogRecordExporter())
     } else if (exporterType === 'otlp') {
-      const { onlyConfigHeaders, ...httpConfig } = getOTLPExporterConfig(
-        protocol,
-        'logs',
-      )
+      const {
+        onlyConfigHeaders,
+        followsHostCredential: _followsLogsHostCredential,
+        ...httpConfig
+      } = getOTLPExporterConfig(protocol, 'logs')
 
       switch (protocol) {
         case 'grpc': {
@@ -412,10 +661,11 @@ async function getOtlpTraceExporters() {
     } else if (exporterType === 'otlp') {
       const protocol = resolveOtlpProtocol('traces')
 
-      const { onlyConfigHeaders, ...httpConfig } = getOTLPExporterConfig(
-        protocol,
-        'traces',
-      )
+      const {
+        onlyConfigHeaders,
+        followsHostCredential: _followsTracesHostCredential,
+        ...httpConfig
+      } = getOTLPExporterConfig(protocol, 'traces')
 
       switch (protocol) {
         case 'grpc': {
@@ -570,7 +820,7 @@ async function initializeBetaTracing(
   const loggerProvider = new LoggerProvider({
     resource,
     processors: [
-      new BatchLogRecordProcessor(logExporter, {
+      createBoundedBatchLogRecordProcessor(logExporter, {
         scheduledDelayMillis: DEFAULT_LOGS_EXPORT_INTERVAL_MS,
       }),
     ],
@@ -734,7 +984,7 @@ export async function initializeTelemetry() {
   // Create base resource with service attributes
   const platform = getPlatform()
   const baseAttributes: Record<string, string> = {
-    [ATTR_SERVICE_NAME]: 'claude-code',
+    [ATTR_SERVICE_NAME]: resolveDefaultOtelServiceName(),
     [ATTR_SERVICE_VERSION]: MACRO.VERSION,
   }
 
@@ -868,16 +1118,15 @@ export async function initializeTelemetry() {
     if (logExporters.length > 0) {
       const loggerProvider = new LoggerProvider({
         resource,
-        // Add batch processors for each exporter
-        processors: logExporters.map(
-          exporter =>
-            new BatchLogRecordProcessor(exporter, {
-              scheduledDelayMillis: parseInt(
-                process.env.OTEL_LOGS_EXPORT_INTERVAL ||
-                  DEFAULT_LOGS_EXPORT_INTERVAL_MS.toString(),
-                10,
-              ),
-            }),
+        // Add byte-bounded batch processors for each exporter (#239)
+        processors: logExporters.map(exporter =>
+          createBoundedBatchLogRecordProcessor(exporter, {
+            scheduledDelayMillis: parseInt(
+              process.env.OTEL_LOGS_EXPORT_INTERVAL ||
+                DEFAULT_LOGS_EXPORT_INTERVAL_MS.toString(),
+              10,
+            ),
+          }),
         ),
       })
 
@@ -1083,6 +1332,98 @@ export function withSuppressedOtelHeadersEnv<T>(
   }
 }
 
+/**
+ * Official 2.1.334 #447 (`Ue()` / `Tt()` / `Pr()` / `Ar()` in `chunk-ps5sq02c.js`):
+ * Allowed host-auth env vars that Claude Desktop can renew mid-session.
+ */
+const ALLOWED_HOST_AUTH_ENV_VARS = new Set([
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_CUSTOM_HEADERS',
+])
+
+/**
+ * Official 2.1.334 #447 (`Ue()` in `chunk-ps5sq02c.js`): read the current
+ * Authorization header value from the host-managed auth env var so OTLP/HTTP
+ * exports in Claude Desktop sessions follow token renewals instead of sending
+ * the expired token captured at startup.
+ */
+export function resolveDynamicHostOtelAuthHeader(
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const varName = env.CLAUDE_CODE_HOST_AUTH_ENV_VAR?.trim()
+  if (!varName || !ALLOWED_HOST_AUTH_ENV_VARS.has(varName)) {
+    return undefined
+  }
+  if (varName === 'ANTHROPIC_CUSTOM_HEADERS') {
+    const raw = env.ANTHROPIC_CUSTOM_HEADERS
+    if (!raw) return undefined
+    for (const line of raw.split(/\r?\n/)) {
+      const idx = line.indexOf(':')
+      if (idx === -1) continue
+      const key = line.slice(0, idx).trim().toLowerCase()
+      if (key === 'authorization') {
+        const val = line.slice(idx + 1).trim()
+        return val || undefined
+      }
+    }
+    return undefined
+  }
+  const value = env[varName]?.trim()
+  return value ? `Bearer ${value}` : undefined
+}
+
+/**
+ * Official 2.1.334 #447 (`Tt()` in `chunk-ps5sq02c.js`): overlay the live host
+ * Authorization header onto static OTLP headers when `followsHostCredential`
+ * is active.
+ */
+export function mergeDynamicHostOtelHeaders(
+  staticHeaders: Record<string, string>,
+  followsHostCredential: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  if (!followsHostCredential) return staticHeaders
+  const liveAuth = resolveDynamicHostOtelAuthHeader(env)
+  if (liveAuth === undefined) return staticHeaders
+  return { ...staticHeaders, Authorization: liveAuth }
+}
+
+function resolveDesktopGatewayOtelConfig(
+  signal: 'metrics' | 'logs' | 'traces' | undefined,
+  hasHelper: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): {
+  send: boolean
+  url?: string
+  headers?: () => Promise<Record<string, string>>
+} {
+  if (!signal || hasHelper) return { send: false }
+  const baseUrl = env.ANTHROPIC_BASE_URL?.trim()
+  const initialToken = env.ANTHROPIC_AUTH_TOKEN?.trim()
+  if (!baseUrl || !initialToken) return { send: false }
+  const expectedUrl = parseValidOtlpHttpUrl(
+    `${baseUrl.replace(/\/+$/, '')}/v1/${signal}`,
+  )
+  if (!expectedUrl) return { send: false }
+  const configuredEndpoint = resolveOtlpEndpointForSignal(signal, env)
+  if (configuredEndpoint !== expectedUrl) return { send: false }
+  return {
+    send: true,
+    url: expectedUrl,
+    headers: async (): Promise<Record<string, string>> => {
+      const liveToken = process.env.ANTHROPIC_AUTH_TOKEN?.trim()
+      const liveBase = process.env.ANTHROPIC_BASE_URL?.trim()
+      const liveUrl = liveBase
+        ? parseValidOtlpHttpUrl(`${liveBase.replace(/\/+$/, '')}/v1/${signal}`)
+        : null
+      if (!liveToken || liveUrl !== expectedUrl) return {}
+      return { Authorization: `Bearer ${liveToken}` }
+    },
+  }
+}
+
 export function getOTLPExporterConfig(
   protocol?: string,
   signal?: 'metrics' | 'logs' | 'traces',
@@ -1126,25 +1467,57 @@ export function getOTLPExporterConfig(
   }
 
   const settings = getSettings_DEPRECATED()
+  const hasHelper = Boolean(settings?.otelHeadersHelper)
 
   // Build base config
-  const config: Record<string, unknown> & { onlyConfigHeaders?: boolean } = {}
+  const config: Record<string, unknown> & {
+    onlyConfigHeaders?: boolean
+    followsHostCredential?: boolean
+  } = {}
 
   // Parse static headers from env var once (doesn't change at runtime)
   const staticHeaders = parseOtelHeadersEnvVar()
 
+  // Official 2.1.334 #447 (`Pr()` / `Ar()` in `chunk-ps5sq02c.js`): detect
+  // when OTLP/HTTP exports in Claude Desktop sessions should follow live host
+  // token renewals rather than reusing an expired token captured at startup.
+  const desktopGatewayOtel = resolveDesktopGatewayOtelConfig(signal, hasHelper)
+  const initialHostAuth = resolveDynamicHostOtelAuthHeader()
+  const isHttpProtocol =
+    protocol === 'http/json' || protocol === 'http/protobuf'
+  const followsHostCredential =
+    initialHostAuth !== undefined &&
+    staticHeaders.Authorization !== undefined &&
+    staticHeaders.Authorization === initialHostAuth &&
+    (!isHttpProtocol ||
+      !desktopGatewayOtel.send ||
+      process.env.CLAUDE_CODE_HOST_AUTH_ENV_VAR === 'ANTHROPIC_AUTH_TOKEN')
+  if (followsHostCredential && isHttpProtocol) {
+    config.followsHostCredential = true
+  }
+
   // If otelHeadersHelper is configured, use async headers function for dynamic refresh
-  // Otherwise just return static headers if any exist
-  if (settings?.otelHeadersHelper) {
+  // Otherwise follow desktop gateway token or live host credential when applicable
+  if (hasHelper) {
     config.headers = async (): Promise<Record<string, string>> => {
       const dynamicHeaders = await getOtelHeadersFromHelperAsync()
-      return { ...staticHeaders, ...dynamicHeaders }
+      return {
+        ...mergeDynamicHostOtelHeaders(staticHeaders, followsHostCredential),
+        ...dynamicHeaders,
+      }
     }
-    if (protocol === 'http/json' || protocol === 'http/protobuf') {
+    if (isHttpProtocol) {
       prefetchOtelHeadersFromHelper()
     }
+  } else if (desktopGatewayOtel.send && desktopGatewayOtel.url) {
+    config.url = desktopGatewayOtel.url
+    config.headers = desktopGatewayOtel.headers
+    config.onlyConfigHeaders = true
+    config.httpAgentOptions = createOtlpHttpAgentFactory(desktopGatewayOtel.url)
+    return config
   } else if (Object.keys(staticHeaders).length > 0) {
-    config.headers = async (): Promise<Record<string, string>> => staticHeaders
+    config.headers = async (): Promise<Record<string, string>> =>
+      mergeDynamicHostOtelHeaders(staticHeaders, followsHostCredential)
   }
 
   // densable always wires Mvd → YAo-wrapped agents (proxy or direct), not only

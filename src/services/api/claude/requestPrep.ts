@@ -27,6 +27,7 @@ import {
   isAdvisorEnabled,
   isValidAdvisorModel,
   modelSupportsAdvisor,
+  shouldWithdrawAdvisorForRequest,
 } from 'src/utils/advisor.js'
 import { getAgentContext } from 'src/utils/agentContext.js'
 import {
@@ -252,7 +253,12 @@ export async function prepareNormalizedMessagesAndTools(
   }
 
   let advisorModel: string | undefined
-  if (isAgenticQuery && isAdvisorEnabled()) {
+  // Official 2.1.333 (#273): background/auxiliary requests (prompt suggestions,
+  // /btw, /recap, etc.) must never consult the advisor on Opus 4.8, Sonnet 5.5+.
+  const withdrawAdvisor = shouldWithdrawAdvisorForRequest({
+    querySource: options.querySource,
+  })
+  if (isAgenticQuery && !withdrawAdvisor && isAdvisorEnabled()) {
     let advisorOption = options.advisorModel
 
     const advisorExperiment = getExperimentAdvisorModels()

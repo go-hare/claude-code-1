@@ -1,5 +1,6 @@
 import { feature } from 'bun:bundle'
 import type { UUID } from 'crypto'
+import { basename, dirname, sep } from 'path'
 import uniqBy from 'lodash-es/uniqBy.js'
 
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -145,6 +146,34 @@ import {
   SUMMARY_DO_NOT_ANSWER_REMINDER,
   TOOL_RESULT_LEFT_OUT_PREFIX,
 } from './prompt.js'
+
+/**
+ * Official 2.1.332 `eCt` (#91): returns true if stripping media blocks from
+ * `messages` actually removes or replaces at least one block.
+ */
+export function hasStrippableMedia(messages: readonly Message[]): boolean {
+  const stripped = stripImagesFromMessages(messages as Message[])
+  return stripped.some((msg, idx) => msg !== messages[idx])
+}
+
+/**
+ * Official 2.1.332 `I4n` (#91): behind a proxy/gateway with a request-size
+ * limit (HTTP 413 `request_too_large:`), if media has already been stripped OR
+ * the conversation has no strippable media at all, treat the 413 as a
+ * trimmable size/PTL refusal so compaction drops older messages instead of
+ * failing immediately with `media_too_large`.
+ */
+export function isProxyRequestTooLargeForTrimming(
+  response: AssistantMessage,
+  mediaStripped: boolean,
+  messages: readonly Message[],
+): boolean {
+  return (
+    typeof response.errorDetails === 'string' &&
+    response.errorDetails.startsWith('request_too_large:') &&
+    (mediaStripped || !hasStrippableMedia(messages))
+  )
+}
 
 /**
  * v2.1.311 (#1227): Returns true when an API error message indicates
@@ -1463,10 +1492,18 @@ export async function compactConversation(
       const isPtlOrCredits =
         summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE) ||
         isLongContextCreditsRequiredMessage(summaryResponse)
-      // v2.1.310 (#1200): SEA Xft — if request is refused for size even after
-      // media stripping (e.g. dense base64/SVG text), fall through to head truncation.
+      // v2.1.310 (#1200) + 2.1.332 (#91, `I4n` + `eCt`): if request is refused
+      // for size even after media stripping, OR a proxy/gateway returns 413
+      // `request_too_large:` on a conversation with no strippable media, fall
+      // through to message-trimming / head truncation recovery.
       const isDenseSizeRefusal =
-        streamResult.mediaStripped && isMediaSizeErrorMessage(summaryResponse)
+        (streamResult.mediaStripped &&
+          isMediaSizeErrorMessage(summaryResponse)) ||
+        isProxyRequestTooLargeForTrimming(
+          summaryResponse,
+          streamResult.mediaStripped,
+          messagesToSummarize,
+        )
       if (isPtlOrCredits || isDenseSizeRefusal) {
         // CC-1180 + Official 2.1.328 c6n/QTa/Sws (#567, #1200): when gated by
         // tengu_generic_papert and < 3 API-round groups, leave out the largest
@@ -2226,7 +2263,14 @@ export async function partialCompactConversation(
       })
       summaryResponse = streamResult.response
       summary = getAssistantMessageText(summaryResponse)
-      if (summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE)) {
+      if (
+        summary?.startsWith(PROMPT_TOO_LONG_ERROR_MESSAGE) ||
+        isProxyRequestTooLargeForTrimming(
+          summaryResponse,
+          streamResult.mediaStripped,
+          apiMessages,
+        )
+      ) {
         ptlAttempts++
         const truncated =
           ptlAttempts <= MAX_PTL_RETRIES
@@ -3404,6 +3448,65 @@ function truncateToTokens(content: string, maxTokens: number): string {
   return content.slice(0, charBudget) + SKILL_TRUNCATION_MARKER
 }
 
+const SAVED_TOOL_RESULTS_DIR_NAME = 'tool-results'
+
+const POST_COMPACT_EXCLUDED_PATH_PREFIXES = [
+  '/mnt/user-data/uploads',
+  '/mnt/user-data/attachments',
+  '/mnt/user-data/project-docs',
+  '/mnt/project',
+  '/mnt/attach',
+  '/connector-downloads',
+]
+
+function isPathUnderDir(candidate: string, dir: string): boolean {
+  const normDir = dir.endsWith(sep) ? dir.slice(0, -1) : dir
+  if (!normDir) return false
+  return candidate === normDir || candidate.startsWith(`${normDir}${sep}`)
+}
+
+/**
+ * Official 2.1.333 `mB` (#326): returns true when a file path points to a
+ * persisted tool output inside a `tool-results/` directory.
+ */
+export function isSavedToolResultPath(filename: string): boolean {
+  const normalized = expandPath(filename)
+  return (
+    basename(dirname(normalized)).toLowerCase() === SAVED_TOOL_RESULTS_DIR_NAME
+  )
+}
+
+/**
+ * Official 2.1.333 `g9n` (#326): returns true when a file path is an uploaded
+ * file, browser/connector download, artifact file, staged file, or saved tool
+ * result that should NOT be re-attached with its contents after compaction
+ * (Claude can read it again if needed).
+ */
+export function isEphemeralUploadDownloadOrToolResultPath(
+  filename: string,
+): boolean {
+  const normalized = expandPath(filename)
+  if (isSavedToolResultPath(normalized)) {
+    return true
+  }
+  const segments = normalized.toLowerCase().split(/[\\/]/)
+  if (
+    segments.includes('artifact-files') ||
+    segments.includes('connector-downloads') ||
+    segments.includes('browser-downloads')
+  ) {
+    return true
+  }
+  const stageRoot = process.env.CLAUDE_STAGE_FILE_ROOT
+  const configUploadsDir = expandPath('~/.claude/uploads')
+  const roots = [
+    ...POST_COMPACT_EXCLUDED_PATH_PREFIXES,
+    configUploadsDir,
+    ...(stageRoot ? [expandPath(stageRoot)] : []),
+  ]
+  return roots.some(root => isPathUnderDir(normalized, root))
+}
+
 function shouldExcludeFromPostCompactRestore(
   filename: string,
   agentId?: AgentId,
@@ -3417,6 +3520,12 @@ function shouldExcludeFromPostCompactRestore(
     }
   } catch {
     // If we can't get plan file path, continue with other checks
+  }
+
+  // Official 2.1.333 `wbs` + `g9n` (#326): exclude uploaded files, downloads,
+  // artifact files, and saved tool results from post-compact re-attachment.
+  if (isEphemeralUploadDownloadOrToolResultPath(normalizedFilename)) {
+    return true
   }
 
   // Exclude all types of claude.md files

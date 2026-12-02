@@ -15,6 +15,11 @@ import {
 import type { AddressInfo } from 'node:net'
 import { parse as parseYaml } from 'yaml'
 import { z } from 'zod/v4'
+import {
+  assertValidGatewayManagedPolicies,
+  type GatewayManagedPolicyEntry,
+  resolveGatewayBuiltinModelList,
+} from './claudeAppsGateway.js'
 
 const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 
@@ -109,8 +114,22 @@ const UpstreamsConfigSchema = z.object({
   anthropic: AnthropicUpstreamConfigSchema.optional(),
 })
 
+const TelemetryDestinationSchema = z.object({
+  url: httpUrlSchema,
+  headers: z.record(safeHeaderKeySchema, safeHeaderValueSchema).default({}),
+  metrics: z.boolean().default(true),
+  logs: z.boolean().default(false),
+  traces: z.boolean().default(false),
+})
+
+export type GatewayTelemetryDestination = z.infer<
+  typeof TelemetryDestinationSchema
+>
+
 const TelemetryConfigSchema = z.object({
-  forward_to: httpUrlSchema.optional(),
+  forward_to: z
+    .union([httpUrlSchema, z.array(TelemetryDestinationSchema)])
+    .optional(),
   headers: z.record(safeHeaderKeySchema, safeHeaderValueSchema).optional(),
   timeout_ms: z.number().int().positive().default(15_000),
 })
@@ -118,6 +137,82 @@ const TelemetryConfigSchema = z.object({
 const ModelEntrySchema = z.object({
   id: z.string().min(1),
   display_name: z.string().optional(),
+})
+
+/**
+ * Official 2.1.334 #424 (`chunk-nwvdh2a9.js @193214` & `Fir`):
+ * `pricing.overrides` supports `cache_write_5m`, `cache_write_1h`, and
+ * `long_prompt`, while keeping legacy `cache_write` working.
+ */
+const positivePriceSchema = z.number().nonnegative().max(10_000)
+
+const PricingLongPromptSchema = z.object({
+  above_prompt_tokens: z.number().int().positive(),
+  input: positivePriceSchema,
+  output: positivePriceSchema,
+  cache_read: positivePriceSchema,
+  cache_write_5m: positivePriceSchema,
+  cache_write_1h: positivePriceSchema,
+})
+
+export type GatewayPricingLongPrompt = z.infer<typeof PricingLongPromptSchema>
+
+export type NormalizedGatewayPricingOverride = {
+  upstream: string
+  model: string
+  input: number
+  output: number
+  cache_read: number
+  cache_write_5m: number
+  cache_write_1h: number
+  long_prompt?: GatewayPricingLongPrompt
+}
+
+const PricingOverrideSchema = z
+  .object({
+    upstream: z.string().min(1),
+    model: z.string().min(1),
+    input: positivePriceSchema,
+    output: positivePriceSchema,
+    cache_read: positivePriceSchema,
+    cache_write_5m: positivePriceSchema.optional(),
+    cache_write_1h: positivePriceSchema.optional(),
+    cache_write: positivePriceSchema.optional(),
+    long_prompt: PricingLongPromptSchema.optional(),
+  })
+  .transform((entry, ctx): NormalizedGatewayPricingOverride => {
+    const cacheWrite5m = entry.cache_write_5m ?? entry.cache_write
+    const cacheWrite1h = entry.cache_write_1h ?? entry.cache_write
+    if (cacheWrite5m === undefined || cacheWrite1h === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message:
+          'set cache_write_5m and cache_write_1h, or cache_write as the price for whichever of them is not set',
+      })
+      return z.NEVER
+    }
+    return {
+      upstream: entry.upstream,
+      model: entry.model,
+      input: entry.input,
+      output: entry.output,
+      cache_read: entry.cache_read,
+      cache_write_5m: cacheWrite5m,
+      cache_write_1h: cacheWrite1h,
+      ...(entry.long_prompt ? { long_prompt: entry.long_prompt } : {}),
+    }
+  })
+
+const PricingConfigSchema = z.object({
+  multiplier: z.number().gt(0).lte(10).default(1),
+  overrides: z.array(PricingOverrideSchema).default([]),
+})
+
+export type GatewayPricingConfig = z.infer<typeof PricingConfigSchema>
+
+const ManagedPolicyConfigSchema = z.object({
+  settings: z.string().optional(),
+  policies: z.array(z.unknown()).optional(),
 })
 
 export const GatewayConfigSchema = z.object({
@@ -129,10 +224,403 @@ export const GatewayConfigSchema = z.object({
   auth: AuthConfigSchema.optional(),
   upstreams: UpstreamsConfigSchema.optional(),
   telemetry: TelemetryConfigSchema.optional(),
+  auto_include_builtin_models: z.boolean().default(true),
   models: z.array(ModelEntrySchema).optional(),
+  pricing: PricingConfigSchema.optional(),
+  managed: ManagedPolicyConfigSchema.optional(),
 })
 
 export type GatewayConfig = z.infer<typeof GatewayConfigSchema>
+
+/**
+ * Official 2.1.334 #424 (`Nm` in `chunk-nwvdh2a9.js @204597`): build the client
+ * `modelPricing` payload from gateway `pricing` config, including distinct
+ * `cacheWrite5m`/`cacheWrite1h` and `longPrompt` rates.
+ */
+export function buildGatewayClientPricingPayload(
+  pricing: GatewayPricingConfig | undefined,
+): {
+  multiplier?: number
+  overrides?: Record<
+    string,
+    {
+      input: number
+      output: number
+      cacheRead: number
+      cacheWrite: number
+      cacheWrite5m?: number
+      cacheWrite1h?: number
+      longPrompt?: {
+        abovePromptTokens: number
+        input: number
+        output: number
+        cacheRead: number
+        cacheWrite5m: number
+        cacheWrite1h: number
+      }
+    }
+  >
+} | null {
+  if (!pricing) return null
+  const overrides: Record<
+    string,
+    {
+      input: number
+      output: number
+      cacheRead: number
+      cacheWrite: number
+      cacheWrite5m?: number
+      cacheWrite1h?: number
+      longPrompt?: {
+        abovePromptTokens: number
+        input: number
+        output: number
+        cacheRead: number
+        cacheWrite5m: number
+        cacheWrite1h: number
+      }
+    }
+  > = {}
+  for (const ov of pricing.overrides) {
+    overrides[ov.model] = {
+      input: ov.input,
+      output: ov.output,
+      cacheRead: ov.cache_read,
+      cacheWrite: ov.cache_write_5m,
+      ...(ov.cache_write_1h !== ov.cache_write_5m
+        ? {
+            cacheWrite5m: ov.cache_write_5m,
+            cacheWrite1h: ov.cache_write_1h,
+          }
+        : {}),
+      ...(ov.long_prompt
+        ? {
+            longPrompt: {
+              abovePromptTokens: ov.long_prompt.above_prompt_tokens,
+              input: ov.long_prompt.input,
+              output: ov.long_prompt.output,
+              cacheRead: ov.long_prompt.cache_read,
+              cacheWrite5m: ov.long_prompt.cache_write_5m,
+              cacheWrite1h: ov.long_prompt.cache_write_1h,
+            },
+          }
+        : {}),
+    }
+  }
+  const hasOverrides = Object.keys(overrides).length > 0
+  if (!hasOverrides && pricing.multiplier === 1) return null
+  return {
+    ...(pricing.multiplier !== 1 ? { multiplier: pricing.multiplier } : {}),
+    ...(hasOverrides ? { overrides } : {}),
+  }
+}
+
+/**
+ * Official 2.1.333 #153 (`chunk-nwvdh2a9.js @255452`): build the 429 response
+ * for a reached spend limit. Includes `error.details.error_code:
+ * "spend_limit_reached"` when a user's own spend limit is reached (omitted for
+ * `scopeType === 'group_pool'`).
+ */
+export function buildGatewaySpendLimit429Response(opts: {
+  message?: string
+  blockedMessage?: string
+  scopeType?: 'user' | 'group_pool' | string
+  resetsAt?: Date
+  retryAfterSeconds?: number
+}): {
+  status: 429
+  headers: Record<string, string>
+  body: {
+    type: 'error'
+    error: {
+      type: 'billing_error'
+      message: string
+      details?: { error_code: 'spend_limit_reached' }
+    }
+  }
+} {
+  const MONTHS = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ]
+  const baseMessage =
+    opts.message ??
+    (opts.resetsAt
+      ? `spend limit reached · resets ${MONTHS[opts.resetsAt.getUTCMonth()]} ${opts.resetsAt.getUTCDate()}`
+      : 'spend limit unavailable')
+  const fullMessage = opts.blockedMessage
+    ? `${baseMessage.replace(/\.$/, '')} · ${opts.blockedMessage}`
+    : baseMessage
+  const headers: Record<string, string> = {
+    'x-should-retry': 'false',
+  }
+  if (
+    opts.retryAfterSeconds !== undefined &&
+    Number.isFinite(opts.retryAfterSeconds)
+  ) {
+    headers['retry-after'] = String(
+      Math.max(0, Math.ceil(opts.retryAfterSeconds)),
+    )
+  }
+  const includeUserSpendCode =
+    opts.resetsAt !== undefined
+      ? opts.scopeType !== 'group_pool'
+      : opts.scopeType === 'user'
+  return {
+    status: 429,
+    headers,
+    body: {
+      type: 'error',
+      error: {
+        type: 'billing_error',
+        message: fullMessage,
+        ...(includeUserSpendCode
+          ? { details: { error_code: 'spend_limit_reached' } }
+          : {}),
+      },
+    },
+  }
+}
+
+/**
+ * Official 2.1.334 #445 (`class mi` in `chunk-nwvdh2a9.js @263332`):
+ * Per-collector, per-signal telemetry fanout with isolated circuit breakers
+ * and concurrency caps so one failing collector or signal never drops exports
+ * to other collectors/signals or delays model requests.
+ */
+export type GatewayTelemetrySignalPath =
+  | '/v1/metrics'
+  | '/v1/logs'
+  | '/v1/traces'
+
+type SignalBreakerState = {
+  fails: number
+  openUntil: number
+  probing: boolean
+}
+
+type CollectorState = {
+  inFlight: number
+  dropped: number
+  refused: number
+  breakers: Map<string, SignalBreakerState>
+}
+
+export const GATEWAY_OTEL_FANOUT_MAX_IN_FLIGHT = 128
+export const GATEWAY_OTEL_FANOUT_FAIL_THRESHOLD = 5
+export const GATEWAY_OTEL_FANOUT_OPEN_MS = 30_000
+const GATEWAY_OTEL_PAYLOAD_REFUSED_STATUSES = new Set([400, 413, 415, 422, 431])
+
+export class GatewayTelemetryFanout {
+  private readonly states = new Map<
+    GatewayTelemetryDestination,
+    CollectorState
+  >()
+  private readonly fetchImpl: GatewayFetchImpl
+  private readonly warn: (msg: string) => void
+  private readonly now: () => number
+  private readonly timeoutMs: number
+
+  constructor(opts?: {
+    fetchImpl?: GatewayFetchImpl
+    warn?: (msg: string) => void
+    now?: () => number
+    timeoutMs?: number
+  }) {
+    this.fetchImpl = opts?.fetchImpl ?? fetch
+    this.warn = opts?.warn ?? (() => {})
+    this.now = opts?.now ?? (() => Date.now())
+    this.timeoutMs = opts?.timeoutMs ?? 10_000
+  }
+
+  getBreakerState(
+    dest: GatewayTelemetryDestination,
+    signalPath: string,
+  ): SignalBreakerState | undefined {
+    return this.states.get(dest)?.breakers.get(signalPath)
+  }
+
+  async fanout(
+    signalPath: GatewayTelemetrySignalPath,
+    body: Uint8Array | Buffer,
+    contentType: string,
+    contentEncoding: string | undefined,
+    destinations: readonly GatewayTelemetryDestination[],
+  ): Promise<void> {
+    const signalKey =
+      signalPath === '/v1/metrics'
+        ? 'metrics'
+        : signalPath === '/v1/logs'
+          ? 'logs'
+          : 'traces'
+    await Promise.all(
+      destinations.map(async dest => {
+        if (!dest[signalKey]) return
+        const targetUrl = `${dest.url.replace(/\/$/, '')}${signalPath}`
+        let state = this.states.get(dest)
+        if (!state) {
+          state = { inFlight: 0, dropped: 0, refused: 0, breakers: new Map() }
+          this.states.set(dest, state)
+        }
+        let breaker = state.breakers.get(signalPath)
+        if (!breaker) {
+          breaker = { fails: 0, openUntil: 0, probing: false }
+          state.breakers.set(signalPath, breaker)
+        }
+        if (breaker.probing || breaker.openUntil > this.now()) return
+        if (state.inFlight >= GATEWAY_OTEL_FANOUT_MAX_IN_FLIGHT) {
+          if (state.dropped++ % 100 === 0) {
+            this.warn(
+              `otel fanout saturated (${state.inFlight} in flight to ${dest.url}); dropping`,
+            )
+          }
+          return
+        }
+        const isProbe = breaker.fails >= GATEWAY_OTEL_FANOUT_FAIL_THRESHOLD
+        breaker.probing = isProbe
+        state.inFlight++
+        try {
+          const headers: Record<string, string> = {
+            'Content-Type': contentType,
+            ...(contentEncoding ? { 'Content-Encoding': contentEncoding } : {}),
+            ...dest.headers,
+          }
+          const resp = await this.fetchImpl(targetUrl, {
+            method: 'POST',
+            body:
+              body.byteLength > 0
+                ? new Uint8Array(
+                    body.buffer as ArrayBuffer,
+                    body.byteOffset,
+                    body.byteLength,
+                  )
+                : undefined,
+            headers,
+            redirect: 'manual',
+            signal: AbortSignal.timeout(this.timeoutMs),
+          })
+          await resp.body?.cancel().catch(() => {})
+          if (GATEWAY_OTEL_PAYLOAD_REFUSED_STATUSES.has(resp.status)) {
+            if (state.refused++ % 100 === 0) {
+              this.warn(
+                `otel dest ${targetUrl} refused an export's payload: ${resp.status} ${resp.statusText} (not counted as a dest failure)`,
+              )
+            }
+            return
+          }
+          if (!resp.ok) {
+            throw new Error(`${resp.status} ${resp.statusText}`)
+          }
+          breaker.fails = 0
+          breaker.openUntil = 0
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          if (++breaker.fails < GATEWAY_OTEL_FANOUT_FAIL_THRESHOLD) {
+            this.warn(`otel forward to ${targetUrl} failed: ${msg}`)
+          } else if (breaker.openUntil <= this.now()) {
+            breaker.openUntil = this.now() + GATEWAY_OTEL_FANOUT_OPEN_MS
+            this.warn(
+              `otel dest ${targetUrl} tripped; skipping 30s (last failure: ${msg})`,
+            )
+          }
+        } finally {
+          state.inFlight--
+          if (isProbe) breaker.probing = false
+        }
+      }),
+    )
+  }
+}
+
+/**
+ * Official 2.1.334 #544: rate-limits repeated gateway outage warnings
+ * (e.g., Postgres or upstream down) per key so logs stay readable.
+ */
+export class GatewayLogThrottler {
+  private readonly lastEmitted = new Map<string, number>()
+  private readonly suppressedCounts = new Map<string, number>()
+  private readonly intervalMs: number
+  private readonly now: () => number
+
+  constructor(intervalMs = 60_000, now: () => number = () => Date.now()) {
+    this.intervalMs = intervalMs
+    this.now = now
+  }
+
+  shouldEmit(key: string): { emit: boolean; suppressed: number } {
+    const t = this.now()
+    const prev = this.lastEmitted.get(key)
+    if (prev !== undefined && t - prev < this.intervalMs) {
+      this.suppressedCounts.set(key, (this.suppressedCounts.get(key) ?? 0) + 1)
+      return { emit: false, suppressed: this.suppressedCounts.get(key)! }
+    }
+    const suppressed = this.suppressedCounts.get(key) ?? 0
+    this.lastEmitted.set(key, t)
+    this.suppressedCounts.set(key, 0)
+    return { emit: true, suppressed }
+  }
+}
+
+/**
+ * Official 2.1.334 #544: audit row for a refused gateway request, including
+ * the requested `model` whenever present in the request body.
+ */
+export type GatewayRefusedAuditRow = {
+  event: 'request.refused'
+  request_id: string
+  status: number
+  reason: string
+  path: string
+  model?: string
+}
+
+export function extractRequestedModelFromBody(
+  body: Buffer | undefined,
+): string | undefined {
+  if (!body || body.byteLength === 0) return undefined
+  try {
+    const parsed = JSON.parse(body.toString('utf8')) as unknown
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as { model?: unknown }).model === 'string' &&
+      (parsed as { model: string }).model.trim() !== ''
+    ) {
+      return (parsed as { model: string }).model.trim()
+    }
+  } catch {
+    // non-JSON body
+  }
+  return undefined
+}
+
+export function buildGatewayRefusedAuditRow(params: {
+  requestId: string
+  status: number
+  reason: string
+  path: string
+  model?: string
+}): GatewayRefusedAuditRow {
+  return {
+    event: 'request.refused',
+    request_id: params.requestId,
+    status: params.status,
+    reason: params.reason,
+    path: params.path,
+    ...(params.model ? { model: params.model } : {}),
+  }
+}
 
 export type GatewayServerStats = {
   requests: number
@@ -949,9 +1437,27 @@ export type GatewayFetchImpl = (
 
 export async function startGatewayServer(
   config: GatewayConfig,
-  opts?: { fetchImpl?: GatewayFetchImpl; maxRequestBodyBytes?: number },
+  opts?: {
+    fetchImpl?: GatewayFetchImpl
+    maxRequestBodyBytes?: number
+    warn?: (msg: string) => void
+    onAuditRow?: (row: GatewayRefusedAuditRow) => void
+  },
 ): Promise<GatewayServerHandle> {
+  // Official 2.1.334 #426: validate managed policies before opening sockets or
+  // connecting to Postgres so bad managed policies fail fast at boot.
+  if (config.managed?.policies !== undefined) {
+    assertValidGatewayManagedPolicies(config.managed.policies)
+  }
+
   const fetchImpl = opts?.fetchImpl ?? fetch
+  const warnLog = opts?.warn ?? (() => {})
+  const logThrottler = new GatewayLogThrottler()
+  const telemetryFanout = new GatewayTelemetryFanout({
+    fetchImpl,
+    warn: warnLog,
+    timeoutMs: config.telemetry?.timeout_ms ?? 10_000,
+  })
   const maxRequestBodyBytes =
     opts?.maxRequestBodyBytes ?? MAX_REQUEST_BODY_BYTES
   const startedAt = Date.now()
@@ -1106,9 +1612,17 @@ export async function startGatewayServer(
           }
         }
 
-        // Static model catalog when configured.
-        if (method === 'GET' && pathname === '/v1/models' && config.models) {
-          sendJson(res, 200, { data: config.models })
+        // Static / built-in model catalog (#103: Sonnet 5.5 is 2nd built-in model).
+        if (
+          method === 'GET' &&
+          pathname === '/v1/models' &&
+          (config.models || config.auto_include_builtin_models !== false)
+        ) {
+          const modelList = resolveGatewayBuiltinModelList({
+            configuredModels: config.models,
+            autoIncludeBuiltinModels: config.auto_include_builtin_models,
+          })
+          sendJson(res, 200, { data: modelList })
           return
         }
 
@@ -1122,6 +1636,29 @@ export async function startGatewayServer(
               res.writeHead(204)
               res.end()
             }
+            return
+          }
+
+          // Official 2.1.334 #445: array forward_to fans out asynchronously
+          // with per-collector/per-signal breakers and responds 200 immediately
+          // so a failing collector never blocks other collectors or model requests.
+          if (Array.isArray(forwardTo)) {
+            const contentType =
+              typeof req.headers['content-type'] === 'string'
+                ? req.headers['content-type']
+                : 'application/x-protobuf'
+            const contentEncoding =
+              typeof req.headers['content-encoding'] === 'string'
+                ? req.headers['content-encoding']
+                : undefined
+            void telemetryFanout.fanout(
+              pathname as GatewayTelemetrySignalPath,
+              body,
+              contentType,
+              contentEncoding,
+              forwardTo,
+            )
+            sendJson(res, 200, {})
             return
           }
 
@@ -1198,6 +1735,7 @@ export async function startGatewayServer(
           const body = hasBody
             ? await readRequestBody(req, maxRequestBodyBytes)
             : undefined
+          const requestedModel = extractRequestedModelFromBody(body)
           const targetUrl = joinUrlPath(
             upstream.url,
             pathname,
@@ -1221,15 +1759,60 @@ export async function startGatewayServer(
               redirect: 'manual',
               signal: upstreamSignal.signal,
             })
+            if (upstreamRes.status >= 400) {
+              opts?.onAuditRow?.(
+                buildGatewayRefusedAuditRow({
+                  requestId:
+                    typeof req.headers['x-request-id'] === 'string'
+                      ? req.headers['x-request-id']
+                      : `gw-${requests}`,
+                  status: upstreamRes.status,
+                  reason: `upstream_${upstreamRes.status}`,
+                  path: pathname,
+                  model: requestedModel,
+                }),
+              )
+            }
             await writeFetchResponse(res, upstreamRes)
           } catch (err) {
+            // Official 2.1.334 #544: emit NO warning when client disconnected
+            // before the reply started; throttle repeated upstream-down warnings.
+            if (!upstreamSignal.clientAborted()) {
+              const throttle = logThrottler.shouldEmit(
+                `upstream:${upstream.url}`,
+              )
+              if (throttle.emit) {
+                warnLog(
+                  `upstream failed (${upstream.url}): ${err instanceof Error ? err.message : String(err)}${throttle.suppressed > 0 ? ` (${throttle.suppressed} similar suppressed)` : ''}`,
+                )
+              }
+              opts?.onAuditRow?.(
+                buildGatewayRefusedAuditRow({
+                  requestId:
+                    typeof req.headers['x-request-id'] === 'string'
+                      ? req.headers['x-request-id']
+                      : `gw-${requests}`,
+                  status: 502,
+                  reason: 'upstream_failed',
+                  path: pathname,
+                  model: requestedModel,
+                }),
+              )
+            }
             if (!res.headersSent && !upstreamSignal.clientAborted()) {
-              sendJson(res, 502, {
-                error: {
-                  type: 'bad_gateway',
-                  message: `Anthropic upstream proxy failed: ${err instanceof Error ? err.message : String(err)}`,
+              sendJson(
+                res,
+                502,
+                {
+                  error: {
+                    type: 'bad_gateway',
+                    message: `Anthropic upstream proxy failed: ${err instanceof Error ? err.message : String(err)}`,
+                  },
                 },
-              })
+                requestedModel
+                  ? { 'x-gateway-model': requestedModel }
+                  : undefined,
+              )
             } else if (!res.writableEnded && !res.destroyed) {
               try {
                 res.destroy()

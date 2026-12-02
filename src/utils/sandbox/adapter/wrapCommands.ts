@@ -9,9 +9,23 @@
 
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime'
 import { SandboxManager as BaseSandboxManager } from '@anthropic-ai/sandbox-runtime'
-import { existsSync, readdirSync, realpathSync } from 'fs'
-import { homedir } from 'os'
-import { win32 as win32Path } from 'path'
+import { createHash } from 'crypto'
+import {
+  constants as fsConstants,
+  existsSync,
+  readdirSync,
+  realpathSync,
+} from 'fs'
+import {
+  access as fsAccess,
+  mkdir as fsMkdir,
+  readFile as fsReadFile,
+  unlink as fsUnlink,
+  writeFile as fsWriteFile,
+} from 'fs/promises'
+import { homedir, tmpdir } from 'os'
+import { join as joinPath, win32 as win32Path } from 'path'
+import { rootCertificates } from 'tls'
 import {
   getAdditionalDirectoriesForClaudeMd,
   getOriginalCwd,
@@ -45,7 +59,12 @@ import {
   convertToSandboxRuntimeConfig,
   resolveTrustedSandboxSettings,
 } from './configConversion.js'
-import { SRT_ALLOW_NESTED_USERNS_ENV } from './constants.js'
+import {
+  MACOS_SYSTEM_CA_BUNDLE_PATH,
+  MACOS_SYSTEM_GITCONFIG_PATH,
+  SANDBOX_COMMAND_CA_SAFE_PATH_RE,
+  SRT_ALLOW_NESTED_USERNS_ENV,
+} from './constants.js'
 import { isSandboxingEnabled } from './diagnostics.js'
 import { snapshotGitDirBeforeSandboxWrap } from './gitDirGuard.js'
 import { hasMultipleStartedSandboxHosts } from './hostState.js'
@@ -1231,4 +1250,189 @@ export async function wrapWithSandbox(
     return applyLinuxNestedUsernsEnv(fixed, allowNested)
   }
   return wrapped
+}
+
+/**
+ * Official 2.1.334 #441 (`cPn` / `mzr` in `chunk-gd6s5pqh.js`):
+ * On macOS, when a corporate CA is trusted through the macOS keychain or
+ * `NODE_EXTRA_CA_CERTS`, write a merged PEM CA file and a companion gitconfig
+ * (`[http] sslCAInfo = ...` + `[include]` preserving system gitconfig) so
+ * sandboxed `git` commands trust those corporate CAs without needing
+ * `GIT_SSL_CAINFO` to be manually set.
+ */
+export type SandboxCommandCaFile = {
+  path: string
+  gitConfigPath: string
+  gitConfigIncludes: string[]
+  privateCertCount: number
+  totalCertCount: number
+}
+
+const PEM_CERT_BLOCK_RE =
+  /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g
+
+function extractPemCertificates(raw: string): string[] {
+  const matches = raw.match(PEM_CERT_BLOCK_RE)
+  return matches ? matches.map(m => m.trim()) : []
+}
+
+function normalizePemFingerprint(pem: string): string {
+  return pem.replace(/\s+/g, '')
+}
+
+function escapeGitConfigString(value: string): string {
+  return value.replace(/[\\"]/g, '\\$&')
+}
+
+export async function buildMacOsSandboxCommandCaFile(opts: {
+  extraCaPemBlocks: readonly string[]
+  platform?: string
+  systemCaPath?: string
+  systemGitConfigPath?: string
+  outputDir?: string
+}): Promise<SandboxCommandCaFile | undefined> {
+  const plat = opts.platform ?? getPlatform()
+  if (plat !== 'macos') return undefined
+
+  const systemCaPath = opts.systemCaPath ?? MACOS_SYSTEM_CA_BUNDLE_PATH
+  const systemGitConfigPath =
+    opts.systemGitConfigPath ?? MACOS_SYSTEM_GITCONFIG_PATH
+
+  let systemPemRaw = ''
+  try {
+    systemPemRaw = await fsReadFile(systemCaPath, 'utf8')
+  } catch {
+    // system CA bundle absent or unreadable
+  }
+
+  const systemFingerprints = new Set(
+    extractPemCertificates(systemPemRaw).map(normalizePemFingerprint),
+  )
+  const nodeRootFingerprints = new Set(
+    rootCertificates.map(normalizePemFingerprint),
+  )
+
+  const extraCerts: string[] = []
+  for (const block of opts.extraCaPemBlocks) {
+    extraCerts.push(...extractPemCertificates(block))
+  }
+  const nodeExtraCaPath = process.env.NODE_EXTRA_CA_CERTS?.trim()
+  if (nodeExtraCaPath) {
+    try {
+      const nodeExtraRaw = await fsReadFile(nodeExtraCaPath, 'utf8')
+      extraCerts.push(...extractPemCertificates(nodeExtraRaw))
+    } catch {
+      // ignore unreadable NODE_EXTRA_CA_CERTS
+    }
+  }
+
+  const seen = new Set<string>()
+  const mergedCerts: string[] = []
+  let privateCertCount = 0
+
+  for (const cert of [...extractPemCertificates(systemPemRaw), ...extraCerts]) {
+    const fp = normalizePemFingerprint(cert)
+    if (seen.has(fp)) continue
+    seen.add(fp)
+    mergedCerts.push(cert)
+    if (!systemFingerprints.has(fp) && !nodeRootFingerprints.has(fp)) {
+      privateCertCount++
+    }
+  }
+
+  if (privateCertCount === 0) {
+    logForDebugging(
+      '[sandbox] Claude Code trusts no private certificate, so sandboxed commands get no CA file',
+    )
+    return undefined
+  }
+
+  const outputDir = opts.outputDir ?? joinPath(tmpdir(), 'claude-sandbox-ca')
+  await fsMkdir(outputDir, { recursive: true, mode: 0o700 })
+
+  const caBundleContent = `${mergedCerts.join('\n')}\n`
+  const caHash = createHash('sha256')
+    .update(caBundleContent)
+    .digest('hex')
+    .slice(0, 16)
+  const caPath = joinPath(outputDir, `command-ca-${caHash}.pem`)
+
+  const hasSystemGitConfig = await fsAccess(
+    systemGitConfigPath,
+    fsConstants.R_OK,
+  ).then(
+    () => true,
+    () => false,
+  )
+  const gitConfigIncludes = hasSystemGitConfig ? [systemGitConfigPath] : []
+  const includePaths = [
+    '%(prefix)/share/git-core/gitconfig',
+    ...gitConfigIncludes,
+    '%(prefix)/etc/gitconfig',
+    '%(prefix)/../../../Cellar/git/../../etc/gitconfig',
+  ]
+  const gitConfigContent = [
+    '[http]',
+    `\tsslCAInfo = "${escapeGitConfigString(caPath)}"`,
+    '[include]',
+    ...includePaths.map(p => `\tpath = "${escapeGitConfigString(p)}"`),
+    '',
+  ].join('\n')
+  const gitHash = createHash('sha256')
+    .update(gitConfigContent)
+    .digest('hex')
+    .slice(0, 16)
+  const gitConfigPath = joinPath(outputDir, `command-git-${gitHash}.gitconfig`)
+
+  try {
+    await fsWriteFile(caPath, caBundleContent, {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+    await fsWriteFile(gitConfigPath, gitConfigContent, {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+  } catch (err) {
+    await Promise.all([
+      fsUnlink(caPath).catch(() => {}),
+      fsUnlink(gitConfigPath).catch(() => {}),
+    ])
+    throw err
+  }
+
+  return {
+    path: caPath,
+    gitConfigPath,
+    gitConfigIncludes,
+    privateCertCount,
+    totalCertCount: mergedCerts.length,
+  }
+}
+
+/**
+ * Official 2.1.334 #441 (`chunk-gd6s5pqh.js @5345286`):
+ * Build the POSIX shell prelude that exports `GIT_CONFIG_SYSTEM` pointing to
+ * the merged corporate CA gitconfig when neither `GIT_SSL_CAINFO`,
+ * `GIT_CONFIG_SYSTEM`, nor `GIT_CONFIG_NOSYSTEM` is already set by the user.
+ */
+export function buildSandboxGitCaShellPrelude(
+  commandCaFile: Pick<
+    SandboxCommandCaFile,
+    'path' | 'gitConfigPath' | 'gitConfigIncludes'
+  >,
+): string | null {
+  const { path: caPath, gitConfigPath, gitConfigIncludes } = commandCaFile
+  const checkPaths = [gitConfigPath, ...gitConfigIncludes]
+  if (
+    ![caPath, ...checkPaths].every(p => SANDBOX_COMMAND_CA_SAFE_PATH_RE.test(p))
+  ) {
+    logForDebugging(
+      `[sandbox] the shell would take a path apart, so this command's git is not told of the CA file: ${[caPath, ...checkPaths].join(', ')}`,
+      { level: 'warn' },
+    )
+    return null
+  }
+  const readableChecks = checkPaths.map(p => `[ ! -r ${p} ] || `).join('')
+  return `if [ -O ${caPath} ] && [ -r ${caPath} ]; then [ -n "\${GIT_SSL_CAINFO+x}\${GIT_CONFIG_SYSTEM+x}\${GIT_CONFIG_NOSYSTEM+x}" ] || [ ! -O ${gitConfigPath} ] || ${readableChecks}export GIT_CONFIG_SYSTEM=${gitConfigPath}; :; fi`
 }

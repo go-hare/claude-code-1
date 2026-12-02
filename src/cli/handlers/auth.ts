@@ -1,5 +1,6 @@
 /* eslint-disable custom-rules/no-process-exit -- CLI subcommand handler intentionally exits */
 
+import { join, resolve as resolvePath } from 'path'
 import { createInterface, type Interface as ReadlineInterface } from 'readline'
 import { getSSLErrorHint } from '@ant/model-provider'
 import { logEvent } from '../../services/analytics/index.js'
@@ -22,16 +23,29 @@ import {
   validateForceLoginOrg,
   waitForHeldOAuthRefresh,
 } from '../../utils/auth.js'
-import { installOAuthTokens } from '../../utils/auth/installOAuthTokens.js'
+import {
+  type InstallOAuthTokensStorageOutcome,
+  installOAuthTokens,
+} from '../../utils/auth/installOAuthTokens.js'
 import { saveGlobalConfig } from '../../utils/config.js'
-import { isRunningOnHomespace } from '../../utils/envUtils.js'
+import { logForDebugging } from '../../utils/debug.js'
+import {
+  getClaudeConfigHomeDir,
+  isRunningOnHomespace,
+} from '../../utils/envUtils.js'
 import { errorMessage } from '../../utils/errors.js'
 import { oauthLoginOrgUUIDHint } from '../../utils/forceLoginOrg.js'
 import { logError } from '../../utils/log.js'
 import { performLogout } from '../../utils/logoutCore.js'
 import { getAPIProvider } from '../../utils/model/providers.js'
+import { getSecureStorage } from '../../utils/secureStorage/index.js'
+import { SECURE_STORAGE_READ_FAILED } from '../../utils/secureStorage/types.js'
 import { logOTelAuthEvent } from '../../utils/sessionSlots.js'
-import { getInitialSettings } from '../../utils/settings/settings.js'
+import { getProjectsDir } from '../../utils/sessionStoragePortable.js'
+import {
+  getInitialSettings,
+  getSettingsForSource,
+} from '../../utils/settings/settings.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import {
   buildAccountProperties,
@@ -50,6 +64,177 @@ import {
 import { formatRevokeUnconfirmedMessage } from './designOauth.js'
 
 export { installOAuthTokens }
+
+const COULD_NOT_CONFIRM_SAVED_PREFIX =
+  "Couldn't confirm that your login was saved"
+const CREDENTIALS_FILE_NAME = '.credentials.json'
+const CREDENTIALS_LOCK_FILE_NAME = '.credentials.json.lock'
+
+/**
+ * Official 2.1.332 #9 (`U` in `chunk-1cv79nx8.js`): error thrown when
+ * `claude auth login` cannot persist a claude.ai login to disk/keychain.
+ */
+export class LoginNotSavedError extends Error {
+  readonly shortMessage = 'Login not saved'
+  constructor(detail: string, prefix = "Couldn't save your login") {
+    super(`${prefix}. ${detail}, then log in again.`)
+    this.name = 'LoginNotSavedError'
+  }
+}
+
+/**
+ * Official 2.1.332 #9 (`ie` in `chunk-1cv79nx8.js`): verify that a claude.ai
+ * login was saved (or can be read back from credential storage). If not, throw
+ * `LoginNotSavedError` explaining what to check (leftover lock file, full disk,
+ * locked macOS keychain, or permissions) so `claude auth login` exits 1 instead
+ * of printing `Login successful.`.
+ */
+export async function verifyOAuthLoginSaved(
+  storage: InstallOAuthTokensStorageOutcome | undefined,
+  opts?: {
+    configDir?: string
+    rawConfigDirEnv?: string
+    storageBackendName?: string
+    readBack?: () => Promise<
+      { claudeAiOauth?: { accessToken?: string } } | null | symbol
+    >
+  },
+): Promise<void> {
+  if (storage?.success !== false || storage.fault?.landed) return
+
+  let readBackAccessible = false
+  try {
+    const store = getSecureStorage()
+    const readVal = opts?.readBack
+      ? await opts.readBack()
+      : await (store.readAsyncStrict?.(undefined, {
+          inaccessibleAs: 'failureIfTransient',
+        }) ?? store.readAsync())
+    readBackAccessible = readVal !== SECURE_STORAGE_READ_FAILED
+    const landedAccessToken =
+      readVal !== SECURE_STORAGE_READ_FAILED &&
+      readVal &&
+      typeof readVal === 'object'
+        ? (readVal as { claudeAiOauth?: { accessToken?: string } })
+            .claudeAiOauth?.accessToken
+        : undefined
+    if (
+      landedAccessToken &&
+      landedAccessToken === storage.landedToken?.accessToken
+    ) {
+      return
+    }
+  } catch (err) {
+    logForDebugging(`Read-back of the login threw (${errorMessage(err)})`, {
+      level: 'error',
+    })
+  }
+
+  const fault = storage.fault
+  const prefix =
+    fault?.at === 'file' && !readBackAccessible
+      ? COULD_NOT_CONFIRM_SAVED_PREFIX
+      : undefined
+  const code = fault?.code
+  const backendName = opts?.storageBackendName ?? getSecureStorage().name
+  const isKeychain =
+    backendName.toLowerCase().includes('keychain') ||
+    (process.platform === 'darwin' && fault?.at === 'keychain')
+
+  if (fault === undefined || code === undefined) {
+    if (storage.transient && isKeychain) {
+      throw new LoginNotSavedError(
+        "If your Mac's keychain is locked, unlock it (for example, run `security unlock-keychain`). Make sure Claude Code can write to its config directory (~/.claude by default) and its credential store",
+        COULD_NOT_CONFIRM_SAVED_PREFIX,
+      )
+    }
+    throw new LoginNotSavedError(
+      'Make sure Claude Code can write to its config directory (~/.claude by default) and its credential store',
+      prefix,
+    )
+  }
+
+  const rawEnv =
+    opts?.rawConfigDirEnv !== undefined
+      ? opts.rawConfigDirEnv
+      : process.env.CLAUDE_CONFIG_DIR
+  if (rawEnv !== undefined && rawEnv.trim() === '') {
+    throw new LoginNotSavedError(
+      'CLAUDE_CONFIG_DIR is set but empty. Unset it or set it to a folder you can write to',
+    )
+  }
+  const configDir = opts?.configDir ?? getClaudeConfigHomeDir()
+
+  if (code === 'ENOSPC' || code === 'EDQUOT') {
+    throw new LoginNotSavedError(
+      `${code === 'EDQUOT' ? 'Your quota on the disk' : 'The disk'} that holds ${configDir} is full (${code}). Free up space`,
+      prefix,
+    )
+  }
+  if (fault.at === 'lock') {
+    throw new LoginNotSavedError(
+      `${join(configDir, CREDENTIALS_LOCK_FILE_NAME)} is blocking the save (${code}). ${
+        code === 'ELOCKED'
+          ? 'Try again in a minute. If it keeps happening, stop Claude Code everywhere it uses your config directory (other sessions, background agents, editors, the desktop app, and other computers) and delete the lock'
+          : 'Delete it'
+      }`,
+    )
+  }
+  const isPermissionOrDirError =
+    code === 'EACCES' ||
+    code === 'EPERM' ||
+    code === 'EROFS' ||
+    code === 'EISDIR'
+  throw new LoginNotSavedError(
+    `Claude Code can't write to ${fault.at === 'file' ? join(configDir, CREDENTIALS_FILE_NAME) : configDir} (${code}). ${
+      isPermissionOrDirError
+        ? `Make sure it's a ${fault.at} you own and can write to, and that nothing else blocks it (a sandbox, security software, another program, a read-only or immutable flag, or its drive)`
+        : "Check the drive it's on and that no other program has it open"
+    }`,
+    prefix,
+  )
+}
+
+/**
+ * Official 2.1.334 #506 (`h1` in `chunk-4vf2v4ms.js`): escape invisible format /
+ * bidi-control / unassigned / private-use / C1 control characters in serialized
+ * JSON output without touching RTL scripts (Hebrew, Arabic) and without running
+ * Ink's terminal bidi reorderer that reversed Hebrew/Arabic folder names.
+ */
+const JSON_UNSAFE_FORMAT_CHAR_RE =
+  /[\p{Cf}\p{Co}\p{Cn}\u2028\u2029\u007F-\u009F\u2800]/gu
+
+export function escapeJsonFormatChars(json: string): string {
+  return json.replace(JSON_UNSAFE_FORMAT_CHAR_RE, match =>
+    Array.from(
+      { length: match.length },
+      (_, idx) => `\\u${match.charCodeAt(idx).toString(16).padStart(4, '0')}`,
+    ).join(''),
+  )
+}
+
+export function formatAuthStatusJson(
+  output: Record<string, string | boolean | string[] | null>,
+): string {
+  return escapeJsonFormatChars(jsonStringify(output, null, 2))
+}
+
+function resolveStatusProjectsDirectory(): string | null {
+  const activeConfigDir = resolvePath(getClaudeConfigHomeDir())
+  for (const source of ['projectSettings', 'localSettings'] as const) {
+    const env = getSettingsForSource(source)?.env ?? {}
+    for (const [k, v] of Object.entries(env)) {
+      if (
+        k === 'CLAUDE_CONFIG_DIR' &&
+        typeof v === 'string' &&
+        resolvePath(v) !== activeConfigDir
+      ) {
+        return null
+      }
+    }
+  }
+  return getProjectsDir()
+}
 
 /**
  * Official 2.1.326 (#64) `V`: parse a manually pasted OAuth authorization code
@@ -245,7 +430,7 @@ export async function authLogin({
       logEvent('tengu_login_from_refresh_token', {})
 
       const tokens = await refreshOAuthToken(envRefreshToken, { scopes })
-      await installOAuthTokens(tokens)
+      const installResult = await installOAuthTokens(tokens)
 
       const orgResult = await validateForceLoginOrg()
       if (!orgResult.valid) {
@@ -254,6 +439,9 @@ export async function authLogin({
         )
         process.exit(1)
       }
+
+      // Official 2.1.332 #9: verify login was actually persisted before reporting success.
+      await verifyOAuthLoginSaved(installResult.storage)
 
       // Mark onboarding complete — interactive paths handle this via
       // the Onboarding component, but the env var path skips it.
@@ -312,7 +500,7 @@ export async function authLogin({
     closeManualCodePrompt?.()
     closeManualCodePrompt = undefined
 
-    await installOAuthTokens(result)
+    const installResult = await installOAuthTokens(result)
 
     const orgResult = await validateForceLoginOrg()
     if (!orgResult.valid) {
@@ -321,6 +509,9 @@ export async function authLogin({
       )
       process.exit(1)
     }
+
+    // Official 2.1.332 #9: verify login was actually persisted before reporting success.
+    await verifyOAuthLoginSaved(installResult.storage)
 
     logEvent('tengu_oauth_success', { loginWithClaudeAi })
 
@@ -424,6 +615,8 @@ export async function authStatus(opts: {
       loggedIn,
       authMethod,
       apiProvider,
+      projectsDirectory: resolveStatusProjectsDirectory(),
+      configDirectory: getClaudeConfigHomeDir(),
       loginExpiresAt:
         getCredentialExpiresAtField().credential_expires_at ?? null,
     }
@@ -441,7 +634,9 @@ export async function authStatus(opts: {
       output.subscriptionType = subscriptionType ?? null
     }
 
-    process.stdout.write(jsonStringify(output, null, 2) + '\n')
+    // Official 2.1.334 #506: write escaped JSON directly to stdout (bypassing
+    // Ink's bidi reorderer) so Hebrew and Arabic folder names are never reversed.
+    process.stdout.write(formatAuthStatusJson(output) + '\n')
   }
   await Promise.all([
     waitForHeldOAuthRefresh(getOAuthRefreshExitWaitMs(true)),

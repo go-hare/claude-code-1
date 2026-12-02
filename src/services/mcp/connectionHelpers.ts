@@ -23,6 +23,8 @@ import {
 import { logMCPDebug, logMCPError } from '../../utils/log.js'
 import { HostSlot, getBootstrapSessionHost } from '../../utils/sessionRoot.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
+import { logOTelEvent } from '../../utils/telemetry/events.js'
+import { isToolDetailsLoggingEnabled } from '../analytics/metadata.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -711,6 +713,91 @@ export function wrapRemoteMcpFetch(
     fetch = wrapCliOwnedFetch(fetch as never, serverRef) as FetchLike
   }
   return fetch
+}
+
+const BUILTIN_ACCOUNT_GATED_MCP_SERVERS = new Set([
+  'claude-artifacts',
+  'artifacts',
+  'remote-devices',
+])
+
+export const BUILTIN_MCP_NOT_AVAILABLE_ERROR =
+  'Not available for this account right now'
+
+/**
+ * Official 2.1.332 #70 (`cae` / `uae` in `chunk-dtyscqef.js` & `chunk-qr1speva.js`):
+ * Returns true when a built-in account-gated MCP server (e.g. `claude-artifacts`
+ * returning HTTP 404 or `remote-devices` returning HTTP 410) isn't turned on
+ * for the account. Such expected account-gated misses must not emit a failed
+ * OpenTelemetry `mcp_server_connection` event at startup.
+ */
+export function isBuiltinMcpServerDisabledForAccount(candidate: {
+  name: string
+  type?: string
+  errorCode?: string
+  config?: ScopedMcpServerConfig
+}): boolean {
+  if (candidate.type && candidate.type !== 'failed') return false
+  if (!BUILTIN_ACCOUNT_GATED_MCP_SERVERS.has(candidate.name)) return false
+  const code = candidate.errorCode
+  if (
+    (candidate.name === 'claude-artifacts' || candidate.name === 'artifacts') &&
+    (code === '404' || code === 'ENDPOINT_NOT_FOUND')
+  ) {
+    return (
+      candidate.config?.scope === 'dynamic' ||
+      candidate.config?.scope === 'claudeai' ||
+      candidate.config?.type === 'http' ||
+      candidate.config?.type === 'claudeai-proxy'
+    )
+  }
+  if (candidate.name === 'remote-devices' && code === '410') {
+    return candidate.config?.scope === 'dynamic'
+  }
+  return false
+}
+
+/**
+ * Official 2.1.332 #70 (`$i` in `chunk-qr1speva.js`): emit an OpenTelemetry
+ * `mcp_server_connection` event unless the server is a built-in server that
+ * isn't turned on for the account.
+ */
+export function emitMcpServerConnectionOtelEvent(
+  name: string,
+  serverRef: ScopedMcpServerConfig,
+  details: {
+    status: 'connected' | 'disconnected' | 'failed'
+    durationMs: number
+    errorCode?: string
+    error?: string
+  },
+): boolean {
+  if (
+    details.status === 'failed' &&
+    isBuiltinMcpServerDisabledForAccount({
+      name,
+      type: 'failed',
+      errorCode: details.errorCode,
+      config: serverRef,
+    })
+  ) {
+    return false
+  }
+  const includeDetails = isToolDetailsLoggingEnabled()
+  void logOTelEvent('mcp_server_connection', {
+    status: details.status,
+    transport_type: serverRef.type ?? 'stdio',
+    server_scope: serverRef.scope,
+    duration_ms: String(Math.round(details.durationMs)),
+    ...(details.errorCode ? { error_code: String(details.errorCode) } : {}),
+    ...(includeDetails
+      ? {
+          server_name: name,
+          ...(details.error ? { error: details.error } : {}),
+        }
+      : {}),
+  })
+  return true
 }
 
 export function connectAuthRejectedResult(

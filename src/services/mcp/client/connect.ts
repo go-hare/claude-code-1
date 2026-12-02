@@ -87,7 +87,10 @@ import {
   isTerminalConnectionError,
 } from '../clientHelpers.js'
 import {
+  BUILTIN_MCP_NOT_AVAILABLE_ERROR,
   connectAuthRejectedResult,
+  emitMcpServerConnectionOtelEvent,
+  isBuiltinMcpServerDisabledForAccount,
   getConnectionTimeoutMs,
   getServerCacheKey,
   handleRemoteAuthFailure,
@@ -1262,6 +1265,10 @@ export async function connectToServerImpl(
     hostState.liveMcpClients.add(client)
 
     const connectionDurationMs = Date.now() - connectStartTime
+    emitMcpServerConnectionOtelEvent(name, serverRef, {
+      status: 'connected',
+      durationMs: connectionDurationMs,
+    })
     logEvent('tengu_mcp_server_connection_succeeded', {
       connectionDurationMs,
       transportType: (serverRef.type ??
@@ -1386,6 +1393,19 @@ export async function connectToServerImpl(
       const origin = getMcpServerUrlOrigin(serverRef) ?? '(unparseable url)'
       errorText = `MCP endpoint not found at ${origin}. Check the URL in your MCP config.`
     }
+    // Official 2.1.332 #70 (`cae` in `chunk-qr1speva.js`): built-in servers
+    // that aren't turned on for the account return early without emitting a
+    // failed OpenTelemetry `mcp_server_connection` event.
+    const accountGatedResult = {
+      name,
+      type: 'failed' as const,
+      config: serverRef,
+      error: BUILTIN_MCP_NOT_AVAILABLE_ERROR,
+      ...(errorCode !== undefined ? { errorCode } : {}),
+    }
+    if (isBuiltinMcpServerDisabledForAccount(accountGatedResult)) {
+      return accountGatedResult
+    }
     if (
       (serverRef.type === undefined || serverRef.type === 'stdio') &&
       capturedStartupStderr &&
@@ -1395,6 +1415,12 @@ export async function connectToServerImpl(
         ? `${errorText}\n${capturedStartupStderr}`
         : capturedStartupStderr
     }
+    emitMcpServerConnectionOtelEvent(name, serverRef, {
+      status: 'failed',
+      durationMs: connectionDurationMs,
+      errorCode,
+      error: errorText,
+    })
     return {
       name,
       type: 'failed' as const,

@@ -265,15 +265,27 @@ export function isInProtectedNamespace(): boolean {
  * (e.g., 'claude-opus-4-1' before 'claude-opus-4').
  */
 const VERTEX_REGION_OVERRIDES: ReadonlyArray<[string, string]> = [
-  ['claude-haiku-4-5', 'VERTEX_REGION_CLAUDE_HAIKU_4_5'],
-  ['claude-3-5-haiku', 'VERTEX_REGION_CLAUDE_3_5_HAIKU'],
   ['claude-3-5-sonnet', 'VERTEX_REGION_CLAUDE_3_5_SONNET'],
   ['claude-3-7-sonnet', 'VERTEX_REGION_CLAUDE_3_7_SONNET'],
-  ['claude-opus-4-1', 'VERTEX_REGION_CLAUDE_4_1_OPUS'],
-  ['claude-opus-4', 'VERTEX_REGION_CLAUDE_4_0_OPUS'],
-  ['claude-sonnet-4-6', 'VERTEX_REGION_CLAUDE_4_6_SONNET'],
   ['claude-sonnet-4-5', 'VERTEX_REGION_CLAUDE_4_5_SONNET'],
+  ['claude-sonnet-4-6', 'VERTEX_REGION_CLAUDE_4_6_SONNET'],
+  ['claude-sonnet-5-5', 'VERTEX_REGION_CLAUDE_5_5_SONNET'],
+  ['claude-3-5-haiku', 'VERTEX_REGION_CLAUDE_3_5_HAIKU'],
+  ['claude-fable-5-1', 'VERTEX_REGION_CLAUDE_FABLE_5_1'],
+  ['claude-fable-5-2', 'VERTEX_REGION_CLAUDE_FABLE_5_2'],
+  ['claude-haiku-4-5', 'VERTEX_REGION_CLAUDE_HAIKU_4_5'],
+  ['claude-haiku-5-5', 'VERTEX_REGION_CLAUDE_HAIKU_5_5'],
+  ['claude-opus-4-1', 'VERTEX_REGION_CLAUDE_4_1_OPUS'],
+  ['claude-opus-4-5', 'VERTEX_REGION_CLAUDE_4_5_OPUS'],
+  ['claude-opus-4-6', 'VERTEX_REGION_CLAUDE_4_6_OPUS'],
+  ['claude-opus-4-7', 'VERTEX_REGION_CLAUDE_4_7_OPUS'],
+  ['claude-opus-4-8', 'VERTEX_REGION_CLAUDE_4_8_OPUS'],
+  ['claude-opus-5-5', 'VERTEX_REGION_CLAUDE_5_5_OPUS'],
   ['claude-sonnet-4', 'VERTEX_REGION_CLAUDE_4_0_SONNET'],
+  ['claude-sonnet-5', 'VERTEX_REGION_CLAUDE_5_SONNET'],
+  ['claude-fable-5', 'VERTEX_REGION_CLAUDE_FABLE_5'],
+  ['claude-opus-4', 'VERTEX_REGION_CLAUDE_4_0_OPUS'],
+  ['claude-opus-5', 'VERTEX_REGION_CLAUDE_5_OPUS'],
 ]
 
 /**

@@ -2,7 +2,12 @@ import type { PermissionMode } from '../permissions/PermissionMode.js'
 import { logForDebugging } from '../debug.js'
 import { capitalize } from '../stringUtils.js'
 import { MODEL_ALIASES } from './aliases.js'
-import { applyBedrockRegionPrefix, getBedrockRegionPrefix } from './bedrock.js'
+import {
+  applyBedrockRegionPrefix,
+  extractModelIdFromArn,
+  getBedrockRegionPrefix,
+  getSettledBedrockInferenceProfiles,
+} from './bedrock.js'
 import {
   getCanonicalName,
   getRuntimeMainLoopModel,
@@ -131,14 +136,33 @@ export function getAgentModel(
       exceeds200kTokens: false,
     })
 
-  /** densable `k` subset — parent Bedrock region prefix for bare / foundation ids. */
+  /**
+   * Official 2.1.332 (#32) `z` inside `j7n`: inherit parent Bedrock region
+   * prefix only when the account actually lists a profile for the subagent
+   * model in the parent's region (or when profile discovery has not settled /
+   * did not list the parent model). Otherwise keep the model's own profile,
+   * which can be outside the parent's region.
+   */
   const applyParentRegionPrefix = (
     resolvedModel: string,
     originalSpec: string,
   ): string => {
     if (parentRegionPrefix && getAPIProvider() === 'bedrock') {
       if (getBedrockRegionPrefix(originalSpec)) return resolvedModel
-      return applyBedrockRegionPrefix(resolvedModel, parentRegionPrefix)
+      const withParentRegion = applyBedrockRegionPrefix(
+        resolvedModel,
+        parentRegionPrefix,
+      )
+      const settledProfiles = getSettledBedrockInferenceProfiles()
+      if (settledProfiles && settledProfiles.length > 0) {
+        const stripOneM = (id: string) => id.replace(/\[1m\]$/i, '')
+        const hasProfile = (id: string) =>
+          settledProfiles.includes(extractModelIdFromArn(stripOneM(id)))
+        if (!hasProfile(withParentRegion) && hasProfile(parentModel)) {
+          return resolvedModel
+        }
+      }
+      return withParentRegion
     }
     return resolvedModel
   }

@@ -36,6 +36,12 @@ export class McpCredentialStoreUnavailableError extends Error {
   }
 }
 
+export type SecureStorageFault = {
+  at: 'lock' | 'file' | 'dir' | 'keychain'
+  code?: string
+  landed?: boolean
+}
+
 export type SecureStorageUpdateResult = {
   success: boolean
   warning?: string
@@ -43,6 +49,7 @@ export type SecureStorageUpdateResult = {
   keychainLocked?: boolean
   exitCode?: number
   fallbackWritten?: boolean
+  fault?: SecureStorageFault
 }
 
 export type SecureStorage = {

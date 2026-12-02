@@ -67,19 +67,19 @@ describe('getDefaultOpusModel', () => {
     expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus55.firstParty)
   })
 
-  test('returns Opus 4.7 for bedrock (3P lag)', () => {
+  test('returns Opus 5.5 for bedrock (2.1.332 catalog alias)', () => {
     process.env.CLAUDE_CODE_USE_BEDROCK = '1'
-    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus47.bedrock)
+    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus55.bedrock)
   })
 
-  test('returns Opus 4.7 for vertex (3P lag)', () => {
+  test('returns Opus 5.5 for vertex (2.1.332 catalog alias)', () => {
     process.env.CLAUDE_CODE_USE_VERTEX = '1'
-    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus47.vertex)
+    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus55.vertex)
   })
 
-  test('returns Opus 4.7 for foundry (3P lag)', () => {
+  test('returns Opus 5.5 for foundry (2.1.332 #98)', () => {
     process.env.CLAUDE_CODE_USE_FOUNDRY = '1'
-    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus47.foundry)
+    expect(getDefaultOpusModel()).toBe(ALL_MODEL_CONFIGS.opus55.foundry)
   })
 
   test('honors ANTHROPIC_DEFAULT_OPUS_MODEL env override (any provider)', () => {

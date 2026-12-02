@@ -1080,3 +1080,34 @@ export function readUnsizedFileBytesSync(
     }
   }
 }
+
+/**
+ * Official 2.1.332 #10: read a text file (including named pipes / FIFOs such
+ * as a `.env` mounted by a locked secrets manager) with a 20-second writer
+ * wait timeout so Read, @-mentions, and compaction never hang indefinitely.
+ */
+export async function readTextFileWithFifoTimeout(
+  filePath: string,
+  opts?: {
+    writerWaitMs?: number
+    maxBytes?: number
+    signal?: AbortSignal
+  },
+): Promise<string> {
+  const { readFileInRange, NAMED_PIPE_WRITER_WAIT_MS } = await import(
+    './readFileInRange.js'
+  )
+  const res = await readFileInRange(
+    filePath,
+    0,
+    undefined,
+    opts?.maxBytes,
+    opts?.signal,
+    {
+      polledPipe: {
+        writerWaitMs: opts?.writerWaitMs ?? NAMED_PIPE_WRITER_WAIT_MS,
+      },
+    },
+  )
+  return res.content
+}

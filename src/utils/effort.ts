@@ -83,6 +83,8 @@ export type SettingsEffortTable = {
   default?: EffortValue
   byModel?: Record<string, EffortValue | undefined>
   legacyUserEffort?: unknown
+  /** Official 2.1.332 (#118) `Wvo`: model keys whose effort was carried across remote model switches. */
+  keptKeys?: string[]
 }
 
 export const INHERIT_SESSION_EFFORT: SessionEffortTag = Object.freeze({
@@ -1397,18 +1399,109 @@ export type ResolveAppliedEffortOptions = {
 }
 
 /**
- * densable sA / ck(h, Pd, Ly) for hook stdin: iw(model, Pd, {turnEffort}) ?? "high",
+ * Official 2.1.332 (#118) `Wvo`: when switching models from the Claude mobile
+ * app or claude.ai, keep the effort level saved for the previous model when
+ * none is saved for the new one.
+ */
+export function carryEffortTableAcrossRemoteModelSwitch(
+  state: {
+    sessionEffort?: SessionEffortTag
+    settingsEffortTable?: SettingsEffortTable
+    effortValue?: EffortValue
+  },
+  fromModel: string,
+  toModel: string,
+): SettingsEffortTable {
+  const table: SettingsEffortTable = state.settingsEffortTable ?? {}
+  const byModel = table.byModel ?? {}
+  const fromKey = canonicalEffortModelKey(fromModel)
+  const toKey = canonicalEffortModelKey(toModel)
+  if (lookupSettingsEffortTable(table, fromModel) === undefined) {
+    return Object.hasOwn(byModel, fromKey)
+      ? table
+      : { ...table, byModel: { ...byModel, [fromKey]: undefined } }
+  }
+  const prevEffort = pdSessionEffort(state, fromModel)
+  const sessionKind = state.sessionEffort?.kind ?? 'inherit'
+  if (
+    sessionKind !== 'inherit' ||
+    prevEffort === undefined ||
+    !Object.hasOwn(byModel, fromKey) ||
+    Object.hasOwn(byModel, toKey) ||
+    lookupSettingsEffortTable(table, toModel) !== undefined ||
+    getEffortEnvOverride() !== undefined
+  ) {
+    return table
+  }
+  const appliedPrev = resolveAppliedEffort(fromModel, prevEffort)
+  const carried = typeof appliedPrev === 'string' ? appliedPrev : prevEffort
+  return {
+    ...table,
+    byModel: { ...byModel, [toKey]: carried },
+    keptKeys: [...(table.keptKeys ?? []), toKey],
+  }
+}
+
+/**
+ * Official 2.1.333 (#210) `UIe` + `oco`: only the main conversation may inherit
+ * the session refusal-fallback latch's carried effort; subagents must never
+ * report the main conversation's fallback effort to hooks or shell commands.
+ */
+export function resolveHeldRefusalFallbackEffort(
+  model: string,
+  opts?: { isMainThread?: boolean },
+): EffortLevel | undefined {
+  if (opts?.isMainThread !== true) {
+    return undefined
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getMainLoopModelOverride, getRefusalFallbackModelLatch } =
+      require('../bootstrap/state.js') as typeof import('../bootstrap/state.js')
+    const latch = getRefusalFallbackModelLatch()
+    const currentOverride = getMainLoopModelOverride()
+    if (!latch?.carriedEffort || !currentOverride) {
+      return undefined
+    }
+    const norm = (m: string) =>
+      m
+        .replace(/\[1m\]$/i, '')
+        .trim()
+        .toLowerCase()
+    const fb = norm(latch.fallbackModel)
+    if (norm(currentOverride) === fb && norm(model) === fb) {
+      return latch.carriedEffort as EffortLevel
+    }
+  } catch {
+    // bootstrap state optional in isolated tests
+  }
+  return undefined
+}
+
+/**
+ * densable sA / ck(h, Pd, Ly) for hook stdin: iw(model, Pd, {turnEffort, carriedEffort}) ?? "high",
  * normalized to an EffortLevel via DF; returns undefined when model denies effort.
+ * Official 2.1.333 (#210): subagents (`isMainThread === false`) never inherit
+ * the main conversation's refusal-fallback carried effort.
  */
 export function resolveHookStdinEffort(
   model: string,
   pd: EffortValue | undefined,
   turnEffort?: EffortValue,
+  options?: { isMainThread?: boolean; carriedEffort?: EffortLevel | null },
 ): EffortLevel | undefined {
   if (!modelSupportsEffort(model)) {
     return undefined
   }
-  const resolved = resolveAppliedEffort(model, pd, { turnEffort }) ?? 'high'
+  const carriedEffort =
+    options?.carriedEffort !== undefined
+      ? options.carriedEffort
+      : options?.isMainThread === true
+        ? (resolveHeldRefusalFallbackEffort(model, { isMainThread: true }) ??
+          null)
+        : null
+  const resolved =
+    resolveAppliedEffort(model, pd, { turnEffort, carriedEffort }) ?? 'high'
   return convertEffortValueToLevel(resolved)
 }
 

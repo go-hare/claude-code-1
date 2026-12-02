@@ -895,29 +895,10 @@ export async function getAnthropicClient({
       await refreshGcpCredentialsIfNeeded()
     }
 
-    const [{ AnthropicVertex }, { GoogleAuth }] = await Promise.all([
+    const [{ AnthropicVertex }, { buildVertexGoogleAuth }] = await Promise.all([
       import('@anthropic-ai/vertex-sdk'),
-      import('google-auth-library'),
+      import('../../utils/auth/cloudCredentials.js'),
     ])
-    // TODO: Cache either GoogleAuth instance or AuthClient to improve performance
-    // Currently we create a new GoogleAuth instance for every getAnthropicClient() call
-    // This could cause repeated authentication flows and metadata server checks
-    // However, caching needs careful handling of:
-    // - Credential refresh/expiration
-    // - Environment variable changes (GOOGLE_APPLICATION_CREDENTIALS, project vars)
-    // - Cross-request auth state management
-    // See: https://github.com/googleapis/google-auth-library-nodejs/issues/390 for caching challenges
-
-    // Prevent metadata server timeout by providing projectId as fallback
-    // google-auth-library checks project ID in this order:
-    // 1. Environment variables (GCLOUD_PROJECT, GOOGLE_CLOUD_PROJECT, etc.)
-    // 2. Credential files (service account JSON, ADC file)
-    // 3. gcloud config
-    // 4. GCE metadata server (causes 12s timeout outside GCP)
-    //
-    // We only set projectId if user hasn't configured other discovery methods
-    // to avoid interfering with their existing auth setup
-
     // Check project environment variables in same order as google-auth-library
     // See: https://github.com/googleapis/google-auth-library-nodejs/blob/main/src/auth/googleauth.ts
     const hasProjectEnvVar =
@@ -927,8 +908,6 @@ export async function getAnthropicClient({
       process.env['google_cloud_project']
 
     // Check for credential file paths (service account or ADC)
-    // Note: We're checking both standard and lowercase variants to be safe,
-    // though we should verify what google-auth-library actually checks
     const hasKeyFile =
       process.env['GOOGLE_APPLICATION_CREDENTIALS'] ||
       process.env['google_application_credentials']
@@ -940,16 +919,7 @@ export async function getAnthropicClient({
             getRequestHeaders: () => ({}),
           }),
         } as unknown as GoogleAuth)
-      : new GoogleAuth({
-          scopes: ['https://www.googleapis.com/auth/cloud-platform'],
-          // Only use ANTHROPIC_VERTEX_PROJECT_ID as last resort fallback
-          // This prevents the 12-second metadata server timeout when:
-          // - No project env vars are set AND
-          // - No credential keyfile is specified AND
-          // - ADC file exists but lacks project_id field
-          //
-          // Risk: If auth project != API target project, this could cause billing/audit issues
-          // Mitigation: Users can set GOOGLE_CLOUD_PROJECT to override
+      : await buildVertexGoogleAuth({
           ...(hasProjectEnvVar || hasKeyFile
             ? {}
             : {
@@ -1083,22 +1053,32 @@ export async function getAnthropicClient({
   }
 
   if (requestProvider === 'anthropicGoogleCloud' && useAnthropicGoogleCloud) {
+    ensureHomeEnvForCloudCredentials()
     if (!skipAnthropicGoogleCloudAuth && !isHostManagedProviderAuth()) {
       await refreshGcpCredentialsIfNeeded()
     }
-    const { AnthropicGoogleCloudClient } = await import(
-      './anthropicGoogleCloudClient.js'
-    )
+    const [{ AnthropicGoogleCloudClient }, { buildVertexGoogleAuth }] =
+      await Promise.all([
+        import('./anthropicGoogleCloudClient.js'),
+        import('../../utils/auth/cloudCredentials.js'),
+      ])
     const peeled = peelAuth(
       (ARGS.defaultHeaders ?? {}) as Record<string, string>,
     )
     const skipAuthBearer = skipAnthropicGoogleCloudAuth
       ? peeled.value
       : undefined
+    const agcGoogleAuth =
+      skipAnthropicGoogleCloudAuth || skipAuthBearer
+        ? undefined
+        : await buildVertexGoogleAuth({
+            projectId: process.env.ANTHROPIC_GOOGLE_CLOUD_PROJECT,
+          })
     const agcArgs: ConstructorParameters<typeof AnthropicGoogleCloudClient>[0] =
       {
         ...ARGS,
         defaultHeaders: peeled.rest,
+        ...(agcGoogleAuth ? { googleAuth: agcGoogleAuth } : {}),
         ...(skipAnthropicGoogleCloudAuth &&
           !skipAuthBearer && {
             skipAuth: true,

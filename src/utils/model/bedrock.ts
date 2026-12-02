@@ -10,16 +10,35 @@ import { getBootstrapSessionHost, HostSlot } from '../sessionRoot.js'
 
 type BedrockHostState = {
   inferenceProfilesCache: Map<unknown, Promise<string[]>>
+  settledInferenceProfiles: string[] | undefined
   backingModelCache: Map<string, Promise<string | null>>
 }
 
 const bedrockHostSlot = new HostSlot<BedrockHostState>(() => ({
   inferenceProfilesCache: new Map(),
+  settledInferenceProfiles: undefined,
   backingModelCache: new Map(),
 }))
 
 function getBedrockHostState(): BedrockHostState {
   return bedrockHostSlot.of(getBootstrapSessionHost())
+}
+
+/**
+ * Official 2.1.332 (`Ay()` / `din()`): returns the already-settled Bedrock
+ * system-defined inference profiles list for this host, if discovery completed.
+ */
+export function getSettledBedrockInferenceProfiles():
+  | readonly string[]
+  | undefined {
+  return getBedrockHostState().settledInferenceProfiles
+}
+
+/** Test helper to seed/clear settled Bedrock inference profiles on the current host. */
+export function setSettledBedrockInferenceProfilesForTest(
+  profiles: string[] | undefined,
+): void {
+  getBedrockHostState().settledInferenceProfiles = profiles
 }
 
 async function getBedrockInferenceProfilesUncached(): Promise<string[]> {
@@ -57,12 +76,16 @@ async function getBedrockInferenceProfilesUncached(): Promise<string[]> {
 }
 
 function getBedrockInferenceProfilesImpl(): Promise<string[]> {
-  const cache = getBedrockHostState().inferenceProfilesCache
+  const state = getBedrockHostState()
+  const cache = state.inferenceProfilesCache
   const existing = cache.get(undefined)
   if (existing !== undefined) {
     return existing
   }
-  const pending = getBedrockInferenceProfilesUncached()
+  const pending = getBedrockInferenceProfilesUncached().then(profiles => {
+    state.settledInferenceProfiles = profiles
+    return profiles
+  })
   cache.set(undefined, pending)
   return pending
 }

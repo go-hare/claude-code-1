@@ -109,6 +109,60 @@ export const SUBAGENT_MAX_OUTPUT_TOKENS_SECOND_RECOVERY_PROMPT =
   `If it cannot be made that short, say so in your first line, then give what fits. ` +
   `If you were not giving your final answer, continue the work in smaller pieces.`
 
+/**
+ * Official 2.1.332 #12 (`qmo`, `chunk-s9erqytd.js`): when a compaction summary
+ * keeps running past the output token limit (3 cut-off replies in a row), the
+ * final retry asks for a shorter summary in one `<summary>` block of at most
+ * ~2,000 words without an `<analysis>` block.
+ */
+export const COMPACT_MAX_OUTPUT_TOKENS_RESTATE_SUMMARY_PROMPT =
+  `Output token limit hit again, so this summary is too long to finish. ` +
+  `Give the whole summary again from the start in one <summary> block of at most about 2,000 words. ` +
+  `Think only briefly and leave out the <analysis> block. ` +
+  `Keep every section, above all the user's requests and who each came from, pending tasks, current work and next step. ` +
+  `Keep security-relevant instructions and limits verbatim, and what any additional instructions ask to keep. ` +
+  `Cut other code, quotes and detail.`
+
+/**
+ * Official 2.1.332 #12 (`ab`, `chunk-g6e9k9g0.js`): count consecutive trailing
+ * resume-nudge cycles (`MAIN_MAX_OUTPUT_TOKENS_RECOVERY_PROMPT`) where each
+ * nudge was followed by non-empty assistant text. Used to detect 3 cut-off
+ * summary replies (`ab(messages) === attempt - 1` when `attempt === 3`).
+ */
+export function countConsecutiveOutputLimitResumeNudges(
+  messages: readonly Message[],
+): number {
+  let count = 0
+  let sawTextAfterNudge = true
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (!msg) continue
+    if (
+      msg.type === 'user' &&
+      msg.message?.content === MAIN_MAX_OUTPUT_TOKENS_RECOVERY_PROMPT
+    ) {
+      if (!sawTextAfterNudge) return count
+      count++
+      sawTextAfterNudge = false
+    } else if (msg.type !== 'assistant') {
+      break
+    } else if (
+      !sawTextAfterNudge &&
+      !msg.isApiErrorMessage &&
+      Array.isArray(msg.message?.content) &&
+      msg.message.content.some(
+        block =>
+          block.type === 'text' &&
+          typeof block.text === 'string' &&
+          block.text.trim() !== '',
+      )
+    ) {
+      sawTextAfterNudge = true
+    }
+  }
+  return sawTextAfterNudge ? count : count - 1
+}
+
 export function getMaxOutputTokensRecoveryPrompt(
   isSubagent: boolean,
   attempt = 1,

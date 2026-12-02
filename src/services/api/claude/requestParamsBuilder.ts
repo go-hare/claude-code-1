@@ -119,6 +119,7 @@ import {
 } from '../serverClassifier.js'
 import {
   getCachedModelMaxTokensCeiling,
+  isDisabledThinkingRefused,
   type RetryContext,
 } from '../withRetry.js'
 import { addCacheBreakpoints } from './messageParams.js'
@@ -381,10 +382,13 @@ export function createParamsFromContext(deps: {
       getAPIProvider() === 'firstParty' &&
       !thinkingDisabled &&
       modelSupportsThinking(options.model) &&
-      !modelRejectsDisabledThinking(options.model)
+      !modelRejectsDisabledThinking(options.model) &&
+      !isDisabledThinkingRefused(options.model) &&
+      !isDisabledThinkingRefused(resolvedModel)
     ) {
       thinking = { type: 'disabled' }
     }
+    state.lastSentDisabledThinking = thinking?.type === 'disabled'
 
     const displayForMode =
       thinkingConfig.type === 'disabled' ? undefined : thinkingConfig.display

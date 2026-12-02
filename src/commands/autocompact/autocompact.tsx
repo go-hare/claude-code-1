@@ -163,9 +163,10 @@ export function applyPerModelAutoCompactWindow(raw: string, model: string): stri
   });
 
   if (parsed === 'auto') {
+    const autoDetail = source === 'experiment' || source === 'clientdata' ? ` (${formatTokens(window)} tokens)` : '';
     return higherPriority
       ? `Auto-compact window set to auto in settings, but a higher-priority override is active (${formatTokens(window)} tokens)`
-      : 'Auto-compact window set to auto';
+      : `Auto-compact window set to auto${autoDetail}`;
   }
 
   let suffix = '';

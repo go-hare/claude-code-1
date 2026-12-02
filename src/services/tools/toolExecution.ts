@@ -1124,7 +1124,7 @@ async function checkPermissionsAndCallTool(
   // Prepare tool parameters for logging in tool_result event.
   // Gated by OTEL_LOG_TOOL_DETAILS — tool parameters can contain sensitive
   // content (bash commands, MCP server names, etc.) so they're opt-in only.
-  const telemetryToolInput = extractToolInputForTelemetry(processedInput)
+  const telemetryToolInput = extractToolInputForTelemetry(processedInput, tool)
   const toolParameters = buildToolParametersForOtel(tool, processedInput)
 
   const decisionInfo = toolUseContext.toolDecisions?.get(toolUseID)

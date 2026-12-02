@@ -366,10 +366,34 @@ function findXmlTagSpan(
   }
 }
 
-/** Official 2.1.327 `FEt` (#407): strip `<analysis>...</analysis>` in O(n) time. */
+/**
+ * Official 2.1.334 `cG` (#442): when the model starts with `<analysis>` and
+ * omits the closing `</analysis>` tag before `<summary>...</summary>`, strip
+ * the unclosed draft notes up to `<summary>` so they never leak ahead of the
+ * formatted conversation summary.
+ */
+function stripUnclosedLeadingAnalysis(text: string): string {
+  const trimmed = text.trim()
+  const summaryIdx = text.indexOf('<summary>')
+  return summaryIdx !== -1 &&
+    trimmed.startsWith('<analysis>') &&
+    trimmed.endsWith('</summary>') &&
+    !text.includes('</analysis>')
+    ? text.slice(summaryIdx)
+    : text
+}
+
+/**
+ * Official 2.1.327 `FEt` (#407) + 2.1.334 `ol` (#442): strip `<analysis>...</analysis>`
+ * (or an unclosed leading `<analysis>` block before `<summary>...</summary>`) in O(n) time,
+ * while leaving any `<analysis>` tag that appears after `<summary>` intact.
+ */
 function stripAnalysisBlock(text: string): string {
   const span = findXmlTagSpan(text, 'analysis')
-  return span === undefined
+  if (span === undefined) {
+    return stripUnclosedLeadingAnalysis(text)
+  }
+  return text.slice(0, span.start).includes('<summary>')
     ? text
     : text.slice(0, span.start) + text.slice(span.end)
 }

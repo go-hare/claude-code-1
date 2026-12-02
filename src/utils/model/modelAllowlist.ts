@@ -4,8 +4,10 @@ import {
 } from '../settings/settings.js'
 import { isModelAlias, isModelFamilyAlias } from './aliases.js'
 import { ALL_MODEL_CONFIGS, type ModelKey } from './configs.js'
+import { DENSABLE_EHL_CATALOG } from './densableEhlCatalog.219.js'
+import { isModelRetired } from './deprecation.js'
 import { getCanonicalName } from './getCanonicalName.js'
-import { resolveOverriddenModel } from './modelStrings.js'
+import { getModelStrings, resolveOverriddenModel } from './modelStrings.js'
 import {
   getDefaultHaikuModel,
   getDefaultOpusModel,
@@ -13,6 +15,7 @@ import {
   parseUserSpecifiedModel,
   registerModelAllowlistCheck,
 } from './parseUserModel.js'
+import { type APIProvider, getAPIProvider } from './providers.js'
 
 /**
  * Check if a model belongs to a given family by checking if its name
@@ -228,24 +231,209 @@ export function familyTokenAtBoundary(
   return false
 }
 
+const CATALOG_PROVIDER_ID_KEY: Partial<
+  Record<
+    APIProvider,
+    keyof (typeof DENSABLE_EHL_CATALOG.models)[number]['provider_ids']
+  >
+> = {
+  firstParty: 'first_party',
+  bedrock: 'bedrock',
+  vertex: 'vertex',
+  foundry: 'foundry',
+  anthropicAws: 'anthropic_aws',
+  anthropicGoogleCloud: 'anthropic_google_cloud',
+  mantle: 'mantle',
+}
+
+function isModelAvailableOnProvider(
+  firstPartyId: string,
+  provider: APIProvider,
+): boolean {
+  const catalogKey = CATALOG_PROVIDER_ID_KEY[provider]
+  if (!catalogKey) return true
+  const entry = DENSABLE_EHL_CATALOG.models.find(
+    m => m.provider_ids.first_party === firstPartyId || m.id === firstPartyId,
+  )
+  if (!entry) return true
+  const pid = (entry.provider_ids as Record<string, string | null | undefined>)[
+    catalogKey
+  ]
+  return pid !== null && pid !== undefined
+}
+
 /**
- * densable K7r — newest firstParty catalog model in family that passes isAllowed.
- * Walks ALL_MODEL_CONFIGS keys reverse (newest registered last).
+ * Official 2.1.332 (`Vns` / `Jli` #33 / #102): newest allowed model in family.
+ * - Walks ALL_MODEL_CONFIGS keys reverse (newest registered last).
+ * - Stops at retired models for the active provider (`isModelRetired`).
+ * - On non-firstParty providers (Foundry, Bedrock, Vertex, Mantle, etc.), skips
+ *   models not offered on that provider and checks both the mapped/overridden
+ *   string (`getModelStrings()[key]`) and the built-in provider string
+ *   (`ALL_MODEL_CONFIGS[key][provider]`) so Foundry sessions stay in the family
+ *   under a built-in or mapped name instead of leaving the family.
  */
 export function newestAllowedModelInFamily(
   family: string,
   isAllowed: (model: string) => boolean = isModelAllowed,
+  opts?: {
+    provider?: APIProvider
+    nowMs?: number
+    isAutoModeSupported?: (model: string) => boolean
+  },
 ): string | null {
+  const provider = opts?.provider ?? getAPIProvider()
+  const nowMs = opts?.nowMs
+  const autoOk = (candidate: string) =>
+    opts?.isAutoModeSupported ? opts.isAutoModeSupported(candidate) : true
   const keys = Object.keys(ALL_MODEL_CONFIGS) as ModelKey[]
+
+  if (provider === 'firstParty') {
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const key = keys[i]
+      if (key === undefined) continue
+      const firstParty = ALL_MODEL_CONFIGS[key].firstParty
+      if (!familyTokenAtBoundary(getCanonicalName(firstParty), family)) continue
+      if (isModelRetired(firstParty, nowMs, provider)) break
+      if (isAllowed(firstParty) && autoOk(firstParty)) {
+        return firstParty
+      }
+    }
+    return null
+  }
+
+  const mappedStrings = getModelStrings()
   for (let i = keys.length - 1; i >= 0; i--) {
     const key = keys[i]
     if (key === undefined) continue
-    const firstParty = ALL_MODEL_CONFIGS[key].firstParty
+    const cfg = ALL_MODEL_CONFIGS[key]
+    if (!familyTokenAtBoundary(getCanonicalName(cfg.firstParty), family)) {
+      continue
+    }
+    if (!isModelAvailableOnProvider(cfg.firstParty, provider)) {
+      continue
+    }
+    if (isModelRetired(cfg.firstParty, nowMs, provider)) break
+    const candidates = new Set<string>([
+      resolveOverriddenModel(cfg.firstParty),
+      mappedStrings[key],
+      cfg[provider],
+    ])
+    for (const candidate of candidates) {
+      if (candidate && isAllowed(candidate) && autoOk(candidate)) {
+        return candidate
+      }
+    }
+  }
+  return null
+}
+
+/**
+ * Official 2.1.332 (`Le` #26): resolve `--fallback-model` / settings
+ * `fallbackModel` list, stepping down family aliases (e.g. `sonnet`) to the
+ * newest allowed version in that family instead of dropping them when
+ * `availableModels` only allows an older version.
+ */
+export function resolveFallbackModelList(
+  raw: string | readonly string[],
+  opts?: {
+    isAllowed?: (model: string) => boolean
+    defaultModel?: () => string
+    maxItems?: number
+  },
+): string[] | undefined {
+  const isAllowed = opts?.isAllowed ?? isModelAllowed
+  const maxItems = opts?.maxItems ?? 3
+  const entries =
+    typeof raw === 'string'
+      ? raw
+          .split(',')
+          .map(s => s.trim())
+          .filter(s => s !== '')
+      : raw
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of entries) {
+    const trimmed = typeof item === 'string' ? item.trim() : ''
+    if (trimmed === '') continue
+    const resolved = parseUserSpecifiedModel(
+      trimmed === 'default'
+        ? (opts?.defaultModel?.() ?? getDefaultSonnetModel())
+        : trimmed,
+    )
+    if (seen.has(resolved)) continue
+    const chosen = isAllowed(resolved)
+      ? resolved
+      : stepDownRestrictedFamilyAliasPick(trimmed, isAllowed)
+    if (chosen === null || seen.has(chosen) || !isAllowed(chosen)) continue
+    seen.add(chosen)
+    out.push(chosen)
+    if (out.length === maxItems) break
+  }
+  return out.length > 0 ? out : undefined
+}
+
+/**
+ * Official 2.1.332 (`_ua` + `Ixe` #101): step down an unavailable default
+ * model to an older allowed model in the same family, stopping above retired
+ * models. When `isAutoMode` is true, only steps down to a model auto mode
+ * accepts (`isAutoModeSupported`).
+ */
+export function stepDownUnavailableDefaultModel(
+  model: string,
+  opts?: {
+    isAllowed?: (model: string) => boolean
+    isAutoMode?: boolean
+    isAutoModeSupported?: (model: string) => boolean
+    provider?: APIProvider
+    nowMs?: number
+  },
+): string | null {
+  const isAllowed = opts?.isAllowed ?? isModelAllowed
+  const provider = opts?.provider ?? getAPIProvider()
+  const nowMs = opts?.nowMs
+  const autoCheck =
+    opts?.isAutoMode === true
+      ? (opts.isAutoModeSupported ?? (() => true))
+      : () => true
+  const stripped = stripTrailingOneM(model.trim())
+  const suffix = model.trim().slice(stripped.length)
+  const canonical = getCanonicalName(stripped).toLowerCase()
+  const family = pickerFamilyFromCanonical(canonical)
+  if (!family) return null
+
+  const keys = Object.keys(ALL_MODEL_CONFIGS) as ModelKey[]
+  const familyKeys = keys.filter(k =>
+    familyTokenAtBoundary(
+      getCanonicalName(ALL_MODEL_CONFIGS[k].firstParty),
+      family,
+    ),
+  )
+  const currentIdx = familyKeys.findIndex(k => {
+    const cfg = ALL_MODEL_CONFIGS[k]
+    return (
+      getCanonicalName(cfg.firstParty).toLowerCase() === canonical ||
+      cfg.firstParty.toLowerCase() === stripped.toLowerCase() ||
+      cfg[provider].toLowerCase() === stripped.toLowerCase()
+    )
+  })
+  const startIdx = currentIdx >= 0 ? currentIdx - 1 : familyKeys.length - 1
+
+  for (let i = startIdx; i >= 0; i--) {
+    const key = familyKeys[i]
+    if (key === undefined) continue
+    const cfg = ALL_MODEL_CONFIGS[key]
     if (
-      familyTokenAtBoundary(getCanonicalName(firstParty), family) &&
-      isAllowed(firstParty)
+      provider !== 'firstParty' &&
+      !isModelAvailableOnProvider(cfg.firstParty, provider)
     ) {
-      return firstParty
+      continue
+    }
+    if (isModelRetired(cfg.firstParty, nowMs, provider)) break
+    const baseCandidate =
+      provider === 'firstParty' ? cfg.firstParty : cfg[provider]
+    const candidate = `${baseCandidate}${suffix}`
+    if (isAllowed(candidate) && autoCheck(candidate)) {
+      return candidate
     }
   }
   return null
@@ -266,8 +454,8 @@ export function stepDownRestrictedFamilyAliasPick(
   if (!isModelFamilyAlias(bare)) return null
 
   const settings = getSettings_DEPRECATED() || {}
-  // densable: if no availableModels and empty entitlement deny set → null
-  if (!settings.availableModels) return null
+  // densable: if using default isModelAllowed with no availableModels → null
+  if (isAllowed === isModelAllowed && !settings.availableModels) return null
 
   const newest = newestAllowedModelInFamily(bare, isAllowed)
   if (newest === null || !isAllowed(newest)) return null

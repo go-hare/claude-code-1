@@ -64,11 +64,17 @@ import { handleClearToolUsesRefusalError } from '../../compact/apiMicrocompact.j
 import {
   decideContext1mBetaRetry,
   findRejectedBetaHeaders,
+  isThinkingDisabledRefusedError,
   isUnprocessableMediaError,
   parseMediaErrorLocation,
   stripTargetedMediaBlock,
 } from '../errors.js'
-import { MidConvSystemRetryError } from '../withRetry.js'
+import {
+  isUnexplained400Or422ForReplayedThinking,
+  markDisabledThinkingRefused,
+  MidConvSystemRetryError,
+  ReplayedThinkingProbe,
+} from '../withRetry.js'
 import {
   clearSessionMediaItemCap,
   countStoredMediaItems,
@@ -191,7 +197,29 @@ export function createApiErrorAdapter(deps: {
     state.rejectedBetas.add(header)
   }
 
+  const replayedThinkingAcceptedBy = new Set<string>()
+  const replayedThinkingProbe = new ReplayedThinkingProbe(
+    replayedThinkingAcceptedBy,
+    options.model,
+    options.querySource,
+  )
+  let replayedThinkingSnapshot: NormalizedApiMessage[] | undefined
+  let replayedThinkingStrippedRef: NormalizedApiMessage[] | undefined
+  const restoreReplayedThinkingIfUnchanged = (): void => {
+    if (
+      replayedThinkingSnapshot !== undefined &&
+      state.messagesForAPI === replayedThinkingStrippedRef
+    ) {
+      state.messagesForAPI = replayedThinkingSnapshot
+    }
+    replayedThinkingSnapshot = undefined
+    replayedThinkingStrippedRef = undefined
+  }
+
   return (error: unknown): string | undefined => {
+    if (replayedThinkingProbe.isRefusedToo(error)) {
+      restoreReplayedThinkingIfUnchanged()
+    }
     const lastBetas = state.lastRequestBetas ?? []
     const token = classifyThinkingDisplayRetry(
       error,
@@ -582,6 +610,88 @@ export function createApiErrorAdapter(deps: {
         { level: 'warn' },
       )
       throw new ToolSearchRefusalError(error)
+    }
+
+    // Official 2.1.334 #427 (`ono`): when the API refuses
+    // `thinking: { type: 'disabled' }` on a model that doesn't accept turning
+    // thinking off, remember the model for this session and resend without the
+    // `thinking` field so the model may think on those requests.
+    if (
+      state.lastSentDisabledThinking &&
+      isThinkingDisabledRefusedError(error)
+    ) {
+      markDisabledThinkingRefused(options.model)
+      if (resolvedModel !== options.model) {
+        markDisabledThinkingRefused(resolvedModel)
+      }
+      logForDebugging(
+        `[thinking] the API refused thinking:{type:'disabled'} for model ${options.model}. Sending the request again without the thinking field, so the model may think; Claude Code will not send 'disabled' to this model again until a provider or route switch or a reset such as /clear, /compact, /cd, a worktree switch or resume.`,
+        { level: 'warn' },
+      )
+      logEvent(
+        'tengu_api_thinking_off_field_refused' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        {
+          reason:
+            'thinking_disabled_refused' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          model:
+            options.model as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+        },
+      )
+      return 'retry:thinking-disabled-refused'
+    }
+
+    // Official 2.1.334 #433 (`a8t` / `Mxt`): when a gateway rewrites an
+    // unexplained 400 or 422 on a request carrying earlier thinking blocks,
+    // silently resend once, then resend without earlier thinking blocks.
+    const apiMessagesForProbe = state.messagesForAPI.map(m => ({
+      content:
+        'message' in m && m.message && typeof m.message === 'object'
+          ? (m.message as { content?: unknown }).content
+          : undefined,
+    }))
+    if (isUnexplained400Or422ForReplayedThinking(error)) {
+      const step = replayedThinkingProbe.nextStep(apiMessagesForProbe)
+      if (step === 'repeat') {
+        logForDebugging(
+          '[thinking] unexplained HTTP 400 or 422 on a request that sent earlier thinking back; sending the same request once more.',
+          { level: 'warn' },
+        )
+        replayedThinkingProbe.take('repeat', error)
+        return 'retry:replayed-thinking-probe-repeat'
+      }
+      if (step === 'strip') {
+        replayedThinkingSnapshot = state.messagesForAPI
+        const stripped = state.messagesForAPI.map(m => {
+          if (
+            m.type === 'assistant' &&
+            m.message &&
+            Array.isArray(m.message.content)
+          ) {
+            const nextContent = m.message.content.filter(
+              block =>
+                block.type !== 'thinking' && block.type !== 'redacted_thinking',
+            )
+            if (nextContent.length !== m.message.content.length) {
+              return {
+                ...m,
+                message: {
+                  ...m.message,
+                  content: nextContent,
+                },
+              }
+            }
+          }
+          return m
+        })
+        state.messagesForAPI = stripped
+        replayedThinkingStrippedRef = stripped
+        logForDebugging(
+          '[thinking] unexplained HTTP 400 or 422 on a request that sent earlier thinking back; stripping all thinking blocks and retrying.',
+          { level: 'warn' },
+        )
+        replayedThinkingProbe.take('strip', error)
+        return 'retry:replayed-thinking-probe'
+      }
     }
 
     return undefined

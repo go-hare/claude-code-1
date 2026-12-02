@@ -1298,6 +1298,8 @@ async function* queryLoop(
                     assistantMessages,
                     isSubagentQuery,
                     nextCount,
+                    querySource,
+                    messagesForQuery,
                   ),
                   isMeta: true,
                   turnCompanion: true,

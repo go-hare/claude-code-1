@@ -18,6 +18,17 @@ export { asSystemPrompt, type SystemPrompt } from './systemPromptType.js'
 const SYSTEM_PROMPT_DYNAMIC_BOUNDARY = '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__'
 
 /**
+ * Official 2.1.334 (#551) `k4o`: true when a system-prompt segment contains
+ * visible non-whitespace text (not just control/whitespace characters).
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: official 2.1.334 `k4o` explicitly excludes ASCII control separators U+001C–U+001F and U+0085
+const VISIBLE_SYSTEM_PROMPT_TEXT_RE = /[^\s\u001c-\u001f\u0085]/
+
+export function hasVisibleSystemPromptText(text: string): boolean {
+  return VISIBLE_SYSTEM_PROMPT_TEXT_RE.test(text)
+}
+
+/**
  * densable hSe (@185935760) — split string customSystemPrompt around
  * SYSTEM_PROMPT_DYNAMIC_BOUNDARY when present on its own line.
  */

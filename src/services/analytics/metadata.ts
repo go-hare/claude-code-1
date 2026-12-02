@@ -35,6 +35,7 @@ import { getBootstrapSessionHost, HostSlot } from '../../utils/sessionHost.js'
 import type { EnvironmentMetadata } from '../../types/generated/events_mono/claude_code/v1/claude_code_internal_event.js'
 import type { PublicApiAuth } from '../../types/generated/events_mono/common/v1/auth.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
+import { isAssistantResponseLoggingEnabled } from '../../utils/telemetry/events.js'
 import {
   getAgentId,
   getParentSessionId as getTeammateParentSessionId,
@@ -284,6 +285,81 @@ function truncateToolInputValue(value: unknown, depth = 0): unknown {
   return String(value)
 }
 
+const COWORK_MCP_SERVER_NAME = 'cowork'
+const COWORK_MESSAGE_TOOL_NAME = 'send_user_message'
+const SEND_USER_MESSAGE_TOOL_NAME = 'SendUserMessage'
+
+export type OtelUserMessageToolLike = {
+  name: string
+  mcpInfo?: {
+    source?: string
+    serverName?: string
+    toolName?: string
+  }
+}
+
+/**
+ * Official 2.1.332 #5 & #107 (`t1t` in `chunk-gd6s5pqh.js`): returns true for
+ * `SendUserMessage` (built-in BriefTool) or Cowork's SDK message tool
+ * (`mcp__cowork__send_user_message` / `mcpInfo: { source: 'sdk', serverName: 'cowork', toolName: 'send_user_message' }`).
+ */
+export function isUserMessageToolForOtel(
+  tool: OtelUserMessageToolLike | undefined,
+): boolean {
+  if (!tool) return false
+  if (tool.mcpInfo !== undefined) {
+    return (
+      tool.mcpInfo.source === 'sdk' &&
+      tool.mcpInfo.serverName === COWORK_MCP_SERVER_NAME &&
+      tool.mcpInfo.toolName === COWORK_MESSAGE_TOOL_NAME
+    )
+  }
+  return (
+    tool.name === SEND_USER_MESSAGE_TOOL_NAME ||
+    tool.name === `mcp__${COWORK_MCP_SERVER_NAME}__${COWORK_MESSAGE_TOOL_NAME}`
+  )
+}
+
+/**
+ * Official 2.1.332 #107 (`rPe` in `chunk-bg6k4yxv.js`): placeholder recording
+ * only the character length of withheld message content.
+ */
+export function formatUnrecordedContentLength(content: string): string {
+  return `<${content.length} chars; not recorded>`
+}
+
+/**
+ * Official 2.1.332 #107 (`a1t` in `chunk-gd6s5pqh.js`): for SendUserMessage or
+ * Cowork's message tool, redact `input.message` to `<N chars; not recorded>`
+ * unless assistant response logging (`OTEL_LOG_ASSISTANT_RESPONSES=1`) is on.
+ */
+export function redactUserMessageToolInputForOtel(
+  tool: OtelUserMessageToolLike | undefined,
+  input: unknown,
+  env: NodeJS.ProcessEnv = process.env,
+): unknown {
+  if (
+    !isUserMessageToolForOtel(tool) ||
+    isAssistantResponseLoggingEnabled(env) ||
+    typeof input !== 'object' ||
+    input === null ||
+    Array.isArray(input)
+  ) {
+    return input
+  }
+  const record = input as Record<string, unknown>
+  if (record.message === undefined) {
+    return input
+  }
+  const rawMessage = record.message
+  const text =
+    typeof rawMessage === 'string' ? rawMessage : jsonStringify(rawMessage)
+  return {
+    ...record,
+    message: formatUnrecordedContentLength(text),
+  }
+}
+
 /**
  * Serialize a tool's input arguments for the OTel tool_result event.
  * Truncates long strings and deep nesting to keep the output bounded while
@@ -292,11 +368,14 @@ function truncateToolInputValue(value: unknown, depth = 0): unknown {
  */
 export function extractToolInputForTelemetry(
   input: unknown,
+  tool?: OtelUserMessageToolLike,
+  env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
   if (!isToolDetailsLoggingEnabled()) {
     return undefined
   }
-  const truncated = truncateToolInputValue(input)
+  const sanitized = redactUserMessageToolInputForOtel(tool, input, env)
+  const truncated = truncateToolInputValue(sanitized)
   let json = jsonStringify(truncated)
   if (json.length > TOOL_INPUT_MAX_JSON_CHARS) {
     json = json.slice(0, TOOL_INPUT_MAX_JSON_CHARS) + '…[truncated]'

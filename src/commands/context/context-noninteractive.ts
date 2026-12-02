@@ -204,12 +204,12 @@ export function formatContextAsMarkdownTable(
     output += 'This token count is an estimate.\n\n'
   }
 
-  // Main categories table
+  // Main categories table (#437: exclude both Autocompact buffer and Compact buffer)
+  const isBufferCategory = (cat: { name: string }): boolean =>
+    cat.name === 'Autocompact buffer' || cat.name === 'Compact buffer'
   const visibleCategories = categories.filter(
     cat =>
-      cat.tokens > 0 &&
-      cat.name !== 'Free space' &&
-      cat.name !== 'Autocompact buffer',
+      cat.tokens > 0 && cat.name !== 'Free space' && !isBufferCategory(cat),
   )
 
   if (visibleCategories.length > 0) {
@@ -231,15 +231,13 @@ export function formatContextAsMarkdownTable(
       output += `| Free space | ${formatTokens(freeSpaceCategory.tokens)} | ${percentDisplay}% |\n`
     }
 
-    const autocompactCategory = categories.find(
-      c => c.name === 'Autocompact buffer',
-    )
+    const autocompactCategory = categories.find(isBufferCategory)
     if (autocompactCategory && autocompactCategory.tokens > 0) {
       const percentDisplay = (
         (autocompactCategory.tokens / rawMaxTokens) *
         100
       ).toFixed(1)
-      output += `| Autocompact buffer | ${formatTokens(autocompactCategory.tokens)} | ${percentDisplay}% |\n`
+      output += `| ${autocompactCategory.name} | ${formatTokens(autocompactCategory.tokens)} | ${percentDisplay}% |\n`
     }
 
     output += `\n`

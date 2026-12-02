@@ -396,6 +396,127 @@ async function _runAndCache(
   }
 }
 
+/**
+ * Official 2.1.332 #40 (`Ogo` in `chunk-pwfx0pgy.js`): execute a shell helper
+ * command with a hard timeout that destroys inherited stdout/stderr pipes and
+ * escalates SIGTERM -> SIGKILL so a helper (or grandchild holding stdio open)
+ * that runs past its time limit never hangs the caller.
+ */
+export async function execHelperCommandWithHardTimeout(
+  command: string,
+  opts: {
+    timeoutMs: number
+    shell?: boolean
+    args?: string[]
+    cwd?: string
+    forceKillAfterMs?: number
+  },
+): Promise<{
+  failed: boolean
+  timedOut: boolean
+  exitCode?: number
+  signal?: string
+  stdout: string
+  stderr: string
+}> {
+  const { timeoutMs, shell = true, args, cwd, forceKillAfterMs = 5_000 } = opts
+  const subprocess =
+    shell || !args
+      ? execa(command, {
+          shell: true,
+          ...(cwd !== undefined ? { cwd } : {}),
+          timeout: timeoutMs,
+          killSignal: 'SIGTERM',
+          forceKillAfterTimeout: forceKillAfterMs,
+          reject: false,
+        })
+      : execa(command, args, {
+          ...(cwd !== undefined ? { cwd } : {}),
+          timeout: timeoutMs,
+          killSignal: 'SIGTERM',
+          forceKillAfterTimeout: forceKillAfterMs,
+          reject: false,
+        })
+
+  let hardTimer: ReturnType<typeof setTimeout> | undefined
+  let timedOutByGuard = false
+  let partialStdout = ''
+  let partialStderr = ''
+  subprocess.stdout?.on('data', (chunk: Buffer | string) => {
+    partialStdout += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+  })
+  subprocess.stderr?.on('data', (chunk: Buffer | string) => {
+    partialStderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8')
+  })
+
+  const guardPromise = new Promise<{
+    failed: boolean
+    timedOut: boolean
+    exitCode?: number
+    signal?: string
+    stdout: string
+    stderr: string
+  }>(resolve => {
+    hardTimer = setTimeout(() => {
+      timedOutByGuard = true
+      try {
+        subprocess.kill('SIGTERM')
+      } catch {
+        // ignore kill errors
+      }
+      const sigkillTimer = setTimeout(() => {
+        try {
+          subprocess.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+      }, forceKillAfterMs)
+      sigkillTimer.unref?.()
+      // Destroy pipes on next tick so an inherited grandchild holding stdout/stderr
+      // open cannot keep the awaited promise pending forever (gold `soFar()`).
+      setTimeout(() => {
+        try {
+          subprocess.stdout?.destroy()
+          subprocess.stderr?.destroy()
+        } catch {
+          // ignore
+        }
+        resolve({
+          failed: true,
+          timedOut: true,
+          signal: 'SIGTERM',
+          stdout: partialStdout,
+          stderr: partialStderr,
+        })
+      }, 0).unref?.()
+    }, timeoutMs)
+    hardTimer.unref?.()
+  })
+
+  try {
+    const execaPromise = subprocess.then(res => ({
+      failed: res.failed,
+      timedOut: Boolean(res.timedOut),
+      exitCode: typeof res.exitCode === 'number' ? res.exitCode : undefined,
+      signal: typeof res.signal === 'string' ? res.signal : undefined,
+      stdout:
+        typeof res.stdout === 'string' ? res.stdout : String(res.stdout ?? ''),
+      stderr:
+        typeof res.stderr === 'string' ? res.stderr : String(res.stderr ?? ''),
+    }))
+    const result = await Promise.race([execaPromise, guardPromise])
+    if (timedOutByGuard) {
+      // Prevent unhandled rejection if execa settles later
+      void execaPromise.catch(() => {})
+    }
+    return result
+  } finally {
+    if (hardTimer !== undefined) {
+      clearTimeout(hardTimer)
+    }
+  }
+}
+
 async function _executeApiKeyHelper(
   isNonInteractiveSession: boolean,
 ): Promise<string | null> {
@@ -416,10 +537,9 @@ async function _executeApiKeyHelper(
     }
   }
 
-  const result = await execa(apiKeyHelper, {
+  const result = await execHelperCommandWithHardTimeout(apiKeyHelper, {
     shell: true,
-    timeout: 10 * 60 * 1000,
-    reject: false,
+    timeoutMs: 10 * 60 * 1000,
   })
   if (result.failed) {
     // reject:false — execa resolves on exit≠0/timeout, stderr is on result

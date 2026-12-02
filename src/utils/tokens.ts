@@ -46,6 +46,20 @@ function getAssistantMessageId(message: Message): string | undefined {
 }
 
 /**
+ * Official 2.1.334 `GCe`: input-only token count from usage (excludes output_tokens).
+ */
+export function getInputTokensFromUsage(usage: Usage): number {
+  if (!usage) {
+    return 0
+  }
+  return (
+    (usage.input_tokens ?? 0) +
+    (usage.cache_creation_input_tokens ?? 0) +
+    (usage.cache_read_input_tokens ?? 0)
+  )
+}
+
+/**
  * Calculate total context window tokens from an API response's usage data.
  * Includes input_tokens + cache tokens + output_tokens.
  *
@@ -56,11 +70,20 @@ export function getTokenCountFromUsage(usage: Usage): number {
   if (!usage) {
     return 0
   }
-  return (
-    (usage.input_tokens ?? 0) +
-    (usage.cache_creation_input_tokens ?? 0) +
-    (usage.cache_read_input_tokens ?? 0) +
-    (usage.output_tokens ?? 0)
+  return getInputTokensFromUsage(usage) + (usage.output_tokens ?? 0)
+}
+
+/**
+ * Official 2.1.334 `LBo` (#434): true when an assistant message has an array
+ * content containing only `thinking` / `redacted_thinking` blocks (or empty
+ * array — i.e., no text or tool_use blocks were written).
+ */
+export function isThinkingOnlyAssistantMessage(message: Message): boolean {
+  if (message.type !== 'assistant') return false
+  const content = message.message?.content
+  if (!Array.isArray(content)) return false
+  return (content as ContentItem[]).every(
+    block => block.type === 'thinking' || block.type === 'redacted_thinking',
   )
 }
 
@@ -278,6 +301,7 @@ export function tokenCountWithEstimation(
       // response (same message.id) so interleaved tool_results between them
       // are included in the estimation slice.
       const responseId = getAssistantMessageId(message)
+      const endIdx = i
       if (responseId) {
         let j = i - 1
         while (j >= 0) {
@@ -294,6 +318,34 @@ export function tokenCountWithEstimation(
           // possibly interleaved between splits — keep walking.
           j--
         }
+      }
+      // Official 2.1.334 `vyt` (#434): when a response hit `max_tokens` before
+      // writing any text (empty or thinking/redacted_thinking only) and is
+      // followed by a user message, its discarded thinking output will NOT be
+      // in the next request's input — anchor at `endIdx` with input tokens only
+      // so we don't trigger needless auto-compaction or a false PTL error.
+      if (
+        message.type === 'assistant' &&
+        message.message?.stop_reason === 'max_tokens' &&
+        messages.slice(i, endIdx + 1).every(isThinkingOnlyAssistantMessage) &&
+        messages
+          .slice(endIdx + 1)
+          .find(
+            m =>
+              m.type === 'user' ||
+              (m.type === 'assistant' && !m.isApiErrorMessage),
+          )?.type === 'user'
+      ) {
+        return (
+          getInputTokensFromUsage(usage) +
+          scaleEstimate(
+            roughTokenCountEstimationForMessages(
+              messages.slice(endIdx + 1) as Parameters<
+                typeof roughTokenCountEstimationForMessages
+              >[0],
+            ),
+          )
+        )
       }
       return (
         getTokenCountFromUsage(usage) +

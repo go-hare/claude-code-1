@@ -497,6 +497,12 @@ export function registerRootOptions(program: CommanderCommand): void {
         .argParser((k: string) => (k === 'on' || k === 'off' ? k : undefined))
         .hideHelp(),
     )
+    .addOption(
+      new Option(
+        '--launch-model-request <model>',
+        'Original model request carried across background handoff or wake (default or family alias)',
+      ).hideHelp(),
+    )
     .option(
       '--agent <agent>',
       `Agent for the current session. Overrides the 'agent' setting.`,

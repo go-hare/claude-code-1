@@ -26,17 +26,52 @@ export type CompiledOrgPricing = {
   builtin: Map<string, ModelCosts>
 }
 
+export type ModelPricingLongPromptRow = {
+  abovePromptTokens: number
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite5m: number
+  cacheWrite1h: number
+}
+
+export type ModelPricingOverrideRow = {
+  input: number
+  output: number
+  cacheRead?: number
+  cacheWrite?: number
+  cacheWrite5m?: number
+  cacheWrite1h?: number
+  longPrompt?: ModelPricingLongPromptRow
+}
+
 type ModelPricingSetting = {
   multiplier?: number
-  overrides?: Record<
-    string,
-    {
-      input: number
-      output: number
-      cacheRead?: number
-      cacheWrite?: number
-    }
-  >
+  overrides?: Record<string, ModelPricingOverrideRow>
+}
+
+/**
+ * Official 2.1.334 (#424) `Fir`: resolve 5m and 1h cache-write prices from
+ * `cacheWrite5m`, `cacheWrite1h`, and legacy `cacheWrite` fallback.
+ */
+export function resolveModelPricingCacheWriteRates(row: {
+  cacheWrite?: number
+  cacheWrite5m?: number
+  cacheWrite1h?: number
+}): { cacheWrite5m: number; cacheWrite1h: number } | undefined {
+  const hasAny =
+    row.cacheWrite5m !== undefined ||
+    row.cacheWrite1h !== undefined ||
+    row.cacheWrite !== undefined
+  if (!hasAny) {
+    return { cacheWrite5m: 0, cacheWrite1h: 0 }
+  }
+  const cacheWrite5m = row.cacheWrite5m ?? row.cacheWrite
+  const cacheWrite1h = row.cacheWrite1h ?? row.cacheWrite
+  if (cacheWrite5m === undefined || cacheWrite1h === undefined) {
+    return undefined
+  }
+  return { cacheWrite5m, cacheWrite1h }
 }
 
 const orgPricingHostSlot = new HostSlot<{
@@ -73,12 +108,33 @@ export function compileModelPricing(
   const builtin = new Map<string, ModelCosts>()
 
   for (const [rawKey, row] of Object.entries(setting.overrides ?? {})) {
+    const cacheWrites = resolveModelPricingCacheWriteRates(row)
+    if (cacheWrites === undefined) {
+      continue
+    }
+    const lp = row.longPrompt
     const costs: ModelCosts = {
       inputTokens: row.input,
       outputTokens: row.output,
       promptCacheReadTokens: row.cacheRead ?? 0,
-      promptCacheWriteTokens: row.cacheWrite ?? 0,
+      promptCacheWriteTokens: cacheWrites.cacheWrite5m,
+      ...(row.cacheWrite1h !== undefined || row.cacheWrite5m !== undefined
+        ? { promptCacheWrite1hTokens: cacheWrites.cacheWrite1h }
+        : {}),
       webSearchRequests: DEFAULT_WEB_SEARCH,
+      ...(lp
+        ? {
+            longPrompt: {
+              abovePromptTokens: lp.abovePromptTokens,
+              inputTokens: lp.input,
+              outputTokens: lp.output,
+              promptCacheReadTokens: lp.cacheRead,
+              promptCacheWriteTokens: lp.cacheWrite5m,
+              promptCacheWrite1hTokens: lp.cacheWrite1h,
+              webSearchRequests: DEFAULT_WEB_SEARCH,
+            },
+          }
+        : {}),
     }
     const exactKey = rawKey.trim().toLowerCase()
     if (exact.has(exactKey)) {

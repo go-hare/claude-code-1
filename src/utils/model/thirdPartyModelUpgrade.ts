@@ -21,6 +21,7 @@ import {
   getDensableModelCatalog,
   type DensableModelCatalog,
 } from './modelCatalogCapabilities.js'
+import { isModelAllowed } from './modelAllowlist.js'
 import { getAPIProvider } from './providers.js'
 
 export type ThirdPartyModelTier = 'opus' | 'sonnet' | 'haiku'
@@ -222,7 +223,7 @@ async function findProviderUpgradeCandidates(
   for (const stale of staleTiers) {
     const toModelId = resolveModelId(stale.defaultKey)
     if (!toModelId) continue
-    if (opts?.isModelDenied?.(toModelId)) {
+    if (opts?.isModelDenied?.(toModelId) || !isModelAllowed(toModelId)) {
       logForDebugging(
         `[${provider}-upgrade] ${stale.tier}: not offering an upgrade to ${toModelId} because managed settings do not allow this id`,
       )

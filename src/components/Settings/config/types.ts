@@ -88,6 +88,9 @@ export type Setting =
       type: 'enum'
       // densable: pickToCommit opens EnumPicker (crossSessionInbound + IRn string+options).
       pickToCommit?: boolean
+      // Official 2.1.334 #421: custom display label per enum option and optional picker note.
+      optionLabel?: (option: string) => string
+      pickerNote?: string
       // densable: coerce for /config key=value host (panel does not consume it).
       coerce?(raw: string): string | undefined
       // densable row flag; panel does not consume it (CLI key=value host does).

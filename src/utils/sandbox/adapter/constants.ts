@@ -269,3 +269,12 @@ export function stripTrailingSlashForSandbox(
   if (!opts.evenAfterGlob && pathHasGlobChars(path)) return path
   return path.replace(/\/+$/, '') || '/'
 }
+
+/**
+ * Official 2.1.334 #441 (`lzr` / `fzr` / `J2t` in `chunk-gd6s5pqh.js`):
+ * macOS system CA bundle, system gitconfig path, and shell-safe path pattern
+ * for passing a merged private CA bundle to sandboxed `git` commands.
+ */
+export const MACOS_SYSTEM_CA_BUNDLE_PATH = '/etc/ssl/cert.pem'
+export const MACOS_SYSTEM_GITCONFIG_PATH = '/etc/gitconfig'
+export const SANDBOX_COMMAND_CA_SAFE_PATH_RE = /^[a-zA-Z0-9._/@:+-]+$/

@@ -28,6 +28,21 @@ import { type FeedbackDraftsSetting } from '../../../utils/feedbackDrafts/consta
 import { isSendFeedbackSessionEnabled, setFeedbackDraftsSetting } from '../../../utils/feedbackDrafts/gates.js';
 import { executePostModelSwitchHooks } from '../../../utils/hooks.js';
 import { getMainLoopModel, modelDisplayString } from '../../../utils/model/model.js';
+import { getSdkBetas } from '../../../bootstrap/state.js';
+import { isAutoCompactEnabled } from '../../../services/compact/autoCompact.js';
+import {
+  AUTO_COMPACT_WINDOW_MAX,
+  AUTO_COMPACT_WINDOW_STEP,
+  resolveAutoCompactWindow,
+  resolvePerModelSettingsAutoCompactWindow,
+} from '../../../utils/autoCompactWindow.js';
+import { getContextWindowForModel } from '../../../utils/context.js';
+import { canonicalEffortModelKey } from '../../../utils/effort.js';
+import { formatTokens } from '../../../utils/format.js';
+import {
+  applyPerModelAutoCompactWindow,
+  buildAutoCompactModelSettingsPatch,
+} from '../../../commands/autocompact/autocompact.js';
 import {
   coerceSwitchModelsOnFlagConfigInput,
   formatSwitchModelsOnFlagConfigValue,
@@ -69,6 +84,116 @@ import {
   readUnattendedServingConsent,
 } from './sessionAndConsent.js';
 import { type ConfigHkeBag, type ConfigSettingChange, type Setting, UNATTENDED_SERVING_LABELS } from './types.js';
+
+/**
+ * Official 2.1.334 `or` (#421, `chunk-wmyj1m8s.js`): build the `/config`
+ * "Auto-compact window" row to view and change the per-model size that
+ * `/autocompact` sets.
+ */
+export function buildAutoCompactWindowConfigRow(opts: {
+  effectiveModel: string;
+  settingsData: SettingsJson | null | undefined;
+  setSettingsData: React.Dispatch<React.SetStateAction<SettingsJson>>;
+}): Extract<Setting, { type: 'enum' }> | undefined {
+  if (!isSettingSourceEnabled('userSettings')) {
+    return undefined;
+  }
+  const { effectiveModel, settingsData, setSettingsData } = opts;
+  const modelKey = canonicalEffortModelKey(effectiveModel);
+  const modelLabel = modelDisplayString(effectiveModel);
+  const perModelSettings = resolvePerModelSettingsAutoCompactWindow(
+    effectiveModel,
+    settingsData ?? getInitialSettings(),
+  );
+  const resolved = resolveAutoCompactWindow(effectiveModel, perModelSettings);
+  const isUserOrEnvConfigured = resolved.source === 'env' || resolved.source === 'settings';
+  const configuredTokens = isUserOrEnvConfigured ? resolved.configured : undefined;
+  const currentValue = configuredTokens === undefined ? 'auto' : String(configuredTokens);
+  const modelMax = getContextWindowForModel(effectiveModel, getSdkBetas());
+  const stepCount = Math.ceil(
+    Math.min(Math.max(modelMax, configuredTokens ?? 0), AUTO_COMPACT_WINDOW_MAX) / AUTO_COMPACT_WINDOW_STEP,
+  );
+  const numericOptions = new Map<string, number>();
+  if (configuredTokens !== undefined) {
+    numericOptions.set(formatTokens(configuredTokens), configuredTokens);
+  }
+  for (let i = 1; i <= stepCount; i++) {
+    const tokens = i * AUTO_COMPACT_WINDOW_STEP;
+    const labelKey = formatTokens(tokens);
+    if (!numericOptions.has(labelKey)) {
+      numericOptions.set(labelKey, tokens);
+    }
+  }
+  const sortedNumbers = [...numericOptions.values()].sort((a, b) => a - b);
+  const policySettings = getSettingsForSource('policySettings');
+  const policyManaged =
+    policySettings?.autoCompactWindow !== undefined ||
+    policySettings?.modelSettings?.[modelKey]?.autoCompactWindow !== undefined;
+  const lockReason =
+    resolved.source === 'env'
+      ? 'Set by CLAUDE_CODE_AUTO_COMPACT_WINDOW. Unset it to change this setting here.'
+      : policyManaged
+        ? 'Your organization manages this setting'
+        : undefined;
+  const cappedNotice =
+    lockReason === undefined &&
+    configuredTokens !== undefined &&
+    formatTokens(configuredTokens) !== formatTokens(resolved.window)
+      ? `Capped to ${formatTokens(resolved.window)} tokens by the model`
+      : undefined;
+
+  return {
+    id: 'autoCompactWindow',
+    label: 'Auto-compact window',
+    type: 'enum' as const,
+    value: currentValue,
+    options: ['auto', ...sortedNumbers.map(String)],
+    pickToCommit: true,
+    pickerNote: `${isAutoCompactEnabled() ? '' : 'Auto-compact is off, so the window has no effect. '}Applies to ${modelLabel}. Larger sizes use more tokens, especially when resuming long sessions.`,
+    optionLabel(option: string): string {
+      if (option !== 'auto') {
+        return `${formatTokens(Number(option))} tokens`;
+      }
+      const autoResolved = resolveAutoCompactWindow(effectiveModel, undefined);
+      return autoResolved.source === 'experiment' || autoResolved.source === 'clientdata'
+        ? `auto (${formatTokens(autoResolved.window)} tokens)`
+        : 'auto';
+    },
+    ...(cappedNotice !== undefined ? { notice: cappedNotice } : {}),
+    ...(lockReason !== undefined ? { lock: { reason: lockReason, source: 'managed' } } : {}),
+    onChange(nextVal: string) {
+      if (lockReason !== undefined) {
+        return { error: new ConfigSettingRefusalError(lockReason) };
+      }
+      if (nextVal === currentValue) {
+        return undefined;
+      }
+      const message = applyPerModelAutoCompactWindow(nextVal, effectiveModel);
+      if (message.startsWith("Couldn't ") || message.includes('takes precedence')) {
+        return { error: new ConfigSettingRefusalError(message) };
+      }
+      const parsed: 'auto' | number = nextVal === 'auto' ? 'auto' : Number(nextVal);
+      const patch = buildAutoCompactModelSettingsPatch(
+        effectiveModel,
+        { autoCompactWindow: parsed },
+        { autoCompactWindow: parsed === 'auto' ? undefined : parsed },
+      );
+      setSettingsData(prev => ({
+        ...prev,
+        ...(patch.autoCompactWindow !== undefined ? { autoCompactWindow: patch.autoCompactWindow } : {}),
+        ...(patch.modelSettings
+          ? {
+              modelSettings: {
+                ...prev.modelSettings,
+                ...patch.modelSettings,
+              },
+            }
+          : {}),
+      }));
+      return undefined;
+    },
+  };
+}
 
 export function buildSessionAndModelRows(n: ConfigHkeBag): Setting[] {
   const {
@@ -142,6 +267,12 @@ export function buildSessionAndModelRows(n: ConfigHkeBag): Setting[] {
   const showOrgMemoryWrites = (configSessionState.orgMemoryWritesRowSeen ||=
     isOrgMemoryWritesEligible() || projectConfig.orgMemoryWrites === true);
 
+  const autoCompactWindowRow = buildAutoCompactWindowConfigRow({
+    effectiveModel,
+    settingsData,
+    setSettingsData,
+  });
+
   return [
     // Global settings
     {
@@ -161,6 +292,7 @@ export function buildSessionAndModelRows(n: ConfigHkeBag): Setting[] {
         });
       },
     },
+    ...(autoCompactWindowRow ? [autoCompactWindowRow] : []),
     // Official 2.1.302 (#895): Idle compaction row in /config
     ...(isIdleCompactionRowVisible()
       ? [
