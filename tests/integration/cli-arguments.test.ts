@@ -5,9 +5,8 @@ import { Command } from '@commander-js/extra-typings'
 // main.tsx has heavy bootstrap dependencies; we test the CLI argument parsing
 // patterns it uses to ensure correct behavior.
 
-function createTestProgram(): Command {
-  const program = new Command()
-  program
+function createTestProgram() {
+  return new Command()
     .name('claude-code')
     .description('CLI test')
     .exitOverride() // prevent process.exit during tests
@@ -20,7 +19,6 @@ function createTestProgram(): Command {
     .option('--allowedTools <tools...>', 'allowed tools')
     .option('--max-turns <n>', 'max conversation turns', parseInt)
     .version('1.0.0', '-V, --version', 'display version')
-  return program
 }
 
 describe('CLI arguments: option parsing', () => {

@@ -12,7 +12,10 @@
     "musl"
   ],
   "files": [
-    "claude"
+    "claude",
+    "functionHooksWorker.js",
+    "vendor/",
+    "workflow/"
   ],
   "preferUnplugged": true,
   "license": "SEE LICENSE IN README.md",

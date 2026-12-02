@@ -386,10 +386,9 @@ function scanFeatureCallsites(roots: readonly string[]): {
       }
 
       if (ts.isClassExpression(node)) {
-        let next = shadowed
+        let next: ReadonlySet<string> = shadowed
         if (node.name && tracked.has(node.name.text)) {
-          next = new Set(shadowed)
-          next.add(node.name.text)
+          next = new Set([...shadowed, node.name.text])
         }
         ts.forEachChild(node, child => visit(child, next))
         return

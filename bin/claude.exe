@@ -1,3 +1,8 @@
+#!/bin/sh
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if command -v node >/dev/null 2>&1 && [ -f "$SCRIPT_DIR/../cli-wrapper.cjs" ]; then
+  exec node "$SCRIPT_DIR/../cli-wrapper.cjs" "$@"
+fi
 echo "Error: claude native binary not installed." >&2
 echo "" >&2
 echo "Either postinstall did not run (--ignore-scripts, some pnpm configs)" >&2

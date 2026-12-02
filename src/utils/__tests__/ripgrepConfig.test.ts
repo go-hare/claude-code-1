@@ -79,14 +79,32 @@ describe('resolveBuiltinWithFallback', () => {
     writeFileSync(rgPath, '')
   })
 
-  test('non-Windows bundled mode keeps embedded argv0 dispatch', () => {
+  test('non-Windows bundled mode uses builtin rg on stock Bun and embedded argv0 when CLAUDE_CODE_EMBEDDED_RG=1', () => {
     const executablePath = join(tmpDir, 'claude')
-    const result = resolveBundledRipgrep([rgPath], 'linux', executablePath)
+    const stockResult = resolveBundledRipgrep([rgPath], 'linux', executablePath)
+    expect(stockResult.mode).toBe('builtin')
+    expect(stockResult.command).toBe(rgPath)
+    expect(stockResult.argv0).toBeUndefined()
 
-    expect(result.mode).toBe('embedded')
-    expect(result.command).toBe(executablePath)
-    expect(result.args).toEqual(['--no-config'])
-    expect(result.argv0).toBe('rg')
+    const prevEmbedded = process.env.CLAUDE_CODE_EMBEDDED_RG
+    process.env.CLAUDE_CODE_EMBEDDED_RG = '1'
+    try {
+      const embeddedResult = resolveBundledRipgrep(
+        [rgPath],
+        'linux',
+        executablePath,
+      )
+      expect(embeddedResult.mode).toBe('embedded')
+      expect(embeddedResult.command).toBe(executablePath)
+      expect(embeddedResult.args).toEqual(['--no-config'])
+      expect(embeddedResult.argv0).toBe('rg')
+    } finally {
+      if (prevEmbedded === undefined) {
+        delete process.env.CLAUDE_CODE_EMBEDDED_RG
+      } else {
+        process.env.CLAUDE_CODE_EMBEDDED_RG = prevEmbedded
+      }
+    }
   })
 
   test('builtin missing + system rg available -> mode=system, note set', () => {

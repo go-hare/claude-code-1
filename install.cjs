@@ -196,11 +196,13 @@ function main() {
   const dest = path.join(__dirname, 'bin', 'claude.exe')
 
   try {
+    if (process.platform !== 'win32') {
+      try {
+        chmodSync(src, 0o755)
+      } catch {}
+    }
     placeBinary(src, dest)
-    // Bundled claude.exe resolves vendored rg next to process.execPath
-    // (bin/vendor/ripgrep/<platform>/rg[.exe]). Copy platform-package vendor
-    // tree beside the placed binary so Grep/Glob work without system rg.
-    copyVendorBesideBinary(pkgDir, dest)
+    copySupportFilesBesideBinary(pkgDir, dest)
     ensureVendorBinariesExecutable(pkgDir)
     ensureVendorBinariesExecutable(path.dirname(dest))
   } catch (err) {
@@ -212,24 +214,26 @@ function main() {
   }
 }
 
-/**
- * Copy platform package `vendor/` next to the installed native binary.
- * Required on Windows (and useful elsewhere) so builtin ripgrep is found at:
- *   <dir of claude.exe>/vendor/ripgrep/<arch>-win32/rg.exe
- */
-function copyVendorBesideBinary(pkgDir, destBinary) {
-  const srcVendor = path.join(pkgDir, 'vendor')
-  if (!existsSync(srcVendor)) return
-
-  const destVendor = path.join(path.dirname(destBinary), 'vendor')
-  try {
-    mkdirSync(path.dirname(destVendor), { recursive: true })
-    cpSync(srcVendor, destVendor, { recursive: true, force: true })
-  } catch (err) {
-    console.error(
-      `[${WRAPPER_NAME} postinstall] Warning: could not copy vendor helpers: ${err.message}`,
-    )
-    console.error('  Grep/Glob may fall back to system ripgrep if available.')
+function copySupportFilesBesideBinary(pkgDir, destBinary) {
+  const destDir = path.dirname(destBinary)
+  for (const dirName of ['vendor', 'workflow']) {
+    const srcSubdir = path.join(pkgDir, dirName)
+    if (!existsSync(srcSubdir)) continue
+    const destSubdir = path.join(destDir, dirName)
+    try {
+      mkdirSync(path.dirname(destSubdir), { recursive: true })
+      cpSync(srcSubdir, destSubdir, { recursive: true, force: true })
+    } catch (err) {
+      console.error(
+        `[${WRAPPER_NAME} postinstall] Warning: could not copy ${dirName} helpers: ${err.message}`,
+      )
+    }
+  }
+  const srcWorker = path.join(pkgDir, 'functionHooksWorker.js')
+  if (existsSync(srcWorker)) {
+    try {
+      copyFileSync(srcWorker, path.join(destDir, 'functionHooksWorker.js'))
+    } catch {}
   }
 }
 

@@ -46,13 +46,34 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Type check (repo + CI guard scripts + acp-link)
+      - name: Type check (repo + scripts + tests + workspace packages)
         env:
           NODE_OPTIONS: --max-old-space-size=6144
         run: |
           bun run typecheck
           bun run typecheck:scripts
-          bunx tsc -p packages/acp-link/tsconfig.json --noEmit
+          bunx tsc -p tests/tsconfig.json --noEmit
+          for cfg in \
+            packages/acp-link/tsconfig.json \
+            packages/audio-capture-napi/tsconfig.json \
+            packages/cloud-artifacts/tsconfig.json \
+            packages/color-diff-napi/tsconfig.json \
+            packages/image-processor-napi/tsconfig.json \
+            packages/modifiers-napi/tsconfig.json \
+            packages/remote-control-server/tsconfig.json \
+            packages/remote-control-server/web/tsconfig.json \
+            packages/url-handler-napi/tsconfig.json \
+            packages/weixin/tsconfig.json \
+            packages/win-sandbox-native/tsconfig.json \
+            packages/workflow-engine/tsconfig.json \
+            packages/@ant/claude-for-chrome-mcp/tsconfig.json \
+            packages/@ant/computer-use-input/tsconfig.json \
+            packages/@ant/computer-use-mcp/tsconfig.json \
+            packages/@ant/computer-use-swift/tsconfig.json \
+            packages/@ant/ink/tsconfig.json \
+            packages/@ant/model-provider/tsconfig.json; do
+            bunx tsc -p "$cfg" --noEmit
+          done
 
       - name: Lint and format check
         run: bun run check:ci

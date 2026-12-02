@@ -10,6 +10,9 @@
   ],
   "files": [
     "claude.exe",
+    "functionHooksWorker.js",
+    "vendor/",
+    "workflow/",
     "vendor/win-sandbox/srt-win.exe"
   ],
   "preferUnplugged": true,

@@ -217,7 +217,10 @@ function containsAnyKeyword(node: ts.Node): boolean {
   return found
 }
 
-function extractModuleEdges(filePath: string, content: string): ModuleEdges {
+export function extractModuleEdges(
+  filePath: string,
+  content: string,
+): ModuleEdges {
   const sf = ts.createSourceFile(
     filePath,
     content,
@@ -230,19 +233,43 @@ function extractModuleEdges(filePath: string, content: string): ModuleEdges {
   const asAnyLines: number[] = []
   let anyKeywordCount = 0
 
+  const createRequireIdents = new Set<string>(['createRequire'])
+  const moduleNsIdents = new Set<string>()
+  const requireAliasIdents = new Set<string>()
+
+  const isModuleBuiltinSpec = (spec: string): boolean =>
+    spec === 'module' || spec === 'node:module'
+
   for (const stmt of sf.statements) {
     if (ts.isImportDeclaration(stmt)) {
       if (!ts.isStringLiteral(stmt.moduleSpecifier)) continue
       const spec = stmt.moduleSpecifier.text
       const clause = stmt.importClause
       if (!clause) {
-        // side-effect import: `import './foo.js'`
         staticValueSpecs.push(spec)
         continue
       }
       if (clause.isTypeOnly) {
         staticTypeSpecs.push(spec)
         continue
+      }
+      if (isModuleBuiltinSpec(spec)) {
+        if (clause.name) {
+          moduleNsIdents.add(clause.name.text)
+        }
+        if (clause.namedBindings) {
+          if (ts.isNamespaceImport(clause.namedBindings)) {
+            moduleNsIdents.add(clause.namedBindings.name.text)
+          } else if (ts.isNamedImports(clause.namedBindings)) {
+            for (const el of clause.namedBindings.elements) {
+              if (el.isTypeOnly) continue
+              const orig = el.propertyName ? el.propertyName.text : el.name.text
+              if (orig === 'createRequire') {
+                createRequireIdents.add(el.name.text)
+              }
+            }
+          }
+        }
       }
       const hasDefault = Boolean(clause.name)
       const bindings = clause.namedBindings
@@ -283,8 +310,90 @@ function extractModuleEdges(filePath: string, content: string): ModuleEdges {
     }
   }
 
-  // Walk AST for `import('...')`, `require('...')`, `import.meta.require('...')`,
-  // `import x = require('...')`, and `import('...').Type`
+  const unwrapExpr = (expr: ts.Expression): ts.Expression => {
+    let cur = expr
+    while (
+      ts.isParenthesizedExpression(cur) ||
+      ts.isAsExpression(cur) ||
+      ts.isTypeAssertionExpression(cur) ||
+      ts.isNonNullExpression(cur) ||
+      ts.isSatisfiesExpression(cur)
+    ) {
+      cur = cur.expression
+    }
+    return cur
+  }
+
+  const isRequireModuleCall = (raw: ts.Expression): boolean => {
+    const expr = unwrapExpr(raw)
+    if (!ts.isCallExpression(expr) || expr.arguments.length < 1) return false
+    const arg0 = expr.arguments[0]
+    if (
+      !arg0 ||
+      (!ts.isStringLiteral(arg0) && !ts.isNoSubstitutionTemplateLiteral(arg0))
+    ) {
+      return false
+    }
+    if (!isModuleBuiltinSpec(arg0.text)) return false
+    const callee = unwrapExpr(expr.expression)
+    return ts.isIdentifier(callee) && callee.text === 'require'
+  }
+
+  const isCreateRequireCall = (raw: ts.Expression): boolean => {
+    const expr = unwrapExpr(raw)
+    if (!ts.isCallExpression(expr)) return false
+    const callee = unwrapExpr(expr.expression)
+    if (ts.isIdentifier(callee) && createRequireIdents.has(callee.text)) {
+      return true
+    }
+    if (
+      ts.isPropertyAccessExpression(callee) &&
+      callee.name.text === 'createRequire'
+    ) {
+      const recv = unwrapExpr(callee.expression)
+      if (ts.isIdentifier(recv) && moduleNsIdents.has(recv.text)) {
+        return true
+      }
+      if (isRequireModuleCall(recv)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  const collectAliases = (node: ts.Node): void => {
+    if (ts.isVariableDeclaration(node) && node.initializer) {
+      const init = unwrapExpr(node.initializer)
+      if (isRequireModuleCall(init)) {
+        if (ts.isIdentifier(node.name)) {
+          moduleNsIdents.add(node.name.text)
+        } else if (ts.isObjectBindingPattern(node.name)) {
+          for (const el of node.name.elements) {
+            if (!ts.isIdentifier(el.name)) continue
+            const orig =
+              el.propertyName && ts.isIdentifier(el.propertyName)
+                ? el.propertyName.text
+                : el.name.text
+            if (orig === 'createRequire') {
+              createRequireIdents.add(el.name.text)
+            }
+          }
+        }
+      } else if (isCreateRequireCall(init) && ts.isIdentifier(node.name)) {
+        requireAliasIdents.add(node.name.text)
+      }
+    } else if (
+      ts.isBinaryExpression(node) &&
+      node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+      ts.isIdentifier(node.left) &&
+      isCreateRequireCall(node.right)
+    ) {
+      requireAliasIdents.add(node.left.text)
+    }
+    ts.forEachChild(node, collectAliases)
+  }
+  collectAliases(sf)
+
   const visit = (node: ts.Node): void => {
     if (node.kind === ts.SyntaxKind.AnyKeyword) {
       anyKeywordCount++
@@ -313,7 +422,7 @@ function extractModuleEdges(filePath: string, content: string): ModuleEdges {
         (ts.isStringLiteral(firstArg) ||
           ts.isNoSubstitutionTemplateLiteral(firstArg))
       ) {
-        const expr = node.expression
+        const expr = unwrapExpr(node.expression)
         const isMetaRequire =
           (ts.isPropertyAccessExpression(expr) &&
             ts.isMetaProperty(expr.expression) &&
@@ -324,9 +433,21 @@ function extractModuleEdges(filePath: string, content: string): ModuleEdges {
             expr.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
             ts.isStringLiteral(expr.argumentExpression) &&
             expr.argumentExpression.text === 'require')
+        const isRequireOrAlias =
+          ts.isIdentifier(expr) &&
+          (expr.text === 'require' || requireAliasIdents.has(expr.text))
+        const isRequireResolve =
+          ts.isPropertyAccessExpression(expr) &&
+          expr.name.text === 'resolve' &&
+          ((ts.isIdentifier(expr.expression) &&
+            (expr.expression.text === 'require' ||
+              requireAliasIdents.has(expr.expression.text))) ||
+            isCreateRequireCall(expr.expression))
         if (
           expr.kind === ts.SyntaxKind.ImportKeyword ||
-          (ts.isIdentifier(expr) && expr.text === 'require') ||
+          isRequireOrAlias ||
+          isRequireResolve ||
+          isCreateRequireCall(expr) ||
           isMetaRequire
         ) {
           dynamicSpecs.push(firstArg.text)
@@ -910,4 +1031,6 @@ function main(): void {
   process.exit(totalErrors === 0 ? 0 : 1)
 }
 
-main()
+if (import.meta.main) {
+  main()
+}

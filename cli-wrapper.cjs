@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// Fallback launcher for the claude wrapper package.
-//
-// Normally the postinstall script copies the native binary over bin/claude.exe,
-// so this file is never invoked. It exists for environments where postinstall
-// doesn't run (--ignore-scripts).
-//
-// Platform detection + PLATFORMS map is duplicated in install.cjs — keep in sync.
 
 const { spawnSync } = require('child_process')
+const {
+  accessSync,
+  chmodSync,
+  constants: fsConstants,
+  existsSync,
+  statSync,
+} = require('fs')
 const { arch, constants } = require('os')
 const path = require('path')
 
@@ -71,18 +71,42 @@ function getBinaryPath() {
   }
   try {
     const pkgDir = path.dirname(require.resolve(info.pkg + '/package.json'))
-    return path.join(pkgDir, info.bin)
+    const candidate = path.join(pkgDir, info.bin)
+    if (existsSync(candidate)) {
+      return candidate
+    }
   } catch {
-    console.error(
-      `[${WRAPPER_NAME}] Could not find native binary package "${info.pkg}".`,
-    )
-    console.error('  Try reinstalling with: npm install')
-    process.exit(1)
+    // Fall through to placed binary check below
+  }
+
+  const placed = path.join(__dirname, 'bin', 'claude.exe')
+  try {
+    if (existsSync(placed) && statSync(placed).size >= 4096) {
+      return placed
+    }
+  } catch {}
+
+  console.error(
+    `[${WRAPPER_NAME}] Could not find native binary package "${info.pkg}".`,
+  )
+  console.error('  Try reinstalling with: npm install')
+  process.exit(1)
+}
+
+function ensureExecutable(filePath) {
+  if (process.platform === 'win32') return
+  try {
+    accessSync(filePath, fsConstants.X_OK)
+  } catch {
+    try {
+      chmodSync(filePath, 0o755)
+    } catch {}
   }
 }
 
 function main() {
   const binaryPath = getBinaryPath()
+  ensureExecutable(binaryPath)
   const result = spawnSync(binaryPath, process.argv.slice(2), {
     stdio: 'inherit',
     env: { ...process.env, CLAUDE_CODE_INSTALLED_VIA_NPM_WRAPPER: '1' },

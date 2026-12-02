@@ -108,39 +108,76 @@ function getBuiltinRipgrepCandidates(): string[] {
   const suffix = getPlatformPackageSuffix()
 
   if (suffix) {
-    const platformPkg = `claude-code-${suffix}`
-    candidates.push(
-      path.resolve(
-        packageRoot,
-        'node_modules',
-        '@go-hare',
-        platformPkg,
-        'vendor',
-        'ripgrep',
-        platformDir,
-        binaryName,
-      ),
-      path.resolve(
-        packageParent,
-        platformPkg,
-        'vendor',
-        'ripgrep',
-        platformDir,
-        binaryName,
-      ),
-      path.resolve(
-        packageParent,
-        '@go-hare',
-        platformPkg,
-        'vendor',
-        'ripgrep',
-        platformDir,
-        binaryName,
-      ),
-    )
+    const platformPkgs =
+      process.platform === 'linux'
+        ? [`claude-code-${suffix}`, `claude-code-${suffix}-musl`]
+        : [`claude-code-${suffix}`]
+    for (const platformPkg of platformPkgs) {
+      candidates.push(
+        path.resolve(
+          packageRoot,
+          'node_modules',
+          '@go-hare',
+          platformPkg,
+          'vendor',
+          'ripgrep',
+          platformDir,
+          binaryName,
+        ),
+        path.resolve(
+          packageParent,
+          platformPkg,
+          'vendor',
+          'ripgrep',
+          platformDir,
+          binaryName,
+        ),
+        path.resolve(
+          packageParent,
+          '@go-hare',
+          platformPkg,
+          'vendor',
+          'ripgrep',
+          platformDir,
+          binaryName,
+        ),
+      )
+    }
   }
 
   return [...new Set(candidates)]
+}
+
+const embeddedRipgrepProbeCache = new Map<string, boolean>()
+
+function hasEmbeddedRipgrep(executablePath: string): boolean {
+  if (process.env.CLAUDE_CODE_EMBEDDED_RG === '1') return true
+  if (process.env.CLAUDE_CODE_EMBEDDED_RG === '0') return false
+
+  const cached = embeddedRipgrepProbeCache.get(executablePath)
+  if (cached !== undefined) return cached
+
+  if (!existsSync(executablePath)) {
+    embeddedRipgrepProbeCache.set(executablePath, false)
+    return false
+  }
+
+  try {
+    const r = spawnSync(executablePath, ['--version'], {
+      argv0: 'rg',
+      encoding: 'utf8',
+      timeout: 3000,
+      windowsHide: true,
+      env: internalToolSubprocessEnv(),
+    })
+    const supported =
+      r.status === 0 && /^ripgrep \d+\.\d+\.\d+/.test(r.stdout ?? '')
+    embeddedRipgrepProbeCache.set(executablePath, supported)
+    return supported
+  } catch {
+    embeddedRipgrepProbeCache.set(executablePath, false)
+    return false
+  }
 }
 
 export function resolveBundledRipgrep(
@@ -149,16 +186,16 @@ export function resolveBundledRipgrep(
   executablePath: string = process.execPath,
   systemRgPath?: string | null,
 ): RipgrepConfig {
-  if (platform === 'win32') {
-    return resolveBuiltinWithFallback(builtinPaths, systemRgPath, platform)
+  if (platform !== 'win32' && hasEmbeddedRipgrep(executablePath)) {
+    return {
+      mode: 'embedded',
+      command: executablePath,
+      args: ['--no-config'],
+      argv0: 'rg',
+    }
   }
 
-  return {
-    mode: 'embedded',
-    command: executablePath,
-    args: ['--no-config'],
-    argv0: 'rg',
-  }
+  return resolveBuiltinWithFallback(builtinPaths, systemRgPath, platform)
 }
 
 function readRipgrepVersion(command: string): string | null {

@@ -426,7 +426,9 @@ describe('2.1.331 Wave 7 — BuiltinPlugins, ChangeDetector, Workflow, UpstreamP
     const server = createServer((req, res) => {
       if (req.url === '/v1/code/upstreamproxy/ca-cert') {
         res.writeHead(200, { 'content-type': 'text/plain' })
-        res.end('---CCR-CA---')
+        res.end(
+          '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n',
+        )
         return
       }
       res.writeHead(404)

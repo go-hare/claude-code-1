@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import {
   clearBundledWorkflows,
   getBundledWorkflow,
@@ -93,5 +95,35 @@ describe('bundled code-review workflow (2.1.207 CDd)', () => {
       'Sweep',
       'Synthesize',
     ])
+  })
+
+  test('A-H5: bundled workflows are statically embedded for SEA binaries and copied by publish.ts', () => {
+    const initSource = readFileSync(
+      resolve(import.meta.dir, '../bundled/init.ts'),
+      'utf8',
+    )
+    expect(initSource).toContain("with { type: 'text' }")
+    expect(initSource).toContain('deep-research.js')
+    expect(initSource).toContain('code-review.js')
+    // Must not hard-require on-disk readFileSync when embedded source is present
+    initBundledWorkflows()
+    const embeddedDeep = getBundledWorkflow('deep-research')
+    const embeddedReview = getBundledWorkflow('code-review')
+    const diskDeep = readFileSync(
+      resolve(import.meta.dir, '../bundled/deep-research.js'),
+      'utf8',
+    )
+    const diskReview = readFileSync(
+      resolve(import.meta.dir, '../bundled/code-review.js'),
+      'utf8',
+    )
+    expect(embeddedDeep).toBe(diskDeep)
+    expect(embeddedReview).toBe(diskReview)
+
+    const publishSource = readFileSync(
+      resolve(import.meta.dir, '../../../scripts/publish.ts'),
+      'utf8',
+    )
+    expect(publishSource).toContain('copyBundledWorkflowsToPlatformPkg')
   })
 })

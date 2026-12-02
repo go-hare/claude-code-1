@@ -4,7 +4,7 @@ import { join } from 'path'
 import { getMacroDefines } from './scripts/defines.ts'
 import { DEFAULT_BUILD_FEATURES } from './scripts/defines.ts'
 
-const outdir = 'dist'
+const outdir = process.env.CLAUDE_BUILD_OUTDIR || 'dist'
 
 // Step 1: Clean output directory
 rmSync(outdir, { recursive: true, force: true })
@@ -15,10 +15,15 @@ const envFeatures = Object.keys(process.env)
   .map(k => k.replace('FEATURE_', ''))
 const features = [...new Set([...DEFAULT_BUILD_FEATURES, ...envFeatures])]
 
-// Step 2: Bundle with splitting
 const result = await Bun.build({
-  entrypoints: ['src/entrypoints/cli.tsx'],
+  entrypoints: [
+    'src/entrypoints/cli.tsx',
+    'src/utils/plugins/functionHooksWorker.ts',
+  ],
   outdir,
+  naming: {
+    entry: '[name].[ext]',
+  },
   target: 'node',
   splitting: true,
   sourcemap: 'linked',
@@ -90,14 +95,18 @@ const audioCaptureDir = join(outdir, 'vendor', 'audio-capture')
 await cp('vendor/audio-capture', audioCaptureDir, { recursive: true })
 console.log(`Copied vendor/audio-capture/ → ${audioCaptureDir}/`)
 
-const ripgrepSrc = 'src/utils/vendor/ripgrep'
 const ripgrepDir = join(outdir, 'vendor', 'ripgrep')
-if (existsSync(ripgrepSrc)) {
-  await cp(ripgrepSrc, ripgrepDir, { recursive: true })
-  console.log(`Copied ${ripgrepSrc}/ → ${ripgrepDir}/`)
-} else {
+let copiedRipgrep = false
+for (const ripgrepSrc of ['vendor/ripgrep', 'src/utils/vendor/ripgrep']) {
+  if (existsSync(ripgrepSrc)) {
+    await cp(ripgrepSrc, ripgrepDir, { recursive: true, force: true })
+    console.log(`Copied ${ripgrepSrc}/ → ${ripgrepDir}/`)
+    copiedRipgrep = true
+  }
+}
+if (!copiedRipgrep) {
   console.warn(
-    `Warning: ${ripgrepSrc}/ not found (postinstall download may have been skipped or failed); skipping vendored ripgrep copy`,
+    'Warning: neither vendor/ripgrep/ nor src/utils/vendor/ripgrep/ found; skipping vendored ripgrep copy',
   )
 }
 

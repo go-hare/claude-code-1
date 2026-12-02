@@ -12,42 +12,63 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { registerBundledWorkflow } from '@claude-code/workflow-engine'
 import { distRoot } from '../../utils/distRoot.js'
+import codeReviewEmbedded from './code-review.js' with { type: 'text' }
+import deepResearchEmbedded from './deep-research.js' with { type: 'text' }
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url))
 
-function resolveBundledWorkflowPath(filename: string): string {
+export function resolveBundledWorkflowPath(filename: string): string {
   const localPath = join(CURRENT_DIR, filename)
   if (existsSync(localPath)) return localPath
   const distPath = join(distRoot, 'workflow', 'bundled', filename)
   if (existsSync(distPath)) return distPath
+  const execDir = dirname(process.execPath)
+  const execDirPath = join(execDir, 'workflow', 'bundled', filename)
+  if (existsSync(execDirPath)) return execDirPath
+  const pkgRootPath = join(dirname(execDir), 'workflow', 'bundled', filename)
+  if (existsSync(pkgRootPath)) return pkgRootPath
   return join(distRoot, 'src', 'workflow', 'bundled', filename)
 }
 
-// Process-global flag matching the process-global `bundled` map inside
-// `@claude-code/workflow-engine` so bundled workflows are only read and
-// registered once per process rather than re-reading disk per ALS host.
+function loadBundledWorkflowSource(
+  filename: string,
+  embedded: string,
+): string | null {
+  if (typeof embedded === 'string' && embedded.length > 0) {
+    return embedded
+  }
+  const resolved = resolveBundledWorkflowPath(filename)
+  if (!existsSync(resolved)) {
+    return null
+  }
+  return readFileSync(resolved, 'utf-8')
+}
+
 let initialized = false
 
 export function initBundledWorkflows(): void {
   if (initialized) return
-  initialized = true
 
-  // densable 2.1.218 #29: /deep-research is user-slash only. Keep the workflow
-  // resolvable by name (skill expands to Workflow({name:'deep-research'})),
-  // but hide it from the default model-facing list so the model does not
-  // proactively pick it the way it could a public named workflow.
-  registerBundledWorkflow(
-    'deep-research',
-    readFileSync(resolveBundledWorkflowPath('deep-research.js'), 'utf-8'),
-    { hidden: true },
+  const deepResearchScript = loadBundledWorkflowSource(
+    'deep-research.js',
+    deepResearchEmbedded,
+  )
+  const codeReviewScript = loadBundledWorkflowSource(
+    'code-review.js',
+    codeReviewEmbedded,
   )
 
-  // Official CDd: pyo(..., { hidden: true }) — skill-launched only.
-  registerBundledWorkflow(
-    'code-review',
-    readFileSync(resolveBundledWorkflowPath('code-review.js'), 'utf-8'),
-    { hidden: true },
-  )
+  if (deepResearchScript !== null) {
+    registerBundledWorkflow('deep-research', deepResearchScript, {
+      hidden: true,
+    })
+  }
+  if (codeReviewScript !== null) {
+    registerBundledWorkflow('code-review', codeReviewScript, { hidden: true })
+  }
+  if (deepResearchScript !== null && codeReviewScript !== null) {
+    initialized = true
+  }
 }
 
 /** Test helper. */

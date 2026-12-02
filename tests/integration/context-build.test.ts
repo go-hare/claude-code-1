@@ -1,31 +1,39 @@
 import { describe, expect, test } from 'bun:test'
+import type { ToolUseContext } from '../../src/Tool'
 import {
-  stripHtmlComments,
-  isMemoryFilePath,
   getLargeMemoryFiles,
+  isMemoryFilePath,
+  type MemoryFileInfo,
+  stripHtmlComments,
 } from '../../src/utils/claudemd'
 import { buildEffectiveSystemPrompt } from '../../src/utils/systemPrompt'
-import {
-  createTempDir,
-  cleanupTempDir,
-  writeTempFile,
-} from '../mocks/file-system'
+
+const emptyToolUseContext: Pick<ToolUseContext, 'options'> = {
+  options: {} as ToolUseContext['options'],
+}
 
 // ─── CLAUDE.md Integration with System Prompt ─────────────────────────
 
 describe('Context build: CLAUDE.md + system prompt integration', () => {
   test('buildEffectiveSystemPrompt passes through default prompt', () => {
     const result = buildEffectiveSystemPrompt({
-      defaultSystemPrompt: 'You are Claude.',
+      mainThreadAgentDefinition: undefined,
+      toolUseContext: emptyToolUseContext,
+      customSystemPrompt: undefined,
+      defaultSystemPrompt: ['You are Claude.'],
+      appendSystemPrompt: undefined,
     })
-    // Result is an array of strings (may be split differently)
     const joined = Array.from(result).join('')
     expect(joined).toBe('You are Claude.')
   })
 
   test('buildEffectiveSystemPrompt handles empty prompts', () => {
     const result = buildEffectiveSystemPrompt({
-      defaultSystemPrompt: '',
+      mainThreadAgentDefinition: undefined,
+      toolUseContext: emptyToolUseContext,
+      customSystemPrompt: undefined,
+      defaultSystemPrompt: [],
+      appendSystemPrompt: undefined,
     })
     const joined = Array.from(result).join('')
     expect(joined).toBe('')
@@ -33,7 +41,11 @@ describe('Context build: CLAUDE.md + system prompt integration', () => {
 
   test('buildEffectiveSystemPrompt with overrideSystemPrompt replaces everything', () => {
     const result = buildEffectiveSystemPrompt({
-      defaultSystemPrompt: 'Default',
+      mainThreadAgentDefinition: undefined,
+      toolUseContext: emptyToolUseContext,
+      customSystemPrompt: undefined,
+      defaultSystemPrompt: ['Default'],
+      appendSystemPrompt: undefined,
       overrideSystemPrompt: 'Override',
     })
     const joined = Array.from(result).join('')
@@ -42,8 +54,11 @@ describe('Context build: CLAUDE.md + system prompt integration', () => {
 
   test('buildEffectiveSystemPrompt with customSystemPrompt replaces default', () => {
     const result = buildEffectiveSystemPrompt({
-      defaultSystemPrompt: 'Default',
+      mainThreadAgentDefinition: undefined,
+      toolUseContext: emptyToolUseContext,
       customSystemPrompt: 'Custom',
+      defaultSystemPrompt: ['Default'],
+      appendSystemPrompt: undefined,
     })
     const joined = Array.from(result).join('')
     expect(joined).toBe('Custom')
@@ -51,13 +66,15 @@ describe('Context build: CLAUDE.md + system prompt integration', () => {
 
   test('buildEffectiveSystemPrompt with appendSystemPrompt includes both', () => {
     const result = buildEffectiveSystemPrompt({
-      defaultSystemPrompt: 'Main prompt',
+      mainThreadAgentDefinition: undefined,
+      toolUseContext: emptyToolUseContext,
+      customSystemPrompt: undefined,
+      defaultSystemPrompt: ['Main prompt'],
       appendSystemPrompt: 'Appended',
     })
     const joined = Array.from(result).join('')
     expect(joined).toContain('Main prompt')
     expect(joined).toContain('Appended')
-    // Appended should come after main
     expect(joined.indexOf('Main prompt')).toBeLessThan(
       joined.indexOf('Appended'),
     )
@@ -67,8 +84,6 @@ describe('Context build: CLAUDE.md + system prompt integration', () => {
 // ─── CLAUDE.md Discovery with Real File System ───────────────────────
 
 describe('Context build: CLAUDE.md file system integration', () => {
-  let tempDir: string
-
   test('strips HTML comments from CLAUDE.md content', () => {
     const input = '<!-- this is a comment -->Actual content'
     const { content, stripped } = stripHtmlComments(input)
@@ -100,9 +115,9 @@ describe('Context build: large memory file filtering', () => {
   })
 
   test('getLargeMemoryFiles returns empty when all files are small', () => {
-    const files = [
-      { path: '/a/CLAUDE.md', content: 'small' },
-      { path: '/b/CLAUDE.md', content: 'also small' },
+    const files: MemoryFileInfo[] = [
+      { path: '/a/CLAUDE.md', type: 'Project', content: 'small' },
+      { path: '/b/CLAUDE.md', type: 'Project', content: 'also small' },
     ]
     expect(getLargeMemoryFiles(files)).toEqual([])
   })

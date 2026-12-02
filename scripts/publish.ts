@@ -39,7 +39,8 @@ interface PlatformInfo {
   bunTarget: string
   binaryName: string
   pkgDir: string
-  ripgrepDir?: string
+  ripgrepDir: string
+  audioCaptureDir: string
 }
 
 const PLATFORMS: Record<string, PlatformInfo> = {
@@ -48,42 +49,56 @@ const PLATFORMS: Record<string, PlatformInfo> = {
     binaryName: 'claude',
     pkgDir: 'packages/@go-hare/claude-code-darwin-arm64',
     ripgrepDir: 'arm64-darwin',
+    audioCaptureDir: 'arm64-darwin',
   },
   'darwin-x64': {
     bunTarget: 'bun-darwin-x64',
     binaryName: 'claude',
     pkgDir: 'packages/@go-hare/claude-code-darwin-x64',
+    ripgrepDir: 'x64-darwin',
+    audioCaptureDir: 'x64-darwin',
   },
   'linux-x64': {
     bunTarget: 'bun-linux-x64',
     binaryName: 'claude',
     pkgDir: 'packages/@go-hare/claude-code-linux-x64',
+    ripgrepDir: 'x64-linux',
+    audioCaptureDir: 'x64-linux',
   },
   'linux-arm64': {
     bunTarget: 'bun-linux-arm64',
     binaryName: 'claude',
     pkgDir: 'packages/@go-hare/claude-code-linux-arm64',
+    ripgrepDir: 'arm64-linux',
+    audioCaptureDir: 'arm64-linux',
   },
   'linux-x64-musl': {
     bunTarget: 'bun-linux-x64-musl',
     binaryName: 'claude',
     pkgDir: 'packages/@go-hare/claude-code-linux-x64-musl',
+    ripgrepDir: 'x64-linux',
+    audioCaptureDir: 'x64-linux',
   },
   'linux-arm64-musl': {
     bunTarget: 'bun-linux-arm64-musl',
     binaryName: 'claude',
     pkgDir: 'packages/@go-hare/claude-code-linux-arm64-musl',
+    ripgrepDir: 'arm64-linux',
+    audioCaptureDir: 'arm64-linux',
   },
   'win32-x64': {
     bunTarget: 'bun-windows-x64',
     binaryName: 'claude.exe',
     pkgDir: 'packages/@go-hare/claude-code-win32-x64',
     ripgrepDir: 'x64-win32',
+    audioCaptureDir: 'x64-win32',
   },
   'win32-arm64': {
     bunTarget: 'bun-windows-arm64',
     binaryName: 'claude.exe',
     pkgDir: 'packages/@go-hare/claude-code-win32-arm64',
+    ripgrepDir: 'arm64-win32',
+    audioCaptureDir: 'arm64-win32',
   },
 }
 
@@ -99,7 +114,7 @@ function buildBinary(platformKey: string): string {
     process.exit(1)
   }
 
-  const outdir = 'dist'
+  const outdir = process.env.CLAUDE_BUILD_OUTDIR || 'dist'
   rmSync(outdir, { recursive: true, force: true })
   mkdirSync(outdir, { recursive: true })
 
@@ -108,7 +123,10 @@ function buildBinary(platformKey: string): string {
     .map(k => k.replace('FEATURE_', ''))
   const features = [...new Set([...DEFAULT_BUILD_FEATURES, ...envFeatures])]
 
-  const defines = getMacroDefines()
+  const defines = {
+    ...getMacroDefines(),
+    'process.env.NODE_ENV': JSON.stringify('production'),
+  }
   const defineArgs = Object.entries(defines).flatMap(([k, v]) => [
     '-d',
     `${k}:${v}`,
@@ -116,6 +134,7 @@ function buildBinary(platformKey: string): string {
   const featureArgs = features.flatMap(name => ['--feature', name])
 
   const outFile = join(outdir, info.binaryName)
+  const workerOutFile = join(outdir, 'functionHooksWorker.js')
   const isCurrentPlatform = platformKey === getCurrentPlatform()
   const targetArgs = isCurrentPlatform ? [] : ['--target', info.bunTarget]
   const executablePathArgs = process.env.BUN_COMPILE_EXECUTABLE_PATH
@@ -128,6 +147,7 @@ function buildBinary(platformKey: string): string {
       'bun',
       'build',
       'src/entrypoints/cli.tsx',
+      'src/utils/plugins/functionHooksWorker.ts',
       '--compile',
       '--outfile',
       outFile,
@@ -144,7 +164,27 @@ function buildBinary(platformKey: string): string {
     process.exit(1)
   }
 
-  console.log(`Compiled: ${outFile}`)
+  const workerResult = Bun.spawnSync(
+    [
+      'bun',
+      'build',
+      'src/utils/plugins/functionHooksWorker.ts',
+      '--target',
+      'bun',
+      '--outfile',
+      workerOutFile,
+      ...defineArgs,
+      ...featureArgs,
+    ],
+    { stdio: ['inherit', 'inherit', 'inherit'] },
+  )
+
+  if (workerResult.exitCode !== 0) {
+    console.error(`Worker bundle failed for ${platformKey}`)
+    process.exit(1)
+  }
+
+  console.log(`Compiled: ${outFile} (+ ${workerOutFile})`)
   return outFile
 }
 
@@ -159,7 +199,56 @@ function copyToPlatformPkg(binaryPath: string, platformKey: string): void {
   }
 
   copyFileSync(binaryPath, dest)
+  if (!platformKey.startsWith('win32')) chmodSync(dest, 0o755)
   console.log(`Copied binary to ${dest}`)
+}
+
+function copyFunctionHooksWorkerToPlatformPkg(
+  workerPath: string,
+  platformKey: string,
+): void {
+  const info = PLATFORMS[platformKey]
+  if (!info || !existsSync(workerPath)) return
+
+  const dest = join(ROOT, info.pkgDir, 'functionHooksWorker.js')
+  if (resolve(workerPath) === resolve(dest)) return
+  copyFileSync(workerPath, dest)
+  console.log(`Copied functionHooksWorker.js to ${dest}`)
+}
+
+function copyAudioCaptureToPlatformPkg(platformKey: string): void {
+  const info = PLATFORMS[platformKey]
+  if (!info) return
+
+  const addonName = 'audio-capture.node'
+  const src = join(
+    ROOT,
+    'vendor',
+    'audio-capture',
+    info.audioCaptureDir,
+    addonName,
+  )
+  const destDir = join(
+    ROOT,
+    info.pkgDir,
+    'vendor',
+    'audio-capture',
+    info.audioCaptureDir,
+  )
+  const dest = join(destDir, addonName)
+
+  if (!existsSync(src)) {
+    console.warn(`Vendored audio-capture not found at ${src}, skipping.`)
+    return
+  }
+  if (resolve(src) === resolve(dest)) {
+    console.log(`Vendored audio-capture already present at ${dest}`)
+    return
+  }
+
+  mkdirSync(destDir, { recursive: true })
+  copyFileSync(src, dest)
+  console.log(`Copied audio-capture to ${dest}`)
 }
 
 function copyRipgrepToPlatformPkg(platformKey: string): void {
@@ -196,6 +285,29 @@ function copyRipgrepToPlatformPkg(platformKey: string): void {
   copyFileSync(src, dest)
   if (!platformKey.startsWith('win32')) chmodSync(dest, 0o755)
   console.log(`Copied ripgrep to ${dest}`)
+}
+
+function copyBundledWorkflowsToPlatformPkg(platformKey: string): void {
+  const info = PLATFORMS[platformKey]
+  if (!info) return
+
+  const srcDir = join(ROOT, 'src', 'workflow', 'bundled')
+  const destDir = join(ROOT, info.pkgDir, 'workflow', 'bundled')
+  const files = ['deep-research.js', 'code-review.js']
+  let copied = 0
+  for (const filename of files) {
+    const src = join(srcDir, filename)
+    if (!existsSync(src)) {
+      console.warn(`Bundled workflow not found at ${src}, skipping.`)
+      continue
+    }
+    mkdirSync(destDir, { recursive: true })
+    copyFileSync(src, join(destDir, filename))
+    copied++
+  }
+  if (copied > 0) {
+    console.log(`Copied ${copied} bundled workflow(s) to ${destDir}`)
+  }
 }
 
 function copyClipboardImageToPlatformPkg(platformKey: string): void {
@@ -314,12 +426,14 @@ function copyWinSandboxToPlatformPkg(platformKey: string): void {
 const MAIN_PKG_STRIP_FIELDS = [
   'workspaces',
   'exports',
+  'dependencies',
   'devDependencies',
   'peerDependencies',
   'peerDependenciesMeta',
   'overrides',
   'resolutions',
   'packageManager',
+  'lint-staged',
 ] as const
 
 /**
@@ -385,6 +499,17 @@ function publishMainPackage(): void {
       }
     }
 
+    if (
+      pkg.optionalDependencies &&
+      typeof pkg.optionalDependencies === 'object'
+    ) {
+      const optionalDeps = {
+        ...(pkg.optionalDependencies as Record<string, string>),
+      }
+      delete optionalDeps['doubaoime-asr']
+      pkg.optionalDependencies = optionalDeps
+    }
+
     pkg.files = [
       'bin/claude.exe',
       'install.cjs',
@@ -392,9 +517,14 @@ function publishMainPackage(): void {
       'README.md',
     ]
 
-    if (pkg.workspaces || pkg.exports) {
+    if (
+      pkg.workspaces ||
+      pkg.exports ||
+      pkg.dependencies ||
+      pkg['lint-staged']
+    ) {
       console.error(
-        'Internal error: staged main package.json still has workspaces or exports',
+        'Internal error: staged main package.json still has monorepo-only fields',
       )
       process.exit(1)
     }
@@ -416,15 +546,19 @@ function publishMainPackage(): void {
       }
       copyFileSync(src, join(staging, rel))
     }
+    if (process.platform !== 'win32') {
+      chmodSync(join(staging, 'cli-wrapper.cjs'), 0o755)
+    }
 
-    // Keep the tiny bin stub that npm uses as the package bin entry; real
-    // native binary is placed by postinstall from optionalDependencies.
     const binStub = join(ROOT, 'bin', 'claude.exe')
     if (!existsSync(binStub)) {
       console.error('Missing bin/claude.exe stub for main package publish')
       process.exit(1)
     }
     copyFileSync(binStub, join(staging, 'bin', 'claude.exe'))
+    if (process.platform !== 'win32') {
+      chmodSync(join(staging, 'bin', 'claude.exe'), 0o755)
+    }
 
     const result = Bun.spawnSync(
       ['npm', 'publish', '--access', 'public', ...dryRunFlag],
@@ -474,11 +608,20 @@ function main() {
   const targetPlatform = platformArg || getCurrentPlatform()
 
   if (!publishOnly) {
+    const outdir = process.env.CLAUDE_BUILD_OUTDIR || 'dist'
     const binaryPath = buildBinary(targetPlatform)
-    copyToPlatformPkg(binaryPath, targetPlatform)
-    copyRipgrepToPlatformPkg(targetPlatform)
-    copyClipboardImageToPlatformPkg(targetPlatform)
-    copyWinSandboxToPlatformPkg(targetPlatform)
+    if (!process.env.CLAUDE_BUILD_OUTDIR) {
+      copyToPlatformPkg(binaryPath, targetPlatform)
+      copyFunctionHooksWorkerToPlatformPkg(
+        join(outdir, 'functionHooksWorker.js'),
+        targetPlatform,
+      )
+      copyRipgrepToPlatformPkg(targetPlatform)
+      copyAudioCaptureToPlatformPkg(targetPlatform)
+      copyBundledWorkflowsToPlatformPkg(targetPlatform)
+      copyClipboardImageToPlatformPkg(targetPlatform)
+      copyWinSandboxToPlatformPkg(targetPlatform)
+    }
     console.log(`\nBuild complete for ${targetPlatform}.`)
   }
 
@@ -489,7 +632,14 @@ function main() {
       process.exit(1)
     }
     if (publishOnly) {
+      const outdir = process.env.CLAUDE_BUILD_OUTDIR || 'dist'
+      copyFunctionHooksWorkerToPlatformPkg(
+        join(outdir, 'functionHooksWorker.js'),
+        targetPlatform,
+      )
       copyRipgrepToPlatformPkg(targetPlatform)
+      copyAudioCaptureToPlatformPkg(targetPlatform)
+      copyBundledWorkflowsToPlatformPkg(targetPlatform)
       copyClipboardImageToPlatformPkg(targetPlatform)
       copyWinSandboxToPlatformPkg(targetPlatform)
     }

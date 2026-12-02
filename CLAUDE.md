@@ -56,9 +56,10 @@ bun run check:ci          # 非改写复核，等同 CI 的 `biome ci .`（prech
 bun run check:unused
 
 # 产物完整性与架构护栏
-bun run check:bundle      # 产物完整性体检（断链、未打包三方依赖、未受保护 import.meta.dir）
+bun run check:bundle      # 产物完整性体检（断链、必需产物 functionHooksWorker/ripgrep/workflow、Worker 相对引用、未打包三方依赖、未受保护 import.meta.dir）
 bun run check:arch        # 架构适应度护栏（6 项红线：0 packages->src、32 子域 0 SCC + 全局 SCC 棘轮 ≤2、0/0 层间倒挂 + 静态边棘轮、5k 行上限含 packages/ Rust `.rs`、0 stub 残留、0 生产嵌套 as any + AnyKeyword 注解棘轮）
 bun run check:mocks       # 部分 mock.module() 污染体检（含收紧 spread 检查与未还原 mock 棘轮，必须 0 新增告警）
+bun run typecheck:scripts # 构建与脚本全量类型检查（覆盖 build.ts 与 scripts/**/*.ts）
 
 # Full check (typecheck + lint fix + test + docs) — 任务完成后必须运行
 bun run precheck
@@ -82,7 +83,7 @@ bun run docs:dev
 ### Runtime & Build
 
 - **Runtime**: Bun (not Node.js). All imports, builds, and execution use Bun APIs.
-- **Build**: 单轨 Bun 原生构建（对齐官方，已移除历史 Vite 备选流水线）。`build.ts` 执行 `Bun.build({ target: 'node', splitting: true })`，入口 `src/entrypoints/cli.tsx`，输出 `dist/cli.js` + chunk files。Build 默认启用 46 个 feature（见下方 Feature Flag 段）。构建后自动兼容处理 `import.meta.require` 与 `globalThis.Bun` 解构（产物 bun/node 都可运行；生产代码禁止未受保护的 Bun 专用 `import.meta.dir`，路径解析统一使用 `dirname(fileURLToPath(import.meta.url))` 或 `distRoot`，由 `bun run check:bundle` 与 CI Node.js 冒烟门禁强制校验）。构建时会将 `vendor/audio-capture/`、`src/utils/vendor/ripgrep/`、`vendor/clipboard-image/`、`vendor/claude-code-mods/` 与 `src/workflow/bundled/*.js` 复制到 `dist/` 下，存在可选 Windows `win-sandbox`（`srt-win.exe`）时亦复制到 `dist/vendor/win-sandbox/`。原生平台二进制由 `scripts/publish.ts`（`bun build --compile`）生成。
+- **Build**: 单轨 Bun 原生构建（对齐官方，已移除历史 Vite 备选流水线）。`build.ts` 执行 `Bun.build({ target: 'node', splitting: true })`，入口 `src/entrypoints/cli.tsx` 与 `src/utils/plugins/functionHooksWorker.ts`，输出 `dist/cli.js`、`dist/functionHooksWorker.js` + chunk files。Build 默认启用 46 个 feature（见下方 Feature Flag 段）。构建后自动兼容处理 `import.meta.require` 与 `globalThis.Bun` 解构（产物 bun/node 都可运行；生产代码禁止未受保护的 Bun 专用 `import.meta.dir`，路径解析统一使用 `dirname(fileURLToPath(import.meta.url))` 或 `distRoot`，由 `bun run check:bundle` 与 CI Node.js 冒烟门禁强制校验）。构建时会将 `vendor/audio-capture/`、`vendor/ripgrep/`（及可选 `src/utils/vendor/ripgrep/`）、`vendor/clipboard-image/`、`vendor/claude-code-mods/` 与 `src/workflow/bundled/*.js` 复制到 `dist/` 下，存在可选 Windows `win-sandbox`（`srt-win.exe`）时亦复制到 `dist/vendor/win-sandbox/`。原生平台二进制由 `scripts/publish.ts`（`bun build --compile`）生成。
 - **Vendor 路径解析**: 构建后 chunk 文件位于 `dist/` 下，vendor 二进制在 `dist/vendor/`。`src/utils/distRoot.ts` 提供共享的 `distRoot` 函数，通过 `import.meta.url` 路径中 `lastIndexOf('dist')` 或 `lastIndexOf('src')` 定位根目录。`ripgrep.ts`、`computerUse/setup.ts`、`claudeInChrome/setup.ts`、`updateCCB.ts` 均使用 `distRoot` 而非内联 `import.meta.url` 路径推算。`packages/audio-capture-napi/src/index.ts` 有独立的 `lastIndexOf('dist')` 逻辑，功能等价。
 - **为什么必须保持 `splitting: true`**: Bun/JSC 会全量解析单个大 JS 文件的 bytecode 和 JIT，单文件 17MB 产物导致 RSS 暴涨至 ~1GB（Node/V8 懒解析仅需 ~220MB）。代码分割为小 chunk 后 Bun 按需加载，`--version` RSS 从 966MB 降至 35MB，完整加载从 1GB+ 降至 ~500MB。
 - **Dev mode**: `scripts/dev.ts` 通过 Bun `-d` flag 注入 `MACRO.*` defines，运行 `src/entrypoints/cli.tsx`。默认启用全部 feature。
@@ -91,7 +92,7 @@ bun run docs:dev
 - **Lint/Format**: Biome (`biome.json`)。覆盖 `src/`、`scripts/`、`packages/` 全项目（含 `packages/@ant/`）。`bun run lint` / `bun run lint:fix` / `bun run format` / `bun run check` / `bun run check:fix`。43 条规则因 decompiled 代码被关闭，仅保留 `recommended` 基线。
 - **Pre-commit**: husky + lint-staged。提交时自动对暂存文件执行 `biome check --fix`（TS/JS）和 `biome format --write`（JSON）。
 - **Defines**: 集中管理在 `scripts/defines.ts`，`MACRO.VERSION` **从 `package.json` 读取**以避免版本漂移。改版本号只改 `package.json`。
-- **CI**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `push` / `pull_request` 到 `main` 时使用锁定版本 `bun 1.3.11` 并行执行静态门禁 job（`typecheck` + `typecheck:scripts` + `acp-link`、`bun run check:ci`、`bun run docs:check --quiet`、`bun run check:arch`、`bun run check:mocks`、`bun run build && bun run check:bundle` + Node.js 双运行时冒烟 `node dist/cli.js --version && node dist/cli.js --help`）、Rust 单元测试与 `srt-win` 构建 job（`cargo test` + `cargo build --release --features test-harness`），以及 4 路 `strategy.matrix` 全库分片隔离测试门禁（`bun run test:ci --shard=1..4/4 --randomize`，动态扫描 100% 覆盖全部 **3,125** 个测试文件 / **116** 个子系统隔离批次，杜绝 Bun 进程全局 `mock.module` 跨目录污染）；本地提交前仍应执行 `bun run precheck`。
+- **CI**: [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 在 `push` / `pull_request` 到 `main` 时使用锁定版本 `bun 1.3.11` 并行执行静态门禁 job（`typecheck` + `typecheck:scripts` + `tests/tsconfig.json` + 14 个独立 workspace package `tsconfig.json`、`bun run check:ci`、`bun run docs:check --quiet`、`bun run check:arch`、`bun run check:mocks`、`bun run build && bun run check:bundle` + Node.js 双运行时冒烟 `node dist/cli.js --version && node dist/cli.js --help`）、Rust 单元测试与 `srt-win` 构建 job（`cargo test` + `cargo build --release --features test-harness`），以及 4 路 `strategy.matrix` 全库分片隔离测试门禁（`bun run test:ci --shard=1..4/4 --randomize`，动态扫描 100% 覆盖全部 **3,125** 个测试文件 / **116** 个子系统隔离批次，杜绝 Bun 进程全局 `mock.module` 跨目录污染）；本地提交前仍应执行 `bun run precheck`。
 
 ### Entry & Bootstrap
 
@@ -164,7 +165,7 @@ bun run docs:dev
 ### UI Layer (Ink)
 
 - **`packages/@ant/ink/`** — Custom Ink framework（forked/internal），包含 components、core、hooks、keybindings、theme（含 `ThemeProvider`）、utils。注意：`src/ink.ts` 与 `src/ink/` 均不存在。
-- **`src/components/`** — 184 个组件目录/文件（不含 `__tests__/` 为 183 个），渲染于终端 Ink 环境中。关键组件：
+- **`src/components/`** — 186 个组件目录/文件（不含 `__tests__/` 为 185 个），渲染于终端 Ink 环境中。关键组件：
   - `App.tsx` — Root provider (AppState, Stats, FpsMetrics)
   - `Messages.tsx` / `MessageRow.tsx` — Conversation message rendering
   - `PromptInput/` — User input handling
@@ -373,7 +374,7 @@ Effort 解析对齐 densable 2.1.289 的 model-driven 链路：`sessionEffort`�
 
 - **框架**: `bun:test`（内置断言 + mock）
 - **单元测试**: 就近放置于 `src/**/__tests__/`，文件名 `<module>.test.ts`
-- **集成测试**: `tests/integration/` — 6 个文件（cli-arguments, context-build, message-pipeline, tool-chain, autonomy-lifecycle-user-flow, dependency-overrides）
+- **集成测试**: `tests/integration/` — 7 个文件（cli-arguments, context-build, message-pipeline, tool-chain, autonomy-lifecycle-user-flow, dependency-overrides, build-and-packaging-gates）
 - **规模**: 约 3,110+ 个测试文件（`*.test.ts(x)` / `*.spec.ts(x)`）
 - **对齐回归测试**: `*.NNN.test.ts`（`NNN` = densable 版本号，如 `hasReleasedTerminal.238.test.ts`）约 450 个。这些锁的是「官方在 2.1.NNN 的行为」，看起来测得琐碎正是它们的价值，**删不得**
 - **共享 mock/fixture**: `tests/mocks/`（api-responses, file-system, fixtures/）

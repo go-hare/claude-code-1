@@ -18,7 +18,10 @@ export function isRunningWithBun(): boolean {
 export function isInBundledMode(): boolean {
   if (typeof Bun === 'undefined') return false
   return (
+    (Bun as { isStandaloneExecutable?: boolean }).isStandaloneExecutable ===
+      true ||
     (Array.isArray(Bun.embeddedFiles) && Bun.embeddedFiles.length > 0) ||
+    isBunCompiledVirtualPath(Bun.main) ||
     isBunCompiledVirtualPath(process.argv[1])
   )
 }
@@ -28,6 +31,9 @@ export function isBunCompiledVirtualPath(value: string | undefined): boolean {
   const normalized = value.replace(/\\/g, '/')
   return (
     normalized.startsWith('compiled://') ||
+    normalized.startsWith('/$bunfs/') ||
+    normalized.startsWith('file:///$bunfs/') ||
+    normalized.includes('/$bunfs/root/') ||
     /^[A-Za-z]:\/~BUN\//.test(normalized) ||
     normalized.includes('/~BUN/root/')
   )

@@ -12,8 +12,9 @@
  *   bun scripts/check-bundle-integrity.ts ./dist    # 指定目录
  */
 
+import { existsSync, readdirSync } from 'fs'
 import { readdir, readFile } from 'fs/promises'
-import { join, resolve, dirname } from 'path'
+import { dirname, join, resolve } from 'path'
 import { fileURLToPath } from 'url'
 import ts from 'typescript'
 
@@ -211,9 +212,92 @@ function findUnguardedImportMetaDirLines(
   return hitLines
 }
 
+function findRelativeWorkerTargets(
+  filePath: string,
+  content: string,
+): Array<{ line: number; spec: string }> {
+  if (!content.includes('Worker')) return []
+  const sf = ts.createSourceFile(
+    filePath,
+    content,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS,
+  )
+  const hits: Array<{ line: number; spec: string }> = []
+  const visit = (node: ts.Node): void => {
+    if (
+      ts.isNewExpression(node) &&
+      node.arguments &&
+      node.arguments.length >= 1
+    ) {
+      const callee = node.expression
+      const isWorkerCtor =
+        (ts.isIdentifier(callee) && callee.text === 'Worker') ||
+        (ts.isPropertyAccessExpression(callee) && callee.name.text === 'Worker')
+      if (isWorkerCtor) {
+        const arg0 = node.arguments[0]!
+        let relSpec: string | undefined
+        if (
+          ts.isStringLiteral(arg0) ||
+          ts.isNoSubstitutionTemplateLiteral(arg0)
+        ) {
+          if (arg0.text.startsWith('./') || arg0.text.startsWith('../')) {
+            relSpec = arg0.text
+          }
+        } else if (
+          ts.isNewExpression(arg0) &&
+          ts.isIdentifier(arg0.expression) &&
+          arg0.expression.text === 'URL' &&
+          arg0.arguments &&
+          arg0.arguments.length >= 2
+        ) {
+          const urlArg = arg0.arguments[0]!
+          const baseArg = arg0.arguments[1]!
+          const isImportMetaUrl =
+            ts.isPropertyAccessExpression(baseArg) &&
+            baseArg.name.text === 'url' &&
+            ts.isMetaProperty(baseArg.expression) &&
+            baseArg.expression.keywordToken === ts.SyntaxKind.ImportKeyword
+          if (
+            isImportMetaUrl &&
+            (ts.isStringLiteral(urlArg) ||
+              ts.isNoSubstitutionTemplateLiteral(urlArg)) &&
+            (urlArg.text.startsWith('./') || urlArg.text.startsWith('../'))
+          ) {
+            relSpec = urlArg.text
+          }
+        }
+        if (relSpec) {
+          const line =
+            sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1
+          hits.push({ line, spec: relSpec })
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sf)
+  return hits
+}
+
+function hasAnyRipgrepBinary(ripgrepRoot: string): boolean {
+  if (!existsSync(ripgrepRoot)) return false
+  for (const entry of readdirSync(ripgrepRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const subdir = join(ripgrepRoot, entry.name)
+    if (existsSync(join(subdir, 'rg')) || existsSync(join(subdir, 'rg.exe'))) {
+      return true
+    }
+  }
+  return false
+}
+
 interface Finding {
   type:
     | 'broken-chunk-ref'
+    | 'broken-worker-ref'
+    | 'missing-artifact'
     | 'third-party-require'
     | 'third-party-import'
     | 'third-party-static-import'
@@ -247,6 +331,35 @@ async function main() {
   console.log(`📦 找到 ${files.length} 个 JS 文件\n`)
 
   const findings: Finding[] = []
+
+  const requiredFiles = [
+    'functionHooksWorker.js',
+    'workflow/bundled/deep-research.js',
+    'workflow/bundled/code-review.js',
+  ]
+  for (const reqRel of requiredFiles) {
+    if (!existsSync(join(distDir, reqRel))) {
+      findings.push({
+        type: 'missing-artifact',
+        severity: 'error',
+        file: reqRel,
+        line: 1,
+        module: reqRel,
+        snippet: `Missing required build artifact: ${reqRel}`,
+      })
+    }
+  }
+  const ripgrepRoot = join(distDir, 'vendor', 'ripgrep')
+  if (!hasAnyRipgrepBinary(ripgrepRoot)) {
+    findings.push({
+      type: 'missing-artifact',
+      severity: 'error',
+      file: 'vendor/ripgrep',
+      line: 1,
+      module: 'vendor/ripgrep',
+      snippet: 'Missing vendored ripgrep binary under dist/vendor/ripgrep/',
+    })
+  }
 
   const transpiler = new Bun.Transpiler({ loader: 'js' })
   // 2. 逐文件扫描
@@ -325,6 +438,22 @@ async function main() {
         module: 'import.meta.dir',
         snippet: (lines[lineNum - 1] ?? 'import.meta.dir').trim().slice(0, 120),
       })
+    }
+
+    for (const workerHit of findRelativeWorkerTargets(filePath, content)) {
+      const resolvedTarget = resolve(dirname(filePath), workerHit.spec)
+      if (!existsSync(resolvedTarget)) {
+        findings.push({
+          type: 'broken-worker-ref',
+          severity: 'error',
+          file,
+          line: workerHit.line,
+          module: workerHit.spec,
+          snippet: (lines[workerHit.line - 1] ?? workerHit.spec)
+            .trim()
+            .slice(0, 120),
+        })
+      }
     }
 
     for (let i = 0; i < lines.length; i++) {
@@ -413,6 +542,8 @@ async function main() {
 
   // 按 type 分组
   const brokenRefs = errors.filter(f => f.type === 'broken-chunk-ref')
+  const brokenWorkerRefs = errors.filter(f => f.type === 'broken-worker-ref')
+  const missingArtifacts = errors.filter(f => f.type === 'missing-artifact')
   const thirdPartyRequires = errors.filter(
     f => f.type === 'third-party-require',
   )
@@ -422,6 +553,22 @@ async function main() {
   )
   const bunImportMetaDir = errors.filter(f => f.type === 'bun-import-meta-dir')
   const bunRuntimeOnly = warnings.filter(f => f.type === 'bun-runtime-only')
+
+  if (missingArtifacts.length > 0) {
+    console.log('❌ 缺失必需构建产物:')
+    for (const f of missingArtifacts) {
+      console.log(`   ${f.module} — ${f.snippet}`)
+    }
+    console.log()
+  }
+
+  if (brokenWorkerRefs.length > 0) {
+    console.log('❌ 断裂的 Worker 相对路径引用:')
+    for (const f of brokenWorkerRefs) {
+      console.log(`   ${f.file}:${f.line} → ${f.module}`)
+    }
+    console.log()
+  }
 
   if (brokenRefs.length > 0) {
     console.log('❌ 断裂的 chunk 引用（引用了不存在的文件）:')

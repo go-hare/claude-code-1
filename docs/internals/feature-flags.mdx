@@ -49,7 +49,7 @@ bun scripts/docs-check.ts --update-flags
 ```
 
 {/* AUTO-FEATURE-FLAGS:START */}
-> 统计快照：`scripts/defines.ts` 共 **46** 个默认启用（ON）flag；`src/` 与 `packages/` 生产代码共发现 **78** 个独立 flag（46 ON + 32 OFF）、**959** 处 `feature()` 调用点。
+> 统计快照：`scripts/defines.ts` 共 **46** 个默认启用（ON）flag；`src/` 与 `packages/` 生产代码共发现 **78** 个独立 flag（46 ON + 32 OFF）、**960** 处 `feature()` 调用点。
 
 ### 默认启用（DEFAULT_BUILD_FEATURES，46 个）
 
@@ -83,7 +83,7 @@ bun scripts/docs-check.ts --update-flags
 | `KAIROS_CHANNELS` | `ON` | 11 | 10 | MCP channels 通知、Logo notice 与权限回调 |
 | `KAIROS_GITHUB_WEBHOOKS` | `ON` | 5 | 5 | GitHub PR 订阅（SubscribePR）与 webhook 净化 |
 | `KAIROS_PUSH_NOTIFICATION` | `ON` | 5 | 4 | PushNotification 独立通知工具门控 |
-| `LAN_PIPES` | `ON` | 10 | 4 | 局域网 TCP + UDP beacon 协作通道（依赖 `UDS_INBOX`） |
+| `LAN_PIPES` | `ON` | 11 | 4 | 局域网 TCP + UDP beacon 协作通道（依赖 `UDS_INBOX`） |
 | `LODESTONE` | `ON` | 6 | 5 | 上下文锚点，优化长对话相关性检索 |
 | `MCP_SKILLS` | `ON` | 12 | 5 | MCP server `skill://` 资源技能发现 |
 | `MONITOR_TOOL` | `ON` | 22 | 12 | Monitor 工具，流式监控后台进程输出 |
@@ -95,7 +95,7 @@ bun scripts/docs-check.ts --update-flags
 | `SSH_REMOTE` | `ON` | 5 | 3 | SSH 远程连接，本地 REPL + 远端工具执行 |
 | `TEAMMEM` | `ON` | 46 | 17 | 团队记忆 `memory/team` 双向同步（需 OAuth + GitHub remote） |
 | `TOKEN_BUDGET` | `ON` | 8 | 6 | Token 预算管理与上限控制 |
-| `TRANSCRIPT_CLASSIFIER` | `ON` | 109 | 55 | 对话与自动模式安全分类器 |
+| `TRANSCRIPT_CLASSIFIER` | `ON` | 110 | 55 | 对话与自动模式安全分类器 |
 | `UDS_INBOX` | `ON` | 52 | 27 | 本机 UDS inbox / peers / pipes 跨会话通信 |
 | `ULTRATHINK` | `ON` | 1 | 1 | 超深度思考模式关键词与推理增强 |
 | `VOICE_MODE` | `ON` | 47 | 14 | Push-to-Talk 语音输入模式 |
@@ -128,7 +128,7 @@ bun scripts/docs-check.ts --update-flags
 | `PERFETTO_TRACING` | `OFF` | 1 | 1 | Perfetto 性能追踪导出 |
 | `PROACTIVE` | `OFF` | 47 | 31 | 主动模式（与 `KAIROS` 共享 Sleep/Tick 等能力臂） |
 | `QUICK_SEARCH` | `OFF` | 5 | 3 | 输入框快速搜索补全弹窗 |
-| `REVIEW_ARTIFACT` | `OFF` | 4 | 3 | 已禁用：代码审查产物（待排查 schema 兼容性） |
+| `REVIEW_ARTIFACT` | `OFF` | 3 | 2 | 已禁用：代码审查产物（待排查 schema 兼容性） |
 | `SKILL_IMPROVEMENT` | `OFF` | 1 | 1 | 技能自动改进 hook（`tengu_copper_panda`） |
 | `SKILL_LEARNING` | `OFF` | 1 | 1 | 已禁用：技能自动学习模块 |
 | `SLOW_OPERATION_LOGGING` | `OFF` | 1 | 1 | 慢操作诊断日志记录 |

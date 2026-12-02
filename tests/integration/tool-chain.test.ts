@@ -1,10 +1,11 @@
 import { describe, expect, test } from 'bun:test'
-import { getAllBaseTools, parseToolPreset, getTools } from '../../src/tools.ts'
+import { z } from 'zod'
 import {
+  buildTool,
   findToolByName,
   getEmptyToolPermissionContext,
-  buildTool,
 } from '../../src/Tool.ts'
+import { getAllBaseTools, getTools, parseToolPreset } from '../../src/tools.ts'
 
 // ─── Tool Registration & Discovery ──────────────────────────────────────
 
@@ -128,13 +129,17 @@ describe('Tool chain: buildTool + findToolByName', () => {
   test('a built tool can be found in a custom list', () => {
     const customTool = buildTool({
       name: 'TestTool',
-      description: 'A test tool',
-      inputSchema: {
-        type: 'object' as const,
-        properties: { input: { type: 'string' } },
-        required: ['input'],
-      },
-      call: async () => ({ output: 'test' }),
+      maxResultSizeChars: 10_000,
+      description: async () => 'A test tool',
+      prompt: async () => 'Test prompt',
+      inputSchema: z.object({ input: z.string() }),
+      renderToolUseMessage: () => null,
+      mapToolResultToToolResultBlockParam: (content, toolUseID) => ({
+        tool_use_id: toolUseID,
+        type: 'tool_result',
+        content: JSON.stringify(content),
+      }),
+      call: async () => ({ data: { output: 'test' } }),
     })
 
     const found = findToolByName([customTool], 'TestTool')
@@ -144,17 +149,22 @@ describe('Tool chain: buildTool + findToolByName', () => {
   test('built tool defaults are correctly applied', () => {
     const tool = buildTool({
       name: 'MinimalTool',
-      description: 'Minimal',
-      inputSchema: {
-        type: 'object' as const,
-        properties: {},
-      },
-      call: async () => ({}),
+      maxResultSizeChars: 10_000,
+      description: async () => 'Minimal',
+      prompt: async () => 'Minimal prompt',
+      inputSchema: z.object({}),
+      renderToolUseMessage: () => null,
+      mapToolResultToToolResultBlockParam: (_content, toolUseID) => ({
+        tool_use_id: toolUseID,
+        type: 'tool_result',
+        content: '',
+      }),
+      call: async () => ({ data: {} }),
     })
 
     expect(tool.isEnabled()).toBe(true)
-    expect(tool.isConcurrencySafe()).toBe(false)
-    expect(tool.isReadOnly()).toBe(false)
-    expect(tool.isDestructive()).toBe(false)
+    expect(tool.isConcurrencySafe({})).toBe(false)
+    expect(tool.isReadOnly({})).toBe(false)
+    expect(tool.isDestructive({})).toBe(false)
   })
 })

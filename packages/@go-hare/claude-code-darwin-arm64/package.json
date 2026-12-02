@@ -10,6 +10,9 @@
   ],
   "files": [
     "claude",
+    "functionHooksWorker.js",
+    "vendor/",
+    "workflow/",
     "vendor/ripgrep/arm64-darwin/rg",
     "vendor/clipboard-image/arm64-darwin"
   ],
