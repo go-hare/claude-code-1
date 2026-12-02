@@ -2430,8 +2430,9 @@ export function rewireOrphanedOwnerNotifications(
   const { getMainThreadAgentId } = require('../../bootstrap/state.js') as typeof import('../../bootstrap/state.js');
   const mainId = getMainThreadAgentId();
   type ChildCompletionCommand = {
-    childCompletion?: { handbackRecipient?: string };
+    childCompletion?: { handbackRecipient?: string; isCopied?: boolean };
     userStopNotice?: boolean;
+    userResumeNotice?: boolean;
   };
   const ownerStillRunning = isLocalAgentTask(ownerTask) && ownerTask.status === 'running';
   const dequeued = dequeueAllMatching(cmd => {
@@ -2439,6 +2440,7 @@ export function rewireOrphanedOwnerNotifications(
     if (cmd.mode !== 'task-notification') return false;
     if (cmd.agentId !== ownerTaskId) return false;
     if (ext.userStopNotice === true) return false;
+    if (ext.childCompletion?.isCopied === true) return false;
     const child = cmd.taskId ? registry.get(cmd.taskId) : undefined;
     if (child === undefined) {
       return ext.childCompletion !== undefined && ownerTask?.status !== 'killed';
@@ -2459,9 +2461,11 @@ export function rewireOrphanedOwnerNotifications(
       continue;
     }
     const suppressWake = handbackRecipient !== undefined && handbackRecipient === String(mainId);
+    const isUserResumeNotice = ext.userResumeNotice === true && cmd.taskId !== undefined;
     enqueuePendingNotification({
       ...cmd,
       agentId: mainId,
+      ...(isUserResumeNotice ? { passive: true } : {}),
       ...(suppressWake ? { shouldQuery: false, handbackPointer: true } : {}),
     } as Parameters<typeof enqueuePendingNotification>[0]);
   }

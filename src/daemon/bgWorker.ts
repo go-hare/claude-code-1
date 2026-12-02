@@ -67,6 +67,7 @@ import {
   type BgJobState,
   readBgJobState,
   writeBgJobState,
+  withOwnJobStateLock,
   getJobDirPath,
   isTerminalState,
   isEligibleForRetire,
@@ -2515,17 +2516,24 @@ export class BgWorker {
         ...(nextTurn ? { nextTurn } : {}),
       })
     ) {
-      // Official 2.1.323 #2132: replying to a blocked session clears the
-      // "Needs input" state immediately so it transitions back to active.
+      // Official 2.1.323 #2132 + 2.1.334 #523: replying to a blocked session
+      // clears "Needs input" (and suggestedReply) under the own-state.json lock
+      // so a concurrent suggestedReply save cannot flip the row back to blocked.
       if (blocked) {
         this.record.tempo = 'active'
         if (state && !isTerminalState(state)) {
-          writeBgJobState(this.dispatch.short, {
-            ...state,
-            tempo: 'active',
-            needs: undefined,
-            block: undefined,
-            updatedAt: new Date().toISOString(),
+          const short = this.dispatch.short
+          void withOwnJobStateLock(short, () => {
+            const latest = readBgJobState(short) ?? state
+            if (isTerminalState(latest)) return
+            writeBgJobState(short, {
+              ...latest,
+              tempo: 'active',
+              needs: undefined,
+              block: undefined,
+              suggestedReply: undefined,
+              updatedAt: new Date().toISOString(),
+            })
           })
         }
       }

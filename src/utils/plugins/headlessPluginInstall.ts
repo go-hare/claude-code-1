@@ -11,6 +11,7 @@
 
 import { logEvent } from '../../services/analytics/index.js'
 import { registerCleanup } from '../cleanupRegistry.js'
+import { registerPostSessionEndCleanup } from '../gracefulShutdown.js'
 import { logForDebugging } from '../debug.js'
 import { withDiagnosticsTiming } from '../diagLogs.js'
 import { getFsImplementation } from '../fsOperations.js'
@@ -308,9 +309,10 @@ async function runInstallPluginsForHeadless(opts?: {
       clearPluginCache('headlessPluginInstall: plugins changed')
     }
 
-    // Zip cache: register session cleanup for extracted plugin temp dirs
+    // Zip cache: register post-SessionEnd cleanup for extracted plugin temp dirs
+    // so SessionEnd hooks of zip-loaded plugins still find their plugin directory (#218).
     if (zipCacheMode) {
-      registerCleanup(cleanupSessionPluginCache)
+      registerPostSessionEndCleanup(cleanupSessionPluginCache)
     }
 
     return pluginsChanged

@@ -25,6 +25,7 @@ import {
   isObserverAgentTask,
   queuePendingMessage,
 } from 'src/tasks/LocalAgentTask/LocalAgentTask.js'
+import { findRunningWorkflowAgent } from 'src/tasks/LocalWorkflowTask/workflowAgentLookup.js'
 import { isAgentStoppedByPerson } from 'src/utils/sessionHost.js'
 import { isAutoModeActive } from 'src/utils/permissions/autoModeState.js'
 import { isInProcessTeammateTask } from 'src/tasks/InProcessTeammateTask/types.js'
@@ -1938,12 +1939,28 @@ async function handleMessage(
 
   const recipientColor = findTeammateColor(appState, recipientName)
 
+  // Official 2.1.334 (#260): tell Claude when a team-lead inbox will not be
+  // read because the session has no teammate, and remind it that a busy
+  // teammate or team lead reads mailbox messages only after its current turn ends.
+  const normalizedRecipient = recipientName.trim().toLowerCase()
+  const teammatesMap = appState.teamContext?.teammates ?? {}
+  const hasNonLeadTeammate = Object.values(teammatesMap).some(
+    member => member.name !== TEAM_LEAD_NAME && member.tmuxPaneId !== 'leader',
+  )
+  const mailboxMessage =
+    normalizedRecipient === TEAM_LEAD_NAME &&
+    appState.teamContext?.isLeader !== false &&
+    appState.teamContext !== undefined &&
+    !hasNonLeadTeammate
+      ? `Message saved to ${TEAM_LEAD_NAME}'s inbox, but ${TEAM_LEAD_NAME} will not read it until this session has a teammate. Send to "main" to reach it.`
+      : `Message sent to ${recipientName}'s inbox. If ${recipientName} is busy, it will not see this message until its current turn ends.`
+
   // densable vKg: routing.content = Bs(t, 50) — full body lives only in the
   // mailbox write above; tool_result / replay must not re-embed the whole message.
   return {
     data: {
       success: true,
-      message: `Message sent to ${recipientName}'s inbox`,
+      message: mailboxMessage,
       msg_id: msgId,
       routing: {
         sender: senderName,
@@ -2475,6 +2492,16 @@ async function tryDeliverToLocalAgent(
     }
   }
   if (!task || !isLocalAgentTask(task)) {
+    // Official 2.1.334 (#258): a running workflow agent takes no messages and must
+    // not be resumed outside the workflow (which would run a second copy).
+    if (findRunningWorkflowAgent(agentId, appState.tasks)) {
+      return {
+        data: {
+          success: false,
+          message: `Agent ${agentId} is still running in a workflow and takes no messages. TaskStop with its ID, from the main conversation, stops it.`,
+        },
+      }
+    }
     const observerRefuse = await refuseIfObserverRecipient(agentId, task)
     if (observerRefuse) return observerRefuse
     const { origin: sendOrigin, body: sendBody } =
@@ -3915,6 +3942,16 @@ function createSendMessageInstance(deps: ToolDeps) {
         parseAddress(input.to).scheme === 'other'
       ) {
         const appStateNow = deps.getAppState()
+        // Official 2.1.334 (#258): a running workflow agent takes no messages
+        // and must not be resumed or mailed outside its workflow.
+        if (findRunningWorkflowAgent(input.to, appStateNow.tasks)) {
+          return {
+            data: {
+              success: false,
+              message: `Agent ${input.to} is still running in a workflow and takes no messages. TaskStop with its ID, from the main conversation, stops it.`,
+            },
+          }
+        }
         const teamName = getTeamName(appStateNow.teamContext)
         const teamFile = teamName ? await readTeamFileAsync(teamName) : null
 
@@ -4514,6 +4551,16 @@ function createSendMessageInstance(deps: ToolDeps) {
 
       if (typeof input.message === 'string') {
         const appStateNow = deps.getAppState()
+        // Official 2.1.334 (#258): a running workflow agent takes no messages
+        // and must not be resumed or mailed outside its workflow.
+        if (findRunningWorkflowAgent(input.to, appStateNow.tasks)) {
+          return {
+            data: {
+              success: false,
+              message: `Agent ${input.to} is still running in a workflow and takes no messages. TaskStop with its ID, from the main conversation, stops it.`,
+            },
+          }
+        }
         const teamName = getTeamName(appStateNow.teamContext)
         const teamFile = teamName ? await readTeamFileAsync(teamName) : null
         const resolvedTeammate = resolveTeammateByBareName({

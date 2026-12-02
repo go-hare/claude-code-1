@@ -2272,3 +2272,499 @@ export function safeParseWithCircularTransformGuard<
   assertNoCircularValueInSchemaTransforms(schema, value)
   return schema.safeParse(value) as ReturnType<TSchema['safeParse']>
 }
+
+// ============================================================================
+// Long-List & Large-Typed-Array Tool Argument Guard (Official 2.1.334 #59:
+// `AUd` / `z4e` / `Myi` in chunk-cc85k2h0.js & `jn` / `Na` / `pc` / `So` /
+// `UnwritableArgumentsError` in chunk-5ej2kk40.js)
+// ============================================================================
+
+export const UNWRITABLE_ARGUMENTS_ERROR_NAME = 'UnwritableArgumentsError'
+
+export class UnwritableArgumentsError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = UNWRITABLE_ARGUMENTS_ERROR_NAME
+  }
+}
+
+export const REPL_LONG_LIST_LIMITS = {
+  /** Official `jn.longItems`: max combined items across typed arrays & lists > 4,096 items. */
+  longItems: 200_000,
+  /** Official `jn.textChars` (`Pn`): max JSON characters when arguments contain a long list. */
+  textChars: 16_777_216,
+  /** Official `jn.textLevels`: max nesting levels for serialized long-list JSON text. */
+  textLevels: 2_000,
+  /** Official `jn.textObjects`: max objects/arrays in serialized long-list JSON text. */
+  textObjects: 1_000_000,
+} as const
+
+export const REPL_LONG_LIST_ERROR_CODES = {
+  longItems: 'too many items in long lists',
+  textChars: 'too much text',
+  textLevels: 'text nests too deep',
+  textObjects: 'text has too many lists and objects',
+} as const
+
+export type ReplUnwritableArgReason =
+  | { name: string | undefined; because: 'bigint' }
+  | { name: string | undefined; because: 'circular' }
+  | { name: string | undefined; because: 'too deep' }
+  | { name: string | undefined; because: 'too large' }
+  | { name: string | undefined; because: 'too large for a long list' }
+  | { name: string | undefined; because: 'too many items' }
+  | { name: string | undefined; because: 'unknown'; engineMessage: string }
+
+const UNWRITABLE_ARG_NAME_MAX_CHARS = 80
+const UNWRITABLE_ARG_DETAIL_MAX_CHARS = 200
+const REPL_LONG_LIST_OBJECT_SCAN_CAP = 2_097_152
+
+function clipText(text: string, maxChars: number): string {
+  return text.length <= maxChars ? text : `${text.slice(0, maxChars)}\u2026`
+}
+
+function classifyJsonErrorReason(
+  message: string,
+): 'bigint' | 'circular' | undefined {
+  if (/bigint/i.test(message)) return 'bigint'
+  return /cyclic|circular/i.test(message) ? 'circular' : undefined
+}
+
+/** Official `pc` (`chunk-5ej2kk40.js`): map internal AUd/walk error code to user-facing reason. */
+export function mapLongListErrorCodeToReason(
+  code: string,
+):
+  | 'too many items'
+  | 'too large for a long list'
+  | 'too large'
+  | 'too deep'
+  | 'bigint'
+  | 'circular'
+  | undefined {
+  switch (code) {
+    case REPL_LONG_LIST_ERROR_CODES.longItems:
+      return 'too many items'
+    case REPL_LONG_LIST_ERROR_CODES.textChars:
+      return 'too large for a long list'
+    case REPL_LONG_LIST_ERROR_CODES.textObjects:
+      return 'too large'
+    case REPL_LONG_LIST_ERROR_CODES.textLevels:
+      return 'too deep'
+    default:
+      return classifyJsonErrorReason(code)
+  }
+}
+
+/** Official `So` (`chunk-5ej2kk40.js`): format actionable UnwritableArgumentsError message. */
+export function formatUnwritableArgumentsError(
+  toolName: string,
+  reason: ReplUnwritableArgReason,
+  limits: {
+    mostItems?: number
+    longItems?: number
+    textChars?: number
+  } = {},
+): string {
+  const mostItems = limits.mostItems ?? REPL_MOST_ITEMS
+  const longItems = limits.longItems ?? REPL_LONG_LIST_LIMITS.longItems
+  const textChars = limits.textChars ?? REPL_LONG_LIST_LIMITS.textChars
+  const { name } = reason
+  const subject =
+    name === undefined
+      ? 'its arguments'
+      : name.length > UNWRITABLE_ARG_NAME_MAX_CHARS
+        ? `its argument \`${clipText(name, UNWRITABLE_ARG_NAME_MAX_CHARS)}\` (name cut to ${UNWRITABLE_ARG_NAME_MAX_CHARS} characters)`
+        : `its argument \`${name}\``
+  const isSingle = name !== undefined
+  const prefix = `${toolName} was not called, because`
+  switch (reason.because) {
+    case 'bigint':
+      return `${prefix} ${subject} ${isSingle ? 'is or contains' : 'contain'} a BigInt, which can't be written as JSON. Pass a number or a string instead, such as Number(n) or String(n).`
+    case 'circular':
+      return `${prefix} ${subject} ${isSingle ? 'contains' : 'contain'} a circular reference, which can't be written as JSON. Copy the fields that the tool needs into a new object, and pass that.`
+    case 'too deep':
+      return `${prefix} ${subject} ${isSingle ? 'is' : 'are'} nested too deep to be written as JSON. Pass a flatter value.`
+    case 'too large':
+      return `${prefix} ${subject} ${isSingle ? 'is' : 'together are'} too large to be written as JSON. Pass less data in one call.`
+    case 'too large for a long list':
+      return `${prefix} its arguments are longer than ${textChars.toLocaleString('en-US')} characters as JSON, the limit when they have a list of over ${mostItems.toLocaleString('en-US')} items. Send the items in several calls.`
+    case 'too many items':
+      return `${prefix} the typed arrays and the lists of over ${mostItems.toLocaleString('en-US')} items in its arguments have more than ${longItems.toLocaleString('en-US')} items together. Send the items in several calls, or pass bytes as base64 text.`
+    case 'unknown':
+      return `${prefix} JSON.stringify threw "${reason.engineMessage}" on ${subject}. Pass only strings, numbers, booleans, null, arrays and plain objects.`
+  }
+}
+
+function getTypedArrayLengthFast(value: object): number | undefined {
+  if (!ArrayBuffer.isView(value)) return undefined
+  try {
+    const tag = Reflect.apply(typedNameGetter, value, [])
+    if (tag === undefined) return undefined
+    const len = Reflect.apply(typedLengthGetter, value, [])
+    return typeof len === 'number' && Number.isSafeInteger(len)
+      ? len
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function countJsonContainersWithinLimit(
+  text: string,
+  maxCount: number,
+): boolean {
+  let count = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 91 || code === 123) {
+      if (++count > maxCount) return false
+    } else if (code === 34) {
+      i = skipJsonStringEnd(text, i)
+    }
+  }
+  return true
+}
+
+const longListDecodedValues = new WeakSet<object>()
+
+/** Official `Ma(e)`: whether a decoded tool input came from the long-list JSON path. */
+export function isLongListDecodedInput(value: unknown): boolean {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    longListDecodedValues.has(value)
+  )
+}
+
+/**
+ * Official `Na(toolName, raw)` (`chunk-5ej2kk40.js`): parse a serialized
+ * long-list wire string (or `!error` sentinel from `AUd`) into a clean plain
+ * JS value (stripping `__proto__`), or throw `UnwritableArgumentsError`.
+ */
+export function decodeReplLongListWireText(
+  toolName: string,
+  wire: unknown,
+  limits: {
+    mostItems?: number
+    longItems?: number
+    textChars?: number
+    textLevels?: number
+    textObjects?: number
+  } = {},
+): unknown {
+  if (typeof wire !== 'string') return wire
+  const textChars = limits.textChars ?? REPL_LONG_LIST_LIMITS.textChars
+  const textLevels = limits.textLevels ?? REPL_LONG_LIST_LIMITS.textLevels
+  let errorCode: string | undefined
+  if (wire.length > textChars) {
+    errorCode = REPL_LONG_LIST_ERROR_CODES.textChars
+  } else if (wire.startsWith('!')) {
+    errorCode = wire.slice(1)
+  } else if (!isJsonNestingWithinLimit(wire, textLevels)) {
+    errorCode = REPL_LONG_LIST_ERROR_CODES.textLevels
+  } else if (
+    !countJsonContainersWithinLimit(wire, REPL_LONG_LIST_OBJECT_SCAN_CAP)
+  ) {
+    errorCode = REPL_LONG_LIST_ERROR_CODES.textObjects
+  } else {
+    try {
+      const parsed: unknown = JSON.parse(wire, (key, val) =>
+        key === '__proto__' ? undefined : val,
+      )
+      if (typeof parsed === 'object' && parsed !== null) {
+        longListDecodedValues.add(parsed)
+      }
+      return parsed
+    } catch (err) {
+      errorCode = err instanceof Error ? err.message : String(err)
+    }
+  }
+  const reason = mapLongListErrorCodeToReason(errorCode)
+  throw new UnwritableArgumentsError(
+    reason === undefined
+      ? `${toolName} was not called, because its arguments could not be copied (${clipText(errorCode, UNWRITABLE_ARG_DETAIL_MAX_CHARS)}). Pass only strings, numbers, booleans, null, arrays and plain objects.`
+      : formatUnwritableArgumentsError(
+          toolName,
+          { name: undefined, because: reason },
+          limits,
+        ),
+  )
+}
+
+export type LongListGuardResult =
+  | { handled: false }
+  | { handled: true; value: unknown }
+
+/**
+ * Official 2.1.334 #59 (`AUd` + `Na`): inspects a tool call's arguments for:
+ * 1. Very large typed arrays (immediately refused in O(1) via `TypedArray.prototype.length`
+ *    before ever iterating keys — prevents freezing on multi-megabyte typed arrays).
+ * 2. Lists of over `mostItems` (4,096) items: instead of silently truncating at
+ *    4,096 items, preserves all items up to `longItems` (200,000) and `textChars`
+ *    (16 MiB) JSON length, throwing `UnwritableArgumentsError` if exceeded.
+ */
+export function prepareReplToolArgsForLongLists(
+  toolName: string,
+  rawInput: unknown,
+  limits: {
+    mostItems?: number
+    longItems?: number
+    textChars?: number
+    textLevels?: number
+    textObjects?: number
+  } = {},
+): LongListGuardResult {
+  if (rawInput === null || typeof rawInput !== 'object') {
+    return { handled: false }
+  }
+  const mostItems = limits.mostItems ?? REPL_MOST_ITEMS
+  const longItems = limits.longItems ?? REPL_LONG_LIST_LIMITS.longItems
+  const textChars = limits.textChars ?? REPL_LONG_LIST_LIMITS.textChars
+  const textLevels = limits.textLevels ?? REPL_LONG_LIST_LIMITS.textLevels
+  const textObjects = limits.textObjects ?? REPL_LONG_LIST_LIMITS.textObjects
+
+  let room = longItems
+  let hasLongList = false
+  let hasCircular = false
+  let hasBigInt = false
+  const seen = new WeakMap<object, object>()
+  const active = new WeakSet<object>()
+
+  const take = (n: number): void => {
+    room -= n
+    if (room < 0) {
+      throw new UnwritableArgumentsError(
+        formatUnwritableArgumentsError(
+          toolName,
+          { name: undefined, because: 'too many items' },
+          { mostItems, longItems, textChars },
+        ),
+      )
+    }
+  }
+
+  // Fast iterative scan to detect typed arrays exceeding `longItems` BEFORE
+  // touching keys, and detect whether any list exceeds `mostItems` (4,096).
+  const visited = new WeakSet<object>()
+  const stack: Array<{ val: object; depth: number }> = [
+    { val: rawInput, depth: 1 },
+  ]
+  visited.add(rawInput)
+  while (stack.length > 0) {
+    const frame = stack.pop()!
+    const { val, depth } = frame
+    if (depth > textLevels) {
+      // Let normal depth guard handle deep non-long-list structures unless we
+      // already found a long list.
+      if (hasLongList) {
+        throw new UnwritableArgumentsError(
+          formatUnwritableArgumentsError(
+            toolName,
+            { name: undefined, because: 'too deep' },
+            { mostItems, longItems, textChars },
+          ),
+        )
+      }
+      continue
+    }
+    const typedLen = getTypedArrayLengthFast(val)
+    if (typedLen !== undefined) {
+      // Do NOT walk typed array keys — O(1) length check prevents freezing!
+      take(typedLen)
+      continue
+    }
+    if (Array.isArray(val)) {
+      const len = val.length
+      if (len > mostItems) {
+        take(len)
+        hasLongList = true
+      }
+      for (let i = 0; i < len; i++) {
+        let item: unknown
+        try {
+          item = val[i]
+        } catch {
+          continue
+        }
+        if (typeof item === 'bigint') {
+          hasBigInt = true
+        } else if (item !== null && typeof item === 'object') {
+          if (!visited.has(item)) {
+            visited.add(item)
+            stack.push({ val: item, depth: depth + 1 })
+          }
+        }
+      }
+      continue
+    }
+    let keys: string[]
+    try {
+      keys = Object.keys(val)
+    } catch {
+      continue
+    }
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i]!
+      if (k === '__proto__') continue
+      let child: unknown
+      try {
+        child = (val as Record<string, unknown>)[k]
+      } catch {
+        continue
+      }
+      if (typeof child === 'bigint') {
+        hasBigInt = true
+      } else if (child !== null && typeof child === 'object') {
+        if (!visited.has(child)) {
+          visited.add(child)
+          stack.push({ val: child, depth: depth + 1 })
+        }
+      }
+    }
+  }
+
+  if (!hasLongList) {
+    return { handled: false }
+  }
+
+  if (hasBigInt) {
+    throw new UnwritableArgumentsError(
+      formatUnwritableArgumentsError(
+        toolName,
+        { name: undefined, because: 'bigint' },
+        { mostItems, longItems, textChars },
+      ),
+    )
+  }
+
+  // Deep-copy into clean host plain objects/arrays (like `AUd`'s `copy`),
+  // rejecting circular references, excessive depth, and excessive JSON size.
+  const copyPlain = (val: unknown, depth: number): unknown => {
+    if (typeof val === 'function') return undefined
+    if (val === null || typeof val !== 'object') return val
+    if (depth > textLevels) {
+      throw new UnwritableArgumentsError(
+        formatUnwritableArgumentsError(
+          toolName,
+          { name: undefined, because: 'too deep' },
+          { mostItems, longItems, textChars },
+        ),
+      )
+    }
+    if (active.has(val)) {
+      hasCircular = true
+      throw new UnwritableArgumentsError(
+        formatUnwritableArgumentsError(
+          toolName,
+          { name: undefined, because: 'circular' },
+          { mostItems, longItems, textChars },
+        ),
+      )
+    }
+    const existing = seen.get(val)
+    if (existing !== undefined) return existing
+    active.add(val)
+    try {
+      if (Array.isArray(val)) {
+        const out: unknown[] = new Array(val.length)
+        seen.set(val, out)
+        for (let i = 0; i < val.length; i++) {
+          out[i] = copyPlain(val[i], depth + 1)
+        }
+        return out
+      }
+      const out: Record<string, unknown> = {}
+      seen.set(val, out)
+      const typedLen = getTypedArrayLengthFast(val)
+      if (typedLen !== undefined) {
+        const indexed = val as Record<number, number>
+        for (let i = 0; i < typedLen; i++) {
+          out[String(i)] = indexed[i]
+        }
+        return out
+      }
+      for (const k of Object.keys(val)) {
+        if (k === '__proto__') continue
+        const child = (val as Record<string, unknown>)[k]
+        if (typeof child === 'function') continue
+        Object.defineProperty(out, k, {
+          value: copyPlain(child, depth + 1),
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        })
+      }
+      return out
+    } finally {
+      active.delete(val)
+    }
+  }
+
+  const copied = copyPlain(rawInput, 1)
+  if (hasCircular) {
+    throw new UnwritableArgumentsError(
+      formatUnwritableArgumentsError(
+        toolName,
+        { name: undefined, because: 'circular' },
+        { mostItems, longItems, textChars },
+      ),
+    )
+  }
+
+  // Enforce AUd `textOf` streaming JSON limits (`textChars`, `textObjects`,
+  // `longItems`, `textLevels`) and round-trip through `decodeReplLongListWireText`.
+  const levels = new WeakMap<object, number>()
+  let left = textChars
+  let objectsLeft = textObjects
+  let itemsLeft = longItems
+  let jsonText: string
+  try {
+    jsonText = JSON.stringify(copied, function (key, value: unknown) {
+      left -=
+        1 +
+        (Array.isArray(this) ? 0 : key.length) +
+        (typeof value === 'string' ? value.length : 1)
+      if (left < 0) {
+        throw new Error(REPL_LONG_LIST_ERROR_CODES.textChars)
+      }
+      if (value !== null && typeof value === 'object') {
+        if (--objectsLeft < 0) {
+          throw new Error(REPL_LONG_LIST_ERROR_CODES.textObjects)
+        }
+        if (
+          Array.isArray(value) &&
+          value.length > mostItems &&
+          (itemsLeft -= value.length) < 0
+        ) {
+          throw new Error(REPL_LONG_LIST_ERROR_CODES.longItems)
+        }
+        const level = (levels.get(this as object) ?? 0) + 1
+        if (level > textLevels) {
+          throw new Error(REPL_LONG_LIST_ERROR_CODES.textLevels)
+        }
+        levels.set(value, level)
+      }
+      return value
+    })
+  } catch (err) {
+    const code = err instanceof Error ? err.message : String(err)
+    return {
+      handled: true,
+      value: decodeReplLongListWireText(toolName, `!${code}`, {
+        mostItems,
+        longItems,
+        textChars,
+        textLevels,
+        textObjects,
+      }),
+    }
+  }
+  const decoded = decodeReplLongListWireText(toolName, jsonText, {
+    mostItems,
+    longItems,
+    textChars,
+    textLevels,
+    textObjects,
+  })
+  return { handled: true, value: decoded }
+}

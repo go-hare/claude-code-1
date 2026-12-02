@@ -85,6 +85,12 @@ import {
 } from 'src/utils/messageQueueManager.js'
 import { setProjectsThreadStateSource } from 'src/utils/processUserInput/projectsThreadState.js'
 import { extractReadFilesFromMessages } from 'src/utils/queryHelpers.js'
+import { getStdoutReaderGoneAt } from 'src/utils/process.js'
+import {
+  createThrottledHostProbe,
+  isPrintHostGoneDetectionEnabled,
+} from '../printBgWait.js'
+import { isEnvTruthy } from 'src/utils/envUtils.js'
 import { getCwd } from 'src/utils/cwd.js'
 import { READ_FILE_STATE_CACHE_SIZE } from 'src/utils/fileStateCache.js'
 import { ToolStateSlots } from 'src/utils/toolState.js'
@@ -706,6 +712,28 @@ export function runHeadlessStreaming<
   })
   const hostEngine = queryEngine.hostEngine
 
+  const isLocalSdkHost =
+    !(structuredIO instanceof RemoteIO) &&
+    !isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+  const probeHost = createThrottledHostProbe(
+    () => {
+      output.enqueue({ type: 'keep_alive' })
+    },
+    isLocalSdkHost && options.outputFormat === 'stream-json',
+  )
+  const getHostGoneAt = (): number | null => {
+    if (!isLocalSdkHost || !streamCtx.inputClosed) {
+      return null
+    }
+    const flagEnabled = getFeatureValue_CACHED_MAY_BE_STALE(
+      'tengu_lonely_heron',
+      true,
+    )
+    return isPrintHostGoneDetectionEnabled(process.env, flagEnabled)
+      ? getStdoutReaderGoneAt()
+      : null
+  }
+
   const streamCtx: HeadlessStreamingContext = {
     structuredIO,
     mcpClients,
@@ -806,6 +834,8 @@ export function runHeadlessStreaming<
     applyPluginMcpDiff: async () => {},
     unsubscribeSkillChanges: () => {},
     scheduleProactiveTick: undefined,
+    getHostGoneAt,
+    probeHost,
     run: async () => {},
     sendControlResponseSuccess: () => {},
     sendControlResponseError: () => {},

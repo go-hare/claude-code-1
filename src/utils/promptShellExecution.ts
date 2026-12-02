@@ -7,16 +7,34 @@ import {
   statSync,
 } from 'fs'
 import { dirname, isAbsolute, join, resolve, sep } from 'path'
+import { getSessionId } from '../bootstrap/state.js'
 import type { Tool, ToolUseContext } from '../Tool.js'
 import { BashTool } from 'src/tools/BashTool/BashTool.js'
 import { BASH_TOOL_NAME } from 'src/tools/BashTool/toolName.js'
 import { parseForSecurity } from './bash/ast.js'
 import { getCwd } from './cwd.js'
 import { logForDebugging } from './debug.js'
-import { errorMessage, MalformedCommandError, ShellError } from './errors.js'
+import {
+  AbortError,
+  errorMessage,
+  isAbortError,
+  MalformedCommandError,
+  ShellError,
+} from './errors.js'
 import type { FrontmatterShell } from './frontmatterParser.js'
 import { isAutomountMapRoot } from './fsOperations.js'
-import { createAssistantMessage } from './messages.js'
+import {
+  type AggregatedHookResult,
+  executePreSkillShellCommandHooks,
+  hasHookForEvent,
+} from './hooks.js'
+import {
+  PRE_SKILL_SHELL_HOOK_COULD_NOT_RUN,
+  PRE_SKILL_SHELL_HOOK_DID_NOT_ANSWER,
+  PRE_SKILL_SHELL_REFUSAL_REASONS,
+} from './hooks/hookOutputProcessor.js'
+import { createAssistantMessage, createSystemMessage } from './messages.js'
+import { firstLineOf } from './stringUtils.js'
 import { hasPermissionsToUseTool } from './permissions/permissions.js'
 import { processToolResultBlock } from './toolResultStorage.js'
 import {
@@ -379,6 +397,272 @@ function formatMultiHandoffSlot(
   return `[output of command ${oneBasedIndex}, \`${entry.command}\`]`
 }
 
+const PRE_SKILL_SHELL_CMD_DISPLAY_LIMIT = 80
+const PRE_SKILL_SHELL_REASON_DISPLAY_LIMIT = 200
+const PRE_SKILL_SHELL_STOP_PREFIX = 'Stopped by PreSkillShellCommand hook'
+const NON_BLOCKING_STATUS_PREFIX = 'Failed with non-blocking status code: '
+
+function collapseSingleLine(text: string): string {
+  return text.replace(/[\r\n\t]+/g, ' ').trim()
+}
+
+function clipForDisplay(text: string, limit: number): string {
+  if (text.length <= limit) return text
+  return `${text.slice(0, limit - 1)}\u2026`
+}
+
+function extractPreSkillShellRefusal(
+  hookResult: AggregatedHookResult,
+): { reason: string; isTheHooksOwn: boolean } | undefined {
+  if (hookResult.blockingError !== undefined) {
+    const { blockingError, command } = hookResult.blockingError
+    const prefix = `[${command}]:`
+    const stripped = blockingError.startsWith(prefix)
+      ? blockingError.slice(prefix.length).trim()
+      : blockingError
+    const reason = /^(?:failed|timed out); /.test(stripped)
+      ? blockingError
+      : stripped
+    return { reason, isTheHooksOwn: true }
+  }
+  if (hookResult.permissionBehavior === 'deny') {
+    return {
+      reason: hookResult.hookPermissionDecisionReason || 'blocked by hook',
+      isTheHooksOwn: true,
+    }
+  }
+  return undefined
+}
+
+/**
+ * Official 2.1.332 (#2 `ger`/`mer`): gate inline skill shell commands with
+ * `PreSkillShellCommand` hooks and synchronize siblings so a `continue: false`
+ * stop or refusal prevents later commands from running unchecked.
+ */
+class PreSkillShellCommandGate {
+  private answered = new Set<number>()
+  private allAnsweredResolve!: () => void
+  private allAnsweredPromise: Promise<void>
+  private hasFailed = false
+  private stop: string | undefined
+  private unchecked = new Map<number, { command: string; why: string }>()
+
+  constructor(
+    private readonly toolName: string,
+    private readonly commandCount: number,
+    private readonly commandName: string,
+    private readonly context: ToolUseContext,
+  ) {
+    this.allAnsweredPromise = new Promise<void>(resolve => {
+      this.allAnsweredResolve = resolve
+    })
+    if (commandCount === 0) {
+      this.allAnsweredResolve()
+    }
+  }
+
+  private get shownName(): string {
+    return `/${collapseSingleLine(this.commandName)}`
+  }
+
+  private shown(text: string): string {
+    return clipForDisplay(
+      collapseSingleLine(text),
+      PRE_SKILL_SHELL_REASON_DISPLAY_LIMIT,
+    )
+  }
+
+  private tell(message: string): void {
+    const { appendSystemMessage } = this.context
+    if (appendSystemMessage !== undefined) {
+      appendSystemMessage(
+        createSystemMessage(message, 'warning') as Parameters<
+          typeof appendSystemMessage
+        >[0],
+      )
+    } else {
+      logForDebugging(message, { level: 'warn' })
+    }
+  }
+
+  private failureIn(
+    message: AggregatedHookResult['message'],
+  ): string | undefined {
+    if (message?.type !== 'attachment' || message.attachment === undefined) {
+      return undefined
+    }
+    const att = message.attachment
+    if (att.type === 'hook_cancelled') {
+      return 'hook cancelled'
+    }
+    if (
+      att.type !== 'hook_non_blocking_error' &&
+      att.type !== 'hook_error_during_execution'
+    ) {
+      return undefined
+    }
+    const raw =
+      'stderr' in att && typeof att.stderr === 'string'
+        ? att.stderr
+        : 'content' in att && typeof att.content === 'string'
+          ? att.content
+          : ''
+    const trimmed = raw.trim()
+    const stripped = trimmed.startsWith(NON_BLOCKING_STATUS_PREFIX)
+      ? trimmed.slice(NON_BLOCKING_STATUS_PREFIX.length)
+      : trimmed
+    const shown = this.shown(firstLineOf(stripped))
+    return shown ? `hook failed: ${shown}` : 'hook failed'
+  }
+
+  async refusalOf(
+    index: number,
+    command: string,
+    toolUseId: string,
+  ): Promise<string | undefined> {
+    let refusal: { reason: string; isTheHooksOwn: boolean } | undefined
+    let nonBlockingFailure: string | undefined
+    try {
+      for await (const res of executePreSkillShellCommandHooks(
+        this.toolName,
+        command,
+        toolUseId,
+        this.commandName,
+        this.context,
+      )) {
+        nonBlockingFailure ??= this.failureIn(res.message)
+        if (
+          res.message?.type === 'attachment' &&
+          res.message.attachment?.type === 'hook_system_message'
+        ) {
+          const att = res.message.attachment as {
+            hookName?: string
+            content?: string
+          }
+          const shown = this.shown(att.content ?? '')
+          if (shown !== '') {
+            this.tell(`${att.hookName ?? 'Hook'} says: ${shown}`)
+          }
+        }
+        if (res.preventContinuation === true) {
+          const shownStop = this.shown(res.stopReason ?? '')
+          this.stop = shownStop
+            ? `${PRE_SKILL_SHELL_STOP_PREFIX}: ${shownStop}`
+            : (this.stop ?? PRE_SKILL_SHELL_STOP_PREFIX)
+        }
+        if (refusal?.isTheHooksOwn !== true) {
+          refusal = extractPreSkillShellRefusal(res) ?? refusal
+        }
+      }
+    } catch (err) {
+      logForDebugging(
+        `PreSkillShellCommand hooks gave no answer: ${errorMessage(err)}`,
+        { level: 'error' },
+      )
+      refusal ??= {
+        reason: isAbortError(err)
+          ? PRE_SKILL_SHELL_HOOK_DID_NOT_ANSWER
+          : PRE_SKILL_SHELL_HOOK_COULD_NOT_RUN,
+        isTheHooksOwn: false,
+      }
+    }
+
+    const displayCmd = clipForDisplay(
+      collapseSingleLine(command),
+      PRE_SKILL_SHELL_CMD_DISPLAY_LIMIT,
+    )
+    if (refusal === undefined || this.context.abortController.signal.aborted) {
+      if (nonBlockingFailure !== undefined) {
+        this.unchecked.set(index, {
+          command: displayCmd,
+          why: nonBlockingFailure,
+        })
+      }
+      return undefined
+    }
+
+    const { reason } = refusal
+    const standardSuffix = PRE_SKILL_SHELL_REFUSAL_REASONS.find(
+      std => reason === std || reason.endsWith(`; ${std}`),
+    )
+    const customPart =
+      standardSuffix === undefined
+        ? reason
+        : reason.slice(0, -standardSuffix.length - 2)
+    const shownCustom = this.shown(customPart)
+    const baseDetail = shownCustom
+      ? `blocked by hook: ${shownCustom}`
+      : 'blocked by hook'
+    const fullDetail =
+      standardSuffix === undefined
+        ? baseDetail
+        : customPart
+          ? `${baseDetail}; ${standardSuffix}`
+          : standardSuffix
+    this.tell(`Not run in ${this.shownName}: ${displayCmd} (${fullDetail})`)
+    const shownForPrompt = this.shown(customPart || reason)
+    return `[not run: ${shownForPrompt ? `blocked by hook: ${shownForPrompt}` : 'blocked by hook'}]`
+  }
+
+  passed(index: number): void {
+    this.answered.add(index)
+    if (this.answered.size >= this.commandCount) {
+      this.allAnsweredResolve()
+    }
+  }
+
+  async failed(index: number): Promise<void> {
+    this.hasFailed = true
+    await this.mayRun(index)
+  }
+
+  async mayRun(index: number): Promise<boolean> {
+    this.passed(index)
+    await this.allAnsweredPromise
+    if (this.context.abortController.signal.aborted) {
+      throw new AbortError()
+    }
+    const uncheckedEntry = this.unchecked.get(index)
+    if (uncheckedEntry !== undefined) {
+      this.unchecked.delete(index)
+      this.tell(
+        this.stop !== undefined || this.hasFailed
+          ? `Not run in ${this.shownName}, and not checked: ${uncheckedEntry.command}`
+          : `Ran anyway in ${this.shownName}: ${uncheckedEntry.command} (${uncheckedEntry.why})`,
+      )
+    }
+    if (this.stop !== undefined) {
+      throw new MalformedCommandError(this.stop)
+    }
+    return !this.hasFailed
+  }
+}
+
+function createPreSkillShellCommandGate(
+  toolName: string,
+  commandCount: number,
+  slashCommandName: string,
+  context: ToolUseContext,
+): PreSkillShellCommandGate | undefined {
+  if (commandCount === 0) return undefined
+  const appState = context.getAppState()
+  const sessionId =
+    context.renderedCommand?.preloadedBy?.agentId ??
+    context.agentId ??
+    getSessionId()
+  if (!hasHookForEvent('PreSkillShellCommand', appState, sessionId)) {
+    return undefined
+  }
+  const commandName =
+    context.renderedCommand?.name ?? slashCommandName.replace(/^\//, '')
+  return new PreSkillShellCommandGate(
+    toolName,
+    commandCount,
+    commandName,
+    context,
+  )
+}
+
 /**
  * Parses prompt text and executes any embedded shell commands.
  * Supports two syntaxes:
@@ -483,6 +767,13 @@ export async function executeShellCommandsInPrompt(
     entry: { command: string; tool: string }
   }> = []
 
+  const hookGate = createPreSkillShellCommandGate(
+    shellTool.name,
+    commands.length,
+    slashCommandName,
+    context,
+  )
+
   await Promise.all(
     commands.map(async ({ raw, command, at }, index) => {
       try {
@@ -541,6 +832,7 @@ export async function executeShellCommandsInPrompt(
           (permissionResult.behavior === 'deny' &&
             permissionResult.decisionReason?.type === 'asyncAgent')
         if (handOffTarget !== undefined && needsApproval) {
+          hookGate?.passed(index)
           const entry = { command: command.trim(), tool: shellTool.name }
           handedOff.push({ index, at: at ?? index, entry })
           result = result.replace(raw, () => handOffPlaceholder(index))
@@ -559,6 +851,21 @@ export async function executeShellCommandsInPrompt(
           throw new MalformedCommandError(
             `Shell command permission check failed for pattern "${raw}": ${permissionResult.message || 'Permission denied'}`,
           )
+        }
+
+        // Official 2.1.332 (#2): check PreSkillShellCommand hooks before running
+        // the inline shell command.
+        if (hookGate !== undefined) {
+          const toolUseId = randomUUID()
+          const refusal = await hookGate.refusalOf(index, command, toolUseId)
+          if (refusal !== undefined) {
+            hookGate.passed(index)
+            result = result.replace(raw, () => refusal)
+            return
+          }
+          if (!(await hookGate.mayRun(index))) {
+            return
+          }
         }
 
         // densable 2.1.289 Ct — nested skill-shell tool.call stamps innerCall.
@@ -588,7 +895,14 @@ export async function executeShellCommandsInPrompt(
         // is arbitrary user data; a bare string arg would corrupt it.
         result = result.replace(raw, () => output)
       } catch (e) {
-        if (e instanceof MalformedCommandError) {
+        if (hookGate !== undefined) {
+          try {
+            await hookGate.failed(index)
+          } catch {
+            // Preserve the original failure when unblocking sibling waiters.
+          }
+        }
+        if (e instanceof MalformedCommandError || isAbortError(e)) {
           throw e
         }
         formatBashError(e, raw)

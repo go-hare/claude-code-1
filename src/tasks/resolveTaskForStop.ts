@@ -10,6 +10,7 @@ import {
   isInProcessTeammateTask,
   type InProcessTeammateTaskState,
 } from './InProcessTeammateTask/types.js'
+import { listRunningWorkflowAgents } from './LocalWorkflowTask/workflowAgentLookup.js'
 
 export type ResolveTaskForStopResult =
   | { status: 'found'; taskId: string; task: TaskStateBase }
@@ -382,5 +383,17 @@ export function formatTaskNotFoundMessage(
     msg += `. Running named agents: ${named.join(', ')}`
   }
   msg += listRunningBackgroundAgents(tasks, registry, callerAgentId)
+  if (callerAgentId === undefined) {
+    const runningWorkflowAgents = listRunningWorkflowAgents(tasks)
+      .filter(({ workflow }) => !workflow.withholdScriptFromSdkEvents)
+      .slice(0, 20)
+    if (runningWorkflowAgents.length > 0) {
+      msg += `. Workflow agents running: ${runningWorkflowAgents
+        .map(({ agentId, label }) =>
+          label ? `${agentId} (${label})` : agentId,
+        )
+        .join(', ')}`
+    }
+  }
   return msg
 }

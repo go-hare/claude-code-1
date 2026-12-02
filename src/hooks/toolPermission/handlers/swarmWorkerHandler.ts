@@ -29,6 +29,20 @@ type SwarmWorkerPermissionParams = {
 }
 
 /**
+ * Official 2.1.334 (#533): only clear `pendingWorkerRequest` when it belongs
+ * to the answered tool call (`toolUseId === toolUseID`), so answering an
+ * earlier tool call of the same turn does not hide the pending-lead-approval
+ * indicator for a later tool call that is still waiting.
+ */
+export function clearPendingWorkerRequestIfMatches<
+  T extends { pendingWorkerRequest: { toolUseId: string } | null },
+>(prev: T, toolUseId: string): T {
+  return prev.pendingWorkerRequest?.toolUseId === toolUseId
+    ? { ...prev, pendingWorkerRequest: null }
+    : prev
+}
+
+/**
  * Handles the swarm worker permission flow.
  *
  * When running as a swarm worker:
@@ -64,10 +78,9 @@ async function handleSwarmWorkerPermission(
   // Forward permission request to the leader via mailbox
   try {
     const clearPendingRequest = (): void =>
-      ctx.toolUseContext.setAppState(prev => ({
-        ...prev,
-        pendingWorkerRequest: null,
-      }))
+      ctx.toolUseContext.setAppState(prev =>
+        clearPendingWorkerRequestIfMatches(prev, ctx.toolUseID),
+      )
 
     // Create the permission request
     const request = createPermissionRequest({

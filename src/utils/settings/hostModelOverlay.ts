@@ -28,6 +28,109 @@ export const MANAGED_SUBAGENT_MODEL_ENV_KEYS = new Set<string>([
   'CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL',
 ])
 
+/**
+ * Official 2.1.332 (#110 `w2d`): model env keys whose non-`claude` model IDs
+ * are ignored in user/project/local settings beside a gateway address when
+ * running Claude Desktop's Code tab on Anthropic's API.
+ */
+export const REPLACED_ADDRESS_MODEL_ENV_KEYS = new Set<string>([
+  'ANTHROPIC_DEFAULT_MODEL',
+  'ANTHROPIC_SMALL_FAST_MODEL',
+  'ANTHROPIC_DEFAULT_FABLE_MODEL',
+  'ANTHROPIC_DEFAULT_HAIKU_MODEL',
+  'ANTHROPIC_DEFAULT_OPUS_MODEL',
+  'ANTHROPIC_DEFAULT_SONNET_MODEL',
+  'CLAUDE_CODE_SUBAGENT_MODEL',
+  'CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL',
+])
+
+const KNOWN_MODEL_ALIASES = new Set<string>([
+  'sonnet',
+  'opus',
+  'haiku',
+  'opusplan',
+  'best',
+  'fast',
+])
+
+function isNonAnthropicGatewayUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl || rawUrl.trim().length === 0) return false
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase()
+    return host !== 'api.anthropic.com' && !host.endsWith('.anthropic.com')
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Official 2.1.332 (#110 `withoutModelsOfAReplacedAddress`): in Claude
+ * Desktop's Code tab on Anthropic's API, ignore default, side-request, alias,
+ * and subagent model IDs not starting with `claude` in user/project/local
+ * settings when those settings also specify a non-Anthropic gateway
+ * `ANTHROPIC_BASE_URL` that was replaced by the host's first-party address.
+ */
+export function stripNonClaudeModelsBesideGateway(
+  env: Record<string, string>,
+  opts: {
+    firstPartyCodeTab: boolean
+    source?: string
+    hostSpawnHadAnthropicBaseUrl?: boolean
+    activeProviderIsGateway?: boolean
+  },
+): { env: Record<string, string>; strippedKeys: string[] } {
+  const managedSources = new Set(['policySettings', 'flagSettings'])
+  if (
+    !opts.firstPartyCodeTab ||
+    (opts.source !== undefined && managedSources.has(opts.source)) ||
+    opts.hostSpawnHadAnthropicBaseUrl === false ||
+    opts.activeProviderIsGateway === true
+  ) {
+    return { env, strippedKeys: [] }
+  }
+  const baseUrlEntry = Object.entries(env).find(
+    ([k]) => k.toUpperCase() === 'ANTHROPIC_BASE_URL',
+  )
+  if (!isNonAnthropicGatewayUrl(baseUrlEntry?.[1])) {
+    return { env, strippedKeys: [] }
+  }
+
+  const keysToStrip = new Set<string>()
+  for (const [key, rawVal] of Object.entries(env)) {
+    const upper = key.toUpperCase()
+    if (!REPLACED_ADDRESS_MODEL_ENV_KEYS.has(upper)) continue
+    const val = String(rawVal).trim().toLowerCase()
+    if (val === '' || val.startsWith('claude')) continue
+    if (
+      (upper === 'ANTHROPIC_DEFAULT_MODEL' ||
+        MANAGED_SUBAGENT_MODEL_ENV_KEYS.has(upper)) &&
+      (val === 'inherit' || KNOWN_MODEL_ALIASES.has(val))
+    ) {
+      continue
+    }
+    if (upper === 'ANTHROPIC_DEFAULT_MODEL' && val === 'default') {
+      continue
+    }
+    keysToStrip.add(upper)
+  }
+  if (keysToStrip.size === 0) {
+    return { env, strippedKeys: [] }
+  }
+  if (keysToStrip.has('CLAUDE_CODE_SUBAGENT_MODEL')) {
+    keysToStrip.add('CLAUDE_CODE_SUBAGENT_MODEL_FORCE')
+  }
+  const filtered: Record<string, string> = {}
+  const strippedKeys: string[] = []
+  for (const [k, v] of Object.entries(env)) {
+    if (keysToStrip.has(k.toUpperCase())) {
+      strippedKeys.push(k)
+    } else {
+      filtered[k] = v
+    }
+  }
+  return { env: filtered, strippedKeys }
+}
+
 const PROVIDER_OR_GATEWAY_BOOL_ENV_KEYS = [
   'CLAUDE_CODE_USE_BEDROCK',
   'CLAUDE_CODE_USE_VERTEX',

@@ -221,7 +221,11 @@ function hasUsedNonDefaultGrowthBookHost(): boolean {
 }
 
 export function shouldFailClosedHookInput(hookEvent: HookEvent): boolean {
-  if (hookEvent !== 'PreToolUse' && hookEvent !== 'PermissionRequest')
+  if (
+    hookEvent !== 'PreToolUse' &&
+    hookEvent !== 'PermissionRequest' &&
+    hookEvent !== 'PreSkillShellCommand'
+  )
     return false
   try {
     const { value, source } = getFeatureValueWithSource(
@@ -243,7 +247,9 @@ export function formatHookMatchBlockedMessage(
   hookEvent: HookEvent,
   err?: unknown,
 ): string {
-  return `Blocked: Claude Code could not work out which hooks apply to this call. Retry with a different input. If every call is blocked, check the ${hookEvent} hooks in /hooks or in your settings.${err === undefined ? '' : ` (${errorMessage(err)})`}`
+  const retrySentence =
+    hookEvent === 'PreSkillShellCommand' ? '' : ' Retry with a different input.'
+  return `Blocked: Claude Code could not work out which hooks apply to this call.${retrySentence} If every call is blocked, check the ${hookEvent} hooks in /hooks or in your settings.${err === undefined ? '' : ` (${errorMessage(err)})`}`
 }
 
 /** densable `aee` @187786800 */

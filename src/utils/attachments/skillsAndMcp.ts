@@ -56,7 +56,11 @@ import { jsonStringify } from '../slowOperations.js'
 import { uniq } from '../array.js'
 import { getMessagesAfterCompactBoundary } from '../messages.js'
 import type { Attachment, ExtendedAttachment328 } from './types.js'
-import { extractAgentMentions, extractMcpResourceMentions } from './shared.js'
+import {
+  extractAgentMentions,
+  extractMcpResourceMentions,
+  resolveAgentByMention,
+} from './shared.js'
 
 // Conditional require for DCE. All skill-search string literals that would
 // otherwise leak into external builds live inside this module; the only
@@ -379,8 +383,7 @@ export function processAgentMentions(
 
   logUnreportedAtMentions('agent', agentMentions.length)
   const results = agentMentions.map((mention, index) => {
-    const agentType = mention.replace('agent-', '')
-    const agentDef = agents.find(def => def.agentType === agentType)
+    const agentDef = resolveAgentByMention(agents, mention)
 
     if (!agentDef) {
       logAtMentionOutcome(index, 'agent', false)

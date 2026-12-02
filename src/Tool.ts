@@ -374,6 +374,14 @@ export type ToolUseContext = {
    * `e.agent===void 0`. nue pushes `{tool, command}` here.
    */
   promptShellHandOff?: Array<{ tool: string; command: string }>
+  /** Official 2.1.332 (#2): who invoked a skill/command running inline shell commands. */
+  skillInvokedBy?: 'user' | 'claude' | 'other'
+  /** Official 2.1.332 (#2): metadata for the skill/command currently being rendered. */
+  renderedCommand?: {
+    name?: string
+    source?: string
+    preloadedBy?: { agentId?: string }
+  }
   abortController: AbortController
   /**
    * densable permission-context `scheduleTimeout` — Y7o/fpo hold timer.

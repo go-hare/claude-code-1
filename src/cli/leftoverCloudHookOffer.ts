@@ -93,6 +93,7 @@ export const KNOWN_HOOK_EVENTS = [
   'FileChanged',
   'DirectoryAdded',
   'MessageDisplay',
+  'PreSkillShellCommand',
 ] as const
 
 /** leftover `Y2` @181717307 — yEo hold reason. */
@@ -119,6 +120,7 @@ export const CLOUD_HOOK_EVENT_HOLD_REASON: Record<string, string> = {
   FileChanged: 'container_internal',
   DirectoryAdded: 'container_internal',
   MessageDisplay: 'container_internal',
+  PreSkillShellCommand: 'later',
 }
 
 /** leftover `q2` / `uT` — write tools for SEo after-edit. */

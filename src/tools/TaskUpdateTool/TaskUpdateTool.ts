@@ -303,8 +303,8 @@ export const TaskUpdateTool = buildTool({
 
               const generator = executeTaskCompletedHooks(
                 taskId,
-                existingTask.subject,
-                existingTask.description,
+                updates.subject ?? existingTask.subject,
+                updates.description ?? existingTask.description,
                 getAgentName(),
                 getTeamName(),
                 undefined,
@@ -382,8 +382,8 @@ export const TaskUpdateTool = buildTool({
           const assignmentMessage = JSON.stringify({
             type: 'task_assignment',
             taskId,
-            subject: existingTask.subject,
-            description: existingTask.description,
+            subject: updates.subject ?? existingTask.subject,
+            description: updates.description ?? existingTask.description,
             assignedBy: senderName,
             timestamp: new Date().toISOString(),
           })

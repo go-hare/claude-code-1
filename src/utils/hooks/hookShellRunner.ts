@@ -25,6 +25,7 @@ import {
 } from '../plugins/pluginOptionsStorage.js'
 import { SandboxManager } from '../sandbox/sandbox-adapter.js'
 import { getHookEnvFilePath } from '../sessionEnvironment.js'
+import { getBootstrapSessionHost } from '../sessionHost.js'
 import {
   getSettings_DEPRECATED,
   getSettingsForSource,
@@ -62,10 +63,39 @@ import {
 } from './hooksConfigSnapshot.js'
 import { waitForHookStreams } from './hookStdIO.js'
 import type { HookCommandResult } from './hookTypes.js'
+import { truncateHookText } from './persistHookOutput.js'
 import { resolveHookCwd } from './resolveHookCwd.js'
+import {
+  withoutGitBashLauncher,
+  withoutOuterShell,
+} from './windowsBashFastStart.js'
 import { type ChildProcessWithoutNullStreams, spawn } from 'child_process'
 import { randomUUID } from 'crypto'
 import type { HookEvent } from 'src/entrypoints/agentSdkTypes.js'
+import stripAnsi from 'strip-ansi'
+
+/** Official 2.1.332/333 (#14, #235 `mNe`/`M_n`/`I_n`): bound runaway hook output. */
+export const HOOK_OUTPUT_MAX_CHARS = 8_000_000
+export const HOOK_OUTPUT_HARD_CAP_CHARS = 12_000_000
+const STATUS_LINE_MAX_CHARS = 1_000_000
+const STREAM_BACKPRESSURE_CHARS = 1_000_000
+
+export function appendBoundedHookOutput(acc: string, chunk: string): string {
+  const combined = acc + chunk
+  if (
+    combined.length <= HOOK_OUTPUT_HARD_CAP_CHARS ||
+    acc.length > HOOK_OUTPUT_HARD_CAP_CHARS
+  ) {
+    return combined
+  }
+  const head = combined.slice(0, HOOK_OUTPUT_MAX_CHARS / 2)
+  const probe = stripAnsi(
+    head.slice(0, head.lastIndexOf('\n') + 1) || head,
+  ).trimStart()
+  return probe === '' || probe.startsWith('{')
+    ? combined
+    : truncateHookText(combined, HOOK_OUTPUT_MAX_CHARS)
+}
 
 function posixQuoteArg(arg: string): string {
   return `'${arg.replace(/'/g, `'\\''`)}'`
@@ -748,6 +778,10 @@ export async function execCommandHook(
     )
   }
 
+  // Official 2.1.333 (#330): detach non-Windows hook children into their own
+  // process group so ShellCommand.kill() terminates background grandchildren
+  // when a SessionEnd (or other) hook times out.
+  const detachChild = !isWindows
   let child: ChildProcessWithoutNullStreams
   if (isExecForm) {
     if (sandboxingEnabled) {
@@ -764,6 +798,7 @@ export async function execCommandHook(
           child = spawn(wrapped.argv[0]!, wrapped.argv.slice(1), {
             env: { ...wrapped.env, ...envVars },
             cwd: safeCwd,
+            detached: detachChild,
             windowsHide: true,
           }) as ChildProcessWithoutNullStreams
         } else {
@@ -776,6 +811,7 @@ export async function execCommandHook(
           child = spawn(wrapped.argv[0]!, wrapped.argv.slice(1), {
             env: { ...wrapped.env, ...envVars },
             cwd: safeCwd,
+            detached: detachChild,
             windowsHide: true,
           }) as ChildProcessWithoutNullStreams
         }
@@ -788,6 +824,7 @@ export async function execCommandHook(
           env: envVars,
           cwd: safeCwd,
           shell: resolveBashShell(),
+          detached: detachChild,
           windowsHide: true,
         }) as ChildProcessWithoutNullStreams
       }
@@ -795,6 +832,7 @@ export async function execCommandHook(
       child = spawn(command, execArgs ?? [], {
         env: envVars,
         cwd: safeCwd,
+        detached: detachChild,
         // Prevent visible console window on Windows (no-op on other platforms)
         windowsHide: true,
       }) as ChildProcessWithoutNullStreams
@@ -822,6 +860,7 @@ export async function execCommandHook(
         child = spawn(wrapped.argv[0]!, wrapped.argv.slice(1), {
           env: { ...wrapped.env, ...envVars },
           cwd: safeCwd,
+          detached: detachChild,
           windowsHide: true,
         }) as ChildProcessWithoutNullStreams
       } else {
@@ -831,6 +870,7 @@ export async function execCommandHook(
           env: envVars,
           cwd: safeCwd,
           shell: resolveBashShell(),
+          detached: detachChild,
           windowsHide: true,
         }) as ChildProcessWithoutNullStreams
       }
@@ -838,6 +878,7 @@ export async function execCommandHook(
       child = spawn(pwshPath, psArgs, {
         env: envVars,
         cwd: safeCwd,
+        detached: detachChild,
         // Prevent visible console window on Windows (no-op on other platforms)
         windowsHide: true,
       }) as ChildProcessWithoutNullStreams
@@ -846,13 +887,53 @@ export async function execCommandHook(
     const commandToRun = sandboxingEnabled
       ? await wrapHookCommandSandboxed(finalCommand)
       : finalCommand
-    child = spawn(commandToRun, [], {
-      env: envVars,
-      cwd: safeCwd,
-      shell: resolveBashShell(),
-      // Prevent visible console window on Windows (no-op on other platforms)
-      windowsHide: true,
-    }) as ChildProcessWithoutNullStreams
+    const resolvedShell = resolveBashShell()
+    // Official 2.1.333 (#305): Windows Git Bash fast start — bypass launcher
+    // and outer shell when background probes confirm equivalence.
+    let spawnShell: string | boolean = resolvedShell
+    let spawnEnv: NodeJS.ProcessEnv = envVars
+    let directArgv:
+      | { shell: string; args: string[]; env: NodeJS.ProcessEnv }
+      | undefined
+    if (
+      isWindows &&
+      typeof resolvedShell === 'string' &&
+      !sandboxingEnabled &&
+      !hook.async &&
+      !hook.asyncRewake
+    ) {
+      const host = getBootstrapSessionHost()
+      const directBash = await withoutGitBashLauncher(host, {
+        shell: resolvedShell,
+        env: envVars,
+      })
+      spawnShell = directBash.shell
+      spawnEnv = directBash.env
+      if (
+        directBash.shell !== resolvedShell &&
+        !requestPrompt &&
+        !forceSyncExecution
+      ) {
+        directArgv = withoutOuterShell(host, commandToRun, directBash, safeCwd)
+      }
+    }
+    child = (
+      directArgv !== undefined
+        ? spawn(directArgv.shell, directArgv.args, {
+            env: directArgv.env,
+            cwd: safeCwd,
+            detached: detachChild,
+            windowsHide: true,
+          })
+        : spawn(commandToRun, [], {
+            env: spawnEnv,
+            cwd: safeCwd,
+            shell: spawnShell,
+            detached: detachChild,
+            // Prevent visible console window on Windows (no-op on other platforms)
+            windowsHide: true,
+          })
+    ) as ChildProcessWithoutNullStreams
   }
 
   // Hooks use pipe mode — stdout must be streamed into JS so we can parse
@@ -959,10 +1040,34 @@ export async function execCommandHook(
   // Line buffer for detecting prompt requests in streaming output
   let lineBuffer = ''
 
+  // Official 2.1.332/333 (#14, #235): kill runaway StatusLine hooks over 1 MB,
+  // cap accumulated stdout/stderr/output via appendBoundedHookOutput, and yield
+  // the event loop once output exceeds 1 MB so endless hook prints never freeze.
+  const killRunawayStatusLine = () => {
+    if (hookEvent === 'StatusLine' && output.length > STATUS_LINE_MAX_CHARS) {
+      stdout = ''
+      stderr = ''
+      output = ''
+      child.stdout.removeListener('data', collectStdout).destroy()
+      child.stderr.removeListener('data', collectStderr).destroy()
+      void shellCommand.kill()
+    }
+  }
+  const yieldStreamIfLarge = (stream: NodeJS.ReadableStream) => {
+    if (output.length > STREAM_BACKPRESSURE_CHARS) {
+      stream.pause()
+      setImmediate(() => {
+        stream.resume()
+      })
+    }
+  }
+
   const collectStdout = (data: string) => {
     lastDataAt = Date.now()
-    stdout += data
-    output += data
+    stdout = appendBoundedHookOutput(stdout, data)
+    output = appendBoundedHookOutput(output, data)
+    killRunawayStatusLine()
+    yieldStreamIfLarge(child.stdout)
 
     // When requestPrompt is provided, parse stdout line-by-line for prompt requests
     if (requestPrompt) {
@@ -1005,12 +1110,15 @@ export async function execCommandHook(
 
     // Check for async response on first line of output. The async protocol is:
     // hook emits {"async":true,...} as its FIRST line, then its normal output.
-    // We must parse ONLY the first line — if the process is fast and writes more
-    // before this 'data' event fires, parsing the full accumulated stdout fails
-    // and an async hook blocks for its full duration instead of backgrounding.
+    // Avoid O(N^2) firstLineOf(stdout) scans while streaming large non-JSON lines.
     if (!initialResponseChecked) {
+      const hasNewline = data.includes('\n')
+      if (!hasNewline && !data.includes('}')) return
       const firstLine = firstLineOf(stdout).trim()
-      if (!firstLine.includes('}')) return
+      if (!firstLine.includes('}')) {
+        initialResponseChecked = hasNewline
+        return
+      }
       initialResponseChecked = true
       logForDebugging(`Hooks: Checking first line for async: ${firstLine}`)
       try {
@@ -1059,8 +1167,10 @@ export async function execCommandHook(
   }
   const collectStderr = (data: string) => {
     lastDataAt = Date.now()
-    stderr += data
-    output += data
+    stderr = appendBoundedHookOutput(stderr, data)
+    output = appendBoundedHookOutput(output, data)
+    killRunawayStatusLine()
+    yieldStreamIfLarge(child.stderr)
   }
   child.stdout.on('data', collectStdout)
   child.stderr.on('data', collectStderr)

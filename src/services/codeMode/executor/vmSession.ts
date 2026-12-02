@@ -43,6 +43,48 @@ import {
   sealForRealm,
 } from './realmBridge.js'
 import { quoteCodeModeShellArg } from './shellTemplate.js'
+
+const VM_SEARCH_TOOLS_DEFAULT_LIMIT = 8
+const VM_SEARCH_TOOLS_MAX_LIMIT = 25
+const VM_SEARCH_TOOLS_SHORT_DESC_CHARS = 160
+const VM_SEARCH_TOOLS_MULTI_DESC_BUDGET = 8_000
+const VM_SEARCH_TOOLS_MCP_FLOOR_CHARS = 280
+const VM_SEARCH_TOOLS_MCP_MAX_CHARS = 20_000
+const VM_SEARCH_TOOLS_BUILTIN_MAX_CHARS = 4_000
+
+function formatVmSearchToolAbout(
+  isMcp: boolean,
+  description: string,
+  remainingBudget: number,
+): string {
+  if (!isMcp) {
+    const firstLine = description.trim().split(/\r?\n/, 1)[0]?.trim() ?? ''
+    return firstLine.length <= VM_SEARCH_TOOLS_SHORT_DESC_CHARS
+      ? firstLine
+      : `${firstLine.slice(0, VM_SEARCH_TOOLS_SHORT_DESC_CHARS)}\u2026`
+  }
+  const normalized = description.trim().replace(/\s+/g, ' ')
+  if (
+    normalized.length <=
+    Math.max(remainingBudget, VM_SEARCH_TOOLS_MCP_FLOOR_CHARS)
+  ) {
+    return normalized
+  }
+  const head = normalized.slice(0, VM_SEARCH_TOOLS_SHORT_DESC_CHARS)
+  return `${head}\u2026 The description has ${normalized.length - head.length} more characters. Read them with describeTool(name) before a call.`
+}
+
+function formatVmDescribeToolDescription(
+  isMcp: boolean,
+  description: string,
+): string {
+  const cap = isMcp
+    ? VM_SEARCH_TOOLS_MCP_MAX_CHARS
+    : VM_SEARCH_TOOLS_BUILTIN_MAX_CHARS
+  return description.length <= cap
+    ? description
+    : `${description.slice(0, cap)}\u2026`
+}
 import {
   CODE_MODE_MAX_STRIDE,
   CODE_MODE_STEP_BUDGET,
@@ -743,15 +785,15 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
 
   sandbox.searchTools = sealForRealm(
     session,
-    (query: unknown, limit: unknown = 10) => {
+    (query: unknown, limit?: unknown) => {
       const q = assertTextWithinLimit(String(query ?? ''))
         .toLowerCase()
         .trim()
       const max =
         typeof limit === 'number' && Number.isFinite(limit) && limit > 0
-          ? Math.floor(limit)
-          : 10
-      return getBinding()
+          ? Math.min(Math.floor(limit), VM_SEARCH_TOOLS_MAX_LIMIT)
+          : VM_SEARCH_TOOLS_DEFAULT_LIMIT
+      const matches = getBinding()
         .toolDescriptors.filter(
           d =>
             !q ||
@@ -759,13 +801,35 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
             d.description.toLowerCase().includes(q),
         )
         .slice(0, max)
-        .map(d => ({ name: d.name, description: d.description }))
+      // Official 2.1.332 (#89, `ao` + `zu` in chunk-5ej2kk40.js):
+      // Show long MCP tool descriptions whole where they fit in the shared
+      // search budget (20,000 chars for a single match, 8,000 chars across
+      // multiple matches).
+      let remainingDescBudget =
+        matches.length === 1
+          ? VM_SEARCH_TOOLS_MCP_MAX_CHARS
+          : VM_SEARCH_TOOLS_MULTI_DESC_BUDGET
+      return matches.map(d => {
+        const isMcp = d.isMcp === true || d.name.startsWith('mcp__')
+        const about = formatVmSearchToolAbout(
+          isMcp,
+          d.description,
+          remainingDescBudget,
+        )
+        remainingDescBudget -= about.length
+        return { name: d.name, about, description: about }
+      })
     },
   )
   sandbox.describeTool = sealForRealm(session, (name: unknown) => {
     const targetName = assertTextWithinLimit(String(name ?? ''))
     const found = getBinding().toolDescriptors.find(d => d.name === targetName)
-    return found ? { name: found.name, description: found.description } : null
+    if (!found) return null
+    const isMcp = found.isMcp === true || found.name.startsWith('mcp__')
+    return {
+      name: found.name,
+      description: formatVmDescribeToolDescription(isMcp, found.description),
+    }
   })
   sandbox.tools = session.bridge.createRealmObj([
     [
@@ -862,6 +926,17 @@ function isMainThreadPollCommand(cmd: PollEventQueueCommandLike): boolean {
   } catch {
     return false
   }
+}
+
+/**
+ * Official 2.1.334 (#473): preserve pre-compaction file read baselines when
+ * `/compact` runs during a Code Mode session so scripts with cached variables
+ * cannot overwrite outside edits of files read before compaction.
+ */
+export function preserveCodeModeReadFileBaselinesOnCompact(
+  readFileState: { clearForCompaction?: () => void } | undefined,
+): void {
+  readFileState?.clearForCompaction?.()
 }
 
 /**

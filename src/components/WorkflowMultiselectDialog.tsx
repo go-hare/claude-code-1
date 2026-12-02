@@ -12,6 +12,8 @@ type WorkflowOption = {
 
 type Props = {
   onSubmit: (selectedWorkflows: Workflow[]) => void;
+  onChange?: (selectedWorkflows: Workflow[]) => void;
+  onCancel?: () => void;
   defaultSelections: Workflow[];
 };
 
@@ -40,7 +42,7 @@ function renderInputGuide(exitState: ExitState): React.ReactNode {
   );
 }
 
-export function WorkflowMultiselectDialog({ onSubmit, defaultSelections }: Props): React.ReactNode {
+export function WorkflowMultiselectDialog({ onSubmit, onChange, onCancel, defaultSelections }: Props): React.ReactNode {
   const [showError, setShowError] = useState(false);
 
   const handleSubmit = useCallback(
@@ -55,14 +57,25 @@ export function WorkflowMultiselectDialog({ onSubmit, defaultSelections }: Props
     [onSubmit],
   );
 
-  const handleChange = useCallback(() => {
-    setShowError(false);
-  }, []);
+  // Official 2.1.332 (#36): propagate every checkbox toggle to the parent so
+  // navigating back with Esc preserves the user's unchecked workflows instead
+  // of re-ticking the stale defaultSelections.
+  const handleChange = useCallback(
+    (selectedValues: Workflow[]) => {
+      setShowError(false);
+      onChange?.(selectedValues);
+    },
+    [onChange],
+  );
 
-  // Cancel just shows the error - user must select at least one workflow
+  // Cancel calls parent onCancel when supplied, otherwise shows error.
   const handleCancel = useCallback(() => {
+    if (onCancel) {
+      onCancel();
+      return;
+    }
     setShowError(true);
-  }, []);
+  }, [onCancel]);
 
   return (
     <Dialog

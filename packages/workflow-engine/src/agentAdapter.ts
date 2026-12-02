@@ -42,12 +42,16 @@ export type AgentAdapterContext = {
    * so that service.kill(runId, agentId) can precisely abort a single agent without affecting others.
    * Injected by hooks.agent before backend.run is called.
    */
-  registerAgentAbort?: (agentId: number, ac: AbortController) => void
+  registerAgentAbort?: (
+    agentId: number,
+    ac: AbortController,
+    coreAgentId?: string,
+  ) => void
   /**
    * Unregister an agent-level AbortController (called when the agent completes or fails; idempotent).
    * Paired with registerAgentAbort.
    */
-  unregisterAgentAbort?: (agentId: number) => void
+  unregisterAgentAbort?: (agentId: number, coreAgentId?: string) => void
 }
 
 /**

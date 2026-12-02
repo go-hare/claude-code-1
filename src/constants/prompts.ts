@@ -317,6 +317,35 @@ export function buildWindowsCodeModeShellGuidance(
   return "On Windows, Code Mode scripts' shell commands run in Git Bash. When calling PowerShell, note that PowerShell aliases take precedence over functions with the same name."
 }
 
+/**
+ * Official 2.1.332 (#88, `On` + `ge` + `iOr` in chunk-zz6zy082.js /
+ * chunk-ghnca339.js): Code Mode safety guidance to confirm before discarding
+ * worktree changes, read artifact files before publishing them, and update an
+ * existing artifact instead of creating a second one.
+ */
+export function buildCodeModeWorktreeAndArtifactGuidance(
+  enabledTools: ReadonlySet<string>,
+): string[] {
+  const lines: string[] = []
+  if (enabledTools.has('ExitWorktree')) {
+    lines.push(
+      'Pass ExitWorktree discard_changes only after the user has confirmed.',
+    )
+  }
+  const hasArtifact = [...enabledTools].some(
+    name => name === 'Artifact' || /artifact/i.test(name),
+  )
+  if (hasArtifact) {
+    lines.push(
+      '**Files Claude did not write**: Claude reads the whole file before publishing it, even when the person asks it not to. Publishing distributes the content, and Claude never distributes what it has not seen. If Claude cannot read the file, it does not publish it.',
+    )
+    lines.push(
+      "To change an artifact that this conversation didn't publish, read it in this conversation first, or the publish is refused. Build on what comes back, and publish from a later script with its link as `url`: without `url`, that publish creates a separate artifact. To change a page that you published in this conversation, publish the same `file_path` again with no `url`.",
+    )
+  }
+  return lines
+}
+
 function getUsingYourToolsSection(
   enabledTools: Set<string>,
   permissionMode?: string,
@@ -327,7 +356,8 @@ function getUsingYourToolsSection(
 
   // In REPL / Code Mode, Read/Write/Edit/Glob/Grep/Bash/Agent are hidden from
   // direct use (CODE_MODE_ONLY_TOOLS). Include concise Code Mode guidance for
-  // tasks, workflows (#583), dev servers (#654), and Windows shells (#655).
+  // tasks, workflows (#583), dev servers (#654), Windows shells (#655), and
+  // worktree/artifact safety (#88).
   if (isCodeModeEnabled() || isReplModeEnabled()) {
     let workflowGuideline: string | undefined
     try {
@@ -352,6 +382,7 @@ function getUsingYourToolsSection(
         areBackgroundTasksDisabled(),
       ),
       buildWindowsCodeModeShellGuidance(),
+      ...buildCodeModeWorktreeAndArtifactGuidance(enabledTools),
     ].filter((item): item is string => item !== null)
     if (items.length === 0) return ''
     return [`# Using your tools`, ...prependBullets(items)].join(`\n`)

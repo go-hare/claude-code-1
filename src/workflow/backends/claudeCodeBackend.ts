@@ -42,6 +42,7 @@ import type { ModelAlias } from '../../utils/model/aliases.js'
 import type { Message } from '../../types/message.js'
 import type { ToolUseContext } from '../../Tool.js'
 import { getProjectRoot } from '../../bootstrap/state.js'
+import { extractAbortReasonMessage } from '../../tasks/LocalWorkflowTask/workflowAgentLookup.js'
 import { readHostBundle } from '../hostHandle.js'
 import {
   buildWorkflowPrefixKey,
@@ -518,7 +519,7 @@ export const claudeCodeBackend: AgentAdapter = {
       ctx.signal.addEventListener('abort', onParentAbort, { once: true })
     }
     if (typeof ctx.registerAgentAbort === 'function') {
-      ctx.registerAgentAbort(ctx.agentId, agentAbort)
+      ctx.registerAgentAbort(ctx.agentId, agentAbort, coreAgentId)
     }
 
     const workerPermissionContext = {
@@ -689,7 +690,7 @@ export const claudeCodeBackend: AgentAdapter = {
       // - user-retry → throw plain Error so hooks.agent auto-retries once (not WorkflowAbortedError)
       // - kill / other abort → WorkflowAbortedError (workflow terminates / agent dead path)
       if (agentAbort.signal.aborted || (e as Error)?.name === 'AbortError') {
-        const reason = agentAbort.signal.reason
+        const reason = extractAbortReasonMessage(agentAbort.signal.reason)
         if (reason === 'user-skip') {
           logEvent('tengu_workflow_agent', { ok: 0 })
           return { kind: 'skipped' }
@@ -710,7 +711,7 @@ export const claudeCodeBackend: AgentAdapter = {
       prefixGate.done()
       // cleanup (idempotent): listener removeEventListener / Map.delete are safe to call repeatedly.
       if (typeof ctx.unregisterAgentAbort === 'function') {
-        ctx.unregisterAgentAbort(ctx.agentId)
+        ctx.unregisterAgentAbort(ctx.agentId, coreAgentId)
       }
       ctx.signal.removeEventListener('abort', onParentAbort)
       if (worktreeInfo) {
@@ -723,7 +724,7 @@ export const claudeCodeBackend: AgentAdapter = {
     // Abort may complete the generator without throwing — re-check after the loop
     // (densable checks signal.reason on the quiet path too).
     if (agentAbort.signal.aborted) {
-      const reason = agentAbort.signal.reason
+      const reason = extractAbortReasonMessage(agentAbort.signal.reason)
       if (reason === 'user-skip') {
         logEvent('tengu_workflow_agent', { ok: 0 })
         return { kind: 'skipped' }

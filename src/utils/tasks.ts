@@ -38,6 +38,8 @@ type HostTaskListState = {
   tasksUpdated: ReturnType<typeof createSignal>
   memoryLists: Map<string, InMemoryTaskList>
   memorySessionPointers: Map<string, string>
+  locks: Map<string, Promise<void>>
+  lockWaitedOutAt: Map<string, number>
 }
 
 const taskListStateByHost = new WeakMap<object, HostTaskListState>()
@@ -53,6 +55,8 @@ function getHostTaskListState(): HostTaskListState {
       tasksUpdated: createSignal(),
       memoryLists: new Map(),
       memorySessionPointers: new Map(),
+      locks: new Map(),
+      lockWaitedOutAt: new Map(),
     }
     taskListStateByHost.set(host, state)
   }
@@ -171,6 +175,7 @@ export function resetTaskListState(): void {
   state.ownTaskListId = undefined
   state.memoryLists.clear()
   state.memorySessionPointers.clear()
+  state.lockWaitedOutAt.clear()
   notifyTasksUpdated()
 }
 
@@ -505,6 +510,96 @@ const LOCK_OPTIONS = {
   },
 }
 
+/** Official 2.1.334 `Xt` / `Qt` (#57/#251): delete lock wait-out tracking. */
+const DELETE_LOCK_WAIT_THRESHOLD_MS = 2000
+const DELETE_FALLBACK_LOCK_OPTIONS = {
+  list: { ...LOCK_OPTIONS, retries: 0 },
+  task: { ...LOCK_OPTIONS, retries: { ...LOCK_OPTIONS.retries, retries: 4 } },
+}
+
+function acquireInProcessTaskLock(key: string): Promise<() => Promise<void>> {
+  const { locks } = getHostTaskListState()
+  return new Promise(resolveAcquire => {
+    const prev = locks.get(key) ?? Promise.resolve()
+    let releaseTail: () => void = () => {}
+    const gate = new Promise<void>(resolveGate => {
+      releaseTail = resolveGate
+    })
+    const tail = prev.then(() => gate)
+    locks.set(key, tail)
+    void prev.then(() => {
+      let released = false
+      resolveAcquire(async () => {
+        if (released) return
+        released = true
+        releaseTail()
+        if (locks.get(key) === tail) {
+          locks.delete(key)
+        }
+      })
+    })
+  })
+}
+
+async function lockTaskList(
+  taskListId: string,
+  options: Parameters<typeof lockfile.lock>[1] = LOCK_OPTIONS,
+): Promise<() => Promise<void>> {
+  if (isDisklessActive()) {
+    return acquireInProcessTaskLock(sanitizePathComponent(taskListId))
+  }
+  const lockPath = await ensureTaskListLockFile(taskListId)
+  return lockfile.lock(lockPath, options)
+}
+
+function lockTask(
+  taskListId: string,
+  taskId: string,
+  options: Parameters<typeof lockfile.lock>[1] = LOCK_OPTIONS,
+): Promise<() => Promise<void>> {
+  if (isDisklessActive()) {
+    return acquireInProcessTaskLock(
+      `${sanitizePathComponent(taskListId)}/${sanitizePathComponent(taskId)}`,
+    )
+  }
+  const taskPath = getTaskPath(taskListId, taskId)
+  return lockfile.lock(`${taskPath}.v5-lock-anchor`, {
+    lockfilePath: `${taskPath}.lock`,
+    realpath: false,
+    ...LOCK_OPTIONS,
+    ...options,
+  })
+}
+
+async function acquireDeleteLock(
+  ctx: { taskListId: string; taskId: string; at: number },
+  kind: 'list' | 'task',
+  acquire: (
+    opts: Parameters<typeof lockfile.lock>[1],
+  ) => Promise<() => Promise<void>>,
+): Promise<(() => Promise<void>) | undefined> {
+  const { lockWaitedOutAt } = getHostTaskListState()
+  const key = `${sanitizePathComponent(ctx.taskListId)}/${kind}`
+  const waitedOut = (lockWaitedOutAt.get(key) ?? -Infinity) >= ctx.at
+  const startedAt = performance.now()
+  try {
+    const release = await acquire(
+      waitedOut ? DELETE_FALLBACK_LOCK_OPTIONS[kind] : LOCK_OPTIONS,
+    )
+    lockWaitedOutAt.delete(key)
+    return release
+  } catch (err) {
+    if (performance.now() - startedAt > DELETE_LOCK_WAIT_THRESHOLD_MS) {
+      lockWaitedOutAt.set(key, performance.now())
+    }
+    logForDebugging(
+      `[Tasks] deleting task ${ctx.taskId} without a lock: ${errorMessage(err)}`,
+      { level: 'warn' },
+    )
+    return undefined
+  }
+}
+
 function getHighWaterMarkPath(taskListId: string): string {
   return join(getTasksDir(taskListId), HIGH_WATER_MARK_FILE)
 }
@@ -828,18 +923,23 @@ export async function getTask(
   }
 }
 
+export type TaskUpdates =
+  | Partial<Omit<Task, 'id'>>
+  | ((existing: Task) => Partial<Omit<Task, 'id'>>)
+
 // Internal: no lock. Callers already holding a lock on taskPath must use this
 // to avoid deadlock (claimTask, deleteTask cascade, etc.).
 async function updateTaskUnsafe(
   taskListId: string,
   taskId: string,
-  updates: Partial<Omit<Task, 'id'>>,
+  updates: TaskUpdates,
 ): Promise<Task | null> {
   const existing = await getTask(taskListId, taskId)
   if (!existing) {
     return null
   }
-  const updated: Task = { ...existing, ...updates, id: taskId }
+  const patch = typeof updates === 'function' ? updates(existing) : updates
+  const updated: Task = { ...existing, ...patch, id: taskId }
   if (isDisklessActive()) {
     getMemoryTaskList(taskListId).tasks.set(
       sanitizePathComponent(taskId),
@@ -857,15 +957,18 @@ async function updateTaskUnsafe(
 export async function updateTask(
   taskListId: string,
   taskId: string,
-  updates: Partial<Omit<Task, 'id'>>,
+  updates: TaskUpdates,
 ): Promise<Task | null> {
   if (isDisklessActive()) {
-    return updateTaskUnsafe(taskListId, taskId, updates)
+    const release = await lockTask(taskListId, taskId)
+    try {
+      return await updateTaskUnsafe(taskListId, taskId, updates)
+    } finally {
+      await release()
+    }
   }
-  const path = getTaskPath(taskListId, taskId)
 
-  // Check existence before locking — proper-lockfile throws if the
-  // target file doesn't exist, and we want a clean null result.
+  // Check existence before locking to avoid unnecessary lock churn on missing tasks.
   const taskBeforeLock = await getTask(taskListId, taskId)
   if (!taskBeforeLock) {
     return null
@@ -873,7 +976,7 @@ export async function updateTask(
 
   let release: (() => Promise<void>) | undefined
   try {
-    release = await lockfile.lock(path, LOCK_OPTIONS)
+    release = await lockTask(taskListId, taskId)
     return await updateTaskUnsafe(taskListId, taskId, updates)
   } finally {
     await release?.()
@@ -885,44 +988,69 @@ export async function deleteTask(
   taskId: string,
 ): Promise<boolean> {
   if (isDisklessActive()) {
-    const list = getMemoryTaskList(taskListId)
-    const numericId = parseInt(taskId, 10)
-    if (!isNaN(numericId) && numericId > list.highWaterMark) {
-      list.highWaterMark = numericId
-    }
-    if (!list.tasks.delete(sanitizePathComponent(taskId))) {
-      return false
-    }
-    for (const [key, task] of list.tasks.entries()) {
-      const newBlocks = task.blocks.filter(id => id !== taskId)
-      const newBlockedBy = task.blockedBy.filter(id => id !== taskId)
-      if (
-        newBlocks.length !== task.blocks.length ||
-        newBlockedBy.length !== task.blockedBy.length
-      ) {
-        list.tasks.set(key, {
-          ...task,
-          blocks: newBlocks,
-          blockedBy: newBlockedBy,
-        })
+    const releaseDelete = await acquireInProcessTaskLock(
+      `${sanitizePathComponent(taskListId)}/.delete`,
+    )
+    try {
+      const list = getMemoryTaskList(taskListId)
+      const numericId = parseInt(taskId, 10)
+      if (!isNaN(numericId) && numericId > list.highWaterMark) {
+        list.highWaterMark = numericId
       }
+      if (!list.tasks.delete(sanitizePathComponent(taskId))) {
+        return false
+      }
+      for (const [key, task] of list.tasks.entries()) {
+        const newBlocks = task.blocks.filter(id => id !== taskId)
+        const newBlockedBy = task.blockedBy.filter(id => id !== taskId)
+        if (
+          newBlocks.length !== task.blocks.length ||
+          newBlockedBy.length !== task.blockedBy.length
+        ) {
+          list.tasks.set(key, {
+            ...task,
+            blocks: newBlocks,
+            blockedBy: newBlockedBy,
+          })
+        }
+      }
+      notifyTasksUpdated()
+      return true
+    } finally {
+      await releaseDelete()
     }
-    notifyTasksUpdated()
-    return true
   }
   const path = getTaskPath(taskListId, taskId)
+  const lockCtx = { taskListId, taskId, at: performance.now() }
+  const releaseDeleteQueue = await acquireInProcessTaskLock(
+    `${sanitizePathComponent(taskListId)}/.delete`,
+  )
+  let release: (() => Promise<void>) | undefined
 
   try {
-    // Update high water mark before deleting to prevent ID reuse
+    // Official 2.1.334 `WHn` (#57/#251): update high water mark under the task-list
+    // lock before deleting so concurrent creates/deletes never reuse task IDs.
     const numericId = parseInt(taskId, 10)
-    if (!isNaN(numericId)) {
-      const currentMark = await readHighWaterMark(taskListId)
-      if (numericId > currentMark) {
+    if (
+      !isNaN(numericId) &&
+      numericId > (await readHighWaterMark(taskListId))
+    ) {
+      release = await acquireDeleteLock(lockCtx, 'list', opts =>
+        lockTaskList(taskListId, opts),
+      )
+      if (numericId > (await readHighWaterMark(taskListId))) {
         await writeHighWaterMark(taskListId, numericId)
       }
+      await release?.()
+      release = undefined
     }
 
-    // Delete the task file
+    // Acquire per-task lock before unlinking so concurrent updateTask cannot
+    // resurrect the deleted task via read-before-unlink / write-after-unlink.
+    release = await acquireDeleteLock(lockCtx, 'task', opts =>
+      lockTask(taskListId, taskId, opts),
+    )
+
     try {
       await unlink(path)
     } catch (e) {
@@ -932,20 +1060,24 @@ export async function deleteTask(
       }
       throw e
     }
+  } catch {
+    return false
+  } finally {
+    await release?.()
+    await releaseDeleteQueue()
+  }
 
-    // Remove references to this task from other tasks
+  try {
+    // Remove references to this task from other tasks using an atomic updater
+    // callback so concurrent deletions of linked tasks never clobber each other
+    // or resurrect a task that was deleted in parallel (#251).
     const allTasks = await listTasks(taskListId)
     for (const task of allTasks) {
-      const newBlocks = task.blocks.filter(id => id !== taskId)
-      const newBlockedBy = task.blockedBy.filter(id => id !== taskId)
-      if (
-        newBlocks.length !== task.blocks.length ||
-        newBlockedBy.length !== task.blockedBy.length
-      ) {
-        await updateTask(taskListId, task.id, {
-          blocks: newBlocks,
-          blockedBy: newBlockedBy,
-        })
+      if (task.blocks.includes(taskId) || task.blockedBy.includes(taskId)) {
+        await updateTask(taskListId, task.id, current => ({
+          blocks: current.blocks.filter(id => id !== taskId),
+          blockedBy: current.blockedBy.filter(id => id !== taskId),
+        }))
       }
     }
 
@@ -1000,16 +1132,16 @@ export async function blockTask(
 
   // Update source task: A blocks B
   if (!fromTask.blocks.includes(toTaskId)) {
-    await updateTask(taskListId, fromTaskId, {
-      blocks: [...fromTask.blocks, toTaskId],
-    })
+    await updateTask(taskListId, fromTaskId, current => ({
+      blocks: uniq([...current.blocks, toTaskId]),
+    }))
   }
 
   // Update target task: B is blockedBy A
   if (!toTask.blockedBy.includes(fromTaskId)) {
-    await updateTask(taskListId, toTaskId, {
-      blockedBy: [...toTask.blockedBy, fromTaskId],
-    })
+    await updateTask(taskListId, toTaskId, current => ({
+      blockedBy: uniq([...current.blockedBy, fromTaskId]),
+    }))
   }
 
   return true
@@ -1131,11 +1263,11 @@ export async function claimTask(
     return claimTaskWithBusyCheck(taskListId, taskId, claimantAgentId)
   }
 
-  // Otherwise, use task-level lock (original behavior)
+  // Otherwise, use task-level lock (shared anchor with updateTask/deleteTask)
   let release: (() => Promise<void>) | undefined
   try {
     // Acquire exclusive lock on the task file
-    release = await lockfile.lock(taskPath, LOCK_OPTIONS)
+    release = await lockTask(taskListId, taskId)
 
     // Read current task state
     const task = await getTask(taskListId, taskId)

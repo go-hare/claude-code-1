@@ -571,7 +571,7 @@ export function buildDroppedOutputRewriteNotice(
 
 export type PostToolUseHooksResult<Output> =
   | MessageUpdateLazy<AttachmentMessage | ProgressMessage<HookProgress>>
-  | { updatedToolOutput: Output }
+  | { updatedToolOutput: Output; isManagedRewrite?: boolean }
   | {
       classifierContext: { value: string; hostPrincipal: boolean }
       pairing: 'none' | 'pending' | 'never-applied'
@@ -713,7 +713,10 @@ export async function* runPostToolUseHooks<Input extends AnyObject, Output>(
               }
             }
           } else {
-            yield { updatedToolOutput: proposedOutput as Output }
+            yield {
+              updatedToolOutput: proposedOutput as Output,
+              ...(result.isManagedRewrite && { isManagedRewrite: true }),
+            }
           }
         }
 

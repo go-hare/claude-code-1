@@ -244,6 +244,25 @@ export function extractAgentMentions(content: string): string[] {
   return uniq(results)
 }
 
+/**
+ * Official 2.1.334 (#453) `I7o`: resolve an extracted `@`-mention against
+ * registered agents without corrupting agent names that contain `"agent-"`
+ * (e.g. `my-agent-helper` or `agent-reviewer`).
+ *
+ * Strips only a leading `agent-` prefix first; if no agent matches that
+ * stripped name, falls back to matching the full unstripped mention name.
+ */
+export function resolveAgentByMention<T extends { agentType: string }>(
+  agents: readonly T[],
+  mention: string,
+): T | undefined {
+  const stripped = mention.replace(/^agent-/, '')
+  return (
+    agents.find(a => a.agentType === stripped) ??
+    agents.find(a => a.agentType === mention)
+  )
+}
+
 interface AtMentionedFileLines {
   filename: string
   lineStart?: number

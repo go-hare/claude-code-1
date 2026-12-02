@@ -121,6 +121,92 @@ export function projectClassicHookResults(
   return projected
 }
 
+/** Official 2.1.332 (#2 `Ckd`/`Tkd`/`vkd`/`Rkd`/`Hkd`/`Lrn`): PreSkillShellCommand refusal reasons & output normalizer. */
+export const PRE_SKILL_SHELL_PERMISSIONS_UNSUPPORTED =
+  "the hook asked to change permissions, which isn't supported here"
+export const PRE_SKILL_SHELL_HOOK_DID_NOT_ANSWER = "the hook didn't answer"
+export const PRE_SKILL_SHELL_HOOK_COULD_NOT_RUN = "the hook couldn't run"
+export const PRE_SKILL_SHELL_PROMPT_AGENT_UNSUPPORTED =
+  "prompt and agent hooks don't run on PreSkillShellCommand"
+export const PRE_SKILL_SHELL_REFUSAL_REASONS = [
+  "the hook asked for approval, which a skill can't wait for",
+  "the hook changed the command, which isn't supported here",
+  PRE_SKILL_SHELL_PERMISSIONS_UNSUPPORTED,
+  PRE_SKILL_SHELL_HOOK_DID_NOT_ANSWER,
+  PRE_SKILL_SHELL_HOOK_COULD_NOT_RUN,
+  PRE_SKILL_SHELL_PROMPT_AGENT_UNSUPPORTED,
+] as const
+
+export function normalizePreSkillShellCommandOutput(
+  json: TypedSyncHookOutput,
+  hookEvent: HookEvent,
+): TypedSyncHookOutput {
+  if (hookEvent !== 'PreSkillShellCommand') {
+    return json
+  }
+  const { hookSpecificOutput, ...rest } = json
+  switch (hookSpecificOutput?.hookEventName) {
+    case 'PreSkillShellCommand':
+    case 'PreToolUse': {
+      const reason = hookSpecificOutput.permissionDecisionReason || rest.reason
+      if (hookSpecificOutput.permissionDecision === 'deny') {
+        return { ...rest, decision: 'block', reason }
+      }
+      if (
+        hookSpecificOutput.permissionDecision === 'ask' ||
+        hookSpecificOutput.permissionDecision === 'defer'
+      ) {
+        return {
+          ...rest,
+          decision: 'block',
+          reason: reason
+            ? `${reason}; the hook asked for approval, which a skill can't wait for`
+            : "the hook asked for approval, which a skill can't wait for",
+        }
+      }
+      return hookSpecificOutput.updatedInput === undefined ||
+        rest.decision === 'block'
+        ? rest
+        : {
+            ...rest,
+            decision: 'block',
+            reason: "the hook changed the command, which isn't supported here",
+          }
+    }
+    case 'PermissionRequest': {
+      const dec = hookSpecificOutput.decision
+      if (!dec) return rest
+      if (dec.behavior === 'deny') {
+        const reason = dec.message || rest.reason
+        return {
+          ...(dec.interrupt === true && { stopReason: reason }),
+          ...rest,
+          ...(dec.interrupt === true && { continue: false }),
+          decision: 'block',
+          reason,
+        }
+      }
+      if (rest.decision === 'block') return rest
+      if (dec.behavior === 'allow' && dec.updatedInput !== undefined) {
+        return {
+          ...rest,
+          decision: 'block',
+          reason: "the hook changed the command, which isn't supported here",
+        }
+      }
+      return dec.behavior === 'allow' && dec.updatedPermissions?.length
+        ? {
+            ...rest,
+            decision: 'block',
+            reason: PRE_SKILL_SHELL_PERMISSIONS_UNSUPPORTED,
+          }
+        : rest
+    }
+    default:
+      return json
+  }
+}
+
 export function processHookJSONOutput({
   json: rawJson,
   command,
@@ -147,7 +233,10 @@ export function processHookJSONOutput({
   const result: Partial<HookResult> = {}
 
   // Cast to typed interface for type-safe property access
-  const rawTyped = rawJson as TypedSyncHookOutput
+  const rawTyped = normalizePreSkillShellCommandOutput(
+    rawJson as TypedSyncHookOutput,
+    hookEvent,
+  )
 
   // Official 2.1.328 tne / l$o (chunk@294254613.js:4252516): if a hook already
   // blocked (decision === 'block' or continue === false) and emitted a

@@ -1,5 +1,11 @@
 import chokidar, { type FSWatcher } from 'chokidar'
-import { isAbsolute, join } from 'path'
+import {
+  existsSync,
+  type FSWatcher as NodeFSWatcher,
+  watch as fsWatch,
+} from 'fs'
+import { stat as fsStat } from 'fs/promises'
+import { basename, dirname, isAbsolute, join, resolve } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -172,9 +178,201 @@ function untrackLiveFileChangedWatcher(instance: HostFileChangedWatcher): void {
   }
 }
 
+/** Official 2.1.333 (#230/#232): backoff & throttle constants for missing-path watching. */
+export const MISSING_DIR_BACKOFF_BASE_MS = 1_000
+export const MISSING_DIR_BACKOFF_CAP_MS = 60_000
+export const UNRELATED_DIR_EVENT_THROTTLE_MS = 1_000
+
+export function computeMissingDirBackoffMs(attempt: number): number {
+  const exp = MISSING_DIR_BACKOFF_BASE_MS * 2 ** Math.max(0, attempt - 1)
+  return Math.min(exp, MISSING_DIR_BACKOFF_CAP_MS)
+}
+
+export type MissingPathWatcherHandle = {
+  close(): void
+  readonly watchedDirs: number
+  readonly pendingFiles: number
+}
+
+/**
+ * Official 2.1.333 (#230 & #232): watch multiple missing files in the same
+ * folder (and folders created after startup) without high CPU use:
+ * - Groups all missing watched paths by their parent directory so creating
+ *   any of several missing files in the same folder fires `onFileAppeared`.
+ * - Ignores unrelated filenames in busy folders (throttling fallback scans
+ *   when the OS omits `filename`).
+ * - Uses exponential backoff (1s -> 60s cap, unref'd) when a parent folder
+ *   does not exist yet or is unreadable (EACCES/EPERM).
+ */
+export function createMissingPathWatcher(
+  missingPaths: readonly string[],
+  onFileAppeared: (filePath: string) => void,
+  opts?: {
+    backoffBaseMs?: number
+    backoffCapMs?: number
+    throttleMs?: number
+  },
+): MissingPathWatcherHandle {
+  const baseMs = opts?.backoffBaseMs ?? MISSING_DIR_BACKOFF_BASE_MS
+  const capMs = opts?.backoffCapMs ?? MISSING_DIR_BACKOFF_CAP_MS
+  const throttleMs = opts?.throttleMs ?? UNRELATED_DIR_EVENT_THROTTLE_MS
+  const awaitedByDir = new Map<string, Map<string, string>>()
+  for (const rawPath of missingPaths) {
+    const abs = resolve(rawPath)
+    const dir = dirname(abs)
+    const name = basename(abs)
+    let entries = awaitedByDir.get(dir)
+    if (!entries) {
+      entries = new Map()
+      awaitedByDir.set(dir, entries)
+    }
+    entries.set(name, rawPath)
+  }
+
+  let closed = false
+  const dirWatchers = new Map<string, NodeFSWatcher>()
+  const retryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const throttleTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  const pendingRescan = new Set<string>()
+  const seenExisted = new Set<string>()
+
+  const checkEntries = async (
+    dir: string,
+    onlyName?: string,
+  ): Promise<void> => {
+    if (closed) return
+    const entries = awaitedByDir.get(dir)
+    if (!entries || entries.size === 0) return
+    const targets: Array<[string, string]> =
+      onlyName !== undefined
+        ? entries.has(onlyName)
+          ? [[onlyName, entries.get(onlyName)!]]
+          : []
+        : [...entries.entries()]
+    for (const [name, originalPath] of targets) {
+      if (closed) return
+      const fullPath = join(dir, name)
+      const exists = await fsStat(fullPath).then(
+        () => true,
+        () => false,
+      )
+      if (exists && !seenExisted.has(fullPath)) {
+        seenExisted.add(fullPath)
+        entries.delete(name)
+        onFileAppeared(originalPath)
+      }
+    }
+    if (entries.size === 0) {
+      awaitedByDir.delete(dir)
+      dirWatchers.get(dir)?.close()
+      dirWatchers.delete(dir)
+    }
+  }
+
+  const scheduleDirRetry = (dir: string, attempt: number): void => {
+    if (closed || !awaitedByDir.has(dir)) return
+    const existingTimer = retryTimers.get(dir)
+    if (existingTimer) clearTimeout(existingTimer)
+    const delay = Math.min(baseMs * 2 ** Math.max(0, attempt - 1), capMs)
+    const timer = setTimeout(() => {
+      retryTimers.delete(dir)
+      void attachDir(dir, attempt + 1)
+    }, delay)
+    timer.unref?.()
+    retryTimers.set(dir, timer)
+  }
+
+  const attachDir = async (dir: string, attempt: number): Promise<void> => {
+    if (closed || !awaitedByDir.has(dir)) return
+    const dirAccessible = await fsStat(dir).then(
+      st => st.isDirectory(),
+      () => false,
+    )
+    if (closed) return
+    if (!dirAccessible) {
+      scheduleDirRetry(dir, attempt)
+      return
+    }
+    try {
+      const w = fsWatch(dir, { persistent: false }, (_evt, filename) => {
+        if (closed) return
+        const entries = awaitedByDir.get(dir)
+        if (!entries || entries.size === 0) return
+        if (typeof filename === 'string' && filename.length > 0) {
+          // Ignore unrelated files in busy folders (#232)
+          if (!entries.has(filename)) return
+          void checkEntries(dir, filename)
+          return
+        }
+        // OS omitted filename: throttle full check to avoid CPU spikes (#232)
+        if (throttleTimers.has(dir)) {
+          pendingRescan.add(dir)
+          return
+        }
+        void checkEntries(dir)
+        const t = setTimeout(() => {
+          throttleTimers.delete(dir)
+          if (pendingRescan.delete(dir) && !closed) {
+            void checkEntries(dir)
+          }
+        }, throttleMs)
+        t.unref?.()
+        throttleTimers.set(dir, t)
+      })
+      w.on('error', () => {
+        w.close()
+        if (dirWatchers.get(dir) === w) {
+          dirWatchers.delete(dir)
+        }
+        scheduleDirRetry(dir, 1)
+      })
+      dirWatchers.set(dir, w)
+      // Check immediately in case a file appeared right as the folder was created
+      await checkEntries(dir)
+    } catch {
+      scheduleDirRetry(dir, attempt)
+    }
+  }
+
+  for (const dir of awaitedByDir.keys()) {
+    void attachDir(dir, 1)
+  }
+
+  return {
+    get watchedDirs() {
+      return dirWatchers.size
+    },
+    get pendingFiles() {
+      let total = 0
+      for (const entries of awaitedByDir.values()) total += entries.size
+      return total
+    },
+    close() {
+      if (closed) return
+      closed = true
+      for (const w of dirWatchers.values()) {
+        try {
+          w.close()
+        } catch {
+          // ignore
+        }
+      }
+      dirWatchers.clear()
+      for (const t of retryTimers.values()) clearTimeout(t)
+      retryTimers.clear()
+      for (const t of throttleTimers.values()) clearTimeout(t)
+      throttleTimers.clear()
+      pendingRescan.clear()
+      awaitedByDir.clear()
+    },
+  }
+}
+
 function createHostFileChangedWatcher(): HostFileChangedWatcher {
   let watcher: FSWatcher | null = null
+  let missingWatcher: MissingPathWatcherHandle | null = null
   let currentCwd = ''
+  let cwdChangeGeneration = 0
   let dynamicWatchPaths: string[] = []
   let dynamicWatchPathsSorted: string[] = []
   let initialized = false
@@ -248,7 +446,39 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
     const usePolling =
       process.platform === 'linux' && typeof process.versions?.bun === 'string'
     const pollInterval = 200
-    const current = chokidar.watch(paths, {
+    // Official 2.1.333 (#230 & #232): separate already-existing paths (watched
+    // directly by chokidar) from missing paths / missing parent folders (watched
+    // via MissingPathWatcher with shared per-dir awaited Sets, unrelated-file
+    // filtering, and exponential backoff).
+    const existingPaths: string[] = []
+    const missingPaths: string[] = []
+    for (const p of paths) {
+      if (existsSync(p)) {
+        existingPaths.push(p)
+      } else {
+        missingPaths.push(p)
+      }
+    }
+
+    const withTargetSession = (fn: () => void): void => {
+      const targetSession = resolveLiveSession()
+      if (!targetSession) {
+        dispose()
+        return
+      }
+      runWithSession(targetSession, fn)
+    }
+
+    if (missingPaths.length > 0) {
+      missingWatcher = createMissingPathWatcher(missingPaths, appearedPath => {
+        withTargetSession(() => {
+          watcher?.add(appearedPath)
+          handleFileEvent(appearedPath, 'add')
+        })
+      })
+    }
+
+    const current = chokidar.watch(existingPaths, {
       persistent: false,
       ignoreInitial: true,
       awaitWriteFinish: { stabilityThreshold: 500, pollInterval },
@@ -264,15 +494,6 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
         : {}),
     })
     watcher = current
-
-    const withTargetSession = (fn: () => void): void => {
-      const targetSession = resolveLiveSession()
-      if (!targetSession) {
-        dispose()
-        return
-      }
-      runWithSession(targetSession, fn)
-    }
 
     current.on('change', p =>
       withTargetSession(() => handleFileEvent(p, 'change')),
@@ -391,6 +612,8 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
     // cannot double-close or race a fresh watcher.
     const previous = watcher
     watcher = null
+    missingWatcher?.close()
+    missingWatcher = null
     const paths = resolveWatchPaths()
     const startNext = () => {
       if (gen !== watchGeneration || !initialized) return
@@ -417,6 +640,8 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
     watchGeneration++
     const previous = watcher
     watcher = null
+    missingWatcher?.close()
+    missingWatcher = null
     if (previous) {
       void previous.close().catch(err => {
         logForDebugging(
@@ -491,6 +716,7 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
         (config?.FileChanged?.length ?? 0) > 0
       if (!currentHasEnvHooks) return
       currentCwd = newCwd
+      const cwdGen = ++cwdChangeGeneration
       ensureCleanupRegistered()
 
       await clearCwdEnvFiles()
@@ -508,8 +734,12 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
           }
         },
       )
-      dynamicWatchPaths = hookResult.watchPaths
-      dynamicWatchPathsSorted = hookResult.watchPaths.slice().sort()
+      // Official 2.1.334 (#509): only apply watchPaths if no newer cd occurred
+      // while this CwdChanged hook was running.
+      if (cwdGen === cwdChangeGeneration) {
+        dynamicWatchPaths = hookResult.watchPaths
+        dynamicWatchPathsSorted = hookResult.watchPaths.slice().sort()
+      }
       for (const msg of hookResult.systemMessages) {
         notifyCallback?.(msg, false)
       }

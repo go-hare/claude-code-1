@@ -725,6 +725,18 @@ export type PortableTaskLike = {
   autoReactArmed?: boolean
   /** densable autoReactSlug — SN latch key. */
   autoReactSlug?: string
+  /** Official 2.1.333 (#252): remote MCP task handoff fields. */
+  protocol?: string
+  serverName?: string
+  sidecarSessionId?: string
+  transportFingerprint?: string
+  endingGoesTo?: unknown
+  calledByAgentId?: string
+  mcpServerConfig?: {
+    type?: string
+    headers?: Record<string, string>
+    headersHelper?: string
+  }
 }
 
 export type PortableCronLike = {
@@ -1042,6 +1054,16 @@ export function formatSessionFrameLiveCopy(h: {
  */
 export function buildHandoffEligibilityMap(
   tasks: Record<string, PortableTaskLike> | null | undefined,
+  opts?: {
+    currentSessionId?: string
+    resolveMcpServerConfig?: (serverName: string) =>
+      | {
+          type?: string
+          headers?: Record<string, string>
+          headersHelper?: string
+        }
+      | undefined
+  },
 ): Map<string, boolean> {
   const out = new Map<string, boolean>()
   if (!isAdoptEnabled()) return out
@@ -1049,8 +1071,11 @@ export function buildHandoffEligibilityMap(
 
   const ownerOf = (t: PortableTaskLike): string | undefined => {
     if (t.type === 'local_agent') return t.parentAgentId
-    // shells / workflows: agentId is the owning agent when nested
+    // shells / workflows / mcp_task: agentId or calledByAgentId is the owning agent when nested
     if ('agentId' in t && t.agentId !== undefined) return t.agentId
+    if (t.type === 'mcp_task' && t.calledByAgentId !== undefined) {
+      return t.calledByAgentId
+    }
     return undefined
   }
 
@@ -1092,6 +1117,32 @@ export function buildHandoffEligibilityMap(
         t.abortController !== null
       )
     }
+    // Official 2.1.333 (#252 `Jde`): remote MCP tasks (sep2663) on servers
+    // without custom headers or headersHelper are handoff-eligible so moving
+    // the session to the background hands off polling instead of re-running
+    // the remote MCP tool twice.
+    if (t.type === 'mcp_task') {
+      const serverConfig =
+        t.mcpServerConfig ??
+        (t.serverName !== undefined
+          ? opts?.resolveMcpServerConfig?.(t.serverName)
+          : undefined)
+      const sessionMatches =
+        opts?.currentSessionId === undefined
+          ? t.sidecarSessionId !== undefined
+          : t.sidecarSessionId === opts.currentSessionId
+      return (
+        t.protocol === 'sep2663' &&
+        t.status === 'running' &&
+        sessionMatches &&
+        t.transportFingerprint !== undefined &&
+        serverConfig?.type !== undefined &&
+        serverConfig.type !== 'stdio' &&
+        serverConfig.type !== 'sdk' &&
+        !serverConfig.headersHelper &&
+        Object.keys(serverConfig.headers ?? {}).length === 0
+      )
+    }
     return false
   }
 
@@ -1108,6 +1159,7 @@ export function buildHandoffEligibilityMap(
     if (t.type === 'local_agent') return t.parentAgentId === undefined
     if (t.type === 'local_bash') return t.agentId === undefined
     if (t.type === 'local_workflow') return true
+    if (t.type === 'mcp_task') return ownerOf(t) === undefined
     return false
   }
 
@@ -1117,6 +1169,18 @@ export function buildHandoffEligibilityMap(
     const ids: string[] = []
     const eligible = walk(t, ids)
     for (const id of ids) out.set(id, eligible)
+  }
+  // Official 2.1.333 (#252): an mcp_task whose completion is awaited by an
+  // agent (`endingGoesTo !== undefined`) is only handoff-eligible when that
+  // calling agent itself is handoff-eligible.
+  for (const t of all) {
+    if (
+      t.type === 'mcp_task' &&
+      t.endingGoesTo !== undefined &&
+      !out.get(t.calledByAgentId ?? '')
+    ) {
+      out.set(t.id, false)
+    }
   }
   return out
 }

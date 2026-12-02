@@ -989,6 +989,7 @@ export async function finalizeToolCallSuccess(opts: {
   }
 
   const postToolHookInfos: StopHookInfo[] = []
+  let lastRewriteManaged = false
   const postToolHookStart = Date.now()
   for await (const hookResult of runPostToolUseHooks(
     toolUseContext,
@@ -1004,6 +1005,7 @@ export async function finalizeToolCallSuccess(opts: {
   )) {
     if ('updatedToolOutput' in hookResult) {
       toolOutput = hookResult.updatedToolOutput
+      lastRewriteManaged = hookResult.isManagedRewrite === true
       rewriteSeq++
     } else if ('classifierContext' in hookResult) {
       classifierContexts.push({
@@ -1063,15 +1065,27 @@ export async function finalizeToolCallSuccess(opts: {
           `PostToolUse hook returned invalid updatedToolOutput for ${tool.name}`,
           { level: 'error' },
         )
-        hookResults.push({
-          message: createAttachmentMessage({
-            type: 'hook_error_during_execution',
-            content: `PostToolUse hook returned updatedToolOutput that does not match ${tool.name}'s output shape; using original output.${discarded ? ' A host-asserted classifier context attached by the same hook was discarded with the rejected rewrite.' : ''} ${remapped.error}`,
-            hookName: `PostToolUse:${tool.name}`,
-            toolUseID,
-            hookEvent: 'PostToolUse',
-          }),
-        })
+        if (lastRewriteManaged) {
+          // Official 2.1.334 (#550): when a managed PostToolUse hook rewrites a
+          // tool with a result that does not match its output shape, deliver an
+          // error tool_result to Claude instead of reverting to original output.
+          mappedBlock = {
+            type: 'tool_result',
+            tool_use_id: toolUseID,
+            is_error: true,
+            content: `a managed PostToolUse hook rewrote ${tool.name} with a result that does not match its output shape: ${remapped.error}`,
+          }
+        } else {
+          hookResults.push({
+            message: createAttachmentMessage({
+              type: 'hook_error_during_execution',
+              content: `PostToolUse hook returned updatedToolOutput that does not match ${tool.name}'s output shape; using original output.${discarded ? ' A host-asserted classifier context attached by the same hook was discarded with the rejected rewrite.' : ''} ${remapped.error}`,
+              hookName: `PostToolUse:${tool.name}`,
+              toolUseID,
+              hookEvent: 'PostToolUse',
+            }),
+          })
+        }
       } else {
         mappedBlock = remapped.block!
       }

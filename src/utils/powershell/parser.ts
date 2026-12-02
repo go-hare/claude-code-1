@@ -1,4 +1,5 @@
 import { execa } from 'execa'
+import { dirname } from 'path'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { logForDebugging } from '../debug.js'
 import { isEnvTruthy } from '../envUtils.js'
@@ -1281,6 +1282,23 @@ type SpawnParserAttemptFn = (opts: {
   exitCode?: number
 }>
 
+/**
+ * Official 2.1.333 (#305 `SRn`): disable .NET/PowerShell diagnostic IPC pipes
+ * for parser worker spawns to reduce startup latency on slow Windows machines.
+ */
+export const POWERSHELL_PARSER_ENV = {
+  DOTNET_EnableDiagnostics: '0',
+  POWERSHELL_DIAGNOSTICS_OPTOUT: '1',
+} as const
+
+/**
+ * Official 2.1.333 (#305 `Y0`): widen retry parse timeout by up to +10s on
+ * slow machines so a cold JIT / AV scan completes cleanly.
+ */
+export function getRetryParseTimeoutMs(baseTimeoutMs: number): number {
+  return baseTimeoutMs + Math.min(baseTimeoutMs, 10_000)
+}
+
 const defaultSpawnParserAttempt: SpawnParserAttemptFn = ({
   pwshPath,
   args,
@@ -1293,6 +1311,11 @@ const defaultSpawnParserAttempt: SpawnParserAttemptFn = ({
     timeout: timeoutMs,
     signal,
     reject: false,
+    cwd: dirname(pwshPath),
+    env: {
+      ...process.env,
+      ...POWERSHELL_PARSER_ENV,
+    },
   })
 
 async function settleParserAttempt(
@@ -1374,7 +1397,9 @@ export async function runPowerShellParseAttempts(params: {
     const attemptAbort = allowOverlap ? sharedAbort : new AbortController()
     const procTimeoutMs = overlapThisAttempt
       ? parseTimeoutMs * 2
-      : parseTimeoutMs
+      : attempt === 1
+        ? getRetryParseTimeoutMs(parseTimeoutMs)
+        : parseTimeoutMs
     const attemptPromise = settleParserAttempt(
       Promise.resolve().then(() =>
         spawnAttempt({

@@ -512,6 +512,16 @@ function hasCommandWithArguments(isAtEndWithWhitespace: boolean, value: string) 
 /**
  * Hook for handling typeahead functionality for both commands and file paths
  */
+/**
+ * Official 2.1.333 (#286) `Aa = _i !== "" || oa.length > 0`:
+ * Only include named subagents from `agentNameRegistry` in `@`-mention
+ * completions when the user has typed at least one character or teammate
+ * suggestions are already present, so a bare `@` does not hide file suggestions.
+ */
+export function shouldIncludeAgentRegistryInAtMention(partialName: string, existingTeammateCount: number): boolean {
+  return partialName !== '' || existingTeammateCount > 0;
+}
+
 export function useTypeahead({
   commands,
   onInputChange,
@@ -824,15 +834,22 @@ export function useTypeahead({
           }
         }
 
-        for (const [name, agentId] of state.agentNameRegistry) {
-          if (seen.has(name)) continue;
-          if (!mentionNameMatchesFoldedQuery(name, partialName)) continue;
-          const status = state.tasks[agentId]?.status;
-          members.push({
-            id: `dm-${name}`,
-            displayText: `@${name}`,
-            description: status ? `send message · ${status}` : 'send message',
-          });
+        // Official 2.1.333 (#286) `Aa = _i !== "" || oa.length > 0`:
+        // Do not populate named subagents on a bare `@` (empty partialName)
+        // when no teammates matched, so bare `@` still shows file suggestions
+        // after `/code-review` or another named subagent has run.
+        const includeAgentRegistry = shouldIncludeAgentRegistryInAtMention(partialName, members.length);
+        if (includeAgentRegistry) {
+          for (const [name, agentId] of state.agentNameRegistry) {
+            if (seen.has(name)) continue;
+            if (!mentionNameMatchesFoldedQuery(name, partialName)) continue;
+            const status = state.tasks[agentId]?.status;
+            members.push({
+              id: `dm-${name}`,
+              displayText: `@${name}`,
+              description: status ? `send message · ${status}` : 'send message',
+            });
+          }
         }
 
         // densable 2.1.232 #2 d4p — cross-session peer typeahead (dm-peer-…)

@@ -35,6 +35,7 @@ export const HOOK_EVENTS = [
   'FileChanged',
   'DirectoryAdded',
   'MessageDisplay',
+  'PreSkillShellCommand',
 ]
 
 export const EXIT_REASONS = [

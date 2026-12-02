@@ -812,6 +812,12 @@ function InstallGitHubApp(props: { onDone: (message: string) => void }): React.R
       return (
         <WorkflowMultiselectDialog
           defaultSelections={state.selectedWorkflows}
+          onChange={selectedWorkflows => {
+            setState(prev => ({
+              ...prev,
+              selectedWorkflows,
+            }));
+          }}
           onSubmit={selectedWorkflows => {
             logEvent('tengu_install_github_app_step_completed', {
               step: 'select-workflows' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,

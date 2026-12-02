@@ -287,6 +287,21 @@ export function startControlInputLoop(
                 createAbortErrorReason('user-cancel'),
               )
               void streamCtx.hostEngine.interrupt('user-cancel')
+              // Official 2.1.332 (#64): persist buffered transcript messages
+              // when an active turn (e.g. a running Code Mode script) is
+              // stopped in `claude -p` / Agent SDK so Claude's last reply is
+              // not lost on resume.
+              if (streamCtx.mutableMessages.length > 0) {
+                try {
+                  const { flushSessionStorage, recordTranscript } =
+                    require('../../utils/sessionStorage.js') as typeof import('../../utils/sessionStorage.js')
+                  void recordTranscript(streamCtx.mutableMessages)
+                    .then(() => flushSessionStorage())
+                    .catch(() => {})
+                } catch {
+                  // Best-effort durability flush on interrupt
+                }
+              }
             } else {
               streamCtx.sessionStoppedAfterRestart = true
               // Official 2.1.326 #95: if Stop arrived while restarting and the

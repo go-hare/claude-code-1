@@ -1,11 +1,10 @@
 import {
-  createFileJournalStore,
   type ProgressEvent,
   type WorkflowPorts,
 } from '@claude-code/workflow-engine'
 import { logForDebugging } from '../utils/debug.js'
 import { getProjectRoot } from '../bootstrap/state.js'
-import { getRunsDir } from './persistence.js'
+import { createFollowMoveJournalStore, getRunsDir } from './persistence.js'
 import { workflowReadableRoots } from './readableRoots.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -88,7 +87,6 @@ export function createWorkflowPorts(opts: {
   store: ProgressStore
 }): WorkflowPorts {
   const bindings = new Map<string, RunBinding>()
-  const runsDir = getRunsDir()
   const registry = buildRegistry()
 
   // densable: mid-run system/task_progress (+ workflow_progress deltas) so Desktop
@@ -220,15 +218,51 @@ export function createWorkflowPorts(opts: {
       clearCompletedWorkflowAgentResults(runId)
       bindings.delete(runId)
     },
-    registerAgentAbort(runId, agentId, ac) {
+    registerAgentAbort(runId, agentId, ac, coreAgentId) {
       const b = bindings.get(runId)
       if (!b) return
       b.agentAbortControllers.set(agentId, ac)
+      const controllerKey = coreAgentId ?? String(agentId)
+      b.setAppState(prev => {
+        const t = prev.tasks?.[b.taskId]
+        if (!t || t.type !== 'local_workflow') return prev
+        const nextControllers = new Map(t.agentControllers ?? [])
+        nextControllers.set(controllerKey, ac)
+        return {
+          ...prev,
+          tasks: {
+            ...prev.tasks,
+            [b.taskId]: {
+              ...t,
+              agentControllers: nextControllers,
+            },
+          },
+        }
+      })
     },
-    unregisterAgentAbort(runId, agentId) {
+    unregisterAgentAbort(runId, agentId, coreAgentId) {
       const b = bindings.get(runId)
       if (!b) return
       b.agentAbortControllers.delete(agentId)
+      const controllerKey = coreAgentId ?? String(agentId)
+      b.setAppState(prev => {
+        const t = prev.tasks?.[b.taskId]
+        if (!t || t.type !== 'local_workflow' || !t.agentControllers)
+          return prev
+        if (!t.agentControllers.has(controllerKey)) return prev
+        const nextControllers = new Map(t.agentControllers)
+        nextControllers.delete(controllerKey)
+        return {
+          ...prev,
+          tasks: {
+            ...prev.tasks,
+            [b.taskId]: {
+              ...t,
+              agentControllers: nextControllers,
+            },
+          },
+        }
+      })
     },
     killAgent(runId, agentId, reason) {
       const b = bindings.get(runId)
@@ -328,7 +362,7 @@ export function createWorkflowPorts(opts: {
       },
     },
     taskRegistrar,
-    journalStore: createFileJournalStore(runsDir),
+    journalStore: createFollowMoveJournalStore(getRunsDir),
     permissionGate: { isAborted: () => false }, // engine uses ctx.signal to check abort
     logger: {
       debug: msg => logForDebugging(msg),

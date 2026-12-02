@@ -238,12 +238,31 @@ async function readMailboxFile(inboxPath: string): Promise<string> {
   return readFile(inboxPath, 'utf-8')
 }
 
+/** Official 2.1.334 `bat` (#236): max consecutive mark-as-read failures before unmarked delivery. */
+export const MAILBOX_MARK_RETRY_LIMIT = 5
+
+/** Official 2.1.334 `dz` (#236): stable identity key for deduplicating unread mailbox entries. */
+export function mailboxMessageIdentityKey(
+  message: Pick<TeammateMessage, 'from' | 'timestamp' | 'text'>,
+): string {
+  return `${message.from}|${message.timestamp}|${message.text}`
+}
+
 async function readMailboxForMutation(
   agentName: string,
   teamName?: string,
 ): Promise<TeammateMessage[]> {
   const inboxPath = getInboxPath(agentName, teamName)
-  return parseMailboxMessages(await readMailboxFile(inboxPath))
+  try {
+    return parseMailboxMessages(await readMailboxFile(inboxPath))
+  } catch (error) {
+    if (getErrnoCode(error) === 'ENOENT') {
+      return []
+    }
+    // Official 2.1.334 `throwOnUnknownReadError: true` (#236): never clobber an
+    // unreadable or corrupt inbox with an empty/partial write.
+    throw error
+  }
 }
 
 async function writeMailboxAtomic(
@@ -747,7 +766,12 @@ export async function writeToMailbox(
       messages.push(newMessage)
       recordProcessMailboxWrite(inboxPath, newMessage)
 
-      await writeCompactedMailbox(inboxPath, messages, 'writeToMailbox')
+      try {
+        await writeCompactedMailbox(inboxPath, messages, 'writeToMailbox')
+      } catch (writeError) {
+        retireProcessMailboxWrite(inboxPath, ids.msg_id)
+        throw writeError
+      }
       logForDebugging(
         `[TeammateMailbox] Wrote message to ${recipientName}'s inbox from ${message.from}`,
       )
@@ -923,7 +947,8 @@ export async function markMessageAsReadByIdentity(
 export async function markMessagesAsRead(
   agentName: string,
   teamName?: string,
-): Promise<void> {
+  targetMessages?: readonly TeammateMessage[],
+): Promise<boolean> {
   const inboxPath = getInboxPath(agentName, teamName)
   logForDebugging(
     `[TeammateMailbox] markMessagesAsRead called: agentName=${agentName}, teamName=${teamName}, path=${inboxPath}`,
@@ -951,7 +976,7 @@ export async function markMessagesAsRead(
         logForDebugging(
           `[TeammateMailbox] markMessagesAsRead: no messages to mark`,
         )
-        return
+        return true
       }
 
       const unreadCount = count(messages, m => !m.read)
@@ -959,26 +984,43 @@ export async function markMessagesAsRead(
         `[TeammateMailbox] markMessagesAsRead: ${unreadCount} unread of ${messages.length} total`,
       )
 
+      const targetKeys =
+        targetMessages === undefined
+          ? null
+          : new Set(targetMessages.map(mailboxMessageIdentityKey))
       // messages comes from jsonParse — fresh, unshared objects safe to mutate
-      for (const m of messages) m.read = true
+      for (const m of messages) {
+        if (
+          targetKeys === null ||
+          targetKeys.has(mailboxMessageIdentityKey(m))
+        ) {
+          m.read = true
+        }
+      }
 
       await writeCompactedMailbox(inboxPath, messages, 'markMessagesAsRead')
-      retainProcessMailboxWrites(inboxPath, [])
+      const remainingUnreadIds = messages
+        .filter(m => !m.read && m.msg_id !== undefined)
+        .map(m => m.msg_id!)
+      retainProcessMailboxWrites(inboxPath, remainingUnreadIds)
       logForDebugging(
         `[TeammateMailbox] markMessagesAsRead: WROTE ${unreadCount} message(s) as read to ${inboxPath}`,
       )
+      return true
     } catch (error) {
       const code = getErrnoCode(error)
       if (code === 'ENOENT') {
+        forgetProcessMailboxWrites(inboxPath)
         logForDebugging(
           `[TeammateMailbox] markMessagesAsRead: file does not exist at ${inboxPath}`,
         )
-        return
+        return true
       }
       logForDebugging(
         `[TeammateMailbox] markMessagesAsRead FAILED for ${agentName}: ${error}`,
       )
       logError(error)
+      return false
     } finally {
       if (release) {
         await release()
@@ -1053,7 +1095,7 @@ const PERM_REQUEST_ID_RE = /^perm-[0-9]{1,20}-[0-9a-z]{1,12}$/
 const PROTOCOL_REQUEST_ID_RE =
   /^(?:shutdown|plan_approval)-[0-9]{1,20}@[^@\n]{1,300}(?:@[^@\n]{1,300})?$/u
 const PANE_ID_RE =
-  /^(%[0-9]{1,10}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/
+  /^(%[0-9]{1,20}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$/
 const ALLOWED_BACKEND_TYPES: Record<string, true> = {
   tmux: true,
   iterm2: true,
@@ -2647,6 +2689,21 @@ function forgetProcessMailboxWrites(inboxPath: string): void {
   getHostMailboxState().processMailboxWriteLedger.delete(
     normalizeInboxKey(inboxPath),
   )
+}
+
+function retireProcessMailboxWrite(
+  inboxPath: string,
+  msgId: string | undefined,
+): void {
+  if (!msgId) return
+  const { processMailboxWriteLedger } = getHostMailboxState()
+  const key = normalizeInboxKey(inboxPath)
+  const bucket = processMailboxWriteLedger.get(key)
+  if (!bucket) return
+  bucket.delete(msgId)
+  if (bucket.size === 0) {
+    processMailboxWriteLedger.delete(key)
+  }
 }
 
 /**

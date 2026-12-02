@@ -50,6 +50,9 @@ import { isPowerShellToolEnabled } from './utils/shell/shellToolUtils.js'
 
 export const MAX_STATUS_CHARS = 2000
 
+/** Official 2.1.333 (#199 `WUe`): cap git status/log/config probes at 30s so first prompt, subagents, and `-p` don't stall for 10 min. */
+export const GIT_STATUS_TIMEOUT_MS = 30_000
+
 type SessionMemoized<Args extends unknown[], Result> = ((
   ...args: Args
 ) => Result) & {
@@ -237,6 +240,7 @@ async function computeGitStatusUncached(): Promise<string | null> {
       execFileNoThrow(gitExe(), ['--no-optional-locks', 'status', '--short'], {
         preserveOutputOnError: false,
         useCwd: true,
+        timeout: GIT_STATUS_TIMEOUT_MS,
       }).then(({ stdout, code }) => {
         if (code !== 0) return null
         recordSharedGitStatusSummary(cwd, parseGitStatusShortSummary(stdout))
@@ -248,6 +252,7 @@ async function computeGitStatusUncached(): Promise<string | null> {
         {
           preserveOutputOnError: false,
           useCwd: true,
+          timeout: GIT_STATUS_TIMEOUT_MS,
         },
       ).then(({ stdout }) => stdout.trim()),
       execFileNoThrow(gitExe(), ['config', 'user.name'], {

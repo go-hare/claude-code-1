@@ -27,9 +27,10 @@ import {
   attachToolCreateAndRemoteRuntime,
   type RemoteNativeToolSession,
 } from '../../../utils/toolCreateRuntime.js'
+import { isRejectedMediaBlock } from '../../api/claude/rejectedMediaRegistry.js'
 import { REPL_DETACH_AFTER_MS, REPL_SETTLE_WINDOW_MS } from '../constants.js'
 import * as optInModule from '../optIn.js'
-import { isCodeModeEnabled } from '../optIn.js'
+import { consumeReplConversationResumed, isCodeModeEnabled } from '../optIn.js'
 import {
   ASYNC_REPL_MAX_EVALS,
   formatReplOutputEnvelope,
@@ -156,12 +157,55 @@ export function wrapReplToolForCodeModeWithExecutor(
         conciseLines.length > 0
           ? `\n\nAvailable Code Mode tools (callable as async global functions, e.g. \`await Read({ file_path })\`, \`await Bash({ command })\`, or via \`callTool(name, input)\`):\n${conciseLines.join('\n')}`
           : ''
+      const hasExitWorktree = available.some(t => t.name === 'ExitWorktree')
+      const hasArtifactTool = available.some(
+        t => t.name === 'Artifact' || /artifact/i.test(t.name),
+      )
+      const isHeadless =
+        (options !== undefined &&
+          'isNonInteractiveSession' in options &&
+          (options as { isNonInteractiveSession?: boolean })
+            .isNonInteractiveSession === true) ||
+        process.env.CLAUDE_CODE_ENTRYPOINT === 'sdk-ts' ||
+        process.env.CLAUDE_CODE_ENTRYPOINT === 'sdk-py' ||
+        process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-print'
+      const shellToolName = available.some(t => t.name === 'Bash')
+        ? 'Bash'
+        : available.some(t => t.name === 'PowerShell')
+          ? 'PowerShell'
+          : undefined
+      // Official 2.1.332 (#88, `On` + `ge` + `iOr` in chunk-zz6zy082.js / chunk-ghnca339.js):
+      // Confirm before discarding worktree changes, read artifact files whole
+      // before publishing, and update an existing artifact rather than creating
+      // a second one.
+      const extraSafetyLines: string[] = []
+      if (hasExitWorktree) {
+        extraSafetyLines.push(
+          '- Pass ExitWorktree discard_changes only after the user has confirmed.',
+        )
+      }
+      if (hasArtifactTool) {
+        extraSafetyLines.push(
+          '- **Files Claude did not write**: Claude reads the whole file before publishing it, even when the person asks it not to. Publishing distributes the content, and Claude never distributes what it has not seen. If Claude cannot read the file, it does not publish it.',
+        )
+        extraSafetyLines.push(
+          "- To change an artifact that this conversation didn't publish, read it in this conversation first, or the publish is refused. Build on what comes back, and publish from a later script with its link as `url`: without `url`, that publish creates a separate artifact. To change a page that you published in this conversation, publish the same `file_path` again with no `url`.",
+        )
+      }
+      // Official 2.1.332 (#61, `CAl` in chunk-zz6zy082.js): surface background
+      // command time limits in `claude -p` and the Agent SDK.
+      if (isHeadless && shellToolName !== undefined) {
+        extraSafetyLines.push(
+          `- Time limit: in this session a command that moved to the background at its timeout is stopped after 600000 ms there. To leave a job running, start it with \`await ${shellToolName}({command, run_in_background: true, timeout})\`. The call returns at once, the script's output names the task and the file with its output, and \`timeout\` is how long the job may run (600000 ms if you give none, at most 7200000 ms).`,
+        )
+      }
       const runtimeGuidance = [
         'VM Runtime Globals & Helpers:',
         '- Available tools are exposed as async global functions by name (PascalCase, e.g. `Read`, `Write`, `Edit`, `Glob`, `Grep`, `Bash`, `PowerShell`, `NotebookEdit`, `Agent`, and connected `mcp__*` tools) as well as lowercase shorthands.',
         '- `$` shell template helper: ``await $`git status` `` with safe quoting, `.nothrow()`, `.throws()`, `.quiet()`, `.timeout(ms)`, `.cwd(dir)`, `.env(obj)`, `.text()`, `.lines()`, `.json()`, `$.escape(s)`, and script-authored `{ raw: "..." }` literals.',
         '- Logging & inspection: `console.log`/`self.log`/`log`, `console.tail(n)`, `console.buffer()`, `console.dropped()`, `preview(value, maxChars)`, `searchTools(query, limit)`, `describeTool(name)`, `tools.list()`.',
         '- Top-level bindings (`const`/`let`/`var`/`function`/`class`) persist across calls in the same session.',
+        ...extraSafetyLines,
       ].join('\n')
       return `${basePrompt}\n\n${runtimeGuidance}${toolsBlock}\n\n${CODE_MODE_STATIC_MCP_GUIDANCE}`
     },
@@ -459,6 +503,38 @@ export function wrapReplToolForCodeModeWithExecutor(
             allowedToolNames,
           })
 
+          const startedEmpty = consumeReplConversationResumed()
+          const resolvedToolDescriptors = await Promise.all(
+            initialTools.map(async t => {
+              let description = ''
+              if (typeof t.description === 'function') {
+                try {
+                  description = await t.description({} as never, {
+                    isNonInteractiveSession:
+                      context.options?.isNonInteractiveSession === true,
+                    toolPermissionContext: context.getAppState?.()
+                      ?.toolPermissionContext ?? {
+                      mode: 'default',
+                      additionalWorkingDirectories: new Map(),
+                      alwaysAllowRules: {},
+                      alwaysDenyRules: {},
+                      alwaysAskRules: {},
+                      isBypassPermissionsModeAvailable: false,
+                    },
+                    tools: initialTools,
+                  })
+                } catch {
+                  description = ''
+                }
+              }
+              return {
+                name: t.name,
+                description,
+                isMcp: t.isMcp === true || t.name.startsWith('mcp__'),
+              }
+            }),
+          )
+
           const runScript = (
             overrideSignal: AbortSignal,
             assignedEvalId?: number,
@@ -472,6 +548,9 @@ export function wrapReplToolForCodeModeWithExecutor(
               evalId: assignedEvalId,
               allowedTools: allowedToolNames,
               availableToolNames: initialTools.map(t => t.name),
+              toolDescriptors: resolvedToolDescriptors,
+              startedEmpty,
+              headless: context.options?.isNonInteractiveSession === true,
               unsetVars: priorUnsetVars,
               permissionMode: currentPermissionMode,
               getCachedFileContent: bridge.getCachedFileContent,
@@ -750,6 +829,11 @@ export function wrapReplToolForCodeModeWithExecutor(
 
           const scriptHookHalted = bridge.isHookHalted()
           const scriptHookStopReason = bridge.getHookStopReason()
+          // Official 2.1.334 (#470): filter out any image/PDF blocks that the
+          // API already rejected earlier so Code Mode never resends them.
+          const survivingMedia = bridge.collectedMedia.filter(
+            block => !isRejectedMediaBlock(block),
+          )
           const resultData: CodeModeExecutionResult = {
             ...execution,
             ...(trailingBlocks.length > 0
@@ -770,9 +854,7 @@ export function wrapReplToolForCodeModeWithExecutor(
               ? { hookAdditionalContext: hookAdditionalContexts }
               : {}),
             ...(hookBlockingErrors.length > 0 ? { hookBlockingErrors } : {}),
-            ...(bridge.collectedMedia.length > 0
-              ? { media: bridge.collectedMedia }
-              : {}),
+            ...(survivingMedia.length > 0 ? { media: survivingMedia } : {}),
           }
 
           const allNewMessages = [

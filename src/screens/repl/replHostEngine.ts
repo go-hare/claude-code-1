@@ -140,6 +140,10 @@ export function createReplHostEngine(deps: {
                   cmd.pollEvent?.kind === POLL_EVENT_KIND_REPL_EVAL
                 )
               },
+              isImmediateWakeItem: item => {
+                const cmd = item as QueuedCommand
+                return cmd.endsIdleTurn === true
+              },
               onPendingStatus: pending => {
                 enqueueReplStatusPollEvent({ ledger: pending })
               },

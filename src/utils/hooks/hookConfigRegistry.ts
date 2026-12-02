@@ -71,6 +71,50 @@ const HOOK_EXACT_LIST_MATCHER_RE = /^[a-zA-Z0-9_|, -]+$/
 const HOOK_EXACT_LIST_SPLIT_RE = /[|, ]+/
 
 /**
+ * Official 2.1.333 (#306): cache compiled hook matcher regexes and normalized
+ * exact-list token sets across tool calls in long sessions with many hooks.
+ */
+const MATCHER_CACHE_LIMIT = 512
+const exactListMatcherCache = new Map<string, Set<string>>()
+const regexMatcherCache = new Map<string, RegExp | null>()
+
+function getCachedExactListPatterns(matcher: string): Set<string> {
+  let cached = exactListMatcherCache.get(matcher)
+  if (cached !== undefined) return cached
+  cached = new Set(
+    matcher
+      .split(HOOK_EXACT_LIST_SPLIT_RE)
+      .map(p => p.trim())
+      .filter(Boolean)
+      .map(p => normalizeLegacyToolName(p)),
+  )
+  if (exactListMatcherCache.size >= MATCHER_CACHE_LIMIT) {
+    const oldest = exactListMatcherCache.keys().next().value
+    if (oldest !== undefined) exactListMatcherCache.delete(oldest)
+  }
+  exactListMatcherCache.set(matcher, cached)
+  return cached
+}
+
+function getCachedMatcherRegex(matcher: string): RegExp | null {
+  if (regexMatcherCache.has(matcher)) {
+    return regexMatcherCache.get(matcher) ?? null
+  }
+  let compiled: RegExp | null = null
+  try {
+    compiled = new RegExp(matcher)
+  } catch {
+    logForDebugging(`Invalid regex pattern in hook matcher: ${matcher}`)
+  }
+  if (regexMatcherCache.size >= MATCHER_CACHE_LIMIT) {
+    const oldest = regexMatcherCache.keys().next().value
+    if (oldest !== undefined) regexMatcherCache.delete(oldest)
+  }
+  regexMatcherCache.set(matcher, compiled)
+  return compiled
+}
+
+/**
  * Check if a match query matches a hook matcher pattern
  * @param matchQuery The query to match (e.g., 'Write', 'Edit', 'Bash')
  * @param matcher The matcher pattern - can be:
@@ -91,46 +135,38 @@ function stripModelSwitchMatcherSuffix(
   return stripped.trim() === '' ? matcher : stripped
 }
 
-function matchesPattern(matchQuery: string, matcher: string): boolean {
+export function matchesPattern(matchQuery: string, matcher: string): boolean {
   if (!matcher || matcher === '*') {
     return true
   }
   // Official 2.1.207: exact-list mode for tool-name matchers (expanded charset).
   // Hyphen is included so `mcp__server__tool-name` and `Edit, Write` stay exact.
   if (HOOK_EXACT_LIST_MATCHER_RE.test(matcher)) {
-    const patterns = matcher
-      .split(HOOK_EXACT_LIST_SPLIT_RE)
-      .map(p => p.trim())
-      .filter(Boolean)
-      .map(p => normalizeLegacyToolName(p))
-    if (patterns.includes(matchQuery)) {
+    const patterns = getCachedExactListPatterns(matcher)
+    if (patterns.has(matchQuery)) {
       return true
     }
     return getLegacyToolNames(matchQuery).some(
       alias =>
-        patterns.includes(alias) ||
-        patterns.includes(normalizeLegacyToolName(alias)),
+        patterns.has(alias) || patterns.has(normalizeLegacyToolName(alias)),
     )
   }
 
-  // Otherwise treat as regex
-  try {
-    const regex = new RegExp(matcher)
-    if (regex.test(matchQuery)) {
-      return true
-    }
-    // Also test against legacy names so patterns like "^Task$" still match
-    for (const legacyName of getLegacyToolNames(matchQuery)) {
-      if (regex.test(legacyName)) {
-        return true
-      }
-    }
-    return false
-  } catch {
-    // If the regex is invalid, log error and return false
-    logForDebugging(`Invalid regex pattern in hook matcher: ${matcher}`)
+  // Otherwise treat as regex (cached per matcher pattern, #306)
+  const regex = getCachedMatcherRegex(matcher)
+  if (regex === null) {
     return false
   }
+  if (regex.test(matchQuery)) {
+    return true
+  }
+  // Also test against legacy names so patterns like "^Task$" still match
+  for (const legacyName of getLegacyToolNames(matchQuery)) {
+    if (regex.test(legacyName)) {
+      return true
+    }
+  }
+  return false
 }
 
 /**
@@ -144,6 +180,7 @@ const TOOL_HOOK_EVENTS_FOR_MCP_MATCHER_WARN = new Set([
   'PostToolUseFailure',
   'PermissionRequest',
   'PermissionDenied',
+  'PreSkillShellCommand',
 ])
 
 const warnedMcpServerOnlyMatchersByHost = new HostSlot<Set<string>>(
@@ -453,13 +490,14 @@ export function remapHookInputForOwnTool(
   }
 }
 
-function getHookMatchQuery(hookInput: HookInput): string | undefined {
+export function getHookMatchQuery(hookInput: HookInput): string | undefined {
   switch (hookInput.hook_event_name) {
     case 'PreToolUse':
     case 'PostToolUse':
     case 'PostToolUseFailure':
     case 'PermissionRequest':
     case 'PermissionDenied':
+    case 'PreSkillShellCommand':
       return hookInput.tool_name as string
     case 'PostToolBatch':
       return undefined

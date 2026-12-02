@@ -238,6 +238,7 @@ type GracefulShutdownHostState = {
   resumeHintLaunchFlags: string | undefined
   interactiveShutdownAbort: (() => void) | null
   owedSandboxCleanups: Map<unknown, OwedSandboxCleanupEntry>
+  postSessionEndCleanups: Set<() => Promise<void> | void>
 }
 
 const shutdownHostStateRefs = new Set<WeakRef<GracefulShutdownHostState>>()
@@ -249,6 +250,7 @@ const gracefulShutdownHostSlot = new HostSlot<GracefulShutdownHostState>(() => {
     resumeHintLaunchFlags: undefined,
     interactiveShutdownAbort: null,
     owedSandboxCleanups: new Map(),
+    postSessionEndCleanups: new Set(),
   }
   for (const ref of shutdownHostStateRefs) {
     if (ref.deref() === undefined) {
@@ -261,6 +263,38 @@ const gracefulShutdownHostSlot = new HostSlot<GracefulShutdownHostState>(() => {
 
 function getShutdownHostState(): GracefulShutdownHostState {
   return gracefulShutdownHostSlot.of(getBootstrapSessionHost())
+}
+
+/**
+ * Official 2.1.333 (#218): register a cleanup task that must run AFTER
+ * `executeSessionEndHooks` completes (e.g. removing extracted zip-cache plugin
+ * temp directories so plugin SessionEnd hooks do not fail with "Plugin
+ * directory does not exist").
+ */
+export function registerPostSessionEndCleanup(
+  cleanup: () => Promise<void> | void,
+): () => void {
+  const cleanups = getShutdownHostState().postSessionEndCleanups
+  cleanups.add(cleanup)
+  return () => {
+    cleanups.delete(cleanup)
+  }
+}
+
+export async function runPostSessionEndCleanups(): Promise<void> {
+  const cleanups = getShutdownHostState().postSessionEndCleanups
+  if (cleanups.size === 0) return
+  const snapshot = Array.from(cleanups)
+  cleanups.clear()
+  await Promise.allSettled(
+    snapshot.map(async fn => {
+      try {
+        await fn()
+      } catch {
+        // best-effort post-SessionEnd cleanup
+      }
+    }),
+  )
 }
 
 export function setResumeHintLaunchFlags(flags: string | undefined): void {
@@ -1770,6 +1804,17 @@ export async function gracefulShutdown(
     })
   } catch {
     // Ignore SessionEnd hook exceptions (including AbortError on timeout)
+  }
+
+  // Official 2.1.333 (#218): run post-SessionEnd cleanups (such as extracted
+  // zip plugin temp directories) only AFTER SessionEnd hooks have finished.
+  try {
+    await Promise.race([
+      runPostSessionEndCleanups(),
+      sleep(CLEANUP_DRAIN_TIMEOUT_MS),
+    ])
+  } catch {
+    // best-effort — never block shutdown
   }
 
   try {

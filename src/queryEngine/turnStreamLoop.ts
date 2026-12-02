@@ -491,6 +491,16 @@ export async function* runQueryTurnStreamLoop(
           }
           partialStreamCloser.onAssistantMessage(msg)
           state.mutableMessages.push(msg)
+          // Official 2.1.332 (#64): persist non-virtual assistant replies
+          // promptly before a Code Mode script runs so stopping the session
+          // mid-script never loses Claude's last reply on resume.
+          if (persistSession && msgMeta.isVirtual !== true) {
+            try {
+              await recordTranscript(state.mutableMessages)
+            } catch {
+              // Best-effort incremental durability
+            }
+          }
           // densable Tth — SDK completed-message MessageDisplay (Ath→ilr→GCr)
           // after mutableMessages.push, yield transformed when different.
           let yieldMsg = msg
@@ -540,10 +550,16 @@ export async function* runQueryTurnStreamLoop(
         }
         case 'user': {
           const msg = message as Message & {
+            isVirtual?: boolean
             retractedWireUuids?: readonly string[]
             retractedMessageUuids?: readonly string[]
           }
-          resetApiErrorLatch(msg.isCompactSummary !== true)
+          // Official 2.1.332 (#64): virtual Code Mode inner tool-call user
+          // messages must NOT wipe `lastTurnAssistantText` so Claude's reply
+          // is preserved if the session is stopped while a script runs.
+          resetApiErrorLatch(
+            msg.isCompactSummary !== true && msg.isVirtual !== true,
+          )
           state.mutableMessages.push(msg)
           const retractedFields = buildRetractedWireFields({
             retractedWireUuids:

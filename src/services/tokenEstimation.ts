@@ -409,6 +409,8 @@ export async function countTokensViaHaikuFallback(
  */
 type RoughTokenMessage = {
   type: string
+  /** Official 2.1.334 (#470): virtual Code Mode inner tool calls are display-only and not sent to the API. */
+  isVirtual?: boolean
   message?: { content?: unknown }
   attachment?: { type: string; [key: string]: unknown }
 }
@@ -426,6 +428,12 @@ export function roughTokenCountEstimationForMessages(
 export function roughTokenCountEstimationForMessage(
   message: RoughTokenMessage,
 ): number {
+  // Official 2.1.334 (#470): Code Mode inner tool-call transcript rows
+  // (`isVirtual: true`) are never sent to the API and must NOT count toward
+  // context size (counting them caused early auto-compaction).
+  if (message.isVirtual === true) {
+    return 0
+  }
   if (
     (message.type === 'assistant' || message.type === 'user') &&
     message.message?.content

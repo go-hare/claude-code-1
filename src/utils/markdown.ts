@@ -1151,13 +1151,32 @@ export function formatToken(
       const nestedIndent = spaces(Math.min(hanging.length, LIST_INDENT_CAP))
       // marked may emit a leading `checkbox` token for GFM tasks; densable SEA
       // folds the box into list_item.task on the first text token instead.
-      const firstContent = (token.tokens ?? []).find(
+      // Official 2.1.334 (#488) `IAs`: when a task list item starts with a
+      // non-text block (heading, blockquote, list, code block, etc.), prepend
+      // an empty synthetic text token so the `[ ] ` / `[x] ` checkbox renders.
+      const listItemToken = token as Tokens.ListItem
+      const rawItemTokens = listItemToken.tokens ?? []
+      const firstRawContent = rawItemTokens.find(
+        t => t.type !== 'space' && t.type !== 'checkbox',
+      )
+      const effectiveItemTokens: Token[] =
+        listItemToken.task && firstRawContent?.type !== 'text'
+          ? [
+              { type: 'text', raw: '', text: '' } as Tokens.Text,
+              ...rawItemTokens,
+            ]
+          : rawItemTokens
+      const effectiveListItem: Tokens.ListItem =
+        effectiveItemTokens === rawItemTokens
+          ? listItemToken
+          : { ...listItemToken, tokens: effectiveItemTokens }
+      const firstContent = effectiveItemTokens.find(
         t => t.type !== 'space' && t.type !== 'checkbox',
       )
       const leadingBlock =
         firstContent !== undefined && isListBlockToken(firstContent)
       let pendingMarker = !leadingBlock
-      const body = (token.tokens ?? [])
+      const body = effectiveItemTokens
         .map(child => {
           const normalizedQuote =
             child.type === 'blockquote'
@@ -1171,7 +1190,7 @@ export function formatToken(
             theme,
             listDepth + 1,
             orderedListNumber,
-            token,
+            effectiveListItem,
             highlight,
             childOpts({
               glueProse: false,

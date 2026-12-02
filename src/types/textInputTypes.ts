@@ -382,6 +382,11 @@ export type QueuedCommand = {
    */
   admissionExempt?: string
   /**
+   * Official 2.1.332 (#77): true when a queued item (such as resuming a paused
+   * workflow) should immediately wake an idle/lingering Code Mode turn.
+   */
+  endsIdleTurn?: boolean
+  /**
    * When true, slash commands are dispatched but filtered through
    * isBridgeSafeCommand() — 'local-jsx' and terminal-only commands return
    * a helpful error instead of executing. Set by the Remote Control bridge
@@ -533,6 +538,11 @@ export type QueuedCommand = {
    * !continues dequeues a queued-before prompt with this flag first.
    */
   shouldQuery?: boolean
+  /**
+   * Official 2.1.332 (#35) — marks a subagent completion notification routed
+   * to an owner agent (or re-enqueued onto main when its owner stops).
+   */
+  childCompletion?: { handbackRecipient?: string; isCopied?: boolean }
   /**
    * densable 2.1.289 print task-notification coalesce — head held its model
    * query because a coalescable follower notification is next. Paired with

@@ -1,4 +1,5 @@
 import { readFileSync as readFileBufferSync } from 'fs'
+import { isDeepStrictEqual } from 'util'
 import { feature } from 'bun:bundle'
 import mergeWith from 'lodash-es/mergeWith.js'
 import { dirname, isAbsolute, join, normalize, relative, resolve } from 'path'
@@ -1865,9 +1866,114 @@ function writeSettingsFile(
   const serialized = jsonStringify(updatedSettings, null, 2) + '\n'
   markInternalWrite(filePath, serialized)
   writeFileSyncAndFlush_DEPRECATED(filePath, serialized)
+  markSettingsFileHookBlocked(filePath, false)
   resetSettingsCache()
   if (source === 'localSettings') {
     noteLocalSettingsGitignore()
+  }
+}
+
+/**
+ * Official 2.1.333 (#291 `dls`/`JFd`/`un`/`fn`/`QFd`/`ZFd`): track per-host
+ * ConfigChange hook verdicts so settings saves preserve fresh edits allowed by
+ * a host's ConfigChange hook while still overwriting edits blocked by a hook.
+ */
+export const CONFIG_CHANGE_GATE_TIMEOUT_MS = 1_500
+
+export type SettingsConfigChangeGate = (
+  source: EditableSettingSource,
+  filePath: string,
+) => Promise<boolean>
+
+type SettingsHookGateHostState = {
+  hookBlockedFiles: Set<string>
+  hookVerdictRuns: Map<string, number>
+  configChangeGate: SettingsConfigChangeGate | undefined
+}
+
+const settingsHookGateHostSlot = new HostSlot<SettingsHookGateHostState>(
+  () => ({
+    hookBlockedFiles: new Set(),
+    hookVerdictRuns: new Map(),
+    configChangeGate: undefined,
+  }),
+)
+
+function getSettingsHookGateState(): SettingsHookGateHostState {
+  return settingsHookGateHostSlot.of(getBootstrapSessionHost())
+}
+
+export function markSettingsFileHookBlocked(
+  filePath: string,
+  blocked: boolean,
+): number {
+  const state = getSettingsHookGateState()
+  const key = normalize(filePath)
+  const runId = (state.hookVerdictRuns.get(key) ?? 0) + 1
+  state.hookVerdictRuns.set(key, runId)
+  if (blocked) {
+    state.hookBlockedFiles.add(key)
+  } else {
+    state.hookBlockedFiles.delete(key)
+  }
+  return runId
+}
+
+export function settleSettingsFileHookBlocked(
+  filePath: string,
+  runId: number,
+  blocked: boolean,
+): void {
+  const key = normalize(filePath)
+  if (getSettingsHookGateState().hookVerdictRuns.get(key) === runId) {
+    markSettingsFileHookBlocked(key, blocked)
+  }
+}
+
+export function isSettingsFileHookBlocked(filePath: string): boolean {
+  return getSettingsHookGateState().hookBlockedFiles.has(normalize(filePath))
+}
+
+export function setConfigChangeGate(gate: SettingsConfigChangeGate): void {
+  getSettingsHookGateState().configChangeGate = gate
+}
+
+export function clearConfigChangeGate(gate: SettingsConfigChangeGate): void {
+  const state = getSettingsHookGateState()
+  if (state.configChangeGate === gate) {
+    state.configChangeGate = undefined
+  }
+}
+
+export function resetSettingsHookGateForTests(): void {
+  const state = getSettingsHookGateState()
+  state.hookBlockedFiles.clear()
+  state.hookVerdictRuns.clear()
+  state.configChangeGate = undefined
+}
+
+async function raceConfigChangeGate(
+  gate: SettingsConfigChangeGate,
+  source: EditableSettingSource,
+  filePath: string,
+): Promise<boolean | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      gate(source, filePath).catch(err => {
+        logError(err)
+        return true
+      }),
+      new Promise<undefined>(resolve => {
+        timer = setTimeout(
+          () => resolve(undefined),
+          CONFIG_CHANGE_GATE_TIMEOUT_MS,
+        )
+        timer.unref?.()
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
   }
 }
 
@@ -1933,16 +2039,29 @@ export function updateSettingsForSource(
   }
 
   try {
-    const loaded = loadExistingSettingsForWrite(source, filePath)
-    if ('error' in loaded) {
-      return { error: loaded.error }
+    let seedSettings: SettingsJson | null
+    let existed: boolean
+    if (isSettingsFileHookBlocked(filePath)) {
+      logForDebugging(
+        `settings: a ConfigChange hook blocked the latest change to ${filePath} or is deciding, so this write seeds from the last parse`,
+      )
+      const cached = getCachedParsedFile(filePath)
+      seedSettings = cached?.settings ?? null
+      existed = cached !== undefined
+    } else {
+      const loaded = loadExistingSettingsForWrite(source, filePath)
+      if ('error' in loaded) {
+        return { error: loaded.error }
+      }
+      seedSettings = loaded.settings
+      existed = loaded.existed
     }
-    const merged = mergeSettingsForSource(loaded.settings, settings)
+    const merged = mergeSettingsForSource(seedSettings, settings)
     // Official 2.1.323 (#1983): if the settings file was deleted during the
     // session and this update leaves nothing to persist (e.g. clearing keys to
     // `undefined` or empty patch), keep the deleted file deleted instead of
     // recreating it as `{}`.
-    if (!loaded.existed && jsonStringify(merged) === '{}') {
+    if (!existed && jsonStringify(merged) === '{}') {
       resetSettingsCache()
       return { error: null }
     }
@@ -2081,12 +2200,56 @@ export async function persistSettingsForSource(
         return { error: new Error(escapeError.message) }
       }
     }
-    return updateSettingsForSource(
-      source,
-      settings,
-      undefined,
-      effectiveStorageV5,
-    )
+    return runInSettingsWriteQueue(filePath, async () => {
+      try {
+        let seedSettings: SettingsJson | null
+        let existed: boolean
+        if (isSettingsFileHookBlocked(filePath)) {
+          logForDebugging(
+            `settings: a ConfigChange hook blocked the latest change to ${filePath} or is deciding, so this write seeds from the last parse`,
+          )
+          const cached = getCachedParsedFile(filePath)
+          seedSettings = cached?.settings ?? null
+          existed = cached !== undefined
+        } else {
+          const loaded = loadExistingSettingsForWrite(source, filePath)
+          if ('error' in loaded) {
+            return { error: loaded.error }
+          }
+          seedSettings = loaded.settings
+          existed = loaded.existed
+          const gate = getSettingsHookGateState().configChangeGate
+          const cached = gate ? getCachedParsedFile(filePath) : undefined
+          if (
+            gate &&
+            cached &&
+            !isDeepStrictEqual(cached.settings ?? {}, seedSettings ?? {})
+          ) {
+            const verdict = await raceConfigChangeGate(gate, source, filePath)
+            logForDebugging(
+              `settings: ConfigChange hooks on an unreported edit of ${filePath}: ${verdict === undefined ? 'no answer in time, so it counts as blocked' : verdict ? 'blocked, so this write overwrites it' : 'allowed'}`,
+            )
+            if (verdict !== false) {
+              seedSettings = cached.settings ?? null
+            }
+          }
+        }
+        const merged = mergeSettingsForSource(seedSettings, settings)
+        if (!existed && jsonStringify(merged) === '{}') {
+          resetSettingsCache()
+          return { error: null }
+        }
+        getFsImplementation().mkdirSync(dirname(filePath))
+        writeSettingsFile(source, filePath, merged)
+        return { error: null }
+      } catch (e) {
+        const error = new Error(
+          `Failed to read raw settings from ${filePath}: ${e}`,
+        )
+        logError(error)
+        return { error }
+      }
+    })
   }
 
   return runInSettingsWriteQueue(filePath, async () => {

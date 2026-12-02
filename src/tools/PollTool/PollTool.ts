@@ -60,6 +60,10 @@ export interface PollWaitOptions {
   agentId?: string
   waitMs?: number
   liveTasks?: () => string[]
+  /** Optional listener for background task state transitions (#62). */
+  subscribeTasks?: (fn: () => void) => () => void
+  /** Optional liveness recheck interval in ms when waiting on liveTasks without subscribeTasks (#62). */
+  taskLivenessPollMs?: number
 }
 
 const pollMediaBlockSchema = lazySchema(() =>
@@ -125,6 +129,7 @@ type PollEndReason =
   | 'duplicate_call'
   | 'aborted'
   | 'queued_input'
+  | 'queued_input_for_turn_end'
   | 'nothing_to_wait_for'
 
 type PollWaitResult = {
@@ -164,6 +169,18 @@ function computeDefaultWaitMs(cacheTtlMs?: number | null): number {
     POLL_CACHE_TTL_DEFAULT_MS,
   )
   return Math.max(0, ttl - POLL_CACHE_TTL_MARGIN_MS)
+}
+
+function findPendingEndsIdleTurnCommand(
+  queue: MessageQueueInstance,
+  agentId?: string,
+) {
+  const all = queue.getCommands()
+  return all.find(cmd => {
+    if (cmd.endsIdleTurn !== true || cmd.endedAWait === true) return false
+    if (agentId !== undefined && cmd.agentId !== agentId) return false
+    return true
+  })
 }
 
 function hasQueuedUserInput(
@@ -222,27 +239,64 @@ function extractMediaFromCommands(
   )
 }
 
+/**
+ * Official 2.1.332 (#62): extract only genuinely live background tasks from
+ * deps — excluding stopped/killed/completed/failed tasks, foreground
+ * `local_bash` commands (`isBackgrounded === false`), already-aborted tasks,
+ * and `in_process_teammate` tasks so Poll never waits minutes on a command
+ * that was already stopped.
+ */
+export function getLiveTasksFromTaskMap(
+  tasks:
+    | Record<
+        string,
+        {
+          status?: string
+          type?: string
+          description?: string
+          isBackgrounded?: boolean
+          notified?: boolean
+          abortController?: { signal?: { aborted?: boolean } }
+        }
+      >
+    | undefined,
+): string[] {
+  if (!tasks) return []
+  const running: string[] = []
+  for (const task of Object.values(tasks)) {
+    if (!task) continue
+    if (task.status !== 'running') continue
+    if (task.type === 'in_process_teammate') continue
+    if (task.type === 'local_bash' && task.isBackgrounded === false) continue
+    if (task.notified === true) continue
+    if (task.abortController?.signal?.aborted === true) continue
+    running.push(task.description ?? task.type ?? 'background task')
+  }
+  return running
+}
+
 function getLiveTasksFromDeps(deps: ToolDeps): string[] {
   try {
     const tasks = deps.tasks() as
-      | Record<string, { status?: string; type?: string; description?: string }>
+      | Record<
+          string,
+          {
+            status?: string
+            type?: string
+            description?: string
+            isBackgrounded?: boolean
+            notified?: boolean
+            abortController?: { signal?: { aborted?: boolean } }
+          }
+        >
       | undefined
-    if (!tasks) return []
-    const running: string[] = []
-    for (const task of Object.values(tasks)) {
-      if (
-        task &&
-        task.status === 'running' &&
-        task.type !== 'in_process_teammate'
-      ) {
-        running.push(task.description ?? task.type ?? 'background task')
-      }
-    }
-    return running
+    return getLiveTasksFromTaskMap(tasks)
   } catch {
     return []
   }
 }
+
+const DEFAULT_TASK_LIVENESS_POLL_MS = 500
 
 /**
  * Official 2.1.328 `xPo` — core wait/drain loop for `PollTool`.
@@ -313,6 +367,23 @@ export async function runPollWaitLoop(
       }
     }
 
+    // Official 2.1.332 (#77, `F()` / `q()` / `Yvs()` in chunk-rrwhf6fx.js):
+    // When a paused workflow is resumed in Code Mode, it enqueues a command
+    // with `endsIdleTurn: true` (at `priority: 'later'`). Wake immediately
+    // even while other background work is running instead of waiting minutes.
+    const endsIdleCmd = findPendingEndsIdleTurnCommand(queue, agentId)
+    if (endsIdleCmd !== undefined) {
+      endsIdleCmd.endedAWait = true
+      return {
+        data: {
+          content: NO_PENDING_EVENTS,
+          eventCount: 0,
+          remainingWakeCount: 0,
+        },
+        endReason: 'queued_input_for_turn_end',
+      }
+    }
+
     if (nothingToWaitFor()) {
       return {
         data: {
@@ -356,26 +427,51 @@ export async function runPollWaitLoop(
     }
 
     const remainingMs = Math.max(0, waitMs - elapsed)
+    const livenessPollMs =
+      options.taskLivenessPollMs ?? DEFAULT_TASK_LIVENESS_POLL_MS
     await new Promise<void>(resolve => {
       let settled = false
       const done = (): void => {
         if (settled) return
         settled = true
         clearTimeout(timer)
+        if (livenessTimer !== undefined) clearInterval(livenessTimer)
         unsubQueue()
         unsubRepl()
+        unsubTasks()
         signal?.removeEventListener('abort', done)
         resolve()
       }
       const timer = setTimeout(done, remainingMs)
+      // Official 2.1.332 (#62): when waiting on background tasks without an
+      // explicit task-store subscription, poll task liveness briefly so a
+      // stopped command wakes Poll right away instead of sleeping for minutes.
+      const livenessTimer =
+        liveTasks.length > 0 &&
+        options.subscribeTasks === undefined &&
+        livenessPollMs > 0
+          ? setInterval(
+              () => {
+                if (nothingToWaitFor()) done()
+              },
+              Math.min(livenessPollMs, Math.max(10, remainingMs)),
+            )
+          : undefined
+      if (livenessTimer && typeof livenessTimer.unref === 'function') {
+        livenessTimer.unref()
+      }
       const unsubQueue = queue.subscribe(done)
       const unsubRepl = replSessions
         ? replSessions.onOutstandingChange(done)
+        : () => {}
+      const unsubTasks = options.subscribeTasks
+        ? options.subscribeTasks(done)
         : () => {}
       signal?.addEventListener('abort', done)
       if (
         signal?.aborted ||
         hasQueuedUserInput(queue, agentId) ||
+        findPendingEndsIdleTurnCommand(queue, agentId) !== undefined ||
         nothingToWaitFor()
       ) {
         done()

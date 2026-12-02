@@ -307,6 +307,10 @@ export type HeadlessStreamingContext = {
   applyPluginMcpDiff: () => Promise<void>
   unsubscribeSkillChanges: () => void
   scheduleProactiveTick: (() => void) | undefined
+  /** Official 2.1.333 (#324) `hostGoneAt` — timestamp when SDK stdout reader disappeared. */
+  getHostGoneAt: () => number | null
+  /** Official 2.1.333 (#324) `probeHost` — throttled stream-json `keep_alive` probe. */
+  probeHost: () => boolean
   run: () => Promise<void>
   sendControlResponseSuccess: (
     message: { request_id: string } | SDKControlRequest,

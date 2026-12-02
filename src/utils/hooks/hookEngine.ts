@@ -74,8 +74,17 @@ import {
   shouldDisableAllHooksIncludingManaged,
 } from './hooksConfigSnapshot.js'
 import { formatHookProgressText, getHookDisplayText } from './hooksSettings.js'
-import type { AggregatedHookResult } from './hookTypes.js'
-import { persistHookOutput } from './persistHookOutput.js'
+import type {
+  AggregatedHookResult,
+  HookBlockingError,
+  HookResult,
+} from './hookTypes.js'
+import {
+  HOOK_BLOCKING_TRUNCATE_CHARS,
+  isPersistedOutputReference,
+  persistHookOutput,
+  truncateHookText,
+} from './persistHookOutput.js'
 import { getSessionHookCallback } from './sessionHooks.js'
 import { emitTerminalSequence } from './terminalSequence.js'
 import { randomUUID } from 'crypto'
@@ -84,6 +93,115 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from 'src/services/analytics/index.js'
+
+function capHookErrorText(text: string): string {
+  return truncateHookText(text, HOOK_BLOCKING_TRUNCATE_CHARS)
+}
+
+async function capAndPersistBlockingText(
+  text: string,
+  persistCtx?: { hookId: string },
+): Promise<string> {
+  const truncated = capHookErrorText(text)
+  if (truncated === text || persistCtx === undefined) {
+    return truncated
+  }
+  const persisted = await persistHookOutput(
+    text,
+    persistCtx.hookId,
+    'blockingError',
+  )
+  return isPersistedOutputReference(text, persisted)
+    ? `${truncated}\n\n${persisted}`
+    : truncated
+}
+
+async function boundHookBlockingError(
+  blockingError: HookBlockingError,
+  persistCtx?: { hookId: string },
+): Promise<HookBlockingError> {
+  return {
+    ...blockingError,
+    blockingError: await capAndPersistBlockingText(
+      blockingError.blockingError,
+      persistCtx,
+    ),
+  }
+}
+
+/**
+ * Official 2.1.332 `s_n` (#15): cap oversized blocking/error/deny/stopReason
+ * outputs to ~50,000 chars and persist full blocking text to disk so very
+ * large hook logs never freeze the UI or overflow conversation context.
+ */
+export async function boundHookResultOutputs(
+  result: HookResult,
+  persistCtx?: { hookId: string },
+): Promise<HookResult> {
+  const { blockingError, message, permissionRequestResult } = result
+  let boundedMessage = message
+  if (message?.type === 'attachment' && message.attachment !== undefined) {
+    const att = message.attachment
+    if (
+      att.type === 'hook_blocking_error' &&
+      'blockingError' in att &&
+      typeof att.blockingError === 'object' &&
+      att.blockingError !== null &&
+      'blockingError' in att.blockingError &&
+      'command' in att.blockingError
+    ) {
+      boundedMessage = {
+        ...message,
+        attachment: {
+          ...att,
+          blockingError: await boundHookBlockingError(
+            att.blockingError as HookBlockingError,
+            persistCtx,
+          ),
+        },
+      }
+    } else if (
+      att.type === 'hook_non_blocking_error' &&
+      'stderr' in att &&
+      typeof att.stderr === 'string'
+    ) {
+      boundedMessage = {
+        ...message,
+        attachment: {
+          ...att,
+          stderr: capHookErrorText(att.stderr),
+        },
+      }
+    }
+  }
+  return {
+    ...result,
+    ...(blockingError && {
+      blockingError: await boundHookBlockingError(blockingError, persistCtx),
+    }),
+    ...(boundedMessage !== message && { message: boundedMessage }),
+    ...(result.permissionBehavior === 'deny' &&
+      result.hookPermissionDecisionReason && {
+        hookPermissionDecisionReason: await capAndPersistBlockingText(
+          result.hookPermissionDecisionReason,
+          persistCtx,
+        ),
+      }),
+    ...(permissionRequestResult?.behavior === 'deny' &&
+      permissionRequestResult.message && {
+        permissionRequestResult: {
+          ...permissionRequestResult,
+          message: await capAndPersistBlockingText(
+            permissionRequestResult.message,
+            persistCtx,
+          ),
+        },
+      }),
+    ...(result.stopReason && {
+      stopReason: capHookErrorText(result.stopReason),
+    }),
+  }
+}
 
 export async function* executeHooks({
   hookInput,
@@ -839,11 +957,17 @@ export async function* executeHooks({
       },
     )
     for await (const rawResult of mergedHooks) {
-      const result = applyOnFailureBlockToHookResult(
+      // Counts every result, not just the ones that carry output, so the
+      // persist basename stays unique across hooks running in parallel.
+      resultIndex++
+      const appliedResult = applyOnFailureBlockToHookResult(
         rawResult,
         hookEvent,
         signal,
       )
+      const result = await boundHookResultOutputs(appliedResult, {
+        hookId: `${toolUseID}-${resultIndex}`,
+      })
       const progressIndex = progressIndices.get(result.hook)
       if (progressIndex !== undefined) {
         progress?.settle(progressIndex)
@@ -920,10 +1044,6 @@ export async function* executeHooks({
             : ''
         noteHookFailure(toolUseID, wwt(hookEvent, stderr))
       }
-
-      // Counts every result, not just the ones that carry output, so the
-      // persist basename stays unique across hooks running in parallel.
-      resultIndex++
 
       // Yield system message separately if present
       if (result.systemMessage) {
@@ -1015,14 +1135,21 @@ export async function* executeHooks({
         }
       }
 
-      if (result.updatedToolOutput !== undefined) {
-        yield { updatedToolOutput: result.updatedToolOutput }
-      } else if (result.updatedMCPToolOutput !== undefined) {
-        yield { updatedMCPToolOutput: result.updatedMCPToolOutput }
-      }
       const matchedEntry = matchingHooks.find(
         entry => entry.hook === result.hook,
       )
+      const isManagedRewrite = matchedEntry?.isManagedHook === true
+      if (result.updatedToolOutput !== undefined) {
+        yield {
+          updatedToolOutput: result.updatedToolOutput,
+          ...(isManagedRewrite && { isManagedRewrite: true }),
+        }
+      } else if (result.updatedMCPToolOutput !== undefined) {
+        yield {
+          updatedMCPToolOutput: result.updatedMCPToolOutput,
+          ...(isManagedRewrite && { isManagedRewrite: true }),
+        }
+      }
       enforceThroughFamilyOnlyHookResult(
         result,
         matchedEntry,

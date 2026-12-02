@@ -50,9 +50,26 @@ function getIcon(itemId: string): string {
 }
 
 /**
- * Check if an item is a unified suggestion type (file, mcp-resource, mcp-template, or agent)
+ * Check if an item is a unified suggestion type (file, mcp-resource, mcp-template, or agent).
+ *
+ * Official 2.1.334 (#496) `Ee({ id, command })`: slash commands named `agent-*`,
+ * `file-*`, `mcp-resource-*`, or `mcp-template*` must NOT be treated as unified
+ * @-mention suggestions (otherwise they render a stray icon and misaligned row).
  */
-function isUnifiedSuggestion(itemId: string): boolean {
+export function isUnifiedSuggestion(item: Pick<SuggestionItem, 'id' | 'displayText' | 'metadata'>): boolean {
+  if (item.displayText.startsWith('/')) {
+    return false;
+  }
+  if (
+    item.metadata !== undefined &&
+    item.metadata !== null &&
+    typeof item.metadata === 'object' &&
+    'type' in item.metadata &&
+    'name' in item.metadata
+  ) {
+    return false;
+  }
+  const itemId = item.id;
   return (
     itemId.startsWith('file-') ||
     itemId.startsWith('mcp-resource-') ||
@@ -74,7 +91,7 @@ const SuggestionItemRow = memo(function SuggestionItemRow({
 }): ReactNode {
   const columns = useTerminalSize().columns;
   const isScreenReader = useContext(AccessibilityContext);
-  const isUnified = isUnifiedSuggestion(item.id);
+  const isUnified = isUnifiedSuggestion(item);
   const isEmoji = item.id.startsWith('emoji:');
   const pointer = isScreenReader && !isEmoji ? '' : isSelected ? `${figures.pointer} ` : '  ';
   const pointerWidth = stringWidth(pointer);
@@ -251,7 +268,7 @@ export function splitDescriptionAtWidth(text: string, width: number): [string, s
 
 /** Rendered height (1 or 2) of a menu row when descriptions may wrap. */
 export function suggestionRowHeight(item: SuggestionItem, columns: number, maxColumnWidth: number): number {
-  if (isUnifiedSuggestion(item.id) || !item.description) return 1;
+  if (isUnifiedSuggestion(item) || !item.description) return 1;
   const nameWidth = Math.min(maxColumnWidth, Math.floor(columns * 0.4));
   const tagWidth = item.tag ? stringWidth(`[${item.tag}] `) : 0;
   const { kindLaneText, sourceText } = menuKindLane(item);

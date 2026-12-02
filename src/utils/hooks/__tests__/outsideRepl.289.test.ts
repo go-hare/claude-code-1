@@ -135,7 +135,8 @@ const server=Bun.serve({hostname:'127.0.0.1',port:0,fetch:()=>Response.json(payl
 try {
 register('FileChanged',{type:'http',url:server.url.href});
 result=await hooks.executeFileChangedHooks('/tmp/input','change');
-expect(result.watchPaths).toEqual([]);expect(result.systemMessages).toEqual(['notice']);expect(result.results[0].output).toBe('guarded');
+// Official 2.1.334 (#509): HTTP FileChanged/CwdChanged hooks now propagate watchPaths too.
+expect(result.watchPaths).toEqual(['/tmp/watched']);expect(result.systemMessages).toEqual(['notice']);expect(result.results[0].output).toBe('guarded');
 } finally {server.stop(true)}
 register('FileChanged',{type:'command',command:process.execPath,args:['-e','process.exit(7)'],statusMessage:'spinner label'});
 result=await hooks.executeFileChangedHooks('/tmp/input','change');expect(result.results[0].exitCode).toBe(7);expect(result.results[0].command).toBe(process.execPath+' -e process.exit(7)');

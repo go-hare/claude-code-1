@@ -132,6 +132,7 @@ export {
   executeSetupHooks,
   executeSubagentStartHooks,
   executeMessageDisplayHooks,
+  executePreSkillShellCommandHooks,
 } from './hooks/hookSessionAndPromptEvents.js'
 export type {
   StopHookPass,

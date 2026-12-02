@@ -555,10 +555,29 @@ export function assembleToolPool(
   //
   // Use dedupeToolsByName (not lodash uniqBy): silent name collisions hide
   // MCP/built-in identity conflicts; same logical MCP tool is still allowed.
+  // Official 2.1.333 (#227 `Aps`/`ZI`): when an MCP tool holds a shipped
+  // built-in name (`holdsShippedName: true`, e.g. Desktop Code tab task-list
+  // stand-ins), replace the built-in with the MCP stand-in in the built-in
+  // partition so built-ins never leak alongside or override the stand-in.
+  const isShippedStandIn = (tool: Tool): boolean =>
+    (tool.mcpInfo as { holdsShippedName?: boolean } | undefined)
+      ?.holdsShippedName === true
+  const standInNames = new Set(
+    mcpTools.filter(isShippedStandIn).map(tool => tool.name),
+  )
+  const effectiveBuiltIns =
+    standInNames.size === 0
+      ? builtInTools
+      : builtInTools.filter(
+          tool => tool.mcpInfo !== undefined || !standInNames.has(tool.name),
+        )
+  const standInAllowed = allowedMcpTools.filter(isShippedStandIn)
   const byName = (a: Tool, b: Tool) => a.name.localeCompare(b.name)
   const merged = applyPluginToolListFilter(
     dedupeToolsByName(
-      [...builtInTools].sort(byName).concat(allowedMcpTools.sort(byName)),
+      [...effectiveBuiltIns, ...standInAllowed]
+        .sort(byName)
+        .concat(allowedMcpTools.sort(byName)),
     ),
   )
   return isCodeModeEnabled() ? hideCodeModeOnlyTools(merged) : merged

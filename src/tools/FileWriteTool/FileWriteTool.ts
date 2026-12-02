@@ -585,6 +585,40 @@ export const FileWriteTool = buildTool({
               errorCode: 2,
             }
           }
+          // Official 2.1.334 (#473): even when the unread gate is skipped
+          // (e.g. Code Mode after `/compact`), still compare against the
+          // pre-compaction read baseline so a script cannot overwrite an
+          // outside edit of a file that was read before `/compact`.
+          const preCompactRead =
+            deps.readFileState.readBeforeCompaction?.(fullFilePath)
+          if (
+            preCompactRead &&
+            Math.floor(fileMtimeMs) > preCompactRead.timestamp
+          ) {
+            let contentUnchanged = false
+            if (isFullEnoughFileRead(preCompactRead)) {
+              try {
+                const fileBuffer = await fs.readFileBytes(fullFilePath)
+                const diskContent = fileBuffer
+                  .toString('utf8')
+                  .replaceAll('\r\n', '\n')
+                contentUnchanged = fileStateContentMatches(
+                  preCompactRead,
+                  diskContent,
+                )
+              } catch {
+                contentUnchanged = false
+              }
+            }
+            if (!contentUnchanged) {
+              return {
+                result: false,
+                message:
+                  'File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.',
+                errorCode: 3,
+              }
+            }
+          }
           return validateCoordinatorWriteAccess({
             filePath: fullFilePath,
             sourceTool: 'FileWriteTool',
@@ -747,6 +781,20 @@ export const FileWriteTool = buildTool({
                   fullFilePath,
                   resolveToolUseContext(deps, callCtx),
                   lastRead,
+                )
+              ) {
+                throw new Error(FILE_UNEXPECTEDLY_MODIFIED_ERROR)
+              }
+              // Official 2.1.334 (#473): check pre-compaction read baseline so
+              // Code Mode writes after `/compact` never overwrite outside edits.
+              const preCompactRead =
+                readFileState.readBeforeCompaction?.(fullFilePath)
+              if (
+                preCompactRead &&
+                lastWriteTime > preCompactRead.timestamp &&
+                !(
+                  isFullEnoughFileRead(preCompactRead) &&
+                  fileStateContentMatches(preCompactRead, meta.content)
                 )
               ) {
                 throw new Error(FILE_UNEXPECTEDLY_MODIFIED_ERROR)

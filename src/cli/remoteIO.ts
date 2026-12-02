@@ -148,8 +148,17 @@ export class RemoteIO extends StructuredIO {
       }
     })
 
-    // Set up close callback to handle connection failures
-    this.transport.setOnClose(() => {
+    // Set up close callback to handle connection failures (#539: permanent
+    // close code triggers graceful shutdown so SessionEnd hooks still run).
+    this.transport.setOnClose((code?: number) => {
+      if (code !== undefined) {
+        process.stderr.write(
+          `RemoteIO: transport closed permanently (code ${code})\n`,
+        )
+        if (this.ccrClient?.sessionRefused) {
+          void gracefulShutdown(1, 'other')
+        }
+      }
       // End the input stream to trigger graceful shutdown
       this.inputStream.end()
     })

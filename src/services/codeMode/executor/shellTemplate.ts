@@ -2,8 +2,31 @@
  * Code Mode `$` shell template rendering, quoting, `.env()` validation, and
  * prefixed `dangerousRemoval` circuit-breaker check (2.1.326 #232 & #293).
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { types as utilTypes } from 'node:util'
 import type { Tool, ToolUseContext } from '../../../Tool.js'
+
+/**
+ * Official 2.1.334 (#471, `o2e` / `T0` in chunk-gd6s5pqh.js): AsyncLocalStorage
+ * context carrying `{ ignoreBelowRm }` so checking a script's `rm` of many
+ * files does not freeze the terminal doing O(N) per-target traversal below `rm`.
+ */
+const dangerousRemovalCheckAls = new AsyncLocalStorage<{
+  ignoreBelowRm: boolean
+}>()
+
+export function isIgnoringBelowRmCheck(): boolean {
+  return dangerousRemovalCheckAls.getStore()?.ignoreBelowRm === true
+}
+
+export function runWithDangerousRemovalCheckContext<T>(
+  fn: () => T,
+  options: { ignoreBelowRm: boolean } = dangerousRemovalCheckAls.getStore() ?? {
+    ignoreBelowRm: false,
+  },
+): T {
+  return dangerousRemovalCheckAls.run(options, fn)
+}
 
 // Official 2.1.326 #293 (`shell.prelude.js`): `$` shell helper refusal constants & patterns.
 const SHELL_ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -222,10 +245,72 @@ export function renderCodeModeShellTemplate(
 }
 
 /**
- * Official 2.1.326 #232: checks whether a prefixed shell command (from `$`'s
+ * Official 2.1.326 #232 + 2.1.334 #471 (`_a`, `ka`, `Ra`, `Oa`, `Ea` in
+ * `chunk-5ej2kk40.js`): checks whether a prefixed shell command (from `$`'s
  * `.cwd()` / `.env()`) hides a `dangerousRemoval` circuit breaker that would
  * trigger on the unprefixed written command, returning a refusal string if so.
+ *
+ * Official 2.1.334 (#471):
+ * - Keeps exports only when their variable name is actually referenced in the
+ *   written command (`Oa`/`Ra`).
+ * - Skips redundant/blocking full checks when `rm` targets a huge literal file
+ *   list without variables/globs or when the full sent command already trips
+ *   the circuit breaker, and retries with `{ ignoreBelowRm: true }` when a
+ *   non-circuit-breaker deny prevented reaching `dangerousRemoval` — preventing
+ *   terminal freezes while checking `rm` of many files.
  */
+const RM_CHECK_MAX_ARGS_WITHOUT_VAR = 64
+
+function extractExportedVarNames(exportsPrefix: string): string[] {
+  return [...exportsPrefix.matchAll(/ (\w+)='[^']*(?:'\\''[^']*)*'/g)].map(
+    ([, name]) => name ?? '',
+  )
+}
+
+function attachReferencedExports(
+  exportsPrefix: string,
+  written: string,
+): string {
+  if (!exportsPrefix) return written
+  const referenced = new Set(
+    [...written.matchAll(/\$\{?[!#]?([A-Za-z_]\w*)/g)].map(([, v]) => v),
+  )
+  return extractExportedVarNames(exportsPrefix).some(name =>
+    referenced.has(name),
+  )
+    ? exportsPrefix + written
+    : written
+}
+
+function isPlainManyFilesRmWithoutRiskySyntax(written: string): boolean {
+  // Fast non-freezing short-circuit for `rm f1 f2 ... fN` where N is large and
+  // every token is a simple safe relative/local filename with no `$`, `*`, `?`,
+  // `[`, `..`, leading `/`, or command substitution.
+  if (/[$`*?[\]~;|&<>()\\]/.test(written)) return false
+  const tokens = written.trim().split(/\s+/)
+  if (tokens.length <= RM_CHECK_MAX_ARGS_WITHOUT_VAR) return false
+  if (tokens[0] !== 'rm' && tokens[0] !== 'rmdir') return false
+  for (let i = 1; i < tokens.length; i++) {
+    const tok = tokens[i]!
+    if (tok.startsWith('-')) continue
+    const unquoted =
+      tok.length >= 2 &&
+      ((tok.startsWith("'") && tok.endsWith("'")) ||
+        (tok.startsWith('"') && tok.endsWith('"')))
+        ? tok.slice(1, -1)
+        : tok
+    if (
+      unquoted.length === 0 ||
+      unquoted.startsWith('/') ||
+      unquoted.includes('..') ||
+      unquoted === '.'
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 export async function checkPrefixedCodeModeShellCommand(
   tool: Tool,
   input: Record<string, unknown>,
@@ -237,31 +322,66 @@ export async function checkPrefixedCodeModeShellCommand(
   // or PowerShell (`Set-Location -LiteralPath '...' -ErrorAction Stop; `, `$env:K = '...'; `).
   const isPowerShell = tool.name === 'PowerShell'
   const prefixMatch = isPowerShell
-    ? /^(?:Set-Location -LiteralPath '(?:[^']|'')*' -ErrorAction Stop;\s*)?(?:(?:\$env:[A-Za-z_][A-Za-z0-9_]* = '(?:[^']|'')*';\s*)+)?([\s\S]+)$/.exec(
+    ? /^(?:Set-Location -LiteralPath '(?:[^']|'')*' -ErrorAction Stop;\s*)?((?:(?:\$env:[A-Za-z_][A-Za-z0-9_]* = '(?:[^']|'')*';\s*)+)?)([\s\S]+)$/.exec(
         command,
       )
-    : /^(?:cd\s+'(?:[^']|'\\'')*'\s*&&\s*)?(?:export\s+(?:[A-Za-z_][A-Za-z0-9_]*='(?:[^']|'\\'')*'\s*)+;\s*)?([\s\S]+)$/.exec(
+    : /^(?:cd\s+'(?:[^']|'\\'')*'\s*&&\s*)?((?:export\s+(?:[A-Za-z_][A-Za-z0-9_]*='(?:[^']|'\\'')*'\s*)+;\s*)?)([\s\S]+)$/.exec(
         command,
       )
-  const written = prefixMatch?.[1]
+  const exportsPrefix = prefixMatch?.[1] ?? ''
+  const written = prefixMatch?.[2]
   const removalRe = isPowerShell
     ? /\b(?:r\W*m|remove-item|del|ri|rd|rmdir|erase)\b/i
     : /\br\W*m/i
   if (!written || written === command || !removalRe.test(written)) {
     return undefined
   }
-  try {
-    const res = await tool.checkPermissions(
-      { ...input, command: written } as never,
-      context,
+  if (!isPowerShell && isPlainManyFilesRmWithoutRiskySyntax(written)) {
+    return undefined
+  }
+
+  const candidate = isPowerShell
+    ? written
+    : attachReferencedExports(exportsPrefix, written)
+
+  const checkDangerousRemoval = async (
+    cmdToCheck: string,
+    opts?: { ignoreBelowRm: boolean },
+  ): Promise<{ reason?: string; denied: boolean }> => {
+    if (context.abortController?.signal?.aborted) {
+      return { denied: false }
+    }
+    const res = await runWithDangerousRemovalCheckContext(
+      () =>
+        tool.checkPermissions!(
+          { ...input, command: cmdToCheck } as never,
+          context,
+        ),
+      opts,
     )
-    const reason = (
-      res as {
-        decisionReason?: { circuitBreaker?: string; reason?: string }
+    const typed = res as {
+      behavior?: string
+      decisionReason?: { circuitBreaker?: string; reason?: string }
+    }
+    const reason =
+      typed?.decisionReason?.circuitBreaker === 'dangerousRemoval'
+        ? typed.decisionReason.reason
+        : undefined
+    return { reason, denied: typed?.behavior === 'deny' }
+  }
+
+  try {
+    const first = await checkDangerousRemoval(candidate)
+    if (first.reason !== undefined) {
+      return `This command was not run. ${first.reason}.\nIf you mean to remove it, write the full path in the command itself, not a shell variable or a relative path. The command then gets the normal permission check.`
+    }
+    if (first.denied) {
+      const retry = await checkDangerousRemoval(candidate, {
+        ignoreBelowRm: true,
+      })
+      if (retry.reason !== undefined) {
+        return `This command was not run. ${retry.reason}.\nIf you mean to remove it, write the full path in the command itself, not a shell variable or a relative path. The command then gets the normal permission check.`
       }
-    )?.decisionReason
-    if (reason?.circuitBreaker === 'dangerousRemoval' && reason.reason) {
-      return `This command was not run. ${reason.reason}.\nIf you mean to remove it, write the full path in the command itself, not a shell variable or a relative path. The command then gets the normal permission check.`
     }
   } catch {
     // Best-effort check; fail open only if checkPermissions itself isn't applicable

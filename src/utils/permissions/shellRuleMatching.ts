@@ -13,11 +13,22 @@ import type { PermissionUpdate } from './PermissionUpdateSchema.js'
 // so the RegExp objects are compiled once instead of per permission check.
 const ESCAPED_STAR_PLACEHOLDER = '\x00ESCAPED_STAR\x00'
 const ESCAPED_BACKSLASH_PLACEHOLDER = '\x00ESCAPED_BACKSLASH\x00'
-const ESCAPED_STAR_PLACEHOLDER_RE = new RegExp(ESCAPED_STAR_PLACEHOLDER, 'g')
-const ESCAPED_BACKSLASH_PLACEHOLDER_RE = new RegExp(
-  ESCAPED_BACKSLASH_PLACEHOLDER,
+const ESCAPED_PLACEHOLDER_RE = new RegExp(
+  `${ESCAPED_STAR_PLACEHOLDER}|${ESCAPED_BACKSLASH_PLACEHOLDER}`,
   'g',
 )
+const DOUBLE_STAR_SLASH_RE = /\/(?:\*\*\/)+/g
+
+function collapseHorizontalWhitespace(text: string): string {
+  return text.replace(/[ \t]{2,}|\t/g, ' ')
+}
+
+function extractWildcardPrefix(pattern: string): string {
+  return pattern
+    .trim()
+    .replace(/[*\\].*/s, '')
+    .trimEnd()
+}
 
 /**
  * Parsed permission rule discriminated union.
@@ -91,20 +102,37 @@ export function matchWildcardPattern(
   pattern: string,
   command: string,
   caseInsensitive = false,
+  collapseSpaces = false,
 ): boolean {
+  if (pattern.includes('\x00')) {
+    return false
+  }
   // Trim leading/trailing whitespace from pattern
   const trimmedPattern = pattern.trim()
+  const normalizedPattern = collapseSpaces
+    ? collapseHorizontalWhitespace(trimmedPattern)
+    : trimmedPattern
+  const normalizedCommand = collapseSpaces
+    ? collapseHorizontalWhitespace(command)
+    : command
+
+  if (
+    !caseInsensitive &&
+    !normalizedCommand.startsWith(extractWildcardPrefix(normalizedPattern))
+  ) {
+    return false
+  }
 
   // Process the pattern to handle escape sequences: \* and \\
   let processed = ''
   let i = 0
 
-  while (i < trimmedPattern.length) {
-    const char = trimmedPattern[i]
+  while (i < normalizedPattern.length) {
+    const char = normalizedPattern[i]
 
     // Handle escape sequences
-    if (char === '\\' && i + 1 < trimmedPattern.length) {
-      const nextChar = trimmedPattern[i + 1]
+    if (char === '\\' && i + 1 < normalizedPattern.length) {
+      const nextChar = normalizedPattern[i + 1]
       if (nextChar === '*') {
         // \* -> literal asterisk placeholder
         processed += ESCAPED_STAR_PLACEHOLDER
@@ -122,35 +150,44 @@ export function matchWildcardPattern(
     i++
   }
 
-  // Escape regex special characters except *
-  const escaped = processed.replace(/[.+?^${}()|[\]\\'"]/g, '\\$&')
-
-  // Convert unescaped * to .* for wildcard matching
-  const withWildcards = escaped.replace(/\*/g, '.*')
-
-  // Convert placeholders back to escaped regex literals
-  let regexPattern = withWildcards
-    .replace(ESCAPED_STAR_PLACEHOLDER_RE, '\\*')
-    .replace(ESCAPED_BACKSLASH_PLACEHOLDER_RE, '\\\\')
+  // Escape regex special characters except *, then split on /**/ and * into
+  // sequential segments so multi-wildcard patterns match in linear time
+  // without catastrophic backtracking (Official 2.1.332 #13 `Wee`).
+  const segments = processed
+    .replace(/[.+?^${}()|[\]\\'"]/g, '\\$&')
+    .split(DOUBLE_STAR_SLASH_RE)
+    .flatMap((part, partIndex, parts) =>
+      `${partIndex > 0 ? '/' : ''}${part}${partIndex < parts.length - 1 ? '/' : ''}`
+        .split('*')
+        .map((sub, subIndex) => ({
+          source: sub.replace(ESCAPED_PLACEHOLDER_RE, match =>
+            match === ESCAPED_STAR_PLACEHOLDER ? '\\*' : '\\\\',
+          ),
+          overlap: partIndex > 0 && subIndex === 0 ? 1 : 0,
+        })),
+    )
 
   // When a pattern ends with ' *' (space + unescaped wildcard) AND the trailing
   // wildcard is the ONLY unescaped wildcard, make the trailing space-and-args
   // optional so 'git *' matches both 'git add' and bare 'git'.
-  // This aligns wildcard matching with prefix rule semantics (git:*).
-  // Multi-wildcard patterns like '* run *' are excluded — making the last
-  // wildcard optional would incorrectly match 'npm run' (no trailing arg).
-  const unescapedStarCount = (processed.match(/\*/g) || []).length
-  if (regexPattern.endsWith(' .*') && unescapedStarCount === 1) {
-    regexPattern = regexPattern.slice(0, -3) + '( .*)?'
+  const [first, second] = segments
+  if (segments.length === 2 && first && second?.source === '') {
+    first.source = first.source.replace(/ $/, '(?: |$$)')
   }
 
-  // Create regex that matches the entire string.
-  // The 's' (dotAll) flag makes '.' match newlines, so wildcards match
-  // commands containing embedded newlines (e.g. heredoc content after splitCommand_DEPRECATED).
-  const flags = 's' + (caseInsensitive ? 'i' : '')
-  const regex = new RegExp(`^${regexPattern}$`, flags)
-
-  return regex.test(command)
+  let pos = 0
+  for (const [segIndex, { source, overlap }] of segments.entries()) {
+    const re = new RegExp(
+      source + (segIndex === segments.length - 1 ? '$' : ''),
+      (segIndex === 0 ? 'y' : 'g') + (caseInsensitive ? 'i' : ''),
+    )
+    re.lastIndex = pos - overlap
+    if (!re.test(normalizedCommand)) {
+      return false
+    }
+    pos = re.lastIndex
+  }
+  return true
 }
 
 /**

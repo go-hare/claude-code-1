@@ -196,8 +196,62 @@ const resumesInFlightBySession = new RootSessionSlot<Set<string>>(
   () => new Set<string>(),
 )
 
+/**
+ * Official 2.1.333 (#156 `wp`/`Mp`/`Pa`): one-time notice to a subagent
+ * resumed by a new Claude Code process on a remote / self-hosted runner that
+ * earlier unpushed file changes may be gone.
+ */
+export const RESUMED_SUBAGENT_FILES_NOTICE_KILLSWITCH =
+  'tengu_silent_lantern_killswitch'
+
+export const RESUMED_SUBAGENT_UNPUSHED_FILES_NOTICE =
+  'This session was restarted in a new process, possibly on another machine, and its working directories may have been set up afresh. Files that were created or changed before that and not pushed may be missing or without those changes. Check that each file you need exists and still holds the changes before you rely on it. To check, run nothing that may ask the user for permission, such as git fetch, git -C or cd with git. If a file you need is missing or lacks changes, get back what was pushed or redo the work only where the task you have now asks for it, since it may have been undone on purpose. In your report, say in one sentence what you had to redo and what is still missing.'
+
+const agentsThatKnowTheirFilesBySession = new RootSessionSlot<Set<string>>(
+  () => new Set<string>(),
+)
+
+export function isRunnerProcessRestartResumeSession(): boolean {
+  const resumePrompt = process.env.CLAUDE_CODE_RESUME_PROMPT ?? ''
+  if (resumePrompt.trim().length > 0) return true
+  return (
+    process.env.CLAUDE_CODE_REMOTE_ENVIRONMENT_TYPE === 'self_hosted' ||
+    process.env.CLAUDE_CODE_REMOTE === '1' ||
+    process.env.CLAUDE_CODE_REMOTE === 'true'
+  )
+}
+
+export function markSubagentCreatedInCurrentProcess(agentId: string): void {
+  agentsThatKnowTheirFilesBySession.of(getBootstrapSession()).add(agentId)
+}
+
+export function getResumedSubagentFilesNotice(
+  agentId: string,
+  isResumed: boolean,
+  opts?: { isRunnerResume?: boolean; killswitchOn?: boolean },
+): { text: string; told: () => void } | undefined {
+  const inRunnerResume =
+    opts?.isRunnerResume ?? isRunnerProcessRestartResumeSession()
+  if (!inRunnerResume) return undefined
+  const known = agentsThatKnowTheirFilesBySession.of(getBootstrapSession())
+  if (!isResumed) {
+    known.add(agentId)
+    return undefined
+  }
+  if (known.has(agentId) || opts?.killswitchOn === true) {
+    return undefined
+  }
+  return {
+    text: RESUMED_SUBAGENT_UNPUSHED_FILES_NOTICE,
+    told: () => {
+      known.add(agentId)
+    },
+  }
+}
+
 export function clearResumesInFlightForTests(): void {
   resumesInFlightBySession.peek(getBootstrapSession())?.clear()
+  agentsThatKnowTheirFilesBySession.peek(getBootstrapSession())?.clear()
 }
 
 /**
@@ -1206,11 +1260,27 @@ async function resumeAgentBackgroundAfterClaim({
         selectedAgent.agentType,
         isBuiltInAgent(selectedAgent),
       )
+  // Official 2.1.333 (#156): attach a one-time notice when a subagent is
+  // resumed by a new Claude Code process on a runner that earlier unpushed
+  // file changes may be gone.
+  const resumedFilesNotice = getResumedSubagentFilesNotice(agentId, true)
+  const resumedNoticeMessages = resumedFilesNotice
+    ? (() => {
+        resumedFilesNotice.told()
+        return [
+          createUserMessage({
+            content: resumedFilesNotice.text,
+            isMeta: true,
+          }),
+        ]
+      })()
+    : []
+
   const runAgentParams: Parameters<typeof runAgent>[0] = {
     agentDefinition: selectedAgent,
     promptMessages: continueInterruptedTurn
-      ? [...resumedMessages]
-      : [...resumedMessages, resumeUserMessage],
+      ? [...resumedMessages, ...resumedNoticeMessages]
+      : [...resumedMessages, ...resumedNoticeMessages, resumeUserMessage],
     toolUseContext,
     canUseTool,
     isAsync: true,

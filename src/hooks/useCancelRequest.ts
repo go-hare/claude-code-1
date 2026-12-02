@@ -29,10 +29,29 @@ import {
   killAllRunningAgentTasks,
   markAgentsNotified,
 } from '../tasks/LocalAgentTask/LocalAgentTask.js'
-import type { PromptInputMode, VimMode } from '../types/textInputTypes.js'
+import type {
+  PromptInputMode,
+  QueuedCommand,
+  VimMode,
+} from '../types/textInputTypes.js'
 import { isPoppableEditableCommand } from '../utils/messageQueueManager.js'
 import { emitTaskTerminatedSdk } from '../utils/sdkEventQueue.js'
 import { createTaskRegistry } from '../utils/taskRegistry.js'
+
+/**
+ * Official 2.1.332 (#35) — when Ctrl+C stops background work at the prompt,
+ * mark any re-enqueued unread subagent reports (`childCompletion !== undefined`)
+ * as transcript-only (`shouldQuery: false`) so stopping a background agent does
+ * not immediately start a new turn or swallow a double Ctrl+C exit.
+ */
+export function markChildCompletionsTranscriptOnlyOnStop(queue: {
+  makeTranscriptOnly: (predicate: (cmd: QueuedCommand) => boolean) => number
+}): number {
+  return queue.makeTranscriptOnly(
+    cmd =>
+      cmd.mode === 'task-notification' && cmd.childCompletion !== undefined,
+  )
+}
 
 /** Time window in ms during which a second press kills all background agents. */
 const KILL_AGENTS_CONFIRM_WINDOW_MS = 3000
@@ -287,44 +306,51 @@ export function CancelRequestHandler(props: CancelRequestHandlerProps): null {
   // Shared kill path: stop all agents, suppress per-agent notifications,
   // emit SDK events, enqueue a single aggregate model-facing notification.
   // Returns true if anything was killed.
-  const killAllAgentsAndNotify = useCallback((): boolean => {
-    const tasks = store.getState().tasks
-    const running = Object.entries(tasks).filter(
-      ([, t]) => t.type === 'local_agent' && t.status === 'running',
-    )
-    if (running.length === 0) return false
-    killAllRunningAgentTasks(
-      tasks,
-      createTaskRegistry(store.getState, setAppState),
-      'user',
-    )
-    const descriptions: string[] = []
-    for (const [taskId, task] of running) {
-      markAgentsNotified(taskId, setAppState)
-      descriptions.push(task.description)
-      emitTaskTerminatedSdk(taskId, 'stopped', {
-        toolUseId: task.toolUseId,
-        summary: task.description,
+  const killAllAgentsAndNotify = useCallback(
+    ({ passive = false }: { passive?: boolean } = {}): boolean => {
+      const tasks = store.getState().tasks
+      const running = Object.entries(tasks).filter(
+        ([, t]) => t.type === 'local_agent' && t.status === 'running',
+      )
+      if (running.length === 0) return false
+      killAllRunningAgentTasks(
+        tasks,
+        createTaskRegistry(store.getState, setAppState),
+        'user',
+      )
+      const descriptions: string[] = []
+      for (const [taskId, task] of running) {
+        markAgentsNotified(taskId, setAppState)
+        descriptions.push(task.description)
+        emitTaskTerminatedSdk(taskId, 'stopped', {
+          toolUseId: task.toolUseId,
+          summary: task.description,
+        })
+      }
+      const summary =
+        descriptions.length === 1
+          ? `Background agent "${descriptions[0]}" was stopped by the user.`
+          : `${descriptions.length} background agents were stopped by the user: ${descriptions.map(d => `"${d}"`).join(', ')}.`
+      messageQueue.enqueuePendingNotification({
+        value: summary,
+        mode: 'task-notification',
+        ...(passive ? { passive: true, priority: 'next' as const } : {}),
       })
-    }
-    const summary =
-      descriptions.length === 1
-        ? `Background agent "${descriptions[0]}" was stopped by the user.`
-        : `${descriptions.length} background agents were stopped by the user: ${descriptions.map(d => `"${d}"`).join(', ')}.`
-    messageQueue.enqueuePendingNotification({
-      value: summary,
-      mode: 'task-notification',
-    })
-    onAgentsKilled()
-    return true
-  }, [store, setAppState, onAgentsKilled, messageQueue])
+      if (passive) {
+        markChildCompletionsTranscriptOnlyOnStop(messageQueue)
+      }
+      onAgentsKilled()
+      return true
+    },
+    [store, setAppState, onAgentsKilled, messageQueue],
+  )
 
   // Ctrl+C (app:interrupt). Scoped to teammate-view: killing agents from the
   // main prompt stays a deliberate gesture (chat:killAgents), not a
   // side-effect of cancelling a turn.
   const handleInterrupt = useCallback(() => {
     if (isViewingTeammate) {
-      killAllAgentsAndNotify()
+      killAllAgentsAndNotify({ passive: true })
       exitTeammateView(setAppState)
     }
     if (canCancelRunningTask || hasEditableQueuedCommands) {

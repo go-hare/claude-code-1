@@ -450,6 +450,13 @@ export interface TypedSyncHookOutput {
         additionalContext?: string
       }
     | {
+        hookEventName: 'PreSkillShellCommand'
+        permissionDecision?: 'ask' | 'deny' | 'allow' | 'passthrough' | 'defer'
+        permissionDecisionReason?: string
+        updatedInput?: Record<string, unknown>
+        additionalContext?: string
+      }
+    | {
         hookEventName: 'UserPromptSubmit'
         additionalContext?: string
         sessionTitle?: string

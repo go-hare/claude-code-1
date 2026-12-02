@@ -1265,6 +1265,8 @@ export async function lingerForAsyncReplEvents(opts: {
   getNews: () => readonly unknown[]
   subscribe: (fn: () => void) => () => void
   isEvalSettleItem?: (item: unknown) => boolean
+  /** Official 2.1.332 (#77): return true when an item (e.g. resumed paused workflow `endsIdleTurn`) should immediately stop lingering. */
+  isImmediateWakeItem?: (item: unknown) => boolean
   onPendingStatus?: (
     pending: ReplEvalLedgerEntry[],
     hasDetachedSettled: boolean,
@@ -1279,11 +1281,25 @@ export async function lingerForAsyncReplEvents(opts: {
     getNews,
     subscribe,
     isEvalSettleItem,
+    isImmediateWakeItem,
     onPendingStatus,
     debounceMs = ASYNC_LANE_DEBOUNCE_MS,
     maxWaitMs = ASYNC_LANE_MAX_WAIT_MS,
   } = opts
   if (signal.aborted) return
+
+  const hasImmediateWake = (): boolean => {
+    const items = getNews()
+    if (items.length === 0) return false
+    if (isImmediateWakeItem) return items.some(isImmediateWakeItem)
+    return items.some(
+      item =>
+        typeof item === 'object' &&
+        item !== null &&
+        (item as { endsIdleTurn?: unknown }).endsIdleTurn === true,
+    )
+  }
+  if (hasImmediateWake()) return
 
   const unwaited = sessions.takeUnwaited(key)
   const statusLineGiven = sessions.takeStatusLineGiven(key)
@@ -1298,6 +1314,10 @@ export async function lingerForAsyncReplEvents(opts: {
   const settled = new AbortController()
   let sawLate = false
   const checkSettled = (): void => {
+    if (hasImmediateWake()) {
+      settled.abort()
+      return
+    }
     sawLate ||= sessions
       .ledger(key)
       .some(e => e.state === 'late' && unwaited.includes(e.id))
@@ -1307,6 +1327,11 @@ export async function lingerForAsyncReplEvents(opts: {
     }
   }
   const unsubRunning = sessions.onRunningScriptsChange(checkSettled)
+  const unsubImmediateWake = subscribe(() => {
+    if (hasImmediateWake()) {
+      settled.abort()
+    }
+  })
   checkSettled()
   try {
     await waitAsyncLaneLinger({
@@ -1315,6 +1340,7 @@ export async function lingerForAsyncReplEvents(opts: {
       signal,
       settled: settled.signal,
       nothingToLingerFor: () => {
+        if (hasImmediateWake()) return true
         if (sawLate || sessions.undelivered(key).size > 0) return false
         const items = getNews()
         if (items.length === 0) return false
@@ -1325,6 +1351,7 @@ export async function lingerForAsyncReplEvents(opts: {
     })
   } finally {
     unsubRunning()
+    unsubImmediateWake()
   }
 
   const remaining = sessions.pending(key)

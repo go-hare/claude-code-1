@@ -132,3 +132,50 @@ export function appendCappedMessage<T>(
   }
   return [...prev, item]
 }
+
+const EPHEMERAL_PROGRESS_DATA_TYPES = new Set([
+  'bash_progress',
+  'powershell_progress',
+  'mcp_progress',
+  'waiting_for_task',
+  'search_results_received',
+  'query_update',
+  'hook_progress',
+  'agent_progress',
+])
+
+function isEphemeralProgressMessage(msg: Message): boolean {
+  if (msg.type !== 'progress') return false
+  const data = (msg as { data?: unknown }).data
+  if (!data || typeof data !== 'object' || !('type' in data)) return false
+  const dataType = (data as { type?: unknown }).type
+  return (
+    typeof dataType === 'string' && EPHEMERAL_PROGRESS_DATA_TYPES.has(dataType)
+  )
+}
+
+/**
+ * Official 2.1.334 (#250): coalesce ephemeral progress ticks (bash_progress,
+ * powershell_progress, mcp_progress, etc.) in place instead of pushing each
+ * tick onto the capped teammate transcript ring buffer, which previously
+ * evicted all real conversation messages and blanked the teammate view during
+ * long commands or MCP calls.
+ */
+export function appendTeammateTranscriptMessage(
+  prev: readonly Message[] | undefined,
+  message: Message,
+): Message[] {
+  if (isEphemeralProgressMessage(message)) {
+    const next = prev ? [...prev] : []
+    const lastIdx = next.length - 1
+    if (lastIdx >= 0 && isEphemeralProgressMessage(next[lastIdx]!)) {
+      next[lastIdx] = message
+    } else {
+      next.push(message)
+    }
+    return next.length > TEAMMATE_MESSAGES_UI_CAP
+      ? next.slice(-TEAMMATE_MESSAGES_UI_CAP)
+      : next
+  }
+  return appendCappedMessage(prev, message)
+}

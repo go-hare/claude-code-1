@@ -36,6 +36,8 @@ export interface HookResult {
   updatedInput?: Record<string, unknown>
   updatedMCPToolOutput?: unknown
   updatedToolOutput?: unknown
+  /** Official 2.1.334 (#550): true when updatedToolOutput/updatedMCPToolOutput came from a managed PostToolUse hook. */
+  isManagedRewrite?: boolean
   classifierContext?: string
   legacyMcpRewriteSuppressed?: boolean
   impossible?: boolean
@@ -60,6 +62,8 @@ export type AggregatedHookResult = {
   hookSource?: string // 产生本次权限/改参结果的定义来源（如 settings 与 policy 合并后的条目来源）
   permissionBehavior?: PermissionResult['behavior'] | 'defer' // 多钩并行时按 deny > defer > ask > allow 聚合后的权限行为
   updatedToolOutput?: unknown
+  /** Official 2.1.334 (#550): true when updatedToolOutput/updatedMCPToolOutput came from a managed PostToolUse hook. */
+  isManagedRewrite?: boolean
   classifierContexts?: Array<{ value: string; hostPrincipal: boolean }>
   pairedRewrite?: 'direct' | 'legacy_mcp' | 'suppressed' | 'none'
   impossible?: boolean

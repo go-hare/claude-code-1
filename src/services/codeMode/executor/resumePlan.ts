@@ -16,6 +16,8 @@ import {
   getCodeModeOptInState,
   isCodeModeEnabled,
   pinCodeMode,
+  replStartedEmptyNote,
+  setReplConversationResumed,
   unpinCodeMode,
 } from '../optIn.js'
 import {
@@ -28,11 +30,140 @@ import type {
 } from './types.js'
 
 /**
- * Official 2.1.325 #2316: detect whether a resumed session's transcript ended
- * while a Code Mode (`REPL`) script was still in flight (an assistant
- * `tool_use` for `REPL` with no completed `tool_result`, or a trailing
- * interrupted `REPL` tool_result). When true, resuming must NOT auto-start a
- * model turn — it must wait for the user's next prompt.
+ * Official 2.1.334 #469 (`LVi` in chunk-vzcxqfqp.js): extract the evalId of a
+ * genuinely unsettled async REPL dispatch from `toolUseResult`. A finished
+ * script does NOT have `asyncDispatched === true`, so even when a mod adds to
+ * or rewrites the tool result, a finished script is never misclassified as lost.
+ */
+export function extractUnsettledAsyncReplEvalId(
+  toolUseResult: unknown,
+): number | undefined {
+  if (toolUseResult === null || typeof toolUseResult !== 'object') {
+    return undefined
+  }
+  const rec = toolUseResult as Record<string, unknown>
+  if (!('asyncDispatched' in rec) || rec.asyncDispatched !== true) {
+    return undefined
+  }
+  if (typeof rec.evalId === 'number' && Number.isFinite(rec.evalId)) {
+    return rec.evalId
+  }
+  if (typeof rec.result === 'string') {
+    const m = /^\(dispatched #(\d+)\)$/.exec(rec.result)
+    return m === null ? undefined : Number(m[1])
+  }
+  return undefined
+}
+
+/**
+ * Official 2.1.334 #469 (`Vbr` in chunk-2kr4mcb7.js): scan a resumed
+ * transcript for async REPL evals that were dispatched (`asyncDispatched: true`)
+ * and never settled by a subsequent Poll / poll_events delivery. Finished
+ * scripts (even if modified/rewritten by a mod) are never reported as lost.
+ */
+export function findUnsettledAsyncReplEvals(
+  messages: readonly ResumedTranscriptMessageLike[] | undefined,
+): Array<{ toolUseId: string; evalId: number; recordedAt?: string }> {
+  if (!messages || messages.length === 0) return []
+  const replCallIds = new Set<string>()
+  const pollCallIds = new Set<string>()
+  const unsettled: Array<{
+    toolUseId: string
+    evalId: number
+    recordedAt?: string
+  }> = []
+
+  const settleEvalId = (evalId: number) => {
+    for (let i = unsettled.length - 1; i >= 0; i--) {
+      if (unsettled[i]?.evalId === evalId) {
+        unsettled.splice(i, 1)
+        return
+      }
+    }
+  }
+
+  const settleFromText = (text: string) => {
+    for (const m of text.matchAll(/\beval="(\d+)"/g)) {
+      const id = Number(m[1])
+      if (Number.isFinite(id)) settleEvalId(id)
+    }
+  }
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object') continue
+    if (msg.type === 'attachment') {
+      const att = (
+        msg as { attachment?: { type?: string; envelopes?: string[] } }
+      ).attachment
+      if (att?.type === 'poll_events' && Array.isArray(att.envelopes)) {
+        for (const env of att.envelopes) {
+          if (typeof env === 'string') settleFromText(env)
+        }
+      }
+      continue
+    }
+    if (msg.type === 'assistant' && msg.isVirtual !== true) {
+      const content = msg.message?.content
+      if (!Array.isArray(content)) continue
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue
+        const rec = block as { type?: unknown; name?: unknown; id?: unknown }
+        if (rec.type !== 'tool_use' || typeof rec.id !== 'string') continue
+        if (rec.name === 'REPL' || rec.name === 'Eval') {
+          replCallIds.add(rec.id)
+        } else if (rec.name === 'Poll') {
+          pollCallIds.add(rec.id)
+        }
+      }
+      continue
+    }
+    if (msg.type !== 'user' || msg.isVirtual === true) continue
+    const content = msg.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue
+      const rec = block as { type?: unknown; tool_use_id?: unknown }
+      if (rec.type !== 'tool_result' || typeof rec.tool_use_id !== 'string') {
+        continue
+      }
+      if (pollCallIds.has(rec.tool_use_id)) {
+        const res = msg.toolUseResult
+        if (
+          res &&
+          typeof res === 'object' &&
+          'content' in res &&
+          typeof (res as { content?: unknown }).content === 'string'
+        ) {
+          settleFromText((res as { content: string }).content)
+        }
+      } else if (replCallIds.has(rec.tool_use_id)) {
+        const evalId = extractUnsettledAsyncReplEvalId(msg.toolUseResult)
+        if (evalId !== undefined) {
+          unsettled.push({
+            toolUseId: rec.tool_use_id,
+            evalId,
+            ...(typeof msg.timestamp === 'string'
+              ? { recordedAt: msg.timestamp }
+              : {}),
+          })
+        }
+      }
+    }
+  }
+  return unsettled
+}
+
+/**
+ * Official 2.1.325 #2316 + 2.1.332 #64 + 2.1.334 #469: detect whether a
+ * resumed session's transcript ended while a Code Mode (`REPL`) script was
+ * still in flight (an assistant `tool_use` for `REPL` with no completed
+ * `tool_result`, or a trailing interrupted `REPL` tool_result). When true,
+ * resuming must NOT auto-start a model turn — it must wait for the user's
+ * next prompt.
+ *
+ * Preserves Claude's final assistant text reply after a stopped script (#64)
+ * and never treats a finished script whose tool_result was modified by a mod
+ * as lost or interrupted (#469).
  */
 export function didSessionEndDuringCodeModeScript(
   messages: readonly ResumedTranscriptMessageLike[] | undefined,
@@ -45,22 +176,48 @@ export function didSessionEndDuringCodeModeScript(
     if (!msg || typeof msg !== 'object') continue
     if (msg.type === 'assistant') {
       const content = msg.message?.content
+      let hasReplToolUse = false
+      let hasTextReply = false
       if (Array.isArray(content)) {
         for (const block of content) {
+          if (!block || typeof block !== 'object') continue
+          const rec = block as {
+            type?: unknown
+            name?: unknown
+            id?: unknown
+            text?: unknown
+          }
           if (
-            block &&
-            typeof block === 'object' &&
-            (block as { type?: unknown }).type === 'tool_use' &&
-            (block as { name?: unknown }).name === 'REPL' &&
-            typeof (block as { id?: unknown }).id === 'string'
+            rec.type === 'tool_use' &&
+            (rec.name === 'REPL' || rec.name === 'Eval') &&
+            typeof rec.id === 'string'
           ) {
-            pendingReplToolUseIds.add((block as { id: string }).id)
+            pendingReplToolUseIds.add(rec.id)
+            hasReplToolUse = true
+          } else if (
+            rec.type === 'text' &&
+            typeof rec.text === 'string' &&
+            rec.text.trim().length > 0
+          ) {
+            hasTextReply = true
           }
         }
+      } else if (typeof content === 'string' && content.trim().length > 0) {
+        hasTextReply = true
       }
-      lastMeaningfulWasInterruptedRepl = false
+      if (hasTextReply && !hasReplToolUse) {
+        // Official 2.1.332 #64: Claude already produced a final text reply
+        // after the stopped script — do not treat the turn as stuck mid-script.
+        lastMeaningfulWasInterruptedRepl = false
+      } else {
+        lastMeaningfulWasInterruptedRepl = false
+      }
     } else if (msg.type === 'user') {
       const content = msg.message?.content
+      const toolUseResultObj =
+        msg.toolUseResult && typeof msg.toolUseResult === 'object'
+          ? (msg.toolUseResult as Record<string, unknown>)
+          : undefined
       if (Array.isArray(content)) {
         let sawReplResult = false
         let sawInterruptedRepl = false
@@ -80,15 +237,23 @@ export function didSessionEndDuringCodeModeScript(
             if (pendingReplToolUseIds.has(rec.tool_use_id)) {
               sawReplResult = true
               pendingReplToolUseIds.delete(rec.tool_use_id)
-              const text =
-                typeof rec.content === 'string'
-                  ? rec.content
-                  : JSON.stringify(rec.content ?? '')
-              if (
-                rec.is_error === true &&
-                /interrupt|abort|ended/i.test(text)
-              ) {
-                sawInterruptedRepl = true
+              // Official 2.1.334 #469: if `toolUseResult` records a finished
+              // script (not `asyncDispatched` and not `is_error`), a mod
+              // rewriting or appending text must not make it look interrupted.
+              const finishedInStructuredResult =
+                rec.is_error !== true &&
+                toolUseResultObj !== undefined &&
+                toolUseResultObj.asyncDispatched !== true &&
+                (typeof toolUseResultObj.result === 'string' ||
+                  typeof toolUseResultObj.tool_calls === 'number')
+              if (!finishedInStructuredResult) {
+                const text = extractToolResultBlockText(rec.content)
+                if (
+                  rec.is_error === true &&
+                  /interrupt|abort|ended/i.test(text)
+                ) {
+                  sawInterruptedRepl = true
+                }
               }
             }
           } else if (rec.type === 'text') {
@@ -129,16 +294,20 @@ const ORDINARY_PRIMITIVE_TOOLS_FOR_INFERENCE = new Set([
 function extractToolResultBlockText(content: unknown): string {
   if (typeof content === 'string') return content
   if (Array.isArray(content) && content.length > 0) {
-    const first = content[0]
-    if (typeof first === 'string') return first
-    if (
-      first &&
-      typeof first === 'object' &&
-      (first as { type?: unknown }).type === 'text' &&
-      typeof (first as { text?: unknown }).text === 'string'
-    ) {
-      return (first as { text: string }).text
+    const parts: string[] = []
+    for (const item of content) {
+      if (typeof item === 'string') {
+        parts.push(item)
+      } else if (
+        item &&
+        typeof item === 'object' &&
+        (item as { type?: unknown }).type === 'text' &&
+        typeof (item as { text?: unknown }).text === 'string'
+      ) {
+        parts.push((item as { text: string }).text)
+      }
     }
+    return parts.join('\n')
   }
   return ''
 }
@@ -408,10 +577,12 @@ export function planCodeModeFromSession(
       },
     }
   }
+  const startedEmptyNote = replStartedEmptyNote()
   return currentlyOn
     ? {
         pin: undefined,
         switched: false,
+        startedEmptyNote,
         ...(waitForNextPrompt ? { waitForNextPrompt: true } : {}),
         ...(interruptedScriptNotice ? { interruptedScriptNotice } : {}),
         ...(autoBackgroundEligible ? { autoBackgroundEligible: true } : {}),
@@ -420,6 +591,7 @@ export function planCodeModeFromSession(
         pin: undefined,
         unpin: true,
         switched: true,
+        startedEmptyNote,
         ...(waitForNextPrompt ? { waitForNextPrompt: true } : {}),
         ...(interruptedScriptNotice ? { interruptedScriptNotice } : {}),
         ...(autoBackgroundEligible ? { autoBackgroundEligible: true } : {}),
@@ -427,14 +599,18 @@ export function planCodeModeFromSession(
 }
 
 /**
- * Official `applyCodeModePlan`: pins or unpins Code Mode for a resumed session
- * and persists the resulting `replMode` state to session storage.
+ * Official `applyCodeModePlan`: pins or unpins Code Mode for a resumed session,
+ * marks the resumed REPL context as started empty (#87), and persists the
+ * resulting `replMode` state to session storage.
  */
 export function applyCodeModePlan(plan: CodeModeResumePlan): void {
   if (plan.unpin) {
     unpinCodeMode()
   } else if (plan.pin !== undefined) {
     pinCodeMode(plan.pin)
+  }
+  if (plan.startedEmptyNote !== undefined) {
+    setReplConversationResumed(true)
   }
   try {
     saveReplMode(isCodeModeEnabled())

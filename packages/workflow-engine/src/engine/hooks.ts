@@ -266,21 +266,27 @@ export function makeHooks(
                   registerAgentAbort: (
                     id: number,
                     ac: AbortController,
+                    coreAgentId?: string,
                   ): void => {
                     ctx.ports.taskRegistrar.registerAgentAbort?.(
                       ctx.runId,
                       id,
                       ac,
+                      coreAgentId,
                     )
                   },
                 }
               : {}),
             ...(ctx.ports.taskRegistrar.unregisterAgentAbort
               ? {
-                  unregisterAgentAbort: (id: number): void => {
+                  unregisterAgentAbort: (
+                    id: number,
+                    coreAgentId?: string,
+                  ): void => {
                     ctx.ports.taskRegistrar.unregisterAgentAbort?.(
                       ctx.runId,
                       id,
+                      coreAgentId,
                     )
                   },
                 }
@@ -430,7 +436,23 @@ export function makeHooks(
     emit({ type: 'phase_started', phase: title })
   }
 
+  // Official 2.1.334 (#238): cap synchronous log() bursts per tick so a workflow
+  // script logging in a tight loop cannot allocate gigabytes before timers flush.
+  const MAX_SYNC_LOG_BURST = 2_000
+  let syncLogBurstCount = 0
+  let syncLogResetScheduled = false
+
   const log: WorkflowHooks['log'] = message => {
+    if (!syncLogResetScheduled) {
+      syncLogResetScheduled = true
+      queueMicrotask(() => {
+        syncLogBurstCount = 0
+        syncLogResetScheduled = false
+      })
+    }
+    if (++syncLogBurstCount > MAX_SYNC_LOG_BURST) {
+      return
+    }
     emit({ type: 'log', message })
   }
 

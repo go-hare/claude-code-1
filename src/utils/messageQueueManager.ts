@@ -50,6 +50,12 @@ export type QueuedCommand = Omit<BaseQueuedCommand, 'pollEvent'> & {
   waitsOutStop?: boolean
   /** Official 2.1.328: synthetic user-stop notice exempt from cancel_queued clearing. */
   userStopNotice?: boolean
+  /** Official 2.1.332 (#77): wakes PollTool / idle turn immediately (e.g. resumed paused workflow). */
+  endsIdleTurn?: boolean
+  /** Official 2.1.332 (#60/#77): set once this command has already ended a Poll wait. */
+  endedAWait?: boolean
+  /** Official 2.1.332 (#77): workflow run ID associated with a paused workflow notice. */
+  pausedWorkflowRunId?: string
   pollEvent?: NonNullable<BaseQueuedCommand['pollEvent']> & {
     group?: string
     startsTurn?: boolean
@@ -1328,6 +1334,30 @@ export class MessageQueueInstance {
   }
 
   /**
+   * Official 2.1.332 (#35) `Rr` / `makeTranscriptOnly`: mark matching queued
+   * commands `shouldQuery = false` so they are recorded in the transcript
+   * without starting a new model turn (e.g., unread child-agent reports
+   * re-enqueued onto the main thread when Ctrl+C stops their parent agent).
+   */
+  makeTranscriptOnly(predicate: (cmd: QueuedCommand) => boolean): number {
+    let changed = 0
+    for (let i = 0; i < this.commandQueue.length; i++) {
+      const cmd = this.commandQueue[i]!
+      if (cmd.shouldQuery !== false && predicate(cmd)) {
+        this.commandQueue[i] = preserveQueueItemToken(cmd, {
+          ...cmd,
+          shouldQuery: false,
+        })
+        changed++
+      }
+    }
+    if (changed > 0) {
+      this.notifySubscribers()
+    }
+    return changed
+  }
+
+  /**
    * Official 2.1.328 (`$e` in `chunk@294254613.js:760000`): mark matching queued
    * commands (and matching future enqueues) passive until the returned release
    * function is invoked.
@@ -2582,6 +2612,13 @@ export function foldCopyWritten(uuid: string): void {
 /** Official 2.1.328 (`Md`): remaining ms in the armed requeue window. */
 export function requeueWindowLeftMs(): number | undefined {
   return activeQueue().requeueWindowLeftMs()
+}
+
+/** Official 2.1.332 (#35) `Rr`: mark matching queued commands transcript-only (`shouldQuery: false`). */
+export function makeTranscriptOnly(
+  predicate: (cmd: QueuedCommand) => boolean,
+): number {
+  return activeQueue().makeTranscriptOnly(predicate)
 }
 
 /** Official 2.1.328 (`$e`): temporarily hold matching commands passive until release is called. */

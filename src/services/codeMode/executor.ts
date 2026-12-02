@@ -75,13 +75,19 @@ import {
   runVmFactoryWithTimeout,
   startCodeModeTurn,
 } from './executor/vmSession.js'
-import { noteReplContextCreated } from './optIn.js'
+import {
+  consumeReplConversationResumed,
+  noteReplContextCreated,
+  replStartedEmptyNote,
+} from './optIn.js'
 import {
   createReplCodec,
   createReplMemoryGuard,
   decodeReplWireValue,
   formatThrownErrorHeader,
   mapReplPlainErrorLine,
+  prepareReplToolArgsForLongLists,
+  REPL_LONG_LIST_LIMITS,
   ReplHostCallValidationError,
   ReplTurnCallBudget,
   resolveReplDosLimits,
@@ -170,6 +176,78 @@ export {
  * `sessionKey` across turns so top-level bindings persist), exposing async
  * bindings for primitive tools and `callTool(name, input)`.
  */
+const BACKGROUND_CMD_LABEL_MAX_CHARS = 60
+const MAX_SCRIPT_READ_CACHE_ENTRIES = 32
+const MAX_SCRIPT_READ_CACHE_BYTES = 2 * 1024 * 1024
+
+function formatShortShellCommandLabel(command: string): string {
+  const collapsed = command.trim().replace(/\s+/g, ' ')
+  return collapsed.length > BACKGROUND_CMD_LABEL_MAX_CHARS
+    ? `${collapsed.slice(0, BACKGROUND_CMD_LABEL_MAX_CHARS)}...`
+    : collapsed
+}
+
+/**
+ * Official 2.1.332 (#61, `_i` + `Ti` + `uVr` in `chunk-5ej2kk40.js` /
+ * `chunk-xnsdeafp.js`): build the model-facing notice when a slow command
+ * moved to the background during a Code Mode script so Claude knows why the
+ * script's output is empty and does not re-run the command.
+ */
+export function formatCodeModeBackgroundCommandNotice(
+  command: string,
+  result: Record<string, unknown>,
+  options: {
+    wasExplicitBackground?: boolean
+    backgroundTimeLimitMs?: number
+    headless?: boolean
+  } = {},
+): string | undefined {
+  const taskId =
+    typeof result.backgroundTaskId === 'string' &&
+    result.backgroundTaskId.length > 0
+      ? result.backgroundTaskId
+      : undefined
+  if (taskId === undefined) return undefined
+  const outputPath =
+    typeof result.backgroundOutputPath === 'string' &&
+    result.backgroundOutputPath.length > 0
+      ? result.backgroundOutputPath
+      : undefined
+  const label = `$ \`${formatShortShellCommandLabel(command)}\`:`
+  const taskDesc = `task ${taskId}${outputPath === undefined ? '' : `, writing to ${outputPath}`}.`
+  const endsWithFinal =
+    result.backgroundEndsWithFinalResponse === true
+      ? ' It is stopped when you give your final response.'
+      : undefined
+  const movedDueToTimeoutOrUser =
+    typeof result.timedOutAfterMs === 'number' ||
+    result.backgroundedByUser === true
+  const timeLimitHint =
+    movedDueToTimeoutOrUser &&
+    typeof options.backgroundTimeLimitMs === 'number' &&
+    options.backgroundTimeLimitMs > 0
+      ? ` If it is still running after ${Math.round(options.backgroundTimeLimitMs / 1000)}s in the background, it will be stopped${options.headless ? '' : ' and you will be notified'}.`
+      : ''
+  if (options.wasExplicitBackground === true && !movedDueToTimeoutOrUser) {
+    return `${label} started in the background as ${taskDesc}${endsWithFinal ?? ' You will be notified when it exits.'}`
+  }
+  return `${label} moved to the background before it finished, so its result doesn't have the output. It went on as ${taskDesc} Don't start it again while it runs.${endsWithFinal ?? timeLimitHint}`
+}
+
+/**
+ * Official 2.1.332 (#61, `CAl` in `chunk-zz6zy082.js`): inform Claude of the
+ * time limit on background commands in `claude -p` and the Agent SDK.
+ */
+export function formatCodeModeBackgroundTimeLimitGuidance(options: {
+  toolName: 'Bash' | 'PowerShell'
+  defaultBackgroundTimeoutMs: number
+  maxBackgroundTimeoutMs: number
+}): string {
+  const { toolName, defaultBackgroundTimeoutMs, maxBackgroundTimeoutMs } =
+    options
+  return `Time limit: in this session a command that moved to the background at its timeout is stopped after ${defaultBackgroundTimeoutMs} ms there. To leave a job running, start it with \`await ${toolName}({command, run_in_background: true, timeout})\`. The call returns at once, the script's output names the task and the file with its output, and \`timeout\` is how long the job may run (${defaultBackgroundTimeoutMs} ms if you give none${maxBackgroundTimeoutMs > defaultBackgroundTimeoutMs ? `, at most ${maxBackgroundTimeoutMs} ms` : ''}).`
+}
+
 export async function executeCodeModeScript(
   options: ExecuteCodeModeScriptOptions,
 ): Promise<CodeModeExecutionResult> {
@@ -188,6 +266,8 @@ export async function executeCodeModeScript(
     getCachedFileContent,
     availableToolNames,
     toolDescriptors,
+    startedEmpty,
+    headless,
     evalId,
     dosLimits,
     isOverMemory: customIsOverMemory,
@@ -205,12 +285,40 @@ export async function executeCodeModeScript(
   const turnCallBudget = new ReplTurnCallBudget(resolvedDosLimits)
   const clampedTimeout = Math.max(100, Math.min(timeoutMs, REPL_MAX_TIMEOUT_MS))
   const logs: string[] = []
+  if (startedEmpty === true || consumeReplConversationResumed()) {
+    logs.push(replStartedEmptyNote())
+  }
+  const backgroundNotices: string[] = []
   let toolCalls = 0
   let nextCallSeq = 0
   // Official 2.1.328 (#653): track in-flight tool calls so failures report
   // which tool calls were still running when the script failed.
   const inFlightCalls = new Map<number, string>()
   const scriptReadCache = new Map<string, string>()
+  let scriptReadCacheBytes = 0
+  const cacheScriptReadContent = (filePath: string, content: string): void => {
+    const byteLen = content.length * 2
+    if (byteLen > MAX_SCRIPT_READ_CACHE_BYTES) {
+      return
+    }
+    const prev = scriptReadCache.get(filePath)
+    if (prev !== undefined) {
+      scriptReadCacheBytes -= prev.length * 2
+      scriptReadCache.delete(filePath)
+    }
+    while (
+      scriptReadCache.size >= MAX_SCRIPT_READ_CACHE_ENTRIES ||
+      scriptReadCacheBytes + byteLen > MAX_SCRIPT_READ_CACHE_BYTES
+    ) {
+      const oldestKey = scriptReadCache.keys().next().value
+      if (oldestKey === undefined) break
+      const oldestVal = scriptReadCache.get(oldestKey)
+      if (oldestVal !== undefined) scriptReadCacheBytes -= oldestVal.length * 2
+      scriptReadCache.delete(oldestKey)
+    }
+    scriptReadCache.set(filePath, content)
+    scriptReadCacheBytes += byteLen
+  }
 
   // Execution-scoped stop/abort state so timeout or external abort immediately
   // stops in-flight waits, aborts inner tools, and refuses any subsequent
@@ -301,24 +409,41 @@ export async function executeCodeModeScript(
       )
     }
     const toolName = rawToolName
-    // Official 2.1.331 (`createCodec.encode(..., true)` + `ae` + `Ae.#E`):
-    // validate nesting depth, BigInt digit count, per-call argument size, wire
-    // length/depth, and per-turn call count / total data budget BEFORE invoking
-    // the host tool.
-    const encodedInput = callCodec.encode(rawInput, undefined, true)
+    // Official 2.1.334 (#59): check typed arrays in O(1) before walking keys
+    // (refusing oversized typed arrays without freezing) and preserve lists of
+    // over 4,096 items via the long-list JSON path instead of silently
+    // truncating or skipping the tool call.
+    const longListResult = prepareReplToolArgsForLongLists(toolName, rawInput, {
+      mostItems: resolvedDosLimits.mostItems,
+      textChars: Math.min(
+        REPL_LONG_LIST_LIMITS.textChars,
+        resolvedDosLimits.mostJsonChars,
+      ),
+      textLevels: resolvedDosLimits.mostDepth,
+    })
     let decodedInput: unknown
-    try {
-      decodedInput = decodeReplWireValue(
-        encodedInput,
-        callCodec,
-        resolvedDosLimits,
-      )
-    } catch {
-      throw new ReplHostCallValidationError(
-        REPL_UNKNOWN_OR_OVERSIZED_HOST_CALL_ERROR,
-      )
+    if (longListResult.handled) {
+      decodedInput = longListResult.value
+      binding.turnCallBudget.chargeOrThrow([toolName, decodedInput], false)
+    } else {
+      // Official 2.1.331 (`createCodec.encode(..., true)` + `ae` + `Ae.#E`):
+      // validate nesting depth, BigInt digit count, per-call argument size, wire
+      // length/depth, and per-turn call count / total data budget BEFORE invoking
+      // the host tool.
+      const encodedInput = callCodec.encode(rawInput, undefined, true)
+      try {
+        decodedInput = decodeReplWireValue(
+          encodedInput,
+          callCodec,
+          resolvedDosLimits,
+        )
+      } catch {
+        throw new ReplHostCallValidationError(
+          REPL_UNKNOWN_OR_OVERSIZED_HOST_CALL_ERROR,
+        )
+      }
+      binding.turnCallBudget.chargeOrThrow([toolName, encodedInput], false)
     }
-    binding.turnCallBudget.chargeOrThrow([toolName, encodedInput], false)
     const input = (
       typeof decodedInput === 'object' && decodedInput !== null
         ? decodedInput
@@ -409,7 +534,7 @@ export async function executeCodeModeScript(
               ? (result as { content: string }).content
               : undefined
         if (readContent !== undefined) {
-          scriptReadCache.set(inputObj.file_path, readContent)
+          cacheScriptReadContent(inputObj.file_path, readContent)
         }
       } else if (
         toolName === 'Write' &&
@@ -417,10 +542,37 @@ export async function executeCodeModeScript(
         typeof inputObj.file_path === 'string' &&
         typeof inputObj.content === 'string'
       ) {
-        scriptReadCache.set(inputObj.file_path, inputObj.content)
+        cacheScriptReadContent(inputObj.file_path, inputObj.content)
+      } else if (
+        (toolName === 'Bash' || toolName === 'PowerShell') &&
+        inputObj &&
+        typeof inputObj.command === 'string' &&
+        result &&
+        typeof result === 'object'
+      ) {
+        const bgNotice = formatCodeModeBackgroundCommandNotice(
+          inputObj.command,
+          result as Record<string, unknown>,
+          {
+            wasExplicitBackground: inputObj.run_in_background === true,
+            headless,
+          },
+        )
+        if (bgNotice !== undefined) {
+          backgroundNotices.push(bgNotice)
+        }
       }
       return result
     } catch (err) {
+      // Official 2.1.334 (#471): do not count a tool call that was refused or
+      // cancelled (e.g. Esc at permission prompt) before execution started.
+      if (
+        err &&
+        typeof err === 'object' &&
+        (err as { preExecution?: unknown }).preExecution === true
+      ) {
+        toolCalls = Math.max(0, toolCalls - 1)
+      }
       if (isStopped()) {
         throw new Error(getStopMessage())
       }
@@ -832,6 +984,9 @@ export async function executeCodeModeScript(
     })
 
     const outputParts: string[] = logs.map(l => elideReplOutputPart(l))
+    for (const notice of backgroundNotices) {
+      outputParts.push(notice)
+    }
     if (formattedValue !== undefined) {
       outputParts.push(formattedValue)
     }
@@ -882,6 +1037,12 @@ export async function executeCodeModeScript(
     }
   } finally {
     binding.ended = true
+    // Official 2.1.333 (#282): release retained per-eval buffers and caches
+    // promptly after the script ends so large results do not linger in memory.
+    scriptReadCache.clear()
+    scriptReadCacheBytes = 0
+    inFlightCalls.clear()
+    binding.toolDescriptors = []
     clearTimersForEvalBinding(vmSession, binding)
     timerRef?.clear()
     timerRef = undefined

@@ -215,6 +215,7 @@ function convertPluginHooksToMatchers(
     FileChanged: [],
     DirectoryAdded: [],
     MessageDisplay: [],
+    PreSkillShellCommand: [],
   }
 
   if (!plugin.hooksConfig) {
@@ -284,6 +285,7 @@ async function registerPluginHooksOnce(): Promise<void> {
     FileChanged: [],
     DirectoryAdded: [],
     MessageDisplay: [],
+    PreSkillShellCommand: [],
   }
 
   // Process each enabled plugin

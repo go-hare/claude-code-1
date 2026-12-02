@@ -525,14 +525,18 @@ export async function executeHooksOutsideREPL({
           }
 
           const typedJson = json as TypedSyncHookOutput
+          const blocked =
+            isSyncHookJSONOutput(json) && typedJson.decision === 'block'
           const output =
             hookEvent === 'WorktreeCreate' &&
             isSyncHookJSONOutput(json) &&
             typedJson.hookSpecificOutput?.hookEventName === 'WorktreeCreate'
               ? typedJson.hookSpecificOutput.worktreePath
-              : typedJson.systemMessage || ''
-          const blocked =
-            isSyncHookJSONOutput(json) && typedJson.decision === 'block'
+              : typedJson.systemMessage ||
+                (blocked &&
+                  hookEvent !== 'WorktreeCreate' &&
+                  typedJson.reason) ||
+                ''
 
           consumeOutsideHookOutput(json, hookName)
           logForDebugging(`${hookName} [callback] completed successfully`)
@@ -738,13 +742,11 @@ export async function executeHooksOutsideREPL({
             succeeded: true,
             output,
             blocked: !!jsonBlocked,
-            ...(hook.type === 'mcp_tool' && {
-              watchPaths:
-                syncJson?.hookSpecificOutput &&
-                'watchPaths' in syncJson.hookSpecificOutput
-                  ? syncJson.hookSpecificOutput.watchPaths
-                  : undefined,
-            }),
+            watchPaths:
+              syncJson?.hookSpecificOutput &&
+              'watchPaths' in syncJson.hookSpecificOutput
+                ? syncJson.hookSpecificOutput.watchPaths
+                : undefined,
             systemMessage: syncJson?.systemMessage,
           }
         } catch (error) {

@@ -57,6 +57,8 @@ export const ALL_AGENT_DISALLOWED_TOOLS = new Set([
   OFFER_CHROME_SETUP_TOOL_NAME,
   SHOW_ONBOARDING_ROLE_PICKER_TOOL_NAME,
   TASK_STOP_TOOL_NAME,
+  // Official 2.1.333 (#227): subagents must not be offered wrap-up / EndConversation.
+  'EndConversation',
   // Prevent recursive workflow execution inside subagents.
   ...(feature('WORKFLOW_SCRIPTS') ? [WORKFLOW_TOOL_NAME] : []),
 ])

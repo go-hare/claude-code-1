@@ -173,6 +173,16 @@ export function applyObserverExactToolPool(tools: Tools): Tools {
   return [...stripped, reportFromInput ?? ObserverReportTool]
 }
 
+/** Official 2.1.333 (#227 `ied`): Claude Desktop Code tab wrap-up SDK MCP server. */
+export const DESKTOP_WRAPUP_SDK_MCP_SERVER_NAME = 'ccd_turn'
+
+function isShippedNameStandInMcpTool(tool: Tool): boolean {
+  const info = tool.mcpInfo as
+    | ({ holdsShippedName?: boolean } & NonNullable<Tool['mcpInfo']>)
+    | undefined
+  return info?.holdsShippedName === true
+}
+
 export function filterToolsForAgent({
   tools,
   isBuiltIn,
@@ -192,8 +202,24 @@ export function filterToolsForAgent({
   isObserverAgent?: boolean
 }): Tools {
   return tools.filter(tool => {
-    // Allow MCP tools for all agents
-    if (tool.name.startsWith('mcp__')) {
+    // Official 2.1.333 (#227 `ied`): exclude Claude Desktop Code tab's wrap-up
+    // SDK MCP server from subagents (the app refuses these calls from subagents).
+    const mcpInfo = tool.mcpInfo as
+      | (NonNullable<typeof tool.mcpInfo> & { serverType?: string })
+      | undefined
+    if (
+      mcpInfo?.serverName === DESKTOP_WRAPUP_SDK_MCP_SERVER_NAME &&
+      (mcpInfo.serverType === undefined || mcpInfo.serverType === 'sdk')
+    ) {
+      return false
+    }
+    // Allow non-stand-in MCP tools for all agents; MCP tools that stand in for
+    // shipped built-in tools (`holdsShippedName`, e.g. Desktop task-list tools)
+    // must still pass the disallowed / async subagent filters below (#227).
+    if (
+      (tool.isMcp === true || tool.name.startsWith('mcp__')) &&
+      !isShippedNameStandInMcpTool(tool)
+    ) {
       return true
     }
     // Allow ExitPlanMode for agents in plan mode (e.g., in-process teammates)
@@ -1482,6 +1508,54 @@ export function getAsyncAgentStallTimeoutMs(
  * Drives a background agent from spawn to terminal notification.
  * Shared between AgentTool's async-from-start path and resumeAgentBackground.
  */
+/**
+ * Official 2.1.332 #78 & 2.1.334 #472 (`N_e`/`BTa`): in Code Mode, a script
+ * running for >10 minutes must not trigger "Agent stalled" while the subagent
+ * is waiting on its script (up to 2 hours = 7,200,000ms).
+ */
+export const CODE_MODE_MAX_SCRIPT_WAIT_MS = 7_200_000
+export const CODE_MODE_STALL_DEFER_FLAG = 'tengu_elegant_koala'
+
+export function computeCodeModeWatchdogDeferralMs(params: {
+  stallMs: number
+  elapsedMs: number
+  msSinceLoopWaited: number
+  maxScriptWaitMs?: number
+}): number {
+  const {
+    stallMs,
+    elapsedMs,
+    msSinceLoopWaited,
+    maxScriptWaitMs = CODE_MODE_MAX_SCRIPT_WAIT_MS,
+  } = params
+  if (msSinceLoopWaited > 0) {
+    return stallMs - msSinceLoopWaited
+  }
+  return Math.min(stallMs, maxScriptWaitMs + stallMs - elapsedMs)
+}
+
+function getCodeModeMsSinceLoopWaited(
+  toolUseContext: ToolUseContext,
+  agentId: string,
+): number {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const codeModeSessions =
+      require('src/services/codeMode/replSessions.js') as {
+        getReplSessions?: (ctx: ToolUseContext) => {
+          msSinceLoopWaited?: (id: string) => number
+        }
+      }
+    const sessions = codeModeSessions.getReplSessions?.(toolUseContext)
+    if (typeof sessions?.msSinceLoopWaited === 'function') {
+      return sessions.msSinceLoopWaited(agentId)
+    }
+  } catch {
+    // Code Mode session helper optional
+  }
+  return Number.POSITIVE_INFINITY
+}
+
 export async function runAsyncAgentLifecycle({
   taskId,
   abortController,
@@ -1544,7 +1618,10 @@ export async function runAsyncAgentLifecycle({
       stallTimer = null
     }
   }
-  const armStallWatchdog = () => {
+  const armStallWatchdog = (
+    nextDelayMs: number = stallMs,
+    cumulativeElapsedMs: number = stallMs,
+  ) => {
     clearStallWatchdog()
     stallTimer = setTimeout(() => {
       stallTimer = null
@@ -1557,15 +1634,36 @@ export async function runAsyncAgentLifecycle({
         armStallWatchdog()
         return
       }
+      // Official 2.1.332 #78 & 2.1.334 #472: defer stall watchdog while a
+      // subagent in Code Mode is waiting on a long-running script (or just
+      // finished waiting on one).
+      const msSinceLoopWaited = getCodeModeMsSinceLoopWaited(
+        toolUseContext,
+        agentIdForCleanup,
+      )
+      if (Number.isFinite(msSinceLoopWaited)) {
+        const deferMs = computeCodeModeWatchdogDeferralMs({
+          stallMs,
+          elapsedMs: cumulativeElapsedMs,
+          msSinceLoopWaited,
+        })
+        if (deferMs > 0) {
+          logForDebugging(
+            `[AsyncAgent ${taskId}] stall watchdog deferred — ${msSinceLoopWaited > 0 ? `wait for a script ended ${Math.round(msSinceLoopWaited)}ms ago` : 'waiting for a script'}`,
+          )
+          armStallWatchdog(deferMs, Math.round(cumulativeElapsedMs + deferMs))
+          return
+        }
+      }
       stallFired = true
       logForDebugging(
-        `[AsyncAgent ${taskId}] stall watchdog fired after ${stallMs}ms with no progress (last message: ${lastMessageType}); aborting`,
+        `[AsyncAgent ${taskId}] stall watchdog fired after ${cumulativeElapsedMs}ms with no progress (last message: ${lastMessageType}); aborting`,
         { level: 'error' },
       )
       logEvent('tengu_async_agent_stall_timeout', {
         agent_type:
           metadata.agentType as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        stall_ms: stallMs,
+        stall_ms: cumulativeElapsedMs,
         last_message_type:
           lastMessageType as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
         message_count: agentMessages.length,
@@ -1573,7 +1671,7 @@ export async function runAsyncAgentLifecycle({
       abortController.abort()
       stopSummarization?.()
       clearStallWatchdog()
-      const stallError = `Agent stalled: no progress for ${stallMs / 1000}s (stream watchdog did not recover)`
+      const stallError = `Agent stalled: no progress for ${Math.round(cumulativeElapsedMs / 1000)}s (stream watchdog did not recover)`
       const registry = createTaskRegistry(
         toolUseContext.getAppState,
         rootSetAppState,
@@ -1587,7 +1685,7 @@ export async function runAsyncAgentLifecycle({
         registry,
         toolUseId: toolUseContext.toolUseId,
       })
-    }, stallMs)
+    }, nextDelayMs)
     stallTimer.unref?.()
   }
   try {

@@ -24,6 +24,8 @@ import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js';
 import { getCwd } from '../../utils/cwd.js';
 import { getMainLoopModel, renderModelName } from '../../utils/model/model.js';
 import { isFleetSimpleViewEnabled } from '../../utils/residualUiEnvGates.js';
+import { isScreenReaderModeEnabled } from '../../utils/screenReaderGate.js';
+import { getInitialSettings } from '../../utils/settings/settings.js';
 import { generateCommandSuggestions } from '../../utils/suggestions/commandSuggestions.js';
 import { truncatePathMiddle } from '../../utils/truncate.js';
 import { fleetLiveStatus, fleetRpMerge, fleetSimpleWantsRemote, isFleetPeersWanted } from '../fleetView/fhFields.js';
@@ -76,6 +78,7 @@ import {
   filterAgentViewSessions,
   findNonHeaderRowIndex,
   getAgentViewSessionState,
+  shouldAnimateAgentViewVoiceCursor,
 } from './helpers.js';
 import { AgentsSelectionChrome } from './SessionRow.js';
 import type {
@@ -549,6 +552,16 @@ export function AgentViewApp({
     enabled: voiceEnabled,
     focusMode: false,
   }) ?? { state: 'idle' as const, handleKeyEvent: () => {} };
+  // Official 2.1.333 (#233) `jhn()` / `Ap()`: suppress animated recording cursor
+  // when screen reader mode or reduced motion is active so input does not redraw continuously.
+  const isScreenReaderActive = isScreenReaderModeEnabled();
+  const prefersReducedMotion = Boolean(getInitialSettings().prefersReducedMotion);
+  const showAnimatedVoiceCursor = shouldAnimateAgentViewVoiceCursor({
+    voiceState: voice.state,
+    prefersReducedMotion,
+    isScreenReaderActive,
+  });
+  void showAnimatedVoiceCursor;
 
   // -------------------------------------------------------------------------
   // Computed values

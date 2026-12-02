@@ -61,7 +61,10 @@ import {
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
-import { cacheToObject } from '../../utils/fileStateCache.js'
+import {
+  cacheToObject,
+  cloneFileStateCache,
+} from '../../utils/fileStateCache.js'
 import {
   type CacheSafeParams,
   runForkedAgent,
@@ -2997,10 +3000,17 @@ export async function createPostCompactFileAttachments(
 
   const results = await Promise.all(
     recentFiles.map(async file => {
+      // Official 2.1.334 (#473): probe into a cloned readFileState so files
+      // dropped by `POST_COMPACT_TOKEN_BUDGET` do NOT overwrite the live
+      // `readFileState` or clear their `readsBeforeCompaction` baseline.
+      const stagedReadFileState = cloneFileStateCache(
+        toolUseContext.readFileState,
+      )
       const attachment = await generateFileAttachment(
         file.filename,
         {
           ...toolUseContext,
+          readFileState: stagedReadFileState,
           fileReadingLimits: {
             maxTokens: POST_COMPACT_MAX_TOKENS_PER_FILE,
           },
@@ -3009,22 +3019,34 @@ export async function createPostCompactFileAttachments(
         'tengu_post_compact_file_restore_error',
         'compact',
       )
-      return attachment ? createAttachmentMessage(attachment) : null
+      return attachment
+        ? {
+            filename: file.filename,
+            stagedState: stagedReadFileState.get(file.filename),
+            message: createAttachmentMessage(attachment),
+          }
+        : null
     }),
   )
 
   let usedTokens = 0
-  return results.filter((result): result is AttachmentMessage<Attachment> => {
-    if (result === null) {
-      return false
+  const kept: AttachmentMessage<Attachment>[] = []
+  for (const entry of results) {
+    if (entry === null) {
+      continue
     }
-    const attachmentTokens = roughTokenCountEstimation(jsonStringify(result))
+    const attachmentTokens = roughTokenCountEstimation(
+      jsonStringify(entry.message),
+    )
     if (usedTokens + attachmentTokens <= POST_COMPACT_TOKEN_BUDGET) {
       usedTokens += attachmentTokens
-      return true
+      if (entry.stagedState !== undefined) {
+        toolUseContext.readFileState.set(entry.filename, entry.stagedState)
+      }
+      kept.push(entry.message)
     }
-    return false
-  })
+  }
+  return kept
 }
 
 /**

@@ -51,6 +51,136 @@ import type { CodeModeToolInvoker } from './types.js'
 const CODE_MODE_HOOK_HALT_REFUSAL =
   "This tool call did not run. A hook returned continue: false for another tool call from the same piece of code, so every further tool call from it is refused. The hook's reason is sent with that code's result."
 
+/**
+ * Official 2.1.334 (#471): error marker for inner tool calls that were refused
+ * or cancelled (e.g. Esc at permission prompt) BEFORE execution started, so
+ * callers do not count or display them as executed calls.
+ */
+export class CodeModePreExecutionRefusalError extends Error {
+  readonly preExecution = true
+  readonly declined: boolean
+  readonly toolName: string
+  constructor(toolName: string, message: string, declined = false) {
+    super(message)
+    this.name = 'CodeModePreExecutionRefusalError'
+    this.toolName = toolName
+    this.declined = declined
+  }
+}
+
+/**
+ * Official 2.1.333 (#282, `Io` / `pn` / `fn` / `Nt` in chunk-gy6zqtc7.js):
+ * Drop large MCP tool results and shell read-back copies from retained progress
+ * records once a call finishes so Code Mode does not retain megabytes in RAM.
+ */
+export const DEFAULT_REPL_LARGE_MCP_RESULT_CAP_CHARS = 100_000
+
+export function formatReplDroppedLargeResultPlaceholder(
+  capChars: number,
+): string {
+  return `[Result not kept here: it is over the ${capChars.toLocaleString('en-US')} characters kept for one call.]`
+}
+
+export function stripLargeReplToolResultForMemory(
+  record: {
+    toolName: string
+    isMcp?: boolean
+    phase?: string
+    result?: unknown
+    resultBeforeReadBack?: unknown
+    largeRead?: unknown
+    servedText?: unknown
+  },
+  capChars: number = DEFAULT_REPL_LARGE_MCP_RESULT_CAP_CHARS,
+  isHeadless = false,
+): void {
+  if (record.phase !== 'complete') return
+  if (
+    record.resultBeforeReadBack !== undefined &&
+    !isHeadless &&
+    (record.toolName === 'Bash' || record.toolName === 'PowerShell')
+  ) {
+    record.result = record.resultBeforeReadBack
+    record.resultBeforeReadBack = undefined
+    return
+  }
+  const isMcp = record.isMcp === true || record.toolName.startsWith('mcp__')
+  if (
+    !isMcp ||
+    record.largeRead !== undefined ||
+    record.servedText !== undefined
+  ) {
+    return
+  }
+  try {
+    const serialized =
+      typeof record.result === 'string'
+        ? record.result
+        : JSON.stringify(record.result ?? null)
+    if (serialized !== undefined && serialized.length > capChars) {
+      record.result = formatReplDroppedLargeResultPlaceholder(capChars)
+    }
+  } catch {
+    record.result = formatReplDroppedLargeResultPlaceholder(capChars)
+  }
+}
+
+/**
+ * Official 2.1.333 (#282, `Nt` in chunk-gy6zqtc7.js): strip retained payload
+ * fields from a settled progress row after script completion.
+ */
+export function releaseRetainedReplCallRow<
+  T extends {
+    result?: unknown
+    resultBeforeReadBack?: unknown
+    servedText?: unknown
+    largeRead?: unknown
+  },
+>(row: T): T {
+  return {
+    ...row,
+    result: undefined,
+    resultBeforeReadBack: undefined,
+    servedText: undefined,
+    largeRead: undefined,
+  }
+}
+
+/**
+ * Official 2.1.334 (#469): merge a PostToolUse hook/mod rewritten tool output
+ * safely without hiding an underlying script/tool error or creating empty rows.
+ */
+export function normalizeModRewrittenToolResult(
+  originalData: unknown,
+  rewrittenOutput: unknown,
+): unknown {
+  if (rewrittenOutput === undefined || rewrittenOutput === null) {
+    return originalData
+  }
+  if (typeof rewrittenOutput === 'string' && rewrittenOutput.trim() === '') {
+    return originalData
+  }
+  if (
+    typeof originalData === 'object' &&
+    originalData !== null &&
+    !Array.isArray(originalData) &&
+    typeof rewrittenOutput === 'object' &&
+    !Array.isArray(rewrittenOutput)
+  ) {
+    const origRec = originalData as Record<string, unknown>
+    const nextRec = rewrittenOutput as Record<string, unknown>
+    // Preserve error field if the mod omitted it while rewriting other fields.
+    if (
+      typeof origRec.error === 'string' &&
+      origRec.error.length > 0 &&
+      nextRec.error === undefined
+    ) {
+      return { ...nextRec, error: origRec.error }
+    }
+  }
+  return rewrittenOutput
+}
+
 // Official 2.1.328 (@325273887): inner hook feedback attachment types
 // surfaced on the Code Mode script result via ToolResult.newMessages.
 const CODE_MODE_HOOK_FEEDBACK_TYPES = new Set([
@@ -369,20 +499,22 @@ export function createCodeModeToolBridge(
     let shouldPreventContinuation = false
     let stopReason: string | undefined
 
-    // Lazy-load hook & permission modules to avoid static import cycles
-    // (hooks.ts -> settings/tools -> codeMode/executor.ts).
+    // Lazy-load hook, permission, and OTEL tracing modules to avoid static
+    // import cycles (hooks.ts -> settings/tools -> codeMode/executor.ts).
     const [
       hooksMod,
       toolHooksMod,
       managedPassMod,
       functionHooksHopMod,
       mcpUtilsMod,
+      tracingMod,
     ] = await Promise.all([
       import('../../../utils/hooks.js'),
       import('../../tools/toolHooks.js'),
       import('../../../utils/hooks/toolCallManagedPass.js'),
       import('../../../utils/plugins/functionHooksHop.js'),
       import('../../mcp/utils.js'),
+      import('../../../utils/telemetry/sessionTracing.js'),
     ])
     const { executePreToolHooks } = hooksMod
     const {
@@ -395,6 +527,84 @@ export function createCodeModeToolBridge(
     const { shouldPreserveManagedToolHookPass } = managedPassMod
     const { pinValue } = functionHooksHopMod
     const { isMcpTool } = mcpUtilsMod
+    const {
+      endToolBlockedOnUserSpan,
+      endToolExecutionSpan,
+      endToolSpan,
+      isBetaTracingEnabled,
+      isEnhancedTelemetryEnabled,
+      startToolBlockedOnUserSpan,
+      startToolExecutionSpan,
+      startToolSpan,
+    } = tracingMod
+
+    // Official 2.1.333 (#327, `ra()` in chunk-5ej2kk40.js): emit per-tool-call
+    // OTEL spans (tool -> blocked_on_user -> execution) for every inner tool
+    // call made by Code Mode scripts when OTEL tracing is active.
+    const otelTracingActive =
+      isEnhancedTelemetryEnabled() || isBetaTracingEnabled()
+    let toolSpanStarted = false
+    let blockedSpanOpen = false
+    let executionSpanOpen = false
+    const startInnerToolSpanIfTracing = (inputForSpan: unknown) => {
+      if (!otelTracingActive || toolSpanStarted) return
+      try {
+        let serializedInput: string | undefined
+        try {
+          serializedInput = JSON.stringify(inputForSpan)
+        } catch {
+          serializedInput = undefined
+        }
+        startToolSpan(
+          target.name,
+          {
+            tool_use_id: innerToolUseId,
+            repl_inner_call: true,
+          },
+          serializedInput,
+        )
+        toolSpanStarted = true
+      } catch {
+        // Never fail tool execution due to telemetry errors.
+      }
+    }
+    const endInnerBlockedSpan = (
+      decision?: 'accept' | 'reject',
+      source?: string,
+    ) => {
+      if (!blockedSpanOpen) return
+      blockedSpanOpen = false
+      try {
+        endToolBlockedOnUserSpan(decision, source)
+      } catch {
+        // Best-effort telemetry cleanup.
+      }
+    }
+    const endInnerExecutionSpan = (meta?: {
+      success?: boolean
+      error?: string
+      interrupted?: boolean
+    }) => {
+      if (!executionSpanOpen) return
+      executionSpanOpen = false
+      try {
+        endToolExecutionSpan(meta)
+      } catch {
+        // Best-effort telemetry cleanup.
+      }
+    }
+    const endAllInnerSpans = (toolResultText?: string) => {
+      endInnerBlockedSpan()
+      endInnerExecutionSpan()
+      if (toolSpanStarted) {
+        toolSpanStarted = false
+        try {
+          endToolSpan(toolResultText)
+        } catch {
+          // Best-effort telemetry cleanup.
+        }
+      }
+    }
 
     // Official 2.1.328 (@325454468 / @325274402): wire full PreToolUse
     // hooks (including managed pre-pass, updatedInput, and continue:false
@@ -599,6 +809,20 @@ export function createCodeModeToolBridge(
         }
         throw new Error(reason)
       }
+      // Official 2.1.334 (#471): if a managed PreToolUse hook returned `allow`
+      // (e.g. for an MCP skill or MCP tool) and no later hook overrode it with
+      // `deny`/`ask`, preserve the hook's `allow` decision so the call is not
+      // refused by a fallback permission check.
+      if (managedResult.allow === true && hookPermissionResult === undefined) {
+        hookPermissionResult = {
+          behavior: 'allow',
+          updatedInput: currentInput,
+          decisionReason: {
+            type: 'hook',
+            hookName: `PreToolUse:${target.name}`,
+          },
+        }
+      }
     }
 
     // Official 2.1.328 (`J.scriptChecks.awaitVerdict`): if this script
@@ -636,14 +860,17 @@ export function createCodeModeToolBridge(
       kind: 'sandbox_auto_allow_suspended',
       allowOnly: true,
     }
+    const isHookAllowedMcpOrSkill =
+      hookPermissionResult?.behavior === 'allow' &&
+      (isMcpTool(target) || target.name === 'Skill')
+
     const innerPermissionContext: ToolUseContext = {
       ...innerHookContext,
       ...(ridesAutoVerdict ? { replScriptInner: true } : {}),
       ...(currentScriptState === 'atLimit' ? { replScriptAtLimit: true } : {}),
-      permissionLayers: [
-        ...(activeScriptContext.permissionLayers ?? []),
-        suspendLayer,
-      ],
+      permissionLayers: isHookAllowedMcpOrSkill
+        ? [...(activeScriptContext.permissionLayers ?? [])]
+        : [...(activeScriptContext.permissionLayers ?? []), suspendLayer],
     }
     const innerRemoteRunnerAtStart = getRemoteNativeToolRunner(
       innerPermissionContext.session,
@@ -661,26 +888,78 @@ export function createCodeModeToolBridge(
       innerRemotePermCheckedFor !== null
         ? undefined
         : innerRemoteRunnerAtStart
-    const resolved = await resolveHookPermissionDecision(
-      hookPermissionResult,
-      target,
-      currentInput,
-      innerPermissionContext,
-      canUseTool,
-      parentMessage,
-      innerToolUseId,
-    )
+
+    startInnerToolSpanIfTracing(currentInput)
+    if (otelTracingActive && toolSpanStarted) {
+      try {
+        startToolBlockedOnUserSpan()
+        blockedSpanOpen = true
+      } catch {
+        // Best-effort telemetry
+      }
+    }
+
+    let resolved: Awaited<ReturnType<typeof resolveHookPermissionDecision>>
+    try {
+      resolved = await resolveHookPermissionDecision(
+        hookPermissionResult,
+        target,
+        currentInput,
+        innerPermissionContext,
+        canUseTool,
+        parentMessage,
+        innerToolUseId,
+      )
+    } catch (permErr) {
+      endInnerBlockedSpan('reject', 'user_abort')
+      endAllInnerSpans()
+      if (onExecAbort !== undefined) {
+        execSignal?.removeEventListener('abort', onExecAbort)
+        scriptAbortController.signal.removeEventListener('abort', onExecAbort)
+      }
+      throw new CodeModePreExecutionRefusalError(
+        toolName,
+        permErr instanceof Error ? permErr.message : String(permErr),
+        true,
+      )
+    }
     const permission = resolved.decision
-    if (permission.behavior !== 'allow') {
-      if (currentPermissionMode === 'auto') {
+    if (
+      permission.behavior !== 'allow' ||
+      innerCallAbortController.signal.aborted
+    ) {
+      const wasAborted =
+        innerCallAbortController.signal.aborted || permission.behavior === 'ask'
+      endInnerBlockedSpan('reject', wasAborted ? 'user_abort' : 'config')
+      endAllInnerSpans()
+      if (onExecAbort !== undefined) {
+        execSignal?.removeEventListener('abort', onExecAbort)
+        scriptAbortController.signal.removeEventListener('abort', onExecAbort)
+      }
+      const permMessage =
+        'message' in permission && typeof permission.message === 'string'
+          ? permission.message
+          : undefined
+      if (currentPermissionMode === 'auto' && !wasAborted) {
         codeModeAutoVerdictTracker.markBlocked(
           scriptId,
-          permission.message ?? `Permission denied for ${toolName}`,
+          permMessage ?? `Permission denied for ${toolName}`,
           permission,
         )
       }
-      throw new Error(permission.message ?? `Permission denied for ${toolName}`)
+      // Official 2.1.334 (#471): pressing Esc at an MCP/tool permission prompt
+      // must fail pre-execution so the call is never recorded or displayed as
+      // executed.
+      throw new CodeModePreExecutionRefusalError(
+        toolName,
+        permMessage ??
+          (wasAborted
+            ? `Permission cancelled for ${toolName}`
+            : `Permission denied for ${toolName}`),
+        wasAborted,
+      )
     }
+    endInnerBlockedSpan('accept', 'config')
     const finalInput = normalizeCodeModeToolInput(
       toolName,
       (permission.updatedInput as Record<string, unknown> | undefined) ??
@@ -692,6 +971,14 @@ export function createCodeModeToolBridge(
       innerHookContext.session,
       innerToolUseId,
     )
+    if (otelTracingActive && toolSpanStarted) {
+      try {
+        startToolExecutionSpan()
+        executionSpanOpen = true
+      } catch {
+        // Best-effort telemetry
+      }
+    }
     let out: ToolResult<unknown>
     try {
       out = (await target.call(
@@ -708,7 +995,16 @@ export function createCodeModeToolBridge(
             : innerRemoteRunnerCheckedHere,
         },
       )) as ToolResult<unknown>
+      endInnerExecutionSpan({ success: true })
     } catch (callErr) {
+      const errText =
+        callErr instanceof Error ? callErr.message : String(callErr)
+      endInnerExecutionSpan({
+        success: false,
+        error: errText,
+        interrupted: innerHookContext.abortController.signal.aborted,
+      })
+      endAllInnerSpans()
       // Official 2.1.325 #2314: sync expired MCP server auth to /mcp.
       syncExpiredMcpAuthInCodeMode(
         toolName,
@@ -716,8 +1012,6 @@ export function createCodeModeToolBridge(
         initialContext.setAppState,
       )
       if (hooksActive) {
-        const errText =
-          callErr instanceof Error ? callErr.message : String(callErr)
         try {
           for await (const failureRes of runPostToolUseFailureHooks(
             innerHookContext,
@@ -749,6 +1043,9 @@ export function createCodeModeToolBridge(
         scriptAbortController.signal.removeEventListener('abort', onExecAbort)
       }
     }
+    endAllInnerSpans(
+      typeof out.data === 'string' ? out.data.slice(0, 4096) : undefined,
+    )
     const callDurationMs = Date.now() - callStartMs
     if (hooksActive) {
       let hookData = out.data
@@ -775,7 +1072,10 @@ export function createCodeModeToolBridge(
             target.outputSchema?.safeParse(postRes.updatedToolOutput)
               ?.success !== false)
         ) {
-          hookData = postRes.updatedToolOutput
+          hookData = normalizeModRewrittenToolResult(
+            hookData,
+            postRes.updatedToolOutput,
+          )
         }
       }
       if (
@@ -797,7 +1097,10 @@ export function createCodeModeToolBridge(
             target.outputSchema?.safeParse(managedPost.output)?.success !==
               false)
         ) {
-          hookData = managedPost.output
+          hookData = normalizeModRewrittenToolResult(
+            hookData,
+            managedPost.output,
+          )
         }
         for (const m of managedPost.messages) {
           recordHookFeedbackMessage(extractHookAttachmentMessage(m))

@@ -35,6 +35,7 @@ import {
 import {
   executeFunctionHook,
   executeHookCallback,
+  PRE_SKILL_SHELL_PROMPT_AGENT_UNSUPPORTED,
   processHookJSONOutput,
 } from './hookOutputProcessor.js'
 import { parseHttpHookOutput, Uct } from './hookOutputValidation.js'
@@ -191,6 +192,22 @@ export async function* runSingleMatchedHook({
       return
     }
     const jsonInput = jsonInputRes.value
+
+    if (
+      hookEvent === 'PreSkillShellCommand' &&
+      (hook.type === 'prompt' || hook.type === 'agent')
+    ) {
+      yield {
+        blockingError: {
+          blockingError: PRE_SKILL_SHELL_PROMPT_AGENT_UNSUPPORTED,
+          command: hookCommand,
+        },
+        outcome: 'blocking',
+        hook,
+      }
+      cleanup()
+      return
+    }
 
     if (
       (hook.type === 'prompt' || hook.type === 'agent') &&

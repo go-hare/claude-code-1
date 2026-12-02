@@ -78,11 +78,20 @@ export type TaskRegistrar = {
    * .kill(runId, agentId) can precisely abort a single agent (without affecting other agents in the same run).
    * Idempotent: re-registering with the same agentId overwrites.
    */
-  registerAgentAbort?(runId: string, agentId: number, ac: AbortController): void
+  registerAgentAbort?(
+    runId: string,
+    agentId: number,
+    ac: AbortController,
+    coreAgentId?: string,
+  ): void
   /**
    * Unregister an agent-level AbortController (called when the agent completes/fails; idempotent).
    */
-  unregisterAgentAbort?(runId: string, agentId: number): void
+  unregisterAgentAbort?(
+    runId: string,
+    agentId: number,
+    coreAgentId?: string,
+  ): void
   /**
    * Abort a single agent. Returns whether it hit (false = agent already completed/does not exist).
    * Does not affect other agents in the same run; the workflow continues (the aborted agent returns dead → null).

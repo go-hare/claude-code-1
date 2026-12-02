@@ -16,6 +16,7 @@ import {
 import {
   applyWorkflowProgressDeltas,
   setWorkflowDeclaredPhases,
+  WORKFLOW_PROGRESS_LOG_CAP,
 } from '../tasks/LocalWorkflowTask/LocalWorkflowTask.js'
 import type { SetAppState } from '../Task.js'
 import type { SdkWorkflowProgress } from '../types/workflowProgress.js'
@@ -126,8 +127,12 @@ export type WorkflowTaskProgressBinding = {
 
 type PhaseIndexMap = Map<string, number>
 
+/** Official 2.1.334 `Fn = 4 * cOs` (#238): max pending workflow_log entries retained per run before dropping oldest logs. */
+export const WORKFLOW_PENDING_LOG_CAP = 4 * WORKFLOW_PROGRESS_LOG_CAP
+
 type RunBuffer = {
   pending: SdkWorkflowProgress[]
+  pendingLogCount: number
   timer: ReturnType<typeof setTimeout> | undefined
   /** phase title → stable index for Desktop PhaseProgress fold. */
   phaseIndex: PhaseIndexMap
@@ -331,6 +336,7 @@ export function installWorkflowTaskProgressBridge(
     if (!b) {
       b = {
         pending: [],
+        pendingLogCount: 0,
         timer: undefined,
         phaseIndex: new Map(),
         nextPhaseIndex: 0,
@@ -353,6 +359,7 @@ export function installWorkflowTaskProgressBridge(
     if (!binding) {
       // Drop pending if binding vanished (task unregistered).
       buf.pending = []
+      buf.pendingLogCount = 0
       return
     }
 
@@ -381,6 +388,7 @@ export function installWorkflowTaskProgressBridge(
 
     const batch = buf.pending
     buf.pending = []
+    buf.pendingLogCount = 0
 
     // densable tm8 / Vss: always merge full batch (incl. logs) into task state first.
     let totalTokens = 0
@@ -470,6 +478,19 @@ export function installWorkflowTaskProgressBridge(
     const mapped = mapProgressEventToSdk(event, buf)
     if (mapped) {
       buf.pending.push(mapped)
+      // Official 2.1.334 `Ol` (#238): bound pending workflow_log entries during
+      // tight logging loops so memory stays bounded while keeping all agent/phase events.
+      if (
+        mapped.type === 'workflow_log' &&
+        ++buf.pendingLogCount >= 2 * WORKFLOW_PENDING_LOG_CAP &&
+        2 * buf.pendingLogCount >= buf.pending.length
+      ) {
+        let toDrop = buf.pendingLogCount - WORKFLOW_PENDING_LOG_CAP
+        buf.pending = buf.pending.filter(
+          item => item.type !== 'workflow_log' || toDrop-- <= 0,
+        )
+        buf.pendingLogCount = WORKFLOW_PENDING_LOG_CAP
+      }
       schedule(runId)
     }
     // Terminal run: force flush so Desktop sees a last progress frame before

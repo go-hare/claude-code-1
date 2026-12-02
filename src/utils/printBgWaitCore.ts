@@ -37,6 +37,7 @@ export type PrintBgWaitTask = {
   kind?: string
   agentId?: string
   ambient?: boolean
+  startTime?: number
 }
 
 export type PrintBgWaitGateInput = {
@@ -326,4 +327,77 @@ export function canReportSessionIdleWithBgActivity({
     (hasActiveTeammates || hasRunningBgTasks || hasPendingNotification) &&
     reportRunning
   )
+}
+
+/**
+ * Official 2.1.333 (#324) `RO = 30000` — interval between stream-json
+ * `keep_alive` probes used to detect a disconnected SDK host while parked.
+ */
+export const PRINT_HOST_PROBE_INTERVAL_MS = 30_000
+
+/**
+ * Official 2.1.333 (#324) `Mqs` — host-gone detection is enabled whenever
+ * `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` is not `0` and the rollout flag
+ * (`tengu_lonely_heron`, default `true`) is enabled.
+ */
+export function isPrintHostGoneDetectionEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+  flagEnabled = true,
+): boolean {
+  return getPrintBgWaitCeilingMs(env) !== null && flagEnabled
+}
+
+/**
+ * Official 2.1.333 (#324) `se` — once the SDK host is gone (`hostGoneAt !== null`)
+ * and no teammates or subagents (or post-disconnect non-monitor tasks) are running,
+ * stop holding for background commands, monitors, and scheduled wakeups.
+ */
+export function shouldGiveUpForHostGone(opts: {
+  hostGoneAt: number | null
+  hasActiveTeammates: boolean
+  runningBackgroundTasks: readonly PrintBgWaitTask[]
+}): boolean {
+  const { hostGoneAt, hasActiveTeammates, runningBackgroundTasks } = opts
+  if (hostGoneAt === null || hasActiveTeammates) {
+    return false
+  }
+  return !runningBackgroundTasks.some(
+    task =>
+      isPrintBgWaitForeverTask(task) ||
+      task.agentId !== undefined ||
+      (!isArmedMonitorTask(task) &&
+        typeof task.startTime === 'number' &&
+        task.startTime > hostGoneAt),
+  )
+}
+
+/**
+ * Official 2.1.333 (#324) `fp` — throttled host probe that invokes `emitKeepAlive`
+ * at most once every `intervalMs` (default 30s) when `enabled` is true.
+ */
+export function createThrottledHostProbe(
+  emitKeepAlive: () => void,
+  enabled: boolean,
+  now: () => number = Date.now,
+  intervalMs: number = PRINT_HOST_PROBE_INTERVAL_MS,
+): () => boolean {
+  let lastSentAt = now()
+  return () => {
+    if (!enabled) return false
+    const current = now()
+    if (current - lastSentAt >= intervalMs) {
+      emitKeepAlive()
+      lastSentAt = current
+      return true
+    }
+    return false
+  }
+}
+
+/**
+ * Official 2.1.333 (#324) stderr notice when stopping background tasks because
+ * the host reading stdout is gone.
+ */
+export function formatPrintBgWaitHostGoneMessage(summary: string): string {
+  return `Nothing reads the output any more; stopping background tasks (${summary}). Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.\n`
 }

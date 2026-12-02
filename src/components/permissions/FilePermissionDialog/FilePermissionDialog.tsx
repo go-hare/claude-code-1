@@ -14,6 +14,7 @@ import { ShowInIDEPrompt } from '../../ShowInIDEPrompt.js';
 import { toTildePath } from '../dontAskAgainLabel.js';
 import { usePermissionRequestLogging } from '../hooks.js';
 import { PermissionDialog } from '../PermissionDialog.js';
+import { PermissionRuleExplanation } from '../PermissionRuleExplanation.js';
 import type { ToolUseConfirm } from '../types.js';
 import type { WorkerBadgeProps } from '../WorkerBadge.js';
 import type { IDEDiffSupport } from './ideDiffConfig.js';
@@ -24,6 +25,27 @@ import {
   OUTSIDE_READS_DIALOG_QUESTION,
   OUTSIDE_READS_DIALOG_TITLE,
 } from '../../../utils/permissions/outsideReads.js';
+
+/**
+ * Official 2.1.332 (#42) `bRs` (`chunk-0pn9a64z.js @20205`):
+ * show a PreToolUse hook's ask reason on terminal Read, Grep, Glob, Edit,
+ * and Write permission dialogs.
+ */
+export function shouldShowHookAskReasonOnFileDialog(
+  permissionResult: ToolUseConfirm['permissionResult'],
+  requestSource?: { type?: string },
+): boolean {
+  if (permissionResult.behavior !== 'ask') return false;
+  if (permissionResult.decisionReason?.type !== 'hook') return false;
+  if ('denialLimitFallback' in permissionResult && permissionResult.denialLimitFallback !== undefined) {
+    return false;
+  }
+  if ('inPlaceOfClassifier' in permissionResult && permissionResult.inPlaceOfClassifier === true) {
+    return false;
+  }
+  if (requestSource?.type === 'remote-agent') return false;
+  return true;
+}
 
 export type FilePermissionDialogProps<T extends ToolInput = ToolInput> = {
   // Required props from PermissionRequestProps
@@ -227,6 +249,7 @@ export function FilePermissionDialog<T extends ToolInput = ToolInput>({
   ) : null;
 
   const sandboxFenced = canSandboxFenceOutsideReads();
+  const showHookAskReason = shouldShowHookAskReasonOnFileDialog(toolUseConfirm.permissionResult);
 
   return (
     <>
@@ -236,6 +259,14 @@ export function FilePermissionDialog<T extends ToolInput = ToolInput>({
         innerPaddingX={0}
         workerBadge={workerBadge}
       >
+        {showHookAskReason && (
+          <Box paddingX={1}>
+            <PermissionRuleExplanation
+              permissionResult={toolUseConfirm.permissionResult}
+              toolType={operationType === 'read' ? 'read' : 'edit'}
+            />
+          </Box>
+        )}
         {symlinkWarning}
         {content}
         {offersBlockOutsideReads && (

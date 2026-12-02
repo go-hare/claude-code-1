@@ -119,7 +119,7 @@ export function AgentsSelectionChrome({
   return null;
 }
 
-export function SessionRow({
+export const SessionRow = React.memo(function SessionRow({
   session,
   isSelected,
   isOrigin,
@@ -215,8 +215,10 @@ export function SessionRow({
   } else {
     detail = fleetRowLogTailDetail({ state: session.daemonState, tempo: session.tempo }, session.lastMessage, logTail);
   }
-  // Strip any ANSI escape sequences from detail
-  detail = detail
+  // Strip any ANSI escape sequences from detail (Official 2.1.333 #231: cap
+  // prefix before regex scanning so huge session prompts never stall typing).
+  const detailSlice = detail.length > 512 ? detail.slice(0, 512) : detail;
+  detail = detailSlice
     .replace(
       // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping terminal escapes
       /\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][0-9A-B]|\x1b\[[0-9;]*m|\x1b[>?][0-9]*[a-z]/g,
@@ -355,4 +357,4 @@ export function SessionRow({
       {isRenaming && <Text>{' \u2588'}</Text>}
     </Box>
   );
-}
+});

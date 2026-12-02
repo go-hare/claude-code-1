@@ -399,6 +399,16 @@ export type HookInput =
       final: boolean
       delta: string
     })
+  // Official 2.1.332 #2 PreSkillShellCommand
+  | (HookInputBase & {
+      hook_event_name: 'PreSkillShellCommand'
+      tool_name: string
+      tool_input: { command: string }
+      tool_use_id: string
+      command_name: string
+      command_source?: string
+      invoked_by: 'user' | 'claude' | 'other'
+    })
 
 export type AsyncHookJSONOutput = {
   async: true
@@ -490,6 +500,13 @@ export type SyncHookJSONOutput = {
     | { hookEventName: 'WorktreeCreate'; worktreePath: string }
     // densable 2.1.222 MessageDisplay
     | { hookEventName: 'MessageDisplay'; displayContent?: string }
+    // Official 2.1.332 #2 PreSkillShellCommand
+    | {
+        hookEventName: 'PreSkillShellCommand'
+        permissionDecision?: 'allow' | 'deny' | 'ask' | 'defer'
+        permissionDecisionReason?: string
+        updatedInput?: Record<string, unknown>
+      }
 }
 
 export type HookJSONOutput = AsyncHookJSONOutput | SyncHookJSONOutput
@@ -562,6 +579,11 @@ export type MessageDisplayHookInput = HookInput & {
   final: boolean
   delta: string
 }
+/** Official 2.1.332 #2 PreSkillShellCommand */
+export type PreSkillShellCommandHookInput = Extract<
+  HookInput,
+  { hook_event_name: 'PreSkillShellCommand' }
+>
 
 // SDK Message types
 export type SDKMessage = { type: string; [key: string]: unknown }

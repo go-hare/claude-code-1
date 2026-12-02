@@ -3,6 +3,7 @@ import type { TaskStateBase } from 'src/Task.js'
 import { buildTool, type ToolDef, type ToolDeps } from 'src/Tool.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { isObserverAgentTask } from 'src/tasks/LocalAgentTask/LocalAgentTask.js'
+import { findRunningWorkflowAgent } from 'src/tasks/LocalWorkflowTask/workflowAgentLookup.js'
 import { isUnsettledTerminalKillLoop, stopTask } from 'src/tasks/stopTask.js'
 import { isParkedKeepaliveAgent } from 'src/utils/task/framework.js'
 import { lazySchema } from 'src/utils/lazySchema.js'
@@ -186,6 +187,11 @@ export const TaskStopTool = buildTool({
         const taskMap = deps.tasks()
         let task = taskMap?.[id] as TaskStateBase | undefined
         let resolvedId = id
+
+        // Official 2.1.334 (#152): allow stopping a single running workflow agent by ID.
+        if (!task && findRunningWorkflowAgent(id, taskMap)) {
+          return { result: true }
+        }
 
         // densable Elo: allow name/registry resolve in validate
         if (!task) {

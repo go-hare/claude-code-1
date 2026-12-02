@@ -977,6 +977,21 @@ export const MessageDisplayHookInputSchema = lazySchema(() =>
   ),
 )
 
+// Official 2.1.332 #2 PreSkillShellCommand — before a skill's inline shell command runs
+export const PreSkillShellCommandHookInputSchema = lazySchema(() =>
+  BaseHookInputSchema().and(
+    z.object({
+      hook_event_name: z.literal('PreSkillShellCommand'),
+      tool_name: z.string(),
+      tool_input: z.object({ command: z.string() }),
+      tool_use_id: z.string(),
+      command_name: z.string(),
+      command_source: z.string().optional(),
+      invoked_by: z.enum(['user', 'claude', 'other']),
+    }),
+  ),
+)
+
 export const EXIT_REASONS = [
   'clear',
   'resume',
@@ -1032,6 +1047,7 @@ export const HookInputSchema = lazySchema(() =>
     FileChangedHookInputSchema(),
     DirectoryAddedHookInputSchema(),
     MessageDisplayHookInputSchema(),
+    PreSkillShellCommandHookInputSchema(),
   ]),
 )
 
@@ -1218,6 +1234,16 @@ export const MessageDisplayHookSpecificOutputSchema = lazySchema(() =>
   }),
 )
 
+// Official 2.1.332 #2 PreSkillShellCommand hookSpecificOutput
+export const PreSkillShellCommandHookSpecificOutputSchema = lazySchema(() =>
+  z.object({
+    hookEventName: z.literal('PreSkillShellCommand'),
+    permissionDecision: z.enum(['allow', 'deny', 'ask', 'defer']).optional(),
+    permissionDecisionReason: z.string().optional(),
+    updatedInput: z.record(z.string(), z.unknown()).optional(),
+  }),
+)
+
 export const SyncHookJSONOutputSchema = lazySchema(() =>
   z.object({
     continue: z.boolean().optional(),
@@ -1256,6 +1282,7 @@ export const SyncHookJSONOutputSchema = lazySchema(() =>
         FileChangedHookSpecificOutputSchema(),
         WorktreeCreateHookSpecificOutputSchema(),
         MessageDisplayHookSpecificOutputSchema(),
+        PreSkillShellCommandHookSpecificOutputSchema(),
       ])
       .optional(),
   }),

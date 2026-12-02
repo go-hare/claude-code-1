@@ -146,6 +146,7 @@ type CodeModeOptInHostState = {
   stateVersion: number
   stateListeners: Set<() => void>
   primitiveToolsResolver: CodeModePrimitiveToolsResolver | null | undefined
+  replConversationResumed: boolean
 }
 
 const codeModeOptInHostSlot = new HostSlot<CodeModeOptInHostState>(() => ({
@@ -170,6 +171,7 @@ const codeModeOptInHostSlot = new HostSlot<CodeModeOptInHostState>(() => ({
   stateVersion: 0,
   stateListeners: new Set<() => void>(),
   primitiveToolsResolver: undefined,
+  replConversationResumed: false,
 }))
 
 function getOptInHostState(): CodeModeOptInHostState {
@@ -690,9 +692,8 @@ export function evaluateCodeModeEligibility(
   if (input.isComplianceRestricted) {
     return 'compliance'
   }
-  if (input.isOtelEnabled) {
-    return 'otel'
-  }
+  // Official 2.1.333 (#327): Code Mode is now available when OpenTelemetry
+  // tracing is on; inner tool calls emit their own OTEL spans.
   if (input.isModelSupported === false) {
     return 'model'
   }
@@ -873,8 +874,6 @@ export async function reviewCodeModeOptInAfterInit(
     refusal = 'credentials'
   } else if (input.isComplianceRestricted) {
     refusal = 'compliance'
-  } else if (input.isOtelEnabled) {
-    refusal = 'otel'
   } else if (input.isFirstPartyProvider === false) {
     refusal = 'provider'
   } else if (input.isModelSupported === false) {
@@ -1548,11 +1547,31 @@ export function codeModeChromeNotice(startedWithChrome = false): string {
 }
 
 /**
- * Official `Cfi` (`replStartedEmptyNote`): warning prepended when a fresh REPL
+ * Official `HTa` (`replStartedEmptyNote`): warning prepended when a fresh REPL
  * context is created mid-conversation (e.g. after resume or compaction).
  */
 export function replStartedEmptyNote(): string {
   return "⚠ This REPL context is new: variables, functions and timers from earlier scripts in this conversation don't exist in it, even those a compaction summary lists as still defined."
+}
+
+/**
+ * Official 2.1.332 (#87): mark whether the current conversation was resumed
+ * into a fresh REPL context so the first script tells Claude up front that
+ * earlier script variables, functions, and timers are gone.
+ */
+export function setReplConversationResumed(resumed: boolean): void {
+  getOptInHostState().replConversationResumed = resumed
+}
+
+export function isReplConversationResumed(): boolean {
+  return getOptInHostState().replConversationResumed
+}
+
+export function consumeReplConversationResumed(): boolean {
+  const hostState = getOptInHostState()
+  if (!hostState.replConversationResumed) return false
+  hostState.replConversationResumed = false
+  return true
 }
 
 /**
@@ -1641,6 +1660,7 @@ export function resetCodeModeOptInStateForTests(): void {
   hostState.asyncReplEnabledForTests = undefined
   hostState.optInReviewed = false
   hostState.signedInAccount = undefined
+  hostState.replConversationResumed = false
   notifyCodeModeStateChanged()
 }
 

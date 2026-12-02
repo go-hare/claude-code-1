@@ -1,14 +1,18 @@
 import {
+  appendFile,
   mkdir,
   readFile,
   readdir,
   rename,
   rm,
+  stat,
   writeFile,
 } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import type { JournalEntry, JournalStore } from '@claude-code/workflow-engine'
 import { getProjectRoot } from '../bootstrap/state.js'
 import { logForDebugging } from '../utils/debug.js'
+import { getErrnoCode } from '../utils/errors.js'
 import type { ProgressBus } from './progress/bus.js'
 import type { ProgressStore, RunProgress } from './progress/store.js'
 
@@ -31,6 +35,75 @@ const KEEP_MAX_RUNS = 50
  */
 export function getRunsDir(): string {
   return join(getProjectRoot(), '.claude', 'workflow-runs')
+}
+
+/**
+ * Official 2.1.334 `xo.followMove()` (#459): journal store that dynamically
+ * resolves `runsDirProvider()` and follows a run's journal path when the
+ * session moves to another folder or worktree (so a running workflow's
+ * progress continues to be saved instead of writing into a vanished path).
+ */
+export function createFollowMoveJournalStore(
+  runsDirProvider: () => string = getRunsDir,
+): JournalStore {
+  const pathByRunId = new Map<string, string>()
+
+  const currentPathFor = (runId: string): string =>
+    join(runsDirProvider(), runId, 'journal.jsonl')
+
+  const followMove = async (runId: string): Promise<string> => {
+    const current = currentPathFor(runId)
+    const tracked = pathByRunId.get(runId)
+    if (tracked === undefined) {
+      pathByRunId.set(runId, current)
+      return current
+    }
+    if (tracked !== current) {
+      const trackedGone = await stat(tracked).then(
+        () => false,
+        err => getErrnoCode(err) === 'ENOENT',
+      )
+      if (trackedGone) {
+        pathByRunId.set(runId, current)
+        return current
+      }
+    }
+    return tracked
+  }
+
+  return {
+    async read(runId): Promise<JournalEntry[]> {
+      const target = await followMove(runId)
+      const candidates =
+        target === currentPathFor(runId)
+          ? [target]
+          : [target, currentPathFor(runId)]
+      for (const candidate of candidates) {
+        try {
+          const raw = await readFile(candidate, 'utf-8')
+          pathByRunId.set(runId, candidate)
+          const entries = raw
+            .split('\n')
+            .filter(line => line.trim().length > 0)
+            .map(line => JSON.parse(line) as JournalEntry)
+          return entries.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0))
+        } catch {
+          // Try next candidate
+        }
+      }
+      return []
+    },
+    async append(runId, entry): Promise<void> {
+      const target = await followMove(runId)
+      await mkdir(dirname(target), { recursive: true })
+      await appendFile(target, JSON.stringify(entry) + '\n', 'utf-8')
+    },
+    async truncate(runId): Promise<void> {
+      const target = await followMove(runId)
+      pathByRunId.delete(runId)
+      await rm(dirname(target), { recursive: true, force: true })
+    },
+  }
 }
 
 type StateFile = {

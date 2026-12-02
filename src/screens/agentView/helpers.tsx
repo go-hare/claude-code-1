@@ -226,14 +226,67 @@ export function findPinnedSessionToAutoRelaunch(opts: {
 }
 
 // ---------------------------------------------------------------------------
-// Job label — official DC6 (jobLabel)
+// Job label — official DC6 (jobLabel) + 2.1.333 (#231) WeakMap cache `bl`
 // ---------------------------------------------------------------------------
+
+/** Official 2.1.333 (#231) `bl` — cache derived short label per job object so
+ * listed sessions with very long prompts don't re-scan on every keystroke. */
+const jobLabelCache = new WeakMap<BgJobState, { intent: string; label: string }>();
+
+/**
+ * Official 2.1.333 (#233) `jhn()` / `Ap()` — suppress continuous voice-recording
+ * cursor animation in screen reader mode or when `prefersReducedMotion` is set.
+ */
+export function shouldAnimateAgentViewVoiceCursor(opts: {
+  voiceState: string;
+  prefersReducedMotion?: boolean;
+  isScreenReaderActive?: boolean;
+}): boolean {
+  if (opts.prefersReducedMotion || opts.isScreenReaderActive) {
+    return false;
+  }
+  return opts.voiceState === 'recording';
+}
 
 export function computeJobLabel(job: BgJobState, currentSessionId?: string): string {
   if (job.name) return job.name.replace(CONTROL_CHAR_RE, '').replace(/\s+/g, ' ').trim();
 
-  const intent = (job.intent || '').replace(CONTROL_CHAR_RE, '').replace(/\s+/g, ' ').trim();
-  const words = intent.split(' ').filter(Boolean);
+  const rawIntent = job.intent || '';
+  const cached = jobLabelCache.get(job);
+  if (cached !== undefined && cached.intent === rawIntent) {
+    return cached.label;
+  }
+
+  // Extract up to 4 whitespace-delimited words without scanning megabytes of prompt text.
+  const words: string[] = [];
+  let current = '';
+  for (let i = 0; i < rawIntent.length; i++) {
+    const code = rawIntent.charCodeAt(i);
+    if (code <= 0x1f) {
+      if (code === 0x09 || code === 0x0a || code === 0x0b || code === 0x0c || code === 0x0d) {
+        if (current) {
+          words.push(current);
+          current = '';
+          if (words.length >= 4) break;
+        }
+      }
+      continue;
+    }
+    const ch = rawIntent[i]!;
+    if (ch === ' ' || /\s/.test(ch)) {
+      if (current) {
+        words.push(current);
+        current = '';
+        if (words.length >= 4) break;
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current && words.length < 4) {
+    words.push(current);
+  }
+
   if (words.length === 0) {
     if (currentSessionId && (job.sessionId === currentSessionId || job.resumeSessionId === currentSessionId)) {
       return 'current session';
@@ -244,8 +297,9 @@ export function computeJobLabel(job: BgJobState, currentSessionId?: string): str
 
   const maxLen = 25;
   const short = words.length > 3 ? `${words.slice(0, 3).join(' ')}\u2026` : words.join(' ');
-  if (short.length <= maxLen) return short;
-  return `${short.slice(0, maxLen - 1)}\u2026`;
+  const label = short.length <= maxLen ? short : `${short.slice(0, maxLen - 1)}\u2026`;
+  jobLabelCache.set(job, { intent: rawIntent, label });
+  return label;
 }
 
 // ---------------------------------------------------------------------------

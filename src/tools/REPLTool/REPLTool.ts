@@ -42,6 +42,7 @@ export type REPLMediaBlock =
 type REPLOutput = {
   result: string
   tool_calls: number
+  error?: string
   media?: REPLMediaBlock[]
   plainErrorLine?: { text: string; replaces: string }
 }
@@ -115,15 +116,38 @@ The REPL runs in a VM context with tool APIs available as functions. Results fro
   },
 
   mapToolResultToToolResultBlockParam(
-    content: REPLOutput,
+    content: REPLOutput | string,
     toolUseID: string,
   ): ToolResultBlockParam {
+    // Official 2.1.334 (#469): handle mod-rewritten string or partial object
+    // tool results without dropping a script's error or rendering empty rows.
+    if (typeof content === 'string') {
+      return {
+        tool_use_id: toolUseID,
+        type: 'tool_result',
+        content,
+      }
+    }
+    const baseText =
+      typeof content.result === 'string' && content.result.length > 0
+        ? content.result
+        : typeof content.error === 'string' && content.error.length > 0
+          ? `Error: ${content.error}`
+          : ''
+    const combinedText =
+      typeof content.error === 'string' &&
+      content.error.length > 0 &&
+      typeof content.result === 'string' &&
+      content.result.length > 0 &&
+      !content.result.includes(content.error)
+        ? `${content.result}\nError: ${content.error}`
+        : baseText
     if (Array.isArray(content.media) && content.media.length > 0) {
       return {
         tool_use_id: toolUseID,
         type: 'tool_result',
         content: [
-          { type: 'text', text: content.result },
+          { type: 'text', text: combinedText },
           ...(content.media as unknown as Array<{
             type: 'image'
             source: {
@@ -142,7 +166,7 @@ The REPL runs in a VM context with tool APIs available as functions. Results fro
     return {
       tool_use_id: toolUseID,
       type: 'tool_result',
-      content: content.result,
+      content: combinedText,
     }
   },
 

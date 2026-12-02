@@ -310,7 +310,29 @@ export function useReplCancelAndQueue(params: {
     )
     setLastTurnStopTime(Date.now())
     if (isCodeModeEnabled() && (isLoading || turnController.abortController)) {
-      codeModeInterruptedByEscRef.current = true
+      // Official 2.1.332 (#60): if the user typed a prompt message during a
+      // running command and presses Esc before Claude replies, let that
+      // queued message survive cancellation (`waitsOutStop: true`) and start
+      // a new turn (which a second Esc will then stop).
+      const queuedPrompts = messageQueue
+        .getCommands()
+        .filter(
+          cmd =>
+            cmd.mode === 'prompt' &&
+            cmd.isMeta !== true &&
+            cmd.waitsOutStop !== true &&
+            typeof cmd.value === 'string' &&
+            cmd.value.trim().length > 0 &&
+            !cmd.value.trim().startsWith('/'),
+        )
+      if (queuedPrompts.length > 0) {
+        for (const cmd of queuedPrompts) {
+          cmd.waitsOutStop = true
+        }
+        codeModeInterruptedByEscRef.current = false
+      } else {
+        codeModeInterruptedByEscRef.current = true
+      }
     }
 
     try {
@@ -442,6 +464,17 @@ export function useReplCancelAndQueue(params: {
   }
 
   const handleQueuedCommandOnCancel = useCallback(() => {
+    // Official 2.1.332 (#60): if a queued Code Mode prompt was just marked
+    // `waitsOutStop: true` by the first Esc, leave it in the queue so it
+    // starts a new turn instead of popping it back into the editor unanswered.
+    if (
+      isCodeModeEnabled() &&
+      messageQueue
+        .getCommands()
+        .some(cmd => cmd.mode === 'prompt' && cmd.waitsOutStop === true)
+    ) {
+      return
+    }
     const result = submitController.popAllEditable(inputValueRef.current, 0)
     if (!result) return
     setInputValue(result.text)
@@ -514,7 +547,8 @@ export function useReplCancelAndQueue(params: {
 
   const executeQueuedInput = useCallback(
     async (queuedCmds: QueuedCommand[]) => {
-      if (queuedCmds.some(cmd => cmd.mode === 'poll-event')) {
+      const hasPollEvent = queuedCmds.some(cmd => cmd.mode === 'poll-event')
+      if (hasPollEvent) {
         setAppState(prev => {
           const guarded = applyPollEventDeliveryGuard(
             prev.toolPermissionContext,
@@ -527,6 +561,21 @@ export function useReplCancelAndQueue(params: {
             ? prev
             : { ...prev, toolPermissionContext: nextCtx }
         })
+      } else {
+        // Official 2.1.332 (#63): clear any stale `pollEventDeliveryGuard`
+        // left over from a background script's poll-event BEFORE running a
+        // typed user slash command so its inline `!cmd` shell expansions run.
+        setAppState(prev =>
+          prev.toolPermissionContext.pollEventDeliveryGuard !== true
+            ? prev
+            : {
+                ...prev,
+                toolPermissionContext: {
+                  ...prev.toolPermissionContext,
+                  pollEventDeliveryGuard: undefined,
+                },
+              },
+        )
       }
       const isLoopBatch = queuedCmds.some(
         cmd => cmd.wakeupSource === 'loop_wakeup',
@@ -575,6 +624,22 @@ export function useReplCancelAndQueue(params: {
           restoreHandedBackPrompt,
         })
       } finally {
+        if (hasPollEvent) {
+          // Official 2.1.332 (#63): do not leave `pollEventDeliveryGuard` set
+          // after a poll-event batch finishes, or a subsequent typed slash
+          // command's inline shell commands will be blocked.
+          setAppState(prev =>
+            prev.toolPermissionContext.pollEventDeliveryGuard !== true
+              ? prev
+              : {
+                  ...prev,
+                  toolPermissionContext: {
+                    ...prev.toolPermissionContext,
+                    pollEventDeliveryGuard: undefined,
+                  },
+                },
+          )
+        }
         if (isScheduledBatch) {
           activeScheduledTurnRef.current = prevScheduledTurn
         }
@@ -633,6 +698,20 @@ export function useReplCancelAndQueue(params: {
             ? prev
             : { ...prev, toolPermissionContext: nextCtx }
         })
+      } else {
+        // Official 2.1.332 (#63): clear any stale `pollEventDeliveryGuard`
+        // before running a directly typed prompt or slash command.
+        setAppState(prev =>
+          prev.toolPermissionContext.pollEventDeliveryGuard !== true
+            ? prev
+            : {
+                ...prev,
+                toolPermissionContext: {
+                  ...prev.toolPermissionContext,
+                  pollEventDeliveryGuard: undefined,
+                },
+              },
+        )
       }
       return submitController.handleIncomingPrompt(
         input,

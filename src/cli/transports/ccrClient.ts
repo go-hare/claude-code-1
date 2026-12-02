@@ -697,6 +697,53 @@ export function trimmedToolResult(
   return trimMcpImageToolResult(mediaTrimmed, message, trim)
 }
 
+export type CcrConflictReason =
+  | 'superseded_by_worker'
+  | 'epoch_stale'
+  | 'session_not_active'
+  | 'organization_moved_away'
+
+function normalizeCcrConflictReason(
+  raw: unknown,
+): CcrConflictReason | undefined {
+  switch (raw) {
+    case 'superseded_by_worker':
+    case 'epoch_stale':
+    case 'session_not_active':
+    case 'organization_moved_away':
+      return raw
+    default:
+      return undefined
+  }
+}
+
+/**
+ * Official 2.1.334 (#539 `Pt`): parse conflict reason from `x-ccr-conflict-reason`
+ * header or 409 JSON error body so `session_not_active` (archived cloud session)
+ * routes through gracefulShutdownSync and executes SessionEnd hooks.
+ */
+export function parseCcrConflictReason(
+  headerValue: unknown,
+  bodyData: unknown,
+): CcrConflictReason | undefined {
+  const fromHeader = normalizeCcrConflictReason(
+    Array.isArray(headerValue) ? headerValue[0] : headerValue,
+  )
+  if (fromHeader !== undefined) return fromHeader
+  if (bodyData && typeof bodyData === 'object') {
+    const rec = bodyData as {
+      reason?: unknown
+      error?: { reason?: unknown; type?: unknown }
+    }
+    return (
+      normalizeCcrConflictReason(rec.error?.reason ?? rec.reason) ??
+      normalizeCcrConflictReason(rec.error?.type)
+    )
+  }
+  return undefined
+}
+
+/** Official 2.1.334 (#539): keep existing class declaration below. */
 export class CCRClient {
   private workerEpoch = 0
   private readonly heartbeatIntervalMs: number
@@ -745,15 +792,14 @@ export class CCRClient {
    */
   onInternalBatchAcked?: (batch: WorkerEvent[]) => void | Promise<void>
 
+  /** Official 2.1.334 (#539): true when server refused the session as archived/inactive. */
+  public sessionRefused = false
+
   /**
    * Called when the server returns 409 (a newer worker epoch superseded ours).
-   * Default: process.exit(1) — correct for spawn-mode children where the
-   * parent bridge re-spawns. In-process callers (replBridge) MUST override
-   * this to close gracefully instead; exit would kill the user's REPL.
-   */
-  /**
-   * densable onEpochMismatch(reason) — request-path terminal condition.
-   * reason feeds gzp → close code (epoch_conflict→4090, token_expired→4094…).
+   * Default: when reason === 'session_not_active' (archived cloud session, #539),
+   * trigger gracefulShutdownSync(1, 'other') so SessionEnd hooks still run;
+   * otherwise process.exit(1).
    */
   private readonly onEpochMismatch: (reason?: string) => never
 
@@ -788,7 +834,18 @@ export class CCRClient {
   ) {
     this.onEpochMismatch =
       opts?.onEpochMismatch ??
-      ((_reason?: string) => {
+      ((reason?: string) => {
+        if (reason === 'session_not_active') {
+          this.sessionRefused = true
+          // Lazy require to avoid circular import between transport and shutdown
+          // eslint-disable-next-line @typescript-eslint/no-require-imports
+          const { gracefulShutdownSync } =
+            require('../../utils/gracefulShutdown.js') as typeof import('../../utils/gracefulShutdown.js')
+          gracefulShutdownSync(1, 'other')
+          throw new Error(
+            'CCR refused the session; this process is shutting down',
+          )
+        }
         // eslint-disable-next-line custom-rules/no-process-exit
         process.exit(1)
       })
@@ -1279,7 +1336,11 @@ export class CCRClient {
         if (softFailOn409) {
           return { ok: false, status: 409, data: response.data }
         }
-        this.handleEpochMismatch()
+        const conflictReason = parseCcrConflictReason(
+          response.headers?.['x-ccr-conflict-reason'],
+          response.data,
+        )
+        this.handleEpochMismatch(conflictReason)
       }
       if (response.status === 401 || response.status === 403) {
         // A 401 with an expired JWT is deterministic — no retry will
@@ -1423,15 +1484,24 @@ export class CCRClient {
    * densable 2.1.218 #36: always stopHeartbeat first so a late in-flight
    * response cannot reschedule another POST after we're superseded.
    */
-  private handleEpochMismatch(): never {
+  private handleEpochMismatch(conflictReason?: CcrConflictReason): never {
     this.closed = true
     this.stopHeartbeat()
-    logForDebugging('CCRClient: Epoch mismatch (409), shutting down', {
-      level: 'error',
-    })
-    logForDiagnosticsNoPII('error', 'cli_worker_epoch_mismatch')
-    // densable gzp epoch_conflict → 4090 (Ls epoch_stale branch needs cause)
-    this.onEpochMismatch('epoch_conflict')
+    const reason = conflictReason ?? 'epoch_conflict'
+    const diagEvent =
+      conflictReason === 'epoch_stale'
+        ? 'cli_worker_epoch_stale'
+        : conflictReason === 'session_not_active'
+          ? 'cli_worker_session_not_active'
+          : conflictReason === 'organization_moved_away'
+            ? 'cli_worker_organization_moved_away'
+            : 'cli_worker_epoch_mismatch'
+    logForDebugging(
+      `CCRClient: Epoch mismatch (409) reason=${reason}, shutting down`,
+      { level: 'error' },
+    )
+    logForDiagnosticsNoPII('error', diagEvent, { reason })
+    this.onEpochMismatch(reason)
   }
 
   /** Start periodic heartbeat. densable: no-op if already closed. */
@@ -1897,7 +1967,11 @@ export class CCRClient {
         return response.data
       }
       if (response.status === 409) {
-        this.handleEpochMismatch()
+        const conflictReason = parseCcrConflictReason(
+          response.headers?.['x-ccr-conflict-reason'],
+          response.data,
+        )
+        this.handleEpochMismatch(conflictReason)
       }
 
       let errType: string | undefined

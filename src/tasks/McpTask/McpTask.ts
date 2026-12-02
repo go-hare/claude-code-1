@@ -37,6 +37,9 @@ export type McpTaskState = TaskStateBase & {
   sidecarSessionId?: string
   sidecarProjectDir?: string
   sidecarWrite?: Promise<unknown>
+  /** Official 2.1.333 (#252): transport fingerprint & caller agentId for bg checkpoint handoff. */
+  transportFingerprint?: string
+  calledByAgentId?: string
   sep2663Cancel?: () => void
   onWorkerWakeOutcome?: (outcome: { kind: string }) => void
   endingGoesTo?: (kind: string) => void

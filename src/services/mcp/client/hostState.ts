@@ -115,11 +115,18 @@ function createConnectToServerMemo() {
   return fn
 }
 
+function getMcpClientFetchCacheKey(client: MCPServerConnection): string {
+  // Official 2.1.333 (#211): key tool/resource/command caches by server name
+  // + config so a subagent's own MCP server never collides with another MCP
+  // server that shares the same name.
+  return getServerCacheKey(client.name, client.config)
+}
+
 function createFetchToolsMemo() {
   return memoizeWithLRU(
     (client: MCPServerConnection) =>
       getRegisteredMcpClientImpls().fetchToolsForClientImpl(client),
-    (client: MCPServerConnection) => client.name,
+    getMcpClientFetchCacheKey,
     MCP_FETCH_CACHE_SIZE,
   )
 }
@@ -128,7 +135,7 @@ function createFetchResourcesMemo() {
   return memoizeWithLRU(
     (client: MCPServerConnection) =>
       getRegisteredMcpClientImpls().fetchResourcesForClientImpl(client),
-    (client: MCPServerConnection) => client.name,
+    getMcpClientFetchCacheKey,
     MCP_FETCH_CACHE_SIZE,
   )
 }
@@ -137,7 +144,7 @@ function createFetchCommandsMemo() {
   return memoizeWithLRU(
     (client: MCPServerConnection) =>
       getRegisteredMcpClientImpls().fetchCommandsForClientImpl(client),
-    (client: MCPServerConnection) => client.name,
+    getMcpClientFetchCacheKey,
     MCP_FETCH_CACHE_SIZE,
   )
 }
@@ -390,10 +397,14 @@ async function settleMemoizedConnection(
 function evictMcpMemoCaches(key: string, name?: string): void {
   connectToServer.cache.delete(key)
   const serverName = name ?? key.slice(0, Math.max(0, key.lastIndexOf('-')))
+  fetchToolsForClient.cache.delete(key)
   fetchToolsForClient.cache.delete(serverName)
+  fetchResourcesForClient.cache.delete(key)
   fetchResourcesForClient.cache.delete(serverName)
+  fetchCommandsForClient.cache.delete(key)
   fetchCommandsForClient.cache.delete(serverName)
   if (feature('MCP_SKILLS')) {
+    fetchMcpSkillsForClient!.cache.delete(key)
     fetchMcpSkillsForClient!.cache.delete(serverName)
   }
 }

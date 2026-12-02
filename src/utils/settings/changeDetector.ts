@@ -52,8 +52,13 @@ import {
   setMdmSettingsCache,
 } from './mdm/settings.js'
 import {
+  clearConfigChangeGate,
   getSettingsFilePathForSource,
   getSettingsWithErrors,
+  markSettingsFileHookBlocked,
+  setConfigChangeGate,
+  settleSettingsFileHookBlocked,
+  type SettingsConfigChangeGate,
 } from './settings.js'
 import type { ValidationError } from './validation.js'
 import {
@@ -1320,8 +1325,23 @@ export async function ensureProjectWatchedForCurrentHost(): Promise<void> {
   }
 }
 
+const runConfigChangeGate: SettingsConfigChangeGate = async (
+  source,
+  filePath,
+) => {
+  const runId = markSettingsFileHookBlocked(filePath, true)
+  const results = await executeConfigChangeHooks(
+    settingSourceToConfigChangeSource(source),
+    filePath,
+  )
+  const blocked = hasBlockingResult(results)
+  settleSettingsFileHookBlocked(filePath, runId, blocked)
+  return blocked
+}
+
 export async function initialize(): Promise<void> {
   if (isDisklessActive() || getIsRemoteMode() || disposed) return
+  setConfigChangeGate(runConfigChangeGate)
   if (initialized) {
     await ensureProjectWatchedForCurrentHost()
     return
@@ -1384,6 +1404,7 @@ export async function rehome(): Promise<void> {
 
 export async function dispose(): Promise<void> {
   disposed = true
+  clearConfigChangeGate(runConfigChangeGate)
   lifecycleGeneration++
   watchGeneration++
   unregisterCleanup?.()
@@ -1729,12 +1750,19 @@ function applyExternalChange(source: SettingSource, path: string): void {
     const isolatedSessions = collectLiveIsolatedSubscribedSessions()
     for (const [host, session] of isolatedSessions) {
       if (!doesSessionMatchPath(session, source, normalizedPath)) continue
+      const runId = runWithSession(session, () =>
+        markSettingsFileHookBlocked(path, true),
+      )
       void runWithSession(session, () =>
         executeConfigChangeHooks(configChangeSource, path),
       )
         .then(results => {
+          const blocked = hasBlockingResult(results)
+          runWithSession(session, () =>
+            settleSettingsFileHookBlocked(path, runId, blocked),
+          )
           if (disposed || lifecycle !== lifecycleGeneration) return
-          if (hasBlockingResult(results)) {
+          if (blocked) {
             logForDebugging(`ConfigChange hook blocked change to ${path}`)
             return
           }
@@ -1772,12 +1800,19 @@ function applyExternalChange(source: SettingSource, path: string): void {
       sub => sub.sessionRef === undefined,
     )
     if (defaultMatches || hasGlobalSubscribers) {
+      const runId = exitSessionContext(() =>
+        markSettingsFileHookBlocked(path, true),
+      )
       void exitSessionContext(() =>
         executeConfigChangeHooks(configChangeSource, path),
       )
         .then(results => {
+          const blocked = hasBlockingResult(results)
+          exitSessionContext(() =>
+            settleSettingsFileHookBlocked(path, runId, blocked),
+          )
           if (disposed || lifecycle !== lifecycleGeneration) return
-          if (hasBlockingResult(results)) {
+          if (blocked) {
             logForDebugging(`ConfigChange hook blocked change to ${path}`)
             return
           }
@@ -1810,10 +1845,13 @@ function applyExternalChange(source: SettingSource, path: string): void {
     return
   }
 
+  const runId = markSettingsFileHookBlocked(path, true)
   void executeConfigChangeHooks(configChangeSource, path)
     .then(results => {
+      const blocked = hasBlockingResult(results)
+      settleSettingsFileHookBlocked(path, runId, blocked)
       if (disposed || lifecycle !== lifecycleGeneration) return
-      if (hasBlockingResult(results)) {
+      if (blocked) {
         logForDebugging(`ConfigChange hook blocked change to ${path}`)
         return
       }

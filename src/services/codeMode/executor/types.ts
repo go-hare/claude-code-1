@@ -152,7 +152,17 @@ export type ExecuteCodeModeScriptOptions = {
   /** Optional list of all available tool names to expose as PascalCase globals inside the VM. */
   availableToolNames?: readonly string[]
   /** Optional tool metadata for `searchTools()` and `describeTool()` helpers inside the VM. */
-  toolDescriptors?: ReadonlyArray<{ name: string; description: string }>
+  toolDescriptors?: ReadonlyArray<{
+    name: string
+    description: string
+    isMcp?: boolean
+  }>
+  /** Official 2.1.332 (#87): true when this eval is the first script in a fresh resumed REPL context. */
+  startedEmpty?: boolean
+  /** Official 2.1.332 (#61): true when running headless (`claude -p` / Agent SDK). */
+  headless?: boolean
+  /** Official 2.1.333 (#282): max characters kept for a single large MCP result in memory. */
+  largeMcpResultCapChars?: number
   /** Official 2.1.328: eval ID for `self.running()` self-identification inside the VM. */
   evalId?: number
   /** Official 2.1.331: optional overrides for REPL host-call DoS & input validation limits. */
@@ -192,10 +202,18 @@ export type CodeModeResumePlan = {
    * run scripts in the background in auto/bypass-permissions mode.
    */
   autoBackgroundEligible?: boolean
+  /**
+   * Official 2.1.332 #87 (`HTa`): notice telling Claude up front on resume
+   * that variables, functions, and timers from earlier scripts are gone.
+   */
+  startedEmptyNote?: string
 }
 
 export type ResumedTranscriptMessageLike = {
   type?: string
+  isVirtual?: boolean
+  toolUseResult?: unknown
+  timestamp?: string
   message?: {
     role?: string
     content?: unknown
@@ -321,7 +339,11 @@ export type CodeModeEvalBinding = {
   timers: Set<number>
   allowedTools: ReadonlySet<string> | undefined
   exposedTools: string[]
-  toolDescriptors: ReadonlyArray<{ name: string; description: string }>
+  toolDescriptors: ReadonlyArray<{
+    name: string
+    description: string
+    isMcp?: boolean
+  }>
   evalsAccess: ReplEvalAccess
   dosLimits: ResolvedReplDosLimits
   turnCallBudget: ReplTurnCallBudget

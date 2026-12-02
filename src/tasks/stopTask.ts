@@ -38,6 +38,11 @@ import {
   markAgentsNotified,
   type LocalAgentTaskState,
 } from './LocalAgentTask/LocalAgentTask.js'
+import {
+  extractAbortReasonMessage,
+  findRunningWorkflowAgent,
+  stopSingleWorkflowAgent,
+} from './LocalWorkflowTask/workflowAgentLookup.js'
 import { isLocalShellTask } from './LocalShellTask/guards.js'
 import {
   formatTaskNotFoundMessage,
@@ -249,6 +254,45 @@ export async function stopTask(
   let resolvedId = taskId
   let task = appState.tasks?.[taskId] as TaskStateBase | undefined
   let suggestion: string | undefined
+
+  // Official 2.1.334 `WHo` (#152): stop a single running workflow agent while
+  // the workflow and its other agents continue.
+  const workflowAgent = task
+    ? undefined
+    : findRunningWorkflowAgent(taskId, appState.tasks)
+  if (workflowAgent) {
+    const { agentId, controller, label, workflow } = workflowAgent
+    if (callerAgentId !== undefined) {
+      throw new StopTaskError(
+        `The main session or the user can stop workflow agent ${agentId}; agent ${callerAgentId} cannot stop it.`,
+        'not_owner',
+      )
+    }
+    if (workflow.withholdScriptFromSdkEvents) {
+      throw new StopTaskError(
+        `Workflow agent ${agentId} cannot be stopped alone. Stop the whole run with task ID ${workflow.id}.`,
+        'unsupported_type',
+      )
+    }
+    stopSingleWorkflowAgent(
+      workflow.id,
+      agentId,
+      setAppState,
+      source ?? 'model',
+    )
+    if (extractAbortReasonMessage(controller.signal.reason) !== 'user-skip') {
+      throw new StopTaskError(
+        `Workflow agent ${agentId} is already ending. If the workflow retries it, the retry has a new ID.`,
+        'not_running',
+      )
+    }
+    return {
+      taskId: agentId,
+      taskType: 'workflow_agent',
+      command: label ?? agentId,
+      note: `is being stopped. Workflow ${workflow.id} keeps running, and its script gets null for this agent.`,
+    }
+  }
 
   // densable Elo: exact miss → name/registry/fuzzy
   if (!task) {

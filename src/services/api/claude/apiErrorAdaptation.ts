@@ -1,4 +1,17 @@
 import { APIError } from '@anthropic-ai/sdk/error'
+import {
+  clearRejectedMediaBlocksForTests,
+  computeMediaBlockFingerprint,
+  isRejectedMediaBlock,
+  recordRejectedMediaBlock,
+} from './rejectedMediaRegistry.js'
+
+export {
+  clearRejectedMediaBlocksForTests,
+  computeMediaBlockFingerprint,
+  isRejectedMediaBlock,
+  recordRejectedMediaBlock,
+}
 import type { BetaMessageStreamParams } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { markEffortUnsupported } from 'src/bootstrap/state.js'
 import {
@@ -98,6 +111,77 @@ import {
  * Excludes `CONTEXT_1M_BETA_HEADER` (handled by `decideContext1mBetaRetry`)
  * and `EFFORT_BETA_HEADER` (handled by `leavesEffortSupportAlone` / `markEffortUnsupported`).
  */
+/**
+ * Strip the most recent matching image or document block (including inside
+ * Code Mode `tool_result.content` arrays) when the API rejects an image/PDF
+ * without giving a specific `messages.N.content.M` index (#470).
+ */
+export function stripLatestRejectedMediaBlock(
+  messages: readonly NormalizedApiMessage[],
+  kind: 'image' | 'document' | 'both',
+): { messages: NormalizedApiMessage[]; removed: boolean } {
+  const matchesKind = (block: unknown): boolean => {
+    if (!block || typeof block !== 'object') return false
+    const t = (block as { type?: unknown }).type
+    if (kind === 'both') return t === 'image' || t === 'document'
+    return t === kind
+  }
+  const placeholder = (block: unknown) => {
+    const t = (block as { type?: string }).type
+    return {
+      type: 'text' as const,
+      text: `[${t === 'document' ? 'PDF document' : 'Image'} omitted: rejected by API]`,
+    }
+  }
+
+  for (let mi = messages.length - 1; mi >= 0; mi--) {
+    const msg = messages[mi]
+    if (!msg || typeof msg !== 'object' || !('content' in msg)) continue
+    const content = msg.content
+    if (!Array.isArray(content)) continue
+
+    for (let ci = content.length - 1; ci >= 0; ci--) {
+      const block = content[ci]
+      if (matchesKind(block)) {
+        recordRejectedMediaBlock(block)
+        const nextContent = [...content]
+        nextContent[ci] = placeholder(block)
+        const nextMessages = [...messages]
+        nextMessages[mi] = {
+          ...msg,
+          content: nextContent,
+        } as NormalizedApiMessage
+        return { messages: nextMessages, removed: true }
+      }
+      if (
+        block &&
+        typeof block === 'object' &&
+        (block as { type?: unknown }).type === 'tool_result' &&
+        Array.isArray((block as { content?: unknown }).content)
+      ) {
+        const trContent = (block as { content: unknown[] }).content
+        for (let ni = trContent.length - 1; ni >= 0; ni--) {
+          const nested = trContent[ni]
+          if (matchesKind(nested)) {
+            recordRejectedMediaBlock(nested)
+            const nextTrContent = [...trContent]
+            nextTrContent[ni] = placeholder(nested)
+            const nextContent = [...content]
+            nextContent[ci] = { ...block, content: nextTrContent }
+            const nextMessages = [...messages]
+            nextMessages[mi] = {
+              ...msg,
+              content: nextContent,
+            } as NormalizedApiMessage
+            return { messages: nextMessages, removed: true }
+          }
+        }
+      }
+    }
+  }
+  return { messages: [...messages], removed: false }
+}
+
 const STICKY_REJECTABLE_BETAS = new Set<string>(
   [
     PROMPT_CACHING_SCOPE_BETA_HEADER,
@@ -530,7 +614,44 @@ export function createApiErrorAdapter(deps: {
           error.message,
         )
         if (stripped.removed) {
+          // Official 2.1.334 (#470): record the rejected block's fingerprint
+          // and also keep `midConvFallback` in sync so the rejected image/PDF
+          // is never sent again on fallback or subsequent turns.
+          const targetMsg = state.messagesForAPI[mediaLoc.messageIdx] as
+            | { content?: unknown[] }
+            | undefined
+          const targetBlock = Array.isArray(targetMsg?.content)
+            ? targetMsg.content[mediaLoc.contentIdx]
+            : undefined
+          if (
+            effectiveNestedIdx !== undefined &&
+            targetBlock &&
+            typeof targetBlock === 'object' &&
+            Array.isArray((targetBlock as { content?: unknown[] }).content)
+          ) {
+            recordRejectedMediaBlock(
+              (targetBlock as { content: unknown[] }).content[
+                effectiveNestedIdx
+              ],
+            )
+          } else {
+            recordRejectedMediaBlock(targetBlock)
+          }
           state.messagesForAPI = stripped.messages as NormalizedApiMessage[]
+          if (state.midConvFallback) {
+            const prevFallback = state.midConvFallback
+            state.midConvFallback = () =>
+              stripTargetedMediaBlock(
+                prevFallback() as Message[],
+                {
+                  messageIdx: mediaLoc.messageIdx!,
+                  contentIdx: mediaLoc.contentIdx!,
+                  nestedContentIdx: effectiveNestedIdx,
+                  kind: mediaLoc.kind,
+                },
+                error.message,
+              ).messages as NormalizedApiMessage[]
+          }
           if (effectiveNestedIdx !== undefined) {
             state.targetedMediaStripCounts.set(pairKey, priorNestedCount + 1)
           }
@@ -543,6 +664,39 @@ export function createApiErrorAdapter(deps: {
             { level: 'warn' },
           )
           return `retry:targeted-media:${locDesc}`
+        }
+      } else if (
+        mediaLoc?.kind === 'image' ||
+        mediaLoc?.kind === 'document' ||
+        /could not process (?:image|pdf)/i.test(error.message)
+      ) {
+        // Official 2.1.334 (#470): when the API rejects an image or PDF
+        // (e.g. inside a Code Mode REPL tool_result) without specifying a
+        // message/content index, strip the latest matching media block and
+        // record its fingerprint so it is not sent again.
+        const fallbackKind =
+          mediaLoc?.kind === 'document' || /pdf/i.test(error.message)
+            ? 'document'
+            : mediaLoc?.kind === 'image' || /image/i.test(error.message)
+              ? 'image'
+              : 'both'
+        const stripped = stripLatestRejectedMediaBlock(
+          state.messagesForAPI,
+          fallbackKind,
+        )
+        if (stripped.removed) {
+          state.messagesForAPI = stripped.messages
+          if (state.midConvFallback) {
+            const prevFallback = state.midConvFallback
+            state.midConvFallback = () =>
+              stripLatestRejectedMediaBlock(prevFallback(), fallbackKind)
+                .messages
+          }
+          logForDebugging(
+            `[media-strip] Removed latest rejected ${fallbackKind} block and retrying`,
+            { level: 'warn' },
+          )
+          return `retry:latest-media:${fallbackKind}`
         }
       }
     }

@@ -82,6 +82,13 @@ export type LocalWorkflowTaskState = TaskStateBase & {
   agentId?: AgentId
   /** Abort controller for cancellation. */
   abortController?: AbortController
+  /**
+   * Official 2.1.334 (#152): live per-agent AbortControllers keyed by agent ID
+   * so TaskStop can stop one running workflow agent while the others continue.
+   */
+  agentControllers?: Map<string, AbortController>
+  /** Official 2.1.334: true when this workflow hides its script from SDK events. */
+  withholdScriptFromSdkEvents?: boolean
   /** densable `evictAfter` (`u+gx` @195578800) — terminal panel grace deadline. */
   evictAfter?: number
   /**
@@ -144,6 +151,7 @@ export function registerLocalWorkflowTask(
     workflowRunId: opts.workflowRunId,
     agentId: opts.agentId,
     abortController: opts.abortController,
+    agentControllers: new Map(),
   }
   registerTask(task, setAppState)
   // densable: if (u && !Ce()) YP(u, `workflow:${t}`, taskRegistry)
@@ -874,6 +882,14 @@ export function reconcileWorkflowRateLimitWaitOnEvent(opts: {
 
   return { anyHeld, shouldAnnounceHeld, resumedTaskIds }
 }
+
+export {
+  extractAbortReasonMessage,
+  findRunningWorkflowAgent,
+  listRunningWorkflowAgents,
+  type RunningWorkflowAgentRef,
+  stopSingleWorkflowAgent,
+} from './workflowAgentLookup.js'
 
 export const LocalWorkflowTask: Task = {
   name: 'LocalWorkflowTask',

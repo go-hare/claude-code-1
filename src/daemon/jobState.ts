@@ -220,6 +220,60 @@ export function writeBgJobState(short: string, state: BgJobState): void {
   writeFileSync(join(dir, 'state.json'), jsonStringify(state), 'utf-8')
 }
 
+/**
+ * Official 2.1.334 (#523) `kie` (`ct.run("own-state.json", fn)`): serialize
+ * async read-modify-write operations on a background session's `state.json`
+ * so saving a `suggestedReply` cannot interleave with answering a question
+ * and overwrite `tempo: 'active'` back to `tempo: 'blocked'` ("needs input").
+ */
+const ownJobStateQueues = new Map<string, Promise<unknown>>()
+
+export function withOwnJobStateLock<T>(
+  short: string,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  const key = short || 'own-state.json'
+  const prev = ownJobStateQueues.get(key) ?? Promise.resolve()
+  const next = prev.catch(() => undefined).then(() => fn())
+  const settled = next.finally(() => {
+    if (ownJobStateQueues.get(key) === settled) {
+      ownJobStateQueues.delete(key)
+    }
+  })
+  ownJobStateQueues.set(key, settled)
+  return next
+}
+
+/**
+ * Official 2.1.334 (#523) `N` in `chunk-7jb3neny.js`: persist a suggested reply
+ * under `withOwnJobStateLock` so it never races with a concurrent reply that
+ * transitions `tempo` away from `'blocked'` or changes `needs`.
+ */
+export async function saveBgSuggestedReply(
+  short: string,
+  suggestion: string,
+  expectedNeeds: string | undefined,
+): Promise<boolean> {
+  const trimmed = suggestion.trim()
+  if (!trimmed || !short) return false
+  return withOwnJobStateLock(short, () => {
+    const current = readBgJobState(short)
+    if (
+      !current ||
+      current.tempo !== 'blocked' ||
+      current.needs !== expectedNeeds ||
+      current.suggestedReply === suggestion
+    ) {
+      return false
+    }
+    writeBgJobState(short, {
+      ...current,
+      suggestedReply: suggestion,
+    })
+    return true
+  })
+}
+
 export function patchBgJobState(
   short: string,
   patch: Partial<BgJobState>,

@@ -231,6 +231,14 @@ export const syncHookResponseSchema = lazySchema(() =>
               'Text displayed in place of the delta. Omit (or return the delta unchanged) to display the original.',
             ),
         }),
+        z.object({
+          hookEventName: z.literal('PreSkillShellCommand'),
+          permissionDecision: z
+            .enum(['allow', 'deny', 'ask', 'defer'])
+            .optional(),
+          permissionDecisionReason: z.string().optional(),
+          updatedInput: z.record(z.string(), z.unknown()).optional(),
+        }),
       ])
       .optional(),
   }),

@@ -304,6 +304,15 @@ function buildHookEventMetadata(
       description:
         'Input to command is JSON with turn_id, message_id, index, final, and delta (the new text chunk).\nExit code 0 - command completes successfully\nOther exit codes - show stderr to user only',
     },
+    PreSkillShellCommand: {
+      summary: "Before a skill's inline shell command runs",
+      description:
+        "Input to command is JSON with tool_name, tool_input, command_name, command_source, and invoked_by.\nExit code 0 - the command runs, unless JSON output denies, asks, defers or changes it\nExit code 2 - the command doesn't run; show stderr to model and user\nOther exit codes - show stderr to user only and run the command",
+      matcherMetadata: {
+        fieldToMatch: 'tool_name',
+        values: ['Bash', 'PowerShell'],
+      },
+    },
   }
 }
 
@@ -367,6 +376,7 @@ export function groupHooksByEventAndMatcher(
     FileChanged: {},
     DirectoryAdded: {},
     MessageDisplay: {},
+    PreSkillShellCommand: {},
   }
 
   const metadata = getHookEventMetadata(toolNames)

@@ -83,6 +83,7 @@ import type {
   MessageDisplayHookInput,
   PostModelSwitchHookInput,
   PreModelSwitchHookInput,
+  PreSkillShellCommandHookInput,
   SessionStartHookInput,
   SetupHookInput,
   StopHookInput,
@@ -1076,5 +1077,40 @@ export async function* executeMessageDisplayHooks(
     toolUseContext: {
       getAppState,
     } as ToolUseContext,
+  })
+}
+
+/**
+ * Official 2.1.332 (#2 `eZo`): execute PreSkillShellCommand hooks before a
+ * skill or command runs an inline shell command.
+ */
+export async function* executePreSkillShellCommandHooks(
+  toolName: string,
+  command: string,
+  toolUseID: string,
+  commandName: string,
+  toolUseContext: ToolUseContext,
+  timeoutMs: number = TOOL_HOOK_EXECUTION_TIMEOUT_MS,
+): AsyncGenerator<AggregatedHookResult> {
+  const permissionMode = toolUseContext.getAppState().toolPermissionContext.mode
+  const hookInput: PreSkillShellCommandHookInput = {
+    ...createBaseHookInput(permissionMode, undefined, toolUseContext),
+    hook_event_name: 'PreSkillShellCommand',
+    tool_name: toolName,
+    tool_input: { command },
+    tool_use_id: toolUseID,
+    command_name: commandName,
+    ...(toolUseContext.renderedCommand?.source !== undefined && {
+      command_source: toolUseContext.renderedCommand.source,
+    }),
+    invoked_by: toolUseContext.skillInvokedBy ?? 'other',
+  }
+  yield* executeHooks({
+    hookInput,
+    toolUseID,
+    matchQuery: toolName,
+    signal: toolUseContext.abortController.signal,
+    timeoutMs,
+    toolUseContext,
   })
 }

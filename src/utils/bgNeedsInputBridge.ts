@@ -370,9 +370,12 @@ export async function writeBgNeedsToJobState(
   if (!jobDir) return
   const short = process.env.CLAUDE_BG_SHORT
   try {
-    const { readBgJobState, writeBgJobState, getJobDirPath } = await import(
-      '../daemon/jobState.js'
-    )
+    const {
+      readBgJobState,
+      writeBgJobState,
+      withOwnJobStateLock,
+      getJobDirPath,
+    } = await import('../daemon/jobState.js')
     // Prefer explicit short; else basename of job dir (jobs/<short>).
     const id =
       short ||
@@ -384,60 +387,62 @@ export async function writeBgNeedsToJobState(
     if (!id) return
     // Ensure we read the same dir densable uses (nc(short)).
     void getJobDirPath
-    const first = readBgJobState(id)
-    if (!first) return
-    // densable dF: do not overwrite terminal states with needs.
-    if (
-      first.state === 'done' ||
-      first.state === 'failed' ||
-      first.state === 'stopped' ||
-      first.state === 'crashed'
-    ) {
-      return
-    }
-    const needs = payload?.text ?? undefined
-    if (needs) {
-      if (first.tempo === 'blocked' && first.needs === needs) return
-    } else if (first.tempo !== 'blocked') {
-      return
-    }
-    // densable a7u: re-read before write (another bridge hop may have raced)
-    const current = readBgJobState(id) ?? first
-    if (
-      current.state === 'done' ||
-      current.state === 'failed' ||
-      current.state === 'stopped' ||
-      current.state === 'crashed'
-    ) {
-      return
-    }
-    if (needs) {
-      if (current.tempo === 'blocked' && current.needs === needs) return
-    } else if (current.tempo !== 'blocked') {
-      return
-    }
-    const tempo = needs ? 'blocked' : 'active'
-    // Map optional option shapes onto jobState.block (description required there).
-    const block = payload?.questions
-      ? {
-          questions: payload.questions.map(q => ({
-            question: q.question,
-            options: (q.options ?? []).map(o => ({
-              label: o.label,
-              description: '',
+    await withOwnJobStateLock(id, () => {
+      const first = readBgJobState(id)
+      if (!first) return
+      // densable dF: do not overwrite terminal states with needs.
+      if (
+        first.state === 'done' ||
+        first.state === 'failed' ||
+        first.state === 'stopped' ||
+        first.state === 'crashed'
+      ) {
+        return
+      }
+      const needs = payload?.text ?? undefined
+      if (needs) {
+        if (first.tempo === 'blocked' && first.needs === needs) return
+      } else if (first.tempo !== 'blocked') {
+        return
+      }
+      // densable a7u: re-read before write (another bridge hop may have raced)
+      const current = readBgJobState(id) ?? first
+      if (
+        current.state === 'done' ||
+        current.state === 'failed' ||
+        current.state === 'stopped' ||
+        current.state === 'crashed'
+      ) {
+        return
+      }
+      if (needs) {
+        if (current.tempo === 'blocked' && current.needs === needs) return
+      } else if (current.tempo !== 'blocked') {
+        return
+      }
+      const tempo = needs ? 'blocked' : 'active'
+      // Map optional option shapes onto jobState.block (description required there).
+      const block = payload?.questions
+        ? {
+            questions: payload.questions.map(q => ({
+              question: q.question,
+              options: (q.options ?? []).map(o => ({
+                label: o.label,
+                description: '',
+              })),
             })),
-          })),
-        }
-      : undefined
-    writeBgJobState(id, {
-      ...current,
-      tempo,
-      // densable a7u stamps inFlight via tDt() on every needs write
-      inFlight: snapshotInFlight(),
-      needs: needs,
-      block,
-      suggestedReply: undefined,
-      updatedAt: new Date().toISOString(),
+          }
+        : undefined
+      writeBgJobState(id, {
+        ...current,
+        tempo,
+        // densable a7u stamps inFlight via tDt() on every needs write
+        inFlight: snapshotInFlight(),
+        needs: needs,
+        block,
+        suggestedReply: undefined,
+        updatedAt: new Date().toISOString(),
+      })
     })
   } catch {
     // never throw into UI path
@@ -762,25 +767,30 @@ export async function clearBgNeedsInputOnReply(
   const id = jobShort || resolveBgShort()
   if (!id) return
   try {
-    const { readBgJobState, writeBgJobState, isTerminalState } = await import(
-      '../daemon/jobState.js'
-    )
-    const current = readBgJobState(id)
-    if (!current || isTerminalState(current)) return
-    if (
-      current.tempo === 'blocked' ||
-      current.needs !== undefined ||
-      current.block !== undefined
-    ) {
-      writeBgJobState(id, {
-        ...current,
-        tempo: 'active',
-        needs: undefined,
-        block: undefined,
-        suggestedReply: undefined,
-        updatedAt: new Date().toISOString(),
-      })
-    }
+    const {
+      readBgJobState,
+      writeBgJobState,
+      withOwnJobStateLock,
+      isTerminalState,
+    } = await import('../daemon/jobState.js')
+    await withOwnJobStateLock(id, () => {
+      const current = readBgJobState(id)
+      if (!current || isTerminalState(current)) return
+      if (
+        current.tempo === 'blocked' ||
+        current.needs !== undefined ||
+        current.block !== undefined
+      ) {
+        writeBgJobState(id, {
+          ...current,
+          tempo: 'active',
+          needs: undefined,
+          block: undefined,
+          suggestedReply: undefined,
+          updatedAt: new Date().toISOString(),
+        })
+      }
+    })
   } catch {
     // never throw into UI/worker path
   }
@@ -802,20 +812,21 @@ export async function clearStaleBgStatusOnResume(
   const id = jobShort || resolveBgShort()
   if (!id) return
   try {
-    const { readBgJobState, writeBgJobState } = await import(
-      '../daemon/jobState.js'
-    )
-    const current = readBgJobState(id)
-    if (!current) return
-    writeBgJobState(id, {
-      ...current,
-      state: 'working',
-      tempo: 'active',
-      needs: undefined,
-      block: undefined,
-      suggestedReply: undefined,
-      detail: 'starting\u2026',
-      updatedAt: new Date().toISOString(),
+    const { readBgJobState, writeBgJobState, withOwnJobStateLock } =
+      await import('../daemon/jobState.js')
+    await withOwnJobStateLock(id, () => {
+      const current = readBgJobState(id)
+      if (!current) return
+      writeBgJobState(id, {
+        ...current,
+        state: 'working',
+        tempo: 'active',
+        needs: undefined,
+        block: undefined,
+        suggestedReply: undefined,
+        detail: 'starting\u2026',
+        updatedAt: new Date().toISOString(),
+      })
     })
   } catch {
     // never throw into UI/worker path

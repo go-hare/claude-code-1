@@ -27,12 +27,129 @@ const hostBrokenAsyncRewakeSlot = new HostSlot<Map<string, string>>(
   () => new Map(),
 )
 
+/** Official 2.1.333 (#206 `bbn`/`FLr`/`HLr`/`$Lr`): consecutive fast exit-2 loop cap. */
+export const DEFAULT_STOP_HOOK_BLOCK_CAP = 8
+export const ASYNC_REWAKE_FAST_EXIT_MS = 2_000
+export const ASYNC_REWAKE_LONG_RUN_BYPASS_MS = 60_000
+const ASYNC_REWAKE_CAPPED_EVENTS = new Set<string>([
+  'UserPromptSubmit',
+  'SessionStart',
+  'InstructionsLoaded',
+  'PreCompact',
+  'PostCompact',
+  'SubagentStop',
+  'MessageDisplay',
+  'Stop',
+  'StopFailure',
+])
+
+type AsyncRewakeCapState = {
+  wakes: Map<string, number>
+  isHolding: boolean
+  listeners: Set<() => void>
+}
+
+const hostRewakeCapSlot = new HostSlot<AsyncRewakeCapState>(() => ({
+  wakes: new Map(),
+  isHolding: false,
+  listeners: new Set(),
+}))
+
+function getRewakeCapState(): AsyncRewakeCapState {
+  return hostRewakeCapSlot.of(getBootstrapSessionHost())
+}
+
+function setRewakeHolding(holding: boolean): void {
+  const state = getRewakeCapState()
+  if (state.isHolding === holding) return
+  state.isHolding = holding
+  for (const listener of state.listeners) {
+    try {
+      listener()
+    } catch (err) {
+      logForDebugging(
+        `rewake hold listener failed: ${err instanceof Error ? err.message : String(err)}`,
+        { level: 'error' },
+      )
+    }
+  }
+}
+
+export function subscribeAsyncRewakeHolding(
+  listener: (isHolding: boolean) => void,
+): () => void {
+  const state = getRewakeCapState()
+  listener(state.isHolding)
+  const wrapped = () => listener(state.isHolding)
+  state.listeners.add(wrapped)
+  return () => {
+    state.listeners.delete(wrapped)
+  }
+}
+
+export function resetAsyncRewakeCap(): void {
+  getRewakeCapState().wakes.clear()
+  setRewakeHolding(false)
+}
+
+export function getStopHookBlockCap(): number {
+  const raw = process.env.CLAUDE_CODE_STOP_HOOK_BLOCK_CAP
+  if (raw === undefined || raw.trim() === '') return DEFAULT_STOP_HOOK_BLOCK_CAP
+  const parsed = Number(raw)
+  return Number.isFinite(parsed)
+    ? Math.trunc(parsed)
+    : DEFAULT_STOP_HOOK_BLOCK_CAP
+}
+
+/**
+ * Official 2.1.333 `bbn` (#206): returns true if this asyncRewake exit-2 may
+ * actively wake Claude, or false if the consecutive fast-wake cap was reached
+ * (output is held passively for the next turn).
+ */
+export function shouldAllowAsyncRewakeTurn(
+  hookEvent: string,
+  command: string,
+  durationMs: number,
+  onWarn?: (message: string) => void,
+): boolean {
+  const cap = getStopHookBlockCap()
+  if (cap <= 0 || !ASYNC_REWAKE_CAPPED_EVENTS.has(hookEvent)) {
+    return true
+  }
+  const state = getRewakeCapState()
+  const key = `${hookEvent} ${command}`
+  const isSlow = durationMs >= ASYNC_REWAKE_FAST_EXIT_MS
+  state.wakes.set(key, isSlow ? 0 : (state.wakes.get(key) ?? 0) + 1)
+  let totalWakes = 0
+  for (const count of state.wakes.values()) {
+    totalWakes += count
+  }
+  if (totalWakes <= cap) {
+    setRewakeHolding(false)
+    return true
+  }
+  if (durationMs >= ASYNC_REWAKE_LONG_RUN_BYPASS_MS) {
+    return true
+  }
+  if (!state.isHolding) {
+    const warnText =
+      `A background hook woke Claude ${cap} consecutive times\u2014holding its output for the next turn. ` +
+      `For Stop/SubagentStop hooks, check stop_hook_active in the input and return success while it's true. ` +
+      `Set CLAUDE_CODE_STOP_HOOK_BLOCK_CAP to raise this limit.`
+    logForDebugging(warnText, { level: 'warn' })
+    onWarn?.(warnText)
+    setRewakeHolding(true)
+  }
+  return false
+}
+
 function brokenAsyncRewakeOutputs(): Map<string, string> {
   return hostBrokenAsyncRewakeSlot.of(getBootstrapSessionHost())
 }
 
 export function resetBrokenAsyncRewakeForTests(): void {
   brokenAsyncRewakeOutputs().clear()
+  resetAsyncRewakeCap()
 }
 
 /** densable `_ce` @189501200 — official marketplace / builtin plugin provenance. */
@@ -220,7 +337,9 @@ export function executeInBackground({
     // model via useQueueProcessor (idle) or gets injected mid-query via
     // queued_command attachments (busy).
     const captured = getActiveSessionFromAls()
+    const startedAt = performance.now()
     void shellCommand.result.then(result => {
+      const durationMs = performance.now() - startedAt
       const handleResult = async () => {
         await new Promise(resolve => setImmediate(resolve))
         const stdout = await shellCommand.taskOutput.getStdout()
@@ -312,7 +431,15 @@ export function executeInBackground({
             summary = jsonRewakeSummary ?? rewakeSummary ?? 'Stop hook feedback'
             output = stderr || stdout
           }
-          const escapedSummary = summary
+          const mayWake = shouldAllowAsyncRewakeTurn(
+            hookEvent,
+            command,
+            durationMs,
+          )
+          const effectiveSummary = mayWake
+            ? summary
+            : `${summary} (started no turn: hook wake limit reached)`
+          const escapedSummary = effectiveSummary
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
@@ -322,6 +449,7 @@ export function executeInBackground({
               mode: 'task-notification',
               priority: 'next',
               stopHookActive: true,
+              ...(mayWake ? {} : { passive: true }),
               skipAttachments: true,
             },
             { turnAttribution: 'inherit' },

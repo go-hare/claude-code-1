@@ -50,7 +50,10 @@ import {
   getPrintBgWaitCeilingMs,
   advanceSharedPrintBgWaitFirstIdle,
   formatPrintBgWaitCeilingMessage,
+  formatPrintBgWaitHostGoneMessage,
+  isPrintHostGoneDetectionEnabled,
   nextPrintBgWaitGate,
+  shouldGiveUpForHostGone,
   shouldStopAgentsOnPrintBgCeiling,
   formatPrintWindDownMessage,
   PRINT_BG_WAIT_GRACE_MS,
@@ -331,6 +334,7 @@ export function createTurnRunner(
       let printBgWaitDeadline: number | null = null
       let printBgWaitSwept = false
       let printBgWaitCeilingWarned = false
+      let printHostGivenUpAt: number | null = null
       const announcedWaitWork = new Set<string>()
       let waitNoticeBroken = false
       // densable firstCommandMountJoin — one-shot await of hearth/grants
@@ -423,10 +427,13 @@ export function createTurnRunner(
           )
           const detachedOwes =
             detachedToolCallsOweResult(Date.now()) && !maxBudgetHalted
-          const pendingWakeup = hasPendingSessionWakeup(getSessionCronTasks(), {
-            now: Date.now(),
-            parkedSince: printBgWaitStartedAt,
-          })
+          const hostGoneAt = streamCtx.getHostGoneAt()
+          const pendingWakeup =
+            hostGoneAt === null &&
+            hasPendingSessionWakeup(getSessionCronTasks(), {
+              now: Date.now(),
+              parkedSince: printBgWaitStartedAt,
+            })
           if (
             (hasRunningBg ||
               hasMainThreadQueued ||
@@ -511,46 +518,69 @@ export function createTurnRunner(
                 )
               }
 
+              const hasActiveTeammates = hasActiveInProcessTeammates(state)
+              const normalizedRunningBg = runningBg.map(t => {
+                const rec = t as {
+                  id: string
+                  type: string
+                  isBackgrounded?: boolean
+                  kind?: string
+                  agentId?: string
+                  ambient?: boolean
+                  startTime?: number
+                }
+                return {
+                  id: rec.id,
+                  type: rec.type,
+                  isBackgrounded: rec.isBackgrounded,
+                  kind: rec.kind,
+                  agentId: rec.agentId,
+                  ambient: rec.ambient,
+                  startTime: rec.startTime,
+                }
+              })
+              const hostGone = shouldGiveUpForHostGone({
+                hostGoneAt,
+                hasActiveTeammates,
+                runningBackgroundTasks: normalizedRunningBg,
+              })
+              if (hostGone && printHostGivenUpAt === null) {
+                printHostGivenUpAt = now
+                logForDebugging(
+                  'The host is gone: no longer waiting to wake the model',
+                )
+                logEvent('print_host_gone', {})
+              }
+              const hostGoneDeadline =
+                hostGone && printHostGivenUpAt !== null
+                  ? printHostGivenUpAt + PRINT_BG_WAIT_GRACE_MS
+                  : null
+
               const holdForBackgroundShells =
                 streamCtx.inputClosed &&
+                !hostGone &&
                 !maxBudgetHalted &&
                 getFeatureValue_CACHED_MAY_BE_STALE('tengu_tidy_sloth', true)
               const holdForArmedMonitors =
                 streamCtx.inputClosed &&
+                !hostGone &&
                 !maxBudgetHalted &&
                 getFeatureValue_CACHED_MAY_BE_STALE(
                   'tengu_giggly_dragonfly',
                   true,
                 )
 
-              // Official pEf wind-down gate (input closed + grace / ceiling).
+              // Official pEf wind-down gate (input closed + grace / ceiling / host gone).
               const gate = nextPrintBgWaitGate({
-                runningBackgroundTasks: runningBg.map(t => {
-                  const rec = t as {
-                    id: string
-                    type: string
-                    isBackgrounded?: boolean
-                    kind?: string
-                    agentId?: string
-                    ambient?: boolean
-                  }
-                  return {
-                    id: rec.id,
-                    type: rec.type,
-                    isBackgrounded: rec.isBackgrounded,
-                    kind: rec.kind,
-                    agentId: rec.agentId,
-                    ambient: rec.ambient,
-                  }
-                }),
+                runningBackgroundTasks: normalizedRunningBg,
                 inputClosed: streamCtx.inputClosed,
                 hasMainThreadQueued: false,
-                hasActiveTeammates: hasActiveInProcessTeammates(state),
+                hasActiveTeammates,
                 hasPendingNotification: detachedOwes,
                 holdForBackgroundShells,
                 holdForArmedMonitors,
                 ceilingExceeded,
-                deadline: printBgWaitDeadline,
+                deadline: hostGoneDeadline ?? printBgWaitDeadline,
                 swept: printBgWaitSwept,
                 now,
               })
@@ -562,6 +592,15 @@ export function createTurnRunner(
                 (ceilingExceeded &&
                   (streamCtx.inputClosed || shouldStopAgentsOnPrintBgCeiling()))
               ) {
+                if (hostGone && !ceilingExceeded) {
+                  const bgSummary = runningBg
+                    .slice(0, 3)
+                    .map(t => t.description || t.id)
+                    .join(', ')
+                  process.stderr.write(
+                    formatPrintBgWaitHostGoneMessage(bgSummary),
+                  )
+                }
                 // Official fEf — typed wind-down messages + print_wind_down telemetry
                 for (const t of runningBg) {
                   try {
@@ -600,6 +639,18 @@ export function createTurnRunner(
                 printBgWaitStartedAt = null
                 printBgWaitFirstIdleAt = null
               } else {
+                if (
+                  streamCtx.inputClosed &&
+                  isPrintHostGoneDetectionEnabled(
+                    process.env,
+                    getFeatureValue_CACHED_MAY_BE_STALE(
+                      'tengu_lonely_heron',
+                      true,
+                    ),
+                  )
+                ) {
+                  streamCtx.probeHost()
+                }
                 await sleep(100)
               }
             }

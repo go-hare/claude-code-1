@@ -44,7 +44,11 @@ import {
   MAX_MEMORY_BYTES,
   RELEVANT_MEMORIES_CONFIG,
 } from './types.js'
-import { extractAgentMentions, collectRecentSuccessfulTools } from './shared.js'
+import {
+  extractAgentMentions,
+  collectRecentSuccessfulTools,
+  resolveAgentByMention,
+} from './shared.js'
 
 export function createWithheldMemoryAttachments(
   entries: readonly WithheldMemoryEntry[],
@@ -419,10 +423,9 @@ async function getRelevantMemoryAttachments(
   // If an agent is @-mentioned, search only its memory dir (isolation).
   // Otherwise search the auto-memory dir.
   const memoryDirs = extractAgentMentions(input).flatMap(mention => {
-    const agentType = mention.replace('agent-', '')
-    const agentDef = agents.find(def => def.agentType === agentType)
+    const agentDef = resolveAgentByMention(agents, mention)
     return agentDef?.memory
-      ? [getAgentMemoryDir(agentType, agentDef.memory)]
+      ? [getAgentMemoryDir(agentDef.agentType, agentDef.memory)]
       : []
   })
   const dirs = memoryDirs.length > 0 ? memoryDirs : [getAutoMemPath()]

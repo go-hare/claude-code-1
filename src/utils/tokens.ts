@@ -11,6 +11,7 @@ import { jsonStringify } from './slowOperations.js'
 export function getTokenUsage(message: Message): Usage | undefined {
   if (
     message?.type === 'assistant' &&
+    (message as { isVirtual?: boolean }).isVirtual !== true &&
     message.message &&
     'usage' in message.message &&
     !(
@@ -37,6 +38,7 @@ export function getTokenUsage(message: Message): Usage | undefined {
 function getAssistantMessageId(message: Message): string | undefined {
   if (
     message?.type === 'assistant' &&
+    (message as { isVirtual?: boolean }).isVirtual !== true &&
     'id' in message.message! &&
     message.message!.model !== SYNTHETIC_MODEL
   ) {
@@ -332,8 +334,9 @@ export function tokenCountWithEstimation(
           .slice(endIdx + 1)
           .find(
             m =>
-              m.type === 'user' ||
-              (m.type === 'assistant' && !m.isApiErrorMessage),
+              (m as { isVirtual?: boolean }).isVirtual !== true &&
+              (m.type === 'user' ||
+                (m.type === 'assistant' && !m.isApiErrorMessage)),
           )?.type === 'user'
       ) {
         return (

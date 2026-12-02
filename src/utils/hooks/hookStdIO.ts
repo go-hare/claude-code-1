@@ -53,6 +53,7 @@ const specificKeys = new Set([
 export const stdioFailClosedEvents = new Set<HookEvent>([
   'PreToolUse',
   'PermissionRequest',
+  'PreSkillShellCommand',
   'PreModelSwitch',
   'UserPromptSubmit',
   'UserPromptExpansion',

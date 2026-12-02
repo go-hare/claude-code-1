@@ -41,6 +41,8 @@ export const HOOK_EVENTS = [
   // densable 2.1.219 #3 — after FileChanged
   'DirectoryAdded',
   'MessageDisplay',
+  // Official 2.1.332 #2 — after MessageDisplay
+  'PreSkillShellCommand',
 ] as const
 
 export type HookEvent = (typeof HOOK_EVENTS)[number]

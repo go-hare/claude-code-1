@@ -9,7 +9,13 @@
 import { HOOK_EVENTS } from 'src/entrypoints/sdk/coreTypes.js'
 
 import { logForDebugging } from '../debug.js'
+import { getPendingStdoutBytes } from '../process.js'
 import { getBootstrapSessionHost } from '../sessionHost.js'
+
+/** Official 2.1.332/333 (#14, #235): backpressure thresholds for hook progress & debug logs. */
+export const HOOK_PROGRESS_BACKPRESSURE_OUTPUT_CHARS = 1_000_000
+export const HOOK_PROGRESS_BACKPRESSURE_STDOUT_BYTES = 16_777_216
+const HOOK_DEBUG_LOG_MAX_CHARS = 4_000_000
 
 /**
  * Hook events that are always emitted regardless of the includeHookEvents
@@ -169,6 +175,12 @@ export function startHookProgressInterval(params: {
   let stopped = false
   const interval = setInterval(() => {
     if (stopped) return
+    if (
+      lastEmittedOutput.length > HOOK_PROGRESS_BACKPRESSURE_OUTPUT_CHARS &&
+      getPendingStdoutBytes() > HOOK_PROGRESS_BACKPRESSURE_STDOUT_BYTES
+    ) {
+      return
+    }
     void params
       .getOutput()
       .then(({ stdout, stderr, output }) => {
@@ -210,11 +222,16 @@ export function emitHookResponse(data: {
   exitCode?: number
   outcome: 'success' | 'error' | 'cancelled'
 }): void {
-  // Always log full hook output to debug log for verbose mode debugging
+  // Log hook output to debug log, suppressing multi-MB payloads (#14/#235)
   const outputToLog = data.stdout || data.stderr || data.output
   if (outputToLog) {
+    const logged =
+      outputToLog.length > HOOK_DEBUG_LOG_MAX_CHARS
+        ? `output not logged: it has ${outputToLog.length} characters`
+        : outputToLog
     logForDebugging(
-      `Hook ${data.hookName} (${data.hookEvent}) ${data.outcome}:\n${outputToLog}`,
+      `Hook ${data.hookName} (${data.hookEvent}) ${data.outcome}:\n${logged}`,
+      { level: data.outcome === 'error' ? 'error' : 'debug' },
     )
   }
 

@@ -39,7 +39,10 @@ import type {
   InProcessTeammateTaskState,
   TeammateIdentity,
 } from '../../tasks/InProcessTeammateTask/types.js'
-import { appendCappedMessage } from '../../tasks/InProcessTeammateTask/types.js'
+import {
+  appendCappedMessage,
+  appendTeammateTranscriptMessage,
+} from '../../tasks/InProcessTeammateTask/types.js'
 import {
   EMPTY_TASK_TRANSCRIPT,
   setTaskTranscriptTurnStart,
@@ -134,7 +137,10 @@ import {
   isPlanApprovalResponse,
   isShutdownRequest,
   isStructuredProtocolMessage,
+  MAILBOX_MARK_RETRY_LIMIT,
+  mailboxMessageIdentityKey,
   markMessageAsReadByIdentity,
+  markMessagesAsRead,
   readMailbox,
   writeToMailbox,
 } from '../teammateMailbox.js'
@@ -868,6 +874,295 @@ type WaitResult =
       type: 'aborted'
     }
 
+const STALE_MARK_RETRY_MS = 10_000
+
+/**
+ * Official 2.1.334 (#236): per-teammate poll state tracking consecutive mark-read
+ * and read failures so an unreadable or unwritable inbox never causes infinite
+ * turn repetition.
+ */
+export type MailboxPollState = {
+  count: number
+  reported: boolean
+  readFailures: number
+  consumedUnmarked: Set<string>
+  deliveredUnmarked: Set<string>
+  shutdownsHandedOver: Set<string>
+  staleMarkDueAt: number
+}
+
+export function createMailboxPollState(): MailboxPollState {
+  return {
+    count: 0,
+    reported: false,
+    readFailures: 0,
+    consumedUnmarked: new Set(),
+    deliveredUnmarked: new Set(),
+    shutdownsHandedOver: new Set(),
+    staleMarkDueAt: 0,
+  }
+}
+
+export function shouldRetryMailboxPoll(state: MailboxPollState): boolean {
+  return (
+    state.count > 0 &&
+    state.readFailures < MAILBOX_MARK_RETRY_LIMIT &&
+    (state.count < MAILBOX_MARK_RETRY_LIMIT || state.readFailures > 0)
+  )
+}
+
+/**
+ * Official 2.1.334 `Se` (#236): single mailbox poll pass with bounded mark-read
+ * retry, unmarked-delivery deduplication, and shutdown handover deduplication.
+ */
+export async function pollTeammateMailboxOnce(
+  identity: TeammateIdentity,
+  taskId: string,
+  setAppState: SetAppStateFn,
+  pollState: MailboxPollState,
+  deps?: {
+    readMailboxFn?: typeof readMailbox
+    markSingleFn?: typeof markMessageAsReadByIdentity
+    markBatchFn?: typeof markMessagesAsRead
+    now?: () => number
+  },
+): Promise<WaitResult | null> {
+  const readFn = deps?.readMailboxFn ?? readMailbox
+  const markSingleFn = deps?.markSingleFn ?? markMessageAsReadByIdentity
+  const markBatchFn = deps?.markBatchFn ?? markMessagesAsRead
+  const now = deps?.now ?? Date.now
+
+  let allMessages: Awaited<ReturnType<typeof readMailbox>>
+  try {
+    allMessages = await readFn(identity.agentName, identity.teamName)
+    pollState.readFailures = 0
+  } catch (err) {
+    pollState.readFailures++
+    logForDebugging(
+      `[inProcessRunner] ${identity.agentName} could not read mailbox (${pollState.readFailures} consecutive): ${err}`,
+      { level: 'warn' },
+    )
+    return null
+  }
+
+  const unreadKeys = new Set(
+    allMessages
+      .filter(m => m && !m.read)
+      .map(m => mailboxMessageIdentityKey(m)),
+  )
+  for (const set of [
+    pollState.consumedUnmarked,
+    pollState.deliveredUnmarked,
+    pollState.shutdownsHandedOver,
+  ]) {
+    for (const key of set) {
+      if (!unreadKeys.has(key)) {
+        set.delete(key)
+      }
+    }
+  }
+
+  // Scan unread messages for shutdown requests first (highest priority),
+  // skipping any shutdown request already handed over whose mark-read failed.
+  let shutdownIndex = -1
+  let shutdownParsed: ReturnType<typeof isShutdownRequest> = null
+  for (let i = 0; i < allMessages.length; i++) {
+    const m = allMessages[i]
+    if (
+      m &&
+      !m.read &&
+      !pollState.shutdownsHandedOver.has(mailboxMessageIdentityKey(m))
+    ) {
+      const parsed = isShutdownRequest(m.text)
+      if (parsed) {
+        shutdownIndex = i
+        shutdownParsed = parsed
+        break
+      }
+    }
+  }
+
+  if (shutdownIndex !== -1) {
+    const msg = allMessages[shutdownIndex]!
+    const skippedUnread = count(
+      allMessages.slice(0, shutdownIndex),
+      m => !m.read,
+    )
+    logForDebugging(
+      `[inProcessRunner] ${identity.agentName} received shutdown request from ${shutdownParsed?.from} (prioritized over ${skippedUnread} unread messages)`,
+    )
+    await markSingleFn(identity.agentName, identity.teamName, msg)
+    pollState.shutdownsHandedOver.add(mailboxMessageIdentityKey(msg))
+    return {
+      type: 'shutdown_request',
+      request: shutdownParsed,
+      originalMessage: msg.text,
+    }
+  }
+
+  const staleMarkDue = now() >= pollState.staleMarkDueAt
+  if (staleMarkDue) {
+    pollState.staleMarkDueAt = now() + STALE_MARK_RETRY_MS
+  }
+
+  const protocolMsgs: typeof allMessages = []
+  const peerMsgs: typeof allMessages = []
+  for (const m of allMessages) {
+    if (!m || m.read) continue
+    const key = mailboxMessageIdentityKey(m)
+    if (!staleMarkDue && pollState.shutdownsHandedOver.has(key)) continue
+    if (isStructuredProtocolMessage(m.text)) {
+      protocolMsgs.push(m)
+    } else if (!pollState.consumedUnmarked.has(key)) {
+      peerMsgs.push(m)
+    }
+  }
+
+  let planApprovalText: string | null = null
+  if (protocolMsgs.length > 0) {
+    for (const m of protocolMsgs) {
+      const approval = isPlanApprovalResponse(m.text)
+      if (approval && m.from === TEAM_LEAD_NAME) {
+        if (
+          applyPlanApprovalToInProcessTeammate(taskId, approval, setAppState)
+        ) {
+          logForDebugging(
+            `[inProcessRunner] ${identity.agentName} applied lead plan_approval_response: approved=${approval.approved}`,
+          )
+          planApprovalText = formatPlanApprovalForModel(approval)
+        } else {
+          logForDebugging(
+            `[inProcessRunner] ${identity.agentName} ignoring stale plan_approval_response (not awaiting approval)`,
+          )
+        }
+        continue
+      }
+
+      const modeSet = isModeSetRequest(m.text)
+      if (modeSet && m.from === TEAM_LEAD_NAME) {
+        const mode = sanitizeInheritedPermissionMode(
+          permissionModeFromString(modeSet.mode),
+        )
+        logForDebugging(
+          `[inProcessRunner] ${identity.agentName} applying lead mode_set_request: ${mode}`,
+        )
+        updateTaskState(
+          taskId,
+          task =>
+            task.permissionMode === mode
+              ? task
+              : { ...task, permissionMode: mode },
+          setAppState,
+        )
+        await setMemberMode(identity.teamName, identity.agentName, mode)
+        continue
+      }
+
+      logForDebugging(
+        `[inProcessRunner] ${identity.agentName} dropping protocol frame from ${m.from}: ${m.text.substring(0, 80)}`,
+        { level: 'warn' },
+      )
+    }
+
+    const markedProtocol = await markBatchFn(
+      identity.agentName,
+      identity.teamName,
+      protocolMsgs,
+    )
+    if (!markedProtocol) {
+      logForDebugging(
+        `[inProcessRunner] ${identity.agentName} could not mark ${protocolMsgs.length} protocol frame(s) read; retrying on a later poll`,
+        { level: 'warn' },
+      )
+    }
+
+    if (planApprovalText) {
+      return {
+        type: 'new_message',
+        message: planApprovalText,
+        from: TEAM_LEAD_NAME,
+      }
+    }
+  }
+
+  if (peerMsgs.length > 0) {
+    const freshPeerMsgs = peerMsgs.filter(
+      m => !pollState.deliveredUnmarked.has(mailboxMessageIdentityKey(m)),
+    )
+    if (
+      freshPeerMsgs.length === 0 &&
+      pollState.count >= MAILBOX_MARK_RETRY_LIMIT &&
+      !staleMarkDue
+    ) {
+      return null
+    }
+
+    // Prioritize team-lead peer messages over other peers — lead-first FIFO.
+    const orderedFresh =
+      freshPeerMsgs.length > 0
+        ? [
+            ...freshPeerMsgs.filter(m => m.from === TEAM_LEAD_NAME),
+            ...freshPeerMsgs.filter(m => m.from !== TEAM_LEAD_NAME),
+          ]
+        : []
+    const targetMsg = orderedFresh[0]
+    const toMark = targetMsg ? [targetMsg] : peerMsgs
+
+    const marked = await markBatchFn(
+      identity.agentName,
+      identity.teamName,
+      toMark,
+    )
+    if (marked) {
+      pollState.count = 0
+      pollState.reported = false
+      pollState.deliveredUnmarked.clear()
+    } else {
+      const nextCount = ++pollState.count
+      if (nextCount < MAILBOX_MARK_RETRY_LIMIT) {
+        logForDebugging(
+          `[inProcessRunner] ${identity.agentName} could not mark ${toMark.length} message(s) read (${nextCount}/${MAILBOX_MARK_RETRY_LIMIT}); delivery retried next poll`,
+          { level: 'warn' },
+        )
+        return null
+      }
+    }
+
+    if (!targetMsg) {
+      return null
+    }
+
+    if (!marked) {
+      logForDebugging(
+        `[inProcessRunner] ${identity.agentName} could not mark ${toMark.length} message(s) read for ${pollState.count} poll(s); delivering unmarked once`,
+        { level: 'warn' },
+      )
+      if (!pollState.reported) {
+        pollState.reported = true
+      }
+      pollState.deliveredUnmarked.add(mailboxMessageIdentityKey(targetMsg))
+    }
+
+    logForDebugging(
+      `[inProcessRunner] ${identity.agentName} received new message from ${targetMsg.from}`,
+    )
+    return {
+      type: 'new_message',
+      message: targetMsg.text,
+      from: targetMsg.from,
+      color: targetMsg.color,
+      summary: targetMsg.summary,
+    }
+  }
+
+  if (pollState.count > 0) {
+    pollState.count = 0
+    pollState.reported = false
+    pollState.deliveredUnmarked.clear()
+  }
+  return null
+}
+
 /**
  * Waits for new prompts or shutdown request.
  * Polls the teammate's mailbox every 500ms, checking for:
@@ -885,6 +1180,7 @@ async function waitForNextPromptOrShutdown(
   getAppState: () => AppState,
   setAppState: SetAppStateFn,
   taskListId: string,
+  pollState: MailboxPollState,
 ): Promise<WaitResult> {
   const POLL_INTERVAL_MS = 500
 
@@ -961,174 +1257,17 @@ async function waitForNextPromptOrShutdown(
       `[inProcessRunner] ${identity.agentName} poll #${pollCount}: checking mailbox`,
     )
     try {
-      // Read all messages and scan unread for shutdown requests first.
-      // Shutdown requests are prioritized over regular messages to prevent
-      // starvation when peer-to-peer messages flood the queue.
-      const allMessages = await readMailbox(
-        identity.agentName,
-        identity.teamName,
+      const mailboxResult = await pollTeammateMailboxOnce(
+        identity,
+        taskId,
+        setAppState,
+        pollState,
       )
-
-      // Scan all unread messages for shutdown requests (highest priority).
-      // readMailbox() already reads all messages from disk, so this scan
-      // adds only ~1-2ms of JSON parsing overhead.
-      let shutdownIndex = -1
-      let shutdownParsed: ReturnType<typeof isShutdownRequest> = null
-      for (let i = 0; i < allMessages.length; i++) {
-        const m = allMessages[i]
-        if (m && !m.read) {
-          const parsed = isShutdownRequest(m.text)
-          if (parsed) {
-            shutdownIndex = i
-            shutdownParsed = parsed
-            break
-          }
-        }
+      if (mailboxResult) {
+        return mailboxResult
       }
-
-      if (shutdownIndex !== -1) {
-        const msg = allMessages[shutdownIndex]!
-        const skippedUnread = count(
-          allMessages.slice(0, shutdownIndex),
-          m => !m.read,
-        )
-        logForDebugging(
-          `[inProcessRunner] ${identity.agentName} received shutdown request from ${shutdownParsed?.from} (prioritized over ${skippedUnread} unread messages)`,
-        )
-        await markMessageAsReadByIdentity(
-          identity.agentName,
-          identity.teamName,
-          msg,
-        )
-        return {
-          type: 'shutdown_request',
-          request: shutdownParsed,
-          originalMessage: msg.text,
-        }
-      }
-
-      // densable fqu: drain structured protocol frames before peer text.
-      // plan_approval_response → mFu (awaiting + mode) + Ejr model text.
-      // mode_set_request → Urs sanitize + task.permissionMode + setMemberMode.
-      // Non-lead protocol frames are dropped (not injected as model context).
-      const protocolMsgs: typeof allMessages = []
-      const peerMsgs: typeof allMessages = []
-      for (const m of allMessages) {
-        if (!m || m.read) continue
-        if (isStructuredProtocolMessage(m.text)) {
-          protocolMsgs.push(m)
-        } else {
-          peerMsgs.push(m)
-        }
-      }
-
-      let planApprovalText: string | null = null
-      if (protocolMsgs.length > 0) {
-        for (const m of protocolMsgs) {
-          const approval = isPlanApprovalResponse(m.text)
-          if (approval && m.from === TEAM_LEAD_NAME) {
-            if (
-              applyPlanApprovalToInProcessTeammate(
-                taskId,
-                approval,
-                setAppState,
-              )
-            ) {
-              logForDebugging(
-                `[inProcessRunner] ${identity.agentName} applied lead plan_approval_response: approved=${approval.approved}`,
-              )
-              planApprovalText = formatPlanApprovalForModel(approval)
-            } else {
-              logForDebugging(
-                `[inProcessRunner] ${identity.agentName} ignoring stale plan_approval_response (not awaiting approval)`,
-              )
-            }
-            await markMessageAsReadByIdentity(
-              identity.agentName,
-              identity.teamName,
-              m,
-            )
-            continue
-          }
-
-          const modeSet = isModeSetRequest(m.text)
-          if (modeSet && m.from === TEAM_LEAD_NAME) {
-            const mode = sanitizeInheritedPermissionMode(
-              permissionModeFromString(modeSet.mode),
-            )
-            logForDebugging(
-              `[inProcessRunner] ${identity.agentName} applying lead mode_set_request: ${mode}`,
-            )
-            updateTaskState(
-              taskId,
-              task =>
-                task.permissionMode === mode
-                  ? task
-                  : { ...task, permissionMode: mode },
-              setAppState,
-            )
-            await setMemberMode(identity.teamName, identity.agentName, mode)
-            await markMessageAsReadByIdentity(
-              identity.agentName,
-              identity.teamName,
-              m,
-            )
-            continue
-          }
-
-          logForDebugging(
-            `[inProcessRunner] ${identity.agentName} dropping protocol frame from ${m.from}: ${m.text.substring(0, 80)}`,
-            { level: 'warn' },
-          )
-          await markMessageAsReadByIdentity(
-            identity.agentName,
-            identity.teamName,
-            m,
-          )
-        }
-
-        if (planApprovalText) {
-          return {
-            type: 'new_message',
-            message: planApprovalText,
-            from: TEAM_LEAD_NAME,
-          }
-        }
-      }
-
-      // No shutdown / no pending model-facing protocol text. Prioritize
-      // team-lead peer messages over other peers — densable lead-first FIFO.
-      let selectedIndex = -1
-      for (let i = 0; i < peerMsgs.length; i++) {
-        const m = peerMsgs[i]
-        if (m && m.from === TEAM_LEAD_NAME) {
-          selectedIndex = i
-          break
-        }
-      }
-      if (selectedIndex === -1 && peerMsgs.length > 0) {
-        selectedIndex = 0
-      }
-
-      if (selectedIndex !== -1) {
-        const msg = peerMsgs[selectedIndex]
-        if (msg) {
-          logForDebugging(
-            `[inProcessRunner] ${identity.agentName} received new message from ${msg.from}`,
-          )
-          await markMessageAsReadByIdentity(
-            identity.agentName,
-            identity.teamName,
-            msg,
-          )
-          return {
-            type: 'new_message',
-            message: msg.text,
-            from: msg.from,
-            color: msg.color,
-            summary: msg.summary,
-          }
-        }
+      if (shouldRetryMailboxPoll(pollState)) {
+        continue
       }
     } catch (err) {
       logForDebugging(
@@ -1388,6 +1527,8 @@ export async function runInProcessTeammate(
     let teammateReplacementState = toolUseContext.contentReplacementState
       ? createContentReplacementState()
       : undefined
+
+    const mailboxPollState = createMailboxPollState()
 
     // Main teammate loop - runs until abort or shutdown approved
     while (!abortController.signal.aborted && !shouldExit) {
@@ -1695,7 +1836,10 @@ export async function runInProcessTeammate(
                         tokenCount,
                         toolUseCount,
                       },
-                      messages: appendCappedMessage(task.messages, message),
+                      messages: appendTeammateTranscriptMessage(
+                        task.messages,
+                        message,
+                      ),
                       inProgressToolUseIDs,
                     },
                   },
@@ -1703,7 +1847,7 @@ export async function runInProcessTeammate(
                     ...prev.transcripts,
                     [taskId]: {
                       ...currentTr,
-                      messages: appendCappedMessage(
+                      messages: appendTeammateTranscriptMessage(
                         currentTr.messages,
                         message,
                       ),
@@ -1886,6 +2030,7 @@ export async function runInProcessTeammate(
         toolUseContext.getAppState,
         setAppState,
         activeTaskListId,
+        mailboxPollState,
       )
 
       switch (waitResult.type) {

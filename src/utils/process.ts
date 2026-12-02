@@ -20,6 +20,14 @@ const STDOUT_DRAIN_BASE_MS = 2000
 const PIPE_GONE_CODES = new Set(['EPIPE', 'EIO', 'ENXIO', 'EBADF'])
 // densable I_m — stdin-unusable codes
 const STDIN_UNUSABLE_CODES = new Set(['EISDIR', 'ENOTCONN', 'ECONNRESET'])
+// Official 2.1.333 (#324) `T` — stdout error codes indicating the reader/host is gone
+const READER_GONE_CODES = new Set([
+  ...PIPE_GONE_CODES,
+  'ECONNABORTED',
+  'ECONNRESET',
+  'ENOTCONN',
+  'EOF',
+])
 
 function handleStreamGoneErrors(
   stream: NodeJS.ReadStream | NodeJS.WriteStream,
@@ -125,6 +133,8 @@ let queueEmptyNotify: (() => void) | undefined
 let queueEmptyPromise: Promise<void> | undefined
 /** densable `ldi` — stdout error latch (treat pending as 0) */
 let stdoutErrored = false
+/** Official 2.1.333 (#324) `ime.readerGoneAt` — timestamp when stdout reader disappeared */
+let stdoutReaderGoneAt: number | null = null
 /** densable `R_m` / `sdi` — external clock (failsafe path) */
 let externalClockPromise: Promise<void> | undefined
 let externalClockResolve: (() => void) | undefined
@@ -144,8 +154,11 @@ export function registerProcessOutputErrorHandlers(): void {
   // densable: dVt(stdin), dVt(stdout)+error latch, dVt(stderr)
   handleStreamGoneErrors(process.stdin)
   handleStreamGoneErrors(process.stdout)
-  process.stdout.on('error', () => {
+  process.stdout.on('error', (err: NodeJS.ErrnoException) => {
     stdoutErrored = true
+    if (err?.code !== undefined && READER_GONE_CODES.has(err.code)) {
+      stdoutReaderGoneAt ??= Date.now()
+    }
     queueEmptyNotify?.()
   })
   handleStreamGoneErrors(process.stderr)
@@ -212,6 +225,27 @@ export function exitWithError(message: string): never {
 export function getPendingStdoutBytes(): number {
   if (process.stdout.destroyed || stdoutErrored) return 0
   return Math.max(0, bytesEnqueued - bytesFlushed)
+}
+
+/**
+ * Official 2.1.333 (#324) `pQa` / `getStdoutReaderGoneAt` — returns the
+ * timestamp when stdout first errored with a reader-gone code (EPIPE, etc.),
+ * or null if the reader is still alive.
+ */
+export function getStdoutReaderGoneAt(): number | null {
+  return stdoutReaderGoneAt
+}
+
+/**
+ * Official 2.1.333 (#324) — record a stdout error code on the drain state.
+ * Exposed for unit tests and stream writers that observe EPIPE directly.
+ */
+export function markStdoutReaderError(code?: string, now = Date.now()): void {
+  stdoutErrored = true
+  if (code !== undefined && READER_GONE_CODES.has(code)) {
+    stdoutReaderGoneAt ??= now
+  }
+  queueEmptyNotify?.()
 }
 
 /**
@@ -382,6 +416,7 @@ export function _resetStdoutDrainStateForTesting(): void {
   queueEmptyNotify = undefined
   queueEmptyPromise = undefined
   stdoutErrored = false
+  stdoutReaderGoneAt = null
   externalClockPromise = undefined
   externalClockResolve = undefined
 }

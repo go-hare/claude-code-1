@@ -53,6 +53,10 @@ import type {
   HookBlockingError,
   HookOutsideReplResult,
 } from './hookTypes.js'
+import {
+  HOOK_BLOCKING_TRUNCATE_CHARS,
+  truncateHookText,
+} from './persistHookOutput.js'
 import { resolveHookCwd } from './resolveHookCwd.js'
 import { clearSessionHooks } from './sessionHooks.js'
 import { stat as statPath } from 'node:fs/promises'
@@ -262,7 +266,7 @@ export async function executePreCompactHooks(
     } else {
       if (trimmed) {
         displayMessages.push(
-          `PreCompact [${result.command}] failed: ${trimmed}`,
+          `PreCompact [${result.command}] failed: ${truncateCompactHookOutput(result)}`,
         )
       } else {
         displayMessages.push(`PreCompact [${result.command}] failed`)
@@ -276,7 +280,7 @@ export async function executePreCompactHooks(
       ? {
           blockedBy: blocked
             .map(result => {
-              const output = result.output.trim()
+              const output = truncateCompactHookOutput(result)
               return `[${result.command}]${output ? `: ${output}` : ''}`
             })
             .join('\n'),
@@ -353,7 +357,7 @@ export async function executePostCompactHooks(
     if (result.succeeded) {
       if (result.output.trim()) {
         displayMessages.push(
-          `PostCompact [${result.command}] completed successfully: ${result.output.trim()}`,
+          `PostCompact [${result.command}] completed successfully: ${truncateCompactHookOutput(result)}`,
         )
       } else {
         displayMessages.push(
@@ -363,7 +367,7 @@ export async function executePostCompactHooks(
     } else {
       if (result.output.trim()) {
         displayMessages.push(
-          `PostCompact [${result.command}] failed: ${result.output.trim()}`,
+          `PostCompact [${result.command}] failed: ${truncateCompactHookOutput(result)}`,
         )
       } else {
         displayMessages.push(`PostCompact [${result.command}] failed`)
@@ -375,6 +379,10 @@ export async function executePostCompactHooks(
     userDisplayMessage:
       displayMessages.length > 0 ? displayMessages.join('\n') : undefined,
   }
+}
+
+function truncateCompactHookOutput(result: HookOutsideReplResult): string {
+  return truncateHookText(result.output.trim(), HOOK_BLOCKING_TRUNCATE_CHARS)
 }
 
 /**
