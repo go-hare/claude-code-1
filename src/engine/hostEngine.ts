@@ -22,6 +22,7 @@ import {
   notifyCommandLifecycle,
   type CommandLifecycleState,
 } from '../utils/commandLifecycle.js'
+import { SettingsSchema } from '../utils/settings/types.js'
 import { Stream } from '../utils/stream.js'
 import {
   applyHostStickyToPrepared,
@@ -403,6 +404,12 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
       }
       case 'set_model': {
         pendingModel = intent.model ?? null
+        if (pendingFlagSettings && 'model' in pendingFlagSettings) {
+          const { model: _droppedModel, ...restFlagSettings } =
+            pendingFlagSettings
+          pendingFlagSettings =
+            Object.keys(restFlagSettings).length > 0 ? restFlagSettings : null
+        }
         log(`[engine] send set_model model=${intent.model}`)
         options.onControlIntent?.(intent)
         break
@@ -421,10 +428,30 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
         break
       }
       case 'apply_flag_settings': {
-        pendingFlagSettings = {
+        if (
+          typeof intent.settings !== 'object' ||
+          intent.settings === null ||
+          Array.isArray(intent.settings)
+        ) {
+          break
+        }
+        const merged: Record<string, unknown> = {
           ...(pendingFlagSettings ?? {}),
           ...intent.settings,
         }
+        for (const key of Object.keys(merged)) {
+          if (merged[key] === null) {
+            delete merged[key]
+          }
+        }
+        if (!SettingsSchema().safeParse(merged).success) {
+          log(
+            `[engine] rejected invalid apply_flag_settings keys=${Object.keys(intent.settings).join(',')}`,
+            { level: 'warn' },
+          )
+          break
+        }
+        pendingFlagSettings = Object.keys(merged).length > 0 ? merged : null
         log(
           `[engine] send apply_flag_settings keys=${Object.keys(intent.settings).join(',')}`,
         )

@@ -3,7 +3,14 @@ import type { BetaMessageDeltaUsage } from '@anthropic-ai/sdk/resources/beta/mes
 import { EMPTY_USAGE, type NonNullableUsage } from '@ant/model-provider'
 import { randomUUID } from 'crypto'
 import last from 'lodash-es/last.js'
-import { getPromptRenderEpoch, getSessionId } from 'src/bootstrap/state.js'
+import {
+  getMainLoopModelOverride,
+  getPromptRenderEpoch,
+  getRefusalFallbackModelLatch,
+  getSessionId,
+  setMainLoopModelOverride,
+  setRefusalFallbackModelLatch,
+} from 'src/bootstrap/state.js'
 import type {
   SDKMessage,
   SDKUserMessageReplay,
@@ -907,6 +914,19 @@ export async function* runQueryTurnStreamLoop(
               content?: string
               sawCyberRefusal?: boolean
               provisional?: boolean
+            }
+            if (
+              rf.direction !== 'restore' &&
+              rf.scope !== 'subagent' &&
+              typeof rf.fallbackModel === 'string' &&
+              rf.fallbackModel.length > 0 &&
+              getRefusalFallbackModelLatch()?.fallbackModel !== rf.fallbackModel
+            ) {
+              setRefusalFallbackModelLatch({
+                fallbackModel: rf.fallbackModel,
+                previousOverride: getMainLoopModelOverride(),
+              })
+              setMainLoopModelOverride(rf.fallbackModel)
             }
             const retractedFields = buildRetractedWireFields({
               retractedWireUuids:

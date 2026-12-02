@@ -10,14 +10,15 @@ import type { useSetAppState } from '../../../state/AppState.js';
 import type { AppState } from '../../../state/AppStateStore.js';
 import { normalizeApiKeyForConfig } from '../../../utils/authPortable.js';
 import type { GlobalConfig, OutputStyle } from '../../../utils/config.js';
+import { teSettingsEffortTable } from '../../../utils/effort.js';
 import { transitionPlanAutoMode } from '../../../utils/permissions/permissionSetup.js';
-import { updateSettingsForSource } from '../../../utils/settings/settings.js';
+import { getSettingsForSource, updateSettingsForSource } from '../../../utils/settings/settings.js';
 import type { SettingsJson } from '../../../utils/settings/types.js';
 import type { ThemeSetting } from '../../../utils/theme.js';
 import { buildConfigExitSummaryLines } from './formatters.js';
 import type { Setting, TouchedConfigEntry } from './types.js';
 
-type ConfigInitialAppStateSnapshot = Pick<
+export type ConfigInitialAppStateSnapshot = Pick<
   AppState,
   | 'mainLoopModel'
   | 'mainLoopModelForSession'
@@ -30,7 +31,37 @@ type ConfigInitialAppStateSnapshot = Pick<
   | 'replBridgeEnabled'
   | 'replBridgeOutboundOnly'
   | 'settings'
->;
+> &
+  Partial<Pick<AppState, 'sessionEffort' | 'settingsEffortTable'>>;
+
+function buildRevertedModelSettings(
+  initialModelSettings: SettingsJson['modelSettings'],
+): SettingsJson['modelSettings'] {
+  if (initialModelSettings === undefined) {
+    return undefined;
+  }
+  const currentModelSettings = getSettingsForSource('userSettings')?.modelSettings;
+  const next: NonNullable<SettingsJson['modelSettings']> = {};
+  if (currentModelSettings) {
+    for (const modelKey of Object.keys(currentModelSettings)) {
+      if (!(modelKey in initialModelSettings)) {
+        next[modelKey] = undefined;
+      }
+    }
+  }
+  for (const [modelKey, entry] of Object.entries(initialModelSettings)) {
+    next[modelKey] =
+      entry === undefined
+        ? undefined
+        : {
+            ...entry,
+            effortLevel: entry.effortLevel,
+            maxEffortLevel: entry.maxEffortLevel,
+            autoCompactWindow: entry.autoCompactWindow,
+          };
+  }
+  return next;
+}
 
 export function collectConfigExitSummaryLines(params: {
   changes: Record<string, unknown>;
@@ -282,6 +313,9 @@ export function revertConfigChangesToSnapshot(params: {
     prefersReducedMotion: iu?.prefersReducedMotion,
     alwaysThinkingEnabled: iu?.alwaysThinkingEnabled,
     autoCompactEnabled: iu?.autoCompactEnabled,
+    idleCompaction: iu?.idleCompaction,
+    effortLevel: iu?.effortLevel,
+    modelSettings: buildRevertedModelSettings(iu?.modelSettings),
     fastMode: iu?.fastMode,
     promptSuggestionEnabled: iu?.promptSuggestionEnabled,
     autoUpdatesChannel: iu?.autoUpdatesChannel,
@@ -317,10 +351,13 @@ export function revertConfigChangesToSnapshot(params: {
   });
   // AppState: batch-restore all possibly-touched fields.
   const ia = initialAppState;
+  const revertedSettingsEffortTable = ia.settingsEffortTable ?? teSettingsEffortTable();
   setAppState(prev => ({
     ...prev,
     mainLoopModel: ia.mainLoopModel,
     mainLoopModelForSession: ia.mainLoopModelForSession,
+    sessionEffort: ia.sessionEffort ?? { kind: 'inherit' },
+    settingsEffortTable: revertedSettingsEffortTable,
     verbose: ia.verbose,
     thinkingEnabled: ia.thinkingEnabled,
     fastMode: ia.fastMode,

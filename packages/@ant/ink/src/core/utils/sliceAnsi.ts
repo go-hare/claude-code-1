@@ -52,9 +52,7 @@ export default function sliceAnsi(
       token.type === 'ansi'
         ? 0
         : token.type === 'char'
-          ? token.fullWidth
-            ? 2
-            : stringWidth(token.value)
+          ? stringWidth(token.value)
           : 0
 
     // Break AFTER trailing zero-width marks — a combining mark attaches to
@@ -94,6 +92,10 @@ export default function sliceAnsi(
 
       position += width
     }
+  }
+
+  if (!include) {
+    return ''
   }
 
   // Only undo start codes that are still active

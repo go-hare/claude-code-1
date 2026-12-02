@@ -1,5 +1,11 @@
 {
   "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "paths": {
+      "bidi-js": ["./src/types/bidi-jsStub.d.ts"],
+      "bun:bundle": ["./src/types/bun-bundleStub.d.ts"]
+    }
+  },
   "include": ["src/**/*.ts", "src/**/*.tsx"],
   "exclude": ["node_modules", "dist"]
 }

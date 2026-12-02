@@ -404,6 +404,7 @@ export type ApiRequestAdaptationState = {
   lastRequestBetas: string[] | undefined
   lastRequestBedrockBetas: string[]
   strippedBedrockBetas: Set<string>
+  rejectedBetas?: Set<string>
   lastSentThinkingDisplay: string | undefined
   lastSentBindingControls: boolean
   lastSentTokenCount: boolean
@@ -460,6 +461,7 @@ export type QueryModelRuntimeState = {
   deferredServerFallbackHop: ServerFallbackHop | undefined
   lastServerFallbackHop: ServerFallbackHop | undefined
   malformedFallbackBlockIndexes: Set<number>
+  skippedFallbackBlockIndexes?: Set<number>
   thinkingOnlyWatchdogRetryCount: number
   thinkingOnlyStaleRetryCount: number
   outputFilteredRetryCount: number

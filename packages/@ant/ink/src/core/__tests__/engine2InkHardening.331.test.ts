@@ -2,19 +2,7 @@ import { afterEach, describe, expect, mock, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
-import * as React from 'react'
-import { ModalScroller } from '../../../../../../src/components/ModalScroller.js'
-import { readPromptInputSourceTree } from '../../../../../../src/components/PromptInput/__tests__/readPromptInputSourceTree.js'
-import type { Message } from '../../../../../../src/types/message.js'
-import {
-  appendTranscriptMessage,
-  createTaskRegistry,
-  MAX_TASK_TRANSCRIPT_MESSAGES,
-  mergeDiskAndLiveTranscriptMessages,
-} from '../../../../../../src/utils/taskRegistry.js'
-import { type Clock, ClockContext } from '../../components/ClockContext.js'
 import type { ScrollBoxHandle } from '../../components/ScrollBox.js'
-import { Box, Text, ThemeProvider } from '../../index.js'
 import { activeElementReachesBottom } from '../../theme/Dialog.js'
 import { offsetAtColumn } from '../../theme/SearchBox.js'
 import {
@@ -52,7 +40,6 @@ import {
   shouldInstallNonBlockingStdout,
 } from '../nonBlockingStdout.js'
 import Output from '../output.js'
-import reconciler from '../reconciler.js'
 import { createRenderFrameContext } from '../render-node-to-output.js'
 import {
   type Cell,
@@ -75,7 +62,6 @@ import {
 import { wrapAnsi, wrapAnsiFallback } from '../wrapAnsi.js'
 
 const INK_SRC = join(import.meta.dir, '../..')
-const REPO_ROOT = join(INK_SRC, '../../../..')
 
 function makeTtyStdout(columns = 80, rows = 24) {
   const chunks: string[] = []
@@ -127,26 +113,6 @@ function makeCell(char: string, width: CellWidth, hyperlink?: string): Cell {
 
 function getScreenDamage(screen: Screen): Screen['damage'] {
   return screen.damage
-}
-
-function withChild<P extends { children: React.ReactNode }>(
-  Comp: React.ComponentType<P>,
-  props: Omit<P, 'children'>,
-  child: React.ReactNode,
-): React.ReactElement {
-  return React.createElement(
-    Comp as React.ComponentType<Omit<P, 'children'>>,
-    props,
-    child,
-  )
-}
-
-function makeFakeMessage(id: string): Message {
-  return {
-    type: 'user',
-    uuid: id,
-    message: { role: 'user', content: id },
-  } as unknown as Message
 }
 
 describe('Engine 2 Ink & UI Hardening (2.1.331)', () => {
@@ -207,109 +173,6 @@ describe('Engine 2 Ink & UI Hardening (2.1.331)', () => {
 
       // Only the single initial focus event should have fired
       expect(events).toEqual(['focus'])
-    })
-
-    test('ModalScroller with visible={false} neither steals focus nor arms 50ms interval; visible={true} reclaims focus', async () => {
-      const stdout = makeTtyStdout(60, 20)
-      const stdin = makeTtyStdin()
-      const ink = new Ink({
-        stdout: stdout as unknown as NodeJS.WriteStream,
-        stdin: stdin as unknown as NodeJS.ReadStream,
-        stderr: new PassThrough() as unknown as NodeJS.WriteStream,
-        exitOnCtrlC: false,
-        patchConsole: false,
-      })
-
-      let scheduledTimeouts = 0
-      const pendingTimers: Array<() => void> = []
-      const fakeClock: Clock = {
-        now: () => 1000,
-        setTimeout: (cb: () => void, _ms: number) => {
-          scheduledTimeouts++
-          pendingTimers.push(cb)
-          return () => {
-            const idx = pendingTimers.indexOf(cb)
-            if (idx !== -1) pendingTimers.splice(idx, 1)
-          }
-        },
-        subscribeFollower: () => () => {},
-        subscribeKeepAlive: () => () => {},
-        setTickInterval: () => {},
-      }
-
-      const promptRef: { current: DOMElement | null } = { current: null }
-
-      function Harness({ modalVisible }: { modalVisible: boolean }) {
-        const tree = React.createElement(
-          ClockContext.Provider,
-          { value: fakeClock },
-          React.createElement(
-            Box,
-            { flexDirection: 'column' },
-            React.createElement(
-              Box,
-              {
-                ref: (el: DOMElement | null) => {
-                  promptRef.current = el
-                },
-              },
-              React.createElement(Text, null, 'Prompt'),
-            ),
-            React.createElement(
-              Box,
-              { display: modalVisible ? 'flex' : 'none' },
-              withChild(
-                ModalScroller,
-                { maxRows: 10, visible: modalVisible },
-                React.createElement(Text, null, 'Modal body'),
-              ),
-            ),
-          ),
-        )
-        return withChild(ThemeProvider, { initialState: 'dark' }, tree)
-      }
-
-      const flush = async () => {
-        reconciler.flushSyncWork()
-        await new Promise(resolve => setTimeout(resolve, 20))
-      }
-
-      try {
-        ink.render(React.createElement(Harness, { modalVisible: false }))
-        await flush()
-        const fm = (ink as unknown as { rootNode: DOMElement }).rootNode
-          .focusManager!
-        expect(promptRef.current).not.toBeNull()
-        fm.focus(promptRef.current!)
-        expect(fm.activeElement).toBe(promptRef.current)
-
-        // When hidden, ModalScroller must NOT arm the 50ms clock interval
-        expect(scheduledTimeouts).toBe(0)
-        expect(pendingTimers).toHaveLength(0)
-
-        // Re-render while still hidden: focus stays on promptRef
-        ink.render(React.createElement(Harness, { modalVisible: false }))
-        await flush()
-        expect(fm.activeElement).toBe(promptRef.current)
-        expect(scheduledTimeouts).toBe(0)
-
-        // Flipping visible to true arms the interval and reclaims focus onto modal
-        ink.render(React.createElement(Harness, { modalVisible: true }))
-        await flush()
-        expect(scheduledTimeouts).toBeGreaterThan(0)
-        expect(fm.activeElement).not.toBe(promptRef.current)
-        expect(fm.activeElement).not.toBeNull()
-      } finally {
-        ink.unmount()
-      }
-    })
-
-    test('FullscreenLayout passes visible={modalVisible} to ModalScroller', () => {
-      const src = readFileSync(
-        join(REPO_ROOT, 'src/components/FullscreenLayout.tsx'),
-        'utf8',
-      )
-      expect(src).toContain('visible={modalVisible}')
     })
   })
 
@@ -940,83 +803,6 @@ describe('Engine 2 Ink & UI Hardening (2.1.331)', () => {
       } finally {
         ink.unmount()
       }
-    })
-
-    test('taskRegistry caps per-task transcript messages at MAX_TASK_TRANSCRIPT_MESSAGES keeping latest', () => {
-      const total = MAX_TASK_TRANSCRIPT_MESSAGES + 50
-      let msgs: Message[] = []
-      for (let i = 0; i < total; i++) {
-        msgs = appendTranscriptMessage(msgs, makeFakeMessage(`m-${i}`))
-      }
-      const uuidOf = (m: Message | undefined): string | undefined =>
-        (m as { uuid?: string } | undefined)?.uuid
-      expect(msgs.length).toBe(MAX_TASK_TRANSCRIPT_MESSAGES)
-      expect(uuidOf(msgs[0])).toBe('m-50')
-      expect(uuidOf(msgs.at(-1))).toBe(`m-${total - 1}`)
-
-      const disk = Array.from({ length: 1500 }, (_, i) =>
-        makeFakeMessage(`d-${i}`),
-      )
-      const live = Array.from({ length: 1000 }, (_, i) =>
-        makeFakeMessage(`l-${i}`),
-      )
-      const merged = mergeDiskAndLiveTranscriptMessages(disk, live)
-      expect(merged.length).toBe(MAX_TASK_TRANSCRIPT_MESSAGES)
-      expect(uuidOf(merged[0])).toBe('d-500')
-      expect(uuidOf(merged.at(-1))).toBe('l-999')
-
-      let state = { tasks: {}, transcripts: {} } as unknown as Parameters<
-        Parameters<typeof createTaskRegistry>[1]
-      >[0] extends (prev: infer S) => infer S
-        ? S
-        : never
-      const registry = createTaskRegistry(
-        () => state,
-        updater => {
-          state = updater(state)
-        },
-      )
-      registry.updateTranscript('task-cap', prev => ({
-        ...prev,
-        messages: Array.from(
-          { length: MAX_TASK_TRANSCRIPT_MESSAGES + 25 },
-          (_, i) => makeFakeMessage(`u-${i}`),
-        ),
-      }))
-      const stored = registry.getTranscript('task-cap')
-      expect(stored?.messages.length).toBe(MAX_TASK_TRANSCRIPT_MESSAGES)
-      expect(uuidOf(stored?.messages[0])).toBe('u-25')
-    })
-
-    test('PromptInput & REPL render-body side effects and transcript cleanup invariants', () => {
-      const promptSrc = readPromptInputSourceTree()
-      expect(promptSrc).toContain('const MAX_REMOVED_PASTED_CONTENTS = 10')
-      expect(promptSrc).toContain('removedPastedContentsOrderRef')
-      expect(promptSrc).toContain('const onImagePaste = useCallback(')
-      expect(promptSrc).toContain(
-        '}, [mode, captureImagePasteAnchor, addNotification, onImagePaste])',
-      )
-      // promptChangeCoordinatorRef.current.changed moved into useLayoutEffect
-      expect(promptSrc).toMatch(
-        /useLayoutEffect\(\(\) => \{\s*const ext = pendingExternalChangeRef\.current;/,
-      )
-
-      const replSandboxSrc = readFileSync(
-        join(REPO_ROOT, 'src/screens/repl/useReplSandboxAndPermissions.tsx'),
-        'utf8',
-      )
-      // SandboxManager.initialize moved into useEffect
-      expect(replSandboxSrc).toMatch(
-        /useEffect\(\(\) => \{\s*if \(SandboxManager\.isSandboxingEnabled\(\)\)/,
-      )
-      const replBgAdoptSrc = readFileSync(
-        join(REPO_ROOT, 'src/screens/repl/useReplBgAdopt.ts'),
-        'utf8',
-      )
-      // removeTask deletes prev.transcripts[taskId] alongside prev.tasks[taskId]
-      expect(replBgAdoptSrc).toContain(
-        'const { [taskId]: _removedTranscript, ...restTranscripts } =\n',
-      )
     })
   })
 

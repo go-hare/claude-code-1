@@ -1,6 +1,5 @@
 import {
   type AnsiCode,
-  type Char,
   ansiCodesToString,
   reduceAnsiCodes,
   tokenize,
@@ -47,9 +46,7 @@ export default function sliceAnsi(
       token.type === 'ansi'
         ? 0
         : token.type === 'char'
-          ? token.fullWidth
-            ? 2
-            : stringWidth(token.value)
+          ? stringWidth(token.value)
           : 0
 
     // Break AFTER trailing zero-width marks — a combining mark attaches to
@@ -61,7 +58,7 @@ export default function sliceAnsi(
     // !include guard ensures empty slices (start===end) stay empty even
     // when the string starts with a zero-width char (BOM, ZWJ).
     if (end !== undefined && position >= end) {
-      if (token.type === 'ansi' || width > 0 || !include) break
+      if (token.type !== 'char' || width > 0 || !include) break
     }
 
     if (token.type === 'ansi') {
@@ -84,11 +81,15 @@ export default function sliceAnsi(
       }
 
       if (include) {
-        result += (token as Char).value
+        result += token.type === 'char' ? token.value : token.code
       }
 
       position += width
     }
+  }
+
+  if (!include) {
+    return ''
   }
 
   // Only undo start codes that are still active

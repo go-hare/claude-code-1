@@ -1,6 +1,8 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import {
+  getMainLoopModelOverride,
   getPromptRenderEpoch,
+  getRefusalFallbackModelLatch,
   getSessionId,
   isSessionPersistenceDisabled,
 } from 'src/bootstrap/state.js'
@@ -234,7 +236,18 @@ export async function* prepareQueryTurn(
 
   const initialAppState = getAppState()
   const stickyModel = stickyControl?.model
+  const refusalLatch = getRefusalFallbackModelLatch()
+  const currentOverride = getMainLoopModelOverride()
+  const refusalLatchedModel =
+    refusalLatch?.fallbackModel &&
+    (currentOverride == null ||
+      currentOverride.toLowerCase() ===
+        refusalLatch.fallbackModel.toLowerCase())
+      ? (resolveModelSpec(refusalLatch.fallbackModel) ??
+        refusalLatch.fallbackModel)
+      : undefined
   const initialMainLoopModel =
+    refusalLatchedModel ??
     (stickyModel ? resolveModelSpec(stickyModel) : undefined) ??
     (userSpecifiedModel ? resolveModelSpec(userSpecifiedModel) : undefined) ??
     getMainLoopModel()
@@ -244,6 +257,9 @@ export async function* prepareQueryTurn(
   const normalizedBasePermissionLayers: HostPermissionLayer[] | undefined =
     basePermissionLayers?.flatMap<HostPermissionLayer>(layer => {
       if (layer.kind !== 'model') return [layer]
+      if (refusalLatchedModel !== undefined) {
+        return [{ kind: 'model', mainLoopModel: refusalLatchedModel }]
+      }
       const resolved = resolveModelSpec(layer.mainLoopModel)
       return resolved !== undefined
         ? [{ kind: 'model', mainLoopModel: resolved }]

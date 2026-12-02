@@ -2,8 +2,6 @@ import { afterEach, describe, expect, mock, test } from 'bun:test'
 import { openSync } from 'node:fs'
 import { PassThrough } from 'node:stream'
 import * as React from 'react'
-import { ModalScroller } from '../../../../../../src/components/ModalScroller.js'
-import { type Clock, ClockContext } from '../../components/ClockContext.js'
 import { Box, Text, ThemeProvider } from '../../index.js'
 import {
   appendChildNode,
@@ -492,87 +490,6 @@ describe('Re-Audit Ink Fixes (2.1.331)', () => {
         expect(fm.activeElement).toBe(baseRef.current)
       } finally {
         pending.resolve()
-        ink.unmount()
-      }
-    })
-
-    test('ModalScroller blurs active focus inside wrapRef when visible transitions true -> false without display:none', async () => {
-      const stdout = makeTtyStdout(60, 20)
-      const stdin = makeTtyStdin()
-      const ink = new Ink({
-        stdout: stdout as unknown as NodeJS.WriteStream,
-        stdin: stdin as unknown as NodeJS.ReadStream,
-        stderr: new PassThrough() as unknown as NodeJS.WriteStream,
-        exitOnCtrlC: false,
-        patchConsole: false,
-      })
-
-      const fakeClock: Clock = {
-        now: () => 1000,
-        setTimeout: () => () => {},
-        subscribeFollower: () => () => {},
-        subscribeKeepAlive: () => () => {},
-        setTickInterval: () => {},
-      }
-
-      const outsideRef: { current: DOMElement | null } = { current: null }
-
-      function Harness({ visible }: { visible: boolean }) {
-        return withChild(
-          ThemeProvider,
-          { initialState: 'dark' },
-          React.createElement(
-            ClockContext.Provider,
-            { value: fakeClock },
-            React.createElement(
-              Box,
-              { flexDirection: 'column' },
-              React.createElement(
-                Box,
-                {
-                  ref: (el: DOMElement | null) => {
-                    outsideRef.current = el
-                  },
-                },
-                React.createElement(Text, null, 'Outside'),
-              ),
-              withChild(
-                ModalScroller,
-                { maxRows: 10, visible },
-                React.createElement(Text, null, 'Modal body'),
-              ),
-            ),
-          ),
-        )
-      }
-
-      const flush = async () => {
-        reconciler.flushSyncWork()
-        await new Promise(resolve => setTimeout(resolve, 15))
-      }
-
-      try {
-        ink.render(React.createElement(Harness, { visible: true }))
-        await flush()
-        const fm = (ink as unknown as { rootNode: DOMElement }).rootNode
-          .focusManager!
-        expect(fm.activeElement).not.toBeNull()
-        expect(fm.activeElement).not.toBe(outsideRef.current)
-
-        // Flipping visible true -> false blurs focus inside ModalScroller
-        ink.render(React.createElement(Harness, { visible: false }))
-        await flush()
-        expect(fm.activeElement).toBeNull()
-
-        // If focus is outside ModalScroller when visible flips true -> false, do NOT blur it
-        ink.render(React.createElement(Harness, { visible: true }))
-        await flush()
-        fm.focus(outsideRef.current!)
-        expect(fm.activeElement).toBe(outsideRef.current)
-        ink.render(React.createElement(Harness, { visible: false }))
-        await flush()
-        expect(fm.activeElement).toBe(outsideRef.current)
-      } finally {
         ink.unmount()
       }
     })

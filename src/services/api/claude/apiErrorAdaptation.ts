@@ -2,11 +2,19 @@ import { APIError } from '@anthropic-ai/sdk/error'
 import type { BetaMessageStreamParams } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { markEffortUnsupported } from 'src/bootstrap/state.js'
 import {
+  AFK_MODE_BETA_HEADER,
+  CACHE_DIAGNOSIS_BETA_HEADER,
   CONTEXT_1M_BETA_HEADER,
   DANGEROUS_TOOL_USE_BETA_HEADER,
   EFFORT_BETA_HEADER,
+  FALLBACK_CREDIT_BETA_HEADER,
+  FAST_MODE_BETA_HEADER,
   MID_CONVERSATION_SYSTEM_BETA_HEADER,
   PROMPT_CACHING_SCOPE_BETA_HEADER,
+  SERVER_SIDE_FALLBACK_BETA_HEADER,
+  SERVER_SIDE_FALLBACK_CATEGORY_BETA_HEADER,
+  STRUCTURED_OUTPUTS_BETA_HEADER,
+  TASK_BUDGETS_BETA_HEADER,
   THINKING_BINDING_CONTROLS_BETA_HEADER,
   THINKING_DISPLAY_UPDATES_BETA_HEADER,
   THINKING_RESUMPTION_BETA_HEADER,
@@ -23,6 +31,7 @@ import {
 } from 'src/utils/thinking.js'
 import {
   markRelayThinkingStripRecorded,
+  markThinkingResumptionRefused,
   stickyRejectBeta,
 } from '../../../bootstrap/state.js'
 import type { Tools } from '../../../Tool.js'
@@ -74,6 +83,34 @@ import {
   type Options,
   ToolSearchRefusalError,
 } from './types.js'
+
+/**
+ * Betas that must be sticky-rejected across retries and subsequent turns in
+ * the session when refused by the API/proxy so dynamic re-injection paths
+ * (`planServerRefusalFallbackBetas`, `planFallbackCreditBeta`, cache-diagnosis,
+ * fast/afk mode, structured outputs, thinking betas, etc.) do not loop 400s.
+ * Excludes `CONTEXT_1M_BETA_HEADER` (handled by `decideContext1mBetaRetry`)
+ * and `EFFORT_BETA_HEADER` (handled by `leavesEffortSupportAlone` / `markEffortUnsupported`).
+ */
+const STICKY_REJECTABLE_BETAS = new Set<string>(
+  [
+    PROMPT_CACHING_SCOPE_BETA_HEADER,
+    SERVER_SIDE_FALLBACK_BETA_HEADER,
+    SERVER_SIDE_FALLBACK_CATEGORY_BETA_HEADER,
+    FALLBACK_CREDIT_BETA_HEADER,
+    CACHE_DIAGNOSIS_BETA_HEADER,
+    DANGEROUS_TOOL_USE_BETA_HEADER,
+    THINKING_DISPLAY_UPDATES_BETA_HEADER,
+    THINKING_BINDING_CONTROLS_BETA_HEADER,
+    THINKING_TOKEN_COUNT_BETA_HEADER,
+    THINKING_RESUMPTION_BETA_HEADER,
+    MID_CONVERSATION_SYSTEM_BETA_HEADER,
+    FAST_MODE_BETA_HEADER,
+    AFK_MODE_BETA_HEADER,
+    STRUCTURED_OUTPUTS_BETA_HEADER,
+    TASK_BUDGETS_BETA_HEADER,
+  ].filter(Boolean),
+)
 
 export function recordMediaItemCapSuccess(params: {
   options: Options
@@ -149,6 +186,11 @@ export function createApiErrorAdapter(deps: {
     state,
   } = deps
 
+  const recordRejectedBeta = (header: string): void => {
+    state.rejectedBetas ??= new Set<string>()
+    state.rejectedBetas.add(header)
+  }
+
   return (error: unknown): string | undefined => {
     const lastBetas = state.lastRequestBetas ?? []
     const token = classifyThinkingDisplayRetry(
@@ -178,23 +220,28 @@ export function createApiErrorAdapter(deps: {
       },
     )
     if (token === 'retry:thinking-display-updates') {
+      recordRejectedBeta(THINKING_DISPLAY_UPDATES_BETA_HEADER)
       state.betas = state.betas.filter(
         b => b !== THINKING_DISPLAY_UPDATES_BETA_HEADER,
       )
     }
     if (token === 'retry:thinking-binding-controls') {
       state.lastSentBindingControls = false
+      recordRejectedBeta(THINKING_BINDING_CONTROLS_BETA_HEADER)
       state.betas = state.betas.filter(
         b => b !== THINKING_BINDING_CONTROLS_BETA_HEADER,
       )
     }
     if (token === 'retry:thinking-token-count-beta') {
       state.lastSentTokenCount = false
+      recordRejectedBeta(THINKING_TOKEN_COUNT_BETA_HEADER)
       state.betas = state.betas.filter(
         b => b !== THINKING_TOKEN_COUNT_BETA_HEADER,
       )
     }
     if (token === 'retry:thinking-resumption-beta') {
+      recordRejectedBeta(THINKING_RESUMPTION_BETA_HEADER)
+      stickyRejectBeta(THINKING_RESUMPTION_BETA_HEADER)
       state.betas = state.betas.filter(
         b => b !== THINKING_RESUMPTION_BETA_HEADER,
       )
@@ -211,11 +258,13 @@ export function createApiErrorAdapter(deps: {
       token === 'retry:safeguards' ||
       token === 'retry:safeguards-unclaimed'
     ) {
+      recordRejectedBeta(DANGEROUS_TOOL_USE_BETA_HEADER)
       state.betas = state.betas.filter(
         b => b !== DANGEROUS_TOOL_USE_BETA_HEADER,
       )
     }
     if (token === 'retry:effort-unsupported') {
+      recordRejectedBeta(EFFORT_BETA_HEADER)
       state.betas = state.betas.filter(b => b !== EFFORT_BETA_HEADER)
       if (options.leavesEffortSupportAlone) {
         state.effort = undefined
@@ -277,10 +326,24 @@ export function createApiErrorAdapter(deps: {
       state.betas = state.betas.filter(b => !rejectedSet.has(b))
       for (const h of rejectedSet) {
         state.strippedBedrockBetas.add(h)
+        recordRejectedBeta(h)
+        if (STICKY_REJECTABLE_BETAS.has(h)) {
+          stickyRejectBeta(h)
+        }
+        if (h === THINKING_RESUMPTION_BETA_HEADER) {
+          markThinkingResumptionRefused()
+        }
       }
       if (rejectedSet.has(PROMPT_CACHING_SCOPE_BETA_HEADER)) {
-        stickyRejectBeta(PROMPT_CACHING_SCOPE_BETA_HEADER)
         state.system = buildSystem()
+      }
+      if (
+        rejectedSet.has(MID_CONVERSATION_SYSTEM_BETA_HEADER) &&
+        state.midConvFallback
+      ) {
+        state.messagesForAPI = state.midConvFallback()
+        state.midConvFallback = null
+        clearBetasCaches()
       }
       if (
         rejectedSet.has(EFFORT_BETA_HEADER) &&

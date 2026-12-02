@@ -47,6 +47,7 @@ import { isEnvTruthy, isRunningOnHomespace } from './utils/envUtils.js';
 import { type FpsMetrics, FpsTracker } from './utils/fpsTracker.js';
 import { updateGithubRepoPathMapping } from './utils/githubRepoPathMapping.js';
 import { applyConfigEnvironmentVariables } from './utils/managedEnv.js';
+import { configureGlobalAgents } from './utils/proxy.js';
 import type { PermissionMode } from './utils/permissions/PermissionMode.js';
 import {
   getFrameTimingLogPath,
@@ -399,7 +400,29 @@ export async function showSetupScreens(
   // In bypass mode (CI/CD, automation), we trust the environment so apply all variables
   // In normal mode, this happens after the trust dialog is accepted
   // This includes potentially dangerous environment variables from untrusted sources
+  const prevTransportEnv = [
+    process.env.HTTPS_PROXY,
+    process.env.https_proxy,
+    process.env.HTTP_PROXY,
+    process.env.http_proxy,
+    process.env.NO_PROXY,
+    process.env.no_proxy,
+    process.env.ANTHROPIC_BASE_URL,
+  ];
   applyConfigEnvironmentVariables();
+  const nextTransportEnv = [
+    process.env.HTTPS_PROXY,
+    process.env.https_proxy,
+    process.env.HTTP_PROXY,
+    process.env.http_proxy,
+    process.env.NO_PROXY,
+    process.env.no_proxy,
+    process.env.ANTHROPIC_BASE_URL,
+  ];
+  if (nextTransportEnv.some((v, i) => v !== prevTransportEnv[i])) {
+    configureGlobalAgents();
+    resetGrowthBook({ preservePendingExposures: true });
+  }
 
   // Initialize telemetry after env vars are applied so OTEL endpoint env vars and
   // otelHeadersHelper (which requires trust to execute) are available.

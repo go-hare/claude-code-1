@@ -1,4 +1,5 @@
-import { stringWidth } from './stringWidth.js'
+import { calibratedSliceAnsi } from './output.js'
+import { needsWidthCalibration, stringWidth } from './stringWidth.js'
 import type { Styles } from './styles.js'
 import { expandTabsForWrap } from './tabstops.js'
 import { wrapAnsi } from './wrapAnsi.js'
@@ -6,8 +7,11 @@ import sliceAnsiFallback from './utils/sliceAnsi.js'
 
 const ELLIPSIS = '…'
 
-/** densable `Sr` — Bun.sliceAnsi when present; Node falls back to sliceAnsi. */
+/** densable `Sr` — calibrated sliceAnsi (Bun.sliceAnsi fast path; Node falls back to sliceAnsi). */
 function sliceAnsi(text: string, start: number, end?: number): string {
+  if (needsWidthCalibration(text)) {
+    return calibratedSliceAnsi(text, start, end)
+  }
   const bunSlice =
     typeof Bun !== 'undefined' && typeof Bun.sliceAnsi === 'function'
       ? Bun.sliceAnsi
@@ -18,10 +22,13 @@ function sliceAnsi(text: string, start: number, end?: number): string {
 }
 
 function sliceFit(text: string, start: number, end: number): string {
-  let sliced = sliceAnsi(text, start, end)
-  while (end > start && stringWidth(sliced) > end - start) {
-    end--
-    sliced = sliceAnsi(text, start, end)
+  const maxCols = end - start
+  if (maxCols <= 0) return ''
+  let curEnd = end
+  let sliced = sliceAnsi(text, start, curEnd)
+  while (curEnd > start && stringWidth(sliced) > maxCols) {
+    curEnd--
+    sliced = sliceAnsi(text, start, curEnd)
   }
   return sliced
 }

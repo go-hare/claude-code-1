@@ -19,9 +19,12 @@ import {
   CONTEXT_MANAGEMENT_BETA_HEADER,
   copyBetaHeaderToExtraBody,
   DANGEROUS_TOOL_USE_BETA_HEADER,
+  EFFORT_BETA_HEADER,
+  FALLBACK_CREDIT_BETA_HEADER,
   FAST_MODE_BETA_HEADER,
   REDACT_THINKING_BETA_HEADER,
   STRUCTURED_OUTPUTS_BETA_HEADER,
+  TASK_BUDGETS_BETA_HEADER,
   THINKING_BINDING_CONTROLS_BETA_HEADER,
   THINKING_DISPLAY_UPDATES_BETA_HEADER,
   THINKING_RESUMPTION_BETA_HEADER,
@@ -156,12 +159,17 @@ export function createParamsFromContext(deps: {
   } = deps
 
   return (retryContext: RetryContext): BetaMessageStreamParams => {
+    const isBetaRejectedForRequest = (header: string): boolean =>
+      state.rejectedBetas?.has(header) === true || isStickyBetaRejected(header)
+
     const omitContext1mBeta =
       (state.context1mBetaRetryPhase !== 'idle' &&
         state.context1mBetaRetryPhase !== 'spent') ||
       isContext1mBetaRefusedForModel(retryContext.model)
     let betasParams = state.betas.filter(
-      b => b !== CONTEXT_1M_BETA_HEADER || !omitContext1mBeta,
+      b =>
+        (b !== CONTEXT_1M_BETA_HEADER || !omitContext1mBeta) &&
+        state.rejectedBetas?.has(b) !== true,
     )
 
     // Append 1M beta dynamically for the Sonnet 1M experiment.
@@ -239,22 +247,26 @@ export function createParamsFromContext(deps: {
       ...((extraBodyParams.output_config as BetaOutputConfig) ?? {}),
     }
 
-    configureEffortParams(
-      state.effort,
-      outputConfig,
-      extraBodyParams,
-      betasParams,
-      options.model,
-    )
+    if (state.rejectedBetas?.has(EFFORT_BETA_HEADER) !== true) {
+      configureEffortParams(
+        state.effort,
+        outputConfig,
+        extraBodyParams,
+        betasParams,
+        options.model,
+      )
+    }
     if (isEffortUnsupported(options.model)) {
       delete (outputConfig as { effort?: unknown }).effort
     }
 
-    configureTaskBudgetParams(
-      options.taskBudget,
-      outputConfig as BetaOutputConfig & { task_budget?: TaskBudgetParam },
-      betasParams,
-    )
+    if (!isBetaRejectedForRequest(TASK_BUDGETS_BETA_HEADER)) {
+      configureTaskBudgetParams(
+        options.taskBudget,
+        outputConfig as BetaOutputConfig & { task_budget?: TaskBudgetParam },
+        betasParams,
+      )
+    }
 
     // densable wGo — attach format only when mCn supports structured outputs
     // (CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS / JK / provider / model gates).
@@ -264,7 +276,10 @@ export function createParamsFromContext(deps: {
       modelSupportsStructuredOutputs(options.model)
     ) {
       outputConfig.format = options.outputFormat as BetaJSONOutputFormat
-      if (!betasParams.includes(STRUCTURED_OUTPUTS_BETA_HEADER)) {
+      if (
+        !isBetaRejectedForRequest(STRUCTURED_OUTPUTS_BETA_HEADER) &&
+        !betasParams.includes(STRUCTURED_OUTPUTS_BETA_HEADER)
+      ) {
         betasParams.push(STRUCTURED_OUTPUTS_BETA_HEADER)
       }
     }
@@ -506,6 +521,7 @@ export function createParamsFromContext(deps: {
     // densable `JPe(ye)` @184958046 — thinking-resumption header.
     if (
       shouldSendThinkingResumptionBeta(options.model) &&
+      !isBetaRejectedForRequest(THINKING_RESUMPTION_BETA_HEADER) &&
       !betasParams.includes(THINKING_RESUMPTION_BETA_HEADER)
     ) {
       betasParams.push(THINKING_RESUMPTION_BETA_HEADER)
@@ -585,7 +601,9 @@ export function createParamsFromContext(deps: {
     // `speed='fast'` stays dynamic so cooldown still suppresses the actual
     // fast-mode request without changing the cache key.
     let speed: BetaMessageStreamParams['speed']
+    const fastModeBetaRejected = isBetaRejectedForRequest(FAST_MODE_BETA_HEADER)
     const isFastModeForRetry =
+      !fastModeBetaRejected &&
       isFastModeEnabled() &&
       isFastModeAvailable() &&
       !isFastModeCooldown() &&
@@ -594,7 +612,11 @@ export function createParamsFromContext(deps: {
     if (isFastModeForRetry) {
       speed = 'fast'
     }
-    if (fastModeHeaderLatched && !betasParams.includes(FAST_MODE_BETA_HEADER)) {
+    if (
+      fastModeHeaderLatched &&
+      !fastModeBetaRejected &&
+      !betasParams.includes(FAST_MODE_BETA_HEADER)
+    ) {
       betasParams.push(FAST_MODE_BETA_HEADER)
     }
 
@@ -605,6 +627,7 @@ export function createParamsFromContext(deps: {
         afkHeaderLatched &&
         shouldIncludeFirstPartyOnlyBetas() &&
         isAgenticQuery &&
+        !isBetaRejectedForRequest(AFK_MODE_BETA_HEADER) &&
         !betasParams.includes(AFK_MODE_BETA_HEADER)
       ) {
         betasParams.push(AFK_MODE_BETA_HEADER)
@@ -615,6 +638,7 @@ export function createParamsFromContext(deps: {
     // sticky sent&&!rejected (latched above via MWT/pje).
     if (
       isStickyBetaSentActive(CACHE_DIAGNOSIS_BETA_HEADER) &&
+      state.rejectedBetas?.has(CACHE_DIAGNOSIS_BETA_HEADER) !== true &&
       !betasParams.includes(CACHE_DIAGNOSIS_BETA_HEADER)
     ) {
       betasParams.push(CACHE_DIAGNOSIS_BETA_HEADER)
@@ -708,12 +732,21 @@ export function createParamsFromContext(deps: {
         betas: betasWithEk,
       })
       requestBetas = rkd.betas
-      creditStamp = planFallbackCreditStamp({
-        creditCode: options.fallbackCreditCode,
-      })
+      creditStamp = isBetaRejectedForRequest(FALLBACK_CREDIT_BETA_HEADER)
+        ? {}
+        : planFallbackCreditStamp({
+            creditCode: options.fallbackCreditCode,
+          })
+      if (state.rejectedBetas && state.rejectedBetas.size > 0) {
+        requestBetas = requestBetas.filter(b => !state.rejectedBetas!.has(b))
+      }
       // refresh lastRequestBetas / sendBetas with ekd+rkd headers
       state.lastRequestBetas = requestBetas
     } catch {
+      if (state.rejectedBetas && state.rejectedBetas.size > 0) {
+        requestBetas = requestBetas.filter(b => !state.rejectedBetas!.has(b))
+        state.lastRequestBetas = requestBetas
+      }
       // densable optional when helpers unavailable
     }
     const sendBetasWithFallback =
@@ -778,12 +811,12 @@ export function createParamsFromContext(deps: {
 }
 
 /**
- * Compute initial query log scalars synchronously so the fire-and-forget
- * .then() closure doesn't pin paramsFromContext's full closure scope, and
- * return langfuseThinking for observability.
+ * Log initial query telemetry from the already-constructed attempt-1 request
+ * params (avoiding any pre-attempt stateful dry-run of `paramsFromContext`),
+ * and return langfuseThinking for observability.
  */
 export function logInitialAPIQuery(params: {
-  paramsFromContext: (retryContext: RetryContext) => BetaMessageStreamParams
+  queryParams: BetaMessageStreamParams
   options: Options
   thinkingConfig: ThinkingConfig
   useBetas: boolean
@@ -791,7 +824,7 @@ export function logInitialAPIQuery(params: {
   previousRequestId: string | undefined
 }): BetaMessageStreamParams['thinking'] | undefined {
   const {
-    paramsFromContext,
+    queryParams,
     options,
     thinkingConfig,
     useBetas,
@@ -799,10 +832,6 @@ export function logInitialAPIQuery(params: {
     previousRequestId,
   } = params
   let langfuseThinking: BetaMessageStreamParams['thinking'] | undefined
-  const queryParams = paramsFromContext({
-    model: options.model,
-    thinkingConfig,
-  })
   const logMessagesLength = queryParams.messages.length
   const logBetas = useBetas ? (queryParams.betas ?? []) : []
   const logEffortValue = queryParams.output_config?.effort

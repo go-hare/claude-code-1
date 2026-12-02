@@ -4,26 +4,19 @@ import { logForDebugging } from '../utils/debug.js'
 import { applyColor, applyTextStyles } from './colorize.js'
 import type { DOMNode } from './dom.js'
 import type Output from './output.js'
+import { calibratedSliceAnsi as sliceAnsi } from './output.js'
 import { stringWidth } from './stringWidth.js'
 import type { Color } from './styles.js'
 import { expandTabsForWrap } from './tabstops.js'
-import sliceAnsiFallback from './utils/sliceAnsi.js'
-
-function sliceAnsi(text: string, start: number, end?: number): string {
-  const bunSlice =
-    typeof Bun !== 'undefined' && typeof Bun.sliceAnsi === 'function'
-      ? Bun.sliceAnsi
-      : undefined
-  return bunSlice
-    ? bunSlice(text, start, end)
-    : sliceAnsiFallback(text, start, end)
-}
 
 function sliceFit(text: string, start: number, end: number): string {
-  let sliced = sliceAnsi(text, start, end)
-  while (end > start && stringWidth(sliced) > end - start) {
-    end--
-    sliced = sliceAnsi(text, start, end)
+  const maxCols = end - start
+  if (maxCols <= 0) return ''
+  let curEnd = end
+  let sliced = sliceAnsi(text, start, curEnd)
+  while (curEnd > start && stringWidth(sliced) > maxCols) {
+    curEnd--
+    sliced = sliceAnsi(text, start, curEnd)
   }
   return sliced
 }

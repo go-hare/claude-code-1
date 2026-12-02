@@ -232,13 +232,16 @@ function transformResumedStreamEvent(
   }
 }
 
-function* closeIncompleteOpenTextBlock(
+function* closeIncompleteOpenBlock(
   state: ResumptionStreamState,
 ): Generator<BetaRawMessageStreamEvent> {
-  if (state.open?.incomplete && state.open.block.type === 'text') {
+  if (state.open?.incomplete) {
+    const index = state.open.index
+    state.open = undefined
+    state.nextIndex = Math.max(state.nextIndex, index + 1)
     yield {
       type: 'content_block_stop',
-      index: state.open.index,
+      index,
     } as BetaRawMessageStreamEvent
   }
 }
@@ -311,7 +314,7 @@ export async function* wrapStreamWithResumption(
             continue
           }
           if (typeof event.delta.stop_reason === 'string') {
-            yield* closeIncompleteOpenTextBlock(state)
+            yield* closeIncompleteOpenBlock(state)
             yield event
             continue
           }
@@ -365,13 +368,14 @@ export async function* wrapStreamWithResumption(
       }
     }
     if (nextStream === undefined) {
-      yield* closeIncompleteOpenTextBlock(state)
+      const hadIncompleteBlock = state.open?.incomplete === true
+      yield* closeIncompleteOpenBlock(state)
       yield {
         ...paused.frame,
         delta: {
           ...paused.frame.delta,
           stop_reason:
-            paused.limit === 'pause_turn' && state.open?.incomplete !== true
+            paused.limit === 'pause_turn' && !hadIncompleteBlock
               ? 'pause_turn'
               : 'max_tokens',
         },

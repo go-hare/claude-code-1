@@ -7,7 +7,7 @@ import { InkHostSlot } from './instances.js'
 import type { Rectangle } from './layout/geometry.js'
 import { LayoutDisplay, LayoutEdge, type LayoutNode } from './layout/node.js'
 import type Output from './output.js'
-import type { Clip } from './output.js'
+import { calibratedSliceAnsi as sliceAnsi, type Clip } from './output.js'
 import renderBorder from './render-border.js'
 import type { Screen } from './screen.js'
 import { MAX_TREE_DEPTH, warnTreeDepthExceeded } from './maxTreeDepth.js'
@@ -37,7 +37,6 @@ import {
 } from './tabstops.js'
 import { isXtermJs } from './terminal.js'
 import { createTokenizer } from './termio/tokenize.js'
-import sliceAnsiFallback from './utils/sliceAnsi.js'
 import { widestLine } from './widest-line.js'
 import wrapText from './wrap-text.js'
 
@@ -1252,21 +1251,14 @@ function joinSegmentTexts(segments: StyledSegment[]): string {
 
 const ELLIPSIS = '…'
 
-function sliceAnsi(text: string, start: number, end?: number): string {
-  const bunSlice =
-    typeof Bun !== 'undefined' && typeof Bun.sliceAnsi === 'function'
-      ? Bun.sliceAnsi
-      : undefined
-  return bunSlice
-    ? bunSlice(text, start, end)
-    : sliceAnsiFallback(text, start, end)
-}
-
 function sliceFit(text: string, start: number, end: number): string {
-  let sliced = sliceAnsi(text, start, end)
-  while (end > start && stringWidth(sliced) > end - start) {
-    end--
-    sliced = sliceAnsi(text, start, end)
+  const maxCols = end - start
+  if (maxCols <= 0) return ''
+  let curEnd = end
+  let sliced = sliceAnsi(text, start, curEnd)
+  while (curEnd > start && stringWidth(sliced) > maxCols) {
+    curEnd--
+    sliced = sliceAnsi(text, start, curEnd)
   }
   return sliced
 }

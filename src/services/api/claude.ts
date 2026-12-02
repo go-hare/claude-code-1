@@ -406,6 +406,7 @@ async function* queryModel(
     lastRequestBetas: undefined,
     lastRequestBedrockBetas: [],
     strippedBedrockBetas: new Set<string>(),
+    rejectedBetas: new Set<string>(),
     lastSentThinkingDisplay: undefined,
     lastSentBindingControls: false,
     lastSentTokenCount: false,
@@ -453,6 +454,7 @@ async function* queryModel(
     deferredServerFallbackHop: undefined,
     lastServerFallbackHop: undefined,
     malformedFallbackBlockIndexes: new Set<number>(),
+    skippedFallbackBlockIndexes: new Set<number>(),
     thinkingOnlyWatchdogRetryCount: 0,
     thinkingOnlyStaleRetryCount: 0,
     outputFilteredRetryCount: 0,
@@ -506,14 +508,8 @@ async function* queryModel(
     state: adaptation,
   })
 
-  const langfuseThinking = logInitialAPIQuery({
-    paramsFromContext,
-    options,
-    thinkingConfig,
-    useBetas: anthropicCtx.useBetas,
-    isFastMode: anthropicCtx.isFastMode,
-    previousRequestId: prepared.previousRequestId,
-  })
+  let initialQueryLogged = false
+  let langfuseThinking: BetaMessageStreamParams['thinking'] | undefined
 
   // Official $Qn/$BQn second arg (HOn) — declared outside try so finally can stop.
   const sessionActivityAgentId = resolveSessionActivityAgentId({
@@ -555,6 +551,17 @@ async function* queryModel(
             queryCheckpoint('query_client_creation_end')
 
             const params = paramsFromContext(context)
+            if (!initialQueryLogged) {
+              initialQueryLogged = true
+              langfuseThinking = logInitialAPIQuery({
+                queryParams: params,
+                options,
+                thinkingConfig,
+                useBetas: anthropicCtx.useBetas,
+                isFastMode: anthropicCtx.isFastMode,
+                previousRequestId: prepared.previousRequestId,
+              })
+            }
             lastStreamClient = anthropic
             lastStreamParams = params
             captureAPIRequest(params, options.querySource)
@@ -648,6 +655,8 @@ async function* queryModel(
         runtime.stopReason = null
         runtime.streamCostCredit = 'none'
         runtime.isAdvisorInProgress = false
+        runtime.malformedFallbackBlockIndexes.clear()
+        runtime.skippedFallbackBlockIndexes?.clear()
 
         const attempt: StreamAttemptLoopState = {
           streamMessageInProgress: false,
@@ -990,6 +999,7 @@ async function* queryModel(
 
           // densable Tfb(Ne, So) — synthetic keep-alive pings when body bytes advance
           // without SSE events (custom gateway / ANTHROPIC_BASE_URL proxies).
+          let earlyReturnForCallerFallback = false
           for await (const partOrPing of withStreamKeepAlivePings(
             activeEventStream,
             streamResumptionActive || chunkTimesRef.current !== undefined
@@ -1028,20 +1038,33 @@ async function* queryModel(
               clearStreamIdleTimers,
             })
             if (action === 'return') {
-              return
+              earlyReturnForCallerFallback = true
+              break
             }
           }
 
-          const finalAction = yield* finalizeCompletedStream({
-            messages,
-            signal,
-            options,
-            runtime,
-            attempt,
-            clearStreamIdleTimers,
-          })
-          if (finalAction === 'return') {
-            return
+          if (earlyReturnForCallerFallback) {
+            // Capture response headers before finally releases streamResponse so
+            // logAPISuccessAndDuration runs with complete refusal telemetry.
+            // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
+            const resp = runtime.streamResponse as unknown as
+              | Response
+              | undefined
+            if (resp) {
+              runtime.responseHeaders = resp.headers
+            }
+          } else {
+            const finalAction = yield* finalizeCompletedStream({
+              messages,
+              signal,
+              options,
+              runtime,
+              attempt,
+              clearStreamIdleTimers,
+            })
+            if (finalAction === 'return') {
+              return
+            }
           }
         } catch (rawStreamingError) {
           yield* handleStreamingError({

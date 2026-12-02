@@ -14,6 +14,7 @@ import {
 import { getBootstrapSessionHost, HostSlot } from 'src/utils/sessionRoot.js'
 import type { QuerySource } from 'src/constants/querySource.js'
 import type { SystemAPIErrorMessage } from 'src/types/message.js'
+import type { EffortLevel } from 'src/utils/effort.js'
 import {
   isAwsAuthMaterialError,
   isAwsCredentialsProviderError,
@@ -653,17 +654,22 @@ export type FallbackTriggeredReason =
 export class FallbackTriggeredError extends Error {
   public readonly reason: FallbackTriggeredReason
   public readonly cause?: unknown
+  public readonly carriedEffort?: EffortLevel
 
   constructor(
     public readonly originalModel: string,
     public readonly fallbackModel: string,
     reason: FallbackTriggeredReason = 'overloaded',
     cause?: unknown,
+    carriedEffort?: EffortLevel,
   ) {
     super(`Model fallback triggered: ${originalModel} -> ${fallbackModel}`)
     this.name = 'FallbackTriggeredError'
     this.reason = reason
     this.cause = cause
+    if (carriedEffort !== undefined) {
+      this.carriedEffort = carriedEffort
+    }
   }
 }
 

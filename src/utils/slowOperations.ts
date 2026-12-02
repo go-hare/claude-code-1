@@ -13,7 +13,12 @@ import {
   jsonParse as safeJsonParse,
   jsonStringify as safeJsonStringify,
 } from './safeJson.js'
-import { getBootstrapSessionHost } from './sessionRoot.js'
+import {
+  getBootstrapSession,
+  getBootstrapSessionHost,
+  runWithSession,
+  type Session,
+} from './sessionRoot.js'
 
 type SlowOperationDebugLogger = (
   message: string,
@@ -25,6 +30,7 @@ const MAX_PENDING_SLOW_DEBUG_LOGS = 64
 type SlowOperationsHostState = {
   isLogging: boolean
   pendingDebugLogs: string[]
+  sessionRef?: WeakRef<Session>
 }
 
 // Host-scoped re-entrancy guard & pre-registration debug log buffer (official 2.1.331 `[W-5]`).
@@ -35,6 +41,7 @@ const slowOperationsHostSlot = new HostSlot<SlowOperationsHostState>(() => ({
   isLogging: false,
   pendingDebugLogs: [],
 }))
+const trackedSlowLogSessions = new Set<WeakRef<Session>>()
 
 function getSlowOperationsHostState(): SlowOperationsHostState {
   return slowOperationsHostSlot.of(getBootstrapSessionHost())
@@ -42,10 +49,37 @@ function getSlowOperationsHostState(): SlowOperationsHostState {
 
 let slowOperationDebugLogger: SlowOperationDebugLogger | undefined
 
+function flushPendingSlowLogsForCurrentHost(
+  logger: SlowOperationDebugLogger,
+): void {
+  const state = slowOperationsHostSlot.peek(getBootstrapSessionHost())
+  if (!state || state.pendingDebugLogs.length === 0 || state.isLogging) {
+    return
+  }
+  if (state.sessionRef) {
+    trackedSlowLogSessions.delete(state.sessionRef)
+    state.sessionRef = undefined
+  }
+  const queued = state.pendingDebugLogs.splice(0, state.pendingDebugLogs.length)
+  state.isLogging = true
+  try {
+    for (const message of queued) {
+      logger(message)
+    }
+  } finally {
+    state.isLogging = false
+  }
+}
+
 function emitSlowOperationDebugLog(message: string): void {
-  const state = getSlowOperationsHostState()
+  const session = getBootstrapSession().root
+  const state = slowOperationsHostSlot.of(session.host)
   if (slowOperationDebugLogger) {
     if (state.pendingDebugLogs.length > 0) {
+      if (state.sessionRef) {
+        trackedSlowLogSessions.delete(state.sessionRef)
+        state.sessionRef = undefined
+      }
       const queued = state.pendingDebugLogs.splice(
         0,
         state.pendingDebugLogs.length,
@@ -61,6 +95,14 @@ function emitSlowOperationDebugLog(message: string): void {
     state.pendingDebugLogs.shift()
   }
   state.pendingDebugLogs.push(message)
+  if (state.sessionRef?.deref() !== session) {
+    if (state.sessionRef) {
+      trackedSlowLogSessions.delete(state.sessionRef)
+    }
+    const ref = new WeakRef(session)
+    state.sessionRef = ref
+    trackedSlowLogSessions.add(ref)
+  }
 }
 
 /**
@@ -68,8 +110,8 @@ function emitSlowOperationDebugLog(message: string): void {
  * `slowOperations.ts` does not statically import `debug.ts` (breaking the
  * `slowOperations ↔ debug ↔ fsOperations` cycle). Any slow-operation messages
  * recorded before registration are buffered per `SessionHost` (bounded ring
- * buffer, max 64) and flushed in order for the active host once registered so
- * multi-tenant logs never leak across hosts.
+ * buffer, max 64) and flushed in order inside each host's ALS `Session` context
+ * once registered.
  */
 export function registerSlowOperationDebugLogger(
   logger: SlowOperationDebugLogger | undefined,
@@ -78,18 +120,25 @@ export function registerSlowOperationDebugLogger(
   if (!logger) {
     return
   }
-  const state = slowOperationsHostSlot.peek(getBootstrapSessionHost())
-  if (!state || state.pendingDebugLogs.length === 0 || state.isLogging) {
-    return
-  }
-  const queued = state.pendingDebugLogs.splice(0, state.pendingDebugLogs.length)
-  state.isLogging = true
-  try {
-    for (const message of queued) {
-      logger(message)
+  flushPendingSlowLogsForCurrentHost(logger)
+  for (const ref of [...trackedSlowLogSessions]) {
+    trackedSlowLogSessions.delete(ref)
+    const session = ref.deref()
+    if (!session) continue
+    const state = slowOperationsHostSlot.peek(session.host)
+    if (state?.sessionRef === ref) {
+      state.sessionRef = undefined
     }
-  } finally {
-    state.isLogging = false
+    if (
+      !state ||
+      state.pendingDebugLogs.length === 0 ||
+      slowOperationDebugLogger !== logger
+    ) {
+      continue
+    }
+    runWithSession(session, () => {
+      flushPendingSlowLogsForCurrentHost(logger)
+    })
   }
 }
 

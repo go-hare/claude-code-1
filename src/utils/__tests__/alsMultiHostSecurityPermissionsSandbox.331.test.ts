@@ -769,20 +769,21 @@ describe('2.1.331 Multi-Host ALS Isolation: Security, Permissions, PolicyLimits 
               expect(lastCfg?.network?.allowedDomains).toContain('a.com')
               expect(lastCfg?.network?.allowedDomains).toContain('b.com')
 
-              // Fix 3: wrappedCallback routes per-host in ALS and denies when a host has no registered callback
+              // Fix 3 + A-H4: while multiple hosts share the process-global proxy,
+              // wrappedCallback fails CLOSED so Host B prompts cannot route to Host A's callback.
               expect(capturedWrappedAsk).toBeDefined()
               const resA = await runWithSession(sessionA, () =>
                 capturedWrappedAsk!({ host: 'from-a.example', port: 443 }),
               )
-              expect(resA).toBe(true)
-              expect(askACalls).toEqual(['from-a.example'])
+              expect(resA).toBe(false)
+              expect(askACalls).toEqual([])
 
               const resB = await capturedWrappedAsk!({
                 host: 'from-b.example',
                 port: 443,
               })
               expect(resB).toBe(false)
-              expect(askBCalls).toEqual(['from-b.example'])
+              expect(askBCalls).toEqual([])
 
               const resC = await runWithNewHostSession(
                 { id: 'sess-sbx-life-c', cwd: wsC, originalCwd: wsC },
@@ -791,8 +792,8 @@ describe('2.1.331 Multi-Host ALS Isolation: Security, Permissions, PolicyLimits 
               )
               expect(resC).toBe(false)
               // Neither askA nor askB was leaked to Host C
-              expect(askACalls).toEqual(['from-a.example'])
-              expect(askBCalls).toEqual(['from-b.example'])
+              expect(askACalls).toEqual([])
+              expect(askBCalls).toEqual([])
 
               // Fix 5: settingsChangeDetector hot-reload refreshes live started hosts via runWithSession
               const countBeforeNotify = updatedConfigs.length

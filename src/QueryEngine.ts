@@ -1,7 +1,10 @@
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import { EMPTY_USAGE, type NonNullableUsage } from '@ant/model-provider'
 import {
+  clearRefusalFallbackModelLatch,
   getFlagSettingsInline,
+  getMainLoopModelOverride,
+  getRefusalFallbackModelLatch,
   getSessionId,
   setFlagSettingsInline,
   setMainLoopModelOverride,
@@ -45,7 +48,19 @@ import type {
 } from './queryEngine/types.js'
 import type { Message } from './types/message.js'
 import { createAbortController } from './utils/abortController.js'
+import {
+  DEFAULT_SESSION_EFFORT,
+  levelSessionEffort,
+  resolveHostEffortFlagPatch,
+  sessionEffortEquals,
+  teSettingsEffortTable,
+  unpinAllEffortLaunchPins,
+} from './utils/effort.js'
 import type { FileStateCache } from './utils/fileStateCache.js'
+import {
+  getMainLoopModel,
+  parseUserSpecifiedModel,
+} from './utils/model/model.js'
 import type { Session, SubconversationAlsContext } from './utils/sessionRoot.js'
 import { settingsChangeDetector } from './utils/settings/changeDetector.js'
 import { SettingsSchema } from './utils/settings/types.js'
@@ -92,6 +107,7 @@ export class QueryEngine {
   private totalUsage: NonNullableUsage
   private hasHandledOrphanedPermission = false
   private hasHandledDeferredToolUse = false
+  private setModelSupersededFlagModel = false
   private readFileState: FileStateCache
   // Turn-scoped skill discovery tracking (feeds was_discovered on
   // tengu_skill_tool_invocation). Must persist across the two
@@ -213,7 +229,17 @@ export class QueryEngine {
       mirrorCommandLifecycleToSdk: config.mirrorCommandLifecycleToSdk,
       onControlIntent: intent => {
         if (intent.type === 'set_model') {
+          const latch = getRefusalFallbackModelLatch()
+          if (
+            latch &&
+            getMainLoopModelOverride()?.toLowerCase() ===
+              latch.fallbackModel.toLowerCase()
+          ) {
+            setMainLoopModelOverride(latch.previousOverride)
+          }
+          clearRefusalFallbackModelLatch('model_pick')
           this.config.userSpecifiedModel = intent.model ?? undefined
+          this.setModelSupersededFlagModel = true
         } else if (intent.type === 'set_max_thinking_tokens') {
           if (
             intent.max_thinking_tokens === null ||
@@ -222,7 +248,10 @@ export class QueryEngine {
             this.config.thinkingConfig = undefined
           }
         } else if (intent.type === 'apply_flag_settings') {
-          this.applyFlagSettingsOverlay(intent.settings)
+          const valid = this.applyFlagSettingsOverlay(intent.settings, true)
+          if (valid && Object.hasOwn(intent.settings, 'model')) {
+            this.setModelSupersededFlagModel = false
+          }
         }
       },
       log: config.hostEngineLog,
@@ -295,13 +324,16 @@ export class QueryEngine {
     )
   }
 
-  private applyFlagSettingsOverlay(settings: Record<string, unknown>): void {
+  private applyFlagSettingsOverlay(
+    settings: Record<string, unknown>,
+    isDirectIntent = false,
+  ): boolean {
     if (
       typeof settings !== 'object' ||
       settings === null ||
       Array.isArray(settings)
     ) {
-      return
+      return false
     }
     const existing = getFlagSettingsInline() ?? {}
     const merged: Record<string, unknown> = {
@@ -313,6 +345,10 @@ export class QueryEngine {
         delete merged[key]
       }
     }
+    const parsed = SettingsSchema().safeParse(merged)
+    if (!parsed.success) {
+      return false
+    }
     const existingKeys = Object.keys(existing)
     const mergedKeys = Object.keys(merged)
     const unchanged =
@@ -321,22 +357,84 @@ export class QueryEngine {
         key =>
           Object.hasOwn(existing, key) && Object.is(existing[key], merged[key]),
       )
-    if (unchanged) {
-      return
+    const hasModelKey = Object.hasOwn(settings, 'model')
+    const desiredModelOverride =
+      hasModelKey && settings.model != null ? String(settings.model) : undefined
+    const modelOverrideChanged =
+      hasModelKey && getMainLoopModelOverride() !== desiredModelOverride
+    const hasEffortLevel =
+      isDirectIntent && Object.hasOwn(settings, 'effortLevel')
+    const hasUltracode = isDirectIntent && Object.hasOwn(settings, 'ultracode')
+    const hasEffortPatch = hasEffortLevel || hasUltracode
+    if (unchanged && !modelOverrideChanged && !hasEffortPatch) {
+      return true
     }
-    // Official 2.1.325 #2296: validate merged patch against SettingsSchema
-    // before mutating inline flag settings so invalid keys never wipe prior valid settings.
-    const parsed = SettingsSchema().safeParse(merged)
-    if (!parsed.success) {
-      return
+    if (!unchanged) {
+      setFlagSettingsInline(merged)
     }
-    setFlagSettingsInline(merged)
-    if ('model' in settings) {
-      setMainLoopModelOverride(
-        settings.model != null ? String(settings.model) : undefined,
-      )
+    if (hasModelKey) {
+      clearRefusalFallbackModelLatch('model_pick')
+      setMainLoopModelOverride(desiredModelOverride)
     }
-    settingsChangeDetector.notifyChange('flagSettings')
+    if (!unchanged || modelOverrideChanged) {
+      settingsChangeDetector.notifyChange('flagSettings')
+    }
+    if (hasEffortPatch) {
+      const userModel =
+        !hasModelKey && this.config.userSpecifiedModel
+          ? parseUserSpecifiedModel(this.config.userSpecifiedModel)
+          : undefined
+      const effectiveModel = userModel ?? getMainLoopModel()
+      const patch = resolveHostEffortFlagPatch({
+        model: effectiveModel,
+        effortLevel: settings.effortLevel,
+        hasEffortLevel,
+        ultracode: settings.ultracode,
+        hasUltracode,
+      })
+      if (
+        patch.clearEffort ||
+        patch.effortValue !== undefined ||
+        patch.ultracode !== undefined
+      ) {
+        this.config.setAppState(prev => {
+          let next = prev
+          if (patch.clearEffort) {
+            if (
+              !sessionEffortEquals(next.sessionEffort, DEFAULT_SESSION_EFFORT)
+            ) {
+              next = {
+                ...next,
+                sessionEffort: DEFAULT_SESSION_EFFORT,
+                settingsEffortTable:
+                  teSettingsEffortTable() ?? next.settingsEffortTable,
+              }
+            }
+          }
+          if (patch.effortValue !== undefined) {
+            const targetSessionEffort = levelSessionEffort(patch.effortValue)
+            if (!sessionEffortEquals(next.sessionEffort, targetSessionEffort)) {
+              next = {
+                ...next,
+                sessionEffort: targetSessionEffort,
+                settingsEffortTable:
+                  teSettingsEffortTable() ?? next.settingsEffortTable,
+              }
+            }
+          }
+          if (patch.ultracode !== undefined) {
+            if (next.ultracode !== patch.ultracode) {
+              next = { ...next, ultracode: patch.ultracode }
+            }
+          }
+          return next
+        })
+      }
+      if (patch.unpin) {
+        unpinAllEffortLaunchPins()
+      }
+    }
+    return true
   }
 
   private async *submitMessageInner(
@@ -345,7 +443,15 @@ export class QueryEngine {
     hostTurnRuntime?: QueryEngineHostTurnRuntime,
   ): AsyncGenerator<SDKMessage, HostTurnReturn | undefined, unknown> {
     if (hostTurnRuntime?.sticky.flagSettings !== undefined) {
-      this.applyFlagSettingsOverlay(hostTurnRuntime.sticky.flagSettings)
+      let stickyFlags = hostTurnRuntime.sticky.flagSettings
+      if (
+        this.setModelSupersededFlagModel &&
+        Object.hasOwn(stickyFlags, 'model')
+      ) {
+        const { model: _supersededModel, ...rest } = stickyFlags
+        stickyFlags = rest
+      }
+      this.applyFlagSettingsOverlay(stickyFlags)
     }
     const prep = yield* prepareQueryTurn(
       this.turnState,

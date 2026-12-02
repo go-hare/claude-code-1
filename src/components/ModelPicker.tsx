@@ -33,6 +33,7 @@ import {
   isFastModeEnabled,
 } from 'src/utils/fastMode.js';
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../services/analytics/growthbook.js';
+import { useRegisterOverlay } from '../context/overlayContext.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { useKeybindings } from '../keybindings/useKeybinding.js';
 import { useAppState, useSetAppState } from '../state/AppState.js';
@@ -375,6 +376,7 @@ export function ModelPicker({
   deferEffortApply,
 }: Props): React.ReactNode {
   const setAppState = useSetAppState();
+  useRegisterOverlay('model-picker');
   const [theme] = useTheme();
   const isTerminalFocused = useTerminalFocus();
   const exitState = useExitOnCtrlCDWithKeybindings(onCancel, undefined, isStandaloneCommand === true);

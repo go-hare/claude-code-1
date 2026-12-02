@@ -44,8 +44,10 @@ export function getOpenAIClient(options?: {
   fetchOverride?: typeof fetch
   source?: string
 }): OpenAI {
+  const canUseCache =
+    !options?.fetchOverride && options?.maxRetries === undefined
   const hostState = openAIClientHostSlot.of(getBootstrapSessionHost())
-  if (hostState.cachedClient) return hostState.cachedClient
+  if (canUseCache && hostState.cachedClient) return hostState.cachedClient
 
   const apiKey = process.env.OPENAI_API_KEY || ''
   const baseURL = process.env.OPENAI_BASE_URL
@@ -69,7 +71,7 @@ export function getOpenAIClient(options?: {
     fetch: wrappedFetch,
   })
 
-  if (!options?.fetchOverride) {
+  if (canUseCache) {
     hostState.cachedClient = client
   }
 

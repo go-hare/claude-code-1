@@ -6,6 +6,7 @@ import {
   getBootstrapSessionHost,
   getHostTeleportedSessionIds,
   HostSlot,
+  runWithSession,
 } from 'src/utils/sessionHost.js'
 import type {
   HooksSettings,
@@ -77,10 +78,56 @@ export type LoopChainState = {
   agedOut?: boolean
 }
 
+type BootstrapSession = ReturnType<typeof getBootstrapSession>
+
+type PendingLoopCronHostState = {
+  pending: boolean
+  sessionRef?: WeakRef<BootstrapSession>
+}
+
 let loopCronTaskRemovedHook: (() => void) | null = null
-const pendingLoopCronRemovalHostSlot = new HostSlot<{ pending: boolean }>(
+const pendingLoopCronRemovalHostSlot = new HostSlot<PendingLoopCronHostState>(
   () => ({ pending: false }),
 )
+const trackedPendingLoopCronSessions = new Set<WeakRef<BootstrapSession>>()
+
+function trackPendingLoopCronSession(
+  session: BootstrapSession,
+  slot: PendingLoopCronHostState,
+): void {
+  const root = session.root
+  if (slot.sessionRef?.deref() === root) {
+    return
+  }
+  if (slot.sessionRef) {
+    trackedPendingLoopCronSessions.delete(slot.sessionRef)
+  }
+  const ref = new WeakRef(root)
+  slot.sessionRef = ref
+  trackedPendingLoopCronSessions.add(ref)
+}
+
+function untrackPendingLoopCronSlot(slot: PendingLoopCronHostState): void {
+  if (slot.sessionRef) {
+    trackedPendingLoopCronSessions.delete(slot.sessionRef)
+    slot.sessionRef = undefined
+  }
+}
+
+function flushPendingLoopCronRemovalForCurrentHost(): void {
+  const hook = loopCronTaskRemovedHook
+  if (!hook) return
+  const state = pendingLoopCronRemovalHostSlot.peek(getBootstrapSessionHost())
+  if (state?.pending) {
+    state.pending = false
+    untrackPendingLoopCronSlot(state)
+    try {
+      hook()
+    } catch {
+      // optional in isolated unit tests
+    }
+  }
+}
 
 /**
  * Register a callback invoked when `removeSessionCronTasks` removes a
@@ -90,22 +137,29 @@ const pendingLoopCronRemovalHostSlot = new HostSlot<{ pending: boolean }>(
  * `src/bootstrap/` has zero upward dependency on `src/utils/orphanCronResume.ts`
  * or `src/utils/sessionNameJobSidecar.ts`.
  *
- * If a loop task was removed on the current host before registration, flushes
- * the callback immediately for that host (without leaking across hosts).
+ * Any host that removed a loop task before registration flushes in its own ALS
+ * session context upon registration.
  *
  * Returns an unregister callback that clears the registration only if `fn` is
  * still the active hook.
  */
 export function registerLoopCronTaskRemovedHook(fn: () => void): () => void {
   loopCronTaskRemovedHook = fn
-  const state = pendingLoopCronRemovalHostSlot.peek(getBootstrapSessionHost())
-  if (state?.pending) {
-    state.pending = false
-    try {
-      fn()
-    } catch {
-      // optional in isolated unit tests
+  flushPendingLoopCronRemovalForCurrentHost()
+  for (const ref of [...trackedPendingLoopCronSessions]) {
+    trackedPendingLoopCronSessions.delete(ref)
+    const session = ref.deref()
+    if (!session) continue
+    const slot = pendingLoopCronRemovalHostSlot.peek(session.host)
+    if (slot?.sessionRef === ref) {
+      slot.sessionRef = undefined
     }
+    if (!slot?.pending || loopCronTaskRemovedHook !== fn) {
+      continue
+    }
+    runWithSession(session, () => {
+      flushPendingLoopCronRemovalForCurrentHost()
+    })
   }
   return () => {
     if (loopCronTaskRemovedHook === fn) {
@@ -115,10 +169,12 @@ export function registerLoopCronTaskRemovedHook(fn: () => void): () => void {
 }
 
 export function getSessionCronTasks(): SessionCronTask[] {
+  flushPendingLoopCronRemovalForCurrentHost()
   return getBootstrapSession().sessionCron.tasks() as SessionCronTask[]
 }
 
 export function addSessionCronTask(task: SessionCronTask): void {
+  flushPendingLoopCronRemovalForCurrentHost()
   getBootstrapSession().sessionCron.schedule(task)
 }
 
@@ -131,13 +187,19 @@ export function removeSessionCronTasks(
   ids: readonly string[],
   opts?: { handOff?: boolean },
 ): number {
-  if (ids.length === 0) return 0
+  if (ids.length === 0) {
+    flushPendingLoopCronRemovalForCurrentHost()
+    return 0
+  }
   const idSet = new Set(ids)
   const cron = getBootstrapSession().sessionCron
   const current = cron.tasks() as SessionCronTask[]
   const remaining = current.filter(t => !idSet.has(t.id))
   const removed = current.length - remaining.length
-  if (removed === 0) return 0
+  if (removed === 0) {
+    flushPendingLoopCronRemovalForCurrentHost()
+    return 0
+  }
   const removedLoop =
     opts?.handOff !== true &&
     current.some(t => t.kind === 'loop' && idSet.has(t.id))
@@ -149,6 +211,7 @@ export function removeSessionCronTasks(
       )
       if (state) {
         state.pending = false
+        untrackPendingLoopCronSlot(state)
       }
       try {
         loopCronTaskRemovedHook()
@@ -156,9 +219,13 @@ export function removeSessionCronTasks(
         // optional in isolated unit tests
       }
     } else {
-      pendingLoopCronRemovalHostSlot.of(getBootstrapSessionHost()).pending =
-        true
+      const session = getBootstrapSession()
+      const slot = pendingLoopCronRemovalHostSlot.of(session.host)
+      slot.pending = true
+      trackPendingLoopCronSession(session, slot)
     }
+  } else {
+    flushPendingLoopCronRemovalForCurrentHost()
   }
   return removed
 }
@@ -167,6 +234,7 @@ export function removeSessionCronTasks(
 export function getLoopChainStartedAt(
   prompt: string,
 ): LoopChainState | undefined {
+  flushPendingLoopCronRemovalForCurrentHost()
   return getBootstrapSession().sessionCron.chainStartedAt(prompt) as
     | LoopChainState
     | undefined
@@ -177,38 +245,46 @@ export function setLoopChainStartedAt(
   prompt: string,
   state: LoopChainState,
 ): void {
+  flushPendingLoopCronRemovalForCurrentHost()
   getBootstrapSession().sessionCron.recordChainStart(prompt, state)
 }
 
 /** densable `CZt` */
 export function clearLoopChainStartedAt(prompt: string): void {
+  flushPendingLoopCronRemovalForCurrentHost()
   getBootstrapSession().sessionCron.forgetChainStart(prompt)
 }
 
 /** densable `AZt` / `aPt` */
 export function getLoopTickInFlightPrompt(): string | null {
+  flushPendingLoopCronRemovalForCurrentHost()
   return getBootstrapSession().sessionCron.tickInFlightPrompt() as string | null
 }
 
 export function setLoopTickInFlightPrompt(prompt: string | null): void {
+  flushPendingLoopCronRemovalForCurrentHost()
   getBootstrapSession().sessionCron.replaceTickInFlightPrompt(prompt)
 }
 
 /** densable `FWn` / `RZt` */
 export function getLoopConsecutiveKeepalives(): number {
+  flushPendingLoopCronRemovalForCurrentHost()
   return getBootstrapSession().sessionCron.consecutiveKeepalives()
 }
 
 export function setLoopConsecutiveKeepalives(n: number): void {
+  flushPendingLoopCronRemovalForCurrentHost()
   getBootstrapSession().sessionCron.replaceConsecutiveKeepalives(n)
 }
 
 /** densable `xLi` / `Dqr` */
 export function getLoopEnded(): boolean {
+  flushPendingLoopCronRemovalForCurrentHost()
   return getBootstrapSession().sessionCron.ended()
 }
 
 export function setLoopEnded(ended: boolean): void {
+  flushPendingLoopCronRemovalForCurrentHost()
   getBootstrapSession().sessionCron.replaceEnded(ended)
 }
 

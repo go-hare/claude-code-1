@@ -31,7 +31,11 @@ import type {
   SystemAPIErrorMessage,
 } from '../../../types/message.js'
 import { markContext1mBetaRefusedForModel } from '../../../utils/betaRefusals.js'
-import { markOrgEffortCapNotified } from '../../../utils/effort.js'
+import {
+  type EffortLevel,
+  isEffortLevel,
+  markOrgEffortCapNotified,
+} from '../../../utils/effort.js'
 import { safeParseJSON } from '../../../utils/json.js'
 import {
   createAssistantAPIErrorMessage,
@@ -242,110 +246,141 @@ export async function* processStreamEvent(deps: {
     attempt.isFirstChunk = false
   }
 
+  // Skip content_block_delta and content_block_stop for any handled server-side
+  // fallback block index (both valid armed/unarmed and malformed).
+  if (
+    (part.type === 'content_block_delta' ||
+      part.type === 'content_block_stop') &&
+    (runtime.skippedFallbackBlockIndexes?.has(part.index) === true ||
+      runtime.malformedFallbackBlockIndexes.has(part.index))
+  ) {
+    if (part.type === 'content_block_stop') {
+      runtime.skippedFallbackBlockIndexes?.delete(part.index)
+      runtime.malformedFallbackBlockIndexes.delete(part.index)
+      attempt.closedContentBlocks.add(part.index)
+      if (Number.isSafeInteger(part.index) && part.index >= 0) {
+        attempt.envelope.abandonedFromBlockIndex = Math.max(
+          attempt.envelope.abandonedFromBlockIndex,
+          part.index + 1,
+        )
+      }
+    }
+    return 'continue'
+  }
+
   // densable V2s/ikd: materialize server-lane fallback content_block_start
   // into QueryEvent server_fallback (midStream salvage / deferred hd).
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const {
-      parseServerFallbackContentBlockStart,
-      isMalformedServerFallbackBlockStart,
-      buildMidStreamServerFallbackEvent,
-      isServerFallbackHopReason,
-    } =
-      require('../../../utils/refusalFallback.js') as typeof import('../../../utils/refusalFallback.js')
-    const hop = parseServerFallbackContentBlockStart(part)
-    const malformed = !hop && isMalformedServerFallbackBlockStart(part)
-    if (hop || malformed) {
-      runtime.isAdvisorInProgress = false
-    }
-    if (hop) {
-      logEvent('tengu_rotunda_pennant_materialized', {
-        armed: options.serverRefusalFallback !== undefined,
-        block_index: hop.index ?? -1,
-        non_streaming: false,
-      })
-      // densable: if not armed, ignore hop (continue without yield)
-      if (options.serverRefusalFallback === undefined) {
-        return 'continue'
+  if (part.type === 'content_block_start') {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const {
+        parseServerFallbackContentBlockStart,
+        isMalformedServerFallbackBlockStart,
+        buildMidStreamServerFallbackEvent,
+        isServerFallbackHopReason,
+      } =
+        require('../../../utils/refusalFallback.js') as typeof import('../../../utils/refusalFallback.js')
+      const hop = parseServerFallbackContentBlockStart(part)
+      const malformed = !hop && isMalformedServerFallbackBlockStart(part)
+      if (hop || malformed) {
+        runtime.isAdvisorInProgress = false
       }
-      if (isServerFallbackHopReason(hop.reason)) {
-        // hi — server hop served on refusal/sticky
-      }
-      runtime.lastServerFallbackHop = hop
-      // densable: rewrite partial + yielded models to hop.model
-      if (runtime.partialMessage !== undefined) {
-        runtime.partialMessage = {
-          ...(runtime.partialMessage as object),
-          model: hop.model,
-        } as typeof runtime.partialMessage
-      }
-      for (const msg of runtime.newMessages) {
-        if (msg.message) {
-          msg.message.model = hop.model as typeof msg.message.model
+      if (hop) {
+        const idx =
+          typeof hop.index === 'number'
+            ? hop.index
+            : typeof (part as { index?: unknown }).index === 'number'
+              ? (part as { index: number }).index
+              : -1
+        if (idx >= 0) {
+          runtime.skippedFallbackBlockIndexes ??= new Set<number>()
+          runtime.skippedFallbackBlockIndexes.add(idx)
         }
-      }
-      if (runtime.newMessages.length === 0) {
-        // densable hd — defer until Xs flush (no partials yet)
-        runtime.deferredServerFallbackHop = hop
-      } else if (!isServerFallbackHopReason(hop.reason)) {
-        runtime.serverFallbackEmitted = true
-        runtime.deferredServerFallbackHop = undefined
-        yield buildMidStreamServerFallbackEvent({
-          hop,
-          messages: [],
-          requestId: runtime.streamRequestId ?? null,
-        }) as unknown as StreamEvent
-      } else {
-        runtime.serverFallbackEmitted = true
-        runtime.deferredServerFallbackHop = undefined
-        const sf = buildMidStreamServerFallbackEvent({
-          hop,
-          messages: runtime.newMessages as unknown as Array<{
-            uuid?: string
-            isApiErrorMessage?: boolean
-            message?: { content?: unknown; model?: string }
-          }>,
-          requestId: runtime.streamRequestId ?? null,
+        logEvent('tengu_rotunda_pennant_materialized', {
+          armed: options.serverRefusalFallback !== undefined,
+          block_index: hop.index ?? -1,
+          non_streaming: false,
         })
-        // densable: drop discarded (tool-bearing) from Al / He
-        if (sf.discardedMessages.length > 0) {
-          const drop = new Set(
-            sf.discardedMessages.map(m => (m as { uuid?: string }).uuid),
-          )
-          for (let i = runtime.newMessages.length - 1; i >= 0; i--) {
-            if (drop.has(runtime.newMessages[i]!.uuid)) {
-              runtime.newMessages.splice(i, 1)
-            }
+        // densable: if not armed, ignore hop (continue without yield)
+        if (options.serverRefusalFallback === undefined) {
+          return 'continue'
+        }
+        if (isServerFallbackHopReason(hop.reason)) {
+          // hi — server hop served on refusal/sticky
+        }
+        runtime.lastServerFallbackHop = hop
+        // densable: rewrite partial + yielded models to hop.model
+        if (runtime.partialMessage !== undefined) {
+          runtime.partialMessage = {
+            ...(runtime.partialMessage as object),
+            model: hop.model,
+          } as typeof runtime.partialMessage
+        }
+        for (const msg of runtime.newMessages) {
+          if (msg.message) {
+            msg.message.model = hop.model as typeof msg.message.model
           }
         }
-        yield sf as unknown as StreamEvent
+        if (runtime.newMessages.length === 0) {
+          // densable hd — defer until Xs flush (no partials yet)
+          runtime.deferredServerFallbackHop = hop
+        } else if (!isServerFallbackHopReason(hop.reason)) {
+          runtime.serverFallbackEmitted = true
+          runtime.deferredServerFallbackHop = undefined
+          yield buildMidStreamServerFallbackEvent({
+            hop,
+            messages: [],
+            requestId: runtime.streamRequestId ?? null,
+          }) as unknown as StreamEvent
+        } else {
+          runtime.serverFallbackEmitted = true
+          runtime.deferredServerFallbackHop = undefined
+          const sf = buildMidStreamServerFallbackEvent({
+            hop,
+            messages: runtime.newMessages as unknown as Array<{
+              uuid?: string
+              isApiErrorMessage?: boolean
+              message?: { content?: unknown; model?: string }
+            }>,
+            requestId: runtime.streamRequestId ?? null,
+          })
+          // densable: drop discarded (tool-bearing) from Al / He
+          if (sf.discardedMessages.length > 0) {
+            const drop = new Set(
+              sf.discardedMessages.map(m => (m as { uuid?: string }).uuid),
+            )
+            for (let i = runtime.newMessages.length - 1; i >= 0; i--) {
+              if (drop.has(runtime.newMessages[i]!.uuid)) {
+                runtime.newMessages.splice(i, 1)
+              }
+            }
+          }
+          yield sf as unknown as StreamEvent
+        }
+        return 'continue'
       }
-      return 'continue'
+      if (malformed) {
+        const idx =
+          typeof (part as { index?: unknown }).index === 'number'
+            ? (part as { index: number }).index
+            : -1
+        if (idx >= 0) {
+          runtime.malformedFallbackBlockIndexes.add(idx)
+          runtime.skippedFallbackBlockIndexes ??= new Set<number>()
+          runtime.skippedFallbackBlockIndexes.add(idx)
+        }
+        logForDebugging('cli_malformed_fallback_block', {
+          level: 'warn',
+        })
+        logEvent('tengu_rotunda_pennant_malformed', {
+          block_index: idx,
+          non_streaming: false,
+        })
+        return 'continue'
+      }
+    } catch {
+      // densable optional — production path must not break stream
     }
-    if (malformed) {
-      const idx =
-        typeof (part as { index?: unknown }).index === 'number'
-          ? (part as { index: number }).index
-          : -1
-      if (idx >= 0) runtime.malformedFallbackBlockIndexes.add(idx)
-      logForDebugging('cli_malformed_fallback_block', {
-        level: 'warn',
-      })
-      logEvent('tengu_rotunda_pennant_malformed', {
-        block_index: idx,
-        non_streaming: false,
-      })
-      return 'continue'
-    }
-    // densable: skip content_block_stop for malformed fallback indexes
-    if (
-      part.type === 'content_block_stop' &&
-      runtime.malformedFallbackBlockIndexes.has(part.index)
-    ) {
-      return 'continue'
-    }
-  } catch {
-    // densable optional — production path must not break stream
   }
 
   switch (part.type) {
@@ -986,6 +1021,15 @@ export async function* processStreamEvent(deps: {
                 targetModel = routed.fallbackModel ?? armedFallback
               }
             }
+            const effectiveCarriedEffort: EffortLevel | undefined =
+              adaptation.effortLevelForTranscript ??
+              (typeof adaptation.effort === 'string' &&
+              isEffortLevel(adaptation.effort)
+                ? adaptation.effort
+                : typeof anthropicCtx?.requestedEffort === 'string' &&
+                    isEffortLevel(anthropicCtx.requestedEffort)
+                  ? anthropicCtx.requestedEffort
+                  : undefined)
             if (targetModel === undefined) {
               try {
                 const { buildRefusalNoFallbackEvent } =
@@ -999,22 +1043,30 @@ export async function* processStreamEvent(deps: {
               }
             } else if (options.refusalFallbackHandledByCaller === true) {
               // Official 2.1.328 (`chunk@294254613.js:3449563`):
-              // yield `fallback_request` and return cleanly so query.ts
-              // owns the multi-hop dialog & retry chain.
+              // close the open stream envelope cleanly, yield `fallback_request`,
+              // and return cleanly so query.ts owns the multi-hop dialog & retry chain.
               refusalHandledByFallback = true
               clearStreamIdleTimers()
+              yield* closeAbandonedStreamEnvelope(attempt.envelope, {
+                responseUnfinished: true,
+              })
               const { buildFallbackRequestEvent } =
                 // eslint-disable-next-line @typescript-eslint/no-require-imports
                 require('../../../utils/refusalFallback.js') as typeof import('../../../utils/refusalFallback.js')
-              yield buildFallbackRequestEvent({
-                originalModel: options.model,
-                fallbackModel: targetModel,
-                requestId: runtime.streamRequestId ?? null,
-                apiRefusalCategory,
-                apiRefusalExplanation: stopDetails?.explanation ?? null,
-                creditCode: runtime.mintedFallbackCreditCode ?? null,
-                silentArmAtTrigger: silentAttempt,
-              }) as unknown as StreamEvent
+              yield {
+                ...buildFallbackRequestEvent({
+                  originalModel: options.model,
+                  fallbackModel: targetModel,
+                  requestId: runtime.streamRequestId ?? null,
+                  apiRefusalCategory,
+                  apiRefusalExplanation: stopDetails?.explanation ?? null,
+                  creditCode: runtime.mintedFallbackCreditCode ?? null,
+                  silentArmAtTrigger: silentAttempt,
+                }),
+                ...(effectiveCarriedEffort !== undefined
+                  ? { carriedEffort: effectiveCarriedEffort }
+                  : {}),
+              } as unknown as StreamEvent
               return 'return'
             } else if (
               options.refusalFallbackPreferencePending === true &&
@@ -1026,15 +1078,20 @@ export async function* processStreamEvent(deps: {
                 const { buildFallbackRequestEvent } =
                   // eslint-disable-next-line @typescript-eslint/no-require-imports
                   require('../../../utils/refusalFallback.js') as typeof import('../../../utils/refusalFallback.js')
-                yield buildFallbackRequestEvent({
-                  originalModel: options.model,
-                  fallbackModel: targetModel,
-                  requestId: runtime.streamRequestId ?? null,
-                  apiRefusalCategory,
-                  apiRefusalExplanation: stopDetails?.explanation ?? null,
-                  creditCode: runtime.mintedFallbackCreditCode ?? null,
-                  silentArmAtTrigger: silentAttempt,
-                }) as unknown as StreamEvent
+                yield {
+                  ...buildFallbackRequestEvent({
+                    originalModel: options.model,
+                    fallbackModel: targetModel,
+                    requestId: runtime.streamRequestId ?? null,
+                    apiRefusalCategory,
+                    apiRefusalExplanation: stopDetails?.explanation ?? null,
+                    creditCode: runtime.mintedFallbackCreditCode ?? null,
+                    silentArmAtTrigger: silentAttempt,
+                  }),
+                  ...(effectiveCarriedEffort !== undefined
+                    ? { carriedEffort: effectiveCarriedEffort }
+                    : {}),
+                } as unknown as StreamEvent
               } catch (e) {
                 if (e instanceof FallbackTriggeredError) throw e
               }
@@ -1042,6 +1099,8 @@ export async function* processStreamEvent(deps: {
                 options.model,
                 targetModel,
                 'refusal',
+                undefined,
+                effectiveCarriedEffort,
               )
             } else {
               const flow = await runRefusalFallbackDialogFlow({
@@ -1088,16 +1147,21 @@ export async function* processStreamEvent(deps: {
                             ? 'catch_all'
                             : null
                   }
-                  yield buildFallbackRequestEvent({
-                    originalModel: options.model,
-                    fallbackModel: targetModel,
-                    requestId: runtime.streamRequestId ?? null,
-                    apiRefusalCategory,
-                    apiRefusalExplanation: stopDetails?.explanation ?? null,
-                    creditCode: runtime.mintedFallbackCreditCode ?? null,
-                    silentArmAtTrigger: silentAttempt,
-                    routeMatched,
-                  }) as unknown as StreamEvent
+                  yield {
+                    ...buildFallbackRequestEvent({
+                      originalModel: options.model,
+                      fallbackModel: targetModel,
+                      requestId: runtime.streamRequestId ?? null,
+                      apiRefusalCategory,
+                      apiRefusalExplanation: stopDetails?.explanation ?? null,
+                      creditCode: runtime.mintedFallbackCreditCode ?? null,
+                      silentArmAtTrigger: silentAttempt,
+                      routeMatched,
+                    }),
+                    ...(effectiveCarriedEffort !== undefined
+                      ? { carriedEffort: effectiveCarriedEffort }
+                      : {}),
+                  } as unknown as StreamEvent
                 } catch (e) {
                   if (e instanceof FallbackTriggeredError) throw e
                   // densable yield optional
@@ -1118,7 +1182,15 @@ export async function* processStreamEvent(deps: {
                     applyRefusalFallbackLatchArm({
                       fallbackModel: targetModel,
                       previousOverride: getMainLoopModelOverride(),
-                      setLatch: setRefusalFallbackModelLatch,
+                      setLatch: latch =>
+                        setRefusalFallbackModelLatch({
+                          ...(latch as Parameters<
+                            typeof setRefusalFallbackModelLatch
+                          >[0]),
+                          ...(effectiveCarriedEffort !== undefined && {
+                            carriedEffort: effectiveCarriedEffort,
+                          }),
+                        }),
                       setMainLoopModelOverride,
                       markOccurred: markRefusalFallbackOccurred,
                     })
@@ -1130,6 +1202,8 @@ export async function* processStreamEvent(deps: {
                   options.model,
                   targetModel,
                   'refusal',
+                  undefined,
+                  effectiveCarriedEffort,
                 )
               }
               if (

@@ -42,6 +42,7 @@ import {
   registerPlatformFsProvider,
 } from '../platform.js'
 import { registerSlowOperationDebugLogger } from '../slowOperations.js'
+import { getBootstrapSessionHost } from '../sessionHost.js'
 import {
   getRegisteredUpstreamProxyEnv,
   resetUpstreamProxyEnvFnForTests,
@@ -106,7 +107,7 @@ describe('Fix Worker 6 — C5 / G3 / M4 callback wiring & hardening', () => {
     expect(getDefaultAppState().promptSuggestionEnabled).toBe(false)
   })
 
-  test('C5.3: teammateViewTelemetry pre-registration buffer is isolated per SessionHost', async () => {
+  test('C5.3: teammateViewTelemetry pre-registration buffer flushes under owning SessionHost ALS without stranding', async () => {
     const hostA = createEmbeddedHost({ tenantId: 'tv-a', diskless: true })
     const hostB = createEmbeddedHost({ tenantId: 'tv-b', diskless: true })
     try {
@@ -116,17 +117,24 @@ describe('Fix Worker 6 — C5 / G3 / M4 callback wiring & hardening', () => {
         logTeammateViewEvent('tengu_transcript_view_enter')
       })
 
-      const seenInB: string[] = []
-      await hostB.run(() => {
-        registerTeammateViewTelemetryLogger(event => seenInB.push(event))
-      })
-      expect(seenInB).toEqual([])
-
-      const seenInA: string[] = []
+      const seenByHost: Array<{ host: unknown; event: string }> = []
+      let hostARoot: unknown
+      let hostBRoot: unknown
       await hostA.run(() => {
-        registerTeammateViewTelemetryLogger(event => seenInA.push(event))
+        hostARoot = getBootstrapSessionHost()
       })
-      expect(seenInA).toEqual(['tengu_transcript_view_enter'])
+      await hostB.run(() => {
+        hostBRoot = getBootstrapSessionHost()
+        registerTeammateViewTelemetryLogger(event =>
+          seenByHost.push({ host: getBootstrapSessionHost(), event }),
+        )
+      })
+      expect(seenByHost).toEqual([
+        { host: hostARoot, event: 'tengu_transcript_view_enter' },
+      ])
+      expect(seenByHost.filter(entry => entry.host === hostBRoot)).toHaveLength(
+        0,
+      )
     } finally {
       registerTeammateViewTelemetryLogger(undefined)
       await hostA.dispose()
@@ -134,7 +142,7 @@ describe('Fix Worker 6 — C5 / G3 / M4 callback wiring & hardening', () => {
     }
   })
 
-  test('C5.3: growthbookExperimentSink pre-registration buffer is isolated per SessionHost', async () => {
+  test('C5.3: growthbookExperimentSink pre-registration buffer flushes under owning SessionHost ALS without stranding', async () => {
     const hostA = createEmbeddedHost({ tenantId: 'gb-a', diskless: true })
     const hostB = createEmbeddedHost({ tenantId: 'gb-b', diskless: true })
     try {
@@ -147,21 +155,27 @@ describe('Fix Worker 6 — C5 / G3 / M4 callback wiring & hardening', () => {
         })
       })
 
-      const seenInB: string[] = []
-      await hostB.run(() => {
-        registerGrowthBookExperimentSink(data =>
-          seenInB.push(data.experimentId),
-        )
-      })
-      expect(seenInB).toEqual([])
-
-      const seenInA: string[] = []
+      const seenByHost: Array<{ host: unknown; experimentId: string }> = []
+      let hostARoot: unknown
+      let hostBRoot: unknown
       await hostA.run(() => {
+        hostARoot = getBootstrapSessionHost()
+      })
+      await hostB.run(() => {
+        hostBRoot = getBootstrapSessionHost()
         registerGrowthBookExperimentSink(data =>
-          seenInA.push(data.experimentId),
+          seenByHost.push({
+            host: getBootstrapSessionHost(),
+            experimentId: data.experimentId,
+          }),
         )
       })
-      expect(seenInA).toEqual(['exp-tenant-a'])
+      expect(seenByHost).toEqual([
+        { host: hostARoot, experimentId: 'exp-tenant-a' },
+      ])
+      expect(seenByHost.filter(entry => entry.host === hostBRoot)).toHaveLength(
+        0,
+      )
     } finally {
       registerGrowthBookExperimentSink(null)
       await hostA.dispose()
@@ -169,16 +183,18 @@ describe('Fix Worker 6 — C5 / G3 / M4 callback wiring & hardening', () => {
     }
   })
 
-  test('C5.4: sessionFeatures loopCronTaskRemovedHook pending flush is isolated per SessionHost', async () => {
+  test('C5.4: sessionFeatures loopCronTaskRemovedHook pending flush runs under owning SessionHost ALS without stranding', async () => {
     const hostA = createEmbeddedHost({ tenantId: 'loop-a', diskless: true })
     const hostB = createEmbeddedHost({ tenantId: 'loop-b', diskless: true })
     const unregExisting = registerLoopCronTaskRemovedHook(() => {})
     unregExisting()
 
-    let unregB: (() => void) | undefined
-    let unregA: (() => void) | undefined
+    let unreg: (() => void) | undefined
     try {
+      let hostARoot: unknown
+      let hostBRoot: unknown
       await hostA.run(() => {
+        hostARoot = getBootstrapSessionHost()
         addSessionCronTask({
           id: 'loop-task-a',
           cron: '* * * * *',
@@ -189,24 +205,17 @@ describe('Fix Worker 6 — C5 / G3 / M4 callback wiring & hardening', () => {
         expect(removeSessionCronTasks(['loop-task-a'])).toBe(1)
       })
 
-      let firedInB = 0
+      const firedHosts: unknown[] = []
       await hostB.run(() => {
-        unregB = registerLoopCronTaskRemovedHook(() => {
-          firedInB += 1
+        hostBRoot = getBootstrapSessionHost()
+        unreg = registerLoopCronTaskRemovedHook(() => {
+          firedHosts.push(getBootstrapSessionHost())
         })
       })
-      expect(firedInB).toBe(0)
-
-      let firedInA = 0
-      await hostA.run(() => {
-        unregA = registerLoopCronTaskRemovedHook(() => {
-          firedInA += 1
-        })
-      })
-      expect(firedInA).toBe(1)
+      expect(firedHosts).toEqual([hostARoot])
+      expect(firedHosts.filter(h => h === hostBRoot)).toHaveLength(0)
     } finally {
-      unregA?.()
-      unregB?.()
+      unreg?.()
       await hostA.dispose()
       await hostB.dispose()
     }

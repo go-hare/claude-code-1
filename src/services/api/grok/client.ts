@@ -20,8 +20,10 @@ export function getGrokClient(options?: {
   fetchOverride?: typeof fetch
   source?: string
 }): OpenAI {
+  const canUseCache =
+    !options?.fetchOverride && options?.maxRetries === undefined
   const hostState = grokClientHostSlot.of(getBootstrapSessionHost())
-  if (hostState.cachedClient) return hostState.cachedClient
+  if (canUseCache && hostState.cachedClient) return hostState.cachedClient
 
   const apiKey = process.env.GROK_API_KEY || process.env.XAI_API_KEY || ''
   const baseURL = process.env.GROK_BASE_URL || DEFAULT_BASE_URL
@@ -36,7 +38,7 @@ export function getGrokClient(options?: {
     ...(options?.fetchOverride && { fetch: options.fetchOverride }),
   })
 
-  if (!options?.fetchOverride) {
+  if (canUseCache) {
     hostState.cachedClient = client
   }
 

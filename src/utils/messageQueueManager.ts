@@ -90,6 +90,7 @@ import { registerCleanup } from './cleanupRegistry.js'
 import { createSignal, type Signal } from './signal.js'
 import { recordHandbackDelivery } from './subagentHandback.js'
 import { getTurnAttributionKey } from './turnAttribution.js'
+import { escapeXml } from './xml.js'
 
 export type SetAppState = (f: (prev: AppState) => AppState) => void
 
@@ -624,17 +625,26 @@ export class MessageQueueInstance {
       (() => Math.max(performance.timeOrigin + performance.now(), Date.now()))
   }
 
-  private applyHoldBack(cmd: QueuedCommand): boolean {
+  private replaceCommandAt(index: number, nextCmd: QueuedCommand): void {
+    const prevCmd = this.commandQueue[index]
+    this.commandQueue[index] = nextCmd
+    if (prevCmd !== undefined && this.activeHold?.marked.has(prevCmd)) {
+      this.activeHold.marked.delete(prevCmd)
+      this.activeHold.marked.add(nextCmd)
+    }
+  }
+
+  private applyHoldBack(cmd: QueuedCommand): QueuedCommand | null {
     if (
       this.activeHold === undefined ||
       cmd.passive === true ||
       !this.activeHold.holds(cmd)
     ) {
-      return false
+      return null
     }
-    cmd.passive = true
-    this.activeHold.marked.add(cmd)
-    return true
+    const heldCmd: QueuedCommand = { ...cmd, passive: true }
+    this.activeHold.marked.add(heldCmd)
+    return heldCmd
   }
 
   /**
@@ -789,11 +799,11 @@ export class MessageQueueInstance {
     if (!admitted.admitted) return admitted
 
     const stamped = withMainThreadAgentId(stripPeerCommandHopChain(command))
-    const queued: QueuedCommand = {
+    const baseQueued: QueuedCommand = {
       ...stamped,
       priority: stamped.priority ?? 'next',
     }
-    this.applyHoldBack(queued)
+    const queued = this.applyHoldBack(baseQueued) ?? baseQueued
     if (opts.ahead) this.commandQueue.unshift(queued)
     else this.commandQueue.push(queued)
 
@@ -858,37 +868,35 @@ export class MessageQueueInstance {
   }
 
   promoteToNow(uuid: string): boolean {
-    const cmd = this.commandQueue.find(row => row.uuid === uuid)
-    if (
-      cmd === undefined ||
-      cmd.priority === 'now' ||
-      this.foldInFlight.has(uuid)
-    ) {
+    const idx = this.commandQueue.findIndex(row => row.uuid === uuid)
+    if (idx === -1) return false
+    const cmd = this.commandQueue[idx]!
+    if (cmd.priority === 'now' || this.foldInFlight.has(uuid)) {
       return false
     }
-    cmd.priority = 'now'
+    this.replaceCommandAt(idx, { ...cmd, priority: 'now' })
     this.notifySubscribers()
     return true
   }
 
   demoteFromNow(uuid: string, raisedFrom: QueuePriority): boolean {
-    const cmd = this.commandQueue.find(row => row.uuid === uuid)
-    if (cmd === undefined || cmd.priority !== 'now') return false
-    cmd.priority = raisedFrom
+    const idx = this.commandQueue.findIndex(row => row.uuid === uuid)
+    if (idx === -1) return false
+    const cmd = this.commandQueue[idx]!
+    if (cmd.priority !== 'now') return false
+    this.replaceCommandAt(idx, { ...cmd, priority: raisedFrom })
     this.notifySubscribers()
     return true
   }
 
   promoteMainThreadQueueToNow(): number {
     let n = 0
-    for (const cmd of this.commandQueue) {
+    for (let i = 0; i < this.commandQueue.length; i++) {
+      const cmd = this.commandQueue[i]!
       if (!isMainThreadQueuedCommand(cmd)) continue
-      if (cmd.uuid !== undefined) {
-        if (this.promoteToNow(cmd.uuid)) n++
-        continue
-      }
       if (cmd.priority === 'now') continue
-      cmd.priority = 'now'
+      if (cmd.uuid !== undefined && this.foldInFlight.has(cmd.uuid)) continue
+      this.replaceCommandAt(i, { ...cmd, priority: 'now' })
       n++
     }
     if (n > 0) this.notifySubscribers()
@@ -936,14 +944,14 @@ export class MessageQueueInstance {
         ? getTurnAttributionKey()
         : undefined)
     const stamped = withMainThreadAgentId(stripPeerCommandHopChain(queued))
-    const entry: QueuedCommand = {
+    const baseEntry: QueuedCommand = {
       ...stamped,
       priority: stamped.priority ?? 'later',
       ...(inheritedKey !== undefined
         ? { inheritedTurnAttributionKey: inheritedKey }
         : {}),
     }
-    this.applyHoldBack(entry)
+    const entry = this.applyHoldBack(baseEntry) ?? baseEntry
     this.commandQueue.push(entry)
     this.notifySubscribers()
     if (!(command as { unlogged?: boolean }).unlogged) {
@@ -985,7 +993,11 @@ export class MessageQueueInstance {
       return []
     }
 
-    const commands = [...this.commandQueue]
+    const commands = [...this.commandQueue].sort(
+      (a, b) =>
+        PRIORITY_ORDER[a.priority ?? 'next'] -
+        PRIORITY_ORDER[b.priority ?? 'next'],
+    )
     this.commandQueue.length = 0
     this.notifySubscribers()
 
@@ -1024,17 +1036,22 @@ export class MessageQueueInstance {
           drainOnly?: boolean
         },
   ): boolean {
-    const command = this.commandQueue.find(
+    const idx = this.commandQueue.findIndex(
       cmd => cmd.uuid === uuid && cmd.screeningPending === true,
     )
-    if (command === undefined) return false
+    if (idx === -1) return false
+    const command = this.commandQueue[idx]!
     if ('dropped' in update) {
       this.remove([command])
       return true
     }
-    delete command.screeningPending
-    command.promptSubmitted = update.promptSubmitted
-    command.drainOnly = update.drainOnly
+    const { screeningPending: _pending, ...rest } = command
+    const nextCmd: QueuedCommand = {
+      ...rest,
+      promptSubmitted: update.promptSubmitted,
+      drainOnly: update.drainOnly,
+    }
+    this.replaceCommandAt(idx, nextCmd)
     this.notifySubscribers()
     return true
   }
@@ -1054,6 +1071,11 @@ export class MessageQueueInstance {
     if (matched.length === 0) {
       return []
     }
+    matched.sort(
+      (a, b) =>
+        PRIORITY_ORDER[a.priority ?? 'next'] -
+        PRIORITY_ORDER[b.priority ?? 'next'],
+    )
     this.commandQueue.length = 0
     this.commandQueue.push(...remaining)
     this.notifySubscribers()
@@ -1084,11 +1106,14 @@ export class MessageQueueInstance {
       return
     }
 
-    this.spliceQueuedCommands(commandsToRemove)
-    settlePromptSubmitWaitsRemoved(commandsToRemove)
-    failCommandRunWaits(commandsToRemove, COMMAND_REMOVED_BEFORE_RUN)
-    this.commandsDiscarded.emit(commandsToRemove)
-    for (const _cmd of commandsToRemove) {
+    const removed = this.spliceQueuedCommands(commandsToRemove)
+    if (removed.length === 0) {
+      return
+    }
+    settlePromptSubmitWaitsRemoved(removed)
+    failCommandRunWaits(removed, COMMAND_REMOVED_BEFORE_RUN)
+    this.commandsDiscarded.emit(removed)
+    for (const _cmd of removed) {
       logOperation('remove')
     }
   }
@@ -1105,9 +1130,12 @@ export class MessageQueueInstance {
     }
 
     const removed = this.spliceQueuedCommands(commandsToConsume)
-    failCommandRunWaits(commandsToConsume, COMMAND_LEFT_QUEUE_AS_TEXT)
-    this.commandsConsumed.emit(commandsToConsume)
-    for (const _cmd of commandsToConsume) {
+    if (removed.length === 0) {
+      return
+    }
+    failCommandRunWaits(removed, COMMAND_LEFT_QUEUE_AS_TEXT)
+    this.commandsConsumed.emit(removed)
+    for (const _cmd of removed) {
       logOperation('remove')
     }
     // Official 2.1.328 (`chunk@294254613.js:775500` `Ai`): record the last
@@ -1152,10 +1180,17 @@ export class MessageQueueInstance {
     if (this.requeueCandidate?.uuid === uuid) {
       this.requeueCandidate.withinMs = undefined
     }
-    for (const cmd of this.commandQueue) {
-      if (cmd.uuid === uuid) {
-        delete cmd.requeueIfInterruptedWithinMs
+    let changed = false
+    for (let i = 0; i < this.commandQueue.length; i++) {
+      const cmd = this.commandQueue[i]!
+      if (cmd.uuid === uuid && cmd.requeueIfInterruptedWithinMs !== undefined) {
+        const { requeueIfInterruptedWithinMs: _within, ...rest } = cmd
+        this.replaceCommandAt(i, rest)
+        changed = true
       }
+    }
+    if (changed) {
+      this.notifySubscribers()
     }
   }
 
@@ -1258,26 +1293,41 @@ export class MessageQueueInstance {
     this.activeHold = hold
     try {
       let markedCount = 0
-      for (const cmd of this.commandQueue) {
-        if (this.applyHoldBack(cmd)) markedCount++
+      for (let i = 0; i < this.commandQueue.length; i++) {
+        const heldCmd = this.applyHoldBack(this.commandQueue[i]!)
+        if (heldCmd !== null) {
+          this.commandQueue[i] = heldCmd
+          markedCount++
+        }
       }
       if (markedCount > 0) this.notifySubscribers()
     } catch (err) {
       if (this.activeHold === hold) this.activeHold = undefined
-      for (const cmd of hold.marked) delete cmd.passive
+      for (let i = 0; i < this.commandQueue.length; i++) {
+        const cmd = this.commandQueue[i]!
+        if (hold.marked.has(cmd)) {
+          const { passive: _p, ...rest } = cmd
+          this.commandQueue[i] = rest
+        }
+      }
       throw err
     }
     return () => {
       if (this.activeHold !== hold) return 0
       this.activeHold = undefined
-      const held = this.commandQueue.filter(cmd => hold.marked.has(cmd))
-      if (held.length === 0) return 0
-      const remaining = this.commandQueue.filter(cmd => !hold.marked.has(cmd))
-      for (const cmd of held) delete cmd.passive
-      this.commandQueue.length = 0
-      this.commandQueue.push(...remaining, ...held)
+      let releasedCount = 0
+      // Release in place so held items retain their original FIFO position
+      // within the same priority tier and snapshot objects are never mutated.
+      for (let i = 0; i < this.commandQueue.length; i++) {
+        const cmd = this.commandQueue[i]!
+        if (!hold.marked.has(cmd)) continue
+        const { passive: _p, ...rest } = cmd
+        this.commandQueue[i] = rest
+        releasedCount++
+      }
+      if (releasedCount === 0) return 0
       this.notifySubscribers()
-      return held.length
+      return releasedCount
     }
   }
 
@@ -1285,15 +1335,17 @@ export class MessageQueueInstance {
   letHeldBackGo(pred: (cmd: QueuedCommand) => boolean): number {
     const marked = this.activeHold?.marked
     if (!marked) return 0
-    const released = this.commandQueue.filter(
-      cmd => marked.has(cmd) && pred(cmd),
-    )
-    for (const cmd of released) {
-      delete cmd.passive
+    let releasedCount = 0
+    for (let i = 0; i < this.commandQueue.length; i++) {
+      const cmd = this.commandQueue[i]!
+      if (!marked.has(cmd) || !pred(cmd)) continue
       marked.delete(cmd)
+      const { passive: _p, ...rest } = cmd
+      this.commandQueue[i] = rest
+      releasedCount++
     }
-    if (released.length > 0) this.notifySubscribers()
-    return released.length
+    if (releasedCount > 0) this.notifySubscribers()
+    return releasedCount
   }
 
   /** Official 2.1.328 (`ys`): stage a command to be enqueued ahead once the turn ends. */
@@ -1303,20 +1355,46 @@ export class MessageQueueInstance {
 
   /**
    * Official 2.1.328 (`Hi`): release staged post-turn commands ahead in FIFO order
-   * unless a `'now'` priority command is already waiting in the queue.
+   * unless an active, waking `'now'` priority command for the same target agent
+   * is already waiting in the queue.
    */
   releaseQueuedAfterTurn(): void {
     const staged = this.queuedAfterTurn.splice(0)
-    if (
-      staged.length > 0 &&
-      this.commandQueue.some(cmd => cmd.priority === 'now')
-    ) {
-      logForDebugging(
-        `releaseQueuedAfterTurn: dropped ${staged.length}, a 'now' command waits`,
-      )
+    if (staged.length === 0) {
       return
     }
-    for (const cmd of staged.reverse()) {
+    const mainAgentId = getMainThreadAgentId()
+    const hasBlockingNowFor = (targetAgentId: string): boolean =>
+      this.commandQueue.some(cmd => {
+        if (cmd.priority !== 'now') return false
+        if (cmd.passive === true) return false
+        if (cmd.mode === 'poll-event' && cmd.pollEvent?.wake === false) {
+          return false
+        }
+        return String(cmd.agentId ?? mainAgentId) === targetAgentId
+      })
+
+    const toDrop: QueuedCommand[] = []
+    const toEnqueue: QueuedCommand[] = []
+    for (const cmd of staged) {
+      const targetKey = String(cmd.agentId ?? mainAgentId)
+      if (hasBlockingNowFor(targetKey)) {
+        toDrop.push(cmd)
+      } else {
+        toEnqueue.push(cmd)
+      }
+    }
+
+    if (toDrop.length > 0) {
+      logForDebugging(
+        `releaseQueuedAfterTurn: dropped ${toDrop.length}, a 'now' command waits`,
+      )
+      settlePromptSubmitWaitsRemoved(toDrop)
+      failCommandRunWaits(toDrop, COMMAND_REMOVED_BEFORE_RUN)
+      this.commandsDiscarded.emit(toDrop)
+    }
+
+    for (const cmd of toEnqueue.reverse()) {
       this.enqueueReportingAdmission(cmd, { ahead: true })
     }
   }
@@ -1343,15 +1421,25 @@ export class MessageQueueInstance {
   }
 
   clear(): void {
-    if (this.commandQueue.length === 0) {
+    // Clear queue and transient turn/hold state BEFORE notifying listeners so
+    // any re-entrant enqueue inside commandsDiscarded listeners is preserved.
+    const discardedQueue = this.commandQueue.splice(0)
+    const discardedStaged = this.queuedAfterTurn.splice(0)
+    const hadTransientState =
+      this.activeHold !== undefined || this.requeueCandidate !== undefined
+    this.activeHold = undefined
+    this.requeueCandidate = undefined
+    const discarded = [...discardedQueue, ...discardedStaged]
+    if (discarded.length === 0) {
+      if (hadTransientState) {
+        this.notifySubscribers()
+      }
       return
     }
-    const discarded = [...this.commandQueue]
+    this.notifySubscribers()
     settlePromptSubmitWaitsRemoved(discarded)
     failCommandRunWaits(discarded, COMMAND_REMOVED_BEFORE_RUN)
     this.commandsDiscarded.emit(discarded)
-    this.commandQueue.length = 0
-    this.notifySubscribers()
   }
 
   reset(): void {
@@ -1524,6 +1612,7 @@ export class MessageQueueInstance {
     this.commandQueue.push(...remaining)
     this.notifySubscribers()
     settlePromptSubmitWaitsRemoved(editable)
+    failCommandRunWaits(editable, COMMAND_REMOVED_BEFORE_RUN)
 
     const ideSelection = editable.findLast(
       cmd => cmd.ideSelection !== undefined,
@@ -1588,6 +1677,7 @@ export class MessageQueueInstance {
       this.commandQueue.splice(gr, 1)
       this.notifySubscribers()
       settlePromptSubmitWaitsRemoved([cmd])
+      failCommandRunWaits([cmd], COMMAND_REMOVED_BEFORE_RUN)
     }
 
     return {
@@ -1602,20 +1692,28 @@ export class MessageQueueInstance {
 
   getCommandsByMaxPriority(maxPriority: QueuePriority): QueuedCommand[] {
     const threshold = PRIORITY_ORDER[maxPriority]
-    return this.commandQueue.filter(
-      cmd => PRIORITY_ORDER[cmd.priority ?? 'next'] <= threshold,
-    )
+    return this.commandQueue
+      .filter(cmd => PRIORITY_ORDER[cmd.priority ?? 'next'] <= threshold)
+      .sort(
+        (a, b) =>
+          PRIORITY_ORDER[a.priority ?? 'next'] -
+          PRIORITY_ORDER[b.priority ?? 'next'],
+      )
   }
 
   countRemainingWakePollEventsAfter(taken: readonly QueuedCommand[]): number {
     const takenSet = new Set(taken)
-    const agentId = taken.find(cmd => cmd.mode === 'poll-event')?.agentId
+    const mainAgentId = getMainThreadAgentId()
+    const targetAgentId =
+      taken.find(cmd => cmd.mode === 'poll-event')?.agentId ??
+      taken.find(cmd => cmd.agentId !== undefined)?.agentId ??
+      mainAgentId
     return this.commandQueue.filter(
       cmd =>
         cmd.mode === 'poll-event' &&
         cmd.pollEvent?.wake === true &&
         !takenSet.has(cmd) &&
-        (agentId === undefined || cmd.agentId === agentId),
+        (cmd.agentId ?? mainAgentId) === targetAgentId,
     ).length
   }
 
@@ -1967,13 +2065,31 @@ export function capTaskNotificationValue(value: string): string {
  */
 export const DEFAULT_TASK_NOTIFICATION_BATCH_CAP = 10
 
+function unescapeBasicXml(value: string): string {
+  return value
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
 function extractNotificationSummaryLine(cmd: QueuedCommand): string {
   const raw = typeof cmd.value === 'string' ? cmd.value : ''
   const match = raw.match(/<summary>([\s\S]*?)<\/summary>/)
   if (match?.[1]) {
-    return match[1].trim().slice(0, 160)
+    return escapeXml(unescapeBasicXml(match[1].trim()).slice(0, 160))
   }
-  return raw.replace(/\s+/g, ' ').trim().slice(0, 160) || 'background task'
+  return escapeXml(
+    raw.replace(/\s+/g, ' ').trim().slice(0, 160) || 'background task',
+  )
+}
+
+function extractNotificationStatus(cmd: QueuedCommand): string {
+  const raw = typeof cmd.value === 'string' ? cmd.value : ''
+  const match = raw.match(/<status>([\s\S]*?)<\/status>/)
+  const status = match?.[1]?.trim()
+  return status ? unescapeBasicXml(status) : 'completed'
 }
 
 export function collapseBacklogTaskNotifications(
@@ -1981,33 +2097,91 @@ export function collapseBacklogTaskNotifications(
   maxCount: number = DEFAULT_TASK_NOTIFICATION_BATCH_CAP,
 ): QueuedCommand[] {
   const cap = Math.max(2, maxCount)
-  const notifications = commands.filter(cmd => cmd.mode === 'task-notification')
-  if (notifications.length <= cap) {
+  const mainAgentId = getMainThreadAgentId()
+  const nonNotifications: QueuedCommand[] = []
+  const byAgent = new Map<string, QueuedCommand[]>()
+
+  for (const cmd of commands) {
+    if (cmd.mode !== 'task-notification') {
+      nonNotifications.push(cmd)
+      continue
+    }
+    const key = String(cmd.agentId ?? mainAgentId)
+    let group = byAgent.get(key)
+    if (!group) {
+      group = []
+      byAgent.set(key, group)
+    }
+    group.push(cmd)
+  }
+
+  let anyOverCap = false
+  for (const group of byAgent.values()) {
+    if (group.length > cap) {
+      anyOverCap = true
+      break
+    }
+  }
+  if (!anyOverCap) {
     return [...commands]
   }
-  const nonNotifications = commands.filter(
-    cmd => cmd.mode !== 'task-notification',
-  )
-  const kept = notifications.slice(0, cap - 1)
-  const folded = notifications.slice(cap - 1)
-  const summaryLines = folded
-    .slice(0, 20)
-    .map(cmd => `- ${extractNotificationSummaryLine(cmd)}`)
-    .join('\n')
-  const omittedTail =
-    folded.length > 20 ? `\n- ... and ${folded.length - 20} more` : ''
-  const collapsed: QueuedCommand = {
-    value: `<task-notification>
-<summary>+${folded.length} more background task notifications folded (backlog cap ${cap})</summary>
-<status>completed</status>
+
+  const outNotifications: QueuedCommand[] = []
+  for (const group of byAgent.values()) {
+    if (group.length <= cap) {
+      outNotifications.push(...group)
+      continue
+    }
+    const kept = group.slice(0, cap - 1)
+    const folded = group.slice(cap - 1)
+    const statusCounts = new Map<string, number>()
+    for (const cmd of folded) {
+      const st = extractNotificationStatus(cmd)
+      statusCounts.set(st, (statusCounts.get(st) ?? 0) + 1)
+    }
+    const uniqueStatuses = [...statusCounts.keys()]
+    const collapsedStatus =
+      uniqueStatuses.length === 1
+        ? uniqueStatuses[0]!
+        : statusCounts.has('failed')
+          ? 'failed'
+          : statusCounts.has('killed')
+            ? 'killed'
+            : (uniqueStatuses[0] ?? 'completed')
+    const statusBreakdown =
+      uniqueStatuses.length > 1
+        ? ` [${uniqueStatuses.map(s => `${statusCounts.get(s)} ${s}`).join(', ')}]`
+        : collapsedStatus !== 'completed'
+          ? ` [${collapsedStatus}]`
+          : ''
+    const summaryText = `+${folded.length} more background task notifications folded (backlog cap ${cap})${statusBreakdown}`
+    const summaryLines = folded
+      .slice(0, 20)
+      .map(cmd => {
+        const line = extractNotificationSummaryLine(cmd)
+        const itemStatus = extractNotificationStatus(cmd)
+        return uniqueStatuses.length > 1 || itemStatus !== 'completed'
+          ? `- [${escapeXml(itemStatus)}] ${line}`
+          : `- ${line}`
+      })
+      .join('\n')
+    const omittedTail =
+      folded.length > 20 ? `\n- ... and ${folded.length - 20} more` : ''
+    const collapsed: QueuedCommand = {
+      value: `<task-notification>
+<summary>${escapeXml(summaryText)}</summary>
+<status>${escapeXml(collapsedStatus)}</status>
 ${summaryLines}${omittedTail}
 </task-notification>`,
-    mode: 'task-notification',
-    skipAttachments: true,
-    priority: 'later',
-    agentId: folded[0]?.agentId ?? getMainThreadAgentId(),
+      mode: 'task-notification',
+      skipAttachments: true,
+      priority: 'later',
+      agentId: folded[0]?.agentId ?? mainAgentId,
+    }
+    outNotifications.push(...kept, collapsed)
   }
-  return [...nonNotifications, ...kept, collapsed]
+
+  return [...nonNotifications, ...outNotifications]
 }
 
 export type ReportingAdmissionResult =

@@ -95,7 +95,7 @@ describe('cron sessionIds across session switches (#212)', () => {
       scheduler.start()
       // Switch to a new session (simulating /clear or /branch or /resume)
       const nextSession = '11111111-1111-4111-8111-111111111111' as SessionId
-      switchSession(nextSession, 'clear')
+      switchSession(nextSession, null, 'clear')
 
       // Wait briefly for enable() -> load(true) to finish
       await new Promise(r => setTimeout(r, 200))
@@ -104,8 +104,8 @@ describe('cron sessionIds across session switches (#212)', () => {
       expect(fired).toContain('from-first-session')
     } finally {
       scheduler.stop()
-      switchSession(initialSession, 'clear')
       setProjectRoot(prevRoot)
+      switchSession(initialSession, null, 'clear')
     }
   })
 })

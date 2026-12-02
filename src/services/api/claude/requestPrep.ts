@@ -16,14 +16,10 @@ import {
   ADVISOR_BETA_HEADER,
   CACHE_DIAGNOSIS_BETA_HEADER,
   CONTEXT_1M_BETA_HEADER,
-  DANGEROUS_TOOL_USE_BETA_HEADER,
   EFFORT_BETA_HEADER,
   MID_CONVERSATION_SYSTEM_BETA_HEADER,
   PROMPT_CACHING_SCOPE_BETA_HEADER,
-  THINKING_BINDING_CONTROLS_BETA_HEADER,
-  THINKING_DISPLAY_UPDATES_BETA_HEADER,
   THINKING_RESUMPTION_BETA_HEADER,
-  THINKING_TOKEN_COUNT_BETA_HEADER,
 } from 'src/constants/betas.js'
 import {
   ADVISOR_TOOL_INSTRUCTIONS,
@@ -232,26 +228,19 @@ export async function prepareNormalizedMessagesAndTools(
     return isMainAgent && isMainSource ? 'main_thread' : 'other'
   })()
 
-  // densable mzt → sticky-filter o3: if midConvLatchedOff (Iz sticky reject),
-  // drop o3 from the request beta list for the rest of the session.
+  // densable mzt → sticky-filter rejected betas: drop sticky-rejected betas
+  // from the request beta list for the rest of the session (excluding 1M which
+  // uses per-model refusal tracking and effort which uses model/request gates).
   const betas = getMergedBetas(options.model, { isAgenticQuery }).filter(
     b =>
       !(
-        (b === MID_CONVERSATION_SYSTEM_BETA_HEADER &&
-          isStickyBetaRejected(MID_CONVERSATION_SYSTEM_BETA_HEADER)) ||
-        (b === THINKING_DISPLAY_UPDATES_BETA_HEADER &&
-          isStickyBetaRejected(THINKING_DISPLAY_UPDATES_BETA_HEADER)) ||
-        (b === THINKING_BINDING_CONTROLS_BETA_HEADER &&
-          isStickyBetaRejected(THINKING_BINDING_CONTROLS_BETA_HEADER)) ||
-        (b === THINKING_TOKEN_COUNT_BETA_HEADER &&
-          isStickyBetaRejected(THINKING_TOKEN_COUNT_BETA_HEADER)) ||
-        (b === THINKING_RESUMPTION_BETA_HEADER &&
-          (isStickyBetaRejected(THINKING_RESUMPTION_BETA_HEADER) ||
-            getThinkingResumptionRefused())) ||
-        (b === DANGEROUS_TOOL_USE_BETA_HEADER &&
-          isStickyBetaRejected(DANGEROUS_TOOL_USE_BETA_HEADER)) ||
         (b === CONTEXT_1M_BETA_HEADER &&
-          isContext1mBetaRefusedForModel(options.model))
+          isContext1mBetaRefusedForModel(options.model)) ||
+        (b === THINKING_RESUMPTION_BETA_HEADER &&
+          getThinkingResumptionRefused()) ||
+        (b !== CONTEXT_1M_BETA_HEADER &&
+          b !== EFFORT_BETA_HEADER &&
+          isStickyBetaRejected(b))
       ),
   )
 
@@ -371,9 +360,11 @@ export async function prepareNormalizedMessagesAndTools(
   const needsToolBasedCacheMarker =
     useGlobalCacheFeature && filteredTools.some(t => t.isMcp === true)
 
-  // Ensure prompt_caching_scope beta header is present when global cache is enabled.
+  // Ensure prompt_caching_scope beta header is present when global cache is enabled
+  // and not sticky-rejected by the endpoint/proxy.
   if (
     useGlobalCacheFeature &&
+    !isStickyBetaRejected(PROMPT_CACHING_SCOPE_BETA_HEADER) &&
     !betas.includes(PROMPT_CACHING_SCOPE_BETA_HEADER)
   ) {
     betas.push(PROMPT_CACHING_SCOPE_BETA_HEADER)
@@ -843,9 +834,17 @@ export function prepareAnthropicRequestContext(params: {
     },
     prepared.resolvedModel,
   )
+  // Official #36: when a refusal fallback carries effort onto the fallback
+  // model, do not let a different level saved in settings for the fallback
+  // model override carriedEffort (explicit user `/effort` clears carriedEffort
+  // via onChangeAppState; env override and org default still take precedence).
+  const effortValueForResolve =
+    carriedEffort !== null && typeof options.effortValue !== 'number'
+      ? undefined
+      : options.effortValue
   const requestedEffort = resolveAppliedEffort(
     options.model,
-    options.effortValue,
+    effortValueForResolve,
     {
       carriedEffort,
       querySource: options.querySource,

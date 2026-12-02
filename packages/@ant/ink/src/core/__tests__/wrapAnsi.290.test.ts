@@ -1,9 +1,23 @@
-import { describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { setTerminalEmojiWidthCalibrator } from '../stringWidth.js'
 import { wrapAnsi } from '../wrapAnsi.js'
 
 describe('2.1.290 #55/#59 wrapAnsi NON_FAST_PATH regex fast-path', () => {
+  let prevSty: string | undefined
+
+  beforeEach(() => {
+    prevSty = process.env.STY
+    delete process.env.STY
+    setTerminalEmojiWidthCalibrator(undefined)
+  })
+
+  afterEach(() => {
+    setTerminalEmojiWidthCalibrator(undefined)
+    if (prevSty === undefined) delete process.env.STY
+    else process.env.STY = prevSty
+  })
   test('source uses official NON_FAST_PATH regex excluding dashes, arrows, box-drawing, CJK', () => {
     const src = readFileSync(join(import.meta.dir, '..', 'wrapAnsi.ts'), 'utf8')
     expect(src).toContain('NON_FAST_PATH')

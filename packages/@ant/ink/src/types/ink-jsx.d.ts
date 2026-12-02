@@ -1,34 +1,24 @@
-/**
- * Ink custom JSX intrinsic elements.
- *
- * With "jsx": "react-jsx", TypeScript resolves JSX types from react/jsx-runtime
- * whose IntrinsicElements extends React.JSX.IntrinsicElements. We augment the
- * 'react' module to inject our custom elements into React.JSX.IntrinsicElements.
- *
- * This file must be a module (have an import/export) for `declare module`
- * augmentation to work correctly.
- */
 import type { ReactNode, Ref } from 'react'
-import type { ClickEvent } from '../core/events/click-event.js'
-import type { FocusEvent } from '../core/events/focus-event.js'
-import type { KeyboardEvent } from '../core/events/keyboard-event.js'
-import type { MouseActionEvent } from '../core/events/mouse-action-event.js'
-import type { PasteEvent } from '../core/events/paste-event.js'
-import type { WheelEvent } from '../core/events/wheel-event.js'
-import type { Styles, TextStyles } from '../core/styles.js'
-import type { DOMAccessibility, DOMElement } from '../core/dom.js'
+import type {
+  ClickEvent,
+  DOMAccessibility,
+  DOMElement,
+  FocusEvent,
+  KeyboardEvent,
+  MouseActionEvent,
+  PasteEvent,
+  Styles,
+  TextStyles,
+  WheelEvent,
+} from '../index.js'
 
 declare module 'react' {
-  // React 19: both React.JSX and global JSX are used depending on
-  // jsxImportSource / tsc resolution. Augment both.
   namespace JSX {
     interface IntrinsicElements {
       'ink-box': {
         ref?: Ref<DOMElement>
         tabIndex?: number
-        textEntry?: boolean
         autoFocus?: boolean
-        /** densable accessibility bag */
         accessibility?: DOMAccessibility
         onClick?: (event: ClickEvent) => void
         onPointer?: (event: MouseActionEvent) => void
@@ -46,7 +36,6 @@ declare module 'react' {
         onPasteCapture?: (event: PasteEvent) => void
         onWheel?: (event: WheelEvent) => void
         onWheelCapture?: (event: WheelEvent) => void
-        /** densable plugin drawing identity for Ide keyRows (cEe). */
         elementKey?: string
         elementPlugin?: string
         drawPending?: boolean
@@ -55,14 +44,12 @@ declare module 'react' {
         no?: DOMElement['no']
         style?: Styles
         stickyScroll?: boolean
-        /** Official 2.1.207: default true; false disables non-sticky growth follow. */
         followGrowth?: boolean
         children?: ReactNode
       }
       'ink-text': {
         style?: Styles
         textStyles?: TextStyles
-        /** densable accessibility bag (preserveWhitespace etc.) */
         accessibility?: DOMAccessibility
         onMouseEnter?: () => void
         onMouseLeave?: () => void
@@ -83,7 +70,4 @@ declare module 'react' {
   }
 }
 
-// Ensure this ambient module is pulled into the root program even when
-// only .tsx sources are included (some TS versions exclude bare .d.ts
-// from **/*.ts globs).
 export {}

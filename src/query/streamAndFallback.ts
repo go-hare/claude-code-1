@@ -62,7 +62,7 @@ import {
   type ThinkingStripPlan,
 } from '../utils/thinking.js'
 import type { AdvisorStripPlan } from '../utils/messages.js'
-import type { EffortValue } from '../utils/effort.js'
+import type { EffortLevel, EffortValue } from '../utils/effort.js'
 import { accumulateToolResultForMidTurn } from './accumulateToolResultForMidTurn.js'
 import type { QueryConfig } from './config.js'
 import type { QueryDeps } from './deps.js'
@@ -364,6 +364,10 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
     withheldSameModelRefusal: undefined,
     pendingCallerFallbackRequest: undefined,
   }
+  let refusalFallbackUsedInLoop = false
+  let refusalFallbackDeclinedInLoop = false
+  let pendingCallerFallbackCarriedEffort: EffortLevel | undefined
+  let lastFallbackApiRefusalCategory: string | null | undefined
 
   function* handleRefusalFallbackDeclined(
     choice: 'cancelled' | 'edit_prompt',
@@ -373,6 +377,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
     },
     suppressReason?: string,
   ): Generator<QueryLoopEvent, RunStreamingApiAttemptResult | undefined> {
+    refusalFallbackDeclinedInLoop = true
     yield* emitRefusalContinuationEnd({
       path: 'error',
       loopState,
@@ -382,6 +387,13 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
       clearExactOnBareEnd: true,
     })
     if (choice === 'edit_prompt') {
+      if (assistantMessages.length > 0) {
+        yield* yieldMissingToolResultBlocks(
+          assistantMessages,
+          'Model refusal fallback edit requested',
+          collectAnsweredToolUseIds(toolResults, yieldedToolResultIds),
+        )
+      }
       try {
         // eslint-disable-next-line @typescript-eslint/no-require-imports
         const { createAbortErrorReason } =
@@ -480,6 +492,8 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
       loopState.withheldSafetyMonitorBlock = undefined
       loopState.withheldSameModelRefusal = undefined
       loopState.pendingCallerFallbackRequest = undefined
+      pendingCallerFallbackCarriedEffort = undefined
+      lastFallbackApiRefusalCategory = undefined
 
       try {
         let streamingFallbackOccured = false
@@ -608,6 +622,10 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
               toolUseContext.options.isNonInteractiveSession,
             fallbackModel,
             ...(() => {
+              const carriedEffortForAttempt =
+                loopState.refusalFallbackEffort?.model === currentModel
+                  ? loopState.refusalFallbackEffort.level
+                  : undefined
               try {
                 // eslint-disable-next-line @typescript-eslint/no-require-imports
                 const {
@@ -617,19 +635,43 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
                   isRefusalFallbackEnabled,
                   getSwitchModelsOnFlag,
                   shouldAskRefusalFallbackPreference,
+                  SERVER_SIDE_FALLBACK_BETA,
                 } =
                   require('../utils/refusalFallback.js') as typeof import('../utils/refusalFallback.js')
-                if (!isRefusalFallbackEnabled()) return {}
+                // eslint-disable-next-line @typescript-eslint/no-require-imports
+                const { hasRefusalFallbackOccurred, isStickyBetaRejected } =
+                  require('../bootstrap/state.js') as typeof import('../bootstrap/state.js')
+                if (!isRefusalFallbackEnabled()) {
+                  return carriedEffortForAttempt !== undefined
+                    ? { refusalFallbackEffort: carriedEffortForAttempt }
+                    : {}
+                }
                 const isMainThread = toolUseContext.agentId === undefined
                 loopState.refusalFallbackPreferencePending =
                   shouldAskRefusalFallbackPreference({
                     toolUseContext,
                     isMainThread,
                   })
+                const alreadyUsed =
+                  refusalFallbackUsedInLoop ||
+                  (isMainThread && hasRefusalFallbackOccurred())
+                const declined =
+                  refusalFallbackDeclinedInLoop ||
+                  loopState.refusalFallbackPreferenceChoice === 'cancelled' ||
+                  loopState.refusalFallbackPreferenceChoice === 'edit_prompt'
+                const stickyRejectedServerLane = isStickyBetaRejected(
+                  SERVER_SIDE_FALLBACK_BETA,
+                )
+                const inCascadeEpisode =
+                  loopState.triedFallbackModels.size > 1 ||
+                  loopState.refusalContinuationActive ||
+                  loopState.silentStitchPending
                 const arm = planRefusalFallbackArm({
                   currentModel,
-                  alreadyUsed: false,
-                  declined: false,
+                  alreadyUsed,
+                  declined,
+                  stickyRejectedServerLane,
+                  inCascadeEpisode,
                   requestDialog: toolUseContext.requestDialog,
                   isMainThread,
                   isAgentThread: !isMainThread,
@@ -648,6 +690,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
                   silentRearmGateEnabled: false,
                 })
                 const resolved = resolveRefusalFallbackModelAndLane({
+                  declined,
                   visibleModel: arm.visibleModel,
                   silentRearmModel: silentRearm,
                   serverLane: arm.serverLane,
@@ -655,7 +698,8 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
                 if (
                   !resolved.refusalFallbackModel &&
                   !resolved.serverRefusalFallback &&
-                  creditCodeForAttempt === undefined
+                  creditCodeForAttempt === undefined &&
+                  carriedEffortForAttempt === undefined
                 ) {
                   return {}
                 }
@@ -681,14 +725,14 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
                   ...(loopState.refusalFallbackPreferencePending && {
                     refusalFallbackPreferencePending: true,
                   }),
-                  ...(loopState.refusalFallbackEffort?.model ===
-                    currentModel && {
-                    refusalFallbackEffort:
-                      loopState.refusalFallbackEffort.level,
+                  ...(carriedEffortForAttempt !== undefined && {
+                    refusalFallbackEffort: carriedEffortForAttempt,
                   }),
                 }
               } catch {
-                return {}
+                return carriedEffortForAttempt !== undefined
+                  ? { refusalFallbackEffort: carriedEffortForAttempt }
+                  : {}
               }
             })(),
             onStreamingFallback: () => {
@@ -867,6 +911,9 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
               } =
                 require('../utils/refusalFallback.js') as typeof import('../utils/refusalFallback.js')
               const discarded = sf.discardedMessages ?? []
+              if ((sf.reason ?? 'refusal') === 'refusal') {
+                refusalFallbackUsedInLoop = true
+              }
               const isMainThread = toolUseContext.agentId === undefined
               const presentation = planRefusalFallbackPresentation({
                 reason: sf.reason ?? 'refusal',
@@ -990,7 +1037,12 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
               silentArmAtTrigger?: boolean
               routeMatched?: 'category' | 'catch_all' | null
               creditCode?: string | null
+              carriedEffort?: EffortLevel
             }
+            if (fb.carriedEffort !== undefined) {
+              pendingCallerFallbackCarriedEffort = fb.carriedEffort
+            }
+            lastFallbackApiRefusalCategory = fb.apiRefusalCategory ?? null
             if (typeof fb.creditCode === 'string' && fb.creditCode.length > 0) {
               loopState.pendingFallbackCreditCode = fb.creditCode
               loopState.pendingFallbackCreditMintModel = fb.originalModel
@@ -1493,6 +1545,8 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
               fbReq.originalModel,
               fbReq.fallbackModel,
               'refusal',
+              undefined,
+              pendingCallerFallbackCarriedEffort,
             )
           }
         }
@@ -1519,7 +1573,12 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
           ) {
             const declinedOutcome = yield* handleRefusalFallbackDeclined(
               loopState.refusalFallbackPreferenceChoice,
-              { originalModel: innerError.originalModel },
+              {
+                originalModel: innerError.originalModel,
+                ...(lastFallbackApiRefusalCategory !== undefined
+                  ? { apiRefusalCategory: lastFallbackApiRefusalCategory }
+                  : {}),
+              },
             )
             if (declinedOutcome !== undefined) {
               return declinedOutcome
@@ -1533,6 +1592,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             if (loopState.triedFallbackModels.has(switchTo)) {
               throw innerError
             }
+            const previousModel = currentModel
             loopState.triedFallbackModels.add(switchTo)
             currentModel = switchTo
             modelFacts = getModelFacts(currentModel)
@@ -1547,24 +1607,61 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             const heldBySession = !toolUseContext.agentId
 
             if (fallbackReason === 'refusal') {
-              const carriedFromError = (
-                innerError as {
-                  carriedEffort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
-                }
-              ).carriedEffort
-              const carriedLevel =
+              refusalFallbackUsedInLoop = true
+              const carriedFromError =
+                innerError.carriedEffort ?? pendingCallerFallbackCarriedEffort
+              pendingCallerFallbackCarriedEffort = undefined
+              let carriedLevel: EffortLevel | undefined =
                 carriedFromError ??
-                (loopState.refusalFallbackEffort?.model === currentModel
+                (loopState.refusalFallbackEffort?.model === previousModel
                   ? loopState.refusalFallbackEffort.level
                   : undefined)
-              if (heldBySession) {
-                loopState.refusalFallbackEffort = undefined
-              } else if (carriedLevel !== undefined) {
-                loopState.refusalFallbackEffort = {
-                  model: switchTo,
-                  level: carriedLevel,
+              if (carriedLevel === undefined) {
+                try {
+                  // eslint-disable-next-line @typescript-eslint/no-require-imports
+                  const { resolveAppliedEffort, isEffortLevel } =
+                    require('../utils/effort.js') as typeof import('../utils/effort.js')
+                  // eslint-disable-next-line @typescript-eslint/no-require-imports
+                  const { resolveCarriedEffortForModel } =
+                    require('../services/api/claude/toolAndMediaHelpers.js') as typeof import('../services/api/claude/toolAndMediaHelpers.js')
+                  const existingCarried = resolveCarriedEffortForModel(
+                    {
+                      loopEffort:
+                        loopState.refusalFallbackEffort?.model === previousModel
+                          ? loopState.refusalFallbackEffort.level
+                          : undefined,
+                      continuesMainConversation: heldBySession,
+                    },
+                    previousModel,
+                  )
+                  const resolvedBeforeSwitch = resolveAppliedEffort(
+                    previousModel,
+                    existingCarried !== null &&
+                      typeof layeredEffortValue !== 'number'
+                      ? undefined
+                      : layeredEffortValue,
+                    {
+                      carriedEffort: existingCarried,
+                      querySource,
+                    },
+                  )
+                  if (
+                    typeof resolvedBeforeSwitch === 'string' &&
+                    isEffortLevel(resolvedBeforeSwitch)
+                  ) {
+                    carriedLevel = resolvedBeforeSwitch
+                  }
+                } catch {
+                  // effort helpers optional
                 }
               }
+              loopState.refusalFallbackEffort =
+                carriedLevel !== undefined
+                  ? {
+                      model: switchTo,
+                      level: carriedLevel,
+                    }
+                  : undefined
 
               if (heldBySession) {
                 try {

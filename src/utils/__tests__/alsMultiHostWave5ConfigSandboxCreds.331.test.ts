@@ -592,11 +592,20 @@ describe('2.1.331 Wave 5 — Config, Permissions, Sandbox, ChangeDetector & Cred
             { id: 'w5-sbx-nocb-b', cwd: wsB, originalCwd: wsB },
             async () => {
               await SandboxManager.initialize(askB2)
-              // Even when invoked in Host A's captured ALS, delegating callback reaches Host B's askB2!
-              const allowed = await runWithSession(sessionA, () =>
+              // A-H4: while both Host A and Host B are concurrently started,
+              // the process-global proxy cannot attribute a request unambiguously -> fail closed.
+              const allowedConcurrent = await runWithSession(sessionA, () =>
                 capturedWrappedAsk!({ host: 'via-b2.example', port: 443 }),
               )
-              expect(allowed).toBe(true)
+              expect(allowedConcurrent).toBe(false)
+              expect(askB2Calls).toEqual([])
+
+              // Once Host A resets, Host B is the sole started host -> delegating callback reaches askB2!
+              await runWithSession(sessionA, () => SandboxManager.reset())
+              const allowedSole = await runWithSession(sessionA, () =>
+                capturedWrappedAsk!({ host: 'via-b2.example', port: 443 }),
+              )
+              expect(allowedSole).toBe(true)
               expect(askB2Calls).toEqual(['via-b2.example'])
               await SandboxManager.reset()
             },

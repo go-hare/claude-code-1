@@ -1,5 +1,10 @@
 import { HostSlot } from '../../utils/hostSlot.js'
-import { getBootstrapSessionHost } from '../../utils/sessionRoot.js'
+import {
+  getBootstrapSession,
+  getBootstrapSessionHost,
+  runWithSession,
+  type Session,
+} from '../../utils/sessionRoot.js'
 import type { GitHubActionsMetadata } from '../../utils/user.js'
 
 /**
@@ -41,19 +46,29 @@ type GrowthBookExperimentSink = (data: GrowthBookExperimentData) => void
 
 const MAX_PENDING_EXPERIMENTS = 64
 
+type PendingExperimentsHostState = {
+  queue: GrowthBookExperimentData[]
+  sessionRef?: WeakRef<Session>
+}
+
 let experimentSink: GrowthBookExperimentSink | null = null
-const pendingExperimentsHostSlot = new HostSlot<GrowthBookExperimentData[]>(
-  () => [],
+const pendingExperimentsHostSlot = new HostSlot<PendingExperimentsHostState>(
+  () => ({ queue: [] }),
 )
+const trackedExperimentSessions = new Set<WeakRef<Session>>()
 
 function flushPendingExperimentsForCurrentHost(
   sink: GrowthBookExperimentSink,
 ): void {
-  const pending = pendingExperimentsHostSlot.peek(getBootstrapSessionHost())
-  if (!pending || pending.length === 0) {
+  const state = pendingExperimentsHostSlot.peek(getBootstrapSessionHost())
+  if (!state || state.queue.length === 0) {
     return
   }
-  const queued = pending.splice(0, pending.length)
+  if (state.sessionRef) {
+    trackedExperimentSessions.delete(state.sessionRef)
+    state.sessionRef = undefined
+  }
+  const queued = state.queue.splice(0, state.queue.length)
   for (const data of queued) {
     sink(data)
   }
@@ -64,14 +79,30 @@ function flushPendingExperimentsForCurrentHost(
  * experiment exposure events without statically importing `firstPartyEventLogger.ts`.
  *
  * Pre-registration exposures are buffered per `SessionHost` via `HostSlot` and
- * flushed only for the active host so multi-tenant exposures never leak across hosts.
+ * flushed inside each host's own ALS `Session` context on registration.
  */
 export function registerGrowthBookExperimentSink(
   sink: GrowthBookExperimentSink | null,
 ): void {
   experimentSink = sink
-  if (experimentSink) {
-    flushPendingExperimentsForCurrentHost(experimentSink)
+  if (!sink) {
+    return
+  }
+  flushPendingExperimentsForCurrentHost(sink)
+  for (const ref of [...trackedExperimentSessions]) {
+    trackedExperimentSessions.delete(ref)
+    const session = ref.deref()
+    if (!session) continue
+    const state = pendingExperimentsHostSlot.peek(session.host)
+    if (state?.sessionRef === ref) {
+      state.sessionRef = undefined
+    }
+    if (!state || state.queue.length === 0 || experimentSink !== sink) {
+      continue
+    }
+    runWithSession(session, () => {
+      flushPendingExperimentsForCurrentHost(sink)
+    })
   }
 }
 
@@ -86,9 +117,18 @@ export function emitGrowthBookExperimentTo1P(
     experimentSink(data)
     return
   }
-  const pending = pendingExperimentsHostSlot.of(getBootstrapSessionHost())
-  if (pending.length >= MAX_PENDING_EXPERIMENTS) {
-    pending.shift()
+  const session = getBootstrapSession().root
+  const state = pendingExperimentsHostSlot.of(session.host)
+  if (state.queue.length >= MAX_PENDING_EXPERIMENTS) {
+    state.queue.shift()
   }
-  pending.push(data)
+  state.queue.push(data)
+  if (state.sessionRef?.deref() !== session) {
+    if (state.sessionRef) {
+      trackedExperimentSessions.delete(state.sessionRef)
+    }
+    const ref = new WeakRef(session)
+    state.sessionRef = ref
+    trackedExperimentSessions.add(ref)
+  }
 }

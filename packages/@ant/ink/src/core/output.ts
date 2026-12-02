@@ -8,9 +8,9 @@ import {
   CELL_TAB_FLAG,
   CELL_WIDTH_MASK,
   type CellSegmenter,
-  createCellSegmenter,
   createScreenCellSegmenter,
   DEFAULT_TAB_WIDTH,
+  JsCellSegmenter,
 } from './cell-segmenter.js'
 import { filterItalicOffTokens } from './colorize.js'
 import { InkHostSlot } from './instances.js'
@@ -52,6 +52,11 @@ const CALIBRATED_SLICE_SCRATCH_CAP = 4096
 type CalibratedColumns = {
   ours: number[]
   buns: number[]
+  hasZeroBaseExtra: boolean
+  count: number
+  cells: Int32Array
+  runs: Int32Array
+  calSeg: CellSegmenter
 }
 
 type CalibratedSliceCache = {
@@ -96,7 +101,10 @@ function getCalibratedColumns(text: string): CalibratedColumns {
   else queueMicrotask(() => clearCalibratedSliceCache(state))
 
   if (!state.calSeg) {
-    state.calSeg = createCellSegmenter([])
+    state.calSeg = new JsCellSegmenter({
+      ambiguousIsNarrow: true,
+      substitute: [],
+    })
   }
   const calSeg = state.calSeg
   const safeText =
@@ -122,6 +130,7 @@ function getCalibratedColumns(text: string): CalibratedColumns {
 
   const ours = [0]
   const buns = [0]
+  let hasZeroBaseExtra = false
   const bunSw =
     typeof Bun !== 'undefined' && typeof Bun.stringWidth === 'function'
       ? Bun.stringWidth
@@ -136,12 +145,78 @@ function getCalibratedColumns(text: string): CalibratedColumns {
         : stringWidth(grapheme)
     }
     const extra = computeGraphemeExtraWidth(grapheme, baseW)
+    if (baseW === 0 && extra > 0) {
+      hasZeroBaseExtra = true
+    }
     buns.push(buns[i]! + baseW)
     ours.push(ours[i]! + baseW + extra)
   }
-  const columns: CalibratedColumns = { ours, buns }
+  const columns: CalibratedColumns = {
+    ours,
+    buns,
+    hasZeroBaseExtra,
+    count,
+    cells: buf.cells,
+    runs: buf.runs,
+    calSeg,
+  }
   state.calCache = { text, columns }
   return columns
+}
+
+function sliceCalibratedSegments(
+  cols: CalibratedColumns,
+  start: number,
+  end?: number,
+): string {
+  const { ours, count, cells, runs, calSeg } = cols
+  const openSgr = (sgrIdx: number): string =>
+    sgrIdx === 0 ? '' : calSeg.sgrKeys[sgrIdx]!.replaceAll('\x00', '')
+  const closeSgr = (sgrIdx: number): string =>
+    sgrIdx === 0
+      ? ''
+      : calSeg.sgrCloseKeys[sgrIdx]!.split('\x00').reverse().join('')
+  const openUri = (uriIdx: number): string =>
+    uriIdx === 0 ? '' : `\x1b]8;;${calSeg.uris[uriIdx]!}\x07`
+  const closeUri = (uriIdx: number): string =>
+    uriIdx === 0 ? '' : '\x1b]8;;\x07'
+
+  let included = false
+  let activeSgr = 0
+  let activeUri = 0
+  let out = ''
+
+  for (let i = 0; i < count; i++) {
+    const pos = ours[i]!
+    const w = ours[i + 1]! - pos
+    if (end !== undefined && pos >= end) {
+      if (w > 0 || !included) break
+    }
+    if (!included) {
+      if (pos < start) continue
+      if (start > 0 && w === 0) continue
+      included = true
+    }
+    const meta = cells[2 * i + 1]!
+    const runIdx = meta >>> CELL_RUN_SHIFT
+    const sgrIdx = runs[2 * runIdx]!
+    const uriIdx = runs[2 * runIdx + 1]!
+    if (sgrIdx !== activeSgr) {
+      out += closeSgr(activeSgr) + openSgr(sgrIdx)
+      activeSgr = sgrIdx
+    }
+    if (uriIdx !== activeUri) {
+      out += closeUri(activeUri) + openUri(uriIdx)
+      activeUri = uriIdx
+    }
+    out +=
+      (meta & CELL_TAB_FLAG) !== 0 ? '\t' : calSeg.graphemes[cells[2 * i]!]!
+  }
+
+  if (!included) {
+    return ''
+  }
+  return out + closeUri(activeUri) + closeSgr(activeSgr)
 }
 
 /**
@@ -154,13 +229,18 @@ export function sliceAnsi(text: string, start: number, end?: number): string {
     typeof Bun !== 'undefined' && typeof Bun.sliceAnsi === 'function'
       ? Bun.sliceAnsi
       : undefined
-  if (!bunSlice) {
-    return sliceAnsiFallback(text, start, end)
-  }
   if (!needsWidthCalibration(text)) {
-    return bunSlice(text, start, end)
+    return bunSlice
+      ? bunSlice(text, start, end)
+      : sliceAnsiFallback(text, start, end)
+  }
+  if (end !== undefined && end <= start) {
+    return ''
   }
   const cols = getCalibratedColumns(text)
+  if (!bunSlice || cols.hasZeroBaseExtra) {
+    return sliceCalibratedSegments(cols, start, end)
+  }
   const mappedStart = mapCalibratedColumn(cols, start)
   const mappedEnd =
     end === undefined ? undefined : mapCalibratedColumn(cols, end)

@@ -413,16 +413,21 @@ export function ConfigSubmenus(props: ConfigSubmenusProps): React.ReactNode {
       <>
         <ModelPicker
           initial={mainLoopModel}
+          deferEffortApply
           onSetDefault={() => {
             saveModelAsDefaultRef.current = true;
           }}
-          onSelect={(model, _effort) => {
+          onSelect={(model, _effort, commitEffort) => {
             const persistAsDefault = saveModelAsDefaultRef.current;
             saveModelAsDefaultRef.current = false;
             const modelRow = coreSettings.find(item => item.id === 'model');
             const commit = (chosen: string | null) => {
               isDirty.current = true;
-              return onChangeMainModelConfig(chosen, persistAsDefault);
+              const res = onChangeMainModelConfig(chosen, persistAsDefault);
+              if (!res?.error) {
+                commitEffort?.();
+              }
+              return res;
             };
             const pending =
               modelRow !== undefined && modelRow.type === 'managedEnum' && hasMatchingFunctionHook('config.set')
