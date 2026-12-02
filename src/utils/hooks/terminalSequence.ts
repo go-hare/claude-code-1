@@ -6,6 +6,9 @@
  * Parsed sequences are rewritten and emitted through the last registered writer.
  */
 
+import { HostSlot } from '../hostSlot.js'
+import { getBootstrapSessionHost } from '../sessionHost.js'
+
 const ALLOWED_OSC_PS = new Set([0, 1, 2, 9, 99, 777])
 const MAX_UTF8_BYTES = 4096
 const BEL = '\x07'
@@ -126,13 +129,37 @@ export function rejectedTerminalSequenceMessage(
 
 type TerminalSequenceWriter = (sequence: string) => void
 
-/** densable imt — last-registered writer wins. */
-const writers: TerminalSequenceWriter[] = []
+function defaultStdoutWriter(sequence: string): void {
+  // The default sink shares stdout with SDK JSON/NDJSON. Only terminals may
+  // receive control sequences; explicit UI writers retain their own routing.
+  if (process.stdout.isTTY) process.stdout.write(sequence)
+}
+
+const terminalWritersHostSlot = new HostSlot<{
+  initialized: boolean
+  writers: TerminalSequenceWriter[]
+}>(() => ({
+  initialized: false,
+  writers: [],
+}))
+
+function getHostTerminalWriters(): TerminalSequenceWriter[] {
+  const host = getBootstrapSessionHost()
+  const slot = terminalWritersHostSlot.of(host)
+  if (!slot.initialized) {
+    slot.initialized = true
+    if (!host.launchOptions.diskless() && process.stdout?.writable) {
+      slot.writers.push(defaultStdoutWriter)
+    }
+  }
+  return slot.writers
+}
 
 /** densable SOr. `null` resets the stack (gold `_ee().reset()`). */
 export function registerTerminalSequenceWriter(
   writer: TerminalSequenceWriter | null,
 ): void {
+  const writers = getHostTerminalWriters()
   if (writer === null) {
     writers.length = 0
     return
@@ -144,6 +171,7 @@ export function registerTerminalSequenceWriter(
 export function unregisterTerminalSequenceWriter(
   writer: TerminalSequenceWriter,
 ): void {
+  const writers = getHostTerminalWriters()
   const idx = writers.lastIndexOf(writer)
   if (idx >= 0) {
     writers.splice(idx, 1)
@@ -152,15 +180,5 @@ export function unregisterTerminalSequenceWriter(
 
 /** densable yxe. */
 export function emitTerminalSequence(sequence: string): void {
-  writers.at(-1)?.(sequence)
-}
-
-function defaultStdoutWriter(sequence: string): void {
-  // The default sink shares stdout with SDK JSON/NDJSON. Only terminals may
-  // receive control sequences; explicit UI writers retain their own routing.
-  if (process.stdout.isTTY) process.stdout.write(sequence)
-}
-
-if (process.stdout?.writable) {
-  registerTerminalSequenceWriter(defaultStdoutWriter)
+  getHostTerminalWriters().at(-1)?.(sequence)
 }

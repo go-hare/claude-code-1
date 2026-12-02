@@ -304,9 +304,9 @@ describe('densable 2.1.247 eZ rme / Do', () => {
     expect(src).toContain('{ skipLfs: source.skipLfs }')
     expect(src).toContain('setMarketplaceGitOriginUrl')
     expect(src).toContain(
-      "['--git-dir=.git', 'remote', 'set-url', 'origin', url]",
+      "['--git-dir=.git', 'remote', 'set-url', '--', 'origin', url]",
     )
-    expect(src).toContain("source.path || '.claude-plugin/marketplace.json'")
+    expect(src).toContain('resolveMarketplaceManifestPathInCache')
     expect(src).toContain('tempStat.dev === finalStat.dev &&')
     expect(src).toContain('tempStat.ino === finalStat.ino &&')
     expect(src).toContain('tempStat.ino !== 0')

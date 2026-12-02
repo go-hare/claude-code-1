@@ -36,7 +36,7 @@ import { emitMcpNeedsReauth } from '../mcpReauthSignal.js'
 import { buildRedirectUri } from '../oauthPort.js'
 import type { McpHTTPServerConfig, McpSSEServerConfig } from '../types.js'
 import { getLoggingSafeMcpBaseUrl } from '../utils.js'
-import { isXaaEnabled } from '../xaaIdpLogin.js'
+import { isLoopbackHttpUrl, isXaaEnabled } from '../xaaIdpLogin.js'
 import {
   invalidateMcpCredentialsInStorage,
   persistMcpStepUpScopeToStorage,
@@ -64,6 +64,7 @@ import {
   redactSensitiveUrlParams,
 } from './errorsAndKeys.js'
 import {
+  assertSafeOAuthMetadataEndpoints,
   createAuthFetch,
   evaluateIssuerEchoPolicy,
   fetchAuthServerMetadata,
@@ -136,6 +137,7 @@ export function wrapFetchWithStepUpDetection(
 export class ClaudeAuthProvider implements OAuthClientProvider {
   private serverName: string
   private serverConfig: McpSSEServerConfig | McpHTTPServerConfig
+  private readonly allowLoopback: boolean
   private redirectUri: string
   private handleRedirection: boolean
   private _codeVerifier?: string
@@ -176,6 +178,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
   ) {
     this.serverName = serverName
     this.serverConfig = serverConfig
+    this.allowLoopback = isLoopbackHttpUrl(serverConfig.url)
     this.redirectUri = redirectUri
     this.handleRedirection = handleRedirection
     this.onAuthorizationUrlCallback = onAuthorizationUrl
@@ -860,6 +863,10 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
 
   async saveDiscoveryState(state: OAuthDiscoveryState): Promise<void> {
     return this.runInProviderSession(async () => {
+      assertSafeOAuthMetadataEndpoints(state.authorizationServerMetadata, {
+        allowLoopback: this.allowLoopback,
+        authorizationServerUrl: state.authorizationServerUrl,
+      })
       if (state.authorizationServerMetadata) {
         evaluateIssuerEchoPolicy({
           serverName: this.serverName,
@@ -912,8 +919,12 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
           authorizationServerMetadata:
             cached.authorizationServerMetadata as OAuthDiscoveryState['authorizationServerMetadata'],
         }
-        if (state.authorizationServerMetadata) {
-          try {
+        try {
+          assertSafeOAuthMetadataEndpoints(state.authorizationServerMetadata, {
+            allowLoopback: this.allowLoopback,
+            authorizationServerUrl: state.authorizationServerUrl,
+          })
+          if (state.authorizationServerMetadata) {
             evaluateIssuerEchoPolicy({
               serverName: this.serverName,
               site: 'persisted_state',
@@ -921,12 +932,10 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
               receivedIssuer: state.authorizationServerMetadata.issuer,
               serverConfig: this.serverConfig,
             })
-          } catch (err) {
-            if (err instanceof IssuerEchoCrossOriginError) {
-              await this.invalidateCredentials('discovery').catch(() => {})
-            }
-            throw err
           }
+        } catch (err) {
+          await this.invalidateCredentials('discovery').catch(() => {})
+          throw err
         }
         return state
       }
@@ -946,8 +955,12 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
             wrapAuthFetchWithHeaders(
               this.serverName,
               this.serverConfig,
-              createAuthFetch(),
+              createAuthFetch({ allowLoopback: this.allowLoopback }),
+              { allowLoopback: this.allowLoopback },
             ),
+            undefined,
+            this.serverConfig,
+            { allowLoopback: this.allowLoopback },
           )
           if (metadata) {
             return {
@@ -1106,7 +1119,8 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
         const authFetch = wrapAuthFetchWithHeaders(
           this.serverName,
           this.serverConfig,
-          createAuthFetch(),
+          createAuthFetch({ allowLoopback: this.allowLoopback }),
+          { allowLoopback: this.allowLoopback },
         )
 
         // Reuse cached metadata from the initial OAuth flow if available,
@@ -1156,6 +1170,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
             authFetch,
             undefined,
             this.serverConfig,
+            { allowLoopback: this.allowLoopback },
           )
         }
         if (!metadata) {
@@ -1163,6 +1178,9 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
           emitRefreshEvent('failure', 'metadata_discovery_failed')
           return undefined
         }
+        assertSafeOAuthMetadataEndpoints(metadata, {
+          allowLoopback: this.allowLoopback,
+        })
         // Cache for future refreshes
         this._metadata = metadata
 

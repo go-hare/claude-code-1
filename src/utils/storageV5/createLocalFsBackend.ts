@@ -40,6 +40,7 @@ import {
 import { basename, dirname, join, relative, resolve } from 'path'
 import { isENOENT } from '../errors.js'
 import {
+  deleteStorageKeyAndSidecar,
   tombstoneDigestRecords,
   readDigestRecords,
   observeDigestIndexState,
@@ -1499,9 +1500,6 @@ function parseLineDelimitedRecords(
       start = i + 1
     }
   }
-  if (start < buf.length) {
-    entries.push({ seq: start, data: buf.subarray(start) })
-  }
   const backward = opts?.order !== 'forward'
   let list = backward ? [...entries].reverse() : entries
   if (opts?.fromSeq !== undefined) {
@@ -1814,8 +1812,11 @@ export function createLocalFsBackend(
       }
       const expectId = digestStringifyCanonKey(rec) ?? JSON.stringify(rec)
       return withStorageWatchExpect(bus, [expectId], async () => {
-        try {
-          await unlink(path)
+        const deleted = await deleteStorageKeyAndSidecar(digestHost, rec, path)
+        if (!deleted.ok) {
+          return deleted
+        }
+        if (deleted.value.existed) {
           announceStorageChange(
             {
               bus,
@@ -1833,13 +1834,8 @@ export function createLocalFsBackend(
               key: rec,
             },
           )
-          return { ok: true as const, value: { existed: true } }
-        } catch (error) {
-          if (isENOENT(error)) {
-            return { ok: true as const, value: { existed: false } }
-          }
-          return { ok: false as const, error: { code: 'Failed' } }
         }
+        return deleted
       })
     },
     async acquireLease(target, ttlMs, opts) {

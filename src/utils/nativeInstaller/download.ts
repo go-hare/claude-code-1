@@ -485,16 +485,26 @@ export function createReleaseRedirectGuard(
         typeof options.protocol === 'string'
           ? options.protocol
           : currentUrl.protocol
-      const host =
+      const rawHost =
         typeof options.host === 'string' && options.host.length > 0
-          ? options.host
+          ? (options.host.match(/:/g)?.length ?? 0) > 1 &&
+            !options.host.startsWith('[')
+            ? `[${options.host}]`
+            : options.host
           : typeof options.hostname === 'string'
-            ? options.port
-              ? `${options.hostname}:${String(options.port)}`
-              : options.hostname
+            ? (() => {
+                const bracketedHostname =
+                  options.hostname.includes(':') &&
+                  !options.hostname.startsWith('[')
+                    ? `[${options.hostname}]`
+                    : options.hostname
+                return options.port
+                  ? `${bracketedHostname}:${String(options.port)}`
+                  : bracketedHostname
+              })()
             : currentUrl.host
       const pathname = typeof options.path === 'string' ? options.path : '/'
-      nextUrl = new URL(`${protocol}//${host}${pathname}`)
+      nextUrl = new URL(`${protocol}//${rawHost}${pathname}`)
     }
 
     if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {

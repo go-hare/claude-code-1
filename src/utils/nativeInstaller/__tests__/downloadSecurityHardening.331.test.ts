@@ -158,4 +158,78 @@ describe('S5 + L2: Auto-updater redirect hardening, version validation, and offi
       await expect(getLatestVersion(bad)).rejects.toThrow(/Invalid channel/)
     }
   })
+
+  test('A-L1: createReleaseRedirectGuard brackets bare IPv6 hostname/host without throwing Invalid URL', () => {
+    const crossGuard = createReleaseRedirectGuard(
+      'https://downloads.claude.ai/releases/latest',
+    )
+
+    // 1. Bare IPv6 options.hostname without port -> valid cross-origin HTTPS redirect, strips credentials
+    const ipv6NoPort: Record<string, unknown> = {
+      protocol: 'https:',
+      hostname: '2001:db8::1',
+      path: '/releases/2.1.331',
+      headers: {
+        Authorization: 'Bearer secret-v6',
+        Cookie: 'sid=abc',
+        'X-Keep': 'yes',
+      },
+      auth: 'user:pass',
+    }
+    expect(() =>
+      crossGuard(ipv6NoPort, { headers: {}, statusCode: 302 }),
+    ).not.toThrow()
+    expect(
+      (ipv6NoPort.headers as Record<string, string>).Authorization,
+    ).toBeUndefined()
+    expect(
+      (ipv6NoPort.headers as Record<string, string>).Cookie,
+    ).toBeUndefined()
+    expect((ipv6NoPort.headers as Record<string, string>)['X-Keep']).toBe('yes')
+    expect(ipv6NoPort.auth).toBeUndefined()
+
+    // 2. Bare IPv6 options.hostname with explicit port -> valid URL, strips credentials cross-origin
+    const ipv6WithPort: Record<string, unknown> = {
+      protocol: 'https:',
+      hostname: '2001:db8::1',
+      port: 8443,
+      path: '/releases/2.1.331',
+      headers: { Authorization: 'Bearer secret-port' },
+    }
+    expect(() =>
+      crossGuard(ipv6WithPort, { headers: {}, statusCode: 302 }),
+    ).not.toThrow()
+    expect(
+      (ipv6WithPort.headers as Record<string, string>).Authorization,
+    ).toBeUndefined()
+
+    // 3. Same-origin bare IPv6 hostname preserves Authorization
+    const sameOriginV6Guard = createReleaseRedirectGuard(
+      'https://[2001:db8::1]:8443/releases/latest',
+    )
+    const sameV6: Record<string, unknown> = {
+      protocol: 'https:',
+      hostname: '2001:db8::1',
+      port: 8443,
+      path: '/releases/2.1.331',
+      headers: { Authorization: 'Bearer keep-v6' },
+    }
+    expect(() =>
+      sameOriginV6Guard(sameV6, { headers: {}, statusCode: 302 }),
+    ).not.toThrow()
+    expect((sameV6.headers as Record<string, string>).Authorization).toBe(
+      'Bearer keep-v6',
+    )
+
+    // 4. Bare IPv6 options.host without hostname -> valid URL, rejects HTTPS->HTTP downgrade
+    const ipv6Downgrade: Record<string, unknown> = {
+      protocol: 'http:',
+      host: '2001:db8::1',
+      path: '/releases/2.1.331',
+      headers: {},
+    }
+    expect(() =>
+      crossGuard(ipv6Downgrade, { headers: {}, statusCode: 302 }),
+    ).toThrow(/HTTPS to HTTP redirect downgrade/)
+  })
 })

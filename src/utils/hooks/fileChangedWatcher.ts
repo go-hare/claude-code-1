@@ -163,6 +163,15 @@ function registerWeakWatcherCleanup(state: HostFileChangedWatcher): () => void {
   })
 }
 
+function untrackLiveFileChangedWatcher(instance: HostFileChangedWatcher): void {
+  for (const ref of liveFileChangedWatchers) {
+    const deref = ref.deref()
+    if (deref === undefined || deref === instance) {
+      liveFileChangedWatchers.delete(ref)
+    }
+  }
+}
+
 function createHostFileChangedWatcher(): HostFileChangedWatcher {
   let watcher: FSWatcher | null = null
   let currentCwd = ''
@@ -172,6 +181,39 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
   let hasEnvHooks = false
   let notifyCallback: ((text: string, isError: boolean) => void) | null = null
   let unregisterCleanup: (() => void) | null = null
+  let watchGeneration = 0
+  // Track all root sessions that interacted with this host's watcher so GC of
+  // an earlier session does not tear down watching for sibling sessions.
+  const sessionRefs: Array<WeakRef<Session>> = []
+
+  function recordActiveSession(): void {
+    const currentSession = getBootstrapSession()
+    const root = currentSession.root ?? currentSession
+    for (let i = sessionRefs.length - 1; i >= 0; i--) {
+      const deref = sessionRefs[i]!.deref()
+      if (!deref || deref === root) {
+        sessionRefs.splice(i, 1)
+      }
+    }
+    sessionRefs.push(new WeakRef<Session>(root))
+  }
+
+  function resolveLiveSession(): Session | undefined {
+    for (let i = sessionRefs.length - 1; i >= 0; i--) {
+      const deref = sessionRefs[i]!.deref()
+      if (deref) {
+        return deref
+      }
+      sessionRefs.splice(i, 1)
+    }
+    return undefined
+  }
+
+  function ensureCleanupRegistered(): void {
+    if (!unregisterCleanup) {
+      unregisterCleanup = registerWeakWatcherCleanup(instance)
+    }
+  }
 
   function resolveWatchPaths(
     config?: ReturnType<typeof getHooksConfigFromSnapshot>,
@@ -195,10 +237,8 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
   }
 
   function startWatching(paths: string[]): void {
-    const currentSession = getBootstrapSession()
-    const sessionRef = new WeakRef<Session>(
-      currentSession.root ?? currentSession,
-    )
+    recordActiveSession()
+    ensureCleanupRegistered()
     trackLiveFileChangedWatcher(instance)
     logForDebugging(`FileChanged: watching ${paths.length} paths`)
     // On Linux under Bun, `fs.watch(dir)` (inotify) silently drops events for
@@ -209,24 +249,24 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
       process.platform === 'linux' && typeof process.versions?.bun === 'string'
     const pollInterval = 200
     const current = chokidar.watch(paths, {
-      persistent: true,
+      persistent: false,
       ignoreInitial: true,
       awaitWriteFinish: { stabilityThreshold: 500, pollInterval },
       ignorePermissionErrors: true,
+      depth: 0,
+      ignored: /(^|[/\\])(node_modules|\.git)([/\\]|$)/,
       ...(usePolling
         ? {
             usePolling: true,
             interval: pollInterval,
             binaryInterval: pollInterval,
-            depth: 0,
-            ignored: /(^|[/\\])(node_modules|\.git)([/\\]|$)/,
           }
         : {}),
     })
     watcher = current
 
     const withTargetSession = (fn: () => void): void => {
-      const targetSession = sessionRef.deref()
+      const targetSession = resolveLiveSession()
       if (!targetSession) {
         dispose()
         return
@@ -235,13 +275,11 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
     }
 
     current.on('change', p =>
-      withTargetSession(() => handleFileEvent(p, 'change', sessionRef)),
+      withTargetSession(() => handleFileEvent(p, 'change')),
     )
-    current.on('add', p =>
-      withTargetSession(() => handleFileEvent(p, 'add', sessionRef)),
-    )
+    current.on('add', p => withTargetSession(() => handleFileEvent(p, 'add')))
     current.on('unlink', p =>
-      withTargetSession(() => handleFileEvent(p, 'unlink', sessionRef)),
+      withTargetSession(() => handleFileEvent(p, 'unlink')),
     )
     // densable #14: unhandled chokidar 'error' crashes process; first event only
     // logs tengu_feature_bad / ok so FS errors during start don't double-count.
@@ -278,12 +316,11 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
   function handleFileEvent(
     path: string,
     event: 'change' | 'add' | 'unlink',
-    sessionRef: WeakRef<Session>,
   ): void {
     logForDebugging(`FileChanged: ${event} ${path}`)
     void executeFileChangedHooks(path, event)
       .then(({ results, watchPaths, systemMessages }) => {
-        const targetSession = sessionRef.deref()
+        const targetSession = resolveLiveSession()
         if (!targetSession) {
           dispose()
           return
@@ -310,7 +347,7 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
         })
       })
       .catch(e => {
-        const targetSession = sessionRef.deref()
+        const targetSession = resolveLiveSession()
         if (!targetSession) {
           dispose()
           return
@@ -334,6 +371,7 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
   function updateWatchPaths(paths: string[]): void {
     if (isToolServerDaemonMode() || isDisklessActive()) return
     if (!initialized) return
+    recordActiveSession()
     // densable: store pre-filter dynamic list; resolveWatchPaths re-filters
     const sorted = paths.slice().sort()
     if (
@@ -348,27 +386,49 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
   }
 
   function restartWatching(): void {
+    const gen = ++watchGeneration
     // densable teardown: null watcher ref before close so concurrent error/close
     // cannot double-close or race a fresh watcher.
     const previous = watcher
     watcher = null
-    if (previous) {
-      void previous.close()
-    }
     const paths = resolveWatchPaths()
-    if (paths.length > 0) {
-      startWatching(paths)
+    const startNext = () => {
+      if (gen !== watchGeneration || !initialized) return
+      if (paths.length > 0) {
+        startWatching(paths)
+      }
+    }
+    if (previous) {
+      void previous
+        .close()
+        .catch(err => {
+          logForDebugging(
+            `FileChanged: watcher close error: ${errorMessage(err)}`,
+            { level: 'warn' },
+          )
+        })
+        .finally(startNext)
+    } else {
+      startNext()
     }
   }
 
   function dispose(): void {
+    watchGeneration++
     const previous = watcher
     watcher = null
     if (previous) {
-      void previous.close()
+      void previous.close().catch(err => {
+        logForDebugging(
+          `FileChanged: watcher dispose close error: ${errorMessage(err)}`,
+          { level: 'warn' },
+        )
+      })
     }
+    untrackLiveFileChangedWatcher(instance)
     unregisterCleanup?.()
     unregisterCleanup = null
+    sessionRefs.length = 0
     dynamicWatchPaths = []
     dynamicWatchPathsSorted = []
     initialized = false
@@ -378,6 +438,7 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
 
   const instance: HostFileChangedWatcher = {
     setEnvHookNotifier(cb) {
+      if (cb) recordActiveSession()
       notifyCallback = cb
     },
     initializeFileChangedWatcher(cwd: string) {
@@ -389,6 +450,7 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
         )
         return
       }
+      recordActiveSession()
       if (initialized) return
       initialized = true
       currentCwd = cwd
@@ -399,7 +461,7 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
         (config?.FileChanged?.length ?? 0) > 0
 
       if (hasEnvHooks) {
-        unregisterCleanup = registerWeakWatcherCleanup(instance)
+        ensureCleanupRegistered()
       }
 
       const paths = resolveWatchPaths(config)
@@ -417,6 +479,7 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
         )
         return
       }
+      recordActiveSession()
       if (normalizeWatchCwdPath(oldCwd) === normalizeWatchCwdPath(newCwd)) {
         return
       }
@@ -428,6 +491,7 @@ function createHostFileChangedWatcher(): HostFileChangedWatcher {
         (config?.FileChanged?.length ?? 0) > 0
       if (!currentHasEnvHooks) return
       currentCwd = newCwd
+      ensureCleanupRegistered()
 
       await clearCwdEnvFiles()
       const hookResult = await executeCwdChangedHooks(oldCwd, newCwd).catch(

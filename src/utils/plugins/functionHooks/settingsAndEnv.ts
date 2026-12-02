@@ -26,6 +26,7 @@ import {
   pluginStoreSlot,
   readPluginStoreFile,
   resolveHookCallOrigin,
+  shouldMutateGlobalProcessEnv,
   writePluginStoreFile,
 } from './state.js'
 import type {
@@ -202,8 +203,37 @@ function entriesMatchingEnvKey(
   )
 }
 
+export function readHostScopedEnvValue(name: string): string | undefined {
+  const overlay = fhState().pluginEnvOverlay
+  if (overlay.has(name)) {
+    return overlay.get(name)
+  }
+  return process.env[name]
+}
+
+export function writeHostScopedEnvValue(
+  name: string,
+  value: string | undefined,
+): void {
+  fhState().pluginEnvOverlay.set(name, value)
+  if (shouldMutateGlobalProcessEnv()) {
+    setOrDeleteProcessEnv(name, value)
+  }
+}
+
+export function buildHostScopedProcessEnv(): NodeJS.ProcessEnv {
+  const overlay = fhState().pluginEnvOverlay
+  if (overlay.size === 0) return { ...process.env }
+  const merged: NodeJS.ProcessEnv = { ...process.env }
+  for (const [k, v] of overlay.entries()) {
+    if (v === undefined) delete merged[k]
+    else merged[k] = v
+  }
+  return merged
+}
+
 function isPersonalEnvWriteActive(entry: PersonalPluginEnvWrite): boolean {
-  return process.env[entry.name] === entry.theirs
+  return readHostScopedEnvValue(entry.name) === entry.theirs
 }
 
 function activePersonalEnvWrites(): PersonalPluginEnvWrite[] {
@@ -234,7 +264,7 @@ export function beginPersonalEnvSetTrack(
   }
   const existing = fhState().personalPluginEnvWrites.get(name) ?? {
     name,
-    before: process.env[name],
+    before: readHostScopedEnvValue(name),
     theirs: undefined,
   }
   return () => {
@@ -246,7 +276,7 @@ export function beginPersonalEnvSetTrack(
     for (const [key, entry] of entriesMatchingEnvKey(name)) {
       fhState().personalPluginEnvWrites.set(key, {
         ...entry,
-        theirs: process.env[entry.name],
+        theirs: readHostScopedEnvValue(entry.name),
         writer,
       })
     }
@@ -255,9 +285,9 @@ export function beginPersonalEnvSetTrack(
 
 export function clearPersonalEnvSetTrack(name: string): () => void {
   return () => {
-    const current = process.env[name]
+    const current = readHostScopedEnvValue(name)
     for (const [key, entry] of entriesMatchingEnvKey(name)) {
-      if (process.env[entry.name] === current) {
+      if (readHostScopedEnvValue(entry.name) === current) {
         fhState().personalPluginEnvWrites.delete(key)
       }
     }
@@ -271,7 +301,7 @@ export function dropPersonalPluginEnvSetIfMatches(
   for (const [name, value] of Object.entries(env)) {
     if (value === undefined) continue
     for (const [key, entry] of entriesMatchingEnvKey(name)) {
-      if (process.env[entry.name] === value) {
+      if (readHostScopedEnvValue(entry.name) === value) {
         fhState().personalPluginEnvWrites.delete(key)
       }
     }
@@ -306,16 +336,37 @@ export function withPersonalPluginEnvIsolated<T>(
       allowWriter === undefined ||
       !allowWriter(entry.writer),
   )
+  const mutateGlobal = shouldMutateGlobalProcessEnv()
+  const prevOverlay = new Map<
+    string,
+    { had: boolean; value: string | undefined }
+  >()
   for (let i = isolated.length - 1; i >= 0; i--) {
     const entry = isolated[i]!
-    setOrDeleteProcessEnv(entry.name, entry.before)
+    const overlay = fhState().pluginEnvOverlay
+    prevOverlay.set(entry.name, {
+      had: overlay.has(entry.name),
+      value: overlay.get(entry.name),
+    })
+    overlay.set(entry.name, entry.before)
+    if (mutateGlobal) {
+      setOrDeleteProcessEnv(entry.name, entry.before)
+    }
   }
   fhState().envIsolationOpen = true
   try {
     return fn()
   } finally {
+    const overlay = fhState().pluginEnvOverlay
     for (const entry of isolated) {
-      setOrDeleteProcessEnv(entry.name, entry.theirs)
+      const prev = prevOverlay.get(entry.name)
+      if (prev) {
+        if (prev.had) overlay.set(entry.name, prev.value)
+        else overlay.delete(entry.name)
+      }
+      if (mutateGlobal) {
+        setOrDeleteProcessEnv(entry.name, entry.theirs)
+      }
     }
     fhState().envIsolationOpen = false
   }
@@ -323,6 +374,7 @@ export function withPersonalPluginEnvIsolated<T>(
 
 export function clearPersonalPluginEnvSetKeysForReset(): void {
   fhState().personalPluginEnvWrites.clear()
+  fhState().pluginEnvOverlay.clear()
   fhState().envIsolationOpen = false
 }
 

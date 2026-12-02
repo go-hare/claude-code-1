@@ -988,6 +988,7 @@ export function createMemoryStorageV5Backend(
       const list = getOrInitStream(path)
       const isBackward = opts?.order === 'backward'
       let filtered = list.filter(rec => {
+        if (rec.tombstoned) return false
         if (opts?.fromSeq !== undefined) {
           return isBackward ? rec.seq <= opts.fromSeq : rec.seq >= opts.fromSeq
         }

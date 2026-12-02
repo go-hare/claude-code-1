@@ -250,11 +250,90 @@ export const OFFICIAL_GITHUB_ORG = 'anthropics'
 
 /** densable `Is` — reserved-name git URL must be github.com/anthropics/. */
 export function isOfficialAnthropicsGitUrl(url: string): boolean {
-  const normalized = url.toLowerCase()
-  return (
-    normalized.includes(`github.com/${OFFICIAL_GITHUB_ORG}/`) ||
-    normalized.includes(`git@github.com:${OFFICIAL_GITHUB_ORG}/`)
-  )
+  const trimmed = url.trim()
+  if (!trimmed || trimmed.startsWith('-')) {
+    return false
+  }
+  // SCP-style SSH: git@github.com:anthropics/<repo>[.git]
+  if (/^git@github\.com:/i.test(trimmed)) {
+    const rest = trimmed.slice('git@github.com:'.length)
+    const segments = rest.split('/')
+    if (segments.length !== 2) {
+      return false
+    }
+    const [owner, repo] = segments
+    if (!owner || !repo) {
+      return false
+    }
+    if (owner.toLowerCase() !== OFFICIAL_GITHUB_ORG) {
+      return false
+    }
+    if (repo === '.' || repo === '..' || repo.includes('..')) {
+      return false
+    }
+    return /^[a-z0-9._-]+(?:\.git)?$/i.test(repo)
+  }
+  // Standard URL: must be https://github.com/anthropics/<repo>[.git] (or ssh://git@github.com/...)
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'ssh:') {
+    return false
+  }
+  if (parsed.password !== '') {
+    return false
+  }
+  if (parsed.protocol === 'https:' && parsed.username !== '') {
+    return false
+  }
+  if (
+    parsed.protocol === 'ssh:' &&
+    parsed.username !== '' &&
+    parsed.username !== 'git'
+  ) {
+    return false
+  }
+  if (parsed.hostname.toLowerCase() !== 'github.com') {
+    return false
+  }
+  if (parsed.port !== '' || parsed.search !== '' || parsed.hash !== '') {
+    return false
+  }
+  // Reject dot-segments on the raw path before WHATWG URL normalization collapses `..`
+  const schemeIdx = trimmed.indexOf('://')
+  if (schemeIdx === -1) {
+    return false
+  }
+  const afterScheme = trimmed.slice(schemeIdx + 3)
+  const slashIdx = afterScheme.indexOf('/')
+  if (slashIdx === -1) {
+    return false
+  }
+  const rawPath = afterScheme.slice(slashIdx)
+  if (
+    rawPath.includes('\\') ||
+    rawPath.split('/').some(seg => seg === '..' || seg === '.')
+  ) {
+    return false
+  }
+  const segments = parsed.pathname.replace(/^\/+|\/+$/g, '').split('/')
+  if (segments.length !== 2) {
+    return false
+  }
+  const [owner, repo] = segments
+  if (!owner || !repo) {
+    return false
+  }
+  if (owner.toLowerCase() !== OFFICIAL_GITHUB_ORG) {
+    return false
+  }
+  if (repo === '.' || repo === '..' || repo.includes('..')) {
+    return false
+  }
+  return /^[a-z0-9._-]+(?:\.git)?$/i.test(repo)
 }
 
 /**

@@ -2,7 +2,11 @@ import { HOOK_EVENTS, type HookEvent } from 'src/entrypoints/agentSdkTypes.js'
 import type { AppState } from 'src/state/AppState.js'
 import { logForDebugging } from '../debug.js'
 import type { HooksSettings } from '../settings/types.js'
-import { addSessionHook } from './sessionHooks.js'
+import {
+  checkSkillHooksBounds,
+  type SkillHooksBoundsFailure,
+} from './registerSkillHooks.js'
+import { addSessionHook, removeSessionHook } from './sessionHooks.js'
 
 /**
  * Register hooks from frontmatter (agent or skill) into session-scoped hooks.
@@ -21,9 +25,20 @@ export function registerFrontmatterHooks(
   hooks: HooksSettings,
   sourceName: string,
   isAgent: boolean = false,
-): void {
+): SkillHooksBoundsFailure | undefined {
   if (!hooks || Object.keys(hooks).length === 0) {
-    return
+    return undefined
+  }
+
+  const boundsFailure = checkSkillHooksBounds(
+    sessionId,
+    isAgent ? 'agent' : 'frontmatter',
+    sourceName,
+    sourceName,
+    hooks,
+  )
+  if (boundsFailure !== undefined) {
+    return boundsFailure
   }
 
   let hookCount = 0
@@ -53,7 +68,22 @@ export function registerFrontmatterHooks(
       }
 
       for (const hook of hooksArray) {
-        addSessionHook(setAppState, sessionId, targetEvent, matcher, hook)
+        const onHookSuccess = hook.once
+          ? () => {
+              logForDebugging(
+                `Removing one-shot frontmatter hook for event ${targetEvent} from ${sourceName}`,
+              )
+              removeSessionHook(setAppState, sessionId, targetEvent, hook)
+            }
+          : undefined
+        addSessionHook(
+          setAppState,
+          sessionId,
+          targetEvent,
+          matcher,
+          hook,
+          onHookSuccess,
+        )
         hookCount++
       }
     }
@@ -64,4 +94,5 @@ export function registerFrontmatterHooks(
       `Registered ${hookCount} frontmatter hook(s) from ${sourceName} for session ${sessionId}`,
     )
   }
+  return undefined
 }

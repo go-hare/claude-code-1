@@ -20,9 +20,15 @@ import { classifyFetchError, logPluginFetch } from '../fetchTelemetry.js'
 import { checkGitAvailable } from '../gitAvailability.js'
 import {
   buildSparseCheckoutCommands,
+  getPluginGitTimeoutMs,
+  GIT_HARDENED_CONFIG_ARGS,
   GIT_LONGPATHS_ARGS,
+  GIT_NO_FILE_PROTOCOL_ARGS,
+  GIT_NO_PROMPT_ENV,
   isGitSparseConeSetSupported,
   parseGitVersionTuple,
+  validateGitRefArg,
+  validateGitShaArg,
   verifySubmoduleShaPins,
 } from '../marketplace/gitSubmodules.js'
 import { installFromArchive, isSameOrigin } from '../pluginArchive.js'
@@ -37,57 +43,151 @@ import type {
   PluginMarketplaceEntry,
   PluginSource,
 } from '../schemas.js'
-import { readFile, rename, rm } from 'fs/promises'
-import { join } from 'path'
+import { createHash } from 'crypto'
+import { lstat, readFile, realpath, rename, rm } from 'fs/promises'
+import { isAbsolute, join, relative, resolve, sep } from 'path'
 import { copyDir, getPluginCachePath } from './cachePaths.js'
 import { parsePluginManifestLenient } from './manifest.js'
 
+const SCP_GIT_URL_RE = /^git@[a-zA-Z0-9.-]+:(?!-)(?!.*[\0\r\n\t ]).+$/
+
 /**
- * Validate a git URL using Node.js URL parsing
+ * Validate a git URL using Node.js URL parsing.
+ * Disallows `file://` and leading `-` (option injection) to prevent local file
+ * disclosure and git flag injection.
  */
-function validateGitUrl(url: string): string {
-  try {
-    const parsed = new URL(url)
-    if (!['https:', 'http:', 'file:'].includes(parsed.protocol)) {
-      if (!/^git@[a-zA-Z0-9.-]+:/.test(url)) {
-        throw new Error(
-          `Invalid git URL protocol: ${parsed.protocol}. Only HTTPS, HTTP, file:// and SSH (git@) URLs are supported.`,
-        )
-      }
-    }
-    return url
-  } catch {
-    if (/^git@[a-zA-Z0-9.-]+:/.test(url)) {
-      return url
-    }
+export function validateGitUrl(url: string): string {
+  const trimmed = url.trim()
+  if (
+    !trimmed ||
+    trimmed !== url ||
+    trimmed.startsWith('-') ||
+    /[\0\r\n\t ]/.test(trimmed)
+  ) {
     throw new Error(`Invalid git URL: ${url}`)
+  }
+  if (SCP_GIT_URL_RE.test(trimmed)) {
+    return trimmed
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error(`Invalid git URL: ${url}`)
+  }
+  if (!['https:', 'http:', 'ssh:'].includes(parsed.protocol)) {
+    throw new Error(
+      `Invalid git URL protocol: ${parsed.protocol}. Only HTTPS, HTTP, and SSH (ssh:// or git@) URLs are supported.`,
+    )
+  }
+  if (!parsed.hostname || parsed.hostname.startsWith('-')) {
+    throw new Error(`Invalid git URL host: ${url}`)
+  }
+  return trimmed
+}
+
+const NPM_PACKAGE_NAME_RE =
+  /^(?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/
+
+/**
+ * Strictly validate an npm package name, optional version, and optional registry
+ * before invoking `npm install`. Rejects CLI flags (leading `-`), shell chars,
+ * local filesystem paths, and arbitrary git/file/http package URLs.
+ */
+export function validateNpmInstallSpec(
+  packageName: string,
+  options: { registry?: string; version?: string } = {},
+): { packageSpec: string; registry?: string } {
+  const name = packageName.trim()
+  if (
+    !name ||
+    name !== packageName ||
+    name.startsWith('-') ||
+    !NPM_PACKAGE_NAME_RE.test(name) ||
+    name.includes('..')
+  ) {
+    throw new Error(
+      `Invalid npm package name: ${JSON.stringify(packageName)}. Must be a valid npm package identifier (no flags, URLs, or local paths).`,
+    )
+  }
+  let version: string | undefined
+  if (options.version !== undefined && options.version !== '') {
+    const v = options.version.trim()
+    if (
+      v !== options.version ||
+      v.startsWith('-') ||
+      /(?:^|\s)-/.test(v) ||
+      /[\0\r\n`$;|&<>()\\]/.test(v) ||
+      v.includes('://') ||
+      v.includes('..') ||
+      /^(?:file|git|github|gitlab|bitbucket):/i.test(v) ||
+      !/^[0-9a-zA-Z._^~<>=+* -]+$/.test(v)
+    ) {
+      throw new Error(
+        `Invalid npm package version: ${JSON.stringify(options.version)}`,
+      )
+    }
+    version = v
+  }
+  let registry: string | undefined
+  if (options.registry !== undefined && options.registry !== '') {
+    const r = options.registry.trim()
+    if (r !== options.registry || r.startsWith('-') || /[\0\r\n\t ]/.test(r)) {
+      throw new Error(
+        `Invalid npm registry URL: ${JSON.stringify(options.registry)}`,
+      )
+    }
+    let parsed: URL
+    try {
+      parsed = new URL(r)
+    } catch {
+      throw new Error(
+        `Invalid npm registry URL: ${JSON.stringify(options.registry)}`,
+      )
+    }
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      throw new Error(
+        `Invalid npm registry protocol: ${parsed.protocol}. Only HTTPS and HTTP registries are supported.`,
+      )
+    }
+    registry = parsed.toString()
+  }
+  return {
+    packageSpec: version ? `${name}@${version}` : name,
+    registry,
   }
 }
 
 /**
- * Install a plugin from npm using a global cache
+ * Install a plugin from npm using a cache keyed by (packageName, version, registry).
  */
-async function installFromNpm(
+export async function installFromNpm(
   packageName: string,
   targetPath: string,
   options: { registry?: string; version?: string } = {},
 ): Promise<void> {
-  const npmCachePath = join(getPluginsDirectory(), 'npm-cache')
+  const { packageSpec, registry } = validateNpmInstallSpec(packageName, options)
+  const cacheKey = createHash('sha256')
+    .update(
+      JSON.stringify([packageName, options.version ?? '', registry ?? '']),
+    )
+    .digest('hex')
+    .slice(0, 16)
+  const npmCachePath = join(getPluginsDirectory(), 'npm-cache', cacheKey)
 
   await getFsImplementation().mkdir(npmCachePath)
 
-  const packageSpec = options.version
-    ? `${packageName}@${options.version}`
-    : packageName
-  const packagePath = join(npmCachePath, 'node_modules', packageName)
+  const nodeModulesDir = join(npmCachePath, 'node_modules')
+  const packagePath = validatePathWithinBase(nodeModulesDir, packageName)
   const needsInstall = !(await pathExists(packagePath))
 
   if (needsInstall) {
     logForDebugging(`Installing npm package ${packageSpec} to cache`)
-    const args = ['install', packageSpec, '--prefix', npmCachePath]
-    if (options.registry) {
-      args.push('--registry', options.registry)
+    const args = ['install', '--ignore-scripts', '--prefix', npmCachePath]
+    if (registry) {
+      args.push(`--registry=${registry}`)
     }
+    args.push('--', packageSpec)
     const result = await execFileNoThrow('npm', args, { useCwd: false })
 
     if (result.code !== 0) {
@@ -115,11 +215,22 @@ async function gitClone(
   ref?: string,
   sha?: string,
 ): Promise<void> {
+  const safeUrl = validateGitUrl(gitUrl)
+  const safeRef = ref !== undefined ? validateGitRefArg(ref, 'ref') : undefined
+  const safeSha = sha !== undefined ? validateGitShaArg(sha) : undefined
+  const timeoutMs = getPluginGitTimeoutMs()
+  const gitEnv = { ...process.env, ...GIT_NO_PROMPT_ENV }
+  const hardenedConfigArgs = [
+    ...GIT_LONGPATHS_ARGS,
+    ...GIT_HARDENED_CONFIG_ARGS,
+    ...GIT_NO_FILE_PROTOCOL_ARGS,
+  ]
+
   // Use --recurse-submodules to initialize submodules
   // Always start with shallow clone for efficiency
   // Official 2.1.323 #2050: enable core.longpaths=true for Windows long paths.
   const args = [
-    ...GIT_LONGPATHS_ARGS,
+    ...hardenedConfigArgs,
     'clone',
     '--depth',
     '1',
@@ -128,24 +239,28 @@ async function gitClone(
   ]
 
   // Add --branch flag for specific ref (works for both branches and tags)
-  if (ref) {
-    args.push('--branch', ref)
+  if (safeRef) {
+    args.push('--branch', safeRef)
   }
 
   // If sha is specified, use --no-checkout since we'll checkout the SHA separately
-  if (sha) {
+  if (safeSha) {
     args.push('--no-checkout')
   }
 
-  args.push(gitUrl, targetPath)
+  args.push('--', safeUrl, targetPath)
 
   const cloneStarted = performance.now()
-  const cloneResult = await execFileNoThrow(gitExe(), args)
+  const cloneResult = await execFileNoThrowWithCwd(gitExe(), args, {
+    timeout: timeoutMs,
+    stdin: 'ignore',
+    env: gitEnv,
+  })
 
   if (cloneResult.code !== 0) {
     logPluginFetch(
       'plugin_clone',
-      gitUrl,
+      safeUrl,
       'failure',
       performance.now() - cloneStarted,
       classifyFetchError(cloneResult.stderr),
@@ -154,36 +269,36 @@ async function gitClone(
   }
 
   // If sha is specified, fetch and checkout that specific commit
-  if (sha) {
+  if (safeSha) {
     // Try shallow fetch of the specific SHA first (most efficient)
     const shallowFetchResult = await execFileNoThrowWithCwd(
       gitExe(),
-      ['fetch', '--depth', '1', 'origin', sha],
-      { cwd: targetPath },
+      [...hardenedConfigArgs, 'fetch', '--depth', '1', '--', 'origin', safeSha],
+      { cwd: targetPath, timeout: timeoutMs, stdin: 'ignore', env: gitEnv },
     )
 
     if (shallowFetchResult.code !== 0) {
       // Some servers don't support fetching arbitrary SHAs
       // Fall back to unshallow fetch to get full history
       logForDebugging(
-        `Shallow fetch of SHA ${sha} failed, falling back to unshallow fetch`,
+        `Shallow fetch of SHA ${safeSha} failed, falling back to unshallow fetch`,
       )
       const unshallowResult = await execFileNoThrowWithCwd(
         gitExe(),
-        ['fetch', '--unshallow'],
-        { cwd: targetPath },
+        [...hardenedConfigArgs, 'fetch', '--unshallow'],
+        { cwd: targetPath, timeout: timeoutMs, stdin: 'ignore', env: gitEnv },
       )
 
       if (unshallowResult.code !== 0) {
         logPluginFetch(
           'plugin_clone',
-          gitUrl,
+          safeUrl,
           'failure',
           performance.now() - cloneStarted,
           classifyFetchError(unshallowResult.stderr),
         )
         throw new Error(
-          `Failed to fetch commit ${sha}: ${unshallowResult.stderr}`,
+          `Failed to fetch commit ${safeSha}: ${unshallowResult.stderr}`,
         )
       }
     }
@@ -191,20 +306,20 @@ async function gitClone(
     // Checkout the specific commit
     const checkoutResult = await execFileNoThrowWithCwd(
       gitExe(),
-      ['checkout', sha],
-      { cwd: targetPath },
+      [...hardenedConfigArgs, 'checkout', '--end-of-options', safeSha, '--'],
+      { cwd: targetPath, timeout: timeoutMs, stdin: 'ignore', env: gitEnv },
     )
 
     if (checkoutResult.code !== 0) {
       logPluginFetch(
         'plugin_clone',
-        gitUrl,
+        safeUrl,
         'failure',
         performance.now() - cloneStarted,
         classifyFetchError(checkoutResult.stderr),
       )
       throw new Error(
-        `Failed to checkout commit ${sha}: ${checkoutResult.stderr}`,
+        `Failed to checkout commit ${safeSha}: ${checkoutResult.stderr}`,
       )
     }
   }
@@ -215,7 +330,7 @@ async function gitClone(
   if (submodulePinFailure !== undefined) {
     logPluginFetch(
       'plugin_clone',
-      gitUrl,
+      safeUrl,
       'failure',
       performance.now() - cloneStarted,
       submodulePinFailure.errorKind,
@@ -227,7 +342,7 @@ async function gitClone(
   // complete — same telemetry-scope discipline as mcpb and marketplace_url.
   logPluginFetch(
     'plugin_clone',
-    gitUrl,
+    safeUrl,
     'success',
     performance.now() - cloneStarted,
   )
@@ -305,6 +420,60 @@ function resolveGitSubdirUrl(url: string): string {
  * removed after the subdir is extracted. targetPath ends up containing only
  * the plugin files with no .git directory.
  */
+/**
+ * Verify that `subdirPath` stays strictly inside `cloneDir`, has NO symlink in
+ * any path segment from `cloneDir` down to `subdirPath`, is a real directory,
+ * and resolves via `realpath` strictly within `realpath(cloneDir)`.
+ */
+export async function resolveSafeGitSubdirNoSymlinks(
+  cloneDir: string,
+  subdirPath: string,
+): Promise<string> {
+  const resolvedBase = resolve(cloneDir)
+  const resolvedSubdir = validatePathWithinBase(resolvedBase, subdirPath)
+  const relFromBase = relative(resolvedBase, resolvedSubdir)
+  if (
+    !relFromBase ||
+    relFromBase === '.' ||
+    relFromBase === '..' ||
+    relFromBase.startsWith(`..${sep}`) ||
+    isAbsolute(relFromBase)
+  ) {
+    throw new Error(
+      `Invalid git-subdir path '${subdirPath}': must resolve to a subdirectory inside the cloned repository.`,
+    )
+  }
+
+  const realBase = await realpath(resolvedBase)
+  const segments = relFromBase.split(sep).filter(Boolean)
+  let current = resolvedBase
+  let finalStat: Awaited<ReturnType<typeof lstat>> | undefined
+  for (const seg of segments) {
+    current = join(current, seg)
+    const st = await lstat(current)
+    if (st.isSymbolicLink()) {
+      throw new Error(
+        `Refusing git-subdir path '${subdirPath}': symlink detected at '${relative(resolvedBase, current)}'.`,
+      )
+    }
+    finalStat = st
+  }
+  if (!finalStat || !finalStat.isDirectory()) {
+    throw new Error(
+      `Subdirectory '${subdirPath}' is not a directory in the cloned repository.`,
+    )
+  }
+
+  const realSubdir = await realpath(resolvedSubdir)
+  const basePrefix = realBase.endsWith(sep) ? realBase : realBase + sep
+  if (!realSubdir.startsWith(basePrefix)) {
+    throw new Error(
+      `Refusing git-subdir path '${subdirPath}': resolved path escapes the cloned repository.`,
+    )
+  }
+  return realSubdir
+}
+
 async function installFromGitSubdir(
   url: string,
   targetPath: string,
@@ -320,23 +489,37 @@ async function installFromGitSubdir(
   }
 
   const gitUrl = resolveGitSubdirUrl(url)
+  const safeRef = ref !== undefined ? validateGitRefArg(ref, 'ref') : undefined
+  const safeSha = sha !== undefined ? validateGitShaArg(sha) : undefined
+  const timeoutMs = getPluginGitTimeoutMs()
+  const gitEnv = { ...process.env, ...GIT_NO_PROMPT_ENV }
+  const hardenedConfigArgs = [
+    ...GIT_LONGPATHS_ARGS,
+    ...GIT_HARDENED_CONFIG_ARGS,
+    ...GIT_NO_FILE_PROTOCOL_ARGS,
+  ]
+
   // Clone into a sibling temp dir (same filesystem → rename works, no EXDEV).
   const cloneDir = `${targetPath}.clone`
 
   const cloneArgs = [
-    ...GIT_LONGPATHS_ARGS,
+    ...hardenedConfigArgs,
     'clone',
     '--depth',
     '1',
     '--filter=tree:0',
     '--no-checkout',
   ]
-  if (ref) {
-    cloneArgs.push('--branch', ref)
+  if (safeRef) {
+    cloneArgs.push('--branch', safeRef)
   }
-  cloneArgs.push(gitUrl, cloneDir)
+  cloneArgs.push('--', gitUrl, cloneDir)
 
-  const cloneResult = await execFileNoThrow(gitExe(), cloneArgs)
+  const cloneResult = await execFileNoThrowWithCwd(gitExe(), cloneArgs, {
+    timeout: timeoutMs,
+    stdin: 'ignore',
+    env: gitEnv,
+  })
   if (cloneResult.code !== 0) {
     throw new Error(
       `Failed to clone repository for git-subdir source: ${cloneResult.stderr}`,
@@ -348,6 +531,9 @@ async function installFromGitSubdir(
     // cone mode while preserving repository root files.
     const gitVer = await execFileNoThrowWithCwd(gitExe(), ['--version'], {
       cwd: cloneDir,
+      timeout: timeoutMs,
+      stdin: 'ignore',
+      env: gitEnv,
     })
     const supportsConeSet =
       gitVer.code === 0 &&
@@ -358,6 +544,9 @@ async function installFromGitSubdir(
     )) {
       const sparseResult = await execFileNoThrowWithCwd(gitExe(), sparseArgs, {
         cwd: cloneDir,
+        timeout: timeoutMs,
+        stdin: 'ignore',
+        env: gitEnv,
       })
       if (sparseResult.code !== 0) {
         throw new Error(
@@ -373,34 +562,46 @@ async function installFromGitSubdir(
     // default branch if no ref was given).
     let resolvedSha: string | undefined
 
-    if (sha) {
+    if (safeSha) {
       const fetchSha = await execFileNoThrowWithCwd(
         gitExe(),
-        ['fetch', '--depth', '1', 'origin', sha],
-        { cwd: cloneDir },
+        [
+          ...hardenedConfigArgs,
+          'fetch',
+          '--depth',
+          '1',
+          '--',
+          'origin',
+          safeSha,
+        ],
+        { cwd: cloneDir, timeout: timeoutMs, stdin: 'ignore', env: gitEnv },
       )
       if (fetchSha.code !== 0) {
         logForDebugging(
-          `Shallow fetch of SHA ${sha} failed for git-subdir, falling back to unshallow fetch`,
+          `Shallow fetch of SHA ${safeSha} failed for git-subdir, falling back to unshallow fetch`,
         )
         const unshallow = await execFileNoThrowWithCwd(
           gitExe(),
-          ['fetch', '--unshallow'],
-          { cwd: cloneDir },
+          [...hardenedConfigArgs, 'fetch', '--unshallow'],
+          { cwd: cloneDir, timeout: timeoutMs, stdin: 'ignore', env: gitEnv },
         )
         if (unshallow.code !== 0) {
-          throw new Error(`Failed to fetch commit ${sha}: ${unshallow.stderr}`)
+          throw new Error(
+            `Failed to fetch commit ${safeSha}: ${unshallow.stderr}`,
+          )
         }
       }
       const checkout = await execFileNoThrowWithCwd(
         gitExe(),
-        ['checkout', sha],
-        { cwd: cloneDir },
+        [...hardenedConfigArgs, 'checkout', '--end-of-options', safeSha, '--'],
+        { cwd: cloneDir, timeout: timeoutMs, stdin: 'ignore', env: gitEnv },
       )
       if (checkout.code !== 0) {
-        throw new Error(`Failed to checkout commit ${sha}: ${checkout.stderr}`)
+        throw new Error(
+          `Failed to checkout commit ${safeSha}: ${checkout.stderr}`,
+        )
       }
-      resolvedSha = sha
+      resolvedSha = safeSha
     } else {
       // checkout HEAD materializes the working tree (this is where blobs are
       // lazy-fetched — the slow, network-bound step). It doesn't move HEAD;
@@ -408,11 +609,21 @@ async function installFromGitSubdir(
       // purely read-only ref lookup (no index lock), so it runs safely in
       // parallel with checkout and we avoid waiting on the network for it.
       const [checkout, revParse] = await Promise.all([
-        execFileNoThrowWithCwd(gitExe(), ['checkout', 'HEAD'], {
-          cwd: cloneDir,
-        }),
+        execFileNoThrowWithCwd(
+          gitExe(),
+          [...hardenedConfigArgs, 'checkout', 'HEAD'],
+          {
+            cwd: cloneDir,
+            timeout: timeoutMs,
+            stdin: 'ignore',
+            env: gitEnv,
+          },
+        ),
         execFileNoThrowWithCwd(gitExe(), ['rev-parse', 'HEAD'], {
           cwd: cloneDir,
+          timeout: timeoutMs,
+          stdin: 'ignore',
+          env: gitEnv,
         }),
       ])
       if (checkout.code !== 0) {
@@ -425,23 +636,26 @@ async function installFromGitSubdir(
       }
     }
 
-    // Path traversal guard: resolve+verify the subdir stays inside cloneDir
-    // before moving it out. rename ENOENT is wrapped with a friendlier
-    // message that references the source path, not internal temp dirs.
-    const resolvedSubdir = validatePathWithinBase(cloneDir, subdirPath)
+    // Path traversal + symlink guard: verify every path segment is a real
+    // non-symlink inside cloneDir and realpath(subdir) stays within cloneDir
+    // before moving it out.
     try {
-      await rename(resolvedSubdir, targetPath)
+      const safeSubdir = await resolveSafeGitSubdirNoSymlinks(
+        cloneDir,
+        subdirPath,
+      )
+      await rename(safeSubdir, targetPath)
     } catch (e: unknown) {
       if (isENOENT(e)) {
         throw new Error(
-          `Subdirectory '${subdirPath}' not found in repository ${gitUrl}${ref ? ` (ref: ${ref})` : ''}. ` +
+          `Subdirectory '${subdirPath}' not found in repository ${gitUrl}${safeRef ? ` (ref: ${safeRef})` : ''}. ` +
             'Check that the path is correct and exists at the specified ref/sha.',
         )
       }
       throw e
     }
 
-    const refMsg = ref ? ` ref=${ref}` : ''
+    const refMsg = safeRef ? ` ref=${safeRef}` : ''
     const shaMsg = resolvedSha ? ` sha=${resolvedSha}` : ''
     logForDebugging(
       `Extracted subdir ${subdirPath} from ${gitUrl}${refMsg}${shaMsg} to ${targetPath}`,

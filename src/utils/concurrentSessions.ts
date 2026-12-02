@@ -19,6 +19,7 @@ import {
 } from '../bootstrap/state.js'
 import { registerCleanup } from './cleanupRegistry.js'
 import { logForDebugging } from './debug.js'
+import { isDisklessActive, logDisklessWriteSkipped } from './disklessGuards.js'
 import { envDynamic } from './envDynamic.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from './envUtils.js'
 import { errorMessage, isFsInaccessible } from './errors.js'
@@ -242,21 +243,31 @@ export const BG_NO_TERMINAL_INSTALL_GITHUB_APP_MSG =
 export async function registerSession(storageV5?: unknown): Promise<boolean> {
   if (getAgentId() != null) return false
 
-  const kind: SessionKind = envSessionKind() ?? 'interactive'
+  const v5 = asPidStorageV5(storageV5)
   const dir = getSessionsDir()
   const pidFile = join(dir, `${process.pid}.json`)
+  if (!v5 && isDisklessActive()) {
+    logDisklessWriteSkipped('concurrentSessions', pidFile)
+    return false
+  }
 
-  registerCleanup(async () => {
-    try {
-      await unlink(pidFile)
-    } catch {
-      // ENOENT is fine (already deleted or never written)
-    }
-  })
+  const kind: SessionKind = envSessionKind() ?? 'interactive'
+
+  if (!v5) {
+    registerCleanup(async () => {
+      try {
+        await unlink(pidFile)
+      } catch {
+        // ENOENT is fine (already deleted or never written)
+      }
+    })
+  }
 
   try {
-    await mkdir(dir, { recursive: true, mode: 0o700 })
-    await chmod(dir, 0o700)
+    if (!v5) {
+      await mkdir(dir, { recursive: true, mode: 0o700 })
+      await chmod(dir, 0o700)
+    }
     // Official CLAUDE_CODE_BRIDGE_SESSION_ID densable — seed PID file when
     // child is spawned already attached to a bridge session (peer dedup).
     let envBridgeSessionId: string | undefined
@@ -318,7 +329,6 @@ export async function registerSession(storageV5?: unknown): Promise<boolean> {
         : {}),
       ...(spare ? { spare: true } : {}),
     }
-    const v5 = asPidStorageV5(storageV5)
     if (v5) {
       const written = await v5.write(
         concurrentSessionPidFileKey(),
@@ -383,8 +393,11 @@ async function updatePidFile(
   patch: Record<string, unknown>,
   storageV5?: unknown,
 ): Promise<boolean> {
-  const pidFile = join(getSessionsDir(), `${process.pid}.json`)
   const v5 = asPidStorageV5(storageV5)
+  if (!v5 && isDisklessActive()) {
+    return false
+  }
+  const pidFile = join(getSessionsDir(), `${process.pid}.json`)
   if (v5) {
     const key = concurrentSessionPidFileKey()
     try {
@@ -574,6 +587,9 @@ export async function patchSessionByPid(
   pid: number,
   patch: Record<string, unknown>,
 ): Promise<void> {
+  if (isDisklessActive()) {
+    return
+  }
   const pidFile = join(getSessionsDir(), `${pid}.json`)
   try {
     const data = jsonParse(await readFile(pidFile, 'utf8')) as Record<
@@ -667,6 +683,9 @@ export type LiveSessionRecord = {
 }
 
 export async function listLiveSessionRecords(): Promise<LiveSessionRecord[]> {
+  if (isDisklessActive()) {
+    return []
+  }
   const dir = getSessionsDir()
   let files: string[]
   try {
@@ -760,6 +779,9 @@ export async function listLiveSessionRecords(): Promise<LiveSessionRecord[]> {
  * Returns 0 on any error (conservative).
  */
 export async function countConcurrentSessions(): Promise<number> {
+  if (isDisklessActive()) {
+    return 0
+  }
   const dir = getSessionsDir()
   let files: string[]
   try {

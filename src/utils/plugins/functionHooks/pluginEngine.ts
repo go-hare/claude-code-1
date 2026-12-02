@@ -2,9 +2,10 @@
  * Function hooks submodule: pluginEngine
  * Extracted from src/utils/plugins/functionHooksModules.ts.
  */
+import { randomUUID } from 'crypto'
 import { logForDebugging } from '../../debug.js'
 import { toUiSelection } from '../uiSelectionRowHolding.js'
-import vm, { type SyntheticModule } from 'vm'
+import vm, { type Context, type SyntheticModule } from 'vm'
 import {
   AGENT_NAME_RE,
   AGENT_SPAWN_DESC_WORDS,
@@ -36,7 +37,6 @@ import {
   storeJsonValue,
   suppressedRemovedMessage,
 } from './constants.js'
-import { notifyDrawingReadersOfKeys } from './faultRender.js'
 import { runFunctionHookChain } from './hookChain.js'
 import { handleHostOp } from './hostOp.js'
 import {
@@ -45,10 +45,8 @@ import {
   fhState,
   getResolvedAnswer,
   moduleTierRank,
-  noteStateRead,
   readStateRef,
   runtimeBridge,
-  stateKey,
   waitForWorkerReplacement,
 } from './state.js'
 import type {
@@ -469,8 +467,10 @@ function engineClock(
     }
     const delay = clockMs(ms, plugin, op)
     let timer: ReturnType<typeof setTimeout> | undefined
+    let cancelled = false
     const handle = {
       cancel() {
+        cancelled = true
         if (timer !== undefined) clearTimeout(timer)
         timer = undefined
         const at = fhState().clockCallbacks.findIndex(
@@ -480,13 +480,14 @@ function engineClock(
       },
     }
     const tick = (): void => {
-      if (timer === undefined) return
+      if (cancelled || timer === undefined) return
       void Promise.resolve((fn as () => unknown)()).catch((err: unknown) => {
         const why = err instanceof Error ? err.message : String(err)
         console.warn(`${plugin}: $.clock.${op}: the callback threw: ${why}`)
       })
-      if (shouldRepeat) {
+      if (shouldRepeat && !cancelled) {
         timer = setTimeout(tick, delay)
+        timer.unref?.()
       } else {
         handle.cancel()
       }
@@ -494,9 +495,19 @@ function engineClock(
     fhState().clockCallbacks.push(handle)
     void hostOp(environmentId, shouldRepeat ? 'clock.every' : 'clock.after', [
       { ms: delay },
-    ]).then(() => {
-      timer = setTimeout(tick, 0)
-    })
+    ])
+      .then(() => {
+        if (cancelled) return
+        timer = setTimeout(tick, 0)
+        timer.unref?.()
+      })
+      .catch((err: unknown) => {
+        handle.cancel()
+        logForDebugging(
+          `${plugin}: $.clock.${op} scheduling failed: ${err instanceof Error ? err.message : String(err)}`,
+          { level: 'warn' },
+        )
+      })
     return handle
   }
   return {
@@ -504,12 +515,16 @@ function engineClock(
     sleep: (ms: unknown, opts?: unknown) => {
       const delay = clockMs(ms, plugin, 'sleep')
       const rec = isEventRecord(opts) ? opts : undefined
-      return hostOp(environmentId, 'clock.sleep', [
-        {
-          ms: delay,
-          ...(rec?.signal !== undefined && { signal: rec.signal }),
-        },
-      ])
+      const signal =
+        rec?.signal !== undefined && isAbortSignal(rec.signal)
+          ? rec.signal
+          : undefined
+      return hostOpWithSignal(
+        environmentId,
+        'clock.sleep',
+        { ms: delay },
+        signal ?? (rec?.signal !== undefined ? rec.signal : undefined),
+      )
     },
     after: (ms: unknown, fn: unknown) => schedule('after', ms, fn, false),
     every: (ms: unknown, fn: unknown) => schedule('every', ms, fn, true),
@@ -542,15 +557,17 @@ function engineAudio(
           ),
         )
       }
-      return hostOp(environmentId, 'audio.play', [
+      return hostOpWithSignal(
+        environmentId,
+        'audio.play',
         {
           clip,
           shouldLoop: shouldLoop === true,
           gain,
           root,
-          ...(signal !== undefined && { signal }),
         },
-      ])
+        signal,
+      )
     },
     speak: (text: unknown, opts?: unknown) => {
       const rec = isEventRecord(opts) ? opts : undefined
@@ -682,29 +699,14 @@ export function pluginEngine(
     plugin: { name: mod.name, root: mod.root ?? '' },
     state: {
       async get(ref: unknown) {
-        const key = stateKey(readStateRef(ref, 'get'))
-        const slot = fhState().pluginState.get(key)
-        // densable Gpr: missing key is { value: undefined, version: 0 }
-        const version = slot?.version ?? 0
-        noteStateRead(key, version)
-        return {
-          value: slot?.value,
-          version,
-        }
+        return hostOp(environmentId, 'state.get', [ref])
       },
       async set(ref: unknown, value: unknown, opts?: { ifVersion?: number }) {
-        const key = stateKey(readStateRef(ref, 'set'))
-        const current = fhState().pluginState.get(key)
-        if (
-          opts?.ifVersion !== undefined &&
-          (current?.version ?? 0) !== opts.ifVersion
-        ) {
-          return { isSet: false, version: current?.version ?? 0 }
-        }
-        const version = (current?.version ?? 0) + 1
-        fhState().pluginState.set(key, { value, version })
-        notifyDrawingReadersOfKeys([key])
-        return { isSet: true, version }
+        return hostOp(
+          environmentId,
+          'state.set',
+          opts !== undefined ? [ref, value, opts] : [ref, value],
+        )
       },
     },
     flag: {
@@ -1013,23 +1015,50 @@ export function pluginEngine(
                 }),
           },
         ]),
-      spawn: (input: unknown) =>
-        hostOp(
-          environmentId,
-          'process.spawn',
-          isEventRecord(input)
-            ? [
-                {
-                  argv: Array.isArray(input.argv)
-                    ? [...input.argv]
-                    : input.argv,
-                  ...(input.cwd !== undefined && { cwd: input.cwd }),
-                  ...(input.env !== undefined && { env: input.env }),
-                  ...(input.input !== undefined && { input: input.input }),
-                },
-              ]
-            : [input],
-        ),
+      spawn: (input: unknown) => {
+        const normalizedArgs = isEventRecord(input)
+          ? [
+              {
+                argv: Array.isArray(input.argv) ? [...input.argv] : input.argv,
+                ...(input.cwd !== undefined && { cwd: input.cwd }),
+                ...(input.env !== undefined && { env: input.env }),
+                ...(input.input !== undefined && { input: input.input }),
+              },
+            ]
+          : [input]
+        if (!fhState().hostOpPorts.has(environmentId)) {
+          return hostOp(environmentId, 'process.spawn', normalizedArgs)
+        }
+        // Worker-mode IPC: bridge AsyncGenerator across MessagePort using
+        // structured-cloneable open/next/close ops to avoid DataCloneError.
+        return (async function* () {
+          const opened = (await hostOp(
+            environmentId,
+            'process.spawn.open',
+            normalizedArgs,
+          )) as { spawnId: string }
+          const spawnId = opened.spawnId
+          let finished = false
+          try {
+            for (;;) {
+              const step = (await hostOp(environmentId, 'process.spawn.next', [
+                { spawnId },
+              ])) as { done: boolean; value: unknown }
+              if (step.done) {
+                finished = true
+                return step.value
+              }
+              yield step.value
+            }
+          } finally {
+            if (!finished) {
+              await hostOp(environmentId, 'process.spawn.close', [
+                { spawnId },
+              ]).catch(() => undefined)
+            }
+          }
+        })()
+      },
     },
     mcp: {
       call: (server: unknown, tool: unknown, callArgs: unknown = {}) =>
@@ -1116,6 +1145,42 @@ export function pluginEngine(
   }
 }
 
+/**
+ * Send a host op that may carry an AbortSignal. In same-thread mode the
+ * AbortSignal is passed directly; in worker mode it is bridged over the
+ * MessagePort via a structured-cloneable `abortId` + `op_abort` frame so
+ * `postMessage` never throws `DataCloneError`.
+ */
+function hostOpWithSignal(
+  environmentId: string,
+  op: string,
+  payload: Record<string, unknown>,
+  signal: unknown,
+): Promise<unknown> {
+  const port = fhState().hostOpPorts.get(environmentId)
+  if (!port) {
+    return handleHostOp(
+      op,
+      [{ ...payload, ...(signal !== undefined && { signal }) }],
+      environmentId,
+    )
+  }
+  if (!isAbortSignal(signal)) {
+    return hostOp(environmentId, op, [payload])
+  }
+  const abortId = randomUUID()
+  const sendAbort = () => {
+    port.postMessage({ type: 'op_abort', abortId })
+  }
+  if (signal.aborted) {
+    return Promise.reject(new Error(`${op} aborted`))
+  }
+  signal.addEventListener('abort', sendAbort, { once: true })
+  return hostOp(environmentId, op, [{ ...payload, abortId }]).finally(() => {
+    signal.removeEventListener('abort', sendAbort)
+  })
+}
+
 /** densable hostOps: `$` methods that are not local go through the environment port. */
 function hostOp(
   environmentId: string,
@@ -1134,6 +1199,24 @@ function hostOp(
       ? activeFrame.registration
       : undefined
   const activeServing = activeHookServingAls.getStore()
+  const cloneableServing =
+    activeServing !== undefined
+      ? {
+          ...(activeServing.cwd !== undefined && { cwd: activeServing.cwd }),
+          ...(activeServing.turnHeld !== undefined && {
+            turnHeld: activeServing.turnHeld,
+          }),
+          ...(activeServing.listedMedia !== undefined && {
+            listedMedia: [...activeServing.listedMedia],
+          }),
+          ...(activeServing.isPersonInitiated !== undefined && {
+            isPersonInitiated: activeServing.isPersonInitiated,
+          }),
+          ...(typeof activeServing.isDispatching === 'function' && {
+            isDispatchingValue: activeServing.isDispatching(),
+          }),
+        }
+      : undefined
   return new Promise((resolve, reject) => {
     fhState().pendingHostOps.set(opId, { resolve, reject })
     port.postMessage({
@@ -1144,7 +1227,7 @@ function hostOp(
       ...(registration !== undefined && { registration }),
       ...(activeOrigin !== undefined &&
         activeOrigin.length > 0 && { hookOrigin: activeOrigin }),
-      ...(activeServing !== undefined && { serving: activeServing }),
+      ...(cloneableServing !== undefined && { serving: cloneableServing }),
     })
   })
 }
@@ -1308,7 +1391,12 @@ function deepFrozen(value: unknown): unknown {
 
 function frozenRef(ref: StateAtomRef, id = ref.id): StateAtomRef {
   const { plugin, key } = ref
-  return Object.freeze(id === undefined ? { plugin, key } : { plugin, key, id })
+  return Object.freeze(
+    Object.assign(
+      Object.create(null),
+      id === undefined ? { plugin, key } : { plugin, key, id },
+    ),
+  ) as StateAtomRef
 }
 
 function hasBrand(source: unknown, brand: symbol): boolean {
@@ -1340,29 +1428,65 @@ function storedValueOf(atom: FrozenAtom, value: unknown): unknown {
   return atom.shape === undefined ? value : { shape: atom.shape, value }
 }
 
+type StateAccessor = {
+  get?: (ref: unknown) => Promise<unknown>
+  set?: (
+    ref: unknown,
+    value: unknown,
+    opts?: { ifVersion?: number },
+  ) => Promise<unknown>
+}
+
+async function readStateViaEngine(
+  $: { state?: unknown } | undefined,
+  ref: StateAtomRef,
+): Promise<{ value?: unknown; version?: number }> {
+  const stateObj = isEventRecord($?.state)
+    ? ($?.state as StateAccessor)
+    : undefined
+  const held =
+    typeof stateObj?.get === 'function'
+      ? await stateObj.get(ref)
+      : await handleHostOp('state.get', [ref])
+  return (isEventRecord(held) ? held : {}) as {
+    value?: unknown
+    version?: number
+  }
+}
+
+async function writeStateViaEngine(
+  $: { state?: unknown } | undefined,
+  ref: StateAtomRef,
+  value: unknown,
+  opts: { ifVersion: number },
+): Promise<unknown> {
+  const stateObj = isEventRecord($?.state)
+    ? ($?.state as StateAccessor)
+    : undefined
+  if (typeof stateObj?.set === 'function') {
+    return stateObj.set(ref, value, opts)
+  }
+  return handleHostOp('state.set', [ref, value, opts])
+}
+
 async function peekState(
+  $: { state?: unknown } | undefined,
   source: unknown,
 ): Promise<{ value: unknown; versions: number[] }> {
   if (isAtom(source)) {
     // densable peek goes through $.state.get (Gpr missing → version 0)
-    const held = (await handleHostOp('state.get', [source.ref])) as {
-      value?: unknown
-      version?: number
-    }
+    const held = await readStateViaEngine($, source.ref)
     return {
-      value: atomValueOf(source, held?.value),
-      versions: [held?.version ?? 0],
+      value: atomValueOf(source, held.value),
+      versions: [held.version ?? 0],
     }
   }
   if (!isDerived(source)) {
     const ref = readStateRef(source, 'get')
-    const held = (await handleHostOp('state.get', [ref])) as {
-      value?: unknown
-      version?: number
-    }
-    return { value: held?.value, versions: [held?.version ?? 0] }
+    const held = await readStateViaEngine($, ref)
+    return { value: held.value, versions: [held.version ?? 0] }
   }
-  const parts = await Promise.all(source.sources.map(one => peekState(one)))
+  const parts = await Promise.all(source.sources.map(one => peekState($, one)))
   const versions = parts.flatMap(part => part.versions)
   const key = versions.join(',')
   const memo = source.memo
@@ -1373,77 +1497,147 @@ async function peekState(
   return { value: memo.value, versions }
 }
 
-export function claudeCodeModule(context: object): SyntheticModule {
+/**
+ * Create the `claude-code` virtual module exports. When a VM `context` is
+ * provided, wrap every exported function inside the VM realm so plugin code
+ * cannot escape through `fn.constructor` (host Function) or host Error objects.
+ */
+export function createClaudeCodeExports(
+  context?: Context,
+): Record<string, unknown> {
+  const hostAtom = (
+    ref: StateAtomRef,
+    initial: unknown,
+    options?: { shape?: unknown },
+  ): FrozenAtom =>
+    Object.freeze(
+      Object.assign(Object.create(null), {
+        [ATOM_BRAND]: true,
+        ref: frozenRef(ref),
+        initial: deepFrozen(initial),
+        ...(options?.shape !== undefined && { shape: options.shape }),
+      }),
+    ) as FrozenAtom
+  const hostDerive = (
+    sources: unknown[],
+    compute: (...values: unknown[]) => unknown,
+    freezeArray: (arr: unknown[]) => readonly unknown[] = arr =>
+      Object.freeze(arr),
+  ): FrozenDerived => {
+    const memo: DerivedMemo = Object.create(null) as DerivedMemo
+    const mapped = sources.map(one => {
+      const isMade = isAtom(one) || isDerived(one)
+      return isMade ? one : frozenRef(readStateRef(one, 'get'))
+    })
+    return Object.freeze(
+      Object.assign(Object.create(null), {
+        [DERIVED_BRAND]: memo,
+        memo,
+        sources: freezeArray(mapped),
+        compute,
+      }),
+    ) as unknown as FrozenDerived
+  }
+  const hostMemberOf = (family: unknown, event: { requestId: string }) =>
+    isAtom(family)
+      ? (Object.freeze(
+          Object.assign(Object.create(null), {
+            ...family,
+            [ATOM_BRAND]: true,
+            ref: frozenRef(family.ref, event.requestId),
+          }),
+        ) as FrozenAtom)
+      : frozenRef(readStateRef(family, 'get'), event.requestId)
+  const hostRead = async ($: { state?: unknown }, source: unknown) =>
+    (await peekState($, source)).value
+  const hostUpdate = async (
+    $: { state?: unknown },
+    target: unknown,
+    change: (current: unknown) => unknown,
+  ) => {
+    const ref = isAtom(target) ? target.ref : readStateRef(target, 'set')
+    for (let tries = 0; tries < UPDATE_TRIES_MAX; tries += 1) {
+      const held = await readStateViaEngine($, ref)
+      const current = isAtom(target)
+        ? atomValueOf(target, held.value)
+        : held.value
+      const next = change(current)
+      const stored = isAtom(target) ? storedValueOf(target, next) : next
+      const wrote = await writeStateViaEngine($, ref, stored, {
+        ifVersion: held.version ?? 0,
+      })
+      if (isEventRecord(wrote) && wrote.isSet === true) return next
+    }
+    throw new Error(
+      'update: the value was written by another every time it was read, up to the bound on tries; nothing was written',
+    )
+  }
+
+  if (!context) {
+    return {
+      atom: hostAtom,
+      derive: hostDerive,
+      memberOf: hostMemberOf,
+      read: hostRead,
+      update: hostUpdate,
+    }
+  }
+
+  // Wrap functions inside the VM realm so `.constructor` is the isolate's
+  // Function (constrained by `codeGeneration: { strings: false }`) and thrown
+  // errors are converted into VM-realm Error instances.
+  const wrap = vm.runInContext(
+    `((hAtom, hDerive, hMemberOf, hRead, hUpdate) => {
+      const _Error = Error
+      const _Object = Object
+      const _Array = Array
+      const _Promise = Promise
+      const _WeakMap = WeakMap
+      const wrapErr = err => new _Error(err && err.message ? String(err.message) : String(err))
+      const toVmValue = (v, seen = new _WeakMap()) => {
+        if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return v
+        if (typeof v === 'function') return undefined
+        if (seen.has(v)) return seen.get(v)
+        if (_Array.isArray(v)) {
+          if (v instanceof _Array) return v
+          const out = []
+          seen.set(v, out)
+          for (let i = 0; i < v.length; i += 1) out.push(toVmValue(v[i], seen))
+          return out
+        }
+        const proto = _Object.getPrototypeOf(v)
+        if (proto === null || v instanceof _Object) return v
+        const out = {}
+        seen.set(v, out)
+        for (const k of _Object.keys(v)) out[k] = toVmValue(v[k], seen)
+        return out
+      }
+      const makeVmFrozenArray = arr => {
+        const out = []
+        for (let i = 0; i < arr.length; i += 1) out.push(arr[i])
+        return _Object.freeze(out)
+      }
+      const atom = (...args) => { try { return hAtom(...args) } catch (e) { throw wrapErr(e) } }
+      const derive = (...args) => { try { return hDerive(args[0], args[1], makeVmFrozenArray) } catch (e) { throw wrapErr(e) } }
+      const memberOf = (...args) => { try { return hMemberOf(...args) } catch (e) { throw wrapErr(e) } }
+      const read = (...args) => _Promise.resolve().then(() => hRead(...args)).then(v => toVmValue(v)).catch(e => { throw wrapErr(e) })
+      const update = (...args) => _Promise.resolve().then(() => hUpdate(...args)).then(v => toVmValue(v)).catch(e => { throw wrapErr(e) })
+      return _Object.freeze({ __proto__: null, atom: _Object.freeze(atom), derive: _Object.freeze(derive), memberOf: _Object.freeze(memberOf), read: _Object.freeze(read), update: _Object.freeze(update) })
+    })`,
+    context,
+  ) as (...fns: unknown[]) => Record<string, unknown>
+
+  return wrap(hostAtom, hostDerive, hostMemberOf, hostRead, hostUpdate)
+}
+
+export function claudeCodeModule(context: Context): SyntheticModule {
+  const exportsObj = createClaudeCodeExports(context)
   const module = new vm.SyntheticModule(
     [...CLAUDE_CODE_EXPORTS],
     function () {
-      const atom = (
-        ref: StateAtomRef,
-        initial: unknown,
-        options?: { shape?: unknown },
-      ): FrozenAtom =>
-        Object.freeze({
-          [ATOM_BRAND]: true,
-          ref: frozenRef(ref),
-          initial: deepFrozen(initial),
-          ...(options?.shape !== undefined && { shape: options.shape }),
-        }) as FrozenAtom
-      const derive = (
-        sources: unknown[],
-        compute: (...values: unknown[]) => unknown,
-      ): FrozenDerived => {
-        const memo: DerivedMemo = {}
-        return Object.freeze({
-          [DERIVED_BRAND]: memo,
-          memo,
-          sources: Object.freeze(
-            sources.map(one => {
-              const isMade = isAtom(one) || isDerived(one)
-              return isMade ? one : frozenRef(readStateRef(one, 'get'))
-            }),
-          ),
-          compute,
-        }) as unknown as FrozenDerived
+      for (const name of CLAUDE_CODE_EXPORTS) {
+        module.setExport(name, exportsObj[name])
       }
-      const memberOf = (family: unknown, event: { requestId: string }) =>
-        isAtom(family)
-          ? (Object.freeze({
-              ...family,
-              [ATOM_BRAND]: true,
-              ref: frozenRef(family.ref, event.requestId),
-            }) as FrozenAtom)
-          : frozenRef(readStateRef(family, 'get'), event.requestId)
-      const read = async ($: { state: unknown }, source: unknown) =>
-        (await peekState(source)).value
-      const update = async (
-        $: { state: unknown },
-        target: unknown,
-        change: (current: unknown) => unknown,
-      ) => {
-        const ref = isAtom(target) ? target.ref : readStateRef(target, 'set')
-        for (let tries = 0; tries < UPDATE_TRIES_MAX; tries += 1) {
-          const held = fhState().pluginState.get(stateKey(ref))
-          const current = isAtom(target)
-            ? atomValueOf(target, held?.value)
-            : held?.value
-          const next = change(current)
-          const stored = isAtom(target) ? storedValueOf(target, next) : next
-          const wrote = await handleHostOp('state.set', [
-            ref,
-            stored,
-            { ifVersion: held?.version ?? 0 },
-          ])
-          if (isEventRecord(wrote) && wrote.isSet === true) return next
-        }
-        throw new Error(
-          'update: the value was written by another every time it was read, up to the bound on tries; nothing was written',
-        )
-      }
-      module.setExport('atom', atom)
-      module.setExport('derive', derive)
-      module.setExport('memberOf', memberOf)
-      module.setExport('read', read)
-      module.setExport('update', update)
     },
     { identifier: 'claude-code', context },
   )

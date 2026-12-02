@@ -127,6 +127,7 @@ export class OAuthService {
         profileInfo.subscriptionType,
         profileInfo.rateLimitTier,
         profileInfo.rawProfile,
+        !options?.skipProfileFetch,
       )
     } catch (error) {
       // If we have a pending response, send an error redirect before closing
@@ -180,6 +181,7 @@ export class OAuthService {
     subscriptionType: SubscriptionType | null,
     rateLimitTier: RateLimitTier | null,
     profile?: OAuthProfileResponse,
+    verifiedFromProfile = false,
   ): OAuthTokens {
     const refreshTokenExpiresIn = (
       response as { refresh_token_expires_in?: number | string }
@@ -203,6 +205,12 @@ export class OAuthService {
       refreshTokenExpiresAt,
       scopes: client.parseScopes(response.scope),
       subscriptionType,
+      ...(verifiedFromProfile
+        ? {
+            subscriptionTypeSource: 'profile' as const,
+            subscriptionTypeVerifiedAt: Date.now(),
+          }
+        : {}),
       rateLimitTier,
       profile,
       tokenAccount: response.account

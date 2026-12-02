@@ -18,6 +18,7 @@ import {
 import { EXIT_PLAN_MODE_V2_TOOL_NAME } from 'src/tools/ExitPlanModeTool/constants.js'
 import { getCwd } from './cwd.js'
 import { logForDebugging } from './debug.js'
+import { isDisklessActive, logDisklessWriteSkipped } from './disklessGuards.js'
 import { getClaudeConfigHomeDir } from './envUtils.js'
 import { errorMessage, isENOENT } from './errors.js'
 import { getEnvironmentKind } from './filePersistence/outputsScanner.js'
@@ -41,11 +42,16 @@ export function getPlanSlug(sessionId?: SessionId): string {
   let slug = cache.get(id)
   if (!slug) {
     const plansDir = getPlansDirectory()
+    const diskless = isDisklessActive()
+    const planCache = diskless ? getPlansSessionState().planFileCache : null
     // Try to find a unique slug that doesn't conflict with existing files
     for (let i = 0; i < MAX_SLUG_RETRIES; i++) {
       slug = generateWordSlug()
       const filePath = join(plansDir, `${slug}.md`)
-      if (!getFsImplementation().existsSync(filePath)) {
+      const exists = diskless
+        ? Boolean(planCache?.has(`${slug}.md`) || planCache?.has(filePath))
+        : getFsImplementation().existsSync(filePath)
+      if (!exists) {
         break
       }
     }
@@ -282,6 +288,21 @@ export async function writePlanFileContained(
   filePath: string,
   content: string,
 ): Promise<void> {
+  if (isDisklessActive()) {
+    const state = getPlansSessionState()
+    state.planFileCache ??= new Map()
+    const key = planCacheKeyForPath(filePath)
+    if (key) {
+      state.planFileCache.set(key, content)
+      if (state.planFileBackend?.writeText) {
+        void state.planFileBackend.writeText(key, content).catch(() => {})
+      }
+    } else {
+      state.planFileCache.set(filePath, content)
+    }
+    logDisklessWriteSkipped('plans', filePath)
+    return
+  }
   const canonicalTarget = await assertPlanWriteContained(filePath)
   const target = canonicalTarget ?? filePath
   const flags =
@@ -315,6 +336,10 @@ function computePlansDirectory(state: PlansSessionState, cwd: string): string {
   const defaultPlansPath = join(getClaudeConfigHomeDir(), 'plans')
   let plansPath: string
   state.vettedCustomPlansRoots.delete(cwd)
+
+  if (isDisklessActive()) {
+    return settingsDir ? resolve(cwd, settingsDir) : defaultPlansPath
+  }
 
   if (settingsDir) {
     // Settings.json (relative to project root)
@@ -570,6 +595,14 @@ export function resetPlanFileCacheForTests(): void {
 
 export function getPlan(agentId?: AgentId): string | null {
   const filePath = getPlanFilePath(agentId)
+  if (isDisklessActive()) {
+    const state = getPlansSessionState()
+    const key = planCacheKeyForPath(filePath)
+    const cached =
+      (key ? state.planFileCache?.get(key) : undefined) ??
+      state.planFileCache?.get(filePath)
+    return typeof cached === 'string' ? cached : null
+  }
   try {
     return getFsImplementation().readFileSync(filePath, { encoding: 'utf-8' })
   } catch (error) {
@@ -621,6 +654,22 @@ export async function copyPlanForResume(
 
   // Attempt to read the plan file directly — recovery triggers on ENOENT.
   const planPath = join(getPlansDirectory(), `${slug}.md`)
+  if (isDisklessActive()) {
+    const existing = getPlansSessionState().planFileCache?.get(`${slug}.md`)
+    if (typeof existing === 'string') {
+      return true
+    }
+    const snapshotPlan = findFileSnapshotEntry(log.messages, 'plan')
+    const recovered =
+      snapshotPlan && snapshotPlan.content.length > 0
+        ? snapshotPlan.content
+        : recoverPlanFromMessages(log)
+    if (recovered) {
+      await writePlanFileContained(planPath, recovered)
+      return true
+    }
+    return false
+  }
   try {
     await getFsImplementation().readFile(planPath, { encoding: 'utf-8' })
     return true
@@ -696,6 +745,16 @@ export async function copyPlanForFork(
   // Generate a new slug for the forked session (do NOT reuse the original)
   const newSlug = getPlanSlug(targetSessionId)
   const newPlanPath = join(plansDir, `${newSlug}.md`)
+  if (isDisklessActive()) {
+    const cached = getPlansSessionState().planFileCache?.get(
+      `${originalSlug}.md`,
+    )
+    if (typeof cached !== 'string') {
+      return false
+    }
+    await writePlanFileContained(newPlanPath, cached)
+    return true
+  }
   try {
     const content = await readFile(originalPlanPath, { encoding: 'utf-8' })
     await writePlanFileContained(newPlanPath, content)

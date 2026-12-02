@@ -29,10 +29,13 @@ import {
   checkUppercaseCommitShaRefError,
   detectGitSparseConeSetSupport,
   getPluginGitTimeoutMs,
+  GIT_HARDENED_CONFIG_ARGS,
   GIT_LONGPATHS_ARGS,
+  GIT_NO_FILE_PROTOCOL_ARGS,
   GIT_NO_PROMPT_ENV,
   gitSubmoduleUpdate,
   isFullLowercaseCommitSha,
+  validateGitRefArg,
   verifySubmoduleShaPins,
 } from './gitSubmodules.js'
 import {
@@ -65,9 +68,10 @@ export async function gitPull(
     ...GIT_NO_PROMPT_ENV,
     ...(options?.skipLfs ? { GIT_LFS_SKIP_SMUDGE: '1' } : {}),
   }
-  const credentialArgs = options?.disableCredentialHelper
-    ? ['-c', 'credential.helper=']
-    : []
+  const credentialArgs = [
+    ...GIT_HARDENED_CONFIG_ARGS,
+    ...(options?.disableCredentialHelper ? ['-c', 'credential.helper='] : []),
+  ]
 
   // Official 2.1.328 SHA-pin preservation (`chunk@284022131.js@78700`):
   // uppercase SHA refs are refused; full lowercase commit SHAs hold the
@@ -75,6 +79,13 @@ export async function gitPull(
   const uppercaseShaError = checkUppercaseCommitShaRefError(ref)
   if (uppercaseShaError !== undefined) {
     return { code: 1, stderr: uppercaseShaError }
+  }
+  if (ref !== undefined) {
+    try {
+      validateGitRefArg(ref, 'ref')
+    } catch (err) {
+      return { code: 1, stderr: errorMessage(err) }
+    }
   }
   if (isFullLowercaseCommitSha(ref)) {
     const headResult = await execFileNoThrowWithCwd(
@@ -97,7 +108,7 @@ export async function gitPull(
   if (ref) {
     const fetchResult = await execFileNoThrowWithCwd(
       gitExe(),
-      [...credentialArgs, 'fetch', 'origin', ref],
+      [...credentialArgs, 'fetch', '--', 'origin', ref],
       { cwd, timeout: getPluginGitTimeoutMs(), stdin: 'ignore', env },
     )
 
@@ -107,7 +118,7 @@ export async function gitPull(
 
     const checkoutResult = await execFileNoThrowWithCwd(
       gitExe(),
-      [...credentialArgs, 'checkout', ref],
+      [...credentialArgs, 'checkout', '--end-of-options', ref, '--'],
       { cwd, timeout: getPluginGitTimeoutMs(), stdin: 'ignore', env },
     )
 
@@ -117,7 +128,7 @@ export async function gitPull(
 
     const pullResult = await execFileNoThrowWithCwd(
       gitExe(),
-      [...credentialArgs, 'pull', 'origin', ref],
+      [...credentialArgs, 'pull', '--', 'origin', ref],
       { cwd, timeout: getPluginGitTimeoutMs(), stdin: 'ignore', env },
     )
     if (pullResult.code !== 0) {
@@ -135,7 +146,7 @@ export async function gitPull(
 
   const result = await execFileNoThrowWithCwd(
     gitExe(),
-    [...credentialArgs, 'pull', 'origin', 'HEAD'],
+    [...credentialArgs, 'pull', '--', 'origin', 'HEAD'],
     { cwd, timeout: getPluginGitTimeoutMs(), stdin: 'ignore', env },
   )
   if (result.code !== 0) {
@@ -379,13 +390,25 @@ async function gitClone(
   if (uppercaseShaError !== undefined) {
     return { code: 1, stderr: uppercaseShaError }
   }
+  // Reject leading `-` on gitUrl and ref before invoking git
+  if (gitUrl.trim().startsWith('-')) {
+    return { code: 1, stderr: `Invalid git URL: ${gitUrl}` }
+  }
+  if (ref !== undefined) {
+    try {
+      validateGitRefArg(ref, 'ref')
+    } catch (err) {
+      return { code: 1, stderr: errorMessage(err) }
+    }
+  }
+  const isRemoteUrl = /^(?:https?|ssh):\/\/|^git@/i.test(gitUrl.trim())
   const commitShaPin = isFullLowercaseCommitSha(ref) ? ref : undefined
 
   const useSparse = sparsePaths && sparsePaths.length > 0
   const args = [
     ...GIT_LONGPATHS_ARGS,
-    '-c',
-    'core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes',
+    ...GIT_HARDENED_CONFIG_ARGS,
+    ...(isRemoteUrl ? GIT_NO_FILE_PROTOCOL_ARGS : []),
     'clone',
     ...(commitShaPin === undefined ? ['--depth', '1'] : []),
   ]
@@ -854,9 +877,12 @@ export async function setMarketplaceGitOriginUrl(
   cwd: string,
   url: string,
 ): Promise<void> {
+  if (url.trim().startsWith('-')) {
+    throw new Error(`Invalid git remote URL: ${url}`)
+  }
   await execFileNoThrowWithCwd(
     gitExe(),
-    ['--git-dir=.git', 'remote', 'set-url', 'origin', url],
+    ['--git-dir=.git', 'remote', 'set-url', '--', 'origin', url],
     { cwd, stdin: 'ignore' },
   )
 }

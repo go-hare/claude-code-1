@@ -4,6 +4,7 @@ import { HOOK_EVENTS } from 'src/entrypoints/agentSdkTypes.js'
 import type { AppState } from 'src/state/AppState.js'
 import { logEvent } from '../../services/analytics/index.js'
 import { logForDebugging } from '../debug.js'
+import { isEnvTruthy } from '../envUtils.js'
 import type { HooksSettings } from '../settings/types.js'
 import {
   addSessionHook,
@@ -17,6 +18,37 @@ export const MAX_SKILL_MATCHER_CHARS_PER_SOURCE = 16384
 const MAX_UNFIT_SKILL_HOOK_TEXTS = 64
 
 export type SkillHooksBoundsFailure = 'count' | 'characters' | 'matcher'
+
+const SIMPLE_EXACT_MATCHER_RE = /^[a-zA-Z0-9_|, -]+$/
+const CLOUD_ALLOWED_MATCHER_RE = /^[a-zA-Z0-9_|, -]+$/
+// Detects nested quantifiers like `(a+)+`, `(?:a*)+`, `(.+){2,}`, backrefs, or lookarounds
+const UNSAFE_REGEX_CONSTRUCT_RE =
+  /\((?:[^()\\]|\\.)*[+*?](?:[^()\\]|\\.)*\)\s*(?:[+*?]|\{\d)|\((?:\?[=!<])|\\[1-9]/
+
+function isValidSkillHookMatcher(matcher: string | undefined): boolean {
+  if (!matcher || matcher === '*') {
+    return true
+  }
+  if (SIMPLE_EXACT_MATCHER_RE.test(matcher)) {
+    return true
+  }
+  if (UNSAFE_REGEX_CONSTRUCT_RE.test(matcher)) {
+    return false
+  }
+  if (
+    isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) &&
+    !CLOUD_ALLOWED_MATCHER_RE.test(matcher)
+  ) {
+    return false
+  }
+  try {
+    // Validate regex syntax so malformed patterns are rejected up front
+    new RegExp(matcher)
+    return true
+  } catch {
+    return false
+  }
+}
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') {
@@ -58,12 +90,16 @@ export function checkSkillHooksBounds(
 
   let hooksAsked = 0
   let charsAsked = 0
+  let hasInvalidMatcher = false
   for (const matchers of Object.values(hooks)) {
     if (!matchers) continue
     for (const matcher of matchers) {
       const count = Math.max(1, matcher.hooks.length)
       hooksAsked += count
       charsAsked += (matcher.matcher?.length ?? 0) * count
+      if (!hasInvalidMatcher && !isValidSkillHookMatcher(matcher.matcher)) {
+        hasInvalidMatcher = true
+      }
     }
   }
 
@@ -72,6 +108,8 @@ export function checkSkillHooksBounds(
     failure = 'characters'
   } else if (entry.hooks + hooksAsked > MAX_SKILL_HOOKS_PER_SOURCE) {
     failure = 'count'
+  } else if (hasInvalidMatcher) {
+    failure = 'matcher'
   }
 
   if (failure !== undefined) {

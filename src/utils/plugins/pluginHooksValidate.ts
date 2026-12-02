@@ -7,6 +7,7 @@
  * - #2184: Strict accepted-form validation for `engine.create` hooks in `claude plugin validate`.
  */
 import * as fs from 'fs'
+import { createRequire } from 'module'
 import * as path from 'path'
 import type * as TS from 'typescript'
 
@@ -69,12 +70,18 @@ export type EngineCreateAnalysisResult =
       message: string
     }
 
-function loadTypeScript(): typeof TS | undefined {
+const MAX_ENGINE_SCAN_SCOPE_DEPTH = 2000
+
+export function loadTypeScript(): typeof TS | undefined {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     return require('typescript') as typeof TS
   } catch {
-    return undefined
+    try {
+      return createRequire(import.meta.url)('typescript') as typeof TS
+    } catch {
+      return undefined
+    }
   }
 }
 
@@ -749,6 +756,41 @@ export function analyzeEngineCreateHookInSource(
     true,
   )
 
+  // Iterative scope-depth check before recursive AST walks to prevent stack overflow
+  {
+    const stack: Array<{ node: TS.Node; depth: number }> = [
+      { node: sf, depth: 0 },
+    ]
+    while (stack.length > 0) {
+      const current = stack.pop()!
+      const isScope =
+        isFunctionLike(ts, current.node) ||
+        ts.isBlock(current.node) ||
+        ts.isForStatement(current.node) ||
+        ts.isForInStatement(current.node) ||
+        ts.isForOfStatement(current.node) ||
+        ts.isWhileStatement(current.node) ||
+        ts.isDoStatement(current.node) ||
+        ts.isSwitchStatement(current.node) ||
+        ts.isCatchClause(current.node)
+      const nextDepth = isScope ? current.depth + 1 : current.depth
+      if (nextDepth > MAX_ENGINE_SCAN_SCOPE_DEPTH) {
+        const line =
+          sf.getLineAndCharacterOfPosition(current.node.getStart(sf)).line + 1
+        return {
+          isInForm: false,
+          file: moduleName,
+          line,
+          part: 'scope-depth',
+          message: `${moduleName}:${line}: code nested too deep to scan (more than ${MAX_ENGINE_SCAN_SCOPE_DEPTH} scopes)`,
+        }
+      }
+      ts.forEachChild(current.node, child => {
+        stack.push({ node: child, depth: nextDepth })
+      })
+    }
+  }
+
   // Collect top-level named function bindings for `on("engine.create", myHook)`
   const topLevelFns = new Map<
     string,
@@ -963,27 +1005,117 @@ export function typeCheckPluginHooksModule(options: {
   }
 
   const resolvedRoot = path.resolve(pluginRoot)
+  let realRoot: string
+  try {
+    realRoot = fs.realpathSync(resolvedRoot)
+  } catch {
+    realRoot = resolvedRoot
+  }
   const resolvedEntry = path.resolve(entryPath)
   const rootPrefix = resolvedRoot.endsWith(path.sep)
     ? resolvedRoot
     : `${resolvedRoot}${path.sep}`
+  const realRootPrefix = realRoot.endsWith(path.sep)
+    ? realRoot
+    : `${realRoot}${path.sep}`
 
-  const isInsidePluginRoot = (filePath: string): boolean => {
+  const isLexicallyWithin = (
+    resolved: string,
+    base: string,
+    basePrefix: string,
+  ): boolean => resolved === base || resolved.startsWith(basePrefix)
+
+  const isRealPathWithin = (
+    filePath: string,
+    base: string,
+    basePrefix: string,
+    realBase: string,
+    realBasePrefix: string,
+  ): boolean => {
     const resolved = path.resolve(filePath)
-    return resolved === resolvedRoot || resolved.startsWith(rootPrefix)
+    if (
+      !isLexicallyWithin(resolved, base, basePrefix) &&
+      !isLexicallyWithin(resolved, realBase, realBasePrefix)
+    ) {
+      return false
+    }
+    try {
+      const realTarget = fs.realpathSync(resolved)
+      return isLexicallyWithin(realTarget, realBase, realBasePrefix)
+    } catch (err: unknown) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? (err as { code?: unknown }).code
+          : undefined
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        // Non-existent target: still verify its closest existing ancestor
+        // directory does not escape via symlink.
+        let cur = path.dirname(resolved)
+        while (
+          isLexicallyWithin(cur, base, basePrefix) ||
+          isLexicallyWithin(cur, realBase, realBasePrefix)
+        ) {
+          try {
+            const realCur = fs.realpathSync(cur)
+            return isLexicallyWithin(realCur, realBase, realBasePrefix)
+          } catch (parentErr: unknown) {
+            const pCode =
+              parentErr && typeof parentErr === 'object' && 'code' in parentErr
+                ? (parentErr as { code?: unknown }).code
+                : undefined
+            if (pCode !== 'ENOENT' && pCode !== 'ENOTDIR') {
+              return false
+            }
+            const next = path.dirname(cur)
+            if (next === cur) break
+            cur = next
+          }
+        }
+        return false
+      }
+      // Fail closed on ELOOP / EACCES / EPERM / unknown errors
+      return false
+    }
+  }
+
+  const isInsidePluginRoot = (filePath: string): boolean =>
+    isRealPathWithin(
+      filePath,
+      resolvedRoot,
+      rootPrefix,
+      realRoot,
+      realRootPrefix,
+    )
+
+  if (!isInsidePluginRoot(resolvedEntry)) {
+    return {
+      files: [],
+      warnings: [
+        {
+          path: `modules.${moduleSpec}`,
+          message: `not type-checked: entry path leaves the plugin's folder`,
+        },
+      ],
+      notes: [],
+    }
   }
 
   // Collect ambient `.claude-plugin/types/*.d.ts` if present inside the plugin folder
   const rootFiles = [resolvedEntry]
   const typesDir = path.join(resolvedRoot, '.claude-plugin', 'types')
-  try {
-    for (const name of fs.readdirSync(typesDir)) {
-      if (name.endsWith('.d.ts')) {
-        rootFiles.push(path.join(typesDir, name))
+  if (isInsidePluginRoot(typesDir)) {
+    try {
+      for (const name of fs.readdirSync(typesDir)) {
+        if (name.endsWith('.d.ts')) {
+          const candidate = path.join(typesDir, name)
+          if (isInsidePluginRoot(candidate)) {
+            rootFiles.push(candidate)
+          }
+        }
       }
+    } catch {
+      // No generated types directory — check the module standalone
     }
-  } catch {
-    // No generated types directory — check the module standalone
   }
 
   const compilerOptions: TS.CompilerOptions = {
@@ -1003,14 +1135,35 @@ export function typeCheckPluginHooksModule(options: {
   const host = ts.createCompilerHost(compilerOptions)
   const origFileExists = host.fileExists.bind(host)
   const origReadFile = host.readFile.bind(host)
-  const tsLibDir = path.dirname(ts.getDefaultLibFilePath(compilerOptions))
+  const origDirectoryExists = host.directoryExists?.bind(host)
+  const origGetDirectories = host.getDirectories?.bind(host)
+  const origRealpath = host.realpath?.bind(host)
+  const defaultLibPath = path.resolve(ts.getDefaultLibFilePath(compilerOptions))
+  const tsLibDir = path.dirname(defaultLibPath)
+  let realTsLibDir: string
+  try {
+    realTsLibDir = fs.realpathSync(tsLibDir)
+  } catch {
+    realTsLibDir = tsLibDir
+  }
+  const tsLibPrefix = tsLibDir.endsWith(path.sep)
+    ? tsLibDir
+    : `${tsLibDir}${path.sep}`
+  const realTsLibPrefix = realTsLibDir.endsWith(path.sep)
+    ? realTsLibDir
+    : `${realTsLibDir}${path.sep}`
 
   const isAllowedRead = (fileName: string): boolean => {
     const resolved = path.resolve(fileName)
     return (
       isInsidePluginRoot(resolved) ||
-      resolved.startsWith(tsLibDir + path.sep) ||
-      resolved === ts.getDefaultLibFilePath(compilerOptions)
+      isRealPathWithin(
+        resolved,
+        tsLibDir,
+        tsLibPrefix,
+        realTsLibDir,
+        realTsLibPrefix,
+      )
     )
   }
 
@@ -1018,6 +1171,20 @@ export function typeCheckPluginHooksModule(options: {
     isAllowedRead(fileName) && origFileExists(fileName)
   host.readFile = fileName =>
     isAllowedRead(fileName) ? origReadFile(fileName) : undefined
+  host.directoryExists = dirName =>
+    isAllowedRead(dirName) &&
+    (origDirectoryExists ? origDirectoryExists(dirName) : false)
+  host.getDirectories = dirName =>
+    isAllowedRead(dirName) && origGetDirectories
+      ? origGetDirectories(dirName).filter(child =>
+          isAllowedRead(path.join(dirName, child)),
+        )
+      : []
+  host.realpath = fileName => {
+    if (!isAllowedRead(fileName)) return fileName
+    const real = origRealpath ? origRealpath(fileName) : fileName
+    return isAllowedRead(real) ? real : fileName
+  }
 
   try {
     const program = ts.createProgram(rootFiles, compilerOptions, host)

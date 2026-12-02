@@ -30,6 +30,8 @@ function parseOpenIdProviderDiscoveryMetadata(
 import { randomBytes } from 'crypto'
 import { createServer, request as httpRequest, type Server } from 'http'
 import { request as httpsRequest } from 'https'
+import type { Readable } from 'node:stream'
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import type * as undici from 'undici'
 import { parse } from 'url'
 import xss from 'xss'
@@ -152,8 +154,21 @@ function saveIdpIdToken(
 const BASE64URL_SEGMENT_RE = /^[A-Za-z0-9_-]+$/
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
 
-export function isLoopbackHttpUrl(u: URL): boolean {
-  return u.protocol === 'http:' && LOOPBACK_HOSTS.has(u.hostname.toLowerCase())
+export function isLoopbackHttpUrl(u: URL | string): boolean {
+  let parsed: URL
+  if (typeof u === 'string') {
+    try {
+      parsed = new URL(u)
+    } catch {
+      return false
+    }
+  } else {
+    parsed = u
+  }
+  return (
+    parsed.protocol === 'http:' &&
+    LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())
+  )
 }
 
 function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
@@ -344,6 +359,18 @@ export function createSsrfGuardedUndiciDispatcher(
       connect: {
         lookup: (hostname, options, callback) => {
           lookup(hostname, options, (err, address, family) => {
+            if (err) {
+              callback(err, '', 0)
+              return
+            }
+            if (!address) {
+              callback(
+                new Error(`DNS lookup returned no address for ${hostname}`),
+                '',
+                0,
+              )
+              return
+            }
             if (Array.isArray(address)) {
               const normalized = address.map(entry =>
                 typeof entry === 'string'
@@ -354,11 +381,11 @@ export function createSsrfGuardedUndiciDispatcher(
                         entry.family ?? (entry.address.includes(':') ? 6 : 4),
                     },
               )
-              callback(err, normalized)
+              callback(null, normalized)
             } else if (typeof address === 'string') {
-              callback(err, address, family)
+              callback(null, address, family)
             } else {
-              callback(err, address.address, address.family)
+              callback(null, address.address, address.family)
             }
           })
         },
@@ -470,6 +497,9 @@ async function nodeHttpFetchWithLookup(
   const method = (init?.method ?? 'GET').toUpperCase()
   // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
   const reqHeaders = new Headers(init?.headers)
+  if (!reqHeaders.has('accept-encoding')) {
+    reqHeaders.set('accept-encoding', 'identity')
+  }
   const bodyBuf = await serializeRequestBody(init?.body)
   if (bodyBuf && !reqHeaders.has('content-length')) {
     reqHeaders.set('content-length', String(bodyBuf.byteLength))
@@ -507,6 +537,18 @@ async function nodeHttpFetchWithLookup(
         headers: plainHeaders,
         lookup: (hostname, options, callback) => {
           lookup(hostname, options, (err, address, family) => {
+            if (err) {
+              callback(err, '', 0)
+              return
+            }
+            if (!address) {
+              callback(
+                new Error(`DNS lookup returned no address for ${hostname}`),
+                '',
+                0,
+              )
+              return
+            }
             if (Array.isArray(address)) {
               const normalized = address.map(entry =>
                 typeof entry === 'string'
@@ -517,11 +559,11 @@ async function nodeHttpFetchWithLookup(
                         entry.family ?? (entry.address.includes(':') ? 6 : 4),
                     },
               )
-              callback(err, normalized)
+              callback(null, normalized)
             } else if (typeof address === 'string') {
-              callback(err, address, family)
+              callback(null, address, family)
             } else {
-              callback(err, address.address, address.family)
+              callback(null, address.address, address.family)
             }
           })
         },
@@ -540,9 +582,82 @@ async function nodeHttpFetchWithLookup(
             return
           }
         }
+        const status = res.statusCode ?? 200
+        const hasNullBody = method === 'HEAD' || NULL_BODY_STATUSES.has(status)
+        const ceRaw = res.headers['content-encoding']
+        const ceList =
+          hasNullBody || ceRaw === undefined
+            ? []
+            : (Array.isArray(ceRaw) ? ceRaw.join(',') : ceRaw)
+                .split(',')
+                .map(e => e.trim().toLowerCase())
+                .filter(e => e.length > 0 && e !== 'identity')
+
+        if (ceList.length > 3) {
+          const err = new Error(
+            `${errorPrefix}: unsupported Content-Encoding chain (${ceList.length} layers)`,
+          )
+          res.destroy(err)
+          req.destroy(err)
+          finish(() => reject(err))
+          return
+        }
+
+        let outputStream: Readable = res
+        const decoders: Readable[] = []
+        let decompressed = false
+        if (
+          ceList.length > 0 &&
+          ceList.every(
+            enc =>
+              enc === 'gzip' ||
+              enc === 'x-gzip' ||
+              enc === 'deflate' ||
+              enc === 'br',
+          )
+        ) {
+          decompressed = true
+          for (let i = ceList.length - 1; i >= 0; i--) {
+            const enc = ceList[i]
+            const decoder =
+              enc === 'gzip' || enc === 'x-gzip'
+                ? createGunzip()
+                : enc === 'deflate'
+                  ? createInflate()
+                  : createBrotliDecompress()
+            decoders.push(decoder)
+            outputStream = outputStream.pipe(decoder)
+          }
+        }
+
+        const destroyAll = (err: Error) => {
+          for (const d of decoders) {
+            d.destroy(err)
+          }
+          res.destroy(err)
+          req.destroy(err)
+        }
+
+        if (decompressed) {
+          let rawWireBytes = 0
+          res.on('data', (chunk: Buffer | string) => {
+            rawWireBytes +=
+              typeof chunk === 'string'
+                ? Buffer.byteLength(chunk, 'utf8')
+                : chunk.byteLength
+            if (rawWireBytes > maxResponseBytes) {
+              const err = new Error(
+                `${errorPrefix}: response body exceeded maximum size of ${maxResponseBytes} bytes`,
+              )
+              destroyAll(err)
+              finish(() => reject(err))
+            }
+          })
+        }
+
         const chunks: Buffer[] = []
         let totalBytes = 0
-        res.on('data', (chunk: Buffer | string) => {
+        outputStream.on('data', (chunk: Buffer | string) => {
           const buf =
             typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
           totalBytes += buf.byteLength
@@ -550,19 +665,24 @@ async function nodeHttpFetchWithLookup(
             const err = new Error(
               `${errorPrefix}: response body exceeded maximum size of ${maxResponseBytes} bytes`,
             )
-            res.destroy(err)
-            req.destroy(err)
+            destroyAll(err)
             finish(() => reject(err))
             return
           }
           chunks.push(buf)
         })
         res.on('error', err => {
+          destroyAll(toError(err))
           finish(() => reject(err))
         })
-        res.on('end', () => {
+        for (const d of decoders) {
+          d.on('error', err => {
+            destroyAll(toError(err))
+            finish(() => reject(err))
+          })
+        }
+        outputStream.on('end', () => {
           finish(() => {
-            const status = res.statusCode ?? 200
             // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
             const responseHeaders = new Headers()
             for (let i = 0; i + 1 < res.rawHeaders.length; i += 2) {
@@ -572,8 +692,10 @@ async function nodeHttpFetchWithLookup(
                 responseHeaders.append(name, val)
               }
             }
-            const hasNullBody =
-              method === 'HEAD' || NULL_BODY_STATUSES.has(status)
+            if (decompressed) {
+              responseHeaders.delete('content-encoding')
+              responseHeaders.delete('content-length')
+            }
             const bodyPayload = hasNullBody
               ? null
               : new Uint8Array(Buffer.concat(chunks, totalBytes))

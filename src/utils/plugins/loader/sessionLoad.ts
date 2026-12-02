@@ -120,6 +120,13 @@ function createLoadAllPlugins(): CachedPluginLoaderFn {
       return result
     })()
     state.allPluginsCache.set(undefined, pending)
+    // Never memoize transient rejections indefinitely — evict on rejection so
+    // subsequent callers can recover.
+    void pending.catch(() => {
+      if (state.allPluginsCache.get(undefined) === pending) {
+        state.allPluginsCache.delete(undefined)
+      }
+    })
     return pending
   }
   Object.defineProperty(fn, 'cache', {
@@ -176,6 +183,13 @@ function createLoadAllPluginsCacheOnly(): CachedPluginLoaderFn {
       )
     })()
     state.allPluginsCacheOnlyCache.set(undefined, pending)
+    // Never memoize transient rejections indefinitely — evict on rejection so
+    // subsequent callers can recover.
+    void pending.catch(() => {
+      if (state.allPluginsCacheOnlyCache.get(undefined) === pending) {
+        state.allPluginsCacheOnlyCache.delete(undefined)
+      }
+    })
     return pending
   }
   Object.defineProperty(fn, 'cache', {

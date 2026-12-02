@@ -7,6 +7,7 @@ import { isBuiltinPluginId } from '../../../plugins/builtinPlugins.js'
 import type { AppState } from '../../../state/AppStateStore.js'
 import { createStore } from '../../../state/store.js'
 import { logForDebugging } from '../../debug.js'
+import { isDisklessActive } from '../../disklessGuards.js'
 import { invalidateRender } from '../../render/invalidateAllRenders.js'
 import {
   RootSessionSlot,
@@ -247,7 +248,16 @@ function createSessionFunctionHooksModulesState() {
     configOverlay: new Map<string, ConfigOverlayValue>(),
     settingsOverlay: new Map<string, Map<string, unknown>>(),
     personalPluginEnvWrites: new Map<string, PersonalPluginEnvWrite>(),
+    pluginEnvOverlay: new Map<string, string | undefined>(),
     envIsolationOpen: false,
+    activeProcessSpawns: new Map<
+      string,
+      AsyncGenerator<
+        { stream: 'stdout' | 'stderr'; text: string },
+        { code: number | null; signal: NodeJS.Signals | null },
+        unknown
+      >
+    >(),
     hookedMergeState: slotVal<HookedMergeState>(
       createInitialHookedMergeState(),
     ),
@@ -874,7 +884,41 @@ export function pluginStorePath(plugin: string): string {
   return join(pluginStoreRoot(), pluginStoreFileName(plugin))
 }
 
+export function shouldMutateGlobalProcessEnv(): boolean {
+  // Never mutate process-global process.env inside an isolated multi-host ALS session;
+  // keep writes scoped to fhState().pluginEnvOverlay to prevent cross-tenant leakage.
+  return getActiveSessionFromAls() === undefined
+}
+
+export function isStateOwnerMatch(
+  refPlugin: string,
+  caller: string | undefined,
+): boolean {
+  if (caller === undefined || caller === '') return true
+  if (refPlugin === caller) {
+    // Reject a non-builtin plugin trying to impersonate a loaded builtin plugin's bare name
+    if (
+      !caller.startsWith('builtin:') &&
+      fhState().loadedModules.some(
+        m => m.status !== 'unloaded' && m.name === `builtin:${refPlugin}`,
+      )
+    ) {
+      return false
+    }
+    return true
+  }
+  // Built-in modules run under `builtin:<name>` while declaring state under `<name>`
+  if (
+    caller.startsWith('builtin:') &&
+    caller.slice('builtin:'.length) === refPlugin
+  ) {
+    return true
+  }
+  return false
+}
+
 export function readPluginStoreFile(plugin: string): Record<string, unknown> {
+  if (isDisklessActive()) return {}
   const path = pluginStorePath(plugin)
   try {
     const raw = readFileSync(path, 'utf8')
@@ -896,6 +940,7 @@ export function writePluginStoreFile(
   plugin: string,
   data: Record<string, unknown>,
 ): void {
+  if (isDisklessActive()) return
   const path = pluginStorePath(plugin)
   mkdirSync(dirname(path), { recursive: true })
   writeFileSync(

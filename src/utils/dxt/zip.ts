@@ -147,16 +147,56 @@ function validateCentralDirectoryBeforeStream(zipData: Buffer): void {
     throw new Error('Invalid zip data: missing End of Central Directory')
   }
 
-  const totalEntries = zipData.readUInt16LE(eocd + 10)
-  const cdSize = zipData.readUInt32LE(eocd + 12)
-  const cdOffset = zipData.readUInt32LE(eocd + 16)
-  // ZIP64 sentinel values are validated during streaming decompression below.
+  let totalEntries = zipData.readUInt16LE(eocd + 10)
+  let cdSize = zipData.readUInt32LE(eocd + 12)
+  let cdOffset = zipData.readUInt32LE(eocd + 16)
+  // Validate genuine ZIP64 EOCD locator/record when sentinel values are set;
+  // never blindly skip Central Directory pre-validation on spoofed sentinels.
   if (
     totalEntries === 0xffff ||
     cdSize === 0xffffffff ||
     cdOffset === 0xffffffff
   ) {
-    return
+    const locatorPos = eocd - 20
+    if (locatorPos < 0 || zipData.readUInt32LE(locatorPos) !== 0x07064b50) {
+      throw new Error(
+        'Invalid zip data: ZIP64 sentinel without valid ZIP64 locator',
+      )
+    }
+    const zip64EocdOffsetBig = zipData.readBigUInt64LE(locatorPos + 8)
+    const zip64EocdOffset = Number(zip64EocdOffsetBig)
+    if (
+      !Number.isSafeInteger(zip64EocdOffset) ||
+      zip64EocdOffset < 0 ||
+      zip64EocdOffset + 56 > locatorPos ||
+      zipData.readUInt32LE(zip64EocdOffset) !== 0x06064b50
+    ) {
+      throw new Error(
+        'Invalid zip data: invalid ZIP64 End of Central Directory',
+      )
+    }
+    const zip64EntriesBig = zipData.readBigUInt64LE(zip64EocdOffset + 32)
+    const zip64CdSizeBig = zipData.readBigUInt64LE(zip64EocdOffset + 40)
+    const zip64CdOffsetBig = zipData.readBigUInt64LE(zip64EocdOffset + 48)
+    if (zip64EntriesBig > BigInt(LIMITS.MAX_FILE_COUNT)) {
+      throw new Error(
+        `Zip archive contains too many files (>${LIMITS.MAX_FILE_COUNT})`,
+      )
+    }
+    const zip64Entries = Number(zip64EntriesBig)
+    const zip64CdSize = Number(zip64CdSizeBig)
+    const zip64CdOffset = Number(zip64CdOffsetBig)
+    if (
+      !Number.isSafeInteger(zip64CdSize) ||
+      !Number.isSafeInteger(zip64CdOffset) ||
+      zip64CdSize < 0 ||
+      zip64CdOffset < 0
+    ) {
+      throw new Error('Invalid zip data: ZIP64 central directory out of range')
+    }
+    if (totalEntries === 0xffff) totalEntries = zip64Entries
+    if (cdSize === 0xffffffff) cdSize = zip64CdSize
+    if (cdOffset === 0xffffffff) cdOffset = zip64CdOffset
   }
   if (cdOffset + cdSize > eocd) {
     throw new Error('Invalid zip data: central directory out of bounds')

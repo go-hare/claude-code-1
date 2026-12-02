@@ -19,6 +19,7 @@ import {
   readlink,
   realpath,
   rename,
+  rm,
   stat,
   unlink,
   writeFile,
@@ -1746,6 +1747,102 @@ async function digestPrepareAppendIndex(
   return ok({ index: loaded.value, createdStream: false })
 }
 
+async function reconcileUncommittedDigestTail(
+  layout: DigestStreamLayout,
+  index: DigestIndex,
+  createdStream: boolean,
+): Promise<StorageV5Result<void>> {
+  if (!createdStream && index.indexBytes > 0) {
+    try {
+      const idxStat = await stat(layout.index)
+      if (idxStat.size > index.indexBytes) {
+        const ih = await open(layout.index, fsConstants.O_RDWR)
+        try {
+          await ih.truncate(index.indexBytes)
+        } finally {
+          await ih.close()
+        }
+      }
+    } catch (error) {
+      if (!isENOENT(error)) return err('Failed')
+    }
+  }
+  try {
+    const logStat = await stat(layout.log)
+    if (!logStat.isFile()) return err('Failed')
+    if (logStat.size > index.committedEnd) {
+      const lh = await open(layout.log, fsConstants.O_RDWR)
+      try {
+        await lh.truncate(index.committedEnd)
+      } finally {
+        await lh.close()
+      }
+    }
+  } catch (error) {
+    if (!isENOENT(error)) return err('Failed')
+  }
+  return ok(undefined)
+}
+
+export async function deleteStorageKeyAndSidecar(
+  host: DigestHost,
+  key: Record<string, unknown>,
+  logPath: string,
+): Promise<StorageV5Result<{ existed: boolean }>> {
+  host.scanCountCache.delete(logPath)
+  host.screenedSessionLogs.delete(logPath)
+  const canon = digestStringifyCanonKey(key)
+  if (canon !== undefined) {
+    host.scanFilesCache.delete(canon)
+  }
+  const layout = resolveDigestStreamLayout(host, key, logPath)
+  if (layout) {
+    digestInvalidateIndexCache(host, layout.directory)
+    let hasSidecar = false
+    try {
+      hasSidecar = (await lstat(layout.directory)).isDirectory()
+    } catch (error) {
+      if (!isENOENT(error)) return err('Failed')
+    }
+    if (hasSidecar) {
+      const locked = await withStorageLock(
+        layout.index,
+        async () => {
+          let existed = false
+          try {
+            await unlink(logPath)
+            existed = true
+          } catch (error) {
+            if (!isENOENT(error)) return err('Failed')
+          }
+          await unlink(layout.index).catch(() => undefined)
+          await unlink(layout.marker).catch(() => undefined)
+          return ok({ existed })
+        },
+        {
+          lockfilePath: digestStreamLockPath(layout),
+          parentMode: layout.directoryMode,
+          ifReentrant: () => err('Unavailable'),
+          ifContended: () => err('Unavailable'),
+        },
+      )
+      if (!locked.ok) return locked
+      await rm(layout.directory, { recursive: true, force: true }).catch(
+        () => undefined,
+      )
+      digestInvalidateIndexCache(host, layout.directory)
+      return locked
+    }
+  }
+  try {
+    await unlink(logPath)
+    return ok({ existed: true })
+  } catch (error) {
+    if (isENOENT(error)) return ok({ existed: false })
+    return err('Failed')
+  }
+}
+
 /** densable leftover `Eg` @207388795. */
 export async function digestAppendRecordsLocked(
   host: DigestHost,
@@ -1783,6 +1880,8 @@ export async function digestAppendRecordsLocked(
       const d = await digestPrepareAppendIndex(host, o)
       if (!d.ok) return d
       const { index: c, createdStream: f } = d.value
+      const reconciled = await reconcileUncommittedDigestTail(o, c, f)
+      if (!reconciled.ok) return reconciled
       const g = await prepareDigestWriteBatch(o, c, records)
       if (!g.ok) return g
       if (g.value.fresh.length === 0) {
@@ -2026,6 +2125,64 @@ export async function historyAcquireAppendLock(
   }
 }
 
+async function truncateHandleToLastNewline(
+  handle: FileHandle,
+  size: number,
+): Promise<StorageV5Result<number>> {
+  if (size <= 0) return ok(0)
+  const chunkCap = 65536
+  let pos = size
+  try {
+    while (pos > 0) {
+      const len = Math.min(chunkCap, pos)
+      const offset = pos - len
+      const buf = Buffer.allocUnsafe(len)
+      let totalRead = 0
+      while (totalRead < len) {
+        const { bytesRead } = await handle.read(
+          buf,
+          totalRead,
+          len - totalRead,
+          offset + totalRead,
+        )
+        if (bytesRead === 0) break
+        totalRead += bytesRead
+      }
+      const slice = buf.subarray(0, totalRead)
+      const idx = slice.lastIndexOf(10)
+      if (idx !== -1) {
+        const liveSize = offset + idx + 1
+        if (liveSize < size) {
+          await handle.truncate(liveSize)
+        }
+        return ok(liveSize)
+      }
+      pos = offset
+    }
+    await handle.truncate(0)
+    return ok(0)
+  } catch {
+    return err('Failed')
+  }
+}
+
+async function truncatePathToLastNewline(
+  path: string,
+  size: number,
+): Promise<StorageV5Result<number>> {
+  if (size <= 0) return ok(0)
+  let handle: FileHandle | undefined
+  try {
+    handle = await open(path, fsConstants.O_RDWR)
+    return await truncateHandleToLastNewline(handle, size)
+  } catch (error) {
+    if (isENOENT(error)) return err('NotFound')
+    return err('Failed')
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+}
+
 /** densable leftover `Ru` @207356400. */
 export async function logAppendPackedViaAppendFile(
   layout: DigestStreamLayout,
@@ -2057,6 +2214,14 @@ export async function logAppendPackedViaAppendFile(
     if (!isENOENT(error)) return err('Failed')
     if (opts.ifExists) return err('NotFound')
     absent = true
+  }
+  if (!absent && size > 0) {
+    const trimmed = await truncatePathToLastNewline(layout.log, size)
+    if (!trimmed.ok) return trimmed
+    size = trimmed.value
+    if (opts.ifExists && opts.nonEmpty === true && size === 0) {
+      return err('NotFound')
+    }
   }
   const packed = logPackRecordsBlock(records, absent ? 0 : size)
   const b = await logAppendBytes(
@@ -2248,7 +2413,7 @@ export async function openLogExclusiveAppend(
   }
 > {
   const t =
-    fsConstants.O_WRONLY |
+    (create ? fsConstants.O_WRONLY : fsConstants.O_RDWR) |
     fsConstants.O_APPEND |
     (create ? fsConstants.O_CREAT | fsConstants.O_EXCL : 0)
   try {
@@ -2370,10 +2535,19 @@ export async function createOrAppendExclusiveLog(
     a = await openLogExclusiveAppend(path, false, createMode)
     if (!a.ok) return a
   }
-  const d = await validateOpenedLogAgainstPath(path, a.value, screened)
-  if (d !== undefined) return closeOpenLogAsFailed(a.value)
-  if (singleName && a.value.nlink > 1) return closeOpenLogAsFailed(a.value)
-  return writePackedRecordsToHandle(a.value, records, created)
+  const opened = a.value
+  const d = await validateOpenedLogAgainstPath(path, opened, screened)
+  if (d !== undefined) return closeOpenLogAsFailed(opened)
+  if (singleName && opened.nlink > 1) return closeOpenLogAsFailed(opened)
+  if (!created && opened.size > 0) {
+    const trimmed = await truncateHandleToLastNewline(
+      opened.handle,
+      opened.size,
+    )
+    if (!trimmed.ok) return closeOpenLogAsFailed(opened)
+    opened.size = trimmed.value
+  }
+  return writePackedRecordsToHandle(opened, records, created)
 }
 
 /** densable leftover `Up` @207357548. */
@@ -2424,6 +2598,11 @@ export async function sessionLogAppendExclusive(
     if (f !== undefined) return closeOpenLogAsFailed(c)
   }
   if (opts.singleName === true && c.nlink > 1) return closeOpenLogAsFailed(c)
+  if (c.size > 0) {
+    const trimmed = await truncateHandleToLastNewline(c.handle, c.size)
+    if (!trimmed.ok) return closeOpenLogAsFailed(c)
+    c.size = trimmed.value
+  }
   return writePackedRecordsToHandle(c, records, false)
 }
 
@@ -2520,6 +2699,7 @@ export async function plainLogAppendRecords(
           { ifExists: o, nonEmpty: a, singleName: opts?.singleName === true },
         )
   if (!l.ok) return l
+  host.scanCountCache.delete(layout.log)
   announceRgAppend(host, key, l.value)
   return ok({ acks: l.value.acks })
 }

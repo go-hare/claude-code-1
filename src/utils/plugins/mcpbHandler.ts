@@ -22,6 +22,10 @@ import {
   getPluginDownloadProxyOptions,
   logPluginFetch,
 } from './fetchTelemetry.js'
+import {
+  createSsrfGuardedLookup,
+  isBlockedHostnameOrIp,
+} from '../hooks/ssrfGuard.js'
 import { getPluginsDirectory } from './pluginDirectories.js'
 import {
   loadPluginConfigFromAllowedSources,
@@ -715,8 +719,38 @@ export async function removePluginMcpbCache(
   return result
 }
 
+const MCPB_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024 // 100 MiB hard cap
+const mcpbSsrfLookup = createSsrfGuardedLookup({ allowLoopback: false })
+const MCPB_SENSITIVE_REDIRECT_HEADERS = new Set([
+  'authorization',
+  'x-api-key',
+  'cookie',
+  'proxy-authorization',
+])
+
+function assertSafeMcpbUrl(rawUrl: string): URL {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new Error(`Invalid MCPB URL: ${rawUrl}`)
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(
+      `Refusing non-HTTPS MCPB download URL (${parsed.protocol}): ${rawUrl}`,
+    )
+  }
+  if (isBlockedHostnameOrIp(parsed.hostname, { allowLoopback: false })) {
+    throw new Error(
+      `MCPB download URL blocked by SSRF guard: ${parsed.hostname} is a loopback, private, link-local, or cloud metadata address`,
+    )
+  }
+  return parsed
+}
+
 /**
- * Download MCPB file from URL
+ * Download MCPB file from URL with HTTPS enforcement, SSRF DNS lookup pinning,
+ * cross-origin redirect auth stripping, and streaming byte cap before buffering.
  */
 async function downloadMcpb(
   url: string,
@@ -731,29 +765,133 @@ async function downloadMcpb(
   const started = performance.now()
   let fetchTelemetryFired = false
   try {
+    const initialParsed = assertSafeMcpbUrl(url)
+    let currentOrigin = initialParsed.origin
     const proxyOpts = getPluginDownloadProxyOptions(url)
     const response = await axios.get(url, {
       timeout: 120000, // 2 minute timeout
-      responseType: 'arraybuffer',
+      responseType: 'stream',
       maxRedirects: 5, // Follow redirects (like curl -L)
+      maxContentLength: MCPB_MAX_DOWNLOAD_BYTES,
+      maxBodyLength: MCPB_MAX_DOWNLOAD_BYTES,
       ...(proxyOpts.httpsAgent
         ? {
             httpsAgent: proxyOpts.httpsAgent,
             httpAgent: proxyOpts.httpAgent,
             proxy: proxyOpts.proxy,
           }
-        : {}),
-      onDownloadProgress: progressEvent => {
-        if (progressEvent.total && onProgress) {
-          const percent = Math.round(
-            (progressEvent.loaded / progressEvent.total) * 100,
-          )
-          onProgress(`Downloading... ${percent}%`)
+        : {
+            lookup: mcpbSsrfLookup,
+          }),
+      beforeRedirect: (options: {
+        href?: string
+        protocol?: string
+        hostname?: string
+        host?: string
+        port?: string | number
+        path?: string
+        auth?: unknown
+        headers?: Record<string, unknown>
+      }) => {
+        const formattedHost =
+          options.host ??
+          (options.hostname
+            ? (options.hostname.includes(':') &&
+              !options.hostname.startsWith('[')
+                ? `[${options.hostname}]`
+                : options.hostname) +
+              (options.port !== undefined && options.port !== ''
+                ? `:${String(options.port)}`
+                : '')
+            : '')
+        const nextHref =
+          typeof options.href === 'string' && options.href.length > 0
+            ? options.href
+            : options.protocol && formattedHost
+              ? `${options.protocol}//${formattedHost}${options.path ?? ''}`
+              : ''
+        const nextParsed = assertSafeMcpbUrl(nextHref)
+        if (nextParsed.origin !== currentOrigin) {
+          if (options.headers) {
+            for (const key of Object.keys(options.headers)) {
+              if (MCPB_SENSITIVE_REDIRECT_HEADERS.has(key.toLowerCase())) {
+                delete options.headers[key]
+              }
+            }
+          }
+          if ('auth' in options) {
+            delete options.auth
+          }
         }
+        currentOrigin = nextParsed.origin
       },
     })
 
-    const data = new Uint8Array(response.data)
+    const declaredLen = Number(response.headers?.['content-length'] ?? 0)
+    if (Number.isFinite(declaredLen) && declaredLen > MCPB_MAX_DOWNLOAD_BYTES) {
+      if (
+        response.data &&
+        typeof (response.data as { destroy?: () => void }).destroy ===
+          'function'
+      ) {
+        ;(response.data as { destroy: () => void }).destroy()
+      }
+      throw new Error(
+        `MCPB download exceeds maximum size of ${MCPB_MAX_DOWNLOAD_BYTES} bytes (Content-Length: ${declaredLen})`,
+      )
+    }
+
+    let data: Uint8Array
+    if (
+      response.data instanceof Uint8Array ||
+      response.data instanceof ArrayBuffer
+    ) {
+      const buf =
+        response.data instanceof Uint8Array
+          ? response.data
+          : new Uint8Array(response.data)
+      if (buf.byteLength > MCPB_MAX_DOWNLOAD_BYTES) {
+        throw new Error(
+          `MCPB download exceeds maximum size of ${MCPB_MAX_DOWNLOAD_BYTES} bytes`,
+        )
+      }
+      data = buf
+    } else if (
+      response.data &&
+      typeof (response.data as AsyncIterable<unknown>)[Symbol.asyncIterator] ===
+        'function'
+    ) {
+      const chunks: Buffer[] = []
+      let loaded = 0
+      const stream = response.data as AsyncIterable<Uint8Array | string> & {
+        destroy?: () => void
+      }
+      for await (const chunk of stream) {
+        const buf =
+          typeof chunk === 'string'
+            ? Buffer.from(chunk)
+            : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+        loaded += buf.byteLength
+        if (loaded > MCPB_MAX_DOWNLOAD_BYTES) {
+          stream.destroy?.()
+          throw new Error(
+            `MCPB download exceeds maximum size of ${MCPB_MAX_DOWNLOAD_BYTES} bytes`,
+          )
+        }
+        chunks.push(buf)
+        if (declaredLen > 0 && onProgress) {
+          const percent = Math.min(
+            100,
+            Math.round((loaded / declaredLen) * 100),
+          )
+          onProgress(`Downloading... ${percent}%`)
+        }
+      }
+      data = new Uint8Array(Buffer.concat(chunks, loaded))
+    } else {
+      throw new Error('Unexpected MCPB response body type')
+    }
+
     // Fire telemetry before writeFile — the event measures the network
     // fetch, not disk I/O. A writeFile EACCES would otherwise match
     // classifyFetchError's /permission denied/ → misreport as auth.

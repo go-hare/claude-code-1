@@ -44,6 +44,7 @@ describe('hook spawn fail (densable 2.1.246 #23)', () => {
 
   test('plugin root is substituted on the command before spawn', () => {
     expect(hooksSrc).toContain('${CLAUDE_PLUGIN_ROOT}')
-    expect(hooksSrc).toContain('command = subPluginVars(command)')
+    expect(hooksSrc).toContain('command = subPluginVarsLiteral(command)')
+    expect(hooksSrc).toContain('command = rewriteShellPluginPlaceholders(')
   })
 })

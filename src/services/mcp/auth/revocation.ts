@@ -1,7 +1,7 @@
 import type { FetchLike } from '@modelcontextprotocol/client'
 import { errorMessage } from '../../../utils/errors.js'
 import {
-  isLoopbackAddressOrHostname,
+  isBlockedHostnameOrIp,
   type ssrfGuardedLookup,
 } from '../../../utils/hooks/ssrfGuard.js'
 import { logMCPDebug } from '../../../utils/log.js'
@@ -13,6 +13,7 @@ import {
 import { logEvent } from '../../analytics/index.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../analytics/metadata.js'
 import type { McpHTTPServerConfig, McpSSEServerConfig } from '../types.js'
+import { isLoopbackHttpUrl } from '../xaaIdpLogin.js'
 import { clearServerTokensFromLocalStorage } from './credentialStore.js'
 import {
   getServerKey,
@@ -20,6 +21,7 @@ import {
   type McpOAuthTokenSnapshot,
 } from './errorsAndKeys.js'
 import {
+  assertSafeOAuthEndpointUrl,
   createAuthFetch,
   fetchAuthServerMetadata,
   wrapAuthFetchWithHeaders,
@@ -28,6 +30,7 @@ import {
 export type McpRevocationFetchOptions = {
   fetchFn?: FetchLike
   lookup?: typeof ssrfGuardedLookup
+  allowLoopback?: boolean
 }
 
 const REVOCATION_REQUEST_TIMEOUT_MS = 30_000
@@ -182,12 +185,18 @@ export async function revokeTokensAtServer(
 ): Promise<string | undefined> {
   let failure: string | undefined
   try {
+    const allowLoopback =
+      options?.allowLoopback ?? isLoopbackHttpUrl(serverConfig.url)
     const asUrl =
       tokens.discoveryState?.authorizationServerUrl ?? serverConfig.url
+    assertSafeOAuthEndpointUrl(asUrl, 'authorization_server', {
+      allowLoopback,
+    })
     const authFetch = wrapAuthFetchWithHeaders(
       serverName,
       serverConfig,
-      createAuthFetch(options),
+      createAuthFetch({ ...options, allowLoopback }),
+      { allowLoopback },
     )
     const metadata = await fetchAuthServerMetadata(
       serverName,
@@ -196,6 +205,7 @@ export async function revokeTokensAtServer(
       authFetch,
       undefined,
       serverConfig,
+      { allowLoopback },
     )
     if (!metadata) {
       logMCPDebug(serverName, 'No OAuth metadata found')
@@ -209,15 +219,16 @@ export async function revokeTokensAtServer(
       } else {
         const revocationEndpointStr = String(revocationEndpoint)
         const revocationUrl = new URL(revocationEndpointStr)
-        const asUrlParsed = new URL(asUrl)
         const allowLoopbackHttp =
-          revocationUrl.protocol === 'http:' &&
-          isLoopbackAddressOrHostname(revocationUrl.hostname) &&
-          asUrlParsed.protocol === 'http:' &&
-          isLoopbackAddressOrHostname(asUrlParsed.hostname)
+          allowLoopback && isLoopbackHttpUrl(revocationUrl)
         if (revocationUrl.protocol !== 'https:' && !allowLoopbackHttp) {
           throw new Error(
             `Refusing token revocation to non-HTTPS endpoint: ${revocationUrl.origin}`,
+          )
+        }
+        if (isBlockedHostnameOrIp(revocationUrl.hostname, { allowLoopback })) {
+          throw new Error(
+            `Refusing token revocation to blocked SSRF endpoint: ${revocationUrl.origin}`,
           )
         }
         const authMethods =
@@ -370,6 +381,7 @@ export async function revokeServerTokens(
     preserveStepUpState = false,
     fetchFn,
     lookup,
+    allowLoopback,
   }: { preserveStepUpState?: boolean } & McpRevocationFetchOptions = {},
 ): Promise<RevokeTokensResult> {
   const storage = getSecureStorage()
@@ -412,7 +424,9 @@ export async function revokeServerTokens(
             }
           : {}),
       },
-      fetchFn || lookup ? { fetchFn, lookup } : undefined,
+      fetchFn || lookup || allowLoopback !== undefined
+        ? { fetchFn, lookup, allowLoopback }
+        : undefined,
     )
   } else {
     logMCPDebug(serverName, 'No tokens to revoke')

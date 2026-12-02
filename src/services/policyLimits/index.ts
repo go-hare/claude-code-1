@@ -48,18 +48,23 @@ import {
   PolicyLimitsResponseSchema,
 } from './types.js'
 import {
+  dropLeftoverPolicyHints,
+  hintFromRefusedPolicyBody,
   isPolicyLimitsAllowed,
   isPolicyLimitsEligible,
+  leftoverBuildHipaaStamp,
+  leftoverHipaaEvidence,
+  leftoverPersistHipaaStamp,
   leftoverPolicyLimitsHost,
+  leftoverPolicyLimitsPrincipal,
   policyLimitsFeatureCopy,
+  recordPolicyLimitsSettledWithoutVerdict,
+  verifyDiskPolicyCache,
+  type DiskPolicyCacheVerification,
   type PolicyLimitsFetchOutcome,
 } from '../../utils/policyLimitsCore.js'
 
 export { isPolicyLimitsEligible }
-
-function isNodeError(e: unknown): e is NodeJS.ErrnoException {
-  return e instanceof Error
-}
 
 function stampPolicyLimitsFetchOutcome(e: PolicyLimitsFetchOutcome): void {
   leftoverPolicyLimitsHost().lastFetchOutcome = e
@@ -98,6 +103,29 @@ function getPolicyLimitsHostState(): PolicyLimitsHostState {
   return policyLimitsStateByHost.of(getBootstrapSessionHost())
 }
 
+function resetLeftoverPolicyLimitsSessionState(options?: {
+  resetPrincipalAndEvidence?: boolean
+}): void {
+  const leftoverHost = leftoverPolicyLimitsHost()
+  leftoverHost.sessionCache = null
+  leftoverHost.complianceTaints = []
+  leftoverHost.sessionCoreSkills = null
+  leftoverHost.lastServedCoreSkills = null
+  leftoverHost.sessionFromServerFetch = false
+  leftoverHost.sessionAttributed = false
+  leftoverHost.failOpenVerdict = false
+  leftoverHost.diskAdoptionSuppressed = false
+  leftoverHost.settledWithoutVerdictFor = null
+  leftoverHost.attributedBearerDigest = null
+  leftoverHost.evidenceRereadForBearer = null
+  leftoverHost.lastFetchOutcome = null
+  if (options?.resetPrincipalAndEvidence) {
+    leftoverHost.oauthPrincipalMemo = null
+    leftoverHost.hipaaEvidenceLoaded = false
+  }
+  dropLeftoverPolicyHints()
+}
+
 /**
  * Test-only sync reset. clearPolicyLimitsCache() does file I/O and is too
  * expensive for preload beforeEach; this only clears the host-scoped
@@ -106,13 +134,13 @@ function getPolicyLimitsHostState(): PolicyLimitsHostState {
 export function _resetPolicyLimitsForTesting(): void {
   stopBackgroundPolling()
   const state = policyLimitsStateByHost.peek(getBootstrapSessionHost())
-  if (!state) {
-    return
+  if (state) {
+    state.sessionCache = null
+    state.sessionArtifactCreateNotice = null
+    state.loadingCompletePromise = null
+    state.loadingCompleteResolve = null
   }
-  state.sessionCache = null
-  state.sessionArtifactCreateNotice = null
-  state.loadingCompletePromise = null
-  state.loadingCompleteResolve = null
+  resetLeftoverPolicyLimitsSessionState({ resetPrincipalAndEvidence: true })
 }
 
 export function _setArtifactCreateNoticeForTesting(
@@ -270,11 +298,27 @@ export async function primePolicyLimitsCache(
       safeParseJSON(raw, false),
     )
     if (parsed.success) {
-      const hostState = getPolicyLimitsHostState()
-      hostState.sessionCache = parsed.data.restrictions
-      hostState.sessionArtifactCreateNotice =
-        parsed.data.artifact_create_notice ?? null
-      leftoverPolicyLimitsHost().sessionCache = parsed.data.restrictions
+      const complianceTaints = parsed.data.compliance_taints ?? []
+      const coreSkills = parsed.data.core_skills ?? null
+      const verification = verifyDiskPolicyCache(raw, getCachePath())
+      if (verification.verified) {
+        const hostState = getPolicyLimitsHostState()
+        const leftoverHost = leftoverPolicyLimitsHost()
+        hostState.sessionCache = parsed.data.restrictions
+        hostState.sessionArtifactCreateNotice =
+          parsed.data.artifact_create_notice ?? null
+        leftoverHost.sessionCache = parsed.data.restrictions
+        leftoverHost.complianceTaints = [...complianceTaints]
+        leftoverHost.sessionCoreSkills = coreSkills
+        leftoverHost.sessionFromServerFetch = false
+        leftoverHost.sessionAttributed = true
+        leftoverHost.attributedBearerDigest = verification.bearerDigest
+      } else {
+        hintFromRefusedPolicyBody({
+          restrictions: parsed.data.restrictions,
+          compliance_taints: complianceTaints,
+        })
+      }
     }
   } catch (error) {
     logForDebugging(`Policy limits: prime failed: ${String(error)}`)
@@ -495,8 +539,10 @@ async function fetchPolicyLimits(
       }
     }
 
-    // Handle 404 Not Found - no policy limits exist or feature not enabled.
-    // densable `J()` is unsuccessful 404; still adopt empty restrictions.
+    // Handle 404 Not Found - proxy/gateway is not forwarding /api/claude_code/policy_limits.
+    // Do NOT return `{ success: true, restrictions: {} }`: fail closed so
+    // `onCacheMiss: 'deny'/'hold'` policies remain enforced and
+    // `leftoverPolicyLimitsUie()` surfaces `route_missing` guidance.
     if (response.status === 404) {
       stampPolicyLimitsFetchOutcome({
         success: false,
@@ -504,12 +550,11 @@ async function fetchPolicyLimits(
         errorCode: 'request_failed',
         retrying: false,
       })
-      logForDebugging('Policy limits: No restrictions found (404)')
+      logForDebugging('Policy limits: Endpoint returned 404 (route missing)')
       return {
-        success: true,
-        restrictions: {},
-        artifactCreateNotice: null,
-        etag: undefined,
+        success: false,
+        error: 'Policy limits endpoint returned 404',
+        skipRetry: true,
         httpStatus: 404,
       }
     }
@@ -540,6 +585,8 @@ async function fetchPolicyLimits(
     return {
       success: true,
       restrictions: parsed.data.restrictions,
+      complianceTaints: parsed.data.compliance_taints ?? [],
+      coreSkills: parsed.data.core_skills ?? null,
       artifactCreateNotice: parsed.data.artifact_create_notice ?? null,
       httpStatus: 200,
     }
@@ -578,44 +625,130 @@ async function fetchPolicyLimits(
   }
 }
 
+type LoadedDiskPolicyCache = {
+  payload: PolicyLimitsResponse
+  rawContent: string
+  verification: DiskPolicyCacheVerification
+}
+
 /**
- * Load policy limits payload from cache file
+ * Load policy limits payload from cache file along with companion stamp verification.
  */
 // sync IO: called from sync context (getRestrictionsFromCache -> isPolicyAllowed)
-function loadCachedPolicyLimits(): PolicyLimitsResponse | null {
+function loadCachedPolicyLimitsWithVerification(): LoadedDiskPolicyCache | null {
   try {
-    const content = fsReadFileSync(getCachePath(), 'utf-8')
+    const cachePath = getCachePath()
+    const content = fsReadFileSync(cachePath, 'utf-8')
     const data = safeParseJSON(content, false)
     const parsed = PolicyLimitsResponseSchema().safeParse(data)
     if (!parsed.success) {
       return null
     }
-
-    return parsed.data
+    const verification = verifyDiskPolicyCache(content, cachePath)
+    return {
+      payload: parsed.data,
+      rawContent: content,
+      verification,
+    }
   } catch {
     return null
   }
 }
 
+async function persistStampForSerializedBody(
+  serializedBody: string,
+  complianceTaints: readonly string[],
+): Promise<void> {
+  let principal: ReturnType<typeof leftoverPolicyLimitsPrincipal> = null
+  try {
+    principal = leftoverPolicyLimitsPrincipal()
+  } catch {
+    principal = null
+  }
+  if (!principal) {
+    return
+  }
+  const bodySha = createHash('sha256')
+    .update(serializedBody, 'utf8')
+    .digest('hex')
+  const stamp = leftoverBuildHipaaStamp({
+    principal,
+    bodySha,
+    confirmedAt: Date.now(),
+    bodyTaints: complianceTaints,
+    previous: leftoverHipaaEvidence(),
+  })
+  const persisted = await leftoverPersistHipaaStamp(stamp)
+  if (persisted) {
+    const leftoverHost = leftoverPolicyLimitsHost()
+    leftoverHost.hipaaEvidence = {
+      seen: stamp.hipaa_seen,
+      incomplete: stamp.hipaa_seen_incomplete === true,
+      ruledOut: stamp.hipaa_ruled_out ?? [],
+    }
+    leftoverHost.hipaaEvidenceLoaded = true
+  }
+}
+
+function applyVerifiedCacheToHosts(
+  cached: LoadedDiskPolicyCache & {
+    verification: Extract<DiskPolicyCacheVerification, { verified: true }>
+  },
+  options: { fromServerFetch: boolean; failOpenVerdict: boolean },
+): PolicyLimitsResponse['restrictions'] {
+  const hostState = getPolicyLimitsHostState()
+  const leftoverHost = leftoverPolicyLimitsHost()
+  const complianceTaints = cached.payload.compliance_taints ?? []
+  const coreSkills = cached.payload.core_skills ?? null
+  hostState.sessionCache = cached.payload.restrictions
+  hostState.sessionArtifactCreateNotice =
+    cached.payload.artifact_create_notice ?? null
+  leftoverHost.sessionCache = cached.payload.restrictions
+  leftoverHost.complianceTaints = [...complianceTaints]
+  leftoverHost.sessionCoreSkills = coreSkills
+  if (options.fromServerFetch && coreSkills !== null) {
+    leftoverHost.lastServedCoreSkills = coreSkills
+  }
+  leftoverHost.sessionFromServerFetch = options.fromServerFetch
+  leftoverHost.sessionAttributed = true
+  leftoverHost.failOpenVerdict = options.failOpenVerdict
+  leftoverHost.diskAdoptionSuppressed = false
+  leftoverHost.attributedBearerDigest = cached.verification.bearerDigest
+  if (options.fromServerFetch) {
+    leftoverHost.settledWithoutVerdictFor = null
+    dropLeftoverPolicyHints()
+  }
+  return cached.payload.restrictions
+}
+
 /**
- * Save restrictions (and optional artifact_create_notice) to cache file
+ * Save restrictions (and optional compliance_taints, core_skills,
+ * artifact_create_notice) to cache file, and update companion HIPAA stamp.
  */
 async function saveCachedRestrictions(
   restrictions: PolicyLimitsResponse['restrictions'],
   artifactCreateNotice?: PolicyLimitsResponse['artifact_create_notice'],
+  complianceTaints: readonly string[] = [],
+  coreSkills: unknown[] | null = null,
 ): Promise<void> {
   try {
     const path = getCachePath()
     const data: PolicyLimitsResponse = {
       restrictions,
+      ...(complianceTaints.length > 0
+        ? { compliance_taints: [...complianceTaints] }
+        : {}),
+      ...(coreSkills !== null ? { core_skills: coreSkills } : {}),
       ...(artifactCreateNotice
         ? { artifact_create_notice: artifactCreateNotice }
         : {}),
     }
-    await writeFile(path, jsonStringify(data, null, 2), {
+    const serialized = jsonStringify(data, null, 2)
+    await writeFile(path, serialized, {
       encoding: 'utf-8',
       mode: 0o600,
     })
+    await persistStampForSerializedBody(serialized, complianceTaints)
     logForDebugging(`Policy limits: Saved to ${path}`)
   } catch (error) {
     logForDebugging(
@@ -626,7 +759,8 @@ async function saveCachedRestrictions(
 
 /**
  * Fetch and load policy limits with file caching
- * Fails open - returns null if fetch fails and no cache exists
+ * Fails open for non-critical policies while keeping fail-closed catalog
+ * policies (`onCacheMiss: 'deny'/'hold'`, `onFailOpenVerdict: 'deny'`) enforced.
  */
 async function fetchAndLoadPolicyLimits(): Promise<
   PolicyLimitsResponse['restrictions'] | null
@@ -635,85 +769,123 @@ async function fetchAndLoadPolicyLimits(): Promise<
     return null
   }
 
-  const cachedPayload = loadCachedPolicyLimits()
-  const cachedRestrictions = cachedPayload?.restrictions ?? null
-  const cachedNotice = cachedPayload?.artifact_create_notice ?? null
+  const cached = loadCachedPolicyLimitsWithVerification()
+  const verifiedCached =
+    cached && cached.verification.verified
+      ? (cached as LoadedDiskPolicyCache & {
+          verification: Extract<DiskPolicyCacheVerification, { verified: true }>
+        })
+      : null
+  if (cached && !cached.verification.verified) {
+    hintFromRefusedPolicyBody({
+      restrictions: cached.payload.restrictions,
+      compliance_taints: cached.payload.compliance_taints ?? undefined,
+    })
+  }
 
-  const cachedChecksum = cachedRestrictions
-    ? computeChecksum(cachedRestrictions)
+  const cachedChecksum = verifiedCached
+    ? computeChecksum(verifiedCached.payload.restrictions)
     : undefined
 
   try {
     const result = await fetchWithRetry(cachedChecksum)
     const hostState = getPolicyLimitsHostState()
+    const leftoverHost = leftoverPolicyLimitsHost()
 
     if (!result.success) {
-      if (cachedRestrictions) {
-        logForDebugging('Policy limits: Using stale cache after fetch failure')
-        hostState.sessionCache = cachedRestrictions
-        hostState.sessionArtifactCreateNotice = cachedNotice
-        leftoverPolicyLimitsHost().sessionCache = cachedRestrictions
-        leftoverPolicyLimitsHost().sessionFromServerFetch = false
-        leftoverPolicyLimitsHost().sessionAttributed = true
-        return cachedRestrictions
+      leftoverHost.failOpenVerdict = true
+      if (result.httpStatus === 404) {
+        // HTTP 404 (route missing): never populate sessionCache = {} or delete
+        // the disk cache. Suppress disk adoption so `onCacheMiss: 'deny'/'hold'`
+        // stays fail-closed and `leftoverPolicyLimitsUie()` fires `route_missing`,
+        // while still latching any restrictive cached hints/taints.
+        hostState.sessionCache = null
+        hostState.sessionArtifactCreateNotice = null
+        leftoverHost.sessionCache = null
+        leftoverHost.complianceTaints = []
+        leftoverHost.sessionCoreSkills = null
+        leftoverHost.sessionFromServerFetch = false
+        leftoverHost.sessionAttributed = false
+        leftoverHost.diskAdoptionSuppressed = true
+        if (cached) {
+          hintFromRefusedPolicyBody({
+            restrictions: cached.payload.restrictions,
+            compliance_taints: cached.payload.compliance_taints ?? undefined,
+          })
+        }
+        return null
+      }
+      recordPolicyLimitsSettledWithoutVerdict()
+      if (verifiedCached) {
+        logForDebugging(
+          'Policy limits: Using verified cache after fetch failure',
+        )
+        return applyVerifiedCacheToHosts(verifiedCached, {
+          fromServerFetch: false,
+          failOpenVerdict: true,
+        })
       }
       return null
     }
 
-    // Handle 304 Not Modified
-    if (result.restrictions === null && cachedRestrictions) {
+    // Handle 304 Not Modified (only reachable when verifiedCached was used for ETag)
+    if (result.restrictions === null && verifiedCached) {
       logForDebugging('Policy limits: Cache still valid (304 Not Modified)')
-      hostState.sessionCache = cachedRestrictions
-      hostState.sessionArtifactCreateNotice = cachedNotice
-      leftoverPolicyLimitsHost().sessionCache = cachedRestrictions
-      leftoverPolicyLimitsHost().sessionFromServerFetch = true
-      leftoverPolicyLimitsHost().sessionAttributed = true
-      return cachedRestrictions
+      const restrictions = applyVerifiedCacheToHosts(verifiedCached, {
+        fromServerFetch: true,
+        failOpenVerdict: false,
+      })
+      await persistStampForSerializedBody(
+        verifiedCached.rawContent,
+        verifiedCached.payload.compliance_taints ?? [],
+      )
+      return restrictions
     }
 
-    const newRestrictions = result.restrictions || {}
+    const newRestrictions = result.restrictions ?? {}
     const newNotice = result.artifactCreateNotice ?? null
-    const hasContent =
-      Object.keys(newRestrictions).length > 0 || newNotice !== null
-
-    if (hasContent) {
-      hostState.sessionCache = newRestrictions
-      hostState.sessionArtifactCreateNotice = newNotice
-      leftoverPolicyLimitsHost().sessionCache = newRestrictions
-      leftoverPolicyLimitsHost().sessionFromServerFetch = true
-      leftoverPolicyLimitsHost().sessionAttributed = true
-      await saveCachedRestrictions(newRestrictions, newNotice)
-      logForDebugging('Policy limits: Applied new restrictions successfully')
-      return newRestrictions
-    }
-
-    // Empty restrictions (404 response) - delete cached file if it exists
-    hostState.sessionCache = newRestrictions
-    hostState.sessionArtifactCreateNotice = null
-    leftoverPolicyLimitsHost().sessionCache = newRestrictions
-    leftoverPolicyLimitsHost().sessionFromServerFetch = true
-    leftoverPolicyLimitsHost().sessionAttributed = true
+    const newComplianceTaints = result.complianceTaints ?? []
+    const newCoreSkills = result.coreSkills ?? null
+    let principal: ReturnType<typeof leftoverPolicyLimitsPrincipal> = null
     try {
-      await unlink(getCachePath())
-      logForDebugging('Policy limits: Deleted cached file (404 response)')
-    } catch (e) {
-      if (isNodeError(e) && e.code !== 'ENOENT') {
-        logForDebugging(
-          `Policy limits: Failed to delete cached file - ${e.message}`,
-        )
-      }
+      principal = leftoverPolicyLimitsPrincipal()
+    } catch {
+      principal = null
     }
+
+    hostState.sessionCache = newRestrictions
+    hostState.sessionArtifactCreateNotice = newNotice
+    leftoverHost.sessionCache = newRestrictions
+    leftoverHost.complianceTaints = [...newComplianceTaints]
+    leftoverHost.sessionCoreSkills = newCoreSkills
+    if (newCoreSkills !== null) {
+      leftoverHost.lastServedCoreSkills = newCoreSkills
+    }
+    leftoverHost.sessionFromServerFetch = true
+    leftoverHost.sessionAttributed = true
+    leftoverHost.failOpenVerdict = false
+    leftoverHost.diskAdoptionSuppressed = false
+    leftoverHost.settledWithoutVerdictFor = null
+    leftoverHost.attributedBearerDigest = principal?.bearerDigest ?? null
+    dropLeftoverPolicyHints()
+
+    await saveCachedRestrictions(
+      newRestrictions,
+      newNotice,
+      newComplianceTaints,
+      newCoreSkills,
+    )
+    logForDebugging('Policy limits: Applied new restrictions successfully')
     return newRestrictions
   } catch {
-    if (cachedRestrictions) {
-      logForDebugging('Policy limits: Using stale cache after error')
-      const hostState = getPolicyLimitsHostState()
-      hostState.sessionCache = cachedRestrictions
-      hostState.sessionArtifactCreateNotice = cachedNotice
-      leftoverPolicyLimitsHost().sessionCache = cachedRestrictions
-      leftoverPolicyLimitsHost().sessionFromServerFetch = false
-      leftoverPolicyLimitsHost().sessionAttributed = true
-      return cachedRestrictions
+    leftoverPolicyLimitsHost().failOpenVerdict = true
+    recordPolicyLimitsSettledWithoutVerdict()
+    if (verifiedCached) {
+      logForDebugging('Policy limits: Using verified cache after error')
+      return applyVerifiedCacheToHosts(verifiedCached, {
+        fromServerFetch: false,
+        failOpenVerdict: true,
+      })
     }
     return null
   }
@@ -831,7 +1003,7 @@ export function isRemotePolicyAllowed(policy: string): boolean {
 }
 
 /**
- * Get restrictions synchronously from session cache or file
+ * Get restrictions synchronously from session cache or verified disk cache.
  */
 function getRestrictionsFromCache():
   | PolicyLimitsResponse['restrictions']
@@ -845,20 +1017,30 @@ function getRestrictionsFromCache():
     return hostState.sessionCache
   }
 
-  const leftover = leftoverPolicyLimitsHost().sessionCache
-  if (leftover) {
-    hostState.sessionCache = leftover
-    return leftover
+  const leftoverHost = leftoverPolicyLimitsHost()
+  if (leftoverHost.sessionCache) {
+    hostState.sessionCache = leftoverHost.sessionCache
+    return leftoverHost.sessionCache
   }
 
-  const cachedPayload = loadCachedPolicyLimits()
-  if (cachedPayload) {
-    hostState.sessionCache = cachedPayload.restrictions
-    hostState.sessionArtifactCreateNotice =
-      cachedPayload.artifact_create_notice ?? null
-    leftoverPolicyLimitsHost().sessionCache = cachedPayload.restrictions
-    leftoverPolicyLimitsHost().sessionAttributed = true
-    return cachedPayload.restrictions
+  if (leftoverHost.diskAdoptionSuppressed) {
+    return null
+  }
+
+  const cached = loadCachedPolicyLimitsWithVerification()
+  if (cached) {
+    if (cached.verification.verified) {
+      return applyVerifiedCacheToHosts(
+        cached as LoadedDiskPolicyCache & {
+          verification: Extract<DiskPolicyCacheVerification, { verified: true }>
+        },
+        { fromServerFetch: false, failOpenVerdict: false },
+      )
+    }
+    hintFromRefusedPolicyBody({
+      restrictions: cached.payload.restrictions,
+      compliance_taints: cached.payload.compliance_taints ?? undefined,
+    })
   }
 
   return null
@@ -872,10 +1054,28 @@ function getRestrictionsFromCache():
  */
 export function getArtifactCreateNotice(): string | null {
   getRestrictionsFromCache()
-  return (
+  const inMemory =
     policyLimitsStateByHost.peek(getBootstrapSessionHost())
       ?.sessionArtifactCreateNotice?.text ?? null
-  )
+  if (inMemory !== null) {
+    return inMemory
+  }
+  if (!isPolicyLimitsEligible() || shouldSkipPolicyLimitsForProMaxStartup()) {
+    return null
+  }
+  // Fail-closed for artifact_create_notice: an unstamped/unattributed disk
+  // cache still surfaces an org approval requirement unless its stamp belongs
+  // to a different principal.
+  const disk = loadCachedPolicyLimitsWithVerification()
+  if (
+    disk &&
+    (disk.verification.verified ||
+      disk.verification.reason === 'stamp_absent' ||
+      disk.verification.reason === 'principal_unavailable')
+  ) {
+    return disk.payload.artifact_create_notice?.text ?? null
+  }
+  return null
 }
 
 /**
@@ -933,9 +1133,7 @@ export async function clearPolicyLimitsCache(): Promise<void> {
     hostState.loadingCompletePromise = null
     hostState.loadingCompleteResolve = null
   }
-  leftoverPolicyLimitsHost().sessionCache = null
-  leftoverPolicyLimitsHost().sessionFromServerFetch = false
-  leftoverPolicyLimitsHost().sessionAttributed = false
+  resetLeftoverPolicyLimitsSessionState({ resetPrincipalAndEvidence: true })
 
   try {
     await unlink(getCachePath())

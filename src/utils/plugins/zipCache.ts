@@ -35,19 +35,21 @@ import {
   lstat,
   readdir,
   readFile,
+  realpath,
   rename,
   rm,
   stat,
   writeFile,
 } from 'fs/promises'
 import { tmpdir } from 'os'
-import { basename, dirname, join } from 'path'
+import { basename, dirname, join, resolve, sep } from 'path'
 import { logForDebugging } from '../debug.js'
 import { parseZipModes, unzipFile } from '../dxt/zip.js'
 import { isPluginZipCacheEnvEnabled } from '../residualFinalEnvGates.js'
 import { getFsImplementation } from '../fsOperations.js'
 import { expandTilde } from '../permissions/pathValidation.js'
 import { getBootstrapSession, RootSessionSlot } from '../sessionHost.js'
+import { validatePathWithinBase } from './pathGuard.js'
 import type { MarketplaceSource } from './schemas.js'
 
 /**
@@ -252,7 +254,11 @@ async function collectFilesForZip(
   relativePath: string,
   files: Record<string, ZipEntry>,
   visited: Set<string>,
+  resolvedBaseDir?: string,
 ): Promise<void> {
+  const realBase =
+    resolvedBaseDir ?? (await realpath(baseDir).catch(() => resolve(baseDir)))
+  const realBasePrefix = realBase.endsWith(sep) ? realBase : realBase + sep
   const currentDir = relativePath ? join(baseDir, relativePath) : baseDir
   let entries: string[]
   try {
@@ -304,14 +310,21 @@ async function collectFilesForZip(
       continue
     }
 
-    // Skip symlinked directories (follow symlinked files)
+    // Skip symlinked directories AND any symlink whose target escapes baseDir
     if (fileStat.isSymbolicLink()) {
       try {
-        const targetStat = await stat(fullPath)
+        const realTarget = await realpath(fullPath)
+        if (realTarget !== realBase && !realTarget.startsWith(realBasePrefix)) {
+          logForDebugging(
+            `zipCache: skipping symlink escaping plugin root: ${relPath} -> ${realTarget}`,
+          )
+          continue
+        }
+        const targetStat = await stat(realTarget)
         if (targetStat.isDirectory()) {
           continue
         }
-        // Symlinked file — read its contents below
+        // Symlinked file contained within baseDir — read its contents below
         fileStat = targetStat
       } catch {
         continue // broken symlink
@@ -319,7 +332,7 @@ async function collectFilesForZip(
     }
 
     if (fileStat.isDirectory()) {
-      await collectFilesForZip(baseDir, relPath, files, visited)
+      await collectFilesForZip(baseDir, relPath, files, visited, realBase)
     } else if (fileStat.isFile()) {
       try {
         const content = await readFile(fullPath)
@@ -361,11 +374,12 @@ export async function extractZipToDirectory(
     if (options?.skipEntry?.(relPath)) continue
     // Skip directory entries (trailing slash)
     if (relPath.endsWith('/')) {
-      await getFsImplementation().mkdir(join(targetDir, relPath))
+      const safeDir = validatePathWithinBase(targetDir, relPath)
+      await getFsImplementation().mkdir(safeDir)
       continue
     }
 
-    const fullPath = join(targetDir, relPath)
+    const fullPath = validatePathWithinBase(targetDir, relPath)
     await getFsImplementation().mkdir(dirname(fullPath))
     await writeFile(fullPath, data)
     const mode = modes[relPath]

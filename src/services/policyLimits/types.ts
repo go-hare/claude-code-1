@@ -12,6 +12,8 @@ export const DEFAULT_ARTIFACT_CREATE_NOTICE_TEXT =
 export const PolicyLimitsResponseSchema = lazySchema(() =>
   z.object({
     restrictions: z.record(z.string(), z.object({ allowed: z.boolean() })),
+    compliance_taints: z.array(z.string()).nullish(),
+    core_skills: z.array(z.unknown()).nullish(),
     artifact_create_notice: z
       .object({
         text: z
@@ -40,6 +42,8 @@ export type PolicyLimitsResponse = z.infer<
 export type PolicyLimitsFetchResult = {
   success: boolean
   restrictions?: PolicyLimitsResponse['restrictions'] | null // null means 304 Not Modified (cache is valid)
+  complianceTaints?: string[] | null
+  coreSkills?: unknown[] | null
   artifactCreateNotice?: PolicyLimitsResponse['artifact_create_notice']
   etag?: string
   error?: string

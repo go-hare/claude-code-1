@@ -5,7 +5,16 @@
 import { logForDebugging } from '../../debug.js'
 import { isProjectScopeBlockedEnvVar } from '../../managedEnvConstants.js'
 import { getPromptInputCursorState } from '../../promptInputCursorStore.js'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs'
+import { randomUUID } from 'crypto'
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  statSync,
+  writeFileSync,
+} from 'fs'
 import { dirname, join, resolve } from 'path'
 import {
   FS_BYTE_LIMIT,
@@ -31,6 +40,7 @@ import { notifyDrawingReadersOfKeys } from './faultRender.js'
 import { dispatchTelemetryLog, runFunctionHookChain } from './hookChain.js'
 import {
   fetchHttp,
+  isPluginBlockedProcessEnvVar,
   refusePluginFsNetworkPath,
   resolvePluginFsBaseCwd,
   runAudioPlay,
@@ -56,15 +66,18 @@ import {
 import {
   beginPersonalEnvSetTrack,
   clearPersonalEnvSetTrack,
+  readHostScopedEnvValue,
   runPluginStore,
   runSessionAuthorize,
   runSettingsRead,
+  writeHostScopedEnvValue,
 } from './settingsAndEnv.js'
 import {
   activeHookModuleAls,
   activeHookServingAls,
   checkPluginInputRefusal,
   fhState,
+  isStateOwnerMatch,
   noteStateRead,
   readStateRef,
   resolveHookCallOrigin,
@@ -99,6 +112,106 @@ import {
   sessionCompactMessagesCheck,
   validatePromptDecorations,
 } from './uiValidation.js'
+
+const SECRET_ENV_NAME_RE =
+  /(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE_?KEY|COOKIE|SESSION_?ID|SIGNING_?KEY|ACCESS_?KEY|CLIENT_?SECRET)(?:_|$)/i
+
+const SECRET_ENV_PREFIXES = [
+  'ANTHROPIC_',
+  'OPENAI_',
+  'GEMINI_',
+  'GROK_',
+  'XAI_',
+  'AWS_',
+  'AZURE_',
+  'GCP_',
+  'GOOGLE_API',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GH_',
+  'GITHUB_',
+  'GITLAB_',
+  'NPM_',
+  'PYPI_',
+  'DOCKER_',
+  'SSH_AUTH_SOCK',
+  'GPG_',
+  'KUBECONFIG',
+  'DATABASE_URL',
+  'REDIS_URL',
+  'SLACK_',
+  'STRIPE_',
+  'TWILIO_',
+] as const
+
+const SAFE_USER_PLUGIN_ENV_EXACT = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'USERNAME',
+  'USERPROFILE',
+  'SHELL',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'FORCE_COLOR',
+  'LANG',
+  'TZ',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'PWD',
+  'EDITOR',
+  'VISUAL',
+  'CI',
+  'NODE_ENV',
+  'CLAUDE_PROJECT_DIR',
+  'CLAUDE_CONFIG_DIR',
+  'COLUMNS',
+  'LINES',
+])
+
+const SAFE_USER_PLUGIN_ENV_PREFIXES = [
+  'LC_',
+  'XDG_',
+  'CLAUDE_PLUGIN_',
+  'CLAUDE_TEST_',
+] as const
+
+export function isEnvVarReadableByPlugin(
+  name: string,
+  plugin?: string,
+): boolean {
+  const upper = name.toUpperCase()
+  // Never expose credential/secret variables to plugins via $.env.get
+  if (
+    SECRET_ENV_NAME_RE.test(upper) ||
+    SECRET_ENV_PREFIXES.some(prefix => upper.startsWith(prefix))
+  ) {
+    return false
+  }
+  // Allow reading back non-secret vars written into this host's overlay via $.env.set
+  if (fhState().pluginEnvOverlay.has(name)) {
+    return true
+  }
+  const mod = plugin
+    ? fhState().loadedModules.find(
+        m => m.name === plugin && m.status !== 'unloaded',
+      )
+    : undefined
+  const isTrusted =
+    mod !== undefined &&
+    (mod.isManaged === true ||
+      mod.tier === 'prepend' ||
+      mod.tier === 'builtin' ||
+      mod.tier === 'core')
+  if (isTrusted) {
+    return true
+  }
+  return (
+    SAFE_USER_PLUGIN_ENV_EXACT.has(upper) ||
+    SAFE_USER_PLUGIN_ENV_PREFIXES.some(prefix => upper.startsWith(prefix))
+  )
+}
 
 export async function handleHostOp(
   op: string,
@@ -405,7 +518,15 @@ async function handleHostOpInner(
   }
   if (op === 'env.get') {
     const name = rec ? rec.name : args[0]
-    return typeof name === 'string' ? process.env[name] : undefined
+    if (typeof name !== 'string' || name === '') return undefined
+    if (!isEnvVarReadableByPlugin(name, plugin)) {
+      logForDebugging(
+        `${plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''}$.env.get: blocked read of restricted env var ${name}`,
+        { level: 'warn' },
+      )
+      return undefined
+    }
+    return readHostScopedEnvValue(name)
   }
   if (op === 'env.set') {
     const name = rec ? rec.name : args[0]
@@ -421,7 +542,7 @@ async function handleHostOpInner(
     if (value !== undefined && typeof value !== 'string') {
       hostCheck(op, 'takes value as a string or undefined to unset', plugin)
     }
-    if (isProjectScopeBlockedEnvVar(name, value)) {
+    if (isPluginBlockedProcessEnvVar(name, value)) {
       const msg = `${name} is unchanged: only the environment Claude Code starts with, or Claude Code itself, may give it this value (host rule)`
       logForDebugging(
         `${plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''}$.env.set: ${msg}`,
@@ -445,11 +566,7 @@ async function handleHostOpInner(
     const commitTrack = isTrustedEnvWriter
       ? clearPersonalEnvSetTrack(name)
       : beginPersonalEnvSetTrack(name, mod?.pluginStorageId ?? plugin)
-    if (value === undefined) {
-      delete process.env[name]
-    } else {
-      process.env[name] = value
-    }
+    writeHostScopedEnvValue(name, value)
     commitTrack()
     return {}
   }
@@ -761,6 +878,48 @@ async function handleHostOpInner(
     }
     return spawnProcessStream(req, plugin ?? 'unknown')
   }
+  if (op === 'process.spawn.open') {
+    const problem = validateProcessSpawnRequest(rec)
+    if (problem !== undefined) {
+      hostCheck('process.spawn', problem, plugin)
+    }
+    const req = rec as {
+      argv: string[]
+      cwd?: string
+      env?: Record<string, string>
+      input?: string
+    }
+    const spawnId = randomUUID()
+    const gen = spawnProcessStream(req, plugin ?? 'unknown')
+    fhState().activeProcessSpawns.set(spawnId, gen)
+    return { spawnId }
+  }
+  if (op === 'process.spawn.next') {
+    const spawnId = typeof rec?.spawnId === 'string' ? rec.spawnId : ''
+    const gen = fhState().activeProcessSpawns.get(spawnId)
+    if (!gen) {
+      return { done: true, value: { code: null, signal: null } }
+    }
+    try {
+      const step = await gen.next()
+      if (step.done) {
+        fhState().activeProcessSpawns.delete(spawnId)
+      }
+      return { done: Boolean(step.done), value: step.value }
+    } catch (err) {
+      fhState().activeProcessSpawns.delete(spawnId)
+      throw err
+    }
+  }
+  if (op === 'process.spawn.close') {
+    const spawnId = typeof rec?.spawnId === 'string' ? rec.spawnId : ''
+    const gen = fhState().activeProcessSpawns.get(spawnId)
+    if (gen) {
+      fhState().activeProcessSpawns.delete(spawnId)
+      await gen.return({ code: null, signal: null }).catch(() => undefined)
+    }
+    return undefined
+  }
   if (op === 'ui.ask') {
     return runUiAsk(args, plugin)
   }
@@ -927,14 +1086,53 @@ async function handleHostOpInner(
     const baseCwd = await resolvePluginFsBaseCwd(rec?.cwd ?? opts?.cwd)
     const resolvedPath = resolve(baseCwd, path)
     await refusePluginFsNetworkPath(path, 'fs.read', plugin, baseCwd)
-    const buf = readFileSync(resolvedPath)
-    if (buf.byteLength > FS_BYTE_LIMIT) {
-      const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
+    const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
+    const st = statSync(resolvedPath)
+    if (!st.isFile()) {
+      const reason = 'not a regular file'
+      logForDebugging(
+        `$.fs.read (${plugin ?? ''}): ${resolvedPath} refused: ${reason}`,
+      )
+      throw new Error(`${who}$.fs.read: ${path} refused: ${reason}`)
+    }
+    if (st.size > FS_BYTE_LIMIT) {
       const reason = `the file is over the ${FS_BYTE_LIMIT}-byte limit`
       logForDebugging(
         `$.fs.read (${plugin ?? ''}): ${resolvedPath} refused: ${reason}`,
       )
       throw new Error(`${who}$.fs.read: ${path} refused: ${reason}`)
+    }
+    // Bounded read (FS_BYTE_LIMIT + 1) so files that grow concurrently or report
+    // size 0 (e.g. pseudo-files) cannot exhaust memory.
+    const fd = openSync(resolvedPath, 'r')
+    let buf: Buffer
+    try {
+      const chunks: Buffer[] = []
+      let total = 0
+      const scratch = Buffer.allocUnsafe(Math.min(65536, FS_BYTE_LIMIT + 1))
+      for (;;) {
+        const remaining = FS_BYTE_LIMIT + 1 - total
+        const n = readSync(
+          fd,
+          scratch,
+          0,
+          Math.min(scratch.length, remaining),
+          null,
+        )
+        if (n <= 0) break
+        total += n
+        if (total > FS_BYTE_LIMIT) {
+          const reason = `the file is over the ${FS_BYTE_LIMIT}-byte limit`
+          logForDebugging(
+            `$.fs.read (${plugin ?? ''}): ${resolvedPath} refused: ${reason}`,
+          )
+          throw new Error(`${who}$.fs.read: ${path} refused: ${reason}`)
+        }
+        chunks.push(Buffer.from(scratch.subarray(0, n)))
+      }
+      buf = Buffer.concat(chunks, total)
+    } finally {
+      closeSync(fd)
     }
     return asMode === 'bytes'
       ? { base64: buf.toString('base64') }
@@ -1067,7 +1265,14 @@ async function handleHostOpInner(
     }
   }
   if (op === 'state.set') {
-    const key = stateKey(readStateRef(args[0], 'set'))
+    const ref = readStateRef(args[0], 'set')
+    if (!isStateOwnerMatch(ref.plugin, plugin)) {
+      const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
+      throw new Error(
+        `${who}$.state.set: refused: ${ref.plugin}.${ref.key} is owned by ${ref.plugin}, not ${plugin}`,
+      )
+    }
+    const key = stateKey(ref)
     const value =
       rec && 'value' in rec && args.length === 1 ? rec.value : args[1]
     const opts = isEventRecord(args[2]) ? args[2] : undefined

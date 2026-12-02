@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 import { realpath } from 'fs/promises'
 import ignore from 'ignore'
 import {
@@ -30,12 +31,15 @@ import {
 } from '../utils/argumentSubstitution.js'
 import { logForDebugging } from '../utils/debug.js'
 import { isDisklessActive } from '../utils/disklessGuards.js'
-import { hashContent } from '../utils/hash.js'
 import {
   awaitPendingSkillDownload,
+  emptyHardenedSkillCapabilities,
   hasPendingSkillDownload,
   type PendingSkillDownloadOutcome,
   registerPendingSkillDownload,
+  sanitizeSyncedSkillDescription,
+  sanitizeSyncedSkillText,
+  shouldHardenSkillBody,
 } from './syncedSkillsHarden.js'
 import { isValidSkillName, recordNameNotShown } from '../utils/sanitization.js'
 import { filterCompilableIgnorePatterns } from '../utils/ignorePatterns.js'
@@ -466,6 +470,11 @@ export function parseSkillFrontmatterFields(
 /**
  * Creates a skill command from parsed data
  */
+function computeSkillContentHash(content: string): string {
+  // Deterministic SHA-256 across Bun and Node (replaces Bun.hash vs hashContent format divergence).
+  return createHash('sha256').update(content).digest('hex')
+}
+
 export function createSkillCommand({
   skillName,
   displayName,
@@ -547,46 +556,28 @@ export function createSkillCommand({
   let finalShell = shell
   let finalPaths = paths
   let hardenBody = loadedFrom === 'mcp'
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const harden =
-      require('./syncedSkillsHarden.js') as typeof import('./syncedSkillsHarden.js')
-    if (loadedFrom === 'syncedSkills') {
-      finalDescription = harden.sanitizeSyncedSkillDescription(description)
-      if (whenToUse) {
-        finalWhenToUse = harden.sanitizeSyncedSkillText(whenToUse)
-      }
-      if (argumentHint) {
-        finalArgumentHint = harden.sanitizeSyncedSkillText(argumentHint)
-      }
+  if (loadedFrom === 'syncedSkills') {
+    finalDescription = sanitizeSyncedSkillDescription(description)
+    if (whenToUse) {
+      finalWhenToUse = sanitizeSyncedSkillText(whenToUse)
     }
-    hardenBody = harden.shouldHardenSkillBody(loadedFrom)
-    if (hardenBody) {
-      const wiped = harden.emptyHardenedSkillCapabilities()
-      finalAllowedTools = wiped.allowedTools
-      finalDisallowedTools = wiped.disallowedTools
-      finalHooks = wiped.hooks
-      finalExecutionContext = wiped.executionContext
-      finalBackground = wiped.background
-      finalAgent = wiped.agent
-      finalModel = wiped.model
-      finalEffort = wiped.effort
-      finalShell = wiped.shell
-      finalPaths = wiped.paths
+    if (argumentHint) {
+      finalArgumentHint = sanitizeSyncedSkillText(argumentHint)
     }
-  } catch {
-    if (loadedFrom === 'syncedSkills') {
-      hardenBody = true
-      finalAllowedTools = []
-      finalHooks = undefined
-      finalExecutionContext = undefined
-      finalBackground = undefined
-      finalAgent = undefined
-      finalModel = undefined
-      finalEffort = undefined
-      finalShell = undefined
-      finalPaths = undefined
-    }
+  }
+  hardenBody = shouldHardenSkillBody(loadedFrom)
+  if (hardenBody) {
+    const wiped = emptyHardenedSkillCapabilities()
+    finalAllowedTools = wiped.allowedTools
+    finalDisallowedTools = wiped.disallowedTools
+    finalHooks = wiped.hooks
+    finalExecutionContext = wiped.executionContext
+    finalBackground = wiped.background
+    finalAgent = wiped.agent
+    finalModel = wiped.model
+    finalEffort = wiped.effort
+    finalShell = wiped.shell
+    finalPaths = wiped.paths
   }
 
   // #1781: When CLAUDE_CODE_IGNORE_PERSISTED_TRUST is set (e.g. self-hosted
@@ -625,12 +616,8 @@ export function createSkillCommand({
     effort: finalEffort,
     paths: finalPaths,
     contentLength: markdownContent.length,
-    // densable Xen: contentHash:i??Bun.hash(o).toString(36)
-    contentHash:
-      contentHash ??
-      (typeof Bun !== 'undefined'
-        ? Bun.hash(markdownContent).toString(36)
-        : hashContent(markdownContent)),
+    // densable Xen: deterministic SHA-256 contentHash across Bun and Node
+    contentHash: contentHash ?? computeSkillContentHash(markdownContent),
     isHidden: !userInvocable,
     progressMessage: 'running',
     userFacingName(): string {
@@ -731,9 +718,7 @@ export function createSkillCommand({
       } else {
         // densable: strip shell patterns rather than leaving raw !` in the prompt
         try {
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          const gates =
-            require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
+          const gates = await import('../utils/residualFinalEnvGates.js')
           finalContent = gates.stripSkillShellCommands(finalContent)
         } catch {
           // leave content if gate module unavailable
@@ -847,11 +832,8 @@ async function loadSkillsFromSkillsDir(
           ...parsed,
           skillName,
           markdownContent,
-          // densable disk load: contentHash:Bun.hash(p).toString(36) on full file
-          contentHash:
-            typeof Bun !== 'undefined'
-              ? Bun.hash(content).toString(36)
-              : hashContent(content),
+          // densable disk load: deterministic SHA-256 contentHash across Bun and Node
+          contentHash: computeSkillContentHash(content),
           source,
           baseDir: skillDirPath,
           loadedFrom,
@@ -1174,6 +1156,17 @@ async function loadSkillDirCommandsImpl(cwd: string): Promise<Command[]> {
       ? parseHostSkillCatalog()
       : null
 
+  const policySkillsDisabled = await (async () => {
+    try {
+      const { isPolicySkillsDisabled } = await import(
+        '../utils/residualFinalEnvGates.js'
+      )
+      return isPolicySkillsDisabled()
+    } catch {
+      return isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_POLICY_SKILLS)
+    }
+  })()
+
   const [
     managedSkills,
     userSkills,
@@ -1183,16 +1176,7 @@ async function loadSkillDirCommandsImpl(cwd: string): Promise<Command[]> {
     legacyCommands,
     extensionRootLegacyCommands,
   ] = await Promise.all([
-    (() => {
-      try {
-        const { isPolicySkillsDisabled } =
-          // eslint-disable-next-line @typescript-eslint/no-require-imports
-          require('../utils/residualFinalEnvGates.js') as typeof import('../utils/residualFinalEnvGates.js')
-        return isPolicySkillsDisabled()
-      } catch {
-        return isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_POLICY_SKILLS)
-      }
-    })()
+    policySkillsDisabled
       ? Promise.resolve([])
       : loadSkillsFromSkillsDir(managedSkillsDir, 'policySettings'),
     isSettingSourceEnabled('userSettings') && !skillsLocked

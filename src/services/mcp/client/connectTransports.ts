@@ -1,5 +1,6 @@
 import { feature } from 'bun:bundle'
 import {
+  createFetchWithInit,
   SSEClientTransport,
   type SSEClientTransportOptions,
   StreamableHTTPClientTransport,
@@ -49,12 +50,15 @@ import {
   type FirstPartyBearerBag,
 } from '../mcpFirstPartyAutoAuth.js'
 import type { McpStdioServerConfig, ScopedMcpServerConfig } from '../types.js'
+import { createSsrfGuardedLookup } from '../../../utils/hooks/ssrfGuard.js'
 import {
   createClaudeAiProxyFetch,
   createNodeWsClient,
+  getMcpServerSsrfPolicy,
   MCP_REQUEST_TIMEOUT_MS,
   resolveRemoteConnectAuth,
   wrapFetchWithTimeout,
+  wrapMcpTransportFetchWithSsrfGuard,
   wrapRemoteMcpFetch,
   type WsClientLike,
 } from '../connectionHelpers.js'
@@ -118,6 +122,10 @@ export async function buildInitialMcpTransport(
       : undefined
 
     // Use the auth provider with SSEClientTransport
+    const combinedHeaderKeys = Object.keys(combinedHeaders)
+    const manualRedirectOnly =
+      isMcpCcrProxyServerConfig(serverRef) ||
+      isFirstPartyAnthropicMcpUrl(serverRef.url)
     const transportOptions: SSEClientTransportOptions = {
       ...(authProvider
         ? { authProvider, skipIssuerMetadataValidation: true }
@@ -125,10 +133,14 @@ export async function buildInitialMcpTransport(
       // Use fresh timeout per request to avoid stale AbortSignal bug.
       // Step-up detection wraps innermost so the 403 is seen before the
       // SDK's handler calls auth() → tokens().
-      fetch: wrapRemoteMcpFetch(authProvider, firstPartyBag, serverRef),
+      fetch: wrapRemoteMcpFetch(
+        authProvider,
+        firstPartyBag,
+        serverRef,
+        combinedHeaderKeys,
+      ),
       requestInit: {
-        ...((isMcpCcrProxyServerConfig(serverRef) ||
-          isFirstPartyAnthropicMcpUrl(serverRef.url)) && {
+        ...(manualRedirectOnly && {
           redirect: 'manual' as const,
         }),
         headers: {
@@ -143,6 +155,11 @@ export async function buildInitialMcpTransport(
     // to receive server-sent events), so applying a 60-second timeout would kill it.
     // The timeout is only meant for individual API requests (POST, auth refresh), not
     // the persistent SSE stream.
+    const guardedSseBaseFetch = wrapMcpTransportFetchWithSsrfGuard(
+      createFetchWithInit(),
+      serverRef,
+      combinedHeaderKeys,
+    )
     const sseEventSourceFetch: FetchLike = async (url, init) => {
       // Get auth headers from the auth provider
       const authHeaders: Record<string, string> = {}
@@ -152,10 +169,13 @@ export async function buildInitialMcpTransport(
       }
 
       const proxyOptions = getProxyFetchOptions()
-      // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-      return fetch(url, {
+      return guardedSseBaseFetch(url, {
         ...init,
         ...proxyOptions,
+        ...(manualRedirectOnly &&
+          init?.redirect === undefined && {
+            redirect: 'manual' as const,
+          }),
         headers: {
           'User-Agent': getMCPUserAgent(),
           ...authHeaders,
@@ -211,20 +231,31 @@ export async function buildInitialMcpTransport(
       }),
     }
 
+    const wsSsrfPolicy = getMcpServerSsrfPolicy(serverRef)
+    const wsProxyUrl = getWebSocketProxyUrl(serverRef.url)
     let wsClient: WsClientLike
-    if (typeof Bun !== 'undefined') {
+    if (typeof Bun !== 'undefined' && !wsSsrfPolicy) {
       // Bun's WebSocket supports headers/proxy/tls options but the DOM typings don't
       // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
       wsClient = new globalThis.WebSocket(serverRef.url, {
         protocols: ['mcp'],
         headers: wsHeaders,
-        proxy: getWebSocketProxyUrl(serverRef.url),
+        proxy: wsProxyUrl,
         tls: tlsOptions || undefined,
       } as unknown as string[])
     } else {
       wsClient = await createNodeWsClient(serverRef.url, {
         headers: wsHeaders,
         agent: getWebSocketProxyAgent(serverRef.url),
+        ...(wsSsrfPolicy && !wsProxyUrl
+          ? {
+              lookup: createSsrfGuardedLookup(
+                { allowLoopback: wsSsrfPolicy.allowLoopback },
+                wsSsrfPolicy.lookup,
+              ),
+              followRedirects: false,
+            }
+          : {}),
         ...(tlsOptions || {}),
       })
     }
@@ -257,20 +288,31 @@ export async function buildInitialMcpTransport(
       })}`,
     )
 
+    const wsSsrfPolicy = getMcpServerSsrfPolicy(serverRef)
+    const wsProxyUrl = getWebSocketProxyUrl(serverRef.url)
     let wsClient: WsClientLike
-    if (typeof Bun !== 'undefined') {
+    if (typeof Bun !== 'undefined' && !wsSsrfPolicy) {
       // Bun's WebSocket supports headers/proxy/tls options but the DOM typings don't
       // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
       wsClient = new globalThis.WebSocket(serverRef.url, {
         protocols: ['mcp'],
         headers: wsHeaders,
-        proxy: getWebSocketProxyUrl(serverRef.url),
+        proxy: wsProxyUrl,
         tls: tlsOptions || undefined,
       } as unknown as string[])
     } else {
       wsClient = await createNodeWsClient(serverRef.url, {
         headers: wsHeaders,
         agent: getWebSocketProxyAgent(serverRef.url),
+        ...(wsSsrfPolicy && !wsProxyUrl
+          ? {
+              lookup: createSsrfGuardedLookup(
+                { allowLoopback: wsSsrfPolicy.allowLoopback },
+                wsSsrfPolicy.lookup,
+              ),
+              followRedirects: false,
+            }
+          : {}),
         ...(tlsOptions || {}),
       })
     }
@@ -336,7 +378,12 @@ export async function buildInitialMcpTransport(
     )
 
     const httpBaseFetch = wrapFetchWithResponseLimit(
-      wrapRemoteMcpFetch(authProvider, firstPartyBag, serverRef),
+      wrapRemoteMcpFetch(
+        authProvider,
+        firstPartyBag,
+        serverRef,
+        Object.keys(combinedHeaders),
+      ),
     )
     const allowLegacySse = shouldApplyLegacyHttpSseGet401Guard({
       isCcrProxy: isMcpCcrProxyServerConfig(serverRef),
@@ -621,7 +668,12 @@ export async function recreateMcpTransportForPinnedLegacy(
     const proxyOptions = getProxyFetchOptions()
     const httpFetch = wrapFetchWithResponseLimit(
       wrapLegacyHttpSseGet401Guard(
-        wrapRemoteMcpFetch(authProvider, firstPartyBag, serverRef),
+        wrapRemoteMcpFetch(
+          authProvider,
+          firstPartyBag,
+          serverRef,
+          Object.keys(combinedHeaders),
+        ),
         shouldApplyLegacyHttpSseGet401Guard({
           isCcrProxy: isMcpCcrProxyServerConfig(serverRef),
           isFirstPartyAnthropicMcp: isFirstPartyAnthropicMcpUrl(serverRef.url),

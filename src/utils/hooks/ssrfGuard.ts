@@ -195,6 +195,8 @@ function isBlockedV4Octets(
   if (a === 172 && b >= 16 && b <= 31) return true
   // 192.168.0.0/16 — RFC 1918 private
   if (a === 192 && b === 168) return true
+  // 198.18.0.0/15 — RFC 2544 benchmarking / network interconnect testing
+  if (a === 198 && (b === 18 || b === 19)) return true
   // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, 255.255.255.255 broadcast
   if (a >= 224) return true
   return false
@@ -221,6 +223,17 @@ function isBlockedV6Groups(
   // IPv4-mapped (::ffff:0:0/96)
   const isIpv4Mapped =
     g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff
+  // IPv4-translated (::ffff:0:0:0/96, RFC 2765 SIIT) — non-globally-routable
+  if (
+    g0 === 0 &&
+    g1 === 0 &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0xffff &&
+    g5 === 0
+  ) {
+    return true
+  }
   // IPv4-compatible (::/96, deprecated RFC 4291)
   const isIpv4Compatible = allZeroPrefix6
   // NAT64 well-known prefix (64:ff9b::/96, RFC 6052)
@@ -244,6 +257,11 @@ function isBlockedV6Groups(
       g7 & 0xff,
       allowLoopback,
     )
+  }
+
+  // Teredo tunneling (2001:0000::/32, RFC 4380) — embeds obfuscated IPv4
+  if (g0 === 0x2001 && g1 === 0x0000) {
+    return true
   }
 
   // 6to4 (2002::/16) — embeds IPv4 in g1:g2
@@ -343,16 +361,23 @@ export function isLoopbackAddressOrHostname(hostname: string): boolean {
   const v6 = expandIPv6Groups(normalized)
   if (v6) {
     const [g0, g1, g2, g3, g4, g5, g6, g7] = v6
-    return (
-      g0 === 0 &&
-      g1 === 0 &&
+    const allZeroPrefix6 =
+      g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0
+    if (allZeroPrefix6 && g6 === 0 && g7 === 1) {
+      return true
+    }
+    const isIpv4Mapped =
+      g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff
+    const isNat64WellKnown =
+      g0 === 0x0064 &&
+      g1 === 0xff9b &&
       g2 === 0 &&
       g3 === 0 &&
       g4 === 0 &&
-      g5 === 0 &&
-      g6 === 0 &&
-      g7 === 1
-    )
+      g5 === 0
+    if (isIpv4Mapped || allZeroPrefix6 || isNat64WellKnown) {
+      return ((g6 >> 8) & 0xff) === 127
+    }
   }
   return false
 }
@@ -411,9 +436,10 @@ function ssrfError(
  */
 export function createSsrfGuardedLookup(
   policy: SsrfPolicy = {},
+  dnsLookupOverride?: SsrfDnsLookupFn,
 ): (
   hostname: string,
-  options: object,
+  options: object | number,
   callback: (
     err: Error | null,
     address: AxiosLookupAddress | AxiosLookupAddress[],
@@ -423,7 +449,14 @@ export function createSsrfGuardedLookup(
   const allowLoopback = policy.allowLoopback ?? true
 
   return function guardedLookup(hostname, options, callback): void {
-    const wantsAll = 'all' in options && options.all === true
+    const optsObj =
+      options && typeof options === 'object'
+        ? (options as { all?: unknown; family?: unknown })
+        : undefined
+    const wantsAll = optsObj?.all === true
+    const rawFamily = typeof options === 'number' ? options : optsObj?.family
+    const requestedFamily: 4 | 6 | undefined =
+      rawFamily === 4 || rawFamily === 6 ? rawFamily : undefined
     const normalized = normalizeIpLiteral(hostname)
 
     if (isBlockedHostnameOrIp(hostname, policy)) {
@@ -433,7 +466,17 @@ export function createSsrfGuardedLookup(
 
     const ipVersion = isIP(normalized)
     if (ipVersion !== 0) {
-      const family = ipVersion === 6 ? 6 : 4
+      const family: AddressFamily = ipVersion === 6 ? 6 : 4
+      if (requestedFamily !== undefined && family !== requestedFamily) {
+        callback(
+          Object.assign(new Error(`ENOTFOUND ${hostname}`), {
+            code: 'ENOTFOUND',
+            hostname,
+          }),
+          '',
+        )
+        return
+      }
       if (wantsAll) {
         callback(null, [{ address: normalized, family }])
       } else {
@@ -442,12 +485,16 @@ export function createSsrfGuardedLookup(
       return
     }
 
-    dnsLookup(hostname, { all: true }, (err, addresses) => {
+    const finishLookup = (
+      err: Error | null,
+      addresses: Array<{ address: string; family?: number }>,
+    ): void => {
       if (err) {
         callback(err, '')
         return
       }
 
+      // Validate ALL resolved addresses against SSRF before family filtering
       for (const { address } of addresses) {
         if (isBlockedAddress(address, policy)) {
           callback(ssrfError(hostname, address, allowLoopback), '')
@@ -455,7 +502,12 @@ export function createSsrfGuardedLookup(
         }
       }
 
-      const first = addresses[0]
+      const matched =
+        requestedFamily !== undefined
+          ? addresses.filter(a => (a.family === 6 ? 6 : 4) === requestedFamily)
+          : addresses
+
+      const first = matched[0]
       if (!first) {
         callback(
           Object.assign(new Error(`ENOTFOUND ${hostname}`), {
@@ -467,11 +519,11 @@ export function createSsrfGuardedLookup(
         return
       }
 
-      const family = first.family === 6 ? 6 : 4
+      const family: AddressFamily = first.family === 6 ? 6 : 4
       if (wantsAll) {
         callback(
           null,
-          addresses.map(a => ({
+          matched.map(a => ({
             address: a.address,
             family: a.family === 6 ? 6 : 4,
           })),
@@ -479,6 +531,19 @@ export function createSsrfGuardedLookup(
       } else {
         callback(null, first.address, family)
       }
+    }
+
+    if (dnsLookupOverride) {
+      void dnsLookupOverride(hostname).then(
+        addresses => finishLookup(null, addresses),
+        err =>
+          finishLookup(err instanceof Error ? err : new Error(String(err)), []),
+      )
+      return
+    }
+
+    dnsLookup(hostname, { all: true }, (err, addresses) => {
+      finishLookup(err, addresses ?? [])
     })
   }
 }

@@ -166,25 +166,38 @@ export function startHookProgressInterval(params: {
   if (!shouldEmitForState(hostState, params.hookEvent)) return () => {}
 
   let lastEmittedOutput = ''
+  let stopped = false
   const interval = setInterval(() => {
-    void params.getOutput().then(({ stdout, stderr, output }) => {
-      if (output === lastEmittedOutput) return
-      lastEmittedOutput = output
-      if (!shouldEmitForState(hostState, params.hookEvent)) return
-      emitToState(hostState, {
-        type: 'progress',
-        hookId: params.hookId,
-        hookName: params.hookName,
-        hookEvent: params.hookEvent,
-        stdout,
-        stderr,
-        output,
+    if (stopped) return
+    void params
+      .getOutput()
+      .then(({ stdout, stderr, output }) => {
+        if (stopped) return
+        if (output === lastEmittedOutput) return
+        lastEmittedOutput = output
+        if (!shouldEmitForState(hostState, params.hookEvent)) return
+        emitToState(hostState, {
+          type: 'progress',
+          hookId: params.hookId,
+          hookName: params.hookName,
+          hookEvent: params.hookEvent,
+          stdout,
+          stderr,
+          output,
+        })
       })
-    })
+      .catch(err => {
+        logForDebugging(
+          `Hook progress poll failed (${params.hookName}): ${err instanceof Error ? err.message : String(err)}`,
+        )
+      })
   }, params.intervalMs ?? 1000)
   interval.unref()
 
-  return () => clearInterval(interval)
+  return () => {
+    stopped = true
+    clearInterval(interval)
+  }
 }
 
 export function emitHookResponse(data: {

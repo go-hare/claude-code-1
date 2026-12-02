@@ -423,6 +423,12 @@ export async function refreshOAuthToken(
       scopes,
       subscriptionType:
         profileInfo?.subscriptionType ?? existing?.subscriptionType ?? null,
+      subscriptionTypeSource: profileInfo
+        ? 'profile'
+        : existing?.subscriptionTypeSource,
+      subscriptionTypeVerifiedAt: profileInfo
+        ? Date.now()
+        : existing?.subscriptionTypeVerifiedAt,
       rateLimitTier:
         profileInfo?.rateLimitTier ?? existing?.rateLimitTier ?? null,
       profile: profileInfo?.rawProfile,

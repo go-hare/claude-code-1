@@ -5,6 +5,7 @@ import { z } from 'zod/v4'
 import { getSessionId } from '../bootstrap/state.js'
 import { uniq } from './array.js'
 import { logForDebugging } from './debug.js'
+import { isDisklessActive } from './disklessGuards.js'
 import {
   getClaudeConfigHomeDir,
   getTeamsDir,
@@ -25,11 +26,18 @@ import { getTeammateContext } from './teammateContext.js'
  * concurrent hosts in the same process never collide on `leaderTeamName`,
  * `sessionTaskListId`, `ownTaskListId`, or update subscribers.
  */
+type InMemoryTaskList = {
+  tasks: Map<string, Task>
+  highWaterMark: number
+}
+
 type HostTaskListState = {
   leaderTeamName: string | undefined
   sessionTaskListId: string | undefined
   ownTaskListId: string | undefined
   tasksUpdated: ReturnType<typeof createSignal>
+  memoryLists: Map<string, InMemoryTaskList>
+  memorySessionPointers: Map<string, string>
 }
 
 const taskListStateByHost = new WeakMap<object, HostTaskListState>()
@@ -43,10 +51,43 @@ function getHostTaskListState(): HostTaskListState {
       sessionTaskListId: undefined,
       ownTaskListId: undefined,
       tasksUpdated: createSignal(),
+      memoryLists: new Map(),
+      memorySessionPointers: new Map(),
     }
     taskListStateByHost.set(host, state)
   }
   return state
+}
+
+function getMemoryTaskList(taskListId: string): InMemoryTaskList {
+  const state = getHostTaskListState()
+  const key = sanitizePathComponent(taskListId)
+  let list = state.memoryLists.get(key)
+  if (!list) {
+    list = { tasks: new Map(), highWaterMark: 0 }
+    state.memoryLists.set(key, list)
+  }
+  return list
+}
+
+function cloneTaskRecord(task: Task): Task {
+  return {
+    ...task,
+    blocks: [...task.blocks],
+    blockedBy: [...task.blockedBy],
+    ...(task.metadata !== undefined ? { metadata: { ...task.metadata } } : {}),
+  }
+}
+
+function highestMemoryTaskId(list: InMemoryTaskList): number {
+  let highest = list.highWaterMark
+  for (const id of list.tasks.keys()) {
+    const parsed = parseInt(id, 10)
+    if (!isNaN(parsed) && parsed > highest) {
+      highest = parsed
+    }
+  }
+  return highest
 }
 
 /**
@@ -116,16 +157,20 @@ export function getOwnTaskListId(
 
 export function resetTaskListState(): void {
   const state = getHostTaskListState()
-  if (
-    state.leaderTeamName === undefined &&
-    state.sessionTaskListId === undefined &&
-    state.ownTaskListId === undefined
-  ) {
+  const hadIds =
+    state.leaderTeamName !== undefined ||
+    state.sessionTaskListId !== undefined ||
+    state.ownTaskListId !== undefined
+  const hadMem =
+    state.memoryLists.size > 0 || state.memorySessionPointers.size > 0
+  if (!hadIds && !hadMem) {
     return
   }
   state.leaderTeamName = undefined
   state.sessionTaskListId = undefined
   state.ownTaskListId = undefined
+  state.memoryLists.clear()
+  state.memorySessionPointers.clear()
   notifyTasksUpdated()
 }
 
@@ -156,6 +201,10 @@ export async function noteSessionTaskListAfterClear(
   const listId = state.sessionTaskListId ?? state.leaderTeamName
   if (!listId || process.env.CLAUDE_CODE_TASK_LIST_ID) return
   if (!VALID_SESSION_TASK_LIST_ID_RE.test(listId)) return
+  if (isDisklessActive()) {
+    state.memorySessionPointers.set(sessionTeamKeyForTasks(sessionId), listId)
+    return
+  }
   try {
     const dir = getTasksDir(sessionTeamKeyForTasks(sessionId))
     const parent = dirname(dir)
@@ -194,6 +243,13 @@ export async function persistSessionTaskListId(
   const activeListId = state.sessionTaskListId ?? state.leaderTeamName
   if (!activeListId || process.env.CLAUDE_CODE_TASK_LIST_ID) return
   if (!VALID_SESSION_TASK_LIST_ID_RE.test(activeListId)) return
+  if (isDisklessActive()) {
+    state.memorySessionPointers.set(
+      sessionTeamKeyForTasks(sessionId),
+      activeListId,
+    )
+    return
+  }
   try {
     const teamTasksDir = getTasksDir(sessionTeamKeyForTasks(sessionId))
     await mkdir(teamTasksDir, { recursive: true })
@@ -219,6 +275,16 @@ export async function restoreSessionTaskListId(
 ): Promise<string | undefined> {
   if (process.env.CLAUDE_CODE_TASK_LIST_ID) {
     return process.env.CLAUDE_CODE_TASK_LIST_ID
+  }
+  if (isDisklessActive()) {
+    const saved = getHostTaskListState().memorySessionPointers.get(
+      sessionTeamKeyForTasks(sessionId),
+    )
+    if (saved && VALID_SESSION_TASK_LIST_ID_RE.test(saved)) {
+      setSessionTaskListId(saved, { persist: false })
+      return saved
+    }
+    return undefined
   }
   const teamTasksDir = getTasksDir(sessionTeamKeyForTasks(sessionId))
   for (const filename of [SESSION_LIST_FILE, SESSION_TASK_LIST_FILE]) {
@@ -522,6 +588,13 @@ export function isTodoWriteToolEnabled(): boolean {
  * Uses file locking to prevent race conditions when multiple Claudes run in parallel.
  */
 export async function resetTaskList(taskListId: string): Promise<void> {
+  if (isDisklessActive()) {
+    const list = getMemoryTaskList(taskListId)
+    list.highWaterMark = highestMemoryTaskId(list)
+    list.tasks.clear()
+    notifyTasksUpdated()
+    return
+  }
   const dir = getTasksDir(taskListId)
   const lockPath = await ensureTaskListLockFile(taskListId)
 
@@ -614,6 +687,9 @@ export function getTaskPath(taskListId: string, taskId: string): string {
 }
 
 export async function ensureTasksDir(taskListId: string): Promise<void> {
+  if (isDisklessActive()) {
+    return
+  }
   const dir = getTasksDir(taskListId)
   try {
     await mkdir(dir, { recursive: true })
@@ -668,6 +744,18 @@ export async function createTask(
   taskListId: string,
   taskData: Omit<Task, 'id'>,
 ): Promise<string> {
+  if (isDisklessActive()) {
+    const list = getMemoryTaskList(taskListId)
+    const nextNum = highestMemoryTaskId(list) + 1
+    const id = String(nextNum)
+    list.highWaterMark = Math.max(list.highWaterMark, nextNum)
+    list.tasks.set(
+      sanitizePathComponent(id),
+      cloneTaskRecord({ id, ...taskData }),
+    )
+    notifyTasksUpdated()
+    return id
+  }
   const lockPath = await ensureTaskListLockFile(taskListId)
 
   let release: (() => Promise<void>) | undefined
@@ -694,6 +782,14 @@ export async function getTask(
   taskListId: string,
   taskId: string,
 ): Promise<Task | null> {
+  if (isDisklessActive()) {
+    const existing = getMemoryTaskList(taskListId).tasks.get(
+      sanitizePathComponent(taskId),
+    )
+    if (!existing) return null
+    const parsed = TaskSchema().safeParse(cloneTaskRecord(existing))
+    return parsed.success ? parsed.data : null
+  }
   const path = getTaskPath(taskListId, taskId)
   try {
     const content = await readFile(path, 'utf-8')
@@ -744,6 +840,14 @@ async function updateTaskUnsafe(
     return null
   }
   const updated: Task = { ...existing, ...updates, id: taskId }
+  if (isDisklessActive()) {
+    getMemoryTaskList(taskListId).tasks.set(
+      sanitizePathComponent(taskId),
+      cloneTaskRecord(updated),
+    )
+    notifyTasksUpdated()
+    return cloneTaskRecord(updated)
+  }
   const path = getTaskPath(taskListId, taskId)
   await writeFile(path, jsonStringify(updated, null, 2))
   notifyTasksUpdated()
@@ -755,6 +859,9 @@ export async function updateTask(
   taskId: string,
   updates: Partial<Omit<Task, 'id'>>,
 ): Promise<Task | null> {
+  if (isDisklessActive()) {
+    return updateTaskUnsafe(taskListId, taskId, updates)
+  }
   const path = getTaskPath(taskListId, taskId)
 
   // Check existence before locking — proper-lockfile throws if the
@@ -777,6 +884,32 @@ export async function deleteTask(
   taskListId: string,
   taskId: string,
 ): Promise<boolean> {
+  if (isDisklessActive()) {
+    const list = getMemoryTaskList(taskListId)
+    const numericId = parseInt(taskId, 10)
+    if (!isNaN(numericId) && numericId > list.highWaterMark) {
+      list.highWaterMark = numericId
+    }
+    if (!list.tasks.delete(sanitizePathComponent(taskId))) {
+      return false
+    }
+    for (const [key, task] of list.tasks.entries()) {
+      const newBlocks = task.blocks.filter(id => id !== taskId)
+      const newBlockedBy = task.blockedBy.filter(id => id !== taskId)
+      if (
+        newBlocks.length !== task.blocks.length ||
+        newBlockedBy.length !== task.blockedBy.length
+      ) {
+        list.tasks.set(key, {
+          ...task,
+          blocks: newBlocks,
+          blockedBy: newBlockedBy,
+        })
+      }
+    }
+    notifyTasksUpdated()
+    return true
+  }
   const path = getTaskPath(taskListId, taskId)
 
   try {
@@ -824,6 +957,15 @@ export async function deleteTask(
 }
 
 export async function listTasks(taskListId: string): Promise<Task[]> {
+  if (isDisklessActive()) {
+    const list = getMemoryTaskList(taskListId)
+    const out: Task[] = []
+    for (const id of list.tasks.keys()) {
+      const task = await getTask(taskListId, id)
+      if (task) out.push(task)
+    }
+    return out
+  }
   const dir = getTasksDir(taskListId)
   let files: string[]
   try {
@@ -932,6 +1074,48 @@ export async function claimTask(
   claimantAgentId: string,
   options: ClaimTaskOptions = {},
 ): Promise<ClaimTaskResult> {
+  if (isDisklessActive()) {
+    const allTasks = await listTasks(taskListId)
+    const task = allTasks.find(t => t.id === taskId)
+    if (!task) {
+      return { success: false, reason: 'task_not_found' }
+    }
+    if (task.owner && task.owner !== claimantAgentId) {
+      return { success: false, reason: 'already_claimed', task }
+    }
+    if (task.status === 'completed') {
+      return { success: false, reason: 'already_resolved', task }
+    }
+    const unresolvedTaskIds = new Set(
+      allTasks.filter(t => t.status !== 'completed').map(t => t.id),
+    )
+    const blockedByTasks = task.blockedBy.filter(id =>
+      unresolvedTaskIds.has(id),
+    )
+    if (blockedByTasks.length > 0) {
+      return { success: false, reason: 'blocked', task, blockedByTasks }
+    }
+    if (options.checkAgentBusy) {
+      const agentOpenTasks = allTasks.filter(
+        t =>
+          t.status !== 'completed' &&
+          t.owner === claimantAgentId &&
+          t.id !== taskId,
+      )
+      if (agentOpenTasks.length > 0) {
+        return {
+          success: false,
+          reason: 'agent_busy',
+          task,
+          busyWithTasks: agentOpenTasks.map(t => t.id),
+        }
+      }
+    }
+    const updated = await updateTaskUnsafe(taskListId, taskId, {
+      owner: claimantAgentId,
+    })
+    return { success: true, task: updated! }
+  }
   const taskPath = getTaskPath(taskListId, taskId)
 
   // Check existence before locking — proper-lockfile.lock throws if the
@@ -1112,6 +1296,9 @@ function sanitizeName(name: string): string {
 async function readTeamMembers(
   teamName: string,
 ): Promise<{ leadAgentId: string; members: TeamMember[] } | null> {
+  if (isDisklessActive()) {
+    return null
+  }
   const teamsDir = getTeamsDir()
   const teamFilePath = join(teamsDir, sanitizeName(teamName), 'config.json')
   try {
@@ -1487,6 +1674,31 @@ export async function restoreTaskListOnSelfHostedRunnerResume(options: {
   )
   if (tasks.length === 0 && highestId === 0) {
     return { restored: false, writtenCount: 0, highestId: 0 }
+  }
+
+  if (isDisklessActive()) {
+    const list = getMemoryTaskList(listId)
+    if (list.tasks.size > 0) {
+      if (highestId > list.highWaterMark) {
+        list.highWaterMark = highestId
+      }
+      return { restored: false, writtenCount: 0, highestId }
+    }
+    let writtenCount = 0
+    for (const task of tasks) {
+      const key = sanitizePathComponent(task.id)
+      if (!list.tasks.has(key)) {
+        list.tasks.set(key, cloneTaskRecord(task))
+        writtenCount++
+      }
+    }
+    if (highestId > list.highWaterMark) {
+      list.highWaterMark = highestId
+    }
+    if (writtenCount > 0) {
+      notifyTasksUpdated()
+    }
+    return { restored: writtenCount > 0, writtenCount, highestId }
   }
 
   const bumpHighWaterMark = async (target: number): Promise<void> => {

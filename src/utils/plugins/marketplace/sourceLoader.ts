@@ -43,8 +43,13 @@ import {
   PluginMarketplaceSchema,
   validateOfficialNameSource,
 } from '../schemas.js'
+import {
+  createSsrfGuardedLookup,
+  isBlockedHostnameOrIp,
+} from '../../hooks/ssrfGuard.js'
+import { validatePathWithinBase } from '../pathGuard.js'
 import axios from 'axios'
-import { writeFile } from 'fs/promises'
+import { realpath, writeFile } from 'fs/promises'
 import { dirname, join, resolve, sep } from 'path'
 import { z } from 'zod/v4'
 import {
@@ -142,6 +147,26 @@ async function fetchMarketplaceFromUrl(
     'User-Agent': 'Claude-Code-Plugin-Manager',
   }
 
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(url)
+  } catch {
+    throw new Error(`Invalid marketplace URL: ${redactedUrl}`)
+  }
+  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+    throw new Error(
+      `Unsupported marketplace URL protocol (${parsedUrl.protocol}) for ${redactedUrl}. Only https:// and http:// are allowed.`,
+    )
+  }
+  if (isBlockedHostnameOrIp(parsedUrl.hostname, { allowLoopback: false })) {
+    throw new Error(
+      `Marketplace URL blocked by SSRF guard: ${redactedUrl} points to a loopback, private, link-local, or cloud metadata address.`,
+    )
+  }
+  const marketplaceSsrfLookup = createSsrfGuardedLookup({
+    allowLoopback: false,
+  })
+
   let response
   const fetchStarted = performance.now()
   try {
@@ -150,7 +175,9 @@ async function fetchMarketplaceFromUrl(
     const proxyOpts = getPluginDownloadProxyOptions(url)
     response = await axios.get(url, {
       timeout: 10000,
+      maxRedirects: 5,
       maxContentLength: MARKETPLACE_CATALOG_MAX_BYTES,
+      maxBodyLength: MARKETPLACE_CATALOG_MAX_BYTES,
       headers,
       ...(proxyOpts.httpsAgent
         ? {
@@ -158,7 +185,9 @@ async function fetchMarketplaceFromUrl(
             httpAgent: proxyOpts.httpAgent,
             proxy: proxyOpts.proxy,
           }
-        : {}),
+        : {
+            lookup: marketplaceSsrfLookup,
+          }),
       beforeRedirect: createMarketplaceCatalogBeforeRedirect(
         url,
         inheritedMarketplaceHeaderNames(resolvedHeaders),
@@ -274,6 +303,54 @@ export async function cacheMarketplaceFromUrl(
  * @returns Object containing the validated marketplace and its cache path
  * @throws If marketplace file not found or validation fails
  */
+/**
+ * Resolve a marketplace manifest path inside a cloned repository cache,
+ * enforcing lexical containment AND realpath containment (blocks `..` traversal
+ * and symlinks escaping the cloned marketplace root).
+ */
+export async function resolveMarketplaceManifestPathInCache(
+  cacheRoot: string,
+  relPath: string | undefined,
+): Promise<string> {
+  const effectiveRel = relPath || '.claude-plugin/marketplace.json'
+  const candidate = validatePathWithinBase(cacheRoot, effectiveRel)
+  let realBase: string
+  try {
+    realBase = await realpath(cacheRoot)
+  } catch {
+    return candidate
+  }
+  const basePrefix = realBase.endsWith(sep) ? realBase : realBase + sep
+  try {
+    const realCandidate = await realpath(candidate)
+    if (realCandidate !== realBase && !realCandidate.startsWith(basePrefix)) {
+      throw new Error(
+        `Marketplace path '${effectiveRel}' resolves outside the marketplace repository root`,
+      )
+    }
+    return realCandidate
+  } catch (err) {
+    if (isENOENT(err)) {
+      // File may not exist yet (downstream reports friendly missing-manifest error),
+      // still verify its parent directory (if present) does not escape via symlink.
+      try {
+        const realParent = await realpath(dirname(candidate))
+        if (realParent !== realBase && !realParent.startsWith(basePrefix)) {
+          throw new Error(
+            `Marketplace path '${effectiveRel}' traverses a symlink outside the marketplace repository root`,
+          )
+        }
+      } catch (parentErr) {
+        if (!isENOENT(parentErr)) {
+          throw parentErr
+        }
+      }
+      return candidate
+    }
+    throw err
+  }
+}
+
 export async function loadAndCacheMarketplace(
   source: MarketplaceSource,
   onProgress?: MarketplaceProgressCallback,
@@ -378,9 +455,9 @@ export async function loadAndCacheMarketplace(
           if (lastError) {
             throw lastError
           }
-          marketplacePath = join(
+          marketplacePath = await resolveMarketplaceManifestPathInCache(
             temporaryCachePath,
-            source.path || '.claude-plugin/marketplace.json',
+            source.path,
           )
           break
         }
@@ -526,9 +603,9 @@ export async function loadAndCacheMarketplace(
           throw lastError
         }
 
-        marketplacePath = join(
+        marketplacePath = await resolveMarketplaceManifestPathInCache(
           temporaryCachePath,
-          source.path || '.claude-plugin/marketplace.json',
+          source.path,
         )
         break
       }
@@ -545,9 +622,9 @@ export async function loadAndCacheMarketplace(
           { skipLfs: source.skipLfs },
           backend,
         )
-        marketplacePath = join(
+        marketplacePath = await resolveMarketplaceManifestPathInCache(
           temporaryCachePath,
-          source.path || '.claude-plugin/marketplace.json',
+          source.path,
         )
         break
       }

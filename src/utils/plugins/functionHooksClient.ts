@@ -8,11 +8,12 @@
  */
 import { existsSync, lstatSync, realpathSync, readFileSync } from 'fs'
 import * as nodeModule from 'node:module'
-import { isAbsolute, join, relative, resolve, sep } from 'path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path'
 import { pathToFileURL } from 'url'
 import vm, {
   createContext,
   runInContext,
+  Script,
   type Context,
   type SourceTextModule,
 } from 'vm'
@@ -22,6 +23,7 @@ import {
   type SurfaceRuntime,
 } from './functionHooksSurfaceRuntime.js'
 import { qre } from './pluginDrawError.js'
+import { loadTypeScript } from './pluginHooksValidate.js'
 import { logForDebugging } from '../debug.js'
 import {
   getActiveSessionFromAls,
@@ -772,51 +774,73 @@ function stampHeldPress(
   return walk(tree)
 }
 
-function drawingH(
-  type: unknown,
-  props: Record<string, unknown> | null | undefined,
-  ...rest: unknown[]
-): unknown {
-  const children: unknown[] = []
-  const flatten = (value: unknown): void => {
-    if (value === undefined || value === null || value === false) return
-    if (Array.isArray(value)) {
-      for (const item of value) flatten(item)
-      return
+const SURFACE_ISOLATE_HELPERS_SOURCE = `(() => {
+  const _Object = Object
+  const _Array = Array
+  const _keys = _Object.keys
+  const _isArray = _Array.isArray
+  const _freeze = _Object.freeze
+  function Fragment(props) {
+    return props ? props.children : undefined
+  }
+  function h(type, props, ...rest) {
+    const children = []
+    const flatten = value => {
+      if (value === undefined || value === null || value === false) return
+      if (_isArray(value)) {
+        for (let i = 0; i < value.length; i++) flatten(value[i])
+        return
+      }
+      children.push(value)
     }
-    children.push(value)
-  }
-  flatten(rest)
-  if (typeof type === 'function') {
-    return (type as (p: Record<string, unknown>) => unknown)({
-      ...(props ?? {}),
-      children,
-    })
-  }
-  if (typeof type !== 'string') return null
-  const handlerKey =
-    type === 'Button'
-      ? 'onPress'
-      : type === 'Input' || type === 'Select'
-        ? 'onEvent'
-        : undefined
-  const cleaned: Record<string, unknown> = {}
-  let handler: unknown
-  for (const [name, value] of Object.entries(props ?? {})) {
-    if (name === 'children' || value === null || value === undefined) continue
-    if (handlerKey !== undefined && name === handlerKey) {
-      handler = value
-      continue
+    flatten(rest)
+    if (typeof type === 'function') {
+      const nextProps = props ? { ...props, children } : { children }
+      return type(nextProps)
     }
-    cleaned[name] = value
+    if (typeof type !== 'string') return null
+    const handlerKey =
+      type === 'Button'
+        ? 'onPress'
+        : type === 'Input' || type === 'Select'
+          ? 'onEvent'
+          : undefined
+    const cleaned = {}
+    let handler
+    if (props && typeof props === 'object') {
+      const propKeys = _keys(props)
+      for (let i = 0; i < propKeys.length; i++) {
+        const name = propKeys[i]
+        const value = props[name]
+        if (name === 'children' || value === null || value === undefined) continue
+        if (handlerKey !== undefined && name === handlerKey) {
+          handler = value
+          continue
+        }
+        cleaned[name] = value
+      }
+    }
+    const node = { type }
+    if (_keys(cleaned).length > 0) node.props = cleaned
+    if (children.length > 0) node.children = children
+    if (handler !== undefined && handlerKey !== undefined) {
+      node[handlerKey] = handler
+    }
+    return node
   }
-  return {
-    type,
-    ...(Object.keys(cleaned).length > 0 && { props: cleaned }),
-    ...(children.length > 0 && { children }),
-    ...(handler !== undefined && { [handlerKey!]: handler }),
-  }
-}
+  _Object.defineProperty(globalThis, 'Fragment', {
+    value: _freeze(Fragment),
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  })
+  _Object.defineProperty(globalThis, 'h', {
+    value: _freeze(h),
+    writable: false,
+    configurable: false,
+    enumerable: true,
+  })
+})()`
 
 /**
  * densable `ho` — try/catch around a boolean probe. Gold `Ta` uses this so a
@@ -842,77 +866,93 @@ function errorMessage(err: unknown): string {
 /** densable `pe` — Script / module.evaluate budget (`ICe(pe, budgetMs)`). */
 const SURFACE_EVALUATE_MS = 1000
 
-/** densable `hvo` / `eMe` — isolate context, no wasm/eval strings, drop escape globals. */
-function createSurfaceVmContext(): Context {
-  /** densable `wa=()=>Object.create(null)` — isolate fills Error/Object, not host copies. */
-  const sandbox = Object.create(null) as Record<string, unknown>
-  sandbox.h = drawingH
-  sandbox.Fragment = (props: { children?: unknown }) => props.children
-  const context = createContext(sandbox, {
-    codeGeneration: { strings: false, wasm: false },
-  })
+/**
+ * Shared VM isolate hardening used by both surface modules and function-hook
+ * plugin loaders: removes dangerous globals, locks `Error.prepareStackTrace`,
+ * and freezes isolate intrinsics without mutating any aliased host intrinsic.
+ */
+export function hardenVmIsolateContext(context: Context): void {
+  const isolateError = runInContext('Error', context) as typeof Error
+  const errorIsAliased = isolateError === Error
   try {
     runInContext(
-      `(() => {
-        Object.defineProperty(Error, 'prepareStackTrace', {
-          value: (err, sites) => String(err.stack ?? err),
-          writable: false,
-          configurable: false,
-        });
+      `((skipErrorCtor) => {
+        if (!skipErrorCtor) {
+          try {
+            Object.defineProperty(Error, 'prepareStackTrace', {
+              value: (err, sites) => String(err.stack ?? err),
+              writable: false,
+              configurable: false,
+            })
+          } catch {}
+        }
         for (const g of [
           'ShadowRealm', 'WebAssembly', 'FinalizationRegistry', 'WeakRef',
           'Atomics', 'SharedArrayBuffer', 'queueMicrotask', '$vm', 'gc',
           'edenGC', 'fullGC', 'print', 'readFile', 'Loader',
+          'process', 'require', 'Bun', 'Deno', 'fetch',
         ]) {
           try { delete globalThis[g] } catch {}
         }
-      })()`,
+      })`,
       context,
-    )
+    )(errorIsAliased)
   } catch {
     /* bun may refuse some deletes */
   }
-  try {
-    /**
-     * densable `Ta` — patch isolate `Error[Symbol.hasInstance]`. Gold Node
-     * contextify gives a distinct constructor; bun may alias host `Error`,
-     * and patching that poisons host `instanceof Error`.
-     */
-    const isolateError = runInContext('Error', context) as typeof Error
-    if (isolateError === Error) {
-      return context
+  // Never skip hardening isolate intrinsics even if Error happens to be aliased;
+  // only skip mutating Error itself when aliased to the host constructor.
+  hardenIsolateIntrinsics(context, errorIsAliased)
+  if (!errorIsAliased) {
+    try {
+      const ordinary = Function.prototype[Symbol.hasInstance]
+      const patch = runInContext(
+        `(isError => {
+          const ordinary = Function.prototype[Symbol.hasInstance]
+          Object.defineProperty(Error, Symbol.hasInstance, {
+            value: function hasInstance(value) {
+              return this === Error ? isError(value) : ordinary.call(this, value)
+            },
+          })
+        })`,
+        context,
+      ) as (isError: (value: unknown) => boolean) => void
+      patch(
+        (value: unknown) =>
+          hostIsError(value) || probe(() => ordinary.call(isolateError, value)),
+      )
+    } catch {
+      /* bun may refuse Error[Symbol.hasInstance] */
     }
-    hardenIsolateIntrinsics(context)
-    const ordinary = Function.prototype[Symbol.hasInstance]
-    const patch = runInContext(
-      `(isError => {
-        const ordinary = Function.prototype[Symbol.hasInstance]
-        Object.defineProperty(Error, Symbol.hasInstance, {
-          value: function hasInstance(value) {
-            return this === Error ? isError(value) : ordinary.call(this, value)
-          },
-        })
-      })`,
-      context,
-    ) as (isError: (value: unknown) => boolean) => void
-    patch(
-      (value: unknown) =>
-        hostIsError(value) || probe(() => ordinary.call(isolateError, value)),
-    )
-  } catch {
-    /* bun may refuse Error[Symbol.hasInstance] */
   }
+}
+
+/** densable `hvo` / `eMe` — isolate context, no wasm/eval strings, drop escape globals. */
+export function createSurfaceVmContext(): Context {
+  /** densable `wa=()=>Object.create(null)` — isolate fills Error/Object, never inject host functions. */
+  const sandbox = Object.create(null) as Record<string, unknown>
+  const context = createContext(sandbox, {
+    codeGeneration: { strings: false, wasm: false },
+  })
+  // Define h and Fragment entirely inside the isolate realm BEFORE freezing
+  // intrinsics so h.constructor / Fragment.constructor / returned element
+  // objects belong strictly to the isolate realm (no host Function escape).
+  runInContext(SURFACE_ISOLATE_HELPERS_SOURCE, context)
+  hardenVmIsolateContext(context)
   return context
 }
 
 /**
  * densable `eMe` remainder — enableOverride + freeze isolate intrinsics.
- * Only when isolate `Error` is not the host constructor (bun aliases).
+ * Never skipped; selectively omits mutating Error constructors only if aliased.
  */
-function hardenIsolateIntrinsics(context: Context): void {
+function hardenIsolateIntrinsics(
+  context: Context,
+  skipErrorCtors = false,
+): void {
   try {
-    runInContext(
-      `(() => {
+    const fn = runInContext(
+      `((skipErrorCtors) => {
         function enableOverride(proto, key) {
           const d = Object.getOwnPropertyDescriptor(proto, key);
           if (!d || 'get' in d) return;
@@ -928,10 +968,12 @@ function hardenIsolateIntrinsics(context: Context): void {
             enumerable: d.enumerable, configurable: true,
           });
         }
-        const errorCtors = [
-          Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError,
-          URIError, AggregateError, globalThis.SuppressedError,
-        ].filter(Boolean);
+        const errorCtors = skipErrorCtors
+          ? []
+          : [
+              Error, EvalError, RangeError, ReferenceError, SyntaxError, TypeError,
+              URIError, AggregateError, globalThis.SuppressedError,
+            ].filter(Boolean);
         const errorProtos = errorCtors.map(C => C.prototype);
         for (const [proto, keys] of [
           [Object.prototype, Object.getOwnPropertyNames(Object.prototype)],
@@ -985,9 +1027,10 @@ function hardenIsolateIntrinsics(context: Context): void {
             }
           }
         }
-      })()`,
+      })`,
       context,
-    )
+    ) as (skip: boolean) => void
+    fn(skipErrorCtors)
   } catch {
     /* bun may refuse freeze */
   }
@@ -1267,6 +1310,26 @@ function pickSurfaceFile(
   )
 }
 
+function transpileModuleToCommonJs(file: string, source: string): string {
+  const ts = loadTypeScript()
+  if (!ts) {
+    throw new Error(
+      `Cannot load module "${file}": vm.SourceTextModule is unavailable (enable --experimental-vm-modules or bundle typescript)`,
+    )
+  }
+  return ts.transpileModule(source, {
+    fileName: file,
+    compilerOptions: {
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.React,
+      jsxFactory: 'h',
+      jsxFragmentFactory: 'Fragment',
+      esModuleInterop: true,
+    },
+  }).outputText
+}
+
 async function loadSurfaceFile(
   pluginName: string,
   root: string,
@@ -1274,6 +1337,91 @@ async function loadSurfaceFile(
   source: string,
   context: Context,
 ): Promise<Record<string, unknown>> {
+  // Fallback for standard Node.js runtimes where vm.SourceTextModule is not
+  // exposed (requires --experimental-vm-modules): transpile to CJS and evaluate
+  // strictly inside the same hardened VM context with a VM-realm require bridge.
+  if (typeof vm.SourceTextModule !== 'function') {
+    const cjsCache = new Map<string, Record<string, unknown>>()
+    const sources = new Map<string, string>([[modulePath, source]])
+
+    const evaluateCjs = (id: string, code: string): Record<string, unknown> => {
+      const existing = cjsCache.get(id)
+      if (existing) return existing
+      const modRecord = runInContext(
+        '({ exports: Object.create(null) })',
+        context,
+      ) as { exports: Record<string, unknown> }
+      cjsCache.set(id, modRecord.exports)
+      const hostReq = (specifier: unknown): unknown => {
+        const spec = String(specifier)
+        if (isSurfaceKit(spec)) {
+          return evaluateCjs(
+            SURFACE_KIT,
+            transpileModuleToCommonJs(`${SURFACE_KIT}.js`, SURFACE_KIT_SOURCE),
+          )
+        }
+        if (!isRelativeSurfaceImport(spec)) {
+          throw surfaceImportDenied(pluginName, spec, id)
+        }
+        const resolved = resolve(id, '..', spec)
+        const file = pickSurfaceFile(
+          pluginName,
+          spec,
+          id,
+          resolved,
+          root,
+          modulePath,
+        )
+        const raw =
+          sources.get(file) ??
+          (file === modulePath ? source : readFileSync(file, 'utf8'))
+        sources.set(file, raw)
+        const rewritten = rewriteClientModuleLiterals(
+          transpileSurfaceSource(file, raw),
+          file,
+          root,
+        )
+        return evaluateCjs(file, transpileModuleToCommonJs(file, rewritten))
+      }
+      // Wrap require inside the isolate realm so `require.constructor` is the
+      // isolate Function (blocked by codeGeneration.strings=false) and thrown
+      // errors are VM-realm Error instances.
+      const vmReq = runInContext(
+        `(hostReq => {
+          const _Error = Error
+          const req = spec => {
+            try { return hostReq(spec) } catch (e) {
+              throw new _Error(e && e.message ? String(e.message) : String(e))
+            }
+          }
+          return Object.freeze(req)
+        })`,
+        context,
+      ) as (fn: (spec: unknown) => unknown) => unknown
+      const wrapper = new Script(
+        `(function(exports, require, module) {\n${code}\n})`,
+        { filename: id },
+      ).runInContext(context, { timeout: SURFACE_EVALUATE_MS }) as (
+        exports: unknown,
+        require: unknown,
+        module: unknown,
+      ) => void
+      wrapper(modRecord.exports, vmReq(hostReq), modRecord)
+      cjsCache.set(id, modRecord.exports)
+      return modRecord.exports
+    }
+
+    const rewritten = rewriteClientModuleLiterals(
+      transpileSurfaceSource(modulePath, source),
+      modulePath,
+      root,
+    )
+    return evaluateCjs(
+      modulePath,
+      transpileModuleToCommonJs(modulePath, rewritten),
+    )
+  }
+
   const modules = new Map<string, SourceTextModule>()
   const sources = new Map<string, string>([[modulePath, source]])
   const kit = new vm.SourceTextModule(SURFACE_KIT_SOURCE, {
@@ -1901,6 +2049,25 @@ export function transpileSurfaceSource(file: string, source: string): string {
     })
     return transpiler.transformSync(`${prefix}${source}`)
   }
+  // Under real Node.js (typeof Bun === 'undefined'), transpile .ts/.tsx/.jsx
+  // cleanly with bundled TypeScript (supports Node 18/20/22+ without requiring
+  // Bun.Transpiler or Node 22.6 stripTypeScriptTypes).
+  if (typeof Bun === 'undefined') {
+    const ts = loadTypeScript()
+    if (ts) {
+      return ts.transpileModule(source, {
+        fileName: file,
+        compilerOptions: {
+          module: ts.ModuleKind.ESNext,
+          target: ts.ScriptTarget.ES2022,
+          jsx: ts.JsxEmit.React,
+          jsxFactory: 'h',
+          jsxFragmentFactory: 'Fragment',
+          isolatedModules: true,
+        },
+      }).outputText
+    }
+  }
   if (loader === 'ts') {
     const stripTs = getNodeStripTypeScriptTypes()
     if (stripTs) {
@@ -1915,90 +2082,58 @@ export function transpileSurfaceSource(file: string, source: string): string {
   )
 }
 
-type AcornNode = {
-  type: string
-  start?: number
-  end?: number
-  name?: string
-  value?: unknown
-  callee?: AcornNode
-  arguments?: AcornNode[]
-  properties?: AcornNode[]
-  key?: AcornNode
-  computed?: boolean
-  kind?: string
-  expressions?: unknown[]
-  quasis?: Array<{ value?: { cooked?: string | null } }>
-}
-
-function acornParse(source: string): AcornNode | undefined {
-  try {
-    const { parse } = require('acorn') as {
-      parse: (
-        code: string,
-        opts: {
-          ecmaVersion: 'latest'
-          sourceType: 'module'
-          locations?: boolean
-        },
-      ) => AcornNode
-    }
-    return parse(source, { ecmaVersion: 'latest', sourceType: 'module' })
-  } catch {
-    return undefined
-  }
-}
-
-function literalString(node: AcornNode | undefined): string | undefined {
-  if (node === undefined) return undefined
-  if (node.type === 'Literal' && typeof node.value === 'string')
-    return node.value
-  if (
-    node.type === 'TemplateLiteral' &&
-    (node.expressions?.length ?? 0) === 0
-  ) {
-    const cooked = node.quasis?.[0]?.value?.cooked
-    return cooked === undefined || cooked === null ? undefined : cooked
+function tsLiteralString(
+  ts: typeof import('typescript'),
+  node: import('typescript').Node | undefined,
+): string | undefined {
+  if (!node) return undefined
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return node.text
   }
   return undefined
 }
 
-function isClientCallee(node: AcornNode | undefined): boolean {
-  if (node === undefined) return false
-  if (node.type === 'Identifier' && node.name === 'Client') return true
-  if (node.type === 'Literal' && node.value === 'Client') return true
-  if (node.type === 'MemberExpression' && node.computed !== true) {
-    const rec = node as AcornNode & { property?: AcornNode }
-    return rec.property?.type === 'Identifier' && rec.property.name === 'Client'
+function isTsClientCallee(
+  ts: typeof import('typescript'),
+  node: import('typescript').Expression | undefined,
+): boolean {
+  if (!node) return false
+  if (ts.isIdentifier(node) && node.text === 'Client') return true
+  if (ts.isStringLiteral(node) && node.text === 'Client') return true
+  if (ts.isPropertyAccessExpression(node) && node.name.text === 'Client') {
+    return true
   }
   return false
 }
 
-function clientModuleArg(call: AcornNode): AcornNode | undefined {
-  const args = call.arguments ?? []
-  const callee = call.callee
-  if (callee !== undefined && isClientCallee(callee)) return args[0]
+function tsClientModuleArg(
+  ts: typeof import('typescript'),
+  call: import('typescript').CallExpression,
+): import('typescript').Expression | undefined {
+  const args = call.arguments
+  if (isTsClientCallee(ts, call.expression)) return args[0]
   if (
-    callee?.type === 'Identifier' &&
-    callee.name === 'h' &&
-    args[0] !== undefined &&
-    isClientCallee(args[0])
+    ts.isIdentifier(call.expression) &&
+    call.expression.text === 'h' &&
+    isTsClientCallee(ts, args[0])
   ) {
     return args[1]
   }
   return undefined
 }
 
-function moduleProperty(obj: AcornNode): AcornNode | undefined {
-  let held: AcornNode | undefined
-  for (const prop of obj.properties ?? []) {
-    if (prop.type === 'SpreadElement') continue
-    const key = prop.key
+function tsModulePropertyValue(
+  ts: typeof import('typescript'),
+  obj: import('typescript').ObjectLiteralExpression,
+): import('typescript').Expression | undefined {
+  let held: import('typescript').Expression | undefined
+  for (const prop of obj.properties) {
+    if (!ts.isPropertyAssignment(prop)) continue
+    const name = prop.name
     const isModule =
-      prop.computed !== true &&
-      ((key?.type === 'Identifier' && key.name === 'module') ||
-        (key?.type === 'Literal' && key.value === 'module'))
-    if (isModule) held = prop
+      (ts.isIdentifier(name) && name.text === 'module') ||
+      (ts.isStringLiteral(name) && name.text === 'module')
+    if (isModule) held = prop.initializer
   }
   return held
 }
@@ -2026,64 +2161,9 @@ function clientModuleFromSpelled(
 }
 
 /**
- * densable MNo skips comment AST. Regex fallback: scan to `index` so
- * `//` inside a string/URL (`https://`) is not a line comment.
- */
-function sourceIndexInComment(source: string, index: number): boolean {
-  let i = 0
-  let quote: '"' | "'" | '`' | null = null
-  let block = false
-  while (i < index) {
-    const ch = source[i]!
-    const next = source[i + 1]
-    if (block) {
-      if (ch === '*' && next === '/') {
-        block = false
-        i += 2
-        continue
-      }
-      i += 1
-      continue
-    }
-    if (quote !== null) {
-      if (ch === '\\' && quote !== '`') {
-        i += 2
-        continue
-      }
-      if (quote === '`' && ch === '\\') {
-        i += 2
-        continue
-      }
-      if (ch === quote) quote = null
-      i += 1
-      continue
-    }
-    if (ch === '"' || ch === "'" || ch === '`') {
-      quote = ch
-      i += 1
-      continue
-    }
-    if (ch === '/' && next === '*') {
-      block = true
-      i += 2
-      continue
-    }
-    if (ch === '/' && next === '/') {
-      i += 2
-      while (i < index && source[i] !== '\n' && source[i] !== '\r') i += 1
-      if (i >= index) return true
-      continue
-    }
-    i += 1
-  }
-  return block
-}
-
-/**
  * densable `MNo` — rewrite `Client({ module: "./board.tsx" })` literals to
- * the posix path from the plugin root. Walks last-to-first so slices stay
- * valid. Acorn is optional (this repo has no `acorn` package); the regex
- * matches gold `co`/`fr` Client() + `h(Client, …)` spelled strings.
+ * the posix path from the plugin root using the bundled TypeScript AST
+ * (correctly handles nested objects, comments, strings, and regex literals).
  */
 export function rewriteClientModuleLiterals(
   source: string,
@@ -2091,62 +2171,49 @@ export function rewriteClientModuleLiterals(
   root: string,
 ): string {
   if (!source.includes('Client')) return source
+  const ts = loadTypeScript()
+  if (!ts) return source
+
+  const scriptKind = file.endsWith('.tsx')
+    ? ts.ScriptKind.TSX
+    : file.endsWith('.jsx')
+      ? ts.ScriptKind.JSX
+      : file.endsWith('.ts') || file.endsWith('.mts')
+        ? ts.ScriptKind.TS
+        : ts.ScriptKind.JS
+  const sf = ts.createSourceFile(
+    file,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    scriptKind,
+  )
   const hits: Array<{ start: number; end: number; next: string }> = []
-  const tree = acornParse(source)
-  if (tree !== undefined) {
-    const walk = (node: unknown): void => {
-      if (typeof node !== 'object' || node === null) return
-      const rec = node as AcornNode
-      if (rec.type === 'CallExpression') {
-        const arg = clientModuleArg(rec)
-        if (arg?.type === 'ObjectExpression') {
-          const prop = moduleProperty(arg)
-          const value = prop?.value as AcornNode | undefined
-          const spelled = literalString(value)
-          const start = value?.start
-          const end = value?.end
-          if (
-            spelled !== undefined &&
-            start !== undefined &&
-            end !== undefined
-          ) {
-            const next = clientModuleFromSpelled(spelled, file, root)
-            if (next !== undefined) {
-              hits.push({ start, end, next: JSON.stringify(next) })
-            }
+  const stack: import('typescript').Node[] = [sf]
+  while (stack.length > 0) {
+    const node = stack.pop()!
+    if (ts.isCallExpression(node)) {
+      const arg = tsClientModuleArg(ts, node)
+      if (arg && ts.isObjectLiteralExpression(arg)) {
+        const valueNode = tsModulePropertyValue(ts, arg)
+        const spelled = tsLiteralString(ts, valueNode)
+        if (spelled !== undefined && valueNode !== undefined) {
+          const next = clientModuleFromSpelled(spelled, file, root)
+          if (next !== undefined) {
+            hits.push({
+              start: valueNode.getStart(sf),
+              end: valueNode.getEnd(),
+              next: JSON.stringify(next),
+            })
           }
         }
       }
-      for (const child of Object.values(rec)) {
-        if (Array.isArray(child)) {
-          for (const item of child) walk(item)
-        } else {
-          walk(child)
-        }
-      }
     }
-    walk(tree)
+    ts.forEachChild(node, child => {
+      stack.push(child)
+    })
   }
-  if (hits.length === 0) {
-    /**
-     * densable `co`/`lr`/`fr` without acorn: only `Client({ module })` or
-     * `h(Client, { module })`. `notClient({ module })` and a comment that
-     * merely contains "Client" must not rewrite.
-     */
-    const re =
-      /(?:^|[^\w$])(?:Client\s*\(|h\s*\(\s*Client\s*,)\s*\{[^}]*?\bmodule\s*:\s*(['"`])(\.\.?\/[^'"`]+)\1/g
-    let match: RegExpExecArray | null
-    while ((match = re.exec(source)) !== null) {
-      const spelled = match[2]!
-      const quote = match[1]!
-      const start = match.index + match[0].lastIndexOf(quote + spelled + quote)
-      const end = start + spelled.length + 2
-      if (sourceIndexInComment(source, start)) continue
-      const next = clientModuleFromSpelled(spelled, file, root)
-      if (next !== undefined)
-        hits.push({ start, end, next: JSON.stringify(next) })
-    }
-  }
+  if (hits.length === 0) return source
   hits.sort((a, b) => b.start - a.start)
   let out = source
   for (const hit of hits) {
@@ -2161,66 +2228,46 @@ function isRelativeClientPath(value: string): boolean {
 
 /**
  * densable `xo` / scan.clients: relative Client module paths from the
- * hooks file (`Client("./board")` or `module: "./board"`).
+ * hooks file (`Client("./board")` or `module: "./board"`) parsed via
+ * TypeScript AST (never matches inside comments or arbitrary string literals).
  */
 export function scanClientModulePaths(source: string): string[] {
   const found = new Set<string>()
-  try {
-    const { parse } = require('acorn') as {
-      parse: (
-        code: string,
-        opts: { ecmaVersion: 'latest'; sourceType: 'module' },
-      ) => unknown
-    }
-    const tree = parse(source, { ecmaVersion: 'latest', sourceType: 'module' })
-    const walk = (node: unknown): void => {
-      if (typeof node !== 'object' || node === null) return
-      const rec = node as Record<string, unknown>
-      if (rec.type === 'CallExpression') {
-        const callee = rec.callee as Record<string, unknown> | undefined
-        const args = rec.arguments as unknown[] | undefined
-        const name =
-          callee?.type === 'Identifier' && typeof callee.name === 'string'
-            ? callee.name
-            : undefined
-        const first = args?.[0] as Record<string, unknown> | undefined
-        if (
-          name === 'Client' &&
-          first?.type === 'Literal' &&
-          typeof first.value === 'string' &&
-          isRelativeClientPath(first.value)
-        ) {
-          found.add(first.value)
-        }
-      }
-      if (
-        rec.type === 'Property' &&
-        ((rec.key as { name?: string; value?: unknown } | undefined)?.name ===
-          'module' ||
-          (rec.key as { value?: unknown } | undefined)?.value === 'module')
-      ) {
-        const value = rec.value as Record<string, unknown> | undefined
-        if (
-          value?.type === 'Literal' &&
-          typeof value.value === 'string' &&
-          isRelativeClientPath(value.value)
-        ) {
-          found.add(value.value)
-        }
-      }
-      for (const child of Object.values(rec)) {
-        if (Array.isArray(child)) {
-          for (const item of child) walk(item)
-        } else {
-          walk(child)
+  const ts = loadTypeScript()
+  if (!ts) return []
+  const sf = ts.createSourceFile(
+    'register.tsx',
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  )
+  const stack: import('typescript').Node[] = [sf]
+  while (stack.length > 0) {
+    const node = stack.pop()!
+    if (ts.isCallExpression(node)) {
+      if (isTsClientCallee(ts, node.expression)) {
+        const firstStr = tsLiteralString(ts, node.arguments[0])
+        if (firstStr !== undefined && isRelativeClientPath(firstStr)) {
+          found.add(firstStr)
         }
       }
     }
-    walk(tree)
-  } catch {
-    const re = /(?:Client\(\s*|module\s*:\s*)(['"`])(\.\.?\/[^'"`]+)\1/g
-    let match: RegExpExecArray | null
-    while ((match = re.exec(source)) !== null) found.add(match[2]!)
+    if (ts.isPropertyAssignment(node)) {
+      const name = node.name
+      const isModule =
+        (ts.isIdentifier(name) && name.text === 'module') ||
+        (ts.isStringLiteral(name) && name.text === 'module')
+      if (isModule) {
+        const val = tsLiteralString(ts, node.initializer)
+        if (val !== undefined && isRelativeClientPath(val)) {
+          found.add(val)
+        }
+      }
+    }
+    ts.forEachChild(node, child => {
+      stack.push(child)
+    })
   }
   return [...found]
 }
@@ -2237,13 +2284,34 @@ function componentOfSurfaceSource(source: string): string {
 export function loadScannedSurfaceModules(
   pluginRoot: string,
   spelled: readonly string[],
+  sourceFile?: string,
 ): SurfaceModuleScan[] {
   const next: SurfaceModuleScan[] = []
+  let realRoot: string
+  try {
+    realRoot = realpathSync(pluginRoot)
+  } catch {
+    realRoot = resolve(pluginRoot)
+  }
+  const sourceBaseDir =
+    sourceFile !== undefined ? dirname(resolve(sourceFile)) : undefined
   for (const module of spelled) {
     if (!isRelativeClientPath(module)) continue
-    const modulePath = resolve(pluginRoot, module)
-    if (!existsSync(modulePath)) continue
-    if (!insidePluginRoot(pluginRoot, modulePath)) continue
+    const candidates = sourceBaseDir
+      ? [resolve(sourceBaseDir, module), resolve(pluginRoot, module)]
+      : [resolve(pluginRoot, module)]
+    let modulePath: string | undefined
+    for (const candidate of candidates) {
+      if (!existsSync(candidate)) continue
+      if (!insidePluginRoot(pluginRoot, candidate)) continue
+      try {
+        const realCandidate = realpathSync(candidate)
+        if (!insidePluginRoot(realRoot, realCandidate)) continue
+        modulePath = realCandidate
+        break
+      } catch {}
+    }
+    if (!modulePath) continue
     const source = readFileSync(modulePath, 'utf8')
     next.push({
       module,

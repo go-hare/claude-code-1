@@ -1,4 +1,4 @@
-import { readFileSync, type Dirent, type Stats } from 'fs'
+import { readFileSync, realpathSync, type Dirent, type Stats } from 'fs'
 import { lstat, readdir, readFile, realpath, stat } from 'fs/promises'
 import * as path from 'path'
 import { z } from 'zod/v4'
@@ -13,6 +13,10 @@ import {
   PLUGIN_AGENT_SETTING_DEPRECATED_HINT,
   PLUGIN_AGENT_SETTING_DEPRECATED_MESSAGE,
 } from '../../types/plugin.js'
+import {
+  FUNCTION_HOOK_EVENTS,
+  functionHookPatternMatches,
+} from './functionHooks/constants.js'
 import { applyMarketplacePluginRoot } from './marketplacePluginRoot.js'
 import {
   extractClaudeCodeEngineRange,
@@ -21,6 +25,7 @@ import {
 import {
   analyzeEngineCreateHookInSource,
   formatEngineCreateNounNotes,
+  loadTypeScript,
   typeCheckPluginHooksModule,
   type ValidationError,
 } from './pluginHooksValidate.js'
@@ -233,18 +238,51 @@ function formatZodErrors(zodError: z.ZodError): ValidationError[] {
  * '..' a user added to "climb out of .claude-plugin/" is unnecessary. Callers pass `hint`
  * to attach the right explanation.
  */
+/**
+ * Returns true if `rel` (output of `path.relative(base, target)`) escapes `base`
+ * without false-positively rejecting filenames like `..env` or `v1..v2`.
+ */
+function isRelativePathEscape(rel: string): boolean {
+  return (
+    rel === '..' ||
+    rel.startsWith(`..${path.sep}`) ||
+    rel.startsWith('../') ||
+    rel.startsWith('..\\') ||
+    path.isAbsolute(rel)
+  )
+}
+
 function checkPathTraversal(
   p: string,
   field: string,
   errors: ValidationError[],
   hint?: string,
 ): void {
-  if (p.includes('..')) {
+  // Check discrete path segments for `..` so names like `..env` or `v1..v2` are not false-flagged
+  if (p.split(/[/\\]/).includes('..')) {
     errors.push({
       path: field,
       message: hint
         ? `Path contains "..": ${p}. ${hint}`
         : `Path contains ".." which could be a path traversal attempt: ${p}`,
+    })
+  }
+}
+
+function checkFieldPathsForTraversal(
+  value: unknown,
+  field: string,
+  errors: ValidationError[],
+): void {
+  if (typeof value === 'string') {
+    checkPathTraversal(value, field, errors)
+    return
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, i) => {
+      if (typeof item === 'string') {
+        checkPathTraversal(item, `${field}[${i}]`, errors)
+      }
     })
   }
 }
@@ -353,6 +391,19 @@ export async function validatePluginManifest(
           checkPathTraversal(skill, `skills[${i}]`, errors)
         }
       })
+    }
+
+    // Check hooks, mcpServers, lspServers, outputStyles, and monitors
+    for (const extraField of [
+      'hooks',
+      'mcpServers',
+      'lspServers',
+      'outputStyles',
+      'monitors',
+    ] as const) {
+      if (obj[extraField] !== undefined) {
+        checkFieldPathsForTraversal(obj[extraField], extraField, errors)
+      }
     }
   }
 
@@ -520,7 +571,7 @@ export async function validateMarketplaceManifest(
 
   let parsed: unknown
   try {
-    parsed = jsonParse(content)
+    parsed = jsonParse(stripBOM(content))
   } catch (error) {
     return {
       success: false,
@@ -869,8 +920,6 @@ const NON_GATING_HOOK_EVENTS = new Set<string>([
 
 /** Official `R$o` — true when pattern matches at least one gating hook event. */
 export function isGatingHookPattern(pattern: string): boolean {
-  const { FUNCTION_HOOK_EVENTS, functionHookPatternMatches } =
-    require('./functionHooksModules.js') as typeof import('./functionHooksModules.js')
   if (!pattern.includes('*')) {
     return !NON_GATING_HOOK_EVENTS.has(pattern)
   }
@@ -1197,11 +1246,8 @@ export function analyzeGatingHooksInSource(
   ownCommandRegistrations: string[]
   notes: string[]
 } {
-  let ts: typeof import('typescript')
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    ts = require('typescript') as typeof import('typescript')
-  } catch {
+  const ts = loadTypeScript()
+  if (!ts) {
     return { gatingHooks: [], ownCommandRegistrations: [], notes: [] }
   }
 
@@ -1211,6 +1257,34 @@ export function analyzeGatingHooksInSource(
     ts.ScriptTarget.Latest,
     true,
   )
+  // Iterative scope-depth guard before recursive walks to prevent stack overflow
+  {
+    const stack: Array<{ node: import('typescript').Node; depth: number }> = [
+      { node: sf, depth: 0 },
+    ]
+    while (stack.length > 0) {
+      const current = stack.pop()!
+      const isScope =
+        isTsFunctionLike(ts, current.node) ||
+        ts.isBlock(current.node) ||
+        ts.isForStatement(current.node) ||
+        ts.isForInStatement(current.node) ||
+        ts.isForOfStatement(current.node) ||
+        ts.isWhileStatement(current.node) ||
+        ts.isDoStatement(current.node) ||
+        ts.isSwitchStatement(current.node) ||
+        ts.isCatchClause(current.node)
+      const nextDepth = isScope ? current.depth + 1 : current.depth
+      if (nextDepth > MAX_SCAN_SCOPE_DEPTH) {
+        throw new Error(
+          `${moduleName}: code nested too deep to scan (more than ${MAX_SCAN_SCOPE_DEPTH} scopes)`,
+        )
+      }
+      ts.forEachChild(current.node, child => {
+        stack.push({ node: child, depth: nextDepth })
+      })
+    }
+  }
   const fileCache = new Map<
     string,
     {
@@ -1524,11 +1598,8 @@ export function analyzeHookModuleStateAndMatchers(
   source: string,
 ): HookModuleStateAndMatcherAnalysis {
   const sourceLines = source.split(/\r?\n/)
-  let ts: typeof import('typescript')
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    ts = require('typescript') as typeof import('typescript')
-  } catch {
+  const ts = loadTypeScript()
+  if (!ts) {
     return { stateReads: [], stateWrites: [], matchers: [] }
   }
 
@@ -2076,6 +2147,80 @@ export function analyzeHookModuleStateAndMatchers(
     return { placed, starts }
   }
 
+  const isMutatedPropertyAccess = (
+    propNode: import('typescript').PropertyAccessExpression,
+  ): boolean => {
+    // Climb parenthesized/chained property/element accesses (e.g., `(REF.key) = x`)
+    let target: import('typescript').Node = propNode
+    while (
+      target.parent &&
+      (ts.isParenthesizedExpression(target.parent) ||
+        (ts.isPropertyAccessExpression(target.parent) &&
+          target.parent.expression === target) ||
+        (ts.isElementAccessExpression(target.parent) &&
+          target.parent.expression === target))
+    ) {
+      target = target.parent
+    }
+    const parent = target.parent
+    if (!parent) return false
+    if (ts.isDeleteExpression(parent)) return true
+    if (
+      ts.isPrefixUnaryExpression(parent) &&
+      (parent.operator === ts.SyntaxKind.PlusPlusToken ||
+        parent.operator === ts.SyntaxKind.MinusMinusToken)
+    ) {
+      return true
+    }
+    if (ts.isPostfixUnaryExpression(parent)) return true
+    if (
+      ts.isBinaryExpression(parent) &&
+      parent.left === target &&
+      (parent.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+        (parent.operatorToken.kind >= ts.SyntaxKind.FirstCompoundAssignment &&
+          parent.operatorToken.kind <= ts.SyntaxKind.LastCompoundAssignment))
+    ) {
+      return true
+    }
+    if (
+      (ts.isForInStatement(parent) || ts.isForOfStatement(parent)) &&
+      parent.initializer === target
+    ) {
+      return true
+    }
+    // Destructuring assignment target: `({ a: REF.key } = x)` or `[REF.key] = x`
+    let cur: import('typescript').Node = target
+    while (cur.parent) {
+      const gp = cur.parent
+      if (
+        ts.isPropertyAssignment(gp) ||
+        ts.isShorthandPropertyAssignment(gp) ||
+        ts.isSpreadElement(gp) ||
+        ts.isSpreadAssignment(gp) ||
+        ts.isObjectLiteralExpression(gp) ||
+        ts.isArrayLiteralExpression(gp)
+      ) {
+        cur = gp
+        continue
+      }
+      if (
+        ts.isBinaryExpression(gp) &&
+        gp.left === cur &&
+        gp.operatorToken.kind === ts.SyntaxKind.EqualsToken
+      ) {
+        return true
+      }
+      if (
+        (ts.isForInStatement(gp) || ts.isForOfStatement(gp)) &&
+        gp.initializer === cur
+      ) {
+        return true
+      }
+      break
+    }
+    return false
+  }
+
   const isPlainConstUse = (
     use: import('typescript').Identifier,
     exceptSet: ReadonlySet<import('typescript').Node>,
@@ -2086,7 +2231,9 @@ export function analyzeHookModuleStateAndMatchers(
     if (ts.isSpreadAssignment(p) && ts.isObjectLiteralExpression(p.parent)) {
       return true
     }
-    if (ts.isPropertyAccessExpression(p) && p.expression === use) return true
+    if (ts.isPropertyAccessExpression(p) && p.expression === use) {
+      return !isMutatedPropertyAccess(p)
+    }
     return false
   }
 
@@ -2244,7 +2391,18 @@ export function analyzeHookModuleStateAndMatchers(
 
   for (const { call, spelling } of stateCalls) {
     const arg0 = call.arguments[0]
-    if (!arg0) continue
+    if (!arg0) {
+      if (spelling === 'state.set') {
+        return {
+          stateReads: [],
+          stateWrites: [],
+          matchers: [],
+          error:
+            '$.state.set requires a statically resolvable { plugin, key } reference as its first argument.',
+        }
+      }
+      continue
+    }
     const resolved = resolveStateRef(arg0, spelling)
     if (resolved && 'error' in resolved) {
       return {
@@ -2254,20 +2412,37 @@ export function analyzeHookModuleStateAndMatchers(
         error: resolved.error,
       }
     }
-    if (resolved) {
-      const target = spelling === 'state.get' ? stateReadsMap : stateWritesMap
-      for (const ref of resolved) {
-        target.set(`${ref.plugin}\x00${ref.key}`, ref)
+    if (!resolved) {
+      if (spelling === 'state.set') {
+        return {
+          stateReads: [],
+          stateWrites: [],
+          matchers: [],
+          error:
+            'the reference passed to $.state.set could not be resolved statically to a literal { plugin, key } object; state ownership cannot be verified.',
+        }
       }
+      continue
+    }
+    const target = spelling === 'state.get' ? stateReadsMap : stateWritesMap
+    for (const ref of resolved) {
+      target.set(`${ref.plugin}\x00${ref.key}`, ref)
     }
   }
 
-  // Verify every const used in a $.state reference is only plain-read (O(log N) via apart)
-  const checkedScopes = new Set<import('typescript').Node>()
+  // Verify every const used in a $.state reference is only plain-read (O(log N) via apart).
+  // Key deduplication by (scope, varName) so checking one top-level const never skips others.
+  const checkedScopeVars = new Map<import('typescript').Node, Set<string>>()
   for (const item of stateConstsToCheck) {
-    if (item.isVar || checkedScopes.has(item.scope)) continue
-    checkedScopes.add(item.scope)
+    if (item.isVar) continue
     const name = item.read.text
+    let namesInScope = checkedScopeVars.get(item.scope)
+    if (namesInScope?.has(name)) continue
+    if (!namesInScope) {
+      namesInScope = new Set<string>()
+      checkedScopeVars.set(item.scope, namesInScope)
+    }
+    namesInScope.add(name)
     if (ts.isSourceFile(item.scope) && exportingIds.has(name)) {
       return {
         stateReads: [],
@@ -2341,11 +2516,8 @@ type DeclaredPluginState = { plugin: string; keys: string[] }
 function parsePluginStateDeclarations(
   dtsContent: string,
 ): DeclaredPluginState[] {
-  let ts: typeof import('typescript')
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    ts = require('typescript') as typeof import('typescript')
-  } catch {
+  const ts = loadTypeScript()
+  if (!ts) {
     return []
   }
   const sf = ts.createSourceFile(
@@ -2430,7 +2602,7 @@ async function readPluginTypesContract(pluginDir: string): Promise<{
     manifestTypes === undefined
       ? `the types contract at ${DEFAULT_TYPES_CONTRACT}`
       : undefined
-  if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+  if (isRelativePathEscape(relCheck)) {
     const msg = `${relContract} leaves the plugin's folder`
     return {
       hasManifest: true,
@@ -2445,7 +2617,25 @@ async function readPluginTypesContract(pluginDir: string): Promise<{
   }
 
   try {
-    const dtsContent = await readFile(resolvedContract, { encoding: 'utf-8' })
+    const [realPluginDir, realContract] = await Promise.all([
+      realpath(pluginDir),
+      realpath(resolvedContract),
+    ])
+    const realRel = path.relative(realPluginDir, realContract)
+    if (isRelativePathEscape(realRel)) {
+      const msg = `${relContract} leaves the plugin's folder`
+      return {
+        hasManifest: true,
+        owner,
+        declared: [],
+        conventional,
+        refusal: conventional
+          ? `the file at ${DEFAULT_TYPES_CONTRACT} could not be taken as the types contract (${msg})`
+          : msg,
+        isRefused: true,
+      }
+    }
+    const dtsContent = await readFile(realContract, { encoding: 'utf-8' })
     return {
       hasManifest: true,
       owner,
@@ -2605,24 +2795,50 @@ async function validateHooksJson(
     'modules' in parsed
       ? (parsed as { modules?: Record<string, unknown> }).modules
       : undefined
-  const modulePaths: Array<[string, string]> = []
+  const resolvedPluginRoot = path.resolve(
+    pluginDir ?? path.dirname(path.dirname(filePath)),
+  )
+  let realPluginRoot: string
+  try {
+    realPluginRoot = await realpath(resolvedPluginRoot)
+  } catch {
+    realPluginRoot = resolvedPluginRoot
+  }
+
+  const isPathInsidePluginRootSync = (candidate: string): boolean => {
+    const abs = path.resolve(candidate)
+    if (
+      isRelativePathEscape(path.relative(resolvedPluginRoot, abs)) &&
+      isRelativePathEscape(path.relative(realPluginRoot, abs))
+    ) {
+      return false
+    }
+    try {
+      const realCandidate = realpathSync(abs)
+      return !isRelativePathEscape(path.relative(realPluginRoot, realCandidate))
+    } catch {
+      return false
+    }
+  }
+
+  const modulePaths: Array<[string, string, boolean]> = []
   if (Array.isArray(moduleEntries)) {
     for (const modVal of moduleEntries) {
       if (typeof modVal === 'string') {
-        modulePaths.push([modVal, path.resolve(hooksDir, modVal)])
+        modulePaths.push([modVal, path.resolve(hooksDir, modVal), true])
       }
     }
   } else if (moduleEntries && typeof moduleEntries === 'object') {
     for (const [modKey, modVal] of Object.entries(moduleEntries)) {
       if (typeof modVal === 'string') {
-        modulePaths.push([modKey, path.resolve(hooksDir, modVal)])
+        modulePaths.push([modKey, path.resolve(hooksDir, modVal), true])
       }
     }
   }
   if (modulePaths.length === 0) {
     modulePaths.push(
-      ['register.ts', path.join(hooksDir, 'register.ts')],
-      ['register.js', path.join(hooksDir, 'register.js')],
+      ['register.ts', path.join(hooksDir, 'register.ts'), false],
+      ['register.js', path.join(hooksDir, 'register.js'), false],
     )
   }
   const errors: ValidationError[] = []
@@ -2658,6 +2874,9 @@ async function validateHooksJson(
       candidates.unshift(`${stem}.ts`, `${stem}.mts`, `${stem}.tsx`)
     }
     for (const candidate of candidates) {
+      if (!isPathInsidePluginRootSync(candidate)) {
+        continue
+      }
       try {
         const src = readFileSync(candidate, 'utf-8')
         return { file: candidate, source: src }
@@ -2667,9 +2886,45 @@ async function validateHooksJson(
     }
     return undefined
   }
-  for (const [modName, modFullPath] of modulePaths) {
+  for (const [modName, modFullPath, isExplicit] of modulePaths) {
+    // Enforce lexical containment before any filesystem access
+    if (isRelativePathEscape(path.relative(resolvedPluginRoot, modFullPath))) {
+      errors.push({
+        path: `modules.${modName}`,
+        message: `Hook module "${modName}" resolves outside the plugin directory`,
+        code: 'path_traversal',
+      })
+      continue
+    }
+
+    // Verify realpath containment and read module source separately from analysis
+    let modRealPath: string
+    let modSrc: string
     try {
-      const modSrc = await readFile(modFullPath, { encoding: 'utf-8' })
+      modRealPath = await realpath(modFullPath)
+      if (isRelativePathEscape(path.relative(realPluginRoot, modRealPath))) {
+        errors.push({
+          path: `modules.${modName}`,
+          message: `Hook module "${modName}" traverses a symlink outside the plugin directory`,
+          code: 'symlink_escapes_plugin',
+        })
+        continue
+      }
+      modSrc = await readFile(modRealPath, { encoding: 'utf-8' })
+    } catch (readErr: unknown) {
+      if (!isExplicit && getErrnoCode(readErr) === 'ENOENT') {
+        // Implicit default register.ts / register.js probe — optional
+        continue
+      }
+      errors.push({
+        path: `modules.${modName}`,
+        message: `Failed to read hook module "${modName}": ${errorMessage(readErr)}`,
+        code: getErrnoCode(readErr),
+      })
+      continue
+    }
+
+    try {
       if (managedHooksNote !== undefined) {
         notes.push(
           `[${modName}] hooks are skipped here (does not load where only managed hooks may): ${managedHooksNote}`,
@@ -2679,7 +2934,7 @@ async function validateHooksJson(
         resolveImport: (spec, from) =>
           resolveRelativeModuleImport(
             spec,
-            from === modName ? modFullPath : from,
+            from === modName ? modRealPath : from,
           ),
       })
       notes.push(...analysis.notes)
@@ -2701,8 +2956,6 @@ async function validateHooksJson(
       }
 
       // Official 2.1.323 #1966: type-check TypeScript hooks modules (findings as warnings; --strict fails).
-      const resolvedPluginRoot =
-        pluginDir ?? path.dirname(path.dirname(filePath))
       let manifestDeps: unknown
       try {
         const rawManifest = readFileSync(
@@ -2724,7 +2977,7 @@ async function validateHooksJson(
       const tc = typeCheckPluginHooksModule({
         pluginRoot: resolvedPluginRoot,
         moduleSpec: modName,
-        entryPath: modFullPath,
+        entryPath: modRealPath,
         dependencies: manifestDeps,
       })
       notes.push(...tc.notes)
@@ -2755,9 +3008,7 @@ async function validateHooksJson(
           stateAnalysis.stateReads.length > 0 ||
           stateAnalysis.stateWrites.length > 0
         ) {
-          const resolvedPluginDir =
-            pluginDir ?? path.dirname(path.dirname(filePath))
-          const contract = await readPluginTypesContract(resolvedPluginDir)
+          const contract = await readPluginTypesContract(resolvedPluginRoot)
           if (contract.hasManifest) {
             if (
               contract.isRefused &&
@@ -2787,8 +3038,11 @@ async function validateHooksJson(
           }
         }
       }
-    } catch {
-      // Missing or unreadable module handled elsewhere
+    } catch (analysisErr: unknown) {
+      errors.push({
+        path: `modules.${modName}`,
+        message: `Failed to analyze hook module "${modName}": ${errorMessage(analysisErr)}`,
+      })
     }
   }
 
@@ -2976,11 +3230,7 @@ export async function checkPluginEntryPathSafety(
   entryPath: string,
 ): Promise<{ safe: true } | { safe: false; reason: string; code: string }> {
   const rel = path.relative(pluginDir, entryPath)
-  if (
-    rel.startsWith('..') ||
-    path.isAbsolute(rel) ||
-    rel.split(path.sep).includes('..')
-  ) {
+  if (isRelativePathEscape(rel) || rel.split(/[/\\]/).includes('..')) {
     return {
       safe: false,
       code: 'path_traversal',
@@ -2995,30 +3245,28 @@ export async function checkPluginEntryPathSafety(
     }
   }
   try {
-    const st = await lstat(entryPath)
-    if (st.isSymbolicLink()) {
-      const [rootReal, targetReal] = await Promise.all([
-        realpath(pluginDir),
-        realpath(entryPath),
-      ])
-      const realRel = path.relative(rootReal, targetReal)
-      if (
-        realRel.startsWith('..') ||
-        path.isAbsolute(realRel) ||
-        realRel.split(path.sep).includes('..')
-      ) {
-        return {
-          safe: false,
-          code: 'symlink_escapes_plugin',
-          reason: `Symlink escapes plugin directory: ${rel} -> ${targetReal}`,
-        }
+    // Always resolve realpath (not only when leaf is a symlink) so intermediate
+    // symlink directories like `skills/escape-link/SKILL.md` are caught too.
+    const [rootReal, targetReal] = await Promise.all([
+      realpath(pluginDir),
+      realpath(entryPath),
+    ])
+    const realRel = path.relative(rootReal, targetReal)
+    if (
+      isRelativePathEscape(realRel) ||
+      realRel.split(/[/\\]/).includes('..')
+    ) {
+      return {
+        safe: false,
+        code: 'symlink_escapes_plugin',
+        reason: `Symlink escapes plugin directory: ${rel} -> ${targetReal}`,
       }
-      if (isPluginPathInMcpbCache(rootReal, targetReal)) {
-        return {
-          safe: false,
-          code: 'symlink_to_mcpb_cache',
-          reason: `Symlink (${rel}) is unsafe: ${PLUGIN_MCPB_CACHE_UNSAFE_REASON}`,
-        }
+    }
+    if (isPluginPathInMcpbCache(rootReal, targetReal)) {
+      return {
+        safe: false,
+        code: 'symlink_to_mcpb_cache',
+        reason: `Symlink (${rel}) is unsafe: ${PLUGIN_MCPB_CACHE_UNSAFE_REASON}`,
       }
     }
   } catch (err) {
@@ -3029,6 +3277,12 @@ export async function checkPluginEntryPathSafety(
         code: errno === 'ELOOP' ? 'symlink_loop' : 'dangling_symlink',
         reason: `Broken or circular symlink in plugin directory: ${rel}`,
       }
+    }
+    // Fail CLOSED on any unexpected filesystem error (EACCES, EPERM, ENOTDIR, etc.)
+    return {
+      safe: false,
+      code: 'path_check_error',
+      reason: `Failed to verify plugin path safety for ${rel}: ${errorMessage(err)}`,
     }
   }
   return { safe: true }
@@ -3058,8 +3312,15 @@ export async function scanPluginUnsafePathsAndLinks(
     }
   }
 
+  const MAX_SCAN_DEPTH = 16
   const walk = async (dir: string, depth: number): Promise<void> => {
-    if (depth > 16) return
+    if (depth > MAX_SCAN_DEPTH) {
+      warnings.push({
+        path: path.relative(pluginDir, dir) || '.',
+        message: `Directory nesting exceeded maximum scan depth (${MAX_SCAN_DEPTH}); deeper entries were not scanned`,
+      })
+      return
+    }
     let entries: Dirent[]
     try {
       entries = await readdir(dir, { withFileTypes: true })
@@ -3094,7 +3355,7 @@ export async function scanPluginUnsafePathsAndLinks(
           const dirReal = await realpath(fullPath)
           if (visitedDirs.has(dirReal)) continue
           const dirRel = path.relative(rootReal, dirReal)
-          if (dirRel.startsWith('..') || path.isAbsolute(dirRel)) {
+          if (isRelativePathEscape(dirRel)) {
             errors.push({
               path: rel,
               message: `Directory escapes plugin root: ${rel}`,

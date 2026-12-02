@@ -21,6 +21,7 @@ import type { McpHTTPServerConfig, McpSSEServerConfig } from '../types.js'
 import { getLoggingSafeMcpBaseUrl } from '../utils.js'
 import {
   executeSsrfBoundFetchHop,
+  isLoopbackHttpUrl,
   stripCrossOriginCredentialHeaders,
 } from '../xaaIdpLogin.js'
 import { IssuerEchoCrossOriginError } from './errorsAndKeys.js'
@@ -160,16 +161,109 @@ function isSameOriginUrl(a: string | URL, b: string | URL): boolean {
  * and strip `authorization`/`cookie`/`proxy-authorization` on any cross-origin
  * redirect.
  */
+class OAuthEndpointSsrfError extends Error {
+  readonly code = 'ERR_OAUTH_SSRF_BLOCKED'
+  constructor(message: string) {
+    super(message)
+    this.name = 'OAuthEndpointSsrfError'
+  }
+}
+
+function isOAuthSsrfBlockedError(err: unknown): boolean {
+  if (err instanceof OAuthEndpointSsrfError) return true
+  if (!(err instanceof Error)) return false
+  const code = (err as { code?: unknown }).code
+  if (
+    code === 'ERR_HTTP_HOOK_BLOCKED_ADDRESS' ||
+    code === 'ERR_OAUTH_SSRF_BLOCKED'
+  ) {
+    return true
+  }
+  return err.message.startsWith('Stopped an OAuth request:')
+}
+
+export function assertSafeOAuthEndpointUrl(
+  rawUrl: string,
+  label: string,
+  options: { allowLoopback: boolean },
+): void {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    throw new OAuthEndpointSsrfError(
+      `Stopped an OAuth request: invalid ${label} URL`,
+    )
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new OAuthEndpointSsrfError(
+      `Stopped an OAuth request: disallowed scheme ${parsed.protocol} for ${label}`,
+    )
+  }
+  if (
+    isBlockedHostnameOrIp(parsed.hostname, {
+      allowLoopback: options.allowLoopback,
+    })
+  ) {
+    throw new OAuthEndpointSsrfError(
+      `Stopped an OAuth request: blocked SSRF target ${formatGuardOrigin(parsed)} in ${label}.`,
+    )
+  }
+}
+
+export function assertSafeOAuthMetadataEndpoints(
+  metadata:
+    | {
+        token_endpoint?: unknown
+        registration_endpoint?: unknown
+        revocation_endpoint?: unknown
+      }
+    | undefined,
+  options: { allowLoopback: boolean; authorizationServerUrl?: string },
+): void {
+  if (
+    typeof options.authorizationServerUrl === 'string' &&
+    options.authorizationServerUrl.length > 0
+  ) {
+    assertSafeOAuthEndpointUrl(
+      options.authorizationServerUrl,
+      'authorization_server',
+      options,
+    )
+  }
+  if (!metadata || typeof metadata !== 'object') return
+  const endpoints: Array<[string, unknown]> = [
+    ['token_endpoint', metadata.token_endpoint],
+    ['registration_endpoint', metadata.registration_endpoint],
+    ['revocation_endpoint', metadata.revocation_endpoint],
+  ]
+  for (const [label, candidate] of endpoints) {
+    if (typeof candidate === 'string' && candidate.length > 0) {
+      assertSafeOAuthEndpointUrl(candidate, label, options)
+    }
+  }
+}
+
 export function wrapFetchWithOAuthRedirectGuard(
   baseFetch: FetchLike,
-  options?: { maxRedirects?: number },
+  options?: { maxRedirects?: number; allowLoopback?: boolean },
 ): FetchLike {
   const maxRedirects = options?.maxRedirects ?? MAX_AUTH_HEADER_REDIRECTS
   return async (input: string | URL, init?: RequestInit) => {
+    let currentUrl = new URL(String(input))
+    const allowLoopback =
+      options?.allowLoopback ?? isLoopbackHttpUrl(currentUrl)
+    if (
+      options?.allowLoopback !== undefined &&
+      isBlockedHostnameOrIp(currentUrl.hostname, { allowLoopback })
+    ) {
+      throw new Error(
+        `Stopped an OAuth request: blocked SSRF target ${formatGuardOrigin(currentUrl)}.`,
+      )
+    }
     if ((init?.redirect ?? 'follow') !== 'follow') {
       return baseFetch(input, init)
     }
-    let currentUrl = new URL(String(input))
     let currentInit: RequestInit = { ...(init ?? {}), redirect: 'manual' }
     let currentMethod = (currentInit.method ?? 'GET').toUpperCase()
     for (let hop = 0; ; hop++) {
@@ -214,7 +308,7 @@ export function wrapFetchWithOAuthRedirectGuard(
           `Stopped an OAuth request: refusing HTTPS to HTTP redirect downgrade from ${formatGuardOrigin(currentUrl)} to ${formatGuardOrigin(nextUrl)}.`,
         )
       }
-      if (isBlockedHostnameOrIp(nextUrl.hostname, { allowLoopback: true })) {
+      if (isBlockedHostnameOrIp(nextUrl.hostname, { allowLoopback })) {
         throw new Error(
           `Stopped an OAuth request: refusing redirect to blocked SSRF target ${formatGuardOrigin(nextUrl)}.`,
         )
@@ -375,7 +469,10 @@ export function wrapAuthFetchWithHeaders(
   serverName: string,
   serverConfig: McpSSEServerConfig | McpHTTPServerConfig,
   baseFetch: FetchLike,
+  options?: { allowLoopback?: boolean },
 ): FetchLike {
+  const allowLoopback =
+    options?.allowLoopback ?? isLoopbackHttpUrl(serverConfig.url)
   let headersPromise: Promise<Headers> | undefined
   return async (url: string | URL, init?: RequestInit) => {
     const isGet = (init?.method ?? 'GET').toUpperCase() === 'GET'
@@ -410,7 +507,7 @@ export function wrapAuthFetchWithHeaders(
           `Stopped an OAuth request: refusing HTTPS to HTTP redirect downgrade from ${formatGuardOrigin(currentParsed)} to ${formatGuardOrigin(nextUrl)}.`,
         )
       }
-      if (isBlockedHostnameOrIp(nextUrl.hostname, { allowLoopback: true })) {
+      if (isBlockedHostnameOrIp(nextUrl.hostname, { allowLoopback })) {
         throw new Error(
           `Stopped an OAuth request: refusing redirect to blocked SSRF target ${formatGuardOrigin(nextUrl)}.`,
         )
@@ -443,63 +540,86 @@ export function wrapAuthFetchWithHeaders(
 export function createAuthFetch(options?: {
   fetchFn?: FetchLike
   lookup?: typeof ssrfGuardedLookup
+  allowLoopback?: boolean
 }): FetchLike {
   const customFetchFn = options?.fetchFn
   const customLookup = options?.lookup
-  const rawFetch: FetchLike = async (url: string | URL, init?: RequestInit) => {
-    const parsedUrl = new URL(String(url))
-    const timeoutSignal = AbortSignal.timeout(AUTH_REQUEST_TIMEOUT_MS)
-    const isPost = init?.method?.toUpperCase() === 'POST'
+  const configuredAllowLoopback = options?.allowLoopback
 
-    // No existing signal - just use timeout
-    if (!init?.signal) {
-      const response = await executeSsrfBoundFetchHop(
-        parsedUrl,
-        { ...init, signal: timeoutSignal },
-        {
-          fetchFn: customFetchFn,
-          lookup: customLookup,
-          errorPrefix: 'Stopped an OAuth request',
-        },
-      )
-      return isPost ? normalizeOAuthErrorBody(response) : response
-    }
+  const buildHopFetch = (allowLoopback: boolean): FetchLike => {
+    return async (url: string | URL, init?: RequestInit) => {
+      const parsedUrl = new URL(String(url))
+      const timeoutSignal = AbortSignal.timeout(AUTH_REQUEST_TIMEOUT_MS)
+      const isPost = init?.method?.toUpperCase() === 'POST'
 
-    // Combine signals: abort when either fires
-    const controller = new AbortController()
-    const abort = () => controller.abort()
+      if (!init?.signal) {
+        const response = await executeSsrfBoundFetchHop(
+          parsedUrl,
+          { ...init, signal: timeoutSignal },
+          {
+            fetchFn: customFetchFn,
+            lookup: customLookup,
+            errorPrefix: 'Stopped an OAuth request',
+            allowLoopback,
+          },
+        )
+        return isPost ? normalizeOAuthErrorBody(response) : response
+      }
 
-    init.signal.addEventListener('abort', abort)
-    timeoutSignal.addEventListener('abort', abort)
+      const controller = new AbortController()
+      const abort = () => controller.abort()
 
-    // Cleanup to prevent event listener leaks after fetch completes
-    const cleanup = () => {
-      init.signal?.removeEventListener('abort', abort)
-      timeoutSignal.removeEventListener('abort', abort)
-    }
+      init.signal.addEventListener('abort', abort)
+      timeoutSignal.addEventListener('abort', abort)
 
-    if (init.signal.aborted) {
-      controller.abort()
-    }
+      const cleanup = () => {
+        init.signal?.removeEventListener('abort', abort)
+        timeoutSignal.removeEventListener('abort', abort)
+      }
 
-    try {
-      const response = await executeSsrfBoundFetchHop(
-        parsedUrl,
-        { ...init, signal: controller.signal },
-        {
-          fetchFn: customFetchFn,
-          lookup: customLookup,
-          errorPrefix: 'Stopped an OAuth request',
-        },
-      )
-      cleanup()
-      return isPost ? normalizeOAuthErrorBody(response) : response
-    } catch (error) {
-      cleanup()
-      throw error
+      if (init.signal.aborted) {
+        controller.abort()
+      }
+
+      try {
+        const response = await executeSsrfBoundFetchHop(
+          parsedUrl,
+          { ...init, signal: controller.signal },
+          {
+            fetchFn: customFetchFn,
+            lookup: customLookup,
+            errorPrefix: 'Stopped an OAuth request',
+            allowLoopback,
+          },
+        )
+        cleanup()
+        return isPost ? normalizeOAuthErrorBody(response) : response
+      } catch (error) {
+        cleanup()
+        throw error
+      }
     }
   }
-  return wrapFetchWithOAuthRedirectGuard(rawFetch)
+
+  if (configuredAllowLoopback !== undefined) {
+    return wrapFetchWithOAuthRedirectGuard(
+      buildHopFetch(configuredAllowLoopback),
+      { allowLoopback: configuredAllowLoopback },
+    )
+  }
+
+  const loopbackGuarded = wrapFetchWithOAuthRedirectGuard(buildHopFetch(true), {
+    allowLoopback: true,
+  })
+  const remoteGuarded = wrapFetchWithOAuthRedirectGuard(buildHopFetch(false), {
+    allowLoopback: false,
+  })
+  return (input: string | URL, init?: RequestInit) => {
+    const isInitialLoopback = isLoopbackHttpUrl(String(input))
+    return isInitialLoopback
+      ? loopbackGuarded(input, init)
+      : remoteGuarded(input, init)
+  }
 }
 
 const TENGU_MCP_ISSUER_STRICT_ECHO = 'tengu_mcp_issuer_strict_echo'
@@ -706,19 +826,27 @@ export async function fetchAuthServerMetadata(
   fetchFn?: FetchLike,
   resourceMetadataUrl?: URL,
   serverConfigForAnalytics?: McpSSEServerConfig | McpHTTPServerConfig,
+  options?: { allowLoopback?: boolean },
 ): Promise<Awaited<ReturnType<typeof discoverAuthorizationServerMetadata>>> {
+  const allowLoopback = options?.allowLoopback ?? isLoopbackHttpUrl(serverUrl)
+  const authFetch = fetchFn ?? createAuthFetch({ allowLoopback })
+
   if (configuredMetadataUrl) {
     if (!configuredMetadataUrl.startsWith('https://')) {
       throw new Error(
         `authServerMetadataUrl must use https:// (got: ${configuredMetadataUrl})`,
       )
     }
-    const authFetch = fetchFn ?? createAuthFetch()
+    assertSafeOAuthEndpointUrl(configuredMetadataUrl, 'authServerMetadataUrl', {
+      allowLoopback,
+    })
     const response = await authFetch(configuredMetadataUrl, {
       headers: { Accept: 'application/json' },
     })
     if (response.ok) {
-      return parseAuthorizationServerMetadata(await response.json())
+      const parsed = parseAuthorizationServerMetadata(await response.json())
+      assertSafeOAuthMetadataEndpoints(parsed, { allowLoopback })
+      return parsed
     }
     throw new Error(
       `HTTP ${response.status} fetching configured auth server metadata from ${configuredMetadataUrl}`,
@@ -728,11 +856,15 @@ export async function fetchAuthServerMetadata(
   try {
     const { authorizationServerUrl, authorizationServerMetadata } =
       await discoverOAuthServerInfo(serverUrl, {
-        ...(fetchFn && { fetchFn }),
+        fetchFn: authFetch,
         ...(resourceMetadataUrl && { resourceMetadataUrl }),
         skipIssuerMetadataValidation: true,
       })
     if (authorizationServerMetadata) {
+      assertSafeOAuthMetadataEndpoints(authorizationServerMetadata, {
+        allowLoopback,
+        authorizationServerUrl,
+      })
       evaluateIssuerEchoPolicy({
         serverName,
         site: 'rfc9728_chain',
@@ -743,30 +875,29 @@ export async function fetchAuthServerMetadata(
       return authorizationServerMetadata
     }
   } catch (err) {
-    if (err instanceof IssuerEchoCrossOriginError) {
+    if (
+      err instanceof IssuerEchoCrossOriginError ||
+      isOAuthSsrfBlockedError(err)
+    ) {
       throw err
     }
-    // Any error from the RFC 9728 → RFC 8414 chain (5xx from the root or
-    // resolved-AS probe, schema parse failure, network error) — fall through
-    // to the legacy path-aware retry.
     logMCPDebug(
       serverName,
       `RFC 9728 discovery failed, falling back: ${errorMessage(err)}`,
     )
   }
 
-  // Fallback only when the URL has a path component; for root URLs the SDK's
-  // own fallback already probed the same endpoints.
   const url = new URL(serverUrl)
   if (url.pathname === '/') {
     return undefined
   }
   try {
     const metadata = await discoverAuthorizationServerMetadata(url, {
-      ...(fetchFn && { fetchFn }),
+      fetchFn: authFetch,
       skipIssuerValidation: true,
     })
     if (metadata) {
+      assertSafeOAuthMetadataEndpoints(metadata, { allowLoopback })
       evaluateIssuerEchoPolicy({
         serverName,
         site: 'legacy_path_fallback',
@@ -777,7 +908,10 @@ export async function fetchAuthServerMetadata(
     }
     return metadata
   } catch (err) {
-    if (err instanceof IssuerEchoCrossOriginError) {
+    if (
+      err instanceof IssuerEchoCrossOriginError ||
+      isOAuthSsrfBlockedError(err)
+    ) {
       throw err
     }
     logMCPDebug(

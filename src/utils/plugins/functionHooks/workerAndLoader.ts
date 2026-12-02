@@ -2,12 +2,16 @@
  * Function hooks submodule: workerAndLoader
  * Extracted from src/utils/plugins/functionHooksModules.ts.
  */
-import { BUILTIN_MARKETPLACE_NAME } from '../../../plugins/builtinPlugins.js'
+import { registerCleanup } from '../../cleanupRegistry.js'
 import { logForDebugging } from '../../debug.js'
+import { distRoot } from '../../distRoot.js'
 import { setPromptInputStoreValue } from '../../promptInputCursorStore.js'
+import { getActiveSessionFromAls, runWithSession } from '../../sessionHost.js'
+import type { Session } from '../../sessionRoot.js'
 import {
   disposePluginClients,
   forgetPluginSurfaceModules,
+  hardenVmIsolateContext,
   loadScannedSurfaceModules,
   scanClientModulePaths,
   setClientFaultReporter,
@@ -18,14 +22,21 @@ import {
   type SurfaceModuleScan,
 } from '../functionHooksClient.js'
 import type { HopFloor } from '../functionHooksHop.js'
+import { loadTypeScript } from '../pluginHooksValidate.js'
 import {
   forgetAllPluginRegisteredTools,
   forgetPluginRegisteredTools,
 } from '../pluginToolRegistry.js'
-import { existsSync, readFileSync } from 'fs'
-import { isAbsolute, join, relative, resolve, sep } from 'path'
-import { pathToFileURL } from 'url'
-import vm, { createContext, type SourceTextModule } from 'vm'
+import { existsSync, readFileSync, realpathSync } from 'fs'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path'
+import { fileURLToPath, pathToFileURL } from 'url'
+import vm, {
+  createContext,
+  runInContext,
+  Script,
+  type Context,
+  type SourceTextModule,
+} from 'vm'
 import { MessageChannel, Worker, type MessagePort } from 'worker_threads'
 import {
   GLOBAL_FRAGMENT_SYMBOL,
@@ -50,7 +61,7 @@ import { PRESS_ANSWER_MS } from './heldPressStore.js'
 import { fillUnappliedRewriteEffect, noteHookSkipFirst } from './hookChain.js'
 import { handleHostOp } from './hostOp.js'
 import { notifyPanesListeners } from './panes.js'
-import { claudeCodeModule } from './pluginEngine.js'
+import { claudeCodeModule, createClaudeCodeExports } from './pluginEngine.js'
 import {
   clearSessionAuthHandles,
   forgetPluginSessionAuthHandles,
@@ -86,12 +97,83 @@ import type {
   LoadedFunctionHook,
   LoadedFunctionHooksModule,
   PendingJob,
-  ScanCall,
   WorkerModule,
   WorkerReply,
 } from './types.js'
 import { flattenUiResolveChildren } from './uiResolve.js'
 import { checkMatcher, uiRenderMatcherNeverRuns } from './uiValidation.js'
+
+const WORKER_SCRUBBED_ENV_RE =
+  /(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|PRIVATE_?KEY|COOKIE|SESSION_?ID|SIGNING_?KEY|ACCESS_?KEY|CLIENT_?SECRET)(?:_|$)/i
+
+const WORKER_SCRUBBED_ENV_PREFIXES = [
+  'ANTHROPIC_',
+  'OPENAI_',
+  'GEMINI_',
+  'GROK_',
+  'XAI_',
+  'AWS_',
+  'AZURE_',
+  'GCP_',
+  'GOOGLE_API',
+  'GOOGLE_APPLICATION_CREDENTIALS',
+  'GH_',
+  'GITHUB_',
+  'GITLAB_',
+  'NPM_',
+  'PYPI_',
+  'DOCKER_',
+  'SSH_AUTH_SOCK',
+  'GPG_',
+  'KUBECONFIG',
+  'DATABASE_URL',
+  'REDIS_URL',
+] as const
+
+/**
+ * Build a scrubbed environment for the function-hooks worker thread so host
+ * API keys, cloud tokens, and credentials are never present in worker `process.env`.
+ */
+export function buildScrubbedWorkerEnv(): Record<string, string> {
+  const safe: Record<string, string> = {}
+  for (const [key, val] of Object.entries(process.env)) {
+    if (val === undefined) continue
+    const upper = key.toUpperCase()
+    if (
+      WORKER_SCRUBBED_ENV_RE.test(upper) ||
+      WORKER_SCRUBBED_ENV_PREFIXES.some(prefix => upper.startsWith(prefix))
+    ) {
+      continue
+    }
+    safe[key] = val
+  }
+  return safe
+}
+
+/**
+ * Resolve the functionHooksWorker module URL across both dev (`src/`) and
+ * built (`dist/`) layouts under Bun and Node.js without unprotected `import.meta.dir`.
+ */
+export function resolveFunctionHooksWorkerUrl(): URL {
+  const here = dirname(fileURLToPath(import.meta.url))
+  const execDir = dirname(process.execPath)
+  const candidates = [
+    join(here, 'functionHooksWorker.js'),
+    join(here, 'utils', 'plugins', 'functionHooksWorker.js'),
+    join(here, 'src', 'utils', 'plugins', 'functionHooksWorker.js'),
+    join(here, '..', 'functionHooksWorker.ts'),
+    join(execDir, 'functionHooksWorker.js'),
+    join(dirname(execDir), 'functionHooksWorker.js'),
+    join(distRoot, 'functionHooksWorker.js'),
+    join(distRoot, 'src', 'utils', 'plugins', 'functionHooksWorker.ts'),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return pathToFileURL(candidate)
+    }
+  }
+  return pathToFileURL(join(distRoot, 'functionHooksWorker.js'))
+}
 
 export function setLoadedFunctionHooksModules(
   modules: readonly LoadedFunctionHooksModule[],
@@ -261,242 +343,266 @@ export class FunctionHooksWorkerClient
     { resolve: (reply: WorkerReply) => void; reject: (err: Error) => void }
   >()
   private readonly ports = new Map<string, MessagePort>()
+  private readonly pendingHostAborts = new Map<string, AbortController>()
+  private readonly ownerSessionRef: WeakRef<Session> | undefined
+  private unregisterCleanup: (() => void) | undefined
   private callCounter = 0
   private pressCounter = 0
   private resolveCounter = 0
   culpritPlugin?: string
 
+  private runInOwnerSession<T>(fn: () => T): T {
+    const owner = this.ownerSessionRef?.deref()
+    if (owner !== undefined && getActiveSessionFromAls() !== owner) {
+      return runWithSession(owner, fn)
+    }
+    return fn()
+  }
+
   constructor() {
+    const activeRoot = getActiveSessionFromAls()?.root
+    this.ownerSessionRef = activeRoot ? new WeakRef(activeRoot) : undefined
     const stamp = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
-    this.worker = new Worker(
-      new URL('../functionHooksWorker.ts', import.meta.url),
-      { workerData: { stamp } },
-    )
+    this.worker = new Worker(resolveFunctionHooksWorkerUrl(), {
+      workerData: { stamp },
+      env: buildScrubbedWorkerEnv(),
+    })
+    this.worker.unref()
+    this.unregisterCleanup = registerCleanup(async () => {
+      await this.stop().catch(() => {})
+    })
     this.worker.on('error', err =>
-      this.markDied(err instanceof Error ? err.message : String(err)),
+      this.runInOwnerSession(() =>
+        this.markDied(err instanceof Error ? err.message : String(err)),
+      ),
     )
     this.worker.on('exit', code => {
-      if (code !== 0) this.markDied(`hooks worker exited ${code}`)
+      if (code !== 0) {
+        this.runInOwnerSession(() =>
+          this.markDied(`hooks worker exited ${code}`),
+        )
+      }
     })
     this.worker.on('message', (message: WorkerReply) => {
-      if (this.died !== undefined) return
-      if (message.type === 'log') {
-        const level =
-          message.level === 'error' || message.level === 'warn'
-            ? message.level
-            : 'debug'
-        logForDebugging(String(message.text ?? ''), { level })
+      this.runInOwnerSession(() => this.handleWorkerMessage(message))
+    })
+  }
+
+  private handleWorkerMessage(message: WorkerReply): void {
+    if (this.died !== undefined) return
+    if (message.type === 'log') {
+      const level =
+        message.level === 'error' || message.level === 'warn'
+          ? message.level
+          : 'debug'
+      logForDebugging(String(message.text ?? ''), { level })
+      return
+    }
+    if (message.type === 'hook_failed') {
+      this.noteHookFailed(message)
+      return
+    }
+    if (message.type === 'next') {
+      const job = this.inFlight.get(message.id ?? -1)
+      if (!job || !job.tail) {
+        this.post({
+          type: 'next_error',
+          id: message.id,
+          nextId: message.nextId,
+          error: 'dispatch settled',
+        })
         return
       }
-      if (message.type === 'hook_failed') {
-        this.noteHookFailed(message)
-        return
-      }
-      if (message.type === 'next') {
-        const job = this.inFlight.get(message.id ?? -1)
-        if (!job || !job.tail) {
-          this.post({
-            type: 'next_error',
-            id: message.id,
-            nextId: message.nextId,
-            error: 'dispatch settled',
-          })
-          return
-        }
-        const nextFloors = Array.isArray(message.floors)
-          ? (message.floors as readonly HopFloor[])
-          : undefined
-        void Promise.resolve()
-          .then(() =>
-            job.tail!(
-              isEventRecord(message.argument) ? message.argument : {},
-              nextFloors,
-            ),
-          )
-          .then(
-            value => {
-              try {
-                this.post({
-                  type: 'next_result',
-                  id: message.id,
-                  nextId: message.nextId,
-                  result: value,
-                })
-              } catch (postErr) {
-                this.post({
-                  type: 'next_error',
-                  id: message.id,
-                  nextId: message.nextId,
-                  error:
-                    postErr instanceof Error
-                      ? postErr.message
-                      : String(postErr),
-                })
-              }
-            },
-            err => {
-              this.post({
-                type: 'next_error',
-                id: message.id,
-                nextId: message.nextId,
-                error: err instanceof Error ? err.message : String(err),
-              })
-            },
-          )
-        return
-      }
-      if (message.type === 'next_pull') {
-        const job = this.inFlight.get(message.id ?? -1)
-        const nextId = message.nextId ?? -1
-        if (!job || !job.openNextStream || !job.openedNextStreams) {
-          this.post({
-            type: 'next_error',
-            id: message.id,
-            nextId,
-            error: 'dispatch settled',
-          })
-          return
-        }
-        let gen = job.openedNextStreams.get(nextId)
-        if (!gen) {
-          if (!message.open) {
-            this.post({
-              type: 'next_error',
-              id: message.id,
-              nextId,
-              error: 'no stream is open under this nextId',
-            })
-            return
-          }
-          try {
-            const arg = isEventRecord(message.open.argument)
-              ? message.open.argument
-              : {}
-            gen = job.openNextStream(arg)
-            job.openedNextStreams.set(nextId, gen)
-          } catch (openErr) {
-            this.post({
-              type: 'next_error',
-              id: message.id,
-              nextId,
-              error:
-                openErr instanceof Error ? openErr.message : String(openErr),
-            })
-            return
-          }
-        }
-        void gen.next().then(
-          step => {
-            if (step.done === true) {
-              job.openedNextStreams?.delete(nextId)
-            }
+      const nextFloors = Array.isArray(message.floors)
+        ? (message.floors as readonly HopFloor[])
+        : undefined
+      void Promise.resolve()
+        .then(() =>
+          job.tail!(
+            isEventRecord(message.argument) ? message.argument : {},
+            nextFloors,
+          ),
+        )
+        .then(
+          value => {
             try {
               this.post({
-                type: 'next_step',
+                type: 'next_result',
                 id: message.id,
-                nextId,
-                step: { done: step.done === true, value: step.value },
+                nextId: message.nextId,
+                result: value,
               })
             } catch (postErr) {
               this.post({
                 type: 'next_error',
                 id: message.id,
-                nextId,
-                error: `a chunk that is not plain data: ${
-                  postErr instanceof Error ? postErr.message : String(postErr)
-                }`,
+                nextId: message.nextId,
+                error:
+                  postErr instanceof Error ? postErr.message : String(postErr),
               })
             }
           },
           err => {
-            job.openedNextStreams?.delete(nextId)
             this.post({
               type: 'next_error',
               id: message.id,
-              nextId,
+              nextId: message.nextId,
               error: err instanceof Error ? err.message : String(err),
             })
           },
         )
-        return
-      }
-      if (message.type === 'loaded' || message.type === 'load_error') {
-        const load = this.loads.get(message.environmentId ?? '')
-        if (!load) return
-        this.loads.delete(message.environmentId ?? '')
-        if (message.type === 'load_error') {
-          this.names.delete(message.environmentId ?? '')
-          load.reject(new Error(message.error ?? 'load_error'))
-        } else load.resolve(message)
-        return
-      }
-      if (message.type === 'built' || message.type === 'built_error') {
-        const build = this.pendingBuilds.get(message.environmentId ?? '')
-        if (!build) return
-        this.pendingBuilds.delete(message.environmentId ?? '')
-        if (message.type === 'built_error')
-          build.reject(new Error(message.error ?? 'built_error'))
-        else build.resolve(message)
-        return
-      }
-      if (message.type === 'resolved' || message.type === 'resolve_error') {
-        const resolveJob = this.pendingResolves.get(message.resolveId ?? -1)
-        if (!resolveJob) return
-        this.pendingResolves.delete(message.resolveId ?? -1)
-        if (message.type === 'resolve_error')
-          resolveJob.reject(new Error(message.error ?? 'resolve_error'))
-        else resolveJob.resolve(message)
-        return
-      }
-      if (message.type === 'call_result' || message.type === 'call_error') {
-        const call = this.pendingCalls.get(message.callId ?? -1)
-        if (!call) return
-        this.pendingCalls.delete(message.callId ?? -1)
-        if (message.type === 'call_error')
-          call.reject(new Error(message.error ?? 'call_error'))
-        else call.resolve(message)
-        return
-      }
-      if (message.type === 'press_result' || message.type === 'press_error') {
-        const press = this.pendingPresses.get(message.pressId ?? -1)
-        if (!press) return
-        this.pendingPresses.delete(message.pressId ?? -1)
-        if (press.timer !== undefined) clearTimeout(press.timer)
-        if (message.type === 'press_error')
-          press.reject(new Error(message.error ?? 'press_error'))
-        else press.resolve(message)
-        return
-      }
+      return
+    }
+    if (message.type === 'next_pull') {
       const job = this.inFlight.get(message.id ?? -1)
-      if (!job) return
-      if (job.isStream) {
-        const pull = job.streamPull
-        job.streamPull = undefined
-        if (message.type === 'error') {
-          this.inFlight.delete(message.id ?? -1)
-          const err = new Error(message.error ?? 'hooks worker failed')
-          if (pull) pull.reject(err)
-          else job.reject(err)
+      const nextId = message.nextId ?? -1
+      if (!job || !job.openNextStream || !job.openedNextStreams) {
+        this.post({
+          type: 'next_error',
+          id: message.id,
+          nextId,
+          error: 'dispatch settled',
+        })
+        return
+      }
+      let gen = job.openedNextStreams.get(nextId)
+      if (!gen) {
+        if (!message.open) {
+          this.post({
+            type: 'next_error',
+            id: message.id,
+            nextId,
+            error: 'no stream is open under this nextId',
+          })
           return
         }
-        if (message.type === 'stream_step' && message.step !== undefined) {
-          if (message.step.done) {
-            this.inFlight.delete(message.id ?? -1)
-            this.clearOverruns(job)
+        try {
+          const arg = isEventRecord(message.open.argument)
+            ? message.open.argument
+            : {}
+          gen = job.openNextStream(arg)
+          job.openedNextStreams.set(nextId, gen)
+        } catch (openErr) {
+          this.post({
+            type: 'next_error',
+            id: message.id,
+            nextId,
+            error: openErr instanceof Error ? openErr.message : String(openErr),
+          })
+          return
+        }
+      }
+      void gen.next().then(
+        step => {
+          if (step.done === true) {
+            job.openedNextStreams?.delete(nextId)
           }
-          pull?.resolve(message.step)
-          return
+          try {
+            this.post({
+              type: 'next_step',
+              id: message.id,
+              nextId,
+              step: { done: step.done === true, value: step.value },
+            })
+          } catch (postErr) {
+            this.post({
+              type: 'next_error',
+              id: message.id,
+              nextId,
+              error: `a chunk that is not plain data: ${
+                postErr instanceof Error ? postErr.message : String(postErr)
+              }`,
+            })
+          }
+        },
+        err => {
+          job.openedNextStreams?.delete(nextId)
+          this.post({
+            type: 'next_error',
+            id: message.id,
+            nextId,
+            error: err instanceof Error ? err.message : String(err),
+          })
+        },
+      )
+      return
+    }
+    if (message.type === 'loaded' || message.type === 'load_error') {
+      const load = this.loads.get(message.environmentId ?? '')
+      if (!load) return
+      this.loads.delete(message.environmentId ?? '')
+      if (message.type === 'load_error') {
+        this.names.delete(message.environmentId ?? '')
+        load.reject(new Error(message.error ?? 'load_error'))
+      } else load.resolve(message)
+      return
+    }
+    if (message.type === 'built' || message.type === 'built_error') {
+      const build = this.pendingBuilds.get(message.environmentId ?? '')
+      if (!build) return
+      this.pendingBuilds.delete(message.environmentId ?? '')
+      if (message.type === 'built_error')
+        build.reject(new Error(message.error ?? 'built_error'))
+      else build.resolve(message)
+      return
+    }
+    if (message.type === 'resolved' || message.type === 'resolve_error') {
+      const resolveJob = this.pendingResolves.get(message.resolveId ?? -1)
+      if (!resolveJob) return
+      this.pendingResolves.delete(message.resolveId ?? -1)
+      if (message.type === 'resolve_error')
+        resolveJob.reject(new Error(message.error ?? 'resolve_error'))
+      else resolveJob.resolve(message)
+      return
+    }
+    if (message.type === 'call_result' || message.type === 'call_error') {
+      const call = this.pendingCalls.get(message.callId ?? -1)
+      if (!call) return
+      this.pendingCalls.delete(message.callId ?? -1)
+      if (message.type === 'call_error')
+        call.reject(new Error(message.error ?? 'call_error'))
+      else call.resolve(message)
+      return
+    }
+    if (message.type === 'press_result' || message.type === 'press_error') {
+      const press = this.pendingPresses.get(message.pressId ?? -1)
+      if (!press) return
+      this.pendingPresses.delete(message.pressId ?? -1)
+      if (press.timer !== undefined) clearTimeout(press.timer)
+      if (message.type === 'press_error')
+        press.reject(new Error(message.error ?? 'press_error'))
+      else press.resolve(message)
+      return
+    }
+    const job = this.inFlight.get(message.id ?? -1)
+    if (!job) return
+    if (job.isStream) {
+      const pull = job.streamPull
+      job.streamPull = undefined
+      if (message.type === 'error') {
+        this.inFlight.delete(message.id ?? -1)
+        const err = new Error(message.error ?? 'hooks worker failed')
+        if (pull) pull.reject(err)
+        else job.reject(err)
+        return
+      }
+      if (message.type === 'stream_step' && message.step !== undefined) {
+        if (message.step.done) {
+          this.inFlight.delete(message.id ?? -1)
+          this.clearOverruns(job)
         }
+        pull?.resolve(message.step)
+        return
       }
-      this.inFlight.delete(message.id ?? -1)
-      if (message.type === 'error')
-        job.reject(new Error(message.error ?? 'hooks worker failed'))
-      else {
-        // densable `Yae` — successful dispatch clears overruns for live envs.
-        this.clearOverruns(job)
-        job.resolve(message)
-      }
-    })
+    }
+    this.inFlight.delete(message.id ?? -1)
+    if (message.type === 'error')
+      job.reject(new Error(message.error ?? 'hooks worker failed'))
+    else {
+      // densable `Yae` — successful dispatch clears overruns for live envs.
+      this.clearOverruns(job)
+      job.resolve(message)
+    }
   }
 
   /** densable `Yae`. */
@@ -570,6 +676,8 @@ export class FunctionHooksWorkerClient
   private markDied(reason: string): void {
     if (this.died !== undefined) return
     this.died = reason
+    this.unregisterCleanup?.()
+    this.unregisterCleanup = undefined
     for (const job of this.inFlight.values()) {
       job.abort.abort(new Error(reason))
       job.reject(new Error(reason))
@@ -582,8 +690,22 @@ export class FunctionHooksWorkerClient
     this.rejectAll(this.pendingBuilds, reason)
     this.rejectAll(this.pendingResolves, reason)
     this.rejectAll(this.loads, reason)
+    for (const ac of this.pendingHostAborts.values()) {
+      ac.abort(new Error(reason))
+    }
+    this.pendingHostAborts.clear()
+    for (const [spawnId, iter] of fhState().activeProcessSpawns) {
+      fhState().activeProcessSpawns.delete(spawnId)
+      if (typeof iter.return === 'function') {
+        void Promise.resolve(iter.return({ code: null, signal: null })).catch(
+          () => {},
+        )
+      }
+    }
     for (const port of this.ports.values()) port.close()
     this.ports.clear()
+    // Terminate runaway/dead worker threads so they never leak or keep the event loop alive
+    void this.worker.terminate().catch(() => {})
   }
 
   private post(frame: Record<string, unknown>, transfer?: MessagePort[]): void {
@@ -602,50 +724,99 @@ export class FunctionHooksWorkerClient
     this.ports.set(plugin.name, channel.port1)
     channel.port1.start()
     channel.port1.on('message', (raw: unknown) => {
-      const message = isEventRecord(raw) ? raw : undefined
-      if (!message || message.type !== 'op') return
-      const registration =
-        typeof message.registration === 'number'
-          ? message.registration
+      this.runInOwnerSession(() => {
+        const message = isEventRecord(raw) ? raw : undefined
+        if (!message) return
+        if (message.type === 'op_abort') {
+          const abortId =
+            typeof message.abortId === 'string' ? message.abortId : undefined
+          if (abortId) {
+            const ac = this.pendingHostAborts.get(abortId)
+            this.pendingHostAborts.delete(abortId)
+            ac?.abort(new Error('op aborted'))
+          }
+          return
+        }
+        if (message.type !== 'op') return
+        const registration =
+          typeof message.registration === 'number'
+            ? message.registration
+            : undefined
+        const forwardedOrigin = Array.isArray(message.hookOrigin)
+          ? (message.hookOrigin as readonly HookOriginEntry[])
+          : registration !== undefined
+            ? ([{ plugin: plugin.name, registration }] as const)
+            : undefined
+        const rawServing = isEventRecord(message.serving)
+          ? message.serving
           : undefined
-      const forwardedOrigin = Array.isArray(message.hookOrigin)
-        ? (message.hookOrigin as readonly HookOriginEntry[])
-        : registration !== undefined
-          ? ([{ plugin: plugin.name, registration }] as const)
-          : undefined
-      const forwardedServing = isEventRecord(message.serving)
-        ? (message.serving as HookServingContext)
-        : undefined
-      const runOp = () =>
-        handleHostOp(
-          String(message.op ?? ''),
-          Array.isArray(message.args) ? message.args : [],
-          plugin.name,
+        const forwardedServing: HookServingContext | undefined =
+          rawServing !== undefined
+            ? {
+                ...(typeof rawServing.cwd === 'string' && {
+                  cwd: rawServing.cwd,
+                }),
+                ...(typeof rawServing.turnHeld === 'string' && {
+                  turnHeld: rawServing.turnHeld,
+                }),
+                ...(Array.isArray(rawServing.listedMedia) && {
+                  listedMedia: rawServing.listedMedia as readonly string[],
+                }),
+                ...(typeof rawServing.isPersonInitiated === 'boolean' && {
+                  isPersonInitiated: rawServing.isPersonInitiated,
+                }),
+                ...(typeof rawServing.isDispatchingValue === 'boolean' && {
+                  isDispatching: () => rawServing.isDispatchingValue === true,
+                }),
+              }
+            : undefined
+        const rawArgs = Array.isArray(message.args) ? [...message.args] : []
+        let abortIdForCleanup: string | undefined
+        if (
+          rawArgs.length > 0 &&
+          isEventRecord(rawArgs[0]) &&
+          typeof rawArgs[0].abortId === 'string'
+        ) {
+          const abortId = rawArgs[0].abortId
+          abortIdForCleanup = abortId
+          const ac = new AbortController()
+          this.pendingHostAborts.set(abortId, ac)
+          const { abortId: _dropped, ...rest } = rawArgs[0]
+          rawArgs[0] = { ...rest, signal: ac.signal }
+        }
+        const runOp = () =>
+          handleHostOp(String(message.op ?? ''), rawArgs, plugin.name)
+        const runWithServing = () =>
+          forwardedServing !== undefined
+            ? activeHookServingAls.run(forwardedServing, runOp)
+            : runOp()
+        const pending =
+          forwardedOrigin !== undefined
+            ? activeHookOriginAls.run(forwardedOrigin, runWithServing)
+            : runWithServing()
+        void pending.then(
+          value => {
+            if (abortIdForCleanup) {
+              this.pendingHostAborts.delete(abortIdForCleanup)
+            }
+            channel.port1.postMessage({
+              type: 'op_result',
+              opId: message.opId,
+              value,
+            })
+          },
+          err => {
+            if (abortIdForCleanup) {
+              this.pendingHostAborts.delete(abortIdForCleanup)
+            }
+            channel.port1.postMessage({
+              type: 'op_error',
+              opId: message.opId,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          },
         )
-      const runWithServing = () =>
-        forwardedServing !== undefined
-          ? activeHookServingAls.run(forwardedServing, runOp)
-          : runOp()
-      const pending =
-        forwardedOrigin !== undefined
-          ? activeHookOriginAls.run(forwardedOrigin, runWithServing)
-          : runWithServing()
-      void pending.then(
-        value => {
-          channel.port1.postMessage({
-            type: 'op_result',
-            opId: message.opId,
-            value,
-          })
-        },
-        err => {
-          channel.port1.postMessage({
-            type: 'op_error',
-            opId: message.opId,
-            error: err instanceof Error ? err.message : String(err),
-          })
-        },
-      )
+      })
     })
     return new Promise((resolve, reject) => {
       this.loads.set(plugin.name, { resolve, reject })
@@ -906,6 +1077,14 @@ export class FunctionHooksWorkerClient
   }
 
   stop(): Promise<number> {
+    this.unregisterCleanup?.()
+    this.unregisterCleanup = undefined
+    for (const ac of this.pendingHostAborts.values()) {
+      ac.abort(new Error('hooks worker stopped'))
+    }
+    this.pendingHostAborts.clear()
+    for (const port of this.ports.values()) port.close()
+    this.ports.clear()
     return this.worker.terminate()
   }
 }
@@ -1138,14 +1317,93 @@ export function leftoverUs(plugin: {
   else if ('shipped' in hooks) leftoverNe.register(vo, hooks.shipped)
 }
 
+const BUILTIN_MARKETPLACE_NAME = 'builtin'
+
+let cachedBuiltinPluginsMod:
+  | typeof import('../../../plugins/builtinPlugins.js')
+  | undefined
+let cachedSettingsMod: typeof import('../../settings/settings.js') | undefined
+let cachedPluginOptionsStorageMod:
+  | typeof import('../pluginOptionsStorage.js')
+  | undefined
+
+function getBuiltinPluginsModSync():
+  | typeof import('../../../plugins/builtinPlugins.js')
+  | undefined {
+  if (cachedBuiltinPluginsMod !== undefined) return cachedBuiltinPluginsMod
+  try {
+    cachedBuiltinPluginsMod =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../../plugins/builtinPlugins.js') as typeof import('../../../plugins/builtinPlugins.js')
+    return cachedBuiltinPluginsMod
+  } catch {
+    return undefined
+  }
+}
+
+function getSettingsModSync():
+  | typeof import('../../settings/settings.js')
+  | undefined {
+  if (cachedSettingsMod !== undefined) return cachedSettingsMod
+  try {
+    cachedSettingsMod =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../settings/settings.js') as typeof import('../../settings/settings.js')
+    return cachedSettingsMod
+  } catch {
+    return undefined
+  }
+}
+
+function getPluginOptionsStorageModSync():
+  | typeof import('../pluginOptionsStorage.js')
+  | undefined {
+  if (cachedPluginOptionsStorageMod !== undefined) {
+    return cachedPluginOptionsStorageMod
+  }
+  try {
+    cachedPluginOptionsStorageMod =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../pluginOptionsStorage.js') as typeof import('../pluginOptionsStorage.js')
+    return cachedPluginOptionsStorageMod
+  } catch {
+    return undefined
+  }
+}
+
+async function warmLazyRuntimeModules(): Promise<void> {
+  if (cachedBuiltinPluginsMod === undefined) {
+    try {
+      cachedBuiltinPluginsMod = await import(
+        '../../../plugins/builtinPlugins.js'
+      )
+    } catch {
+      // optional in isolated tests
+    }
+  }
+  if (cachedSettingsMod === undefined) {
+    try {
+      cachedSettingsMod = await import('../../settings/settings.js')
+    } catch {
+      // optional in isolated tests
+    }
+  }
+  if (cachedPluginOptionsStorageMod === undefined) {
+    try {
+      cachedPluginOptionsStorageMod = await import('../pluginOptionsStorage.js')
+    } catch {
+      // optional in isolated tests
+    }
+  }
+}
+
 /** densable Ne.scan / Ne.source / Lh after uS. leftover PZ still holds hooksModule. */
 export function leftoverBuiltinHooksModule(
   name: string,
 ): LeftoverHooksModule | undefined {
   try {
-    const { getBuiltinPluginDefinition } =
-      require('../../../plugins/builtinPlugins.js') as typeof import('../../../plugins/builtinPlugins.js')
-    const hooks = getBuiltinPluginDefinition(name)?.hooksModule
+    const hooks =
+      getBuiltinPluginsModSync()?.getBuiltinPluginDefinition(name)?.hooksModule
     if (hooks !== undefined && !('shipped' in hooks)) {
       return hooks
     }
@@ -1193,11 +1451,9 @@ function readPluginManifestDefaults(
 
 function readAgentsMdSettingsOptions(): Record<string, unknown> {
   try {
-    const { getInitialSettings } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../settings/settings.js') as typeof import('../../settings/settings.js')
+    const getInitialSettings = getSettingsModSync()?.getInitialSettings
     const merged = mergeSettings(
-      (getInitialSettings() ?? {}) as Record<string, unknown>,
+      (getInitialSettings?.() ?? {}) as Record<string, unknown>,
     )
     return {
       ...(typeof merged.projectInstructions === 'string' && {
@@ -1219,10 +1475,11 @@ function resolveEffectivePluginOptions(
   let fromStorage: Record<string, unknown> = {}
   if (typeof plugin.source === 'string' && plugin.source !== '') {
     try {
-      const { loadPluginOptions } =
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        require('../pluginOptionsStorage.js') as typeof import('../pluginOptionsStorage.js')
-      fromStorage = { ...loadPluginOptions(plugin.source) }
+      const loadPluginOptions =
+        getPluginOptionsStorageModSync()?.loadPluginOptions
+      fromStorage = loadPluginOptions
+        ? { ...loadPluginOptions(plugin.source) }
+        : {}
     } catch {
       fromStorage = {}
     }
@@ -1250,14 +1507,13 @@ async function admitUserPluginIfAllowed(
   if (plugin.tier !== 'user') return true
   // Official 2.1.328 (#546): block user-tier mods when org/host managed policy
   // enables `allowManagedModsOnly`, unless the plugin is explicitly enabled by
-  // managed policy.
+  // managed policy. Fail CLOSED if policy evaluation throws.
   try {
-    const { isAllowManagedModsOnlyEffective } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../pluginPolicy.js') as typeof import('../pluginPolicy.js')
-    const { getSettingsForSource } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../settings/settings.js') as typeof import('../../settings/settings.js')
+    const [{ isAllowManagedModsOnlyEffective }, { getSettingsForSource }] =
+      await Promise.all([
+        import('../pluginPolicy.js'),
+        import('../../settings/settings.js'),
+      ])
     const policySettings = getSettingsForSource('policySettings') as Record<
       string,
       unknown
@@ -1280,8 +1536,12 @@ async function admitUserPluginIfAllowed(
         return false
       }
     }
-  } catch {
-    // Policy check unavailable in isolated test contexts
+  } catch (err) {
+    logForDebugging(
+      `allowManagedModsOnly policy check failed for ${plugin.name}; failing closed: ${describeThrown(err)}`,
+      { level: 'error' },
+    )
+    return false
   }
   const activeJudges = judges.filter(
     mod => mod.tier !== 'user' && mod.status !== 'unloaded',
@@ -1367,6 +1627,7 @@ export async function loadFunctionHooksInProcess(
 export async function loadFunctionHooksModules(
   plugins: readonly FunctionHookPlugin[],
 ): Promise<void> {
+  await warmLazyRuntimeModules()
   if (process.env.CLAUDE_CODE_HOOKS_SAME_THREAD) {
     await stopFunctionHooksWorker()
     // Nuclear clear first (removeMcpServer for prior Xj mounts), then load —
@@ -1520,76 +1781,641 @@ function insidePluginRoot(root: string, file: string): boolean {
   )
 }
 
-async function loadRegisterNamespace(
+function isRealPathWithinPluginRoot(
+  root: string,
+  realRoot: string,
+  file: string,
+): string | undefined {
+  if (!insidePluginRoot(root, file)) return undefined
+  let realFile: string
+  try {
+    realFile = realpathSync(file)
+  } catch {
+    return undefined
+  }
+  if (!insidePluginRoot(realRoot, realFile)) return undefined
+  return realFile
+}
+
+function resolveRelativePluginFile(
+  root: string,
+  realRoot: string,
+  referrerFile: string,
+  specifier: string,
+  pluginName: string,
+): { file: string; realFile: string } {
+  const base = resolve(dirname(referrerFile), specifier)
+  const candidates: string[] = [base]
+  if (base.endsWith('.js')) {
+    candidates.push(`${base.slice(0, -3)}.ts`, `${base.slice(0, -3)}.tsx`)
+  } else if (base.endsWith('.mjs')) {
+    candidates.push(`${base.slice(0, -4)}.mts`)
+  } else if (!/\.[a-z0-9]+$/i.test(base)) {
+    candidates.push(
+      `${base}.ts`,
+      `${base}.js`,
+      `${base}.mjs`,
+      join(base, 'index.ts'),
+      join(base, 'index.js'),
+    )
+  }
+  for (const candidate of candidates) {
+    if (!insidePluginRoot(root, candidate)) {
+      throw new Error(`${pluginName}: import leaves the plugin`)
+    }
+    if (!existsSync(candidate)) continue
+    const realFile = isRealPathWithinPluginRoot(root, realRoot, candidate)
+    if (realFile === undefined) {
+      throw new Error(`${pluginName}: import leaves the plugin`)
+    }
+    return { file: candidate, realFile }
+  }
+  if (!insidePluginRoot(root, base)) {
+    throw new Error(`${pluginName}: import leaves the plugin`)
+  }
+  throw new Error(`${pluginName}: cannot resolve ${specifier}`)
+}
+
+function toHostError(err: unknown): Error {
+  if (err instanceof Error) return err
+  if (
+    err !== null &&
+    typeof err === 'object' &&
+    'message' in err &&
+    typeof (err as { message?: unknown }).message === 'string'
+  ) {
+    const out = new Error((err as { message: string }).message)
+    const name = (err as { name?: unknown }).name
+    if (typeof name === 'string' && name !== '') out.name = name
+    const stack = (err as { stack?: unknown }).stack
+    if (typeof stack === 'string' && stack !== '') out.stack = stack
+    return out
+  }
+  return new Error(String(err))
+}
+
+type RegisterVmMembrane = {
+  wrapToVm: (value: unknown) => unknown
+  unwrapFromVm: (value: unknown) => unknown
+  wrapOn: (
+    hostOn: (
+      pattern: unknown,
+      matcherOrHook?: unknown,
+      maybeHook?: unknown,
+    ) => { catch: (handler: unknown) => void },
+  ) => unknown
+}
+
+/**
+ * Create a VM-realm membrane inside `context` so host functions (`on`, `$`,
+ * `next`), host objects (`options`, `event`), and host `Error` instances never
+ * cross into untrusted plugin code with host `.constructor` (`Function`) access.
+ */
+function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
+  const vmSignalToHost = new WeakMap<object, unknown>()
+  const vmToHostSnapshot = new WeakMap<
+    object,
+    { host: unknown; entries: Array<[string, unknown]> }
+  >()
+
+  const isUnmodifiedSnapshot = (
+    obj: object,
+    snapshot: { host: unknown; entries: Array<[string, unknown]> },
+  ): boolean => {
+    const keys = Object.keys(obj)
+    if (keys.length !== snapshot.entries.length) return false
+    const rec = obj as Record<string, unknown>
+    for (let i = 0; i < snapshot.entries.length; i += 1) {
+      const [k, v] = snapshot.entries[i]!
+      if (keys[i] !== k || rec[k] !== v) return false
+    }
+    return true
+  }
+
+  const unwrapFromVm = (value: unknown): unknown => {
+    if (
+      value === null ||
+      (typeof value !== 'object' && typeof value !== 'function')
+    ) {
+      return value
+    }
+    const obj = value as object
+    if (vmSignalToHost.has(obj)) return vmSignalToHost.get(obj)
+    const snap = vmToHostSnapshot.get(obj)
+    if (snap !== undefined && isUnmodifiedSnapshot(obj, snap)) {
+      return snap.host
+    }
+    if (typeof value === 'object' && !Array.isArray(value)) {
+      const rec = value as Record<string, unknown>
+      let replaced = false
+      for (const k of Object.keys(rec)) {
+        const prop = rec[k]
+        if (
+          prop !== null &&
+          typeof prop === 'object' &&
+          vmSignalToHost.has(prop)
+        ) {
+          replaced = true
+          break
+        }
+      }
+      if (replaced) {
+        const copy: Record<string, unknown> = {}
+        for (const k of Object.keys(rec)) {
+          const prop = rec[k]
+          copy[k] =
+            prop !== null &&
+            typeof prop === 'object' &&
+            vmSignalToHost.has(prop)
+              ? vmSignalToHost.get(prop)
+              : prop
+        }
+        return copy
+      }
+    }
+    return value
+  }
+
+  const recordSignal = (vmObj: object, hostObj: unknown): void => {
+    vmSignalToHost.set(vmObj, hostObj)
+  }
+
+  const recordSnapshot = (
+    vmObj: object,
+    hostObj: unknown,
+    entries: Array<[string, unknown]>,
+  ): void => {
+    vmToHostSnapshot.set(vmObj, { host: hostObj, entries })
+  }
+
+  const builder = runInContext(
+    `((unwrapArg, recSignal, recSnap) => {
+      const _Object = Object
+      const _Array = Array
+      const _Function = Function
+      const _Error = Error
+      const _Promise = Promise
+      const _WeakMap = WeakMap
+      const _Reflect = Reflect
+      const _Symbol = Symbol
+      const _Date = Date
+      const _RegExp = RegExp
+      const _Map = Map
+      const _Set = Set
+      const _Uint8Array = Uint8Array
+      const _ArrayBuffer = ArrayBuffer
+      const _toString = _Object.prototype.toString
+
+      const wrapErr = err => {
+        const msg =
+          err && typeof err === 'object' && 'message' in err
+            ? String(err.message)
+            : String(err)
+        const wrapped = new _Error(msg)
+        if (
+          err &&
+          typeof err === 'object' &&
+          typeof err.name === 'string' &&
+          err.name !== '' &&
+          err.name !== 'Error'
+        ) {
+          try { wrapped.name = err.name } catch {}
+        }
+        return wrapped
+      }
+
+      const wrapValue = (v, seen = new _WeakMap(), receiver = undefined, depth = 0) => {
+        if (depth > 32) return undefined
+        if (v === null || (typeof v !== 'object' && typeof v !== 'function')) return v
+        if (typeof v === 'function') {
+          if (v instanceof _Function) return v
+          if (seen.has(v)) return seen.get(v)
+          const fn = function(...args) {
+            try {
+              const hostArgs = []
+              for (let i = 0; i < args.length; i += 1) hostArgs.push(unwrapArg(args[i]))
+              const res = _Reflect.apply(v, receiver, hostArgs)
+              if (
+                res !== null &&
+                (typeof res === 'object' || typeof res === 'function') &&
+                typeof res.then === 'function'
+              ) {
+                return _Promise.resolve(res).then(
+                  val => wrapValue(val, new _WeakMap(), undefined, 0),
+                  err => { throw wrapErr(err) },
+                )
+              }
+              return wrapValue(res, new _WeakMap(), undefined, 0)
+            } catch (err) {
+              throw wrapErr(err)
+            }
+          }
+          seen.set(v, fn)
+          const keys = _Object.keys(v)
+          for (let i = 0; i < keys.length; i += 1) {
+            const k = keys[i]
+            try {
+              fn[k] = wrapValue(v[k], seen, v, depth + 1)
+            } catch {}
+          }
+          return fn
+        }
+        if (_Array.isArray(v)) {
+          if (v instanceof _Array) return v
+          if (seen.has(v)) return seen.get(v)
+          const out = []
+          seen.set(v, out)
+          for (let i = 0; i < v.length; i += 1) {
+            out.push(wrapValue(v[i], seen, undefined, depth + 1))
+          }
+          return out
+        }
+        const proto = _Object.getPrototypeOf(v)
+        if (proto === null || v instanceof _Object) return v
+        if (seen.has(v)) return seen.get(v)
+        if (_ArrayBuffer.isView(v)) {
+          const copy = new _Uint8Array(v.buffer, v.byteOffset, v.byteLength)
+          const out = new _Uint8Array(copy.length)
+          out.set(copy)
+          seen.set(v, out)
+          return out
+        }
+        const tag = _toString.call(v)
+        if (tag === '[object Date]') return new _Date(v.getTime())
+        if (tag === '[object RegExp]') return new _RegExp(v.source, v.flags)
+        if (tag === '[object Error]') return wrapErr(v)
+        if (tag === '[object Map]') {
+          const out = new _Map()
+          seen.set(v, out)
+          for (const [mk, mv] of v.entries()) {
+            out.set(wrapValue(mk, seen, undefined, depth + 1), wrapValue(mv, seen, undefined, depth + 1))
+          }
+          return out
+        }
+        if (tag === '[object Set]') {
+          const out = new _Set()
+          seen.set(v, out)
+          for (const sv of v.values()) {
+            out.add(wrapValue(sv, seen, undefined, depth + 1))
+          }
+          return out
+        }
+        if (typeof v[_Symbol.asyncIterator] === 'function') {
+          const getIter = () => v[_Symbol.asyncIterator]()
+          let activeIter
+          const ensureIter = () => {
+            if (!activeIter) activeIter = typeof v.next === 'function' ? v : getIter()
+            return activeIter
+          }
+          const iterObj = {
+            [_Symbol.asyncIterator]() {
+              return iterObj
+            },
+            next(...a) {
+              return _Promise.resolve()
+                .then(() => ensureIter().next(...a))
+                .then(
+                  step => wrapValue(step, new _WeakMap(), undefined, 0),
+                  err => { throw wrapErr(err) },
+                )
+            },
+            return(...a) {
+              const it = ensureIter()
+              if (typeof it.return !== 'function') {
+                return _Promise.resolve({ done: true, value: undefined })
+              }
+              return _Promise.resolve()
+                .then(() => it.return(...a))
+                .then(
+                  step => wrapValue(step, new _WeakMap(), undefined, 0),
+                  err => { throw wrapErr(err) },
+                )
+            },
+            throw(...a) {
+              const it = ensureIter()
+              if (typeof it.throw !== 'function') {
+                return _Promise.reject(wrapErr(a[0]))
+              }
+              return _Promise.resolve()
+                .then(() => it.throw(...a))
+                .then(
+                  step => wrapValue(step, new _WeakMap(), undefined, 0),
+                  err => { throw wrapErr(err) },
+                )
+            },
+          }
+          seen.set(v, iterObj)
+          return iterObj
+        }
+        if (typeof v.aborted === 'boolean' && typeof v.addEventListener === 'function') {
+          const sig = {
+            get aborted() { return Boolean(v.aborted) },
+            get reason() { return wrapValue(v.reason, new _WeakMap(), undefined, 0) },
+            addEventListener(type, listener, opts) {
+              try { v.addEventListener(type, listener, opts) } catch (e) { throw wrapErr(e) }
+            },
+            removeEventListener(type, listener, opts) {
+              try { v.removeEventListener(type, listener, opts) } catch (e) { throw wrapErr(e) }
+            },
+            throwIfAborted() {
+              if (v.aborted) throw wrapErr(v.reason ?? new _Error('Aborted'))
+            },
+          }
+          seen.set(v, sig)
+          recSignal(sig, v)
+          return sig
+        }
+        const out = {}
+        seen.set(v, out)
+        const keys = _Object.keys(v)
+        const snapEntries = []
+        for (let i = 0; i < keys.length; i += 1) {
+          const k = keys[i]
+          const desc = _Object.getOwnPropertyDescriptor(v, k)
+          if (!desc) continue
+          if (typeof desc.get === 'function' || typeof desc.set === 'function') {
+            _Object.defineProperty(out, k, {
+              enumerable: desc.enumerable,
+              configurable: true,
+              ...(desc.get ? { get: () => wrapValue(desc.get.call(v), new _WeakMap(), v, depth + 1) } : {}),
+              ...(desc.set ? { set: val => { try { desc.set.call(v, unwrapArg(val)) } catch (e) { throw wrapErr(e) } } } : {}),
+            })
+          } else {
+            const wrappedProp = wrapValue(desc.value, seen, v, depth + 1)
+            out[k] = wrappedProp
+            snapEntries.push([k, wrappedProp])
+          }
+        }
+        if (snapEntries.length === keys.length) {
+          recSnap(out, v, snapEntries)
+        }
+        return out
+      }
+
+      const wrapOn = hostOn => {
+        const vmOn = function(pattern, matcherOrHook, maybeHook) {
+          try {
+            const handle = hostOn(pattern, matcherOrHook, maybeHook)
+            const vmCatch = function(handler) {
+              try {
+                handle.catch(handler)
+              } catch (err) {
+                throw wrapErr(err)
+              }
+            }
+            return _Object.freeze({ __proto__: null, catch: _Object.freeze(vmCatch) })
+          } catch (err) {
+            throw wrapErr(err)
+          }
+        }
+        return _Object.freeze(vmOn)
+      }
+
+      return { wrapToVm: v => wrapValue(v), wrapOn }
+    })`,
+    context,
+  ) as (
+    unwrapArg: (value: unknown) => unknown,
+    recSignal: (vmObj: object, hostObj: unknown) => void,
+    recSnap: (
+      vmObj: object,
+      hostObj: unknown,
+      entries: Array<[string, unknown]>,
+    ) => void,
+  ) => {
+    wrapToVm: (value: unknown) => unknown
+    wrapOn: RegisterVmMembrane['wrapOn']
+  }
+
+  const built = builder(unwrapFromVm, recordSignal, recordSnapshot)
+  return {
+    wrapToVm: built.wrapToVm,
+    unwrapFromVm,
+    wrapOn: built.wrapOn,
+  }
+}
+
+function wrapVmHookHandler(
+  membrane: RegisterVmMembrane,
+  vmHandler: FunctionHookHandler,
+): FunctionHookHandler {
+  return (engine, value, next) => {
+    try {
+      const result = vmHandler(
+        membrane.wrapToVm(engine) as Parameters<FunctionHookHandler>[0],
+        membrane.wrapToVm(value) as Parameters<FunctionHookHandler>[1],
+        membrane.wrapToVm(next) as Parameters<FunctionHookHandler>[2],
+      )
+      if (
+        result !== null &&
+        (typeof result === 'object' || typeof result === 'function') &&
+        typeof (result as PromiseLike<unknown>).then === 'function'
+      ) {
+        return Promise.resolve(result).then(
+          val => membrane.unwrapFromVm(val),
+          err => {
+            throw toHostError(err)
+          },
+        )
+      }
+      return membrane.unwrapFromVm(result)
+    } catch (err) {
+      throw toHostError(err)
+    }
+  }
+}
+
+export async function loadRegisterNamespace(
   plugin: FunctionHookPlugin,
   modulePath: string,
-): Promise<{ register?: unknown }> {
+  options?: { forceCjsFallback?: boolean },
+): Promise<{ namespace: { register?: unknown }; context: Context }> {
   const root = resolve(plugin.path)
-  const context = createContext({})
-  const modules = new Map<string, SourceTextModule>()
-
-  const link = async (specifier: string, referrer: { identifier: string }) => {
-    if (specifier === 'claude-code') return claudeCodeModule(context)
-    if (!specifier.startsWith('.')) {
-      throw new Error(`${plugin.name}: bare import ${specifier}`)
-    }
-    const file = resolve(referrer.identifier, '..', specifier)
-    if (!insidePluginRoot(root, file)) {
-      throw new Error(`${plugin.name}: import leaves the plugin`)
-    }
-    return moduleFor(file)
+  const realRoot = realpathSync(root)
+  const resolvedEntry = resolve(modulePath)
+  const realEntry = isRealPathWithinPluginRoot(root, realRoot, resolvedEntry)
+  if (realEntry === undefined) {
+    throw new Error(`${plugin.name}: hooks module leaves the plugin`)
   }
 
-  const moduleFor = (file: string): SourceTextModule => {
-    const cached = modules.get(file)
-    if (cached) return cached
-    const source = readFileSync(file, 'utf8')
-    const created = new vm.SourceTextModule(source, {
-      identifier: file,
+  const context = createContext(Object.create(null), {
+    codeGeneration: { strings: false, wasm: false },
+  })
+  hardenVmIsolateContext(context)
+
+  const hasVmModules =
+    options?.forceCjsFallback !== true &&
+    typeof vm.SourceTextModule === 'function' &&
+    typeof vm.SyntheticModule === 'function'
+
+  if (hasVmModules) {
+    const modules = new Map<string, SourceTextModule>()
+
+    const link = async (
+      specifier: string,
+      referrer: { identifier: string },
+    ) => {
+      if (specifier === 'claude-code') return claudeCodeModule(context)
+      if (!specifier.startsWith('.')) {
+        throw new Error(`${plugin.name}: bare import ${specifier}`)
+      }
+      const { file, realFile } = resolveRelativePluginFile(
+        root,
+        realRoot,
+        referrer.identifier,
+        specifier,
+        plugin.name,
+      )
+      return moduleFor(file, realFile)
+    }
+
+    const moduleFor = (file: string, realFile: string): SourceTextModule => {
+      const cached = modules.get(realFile)
+      if (cached) return cached
+      let source = readFileSync(realFile, 'utf8')
+      // Under Node.js with --experimental-vm-modules, strip TS syntax before
+      // constructing vm.SourceTextModule.
+      if (
+        typeof Bun === 'undefined' &&
+        (file.endsWith('.ts') || file.endsWith('.tsx') || file.endsWith('.mts'))
+      ) {
+        const ts = loadTypeScript()
+        if (ts) {
+          source = ts.transpileModule(source, {
+            fileName: file,
+            compilerOptions: {
+              module: ts.ModuleKind.ESNext,
+              target: ts.ScriptTarget.ES2022,
+              jsx: ts.JsxEmit.React,
+              jsxFactory: 'h',
+              jsxFragmentFactory: 'Fragment',
+            },
+            reportDiagnostics: false,
+          }).outputText
+        }
+      }
+      const created = new vm.SourceTextModule(source, {
+        identifier: file,
+        context,
+        initializeImportMeta(meta) {
+          meta.url = pathToFileURL(file).href
+        },
+        async importModuleDynamically(specifier, referrer) {
+          const linked = await link(specifier, referrer)
+          if (linked.status === 'unlinked') await linked.link(link)
+          if (linked.status === 'linked') await linked.evaluate()
+          return linked
+        },
+      })
+      modules.set(realFile, created)
+      return created
+    }
+
+    const main = moduleFor(resolvedEntry, realEntry)
+    await main.link(link)
+    await main.evaluate()
+    return {
+      namespace: main.namespace as { register?: unknown },
       context,
-      initializeImportMeta(meta) {
-        meta.url = pathToFileURL(file).href
-      },
-      async importModuleDynamically(specifier, referrer) {
-        const linked = await link(specifier, referrer)
-        if (linked.status === 'unlinked') await linked.link(link)
-        if (linked.status === 'linked') await linked.evaluate()
-        return linked
-      },
-    })
-    modules.set(file, created)
-    return created
-  }
-
-  const main = moduleFor(modulePath)
-  await main.link(link)
-  await main.evaluate()
-  return main.namespace as { register?: unknown }
-}
-
-function walkScanNode(node: unknown, visit: (value: ScanCall) => void): void {
-  if (typeof node !== 'object' || node === null) return
-  const rec = node as ScanCall & Record<string, unknown>
-  visit(rec)
-  for (const value of Object.values(rec)) {
-    if (Array.isArray(value)) {
-      for (const item of value) walkScanNode(item, visit)
-    } else {
-      walkScanNode(value, visit)
     }
   }
-}
 
-function scanLiteral(
-  arg: NonNullable<ScanCall['arguments']>[number] | undefined,
-): string | undefined {
-  if (!arg) return undefined
-  if (arg.type === 'Literal' && typeof arg.value === 'string') return arg.value
-  if (arg.type === 'TemplateLiteral' && (arg.expressions?.length ?? 0) === 0) {
-    const cooked = arg.quasis?.[0]?.value?.cooked
-    return cooked === undefined || cooked === null ? undefined : cooked
+  // Node.js fallback (without --experimental-vm-modules): transpile ESM/TS to
+  // CommonJS via bundled TypeScript and execute inside the hardened VM context
+  // with a VM-realm require wrapper.
+  const ts = loadTypeScript()
+  if (!ts) {
+    throw new Error(
+      `${plugin.name}: vm.SourceTextModule is unavailable and typescript fallback could not be loaded`,
+    )
   }
-  return undefined
+  const claudeCodeExports = createClaudeCodeExports(context)
+  const cjsModules = new Map<string, { exports: unknown }>()
+
+  const makeModuleBox = runInContext(
+    `(() => { const exports = {}; const module = { exports }; return { module, exports }; })`,
+    context,
+  ) as () => { module: { exports: unknown }; exports: unknown }
+
+  const makeVmRequire = runInContext(
+    `((resolveHost) => {
+      const _Error = Error
+      const req = specifier => {
+        try {
+          return resolveHost(specifier)
+        } catch (err) {
+          throw new _Error(
+            err && typeof err === 'object' && 'message' in err
+              ? String(err.message)
+              : String(err),
+          )
+        }
+      }
+      return Object.freeze(req)
+    })`,
+    context,
+  ) as (resolveHost: (specifier: unknown) => unknown) => unknown
+
+  const loadCjsFile = (file: string, realFile: string): unknown => {
+    const existing = cjsModules.get(realFile)
+    if (existing) return existing.exports
+    const source = readFileSync(realFile, 'utf8')
+    const transpiled = ts.transpileModule(source, {
+      fileName: file,
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.React,
+        jsxFactory: 'h',
+        jsxFragmentFactory: 'Fragment',
+        esModuleInterop: true,
+        allowSyntheticDefaultImports: true,
+      },
+      reportDiagnostics: false,
+    }).outputText
+
+    const box = makeModuleBox()
+    cjsModules.set(realFile, box.module)
+
+    const vmRequire = makeVmRequire((specifier: unknown) => {
+      if (typeof specifier !== 'string') {
+        throw new Error(`${plugin.name}: import specifier must be a string`)
+      }
+      if (specifier === 'claude-code') return claudeCodeExports
+      if (!specifier.startsWith('.')) {
+        throw new Error(`${plugin.name}: bare import ${specifier}`)
+      }
+      const next = resolveRelativePluginFile(
+        root,
+        realRoot,
+        file,
+        specifier,
+        plugin.name,
+      )
+      return loadCjsFile(next.file, next.realFile)
+    })
+
+    const wrapperScript = new Script(
+      `(function(exports, require, module, __filename, __dirname) {\n${transpiled}\n})`,
+      { filename: file },
+    )
+    const wrapperFn = wrapperScript.runInContext(context) as (
+      exports: unknown,
+      req: unknown,
+      mod: unknown,
+      filename: string,
+      dir: string,
+    ) => void
+    wrapperFn(box.exports, vmRequire, box.module, file, dirname(file))
+    return box.module.exports
+  }
+
+  const exportsVal = loadCjsFile(resolvedEntry, realEntry)
+  const namespace =
+    exportsVal !== null && typeof exportsVal === 'object'
+      ? (exportsVal as { register?: unknown })
+      : {}
+  return { namespace, context }
 }
 
 class ScanNestingRefusal extends Error {
@@ -1611,118 +2437,58 @@ export function scanFunctionHookSource(
 } {
   const patterns: string[] = []
   try {
-    let parsedWithAcorn = false
-    try {
-      const { Parser } = require('acorn') as {
-        Parser: {
-          extend: (...plugins: Array<(Base: unknown) => unknown>) => {
-            parse: (
-              code: string,
-              opts: {
-                ecmaVersion: 'latest'
-                sourceType: 'module'
-                locations?: boolean
-              },
-            ) => unknown
-          }
-        }
+    const ts = loadTypeScript()
+    if (!ts) throw new Error('typescript unavailable')
+    const sf = ts.createSourceFile(
+      filePath ?? 'hooks.ts',
+      source,
+      ts.ScriptTarget.Latest,
+      true,
+    )
+    const stack: Array<{ node: import('typescript').Node; depth: number }> = [
+      { node: sf, depth: 0 },
+    ]
+    while (stack.length > 0) {
+      const current = stack.pop()!
+      const isScope =
+        ts.isFunctionDeclaration(current.node) ||
+        ts.isFunctionExpression(current.node) ||
+        ts.isArrowFunction(current.node) ||
+        ts.isMethodDeclaration(current.node) ||
+        ts.isBlock(current.node) ||
+        ts.isForStatement(current.node) ||
+        ts.isForInStatement(current.node) ||
+        ts.isForOfStatement(current.node) ||
+        ts.isWhileStatement(current.node) ||
+        ts.isDoStatement(current.node) ||
+        ts.isSwitchStatement(current.node) ||
+        ts.isCatchClause(current.node)
+      const nextDepth = isScope ? current.depth + 1 : current.depth
+      if (nextDepth > MAX_SCAN_SCOPE_DEPTH) {
+        const line =
+          sf.getLineAndCharacterOfPosition(current.node.getStart(sf)).line + 1
+        throw new ScanNestingRefusal(
+          `code nested too deep to scan: more than ${MAX_SCAN_SCOPE_DEPTH} scopes (functions, blocks, loops) open inside one another`,
+          line,
+        )
       }
-      const scopeLimitPlugin = (Base: unknown) => {
-        const BaseClass = Base as new (
-          ...args: unknown[]
-        ) => {
-          enterScope(flags: number): void
-          scopeStack: unknown[]
-          lastTokStartLoc?: { line?: number }
-        }
-        return class extends BaseClass {
-          enterScope(flags: number) {
-            super.enterScope(flags)
-            if (this.scopeStack.length > MAX_SCAN_SCOPE_DEPTH + 1) {
-              const line = this.lastTokStartLoc?.line
-              throw new ScanNestingRefusal(
-                `code nested too deep to scan: more than ${MAX_SCAN_SCOPE_DEPTH} scopes (functions, blocks, loops) open inside one another`,
-                line,
-              )
-            }
-          }
-        }
-      }
-      const tree = Parser.extend(scopeLimitPlugin).parse(source, {
-        ecmaVersion: 'latest',
-        sourceType: 'module',
-        locations: true,
-      })
-      parsedWithAcorn = true
-      walkScanNode(tree, node => {
-        if (node.type !== 'CallExpression') return
-        if (node.callee?.type !== 'Identifier' || node.callee.name !== 'on')
-          return
-        const literal = scanLiteral(node.arguments?.[0])
-        if (literal === undefined) return
-        patterns.push(literal)
-      })
-    } catch (acornErr) {
       if (
-        acornErr instanceof ScanNestingRefusal ||
-        acornErr instanceof RangeError
+        ts.isCallExpression(current.node) &&
+        ts.isIdentifier(current.node.expression) &&
+        current.node.expression.text === 'on'
       ) {
-        throw acornErr
-      }
-    }
-    if (!parsedWithAcorn) {
-      const ts = require('typescript') as typeof import('typescript')
-      const sf = ts.createSourceFile(
-        'hooks.ts',
-        source,
-        ts.ScriptTarget.Latest,
-        true,
-      )
-      const stack: Array<{ node: import('typescript').Node; depth: number }> = [
-        { node: sf, depth: 0 },
-      ]
-      while (stack.length > 0) {
-        const current = stack.pop()!
-        const isScope =
-          ts.isFunctionDeclaration(current.node) ||
-          ts.isFunctionExpression(current.node) ||
-          ts.isArrowFunction(current.node) ||
-          ts.isMethodDeclaration(current.node) ||
-          ts.isBlock(current.node) ||
-          ts.isForStatement(current.node) ||
-          ts.isForInStatement(current.node) ||
-          ts.isForOfStatement(current.node) ||
-          ts.isWhileStatement(current.node) ||
-          ts.isDoStatement(current.node) ||
-          ts.isSwitchStatement(current.node) ||
-          ts.isCatchClause(current.node)
-        const nextDepth = isScope ? current.depth + 1 : current.depth
-        if (nextDepth > MAX_SCAN_SCOPE_DEPTH) {
-          const line =
-            sf.getLineAndCharacterOfPosition(current.node.getStart(sf)).line + 1
-          throw new ScanNestingRefusal(
-            `code nested too deep to scan: more than ${MAX_SCAN_SCOPE_DEPTH} scopes (functions, blocks, loops) open inside one another`,
-            line,
-          )
-        }
+        const firstArg = current.node.arguments[0]
         if (
-          ts.isCallExpression(current.node) &&
-          ts.isIdentifier(current.node.expression) &&
-          current.node.expression.text === 'on'
+          firstArg &&
+          (ts.isStringLiteral(firstArg) ||
+            ts.isNoSubstitutionTemplateLiteral(firstArg))
         ) {
-          const firstArg = current.node.arguments[0]
-          if (
-            firstArg &&
-            (ts.isStringLiteral(firstArg) ||
-              ts.isNoSubstitutionTemplateLiteral(firstArg))
-          ) {
-            patterns.push(firstArg.text)
-          }
+          patterns.push(firstArg.text)
         }
-        ts.forEachChild(current.node, child => {
-          stack.push({ node: child, depth: nextDepth })
-        })
       }
+      ts.forEachChild(current.node, child => {
+        stack.push({ node: child, depth: nextDepth })
+      })
     }
   } catch (err) {
     if (err instanceof ScanNestingRefusal) {
@@ -1760,9 +2526,9 @@ export function scanFunctionHookSource(
 export function listBuiltinFunctionHookPlugins(): FunctionHookPlugin[] {
   const listed: FunctionHookPlugin[] = []
   try {
-    const { getBuiltinPlugins } =
-      require('../../../plugins/builtinPlugins.js') as typeof import('../../../plugins/builtinPlugins.js')
-    for (const enabled of getBuiltinPlugins().enabled) {
+    const builtinPluginsMod = getBuiltinPluginsModSync()
+    if (!builtinPluginsMod) return listed
+    for (const enabled of builtinPluginsMod.getBuiltinPlugins().enabled) {
       const hooks = leftoverBuiltinHooksModule(enabled.name)
       if (hooks === undefined) continue
       const overlay = leftoverLh(enabled.name, hooks)
@@ -1846,10 +2612,10 @@ function resolveNativeBuiltinHooksModule(
   }
   const rawName = plugin.source.slice(0, -suffix.length)
   try {
-    const { getBuiltinPluginDefinition } =
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      require('../../../plugins/builtinPlugins.js') as typeof import('../../../plugins/builtinPlugins.js')
-    const defHooks = getBuiltinPluginDefinition(rawName)?.hooksModule
+    const defHooks =
+      getBuiltinPluginsModSync()?.getBuiltinPluginDefinition(
+        rawName,
+      )?.hooksModule
     if (
       defHooks !== undefined &&
       'module' in defHooks &&
@@ -1874,15 +2640,21 @@ function resolveNativeBuiltinHooksModule(
 async function recordRegisterPatterns(
   plugin: FunctionHookPlugin,
 ): Promise<LoadedFunctionHooksModule | null> {
+  await warmLazyRuntimeModules()
   const nativeModule = resolveNativeBuiltinHooksModule(plugin)
   let source = ''
   let loaded: { register?: unknown }
+  let vmContext: Context | undefined
+  const registerFilePath =
+    plugin.path !== '' && plugin.path !== BUILTIN_MARKETPLACE_NAME
+      ? join(plugin.path, REGISTER_FILE)
+      : undefined
   if (nativeModule !== undefined) {
     ensureGlobalHyperscriptHelpers()
     loaded = nativeModule
-    if (plugin.path !== BUILTIN_MARKETPLACE_NAME) {
+    if (registerFilePath !== undefined) {
       try {
-        source = readFileSync(join(plugin.path, REGISTER_FILE), 'utf8')
+        source = readFileSync(registerFilePath, 'utf8')
       } catch {
         source = ''
       }
@@ -1903,12 +2675,20 @@ async function recordRegisterPatterns(
       return null
     }
     try {
-      loaded = await loadRegisterNamespace(plugin, modulePath)
-    } catch {
+      const result = await loadRegisterNamespace(plugin, modulePath)
+      loaded = result.namespace
+      vmContext = result.context
+    } catch (err) {
+      logForDebugging(
+        `Failed to load function hooks module ${modulePath}: ${describeThrown(err)}`,
+        { level: 'warn' },
+      )
       return null
     }
   }
   if (typeof loaded.register !== 'function') return null
+  const membrane =
+    vmContext !== undefined ? createRegisterVmMembrane(vmContext) : undefined
   const patterns: string[] = []
   const hooks: LoadedFunctionHook[] = []
   const seen = new Set<string>()
@@ -1958,10 +2738,14 @@ async function recordRegisterPatterns(
       seen.add(pattern)
     }
     patterns.push(pattern)
+    const wrappedHook =
+      membrane !== undefined
+        ? wrapVmHookHandler(membrane, hook as FunctionHookHandler)
+        : (hook as FunctionHookHandler)
     const recorded: LoadedFunctionHook = {
       pattern,
       matcher,
-      hook: hook as FunctionHookHandler,
+      hook: wrappedHook,
     }
     hooks.push(recorded)
     return {
@@ -1981,18 +2765,37 @@ async function recordRegisterPatterns(
             `${plugin.name}: on("engine.create").catch() does not apply`,
           )
         }
-        recorded.catch = handler as FunctionHookHandler
+        recorded.catch =
+          membrane !== undefined
+            ? wrapVmHookHandler(membrane, handler as FunctionHookHandler)
+            : (handler as FunctionHookHandler)
       },
     }
   }
+  const effectiveOptions = resolveEffectivePluginOptions(plugin)
   try {
-    await loaded.register(on, resolveEffectivePluginOptions(plugin))
-  } catch {
+    if (membrane !== undefined) {
+      await loaded.register(
+        membrane.wrapOn(on),
+        membrane.wrapToVm(effectiveOptions),
+      )
+    } else {
+      await loaded.register(on, effectiveOptions)
+    }
+  } catch (err) {
+    logForDebugging(
+      `hooks module ${plugin.name} register() failed: ${describeThrown(err)}`,
+      { level: 'warn' },
+    )
     return null
   }
   const surfaceModules =
     source !== '' && plugin.path !== BUILTIN_MARKETPLACE_NAME
-      ? loadScannedSurfaceModules(plugin.path, scanClientModulePaths(source))
+      ? loadScannedSurfaceModules(
+          plugin.path,
+          scanClientModulePaths(source),
+          registerFilePath,
+        )
       : []
   return {
     name: plugin.name,

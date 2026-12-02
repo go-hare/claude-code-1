@@ -2,7 +2,7 @@
  * densable 2.1.289 — MCP URL elicitation (2025-11-25) + bareElicitationCapability.
  * Gold: Idt/cln/TDt + bn/Lr + config key on stdio/sse/http/ws.
  */
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import {
@@ -14,7 +14,12 @@ import {
   JAVA_MCP_BARE_ELICITATION_HINT,
   JAVA_MCP_FORM_URL_ELICITATION_REJECT_RE,
   patchMcpInitializeCapabilities,
+  resetMcpSdkGenerationForTests,
 } from '../mcpV2Client.js'
+
+afterEach(() => {
+  resetMcpSdkGenerationForTests()
+})
 import {
   McpHTTPServerConfigSchema,
   McpSSEServerConfigSchema,

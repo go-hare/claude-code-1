@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { Command } from '@commander-js/extra-typings'
 import { createMcpCompleteAuthTool } from 'src/tools/McpAuthTool/McpAuthTool.js'
 import {
@@ -46,6 +46,11 @@ import {
 import { matchesProjectMcpApprovalName } from '../utils.js'
 
 describe('Wave 323 Group 3: MCP alignment items', () => {
+  beforeEach(() => {
+    resetMcpSdkGenerationForTests()
+    delete process.env.MCP_SDK_GENERATION
+  })
+
   afterEach(() => {
     resetMcpSdkGenerationForTests()
     resetOfficialMcpUrlsForTesting()

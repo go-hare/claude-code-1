@@ -24,7 +24,7 @@ import {
 } from '../oauthPort.js'
 import type { McpHTTPServerConfig, McpSSEServerConfig } from '../types.js'
 import { getLoggingSafeMcpBaseUrl } from '../utils.js'
-import { isXaaEnabled } from '../xaaIdpLogin.js'
+import { isLoopbackHttpUrl, isXaaEnabled } from '../xaaIdpLogin.js'
 import {
   clearMcpOAuthStubIfTokenless,
   clearServerTokensFromLocalStorage,
@@ -216,6 +216,7 @@ export async function performMCPOAuthFlow(
       )
     }
 
+    const allowLoopback = isLoopbackHttpUrl(serverConfig.url)
     const provider = new ClaudeAuthProvider(
       serverName,
       serverConfig,
@@ -229,7 +230,8 @@ export async function performMCPOAuthFlow(
     const authFetch = wrapAuthFetchWithHeaders(
       serverName,
       serverConfig,
-      createAuthFetch(),
+      createAuthFetch({ allowLoopback }),
+      { allowLoopback },
     )
     try {
       const metadata = await fetchAuthServerMetadata(
@@ -239,6 +241,7 @@ export async function performMCPOAuthFlow(
         authFetch,
         wwwAuthParams.resourceMetadataUrl,
         serverConfig,
+        { allowLoopback },
       )
       if (metadata) {
         // Store metadata in provider for scope information
@@ -584,6 +587,7 @@ export async function performMCPOAuthFlow(
           serverName,
           serverConfig,
           previousTokenSnapshot,
+          { allowLoopback },
         )
       }
 

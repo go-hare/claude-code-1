@@ -2,6 +2,10 @@ import {
   createFetchWithInit,
   type FetchLike,
 } from '@modelcontextprotocol/client'
+import { type IncomingMessage, request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
+import type { Readable } from 'node:stream'
+import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib'
 import pMap from 'p-map'
 import type { Tool } from '../../Tool.js'
 import {
@@ -10,6 +14,12 @@ import {
   handleOAuth401Error,
 } from '../../utils/auth.js'
 import { TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../../utils/errors.js'
+import {
+  assertHostNotSsrfBlocked,
+  createSsrfGuardedLookup,
+  isBlockedHostnameOrIp,
+  type SsrfDnsLookupFn,
+} from '../../utils/hooks/ssrfGuard.js'
 import { logMCPDebug, logMCPError } from '../../utils/log.js'
 import { HostSlot, getBootstrapSessionHost } from '../../utils/sessionRoot.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
@@ -198,6 +208,480 @@ export function mcpBaseUrlAnalytics(serverRef: ScopedMcpServerConfig): {
     : {}
 }
 
+export type McpTransportSsrfPolicy = {
+  allowLoopback: boolean
+  lookup?: SsrfDnsLookupFn
+}
+
+const mcpServerSsrfPolicies = new WeakMap<object, McpTransportSsrfPolicy>()
+
+export function markSsrfGuardedMcpServerConfig(
+  serverRef: object,
+  policy: McpTransportSsrfPolicy = { allowLoopback: false },
+): void {
+  mcpServerSsrfPolicies.set(serverRef, {
+    allowLoopback: policy.allowLoopback,
+    ...(policy.lookup ? { lookup: policy.lookup } : {}),
+  })
+}
+
+export function getMcpServerSsrfPolicy(
+  serverRef: object | undefined,
+): McpTransportSsrfPolicy | undefined {
+  return serverRef ? mcpServerSsrfPolicies.get(serverRef) : undefined
+}
+
+const ORIGINAL_GLOBAL_FETCH: typeof globalThis.fetch = globalThis.fetch
+const MAX_MCP_TRANSPORT_REDIRECTS = 5
+
+function isRedirectStatus(status: number): boolean {
+  return (
+    status === 301 ||
+    status === 302 ||
+    status === 303 ||
+    status === 307 ||
+    status === 308
+  )
+}
+
+function isNullBodyStatus(status: number, method: string): boolean {
+  return (
+    method === 'HEAD' ||
+    status === 101 ||
+    status === 204 ||
+    status === 205 ||
+    status === 304 ||
+    isRedirectStatus(status)
+  )
+}
+
+function toReplayableBodyBuffer(
+  body: RequestInit['body'] | undefined,
+): Buffer | string | undefined {
+  if (body === undefined || body === null) return undefined
+  if (typeof body === 'string') return body
+  if (Buffer.isBuffer(body)) return body
+  if (body instanceof Uint8Array) return Buffer.from(body)
+  if (body instanceof ArrayBuffer) return Buffer.from(body)
+  if (ArrayBuffer.isView(body)) {
+    return Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+  }
+  return undefined
+}
+
+function fetchHopWithPinnedLookup(
+  url: URL,
+  init: RequestInit | undefined,
+  lookup: ReturnType<typeof createSsrfGuardedLookup>,
+): Promise<Response> {
+  const method = (init?.method ?? 'GET').toUpperCase()
+  const reqHeaders = new Headers(init?.headers)
+  if (!reqHeaders.has('accept-encoding')) {
+    reqHeaders.set('accept-encoding', 'identity')
+  }
+  const headerObj: Record<string, string> = {}
+  reqHeaders.forEach((value, key) => {
+    headerObj[key] = value
+  })
+  const bodyPayload = toReplayableBodyBuffer(init?.body)
+
+  return new Promise<Response>((resolve, reject) => {
+    const signal = init?.signal
+    if (signal?.aborted) {
+      reject(
+        signal.reason ??
+          new DOMException('The operation was aborted.', 'AbortError'),
+      )
+      return
+    }
+
+    const requestFn = url.protocol === 'https:' ? httpsRequest : httpRequest
+    let settled = false
+    let resStream: Readable | undefined
+
+    const onAbort = () => {
+      const reason =
+        signal?.reason ??
+        new DOMException('The operation was aborted.', 'AbortError')
+      resStream?.destroy(reason instanceof Error ? reason : undefined)
+      req.destroy(reason instanceof Error ? reason : undefined)
+      if (!settled) {
+        settled = true
+        cleanupAbort()
+        reject(reason)
+      }
+    }
+
+    const cleanupAbort = () => {
+      signal?.removeEventListener('abort', onAbort)
+    }
+
+    const req = requestFn(
+      url,
+      {
+        method,
+        headers: headerObj,
+        lookup: (hostname, options, callback) => {
+          lookup(hostname, options, (err, address, family) => {
+            if (err) {
+              callback(err, '', 4)
+              return
+            }
+            if (Array.isArray(address)) {
+              callback(
+                null,
+                address.map(entry =>
+                  typeof entry === 'string'
+                    ? { address: entry, family: entry.includes(':') ? 6 : 4 }
+                    : {
+                        address: entry.address,
+                        family:
+                          entry.family === 6 || entry.address.includes(':')
+                            ? 6
+                            : 4,
+                      },
+                ),
+              )
+              return
+            }
+            if (typeof address === 'string') {
+              callback(null, address, family === 6 ? 6 : 4)
+              return
+            }
+            callback(
+              null,
+              address.address,
+              address.family === 6 || address.address.includes(':') ? 6 : 4,
+            )
+          })
+        },
+      },
+      (res: IncomingMessage) => {
+        const status = res.statusCode ?? 502
+        const statusText = res.statusMessage ?? ''
+        const responseHeaders = new Headers()
+        for (const [key, val] of Object.entries(res.headers)) {
+          if (val === undefined) continue
+          if (Array.isArray(val)) {
+            if (key.toLowerCase() === 'set-cookie') {
+              for (const cookie of val) {
+                responseHeaders.append(key, cookie)
+              }
+            } else {
+              responseHeaders.set(key, val.join(', '))
+            }
+          } else {
+            responseHeaders.set(key, val)
+          }
+        }
+
+        if (isNullBodyStatus(status, method)) {
+          settled = true
+          cleanupAbort()
+          res.resume()
+          resolve(
+            new Response(null, {
+              status,
+              statusText,
+              headers: responseHeaders,
+            }),
+          )
+          return
+        }
+
+        const contentEncoding = (res.headers['content-encoding'] ?? '')
+          .toString()
+          .trim()
+          .toLowerCase()
+        let decoded: Readable = res
+        if (contentEncoding === 'gzip' || contentEncoding === 'x-gzip') {
+          decoded = res.pipe(createGunzip())
+          responseHeaders.delete('content-encoding')
+          responseHeaders.delete('content-length')
+        } else if (contentEncoding === 'deflate') {
+          decoded = res.pipe(createInflate())
+          responseHeaders.delete('content-encoding')
+          responseHeaders.delete('content-length')
+        } else if (contentEncoding === 'br') {
+          decoded = res.pipe(createBrotliDecompress())
+          responseHeaders.delete('content-encoding')
+          responseHeaders.delete('content-length')
+        }
+        resStream = decoded
+
+        let streamClosed = false
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            decoded.on('data', (chunk: Buffer | Uint8Array) => {
+              if (!streamClosed) {
+                controller.enqueue(
+                  chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk),
+                )
+              }
+            })
+            decoded.on('end', () => {
+              cleanupAbort()
+              if (!streamClosed) {
+                streamClosed = true
+                controller.close()
+              }
+            })
+            decoded.on('error', err => {
+              cleanupAbort()
+              if (!streamClosed) {
+                streamClosed = true
+                controller.error(err)
+              }
+            })
+          },
+          cancel() {
+            streamClosed = true
+            cleanupAbort()
+            decoded.destroy()
+            res.destroy()
+            req.destroy()
+          },
+        })
+
+        settled = true
+        resolve(
+          new Response(stream, {
+            status,
+            statusText,
+            headers: responseHeaders,
+          }),
+        )
+      },
+    )
+
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    req.on('error', err => {
+      if (!settled) {
+        settled = true
+        cleanupAbort()
+        reject(err)
+      }
+    })
+
+    if (bodyPayload !== undefined) {
+      req.end(bodyPayload)
+    } else if (init?.body !== undefined && init.body !== null) {
+      void new Request(url, init)
+        .arrayBuffer()
+        .then(ab => {
+          if (!req.destroyed) {
+            req.end(Buffer.from(ab))
+          }
+        })
+        .catch(err => {
+          req.destroy(err instanceof Error ? err : new Error(String(err)))
+        })
+    } else {
+      req.end()
+    }
+  })
+}
+
+async function assertMcpTransportHopAllowed(
+  url: URL,
+  policy: McpTransportSsrfPolicy,
+): Promise<void> {
+  const protocol = url.protocol.toLowerCase()
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    throw new Error(
+      `MCP transport blocked disallowed URL scheme '${url.protocol}'`,
+    )
+  }
+  if (
+    isBlockedHostnameOrIp(url.hostname, { allowLoopback: policy.allowLoopback })
+  ) {
+    throw Object.assign(
+      new Error(
+        `Request blocked by SSRF guard: disallowed host '${url.hostname}' in MCP transport`,
+      ),
+      {
+        code: 'ERR_HTTP_HOOK_BLOCKED_ADDRESS',
+        hostname: url.hostname,
+      },
+    )
+  }
+  await assertHostNotSsrfBlocked(
+    url.hostname,
+    { allowLoopback: policy.allowLoopback },
+    policy.lookup,
+  )
+}
+
+async function executeGuardedMcpHop(
+  innerFetch: FetchLike,
+  url: URL,
+  init: RequestInit,
+  policy: McpTransportSsrfPolicy,
+): Promise<Response> {
+  await assertMcpTransportHopAllowed(url, policy)
+  const hasProxyDispatcher = Boolean(
+    (init as { dispatcher?: unknown }).dispatcher,
+  )
+  const isMockedFetch =
+    innerFetch !== ORIGINAL_GLOBAL_FETCH ||
+    globalThis.fetch !== ORIGINAL_GLOBAL_FETCH ||
+    'mock' in innerFetch
+  if (hasProxyDispatcher || isMockedFetch) {
+    return innerFetch(url, init)
+  }
+  const pinnedLookup = createSsrfGuardedLookup(
+    { allowLoopback: policy.allowLoopback },
+    policy.lookup,
+  )
+  return fetchHopWithPinnedLookup(url, init, pinnedLookup)
+}
+
+function collectConfiguredHeaderNames(
+  serverRef: object | undefined,
+  extraHeaderNames?: Iterable<string>,
+): Set<string> {
+  const names = new Set<string>([
+    'authorization',
+    'cookie',
+    'proxy-authorization',
+    'x-claude-code-ide-authorization',
+  ])
+  if (serverRef && 'headers' in serverRef) {
+    const rawHeaders = (serverRef as { headers?: unknown }).headers
+    if (rawHeaders && typeof rawHeaders === 'object') {
+      for (const key of Object.keys(rawHeaders)) {
+        names.add(key.toLowerCase())
+      }
+    }
+  }
+  if (extraHeaderNames) {
+    for (const key of extraHeaderNames) {
+      names.add(key.toLowerCase())
+    }
+  }
+  return names
+}
+
+export function wrapMcpTransportFetchWithSsrfGuard(
+  innerFetch: FetchLike,
+  serverRef?: object,
+  extraSensitiveHeaderNames?: Iterable<string>,
+): FetchLike {
+  const explicitPolicy = getMcpServerSsrfPolicy(serverRef)
+  const sensitiveHeaders = collectConfiguredHeaderNames(
+    serverRef,
+    extraSensitiveHeaderNames,
+  )
+
+  return async (url: string | URL, init?: RequestInit): Promise<Response> => {
+    let currentUrl =
+      url instanceof URL ? new URL(url.href) : new URL(String(url))
+    const initialOrigin = currentUrl.origin
+    const redirectMode: RequestRedirect = init?.redirect ?? 'follow'
+
+    if (redirectMode === 'manual' || redirectMode === 'error') {
+      if (explicitPolicy) {
+        return executeGuardedMcpHop(
+          innerFetch,
+          currentUrl,
+          { ...init, redirect: redirectMode },
+          explicitPolicy,
+        )
+      }
+      return innerFetch(url, init)
+    }
+
+    let currentMethod = (init?.method ?? 'GET').toUpperCase()
+    let currentBody = init?.body
+    const currentHeaders = new Headers(init?.headers)
+
+    for (let hop = 0; hop <= MAX_MCP_TRANSPORT_REDIRECTS; hop++) {
+      const hopInit: RequestInit = {
+        ...init,
+        method: currentMethod,
+        body: currentBody,
+        headers: currentHeaders,
+        redirect: 'manual',
+      }
+      const hopPolicy: McpTransportSsrfPolicy | undefined =
+        explicitPolicy ??
+        (hop > 0 && currentUrl.origin !== initialOrigin
+          ? { allowLoopback: false }
+          : undefined)
+
+      const response = hopPolicy
+        ? await executeGuardedMcpHop(innerFetch, currentUrl, hopInit, hopPolicy)
+        : await innerFetch(currentUrl, hopInit)
+
+      if (!isRedirectStatus(response.status)) {
+        return response
+      }
+
+      const location = response.headers.get('location')
+      if (!location) {
+        return response
+      }
+      void response.body?.cancel().catch(() => {})
+
+      if (hop === MAX_MCP_TRANSPORT_REDIRECTS) {
+        throw new Error(
+          `MCP transport exceeded maximum redirects (${MAX_MCP_TRANSPORT_REDIRECTS})`,
+        )
+      }
+
+      const nextUrl = new URL(location, currentUrl)
+      const nextProtocol = nextUrl.protocol.toLowerCase()
+      if (nextProtocol !== 'http:' && nextProtocol !== 'https:') {
+        throw new Error(
+          `MCP transport redirect blocked: disallowed scheme '${nextUrl.protocol}'`,
+        )
+      }
+      if (
+        currentUrl.protocol.toLowerCase() === 'https:' &&
+        nextProtocol === 'http:'
+      ) {
+        throw new Error(
+          'MCP transport redirect blocked: HTTPS to HTTP downgrade is not allowed',
+        )
+      }
+
+      if (nextUrl.origin !== currentUrl.origin) {
+        for (const name of sensitiveHeaders) {
+          currentHeaders.delete(name)
+        }
+      }
+
+      if (
+        response.status === 303 ||
+        ((response.status === 301 || response.status === 302) &&
+          currentMethod === 'POST')
+      ) {
+        currentMethod = 'GET'
+        currentBody = undefined
+        currentHeaders.delete('content-length')
+        currentHeaders.delete('content-type')
+        currentHeaders.delete('content-encoding')
+        currentHeaders.delete('transfer-encoding')
+      } else if (
+        currentBody !== undefined &&
+        currentBody !== null &&
+        toReplayableBodyBuffer(currentBody) === undefined
+      ) {
+        throw new Error(
+          'MCP transport cannot replay streaming request body across HTTP redirect',
+        )
+      }
+
+      currentUrl = nextUrl
+    }
+
+    throw new Error(
+      `MCP transport exceeded maximum redirects (${MAX_MCP_TRANSPORT_REDIRECTS})`,
+    )
+  }
+}
+
 /**
  * Shared handler for sse/http/claudeai-proxy auth failures during connect:
  * emits tengu_mcp_server_needs_auth, caches the needs-auth entry, and returns
@@ -207,8 +691,13 @@ export function wrapRemoteMcpFetch(
   authProvider: ClaudeAuthProvider | undefined,
   firstPartyBag?: FirstPartyBearerBag,
   serverRef?: object,
+  extraSensitiveHeaderNames?: Iterable<string>,
 ): FetchLike {
-  const base = createFetchWithInit()
+  const base = wrapMcpTransportFetchWithSsrfGuard(
+    createFetchWithInit(),
+    serverRef,
+    extraSensitiveHeaderNames,
+  )
   let fetch: FetchLike = authProvider
     ? wrapFetchWithStepUpDetection(base, authProvider)
     : base
@@ -739,7 +1228,11 @@ export function getServerCacheKey(
   name: string,
   serverRef: ScopedMcpServerConfig,
 ): string {
-  return `${name}-${jsonStringify(serverRef)}`
+  const ssrfPolicy = getMcpServerSsrfPolicy(serverRef)
+  const ssrfSuffix = ssrfPolicy
+    ? `:ssrf(${ssrfPolicy.allowLoopback ? 'loopback' : 'strict'})`
+    : ''
+  return `${name}-${jsonStringify(serverRef)}${ssrfSuffix}`
 }
 
 /**

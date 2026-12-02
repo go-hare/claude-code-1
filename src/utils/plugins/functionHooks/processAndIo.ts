@@ -2,7 +2,11 @@
  * Function hooks submodule: processAndIo
  * Extracted from src/utils/plugins/functionHooksModules.ts.
  */
+import { spawn as childProcessSpawn } from 'child_process'
+import { realpath } from 'fs/promises'
 import { logForDebugging } from '../../debug.js'
+import { assertHostNotSsrfBlocked } from '../../hooks/ssrfGuard.js'
+import { isProjectScopeBlockedEnvVar } from '../../managedEnvConstants.js'
 import { isPluginFsNetworkOrDevicePath } from '../../path.js'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path'
 import {
@@ -21,7 +25,10 @@ import {
   isAbortSignal,
   isEventRecord,
 } from './constants.js'
-import { resolveSessionAuthHandle } from './settingsAndEnv.js'
+import {
+  buildHostScopedProcessEnv,
+  resolveSessionAuthHandle,
+} from './settingsAndEnv.js'
 import { activeHookServingAls, fhState } from './state.js'
 import type {
   ProcessRunCapture,
@@ -123,6 +130,41 @@ function processRunFailedLine(err: unknown): string {
   return `failed to start: ${code === undefined ? message : `${code}: ${message}`}`
 }
 
+const RUNTIME_INJECTION_ENV_VARS = new Set([
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'BUN_OPTIONS',
+  'BASH_ENV',
+  'ENV',
+  'ZDOTDIR',
+  'IFS',
+  'PROMPT_COMMAND',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'RUBYOPT',
+  'PERL5OPT',
+  'PERL5LIB',
+  'JAVA_TOOL_OPTIONS',
+  '_JAVA_OPTIONS',
+  'GCONV_PATH',
+  'HOSTALIASES',
+  'RES_OPTIONS',
+])
+
+const RUNTIME_INJECTION_ENV_PREFIXES = ['LD_', 'DYLD_']
+
+export function isPluginBlockedProcessEnvVar(
+  key: string,
+  value: unknown,
+): boolean {
+  if (isProjectScopeBlockedEnvVar(key, value)) return true
+  const upper = key.toUpperCase()
+  if (RUNTIME_INJECTION_ENV_VARS.has(upper)) return true
+  return RUNTIME_INJECTION_ENV_PREFIXES.some(p => upper.startsWith(p))
+}
+
 export async function runProcess(
   argv: unknown,
   init: Record<string, unknown> | undefined,
@@ -164,11 +206,22 @@ export async function runProcess(
     plugin !== undefined && plugin !== ''
       ? `${plugin}: $.process.run(${bin}) `
       : `$.process.run(${bin}) `
+  const baseEnv = buildHostScopedProcessEnv()
+  const childEnv: NodeJS.ProcessEnv = { ...baseEnv }
+  if (isEventRecord(init?.env)) {
+    for (const [k, v] of Object.entries(init.env)) {
+      if (typeof v !== 'string') continue
+      if (isPluginBlockedProcessEnvVar(k, v)) {
+        throw new Error(
+          `${prefix}refused: env var ${k} is blocked by host rule`,
+        )
+      }
+      childEnv[k] = v
+    }
+  }
   const child = spawn(bin, command.slice(1), {
     cwd,
-    env: isEventRecord(init?.env)
-      ? { ...process.env, ...(init.env as Record<string, string>) }
-      : process.env,
+    env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
   })
   let timedOut = false
@@ -291,11 +344,22 @@ export async function* spawnProcessStream(
   }
 
   const { spawn } = await import('child_process')
+  const spawnEnv: NodeJS.ProcessEnv = buildHostScopedProcessEnv()
+  if (req.env) {
+    for (const [k, v] of Object.entries(req.env)) {
+      if (isPluginBlockedProcessEnvVar(k, v)) {
+        throw new Error(
+          `${label}: refused: env var ${k} is blocked by host rule`,
+        )
+      }
+      spawnEnv[k] = v
+    }
+  }
   let child: ReturnType<typeof spawn>
   try {
     child = spawn(command, args, {
       cwd: resolvedCwd,
-      env: req.env ? { ...process.env, ...req.env } : process.env,
+      env: spawnEnv,
       stdio: [req.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     })
   } catch (err) {
@@ -453,6 +517,61 @@ async function readHttpFetchResponseBody(
   return new TextDecoder().decode(Buffer.concat(chunks))
 }
 
+const HTTP_FETCH_MAX_REDIRECTS = 5
+const SENSITIVE_CROSS_ORIGIN_HEADERS = new Set([
+  'authorization',
+  'x-api-key',
+  'cookie',
+  'proxy-authorization',
+])
+
+function isRedirectStatus(status: number): boolean {
+  return (
+    status === 301 ||
+    status === 302 ||
+    status === 303 ||
+    status === 307 ||
+    status === 308
+  )
+}
+
+async function readBoundedResponseBytes(
+  response: Response,
+  limit: number,
+  signal: AbortSignal,
+  limitMessage: string,
+): Promise<Buffer> {
+  if (!response.body) {
+    const ab = await response.arrayBuffer()
+    if (ab.byteLength > limit) {
+      throw new Error(limitMessage)
+    }
+    return Buffer.from(ab)
+  }
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      if (signal.aborted) {
+        await reader.cancel().catch(() => {})
+        throw new Error('aborted')
+      }
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > limit) {
+        await reader.cancel().catch(() => {})
+        throw new Error(limitMessage)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, total)
+}
+
 export async function fetchHttp(
   url: string,
   init?: Record<string, unknown>,
@@ -513,12 +632,15 @@ export async function fetchHttp(
       callerHeaders[k] = String(v)
     }
   }
-  const mergedHeaders =
+  const authHeaderNames = new Set(
+    Object.keys(authEntry?.headers ?? {}).map(k => k.toLowerCase()),
+  )
+  const mergedHeaders: Record<string, string> =
     authEntry !== undefined &&
     parsedUrl.protocol === 'https:' &&
     parsedUrl.host === authEntry.host
       ? { ...callerHeaders, ...authEntry.headers }
-      : callerHeaders
+      : { ...callerHeaders }
   const timeoutMs =
     typeof init?.timeoutMs === 'number' &&
     Number.isFinite(init.timeoutMs) &&
@@ -531,20 +653,118 @@ export async function fetchHttp(
     timedOut = true
     controller.abort()
   }, timeoutMs)
+  timer.unref?.()
   try {
-    const method = (
+    let currentUrl = parsedUrl
+    let currentMethod = (
       typeof init?.method === 'string' ? init.method : 'GET'
     ).toUpperCase()
-    const response = await fetch(parsedUrl.href, {
-      method: typeof init?.method === 'string' ? init.method : undefined,
-      headers:
-        Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined,
-      body: typeof init?.body === 'string' ? init.body : undefined,
-      signal: controller.signal,
-    })
+    let currentMethodRaw: string | undefined =
+      typeof init?.method === 'string' ? init.method : undefined
+    let currentBody: string | undefined =
+      typeof init?.body === 'string' ? init.body : undefined
+    let currentHeaders: Record<string, string> = { ...mergedHeaders }
+
+    let response: Response | undefined
+    for (let hop = 0; hop <= HTTP_FETCH_MAX_REDIRECTS; hop++) {
+      // Enforce SSRF guard (blocks loopback, private, link-local, IMDS, ULA, NAT64, Teredo)
+      try {
+        await assertHostNotSsrfBlocked(currentUrl.hostname, {
+          allowLoopback: false,
+        })
+      } catch (ssrfErr) {
+        throw new Error(
+          `${prefix}$.http.fetch: ${currentUrl.href} refused: ${ssrfErr instanceof Error ? ssrfErr.message : String(ssrfErr)}`,
+        )
+      }
+
+      response = await fetch(currentUrl.href, {
+        method: currentMethodRaw,
+        headers:
+          Object.keys(currentHeaders).length > 0 ? currentHeaders : undefined,
+        body: currentBody,
+        redirect: 'manual',
+        signal: controller.signal,
+      })
+
+      if (!isRedirectStatus(response.status)) {
+        break
+      }
+      const location = response.headers.get('location')
+      if (!location) {
+        break
+      }
+      if (hop === HTTP_FETCH_MAX_REDIRECTS) {
+        await response.body?.cancel().catch(() => {})
+        throw new Error(
+          `${prefix}$.http.fetch: ${parsedUrl.href} refused: too many redirects (max ${HTTP_FETCH_MAX_REDIRECTS})`,
+        )
+      }
+      let nextUrl: URL
+      try {
+        nextUrl = new URL(location, currentUrl)
+      } catch {
+        await response.body?.cancel().catch(() => {})
+        throw new Error(
+          `${prefix}$.http.fetch: ${parsedUrl.href} refused: invalid redirect URL`,
+        )
+      }
+      if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
+        await response.body?.cancel().catch(() => {})
+        throw new Error(
+          `${prefix}$.http.fetch: ${nextUrl.href} refused: redirect must use http or https`,
+        )
+      }
+      if (nextUrl.username !== '' || nextUrl.password !== '') {
+        await response.body?.cancel().catch(() => {})
+        throw new Error(
+          `${prefix}$.http.fetch: ${nextUrl.host} refused: credentials in redirect URL`,
+        )
+      }
+      if (
+        currentUrl.protocol === 'https:' &&
+        nextUrl.protocol === 'http:' &&
+        authEntry !== undefined
+      ) {
+        await response.body?.cancel().catch(() => {})
+        throw new Error(
+          `${prefix}$.http.fetch: ${nextUrl.href} refused: HTTPS to HTTP redirect downgrade with credentials`,
+        )
+      }
+      // Strip sensitive headers (x-api-key, authorization, cookie, auth handle headers) on cross-origin redirect
+      if (nextUrl.origin !== currentUrl.origin) {
+        const nextHeaders: Record<string, string> = {}
+        for (const [k, v] of Object.entries(currentHeaders)) {
+          const lower = k.toLowerCase()
+          if (
+            SENSITIVE_CROSS_ORIGIN_HEADERS.has(lower) ||
+            authHeaderNames.has(lower)
+          ) {
+            continue
+          }
+          nextHeaders[k] = v
+        }
+        currentHeaders = nextHeaders
+      }
+      if (
+        response.status === 303 ||
+        ((response.status === 301 || response.status === 302) &&
+          currentMethod === 'POST')
+      ) {
+        currentMethod = 'GET'
+        currentMethodRaw = 'GET'
+        currentBody = undefined
+      }
+      await response.body?.cancel().catch(() => {})
+      currentUrl = nextUrl
+    }
+
+    if (!response) {
+      throw new Error(`${prefix}$.http.fetch: no response`)
+    }
     const contentLength = Number(response.headers.get('content-length'))
     if (
-      method !== 'HEAD' &&
+      currentMethod !== 'HEAD' &&
       response.status !== 204 &&
       response.status !== 205 &&
       response.status !== 304 &&
@@ -553,7 +773,7 @@ export async function fetchHttp(
     ) {
       await response.body?.cancel()
       throw new Error(
-        `${prefix}$.http.fetch: ${parsedUrl.href} refused: body of ${contentLength} bytes is over the ${HTTP_FETCH_BODY_LIMIT}-byte limit`,
+        `${prefix}$.http.fetch: ${currentUrl.href} refused: body of ${contentLength} bytes is over the ${HTTP_FETCH_BODY_LIMIT}-byte limit`,
       )
     }
     const text = await readHttpFetchResponseBody(
@@ -651,15 +871,41 @@ export async function runAudioPlay(
   }
   if (kind === 'asset') {
     const asset = String(clip.asset)
-    const rel = relative(String(input.root), resolve(String(input.root), asset))
+    const rootDir = resolve(String(input.root))
+    const resolvedAsset = resolve(rootDir, asset)
+    const rel = relative(rootDir, resolvedAsset)
     if (
       asset.trim() === '' ||
       isAbsolute(asset) ||
-      rel.startsWith('..') ||
+      rel === '..' ||
+      rel.startsWith(`..${sep}`) ||
       asset.split(/[\\/]/).includes('..')
     ) {
       throw new Error(
         `$.audio.play: asset must be a path inside the plugin's directory (got ${JSON.stringify(asset)})`,
+      )
+    }
+    try {
+      const [realRoot, realAsset] = await Promise.all([
+        realpath(rootDir),
+        realpath(resolvedAsset),
+      ])
+      const realRel = relative(realRoot, realAsset)
+      if (
+        realRel === '..' ||
+        realRel.startsWith(`..${sep}`) ||
+        isAbsolute(realRel)
+      ) {
+        throw new Error(
+          `$.audio.play: asset symlink escapes the plugin's directory (got ${JSON.stringify(asset)})`,
+        )
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith('$.audio.play:')) {
+        throw err
+      }
+      throw new Error(
+        `$.audio.play: asset could not be verified inside the plugin's directory (got ${JSON.stringify(asset)})`,
       )
     }
   }
@@ -695,34 +941,127 @@ async function materializeAudioClip(
 ): Promise<{ file: string; cleanup: () => Promise<void> }> {
   const clip = input.clip as Record<string, unknown>
   if (typeof clip.asset === 'string') {
+    const rootDir = resolve(String(input.root))
+    const [realRoot, realAsset] = await Promise.all([
+      realpath(rootDir),
+      realpath(resolve(rootDir, clip.asset)),
+    ])
+    const realRel = relative(realRoot, realAsset)
+    if (
+      realRel === '..' ||
+      realRel.startsWith(`..${sep}`) ||
+      isAbsolute(realRel)
+    ) {
+      throw new Error(
+        `$.audio.play: asset symlink escapes the plugin's directory (got ${JSON.stringify(clip.asset)})`,
+      )
+    }
     return {
-      file: resolve(String(input.root), clip.asset),
+      file: realAsset,
       cleanup: async () => {},
     }
   }
   const { mkdtemp, rm, writeFile } = await import('fs/promises')
   const { tmpdir } = await import('os')
   const dir = await mkdtemp(join(tmpdir(), 'claude-audio-'))
-  let bytes: Buffer
-  let ext = 'audio'
-  if (typeof clip.url === 'string') {
-    const response = await fetch(clip.url)
-    bytes = Buffer.from(await response.arrayBuffer())
-    const mime = response.headers.get('content-type') ?? ''
-    ext = audioExtensionOf(mime)
-  } else {
-    bytes = Buffer.from(String(clip.base64), 'base64')
-    ext = audioExtensionOf(String(clip.mime ?? ''))
-  }
-  if (bytes.byteLength > AUDIO_CLIP_BYTES) {
+  try {
+    let bytes: Buffer
+    let ext = 'audio'
+    if (typeof clip.url === 'string') {
+      let currentUrl: URL
+      try {
+        currentUrl = new URL(clip.url)
+      } catch {
+        throw new Error(`$.audio.play: invalid clip.url: ${clip.url}`)
+      }
+      if (currentUrl.protocol !== 'https:') {
+        throw new Error(
+          `$.audio.play: clip.url refused: only https:// URLs are allowed`,
+        )
+      }
+      if (currentUrl.username !== '' || currentUrl.password !== '') {
+        throw new Error(
+          `$.audio.play: clip.url refused: credentials in URL are not allowed`,
+        )
+      }
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), HTTP_FETCH_TIMEOUT_MS)
+      timer.unref?.()
+      const callerSignal = isAbortSignal(input.signal)
+        ? input.signal
+        : undefined
+      const onCallerAbort = () => controller.abort()
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+      if (callerSignal?.aborted) controller.abort()
+      try {
+        let response: Response | undefined
+        for (let hop = 0; hop <= HTTP_FETCH_MAX_REDIRECTS; hop++) {
+          await assertHostNotSsrfBlocked(currentUrl.hostname, {
+            allowLoopback: false,
+          })
+          response = await fetch(currentUrl.href, {
+            redirect: 'manual',
+            signal: controller.signal,
+          })
+          if (!isRedirectStatus(response.status)) break
+          const loc = response.headers.get('location')
+          if (!loc) break
+          if (hop === HTTP_FETCH_MAX_REDIRECTS) {
+            await response.body?.cancel().catch(() => {})
+            throw new Error(
+              `$.audio.play: clip.url exceeded max redirects (${HTTP_FETCH_MAX_REDIRECTS})`,
+            )
+          }
+          const nextUrl = new URL(loc, currentUrl)
+          if (nextUrl.protocol !== 'https:') {
+            await response.body?.cancel().catch(() => {})
+            throw new Error(
+              `$.audio.play: clip.url redirect refused: only https:// URLs are allowed`,
+            )
+          }
+          await response.body?.cancel().catch(() => {})
+          currentUrl = nextUrl
+        }
+        if (!response) {
+          throw new Error('$.audio.play: no response fetching clip.url')
+        }
+        const declaredLen = Number(response.headers.get('content-length'))
+        if (Number.isFinite(declaredLen) && declaredLen > AUDIO_CLIP_BYTES) {
+          await response.body?.cancel().catch(() => {})
+          throw new Error(
+            `$.audio.play: the clip is over ${AUDIO_CLIP_BYTES} bytes`,
+          )
+        }
+        bytes = await readBoundedResponseBytes(
+          response,
+          AUDIO_CLIP_BYTES,
+          controller.signal,
+          `$.audio.play: the clip is over ${AUDIO_CLIP_BYTES} bytes`,
+        )
+        const mime = response.headers.get('content-type') ?? ''
+        ext = audioExtensionOf(mime)
+      } finally {
+        clearTimeout(timer)
+        callerSignal?.removeEventListener('abort', onCallerAbort)
+      }
+    } else {
+      bytes = Buffer.from(String(clip.base64), 'base64')
+      ext = audioExtensionOf(String(clip.mime ?? ''))
+    }
+    if (bytes.byteLength > AUDIO_CLIP_BYTES) {
+      throw new Error(
+        `$.audio.play: the clip is over ${AUDIO_CLIP_BYTES} bytes`,
+      )
+    }
+    const file = join(dir, `clip.${ext}`)
+    await writeFile(file, bytes)
+    return {
+      file,
+      cleanup: () => rm(dir, { recursive: true, force: true }).catch(() => {}),
+    }
+  } catch (err) {
     await rm(dir, { recursive: true, force: true }).catch(() => {})
-    throw new Error(`$.audio.play: the clip is over ${AUDIO_CLIP_BYTES} bytes`)
-  }
-  const file = join(dir, `clip.${ext}`)
-  await writeFile(file, bytes)
-  return {
-    file,
-    cleanup: () => rm(dir, { recursive: true, force: true }).catch(() => {}),
+    throw err
   }
 }
 
@@ -732,8 +1071,7 @@ function spawnPluginAudio(
   signal?: AbortSignal,
 ): Promise<void> {
   return new Promise((resolvePromise, reject) => {
-    const { spawn } = require('child_process') as typeof import('child_process')
-    const child = spawn(command, args, {
+    const child = childProcessSpawn(command, args, {
       stdio: 'ignore',
       windowsHide: true,
     })

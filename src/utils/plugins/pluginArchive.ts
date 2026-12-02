@@ -9,7 +9,7 @@
  */
 
 import axios from 'axios'
-import { createHash } from 'crypto'
+import { createHash, randomBytes } from 'crypto'
 import { readdir, rename, rm, writeFile } from 'fs/promises'
 import { basename, dirname, join } from 'path'
 import { logForDebugging } from '../debug.js'
@@ -405,7 +405,7 @@ export async function installPluginArchiveToDirectory(
 ): Promise<void> {
   const redacted = redactUrlCredentials(sourceUrl)
   const fs = getFsImplementation()
-  const extractRoot = `${targetPath}_x`
+  const extractRoot = `${targetPath}_x_${process.pid}_${randomBytes(6).toString('hex')}`
 
   try {
     await fs.mkdir(extractRoot)

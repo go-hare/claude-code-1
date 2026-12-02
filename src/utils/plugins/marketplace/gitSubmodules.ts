@@ -22,6 +22,56 @@ export const GIT_NO_PROMPT_ENV = {
   GCM_INTERACTIVE: 'never', // Git Credential Manager: never prompt (densable h0t)
 }
 
+/**
+ * Hardened git `-c` config flags applied to remote clone/fetch/pull operations:
+ * disables ext transport, fsmonitor hooks, repository hooks, and forces
+ * fail-closed SSH host key checking with BatchMode=yes.
+ */
+export const GIT_HARDENED_CONFIG_ARGS = [
+  '-c',
+  'protocol.ext.allow=never',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes',
+] as const
+
+export const GIT_NO_FILE_PROTOCOL_ARGS = [
+  '-c',
+  'protocol.file.allow=never',
+] as const
+
+/**
+ * Reject git ref arguments that could be interpreted as CLI options (leading `-`)
+ * or contain control/whitespace/traversal tokens.
+ */
+export function validateGitRefArg(ref: string, label = 'ref'): string {
+  const trimmed = ref.trim()
+  if (
+    !trimmed ||
+    trimmed !== ref ||
+    trimmed.startsWith('-') ||
+    /[\0\r\n\t ]/.test(trimmed) ||
+    trimmed.includes('..') ||
+    trimmed.includes('@{')
+  ) {
+    throw new Error(`Invalid git ${label}: ${JSON.stringify(ref)}`)
+  }
+  return trimmed
+}
+
+/**
+ * Reject git commit SHA arguments that are not 7-64 hex chars (blocks leading `-`).
+ */
+export function validateGitShaArg(sha: string): string {
+  if (!/^[0-9a-fA-F]{7,64}$/.test(sha)) {
+    throw new Error(`Invalid git commit SHA: ${JSON.stringify(sha)}`)
+  }
+  return sha
+}
+
 export function getPluginGitTimeoutMs(): number {
   // Official PLUGIN_GIT_TIMEOUT_MS densable pure parse.
   try {

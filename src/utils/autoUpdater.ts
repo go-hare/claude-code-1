@@ -980,7 +980,80 @@ export async function getNpmDistTags(): Promise<NpmDistTags> {
 
 const GCS_VERSION_TIMEOUT_MS = 5000
 const GCS_VERSION_MAX_ATTEMPTS = 3
+const MAX_RELEASE_REDIRECTS = 5
 const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/
+const CROSS_ORIGIN_SENSITIVE_HEADERS = new Set([
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+])
+
+function createGcsReleaseRedirectGuard(
+  initialUrl: string,
+): (
+  options: Record<string, unknown>,
+  responseDetails: { headers: Record<string, string>; statusCode: number },
+) => void {
+  let currentUrl = new URL(initialUrl)
+  return options => {
+    let nextUrl: URL
+    if (typeof options.href === 'string' && options.href.length > 0) {
+      nextUrl = new URL(options.href)
+    } else {
+      const protocol =
+        typeof options.protocol === 'string'
+          ? options.protocol
+          : currentUrl.protocol
+      const rawHost =
+        typeof options.host === 'string' && options.host.length > 0
+          ? (options.host.match(/:/g)?.length ?? 0) > 1 &&
+            !options.host.startsWith('[')
+            ? `[${options.host}]`
+            : options.host
+          : typeof options.hostname === 'string'
+            ? (() => {
+                const bracketedHostname =
+                  options.hostname.includes(':') &&
+                  !options.hostname.startsWith('[')
+                    ? `[${options.hostname}]`
+                    : options.hostname
+                return options.port
+                  ? `${bracketedHostname}:${String(options.port)}`
+                  : bracketedHostname
+              })()
+            : currentUrl.host
+      const pathname = typeof options.path === 'string' ? options.path : '/'
+      nextUrl = new URL(`${protocol}//${rawHost}${pathname}`)
+    }
+
+    if (nextUrl.protocol !== 'https:' && nextUrl.protocol !== 'http:') {
+      throw new ClaudeError(
+        `Refusing redirect to disallowed scheme ${nextUrl.protocol}`,
+      )
+    }
+    if (currentUrl.protocol === 'https:' && nextUrl.protocol !== 'https:') {
+      throw new ClaudeError(
+        `Refusing HTTPS to HTTP redirect downgrade from ${currentUrl.origin} to ${nextUrl.origin}`,
+      )
+    }
+    if (nextUrl.origin !== currentUrl.origin) {
+      const headers = options.headers
+      if (headers && typeof headers === 'object') {
+        const headerRec = headers as Record<string, unknown>
+        for (const key of Object.keys(headerRec)) {
+          if (CROSS_ORIGIN_SENSITIVE_HEADERS.has(key.toLowerCase())) {
+            delete headerRec[key]
+          }
+        }
+      }
+      if ('auth' in options) {
+        delete options.auth
+      }
+    }
+
+    currentUrl = nextUrl
+  }
+}
 
 function isValidGcsVersion(version: string): boolean {
   return STRICT_SEMVER_RE.test(version) && semver.parse(version) !== null
@@ -1007,14 +1080,14 @@ export async function getLatestVersionFromGcs(
     for (let attempt = 1; attempt <= GCS_VERSION_MAX_ATTEMPTS; attempt++) {
       attempts = attempt
       try {
-        const response = await axios.get<string>(
-          `${GCS_BUCKET_URL}/${channel}`,
-          {
-            timeout: GCS_VERSION_TIMEOUT_MS,
-            responseType: 'text',
-            signal: AbortSignal.timeout(GCS_VERSION_TIMEOUT_MS),
-          },
-        )
+        const targetUrl = `${GCS_BUCKET_URL}/${channel}`
+        const response = await axios.get<string>(targetUrl, {
+          timeout: GCS_VERSION_TIMEOUT_MS,
+          responseType: 'text',
+          maxRedirects: MAX_RELEASE_REDIRECTS,
+          beforeRedirect: createGcsReleaseRedirectGuard(targetUrl),
+          signal: AbortSignal.timeout(GCS_VERSION_TIMEOUT_MS),
+        })
         responseData = response.data
         break
       } catch (err) {

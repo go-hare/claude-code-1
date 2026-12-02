@@ -1,0 +1,155 @@
+import { afterEach, describe, expect, test } from 'bun:test'
+import { createServer, type RequestListener, type Server } from 'node:http'
+import { brotliCompressSync, deflateSync, gzipSync } from 'node:zlib'
+import type { ssrfGuardedLookup } from '../../../utils/hooks/ssrfGuard.js'
+import { executeSsrfBoundFetchHop } from '../xaaIdpLogin.js'
+
+const servers: Server[] = []
+
+async function startTestServer(
+  handler: RequestListener,
+): Promise<{ port: number; close: () => Promise<void> }> {
+  const srv = createServer(handler)
+  servers.push(srv)
+  await new Promise<void>(resolve => srv.listen(0, '127.0.0.1', resolve))
+  const addr = srv.address()
+  const port = typeof addr === 'object' && addr ? addr.port : 0
+  return {
+    port,
+    close: () => new Promise<void>(resolve => srv.close(() => resolve())),
+  }
+}
+
+afterEach(async () => {
+  while (servers.length > 0) {
+    const srv = servers.pop()!
+    await new Promise<void>(resolve => srv.close(() => resolve()))
+  }
+})
+
+describe('Auditor A M3: ssrfGuardedOidcFetch DNS error handling & decompression', () => {
+  test('standard Node dns.lookup callback(err, undefined, undefined) propagates DNS error instead of TypeError', async () => {
+    const failingLookup = ((
+      _hostname: string,
+      _options: unknown,
+      callback: (
+        err: NodeJS.ErrnoException | null,
+        address?: unknown,
+        family?: number,
+      ) => void,
+    ) => {
+      const err = Object.assign(
+        new Error('getaddrinfo ENOTFOUND nope.example'),
+        {
+          code: 'ENOTFOUND',
+        },
+      )
+      callback(err, undefined, undefined)
+    }) as unknown as typeof ssrfGuardedLookup
+
+    await expect(
+      executeSsrfBoundFetchHop(
+        new URL('http://nope.example/.well-known/openid-configuration'),
+        undefined,
+        {
+          lookup: failingLookup,
+          allowLoopback: true,
+        },
+      ),
+    ).rejects.toThrow(/ENOTFOUND/)
+  })
+
+  test('nodeHttpFetchWithLookup sends Accept-Encoding: identity by default and decompresses gzip/deflate/br responses while capping decoded bytes', async () => {
+    const payloadObj = {
+      issuer: 'https://idp.example',
+      token_endpoint: 'https://idp.example/oauth/token',
+    }
+    const payloadJson = JSON.stringify(payloadObj)
+    const seenAcceptEncodings: Array<string | undefined> = []
+
+    const srv = await startTestServer((req, res) => {
+      seenAcceptEncodings.push(req.headers['accept-encoding'])
+      if (req.url === '/gzip') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Encoding': 'gzip',
+        })
+        res.end(gzipSync(Buffer.from(payloadJson, 'utf8')))
+        return
+      }
+      if (req.url === '/deflate') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Encoding': 'deflate',
+        })
+        res.end(deflateSync(Buffer.from(payloadJson, 'utf8')))
+        return
+      }
+      if (req.url === '/br') {
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Encoding': 'br',
+        })
+        res.end(brotliCompressSync(Buffer.from(payloadJson, 'utf8')))
+        return
+      }
+      if (req.url === '/zipbomb') {
+        res.writeHead(200, {
+          'Content-Type': 'text/plain',
+          'Content-Encoding': 'gzip',
+        })
+        res.end(gzipSync(Buffer.alloc(10_000, 'A')))
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+
+    const loopbackLookup = ((
+      _hostname: string,
+      options: { all?: boolean } | number,
+      callback: (
+        err: NodeJS.ErrnoException | null,
+        address: unknown,
+        family?: number,
+      ) => void,
+    ) => {
+      if (typeof options === 'object' && options?.all) {
+        callback(null, [{ address: '127.0.0.1', family: 4 }])
+      } else {
+        callback(null, '127.0.0.1', 4)
+      }
+    }) as unknown as typeof ssrfGuardedLookup
+
+    for (const path of ['/gzip', '/deflate', '/br']) {
+      const res = await executeSsrfBoundFetchHop(
+        new URL(`http://idp.example:${srv.port}${path}`),
+        undefined,
+        {
+          lookup: loopbackLookup,
+          allowLoopback: true,
+          maxResponseBytes: 1024,
+        },
+      )
+      expect(res.status).toBe(200)
+      expect(res.headers.get('content-encoding')).toBeNull()
+      expect(await res.json()).toEqual(payloadObj)
+    }
+
+    // Default request sent Accept-Encoding: identity
+    expect(seenAcceptEncodings.every(v => v === 'identity')).toBe(true)
+
+    // Decompressed payload exceeding maxResponseBytes is rejected (zip-bomb guard)
+    await expect(
+      executeSsrfBoundFetchHop(
+        new URL(`http://idp.example:${srv.port}/zipbomb`),
+        undefined,
+        {
+          lookup: loopbackLookup,
+          allowLoopback: true,
+          maxResponseBytes: 1024,
+        },
+      ),
+    ).rejects.toThrow(/exceeded maximum size/i)
+  })
+})

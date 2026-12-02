@@ -47,7 +47,7 @@ import {
   isPluginZipCacheEnabled,
 } from '../zipCache.js'
 import { copyFile, readdir, realpath, rm, symlink } from 'fs/promises'
-import { dirname, join, relative, sep } from 'path'
+import { dirname, join, relative, resolve, sep } from 'path'
 
 /** densable O8 `s` bag. `linkFarm` is leftover eB hint; BLn gates on QU(source). */
 type CopyPluginToVersionedCacheOptions = {
@@ -87,29 +87,61 @@ export function getPluginCachePath(): string {
  * @param version - Version string (semver, git SHA, etc.)
  * @returns Absolute path to versioned plugin directory under baseDir
  */
+function sanitizeCacheSegment(
+  raw: string,
+  allowDots: boolean,
+  label: string,
+): string {
+  if (raw.includes('/') || raw.includes('\\') || raw.includes('\0')) {
+    throw new Error(
+      `Invalid ${label} for plugin cache path: path separators are not allowed`,
+    )
+  }
+  const trimmed = raw.trim()
+  if (trimmed === '.' || trimmed === '..' || trimmed.includes('..')) {
+    throw new Error(
+      `Invalid ${label} for plugin cache path: traversal sequence '..' is not allowed`,
+    )
+  }
+  const cleaned = allowDots
+    ? raw.replace(/[^a-zA-Z0-9\-_.]/g, '-')
+    : raw.replace(/[^a-zA-Z0-9\-_]/g, '-')
+  if (
+    !cleaned ||
+    cleaned === '.' ||
+    cleaned === '..' ||
+    cleaned.includes('..')
+  ) {
+    throw new Error(
+      `Invalid ${label} for plugin cache path: ${JSON.stringify(raw)}`,
+    )
+  }
+  return cleaned
+}
+
 function getVersionedCachePathIn(
   baseDir: string,
   pluginId: string,
   version: string,
 ): string {
   const { name: pluginName, marketplace } = parsePluginIdentifier(pluginId)
-  const sanitizedMarketplace = (marketplace || 'unknown').replace(
-    /[^a-zA-Z0-9\-_]/g,
-    '-',
+  const sanitizedMarketplace = sanitizeCacheSegment(
+    marketplace || 'unknown',
+    false,
+    'marketplace',
   )
-  const sanitizedPlugin = (pluginName || pluginId).replace(
-    /[^a-zA-Z0-9\-_]/g,
-    '-',
+  const sanitizedPlugin = sanitizeCacheSegment(
+    pluginName || pluginId,
+    false,
+    'plugin',
   )
-  // Sanitize version to prevent path traversal attacks
-  const sanitizedVersion = version.replace(/[^a-zA-Z0-9\-_.]/g, '-')
-  return join(
-    baseDir,
-    'cache',
-    sanitizedMarketplace,
-    sanitizedPlugin,
-    sanitizedVersion,
+  const sanitizedVersion = sanitizeCacheSegment(version, true, 'version')
+  const cacheRoot = join(baseDir, 'cache')
+  const pluginDir = validatePathWithinBase(
+    cacheRoot,
+    join(sanitizedMarketplace, sanitizedPlugin),
   )
+  return validatePathWithinBase(pluginDir, sanitizedVersion)
 }
 
 /**
@@ -189,13 +221,33 @@ export async function probeSeedCacheAnyVersion(
 }
 
 /**
- * Recursively copy a directory.
+ * Recursively copy a directory, preserving intra-plugin relative symlinks
+ * (including across sibling subdirectories) while dropping any symlink whose
+ * resolved target escapes the top-level plugin root.
  * Exported for testing purposes.
  */
 export async function copyDir(src: string, dest: string): Promise<void> {
+  let resolvedRootSrc: string
+  try {
+    resolvedRootSrc = await realpath(src)
+  } catch {
+    resolvedRootSrc = resolve(src)
+  }
+  await copyDirRecursive(src, dest, resolvedRootSrc, resolve(dest))
+}
+
+async function copyDirRecursive(
+  src: string,
+  dest: string,
+  resolvedRootSrc: string,
+  rootDest: string,
+): Promise<void> {
   await getFsImplementation().mkdir(dest)
 
   const entries = await readdir(src, { withFileTypes: true })
+  const rootPrefix = resolvedRootSrc.endsWith(sep)
+    ? resolvedRootSrc
+    : resolvedRootSrc + sep
 
   for (const entry of entries) {
     const srcPath = join(src, entry.name)
@@ -210,7 +262,7 @@ export async function copyDir(src: string, dest: string): Promise<void> {
       continue
     }
     if (entry.isDirectory()) {
-      await copyDir(srcPath, destPath)
+      await copyDirRecursive(srcPath, destPath, resolvedRootSrc, rootDest)
     } else if (entry.isFile()) {
       await copyFile(srcPath, destPath)
     } else if (entry.isSymbolicLink()) {
@@ -228,26 +280,15 @@ export async function copyDir(src: string, dest: string): Promise<void> {
         continue
       }
 
-      // Resolve the source directory to handle symlinked source dirs
-      let resolvedSrc: string
-      try {
-        resolvedSrc = await realpath(src)
-      } catch {
-        resolvedSrc = src
-      }
-
-      // Check if target is within the source tree (using proper path prefix matching)
-      const srcPrefix = resolvedSrc.endsWith(sep)
-        ? resolvedSrc
-        : resolvedSrc + sep
+      // Check if target is within the top-level plugin root (preserves
+      // intra-plugin sibling symlinks like `skills/a/ref.md -> ../../shared/ref.md`
+      // while blocking any escape outside the plugin root).
       if (
-        resolvedTarget.startsWith(srcPrefix) ||
-        resolvedTarget === resolvedSrc
+        resolvedTarget.startsWith(rootPrefix) ||
+        resolvedTarget === resolvedRootSrc
       ) {
-        // Target is within source tree - create relative symlink that preserves
-        // the same structure in the destination
-        const targetRelativeToSrc = relative(resolvedSrc, resolvedTarget)
-        const destTargetPath = join(dest, targetRelativeToSrc)
+        const targetRelativeToRoot = relative(resolvedRootSrc, resolvedTarget)
+        const destTargetPath = join(rootDest, targetRelativeToRoot)
         const relativeLinkPath = relative(dirname(destPath), destTargetPath)
         await symlink(relativeLinkPath, destPath)
       } else {

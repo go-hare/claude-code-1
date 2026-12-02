@@ -1,15 +1,20 @@
 /**
  * densable 2.1.233 #6 — MCP v2 Client factory (listen-capable).
  */
-import { describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, test } from 'bun:test'
 import {
   createDensableMcpClient,
   densableClientCapabilities,
   densableListChangedOptions,
   DENSABLE_JSON_SCHEMA_DRAFT_URIS,
   DensableAjvJsonSchemaValidator,
+  resetMcpSdkGenerationForTests,
   toV2VersionNegotiation,
 } from '../mcpV2Client.js'
+
+afterEach(() => {
+  resetMcpSdkGenerationForTests()
+})
 
 describe('createDensableMcpClient densable k() surface', () => {
   test('capabilities match densable bare bag (roots.listChanged + elicitation:{})', () => {

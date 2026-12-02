@@ -633,6 +633,9 @@ const HIPAA_EVIDENCE_POLICY_KEYS = new Set([
 
 /** leftover `UGn` @179067826 */
 const POLICY_LIMITS_CACHE_FILENAME = 'policy-limits.json'
+/** Disk policy cache TTL (6 hours, matches REVALIDATE_IN_FULL_AFTER_MS). */
+export const POLICY_LIMITS_CACHE_TTL_MS = 6 * 60 * 60 * 1000
+const POLICY_LIMITS_CLOCK_SKEW_MS = 5 * 60 * 1000
 /** leftover `an` @179051287 */
 const HIPAA_STAMP_SUFFIX = '.stamp.json'
 /** leftover `ge` @179051247 — stamp file size cap. */
@@ -744,11 +747,16 @@ function leftoverHipaaEvidenceFromStamp(raw: {
   }
 }
 
+type RawHipaaStampRead =
+  | { kind: 'ok'; raw: Record<string, unknown>; stamp: HipaaEvidence }
+  | { kind: 'absent' }
+  | { kind: 'unusable'; cause: 'io' | 'content' }
+
 /**
  * leftover `L` @179052200 — sync stamp READ. No stamp WRITE.
  * NEVER `export function L`. NEVER `export function je`.
  */
-function leftoverReadHipaaStampFile(cachePath: string): HipaaStampRead {
+function readRawHipaaStampFile(cachePath: string): RawHipaaStampRead {
   const path = leftoverHipaaStampPath(cachePath)
   let fd: number | undefined
   try {
@@ -771,10 +779,12 @@ function leftoverReadHipaaStampFile(cachePath: string): HipaaStampRead {
     ) {
       return { kind: 'unusable', cause: 'content' }
     }
+    const raw = parsed as Record<string, unknown>
     return {
       kind: 'ok',
+      raw,
       stamp: leftoverHipaaEvidenceFromStamp(
-        parsed as {
+        raw as {
           hipaa_seen?: unknown
           hipaa_seen_incomplete?: unknown
           hipaa_ruled_out?: unknown
@@ -799,6 +809,117 @@ function leftoverReadHipaaStampFile(cachePath: string): HipaaStampRead {
         // leftover L finally swallows close
       }
     }
+  }
+}
+
+function leftoverReadHipaaStampFile(cachePath: string): HipaaStampRead {
+  const result = readRawHipaaStampFile(cachePath)
+  if (result.kind === 'ok') {
+    return { kind: 'ok', stamp: result.stamp }
+  }
+  return result
+}
+
+export type DiskPolicyCacheVerification =
+  | { verified: true; principalDigest: string; bearerDigest: string | null }
+  | {
+      verified: false
+      reason:
+        | 'stamp_skipped'
+        | 'stamp_absent'
+        | 'stamp_unusable'
+        | 'stamp_invalid'
+        | 'sha_mismatch'
+        | 'expired'
+        | 'principal_unavailable'
+        | 'principal_mismatch'
+    }
+
+/**
+ * Verify a disk `policy-limits.json` payload against its companion
+ * `policy-limits.json.stamp.json` (body SHA-256, principal SHA-256 identity,
+ * and TTL). Fails closed on any mismatch so cross-account or stale disk cache
+ * entries are never adopted as attributed verdicts.
+ */
+export function verifyDiskPolicyCache(
+  rawBody: string,
+  cachePath: string = leftoverPolicyLimitsCachePath(),
+  nowMs: number = Date.now(),
+  seams?: Pick<PolicyLimitsAllowedSeams, 'principal'>,
+): DiskPolicyCacheVerification {
+  if (leftoverHipaaStampSkipped()) {
+    return { verified: false, reason: 'stamp_skipped' }
+  }
+  const stampRead = readRawHipaaStampFile(cachePath)
+  if (stampRead.kind === 'absent') {
+    return { verified: false, reason: 'stamp_absent' }
+  }
+  if (stampRead.kind === 'unusable') {
+    return { verified: false, reason: 'stamp_unusable' }
+  }
+  const { raw } = stampRead
+  if (
+    raw.v !== 1 ||
+    typeof raw.identity !== 'string' ||
+    raw.identity.length !== 64 ||
+    typeof raw.sha !== 'string' ||
+    raw.sha.length !== 64 ||
+    typeof raw.confirmed_at !== 'number' ||
+    !Number.isFinite(raw.confirmed_at) ||
+    raw.confirmed_at <= 0
+  ) {
+    return { verified: false, reason: 'stamp_invalid' }
+  }
+  const bodySha = createHash('sha256').update(rawBody, 'utf8').digest('hex')
+  if (raw.sha !== bodySha) {
+    return { verified: false, reason: 'sha_mismatch' }
+  }
+  if (
+    nowMs - raw.confirmed_at > POLICY_LIMITS_CACHE_TTL_MS ||
+    raw.confirmed_at > nowMs + POLICY_LIMITS_CLOCK_SKEW_MS
+  ) {
+    return { verified: false, reason: 'expired' }
+  }
+  let principal: PolicyLimitsPrincipal
+  try {
+    principal = leftoverPolicyLimitsPrincipal(seams)
+  } catch {
+    return { verified: false, reason: 'principal_unavailable' }
+  }
+  if (
+    principal === null ||
+    principal.unclassified === true ||
+    principal.storedLoginOrgless === true
+  ) {
+    return { verified: false, reason: 'principal_unavailable' }
+  }
+  const expectedDigest = leftoverHashPrincipalDescriptor(principal.descriptor)
+  if (raw.identity !== expectedDigest) {
+    return { verified: false, reason: 'principal_mismatch' }
+  }
+  return {
+    verified: true,
+    principalDigest: expectedDigest,
+    bearerDigest: principal.bearerDigest ?? null,
+  }
+}
+
+/**
+ * Record `settledWithoutVerdictFor` using the canonical SHA-256 principal
+ * descriptor hash so `leftoverSettledWithoutVerdict` and `leftoverVwe` agree.
+ */
+export function recordPolicyLimitsSettledWithoutVerdict(
+  seams?: Pick<PolicyLimitsAllowedSeams, 'principal'>,
+): void {
+  const host = leftoverPolicyLimitsHost()
+  try {
+    const principal = leftoverPolicyLimitsPrincipal(seams)
+    host.settledWithoutVerdictFor =
+      principal === null
+        ? ''
+        : leftoverHashPrincipalDescriptor(principal.descriptor)
+  } catch {
+    host.settledWithoutVerdictFor = null
   }
 }
 
@@ -1279,8 +1400,17 @@ function leftoverSettledWithoutVerdict(
   if (!leftoverFailOpenWithoutCache(seams)) return false
   const host = leftoverPolicyLimitsHost()
   if (host.settledWithoutVerdictFor === null) return false
-  const principal = leftoverPolicyLimitsPrincipal(seams)
-  return host.settledWithoutVerdictFor === (principal?.descriptor ?? '')
+  let hashed: string | null
+  try {
+    const principal = leftoverPolicyLimitsPrincipal(seams)
+    hashed =
+      principal === null
+        ? null
+        : leftoverHashPrincipalDescriptor(principal.descriptor)
+  } catch {
+    return false
+  }
+  return host.settledWithoutVerdictFor === (hashed ?? '')
 }
 
 /**
@@ -1322,11 +1452,18 @@ export function isPolicyLimitsAllowed(
     if (s) return s.allowed === true
     return !(eligible && host.hintedDeniedKeys.includes(e))
   }
+  if (
+    lookupPolicyLimitsEntry(e)?.onFailOpenVerdict === 'deny' &&
+    leftoverFailOpenWithoutCache(seams)
+  ) {
+    return false
+  }
   if (!n) {
     const onCacheMiss = lookupPolicyLimitsEntry(e)?.onCacheMiss
     if (onCacheMiss !== undefined && onCacheMiss !== 'allow') {
       const holdOpen =
         onCacheMiss === 'hold' &&
+        !leftoverPolicyLimitsJ() &&
         leftoverSettledWithoutVerdict(seams) &&
         !leftoverHipaaEvidenceUnreadable(seams)
       if (eligible && !holdOpen) return false
@@ -1349,6 +1486,7 @@ export function isPolicyLimitsAllowed(
     lookupPolicyLimitsEntry(e)?.onCacheMiss === 'hold' &&
     leftoverFailOpenWithoutCache(seams) &&
     !(
+      !leftoverPolicyLimitsJ() &&
       leftoverSettledWithoutVerdict(seams) &&
       !leftoverHipaaEvidenceUnreadable(seams)
     )
@@ -1500,23 +1638,61 @@ export function leftoverPolicyLimitsHost(): PolicyLimitsHostCache {
 leftoverRegisterPolicyLimitsVerdict()
 
 /**
- * densable `b6t` — disk `policy-limits.json` restrictions, or null.
+ * densable `b6t` — verified disk `policy-limits.json` payload, or null.
+ * Requires valid companion stamp matching principal SHA-256, body SHA-256,
+ * and TTL; refused/unverified disk payloads latch restrictive hints fail-closed
+ * without adopting into `sessionCache` or setting `sessionAttributed = true`.
  */
-function leftoverAdoptDiskPolicyCache(): Record<
-  string,
-  { allowed: boolean }
-> | null {
+function leftoverAdoptDiskPolicyCache(): {
+  restrictions: Record<string, { allowed: boolean }>
+  complianceTaints: string[]
+  coreSkills: unknown[] | null
+  bearerDigest: string | null
+} | null {
   try {
-    const content = readFileSync(leftoverPolicyLimitsCachePath(), 'utf-8')
+    const cachePath = leftoverPolicyLimitsCachePath()
+    const content = readFileSync(cachePath, 'utf-8')
     const data = safeParseJSON(content, false)
-    if (!data || typeof data !== 'object') return null
-    const restrictions = (data as { restrictions?: unknown }).restrictions
-    if (!restrictions || typeof restrictions !== 'object') return null
-    const core = (data as { core_skills?: unknown }).core_skills
-    leftoverPolicyLimitsHost().sessionCoreSkills = Array.isArray(core)
-      ? core
+    if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+    const record = data as {
+      restrictions?: unknown
+      compliance_taints?: unknown
+      core_skills?: unknown
+    }
+    if (
+      !record.restrictions ||
+      typeof record.restrictions !== 'object' ||
+      Array.isArray(record.restrictions)
+    ) {
+      return null
+    }
+    const restrictions = record.restrictions as Record<
+      string,
+      { allowed: boolean }
+    >
+    const complianceTaints = Array.isArray(record.compliance_taints)
+      ? record.compliance_taints.filter(
+          (t): t is string => typeof t === 'string',
+        )
+      : []
+    const coreSkills = Array.isArray(record.core_skills)
+      ? record.core_skills
       : null
-    return restrictions as Record<string, { allowed: boolean }>
+
+    const verification = verifyDiskPolicyCache(content, cachePath)
+    if (!verification.verified) {
+      hintFromRefusedPolicyBody({
+        restrictions,
+        compliance_taints: complianceTaints,
+      })
+      return null
+    }
+    return {
+      restrictions,
+      complianceTaints,
+      coreSkills,
+      bearerDigest: verification.bearerDigest,
+    }
   } catch {
     return null
   }
@@ -1535,11 +1711,15 @@ export function leftoverPolicyLimitsDs(): Record<
   const e = leftoverPolicyLimitsHost()
   if (e.sessionCache) return e.sessionCache
   if (e.diskAdoptionSuppressed) return null
-  const n = leftoverAdoptDiskPolicyCache()
-  if (n) {
-    e.sessionCache = n
+  const adopted = leftoverAdoptDiskPolicyCache()
+  if (adopted) {
+    e.sessionCache = adopted.restrictions
+    e.complianceTaints = adopted.complianceTaints
+    e.sessionCoreSkills = adopted.coreSkills
+    e.sessionFromServerFetch = false
     e.sessionAttributed = true
-    return n
+    e.attributedBearerDigest = adopted.bearerDigest
+    return adopted.restrictions
   }
   return null
 }
@@ -2364,9 +2544,7 @@ export function isPolicyEnforcedOrHintedByRefusedCache(
   const n =
     seams && 'restrictions' in seams
       ? (seams.restrictions ?? null)
-      : isPolicyEnforced(policy)
-        ? { [policy]: { allowed: true } }
-        : null
+      : host.sessionCache
   if (n?.[policy]?.allowed === true) return true
   const hinted = seams?.hintedEnforcedKeys ?? host.hintedEnforcedKeys
   const sessionAttributed = seams?.sessionAttributed ?? host.sessionAttributed

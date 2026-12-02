@@ -55,6 +55,7 @@ import {
   fetchToolsForClient,
 } from 'src/services/mcp/client.js'
 import { isCliOwnedConfig } from 'src/services/mcp/cliOwnedConfigs.js'
+import { markSsrfGuardedMcpServerConfig } from 'src/services/mcp/connectionHelpers.js'
 import {
   doesEnterpriseMcpConfigExist,
   filterMcpServersByPolicy,
@@ -750,6 +751,9 @@ export async function initializeAgentMcpServers(
           { level: 'warn' },
         )
         continue
+      }
+      if (!isEnvTruthy(process.env.CLAUDE_CODE_ALLOW_PRIVATE_INLINE_MCP)) {
+        markSsrfGuardedMcpServerConfig(config, AGENT_INLINE_MCP_SSRF_POLICY)
       }
     }
 

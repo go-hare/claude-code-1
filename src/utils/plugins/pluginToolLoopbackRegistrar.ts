@@ -32,6 +32,15 @@ import {
 
 export const PLUGIN_TOOL_REGISTER_VISIBLE_TIMEOUT_MS = 8000
 export const PLUGIN_TOOL_REGISTER_POLL_MS = 100
+export const MAX_LOOPBACK_BODY_BYTES = 1024 * 1024 // 1 MiB
+
+function parseUrlOrigin(rawUrl: string): string | undefined {
+  try {
+    return new URL(rawUrl).origin
+  } catch {
+    return undefined
+  }
+}
 
 export type PluginToolRegistrarResult = {
   key: string
@@ -47,7 +56,6 @@ export type PluginToolRegistrar = ((
 
 type LoopbackState = {
   port: number
-  secret: string
 }
 
 type LoopbackServer = {
@@ -55,12 +63,23 @@ type LoopbackServer = {
   stop(closeActiveConnections?: boolean): void
 }
 
-type LoopbackInstance = {
-  state: LoopbackState
-  server: LoopbackServer
+type SessionLoopbackScope = {
+  secret: string
+  sessionRef: WeakRef<Session> | undefined
   /** plugin → generation (MCP Server.version suffix) */
   generations: Map<string, number>
 }
+
+type LoopbackInstance = {
+  state: LoopbackState
+  server: LoopbackServer
+  /** Session (or sentinel for no-ALS calls) → scoped secret & plugin generations */
+  scopesBySession: WeakMap<object, SessionLoopbackScope>
+  /** Active scopes list for constant-time auth lookup */
+  activeScopes: Set<SessionLoopbackScope>
+}
+
+const NO_ALS_SESSION_KEY = {}
 
 type HostPluginToolLoopbackState = {
   current: PluginToolRegistrar | undefined
@@ -206,28 +225,62 @@ export function createPluginToolsMcpServer(
   return server
 }
 
+function parsePluginFromUrlPath(pathname: string): string | undefined {
+  const [, rawPlugin = ''] = pathname.split('/')
+  if (!rawPlugin) return undefined
+  try {
+    return decodeURIComponent(rawPlugin)
+  } catch {
+    return undefined
+  }
+}
+
+function matchAuthenticatedScope(
+  authHeaderValue: string,
+  plugin: string | undefined,
+  activeScopes: Set<SessionLoopbackScope>,
+): { scope: SessionLoopbackScope; generation: number } | undefined {
+  if (!plugin || !authHeaderValue) return undefined
+  const authBuf = Buffer.from(authHeaderValue)
+  let matched: { scope: SessionLoopbackScope; generation: number } | undefined
+  for (const scope of activeScopes) {
+    // Prune scopes whose owning session has been garbage-collected
+    if (
+      scope.sessionRef !== undefined &&
+      scope.sessionRef.deref() === undefined
+    ) {
+      activeScopes.delete(scope)
+      continue
+    }
+    const expected = Buffer.from(`Bearer ${scope.secret}`)
+    if (
+      authBuf.byteLength === expected.byteLength &&
+      timingSafeEqual(authBuf, expected)
+    ) {
+      const generation = scope.generations.get(plugin)
+      if (generation !== undefined) {
+        matched = { scope, generation }
+      }
+    }
+  }
+  return matched
+}
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('payload too large')
+  }
+}
+
 async function handleLoopbackFetch(
   request: Request,
-  state: LoopbackState,
-  generations: Map<string, number>,
+  activeScopes: Set<SessionLoopbackScope>,
 ): Promise<Response> {
   const url = new URL(request.url)
-  const [, rawPlugin = ''] = url.pathname.split('/')
-  let plugin: string | undefined
-  try {
-    plugin = rawPlugin ? decodeURIComponent(rawPlugin) : undefined
-  } catch {
-    plugin = undefined
-  }
-  const generation = plugin === undefined ? undefined : generations.get(plugin)
-  const authHeader = Buffer.from(request.headers.get('authorization') ?? '')
-  const expectedAuth = Buffer.from(`Bearer ${state.secret}`)
-  if (
-    authHeader.byteLength !== expectedAuth.byteLength ||
-    !timingSafeEqual(authHeader, expectedAuth) ||
-    plugin === undefined ||
-    generation === undefined
-  ) {
+  const plugin = parsePluginFromUrlPath(url.pathname)
+  const authHeader = request.headers.get('authorization') ?? ''
+  const authMatch = matchAuthenticatedScope(authHeader, plugin, activeScopes)
+  if (!authMatch || plugin === undefined) {
     return new Response('not found', { status: 404 })
   }
   if (request.method !== 'POST') {
@@ -236,14 +289,53 @@ async function handleLoopbackFetch(
       headers: { Allow: 'POST' },
     })
   }
+  const declaredLen = Number(request.headers.get('content-length') ?? 0)
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_LOOPBACK_BODY_BYTES) {
+    return new Response('payload too large', { status: 413 })
+  }
 
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-    enableJsonResponse: true,
+  // Enforce body size cap on Bun/Web Request path as well
+  let boundedRequest = request
+  if (request.body) {
+    const reader = request.body.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        totalBytes += value.byteLength
+        if (totalBytes > MAX_LOOPBACK_BODY_BYTES) {
+          await reader.cancel().catch(() => {})
+          return new Response('payload too large', { status: 413 })
+        }
+        chunks.push(value)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    const combined = Buffer.concat(chunks, totalBytes)
+    boundedRequest = new Request(request.url, {
+      method: request.method,
+      headers: request.headers,
+      body: combined.byteLength > 0 ? new Uint8Array(combined) : undefined,
+    })
+  }
+
+  const targetSession = authMatch.scope.sessionRef?.deref()
+  return runWithLoopbackSession(targetSession, async () => {
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    })
+    const mcp = createPluginToolsMcpServer(plugin, authMatch.generation)
+    await mcp.connect(transport)
+    try {
+      return await transport.handleRequest(boundedRequest)
+    } finally {
+      await Promise.allSettled([transport.close(), mcp.close()])
+    }
   })
-  const mcp = createPluginToolsMcpServer(plugin, generation)
-  await mcp.connect(transport)
-  return transport.handleRequest(request)
 }
 
 function isLoopbackAddress(remoteAddress: string | undefined): boolean {
@@ -272,12 +364,25 @@ async function nodeRequestToWebRequest(
   if (method === 'GET' || method === 'HEAD') {
     return new Request(url, { method, headers })
   }
+  const declaredLen = Number(req.headers['content-length'] ?? 0)
+  if (Number.isFinite(declaredLen) && declaredLen > MAX_LOOPBACK_BODY_BYTES) {
+    throw new PayloadTooLargeError()
+  }
   const chunks: Buffer[] = []
+  let totalBytes = 0
   for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+    totalBytes += buf.byteLength
+    if (totalBytes > MAX_LOOPBACK_BODY_BYTES) {
+      req.destroy()
+      throw new PayloadTooLargeError()
+    }
+    chunks.push(buf)
   }
   const body =
-    chunks.length > 0 ? new Uint8Array(Buffer.concat(chunks)) : undefined
+    chunks.length > 0
+      ? new Uint8Array(Buffer.concat(chunks, totalBytes))
+      : undefined
   return new Request(url, { method, headers, body })
 }
 
@@ -334,16 +439,46 @@ async function handleNodeLoopbackRequest(
   req: IncomingMessage,
   res: ServerResponse,
   state: LoopbackState,
-  generations: Map<string, number>,
-  session: Session | undefined,
+  activeScopes: Set<SessionLoopbackScope>,
 ): Promise<void> {
   try {
+    // Authenticate and check method BEFORE buffering any request body to
+    // prevent unauthenticated OOM DoS.
+    const parsedUrl = new URL(req.url ?? '/', `http://127.0.0.1:${state.port}`)
+    const plugin = parsePluginFromUrlPath(parsedUrl.pathname)
+    const rawAuth = req.headers.authorization
+    const authHeader = Array.isArray(rawAuth)
+      ? (rawAuth[0] ?? '')
+      : (rawAuth ?? '')
+    const authMatch = matchAuthenticatedScope(authHeader, plugin, activeScopes)
+    if (!authMatch || plugin === undefined) {
+      res.statusCode = 404
+      res.end('not found')
+      req.resume()
+      return
+    }
+    const method = req.method ?? 'GET'
+    if (method !== 'POST') {
+      res.statusCode = 405
+      res.setHeader('Allow', 'POST')
+      res.end('method not allowed')
+      req.resume()
+      return
+    }
+
     const request = await nodeRequestToWebRequest(req, state.port)
-    const response = await runWithLoopbackSession(session, () =>
-      handleLoopbackFetch(request, state, generations),
-    )
+    const response = await handleLoopbackFetch(request, activeScopes)
     await writeWebResponseToNode(response, res)
   } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      if (!res.headersSent) {
+        res.statusCode = 413
+        res.end('payload too large')
+      } else if (!res.writableEnded) {
+        res.end()
+      }
+      return
+    }
     logForDebugging(
       `$.tool.register: node loopback handler error: ${err instanceof Error ? err.message : String(err)}`,
       { level: 'error' },
@@ -359,8 +494,7 @@ async function handleNodeLoopbackRequest(
 
 function createNodeLoopbackServer(
   state: LoopbackState,
-  generations: Map<string, number>,
-  session: Session | undefined,
+  activeScopes: Set<SessionLoopbackScope>,
 ): LoopbackServer {
   const httpServer = createServer((req, res) => {
     if (
@@ -371,7 +505,7 @@ function createNodeLoopbackServer(
       res.end('not found')
       return
     }
-    void handleNodeLoopbackRequest(req, res, state, generations, session)
+    void handleNodeLoopbackRequest(req, res, state, activeScopes)
   })
   httpServer.on('connection', socket => {
     if (socket.remoteAddress && !isLoopbackAddress(socket.remoteAddress)) {
@@ -384,16 +518,34 @@ function createNodeLoopbackServer(
       { level: 'error' },
     )
   })
-  // Omit host so Node binds synchronously (passing '127.0.0.1' defers through
-  // async dns.lookup and leaves address() null); loopback access is enforced
-  // on both 'connection' and request handlers plus bearer token auth.
-  httpServer.listen(0)
+  // Always bind explicitly to 127.0.0.1 (never all interfaces 0.0.0.0 / ::).
+  // Under Bun, listen(0, '127.0.0.1') assigns the port synchronously.
+  // Under Node.js, passing a host defers bind via dns.lookup, so pre-pick an
+  // ephemeral loopback port to keep registrar startup synchronous and loopback-only.
+  let port = 0
+  if (typeof Bun !== 'undefined') {
+    httpServer.listen(0, '127.0.0.1')
+    const address = httpServer.address()
+    port = address !== null && typeof address === 'object' ? address.port : 0
+  } else {
+    port = 49152 + Math.floor(Math.random() * 15000)
+    httpServer.listen(port, '127.0.0.1')
+    httpServer.once('listening', () => {
+      const addr = httpServer.address()
+      if (addr !== null && typeof addr === 'object' && addr.port > 0) {
+        state.port = addr.port
+      }
+    })
+  }
   httpServer.unref()
-  const address = httpServer.address()
-  const port =
-    address !== null && typeof address === 'object' ? address.port : 0
   return {
-    port,
+    get port() {
+      const addr = httpServer.address()
+      if (addr !== null && typeof addr === 'object' && addr.port > 0) {
+        return addr.port
+      }
+      return port
+    },
     stop: (closeActiveConnections?: boolean) => {
       if (closeActiveConnections) {
         httpServer.closeAllConnections?.()
@@ -405,8 +557,7 @@ function createNodeLoopbackServer(
 
 function createLoopbackServer(
   state: LoopbackState,
-  generations: Map<string, number>,
-  session: Session | undefined,
+  activeScopes: Set<SessionLoopbackScope>,
   forceNode = false,
 ): LoopbackServer {
   if (
@@ -417,10 +568,7 @@ function createLoopbackServer(
     const bunServer = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
-      fetch: (req: Request) =>
-        runWithLoopbackSession(session, () =>
-          handleLoopbackFetch(req, state, generations),
-        ),
+      fetch: (req: Request) => handleLoopbackFetch(req, activeScopes),
     })
     bunServer.unref()
     return {
@@ -430,46 +578,69 @@ function createLoopbackServer(
       },
     }
   }
-  return createNodeLoopbackServer(state, generations, session)
+  return createNodeLoopbackServer(state, activeScopes)
 }
 
 function ensureLoopbackListening(
   hostState: HostPluginToolLoopbackState,
   forceNode = false,
-): LoopbackState {
-  if (hostState.loopback) return hostState.loopback.state
-  const state: LoopbackState = { port: 0, secret: randomUUID() }
-  const generations = new Map<string, number>()
-  const session = getActiveSessionFromAls()?.root
-  const server = createLoopbackServer(state, generations, session, forceNode)
+): LoopbackInstance {
+  if (hostState.loopback) return hostState.loopback
+  const state: LoopbackState = { port: 0 }
+  const scopesBySession = new WeakMap<object, SessionLoopbackScope>()
+  const activeScopes = new Set<SessionLoopbackScope>()
+  const server = createLoopbackServer(state, activeScopes, forceNode)
   registerCleanup(() => {
     stopLoopbackServerForState(hostState)
   })
   state.port = server.port
-  hostState.loopback = { state, server, generations }
+  const instance: LoopbackInstance = {
+    state,
+    server,
+    scopesBySession,
+    activeScopes,
+  }
+  hostState.loopback = instance
   logForDebugging(
     `$.tool.register: loopback MCP server listening on 127.0.0.1:${state.port}`,
   )
-  return state
+  return instance
+}
+
+function getOrCreateSessionScope(
+  instance: LoopbackInstance,
+): SessionLoopbackScope {
+  const rootSession = getActiveSessionFromAls()?.root
+  const key: object = rootSession ?? NO_ALS_SESSION_KEY
+  let scope = instance.scopesBySession.get(key)
+  if (!scope) {
+    scope = {
+      secret: randomUUID(),
+      sessionRef: rootSession ? new WeakRef(rootSession) : undefined,
+      generations: new Map(),
+    }
+    instance.scopesBySession.set(key, scope)
+    instance.activeScopes.add(scope)
+  }
+  return scope
 }
 
 function createPluginToolRegistrar(forceNode: boolean): PluginToolRegistrar {
   return Object.assign(
     (plugin: string, tools: PluginRegisteredToolSpec[]) => {
       const hostState = loopbackHostState()
-      const state = ensureLoopbackListening(hostState, forceNode)
-      if (!hostState.loopback) {
-        throw new Error('plugin tool loopback failed to start')
-      }
-      const next = (hostState.loopback.generations.get(plugin) ?? 0) + 1
-      hostState.loopback.generations.set(plugin, next)
+      const instance = ensureLoopbackListening(hostState, forceNode)
+      const scope = getOrCreateSessionScope(instance)
+      const next = (scope.generations.get(plugin) ?? 0) + 1
+      scope.generations.set(plugin, next)
+      const port = instance.state.port
       logForDebugging(
-        `$.tool.register (${plugin}): ${tools.length} tool(s) served at 127.0.0.1:${state.port}/${plugin} v${next}`,
+        `$.tool.register (${plugin}): ${tools.length} tool(s) served at 127.0.0.1:${port}/${plugin} v${next}`,
       )
       return buildPluginToolsDynamicHttpConfig({
         pluginName: plugin,
-        port: state.port,
-        secret: state.secret,
+        port,
+        secret: scope.secret,
         version: next,
       })
     },
@@ -478,7 +649,7 @@ function createPluginToolRegistrar(forceNode: boolean): PluginToolRegistrar {
         const current = loopbackHostState().loopback
         return (
           current !== undefined &&
-          URL.parse(url)?.origin === `http://127.0.0.1:${current.state.port}`
+          parseUrlOrigin(url) === `http://127.0.0.1:${current.state.port}`
         )
       },
     },
