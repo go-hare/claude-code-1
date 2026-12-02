@@ -82,11 +82,13 @@ export function HistorySearchDialog({ initialQuery, onSelect, onCancel }: Props)
             sessionId?: string;
             project?: string;
           };
+          const lowerRaw = display.toLowerCase();
+          const lowerNfc = lowerRaw.normalize('NFC');
           loaded.push({
             index: loaded.length,
             entry,
             display,
-            lower: display.toLowerCase(),
+            lower: lowerNfc === lowerRaw ? lowerRaw : `${lowerRaw}\n${lowerNfc}`,
             firstLine: nl === -1 ? display : display.slice(0, nl),
             age: age + ' '.repeat(Math.max(0, AGE_WIDTH - stringWidth(age))),
             sessionId: raw.sessionId,
@@ -132,7 +134,7 @@ export function HistorySearchDialog({ initialQuery, onSelect, onCancel }: Props)
   const filtered = useMemo(() => {
     if (!scan) return [];
     const scoped = scan.items.filter(item => matchesScope(item, scope));
-    const q = query.trim().toLowerCase();
+    const q = query.trim().normalize('NFC').toLowerCase();
     if (!q) return scoped;
     const scanning = scan.status === 'scanning';
     const exact: Item[] = [];

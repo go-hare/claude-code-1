@@ -2,7 +2,7 @@ import type { Client } from '@modelcontextprotocol/client'
 import axios from 'axios'
 import { execa } from 'execa'
 import capitalize from 'lodash-es/capitalize.js'
-import { realpath } from 'fs/promises'
+import { readdir, readFile, realpath } from 'fs/promises'
 import { createConnection } from 'net'
 import * as os from 'os'
 import { basename, isAbsolute, join, sep as pathSeparator, resolve } from 'path'
@@ -1257,12 +1257,29 @@ async function detectRunningIDEsImpl(): Promise<IdeType[]> {
         }
       }
     } else if (platform === 'linux') {
-      // On Linux, use ps with process name matching
+      // On Linux, use ps with process name matching, falling back to /proc
+      // when `ps` is not installed (Gold 334 #438).
       const result = await execa(
         'ps aux | grep -E "code|cursor|windsurf|idea|pycharm|webstorm|phpstorm|rubymine|clion|goland|rider|datagrip|dataspell|aqua|gateway|fleet|android-studio" | grep -v grep',
         { shell: true, reject: false },
       )
-      const stdout = result.stdout ?? ''
+      let stdout = result.stdout ?? ''
+      if (result.exitCode !== 0 && stdout.trim() === '') {
+        try {
+          const entries = await readdir('/proc')
+          const pids = entries.filter(name => /^\d+$/.test(name))
+          const cmdlines = await Promise.all(
+            pids.map(p =>
+              readFile(`/proc/${p}/cmdline`, 'utf8')
+                .then(raw => raw.replace(/\0+/g, ' ').trim())
+                .catch(() => ''),
+            ),
+          )
+          stdout = cmdlines.filter(Boolean).join('\n')
+        } catch {
+          // /proc unavailable
+        }
+      }
 
       const normalizedStdout = stdout.toLowerCase()
 

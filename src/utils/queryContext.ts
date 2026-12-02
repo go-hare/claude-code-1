@@ -28,6 +28,7 @@ import { getMainLoopModel } from './model/model.js'
 import { resolveChromeAppendSystemPrompt } from './claudeInChrome/prompt.js'
 import { createAppStatePermissionContextSetters } from './permissions/permissionContextSetters.js'
 import type { TaskRegistry } from './taskRegistry.js'
+import { getInitialSettings } from './settings/settings.js'
 import { asSystemPrompt } from './systemPromptType.js'
 import {
   shouldEnableThinkingByDefault,
@@ -60,6 +61,39 @@ export function createSetInProgressToolUseIDs(
       return { ...prev, inProgressToolUseIDs: next }
     })
   }
+}
+
+/**
+ * Official 2.1.333 (#224 `Fyr` in `chunk-gd6s5pqh.js @163259`): format the
+ * `# Language` instruction block so read-only side chats (including Desktop
+ * WSL sessions using a custom system prompt) respect `settings.language`.
+ */
+export function formatLanguageSystemSection(
+  languagePreference: string | undefined,
+): string | null {
+  const trimmed = languagePreference?.trim()
+  if (!trimmed) return null
+  return `# Language
+Always respond in ${trimmed}. Use ${trimmed} for all explanations, comments, and communications with the user. Technical terms and code identifiers should remain in their original form.
+Maintain full orthographic correctness for ${trimmed}, including all required diacritical marks, accents, and special characters. Never substitute accented characters with their ASCII equivalents (e.g., never write "nao" for "não", "fur" for "für", or "loeschen" for "löschen").`
+}
+
+/**
+ * Official 2.1.333 (#224): ensure `settings.language` is present in system
+ * prompt parts when `getSystemPrompt()` was bypassed (e.g. customSystemPrompt
+ * in Claude Desktop read-only side chats / WSL sessions).
+ */
+export function appendLanguageSettingToSystemPrompt(
+  parts: readonly string[],
+  language?: string,
+): string[] {
+  const resolvedLanguage = language ?? getInitialSettings().language
+  const section = formatLanguageSystemSection(resolvedLanguage)
+  if (!section) return [...parts]
+  if (parts.some(p => p.includes('# Language\nAlways respond in '))) {
+    return [...parts]
+  }
+  return [...parts, section]
 }
 
 /**
@@ -168,12 +202,15 @@ export async function buildSideQuestionFallbackParams({
 
   const chromeResolvedAppend =
     resolveChromeAppendSystemPrompt(appendSystemPrompt)
-  const systemPrompt = asSystemPrompt([
+  const basePromptParts = [
     ...(customSystemPrompt !== undefined
       ? [customSystemPrompt]
       : defaultSystemPrompt),
     ...(chromeResolvedAppend ? [chromeResolvedAppend] : []),
-  ])
+  ]
+  const systemPrompt = asSystemPrompt(
+    appendLanguageSettingToSystemPrompt(basePromptParts),
+  )
 
   // Strip in-progress assistant message (stop_reason === null) — same guard
   // as btw.tsx. The SDK can fire side_question mid-turn.

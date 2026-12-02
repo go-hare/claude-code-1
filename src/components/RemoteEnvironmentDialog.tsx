@@ -66,11 +66,16 @@ export function RemoteEnvironmentDialog({ onDone }: Props): React.ReactNode {
       return;
     }
 
-    updateSettingsForSource('localSettings', {
+    const { error: saveError } = updateSettingsForSource('localSettings', {
       remote: {
         defaultEnvironmentId: selectedEnv.environment_id,
       },
     });
+
+    if (saveError) {
+      onDone(`Couldn't save the default remote environment: ${saveError.message}`);
+      return;
+    }
 
     onDone(`Set default remote environment to ${chalk.bold(selectedEnv.name)} (${selectedEnv.environment_id})`);
   }

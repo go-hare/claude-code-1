@@ -26,6 +26,10 @@ type ExecFileOptions = {
   stdin?: 'ignore' | 'inherit' | 'pipe'
   input?: string
   inheritFd?: number
+  /** Gold 334 `leftRunning` (#298): unref child, ignore stdio, disable cleanup/kill-on-timeout. */
+  leftRunning?: boolean
+  /** Gold 334 (#259): explicit windowsHide override (pass false to let Windows show GUI windows). */
+  windowsHide?: boolean
 }
 
 export function execFileNoThrow(
@@ -42,6 +46,7 @@ export function execFileNoThrow(
   code: number
   error?: string
   noChildLeft?: boolean
+  timedOut?: boolean
 }> {
   return execFileNoThrowWithCwd(file, args, {
     abortSignal: options.abortSignal,
@@ -53,6 +58,8 @@ export function execFileNoThrow(
     stdin: options.stdin,
     input: options.input,
     inheritFd: options.inheritFd,
+    leftRunning: options.leftRunning,
+    windowsHide: options.windowsHide,
   })
 }
 
@@ -74,6 +81,10 @@ type ExecFileWithCwdOptions = {
   inheritFd?: number
   /** densable git harden `stripFinalNewline:!1` — keep trailing NL for `Ae`. */
   stripFinalNewline?: boolean
+  /** Gold 334 `leftRunning` (#298): unref child, ignore stdio, never kill on timeout or exit. */
+  leftRunning?: boolean
+  /** Gold 334 (#259): explicit windowsHide override for GUI launches on Windows. */
+  windowsHide?: boolean
 }
 
 type ExecaResultWithError = {
@@ -213,6 +224,8 @@ export function execFileNoThrowWithCwd(
     input: finalInput,
     inheritFd: finalInheritFd,
     stripFinalNewline: finalStripFinalNewline,
+    leftRunning = false,
+    windowsHide,
   }: ExecFileWithCwdOptions = {
     timeout: 10 * SECONDS_IN_MINUTE * MS_IN_SECOND,
     preserveOutputOnError: true,
@@ -224,6 +237,7 @@ export function execFileNoThrowWithCwd(
   code: number
   error?: string
   noChildLeft?: boolean
+  timedOut?: boolean
 }> {
   const effectiveEnv =
     finalEnv === undefined
@@ -241,31 +255,76 @@ export function execFileNoThrowWithCwd(
   }
   return new Promise(resolve => {
     let spawnError: unknown
+    let settled = false
+    let leftRunningTimer: ReturnType<typeof setTimeout> | undefined
+    const finish = (res: {
+      stdout: string
+      stderr: string
+      code: number
+      error?: string
+      noChildLeft?: boolean
+      timedOut?: boolean
+    }) => {
+      if (settled) return
+      settled = true
+      if (leftRunningTimer !== undefined) {
+        clearTimeout(leftRunningTimer)
+        leftRunningTimer = undefined
+      }
+      resolve(res)
+    }
     // Use execa for cross-platform .bat/.cmd compatibility on Windows
     const child = execa(file, args, {
       maxBuffer,
       cancelSignal: abortSignal,
-      timeout: finalTimeout,
+      timeout: leftRunning ? undefined : finalTimeout,
       // densable 236 #4: omitted cwd still used process.cwd() inside execa
       // and threw after a switched-into directory was removed.
       cwd: finalCwd ?? tryProcessCwd(),
       env: finalEnv,
       ...(extendEnv === false ? { extendEnv: false } : {}),
       shell,
-      ...(finalInheritFd === undefined
-        ? { stdin: finalStdin }
-        : {
-            stdio: [
-              finalStdin ?? 'pipe',
-              'pipe',
-              'pipe',
-              finalInheritFd as unknown as 'inherit',
-            ],
-          }),
-      input: finalInput,
+      ...(leftRunning
+        ? {
+            cleanup: false,
+            stdin: 'ignore' as const,
+            stdout: 'ignore' as const,
+            stderr: 'ignore' as const,
+            detached: false,
+          }
+        : finalInheritFd === undefined
+          ? { stdin: finalStdin }
+          : {
+              stdio: [
+                finalStdin ?? 'pipe',
+                'pipe',
+                'pipe',
+                finalInheritFd as unknown as 'inherit',
+              ],
+            }),
+      ...(windowsHide !== undefined ? { windowsHide } : {}),
+      input: leftRunning ? undefined : finalInput,
       ...(finalStripFinalNewline === false ? { stripFinalNewline: false } : {}),
       reject: false, // Don't throw on non-zero exit codes
     })
+    if (leftRunning) {
+      // Gold 334 `V` (#298, `chunk-s5b0nscv.js`): unref child so parent exit
+      // does not kill a foreground browser, and stop waiting after finalTimeout
+      // WITHOUT killing the running child.
+      child.unref()
+      if (Number.isFinite(finalTimeout) && finalTimeout > 0) {
+        leftRunningTimer = setTimeout(() => {
+          finish({
+            stdout: '',
+            stderr: '',
+            code: 1,
+            error: 'still running when the wait ended',
+            timedOut: true,
+          })
+        }, finalTimeout)
+        leftRunningTimer.unref()
+      }
+    }
     child.once('error', err => {
       spawnError = err
     })
@@ -280,11 +339,12 @@ export function execFileNoThrowWithCwd(
         if (result.failed) {
           if (finalPreserveOutput) {
             const errorCode = result.exitCode ?? 1
-            void resolve({
+            finish({
               stdout: result.stdout || '',
               stderr: result.stderr || '',
               code: errorCode,
               ...(noChildLeft ? { noChildLeft } : {}),
+              ...(result.timedOut ? { timedOut: true } : {}),
               error:
                 formatSpawnError(
                   result as unknown as {
@@ -302,17 +362,18 @@ export function execFileNoThrowWithCwd(
                 ),
             })
           } else {
-            void resolve({
+            finish({
               stdout: '',
               stderr: '',
               code: result.exitCode ?? 1,
               ...(noChildLeft ? { noChildLeft } : {}),
+              ...(result.timedOut ? { timedOut: true } : {}),
             })
           }
         } else {
-          void resolve({
-            stdout: result.stdout,
-            stderr: result.stderr,
+          finish({
+            stdout: result.stdout ?? '',
+            stderr: result.stderr ?? '',
             code: 0,
           })
         }
@@ -325,7 +386,7 @@ export function execFileNoThrowWithCwd(
           isErrnoError(error)
             ? true
             : undefined
-        void resolve({
+        finish({
           stdout: '',
           stderr: '',
           code: 1,

@@ -123,6 +123,26 @@ export interface DiagnosticFile {
  * densable Ruy — map free-form severity strings to DiagnosticSeverity.
  * Non-strings / unknown labels → undefined (field omitted on sanitized diag).
  */
+/**
+ * Official 2.1.334 #532 (`wyn`): validate an IDE diagnostic file payload entry
+ * so malformed entries are dropped individually rather than failing the turn.
+ */
+export function isValidIdeDiagnosticFile(
+  entry: unknown,
+): entry is DiagnosticFile {
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    return false
+  }
+  const candidate = entry as { uri?: unknown; diagnostics?: unknown }
+  return (
+    typeof candidate.uri === 'string' &&
+    Array.isArray(candidate.diagnostics) &&
+    candidate.diagnostics.every(
+      d => d !== null && typeof d === 'object' && !Array.isArray(d),
+    )
+  )
+}
+
 export function mapDiagnosticSeverity(
   value: unknown,
 ): DiagnosticSeverity | undefined {
@@ -468,10 +488,21 @@ export class DiagnosticTrackingService {
 
   private parseDiagnosticResult(result: unknown): DiagnosticFile[] {
     if (Array.isArray(result)) {
-      const textBlock = result.find(block => block.type === 'text')
-      if (textBlock && 'text' in textBlock) {
-        const parsed = jsonParse(textBlock.text)
-        return parsed
+      const textBlock = result.find(block => block?.type === 'text')
+      if (
+        textBlock &&
+        'text' in textBlock &&
+        typeof textBlock.text === 'string'
+      ) {
+        const parsed: unknown = jsonParse(textBlock.text)
+        if (!Array.isArray(parsed)) {
+          return []
+        }
+        // Official 2.1.334 #532 (`wyn`): filter out malformed entries so a single
+        // bad entry in the IDE's reply never throws and loses all diagnostics for
+        // the turn. Preserve valid files with empty `diagnostics: []` so baseline
+        // clearing continues to work.
+        return parsed.filter(isValidIdeDiagnosticFile)
       }
     }
     return []

@@ -516,16 +516,19 @@ function ModelsTab({
   const modelEntries = Object.entries(stats.modelUsage).sort(
     ([, a], [, b]) => b.inputTokens + b.outputTokens - (a.inputTokens + a.outputTokens),
   );
+  // Official 2.1.334 #491: clamp scrollOffset to the active period's model count
+  // so switching date range while scrolled never slices past modelEntries.length.
+  const clampedScrollOffset = Math.max(0, Math.min(scrollOffset, modelEntries.length - VISIBLE_MODELS));
 
   // Handle scrolling with arrow keys
   useInput(
     (_input, key) => {
-      if (key.downArrow && scrollOffset < modelEntries.length - VISIBLE_MODELS) {
-        setScrollOffset(prev => Math.min(prev + 2, modelEntries.length - VISIBLE_MODELS));
+      if (key.downArrow && clampedScrollOffset < modelEntries.length - VISIBLE_MODELS) {
+        setScrollOffset(Math.min(clampedScrollOffset + 2, modelEntries.length - VISIBLE_MODELS));
       }
       if (key.upArrow) {
-        if (scrollOffset > 0) {
-          setScrollOffset(prev => Math.max(prev - 2, 0));
+        if (clampedScrollOffset > 0) {
+          setScrollOffset(Math.max(clampedScrollOffset - 2, 0));
         } else {
           focusHeader();
         }
@@ -552,13 +555,13 @@ function ModelsTab({
   );
 
   // Get visible models and split into two columns
-  const visibleModels = modelEntries.slice(scrollOffset, scrollOffset + VISIBLE_MODELS);
+  const visibleModels = modelEntries.slice(clampedScrollOffset, clampedScrollOffset + VISIBLE_MODELS);
   const midpoint = Math.ceil(visibleModels.length / 2);
   const leftModels = visibleModels.slice(0, midpoint);
   const rightModels = visibleModels.slice(midpoint);
 
-  const canScrollUp = scrollOffset > 0;
-  const canScrollDown = scrollOffset < modelEntries.length - VISIBLE_MODELS;
+  const canScrollUp = clampedScrollOffset > 0;
+  const canScrollDown = clampedScrollOffset < modelEntries.length - VISIBLE_MODELS;
   const showScrollHint = modelEntries.length > VISIBLE_MODELS;
 
   return (

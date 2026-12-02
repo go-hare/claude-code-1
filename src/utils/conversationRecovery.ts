@@ -1505,6 +1505,67 @@ export function classifyTurnTailWithApiErrors(
   return { state, skippedApiErrorRow }
 }
 
+/**
+ * Official 2.1.333 (#208 `V0r` in `chunk-gd6s5pqh.js @2178586`): returns true
+ * when a user message is a deliberate user Stop interruption marker.
+ */
+export function isUserInterruptionNoticeMessage(
+  msg: NormalizedMessage,
+): boolean {
+  if (msg.type !== 'user') return false
+  const content = msg.message?.content
+  let text: string | undefined
+  if (typeof content === 'string') {
+    text = content
+  } else if (
+    Array.isArray(content) &&
+    content.length === 1 &&
+    content[0]?.type === 'text' &&
+    typeof content[0].text === 'string'
+  ) {
+    text = content[0].text
+  }
+  return (
+    text === '[Request interrupted by user]' ||
+    text === '[Request interrupted by user for tool use]'
+  )
+}
+
+/**
+ * Official 2.1.333 (#208 `z0r` / `yAe` in `chunk-gd6s5pqh.js @2178652`):
+ * returns true when a user message is a queued background task notification
+ * (or `queueTranscriptOnly` background notice) that arrived after a Stop.
+ */
+export function isQueuedBackgroundNoticeMessage(
+  msg: NormalizedMessage,
+): boolean {
+  if (msg.type !== 'user') return false
+  const raw = msg as NormalizedUserMessage & {
+    queueTranscriptOnly?: boolean
+    origin?: { kind?: string }
+  }
+  const content = msg.message?.content
+  const text =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content) &&
+          content.length === 1 &&
+          content[0]?.type === 'text' &&
+          typeof content[0].text === 'string'
+        ? content[0].text
+        : undefined
+  const isTaskNotificationText =
+    typeof text === 'string' &&
+    text.trimStart().startsWith('<task-notification>')
+  if (raw.queueTranscriptOnly === true) {
+    return true
+  }
+  if (raw.origin?.kind === 'task-notification' && isTaskNotificationText) {
+    return true
+  }
+  return false
+}
+
 export function detectTurnInterruption(
   messages: NormalizedMessage[],
 ): InternalInterruptionState {
@@ -1512,19 +1573,29 @@ export function detectTurnInterruption(
     return { kind: 'none' }
   }
 
-  // Find the last turn-relevant message, skipping system/progress and
+  // Find the last turn-relevant message, skipping system/progress,
+  // queued background notices (`yAe` — Official 2.1.333 #208), and
   // steppable (non-terminal) synthetic API error assistants. Terminal API
   // errors (refusal, dlp_request_denied, safety_monitor_blocked, etc.) are
   // NOT stepped over so they classify as complete instead of auto-retrying.
-  const lastMessageIdx = messages.findLastIndex(
-    m =>
-      m.type !== 'system' &&
-      m.type !== 'progress' &&
-      !(
-        m.type === 'assistant' &&
-        isSteppableApiErrorMessage(m as ApiErrorRowLike)
-      ),
-  )
+  let skippedTrailingBgNotice = false
+  let lastMessageIdx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!
+    if (m.type === 'system' || m.type === 'progress') continue
+    if (isQueuedBackgroundNoticeMessage(m)) {
+      skippedTrailingBgNotice = true
+      continue
+    }
+    if (
+      m.type === 'assistant' &&
+      isSteppableApiErrorMessage(m as ApiErrorRowLike)
+    ) {
+      continue
+    }
+    lastMessageIdx = i
+    break
+  }
   const lastMessage =
     lastMessageIdx !== -1 ? messages[lastMessageIdx] : undefined
 
@@ -1544,7 +1615,12 @@ export function detectTurnInterruption(
   let result: InternalInterruptionState = { kind: 'none' }
 
   if (lastMessage.type === 'user') {
-    if (lastMessage.isMeta) {
+    if (isUserInterruptionNoticeMessage(lastMessage)) {
+      // Official 2.1.333 (#208 `V0r` / `X2n`): a deliberate Stop (even with a
+      // background notice queued after it) must NOT re-run the stopped reply
+      // when a remote session restarts.
+      return { kind: 'none' }
+    } else if (lastMessage.isMeta) {
       // 2.1.299 #691 (SEA H2r / tengu_partitioned_finch): if trailing meta
       // context rows sit on top of an unanswered user prompt (e.g. after
       // compaction + worker replacement), look back past them. Respect
@@ -1581,6 +1657,10 @@ export function detectTurnInterruption(
       ) {
         return { kind: 'none' }
       }
+      result = { kind: 'interrupted_turn' }
+    } else if (skippedTrailingBgNotice) {
+      // Official 2.1.333 (#208 `if (F) return { kind: 'interrupted_turn' }`):
+      // a queued background notice sat after an unanswered user prompt.
       result = { kind: 'interrupted_turn' }
     } else {
       // Plain text user prompt — CC hadn't started responding

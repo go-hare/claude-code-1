@@ -1278,7 +1278,7 @@ function ModeIndicator({
     const isMac = getPlatform() === 'macos';
     const altClickFailed = isMac && (selGetState()?.lastPressHadAlt ?? false);
     parts.push(
-      <Text dimColor key="selection-copy">
+      <Text dimColor wrap="truncate" key="selection-copy">
         <Byline>
           {!copyOnSelect && <KeyboardShortcutHint shortcut="ctrl+c" action="copy" />}
           {isXtermJs() &&

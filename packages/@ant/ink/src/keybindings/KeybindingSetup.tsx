@@ -369,7 +369,12 @@ export function KeybindingSetup({
       ) {
         return;
       }
-      if (interceptChord(input, key)) {
+      // Official 2.1.334 (#530): multi-character non-bracketed paste arrives
+      // as a KeyboardEvent with `name === ''` and >1 grapheme; cancel any
+      // pending chord without swallowing the pasted text.
+      if (pendingChordRef.current !== null && event.name === '' && [...event.key].length > 1) {
+        setPendingChord(null);
+      } else if (interceptChord(input, key)) {
         it(event);
         return;
       }
@@ -392,7 +397,7 @@ export function KeybindingSetup({
         it(event);
       }
     },
-    [interceptChord, internal_eventEmitter],
+    [interceptChord, internal_eventEmitter, setPendingChord],
   );
   // densable Yt `N` — onWheelCapture synthesizes wheelup/wheeldown unless
   // eo: a descendant onWheel owns the hit (ReplDiff / plugin panes).
@@ -445,7 +450,7 @@ export function KeybindingSetup({
       internal_eventEmitter.emit('input', inputEvent);
       it(event);
     },
-    [interceptChord, internal_eventEmitter],
+    [interceptChord, internal_eventEmitter, setPendingChord],
   );
 
   return (
@@ -465,6 +470,7 @@ export function KeybindingSetup({
         flexDirection="column"
         flexGrow={1}
         onKeyDownCapture={handleKeyDownCapture}
+        onPasteCapture={() => setPendingChord(null)}
         onWheelCapture={handleWheelCapture}
       >
         <ChordInterceptor interceptChord={interceptChord} />

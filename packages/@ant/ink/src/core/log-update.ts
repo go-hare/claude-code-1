@@ -78,6 +78,59 @@ export class LogUpdate {
     return this.scrolledOutRows.get(frame)
   }
 
+  /**
+   * Official 2.1.333 (#226) `LogUpdate.rowsStillInScrollback`:
+   * Before skipping `scrollbackY` rows during an offscreen full-reset, check
+   * how many leading rows of `next` are actually still present in terminal
+   * scrollback from `prev` (e.g. after a long session or tall permission prompt
+   * shrinks/shifts content outside fullscreen mode).
+   */
+  rowsStillInScrollback(prev: Frame, next: Frame, scrollbackY: number): number {
+    const prevCutoff = Math.max(
+      scrollbackY,
+      this.scrolledOutRows.get(prev) ?? 0,
+    )
+    const vh = prev.viewport.height
+    if (
+      prev.screen.width !== next.screen.width ||
+      prevCutoff < vh ||
+      prevCutoff > prev.screen.height
+    ) {
+      return scrollbackY
+    }
+    const rowBytes = prev.screen.width * 8
+    const prevBuf = Buffer.from(
+      prev.screen.cells.buffer,
+      prev.screen.cells.byteOffset,
+      prevCutoff * rowBytes,
+    )
+    if (!prevBuf.subarray((prevCutoff - vh) * rowBytes).some(Boolean)) {
+      return scrollbackY
+    }
+    const nextBuf = Buffer.from(
+      next.screen.cells.buffer,
+      next.screen.cells.byteOffset,
+    )
+    const [firstDiffRow] = diffRowRangeFast(prev.screen, 0, next.screen, 0)
+    const maxCandidate = Math.min(prevCutoff, next.screen.height)
+    for (let row = maxCandidate; row >= firstDiffRow + vh; row--) {
+      if (
+        [vh, Math.max(vh, row - firstDiffRow - vh)].every(
+          len =>
+            prevBuf.compare(
+              nextBuf,
+              (row - len) * rowBytes,
+              row * rowBytes,
+              (prevCutoff - len) * rowBytes,
+            ) === 0,
+        )
+      ) {
+        return Math.min(row, scrollbackY)
+      }
+    }
+    return scrollbackY
+  }
+
   forceFullReset(): void {
     this.forceReset = true
   }
@@ -170,18 +223,19 @@ export class LogUpdate {
     }
 
     // densable LogUpdate.render preamble (1:1):
-    //   $=prev.cursor.y>=prev.screen.height&&prev.screen.height>=prev.viewport.height
-    //   Y=$?prev.screen.height-Math.min(prev.viewport.height,next.viewport.height)+1:0
-    //   if(forceReset) Sj_(next,"clear",T,alt,Y)
-    //   if(viewport shrink || (viewport grow && $) || width change) Sj_(,"resize",...,Y)
+    //   W = prev.cursor.y >= prev.screen.height && Un(prev)
+    //   V = Math.max(0, prev.screen.height - Math.min(prev.viewport.height, next.viewport.height))
+    //   q = Un(prev) ? 1 : 0
+    //   Q = V + q
+    const prevOverflowsViewport = prev.screen.height >= prev.viewport.height
     const prevHadScrollback =
-      prev.cursor.y >= prev.screen.height &&
-      prev.screen.height >= prev.viewport.height
-    const scrollbackY = prevHadScrollback
-      ? prev.screen.height -
-        Math.min(prev.viewport.height, next.viewport.height) +
-        1
-      : 0
+      prev.cursor.y >= prev.screen.height && prevOverflowsViewport
+    const scrollbackY =
+      Math.max(
+        0,
+        prev.screen.height -
+          Math.min(prev.viewport.height, next.viewport.height),
+      ) + (prevOverflowsViewport ? 1 : 0)
 
     if (this.forceReset) {
       this.forceReset = false
@@ -335,7 +389,7 @@ export class LogUpdate {
           this.options.stylePool,
           altScreen,
           undefined,
-          scrollbackY,
+          this.rowsStillInScrollback(prev, next, scrollbackY),
         )
       }
 
@@ -505,7 +559,7 @@ export class LogUpdate {
           prevLine: readLine(prev.screen, resetTriggerY),
           nextLine: readLine(next.screen, resetTriggerY),
         },
-        scrollbackY,
+        this.rowsStillInScrollback(prev, next, scrollbackY),
       )
     }
 
@@ -927,4 +981,73 @@ class VirtualScreen {
     this.cursor.x += next.dx
     this.cursor.y += next.dy
   }
+}
+
+/**
+ * Official 2.1.333 `Ev` + `Fo` — exponential/binary search over packed 8-byte
+ * cell rows to find the first and last differing rows between two screens.
+ */
+function equalRowRun(
+  a: Buffer,
+  aOff: number,
+  b: Buffer,
+  bOff: number,
+  rowBytes: number,
+  count: number,
+  fromEnd: boolean,
+): number {
+  let matched = 0
+  let rem = count
+  let binary = false
+  while (rem > (binary ? 1 : 0)) {
+    const step = binary ? rem >> 1 : Math.min(matched + 1, rem)
+    const start = (fromEnd ? count - matched - step : matched) * rowBytes
+    const end = start + step * rowBytes
+    if (
+      a.compare(b, bOff + start, bOff + end, aOff + start, aOff + end) === 0
+    ) {
+      matched += step
+      rem -= step
+    } else {
+      binary = true
+      rem = step
+    }
+  }
+  return matched
+}
+
+function rowContentWidth(screen: Screen, y: number): number {
+  let x = y < screen.height ? screen.width : 0
+  while (x > 0 && isEmptyCellAt(screen, x - 1, y)) {
+    x--
+  }
+  return x
+}
+
+function diffRowRangeFast(
+  a: Screen,
+  aRow: number,
+  b: Screen,
+  bRow: number,
+): [number, number] {
+  const aBuf = Buffer.from(a.cells.buffer, a.cells.byteOffset)
+  const bBuf = Buffer.from(b.cells.buffer, b.cells.byteOffset)
+  const rowBytes = a.width * 8
+  const aOff = aRow * rowBytes
+  const bOff = bRow * rowBytes
+  const common = Math.max(0, Math.min(a.height - aRow, b.height - bRow))
+  let first = equalRowRun(aBuf, aOff, bBuf, bOff, rowBytes, common, false)
+  let last = 0
+  if (first < common) {
+    last = common - equalRowRun(aBuf, aOff, bBuf, bOff, rowBytes, common, true)
+  } else {
+    first = a.height
+  }
+  for (let i = common; i < a.height; i++) {
+    if (rowContentWidth(a, aRow + i) + rowContentWidth(b, bRow + i) > 0) {
+      first = Math.min(first, i)
+      last = i + 1
+    }
+  }
+  return [first, last]
 }

@@ -126,6 +126,41 @@ function findWordObject(
   return { start: offsetAt(startIdx), end: offsetAt(endIdx) }
 }
 
+/**
+ * Official 2.1.334 (#480) `pt` — pair quotes on a line, optionally skipping
+ * backslash-escaped quotes inside a quoted string and rejecting an escaped
+ * opening quote after a previous pair.
+ */
+function findQuotePair(
+  line: string,
+  posInLine: number,
+  quote: string,
+  skipEscaped: boolean,
+): { start: number; end: number } | null {
+  const positions: number[] = []
+  for (let i = 0; i < line.length; i++) {
+    if (skipEscaped && line[i] === '\\' && positions.length % 2 === 1) {
+      i++
+    } else if (line[i] === quote) {
+      positions.push(i)
+    }
+  }
+
+  // Pair quotes correctly: 0-1, 2-3, 4-5, etc.
+  for (let i = 0; i < positions.length - 1; i += 2) {
+    const qs = positions[i]!
+    const qe = positions[i + 1]!
+    if (qs <= posInLine && posInLine <= qe) {
+      const backslashes = line.slice(0, qs).match(/\\*$/)![0].length
+      if (skipEscaped && i > 0 && backslashes % 2 === 1) {
+        return null
+      }
+      return { start: qs, end: qe }
+    }
+  }
+  return null
+}
+
 function findQuoteObject(
   text: string,
   offset: number,
@@ -138,23 +173,22 @@ function findQuoteObject(
   const line = text.slice(lineStart, effectiveEnd)
   const posInLine = offset - lineStart
 
-  const positions: number[] = []
-  for (let i = 0; i < line.length; i++) {
-    if (line[i] === quote) positions.push(i)
-  }
+  const pair =
+    findQuotePair(line, posInLine, quote, true) ??
+    findQuotePair(line, posInLine, quote, false)
+  if (!pair) return null
 
-  // Pair quotes correctly: 0-1, 2-3, 4-5, etc.
-  for (let i = 0; i < positions.length - 1; i += 2) {
-    const qs = positions[i]!
-    const qe = positions[i + 1]!
-    if (qs <= posInLine && posInLine <= qe) {
-      return isInner
-        ? { start: lineStart + qs + 1, end: lineStart + qe }
-        : { start: lineStart + qs, end: lineStart + qe + 1 }
-    }
+  const { start: qs, end: qe } = pair
+  if (isInner) {
+    return { start: lineStart + qs + 1, end: lineStart + qe }
   }
-
-  return null
+  const trailingWs = line.slice(qe + 1).search(/[^ \t]|$/)
+  const leadingWs =
+    trailingWs === 0 ? qs - line.slice(0, qs).search(/[ \t]*$/) : 0
+  return {
+    start: lineStart + qs - leadingWs,
+    end: lineStart + qe + 1 + trailingWs,
+  }
 }
 
 function findBracketObject(

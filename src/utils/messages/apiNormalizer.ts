@@ -2,6 +2,7 @@
  * Full API message normalization pipeline (normalizeMessagesForAPI), attachment reordering, and tool-reference sanitization.
  */
 
+import { createHash } from 'crypto'
 import type {
   ContentBlockParam,
   TextBlockParam,
@@ -11,11 +12,14 @@ import { feature } from 'bun:bundle'
 import last from 'lodash-es/last.js'
 import { checkStatsigFeatureGate_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import {
+  formatRemovedMediaPlaceholder,
   getImageTooLargeErrorMessage,
   getPdfInvalidErrorMessage,
   getPdfPasswordProtectedErrorMessage,
   getPdfTooLargeErrorMessage,
   getRequestTooLargeErrorMessage,
+  type ImageDimensionsTooLargeDetails,
+  type ReplacedImagesRecord,
 } from '../../services/api/errors.js'
 import { toolMatchesName, type Tools } from '../../Tool.js'
 import type {
@@ -72,12 +76,191 @@ import {
 } from './messageMerging.js'
 import { isSystemLocalCommandMessage } from './messageQueries.js'
 import { hardenTaskNotificationForApi } from './originFraming.js'
+import { wrapNonObjectToolInputForAPI } from './streamHandler.js'
 import {
   ensureNonEmptyAssistantContent,
   filterOrphanedThinkingOnlyMessages,
   filterTrailingThinkingFromLastAssistant,
   filterWhitespaceOnlyAssistantMessages,
 } from './thinkingFilter.js'
+
+// ---------------------------------------------------------------------------
+// Gold 334 #311 (`nrn`, `orn`, `rrt` in `chunk-gd6s5pqh.js`):
+// Selective removal & persistence of API-rejected oversized images by path/source.
+// ---------------------------------------------------------------------------
+
+const IMAGE_PATH_RE = /^messages\.\d+\.content\.\d+(?:\.content\.\d+)?$/
+const imageSourceKeyCache = new WeakMap<object, { data: string; key: string }>()
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/** Gold 334 `nrn` (#311): stable content key for an image block's `source`. */
+export function getImageSourceKey(source: unknown): string | undefined {
+  if (!isPlainRecord(source)) return undefined
+  if (source.type === 'url' && typeof source.url === 'string') {
+    return `url:${source.url}`
+  }
+  if (source.type === 'file' && typeof source.file_id === 'string') {
+    return `file:${source.file_id}`
+  }
+  const data = source.data
+  if (source.type !== 'base64' || typeof data !== 'string') return undefined
+  let cached = imageSourceKeyCache.get(source)
+  if (cached?.data !== data) {
+    const hash = createHash('sha256').update(data).digest('hex')
+    cached = { data, key: `base64:${data.length}:${hash}` }
+    imageSourceKeyCache.set(source, cached)
+  }
+  return cached.key
+}
+
+function getByDotPath(root: unknown, dotPath: string): unknown {
+  let cur: unknown = root
+  for (const part of dotPath.split('.')) {
+    if (cur === null || typeof cur !== 'object') return undefined
+    cur = (cur as Record<string, unknown>)[part]
+  }
+  return cur
+}
+
+function replaceBlockInContentItem(
+  block: ContentBlockParam,
+  predicate: (b: ContentBlockParam) => boolean,
+  replacement: TextBlockParam,
+): ContentBlockParam {
+  if (predicate(block)) return replacement
+  if (block.type === 'tool_result' && Array.isArray(block.content)) {
+    let changed = false
+    const nextInner = block.content.map(child => {
+      if (predicate(child as ContentBlockParam)) {
+        changed = true
+        return replacement
+      }
+      return child
+    })
+    if (changed) {
+      return { ...block, content: nextInner }
+    }
+  }
+  return block
+}
+
+function replaceMatchingBlocksInMessage<T extends Message | ApiSystemMessage>(
+  msg: T,
+  predicate: (b: ContentBlockParam) => boolean,
+  replacement: TextBlockParam,
+): T {
+  if (msg.type !== 'user' || !Array.isArray(msg.message?.content)) return msg
+  let changed = false
+  const nextContent = msg.message.content.map(block => {
+    const replaced = replaceBlockInContentItem(
+      block as ContentBlockParam,
+      predicate,
+      replacement,
+    )
+    if (replaced !== block) changed = true
+    return replaced
+  })
+  if (!changed) return msg
+  return {
+    ...msg,
+    message: {
+      ...msg.message,
+      content: nextContent,
+    },
+  }
+}
+
+/**
+ * Gold 334 `rrt` (#311): replace only image blocks whose source key is in
+ * `replacedSources` with their recorded text placeholder across all messages.
+ */
+export function applyReplacedImageSources<T extends Message | ApiSystemMessage>(
+  messages: T[],
+  replacedSources: ReadonlyMap<string, string>,
+): T[] {
+  if (replacedSources.size === 0) return messages
+  const base64Lengths = new Set<string>()
+  for (const key of replacedSources.keys()) {
+    const m = /^base64:(\d+):/.exec(key)
+    if (m?.[1]) base64Lengths.add(m[1])
+  }
+  let result = messages
+  for (const placeholder of new Set(replacedSources.values())) {
+    const replacement: TextBlockParam = { type: 'text', text: placeholder }
+    result = result.map(msg =>
+      replaceMatchingBlocksInMessage(
+        msg,
+        block => {
+          if (block.type !== 'image' || !('source' in block)) return false
+          const src = block.source
+          if (!isPlainRecord(src)) return false
+          if (
+            src.type === 'base64' &&
+            !(
+              typeof src.data === 'string' &&
+              base64Lengths.has(String(src.data.length))
+            )
+          ) {
+            return false
+          }
+          const key = getImageSourceKey(src)
+          return key !== undefined && replacedSources.get(key) === placeholder
+        },
+        replacement,
+      ),
+    )
+  }
+  return result.some((m, idx) => m !== messages[idx]) ? result : messages
+}
+
+/**
+ * Gold 334 `orn` (#311): given an `image_dimensions_too_large` error listing
+ * specific wire `paths`, identify ONLY those images by content key, replace
+ * only them in `messages`, and return `{ messages, replacedImages }` so later
+ * turns keep those images removed via `normalizeMessagesForAPI`.
+ */
+export function replaceListedImagesInMessages<
+  T extends Message | ApiSystemMessage,
+>(
+  messages: T[],
+  wireApiMessages: readonly unknown[],
+  details: ImageDimensionsTooLargeDetails,
+  existingPlaceholder?: string,
+): { messages: T[]; replacedImages: ReplacedImagesRecord } | undefined {
+  const placeholder =
+    existingPlaceholder ??
+    formatRemovedMediaPlaceholder(
+      'image',
+      `its longest side is over ${details.max_side_length_pixels} pixels`,
+    )
+  const sourcesMap = new Map<string, string>()
+  for (const path of new Set(details.paths)) {
+    const block = IMAGE_PATH_RE.test(path)
+      ? getByDotPath({ messages: wireApiMessages }, path)
+      : undefined
+    const key =
+      isPlainRecord(block) &&
+      block.type === 'image' &&
+      isPlainRecord(block.source)
+        ? getImageSourceKey(block.source)
+        : undefined
+    if (key !== undefined) {
+      sourcesMap.set(key, placeholder)
+    }
+  }
+  const updated = applyReplacedImageSources(messages, sourcesMap)
+  if (updated === messages) return undefined
+  return {
+    messages: updated,
+    replacedImages: {
+      sources: [...sourcesMap.keys()],
+      placeholder,
+    },
+  }
+}
 
 /**
  * Reorders messages so that attachments bubble up until they hit either:
@@ -591,10 +774,30 @@ export function normalizeMessagesForAPI(
 
   // Walk the reordered messages to build a targeted strip map:
   // userMessageUUID → set of block types to strip from that message.
+  // Gold 334 #311 (`Yo` in `chunk-gd6s5pqh.js`): also collect selectively
+  // replaced image source keys persisted on synthetic API error messages so
+  // only those listed images stay removed on later turns.
   const stripTargets = new Map<string, Set<string>>()
+  const replacedImageSources = new Map<string, string>()
   for (let i = 0; i < reorderedMessages.length; i++) {
     const msg = reorderedMessages[i]!
     if (!isSyntheticApiErrorMessage(msg)) {
+      continue
+    }
+    const replaced = (
+      msg as AssistantMessage & { replacedImages?: ReplacedImagesRecord }
+    ).replacedImages
+    if (
+      isPlainRecord(replaced) &&
+      typeof replaced.placeholder === 'string' &&
+      replaced.placeholder.trim() !== '' &&
+      Array.isArray(replaced.sources)
+    ) {
+      for (const src of replaced.sources) {
+        if (typeof src === 'string' && !replacedImageSources.has(src)) {
+          replacedImageSources.set(src, replaced.placeholder)
+        }
+      }
       continue
     }
     // Determine which error this is
@@ -913,12 +1116,16 @@ export function normalizeMessagesForAPI(
                   const tool = tools.find(t =>
                     toolMatchesName(t, toolUseBlk.name),
                   )
-                  const normalizedInput = tool
+                  const rawNormalizedInput = tool
                     ? normalizeToolInputForAPI(
                         tool,
                         toolUseBlk.input as Record<string, unknown>,
                       )
                     : toolUseBlk.input
+                  // Gold 334 #435 (`chunk-gd6s5pqh.js`): guard against non-object
+                  // tool_use inputs so later turns never fail with HTTP 400.
+                  const normalizedInput =
+                    wrapNonObjectToolInputForAPI(rawNormalizedInput)
                   const canonicalName = tool?.name ?? toolUseBlk.name
 
                   // When tool search is enabled, preserve all fields including 'caller'
@@ -1145,12 +1352,17 @@ export function normalizeMessagesForAPI(
     }
   }
 
+  const withReplacedImages =
+    replacedImageSources.size > 0
+      ? applyReplacedImageSources(sanitized, replacedImageSources)
+      : sanitized
+
   // Validate all images are within API size limits before sending
   validateImagesForAPI(
-    sanitized.filter(
+    withReplacedImages.filter(
       (m): m is UserMessage | AssistantMessage => m.type !== 'api_system',
     ),
   )
 
-  return sanitized
+  return withReplacedImages
 }

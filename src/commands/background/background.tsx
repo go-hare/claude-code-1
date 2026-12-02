@@ -14,11 +14,13 @@ import { gracefulShutdown } from '../../utils/gracefulShutdown.js';
 function BackgroundWithPrompt({
   seed,
   isMidTurn,
+  hasMessages,
   onDone,
   getTasks,
 }: {
   seed: BackgroundSeed;
   isMidTurn: boolean;
+  hasMessages: boolean;
   onDone: LocalJSXCommandOnDone;
   getTasks: () => Record<string, unknown> | null | undefined;
 }): React.ReactNode {
@@ -32,10 +34,12 @@ function BackgroundWithPrompt({
       try {
         const settled = await settleBackgroundSeedName(seed);
         let sessionId: string | undefined;
-        try {
-          sessionId = getSessionId();
-        } catch {
-          sessionId = undefined;
+        if (hasMessages) {
+          try {
+            sessionId = getSessionId();
+          } catch {
+            sessionId = undefined;
+          }
         }
         const result = await runExitBackgroundHandoff({
           seed: { intent: settled.intent, name: settled.name },
@@ -130,5 +134,13 @@ export async function call(
     );
   }
 
-  return <BackgroundWithPrompt seed={seed} isMidTurn={getMainLoopBusy()} onDone={onDone} getTasks={getTasks} />;
+  return (
+    <BackgroundWithPrompt
+      seed={seed}
+      isMidTurn={getMainLoopBusy()}
+      hasMessages={messages.length > 0}
+      onDone={onDone}
+      getTasks={getTasks}
+    />
+  );
 }

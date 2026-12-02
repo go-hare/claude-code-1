@@ -1,4 +1,4 @@
-import { execFile } from 'child_process'
+import { execFile, spawn } from 'child_process'
 import { execa } from 'execa'
 import { realpathSync } from 'fs'
 import { mkdir, stat } from 'fs/promises'
@@ -25,6 +25,41 @@ import { windowsPathToPosixPath } from '../windowsPaths.js'
 import { quote } from './shellQuote.js'
 
 const SNAPSHOT_CREATION_TIMEOUT = 10000 // 10 seconds
+
+/**
+ * Official 2.1.333 #293 (`Oji` in `ShellSnapshot`): detached watchdog spawned
+ * on exit if the login snapshot shell is still stuck in the user's start-up
+ * files on macOS / Linux. Verifies `ps -o lstart=` before killing so PID reuse
+ * never kills an unrelated process.
+ */
+export const SNAPSHOT_ORPHAN_KILL_SCRIPT =
+  'began=$(ps -o lstart= -p "$1") && sleep "$2" && [ "$(ps -o lstart= -p "$1")" = "$began" ] && kill "$1"'
+
+export function scheduleSnapshotOrphanWatchdog(
+  pid: number | undefined,
+  deadlineMs: number,
+  nowMs: number = Date.now(),
+): void {
+  if (pid === undefined || getPlatform() === 'windows') return
+  const remainingSec = Math.max(Math.ceil((deadlineMs - nowMs) / 1000), 0)
+  try {
+    spawn(
+      '/bin/sh',
+      ['-c', SNAPSHOT_ORPHAN_KILL_SCRIPT, 'sh', `${pid}`, `${remainingSec}`],
+      {
+        cwd: '/',
+        env: subprocessEnv() as typeof process.env,
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      },
+    )
+      .once('error', () => {})
+      .unref()
+  } catch {
+    // Best-effort cleanup on exit
+  }
+}
 
 /** SEA `lHe` (@292220140) */
 export const SHELL_EXPORTS_DELIMITER = '--- claude-code-shell-exports ---'
@@ -984,7 +1019,8 @@ export const createAndSaveSnapshot = async (
     logForDebugging(`Creating snapshot at: ${shellSnapshotPath}`)
     logForDebugging(`Execution timeout: ${SNAPSHOT_CREATION_TIMEOUT}ms`)
     return await new Promise<string | undefined>(resolve => {
-      execFile(
+      const deadlineMs = Date.now() + SNAPSHOT_CREATION_TIMEOUT
+      const child = execFile(
         binShell,
         ['-c', '-l', snapshotScript],
         {
@@ -1129,6 +1165,17 @@ export const createAndSaveSnapshot = async (
           })
         },
       )
+      // Official 2.1.333 #293: if Claude Code exits while the login snapshot
+      // shell is still stuck in start-up files on macOS/Linux, schedule a
+      // detached watchdog to terminate that exact shell process once its
+      // timeout budget elapses.
+      if (getPlatform() !== 'windows') {
+        const unregisterExitWatchdog = registerCleanup(() => {
+          scheduleSnapshotOrphanWatchdog(child.pid, deadlineMs)
+        })
+        child.once('error', unregisterExitWatchdog)
+        child.once('exit', unregisterExitWatchdog)
+      }
     })
   } catch (error) {
     return handleUnexpectedSnapshotError(error)

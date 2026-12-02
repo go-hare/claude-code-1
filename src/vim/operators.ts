@@ -90,7 +90,10 @@ export function executeOperatorMotion(
   }
 
   const range = getOperatorRange(ctx.cursor, target, motion, op, count)
-  if (range.from === range.to) {
+  if (
+    range.from === range.to &&
+    !(range.linewise && (motion === ' ' || motion === 'b' || motion === 'B'))
+  ) {
     if (op === 'change' || op === 'yank') ctx.setRegister('', false)
     if (op === 'change') {
       ctx.enterInsert(range.from)
@@ -147,7 +150,14 @@ export function executeOperatorTextObj(
   )
   if (!range) return
 
-  applyOperator(op, range.start, range.end, ctx)
+  // Official 2.1.334 (#479) `Le`: expand text object bounds out of any
+  // image/pasted-text placeholder so ci"/di(/etc. never split a placeholder.
+  applyOperator(
+    op,
+    ctx.cursor.snapOutOfPlaceholder(range.start, 'start'),
+    ctx.cursor.snapOutOfPlaceholder(range.end, 'end'),
+    ctx,
+  )
   recordNonYankChange(ctx, {
     type: 'operatorTextObj',
     op,
@@ -227,19 +237,42 @@ export function executeLineOp(
 }
 
 /**
+ * Official 2.1.334 (#479) `ge`: return placeholder covering or starting at offset.
+ */
+function placeholderAtOrContaining(
+  cursor: Cursor,
+  offset: number,
+): { start: number; end: number } | null {
+  const snapped = cursor.snapOutOfPlaceholder(offset, 'start')
+  return cursor.placeholderStartingAt(snapped)
+}
+
+/**
+ * Official 2.1.334 (#479) `Tt`: advance `count` steps along the current line,
+ * jumping over entire placeholders as atomic units via `cursor.right()`.
+ */
+function advanceCharCountOnLine(
+  ctx: OperatorContext,
+  from: number,
+  count: number,
+): number {
+  let cur = new Cursor(ctx.cursor.measuredText, from)
+  for (let i = 0; i < count && !cur.isAtEnd(); i++) {
+    if (ctx.text[cur.offset] === '\n') break
+    cur = cur.right()
+  }
+  return cur.offset
+}
+
+/**
  * Execute delete character (x command).
  */
 export function executeX(count: number, ctx: OperatorContext): void {
-  const from = ctx.cursor.offset
-
+  const from = ctx.cursor.snapOutOfPlaceholder(ctx.cursor.offset, 'start')
   if (from >= ctx.text.length) return
 
-  // Advance by graphemes, not code units
-  let endCursor = ctx.cursor
-  for (let i = 0; i < count && !endCursor.isAtEnd(); i++) {
-    endCursor = endCursor.right()
-  }
-  const to = endCursor.offset
+  const to = advanceCharCountOnLine(ctx, from, count)
+  if (to === from) return
 
   const deleted = ctx.text.slice(from, to)
   const newText = ctx.text.slice(0, from) + ctx.text.slice(to)
@@ -255,6 +288,22 @@ export function executeX(count: number, ctx: OperatorContext): void {
 }
 
 /**
+ * Official 2.1.334 (#479) `ke`: substitute character(s) (`s` command) —
+ * snaps out of placeholders and deletes whole placeholder(s) before entering
+ * INSERT mode.
+ */
+export function executeSubstitute(count: number, ctx: OperatorContext): void {
+  const from = ctx.cursor.snapOutOfPlaceholder(ctx.cursor.offset, 'start')
+  const to = advanceCharCountOnLine(ctx, from, count)
+  if (to > from) {
+    ctx.setRegister(ctx.text.slice(from, to), false)
+    ctx.setText(ctx.text.slice(0, from) + ctx.text.slice(to))
+  }
+  ctx.enterInsert(from)
+  ctx.recordChange({ type: 'substitute', count })
+}
+
+/**
  * Execute replace character (r command).
  */
 export function executeReplace(
@@ -262,18 +311,26 @@ export function executeReplace(
   count: number,
   ctx: OperatorContext,
 ): void {
-  let offset = ctx.cursor.offset
-  let newText = ctx.text
+  const start = ctx.cursor.offset
+  const text = ctx.text
+  let end = start
 
-  for (let i = 0; i < count && offset < newText.length; i++) {
-    const graphemeLen = firstGrapheme(newText.slice(offset)).length || 1
-    newText =
-      newText.slice(0, offset) + char + newText.slice(offset + graphemeLen)
-    offset += char.length
+  // Official 2.1.334 (#479) `Ve`: refuse to replace across a newline or any
+  // image/pasted-text placeholder.
+  for (let i = 0; i < count; i++) {
+    if (
+      end >= text.length ||
+      text[end] === '\n' ||
+      ((i === 0 || text[end] === '[') &&
+        placeholderAtOrContaining(ctx.cursor, end))
+    ) {
+      return
+    }
+    end += firstGrapheme(text.slice(end)).length || 1
   }
 
-  ctx.setText(newText)
-  ctx.setOffset(Math.max(0, offset - char.length))
+  ctx.setText(text.slice(0, start) + char.repeat(count) + text.slice(end))
+  ctx.setOffset(start + char.length * (count - 1))
   ctx.recordChange({ type: 'replace', char, count })
 }
 
@@ -295,6 +352,17 @@ export function executeToggleCase(count: number, ctx: OperatorContext): void {
     newText[offset] !== '\n' &&
     toggled < count
   ) {
+    // Official 2.1.334 (#479) `Me`: skip image/pasted-text placeholders intact.
+    const ph =
+      offset === startOffset || newText[offset] === '['
+        ? placeholderAtOrContaining(Cursor.fromText(newText, columns), offset)
+        : null
+    if (ph) {
+      offset = ph.end
+      toggled++
+      continue
+    }
+
     const grapheme = firstGrapheme(newText.slice(offset))
     const graphemeLen = grapheme.length
 
@@ -399,17 +467,23 @@ export function executePaste(
     ctx.setOffset(getLineStartOffset(newLines, insertLine))
   } else {
     const textToInsert = content.repeat(count)
+    const offset = ctx.cursor.offset
+    const onNewline = ctx.text[offset] === '\n'
+    // Official 2.1.334 (#479) `Ee`: use cursor.right() + snapOutOfPlaceholder
+    // so `p`/`P` never paste inside an image or pasted-text placeholder.
     const insertPoint =
-      after && ctx.cursor.offset < ctx.text.length
-        ? ctx.cursor.measuredText.nextOffset(ctx.cursor.offset)
-        : ctx.cursor.offset
+      after && offset < ctx.text.length && !onNewline
+        ? ctx.cursor.snapOutOfPlaceholder(ctx.cursor.right().offset, 'end')
+        : ctx.cursor.snapOutOfPlaceholder(offset, 'start')
 
     const newText =
       ctx.text.slice(0, insertPoint) +
       textToInsert +
       ctx.text.slice(insertPoint)
     const lastGr = lastGrapheme(textToInsert)
-    const newOffset = insertPoint + textToInsert.length - (lastGr.length || 1)
+    const newOffset = textToInsert.includes('\n')
+      ? clampVimNormalOffset(ctx.cursor, insertPoint, newText)
+      : insertPoint + textToInsert.length - (lastGr.length || 1)
 
     ctx.setText(newText)
     ctx.setOffset(Math.max(insertPoint, newOffset))
@@ -611,7 +685,7 @@ function getOperatorRange(
   const lineStart = findLogicalLineStartInText(cursor.text, from)
   const onlyIndentBefore = /^[ \t]*$/.test(cursor.text.slice(lineStart, from))
   if (
-    (motion === ' ' || isCharWordOp) &&
+    (motion === ' ' || isCharWordOp || motion === 'b' || motion === 'B') &&
     to > from &&
     cursor.text[to - 1] === '\n'
   ) {
@@ -639,21 +713,22 @@ function getOperatorRange(
 
 /**
  * Get the range for a find-based operator.
- * Note: _findType is unused because Cursor.findCharacter already adjusts
- * the offset for t/T motions. All find types are treated as inclusive here.
+ * Official 2.1.334 (#480) `On`: backward find (`F`/`T`) is exclusive of the
+ * character under the starting cursor, while forward (`f`/`t`) is inclusive of
+ * the target character.
  */
 function getOperatorRangeForFind(
   cursor: Cursor,
   target: Cursor,
-  _findType: FindType,
+  findType: FindType,
 ): { from: number; to: number } {
-  const maxOffset = Math.max(cursor.offset, target.offset)
+  const isBackward = findType === 'F' || findType === 'T'
   const from = cursor.snapOutOfPlaceholder(
     Math.min(cursor.offset, target.offset),
     'start',
   )
   const to = cursor.snapOutOfPlaceholder(
-    cursor.measuredText.nextOffset(maxOffset),
+    isBackward ? cursor.offset : cursor.measuredText.nextOffset(target.offset),
     'end',
   )
   return { from, to }
@@ -906,8 +981,121 @@ export function executeVisualOp(
     linewise &&
     ctx.text.endsWith('\n') &&
     Math.max(anchor, ctx.cursor.offset) >= ctx.text.length
-  applyVisualRangeOp(op, from, to, ctx, linewise, trailingEmpty)
+  // Official 2.1.334 (#479) `St`: snap visual edit bounds outside placeholders
+  applyVisualRangeOp(
+    op,
+    ctx.cursor.snapOutOfPlaceholder(from, 'start'),
+    ctx.cursor.snapOutOfPlaceholder(to, 'end'),
+    ctx,
+    linewise,
+    trailingEmpty,
+  )
   recordNonYankChange(ctx, { type: 'visualOp', op, span, linewise })
+}
+
+function applyVisualReplaceRange(
+  char: string,
+  from: number,
+  to: number,
+  ctx: OperatorContext,
+): void {
+  let out = ''
+  let placeholderEnd = ctx.cursor.snapOutOfPlaceholder(from, 'end')
+  for (const { segment, index } of getGraphemeSegmenter().segment(
+    ctx.text.slice(from, to),
+  )) {
+    placeholderEnd =
+      ctx.cursor.placeholderStartingAt(from + index)?.end ?? placeholderEnd
+    out += segment === '\n' || from + index < placeholderEnd ? segment : char
+  }
+  const nextText = ctx.text.slice(0, from) + out + ctx.text.slice(to)
+  ctx.setText(nextText)
+  ctx.setOffset(clampVimNormalOffset(ctx.cursor, from, nextText))
+}
+
+/**
+ * Official 2.1.334 (#479) `Et`/`Mt`: visual replace (`r` in VISUAL mode),
+ * keeping image/pasted-text placeholders intact.
+ */
+export function executeVisualReplace(
+  char: string,
+  anchor: number,
+  ctx: OperatorContext,
+  linewise: boolean,
+): void {
+  const { from, to } = getVisualRange(anchor, ctx.cursor, linewise)
+  const span = countVisualSpan(ctx.text.slice(from, to), linewise)
+  applyVisualReplaceRange(char, from, to, ctx)
+  ctx.recordChange({ type: 'visualReplace', char, span, linewise })
+}
+
+export function repeatVisualReplace(
+  char: string,
+  span: number,
+  linewise: boolean,
+  ctx: OperatorContext,
+): void {
+  const { from, to } = getSpanRange(ctx, span, linewise)
+  if (from === to) return
+  applyVisualReplaceRange(char, from, to, ctx)
+}
+
+function applyVisualCaseRange(
+  caseOp: 'upper' | 'lower' | 'toggle',
+  from: number,
+  to: number,
+  ctx: OperatorContext,
+): void {
+  let out = ''
+  let placeholderEnd = ctx.cursor.snapOutOfPlaceholder(from, 'end')
+  for (const { segment, index } of getGraphemeSegmenter().segment(
+    ctx.text.slice(from, to),
+  )) {
+    placeholderEnd =
+      ctx.cursor.placeholderStartingAt(from + index)?.end ?? placeholderEnd
+    if (from + index < placeholderEnd) {
+      out += segment
+    } else if (caseOp === 'upper') {
+      out += segment.toUpperCase()
+    } else if (caseOp === 'lower') {
+      out += segment.toLowerCase()
+    } else {
+      out +=
+        segment === segment.toUpperCase()
+          ? segment.toLowerCase()
+          : segment.toUpperCase()
+    }
+  }
+  const nextText = ctx.text.slice(0, from) + out + ctx.text.slice(to)
+  ctx.setText(nextText)
+  ctx.setOffset(clampVimNormalOffset(ctx.cursor, from, nextText))
+}
+
+/**
+ * Official 2.1.334 (#479) `jt`/`Pt`: visual case change (`~`/`u`/`U` in VISUAL
+ * mode), keeping image/pasted-text placeholders intact.
+ */
+export function executeVisualCase(
+  caseOp: 'upper' | 'lower' | 'toggle',
+  anchor: number,
+  ctx: OperatorContext,
+  linewise: boolean,
+): void {
+  const { from, to } = getVisualRange(anchor, ctx.cursor, linewise)
+  const span = countVisualSpan(ctx.text.slice(from, to), linewise)
+  applyVisualCaseRange(caseOp, from, to, ctx)
+  ctx.recordChange({ type: 'visualCase', caseOp, span, linewise })
+}
+
+export function repeatVisualCase(
+  caseOp: 'upper' | 'lower' | 'toggle',
+  span: number,
+  linewise: boolean,
+  ctx: OperatorContext,
+): void {
+  const { from, to } = getSpanRange(ctx, span, linewise)
+  if (from === to) return
+  applyVisualCaseRange(caseOp, from, to, ctx)
 }
 
 /**
@@ -998,8 +1186,8 @@ export function executeVisualPaste(
   applyVisualPasteRange(
     content,
     registerLinewise,
-    from,
-    to,
+    ctx.cursor.snapOutOfPlaceholder(from, 'start'),
+    ctx.cursor.snapOutOfPlaceholder(to, 'end'),
     ctx,
     linewise,
     trailingEmptyLine,

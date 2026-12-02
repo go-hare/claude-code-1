@@ -7,6 +7,7 @@ import {
   getClaudeAIOAuthTokens,
   hasProfileScope,
   isClaudeAISubscriber,
+  isOAuthRefreshDead,
 } from '../../auth.js'
 import { getCwd } from '../../cwd.js'
 import { logForDebugging } from '../../debug.js'
@@ -17,15 +18,20 @@ import { getOAuthHeaders } from '../../teleport/api.js'
 import { fetchEnvironments } from '../../teleport/environments.js'
 
 /**
- * Checks if user needs to log in with Claude.ai
- * Extracted from getTeleportErrors() in TeleportError.tsx
+ * Checks if user needs to log in with Claude.ai.
+ * Official 2.1.334 #538 (`lfa`): `checkAndRefreshOAuthTokenIfNeeded()` returns
+ * `true` when it *successfully* refreshed the token. Returning that boolean
+ * directly falsely reported `not_logged_in` right after a token refresh. Only
+ * report login required when the refresh token is known dead.
+ *
  * @returns true if login is required, false otherwise
  */
 export async function checkNeedsClaudeAiLogin(): Promise<boolean> {
   if (!isClaudeAISubscriber()) {
     return false
   }
-  return checkAndRefreshOAuthTokenIfNeeded()
+  await checkAndRefreshOAuthTokenIfNeeded()
+  return isOAuthRefreshDead()
 }
 
 /**

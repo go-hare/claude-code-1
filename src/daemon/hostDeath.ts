@@ -18,6 +18,10 @@
  * PTY `kill(0)` — gold checkPid only probes when `!this.pty`.
  */
 
+import {
+  isWin32FfiBlockedBySecurityEnv,
+  resolveWin32Kernel32Path,
+} from '../utils/genericProcessUtils.js'
 import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
 
 /** Official ct / kn */
@@ -118,14 +122,18 @@ export function _resetWin32HostDeathForTesting(opts?: {
 function loadKernel32ExitCode(): Kernel32ExitCode | null {
   const hostState = getHostDeathHostState()
   if (hostState.kernel32Exit !== undefined) return hostState.kernel32Exit
-  if (process.platform !== 'win32' || hostState.win32HostDeathFfiDisabled) {
+  if (
+    process.platform !== 'win32' ||
+    hostState.win32HostDeathFfiDisabled ||
+    isWin32FfiBlockedBySecurityEnv()
+  ) {
     hostState.kernel32Exit = null
     return null
   }
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const ffi = require('bun:ffi') as typeof import('bun:ffi')
-    hostState.kernel32Exit = ffi.dlopen('kernel32.dll', {
+    hostState.kernel32Exit = ffi.dlopen(resolveWin32Kernel32Path(), {
       OpenProcess: { args: ['u32', 'i32', 'u32'], returns: 'ptr' },
       GetExitCodeProcess: { args: ['ptr', 'ptr'], returns: 'i32' },
       CloseHandle: { args: ['ptr'], returns: 'i32' },

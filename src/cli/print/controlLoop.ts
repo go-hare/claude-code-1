@@ -324,6 +324,11 @@ export function startControlInputLoop(
                     createUserInterruptionMessage({
                       toolUse: false,
                     }) as unknown as Record<string, unknown>,
+                  restoreInMemory: restored => {
+                    streamCtx.mutableMessages.push(
+                      ...(restored as unknown as Message[]),
+                    )
+                  },
                   persistTranscript: async msgs => {
                     await recordTranscript(msgs as unknown as Message[])
                   },
@@ -431,6 +436,11 @@ export function startControlInputLoop(
                     createUserInterruptionMessage({
                       toolUse: false,
                     }) as unknown as Record<string, unknown>,
+                  restoreInMemory: restored => {
+                    streamCtx.mutableMessages.push(
+                      ...(restored as unknown as Message[]),
+                    )
+                  },
                   persistTranscript: async msgs => {
                     await recordTranscript(msgs as unknown as Message[])
                   },

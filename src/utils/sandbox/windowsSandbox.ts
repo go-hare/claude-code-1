@@ -1476,11 +1476,20 @@ function queryNativeWindowsSystemRootViaFfi(): string | null {
     return null
   }
   try {
+    // Gold 334 (#80/#264): respect security-software/EDR FFI guard and resolve
+    // canonical System32 kernel32.dll path rather than bare DLL name.
+    const { isWin32FfiBlockedBySecurityEnv, resolveWin32Kernel32Path } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../genericProcessUtils.js') as typeof import('../genericProcessUtils.js')
+    if (isWin32FfiBlockedBySecurityEnv()) {
+      cachedNativeWindowsSystemRoot = null
+      return null
+    }
     // Query kernel32!GetSystemDirectoryW directly (independent of mutable
     // process.env.SystemRoot / WINDIR). Guarded in try/catch for Node.js.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const ffi = require('bun:ffi') as typeof import('bun:ffi')
-    const kernel32 = ffi.dlopen('kernel32.dll', {
+    const kernel32 = ffi.dlopen(resolveWin32Kernel32Path(), {
       GetSystemDirectoryW: {
         args: [ffi.FFIType.ptr, ffi.FFIType.u32],
         returns: ffi.FFIType.u32,

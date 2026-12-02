@@ -10,7 +10,9 @@ import { useOptionalKeybindingContext } from '../keybindings/KeybindingContext.j
 import { keystrokesEqual } from '../keybindings/resolver.js';
 import type { ParsedKeystroke } from '../keybindings/types.js';
 import { normalizeFullWidthSpace } from '../utils/stringUtils.js';
+import { getInitialSettings } from '../utils/settings/settings.js';
 import { useVoiceEnabled } from './useVoiceEnabled.js';
+import type { VoiceMode } from './useVoice.js';
 
 // Dead code elimination: conditional import for voice input hook.
 /* eslint-disable @typescript-eslint/no-require-imports */
@@ -20,9 +22,12 @@ import { useVoiceEnabled } from './useVoiceEnabled.js';
 const voiceNs: { useVoice: typeof import('./useVoice.js').useVoice } = feature('VOICE_MODE')
   ? require('./useVoice.js')
   : {
-      useVoice: ({ enabled: _e }: { onTranscript: (t: string) => void; enabled: boolean }) => ({
+      useVoice: ({ enabled: _e }: { onTranscript: (t: string, keptUnsent?: boolean) => void; enabled: boolean }) => ({
         state: 'idle' as const,
         handleKeyEvent: (_fallbackMs?: number) => {},
+        cancelRecording: () => {},
+        finishTapOutOfReach: (_terminalDetached: boolean) => {},
+        finishTapWithTextGone: (_submitted: boolean) => {},
       }),
     };
 /* eslint-enable @typescript-eslint/no-require-imports */
@@ -31,6 +36,105 @@ const voiceNs: { useVoice: typeof import('./useVoice.js').useVoice } = feature('
 // Terminal auto-repeat fires every 30-80ms; 120ms covers jitter while
 // excluding normal typing speed (100-300ms between keystrokes).
 const RAPID_KEY_GAP_MS = 120;
+// Official 2.1.333 #242 (`qn = 20` in `kr`): tail delay for two-stage stall-resilient
+// warmup reset timer so a brief CLI pause does not cancel key-hold activation.
+export const RAPID_KEY_GAP_STALL_TAIL_MS = 20;
+
+const VOICE_AUTO_STOP_NOTIFICATION_KEY = 'voice-auto-stop';
+const VOICE_KEPT_TEXT_NOTIFICATION_KEY = 'voice-kept-text';
+
+/**
+ * Official 2.1.333 #243 (`Te = !X && o.mode !== "bash" && (Ce === "tap" || Ee)`):
+ * Never auto-submit dictated text in `!` (bash) mode, or when tap-mode kept text unsent.
+ */
+export function shouldAutoSubmitVoiceTranscript(params: {
+  keptUnsent: boolean;
+  promptMode?: string;
+  voiceMode: VoiceMode;
+  autoSubmit: boolean;
+  transcript: string;
+}): boolean {
+  if (params.keptUnsent) return false;
+  if (params.promptMode === 'bash') return false;
+  if (params.voiceMode !== 'tap' && !params.autoSubmit) return false;
+  const wordCount = params.transcript.trim().split(/\s+/).filter(Boolean).length;
+  return wordCount >= 3;
+}
+
+/**
+ * Official 2.1.334 #465 + 2.1.333 #242 (`fmn` `D` + `te`):
+ * Check whether a trailing tail appended to `lastSetInput` during `'processing'`
+ * consists solely of stray hold-key presses (e.g. Space or full-width Space pressed
+ * while "Transcribing…" was showing), so final words are preserved instead of dropped.
+ */
+export function isOnlyStrayHoldKeyTail(tail: string, strayKey: string | null): boolean {
+  if (strayKey === null || tail === '') return false;
+  const normalized = strayKey === ' ' ? normalizeFullWidthSpace(tail) : tail;
+  return normalized === strayKey.repeat(normalized.length);
+}
+
+/**
+ * Pure transcript insertion helper matching gold `fmn` `te` (#37, #242, #465).
+ * Returns `null` when user genuinely edited/submitted input (diverged).
+ */
+export function resolveVoiceTranscriptInsertion(params: {
+  currentInput: string;
+  lastSetInput: string | null;
+  prefix: string;
+  suffix: string;
+  text: string;
+  strayKey: string | null;
+}): { newInput: string; cursorPos: number; nextPrefix: string; strayTail: string } | null {
+  const { currentInput, lastSetInput, prefix, suffix, text, strayKey } = params;
+  const expected = lastSetInput ?? '';
+  const strayTail = currentInput.startsWith(expected) ? currentInput.slice(expected.length) : '';
+  if (
+    currentInput !== lastSetInput &&
+    !(suffix === '' && currentInput.startsWith(expected) && isOnlyStrayHoldKeyTail(strayTail, strayKey))
+  ) {
+    return null;
+  }
+  const needsSpace = prefix.length > 0 && !/\s$/.test(prefix) && text.length > 0;
+  const needsTrailingSpace = suffix.length > 0 && !/^\s/.test(suffix) && text.length > 0;
+  const leadingSpace = needsSpace ? ' ' : '';
+  const trailingSpace = needsTrailingSpace ? ' ' : '';
+  const core = prefix + leadingSpace + text + trailingSpace + suffix;
+  const coreCursor = prefix.length + leadingSpace.length + text.length;
+  return {
+    newInput: core + strayTail,
+    cursorPos: coreCursor + strayTail.length,
+    nextPrefix: prefix + leadingSpace + text,
+    strayTail,
+  };
+}
+
+/**
+ * Official 2.1.333 #242 (`kr`): two-stage timeout that survives a brief CLI event-loop
+ * pause by yielding one short tail tick before firing.
+ */
+export function scheduleStallResilientResetTimer(
+  onFire: () => void,
+  gapMs = RAPID_KEY_GAP_MS,
+  tailMs = RAPID_KEY_GAP_STALL_TAIL_MS,
+): () => void {
+  const deadline = Date.now() + gapMs;
+  let timer: ReturnType<typeof setTimeout> | null = setTimeout(
+    () => {
+      const remaining = Math.max(1, Math.min(tailMs, deadline - Date.now()));
+      timer = setTimeout(() => {
+        timer = null;
+        onFire();
+      }, remaining);
+    },
+    Math.max(1, gapMs - tailMs),
+  );
+  return () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+}
 
 // Fallback (ms) for modifier-combo first-press activation. Must match
 // FIRST_PRESS_FALLBACK_MS in useVoice.ts. Covers the max OS initial
@@ -90,6 +194,9 @@ type UseVoiceIntegrationArgs = {
   setInputValueRaw: (value: string) => void;
   inputValueRef: React.RefObject<string>;
   insertTextRef: React.RefObject<InsertTextHandle | null>;
+  mode?: string;
+  isActive?: boolean;
+  onAutoSubmit?: (text: string) => boolean | void;
 };
 
 type InterimRange = { start: number; end: number };
@@ -110,6 +217,10 @@ type UseVoiceIntegrationResult = {
   // Undo the gap space and reset anchor refs after a failed voice activation.
   resetAnchor: () => void;
   handleKeyEvent: (fallbackMs?: number) => void;
+  cancelRecording: () => void;
+  noteStrayKey: (char: string | null) => void;
+  canResumeTap: () => boolean;
+  finishTapWithTextGone: (submitted: boolean) => void;
   interimRange: InterimRange | null;
 };
 
@@ -117,21 +228,33 @@ export function useVoiceIntegration({
   setInputValueRaw,
   inputValueRef,
   insertTextRef,
+  mode,
+  isActive = true,
+  onAutoSubmit,
 }: UseVoiceIntegrationArgs): UseVoiceIntegrationResult {
-  const { addNotification } = useNotifications();
+  const { addNotification, removeNotification } = useNotifications();
+  const isModalOverlayActive = useIsModalOverlayActive();
 
   // Tracks the input content before/after the cursor when voice starts,
   // so interim transcripts can be inserted at the cursor position without
   // clobbering surrounding user text.
   const voicePrefixRef = useRef<string | null>(null);
   const voiceSuffixRef = useRef<string>('');
-  // Tracks the last input value this hook wrote (via anchor, interim effect,
-  // or handleVoiceTranscript). If inputValueRef.current diverges, the user
-  // submitted or edited — both write paths bail to avoid clobbering. This is
-  // the only guard that correctly handles empty-prefix-empty-suffix: a
-  // startsWith('')/endsWith('') check vacuously passes, and a length check
-  // can't distinguish a cleared input from a never-set one.
   const lastSetInputRef = useRef<string | null>(null);
+  // Official 2.1.332 #115/#116: tracks tap-mode kept unsent text so the next tap
+  // appends to it, and stray key pressed during 'processing' (#465/#242).
+  const keptTapInputRef = useRef<string | null>(null);
+  const keptTapActiveRef = useRef(false);
+  const strayKeyRef = useRef<string | null>(null);
+
+  const noteStrayKey = useCallback((char: string | null) => {
+    strayKeyRef.current = char;
+  }, []);
+
+  const clearAutoStopNotifications = useCallback(() => {
+    removeNotification(VOICE_KEPT_TEXT_NOTIFICATION_KEY);
+    removeNotification(VOICE_AUTO_STOP_NOTIFICATION_KEY);
+  }, [removeNotification]);
 
   // Strip trailing hold-key chars (and optionally capture the voice
   // anchor). Called during warmup (to clean up chars that leaked past
@@ -222,6 +345,10 @@ export function useVoiceIntegration({
   const voiceInterimTranscriptRaw = useVoiceState(s => s.voiceInterimTranscript);
   const voiceInterimTranscript = feature('VOICE_MODE') ? voiceInterimTranscriptRaw : '';
 
+  const voiceSettings = (getInitialSettings() as { voice?: { mode?: VoiceMode; autoSubmit?: boolean } }).voice;
+  const voiceMode: VoiceMode = voiceSettings?.mode === 'tap' ? 'tap' : 'hold';
+  const voiceAutoSubmit = voiceSettings?.autoSubmit === true;
+
   // Set the voice anchor for focus mode (where recording starts via terminal
   // focus, not key hold). Key-hold sets the anchor in stripTrailing.
   useEffect(() => {
@@ -233,12 +360,27 @@ export function useVoiceIntegration({
       voiceSuffixRef.current = input.slice(offset);
       lastSetInputRef.current = input;
     }
+    if (voiceState === 'recording') {
+      clearAutoStopNotifications();
+    }
     if (voiceState === 'idle') {
       voicePrefixRef.current = null;
       voiceSuffixRef.current = '';
       lastSetInputRef.current = null;
+      if (
+        voiceMode === 'tap' &&
+        strayKeyRef.current === ' ' &&
+        isOnlyStrayHoldKeyTail(inputValueRef.current, strayKeyRef.current)
+      ) {
+        if (insertTextRef.current) {
+          insertTextRef.current.setInputWithCursor('', 0);
+        } else {
+          setInputValueRaw('');
+        }
+      }
+      strayKeyRef.current = null;
     }
-  }, [voiceState, inputValueRef, insertTextRef]);
+  }, [voiceState, voiceMode, inputValueRef, insertTextRef, setInputValueRaw, clearAutoStopNotifications]);
 
   // Live-update the prompt input with the interim transcript as voice
   // transcribes speech. The prefix (user-typed text before the cursor) is
@@ -264,46 +406,59 @@ export function useVoiceIntegration({
     const newValue = prefix + leadingSpace + voiceInterimTranscript + trailingSpace + suffix;
     // Position cursor after the transcribed text (before suffix)
     const cursorPos = prefix.length + leadingSpace.length + voiceInterimTranscript.length;
+    lastSetInputRef.current = newValue;
     if (insertTextRef.current) {
       insertTextRef.current.setInputWithCursor(newValue, cursorPos);
     } else {
       setInputValueRaw(newValue);
     }
-    lastSetInputRef.current = newValue;
   }, [voiceInterimTranscript, setInputValueRaw, inputValueRef, insertTextRef]);
 
   const handleVoiceTranscript = useCallback(
-    (text: string) => {
+    (text: string, keptUnsent = false) => {
       if (!feature('VOICE_MODE')) return;
       const prefix = voicePrefixRef.current;
       // No voice anchor — voice was reset (or never started). Nothing to do.
       if (prefix === null) return;
       const suffix = voiceSuffixRef.current;
-      // Submit race: finishRecording() → user presses Enter (input cleared)
-      // → WebSocket close → this callback fires with stale prefix/suffix.
-      // If the input isn't what this hook last set (via the interim effect
-      // or anchor), the user submitted or edited — don't re-fill. Comparing
-      // against `text.length` would false-positive when the final is longer
-      // than the interim (ASR routinely adds punctuation/corrections).
-      if (inputValueRef.current !== lastSetInputRef.current) return;
-      const needsSpace = prefix.length > 0 && !/\s$/.test(prefix) && text.length > 0;
-      const needsTrailingSpace = suffix.length > 0 && !/^\s/.test(suffix) && text.length > 0;
-      const leadingSpace = needsSpace ? ' ' : '';
-      const trailingSpace = needsTrailingSpace ? ' ' : '';
-      const newInput = prefix + leadingSpace + text + trailingSpace + suffix;
-      // Position cursor after the transcribed text (before suffix)
-      const cursorPos = prefix.length + leadingSpace.length + text.length;
+      // Official 2.1.334 #465 + #242: accept trailing stray hold-key presses
+      // typed during 'processing' ("Transcribing…") instead of dropping words.
+      const resolved = resolveVoiceTranscriptInsertion({
+        currentInput: inputValueRef.current,
+        lastSetInput: lastSetInputRef.current,
+        prefix,
+        suffix,
+        text,
+        strayKey: strayKeyRef.current,
+      });
+      if (!resolved) return;
+      lastSetInputRef.current = resolved.newInput;
       if (insertTextRef.current) {
-        insertTextRef.current.setInputWithCursor(newInput, cursorPos);
+        insertTextRef.current.setInputWithCursor(resolved.newInput, resolved.cursorPos);
       } else {
-        setInputValueRaw(newInput);
+        setInputValueRaw(resolved.newInput);
       }
-      lastSetInputRef.current = newInput;
-      // Update the prefix to include this chunk so focus mode can continue
+      keptTapInputRef.current = keptUnsent ? resolved.newInput : null;
+      keptTapActiveRef.current = keptUnsent;
+      // Update the prefix to include this chunk so focus/tap mode can continue
       // appending subsequent transcripts after it.
-      voicePrefixRef.current = prefix + leadingSpace + text;
+      voicePrefixRef.current = resolved.nextPrefix;
+      if (voiceMode !== 'tap' && resolved.strayTail !== '') return;
+      // Official 2.1.333 #243: never auto-submit in '!' (bash) mode.
+      if (
+        onAutoSubmit &&
+        shouldAutoSubmitVoiceTranscript({
+          keptUnsent,
+          promptMode: mode,
+          voiceMode,
+          autoSubmit: voiceAutoSubmit,
+          transcript: text,
+        })
+      ) {
+        onAutoSubmit(resolved.newInput.slice(0, resolved.newInput.length - resolved.strayTail.length));
+      }
     },
-    [setInputValueRaw, inputValueRef, insertTextRef],
+    [setInputValueRaw, inputValueRef, insertTextRef, voiceMode, voiceAutoSubmit, mode, onAutoSubmit],
   );
 
   const voice = voiceNs.useVoice({
@@ -317,9 +472,36 @@ export function useVoiceIntegration({
         timeoutMs: 10_000,
       });
     },
+    onAutoStop: (notice: string) => {
+      const kept = inputValueRef.current === keptTapInputRef.current && keptTapInputRef.current !== null;
+      addNotification({
+        key: VOICE_AUTO_STOP_NOTIFICATION_KEY,
+        text: kept ? `text kept, Enter to send · ${notice}` : notice,
+        color: 'warning',
+        priority: 'immediate',
+        timeoutMs: 10_000,
+      });
+    },
     enabled: voiceEnabled,
     focusMode: false,
+    mode: voiceMode,
   });
+
+  // Official 2.1.332 #116: stop tap-mode dictation with reason if a panel covers the prompt.
+  useEffect(() => {
+    if (!feature('VOICE_MODE')) return;
+    if ((!isActive || isModalOverlayActive) && voiceState === 'recording') {
+      voice.finishTapOutOfReach(false);
+    }
+  }, [isActive, isModalOverlayActive, voiceState, voice]);
+
+  const canResumeTap = useCallback(
+    () =>
+      keptTapActiveRef.current &&
+      inputValueRef.current === keptTapInputRef.current &&
+      (insertTextRef.current?.cursorOffset ?? inputValueRef.current.length) === inputValueRef.current.length,
+    [inputValueRef, insertTextRef],
+  );
 
   // Compute the character range of interim (not-yet-finalized) transcript
   // text in the input value, so the UI can dim it.
@@ -338,6 +520,10 @@ export function useVoiceIntegration({
     stripTrailing,
     resetAnchor,
     handleKeyEvent: voice.handleKeyEvent,
+    cancelRecording: voice.cancelRecording,
+    noteStrayKey,
+    canResumeTap,
+    finishTapWithTextGone: voice.finishTapWithTextGone,
     interimRange,
   };
 }
@@ -370,11 +556,13 @@ export function useVoiceKeybindingHandler({
   voiceHandleKeyEvent,
   stripTrailing,
   resetAnchor,
+  noteStrayKey,
   isActive,
 }: {
   voiceHandleKeyEvent: (fallbackMs?: number) => void;
   stripTrailing: (maxStrip: number, opts?: StripOpts) => number;
   resetAnchor: () => void;
+  noteStrayKey?: (char: string | null) => void;
   isActive: boolean;
 }): { handleKeyDown: (e: KeyboardEvent) => void } {
   const getVoiceState = useGetVoiceState();
@@ -447,14 +635,12 @@ export function useVoiceKeybindingHandler({
   // True when the current recording was started by key-hold (not focus).
   // Used to avoid swallowing keypresses during focus-mode recording.
   const isHoldActiveRef = useRef(false);
-  const resetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelResetTimerRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     return () => {
-      if (resetTimerRef.current) {
-        clearTimeout(resetTimerRef.current);
-        resetTimerRef.current = null;
-      }
+      cancelResetTimerRef.current?.();
+      cancelResetTimerRef.current = null;
     };
   }, []);
 
@@ -539,14 +725,16 @@ export function useVoiceKeybindingHandler({
       return;
     }
 
-    // Non-hold recording (focus-mode) or processing is active.
-    // Modifier combos must not re-activate: stripTrailing(0,{anchor:true})
-    // would overwrite voicePrefixRef with interim text and duplicate the
-    // transcript on the next interim update. Pre-#22144, a single tap
-    // hit the warmup else-branch (swallow only). Bare chars flow through
-    // unconditionally — user may be typing during focus-recording.
-    if (currentVoiceState !== 'idle') {
+    // Non-hold recording (focus-mode) or processing ("Transcribing…").
+    // Official 2.1.334 #465 + #242: if bare Space is pressed or held again while
+    // 'processing', do NOT activate yet (stay in warmup/swallow) and record the
+    // stray key so handleVoiceTranscript preserves final words instead of dropping.
+    if (currentVoiceState === 'recording') {
       if (bareChar === null) e.stopImmediatePropagation();
+      return;
+    }
+    if (currentVoiceState === 'processing' && bareChar === null) {
+      e.stopImmediatePropagation();
       return;
     }
 
@@ -554,18 +742,10 @@ export function useVoiceKeybindingHandler({
     rapidCountRef.current += repeatCount;
 
     // ── Activation ────────────────────────────────────────────
-    // Handled first so the warmup branch below does NOT also run
-    // on this event — two strip calls in the same tick would both
-    // read the stale inputValueRef and the second would under-strip.
-    // Modifier combos activate on the first press — they can't be
-    // typed accidentally, so the hold threshold (which exists to
-    // distinguish typing a space from holding space) doesn't apply.
-    if (bareChar === null || rapidCountRef.current >= HOLD_THRESHOLD) {
+    if (bareChar === null || (currentVoiceState === 'idle' && rapidCountRef.current >= HOLD_THRESHOLD)) {
       e.stopImmediatePropagation();
-      if (resetTimerRef.current) {
-        clearTimeout(resetTimerRef.current);
-        resetTimerRef.current = null;
-      }
+      cancelResetTimerRef.current?.();
+      cancelResetTimerRef.current = null;
       rapidCountRef.current = 0;
       isHoldActiveRef.current = true;
       setVoiceState(prev => {
@@ -573,11 +753,6 @@ export function useVoiceKeybindingHandler({
         return { ...prev, voiceWarmingUp: false };
       });
       if (bareChar !== null) {
-        // Strip the intentional warmup chars plus this event's leak
-        // (if text input fired first). Cap covers both; min(trailing)
-        // handles the no-leak case. Anchor the voice prefix here.
-        // The return value (remaining) becomes the floor for
-        // recording-time leak cleanup.
         recordingFloorRef.current = stripTrailing(charsInInputRef.current + repeatCount, {
           char: bareChar,
           anchor: true,
@@ -585,20 +760,9 @@ export function useVoiceKeybindingHandler({
         charsInInputRef.current = 0;
         voiceHandleKeyEvent();
       } else {
-        // Modifier combo: nothing inserted, nothing to strip. Just
-        // anchor the voice prefix at the current cursor position.
-        // Longer fallback: this call is at t=0 (before auto-repeat),
-        // so the gap to the next keypress is the OS initial repeat
-        // *delay* (up to ~2s), not the repeat *rate* (~30-80ms).
         stripTrailing(0, { anchor: true });
         voiceHandleKeyEvent(MODIFIER_FIRST_PRESS_FALLBACK_MS);
       }
-      // If voice failed to transition (module not loaded, stream
-      // unavailable, stale enabled), clear the ref so a later
-      // focus-mode recording doesn't inherit stale hold state
-      // and swallow keypresses. Store is synchronous — the check is
-      // immediate. The anchor set by stripTrailing above will
-      // be overwritten on retry (anchor always overwrites now).
       if (getVoiceState().voiceState === 'idle') {
         isHoldActiveRef.current = false;
         resetAnchor();
@@ -606,15 +770,7 @@ export function useVoiceKeybindingHandler({
       return;
     }
 
-    // ── Warmup (bare-char only; modifier combos activated above) ──
-    // First WARMUP_THRESHOLD chars flow to the text input so normal
-    // typing has zero latency (a single press types normally).
-    // Subsequent rapid chars are swallowed so the input stays aligned
-    // with the warmup UI. Strip defensively (listener order is not
-    // guaranteed — text input may have already added the char). The
-    // floor preserves the intentional warmup chars; the strip is a
-    // no-op when nothing leaked. Check countBefore so the event that
-    // crosses the threshold still flows through (terminal batching).
+    // ── Warmup (bare-char only; also runs during 'processing' to swallow held repeats) ──
     if (countBefore >= WARMUP_THRESHOLD) {
       e.stopImmediatePropagation();
       stripTrailing(repeatCount, {
@@ -623,35 +779,29 @@ export function useVoiceKeybindingHandler({
       });
     } else {
       charsInInputRef.current += repeatCount;
+      if (currentVoiceState === 'processing') {
+        noteStrayKey?.(bareChar);
+      }
     }
 
-    // Show warmup feedback once we detect a hold pattern
-    if (rapidCountRef.current >= WARMUP_THRESHOLD) {
+    // Show warmup feedback once we detect a hold pattern while idle
+    if (currentVoiceState === 'idle' && rapidCountRef.current >= WARMUP_THRESHOLD) {
       setVoiceState(prev => {
         if (prev.voiceWarmingUp) return prev;
         return { ...prev, voiceWarmingUp: true };
       });
     }
 
-    if (resetTimerRef.current) {
-      clearTimeout(resetTimerRef.current);
-    }
-    resetTimerRef.current = setTimeout(
-      (resetTimerRef, rapidCountRef, charsInInputRef, setVoiceState) => {
-        resetTimerRef.current = null;
-        rapidCountRef.current = 0;
-        charsInInputRef.current = 0;
-        setVoiceState(prev => {
-          if (!prev.voiceWarmingUp) return prev;
-          return { ...prev, voiceWarmingUp: false };
-        });
-      },
-      RAPID_KEY_GAP_MS,
-      resetTimerRef,
-      rapidCountRef,
-      charsInInputRef,
-      setVoiceState,
-    );
+    cancelResetTimerRef.current?.();
+    cancelResetTimerRef.current = scheduleStallResilientResetTimer(() => {
+      cancelResetTimerRef.current = null;
+      rapidCountRef.current = 0;
+      charsInInputRef.current = 0;
+      setVoiceState(prev => {
+        if (!prev.voiceWarmingUp) return prev;
+        return { ...prev, voiceWarmingUp: false };
+      });
+    });
   };
 
   // Backward-compat bridge: REPL.tsx doesn't yet wire handleKeyDown to
@@ -682,6 +832,7 @@ export function VoiceKeybindingHandler(props: {
   voiceHandleKeyEvent: (fallbackMs?: number) => void;
   stripTrailing: (maxStrip: number, opts?: StripOpts) => number;
   resetAnchor: () => void;
+  noteStrayKey?: (char: string | null) => void;
   isActive: boolean;
 }): null {
   useVoiceKeybindingHandler(props);

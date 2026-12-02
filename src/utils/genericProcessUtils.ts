@@ -1,8 +1,10 @@
+import { readFile } from 'fs/promises'
 import {
   execFileNoThrowWithCwd,
   execSyncWithDefaults_DEPRECATED,
 } from './execFileNoThrow.js'
 import { logForDebugging } from './debug.js'
+import { isEnvTruthy } from './envUtils.js'
 import { getErrnoCode } from './errors.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 
@@ -59,20 +61,53 @@ function getGenericProcessUtilsHostState(): GenericProcessUtilsHostState {
 }
 
 /**
+ * Gold 334 (#80/#264): guard Windows `bun:ffi` `dlopen('kernel32.dll')` on
+ * company PCs and machines running EDR / Exploit Guard / WDAC security
+ * software where RWX JIT FFI trampolines can cause a native crash or silent
+ * termination shortly after startup. Resolves the canonical System32 path
+ * instead of an unqualified DLL name and respects explicit/detected disable
+ * flags.
+ */
+export function resolveWin32Kernel32Path(
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const rawRoot = env.SystemRoot || env.WINDIR || 'C:\\Windows'
+  const cleanRoot = /^[A-Za-z]:\\Windows$/i.test(rawRoot.trim())
+    ? rawRoot.trim()
+    : 'C:\\Windows'
+  return `${cleanRoot}\\System32\\kernel32.dll`
+}
+
+export function isWin32FfiBlockedBySecurityEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (
+    isEnvTruthy(env.CLAUDE_CODE_DISABLE_WIN32_FFI) ||
+    isEnvTruthy(env.BUN_DISABLE_FFI) ||
+    isEnvTruthy(env.CLAUDE_CODE_SAFE_WINDOWS_STARTUP)
+  )
+}
+
+/**
  * densable `B8c` — lazy-load kernel32 OpenProcess/GetProcessTimes/CloseHandle.
- * Returns null when not win32 or bun:ffi unavailable.
+ * Returns null when not win32, FFI is disabled/blocked by Windows security
+ * software guard (#80/#264), or bun:ffi unavailable.
  */
 function loadKernel32ProcTimes(): Kernel32ProcTimes | null {
   const hostState = getGenericProcessUtilsHostState()
   if (hostState.kernel32Symbols !== undefined) return hostState.kernel32Symbols
-  if (process.platform !== 'win32' || hostState.win32ProcTimesFfiDisabled) {
+  if (
+    process.platform !== 'win32' ||
+    hostState.win32ProcTimesFfiDisabled ||
+    isWin32FfiBlockedBySecurityEnv()
+  ) {
     hostState.kernel32Symbols = null
     return null
   }
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const ffi = require('bun:ffi') as typeof import('bun:ffi')
-    hostState.kernel32Symbols = ffi.dlopen('kernel32.dll', {
+    hostState.kernel32Symbols = ffi.dlopen(resolveWin32Kernel32Path(), {
       OpenProcess: { args: ['u32', 'i32', 'u32'], returns: 'ptr' },
       GetProcessTimes: {
         args: ['ptr', 'ptr', 'ptr', 'ptr', 'ptr'],
@@ -518,6 +553,101 @@ export async function killPidIfIdentityMatches(
 }
 
 /**
+ * Gold 334 (#438): parse the parent PID (field 4) from Linux `/proc/<pid>/stat`.
+ * Handles process `comm` names containing spaces or parentheses by anchoring
+ * on the last `)`.
+ */
+export function parseProcStatPpid(statContent: string): number | null {
+  const closeParen = statContent.lastIndexOf(')')
+  if (closeParen === -1) return null
+  const fields = statContent
+    .slice(closeParen + 1)
+    .trim()
+    .split(/\s+/)
+  // After `)`, fields[0] is state (e.g. 'S'), fields[1] is ppid
+  if (fields.length < 2) return null
+  const ppid = Number.parseInt(fields[1]!, 10)
+  return Number.isSafeInteger(ppid) && ppid >= 0 ? ppid : null
+}
+
+/**
+ * Gold 334 (#438): walk parent PIDs directly via `/proc/<pid>/stat` on Linux
+ * so `/ide` and auto-connect work on minimal Linux hosts with no `ps` installed.
+ */
+export async function getAncestorPidsFromProcFs(
+  pid: string | number,
+  maxDepth = 10,
+  readStat: (p: number) => Promise<string> = p =>
+    readFile(`/proc/${p}/stat`, 'utf8'),
+): Promise<number[]> {
+  let currentPid = typeof pid === 'number' ? pid : Number.parseInt(pid, 10)
+  if (!Number.isSafeInteger(currentPid) || currentPid <= 1) {
+    return []
+  }
+  const ancestors: number[] = []
+  const visited = new Set<number>([currentPid])
+  for (let i = 0; i < maxDepth; i++) {
+    let content: string
+    try {
+      content = await readStat(currentPid)
+    } catch {
+      break
+    }
+    const ppid = parseProcStatPpid(content)
+    if (ppid === null || ppid <= 1 || visited.has(ppid)) {
+      break
+    }
+    visited.add(ppid)
+    ancestors.push(ppid)
+    currentPid = ppid
+  }
+  return ancestors
+}
+
+/**
+ * Gold 334 (#438): walk process + ancestor command lines via `/proc/<pid>/cmdline`
+ * + `/proc/<pid>/stat` on Linux when `ps` is absent.
+ */
+export async function getAncestorCommandsFromProcFs(
+  pid: string | number,
+  maxDepth = 10,
+  readStat: (p: number) => Promise<string> = p =>
+    readFile(`/proc/${p}/stat`, 'utf8'),
+  readCmdline: (p: number) => Promise<string> = p =>
+    readFile(`/proc/${p}/cmdline`, 'utf8'),
+): Promise<string[]> {
+  let currentPid = typeof pid === 'number' ? pid : Number.parseInt(pid, 10)
+  if (!Number.isSafeInteger(currentPid) || currentPid <= 0) {
+    return []
+  }
+  const commands: string[] = []
+  const visited = new Set<number>()
+  for (let i = 0; i < maxDepth; i++) {
+    if (visited.has(currentPid)) break
+    visited.add(currentPid)
+    try {
+      const raw = await readCmdline(currentPid)
+      const cmd = raw.replace(/\0+/g, ' ').trim()
+      if (cmd) commands.push(cmd)
+    } catch {
+      // process may not expose cmdline
+    }
+    let statContent: string
+    try {
+      statContent = await readStat(currentPid)
+    } catch {
+      break
+    }
+    const ppid = parseProcStatPpid(statContent)
+    if (ppid === null || ppid <= 1) {
+      break
+    }
+    currentPid = ppid
+  }
+  return commands
+}
+
+/**
  * Gets the ancestor process chain for a given process (up to maxDepth levels)
  * @param pid - The starting process ID
  * @param maxDepth - Maximum number of ancestors to fetch (default: 10)
@@ -557,8 +687,16 @@ export async function getAncestorPidsAsync(
       .filter(p => !isNaN(p))
   }
 
-  // For Unix, use a shell command that walks up the process tree
-  // This uses a single process invocation instead of multiple sequential calls
+  // Gold 334 (#438): on Linux, walk `/proc/<pid>/stat` directly so `/ide` and
+  // auto-connect work even when `ps` is not installed (e.g. minimal containers).
+  if (process.platform === 'linux') {
+    const procAncestors = await getAncestorPidsFromProcFs(pid, maxDepth)
+    if (procAncestors.length > 0) {
+      return procAncestors
+    }
+  }
+
+  // For Unix (macOS, BSD, or Linux fallback when /proc is restricted), use sh + ps
   const script = `pid=${String(pid)}; for i in $(seq 1 ${maxDepth}); do ppid=$(ps -o ppid= -p $pid 2>/dev/null | tr -d ' '); if [ -z "$ppid" ] || [ "$ppid" = "0" ] || [ "$ppid" = "1" ]; then break; fi; echo $ppid; pid=$ppid; done`
 
   const result = await execFileNoThrowWithCwd('sh', ['-c', script], {
@@ -630,6 +768,13 @@ export async function getAncestorCommandsAsync(
       return []
     }
     return result.stdout.split('\0').filter(Boolean)
+  }
+
+  if (process.platform === 'linux') {
+    const procCmds = await getAncestorCommandsFromProcFs(pid, maxDepth)
+    if (procCmds.length > 0) {
+      return procCmds
+    }
   }
 
   // For Unix, use a shell command that walks up the process tree and collects commands

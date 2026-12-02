@@ -314,17 +314,22 @@ export function cronToHuman(cron: string, opts?: { utc?: boolean }): string {
     string,
   ]
 
-  // Every N minutes: step/N * * * *
-  const everyMinMatch = minute.match(/^\*\/(\d+)$/)
+  // Every minute / Every N minutes: * * * * * or */N * * * *
   if (
-    everyMinMatch &&
     hour === '*' &&
     dayOfMonth === '*' &&
     month === '*' &&
     dayOfWeek === '*'
   ) {
-    const n = parseInt(everyMinMatch[1]!, 10)
-    return n === 1 ? 'Every minute' : `Every ${n} minutes`
+    if (minute === '*') return 'Every minute'
+    const everyMinMatch = minute.match(/^\*\/(\d+)$/)
+    if (everyMinMatch?.[1] !== undefined) {
+      const n = parseInt(everyMinMatch[1], 10)
+      // Official 2.1.334 #500: steps > 59 only match minute 0 (hourly), not "Every N minutes".
+      if (n <= 59) {
+        return n === 1 ? 'Every minute' : `Every ${n} minutes`
+      }
+    }
   }
 
   // Every hour: 0 * * * *
@@ -340,19 +345,22 @@ export function cronToHuman(cron: string, opts?: { utc?: boolean }): string {
     return `Every hour at :${m.toString().padStart(2, '0')}`
   }
 
-  // Every N hours: 0 step/N * * *
+  // Every N hours: 0 */N * * *
   const everyHourMatch = hour.match(/^\*\/(\d+)$/)
   if (
     minute.match(/^\d+$/) &&
-    everyHourMatch &&
+    everyHourMatch?.[1] !== undefined &&
     dayOfMonth === '*' &&
     month === '*' &&
     dayOfWeek === '*'
   ) {
-    const n = parseInt(everyHourMatch[1]!, 10)
+    const n = parseInt(everyHourMatch[1], 10)
     const m = parseInt(minute, 10)
     const suffix = m === 0 ? '' : ` at :${m.toString().padStart(2, '0')}`
-    return n === 1 ? `Every hour${suffix}` : `Every ${n} hours${suffix}`
+    // Official 2.1.334 #500: steps > 23 only match hour 0 (daily), not "Every N hours".
+    if (n <= 23) {
+      return n === 1 ? `Every hour${suffix}` : `Every ${n} hours${suffix}`
+    }
   }
 
   // --- Remaining cases reference hour+minute: branch on utc ----------------

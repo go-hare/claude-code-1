@@ -17,7 +17,7 @@ import type { Message } from '../../../types/message.js';
 import type { PromptInputMode, VimMode } from '../../../types/textInputTypes.js';
 import type { PastedContent } from '../../../utils/config.js';
 import { env } from '../../../utils/env.js';
-import { getImageFromClipboard, PASTE_THRESHOLD } from '../../../utils/imagePaste.js';
+import { getImageFromClipboard, getMissingLinuxClipboardPackage, PASTE_THRESHOLD } from '../../../utils/imagePaste.js';
 import type { ImageDimensions } from '../../../utils/imageResizer.js';
 import { cacheImagePath, storeImage } from '../../../utils/imageStore.js';
 import { getPlatform } from '../../../utils/platform.js';
@@ -579,10 +579,16 @@ export function usePromptPasteAndTruncation({
     // Official 2.1.328 #601: do not attach images while in `!` bash mode.
     if (mode === 'bash') return;
     captureImagePasteAnchor();
-    void getImageFromClipboard().then(imageData => {
-      if (imageData) {
-        onImagePaste(imageData.base64, imageData.mediaType);
-      } else {
+    void getImageFromClipboard()
+      .then(async imageData => {
+        if (imageData) {
+          onImagePaste(imageData.base64, imageData.mediaType);
+          return;
+        }
+        // Gold 334 `pa` (#90, `chunk-dw9yrgpt.js`): on native Linux, name the
+        // missing clipboard package (`wl-clipboard` or `xclip`) when absent.
+        const isSSH = env.isSSH();
+        const missingPkg = isSSH ? null : await getMissingLinuxClipboardPackage();
         // Windows default binding is alt+v (ctrl+v is system paste); fall back
         // display must match defaultBindings IMAGE_PASTE_KEY, not hardcode ctrl+v.
         const shortcutDisplay = getShortcutDisplay(
@@ -590,7 +596,15 @@ export function usePromptPasteAndTruncation({
           'Chat',
           getPlatform() === 'windows' ? 'alt+v' : 'ctrl+v',
         );
-        const isSSH = env.isSSH();
+        if (missingPkg) {
+          addNotification({
+            key: 'no-image-in-clipboard',
+            text: `No image read. Install ${missingPkg} to paste images`,
+            priority: 'immediate',
+            timeoutMs: 5000,
+          });
+          return;
+        }
         const message = isSSH
           ? 'no image over SSH · copy the file over, paste its path'
           : `No image found in clipboard. Use ${shortcutDisplay} to paste images.`;
@@ -600,8 +614,15 @@ export function usePromptPasteAndTruncation({
           priority: 'immediate',
           timeoutMs: isSSH ? 5000 : 1000,
         });
-      }
-    });
+      })
+      .catch(() => {
+        addNotification({
+          key: 'no-image-in-clipboard',
+          text: "Couldn't read an image from the clipboard",
+          priority: 'immediate',
+          timeoutMs: 3000,
+        });
+      });
   }, [mode, captureImagePasteAnchor, addNotification, onImagePaste]);
 
   return {

@@ -3,6 +3,7 @@ import stripAnsi from 'strip-ansi'
 import { ctrlOToExpand } from './ctrlOToExpand.js'
 import { stringWidth } from '@anthropic/ink'
 import sliceAnsi from './sliceAnsi.js'
+import { jsonParse, jsonStringify } from './slowOperations.js'
 
 // Text rendering utilities for terminal display
 const MAX_LINES_TO_SHOW = 3
@@ -128,15 +129,52 @@ export function renderTruncatedContent(
     .join('\n')
 }
 
-/**
- * densable SEA `r7`/`t7` (2.1.236+ / 2.1.237): would OutputLine truncate?
- *
- * 1. Non-string → false (MessagesBoundary / MCPTool may pass object toolUseResult).
- * 2. Raw newline count on trimEnd'd text (MAX_LINES_TO_SHOW+1 probes).
- * 3. Optional terminalWidth: wrap-aware visual-line budget (densable `t` arg).
- *    When width omitted, match SEA: only the newline probe decides.
- */
-export function isOutputLineTruncated(
+const MAX_JSON_FORMAT_LENGTH = 10_000
+// Official 2.1.334 (#536) `v = 64`: reject pretty-printed JSON whose
+// indentation explodes size past 64x the input length (e.g. deeply nested JSON).
+const MAX_JSON_FORMAT_EXPANSION_RATIO = 64
+
+export function tryFormatJson(line: string): string {
+  // Official 2.1.326 #224: preserve leading indentation (e.g. last item of a
+  // JSON array or right-aligned numbers) — JSON.parse would strip it.
+  if (/^\s/.test(line)) {
+    return line
+  }
+  try {
+    const parsed = jsonParse(line)
+    const stringified = jsonStringify(parsed)
+
+    // Check if precision was lost during JSON round-trip
+    // This happens when large integers exceed Number.MAX_SAFE_INTEGER
+    // We normalize both strings by removing whitespace and unnecessary
+    // escapes (\/ is valid but optional in JSON) for comparison
+    const normalizedOriginal = line.replace(/\\\//g, '/').replace(/\s+/g, '')
+    const normalizedStringified = stringified.replace(/\s+/g, '')
+
+    if (normalizedOriginal !== normalizedStringified) {
+      // Precision loss detected - return original line unformatted
+      return line
+    }
+
+    const formatted = jsonStringify(parsed, null, 2)
+    return formatted.length > line.length * MAX_JSON_FORMAT_EXPANSION_RATIO
+      ? line
+      : formatted
+  } catch {
+    return line
+  }
+}
+
+export function tryJsonFormatContent(content: string): string {
+  const normalized = content.replace(/\r\n/g, '\n')
+  if (normalized.length > MAX_JSON_FORMAT_LENGTH) {
+    return normalized
+  }
+  const allLines = normalized.split('\n')
+  return allLines.map(tryFormatJson).join('\n')
+}
+
+function isRawOutputLineTruncated(
   content: unknown,
   terminalWidth?: number,
 ): boolean {
@@ -176,4 +214,25 @@ export function isOutputLineTruncated(
     if (visualLines > maxVisibleLines) return true
   }
   return false
+}
+
+/**
+ * Official 2.1.334 (#477) `qde` + `RXt`: would OutputLine truncate?
+ * Also checks whether a one-line JSON payload (<= 10_000 chars) pretty-prints
+ * past the fold so fullscreen click-to-expand detects truncated JSON output.
+ */
+export function isOutputLineTruncated(
+  content: unknown,
+  terminalWidth?: number,
+): boolean {
+  if (isRawOutputLineTruncated(content, terminalWidth)) return true
+  if (typeof content !== 'string' || content.length > MAX_JSON_FORMAT_LENGTH) {
+    return false
+  }
+  const nlAfterTrim = content.indexOf('\n', content.trimEnd().length)
+  const slice = nlAfterTrim === -1 ? content : content.slice(0, nlAfterTrim)
+  if (!/^[[{].*[\]}][ \t\r]*$/m.test(slice)) {
+    return false
+  }
+  return isRawOutputLineTruncated(tryJsonFormatContent(slice), terminalWidth)
 }

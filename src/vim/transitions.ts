@@ -19,9 +19,12 @@ import {
   executeOperatorTextObj,
   executePaste,
   executeReplace,
+  executeSubstitute,
   executeToggleCase,
+  executeVisualCase,
   executeVisualOp,
   executeVisualPaste,
+  executeVisualReplace,
   executeX,
   type OperatorContext,
 } from './operators.js'
@@ -150,6 +153,12 @@ function handleNormalInput(
   }
   if (input === 'x') {
     return { execute: () => executeX(count, ctx) }
+  }
+  if (input === 's') {
+    return { execute: () => executeSubstitute(count, ctx) }
+  }
+  if (input === 'S') {
+    return { execute: () => executeLineOp('change', count, ctx) }
   }
   if (input === 'J') {
     return { execute: () => executeJoin(count, ctx) }
@@ -364,9 +373,14 @@ function fromOperatorFind(
   input: string,
   ctx: TransitionContext,
 ): TransitionResult {
+  // Official 2.1.334 (#480) `Tn`: arrow/BS/Del arrive as empty input and cancel
+  // the pending find instead of mapping to h/l/k/j.
+  if (input === '') return { next: { type: 'idle' } }
   return {
-    execute: () =>
-      executeOperatorFind(state.op, state.find, input, state.count, ctx),
+    execute: () => {
+      ctx.setLastFind(state.find, input)
+      executeOperatorFind(state.op, state.find, input, state.count, ctx)
+    },
   }
 }
 
@@ -394,12 +408,14 @@ function fromFind(
   input: string,
   ctx: TransitionContext,
 ): TransitionResult {
+  // Official 2.1.334 (#480) `Rn`: empty input (arrow keys/BS/Del) cancels find.
+  if (input === '') return { next: { type: 'idle' } }
   return {
     execute: () => {
+      ctx.setLastFind(state.find, input)
       const result = ctx.cursor.findCharacter(input, state.find, state.count)
       if (result !== null) {
         ctx.setOffset(result)
-        ctx.setLastFind(state.find, input)
       }
     },
   }
@@ -506,7 +522,17 @@ function executeRepeatFind(
     findType = flipMap[findType]
   }
 
-  const result = ctx.cursor.findCharacter(lastFind.char, findType, count)
+  // Official 2.1.334 (#480) `zt`: after `t`/`T`, cursor sits right before/after
+  // the matched char so findCharacter(..., 1) returns cursor.offset; advance
+  // count to 2 when count === 1 so `;` moves to the next match like Vim.
+  const stuckOnTill =
+    (findType === 't' || findType === 'T') &&
+    ctx.cursor.findCharacter(lastFind.char, findType, 1) === ctx.cursor.offset
+  const result = ctx.cursor.findCharacter(
+    lastFind.char,
+    findType,
+    stuckOnTill && count === 1 ? 2 : count,
+  )
   if (result !== null) {
     ctx.setOffset(result)
   }
@@ -618,15 +644,24 @@ export function visualTransition(
   }
 
   if (state.type === 'find') {
+    if (input === '') return { next: { type: 'idle' } }
     return {
       execute: () => {
+        ctx.setLastFind(state.find, input)
         const result = ctx.cursor.findCharacter(input, state.find, state.count)
         if (result !== null) {
           ctx.setOffset(result)
-          ctx.setLastFind(state.find, input)
         }
       },
       next: { type: 'idle' },
+    }
+  }
+
+  if (state.type === 'replace') {
+    if (input === '') return { next: { type: 'idle' } }
+    return {
+      execute: () => executeVisualReplace(input, anchor, ctx, linewise),
+      exitVisual: true,
     }
   }
 
@@ -654,8 +689,32 @@ function handleVisualInput(
   }
   if (input === 'x' || input === 'X') {
     return {
-      execute: () => executeVisualOp('delete', anchor, ctx, linewise),
+      execute: () =>
+        executeVisualOp('delete', anchor, ctx, linewise || input === 'X'),
       exitVisual: true,
+    }
+  }
+  if (input === 's' || input === 'S') {
+    return {
+      execute: () =>
+        executeVisualOp('change', anchor, ctx, linewise || input === 'S'),
+      exitVisual: false,
+    }
+  }
+  if (input === 'r') {
+    return { next: { type: 'replace' } }
+  }
+  if (input === '~' || input === 'u' || input === 'U') {
+    const caseOp = input === 'u' ? 'lower' : input === 'U' ? 'upper' : 'toggle'
+    return {
+      execute: () => executeVisualCase(caseOp, anchor, ctx, linewise),
+      exitVisual: true,
+    }
+  }
+  if (input === ';' || input === ',') {
+    return {
+      execute: () => executeRepeatFind(input === ',', count, ctx),
+      next: { type: 'idle' },
     }
   }
   if (input === 'p' || input === 'P') {

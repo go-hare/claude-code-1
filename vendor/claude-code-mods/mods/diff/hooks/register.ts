@@ -1513,7 +1513,7 @@ function gr(e, o) {
     h(s, { bold: !0, wrap: 'truncate-start' }, Je(L(o.displayPath), e.columns)),
     h(s, { dimColor: !0 }, i),
     h(r, { flexGrow: 1 }),
-    ...(o.isAskable ? [f] : []),
+    ...(o.isAskable && !o.isTurnFile ? [f] : []),
   ])
 }
 function Tr(e, o) {
@@ -1621,6 +1621,7 @@ var Er = (e, o) => ({
   removed: e.removed,
   isUntracked: e.isUntracked,
   isBinary: e.isBinary,
+  isTurnFile: !1,
   body: o.bodies.get(e.path),
 })
 var _r = (e, o) => ({
@@ -1629,6 +1630,7 @@ var _r = (e, o) => ({
   displayPath: e.displayPath,
   isUntracked: e.isUntracked,
   isBinary: e.isBinary,
+  isTurnFile: e.isTurnFile === !0,
   body: e.body,
   isArmed: o.armedPath === e.path,
 })
@@ -1639,6 +1641,7 @@ var Pr = e => ({
   removed: e.removed,
   isUntracked: !1,
   isBinary: !1,
+  isTurnFile: !0,
   body: { hunks: e.hunks, isTruncated: e.isTruncated, isLarge: !1 },
 })
 function wn(e, o) {
@@ -2257,6 +2260,139 @@ function Gn(e) {
     l = a < Jr
   return i ? o : f ? r : l ? s : n
 }
+var askRefusedStatus = (e, o) =>
+  o === 'denied'
+    ? `${e} is read-denied; its diff was not attached`
+    : `${e}'s diff can't be attached from here`
+var ASK_CHECK_TIMEOUT_MS = 2000
+var ASK_CHECKS_AT_ONCE = 8
+var askShortNameRe = /~[0-9]/
+var askEnoentRe = / failed: (?:ENOENT|ENOTDIR)$/
+var askNormalize = e =>
+  e
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/\p{Cf}/gu, '')
+var askPathSegments = e => e.match(/[^\\/]+(?=[\\/])/g) ?? []
+var askHasDownloadsDir = e =>
+  askPathSegments(e).some(o => askNormalize(o).includes('-downloads'))
+function askSplitPath(e) {
+  let o = e.lastIndexOf('/'),
+    r = e.startsWith('/') ? o : Math.max(o, e.lastIndexOf('\\'))
+  return { folder: e.slice(0, r + 1), name: e.slice(r + 1) }
+}
+async function askPathSafe(e, o) {
+  if (o !== o.trim() || askHasDownloadsDir(o)) return !1
+  if (typeof e.resolve !== 'function') return !0
+  let r = [],
+    s = o,
+    n
+  while (n === void 0) {
+    let d = await e
+      .resolve(s)
+      .catch(g => (askEnoentRe.test(Ft(g)) ? null : { realPath: void 0 }))
+    if (d) {
+      if (d.realPath === void 0) return !1
+      n = d.realPath
+    } else {
+      let { folder: g, name: E } = askSplitPath(s.replace(/[\\/]$/, ''))
+      if (E === '' || g === '') return !1
+      r.unshift(E)
+      s = g
+    }
+  }
+  let a = [r.length > 0 ? n.replace(/[\\/]$/, '') : n, ...r].join('/')
+  if (
+    o.startsWith('/') !== a.startsWith('/') ||
+    askHasDownloadsDir(a) ||
+    askPathSegments(a).some(d => askShortNameRe.test(d))
+  )
+    return !1
+  if (r.length > 1) return !0
+  let { folder: m, name: l } = askSplitPath(a),
+    y = askNormalize(`.${l}.`)
+  return !(await e.listDir(m))
+    .map(d => askNormalize(d.name))
+    .some(d => d.startsWith(y) && /.\.json$/s.test(d.slice(y.length)))
+}
+function askWithTimeout(e, o, r) {
+  let s = o.catch(() => r)
+  return new Promise(n => {
+    let a = e.after(ASK_CHECK_TIMEOUT_MS, () => n(r))
+    s.then(f => {
+      n(f)
+      a.cancel()
+    })
+  }).catch(() => r)
+}
+var askNoToolRe = /\$\.tool\.check: no tool named "\w+" in this session/
+var askReadRuleRe = /^Read\(/
+var askReadTools = ['Read', 'Grep', 'Glob']
+async function askCheckReadDecisions(e, o) {
+  let r = [...new Set(o)],
+    s = new Map()
+  if (typeof e.checkRead !== 'function') return () => 'open'
+  async function n(f) {
+    for (let m of askReadTools)
+      try {
+        let { decision: l, rule: y } = await e.checkRead(m, f)
+        if (l === 'allow' || l === 'ask')
+          return m === 'Read' ? 'open' : 'closed'
+        if (askReadRuleRe.test(y ?? '')) return 'denied'
+      } catch (l) {
+        if (!askNoToolRe.test(Ft(l))) return 'unknown'
+      }
+    return 'untold'
+  }
+  async function a() {
+    for (let f = r.shift(); f !== void 0; f = r.shift()) s.set(f, await n(f))
+  }
+  if (r.length > 0)
+    await askWithTimeout(
+      e,
+      Promise.all(Array.from({ length: ASK_CHECKS_AT_ONCE }, a)),
+      [],
+    )
+  r.length = 0
+  return f => s.get(f) ?? 'unknown'
+}
+var askAbsPathRe = /^(?:[\\/]|[A-Za-z]:[\\/])/
+function askExpandTargetPaths(e, o) {
+  let { path: r, renamedFrom: s, isTurnFile: n } = e
+  if (n && askAbsPathRe.test(r)) return [r]
+  let a = s === null ? [r] : [r, s]
+  return [
+    ...(n ? [r] : []),
+    ...o.flatMap(f => a.map(m => `${f.replace(/[\\/]$/, '')}/${m}`)),
+  ]
+}
+async function askEvaluateTarget(e, o, r) {
+  if (r === null) return 'unsure'
+  let s = askExpandTargetPaths(o, r),
+    [n, a] = await Promise.all([
+      askCheckReadDecisions(e, s),
+      askWithTimeout(e, Promise.all(s.map(l => askPathSafe(e, l))), [!1]),
+    ]),
+    f = s.map(n)
+  if (f.includes('denied')) return 'denied'
+  return f.every(l => l === 'open') && !a.includes(!1) ? null : 'unsure'
+}
+var askNormSlash = e =>
+  (/^[A-Za-z]:\\/.test(e) ? e.replaceAll('\\', '/') : e).replace(/\/$/, '')
+function askPickBaseRoot(e, o, r) {
+  let s = askNormSlash(r),
+    n = `${askNormSlash(e)}/`.startsWith(`${s}/`),
+    a = o ?? (n ? r : e)
+  return askNormSlash(a) === s ? r : a
+}
+function askAncestorsToRoot(e, o) {
+  let n = (/^[A-Za-z]:\\|^\\\\/.test(e) ? e.replaceAll('\\', '/') : e)
+      .replace(/\/$/, '')
+      .split('/'),
+    f = n.map((l, y) => n.slice(0, n.length - y)).map(l => l.join('/') || '/'),
+    m = f.indexOf(o)
+  return [o, ...(m === -1 ? f : f.slice(0, m))]
+}
 function ym(e) {
   let o = null,
     r = null,
@@ -2269,6 +2405,8 @@ function ym(e) {
     x = null,
     d = null,
     O = null,
+    askInFlight = null,
+    pendingAsk = null,
     _ = null,
     P = !1,
     y = !1,
@@ -2279,6 +2417,7 @@ function ym(e) {
     B = new Set(),
     N = { toplevel: '', headKey: '' },
     F = { cwd: '', isEmpty: !1, epoch: 0 },
+    knownVcsRoots = new Map(),
     c = dn,
     j = new Map(),
     pt = new Set(),
@@ -2642,21 +2781,80 @@ function ym(e) {
       w(p)
     },
     toggleAsk: m => {
+      if (Q(c)) return
       if (O?.path === m) {
+        pendingAsk = null
         ct(p)
         w(p)
         return
       }
-      Yn(p, m)
+      if (pendingAsk?.path === m) {
+        pendingAsk = null
+        return
+      }
+      askInFlight = armAskAsync(p, m).catch(() => {
+        return
+      })
     },
   })
-  function Yn(p, m) {
-    O = cs(
-      m,
-      Q(c)?.files.find(g => g.path === m)?.hunks ??
-        c.bodies.get(m)?.hunks ??
-        [],
+  async function resolveAskRoots(p) {
+    let m = await askWithTimeout(
+      p,
+      typeof p.cwd === 'function' ? p.cwd() : Promise.resolve(F.cwd),
+      null,
     )
+    if (m === null) return null
+    let g = c.data?.repository.toplevel ?? m
+    if (m !== g && !knownVcsRoots.has(m)) {
+      if (typeof p.detect === 'function') {
+        let u = await askWithTimeout(
+          p,
+          p.detect({ path: m }).catch(() => 'refused'),
+          void 0,
+        )
+        if (u === void 0) return null
+        if (u === 'refused') return askAncestorsToRoot(m, g)
+        knownVcsRoots.set(m, u?.root ?? null)
+      } else {
+        knownVcsRoots.set(m, null)
+      }
+    }
+    let T = m === g ? m : (knownVcsRoots.get(m) ?? null)
+    return [...new Set([g, askPickBaseRoot(m, T, g)])]
+  }
+  function reportAskRefused(p, m, g) {
+    if (O?.path === m) ct(p)
+    let u = askRefusedStatus(L(m), g),
+      T = O && L(O.path)
+    p.status(T ? `${u}; ${T} still rides your next prompt` : u)
+    w(p)
+    if (g === 'denied') Le(p)
+  }
+  let checkAskTarget = (p, m) =>
+    resolveAskRoots(p)
+      .then(g => askEvaluateTarget(p, m, g))
+      .catch(() => 'unsure')
+  async function recheckArmedAsk(p) {
+    let m = O,
+      g = m && (await checkAskTarget(p, m))
+    if (m && g && O === m && _ !== m) reportAskRefused(p, m.path, g)
+  }
+  async function armAskAsync(p, m) {
+    let g = { path: m }
+    pendingAsk = g
+    let u = c.data?.files.find(H => H.path === m),
+      T = u
+        ? { path: u.path, renamedFrom: u.renamedFrom, isTurnFile: !1 }
+        : null,
+      D = cs(m, c.bodies.get(m)?.hunks ?? []),
+      M = T ? await checkAskTarget(p, T) : 'unsure'
+    if (g !== pendingAsk) return
+    pendingAsk = null
+    if (M || !T) {
+      reportAskRefused(p, m, M ?? 'unsure')
+      return
+    }
+    O = { ...D, ...T }
     c = { ...c, armedPath: m }
     p.status(
       `${L(m)} rides your next prompt (press ` + 'asked \u2713 to drop it)',
@@ -2671,13 +2869,20 @@ function ym(e) {
   }
   async function Vn(p, m) {
     n = (await qr(p)) ?? (await p.now())
-    F.cwd = m
+    let g =
+      typeof p.detect === 'function'
+        ? await p.detect({ path: m }).catch(() => {
+            return
+          })
+        : void 0
+    F.cwd = g?.vcs === 'git' ? g.root : m
+    if (g !== void 0) knownVcsRoots.set(m, g?.root ?? null)
     try {
       await p.registerCommand(Xo)
       o = p
-    } catch (g) {
-      let u = Ft(g)
-      if (!js.test(u)) p.uiLog(qs(L(u)))
+    } catch (u) {
+      let T = Ft(u)
+      if (!js.test(T)) p.uiLog(qs(L(T)))
     }
   }
   e('session.start', async (p, m, g) => {
@@ -2688,6 +2893,24 @@ function ym(e) {
         every: (u, T) => p.clock.every(u, T),
         run: (u, T) => p.process.run(u, T),
         stat: u => p.fs.stat(u),
+        resolve: u => p.fs.stat(u, { resolve: !0 }),
+        checkRead:
+          typeof p.tool?.check === 'function'
+            ? (u, T) =>
+                p.tool.check({
+                  tool: u,
+                  input:
+                    u === 'Read' ? { file_path: T } : { pattern: 'x', path: T },
+                })
+            : null,
+        cwd: () =>
+          typeof p.session?.cwd === 'function'
+            ? p.session.cwd()
+            : Promise.resolve(F.cwd),
+        detect:
+          typeof p.vcs?.detect === 'function'
+            ? async u => p.vcs.detect(u)
+            : null,
         listDir: u => p.fs.list(u),
         readFile: u => p.fs.read(u),
         storeGet: u => p.store.get(u),
@@ -2914,6 +3137,8 @@ function ym(e) {
     }
   })
   e('prompt.submit', async (p, m, g) => {
+    await askInFlight
+    if (o && O && _ !== O) await recheckArmedAsk(o)
     let u = O
     if (!o || !u || _ === u) return g(m)
     let T = m.context ?? [],
@@ -2946,6 +3171,7 @@ function ym(e) {
 }
 const diffModule = {
   ASK_CUT_NOTE: gt,
+  ASK_REFUSED_STATUS: askRefusedStatus,
   AUTO_OPEN_MIN_COLUMNS: $t,
   BASE_OUTCOMES: Hn,
   BODY_BUDGET: yn,

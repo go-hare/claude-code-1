@@ -1623,6 +1623,7 @@ export const BashTool = Object.assign(
                   agentWorktree: toolUseContext.agentWorktree,
                   keepInSandboxSinceCheck,
                   immediateProgress: (toolUseContext as { immediateProgress?: boolean }).immediateProgress === true,
+                  ignoreStdin: (toolUseContext as { ignoreStdin?: boolean }).ignoreStdin === true,
                 });
 
                 // Official 2.1.331 `Sle` / `xhs` / `tZt` — track foreground sleep/wait
@@ -1893,6 +1894,7 @@ async function* runShellCommand({
   agentWorktree,
   keepInSandboxSinceCheck,
   immediateProgress,
+  ignoreStdin,
 }: {
   input: BashToolInput;
   abortController: AbortController;
@@ -1914,6 +1916,8 @@ async function* runShellCommand({
   keepInSandboxSinceCheck?: boolean;
   /** Official 2.1.326 #195: skip the 2s initial delay for `!` shell mode. */
   immediateProgress?: boolean;
+  /** Official 2.1.333 (#205): close stdin for `!` commands in cloud/headless sessions. */
+  ignoreStdin?: boolean;
 }): AsyncGenerator<
   {
     type: 'progress';
@@ -1999,6 +2003,8 @@ async function* runShellCommand({
     agentWorktree,
     // densable 2.1.233 #3 useToolMemoryCgroup:!0
     useToolMemoryCgroup: true,
+    // Official 2.1.333 (#205): close stdin for `!` commands in cloud/headless sessions.
+    ...(ignoreStdin ? { stdin: 'ignore' as const } : {}),
   });
 
   // Start the command execution

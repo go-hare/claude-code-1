@@ -81,6 +81,28 @@ function makeUnparsedToolInput(raw: string): Record<string, unknown> {
   }
 }
 
+/**
+ * Gold 334 (#435, `chunk-gd6s5pqh.js`): ensure any tool_use `input` sent back
+ * to the API is a plain object. When Claude emits a non-object tool input
+ * (e.g. array, string, number, boolean, null), wrapping it under
+ * `UNPARSED_TOOL_INPUT_KEY` prevents every subsequent API turn from failing
+ * with HTTP 400.
+ */
+export function wrapNonObjectToolInputForAPI(
+  input: unknown,
+): Record<string, unknown> {
+  if (typeof input === 'object' && input !== null && !Array.isArray(input)) {
+    return input as Record<string, unknown>
+  }
+  let raw = ''
+  try {
+    raw = JSON.stringify(input) ?? ''
+  } catch {
+    raw = String(input)
+  }
+  return makeUnparsedToolInput(raw)
+}
+
 export function normalizeContentFromAPI(
   contentBlocks: BetaMessage['content'],
   tools: Tools,

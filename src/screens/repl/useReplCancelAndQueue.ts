@@ -80,6 +80,27 @@ const proactiveModule =
 const LOCAL_JSX_CLOSE_CANCEL_GRACE_MS = 500
 
 /**
+ * Official 2.1.333 (#219): determine whether `onCancel` must wait for an
+ * in-flight local turn to wind down and emit its interrupted `tool_result`
+ * before releasing `queryGuard` to send queued messages.
+ *
+ * Checking `isQueryRunning` even after `setAbortController(null)` ensures a
+ * repeat Esc while a tool is still unwinding never calls `queryGuard.forceEnd()`
+ * prematurely and never lets a queued prompt run without the tool's result.
+ */
+export function shouldWaitForLocalTurnStop(opts: {
+  hasAbortController: boolean
+  isRemoteMode: boolean
+  isQueryRunning: boolean
+  isStopWaitTimerActive: boolean
+}): boolean {
+  if (opts.isRemoteMode || !opts.isQueryRunning) {
+    return false
+  }
+  return opts.hasAbortController || opts.isStopWaitTimerActive
+}
+
+/**
  * Manages cancellation (`onCancel` + stop-wait forceEnd timer), queue pop on
  * cancel, `executeQueuedInput`, `useQueueProcessor`, and `handleIncomingPrompt`.
  */
@@ -350,31 +371,35 @@ export function useReplCancelAndQueue(params: {
 
     abortInFlightCompaction()
     getIdleCompactionRunner().clear()
-    const hasLocalRunningTurn = Boolean(
-      currentAc && !activeRemote.isRemoteMode && queryGuard.isRunning,
-    )
+    const hasLocalRunningTurn = shouldWaitForLocalTurnStop({
+      hasAbortController: Boolean(currentAc),
+      isRemoteMode: activeRemote.isRemoteMode,
+      isQueryRunning: queryGuard.isRunning,
+      isStopWaitTimerActive: cancelForceEndTimerRef.current !== null,
+    })
     if (hasLocalRunningTurn) {
-      const cancelGeneration = queryGuard.generation
-      clearCancelForceEndTimer()
-      cancelForceEndTimerRef.current = setTimeout(() => {
-        cancelForceEndTimerRef.current = null
-        if (
-          queryGuard.isRunning &&
-          queryGuard.generation === cancelGeneration
-        ) {
-          logForDebugging(
-            '[onCancel] stop-wait timeout reached; forcing queryGuard end',
-          )
-          queryGuard.forceEnd()
-          setMainLoopBusy(
-            Boolean(userInputOnProcessing) ||
-              messageQueue.getMainThreadLength() > 0,
-          )
-          sendBridgeResultRef.current()
-          void mrOnTurnComplete(messagesRef.current, true)
-        }
-      }, 10_000)
-      cancelForceEndTimerRef.current.unref?.()
+      if (cancelForceEndTimerRef.current === null) {
+        const cancelGeneration = queryGuard.generation
+        cancelForceEndTimerRef.current = setTimeout(() => {
+          cancelForceEndTimerRef.current = null
+          if (
+            queryGuard.isRunning &&
+            queryGuard.generation === cancelGeneration
+          ) {
+            logForDebugging(
+              '[onCancel] stop-wait timeout reached; forcing queryGuard end',
+            )
+            queryGuard.forceEnd()
+            setMainLoopBusy(
+              Boolean(userInputOnProcessing) ||
+                messageQueue.getMainThreadLength() > 0,
+            )
+            sendBridgeResultRef.current()
+            void mrOnTurnComplete(messagesRef.current, true)
+          }
+        }, 10_000)
+        cancelForceEndTimerRef.current.unref?.()
+      }
     } else {
       clearCancelForceEndTimer()
       queryGuard.forceEnd()

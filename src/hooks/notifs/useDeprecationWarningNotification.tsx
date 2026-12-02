@@ -19,6 +19,7 @@ export function useDeprecationWarningNotification(model: string): void {
         text: deprecationWarning,
         color: 'warning',
         priority: 'high',
+        wrap: true,
       });
     }
 

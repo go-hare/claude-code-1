@@ -54,33 +54,114 @@ export async function openPath(path: string): Promise<boolean> {
   }
 }
 
-export async function openBrowser(url: string): Promise<boolean> {
-  try {
-    // Parse and validate the URL
-    validateUrl(url)
+export type BrowserOpenResult =
+  | { ok: true }
+  | {
+      ok: false
+      reason:
+        | 'invalid_url'
+        | 'no_display'
+        | 'timeout'
+        | 'opener_missing'
+        | 'spawn_error'
+        | 'nonzero_exit'
+        | 'unknown'
+      detail?: string
+    }
 
+/** Gold 334 `Psn` (#298, `chunk-pmxqqey7.js`): a foreground browser still running at timeout is not a failure. */
+export function isBrowserOpenFailure(result: BrowserOpenResult): boolean {
+  return !result.ok && result.reason !== 'timeout'
+}
+
+function classifyBrowserExecResult(result: {
+  code: number
+  stderr?: string
+  error?: string
+  timedOut?: boolean
+}): BrowserOpenResult {
+  if (result.code === 0) return { ok: true }
+  const err = result.error ?? ''
+  const detail =
+    result.stderr || err.replace(/: .*/, '') || `exit ${result.code}`
+  if (result.timedOut === true) {
+    return { ok: false, reason: 'timeout', detail }
+  }
+  if (result.code === 127 || err.includes('ENOENT')) {
+    return { ok: false, reason: 'opener_missing', detail }
+  }
+  if (err.includes('EACCES') || err.includes('EPERM')) {
+    return { ok: false, reason: 'spawn_error', detail }
+  }
+  if (result.code > 0) {
+    return { ok: false, reason: 'nonzero_exit', detail }
+  }
+  return { ok: false, reason: 'unknown', detail }
+}
+
+/**
+ * Gold 334 `E$e` / `h` (#298, `chunk-pmxqqey7.js`): spawns `$BROWSER` or the
+ * OS opener with `leftRunning: true` so a foreground `$BROWSER` is unref'd and
+ * never killed after 10 minutes or when Claude Code exits.
+ */
+export async function openBrowserDetailed(
+  url: string,
+  options?: { timeout?: number },
+): Promise<BrowserOpenResult> {
+  try {
+    validateUrl(url)
+  } catch (err) {
+    return {
+      ok: false,
+      reason: 'invalid_url',
+      detail: err instanceof Error ? err.message : String(err),
+    }
+  }
+  try {
     const browserEnv = process.env.BROWSER
     const platform = process.platform
-
+    if (
+      !browserEnv &&
+      getPlatform() === 'linux' &&
+      !process.env.DISPLAY &&
+      !process.env.WAYLAND_DISPLAY
+    ) {
+      return { ok: false, reason: 'no_display' }
+    }
+    const execOpts = {
+      useCwd: true,
+      leftRunning: true,
+      ...(options?.timeout !== undefined ? { timeout: options.timeout } : {}),
+    }
     if (platform === 'win32') {
       if (browserEnv) {
-        // browsers require shell, else they will treat this as a file:/// handle
-        const { code } = await execFileNoThrow(browserEnv, [`"${url}"`])
-        return code === 0
+        return classifyBrowserExecResult(
+          await execFileNoThrow(browserEnv, [`"${url}"`], {
+            ...execOpts,
+            windowsHide: false,
+          }),
+        )
       }
-      const { code } = await execFileNoThrow(
-        'rundll32',
-        ['url,OpenURL', url],
-        {},
+      return classifyBrowserExecResult(
+        await execFileNoThrow('rundll32', ['url,OpenURL', url], {
+          ...execOpts,
+          windowsHide: false,
+        }),
       )
-      return code === 0
-    } else {
-      const command =
-        browserEnv || (platform === 'darwin' ? 'open' : 'xdg-open')
-      const { code } = await execFileNoThrow(command, [url])
-      return code === 0
     }
-  } catch (_) {
-    return false
+    const command = browserEnv || (platform === 'darwin' ? 'open' : 'xdg-open')
+    return classifyBrowserExecResult(
+      await execFileNoThrow(command, [url], execOpts),
+    )
+  } catch (err) {
+    return {
+      ok: false,
+      reason: 'unknown',
+      detail: err instanceof Error ? err.message : String(err),
+    }
   }
+}
+
+export async function openBrowser(url: string): Promise<boolean> {
+  return (await openBrowserDetailed(url)).ok
 }

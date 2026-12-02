@@ -14,6 +14,9 @@ import {
   notifySessionStateChanged,
   keepSessionTurnOpen,
   letSessionTurnClose,
+  decideIdleReportState,
+  setGoalReportedListener,
+  type GoalMetadataSnapshot,
 } from 'src/utils/sessionState.js'
 import { headlessProfilerCheckpoint } from 'src/utils/headlessProfiler.js'
 import { getHooksConfigFromSnapshot } from '../../utils/hooks/hooksConfigSnapshot.js'
@@ -137,6 +140,80 @@ export function isCompactSlashPrompt(value: unknown): boolean {
   return cmdName === 'compact'
 }
 
+/**
+ * Official 2.1.333 (#270 `Yk` in `chunk-jd7trdek.js @285065`): forwards
+ * active/cleared goal metadata onto the SDK stream as
+ * `system/session_metadata` (`metadata: { goal }`) for non-remote transports
+ * (local, SSH, and WSL sessions in Claude Desktop's Code tab).
+ */
+export class LocalGoalMetadataForwarder {
+  private readonly enabled: boolean
+  private readonly emit: (frame: StdoutMessage) => void
+  private readonly readCurrentGoal: () => GoalMetadataSnapshot | null
+  private holdingBeforeTurnBody = false
+  private lastWasNonNull = true
+  private pendingGoal: GoalMetadataSnapshot | null | undefined
+
+  constructor(opts: {
+    isRemoteTransport: boolean
+    emit: (frame: StdoutMessage) => void
+    readCurrentGoal: () => GoalMetadataSnapshot | null
+  }) {
+    this.enabled = !opts.isRemoteTransport
+    this.emit = opts.emit
+    this.readCurrentGoal = opts.readCurrentGoal
+    if (this.enabled) {
+      setGoalReportedListener(goal => {
+        if (this.holdingBeforeTurnBody) {
+          this.pendingGoal = goal
+        } else {
+          this.emitGoal(goal)
+        }
+      })
+    }
+  }
+
+  noteFrame(frame: { type?: string; subtype?: string }): void {
+    if (!this.enabled) return
+    if (frame.type === 'system' && frame.subtype === 'init') {
+      this.holdingBeforeTurnBody = true
+      this.pendingGoal = undefined
+    } else if (
+      this.holdingBeforeTurnBody &&
+      (frame.type === 'assistant' || frame.type === 'result')
+    ) {
+      this.holdingBeforeTurnBody = false
+      const goal =
+        this.pendingGoal !== undefined
+          ? this.pendingGoal
+          : this.readCurrentGoal()
+      if (goal !== null || this.lastWasNonNull) {
+        this.emitGoal(goal)
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.enabled) {
+      setGoalReportedListener(null)
+    }
+  }
+
+  private emitGoal(goal: GoalMetadataSnapshot | null): void {
+    if (!getFeatureValue_CACHED_MAY_BE_STALE('tengu_ticklish_pretzel', true)) {
+      return
+    }
+    this.lastWasNonNull = goal !== null
+    this.emit({
+      type: 'system',
+      subtype: 'session_metadata',
+      metadata: { goal },
+      session_id: getSessionId(),
+      uuid: randomUUID(),
+    } as unknown as StdoutMessage)
+  }
+}
+
 export function createTurnRunner(
   streamCtx: HeadlessStreamingContext,
 ): () => Promise<void> {
@@ -155,11 +232,16 @@ export function createTurnRunner(
     const nextQueued = peek()
     const isCompactTurn =
       nextQueued?.mode === 'prompt' && isCompactSlashPrompt(nextQueued.value)
+    // Official 2.1.332 (#66): background task reports must not clear a standing
+    // `requires_action` ("needs input") status in Claude Desktop.
+    const isBackgroundTaskNotification =
+      nextQueued?.mode === 'task-notification'
     if (isCompactTurn) {
       keepSessionTurnOpen()
     }
     notifySessionStateChanged('running', undefined, {
       keepsTurnScopedMetadata: isCompactTurn,
+      preservePendingAction: isBackgroundTaskNotification,
     })
     streamCtx.idleTimeout.stop()
 
@@ -820,7 +902,10 @@ export function createTurnRunner(
             hasActiveTeammates,
             hasRunningBgTasks,
             hasPendingNotification: false,
-          })
+          }) &&
+          // Official 2.1.332 (#66 `decideIdleReport`): withhold `idle` and
+          // re-assert `requires_action` if a standing prompt still needs input.
+          decideIdleReportState() === 'idle'
         ) {
           notifySessionStateChanged('idle')
         }

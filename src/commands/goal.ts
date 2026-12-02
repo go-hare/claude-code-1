@@ -37,7 +37,19 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
 } from '../services/analytics/index.js'
 import { getBootstrapSession, RootSessionSlot } from '../utils/sessionHost.js'
+import type { GoalMetadataSnapshot } from '../utils/sessionState.js'
 import { firstLineOf, plural } from '../utils/stringUtils.js'
+
+function getSessionStateModule():
+  | typeof import('../utils/sessionState.js')
+  | null {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require('../utils/sessionState.js') as typeof import('../utils/sessionState.js')
+  } catch {
+    return null
+  }
+}
 
 export const MAX_GOAL_CONDITION_LENGTH = 4000
 
@@ -249,6 +261,9 @@ export async function applyGoalClear(
   context.setAppState(prev =>
     prev.activeGoal === undefined ? prev : { ...prev, activeGoal: undefined },
   )
+  // Official 2.1.333 (#270): mirror cleared goal onto session metadata so
+  // Desktop's Code tab updates in local, SSH, and WSL sessions.
+  getSessionStateModule()?.notifySessionMetadataChanged({ goal: null })
   context.setMessages(prev => [
     ...prev,
     createAttachmentMessage({
@@ -290,16 +305,29 @@ export async function applyGoalSet(
   })
   addSessionHook(context.setAppState, sessionId, 'Stop', '', hookCommand)
   const tokensAtStart = getTotalOutputTokens()
+  const setAt = Date.now()
+  const goalSnapshot: GoalMetadataSnapshot = {
+    condition: input,
+    set_at: setAt,
+    iterations: 0,
+    tokens_at_start: tokensAtStart,
+  }
   context.setAppState(prev => ({
     ...prev,
     activeGoal: {
       condition: input,
-      setAt: Date.now(),
+      setAt,
       iterations: 0,
       tokensAtStart,
       origin,
     },
   }))
+  // Official 2.1.333 (#270): publish active goal metadata and mark session
+  // running so Desktop's Code tab does not look idle after `/goal` in local,
+  // SSH, and WSL sessions.
+  const sessionStateMod = getSessionStateModule()
+  sessionStateMod?.notifySessionMetadataChanged({ goal: goalSnapshot })
+  sessionStateMod?.notifySessionStateChanged('running')
   context.setMessages(prev => [
     ...prev,
     createAttachmentMessage({

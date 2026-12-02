@@ -1,5 +1,6 @@
 import { clearAgentDefinitionsCache } from 'src/tools/AgentTool/loadAgentsDir.js'
 import chokidar, { type FSWatcher } from 'chokidar'
+import { watch as fsWatch, type FSWatcher as NodeFSWatcher } from 'fs'
 import * as platformPath from 'path'
 import {
   getAdditionalDirectoriesForClaudeMd,
@@ -109,10 +110,28 @@ type SkillChangeDetectorDeps = {
   dirExists?: (dirPath: string) => Promise<boolean>
 }
 
+type ClosableWatcher = {
+  close(): Promise<void>
+}
+
+const PARENT_WATCH_NULL_THROTTLE_MS = 1000
+
+/**
+ * Official 2.1.333 #222: on Windows, deleting a watched folder leaves an open
+ * fs.watch handle spinning at 100% CPU (emitting EPERM/ENOENT or null rename).
+ */
+export function isWatcherDeletedFolderError(err: unknown): boolean {
+  const code =
+    err && typeof err === 'object' && 'code' in err
+      ? String((err as { code?: unknown }).code)
+      : undefined
+  return code === 'ENOENT' || code === 'EPERM' || code === 'ENOTDIR'
+}
+
 type HostSkillChangeDetectorState = {
   watcher: FSWatcher | null
-  /** Official 2.1.326 #129: parent-directory watcher for not-yet-created `.claude/{skills,commands,agents}` folders. */
-  parentWatcher: FSWatcher | null
+  /** Official 2.1.326 #129 + 2.1.333 #202/#222/#277: shallow name-filtered parent watcher. */
+  parentWatcher: ClosableWatcher | null
   watchedParentDirs: string[]
   reloadTimer: ReturnType<typeof setTimeout> | null
   idleCheckTimer: ReturnType<typeof setInterval> | null
@@ -485,6 +504,19 @@ function createWatcher(
       logForDebugging(`[skills] watcher error: ${errorMessage(err)}`, {
         level: 'warn',
       })
+      // Official 2.1.333 #222: on Windows (or deleted watched dir), close the
+      // broken watcher so an idle session never spins on a full CPU core.
+      if (process.platform === 'win32' || isWatcherDeletedFolderError(err)) {
+        if (state.watcher === w) {
+          state.watcher = null
+          state.watcherHealthy = false
+          for (const dir of state.watchedPaths) {
+            state.missingDirs.set(dir, false)
+          }
+          scheduleMissingDirPoll(state)
+        }
+        void w.close().catch(() => undefined)
+      }
     })
   })
   return w
@@ -733,66 +765,145 @@ async function refreshParentWatcher(
     claudeDir: platformPath.dirname(t),
   }))
 
-  const isRelevantParentEvent = (changedPath: string): boolean => {
-    const resolved = platformPath.resolve(changedPath)
-    return targetPrefixes.some(
-      ({ target, claudeDir }) =>
-        resolved === claudeDir ||
-        resolved === target ||
-        resolved.startsWith(`${target}${platformPath.sep}`),
-    )
+  // Official 2.1.333 #202/#277/#222: NEVER run recursive chokidar depth:2 on
+  // repository parent dirs (causes gigabytes of memory and 100% CPU freeze on
+  // Linux when builds or git commands create/move/remove many files/folders).
+  // Instead attach non-recursive fs.watch per parent dir and O(1)-filter by
+  // exact child basename (e.g. `.claude`, `skills`, `commands`, `agents`).
+  const expectedNamesByParent = new Map<string, Set<string>>()
+  for (const parent of parentDirs) {
+    const names = new Set<string>()
+    for (const { target, claudeDir } of targetPrefixes) {
+      if (platformPath.dirname(claudeDir) === parent) {
+        names.add(platformPath.basename(claudeDir))
+      }
+      if (claudeDir === parent) {
+        names.add(platformPath.basename(target))
+      }
+    }
+    if (names.size > 0) {
+      expectedNamesByParent.set(parent, names)
+    }
   }
 
-  const pw = chokidar.watch(parentDirs, {
-    persistent: true,
-    ignoreInitial: true,
-    depth: 2,
-    ignored: (filePath, stats) => {
-      if (
-        stats &&
-        !stats.isFile() &&
-        !stats.isDirectory() &&
-        !stats.isSymbolicLink()
-      ) {
-        return true
-      }
-      if (filePath.split(/[/\\]/).some(dir => dir === '.git')) return true
-      const resolved = platformPath.resolve(filePath)
-      if (parentDirs.includes(resolved)) return false
-      // Only descend into `.claude` and its skills/commands/agents children
-      const matches = targetPrefixes.some(
-        ({ target, claudeDir }) =>
-          resolved === claudeDir ||
-          resolved === target ||
-          resolved.startsWith(`${target}${platformPath.sep}`),
-      )
-      if (!matches) return true
-      if (stats?.isFile()) return !filePath.endsWith('.md')
-      return false
-    },
-    ignorePermissionErrors: true,
-    usePolling: USE_POLLING,
-    interval,
-    binaryInterval: interval,
-    atomic: true,
-  })
+  const activeWatchers = new Map<string, NodeFSWatcher>()
+  const throttleTimers = new Set<ReturnType<typeof setTimeout>>()
 
-  const onParentActivity = (changedPath: string) => {
-    if (!isRelevantParentEvent(changedPath)) return
+  const triggerDiscovery = (changedPath?: string) => {
     runInStateSession(state, () => {
       void discoverNewlyCreatedSkillDirs(changedPath)
     })
   }
-  pw.on('addDir', onParentActivity)
-  pw.on('add', onParentActivity)
-  pw.on('error', (err: unknown) => {
-    runInStateSession(state, () => {
-      logForDebugging(`[skills] parent watcher error: ${errorMessage(err)}`, {
-        level: 'warn',
+
+  for (const [parentDir, allowedNames] of expectedNamesByParent) {
+    let nullTimer: ReturnType<typeof setTimeout> | null = null
+    let nullPending = false
+    let closed = false
+
+    const closeThisWatcher = () => {
+      if (closed) return
+      closed = true
+      if (nullTimer) {
+        clearTimeout(nullTimer)
+        throttleTimers.delete(nullTimer)
+        nullTimer = null
+      }
+      const existing = activeWatchers.get(parentDir)
+      activeWatchers.delete(parentDir)
+      try {
+        existing?.close()
+      } catch {
+        // Ignore close errors on deleted directory
+      }
+    }
+
+    const triggerNullThrottled = () => {
+      if (nullTimer) {
+        nullPending = true
+        return
+      }
+      triggerDiscovery(parentDir)
+      nullTimer = setTimeout(() => {
+        if (nullTimer) throttleTimers.delete(nullTimer)
+        nullTimer = null
+        if (nullPending && !closed && !state.disposed) {
+          nullPending = false
+          triggerNullThrottled()
+        }
+      }, PARENT_WATCH_NULL_THROTTLE_MS)
+      nullTimer.unref?.()
+      throttleTimers.add(nullTimer)
+    }
+
+    try {
+      const nw = fsWatch(
+        parentDir,
+        { persistent: false },
+        (event, filename) => {
+          if (closed || state.disposed) return
+          if (filename === null) {
+            // Official 2.1.333 #222: on Windows, deleted watched folder can emit
+            // rename + null filename in a spin loop; check existence and close.
+            if (process.platform === 'win32' && event === 'rename') {
+              void getFsImplementation()
+                .stat(parentDir)
+                .then(
+                  s => s.isDirectory(),
+                  () => false,
+                )
+                .then(exists => {
+                  if (!exists) closeThisWatcher()
+                })
+              return
+            }
+            triggerNullThrottled()
+            return
+          }
+          const name =
+            typeof filename === 'string' ? filename : String(filename)
+          if (!allowedNames.has(name)) {
+            return
+          }
+          triggerDiscovery(platformPath.join(parentDir, name))
+        },
+      )
+      nw.unref?.()
+      nw.on('error', (err: unknown) => {
+        runInStateSession(state, () => {
+          logForDebugging(
+            `[skills] parent watcher error on ${parentDir}: ${errorMessage(err)}`,
+            { level: 'warn' },
+          )
+        })
+        if (process.platform === 'win32' || isWatcherDeletedFolderError(err)) {
+          closeThisWatcher()
+        }
       })
-    })
-  })
-  state.parentWatcher = pw
+      activeWatchers.set(parentDir, nw)
+    } catch (err) {
+      logForDebugging(
+        `[skills] cannot watch parent dir ${parentDir}: ${errorMessage(err)}`,
+        { level: 'warn' },
+      )
+    }
+  }
+
+  state.parentWatcher = {
+    async close() {
+      for (const timer of throttleTimers) {
+        clearTimeout(timer)
+      }
+      throttleTimers.clear()
+      for (const nw of activeWatchers.values()) {
+        try {
+          nw.close()
+        } catch {
+          // Ignore close errors
+        }
+      }
+      activeWatchers.clear()
+    },
+  }
 }
 
 /**

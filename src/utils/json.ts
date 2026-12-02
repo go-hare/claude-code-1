@@ -101,7 +101,8 @@ export function safeParseJSONC(json: string | null | undefined): unknown {
  */
 type BunJSONLParseChunk = (
   data: string | Buffer,
-  offset?: number,
+  start?: number,
+  end?: number,
 ) => { values: unknown[]; error: null | Error; read: number; done: boolean }
 
 const bunJSONLParse: BunJSONLParseChunk | false = (() => {
@@ -112,26 +113,101 @@ const bunJSONLParse: BunJSONLParseChunk | false = (() => {
   return jsonl.parseChunk as BunJSONLParseChunk
 })()
 
+function isAsciiBuffer(buf: Buffer): boolean {
+  const b = Buffer as unknown as { isAscii?: (input: Uint8Array) => boolean }
+  if (typeof b.isAscii === 'function') {
+    return b.isAscii(buf)
+  }
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i]! >= 0x80) return false
+  }
+  return true
+}
+
+function isUtf8Buffer(buf: Buffer): boolean {
+  const b = Buffer as unknown as { isUtf8?: (input: Uint8Array) => boolean }
+  if (typeof b.isUtf8 === 'function') {
+    return b.isUtf8(buf)
+  }
+  return true
+}
+
+/**
+ * Gold 334 `M` (`chunk-1gy7tq37.js`): line-by-line / exponentially-widening
+ * Buffer chunk recovery for `Bun.JSONL.parseChunk` without O(N^2) concat.
+ */
+function parseJSONLBunBufferChunked<T>(
+  data: Buffer,
+  parse: BunJSONLParseChunk,
+  out: T[],
+  startOffset: number,
+  stopAt: number = data.length,
+): number {
+  const len = data.length
+  let offset = startOffset
+  let span = 0
+  while (offset < stopAt) {
+    const nl = data.indexOf(0x0a, offset + span)
+    const end = nl === -1 ? len : nl + 1
+    const res = parse(data, offset, end)
+    for (const v of res.values) {
+      out.push(v as T)
+    }
+    if (res.done) {
+      offset = end
+      span = 0
+    } else if (res.error || res.values.length > 0) {
+      const slice = data.subarray(offset, end)
+      const utf8Slice = (
+        isUtf8Buffer(slice) ? slice : Buffer.from(slice.toString('utf8'))
+      ).subarray(0, Math.max(0, res.read - offset))
+      let lfPos = -1
+      do {
+        offset = data.indexOf(0x0a, offset) + 1 || len
+        lfPos = utf8Slice.indexOf(0x0a, lfPos + 1)
+      } while (lfPos !== -1)
+      span = 0
+    } else if (end === len) {
+      return len
+    } else {
+      span = 2 * (end - offset)
+    }
+  }
+  return offset
+}
+
+/**
+ * Gold 334 `ve` (#25, `chunk-1gy7tq37.js`): pushes recovered values in-place
+ * instead of O(N^2) `values = values.concat(...)` when a transcript holds many
+ * damaged lines.
+ */
 function parseJSONLBun<T>(data: string | Buffer): T[] {
   const parse = bunJSONLParse as BunJSONLParseChunk
+  if (typeof data !== 'string' && !isAsciiBuffer(data)) {
+    const out: T[] = []
+    parseJSONLBunBufferChunked(data, parse, out, 0)
+    return out
+  }
   const len = data.length
   const result = parse(data)
   if (!result.error || result.done || result.read >= len) {
     return result.values as T[]
   }
   // Had an error mid-stream — collect what we got and keep going
-  let values = result.values as T[]
+  const values = result.values as T[]
+  if (typeof data !== 'string') {
+    const nextOffset = data.indexOf(0x0a, result.read) + 1 || len
+    parseJSONLBunBufferChunked(data, parse, values, nextOffset)
+    return values
+  }
   let offset = result.read
   while (offset < len) {
-    const newlineIndex =
-      typeof data === 'string'
-        ? data.indexOf('\n', offset)
-        : data.indexOf(0x0a, offset)
+    const newlineIndex = data.indexOf('\n', offset)
     if (newlineIndex === -1) break
     offset = newlineIndex + 1
     const next = parse(data, offset)
-    if (next.values.length > 0) {
-      values = values.concat(next.values as T[])
+    for (const v of next.values) {
+      values.push(v as T)
     }
     if (!next.error || next.done || next.read >= len) break
     offset = next.read

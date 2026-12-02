@@ -24,6 +24,8 @@ import {
   extractTextContent,
 } from './messages.js'
 import { getBootstrapSession, RootSessionSlot } from './sessionHost.js'
+import { getInitialSettings } from './settings/settings.js'
+import { asSystemPrompt } from './systemPromptType.js'
 
 // Pattern to detect "/btw" at start of input (case-insensitive, word boundary)
 const BTW_PATTERN = /^\/btw\b/gi
@@ -200,13 +202,30 @@ ${question}`
     ...promptMessages.map(m => m.uuid),
   ])
 
+  // Official 2.1.333 (#224): ensure read-only side chats (e.g. Desktop WSL
+  // sessions with a custom system prompt) respect `settings.language`.
+  const configuredLanguage = getInitialSettings().language?.trim()
+  const effectiveCacheSafeParams =
+    configuredLanguage &&
+    !cacheSafeParams.systemPrompt.some(p =>
+      p.includes('# Language\nAlways respond in '),
+    )
+      ? {
+          ...cacheSafeParams,
+          systemPrompt: asSystemPrompt([
+            ...cacheSafeParams.systemPrompt,
+            `# Language\nAlways respond in ${configuredLanguage}. Use ${configuredLanguage} for all explanations, comments, and communications with the user. Technical terms and code identifiers should remain in their original form.\nMaintain full orthographic correctness for ${configuredLanguage}, including all required diacritical marks, accents, and special characters. Never substitute accented characters with their ASCII equivalents (e.g., never write "nao" for "não", "fur" for "für", or "loeschen" for "löschen").`,
+          ]),
+        }
+      : cacheSafeParams
+
   try {
     const agentResult = await runForkedAgent({
       promptMessages,
       // Do NOT override thinkingConfig — thinking is part of the API cache key,
       // and diverging from the main thread's config busts the prompt cache.
       // Adaptive thinking on a quick Q&A has negligible overhead.
-      cacheSafeParams,
+      cacheSafeParams: effectiveCacheSafeParams,
       canUseTool: async () => ({
         behavior: 'deny' as const,
         message: 'Side questions cannot use tools',

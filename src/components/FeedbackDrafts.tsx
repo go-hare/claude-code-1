@@ -74,7 +74,61 @@ export function formatFeedbackEnumValue(value: string | undefined): string {
   return value === undefined ? '(none)' : value.replace(/_/g, ' ');
 }
 
-/** densable leftover Dt */
+export type FeedbackSendActionValue = 'later' | 'report' | 'transcript';
+
+export type FeedbackSendActionOption = {
+  label: string;
+  value: FeedbackSendActionValue;
+  description?: string;
+};
+
+/**
+ * Official 2.1.332 #114 (`FeedbackDrafts` review action rows):
+ * Open on "Not now" (`later`), above separate rows to send the report alone
+ * (`report`) or with the transcript (`transcript`, when available).
+ */
+export function buildFeedbackSendOptions(
+  draft: {
+    transcriptAvailable?: boolean;
+    source_session_id?: string;
+    cwd?: string;
+  },
+  currentSessionId?: string,
+): FeedbackSendActionOption[] {
+  const transcriptDescription =
+    draft.source_session_id && currentSessionId && draft.source_session_id !== currentSessionId
+      ? `from ${sanitizeFeedbackField(draft.cwd ?? '', false)} · session ${sanitizeFeedbackField(draft.source_session_id, false)}`
+      : 'sends this conversation to Anthropic';
+  return [
+    { label: 'Not now', value: 'later' },
+    {
+      label: 'Send feedback, report only',
+      value: 'report',
+      description: draft.transcriptAvailable ? undefined : 'The transcript has expired',
+    },
+    ...(draft.transcriptAvailable
+      ? [
+          {
+            label: 'Send feedback with transcript',
+            value: 'transcript' as const,
+            description: transcriptDescription,
+          },
+        ]
+      : []),
+  ];
+}
+
+const ACTIVE_REVIEW_FIELDS: ReviewField[] = [
+  'type',
+  'title',
+  'area',
+  'failure_mode',
+  'task_category',
+  'details',
+  'send',
+];
+
+/** densable leftover Dt (preserved for 2.1.247 tests) */
 export function reviewFieldIds(draft: { transcriptAvailable?: boolean }): ReviewField[] {
   return [
     'type',
@@ -432,7 +486,7 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
   const screenReader = useContext(AccessibilityContext);
   const [mode, setMode] = useState<PanelMode>('list');
   const [selected, setSelected] = useState<FeedbackDraft | null>(null);
-  const [includeTranscript, setIncludeTranscript] = useState(false);
+  const [sendChoiceIndex, setSendChoiceIndex] = useState(0);
   const [fieldIndex, setFieldIndex] = useState(0);
   const [form, setForm] = useState<ReviewForm | null>(null);
   const [cursorOffset, setCursorOffset] = useState<number | null>(null);
@@ -477,7 +531,11 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
   const rowCount = ordered.length + (canWriteNew ? 1 : 0);
   const current = ordered[cursor];
   const requestIdCount = selected ? [...new Set(selected.request_ids)].length : 0;
-  const fields = useMemo(() => (selected ? reviewFieldIds(selected) : []), [selected]);
+  const fields = useMemo(() => (selected ? ACTIVE_REVIEW_FIELDS : []), [selected]);
+  const sendOptions = useMemo(
+    () => (selected ? buildFeedbackSendOptions(selected, sessionId) : []),
+    [selected, sessionId],
+  );
   const field = fields[fieldIndex];
   const editingText = field === 'title' || field === 'area' || field === 'details';
 
@@ -492,12 +550,13 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
   const armLastField = useCallback((nextFields: ReviewField[]) => {
     sendArmedAt.current = Date.now();
     setFieldIndex(nextFields.length - 1);
+    setSendChoiceIndex(0);
   }, []);
 
   const openReview = useCallback(
     (draft: FeedbackDraft) => {
       setSelected(draft);
-      setIncludeTranscript(Boolean(draft.transcriptAvailable));
+      setSendChoiceIndex(0);
       setError(null);
       setForm({
         type: draft.type,
@@ -509,7 +568,7 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
       });
       setCursorOffset(null);
       clearedDetailsAt.current = -Infinity;
-      armLastField(reviewFieldIds(draft));
+      armLastField(ACTIVE_REVIEW_FIELDS);
       discardArmedAt.current = Date.now();
       submitting.current = false;
       setMode('review');
@@ -635,70 +694,59 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
           const length = TASK_CATEGORY_OPTIONS.length;
           return { ...current, taskCategory: TASK_CATEGORY_OPTIONS[(index + delta + length) % length] };
         });
-      } else if (field === 'transcript') {
-        setIncludeTranscript(current => !current);
       }
     },
     [field],
   );
 
-  const sendDraft = useCallback(async () => {
-    if (!selected || submitting.current) return;
-    const now = Date.now();
-    const last = sendArmedAt.current;
-    sendArmedAt.current = Math.max(now, last);
-    if (now - last < FIELD_DEBOUNCE_MS) return;
-    if (form && form.title.trim() === '') {
-      setError('Title is blank. Type a title, or press esc on the field to restore it.');
-      return;
-    }
-    const next = mergedDraft() ?? selected;
-    submitting.current = true;
-    setMode('submitting');
-    setError(null);
-    if (next !== selected) await persistDraft(next);
-    let result: Awaited<ReturnType<typeof submitQueuedFeedbackDraft>>;
-    try {
-      result = await submitQueuedFeedbackDraft({
-        draft: next,
-        includeTranscript: includeTranscript && Boolean(next.transcriptAvailable),
-        currentSessionMessages: messages,
-        signal: abortSignal,
-        storageV5,
-        credentials,
-      });
-    } catch {
-      result = {
-        success: false,
-        error: "Couldn't send feedback. The draft is still queued. Try again later.",
-      };
-    }
-    if (result.success) {
-      setReceiptId(result.feedbackId ?? null);
-      setMode('receipt');
-      void reload();
-    } else {
-      submitting.current = false;
-      setError(result.error ?? null);
-      if (result.payloadTooLarge) {
-        const transcriptField = fields.indexOf('transcript');
-        if (transcriptField >= 0) setFieldIndex(transcriptField);
+  const sendDraft = useCallback(
+    async (withTranscript: boolean) => {
+      if (!selected || submitting.current) return;
+      const now = Date.now();
+      const last = sendArmedAt.current;
+      sendArmedAt.current = Math.max(now, last);
+      if (now - last < FIELD_DEBOUNCE_MS) return;
+      if (form && form.title.trim() === '') {
+        setError('Title is blank. Type a title, or press esc on the field to restore it.');
+        return;
       }
-      setMode('review');
-    }
-  }, [
-    selected,
-    form,
-    includeTranscript,
-    messages,
-    abortSignal,
-    reload,
-    mergedDraft,
-    persistDraft,
-    storageV5,
-    credentials,
-    fields,
-  ]);
+      const next = mergedDraft() ?? selected;
+      submitting.current = true;
+      setMode('submitting');
+      setError(null);
+      if (next !== selected) await persistDraft(next);
+      let result: Awaited<ReturnType<typeof submitQueuedFeedbackDraft>>;
+      try {
+        result = await submitQueuedFeedbackDraft({
+          draft: next,
+          includeTranscript: withTranscript && Boolean(next.transcriptAvailable),
+          currentSessionMessages: messages,
+          signal: abortSignal,
+          storageV5,
+          credentials,
+        });
+      } catch {
+        result = {
+          success: false,
+          error: "Couldn't send feedback. The draft is still queued. Try again later.",
+        };
+      }
+      if (result.success) {
+        setReceiptId(result.feedbackId ?? null);
+        setMode('receipt');
+        void reload();
+      } else {
+        submitting.current = false;
+        setError(result.error ?? null);
+        if (result.payloadTooLarge) {
+          setFieldIndex(fields.length - 1);
+          setSendChoiceIndex(1);
+        }
+        setMode('review');
+      }
+    },
+    [selected, form, messages, abortSignal, reload, mergedDraft, persistDraft, storageV5, credentials, fields],
+  );
 
   const goBack = useCallback(() => {
     if (mode === 'review') {
@@ -764,13 +812,28 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
         }
         return;
       }
-      if (key.upArrow) moveField(-1);
-      else if (key.downArrow) moveField(1);
-      else if (key.leftArrow || key.rightArrow) cycleEnum(key.leftArrow ? -1 : 1);
-      else if (input === ' ' && field === 'transcript') setIncludeTranscript(current => !current);
+      if (key.upArrow) {
+        if (field === 'send') {
+          if (sendChoiceIndex > 0) setSendChoiceIndex(i => i - 1);
+          else moveField(-1);
+        } else {
+          moveField(-1);
+        }
+      } else if (key.downArrow) {
+        if (field === 'send') {
+          setSendChoiceIndex(i => Math.min(sendOptions.length - 1, i + 1));
+        } else {
+          moveField(1);
+        }
+      } else if (key.leftArrow || key.rightArrow) cycleEnum(key.leftArrow ? -1 : 1);
       else if (key.return) {
-        if (field === 'send') void sendDraft();
-        else moveField(1);
+        if (field === 'send') {
+          const choice = sendOptions[sendChoiceIndex];
+          if (!choice || choice.value === 'later') goBack();
+          else void sendDraft(choice.value === 'transcript');
+        } else {
+          moveField(1);
+        }
       } else if (input.toLowerCase() === 'd') void discardDraft(selected);
     }
   });
@@ -788,10 +851,10 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
     ) : mode === 'review' ? (
       <Byline>
         <KeyboardShortcutHint shortcut="up/down" action="move" />
-        {(field === 'type' || field === 'failure_mode' || field === 'task_category' || field === 'transcript') && (
+        {(field === 'type' || field === 'failure_mode' || field === 'task_category') && (
           <KeyboardShortcutHint shortcut="left/right" action="change" />
         )}
-        <KeyboardShortcutHint shortcut="enter" action={field === 'send' ? 'send' : 'next'} />
+        <KeyboardShortcutHint shortcut="enter" action={field === 'send' ? 'confirm' : 'next'} />
         {field === 'details' && (
           <KeyboardShortcutHint shortcut={process.platform === 'darwin' ? 'shift+enter' : 'ctrl+j'} action="new line" />
         )}
@@ -911,31 +974,6 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
             onPrev={() => moveField(-1)}
             onExit={goBack}
           />
-          {selected.transcriptAvailable ? (
-            <Box flexDirection="column">
-              <Box>
-                <FocusTick isFocused={field === 'transcript'} />
-                <Text>Send transcript: </Text>
-                <EnumValue value={includeTranscript ? 'yes' : 'no'} isFocused={field === 'transcript'} />
-                <Text dimColor> · {includeTranscript ? 'sends this conversation to Anthropic' : 'report only'}</Text>
-              </Box>
-              {selected.source_session_id !== sessionId && (
-                <Box marginLeft={4}>
-                  <Text dimColor wrap="wrap">
-                    from {sanitizeFeedbackField(selected.cwd, false)} · session{' '}
-                    {sanitizeFeedbackField(selected.source_session_id, false)}
-                  </Text>
-                </Box>
-              )}
-            </Box>
-          ) : (
-            <Box>
-              <FocusTick isFocused={false} />
-              <Text>
-                Send transcript: <Text dimColor>expired (report only)</Text>
-              </Text>
-            </Box>
-          )}
           <Box marginTop={1}>
             <FocusTick isFocused={false} />
             <Text dimColor wrap="wrap">
@@ -971,13 +1009,31 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
             </Box>
           )}
           <Box marginTop={1}>
-            <FocusTick isFocused={field === 'send'} />
-            <Text bold={field === 'send'}>Send feedback</Text>
-          </Box>
-          <Box marginTop={1}>
             <Text dimColor wrap="wrap">
               {REVIEW_PRIVACY_FOOTER}
             </Text>
+          </Box>
+          <Box flexDirection="column" marginTop={1}>
+            {sendOptions.map((option, idx) => {
+              const focused = field === 'send' && idx === sendChoiceIndex;
+              return (
+                <Box key={option.value} flexDirection="column">
+                  <Box>
+                    <FocusTick isFocused={focused} />
+                    <Text bold={focused} color={focused ? 'suggestion' : undefined}>
+                      {option.label}
+                    </Text>
+                  </Box>
+                  {option.description && (
+                    <Box marginLeft={2}>
+                      <Text dimColor wrap="wrap">
+                        {option.description}
+                      </Text>
+                    </Box>
+                  )}
+                </Box>
+              );
+            })}
           </Box>
         </Box>
       )}

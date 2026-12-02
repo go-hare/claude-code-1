@@ -9,8 +9,10 @@ import { restrictedAttachmentOutsideMessage } from '../restricted.js'
 import { stat, readdir } from 'fs/promises'
 import { isENOENT } from '../errors.js'
 import { walkPermissionPaths, getFsImplementation } from '../fsOperations.js'
-import { relative, parse } from 'path'
+import { relative, parse, normalize } from 'path'
 import { getCwd } from 'src/utils/cwd.js'
+import { getOriginalCwd } from 'src/bootstrap/state.js'
+import { getCurrentWorktreeSession } from '../worktree/constantsAndState.js'
 import {
   type FileStateCache,
   cacheKeys,
@@ -84,9 +86,174 @@ export function processDisabledFileMentions(input: string): Attachment[] {
   ]
 }
 
+/**
+ * Official 2.1.332 #48 (`wue`): binary/media extensions that should not be
+ * reported as oversized text files when their first 2,000 lines exceed the
+ * read limit.
+ */
+const BINARY_ATTACHMENT_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.bmp',
+  '.ico',
+  '.webp',
+  '.tiff',
+  '.tif',
+  '.heic',
+  '.heif',
+  '.avif',
+  '.psd',
+  '.ai',
+  '.eps',
+  '.mp4',
+  '.mov',
+  '.avi',
+  '.mkv',
+  '.webm',
+  '.wmv',
+  '.flv',
+  '.m4v',
+  '.mpeg',
+  '.mpg',
+  '.mp3',
+  '.wav',
+  '.ogg',
+  '.flac',
+  '.aac',
+  '.m4a',
+  '.wma',
+  '.aiff',
+  '.opus',
+  '.zip',
+  '.tar',
+  '.gz',
+  '.bz2',
+  '.7z',
+  '.rar',
+  '.xz',
+  '.z',
+  '.tgz',
+  '.iso',
+  '.zst',
+  '.lz4',
+  '.whl',
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.bin',
+  '.o',
+  '.a',
+  '.obj',
+  '.lib',
+  '.app',
+  '.msi',
+  '.deb',
+  '.rpm',
+  '.dmg',
+  '.apk',
+  '.pdf',
+  '.doc',
+  '.docx',
+  '.docm',
+  '.dotx',
+  '.dotm',
+  '.xls',
+  '.xlsx',
+  '.xlsm',
+  '.xlsb',
+  '.xltx',
+  '.xltm',
+  '.ppt',
+  '.pptx',
+  '.pptm',
+  '.ppsx',
+  '.ppsm',
+  '.potx',
+  '.potm',
+  '.odt',
+  '.ods',
+  '.odp',
+  '.numbers',
+  '.epub',
+  '.ttf',
+  '.otf',
+  '.woff',
+  '.woff2',
+  '.eot',
+  '.pyc',
+  '.pyo',
+  '.class',
+  '.jar',
+  '.war',
+  '.ear',
+  '.node',
+  '.wasm',
+  '.rlib',
+  '.sqlite',
+  '.sqlite3',
+  '.db',
+  '.mdb',
+  '.idx',
+  '.parquet',
+  '.feather',
+  '.npy',
+  '.npz',
+  '.pickle',
+  '.sketch',
+  '.fig',
+  '.xd',
+  '.blend',
+  '.3ds',
+  '.max',
+  '.swf',
+  '.fla',
+  '.lockb',
+  '.dat',
+  '.data',
+])
+
+function isBinaryOrNotebookAttachmentPath(filePath: string): boolean {
+  const ext = parse(filePath).ext.toLowerCase()
+  return ext === '.ipynb' || BINARY_ATTACHMENT_EXTENSIONS.has(ext)
+}
+
+/**
+ * Official 2.1.333 #228 (`rn` in `getAttachments` / `R7o`):
+ * In Claude Desktop's Code tab (outside a worktree/remote session) and in VS Code,
+ * relative `@`-mentions resolve against `getOriginalCwd()` rather than the
+ * post-`cd` shell `getCwd()`.
+ */
+const CLAUDE_DESKTOP_ENTRYPOINTS = new Set([
+  'claude-desktop',
+  'claude-desktop-3p',
+  'local-agent',
+])
+
+export function resolveAtMentionBaseDir(
+  toolUseContext: Pick<ToolUseContext, 'agentId'>,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (toolUseContext.agentId) return undefined
+  const isVsCode =
+    env.CLAUDE_CODE_ENTRYPOINT === 'claude-vscode' && !env.CLAUDECODE
+  const isDesktopCodeTab =
+    env.CLAUDE_CODE_ENTRYPOINT !== undefined &&
+    CLAUDE_DESKTOP_ENTRYPOINTS.has(env.CLAUDE_CODE_ENTRYPOINT) &&
+    !env.CLAUDE_CODE_REMOTE_SESSION_ID &&
+    getCurrentWorktreeSession() === null
+  if (isVsCode || isDesktopCodeTab) {
+    return getOriginalCwd() || undefined
+  }
+  return undefined
+}
+
 export async function processAtMentionedFiles(
   input: string,
   toolUseContext: ToolUseContext,
+  baseDir?: string,
 ): Promise<Attachment[]> {
   const allFiles = extractAtMentionedFiles(input)
   if (allFiles.length === 0) return []
@@ -98,13 +265,18 @@ export async function processAtMentionedFiles(
     })
   }
   const files = allFiles.slice(0, MAX_AT_MENTION_FILES)
+  const resolvedBaseDir = baseDir ?? resolveAtMentionBaseDir(toolUseContext)
 
   const appState = toolUseContext.getAppState()
   const results = await Promise.all(
     files.map(async file => {
       try {
         const { filename, lineStart, lineEnd } = parseAtMentionedFileLines(file)
-        const absoluteFilename = expandPath(filename)
+        const effectiveBaseDir =
+          normalize(filename.trim()).split(/[\\/]/)[0] === '..'
+            ? undefined
+            : resolvedBaseDir
+        const absoluteFilename = expandPath(filename, effectiveBaseDir)
 
         if (
           isFileReadDenied(absoluteFilename, appState.toolPermissionContext)
@@ -611,6 +783,7 @@ export async function generateFileAttachment(
       | FileAttachment
       | CompactFileReferenceAttachment
       | AlreadyReadFileAttachment
+      | AtMentionReferenceAttachment
       | null
     > {
       if (mode === 'compact') {
@@ -644,7 +817,34 @@ export async function generateFileAttachment(
           truncated: true,
           displayPath: relative(getCwd(), filename),
         }
-      } catch {
+      } catch (err) {
+        // Official 2.1.332 #48: if even the first 2,000 lines of an @-mentioned
+        // text file with an extension exceed the read limit, tell Claude its size
+        // and how to read it instead of silently dropping it.
+        if (
+          mode === 'at-mention' &&
+          (err instanceof MaxFileReadTokenExceededError ||
+            err instanceof FileTooLargeError) &&
+          parse(filename).ext !== '' &&
+          !isBinaryOrNotebookAttachmentPath(filename)
+        ) {
+          try {
+            const stats = await getFsImplementation().stat(filename)
+            logEvent('tengu_attachment_file_too_large', {
+              size_bytes: stats.size,
+              mode,
+            } as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS)
+            return {
+              type: 'at_mention_reference' as const,
+              mentions: [filename],
+              unread: 'too_large' as const,
+              fileSize: stats.size,
+              displayPath: relative(getCwd(), filename),
+            }
+          } catch {
+            // If stat fails, fall through to error log + null
+          }
+        }
         logEvent(errorEventName, {})
         return null
       }

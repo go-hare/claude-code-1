@@ -1,6 +1,7 @@
-import { diffWordsWithSpace, type StructuredPatchHunk } from 'diff';
+import type { StructuredPatchHunk } from 'diff';
 import * as React from 'react';
 import { useMemo } from 'react';
+import { fastDiffWordsWithSpace } from 'src/utils/diff.js';
 import type { ThemeName } from 'src/utils/theme.js';
 import { Box, NoSelect, Text, stringWidth, useTheme, wrapText } from '@anthropic/ink';
 
@@ -48,6 +49,7 @@ interface DiffLine {
   type: 'add' | 'remove' | 'nochange' | 'note';
   i: number;
   originalCode: string;
+  truncatedChars?: number;
   wordDiff?: boolean; // Flag for word-level diffing
   matchedLine?: DiffLine;
 }
@@ -58,6 +60,7 @@ export interface LineObject {
   i: number;
   type: 'add' | 'remove' | 'nochange' | 'note';
   originalCode: string;
+  truncatedChars?: number;
   wordDiff?: boolean;
   matchedLine?: LineObject;
 }
@@ -69,21 +72,74 @@ interface DiffPart {
   value: string;
 }
 
+type BlockRow = {
+  type: 'add' | 'remove' | 'nochange';
+  gutter: string;
+  code: string | React.ReactNode[];
+};
+
 type Props = {
   patch: StructuredPatchHunk;
   dim: boolean;
   width: number;
+  /** Gold 334 `Q` (#304): render large screen-reader diffs as a single Text block. */
+  asSpokenText?: boolean;
+  /** Gold 334 `Q` (#304): batch consecutive same-type rows into grouped blocks. */
+  inBlocks?: boolean;
 };
 
 // Threshold for when we show a full-line diff instead of word-level diffing
 const CHANGE_THRESHOLD = 0.4;
+/** Gold 334 `ze = 200` (#304): max rows per grouped block. */
+const BLOCK_MAX_ROWS = 200;
+/** Gold 334 `Dnt = 2000` (#304): cap per-line fallback rendering length. */
+const MAX_DISPLAY_LINE_CHARS = 2000;
+/** Gold 334 `zHt`: printable chars with predictable single-row wrapping in block mode. */
+const BLOCK_SAFE_CHARS_RE =
+  /^[\x20-\x7e\xa1-\xac\xae-\u024f\u0391-\u03a1\u03a3-\u03c9\u0400-\u045f\u2010-\u2027\u2190-\u21ff\u2500-\u259f\u3000-\u3029\u3041-\u3096\u309b-\u30ff\u4e00-\u9fff\uac00-\ud7a3\uff01-\uff9d]*$/;
 
-export function StructuredDiffFallback({ patch, dim, width }: Props): React.ReactNode {
+function truncateDiffLine(rawLine: string, startOffset = 1): { code: string; truncatedChars: number } {
+  const len = rawLine.length - startOffset;
+  if (len <= MAX_DISPLAY_LINE_CHARS) {
+    return { code: rawLine.slice(startOffset), truncatedChars: 0 };
+  }
+  const sliced = rawLine.slice(startOffset, startOffset + MAX_DISPLAY_LINE_CHARS);
+  return { code: sliced, truncatedChars: len - sliced.length };
+}
+
+function formatTruncatedSuffix(truncatedChars: number): string {
+  return ` \u2026 [+${truncatedChars} chars]`;
+}
+
+function isBlockRow(item: unknown): item is BlockRow {
+  return typeof item === 'object' && item !== null && 'gutter' in item;
+}
+
+function bgColorForType(
+  type: 'add' | 'remove' | 'nochange' | 'note',
+  dim: boolean,
+): 'diffAdded' | 'diffAddedDimmed' | 'diffRemoved' | 'diffRemovedDimmed' | undefined {
+  if (type === 'add') return dim ? 'diffAddedDimmed' : 'diffAdded';
+  if (type === 'remove') return dim ? 'diffRemovedDimmed' : 'diffRemoved';
+  return undefined;
+}
+
+export function StructuredDiffFallback({
+  patch,
+  dim,
+  width,
+  asSpokenText = false,
+  inBlocks = false,
+}: Props): React.ReactNode {
   const [theme] = useTheme();
   const diff = useMemo(
-    () => formatDiff(patch.lines, patch.oldStart, width, dim, theme),
-    [patch.lines, patch.oldStart, width, dim, theme],
+    () => formatDiff(patch.lines, patch.oldStart, width, dim, theme, asSpokenText, inBlocks),
+    [patch.lines, patch.oldStart, width, dim, theme, asSpokenText, inBlocks],
   );
+
+  if (asSpokenText) {
+    return <Text>{diff}</Text>;
+  }
 
   return (
     <Box flexDirection="column" flexGrow={1}>
@@ -96,38 +152,21 @@ export function StructuredDiffFallback({ patch, dim, width }: Props): React.Reac
 
 // Transform lines to line objects with type information
 export function transformLinesToObjects(lines: string[]): LineObject[] {
-  return lines.map(code => {
-    if (code.startsWith('+')) {
-      return {
-        code: code.slice(1),
-        i: 0,
-        type: 'add',
-        originalCode: code.slice(1),
-      };
-    }
-    if (code.startsWith('-')) {
-      return {
-        code: code.slice(1),
-        i: 0,
-        type: 'remove',
-        originalCode: code.slice(1),
-      };
-    }
-    // Official 2.1.326 (#225): "\ No newline at end of file" is a diff note,
-    // not a line of code — do not number it or advance the line counter.
-    if (code.startsWith('\\')) {
-      return {
-        code: code.slice(1),
-        i: 0,
-        type: 'note',
-        originalCode: code.slice(1),
-      };
-    }
+  return lines.map(raw => {
+    const type: LineObject['type'] = raw.startsWith('+')
+      ? 'add'
+      : raw.startsWith('-')
+        ? 'remove'
+        : raw.startsWith('\\')
+          ? 'note'
+          : 'nochange';
+    const { code, truncatedChars } = truncateDiffLine(raw, 1);
     return {
-      code: code.slice(1),
+      code,
       i: 0,
-      type: 'nochange',
-      originalCode: code.slice(1),
+      type,
+      originalCode: code,
+      truncatedChars,
     };
   });
 }
@@ -203,9 +242,12 @@ export function processAdjacentLines(lineObjects: LineObject[]): LineObject[] {
 
         i = j; // Skip all the lines we've processed
       } else {
-        // No matching add lines, just add the current remove line
-        processedLines.push(current);
-        i++;
+        // Gold 334 `Fe` (#304): emit the entire delete-only run at once so
+        // large deletion blocks stay O(N) instead of O(N^2).
+        for (const line of removeLines) {
+          processedLines.push(line);
+        }
+        i += removeLines.length;
       }
     } else {
       // Not a remove line, just add it
@@ -219,11 +261,8 @@ export function processAdjacentLines(lineObjects: LineObject[]): LineObject[] {
 
 // Calculate word-level diffs between two text strings
 export function calculateWordDiffs(oldText: string, newText: string): DiffPart[] {
-  // Use diffWordsWithSpace instead of diffWords to preserve whitespace
-  // This ensures spaces between tokens like > and { are preserved
-  const result = diffWordsWithSpace(oldText, newText, { ignoreCase: false });
-
-  return result;
+  // Gold 334 `qe` (#304/#310): uses fast word-with-space diff (`d8l`)
+  return fastDiffWordsWithSpace(oldText, newText);
 }
 
 // Process word-level diffs with manual wrapping support
@@ -233,7 +272,8 @@ function generateWordDiffElements(
   maxWidth: number,
   dim: boolean,
   overrideTheme?: ThemeName,
-): React.ReactNode[] | null {
+  blockType?: 'add' | 'remove',
+): Array<React.ReactNode | BlockRow> | null {
   const { type, i, wordDiff, matchedLine, originalCode } = item;
 
   if (!wordDiff || !matchedLine) {
@@ -250,7 +290,7 @@ function generateWordDiffElements(
   const changedLength = wordDiffs
     .filter(part => part.added || part.removed)
     .reduce((sum, part) => sum + part.value.length, 0);
-  const changeRatio = changedLength / totalLength;
+  const changeRatio = totalLength > 0 ? changedLength / totalLength : 1;
 
   if (changeRatio > CHANGE_THRESHOLD || dim) {
     return null; // Fall back to standard rendering for major changes
@@ -322,15 +362,30 @@ function generateWordDiffElements(
     wrappedLines.push({ content: currentLine, contentWidth: currentLineWidth });
   }
 
-  // Render each wrapped line as a separate Text element
+  const truncatedSuffix =
+    item.truncatedChars && item.truncatedChars > 0 ? formatTruncatedSuffix(item.truncatedChars) : '';
+  let truncatedLineIdx = -1;
+  const lastWrapped = wrappedLines.at(-1);
+  if (truncatedSuffix && lastWrapped !== undefined) {
+    if (lastWrapped.contentWidth + stringWidth(truncatedSuffix) > availableContentWidth) {
+      wrappedLines.push({ content: [], contentWidth: 0 });
+    }
+    truncatedLineIdx = wrappedLines.length - 1;
+  }
+
+  // Render each wrapped line as a separate Text element or BlockRow
   return wrappedLines.map(({ content, contentWidth }, lineIndex) => {
     const key = `${type}-${i}-${lineIndex}`;
     const lineBgColor =
       type === 'add' ? (dim ? 'diffAddedDimmed' : 'diffAdded') : dim ? 'diffRemovedDimmed' : 'diffRemoved';
     const lineNum = lineIndex === 0 ? i : undefined;
     const lineNumStr = (lineNum !== undefined ? lineNum.toString().padStart(maxWidth) : ' '.repeat(maxWidth)) + ' ';
+    if (blockType) {
+      return { type: blockType, gutter: lineNumStr + diffPrefix, code: content };
+    }
+    const suffix = lineIndex === truncatedLineIdx ? truncatedSuffix : '';
     // Calculate padding to fill the entire terminal width
-    const usedWidth = lineNumStr.length + diffPrefixWidth + contentWidth;
+    const usedWidth = lineNumStr.length + diffPrefixWidth + contentWidth + stringWidth(suffix);
     const padding = Math.max(0, width - usedWidth);
 
     return (
@@ -344,6 +399,7 @@ function generateWordDiffElements(
         </NoSelect>
         <Text color={overrideTheme ? 'text' : undefined} backgroundColor={lineBgColor} dimColor={dim}>
           {content}
+          {suffix ? <Text dimColor>{suffix}</Text> : null}
           {' '.repeat(padding)}
         </Text>
       </Box>
@@ -351,12 +407,14 @@ function generateWordDiffElements(
   });
 }
 
-function formatDiff(
+export function formatDiff(
   lines: string[],
   startingLineNumber: number,
   width: number,
   dim: boolean,
   overrideTheme?: ThemeName,
+  asSpokenText = false,
+  inBlocks = false,
 ): React.ReactNode[] {
   // Ensure width is at least 1 to prevent rendering issues with very narrow terminals
   const safeWidth = Math.max(1, Math.floor(width));
@@ -371,96 +429,182 @@ function formatDiff(
   const ls = numberDiffLines(processedLines, startingLineNumber);
 
   // Find max line number width for alignment
-  const maxLineNumber = Math.max(...ls.map(({ i }) => i), 0);
+  let maxLineNumber = 0;
+  for (const item of ls) {
+    if (item.i > maxLineNumber) maxLineNumber = item.i;
+  }
   const maxWidth = Math.max(maxLineNumber.toString().length + 1, 0);
+  const blockContentWidth = safeWidth - maxWidth - 2;
 
   // Step 4: Render formatting
-  return ls.flatMap((item, itemIndex): React.ReactNode[] => {
-    const { type, code, i, wordDiff, matchedLine } = item;
+  const rawItems: Array<React.ReactNode | BlockRow> = ls.flatMap(
+    (item, itemIndex): Array<React.ReactNode | BlockRow> => {
+      const { type, code, i, wordDiff, matchedLine } = item;
+      const blockType: 'add' | 'remove' | 'nochange' | undefined =
+        inBlocks &&
+        blockContentWidth > 1 &&
+        type !== 'note' &&
+        (item.truncatedChars ?? 0) === 0 &&
+        BLOCK_SAFE_CHARS_RE.test(code) &&
+        BLOCK_SAFE_CHARS_RE.test(item.originalCode)
+          ? type
+          : undefined;
 
-    // Handle word-level diffing for add/remove pairs
-    if (wordDiff && matchedLine) {
-      const wordDiffElements = generateWordDiffElements(item, safeWidth, maxWidth, dim, overrideTheme);
+      // Handle word-level diffing for add/remove pairs (skipped in asSpokenText mode)
+      if (wordDiff && matchedLine && !asSpokenText) {
+        const wordDiffElements = generateWordDiffElements(
+          item,
+          safeWidth,
+          maxWidth,
+          dim,
+          overrideTheme,
+          blockType === 'add' || blockType === 'remove' ? blockType : undefined,
+        );
 
-      // word-diff might refuse (e.g. due to lines being substantially different) in which
-      // case we'll fall through to normal renderin gbelow
-      if (wordDiffElements !== null) {
-        return wordDiffElements;
+        // word-diff might refuse (e.g. due to lines being substantially different) in which
+        // case we'll fall through to normal rendering below
+        if (wordDiffElements !== null) {
+          return wordDiffElements;
+        }
       }
-    }
 
-    // Standard rendering for lines without word diffing or as fallback
-    // Calculate available width accounting for line number + space + diff prefix
-    const diffPrefixWidth = 2; // "  " for unchanged, "+ " or "- " for changes
-    const availableContentWidth = Math.max(1, safeWidth - maxWidth - 1 - diffPrefixWidth); // -1 for space after line number
-    const wrappedText = wrapText(code, availableContentWidth, 'wrap');
-    const wrappedLines = wrappedText.split('\n');
+      // Standard rendering for lines without word diffing or as fallback
+      // Calculate available width accounting for line number + space + diff prefix
+      const diffPrefixWidth = 2; // "  " for unchanged, "+ " or "- " for changes
+      const availableContentWidth = Math.max(1, safeWidth - maxWidth - 1 - diffPrefixWidth); // -1 for space after line number
+      const wrappedText = wrapText(code, availableContentWidth, 'wrap');
+      const wrappedLines = wrappedText.split('\n');
+      const truncatedSuffix =
+        item.truncatedChars && item.truncatedChars > 0 ? formatTruncatedSuffix(item.truncatedChars) : '';
+      let truncatedLineIdx = -1;
+      const lastLine = wrappedLines.at(-1);
+      if (truncatedSuffix && lastLine !== undefined) {
+        if (stringWidth(lastLine) + stringWidth(truncatedSuffix) > availableContentWidth) {
+          wrappedLines.push('');
+        }
+        truncatedLineIdx = wrappedLines.length - 1;
+      }
 
-    return wrappedLines.map((line, lineIndex) => {
-      const key = type === 'note' ? `note-${itemIndex}-${lineIndex}` : `${type}-${i}-${lineIndex}`;
-      const lineNum = lineIndex === 0 && type !== 'note' ? i : undefined;
-      const lineNumStr = (lineNum !== undefined ? lineNum.toString().padStart(maxWidth) : ' '.repeat(maxWidth)) + ' ';
-      const sigil = type === 'add' ? '+' : type === 'remove' ? '-' : type === 'note' ? '\\' : ' ';
-      // Calculate padding to fill the entire terminal width
-      const contentWidth = lineNumStr.length + 1 + stringWidth(line); // lineNum + sigil + code
-      const padding = Math.max(0, safeWidth - contentWidth);
+      return wrappedLines.flatMap((line, lineIndex): Array<React.ReactNode | BlockRow> => {
+        const key = type === 'note' ? `note-${itemIndex}-${lineIndex}` : `${type}-${i}-${lineIndex}`;
+        const lineNum = lineIndex === 0 && type !== 'note' ? i : undefined;
+        const lineNumStr = (lineNum !== undefined ? lineNum.toString().padStart(maxWidth) : ' '.repeat(maxWidth)) + ' ';
+        const sigil = type === 'add' ? '+' : type === 'remove' ? '-' : type === 'note' ? '\\' : ' ';
+        const suffix = lineIndex === truncatedLineIdx ? truncatedSuffix : '';
 
-      const bgColor =
-        type === 'add'
-          ? dim
-            ? 'diffAddedDimmed'
-            : 'diffAdded'
-          : type === 'remove'
-            ? dim
-              ? 'diffRemovedDimmed'
-              : 'diffRemoved'
-            : undefined;
+        if (asSpokenText) {
+          const out: string[] = [
+            `${itemIndex + lineIndex === 0 ? '' : '\n'}${lineNumStr}${sigil}${line ? ` ${line}` : ''}`,
+          ];
+          if (suffix) out.push(` ${suffix}`);
+          return out;
+        }
 
-      // Official 2.1.326 (#219): only force theme `text` foreground when the row
-      // paints an explicit diff background; on transparent context/note rows,
-      // leave foreground undefined so the terminal's own contrasting fg is used
-      // even when the theme and terminal background differ.
-      const rowTextColor = bgColor && overrideTheme ? 'text' : undefined;
+        if (blockType) {
+          return [{ type: blockType, gutter: lineNumStr + sigil, code: line }];
+        }
 
-      // Gutter (line number + sigil) is wrapped in <NoSelect> so fullscreen
-      // text selection yields clean code. bgColor carries across both boxes
-      // so the visual continuity (solid red/green bar) is unchanged.
-      return (
-        <Box key={key} flexDirection="row">
-          {/* densable 2.1.212 #29: flexShrink:0 preserves line numbers + +/- markers */}
-          <NoSelect fromLeftEdge flexShrink={0}>
-            <Text
-              color={rowTextColor}
-              backgroundColor={bgColor}
-              dimColor={dim || type === 'nochange' || type === 'note'}
-            >
-              {lineNumStr}
-              {sigil}
+        // Calculate padding to fill the entire terminal width
+        const contentWidth = lineNumStr.length + 1 + stringWidth(line) + stringWidth(suffix); // lineNum + sigil + code
+        const padding = Math.max(0, safeWidth - contentWidth);
+
+        const bgColor = bgColorForType(type, dim);
+
+        // Official 2.1.326 (#219): only force theme `text` foreground when the row
+        // paints an explicit diff background; on transparent context/note rows,
+        // leave foreground undefined so the terminal's own contrasting fg is used
+        // even when the theme and terminal background differ.
+        const rowTextColor = bgColor && overrideTheme ? 'text' : undefined;
+
+        // Gutter (line number + sigil) is wrapped in <NoSelect> so fullscreen
+        // text selection yields clean code. bgColor carries across both boxes
+        // so the visual continuity (solid red/green bar) is unchanged.
+        return [
+          <Box key={key} flexDirection="row">
+            {/* densable 2.1.212 #29: flexShrink:0 preserves line numbers + +/- markers */}
+            <NoSelect fromLeftEdge flexShrink={0}>
+              <Text
+                color={rowTextColor}
+                backgroundColor={bgColor}
+                dimColor={dim || type === 'nochange' || type === 'note'}
+              >
+                {lineNumStr}
+                {sigil}
+              </Text>
+            </NoSelect>
+            <Text color={rowTextColor} backgroundColor={bgColor} dimColor={dim || type === 'note'}>
+              {line}
+              {suffix ? <Text dimColor>{suffix}</Text> : null}
+              {' '.repeat(padding)}
             </Text>
-          </NoSelect>
-          <Text color={rowTextColor} backgroundColor={bgColor} dimColor={dim || type === 'note'}>
-            {line}
-            {' '.repeat(padding)}
+          </Box>,
+        ];
+      });
+    },
+  );
+
+  if (!inBlocks) {
+    return rawItems as React.ReactNode[];
+  }
+
+  // Gold 334 `Se` (#304): coalesce consecutive same-type BlockRows into chunks
+  // of up to BLOCK_MAX_ROWS (200) to avoid O(N) Box/Yoga tree blowup.
+  const out: React.ReactNode[] = [];
+  let pending: BlockRow[] = [];
+  rawItems.forEach((item, idx) => {
+    if (!isBlockRow(item)) {
+      out.push(item);
+      return;
+    }
+    pending.push(item);
+    const next = rawItems[idx + 1];
+    if (pending.length < BLOCK_MAX_ROWS && isBlockRow(next) && next.type === item.type) {
+      return;
+    }
+    const bgColor = bgColorForType(item.type, dim);
+    const rowTextColor = bgColor && overrideTheme ? 'text' : undefined;
+    const batch = pending;
+    pending = [];
+    out.push(
+      <Box key={`block-${idx}`} flexDirection="row" height={batch.length}>
+        <NoSelect fromLeftEdge flexShrink={0}>
+          <Text
+            color={rowTextColor}
+            backgroundColor={bgColor}
+            dimColor={dim || item.type === 'nochange'}
+            wrap="truncate-end"
+          >
+            {batch.map(r => r.gutter).join('\n')}
+          </Text>
+        </NoSelect>
+        <Box width={blockContentWidth} backgroundColor={bgColor}>
+          <Text color={rowTextColor} backgroundColor={bgColor} dimColor={dim} wrap="truncate-end">
+            {batch.map((r, j) =>
+              typeof r.code === 'string' ? `${j === 0 ? '' : '\n'}${r.code}` : [j === 0 ? '' : '\n', ...r.code],
+            )}
           </Text>
         </Box>
-      );
-    });
+      </Box>,
+    );
   });
+  return out;
 }
 
 export function numberDiffLines(diff: LineObject[], startLine: number): DiffLine[] {
   let i = startLine;
   const result: DiffLine[] = [];
-  const queue = [...diff];
+  // Gold 334 (#304): index cursor avoids O(N^2) Array.shift() on large diffs.
+  let idx = 0;
 
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    const { code, type, originalCode, wordDiff, matchedLine } = current;
-    const line = {
+  while (idx < diff.length) {
+    const current = diff[idx++]!;
+    const { code, type, originalCode, truncatedChars, wordDiff, matchedLine } = current;
+    const line: DiffLine = {
       code,
       type,
       i,
       originalCode,
+      truncatedChars,
       wordDiff,
       matchedLine,
     };
@@ -482,19 +626,18 @@ export function numberDiffLines(diff: LineObject[], startLine: number): DiffLine
       case 'remove': {
         result.push(line);
         let numRemoved = 0;
-        while (queue[0]?.type === 'remove') {
+        while (diff[idx]?.type === 'remove') {
           i++;
-          const current = queue.shift()!;
-          const { code, type, originalCode, wordDiff, matchedLine } = current;
-          const line = {
-            code,
-            type,
+          const next = diff[idx++]!;
+          result.push({
+            code: next.code,
+            type: next.type,
             i,
-            originalCode,
-            wordDiff,
-            matchedLine,
-          };
-          result.push(line);
+            originalCode: next.originalCode,
+            truncatedChars: next.truncatedChars,
+            wordDiff: next.wordDiff,
+            matchedLine: next.matchedLine,
+          });
           numRemoved++;
         }
         i -= numRemoved;

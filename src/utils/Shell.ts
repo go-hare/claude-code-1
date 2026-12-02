@@ -696,6 +696,34 @@ export type ExecOptions = {
    * rest of the session.
    */
   keepsSandboxOn?: boolean
+  /**
+   * Official 2.1.333 #205: explicit stdin disposition (`'ignore'` prevents `!`
+   * commands in cloud/headless sessions from hanging up to 10 min on stdin reads).
+   */
+  stdin?: 'pipe' | 'ignore'
+}
+
+/**
+ * Official 2.1.333 #205: resolve subprocess stdin stdio mode.
+ * Cloud and headless `!` shell commands must use `'ignore'` (EOF) so commands
+ * reading standard input do not hang until the 10-minute timeout.
+ */
+export function resolveShellSpawnStdin(
+  providerStdin: 'pipe' | 'ignore' | undefined,
+  options?: {
+    stdin?: 'pipe' | 'ignore'
+    isHeadlessOrCloud?: boolean
+    env?: NodeJS.ProcessEnv
+  },
+): 'pipe' | 'ignore' {
+  if (options?.stdin !== undefined) return options.stdin
+  if (providerStdin === 'ignore') return 'ignore'
+  const env = options?.env ?? process.env
+  const headlessOrCloud =
+    options?.isHeadlessOrCloud === true ||
+    isEnvTruthy(env.CLAUDE_CODE_REMOTE) ||
+    Boolean(env.CLAUDE_CODE_REMOTE_SESSION_ID || env.CLAUDE_CODE_SESSION_KIND)
+  return headlessOrCloud ? 'ignore' : (providerStdin ?? 'pipe')
 }
 
 /**
@@ -1067,14 +1095,24 @@ export async function exec(
       const useAtomicCgroup =
         typeof Bun !== 'undefined' && cgroupDir !== undefined
 
+      const spawnStdin = resolveShellSpawnStdin(provider.stdin, {
+        stdin: options?.stdin,
+        isHeadlessOrCloud:
+          !process.stdin.isTTY &&
+          (process.env.CLAUDE_CODE_ENTRYPOINT === 'sdk-cli' ||
+            process.env.CLAUDE_CODE_ENTRYPOINT === 'sdk-ts' ||
+            process.env.CLAUDE_CODE_ENTRYPOINT === 'sdk-py'),
+      })
+
       childProcess = spawn(spawnBinary, shellArgs, {
         env: spawnEnv,
         cwd,
-        // densable 2.1.214 #21: PowerShell provider.stdin === 'ignore' so children
-        // waiting on stdin do not hang until tool timeout. Bash keeps 'pipe'.
+        // densable 2.1.214 #21 + 2.1.333 #205: PowerShell and cloud/headless
+        // commands use 'ignore' so children waiting on stdin receive immediate
+        // EOF instead of hanging until the 10-minute tool timeout.
         stdio: usePipeMode
-          ? [provider.stdin ?? 'pipe', 'pipe', 'pipe']
-          : [provider.stdin ?? 'pipe', outputHandle?.fd, outputHandle?.fd],
+          ? [spawnStdin, 'pipe', 'pipe']
+          : [spawnStdin, outputHandle?.fd, outputHandle?.fd],
         // Don't pass the signal - we'll handle termination ourselves with tree-kill
         detached: provider.detached,
         // Prevent visible console window on Windows (no-op on other platforms)

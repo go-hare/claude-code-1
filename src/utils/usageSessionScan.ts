@@ -33,8 +33,16 @@ export const USAGE_TRANSCRIPT_SCAN_HIPAA_REASON =
 
 /** densable `B` / `v`. */
 const SCAN_BATCH = 4
-/** densable `ce` / `te`. */
+/** densable `ce` / `te` / `de`. */
 const MAX_TRANSCRIPT_CHUNK = 4_194_304
+/** Gold 334 `ne` (#85): chunk size for streaming files larger than 256 KiB. */
+const STREAM_LARGE_CHUNK = 262_144
+/** Gold 334 `bjn` default chunk size (#85): 64 KiB. */
+const STREAM_DEFAULT_CHUNK = 65_536
+/** Gold 334 `ve` / `Pe` / `De` (#85): incremental GC hint thresholds during scan. */
+const GC_FIRST_LINES = 1_000
+const GC_INTERVAL_LINES = 8_000
+const GC_MAX_HEAP_BYTES = 134_217_728
 /** densable `Wf`. */
 const V5_SCAN_PAGE_BUDGET = 10_000
 /** densable `ae` / `oe`. */
@@ -399,9 +407,8 @@ function readQuoted(
   const at = indexOf(buf, needle, start, end)
   if (at < 0) return
   const i = at + needle.length
-  let c = i
-  while (c < end && buf[c] !== 34) c++
-  return buf.toString('utf8', i, c)
+  const close = buf.indexOf(CHAR_QUOTE, i)
+  return buf.toString('utf8', i, close < 0 || close > end ? end : close)
 }
 
 /** densable `Cn` — avoid splitting a trailing UTF-8 multibyte sequence. */
@@ -1243,6 +1250,96 @@ function createBatchAggregator(
   }
 }
 
+/**
+ * Gold 334 `bjn` (#85, `chunk-4hb3t9hm.js`): line-by-line async generator over
+ * a file using a pooled reusable Buffer (64 KiB / 256 KiB chunks, growing up
+ * to 4 MiB before spilling) to avoid allocating fresh multi-MB buffers per file.
+ */
+export async function* streamFileLines(
+  filePath: string,
+  chunkSize: number = STREAM_DEFAULT_CHUNK,
+  pool: Buffer[] = [],
+): AsyncGenerator<Buffer, void, unknown> {
+  const fh = await open(filePath, 'r')
+  let buf = pool.pop() ?? Buffer.alloc(chunkSize)
+  let offset = 0
+  let carryLen = 0
+  const overflow: Buffer[] = []
+  try {
+    try {
+      for (;;) {
+        if (buf.length - carryLen < chunkSize / 2) {
+          if (buf.length * 2 > MAX_TRANSCRIPT_CHUNK && carryLen > 0) {
+            overflow.push(Buffer.from(buf.subarray(0, carryLen)))
+            carryLen = 0
+          } else {
+            const grown = Buffer.alloc(Math.max(chunkSize, buf.length * 2))
+            buf.copy(grown, 0, 0, carryLen)
+            buf = grown
+          }
+        }
+        const { bytesRead } = await fh.read(
+          buf,
+          carryLen,
+          Math.min(chunkSize, buf.length - carryLen),
+          offset,
+        )
+        if (bytesRead === 0) break
+        offset += bytesRead
+        const window = buf.subarray(0, carryLen + bytesRead)
+        let lineStart = 0
+        let nl = window.indexOf(10, carryLen)
+        while (nl !== -1) {
+          const slice = window.subarray(lineStart, nl)
+          if (overflow.length > 0) {
+            yield Buffer.concat([...overflow.splice(0), slice])
+          } else {
+            yield slice
+          }
+          lineStart = nl + 1
+          nl = window.indexOf(10, lineStart)
+        }
+        if (lineStart > 0) {
+          buf.copyWithin(0, lineStart, window.length)
+        }
+        carryLen = window.length - lineStart
+      }
+    } finally {
+      await fh.close()
+    }
+    if (overflow.length > 0) {
+      yield Buffer.concat([...overflow, buf.subarray(0, carryLen)])
+    } else if (carryLen > 0) {
+      yield buf.subarray(0, carryLen)
+    }
+  } finally {
+    pool.push(buf)
+  }
+}
+
+/**
+ * Gold 334 `ge` (#85, `chunk-ycype3ky.js`): trigger incremental Bun GC every
+ * N scanned lines while heap stays under 128 MiB to keep peak RSS low.
+ */
+function createIncrementalGcTicker(): () => void {
+  let remaining = GC_FIRST_LINES
+  return () => {
+    if (--remaining === 0) {
+      remaining = GC_INTERVAL_LINES
+      try {
+        if (
+          typeof Bun !== 'undefined' &&
+          process.memoryUsage().heapUsed <= GC_MAX_HEAP_BYTES
+        ) {
+          Bun.gc(false)
+        }
+      } catch {
+        // ignore if GC is unavailable
+      }
+    }
+  }
+}
+
 async function listTranscriptFiles(dir: string): Promise<string[]> {
   let entries
   try {
@@ -1260,8 +1357,8 @@ async function listTranscriptFiles(dir: string): Promise<string[]> {
       subdirs.push(entry.name)
     }
   }
-  for (const name of subdirs) {
-    const nested = await (async () => {
+  const nestedGroups = await Promise.all(
+    subdirs.map(async name => {
       const sub = join(dir, name, 'subagents')
       try {
         return (await readdir(sub, { recursive: true }))
@@ -1271,8 +1368,10 @@ async function listTranscriptFiles(dir: string): Promise<string[]> {
         if (isENOENT(error) || getErrnoCode(error) === 'ENOTDIR') return []
         throw error
       }
-    })()
-    files.push(...nested)
+    }),
+  )
+  for (const nested of nestedGroups) {
+    for (const item of nested) files.push(item)
   }
   return files
 }
@@ -1281,22 +1380,11 @@ function pathIsSubagent(path: string): boolean {
   return basename(dirname(path)) === 'subagents'
 }
 
-function feedLinesFromBuffer(
-  buf: Buffer,
-  onLine: (line: Buffer) => void,
-): void {
-  let i = 0
-  while (i < buf.length) {
-    let j = buf.indexOf(10, i)
-    if (j < 0) j = buf.length
-    if (j > i) onLine(buf.subarray(i, j))
-    i = j + 1
-  }
-}
-
 async function scanJsonlFile(
   path: string,
   cutoff: number,
+  pool: Buffer[] = [],
+  onTick?: () => void,
 ): Promise<{ records: ScanRecord[]; fires: LoopFire[] }> {
   const out = { records: [] as ScanRecord[], fires: [] as LoopFire[] }
   let st
@@ -1313,47 +1401,18 @@ async function scanJsonlFile(
     pathIsSubagent(path),
     path.includes(`${sep}subagents${sep}workflows${sep}`),
   )
-  let fh
+  const chunkSize =
+    st.size > STREAM_LARGE_CHUNK ? STREAM_LARGE_CHUNK : undefined
   try {
-    fh = await open(path, 'r')
+    for await (const line of streamFileLines(path, chunkSize, pool)) {
+      if (line.length > 0) {
+        onLine(line)
+      }
+      onTick?.()
+    }
   } catch (error) {
     if (isENOENT(error) || getErrnoCode(error) === 'ENOTDIR') return out
     throw error
-  }
-  try {
-    const size = st.size
-    if (size <= MAX_TRANSCRIPT_CHUNK) {
-      const buf = Buffer.alloc(size)
-      let bytesRead = 0
-      while (bytesRead < size) {
-        const read = await fh.read(buf, bytesRead, size - bytesRead, bytesRead)
-        if (read.bytesRead === 0) break
-        bytesRead += read.bytesRead
-      }
-      feedLinesFromBuffer(buf.subarray(0, bytesRead), onLine)
-      return out
-    }
-    let offset = 0
-    let carry = Buffer.alloc(0)
-    while (offset < size) {
-      const len = Math.min(MAX_TRANSCRIPT_CHUNK, size - offset)
-      const chunk = Buffer.alloc(len)
-      const { bytesRead } = await fh.read(chunk, 0, len, offset)
-      if (bytesRead === 0) break
-      const data = chunk.subarray(0, bytesRead)
-      const buf = carry.length ? Buffer.concat([carry, data]) : data
-      const lastNl = buf.lastIndexOf(10)
-      if (lastNl >= 0) {
-        feedLinesFromBuffer(buf.subarray(0, lastNl + 1), onLine)
-        carry = Buffer.from(buf.subarray(lastNl + 1))
-      } else {
-        carry = buf
-      }
-      offset += bytesRead
-    }
-    if (carry.length > 0) feedLinesFromBuffer(carry, onLine)
-  } finally {
-    await fh.close()
   }
   return out
 }
@@ -1687,6 +1746,7 @@ async function foldRecentRecordsV5(
     for (const group of groups) entries.push(...group)
   }
   const aggregate = createBatchAggregator(onRecord, onFire)
+  const gcTick = createIncrementalGcTicker()
   for (let i = 0; i < entries.length; i += SCAN_BATCH) {
     const batch = entries.slice(i, i + SCAN_BATCH)
     const results = await Promise.all(
@@ -1697,11 +1757,16 @@ async function foldRecentRecordsV5(
           const isWorkflow =
             typeof entry.key.agentId === 'string' &&
             entry.key.agentId.startsWith('workflows/')
-          await readV5EntryLines(
-            storage,
-            entry,
-            createFileLineConsumer(out, cutoff, isSubagentFile, isWorkflow),
+          const consumer = createFileLineConsumer(
+            out,
+            cutoff,
+            isSubagentFile,
+            isWorkflow,
           )
+          await readV5EntryLines(storage, entry, line => {
+            consumer(line)
+            gcTick()
+          })
         }
         return out
       }),
@@ -1737,9 +1802,10 @@ export async function scanUsageTranscripts(
     await foldRecentRecordsV5(storageV5, weekCutoff, onRecord, onFire)
     return { day: finalizeWindow(day), week: finalizeWindow(week) }
   }
+  const projectsDir = getProjectsDir()
   let projectDirs: string[]
   try {
-    const entries = await readdir(getProjectsDir(), { withFileTypes: true })
+    const entries = await readdir(projectsDir, { withFileTypes: true })
     projectDirs = entries.filter(e => e.isDirectory()).map(e => e.name)
   } catch (error) {
     if (isENOENT(error) || getErrnoCode(error) === 'ENOTDIR') {
@@ -1747,20 +1813,20 @@ export async function scanUsageTranscripts(
     }
     throw error
   }
-  const files: string[] = []
-  for (let i = 0; i < projectDirs.length; i += SCAN_BATCH) {
-    const groups = await Promise.all(
-      projectDirs
-        .slice(i, i + SCAN_BATCH)
-        .map(name => listTranscriptFiles(join(getProjectsDir(), name))),
+  // Gold 334 `Se` (#85): list all project directories in parallel and reuse a
+  // shared streaming Buffer pool + periodic incremental GC across batches.
+  const files = (
+    await Promise.all(
+      projectDirs.map(name => listTranscriptFiles(join(projectsDir, name))),
     )
-    for (const group of groups) files.push(...group)
-  }
+  ).flat()
   const aggregate = createBatchAggregator(onRecord, onFire)
+  const pool: Buffer[] = []
+  const gcTick = createIncrementalGcTicker()
   for (let i = 0; i < files.length; i += SCAN_BATCH) {
     const batch = files.slice(i, i + SCAN_BATCH)
     const results = await Promise.all(
-      batch.map(p => scanJsonlFile(p, weekCutoff)),
+      batch.map(p => scanJsonlFile(p, weekCutoff, pool, gcTick)),
     )
     for (const res of results) aggregate(res)
   }

@@ -38,7 +38,15 @@ export function buildFinalValues(
       }
     }
 
-    if (schema?.type === 'number') {
+    const existing = initialValues?.[fieldKey];
+    if (
+      schema?.type === 'string' &&
+      schema.multiple === true &&
+      Array.isArray(existing) &&
+      value === (String(existing).split(/\r\n|\r|\n/, 1)[0] ?? '').trim()
+    ) {
+      finalValues[fieldKey] = existing;
+    } else if (schema?.type === 'number') {
       const num = Number(value);
       finalValues[fieldKey] = Number.isNaN(num) ? value : num;
     } else if (schema?.type === 'boolean') {

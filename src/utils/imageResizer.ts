@@ -34,6 +34,96 @@ const ERROR_TYPE_TIMEOUT = 6
 const ERROR_TYPE_VIPS = 7
 const ERROR_TYPE_PERMISSION = 8
 
+export const LARGE_IMAGE_PIXEL_THRESHOLD = 32_000_000
+export const LARGE_IMAGE_QUEUE_TIMEOUT_MS = 30_000
+
+const largeImageDecodeQueue: { last: Promise<void> } = {
+  last: Promise.resolve(),
+}
+
+function settleWithTimeout(
+  promise: Promise<unknown>,
+  timeoutMs: number,
+): Promise<void> {
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, timeoutMs)
+    if (typeof timer === 'object' && 'unref' in timer) {
+      timer.unref()
+    }
+    promise.then(
+      () => {
+        clearTimeout(timer)
+        resolve()
+      },
+      () => {
+        clearTimeout(timer)
+        resolve()
+      },
+    )
+  })
+}
+
+/**
+ * Gold 334 `we` (#256, `chunk-71k50qtx.js`): serialize `toBuffer()` decoding for
+ * very large images (`width * height >= 32_000_000` pixels) through a single
+ * FIFO queue (with a 30s timeout guard) so concurrent reads of giant images
+ * never allocate multiple huge uncompressed pixel buffers simultaneously.
+ */
+export function wrapSharpWithLargeImageQueue(
+  sharpFn: SharpFunction,
+  queue: { last: Promise<void> } = largeImageDecodeQueue,
+  pixelThreshold: number = LARGE_IMAGE_PIXEL_THRESHOLD,
+  timeoutMs: number = LARGE_IMAGE_QUEUE_TIMEOUT_MS,
+): SharpFunction {
+  return (input: Buffer) => {
+    const instance = sharpFn(input)
+    const rawToBuffer = instance.toBuffer.bind(instance)
+    const wrapped: SharpInstance = {
+      metadata: () => instance.metadata(),
+      resize: (...args) => {
+        instance.resize(...args)
+        return wrapped
+      },
+      jpeg: (...args) => {
+        instance.jpeg(...args)
+        return wrapped
+      },
+      png: (...args) => {
+        instance.png(...args)
+        return wrapped
+      },
+      webp: (...args) => {
+        instance.webp(...args)
+        return wrapped
+      },
+      toBuffer: async () => {
+        const meta = await instance.metadata()
+        const pixels = (meta.width ?? 0) * (meta.height ?? 0)
+        if (pixels < pixelThreshold) {
+          return rawToBuffer()
+        }
+        const run = queue.last.then(() => rawToBuffer())
+        queue.last = queue.last.then(() =>
+          settleWithTimeout(
+            run.then(
+              () => {},
+              () => {},
+            ),
+            timeoutMs,
+          ),
+        )
+        return run
+      },
+    }
+    return wrapped
+  }
+}
+
+async function getQueuedImageProcessor(): Promise<SharpFunction> {
+  const sharp = await getImageProcessor()
+  return wrapSharpWithLargeImageQueue(sharp)
+}
+
 /**
  * Error thrown when image resizing fails and the image exceeds the API limit.
  */
@@ -325,7 +415,7 @@ export async function compressImageToByteBudget(
   const encode =
     encodeJpeg ??
     (async (quality: number) => {
-      const sharp = await getImageProcessor()
+      const sharp = await getQueuedImageProcessor()
       return sharp(imageBuffer).jpeg({ quality }).toBuffer()
     })
   let smallest = imageBuffer
@@ -376,7 +466,7 @@ export async function maybeResizeAndDownsampleImageBuffer(
     throw new ImageResizeError('Image file is empty (0 bytes)')
   }
   try {
-    const sharp = await getImageProcessor()
+    const sharp = await getQueuedImageProcessor()
     const image = sharp(imageBuffer)
     const metadata = await image.metadata()
 
@@ -730,7 +820,7 @@ export async function compressImageBuffer(
   const normalizedFallback = fallbackFormat === 'jpg' ? 'jpeg' : fallbackFormat
 
   try {
-    const sharp = await getImageProcessor()
+    const sharp = await getQueuedImageProcessor()
     const metadata = await sharp(imageBuffer).metadata()
     const format = metadata.format || normalizedFallback
     const originalSize = imageBuffer.length

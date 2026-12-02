@@ -86,7 +86,9 @@ import {
   subscribeToCommandQueue,
   getCommandsByMaxPriority,
   getCommandQueue,
+  peek,
 } from 'src/utils/messageQueueManager.js'
+import { isPrintQueueableCommand } from 'src/cli/printPromptBatch.js'
 import { setProjectsThreadStateSource } from 'src/utils/processUserInput/projectsThreadState.js'
 import { extractReadFilesFromMessages } from 'src/utils/queryHelpers.js'
 import { getStdoutReaderGoneAt } from 'src/utils/process.js'
@@ -135,10 +137,34 @@ import { registerCleanup } from 'src/utils/cleanupRegistry.js'
 import { getRunningTasks } from '../../utils/task/framework.js'
 import { isBackgroundTask } from '../../tasks/types.js'
 import { initializeStreamingMcpAndPlugins } from './mcpAndPlugins.js'
-import { createTurnRunner } from './turnRunner.js'
+import { createTurnRunner, LocalGoalMetadataForwarder } from './turnRunner.js'
 import { handlePrintHostCommandLifecycle } from './turnDrain.js'
 import { setupUdsInboxLoop, setupKairosCronLoop } from './backgroundLoops.js'
 import { startControlInputLoop } from './controlLoop.js'
+
+/**
+ * Official 2.1.333 (#271): determine whether an idle headless streaming
+ * session should immediately drain pending SDK events and wake `run()` when a
+ * background command or agent finishes while Claude is idle, so Claude
+ * Desktop's Code tab shows the notice without requiring a reload.
+ */
+export function shouldWakeIdleStreamOnQueueUpdate(opts: {
+  running: boolean
+  endSessionRequested?: boolean
+  hostEngineClosed: boolean
+  shuttingDown: boolean
+  hasQueueableCommand: boolean
+}): boolean {
+  if (
+    opts.running ||
+    opts.endSessionRequested ||
+    opts.hostEngineClosed ||
+    opts.shuttingDown
+  ) {
+    return false
+  }
+  return opts.hasQueueableCommand
+}
 
 export function runHeadlessStreaming<
   TState extends HeadlessAppState = AppState,
@@ -971,7 +997,28 @@ export function runHeadlessStreaming<
     })
   })
 
-  // Abort the current operation when a 'now' priority message arrives.
+  // Official 2.1.333 (#270): forward goal metadata onto the SDK stream for
+  // non-remote transports (local, SSH, and WSL sessions in Desktop Code tab).
+  const localGoalForwarder = new LocalGoalMetadataForwarder({
+    isRemoteTransport: structuredIO instanceof RemoteIO,
+    emit: frame => output.enqueue(frame),
+    readCurrentGoal: () => {
+      const g = getAppState().activeGoal
+      return g
+        ? {
+            condition: g.condition,
+            iterations: g.iterations,
+            set_at: g.setAt,
+            tokens_at_start: g.tokensAtStart,
+            ...(g.lastReason ? { last_reason: g.lastReason } : {}),
+          }
+        : null
+    },
+  })
+
+  // Abort the current operation when a 'now' priority message arrives, AND
+  // wake an idle streaming session when a background task/agent finishes
+  // while Claude is idle (Official 2.1.333 #271).
   const unsubscribeCommandQueue = subscribeToCommandQueue(() => {
     if (
       streamCtx.abortController &&
@@ -981,6 +1028,26 @@ export function runHeadlessStreaming<
       streamCtx.printPrewait?.interruptBeforeArm(getCommandQueue())
       streamCtx.abortController.abort('interrupt')
       void streamCtx.hostEngine.interrupt('interrupt')
+      return
+    }
+    if (
+      !streamCtx.running &&
+      !streamCtx.rapidFollowupDrain.endSessionRequested &&
+      !streamCtx.hostEngine.isClosed() &&
+      !streamCtx.shuttingDownForPrint
+    ) {
+      streamCtx.drainPrintSdkEvents()
+      if (
+        shouldWakeIdleStreamOnQueueUpdate({
+          running: streamCtx.running,
+          endSessionRequested: streamCtx.rapidFollowupDrain.endSessionRequested,
+          hostEngineClosed: streamCtx.hostEngine.isClosed(),
+          shuttingDown: streamCtx.shuttingDownForPrint,
+          hasQueueableCommand: peek(isPrintQueueableCommand) !== undefined,
+        })
+      ) {
+        void streamCtx.run()
+      }
     }
   })
 
@@ -990,6 +1057,7 @@ export function runHeadlessStreaming<
     unsubscribeTranscriptMirror?.()
     unsubscribeRapidFollowupPreempt()
     unsubscribeCommandQueue()
+    localGoalForwarder.dispose()
     process.off('SIGINT', sigintHandler)
     process.off('SIGTERM', sigtermHandler)
     unregisterRunStateCleanup()

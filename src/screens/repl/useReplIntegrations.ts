@@ -266,6 +266,10 @@ export function useReplIntegrations(params: {
         handleKeyEvent: () => {},
         resetAnchor: () => {},
         interimRange: null,
+        cancelRecording: () => {},
+        noteStrayKey: () => {},
+        canResumeTap: () => false,
+        finishTapWithTextGone: () => {},
       }
 
   useInboxPoller({

@@ -956,6 +956,70 @@ export function getImageTooLargeErrorMessage(): string {
     ? 'Image was too large. Try resizing the image or using a different approach.'
     : 'Image was too large. Double press esc to go back and try again with a smaller image.'
 }
+
+/**
+ * Gold 334 `_Md` (#311, `chunk-7e5qp57w.js`): structured details returned by
+ * the API when specific image blocks exceed the max side length.
+ */
+export type ImageDimensionsTooLargeDetails = {
+  error_code: 'image_dimensions_too_large'
+  paths: string[]
+  max_side_length_pixels: number
+}
+
+export type ReplacedImagesRecord = {
+  sources: string[]
+  placeholder: string
+}
+
+export function parseImageDimensionsTooLargeError(
+  error: unknown,
+): ImageDimensionsTooLargeDetails | undefined {
+  if (!(error instanceof APIError) || error.status !== 400) return undefined
+  const body = error.error
+  if (typeof body !== 'object' || body === null) return undefined
+  const inner = (body as { error?: unknown }).error
+  if (typeof inner !== 'object' || inner === null) return undefined
+  const details = (inner as { details?: unknown }).details
+  if (typeof details !== 'object' || details === null) return undefined
+  const rec = details as Record<string, unknown>
+  const paths = rec.paths
+  const maxSide = rec.max_side_length_pixels
+  if (
+    rec.error_code !== 'image_dimensions_too_large' ||
+    !Array.isArray(paths) ||
+    paths.length === 0 ||
+    !paths.every((p): p is string => typeof p === 'string') ||
+    typeof maxSide !== 'number'
+  ) {
+    return undefined
+  }
+  return {
+    error_code: 'image_dimensions_too_large',
+    paths,
+    max_side_length_pixels: maxSide,
+  }
+}
+
+/**
+ * Gold 334 `xMe` (#311, `chunk-gd6s5pqh.js`): placeholder text inserted in
+ * place of a rejected image or document block.
+ */
+export function formatRemovedMediaPlaceholder(
+  kind: 'image' | 'document',
+  detail: string,
+): string {
+  const label = kind === 'document' ? 'Document' : 'Image'
+  const stripped = detail
+    .replace(/^.*messages[.[]\d+[\].]+content[.[]\d+[\].]+\S*:?\s*/m, '')
+    .trimEnd()
+    .replace(/["}]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200)
+  const suffix = stripped.length > 0 ? ` (${stripped})` : ''
+  return `[${label} removed: the API could not process this ${kind}${suffix}. The file may be unsupported or corrupt; do not retry reading it. If you need to inspect it, use a shell command instead.]`
+}
 /**
  * densable X8i / xYo — 413 request body over R5i (32MB). Multi-image
  * conversations commonly hit this via accumulated attachments.

@@ -140,7 +140,23 @@ const LANGUAGE_NAME_TO_CODE: Record<string, string> = {
   svenska: 'sv',
   norwegian: 'no',
   norsk: 'no',
+  // Official 2.1.334 #502: Norwegian Bokmål & Nynorsk map to 'no' instead of falling back to 'en'.
+  'norwegian bokmål': 'no',
+  'norwegian bokmal': 'no',
+  'norwegian nynorsk': 'no',
+  'norsk bokmål': 'no',
+  'norsk bokmal': 'no',
+  'norsk nynorsk': 'no',
+  bokmål: 'no',
+  bokmal: 'no',
+  nynorsk: 'no',
 }
+
+// Official 2.1.334 #502: BCP-47 subtag aliases (nb/nn -> no).
+const LANGUAGE_CODE_ALIASES = new Map<string, string>([
+  ['nb', 'no'],
+  ['nn', 'no'],
+])
 
 // Subset of the GrowthBook speech_to_text_voice_stream_config allowlist.
 // Sending a code not in the server allowlist closes the connection.
@@ -177,13 +193,20 @@ export function normalizeLanguageForSTT(language: string | undefined): {
   fellBackFrom?: string
 } {
   if (!language) return { code: DEFAULT_STT_LANGUAGE }
-  const lower = language.toLowerCase().trim()
+  const lower = language.normalize('NFC').toLowerCase().trim()
   if (!lower) return { code: DEFAULT_STT_LANGUAGE }
   if (SUPPORTED_LANGUAGE_CODES.has(lower)) return { code: lower }
-  const fromName = LANGUAGE_NAME_TO_CODE[lower]
+  const fromName = Object.hasOwn(LANGUAGE_NAME_TO_CODE, lower)
+    ? LANGUAGE_NAME_TO_CODE[lower]
+    : undefined
   if (fromName) return { code: fromName }
-  const base = lower.split('-')[0]
-  if (base && SUPPORTED_LANGUAGE_CODES.has(base)) return { code: base }
+  const base = lower.split(/[-_]/)[0]
+  const resolvedBase = base
+    ? (LANGUAGE_CODE_ALIASES.get(base) ?? base)
+    : undefined
+  if (resolvedBase && SUPPORTED_LANGUAGE_CODES.has(resolvedBase)) {
+    return { code: resolvedBase }
+  }
   return { code: DEFAULT_STT_LANGUAGE, fellBackFrom: language }
 }
 
@@ -202,22 +225,85 @@ function getVoiceModuleSlot(): { module: VoiceModule | null } {
 
 type VoiceState = 'idle' | 'recording' | 'processing'
 
+export type VoiceMode = 'hold' | 'tap'
+
+export type TapStopReason = {
+  notice: string | null
+  cause: 'limit' | 'connection_lost' | 'microphone_lost' | 'prompt'
+}
+
+/**
+ * Official 2.1.332 #115 & #116 (`z`, `W`, `Q`, `Z`, `ii`, `U`, `ti`, `ei`, `oi`, `si`, `ri`):
+ * Tap-mode voice dictation limits (60s silence, 10m max duration) and stop reasons.
+ */
+export const TAP_SILENCE_TIMEOUT_MS = 60_000
+export const TAP_MAX_DURATION_MS = 600_000
+export const TAP_CONNECT_TIMEOUT_MS = 20_000
+
+export const TAP_STOP_REASONS = {
+  silence: {
+    notice: 'dictation stopped after 1m with no new words',
+    cause: 'limit',
+  } satisfies TapStopReason,
+  maxDuration: {
+    notice: 'dictation stopped at its 10m limit',
+    cause: 'limit',
+  } satisfies TapStopReason,
+  connectionLost: {
+    notice: 'dictation stopped: lost the connection',
+    cause: 'connection_lost',
+  } satisfies TapStopReason,
+  microphoneLost: {
+    notice: 'dictation stopped: lost the microphone',
+    cause: 'microphone_lost',
+  } satisfies TapStopReason,
+  promptLostFocus: {
+    notice: 'dictation stopped: the prompt lost focus',
+    cause: 'prompt',
+  } satisfies TapStopReason,
+  terminalDetached: {
+    notice: 'dictation stopped: the terminal detached',
+    cause: 'prompt',
+  } satisfies TapStopReason,
+  promptSubmitted: {
+    notice: null,
+    cause: 'prompt',
+  } satisfies TapStopReason,
+  modeChanged: {
+    notice: null,
+    cause: 'prompt',
+  } satisfies TapStopReason,
+  promptChanged: {
+    notice: 'dictation stopped: the prompt changed',
+    cause: 'prompt',
+  } satisfies TapStopReason,
+} as const
+
 type UseVoiceOptions = {
-  onTranscript: (text: string) => void
+  onTranscript: (text: string, keptUnsent?: boolean) => void
   onError?: (message: string) => void
+  onAutoStop?: (notice: string) => void
   enabled: boolean
   focusMode: boolean
+  mode?: VoiceMode
 }
 
 type UseVoiceReturn = {
   state: VoiceState
   handleKeyEvent: (fallbackMs?: number) => void
+  cancelRecording: () => void
+  finishTapOutOfReach: (terminalDetached: boolean) => void
+  finishTapWithTextGone: (submitted: boolean) => void
 }
 
 // Gap (ms) between auto-repeat key events that signals key release.
 // Terminal auto-repeat typically fires every 30-80ms; 200ms comfortably
 // covers jitter while still feeling responsive.
+// Official 2.1.333 #242 (`q = 200, N = 50`): split release timer into two
+// stages (150ms + 50ms) so queued key-repeat events after a brief CLI pause
+// cancel the timer before it fires a false release.
 const RELEASE_TIMEOUT_MS = 200
+const RELEASE_STALL_TAIL_MS = 50
 
 // Fallback (ms) to arm the release timer if no auto-repeat is seen.
 // macOS default key repeat delay is ~500ms; 600ms gives headroom.
@@ -259,8 +345,10 @@ export function computeLevel(chunk: Buffer): number {
 export function useVoice({
   onTranscript,
   onError,
+  onAutoStop,
   enabled,
   focusMode,
+  mode = 'hold',
 }: UseVoiceOptions): UseVoiceReturn {
   const [state, setState] = useState<VoiceState>('idle')
   const [voiceModuleSlot] = useState(() => getVoiceModuleSlot())
@@ -269,8 +357,17 @@ export function useVoice({
   const accumulatedRef = useRef('')
   const onTranscriptRef = useRef(onTranscript)
   const onErrorRef = useRef(onError)
+  const onAutoStopRef = useRef(onAutoStop)
+  const modeRef = useRef<VoiceMode>(mode)
+  modeRef.current = mode
   const cleanupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const releaseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Official 2.1.332 #115/#116: tap-mode active flag + silence/max-duration timers.
+  const tapTriggeredRef = useRef(false)
+  const tapSilenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const tapMaxDurationTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  )
   // True once we've seen a second keypress (auto-repeat) while recording.
   // The OS key repeat delay (~500ms on macOS) means the first keypress is
   // solo — arming the release timer before auto-repeat starts would cause
@@ -332,6 +429,57 @@ export function useVoice({
   // Keep callback refs current without triggering re-renders
   onTranscriptRef.current = onTranscript
   onErrorRef.current = onError
+  onAutoStopRef.current = onAutoStop
+
+  function armStallResilientReleaseTimer(): void {
+    if (releaseTimerRef.current) {
+      clearTimeout(releaseTimerRef.current)
+      releaseTimerRef.current = null
+    }
+    // Official 2.1.333 #242 (`#x`): two-stage release timer (150ms + 50ms)
+    // so queued key-repeat events arriving after a brief CLI pause cancel
+    // the timer before it falsely ends recording.
+    releaseTimerRef.current = setTimeout(() => {
+      releaseTimerRef.current = setTimeout(() => {
+        releaseTimerRef.current = null
+        if (stateRef.current === 'recording') {
+          finishRecording()
+        }
+      }, RELEASE_STALL_TAIL_MS)
+    }, RELEASE_TIMEOUT_MS - RELEASE_STALL_TAIL_MS)
+  }
+
+  function armTapTimeout(ms: number, reason?: TapStopReason): void {
+    if (tapSilenceTimerRef.current) {
+      clearTimeout(tapSilenceTimerRef.current)
+      tapSilenceTimerRef.current = null
+    }
+    tapSilenceTimerRef.current = setTimeout(() => {
+      tapSilenceTimerRef.current = null
+      if (stateRef.current === 'recording' && tapTriggeredRef.current) {
+        logForDebugging('[voice] Toggle timeout — auto-finishing')
+        finishRecording(reason)
+      }
+    }, ms)
+  }
+
+  function armTapSilenceTimer(): void {
+    armTapTimeout(TAP_SILENCE_TIMEOUT_MS, TAP_STOP_REASONS.silence)
+  }
+
+  function armTapMaxDurationTimer(): void {
+    if (tapMaxDurationTimerRef.current) {
+      clearTimeout(tapMaxDurationTimerRef.current)
+      tapMaxDurationTimerRef.current = null
+    }
+    tapMaxDurationTimerRef.current = setTimeout(() => {
+      tapMaxDurationTimerRef.current = null
+      if (stateRef.current === 'recording' && tapTriggeredRef.current) {
+        logForDebugging('[voice] Toggle max-duration cap — auto-finishing')
+        finishRecording(TAP_STOP_REASONS.maxDuration)
+      }
+    }, TAP_MAX_DURATION_MS)
+  }
 
   function updateState(newState: VoiceState): void {
     stateRef.current = newState
@@ -364,7 +512,16 @@ export function useVoice({
       clearTimeout(focusSilenceTimerRef.current)
       focusSilenceTimerRef.current = null
     }
+    if (tapSilenceTimerRef.current) {
+      clearTimeout(tapSilenceTimerRef.current)
+      tapSilenceTimerRef.current = null
+    }
+    if (tapMaxDurationTimerRef.current) {
+      clearTimeout(tapMaxDurationTimerRef.current)
+      tapMaxDurationTimerRef.current = null
+    }
     silenceTimedOutRef.current = false
+    tapTriggeredRef.current = false
     voiceModuleSlot.module?.stopRecording()
     if (connectionRef.current) {
       connectionRef.current.close()
@@ -380,7 +537,7 @@ export function useVoice({
     })
   }, [setVoiceState, voiceModuleSlot])
 
-  function finishRecording(): void {
+  function finishRecording(stopReason?: TapStopReason): void {
     logForDebugging(
       '[voice] finishRecording: stopping recording, transitioning to processing',
     )
@@ -395,6 +552,16 @@ export function useVoice({
     // for sessions WITH speech; focusTriggered enables filtering sessions WITHOUT.
     const focusTriggered = focusTriggeredRef.current
     focusTriggeredRef.current = false
+    const wasTapTriggered = tapTriggeredRef.current
+    tapTriggeredRef.current = false
+    if (tapSilenceTimerRef.current) {
+      clearTimeout(tapSilenceTimerRef.current)
+      tapSilenceTimerRef.current = null
+    }
+    if (tapMaxDurationTimerRef.current) {
+      clearTimeout(tapMaxDurationTimerRef.current)
+      tapMaxDurationTimerRef.current = null
+    }
     updateState('processing')
     voiceModuleSlot.module?.stopRecording()
     // Capture duration BEFORE the finalize round-trip so that the WebSocket
@@ -548,8 +715,21 @@ export function useVoice({
           logForDebugging(
             `[voice] Injecting transcript (${String(text.length)} chars)`,
           )
-          onTranscriptRef.current(text)
-        } else if (focusFlushedChars === 0 && recordingDurationMs > 2000) {
+          // Official 2.1.332 #115: pass keptUnsent = wasTapTriggered (true when
+          // tap mode ended via auto-stop/reason so text stays unsent and next tap adds to it).
+          onTranscriptRef.current(text, wasTapTriggered)
+        }
+        const nonLimitCause =
+          stopReason?.cause === 'limit' ? undefined : stopReason?.cause
+        if (stopReason?.notice && (text || nonLimitCause)) {
+          onAutoStopRef.current?.(stopReason.notice)
+        }
+        if (
+          !text &&
+          focusFlushedChars === 0 &&
+          recordingDurationMs > 2000 &&
+          !nonLimitCause
+        ) {
           // densable M5h({hadAudioSignal, wsConnected}) — empty-transcript taxonomy.
           // Only warn when nothing was flushed in focus mode either, and
           // recording was > 2s (short recordings = accidental taps → idle).
@@ -819,9 +999,14 @@ export function useVoice({
         setVoiceState(prev => ({ ...prev, voiceAudioLevels: snapshot }))
       },
       () => {
-        // External end (e.g. device error) - treat as stop
+        // External end (e.g. device error or external recorder program exited)
+        // Official 2.1.332 #116: in tap mode, stop and report lost microphone.
         if (stateRef.current === 'recording') {
-          finishRecording()
+          finishRecording(
+            tapTriggeredRef.current
+              ? TAP_STOP_REASONS.microphoneLost
+              : undefined,
+          )
         }
       },
       { silenceDetection: false },
@@ -915,6 +1100,9 @@ export function useVoice({
                 armFocusSilenceTimer()
               } else {
                 // Hold-to-talk: accumulate final transcripts separated by spaces
+                if (tapTriggeredRef.current) {
+                  armTapSilenceTimer()
+                }
                 if (accumulatedRef.current) {
                   accumulatedRef.current += ' '
                 }
@@ -930,12 +1118,14 @@ export function useVoice({
                 })
               }
             } else if (!isFinal) {
-              // Active interim speech resets the focus silence timer.
+              // Active interim speech resets the focus / tap silence timer.
               // Nova 3 disables auto-finalize so isFinal is never true
-              // mid-stream — without this, the 5s timer fires during
+              // mid-stream — without this, the silence timer fires during
               // active speech and tears down the session.
               if (focusTriggeredRef.current) {
                 armFocusSilenceTimer()
+              } else if (tapTriggeredRef.current) {
+                armTapSilenceTimer()
               }
               // Show accumulated finals + current interim as live preview
               const interim = text.trim()
@@ -1016,7 +1206,15 @@ export function useVoice({
             updateState('idle')
           },
           onClose: () => {
-            // no-op; lifecycle handled by cleanup()
+            // Official 2.1.332 #116: in tap mode, losing the WS connection
+            // stops dictation and reports why.
+            if (
+              !isStale() &&
+              attemptGenRef.current === myAttemptGen &&
+              tapTriggeredRef.current
+            ) {
+              finishRecording(TAP_STOP_REASONS.connectionLost)
+            }
           },
           onReady: conn => {
             // Only proceed if we're still in recording state AND this is
@@ -1032,6 +1230,9 @@ export function useVoice({
             // subsequent audio callbacks send directly instead of buffering.
             connectionRef.current = conn
             everConnectedRef.current = true
+            if (tapTriggeredRef.current) {
+              armTapSilenceTimer()
+            }
 
             // Flush all audio chunks that were buffered while the WebSocket
             // was connecting.  This is safe because onReady fires from the
@@ -1196,6 +1397,25 @@ export function useVoice({
         return
       }
 
+      // Official 2.1.332 #115/#116: tap-mode toggle (start on first tap with
+      // 60s silence / 10m max cap; finish on second tap).
+      if (modeRef.current === 'tap') {
+        if (currentState === 'idle') {
+          logForDebugging('[voice] toggle: starting recording')
+          void startRecordingSession()
+          tapTriggeredRef.current = stateRef.current === 'recording'
+          if (tapTriggeredRef.current) {
+            armTapSilenceTimer()
+            armTapMaxDurationTimer()
+          }
+        } else if (currentState === 'recording') {
+          logForDebugging('[voice] toggle: finishing recording')
+          tapTriggeredRef.current = false
+          finishRecording()
+        }
+        return
+      }
+
       if (currentState === 'idle') {
         logForDebugging(
           '[voice] handleKeyEvent: idle, starting recording session immediately',
@@ -1203,41 +1423,16 @@ export function useVoice({
         void startRecordingSession()
         // Fallback: if no auto-repeat arrives within REPEAT_FALLBACK_MS,
         // arm the release timer anyway (the user likely tapped and released).
-        repeatFallbackTimerRef.current = setTimeout(
-          (
-            repeatFallbackTimerRef,
-            stateRef,
-            seenRepeatRef,
-            releaseTimerRef,
-            finishRecording,
-          ) => {
-            repeatFallbackTimerRef.current = null
-            if (stateRef.current === 'recording' && !seenRepeatRef.current) {
-              logForDebugging(
-                '[voice] No auto-repeat seen, arming release timer via fallback',
-              )
-              seenRepeatRef.current = true
-              releaseTimerRef.current = setTimeout(
-                (releaseTimerRef, stateRef, finishRecording) => {
-                  releaseTimerRef.current = null
-                  if (stateRef.current === 'recording') {
-                    finishRecording()
-                  }
-                },
-                RELEASE_TIMEOUT_MS,
-                releaseTimerRef,
-                stateRef,
-                finishRecording,
-              )
-            }
-          },
-          fallbackMs,
-          repeatFallbackTimerRef,
-          stateRef,
-          seenRepeatRef,
-          releaseTimerRef,
-          finishRecording,
-        )
+        repeatFallbackTimerRef.current = setTimeout(() => {
+          repeatFallbackTimerRef.current = null
+          if (stateRef.current === 'recording' && !seenRepeatRef.current) {
+            logForDebugging(
+              '[voice] No auto-repeat seen, arming release timer via fallback',
+            )
+            seenRepeatRef.current = true
+            armStallResilientReleaseTimer()
+          }
+        }, fallbackMs)
       } else if (currentState === 'recording') {
         // Second+ keypress while recording — auto-repeat has started.
         seenRepeatRef.current = true
@@ -1250,28 +1445,47 @@ export function useVoice({
       // Reset the release timer on every keypress (including auto-repeats)
       if (releaseTimerRef.current) {
         clearTimeout(releaseTimerRef.current)
+        releaseTimerRef.current = null
       }
 
       // Only arm the release timer once auto-repeat has been seen.
       // The OS key repeat delay is ~500ms on macOS; without this gate
       // the 200ms timer fires before repeat starts, causing a false release.
       if (stateRef.current === 'recording' && seenRepeatRef.current) {
-        releaseTimerRef.current = setTimeout(
-          (releaseTimerRef, stateRef, finishRecording) => {
-            releaseTimerRef.current = null
-            if (stateRef.current === 'recording') {
-              finishRecording()
-            }
-          },
-          RELEASE_TIMEOUT_MS,
-          releaseTimerRef,
-          stateRef,
-          finishRecording,
-        )
+        armStallResilientReleaseTimer()
       }
     },
     [enabled, focusMode, cleanup],
   )
+
+  const cancelRecording = useCallback((): void => {
+    if (stateRef.current === 'idle') return
+    logForDebugging('[voice] cancelRecording: discarding without submit')
+    cleanup()
+    updateState('idle')
+  }, [cleanup])
+
+  const finishTapOutOfReach = useCallback((terminalDetached: boolean): void => {
+    if (tapTriggeredRef.current) {
+      logForDebugging('[voice] surface out of reach, finishing')
+      finishRecording(
+        terminalDetached
+          ? TAP_STOP_REASONS.terminalDetached
+          : TAP_STOP_REASONS.promptLostFocus,
+      )
+    }
+  }, [])
+
+  const finishTapWithTextGone = useCallback((submitted: boolean): void => {
+    if (tapTriggeredRef.current) {
+      logForDebugging('[voice] text sent or edited, finishing')
+      finishRecording(
+        submitted
+          ? TAP_STOP_REASONS.promptSubmitted
+          : TAP_STOP_REASONS.promptChanged,
+      )
+    }
+  }, [])
 
   // Cleanup only when disabled or unmounted - NOT on state changes
   useEffect(() => {
@@ -1287,5 +1501,8 @@ export function useVoice({
   return {
     state,
     handleKeyEvent,
+    cancelRecording,
+    finishTapOutOfReach,
+    finishTapWithTextGone,
   }
 }

@@ -596,6 +596,18 @@ function watchSymlinkTargetDirectoryFiltered(
         `[settings] symlink target watcher error on ${dir}: ${errorMessage(err)}`,
         { level: 'warn' },
       )
+      // Official 2.1.333 #222: close failing watcher (Windows deleted folder spin)
+      const code = getErrnoCode(err)
+      if (
+        process.platform === 'win32' ||
+        code === 'ENOENT' ||
+        code === 'EPERM' ||
+        code === 'ENOTDIR'
+      ) {
+        const entry = symlinkTargetWatchers.get(dir)
+        symlinkTargetWatchers.delete(dir)
+        entry?.close()
+      }
       handleNativeWatchError(err)
     })
     symlinkTargetWatchers.set(dir, {
@@ -1078,24 +1090,85 @@ function watchForDirectory(dir: string): void {
       const parent = platformPath.dirname(dir)
       if (!creationWatchers.has(parent)) {
         try {
-          const w: DirectoryWatcher = watchDirectory(parent, (_event, name) => {
+          let nullThrottleTimer: ReturnType<typeof setTimeout> | undefined
+          let nullPending = false
+          const checkPendingForParent = () => {
+            for (const pending of pendingDirs) {
+              if (platformPath.dirname(pending) === parent) {
+                void checkDirectory(pending)
+              }
+            }
+          }
+          const triggerNullThrottled = () => {
+            if (nullThrottleTimer) {
+              nullPending = true
+              return
+            }
+            checkPendingForParent()
+            nullThrottleTimer = setTimeout(() => {
+              nullThrottleTimer = undefined
+              if (nullPending && !disposed) {
+                nullPending = false
+                triggerNullThrottled()
+              }
+            }, SYMLINK_NULL_FILENAME_THROTTLE_MS)
+            nullThrottleTimer.unref()
+          }
+          const w: DirectoryWatcher = watchDirectory(parent, (event, name) => {
+            if (name === null) {
+              // Official 2.1.333 #222: on Windows, deleted watched folder can
+              // fire rename+null continuously; close if the parent is gone.
+              if (process.platform === 'win32' && event === 'rename') {
+                void stat(parent).catch(statErr => {
+                  if (getErrnoCode(statErr) === 'ENOENT') {
+                    const existing = creationWatchers.get(parent)
+                    creationWatchers.delete(parent)
+                    existing?.close()
+                  }
+                })
+                return
+              }
+              // Official 2.1.333 #202/#277: throttle null-filename bursts.
+              triggerNullThrottled()
+              return
+            }
             for (const pending of pendingDirs) {
               if (
                 platformPath.dirname(pending) === parent &&
-                (name === null || name === platformPath.basename(pending))
+                name === platformPath.basename(pending)
               ) {
                 void checkDirectory(pending)
               }
             }
           })
+          const handle = {
+            close() {
+              if (nullThrottleTimer) clearTimeout(nullThrottleTimer)
+              nullThrottleTimer = undefined
+              w.close()
+            },
+          }
           w.on('error', err => {
             logForDebugging(
               `[settings] creation watcher error: ${errorMessage(err)}`,
               { level: 'warn' },
             )
+            // Official 2.1.333 #222: close broken creation watcher on Windows / deleted dir
+            const code = getErrnoCode(err)
+            if (
+              process.platform === 'win32' ||
+              code === 'ENOENT' ||
+              code === 'EPERM' ||
+              code === 'ENOTDIR'
+            ) {
+              if (creationWatchers.get(parent) === handle) {
+                creationWatchers.delete(parent)
+              }
+              handle.close()
+            }
             handleNativeWatchError(err)
           })
-          creationWatchers.set(parent, w)
+          creationWatchers.set(parent, handle)
         } catch (err) {
           logForDebugging(
             `[settings] cannot watch ${parent}: ${errorMessage(err)}`,

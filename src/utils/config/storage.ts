@@ -355,6 +355,28 @@ function readConfigWithNfsRetry(
   }
 }
 
+/**
+ * Official 2.1.332 #75 (`ZNn = [50, 150, 450]` in `E_`): retry reading and
+ * parsing `~/.claude.json` briefly when another session is mid-save so a
+ * transient half-written read is not reported as corrupted.
+ */
+export const CONFIG_PARSE_RETRY_DELAYS_MS = [50, 150, 450] as const
+
+const CONFIG_RETRY_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4))
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return
+  try {
+    Atomics.wait(CONFIG_RETRY_SLEEP_BUF, 0, 0, ms)
+  } catch {
+    // Fallback if Atomics.wait is disallowed on main thread in some host
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      // spin briefly
+    }
+  }
+}
+
 export function getConfig<A>(
   file: string,
   createDefault: () => A,
@@ -369,7 +391,7 @@ export function getConfig<A>(
   const fs = getFsImplementation()
 
   try {
-    const fileContent = readConfigWithNfsRetry(file, Boolean(throwOnInvalid))
+    let fileContent = readConfigWithNfsRetry(file, Boolean(throwOnInvalid))
     // #1658: empty / whitespace / NUL-only config with no usable backup starts with defaults
     if (
       EMPTY_OR_NULL_RE.test(fileContent) &&
@@ -383,26 +405,52 @@ export function getConfig<A>(
       }
       return createDefault()
     }
-    try {
-      // Strip BOM before parsing - PowerShell 5.x adds BOM to UTF-8 files
-      const parsedConfig = jsonParse(stripBOM(fileContent))
-      if (
-        parsedConfig === null ||
-        typeof parsedConfig !== 'object' ||
-        Array.isArray(parsedConfig)
-      ) {
-        throw new Error('Configuration file root must be a JSON object')
+    for (let attempt = 0; ; attempt++) {
+      try {
+        // Strip BOM before parsing - PowerShell 5.x adds BOM to UTF-8 files
+        const parsedConfig = jsonParse(stripBOM(fileContent))
+        if (
+          parsedConfig === null ||
+          typeof parsedConfig !== 'object' ||
+          Array.isArray(parsedConfig)
+        ) {
+          throw new Error('Configuration file root must be a JSON object')
+        }
+        if (attempt > 0) {
+          logForDebugging('Config file parsed on a later read.')
+          setImmediate(() => {
+            try {
+              logEvent('tengu_config_half_written_read_recovered', {})
+            } catch {
+              // Ignore telemetry failure
+            }
+          })
+        }
+        hostState.lastGetConfigOutcome = 'parsed'
+        return {
+          ...createDefault(),
+          ...parsedConfig,
+        }
+      } catch (error) {
+        const delayMs = CONFIG_PARSE_RETRY_DELAYS_MS[attempt]
+        if (delayMs === undefined) {
+          // Throw a ConfigParseError with the file path and default config
+          const errorMessage =
+            error instanceof Error ? error.message : String(error)
+          throw new ConfigParseError(errorMessage, file, createDefault())
+        }
+        sleepSyncMs(delayMs)
+        try {
+          const nextContent = fs.readFileSync(file, { encoding: 'utf-8' })
+          if (!EMPTY_OR_NULL_RE.test(nextContent)) {
+            fileContent = nextContent
+          }
+        } catch (retryErr) {
+          if (!throwOnInvalid || getErrnoCode(retryErr) !== 'ENOENT') {
+            throw retryErr
+          }
+        }
       }
-      hostState.lastGetConfigOutcome = 'parsed'
-      return {
-        ...createDefault(),
-        ...parsedConfig,
-      }
-    } catch (error) {
-      // Throw a ConfigParseError with the file path and default config
-      const errorMessage =
-        error instanceof Error ? error.message : String(error)
-      throw new ConfigParseError(errorMessage, file, createDefault())
     }
   } catch (error) {
     // Handle file not found - check for backup and return default

@@ -153,6 +153,18 @@ function chordExactlyMatches(
 }
 
 /**
+ * Official 2.1.332 (#68) `pn` — canonicalize alt/meta to a single modifier
+ * before keying chord winners so unbinding a chord spelled `meta` when bound
+ * as `alt` (or the reverse) shadows the original chord and stops its prefix
+ * from waiting for a second key.
+ */
+function canonicalChordKey(chord: ParsedKeystroke[]): string {
+  return chordToString(
+    chord.map(ks => ({ ...ks, alt: ks.alt || ks.meta, meta: false })),
+  )
+}
+
+/**
  * Resolve a key with chord state support.
  *
  * This function handles multi-keystroke chord bindings like "ctrl+k ctrl+s".
@@ -204,7 +216,7 @@ export function resolveKeyWithChordState(
       binding.chord.length > testChord.length &&
       chordPrefixMatches(testChord, binding)
     ) {
-      chordWinners.set(chordToString(binding.chord), binding.action)
+      chordWinners.set(canonicalChordKey(binding.chord), binding.action)
     }
   }
   let hasLongerChords = false

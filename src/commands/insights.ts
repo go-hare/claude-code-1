@@ -528,8 +528,12 @@ function extractToolStats(log: LogOption): {
       const content = msg.message.content
       if (Array.isArray(content)) {
         for (const block of content) {
-          if (block.type === 'tool_use' && 'name' in block) {
-            const toolName = block.name as string
+          if (
+            block.type === 'tool_use' &&
+            'name' in block &&
+            typeof block.name === 'string'
+          ) {
+            const toolName = block.name
             toolCounts[toolName] = (toolCounts[toolName] || 0) + 1
 
             // Check for special tool usage

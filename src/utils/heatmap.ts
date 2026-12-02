@@ -69,8 +69,11 @@ export function generateHeatmap(
   const percentiles = calculatePercentiles(dailyActivity)
 
   // Calculate date range - end at today, go back N weeks
+  // Official 2.1.334 #491: anchor at local noon (12:00) instead of midnight (00:00)
+  // so timezones where DST spring-forward skips 00:00 -> 01:00 never drift
+  // currentDate past today and omit today from the heatmap.
   const today = new Date()
-  today.setHours(0, 0, 0, 0)
+  today.setHours(12, 0, 0, 0)
 
   // Find the Sunday of the current week (start of the week containing today)
   const currentWeekStart = new Date(today)

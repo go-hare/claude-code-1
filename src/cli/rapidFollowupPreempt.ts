@@ -364,6 +364,12 @@ export class CutOffReRunStopTracker {
     currentMessages: readonly Record<string, unknown>[]
     buildInterruptionMessage: () => Record<string, unknown>
     persistTranscript: (messages: Record<string, unknown>[]) => Promise<void>
+    /**
+     * Official 2.1.333 (#208): restore the stopped message + interruption
+     * sentinel back into live in-memory `mutableMessages` so Claude sees the
+     * message you stopped during a restart on subsequent turns.
+     */
+    restoreInMemory?: (restoredMessages: Record<string, unknown>[]) => void
     onError?: (err: unknown) => void
   }): boolean {
     if (!this.pending || this.movedPastCutOffTurn) {
@@ -376,11 +382,10 @@ export class CutOffReRunStopTracker {
     if (!removed) {
       return false
     }
-    const toPersist = [
-      ...opts.currentMessages,
-      takenOutMessage,
-      opts.buildInterruptionMessage(),
-    ]
+    const interruptionMessage = opts.buildInterruptionMessage()
+    const restoredTail = [takenOutMessage, interruptionMessage]
+    const toPersist = [...opts.currentMessages, ...restoredTail]
+    opts.restoreInMemory?.(restoredTail)
     this.stopSettlingPromise = opts.persistTranscript(toPersist).catch(err => {
       opts.onError?.(err)
     })

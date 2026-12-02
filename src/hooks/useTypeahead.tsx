@@ -636,9 +636,14 @@ export function useTypeahead({
   const latestCustomTitleRequestIdRef = useRef(0);
   const latestCommandArgRequestIdRef = useRef(0);
   const latestTabRequestIdRef = useRef(0);
+  // Official 2.1.334 #498 (`Cr.current`): monotonic generation counter for
+  // updateSuggestions so older async path completions cannot overwrite newer input.
+  const latestUpdateGenRef = useRef(0);
 
   // Clear all suggestions
   const clearSuggestions = useCallback(() => {
+    latestUpdateGenRef.current++;
+    latestPathTokenRef.current = '';
     latestDirRequestIdRef.current++;
     latestCustomTitleRequestIdRef.current++;
     latestCommandArgRequestIdRef.current++;
@@ -742,6 +747,7 @@ export function useTypeahead({
   // Handle immediate suggestion logic (cheap operations)
   const updateSuggestions = useCallback(
     async (value: string, inputCursorOffset?: number): Promise<void> => {
+      const updateGen = ++latestUpdateGenRef.current;
       // Use provided cursor offset or fall back to ref (avoids dependency on cursorOffset)
       const effectiveCursorOffset = inputCursorOffset ?? cursorOffsetRef.current;
       if (suppressSuggestions) {
@@ -974,7 +980,7 @@ export function useTypeahead({
         ) {
           latestPathTokenRef.current = word;
           const pathSuggestions = await getPathCompletions(word, { maxResults: 10, keepDotPrefix: true });
-          if (latestPathTokenRef.current !== word) {
+          if (latestUpdateGenRef.current !== updateGen || latestPathTokenRef.current !== word) {
             return;
           }
           if (pathSuggestions.length > 0) {
@@ -1254,7 +1260,7 @@ export function useTypeahead({
               maxResults: 10,
             });
             // Discard stale results if a newer query was initiated while waiting
-            if (latestPathTokenRef.current !== searchToken) {
+            if (latestUpdateGenRef.current !== updateGen || latestPathTokenRef.current !== searchToken) {
               return;
             }
             if (pathSuggestions.length > 0) {
@@ -1340,6 +1346,8 @@ export function useTypeahead({
     if (prevInputRef.current !== input) {
       prevInputRef.current = input;
       latestSearchTokenRef.current = null;
+      latestPathTokenRef.current = '';
+      latestUpdateGenRef.current++;
     }
     // Clear the dismissed state when input changes
     dismissedForInputRef.current = null;

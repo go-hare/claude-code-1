@@ -267,11 +267,16 @@ export function PreviewQuestionView({
       } else if (e.key === 'escape') {
         e.preventDefault();
         onCancel();
-      } else if (e.key.length === 1 && e.key >= '1' && e.key <= '9') {
-        e.preventDefault();
-        const idx = parseInt(e.key, 10) - 1;
-        if (idx < allOptions.length) {
-          handleNavigate(idx);
+      } else {
+        // Official 2.1.334 #503 (`D2`): normalize full-width digits ０–９ (U+FF10–U+FF19)
+        // to ASCII digits so full-width number keys pick preview options too.
+        const normalizedKey = e.key.replace(/[\uFF10-\uFF19]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 65248));
+        if (/^[1-9]$/.test(normalizedKey)) {
+          e.preventDefault();
+          const idx = parseInt(normalizedKey, 10) - 1;
+          if (idx < allOptions.length) {
+            handleNavigate(idx);
+          }
         }
       }
     },

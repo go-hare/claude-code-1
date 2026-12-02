@@ -1,6 +1,7 @@
 import * as React from 'react';
 import type { Command } from '../commands.js';
-import { Box } from '@anthropic/ink';
+import { Box, Text } from '@anthropic/ink';
+import { SentryErrorBoundary } from './SentryErrorBoundary.js';
 import type { Screen } from '../screens/REPL.js';
 import type { Tools } from '../Tool.js';
 import type { RenderableMessage } from '../types/message.js';
@@ -434,4 +435,76 @@ export function areMessageRowPropsEqual(prev: Props, next: Props): boolean {
   return true;
 }
 
-export const MessageRow = React.memo(MessageRowImpl, areMessageRowPropsEqual);
+/**
+ * Official 2.1.334 (#436) `Kc`/`PR`: placeholder rendered when an individual
+ * message throws during render so the rest of the session remains usable.
+ */
+function describeFallbackSender(message: RenderableMessage): string {
+  try {
+    if (
+      (message.type === 'assistant' && !message.isApiErrorMessage) ||
+      message.type === 'grouped_tool_use' ||
+      message.type === 'collapsed_read_search'
+    ) {
+      return ' from Claude';
+    }
+    if (message.type === 'user') {
+      const content = message.message?.content;
+      if (
+        Array.isArray(content) &&
+        content.some(b => typeof b === 'object' && b !== null && b.type === 'tool_result')
+      ) {
+        return ' from a tool';
+      }
+      return ' from you';
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export function MessageRowFallback({ message }: { message: RenderableMessage }): React.ReactNode {
+  const from = describeFallbackSender(message);
+  return (
+    <Box marginTop={1} paddingLeft={2}>
+      <Text dimColor>{`Couldn't show this message${from}. Claude may still read it.`}</Text>
+    </Box>
+  );
+}
+
+const UPDATE_LOOP_RE = /Maximum update depth exceeded|Minified React error #185;/;
+const updateLoopsCaught = new Map<string, { times: number; error: Error }>();
+
+function trackMessageRowError(uuid: string, error: Error): void {
+  if (!UPDATE_LOOP_RE.test(error.message)) return;
+  if (updateLoopsCaught.size === 0) {
+    setImmediate(() => updateLoopsCaught.clear());
+  }
+  const times = (updateLoopsCaught.get(uuid)?.times ?? 0) + 1;
+  updateLoopsCaught.set(uuid, { times, error });
+}
+
+function MessageRowGuarded(props: Props): React.ReactNode {
+  const uuid = props.message.uuid ?? '';
+  const loopState = updateLoopsCaught.get(uuid);
+  if (loopState !== undefined && loopState.times >= 2) {
+    throw loopState.error;
+  }
+  const resetKey = React.useMemo(
+    () => [props.message, props.verbose, props.screen, props.columns, props.lookups, props.tools],
+    [props.message, props.verbose, props.screen, props.columns, props.lookups, props.tools],
+  );
+  return (
+    <SentryErrorBoundary
+      name="MessageRow"
+      resetKey={resetKey}
+      fallback={<MessageRowFallback message={props.message} />}
+      onError={err => trackMessageRowError(uuid, err)}
+    >
+      <MessageRowImpl {...props} />
+    </SentryErrorBoundary>
+  );
+}
+
+export const MessageRow = React.memo(MessageRowGuarded, areMessageRowPropsEqual);

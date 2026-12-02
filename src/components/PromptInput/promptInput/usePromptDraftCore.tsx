@@ -5,6 +5,7 @@ import type { PromptInputMode, VimMode } from '../../../types/textInputTypes.js'
 import type { PastedContent } from '../../../utils/config.js';
 import { logForDebugging } from '../../../utils/debug.js';
 import { isFullscreenActive } from '../../../utils/fullscreen.js';
+import { TRUNCATE_INPUT_THRESHOLD } from '../useMaybeTruncateInput.js';
 import {
   createLeftArrowGestureState,
   type LeftArrowGestureState,
@@ -271,6 +272,11 @@ export function usePromptDraftCore({
         const insertText = needsSpace ? ' ' + text : text;
         const newValue = input.slice(0, cursorOffset) + insertText + input.slice(cursorOffset);
         const nextCursor = cursorOffset + insertText.length;
+        // Official 2.1.332 #37: keep full dictated text past 10,000 chars so
+        // auto-truncation does not mutate input and drop subsequent dictation.
+        if (newValue.length > TRUNCATE_INPUT_THRESHOLD) {
+          keepsFullTextRef.current = true;
+        }
         lastInternalInputRef.current = newValue;
         liveInputRef.current = newValue;
         if (draftController) {
@@ -281,6 +287,11 @@ export function usePromptDraftCore({
         setCursorOffset(nextCursor);
       },
       setInputWithCursor: (value: string, cursor: number) => {
+        // Official 2.1.332 #37: mark full text kept when dictation grows past
+        // TRUNCATE_INPUT_THRESHOLD (10,000) so auto-truncation never drops words.
+        if (value.length > TRUNCATE_INPUT_THRESHOLD) {
+          keepsFullTextRef.current = true;
+        }
         lastInternalInputRef.current = value;
         liveInputRef.current = value;
         if (draftController) {

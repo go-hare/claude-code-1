@@ -80,6 +80,23 @@ export function resolveBackgroundLaunchModelRequest(opts?: {
   return undefined;
 }
 
+/**
+ * Official 2.1.332 (#69): Do not pass `--resume <sessionId> --fork-session`
+ * when moving an empty session (no messages / no transcript file on disk yet)
+ * to the background — otherwise the spawned worker fails with
+ * "Couldn't load transcript from file".
+ */
+export function resolveBackgroundResumeSessionId(
+  sessionId: string | undefined,
+  messages: readonly unknown[],
+  transcriptExists?: boolean,
+): string | undefined {
+  if (!sessionId) return undefined;
+  if (transcriptExists === true) return sessionId;
+  if (transcriptExists === false) return undefined;
+  return messages.length > 0 ? sessionId : undefined;
+}
+
 export type BackgroundExitArgOptions = {
   /** Official fOo replyOnResume — true when exiting mid-turn. */
   replyOnResume?: boolean;
@@ -250,6 +267,24 @@ export async function runExitBackgroundHandoff(input: {
     ? { ...baseReattachEnv, CLAUDE_BG_LAUNCH_MODEL_REQUEST: launchModelRequest }
     : baseReattachEnv;
 
+  // Official 2.1.332 (#69): verify the session transcript actually exists on
+  // disk before passing `--resume <id> --fork-session`. Moving an empty
+  // session to the background otherwise fails with "Couldn't load transcript
+  // from file".
+  let effectiveResumeSessionId = input.resumeSessionId;
+  if (effectiveResumeSessionId) {
+    try {
+      const { existsSync } = await import('fs');
+      const { getTranscriptPathForSession } = await import('../utils/sessionStorage.js');
+      const transcriptPath = getTranscriptPathForSession(effectiveResumeSessionId);
+      if (!transcriptPath || !existsSync(transcriptPath)) {
+        effectiveResumeSessionId = undefined;
+      }
+    } catch {
+      // Keep resumeSessionId when sessionStorage lookup is unavailable
+    }
+  }
+
   const { submitDispatch } = await import('../daemon/bgManager.js');
   try {
     const dispatch = await submitDispatch({
@@ -257,8 +292,8 @@ export async function runExitBackgroundHandoff(input: {
       name: seed.name,
       cwd: input.cwd ?? getOriginalCwd(),
       source: 'exit',
-      resumeSessionId: input.resumeSessionId,
-      forkSession: true,
+      resumeSessionId: effectiveResumeSessionId,
+      forkSession: Boolean(effectiveResumeSessionId),
       // densable yNo providedSessionId — job dir short matches spawn target
       providedSessionId,
       // leftover yNo inherit Yk() like official G9 / left-arrow

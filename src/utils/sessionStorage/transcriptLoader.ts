@@ -90,7 +90,7 @@ import {
   dropMalformedAttachmentsOnLoad,
   extractFirstPrompt,
   findLatestMessage,
-  hasMissingEarlierMessages,
+  hasMissingEarlierMessages as hasMissingEarlierMessagesInChain,
   isLegacyProgressEntry,
   isLiteLog,
   leftoverDevModsFolderMatches,
@@ -157,7 +157,7 @@ export async function loadTranscriptFromFile(
 
     // Build the conversation chain backwards from leaf to root
     const transcript = buildConversationChain(messages, leafMessage)
-    const truncatedEarlier = hasMissingEarlierMessages(
+    const truncatedEarlier = hasMissingEarlierMessagesInChain(
       transcript,
       messages,
       readTruncated,
@@ -2109,12 +2109,18 @@ export async function loadTranscriptFile(
         }
       }
     }
+    // Official 2.1.332 (#93): release raw file buffer & pre-boundary string
+    // array immediately after parsing so GC can reclaim multi-MB buffers
+    // before leaf computation, sidecar I/O, and conversation chain building.
+    buf = null
+    metadataLines = null
   } catch {
     // File doesn't exist or can't be read
   }
 
   // Official 2.1.328 (#391): re-link children whose parent was a dropped row.
   relinkDroppedTranscriptRows(messages, droppedParentMap)
+  droppedParentMap.clear()
   applyPreservedSegmentRelinks(messages)
   applySnipRemovals(messages)
 
@@ -2128,18 +2134,21 @@ export async function loadTranscriptFile(
     bridgeBrokenParentChain(messages, lastNonSidechainUuid)
   }
 
-  // Compute leaf UUIDs once at load time
-  const allMessages = [...messages.values()]
+  // Official 2.1.332 (#93): compute parent/terminal sets directly from
+  // `messages.values()` without materializing extra full-conversation arrays.
+  const parentUuids = new Set<UUID>()
+  for (const msg of messages.values()) {
+    if (msg.parentUuid !== null) {
+      parentUuids.add(msg.parentUuid)
+    }
+  }
 
-  // Standard leaf computation using parent relationships
-  const parentUuids = new Set(
-    allMessages
-      .map(msg => msg.parentUuid)
-      .filter((uuid): uuid is UUID => uuid !== null),
-  )
-
-  // Find all terminal messages (messages with no children)
-  const terminalMessages = allMessages.filter(msg => !parentUuids.has(msg.uuid))
+  const terminalMessages: TranscriptMessage[] = []
+  for (const msg of messages.values()) {
+    if (!parentUuids.has(msg.uuid)) {
+      terminalMessages.push(msg)
+    }
+  }
 
   let leafUuids = new Set<UUID>()
   let hasCycle = false
@@ -2185,7 +2194,7 @@ export async function loadTranscriptFile(
     // Official 2.1.328 (`chunk@294254613.js @705342`): unconditionally build
     // `hasUserAssistantChild` and pass it into `Jnn` (no invented GB gate).
     const hasUserAssistantChild = new Set<UUID>()
-    for (const msg of allMessages) {
+    for (const msg of messages.values()) {
       if (msg.parentUuid && (msg.type === 'user' || msg.type === 'assistant')) {
         hasUserAssistantChild.add(msg.parentUuid)
       }
@@ -2776,4 +2785,42 @@ export async function loadAllLogsFromSessionFile(
   }
 
   return logs
+}
+
+/**
+ * Official 2.1.332 (#7 `UQi` / `oDr` in `chunk-gd6s5pqh.js @2156143`):
+ * Format the warning notice shown when earlier messages from a resumed session
+ * weren't loaded (e.g. truncated transcript or cut-off history).
+ */
+export function formatEarlierMessagesNotLoadedNotice(
+  subject = 'Earlier messages in this session',
+): string {
+  return `${subject} weren't loaded. Claude won't see them, so repeat anything it still needs.`
+}
+
+/**
+ * Official 2.1.332 (#7 `oDr` / `readTruncated`): returns true when the loaded
+ * transcript indicates earlier messages were not loaded.
+ */
+export function hasMissingEarlierMessages(
+  messages: readonly Record<string, unknown>[],
+  readTruncated?: boolean,
+): boolean {
+  if (readTruncated === true) return true
+  const first = messages[0]
+  if (!first || typeof first !== 'object') return false
+  if (
+    'earlierMessagesNotLoaded' in first &&
+    first.earlierMessagesNotLoaded === true
+  ) {
+    return true
+  }
+  if (
+    'cutOffAt' in first &&
+    typeof first.cutOffAt === 'string' &&
+    first.cutOffAt.length > 0
+  ) {
+    return true
+  }
+  return false
 }

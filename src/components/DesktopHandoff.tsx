@@ -156,10 +156,13 @@ export function formatDesktopSignInError(
   return `${prefix} Run \`claude auth login\` to sign in.`;
 }
 
-export function getDownloadUrl(): string {
-  switch (process.platform) {
+export function getDownloadUrl(platform: NodeJS.Platform = process.platform, arch: string = process.arch): string {
+  switch (platform) {
     case 'win32':
-      return 'https://claude.ai/api/desktop/win32/x64/exe/latest/redirect';
+      // Gold 334 `ee()` (#420, `chunk-7mkrn2y1.js`): serve Arm64 installer on Windows Arm.
+      return arch === 'arm64'
+        ? 'https://claude.ai/api/desktop/win32/arm64/setup/latest/redirect'
+        : 'https://claude.ai/api/desktop/win32/x64/setup/latest/redirect';
     default:
       return 'https://claude.ai/api/desktop/darwin/universal/dmg/latest/redirect';
   }

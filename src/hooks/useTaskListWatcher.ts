@@ -164,8 +164,43 @@ export function useTaskListWatcher({
     scheduleCheckRef.current = debouncedCheck
 
     try {
-      watcher = watch(tasksDir, debouncedCheck)
-      watcher.unref()
+      const activeWatcher = watch(tasksDir, (event, filename) => {
+        // Official 2.1.333 #222: on Windows, deleting the watched tasks folder
+        // can spin emitting rename + null filename; close the watcher if gone.
+        if (
+          process.platform === 'win32' &&
+          event === 'rename' &&
+          filename === null
+        ) {
+          if (watcher === activeWatcher) {
+            watcher = null
+          }
+          try {
+            activeWatcher.close()
+          } catch {
+            // ignore
+          }
+          return
+        }
+        debouncedCheck()
+      })
+      activeWatcher.on('error', err => {
+        logForDebugging(
+          `[TaskListWatcher] Watcher error on ${tasksDir}: ${err}`,
+          { level: 'warn' },
+        )
+        // Official 2.1.333 #222: close failing watcher so deleted dir never spins CPU.
+        if (watcher === activeWatcher) {
+          watcher = null
+        }
+        try {
+          activeWatcher.close()
+        } catch {
+          // ignore
+        }
+      })
+      activeWatcher.unref()
+      watcher = activeWatcher
       logForDebugging(`[TaskListWatcher] Watching for tasks in ${tasksDir}`)
     } catch (error) {
       // fs.watch throws synchronously on ENOENT — ensureTasksDir should have

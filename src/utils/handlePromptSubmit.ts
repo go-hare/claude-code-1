@@ -91,6 +91,7 @@ import {
   stampQueueOriginOnUserMessages,
 } from './messages.js'
 import { isCommandImmediate } from './immediateCommand.js'
+import { registerCleanup } from './cleanupRegistry.js'
 import { isFullscreenEnvEnabled } from './fullscreen.js'
 import {
   resolveSinglePromptAttributionKey,
@@ -378,6 +379,8 @@ export function ensureQueuedCommandHistoryEntry(
 
 /**
  * densable R1e — flush historyEntry; skip missing. No armUndo host.
+ * Clears `command.historyEntry` after recording so exit-time flush (#257)
+ * never double-writes already-flushed prompts.
  */
 function flushQueuedHistoryEntries(
   commands: Array<{ historyEntry?: QueuedCommand['historyEntry'] }>,
@@ -386,10 +389,54 @@ function flushQueuedHistoryEntries(
     if (!command.historyEntry) continue
     try {
       addToHistory(command.historyEntry)
+      command.historyEntry = undefined
     } catch (err) {
       logError(toError(err))
     }
   }
+}
+
+/**
+ * Official 2.1.333 (#257 `ql` in `chunk-4ffsqwr5.js @64114`): flush unsent
+ * queued prompts typed while Claude was working into history before exit,
+ * excluding `!`/`/` commands and accepted prompt suggestions, and clearing
+ * `historyEntry` on each flushed command to avoid duplicates.
+ */
+export function flushPendingQueuedPromptHistory(
+  commands: readonly QueuedCommand[],
+): number {
+  let flushed = 0
+  for (const cmd of commands) {
+    const entry = cmd.historyEntry
+    if (!entry) continue
+    if (/^\s*[!/]/.test(entry.display ?? '')) continue
+    if (
+      (cmd as { inputSource?: string }).inputSource === 'suggestion_accepted'
+    ) {
+      continue
+    }
+    try {
+      addToHistory(entry)
+      cmd.historyEntry = undefined
+      flushed++
+    } catch (err) {
+      logError(toError(err))
+    }
+  }
+  return flushed
+}
+
+/**
+ * Official 2.1.333 (#257 `ql` in `chunk-4ffsqwr5.js @64114`): register an
+ * exit cleanup hook so prompts queued while Claude was working are saved to
+ * history if Claude Code exits before sending them.
+ */
+export function registerQueuedPromptHistoryExitCleanup(
+  getQueue: () => readonly QueuedCommand[],
+): () => void {
+  return registerCleanup(() => {
+    flushPendingQueuedPromptHistory(getQueue())
+  })
 }
 
 /** Official 2.1.328 `Un` / `eo` / `jRo` / `cIr` — prompt attachment classification & readFileState rollback. */

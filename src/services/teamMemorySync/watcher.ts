@@ -212,15 +212,30 @@ async function startFileWatcher(teamDir: string): Promise<void> {
     // recursive:true is idempotent — no existence check needed.
     await mkdir(teamDir, { recursive: true })
 
-    state.watcher = watch(
+    const watcher = watch(
       teamDir,
       { persistent: true, recursive: true },
-      (_eventType, filename) => {
+      (eventType, filename) => {
         const liveState = stateRef.deref()
         const session = rootSessionRef.deref()
         if (!liveState || !session) return
         runWithSession(session, () => {
           if (filename === null) {
+            // Official 2.1.333 #222: on Windows, deleted watched folder can
+            // spin emitting rename+null; close the watcher if teamDir is gone.
+            if (process.platform === 'win32' && eventType === 'rename') {
+              void stat(teamDir).catch((err: NodeJS.ErrnoException) => {
+                if (err.code === 'ENOENT' && liveState.watcher === watcher) {
+                  liveState.watcher = null
+                  try {
+                    watcher.close()
+                  } catch {
+                    // ignore
+                  }
+                }
+              })
+              return
+            }
             schedulePush(liveState)
             return
           }
@@ -252,11 +267,34 @@ async function startFileWatcher(teamDir: string): Promise<void> {
         })
       },
     )
-    state.watcher.on('error', err => {
+    state.watcher = watcher
+    watcher.on('error', err => {
       logForDebugging(
         `team-memory-watcher: fs.watch error: ${errorMessage(err)}`,
         { level: 'warn' },
       )
+      // Official 2.1.333 #222: close failing watcher on Windows / deleted dir
+      // so an idle session never uses a full CPU core.
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : undefined
+      if (
+        process.platform === 'win32' ||
+        code === 'ENOENT' ||
+        code === 'EPERM' ||
+        code === 'ENOTDIR'
+      ) {
+        const liveState = stateRef.deref()
+        if (liveState && liveState.watcher === watcher) {
+          liveState.watcher = null
+        }
+        try {
+          watcher.close()
+        } catch {
+          // ignore
+        }
+      }
     })
     logForDebugging(`team-memory-watcher: watching ${teamDir}`, {
       level: 'debug',

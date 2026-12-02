@@ -184,6 +184,7 @@ function createSessionFunctionHooksModulesState() {
   const paneOpenIds = new Set<string>()
   let shownPaneId: string | null = null
   let focusedPaneId: string | null = null
+  let enteredPaneId: string | null = null
   const paneClosing = new Set<string>()
   const askedPanes: AskedPaneRef[] = []
   const hdPluginLiveBump = scheduleHdPluginBump('live')
@@ -343,6 +344,12 @@ function createSessionFunctionHooksModulesState() {
     },
     set focusedPaneId(v: string | null) {
       focusedPaneId = v
+    },
+    get enteredPaneId(): string | null {
+      return enteredPaneId
+    },
+    set enteredPaneId(v: string | null) {
+      enteredPaneId = v
     },
     paneClosing,
     unplacedPanes: slotVal<PluginPaneEntry[]>([]),

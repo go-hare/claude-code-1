@@ -83,6 +83,11 @@ import { StructuredIO } from 'src/cli/structuredIO.js'
 import { fromArray } from 'src/utils/generators.js'
 import type { SDKUserMessage } from 'src/entrypoints/agentSdkTypes.js'
 import { RemoteIO } from 'src/cli/remoteIO.js'
+import {
+  formatEarlierMessagesNotLoadedNotice,
+  hasMissingEarlierMessages,
+} from 'src/utils/sessionStorage/transcriptLoader.js'
+import { enqueueSdkEvent } from 'src/utils/sdkEventQueue.js'
 import { getCoordinatorModeModule } from './featureLoaders.js'
 import { reportPrintStartupFatalToJobDir } from './startupAndAccount.js'
 
@@ -152,6 +157,60 @@ export function formatResumeLoadError(
   }
 }
 
+/**
+ * Official 2.1.332 (#7 `Ys.tell` / `BQi` in `chunk-d3ddcmea.js @59914`):
+ * Build the informational warning notice emitted on the SDK stream for VS Code
+ * and Claude Desktop's Code tab when earlier messages from a resumed session
+ * weren't loaded.
+ */
+export function createMissingEarlierMessagesNotice(cutOffAt?: string): {
+  type: 'system'
+  subtype: 'informational'
+  content: string
+  level: 'warning'
+  uuid: string
+  session_id: string
+  cutOffAt?: string
+} {
+  const subject =
+    cutOffAt && Number.isFinite(Date.parse(cutOffAt))
+      ? `Messages in this session from before ${new Date(cutOffAt).toLocaleString()}`
+      : undefined
+  return {
+    type: 'system',
+    subtype: 'informational',
+    content: formatEarlierMessagesNotLoadedNotice(subject),
+    level: 'warning',
+    uuid: randomUUID(),
+    session_id: getSessionId(),
+    ...(cutOffAt ? { cutOffAt } : {}),
+  }
+}
+
+export function maybeEmitMissingEarlierMessagesNotice(
+  result: {
+    messages: Message[]
+    readTruncated?: boolean
+    cutOffAt?: string
+  },
+  outputFormat: string | undefined,
+): ReturnType<typeof createMissingEarlierMessagesNotice> | undefined {
+  const rawMsgs = result.messages as unknown as Record<string, unknown>[]
+  if (!hasMissingEarlierMessages(rawMsgs, result.readTruncated)) {
+    return undefined
+  }
+  const firstCutOff =
+    result.cutOffAt ??
+    (rawMsgs[0] && typeof rawMsgs[0].cutOffAt === 'string'
+      ? rawMsgs[0].cutOffAt
+      : undefined)
+  const notice = createMissingEarlierMessagesNotice(firstCutOff)
+  if (outputFormat === 'stream-json') {
+    enqueueSdkEvent(notice)
+  }
+  return notice
+}
+
 export type LoadInitialMessagesResult = {
   messages: Message[]
   turnInterruptionState?: TurnInterruptionState
@@ -161,6 +220,10 @@ export type LoadInitialMessagesResult = {
   overdueSessionStartHooks?: OverdueSessionStartHooks
   codeModeWaitForNextPrompt?: boolean
   codeModeSwitched?: boolean
+  /** Official 2.1.332 (#7): emitted when earlier messages weren't loaded. */
+  missingEarlierMessagesNotice?: ReturnType<
+    typeof createMissingEarlierMessagesNotice
+  >
 }
 
 function applyPrintPlanModeResume<TState extends HeadlessAppState = AppState>(
@@ -368,6 +431,16 @@ export async function loadInitialMessages<
           },
         )
 
+        const missingEarlierMessagesNotice =
+          maybeEmitMissingEarlierMessagesNotice(
+            result as {
+              messages: Message[]
+              readTruncated?: boolean
+              cutOffAt?: string
+            },
+            options.outputFormat,
+          )
+
         return {
           messages: result.messages,
           turnInterruptionState: result.turnInterruptionState,
@@ -375,6 +448,9 @@ export async function loadInitialMessages<
           planModeOnResume,
           deferredToolUse: result.deferredToolUse,
           overdueSessionStartHooks: result.overdueSessionStartHooks,
+          ...(missingEarlierMessagesNotice
+            ? { missingEarlierMessagesNotice }
+            : {}),
           ...(continueCodeModePlan.waitForNextPrompt
             ? { codeModeWaitForNextPrompt: true }
             : {}),
@@ -805,6 +881,16 @@ export async function loadInitialMessages<
       }
       applyCodeModePlan(resumeCodeModePlan)
 
+      const missingEarlierMessagesNotice =
+        maybeEmitMissingEarlierMessagesNotice(
+          result as {
+            messages: Message[]
+            readTruncated?: boolean
+            cutOffAt?: string
+          },
+          options.outputFormat,
+        )
+
       return {
         messages: result.messages,
         turnInterruptionState: result.turnInterruptionState,
@@ -812,6 +898,9 @@ export async function loadInitialMessages<
         planModeOnResume,
         deferredToolUse: result.deferredToolUse,
         overdueSessionStartHooks: result.overdueSessionStartHooks,
+        ...(missingEarlierMessagesNotice
+          ? { missingEarlierMessagesNotice }
+          : {}),
         ...(resumeCodeModePlan.waitForNextPrompt
           ? { codeModeWaitForNextPrompt: true }
           : {}),

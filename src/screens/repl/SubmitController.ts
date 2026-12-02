@@ -54,6 +54,7 @@ import {
   type HandlePromptSubmitParams,
   handlePromptSubmit,
   type PromptInputHelpers,
+  registerQueuedPromptHistoryExitCleanup,
 } from '../../utils/handlePromptSubmit.js'
 import { isCommandImmediate } from '../../utils/immediateCommand.js'
 import { logError } from '../../utils/log.js'
@@ -230,12 +231,18 @@ export class SubmitController {
   readonly #queryGuard: QueryGuard
   #submitDepth = 0
   #disposed = false
+  readonly #unregisterHistoryExitCleanup: () => void
 
   constructor(options: SubmitControllerOptions) {
     this.#store = options.store
     this.#turnController = options.turnController
     this.#messageQueue = options.messageQueue
     this.#queryGuard = options.queryGuard
+    // Official 2.1.333 (#257): persist queued prompts typed while Claude was
+    // working into history if Claude Code exits before sending them.
+    this.#unregisterHistoryExitCleanup = registerQueuedPromptHistoryExitCleanup(
+      () => this.#messageQueue.getCommands(),
+    )
   }
 
   get isSubmitting(): boolean {
@@ -1250,5 +1257,6 @@ export class SubmitController {
 
   dispose(): void {
     this.#disposed = true
+    this.#unregisterHistoryExitCleanup()
   }
 }

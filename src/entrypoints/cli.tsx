@@ -52,6 +52,30 @@ if (forceInteractiveEarly) {
 // eslint-disable-next-line custom-rules/no-top-level-side-effects, custom-rules/no-process-env-top-level
 process.env.NoDefaultCurrentDirectoryInExePath = '1';
 
+/**
+ * Gold 334 (#80/#264): harden Windows startup on company PCs and machines with
+ * security/EDR software by guarding early stdout/stderr pipe errors so transient
+ * console handle errors never cause a silent exit with no output shortly after start.
+ */
+export function installWindowsEarlyStartupGuards(
+  platform: NodeJS.Platform = process.platform,
+  streams: {
+    stdout?: { on?: (event: string, listener: (err: NodeJS.ErrnoException) => void) => unknown };
+    stderr?: { on?: (event: string, listener: (err: NodeJS.ErrnoException) => void) => unknown };
+  } = { stdout: process.stdout, stderr: process.stderr },
+): boolean {
+  if (platform !== 'win32') return false;
+  const ignoreTransientStreamError = (err: NodeJS.ErrnoException) => {
+    if (err && (err.code === 'EPIPE' || err.code === 'EAGAIN' || err.code === 'EINVAL' || err.code === 'EOF')) {
+      return;
+    }
+  };
+  streams.stdout?.on?.('error', ignoreTransientStreamError);
+  streams.stderr?.on?.('error', ignoreTransientStreamError);
+  return true;
+}
+installWindowsEarlyStartupGuards();
+
 // #626: chalk's supports-color returns Math.min(parseInt(FORCE_COLOR, 10), 3)
 // without a lower bound; negative values (e.g. FORCE_COLOR=-1) throw
 // "The `level` option should be an integer from 0 to 3" at module load.

@@ -168,51 +168,84 @@ export function collectRecentSuccessfulTools(
 // getTurnZeroSkillDiscovery — keeps the 'skill_discovery' string literal inside
 // a feature-gated module so it doesn't leak into external builds.
 
+const CJK_BOUNDARY_CHARS = '\u3002\u3001\uFF1F\uFF01'
+
+function isAsciiWordChar(str: string, index: number): boolean {
+  const code = str.charCodeAt(index)
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    code === 95 ||
+    (code >= 97 && code <= 122)
+  )
+}
+
+/**
+ * Official 2.1.332 #17 (`M7o`): linear-time `@`-mention scanner replacing the
+ * backtracking `/(^|[\s。、？！])@([^\s]+)\b/g` regex, which froze on prompts
+ * containing `@` followed by a huge unbroken token (e.g. minified CSS with
+ * embedded base64 fonts).
+ */
+function extractUnquotedAtMentions(
+  masked: string,
+  requireColon: boolean,
+): string[] {
+  const results: string[] = []
+  const nonWs = /[^\s]+/y
+  for (let i = masked.indexOf('@'); i !== -1; i = masked.indexOf('@', i + 1)) {
+    const prev = masked.charAt(i - 1)
+    if (prev.trim() !== '' && !CJK_BOUNDARY_CHARS.includes(prev)) continue
+    nonWs.lastIndex = i
+    const match = nonWs.exec(masked)
+    if (!match) continue
+    const token = match[0]
+    i += token.length
+    const colonIndex = requireColon ? token.indexOf(':', 2) : 0
+    if (colonIndex === -1) continue
+    let end = token.length
+    while (
+      end >= colonIndex + 2 &&
+      isAsciiWordChar(token, end - 1) === isAsciiWordChar(token, end)
+    ) {
+      end--
+    }
+    if (end >= colonIndex + 2) {
+      results.push(token.slice(1, end))
+    }
+  }
+  return results
+}
+
+function extractQuotedAtMentions(masked: string): string[] {
+  const quotedAtMentionRegex = /(?:^|[\s。、？！])@"([^"]+)"/g
+  const matches: string[] = []
+  let match: RegExpExecArray | null
+  while ((match = quotedAtMentionRegex.exec(masked)) !== null) {
+    if (match[1] && !match[1].endsWith(' (agent)')) {
+      matches.push(match[1])
+    }
+  }
+  return matches
+}
+
 export function extractAtMentionedFiles(content: string): string[] {
   const masked = maskPickedRefs(content)
   // Extract filenames mentioned with @ symbol, including line range syntax: @file.txt#L10-20
   // Also supports quoted paths for files with spaces: @"my/file with spaces.txt"
-  // Example: "foo bar @baz moo" would extract "baz"
-  // Example: 'check @"my file.txt" please' would extract "my file.txt"
-
-  // Two patterns: quoted paths and regular paths
-  const quotedAtMentionRegex = /(^|[\s。、？！])@"([^"]+)"/g
-  const regularAtMentionRegex = /(^|[\s。、？！])@([^\s]+)\b/g
-
-  const quotedMatches: string[] = []
-  const regularMatches: string[] = []
-
-  // Extract quoted mentions first (skip agent mentions like @"code-reviewer (agent)")
-  let match
-  while ((match = quotedAtMentionRegex.exec(masked)) !== null) {
-    if (match[2] && !match[2].endsWith(' (agent)')) {
-      quotedMatches.push(match[2]) // The content inside quotes
-    }
-  }
-
-  // Extract regular mentions
-  const regularMatchArray: string[] = masked.match(regularAtMentionRegex) ?? []
-  regularMatchArray.forEach(match => {
-    const filename = match.slice(match.indexOf('@') + 1)
-    // Don't include if it starts with a quote (already handled as quoted)
-    if (!filename.startsWith('"')) {
-      regularMatches.push(filename)
-    }
-  })
-
-  // Combine and deduplicate
+  const quotedMatches = extractQuotedAtMentions(masked)
+  const regularMatches = extractUnquotedAtMentions(masked, false).filter(
+    filename => !filename.startsWith('"'),
+  )
   return uniq([...quotedMatches, ...regularMatches])
 }
 
 export function extractMcpResourceMentions(content: string): string[] {
   const masked = maskPickedRefs(content)
   // Extract MCP resources mentioned with @ symbol in format @server:uri
-  // Example: "@server1:resource/path" would extract "server1:resource/path"
-  const atMentionRegex = /(^|[\s。、？！])@([^\s]+:[^\s]+)\b/g
-  const matches = masked.match(atMentionRegex) || []
-
-  // Remove the prefix (everything before @) from each match
-  return uniq(matches.map(match => match.slice(match.indexOf('@') + 1)))
+  const quotedResources = extractQuotedAtMentions(masked).filter(
+    m => /\s/.test(m) && m.slice(1, -1).includes(':'),
+  )
+  return uniq([...quotedResources, ...extractUnquotedAtMentions(masked, true)])
 }
 
 export function extractAgentMentions(content: string): string[] {

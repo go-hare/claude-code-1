@@ -164,12 +164,17 @@ export function useHistorySearch(
           item.value.pastedContents,
         )
 
-        const lowerQuery = historyQuery.toLowerCase()
+        const lowerQuery = historyQuery.normalize('NFC').toLowerCase()
+        const displayLower = display.toLowerCase()
+        const expandedLower = expandHistoryEntryForSearch(
+          display,
+          item.value.pastedContents,
+        ).toLowerCase()
         const matched =
-          display.toLowerCase().includes(lowerQuery) ||
-          expandHistoryEntryForSearch(display, item.value.pastedContents)
-            .toLowerCase()
-            .includes(lowerQuery)
+          displayLower.includes(lowerQuery) ||
+          displayLower.normalize('NFC').includes(lowerQuery) ||
+          expandedLower.includes(lowerQuery) ||
+          expandedLower.normalize('NFC').includes(lowerQuery)
         if (matched && !seenPrompts.current.has(identity)) {
           seenPrompts.current.add(identity)
           setHistoryMatch(item.value)

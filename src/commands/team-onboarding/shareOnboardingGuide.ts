@@ -5,8 +5,15 @@ import { z } from 'zod/v4'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { logEvent } from '../../services/analytics/index.js'
 import { buildTool, type ToolResultBlockParam } from '../../Tool.js'
+import {
+  getAnthropicApiKey,
+  getClaudeAIOAuthTokens,
+  isClaudeAISubscriber,
+} from '../../utils/auth.js'
 import { getCwd } from '../../utils/cwd.js'
 import { lazySchema } from '../../utils/lazySchema.js'
+import { getAPIProvider } from '../../utils/model/providers.js'
+import { isEssentialTrafficOnly } from '../../utils/privacyLevel.js'
 
 export const SHARE_ONBOARDING_GUIDE_TOOL_NAME = 'ShareOnboardingGuide'
 
@@ -21,9 +28,48 @@ export function isTeamOnboardingEnabled(): boolean {
   )
 }
 
-/** Official Xrn — ShareOnboardingGuide tool enable gate (default false). */
+/**
+ * Official 2.1.333 #328 (`q1o` + `Zuo`): session is authenticated on the user's
+ * first-party claude.ai login (no API key / custom auth / non-firstParty base URL).
+ */
+export function isClaudeAiSessionEligibleForOnboardingShare(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!isClaudeAISubscriber()) return false
+  if (getAnthropicApiKey()) return false
+  if (getAPIProvider() !== 'firstParty') return false
+  if (
+    env.ANTHROPIC_CUSTOM_HEADERS &&
+    /authorization|x-api-key/i.test(env.ANTHROPIC_CUSTOM_HEADERS)
+  ) {
+    return false
+  }
+  const baseUrl = env.ANTHROPIC_BASE_URL
+  if (baseUrl && !/^https:\/\/api\.anthropic\.com(?:\/|$)/i.test(baseUrl)) {
+    return false
+  }
+  return getClaudeAIOAuthTokens()?.accessToken != null
+}
+
+/** Official Xrn / wXn (#328) — ShareOnboardingGuide tool enable gate (default false). */
 export function isShareOnboardingGuideEnabled(): boolean {
   if (!isTeamOnboardingEnabled()) return false
+  if (isEssentialTrafficOnly()) return false
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { isRemotePolicyAllowed } =
+      require('../../services/policyLimits/index.js') as typeof import('../../services/policyLimits/index.js')
+    if (!isRemotePolicyAllowed('allow_team_onboarding')) return false
+  } catch {
+    // policyLimits optional in isolated test environments
+  }
+  if (!getClaudeAIOAuthTokens()?.accessToken) return false
+  if (
+    getFeatureValue_CACHED_MAY_BE_STALE('tengu_crispy_pine', true) === true &&
+    !isClaudeAiSessionEligibleForOnboardingShare()
+  ) {
+    return false
+  }
   return (
     getFeatureValue_CACHED_MAY_BE_STALE('tengu_flint_harbor_share', false) ===
     true

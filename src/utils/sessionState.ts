@@ -62,6 +62,18 @@ export type SessionExternalMetadata = {
   // this key). Callers may still set a string; Host sees it via stream mirror.
   task_summary?: string | null
   is_ultracode_active?: boolean | null
+  /** Official 2.1.333 (#270): active/terminal goal snapshot for Desktop/host UIs. */
+  goal?: GoalMetadataSnapshot | null
+}
+
+/** Official 2.1.333 (#270): goal snapshot mirrored via session_metadata / onGoalReported. */
+export type GoalMetadataSnapshot = {
+  condition: string
+  iterations: number
+  set_at: number
+  tokens_at_start: number
+  last_reason?: string
+  met?: boolean
 }
 
 /**
@@ -90,6 +102,8 @@ type SessionMetadataListenerOptions = {
 type SessionInternalMetadataChangedListener = (
   metadata: Record<string, unknown>,
 ) => void
+type GoalReportedListener = (goal: GoalMetadataSnapshot | null) => void
+type HeldRequiresActionProvider = () => RequiresActionDetails | undefined
 
 type SessionStateHostState = {
   stateListener: SessionStateChangedListener | null
@@ -97,6 +111,10 @@ type SessionStateHostState = {
   permissionModeListener: PermissionModeChangedListener | null
   waitingOnUserListener: WaitingOnUserChangedListener | null
   internalMetadataListener: SessionInternalMetadataChangedListener | null
+  /** Official 2.1.333 (#270): local/SSH/WSL goal metadata forwarder hook (`onGoalReported`). */
+  goalReportedListener: GoalReportedListener | null
+  /** Official 2.1.332 (#66): standing prompt / parked permission provider (`heldRequiresAction`). */
+  heldRequiresActionProvider: HeldRequiresActionProvider | null
   workerPermissionModeRecordEnabled: boolean
   ultracodeActiveSent: boolean | undefined
   ultracodeActiveWritten: boolean
@@ -106,6 +124,7 @@ type SessionStateHostState = {
    */
   nestedChainIdleTracker: NestedChainIdleTracker
   hasPendingAction: boolean
+  hasTerminalGoalSnapshot: boolean
   isTurnKeptOpen: boolean
   wipeOwedAfterCompact: boolean
   currentState: SessionState
@@ -120,6 +139,8 @@ const sessionStateHostSlot = new HostSlot<SessionStateHostState>(() => {
     permissionModeListener: null,
     waitingOnUserListener: null,
     internalMetadataListener: null,
+    goalReportedListener: null,
+    heldRequiresActionProvider: null,
     workerPermissionModeRecordEnabled: false,
     ultracodeActiveSent: false,
     ultracodeActiveWritten: false,
@@ -129,6 +150,7 @@ const sessionStateHostSlot = new HostSlot<SessionStateHostState>(() => {
       },
     }),
     hasPendingAction: false,
+    hasTerminalGoalSnapshot: false,
     isTurnKeptOpen: false,
     wipeOwedAfterCompact: false,
     currentState: 'idle',
@@ -320,10 +342,61 @@ export function wipeTurnScopedMetadata(): void {
   }
 }
 
+/**
+ * Official 2.1.333 (#270 `onGoalReported`): register a forwarder for goal
+ * metadata updates so local, SSH, and WSL sessions mirror active goal state
+ * onto the SDK stream (`system/session_metadata`).
+ */
+export function setGoalReportedListener(cb: GoalReportedListener | null): void {
+  getSessionStateHost().goalReportedListener = cb
+}
+
+/**
+ * Official 2.1.332 (#66 `heldRequiresAction`): register a provider that
+ * returns any standing permission/dialog prompt still awaiting user input,
+ * preventing background task reports from clearing `requires_action`.
+ */
+export function setHeldRequiresActionProvider(
+  provider: HeldRequiresActionProvider | null,
+): void {
+  getSessionStateHost().heldRequiresActionProvider = provider
+}
+
+/** Official 2.1.332 (#66): current standing prompt details, if any. */
+export function getHeldRequiresAction(): RequiresActionDetails | undefined {
+  return getSessionStateHost().heldRequiresActionProvider?.()
+}
+
+/**
+ * Official 2.1.332 (#66 `decideIdleReport` in `chunk-jd7trdek.js @205907`):
+ * Before transitioning a session to `'idle'` (e.g. after a background task's
+ * report finishes), check whether a standing prompt / parked permission is
+ * still waiting for user input. If so, withhold `'idle'` and re-assert
+ * `'requires_action'` with the held card details if state drifted.
+ */
+export function decideIdleReportState(): 'idle' | 'withheld' {
+  const hostState = getSessionStateHost()
+  if (hostState.isTurnKeptOpen) {
+    return 'withheld'
+  }
+  const held = hostState.heldRequiresActionProvider?.()
+  if (held) {
+    if (hostState.currentState !== 'requires_action') {
+      notifySessionStateChanged('requires_action', held)
+    }
+    return 'withheld'
+  }
+  return 'idle'
+}
+
 export function notifySessionStateChanged(
   state: SessionState,
   details?: RequiresActionDetails,
-  options?: { keepsTurnScopedMetadata?: boolean },
+  options?: {
+    keepsTurnScopedMetadata?: boolean
+    /** Official 2.1.332 (#66): keep standing requires_action/pending_action across background task reports. */
+    preservePendingAction?: boolean
+  },
 ): void {
   const hostState = getSessionStateHost()
   // Official 2.1.332 (#65): if a turn is pinned open (e.g. `/compact` in
@@ -332,10 +405,26 @@ export function notifySessionStateChanged(
   if (state === 'idle' && hostState.isTurnKeptOpen) {
     return
   }
-  hostState.currentState = state
+  // Official 2.1.332 (#66): when a background task notification runs while a
+  // standing prompt (`requires_action`) is active, do not lose the "needs
+  // input" status or wipe `pending_action`.
+  const heldStanding = hostState.heldRequiresActionProvider?.()
+  if (state === 'idle' && heldStanding !== undefined) {
+    if (hostState.currentState !== 'requires_action') {
+      notifySessionStateChanged('requires_action', heldStanding)
+    }
+    return
+  }
+  const keepPendingForBg =
+    options?.preservePendingAction === true &&
+    (hostState.hasPendingAction || heldStanding !== undefined)
+  hostState.currentState = keepPendingForBg ? 'requires_action' : state
   // Official Imn.notifyStateChanged — keep nested-chain waitingOnUser in sync.
-  hostState.nestedChainIdleTracker.setState(state)
-  hostState.stateListener?.(state, details)
+  hostState.nestedChainIdleTracker.setState(hostState.currentState)
+  hostState.stateListener?.(
+    hostState.currentState,
+    keepPendingForBg ? (heldStanding ?? details) : details,
+  )
 
   // Mirror details into external_metadata so GetSession carries the
   // pending-action context without proto changes. Cleared via RFC 7396
@@ -362,7 +451,7 @@ export function notifySessionStateChanged(
       pending_action: details,
       ...(postTurn !== undefined ? { post_turn_summary: postTurn } : {}),
     })
-  } else if (hostState.hasPendingAction) {
+  } else if (hostState.hasPendingAction && !keepPendingForBg) {
     hostState.hasPendingAction = false
     notifySessionMetadataChanged({
       pending_action: null,
@@ -497,6 +586,12 @@ export function notifySessionMetadataChanged(
     hostState.ultracodeActiveSent = metadata.is_ultracode_active === true
     hostState.ultracodeActiveWritten = true
   }
+  // Official 2.1.333 (#270 `onGoalReported` in `chunk-xpk7x7k8.js @15578`):
+  // forward goal metadata updates so local/SSH/WSL Desktop hosts see active goals.
+  if ('goal' in metadata) {
+    hostState.hasTerminalGoalSnapshot = metadata.goal?.met === true
+    hostState.goalReportedListener?.(metadata.goal ?? null)
+  }
   // densable 2.1.211 notifyMetadataChanged: stream system/task_summary so
   // non-CCR Hosts mirror external_metadata.task_summary (detail null = clear).
   if (Object.hasOwn(metadata, 'task_summary')) {
@@ -613,8 +708,13 @@ export function resetSessionStateForTests(): void {
   hostState.permissionModeListener = null
   hostState.waitingOnUserListener = null
   hostState.internalMetadataListener = null
+  hostState.goalReportedListener = null
+  hostState.heldRequiresActionProvider = null
   hostState.workerPermissionModeRecordEnabled = false
   hostState.hasPendingAction = false
+  hostState.hasTerminalGoalSnapshot = false
+  hostState.isTurnKeptOpen = false
+  hostState.wipeOwedAfterCompact = false
   hostState.currentState = 'idle'
   hostState.currentAutomationState = null
   hostState.currentMetadata = {}

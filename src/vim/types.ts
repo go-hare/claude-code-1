@@ -144,6 +144,7 @@ export type RecordedChange =
     }
   | { type: 'replace'; char: string; count: number }
   | { type: 'x'; count: number }
+  | { type: 'substitute'; count: number; insertedText?: string }
   | { type: 'toggleCase'; count: number }
   | { type: 'indent'; dir: '>' | '<'; count: number }
   | { type: 'openLine'; direction: 'above' | 'below' }
@@ -152,6 +153,18 @@ export type RecordedChange =
   | {
       type: 'visualOp'
       op: Operator
+      span: number
+      linewise: boolean
+    }
+  | {
+      type: 'visualReplace'
+      char: string
+      span: number
+      linewise: boolean
+    }
+  | {
+      type: 'visualCase'
+      caseOp: 'upper' | 'lower' | 'toggle'
       span: number
       linewise: boolean
     }
@@ -182,6 +195,7 @@ export function isChangeOperatorRecord(
   if (!change) return false
   switch (change.type) {
     case 'openLine':
+    case 'substitute':
       return true
     case 'operator':
     case 'operatorFind':

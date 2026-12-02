@@ -18,9 +18,12 @@ import {
   executeOperatorTextObj,
   executePaste,
   executeReplace,
+  executeSubstitute,
   executeToggleCase,
   executeX,
+  repeatVisualCase,
   repeatVisualOp,
+  repeatVisualReplace,
   type OperatorContext,
 } from '../vim/operators.js'
 import {
@@ -257,6 +260,18 @@ export function useVimInput(props: UseVimInputProps): VimInputState {
 
       case 'x':
         executeX(change.count, ctx)
+        break
+
+      case 'substitute':
+        executeSubstitute(change.count, ctx)
+        break
+
+      case 'visualReplace':
+        repeatVisualReplace(change.char, change.span, change.linewise, ctx)
+        break
+
+      case 'visualCase':
+        repeatVisualCase(change.caseOp, change.span, change.linewise, ctx)
         break
 
       case 'replace':
@@ -612,27 +627,30 @@ export function useVimInput(props: UseVimInputProps): VimInputState {
       cursorMovedOrMutated = true
     })
 
-    // Backspace/Delete are only mapped in motion-expecting states. In
-    // literal-char states (replace, find, operatorFind), mapping would turn
-    // r+Backspace into "replace with h" and df+Delete into "delete to next x".
-    // Delete additionally skips count state: in vim, N<Del> removes a count
-    // digit rather than executing Nx; we don't implement digit removal but
-    // should at least not turn a cancel into a destructive Nx.
+    // Backspace/Delete and arrow keys must not map to motions in literal-char
+    // states (`replace`, `find`, `operatorFind`): official 2.1.334 (#480) maps
+    // arrows/BS/Del to '' in those states so r<Right> or f<Left> cancels
+    // instead of acting as rl / fh.
     const expectsMotion =
       state.command.type === 'idle' ||
       state.command.type === 'count' ||
       state.command.type === 'operator' ||
       state.command.type === 'operatorCount'
+    const expectsLiteralChar =
+      state.command.type === 'replace' ||
+      state.command.type === 'find' ||
+      state.command.type === 'operatorFind'
 
-    // Map arrow keys to vim motions in NORMAL mode
+    // Map arrow keys to vim motions in NORMAL mode (except literal-char states)
     let vimInput = input
-    if (key.leftArrow) vimInput = 'h'
-    else if (key.rightArrow) vimInput = 'l'
-    else if (key.upArrow) vimInput = 'k'
-    else if (key.downArrow) vimInput = 'j'
+    if (key.leftArrow) vimInput = expectsLiteralChar ? '' : 'h'
+    else if (key.rightArrow) vimInput = expectsLiteralChar ? '' : 'l'
+    else if (key.upArrow) vimInput = expectsLiteralChar ? '' : 'k'
+    else if (key.downArrow) vimInput = expectsLiteralChar ? '' : 'j'
     else if (expectsMotion && key.backspace) vimInput = 'h'
     else if (expectsMotion && state.command.type !== 'count' && key.delete)
       vimInput = 'x'
+    else if (expectsLiteralChar && (key.backspace || key.delete)) vimInput = ''
 
     const result = transition(state.command, vimInput, ctx)
 

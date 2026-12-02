@@ -1,7 +1,8 @@
 import { feature } from 'bun:bundle';
 import chalk from 'chalk';
 import { mkdir } from 'fs/promises';
-import { join } from 'path';
+import { homedir } from 'os';
+import { join, sep } from 'path';
 import * as React from 'react';
 import { use, useEffect, useState } from 'react';
 import { getOriginalCwd } from '../../bootstrap/state.js';
@@ -50,6 +51,21 @@ type Props = {
   onSelect: (path: string) => void;
   onCancel: () => void;
 };
+
+/**
+ * Official 2.1.334 #487 (`Saved in ${Ns(o).replaceAll(sep, "/")}`):
+ * Format the user memory description from the resolved `userMemoryPath`
+ * (respecting `CLAUDE_CONFIG_DIR`) with `~` contraction for the home directory.
+ */
+export function formatUserMemoryDescription(userMemoryPath: string, homeDir: string = homedir()): string {
+  const withTilde =
+    userMemoryPath === homeDir
+      ? '~'
+      : userMemoryPath.startsWith(homeDir + sep) || userMemoryPath.startsWith(`${homeDir}/`)
+        ? `~${userMemoryPath.slice(homeDir.length)}`
+        : userMemoryPath;
+  return `Saved in ${withTilde.replaceAll(sep, '/')}`;
+}
 
 export function MemoryFileSelector({ onSelect, onCancel }: Props): React.ReactNode {
   const existingMemoryFiles = use(getMemoryFiles()) as MemoryFileInfo[];
@@ -121,7 +137,7 @@ export function MemoryFileSelector({ onSelect, onCancel }: Props): React.ReactNo
     const isGit = projectIsInGitRepo(getOriginalCwd());
 
     if (file.type === 'User' && !file.isNested) {
-      description = 'Saved in ~/.claude/CLAUDE.md';
+      description = formatUserMemoryDescription(userMemoryPath);
     } else if (file.type === 'Project' && !file.isNested && file.path === projectMemoryPath) {
       description = `${isGit ? 'Checked in at' : 'Saved in'} ./CLAUDE.md`;
     } else if (file.parent) {

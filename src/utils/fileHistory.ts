@@ -1,5 +1,4 @@
 import { createHash, type UUID } from 'crypto'
-import { diffLines } from 'diff'
 import { constants as fsConstants, type Stats } from 'fs'
 import {
   chmod,
@@ -34,6 +33,7 @@ import type { LogOption } from 'src/types/logs.js'
 import { inspect } from 'util'
 import { resolveUserIntentSetting } from './config.js'
 import { logForDebugging } from './debug.js'
+import { fastDiffLines, type FastDiffOptions } from './diff.js'
 import { isDisklessActive, logDisklessWriteSkipped } from './disklessGuards.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from './envUtils.js'
 import { getErrnoCode, isENOENT } from './errors.js'
@@ -1437,17 +1437,91 @@ function compareStatsAndContent<T extends boolean | Promise<boolean>>(
   return compareContent()
 }
 
+/** Gold 334 `xms` (#18): cap per-file read size when computing rewind diff stats. */
+const MAX_DIFF_STATS_BYTES = 8 * 1024 * 1024
+/** Gold 334 `Oms` (#18): bounded Myers search budget for rewind diff stats. */
+const DIFF_STATS_FAST_OPTIONS: FastDiffOptions = {
+  maxSearchSteps: 12_500_000,
+  timeout: 500,
+}
+
+function splitLinesForStats(text: string): string[] {
+  const lines = text.split('\n')
+  if (lines.at(-1) === '') lines.pop()
+  return lines
+}
+
 /**
- * Read a file for diff stats, distinguishing ENOENT (genuinely absent) from
- * read failures (EACCES, EIO, EISDIR, etc.) so unreadable files degrade to
- * `hasUncheckedFiles` instead of falsely diffing against empty content (#2085).
+ * Gold 334 `k1e` (#18/#310): computes insertions/deletions between two strings
+ * using bounded `fastDiffLines`, falling back to O(N) multiset line counting
+ * if a large rewrite exceeds the diff budget so opening `/rewind` never freezes.
+ */
+export function computeLineDiffStats(
+  oldText: string | null | undefined,
+  newText: string | null | undefined,
+  options: FastDiffOptions = DIFF_STATS_FAST_OPTIONS,
+): { insertions: number; deletions: number } | undefined {
+  if (oldText === newText) return undefined
+  const a = oldText ?? ''
+  const b = newText ?? ''
+  if (a === '' || b === '') {
+    return {
+      insertions: splitLinesForStats(b).length,
+      deletions: splitLinesForStats(a).length,
+    }
+  }
+  const changes = fastDiffLines(a, b, options)
+  if (changes) {
+    let insertions = 0
+    let deletions = 0
+    for (const c of changes) {
+      if (c.added) insertions += c.count
+      else if (c.removed) deletions += c.count
+    }
+    return { insertions, deletions }
+  }
+  const oldLines = splitLinesForStats(a)
+  const newLines = splitLinesForStats(b)
+  const counts = new Map<string, number>()
+  for (const line of oldLines) {
+    counts.set(line, (counts.get(line) ?? 0) + 1)
+  }
+  let insertions = 0
+  for (const line of newLines) {
+    const remaining = counts.get(line)
+    if (remaining) {
+      counts.set(line, remaining - 1)
+    } else {
+      insertions++
+    }
+  }
+  return {
+    insertions,
+    deletions: oldLines.length - (newLines.length - insertions),
+  }
+}
+
+/**
+ * Read a file for diff stats with a byte cap (Gold 334 `j_e`), distinguishing
+ * ENOENT (absent), oversized files (returns `{ ok: true, oversized: true }`),
+ * and read failures (EACCES, EIO, EISDIR, etc.) so unreadable files degrade to
+ * `hasUncheckedFiles` instead of falsely diffing against empty content (#2085/#18).
  */
 async function readFileForDiffStats(
   path: string,
+  maxBytes: number = MAX_DIFF_STATS_BYTES,
 ): Promise<
-  { ok: true; content: string | null } | { ok: false; error: unknown }
+  | { ok: true; content: string | null; oversized?: boolean }
+  | { ok: false; error: unknown }
 > {
   try {
+    const st = await stat(path)
+    if (!st.isFile()) {
+      return { ok: false, error: new Error(`Not a regular file: ${path}`) }
+    }
+    if (st.size > maxBytes) {
+      return { ok: true, content: null, oversized: true }
+    }
     return { ok: true, content: await readFile(path, 'utf-8') }
   } catch (error) {
     if (isENOENT(error)) {
@@ -1473,10 +1547,14 @@ async function computeDiffStatsForFile(
       : undefined
 
     const [originalRead, backupRead] = await Promise.all([
-      readFileForDiffStats(originalFile),
+      readFileForDiffStats(originalFile, MAX_DIFF_STATS_BYTES),
       backupPath
-        ? readFileForDiffStats(backupPath)
-        : Promise.resolve({ ok: true as const, content: null }),
+        ? readFileForDiffStats(backupPath, MAX_DIFF_STATS_BYTES)
+        : Promise.resolve({
+            ok: true as const,
+            content: null,
+            oversized: false,
+          }),
     ])
 
     if (!originalRead.ok || !backupRead.ok) {
@@ -1486,6 +1564,17 @@ async function computeDiffStatsForFile(
         deletions,
         hasUncheckedFiles: true,
       }
+    }
+
+    // Gold 334 `Nms` (#18): skip full-file line diffing when either side exceeds
+    // 8 MiB; report whether the file changed via lightweight stat/content check.
+    if (originalRead.oversized || backupRead.oversized) {
+      const changed =
+        !backupFileName ||
+        (await checkOriginFileChanged(originalFile, backupFileName))
+      return changed
+        ? { filesChanged: [originalFile], insertions: 0, deletions: 0 }
+        : { filesChanged, insertions: 0, deletions: 0 }
     }
 
     const originalContent = originalRead.content
@@ -1501,16 +1590,15 @@ async function computeDiffStatsForFile(
 
     filesChanged.push(originalFile)
 
-    // Compute the diff
-    const changes = diffLines(originalContent ?? '', backupContent ?? '')
-    changes.forEach(c => {
-      if (c.added) {
-        insertions += c.count || 0
-      }
-      if (c.removed) {
-        deletions += c.count || 0
-      }
-    })
+    const counts = computeLineDiffStats(
+      originalContent ?? '',
+      backupContent ?? '',
+      DIFF_STATS_FAST_OPTIONS,
+    )
+    if (counts) {
+      insertions = counts.insertions
+      deletions = counts.deletions
+    }
   } catch (error) {
     logError(new Error(`FileHistory: Error generating diffStats: ${error}`))
     return {

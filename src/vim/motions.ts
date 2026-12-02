@@ -37,6 +37,19 @@ export function resolveMotion(
 }
 
 /**
+ * Official 2.1.334 (#480) `yt` — stop backward word motions (`b`/`B`) at empty
+ * lines (`\n\n`) instead of skipping right over them.
+ */
+function stopAtEmptyLine(from: Cursor, target: Cursor): Cursor {
+  const blankIdx = from.text
+    .slice(target.offset, from.offset)
+    .lastIndexOf('\n\n')
+  return blankIdx === -1
+    ? target
+    : new Cursor(from.measuredText, target.offset + blankIdx + 1)
+}
+
+/**
  * Apply a single motion step.
  */
 function applySingleMotion(key: string, cursor: Cursor): Cursor {
@@ -57,13 +70,13 @@ function applySingleMotion(key: string, cursor: Cursor): Cursor {
     case 'w':
       return cursor.nextVimWord()
     case 'b':
-      return cursor.prevVimWord()
+      return stopAtEmptyLine(cursor, cursor.prevVimWord())
     case 'e':
       return cursor.endOfVimWord()
     case 'W':
       return cursor.nextWORD()
     case 'B':
-      return cursor.prevWORD()
+      return stopAtEmptyLine(cursor, cursor.prevWORD())
     case 'E':
       return cursor.endOfWORD()
     case '0':

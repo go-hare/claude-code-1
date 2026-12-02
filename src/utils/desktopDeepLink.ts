@@ -196,42 +196,60 @@ export async function getDesktopInstallStatus(): Promise<DesktopInstallStatus> {
   return { status: 'ready', version }
 }
 
+export type DeepLinkLaunchSpec = {
+  command: string
+  args: string[]
+  options?: { windowsHide?: boolean; leftRunning?: boolean }
+}
+
+/**
+ * Gold 334 (#259): build the platform command + spawn options to open a
+ * `claude://` deep link. On Windows, passes `windowsHide: false` and
+ * `leftRunning: true` so `cmd /c start` does not inherit `SW_HIDE` into
+ * Claude Desktop's main window (which caused Desktop to start hidden).
+ */
+export function getDeepLinkLaunchSpec(
+  deepLinkUrl: string,
+  platform: NodeJS.Platform = process.platform,
+  devMode: boolean = isDevMode(),
+): DeepLinkLaunchSpec | null {
+  if (platform === 'darwin') {
+    if (devMode) {
+      return {
+        command: 'osascript',
+        args: [
+          '-e',
+          `tell application "Electron" to open location "${deepLinkUrl}"`,
+        ],
+      }
+    }
+    return { command: 'open', args: [deepLinkUrl] }
+  }
+  if (platform === 'linux') {
+    return { command: 'xdg-open', args: [deepLinkUrl] }
+  }
+  if (platform === 'win32') {
+    return {
+      command: 'cmd',
+      args: ['/c', 'start', '', deepLinkUrl],
+      options: { windowsHide: false, leftRunning: true },
+    }
+  }
+  return null
+}
+
 /**
  * Opens a deep link URL using the platform-specific mechanism.
  * Returns true if the command succeeded, false otherwise.
  */
 async function openDeepLink(deepLinkUrl: string): Promise<boolean> {
-  const platform = process.platform
   logForDebugging(`Opening deep link: ${deepLinkUrl}`)
-
-  if (platform === 'darwin') {
-    if (isDevMode()) {
-      // In dev mode, `open` launches a bare Electron binary (without app code)
-      // because setAsDefaultProtocolClient registers just the Electron executable.
-      // Use AppleScript to route the URL to the already-running Electron app.
-      const { code } = await execFileNoThrow('osascript', [
-        '-e',
-        `tell application "Electron" to open location "${deepLinkUrl}"`,
-      ])
-      return code === 0
-    }
-    const { code } = await execFileNoThrow('open', [deepLinkUrl])
-    return code === 0
-  } else if (platform === 'linux') {
-    const { code } = await execFileNoThrow('xdg-open', [deepLinkUrl])
-    return code === 0
-  } else if (platform === 'win32') {
-    // On Windows, use cmd /c start to open URLs
-    const { code } = await execFileNoThrow('cmd', [
-      '/c',
-      'start',
-      '',
-      deepLinkUrl,
-    ])
-    return code === 0
+  const spec = getDeepLinkLaunchSpec(deepLinkUrl)
+  if (!spec) {
+    return false
   }
-
-  return false
+  const { code } = await execFileNoThrow(spec.command, spec.args, spec.options)
+  return code === 0
 }
 
 /**

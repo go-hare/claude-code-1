@@ -80,7 +80,11 @@ import { type UUID, randomUUID } from 'crypto'
 import { getReplBridgeHandle } from 'src/bridge/replBridgeHandle.js'
 import { logError } from 'src/utils/log.js'
 import { getLastCacheSafeParams } from 'src/utils/forkedAgent.js'
-import { buildSideQuestionFallbackParams } from 'src/utils/queryContext.js'
+import {
+  appendLanguageSettingToSystemPrompt,
+  buildSideQuestionFallbackParams,
+} from 'src/utils/queryContext.js'
+import { asSystemPrompt } from 'src/utils/systemPromptType.js'
 import { resolvePrintSystemPrompt } from './outputFormatting.js'
 import { runSideQuestion } from 'src/utils/sideQuestion.js'
 import { feature } from 'bun:bundle'
@@ -693,6 +697,12 @@ export async function handleRemoteAndSessionControlRequest(
         const cacheSafeParams = saved
           ? {
               ...saved,
+              // Official 2.1.333 (#224): ensure Desktop read-only side chats
+              // (e.g. WSL sessions) apply `settings.language` even when a
+              // cached custom system prompt omitted `# Language`.
+              systemPrompt: asSystemPrompt(
+                appendLanguageSettingToSystemPrompt(saved.systemPrompt),
+              ),
               // If the last turn was interrupted, the snapshot holds an
               // already-aborted controller; createChildAbortController in
               // createSubagentContext would propagate it and the fork

@@ -62,6 +62,7 @@ export function getPanesState(): PanesState {
     })),
     shownId: fhState().shownPaneId,
     focusedId: fhState().focusedPaneId,
+    enteredId: fhState().enteredPaneId,
     focusRequest: fhState().paneFocusRequest,
     placements: fhState().panePlacements,
     closing: [...fhState().paneClosing],
@@ -100,6 +101,7 @@ export function setPanesState(
   }
   fhState().shownPaneId = state.shownId
   fhState().focusedPaneId = state.focusedId
+  fhState().enteredPaneId = state.enteredId ?? null
   fhState().paneFocusRequest = state.focusRequest
   fhState().panePlacements = state.placements
   fhState().paneClosing.clear()
@@ -108,32 +110,51 @@ export function setPanesState(
   bumpRasterFrames()
 }
 
-/** densable `u3` focusPane — set focusedId/shownId, clear focusRequest. */
+/** densable `u3` focusPane — set focusedId/shownId/enteredId, clear focusRequest. */
 export function focusPane(id: string | null): void {
   const openHas =
     id === null || fhState().pluginPanes.some(pane => pane.id === id)
-  const nextFocused = openHas ? id : fhState().focusedPaneId
+  const prevFocused = fhState().focusedPaneId
+  const nextFocused = openHas ? id : prevFocused
   const nextShown = openHas && id !== null ? id : fhState().shownPaneId
+  const nextEntered =
+    nextFocused === null
+      ? null
+      : prevFocused === null
+        ? nextFocused
+        : fhState().enteredPaneId
   if (
-    fhState().focusedPaneId === nextFocused &&
+    prevFocused === nextFocused &&
     fhState().shownPaneId === nextShown &&
+    fhState().enteredPaneId === nextEntered &&
     fhState().paneFocusRequest === null
   ) {
     return
   }
   fhState().focusedPaneId = nextFocused
   fhState().shownPaneId = nextShown
+  fhState().enteredPaneId = nextEntered
   fhState().paneFocusRequest = null
   notifyPanesListeners()
   bumpRasterFrames()
 }
 
-/** densable `$Fr` nextPaneId — next open id after focusedId. */
+/**
+ * Official 2.1.333 (#289) `wda` — when no pane is focused yet, focus the pane
+ * currently on screen (`shownId`) rather than `open[0]` (which may be hidden).
+ * When already focused, cycle around `open` and return `null` once wrapping
+ * back to `enteredId` (or `open[0]`).
+ */
 export function nextFocusedPaneId(
   state: PanesState = getPanesState(),
 ): string | null {
+  if (state.focusedId === null) {
+    return state.shownId ?? state.open[0]?.id ?? null
+  }
   const at = state.open.findIndex(pane => pane.id === state.focusedId)
-  return state.open[at + 1]?.id ?? null
+  const next = state.open[at + 1] ?? state.open[0]
+  const entered = state.enteredId ?? state.open[0]?.id
+  return next === undefined || next.id === entered ? null : next.id
 }
 
 /**

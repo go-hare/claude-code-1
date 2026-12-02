@@ -1,13 +1,21 @@
 import type { Command } from '../../commands.js'
 
-function isSupportedPlatform(): boolean {
-  if (process.platform === 'darwin') {
+export function isDesktopSupportedPlatform(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): boolean {
+  if (platform === 'darwin') {
     return true
   }
-  if (process.platform === 'win32' && process.arch === 'x64') {
+  // Gold 334 (#420): support Windows on both x64 and Arm64 computers.
+  if (platform === 'win32' && (arch === 'x64' || arch === 'arm64')) {
     return true
   }
   return false
+}
+
+function isSupportedPlatform(): boolean {
+  return isDesktopSupportedPlatform()
 }
 
 const desktop = {

@@ -1648,16 +1648,16 @@ export class MeasuredText {
       return wrappedLine.startOffset
     }
 
-    // Account for leading whitespace trimmed on soft-wrapped continuation lines
+    // Account for leading whitespace trimmed on soft-wrapped continuation lines.
+    // Official 2.1.334 (#482): position.column is measured against displayText,
+    // not raw text, so convert column -> UTF-16 offset on displayText first and
+    // then add the trimmed prefix length (handles full-width spaces U+3000 whose
+    // display width is 2 while UTF-16 length is 1).
     const leadingWhitespace =
       wrappedLine.displayStartOffset - wrappedLine.startOffset
-
-    // Convert display column to string index
-    const displayColumnWithLeading = position.column + leadingWhitespace
-    const stringIndex = this.displayWidthToStringIndex(
-      wrappedLine.text,
-      displayColumnWithLeading,
-    )
+    const stringIndex =
+      leadingWhitespace +
+      this.displayWidthToStringIndex(wrappedLine.displayText, position.column)
 
     // Calculate the actual offset
     const offset = wrappedLine.startOffset + stringIndex

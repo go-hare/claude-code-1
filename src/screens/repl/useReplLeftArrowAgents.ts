@@ -550,6 +550,7 @@ export function useReplLeftArrowAgents(params: {
           if (qCmd.historyEntry) {
             try {
               addToHistory(qCmd.historyEntry)
+              qCmd.historyEntry = undefined
             } catch {
               /* best-effort history save */
             }

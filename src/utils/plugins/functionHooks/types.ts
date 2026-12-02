@@ -480,6 +480,8 @@ export type PanesState = {
   asked: AskedPaneRef[]
   shownId: string | null
   focusedId: string | null
+  /** Official 2.1.333 (#289): pane ID where ctrl+x tab focus cycling started. */
+  enteredId?: string | null
   focusRequest: string | null
   placements: number
   closing: string[]

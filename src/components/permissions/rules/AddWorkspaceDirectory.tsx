@@ -1,6 +1,6 @@
 import figures from 'figures';
 import * as React from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useDebounceCallback } from 'usehooks-ts';
 import {
   type AddDirectoryResult,
@@ -138,6 +138,8 @@ export function AddWorkspaceDirectory({
   const [selectedSuggestion, setSelectedSuggestion] = useState(0);
   const options = useMemo(() => REMEMBER_DIRECTORY_OPTIONS, []);
 
+  const latestDirectoryInputRef = useRef('');
+
   // Fetch directory completions
   const fetchSuggestions = useCallback(async (path: string) => {
     if (!path) {
@@ -146,6 +148,10 @@ export function AddWorkspaceDirectory({
       return;
     }
     const completions = await getDirectoryCompletions(path);
+    // Official 2.1.334 #498: drop stale async results if the user typed since.
+    if (path !== latestDirectoryInputRef.current) {
+      return;
+    }
     setSuggestions(completions);
     setSelectedSuggestion(0);
   }, []);
@@ -153,6 +159,7 @@ export function AddWorkspaceDirectory({
   const debouncedFetchSuggestions = useDebounceCallback(fetchSuggestions, 100);
 
   useEffect(() => {
+    latestDirectoryInputRef.current = directoryInput;
     void debouncedFetchSuggestions(directoryInput);
   }, [directoryInput, debouncedFetchSuggestions]);
 

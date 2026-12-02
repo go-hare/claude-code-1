@@ -5,6 +5,7 @@ import { useDebounceCallback } from 'usehooks-ts'
 import { KeyboardEvent } from '@anthropic/ink'
 import type { ParsedKey } from '@anthropic/ink'
 import {
+  asReadableImagePath,
   getImageFromClipboard,
   isImageFilePath,
   PASTE_THRESHOLD,
@@ -333,10 +334,15 @@ export function usePasteHandler({
 
         const { lines, imagePaths } = splitPastedLinesForImages(pastedText)
 
-        // Official 2.1.328 #601: when keepsImagePaths() is true (e.g. `!` bash
-        // mode), keep pasted image paths as plain text instead of converting
-        // them into image attachments.
-        if (onImagePaste && !keepsImagePaths?.() && imagePaths.length > 0) {
+        // Official 2.1.328 #601 + Gold 334 #72 (`MVn`): when keepsImagePaths()
+        // is true (e.g. `!` bash mode), or when none of the candidate paths is
+        // readable (`asReadableImagePath` rejects URLs and relative paths like
+        // `dir/foo.png`), deliver text synchronously and replay deferred Return.
+        if (
+          onImagePaste &&
+          !keepsImagePaths?.() &&
+          imagePaths.some(p => asReadableImagePath(p) !== null)
+        ) {
           notifyImageReadStart(onImageReadStart)
           const isTempScreenshot =
             /\/TemporaryItems\/.*screencaptureui.*\/Screenshot/i.test(

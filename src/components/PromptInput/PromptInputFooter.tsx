@@ -213,12 +213,12 @@ function PromptInputFooter({
       <Box
         width={columns}
         flexDirection={isScreenReader ? 'column' : 'row'}
-        flexWrap="wrap"
+        flexWrap={isFullscreen && !isScreenReader ? 'nowrap' : 'wrap'}
         alignItems="flex-start"
         paddingX={2}
         columnGap={1}
       >
-        <Box flexDirection="column" flexShrink={1}>
+        <Box flexDirection="column" flexShrink={1} overflowX={isFullscreen ? 'hidden' : undefined}>
           {/* Official 2.1.326 #199: keep StatusLine mounted on Ctrl+C, in `!` shell mode,
               and while pasting an image so it never disappears or bounces layout. */}
           {hasStatusLine && (

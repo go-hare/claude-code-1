@@ -637,8 +637,16 @@ export const init = memoizePerHost(async (): Promise<void> => {
       }
     }
 
-    // Set up git-bash if relevant
-    setShellIfWindows()
+    // Set up git-bash if relevant (Gold 334 #80/#264: never let a locked-down
+    // Windows shell probe abort init silently with no output)
+    try {
+      setShellIfWindows()
+    } catch (err) {
+      logForDebugging(
+        `[init] setShellIfWindows failed: ${err instanceof Error ? err.message : String(err)}`,
+        { level: 'warn' },
+      )
+    }
 
     // Register LSP manager cleanup (initialization happens in main.tsx after --plugin-dir is processed)
     registerCleanup(shutdownLspServerManager)

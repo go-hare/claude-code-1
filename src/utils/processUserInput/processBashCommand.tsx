@@ -7,6 +7,7 @@ import { BashTool } from 'src/tools/BashTool/BashTool.js';
 import type { AttachmentMessage, SystemMessage, UserMessage } from 'src/types/message.js';
 import type { ShellProgress } from 'src/types/tools.js';
 import { logEvent } from '../../services/analytics/index.js';
+import { isEnvTruthy } from '../envUtils.js';
 import { errorMessage, ShellError } from '../errors.js';
 import {
   createSyntheticUserCaveatMessage,
@@ -20,6 +21,22 @@ import { isPowerShellToolEnabled } from '../shell/shellToolUtils.js';
 import { processToolResultBlock } from '../toolResultStorage.js';
 import { escapeXml } from '../xml.js';
 import type { ProcessUserInputContext } from './processUserInput.js';
+
+/**
+ * Official 2.1.333 #205: `!` commands in cloud and headless sessions have no
+ * interactive terminal stdin; ensure they receive EOF on stdin instead of
+ * hanging up to the 10-minute timeout when reading standard input.
+ */
+export function shouldIgnoreStdinForBangCommand(
+  isNonInteractiveSession: boolean | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  return (
+    isNonInteractiveSession === true ||
+    isEnvTruthy(env.CLAUDE_CODE_REMOTE) ||
+    Boolean(env.CLAUDE_CODE_REMOTE_SESSION_ID || env.CLAUDE_CODE_SESSION_KIND)
+  );
+}
 
 export async function processBashCommand(
   inputString: string,
@@ -62,11 +79,16 @@ export async function processBashCommand(
   });
 
   try {
-    const bashModeContext: ProcessUserInputContext & { immediateProgress?: boolean } = {
+    const bashModeContext: ProcessUserInputContext & {
+      immediateProgress?: boolean;
+      ignoreStdin?: boolean;
+    } = {
       ...context,
       // Official 2.1.326 #195: start progress polling immediately for `!`
       // user shell commands instead of waiting PROGRESS_THRESHOLD_MS (2s) + 1s.
       immediateProgress: true,
+      // Official 2.1.333 #205: close/ignore stdin for `!` in cloud & headless sessions.
+      ignoreStdin: shouldIgnoreStdinForBangCommand(context.options.isNonInteractiveSession),
       // TODO: Clean up this hack
       setToolJSX: _ => {
         jsx = _?.jsx;

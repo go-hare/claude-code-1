@@ -165,6 +165,26 @@ function createDarwinNativeModule(): NativeModule {
 }
 
 export function getNativeModule(): NativeModule | null {
+  // Gold 334 (#307): prefer Bun.Image in-process clipboard support when
+  // available (fast path on Windows and macOS without PowerShell/osascript).
+  if (typeof Bun !== 'undefined') {
+    const bunImg = (
+      Bun as unknown as {
+        Image?: {
+          hasClipboardImage?: () => boolean
+        }
+      }
+    ).Image
+    if (
+      process.platform === 'win32' &&
+      typeof bunImg?.hasClipboardImage === 'function'
+    ) {
+      return {
+        hasClipboardImage: () => bunImg.hasClipboardImage!(),
+        readClipboardImage: () => null,
+      }
+    }
+  }
   // Only expose the native path when the helper binary is actually present.
   // Otherwise imagePaste falls through to osascript.
   if (process.platform === 'darwin' && resolveClipboardBinary()) {

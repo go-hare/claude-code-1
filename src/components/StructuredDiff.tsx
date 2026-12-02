@@ -152,6 +152,12 @@ function renderColorDiff(
   return entry;
 }
 
+const LARGE_FALLBACK_LINE_THRESHOLD = 500;
+
+function sumLineLengths(total: number, line: string): number {
+  return total + line.length;
+}
+
 export const StructuredDiff = memo(function StructuredDiff({
   patch,
   dim,
@@ -183,9 +189,29 @@ export const StructuredDiff = memo(function StructuredDiff({
       : renderColorDiff(patch, firstLine, filePath, fileContent ?? null, theme, safeWidth, dim, splitGutter);
 
   if (!cached) {
+    // Gold 334 `vRe` (#304): use grouped block rendering for very long diffs
+    // with syntax highlighting off, and single-Text spoken rendering for very
+    // long diffs in screen reader mode.
+    if (
+      !isScreenReader &&
+      (patch.lines.length > LARGE_FALLBACK_LINE_THRESHOLD ||
+        patch.lines.reduce(sumLineLengths, 0) > LARGE_FALLBACK_LINE_THRESHOLD * safeWidth)
+    ) {
+      return (
+        <Box flexDirection="column">
+          <StructuredDiffFallback patch={effectivePatch} dim={dim} width={safeWidth} inBlocks />
+        </Box>
+      );
+    }
+    const asSpokenText = isScreenReader && patch.lines.length > LARGE_FALLBACK_LINE_THRESHOLD;
     return (
       <Box>
-        <StructuredDiffFallback patch={effectivePatch} dim={dim} width={isScreenReader ? width - 1 : width} />
+        <StructuredDiffFallback
+          patch={effectivePatch}
+          dim={dim}
+          width={isScreenReader ? width - 1 : width}
+          asSpokenText={asSpokenText}
+        />
       </Box>
     );
   }

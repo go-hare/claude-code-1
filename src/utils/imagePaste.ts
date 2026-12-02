@@ -31,6 +31,8 @@ import {
   maybeResizeAndDownsampleImageBuffer,
 } from './imageResizer.js'
 import { logError } from './log.js'
+import { getPlatform } from './platform.js'
+import { which } from './which.js'
 
 // Native NSPasteboard reader. GrowthBook gate tengu_collage_kaleidoscope is
 // a kill switch (default on). Falls through to osascript when off.
@@ -41,6 +43,10 @@ type SupportedPlatform = 'darwin' | 'linux' | 'win32'
 
 // Threshold in characters for when to consider text a "large paste"
 export const PASTE_THRESHOLD = 800
+/** Gold 334 `W = 30000` (#221): bound every clipboard command so a hung clipboard never stalls paste. */
+export const CLIPBOARD_COMMAND_TIMEOUT_MS = 30_000
+/** Gold 334 `h = 2` (#307): exit code distinguishing "no image in clipboard" from command failure. */
+const NO_IMAGE_EXIT_CODE = 2
 function getClipboardCommands() {
   const platform = process.platform as SupportedPlatform
 
@@ -116,9 +122,12 @@ function escapePowerShellSingleQuoted(value: string): string {
  * / `$null` out of the PowerShell script before powershell.exe ever sees them.
  * That makes the historical win32 clipboard commands always fail.
  */
-async function runPowerShell(
-  script: string,
-): Promise<{ code: number; stdout: string; stderr: string }> {
+async function runPowerShell(script: string): Promise<{
+  code: number
+  stdout: string
+  stderr: string
+  timedOut: boolean
+}> {
   // Prefer Windows PowerShell 5.1 (Desktop) — System.Windows.Forms clipboard
   // works more reliably there than some pwsh hosts. -STA helps apartment-model
   // clipboard access when the parent process is MTA.
@@ -128,7 +137,7 @@ async function runPowerShell(
     {
       shell: false,
       reject: false,
-      timeout: 15_000,
+      timeout: CLIPBOARD_COMMAND_TIMEOUT_MS,
       windowsHide: true,
     },
   )
@@ -136,6 +145,7 @@ async function runPowerShell(
     code: result.exitCode ?? 1,
     stdout: result.stdout?.toString() ?? '',
     stderr: result.stderr?.toString() ?? '',
+    timedOut: Boolean(result.timedOut),
   }
 }
 
@@ -198,15 +208,20 @@ async function saveClipboardImageWin32(
     '    $saved = $true',
     '  }',
     '}',
-    'if (-not $saved -or -not (Test-Path -LiteralPath $out)) { exit 1 }',
+    'if (-not $saved -or -not (Test-Path -LiteralPath $out)) { exit ' +
+      NO_IMAGE_EXIT_CODE +
+      ' }',
     'Write-Output ("$w $h")',
     'exit 0',
   ].join('; ')
 
   const result = await runPowerShell(script)
+  if (result.code === NO_IMAGE_EXIT_CODE) {
+    return { ok: false }
+  }
   if (result.code !== 0) {
     logForDebugging(
-      `win32 clipboard image save failed code=${result.code} stderr=${result.stderr.trim()}`,
+      `win32 clipboard image save failed code=${result.code} timedOut=${result.timedOut} stderr=${result.stderr.trim()}`,
       { level: 'warn' },
     )
     return { ok: false }
@@ -353,7 +368,53 @@ export async function hasLinuxClipboardImage(
   return false
 }
 
+/**
+ * Gold 334 `IHo` (#90, `chunk-zr1wwesc.js`): on native Linux (not WSL/SSH),
+ * return the missing clipboard package (`'wl-clipboard'` on Wayland or
+ * `'xclip'` on X11) so Ctrl+V can tell the user what to install.
+ */
+export async function getMissingLinuxClipboardPackage(
+  envVars: NodeJS.ProcessEnv = process.env,
+  whichFn: (cmd: string) => Promise<boolean> = async cmd =>
+    (await which(cmd)) !== null,
+  platform: ReturnType<typeof getPlatform> = getPlatform(),
+): Promise<'wl-clipboard' | 'xclip' | null> {
+  if (platform !== 'linux') return null
+  if (envVars.WAYLAND_DISPLAY) {
+    return (await whichFn('wl-paste')) ? null : 'wl-clipboard'
+  }
+  return envVars.DISPLAY && !(await whichFn('xclip')) ? 'xclip' : null
+}
+
+type BunImageInstance = {
+  metadata(): Promise<{ width?: number; height?: number }>
+  resize(
+    w: number,
+    h: number,
+    opts?: { fit?: string; withoutEnlargement?: boolean },
+  ): BunImageInstance
+  png(): { toBuffer(): Promise<Buffer> }
+}
+
+type BunImageCtor = {
+  hasClipboardImage?: () => boolean
+  fromClipboard?: () => BunImageInstance | null
+}
+
+function getBunImageApi(): BunImageCtor | undefined {
+  if (typeof Bun === 'undefined') return undefined
+  return (Bun as unknown as { Image?: BunImageCtor }).Image
+}
+
 export async function hasImageInClipboard(): Promise<boolean> {
+  const bunImage = getBunImageApi()
+  if (typeof bunImage?.hasClipboardImage === 'function') {
+    try {
+      return bunImage.hasClipboardImage()
+    } catch (e) {
+      logError(e as Error)
+    }
+  }
   if (process.platform === 'win32') {
     return hasClipboardImageWin32()
   }
@@ -689,6 +750,62 @@ async function finalizeClipboardImageBuffer(
 }
 
 export async function getImageFromClipboard(): Promise<ImageWithDimensions | null> {
+  // Gold 334 `oqe` (#307): try in-process Bun.Image.fromClipboard() first on
+  // all platforms (macOS & Windows) before spawning PowerShell / osascript.
+  const bunImage = getBunImageApi()
+  if (typeof bunImage?.fromClipboard === 'function') {
+    try {
+      const img = bunImage.fromClipboard()
+      if (!img) {
+        return null
+      }
+      const { width = 0, height = 0 } = await img.metadata()
+      const needsResize = width > IMAGE_MAX_WIDTH || height > IMAGE_MAX_HEIGHT
+      if (needsResize) {
+        img.resize(IMAGE_MAX_WIDTH, IMAGE_MAX_HEIGHT, {
+          fit: 'inside',
+          withoutEnlargement: true,
+        })
+      }
+      const buf = await img.png().toBuffer()
+      const displayDims = (needsResize ? readPngIhdrDims(buf) : undefined) ?? {
+        width,
+        height,
+      }
+      if (buf.length > IMAGE_TARGET_RAW_SIZE) {
+        const resized = await maybeResizeAndDownsampleImageBuffer(
+          buf,
+          buf.length,
+          'png',
+        )
+        return {
+          base64: resized.buffer.toString('base64'),
+          mediaType: `image/${resized.mediaType}`,
+          dimensions: {
+            originalWidth: width,
+            originalHeight: height,
+            displayWidth: resized.dimensions?.displayWidth ?? displayDims.width,
+            displayHeight:
+              resized.dimensions?.displayHeight ?? displayDims.height,
+          },
+        }
+      }
+      const base64 = buf.toString('base64')
+      return {
+        base64,
+        mediaType: detectImageFormatFromBase64(base64),
+        dimensions: {
+          originalWidth: width,
+          originalHeight: height,
+          displayWidth: displayDims.width,
+          displayHeight: displayDims.height,
+        },
+      }
+    } catch (e) {
+      logError(e as Error)
+    }
+  }
+
   // Fast path: native NSPasteboard reader (macOS only). Reads PNG bytes
   // directly in-process and downsamples via CoreGraphics if over the
   // dimension cap. ~5ms cold, sub-ms warm — vs. ~1.5s for the osascript
@@ -809,15 +926,35 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
     }
   }
 
-  // Official 2.1.328 #599: Linux direct buffer clipboard read (Wayland/X11)
-  // without shell pipelines or temp screenshot files.
+  // Official 2.1.328 #599 + Gold 334 #221: Linux direct buffer clipboard read
+  // (Wayland/X11) without shell pipelines or temp screenshot files; on WSL,
+  // fall back to a bounded single-pass PowerShell read with 30s timeout.
   if (process.platform === 'linux') {
     try {
       const imageBuffer = await readLinuxClipboardImageBuffer()
-      if (!imageBuffer || imageBuffer.length === 0) {
+      if (imageBuffer && imageBuffer.length > 0) {
+        return await finalizeClipboardImageBuffer(imageBuffer)
+      }
+      if (getPlatform() !== 'wsl') {
         return null
       }
-      return await finalizeClipboardImageBuffer(imageBuffer)
+      const wslSaveCmd = `"$(command -v powershell.exe 2>/dev/null || echo /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe)" -NoProfile -NonInteractive -Sta -Command 'Add-Type -AssemblyName System.Windows.Forms; $i = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -eq $i) { exit ${NO_IMAGE_EXIT_CODE} }; try { $ms = New-Object System.IO.MemoryStream; $i.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($ms.ToArray()) } catch { [char]33 }' 2>/dev/null | tr -d '\\r'`
+      const wslRes = await execa(wslSaveCmd, {
+        shell: true,
+        reject: false,
+        timeout: CLIPBOARD_COMMAND_TIMEOUT_MS,
+      })
+      if (
+        wslRes.exitCode !== 0 ||
+        wslRes.timedOut ||
+        !wslRes.stdout ||
+        wslRes.stdout.trim() === '!'
+      ) {
+        return null
+      }
+      const decoded = Buffer.from(wslRes.stdout.trim(), 'base64')
+      if (decoded.length === 0) return null
+      return await finalizeClipboardImageBuffer(decoded)
     } catch (e) {
       logError(e as Error)
       return null
@@ -830,6 +967,7 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
     const checkResult = await execa(commands.checkImage, {
       shell: true,
       reject: false,
+      timeout: CLIPBOARD_COMMAND_TIMEOUT_MS,
     })
     if (checkResult.exitCode !== 0) {
       return null
@@ -839,6 +977,7 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
     const saveResult = await execa(commands.saveImage, {
       shell: true,
       reject: false,
+      timeout: CLIPBOARD_COMMAND_TIMEOUT_MS,
     })
     if (saveResult.exitCode !== 0) {
       return null
@@ -848,7 +987,11 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
     const imageBuffer = getFsImplementation().readFileBytesSync(screenshotPath)
 
     // Cleanup (fire-and-forget, don't await)
-    void execa(commands.deleteFile, { shell: true, reject: false })
+    void execa(commands.deleteFile, {
+      shell: true,
+      reject: false,
+      timeout: CLIPBOARD_COMMAND_TIMEOUT_MS,
+    })
 
     return finalizeClipboardImageBuffer(imageBuffer)
   } catch {
@@ -860,12 +1003,13 @@ export async function getImagePathFromClipboard(): Promise<string | null> {
   const { commands } = getClipboardCommands()
 
   try {
-    // Try to get text from clipboard
+    // Gold 334 `N()` (#221): bound clipboard path lookup with 30s timeout.
     const result = await execa(commands.getPath, {
       shell: true,
       reject: false,
+      timeout: CLIPBOARD_COMMAND_TIMEOUT_MS,
     })
-    if (result.exitCode !== 0 || !result.stdout) {
+    if (result.exitCode !== 0 || result.timedOut || !result.stdout) {
       return null
     }
     return result.stdout.trim()
@@ -908,8 +1052,12 @@ function removeOuterQuotes(text: string): string {
 function stripBackslashEscapes(path: string): string {
   const platform = process.platform as SupportedPlatform
 
-  // On Windows, don't remove backslashes as they're part of the path
-  if (platform === 'win32') {
+  // On Windows (or Windows drive/UNC paths pasted on WSL, gold 334 `G`),
+  // don't remove backslashes as they're part of the path.
+  if (
+    platform === 'win32' ||
+    (getPlatform() === 'wsl' && WINDOWS_DRIVE_OR_UNC_RE.test(path))
+  ) {
     return path
   }
 
@@ -956,6 +1104,23 @@ export function asImageFilePath(text: string): string | null {
   }
 
   return null
+}
+
+const WINDOWS_DRIVE_OR_UNC_RE = /^(?:[A-Za-z]:\\|\\\\)/
+
+/**
+ * Gold 334 `s$i` (#72, `chunk-zr1wwesc.js`): returns the cleaned image path
+ * ONLY when it is an absolute path, Windows drive/UNC path, or a bare filename
+ * (no directory separators / URL scheme / CR). URLs (`https://.../a.png`) and
+ * relative paths (`dir/img.png`) return `null` so pasting them never stalls on
+ * an async clipboard lookup or swallows an immediately-following Enter key.
+ */
+export function asReadableImagePath(text: string): string | null {
+  const path = asImageFilePath(text)
+  if (path === null || isAbsolute(path) || WINDOWS_DRIVE_OR_UNC_RE.test(path)) {
+    return path
+  }
+  return path === basename(path) && !path.includes('\r') ? path : null
 }
 
 function buildDiskDenyContext(): ToolPermissionContext {
@@ -1014,8 +1179,9 @@ export async function tryReadImageFromPath(
   text: string,
   toolPermissionContext?: ToolPermissionContext,
 ): Promise<(ImageWithDimensions & { path: string }) | null> {
-  // Strip terminal added spaces or quotes to dragged in paths
-  const cleanedPath = asImageFilePath(text)
+  // Gold 334 `Ekl` (#72): only inspect absolute paths, Windows drive/UNC paths,
+  // or bare filenames; skip URLs and relative paths with directory separators.
+  const cleanedPath = asReadableImagePath(text)
 
   if (!cleanedPath) {
     return null

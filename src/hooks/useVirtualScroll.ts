@@ -311,6 +311,18 @@ export function useVirtualScroll(
     sticky: boolean
     scrollTop: number
   } | null>(null)
+  // Official 2.1.333 (#288) `P0 = 20`: cap synchronous large-shrink remeasures
+  // before yielding via microtask to prevent React max-update-depth crashes.
+  const MAX_SYNC_SHRINK_REMEASURES = 20
+  const syncShrinkCountRef = useRef(0)
+  // Official 2.1.333 (#244) `Ae` / `kt`: track unmounted height updates while
+  // sticky and the latest rendered `[start, topSpacer]` window so tall
+  // terminals never stay blank at top after repeated Ctrl+O.
+  const unmountedHeightChangedRef = useRef(false)
+  const renderedWindowRef = useRef<{ start: number; spacer: number }>({
+    start: 0,
+    spacer: 0,
+  })
   // Force commits when listOrigin shifts, a large shrink occurs, or clamp
   // recovery fires (official 2.1.328 `Ye`).
   const [remeasureTick, setRemeasureTick] = useState(0)
@@ -902,6 +914,7 @@ export function useVirtualScroll(
     }
     const origin = listOriginRef.current
     frozenTailBottomRef.current = null
+    renderedWindowRef.current = { start: effStart, spacer: effTopSpacer }
     if (isSticky) {
       clampBoundsRef.current = null
       scrollViewport.handle?.setClampBounds(undefined, undefined)
@@ -928,6 +941,10 @@ export function useVirtualScroll(
       scrollViewport.handle?.setClampBounds(min, max)
     }
     reanchorDeltaRef.current = 0
+    if (isSticky && unmountedHeightChangedRef.current) {
+      setRemeasureTick(t => t + 1)
+    }
+    unmountedHeightChangedRef.current = false
     if (skipMeasurementRef.current) {
       skipMeasurementRef.current = false
       return
@@ -956,14 +973,23 @@ export function useVirtualScroll(
     if (anyChanged) {
       offsetVersionRef.current++
     }
-    if (largeShrink) {
+    // Official 2.1.333 (#288) `Y`/`P0=20`: cap synchronous shrink remeasures
+    // and yield via microtask when many long tool results collapse at once so
+    // React never hits Maximum update depth exceeded.
+    if (!largeShrink) {
+      syncShrinkCountRef.current = 0
+    } else if (++syncShrinkCountRef.current < MAX_SYNC_SHRINK_REMEASURES) {
       setRemeasureTick(t => t + 1)
+    } else {
+      syncShrinkCountRef.current = 0
+      queueMicrotask(() => setRemeasureTick(t => t + 1))
     }
   })
 
-  // 2.1.326 #137 / 2.1.328 frame-listener clamp recovery: if fast scroll hits
-  // the mounted clamp edge (or passes frozenTailBottom) without crossing a new
-  // SCROLL_QUANTUM bin, trigger a commit so scrolling never freezes.
+  // 2.1.326 #137 / 2.1.328 / 2.1.333 #244 frame-listener clamp & sticky top-spacer
+  // recovery: if fast scroll hits the mounted clamp edge, passes frozenTailBottom,
+  // or sticky mode on a tall terminal exposes the blank top spacer above scrollTop,
+  // trigger a commit so scrolling never freezes or leaves the top blank.
   useEffect(() => {
     let lastTriggerSig: string | null = null
     return subscribeFrames?.(() => {
@@ -980,11 +1006,20 @@ export function useVirtualScroll(
         queueMicrotask(() => setRemeasureTick(t => t + 1))
         return
       }
-      if (!bounds || (curTarget >= bounds.min && curTarget <= bounds.max)) {
+      const { start: winStart, spacer: winSpacer } = renderedWindowRef.current
+      const spacerTop = spacerRef.current?.yogaNode?.getComputedTop() ?? 0
+      const needsRecovery = bounds
+        ? curTarget < bounds.min || curTarget > bounds.max
+        : winSpacer > 0 &&
+          spacerTop + winSpacer > curTop &&
+          (handle?.isSticky() ?? false)
+      if (!needsRecovery) {
         lastTriggerSig = null
         return
       }
-      const sig = `${Math.floor(curTop / SCROLL_QUANTUM)}:${bounds.min}:${bounds.max}`
+      const sig = bounds
+        ? `${Math.floor(curTop / SCROLL_QUANTUM)}:${bounds.min}:${bounds.max}`
+        : `${winStart}:${offsetVersionRef.current}:${handle?.getViewportHeight()}:${freezeRendersRef.current}`
       if (sig !== lastTriggerSig) {
         lastTriggerSig = sig
         queueMicrotask(() => setRemeasureTick(t => t + 1))
@@ -1020,6 +1055,7 @@ export function useVirtualScroll(
             if (cacheable && prevH !== h) {
               heightCache.current.set(key, h)
               offsetVersionRef.current++
+              unmountedHeightChangedRef.current ||= refCache.current.has(key)
             }
           }
           itemRefs.current.delete(key)
