@@ -4,7 +4,7 @@
  */
 import { createHash } from 'crypto'
 import { constants as fsConstants } from 'fs'
-import { lstat, open } from 'fs/promises'
+import { lstat, open, realpath } from 'fs/promises'
 import type { ToolUseContext } from 'src/Tool.js'
 import type { PermissionResult } from 'src/types/permissions.js'
 import {
@@ -1810,9 +1810,12 @@ export async function checkArtifactActionPermissions(
   // 3. Enforce `plan` mode, org approval, outside-org checks, and explicit user
   //    consent naming the destination host — NEVER silently auto-allow publish/upload.
   if (!action || action === 'publish') {
-    const isNewArtifact = !(
-      typeof input.url === 'string' && input.url.length > 0
-    )
+    // Cloud-artifacts upload (`callUpload`) always uploads/creates a new
+    // artifact via `uploadArtifact()` and never performs an in-place update of
+    // an existing hosted `input.url`. Force `isNewArtifact = true` so passing
+    // a spoofed or arbitrary `input.url` can never bypass
+    // `orgRequiresNewArtifactApproval` (`personOnly` / `defaultToNo`).
+    const isNewArtifact = true
     const appState = context.getAppState?.() as
       | {
           toolPermissionContext?: { mode?: string }
@@ -2032,6 +2035,11 @@ export async function checkArtifactActionPermissions(
       )
     }
 
+    const destLabel = uploadCfg.ok
+      ? `https://${uploadCfg.host}`
+      : 'an external artifact host'
+    const fileLabel = expanded ?? input.file_path
+
     const orgRequiresApproval = isOrgNewArtifactApprovalRequired(appState)
     if (orgRequiresApproval && isNewArtifact) {
       const refusal = checkNewArtifactOrgApprovalSurface({
@@ -2043,10 +2051,11 @@ export async function checkArtifactActionPermissions(
         return refusal
       }
       recordNewArtifactPersonOnlyAsk(context?.toolUseId)
+      const orgDest = uploadCfg.ok ? destLabel : 'claude.ai'
+      const orgFilePart = fileLabel ? ` from "${fileLabel}"` : ''
       return {
         behavior: 'ask',
-        message:
-          'Claude wants to create a new Artifact on claude.ai. Your organization requires a person to approve each new artifact.',
+        message: `Claude wants to create a new Artifact${orgFilePart} on ${orgDest}. Your organization requires a person to approve each new artifact.`,
         updatedInput: input,
         ...NEW_ARTIFACT_ORG_APPROVAL_ASK_FLAGS,
         decisionReason: {
@@ -2074,8 +2083,8 @@ export async function checkArtifactActionPermissions(
         }
       }
       const planMsg = hasEdits
-        ? `Cannot edit and publish "${expanded ?? input.file_path ?? 'artifact'}" while in plan mode without explicit user approval.`
-        : `Claude wants to publish ${expanded ? `"${expanded}"` : 'an Artifact'}${uploadCfg.ok ? ` to https://${uploadCfg.host}` : ''} while in plan mode. Allow this publish?`
+        ? `Cannot edit and publish "${expanded ?? input.file_path ?? 'artifact'}" to ${destLabel} while in plan mode without explicit user approval.`
+        : `Claude wants to publish ${expanded ? `"${expanded}"` : 'an Artifact'} to ${destLabel} while in plan mode. Allow this publish?`
       return {
         behavior: 'ask',
         message: planMsg,
@@ -2090,12 +2099,24 @@ export async function checkArtifactActionPermissions(
       }
     }
 
+    if (writeAsk !== undefined) {
+      return writeAsk
+    }
+
+    if (readAsk !== undefined) {
+      return readAsk
+    }
+
     const suppressAlwaysAllow = shouldSuppressArtifactPublishAlwaysAllow(
       context as Parameters<typeof shouldSuppressArtifactPublishAlwaysAllow>[0],
     )
-    if (typeof input.url === 'string' && input.url.length > 0) {
-      const { label, parsed } = viewerLabel(input.url)
-      const status = parsed ? yt(parsed.slug) : undefined
+    const parsedTargetUrl =
+      typeof input.url === 'string' && input.url.length > 0
+        ? parseArtifactUrlAnyCase(input.url)
+        : null
+    if (parsedTargetUrl !== null) {
+      const { label } = viewerLabel(input.url)
+      const status = yt(parsedTargetUrl.slug)
       const isOutsideOrg =
         status !== undefined &&
         (status.mode === 'public' ||
@@ -2103,14 +2124,14 @@ export async function checkArtifactActionPermissions(
           status.external === true ||
           status.outsideOrgReader === true)
       const isAudienceUnknown =
-        parsed === null ||
         status === undefined ||
         status.probeFailed === true ||
         status.outsideAudience !== false
       if (isOutsideOrg || isAudienceUnknown) {
+        const sourcePart = fileLabel ? ` from local file "${fileLabel}"` : ''
         const message = isOutsideOrg
-          ? `Claude wants to publish changes to ${label}, which people outside your organization can see. Allow Claude to change it?`
-          : `Claude couldn't check who can see ${label}. Allow Claude to change it?`
+          ? `Claude wants to publish${sourcePart} to ${destLabel} (${label}), which people outside your organization can see. Allow this upload?`
+          : `Claude couldn't check who can see ${label} and wants to upload${sourcePart} to ${destLabel}. Allow this upload?`
         return {
           behavior: 'ask',
           message,
@@ -2120,25 +2141,12 @@ export async function checkArtifactActionPermissions(
           decisionReason: {
             type: 'safetyCheck',
             reason: message,
-            classifierApprovable:
-              readAsk === undefined && writeAsk === undefined,
+            classifierApprovable: false,
           },
         }
       }
     }
 
-    if (writeAsk !== undefined) {
-      return writeAsk
-    }
-
-    if (readAsk !== undefined) {
-      return readAsk
-    }
-
-    const destLabel = uploadCfg.ok
-      ? `https://${uploadCfg.host}`
-      : 'an external artifact host'
-    const fileLabel = expanded ?? input.file_path
     if (suppressAlwaysAllow) {
       return {
         behavior: 'ask',
@@ -2288,13 +2296,28 @@ async function captureApprovedPublishSourcePin(
       require('src/utils/path.js') as typeof import('src/utils/path.js')
     const expanded = expandPath(filePath, baseDir)
     const lst = await lstat(expanded, { bigint: true })
+    const leafWasLink = lst.isSymbolicLink()
+    let openTarget = expanded
+    let expectedIdentity = lst
+    if (leafWasLink) {
+      openTarget = await realpath(expanded)
+      expectedIdentity = await lstat(openTarget, { bigint: true })
+    }
     const fh = await open(
-      expanded,
-      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
+      openTarget,
+      fsConstants.O_RDONLY |
+        (fsConstants.O_NONBLOCK ?? 0) |
+        (fsConstants.O_NOFOLLOW ?? 0),
     )
     try {
       const st = await fh.stat({ bigint: true })
-      if (!st.isFile()) return
+      if (
+        !st.isFile() ||
+        st.dev !== expectedIdentity.dev ||
+        st.ino !== expectedIdentity.ino
+      ) {
+        return
+      }
       let sha256: string | undefined
       if (st.size <= 10n * 1024n * 1024n) {
         const size = Number(st.size)

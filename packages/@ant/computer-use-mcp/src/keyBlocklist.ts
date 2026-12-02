@@ -282,6 +282,14 @@ export function normalizeKeySequence(seq: string): string {
 }
 
 /**
+ * Return canonical modifier names (`ctrl` | `alt` | `shift` | `meta`) contained
+ * in a key token or chord sequence.
+ */
+export function extractCanonicalModifiers(seq: string): string[] {
+  return partitionKeys(seq).mods
+}
+
+/**
  * True if the sequence would fire a blocked OS shortcut.
  *
  * Checks mods + EACH non-modifier key individually, not just the full

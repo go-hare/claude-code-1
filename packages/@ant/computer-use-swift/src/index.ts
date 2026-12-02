@@ -15,17 +15,19 @@ export type {
   ResolvePrepareCaptureResult,
   WindowDisplayInfo,
 } from './backends/darwin.js'
+export type { ScreenshotFilteringCapability } from './types.js'
 
 import type { ResolvePrepareCaptureResult } from './backends/darwin.js'
+import type { ScreenshotFilteringCapability, SwiftBackend } from './types.js'
 
-function loadBackend() {
+function loadBackend(): SwiftBackend | null {
   try {
     if (process.platform === 'darwin') {
-      return require('./backends/darwin.js')
+      return require('./backends/darwin.js') as SwiftBackend
     } else if (process.platform === 'win32') {
-      return require('./backends/win32.js')
+      return require('./backends/win32.js') as SwiftBackend
     } else if (process.platform === 'linux') {
-      return require('./backends/linux.js')
+      return require('./backends/linux.js') as SwiftBackend
     }
   } catch {
     return null
@@ -35,7 +37,22 @@ function loadBackend() {
 
 const backend = loadBackend()
 
+/**
+ * Dynamically reports whether the loaded backend supports native compositor
+ * window filtering (`SCContentFilter`). Returns `'none'` on fallback JS/JXA
+ * backends and `'native'` only when a native filtering implementation is present.
+ */
+export function getSwiftScreenshotFiltering(): ScreenshotFilteringCapability {
+  return backend?.screenshotFiltering === 'native' ? 'native' : 'none'
+}
+
 export class ComputerUseAPI {
+  readonly capabilities: {
+    readonly screenshotFiltering: ScreenshotFilteringCapability
+  } = {
+    screenshotFiltering: getSwiftScreenshotFiltering(),
+  }
+
   apps = backend?.apps ?? {
     async prepareDisplay(
       allowlistBundleIds: string[] = [],
@@ -91,16 +108,29 @@ export class ComputerUseAPI {
     async captureRegion() {
       throw new Error('@ant/computer-use-swift: macOS only')
     },
+    captureWindowTarget() {
+      return null
+    },
   }
 
   async resolvePrepareCapture(
     allowedBundleIds: string[],
-    _surrogateHost: string,
+    surrogateHost: string,
     quality: number,
     targetW: number,
     targetH: number,
     displayId?: number,
   ): Promise<ResolvePrepareCaptureResult> {
+    if (backend?.resolvePrepareCapture) {
+      return backend.resolvePrepareCapture(
+        allowedBundleIds,
+        surrogateHost,
+        quality,
+        targetW,
+        targetH,
+        displayId,
+      )
+    }
     return this.screenshot.captureExcluding(
       allowedBundleIds,
       quality,

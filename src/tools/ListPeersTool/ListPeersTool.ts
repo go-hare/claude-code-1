@@ -517,11 +517,10 @@ const listAgentsRuntime = {
       const merged = getSettings_DEPRECATED?.()
       const initial = getInitialSettings?.()
       const flagInline = getFlagSettingsInline?.()
-      isolatePeerMachines = Boolean(
-        flagInline?.isolatePeerMachines ??
-          merged?.isolatePeerMachines ??
-          initial?.isolatePeerMachines,
-      )
+      isolatePeerMachines =
+        flagInline?.isolatePeerMachines === true ||
+        initial?.isolatePeerMachines === true ||
+        merged?.isolatePeerMachines === true
       /* eslint-enable @typescript-eslint/no-require-imports */
     } catch {
       // optional in isolated unit tests

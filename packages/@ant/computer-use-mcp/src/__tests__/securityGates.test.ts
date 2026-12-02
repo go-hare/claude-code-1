@@ -31,24 +31,46 @@ const DEFAULT_SUB_GATES: CuSubGates = {
   clipboardGuard: false,
 }
 
+interface Win32TestWindow {
+  hwnd: string
+  pid: number
+  title: string
+  executablePath?: string
+  processName?: string
+}
+
 interface Win32TestFixture {
   adapter: ComputerUseHostAdapter
   called: Record<string, number>
+  virtualKeyboardCalls: Array<{
+    action: string
+    text: string
+  }>
   bound: {
     bound: boolean
     hwnd?: string
     title?: string
     pid?: number
+    executablePath?: string
+    processName?: string
   }
-  visibleWindows: Array<{ hwnd: string; pid: number; title: string }>
+  visibleWindows: Win32TestWindow[]
 }
 
 function createWin32Fixture(opts?: {
-  bound?: { bound: boolean; hwnd?: string; title?: string; pid?: number }
-  visibleWindows?: Array<{ hwnd: string; pid: number; title: string }>
+  bound?: {
+    bound: boolean
+    hwnd?: string
+    title?: string
+    pid?: number
+    executablePath?: string
+    processName?: string
+  }
+  visibleWindows?: Win32TestWindow[]
   frontmost?: { bundleId: string; displayName: string } | null
 }): Win32TestFixture {
   const called: Record<string, number> = {}
+  const virtualKeyboardCalls: Array<{ action: string; text: string }> = []
   const bump = (k: string) => {
     called[k] = (called[k] ?? 0) + 1
   }
@@ -57,13 +79,47 @@ function createWin32Fixture(opts?: {
     hwnd: '1001',
     title: 'Untitled - Notepad',
     pid: 4242,
+    executablePath: 'C:\\Windows\\System32\\notepad.exe',
+    processName: 'notepad',
   }
   const visibleWindows = opts?.visibleWindows ?? [
-    { hwnd: '1001', pid: 4242, title: 'Untitled - Notepad' },
-    { hwnd: '2002', pid: 5151, title: 'Google Chrome - Bank' },
-    { hwnd: '3003', pid: 6161, title: 'Spotify Premium' },
-    { hwnd: '4004', pid: 7171, title: 'Windows PowerShell' },
-    { hwnd: '5005', pid: 8181, title: 'Secret Admin Console' },
+    {
+      hwnd: '1001',
+      pid: 4242,
+      title: 'Untitled - Notepad',
+      executablePath: 'C:\\Windows\\System32\\notepad.exe',
+      processName: 'notepad',
+    },
+    {
+      hwnd: '2002',
+      pid: 5151,
+      title: 'Google Chrome - Bank',
+      executablePath:
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      processName: 'chrome',
+    },
+    {
+      hwnd: '3003',
+      pid: 6161,
+      title: 'Spotify Premium',
+      executablePath: 'C:\\Users\\u\\AppData\\Roaming\\Spotify\\Spotify.exe',
+      processName: 'Spotify',
+    },
+    {
+      hwnd: '4004',
+      pid: 7171,
+      title: 'Windows PowerShell',
+      executablePath:
+        'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+      processName: 'powershell',
+    },
+    {
+      hwnd: '5005',
+      pid: 8181,
+      title: 'Secret Admin Console',
+      executablePath: 'C:\\Program Files\\Admin\\adminconsole.exe',
+      processName: 'adminconsole',
+    },
   ]
 
   const executor: ComputerExecutor = {
@@ -165,6 +221,8 @@ function createWin32Fixture(opts?: {
       bound.hwnd = match.hwnd
       bound.title = match.title
       bound.pid = match.pid
+      bound.executablePath = match.executablePath
+      bound.processName = match.processName
       return match
     },
     unbindFromWindow: async () => {
@@ -175,8 +233,9 @@ function createWin32Fixture(opts?: {
       bump('virtualMouse')
       return true
     },
-    virtualKeyboard: async () => {
+    virtualKeyboard: async opts => {
       bump('virtualKeyboard')
+      virtualKeyboardCalls.push({ action: opts.action, text: opts.text })
       return true
     },
     statusIndicator: async () => {
@@ -228,7 +287,7 @@ function createWin32Fixture(opts?: {
     cropRawPatch: () => null,
   }
 
-  return { adapter, called, bound, visibleWindows }
+  return { adapter, called, virtualKeyboardCalls, bound, visibleWindows }
 }
 
 function makeOverrides(
@@ -460,6 +519,9 @@ describe('E-C6: all 11 Windows ComputerUse MCP tools enforce allowlist/tier/poli
         hwnd: '2002',
         title: 'Google Chrome - Bank',
         pid: 5151,
+        executablePath:
+          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        processName: 'chrome',
       },
     })
     const chromeOverrides = makeOverrides([CHROME_READ])
@@ -491,6 +553,9 @@ describe('E-C6: all 11 Windows ComputerUse MCP tools enforce allowlist/tier/poli
         hwnd: '4004',
         title: 'Windows PowerShell',
         pid: 7171,
+        executablePath:
+          'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe',
+        processName: 'powershell',
       },
     })
     const psOverrides = makeOverrides([POWERSHELL_CLICK])
@@ -623,5 +688,161 @@ describe('E-C6: all 11 Windows ComputerUse MCP tools enforce allowlist/tier/poli
     expect(fx.called.clickElement).toBe(1)
     expect(fx.called.typeIntoElement).toBe(1)
     expect(fx.called.getWindowRect).toBe(1)
+  })
+
+  test('R5-H3: window title substring does NOT authorize ungranted processes (Code/Notepad/impostor exe) and terminal matching rejects Newt/DrawTools', async () => {
+    const CODE_FULL: AppGrant = {
+      bundleId: 'C:\\Program Files\\Microsoft VS Code\\Code.exe',
+      displayName: 'Code',
+      tier: 'full',
+      grantedAt: 1,
+    }
+    const fx = createWin32Fixture({
+      bound: {
+        bound: true,
+        hwnd: '7001',
+        title: 'Slack - #code-review',
+        pid: 9001,
+        executablePath: 'C:\\Users\\u\\AppData\\Local\\slack\\slack.exe',
+        processName: 'slack',
+      },
+      visibleWindows: [
+        {
+          hwnd: '7001',
+          pid: 9001,
+          title: 'Slack - #code-review',
+          executablePath: 'C:\\Users\\u\\AppData\\Local\\slack\\slack.exe',
+          processName: 'slack',
+        },
+        {
+          hwnd: '7002',
+          pid: 9002,
+          title: 'Outlook - Notepad notes',
+          executablePath: 'C:\\Program Files\\Microsoft Office\\OUTLOOK.EXE',
+          processName: 'OUTLOOK',
+        },
+        {
+          hwnd: '7003',
+          pid: 9003,
+          title: 'Untitled - Notepad',
+          executablePath: 'C:\\Temp\\impostor\\notepad.exe',
+          processName: 'notepad',
+        },
+        {
+          hwnd: '7004',
+          pid: 9004,
+          title: 'Untitled - Notepad',
+          // Missing executablePath & processName must fail closed
+        },
+        {
+          hwnd: '1001',
+          pid: 4242,
+          title: 'Untitled - Notepad',
+          executablePath: 'C:\\Windows\\System32\\notepad.exe',
+          processName: 'notepad',
+        },
+      ],
+    })
+    const overrides = makeOverrides([CODE_FULL, NOTEPAD_FULL])
+
+    // 1. Bound Slack window containing "code" in title MUST be rejected
+    const slackClick = await handleToolCall(
+      fx.adapter,
+      'virtual_mouse',
+      { action: 'click', coordinate: [5, 5] },
+      overrides,
+    )
+    expect(slackClick.isError).toBe(true)
+    expect(slackClick.telemetry?.error_kind).toBe('app_not_granted')
+
+    // 2. bind_window(action='list') MUST return ONLY the real System32 notepad.exe
+    const listRes = await handleToolCall(
+      fx.adapter,
+      'bind_window',
+      { action: 'list' },
+      overrides,
+    )
+    expect(listRes.isError).toBeUndefined()
+    const listText = (listRes.content[0] as { text: string }).text
+    expect(listText).toContain('hwnd=1001')
+    expect(listText).not.toContain('hwnd=7001')
+    expect(listText).not.toContain('hwnd=7002')
+    expect(listText).not.toContain('hwnd=7003')
+    expect(listText).not.toContain('hwnd=7004')
+
+    // 3. Binding Outlook (title contains "Notepad") or impostor C:\Temp\impostor\notepad.exe MUST fail
+    for (const hwnd of ['7001', '7002', '7003', '7004']) {
+      const bindRes = await handleToolCall(
+        fx.adapter,
+        'bind_window',
+        { action: 'bind', hwnd },
+        overrides,
+      )
+      expect(bindRes.isError).toBe(true)
+      expect(bindRes.telemetry?.error_kind).toBe('app_not_granted')
+    }
+    expect(fx.called.bindToWindow).toBeUndefined()
+
+    // 4. open_terminal(terminal='wt') MUST NOT match unrelated apps containing "wt" ("Newt", "DrawTools")
+    const unrelatedGrants: AppGrant[] = [
+      {
+        bundleId: 'C:\\Apps\\Newt\\newt.exe',
+        displayName: 'Newt',
+        tier: 'full',
+        grantedAt: 1,
+      },
+      {
+        bundleId: 'C:\\Apps\\DrawTools\\drawtools.exe',
+        displayName: 'DrawTools',
+        tier: 'full',
+        grantedAt: 1,
+      },
+    ]
+    const wtDenied = await handleToolCall(
+      fx.adapter,
+      'open_terminal',
+      { agent: 'claude', terminal: 'wt' },
+      makeOverrides(unrelatedGrants, { systemKeyCombos: true }),
+    )
+    expect(wtDenied.isError).toBe(true)
+    expect(wtDenied.telemetry?.error_kind).toBe('app_not_granted')
+    expect(fx.called.openTerminal).toBeUndefined()
+  })
+
+  test('R5-L3: split virtual_keyboard press calls cannot bypass isSystemKeyCombo and unbind releases held keys', async () => {
+    const fx = createWin32Fixture()
+    const overrides = makeOverrides([NOTEPAD_FULL], { systemKeyCombos: false })
+
+    // Press Alt alone (allowed)
+    const pressAlt = await handleToolCall(
+      fx.adapter,
+      'virtual_keyboard',
+      { action: 'press', text: 'lalt' },
+      overrides,
+    )
+    expect(pressAlt.isError).toBeUndefined()
+
+    // While Alt is held, pressing F4 completes Alt+F4 -> MUST be blocked!
+    const pressF4 = await handleToolCall(
+      fx.adapter,
+      'virtual_keyboard',
+      { action: 'press', text: 'f4' },
+      overrides,
+    )
+    expect(pressF4.isError).toBe(true)
+    expect(pressF4.telemetry?.error_kind).toBe('grant_flag_required')
+
+    // Unbinding automatically releases held virtual keys
+    const unbindRes = await handleToolCall(
+      fx.adapter,
+      'bind_window',
+      { action: 'unbind' },
+      overrides,
+    )
+    expect(unbindRes.isError).toBeUndefined()
+    expect(fx.virtualKeyboardCalls).toContainEqual({
+      action: 'release',
+      text: 'lalt',
+    })
   })
 })

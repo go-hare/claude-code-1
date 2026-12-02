@@ -47,16 +47,33 @@ export function getTerminalBundleId(): string | null {
   return TERMINAL_BUNDLE_ID_FALLBACK[env.terminal ?? ''] ?? null
 }
 
+function detectCliScreenshotFiltering(): 'native' | 'none' {
+  if (process.platform !== 'darwin') {
+    return 'none'
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const swift = require('@ant/computer-use-swift') as {
+      getSwiftScreenshotFiltering?: () => 'native' | 'none'
+    }
+    return swift.getSwiftScreenshotFiltering?.() === 'native'
+      ? 'native'
+      : 'none'
+  } catch {
+    return 'none'
+  }
+}
+
 /**
- * Static capabilities for macOS CLI. `hostBundleId` is not here — it's added
- * by `executor.ts` per `ComputerExecutor.capabilities`. `buildComputerUseTools`
- * takes this shape (no `hostBundleId`, no `teachMode`).
+ * Dynamic capabilities for CLI. `screenshotFiltering` is `'native'` only when
+ * a native window-filtering Swift backend is actually loaded; fallback JS/JXA
+ * backends report `'none'`. `hostBundleId` is added by `executor.ts`.
  */
 export const CLI_CU_CAPABILITIES: Omit<
   ComputerExecutor['capabilities'],
   'hostBundleId'
 > = {
-  screenshotFiltering: process.platform === 'darwin' ? 'native' : 'none',
+  screenshotFiltering: detectCliScreenshotFiltering(),
   platform:
     process.platform === 'win32'
       ? 'win32'

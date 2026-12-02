@@ -232,13 +232,20 @@ function transformResumedStreamEvent(
   }
 }
 
-function* closeIncompleteOpenBlock(
+function* closeIncompleteOpenTextBlock(
   state: ResumptionStreamState,
 ): Generator<BetaRawMessageStreamEvent> {
-  if (state.open?.incomplete) {
-    const index = state.open.index
-    state.open = undefined
-    state.nextIndex = Math.max(state.nextIndex, index + 1)
+  if (!state.open?.incomplete) return
+  const { index, block } = state.open
+  state.open = undefined
+  state.nextIndex = Math.max(state.nextIndex, index + 1)
+  // Scope synthetic `content_block_stop` to `text` blocks ONLY.
+  // Finalizing truncated `thinking` (unsigned, empty signature -> HTTP 400 next
+  // turn) or `tool_use` (empty/partial JSON -> bogus `{}` execution) into
+  // assistant messages is unsafe; dropping their incomplete open state keeps
+  // `hadIncompleteBlock` accurate for `stop_reason: 'max_tokens'` without
+  // leaking corrupted blocks.
+  if (block.type === 'text') {
     yield {
       type: 'content_block_stop',
       index,
@@ -314,7 +321,7 @@ export async function* wrapStreamWithResumption(
             continue
           }
           if (typeof event.delta.stop_reason === 'string') {
-            yield* closeIncompleteOpenBlock(state)
+            yield* closeIncompleteOpenTextBlock(state)
             yield event
             continue
           }
@@ -369,7 +376,7 @@ export async function* wrapStreamWithResumption(
     }
     if (nextStream === undefined) {
       const hadIncompleteBlock = state.open?.incomplete === true
-      yield* closeIncompleteOpenBlock(state)
+      yield* closeIncompleteOpenTextBlock(state)
       yield {
         ...paused.frame,
         delta: {

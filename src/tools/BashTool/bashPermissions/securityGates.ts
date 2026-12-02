@@ -213,8 +213,178 @@ const SHELL_COMPOUND_OR_CONTROL_KEYWORDS = new Set([
 ])
 
 const COMPOUND_GROUP_OPS = new Set(['(', ')', '<(', '>(', ';;', ';&', ';;&'])
-const COMMAND_SEP_OPS = new Set([';', '&&', '||', '|', '|&', '&'])
+const COMMAND_SEP_OPS = new Set([';', '&&', '||', '|', '|&', '&', '\n'])
 const ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*\+?=.*$/
+
+interface ShellSubstitutionScanResult {
+  hasSubstitution: boolean
+  substitutionBodies: string[]
+  unquotedLines: string[]
+}
+
+/**
+ * Quote-aware scanner tracking single-quote, double-quote, backslash escape
+ * states, balanced `$(...)` nesting (emitting both outer and inner command
+ * substitution bodies), backtick substitutions, and top-level unquoted newline
+ * command separators.
+ */
+function scanShellSubstitutionsAndLines(
+  command: string,
+): ShellSubstitutionScanResult {
+  let hasSubstitution = false
+  const substitutionBodies: string[] = []
+  const unquotedLines: string[] = []
+
+  interface QuoteFrame {
+    inSingle: boolean
+    inDouble: boolean
+    parenDepth: number
+    subStart?: number
+  }
+
+  const stack: QuoteFrame[] = [
+    { inSingle: false, inDouble: false, parenDepth: 0 },
+  ]
+  let lineStart = 0
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!
+    const top = stack[stack.length - 1]!
+
+    if (top.inSingle) {
+      if (ch === "'") {
+        top.inSingle = false
+      }
+      continue
+    }
+
+    if (ch === '\\') {
+      if (top.inDouble) {
+        const next = command[i + 1]
+        if (
+          next === '"' ||
+          next === '\\' ||
+          next === '$' ||
+          next === '`' ||
+          next === '\n'
+        ) {
+          i++
+        }
+      } else if (i + 1 < command.length) {
+        i++
+      }
+      continue
+    }
+
+    if (!top.inDouble && ch === "'") {
+      top.inSingle = true
+      continue
+    }
+
+    if (ch === '"') {
+      top.inDouble = !top.inDouble
+      continue
+    }
+
+    if (ch === '$' && command[i + 1] === '(') {
+      hasSubstitution = true
+      stack.push({
+        inSingle: false,
+        inDouble: false,
+        parenDepth: 0,
+        subStart: i + 2,
+      })
+      i++
+      continue
+    }
+
+    if (ch === '`') {
+      hasSubstitution = true
+      let body = ''
+      let j = i + 1
+      while (j < command.length) {
+        const bc = command[j]!
+        if (bc === '\\' && j + 1 < command.length) {
+          const next = command[j + 1]!
+          if (next === '$' || next === '`' || next === '\\') {
+            body += next
+            j += 2
+            continue
+          }
+          if (next === '\n') {
+            j += 2
+            continue
+          }
+          if (top.inDouble && next === '"') {
+            body += '"'
+            j += 2
+            continue
+          }
+        }
+        if (bc === '`') {
+          break
+        }
+        body += bc
+        j++
+      }
+      if (body.trim()) {
+        substitutionBodies.push(body)
+        const nested = scanShellSubstitutionsAndLines(body)
+        for (const nb of nested.substitutionBodies) {
+          substitutionBodies.push(nb)
+        }
+      }
+      i = j
+      continue
+    }
+
+    if (stack.length > 1 && !top.inDouble) {
+      if (ch === '(') {
+        top.parenDepth++
+        continue
+      }
+      if (ch === ')') {
+        if (top.parenDepth > 0) {
+          top.parenDepth--
+        } else {
+          const finished = stack.pop()!
+          if (finished.subStart !== undefined) {
+            const body = command.slice(finished.subStart, i)
+            if (body.trim()) {
+              substitutionBodies.push(body)
+            }
+          }
+        }
+        continue
+      }
+    }
+
+    if (stack.length === 1 && !top.inDouble && ch === '\n') {
+      const seg = command.slice(lineStart, i)
+      if (seg.trim()) {
+        unquotedLines.push(seg)
+      }
+      lineStart = i + 1
+    }
+  }
+
+  while (stack.length > 1) {
+    const unclosed = stack.pop()!
+    if (unclosed.subStart !== undefined) {
+      const body = command.slice(unclosed.subStart)
+      if (body.trim()) {
+        substitutionBodies.push(body)
+      }
+    }
+  }
+
+  const tail = command.slice(lineStart)
+  if (tail.trim()) {
+    unquotedLines.push(tail)
+  }
+
+  return { hasSubstitution, substitutionBodies, unquotedLines }
+}
 
 /**
  * Returns true when `command` uses shell compound statements, control flow,
@@ -223,35 +393,39 @@ const ENV_ASSIGN_TOKEN_RE = /^[A-Za-z_][A-Za-z0-9_]*\+?=.*$/
  * `checkSandboxAutoAllow` when `astCommands` is unavailable.
  */
 export function hasUnparsedCompoundOrControlSyntax(command: string): boolean {
-  const parsed = tryParseShellCommand(command)
-  if (!parsed.success) {
+  const scan = scanShellSubstitutionsAndLines(command)
+  if (scan.hasSubstitution) {
     return true
   }
-  const withoutSingleQuotes = command.replace(/'[^']*'/g, ' ')
-  if (/\$\(|`/.test(withoutSingleQuotes)) {
-    return true
-  }
-  let atCommandStart = true
-  for (const tok of parsed.tokens) {
-    if (typeof tok === 'object' && tok !== null && 'op' in tok) {
-      const op = String((tok as { op?: unknown }).op ?? '')
-      if (COMPOUND_GROUP_OPS.has(op)) {
-        return true
-      }
-      if (COMMAND_SEP_OPS.has(op)) {
-        atCommandStart = true
-      }
-      continue
+  const linesToCheck =
+    scan.unquotedLines.length > 0 ? scan.unquotedLines : [command]
+  for (const line of linesToCheck) {
+    const parsed = tryParseShellCommand(line)
+    if (!parsed.success) {
+      return true
     }
-    if (typeof tok === 'string') {
-      if (atCommandStart) {
-        if (SHELL_COMPOUND_OR_CONTROL_KEYWORDS.has(tok)) {
+    let atCommandStart = true
+    for (const tok of parsed.tokens) {
+      if (typeof tok === 'object' && tok !== null && 'op' in tok) {
+        const op = String((tok as { op?: unknown }).op ?? '')
+        if (COMPOUND_GROUP_OPS.has(op)) {
           return true
         }
-        if (tok === 'time' || ENV_ASSIGN_TOKEN_RE.test(tok)) {
-          continue
+        if (COMMAND_SEP_OPS.has(op)) {
+          atCommandStart = true
         }
-        atCommandStart = false
+        continue
+      }
+      if (typeof tok === 'string') {
+        if (atCommandStart) {
+          if (SHELL_COMPOUND_OR_CONTROL_KEYWORDS.has(tok)) {
+            return true
+          }
+          if (tok === 'time' || ENV_ASSIGN_TOKEN_RE.test(tok)) {
+            continue
+          }
+          atCommandStart = false
+        }
       }
     }
   }
@@ -337,7 +511,12 @@ export function checkSandboxAutoAllow(
   const subcommandItems: Array<{ text: string; astCommand?: SimpleCommand }> =
     astCommands !== undefined
       ? astCommands.map(cmd => ({ text: cmd.text, astCommand: cmd }))
-      : splitCommand(command).flatMap(sub => {
+      : [
+          ...splitCommand(command),
+          ...scanShellSubstitutionsAndLines(command).substitutionBodies.flatMap(
+            body => splitCommand(body),
+          ),
+        ].flatMap(sub => {
           const stripped = stripShellControlPrefixesForDeny(sub)
           return stripped && stripped !== sub
             ? [{ text: sub }, { text: stripped }]
@@ -624,20 +803,13 @@ function collectSubcommandCandidatesForDeny(
     addSub(sub)
   }
 
-  // Also scan simple inline command substitutions `$(...)` and `` `...` `` so
-  // deny rules on inner commands still fire when AST is unavailable.
-  for (const match of command.matchAll(/\$\(([^()]+)\)/g)) {
-    if (match[1]) {
-      for (const sub of splitCommand(match[1])) {
-        addSub(sub)
-      }
-    }
-  }
-  for (const match of command.matchAll(/`([^`]+)`/g)) {
-    if (match[1]) {
-      for (const sub of splitCommand(match[1])) {
-        addSub(sub)
-      }
+  // Quote-aware scan of command substitutions `$(...)` (including nested) and
+  // `` `...` `` so deny rules on both outer and inner commands still fire when
+  // tree-sitter AST is unavailable.
+  for (const body of scanShellSubstitutionsAndLines(command)
+    .substitutionBodies) {
+    for (const sub of splitCommand(body)) {
+      addSub(sub)
     }
   }
 

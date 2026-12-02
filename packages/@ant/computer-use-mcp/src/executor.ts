@@ -141,7 +141,13 @@ export interface ComputerExecutor {
     hwnd?: string
     title?: string
     pid?: number
-  }): Promise<{ hwnd: string; title: string; pid: number } | null>
+  }): Promise<{
+    hwnd: string
+    title: string
+    pid: number
+    executablePath?: string
+    processName?: string
+  } | null>
   /** Unbind from the current window */
   unbindFromWindow?(): Promise<void>
   /** Cheap binding-state check for window-targeted routing decisions. */
@@ -152,11 +158,19 @@ export interface ComputerExecutor {
     hwnd?: string
     title?: string
     pid?: number
+    executablePath?: string
+    processName?: string
     rect?: { x: number; y: number; width: number; height: number }
   } | null>
   /** List all visible windows */
   listVisibleWindows?(): Promise<
-    Array<{ hwnd: string; pid: number; title: string }>
+    Array<{
+      hwnd: string
+      pid: number
+      title: string
+      executablePath?: string
+      processName?: string
+    }>
   >
   /** Control the status indicator overlay */
   statusIndicator?(

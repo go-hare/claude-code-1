@@ -181,4 +181,27 @@ describe('markdownToHtml', () => {
     expect(clean).not.toContain('onclick')
     expect(clean).not.toContain('type="text"')
   })
+
+  test('R5-L1: rejects backslash protocol-relative URLs and restricts mermaid/language classes to <pre><code>', () => {
+    const clean = sanitizeMarkdownHtml(
+      [
+        '<a href="\\\\evil.com/phish">bs1</a>',
+        '<a href="/\\evil.com/phish">bs2</a>',
+        '<img src="\\\\evil.com/x.png" alt="bad1">',
+        '<img src="/\\evil.com/x.png" alt="bad2">',
+        '<code class="mermaid">graph TD; A-->B</code>',
+        '<code class="language-mermaid">graph TD; A-->B</code>',
+        '<pre><code class="language-mermaid">graph TD; A-->B</code></pre>',
+        '<pre><code class="mermaid">graph TD; A-->B</code></pre>',
+      ].join('\n'),
+    )
+    expect(clean).not.toContain('evil.com')
+    expect(clean).not.toContain('class="mermaid"')
+    // Standalone inline <code> outside <pre> must not retain language-mermaid
+    expect(clean).toContain('<code>graph TD; A--&gt;B</code>')
+    // Fenced <pre><code class="language-mermaid"> is preserved
+    expect(clean).toContain(
+      '<pre><code class="language-mermaid">graph TD; A--&gt;B</code></pre>',
+    )
+  })
 })

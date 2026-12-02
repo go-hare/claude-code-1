@@ -409,6 +409,7 @@ export function resolveCarriedEffortForModel(
     continuesMainConversation: boolean
   },
   resolvedModel: string,
+  requestedModel?: string,
 ): EffortLevel | null {
   const killed = getFeatureValue_CACHED_MAY_BE_STALE(
     'tengu_loggia_passage',
@@ -425,9 +426,12 @@ export function resolveCarriedEffortForModel(
   if (latch?.carriedEffort === undefined || override == null) {
     return null
   }
+  const fallbackLower = latch.fallbackModel.toLowerCase()
   const matches =
-    override.toLowerCase() === latch.fallbackModel.toLowerCase() &&
-    resolvedModel.toLowerCase() === latch.fallbackModel.toLowerCase()
+    override.toLowerCase() === fallbackLower &&
+    (resolvedModel.toLowerCase() === fallbackLower ||
+      (requestedModel !== undefined &&
+        requestedModel.toLowerCase() === fallbackLower))
   return matches ? latch.carriedEffort : null
 }
 

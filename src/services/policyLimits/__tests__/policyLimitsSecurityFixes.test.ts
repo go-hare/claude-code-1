@@ -445,4 +445,122 @@ describe('E-H3: policyLimitsCore principal hashing, onFailOpenVerdict, stale hin
     expect(leftoverPolicyLimitsHost().sessionAttributed).toBe(false)
     expect(existsSync(cachePath)).toBe(false)
   })
+
+  test('R5-H6: clean non-HIPAA account with no disk HIPAA stamp allows onCacheMiss=hold features after transient network error instead of falsely denying before loading disk stamp', () => {
+    // Fresh session after a transient network error settles without verdict:
+    // no cache on disk, no HIPAA stamp on disk, hipaaEvidenceLoaded starts false
+    _resetPolicyLimitsForTesting()
+    recordPolicyLimitsSettledWithoutVerdict()
+    expect(leftoverPolicyLimitsHost().hipaaEvidenceLoaded).toBe(false)
+
+    // Clean non-HIPAA account must load the absent disk stamp (setting hipaaEvidenceLoaded=true)
+    // and hold open `allow_projects_tool` / `allow_team_onboarding` / `allow_repo_visibility_probe`
+    expect(isPolicyAllowed('allow_projects_tool')).toBe(true)
+    expect(leftoverPolicyLimitsHost().hipaaEvidenceLoaded).toBe(true)
+    expect(isPolicyAllowed('allow_team_onboarding')).toBe(true)
+    expect(isPolicyAllowed('allow_repo_visibility_probe')).toBe(true)
+
+    // Conversely, if a HIPAA stamp IS present on disk for this principal, hold-open features MUST deny!
+    _resetPolicyLimitsForTesting()
+    recordPolicyLimitsSettledWithoutVerdict()
+    const cachePath = join(process.env.CLAUDE_CONFIG_DIR!, 'policy-limits.json')
+    const stampPath = `${cachePath}.stamp.json`
+    const currentPrincipal = leftoverPolicyLimitsPrincipal()!
+    const hipaaStamp = leftoverBuildHipaaStamp({
+      principal: currentPrincipal,
+      bodySha: createHash('sha256').update('{}', 'utf8').digest('hex'),
+      confirmedAt: Date.now(),
+      bodyTaints: ['hipaa'],
+      previous: { seen: [], incomplete: false, ruledOut: [] },
+    })
+    writeFileSync(stampPath, JSON.stringify(hipaaStamp))
+    expect(isPolicyAllowed('allow_projects_tool')).toBe(false)
+  })
+
+  test('R5-M3: fetchPolicyLimits auth-error catch returns httpStatus and hedged 401 does not abort in-flight hedge attempt', async () => {
+    const { _fetchPolicyLimitsForTesting, _fetchWithRetryForTesting } =
+      await import('../index.js')
+    const axios401 = Object.assign(new Error('Unauthorized'), {
+      isAxiosError: true,
+      response: { status: 401, data: {} },
+    })
+
+    // 1. Direct fetchPolicyLimits auth catch carries httpStatus: 401
+    const spy1 = spyOn(axios, 'get').mockRejectedValueOnce(axios401)
+    try {
+      const res = await _fetchPolicyLimitsForTesting()
+      expect(res.success).toBe(false)
+      if (!res.success) {
+        expect(res.skipRetry).toBe(true)
+        expect(res.httpStatus).toBe(401)
+      }
+    } finally {
+      spy1.mockRestore()
+    }
+
+    // 2. End-to-end hedge: attempt 1 fails with 401 AFTER hedge attempt 2 is in flight;
+    //    because httpStatus === 401, attempt 2 is NOT aborted and its 200 wins!
+    let callNum = 0
+    const spy2 = spyOn(axios, 'get').mockImplementation((() => {
+      callNum++
+      if (callNum === 1) {
+        return new Promise((_, reject) =>
+          setTimeout(() => reject(axios401), 25),
+        )
+      }
+      return new Promise(resolve =>
+        setTimeout(
+          () =>
+            resolve({
+              status: 200,
+              data: {
+                restrictions: { allow_projects_tool: { allowed: true } },
+              },
+            }),
+          45,
+        ),
+      )
+    }) as never)
+    try {
+      const hedgedRes = await _fetchWithRetryForTesting(undefined, {
+        hedge: true,
+        hedgeDelayMs: 10,
+      })
+      expect(callNum).toBe(2)
+      expect(hedgedRes.success).toBe(true)
+    } finally {
+      spy2.mockRestore()
+    }
+  })
+
+  test('R5-M4: isPolicyEnforcedOrHintedByRefusedCache adopts verified disk policy cache before loadPolicyLimits runs', () => {
+    _resetPolicyLimitsForTesting()
+    const cachePath = join(process.env.CLAUDE_CONFIG_DIR!, 'policy-limits.json')
+    const stampPath = `${cachePath}.stamp.json`
+    const body = JSON.stringify({
+      restrictions: {
+        [REQUIRE_TRUSTED_DEVICES]: { allowed: true },
+      },
+    })
+    const bodySha = createHash('sha256').update(body, 'utf8').digest('hex')
+    const currentPrincipal = leftoverPolicyLimitsPrincipal()!
+    const validStamp = leftoverBuildHipaaStamp({
+      principal: currentPrincipal,
+      bodySha,
+      confirmedAt: Date.now(),
+      bodyTaints: [],
+      previous: { seen: [], incomplete: false, ruledOut: [] },
+    })
+    writeFileSync(cachePath, body)
+    writeFileSync(stampPath, JSON.stringify(validStamp))
+
+    // sessionCache starts null before loadPolicyLimits()
+    expect(leftoverPolicyLimitsHost().sessionCache).toBeNull()
+    expect(
+      isPolicyEnforcedOrHintedByRefusedCache(REQUIRE_TRUSTED_DEVICES),
+    ).toBe(true)
+    expect(leftoverPolicyLimitsHost().sessionCache).toEqual({
+      [REQUIRE_TRUSTED_DEVICES]: { allowed: true },
+    })
+  })
 })

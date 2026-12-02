@@ -3,8 +3,12 @@ import { chmodSync, mkdtempSync, rmSync } from 'node:fs'
 import { createServer, type Server as NetServer, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Client } from '@modelcontextprotocol/client'
 import { InMemoryTransport } from '@modelcontextprotocol/server'
-import { createClaudeForChromeMcpServer } from '../mcpServer.js'
+import {
+  CHROME_SET_PERMISSION_MODE_METHOD,
+  createClaudeForChromeMcpServer,
+} from '../mcpServer.js'
 import {
   createMcpSocketClient,
   MAX_SOCKET_BUFFER_BYTES,
@@ -234,6 +238,102 @@ describe('E-H8: Chrome MCP set_permission_mode & allowlist hardening', () => {
       actions: [{ name: 'arbitrary_unknown_tool', input: {} }],
     })
     expect('error' in unknownInBatch).toBe(true)
+  })
+
+  test('R5-H1: tools/call set_permission_mode stays blocked while host custom control request claude-in-chrome/set_permission_mode syncs cleanly', async () => {
+    const synced: Array<{ mode: string; domains?: string[] }> = []
+    let disabled = false
+    const mockSocketClient: SocketClient = {
+      ensureConnected: async () => true,
+      callTool: async () => ({ result: { content: 'ok' } }),
+      setNotificationHandler: () => {},
+      isConnected: () => true,
+      disconnect: () => {},
+      setPermissionMode: async (mode, domains) => {
+        synced.push({ mode, domains })
+      },
+    }
+
+    const server = createClaudeForChromeMcpServer(
+      createTestContext({ isDisabled: () => disabled }),
+      mockSocketClient,
+    )
+    const client = new Client({
+      name: 'claude-code-host-test',
+      version: '1.0.0',
+    })
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair()
+    await server.connect(serverTransport)
+    await client.connect(clientTransport)
+
+    // 1. Model-accessible tools/call set_permission_mode is strictly rejected
+    const toolCallRes = await client.callTool({
+      name: 'set_permission_mode',
+      arguments: { mode: 'skip_all_permission_checks' },
+    })
+    expect(toolCallRes.isError).toBe(true)
+    expect(synced).toEqual([])
+
+    const resultSchema = {
+      '~standard': {
+        version: 1 as const,
+        vendor: 'test',
+        validate: (v: unknown) => ({
+          value: v as { ok: boolean; mode: string },
+        }),
+      },
+    }
+
+    // 2. Trusted host custom control request syncs bypassPermissions -> skip_all_permission_checks
+    const syncBypass = await client.request(
+      {
+        method: CHROME_SET_PERMISSION_MODE_METHOD,
+        params: { mode: 'skip_all_permission_checks' },
+      },
+      resultSchema,
+    )
+    expect(syncBypass).toEqual({ ok: true, mode: 'skip_all_permission_checks' })
+
+    // 3. Trusted host custom control request switches back to ask
+    const syncAsk = await client.request(
+      {
+        method: CHROME_SET_PERMISSION_MODE_METHOD,
+        params: { mode: 'ask', allowed_domains: ['example.com'] },
+      },
+      resultSchema,
+    )
+    expect(syncAsk).toEqual({ ok: true, mode: 'ask' })
+    expect(synced).toEqual([
+      { mode: 'skip_all_permission_checks', domains: undefined },
+      { mode: 'ask', domains: ['example.com'] },
+    ])
+
+    // 4. Invalid mode is rejected by schema validation
+    await expect(
+      client.request(
+        {
+          method: CHROME_SET_PERMISSION_MODE_METHOD,
+          params: { mode: 'invalid_mode' },
+        },
+        resultSchema,
+      ),
+    ).rejects.toThrow()
+
+    // 5. Disabled integration rejects control sync
+    disabled = true
+    await expect(
+      client.request(
+        {
+          method: CHROME_SET_PERMISSION_MODE_METHOD,
+          params: { mode: 'ask' },
+        },
+        resultSchema,
+      ),
+    ).rejects.toThrow(/disabled/i)
+
+    await client.close()
+    await server.close()
   })
 })
 

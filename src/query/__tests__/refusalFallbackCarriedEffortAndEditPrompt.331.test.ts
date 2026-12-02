@@ -430,6 +430,13 @@ describe('A-M8: edit_prompt emits yieldMissingToolResultBlocks before clearing p
         )
       })
       expect(syntheticToolResults).toHaveLength(1)
+      // R5-M6: Declined edit_prompt MUST NOT emit a "Switched to ..." banner!
+      const switchBanners = yielded.filter(ev => {
+        if (!ev || typeof ev !== 'object') return false
+        const content = (ev as { content?: unknown }).content
+        return typeof content === 'string' && content.includes('Switched to ')
+      })
+      expect(switchBanners).toHaveLength(0)
     })
   })
 
@@ -605,5 +612,100 @@ describe('A-M8: edit_prompt emits yieldMissingToolResultBlocks before clearing p
         process.env.ANTHROPIC_API_KEY = prevApiKey
       }
     }
+  })
+
+  test('R5-M6: cancelled refusal fallback dialog never yields a "Switched to ..." banner, while approved fallback yields it', async () => {
+    // 1. Cancelled -> zero switch banners
+    await runWithSession(makeSession('r5-m6-cancelled'), async () => {
+      const { ctx } = makeToolUseContext({
+        requestDialog: async () => 'cancelled',
+      })
+      setFlagSettingsInline({ switchModelsOnFlag: false })
+      settingsChangeDetector.notifyChange('flagSettings')
+
+      const yielded: unknown[] = []
+      for await (const ev of query({
+        messages: [createUserMessage({ content: 'trigger refusal' })],
+        systemPrompt: asSystemPrompt(['You are Claude.']),
+        userContext: {},
+        systemContext: {},
+        canUseTool: async () => ({ behavior: 'allow', updatedInput: {} }),
+        toolUseContext: ctx,
+        querySource: 'repl_main_thread',
+        deps: {
+          callModel: async function* () {
+            yield buildFallbackRequestEvent({
+              originalModel: 'claude-opus-4-7',
+              fallbackModel: 'claude-sonnet-4-6',
+              requestId: 'req_m6_cancel',
+              apiRefusalCategory: 'cyber',
+              silentArmAtTrigger: false,
+            }) as unknown as AssistantMessage
+          },
+          autocompact: async () => ({ wasCompacted: false }),
+          microcompact: async msgs => ({ messages: msgs }),
+          uuid: () => randomUUID(),
+        },
+      })) {
+        yielded.push(ev)
+      }
+
+      const banners = yielded.filter(ev => {
+        if (!ev || typeof ev !== 'object') return false
+        const content = (ev as { content?: unknown }).content
+        return typeof content === 'string' && content.includes('Switched to ')
+      })
+      expect(banners).toHaveLength(0)
+    })
+
+    // 2. Approved (retry_fallback) -> yields the switch banner after approval
+    await runWithSession(makeSession('r5-m6-approved'), async () => {
+      const { ctx } = makeToolUseContext({
+        requestDialog: async () => 'retry_fallback',
+      })
+      setFlagSettingsInline({ switchModelsOnFlag: false })
+      settingsChangeDetector.notifyChange('flagSettings')
+
+      let callCount = 0
+      const yielded: unknown[] = []
+      for await (const ev of query({
+        messages: [createUserMessage({ content: 'trigger refusal approve' })],
+        systemPrompt: asSystemPrompt(['You are Claude.']),
+        userContext: {},
+        systemContext: {},
+        canUseTool: async () => ({ behavior: 'allow', updatedInput: {} }),
+        toolUseContext: ctx,
+        querySource: 'repl_main_thread',
+        deps: {
+          callModel: async function* () {
+            callCount++
+            if (callCount === 1) {
+              yield buildFallbackRequestEvent({
+                originalModel: 'claude-opus-4-7',
+                fallbackModel: 'claude-sonnet-4-6',
+                requestId: 'req_m6_ok',
+                apiRefusalCategory: 'cyber',
+                silentArmAtTrigger: false,
+              }) as unknown as AssistantMessage
+              return
+            }
+            yield createAssistantMessage({ content: 'fallback ok' })
+          },
+          autocompact: async () => ({ wasCompacted: false }),
+          microcompact: async msgs => ({ messages: msgs }),
+          uuid: () => randomUUID(),
+        },
+      })) {
+        yielded.push(ev)
+      }
+
+      expect(callCount).toBe(2)
+      const banners = yielded.filter(ev => {
+        if (!ev || typeof ev !== 'object') return false
+        const content = (ev as { content?: unknown }).content
+        return typeof content === 'string' && content.includes('Switched to ')
+      })
+      expect(banners).toHaveLength(1)
+    })
   })
 })

@@ -534,9 +534,14 @@ async function runInputActionGates(
     }
   }
 
-  // Non-macOS (screenshotFiltering === 'none'): still enforce allowlist,
-  // policy-deny, user-deny, and permission tiers — never fail open.
-  if (adapter.executor.capabilities.screenshotFiltering === 'none') {
+  // Non-macOS without native filtering (Windows / Linux): enforce allowlist,
+  // policy-deny, user-deny, and permission tiers via HWND binding or frontmost
+  // process identity. macOS (darwin) uses the exact bundle-ID frontmost gate
+  // below regardless of whether screenshotFiltering is 'native' or 'none'.
+  if (
+    adapter.executor.capabilities.screenshotFiltering === 'none' &&
+    adapter.executor.capabilities.platform !== 'darwin'
+  ) {
     if (overrides.allowedApps.length === 0) {
       return errorResult(
         'No applications are granted for this session. Call request_access first.',
@@ -556,7 +561,12 @@ async function runInputActionGates(
         const status = await adapter.executor.getBindingStatus()
         const matched = status?.bound
           ? matchWindowToGrant(
-              { hwnd: status.hwnd, title: status.title },
+              {
+                hwnd: status.hwnd,
+                title: status.title,
+                executablePath: status.executablePath,
+                processName: status.processName,
+              },
               overrides,
             )
           : null
@@ -594,7 +604,11 @@ async function runInputActionGates(
       exactTier !== undefined
         ? null
         : matchWindowToGrant(
-            { hwnd: frontmost.bundleId, title: frontmost.displayName },
+            {
+              executablePath: frontmost.bundleId,
+              processName: frontmost.displayName,
+              title: frontmost.displayName,
+            },
             overrides,
           )
     const effectiveTier =
@@ -760,9 +774,15 @@ async function runHitTestGate(
   actionKind: CuActionKind,
 ): Promise<CuCallToolResult | null> {
   const platform = adapter.executor.capabilities.platform
-  // Non-macOS: when HWND-bound, clicks go to the bound window (already gated
-  // by verifyBoundWindowGate). When unbound, validate appUnderPoint if available.
-  if (adapter.executor.capabilities.screenshotFiltering === 'none') {
+  // Non-macOS without native filtering: when HWND-bound, clicks go to the bound
+  // window (already gated by verifyBoundWindowGate). When unbound, validate
+  // appUnderPoint if available. macOS (darwin) always runs the bundle-ID
+  // hit-test gate below (Finder synthesis, systemMenuBar remapping, desktop-shell
+  // protection).
+  if (
+    adapter.executor.capabilities.screenshotFiltering === 'none' &&
+    platform !== 'darwin'
+  ) {
     if ((await adapter.executor.hasBoundWindow?.()) === true) {
       return null
     }
@@ -771,7 +791,11 @@ async function runHitTestGate(
       return null
     }
     const match = matchWindowToGrant(
-      { hwnd: target.bundleId, title: target.displayName },
+      {
+        executablePath: target.bundleId,
+        processName: target.displayName,
+        title: target.displayName,
+      },
       overrides,
     )
     if (!match.allowed) {

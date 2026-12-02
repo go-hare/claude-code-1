@@ -456,3 +456,9 @@ export const screenshot: ScreenshotAPI = {
     return null
   },
 }
+
+/**
+ * Fallback JS/AppleScript/screencapture backend has no native SCContentFilter
+ * window filtering capability.
+ */
+export const screenshotFiltering = 'none' as const

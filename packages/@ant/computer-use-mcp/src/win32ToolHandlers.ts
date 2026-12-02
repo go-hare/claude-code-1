@@ -8,7 +8,11 @@
  * line-count budget while sharing the exact same gate callbacks.
  */
 
-import { isSystemKeyCombo, validateKeyChordTokens } from './keyBlocklist.js'
+import {
+  extractCanonicalModifiers,
+  isSystemKeyCombo,
+  validateKeyChordTokens,
+} from './keyBlocklist.js'
 import type {
   ComputerUseHostAdapter,
   ComputerUseOverrides,
@@ -21,6 +25,67 @@ import {
   verifyWindowCandidateForBind,
   type Win32GateActionKind,
 } from './win32Gates.js'
+
+interface HeldVirtualKeyState {
+  heldMods: Set<string>
+  rawKeys: Set<string>
+}
+
+const heldVirtualKeysByExecutor = new WeakMap<
+  ComputerUseHostAdapter['executor'],
+  Map<string, HeldVirtualKeyState>
+>()
+
+function getHeldVirtualKeyState(
+  executor: ComputerUseHostAdapter['executor'],
+  hwndKey: string,
+): HeldVirtualKeyState {
+  let byHwnd = heldVirtualKeysByExecutor.get(executor)
+  if (!byHwnd) {
+    byHwnd = new Map()
+    heldVirtualKeysByExecutor.set(executor, byHwnd)
+  }
+  let state = byHwnd.get(hwndKey)
+  if (!state) {
+    state = { heldMods: new Set(), rawKeys: new Set() }
+    byHwnd.set(hwndKey, state)
+  }
+  return state
+}
+
+async function releaseTrackedVirtualKeys(
+  adapter: ComputerUseHostAdapter,
+  hwndKey?: string,
+): Promise<void> {
+  const byHwnd = heldVirtualKeysByExecutor.get(adapter.executor)
+  if (!byHwnd) return
+  const targets =
+    hwndKey !== undefined
+      ? ([byHwnd.get(hwndKey)].filter(Boolean) as HeldVirtualKeyState[])
+      : [...byHwnd.values()]
+  const keysToRelease = new Set<string>()
+  for (const state of targets) {
+    for (const k of state.rawKeys) {
+      keysToRelease.add(k)
+    }
+    state.heldMods.clear()
+    state.rawKeys.clear()
+  }
+  if (hwndKey !== undefined) {
+    byHwnd.delete(hwndKey)
+  } else {
+    byHwnd.clear()
+  }
+  if (adapter.executor.virtualKeyboard && keysToRelease.size > 0) {
+    for (const key of keysToRelease) {
+      try {
+        await adapter.executor.virtualKeyboard({ action: 'release', text: key })
+      } catch {
+        // Best-effort cleanup on unbind/rebind
+      }
+    }
+  }
+}
 
 export type Win32ToolErrorKind =
   | 'allowlist_empty'
@@ -243,26 +308,40 @@ export function createWin32ToolHandlers<TResult>(
       repeat = args.repeat
     }
 
-    if (action !== 'type') {
-      const tokenErr = validateKeyChordTokens(text)
-      if (tokenErr) return errorResult(tokenErr, 'bad_args')
-      if (
-        isSystemKeyCombo(text, adapter.executor.capabilities.platform) &&
-        !overrides.grantFlags.systemKeyCombos
-      ) {
-        return errorResult(
-          `"${text}" is a system-level shortcut. Request the \`systemKeyCombos\` grant via request_access to use it.`,
-          'grant_flag_required',
-        )
-      }
-    }
-
     const boundDenial = await verifyBoundWindowGate(
       adapter,
       overrides,
       'keyboard',
     )
     if (boundDenial) return errorResult(boundDenial.text, boundDenial.errorKind)
+
+    const bindingStatus = await adapter.executor.getBindingStatus?.()
+    const hwndKey =
+      bindingStatus?.bound && bindingStatus.hwnd
+        ? bindingStatus.hwnd
+        : '__default__'
+    const heldState = getHeldVirtualKeyState(adapter.executor, hwndKey)
+
+    if (action !== 'type') {
+      const tokenErr = validateKeyChordTokens(text)
+      if (tokenErr) return errorResult(tokenErr, 'bad_args')
+      if (action !== 'release' && !overrides.grantFlags.systemKeyCombos) {
+        const platform = adapter.executor.capabilities.platform
+        const cumulativeSeq =
+          heldState.heldMods.size > 0
+            ? [...heldState.heldMods, text].join('+')
+            : text
+        if (
+          isSystemKeyCombo(text, platform) ||
+          isSystemKeyCombo(cumulativeSeq, platform)
+        ) {
+          return errorResult(
+            `"${cumulativeSeq}" is a system-level shortcut. Request the \`systemKeyCombos\` grant via request_access to use it.`,
+            'grant_flag_required',
+          )
+        }
+      }
+    }
 
     const gate = await runInputActionGates(
       adapter,
@@ -284,6 +363,23 @@ export function createWin32ToolHandlers<TResult>(
         'No window is currently bound. Use open_application or bind_window first.',
         'bad_args',
       )
+    }
+
+    if (action === 'press') {
+      heldState.rawKeys.add(text)
+      for (const mod of extractCanonicalModifiers(text)) {
+        heldState.heldMods.add(mod)
+      }
+    } else if (action === 'release') {
+      const lower = text.toLowerCase()
+      for (const existing of [...heldState.rawKeys]) {
+        if (existing.toLowerCase() === lower) {
+          heldState.rawKeys.delete(existing)
+        }
+      }
+      for (const mod of extractCanonicalModifiers(text)) {
+        heldState.heldMods.delete(mod)
+      }
     }
 
     const desc: Record<string, string> = {
@@ -681,7 +777,12 @@ export function createWin32ToolHandlers<TResult>(
           )
         }
         const statusDenial = verifyWindowCandidateForBind(
-          { hwnd: status.hwnd, title: status.title },
+          {
+            hwnd: status.hwnd,
+            title: status.title,
+            executablePath: status.executablePath,
+            processName: status.processName,
+          },
           overrides,
         )
         if (statusDenial) {
@@ -726,7 +827,12 @@ export function createWin32ToolHandlers<TResult>(
             )
           }
           const denial = verifyWindowCandidateForBind(
-            { hwnd: candidate.hwnd, title: candidate.title },
+            {
+              hwnd: candidate.hwnd,
+              title: candidate.title,
+              executablePath: candidate.executablePath,
+              processName: candidate.processName,
+            },
             overrides,
           )
           if (denial) return errorResult(denial.text, denial.errorKind)
@@ -737,6 +843,11 @@ export function createWin32ToolHandlers<TResult>(
           )
           if (preDenial) return errorResult(preDenial.text, preDenial.errorKind)
         }
+        const prevStatus = await adapter.executor.getBindingStatus?.()
+        const prevHwnd = prevStatus?.bound ? prevStatus.hwnd : undefined
+        if (prevHwnd) {
+          await releaseTrackedVirtualKeys(adapter, prevHwnd)
+        }
         const result = await adapter.executor.bindToWindow({ hwnd, title, pid })
         if (!result) {
           return errorResult(
@@ -745,7 +856,12 @@ export function createWin32ToolHandlers<TResult>(
           )
         }
         const postDenial = verifyWindowCandidateForBind(
-          { hwnd: result.hwnd, title: result.title },
+          {
+            hwnd: result.hwnd,
+            title: result.title,
+            executablePath: result.executablePath,
+            processName: result.processName,
+          },
           overrides,
         )
         if (postDenial) {
@@ -763,6 +879,7 @@ export function createWin32ToolHandlers<TResult>(
             'feature_unavailable',
           )
         }
+        await releaseTrackedVirtualKeys(adapter)
         await adapter.executor.unbindFromWindow()
         return okText(
           'Window binding released. Operations now target the full screen.',

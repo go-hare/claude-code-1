@@ -12,6 +12,7 @@ export {
 } from './browserTools.js'
 export { handleToolCall, sanitizeArgsForLog } from './toolCalls.js'
 export {
+  CHROME_SET_PERMISSION_MODE_METHOD,
   createChromeSocketClient,
   createClaudeForChromeMcpServer,
 } from './mcpServer.js'

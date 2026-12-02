@@ -153,7 +153,13 @@ function normalizeUrlForSchemeCheck(raw: string): string {
 function isSafeLinkUrl(raw: string): boolean {
   const normalized = normalizeUrlForSchemeCheck(raw)
   if (!normalized) return false
-  if (normalized.startsWith('//')) return false
+  if (
+    normalized.startsWith('//') ||
+    normalized.startsWith('\\') ||
+    normalized.startsWith('/\\')
+  ) {
+    return false
+  }
   if (normalized.startsWith('#')) return true
   const colonIdx = normalized.indexOf(':')
   if (colonIdx === -1) return true
@@ -169,7 +175,13 @@ function isSafeLinkUrl(raw: string): boolean {
 function isSafeImageUrl(raw: string): boolean {
   const normalized = normalizeUrlForSchemeCheck(raw)
   if (!normalized) return false
-  if (normalized.startsWith('//')) return false
+  if (
+    normalized.startsWith('//') ||
+    normalized.startsWith('\\') ||
+    normalized.startsWith('/\\')
+  ) {
+    return false
+  }
   if (SAFE_DATA_IMAGE_RE.test(raw.trim())) return true
   const colonIdx = normalized.indexOf(':')
   if (colonIdx === -1) return true
@@ -196,6 +208,7 @@ function isTextNode(
 function sanitizeElementAttrs(
   tag: string,
   attrs: DefaultTreeAdapterTypes.Element['attrs'],
+  parentTag?: string,
 ): DefaultTreeAdapterTypes.Element['attrs'] {
   if (tag === 'input') {
     const out: DefaultTreeAdapterTypes.Element['attrs'] = [
@@ -239,13 +252,19 @@ function sanitizeElementAttrs(
     }
 
     if (name === 'class' && CLASS_ALLOWED_TAGS.has(tag)) {
-      const tokens = attr.value
-        .split(/\s+/)
-        .filter(
-          t =>
-            SAFE_CLASS_TOKEN_RE.test(t) &&
-            (tag === 'code' || t.toLowerCase() !== 'mermaid'),
-        )
+      const tokens = attr.value.split(/\s+/).filter(t => {
+        if (!SAFE_CLASS_TOKEN_RE.test(t)) return false
+        const lower = t.toLowerCase()
+        // Never allow bare `mermaid` class (which mermaid.run() renders directly
+        // outside our fenced `<pre><code class="language-mermaid">` hoist).
+        if (lower === 'mermaid') return false
+        // Restrict `language-*` (including `language-mermaid`) on `<code>` to
+        // fenced code blocks nested directly inside `<pre>`.
+        if (tag === 'code') {
+          return parentTag === 'pre' && lower.startsWith('language-')
+        }
+        return true
+      })
       if (tokens.length > 0) {
         out.push({ name: 'class', value: tokens.join(' ') })
       }
@@ -335,6 +354,7 @@ function sanitizeElementAttrs(
 
 function sanitizeChildren(
   parent: DefaultTreeAdapterTypes.ParentNode,
+  parentTag?: string,
 ): DefaultTreeAdapterTypes.ChildNode[] {
   const result: DefaultTreeAdapterTypes.ChildNode[] = []
   for (const child of parent.childNodes) {
@@ -357,7 +377,7 @@ function sanitizeChildren(
     }
     if (!ALLOWED_TAGS.has(tag)) {
       // Unwrap unknown non-active elements, preserving sanitized inner content
-      const unwrapped = sanitizeChildren(child)
+      const unwrapped = sanitizeChildren(child, parentTag)
       for (const node of unwrapped) {
         node.parentNode = parent
         result.push(node)
@@ -372,8 +392,8 @@ function sanitizeChildren(
         continue
       }
     }
-    child.attrs = sanitizeElementAttrs(tag, child.attrs)
-    child.childNodes = sanitizeChildren(child)
+    child.attrs = sanitizeElementAttrs(tag, child.attrs, parentTag)
+    child.childNodes = sanitizeChildren(child, tag)
     child.parentNode = parent
     result.push(child)
   }

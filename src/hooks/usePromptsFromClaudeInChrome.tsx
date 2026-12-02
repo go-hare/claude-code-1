@@ -1,3 +1,4 @@
+import { CHROME_SET_PERMISSION_MODE_METHOD } from '@ant/claude-for-chrome-mcp';
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs';
 import { useEffect, useRef } from 'react';
 import { logEvent } from 'src/services/analytics/index.js';
@@ -5,12 +6,18 @@ import { logForDebugging } from 'src/utils/debug.js';
 import { errorMessage } from 'src/utils/errors.js';
 import { logError } from 'src/utils/log.js';
 import { z } from 'zod/v4';
-import { callIdeRpc } from '../services/mcp/client.js';
 import type { ConnectedMCPServer, MCPServerConnection } from '../services/mcp/types.js';
 import { useMessageQueue } from '../state/AppState.js';
 import type { PermissionMode } from '../types/permissions.js';
 import { CLAUDE_IN_CHROME_MCP_SERVER_NAME, isTrackedClaudeInChromeTabId } from '../utils/claudeInChrome/common.js';
 import { lazySchema } from '../utils/lazySchema.js';
+
+const ChromeSetPermissionModeResultSchema = lazySchema(() =>
+  z.object({
+    ok: z.boolean(),
+    mode: z.string().optional(),
+  }),
+);
 
 // Chrome extension prompt notification — custom params on notifications/message
 const CLAUDE_IN_CHROME_PROMPT_METHOD = 'notifications/message';
@@ -102,7 +109,14 @@ export function usePromptsFromClaudeInChrome(
 
     const chromeMode = toolPermissionMode === 'bypassPermissions' ? 'skip_all_permission_checks' : 'ask';
 
-    void callIdeRpc('set_permission_mode', { mode: chromeMode }, chromeClient)
+    void chromeClient.client
+      .request(
+        {
+          method: CHROME_SET_PERMISSION_MODE_METHOD,
+          params: { mode: chromeMode },
+        },
+        ChromeSetPermissionModeResultSchema(),
+      )
       .then(() => {
         logEvent('chrome_permission_sync', {});
       })

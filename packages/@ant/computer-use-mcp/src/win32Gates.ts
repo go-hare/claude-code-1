@@ -61,21 +61,73 @@ export function win32TierSatisfies(
   return tier === 'click' || tier === 'full'
 }
 
+function normalizeWinPath(id: string): string {
+  return id.trim().replace(/\//g, '\\').toLowerCase()
+}
+
 function normalizeExeBasename(id: string): string {
   const base = id.toLowerCase().split(/[\\/]/).pop() ?? ''
   return base.replace(/\.exe$/, '').trim()
 }
 
-function grantMatchesWindowTitle(grant: AppGrant, titleLower: string): boolean {
-  const displayLower = grant.displayName.toLowerCase().trim()
-  if (displayLower.length >= 2 && titleLower.includes(displayLower)) {
-    return true
+function hasPathSeparator(id: string): boolean {
+  return /[\\/]/.test(id)
+}
+
+function isNumericHwnd(id: string): boolean {
+  return /^\d+$/.test(id.trim())
+}
+
+export interface WindowIdentity {
+  hwnd?: string
+  title?: string
+  executablePath?: string
+  processName?: string
+}
+
+/**
+ * Strictly match a window's real process identity (executable path or
+ * executable basename) against an approved grant. Never matches against
+ * arbitrary window title substrings.
+ */
+function grantMatchesWindowProcess(
+  grant: AppGrant,
+  identity: WindowIdentity,
+): boolean {
+  const grantId = grant.bundleId.trim()
+  if (!grantId) return false
+
+  const rawExePath = identity.executablePath?.trim() ?? ''
+  const rawProcName = identity.processName?.trim() ?? ''
+  const rawHwnd = identity.hwnd?.trim() ?? ''
+  const candidatePath =
+    rawExePath || (rawHwnd && !isNumericHwnd(rawHwnd) ? rawHwnd : '')
+  const candidateBase = rawProcName
+    ? normalizeExeBasename(rawProcName)
+    : candidatePath
+      ? normalizeExeBasename(candidatePath)
+      : ''
+
+  if (!candidatePath && !candidateBase) {
+    return false
   }
-  const base = normalizeExeBasename(grant.bundleId)
-  if (base.length >= 2 && titleLower.includes(base)) {
-    return true
+
+  const normGrantPath = normalizeWinPath(grantId)
+  if (candidatePath) {
+    const normCandidatePath = normalizeWinPath(candidatePath)
+    if (normCandidatePath === normGrantPath) {
+      return true
+    }
+    // When both the grant and window provide full executable paths, require an
+    // exact normalized path match so an untrusted binary in another directory
+    // cannot impersonate a granted executable by filename alone.
+    if (hasPathSeparator(candidatePath) && hasPathSeparator(grantId)) {
+      return false
+    }
   }
-  return false
+
+  const grantBase = normalizeExeBasename(grantId)
+  return grantBase.length > 0 && candidateBase === grantBase
 }
 
 export type WindowGrantMatchResult =
@@ -91,11 +143,12 @@ export type WindowGrantMatchResult =
     }
 
 /**
- * Match a Windows target window (by HWND and/or title) against session grants,
- * policy blocklist, user deny list, and category-capped effective tier.
+ * Match a Windows target window (by real process executable path / process
+ * name, never window title substring) against session grants, policy
+ * blocklist, user deny list, and category-capped effective tier.
  */
 export function matchWindowToGrant(
-  windowInfo: { hwnd?: string; title?: string },
+  windowInfo: WindowIdentity,
   overrides: ComputerUseOverrides,
 ): WindowGrantMatchResult {
   if (overrides.allowedApps.length === 0) {
@@ -110,10 +163,17 @@ export function matchWindowToGrant(
 
   const hwnd = windowInfo.hwnd?.trim() ?? ''
   const title = windowInfo.title?.trim() ?? ''
-  const label = title || hwnd || 'the target window'
+  const executablePath = windowInfo.executablePath?.trim() ?? ''
+  const processName = windowInfo.processName?.trim() ?? ''
+  const bundleHint = executablePath || processName || hwnd || undefined
+  const label =
+    title || processName || executablePath || hwnd || 'the target window'
   const userDeniedSet = new Set(overrides.userDeniedBundleIds)
+  const userDeniedLowerSet = new Set(
+    overrides.userDeniedBundleIds.map(id => normalizeWinPath(id)),
+  )
 
-  if (isPolicyDenied(hwnd || undefined, title)) {
+  if (isPolicyDenied(bundleHint, title || processName)) {
     return {
       allowed: false,
       denial: {
@@ -123,7 +183,15 @@ export function matchWindowToGrant(
     }
   }
 
-  if (hwnd && userDeniedSet.has(hwnd)) {
+  const isIdUserDenied = (id: string): boolean =>
+    id.length > 0 &&
+    (userDeniedSet.has(id) || userDeniedLowerSet.has(normalizeWinPath(id)))
+
+  if (
+    isIdUserDenied(hwnd) ||
+    isIdUserDenied(executablePath) ||
+    isIdUserDenied(processName)
+  ) {
     return {
       allowed: false,
       denial: {
@@ -133,19 +201,9 @@ export function matchWindowToGrant(
     }
   }
 
-  let matchedGrant: AppGrant | undefined
-  if (hwnd) {
-    matchedGrant = overrides.allowedApps.find(
-      g =>
-        g.bundleId === hwnd || g.bundleId.toLowerCase() === hwnd.toLowerCase(),
-    )
-  }
-  if (!matchedGrant && title) {
-    const titleLower = title.toLowerCase()
-    matchedGrant = overrides.allowedApps.find(g =>
-      grantMatchesWindowTitle(g, titleLower),
-    )
-  }
+  const matchedGrant = overrides.allowedApps.find(g =>
+    grantMatchesWindowProcess(g, windowInfo),
+  )
 
   if (!matchedGrant) {
     return {
@@ -158,7 +216,7 @@ export function matchWindowToGrant(
   }
 
   if (
-    userDeniedSet.has(matchedGrant.bundleId) ||
+    isIdUserDenied(matchedGrant.bundleId) ||
     isPolicyDenied(matchedGrant.bundleId, matchedGrant.displayName)
   ) {
     return {
@@ -170,13 +228,13 @@ export function matchWindowToGrant(
     }
   }
 
-  // Cap effective tier using both the stored grant tier and live title/bundle
+  // Cap effective tier using both the stored grant tier and live process/title
   // category classification so binding a terminal/browser/trading window can
   // never escalate past its category tier.
   const grantTier: CuAppPermTier = matchedGrant.tier ?? 'full'
   const inferredTier: CuAppPermTier = getDefaultTierForApp(
-    matchedGrant.bundleId,
-    title || matchedGrant.displayName,
+    executablePath || matchedGrant.bundleId,
+    title || processName || matchedGrant.displayName,
   )
   const effectiveTier = minPermTier(grantTier, inferredTier)
 
@@ -259,7 +317,12 @@ export async function verifyBoundWindowGate(
   }
 
   const match = matchWindowToGrant(
-    { hwnd: status.hwnd, title: status.title },
+    {
+      hwnd: status.hwnd,
+      title: status.title,
+      executablePath: status.executablePath,
+      processName: status.processName,
+    },
     overrides,
   )
   if (!match.allowed) {
@@ -282,7 +345,7 @@ export async function verifyBoundWindowGate(
  * Verify a candidate window before binding it via `bind_window`.
  */
 export function verifyWindowCandidateForBind(
-  candidate: { hwnd?: string; title?: string },
+  candidate: WindowIdentity,
   overrides: ComputerUseOverrides,
 ): Win32GateDenial | null {
   const match = matchWindowToGrant(candidate, overrides)
@@ -294,21 +357,44 @@ export function verifyWindowCandidateForBind(
  * policy-denied windows are not exposed or selectable.
  */
 export function filterVisibleWindowsByAllowlist<
-  T extends { hwnd: string; pid: number; title: string },
+  T extends {
+    hwnd: string
+    pid: number
+    title: string
+    executablePath?: string
+    processName?: string
+  },
 >(windows: readonly T[], overrides: ComputerUseOverrides): T[] {
   return windows.filter(
     w =>
-      matchWindowToGrant({ hwnd: w.hwnd, title: w.title }, overrides).allowed,
+      matchWindowToGrant(
+        {
+          hwnd: w.hwnd,
+          title: w.title,
+          executablePath: w.executablePath,
+          processName: w.processName,
+        },
+        overrides,
+      ).allowed,
   )
 }
 
-const TERMINAL_MATCH_TOKENS: Record<
+const TERMINAL_EXE_BASENAMES: Record<
   'wt' | 'powershell' | 'cmd',
   readonly string[]
 > = {
-  wt: ['windows terminal', 'windowsterminal', 'wt', 'terminal'],
-  powershell: ['powershell', 'pwsh', 'windows powershell'],
-  cmd: ['command prompt', 'cmd'],
+  wt: ['wt', 'windowsterminal'],
+  powershell: ['powershell', 'pwsh'],
+  cmd: ['cmd'],
+}
+
+const TERMINAL_DISPLAY_PATTERNS: Record<
+  'wt' | 'powershell' | 'cmd',
+  readonly RegExp[]
+> = {
+  wt: [/^(?:windows\s+terminal|wt)$/i, /\bwindows\s+terminal\b/i],
+  powershell: [/^(?:windows\s+)?powershell$/i, /\b(?:powershell|pwsh)\b/i],
+  cmd: [/^command\s+prompt$/i, /\bcommand\s+prompt\b/i, /\bcmd(?:\.exe)?\b/i],
 }
 
 /**
@@ -347,13 +433,15 @@ export function verifyTerminalLaunchGate(
   }
 
   const terminalKind = opts.terminal ?? 'powershell'
-  const tokens = TERMINAL_MATCH_TOKENS[terminalKind]
+  const exeBasenames = TERMINAL_EXE_BASENAMES[terminalKind]
+  const displayPatterns = TERMINAL_DISPLAY_PATTERNS[terminalKind]
   const userDeniedSet = new Set(overrides.userDeniedBundleIds)
 
   const matchedGrant = overrides.allowedApps.find(g => {
-    const displayLower = g.displayName.toLowerCase()
     const base = normalizeExeBasename(g.bundleId)
-    return tokens.some(tok => displayLower.includes(tok) || base === tok)
+    if (exeBasenames.includes(base)) return true
+    const displayTrimmed = g.displayName.trim()
+    return displayPatterns.some(re => re.test(displayTrimmed))
   })
 
   if (!matchedGrant) {

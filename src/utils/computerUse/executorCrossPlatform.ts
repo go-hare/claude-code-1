@@ -270,6 +270,37 @@ export function createCrossPlatformExecutor(opts: {
     `[computer-use] cross-platform executor for ${process.platform}`,
   )
 
+  const heldVirtualKeys = new Map<
+    string,
+    { vk: number; releaseTracking: () => void }
+  >()
+
+  const releaseAllVirtualHeldKeys = (): void => {
+    if (heldVirtualKeys.size === 0) return
+    const hwnd = process.platform === 'win32' ? getBoundHwndStr() : null
+    let wm: typeof import('./win32/windowMessage.js') | null = null
+    if (hwnd) {
+      try {
+        wm =
+          require('./win32/windowMessage.js') as typeof import('./win32/windowMessage.js')
+      } catch {
+        wm = null
+      }
+    }
+    for (const entry of heldVirtualKeys.values()) {
+      try {
+        if (hwnd && wm && entry.vk) {
+          wm.sendKey(hwnd, entry.vk, 'up')
+        }
+      } catch {
+        // Best-effort key release on unbind/rebind
+      } finally {
+        entry.releaseTracking()
+      }
+    }
+    heldVirtualKeys.clear()
+  }
+
   const executor: ComputerExecutor = {
     capabilities: {
       ...CLI_CU_CAPABILITIES,
@@ -846,7 +877,15 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.u.mi.dwFlags=0x0004; [MUp]::SendInput(1
         require('@ant/computer-use-swift/win32/windowEnum') as typeof import('@ant/computer-use-swift/win32/windowEnum')
       const windows = enumWindows()
 
-      let target: { hwnd: string; pid: number; title: string } | undefined
+      let target:
+        | {
+            hwnd: string
+            pid: number
+            title: string
+            executablePath?: string
+            processName?: string
+          }
+        | undefined
       if (query.hwnd) {
         target = windows.find(w => w.hwnd === query.hwnd)
       } else if (query.title) {
@@ -857,6 +896,7 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.u.mi.dwFlags=0x0004; [MUp]::SendInput(1
       }
 
       if (!target) return null
+      releaseAllVirtualHeldKeys()
       bindWindow(target.hwnd, target.pid)
       clearCachedNcOffset()
       return target
@@ -864,6 +904,7 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.u.mi.dwFlags=0x0004; [MUp]::SendInput(1
 
     async unbindFromWindow() {
       if (process.platform !== 'win32') return
+      releaseAllVirtualHeldKeys()
       const { unbindWindow } =
         require('./platforms/win32.js') as typeof import('./platforms/win32.js')
       unbindWindow()
@@ -890,6 +931,8 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.u.mi.dwFlags=0x0004; [MUp]::SendInput(1
         hwnd,
         title: win?.title,
         pid: win?.pid,
+        executablePath: win?.executablePath,
+        processName: win?.processName,
         rect: rect ?? undefined,
       }
     },
@@ -967,7 +1010,15 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.u.mi.dwFlags=0x0004; [MUp]::SendInput(1
               const vk =
                 VK_MAP[lower] ??
                 (opts.text.length === 1 ? opts.text.charCodeAt(0) : 0)
-              if (vk) wm.sendKey(hwnd, vk, 'down')
+              if (vk) {
+                wm.sendKey(hwnd, vk, 'down')
+                if (!heldVirtualKeys.has(lower)) {
+                  heldVirtualKeys.set(lower, {
+                    vk,
+                    releaseTracking: trackHeldChord([opts.text]),
+                  })
+                }
+              }
               break
             }
 
@@ -977,6 +1028,11 @@ $i = New-Object MUp+INPUT; $i.type=0; $i.u.mi.dwFlags=0x0004; [MUp]::SendInput(1
                 VK_MAP[lower] ??
                 (opts.text.length === 1 ? opts.text.charCodeAt(0) : 0)
               if (vk) wm.sendKey(hwnd, vk, 'up')
+              const tracked = heldVirtualKeys.get(lower)
+              if (tracked) {
+                tracked.releaseTracking()
+                heldVirtualKeys.delete(lower)
+              }
               break
             }
 

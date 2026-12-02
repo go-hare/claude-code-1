@@ -26,6 +26,11 @@ export function getArtifactsBaseUrl(): string {
   return process.env.CLAUDE_ARTIFACTS_URL?.trim() ?? ''
 }
 
+function buildUploadUrlFromParsed(parsed: URL): string {
+  const trimmedPath = parsed.pathname.replace(/\/+$/, '')
+  return `${parsed.origin}${trimmedPath}/upload`
+}
+
 export function getValidatedArtifactsUploadConfig(): ValidatedArtifactsUploadConfig {
   const base = getArtifactsBaseUrl()
   if (!base) {
@@ -58,7 +63,7 @@ export function getValidatedArtifactsUploadConfig(): ValidatedArtifactsUploadCon
         'CLAUDE_ARTIFACTS_TOKEN is not configured. Set CLAUDE_ARTIFACTS_TOKEN to authenticate artifact uploads.',
     }
   }
-  const uploadUrl = base.endsWith('/') ? `${base}upload` : `${base}/upload`
+  const uploadUrl = buildUploadUrlFromParsed(parsed)
   return {
     ok: true,
     baseUrl: base,
@@ -68,7 +73,7 @@ export function getValidatedArtifactsUploadConfig(): ValidatedArtifactsUploadCon
   }
 }
 
-/** Strip trailing slash so `${base}/upload` is well-formed. Fails closed unless explicitly configured over HTTPS. */
+/** Strip trailing slash, query, and hash so `${origin}${pathname}/upload` is well-formed. Fails closed unless explicitly configured over HTTPS. */
 export function getUploadUrl(): string {
   const base = getArtifactsBaseUrl()
   if (!base) {
@@ -87,5 +92,5 @@ export function getUploadUrl(): string {
       `CLAUDE_ARTIFACTS_URL must use https:// (got ${parsed.protocol})`,
     )
   }
-  return base.endsWith('/') ? `${base}upload` : `${base}/upload`
+  return buildUploadUrlFromParsed(parsed)
 }

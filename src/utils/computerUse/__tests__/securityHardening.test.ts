@@ -2,6 +2,16 @@ import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
+  DEFAULT_GRANT_FLAGS,
+  handleToolCall,
+  type ComputerUseHostAdapter,
+  type ComputerUseOverrides,
+} from '@ant/computer-use-mcp'
+import {
+  ComputerUseAPI,
+  getSwiftScreenshotFiltering,
+} from '@ant/computer-use-swift'
+import {
   apps as darwinApps,
   screenshot as darwinScreenshot,
 } from '../../../../packages/@ant/computer-use-swift/src/backends/darwin.js'
@@ -13,12 +23,21 @@ import {
   apps as win32Apps,
   screenshot as win32Screenshot,
 } from '../../../../packages/@ant/computer-use-swift/src/backends/win32.js'
+import { CLI_CU_CAPABILITIES } from '../common.js'
+import { createCliExecutor } from '../executor.js'
 import {
   assertSafeKeyChord,
   isControlOrOptionWithSpace,
   isSystemKeyCombo,
 } from '../keyChordSafety.js'
 import { _test as win32PlatformTest } from '../platforms/win32.js'
+import {
+  readCell as excelReadCell,
+  readRange as excelReadRange,
+  setFormula as excelSetFormula,
+  writeCell as excelWriteCell,
+  writeRange as excelWriteRange,
+} from '../win32/comExcel.js'
 import { _test as comWordTest } from '../win32/comWord.js'
 import {
   assertNoControlChars,
@@ -328,5 +347,220 @@ describe('E-H7: Win32 x64 INPUT struct alignment, fail-closed isolation stubs, r
       expect(src).toContain('0o600')
       expect(src).toContain('finally')
     }
+  })
+
+  test('R5-C1: fallback darwin backend reports screenshotFiltering=none and macOS executor + MCP screenshot/zoom/prepareCapture work end-to-end when apps are granted', async () => {
+    expect(getSwiftScreenshotFiltering()).toBe('none')
+    expect(new ComputerUseAPI().capabilities.screenshotFiltering).toBe('none')
+    expect(CLI_CU_CAPABILITIES.screenshotFiltering).toBe('none')
+
+    if (process.platform !== 'darwin') return
+
+    const captureCalls: Array<{
+      method: 'captureExcluding' | 'captureRegion'
+      allowed: string[]
+    }> = []
+    const fakePngBase64 = Buffer.alloc(6000, 0x41).toString('base64')
+    const mockSwift = {
+      capabilities: { screenshotFiltering: 'none' as const },
+      apps: {
+        prepareDisplay: darwinApps.prepareDisplay,
+        previewHideSet: darwinApps.previewHideSet,
+        findWindowDisplays: async (ids: string[]) =>
+          ids.map(bundleId => ({ bundleId, displayIds: [1] })),
+        appUnderPoint: async () => ({
+          bundleId: 'com.apple.Safari',
+          displayName: 'Safari',
+        }),
+        listInstalled: async () => [],
+        iconDataUrl: () => null,
+        listRunning: () => [],
+        open: async () => {},
+        unhide: async () => {},
+      },
+      display: {
+        getSize: () => ({
+          width: 1440,
+          height: 900,
+          scaleFactor: 2,
+          displayId: 1,
+        }),
+        listAll: () => [
+          { width: 1440, height: 900, scaleFactor: 2, displayId: 1 },
+        ],
+      },
+      screenshot: {
+        captureExcluding: async (allowed: string[]) => {
+          captureCalls.push({ method: 'captureExcluding', allowed })
+          if (allowed.length > 0) {
+            throw new Error(
+              'Window-filtered screenshot capture is not supported by fallback darwin backend',
+            )
+          }
+          return { base64: fakePngBase64, width: 2880, height: 1800 }
+        },
+        captureRegion: async (allowed: string[]) => {
+          captureCalls.push({ method: 'captureRegion', allowed })
+          if (allowed.length > 0) {
+            throw new Error(
+              'Window-filtered screenshot capture is not supported by fallback darwin backend',
+            )
+          }
+          return { base64: fakePngBase64, width: 400, height: 300 }
+        },
+        captureWindowTarget: () => null,
+      },
+      resolvePrepareCapture: async (allowed: string[]) => {
+        if (allowed.length > 0) {
+          throw new Error(
+            'Window-filtered screenshot capture is not supported by fallback darwin backend',
+          )
+        }
+        return { base64: fakePngBase64, width: 2880, height: 1800 }
+      },
+    }
+
+    const executor = createCliExecutor({
+      getMouseAnimationEnabled: () => false,
+      getHideBeforeActionEnabled: () => true,
+      swiftOverride: mockSwift as never,
+      runOnMainLoop: fn => fn(),
+      getInput: () =>
+        ({
+          getFrontmostAppInfo: () => ({
+            bundleId: 'com.apple.Safari',
+            appName: 'Safari',
+          }),
+          moveMouse: async () => {},
+          mouseButton: async () => {},
+          mouseLocation: async () => ({ x: 100, y: 100 }),
+          key: async () => {},
+          keys: async () => {},
+          typeText: async () => {},
+          mouseScroll: async () => {},
+        }) as never,
+    })
+
+    expect(executor.capabilities.screenshotFiltering).toBe('none')
+    expect(await executor.prepareForAction(['com.apple.Safari'], 1)).toEqual([])
+    expect(await executor.previewHideSet(['com.apple.Safari'], 1)).toEqual([])
+
+    const adapter: ComputerUseHostAdapter = {
+      serverName: 'computer-use-test',
+      logger: {
+        info: () => {},
+        error: () => {},
+        warn: () => {},
+        debug: () => {},
+        silly: () => {},
+      },
+      executor,
+      ensureOsPermissions: async () => ({ granted: true }),
+      isDisabled: () => false,
+      getAutoUnhideEnabled: () => false,
+      getSubGates: () => ({
+        pixelValidation: false,
+        clipboardPasteMultiline: false,
+        mouseAnimation: false,
+        hideBeforeAction: true,
+        autoTargetDisplay: true,
+        clipboardGuard: false,
+      }),
+      cropRawPatch: () => null,
+    }
+
+    const overrides: ComputerUseOverrides = {
+      allowedApps: [
+        {
+          bundleId: 'com.apple.Safari',
+          displayName: 'Safari',
+          tier: 'full',
+          grantedAt: 1,
+        },
+      ],
+      grantFlags: { ...DEFAULT_GRANT_FLAGS },
+      coordinateMode: 'pixels',
+      userDeniedBundleIds: [],
+    }
+
+    // 1. Atomic resolvePrepareCapture screenshot path works cleanly with granted app
+    const shotRes = await handleToolCall(adapter, 'screenshot', {}, overrides)
+    expect(shotRes.isError).toBeUndefined()
+    expect(shotRes.screenshot?.displayWidth).toBe(1440)
+    expect(shotRes.screenshot?.displayHeight).toBe(900)
+
+    // 2. Non-atomic screenshot path also works cleanly
+    const nonAtomicAdapter: ComputerUseHostAdapter = {
+      ...adapter,
+      getSubGates: () => ({
+        ...adapter.getSubGates(),
+        autoTargetDisplay: false,
+      }),
+    }
+    const shotRes2 = await handleToolCall(
+      nonAtomicAdapter,
+      'screenshot',
+      {},
+      overrides,
+    )
+    expect(shotRes2.isError).toBeUndefined()
+    expect(shotRes2.screenshot?.displayWidth).toBe(1440)
+
+    // 3. Zoom works using logical ratio from previous screenshot
+    const zoomRes = await handleToolCall(
+      adapter,
+      'zoom',
+      { region: [10, 10, 200, 150] },
+      { ...overrides, lastScreenshot: shotRes.screenshot },
+    )
+    expect(zoomRes.isError).toBeUndefined()
+    expect(captureCalls.map(c => c.method)).toEqual([
+      'captureExcluding',
+      'captureExcluding',
+      'captureRegion',
+    ])
+    for (const c of captureCalls) {
+      expect(c.allowed).toEqual([])
+    }
+
+    // 4. Direct call to fallback darwin captureExcluding with non-empty allowedBundleIds STILL fails closed
+    await expect(
+      new ComputerUseAPI().resolvePrepareCapture(
+        ['com.apple.Safari'],
+        '',
+        0.75,
+        1024,
+        768,
+      ),
+    ).rejects.toThrow(/not supported/i)
+  })
+
+  test('R5-L4: comExcel validates finite integer indices and swift win32 backend uses FromBase64String', () => {
+    expect(() => excelReadCell('a.xlsx', 1.5, 1, 1)).toThrow(/finite integer/i)
+    expect(() => excelReadCell('a.xlsx', 1, Number.NaN, 1)).toThrow(
+      /finite integer/i,
+    )
+    expect(() =>
+      excelReadRange('a.xlsx', 'Sheet1', 1, 1, Number.POSITIVE_INFINITY, 2),
+    ).toThrow(/finite integer/i)
+    expect(() => excelWriteCell('a.xlsx', 1, 1, 2.2, 'x')).toThrow(
+      /finite integer/i,
+    )
+    expect(() => excelWriteRange('a.xlsx', 1, Number.NaN, 1, [['a']])).toThrow(
+      /finite integer/i,
+    )
+    expect(() => excelSetFormula('a.xlsx', 1, 1, 1.1, '=SUM(A1:A2)')).toThrow(
+      /finite integer/i,
+    )
+
+    const win32SwiftSrc = readFileSync(
+      resolve(
+        REPO_ROOT,
+        'packages/@ant/computer-use-swift/src/backends/win32.ts',
+      ),
+      'utf8',
+    )
+    expect(win32SwiftSrc).toContain('FromBase64String')
+    expect(win32SwiftSrc).not.toContain('escapePowerShellSingleQuoted')
   })
 })

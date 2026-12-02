@@ -416,6 +416,8 @@ import {
 
 export {
   type AbortableAttempt,
+  fetchPolicyLimits as _fetchPolicyLimitsForTesting,
+  fetchWithRetry as _fetchWithRetryForTesting,
   hedgeStalledRequest,
   STALLED_POLICY_FETCH_HEDGE_DELAY_MS,
   startAbortableAttempt,
@@ -614,6 +616,7 @@ async function fetchPolicyLimits(
           success: false,
           error: 'Not authorized for policy limits',
           skipRetry: true,
+          httpStatus: status,
         }
       case 'timeout':
         return { success: false, error: 'Policy limits request timeout' }

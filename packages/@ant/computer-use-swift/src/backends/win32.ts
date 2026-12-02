@@ -27,8 +27,12 @@ import { captureWindow, captureWindowByHwnd } from './win32/windowCapture.js'
 // PowerShell helper
 // ---------------------------------------------------------------------------
 
-function escapePowerShellSingleQuoted(value: string): string {
-  return value.replace(/['\u2018\u2019\u201a\u201b]/g, '$&$&')
+function psUtf8StringExpr(value: string): string {
+  if (value.includes('\0')) {
+    throw new Error('Null byte is not allowed in PowerShell string argument')
+  }
+  const b64 = Buffer.from(value, 'utf8').toString('base64')
+  return `[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64}'))`
 }
 
 function ps(script: string): string {
@@ -208,7 +212,7 @@ $apps | Select-Object -Unique | Select-Object -First 200
     try {
       const windows = listWindows()
       return windows.map(w => ({
-        bundleId: String(w.hwnd),
+        bundleId: w.executablePath || w.processName || String(w.hwnd),
         displayName: w.title,
       }))
     } catch {
@@ -218,20 +222,21 @@ $apps | Select-Object -Unique | Select-Object -First 200
 
   async open(name) {
     // On Windows, name is the exe path (bundleId) or process name.
-    // Try exe path first, fall back to process name lookup.
-    const escaped = escapePowerShellSingleQuoted(name)
+    // Pass via UTF-8 Base64 decoding so ASCII/Unicode quotes cannot inject PowerShell.
+    const targetExpr = psUtf8StringExpr(name)
     await psAsync(`
-if (Test-Path '${escaped}') {
-  Start-Process '${escaped}'
+$target = ${targetExpr}
+if (Test-Path -LiteralPath $target) {
+  Start-Process -FilePath $target
 } else {
-  Start-Process -FilePath '${escaped}' -ErrorAction SilentlyContinue
+  Start-Process -FilePath $target -ErrorAction SilentlyContinue
 }`)
   },
 
   async unhide(bundleIds) {
     // Windows: bring window to foreground
     for (const name of bundleIds) {
-      const escaped = escapePowerShellSingleQuoted(name)
+      const nameExpr = psUtf8StringExpr(name)
       await psAsync(`
 Add-Type @'
 using System;
@@ -241,7 +246,8 @@ public class WinShow {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
 }
 '@
-$proc = Get-Process -Name '${escaped}' -ErrorAction SilentlyContinue | Select-Object -First 1
+$targetName = ${nameExpr}
+$proc = Get-Process -Name $targetName -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($proc) { [WinShow]::ShowWindow($proc.MainWindowHandle, 9) | Out-Null; [WinShow]::SetForegroundWindow($proc.MainWindowHandle) | Out-Null }
 `)
     }
@@ -352,3 +358,5 @@ $ms.Dispose()
     return captureWindow(titleOrHwnd)
   },
 }
+
+export const screenshotFiltering = 'none' as const

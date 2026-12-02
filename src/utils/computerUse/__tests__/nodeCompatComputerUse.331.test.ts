@@ -358,7 +358,8 @@ describe('Node.js compatibility for ComputerUse (Bun.* elimination)', () => {
       ),
       'utf8',
     )
-    expect(win32Src).toContain("Get-Process -Name '${escaped}'")
+    expect(win32Src).toContain('Get-Process -Name $targetName')
+    expect(win32Src).toContain('FromBase64String')
     expect(win32Src).not.toContain('Get-Process -Name "${name}"')
 
     if (process.platform === 'darwin') {

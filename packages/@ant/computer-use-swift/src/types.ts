@@ -3,6 +3,8 @@ export interface DisplayGeometry {
   height: number
   scaleFactor: number
   displayId: number
+  originX?: number
+  originY?: number
   label?: string
   isPrimary?: boolean
 }
@@ -73,9 +75,9 @@ export interface AppsAPI {
 export interface ScreenshotAPI {
   captureExcluding(
     allowedBundleIds: string[],
-    quality: number,
-    targetW: number,
-    targetH: number,
+    quality?: number,
+    targetW?: number,
+    targetH?: number,
     displayId?: number,
   ): Promise<ScreenshotResult>
   captureRegion(
@@ -84,16 +86,27 @@ export interface ScreenshotAPI {
     y: number,
     w: number,
     h: number,
-    outW: number,
-    outH: number,
-    quality: number,
+    outW?: number,
+    outH?: number,
+    quality?: number,
     displayId?: number,
   ): Promise<ScreenshotResult>
   captureWindowTarget(titleOrHwnd: string | number): ScreenshotResult | null
 }
 
+export type ScreenshotFilteringCapability = 'native' | 'none'
+
 export interface SwiftBackend {
   display: DisplayAPI
   apps: AppsAPI
   screenshot: ScreenshotAPI
+  screenshotFiltering?: ScreenshotFilteringCapability
+  resolvePrepareCapture?: (
+    allowedBundleIds: string[],
+    surrogateHost: string,
+    quality: number,
+    targetW: number,
+    targetH: number,
+    displayId?: number,
+  ) => Promise<ResolvePrepareCaptureResult>
 }

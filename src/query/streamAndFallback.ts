@@ -367,6 +367,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
   let refusalFallbackUsedInLoop = false
   let refusalFallbackDeclinedInLoop = false
   let pendingCallerFallbackCarriedEffort: EffortLevel | undefined
+  let pendingCallerFallbackBanner: Message | undefined
   let lastFallbackApiRefusalCategory: string | null | undefined
 
   function* handleRefusalFallbackDeclined(
@@ -493,6 +494,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
       loopState.withheldSameModelRefusal = undefined
       loopState.pendingCallerFallbackRequest = undefined
       pendingCallerFallbackCarriedEffort = undefined
+      pendingCallerFallbackBanner = undefined
       lastFallbackApiRefusalCategory = undefined
 
       try {
@@ -762,6 +764,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
               : {}),
             queryTracking,
             effortValue: layeredEffortValue,
+            sessionEffortKind: appState.sessionEffort?.kind,
             advisorModel: appState.advisorModel,
             continuesCutReply: maxOutputTokensRecoveryCount > 0,
             ...(resumeIncompleteThinking === true && {
@@ -1094,17 +1097,20 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
                   : {}),
               })
               if (presentation.showBanner) {
-                const banner = buildModelRefusalFallbackSystemMessage({
-                  content: `Switched to ${renderModelName(fb.fallbackModel)} after a model refusal on ${renderModelName(fb.originalModel)}`,
-                  fromModel: fb.originalModel,
-                  toModel: fb.fallbackModel,
-                  requestId: fb.requestId,
-                  apiRefusalCategory: fb.apiRefusalCategory,
-                  timestamp: new Date().toISOString(),
-                  uuid: crypto.randomUUID(),
-                  reason: 'refusal',
-                })
-                yield banner as unknown as Message
+                // Defer emitting the switch banner until AFTER the fallback
+                // preference/dialog flow approves the switch (never emit it on
+                // `cancelled` or `edit_prompt`).
+                pendingCallerFallbackBanner =
+                  buildModelRefusalFallbackSystemMessage({
+                    content: `Switched to ${renderModelName(fb.fallbackModel)} after a model refusal on ${renderModelName(fb.originalModel)}`,
+                    fromModel: fb.originalModel,
+                    toModel: fb.fallbackModel,
+                    requestId: fb.requestId,
+                    apiRefusalCategory: fb.apiRefusalCategory,
+                    timestamp: new Date().toISOString(),
+                    uuid: crypto.randomUUID(),
+                    reason: 'refusal',
+                  }) as unknown as Message
               }
               const beginPlan =
                 planRefusalContinuationBeginWithSilentStitchGate({
@@ -1532,6 +1538,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
           }
           loopState.refusalFallbackPreferenceChoice = choice
           if (choice === 'cancelled' || choice === 'edit_prompt') {
+            pendingCallerFallbackBanner = undefined
             const declinedOutcome = yield* handleRefusalFallbackDeclined(
               choice,
               fbReq,
@@ -1541,6 +1548,10 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
               return declinedOutcome
             }
           } else {
+            if (pendingCallerFallbackBanner !== undefined) {
+              yield pendingCallerFallbackBanner
+              pendingCallerFallbackBanner = undefined
+            }
             throw new FallbackTriggeredError(
               fbReq.originalModel,
               fbReq.fallbackModel,

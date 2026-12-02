@@ -1189,8 +1189,70 @@ describe('E-M4: caller-handled refusal closes stream envelope and runs logAPISuc
   })
 })
 
-describe('E-L1: streamResumption closes incomplete non-text blocks when resumption fails', () => {
-  test('emits content_block_stop for incomplete tool_use block before synthetic max_tokens message_delta + message_stop', async () => {
+describe('R5-M1: streamResumption scopes synthetic content_block_stop to text blocks ONLY', () => {
+  test('emits synthetic content_block_stop for incomplete text block before max_tokens', async () => {
+    const events = [
+      {
+        type: 'message_start',
+        message: {
+          id: 'm_text',
+          usage: { input_tokens: 10, output_tokens: 0 },
+        },
+      },
+      {
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'text', text: '' },
+      },
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'text_delta', text: 'Partial answer...' },
+      },
+      {
+        type: 'content_block_stop',
+        index: 0,
+        incomplete: true,
+      },
+      {
+        type: 'message_delta',
+        delta: {
+          stop_reason: 'pause_turn',
+          stop_details: { resumption: { token: 'tok_text' } },
+        },
+        usage: { output_tokens: 10 },
+      },
+      { type: 'message_stop' },
+    ]
+
+    const out: BetaRawMessageStreamEvent[] = []
+    for await (const ev of wrapStreamWithResumption(
+      makeMockStream(events) as never,
+      {
+        messages: [{ role: 'user', content: 'write answer' }],
+        isCancelled: () => false,
+        canResume: () => true,
+        send: async () => undefined,
+      },
+    )) {
+      out.push(ev)
+    }
+
+    expect(out.map(e => e.type)).toEqual([
+      'message_start',
+      'content_block_start',
+      'content_block_delta',
+      'content_block_stop',
+      'message_delta',
+      'message_stop',
+    ])
+    expect((out[3] as { index: number }).index).toBe(0)
+    expect(
+      (out[4] as { delta?: { stop_reason?: string } }).delta?.stop_reason,
+    ).toBe('max_tokens')
+  })
+
+  test('does NOT finalize truncated tool_use block into content_block_stop/assistant message while preserving stop_reason=max_tokens', async () => {
     const events = [
       {
         type: 'message_start',
@@ -1243,22 +1305,53 @@ describe('E-L1: streamResumption closes incomplete non-text blocks when resumpti
       out.push(ev)
     }
 
-    const types = out.map(e => e.type)
-    expect(types).toEqual([
+    // Must NOT emit synthetic content_block_stop for truncated tool_use
+    expect(out.map(e => e.type)).toEqual([
       'message_start',
       'content_block_start',
       'content_block_delta',
-      'content_block_stop',
       'message_delta',
       'message_stop',
     ])
-    const stopBlock = out[3] as { type: string; index: number }
-    expect(stopBlock.index).toBe(0)
-    const finalDelta = out[4] as { delta?: { stop_reason?: string } }
+    const finalDelta = out[3] as { delta?: { stop_reason?: string } }
     expect(finalDelta.delta?.stop_reason).toBe('max_tokens')
+
+    // Verify processStreamEvent does NOT finalize a truncated tool_use assistant message
+    const { runtime, attempt } = makeRuntimeAndAttempt()
+    const options = makeBaseOptions({ model: 'claude-opus-4-7' })
+    const adaptation = makeAdaptationState()
+    const yielded: unknown[] = []
+    for (const part of out) {
+      for await (const ev of processStreamEvent({
+        part,
+        tools: [],
+        signal: new AbortController().signal,
+        options,
+        prepared: {
+          resolvedModel: 'claude-opus-4-7',
+        } as unknown as PreparedMessagesAndTools,
+        anthropicCtx: {} as unknown as PreparedAnthropicContext,
+        adaptation,
+        runtime,
+        attempt,
+        clearStreamIdleTimers: () => {},
+      })) {
+        yielded.push(ev)
+      }
+    }
+    expect(runtime.newMessages).toHaveLength(0)
+    const finalizedToolUseMsgs = yielded.filter(e => {
+      if ((e as { type?: string }).type !== 'assistant') return false
+      const content = (e as AssistantMessage).message?.content
+      return (
+        Array.isArray(content) &&
+        content.some(b => (b as { type?: string }).type === 'tool_use')
+      )
+    })
+    expect(finalizedToolUseMsgs).toHaveLength(0)
   })
 
-  test('emits content_block_stop for incomplete thinking block before synthetic max_tokens message_delta + message_stop', async () => {
+  test('does NOT finalize truncated unsigned thinking block into content_block_stop/assistant message while preserving stop_reason=max_tokens', async () => {
     const events = [
       {
         type: 'message_start',
@@ -1306,25 +1399,25 @@ describe('E-L1: streamResumption closes incomplete non-text blocks when resumpti
       out.push(ev)
     }
 
+    // Must NOT emit synthetic content_block_stop for truncated unsigned thinking
     expect(out.map(e => e.type)).toEqual([
       'message_start',
       'content_block_start',
       'content_block_delta',
-      'content_block_stop',
       'message_delta',
       'message_stop',
     ])
-    expect((out[3] as { index: number }).index).toBe(0)
     expect(
-      (out[4] as { delta?: { stop_reason?: string } }).delta?.stop_reason,
+      (out[3] as { delta?: { stop_reason?: string } }).delta?.stop_reason,
     ).toBe('max_tokens')
 
-    // Verify clean end-to-end processing through processStreamEvent (no leaked open block)
+    // Verify processStreamEvent does NOT emit an unsigned thinking assistant message
     const { runtime, attempt } = makeRuntimeAndAttempt()
     const options = makeBaseOptions({ model: 'claude-opus-4-7' })
     const adaptation = makeAdaptationState()
+    const yielded: unknown[] = []
     for (const part of out) {
-      for await (const _ev of processStreamEvent({
+      for await (const ev of processStreamEvent({
         part,
         tools: [],
         signal: new AbortController().signal,
@@ -1338,11 +1431,113 @@ describe('E-L1: streamResumption closes incomplete non-text blocks when resumpti
         attempt,
         clearStreamIdleTimers: () => {},
       })) {
-        // drain
+        yielded.push(ev)
       }
     }
-    expect(attempt.openContentBlockIndex).toBeNull()
+    expect(runtime.newMessages).toHaveLength(0)
+    const finalizedThinkingMsgs = yielded.filter(e => {
+      if ((e as { type?: string }).type !== 'assistant') return false
+      const content = (e as AssistantMessage).message?.content
+      return (
+        Array.isArray(content) &&
+        content.some(b => (b as { type?: string }).type === 'thinking')
+      )
+    })
+    expect(finalizedThinkingMsgs).toHaveLength(0)
     expect(attempt.envelope.streamMessageEnvelopeOpen).toBe(false)
-    expect(attempt.closedContentBlocks.has(0)).toBe(true)
+  })
+})
+
+describe('R5-M2: carriedEffort preserves explicit sessionEffortKind=level over orgDefaultEffort and matches Bedrock ARN', () => {
+  test('resolveCarriedEffortForModel matches latch.fallbackModel against either resolvedModel or requestedModel (Bedrock ARN)', async () => {
+    const { setMainLoopModelOverride, setRefusalFallbackModelLatch } =
+      await import('src/bootstrap/state.js')
+    const { resolveCarriedEffortForModel } = await import(
+      '../toolAndMediaHelpers.js'
+    )
+    await runWithSession(makeIsolatedSession('r5-m2-bedrock-arn'), async () => {
+      const bedrockArn =
+        'arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/sonnet46'
+      setMainLoopModelOverride(bedrockArn)
+      setRefusalFallbackModelLatch({
+        fallbackModel: bedrockArn,
+        previousOverride: 'claude-opus-4-7',
+        carriedEffort: 'xhigh',
+      })
+      // Backing resolved model differs from the Bedrock ARN, while requestedModel matches the ARN
+      expect(
+        resolveCarriedEffortForModel(
+          { continuesMainConversation: true },
+          'us.anthropic.claude-sonnet-4-6-v1:0',
+          bedrockArn,
+        ),
+      ).toBe('xhigh')
+      // Still returns null when neither resolvedModel nor requestedModel matches
+      expect(
+        resolveCarriedEffortForModel(
+          { continuesMainConversation: true },
+          'claude-haiku-4-5',
+          'claude-haiku-4-5',
+        ),
+      ).toBeNull()
+    })
+  })
+
+  test('prepareAnthropicRequestContext preserves explicit sessionEffortKind=level over orgDefaultEffort while still suppressing inherited settings effort', async () => {
+    const effortMod = await import('src/utils/effort.js')
+    const { prepareAnthropicRequestContext } = await import('../requestPrep.js')
+    await withFirstPartyEnv(() =>
+      runWithSession(makeIsolatedSession('r5-m2-explicit-effort'), async () => {
+        const orgSpy = spyOn(effortMod, 'getOrgDefaultEffort').mockReturnValue(
+          'high',
+        )
+        const basePrepared = {
+          resolvedModel: 'claude-sonnet-4-6',
+          isAgenticQuery: true,
+          betas: [],
+          messagesForAPI: [createUserMessage({ content: 'hello' })],
+          filteredTools: [],
+          toolSchemasForApi: [],
+          extraToolSchemas: [],
+          deferredToolNames: [],
+          mediaTakenOut: undefined,
+          useSearchExtraTools: false,
+          buildSystem: () => [{ type: 'text', text: 'You are Claude.' }],
+        } as unknown as PreparedMessagesAndTools
+        try {
+          // 1. Explicit user `/effort low` (sessionEffortKind: 'level') wins over orgDefaultEffort='high'
+          const explicitCtx = prepareAnthropicRequestContext({
+            messages: [createUserMessage({ content: 'hello' })],
+            systemPrompt: asSystemPrompt(['You are Claude.']),
+            tools: [],
+            prepared: basePrepared,
+            options: makeBaseOptions({
+              model: 'claude-sonnet-4-6',
+              effortValue: 'low',
+              sessionEffortKind: 'level',
+              refusalFallbackEffort: 'low',
+            }),
+          })
+          expect(explicitCtx.requestedEffort).toBe('low')
+
+          // 2. Inherited per-model settings effort (sessionEffortKind: 'inherit') is suppressed when carriedEffort is active, allowing orgDefaultEffort='high' (or carriedEffort) to win
+          const inheritedCtx = prepareAnthropicRequestContext({
+            messages: [createUserMessage({ content: 'hello' })],
+            systemPrompt: asSystemPrompt(['You are Claude.']),
+            tools: [],
+            prepared: basePrepared,
+            options: makeBaseOptions({
+              model: 'claude-sonnet-4-6',
+              effortValue: 'low',
+              sessionEffortKind: 'inherit',
+              refusalFallbackEffort: 'xhigh',
+            }),
+          })
+          expect(inheritedCtx.requestedEffort).toBe('high')
+        } finally {
+          orgSpy.mockRestore()
+        }
+      }),
+    )
   })
 })

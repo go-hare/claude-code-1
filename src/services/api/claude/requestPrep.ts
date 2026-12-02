@@ -833,13 +833,19 @@ export function prepareAnthropicRequestContext(params: {
       continuesMainConversation: !(options.agentContext ?? getAgentContext()),
     },
     prepared.resolvedModel,
+    options.model,
   )
   // Official #36: when a refusal fallback carries effort onto the fallback
-  // model, do not let a different level saved in settings for the fallback
-  // model override carriedEffort (explicit user `/effort` clears carriedEffort
-  // via onChangeAppState; env override and org default still take precedence).
+  // model, suppress an inherited per-model settings-table level so it cannot
+  // override `carriedEffort`, while keeping an explicit user `/effort` level
+  // (`sessionEffortKind === 'level'`) or numeric effort intact so a non-
+  // overriding `orgDefaultEffort` cannot override an explicit pre-refusal
+  // `/effort` choice.
+  const isExplicitSessionEffort =
+    typeof options.effortValue === 'number' ||
+    options.sessionEffortKind === 'level'
   const effortValueForResolve =
-    carriedEffort !== null && typeof options.effortValue !== 'number'
+    carriedEffort !== null && !isExplicitSessionEffort
       ? undefined
       : options.effortValue
   const requestedEffort = resolveAppliedEffort(

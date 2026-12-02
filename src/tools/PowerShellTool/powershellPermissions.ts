@@ -970,7 +970,7 @@ export async function powershellToolHasPermission(
       while ((m = normalized.match(PS_ASSIGN_PREFIX_RE))) {
         normalized = normalized.slice(m[0].length)
       }
-      normalized = normalized.replace(/^[&.]\s+/, '') // & cmd, . cmd (dot-source)
+      normalized = normalized.replace(/^(?:&\s*|\.(?:\s+|(?=['"])))/, '') // & cmd, . cmd, .'cmd', ."cmd" (preserving ./script)
       const rawFirst = normalized.split(/\s+/)[0] ?? ''
       const firstTok = rawFirst.replace(/^['"]|['"]$/g, '')
       if (classifyCommandName(firstTok) === 'application') {
@@ -978,24 +978,40 @@ export async function powershellToolHasPermission(
       }
       const normalizedFrag = firstTok + normalized.slice(rawFirst.length)
       // SECURITY: parse-independent dangerous-removal hard-deny. Always check
-      // even for single-fragment commands so `Remove-Item /` is hard-denied
-      // regardless of parser availability or exact allow rules.
+      // even for single-fragment commands so `Remove-Item /` and colon-bound
+      // `-Path:/` / `-LiteralPath:/` are hard-denied regardless of parser
+      // availability or exact allow rules.
       if (resolveToCanonical(firstTok) === 'remove-item') {
         for (const arg of normalized.split(/\s+/).slice(1)) {
-          if (PS_TOKENIZER_DASH_CHARS.has(arg[0] ?? '')) continue
+          if (PS_TOKENIZER_DASH_CHARS.has(arg[0] ?? '')) {
+            const colonIdx = arg.indexOf(':')
+            if (colonIdx > 1) {
+              const paramName = arg.slice(1, colonIdx).toLowerCase()
+              const paramVal = arg.slice(colonIdx + 1)
+              if (
+                paramVal.length > 0 &&
+                ('path'.startsWith(paramName) ||
+                  'literalpath'.startsWith(paramName) ||
+                  paramName === 'lp')
+              ) {
+                for (const part of paramVal.split(',')) {
+                  if (part && isDangerousRemovalRawPath(part)) {
+                    return dangerousRemovalDeny(part)
+                  }
+                }
+              }
+            }
+            continue
+          }
           if (isDangerousRemovalRawPath(arg)) {
             return dangerousRemovalDeny(arg)
           }
         }
       }
-      // Skip duplicate full-command rule matching ONLY if it starts with a
-      // plain cmdlet name (already checked at step 2a). Still ran remove-item
-      // hard-deny and application classification above.
-      if (
-        trimmedFrag === command &&
-        !/^\$[\w:]/.test(trimmedFrag) &&
-        !/^[&.]\s/.test(trimmedFrag)
-      ) {
+      // Skip duplicate full-command rule matching ONLY if normalization left
+      // the full command unchanged (already checked at step 2a). Still ran
+      // remove-item hard-deny and application classification above.
+      if (normalizedFrag === command) {
         continue
       }
       const {

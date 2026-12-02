@@ -145,6 +145,13 @@ export type Options = {
   agentCacheTtlOverride?: PromptCacheTtl
   temperatureOverride?: number
   effortValue?: EffortValue
+  /**
+   * Source tag for `effortValue` from `AppState.sessionEffort.kind`.
+   * Distinguishes an explicit user `/effort` level (`'level'`) from inherited
+   * per-model settings (`'inherit'`) so refusal-fallback `carriedEffort` only
+   * suppresses inherited settings without dropping explicit user `/effort`.
+   */
+  sessionEffortKind?: 'inherit' | 'default' | 'level'
   mcpTools: Tools
   hasPendingMcpServers?: boolean
   queryTracking?: QueryChainTracking

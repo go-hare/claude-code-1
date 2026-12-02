@@ -3302,7 +3302,10 @@ async function callUpload(
   }
   const { hash } = input
   const ttl = input.ttl ?? 7
-  const isNewArtifact = !(typeof input.url === 'string' && input.url.length > 0)
+  // Cloud-artifacts upload always uploads/creates a new artifact (never updates
+  // an existing hosted `input.url`), so treat every callUpload as a new artifact
+  // to prevent bypassing orgRequiresNewArtifactApproval with an arbitrary url.
+  const isNewArtifact = true
 
   // Official 2.1.327 (#420/#421/#514/#515): enforce human approval before
   // creating a new artifact when the organization requires it.
@@ -3470,26 +3473,35 @@ async function callUpload(
     fileLeafWasLink = linkStat.isSymbolicLink()
     expectedRealParentDir = realParent
 
-    // If symlink, also re-check Read permission against resolved target when perms present.
-    if (fileLeafWasLink && normalizedPerms !== undefined) {
+    let openTarget = expanded
+    let expectedIdentity = linkStat
+    // If symlink, resolve canonical target once, re-check Read permission
+    // against it when perms are present, and pin open() to that canonical target.
+    if (fileLeafWasLink) {
       const resolvedReal = await realpath(expanded)
-      const { checkReadPermissionForTool } = await import(
-        'src/utils/permissions/filesystem.js'
-      )
-      const { FileReadTool } = await import('../FileReadTool/FileReadTool.js')
-      const resolvedVerdict = checkReadPermissionForTool(
-        FileReadTool,
-        { file_path: resolvedReal },
-        normalizedPerms,
-      )
-      if (resolvedVerdict.behavior === 'deny') {
-        return emptyErr(resolvedVerdict.message)
+      if (normalizedPerms !== undefined) {
+        const { checkReadPermissionForTool } = await import(
+          'src/utils/permissions/filesystem.js'
+        )
+        const { FileReadTool } = await import('../FileReadTool/FileReadTool.js')
+        const resolvedVerdict = checkReadPermissionForTool(
+          FileReadTool,
+          { file_path: resolvedReal },
+          normalizedPerms,
+        )
+        if (resolvedVerdict.behavior === 'deny') {
+          return emptyErr(resolvedVerdict.message)
+        }
       }
+      openTarget = resolvedReal
+      expectedIdentity = await lstat(resolvedReal, { bigint: true })
     }
 
     const fh = await open(
-      expanded,
-      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
+      openTarget,
+      fsConstants.O_RDONLY |
+        (fsConstants.O_NONBLOCK ?? 0) |
+        (fsConstants.O_NOFOLLOW ?? 0),
     )
     try {
       const fileStat = await fh.stat({ bigint: true })
@@ -3502,6 +3514,14 @@ async function callUpload(
             error: `Path is not a regular file: ${expanded}`,
           },
         }
+      }
+      if (
+        fileStat.dev !== expectedIdentity.dev ||
+        fileStat.ino !== expectedIdentity.ino
+      ) {
+        return emptyErr(
+          `Source file changed before reading (inode mismatch): ${expanded}`,
+        )
       }
       size = Number(fileStat.size)
       fileDev = fileStat.dev

@@ -1419,6 +1419,11 @@ function leftoverSettledWithoutVerdict(
 function leftoverHipaaEvidenceUnreadable(
   seams?: PolicyLimitsAllowedSeams,
 ): boolean {
+  // Always load disk HIPAA stamp evidence BEFORE checking
+  // `hipaaSeenUnreadable` / `!hipaaEvidenceLoaded`, so a clean non-HIPAA
+  // account with no stamp on disk sets `hipaaEvidenceLoaded = true` instead of
+  // short-circuiting to unreadable and falsely denying `onCacheMiss: 'hold'`.
+  leftoverHipaaEvidence(seams)
   let e: PolicyLimitsPrincipal
   try {
     e = leftoverPolicyLimitsPrincipal(seams)
@@ -1427,9 +1432,11 @@ function leftoverHipaaEvidenceUnreadable(
   }
   if (e === null || e.unclassified) return true
   const host = leftoverPolicyLimitsHost()
+  const evidenceLoaded =
+    seams?.hipaaEvidence !== undefined || host.hipaaEvidenceLoaded
   return (
     host.hipaaSeenUnreadable ||
-    !host.hipaaEvidenceLoaded ||
+    !evidenceLoaded ||
     leftoverHipaaEvidenceHitsPrincipal(seams)
   )
 }
@@ -2544,7 +2551,7 @@ export function isPolicyEnforcedOrHintedByRefusedCache(
   const n =
     seams && 'restrictions' in seams
       ? (seams.restrictions ?? null)
-      : host.sessionCache
+      : (host.sessionCache ?? leftoverPolicyLimitsDs())
   if (n?.[policy]?.allowed === true) return true
   const hinted = seams?.hintedEnforcedKeys ?? host.hintedEnforcedKeys
   const sessionAttributed = seams?.sessionAttributed ?? host.sessionAttributed

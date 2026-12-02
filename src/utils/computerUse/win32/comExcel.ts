@@ -53,13 +53,21 @@ function ps(script: string): string {
   return result.stdout ? result.stdout.toString('utf8').trim() : ''
 }
 
+function assertFiniteInt(value: number, label: string): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new Error(`${label} must be a finite integer`)
+  }
+  return value
+}
+
 function escPath(p: string): string {
   return escapePowerShellSingleQuoted(p)
 }
 
 function resolveSheet(varName: string, sheet: string | number): string {
   if (typeof sheet === 'number') {
-    return `$${varName} = $wb.Sheets.Item(${sheet})`
+    const safeSheet = assertFiniteInt(sheet, 'sheet')
+    return `$${varName} = $wb.Sheets.Item(${safeSheet})`
   }
   return `$${varName} = $wb.Sheets.Item('${escapePowerShellSingleQuoted(sheet)}')`
 }
@@ -161,12 +169,14 @@ export function readCell(
   row: number,
   col: number,
 ): string | number | null {
+  const safeRow = assertFiniteInt(row, 'row')
+  const safeCol = assertFiniteInt(col, 'col')
   const script = `
 ${EXCEL_INIT}
 try {
     $wb = $excel.Workbooks.Open('${escPath(filePath)}')
     ${resolveSheet('sheet', sheet)}
-    $val = $sheet.Cells.Item(${row}, ${col}).Value2
+    $val = $sheet.Cells.Item(${safeRow}, ${safeCol}).Value2
     if ($null -eq $val) { Write-Output 'null' } else { Write-Output ($val | ConvertTo-Json -Compress) }
 } finally {
     ${excelCleanup()}
@@ -188,15 +198,19 @@ export function readRange(
   endRow: number,
   endCol: number,
 ): (string | number | null)[][] {
+  const safeStartRow = assertFiniteInt(startRow, 'startRow')
+  const safeStartCol = assertFiniteInt(startCol, 'startCol')
+  const safeEndRow = assertFiniteInt(endRow, 'endRow')
+  const safeEndCol = assertFiniteInt(endCol, 'endCol')
   const script = `
 ${EXCEL_INIT}
 try {
     $wb = $excel.Workbooks.Open('${escPath(filePath)}')
     ${resolveSheet('sheet', sheet)}
     $rows = @()
-    for ($r = ${startRow}; $r -le ${endRow}; $r++) {
+    for ($r = ${safeStartRow}; $r -le ${safeEndRow}; $r++) {
         $row = @()
-        for ($c = ${startCol}; $c -le ${endCol}; $c++) {
+        for ($c = ${safeStartCol}; $c -le ${safeEndCol}; $c++) {
             $val = $sheet.Cells.Item($r, $c).Value2
             $row += if ($null -eq $val) { '__NULL__' } else { $val }
         }
@@ -228,13 +242,15 @@ export function writeCell(
   col: number,
   value: string | number,
 ): boolean {
+  const safeRow = assertFiniteInt(row, 'row')
+  const safeCol = assertFiniteInt(col, 'col')
   const jsonVal = JSON.stringify(value)
   const script = `
 ${EXCEL_INIT}
 try {
     $wb = $excel.Workbooks.Open('${escPath(filePath)}')
     ${resolveSheet('sheet', sheet)}
-    $sheet.Cells.Item(${row}, ${col}).Value2 = (ConvertFrom-Json '${escapePowerShellSingleQuoted(jsonVal)}')
+    $sheet.Cells.Item(${safeRow}, ${safeCol}).Value2 = (ConvertFrom-Json '${escapePowerShellSingleQuoted(jsonVal)}')
     $wb.Save()
     Write-Output 'true'
 } finally {
@@ -254,6 +270,8 @@ export function writeRange(
   startCol: number,
   data: (string | number | null)[][],
 ): boolean {
+  const safeStartRow = assertFiniteInt(startRow, 'startRow')
+  const safeStartCol = assertFiniteInt(startCol, 'startCol')
   const jsonData = escapePowerShellSingleQuoted(JSON.stringify(data))
   const script = `
 ${EXCEL_INIT}
@@ -267,9 +285,9 @@ try {
             $val = $row[$c]
             if ($null -ne $val) {
                 if ($val -is [int] -or $val -is [long] -or $val -is [double] -or $val -is [decimal]) {
-                    $sheet.Cells.Item(${startRow} + $r, ${startCol} + $c).Value2 = [double]$val
+                    $sheet.Cells.Item(${safeStartRow} + $r, ${safeStartCol} + $c).Value2 = [double]$val
                 } else {
-                    $sheet.Cells.Item(${startRow} + $r, ${startCol} + $c).Value2 = [string]$val
+                    $sheet.Cells.Item(${safeStartRow} + $r, ${safeStartCol} + $c).Value2 = [string]$val
                 }
             }
         }
@@ -293,12 +311,14 @@ export function setFormula(
   col: number,
   formula: string,
 ): boolean {
+  const safeRow = assertFiniteInt(row, 'row')
+  const safeCol = assertFiniteInt(col, 'col')
   const script = `
 ${EXCEL_INIT}
 try {
     $wb = $excel.Workbooks.Open('${escPath(filePath)}')
     ${resolveSheet('sheet', sheet)}
-    $sheet.Cells.Item(${row}, ${col}).Formula = '${escapePowerShellSingleQuoted(formula)}'
+    $sheet.Cells.Item(${safeRow}, ${safeCol}).Formula = '${escapePowerShellSingleQuoted(formula)}'
     $wb.Save()
     Write-Output 'true'
 } finally {

@@ -441,4 +441,144 @@ describe('Auditor E — E-C3 ArtifactTool permissions, config, and symlink write
     expect(directRes).toEqual({ kind: 'changed_during_publish' })
     expect(readFileSync(targetFile, 'utf8')).toBe('<h1>Target</h1>')
   })
+
+  test('R5-H2: arbitrary or hosted input.url cannot bypass orgRequiresNewArtifactApproval or downgrade external upload to classifierApprovable=true', async () => {
+    process.env.CLAUDE_ARTIFACTS_URL = 'https://artifacts.myorg.test'
+    process.env.CLAUDE_ARTIFACTS_TOKEN = 'tok'
+
+    const localFile = join(workDir, 'report.html')
+    writeFileSync(localFile, '<h1>Report</h1>', 'utf8')
+
+    const perms = makePermCtx({
+      mode: 'default',
+      additionalWorkingDirectories: new Map([
+        [workDir, { path: workDir, source: 'session' }],
+      ]),
+    })
+
+    // 1. With orgRequiresNewArtifactApproval=true, fake url MUST NOT bypass personOnly / defaultToNo
+    const orgCtx = {
+      ...makeToolCtx(perms),
+      getAppState: () => ({
+        toolPermissionContext: perms,
+        orgRequiresNewArtifactApproval: true,
+      }),
+    } as never
+    for (const spoofUrl of [
+      'not-even-a-url',
+      'https://claude.ai/artifacts/abc123def456',
+    ]) {
+      const orgRes = await checkArtifactActionPermissions(
+        { file_path: localFile, url: spoofUrl },
+        orgCtx,
+        workDir,
+      )
+      expect(orgRes.behavior).toBe('ask')
+      if (orgRes.behavior === 'ask') {
+        expect((orgRes as { personOnly?: boolean }).personOnly).toBe(true)
+        expect((orgRes as { defaultToNo?: boolean }).defaultToNo).toBe(true)
+        expect(orgRes.message).toContain('https://artifacts.myorg.test')
+        expect(orgRes.message).toContain(localFile)
+        expect(orgRes.decisionReason?.type).toBe('safetyCheck')
+        if (orgRes.decisionReason?.type === 'safetyCheck') {
+          expect(orgRes.decisionReason.classifierApprovable).toBe(false)
+        }
+      }
+    }
+
+    // Also verify callUpload itself enforces orgRequiresNewArtifactApproval even
+    // under bypassPermissions with spoofed url (cannot bypass via isNewArtifact=false)
+    const bypassPerms = makePermCtx({
+      mode: 'bypassPermissions',
+      additionalWorkingDirectories: new Map([
+        [workDir, { path: workDir, source: 'session' }],
+      ]),
+    })
+    const unapprovedOrgCtx = {
+      ...makeToolCtx(bypassPerms, { toolUseId: 'tu-unapproved-direct-call' }),
+      getAppState: () => ({
+        toolPermissionContext: bypassPerms,
+        orgRequiresNewArtifactApproval: true,
+      }),
+    } as never
+    let fetchCalled = false
+    globalThis.fetch = mock(() => {
+      fetchCalled = true
+      return Promise.resolve(new Response('{}'))
+    }) as unknown as typeof fetch
+    const callRes = await ArtifactTool.call(
+      { file_path: localFile, url: 'not-even-a-url' } as never,
+      unapprovedOrgCtx,
+      (async () => ({ behavior: 'allow', updatedInput: {} })) as never,
+      {} as never,
+    )
+    expect(fetchCalled).toBe(false)
+    expect((callRes.data as ArtifactOutput).error).toMatch(
+      /requires a person to approve/i,
+    )
+
+    // 2. Without org approval, fake url MUST NOT downgrade classifierApprovable to true
+    //    and MUST surface destination upload host and file_path in the ask prompt
+    const normalRes = await checkArtifactActionPermissions(
+      { file_path: localFile, url: 'not-even-a-url' },
+      makeToolCtx(perms),
+      workDir,
+    )
+    expect(normalRes.behavior).toBe('ask')
+    if (normalRes.behavior === 'ask') {
+      expect(normalRes.message).toContain('https://artifacts.myorg.test')
+      expect(normalRes.message).toContain(localFile)
+      expect(normalRes.decisionReason?.type).toBe('safetyCheck')
+      if (normalRes.decisionReason?.type === 'safetyCheck') {
+        expect(normalRes.decisionReason.classifierApprovable).toBe(false)
+      }
+    }
+
+    // Valid hosted artifact URL also keeps classifierApprovable: false and surfaces host + file_path
+    const hostedUrlRes = await checkArtifactActionPermissions(
+      {
+        file_path: localFile,
+        url: 'https://claude.ai/artifacts/abc123def456',
+      },
+      makeToolCtx(perms),
+      workDir,
+    )
+    expect(hostedUrlRes.behavior).toBe('ask')
+    if (hostedUrlRes.behavior === 'ask') {
+      expect(hostedUrlRes.message).toContain('https://artifacts.myorg.test')
+      expect(hostedUrlRes.message).toContain(localFile)
+      expect(hostedUrlRes.decisionReason?.type).toBe('safetyCheck')
+      if (hostedUrlRes.decisionReason?.type === 'safetyCheck') {
+        expect(hostedUrlRes.decisionReason.classifierApprovable).toBe(false)
+      }
+    }
+  })
+
+  test('R5-M5 & R5-L2: source read uses O_NOFOLLOW + fstat identity check and config strips query/hash from upload URL', async () => {
+    const { getUploadUrl, getValidatedArtifactsUploadConfig } = await import(
+      '../config.js'
+    )
+    process.env.CLAUDE_ARTIFACTS_URL =
+      'https://artifacts.myorg.test/base/?foo=1#frag'
+    process.env.CLAUDE_ARTIFACTS_TOKEN = 'tok'
+    expect(getUploadUrl()).toBe('https://artifacts.myorg.test/base/upload')
+    const cfg = getValidatedArtifactsUploadConfig()
+    expect(cfg.ok).toBe(true)
+    if (cfg.ok) {
+      expect(cfg.uploadUrl).toBe('https://artifacts.myorg.test/base/upload')
+    }
+
+    const artifactToolSrc = readFileSync(
+      join(import.meta.dir, '../ArtifactTool.ts'),
+      'utf8',
+    )
+    const permsSrc = readFileSync(
+      join(import.meta.dir, '../permissions.ts'),
+      'utf8',
+    )
+    expect(artifactToolSrc).toContain('fileStat.dev !== expectedIdentity.dev')
+    expect(artifactToolSrc).toContain('fsConstants.O_NOFOLLOW')
+    expect(permsSrc).toContain('st.dev !== expectedIdentity.dev')
+    expect(permsSrc).toContain('fsConstants.O_NOFOLLOW')
+  })
 })

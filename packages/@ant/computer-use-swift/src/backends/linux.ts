@@ -419,3 +419,5 @@ export const screenshot: ScreenshotAPI = {
     return null
   },
 }
+
+export const screenshotFiltering = 'none' as const

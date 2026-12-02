@@ -362,9 +362,19 @@ export function createCliExecutor(opts: {
       : '[computer-use] terminal not detected; falling back to sentinel host',
   )
 
+  const cuScreenshotFiltering: 'native' | 'none' =
+    (
+      cu as {
+        capabilities?: { screenshotFiltering?: 'native' | 'none' }
+      }
+    ).capabilities?.screenshotFiltering === 'native'
+      ? 'native'
+      : 'none'
+
   return {
     capabilities: {
       ...CLI_CU_CAPABILITIES,
+      screenshotFiltering: cuScreenshotFiltering,
       hostBundleId: CLI_HOST_BUNDLE_ID,
     },
 
@@ -374,7 +384,7 @@ export function createCliExecutor(opts: {
       allowlistBundleIds: string[],
       displayId?: number,
     ): Promise<string[]> {
-      if (!getHideBeforeActionEnabled()) {
+      if (!getHideBeforeActionEnabled() || cuScreenshotFiltering === 'none') {
         return []
       }
       // prepareDisplay isn't @MainActor (plain Task{}), but its .hide() calls
@@ -387,7 +397,7 @@ export function createCliExecutor(opts: {
       //
       // "Continue with action execution even if switching fails" — the
       // frontmost gate in toolCalls.ts catches any actual unsafe state.
-      return drainRunLoop(async () => {
+      return runOnMainLoop(async () => {
         try {
           const result = await cu.apps.prepareDisplay(
             allowlistBundleIds,
@@ -418,6 +428,9 @@ export function createCliExecutor(opts: {
       allowlistBundleIds: string[],
       displayId?: number,
     ): Promise<Array<{ bundleId: string; displayName: string }>> {
+      if (cuScreenshotFiltering === 'none') {
+        return []
+      }
       return cu.apps.previewHideSet(
         [...allowlistBundleIds, surrogateHost],
         displayId,
@@ -427,11 +440,14 @@ export function createCliExecutor(opts: {
     // ── Display ──────────────────────────────────────────────────────────
 
     async getDisplaySize(displayId?: number): Promise<DisplayGeometry> {
-      return cu.display.getSize(displayId)
+      const d = cu.display.getSize(displayId)
+      return { ...d, originX: d.originX ?? 0, originY: d.originY ?? 0 }
     },
 
     async listDisplays(): Promise<DisplayGeometry[]> {
-      return cu.display.listAll()
+      return cu.display
+        .listAll()
+        .map(d => ({ ...d, originX: d.originX ?? 0, originY: d.originY ?? 0 }))
     },
 
     async findWindowDisplays(
@@ -452,27 +468,36 @@ export function createCliExecutor(opts: {
         d.height,
         d.scaleFactor,
       )
-      const raw = await drainRunLoop(() =>
-        cu.resolvePrepareCapture(
-          withoutTerminal(opts.allowedBundleIds),
-          surrogateHost,
-          SCREENSHOT_JPEG_QUALITY,
-          targetW,
-          targetH,
-          opts.preferredDisplayId,
-        ),
+      const raw = await runOnMainLoop(() =>
+        cuScreenshotFiltering === 'native'
+          ? cu.resolvePrepareCapture(
+              withoutTerminal(opts.allowedBundleIds),
+              surrogateHost,
+              SCREENSHOT_JPEG_QUALITY,
+              targetW,
+              targetH,
+              opts.preferredDisplayId,
+            )
+          : cu.screenshot.captureExcluding(
+              [],
+              SCREENSHOT_JPEG_QUALITY,
+              targetW,
+              targetH,
+              opts.preferredDisplayId,
+            ),
       )
-      // Ensure the result has fields expected by toolCalls.ts (hidden, displayId).
-      // macOS native returns these from Swift; our cross-platform ComputerUseAPI
-      // returns {base64, width, height} — fill in the missing fields.
+      // Ensure the result has fields expected by toolCalls.ts (hidden, displayId,
+      // displayWidth/displayHeight). macOS native returns these from Swift; the
+      // fallback darwin backend returns {base64, width, height} — fill in logical
+      // display geometry so scaleCoord / zoom map image pixels cleanly.
       const baseResult = raw as Partial<ResolvePrepareCaptureResult> & {
         width?: number
         height?: number
       }
       return {
         ...raw,
-        displayWidth: baseResult.displayWidth ?? baseResult.width,
-        displayHeight: baseResult.displayHeight ?? baseResult.height,
+        displayWidth: baseResult.displayWidth ?? d.width,
+        displayHeight: baseResult.displayHeight ?? d.height,
         originX: baseResult.originX ?? 0,
         originY: baseResult.originY ?? 0,
         hidden: baseResult.hidden ?? [],
@@ -496,15 +521,30 @@ export function createCliExecutor(opts: {
         d.height,
         d.scaleFactor,
       )
-      return drainRunLoop(() =>
+      const raw = await runOnMainLoop(() =>
         cu.screenshot.captureExcluding(
-          withoutTerminal(opts.allowedBundleIds),
+          cuScreenshotFiltering === 'native'
+            ? withoutTerminal(opts.allowedBundleIds)
+            : [],
           SCREENSHOT_JPEG_QUALITY,
           targetW,
           targetH,
           opts.displayId,
         ),
       )
+      const baseResult = raw as Partial<ScreenshotResult> & {
+        base64: string
+        width: number
+        height: number
+      }
+      return {
+        ...raw,
+        displayWidth: baseResult.displayWidth ?? d.width,
+        displayHeight: baseResult.displayHeight ?? d.height,
+        originX: baseResult.originX ?? 0,
+        originY: baseResult.originY ?? 0,
+        displayId: baseResult.displayId ?? opts.displayId ?? d.displayId,
+      }
     },
 
     async zoom(
@@ -518,9 +558,11 @@ export function createCliExecutor(opts: {
         regionLogical.h,
         d.scaleFactor,
       )
-      return drainRunLoop(() =>
+      return runOnMainLoop(() =>
         cu.screenshot.captureRegion(
-          withoutTerminal(allowedBundleIds),
+          cuScreenshotFiltering === 'native'
+            ? withoutTerminal(allowedBundleIds)
+            : [],
           regionLogical.x,
           regionLogical.y,
           regionLogical.w,

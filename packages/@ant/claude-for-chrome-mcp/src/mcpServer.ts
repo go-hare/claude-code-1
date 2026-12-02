@@ -8,9 +8,108 @@ import { BROWSER_TOOLS } from './browserTools.js'
 import { createMcpSocketClient } from './mcpSocketClient.js'
 import { createMcpSocketPool } from './mcpSocketPool.js'
 import { handleToolCall } from './toolCalls.js'
-import type { ClaudeForChromeContext, SocketClient } from './types.js'
+import type {
+  ClaudeForChromeContext,
+  PermissionMode,
+  SocketClient,
+} from './types.js'
 
 const ALLOWED_MCP_TOOL_NAMES = new Set(BROWSER_TOOLS.map(t => t.name))
+
+/**
+ * Dedicated host-to-server MCP control method for syncing permission mode.
+ * Kept off `tools/call` so untrusted model tool invocations can never escalate
+ * to `skip_all_permission_checks`.
+ */
+export const CHROME_SET_PERMISSION_MODE_METHOD =
+  'claude-in-chrome/set_permission_mode' as const
+
+const VALID_PERMISSION_MODES: readonly PermissionMode[] = [
+  'ask',
+  'skip_all_permission_checks',
+  'follow_a_plan',
+]
+
+interface SetPermissionModeParams {
+  mode: PermissionMode
+  allowed_domains?: string[]
+}
+
+const setPermissionModeParamsSchema = {
+  '~standard': {
+    version: 1 as const,
+    vendor: 'claude-for-chrome-mcp',
+    types: undefined as unknown as {
+      readonly input: unknown
+      readonly output: SetPermissionModeParams
+    },
+    validate(value: unknown) {
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return { issues: [{ message: 'params must be an object' }] }
+      }
+      const record = value as Record<string, unknown>
+      const mode = record.mode
+      if (
+        typeof mode !== 'string' ||
+        !VALID_PERMISSION_MODES.includes(mode as PermissionMode)
+      ) {
+        return {
+          issues: [
+            {
+              message: `Invalid permission mode "${String(mode)}". Valid modes: ${VALID_PERMISSION_MODES.join(', ')}.`,
+            },
+          ],
+        }
+      }
+      const rawDomains = record.allowed_domains
+      let allowedDomains: string[] | undefined
+      if (rawDomains !== undefined) {
+        if (
+          !Array.isArray(rawDomains) ||
+          !rawDomains.every(d => typeof d === 'string')
+        ) {
+          return {
+            issues: [
+              { message: 'allowed_domains must be an array of strings' },
+            ],
+          }
+        }
+        allowedDomains = rawDomains
+      }
+      const parsed: SetPermissionModeParams = {
+        mode: mode as PermissionMode,
+        ...(allowedDomains !== undefined
+          ? { allowed_domains: allowedDomains }
+          : {}),
+      }
+      return { value: parsed }
+    },
+  },
+}
+
+const setPermissionModeResultSchema = {
+  '~standard': {
+    version: 1 as const,
+    vendor: 'claude-for-chrome-mcp',
+    types: undefined as unknown as {
+      readonly input: unknown
+      readonly output: {
+        ok: boolean
+        mode: PermissionMode
+        [key: string]: unknown
+      }
+    },
+    validate(value: unknown) {
+      return {
+        value: value as {
+          ok: boolean
+          mode: PermissionMode
+          [key: string]: unknown
+        },
+      }
+    },
+  },
+}
 
 /**
  * Create the socket/bridge client for the Chrome extension MCP server.
@@ -115,6 +214,29 @@ export function createClaudeForChromeMcpServer(
         toolName,
         request.params.arguments || {},
       )
+    },
+  )
+
+  server.setRequestHandler(
+    CHROME_SET_PERMISSION_MODE_METHOD,
+    {
+      params: setPermissionModeParamsSchema,
+      result: setPermissionModeResultSchema,
+    },
+    async params => {
+      if (context.isDisabled?.()) {
+        throw new Error('Claude in Chrome integration is disabled.')
+      }
+      logger.info(
+        `[${serverName}] Host control request syncing permission mode: ${params.mode}`,
+      )
+      if (socketClient.setPermissionMode) {
+        await socketClient.setPermissionMode(
+          params.mode,
+          params.allowed_domains,
+        )
+      }
+      return { ok: true, mode: params.mode }
     },
   )
 
