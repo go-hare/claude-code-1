@@ -60,7 +60,11 @@ import {
   resetClientMessageQueue,
 } from './faultRender.js'
 import { PRESS_ANSWER_MS } from './heldPressStore.js'
-import { fillUnappliedRewriteEffect, noteHookSkipFirst } from './hookChain.js'
+import {
+  fillUnappliedRewriteEffect,
+  noteHookSkipFirst,
+  runFunctionHookChain,
+} from './hookChain.js'
 import { handleHostOp } from './hostOp.js'
 import { notifyPanesListeners } from './panes.js'
 import {
@@ -79,6 +83,7 @@ import {
   bumpRasterFrames,
   fhState,
   forgetPluginCommands,
+  hasMatchingFunctionHook,
   notifyFunctionHooksModulesLoaded,
   reportHeadlessInlineModStderr,
   runtimeBridge,
@@ -1160,12 +1165,129 @@ export function unloadModule(name: string): void {
 }
 
 /**
- * densable retire(): mark retiring, wait out in-flight calls, then unload.
- * Forgets plugin state. The worker gets `unload` when it owns dispatch.
+ * Official 2.1.333 (#164) `Ci()` — fire `session.end` for all loaded mods
+ * when Claude Code restarts itself (e.g. on `/tui`), with `reason: 'other'`.
  */
-export async function retireFunctionHooksModule(name: string): Promise<void> {
+export async function dispatchPluginSessionEndForRelaunch(options?: {
+  sessionId?: string
+  signal?: AbortSignal
+}): Promise<void> {
+  const mods = fhState().loadedModules.filter(m => m.status === 'live')
+  if (mods.length === 0) return
+  if (!hasMatchingFunctionHook('session.end', { reason: 'other' }, mods)) return
+  let sessionId = options?.sessionId
+  if (sessionId === undefined) {
+    try {
+      const { getSessionId } = await import('../../../bootstrap/state.js')
+      sessionId = getSessionId()
+    } catch {
+      sessionId = ''
+    }
+  }
+  const boundMs = 5000
+  const timeoutSignal = AbortSignal.timeout(boundMs)
+  const signal = options?.signal
+    ? AbortSignal.any([timeoutSignal, options.signal])
+    : timeoutSignal
+  try {
+    await runFunctionHookChain(
+      'session.end',
+      {
+        reason: 'other',
+        sessionId,
+        resume: { id: sessionId },
+      },
+      async () => ({ sessionId }),
+      undefined,
+      undefined,
+      { signal },
+    )
+  } catch (err) {
+    logForDebugging(
+      `session.end (other): ${err instanceof Error ? err.message : String(err)}`,
+      { level: 'warn' },
+    )
+  }
+}
+
+/**
+ * Official 2.1.333 (#164) `Ci({ module, cut, isTurnedOff })` — fire
+ * `session.end` with `reason: 'unload'` scoped to a single mod when its plugin
+ * is turned off or uninstalled.
+ */
+export async function dispatchPluginSessionEndForUnload(
+  name: string,
+  options?: {
+    sessionId?: string
+    signal?: AbortSignal
+    isTurnedOff?: () => boolean
+  },
+): Promise<void> {
   const mod = fhState().loadedModules.find(item => item.name === name)
   if (!mod || mod.status === 'unloaded') return
+  if (options?.isTurnedOff?.() === false) return
+  if (!hasMatchingFunctionHook('session.end', { reason: 'unload' }, [mod])) {
+    return
+  }
+  let sessionId = options?.sessionId
+  if (sessionId === undefined) {
+    try {
+      const { getSessionId } = await import('../../../bootstrap/state.js')
+      sessionId = getSessionId()
+    } catch {
+      sessionId = ''
+    }
+  }
+  const boundMs = 5000
+  const timeoutSignal = AbortSignal.timeout(boundMs)
+  const signal = options?.signal
+    ? AbortSignal.any([timeoutSignal, options.signal])
+    : timeoutSignal
+  try {
+    await runFunctionHookChain(
+      'session.end',
+      {
+        reason: 'unload',
+        sessionId,
+        resume: { id: sessionId },
+      },
+      async () => ({ sessionId }),
+      name,
+      undefined,
+      { signal },
+    )
+  } catch (err) {
+    logForDebugging(
+      `session.end (unload): ${err instanceof Error ? err.message : String(err)}`,
+      { level: 'warn' },
+    )
+  }
+}
+
+/**
+ * densable retire(): mark retiring, wait out in-flight calls, then unload.
+ * Official 2.1.333 (#164): when `reason === 'unload'` (plugin turned off or
+ * uninstalled), deliver `session.end` with `{ reason: 'unload' }` to the mod
+ * before tearing down its state.
+ */
+export async function retireFunctionHooksModule(
+  name: string,
+  options?: {
+    reason?: 'unload' | 'reload'
+    sessionId?: string
+    signal?: AbortSignal
+    isTurnedOff?: () => boolean
+  },
+): Promise<void> {
+  const mod = fhState().loadedModules.find(item => item.name === name)
+  if (!mod || mod.status === 'unloaded') return
+  if (options?.reason === 'unload') {
+    await dispatchPluginSessionEndForUnload(name, {
+      sessionId: options.sessionId,
+      signal: options.signal,
+      isTurnedOff: options.isTurnedOff,
+    })
+  }
   fhState().loadedModules = fhState().loadedModules.map(item =>
     item.name === name ? { ...item, status: 'retiring' } : item,
   )
@@ -2509,23 +2631,11 @@ export async function loadRegisterNamespace(
       // Under Node.js with --experimental-vm-modules, strip TS syntax before
       // constructing vm.SourceTextModule.
       if (
-        typeof Bun === 'undefined' &&
-        (file.endsWith('.ts') || file.endsWith('.tsx') || file.endsWith('.mts'))
+        file.endsWith('.ts') ||
+        file.endsWith('.tsx') ||
+        file.endsWith('.mts')
       ) {
-        const ts = loadTypeScript()
-        if (ts) {
-          source = ts.transpileModule(source, {
-            fileName: file,
-            compilerOptions: {
-              module: ts.ModuleKind.ESNext,
-              target: ts.ScriptTarget.ES2022,
-              jsx: ts.JsxEmit.React,
-              jsxFactory: 'h',
-              jsxFragmentFactory: 'Fragment',
-            },
-            reportDiagnostics: false,
-          }).outputText
-        }
+        source = transpilePluginSourceFast(source, file)
       }
       const created = new vm.SourceTextModule(source, {
         identifier: file,
@@ -2720,6 +2830,62 @@ class ScanNestingRefusal extends Error {
   }
 }
 
+/**
+ * Official 2.1.333 (#303, #319): fast TypeScript syntax stripping via Bun's
+ * native `Bun.Transpiler` when running under Bun (avoiding loading the full
+ * ~10 MB `typescript` compiler into memory during mod startup), falling back
+ * to `loadTypeScript()` on Node.js.
+ */
+export function transpilePluginSourceFast(
+  source: string,
+  fileName: string,
+): string {
+  const bunRuntime = (
+    globalThis as {
+      Bun?: {
+        Transpiler?: new (opts: {
+          loader: 'ts' | 'tsx' | 'js' | 'jsx'
+        }) => { transformSync(code: string): string }
+      }
+    }
+  ).Bun
+  if (bunRuntime?.Transpiler !== undefined) {
+    try {
+      const loader = fileName.endsWith('.tsx')
+        ? 'tsx'
+        : fileName.endsWith('.jsx')
+          ? 'jsx'
+          : fileName.endsWith('.ts') || fileName.endsWith('.mts')
+            ? 'ts'
+            : 'js'
+      const transpiler = new bunRuntime.Transpiler({ loader })
+      return transpiler.transformSync(source)
+    } catch {
+      // Fall through to TypeScript compiler if Bun.Transpiler fails on edge syntax
+    }
+  }
+  const ts = loadTypeScript()
+  if (ts) {
+    return ts.transpileModule(source, {
+      fileName,
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+        jsx: ts.JsxEmit.React,
+        jsxFactory: 'h',
+        jsxFragmentFactory: 'Fragment',
+      },
+      reportDiagnostics: false,
+    }).outputText
+  }
+  return source
+}
+
+const scanFunctionHookSourceCache = new Map<
+  string,
+  { ok: boolean; patterns: string[]; reason?: string }
+>()
+
 export function scanFunctionHookSource(
   source: string,
   filePath?: string,
@@ -2728,6 +2894,15 @@ export function scanFunctionHookSource(
   patterns: string[]
   reason?: string
 } {
+  const cacheKey = `${filePath ?? ''}\0${source.length}\0${source}`
+  const cached = scanFunctionHookSourceCache.get(cacheKey)
+  if (cached !== undefined) {
+    return {
+      ok: cached.ok,
+      patterns: [...cached.patterns],
+      ...(cached.reason !== undefined ? { reason: cached.reason } : {}),
+    }
+  }
   const patterns: string[] = []
   try {
     const ts = loadTypeScript()
@@ -2811,9 +2986,18 @@ export function scanFunctionHookSource(
   }
   for (const pattern of patterns) {
     const parsed = parseFunctionHookPattern(pattern)
-    if (!parsed.ok) return { ok: false, patterns, reason: parsed.reason }
+    if (!parsed.ok) {
+      const bad = { ok: false, patterns, reason: parsed.reason }
+      scanFunctionHookSourceCache.set(cacheKey, bad)
+      return bad
+    }
   }
-  return { ok: true, patterns }
+  const good = { ok: true, patterns }
+  if (scanFunctionHookSourceCache.size > 256) {
+    scanFunctionHookSourceCache.clear()
+  }
+  scanFunctionHookSourceCache.set(cacheKey, good)
+  return { ok: true, patterns: [...patterns] }
 }
 
 export function listBuiltinFunctionHookPlugins(): FunctionHookPlugin[] {

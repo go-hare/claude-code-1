@@ -17,7 +17,13 @@ import { useTerminalSize } from '../../hooks/useTerminalSize.js';
 // eslint-disable-next-line custom-rules/prefer-use-keybindings -- useInput needed for raw search mode text input
 import { Box, Text, useInput, useModalOrTerminalSize, useTerminalFocus, useWantEveryKey } from '@anthropic/ink';
 import { useKeybinding, useKeybindings } from '../../keybindings/useKeybinding.js';
-import { getBuiltinPluginDefinition } from '../../plugins/builtinPlugins.js';
+import {
+  BUILTIN_PLUGIN_CATEGORY_LABELS,
+  getBuiltinPluginDefinition,
+  getBuiltinPluginDisplayName,
+  getBuiltinPluginOrgLock,
+  groupBuiltinPluginsByCategory,
+} from '../../plugins/builtinPlugins.js';
 import { useMcpToggleEnabled } from '../../services/mcp/MCPConnectionManager.js';
 import type {
   MCPServerConnection,
@@ -51,8 +57,11 @@ import { getMarketplace, loadKnownMarketplacesConfig } from '../../utils/plugins
 import { resolveShownArchiveHeadersHelper } from '../../utils/plugins/marketplaceHeadersHelper.js';
 import type { HeadersHelperPaneShown } from '../../utils/plugins/marketplaceHeadersHelper.js';
 import type { MarketplaceSource, PluginMarketplaceEntry } from '../../utils/plugins/schemas.js';
+import { getLoadedFunctionHooksModules } from '../../utils/plugins/functionHooksModules.js';
 import {
   gateHeadersHelperPaneForAction,
+  getModNounConsumersForPlugin,
+  pluginErrorMatchesPluginId,
   PluginHeadersHelperDisclosure,
   useHeadersHelperPaneConsent,
 } from './pluginDetailsHelpers.js';
@@ -100,6 +109,7 @@ import {
 } from './pluginListHelpers.js';
 
 type Props = {
+  isBuiltinTab?: boolean;
   setViewState: (state: ParentViewState) => void;
   setResult: (result: string | null) => void;
   onManageComplete?: () => void | Promise<void>;
@@ -550,6 +560,7 @@ export function filterManagedDisabledPlugins(plugins: LoadedPlugin[]): LoadedPlu
 }
 
 export function ManagePlugins({
+  isBuiltinTab = false,
   setViewState: setParentViewState,
   setResult,
   onManageComplete,
@@ -837,15 +848,15 @@ export function ManagePlugins({
     for (const state of pluginStates) {
       const pluginId = `${state.plugin.name}@${state.marketplace}`;
       const isEnabled = mergedSettings?.enabledPlugins?.[pluginId] !== false;
-      const errors = pluginErrors.filter(
-        e =>
-          ('plugin' in e && e.plugin === state.plugin.name) ||
-          e.source === pluginId ||
-          e.source.startsWith(`${state.plugin.name}@`),
-      );
+      // Official 2.1.334 (#494): match load errors strictly by pluginId so a failed
+      // namesake from another marketplace never marks a working plugin as errored.
+      const errors = pluginErrors.filter(e => pluginErrorMatchesPluginId(e, pluginId, state.plugin.name));
 
       // Built-in plugins use 'builtin' scope; others look up from V2 data.
       const originalScope = state.plugin.isBuiltin ? 'builtin' : state.scope || 'user';
+      const builtinDef = originalScope === 'builtin' ? getBuiltinPluginDefinition(state.plugin.name) : undefined;
+      const builtinCategory = originalScope === 'builtin' ? (builtinDef?.category ?? 'other') : undefined;
+      const orgLock = originalScope === 'builtin' ? getBuiltinPluginOrgLock(pluginId) : undefined;
 
       pluginsWithChildren.push({
         item: {
@@ -855,17 +866,35 @@ export function ManagePlugins({
           description: state.plugin.manifest.description,
           marketplace: state.marketplace,
           scope: originalScope,
-          isEnabled,
+          isEnabled: orgLock !== undefined ? orgLock === 'on' : isEnabled,
           errorCount: errors.length,
           errors,
           plugin: state.plugin,
           pendingEnable: state.pendingEnable,
           pendingUpdate: state.pendingUpdate,
           pendingToggle: pendingToggles.get(pluginId),
+          ...(originalScope === 'builtin'
+            ? {
+                displayName: getBuiltinPluginDisplayName(state.plugin.name),
+                summary: builtinDef?.summary,
+                builtinCategory,
+                builtinGroupLabel: builtinCategory ? BUILTIN_PLUGIN_CATEGORY_LABELS[builtinCategory] : undefined,
+                orgLock,
+              }
+            : {}),
         },
         originalScope,
         childMcps: pluginMcpMap.get(state.plugin.name) || [],
       });
+    }
+
+    // Official 2.1.333 (#158): Built-in tab lists built-in plugins grouped by category with plain names & org locks.
+    if (isBuiltinTab) {
+      const builtinItems = pluginsWithChildren
+        .filter(({ originalScope }) => originalScope === 'builtin')
+        .map(({ item }) => item);
+      const grouped = groupBuiltinPluginsByCategory(builtinItems);
+      return grouped.flatMap(group => group.items.map(entry => entry.item));
     }
 
     // Find orphan errors (errors for plugins that failed to load entirely)
@@ -1059,7 +1088,7 @@ export function ManagePlugins({
     }
 
     return unified;
-  }, [pluginStates, mcpClients, pluginErrors, pendingToggles, flaggedPlugins]);
+  }, [isBuiltinTab, pluginStates, mcpClients, pluginErrors, pendingToggles, flaggedPlugins]);
 
   // Mark flagged plugins as seen when the Installed view renders them.
   // After 48 hours from seenAt, they auto-clear on next load.
@@ -1080,6 +1109,8 @@ export function ManagePlugins({
     return unifiedItems.filter(
       item =>
         item.name.toLowerCase().includes(lowerQuery) ||
+        (item.type === 'plugin' &&
+          (item.displayName?.toLowerCase().includes(lowerQuery) || item.summary?.toLowerCase().includes(lowerQuery))) ||
         ('description' in item && item.description?.toLowerCase().includes(lowerQuery)),
     );
   }, [unifiedItems, searchQuery]);
@@ -1583,6 +1614,7 @@ export function ManagePlugins({
     const item = filteredItems[selectedIndex];
     if (item?.type === 'flagged-plugin') return;
     if (item?.type === 'plugin') {
+      if (item.orgLock) return;
       const pluginId = `${item.plugin.name}@${item.marketplace}`;
       const mergedSettings = getSettings_DEPRECATED();
       const currentPending = pendingToggles.get(pluginId);
@@ -2502,6 +2534,21 @@ export function ManagePlugins({
           </Box>
         )}
 
+        {/* Official 2.1.333 (#197): Used by row listing mods that call a noun this mod provides */}
+        {(() => {
+          const usedByMods = getModNounConsumersForPlugin(
+            pluginId,
+            getLoadedFunctionHooksModules() as unknown as Parameters<typeof getModNounConsumersForPlugin>[1],
+          );
+          if (usedByMods.length === 0) return null;
+          return (
+            <Box>
+              <Text dimColor>Used by: </Text>
+              <Text>{usedByMods.map(name => re(name)).join(', ')}</Text>
+            </Box>
+          );
+        })()}
+
         {/* Current status */}
         <Box marginBottom={1}>
           <Text dimColor>Status: </Text>
@@ -2900,9 +2947,14 @@ export function ManagePlugins({
         const actualIndex = pagination.toActualIndex(visibleIndex);
         const isSelected = actualIndex === selectedIndex && !isSearchMode;
 
-        // Check if we need to show a scope header
+        // Check if we need to show a group or scope header
         const prevItem = visibleIndex > 0 ? visibleItems[visibleIndex - 1] : null;
-        const showScopeHeader = !prevItem || prevItem.scope !== item.scope;
+        const currentGroupHeader = isBuiltinTab && item.type === 'plugin' ? (item.builtinGroupLabel ?? 'Other') : null;
+        const prevGroupHeader =
+          isBuiltinTab && prevItem && prevItem.type === 'plugin' ? (prevItem.builtinGroupLabel ?? 'Other') : null;
+        const showScopeHeader = isBuiltinTab
+          ? currentGroupHeader !== prevGroupHeader
+          : !prevItem || prevItem.scope !== item.scope;
 
         // Get scope label
         const getScopeLabel = (scope: string): string => {
@@ -2937,7 +2989,7 @@ export function ManagePlugins({
                   color={item.scope === 'flagged' ? 'warning' : undefined}
                   bold={item.scope === 'flagged'}
                 >
-                  {getScopeLabel(item.scope)}
+                  {isBuiltinTab && currentGroupHeader ? currentGroupHeader : getScopeLabel(item.scope)}
                 </Text>
               </Box>
             )}

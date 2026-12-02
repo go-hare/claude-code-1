@@ -8,11 +8,16 @@ import { getPromptInputCursorState } from '../../promptInputCursorStore.js'
 import { randomUUID } from 'crypto'
 import {
   closeSync,
+  copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readSync,
+  renameSync,
   statSync,
+  unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'fs'
 import { dirname, join, resolve } from 'path'
@@ -48,8 +53,22 @@ import {
   runFsAncestors,
   runProcess,
   spawnProcessStream,
+  streamHttp,
   validateProcessSpawnRequest,
 } from './processAndIo.js'
+import {
+  appendNamedSessionRow,
+  getEngineReadonlyState,
+  getFsPathVersion,
+  getSessionLoadHandler,
+  getSessionPromptCacheSnapshot,
+  getSessionStateSnapshot,
+  getWave334SessionStartedAt,
+  isEngineReadonlyStateKey,
+  noteFsPathMutated,
+  recordTranscriptPersistedState,
+  registerSessionWaitUntil,
+} from './runtimeWave334.js'
 import {
   countSessionTurns,
   listPluginCommands,
@@ -94,6 +113,7 @@ import {
   runModelClassify,
   runModelComplete,
   runModelFork,
+  runModelStream,
   runPluginRegister,
   runToolCall,
   runToolCheck,
@@ -336,7 +356,117 @@ async function handleHostOpInner(
         plugin,
       )
     }
-    return {}
+    const promptCache = getSessionPromptCacheSnapshot()
+    return {
+      startedAt: getWave334SessionStartedAt(),
+      context: {
+        used: 0,
+        limit: 0,
+        percent: 0,
+      },
+      rateLimits: [],
+      ...(promptCache !== undefined ? { promptCache } : {}),
+    }
+  }
+  if (op === 'session.info') {
+    const platform =
+      process.platform === 'darwin'
+        ? 'macos'
+        : process.platform === 'win32'
+          ? 'windows'
+          : process.env.WSL_DISTRO_NAME
+            ? 'wsl'
+            : 'linux'
+    return {
+      transcriptPath: '',
+      platform,
+      state: getSessionStateSnapshot(),
+    }
+  }
+  if (op === 'session.waitUntil') {
+    const work = rec?.work ?? args[0]
+    if (work instanceof Promise) {
+      registerSessionWaitUntil(plugin ?? '', work)
+    } else if (
+      typeof work === 'object' &&
+      work !== null &&
+      typeof (work as PromiseLike<unknown>).then === 'function'
+    ) {
+      registerSessionWaitUntil(plugin ?? '', Promise.resolve(work))
+    }
+    return undefined
+  }
+  if (op === 'session.append') {
+    const name = typeof rec?.name === 'string' ? rec.name : undefined
+    const content = typeof rec?.content === 'string' ? rec.content : undefined
+    const role =
+      rec?.role === 'user' || rec?.role === 'assistant' ? rec.role : 'assistant'
+    const data = rec && 'data' in rec ? rec.data : undefined
+    if (name === undefined && (content === undefined || content === '')) {
+      hostCheck(
+        op,
+        'takes content (a string) or a row name ({ name, data?, content? })',
+        plugin,
+      )
+    }
+    const appended = await runFunctionHookChain(
+      'session.append',
+      {
+        door: 'note',
+        role,
+        ...(content !== undefined ? { content } : {}),
+        ...(name !== undefined ? { name } : {}),
+        ...(data !== undefined ? { data } : {}),
+      },
+      async finalInput => {
+        const row = appendNamedSessionRow({
+          role:
+            finalInput.role === 'user' || finalInput.role === 'assistant'
+              ? finalInput.role
+              : role,
+          content:
+            typeof finalInput.content === 'string'
+              ? finalInput.content
+              : undefined,
+          name:
+            typeof finalInput.name === 'string' ? finalInput.name : undefined,
+          data: 'data' in finalInput ? finalInput.data : undefined,
+          plugin,
+        })
+        return { uuid: row.uuid, handle: row.handle }
+      },
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin) },
+    )
+    return appended
+  }
+  if (op === 'session.load') {
+    const loadInput: { id?: string; messages?: readonly unknown[] } = {
+      ...(typeof rec?.id === 'string' ? { id: rec.id } : {}),
+      ...(Array.isArray(rec?.messages) ? { messages: rec.messages } : {}),
+    }
+    return runFunctionHookChain(
+      'session.load',
+      loadInput,
+      async finalInput => {
+        const handler = getSessionLoadHandler()
+        if (!handler) {
+          return {
+            skip: '$.session.load is not available in this mode: no conversation host is bound',
+          }
+        }
+        return handler({
+          ...(typeof finalInput.id === 'string' ? { id: finalInput.id } : {}),
+          ...(Array.isArray(finalInput.messages)
+            ? { messages: finalInput.messages }
+            : {}),
+        })
+      },
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin) },
+    )
   }
   if (op === 'session.compact') {
     const instructions = rec?.instructions
@@ -374,8 +504,29 @@ async function handleHostOpInner(
     return undefined
   }
   if (op === 'ui.toast') {
-    const textCheck = hostTextCheck(rec?.text)
-    if (textCheck !== undefined) hostCheck(op, textCheck, plugin)
+    const place = rec?.place
+    const key = rec?.key
+    const priority = rec?.priority
+    const isRemoval = rec?.isRemoval
+    if (place !== undefined && place !== 'bar') {
+      hostCheck(op, 'place is "bar" or left out', plugin)
+    }
+    if (place === undefined && (key !== undefined || priority !== undefined)) {
+      hostCheck(op, 'key and priority need place: "bar"', plugin)
+    }
+    if (
+      key !== undefined &&
+      (typeof key !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(key))
+    ) {
+      hostCheck(op, 'key is 1 to 64 of letters, digits, _ or -', plugin)
+    }
+    if (priority !== undefined && priority !== 'low' && priority !== 'medium') {
+      hostCheck(op, 'priority is "low", "medium" or left out', plugin)
+    }
+    if (isRemoval !== true) {
+      const textCheck = hostTextCheck(rec?.text)
+      if (textCheck !== undefined) hostCheck(op, textCheck, plugin)
+    }
     const timeoutMs = rec?.timeoutMs
     if (
       timeoutMs !== undefined &&
@@ -393,13 +544,14 @@ async function handleHostOpInner(
       )
     }
     const pluginName = plugin ?? ''
-    const toastText = String(rec?.text ?? '')
+    const toastText = isRemoval === true ? '' : String(rec?.text ?? '')
     const now = Date.now()
     if (
+      place !== 'bar' &&
       now -
         (fhState().pluginToastLastAt.get(pluginName) ??
           Number.NEGATIVE_INFINITY) <
-      UI_TOAST_COOLDOWN_MS
+        UI_TOAST_COOLDOWN_MS
     ) {
       logForDebugging(
         `$.ui.toast (${pluginName}): within ${UI_TOAST_COOLDOWN_MS}ms of the last; dropped: ${toastText}`,
@@ -411,8 +563,40 @@ async function handleHostOpInner(
       plugin: pluginName,
       text: toastText,
       ...(typeof timeoutMs === 'number' ? { timeoutMs } : {}),
+      ...(place === 'bar' ? { place } : {}),
+      ...(typeof key === 'string' ? { key } : {}),
+      ...(priority === 'low' || priority === 'medium' ? { priority } : {}),
+      ...(isRemoval === true ? { isRemoval: true } : {}),
     })
     return undefined
+  }
+  if (op === 'ui.render') {
+    const component = typeof rec?.component === 'string' ? rec.component : ''
+    if (component === '') {
+      hostCheck(op, 'takes { component, props? }', plugin)
+    }
+    const renderPayload: Record<string, unknown> = {
+      surface: typeof rec?.surface === 'string' ? rec.surface : 'terminal',
+      component,
+      requestId:
+        typeof rec?.requestId === 'string'
+          ? rec.requestId
+          : `${plugin ?? 'plugin'}:${component}`,
+      props: isEventRecord(rec?.props) ? rec.props : {},
+      ...(plugin !== undefined ? { plugin } : {}),
+    }
+    return runFunctionHookChain(
+      'ui.render',
+      renderPayload,
+      async finalInput => ({
+        type: 'engine',
+        component: finalInput.component,
+        props: finalInput.props,
+      }),
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin) },
+    )
   }
   if (op === 'ui.notify') {
     const err = validateUiNotifyInput(rec ?? {})
@@ -854,6 +1038,18 @@ async function handleHostOpInner(
         : undefined
     return fetchHttp(url, init, plugin)
   }
+  if (op === 'http.stream') {
+    const url = rec ? stringArg(rec.url) : stringArg(args[0])
+    if (!url) hostCheck(op, 'takes a URL', plugin)
+    const init = rec
+      ? isEventRecord(rec.init)
+        ? rec.init
+        : undefined
+      : isEventRecord(args[1])
+        ? args[1]
+        : undefined
+    return streamHttp(url, init, plugin)
+  }
   if (op === 'process.run') {
     const argv = rec ? rec.argv : args[0]
     const init = rec
@@ -925,6 +1121,9 @@ async function handleHostOpInner(
   }
   if (op === 'model.complete') {
     return runModelComplete(rec ?? {}, plugin)
+  }
+  if (op === 'model.stream') {
+    return runModelStream(rec ?? {}, plugin)
   }
   if (op === 'model.classify') {
     return runModelClassify(rec ?? {}, plugin)
@@ -1140,19 +1339,35 @@ async function handleHostOpInner(
   }
   if (op === 'fs.write') {
     const path = rec ? stringArg(rec.path) : stringArg(args[0])
-    const text = rec ? rec.text : args[1]
+    const rawContent = rec ? (rec.text ?? rec.bytes) : args[1]
+    const opts = isEventRecord(rec?.options)
+      ? rec.options
+      : isEventRecord(args[2])
+        ? args[2]
+        : rec
+    const ifVersion =
+      typeof opts?.ifVersion === 'number' ? opts.ifVersion : undefined
     if (typeof path !== 'string' || path === '') {
       if (rec !== undefined) hostCheck(op, 'takes a path', plugin)
       return undefined
     }
-    if (rec !== undefined && typeof text !== 'string') {
-      hostCheck(op, 'takes the text to write', plugin)
+    const isByteWrite =
+      isEventRecord(rawContent) && typeof rawContent.base64 === 'string'
+    if (rec !== undefined && typeof rawContent !== 'string' && !isByteWrite) {
+      hostCheck(op, 'takes the text or { base64 } bytes to write', plugin)
     }
     const baseCwd = await resolvePluginFsBaseCwd(rec?.cwd)
     const resolvedPath = resolve(baseCwd, path)
     await refusePluginFsNetworkPath(path, 'fs.write', plugin, baseCwd)
-    const content = typeof text === 'string' ? text : String(text ?? '')
-    const byteLen = Buffer.byteLength(content, 'utf8')
+    const buf = isByteWrite
+      ? Buffer.from((rawContent as { base64: string }).base64, 'base64')
+      : Buffer.from(
+          typeof rawContent === 'string'
+            ? rawContent
+            : String(rawContent ?? ''),
+          'utf8',
+        )
+    const byteLen = buf.byteLength
     if (byteLen > FS_BYTE_LIMIT) {
       const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
       const reason = `${byteLen} bytes is over the ${FS_BYTE_LIMIT}-byte limit`
@@ -1161,11 +1376,152 @@ async function handleHostOpInner(
       )
       throw new Error(`${who}$.fs.write: ${path} refused: ${reason}`)
     }
+    // Official 2.1.333 (#180): compare-and-set on `fs.write` with `ifVersion`.
+    if (ifVersion !== undefined) {
+      const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
+      let existingStat: ReturnType<typeof lstatSync> | null = null
+      try {
+        existingStat = lstatSync(resolvedPath)
+      } catch {
+        existingStat = null
+      }
+      if (existingStat !== null) {
+        if (existingStat.isSymbolicLink() || existingStat.isDirectory()) {
+          throw new Error(
+            `${who}$.fs.write: ${path} refused: cannot overwrite a link or directory with ifVersion`,
+          )
+        }
+      }
+      const curVer = getFsPathVersion(resolvedPath, existingStat)
+      if (curVer !== ifVersion) {
+        return { isSet: false, version: curVer }
+      }
+      mkdirSync(dirname(resolvedPath), { recursive: true })
+      writeFileSync(resolvedPath, buf)
+      const nextStat = lstatSync(resolvedPath)
+      const nextVer = noteFsPathMutated(resolvedPath, curVer, nextStat)
+      return { isSet: true, version: nextVer }
+    }
     mkdirSync(dirname(resolvedPath), { recursive: true })
-    writeFileSync(resolvedPath, content, 'utf8')
+    writeFileSync(resolvedPath, buf)
     logForDebugging(
       `$.fs.write (${plugin ?? ''}): ${resolvedPath} (${byteLen} bytes)`,
     )
+    return undefined
+  }
+  if (op === 'fs.remove') {
+    const path = rec ? stringArg(rec.path) : stringArg(args[0])
+    if (typeof path !== 'string' || path === '') {
+      hostCheck(op, 'takes a path', plugin)
+    }
+    const opts = isEventRecord(rec?.options)
+      ? rec.options
+      : isEventRecord(args[1])
+        ? args[1]
+        : rec
+    const ifVersion =
+      typeof opts?.ifVersion === 'number' ? opts.ifVersion : undefined
+    const baseCwd = await resolvePluginFsBaseCwd(rec?.cwd)
+    const resolvedPath = resolve(baseCwd, path)
+    await refusePluginFsNetworkPath(path, 'fs.remove', plugin, baseCwd)
+    const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
+    let existingStat: ReturnType<typeof lstatSync> | null = null
+    try {
+      existingStat = lstatSync(resolvedPath)
+    } catch {
+      existingStat = null
+    }
+    if (existingStat !== null) {
+      if (existingStat.isSymbolicLink() || existingStat.isDirectory()) {
+        throw new Error(
+          `${who}$.fs.remove: ${path} refused: only regular files can be removed`,
+        )
+      }
+    }
+    const curVer = getFsPathVersion(resolvedPath, existingStat)
+    if (ifVersion !== undefined) {
+      if (curVer !== ifVersion) {
+        return { isDeleted: false, version: curVer }
+      }
+      if (existingStat !== null) {
+        unlinkSync(resolvedPath)
+        noteFsPathMutated(resolvedPath, curVer, null)
+      }
+      return { isDeleted: true, version: 0 }
+    }
+    if (existingStat !== null) {
+      unlinkSync(resolvedPath)
+      noteFsPathMutated(resolvedPath, curVer, null)
+    }
+    return undefined
+  }
+  if (op === 'fs.rename') {
+    const fromPath = rec ? stringArg(rec.from) : stringArg(args[0])
+    const toPath = rec ? stringArg(rec.to) : stringArg(args[1])
+    if (
+      typeof fromPath !== 'string' ||
+      fromPath === '' ||
+      typeof toPath !== 'string' ||
+      toPath === ''
+    ) {
+      hostCheck(op, 'takes (from, to) paths', plugin)
+    }
+    const baseCwd = await resolvePluginFsBaseCwd(rec?.cwd)
+    await refusePluginFsNetworkPath(fromPath, 'fs.rename', plugin, baseCwd)
+    await refusePluginFsNetworkPath(toPath, 'fs.rename', plugin, baseCwd)
+    const resolvedFrom = resolve(baseCwd, fromPath)
+    const resolvedTo = resolve(baseCwd, toPath)
+    const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
+    const fromStat = lstatSync(resolvedFrom)
+    if (fromStat.isSymbolicLink() || fromStat.isDirectory()) {
+      throw new Error(
+        `${who}$.fs.rename: ${fromPath} refused: only regular files can be moved`,
+      )
+    }
+    try {
+      const toStat = lstatSync(resolvedTo)
+      if (toStat.isSymbolicLink() || toStat.isDirectory()) {
+        throw new Error(
+          `${who}$.fs.rename: ${toPath} refused: cannot replace a link or directory`,
+        )
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err
+    }
+    mkdirSync(dirname(resolvedTo), { recursive: true })
+    renameSync(resolvedFrom, resolvedTo)
+    return undefined
+  }
+  if (op === 'fs.copy') {
+    const fromPath = rec ? stringArg(rec.from) : stringArg(args[0])
+    const toPath = rec ? stringArg(rec.to) : stringArg(args[1])
+    if (
+      typeof fromPath !== 'string' ||
+      fromPath === '' ||
+      typeof toPath !== 'string' ||
+      toPath === ''
+    ) {
+      hostCheck(op, 'takes (from, to) paths', plugin)
+    }
+    const baseCwd = await resolvePluginFsBaseCwd(rec?.cwd)
+    await refusePluginFsNetworkPath(fromPath, 'fs.copy', plugin, baseCwd)
+    await refusePluginFsNetworkPath(toPath, 'fs.copy', plugin, baseCwd)
+    const resolvedFrom = resolve(baseCwd, fromPath)
+    const resolvedTo = resolve(baseCwd, toPath)
+    const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
+    const fromStat = lstatSync(resolvedFrom)
+    if (fromStat.isSymbolicLink() || fromStat.isDirectory()) {
+      throw new Error(
+        `${who}$.fs.copy: ${fromPath} refused: only regular files can be copied`,
+      )
+    }
+    mkdirSync(dirname(resolvedTo), { recursive: true })
+    copyFileSync(resolvedFrom, resolvedTo)
+    try {
+      utimesSync(resolvedTo, fromStat.atime, fromStat.mtime)
+    } catch {
+      // best-effort mtime preserve
+    }
     return undefined
   }
   if (op === 'fs.list') {
@@ -1242,6 +1598,14 @@ async function handleHostOpInner(
       isLink,
       isFile: st.isFile(),
       isDirectory: st.isDirectory(),
+      version:
+        kind === 'file'
+          ? getFsPathVersion(target, {
+              mtimeMs: Number(st.mtimeMs),
+              size: Number(st.size),
+              ino: Number(st.ino),
+            })
+          : 0,
       ...(shouldResolve && { realPath: realpathSync(target) }),
     }
   }
@@ -1254,7 +1618,17 @@ async function handleHostOpInner(
     return existsSync(resolvedPath)
   }
   if (op === 'state.get') {
-    const key = stateKey(readStateRef(args[0], 'get'))
+    const ref = readStateRef(args[0], 'get')
+    const key = stateKey(ref)
+    // Official 2.1.333 (#191, #192): read-only engine state under plugin: "engine"
+    if (ref.plugin === 'engine' && isEngineReadonlyStateKey(ref.key)) {
+      const engSlot = getEngineReadonlyState(ref.key)
+      noteStateRead(key, engSlot.version)
+      return {
+        value: engSlot.value,
+        version: engSlot.version,
+      }
+    }
     const slot = fhState().pluginState.get(key)
     // densable Gpr: missing key is { value: undefined, version: 0 }
     const version = slot?.version ?? 0
@@ -1266,6 +1640,12 @@ async function handleHostOpInner(
   }
   if (op === 'state.set') {
     const ref = readStateRef(args[0], 'set')
+    if (ref.plugin === 'engine') {
+      const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
+      throw new Error(
+        `${who}$.state.set: refused: engine.${ref.key} is read-only`,
+      )
+    }
     if (!isStateOwnerMatch(ref.plugin, plugin)) {
       const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
       throw new Error(
@@ -1286,6 +1666,21 @@ async function handleHostOpInner(
     }
     const version = (current?.version ?? 0) + 1
     fhState().pluginState.set(key, { value, version })
+    // Official 2.1.333 (#165): `lasts: "transcript"` persists across resume,
+    // fork, rewind, and compaction.
+    const lasts =
+      opts?.lasts === 'transcript' || rec?.lasts === 'transcript'
+        ? 'transcript'
+        : undefined
+    if (lasts === 'transcript') {
+      recordTranscriptPersistedState({
+        plugin: ref.plugin,
+        key: ref.key,
+        id: ref.id,
+        value,
+        version,
+      })
+    }
     notifyDrawingReadersOfKeys([key])
     return { isSet: true, version }
   }

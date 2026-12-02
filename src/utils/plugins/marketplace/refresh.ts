@@ -17,6 +17,7 @@ import {
 } from '../marketplaceHelpers.js'
 import { OFFICIAL_MARKETPLACE_NAME } from '../officialMarketplace.js'
 import { fetchOfficialMarketplaceFromGcs } from '../officialMarketplaceGcs.js'
+import { withMarketplaceCacheLock } from '../marketplaceMoveRetry.js'
 import {
   formatMarketplaceLookalikeUpdateRefusal,
   isAsciiLookalikeOfficialName,
@@ -440,47 +441,59 @@ export async function refreshMarketplace(
       }
     }
 
-    // inc-5046: official marketplace fetches from a GCS mirror instead of
-    // git-cloning GitHub. Special-cased by NAME (not a new source type) so
-    // no data migration is needed — existing known_marketplaces.json entries
-    // still say source:'github', which is true (GCS is a mirror).
-    if (name === OFFICIAL_MARKETPLACE_NAME) {
-      const sha = await fetchOfficialMarketplaceFromGcs(
-        installLocation,
-        getMarketplacesCacheDir(),
-        storageV5,
-      )
-      if (sha !== null) {
-        await updateKnownMarketplacesConfig(fresh => {
-          const n = fresh[name]
-          if (!n) return null
-          fresh[name] = { ...n, lastUpdated: new Date().toISOString() }
-          return fresh
-        }, storageV5)
-        return
-      }
-      // GCS failed — fall through to git ONLY if the kill-switch allows.
-      // Default true (backend write perms are pending as of inc-5046); flip
-      // to false via GrowthBook once the backend is confirmed live so new
-      // clients NEVER hit GitHub for the official marketplace.
-      if (
-        !getFeatureValue_CACHED_MAY_BE_STALE(
-          'tengu_plugin_official_mkt_git_fallback',
-          true,
+    // inc-5046 & 2.1.333 #220: serialize concurrent marketplace refreshes on the
+    // same installLocation so two sessions never race or corrupt the cache.
+    const runRefresh = async (): Promise<boolean> => {
+      if (name === OFFICIAL_MARKETPLACE_NAME) {
+        const sha = await fetchOfficialMarketplaceFromGcs(
+          installLocation,
+          getMarketplacesCacheDir(),
+          storageV5,
         )
-      ) {
-        // Throw, don't return — every other failure path in this function
-        // throws, and callers like ManageMarketplaces.tsx:259 increment
-        // updatedCount on any non-throwing return. A silent return would
-        // report "Updated 1 marketplace" when nothing was refreshed.
-        throw new Error(
-          'Official marketplace GCS fetch failed and git fallback is disabled',
+        if (sha !== null) {
+          await updateKnownMarketplacesConfig(fresh => {
+            const n = fresh[name]
+            if (!n) return null
+            fresh[name] = { ...n, lastUpdated: new Date().toISOString() }
+            return fresh
+          }, storageV5)
+          return true
+        }
+        // GCS failed — fall through to git ONLY if the kill-switch allows.
+        // Default true (backend write perms are pending as of inc-5046); flip
+        // to false via GrowthBook once the backend is confirmed live so new
+        // clients NEVER hit GitHub for the official marketplace.
+        if (
+          !getFeatureValue_CACHED_MAY_BE_STALE(
+            'tengu_plugin_official_mkt_git_fallback',
+            true,
+          )
+        ) {
+          throw new Error(
+            'Official marketplace GCS fetch failed and git fallback is disabled',
+          )
+        }
+        logForDebugging(
+          'Official marketplace GCS failed; falling back to git',
+          {
+            level: 'warn',
+          },
         )
       }
-      logForDebugging('Official marketplace GCS failed; falling back to git', {
-        level: 'warn',
-      })
-      // ...falls through to source.source === 'github' branch below
+      return false
+    }
+
+    const handledByGcs = !isLocalMarketplaceSource(source)
+      ? await withMarketplaceCacheLock(installLocation, runRefresh, {
+          onWait: () =>
+            safeCallProgress(
+              onProgress,
+              'This marketplace is already being downloaded. Waiting for that to finish…',
+            ),
+        })
+      : await runRefresh()
+    if (handledByGcs) {
+      return
     }
 
     // Update based on source type

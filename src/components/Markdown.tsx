@@ -29,6 +29,7 @@ import { isScreenReaderModeEnabled } from '../utils/screenReaderGate.js';
 import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js';
 import { countCharInString } from '../utils/stringUtils.js';
 import type { ThemeName } from '../utils/theme.js';
+import { hasMatchingFunctionHook } from '../utils/plugins/functionHooks/state.js';
 import { MarkdownTable } from './MarkdownTable.js';
 
 type Props = {
@@ -659,20 +660,30 @@ function MarkdownBody({
           />,
           'block',
         );
-      } else if (maxProseWidth !== undefined && token.type === 'code') {
+      } else if (
+        token.type === 'code' &&
+        (maxProseWidth !== undefined || hasMatchingFunctionHook('ui.render', { component: 'CodeBlock' }))
+      ) {
         const rendered = formatToken(token, theme, 0, null, null, highlight, promptMode);
         const isLast = index === lastNonSpaceIndex;
         const wrap = isLast ? tailWrap : undefined;
         const hintNode = isLast ? leftoverHintNode() : null;
         const ansi = renderAnsiLeaf(rendered.replace(/\n$/, ''), wrap);
+        // Official 2.1.333 (#299): isolate fenced code blocks as structured
+        // blocks when a mod hooks `CodeBlock` so subsequent blocks after the
+        // code fence never cause the CodeBlock drawing to be lost to scrollback.
         pushStructuredBlock(
           color || hintNode ? (
-            <Text color={color} wrap={wrap}>
-              {ansi}
-              {hintNode}
-            </Text>
+            <Box flexDirection="column" minWidth={0}>
+              <Text color={color} wrap={wrap}>
+                {ansi}
+                {hintNode}
+              </Text>
+            </Box>
           ) : (
-            ansi
+            <Box flexDirection="column" minWidth={0}>
+              {ansi}
+            </Box>
           ),
           'code',
         );

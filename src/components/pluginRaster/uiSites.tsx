@@ -410,12 +410,15 @@ export function PluginAskUserQuestionSite({
   toolName,
   questions,
   metadataSource,
+  toolUseId,
   children,
 }: {
   requestId: string;
   toolName: string;
   questions: readonly unknown[];
   metadataSource?: string;
+  /** Official 2.1.333 (#174): `tool_use_id` included in AskUserQuestion render props. */
+  toolUseId?: string;
   children: ReactNode;
 }): ReactNode {
   useSyncExternalStore(subscribeRenderInvalidation, renderVersion, renderVersion);
@@ -425,8 +428,9 @@ export function PluginAskUserQuestionSite({
       tool: toolName,
       questions,
       ...(metadataSource !== undefined && { metadataSource }),
+      ...(toolUseId !== undefined && { tool_use_id: toolUseId }),
     }),
-    [toolName, questions, metadataSource],
+    [toolName, questions, metadataSource, toolUseId],
   );
   const hasHook = hasMatchingFunctionHook('ui.render', {
     surface: 'terminal',
@@ -574,16 +578,41 @@ export function PluginPromptHintSite({
   );
 }
 
+/**
+ * Official 2.1.332 (#119): compute the `hint` prop handed to a mod's
+ * `PromptHint` hook — leaves out the selected-text hint when the fullscreen
+ * footer has a label on its right (`hasRightFooterLabel`).
+ */
+export function resolvePromptHintWithSelection(options: {
+  isDraft: boolean;
+  isWorking: boolean;
+  selectionHint?: string;
+  isFullscreen?: boolean;
+  hasRightFooterLabel?: boolean;
+}): string {
+  const baseHint = options.isDraft ? '' : options.isWorking ? 'esc to interrupt' : '? for shortcuts';
+  const rawSelection = options.selectionHint?.trim() ?? '';
+  if (rawSelection === '') return baseHint;
+  if (options.isFullscreen && options.hasRightFooterLabel) {
+    return baseHint;
+  }
+  return baseHint !== '' ? `${baseHint} · ${rawSelection}` : rawSelection;
+}
+
 function PluginPromptHintActiveSite({
   isDraft,
   isWorking,
   renderVer,
+  selectionHint,
+  hasRightFooterLabel,
   onSuppressDefaultHint,
   onTail,
 }: {
   isDraft: boolean;
   isWorking: boolean;
   renderVer: number;
+  selectionHint?: string;
+  hasRightFooterLabel?: boolean;
   onSuppressDefaultHint?: (suppress: boolean) => void;
   onTail?: (tail: string) => void;
 }): ReactNode {
@@ -592,7 +621,13 @@ function PluginPromptHintActiveSite({
   const panesViewport = useSyncExternalStore(subscribePanes, getPanesTerminalSize, getPanesTerminalSize);
   const effectiveColumns = panesViewport?.conversationColumns ?? columns;
   const effectiveRows = panesViewport?.rows ?? rows;
-  const defaultHint = isDraft ? '' : isWorking ? 'esc to interrupt' : '? for shortcuts';
+  const defaultHint = resolvePromptHintWithSelection({
+    isDraft,
+    isWorking,
+    selectionHint,
+    isFullscreen,
+    hasRightFooterLabel,
+  });
   const [settled, setSettled] = useState<SettledPromptHint | undefined>(undefined);
   const [wasStoodIn, setWasStoodIn] = useState(false);
   const evalKey = `${effectiveColumns}\0${effectiveRows}\0${String(isFullscreen)}\0${isDraft ? '1' : '0'}\0${isWorking ? '1' : '0'}\0${renderVer}\0${defaultHint}`;
@@ -959,6 +994,284 @@ export function PluginUserMessageSite({
       ) : (
         engine
       )}
+    </Box>
+  );
+}
+
+/**
+ * Official 2.1.333 (#174): `Ask` render site — allows a mod to draw above a
+ * tool's permission prompt to explain the tool call.
+ */
+export function PluginAskSite({
+  tool,
+  input,
+  toolUseId,
+  reason,
+}: {
+  tool: string;
+  input: unknown;
+  toolUseId: string;
+  reason?: string;
+}): ReactNode {
+  const { columns, rows } = useTerminalSize();
+  const isFullscreen = isFullscreenEnvEnabled();
+  const props = useMemo(
+    () => ({
+      tool,
+      input,
+      tool_use_id: toolUseId,
+      ...(reason !== undefined ? { reason } : {}),
+    }),
+    [tool, input, toolUseId, reason],
+  );
+  const hasHook = hasMatchingFunctionHook('ui.render', {
+    surface: 'terminal',
+    component: 'Ask',
+    props,
+  });
+  const renderInput = useMemo(
+    () => ({
+      surface: 'terminal',
+      component: 'Ask',
+      requestId: `ask:${toolUseId}`,
+      viewport: { columns, rows, isFullscreen },
+      props,
+    }),
+    [toolUseId, columns, rows, isFullscreen, props],
+  );
+  const { drawn } = useRenderDrawing(
+    hasHook ? renderInput : null,
+    `ask\0${toolUseId}\0${tool}\0${String(columns)}\0${String(rows)}\0${String(isFullscreen)}`,
+  );
+  if (!hasHook || !hasPluginDrawing(drawn)) return null;
+  const owner = extractDrawnPlugin(drawn, 'Ask', `ask:${toolUseId}`) ?? (getLastUiRenderPlugin() || '');
+  return <DrawingNode node={drawn} plugin={owner} requestId={`ask:${toolUseId}`} index={0} component="Ask" />;
+}
+
+/**
+ * Official 2.1.333 (#163): `CommandRow` render site — lets mods draw a
+ * command's slash menu label.
+ */
+export function PluginCommandRowSite({
+  command,
+  children,
+}: {
+  command: { name: string; description?: string; source?: string };
+  children: ReactNode;
+}): ReactNode {
+  const { columns, rows } = useTerminalSize();
+  const isFullscreen = isFullscreenEnvEnabled();
+  const hasHook = hasMatchingFunctionHook('ui.render', {
+    surface: 'terminal',
+    component: 'CommandRow',
+    props: command,
+  });
+  const renderInput = useMemo(
+    () => ({
+      surface: 'terminal',
+      component: 'CommandRow',
+      requestId: `command-row:${command.name}`,
+      viewport: { columns, rows, isFullscreen },
+      props: command,
+    }),
+    [command, columns, rows, isFullscreen],
+  );
+  const { drawn } = useRenderDrawing(
+    hasHook ? renderInput : null,
+    `command-row\0${command.name}\0${command.description ?? ''}\0${String(columns)}`,
+  );
+  if (!hasHook || !hasPluginDrawing(drawn)) return children;
+  const owner =
+    extractDrawnPlugin(drawn, 'CommandRow', `command-row:${command.name}`) ?? (getLastUiRenderPlugin() || '');
+  return (
+    <DrawingNode
+      node={drawn}
+      plugin={owner}
+      requestId={`command-row:${command.name}`}
+      index={0}
+      engine={children}
+      component="CommandRow"
+    />
+  );
+}
+
+/**
+ * Official 2.1.333 (#185): `Placeholder` render site — lets a mod set the
+ * empty prompt's dim example line.
+ */
+export function sanitizePlaceholderLine(raw: string): string {
+  return raw
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/[^\t\x20-\x7e\u00a0-\uffff]/g, '')
+    .trim();
+}
+
+export function PluginPlaceholderSite({
+  sessionId,
+  defaultText,
+  onPlaceholder,
+}: {
+  sessionId: string;
+  defaultText: string | null;
+  onPlaceholder?: (text: string | null) => void;
+}): ReactNode {
+  const { columns, rows } = useTerminalSize();
+  const isFullscreen = isFullscreenEnvEnabled();
+  const props = useMemo(
+    () => ({
+      text: null as string | null,
+      sessionId,
+    }),
+    [sessionId],
+  );
+  const hasHook = hasMatchingFunctionHook('ui.render', {
+    surface: 'terminal',
+    component: 'Placeholder',
+    props,
+  });
+  const renderInput = useMemo(
+    () => ({
+      surface: 'terminal',
+      component: 'Placeholder',
+      requestId: `placeholder:${sessionId}`,
+      viewport: { columns, rows, isFullscreen },
+      props,
+    }),
+    [sessionId, columns, rows, isFullscreen, props],
+  );
+  const { drawn } = useRenderDrawing(hasHook ? renderInput : null, `placeholder\0${sessionId}\0${String(columns)}`);
+  const resolved = useMemo(() => {
+    if (!hasHook || drawn === undefined) return defaultText;
+    const ep = enginePropsFromDrawn(drawn);
+    if (ep && 'text' in ep) {
+      if (ep.text === null) return defaultText;
+      if (typeof ep.text === 'string') return sanitizePlaceholderLine(ep.text);
+    }
+    return defaultText;
+  }, [hasHook, drawn, defaultText]);
+  useEffect(() => {
+    onPlaceholder?.(resolved);
+  }, [onPlaceholder, resolved]);
+  return null;
+}
+
+/**
+ * Official 2.1.333 (#166): drawing for named rows appended via
+ * `$.session.append({ name, data, content? })` — terminal raises `ui.render`
+ * at the row's `name` and shows one dim line of its text where no mod draws it.
+ */
+export function PluginNamedRowSite({
+  row,
+}: {
+  row: { uuid: string; name: string; text: string; data?: unknown };
+}): ReactNode {
+  const { columns, rows } = useTerminalSize();
+  const isFullscreen = isFullscreenEnvEnabled();
+  const props = useMemo(
+    () => ({
+      name: row.name,
+      text: row.text,
+      ...(row.data !== undefined ? { data: row.data } : {}),
+    }),
+    [row.name, row.text, row.data],
+  );
+  const hasHook = hasMatchingFunctionHook('ui.render', {
+    surface: 'terminal',
+    component: row.name,
+    props,
+  });
+  const renderInput = useMemo(
+    () => ({
+      surface: 'terminal',
+      component: row.name,
+      requestId: `named-row:${row.uuid}`,
+      viewport: { columns, rows, isFullscreen },
+      props,
+    }),
+    [row.name, row.uuid, columns, rows, isFullscreen, props],
+  );
+  const { drawn } = useRenderDrawing(
+    hasHook ? renderInput : null,
+    `named-row\0${row.uuid}\0${row.name}\0${row.text}\0${String(columns)}`,
+  );
+  if (hasHook && hasPluginDrawing(drawn)) {
+    const owner = extractDrawnPlugin(drawn, row.name, `named-row:${row.uuid}`) ?? (getLastUiRenderPlugin() || '');
+    return (
+      <DrawingNode node={drawn} plugin={owner} requestId={`named-row:${row.uuid}`} index={0} component={row.name} />
+    );
+  }
+  const singleLine = row.text.replace(/[\r\n]+/g, ' ').trim();
+  if (singleLine === '') return null;
+  return (
+    <Text dimColor wrap="truncate">
+      {singleLine}
+    </Text>
+  );
+}
+
+/**
+ * Official 2.1.333 (#299): `CodeBlock` render site — wraps fenced code blocks
+ * in a stable flex-column host with `minWidth={0}` so a mod's `CodeBlock`
+ * drawing is never lost to scrollback (or hides a sent prompt) when a reply
+ * has more blocks after the code fence.
+ */
+export function PluginCodeBlockSite({
+  requestId,
+  code,
+  language,
+  children,
+}: {
+  requestId: string;
+  code: string;
+  language?: string;
+  children: ReactNode;
+}): ReactNode {
+  const { columns, rows } = useTerminalSize();
+  const isFullscreen = isFullscreenEnvEnabled();
+  const props = useMemo(
+    () => ({
+      code,
+      ...(language !== undefined ? { language } : {}),
+    }),
+    [code, language],
+  );
+  const hasHook = hasMatchingFunctionHook('ui.render', {
+    surface: 'terminal',
+    component: 'CodeBlock',
+    props,
+  });
+  const renderInput = useMemo(
+    () => ({
+      surface: 'terminal',
+      component: 'CodeBlock',
+      requestId,
+      viewport: { columns, rows, isFullscreen },
+      props,
+    }),
+    [requestId, columns, rows, isFullscreen, props],
+  );
+  const { drawn } = useRenderDrawing(
+    hasHook ? renderInput : null,
+    `code-block\0${requestId}\0${language ?? ''}\0${String(code.length)}\0${String(columns)}`,
+  );
+  if (!hasHook || !hasPluginDrawing(drawn)) {
+    return (
+      <Box flexDirection="column" minWidth={0}>
+        {children}
+      </Box>
+    );
+  }
+  const owner = extractDrawnPlugin(drawn, 'CodeBlock', requestId) ?? (getLastUiRenderPlugin() || '');
+  return (
+    <Box flexDirection="column" minWidth={0}>
+      <DrawingNode
+        node={drawn}
+        plugin={owner}
+        requestId={requestId}
+        index={0}
+        engine={children}
+        component="CodeBlock"
+      />
     </Box>
   );
 }

@@ -86,6 +86,13 @@ export type ReconcileOptions = {
   /** Skip a declared marketplace. Used by zip-cache mode for unsupported source types. */
   skip?: (name: string, source: MarketplaceSource) => boolean
   onProgress?: (event: ReconcileProgressEvent) => void
+  /**
+   * Official 2.1.333 (#267): in cloud sessions, suppress fetch-failure warnings
+   * for a marketplace when no enabled plugin from that marketplace is missing.
+   */
+  suppressFailureWarningWhenNoEnabledPluginMissing?: boolean
+  /** Injectable test seam for checking whether an enabled plugin from `marketplaceName` is missing. */
+  hasMissingEnabledPlugin?: (marketplaceName: string) => boolean
 }
 
 export type ReconcileProgressEvent =
@@ -103,8 +110,59 @@ export type ReconcileResult = {
   installed: string[]
   updated: string[]
   failed: Array<{ name: string; error: string }>
+  suppressedFailures?: Array<{ name: string; error: string }>
   upToDate: string[]
   skipped: string[]
+}
+
+/**
+ * Official 2.1.333 (#267): determine whether any plugin enabled in settings
+ * from `marketplaceName` is missing from the installed plugins registry.
+ */
+export function hasMissingEnabledPluginFromMarketplace(
+  marketplaceName: string,
+  enabledPlugins: Record<string, unknown> | undefined,
+  installedPluginIds: ReadonlySet<string>,
+): boolean {
+  if (!enabledPlugins) return false
+  const targetLower = marketplaceName.toLowerCase()
+  for (const [pluginId, value] of Object.entries(enabledPlugins)) {
+    const isEnabled = value === true || Array.isArray(value)
+    if (!isEnabled) continue
+    const atIdx = pluginId.lastIndexOf('@')
+    if (atIdx < 0) continue
+    const mkt = pluginId.slice(atIdx + 1).toLowerCase()
+    if (mkt !== targetLower) continue
+    if (!installedPluginIds.has(pluginId)) {
+      return true
+    }
+  }
+  return false
+}
+
+function defaultHasMissingEnabledPlugin(marketplaceName: string): boolean {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getSettings_DEPRECATED } =
+      require('../settings/settings.js') as typeof import('../settings/settings.js')
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { loadInstalledPluginsFromDisk } =
+      require('./installedPluginsManager.js') as typeof import('./installedPluginsManager.js')
+    const enabled = getSettings_DEPRECATED().enabledPlugins
+    const installed = loadInstalledPluginsFromDisk()
+    const installedIds = new Set(
+      Object.entries(installed.plugins)
+        .filter(([, entries]) => entries.length > 0)
+        .map(([id]) => id),
+    )
+    return hasMissingEnabledPluginFromMarketplace(
+      marketplaceName,
+      enabled,
+      installedIds,
+    )
+  } catch {
+    return true
+  }
 }
 
 /**
@@ -197,6 +255,12 @@ export async function reconcileMarketplaces(
   const installed: string[] = []
   const updated: string[] = []
   const failed: ReconcileResult['failed'] = []
+  const suppressedFailures: Array<{ name: string; error: string }> = []
+  const suppressWhenNotMissing =
+    opts?.suppressFailureWarningWhenNoEnabledPluginMissing ??
+    Boolean(process.env.CLAUDE_CODE_REMOTE)
+  const checkMissing =
+    opts?.hasMissingEnabledPlugin ?? defaultHasMissingEnabledPlugin
 
   for (let i = 0; i < toProcess.length; i++) {
     const { name, source, action } = toProcess[i]!
@@ -224,13 +288,27 @@ export async function reconcileMarketplaces(
       })
     } catch (e) {
       const error = errorMessage(e)
+      if (suppressWhenNotMissing && !checkMissing(name)) {
+        suppressedFailures.push({ name, error })
+        logForDebugging(
+          `[reconcile] Marketplace '${name}' could not be fetched (${error}), but no enabled plugin from it is missing — suppressing warning`,
+        )
+        continue
+      }
       failed.push({ name, error })
       opts?.onProgress?.({ type: 'failed', name, error })
       logError(e)
     }
   }
 
-  return { installed, updated, failed, upToDate: diff.upToDate, skipped }
+  return {
+    installed,
+    updated,
+    failed,
+    ...(suppressedFailures.length > 0 && { suppressedFailures }),
+    upToDate: diff.upToDate,
+    skipped,
+  }
 }
 
 /**

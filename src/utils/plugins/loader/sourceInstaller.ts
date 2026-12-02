@@ -974,113 +974,124 @@ export async function cachePlugin(
     throw error
   }
 
-  const manifestPath = join(tempPath, '.claude-plugin', 'plugin.json')
-  const legacyManifestPath = join(tempPath, 'plugin.json')
   let manifest: PluginManifest
+  let finalPath: string
+  try {
+    // Download step already ran inside outer try — keep manifest validation and
+    // rename under the same temp_* cleanup guard (Official 2.1.332 #43).
+    const manifestPath = join(tempPath, '.claude-plugin', 'plugin.json')
+    const legacyManifestPath = join(tempPath, 'plugin.json')
 
-  if (await pathExists(manifestPath)) {
-    try {
-      const content = await readFile(manifestPath, { encoding: 'utf-8' })
-      const parsed = jsonParse(stripBOM(content))
-      const result = parsePluginManifestLenient(parsed)
+    if (await pathExists(manifestPath)) {
+      try {
+        const content = await readFile(manifestPath, { encoding: 'utf-8' })
+        const parsed = jsonParse(stripBOM(content))
+        const result = parsePluginManifestLenient(parsed)
 
-      if (result.ok) {
-        manifest = result.manifest
-      } else {
-        // Manifest exists but is invalid - throw error
-        const errors = result.errors.join(', ')
+        if (result.ok) {
+          manifest = result.manifest
+        } else {
+          const errors = result.errors.join(', ')
 
-        logForDebugging(`Invalid manifest at ${manifestPath}: ${errors}`, {
+          logForDebugging(`Invalid manifest at ${manifestPath}: ${errors}`, {
+            level: 'error',
+          })
+
+          throw new Error(
+            `Plugin has an invalid manifest file at ${manifestPath}. Validation errors: ${errors}`,
+          )
+        }
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message.includes('invalid manifest file')
+        ) {
+          throw error
+        }
+
+        const errorMsg = errorMessage(error)
+        logForDebugging(
+          `Failed to parse manifest at ${manifestPath}: ${errorMsg}`,
+          {
+            level: 'error',
+          },
+        )
+
+        throw new Error(
+          `Plugin has a corrupt manifest file at ${manifestPath}. JSON parse error: ${errorMsg}`,
+        )
+      }
+    } else if (await pathExists(legacyManifestPath)) {
+      try {
+        const content = await readFile(legacyManifestPath, {
+          encoding: 'utf-8',
+        })
+        const parsed = jsonParse(stripBOM(content))
+        const result = parsePluginManifestLenient(parsed)
+
+        if (result.ok) {
+          manifest = result.manifest
+        } else {
+          const errors = result.errors.join(', ')
+
+          logForDebugging(
+            `Invalid legacy manifest at ${legacyManifestPath}: ${errors}`,
+            { level: 'error' },
+          )
+
+          throw new Error(
+            `Plugin has an invalid manifest file at ${legacyManifestPath}. Validation errors: ${errors}`,
+          )
+        }
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message.includes('invalid manifest file')
+        ) {
+          throw error
+        }
+
+        const errorMsg = errorMessage(error)
+        logForDebugging(
+          `Failed to parse legacy manifest at ${legacyManifestPath}: ${errorMsg}`,
+          {
+            level: 'error',
+          },
+        )
+
+        throw new Error(
+          `Plugin has a corrupt manifest file at ${legacyManifestPath}. JSON parse error: ${errorMsg}`,
+        )
+      }
+    } else {
+      manifest = options?.manifest || {
+        name: tempName,
+        description: `Plugin cached from ${typeof source === 'string' ? source : source.source}`,
+      }
+    }
+
+    const finalName = manifest.name.replace(/[^a-zA-Z0-9-_]/g, '-')
+    finalPath = join(cachePath, finalName)
+
+    if (await pathExists(finalPath)) {
+      logForDebugging(`Removing old cached version at ${finalPath}`)
+      await rm(finalPath, { recursive: true, force: true })
+    }
+
+    await rename(tempPath, finalPath)
+  } catch (error) {
+    if (shouldCleanup && (await pathExists(tempPath))) {
+      logForDebugging(`Cleaning up failed installation at ${tempPath}`)
+      try {
+        await rm(tempPath, { recursive: true, force: true })
+      } catch (cleanupError) {
+        logForDebugging(`Failed to clean up installation: ${cleanupError}`, {
           level: 'error',
         })
-
-        throw new Error(
-          `Plugin has an invalid manifest file at ${manifestPath}. Validation errors: ${errors}`,
-        )
       }
-    } catch (error) {
-      // Check if this is a validation error we just threw
-      if (
-        error instanceof Error &&
-        error.message.includes('invalid manifest file')
-      ) {
-        throw error
-      }
-
-      // JSON parse error
-      const errorMsg = errorMessage(error)
-      logForDebugging(
-        `Failed to parse manifest at ${manifestPath}: ${errorMsg}`,
-        {
-          level: 'error',
-        },
-      )
-
-      throw new Error(
-        `Plugin has a corrupt manifest file at ${manifestPath}. JSON parse error: ${errorMsg}`,
-      )
     }
-  } else if (await pathExists(legacyManifestPath)) {
-    try {
-      const content = await readFile(legacyManifestPath, {
-        encoding: 'utf-8',
-      })
-      const parsed = jsonParse(stripBOM(content))
-      const result = parsePluginManifestLenient(parsed)
-
-      if (result.ok) {
-        manifest = result.manifest
-      } else {
-        // Manifest exists but is invalid - throw error
-        const errors = result.errors.join(', ')
-
-        logForDebugging(
-          `Invalid legacy manifest at ${legacyManifestPath}: ${errors}`,
-          { level: 'error' },
-        )
-
-        throw new Error(
-          `Plugin has an invalid manifest file at ${legacyManifestPath}. Validation errors: ${errors}`,
-        )
-      }
-    } catch (error) {
-      // Check if this is a validation error we just threw
-      if (
-        error instanceof Error &&
-        error.message.includes('invalid manifest file')
-      ) {
-        throw error
-      }
-
-      // JSON parse error
-      const errorMsg = errorMessage(error)
-      logForDebugging(
-        `Failed to parse legacy manifest at ${legacyManifestPath}: ${errorMsg}`,
-        {
-          level: 'error',
-        },
-      )
-
-      throw new Error(
-        `Plugin has a corrupt manifest file at ${legacyManifestPath}. JSON parse error: ${errorMsg}`,
-      )
-    }
-  } else {
-    manifest = options?.manifest || {
-      name: tempName,
-      description: `Plugin cached from ${typeof source === 'string' ? source : source.source}`,
-    }
+    throw error
   }
-
-  const finalName = manifest.name.replace(/[^a-zA-Z0-9-_]/g, '-')
-  const finalPath = join(cachePath, finalName)
-
-  if (await pathExists(finalPath)) {
-    logForDebugging(`Removing old cached version at ${finalPath}`)
-    await rm(finalPath, { recursive: true, force: true })
-  }
-
-  await rename(tempPath, finalPath)
 
   logForDebugging(`Successfully cached plugin ${manifest.name} to ${finalPath}`)
 

@@ -652,6 +652,12 @@ const PluginManifestMetadataSchema = lazySchema(() =>
       .describe(
         'Plugins that must be enabled for this plugin to function. Bare names (no "@marketplace") are resolved against the declaring plugin\'s own marketplace.',
       ),
+    optionalDependencies: z
+      .array(DependencyRefSchema())
+      .optional()
+      .describe(
+        'Plugins that enhance this plugin when available. All available optional dependencies are installed without blocking if one cannot be resolved.',
+      ),
     metadata: z
       .preprocess(
         value =>

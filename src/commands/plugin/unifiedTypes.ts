@@ -2,7 +2,11 @@ import type {
   ConfigScope,
   MCPServerConnection,
 } from '../../services/mcp/types.js'
-import type { LoadedPlugin, PluginError } from '../../types/plugin.js'
+import type {
+  BuiltinPluginCategory,
+  LoadedPlugin,
+  PluginError,
+} from '../../types/plugin.js'
 
 import type { PersistablePluginScope } from '../../utils/plugins/pluginIdentifier.js'
 
@@ -36,6 +40,12 @@ export type UnifiedInstalledItem =
       pendingEnable?: boolean // UI：等待启用完成
       pendingUpdate?: boolean // UI：等待更新完成
       pendingToggle?: 'will-enable' | 'will-disable' // 用户已选、尚未落盘的启用切换
+      /** Official 2.1.333 (#158): Built-in tab plain name, summary, group, and org lock */
+      displayName?: string
+      summary?: string
+      builtinCategory?: BuiltinPluginCategory
+      builtinGroupLabel?: string
+      orgLock?: 'on' | 'off'
     }
   | {
       type: 'failed-plugin' // 未能加载的插件占位行

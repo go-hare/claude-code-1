@@ -271,6 +271,9 @@ export function registerTipsBuiltinPlugin(): void {
   }
   registerBuiltinPlugin({
     name: TIPS_PLUGIN_NAME,
+    displayName: 'Spinner tips',
+    summary: 'The tip line under the spinner',
+    category: 'interface',
     description: TIPS_PLUGIN_DESCRIPTION,
     // gold uS omits defaultEnabled → PZ ?? true
     isAvailable: isTipsPluginAvailable,

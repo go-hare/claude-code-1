@@ -19,6 +19,7 @@ import sample from 'lodash-es/sample.js';
 import { formatDuration, formatNumber } from '../utils/format.js';
 import type { Theme } from 'src/utils/theme.js';
 import { activityManager } from '../utils/activityManager.js';
+import { isSpinnerTipsBuiltinEnabled } from '../plugins/builtinPlugins.js';
 import { getSpinnerVerbs } from '../constants/spinnerVerbs.js';
 import { MessageResponse } from './MessageResponse.js';
 import { TaskListV2 } from './TaskListV2.js';
@@ -602,13 +603,22 @@ function SpinnerWithVerbInner({
 
   // densable ohe: excludeDefault plus a tips file or tips list keeps the custom tip.
   // Official 2.1.326 #350: removed the 30-minute `/clear` spinner tip.
+  // Official 2.1.333 #333/#334: shipped spinner tips require the Spinner tips
+  // built-in plugin (`cc-plugin-tips`) running; `spinnerTipsOverride` tips still show.
   const tipsOverride = settings.spinnerTipsOverride;
-  const customTipsActive =
-    tipsOverride?.excludeDefault === true && (Boolean(tipsOverride.tipsFile) || (tipsOverride.tips?.length ?? 0) > 0);
-  const tipsEnabled = settings.spinnerTipsEnabled !== false;
+  const hasTipsOverride = Boolean(tipsOverride?.tipsFile) || (tipsOverride?.tips?.length ?? 0) > 0;
+  const customTipsActive = tipsOverride?.excludeDefault === true && hasTipsOverride;
+  const tipsBuiltinEnabled = isSpinnerTipsBuiltinEnabled();
+  const tipsEnabled = settings.spinnerTipsEnabled !== false && tipsBuiltinEnabled;
   const showBtwTip = isMainSession && tipsEnabled && elapsedSnapshot > 30_000 && !getGlobalConfig().btwUseCount;
 
-  const effectiveTip = customTipsActive ? spinnerTip : showBtwTip && !nextTask ? BTW_SPINNER_TIP : spinnerTip;
+  const effectiveTip = customTipsActive
+    ? spinnerTip
+    : !tipsBuiltinEnabled && !hasTipsOverride
+      ? undefined
+      : showBtwTip && !nextTask
+        ? BTW_SPINNER_TIP
+        : spinnerTip;
   const tipLabel = resolveSpinnerTipLabel(effectiveTip, spinnerTip, spinnerTipLabel);
 
   // Budget text (ant-only) — shown above the tip line

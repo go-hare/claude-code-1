@@ -1931,6 +1931,8 @@ var Co = e => e.toLowerCase().replace(/\.$/, '')
 var dt = 16
 var ut = 2
 var kn = e => (e <= ut ? 0 : Math.min(dt, 2 ** (e - ut - 1)))
+var YskOwnLinesFlag = 'tengu_ysk_own_lines'
+var YskOfferedMax = 20
 function os(on) {
   let t = new Map(),
     o = new Set(),
@@ -1940,7 +1942,8 @@ function os(on) {
     a = new Set(),
     l = { clearing: new Map(), confirmed: new Set() },
     u = new Set(),
-    w = new Set()
+    w = new Set(),
+    me = new Map()
   on('prompt.submit', async (s, f, x) => {
     let O = f.origin.kind
     if (Po(O)) {
@@ -2071,9 +2074,14 @@ function os(on) {
             tag: void 0,
           }
         let { tag: M } = T,
-          F = Co(T.line)
-        if ([...E, ...S].some(xt => Co(xt) === F))
+          F = Co(T.line),
+          X = [...(me.get(p) ?? []).filter(xt => Co(xt) !== F), T.line].slice(
+            -YskOfferedMax,
+          )
+        if ([...E, ...S].some(xt => Co(xt) === F)) {
+          me.set(p, X)
           return { outcome: 'deduped', tag: M }
+        }
         let j = C(await s.store.get('sessions'), p)?.askedTurn
         if (!Zr(j, f.turnId, a.has(p))) return { outcome: 'stale', tag: M }
         await s.store.set('seen', [...E, T.line].slice(-$t))
@@ -2087,6 +2095,7 @@ function os(on) {
             shownAt: Date.now(),
           },
         })
+        me.set(p, X)
         Ro(i, p)
         s.ui.invalidate('ui.render')
         return { outcome: 'shown', tag: M }
@@ -2095,12 +2104,25 @@ function os(on) {
         await B({ askedTurn: f.turnId })
         let A = await d(),
           E = H(await s.store.get('known')),
-          S = await Gt(s.env.get('CLAUDE_CODE_YOU_SHOULD_KNOW_DEBUG')),
+          W = me.get(p) ?? [],
+          y = new Set(E.map(Co)),
+          K = !0
+        try {
+          K = (await s.flag.value(YskOwnLinesFlag, !0)) !== !1
+        } catch {}
+        let S = await Gt(s.env.get('CLAUDE_CODE_YOU_SHOULD_KNOW_DEBUG')),
           T = Date.now(),
           M = null,
           F
         try {
-          let j = await s.model.fork({ prompt: dn(A, E) })
+          let j = await s.model.fork({
+            prompt: K
+              ? dn(
+                  W,
+                  W.filter(X => y.has(Co(X))),
+                )
+              : dn(A, E),
+          })
           M = Mt(j)
           F = j.isAnswered
             ? await oe(j.text, A, E)
@@ -2526,6 +2548,7 @@ function os(on) {
       pe(g, { log: d => s.telemetry.log(d), mark: d => s.telemetry.mark(d) })
     a.add(f.sessionId)
     w.delete(f.sessionId)
+    me.delete(f.sessionId)
     try {
       let g = await s.store.get('sessions'),
         d = C(g, f.sessionId),

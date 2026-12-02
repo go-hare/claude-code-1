@@ -523,6 +523,24 @@ async function executeAgentCall(
   void _deprecatedSpawnMode;
   void team_name;
 
+  // Official 2.1.333 (#300): when an explicit `cwd` is supplied (e.g. via a
+  // mod's `$.agent.spawn`), verify it exists and is a directory or refuse with
+  // a clear reason rather than silently ignoring it.
+  if (cwd !== undefined) {
+    const { statSync } = await import('fs');
+    const resolvedSpawnCwd = isAbsolute(cwd) ? cwd : resolve(getEffectiveCwd(), cwd);
+    let isDir = false;
+    try {
+      isDir = statSync(resolvedSpawnCwd).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) {
+      throw new Error(`Agent spawn refused: cwd "${cwd}" does not exist or is not a directory`);
+    }
+    cwd = resolvedSpawnCwd;
+  }
+
   // Get app state for permission mode and agent filtering
   const appState = toolUseContext.getAppState();
   // densable 2.1.214: refuse Agent/fork launch after EndConversation

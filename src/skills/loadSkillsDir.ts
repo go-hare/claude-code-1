@@ -42,6 +42,11 @@ import {
   shouldHardenSkillBody,
 } from './syncedSkillsHarden.js'
 import { isValidSkillName, recordNameNotShown } from '../utils/sanitization.js'
+import {
+  COMPUTER_USE_RESERVED_SKILL_NAME,
+  isReservedBundledSkillName,
+  recordReservedSkillStartupNotice,
+} from '../utils/plugins/pluginReservedName.js'
 import { filterCompilableIgnorePatterns } from '../utils/ignorePatterns.js'
 import {
   EFFORT_LEVELS,
@@ -746,7 +751,7 @@ export function createSkillCommand({
  * Loads skills from a /skills/ directory path.
  * Only supports directory format: skill-name/SKILL.md
  */
-async function loadSkillsFromSkillsDir(
+export async function loadSkillsFromSkillsDir(
   basePath: string,
   source: SettingSource,
   loadedFrom: 'skills' | 'syncedSkills' = 'skills',
@@ -819,6 +824,14 @@ async function loadSkillsFromSkillsDir(
         const skillName = entry.name
         if (!isValidSkillName(skillName)) {
           recordNameNotShown(skillName, 'is not offered')
+          return null
+        }
+        if (isReservedBundledSkillName(skillName)) {
+          const notice = recordReservedSkillStartupNotice(
+            skillName,
+            COMPUTER_USE_RESERVED_SKILL_NAME,
+          )
+          logForDebugging(notice, { level: 'warn' })
           return null
         }
         const parsed = parseSkillFrontmatterFields(
@@ -1014,6 +1027,14 @@ async function loadSkillsFromCommandsDir(
 
         if (!isValidSkillName(cmdName)) {
           recordNameNotShown(cmdName, 'is not offered')
+          continue
+        }
+        if (isReservedBundledSkillName(cmdName)) {
+          const notice = recordReservedSkillStartupNotice(
+            cmdName,
+            COMPUTER_USE_RESERVED_SKILL_NAME,
+          )
+          logForDebugging(notice, { level: 'warn' })
           continue
         }
 

@@ -22,8 +22,8 @@ describe('densable 2.1.283 /plugin close auto-reload (Ll)', () => {
   })
 })
 
-describe('densable 2.1.283 plugin cache-miss guidance', () => {
-  test('plugin-cache-miss points at /plugin', () => {
+describe('densable 2.1.283 / 2.1.332 (#49) plugin cache-miss guidance', () => {
+  test('plugin-cache-miss points at /reload-plugins (updated in 2.1.332 #49)', () => {
     expect(
       getErrorGuidance({
         type: 'plugin-cache-miss',
@@ -31,7 +31,7 @@ describe('densable 2.1.283 plugin cache-miss guidance', () => {
         plugin: 'demo',
         installPath: '/tmp/p',
       }),
-    ).toBe('Run /plugin to refresh the plugin cache')
+    ).toBe('Run /reload-plugins to refresh the plugin cache')
   })
 
   test('marketplace-load-failed cache-miss uses /reload-plugins', () => {

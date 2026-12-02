@@ -76,6 +76,25 @@ const PLUGIN_MANIFEST = join('.claude-plugin', 'plugin.json')
 const WATCH_SKIP_NAMES = ['node_modules', '.git']
 const WATCH_TYPES_DIR = join('.claude-plugin', 'types')
 
+/** Official 2.1.333 (#234 / Lun + EZe + .json): code and JSON extensions watched for `--plugin-dir` mods. */
+const MOD_WATCHED_EXTENSIONS = [
+  '.ts',
+  '.tsx',
+  '.jsx',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.mts',
+  '.cts',
+  '.wasm',
+  '.json',
+] as const
+
+export function isModWatchedCodeOrJsonFile(filePath: string): boolean {
+  const lower = filePath.toLowerCase()
+  return MOD_WATCHED_EXTENSIONS.some(ext => lower.endsWith(ext))
+}
+
 /** densable FA — `child` is under `root`. */
 function leftoverPathInside(root: string, child: string): boolean {
   const rel = relative(root, child)
@@ -98,15 +117,21 @@ function leftoverWatchSkipName(
 }
 
 /**
- * densable YHr(folder, o6(), ()=>!1) — ignore node_modules/.git ancestors,
- * `.claude-plugin/types`, and KHr names. Gold `r` is always false so KHr wins.
+ * densable YHr / Ljo (2.1.333 #234) — ignore node_modules/.git ancestors,
+ * `.claude-plugin/types`, KHr names, and regular files that are neither
+ * mod code (`.ts`/`.tsx`/`.js`/`.jsx`/`.mjs`/`.cjs`/`.mts`/`.cts`/`.wasm`)
+ * nor `.json`, preventing high polling CPU when a `--plugin-dir` mod folder
+ * contains many build artifacts.
  */
-function leftoverModsWatchIgnored(
+export function leftoverModsWatchIgnored(
   folder: string,
   logPath: string | undefined,
-): (watched: string) => boolean {
+): (watched: string, stats?: { isFile(): boolean }) => boolean {
   const typesRoot = join(folder, WATCH_TYPES_DIR)
-  return (watched: string) => {
+  return (watched: string, stats?: { isFile(): boolean }) => {
+    if (stats?.isFile() === true && !isModWatchedCodeOrJsonFile(watched)) {
+      return true
+    }
     const resolved = resolve(watched)
     const rel = leftoverPathInside(folder, resolved)
       ? relative(folder, resolved)

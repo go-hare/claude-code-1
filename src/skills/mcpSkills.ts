@@ -159,30 +159,37 @@ async function fetchMcpSkillsForClientImpl(
         const { frontmatter, content: markdownContent } =
           parseFrontmatter(sanitizedContent)
 
-        // Derive a skill name from the resource URI. Strip the skill://
-        // prefix and use the remainder, prefixed with the MCP server name
-        // so it is unique across servers.
+        // Official 2.1.332 (#1): MCP skills show as `server:skill` in the `/` menu
+        // while other skills keep their names. Keep the canonical `mcp__server__skill`
+        // name for legacy `skill://` resource compatibility while surfacing `server:skill`
+        // via `displayName` (`userFacingName()`) and `aliases` so `/` menu and `/server:skill`
+        // dispatch use `server:skill`.
         const rawName = resource.uri.slice(SKILL_URI_PREFIX.length)
-        const skillName =
-          'mcp__' + normalizeNameForMCP(client.name) + '__' + rawName
+        const normalizedServer = normalizeNameForMCP(client.name)
+        const colonDisplayName = `${normalizedServer}:${rawName}`
+        const skillName = `mcp__${normalizedServer}__${rawName}`
 
         const parsed = parseSkillFrontmatterFields(
           frontmatter,
           markdownContent,
-          skillName,
+          colonDisplayName,
         )
 
-        commands.push(
-          createSkillCommand({
-            ...parsed,
-            skillName,
-            markdownContent,
-            source: 'mcp',
-            loadedFrom: 'mcp',
-            baseDir: undefined,
-            paths: undefined,
-          }),
-        )
+        const cmd = createSkillCommand({
+          ...parsed,
+          skillName,
+          displayName: colonDisplayName,
+          markdownContent,
+          source: 'mcp',
+          loadedFrom: 'mcp',
+          baseDir: undefined,
+          paths: undefined,
+        })
+        const existingAliases = cmd.aliases ?? []
+        if (!existingAliases.includes(colonDisplayName)) {
+          cmd.aliases = [...existingAliases, colonDisplayName]
+        }
+        commands.push(cmd)
       } catch (error) {
         logMCPError(
           client.name,
@@ -257,5 +264,16 @@ Object.defineProperty(fetchMcpSkillsForClientFn, 'cache', {
  * concurrent hosts never share or evict each other's skill caches.
  * Callers invalidate via `.cache.delete(name)`.
  */
+/**
+ * Official 2.1.332 (#1): format an MCP server skill name as `server:skill`
+ * for the `/` slash menu (other skills keep their names).
+ */
+export function formatMcpSkillMenuName(
+  serverName: string,
+  skillName: string,
+): string {
+  return `${normalizeNameForMCP(serverName)}:${skillName}`
+}
+
 export const fetchMcpSkillsForClient: FetchMcpSkillsFn =
   fetchMcpSkillsForClientFn as unknown as FetchMcpSkillsFn

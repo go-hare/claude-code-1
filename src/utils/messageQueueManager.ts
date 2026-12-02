@@ -149,10 +149,25 @@ export function setQueueRecordHookRunner(
   getHostQueueState().customQueueRecordHookRunner = runner
 }
 
-function defaultQueueRecordHookRunner(
+export type SessionAppendDoor =
+  | 'queue'
+  | 'compaction'
+  | 'command'
+  | 'attachment'
+  | 'hook-context'
+  | 'tool-message'
+  | 'note'
+
+/**
+ * Official 2.1.333 (#336): dispatch `session.append` through a specific door
+ * (e.g. `'queue'`, `'compaction'`). Returns rewritten text, `{ deny }` when a
+ * mod vetoes the append, or `undefined` when no matching hook is registered.
+ */
+export function runSessionAppendDoorHook(
+  door: SessionAppendDoor,
   content: string,
   hookOrigin?: unknown,
-): Promise<string> | undefined {
+): Promise<string | { deny: string }> | undefined {
   try {
     // Lazy require avoids static cycle with functionHooksModules.ts.
     // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -167,7 +182,7 @@ function defaultQueueRecordHookRunner(
         tail: (input: Record<string, unknown>) => Promise<unknown>,
       ) => Promise<unknown>
     }
-    if (!fhm.hasMatchingFunctionHook?.('session.append', { door: 'queue' })) {
+    if (!fhm.hasMatchingFunctionHook?.('session.append', { door })) {
       return undefined
     }
     if (!fhm.runFunctionHookChain) {
@@ -181,7 +196,7 @@ function defaultQueueRecordHookRunner(
       fhm.runFunctionHookChain(
         'session.append',
         {
-          door: 'queue',
+          door,
           message: syntheticMessage,
           ...(hookOrigin !== undefined && { hookOrigin }),
         },
@@ -189,6 +204,14 @@ function defaultQueueRecordHookRunner(
       ),
     ).then(
       answered => {
+        if (
+          answered &&
+          typeof answered === 'object' &&
+          'deny' in answered &&
+          typeof (answered as { deny?: unknown }).deny === 'string'
+        ) {
+          return { deny: (answered as { deny: string }).deny }
+        }
         if (typeof answered === 'string') return answered
         if (answered && typeof answered === 'object') {
           const msgObj =
@@ -214,6 +237,15 @@ function defaultQueueRecordHookRunner(
   } catch {
     return undefined
   }
+}
+
+function defaultQueueRecordHookRunner(
+  content: string,
+  hookOrigin?: unknown,
+): Promise<string> | undefined {
+  const pending = runSessionAppendDoorHook('queue', content, hookOrigin)
+  if (pending === undefined) return undefined
+  return pending.then(res => (typeof res === 'string' ? res : ''))
 }
 
 function logQueueRecordError(err: unknown): void {

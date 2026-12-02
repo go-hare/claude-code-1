@@ -46,6 +46,7 @@ function clonePaneEntry(pane: PluginPaneEntry): PluginPaneEntry {
     ...(pane.holdToasts === true && { holdToasts: true }),
     ...(pane.rows !== undefined && { rows: pane.rows }),
     ...(pane.columns !== undefined && { columns: pane.columns }),
+    ...(pane.placement !== undefined && { placement: pane.placement }),
   }
 }
 
@@ -62,7 +63,9 @@ export function getPanesState(): PanesState {
     })),
     shownId: fhState().shownPaneId,
     focusedId: fhState().focusedPaneId,
-    enteredId: fhState().enteredPaneId,
+    ...(fhState().enteredPaneId !== null
+      ? { enteredId: fhState().enteredPaneId }
+      : {}),
     focusRequest: fhState().paneFocusRequest,
     placements: fhState().panePlacements,
     closing: [...fhState().paneClosing],
@@ -645,6 +648,7 @@ export function getShownPluginPane():
       offset: number
       bodyRows: number
       closeOnEscape?: boolean
+      placement?: 'widget' | 'full'
     }
   | undefined {
   if (fhState().shownPaneId === null) return undefined
@@ -660,6 +664,7 @@ export function getShownPluginPane():
     isFocused: fhState().focusedPaneId === pane.id,
     ...(pane.rows !== undefined && { rows: pane.rows }),
     ...(pane.columns !== undefined && { columns: pane.columns }),
+    ...(pane.placement !== undefined && { placement: pane.placement }),
     offset: site?.offset ?? 0,
     bodyRows: pane.rows ?? site?.bodyRows ?? 0,
     ...(pane.closeOnEscape === true && { closeOnEscape: true }),

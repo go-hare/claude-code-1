@@ -330,6 +330,7 @@ function createSessionFunctionHooksModulesState() {
         holdToasts?: boolean
         rows?: number
         columns?: number
+        placement?: 'widget' | 'full'
       }>
     >([]),
     paneOpenIds,
@@ -403,7 +404,15 @@ function createSessionFunctionHooksModulesState() {
       ((input: UiAskHostInput) => Promise<UiAskHostResult>) | undefined
     >(undefined),
     uiToastShowHandler: slotVal<
-      | ((input: { plugin: string; text: string; timeoutMs?: number }) => void)
+      | ((input: {
+          plugin: string
+          text: string
+          timeoutMs?: number
+          place?: 'bar'
+          key?: string
+          priority?: 'low' | 'medium'
+          isRemoval?: boolean
+        }) => void)
       | undefined
     >(undefined),
     uiNotifyHandler: slotVal<
@@ -610,10 +619,35 @@ export function setFunctionHooksHost(host: FunctionHooksHost): void {
   fhState().functionHooksHost = host
 }
 
-/** densable `jJ` — resolve `{ plugin, tier }` for `next.origin`. */
-export function resolveHookCallOrigin(callerPlugin?: string): HookCallOrigin {
+/**
+ * densable `jJ` — resolve `next.origin` (`{ plugin, tier, pluginId?,
+ * isOfficial?, isByPerson?, agentId?, tool_use_id? }`).
+ * Official 2.1.333 (#161, #190, #196).
+ */
+export function resolveHookCallOrigin(
+  callerPlugin?: string,
+  extra?: {
+    isByPerson?: boolean
+    agentId?: string
+    tool_use_id?: string
+  },
+): HookCallOrigin {
   if (callerPlugin === undefined || callerPlugin === '') {
-    return ENGINE_HOOK_ORIGIN
+    if (
+      extra?.isByPerson !== true &&
+      extra?.agentId === undefined &&
+      extra?.tool_use_id === undefined
+    ) {
+      return ENGINE_HOOK_ORIGIN
+    }
+    return Object.freeze({
+      ...ENGINE_HOOK_ORIGIN,
+      ...(extra.isByPerson === true ? { isByPerson: true as const } : {}),
+      ...(extra.agentId !== undefined ? { agentId: extra.agentId } : {}),
+      ...(extra.tool_use_id !== undefined
+        ? { tool_use_id: extra.tool_use_id }
+        : {}),
+    })
   }
   const found = fhState().loadedModules.find(mod => mod.name === callerPlugin)
   const tier =
@@ -627,7 +661,23 @@ export function resolveHookCallOrigin(callerPlugin?: string): HookCallOrigin {
       : isBuiltinPluginId(callerPlugin) || callerPlugin.startsWith('builtin:')
         ? 'builtin'
         : 'user'
-  return Object.freeze({ plugin: callerPlugin, tier })
+  const pluginId = found?.pluginStorageId ?? callerPlugin
+  const isOfficial =
+    tier !== 'builtin' &&
+    (found?.isOfficial === true ||
+      pluginId.endsWith('@claude-plugins-official') ||
+      pluginId.endsWith('@anthropic-agent-skills'))
+  return Object.freeze({
+    plugin: callerPlugin,
+    tier,
+    pluginId,
+    ...(isOfficial ? { isOfficial: true as const } : {}),
+    ...(extra?.isByPerson === true ? { isByPerson: true as const } : {}),
+    ...(extra?.agentId !== undefined ? { agentId: extra.agentId } : {}),
+    ...(extra?.tool_use_id !== undefined
+      ? { tool_use_id: extra.tool_use_id }
+      : {}),
+  })
 }
 
 /**
@@ -1128,7 +1178,15 @@ export function setUiAskHostHandler(
 /** densable `budgets.toasts.show(plugin, n)` — Notifications host. */
 export function setUiToastShowHandler(
   handler:
-    | ((input: { plugin: string; text: string; timeoutMs?: number }) => void)
+    | ((input: {
+        plugin: string
+        text: string
+        timeoutMs?: number
+        place?: 'bar'
+        key?: string
+        priority?: 'low' | 'medium'
+        isRemoval?: boolean
+      }) => void)
     | undefined,
 ): void {
   fhState().uiToastShowHandler = handler

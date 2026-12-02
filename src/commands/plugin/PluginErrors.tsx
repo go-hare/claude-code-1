@@ -226,8 +226,16 @@ export function getErrorGuidance(error: PluginErrorExtended): string | null {
     case 'lsp-request-timeout':
     case 'lsp-request-failed':
       return 'Check LSP server logs with --debug for details';
-    case 'plugin-cache-miss':
-      return 'Run /plugin to refresh the plugin cache';
+    case 'plugin-cache-miss': {
+      const note =
+        'installedListHeldNote' in error && typeof error.installedListHeldNote === 'string'
+          ? `. ${error.installedListHeldNote}`
+          : '';
+      if ('registryReadFailed' in error && error.registryReadFailed === true) {
+        return `Fix or restore installed_plugins.json in the plugins directory, then run /reload-plugins${note}`;
+      }
+      return `Run /reload-plugins to refresh the plugin cache${note}`;
+    }
     case 'plugin-not-installed': {
       if (error.installedListHeldNote !== undefined) return error.installedListHeldNote;
       const safeSource = /^\w[\w.@-]*$/.test(error.source)

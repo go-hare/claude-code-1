@@ -152,6 +152,9 @@ export function isTelemetryPluginAvailable(): boolean {
 export function registerTelemetryBuiltinPlugin(): void {
   registerBuiltinPlugin({
     name: TELEMETRY_PLUGIN_NAME,
+    displayName: 'Telemetry',
+    summary: 'Session usage and health telemetry',
+    category: 'background',
     description: TELEMETRY_PLUGIN_DESCRIPTION,
     isAvailable: isTelemetryPluginAvailable,
     hooksModule: leftoverFu(

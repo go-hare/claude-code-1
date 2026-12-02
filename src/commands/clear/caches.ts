@@ -33,6 +33,7 @@ import { clearResolveGitDirCache } from '../../utils/git/gitFilesystem.js'
 import { clearStoredImagePaths } from '../../utils/imageStore.js'
 import { clearSessionEnvVars } from '../../utils/sessionEnvVars.js'
 import { clearSessionOrgEffortCaps } from '../../utils/effort.js'
+import { clearToolSchemaCache } from '../../utils/toolSchemaCache.js'
 
 /**
  * Clear all session-related caches.
@@ -153,4 +154,6 @@ export function clearSessionCaches(
   )
   // Official 2.1.328: clear session-scoped org effort caps on /clear.
   clearSessionOrgEffortCaps()
+  // Official 2.1.333 (#281): refresh cached tool schemas on /clear.
+  clearToolSchemaCache()
 }

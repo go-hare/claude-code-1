@@ -410,9 +410,58 @@ export function getMarketplaceSourceDisplay(source: MarketplaceSource): string {
       return source.path
     case 'settings':
       return `settings:${source.name}`
-    default:
+    default: {
+      const raw = source as { source?: string; url?: string; name?: string }
+      if (raw.source === 'claudeai') {
+        return raw.name ? `claude.ai:${raw.name}` : 'claude.ai'
+      }
       return 'Unknown source'
+    }
   }
+}
+
+/**
+ * Official 2.1.334 (#517): identify claude.ai-hosted marketplace or plugin
+ * sources and allow updating / re-downloading them in another project where
+ * the plugin is enabled.
+ */
+export function isClaudeAiHostedMarketplaceSource(source: unknown): boolean {
+  if (typeof source !== 'object' || source === null) return false
+  return (source as { source?: unknown }).source === 'claudeai'
+}
+
+export function canRedownloadClaudeAiPluginInProject(opts: {
+  source: unknown
+  installedClaudeAiPluginId?: string
+  targetProjectPath?: string
+  existingInstallProjects?: readonly (string | undefined)[]
+}): { allowed: boolean; reason?: string } {
+  const src = opts.source as
+    | { source?: unknown; pluginId?: unknown }
+    | string
+    | null
+    | undefined
+  const isClaudeAi =
+    typeof src === 'object' && src !== null && src.source === 'claudeai'
+  if (!isClaudeAi) {
+    return { allowed: true }
+  }
+  const sourcePluginId =
+    typeof src.pluginId === 'string' ? src.pluginId : undefined
+  if (
+    opts.installedClaudeAiPluginId !== undefined &&
+    sourcePluginId !== undefined &&
+    opts.installedClaudeAiPluginId !== sourcePluginId
+  ) {
+    return {
+      allowed: false,
+      reason: 'claudeai_identity_changed',
+    }
+  }
+  // Enabling the same claude.ai-hosted plugin in another project (even when its
+  // record came from a different project or lacks a cached copy in this project)
+  // is allowed to update or download again.
+  return { allowed: true }
 }
 
 /**
@@ -1154,6 +1203,9 @@ export function formatSourceForDisplay(source: MarketplaceSource): string {
     case 'settings':
       return `settings:${source.name} (${source.plugins.length} ${plural(source.plugins.length, 'plugin')})`
     default:
+      if ((source as { source?: string }).source === 'claudeai') {
+        return 'claude.ai marketplace'
+      }
       return 'unknown source'
   }
 }

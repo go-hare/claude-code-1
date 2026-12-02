@@ -851,7 +851,7 @@ export function clearPluginCommandCache(): void {
  * Loads skills from plugin skills directories
  * Skills are directories containing SKILL.md files
  */
-async function loadSkillsFromDirectory(
+export async function loadSkillsFromDirectory(
   skillsPath: string,
   pluginName: string,
   sourceName: string,
@@ -941,11 +941,18 @@ async function loadSkillsFromDirectory(
     return skills
   }
 
-  await Promise.all(
-    entries.map(async entry => {
+  // Official 2.1.333 (#280): sort folder entries deterministically so duplicate
+  // skill names always resolve to the same folder across sessions, and record a
+  // `/plugin` warning naming both colliding folders.
+  const sortedEntries = [...entries].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  )
+
+  const loadedResults = await Promise.all(
+    sortedEntries.map(async entry => {
       // Accept both directories and symlinks (symlinks may point to skill directories)
       if (!entry.isDirectory() && !entry.isSymbolicLink()) {
-        return
+        return null
       }
 
       const skillDirPath = join(skillsPath, entry.name)
@@ -961,11 +968,11 @@ async function loadSkillsFromDirectory(
             level: 'error',
           })
         }
-        return
+        return null
       }
 
       if (isDuplicatePath(fs, skillFilePath, loadedPaths)) {
-        return
+        return null
       }
 
       try {
@@ -976,7 +983,15 @@ async function loadSkillsFromDirectory(
           content: markdownContent,
         } = parseFrontmatter(content, skillFilePath)
 
-        const skillName = `${pluginName}:${entry.name}`
+        const rawFmName =
+          typeof frontmatter.name === 'string' && frontmatter.name.trim() !== ''
+            ? frontmatter.name.trim()
+            : undefined
+        const skillName = rawFmName
+          ? rawFmName.includes(':')
+            ? rawFmName
+            : `${pluginName}:${rawFmName}`
+          : `${pluginName}:${entry.name}`
 
         const file: PluginMarkdownFile = {
           filePath: skillFilePath,
@@ -997,19 +1012,83 @@ async function loadSkillsFromDirectory(
           { isSkillMode: true }, // config
         )
 
-        if (skill) {
-          skills.push(skill)
-        }
+        return skill ? { skill, folderPath: skillDirPath } : null
       } catch (error) {
         logForDebugging(
           `Failed to load skill from ${skillFilePath}: ${error}`,
           { level: 'error' },
         )
+        return null
       }
     }),
   )
 
+  const seenBySkillName = new Map<string, string>()
+  for (const item of loadedResults) {
+    if (!item) continue
+    const canonicalName = item.skill.name.toLowerCase()
+    const existingFolder = seenBySkillName.get(canonicalName)
+    if (existingFolder !== undefined) {
+      recordPluginSkillCollisionWarning({
+        pluginId: sourceName,
+        pluginName,
+        skillName: item.skill.name,
+        keptFolder: existingFolder,
+        skippedFolder: item.folderPath,
+      })
+      logForDebugging(
+        `Duplicate plugin skill name "${item.skill.name}" in "${pluginName}": keeping folder "${existingFolder}", skipping "${item.folderPath}"`,
+        { level: 'warn' },
+      )
+      continue
+    }
+    seenBySkillName.set(canonicalName, item.folderPath)
+    skills.push(item.skill)
+  }
+
   return skills
+}
+
+export type PluginSkillCollisionWarning = {
+  pluginId: string
+  pluginName: string
+  skillName: string
+  keptFolder: string
+  skippedFolder: string
+  message: string
+}
+
+const pluginSkillCollisionWarnings: PluginSkillCollisionWarning[] = []
+
+function recordPluginSkillCollisionWarning(
+  info: Omit<PluginSkillCollisionWarning, 'message'>,
+): void {
+  const message = `Duplicate skill name "${info.skillName}" in plugin "${info.pluginName}": folders "${info.keptFolder}" and "${info.skippedFolder}" both define it (using "${info.keptFolder}")`
+  if (
+    pluginSkillCollisionWarnings.some(
+      w =>
+        w.pluginId === info.pluginId &&
+        w.skillName === info.skillName &&
+        w.keptFolder === info.keptFolder &&
+        w.skippedFolder === info.skippedFolder,
+    )
+  ) {
+    return
+  }
+  pluginSkillCollisionWarnings.push({ ...info, message })
+}
+
+export function getPluginSkillCollisionWarnings(
+  pluginId?: string,
+): readonly PluginSkillCollisionWarning[] {
+  if (pluginId === undefined) {
+    return [...pluginSkillCollisionWarnings]
+  }
+  return pluginSkillCollisionWarnings.filter(w => w.pluginId === pluginId)
+}
+
+export function clearPluginSkillCollisionWarnings(): void {
+  pluginSkillCollisionWarnings.length = 0
 }
 
 export const getPluginSkills = createHostCachedCommandListFn(

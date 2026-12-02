@@ -86,6 +86,100 @@ export function qualifyDependency(
 export type DependencyLookupResult = {
   // Entries may be bare names; qualifyDependency normalizes them.
   dependencies?: string[]
+  optionalDependencies?: string[]
+}
+
+/**
+ * Official 2.1.333 (#279 / tsn): return a plugin's qualified `optionalDependencies`
+ * excluding any already listed in required `dependencies`.
+ */
+export function getQualifiedOptionalDependencies(
+  declaringPluginId: PluginId,
+  manifest: {
+    dependencies?: readonly string[]
+    optionalDependencies?: readonly string[]
+  },
+): PluginId[] {
+  const required = new Set(
+    (manifest.dependencies ?? []).map(dep =>
+      qualifyDependency(dep, declaringPluginId),
+    ),
+  )
+  const seen = new Set<string>()
+  const result: PluginId[] = []
+  for (const dep of manifest.optionalDependencies ?? []) {
+    const qualified = qualifyDependency(dep, declaringPluginId)
+    if (!required.has(qualified) && !seen.has(qualified)) {
+      seen.add(qualified)
+      result.push(qualified)
+    }
+  }
+  return result
+}
+
+export type OptionalDependencyResolutionResult = {
+  /** All optional dependencies (and their required transitive closures) that resolved cleanly. */
+  installable: PluginId[]
+  /** Optional dependencies that could not be resolved (non-fatal; other optional deps still proceed). */
+  skipped: Array<{
+    dependency: PluginId
+    reason: 'not-found' | 'cross-marketplace' | 'cycle'
+  }>
+}
+
+/**
+ * Official 2.1.333 (#279): resolve ALL optional dependencies of `rootIds`
+ * independently so `/reload-plugins`, `plugin marketplace add`, and background
+ * updates install every resolvable optional dependency on a new machine instead
+ * of stopping after the first one.
+ */
+export async function resolveOptionalDependencies(
+  rootIds: readonly PluginId[],
+  lookup: (id: PluginId) => Promise<DependencyLookupResult | null>,
+  alreadyEnabled: ReadonlySet<PluginId>,
+  allowedCrossMarketplaces: ReadonlySet<string> = new Set(),
+): Promise<OptionalDependencyResolutionResult> {
+  const effectiveEnabled = new Set<PluginId>(alreadyEnabled)
+  const installable: PluginId[] = []
+  const installableSet = new Set<PluginId>()
+  const skipped: OptionalDependencyResolutionResult['skipped'] = []
+
+  for (const rootId of rootIds) {
+    const entry = await lookup(rootId)
+    if (!entry) continue
+    const optionalDeps = getQualifiedOptionalDependencies(rootId, entry)
+    const rootMarketplace = parsePluginIdentifier(rootId).marketplace
+    for (const optDep of optionalDeps) {
+      if (effectiveEnabled.has(optDep) || installableSet.has(optDep)) continue
+      const depMarketplace = parsePluginIdentifier(optDep).marketplace
+      if (
+        depMarketplace !== rootMarketplace &&
+        !(depMarketplace && allowedCrossMarketplaces.has(depMarketplace))
+      ) {
+        skipped.push({ dependency: optDep, reason: 'cross-marketplace' })
+        continue
+      }
+      const res = await resolveDependencyClosure(
+        optDep,
+        lookup,
+        effectiveEnabled,
+        allowedCrossMarketplaces,
+      )
+      if (!res.ok) {
+        skipped.push({ dependency: optDep, reason: res.reason })
+        continue
+      }
+      for (const depId of res.closure) {
+        if (!installableSet.has(depId) && !effectiveEnabled.has(depId)) {
+          installableSet.add(depId)
+          installable.push(depId)
+          effectiveEnabled.add(depId)
+        }
+      }
+    }
+  }
+
+  return { installable, skipped }
 }
 
 export type ResolutionResult =

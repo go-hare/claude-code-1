@@ -297,6 +297,10 @@ function PluginPaneSiteBody({
     rows: panesViewport?.rows ?? terminalSize.rows,
     isFullscreen,
   };
+  // Official 2.1.334 (#423): support `placement: "full"` in fullscreen mode
+  // so a mod's pane fills the terminal until Esc.
+  const effectivePlacement: 'full' | 'dock' | 'inline' =
+    pane.placement === 'full' && isFullscreen ? 'full' : fill ? 'dock' : 'inline';
   const input = {
     surface: 'terminal',
     component: 'Pane',
@@ -306,7 +310,7 @@ function PluginPaneSiteBody({
       title: pane.title,
       isFocused: pane.isFocused,
       bodyColumns: pane.columns,
-      placement: fill ? 'dock' : 'inline',
+      placement: effectivePlacement,
       scroll: { offset: paneScrollOffset, bodyRows: paneViewport },
       view: viewingAgentView,
       ...(isPromptCovered ? { isPromptCovered: true } : {}),
@@ -314,7 +318,7 @@ function PluginPaneSiteBody({
   };
   const { drawn } = useRenderDrawing(
     input,
-    `${pane.id}\0${pane.title}\0${String(pane.isFocused)}\0${String(pane.columns)}\0${String(paneScrollOffset)}\0${String(paneViewport)}\0${fill ? 'dock' : 'inline'}\0${String(paneViewportInfo.columns)}\0${String(paneViewportInfo.rows)}\0${String(isFullscreen)}\0${String(isPromptCovered)}\0${JSON.stringify(viewingAgentView)}`,
+    `${pane.id}\0${pane.title}\0${String(pane.isFocused)}\0${String(pane.columns)}\0${String(paneScrollOffset)}\0${String(paneViewport)}\0${effectivePlacement}\0${String(paneViewportInfo.columns)}\0${String(paneViewportInfo.rows)}\0${String(isFullscreen)}\0${String(isPromptCovered)}\0${JSON.stringify(viewingAgentView)}`,
   );
   const paneHeldRows = useHeldSiteRows({
     isOff: siteIsOff(hasMatchingFunctionHook('ui.render', { component: 'Pane' }), input),

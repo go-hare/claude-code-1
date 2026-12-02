@@ -111,6 +111,52 @@ export function buildSkillFile(
 // - % is directive indicator (only at start)
 // - @ ` are reserved
 const YAML_SPECIAL_CHARS = /[{}[\]*&#!|>%@`]|: /
+const UNSAFE_CRLF_QUOTE_VALUE_RE =
+  /^[&!|>]|^\*[\w-]+(?=$|[\s,])|(?:^|\s)#|^\[(?!.*\]$)|^\{(?!.*\})|^"(?!.*"$)|^'(?!.*'$)/
+const MAX_CRLF_RETRY_QUOTED_LINES = 8
+const MAX_CRLF_RETRY_BYTES = 65_536
+const MAX_YAML_NESTING_TOKENS = 256
+const YAML_MERGE_ANCHOR_HAZARD_RE =
+  /<<["']?\s*[:#]|<\\(?:[\r\n]|(?:x|u00|U000000)3c)|\\(?:x|u00|U000000)3c[<\\]/i
+
+function hasExcessiveYamlNesting(text: string): boolean {
+  let count = 0
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (
+      ch === '[' ||
+      ch === '{' ||
+      ((ch === '-' || ch === '?') &&
+        ' \t\r\n\uFEFF'.includes(text[i - 1] ?? ' ') &&
+        ' \t\r\n'.includes(text[i + 1] ?? ' '))
+    ) {
+      count++
+      if (count > MAX_YAML_NESTING_TOKENS) return true
+    }
+  }
+  return false
+}
+
+function hasYamlAnchorHazard(text: string): boolean {
+  if (YAML_MERGE_ANCHOR_HAZARD_RE.test(text)) return true
+  if (!text.includes('&') || !text.includes('*')) return false
+  const anchors = new Set<string>()
+  for (const m of text.matchAll(/&(?=(\w+|[^ \t\r\n]))&*/g)) {
+    if (m[1]) anchors.add(m[1])
+  }
+  if (anchors.size === 0) return false
+  for (const m of text.matchAll(/\*(?=(\w+|[^ \t\r\n]))/g)) {
+    if (m[1] && anchors.has(m[1])) return true
+  }
+  return false
+}
+
+function asFrontmatterRecord(value: unknown): FrontmatterData {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as FrontmatterData
+  }
+  return {}
+}
 
 /**
  * Pre-processes frontmatter text to quote values that contain special YAML characters.
@@ -122,7 +168,7 @@ function quoteProblematicValues(frontmatterText: string): string {
 
   for (const line of lines) {
     // Match simple key: value lines (not indented, not list items, not block scalars)
-    const match = line.match(/^([a-zA-Z_-]+):\s+(.+)$/)
+    const match = line.match(/^([a-zA-Z_-]+):\s+(\S.*)$/)
     if (match) {
       const [, key, value] = match
       if (!key || !value) {
@@ -139,6 +185,18 @@ function quoteProblematicValues(frontmatterText: string): string {
         continue
       }
 
+      // Skip valid YAML flow arrays (e.g. paths: ["a", "b"])
+      if (value.startsWith('[') && value.endsWith(']')) {
+        try {
+          if (Array.isArray(parseYaml(value))) {
+            result.push(line)
+            continue
+          }
+        } catch {
+          // Fall through to quote check
+        }
+      }
+
       // Quote if contains special YAML characters
       if (YAML_SPECIAL_CHARS.test(value)) {
         // Use double quotes and escape any existing double quotes
@@ -152,6 +210,88 @@ function quoteProblematicValues(frontmatterText: string): string {
   }
 
   return result.join('\n')
+}
+
+function parseFrontmatterYamlWithRetry(
+  frontmatterText: string,
+):
+  | { ok: true; value: unknown; lfRetried?: true }
+  | { ok: false; error: string } {
+  try {
+    return { ok: true, value: parseYaml(frontmatterText) }
+  } catch {
+    // Official 2.1.333 (#247 / F9o): when a file has Windows CRLF line endings,
+    // quoteProblematicValues(e) leaves trailing \r inside the quoted value,
+    // breaking headers that contain an unquoted colon or glob. Retry once on
+    // LF-normalized text after verifying that quoting did not silently alter
+    // lines that would otherwise have parsed to a different YAML value.
+    const candidates =
+      frontmatterText.includes('\r\n') &&
+      !/\r(?!\n)/.test(frontmatterText) &&
+      frontmatterText.length <= MAX_CRLF_RETRY_BYTES &&
+      !hasExcessiveYamlNesting(frontmatterText) &&
+      !hasYamlAnchorHazard(frontmatterText)
+        ? [frontmatterText, frontmatterText.replaceAll('\r\n', '\n')]
+        : [frontmatterText]
+
+    let lastError: unknown
+    for (const candidate of candidates) {
+      try {
+        const quoted = quoteProblematicValues(candidate).replace(
+          /^\t+/gm,
+          tabs => '  '.repeat(tabs.length),
+        )
+        const parsed = parseYaml(quoted)
+        if (candidate === frontmatterText) {
+          return { ok: true, value: parsed }
+        }
+        const quotedLines = quoted.split('\n')
+        let quotedLineCount = 0
+        let totalBytes = frontmatterText.length
+        const unsafe = candidate.split('\n').some((rawLine, idx) => {
+          const [, key, rawVal] =
+            /^([a-zA-Z_-]+):\s+(\S.*)$/.exec(rawLine) ?? []
+          const trimmedVal = rawVal?.trimEnd()
+          if (
+            key === undefined ||
+            trimmedVal === undefined ||
+            quotedLines[idx] === rawLine
+          ) {
+            return false
+          }
+          quotedLineCount++
+          totalBytes += quoted.length
+          if (
+            quotedLineCount > MAX_CRLF_RETRY_QUOTED_LINES ||
+            totalBytes > MAX_CRLF_RETRY_BYTES ||
+            UNSAFE_CRLF_QUOTE_VALUE_RE.test(trimmedVal)
+          ) {
+            return true
+          }
+          const variants = [
+            rawLine,
+            quotedLines.map((ql, j) => (j === idx ? rawLine : ql)).join('\n'),
+          ]
+          return variants.some(snippet => {
+            try {
+              return asFrontmatterRecord(parseYaml(snippet))[key] !== trimmedVal
+            } catch {
+              return false
+            }
+          })
+        })
+        if (!unsafe) {
+          return { ok: true, value: parsed, lfRetried: true }
+        }
+      } catch (err) {
+        lastError = err
+      }
+    }
+    return {
+      ok: false,
+      error: lastError instanceof Error ? lastError.message : String(lastError),
+    }
+  }
 }
 
 export const FRONTMATTER_REGEX = /^---\s*\n([\s\S]*?)---\s*\n?/
@@ -189,34 +329,21 @@ export function parseFrontmatter(
 
   let frontmatter: FrontmatterData = {}
   let asWrittenProblem: string | undefined
-  try {
-    const parsed = parseYaml(frontmatterText) as FrontmatterData | null
+  const parsedResult = parseFrontmatterYamlWithRetry(frontmatterText)
+  if (parsedResult.ok) {
+    const parsed = parsedResult.value
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      frontmatter = parsed
+      frontmatter = parsed as FrontmatterData
     } else if (parsed !== null && parsed !== undefined) {
       asWrittenProblem = 'is a list or a single value, not a table'
     }
-  } catch {
-    // YAML parsing failed - try again after quoting problematic values
-    try {
-      const quotedText = quoteProblematicValues(frontmatterText)
-      const parsed = parseYaml(quotedText) as FrontmatterData | null
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        frontmatter = parsed
-      } else if (parsed !== null && parsed !== undefined) {
-        asWrittenProblem = 'is a list or a single value, not a table'
-      }
-    } catch (retryError) {
-      // Still failed - log for debugging so users can diagnose broken frontmatter
-      const errMsg =
-        retryError instanceof Error ? retryError.message : String(retryError)
-      asWrittenProblem = `did not parse as YAML (${errMsg})`
-      const location = sourcePath ? ` in ${sourcePath}` : ''
-      logForDebugging(
-        `Failed to parse YAML frontmatter${location}: ${errMsg}`,
-        { level: 'warn' },
-      )
-    }
+  } else {
+    const errMsg = parsedResult.error
+    asWrittenProblem = `did not parse as YAML (${errMsg})`
+    const location = sourcePath ? ` in ${sourcePath}` : ''
+    logForDebugging(`Failed to parse YAML frontmatter${location}: ${errMsg}`, {
+      level: 'warn',
+    })
   }
 
   return {
@@ -302,13 +429,14 @@ function expandPathFrontmatter(
 }
 
 /**
- * densable Qug — budget-bounded brace expansion.
+ * densable Qug / 2.1.334 ju (#519) — depth-aware, budget-bounded brace expansion.
+ * Handles nested braces such as `src/{a,b/{c,d}}/*.ts`.
  * Over budget: warn + return [original] unexpanded.
- * @example
- * expandBracesBudgeted("src/*.{ts,tsx}", budget) // ["src/*.ts", "src/*.tsx"]
- * expandBracesBudgeted("{a,b}/{c,d}", budget) // ["a/c", "a/d", "b/c", "b/d"]
  */
-function expandBracesBudgeted(pattern: string, budget: BraceBudget): string[] {
+export function expandBracesBudgeted(
+  pattern: string,
+  budget: BraceBudget,
+): string[] {
   if (!pattern.includes('{')) {
     return [pattern]
   }
@@ -317,18 +445,32 @@ function expandBracesBudgeted(pattern: string, budget: BraceBudget): string[] {
   const stack: string[] = [pattern]
 
   for (let cur = stack.pop(); cur !== undefined; cur = stack.pop()) {
-    const braceMatch = cur.match(/^([^{]*)\{([^}]+)\}(.*)$/)
-    if (!braceMatch) {
+    const openIdx = cur.indexOf('{')
+    const parts: string[] = []
+    let depth = 0
+    let closeIdx = -1
+    let partStart = openIdx + 1
+    for (let i = openIdx; i >= 0 && i < cur.length; i++) {
+      const ch = cur[i]
+      if (ch === '{') {
+        depth++
+      } else if (ch === '}' && --depth === 0) {
+        closeIdx = i
+        break
+      } else if (ch === ',' && depth === 1) {
+        parts.push(cur.slice(partStart, i).trim())
+        partStart = i + 1
+      }
+    }
+    if (closeIdx <= openIdx + 1) {
       results.push(cur)
       continue
     }
+    parts.push(cur.slice(partStart, closeIdx).trim())
 
-    const prefix = braceMatch[1] || ''
-    const alternatives = braceMatch[2] || ''
-    const suffix = braceMatch[3] || ''
-    const parts = alternatives.split(',').map(alt => alt.trim())
+    const prefix = cur.slice(0, openIdx)
+    const suffix = cur.slice(closeIdx + 1)
 
-    // densable: t.bytes -= o.length; u = r.length + n.length + c.length
     budget.bytes -= cur.length
     const projected = results.length + stack.length + parts.length
     if (
@@ -345,13 +487,12 @@ function expandBracesBudgeted(pattern: string, budget: BraceBudget): string[] {
       return [pattern]
     }
 
-    // densable: push alternatives in reverse so pop order is left-to-right
+    // Push alternatives in reverse so pop order is left-to-right
     for (let d = parts.length - 1; d >= 0; d--) {
       stack.push(prefix + (parts[d] ?? '') + suffix)
     }
   }
 
-  // densable: t.results -= r.length; t.bytes -= r.length * e.length
   budget.results -= results.length
   budget.bytes -= results.length * pattern.length
   return results

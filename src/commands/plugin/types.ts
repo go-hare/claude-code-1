@@ -36,6 +36,11 @@ export type ViewState =
       targetMarketplace?: string // 可选：与 targetPlugin 联用的市场
       action?: 'uninstall' | 'enable' | 'disable' | 'configure' // 可选：打开时直接执行的操作
     }
+  | {
+      type: 'manage-builtins' // Official 2.1.333 (#158): Built-in tab
+      targetPlugin?: string
+      action?: 'enable' | 'disable' | 'configure'
+    }
   | { type: 'marketplace-list' } // 列出已配置市场
   | { type: 'marketplace-menu' } // 市场相关子菜单
   | { type: 'add-marketplace'; initialValue?: string } // 添加市场；可预填 URL/名称

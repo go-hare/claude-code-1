@@ -38,6 +38,25 @@ export type PlanPluginTagResult =
   | { ok: true; plan: PluginTagPlan; warnings: string[] }
   | { ok: false; error: string; warnings: string[] }
 
+/**
+ * Official 2.1.334 (#485 / vKt): quote `gitRoot` when printing `git -C ...`
+ * commands so paths containing spaces or shell metacharacters work when copied.
+ */
+export function quoteGitRootForShell(
+  gitRoot: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform === 'win32') {
+    return /[^\p{L}\p{M}\p{N}_.:/-]/u.test(gitRoot) && !/[%!$`]/.test(gitRoot)
+      ? `"${gitRoot}"`
+      : gitRoot
+  }
+  if (/^[A-Za-z0-9_./:@+-]+$/.test(gitRoot)) {
+    return gitRoot
+  }
+  return `'${gitRoot.replaceAll("'", "'\\''")}'`
+}
+
 export function formatTagAnnotationMessage(
   plan: Pick<PluginTagPlan, 'pluginName' | 'version'>,
   template?: string,
@@ -394,7 +413,8 @@ export async function pluginTagHandler(
   const remote = options.remote ?? 'origin'
   const force = options.force === true
   const annotation = formatTagAnnotationMessage(plan, options.message)
-  const pushCmd = `git -C ${plan.gitRoot} push ${force ? '--force ' : ''}${remote} refs/tags/${plan.tag}`
+  const quotedRoot = quoteGitRootForShell(plan.gitRoot)
+  const pushCmd = `git -C ${quotedRoot} push ${force ? '--force ' : ''}${remote} refs/tags/${plan.tag}`
 
   const lines: string[] = [
     `Plugin:  ${plan.pluginName}`,
@@ -410,7 +430,7 @@ export async function pluginTagHandler(
   if (options.dryRun) {
     lines.push(
       `Dry run — would create tag ${plan.tag} at HEAD in ${plan.gitRoot}`,
-      `  git -C ${plan.gitRoot} tag ${force ? '-f ' : ''}-a ${plan.tag} -m ${JSON.stringify(annotation)}`,
+      `  git -C ${quotedRoot} tag ${force ? '-f ' : ''}-a ${plan.tag} -m ${JSON.stringify(annotation)}`,
       `  ${pushCmd}`,
     )
     return cliOk(lines.join('\n'))

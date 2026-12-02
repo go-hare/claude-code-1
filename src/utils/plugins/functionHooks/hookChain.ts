@@ -4,9 +4,11 @@
  */
 import { logForDebugging } from '../../debug.js'
 import {
+  buildPluginCollectorTelemetryEntry,
   collectorTelemetryRoad,
   emitCollectorTelemetryEntry,
   type OTelCollectorLogEntry,
+  validatePluginCollectorRecord,
 } from '../../telemetry/events.js'
 import {
   EMPTY_HOP_FLOORS,
@@ -479,6 +481,13 @@ export async function runFunctionHookChain(
       entry.mod.isManaged === true ||
       entry.hook.isManaged === true,
   )
+  // Official 2.1.333 (#317): short-circuit immediately to `tail` when no hook's
+  // pattern+matcher matches this event/payload, avoiding worker IPC serialization
+  // on non-matching calls, rows, and requests.
+  if (matched.length === 0 && event !== 'engine.create') {
+    if (event === 'command.run') endKeptSelectionRun(selectionRun)
+    return tail(payload, initialFloors)
+  }
   if (
     fhState().workerOwnsDispatch &&
     fhState().workerReplacementPromise !== undefined
@@ -2062,8 +2071,33 @@ export function dispatchTelemetryLog(
     signal?: AbortSignal
   },
 ): Promise<unknown> {
-  const normalized: Record<string, unknown> =
+  let normalized: Record<string, unknown> =
     entry.to === 'collector' ? entry : { ...entry, to: entry.to ?? 'anthropic' }
+  // Official 2.1.333 (#159): any mod sending a collector record via
+  // `$.telemetry.log({ to: "collector", event, attributes })` emits a validated
+  // `claude_code.plugin_event` record with `plugin_id`, `plugin_event_name`,
+  // and `plugin_attr.*` attributes.
+  if (normalized.to === 'collector' && options?.plugin !== undefined) {
+    const check = validatePluginCollectorRecord({
+      event: normalized.event,
+      attributes: normalized.attributes,
+    })
+    if (check.problem !== undefined) {
+      return Promise.reject(
+        new Error(`${options.plugin}: $.telemetry.log: ${check.problem}`),
+      )
+    }
+    normalized = buildPluginCollectorTelemetryEntry(
+      {
+        event: normalized.event as string,
+        attributes: isEventRecord(normalized.attributes)
+          ? normalized.attributes
+          : undefined,
+        loggedAt: normalized.loggedAt,
+      },
+      options.plugin,
+    )
+  }
   const origin = resolveHookCallOrigin(options?.plugin)
   const signal = options?.signal
   const run = () =>

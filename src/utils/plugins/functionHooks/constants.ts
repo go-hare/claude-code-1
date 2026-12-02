@@ -769,22 +769,39 @@ export function sessionSendPayload(
   }
 }
 
+const SESSION_MESSAGES_ALLOWED_KEYS = new Set([
+  'agentId',
+  'as',
+  'id',
+  'name',
+  'last',
+  'after',
+])
+
 export function sessionMessagesCheck(input: unknown): string | undefined {
   if (input === undefined) return undefined
-  if (!isEventRecord(input)) return 'takes { agentId, as } or nothing'
+  if (!isEventRecord(input)) {
+    return 'takes { agentId, as, id, name, last, after } or nothing'
+  }
   const extra = Object.keys(input).filter(
-    key => key !== 'agentId' && key !== 'as',
+    key => !SESSION_MESSAGES_ALLOWED_KEYS.has(key),
   )
   if (extra.length > 0) {
-    return `takes { agentId, as } or nothing (not ${extra.join(', ')})`
+    return `takes { agentId, as, id, name, last, after } or nothing (not ${extra.join(', ')})`
   }
   const agentId = input.agentId
   const as = input.as
+  const id = input.id
+  const name = input.name
   const agentOk =
     agentId === undefined || (typeof agentId === 'string' && agentId !== '')
   const asOk = as === undefined || as === 'api'
+  const idOk = id === undefined || (typeof id === 'string' && id !== '')
+  const nameOk = name === undefined || (typeof name === 'string' && name !== '')
   if (!agentOk)
     return `takes agentId, a non-empty string (got ${String(agentId)})`
+  if (!idOk) return `takes id, a non-empty string (got ${String(id)})`
+  if (!nameOk) return `takes name, a non-empty string (got ${String(name)})`
   return asOk ? undefined : `takes as "api" or none (got ${String(as)})`
 }
 
@@ -795,6 +812,10 @@ export function sessionMessagesPayload(
   return {
     ...(typeof rec.agentId === 'string' && { agentId: rec.agentId }),
     ...(rec.as === 'api' && { as: 'api' }),
+    ...(typeof rec.id === 'string' && { id: rec.id }),
+    ...(typeof rec.name === 'string' && { name: rec.name }),
+    ...(typeof rec.last === 'number' && { last: rec.last }),
+    ...(typeof rec.after === 'string' && { after: rec.after }),
   }
 }
 
@@ -1008,6 +1029,8 @@ export const HTTP_FETCH_BODY_LIMIT = 4_194_304
 
 /** densable `jse` — `$.http.fetch` 30s timeout. */
 export const HTTP_FETCH_TIMEOUT_MS = 30_000
+/** Official 2.1.333 (#170): `$.http.fetch` accepts `timeoutMs` up to 10 minutes. */
+export const HTTP_FETCH_TIMEOUT_MAX_MS = 600_000
 
 export function pathFrom(args: unknown[], key = 'path'): string | undefined {
   const rec = firstRecord(args)
@@ -1246,9 +1269,12 @@ export const UI_RESOLVE_ELEMENT_NAMES = [
 ] as const
 
 export const UI_RENDER_COMPONENTS = {
+  Ask: 'AskSite',
   AskUserQuestion: 'AskUserQuestionPermissionDialog',
   UserMessage: 'UserPromptMessage',
   AssistantMessage: 'AssistantTextMessage',
+  Annotation: 'AnnotationCard',
+  CodeBlock: 'CodeBlockSite',
   ToolUse: 'AssistantToolUseMessage',
   ToolResult: 'UserToolResultMessage',
   ToolGroup: 'CollapsedReadSearchContent',
@@ -1259,9 +1285,20 @@ export const UI_RENDER_COMPONENTS = {
   InfoNotice: 'InfoNoticeLine',
   SessionMode: 'SessionStateRow',
   PromptHint: 'PromptHintSite',
+  StatusLine: 'StatusLineSite',
+  Placeholder: 'PromptInput',
   AbovePrompt: 'AbovePromptSite',
+  AbovePromptList: 'AbovePromptSite',
+  BesidePrompt: 'BesidePrompt',
+  BesidePromptList: 'BesidePrompt',
+  AgentRow: 'AgentRowBody',
+  CommandRow: 'CommandRowSite',
+  ContextMenu: 'ContextMenuSite',
   Pane: 'PaneSite',
+  Placed: 'PlacedSite',
   Backdrop: 'BackdropSite',
+  Underlay: 'UnderlaySite',
+  UnderlayList: 'UnderlaySite',
 } as const
 
 /** densable `ye` — every surface name (`Object.keys(Nz)`). */
@@ -1269,15 +1306,18 @@ export const UI_SURFACE_NAMES = Object.freeze(Object.keys(UI_SURFACES))
 
 /**
  * densable `ze` — which surfaces raise each ui.render component.
- * `ye` = every surface; ToolProgress/TurnDuration/InfoNotice = terminal only;
- * Spinner/SessionMode/PromptHint/AbovePrompt = terminal+desktop; Pane = ye.
+ * `ye` = every surface; ToolProgress/TurnDuration/InfoNotice/Ask/Placeholder/StatusLine/Underlay = terminal only;
+ * Spinner/SessionMode/PromptHint/AbovePrompt/CommandRow = terminal+desktop; Pane/CodeBlock = ye.
  */
 export const UI_RENDER_COMPONENT_SURFACES: Readonly<
   Record<keyof typeof UI_RENDER_COMPONENTS, readonly string[]>
 > = Object.freeze({
+  Ask: ['terminal'],
   AskUserQuestion: UI_SURFACE_NAMES,
   UserMessage: UI_SURFACE_NAMES,
   AssistantMessage: UI_SURFACE_NAMES,
+  Annotation: UI_SURFACE_NAMES,
+  CodeBlock: UI_SURFACE_NAMES,
   ToolUse: UI_SURFACE_NAMES,
   ToolResult: UI_SURFACE_NAMES,
   ToolGroup: UI_SURFACE_NAMES,
@@ -1288,9 +1328,20 @@ export const UI_RENDER_COMPONENT_SURFACES: Readonly<
   InfoNotice: ['terminal'],
   SessionMode: ['terminal', 'desktop'],
   PromptHint: ['terminal', 'desktop'],
+  StatusLine: ['terminal'],
+  Placeholder: ['terminal'],
   AbovePrompt: ['terminal', 'desktop'],
+  AbovePromptList: ['terminal', 'desktop'],
+  BesidePrompt: ['terminal', 'desktop'],
+  BesidePromptList: ['terminal', 'desktop'],
+  AgentRow: ['terminal', 'desktop'],
+  CommandRow: ['terminal', 'desktop'],
+  ContextMenu: ['desktop'],
   Pane: UI_SURFACE_NAMES,
+  Placed: UI_SURFACE_NAMES,
   Backdrop: ['desktop', 'mobile'],
+  Underlay: ['terminal'],
+  UnderlayList: ['terminal'],
 })
 
 export const UI_INVALIDATE_EVENTS = [
@@ -1598,6 +1649,8 @@ export const REGISTER_FILE = 'hooks/register.ts'
 export const FUNCTION_HOOK_EVENTS = [
   'tool.call',
   'tool.check',
+  'tool.judge',
+  'tool.run',
   'ui.render',
   'ui.resolve',
   'ui.press',
@@ -1605,10 +1658,18 @@ export const FUNCTION_HOOK_EVENTS = [
   'ui.select',
   'ui.message',
   'ui.fault',
+  'ui.pointer',
   'ui.scroll',
   'ui.focus',
+  'ui.key',
+  'ui.tip',
+  'ui.offer',
+  'ui.title',
+  'ui.verbs',
+  'ui.ask',
   'agent.offer',
   'agent.spawn',
+  'agent.report',
   'prompt.submit',
   'prompt.fill',
   'prompt.suggest',
@@ -1621,6 +1682,7 @@ export const FUNCTION_HOOK_EVENTS = [
   'prompt.mention',
   'prompt.compose',
   'tool.describe',
+  'tool.offer',
   'command.run',
   'command.describe',
   'config.set',
@@ -1634,16 +1696,23 @@ export const FUNCTION_HOOK_EVENTS = [
   'session.append',
   'session.send',
   'session.compact',
+  'session.load',
   'session.attach',
   'session.detach',
   'session.measure',
+  'session.stop',
+  'session.state',
+  'session.info',
+  'session.waitUntil',
   'session.end',
   'plugin.register',
   'turn.start',
   'turn.step',
+  'turn.recache',
   'turn.complete',
   'engine.create',
   'model.complete',
+  'model.stream',
   'model.classify',
   'model.fork',
   'audio.play',
@@ -1692,6 +1761,9 @@ export const FUNCTION_HOOK_EVENTS = [
   'ui.blit',
   'fs.read',
   'fs.write',
+  'fs.remove',
+  'fs.rename',
+  'fs.copy',
   'fs.list',
   'fs.exists',
   'fs.stat',
@@ -1707,6 +1779,7 @@ export const FUNCTION_HOOK_EVENTS = [
   'clock.after',
   'clock.every',
   'http.fetch',
+  'http.stream',
   'process.run',
   'process.spawn',
   'settings.read',

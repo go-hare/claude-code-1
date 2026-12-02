@@ -20,6 +20,10 @@ import {
   registerClaudeTestBuiltinPlugin,
 } from './claudeTest.js'
 import { DIFF_PLUGIN_NAME, registerDiffBuiltinPlugin } from './diff.js'
+import {
+  EXAMPLE_PROMPTS_PLUGIN_NAME,
+  registerExamplePromptsBuiltinPlugin,
+} from './examplePrompts.js'
 import { MERMAID_PLUGIN_NAME, registerMermaidBuiltinPlugin } from './mermaid.js'
 import {
   MODS_GUIDE_PLUGIN_NAME,
@@ -29,6 +33,8 @@ import {
   PLUGIN_AUTHORING_PLUGIN_NAME,
   registerPluginAuthoringBuiltinPlugin,
 } from './pluginAuthoring.js'
+import { PRIVACY_PLUGIN_NAME, registerPrivacyBuiltinPlugin } from './privacy.js'
+import { PROMOS_PLUGIN_NAME, registerPromosBuiltinPlugin } from './promos.js'
 import {
   RESPONSIVE_MODE_PLUGIN_NAME,
   registerResponsiveModeBuiltinPlugin,
@@ -41,7 +47,20 @@ import {
   TELEMETRY_PLUGIN_NAME,
   registerTelemetryBuiltinPlugin,
 } from './telemetry.js'
+import {
+  TERMINAL_PROGRESS_PLUGIN_NAME,
+  registerTerminalProgressBuiltinPlugin,
+} from './terminalProgress.js'
 import { TIPS_PLUGIN_NAME, registerTipsBuiltinPlugin } from './tips.js'
+import {
+  TITLE_MARK_PLUGIN_NAME,
+  registerTitleMarkBuiltinPlugin,
+} from './titleMark.js'
+import {
+  isVerbsPluginAvailable,
+  registerVerbsBuiltinPlugin,
+  VERBS_PLUGIN_NAME,
+} from './verbs.js'
 import { registerWeixinBuiltinPlugin } from './weixin.js'
 import {
   YOU_SHOULD_KNOW_PLUGIN_NAME,
@@ -68,6 +87,9 @@ export function initBuiltinPlugins(): void {
   registerBuiltinPluginModule(TELEMETRY_PLUGIN_NAME, () => ({
     registerPlugin: registerTelemetryBuiltinPlugin,
   }))
+  registerBuiltinPluginModule(PRIVACY_PLUGIN_NAME, () => ({
+    registerPlugin: registerPrivacyBuiltinPlugin,
+  }))
   registerWeixinBuiltinPlugin()
   if (process.env.CLAUDE_CODE_ENTRYPOINT === 'local-agent') return
   registerBuiltinPluginModule(PLUGIN_AUTHORING_PLUGIN_NAME, () => ({
@@ -91,6 +113,23 @@ export function initBuiltinPlugins(): void {
     }))
     registerBuiltinPluginModule(DIFF_PLUGIN_NAME, () => ({
       registerPlugin: registerDiffBuiltinPlugin,
+    }))
+    registerBuiltinPluginModule(PROMOS_PLUGIN_NAME, () => ({
+      registerPlugin: registerPromosBuiltinPlugin,
+    }))
+    registerBuiltinPluginModule(TITLE_MARK_PLUGIN_NAME, () => ({
+      registerPlugin: registerTitleMarkBuiltinPlugin,
+    }))
+    registerBuiltinPluginModule(TERMINAL_PROGRESS_PLUGIN_NAME, () => ({
+      registerPlugin: registerTerminalProgressBuiltinPlugin,
+    }))
+    registerBuiltinPluginModule(EXAMPLE_PROMPTS_PLUGIN_NAME, () => ({
+      registerPlugin: registerExamplePromptsBuiltinPlugin,
+    }))
+  }
+  if (offerRemoteOff || isVerbsPluginAvailable()) {
+    registerBuiltinPluginModule(VERBS_PLUGIN_NAME, () => ({
+      registerPlugin: registerVerbsBuiltinPlugin,
     }))
   }
   registerBuiltinPluginModule(YOU_SHOULD_KNOW_PLUGIN_NAME, () => ({

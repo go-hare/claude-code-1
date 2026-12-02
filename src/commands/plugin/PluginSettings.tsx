@@ -51,6 +51,7 @@ import {
   getErrorGuidance,
   type PluginErrorExtended,
 } from './PluginErrors.js';
+import { pluginErrorMatchesPluginId } from './pluginDetailsHelpers.js';
 import {
   clampMultilineError,
   PluginConfirmList,
@@ -62,7 +63,7 @@ import type { PluginSettingsProps, ViewState } from './types.js';
 import { PluginEval } from './PluginEval.js';
 import { ValidatePlugin } from './ValidatePlugin.js';
 
-type TabId = 'discover' | 'installed' | 'marketplaces' | 'errors' | 'stats';
+type TabId = 'discover' | 'installed' | 'builtin' | 'marketplaces' | 'errors' | 'stats';
 
 /** densable `_l` — queued reload toast when the main query is still running. */
 export const PLUGIN_MENU_DEFERRED_RELOAD_MESSAGE =
@@ -146,8 +147,7 @@ function PluginList({
         continue;
       }
       const hasError = errors.some(
-        err =>
-          !isAdvisoryPluginError(err) && (err.source === pluginId || ('plugin' in err && err.plugin === pluginName)),
+        err => !isAdvisoryPluginError(err) && pluginErrorMatchesPluginId(err, pluginId, pluginName),
       );
       const status = hasError
         ? `${figures.cross} failed to load`
@@ -1141,6 +1141,7 @@ function getInitialViewState(parsedCommand: ParsedCommand): ViewState {
 
 function getInitialTab(viewState: ViewState): TabId {
   if (viewState.type === 'manage-plugins') return 'installed';
+  if (viewState.type === 'manage-builtins') return 'builtin';
   if (viewState.type === 'stats') return 'stats';
   if (viewState.type === 'manage-marketplaces') return 'marketplaces';
   return 'discover';
@@ -1297,6 +1298,9 @@ export function PluginSettings({
         break;
       case 'installed':
         setViewState({ type: 'manage-plugins' });
+        break;
+      case 'builtin':
+        setViewState({ type: 'manage-builtins' });
         break;
       case 'marketplaces':
         setViewState({ type: 'manage-marketplaces' });
@@ -1512,6 +1516,17 @@ export function PluginSettings({
             targetPlugin={viewState.type === 'manage-plugins' ? viewState.targetPlugin : undefined}
             targetMarketplace={viewState.type === 'manage-plugins' ? viewState.targetMarketplace : undefined}
             action={viewState.type === 'manage-plugins' ? viewState.action : undefined}
+          />
+        </Tab>
+        <Tab id="builtin" title="Built-in">
+          <ManagePlugins
+            isBuiltinTab
+            setViewState={setViewState}
+            setResult={setResult}
+            onManageComplete={markPluginsChanged}
+            onSearchModeChange={setChildSearchActive}
+            targetPlugin={viewState.type === 'manage-builtins' ? viewState.targetPlugin : undefined}
+            action={viewState.type === 'manage-builtins' ? viewState.action : undefined}
           />
         </Tab>
         <Tab id="marketplaces" title="Marketplaces">

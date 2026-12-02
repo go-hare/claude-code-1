@@ -95,6 +95,14 @@ export type UiRenderHostResult = {
 }
 
 /**
+ * Official 2.1.333 (#297): anti-flash hold windows when a mod draws and
+ * answers in time (100 ms for general mod render sites; 16 ms for prompt text
+ * decorations).
+ */
+export const MOD_DRAW_ANTI_FLASH_HOLD_MS = 100
+export const PROMPT_TEXT_ANTI_FLASH_HOLD_MS = 16
+
+/**
  * densable `ac.useRenderInput` + `ac.useRenderHook` analog: evaluateUiRender
  * for a terminal ui.render component, then expose rewritten engine props or
  * a plugin tree. When no hook matches, returns the engine props unchanged.
@@ -104,6 +112,7 @@ export function useUiRenderHost(opts: {
   requestId: string
   props: Record<string, unknown>
   viewport: { columns: number; rows: number; isFullscreen?: boolean }
+  holdMs?: number
 }): UiRenderHostResult {
   const staticFrame = useContext(StaticRenderContext)
   const isFullscreen = opts.viewport.isFullscreen ?? isFullscreenEnvEnabled()
@@ -178,6 +187,8 @@ export function useUiRenderHost(opts: {
   >(undefined)
 
   const hadHookRef = useRef(false)
+  const [holdExpired, setHoldExpired] = useState(false)
+  const holdMs = opts.holdMs ?? MOD_DRAW_ANTI_FLASH_HOLD_MS
 
   useEffect(() => {
     if (!hasHook) {
@@ -185,11 +196,16 @@ export function useUiRenderHost(opts: {
         hadHookRef.current = false
         setSettled(undefined)
       }
+      setHoldExpired(false)
       return
     }
     hadHookRef.current = true
     if (staticFrame) return
     let cancelled = false
+    setHoldExpired(false)
+    const holdTimer = setTimeout(() => {
+      if (!cancelled) setHoldExpired(true)
+    }, holdMs)
     const abort = new AbortController()
     const eventPayload: Record<string, unknown> = {
       surface: 'terminal',
@@ -205,6 +221,7 @@ export function useUiRenderHost(opts: {
     void evaluateUiRender(eventPayload, abort.signal).then(
       answer => {
         if (cancelled) return
+        clearTimeout(holdTimer)
         const engineProps = enginePropsFromTree(answer)
         const pluginTree = hasRenderablePluginNode(answer) ? answer : undefined
         const drawn = pluginTree !== undefined ? answer : RZ
@@ -218,6 +235,7 @@ export function useUiRenderHost(opts: {
         })
       },
       err => {
+        clearTimeout(holdTimer)
         logForDebugging(
           `ui.render (${opts.component} ${opts.requestId}): site failed: ${err instanceof Error ? err.message : String(err)}`,
           { level: 'error' },
@@ -229,15 +247,20 @@ export function useUiRenderHost(opts: {
     )
     return () => {
       cancelled = true
+      clearTimeout(holdTimer)
       abort.abort()
     }
     // evalKey identifies component/requestId/viewport/props/version together.
-  }, [evalKey, hasHook, staticFrame])
+  }, [evalKey, hasHook, staticFrame, holdMs])
 
   if (isEngineFallback(settled?.drawn)) {
     engineDrewRef.current = true
   }
-  const canDrawFallback = engineDrewRef.current || staticFrame
+  // Official 2.1.333 (#297): hold drawing during the 100ms (or 16ms for prompt
+  // text) window when a mod hooks this site so answering in time never flashes
+  // blank rows, spinner/turn summary, or raw uncolored text.
+  const canDrawFallback =
+    staticFrame || (engineDrewRef.current && holdExpired) || holdExpired
   const drawPending = hasHook && settled === undefined && !canDrawFallback
   const minHeight = useHeldSiteRows({
     isOff: siteIsOff(hasHook, { props: renderProps }),

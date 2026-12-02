@@ -340,6 +340,21 @@ function engineTool(
           ...(input.isDeferred !== undefined && {
             isDeferred: input.isDeferred,
           }),
+          ...(input.isReadOnly !== undefined && {
+            isReadOnly: input.isReadOnly,
+          }),
+          ...(input.isConcurrencySafe !== undefined && {
+            isConcurrencySafe: input.isConcurrencySafe,
+          }),
+          ...(input.isDestructive !== undefined && {
+            isDestructive: input.isDestructive,
+          }),
+          ...(input.runsCode !== undefined && { runsCode: input.runsCode }),
+          ...(input.searchHint !== undefined && {
+            searchHint: input.searchHint,
+          }),
+          ...(input.whenToUse !== undefined && { whenToUse: input.whenToUse }),
+          ...(input.title !== undefined && { title: input.title }),
         },
       ])
     },
@@ -400,7 +415,14 @@ function Sg(plugin: string, environmentId: string): Record<string, unknown> {
             ),
           )
         }
-        return hostOp(environmentId, 'prompt.submit', [{ text }])
+        return hostOp(environmentId, 'prompt.submit', [
+          {
+            text,
+            ...(rec?.asUser === true ? { asUser: true } : {}),
+            ...(rec?.consent !== undefined ? { consent: rec.consent } : {}),
+            ...(rec?.wait !== undefined ? { wait: rec.wait } : {}),
+          },
+        ])
       })
     },
     read: () => hostOp(environmentId, 'prompt.read', [{}]),
@@ -446,16 +468,36 @@ function engineStore(
     return value
   }
   return {
-    get: async (key: unknown) =>
-      hostOp(environmentId, 'store.get', [{ key: keyOf(key, 'get') }]),
-    set: async (key: unknown, value: unknown) => {
-      await hostOp(environmentId, 'store.set', [
-        { key: keyOf(key, 'set'), value: storeJsonValue(value, plugin) },
+    get: async (key: unknown, opts?: unknown) => {
+      const rec = isEventRecord(opts) ? opts : undefined
+      return hostOp(environmentId, 'store.get', [
+        {
+          key: keyOf(key, 'get'),
+          ...(rec?.isVersioned === true ? { isVersioned: true } : {}),
+        },
       ])
     },
-    delete: async (key: unknown) => {
-      await hostOp(environmentId, 'store.delete', [
-        { key: keyOf(key, 'delete') },
+    set: async (key: unknown, value: unknown, opts?: unknown) => {
+      const rec = isEventRecord(opts) ? opts : undefined
+      return hostOp(environmentId, 'store.set', [
+        {
+          key: keyOf(key, 'set'),
+          value: storeJsonValue(value, plugin),
+          ...(typeof rec?.ifVersion === 'number'
+            ? { ifVersion: rec.ifVersion }
+            : {}),
+        },
+      ])
+    },
+    delete: async (key: unknown, opts?: unknown) => {
+      const rec = isEventRecord(opts) ? opts : undefined
+      return hostOp(environmentId, 'store.delete', [
+        {
+          key: keyOf(key, 'delete'),
+          ...(typeof rec?.ifVersion === 'number'
+            ? { ifVersion: rec.ifVersion }
+            : {}),
+        },
       ])
     },
     keys: () => hostOp(environmentId, 'store.keys', [{}]),
@@ -595,15 +637,40 @@ function engineAudio(
   }
 }
 
-/** densable `ag` `$.fs` including ancestors. */
+/** densable `ag` `$.fs` including ancestors, remove, rename, copy, CAS, byte writes. */
 function engineFs(environmentId: string): Record<string, unknown> {
   return {
     read: (path: unknown, opts?: unknown) => {
       const as = isEventRecord(opts) ? opts.as : undefined
       return hostOp(environmentId, 'fs.read', [{ path, as: as ?? 'text' }])
     },
-    write: (path: unknown, text: unknown) =>
-      hostOp(environmentId, 'fs.write', [{ path, text }]),
+    write: (path: unknown, text: unknown, opts?: unknown) => {
+      const rec = isEventRecord(opts) ? opts : undefined
+      return hostOp(environmentId, 'fs.write', [
+        {
+          path,
+          text,
+          ...(typeof rec?.ifVersion === 'number'
+            ? { ifVersion: rec.ifVersion }
+            : {}),
+        },
+      ])
+    },
+    remove: (path: unknown, opts?: unknown) => {
+      const rec = isEventRecord(opts) ? opts : undefined
+      return hostOp(environmentId, 'fs.remove', [
+        {
+          path,
+          ...(typeof rec?.ifVersion === 'number'
+            ? { ifVersion: rec.ifVersion }
+            : {}),
+        },
+      ])
+    },
+    rename: (from: unknown, to: unknown) =>
+      hostOp(environmentId, 'fs.rename', [{ from, to }]),
+    copy: (from: unknown, to: unknown) =>
+      hostOp(environmentId, 'fs.copy', [{ from, to }]),
     list: (path: unknown = '.') => hostOp(environmentId, 'fs.list', [{ path }]),
     exists: (path: unknown) => hostOp(environmentId, 'fs.exists', [{ path }]),
     stat: (path: unknown, opts?: unknown) => {
@@ -720,7 +787,11 @@ export function pluginEngine(
       async get(ref: unknown) {
         return hostOp(environmentId, 'state.get', [ref])
       },
-      async set(ref: unknown, value: unknown, opts?: { ifVersion?: number }) {
+      async set(
+        ref: unknown,
+        value: unknown,
+        opts?: { ifVersion?: number; lasts?: 'transcript' },
+      ) {
         return hostOp(
           environmentId,
           'state.set',
@@ -747,11 +818,23 @@ export function pluginEngine(
           { text: String(text), to: opts?.to ?? 'transcript' },
         ]).catch(() => {})
       },
-      toast(text: unknown, opts?: { timeoutMs?: number }) {
+      toast(
+        text: unknown,
+        opts?: {
+          timeoutMs?: number
+          place?: 'bar'
+          key?: string
+          priority?: 'low' | 'medium'
+          isRemoval?: boolean
+        },
+      ) {
         uiLog.push({
           type: 'toast',
           text: String(text),
           timeoutMs: opts?.timeoutMs,
+          ...(opts?.place !== undefined ? { place: opts.place } : {}),
+          ...(opts?.key !== undefined ? { key: opts.key } : {}),
+          ...(opts?.priority !== undefined ? { priority: opts.priority } : {}),
         })
         void hostOp(environmentId, 'ui.toast', [
           {
@@ -759,6 +842,12 @@ export function pluginEngine(
             ...(typeof opts?.timeoutMs === 'number'
               ? { timeoutMs: opts.timeoutMs }
               : {}),
+            ...(opts?.place !== undefined ? { place: opts.place } : {}),
+            ...(opts?.key !== undefined ? { key: opts.key } : {}),
+            ...(opts?.priority !== undefined
+              ? { priority: opts.priority }
+              : {}),
+            ...(opts?.isRemoval === true ? { isRemoval: true } : {}),
           },
         ]).catch(() => {})
       },
@@ -829,6 +918,19 @@ export function pluginEngine(
         }
         return hostOp(environmentId, 'ui.resolve', [input])
       },
+      render(input: unknown) {
+        const rec = isEventRecord(input) ? input : {}
+        return hostOp(environmentId, 'ui.render', [
+          {
+            component: rec.component,
+            ...(rec.props !== undefined ? { props: rec.props } : {}),
+            ...(rec.surface !== undefined ? { surface: rec.surface } : {}),
+            ...(rec.requestId !== undefined
+              ? { requestId: rec.requestId }
+              : {}),
+          },
+        ])
+      },
       open(input: unknown) {
         const rec = isEventRecord(input) ? input : {}
         return hostOp(environmentId, 'ui.open', [
@@ -842,13 +944,19 @@ export function pluginEngine(
             ...(rec.holdToasts !== undefined && { holdToasts: rec.holdToasts }),
             ...(rec.rows !== undefined && { rows: rec.rows }),
             ...(rec.columns !== undefined && { columns: rec.columns }),
+            ...(rec.placement !== undefined && { placement: rec.placement }),
+            ...(rec.wait !== undefined && { wait: rec.wait }),
           },
         ])
       },
       close(input: unknown) {
         const rec = isEventRecord(input) ? input : {}
         return hostOp(environmentId, 'ui.close', [
-          { id: rec.id, origin: { kind: 'plugin' } },
+          {
+            id: rec.id,
+            origin: { kind: 'plugin' },
+            ...('value' in rec ? { value: rec.value } : {}),
+          },
         ])
       },
       panes: () => hostOp(environmentId, 'ui.panes', [{}]),
@@ -943,6 +1051,17 @@ export function pluginEngine(
           sessionSendPayload(input),
         ])
       },
+      info: () => hostOp(environmentId, 'session.info', [{}]),
+      append: (input: unknown) => {
+        const rec = isEventRecord(input) ? input : {}
+        return hostOp(environmentId, 'session.append', [rec])
+      },
+      load: (input?: unknown) => {
+        const rec = isEventRecord(input) ? input : {}
+        return hostOp(environmentId, 'session.load', [rec])
+      },
+      waitUntil: (work: unknown) =>
+        hostOp(environmentId, 'session.waitUntil', [{ work }]),
       compact: (input?: unknown) => {
         const instructions = isEventRecord(input)
           ? input.instructions
@@ -998,7 +1117,11 @@ export function pluginEngine(
                           ? { headers: { ...init.headers } }
                           : {}),
                         ...(init.body !== undefined && {
-                          body: String(init.body),
+                          body:
+                            isEventRecord(init.body) &&
+                            typeof init.body.base64 === 'string'
+                              ? { base64: init.body.base64 }
+                              : String(init.body),
                         }),
                         ...(init.auth !== undefined && {
                           auth: String(init.auth),
@@ -1006,11 +1129,53 @@ export function pluginEngine(
                         ...(init.socketPath !== undefined && {
                           socketPath: String(init.socketPath),
                         }),
+                        ...(typeof init.timeoutMs === 'number' && {
+                          timeoutMs: init.timeoutMs,
+                        }),
+                        ...(init.redirect !== undefined && {
+                          redirect: init.redirect,
+                        }),
                       }
                     : init,
                 }),
           },
         ])
+      },
+      stream: (url: unknown, init?: unknown) => {
+        const normalizedInit = isEventRecord(init)
+          ? {
+              ...(init.method !== undefined && {
+                method: String(init.method),
+              }),
+              ...(init.headers !== undefined && isEventRecord(init.headers)
+                ? { headers: { ...init.headers } }
+                : {}),
+              ...(init.body !== undefined && {
+                body:
+                  isEventRecord(init.body) &&
+                  typeof init.body.base64 === 'string'
+                    ? { base64: init.body.base64 }
+                    : String(init.body),
+              }),
+              ...(init.auth !== undefined && { auth: String(init.auth) }),
+              ...(typeof init.timeoutMs === 'number' && {
+                timeoutMs: init.timeoutMs,
+              }),
+              ...(init.redirect !== undefined && { redirect: init.redirect }),
+            }
+          : undefined
+        return (async function* () {
+          if (typeof url !== 'string' || url === '') {
+            throw new Error(`${mod.name}: $.http.stream takes a URL`)
+          }
+          const gen = (await hostOp(environmentId, 'http.stream', [
+            {
+              url,
+              ...(normalizedInit !== undefined ? { init: normalizedInit } : {}),
+            },
+          ])) as AsyncGenerator<{ text: string }, unknown, unknown>
+          return yield* gen
+        })()
       },
     },
     process: {
@@ -1029,6 +1194,12 @@ export function pluginEngine(
                         ...(init.timeoutMs !== undefined && {
                           timeoutMs: init.timeoutMs,
                         }),
+                        ...(init.terminal !== undefined && {
+                          terminal: init.terminal,
+                        }),
+                        ...(init.sandbox !== undefined && {
+                          sandbox: init.sandbox,
+                        }),
                       }
                     : init,
                 }),
@@ -1042,6 +1213,10 @@ export function pluginEngine(
                 ...(input.cwd !== undefined && { cwd: input.cwd }),
                 ...(input.env !== undefined && { env: input.env }),
                 ...(input.input !== undefined && { input: input.input }),
+                ...(input.terminal !== undefined && {
+                  terminal: input.terminal,
+                }),
+                ...(input.sandbox !== undefined && { sandbox: input.sandbox }),
               },
             ]
           : [input]
@@ -1153,6 +1328,25 @@ export function pluginEngine(
           }
           throw err
         }
+      },
+      stream: (input: unknown, options?: { signal?: AbortSignal }) => {
+        const signal = options?.signal
+        const normalized = isEventRecord(input)
+          ? normalizeModelCompleteInput(input)
+          : input
+        return (async function* () {
+          if (signal?.aborted === true) {
+            return {
+              isAnswered: false,
+              reason: 'aborted',
+              usage: { ...EMPTY_MODEL_USAGE },
+            }
+          }
+          const gen = (await hostOp(environmentId, 'model.stream', [
+            normalized,
+          ])) as AsyncGenerator<{ text: string }, unknown, unknown>
+          return yield* gen
+        })()
       },
       fork: (input: unknown) => hostOp(environmentId, 'model.fork', [input]),
       classify: (text: unknown, labels: unknown, options?: unknown) =>
@@ -1374,6 +1568,7 @@ export async function callPluginInterface(
   args: unknown[] = [],
   callers: unknown[] = [],
   hookOrigin?: readonly HookOriginEntry[],
+  options?: { signal?: AbortSignal; agentId?: string; tool_use_id?: string },
 ): Promise<unknown> {
   if (fhState().workerReplacementPromise !== undefined) {
     await waitForWorkerReplacement('interface.call')
@@ -1389,7 +1584,24 @@ export async function callPluginInterface(
       const table = own?.[call.name]
       const method = table?.[call.method]
       if (typeof method === 'function') {
-        return await method(...clonedArgs)
+        // Official 2.1.333 (#195): streaming noun methods (`async function*`)
+        // and second parameter with no default receives `{ signal }`.
+        const invokeArgs =
+          method.length >= 2 && clonedArgs.length < 2
+            ? [
+                clonedArgs[0],
+                { signal: options?.signal ?? new AbortController().signal },
+              ]
+            : clonedArgs
+        const out = method(...invokeArgs)
+        if (
+          out !== null &&
+          typeof out === 'object' &&
+          Symbol.asyncIterator in (out as object)
+        ) {
+          return out
+        }
+        return await out
       }
       const engine = pluginEngine({ name: environmentId }, environmentId)
       const ns = engine[call.name]

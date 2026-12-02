@@ -303,10 +303,27 @@ export async function initialize(): Promise<void> {
   state.unregisterCleanup = registerWeakSkillWatcherCleanup(state)
 }
 
+const GIT_DIR_SEGMENT_RE = /(?:^|[/\\])\.git(?:[/\\]|$)/
+
+function isPathInsideRoot(
+  root: string,
+  target: string,
+  allowEqual: boolean,
+): boolean {
+  const rel = platformPath.relative(root, target)
+  if (rel === '') return allowEqual
+  return (
+    rel !== '..' &&
+    !rel.startsWith(`..${platformPath.sep}`) &&
+    !platformPath.isAbsolute(rel)
+  )
+}
+
 /**
- * Official `ignored` predicate for skill/command chokidar watcher (#1415):
- * ignores non-file/dir/symlink entries, `.git` segments, `~/.claude/skills/.trash`,
- * and regular files not ending in `.md`.
+ * Official `ignored` predicate for skill/command chokidar watcher (#1415, 2.1.334 #537):
+ * ignores non-file/dir/symlink entries, `.git` segments relative to watched roots
+ * (so skills folders located under a `.git` directory still reload),
+ * `~/.claude/skills/.trash`, and regular files not ending in `.md`.
  */
 export function shouldIgnoreSkillWatchPath(
   path: string,
@@ -314,6 +331,7 @@ export function shouldIgnoreSkillWatchPath(
     | { isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }
     | undefined,
   userSkillsDir: string = platformPath.join(getClaudeConfigHomeDir(), 'skills'),
+  watchedPaths: readonly string[] = [],
 ): boolean {
   if (
     stats &&
@@ -323,10 +341,20 @@ export function shouldIgnoreSkillWatchPath(
   ) {
     return true
   }
-  if (path.split(/[/\\]/).some(dir => dir === '.git')) return true
   if (
+    GIT_DIR_SEGMENT_RE.test(path) &&
+    !watchedPaths.some(
+      root =>
+        isPathInsideRoot(root, path, true) &&
+        !GIT_DIR_SEGMENT_RE.test(platformPath.relative(root, path)),
+    )
+  ) {
+    return true
+  }
+  if (
+    (path.includes('.trash') || !platformPath.isAbsolute(path)) &&
     platformPath.relative(userSkillsDir, path).split(platformPath.sep)[0] ===
-    '.trash'
+      '.trash'
   ) {
     return true
   }
@@ -453,7 +481,8 @@ function createWatcher(
     state.testOverrides?.pollInterval ?? FILE_STABILITY_POLL_INTERVAL_MS
   const userSkillsDir = platformPath.join(getClaudeConfigHomeDir(), 'skills')
 
-  const w = chokidar.watch(state.watchedPaths, {
+  const watchedSnapshot = state.watchedPaths
+  const w = chokidar.watch(watchedSnapshot, {
     persistent: true,
     ignoreInitial: true,
     depth: 2,
@@ -461,9 +490,9 @@ function createWatcher(
       stabilityThreshold,
       pollInterval,
     },
-    // densable ignored: non-file/dir/symlink; .git; .trash; files not ending in .md
+    // densable ignored: non-file/dir/symlink; .git (relative to watched roots); .trash; files not ending in .md
     ignored: (path, stats) =>
-      shouldIgnoreSkillWatchPath(path, stats, userSkillsDir),
+      shouldIgnoreSkillWatchPath(path, stats, userSkillsDir, watchedSnapshot),
     ignorePermissionErrors: true,
     usePolling: USE_POLLING,
     interval,

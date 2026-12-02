@@ -165,13 +165,23 @@ export const call: LocalCommandCall = async (args, context) => {
       getUserContext.cache.clear?.()
       runPostCompactCleanup()
 
+      const builtDisplay = buildDisplayText(
+        context,
+        result.userDisplayMessage,
+        {
+          pre: result.preCompactTokenCount,
+          post: result.truePostCompactTokenCount,
+        },
+      )
+      const gatedDisplayText = await dispatchCompactionOutputAppend(
+        builtDisplay.displayText,
+      )
+
       return {
         type: 'compact',
         compactionResult: result,
-        ...buildDisplayText(context, result.userDisplayMessage, {
-          pre: result.preCompactTokenCount,
-          post: result.truePostCompactTokenCount,
-        }),
+        displayText: gatedDisplayText,
+        displayTextIsHintOnly: builtDisplay.displayTextIsHintOnly,
       }
     } finally {
       if (!delegatedFinallyCleanup) {
@@ -286,22 +296,49 @@ async function compactViaReactive(
         .filter(Boolean)
         .join('\n') || undefined
 
+    const builtDisplay = buildDisplayText(context, combinedMessage, {
+      pre: outcome.result!.preCompactTokenCount,
+      post: outcome.result!.truePostCompactTokenCount,
+    })
+    const gatedDisplayText = await dispatchCompactionOutputAppend(
+      builtDisplay.displayText,
+    )
+
     return {
       type: 'compact',
       compactionResult: {
         ...outcome.result!,
         userDisplayMessage: combinedMessage,
       },
-      ...buildDisplayText(context, combinedMessage, {
-        pre: outcome.result!.preCompactTokenCount,
-        post: outcome.result!.truePostCompactTokenCount,
-      }),
+      displayText: gatedDisplayText,
     }
   } finally {
     context.setStreamMode?.('requesting')
     context.setResponseLength?.(() => 0)
     context.onCompactProgress?.({ type: 'compact_end' })
     context.setSDKStatus?.(null)
+  }
+}
+
+/**
+ * Official 2.1.333 (#336): route what `/compact` prints through
+ * `session.append` with `door: 'compaction'` (rather than `door: 'command'`).
+ */
+export async function dispatchCompactionOutputAppend(
+  displayText: string,
+): Promise<string> {
+  try {
+    const { runSessionAppendDoorHook } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../utils/messageQueueManager.js') as typeof import('../../utils/messageQueueManager.js')
+    const hooked = runSessionAppendDoorHook('compaction', displayText)
+    if (hooked === undefined) return displayText
+    const res = await hooked
+    if (typeof res === 'string') return res
+    if (res && typeof res === 'object' && 'deny' in res) return ''
+    return displayText
+  } catch {
+    return displayText
   }
 }
 

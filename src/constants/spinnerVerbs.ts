@@ -1,15 +1,26 @@
+import { isSpinnerVerbsBuiltinEnabled } from '../plugins/builtinPlugins.js'
 import { getInitialSettings } from '../utils/settings/settings.js'
 
+const FALLBACK_SPINNER_VERBS = ['Working']
+
+/**
+ * Official 2.1.333 (#334/#338/#339): Shipped playful spinner verbs come from
+ * the `cc-plugin-verbs` built-in plugin. When turned off, falls back to
+ * `['Working']`, while user `spinnerVerbs` settings overrides still show.
+ */
 export function getSpinnerVerbs(): string[] {
   const settings = getInitialSettings()
   const config = settings.spinnerVerbs
+  const baseVerbs = isSpinnerVerbsBuiltinEnabled()
+    ? SPINNER_VERBS
+    : FALLBACK_SPINNER_VERBS
   if (!config) {
-    return SPINNER_VERBS
+    return baseVerbs
   }
   if (config.mode === 'replace') {
-    return config.verbs.length > 0 ? config.verbs : SPINNER_VERBS
+    return config.verbs.length > 0 ? config.verbs : baseVerbs
   }
-  return [...SPINNER_VERBS, ...config.verbs]
+  return config.verbs.length > 0 ? [...baseVerbs, ...config.verbs] : baseVerbs
 }
 
 // Spinner verbs for loading messages

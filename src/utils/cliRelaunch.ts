@@ -946,6 +946,21 @@ async function runOfficialRelaunchGCommit(): Promise<void> {
   } catch {
     /* leftover mEe .catch */
   }
+  // Official 2.1.333 (#164): notify mods via `session.end` when Claude Code
+  // restarts itself (e.g. on /tui) before tearing down and spawning the new
+  // process.
+  try {
+    const { dispatchPluginSessionEndForRelaunch } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('./plugins/functionHooks/workerAndLoader.js') as typeof import('./plugins/functionHooks/workerAndLoader.js')
+    await withTimeout(
+      dispatchPluginSessionEndForRelaunch(),
+      5000,
+      'session.end relaunch timeout',
+    )
+  } catch {
+    /* best-effort session.end during relaunch */
+  }
   try {
     const { shutdown1PEventLogging } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports

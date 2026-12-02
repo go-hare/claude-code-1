@@ -21,6 +21,7 @@ import {
   AUDIO_PLAYS_AT_ONCE,
   HOST_TEXT_LIMIT,
   HTTP_FETCH_BODY_LIMIT,
+  HTTP_FETCH_TIMEOUT_MAX_MS,
   HTTP_FETCH_TIMEOUT_MS,
   PROCESS_RUN_CAPTURE_BYTES,
   PROCESS_RUN_DEFAULT_TIMEOUT_MS,
@@ -225,6 +226,36 @@ export async function runProcess(
       childEnv[k] = v
     }
   }
+  const { isMacOsMissingGitShim, MACOS_GIT_NOT_INSTALLED_MESSAGE } =
+    await import('../gitAvailability.js')
+  if (isMacOsMissingGitShim(bin, childEnv)) {
+    return {
+      exitCode: 127,
+      stdout: '',
+      stderr: MACOS_GIT_NOT_INSTALLED_MESSAGE,
+      isStdoutTruncated: false,
+      isStderrTruncated: false,
+    }
+  }
+  const terminal = init?.terminal === true
+  const sandbox = init?.sandbox === true
+  if (terminal && childEnv.TERM === undefined) {
+    childEnv.TERM = process.env.TERM || 'xterm-256color'
+  }
+  if (sandbox) {
+    // Official 2.1.333 (#169): sandbox option marks sandboxed execution;
+    // on Windows or when sandbox is explicitly unavailable, refuse/exit non-zero.
+    if (process.platform === 'win32') {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'sandbox is not available on Windows',
+        isStdoutTruncated: false,
+        isStderrTruncated: false,
+      }
+    }
+    childEnv.CLAUDE_CODE_SANDBOX = '1'
+  }
   const child = spawn(bin, command.slice(1), {
     cwd,
     env: childEnv,
@@ -306,6 +337,16 @@ export function validateProcessSpawnRequest(req: unknown): string | undefined {
   if (input !== undefined && typeof input !== 'string') {
     return 'input is a string'
   }
+  if (req.terminal !== undefined && typeof req.terminal !== 'boolean') {
+    return 'terminal is a boolean'
+  }
+  if (
+    req.sandbox !== undefined &&
+    req.sandbox !== true &&
+    req.sandbox !== false
+  ) {
+    return 'sandbox is a boolean'
+  }
   return undefined
 }
 
@@ -320,6 +361,8 @@ export async function* spawnProcessStream(
     cwd?: string
     env?: Record<string, string>
     input?: string
+    terminal?: boolean
+    sandbox?: boolean
   },
   plugin: string,
   opts: { signal?: AbortSignal; cwd?: string } = {},
@@ -360,6 +403,22 @@ export async function* spawnProcessStream(
       }
       spawnEnv[k] = v
     }
+  }
+  const { isMacOsMissingGitShim, MACOS_GIT_NOT_INSTALLED_MESSAGE } =
+    await import('../gitAvailability.js')
+  if (isMacOsMissingGitShim(command, spawnEnv)) {
+    yield { stream: 'stderr', text: MACOS_GIT_NOT_INSTALLED_MESSAGE }
+    return { code: 127, signal: null }
+  }
+  if (req.terminal === true && spawnEnv.TERM === undefined) {
+    spawnEnv.TERM = process.env.TERM || 'xterm-256color'
+  }
+  if (req.sandbox === true) {
+    if (process.platform === 'win32') {
+      yield { stream: 'stderr', text: 'sandbox is not available on Windows' }
+      return { code: 1, signal: null }
+    }
+    spawnEnv.CLAUDE_CODE_SANDBOX = '1'
   }
   let child: ReturnType<typeof spawn>
   try {
@@ -504,6 +563,8 @@ export type GuardedHttpResponse = {
     signal: AbortSignal,
     limitMessage: string,
   ) => Promise<Buffer>
+  /** Official 2.1.333 (#170): optional chunked stream reader for `$.http.stream`. */
+  streamText?: (signal: AbortSignal) => AsyncIterable<string>
   discard: () => void
 }
 
@@ -512,7 +573,7 @@ export type GuardedHttpTransport = (
   opts: {
     method: string
     headers: Record<string, string>
-    body?: string
+    body?: string | Buffer
     signal: AbortSignal
   },
 ) => Promise<GuardedHttpResponse>
@@ -542,7 +603,7 @@ function sendSsrfGuardedHttpRequest(
   opts: {
     method: string
     headers: Record<string, string>
-    body?: string
+    body?: string | Buffer
     signal: AbortSignal
     dnsLookupOverride?: Parameters<typeof createSsrfGuardedLookup>[1]
   },
@@ -696,11 +757,44 @@ function sendSsrfGuardedHttpRequest(
           res.on('error', err => finish(err))
         })
 
+      const streamText = async function* (
+        signal: AbortSignal,
+      ): AsyncIterable<string> {
+        if (
+          opts.method === 'HEAD' ||
+          status === 204 ||
+          status === 205 ||
+          status === 304
+        ) {
+          res.resume()
+          return
+        }
+        const onStreamAbort = (): void => {
+          res.destroy(new Error('aborted'))
+        }
+        if (signal.aborted) {
+          res.destroy()
+          throw new Error('aborted')
+        }
+        signal.addEventListener('abort', onStreamAbort, { once: true })
+        try {
+          for await (const chunk of res) {
+            if (signal.aborted) throw new Error('aborted')
+            const buf =
+              typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer)
+            yield buf.toString('utf8')
+          }
+        } finally {
+          signal.removeEventListener('abort', onStreamAbort)
+        }
+      }
+
       resolveResponse({
         status,
         headers: respHeaders,
         readTextUpTo,
         readBytesStrict,
+        streamText,
         discard,
       })
     })
@@ -781,14 +875,30 @@ export async function fetchHttp(
       )
     }
   }
-  if (
-    typeof init?.body === 'string' &&
-    init.body.length > HTTP_FETCH_BODY_LIMIT
+  // Official 2.1.333 (#170): support `{ base64 }` request bodies in addition to
+  // string bodies, `timeoutMs` up to 10 minutes (`HTTP_FETCH_TIMEOUT_MAX_MS`),
+  // and `redirect: 'manual'`.
+  let decodedBody: string | Buffer | undefined
+  if (typeof init?.body === 'string') {
+    if (init.body.length > HTTP_FETCH_BODY_LIMIT) {
+      throw new Error(
+        `${prefix}$.http.fetch: ${parsedUrl.href} refused: a request body of ${init.body.length} characters is over the ${HTTP_FETCH_BODY_LIMIT}-character limit`,
+      )
+    }
+    decodedBody = init.body
+  } else if (
+    isEventRecord(init?.body) &&
+    typeof init.body.base64 === 'string'
   ) {
-    throw new Error(
-      `${prefix}$.http.fetch: ${parsedUrl.href} refused: a request body of ${init.body.length} characters is over the ${HTTP_FETCH_BODY_LIMIT}-character limit`,
-    )
+    const rawBuf = Buffer.from(init.body.base64, 'base64')
+    if (rawBuf.byteLength > HTTP_FETCH_BODY_LIMIT) {
+      throw new Error(
+        `${prefix}$.http.fetch: ${parsedUrl.href} refused: a request body of ${rawBuf.byteLength} bytes is over the ${HTTP_FETCH_BODY_LIMIT}-byte limit`,
+      )
+    }
+    decodedBody = rawBuf
   }
+  const redirectMode = init?.redirect === 'manual' ? 'manual' : 'follow'
   const callerHeaders: Record<string, string> = {}
   if (isEventRecord(init?.headers)) {
     for (const [k, v] of Object.entries(init.headers)) {
@@ -809,7 +919,7 @@ export async function fetchHttp(
     typeof init?.timeoutMs === 'number' &&
     Number.isFinite(init.timeoutMs) &&
     init.timeoutMs > 0
-      ? Math.min(init.timeoutMs, HTTP_FETCH_TIMEOUT_MS)
+      ? Math.min(Math.floor(init.timeoutMs), HTTP_FETCH_TIMEOUT_MAX_MS)
       : HTTP_FETCH_TIMEOUT_MS
   const controller = new AbortController()
   let timedOut = false
@@ -825,8 +935,7 @@ export async function fetchHttp(
     ).toUpperCase()
     let currentMethodRaw: string | undefined =
       typeof init?.method === 'string' ? init.method : undefined
-    let currentBody: string | undefined =
-      typeof init?.body === 'string' ? init.body : undefined
+    let currentBody: string | Buffer | undefined = decodedBody
     let currentHeaders: Record<string, string> = { ...mergedHeaders }
 
     let response: GuardedHttpResponse | undefined
@@ -861,7 +970,7 @@ export async function fetchHttp(
         throw reqErr
       }
 
-      if (!isRedirectStatus(response.status)) {
+      if (!isRedirectStatus(response.status) || redirectMode === 'manual') {
         break
       }
       const location = response.headers.location
@@ -975,6 +1084,123 @@ export async function fetchHttp(
     throw err
   } finally {
     clearTimeout(timer)
+  }
+}
+
+/**
+ * Official 2.1.333 (#170): `$.http.stream` — yields response text pieces as
+ * they arrive and returns `{ ok, status, headers, text: '' }`.
+ */
+export async function* streamHttp(
+  url: string,
+  init?: Record<string, unknown>,
+  plugin?: string,
+  signal?: AbortSignal,
+): AsyncGenerator<
+  { text: string },
+  {
+    ok: boolean
+    status: number
+    headers: Record<string, string>
+    text: string
+  },
+  unknown
+> {
+  const owner = plugin ?? ''
+  const prefix = owner !== '' ? `${owner}: ` : ''
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(url)
+  } catch {
+    throw new Error(`${prefix}$.http.stream: not a URL: ${String(url)}`)
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(
+      `${prefix}$.http.stream: ${parsedUrl.href} refused: http or https only`,
+    )
+  }
+  if (parsedUrl.username !== '' || parsedUrl.password !== '') {
+    throw new Error(
+      `${prefix}$.http.stream: ${parsedUrl.host} refused: credentials in the URL`,
+    )
+  }
+  if (isBlockedHostnameOrIp(parsedUrl.hostname, { allowLoopback: false })) {
+    throw new Error(
+      `${prefix}$.http.stream: ${parsedUrl.href} refused: Request blocked by SSRF guard: ${parsedUrl.hostname} is a private/link-local/non-routable address`,
+    )
+  }
+  let authEntry: SessionAuthHandleEntry | undefined
+  if (init?.auth !== undefined) {
+    authEntry = resolveSessionAuthHandle(owner, String(init.auth))
+    if (authEntry === undefined) {
+      throw new Error(
+        `${prefix}$.http.stream: unknown auth handle; $.session.authorize() mints one`,
+      )
+    }
+  }
+  let decodedBody: string | Buffer | undefined
+  if (typeof init?.body === 'string') {
+    decodedBody = init.body
+  } else if (
+    isEventRecord(init?.body) &&
+    typeof init.body.base64 === 'string'
+  ) {
+    decodedBody = Buffer.from(init.body.base64, 'base64')
+  }
+  const callerHeaders: Record<string, string> = {}
+  if (isEventRecord(init?.headers)) {
+    for (const [k, v] of Object.entries(init.headers)) {
+      if (k.toLowerCase() === 'host') continue
+      callerHeaders[k] = String(v)
+    }
+  }
+  const headers: Record<string, string> =
+    authEntry !== undefined &&
+    parsedUrl.protocol === 'https:' &&
+    parsedUrl.host === authEntry.host
+      ? { ...callerHeaders, ...authEntry.headers }
+      : { ...callerHeaders }
+  const timeoutMs =
+    typeof init?.timeoutMs === 'number' &&
+    Number.isFinite(init.timeoutMs) &&
+    init.timeoutMs > 0
+      ? Math.min(Math.floor(init.timeoutMs), HTTP_FETCH_TIMEOUT_MAX_MS)
+      : HTTP_FETCH_TIMEOUT_MS
+  const controller = new AbortController()
+  const onParentAbort = (): void => controller.abort()
+  signal?.addEventListener('abort', onParentAbort, { once: true })
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  timer.unref?.()
+  try {
+    const method = (
+      typeof init?.method === 'string' ? init.method : 'GET'
+    ).toUpperCase()
+    const response = await sendSsrfGuardedHttpRequest(parsedUrl, {
+      method,
+      headers,
+      body: decodedBody,
+      signal: controller.signal,
+    })
+    if (response.streamText) {
+      for await (const chunk of response.streamText(controller.signal)) {
+        if (chunk !== '') yield { text: chunk }
+      }
+    } else {
+      const full = await response.readTextUpTo(
+        HTTP_FETCH_BODY_LIMIT,
+        controller.signal,
+      )
+      if (full !== '') yield { text: full }
+    }
+    return {
+      ok: response.status >= 200 && response.status < 300,
+      status: response.status,
+      headers: response.headers,
+      text: '',
+    }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', onParentAbort)
   }
 }
 

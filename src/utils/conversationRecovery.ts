@@ -92,7 +92,6 @@ const SEND_USER_FILE_TOOL_NAME: string | null = feature('KAIROS')
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
 
-const MAX_SKILL_LISTING_NAMES = 4096
 const MAX_SKILL_LISTING_NAME_LENGTH = 512
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -132,7 +131,6 @@ export function isValidAttachmentPayload(attachment: unknown): boolean {
         !('names' in e) ||
         e.names === undefined ||
         (Array.isArray(e.names) &&
-          e.names.length <= MAX_SKILL_LISTING_NAMES &&
           e.names.every(
             (name: unknown) =>
               typeof name === 'string' &&

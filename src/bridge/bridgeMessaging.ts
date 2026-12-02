@@ -113,6 +113,35 @@ export function isEligibleBridgeMessage(m: Message): boolean {
   if ((m.type === 'user' || m.type === 'assistant') && m.isVirtual) {
     return false
   }
+  // Official 2.1.333 (#283): never forward internal meta/companion user
+  // scaffolding (background command restart notices, failed-turn recovery text,
+  // or skill expansion bodies over Remote Control) as visible messages in apps.
+  if (m.type === 'user') {
+    const userExtras = m as {
+      isMeta?: boolean
+      isVisibleInTranscriptOnly?: boolean
+      turnCompanion?: boolean
+      message?: { content?: unknown }
+    }
+    if (
+      userExtras.isMeta === true ||
+      userExtras.isVisibleInTranscriptOnly === true ||
+      userExtras.turnCompanion === true
+    ) {
+      const content = userExtras.message?.content
+      const hasToolResult =
+        Array.isArray(content) &&
+        content.some(
+          block =>
+            typeof block === 'object' &&
+            block !== null &&
+            (block as { type?: unknown }).type === 'tool_result',
+        )
+      if (!hasToolResult) {
+        return false
+      }
+    }
+  }
   const hintMeta = m as {
     displayTextIsHintOnly?: boolean
     localCommandOutput?: string

@@ -190,8 +190,16 @@ type SlashCommandResult = ProcessUserInputBaseResult & {
   metaTexts?: readonly string[];
 };
 
-function slashCommandRun(command: Command, args: string): LocalCommandRun {
-  return { command: getCommandName(command), args };
+/**
+ * Official 2.1.333 (#340, gold `f_e`): Command answers name only the plugin
+ * that actually wrote the answer (`plugin` is omitted when the engine wrote it).
+ */
+export function slashCommandRun(command: Command, args: string, opts?: { plugin?: string }): LocalCommandRun {
+  return {
+    command: getCommandName(command),
+    args,
+    ...(opts?.plugin !== undefined ? { plugin: opts.plugin } : {}),
+  };
 }
 
 const DEFAULT_COMMAND_PRESENTATION_COLUMNS = 80;
@@ -275,12 +283,13 @@ function buildShortCircuitedSlashCommandResult(
   opts: {
     command: Command;
     args: string;
+    plugin?: string;
     precedingInputBlocks: ContentBlockParam[];
     uuid?: string;
     isNonInteractiveSession: boolean;
   },
 ): SlashCommandResult {
-  const { command, args, precedingInputBlocks, uuid, isNonInteractiveSession } = opts;
+  const { command, args, plugin, precedingInputBlocks, uuid, isNonInteractiveSession } = opts;
   const useUserInputMessage = isNonInteractiveSession || precedingInputBlocks.length > 0;
   if (text === undefined && metaContext.length === 0 && !useUserInputMessage) {
     return {
@@ -307,7 +316,7 @@ function buildShortCircuitedSlashCommandResult(
         ? []
         : [
             createCommandInputMessage(`<local-command-stdout>${text}</local-command-stdout>`, {
-              commandRun: slashCommandRun(command, args),
+              commandRun: slashCommandRun(command, args, { plugin }),
             }),
           ]),
       ...metaContext.map(entry => createUserMessage({ content: entry, isMeta: true })),
@@ -332,9 +341,14 @@ function getLocalCommandTagFromMessage(msg: Message): 'local-command-stdout' | '
   return undefined;
 }
 
-function retellSlashCommandResult(
+/**
+ * Official 2.1.333 (#340, gold `Wo`): When a command answer is rewritten,
+ * `commandRun.plugin` names ONLY the plugin that wrote the new text (dropping
+ * any previous plugin attribution when `plugin` is omitted).
+ */
+export function retellSlashCommandResult(
   ran: SlashCommandResult,
-  rewritten: { text?: string; context?: readonly string[] },
+  rewritten: { text?: string; plugin?: string; context?: readonly string[] },
 ): SlashCommandResult | undefined {
   if (ran.shouldQuery || ran.nextInput !== undefined) {
     return undefined;
@@ -351,8 +365,22 @@ function retellSlashCommandResult(
     }
     const existing = messages[idx]!;
     const tag = getLocalCommandTagFromMessage(existing) ?? 'local-command-stdout';
+    const existingRun = isSystemLocalCommandMessage(existing)
+      ? (existing.commandRun as LocalCommandRun | undefined)
+      : undefined;
+    const nextCommandRun =
+      existingRun !== undefined
+        ? {
+            command: existingRun.command,
+            args: existingRun.args,
+            ...(rewritten.plugin !== undefined ? { plugin: rewritten.plugin } : {}),
+          }
+        : undefined;
     const replacement = isSystemLocalCommandMessage(existing)
-      ? createCommandInputMessage(`<${tag}>${rewritten.text}</${tag}>`)
+      ? createCommandInputMessage(`<${tag}>${rewritten.text}</${tag}>`, {
+          ...(nextCommandRun !== undefined ? { commandRun: nextCommandRun } : {}),
+          ...(existing.isDisplayOnly !== undefined ? { isDisplayOnly: existing.isDisplayOnly } : {}),
+        })
       : createUserMessage({ content: `<${tag}>${rewritten.text}</${tag}>` });
     messages = messages.with(idx, replacement);
   }
@@ -1305,6 +1333,8 @@ async function processSlashCommandBody(
 
         const outRecord = isPlainRecord(chainOut) ? chainOut : {};
         const answeredText = typeof outRecord.text === 'string' ? outRecord.text : undefined;
+        const answeredPlugin =
+          typeof outRecord.plugin === 'string' && outRecord.plugin !== '' ? outRecord.plugin : undefined;
         const hasAnsweredContext = Array.isArray(outRecord.context);
         const answeredContext = hasAnsweredContext
           ? (outRecord.context as unknown[]).filter((item): item is string => typeof item === 'string' && item !== '')
@@ -1316,6 +1346,7 @@ async function processSlashCommandBody(
           return buildShortCircuitedSlashCommandResult(answeredText, answeredContext, {
             command: resolvedCommand,
             args: parsedArgs,
+            plugin: answeredPlugin,
             precedingInputBlocks,
             uuid,
             isNonInteractiveSession: context.options.isNonInteractiveSession === true,
@@ -1330,6 +1361,7 @@ async function processSlashCommandBody(
         }
         const retold = retellSlashCommandResult(coreEntry.ran, {
           text: textUnchanged ? undefined : answeredText,
+          plugin: textUnchanged ? undefined : answeredPlugin,
           context: contextUnchanged ? undefined : answeredContext,
         });
         if (!retold) {
@@ -1345,6 +1377,7 @@ async function processSlashCommandBody(
               {
                 command: resolvedCommand,
                 args: coreEntry.args,
+                plugin: textUnchanged ? undefined : answeredPlugin,
                 precedingInputBlocks,
                 uuid,
                 isNonInteractiveSession: context.options.isNonInteractiveSession === true,
@@ -2638,23 +2671,28 @@ async function getMessagesForPromptSlashCommand(
     );
   }
 
+  const markTurnCompanion = <T extends Message>(msg: T): T =>
+    msg.type === 'user' ? ({ ...msg, turnCompanion: true } as T) : msg;
+
   const messages = [
     createUserMessage({
       content: metadata,
       uuid,
     }),
-    createUserMessage({
-      content: mainMessageContent,
-      isMeta: true,
-      ...(promptShellHandOff.length > 0 && {
-        promptShellHandOff: {
-          agentId: context.agentId ?? null,
-          commands: promptShellHandOff,
-        },
+    ...[
+      createUserMessage({
+        content: mainMessageContent,
+        isMeta: true,
+        ...(promptShellHandOff.length > 0 && {
+          promptShellHandOff: {
+            agentId: context.agentId ?? null,
+            commands: promptShellHandOff,
+          },
+        }),
       }),
-    }),
-    ...attachmentMessages,
-    ...hookMessages,
+      ...attachmentMessages,
+      ...hookMessages,
+    ].map(markTurnCompanion),
     createAttachmentMessage({
       type: 'command_permissions',
       allowedTools: additionalAllowedTools,

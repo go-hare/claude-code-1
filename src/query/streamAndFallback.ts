@@ -33,6 +33,7 @@ import { createAttachmentMessage } from '../utils/attachments.js'
 import { injectBatchingReminder } from '../utils/batchingReminder.js'
 import { getContextWindowForModel } from '../utils/context.js'
 import { logAntError, logForDebugging } from '../utils/debug.js'
+import { isAbortError } from '../utils/errors.js'
 import { ImageResizeError } from '../utils/imageResizer.js'
 import { ImageSizeError } from '../utils/imageValidation.js'
 import { logError } from '../utils/log.js'
@@ -1897,6 +1898,21 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
       querySource,
       clearExactOnBareEnd: false,
     })
+    // Official 2.1.332 (#74): interrupting a turn while a mod's `turn.step`
+    // hook is waiting throws AbortError('user-cancel'); treat abort as
+    // `aborted_streaming` ("Interrupted") rather than a model error showing
+    // "user-cancel".
+    if (isAbortError(error) || toolUseContext.abortController.signal.aborted) {
+      if (streamingToolExecutor) {
+        yield* yieldMissingToolResultBlocks(
+          assistantMessages,
+          'Request was aborted.',
+          collectAnsweredToolUseIds(toolResults, yieldedToolResultIds),
+        )
+      }
+      yield* leftoverDrainSpinnerModes()
+      return { ok: false, terminal: { reason: 'aborted_streaming' } }
+    }
     logError(error)
     const errMsg = error instanceof Error ? error.message : String(error)
     logEvent('tengu_query_error', {

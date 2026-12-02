@@ -241,3 +241,115 @@ export function gateHeadersHelperPaneForAction(options: {
   }
   return formatHeadersHelperPaneMismatch(result);
 }
+
+/**
+ * Official 2.1.334 (#494, gold `Nse` in `chunk-mdqqrn12.js`):
+ * Match a load error to a specific `pluginId` (`name@marketplace`).
+ * If the error's `source` identifies a different qualified `name@other-marketplace`,
+ * do NOT match it to a working namesake from another marketplace.
+ */
+export function pluginErrorMatchesPluginId(
+  err: { source?: string; plugin?: string },
+  pluginId: string,
+  pluginName: string,
+): boolean {
+  if (err.source === pluginId) return true;
+  if (typeof err.source === 'string' && err.source.includes('@')) {
+    return false;
+  }
+  return typeof err.plugin === 'string' && err.plugin === pluginName;
+}
+
+/**
+ * Official 2.1.334 (#494): Deduplicate disabled favorites in the Installed tab
+ * so a plugin appearing in Favorites is never listed a second time in the
+ * disabled list.
+ */
+export function dedupeDisabledFavoriteItems<T extends { id: string }>(
+  favoriteItems: readonly T[],
+  disabledItems: readonly T[],
+): T[] {
+  if (favoriteItems.length === 0) return [...disabledItems];
+  const favoriteIds = new Set(favoriteItems.map(item => item.id));
+  return disabledItems.filter(item => !favoriteIds.has(item.id));
+}
+
+export type ModNounGraphEntry = {
+  name: string;
+  pluginStorageId?: string;
+  /** Nouns this mod provides (e.g. from `on('mod.nouns', ...)` / `scan.adds` / `provides`). */
+  providesNouns?: readonly string[];
+  /** Nouns or `noun.event` calls this mod invokes (e.g. from `scan.calls` / `callsNouns`). */
+  callsNouns?: readonly string[];
+  scan?: {
+    calls?: readonly string[];
+    adds?: readonly string[];
+    provides?: readonly string[];
+  };
+};
+
+function extractProvidedNouns(mod: ModNounGraphEntry): Set<string> {
+  const nouns = new Set<string>();
+  for (const list of [mod.providesNouns, mod.scan?.adds, mod.scan?.provides]) {
+    if (!list) continue;
+    for (const entry of list) {
+      const noun = entry.split('.')[0]?.trim();
+      if (noun) nouns.add(noun);
+    }
+  }
+  return nouns;
+}
+
+function extractCalledNouns(mod: ModNounGraphEntry): Set<string> {
+  const nouns = new Set<string>();
+  for (const list of [mod.callsNouns, mod.scan?.calls]) {
+    if (!list) continue;
+    for (const entry of list) {
+      const noun = entry.split('.')[0]?.trim();
+      if (noun) nouns.add(noun);
+    }
+  }
+  return nouns;
+}
+
+/**
+ * Official 2.1.333 (#197, gold `chunk-4pechnyq.js @195460`):
+ * Return the sorted list of mod names that call any noun provided by the
+ * given plugin/mod (`Used by` row in `/plugin` details).
+ */
+export function getModNounConsumersForPlugin(
+  pluginIdOrName: string,
+  loadedMods: readonly ModNounGraphEntry[],
+): string[] {
+  const targetShortName = pluginIdOrName.includes('@')
+    ? (pluginIdOrName.split('@')[0] ?? pluginIdOrName)
+    : pluginIdOrName;
+  const providerMods = loadedMods.filter(
+    mod =>
+      mod.pluginStorageId === pluginIdOrName ||
+      mod.name === pluginIdOrName ||
+      mod.name === targetShortName ||
+      mod.name === `builtin:${targetShortName}`,
+  );
+  if (providerMods.length === 0) return [];
+  const providedNouns = new Set<string>();
+  for (const mod of providerMods) {
+    for (const noun of extractProvidedNouns(mod)) {
+      providedNouns.add(noun);
+    }
+  }
+  if (providedNouns.size === 0) return [];
+  const providerSet = new Set(providerMods);
+  const consumers = new Set<string>();
+  for (const mod of loadedMods) {
+    if (providerSet.has(mod)) continue;
+    const called = extractCalledNouns(mod);
+    for (const noun of providedNouns) {
+      if (called.has(noun)) {
+        consumers.add(mod.name.replace(/^builtin:/, ''));
+        break;
+      }
+    }
+  }
+  return [...consumers].sort((a, b) => a.localeCompare(b));
+}

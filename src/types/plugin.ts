@@ -13,6 +13,19 @@ import type { HooksSettings } from '../utils/settings/types.js'
 export type { PluginAuthor, PluginManifest, CommandMetadata }
 
 /**
+ * Official 2.1.333 (#158): Built-in plugin group categories shown in the `/plugin` Built-in tab.
+ */
+export type BuiltinPluginCategory =
+  | 'interface'
+  | 'commands'
+  | 'model-input'
+  | 'skills-and-agents'
+  | 'notices'
+  | 'background'
+  | 'security'
+  | 'other'
+
+/**
  * Definition for a built-in plugin that ships with the CLI.
  * Built-in plugins appear in the /plugin UI and can be enabled/disabled by
  * users (persisted to user settings).
@@ -20,6 +33,12 @@ export type { PluginAuthor, PluginManifest, CommandMetadata }
 export type BuiltinPluginDefinition = {
   /** Plugin name (used in `{name}@builtin` identifier) */
   name: string
+  /** Plain human-readable display name shown in `/plugin` (Official 2.1.333 #158 / #335) */
+  displayName?: string
+  /** Short one-line summary shown next to the plugin name in `/plugin` Built-in tab */
+  summary?: string
+  /** Grouping category for the `/plugin` Built-in tab */
+  category?: BuiltinPluginCategory
   /** Description shown in the /plugin UI */
   description: string
   /** Optional version string */
@@ -81,6 +100,10 @@ export type LoadedPlugin = {
   repository: string // Repository identifier, usually same as source
   enabled?: boolean
   isBuiltin?: boolean // true for built-in plugins that ship with the CLI
+  /** Official 2.1.333 (#158): plain display name / summary / category for built-in plugins */
+  displayName?: string
+  summary?: string
+  category?: BuiltinPluginCategory
   /**
    * densable 2.1.246 hyo / sun — claude.ai sync `installation_preference`.
    * `required` / `auto_install` → telemetry `enabled_via=admin-install`.

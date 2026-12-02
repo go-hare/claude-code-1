@@ -587,9 +587,102 @@ type SessionStartLateLoadPayload = {
   isInteractive: boolean
 }
 
+type LateLoadedSessionStartState = {
+  startSource?: 'startup' | 'resume' | 'fork'
+  sessionId?: string
+  model?: string
+  agentType?: string
+  pluginsCovered: Set<string>
+  payload?: SessionStartLateLoadPayload
+}
+
+const lateLoadedSessionStartBySession = new Map<
+  string,
+  LateLoadedSessionStartState
+>()
+
+function getLateSessionStartState(
+  sessionId: string,
+): LateLoadedSessionStartState {
+  let state = lateLoadedSessionStartBySession.get(sessionId)
+  if (!state) {
+    state = { pluginsCovered: new Set() }
+    lateLoadedSessionStartBySession.set(sessionId, state)
+  }
+  return state
+}
+
+export function resetLateLoadedSessionStartForTests(): void {
+  lateLoadedSessionStartBySession.clear()
+}
+
+/**
+ * Official 2.1.334 (#431): run `SessionStart` hooks for plugins that finished
+ * loading after the session already started (in terminal and background
+ * sessions). Classic plugin `SessionStart` hooks for newly loaded plugins are
+ * no longer skipped, and mods on `session.start` / `SessionStart` can hear it
+ * again when late-loaded plugins finish arriving.
+ */
+export async function runLateLoadedPluginSessionStartHooks(options?: {
+  sessionId?: string
+  newPluginIds?: readonly string[]
+  signal?: AbortSignal
+}): Promise<AggregatedHookResult[]> {
+  const sessionId = options?.sessionId ?? getSessionId()
+  const state = lateLoadedSessionStartBySession.get(sessionId)
+  if (!state?.startSource) return []
+  const newlyCovered: string[] = []
+  for (const id of options?.newPluginIds ?? []) {
+    if (!state.pluginsCovered.has(id)) {
+      state.pluginsCovered.add(id)
+      newlyCovered.push(id)
+    }
+  }
+  if (
+    options?.newPluginIds !== undefined &&
+    options.newPluginIds.length > 0 &&
+    newlyCovered.length === 0
+  ) {
+    return []
+  }
+  const results: AggregatedHookResult[] = []
+  for await (const res of executeSessionStartHooks(
+    state.startSource,
+    state.sessionId ?? sessionId,
+    state.agentType,
+    state.model,
+    options?.signal,
+    undefined,
+    undefined,
+    undefined,
+    {
+      newPluginsOnly: {
+        owed: plugins =>
+          plugins.filter(p => !state.pluginsCovered.has(p.pluginId)),
+      },
+      onMatched: matched => {
+        for (const p of matched) state.pluginsCovered.add(p.pluginId)
+      },
+    },
+  )) {
+    if (res.initialUserMessage) {
+      logForDebugging(
+        'Ignoring initialUserMessage from a SessionStart hook: its plugin loaded after the session started',
+        { level: 'warn' },
+      )
+      results.push({ ...res, initialUserMessage: undefined })
+    } else {
+      results.push(res)
+    }
+  }
+  return results
+}
+
 /**
  * densable `hn`. Unique English:
  * `session.start: raised for ${name} (loaded later)`.
+ * Official 2.1.334 (#431): allow mods on `session.start` to hear late-load
+ * dispatches even if they already heard an earlier `session.start`.
  * Never export minify `hn`.
  */
 function raiseSessionStartForLaterLoadedModules(
@@ -598,6 +691,7 @@ function raiseSessionStartForLaterLoadedModules(
   payload: SessionStartLateLoadPayload,
   signal?: AbortSignal,
   orphaned?: AbortSignal,
+  allowRepeat = false,
 ): void {
   if (signal?.aborted || orphaned?.aborted) return
   const effectiveSignal =
@@ -606,7 +700,7 @@ function raiseSessionStartForLaterLoadedModules(
       : (signal ?? orphaned)
   for (const mod of mods) {
     if (signal?.aborted || orphaned?.aborted) return
-    if (seen.has(mod)) continue
+    if (!allowRepeat && seen.has(mod)) continue
     seen.add(mod)
     if (!hasMatchingFunctionHook('session.start', undefined, [mod])) continue
     logForDebugging(`session.start: raised for ${mod.name} (loaded later)`)
@@ -642,9 +736,10 @@ function armLaterLoadedSessionStart(
   payload: SessionStartLateLoadPayload,
   signal?: AbortSignal,
   orphaned?: AbortSignal,
+  allowRepeat = false,
 ): void {
   const seen = new WeakSet<LoadedFunctionHooksModule>(
-    getLoadedFunctionHooksModules(),
+    allowRepeat ? [] : getLoadedFunctionHooksModules(),
   )
   setLaterLoadedSessionStart(mods =>
     raiseSessionStartForLaterLoadedModules(
@@ -653,6 +748,7 @@ function armLaterLoadedSessionStart(
       payload,
       signal,
       orphaned,
+      allowRepeat,
     ),
   )
 }
@@ -705,6 +801,16 @@ export async function* executeSessionStartHooks(
     ...resumeFields,
   }
 
+  // Official 2.1.334 (#431): record session start metadata so plugins finishing
+  // load after the session starts can still execute their SessionStart hooks.
+  if (source === 'startup' || source === 'resume' || source === 'fork') {
+    const lateState = getLateSessionStartState(resolvedId)
+    lateState.startSource = source
+    lateState.sessionId = resolvedId
+    lateState.model = model
+    lateState.agentType = resolvedAgentType
+  }
+
   // Official flo: ihr("hook_exec", ees) / try yield* S2 / finally shr
   startSessionActivity('hook_exec', STARTUP_HOOK_HOLD)
   try {
@@ -718,7 +824,14 @@ export async function* executeSessionStartHooks(
       const cwd = getCwd()
       const surface = isInteractive ? 'terminal' : null
       // densable leftover `yn` — WeakSet snapshot + Azn.set, then session.start.
-      armLaterLoadedSessionStart({ surface, isInteractive }, signal, orphaned)
+      // Official 2.1.334 (#431): allow repeat dispatch for late-loaded plugins
+      // so mods listening on SessionStart / session.start can hear it twice.
+      armLaterLoadedSessionStart(
+        { surface, isInteractive },
+        signal,
+        orphaned,
+        sessionStartOptions?.newPluginsOnly !== undefined,
+      )
       if (hasMatchingFunctionHook('session.start')) {
         logForDebugging(
           `session.start: raised (surface ${surface ?? 'none'}, ${isInteractive ? 'interactive' : 'not interactive'})`,

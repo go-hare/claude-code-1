@@ -74,6 +74,7 @@ import {
   checkPluginInputRefusal,
   fhState,
   getCurrentHeldTurnId,
+  hasMatchingFunctionHook,
   hasMatchingFunctionHookForOp,
   resolveHookCallOrigin,
   resolvePluginStorageId,
@@ -185,6 +186,18 @@ export async function runModelComplete(
       `${plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''}$.model.complete: effort must be one of low, medium, high, xhigh, max (got ${String(effort)})`,
     )
   }
+  const thinkingParam = input.thinking
+  if (thinkingParam !== undefined && typeof thinkingParam !== 'boolean') {
+    throw new Error(
+      `${plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''}$.model.complete: thinking must be a boolean`,
+    )
+  }
+  const schemaParam = input.schema
+  if (schemaParam !== undefined && !isEventRecord(schemaParam)) {
+    throw new Error(
+      `${plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''}$.model.complete: schema must be a JSON schema object`,
+    )
+  }
   const prefix = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
   const { isModelAllowed } = await import('../../model/modelAllowlist.js')
   if (!isModelAllowed(model)) {
@@ -226,18 +239,29 @@ export async function runModelComplete(
   const { createAbortController } = await import('../../abortController.js')
   const { getEmptyToolPermissionContext } = await import('../../../Tool.js')
   const systemStr = typeof input.system === 'string' ? input.system : ''
-  const systemBlocksBuilt = buildCachedBlocks(systemStr, systemBlocks)
+  const schemaInstruction =
+    schemaParam !== undefined
+      ? `Respond with valid JSON matching this JSON Schema:\n${JSON.stringify(schemaParam)}`
+      : ''
+  const combinedSystemStr =
+    systemStr !== '' && schemaInstruction !== ''
+      ? `${systemStr}\n\n${schemaInstruction}`
+      : systemStr || schemaInstruction
+  const systemBlocksBuilt = buildCachedBlocks(combinedSystemStr, systemBlocks)
   const system = Array.isArray(systemBlocksBuilt)
     ? asSystemPrompt(systemBlocksBuilt.map(b => b.text))
-    : systemStr !== ''
-      ? asSystemPrompt([systemStr])
+    : combinedSystemStr !== ''
+      ? asSystemPrompt([combinedSystemStr])
       : asSystemPrompt([])
   const userContent = buildCachedBlocks(prompt, promptBlocks)
   const controller = createAbortController()
   const started = Date.now()
-  // densable LH thinking:ve — Cae false → disabled/mechanical; undefined → adaptive
+  // Official 2.1.333 (#188): explicit `thinking: boolean` overrides default
+  // thinking config (`true` -> adaptive, `false` -> disabled).
+  const effectiveThinkingOverride =
+    typeof thinkingParam === 'boolean' ? thinkingParam : thinkingOverride
   const thinkingConfig =
-    thinkingOverride === false
+    effectiveThinkingOverride === false
       ? ({ type: 'disabled', mechanical: true } as const)
       : ({ type: 'adaptive' } as const)
   const work = queryModelWithoutStreaming({
@@ -343,10 +367,70 @@ export async function runModelComplete(
     // cost tracking must never break mod model calls
   }
   void started
+  const answeredModel =
+    typeof (response.message as { model?: unknown }).model === 'string' &&
+    (response.message as { model: string }).model !== ''
+      ? (response.message as { model: string }).model
+      : model
   if (text === '') {
-    return { isAnswered: false, reason: 'empty-reply', usage }
+    return {
+      isAnswered: false,
+      reason: 'empty-reply',
+      usage,
+      model: answeredModel,
+    }
   }
-  return { isAnswered: true, text, usage }
+  return { isAnswered: true, text, usage, model: answeredModel }
+}
+
+/**
+ * Official 2.1.333 (#187): `$.model.stream` — yields text pieces as a model
+ * completion is written and resolves to the final `ModelCompleteResult`
+ * (including `model`).
+ */
+export async function* runModelStream(
+  input: Record<string, unknown>,
+  plugin?: string,
+  signal?: AbortSignal,
+): AsyncGenerator<{ text: string }, unknown, unknown> {
+  if (signal?.aborted) {
+    return {
+      isAnswered: false,
+      reason: 'aborted',
+      usage: EMPTY_MODEL_USAGE,
+    }
+  }
+  // Allow `model.stream` hook interception or fall back to streaming chunks
+  // from `runModelComplete`.
+  if (hasMatchingFunctionHook('model.stream', input)) {
+    const hooked = await runFunctionHookChain(
+      'model.stream',
+      input,
+      async finalInput => runModelComplete(finalInput, plugin),
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin), signal },
+    )
+    if (
+      isEventRecord(hooked) &&
+      hooked.isAnswered === true &&
+      typeof hooked.text === 'string' &&
+      hooked.text !== ''
+    ) {
+      yield { text: hooked.text }
+    }
+    return hooked
+  }
+  const completed = await runModelComplete(input, plugin)
+  if (
+    isEventRecord(completed) &&
+    completed.isAnswered === true &&
+    typeof completed.text === 'string' &&
+    completed.text !== ''
+  ) {
+    yield { text: completed.text }
+  }
+  return completed
 }
 
 /** densable `v_t` — drop trailing assistant tool_use so a fork can cache-hit. */
@@ -1294,7 +1378,7 @@ export function listPluginAgents(): Array<Record<string, unknown>> {
 export function registerPluginAgent(
   input: Record<string, unknown>,
   plugin?: string,
-): { agent: string } {
+): { agent: string; dispose: () => void } {
   const nameCheck = agentRegisterNameCheck(input)
   if (nameCheck !== undefined) hostCheck('agent.register', nameCheck, plugin)
   const descriptionCheck = hostTextCheck(input.description)
@@ -1314,13 +1398,26 @@ export function registerPluginAgent(
       `${prefix !== '' ? `${prefix}: ` : ''}$.agent.register: "${name}" refused: ${specError}`,
     )
   }
+  // Official 2.1.333 (#171): `$.agent.register` returns `{ agent, dispose() }`.
+  const dispose = (): void => {
+    const existing = fhState().pluginAgents.get(id)
+    if (existing && existing.plugin === prefix) {
+      fhState().pluginAgents.delete(id)
+      const remaining = [...fhState().pluginAgents.values()].some(
+        entry => entry.plugin === prefix,
+      )
+      if (!remaining) {
+        dropPluginAgentDefinitions(prefix)
+      }
+    }
+  }
   const held = fhState().pluginAgents.get(id)
   if (held !== undefined && jsonEqual(held.spec, input)) {
-    return { agent: id }
+    return { agent: id, dispose }
   }
   fhState().pluginAgents.set(id, { plugin: prefix, spec: { ...input } })
   writePluginAgentDefinition(toPluginAgentDefinition(prefix, name, input))
-  return { agent: id }
+  return { agent: id, dispose }
 }
 
 function toPluginAgentDefinition(
@@ -1718,6 +1815,40 @@ export async function runWorkflowAgentSpawn(
   return { ok: true, value: launched }
 }
 
+async function validateAgentSpawnCwd(
+  cwd: unknown,
+): Promise<{ ok: true; resolved?: string } | { ok: false; deny: string }> {
+  if (cwd === undefined) return { ok: true }
+  if (typeof cwd !== 'string' || cwd.trim() === '') {
+    return { ok: false, deny: 'cwd must be a non-empty directory path' }
+  }
+  const { statSync } = await import('fs')
+  const { resolve } = await import('path')
+  let baseCwd = process.cwd()
+  try {
+    const { getCwd } = await import('../../cwd.js')
+    baseCwd = getCwd()
+  } catch {
+    // fallback
+  }
+  const resolved = isAbsolute(cwd) ? cwd : resolve(baseCwd, cwd)
+  try {
+    const st = statSync(resolved)
+    if (!st.isDirectory()) {
+      return {
+        ok: false,
+        deny: `cwd "${cwd}" is not a directory`,
+      }
+    }
+    return { ok: true, resolved }
+  } catch {
+    return {
+      ok: false,
+      deny: `cwd "${cwd}" does not exist or cannot be accessed`,
+    }
+  }
+}
+
 export async function runAgentSpawn(
   input: Record<string, unknown>,
   plugin?: string,
@@ -1725,18 +1856,31 @@ export async function runAgentSpawn(
   if (input.tool !== AGENT_TOOL_NAME && input.workflow === undefined) {
     hostCheck('agent.spawn', "takes the Agent tool's input", plugin)
   }
-  if (input.servesModel !== true) {
+  // Official 2.1.333 (#300): validate `cwd` unconditionally (even when no
+  // `agent.spawn` hook matches) so bad/missing folders refuse with a reason
+  // and valid folders resolve and reach the subagent.
+  const cwdCheck = await validateAgentSpawnCwd(input.cwd)
+  if (!cwdCheck.ok) {
+    return { deny: cwdCheck.deny }
+  }
+  const normalizedInput =
+    cwdCheck.resolved !== undefined
+      ? { ...input, cwd: cwdCheck.resolved }
+      : input
+  if (normalizedInput.servesModel !== true) {
     const refused = checkPluginInputRefusal(
       { plugin: plugin ?? '' },
       '$.agent.spawn',
     )
     if (refused !== undefined) {
-      return agentSpawnHookRefuse({ deny: refused }, input)
+      return agentSpawnHookRefuse({ deny: refused }, normalizedInput)
     }
   }
   const hookOrigin = buildOpHookOrigin(plugin)
-  if (!hasMatchingFunctionHookForOp('agent.spawn', input, hookOrigin)) {
-    return launchAgentSpawn(input, plugin)
+  if (
+    !hasMatchingFunctionHookForOp('agent.spawn', normalizedInput, hookOrigin)
+  ) {
+    return launchAgentSpawn(normalizedInput, plugin)
   }
   // densable Cc("agent.spawn") → CLt/vLt race: core.perform = launch.
   // Hook that never calls next → wis/Rat deny. Core never arriving → vis.
@@ -1744,10 +1888,18 @@ export async function runAgentSpawn(
   let arrived = false
   const result = await runFunctionHookChain(
     'agent.spawn',
-    input,
+    normalizedInput,
     async event => {
+      const eventCwdCheck = await validateAgentSpawnCwd(event.cwd)
+      if (!eventCwdCheck.ok) {
+        return { deny: eventCwdCheck.deny }
+      }
       arrived = true
-      launched = await launchAgentSpawn(event, plugin)
+      const withCwd =
+        eventCwdCheck.resolved !== undefined
+          ? { ...event, cwd: eventCwdCheck.resolved }
+          : event
+      launched = await launchAgentSpawn(withCwd, plugin)
       return launched
     },
     undefined,
@@ -1759,7 +1911,7 @@ export async function runAgentSpawn(
     },
   )
   if (!arrived) {
-    return agentSpawnHookRefuse(result, input)
+    return agentSpawnHookRefuse(result, normalizedInput)
   }
   return launched
 }
@@ -2021,10 +2173,99 @@ export async function runToolCheck(
   )
 }
 
+export type PluginToolTraits = {
+  isDeferred?: boolean
+  isReadOnly?: true
+  isConcurrencySafe?: true
+  isDestructive?: true
+  runsCode?: true
+  searchHint?: string
+  whenToUse?: string
+  title?: string
+}
+
+export type ToolRunContentBlock =
+  | { type: 'text'; text: string }
+  | {
+      type: 'image'
+      source: {
+        type: 'base64'
+        media_type: string
+        data: string
+      }
+    }
+
+export type ToolRunAnswer = {
+  result?: unknown
+  content?: readonly ToolRunContentBlock[]
+  isEnd?: boolean
+  isError?: boolean
+  deny?: string
+}
+
+/**
+ * Official 2.1.333 (#184): dispatch `tool.run` hook chain supporting `content`
+ * (text & image blocks for Claude) and `isEnd` (end the turn after this tool
+ * call).
+ */
+export async function dispatchToolRunHook(
+  input: {
+    tool: string
+    input: Record<string, unknown>
+    tool_use_id?: string
+    agentId?: string
+  },
+  runCore: (event: Record<string, unknown>) => Promise<ToolRunAnswer>,
+  options?: { signal?: AbortSignal; plugin?: string },
+): Promise<ToolRunAnswer> {
+  const payload: Record<string, unknown> = {
+    tool: input.tool,
+    input: input.input,
+    ...(input.tool_use_id !== undefined
+      ? { tool_use_id: input.tool_use_id }
+      : {}),
+    ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
+  }
+  if (!hasMatchingFunctionHook('tool.run', payload)) {
+    return runCore(payload)
+  }
+  const answer = await runFunctionHookChain(
+    'tool.run',
+    payload,
+    async finalEvent => runCore(finalEvent),
+    undefined,
+    undefined,
+    {
+      origin: resolveHookCallOrigin(options?.plugin, {
+        agentId: input.agentId,
+        tool_use_id: input.tool_use_id,
+      }),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+  )
+  if (!isEventRecord(answer)) {
+    return { result: answer }
+  }
+  const out: ToolRunAnswer = {}
+  if (typeof answer.deny === 'string') out.deny = answer.deny
+  if ('result' in answer) out.result = answer.result
+  if (Array.isArray(answer.content)) {
+    out.content = answer.content.filter(
+      (block): block is ToolRunContentBlock =>
+        isEventRecord(block) &&
+        ((block.type === 'text' && typeof block.text === 'string') ||
+          (block.type === 'image' && isEventRecord(block.source))),
+    )
+  }
+  if (typeof answer.isEnd === 'boolean') out.isEnd = answer.isEnd
+  if (typeof answer.isError === 'boolean') out.isError = answer.isError
+  return out
+}
+
 function checkToolRegisterInput(
   input: Record<string, unknown>,
   plugin?: string,
-): PluginRegisteredToolSpec & { isDeferred?: boolean } {
+): PluginRegisteredToolSpec & PluginToolTraits {
   const nameCheck = agentRegisterNameCheck(input)
   if (nameCheck !== undefined) hostCheck('tool.register', nameCheck, plugin)
   const description = input.description
@@ -2045,6 +2286,24 @@ function checkToolRegisterInput(
   if (input.isDeferred !== undefined && typeof input.isDeferred !== 'boolean') {
     hostCheck('tool.register', 'isDeferred must be true or false', plugin)
   }
+  // Official 2.1.333 (#183): validate optional tool traits.
+  for (const boolTrait of [
+    'isReadOnly',
+    'isConcurrencySafe',
+    'isDestructive',
+    'runsCode',
+  ] as const) {
+    const val = input[boolTrait]
+    if (val !== undefined && typeof val !== 'boolean') {
+      hostCheck('tool.register', `${boolTrait} must be true or false`, plugin)
+    }
+  }
+  for (const strTrait of ['searchHint', 'whenToUse', 'title'] as const) {
+    const val = input[strTrait]
+    if (val !== undefined && typeof val !== 'string') {
+      hostCheck('tool.register', `${strTrait} must be a string`, plugin)
+    }
+  }
   const schemaRaw = input.inputSchema ?? { type: 'object' }
   if (!isEventRecord(schemaRaw)) {
     hostCheck(
@@ -2060,6 +2319,24 @@ function checkToolRegisterInput(
     ...(typeof input.isDeferred === 'boolean' && {
       isDeferred: input.isDeferred,
     }),
+    ...(input.isReadOnly === true && { isReadOnly: true as const }),
+    ...(input.isConcurrencySafe === true && {
+      isConcurrencySafe: true as const,
+    }),
+    ...(input.isDestructive === true && { isDestructive: true as const }),
+    ...(input.runsCode === true && { runsCode: true as const }),
+    ...(typeof input.searchHint === 'string' &&
+      input.searchHint !== '' && {
+        searchHint: input.searchHint,
+      }),
+    ...(typeof input.whenToUse === 'string' &&
+      input.whenToUse !== '' && {
+        whenToUse: input.whenToUse,
+      }),
+    ...(typeof input.title === 'string' &&
+      input.title !== '' && {
+        title: input.title,
+      }),
   }
 }
 
@@ -2068,12 +2345,7 @@ export async function runToolRegister(
   plugin?: string,
 ): Promise<unknown> {
   const checked = checkToolRegisterInput(input, plugin)
-  const payload: Record<string, unknown> = {
-    name: checked.name,
-    description: checked.description,
-    inputSchema: checked.inputSchema,
-    ...(checked.isDeferred !== undefined && { isDeferred: checked.isDeferred }),
-  }
+  const payload: Record<string, unknown> = { ...checked }
   const hookOrigin = buildOpHookOrigin(plugin)
   if (!hasMatchingFunctionHookForOp('tool.register', payload, hookOrigin)) {
     return registerPluginTool(payload, plugin)
@@ -2084,17 +2356,7 @@ export async function runToolRegister(
     async event => {
       const nextChecked = checkToolRegisterInput(event, plugin)
       return {
-        value: await registerPluginTool(
-          {
-            name: nextChecked.name,
-            description: nextChecked.description,
-            inputSchema: nextChecked.inputSchema,
-            ...(nextChecked.isDeferred !== undefined && {
-              isDeferred: nextChecked.isDeferred,
-            }),
-          },
-          plugin,
-        ),
+        value: await registerPluginTool({ ...nextChecked }, plugin),
       }
     },
     undefined,
@@ -2109,12 +2371,12 @@ export async function runToolRegister(
 
 /**
  * densable m_o — `$.tool.register` → HTTP loopback MCP → model-visible tool.
- * Returns `{ tool: "mcp__<server>__<name>" }`.
+ * Official 2.1.333 (#171, #183): supports traits and returns `{ tool, dispose() }`.
  */
 async function registerPluginTool(
   input: Record<string, unknown>,
   plugin?: string,
-): Promise<{ tool: string }> {
+): Promise<{ tool: string; dispose: () => void }> {
   const spec = checkToolRegisterInput(input, plugin)
   const prefix = plugin !== undefined && plugin !== '' ? plugin : ''
   if (prefix === '') {
@@ -2128,6 +2390,10 @@ async function registerPluginTool(
   }
 
   const name = spec.name
+  const makeDispose = (): (() => void) => () => {
+    const ownedMap = ownPluginRegisteredTools(prefix)
+    ownedMap.delete(name)
+  }
 
   const host = getPluginToolSessionHost()
   // densable Hu — refuse before the bag or loopback generation is touched.
@@ -2170,7 +2436,7 @@ async function registerPluginTool(
       logForDebugging(
         `$.tool.register (${prefix}): ${qualified} unchanged and listed; not re-registered`,
       )
-      return { tool: qualified }
+      return { tool: qualified, dispose: makeDispose() }
     }
   }
 
@@ -2228,7 +2494,7 @@ async function registerPluginTool(
     logForDebugging(
       `$.tool.register (${prefix}): ${qualified} registered; a deny rule withholds it from this session's tools, so not waiting for it to list`,
     )
-    return { tool: qualified }
+    return { tool: qualified, dispose: makeDispose() }
   }
 
   while (Date.now() - started < PLUGIN_TOOL_REGISTER_VISIBLE_TIMEOUT_MS) {
@@ -2236,7 +2502,7 @@ async function registerPluginTool(
       logForDebugging(
         `$.tool.register (${prefix}): ${qualified} visible after ${Date.now() - started}ms`,
       )
-      return { tool: qualified }
+      return { tool: qualified, dispose: makeDispose() }
     }
     await sleep(PLUGIN_TOOL_REGISTER_POLL_MS)
   }
@@ -2245,7 +2511,7 @@ async function registerPluginTool(
     `$.tool.register (${prefix}): ${qualified} not yet in the session's tools after ${PLUGIN_TOOL_REGISTER_VISIBLE_TIMEOUT_MS}ms; resolving anyway`,
     { level: 'warn' },
   )
-  return { tool: qualified }
+  return { tool: qualified, dispose: makeDispose() }
 }
 
 function isReservedMcpServerName(name: string): boolean {

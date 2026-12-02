@@ -37,6 +37,9 @@ export function isYouShouldKnowPluginAvailable(): boolean {
 export function registerYouShouldKnowBuiltinPlugin(): void {
   registerBuiltinPlugin({
     name: YOU_SHOULD_KNOW_PLUGIN_NAME,
+    displayName: 'You should know',
+    summary: 'Flags things worth knowing while Claude works',
+    category: 'notices',
     description: YOU_SHOULD_KNOW_PLUGIN_DESCRIPTION,
     defaultEnabled: false,
     isAvailable: isYouShouldKnowPluginAvailable,

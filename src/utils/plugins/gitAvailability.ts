@@ -5,9 +5,67 @@
  * provides a memoized check to determine if git is available on the system.
  */
 
+import { existsSync, lstatSync, readdirSync, statSync } from 'fs'
 import memoize from 'lodash-es/memoize.js'
+import { isAbsolute, join } from 'path'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { which } from '../which.js'
+
+/**
+ * Official 2.1.334 (#543) `cUn` — returned when a mod/caller invokes macOS's
+ * `/usr/bin/git` xcrun shim without Xcode Command Line Tools installed, so we
+ * refuse cleanly without triggering macOS's GUI CLT install dialog.
+ */
+export const MACOS_GIT_NOT_INSTALLED_MESSAGE =
+  'git is not installed on this Mac. To install it, run xcode-select --install, then try again.'
+
+export type MacOsGitShimProbeDeps = {
+  platform?: NodeJS.Platform
+  existsSync?: (p: string) => boolean
+  statSync?: (p: string, opts: { throwIfNoEntry: false }) => unknown
+  lstatSync?: (p: string, opts: { throwIfNoEntry: false }) => unknown
+  readdirSync?: (p: string) => string[]
+}
+
+/**
+ * Official 2.1.334 (#543) `cZe` — returns true when invoking `command` with
+ * `env` would hit macOS's `/usr/bin/git` xcrun shim with no Xcode CLT or
+ * Xcode.app installed (which pops up the macOS developer tools dialog).
+ */
+export function isMacOsMissingGitShim(
+  command: string,
+  env: NodeJS.ProcessEnv | Record<string, string | undefined>,
+  deps?: MacOsGitShimProbeDeps,
+): boolean {
+  const platform = deps?.platform ?? process.platform
+  if (platform !== 'darwin') return false
+  if (env.DEVELOPER_DIR) return false
+  const checkExists = deps?.existsSync ?? existsSync
+  const checkStat = deps?.statSync ?? statSync
+  const checkLstat = deps?.lstatSync ?? lstatSync
+  const readDir = deps?.readdirSync ?? readdirSync
+  try {
+    const resolved = command.includes('/')
+      ? command
+      : (env.PATH ?? '')
+          .split(':')
+          .filter(dir => isAbsolute(dir))
+          .map(dir => join(dir, command))
+          .find(candidate => checkExists(candidate))
+    return (
+      resolved === '/usr/bin/git' &&
+      checkStat('/Library/Developer/CommandLineTools', {
+        throwIfNoEntry: false,
+      }) === undefined &&
+      checkLstat('/var/db/xcode_select_link', {
+        throwIfNoEntry: false,
+      }) === undefined &&
+      !readDir('/Applications').some(entry => /^Xcode.*\.app$/i.test(entry))
+    )
+  } catch {
+    return false
+  }
+}
 
 /**
  * Check if a command is available in PATH.

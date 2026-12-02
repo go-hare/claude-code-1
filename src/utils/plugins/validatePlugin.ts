@@ -24,14 +24,16 @@ import {
 } from './pluginEngineRange.js'
 import {
   analyzeEngineCreateHookInSource,
+  analyzeModRegistrationsAndPromptEnter,
   findExcessiveExprNestingLine,
   formatEngineCreateNounNotes,
   loadTypeScript,
+  type ModRegistrationSummary,
   typeCheckPluginHooksModule,
   type ValidationError,
 } from './pluginHooksValidate.js'
 
-export type { ValidationError }
+export type { ModRegistrationSummary, ValidationError }
 import {
   ANTHROPIC_OWN_PLUGIN_VALIDATE_MARKETPLACE,
   checkAnthropicOwnPluginName,
@@ -169,6 +171,27 @@ export type GatingHookInfo = {
   hasCatch: boolean
 }
 
+export type ModModuleValidationInfo = {
+  module: string
+  registers: ModRegistrationSummary
+  mayTakePromptEnter: boolean
+}
+
+export type PluginRunsSummary = {
+  hooks: Array<{ event: string; command: string }>
+  mcpServers: Array<{ name: string; target: string }>
+  lspServers: Array<{ name: string; command: string }>
+  inlineShell: Array<{ name: string; command: string }>
+  entries?: Array<{
+    name: string
+    sourceCommand?: string
+    headersHelper?: string
+    hooks: Array<{ event: string; command: string }>
+    mcpServers: Array<{ name: string; target: string }>
+    lspServers: Array<{ name: string; command: string }>
+  }>
+}
+
 export type ValidationResult = {
   success: boolean
   errors: ValidationError[]
@@ -177,6 +200,8 @@ export type ValidationResult = {
   fileType: 'plugin' | 'marketplace' | 'skill' | 'agent' | 'command' | 'hooks'
   notes?: string[]
   gatingHooks?: GatingHookInfo[]
+  modules?: ModModuleValidationInfo[]
+  runs?: PluginRunsSummary
 }
 
 /** densable `n9r`. */
@@ -3078,6 +3103,7 @@ async function validateHooksJson(
 
   const notes: string[] = []
   const gatingHooks: GatingHookInfo[] = []
+  const modModules: ModModuleValidationInfo[] = []
   const hooksDir = path.dirname(filePath)
   const moduleEntries =
     parsed !== null &&
@@ -3231,6 +3257,17 @@ async function validateHooksJson(
       notes.push(...analysis.notes)
       gatingHooks.push(...analysis.gatingHooks)
 
+      // Official 2.1.333 (#160, #315, #321): record spelled names at
+      // $.command/tool/agent.register, mark dynamic registrations, and flag
+      // ui.key hooks that may take Enter in the prompt box.
+      const regAndKey = analyzeModRegistrationsAndPromptEnter(modName, modSrc)
+      notes.push(...regAndKey.notes)
+      modModules.push({
+        module: modName,
+        registers: regAndKey.registers,
+        mayTakePromptEnter: regAndKey.mayTakePromptEnter,
+      })
+
       // Official 2.1.323 #1967 & #2184: analyze engine.create hook `$` nouns and enforce single accepted form.
       const engineForm = analyzeEngineCreateHookInSource(modName, modSrc)
       if (engineForm !== undefined) {
@@ -3345,7 +3382,281 @@ async function validateHooksJson(
     fileType: 'hooks',
     ...(notes.length > 0 && { notes }),
     ...(gatingHooks.length > 0 && { gatingHooks }),
+    ...(modModules.length > 0 && { modules: modModules }),
   }
+}
+
+function extractCommandsFromHooksRecord(
+  hooksObj: unknown,
+): Array<{ event: string; command: string }> {
+  const out: Array<{ event: string; command: string }> = []
+  if (!hooksObj || typeof hooksObj !== 'object' || Array.isArray(hooksObj)) {
+    return out
+  }
+  const container =
+    'hooks' in hooksObj &&
+    typeof (hooksObj as { hooks?: unknown }).hooks === 'object' &&
+    (hooksObj as { hooks?: unknown }).hooks !== null
+      ? (hooksObj as { hooks: Record<string, unknown> }).hooks
+      : (hooksObj as Record<string, unknown>)
+
+  for (const [event, matchers] of Object.entries(container)) {
+    if (!Array.isArray(matchers)) continue
+    for (const matcherEntry of matchers) {
+      if (!matcherEntry || typeof matcherEntry !== 'object') continue
+      const hooksList = (matcherEntry as { hooks?: unknown }).hooks
+      if (!Array.isArray(hooksList)) continue
+      for (const h of hooksList) {
+        if (!h || typeof h !== 'object') continue
+        const cmd = (h as { command?: unknown }).command
+        const args = (h as { args?: unknown }).args
+        if (typeof cmd === 'string' && cmd.trim().length > 0) {
+          const full =
+            Array.isArray(args) && args.every(a => typeof a === 'string')
+              ? [cmd, ...args].join(' ')
+              : cmd
+          out.push({ event, command: full })
+        }
+      }
+    }
+  }
+  return out
+}
+
+function extractServersFromMcpRecord(
+  mcpObj: unknown,
+): Array<{ name: string; target: string }> {
+  const out: Array<{ name: string; target: string }> = []
+  if (!mcpObj || typeof mcpObj !== 'object' || Array.isArray(mcpObj)) {
+    return out
+  }
+  const servers =
+    'mcpServers' in mcpObj &&
+    typeof (mcpObj as { mcpServers?: unknown }).mcpServers === 'object' &&
+    (mcpObj as { mcpServers?: unknown }).mcpServers !== null
+      ? (mcpObj as { mcpServers: Record<string, unknown> }).mcpServers
+      : (mcpObj as Record<string, unknown>)
+  for (const [name, cfg] of Object.entries(servers)) {
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) continue
+    const rec = cfg as Record<string, unknown>
+    if (typeof rec.command === 'string') {
+      const args = Array.isArray(rec.args)
+        ? rec.args.filter((a): a is string => typeof a === 'string')
+        : []
+      out.push({ name, target: [rec.command, ...args].join(' ') })
+    } else if (typeof rec.url === 'string') {
+      out.push({ name, target: rec.url })
+    }
+  }
+  return out
+}
+
+function extractServersFromLspRecord(
+  lspObj: unknown,
+): Array<{ name: string; command: string }> {
+  const out: Array<{ name: string; command: string }> = []
+  if (!lspObj || typeof lspObj !== 'object' || Array.isArray(lspObj)) {
+    return out
+  }
+  for (const [name, cfg] of Object.entries(lspObj as Record<string, unknown>)) {
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) continue
+    const rec = cfg as Record<string, unknown>
+    if (typeof rec.command === 'string') {
+      const args = Array.isArray(rec.args)
+        ? rec.args.filter((a): a is string => typeof a === 'string')
+        : []
+      out.push({ name, command: [rec.command, ...args].join(' ') })
+    }
+  }
+  return out
+}
+
+function extractInlineShellCommands(markdown: string): string[] {
+  const cmds: string[] = []
+  const re = /!`([^`\n]+)`/g
+  for (const match of markdown.matchAll(re)) {
+    const cmd = match[1]?.trim()
+    if (cmd) cmds.push(cmd)
+  }
+  return cmds
+}
+
+async function readJsonFileSafe(filePath: string): Promise<unknown> {
+  try {
+    const raw = await readFile(filePath, 'utf-8')
+    return jsonParse(stripBOM(raw))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Official 2.1.333 (#157 / J, De): collect the `Runs` inventory of commands
+ * and servers that a plugin's or marketplace's own files name.
+ */
+export async function collectPluginRunsSummary(
+  manifestFilePath: string,
+  fileType: ValidationResult['fileType'],
+): Promise<PluginRunsSummary | undefined> {
+  const resolved = path.resolve(manifestFilePath)
+  const dir = path.dirname(resolved)
+  const rootDir =
+    path.basename(dir) === '.claude-plugin' ? path.dirname(dir) : dir
+
+  const summary: PluginRunsSummary = {
+    hooks: [],
+    mcpServers: [],
+    lspServers: [],
+    inlineShell: [],
+  }
+
+  if (fileType === 'marketplace') {
+    const parsed = await readJsonFileSafe(resolved)
+    if (!parsed || typeof parsed !== 'object' || !('plugins' in parsed)) {
+      return undefined
+    }
+    const plugins = (parsed as { plugins?: unknown }).plugins
+    if (!Array.isArray(plugins)) return undefined
+    const entries: NonNullable<PluginRunsSummary['entries']> = []
+    for (const entry of plugins) {
+      if (!entry || typeof entry !== 'object') continue
+      const rec = entry as Record<string, unknown>
+      const name = typeof rec.name === 'string' ? rec.name : ''
+      const source = rec.source
+      const sourceCommand =
+        typeof source === 'object' &&
+        source !== null &&
+        typeof (source as { command?: unknown }).command === 'string'
+          ? (source as { command: string }).command
+          : undefined
+      const headersHelper =
+        typeof rec.headersHelper === 'string' ? rec.headersHelper : undefined
+      const hooks = extractCommandsFromHooksRecord(rec.hooks)
+      const mcpServers = extractServersFromMcpRecord(rec.mcpServers)
+      const lspServers = extractServersFromLspRecord(rec.lspServers)
+      if (
+        sourceCommand !== undefined ||
+        headersHelper !== undefined ||
+        hooks.length > 0 ||
+        mcpServers.length > 0 ||
+        lspServers.length > 0
+      ) {
+        entries.push({
+          name,
+          ...(sourceCommand !== undefined && { sourceCommand }),
+          ...(headersHelper !== undefined && { headersHelper }),
+          hooks,
+          mcpServers,
+          lspServers,
+        })
+      }
+    }
+    if (entries.length > 0) {
+      summary.entries = entries
+    }
+  } else {
+    const manifest = await readJsonFileSafe(resolved)
+    if (manifest && typeof manifest === 'object') {
+      const m = manifest as Record<string, unknown>
+      summary.hooks.push(...extractCommandsFromHooksRecord(m.hooks))
+      summary.mcpServers.push(...extractServersFromMcpRecord(m.mcpServers))
+      summary.lspServers.push(...extractServersFromLspRecord(m.lspServers))
+    }
+
+    const hooksFile = await readJsonFileSafe(
+      path.join(rootDir, 'hooks', 'hooks.json'),
+    )
+    summary.hooks.push(...extractCommandsFromHooksRecord(hooksFile))
+
+    const mcpFile = await readJsonFileSafe(path.join(rootDir, '.mcp.json'))
+    summary.mcpServers.push(...extractServersFromMcpRecord(mcpFile))
+
+    const lspFile = await readJsonFileSafe(path.join(rootDir, '.lsp.json'))
+    summary.lspServers.push(...extractServersFromLspRecord(lspFile))
+
+    // Scan skills/*/SKILL.md and commands/*.md for inline `!` shell commands
+    for (const sub of ['skills', 'commands'] as const) {
+      const subDir = path.join(rootDir, sub)
+      try {
+        const items = await readdir(subDir, { withFileTypes: true })
+        for (const item of items) {
+          if (sub === 'skills' && item.isDirectory()) {
+            const skillPath = path.join(subDir, item.name, 'SKILL.md')
+            try {
+              const md = await readFile(skillPath, 'utf-8')
+              for (const cmd of extractInlineShellCommands(md)) {
+                summary.inlineShell.push({ name: item.name, command: cmd })
+              }
+            } catch {
+              // ignore missing SKILL.md
+            }
+          } else if (
+            sub === 'commands' &&
+            item.isFile() &&
+            item.name.endsWith('.md')
+          ) {
+            try {
+              const md = await readFile(path.join(subDir, item.name), 'utf-8')
+              const cmdName = item.name.slice(0, -3)
+              for (const cmd of extractInlineShellCommands(md)) {
+                summary.inlineShell.push({ name: cmdName, command: cmd })
+              }
+            } catch {
+              // ignore unreadable command file
+            }
+          }
+        }
+      } catch {
+        // directory absent
+      }
+    }
+  }
+
+  const hasAny =
+    summary.hooks.length > 0 ||
+    summary.mcpServers.length > 0 ||
+    summary.lspServers.length > 0 ||
+    summary.inlineShell.length > 0 ||
+    (summary.entries?.length ?? 0) > 0
+  return hasAny ? summary : undefined
+}
+
+/**
+ * Official 2.1.333 (#157 / GLi): format a `PluginRunsSummary` into printable
+ * lines for the `Runs:` section of `claude plugin validate`.
+ */
+export function formatPluginRunsLines(runs: PluginRunsSummary): string[] {
+  const lines: string[] = []
+  for (const h of runs.hooks) {
+    lines.push(`hooks: ${h.event} ${h.command}`)
+  }
+  for (const s of runs.mcpServers) {
+    lines.push(`mcpServers: ${s.name} ${s.target}`)
+  }
+  for (const s of runs.lspServers) {
+    lines.push(`lspServers: ${s.name} ${s.command}`)
+  }
+  for (const sh of runs.inlineShell) {
+    lines.push(`inlineShell: ${sh.name} ${sh.command}`)
+  }
+  for (const entry of runs.entries ?? []) {
+    if (entry.sourceCommand) {
+      lines.push(`entries: ${entry.name} sourceCommand ${entry.sourceCommand}`)
+    }
+    if (entry.headersHelper) {
+      lines.push(`entries: ${entry.name} headersHelper ${entry.headersHelper}`)
+    }
+    for (const h of entry.hooks) {
+      lines.push(`entries: ${entry.name} hooks ${h.event} ${h.command}`)
+    }
+    for (const s of entry.mcpServers) {
+      lines.push(`entries: ${entry.name} mcpServers ${s.name} ${s.target}`)
+    }
+    for (const s of entry.lspServers) {
+      lines.push(`entries: ${entry.name} lspServers ${s.name} ${s.command}`)
+    }
+  }
+  return lines
 }
 
 /**

@@ -161,7 +161,14 @@ export {
   registerEngineConfirmQuestion,
   isEngineConfirmationAsk,
   PluginAskUserQuestionSite,
+  PluginAskSite,
+  PluginCommandRowSite,
+  PluginPlaceholderSite,
+  sanitizePlaceholderLine,
+  PluginNamedRowSite,
+  PluginCodeBlockSite,
   PluginPromptHintSite,
+  resolvePromptHintWithSelection,
   PluginUserMessageSite,
 } from './pluginRaster/uiSites.js';
 export type {

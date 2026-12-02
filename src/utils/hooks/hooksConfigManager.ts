@@ -406,7 +406,13 @@ export function groupHooksByEventAndMatcher(
       if (!eventGroup) continue
 
       for (const matcher of matchers ?? []) {
-        const matcherKey = matcher.matcher || ''
+        // Official 2.1.334 (#495): for events without matchers, bucket under ''
+        // just like settings hooks so /hooks still displays them even if a plugin
+        // declared a matcher on a matcher-less event.
+        const matcherKey =
+          metadata[hookEvent].matcherMetadata !== undefined
+            ? matcher.matcher || ''
+            : ''
 
         // Only PluginHookMatcher has pluginRoot; HookCallbackMatcher (internal
         // callbacks like sessionFileAccessHooks) does not.

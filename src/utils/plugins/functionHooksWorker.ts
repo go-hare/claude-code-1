@@ -89,10 +89,17 @@ type CallMessage = {
   environmentId: string
   call?: { name?: string; method?: string; args?: unknown[] }
   callers?: unknown
+  stream?: boolean
+  provided?: unknown
   hookOrigin?: readonly (
     | string
     | { readonly plugin: string; readonly registration: number }
   )[]
+}
+type CallAbortMessage = {
+  type: 'call_abort'
+  callId: number
+  reason?: string
 }
 type PressMessage = {
   type: 'press'
@@ -155,6 +162,7 @@ if (parentPort) {
     }
   >()
   const inFlight = new Map<number, AbortController>()
+  const callAborts = new Map<number, AbortController>()
   const streams = new Map<number, AsyncIterator<unknown>>()
   const pendingOps = new Map<number, AbortController>()
 
@@ -169,6 +177,7 @@ if (parentPort) {
     | BuildMessage
     | ResolveMessage
     | CallMessage
+    | CallAbortMessage
     | PressMessage
     | PressReleaseMessage
     | FlushMessage
@@ -183,6 +192,13 @@ if (parentPort) {
     bumpStamp()
     if (message.type === 'ping') {
       port.postMessage({ type: 'pong', n: message.n })
+      return
+    }
+    if (message.type === 'call_abort') {
+      callAborts
+        .get(message.callId)
+        ?.abort(new Error(message.reason ?? 'call aborted'))
+      callAborts.delete(message.callId)
       return
     }
     if (message.type === 'flush') {
@@ -330,6 +346,8 @@ if (parentPort) {
       return
     }
     if (message.type === 'call') {
+      const callAbort = new AbortController()
+      callAborts.set(message.callId, callAbort)
       try {
         const name = message.call?.name
         const method = message.call?.method
@@ -350,6 +368,7 @@ if (parentPort) {
           args,
           callers,
           hookOrigin,
+          { signal: callAbort.signal },
         )
         port.postMessage({
           type: 'call_result',
@@ -362,6 +381,8 @@ if (parentPort) {
           callId: message.callId,
           error: err instanceof Error ? err.message : String(err),
         })
+      } finally {
+        callAborts.delete(message.callId)
       }
       return
     }

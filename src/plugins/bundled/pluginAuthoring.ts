@@ -1415,6 +1415,9 @@ export function registerPluginAuthoringBuiltinPlugin(): void {
     require('../../utils/plugins/functionHooksModules.js') as typeof import('../../utils/plugins/functionHooksModules.js')
   registerBuiltinPlugin({
     name: PLUGIN_AUTHORING_PLUGIN_NAME,
+    displayName: 'Plugin authoring',
+    summary: 'How to write and debug plugins',
+    category: 'skills-and-agents',
     description: PLUGIN_AUTHORING_PLUGIN_DESCRIPTION,
     // gold uS omits defaultEnabled → PZ ?? true
     isAvailable: isPluginAuthoringPluginAvailable,

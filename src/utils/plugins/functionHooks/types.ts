@@ -15,6 +15,16 @@ import type {
 export type HookCallOrigin = {
   readonly plugin: string
   readonly tier: string
+  /** Official 2.1.333 (#190): full plugin storage id on a mod's own `$` calls. */
+  readonly pluginId?: string
+  /** Official 2.1.333 (#190): true when loaded from an official marketplace (absent for built-ins). */
+  readonly isOfficial?: true
+  /** Official 2.1.333 (#161): true when a mod's call carries person consent. */
+  readonly isByPerson?: true
+  /** Official 2.1.333 (#196): subagent loop id on a mod noun's events. */
+  readonly agentId?: string
+  /** Official 2.1.333 (#196): tool call id on a mod noun's events. */
+  readonly tool_use_id?: string
 }
 
 export type HookOriginEntry =
@@ -101,6 +111,10 @@ export type LoadedFunctionHooksModule = {
   surfaceModules?: readonly SurfaceModuleScan[]
   /** densable _k — LoadedPlugin.source / name@builtin */
   pluginStorageId?: string
+  /** Official 2.1.333 (#190): loaded from an official marketplace source. */
+  isOfficial?: boolean
+  /** Official 2.1.334 (#444): version/digest for prompt.attachment resume invalidation. */
+  pluginVersion?: string
   /**
    * densable `Gue` — marketplace/user hop handle. Set when the module
    * is a user-installed copy (`link !== undefined`).
@@ -470,6 +484,8 @@ export type PluginPaneEntry = {
   holdToasts?: boolean
   rows?: number
   columns?: number
+  /** Official 2.1.334 (#423): requested pane seat (`'widget'` or `'full'`). */
+  placement?: 'widget' | 'full'
 }
 
 export type AskedPaneRef = { plugin: string; id: string }

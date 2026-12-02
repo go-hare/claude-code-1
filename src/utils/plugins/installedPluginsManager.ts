@@ -653,21 +653,27 @@ export function getInMemoryInstalledPlugins(): InstalledPluginsFileV2 {
  *
  * @returns V2 format data read fresh from disk
  */
+/**
+ * Official 2.1.334 (#464): strict disk read used before write operations
+ * (`addInstalledPlugin`, `updateInstallationPathOnDisk`). Returns empty V2 only
+ * when `installed_plugins.json` does not exist; throws on read/parse failure so
+ * an install never overwrites and drops other plugins' records.
+ */
+export function loadInstalledPluginsFromDiskStrict(): InstalledPluginsFileV2 {
+  const rawData = readInstalledPluginsFileRaw()
+  if (!rawData) {
+    return { version: 2, plugins: {} }
+  }
+  if (rawData.version === 2) {
+    return InstalledPluginsFileSchemaV2().parse(rawData.data)
+  }
+  const v1Data = InstalledPluginsFileSchemaV1().parse(rawData.data)
+  return migrateV1ToV2(v1Data)
+}
+
 export function loadInstalledPluginsFromDisk(): InstalledPluginsFileV2 {
   try {
-    // Read from main file
-    const rawData = readInstalledPluginsFileRaw()
-
-    if (rawData) {
-      if (rawData.version === 2) {
-        return InstalledPluginsFileSchemaV2().parse(rawData.data)
-      }
-      // V1 format - convert to V2
-      const v1Data = InstalledPluginsFileSchemaV1().parse(rawData.data)
-      return migrateV1ToV2(v1Data)
-    }
-
-    return { version: 2, plugins: {} }
+    return loadInstalledPluginsFromDiskStrict()
   } catch (error) {
     const errorMsg = errorMessage(error)
     logForDebugging(`Failed to load installed plugins from disk: ${errorMsg}`, {
@@ -704,7 +710,7 @@ export function updateInstallationPathOnDisk(
     previousProducerPaths?: string[]
   },
 ): void {
-  const diskData = loadInstalledPluginsFromDisk()
+  const diskData = loadInstalledPluginsFromDiskStrict()
   const installations = diskData.plugins[pluginId]
 
   if (!installations) {
@@ -1069,7 +1075,7 @@ export function addInstalledPlugin(
   scope: PersistableScope = 'user',
   projectPath?: string,
 ): void {
-  const v2Data = loadInstalledPluginsFromDisk()
+  const v2Data = loadInstalledPluginsFromDiskStrict()
   const v2Entry: PluginInstallationEntry = {
     scope,
     installPath: metadata.installPath,
@@ -1124,7 +1130,7 @@ export function addInstalledPlugin(
 export function removeInstalledPlugin(
   pluginId: string,
 ): InstalledPlugin | undefined {
-  const v2Data = loadInstalledPluginsFromDisk()
+  const v2Data = loadInstalledPluginsFromDiskStrict()
   const installations = v2Data.plugins[pluginId]
 
   if (!installations || installations.length === 0) {
@@ -1445,7 +1451,10 @@ export async function migrateFromEnabledPlugins(opts?: {
 
   // densable: build scopes before skip check so flag-only ids are included
   const now = new Date().toISOString()
-  const projectPath = getCwd()
+  // Official 2.1.334 (#464): use getOriginalCwd() (launch folder) rather than
+  // getCwd() so project/local installs are recorded for the launch folder even
+  // after a shell `cd`.
+  const projectPath = getOriginalCwd()
   const { scopes: pluginScopeFromSettings, flagOnlyPluginIds } =
     resolveEnabledPluginScopesForInstallSync({
       user: getSettingsForSource('userSettings')?.enabledPlugins,

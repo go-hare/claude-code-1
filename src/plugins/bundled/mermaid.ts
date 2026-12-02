@@ -49,6 +49,9 @@ function recordMermaidRenderOutcome(
 export function registerMermaidBuiltinPlugin(): void {
   registerBuiltinPlugin({
     name: MERMAID_PLUGIN_NAME,
+    displayName: 'Mermaid diagrams',
+    summary: 'Draws diagrams in replies as text',
+    category: 'interface',
     description: MERMAID_PLUGIN_DESCRIPTION,
     // gold uS omits defaultEnabled → PZ ?? true
     isAvailable: isMermaidPluginAvailable,

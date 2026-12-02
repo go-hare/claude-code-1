@@ -162,6 +162,9 @@ export function registerDiffBuiltinPlugin(): void {
   }
   registerBuiltinPlugin({
     name: DIFF_PLUGIN_NAME,
+    displayName: 'Diff',
+    summary: '/diff, changed files and hunks',
+    category: 'commands',
     description: DIFF_PLUGIN_DESCRIPTION,
     isAvailable: isDiffPluginAvailable,
     hooksModule: leftoverFu(

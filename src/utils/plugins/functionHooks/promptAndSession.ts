@@ -34,6 +34,15 @@ import {
 } from './constants.js'
 import { runFunctionHookChain } from './hookChain.js'
 import {
+  getAppendedSessionRows,
+  getSavedSessionsReader,
+  getSessionPromptCacheSnapshot,
+  recordSessionPromptCacheSnapshot,
+  setSessionStateSnapshot,
+  type SessionPromptCacheSnapshot,
+  type SessionStateSnapshot,
+} from './runtimeWave334.js'
+import {
   activeHookServingAls,
   buildOpHookOrigin,
   checkPluginInputRefusal,
@@ -659,7 +668,7 @@ export function listPluginCommands(): Array<{
 export function registerPluginCommand(
   input: Record<string, unknown>,
   plugin?: string,
-): { command: string } {
+): { command: string; dispose: () => void } {
   const prefix = plugin ?? ''
   const name = String(input.name ?? '')
   const owner = commandOwnerOf(name)
@@ -676,14 +685,21 @@ export function registerPluginCommand(
     }),
     ...(input.immediate !== undefined && { immediate: input.immediate }),
   }
+  // Official 2.1.333 (#171): `$.command.register` returns `{ command, dispose() }`.
+  const dispose = (): void => {
+    const held = fhState().pluginCommands.get(name)
+    if (held && held.plugin === prefix) {
+      fhState().pluginCommands.delete(name)
+    }
+  }
   if (
     owner === prefix &&
     jsonEqual(fhState().pluginCommands.get(name)?.spec, spec)
   ) {
-    return { command: name }
+    return { command: name, dispose }
   }
   fhState().pluginCommands.set(name, { plugin: prefix, spec })
-  return { command: name }
+  return { command: name, dispose }
 }
 
 export async function runPluginCommand(
@@ -998,11 +1014,130 @@ function shapeSessionMessages(
   return out.reverse()
 }
 
+function sliceSinceLastCompaction<T extends Record<string, unknown>>(
+  messages: readonly T[],
+): T[] {
+  let lastBoundary = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (
+      msg &&
+      msg.type === 'system' &&
+      (msg.subtype === 'compact_boundary' ||
+        msg.subtype === 'microcompact_boundary')
+    ) {
+      lastBoundary = i
+      break
+    }
+  }
+  return lastBoundary >= 0
+    ? [...messages.slice(lastBoundary + 1)]
+    : [...messages]
+}
+
 export async function listSessionMessages(
   input: Record<string, unknown>,
   plugin?: string,
 ): Promise<unknown[] | { deny: string }> {
   const asApi = input.as === 'api'
+  // Official 2.1.333 (#167): `$.session.messages({ name })` returns rows
+  // appended with `$.session.append({ name, data, content? })`.
+  if (typeof input.name === 'string' && input.name !== '') {
+    return getAppendedSessionRows({ name: input.name }).map(row => ({
+      role: row.role,
+      text: row.text,
+      toolUses: [],
+      uuid: row.uuid,
+      name: row.name,
+      ...(row.data !== undefined ? { data: row.data } : {}),
+    }))
+  }
+  // Official 2.1.333 (#172 & #173): `$.session.messages({ id })` reads either
+  // the running session's rows since its last compaction (each with a handle),
+  // or another saved session of the project.
+  if (typeof input.id === 'string' && input.id !== '') {
+    let currentSessionId = ''
+    try {
+      const { getSessionId } = await import('../../../bootstrap/state.js')
+      currentSessionId = getSessionId()
+    } catch {
+      currentSessionId = ''
+    }
+    if (input.id === currentSessionId) {
+      const rawMessages = sessionUserMessages() as Array<
+        Record<string, unknown>
+      >
+      const sinceCompact = sliceSinceLastCompaction(rawMessages)
+      const shaped = shapeSessionMessages(sinceCompact, asApi, plugin) as Array<
+        Record<string, unknown>
+      >
+      const withHandles = shaped.map((row, idx) => {
+        const rawUuid =
+          typeof sinceCompact[idx]?.uuid === 'string'
+            ? (sinceCompact[idx]!.uuid as string)
+            : `msg-${idx}`
+        return {
+          ...row,
+          handle: `row:${rawUuid}`,
+        }
+      })
+      const appended = getAppendedSessionRows().map(row => ({
+        role: row.role,
+        text: row.text,
+        toolUses: [],
+        uuid: row.uuid,
+        handle: row.handle,
+        ...(row.name !== undefined ? { name: row.name } : {}),
+        ...(row.data !== undefined ? { data: row.data } : {}),
+      }))
+      return [...withHandles, ...appended]
+    }
+    const reader = getSavedSessionsReader()
+    if (reader) {
+      const rows = await reader(input.id)
+      if (rows !== undefined) {
+        return rows.map(row => ({
+          role: row.role,
+          text: row.text,
+          toolUses: [],
+          uuid: row.uuid,
+          handle: row.handle,
+          ...(row.name !== undefined ? { name: row.name } : {}),
+          ...(row.data !== undefined ? { data: row.data } : {}),
+        }))
+      }
+    }
+    // Fallback: try reading saved project session transcript on disk.
+    try {
+      const { loadTranscriptFile } = await import('../../sessionStorage.js')
+      const { getTranscriptPathForSession } = await import(
+        '../../sessionStorage.js'
+      )
+      const transcriptPath = getTranscriptPathForSession(input.id)
+      const loaded = await loadTranscriptFile(transcriptPath)
+      const rawList = [...loaded.messages.values()] as unknown as Array<
+        Record<string, unknown>
+      >
+      const sinceCompact = sliceSinceLastCompaction(rawList)
+      const shaped = shapeSessionMessages(sinceCompact, asApi, plugin) as Array<
+        Record<string, unknown>
+      >
+      return shaped.map((row, idx) => {
+        const rawUuid =
+          typeof sinceCompact[idx]?.uuid === 'string'
+            ? (sinceCompact[idx]!.uuid as string)
+            : `saved-${idx}`
+        return {
+          ...row,
+          handle: `row:${rawUuid}`,
+        }
+      })
+    } catch {
+      return {
+        deny: `no saved session "${input.id}" found in this project`,
+      }
+    }
+  }
   if (typeof input.agentId !== 'string') {
     return shapeSessionMessages(sessionUserMessages(), asApi, plugin)
   }
@@ -1109,8 +1244,16 @@ export function runPromptSubmit(
   plugin?: string,
 ): Promise<unknown> {
   const text = typeof input.text === 'string' ? input.text : ''
+  const hasConsent = input.consent !== undefined && input.consent !== false
+  const waitFlag = input.wait !== false
   const submitHandler = fhState().promptSubmitHandler
-  if (submitHandler) return submitHandler({ text })
+  if (submitHandler) {
+    return submitHandler({
+      text,
+      ...(hasConsent ? { consent: input.consent } : {}),
+      ...(input.wait === false ? { wait: false } : {}),
+    } as { text: string })
+  }
   // densable Boo / LBn: record waiter then enqueue. Art Ios(hss) settles it.
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { randomUUID } = require('crypto') as typeof import('crypto')
@@ -1125,10 +1268,12 @@ export function runPromptSubmit(
     require('../../processUserInput/promptSubmitEntries.js') as typeof import('../../processUserInput/promptSubmitEntries.js')
   const uuid = randomUUID()
   const asUser = input.asUser === true
-  const origin = asUser
-    ? { kind: 'plugin' as const, name: plugin ?? '', asUser: true as const }
-    : { kind: 'plugin' as const, name: plugin ?? '' }
-  const wait = recordPromptSubmitWait(uuid, origin)
+  const origin = {
+    kind: 'plugin' as const,
+    name: plugin ?? '',
+    ...(asUser ? { asUser: true as const } : {}),
+    ...(hasConsent ? { isByPerson: true as const } : {}),
+  }
   const rootEvent = getLiveHookEvent()
   markAheadOfSessionStart(uuid, rootEvent)
   // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -1138,6 +1283,19 @@ export function runPromptSubmit(
   const { markTurnHookQueuedPrompt } =
     require('../../processUserInput/turnHookQueuedPrompts.js') as typeof import('../../processUserInput/turnHookQueuedPrompts.js')
   markTurnHookQueuedPrompt(uuid, rootEvent, getCommandQueue())
+  // Official 2.1.333 (#162): `wait: false` enters the running turn at its next
+  // step (`priority: 'now'`) instead of waiting for turn end (`priority: 'later'`).
+  if (!waitFlag) {
+    enqueue({
+      mode: 'prompt',
+      value: text,
+      uuid,
+      origin,
+      priority: 'now',
+    })
+    return Promise.resolve({ uuid, wait: false })
+  }
+  const wait = recordPromptSubmitWait(uuid, origin)
   enqueue({
     mode: 'prompt',
     value: text,
@@ -1146,6 +1304,128 @@ export function runPromptSubmit(
     priority: 'later',
   })
   return wait
+}
+
+/**
+ * Official 2.1.333 (#177): emit `session.state` when the session transitions
+ * between `'busy'`, `'waiting'`, and `'idle'`.
+ */
+export async function dispatchSessionStateChange(
+  next: SessionStateSnapshot,
+  signal?: AbortSignal,
+): Promise<{ status: SessionStateSnapshot['status'] }> {
+  const { changed, next: normalized } = setSessionStateSnapshot(next)
+  if (!changed || !hasMatchingFunctionHook('session.state', normalized)) {
+    return { status: normalized.status }
+  }
+  await runFunctionHookChain(
+    'session.state',
+    normalized,
+    async () => ({ status: normalized.status }),
+    undefined,
+    undefined,
+    signal ? { signal } : undefined,
+  )
+  return { status: normalized.status }
+}
+
+/**
+ * Official 2.1.333 (#186): emit `session.measure` with `promptCache` (whether
+ * warm, when it expires, and why it last missed) alongside context/rateLimits/cost.
+ */
+export async function dispatchSessionMeasure(
+  changedUnits: readonly ('context' | 'rateLimits' | 'cost' | 'promptCache')[],
+  options?: {
+    promptCache?: SessionPromptCacheSnapshot
+    context?: Record<string, unknown>
+    rateLimits?: unknown[]
+    cost?: Record<string, unknown>
+    signal?: AbortSignal
+  },
+): Promise<{ changed: string[] }> {
+  const units = new Set<string>(changedUnits)
+  if (options?.promptCache !== undefined) {
+    const rec = recordSessionPromptCacheSnapshot(options.promptCache)
+    if (rec.changed) units.add('promptCache')
+  }
+  const changed = [...units]
+  if (changed.length === 0) return { changed: [] }
+  const promptCache = getSessionPromptCacheSnapshot()
+  const payload: Record<string, unknown> = {
+    changed,
+    ...(options?.context !== undefined ? { context: options.context } : {}),
+    ...(options?.rateLimits !== undefined
+      ? { rateLimits: options.rateLimits }
+      : {}),
+    ...(options?.cost !== undefined ? { cost: options.cost } : {}),
+    ...(promptCache !== undefined ? { promptCache } : {}),
+  }
+  if (!hasMatchingFunctionHook('session.measure', payload)) {
+    return { changed }
+  }
+  await runFunctionHookChain(
+    'session.measure',
+    payload,
+    async () => ({ changed }),
+    undefined,
+    undefined,
+    options?.signal ? { signal: options.signal } : undefined,
+  )
+  return { changed }
+}
+
+/**
+ * Official 2.1.333 (#176): raise vetoable `session.load` for `/resume`,
+ * `/clear`, `/branch`, and `/rewind`. A mod hook can veto by returning
+ * `{ skip: reason }` without calling `next`.
+ */
+export async function dispatchSessionLoadHook(
+  input: {
+    id?: string
+    messages?: readonly unknown[]
+    kind?: 'resume' | 'clear' | 'branch' | 'rewind'
+  },
+  performLoad: (resolved: {
+    id?: string
+    messages?: readonly unknown[]
+  }) => Promise<{ id: string } | { skip: string }>,
+  options?: { signal?: AbortSignal; plugin?: string },
+): Promise<{ id: string; skip?: undefined } | { skip: string }> {
+  const payload: Record<string, unknown> = {
+    ...(input.id !== undefined ? { id: input.id } : {}),
+    ...(input.messages !== undefined ? { messages: input.messages } : {}),
+  }
+  if (!hasMatchingFunctionHook('session.load', payload)) {
+    return performLoad({ id: input.id, messages: input.messages })
+  }
+  const result = await runFunctionHookChain(
+    'session.load',
+    payload,
+    async finalInput =>
+      performLoad({
+        ...(typeof finalInput.id === 'string' ? { id: finalInput.id } : {}),
+        ...(Array.isArray(finalInput.messages)
+          ? { messages: finalInput.messages }
+          : {}),
+      }),
+    undefined,
+    undefined,
+    {
+      origin: resolveHookCallOrigin(options?.plugin),
+      ...(options?.signal ? { signal: options.signal } : {}),
+    },
+  )
+  if (
+    isEventRecord(result) &&
+    typeof result.skip === 'string' &&
+    result.skip !== ''
+  ) {
+    return { skip: result.skip }
+  }
+  if (isEventRecord(result) && typeof result.id === 'string') {
+    return { id: result.id }
+  }
+  return { skip: 'session.load vetoed by hook' }
 }
 
 export async function runPromptFill(

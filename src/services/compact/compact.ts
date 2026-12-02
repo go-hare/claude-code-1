@@ -1932,6 +1932,74 @@ export async function compactConversation(
 }
 
 /**
+ * Official 2.1.333 (#249) `kta` — finalize a compaction replaced by a mod's
+ * `session.compact` hook. Runs PostCompact + SessionStart('compact') hooks
+ * inside `try { ... } finally { onCompactProgress({ type: 'compact_end' }) }`
+ * so the spinner never stays stuck on "Running SessionStart hooks…" until turn
+ * end after a mod replaces auto-compaction.
+ */
+export async function finalizeHookReplacedCompaction(params: {
+  replacement: Message[]
+  preCompactMessages: Message[]
+  context: ToolUseContext
+  trigger: 'auto' | 'manual'
+}): Promise<CompactionResult> {
+  const { replacement, preCompactMessages, context, trigger } = params
+  const preCompactTokenCount = tokenCountWithEstimation(preCompactMessages)
+  const boundaryMarker = createCompactBoundaryMessage(
+    trigger,
+    preCompactTokenCount,
+  )
+  let userDisplayMessage: string | undefined
+  let hookResults: Message[] = []
+  try {
+    context.onCompactProgress?.({
+      type: 'hooks_start',
+      hookType: 'post_compact',
+    })
+    const postHookResult = await executePostCompactHooks(
+      {
+        trigger,
+        compactSummary: '',
+      },
+      context.abortController.signal,
+      undefined,
+      context,
+    )
+    userDisplayMessage = postHookResult.userDisplayMessage
+    context.onCompactProgress?.({
+      type: 'hooks_start',
+      hookType: 'session_start',
+    })
+    hookResults = await processSessionStartHooks('compact', {
+      model: context.options.mainLoopModel,
+      agentType: context.agentType,
+      signal: context.abortController.signal,
+    })
+  } finally {
+    context.onCompactProgress?.({ type: 'compact_end' })
+  }
+  const truePostCompactTokenCount = tokenCountWithEstimation([
+    boundaryMarker,
+    ...replacement,
+  ])
+  const summaryMessages = replacement.filter(
+    (m): m is UserMessage => m.type === 'user',
+  )
+  const messagesToKeep = replacement.filter(m => m.type !== 'user')
+  return {
+    boundaryMarker,
+    summaryMessages,
+    ...(messagesToKeep.length > 0 ? { messagesToKeep } : {}),
+    attachments: [],
+    hookResults,
+    userDisplayMessage,
+    preCompactTokenCount,
+    truePostCompactTokenCount,
+  }
+}
+
+/**
  * Performs a partial compaction around the selected message index.
  * Direction 'from': summarizes messages after the index, keeps earlier ones.
  *   Prompt cache for kept (earlier) messages is preserved.

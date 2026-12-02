@@ -134,15 +134,274 @@ export function findExcessiveExprNestingLine(
   return undefined
 }
 
+/**
+ * Official 2.1.333 (#319): memoize TypeScript compiler loading and lib
+ * SourceFile parsing across mod validations so `claude plugin validate` does
+ * not reload the ~9 MB compiler or re-parse lib.*.d.ts on every module.
+ */
+let cachedTypeScriptModule: typeof TS | null | undefined
+const cachedLibSourceFiles = new Map<string, TS.SourceFile>()
+
 export function loadTypeScript(): typeof TS | undefined {
+  if (cachedTypeScriptModule !== undefined) {
+    return cachedTypeScriptModule ?? undefined
+  }
   try {
     // Resolve dynamically at runtime so Bun's bundler does not inline the
     // ~9 MB TypeScript compiler into dist/cli.js or dist/functionHooksWorker.js.
     const spec = ['type', 'script'].join('')
-    return createRequire(import.meta.url)(spec) as typeof TS
+    const loaded = createRequire(import.meta.url)(spec) as typeof TS
+    cachedTypeScriptModule = loaded
+    return loaded
   } catch {
+    cachedTypeScriptModule = null
     return undefined
   }
+}
+
+export type ModRegistrationKind = 'command' | 'tool' | 'agent'
+
+export type ModRegistrationSummary = {
+  command: string[]
+  tool: string[]
+  agent: string[]
+  /** Kinds where a `$.<kind>.register(...)` call exists without a statically spelled literal name. */
+  unread: ModRegistrationKind[]
+}
+
+export type ModStaticAnalysis = {
+  registers: ModRegistrationSummary
+  mayTakePromptEnter: boolean
+  notes: string[]
+}
+
+function extractStaticStringLiteral(
+  ts: typeof TS,
+  expr: TS.Expression,
+): string | undefined {
+  const unwrapped = unwrapParens(ts, expr)
+  if (
+    ts.isStringLiteral(unwrapped) ||
+    ts.isNoSubstitutionTemplateLiteral(unwrapped)
+  ) {
+    return unwrapped.text
+  }
+  return undefined
+}
+
+function matcherPropertyAllowsAnyOf(
+  ts: typeof TS,
+  valueExpr: TS.Expression,
+  targets: readonly string[],
+): boolean {
+  const unwrapped = unwrapParens(ts, valueExpr)
+  if (
+    ts.isStringLiteral(unwrapped) ||
+    ts.isNoSubstitutionTemplateLiteral(unwrapped)
+  ) {
+    return targets.includes(unwrapped.text)
+  }
+  if (ts.isRegularExpressionLiteral(unwrapped)) {
+    try {
+      const text = unwrapped.text
+      const lastSlash = text.lastIndexOf('/')
+      const pattern = text.slice(1, lastSlash)
+      const flags = text.slice(lastSlash + 1)
+      const re = new RegExp(pattern, flags)
+      return targets.some(t => re.test(t))
+    } catch {
+      return true
+    }
+  }
+  if (ts.isArrayLiteralExpression(unwrapped)) {
+    return unwrapped.elements.some(el =>
+      ts.isSpreadElement(el)
+        ? true
+        : matcherPropertyAllowsAnyOf(ts, el, targets),
+    )
+  }
+  // Dynamic or non-literal matcher expression: conservatively may match.
+  return true
+}
+
+function uiKeyMatcherMayTakePromptEnter(
+  ts: typeof TS,
+  matcherArg: TS.Expression | undefined,
+): boolean {
+  if (matcherArg === undefined) return true
+  const unwrapped = unwrapParens(ts, matcherArg)
+  if (!ts.isObjectLiteralExpression(unwrapped)) {
+    return true
+  }
+  let componentAllowsPrompt = true
+  let requestIdAllowsPrompt = true
+  let keyAllowsEnter = true
+
+  for (const prop of unwrapped.properties) {
+    if (!ts.isPropertyAssignment(prop)) {
+      // Spread or shorthand — conservatively assume it may match.
+      continue
+    }
+    const keyName =
+      ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)
+        ? prop.name.text
+        : undefined
+    if (keyName === 'component') {
+      componentAllowsPrompt = matcherPropertyAllowsAnyOf(ts, prop.initializer, [
+        'Prompt',
+      ])
+    } else if (keyName === 'requestId') {
+      requestIdAllowsPrompt = matcherPropertyAllowsAnyOf(ts, prop.initializer, [
+        'site:prompt',
+      ])
+    } else if (keyName === 'key') {
+      keyAllowsEnter = matcherPropertyAllowsAnyOf(ts, prop.initializer, [
+        'return',
+        'enter',
+      ])
+    }
+  }
+
+  return componentAllowsPrompt && requestIdAllowsPrompt && keyAllowsEnter
+}
+
+const REGISTER_KINDS: readonly ModRegistrationKind[] = [
+  'command',
+  'tool',
+  'agent',
+]
+
+/**
+ * Official 2.1.333 (#160, #315, #319, #321):
+ * - Extracts literal names spelled at `$.command.register`, `$.tool.register`,
+ *   and `$.agent.register`, marking kinds whose call may register dynamic/other
+ *   names in `registers.unread`.
+ * - Detects `on('ui.key', ...)` hooks that may take Enter in the prompt box.
+ * - Uses a fast string pre-check so modules without `.register` or `ui.key`
+ *   skip AST construction completely (#319).
+ */
+export function analyzeModRegistrationsAndPromptEnter(
+  moduleLabel: string,
+  source: string,
+): ModStaticAnalysis {
+  const registers: ModRegistrationSummary = {
+    command: [],
+    tool: [],
+    agent: [],
+    unread: [],
+  }
+  if (!source.includes('.register') && !source.includes('ui.key')) {
+    return { registers, mayTakePromptEnter: false, notes: [] }
+  }
+  const ts = loadTypeScript()
+  if (!ts) {
+    return { registers, mayTakePromptEnter: false, notes: [] }
+  }
+
+  const sf = ts.createSourceFile(
+    moduleLabel.endsWith('.tsx') || moduleLabel.endsWith('.jsx')
+      ? moduleLabel
+      : `${moduleLabel}.ts`,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+  )
+
+  const spelled = {
+    command: new Set<string>(),
+    tool: new Set<string>(),
+    agent: new Set<string>(),
+  }
+  const unread = new Set<ModRegistrationKind>()
+  let mayTakePromptEnter = false
+
+  const visit = (node: TS.Node): void => {
+    if (ts.isCallExpression(node)) {
+      const expr = unwrapParens(ts, node.expression)
+
+      // Match `$.command.register(...)`, `$.tool.register(...)`, `$.agent.register(...)`
+      if (
+        ts.isPropertyAccessExpression(expr) &&
+        expr.name.text === 'register' &&
+        ts.isPropertyAccessExpression(unwrapParens(ts, expr.expression))
+      ) {
+        const outer = unwrapParens(
+          ts,
+          expr.expression,
+        ) as TS.PropertyAccessExpression
+        const kind = outer.name.text as ModRegistrationKind
+        if (REGISTER_KINDS.includes(kind)) {
+          const firstArg = node.arguments[0]
+          let foundLiteral = false
+          if (firstArg !== undefined) {
+            const argUnwrapped = unwrapParens(ts, firstArg)
+            if (ts.isObjectLiteralExpression(argUnwrapped)) {
+              for (const prop of argUnwrapped.properties) {
+                if (
+                  ts.isPropertyAssignment(prop) &&
+                  (ts.isIdentifier(prop.name) ||
+                    ts.isStringLiteral(prop.name)) &&
+                  prop.name.text === 'name'
+                ) {
+                  const lit = extractStaticStringLiteral(ts, prop.initializer)
+                  if (lit !== undefined && lit.length > 0) {
+                    spelled[kind].add(lit)
+                    foundLiteral = true
+                  }
+                }
+              }
+            }
+          }
+          if (!foundLiteral) {
+            unread.add(kind)
+          }
+        }
+      }
+
+      // Match `on('ui.key', ...)`
+      if (node.arguments.length >= 2) {
+        const firstArg = node.arguments[0]
+        const eventName =
+          firstArg !== undefined
+            ? extractStaticStringLiteral(ts, firstArg)
+            : undefined
+        if (eventName === 'ui.key') {
+          const matcherArg =
+            node.arguments.length >= 3 ? node.arguments[1] : undefined
+          if (uiKeyMatcherMayTakePromptEnter(ts, matcherArg)) {
+            mayTakePromptEnter = true
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+
+  visit(sf)
+
+  registers.command = [...spelled.command].sort()
+  registers.tool = [...spelled.tool].sort()
+  registers.agent = [...spelled.agent].sort()
+  registers.unread = REGISTER_KINDS.filter(k => unread.has(k))
+
+  const notes: string[] = []
+  for (const kind of REGISTER_KINDS) {
+    if (registers[kind].length > 0) {
+      notes.push(
+        `${moduleLabel} spelled at $.${kind}.register: ${registers[kind].join(', ')}`,
+      )
+    }
+  }
+  if (registers.unread.length > 0) {
+    notes.push(
+      `${moduleLabel} may register what it does not spell at: ${registers.unread.map(k => `$.${k}`).join(', ')}`,
+    )
+  }
+  if (mayTakePromptEnter) {
+    notes.push(`${moduleLabel} may take Enter in the prompt box`)
+  }
+
+  return { registers, mayTakePromptEnter, notes }
 }
 
 function lineOf(sf: TS.SourceFile, node: TS.Node): number {
@@ -1280,6 +1539,43 @@ export function typeCheckPluginHooksModule(options: {
     if (!isAllowedRead(fileName)) return fileName
     const real = origRealpath ? origRealpath(fileName) : fileName
     return isAllowedRead(real) ? real : fileName
+  }
+  // Official 2.1.333 (#319): reuse parsed TypeScript standard lib SourceFiles
+  // across mod validations in `claude plugin validate`.
+  const origGetSourceFile = host.getSourceFile.bind(host)
+  host.getSourceFile = (
+    fileName,
+    languageVersion,
+    onError,
+    shouldCreateNew,
+  ) => {
+    const resolved = path.resolve(fileName)
+    if (
+      isRealPathWithin(
+        resolved,
+        tsLibDir,
+        tsLibPrefix,
+        realTsLibDir,
+        realTsLibPrefix,
+      )
+    ) {
+      const cached = cachedLibSourceFiles.get(resolved)
+      if (cached) return cached
+      const parsed = origGetSourceFile(
+        fileName,
+        languageVersion,
+        onError,
+        shouldCreateNew,
+      )
+      if (parsed) cachedLibSourceFiles.set(resolved, parsed)
+      return parsed
+    }
+    return origGetSourceFile(
+      fileName,
+      languageVersion,
+      onError,
+      shouldCreateNew,
+    )
   }
 
   try {

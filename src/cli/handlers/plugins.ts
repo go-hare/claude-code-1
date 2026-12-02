@@ -4,6 +4,7 @@
  */
 /* eslint-disable custom-rules/no-process-exit -- CLI subcommand handlers intentionally exit */
 import figures from 'figures'
+import { readdir, readFile, stat } from 'fs/promises'
 import { basename, dirname, join, resolve, sep } from 'path'
 import { setUseCoworkPlugins } from '../../bootstrap/state.js'
 import {
@@ -25,7 +26,9 @@ import {
   getPluginErrorMessage,
   getPluginWarningHint,
   getPluginWarningMessage,
+  type LoadedPlugin,
 } from '../../types/plugin.js'
+import { parseFrontmatter } from '../../utils/frontmatterParser.js'
 import { errorMessage } from '../../utils/errors.js'
 import { logError } from '../../utils/log.js'
 import { clearAllCaches } from '../../utils/plugins/cacheUtils.js'
@@ -66,8 +69,11 @@ import {
 } from '../../utils/plugins/pluginLoader.js'
 import type { PluginSource } from '../../utils/plugins/schemas.js'
 import {
+  type PluginRunsSummary,
   type ValidationResult,
+  collectPluginRunsSummary,
   collectReadmeInstallAdvice,
+  formatPluginRunsLines,
   formatReadmeInstallAdvice,
   pluginValidationOutcome,
   validateManifest,
@@ -213,15 +219,22 @@ function printValidationResult(result: ValidationResult): void {
     })
     printCli('')
   }
+  if (result.notes !== undefined && result.notes.length > 0) {
+    result.notes.forEach(note => {
+      printCli(formatCliDetail(note))
+    })
+    printCli('')
+  }
 }
 
-function serializeValidationReport(
+export function serializeValidationReport(
   results: ValidationResult[],
-  options: { success: boolean; strict: boolean },
+  options: { success: boolean; strict: boolean; runs?: PluginRunsSummary },
 ): Record<string, unknown> {
   return {
     success: options.success,
     strict: options.strict,
+    ...(options.runs !== undefined ? { runs: options.runs } : {}),
     results: results.map(r => ({
       filePath: r.filePath,
       fileType: r.fileType,
@@ -230,6 +243,15 @@ function serializeValidationReport(
       warnings: r.warnings,
       ...(r.notes !== undefined && r.notes.length > 0
         ? { notes: r.notes }
+        : {}),
+      ...(r.modules !== undefined && r.modules.length > 0
+        ? {
+            modules: r.modules.map(m => ({
+              module: m.module,
+              registers: m.registers,
+              ...(m.mayTakePromptEnter ? { mayTakePromptEnter: true } : {}),
+            })),
+          }
         : {}),
     })),
   }
@@ -279,6 +301,10 @@ export async function pluginValidateHandler(
 
     const results = [result, ...contentResults]
     const outcome = pluginValidationOutcome(results, { strict })
+    const runs =
+      result.errors[0]?.code !== 'NO_MANIFEST'
+        ? await collectPluginRunsSummary(result.filePath, result.fileType)
+        : undefined
 
     if (options.json) {
       process.stdout.write(
@@ -286,6 +312,7 @@ export async function pluginValidateHandler(
           serializeValidationReport(results, {
             success: outcome.allSuccess,
             strict,
+            runs,
           }),
         ) + '\n',
       )
@@ -300,6 +327,19 @@ export async function pluginValidateHandler(
     for (const r of contentResults) {
       printCli(`Validating ${r.fileType}: ${r.filePath}\n`)
       printValidationResult(r)
+    }
+
+    // Official 2.1.333 (#157): print Runs list for commands/servers named in
+    // plugin or marketplace files.
+    if (runs !== undefined) {
+      const runLines = formatPluginRunsLines(runs)
+      if (runLines.length > 0) {
+        printCli('Runs:\n')
+        for (const line of runLines) {
+          printCli(formatCliDetail(line))
+        }
+        printCli('')
+      }
     }
 
     // #352: README install advice is printed for human output and never
@@ -1699,6 +1739,185 @@ export function formatPluginDetailsNotFoundMessage(pluginArg: string): string {
   return `Plugin "${Io(pluginArg)}" not found. ${hint}`
 }
 
+export type PluginDetailsComponentInventory = {
+  skills: string[]
+  commands: string[]
+  agents: string[]
+  hooks: string[]
+  mcpServers: string[]
+  lspServers: string[]
+}
+
+async function readAgentNameFromMarkdownFile(
+  filePath: string,
+): Promise<string> {
+  try {
+    const content = await readFile(filePath, 'utf-8')
+    const { frontmatter } = parseFrontmatter(content, filePath)
+    if (
+      typeof frontmatter.name === 'string' &&
+      frontmatter.name.trim().length > 0
+    ) {
+      return frontmatter.name.trim()
+    }
+  } catch {
+    // fallback to file basename
+  }
+  return basename(filePath, '.md')
+}
+
+async function collectAgentsFromPath(
+  pluginRoot: string,
+  targetPath: string,
+  out: Set<string>,
+): Promise<void> {
+  const resolvedRoot = resolve(pluginRoot)
+  const resolvedTarget = resolve(pluginRoot, targetPath)
+  if (
+    resolvedTarget !== resolvedRoot &&
+    !resolvedTarget.startsWith(resolvedRoot + sep)
+  ) {
+    return
+  }
+  try {
+    const targetStat = await stat(resolvedTarget)
+    if (targetStat.isFile() && resolvedTarget.endsWith('.md')) {
+      out.add(await readAgentNameFromMarkdownFile(resolvedTarget))
+    } else if (targetStat.isDirectory()) {
+      const entries = await readdir(resolvedTarget, { withFileTypes: true })
+      for (const entry of entries) {
+        if (entry.isFile() && entry.name.endsWith('.md')) {
+          out.add(
+            await readAgentNameFromMarkdownFile(
+              join(resolvedTarget, entry.name),
+            ),
+          )
+        }
+      }
+    }
+  } catch {
+    // path absent or unreadable
+  }
+}
+
+/**
+ * Official 2.1.334 (#486): collect component inventory for `claude plugin details`,
+ * including agents that `plugin.json` names by file (string or string[]) as well
+ * as the default `agents/` directory.
+ */
+export async function collectPluginDetailsComponents(
+  plugin: Pick<
+    LoadedPlugin,
+    'path' | 'manifest' | 'agentsPath' | 'agentsPaths' | 'hooksConfig'
+  >,
+): Promise<PluginDetailsComponentInventory> {
+  const skills = new Set<string>()
+  const commands = new Set<string>()
+  const agents = new Set<string>()
+  const hooks = new Set<string>()
+  const mcpServers = new Set<string>()
+  const lspServers = new Set<string>()
+
+  // Default skills/ directory
+  try {
+    const entries = await readdir(join(plugin.path, 'skills'), {
+      withFileTypes: true,
+    })
+    for (const entry of entries) {
+      if (entry.isDirectory() || entry.isSymbolicLink()) {
+        try {
+          await stat(join(plugin.path, 'skills', entry.name, 'SKILL.md'))
+          skills.add(entry.name)
+        } catch {
+          // ignore folders without SKILL.md
+        }
+      }
+    }
+  } catch {
+    // no skills/ dir
+  }
+
+  // Default commands/ directory
+  try {
+    const entries = await readdir(join(plugin.path, 'commands'), {
+      withFileTypes: true,
+    })
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith('.md')) {
+        commands.add(basename(entry.name, '.md'))
+      }
+    }
+  } catch {
+    // no commands/ dir
+  }
+
+  // Agents: default agents/ directory + agentsPath + agentsPaths + manifest.agents (file or dir)
+  const agentLocations: string[] = []
+  if (plugin.agentsPath) agentLocations.push(plugin.agentsPath)
+  else agentLocations.push('agents')
+  if (plugin.agentsPaths) {
+    agentLocations.push(...plugin.agentsPaths)
+  }
+  const manifestAgents = plugin.manifest.agents
+  if (typeof manifestAgents === 'string') {
+    agentLocations.push(manifestAgents)
+  } else if (Array.isArray(manifestAgents)) {
+    for (const item of manifestAgents) {
+      if (typeof item === 'string') agentLocations.push(item)
+    }
+  }
+  for (const loc of agentLocations) {
+    await collectAgentsFromPath(plugin.path, loc, agents)
+  }
+
+  // Hooks
+  if (plugin.hooksConfig) {
+    for (const eventName of Object.keys(plugin.hooksConfig)) {
+      hooks.add(eventName)
+    }
+  }
+  if (
+    plugin.manifest.hooks &&
+    typeof plugin.manifest.hooks === 'object' &&
+    !Array.isArray(plugin.manifest.hooks)
+  ) {
+    for (const eventName of Object.keys(plugin.manifest.hooks)) {
+      hooks.add(eventName)
+    }
+  }
+
+  // MCP servers
+  if (
+    plugin.manifest.mcpServers &&
+    typeof plugin.manifest.mcpServers === 'object' &&
+    !Array.isArray(plugin.manifest.mcpServers)
+  ) {
+    for (const serverName of Object.keys(plugin.manifest.mcpServers)) {
+      mcpServers.add(serverName)
+    }
+  }
+
+  // LSP servers
+  if (
+    plugin.manifest.lspServers &&
+    typeof plugin.manifest.lspServers === 'object' &&
+    !Array.isArray(plugin.manifest.lspServers)
+  ) {
+    for (const serverName of Object.keys(plugin.manifest.lspServers)) {
+      lspServers.add(serverName)
+    }
+  }
+
+  return {
+    skills: [...skills].sort(),
+    commands: [...commands].sort(),
+    agents: [...agents].sort(),
+    hooks: [...hooks].sort(),
+    mcpServers: [...mcpServers].sort(),
+    lspServers: [...lspServers].sort(),
+  }
+}
+
 export async function pluginDetailsHandler(
   name: string,
   options: { json?: boolean; cowork?: boolean },
@@ -1721,6 +1940,7 @@ export async function pluginDetailsHandler(
     }
     return
   }
+  const components = await collectPluginDetailsComponents(found)
   if (options.json) {
     await cliOkDrained(
       jsonStringify(
@@ -1730,6 +1950,7 @@ export async function pluginDetailsHandler(
           version: found.manifest.version,
           description: found.manifest.description,
           enabled: found.enabled,
+          components,
         },
         null,
         2,
@@ -1742,6 +1963,24 @@ export async function pluginDetailsHandler(
   )
   if (found.manifest.description) {
     printCli(found.manifest.description)
+  }
+  printCli(`  Source: ${found.source}`)
+  printCli('')
+  printCli('Component inventory')
+  const skillAndCmdNames = [
+    ...new Set([...components.skills, ...components.commands]),
+  ].sort()
+  const rows: Array<[string, string[]]> = [
+    ['Skills', skillAndCmdNames],
+    ['Agents', components.agents],
+    ['Hooks', components.hooks],
+    ['MCP servers', components.mcpServers],
+    ['LSP servers', components.lspServers],
+  ]
+  for (const [label, items] of rows) {
+    printCli(
+      `  ${label} (${items.length})${items.length > 0 ? `  ${items.join(', ')}` : ''}`,
+    )
   }
   await drainAndExit(0)
 }

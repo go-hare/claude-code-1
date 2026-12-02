@@ -776,10 +776,13 @@ export function PluginAbovePromptSite({
   const digitEnabled = !hasSurvey && bandHotkeys.size > 0;
   const digitVisible = (digit: string): boolean =>
     hotkeyDigitVisible(hasCue, digit, hotkeySeatsIn(contentRef.current), offset, windowRows);
+  // Official 2.1.333 (#178): accept punctuation characters such as `/` or `?`
+  // (any single non-control, non-space printable character) as a Button hotkey.
   useBandDigitHotkey({
     inputValue: promptValue,
     enabled: digitEnabled,
-    isValidDigit: char => /^[0-9]$/.test(char) && bandHotkeys.has(char) && digitVisible(char),
+    isValidDigit: char =>
+      char.length === 1 && /^[^\p{C}\p{Z}]$/u.test(char) && bandHotkeys.has(char) && digitVisible(char),
     onDigit: digit =>
       pressShownDigit(
         bandHotkeys.get(digit),

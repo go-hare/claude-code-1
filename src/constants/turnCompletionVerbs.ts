@@ -1,3 +1,4 @@
+import { isSpinnerVerbsBuiltinEnabled } from '../plugins/builtinPlugins.js'
 import { djb2Hash } from '../utils/hash.js'
 
 // Past tense verbs for turn completion messages
@@ -18,8 +19,13 @@ const FALLBACK_VERB = 'Worked'
 /**
  * densable `ig(uuid)` — djb2(uuid) >>> 0 % 8, stable across remount/resume.
  * Gold SEA @207711273. Empty uuid still hashes to 0 → Baked.
+ * Official 2.1.333 (#334/#338/#339): When the `cc-plugin-verbs` built-in plugin
+ * is turned off, falls back to `'Worked'`.
  */
 export function turnCompletionVerbFromUuid(uuid: string): string {
+  if (!isSpinnerVerbsBuiltinEnabled()) {
+    return FALLBACK_VERB
+  }
   const index = (djb2Hash(uuid) >>> 0) % TURN_COMPLETION_VERBS.length
   return TURN_COMPLETION_VERBS[index] ?? FALLBACK_VERB
 }

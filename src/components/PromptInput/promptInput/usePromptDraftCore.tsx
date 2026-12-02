@@ -122,7 +122,9 @@ export function usePromptDraftCore({
   }, [vimEnabled]);
 
   // densable composer Cc("prompt.edit") + Wie setHooked + Xco.record.
-  const promptEditHooked = hasMatchingFunctionHook('prompt.edit');
+  // Official 2.1.333 (#318): pass the current prompt text to the matcher check
+  // so non-matching `prompt.edit` hooks don't slow down unrelated keystrokes.
+  const promptEditHooked = hasMatchingFunctionHook('prompt.edit', { text: input });
   const promptEditComposerRef = useRef<ReturnType<typeof createPromptEditComposer> | null>(null);
   const promptChangeCoordinatorRef = useRef<ReturnType<typeof createPromptChangeCoordinator> | null>(null);
   const [leftArrowHintShown, setLeftArrowHintShown] = useState(false);

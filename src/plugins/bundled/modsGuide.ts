@@ -23,6 +23,9 @@ export function isModsGuidePluginAvailable(): boolean {
 export function registerModsGuideBuiltinPlugin(): void {
   registerBuiltinPlugin({
     name: MODS_GUIDE_PLUGIN_NAME,
+    displayName: 'Mods guide',
+    summary: 'Explains hot reloading for mods',
+    category: 'interface',
     description: MODS_GUIDE_PLUGIN_DESCRIPTION,
     isAvailable: isModsGuidePluginAvailable,
     hooksModule: leftoverFu(

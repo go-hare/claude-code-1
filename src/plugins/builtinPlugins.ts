@@ -15,7 +15,11 @@
 
 import type { Command } from '../commands.js'
 import type { BundledSkillDefinition } from '../skills/bundledSkills.js'
-import type { BuiltinPluginDefinition, LoadedPlugin } from '../types/plugin.js'
+import type {
+  BuiltinPluginCategory,
+  BuiltinPluginDefinition,
+  LoadedPlugin,
+} from '../types/plugin.js'
 import { errorMessage, toError } from '../utils/errors.js'
 import {
   getBootstrapSessionHost,
@@ -123,6 +127,40 @@ function getEffectiveBuiltinPluginFailures(
 export const BUILTIN_MARKETPLACE_NAME = 'builtin'
 
 /**
+ * Official 2.1.333 (#158, gold `Ddl`): ordered category labels for `/plugin` Built-in tab.
+ */
+export const BUILTIN_PLUGIN_CATEGORY_LABELS: Readonly<
+  Record<BuiltinPluginCategory, string>
+> = {
+  interface: 'Interface',
+  commands: 'Commands',
+  'model-input': 'What Claude sees',
+  'skills-and-agents': 'Skills and agents',
+  notices: 'Notices',
+  background: 'Background',
+  security: 'Security',
+  other: 'Other',
+}
+
+/**
+ * Official 2.1.333 (#158, gold `AHi`): org-lock labels shown in `/plugin` Built-in tab.
+ */
+export const BUILTIN_PLUGIN_ORG_LOCK_LABELS = {
+  on: 'required by your organization',
+  off: 'off by your organization',
+} as const
+
+export type BuiltinPluginOrgLock = keyof typeof BUILTIN_PLUGIN_ORG_LOCK_LABELS
+
+/**
+ * Official 2.1.333 (#333/#334/#335, gold `qF()`): slash commands owned by a built-in plugin.
+ */
+export const BUILTIN_COMMAND_OWNER_MAP: ReadonlyMap<string, string> = new Map([
+  ['stickers', 'cc-plugin-promos'],
+  ['radio', 'cc-plugin-promos'],
+])
+
+/**
  * densable externalized short-id → canonical `cc-plugin-*` name map (`A` / `dvn` / `mk`).
  */
 const EXTERNAL_BUILTIN_SHORT_TO_CANONICAL = new Map<string, string>([
@@ -135,6 +173,12 @@ const EXTERNAL_BUILTIN_SHORT_TO_CANONICAL = new Map<string, string>([
   ['telemetry', 'cc-plugin-telemetry'],
   ['plugin-authoring', 'cc-plugin-plugin-authoring'],
   ['sec-default', 'cc-plugin-sec-default'],
+  ['privacy', 'cc-plugin-privacy'],
+  ['promos', 'cc-plugin-promos'],
+  ['verbs', 'cc-plugin-verbs'],
+  ['title-mark', 'cc-plugin-title-mark'],
+  ['terminal-progress', 'cc-plugin-terminal-progress'],
+  ['example-prompts', 'cc-plugin-example-prompts'],
 ])
 
 const TRUSTED_BUILTIN_SETTING_SOURCES: readonly SettingSource[] = [
@@ -456,11 +500,14 @@ export function getBuiltinPlugins(): {
     } else {
       userSetting = resolveBuiltinPluginEnabledSetting(pluginId)
     }
-    // Enabled state: user preference > plugin default > true
+    // Enabled state: policy lock > user preference > plugin default > true
+    const orgLock = getBuiltinPluginOrgLock(pluginId)
     const isEnabled =
-      userSetting !== undefined
-        ? userSetting === true
-        : (definition.defaultEnabled ?? true)
+      orgLock !== undefined
+        ? orgLock === 'on'
+        : userSetting !== undefined
+          ? userSetting === true
+          : (definition.defaultEnabled ?? true)
 
     const plugin: LoadedPlugin = {
       name,
@@ -478,6 +525,15 @@ export function getBuiltinPlugins(): {
       repository: pluginId,
       enabled: isEnabled,
       isBuiltin: true,
+      ...(definition.displayName !== undefined
+        ? { displayName: definition.displayName }
+        : {}),
+      ...(definition.summary !== undefined
+        ? { summary: definition.summary }
+        : {}),
+      ...(definition.category !== undefined
+        ? { category: definition.category }
+        : {}),
       hooksConfig: definition.hooks,
       mcpServers: definition.mcpServers,
       ...(definition.hooksModule === undefined
@@ -493,6 +549,228 @@ export function getBuiltinPlugins(): {
   }
 
   return { enabled, disabled }
+}
+
+/**
+ * Official 2.1.333 (#158, gold `AHi`): Check whether managed/policy settings lock
+ * a built-in plugin on (`true`) or off (`false`).
+ */
+export function getBuiltinPluginOrgLock(
+  pluginId: string,
+): BuiltinPluginOrgLock | undefined {
+  const normalized = pluginId.includes('@')
+    ? normalizeCanonicalBuiltinPluginId(pluginId)
+    : normalizeCanonicalBuiltinPluginId(
+        `${pluginId}@${BUILTIN_MARKETPLACE_NAME}`,
+      )
+  const policyVal = lookupBuiltinEnabledPluginsValue(
+    getSettingsForSource('policySettings')?.enabledPlugins,
+    normalized,
+  )
+  if (policyVal === true) return 'on'
+  if (policyVal === false) return 'off'
+  return undefined
+}
+
+/**
+ * Official 2.1.333 (#158/#335, gold `Gmr`): Plain display name for a built-in plugin
+ * as `/plugin` lists it.
+ */
+export function getBuiltinPluginDisplayName(nameOrId: string): string {
+  const rawName = nameOrId.includes('@')
+    ? normalizeCanonicalBuiltinPluginId(nameOrId).slice(
+        0,
+        normalizeCanonicalBuiltinPluginId(nameOrId).lastIndexOf('@'),
+      )
+    : nameOrId
+  const def = getBuiltinPluginDefinition(rawName)
+  if (def?.displayName) return def.displayName
+  return rawName.replace(/^cc-plugin-/, '')
+}
+
+/**
+ * Official 2.1.333 (gold `Szo`): True when a built-in plugin is registered,
+ * available in this session, and enabled (respecting policy locks & settings).
+ */
+export function isBuiltinPluginEnabled(name: string): boolean {
+  const def = getBuiltinPluginDefinition(name)
+  if (def === undefined || !isBuiltinPluginAvailable(name)) return false
+  const pluginId = `${name}@${BUILTIN_MARKETPLACE_NAME}`
+  const orgLock = getBuiltinPluginOrgLock(pluginId)
+  if (orgLock !== undefined) return orgLock === 'on'
+  const hasLegacyAliases = legacyBuiltinPluginIdsFor(pluginId).length > 0
+  let userSetting: unknown
+  if (def.enabledFromPolicyOnly) {
+    userSetting = lookupBuiltinEnabledPluginsValue(
+      getSettingsForSource('policySettings')?.enabledPlugins,
+      pluginId,
+    )
+  } else if (def.enabledFromTrustedSettingsOnly) {
+    userSetting = resolveTrustedBuiltinPluginSetting(pluginId)
+  } else if (!hasLegacyAliases) {
+    userSetting = getSettings_DEPRECATED()?.enabledPlugins?.[pluginId]
+  } else {
+    userSetting = resolveBuiltinPluginEnabledSetting(pluginId)
+  }
+  return userSetting !== undefined
+    ? userSetting === true
+    : (def.defaultEnabled ?? true)
+}
+
+/**
+ * Helper for runtime feature gates backed by a built-in plugin.
+ * When the plugin is registered, delegates to `isBuiltinPluginEnabled`.
+ * When built-in plugins were initialized and this plugin was omitted (e.g.
+ * unavailable in this surface), returns `false`.
+ * Before startup init (e.g. isolated unit tests), checks settings/policy lock
+ * and falls back to `defaultWhenUninitialized`.
+ */
+function isBuiltinFeaturePluginActive(
+  pluginName: string,
+  opts?: {
+    trustedOnly?: boolean
+    defaultWhenUninitialized?: boolean
+  },
+): boolean {
+  if (getBuiltinPluginDefinition(pluginName) !== undefined) {
+    return isBuiltinPluginEnabled(pluginName)
+  }
+  const pluginId = `${pluginName}@${BUILTIN_MARKETPLACE_NAME}`
+  const orgLock = getBuiltinPluginOrgLock(pluginId)
+  if (orgLock !== undefined) return orgLock === 'on'
+  const setting = opts?.trustedOnly
+    ? resolveTrustedBuiltinPluginSetting(pluginId)
+    : resolveBuiltinPluginEnabledSetting(pluginId)
+  if (setting !== undefined) return setting === true
+  if (isBuiltinPluginsInitialized()) return false
+  return opts?.defaultWhenUninitialized ?? true
+}
+
+/** Official 2.1.333 (#333): Terminal progress bar built-in plugin gate (exported for Wave 7 cross-wire into Messages.tsx). */
+export function isTerminalProgressBarBuiltinEnabled(): boolean {
+  return isBuiltinFeaturePluginActive('cc-plugin-terminal-progress')
+}
+
+/** Official 2.1.333 (#333/#334): Tab title busy mark built-in plugin gate. */
+export function isTabTitleMarkBuiltinEnabled(): boolean {
+  return isBuiltinFeaturePluginActive('cc-plugin-title-mark')
+}
+
+/** Official 2.1.333 (#333/#334): Shipped spinner tips built-in plugin gate. */
+export function isSpinnerTipsBuiltinEnabled(): boolean {
+  return isBuiltinFeaturePluginActive('cc-plugin-tips')
+}
+
+/** Official 2.1.333 (#334/#338/#339): Shipped spinner & turn-end verbs built-in plugin gate. */
+export function isSpinnerVerbsBuiltinEnabled(): boolean {
+  return isBuiltinFeaturePluginActive('cc-plugin-verbs')
+}
+
+/** Official 2.1.333 (#185/#334): Empty-prompt example prompts built-in plugin gate. */
+export function isExamplePromptsBuiltinEnabled(): boolean {
+  return isBuiltinFeaturePluginActive('cc-plugin-example-prompts')
+}
+
+/** Official 2.1.333 (#333/#334/#335): `/radio` and `/stickers` Extras built-in plugin gate. */
+export function isPromosBuiltinEnabled(): boolean {
+  return isBuiltinFeaturePluginActive('cc-plugin-promos')
+}
+
+/** Official 2.1.334 (#545): Privacy built-in plugin gate. */
+export function isPrivacyBuiltinEnabled(): boolean {
+  return isBuiltinFeaturePluginActive('cc-plugin-privacy', {
+    trustedOnly: true,
+    defaultWhenUninitialized: true,
+  })
+}
+
+/**
+ * Official 2.1.333 (#335, gold `Xea`): Message for a command whose built-in
+ * plugin is off or not running, naming the plugin as `/plugin` lists it.
+ */
+export function formatDisabledBuiltinCommandMessage(
+  commandName: string,
+  ownerOverride?: string,
+): string {
+  const ownerName = ownerOverride ?? BUILTIN_COMMAND_OWNER_MAP.get(commandName)
+  if (!ownerName) {
+    return `/${commandName} isn't running in this session.`
+  }
+  const pluginId = `${ownerName}@${BUILTIN_MARKETPLACE_NAME}`
+  const def = isBuiltinPluginAvailable(ownerName)
+    ? getBuiltinPluginDefinition(ownerName)
+    : undefined
+  const displayName = def?.displayName ?? getBuiltinPluginDisplayName(ownerName)
+  const orgLock = getBuiltinPluginOrgLock(pluginId)
+  if (orgLock === 'off') {
+    return `/${commandName} comes from ${displayName}, which your organization turned off.`
+  }
+  const disabledPlugin = getBuiltinPlugins().disabled.find(
+    p => p.name === ownerName,
+  )
+  const reason =
+    disabledPlugin !== undefined
+      ? 'is turned off. Turn it on in /plugin.'
+      : "isn't running in this session."
+  return `/${commandName} comes from ${displayName}, which ${reason}`
+}
+
+export type BuiltinPluginGroupedEntry<T> = {
+  item: T
+  displayName: string
+  summary?: string
+  category: BuiltinPluginCategory
+  lock?: BuiltinPluginOrgLock
+}
+
+export type BuiltinPluginGroup<T> = {
+  category: BuiltinPluginCategory
+  label: string
+  items: BuiltinPluginGroupedEntry<T>[]
+}
+
+/**
+ * Official 2.1.333 (#158, gold `Vf` + `Ddl`): Group built-in plugins by category
+ * in official display order, resolving plain names, summaries, and org lock state.
+ */
+export function groupBuiltinPluginsByCategory<
+  T extends { name: string; id?: string; source?: string },
+>(items: readonly T[]): BuiltinPluginGroup<T>[] {
+  const buckets = new Map<
+    BuiltinPluginCategory,
+    BuiltinPluginGroupedEntry<T>[]
+  >()
+  for (const item of items) {
+    const def = getBuiltinPluginDefinition(item.name)
+    const category: BuiltinPluginCategory = def?.category ?? 'other'
+    const pluginId =
+      item.id ?? item.source ?? `${item.name}@${BUILTIN_MARKETPLACE_NAME}`
+    const entry: BuiltinPluginGroupedEntry<T> = {
+      item,
+      displayName: getBuiltinPluginDisplayName(item.name),
+      ...(def?.summary !== undefined ? { summary: def.summary } : {}),
+      category,
+      ...(getBuiltinPluginOrgLock(pluginId) !== undefined
+        ? { lock: getBuiltinPluginOrgLock(pluginId) }
+        : {}),
+    }
+    const existing = buckets.get(category)
+    if (existing) {
+      existing.push(entry)
+    } else {
+      buckets.set(category, [entry])
+    }
+  }
+  const groups: BuiltinPluginGroup<T>[] = []
+  for (const [category, label] of Object.entries(
+    BUILTIN_PLUGIN_CATEGORY_LABELS,
+  ) as Array<[BuiltinPluginCategory, string]>) {
+    const groupItems = buckets.get(category)
+    if (groupItems && groupItems.length > 0) {
+      groups.push({ category, label, items: groupItems })
+    }
+  }
+  return groups
 }
 
 /**

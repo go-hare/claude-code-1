@@ -264,7 +264,9 @@ export function usePromptTypeahead({
       isSearchingHistory ||
       historyIndex > 0 ||
       input.length === 0 ||
-      !hasMatchingFunctionHook('prompt.autocomplete')
+      // Official 2.1.333 (#318): pass `{ text, cursor }` into matcher check so
+      // non-matching `prompt.autocomplete` hooks don't slow down typing.
+      !hasMatchingFunctionHook('prompt.autocomplete', { text: input, cursor: cursorOffset })
     ) {
       setPluginAutocompleteSuggestions(prev => (prev.length === 0 ? prev : []));
       return;

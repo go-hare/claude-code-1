@@ -16,6 +16,7 @@ import {
 } from '../../utils/sessionHost.js'
 import { clearSessionMessagesCache } from '../../utils/sessionStorage.js'
 import { clearBetaTracingState } from '../../utils/telemetry/betaSessionTracing.js'
+import { clearToolSchemaCache } from '../../utils/toolSchemaCache.js'
 import { resetMicrocompactState } from './microCompact.js'
 
 /**
@@ -93,6 +94,9 @@ export function runPostCompactCleanup(querySource?: QuerySource): void {
     // background so the first message after /compact does not block re-running
     // `git status` cold.
     prefetchGitStatusForCompaction()
+    // Official 2.1.333 (#281): invalidate cached tool schemas so descriptions
+    // (e.g. Bash auto-mode wording) refresh after mode or settings changes.
+    clearToolSchemaCache()
   }
   clearSystemPromptSections()
   // densable: stickyBetas reset in clearBetaHeaderLatches — re-eval o3 memo.

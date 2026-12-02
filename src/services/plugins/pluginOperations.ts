@@ -43,7 +43,13 @@ import {
   removePluginInstallation,
   updateInstallationPathOnDisk,
 } from '../../utils/plugins/installedPluginsManager.js'
-import { isSourceAllowedByPolicy } from '../../utils/plugins/marketplaceHelpers.js'
+import {
+  canRedownloadClaudeAiPluginInProject,
+  isSourceAllowedByPolicy,
+} from '../../utils/plugins/marketplaceHelpers.js'
+import { execFileNoThrowWithCwd } from '../../utils/execFileNoThrow.js'
+import { pathExists } from '../../utils/file.js'
+import { readFile } from 'fs/promises'
 import { logEvent } from '../analytics/index.js'
 import {
   getMarketplace,
@@ -1434,6 +1440,129 @@ function extractManifestDependencyNames(
  * the target scope. Returns typed `dependencies_not_installed` or
  * `dependencies_not_screened` failure codes on install or screening errors.
  */
+/**
+ * Official 2.1.334 (#446 / Li): install npm or bun packages declared in a
+ * plugin's `package.json` when `node_modules` is missing, and surface failures
+ * during `claude plugin update` (including when the plugin is a folder of its
+ * marketplace's repository).
+ */
+export type PluginNodePackageInstallResult = {
+  ok: boolean
+  installed: boolean
+  manager?: 'bun' | 'npm'
+  error?: string
+}
+
+export async function installPluginNodePackages(
+  pluginDir: string,
+  opts?: {
+    runCommand?: (
+      cmd: string,
+      args: string[],
+      cwd: string,
+    ) => Promise<{ code: number; stderr: string; stdout: string }>
+    preferManager?: 'bun' | 'npm'
+  },
+): Promise<PluginNodePackageInstallResult> {
+  const pkgPath = join(pluginDir, 'package.json')
+  if (!(await pathExists(pkgPath))) {
+    return { ok: true, installed: false }
+  }
+  let pkgJson: Record<string, unknown>
+  try {
+    const raw = await readFile(pkgPath, 'utf-8')
+    const parsed: unknown = JSON.parse(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { ok: true, installed: false }
+    }
+    pkgJson = parsed as Record<string, unknown>
+  } catch (err) {
+    return {
+      ok: false,
+      installed: false,
+      error: `Failed to read package.json: ${err instanceof Error ? err.message : String(err)}`,
+    }
+  }
+
+  const hasDeps =
+    (typeof pkgJson.dependencies === 'object' &&
+      pkgJson.dependencies !== null &&
+      Object.keys(pkgJson.dependencies).length > 0) ||
+    (typeof pkgJson.optionalDependencies === 'object' &&
+      pkgJson.optionalDependencies !== null &&
+      Object.keys(pkgJson.optionalDependencies).length > 0)
+  if (!hasDeps) {
+    return { ok: true, installed: false }
+  }
+
+  const nodeModulesPath = join(pluginDir, 'node_modules')
+  if (await pathExists(nodeModulesPath)) {
+    return { ok: true, installed: false }
+  }
+
+  const hasBunLock =
+    (await pathExists(join(pluginDir, 'bun.lock'))) ||
+    (await pathExists(join(pluginDir, 'bun.lockb')))
+  const manager: 'bun' | 'npm' =
+    opts?.preferManager ?? (hasBunLock ? 'bun' : 'npm')
+  const args =
+    manager === 'bun'
+      ? ['install', '--production']
+      : ['install', '--omit=dev', '--no-audit', '--no-fund']
+
+  const runCmd =
+    opts?.runCommand ??
+    ((cmd: string, cmdArgs: string[], cwd: string) =>
+      execFileNoThrowWithCwd(cmd, cmdArgs, {
+        cwd,
+        timeout: 120_000,
+        stdin: 'ignore',
+      }))
+
+  try {
+    const res = await runCmd(manager, args, pluginDir)
+    if (res.code !== 0) {
+      const detail =
+        res.stderr.trim() || res.stdout.trim() || `exit ${res.code}`
+      return {
+        ok: false,
+        installed: false,
+        manager,
+        error: `${manager} install failed: ${detail}`,
+      }
+    }
+    return { ok: true, installed: true, manager }
+  } catch (err) {
+    return {
+      ok: false,
+      installed: false,
+      manager,
+      error: `${manager} install failed: ${err instanceof Error ? err.message : String(err)}`,
+    }
+  }
+}
+
+export function formatPluginNodePackageInstallFailure(
+  pluginName: string,
+  scopeDesc: string,
+  cause?: string,
+): string {
+  return `Could not install the packages that "${pluginName}" lists for scope ${scopeDesc}, so parts of it may not work. Updating it again retries the install.${cause ? ` Cause: ${cause}` : ''}`
+}
+
+/**
+ * Official 2.1.334 (#517): check whether a plugin from a claude.ai-hosted
+ * marketplace may be updated or re-downloaded in another project where it is enabled.
+ */
+export function checkClaudeAiHostedPluginUpdateAllowed(opts: {
+  source: unknown
+  installedClaudeAiPluginId?: string
+  targetProjectPath?: string
+  existingInstallProjects?: readonly (string | undefined)[]
+}): { allowed: boolean; reason?: string } {
+  return canRedownloadClaudeAiPluginInProject(opts)
+}
+
 export async function resolveAndInstallUpdatedPluginDependencies(opts: {
   pluginId: string
   pluginName: string
@@ -2070,6 +2199,29 @@ export async function performPluginUpdate({
       installation.installPath === zipPath
     if (isUpToDate) {
       const isFolderSource = typeof entry.source === 'string'
+      const scopeDesc = projectPath ? `${scope} (${projectPath})` : scope
+      // Official 2.1.334 (#446): for marketplace-repo folder plugins (and explicit updates),
+      // verify npm/bun packages declared in package.json can be installed and report failure.
+      if (isFolderSource || options?.explicit === true) {
+        const pkgDir = isFolderSource ? sourcePath : installation.installPath
+        const pkgRes = await installPluginNodePackages(pkgDir)
+        if (!pkgRes.ok) {
+          return {
+            success: false,
+            message: formatPluginNodePackageInstallFailure(
+              pluginName,
+              scopeDesc,
+              pkgRes.error,
+            ),
+            pluginId,
+            newVersion,
+            oldVersion,
+            scope,
+            failureCode: 'dependencies_not_installed',
+            dependenciesUnresolved: true,
+          }
+        }
+      }
       const depCheck =
         options?.explicit === true
           ? await resolveAndInstallUpdatedPluginDependencies({
@@ -2190,6 +2342,27 @@ export async function performPluginUpdate({
 
       if (!isOldVersionStillReferenced) {
         await markPluginVersionOrphaned(oldVersionPath)
+      }
+    }
+
+    // Official 2.1.334 (#446): install npm/bun packages for updated plugin (including
+    // marketplace-repo folder plugins) and surface any install error.
+    const updatedPkgRes = await installPluginNodePackages(versionedPath)
+    if (!updatedPkgRes.ok) {
+      const pkgScopeDesc = projectPath ? `${scope} (${projectPath})` : scope
+      return {
+        success: false,
+        message: formatPluginNodePackageInstallFailure(
+          pluginName,
+          pkgScopeDesc,
+          updatedPkgRes.error,
+        ),
+        pluginId,
+        newVersion,
+        oldVersion,
+        scope,
+        failureCode: 'dependencies_not_installed',
+        dependenciesUnresolved: true,
       }
     }
 

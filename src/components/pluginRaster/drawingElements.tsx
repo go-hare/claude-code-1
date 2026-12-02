@@ -576,11 +576,13 @@ function PluginCode({
   const measuredWidth = useYogaMeasure(() =>
     codeBoxRef.current ? Math.floor(measureElement(codeBoxRef.current).width) : 0,
   );
-  // densable 2.1.289: highlight once at the pane's final width, not a
-  // provisional 80-column pass and not a 0-width measure of an empty box.
+  // densable 2.1.289 + 2.1.333 (#296): highlight once at the pane's final
+  // width, bounded to `fallbackWidth` and guarded with `minWidth={0}` so a
+  // `Code` block inside a flex row beside long text or another `Code` block
+  // never oscillates Yoga measure / freezes.
   const bodyColumns = useContext(PaneBodyColumnsContext);
   const fallbackWidth = bodyColumns !== null && bodyColumns > 0 ? bodyColumns : PLUGIN_CODE_DEFAULT_COLUMNS;
-  const width = measuredWidth > 0 ? measuredWidth : fallbackWidth;
+  const width = Math.max(1, measuredWidth > 0 ? Math.min(measuredWidth, fallbackWidth) : fallbackWidth);
   const truncate = wrap === 'truncate-end';
   const parsedHunks = useMemo(() => (format === 'diff' ? parsePluginDiffHunks(rawText) : undefined), [rawText, format]);
   const hunks = useMemo(
@@ -592,7 +594,7 @@ function PluginCode({
     [rawText, width, start, truncate],
   );
   return (
-    <Box ref={codeBoxRef} flexDirection="column" flexGrow={1} flexShrink={1}>
+    <Box ref={codeBoxRef} flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
       {hunks !== undefined ? (
         intersperse(
           hunks.map((hunk, i) => (
@@ -736,6 +738,7 @@ function PluginClient({
   width,
   height,
   flexGrow,
+  autoFocus,
   engine,
 }: {
   plugin: string;
@@ -750,6 +753,8 @@ function PluginClient({
   width?: number;
   height?: number;
   flexGrow?: number;
+  /** Official 2.1.334 (#423): focus the Client from mount so it takes keys immediately. */
+  autoFocus?: boolean;
   engine?: ReactNode;
 }): ReactNode {
   const instanceRef = useRef<ClientInstance>(DETACHED_CLIENT);
@@ -820,6 +825,15 @@ function PluginClient({
   const acceptsPointer = isDrawn && instanceRef.current.acceptsPointer();
   const acceptsKeys = isDrawn && instanceRef.current.acceptsKeys();
   const pointerLive = acceptsPointer || acceptsKeys;
+  // Official 2.1.334 (#423): when `autoFocus` is set on a `Client` that
+  // accepts keys (e.g. inside a `placement: "full"` pane), give it keyboard
+  // focus immediately on mount.
+  useEffect(() => {
+    if (autoFocus === true && acceptsKeys) {
+      focusPane(null);
+      setPluginClientFocusedId(clientId);
+    }
+  }, [autoFocus, acceptsKeys, clientId]);
   const { retainFinePointer } = useApp();
   useEffect(() => {
     // densable fDn(F): retainFinePointer while Client acceptsPointer.
@@ -1188,6 +1202,7 @@ export function DrawingNode({
         width={numberProp(props, node, 'width')}
         height={numberProp(props, node, 'height')}
         flexGrow={numberProp(props, node, 'flexGrow')}
+        autoFocus={boolProp(props, 'autoFocus')}
         engine={engine}
       />
     );

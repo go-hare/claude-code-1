@@ -46,7 +46,7 @@ import {
   convertDirectoryToZipInPlace,
   isPluginZipCacheEnabled,
 } from '../zipCache.js'
-import { copyFile, readdir, realpath, rm, symlink } from 'fs/promises'
+import { copyFile, readdir, realpath, rm, stat, symlink } from 'fs/promises'
 import { dirname, join, relative, resolve, sep } from 'path'
 
 /** densable O8 `s` bag. `linkFarm` is leftover eB hint; BLn gates on QU(source). */
@@ -221,19 +221,68 @@ export async function probeSeedCacheAnyVersion(
 }
 
 /**
+ * Official 2.1.334 (#542 / zt, q5r, y4o, Jen): enforce entry and byte disk-space
+ * budgets when copying a plugin into cache so runaway trees / symlink amplification
+ * are refused with an error instead of filling disk space.
+ */
+export const PLUGIN_COPY_BUDGET_DEFAULTS = {
+  entries: 20_000,
+  bytes: 536_870_912, // 512 MiB
+} as const
+
+export type PluginCopyBudget = {
+  entries: number
+  bytes: number
+}
+
+export class PluginCopyBudgetExceededError extends TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS {
+  constructor(
+    message = 'Its links copy too many files. Its author must remove some',
+  ) {
+    super(message, 'plugin symlink copy budget exceeded')
+    this.name = 'PluginCopyBudgetExceededError'
+  }
+}
+
+export function createPluginCopyBudget(strict = true): PluginCopyBudget {
+  const scale = strict ? 1 : 10
+  return {
+    entries: PLUGIN_COPY_BUDGET_DEFAULTS.entries * scale,
+    bytes: PLUGIN_COPY_BUDGET_DEFAULTS.bytes * scale,
+  }
+}
+
+function consumePluginCopyBudget(
+  budget: PluginCopyBudget,
+  entriesDelta: number,
+  bytesDelta: number,
+): void {
+  budget.entries -= entriesDelta
+  budget.bytes -= bytesDelta
+  if (budget.entries < 0 || budget.bytes < 0) {
+    throw new PluginCopyBudgetExceededError()
+  }
+}
+
+/**
  * Recursively copy a directory, preserving intra-plugin relative symlinks
  * (including across sibling subdirectories) while dropping any symlink whose
- * resolved target escapes the top-level plugin root.
+ * resolved target escapes the top-level plugin root, and enforcing a disk-space
+ * and entry-count budget (Official 2.1.334 #542).
  * Exported for testing purposes.
  */
-export async function copyDir(src: string, dest: string): Promise<void> {
+export async function copyDir(
+  src: string,
+  dest: string,
+  budget: PluginCopyBudget = createPluginCopyBudget(true),
+): Promise<void> {
   let resolvedRootSrc: string
   try {
     resolvedRootSrc = await realpath(src)
   } catch {
     resolvedRootSrc = resolve(src)
   }
-  await copyDirRecursive(src, dest, resolvedRootSrc, resolve(dest))
+  await copyDirRecursive(src, dest, resolvedRootSrc, resolve(dest), budget)
 }
 
 async function copyDirRecursive(
@@ -241,6 +290,7 @@ async function copyDirRecursive(
   dest: string,
   resolvedRootSrc: string,
   rootDest: string,
+  budget: PluginCopyBudget,
 ): Promise<void> {
   await getFsImplementation().mkdir(dest)
 
@@ -262,8 +312,17 @@ async function copyDirRecursive(
       continue
     }
     if (entry.isDirectory()) {
-      await copyDirRecursive(srcPath, destPath, resolvedRootSrc, rootDest)
+      consumePluginCopyBudget(budget, 1, 0)
+      await copyDirRecursive(
+        srcPath,
+        destPath,
+        resolvedRootSrc,
+        rootDest,
+        budget,
+      )
     } else if (entry.isFile()) {
+      const fileStat = await stat(srcPath)
+      consumePluginCopyBudget(budget, 1, fileStat.size)
       await copyFile(srcPath, destPath)
     } else if (entry.isSymbolicLink()) {
       // Resolve the symlink to get the actual target path
@@ -287,6 +346,7 @@ async function copyDirRecursive(
         resolvedTarget.startsWith(rootPrefix) ||
         resolvedTarget === resolvedRootSrc
       ) {
+        consumePluginCopyBudget(budget, 1, 0)
         const targetRelativeToRoot = relative(resolvedRootSrc, resolvedTarget)
         const destTargetPath = join(rootDest, targetRelativeToRoot)
         const relativeLinkPath = relative(dirname(destPath), destTargetPath)

@@ -441,6 +441,9 @@ export function isSecDefaultPluginAvailable(): boolean {
 export function registerSecDefaultBuiltinPlugin(): void {
   registerBuiltinPlugin({
     name: SEC_DEFAULT_PLUGIN_NAME,
+    displayName: 'Security default',
+    summary: "Guards your organization's policy",
+    category: 'security',
     description: SEC_DEFAULT_PLUGIN_DESCRIPTION,
     enabledFromTrustedSettingsOnly: true,
     enabledFromPolicyOnly: true,

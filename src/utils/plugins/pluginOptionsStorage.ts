@@ -595,7 +595,9 @@ export function substituteUserConfigInContent(
     if (Object.hasOwn(schema, key) && schema[key]?.sensitive === true) {
       return `[sensitive option '${key}' not available in skill content]`
     }
-    const value = Object.hasOwn(options, key) ? options[key] : undefined
+    const value =
+      (Object.hasOwn(options, key) ? options[key] : undefined) ??
+      (Object.hasOwn(schema, key) ? schema[key]?.default : undefined)
     if (value === undefined) {
       return match
     }

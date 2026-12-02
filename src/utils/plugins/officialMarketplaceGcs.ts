@@ -20,6 +20,7 @@ import { getClaudeConfigHomeDir } from '../envUtils.js'
 import { errorMessage, getErrnoCode } from '../errors.js'
 import { isValidStoragePathSegment } from '../sessionNameJobSidecar.js'
 import { isHoverRestOn } from '../storageV5/hoverRestPin.js'
+import { swapDirectoryWithRetry } from './marketplaceMoveRetry.js'
 
 type SafeString = AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS
 
@@ -201,11 +202,15 @@ export async function fetchOfficialMarketplaceFromGcs(
     }
     await writeFile(join(staging, GCS_SHA_FILENAME), sha)
 
-    // Atomic swap: rm old, rename staging. Brief window where installLocation
-    // doesn't exist — acceptable for a background refresh (caller retries next
-    // startup if it crashes here).
-    await rm(installLocation, { recursive: true, force: true })
-    await rename(staging, installLocation)
+    // Official 2.1.334 (#476): atomic swap via backup path with Windows
+    // transient file-lock retry (EPERM/EBUSY/EACCES) and rollback on failure.
+    await swapDirectoryWithRetry({
+      fetchedPath: staging,
+      finalPath: installLocation,
+      asidePath: `${installLocation}.backup`,
+      renameFn: rename,
+      rmFn: rm,
+    })
 
     outcome = 'updated'
     return sha

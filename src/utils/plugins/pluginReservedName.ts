@@ -265,3 +265,93 @@ export function checkAnthropicOwnPluginName(
   }
   return undefined
 }
+
+export const COMPUTER_USE_RESERVED_SKILL_NAME = 'computer-use'
+
+export type ComputerUseReservationEnv = {
+  platform?: NodeJS.Platform
+  computerUseEnabled?: boolean
+}
+
+let computerUseSkillReservationOverride: boolean | undefined
+
+export function setComputerUseSkillReservationForTesting(
+  enabled: boolean | undefined,
+): void {
+  computerUseSkillReservationOverride = enabled
+}
+
+/**
+ * Official 2.1.332 (#105): `computer-use` is a reserved skill name on macOS
+ * when computer use is enabled. User skills/commands of that name stop loading
+ * and a start-up notice tells the user to rename them.
+ */
+export function isComputerUseSkillNameReserved(
+  env?: ComputerUseReservationEnv,
+): boolean {
+  const platform = env?.platform ?? process.platform
+  if (platform !== 'darwin') return false
+  if (env?.computerUseEnabled !== undefined) {
+    return env.computerUseEnabled
+  }
+  if (computerUseSkillReservationOverride !== undefined) {
+    return computerUseSkillReservationOverride
+  }
+  if (process.env.CLAUDE_CODE_DISABLE_COMPUTER_USE === '1') {
+    return false
+  }
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { isComputerUseEnabled } =
+      require('../computerUse/eligibility.js') as {
+        isComputerUseEnabled?: () => boolean
+      }
+    if (typeof isComputerUseEnabled === 'function') {
+      return isComputerUseEnabled()
+    }
+  } catch {
+    // Fallback when computerUse module is unavailable
+  }
+  return false
+}
+
+export function isReservedBundledSkillName(
+  name: string,
+  env?: ComputerUseReservationEnv,
+): boolean {
+  const normalized = name.trim().toLowerCase()
+  if (normalized === COMPUTER_USE_RESERVED_SKILL_NAME) {
+    return isComputerUseSkillNameReserved(env)
+  }
+  return false
+}
+
+const reservedSkillNotices = new Set<string>()
+
+export function formatReservedSkillIgnoredNotice(
+  ignoredNames: readonly string[],
+  reservedNames: readonly string[],
+): string {
+  const formattedIgnored = [...new Set(ignoredNames)]
+    .map(n => `/${n}`)
+    .join(', ')
+  const formattedReserved = [...new Set(reservedNames)].join(', ')
+  return `[skills] Ignored ${formattedIgnored}: each uses a name reserved for a skill built into Claude Code or for a plugin (${formattedReserved}). Rename a command to run it.`
+}
+
+export function recordReservedSkillStartupNotice(
+  ignoredName: string,
+  reservedName: string = ignoredName,
+): string {
+  const notice = formatReservedSkillIgnoredNotice([ignoredName], [reservedName])
+  reservedSkillNotices.add(notice)
+  return notice
+}
+
+export function getReservedSkillStartupNotices(): string[] {
+  return [...reservedSkillNotices]
+}
+
+export function clearReservedSkillStartupNotices(): void {
+  reservedSkillNotices.clear()
+}

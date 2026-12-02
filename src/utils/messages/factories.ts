@@ -1022,7 +1022,12 @@ export function createApiMetricsMessage(metrics: {
   }
 }
 
-export type LocalCommandRun = { command: string; args?: string }
+export type LocalCommandRun = {
+  command: string
+  args?: string
+  /** Official 2.1.333 (#340): names ONLY the plugin that wrote the command answer. */
+  plugin?: string
+}
 
 export function createCommandInputMessage(
   content: string,

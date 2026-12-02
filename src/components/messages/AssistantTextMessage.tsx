@@ -393,12 +393,17 @@ function AssistantTextMessageWithRenderHook(
   const measure = !staticFrame && isFullscreen && isG2eComponent('AssistantMessage');
   const { ref: hostRef, lastRows, contentRows, onScreen } = useSiteMeasure(measure, siteId, subscribeFrames);
   const [settled, setSettled] = useState<SettledAssistantRender | undefined>(undefined);
+  const [holdExpired, setHoldExpired] = useState(false);
   const holdInputKey = `${requestId}\0${viewportColumns}\0${rows}\0${String(isFullscreen)}\0${props.shouldShowDot ? '1' : '0'}\0${text}`;
   const evalKey = `${holdInputKey}\0${props.renderVersion}\0${JSON.stringify(onScreen)}`;
 
   useEffect(() => {
     if (staticFrame) return;
     let cancelled = false;
+    setHoldExpired(false);
+    const holdTimer = setTimeout(() => {
+      if (!cancelled) setHoldExpired(true);
+    }, 100);
     const abort = new AbortController();
     const eventPayload: Record<string, unknown> = {
       surface: 'terminal',
@@ -415,6 +420,7 @@ function AssistantTextMessageWithRenderHook(
     void evaluateUiRender(eventPayload, abort.signal).then(
       answer => {
         if (cancelled) return;
+        clearTimeout(holdTimer);
         const resolved = resolveAssistantHookAnswer(answer, strippedText, props.shouldShowDot);
         const owner =
           extractDrawnPlugin(resolved.pluginTree, 'AssistantMessage', requestId) ??
@@ -430,6 +436,7 @@ function AssistantTextMessageWithRenderHook(
         });
       },
       err => {
+        clearTimeout(holdTimer);
         logForDebugging(
           `ui.render (AssistantMessage ${requestId}): site failed: ${err instanceof Error ? err.message : String(err)}`,
           { level: 'error' },
@@ -441,6 +448,7 @@ function AssistantTextMessageWithRenderHook(
     );
     return () => {
       cancelled = true;
+      clearTimeout(holdTimer);
       abort.abort();
     };
   }, [
@@ -479,7 +487,9 @@ function AssistantTextMessageWithRenderHook(
   if (isEngineFallback(settled?.drawn)) {
     props.engineDrewRef.current = true;
   }
-  const canDrawFallback = props.engineDrewRef.current || staticFrame;
+  // Official 2.1.333 (#297): hold drawing during the 100ms anti-flash window
+  // so a mod that answers in time never flashes raw engine text or blank rows.
+  const canDrawFallback = staticFrame || holdExpired;
   const drawPending = settled === undefined && !canDrawFallback;
   const effectiveText = settled?.rewrittenText ?? text;
   const effectiveDot = settled?.rewrittenDot ?? props.shouldShowDot;

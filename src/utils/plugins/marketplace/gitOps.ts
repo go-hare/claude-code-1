@@ -21,6 +21,11 @@ import {
   shouldPreferPluginHttpsOrRemote,
 } from '../../residualMoreEnvGates.js'
 import { classifyFetchError, logPluginFetch } from '../fetchTelemetry.js'
+import {
+  renameWithWindowsRetry,
+  rmWithWindowsRetry,
+  withMarketplaceCacheLock,
+} from '../marketplaceMoveRetry.js'
 import { isValidGitHubRepoSlug, type MarketplaceSource } from '../schemas.js'
 import { join } from 'path'
 import { marketplaceJsonExistsViaV5 } from './catalogParser.js'
@@ -1026,103 +1031,108 @@ export async function cacheMarketplaceFromGit(
 
   const backupPath = `${cachePath}.bak`
   let movedAside = false
-  try {
-    await fs.rename(backupPath, cachePath)
-  } catch (error) {
-    if (!isENOENT(error)) {
-      const marketplaceJsonPath = join(
-        cachePath,
-        '.claude-plugin',
-        'marketplace.json',
-      )
-      const exists = await marketplaceJsonExistsViaV5(
-        storageV5,
-        marketplaceJsonPath,
-        async () => {
-          try {
-            await fs.stat(marketplaceJsonPath)
-            return true
-          } catch {
-            return false
-          }
-        },
-      )
-      if (!exists) {
-        await fs.rm(cachePath, { recursive: true, force: true }).catch(() => {})
-        await fs.rename(backupPath, cachePath)
+  const renameFn = (src: string, dst: string) => fs.rename(src, dst)
+  const rmFn = (target: string, opts: { recursive: boolean; force: boolean }) =>
+    fs.rm(target, opts)
+  await withMarketplaceCacheLock(cachePath, async () => {
+    try {
+      await renameWithWindowsRetry(backupPath, cachePath, { renameFn })
+    } catch (error) {
+      if (!isENOENT(error)) {
+        const marketplaceJsonPath = join(
+          cachePath,
+          '.claude-plugin',
+          'marketplace.json',
+        )
+        const exists = await marketplaceJsonExistsViaV5(
+          storageV5,
+          marketplaceJsonPath,
+          async () => {
+            try {
+              await fs.stat(marketplaceJsonPath)
+              return true
+            } catch {
+              return false
+            }
+          },
+        )
+        if (!exists) {
+          await rmWithWindowsRetry(cachePath, { rmFn }).catch(() => {})
+          await renameWithWindowsRetry(backupPath, cachePath, { renameFn })
+        }
       }
     }
-  }
-  try {
-    await fs.rm(backupPath, { recursive: true, force: true })
-  } catch (error) {
-    throw new Error(
-      `Failed to clean up stale marketplace backup directory. Please manually delete the directory at ${backupPath} and try again.\n\nTechnical details: ${errorMessage(error)}`,
-    )
-  }
-  try {
-    await fs.rename(cachePath, backupPath)
-    movedAside = true
-    logForDebugging(
-      `Found stale marketplace directory at ${cachePath}, moving aside to allow re-clone`,
-      { level: 'warn' },
-    )
-    safeCallProgress(
-      onProgress,
-      'Found stale directory, cleaning up and re-cloning…',
-    )
-  } catch (error) {
-    if (!isENOENT(error)) {
+    try {
+      await rmWithWindowsRetry(backupPath, { rmFn })
+    } catch (error) {
       throw new Error(
-        `Failed to clean up existing marketplace directory. Please manually delete the directory at ${cachePath} and try again.\n\nTechnical details: ${errorMessage(error)}`,
+        `Failed to clean up stale marketplace backup directory. Please manually delete the directory at ${backupPath} and try again.\n\nTechnical details: ${errorMessage(error)}`,
       )
     }
-  }
-
-  const refMessage = ref ? ` (ref: ${ref})` : ''
-  safeCallProgress(
-    onProgress,
-    `Cloning repository (timeout: ${timeoutSec}s): ${redactUrlCredentials(gitUrl)}${refMessage}`,
-  )
-  const cloneStarted = performance.now()
-  const result = await gitClone(
-    gitUrl,
-    cachePath,
-    ref,
-    sparsePaths,
-    options?.skipLfs,
-  )
-  logPluginFetch(
-    'marketplace_clone',
-    gitUrl,
-    result.code === 0 ? 'success' : 'failure',
-    performance.now() - cloneStarted,
-    result.code === 0 ? undefined : classifyFetchError(result.stderr),
-  )
-  if (result.code !== 0) {
     try {
-      await fs.rm(cachePath, { recursive: true, force: true })
-    } catch {
-      // ignore
+      await renameWithWindowsRetry(cachePath, backupPath, { renameFn })
+      movedAside = true
+      logForDebugging(
+        `Found stale marketplace directory at ${cachePath}, moving aside to allow re-clone`,
+        { level: 'warn' },
+      )
+      safeCallProgress(
+        onProgress,
+        'Found stale directory, cleaning up and re-cloning…',
+      )
+    } catch (error) {
+      if (!isENOENT(error)) {
+        throw new Error(
+          `Failed to clean up existing marketplace directory. Please manually delete the directory at ${cachePath} and try again.\n\nTechnical details: ${errorMessage(error)}`,
+        )
+      }
+    }
+
+    const refMessage = ref ? ` (ref: ${ref})` : ''
+    safeCallProgress(
+      onProgress,
+      `Cloning repository (timeout: ${timeoutSec}s): ${redactUrlCredentials(gitUrl)}${refMessage}`,
+    )
+    const cloneStarted = performance.now()
+    const result = await gitClone(
+      gitUrl,
+      cachePath,
+      ref,
+      sparsePaths,
+      options?.skipLfs,
+    )
+    logPluginFetch(
+      'marketplace_clone',
+      gitUrl,
+      result.code === 0 ? 'success' : 'failure',
+      performance.now() - cloneStarted,
+      result.code === 0 ? undefined : classifyFetchError(result.stderr),
+    )
+    if (result.code !== 0) {
+      try {
+        await rmWithWindowsRetry(cachePath, { rmFn })
+      } catch {
+        // ignore
+      }
+      if (movedAside) {
+        try {
+          await renameWithWindowsRetry(backupPath, cachePath, { renameFn })
+        } catch {
+          // ignore
+        }
+      }
+      throw new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
+        `Failed to clone marketplace repository: ${result.stderr}`,
+        `Failed to clone marketplace repository: ${classifyFetchError(result.stderr)} (exit ${result.code})`,
+      )
     }
     if (movedAside) {
       try {
-        await fs.rename(backupPath, cachePath)
+        await rmWithWindowsRetry(backupPath, { rmFn })
       } catch {
         // ignore
       }
     }
-    throw new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
-      `Failed to clone marketplace repository: ${result.stderr}`,
-      `Failed to clone marketplace repository: ${classifyFetchError(result.stderr)} (exit ${result.code})`,
-    )
-  }
-  if (movedAside) {
-    try {
-      await fs.rm(backupPath, { recursive: true, force: true })
-    } catch {
-      // ignore
-    }
-  }
+  })
   safeCallProgress(onProgress, 'Clone complete, validating marketplace…')
 }

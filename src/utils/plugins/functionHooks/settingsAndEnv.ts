@@ -19,6 +19,7 @@ import {
   unwrapOpHookResult,
 } from './constants.js'
 import { runFunctionHookChain } from './hookChain.js'
+import { bumpStoreKeyVersion, getStoreKeyVersion } from './runtimeWave334.js'
 import {
   buildOpHookOrigin,
   fhState,
@@ -40,42 +41,112 @@ import type {
 export function clearSessionAuthHandles(): void {
   fhState().sessionAuthEntries.clear()
   fhState().sessionAuthHandlesByPlugin.clear()
+  sessionAuthRefreshMeta.clear()
 }
 
 export function forgetPluginSessionAuthHandles(plugin: string): void {
   const handles = fhState().sessionAuthHandlesByPlugin.get(plugin)
   if (!handles) return
-  for (const handle of handles) fhState().sessionAuthEntries.delete(handle)
+  for (const handle of handles) {
+    fhState().sessionAuthEntries.delete(handle)
+    sessionAuthRefreshMeta.delete(handle)
+  }
   fhState().sessionAuthHandlesByPlugin.delete(plugin)
 }
 
-function mintSessionAuthHandle(
+type RefreshableSessionAuthMeta = {
+  accountId?: string
+  isClaudeAiOAuth: boolean
+}
+
+const sessionAuthRefreshMeta = new Map<string, RefreshableSessionAuthMeta>()
+
+function readCurrentClaudeAiAccountId(): string | undefined {
+  try {
+    const { getOauthAccountInfo } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../auth.js') as typeof import('../../auth.js')
+    const info = getOauthAccountInfo()
+    return info?.accountUuid ?? info?.emailAddress
+  } catch {
+    return undefined
+  }
+}
+
+function readFreshFirstPartyHeaders(): Record<string, string> | undefined {
+  try {
+    const { getAuthHeaders, withholdMisroutedCredential } =
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      require('../../http.js') as typeof import('../../http.js')
+    const raw = getAuthHeaders()
+    const vetted = withholdMisroutedCredential(raw, SESSION_AUTHORIZE_ENDPOINT)
+    if (vetted.error !== undefined) return undefined
+    if ('Authorization' in vetted.headers) return { ...vetted.headers }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+export function mintSessionAuthHandle(
   plugin: string,
   headers: Record<string, string>,
   host: string,
+  meta?: RefreshableSessionAuthMeta,
 ): string {
   // eslint-disable-next-line @typescript-eslint/no-require-imports
   const { randomUUID } = require('crypto') as typeof import('crypto')
   const handle = `auth_${randomUUID().replace(/-/g, '')}`
   fhState().sessionAuthEntries.set(handle, { plugin, headers, host })
+  if (meta?.isClaudeAiOAuth) {
+    sessionAuthRefreshMeta.set(handle, meta)
+  }
   const list = [
     ...(fhState().sessionAuthHandlesByPlugin.get(plugin) ?? []),
     handle,
   ]
   while (list.length > SESSION_AUTHORIZE_PER_PLUGIN_CAP) {
     const oldest = list.shift()
-    if (oldest !== undefined) fhState().sessionAuthEntries.delete(oldest)
+    if (oldest !== undefined) {
+      fhState().sessionAuthEntries.delete(oldest)
+      sessionAuthRefreshMeta.delete(oldest)
+    }
   }
   fhState().sessionAuthHandlesByPlugin.set(plugin, list)
   return handle
 }
 
+/**
+ * Official 2.1.333 (#322): a handle minted for a saved claude.ai sign-in
+ * re-reads the live token on each request so it keeps working after the
+ * sign-in refreshes, and is refused once the session leaves that account.
+ */
 export function resolveSessionAuthHandle(
   plugin: string,
   handle: string,
+  providers?: {
+    readAccountId?: () => string | undefined
+    readFreshHeaders?: () => Record<string, string> | undefined
+  },
 ): SessionAuthHandleEntry | undefined {
   const entry = fhState().sessionAuthEntries.get(handle)
-  return entry?.plugin === plugin ? entry : undefined
+  if (entry?.plugin !== plugin) return undefined
+  const meta = sessionAuthRefreshMeta.get(handle)
+  if (meta?.isClaudeAiOAuth) {
+    const currentAccountId = (
+      providers?.readAccountId ?? readCurrentClaudeAiAccountId
+    )()
+    if (meta.accountId !== undefined && currentAccountId !== meta.accountId) {
+      return undefined
+    }
+    const fresh = (providers?.readFreshHeaders ?? readFreshFirstPartyHeaders)()
+    if (fresh !== undefined) {
+      entry.headers = fresh
+      return entry
+    }
+    return undefined
+  }
+  return entry
 }
 
 export async function runSessionAuthorize(
@@ -93,8 +164,15 @@ export async function runSessionAuthorize(
       '../../http.js'
     )
     let rawAuth: { headers: Record<string, string>; error?: string }
+    let fromLiveAuthHeaders = false
     try {
       rawAuth = getAuthHeaders()
+      if (
+        rawAuth.error === undefined &&
+        Object.keys(rawAuth.headers).length > 0
+      ) {
+        fromLiveAuthHeaders = true
+      }
     } catch {
       rawAuth = { headers: {}, error: 'no credential' }
     }
@@ -135,8 +213,19 @@ export async function runSessionAuthorize(
           : undefined
     if (kind === undefined) return null
     const host = new URL(SESSION_AUTHORIZE_ENDPOINT).host
+    const accountId =
+      kind === 'bearer' && fromLiveAuthHeaders
+        ? readCurrentClaudeAiAccountId()
+        : undefined
     return {
-      handle: mintSessionAuthHandle(owner, { ...vetted.headers }, host),
+      handle: mintSessionAuthHandle(
+        owner,
+        { ...vetted.headers },
+        host,
+        accountId !== undefined
+          ? { isClaudeAiOAuth: true, accountId }
+          : undefined,
+      ),
       kind,
     }
   } catch {
@@ -662,10 +751,27 @@ export function runPluginStore(
     )
   }
   const data = readPluginStoreFile(owner)
+  const slot = pluginStoreSlot(owner, key)
+  const currentVersion = (): number => {
+    if (!Object.hasOwn(data, key)) return 0
+    const recorded = getStoreKeyVersion(slot)
+    return recorded > 0 ? recorded : 1
+  }
+  // Official 2.1.333 (#182): compare-and-set on `$.store` (`isVersioned` on get,
+  // `ifVersion` on set & delete).
   if (op === 'store.get') {
-    return Object.hasOwn(data, key) ? data[key] : undefined
+    const val = Object.hasOwn(data, key) ? data[key] : undefined
+    if (input.isVersioned === true) {
+      return { value: val, version: currentVersion() }
+    }
+    return val
   }
   if (op === 'store.set') {
+    const curVer = currentVersion()
+    const hasCas = typeof input.ifVersion === 'number'
+    if (hasCas && curVer !== input.ifVersion) {
+      return { isSet: false, version: curVer }
+    }
     const next = { ...data, [key]: input.value }
     const raw = JSON.stringify(next)
     if (raw.length > STORE_JSON_LIMIT) {
@@ -674,15 +780,31 @@ export function runPluginStore(
       )
     }
     writePluginStoreFile(owner, next)
-    fhState().pluginStore.set(pluginStoreSlot(owner, key), input.value)
+    fhState().pluginStore.set(slot, input.value)
+    const nextVer = bumpStoreKeyVersion(slot, false)
+    if (hasCas) {
+      return { isSet: true, version: nextVer }
+    }
     return undefined
   }
   if (op === 'store.delete') {
-    if (!Object.hasOwn(data, key)) return undefined
+    const curVer = currentVersion()
+    const hasCas = typeof input.ifVersion === 'number'
+    if (hasCas && curVer !== input.ifVersion) {
+      return { isDeleted: false, version: curVer }
+    }
+    if (!Object.hasOwn(data, key)) {
+      if (hasCas) return { isDeleted: true, version: 0 }
+      return undefined
+    }
     const next = { ...data }
     delete next[key]
     writePluginStoreFile(owner, next)
-    fhState().pluginStore.delete(pluginStoreSlot(owner, key))
+    fhState().pluginStore.delete(slot)
+    bumpStoreKeyVersion(slot, true)
+    if (hasCas) {
+      return { isDeleted: true, version: 0 }
+    }
     return undefined
   }
   return Object.keys(data)

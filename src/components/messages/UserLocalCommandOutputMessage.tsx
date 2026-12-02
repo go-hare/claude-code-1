@@ -17,7 +17,7 @@ type Props = {
   capProseWidth?: boolean;
   systemLine?: boolean;
   messageId?: string;
-  commandRun?: { command?: string; args?: string };
+  commandRun?: { command?: string; args?: string; plugin?: string };
 };
 
 /** densable `yR` / `printedTextOf` — XOR stdout/stderr, else no Gp. */
@@ -156,7 +156,7 @@ function CommandOutputSite({
   capProseWidth?: boolean;
   systemLine?: boolean;
   messageId?: string;
-  commandRun: { command?: string; args?: string };
+  commandRun: { command?: string; args?: string; plugin?: string };
 }): React.ReactNode {
   const printed = commandOutputPrinted(content);
   const { columns, rows } = useTerminalSize();
@@ -172,6 +172,7 @@ function CommandOutputSite({
   const untrimmedText = printed?.text ?? (isErrored ? (stderr ?? '') : (stdout ?? ''));
   // densable Gp (@207639514): requestId is messageId; props {command, args, text, isErrored}
   // preserving `args: undefined` when unset.
+  // Official 2.1.333 (#340): commandRun.plugin names only the plugin that wrote the answer.
   const requestId = messageId ?? commandRun.command ?? 'command-output';
   const rendered = useUiRenderHost({
     component: 'CommandOutput',
@@ -181,6 +182,7 @@ function CommandOutputSite({
       args: commandRun.args,
       text: untrimmedText,
       isErrored,
+      ...(commandRun.plugin !== undefined && { plugin: commandRun.plugin }),
     },
     viewport: { columns: viewportColumns, rows },
   });

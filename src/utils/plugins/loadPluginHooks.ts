@@ -597,7 +597,19 @@ export function setupPluginHookHotReload(): void {
         clearPluginHookCache()
 
         // Reload hooks (fire-and-forget, don't block)
-        void loadPluginHooks()
+        // Official 2.1.334 (#431): after late-loaded plugin hooks finish
+        // registering, run SessionStart hooks for newly loaded plugins so they
+        // are not skipped in terminal/background sessions.
+        void loadPluginHooks().then(() => {
+          try {
+            const { runLateLoadedPluginSessionStartHooks } =
+              // eslint-disable-next-line @typescript-eslint/no-require-imports
+              require('../hooks/hookSessionAndPromptEvents.js') as typeof import('../hooks/hookSessionAndPromptEvents.js')
+            void runLateLoadedPluginSessionStartHooks()
+          } catch {
+            // ignore if hook runner unavailable
+          }
+        })
       }
     })
   })

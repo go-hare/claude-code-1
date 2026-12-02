@@ -51,6 +51,7 @@ import {
   type CompactionResult,
   compactConversation,
   ERROR_MESSAGE_USER_ABORT,
+  finalizeHookReplacedCompaction,
   type RecompactionInfo,
 } from './compact.js'
 import { runPostCompactCleanup } from './postCompactCleanup.js'
@@ -1168,6 +1169,62 @@ export async function autoCompactIfNeeded(
   }
 
   try {
+    // Official 2.1.333 (#249): when a mod hooks `session.compact` and replaces
+    // auto-compaction, finalize via `finalizeHookReplacedCompaction` so
+    // `compact_end` fires in `finally` right after `hooks_start (session_start)`.
+    let hookReplacement: CompactionResult | undefined
+    try {
+      const fhm =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('../../utils/plugins/functionHooksModules.js') as typeof import('../../utils/plugins/functionHooksModules.js')
+      if (fhm.hasMatchingFunctionHook('session.compact', { trigger: 'auto' })) {
+        let ranCore = false
+        const hookOutcome = await fhm.runFunctionHookChain(
+          'session.compact',
+          { trigger: 'auto', messages },
+          async () => {
+            ranCore = true
+            return { messages: undefined }
+          },
+          undefined,
+          undefined,
+          { signal: toolUseContext.abortController.signal },
+        )
+        if (
+          !ranCore &&
+          hookOutcome &&
+          typeof hookOutcome === 'object' &&
+          'messages' in hookOutcome &&
+          Array.isArray((hookOutcome as { messages?: unknown }).messages)
+        ) {
+          const replacedMessages = (hookOutcome as { messages: Message[] })
+            .messages
+          hookReplacement = await finalizeHookReplacedCompaction({
+            replacement: replacedMessages,
+            preCompactMessages: messages,
+            context: toolUseContext,
+            trigger: 'auto',
+          })
+        }
+      }
+    } catch (hookErr) {
+      logForDebugging(
+        `autoCompact session.compact hook check skipped: ${hookErr instanceof Error ? hookErr.message : String(hookErr)}`,
+        { level: 'warn' },
+      )
+    }
+    if (hookReplacement) {
+      setLastSummarizedMessageId(undefined)
+      runPostCompactCleanup(querySource)
+      return {
+        wasCompacted: true,
+        compactionResult: hookReplacement,
+        consecutiveFailures: 0,
+        consecutiveUncountedFailures: 0,
+        consecutiveRapidRefills: rapidRefill.consecutiveRapidRefills,
+      }
+    }
+
     const largerPrevModel =
       (tracking?.consecutiveFailures ?? 0) === 0
         ? findLargerPreviousModelForCompact(messages, model, snipTokensFreed)

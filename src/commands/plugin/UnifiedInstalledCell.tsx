@@ -1,6 +1,7 @@
 import figures from 'figures';
 import * as React from 'react';
 import { Box, color, Text, useTheme } from '@anthropic/ink';
+import { BUILTIN_PLUGIN_ORG_LOCK_LABELS } from '../../plugins/builtinPlugins.js';
 import { isEnterpriseManagedClaudeAiConnector } from '../../services/mcp/enterpriseManaged.js';
 import { re, Vr } from '../../utils/plugins/escapeSafeText.js';
 import { plural } from '../../utils/stringUtils.js';
@@ -20,7 +21,11 @@ export function UnifiedInstalledCell({ item, isSelected }: Props): React.ReactNo
     let statusText: string;
 
     // Show pending toggle status if set, otherwise show current status
-    if (item.pendingToggle) {
+    if (item.orgLock) {
+      statusIcon =
+        item.orgLock === 'on' ? color('success', theme)(figures.tick) : color('inactive', theme)(figures.radioOff);
+      statusText = BUILTIN_PLUGIN_ORG_LOCK_LABELS[item.orgLock];
+    } else if (item.pendingToggle) {
       statusIcon = color('suggestion', theme)(figures.arrowRight);
       statusText = item.pendingToggle === 'will-enable' ? 'will enable' : 'will disable';
     } else if (item.errorCount > 0) {
@@ -32,6 +37,18 @@ export function UnifiedInstalledCell({ item, isSelected }: Props): React.ReactNo
     } else {
       statusIcon = color('success', theme)(figures.tick);
       statusText = 'enabled';
+    }
+
+    if (item.scope === 'builtin' && item.displayName) {
+      return (
+        <Box>
+          <Text color={isSelected ? 'suggestion' : undefined}>{isSelected ? `${figures.pointer} ` : '  '}</Text>
+          <Text color={isSelected ? 'suggestion' : undefined}>{re(item.displayName)}</Text>
+          {item.summary && <Text dimColor> · {re(item.summary)}</Text>}
+          <Text dimColor={!isSelected}> · {statusIcon} </Text>
+          <Text dimColor={!isSelected}>{statusText}</Text>
+        </Box>
+      );
     }
 
     return (

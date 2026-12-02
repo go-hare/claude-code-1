@@ -16,6 +16,9 @@ export function isAgentsMdPluginAvailable(): boolean {
 export function registerAgentsMdBuiltinPlugin(): void {
   registerBuiltinPlugin({
     name: AGENTS_MD_PLUGIN_NAME,
+    displayName: 'AGENTS.md',
+    summary: 'AGENTS.md as project instructions',
+    category: 'model-input',
     description: AGENTS_MD_PLUGIN_DESCRIPTION,
     isAvailable: isAgentsMdPluginAvailable,
     userConfig: {

@@ -378,6 +378,9 @@ type Props = {
   wrappedRowWidth?: number;
   /** Official 2.1.328 Prt `leftArrowDetachAvailable`: optional override (defaults to BG_SESSIONS gate). */
   leftArrowDetachAvailable?: boolean;
+  /** Official 2.1.332 (#119): when fullscreen footer has a right-side label,
+   * keep selected-text hint out of the PromptHint text read by mods. */
+  rightSidePlace?: 'sameRow' | 'otherRow';
 };
 
 type StatusLineWithHideVim = {
@@ -437,6 +440,7 @@ export function PromptInputFooterLeftSide({
   leftArrowAgain,
   wrappedRowWidth,
   leftArrowDetachAvailable,
+  rightSidePlace,
 }: Props): React.ReactNode {
   const store = useContext(AppStoreContext);
   const settingsHideVim = useSyncExternalStore(
@@ -495,6 +499,7 @@ export function PromptInputFooterLeftSide({
         leftArrowAgain={leftArrowAgain}
         wrappedRowWidth={isSearching ? undefined : wrappedRowWidth}
         leftArrowDetachAvailable={leftArrowDetachAvailable}
+        rightSidePlace={rightSidePlace}
       />
     </Box>
   );
@@ -545,6 +550,9 @@ type ModeIndicatorProps = {
   wrappedRowWidth?: number;
   /** Official 2.1.328 Prt `leftArrowDetachAvailable`: optional override (defaults to BG_SESSIONS gate). */
   leftArrowDetachAvailable?: boolean;
+  /** Official 2.1.332 (#119): when fullscreen footer has a right-side label,
+   * keep selected-text hint out of the PromptHint text read by mods. */
+  rightSidePlace?: 'sameRow' | 'otherRow';
 };
 
 /**
@@ -700,6 +708,7 @@ function ModeIndicator({
   leftArrowAgain,
   wrappedRowWidth,
   leftArrowDetachAvailable,
+  rightSidePlace,
 }: ModeIndicatorProps): React.ReactNode {
   const { columns } = useTerminalSize();
   const isScreenReader = useContext(AccessibilityContext);
@@ -1269,15 +1278,13 @@ function ModeIndicator({
   // UX) leaving only ctrl+c (copyOnSelect off) and the xterm.js native-select hint.
   const copyOnSelect = getGlobalConfig().copyOnSelect ?? true;
   const selectionHintHasContent = hasSelection && (!copyOnSelect || isXtermJs());
+  const isMac = getPlatform() === 'macos';
+  const altClickFailed = isMac && (selGetState()?.lastPressHadAlt ?? false);
 
   // Warmup hint takes priority — when the user is actively holding
   // the activation key, show feedback regardless of other hints.
-  if (feature('VOICE_MODE') && voiceEnabled && voiceWarmingUp) {
-    parts.push(<VoiceWarmupHint key="voice-warmup" />);
-  } else if (isFullscreen && selectionHintHasContent) {
-    const isMac = getPlatform() === 'macos';
-    const altClickFailed = isMac && (selGetState()?.lastPressHadAlt ?? false);
-    parts.push(
+  const selectionHintNode =
+    isFullscreen && selectionHintHasContent ? (
       <Text dimColor wrap="truncate" key="selection-copy">
         <Byline>
           {!copyOnSelect && <KeyboardShortcutHint shortcut="ctrl+c" action="copy" />}
@@ -1288,8 +1295,15 @@ function ModeIndicator({
               <KeyboardShortcutHint shortcut={isMac ? 'option+click' : 'shift+click'} action="native select" />
             ))}
         </Byline>
-      </Text>,
-    );
+      </Text>
+    ) : null;
+
+  // Official 2.1.332 (#119): leave out the selected-text hint from the primary
+  // PromptHint line when the fullscreen footer has a label on its right (`rightSidePlace`).
+  if (feature('VOICE_MODE') && voiceEnabled && voiceWarmingUp) {
+    parts.push(<VoiceWarmupHint key="voice-warmup" />);
+  } else if (selectionHintNode && !rightSidePlace) {
+    parts.push(selectionHintNode);
   } else if (
     feature('VOICE_MODE') &&
     parts.length > 0 &&

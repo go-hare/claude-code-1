@@ -668,6 +668,139 @@ function isCollectorSpanRecord(value: unknown): value is OTelCollectorSpan {
   )
 }
 
+export const PLUGIN_OTEL_EVENT_NAME = 'plugin_event'
+export const PLUGIN_OTEL_ATTR_PREFIX = 'plugin_attr.'
+const PLUGIN_OTEL_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/
+const PLUGIN_OTEL_NAME_DESC =
+  'at most 64 lowercase letters, digits and _, a letter first'
+const PLUGIN_OTEL_SAFE_STRING_RE = /^[\w-]{0,36}$/
+const PLUGIN_OTEL_MAX_ATTRS = 32
+const PLUGIN_OTEL_MAX_ARRAY_LEN = 32
+const PLUGIN_OTEL_MAX_STRING_LEN = 1024
+const PLUGIN_OTEL_MAX_TOTAL_CHARS = 8192
+const PLUGIN_OTEL_REDACTED = '<REDACTED>'
+
+export function validatePluginCollectorRecord(entry: {
+  event: unknown
+  attributes?: unknown
+}): {
+  problem?: string
+  keptAttributes: Record<string, AttributeValue>
+} {
+  if (
+    typeof entry.event !== 'string' ||
+    !PLUGIN_OTEL_NAME_RE.test(entry.event)
+  ) {
+    return {
+      problem: `a collector record's event is ${PLUGIN_OTEL_NAME_DESC}`,
+      keptAttributes: {},
+    }
+  }
+  const rawAttrs = entry.attributes ?? {}
+  if (
+    typeof rawAttrs !== 'object' ||
+    rawAttrs === null ||
+    Array.isArray(rawAttrs)
+  ) {
+    return {
+      problem: "a collector record's attributes are an object",
+      keptAttributes: {},
+    }
+  }
+  const keptAttributes: Record<string, AttributeValue> = {}
+  let remainingChars = PLUGIN_OTEL_MAX_TOTAL_CHARS
+  let problem: string | undefined
+  const entries = Object.entries(rawAttrs as Record<string, unknown>)
+  for (let i = 0; i < entries.length; i++) {
+    const [key, rawVal] = entries[i]!
+    if (i >= PLUGIN_OTEL_MAX_ATTRS) {
+      return {
+        problem: `takes at most ${PLUGIN_OTEL_MAX_ATTRS} attributes`,
+        keptAttributes,
+      }
+    }
+    if (!PLUGIN_OTEL_NAME_RE.test(key)) {
+      problem ??= `an attribute's key is ${PLUGIN_OTEL_NAME_DESC}`
+      continue
+    }
+    const coerced = coerceCollectorAttributeValue(rawVal)
+    const strings = Array.isArray(coerced)
+      ? coerced.filter((item): item is string => typeof item === 'string')
+      : typeof coerced === 'string'
+        ? [coerced]
+        : []
+    const badVal =
+      coerced === undefined ||
+      (typeof coerced === 'number' && !Number.isFinite(coerced)) ||
+      (Array.isArray(coerced) && coerced.length > PLUGIN_OTEL_MAX_ARRAY_LEN) ||
+      strings.some(str => str.length > PLUGIN_OTEL_MAX_STRING_LEN)
+    if (badVal) {
+      problem ??= `attributes.${key} is a finite number, a boolean, a string of at most ${PLUGIN_OTEL_MAX_STRING_LEN} characters or a list of at most ${PLUGIN_OTEL_MAX_ARRAY_LEN} of them`
+      continue
+    }
+    const charCost =
+      key.length +
+      strings.reduce(
+        (sum, str) => sum + (str === PLUGIN_OTEL_REDACTED ? 0 : str.length),
+        0,
+      )
+    if (charCost > remainingChars) {
+      problem ??= `keys and strings hold at most ${PLUGIN_OTEL_MAX_TOTAL_CHARS} characters in all`
+      continue
+    }
+    remainingChars -= charCost
+    keptAttributes[key] = coerced
+  }
+  return { problem, keptAttributes }
+}
+
+function redactPluginAttrString(value: string): string {
+  if (PLUGIN_OTEL_SAFE_STRING_RE.test(value)) return value
+  if (isEnvTruthy(process.env.OTEL_LOG_USER_PROMPTS)) {
+    return value.slice(0, PLUGIN_OTEL_MAX_STRING_LEN)
+  }
+  return PLUGIN_OTEL_REDACTED
+}
+
+/**
+ * Official 2.1.333 (#159) `Uwi` — stamp a mod's `$.telemetry.log({ to: "collector", ... })`
+ * entry into a `claude_code.plugin_event` OTEL collector record.
+ */
+export function buildPluginCollectorTelemetryEntry(
+  entry: {
+    event: string
+    attributes?: Record<string, unknown>
+    loggedAt?: unknown
+  },
+  pluginId: string,
+): Record<string, unknown> {
+  const { keptAttributes } = validatePluginCollectorRecord(entry)
+  const prefixedAttrs: Record<string, AttributeValue> = {
+    'event.name': PLUGIN_OTEL_EVENT_NAME,
+    plugin_id: pluginId,
+    plugin_event_name: entry.event,
+  }
+  for (const [key, val] of Object.entries(keptAttributes)) {
+    const fullKey = `${PLUGIN_OTEL_ATTR_PREFIX}${key}`
+    if (Object.hasOwn(prefixedAttrs, fullKey)) continue
+    if (typeof val === 'string') {
+      prefixedAttrs[fullKey] = redactPluginAttrString(val)
+    } else if (Array.isArray(val)) {
+      prefixedAttrs[fullKey] = val.map(item =>
+        typeof item === 'string' ? redactPluginAttrString(item) : item,
+      ) as AttributeValue
+    } else {
+      prefixedAttrs[fullKey] = val
+    }
+  }
+  return {
+    to: 'collector',
+    event: PLUGIN_OTEL_EVENT_NAME,
+    attributes: prefixedAttrs,
+    loggedAt: entry.loggedAt ?? new Date(),
+  }
+}
+
 /** densable M$n + y2o — core tail sink for `telemetry.log` when `to === "collector"`. */
 export function emitCollectorTelemetryEntry(
   entry: Record<string, unknown>,

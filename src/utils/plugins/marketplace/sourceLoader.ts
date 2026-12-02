@@ -37,6 +37,11 @@ import {
   MARKETPLACE_CATALOG_MAX_BYTES,
 } from '../pluginArchive.js'
 import {
+  HeldMarketplaceError,
+  swapDirectoryWithRetry,
+  withMarketplaceCacheLock,
+} from '../marketplaceMoveRetry.js'
+import {
   isLocalMarketplaceSource,
   isValidGitHubRepoSlug,
   type MarketplaceSource,
@@ -824,11 +829,36 @@ export async function loadAndCacheMarketplace(
               { level: 'warn' },
             )
           }
-          await fs.rm(finalCachePath, { recursive: true, force: true })
-          await fs.rename(temporaryCachePath, finalCachePath)
+          // Official 2.1.332 #79, 2.1.333 #220 & #312: serialize concurrent
+          // marketplace adds/updates on the same cache directory and retry
+          // directory swaps on Windows transient file-lock errors (EPERM/EBUSY/EACCES).
+          await withMarketplaceCacheLock(
+            finalCachePath,
+            () =>
+              swapDirectoryWithRetry({
+                fetchedPath: temporaryCachePath,
+                finalPath: finalCachePath,
+                renameFn: (src, dst) => fs.rename(src, dst),
+                rmFn: (target, opts) => fs.rm(target, opts),
+              }),
+            {
+              onWait: () => {
+                try {
+                  onProgress?.(
+                    'This marketplace is already being downloaded. Waiting for that to finish…',
+                  )
+                } catch {
+                  // ignore progress callback error
+                }
+              },
+            },
+          )
           temporaryCachePath = finalCachePath
           cleanupNeeded = false
         } catch (error) {
+          if (error instanceof HeldMarketplaceError) {
+            throw error
+          }
           const errorMsg = errorMessage(error)
           throw new Error(
             `Failed to finalize marketplace cache. Please manually delete the directory at ${finalCachePath} if it exists and try again.\n\nTechnical details: ${errorMsg}`,

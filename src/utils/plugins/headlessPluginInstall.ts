@@ -241,6 +241,9 @@ async function runInstallPluginsForHeadless(opts?: {
         'headless_marketplace_reconcile',
         () =>
           reconcileMarketplaces({
+            suppressFailureWarningWhenNoEnabledPluginMissing: Boolean(
+              process.env.CLAUDE_CODE_REMOTE,
+            ),
             skip: zipCacheMode
               ? (_name, source) =>
                   !isMarketplaceSourceSupportedByZipCache(source)

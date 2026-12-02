@@ -68,9 +68,19 @@ import {
   mountSiteKey,
 } from './raster.js'
 import {
+  getCachedPromptAttachmentDecision,
+  invalidatePromptAttachmentCache,
+  isValidUiKeyAction,
+  registerPaneCloseWaiter,
+  resolvePaneCloseWaiters,
+  setCachedPromptAttachmentDecision,
+  UI_OFFER_CLOSED_ISSUE_ID,
+} from './runtimeWave334.js'
+import {
   bumpRasterFrames,
   fhState,
   getResolvedAnswer,
+  hasMatchingFunctionHook,
   isInsideHookEval,
   runtimeBridge,
   uiRenderDrawingAls,
@@ -480,7 +490,8 @@ export function runInterfaceCall(
   ) {
     hostCheck('interface.call', 'takes { owner, name, method, args }', plugin)
   }
-  if (input.args.length > 1) {
+  // Official 2.1.333 (#195): allow up to 2 args (input + `{ signal }` options).
+  if (input.args.length > 2) {
     hostCheck('interface.call', "takes one input, its event's e", plugin)
   }
   const owner = typeof input.owner === 'string' ? input.owner : (plugin ?? '')
@@ -489,6 +500,165 @@ export function runInterfaceCall(
     { name: String(input.name), method: String(input.method) },
     input.args,
   )
+}
+
+/**
+ * Official 2.1.333 (#179): dispatch `ui.key` event in the terminal (prompt,
+ * pane, or above-prompt band). A hook can pass on, consume, or swap `action`
+ * for an allowed editing/moving action.
+ */
+export async function dispatchUiKeyEvent(
+  input: {
+    key: string
+    ctrl?: boolean
+    meta?: boolean
+    shift?: boolean
+    component: 'Prompt' | 'Pane' | 'AbovePrompt'
+    requestId: string
+    plugin?: string
+    action?: string
+  },
+  options?: { signal?: AbortSignal },
+): Promise<{
+  consumed: boolean
+  action?: string
+}> {
+  if (!hasMatchingFunctionHook('ui.key', input)) {
+    return { consumed: false, action: input.action }
+  }
+  let passedAction = input.action
+  let passed = false
+  await runFunctionHookChain(
+    'ui.key',
+    { ...input },
+    async finalEvent => {
+      passed = true
+      const nextAction =
+        typeof finalEvent.action === 'string' ? finalEvent.action : undefined
+      if (
+        nextAction !== undefined &&
+        nextAction !== input.action &&
+        !isValidUiKeyAction(input.component, nextAction)
+      ) {
+        throw new Error(
+          `ui.key: action "${nextAction}" is not allowed for ${input.component}`,
+        )
+      }
+      passedAction = nextAction
+      return {}
+    },
+    undefined,
+    undefined,
+    options?.signal ? { signal: options.signal } : undefined,
+  )
+  return { consumed: !passed, action: passed ? passedAction : undefined }
+}
+
+/**
+ * Official 2.1.333 (#323): dispatch `ui.offer` so a mod can decline offers
+ * including the `"Your issue has been closed"` notice (`closed-issue-notice`).
+ */
+export async function dispatchUiOfferHook(
+  offer: {
+    kind: 'upsell' | 'hint'
+    place: 'toast'
+    id: string
+  },
+  options?: { signal?: AbortSignal },
+): Promise<{ isShown: boolean }> {
+  if (!hasMatchingFunctionHook('ui.offer', offer)) {
+    return { isShown: true }
+  }
+  const result = await runFunctionHookChain(
+    'ui.offer',
+    { ...offer },
+    async () => ({ isShown: true }),
+    undefined,
+    undefined,
+    options?.signal ? { signal: options.signal } : undefined,
+  )
+  if (isEventRecord(result) && typeof result.isShown === 'boolean') {
+    return { isShown: result.isShown }
+  }
+  return { isShown: true }
+}
+
+export function isClosedIssueNoticeOfferId(id: string): boolean {
+  return id === UI_OFFER_CLOSED_ISSUE_ID
+}
+
+/**
+ * Official 2.1.333 (#337) & 2.1.334 (#444): dispatch `prompt.attachment` hooks
+ * with resume reuse cache. A resume reuses a hook's rewrite or leave-out
+ * without asking again unless:
+ *   1. a new mod hooks `prompt.attachment`,
+ *   2. an already-hooking plugin's version/digest changed (#444), or
+ *   3. `$.ui.invalidate('prompt.attachment')` was called (#337).
+ */
+export async function dispatchPromptAttachmentHook(
+  attachmentKey: string,
+  attachment: Record<string, unknown>,
+  options?: { isResume?: boolean; signal?: AbortSignal },
+): Promise<{ action: 'keep' | 'rewrite' | 'omit'; value?: unknown }> {
+  const hookMods = fhState().loadedModules.filter(
+    mod =>
+      mod.status !== 'unloaded' &&
+      hasMatchingFunctionHook('prompt.attachment', attachment, [mod]),
+  )
+  if (hookMods.length === 0) {
+    return { action: 'keep', value: attachment }
+  }
+  const hookSignature = hookMods
+    .map(
+      mod => `${mod.name}@${mod.pluginVersion ?? mod.pluginStorageId ?? '0'}`,
+    )
+    .sort()
+    .join('|')
+
+  if (options?.isResume) {
+    const cached = getCachedPromptAttachmentDecision(
+      attachmentKey,
+      hookSignature,
+    )
+    if (cached) {
+      return { action: cached.action, value: cached.value }
+    }
+  }
+
+  let kept = false
+  let finalValue: unknown = attachment
+  const result = await runFunctionHookChain(
+    'prompt.attachment',
+    { ...attachment },
+    async nextAttachment => {
+      kept = true
+      finalValue = nextAttachment
+      return nextAttachment
+    },
+    undefined,
+    undefined,
+    options?.signal ? { signal: options.signal } : undefined,
+  )
+
+  let decision: { action: 'keep' | 'rewrite' | 'omit'; value?: unknown }
+  if (result === null || result === undefined || (!kept && result === false)) {
+    decision = { action: 'omit' }
+  } else if (isEventRecord(result) && result.omit === true) {
+    decision = { action: 'omit' }
+  } else {
+    const chosen = kept ? finalValue : result
+    const changed = JSON.stringify(chosen) !== JSON.stringify(attachment)
+    decision = {
+      action: changed ? 'rewrite' : 'keep',
+      value: chosen,
+    }
+  }
+
+  setCachedPromptAttachmentDecision(attachmentKey, {
+    ...decision,
+    hookSignature,
+  })
+  return decision
 }
 
 export async function runUiHost(
@@ -518,9 +688,12 @@ export async function runUiHost(
           bumpRasterFrames()
         }
         break
+      case 'prompt.attachment':
+        invalidatePromptAttachmentCache()
+        fhState().pendingUiInvalidations.add(event)
+        break
       case 'prompt.section':
       case 'prompt.context':
-      case 'prompt.attachment':
       case 'tool.describe':
       case 'tool.list':
         fhState().pendingUiInvalidations.add(event)
@@ -546,10 +719,22 @@ export async function runUiHost(
         hostCheck(op, 'title holds a control character', plugin)
       }
     }
-    for (const key of ['focus', 'closeOnEscape', 'holdToasts'] as const) {
+    for (const key of [
+      'focus',
+      'closeOnEscape',
+      'holdToasts',
+      'wait',
+    ] as const) {
       if (input[key] !== undefined && input[key] !== true) {
         hostCheck(op, `${key} is true or left out`, plugin)
       }
+    }
+    if (
+      input.placement !== undefined &&
+      input.placement !== 'widget' &&
+      input.placement !== 'full'
+    ) {
+      hostCheck(op, 'placement is "widget", "full" or left out', plugin)
     }
     for (const key of ['rows', 'columns'] as const) {
       const value = input[key]
@@ -586,6 +771,9 @@ export async function runUiHost(
       ...(input.holdToasts === true && { holdToasts: true }),
       ...(typeof input.rows === 'number' && { rows: input.rows }),
       ...(typeof input.columns === 'number' && { columns: input.columns }),
+      ...(input.placement === 'widget' || input.placement === 'full'
+        ? { placement: input.placement }
+        : {}),
     }
     if (!hasAskedPane(getPanesState(), askedRef) && force) {
       rememberAskedPane(askedRef)
@@ -606,13 +794,22 @@ export async function runUiHost(
       if (!alreadyOpen) {
         fhState().shownPaneId = fhState().focusedPaneId ?? id
       }
-      if (input.focus === true) fhState().paneFocusRequest = id
+      if (input.focus === true || input.placement === 'full') {
+        fhState().paneFocusRequest = id
+      }
       for (let i = fhState().unplacedPanes.length - 1; i >= 0; i--) {
         if (fhState().unplacedPanes[i]?.id === id)
           fhState().unplacedPanes.splice(i, 1)
       }
       notifyPanesListeners()
       bumpRasterFrames()
+      // Official 2.1.333 (#194): `wait: true` resolves when the pane closes,
+      // carrying the `value` passed to `$.ui.close`.
+      if (input.wait === true) {
+        return new Promise(resolve => {
+          registerPaneCloseWaiter(id, resolve)
+        })
+      }
       return { isPlaced: true }
     }
     // Below openFloor — park in unplaced; placeWaiting when columns widen.
@@ -631,8 +828,15 @@ export async function runUiHost(
       hostCheck(op, paneIdCheck(input.id) ?? '', plugin)
     }
     if (!originOk) hostCheck(op, "origin is the engine's to set", plugin)
+    const id = String(input.id)
     // densable JFt — single drop path (NFr + Ide Map + shown/focused).
-    dropPluginPane(String(input.id))
+    dropPluginPane(id)
+    // Official 2.1.333 (#194): resolve any pending `$.ui.open({ wait: true })`
+    // callers with the `value` passed to `$.ui.close`.
+    resolvePaneCloseWaiters(id, {
+      origin: { kind: 'plugin', ...(plugin ? { plugin } : {}) },
+      ...('value' in input ? { value: input.value } : {}),
+    })
     return undefined
   }
   if (op === 'ui.panes') {
