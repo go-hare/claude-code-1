@@ -1257,6 +1257,12 @@ const TOOL_ENV_NAMES = new Set([
   'GIT_SSH',
   'GIT_EXEC_PATH',
   'GIT_ASKPASS',
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_TEMPLATE_DIR',
+  'GIT_ALLOW_PROTOCOL',
+  'GIT_CONFIG',
   'SSH_ASKPASS',
   'GIT_PAGER',
   'PAGER',
@@ -1621,7 +1627,13 @@ export function envAssignArgvRefuse(
 }
 
 const DANGEROUS_GIT_CONFIG_KEY =
-  /^(?:core\.(?:fsmonitor|sshcommand|askpass|editor|pager|gitproxy)|credential(?:\..+)?\.helper|filter\..+\.(?:clean|smudge|process)|remote\..+\.(?:uploadpack|receivepack)|merge\..+\.driver|diff(?:\..+)?\.(?:external|textconv)|difftool(?:\..+)?\.cmd|mergetool(?:\..+)?\.cmd|gpg\.(?:\w+\.)?program|sequence\.editor|uploadpack\.packobjectshook|protocol\.ext\.allow)$/i
+  /^(?:core\.(?:fsmonitor|sshcommand|askpass|editor|pager|gitproxy|alternaterefscommand)|credential(?:\..+)?\.helper|filter\..+\.(?:clean|smudge|process)|remote\..+\.(?:uploadpack|receivepack)|merge\..+\.driver|diff(?:\..+)?\.(?:external|textconv)|difftool(?:\..+)?\.cmd|mergetool(?:\..+)?\.cmd|gpg\.(?:\w+\.)?program|sequence\.editor|uploadpack\.packobjectshook|protocol(?:\..+)?\.allow|alias\..+|pager\..+|init\.templatedir|browser\..+\.cmd|sendemail\.(?:sendmailcmd|smtpserver)|hook\..+\.command)$/i
+
+const GIT_GLOBAL_VALUED_FLAGS = new Set([
+  '--namespace',
+  '--super-prefix',
+  '--attr-source',
+])
 
 function isGitPathInReachOrTraversal(
   value: string,
@@ -1629,16 +1641,55 @@ function isGitPathInReachOrTraversal(
 ): boolean {
   if (value === '') return false
   if (/(?:^|\/)\.\.(?:\/|$)/.test(value)) return true
-  if (ctx.roots.length === 0) return false
   let expanded = value
-  if (/^\$(?:HOME|\{HOME\})(?=\/|$)/.test(expanded)) {
-    expanded = ctx.home + expanded.replace(/^\$(?:HOME|\{HOME\})/, '')
-  } else if (/^~[A-Za-z0-9._-]*(?=\/|$)/.test(expanded)) {
-    expanded = ctx.home + expanded.replace(/^~[A-Za-z0-9._-]*/, '')
+  if (ctx.home !== '') {
+    if (/^\$(?:HOME|\{HOME\})(?=\/|$)/.test(expanded)) {
+      expanded = ctx.home + expanded.replace(/^\$(?:HOME|\{HOME\})/, '')
+    } else if (/^~[A-Za-z0-9._-]*(?=\/|$)/.test(expanded)) {
+      expanded = ctx.home + expanded.replace(/^~[A-Za-z0-9._-]*/, '')
+    }
   }
+  // Refuse any unexpanded shell variable or command substitution (e.g. $PWD,
+  // ${PWD}, $CLAUDE_PROJECT_DIR, $(...)) since it can resolve inside reach.
+  if (expanded.includes('$') || expanded.includes('`')) return true
+  if (ctx.roots.length === 0) return false
   if (!expanded.startsWith('/')) return false
   const norm = posix.normalize(expanded)
   return ctx.roots.some(root => pathIsUnder(norm, posix.normalize(root)))
+}
+
+function refuseGitConfigEntry(
+  entry: string,
+  ctx: ShellScanContext,
+): string | undefined {
+  const eq = entry.indexOf('=')
+  const key = eq === -1 ? entry : entry.slice(0, eq)
+  const val = eq === -1 ? '' : entry.slice(eq + 1)
+  if (/^core\.hookspath$/i.test(key)) {
+    if (
+      !/^(?:\/|~\/)/.test(val) ||
+      /^~[+-]/.test(val) ||
+      isGitPathInReachOrTraversal(val, ctx)
+    ) {
+      return gitHooksPathOnRefuseCopy()
+    }
+    return undefined
+  }
+  if (/^include(?:if\.[^=]*)?\.path$/i.test(key)) {
+    if (!isVouchedPath(val) || isGitPathInReachOrTraversal(val, ctx)) {
+      return gitConfigIncludedFromLaunchDirRefuseCopy()
+    }
+    return undefined
+  }
+  if (
+    val.startsWith('!') ||
+    (val.includes('/') && !/^[/~$]/.test(val)) ||
+    isGitPathInReachOrTraversal(val, ctx) ||
+    DANGEROUS_GIT_CONFIG_KEY.test(key)
+  ) {
+    return gitConfigRunsFromCheckoutRefuseCopy(key)
+  }
+  return undefined
 }
 
 /**
@@ -1655,20 +1706,39 @@ export function gitArgvRefuse(
       s =>
         /^(?:env|-i|--ignore-environment|-u|--unset)$/.test(
           s.text.slice(s.text.lastIndexOf('/') + 1),
-        ) || s.text.startsWith('GIT_CONFIG'),
+        ) ||
+        s.text.startsWith('GIT_CONFIG') ||
+        /^(?:GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_TEMPLATE_DIR|GIT_ALLOW_PROTOCOL)(?:=|$)/.test(
+          s.text,
+        ),
     )
   ) {
     return gitHookEnvClearedRefuseCopy()
   }
+
+  // Phase 1: parse global pre-subcommand git options up to the first subcommand.
+  let subcommand: string | undefined
+  let subArgs: ArgvToken[] = []
   for (let s = 0; s < argv.length; s += 1) {
-    const h = argv[s].text
-    let g: string | undefined
+    const h = argv[s]!.text
     if (h === '-c' || h === '--config-env') {
       s += 1
-      g = argv[s]?.text
-    } else if (h.startsWith('--config-env=')) g = h.slice(13)
-    else if (/^-c./.test(h)) g = h.slice(2)
-    else if (h === '--exec-path') {
+      const g = argv[s]?.text ?? ''
+      const refused = refuseGitConfigEntry(g, ctx)
+      if (refused !== undefined) return refused
+      continue
+    }
+    if (h.startsWith('--config-env=')) {
+      const refused = refuseGitConfigEntry(h.slice(13), ctx)
+      if (refused !== undefined) return refused
+      continue
+    }
+    if (/^-c./.test(h)) {
+      const refused = refuseGitConfigEntry(h.slice(2), ctx)
+      if (refused !== undefined) return refused
+      continue
+    }
+    if (h === '--exec-path') {
       s += 1
       const execPath = argv[s]?.text ?? ''
       if (
@@ -1678,7 +1748,8 @@ export function gitArgvRefuse(
         return gitExecPathInLaunchDirRefuseCopy()
       }
       continue
-    } else if (h.startsWith('--exec-path=')) {
+    }
+    if (h.startsWith('--exec-path=')) {
       const execPath = h.slice(12)
       if (
         !isVouchedPath(execPath) ||
@@ -1687,13 +1758,8 @@ export function gitArgvRefuse(
         return gitExecPathInLaunchDirRefuseCopy()
       }
       continue
-    } else if (
-      h === '--upload-pack' ||
-      h.startsWith('--upload-pack=') ||
-      h === '--receive-pack' ||
-      h.startsWith('--receive-pack=') ||
-      h === '-u' ||
-      /^-u./.test(h) ||
+    }
+    if (
       h === '--git-dir' ||
       h.startsWith('--git-dir=') ||
       h === '--work-tree' ||
@@ -1703,92 +1769,206 @@ export function gitArgvRefuse(
     ) {
       const flagName = h.includes('=')
         ? h.slice(0, h.indexOf('='))
-        : /^-[uC]./.test(h)
-          ? h.slice(0, 2)
+        : /^-C./.test(h)
+          ? '-C'
           : h
       return gitConfigRunsFromCheckoutRefuseCopy(flagName)
     }
-    if (g === undefined) {
-      if (
-        h === 'archive' ||
-        h === 'push' ||
-        h === 'send-pack' ||
-        h === 'fetch-pack'
-      ) {
-        const rest = argv.slice(s + 1)
-        for (const tok of rest) {
-          if (
-            tok.text === '--exec' ||
-            tok.text.startsWith('--exec=') ||
-            tok.text === '--upload-pack' ||
-            tok.text.startsWith('--upload-pack=') ||
-            tok.text === '--receive-pack' ||
-            tok.text.startsWith('--receive-pack=')
-          ) {
-            return gitConfigRunsFromCheckoutRefuseCopy(
-              tok.text.includes('=')
-                ? tok.text.slice(0, tok.text.indexOf('='))
-                : tok.text,
-            )
-          }
-        }
-        continue
-      }
-      if (/^(?:bisect|submodule|rebase)$/.test(h)) {
-        const R = argv.slice(s + 1)
-        for (let idx = 0; idx < R.length; idx += 1) {
-          const tok = R[idx]!.text
-          if (tok.startsWith('--exec=')) {
-            nested.push(tok.slice(7))
-            continue
-          }
-          if (/^-x.+$/.test(tok)) {
-            nested.push(tok.slice(2))
-            continue
-          }
-          if (/^(?:run|foreach|-x|--exec)$/.test(tok)) {
-            if (R[idx + 1] !== undefined) {
-              if (tok === '-x' || tok === '--exec') {
-                nested.push(R[idx + 1]!.text)
-                idx += 1
-              } else {
-                nested.push(
-                  R.slice(idx + 1)
-                    .map(x => x.text)
-                    .join(' '),
-                )
-                break
-              }
-            }
-          }
-        }
-        continue
-      }
+    if (GIT_GLOBAL_VALUED_FLAGS.has(h)) {
+      s += 1
       continue
     }
-    const v = g.indexOf('=')
-    const w = v === -1 ? g : g.slice(0, v)
-    const b = v === -1 ? '' : g.slice(v + 1)
-    if (/^core\.hookspath$/i.test(w)) {
-      if (
-        !/^(?:\/|~\/)/.test(b) ||
-        /^~[+-]/.test(b) ||
-        isGitPathInReachOrTraversal(b, ctx)
-      ) {
-        return gitHooksPathOnRefuseCopy()
+    if (h.startsWith('-')) {
+      continue
+    }
+    subcommand = h
+    subArgs = argv.slice(s + 1)
+    break
+  }
+
+  if (subcommand === undefined) return
+
+  // Phase 2: parse subcommand-specific options (stopping option checks at `--`).
+  for (let idx = 0; idx < subArgs.length; idx += 1) {
+    const tok = subArgs[idx]!.text
+    if (tok === '--') break
+    if (
+      tok === '--upload-pack' ||
+      tok.startsWith('--upload-pack=') ||
+      tok === '--receive-pack' ||
+      tok.startsWith('--receive-pack=')
+    ) {
+      return gitConfigRunsFromCheckoutRefuseCopy(
+        tok.includes('=') ? tok.slice(0, tok.indexOf('=')) : tok,
+      )
+    }
+    if (
+      (subcommand === 'clone' ||
+        subcommand === 'fetch' ||
+        subcommand === 'ls-remote') &&
+      (tok === '-u' || /^-u./.test(tok) || /^-[qvnf]+u/.test(tok))
+    ) {
+      return gitConfigRunsFromCheckoutRefuseCopy('-u')
+    }
+    if (subcommand === 'clone') {
+      if (tok === '-c' || tok === '--config') {
+        idx += 1
+        const g = subArgs[idx]?.text ?? ''
+        const refused = refuseGitConfigEntry(g, ctx)
+        if (refused !== undefined) return refused
+        continue
       }
-    } else if (
-      /^include(?:if\.[^=]*)?\.path$/i.test(w) &&
-      (!isVouchedPath(b) || isGitPathInReachOrTraversal(b, ctx))
+      if (tok.startsWith('--config=')) {
+        const refused = refuseGitConfigEntry(tok.slice(9), ctx)
+        if (refused !== undefined) return refused
+        continue
+      }
+      if (/^-c./.test(tok)) {
+        const refused = refuseGitConfigEntry(tok.slice(2), ctx)
+        if (refused !== undefined) return refused
+        continue
+      }
+    }
+    if (subcommand === 'clone' || subcommand === 'init') {
+      if (tok === '--template') {
+        idx += 1
+        const tmpl = subArgs[idx]?.text
+        if (tmpl !== '') {
+          return gitConfigRunsFromCheckoutRefuseCopy('--template')
+        }
+        continue
+      }
+      if (tok.startsWith('--template=')) {
+        if (tok.slice(11) !== '') {
+          return gitConfigRunsFromCheckoutRefuseCopy('--template')
+        }
+        continue
+      }
+    }
+    if (
+      (subcommand === 'archive' ||
+        subcommand === 'push' ||
+        subcommand === 'send-pack' ||
+        subcommand === 'fetch-pack') &&
+      (tok === '--exec' || tok.startsWith('--exec='))
     ) {
-      return gitConfigIncludedFromLaunchDirRefuseCopy()
-    } else if (
-      b.startsWith('!') ||
-      (b.includes('/') && !/^[/~$]/.test(b)) ||
-      isGitPathInReachOrTraversal(b, ctx) ||
-      DANGEROUS_GIT_CONFIG_KEY.test(w)
-    ) {
-      return gitConfigRunsFromCheckoutRefuseCopy(w)
+      return gitConfigRunsFromCheckoutRefuseCopy('--exec')
+    }
+  }
+
+  // Phase 3: extract nested commands for subcommands that invoke shell payloads.
+  if (subcommand === 'rebase') {
+    for (let idx = 0; idx < subArgs.length; idx += 1) {
+      const tok = subArgs[idx]!.text
+      if (tok === '--') break
+      if (tok.startsWith('--exec=')) {
+        nested.push(tok.slice(7))
+        continue
+      }
+      if (tok === '--exec') {
+        if (subArgs[idx + 1] !== undefined) {
+          nested.push(subArgs[idx + 1]!.text)
+          idx += 1
+        }
+        continue
+      }
+      const shortX = /^-[irmfqvnkp]*x([\s\S]*)$/.exec(tok)
+      if (shortX !== null) {
+        if (shortX[1] !== '') {
+          nested.push(shortX[1])
+        } else if (subArgs[idx + 1] !== undefined) {
+          nested.push(subArgs[idx + 1]!.text)
+          idx += 1
+        }
+      }
+    }
+  } else if (subcommand === 'bisect') {
+    for (let idx = 0; idx < subArgs.length; idx += 1) {
+      if (subArgs[idx]!.text === 'run' && subArgs[idx + 1] !== undefined) {
+        nested.push(
+          subArgs
+            .slice(idx + 1)
+            .map(x => x.text)
+            .join(' '),
+        )
+        break
+      }
+    }
+  } else if (subcommand === 'submodule') {
+    for (let idx = 0; idx < subArgs.length; idx += 1) {
+      if (subArgs[idx]!.text === 'foreach') {
+        let cmdIdx = idx + 1
+        while (cmdIdx < subArgs.length) {
+          const arg = subArgs[cmdIdx]!.text
+          if (arg === '--') {
+            cmdIdx += 1
+            break
+          }
+          if (!arg.startsWith('-')) break
+          cmdIdx += 1
+        }
+        if (cmdIdx < subArgs.length) {
+          nested.push(
+            subArgs
+              .slice(cmdIdx)
+              .map(x => x.text)
+              .join(' '),
+          )
+        }
+        break
+      }
+    }
+  } else if (subcommand === 'difftool') {
+    for (let idx = 0; idx < subArgs.length; idx += 1) {
+      const tok = subArgs[idx]!.text
+      if (tok === '--') break
+      if (tok === '-t' || tok === '--tool') {
+        idx += 1
+        continue
+      }
+      if (tok.startsWith('--extcmd=')) {
+        nested.push(tok.slice(9))
+        continue
+      }
+      if (tok === '--extcmd') {
+        if (subArgs[idx + 1] !== undefined) {
+          nested.push(subArgs[idx + 1]!.text)
+          idx += 1
+        }
+        continue
+      }
+      const shortX = /^-[a-su-zA-Z]*x([\s\S]*)$/.exec(tok)
+      if (shortX !== null) {
+        if (shortX[1] !== '') {
+          nested.push(shortX[1])
+        } else if (subArgs[idx + 1] !== undefined) {
+          nested.push(subArgs[idx + 1]!.text)
+          idx += 1
+        }
+      }
+    }
+  } else if (subcommand === 'filter-branch') {
+    for (let idx = 0; idx < subArgs.length; idx += 1) {
+      const tok = subArgs[idx]!.text
+      if (tok === '--') break
+      const filterEq =
+        /^--(?:(?:env|tree|index|parent|msg|commit|tag-name)-filter|setup)=([\s\S]*)$/.exec(
+          tok,
+        )
+      if (filterEq !== null) {
+        nested.push(filterEq[1])
+        continue
+      }
+      if (
+        /^--(?:(?:env|tree|index|parent|msg|commit|tag-name)-filter|setup)$/.test(
+          tok,
+        )
+      ) {
+        if (subArgs[idx + 1] !== undefined) {
+          nested.push(subArgs[idx + 1]!.text)
+          idx += 1
+        }
+      }
     }
   }
   return

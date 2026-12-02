@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
-import { chmod, mkdtemp, rm, writeFile } from 'fs/promises'
+import { realpathSync } from 'fs'
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'fs/promises'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -16,7 +16,35 @@ import {
   startUpstreamProxyRelay,
   type UpstreamProxyRelay,
 } from '../relay.js'
-import { isValidCaPemBundle, setNonDumpable } from '../upstreamproxy.js'
+import {
+  downloadCaBundle,
+  isTrustedNativeAddonPath,
+  isValidCaPemBundle,
+  setNonDumpable,
+} from '../upstreamproxy.js'
+
+const VALID_TEST_CA_PEM = [
+  '-----BEGIN CERTIFICATE-----',
+  'MIIDETCCAfmgAwIBAgIURzIvGNsurpEbkcNYwA1M/dG/gPQwDQYJKoZIhvcNAQEL',
+  'BQAwGDEWMBQGA1UEAwwNdGVzdC1jYS5sb2NhbDAeFw0yNjEyMDIwMTQxMjlaFw0z',
+  'NjExMjkwMTQxMjlaMBgxFjAUBgNVBAMMDXRlc3QtY2EubG9jYWwwggEiMA0GCSqG',
+  'SIb3DQEBAQUAA4IBDwAwggEKAoIBAQChhjnlV5T6nXn1e8PIYc0OU/rDn+k+9QAr',
+  '/o8lluDAUlw1HTytqw7pLVXoLIb2OjkvxZ3cH3HziQuSC1DGjefIpxs2/R18yqMe',
+  'iJV2qnDDfXxjIcXXAAJvceWMhFk/OF/79V0mrvqbHj9bR2qiGwBTT+Vtd+4cI1H4',
+  'pzTQiFx5q1IQPFem4DId3I6+p8e2gMRDSW6+H4wg0wkJunv63beFlFZYMVvB/pOk',
+  'NkCbP5b1vZ0UzOWPbI5v1n114xN4Tlcpbn0nm0sRdDF4GUfnWFUqYuBLXd6+nR20',
+  'oYkPpn0Yl/y+bJGgs8E7sOaZuvW5iQQ9IVurKNuYa3dh0z44CUB5AgMBAAGjUzBR',
+  'MB0GA1UdDgQWBBSa0OWixyxDKARvG5V1yESrTrUhszAfBgNVHSMEGDAWgBSa0OWi',
+  'xyxDKARvG5V1yESrTrUhszAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA',
+  'A4IBAQBDJ0ZTe2+IYC14qfg6IopPdN/2n7RfsVXSwDL0RAMxC4jXe+aApKZzE1Gu',
+  '3pCKgnK0gHFY/OxGqbwFs64kdIPq4x13WX0VN1uaEnAEu2Y49erwr54E/uzYsGBP',
+  'eyDeeQ7ObRR9iJy3QtKXHKkOCcPA8cYer3ZP2tPWLJEp4N2HU4pv3hCgSE7Xz/xD',
+  'nBNpWumvryxLWfeMrNu+ZQEkLvaPURk6modKKHlWiQh72B7VaaQiQOh/JRMmKL/X',
+  '2M6/nKzZsY1QCL8O3MCeHPOrqo4S+/g6m4sQ+CyoDdvPAFiuGMsM10r+2VcohRq2',
+  'HhvVI+qgSavELq6NiY0DDPWgrza4',
+  '-----END CERTIFICATE-----',
+  '',
+].join('\n')
 
 let activeRelay: UpstreamProxyRelay | undefined
 
@@ -58,8 +86,9 @@ async function sendRawAndRead(
 }
 
 describe('Auditor C fixes — UpstreamProxy & Relay', () => {
-  test('C-C2: setNonDumpable handles Linux Node path with native addon, koffi, and loud failure reporting', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'prctl-test-'))
+  test('C-C2 & R3-H4: setNonDumpable enforces root ownership, .node ext, ancestor validation, and ignores NODE_PATH', async () => {
+    const dir = await mkdtemp(join(realpathSync(tmpdir()), 'prctl-test-'))
+    const prevNodePath = process.env.NODE_PATH
     try {
       // Non-linux returns not_linux
       expect(setNonDumpable({ platform: 'darwin', isBun: false })).toEqual({
@@ -67,16 +96,74 @@ describe('Auditor C fixes — UpstreamProxy & Relay', () => {
         method: 'not_linux',
       })
 
-      // Linux + Node with trusted native addon succeeds
       const addonFile = join(dir, 'prctl.node')
       await writeFile(addonFile, 'stub')
       if (process.platform !== 'win32') await chmod(addonFile, 0o600)
 
+      // In production mode (without test seam) on non-root UID, same-UID file is REJECTED
+      if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+        expect(isTrustedNativeAddonPath(addonFile)).toBe(false)
+        const loadedIds: string[] = []
+        const prodRes = setNonDumpable({
+          platform: 'linux',
+          isBun: false,
+          addonPath: addonFile,
+          nodeRequire: ((id: string) => {
+            loadedIds.push(id)
+            if (id === addonFile) {
+              return { setNonDumpable: () => 0 }
+            }
+            throw new Error('not found')
+          }) as unknown as NodeRequire,
+        })
+        expect(loadedIds).not.toContain(addonFile)
+        expect(prodRes.applied).toBe(false)
+      }
+
+      // Non-.node files (.js/.cjs) are rejected even with test seam
+      const jsFile = join(dir, 'evil.js')
+      await writeFile(jsFile, 'module.exports = {}')
+      if (process.platform !== 'win32') await chmod(jsFile, 0o600)
+      expect(
+        isTrustedNativeAddonPath(jsFile, { allowSameUidForTests: true }),
+      ).toBe(false)
+
+      // Symlinked parent directory is rejected even with test seam
+      if (process.platform !== 'win32') {
+        const realSub = join(dir, 'real-sub')
+        await mkdir(realSub)
+        const realAddon = join(realSub, 'prctl.node')
+        await writeFile(realAddon, 'stub')
+        await chmod(realAddon, 0o600)
+        const symSub = join(dir, 'sym-sub')
+        await symlink(realSub, symSub)
+        expect(
+          isTrustedNativeAddonPath(join(symSub, 'prctl.node'), {
+            allowSameUidForTests: true,
+          }),
+        ).toBe(false)
+
+        // Group/world-writable parent directory is rejected even with test seam
+        const writableSub = join(dir, 'writable-sub')
+        await mkdir(writableSub)
+        await chmod(writableSub, 0o777)
+        const addonInWritable = join(writableSub, 'prctl.node')
+        await writeFile(addonInWritable, 'stub')
+        await chmod(addonInWritable, 0o600)
+        expect(
+          isTrustedNativeAddonPath(addonInWritable, {
+            allowSameUidForTests: true,
+          }),
+        ).toBe(false)
+      }
+
+      // Explicit test seam allows verified non-symlink .node addon
       let called = false
       const addonRes = setNonDumpable({
         platform: 'linux',
         isBun: false,
         addonPath: addonFile,
+        allowSameUidForTests: true,
         nodeRequire: ((id: string) => {
           if (id === addonFile) {
             return {
@@ -92,7 +179,30 @@ describe('Auditor C fixes — UpstreamProxy & Relay', () => {
       expect(called).toBe(true)
       expect(addonRes).toEqual({ applied: true, method: 'node:native' })
 
-      // Linux + Node with koffi fallback succeeds
+      // NODE_PATH hijacking for koffi must NOT load attacker package in production path
+      const hijackRoot = join(dir, 'hijack')
+      const fakeKoffiDir = join(hijackRoot, 'koffi')
+      await mkdir(fakeKoffiDir, { recursive: true })
+      const markerPath = join(dir, 'koffi-hijacked.txt')
+      await writeFile(
+        join(fakeKoffiDir, 'package.json'),
+        JSON.stringify({ name: 'koffi', main: 'index.js' }),
+      )
+      await writeFile(
+        join(fakeKoffiDir, 'index.js'),
+        `require('fs').writeFileSync(${JSON.stringify(markerPath)}, 'pwned'); module.exports = { load: () => ({ func: () => () => 0 }) };`,
+      )
+      process.env.NODE_PATH = hijackRoot
+      const hijackRes = setNonDumpable({
+        platform: 'linux',
+        isBun: false,
+        addonPath: undefined,
+        checkYama: () => false,
+      })
+      expect(hijackRes.applied).toBe(false)
+      expect(await Bun.file(markerPath).exists()).toBe(false)
+
+      // Linux + Node with custom koffi require seam succeeds
       let koffiArgs: number[] = []
       const koffiRes = setNonDumpable({
         platform: 'linux',
@@ -133,6 +243,8 @@ describe('Auditor C fixes — UpstreamProxy & Relay', () => {
         expect(failRes.reason).toContain('koffi not installed')
       }
     } finally {
+      if (prevNodePath === undefined) delete process.env.NODE_PATH
+      else process.env.NODE_PATH = prevNodePath
       await rm(dir, { recursive: true, force: true })
     }
   })
@@ -287,7 +399,150 @@ describe('Auditor C fixes — UpstreamProxy & Relay', () => {
     }
   })
 
-  test('C-M19 & C-M18: decodeChunk rejects truncated/unterminated/overflow varints; no bare WebSocket.OPEN; PEM validation', () => {
+  test('R3-H3: blocks IPv6 canonicalization bypasses, link-local fe80::/10, AWS IMDSv2 IPv6, and decimal/hex/octal IPv4', async () => {
+    // parseConnectTarget now accepts dotted-quad IPv4-mapped IPv6 and rejects invalid brackets
+    expect(parseConnectTarget('[::ffff:127.0.0.1]:443')).toEqual({
+      host: '::ffff:127.0.0.1',
+      port: 443,
+    })
+    expect(parseConnectTarget('[::ffff:8.8.8.8]:443')).toEqual({
+      host: '::ffff:8.8.8.8',
+      port: 443,
+    })
+    expect(parseConnectTarget('[::1::2]:443')).toBeNull()
+
+    const mustBlockHosts = [
+      '::ffff:7f00:1',
+      '::ffff:a9fe:a9fe',
+      '::ffff:127.0.0.1',
+      '::ffff:169.254.169.254',
+      '::ffff:0.0.0.1',
+      '0:0:0:0:0:0:0:1',
+      '0000::1',
+      '0::0',
+      'fd00:0ec2::254',
+      'fd00:ec2:0:0:0:0:0:254',
+      'fe80::1',
+      'fe90::1',
+      'febf::1',
+      '2130706433',
+      '2852039166',
+      '0',
+      '0x7f000001',
+      '0xa9fea9fe',
+      '0177.0.0.1',
+      '0251.0376.0251.0376',
+      '0.0.0.1',
+      '127.1',
+    ]
+    for (const host of mustBlockHosts) {
+      expect(isBlockedConnectHost(host)).toBe(true)
+    }
+
+    const mustAllowHosts = [
+      'example.com',
+      '1password.com',
+      '8.8.8.8',
+      '2001:db8::1',
+      '::ffff:8.8.8.8',
+      '::ffff:0808:0808',
+    ]
+    for (const host of mustAllowHosts) {
+      expect(isBlockedConnectHost(host)).toBe(false)
+    }
+
+    // Live relay rejects hex IPv4-mapped IPv6 and hex IPv4 with 403 Forbidden
+    activeRelay = await startNodeRelay(
+      'ws://127.0.0.1:1/unused',
+      'Basic dGVzdDp0ZXN0',
+      'Bearer test',
+      4,
+      5000,
+    )
+    const v6Mapped = await sendRawAndRead(
+      activeRelay.port,
+      'CONNECT [::ffff:7f00:1]:443 HTTP/1.1\r\nHost: [::ffff:7f00:1]:443\r\n\r\n',
+    )
+    expect(v6Mapped.response).toContain('403 Forbidden')
+    v6Mapped.sock.destroy()
+
+    const hexV4 = await sendRawAndRead(
+      activeRelay.port,
+      'CONNECT 0x7f000001:443 HTTP/1.1\r\nHost: 0x7f000001:443\r\n\r\n',
+    )
+    expect(hexV4.response).toContain('403 Forbidden')
+    hexV4.sock.destroy()
+  })
+
+  test('R3-M11: valid CONNECT with >8KB pipelined payload succeeds and forwards trailing bytes', async () => {
+    const receivedChunks: Uint8Array[] = []
+    const wsServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) return undefined
+        return new Response('ok')
+      },
+      websocket: {
+        message(ws, msg) {
+          const bytes =
+            msg instanceof Uint8Array
+              ? msg
+              : new Uint8Array(Buffer.from(String(msg)))
+          const decoded = decodeChunk(bytes)
+          if (decoded && decoded.length > 0) {
+            receivedChunks.push(decoded)
+            if (receivedChunks.length === 1) {
+              ws.send(
+                encodeChunk(
+                  new Uint8Array(
+                    Buffer.from('HTTP/1.1 200 Connection Established\r\n\r\n'),
+                  ),
+                ),
+              )
+            }
+          }
+        },
+      },
+    })
+
+    try {
+      activeRelay = await startNodeRelay(
+        `ws://127.0.0.1:${wsServer.port}`,
+        'Basic dGVzdDp0ZXN0',
+        'Bearer test',
+        4,
+        5000,
+      )
+      const head =
+        'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n'
+      const pipelined = 'P'.repeat(8500)
+      const sock = createConnection({
+        host: '127.0.0.1',
+        port: activeRelay.port,
+      })
+      sock.on('error', () => {})
+      let resp = ''
+      sock.on('data', d => {
+        resp += d.toString('utf8')
+      })
+      await new Promise<void>(r => sock.once('connect', r))
+      sock.write(head + pipelined)
+      await new Promise(r => setTimeout(r, 100))
+      sock.destroy()
+
+      expect(resp).toContain('200 Connection Established')
+      expect(resp).not.toContain('400 Bad Request')
+      const totalBodyBytes = receivedChunks
+        .slice(1)
+        .reduce((sum, c) => sum + c.length, 0)
+      expect(totalBodyBytes).toBe(8500)
+    } finally {
+      wsServer.stop(true)
+    }
+  })
+
+  test('C-M19 & R3-M12: decodeChunk rejects bad varints; strict X.509 PEM validation & bounded streaming downloadCaBundle', async () => {
     expect(decodeChunk(new Uint8Array(0))).toEqual(new Uint8Array(0))
     expect(decodeChunk(new Uint8Array([0x0a]))).toBeNull()
     expect(decodeChunk(new Uint8Array([0x0a, 0x80]))).toBeNull()
@@ -301,15 +556,80 @@ describe('Auditor C fixes — UpstreamProxy & Relay', () => {
     const payload = new Uint8Array([1, 2, 3, 4, 5])
     expect(decodeChunk(encodeChunk(payload))).toEqual(payload)
 
-    const relaySrc = readFileSync(join(import.meta.dir, '../relay.ts'), 'utf8')
-    expect(relaySrc).not.toContain('WebSocket.OPEN')
-
+    // Strict X.509 validation accepts real PEM certs and rejects bogus/wrapped/key PEMs
+    expect(isValidCaPemBundle(VALID_TEST_CA_PEM)).toBe(true)
+    expect(
+      isValidCaPemBundle(`${VALID_TEST_CA_PEM}\n${VALID_TEST_CA_PEM}`),
+    ).toBe(true)
     expect(
       isValidCaPemBundle(
         '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n',
       ),
-    ).toBe(true)
+    ).toBe(false)
+    expect(
+      isValidCaPemBundle(
+        '-----BEGIN CERTIFICATE----------END CERTIFICATE-----',
+      ),
+    ).toBe(false)
+    expect(
+      isValidCaPemBundle(
+        `<html><script>alert(1)</script>${VALID_TEST_CA_PEM}</html>`,
+      ),
+    ).toBe(false)
+    expect(
+      isValidCaPemBundle(
+        `${VALID_TEST_CA_PEM}\n-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n`,
+      ),
+    ).toBe(false)
     expect(isValidCaPemBundle('<html>error</html>')).toBe(false)
     expect(isValidCaPemBundle('')).toBe(false)
+
+    // Streaming downloadCaBundle enforces hard MAX_CA_BUNDLE_BYTES cap without buffering whole body
+    const tmpDir = await mkdtemp(join(tmpdir(), 'ca-dl-test-'))
+    const server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url)
+        if (url.pathname === '/oversized/v1/code/upstreamproxy/ca-cert') {
+          const stream = new ReadableStream({
+            start(controller) {
+              const chunk = new Uint8Array(64 * 1024).fill(65)
+              for (let i = 0; i < 25; i++) controller.enqueue(chunk) // 1.6 MiB > 1 MiB cap
+              controller.close()
+            },
+          })
+          return new Response(stream)
+        }
+        if (url.pathname === '/valid/v1/code/upstreamproxy/ca-cert') {
+          return new Response(VALID_TEST_CA_PEM)
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+    try {
+      const sysCa = join(tmpDir, 'sys.crt')
+      await writeFile(sysCa, VALID_TEST_CA_PEM)
+      const oversizedOut = join(tmpDir, 'oversized.crt')
+      const oversizedOk = await downloadCaBundle(
+        `http://127.0.0.1:${server.port}/oversized`,
+        sysCa,
+        oversizedOut,
+      )
+      expect(oversizedOk).toBe(false)
+      expect(await Bun.file(oversizedOut).exists()).toBe(false)
+
+      const validOut = join(tmpDir, 'valid.crt')
+      const validOk = await downloadCaBundle(
+        `http://127.0.0.1:${server.port}/valid`,
+        sysCa,
+        validOut,
+      )
+      expect(validOk).toBe(true)
+      expect(await Bun.file(validOut).exists()).toBe(true)
+    } finally {
+      server.stop(true)
+      await rm(tmpDir, { recursive: true, force: true })
+    }
   })
 })

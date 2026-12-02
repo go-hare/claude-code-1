@@ -485,6 +485,7 @@ export class HeadlessCloudOutbound {
       this.closedWhy = why
       this.closedCause = cause ?? null
     }
+    this.abandonPostsInFlight(why)
     const n = this.queue.length + this.forwardsWaiting.size
     this.queue = []
     this.forwardsWaiting.clear()
@@ -681,6 +682,15 @@ export class HeadlessCloudFrames {
     const held = this.heldForInit
     this.heldForInit = []
     this.peerHeldForInit = 0
+    for (const frame of held) {
+      if (
+        frame !== null &&
+        typeof frame === 'object' &&
+        (frame as { type?: unknown }).type === 'result'
+      ) {
+        this.turnCount += 1
+      }
+    }
     return held
   }
   sanitize(event: Record<string, unknown>): Record<string, unknown> {
@@ -699,7 +709,6 @@ export class HeadlessCloudFrames {
       this.workerReady = true
       return 'init'
     }
-    if (event.type === 'result') this.turnCount += 1
     if (this.holdingForInit && source === 'host') {
       if (this.peerHeldForInit >= PEER_HELD_FOR_INIT_CAP) {
         notePeerFrameBeforeInit(this, {
@@ -719,7 +728,10 @@ export class HeadlessCloudFrames {
     }
     if (this.holdingForInit && source === 'worker' && event.type !== 'user') {
       if (this.entry === 'attach') {
-        this.releaseHeld()
+        // Transition out of holding mode WITHOUT discarding held host frames
+        // so the caller can drain them via `releaseHeld()`.
+        this.holdingForInit = false
+        if (event.type === 'result') this.turnCount += 1
         return 'emit'
       }
       if (this.heldForInit.length >= WORKER_HELD_FOR_INIT_CAP) {
@@ -732,6 +744,7 @@ export class HeadlessCloudFrames {
       )
       return 'hold'
     }
+    if (event.type === 'result') this.turnCount += 1
     return 'emit'
   }
 }

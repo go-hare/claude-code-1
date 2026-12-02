@@ -427,6 +427,7 @@ export async function postInterClaudeMessage(
           'anthropic-client-platform': getAnthropicClientPlatform(),
         },
         timeout: 10_000,
+        maxRedirects: 0,
         validateStatus: (s: number) => s < 500,
       },
     )

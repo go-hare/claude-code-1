@@ -16,53 +16,67 @@ const SECRET_FIELD_NAMES = [
   'environment_secret',
   'access_token',
   'refresh_token',
+  'work_secret',
+  'authorization',
+  'x-api-key',
+  'x-trusted-device-token',
   'api_key',
   'secret',
   'token',
 ]
 
-const FULL_REDACT_FIELDS = new Set([
-  'CLAUDE_CODE_SESSION_ACCESS_TOKEN',
-  'CLAUDE_CODE_OAUTH_TOKEN',
-  'ANTHROPIC_API_KEY',
-  'session_ingress_token',
-  'environment_secret',
-  'access_token',
-  'refresh_token',
-  'api_key',
-])
-
-const SECRET_PATTERN = new RegExp(
-  `"(${SECRET_FIELD_NAMES.join('|')})"\\s*:\\s*"([^"]*)"`,
-  'g',
+// Matches both plain JSON ("field":"value") and escaped nested JSON
+// (\"field\":\"value\") case-insensitively. All secret/token fields are
+// fully redacted so no token prefix/suffix characters leak into logs.
+const SECRET_JSON_PATTERN = new RegExp(
+  `(\\\\?)"(${SECRET_FIELD_NAMES.join('|')})\\1"\\s*:\\s*\\1"((?:(?!\\1")(?:[^\\\\]|\\\\.))*)\\1"`,
+  'gi',
 )
 
-const REDACT_MIN_LENGTH = 16
+const HEADER_SECRET_PATTERN =
+  /\b(x-api-key|x-trusted-device-token)(\s*:\s*)(?!\[REDACTED\])[^\s"',;}\]]+/gi
+
+const BEARER_TOKEN_PATTERN = /\b(Bearer[ \t]+)[A-Za-z0-9._~+/=-]+/gi
+
+const ANTHROPIC_KEY_PATTERN = /\bsk-ant-[A-Za-z0-9_-]+/gi
 
 export function redactSecrets(s: string): string {
-  return s.replace(SECRET_PATTERN, (_match, field: string, value: string) => {
-    if (FULL_REDACT_FIELDS.has(field) || value.length < REDACT_MIN_LENGTH) {
-      return `"${field}":"[REDACTED]"`
-    }
-    const redacted = `${value.slice(0, 8)}...${value.slice(-4)}`
-    return `"${field}":"${redacted}"`
-  })
+  return s
+    .replace(
+      SECRET_JSON_PATTERN,
+      (_match, quoteEsc: string, field: string) =>
+        `${quoteEsc}"${field}${quoteEsc}":${quoteEsc}"[REDACTED]${quoteEsc}"`,
+    )
+    .replace(HEADER_SECRET_PATTERN, '$1$2[REDACTED]')
+    .replace(BEARER_TOKEN_PATTERN, '$1[REDACTED]')
+    .replace(ANTHROPIC_KEY_PATTERN, '[REDACTED]')
 }
 
 /**
- * Returns true iff `rawUrl` parses as a valid URL whose hostname is strictly
- * a loopback address (`localhost`, `127.0.0.1`, `::1`, or `[::1]`).
+ * Returns true iff `rawUrl` parses as a valid HTTP(S) URL without embedded
+ * credentials whose hostname is strictly a canonical loopback address
+ * (`localhost`, `127.0.0.1`, or `[::1]`).
  */
 export function isLocalhostUrl(rawUrl: string): boolean {
   try {
-    const { hostname } = new URL(rawUrl)
-    const lower = hostname.toLowerCase()
-    return (
-      lower === 'localhost' ||
-      lower === '127.0.0.1' ||
-      lower === '::1' ||
-      lower === '[::1]'
-    )
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false
+    }
+    if (parsed.username !== '' || parsed.password !== '') {
+      return false
+    }
+    const authorityMatch = /^https?:\/\/([^/?#]+)/i.exec(rawUrl.trim())
+    if (!authorityMatch) return false
+    const rawAuthority = authorityMatch[1]!
+    const rawHost = rawAuthority.startsWith('[')
+      ? rawAuthority.slice(0, rawAuthority.indexOf(']') + 1).toLowerCase()
+      : rawAuthority.split(':')[0]!.toLowerCase()
+    const lower = parsed.hostname.toLowerCase()
+    if (lower === 'localhost') return rawHost === 'localhost'
+    if (lower === '127.0.0.1') return rawHost === '127.0.0.1'
+    if (lower === '::1' || lower === '[::1]') return rawHost === '[::1]'
+    return false
   } catch {
     return false
   }

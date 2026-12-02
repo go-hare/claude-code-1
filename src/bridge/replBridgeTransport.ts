@@ -318,23 +318,31 @@ export async function createV2ReplTransport(opts: {
     nonOrigin403,
   )
   let onCloseCb: ((closeCode?: number, cause?: string) => void) | undefined
+  let onConnectCb: (() => void) | undefined
+  let ccrInitialized = false
+  let closed = false
+  let goodbyeFlushPromise: Promise<void> = Promise.resolve()
   const fireClassifiedClose = (reason: string): never => {
-    // densable: b = causeTypedCloseCodes ? gzp[y] : 4090; p(b, y)
-    const code = closeCodeForClassifiedReason(reason, {
-      causeTypedCloseCodes: true,
-    })
-    logForDebugging(
-      `[bridge:repl] CCR v2: terminal request-path condition (${reason}) — closing with ${code} for ${code === 4094 ? 'auth recovery' : 'poll-loop recovery'}`,
-    )
-    try {
-      ccr.close()
-      sse.close()
-      onCloseCb?.(code, reason)
-    } catch (closeErr: unknown) {
+    if (!closed) {
+      closed = true
+      ccrInitialized = false
+      // densable: b = causeTypedCloseCodes ? gzp[y] : 4090; p(b, y)
+      const code = closeCodeForClassifiedReason(reason, {
+        causeTypedCloseCodes: true,
+      })
       logForDebugging(
-        `[bridge:repl] CCR v2: error during classified-close cleanup: ${errorMessage(closeErr)}`,
-        { level: 'error' },
+        `[bridge:repl] CCR v2: terminal request-path condition (${reason}) — closing with ${code} for ${code === 4094 ? 'auth recovery' : 'poll-loop recovery'}`,
       )
+      try {
+        ccr.close()
+        sse.close()
+        onCloseCb?.(code, reason)
+      } catch (closeErr: unknown) {
+        logForDebugging(
+          `[bridge:repl] CCR v2: error during classified-close cleanup: ${errorMessage(closeErr)}`,
+          { level: 'error' },
+        )
+      }
     }
     throw new Error(`terminal request-path condition: ${reason}`)
   }
@@ -385,13 +393,9 @@ export async function createV2ReplTransport(opts: {
   // awaits its read loop and never resolves — don't gate on it.
   // The SSE stream opens in parallel (~30ms) and starts delivering
   // inbound events via setOnData; outbound doesn't need to wait for it.
-  let onConnectCb: (() => void) | undefined
-  let ccrInitialized = false
-  let closed = false
-  let goodbyeFlushPromise: Promise<void> = Promise.resolve()
-
   return {
     write(msg) {
+      if (closed) return Promise.resolve()
       return ccr.writeEvent(msg)
     },
     async writeBatch(msgs) {
@@ -432,7 +436,7 @@ export async function createV2ReplTransport(opts: {
     getStateLabel() {
       // SSETransport doesn't expose its state string; synthesize from
       // what we can observe. replBridge only uses this for debug logging.
-      if (sse.isClosedStatus()) return 'closed'
+      if (closed || sse.isClosedStatus()) return 'closed'
       if (sse.isConnectedStatus()) return ccrInitialized ? 'connected' : 'init'
       return 'connecting'
     },
@@ -449,6 +453,8 @@ export async function createV2ReplTransport(opts: {
       // densable SSE path has code only; classified closes use onCloseCb(code, reason).
       sse.setOnClose((code, cause) => {
         if (closed) return
+        closed = true
+        ccrInitialized = false
         ccr.close()
         cb(code ?? 4092, cause)
       })
@@ -507,6 +513,8 @@ export async function createV2ReplTransport(opts: {
         },
         (err: unknown) => {
           if (closed) return
+          closed = true
+          ccrInitialized = false
           logForDebugging(
             `[bridge:repl] CCR v2 initialize failed: ${errorMessage(err)}`,
             { level: 'error' },

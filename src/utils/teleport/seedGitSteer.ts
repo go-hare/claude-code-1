@@ -22,7 +22,7 @@ import {
   getSettingsForSource,
   parseSettingsFile,
 } from '../settings/settings.js'
-import type { SettingSource } from '../settings/constants.js'
+import { SETTING_SOURCES, type SettingSource } from '../settings/constants.js'
 import { findDriftedEnvKey } from './seedGitEnvSnapshot.js'
 
 /** densable `K` / TCt `W4n` */
@@ -115,7 +115,11 @@ function settingsFilesUnreadable(layout: SeedSteerWorkTree): boolean {
 function driftedSteerEnv(keys: readonly string[]): string | undefined {
   const trustedOverlay: NodeJS.ProcessEnv = { ...getAppliedGlobalConfigEnv() }
   if (findDriftedEnvKey(SEED_STEER_HOME_KEYS) === undefined) {
-    for (const source of ['userSettings', 'policySettings'] as const) {
+    const cloudReachable = getCloudReachableSources()
+    const trustedSources = SETTING_SOURCES.filter(
+      source => !cloudReachable.includes(source),
+    )
+    for (const source of trustedSources) {
       const env = getSettingsForSource(source)?.env
       if (env && typeof env === 'object') {
         Object.assign(trustedOverlay, env)

@@ -50,6 +50,7 @@ type WebSocketLike = Pick<
   | 'binaryType'
 > & {
   OPEN?: number
+  bufferedAmount?: number
   _socket?: {
     pause?: () => void
     resume?: () => void
@@ -62,11 +63,17 @@ const WS_OPEN = 1
 // design for it so git-push doesn't need a relay rewrite.
 const MAX_CHUNK_BYTES = 512 * 1024
 
+// Cap HTTP CONNECT request head (bytes before CRLF CRLF).
+const MAX_CONNECT_HEAD_BYTES = 8192
+
 // Cap buffered client bytes before upstream WS opens (prevents pre-open OOM).
 export const MAX_PENDING_BYTES = 4 * 1024 * 1024
 
 // Cap buffered downstream bytes when TCP client stalls reading (prevents OOM).
 export const MAX_WRITE_BUF_BYTES = 8 * 1024 * 1024
+
+// Cap buffered upstream WS bytes when client writes faster than WS drains.
+export const MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024
 
 // Upstream WS handshake timeout so stalled upgrades cannot leak connections.
 export const DEFAULT_WS_CONNECT_TIMEOUT_MS = 30_000
@@ -442,6 +449,7 @@ type ConnState = {
   connectBuf: Buffer
   pinger?: ReturnType<typeof setInterval>
   wsConnectTimer?: ReturnType<typeof setTimeout>
+  uploadBackpressureTimer?: ReturnType<typeof setInterval>
   pending: Buffer[]
   pendingBytes: number
   wsOpen: boolean
@@ -467,6 +475,8 @@ type ClientSocket = {
   write: (data: Uint8Array | string) => boolean
   end: () => void
   destroy?: () => void
+  pause?: () => void
+  resume?: () => void
 }
 
 function newConnState(hostState: UpstreamProxyRelayHostState): ConnState {
@@ -784,6 +794,8 @@ export async function startNodeRelay(
       },
       end: () => sock.end(),
       destroy: () => sock.destroy(),
+      pause: () => sock.pause(),
+      resume: () => sock.resume(),
     }
     sock.on('drain', () => {
       st.ws?._socket?.resume?.()
@@ -855,6 +867,140 @@ export async function startNodeRelay(
   })
 }
 
+function parseCanonicalIPv4Octets(
+  addr: string,
+): [number, number, number, number] | null {
+  const parts = addr.split('.')
+  if (parts.length !== 4) return null
+  const out: number[] = []
+  for (const part of parts) {
+    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return null
+    const val = Number(part)
+    if (!Number.isInteger(val) || val < 0 || val > 255) return null
+    out.push(val)
+  }
+  return [out[0]!, out[1]!, out[2]!, out[3]!]
+}
+
+function isBlockedIPv4Octets(
+  a: number,
+  b: number,
+  _c: number,
+  _d: number,
+): boolean {
+  // 0.0.0.0/8 (unspecified / "this host"), 127.0.0.0/8 (loopback),
+  // 169.254.0.0/16 (link-local / cloud metadata 169.254.169.254).
+  return a === 0 || a === 127 || (a === 169 && b === 254)
+}
+
+/**
+ * Parse an IPv6 address literal (including compressed `::`, expanded leading
+ * zeros, and trailing dotted-quad IPv4-mapped forms) into 8 16-bit hextets.
+ * Returns `null` if syntactically invalid.
+ */
+function parseIPv6Hextets(addr: string): number[] | null {
+  if (!addr || !addr.includes(':')) return null
+  const lower = addr.toLowerCase()
+  const halves = lower.split('::')
+  if (halves.length > 2) return null
+
+  const parseSide = (
+    side: string,
+    allowTrailingIPv4: boolean,
+  ): number[] | null => {
+    if (side === '') return []
+    const tokens = side.split(':')
+    const hextets: number[] = []
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!
+      if (tok === '') return null
+      if (tok.includes('.')) {
+        if (!allowTrailingIPv4 || i !== tokens.length - 1) return null
+        const v4 = parseCanonicalIPv4Octets(tok)
+        if (!v4) return null
+        hextets.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3])
+        continue
+      }
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null
+      hextets.push(Number.parseInt(tok, 16))
+    }
+    return hextets
+  }
+
+  if (halves.length === 1) {
+    const groups = parseSide(halves[0]!, true)
+    if (!groups || groups.length !== 8) return null
+    return groups
+  }
+
+  const left = parseSide(halves[0]!, false)
+  const right = parseSide(halves[1]!, true)
+  if (!left || !right) return null
+  const missing = 8 - (left.length + right.length)
+  if (missing < 1) return null
+  return [...left, ...new Array<number>(missing).fill(0), ...right]
+}
+
+function isBlockedIPv6Hextets(h: readonly number[]): boolean {
+  if (h.length !== 8) return true
+  const h0 = h[0]!
+  const h1 = h[1]!
+  const h2 = h[2]!
+  const h3 = h[3]!
+  const h4 = h[4]!
+  const h5 = h[5]!
+  const h6 = h[6]!
+  const h7 = h[7]!
+
+  // :: (unspecified) and ::1 (loopback)
+  if (
+    h0 === 0 &&
+    h1 === 0 &&
+    h2 === 0 &&
+    h3 === 0 &&
+    h4 === 0 &&
+    h5 === 0 &&
+    h6 === 0 &&
+    (h7 === 0 || h7 === 1)
+  ) {
+    return true
+  }
+  // fe80::/10 (link-local: fe80:: through febf:ffff:...)
+  if ((h0 & 0xffc0) === 0xfe80) {
+    return true
+  }
+  // AWS IMDSv2 IPv6 endpoint: fd00:ec2::254
+  if (
+    h0 === 0xfd00 &&
+    h1 === 0x0ec2 &&
+    h2 === 0 &&
+    h3 === 0 &&
+    h4 === 0 &&
+    h5 === 0 &&
+    h6 === 0 &&
+    h7 === 0x0254
+  ) {
+    return true
+  }
+  // ::ffff:0:0/96 (IPv4-mapped IPv6), ::/96 (IPv4-compatible IPv6),
+  // and 64:ff9b::/96 (NAT64 well-known prefix).
+  const isV4Mapped =
+    h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff
+  const isV4Compat =
+    h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0
+  const isNat64 =
+    h0 === 0x0064 &&
+    h1 === 0xff9b &&
+    h2 === 0 &&
+    h3 === 0 &&
+    h4 === 0 &&
+    h5 === 0
+  if (isV4Mapped || isV4Compat || isNat64) {
+    return isBlockedIPv4Octets(h6 >> 8, h6 & 0xff, h7 >> 8, h7 & 0xff)
+  }
+  return false
+}
+
 /**
  * Parse and validate an HTTP CONNECT authority (`host:port`).
  * Returns `{ host, port }` when syntactically valid, or `null` otherwise.
@@ -870,7 +1016,7 @@ export function parseConnectTarget(
     if (close === -1) return null
     host = target.slice(1, close)
     portStr = target.slice(close + 2)
-    if (!host || !/^[0-9a-fA-F:]+$/.test(host) || !host.includes(':')) {
+    if (!host || !/^[0-9a-fA-F:.]+$/.test(host) || !parseIPv6Hextets(host)) {
       return null
     }
   } else {
@@ -892,33 +1038,72 @@ export function parseConnectTarget(
   return { host, port }
 }
 
+const NUMERIC_IP_LABEL = /^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$/
+
 /**
- * Defense-in-depth client-side blocklist for loopback and cloud metadata hosts
- * on CONNECT targets.
+ * Defense-in-depth client-side blocklist for loopback, link-local, unspecified,
+ * non-canonical IPv4 literals, and cloud metadata hosts on CONNECT targets.
  */
 export function isBlockedConnectHost(host: string): boolean {
-  const lower = host.toLowerCase()
+  let normalized = host.trim()
+  if (normalized.startsWith('[') && normalized.endsWith(']')) {
+    normalized = normalized.slice(1, -1)
+  }
+  // Strip optional trailing FQDN dot(s)
+  normalized = normalized.replace(/\.+$/, '').toLowerCase()
+  if (!normalized) return true
+
   if (
-    lower === 'localhost' ||
-    lower.endsWith('.localhost') ||
-    lower === 'metadata.google.internal' ||
-    lower === 'metadata.goog' ||
-    lower === '0.0.0.0' ||
-    lower === '::1' ||
-    lower === '::' ||
-    lower === 'fd00:ec2::254'
+    normalized === 'localhost' ||
+    normalized.endsWith('.localhost') ||
+    normalized === 'metadata.google.internal' ||
+    normalized === 'metadata.goog'
   ) {
     return true
   }
-  if (
-    lower.startsWith('127.') ||
-    lower.startsWith('169.254.') ||
-    lower.startsWith('::ffff:127.') ||
-    lower.startsWith('::ffff:169.254.') ||
-    lower.startsWith('fe80:')
-  ) {
+
+  // IPv6 literal (with optional zone suffix stripped)
+  if (normalized.includes(':')) {
+    const zoneIdx = normalized.indexOf('%')
+    const addr = zoneIdx === -1 ? normalized : normalized.slice(0, zoneIdx)
+    const hextets = parseIPv6Hextets(addr)
+    if (!hextets) return true
+    return isBlockedIPv6Hextets(hextets)
+  }
+
+  // Reject decimal/hex/octal/short-form non-canonical IPv4 literals
+  // (e.g. 2130706433, 0x7f000001, 0177.0.0.1, 127.1, 0).
+  const labels = normalized.split('.')
+  if (labels.every(label => NUMERIC_IP_LABEL.test(label))) {
+    const canonicalV4 = parseCanonicalIPv4Octets(normalized)
+    if (!canonicalV4) return true
+    return isBlockedIPv4Octets(...canonicalV4)
+  }
+
+  // Canonicalize via WHATWG URL parser as defense-in-depth against alternate
+  // encodings that resolve to loopback/metadata/unspecified IPs.
+  try {
+    const parsedHost = new URL(`http://${normalized}/`).hostname.toLowerCase()
+    if (
+      parsedHost === 'localhost' ||
+      parsedHost.endsWith('.localhost') ||
+      parsedHost === 'metadata.google.internal' ||
+      parsedHost === 'metadata.goog'
+    ) {
+      return true
+    }
+    if (parsedHost.startsWith('[') && parsedHost.endsWith(']')) {
+      const hextets = parseIPv6Hextets(parsedHost.slice(1, -1))
+      return !hextets || isBlockedIPv6Hextets(hextets)
+    }
+    const v4 = parseCanonicalIPv4Octets(parsedHost)
+    if (v4) {
+      return isBlockedIPv4Octets(...v4)
+    }
+  } catch {
     return true
   }
+
   return false
 }
 
@@ -987,7 +1172,23 @@ function handleData(
   // (terminated by CRLF CRLF). curl/gh send this in one packet, but
   // don't assume that.
   if (!st.ws) {
-    if (st.connectBuf.length + data.length > 8192) {
+    const combined =
+      st.connectBuf.length === 0 ? data : Buffer.concat([st.connectBuf, data])
+    const searchLimit = Math.min(combined.length, MAX_CONNECT_HEAD_BYTES + 4)
+    const headerEnd = combined.subarray(0, searchLimit).indexOf('\r\n\r\n')
+    if (headerEnd === -1) {
+      if (combined.length > MAX_CONNECT_HEAD_BYTES) {
+        closeClientResponse(
+          sock,
+          st,
+          'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n',
+        )
+        return
+      }
+      st.connectBuf = Buffer.from(combined)
+      return
+    }
+    if (headerEnd > MAX_CONNECT_HEAD_BYTES) {
       closeClientResponse(
         sock,
         st,
@@ -995,11 +1196,7 @@ function handleData(
       )
       return
     }
-    st.connectBuf = Buffer.concat([st.connectBuf, data])
-    const headerEnd = st.connectBuf.indexOf('\r\n\r\n')
-    if (headerEnd === -1) {
-      return
-    }
+    st.connectBuf = combined
     const reqHead = st.connectBuf.subarray(0, headerEnd).toString('utf8')
     st.awaitingHead = false
     st.untrackHead?.()
@@ -1093,7 +1290,7 @@ function handleData(
     enqueuePending(sock, st, data)
     return
   }
-  forwardToWs(st.ws, data)
+  forwardToWs(sock, st, st.ws, data)
 }
 
 function clearWsConnectTimer(st: ConnState): void {
@@ -1176,23 +1373,37 @@ function openTunnel(
     // responds with its own "HTTP/1.1 200" over the tunnel; we just pipe it.
     const head =
       `${connectLine}\r\n` + `Proxy-Authorization: ${authHeader}\r\n` + `\r\n`
-    ws.send(
-      encodeChunk(
-        new Uint8Array(Buffer.from(head, 'utf8')),
-      ) as unknown as Parameters<WebSocketLike['send']>[0],
-    )
+    try {
+      ws.send(
+        encodeChunk(
+          new Uint8Array(Buffer.from(head, 'utf8')),
+        ) as unknown as Parameters<WebSocketLike['send']>[0],
+      )
+    } catch (err) {
+      logForDebugging(
+        `[upstreamproxy] ws.send(head) failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      cleanupConn(st)
+      try {
+        sock.destroy?.()
+      } catch {
+        // ignore
+      }
+      return
+    }
     // Flush anything that arrived while the WS handshake was in flight —
     // trailing bytes from the CONNECT packet and any data() callbacks that
     // fired before onopen.
     st.wsOpen = true
-    for (const buf of st.pending) {
-      forwardToWs(ws, buf)
-    }
+    const pending = st.pending
     st.pending = []
     st.pendingBytes = 0
+    for (const buf of pending) {
+      if (!forwardToWs(sock, st, ws, buf)) return
+    }
     // Not all WS implementations expose ping(); empty chunk works as an
     // application-level keepalive the server can ignore.
-    st.pinger = setInterval(sendKeepalive, PING_INTERVAL_MS, ws)
+    st.pinger = setInterval(sendKeepalive, PING_INTERVAL_MS, ws, st, sock)
     if (typeof st.pinger === 'object' && 'unref' in st.pinger) {
       st.pinger.unref()
     }
@@ -1228,7 +1439,19 @@ function openTunnel(
         }
         st.established = true
       }
-      sock.write(payload)
+      try {
+        sock.write(payload)
+      } catch (err) {
+        logForDebugging(
+          `[upstreamproxy] client sock.write failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+        cleanupConn(st)
+        try {
+          sock.destroy?.()
+        } catch {
+          // ignore
+        }
+      }
     }
   }
 
@@ -1242,10 +1465,18 @@ function openTunnel(
     }
     if (st.closed) return
     if (!st.established) {
-      sock.write('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+      try {
+        sock.write('HTTP/1.1 502 Bad Gateway\r\n\r\n')
+      } catch {
+        // ignore
+      }
     }
     st.closed = true
-    sock.end()
+    try {
+      sock.end()
+    } catch {
+      // ignore
+    }
     const schedule = st.scheduleDestroy
     cleanupConn(st)
     schedule?.()
@@ -1263,31 +1494,140 @@ function openTunnel(
         st.hostState,
       )
     }
-    sock.end()
+    try {
+      sock.end()
+    } catch {
+      // ignore
+    }
     const schedule = st.scheduleDestroy
     cleanupConn(st)
     schedule?.()
   }
 }
 
-function sendKeepalive(ws: WebSocketLike): void {
-  if (ws.readyState === (ws.OPEN ?? WS_OPEN)) {
+function sendKeepalive(
+  ws: WebSocketLike,
+  st: ConnState,
+  sock: ClientSocket,
+): void {
+  if (st.closed || ws.readyState !== (ws.OPEN ?? WS_OPEN)) return
+  try {
     ws.send(
       encodeChunk(new Uint8Array(0)) as unknown as Parameters<
         WebSocketLike['send']
       >[0],
     )
+  } catch (err) {
+    logForDebugging(
+      `[upstreamproxy] ws keepalive send failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    cleanupConn(st)
+    try {
+      sock.destroy?.()
+    } catch {
+      // ignore
+    }
   }
 }
 
-function forwardToWs(ws: WebSocketLike, data: Buffer): void {
-  if (ws.readyState !== (ws.OPEN ?? WS_OPEN)) return
-  for (let off = 0; off < data.length; off += MAX_CHUNK_BYTES) {
-    const slice = new Uint8Array(data.subarray(off, off + MAX_CHUNK_BYTES))
-    ws.send(
-      encodeChunk(slice) as unknown as Parameters<WebSocketLike['send']>[0],
+function forwardToWs(
+  sock: ClientSocket,
+  st: ConnState,
+  ws: WebSocketLike,
+  data: Buffer,
+): boolean {
+  if (st.closed || ws.readyState !== (ws.OPEN ?? WS_OPEN)) return false
+  if (
+    typeof ws.bufferedAmount === 'number' &&
+    ws.bufferedAmount + data.length > MAX_WS_BUFFERED_BYTES
+  ) {
+    recordRelayFailure(
+      'ws_upload_buffer_overflow',
+      st.connectTarget,
+      undefined,
+      st.hostState,
     )
+    cleanupConn(st)
+    try {
+      sock.destroy?.()
+    } catch {
+      // ignore
+    }
+    return false
   }
+  for (let off = 0; off < data.length; off += MAX_CHUNK_BYTES) {
+    if (
+      typeof ws.bufferedAmount === 'number' &&
+      ws.bufferedAmount > MAX_WS_BUFFERED_BYTES
+    ) {
+      recordRelayFailure(
+        'ws_upload_buffer_overflow',
+        st.connectTarget,
+        undefined,
+        st.hostState,
+      )
+      cleanupConn(st)
+      try {
+        sock.destroy?.()
+      } catch {
+        // ignore
+      }
+      return false
+    }
+    const slice = new Uint8Array(data.subarray(off, off + MAX_CHUNK_BYTES))
+    try {
+      ws.send(
+        encodeChunk(slice) as unknown as Parameters<WebSocketLike['send']>[0],
+      )
+    } catch (err) {
+      logForDebugging(
+        `[upstreamproxy] ws.send failed: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      cleanupConn(st)
+      try {
+        sock.destroy?.()
+      } catch {
+        // ignore
+      }
+      return false
+    }
+  }
+  // Apply soft backpressure on readable client sockets when WS send buffer is > 50% full.
+  if (
+    typeof ws.bufferedAmount === 'number' &&
+    ws.bufferedAmount > MAX_WS_BUFFERED_BYTES / 2 &&
+    sock.pause &&
+    sock.resume &&
+    !st.uploadBackpressureTimer
+  ) {
+    try {
+      sock.pause()
+    } catch {
+      // ignore
+    }
+    const timer = setInterval(() => {
+      if (st.closed || !st.ws) {
+        clearInterval(timer)
+        st.uploadBackpressureTimer = undefined
+        return
+      }
+      const buffered = st.ws.bufferedAmount ?? 0
+      if (buffered <= MAX_WS_BUFFERED_BYTES / 4) {
+        clearInterval(timer)
+        st.uploadBackpressureTimer = undefined
+        try {
+          sock.resume?.()
+        } catch {
+          // ignore
+        }
+      }
+    }, 25)
+    if (typeof timer === 'object' && 'unref' in timer) {
+      timer.unref()
+    }
+    st.uploadBackpressureTimer = timer
+  }
+  return true
 }
 
 function cleanupConn(st: ConnState | undefined): void {
@@ -1295,6 +1635,10 @@ function cleanupConn(st: ConnState | undefined): void {
   if (st.pinger) {
     clearInterval(st.pinger)
     st.pinger = undefined
+  }
+  if (st.uploadBackpressureTimer) {
+    clearInterval(st.uploadBackpressureTimer)
+    st.uploadBackpressureTimer = undefined
   }
   clearWsConnectTimer(st)
   st.pending = []

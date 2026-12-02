@@ -37,11 +37,19 @@ function envGetCompat(
   return key === undefined ? undefined : env[key]
 }
 
+function hasEnvKeyCompat(env: NodeJS.ProcessEnv, name: string): boolean {
+  if (name in env) return true
+  if (getPlatform() !== 'windows') return false
+  const upper = name.toUpperCase()
+  return Object.keys(env).some(k => k.toUpperCase() === upper)
+}
+
 /**
  * POSIX safe open flags (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`) matching
  * `seedGitHe()` without pulling in the teleport bundle/hardened cycle.
  */
 export function seedGitReadOnlyNoFollowFlags(): number {
+  if (getPlatform() === 'windows') return fsConstants.O_RDONLY
   return (
     fsConstants.O_RDONLY |
     (fsConstants.O_NOFOLLOW ?? 0) |
@@ -122,6 +130,8 @@ export function findDriftedEnvKey(
     if (
       trustedOverlay !== undefined &&
       !strictSet.has(key.toUpperCase()) &&
+      current !== undefined &&
+      hasEnvKeyCompat(trustedOverlay, key) &&
       envGetCompat(trustedOverlay, key) === current
     ) {
       continue

@@ -277,6 +277,9 @@ export function createBridgeSessionsWatch(
   }
 
   function park(reason: string, baseMs: number): void {
+    if (reason === 'auth') {
+      consecutiveAuth401Retries = 0
+    }
     scheduleAttempt(baseMs * (0.5 + rand()))
     setState('parked', reason)
   }
@@ -476,6 +479,7 @@ export function createBridgeSessionsWatch(
       }
     }
     if (opened.status !== 200) {
+      opened.body?.destroy()
       return opened.status === 410 && clock.now() - resumeToken.at < 30_000
         ? { end: 'http_unexpected' }
         : classifyWatchHttpStatus(opened.status, opened.retryAfterMs)
@@ -618,11 +622,13 @@ export function createBridgeSessionsWatch(
   return {
     start() {
       if (state === 'off') {
+        consecutiveAuth401Retries = 0
         startAttempt()
       }
     },
     stop() {
       clearTimersAndAbort()
+      consecutiveAuth401Retries = 0
       connectedAtMonotonic = undefined
       setState('off')
     },

@@ -427,7 +427,28 @@ describe('2.1.331 Wave 7 — BuiltinPlugins, ChangeDetector, Workflow, UpstreamP
       if (req.url === '/v1/code/upstreamproxy/ca-cert') {
         res.writeHead(200, { 'content-type': 'text/plain' })
         res.end(
-          '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n',
+          [
+            '-----BEGIN CERTIFICATE-----',
+            'MIIDETCCAfmgAwIBAgIURzIvGNsurpEbkcNYwA1M/dG/gPQwDQYJKoZIhvcNAQEL',
+            'BQAwGDEWMBQGA1UEAwwNdGVzdC1jYS5sb2NhbDAeFw0yNjEyMDIwMTQxMjlaFw0z',
+            'NjExMjkwMTQxMjlaMBgxFjAUBgNVBAMMDXRlc3QtY2EubG9jYWwwggEiMA0GCSqG',
+            'SIb3DQEBAQUAA4IBDwAwggEKAoIBAQChhjnlV5T6nXn1e8PIYc0OU/rDn+k+9QAr',
+            '/o8lluDAUlw1HTytqw7pLVXoLIb2OjkvxZ3cH3HziQuSC1DGjefIpxs2/R18yqMe',
+            'iJV2qnDDfXxjIcXXAAJvceWMhFk/OF/79V0mrvqbHj9bR2qiGwBTT+Vtd+4cI1H4',
+            'pzTQiFx5q1IQPFem4DId3I6+p8e2gMRDSW6+H4wg0wkJunv63beFlFZYMVvB/pOk',
+            'NkCbP5b1vZ0UzOWPbI5v1n114xN4Tlcpbn0nm0sRdDF4GUfnWFUqYuBLXd6+nR20',
+            'oYkPpn0Yl/y+bJGgs8E7sOaZuvW5iQQ9IVurKNuYa3dh0z44CUB5AgMBAAGjUzBR',
+            'MB0GA1UdDgQWBBSa0OWixyxDKARvG5V1yESrTrUhszAfBgNVHSMEGDAWgBSa0OWi',
+            'xyxDKARvG5V1yESrTrUhszAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA',
+            'A4IBAQBDJ0ZTe2+IYC14qfg6IopPdN/2n7RfsVXSwDL0RAMxC4jXe+aApKZzE1Gu',
+            '3pCKgnK0gHFY/OxGqbwFs64kdIPq4x13WX0VN1uaEnAEu2Y49erwr54E/uzYsGBP',
+            'eyDeeQ7ObRR9iJy3QtKXHKkOCcPA8cYer3ZP2tPWLJEp4N2HU4pv3hCgSE7Xz/xD',
+            'nBNpWumvryxLWfeMrNu+ZQEkLvaPURk6modKKHlWiQh72B7VaaQiQOh/JRMmKL/X',
+            '2M6/nKzZsY1QCL8O3MCeHPOrqo4S+/g6m4sQ+CyoDdvPAFiuGMsM10r+2VcohRq2',
+            'HhvVI+qgSavELq6NiY0DDPWgrza4',
+            '-----END CERTIFICATE-----',
+            '',
+          ].join('\n'),
         )
         return
       }

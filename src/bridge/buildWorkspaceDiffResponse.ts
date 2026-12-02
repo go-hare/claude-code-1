@@ -242,6 +242,7 @@ type WorktreeFile =
 export async function readWorktreeFile(
   absPath: string,
   permissionContext: ToolPermissionContext,
+  maxBytes: number = MAX_FILE_BYTES,
 ): Promise<WorktreeFile> {
   if (process.platform === 'win32') {
     const pre = await lstat(absPath).catch(() => null)
@@ -292,9 +293,21 @@ export async function readWorktreeFile(
     ) {
       return { kind: 'restricted' }
     }
-    if (stat.size > BigInt(MAX_FILE_BYTES)) return { kind: 'too-large' }
-    const buf = await handle.readFile()
-    if (buf.length > MAX_FILE_BYTES) return { kind: 'too-large' }
+    if (stat.size > BigInt(maxBytes)) return { kind: 'too-large' }
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    const readChunkSize = 64 * 1024
+    const scratch = Buffer.allocUnsafe(readChunkSize)
+    while (true) {
+      const toRead = Math.min(readChunkSize, maxBytes + 1 - totalBytes)
+      const { bytesRead } = await handle.read(scratch, 0, toRead, null)
+      if (bytesRead === 0) break
+      totalBytes += bytesRead
+      if (totalBytes > maxBytes) return { kind: 'too-large' }
+      chunks.push(Buffer.from(scratch.subarray(0, bytesRead)))
+    }
+    const buf =
+      chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, totalBytes)
     return { kind: 'ok', content: buf.toString('utf-8') }
   } catch {
     return { kind: 'restricted' }

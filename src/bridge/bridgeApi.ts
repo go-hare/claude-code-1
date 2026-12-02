@@ -285,7 +285,12 @@ function getOrCreateBridgeProxyAgent(
 ): HttpsProxyAgent<string> {
   const key = `${proxyUrl}\0${timeoutMs}`
   const existing = bridgeProxyAgentCache.get(key)
-  if (existing) return existing
+  if (existing) {
+    // Refresh LRU recency so active primary agents are not evicted in FIFO order.
+    bridgeProxyAgentCache.delete(key)
+    bridgeProxyAgentCache.set(key, existing)
+    return existing
+  }
   if (bridgeProxyAgentCache.size >= MAX_CACHED_BRIDGE_PROXY_AGENTS) {
     const oldestKey = bridgeProxyAgentCache.keys().next().value
     if (oldestKey !== undefined) {

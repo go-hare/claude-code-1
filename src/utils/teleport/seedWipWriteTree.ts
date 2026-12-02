@@ -5,7 +5,7 @@
  */
 
 import { randomBytes } from 'crypto'
-import { lstat, mkdtemp, open, readdir, rm, stat } from 'fs/promises'
+import { lstat, mkdtemp, open, readdir, realpath, rm, stat } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { uniq } from '../array.js'
@@ -14,6 +14,7 @@ import { logForDebugging } from '../debug.js'
 import { getPlatform } from '../platform.js'
 import { isSeedCredentialPath } from './seedCredentialPath.js'
 import { seedGitReadOnlyNoFollowFlags } from './seedGitEnvSnapshot.js'
+import { seedPathContains } from './seedGitInclude.js'
 import type { SeedGitLayout } from './seedGitLayout.js'
 import {
   classifySeedListing,
@@ -84,8 +85,23 @@ type AttrSnapshot =
 
 /** densable `Ne` */
 async function readInfoAttributes(commonDir: string): Promise<AttrSnapshot> {
-  const path = join(commonDir, 'info', 'attributes')
+  const infoDir = join(commonDir, 'info')
+  const path = join(infoDir, 'attributes')
   try {
+    const infoStat = await lstat(infoDir)
+    if (infoStat.isSymbolicLink()) {
+      return { kind: 'unreadable', bytes: null }
+    }
+    if (!infoStat.isDirectory()) {
+      return { kind: 'none', bytes: null }
+    }
+    const [realCommon, realInfo] = await Promise.all([
+      realpath(commonDir),
+      realpath(infoDir),
+    ])
+    if (!seedPathContains(realCommon, realInfo)) {
+      return { kind: 'unreadable', bytes: null }
+    }
     if (getPlatform() === 'windows' && !(await lstat(path)).isFile()) {
       return { kind: 'unreadable', bytes: null }
     }
@@ -93,6 +109,18 @@ async function readInfoAttributes(commonDir: string): Promise<AttrSnapshot> {
     try {
       const st = await handle.stat()
       if (!st.isFile() || st.size > ATTR_MAX) {
+        return { kind: 'unreadable', bytes: null }
+      }
+      const realAttr = await realpath(path)
+      if (!seedPathContains(realInfo, realAttr)) {
+        return { kind: 'unreadable', bytes: null }
+      }
+      const postStat = await lstat(realAttr)
+      if (
+        postStat.isSymbolicLink() ||
+        !postStat.isFile() ||
+        (st.ino !== 0 && (postStat.dev !== st.dev || postStat.ino !== st.ino))
+      ) {
         return { kind: 'unreadable', bytes: null }
       }
       if (st.size === 0) return { kind: 'none', bytes: Buffer.alloc(0) }

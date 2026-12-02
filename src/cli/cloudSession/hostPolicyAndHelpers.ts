@@ -65,6 +65,7 @@ export type HeadlessCloudOpenerResult =
       bound?: boolean
       mcpConsentRefusedUnsaved?: boolean
       dispose?: () => Promise<void> | void
+      seedAbort?: AbortController
       notices?: HeadlessCloudNotice[]
       openingRequests?: Array<{
         request: { subtype: 'set_permission_mode'; mode: PermissionMode }

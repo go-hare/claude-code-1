@@ -320,6 +320,18 @@ export class SSETransport implements Transport {
 
       if (controller.signal.aborted || this.abortController !== controller) {
         await response.body?.cancel().catch(() => {})
+        if (
+          connectTimedOut &&
+          this.abortController === controller &&
+          !this.isClosingOrClosed()
+        ) {
+          logForDebugging(
+            `SSETransport: Connect timed out after ${CONNECT_TIMEOUT_MS}ms, reconnecting`,
+            { level: 'error' },
+          )
+          logForDiagnosticsNoPII('error', 'cli_sse_connect_error')
+          this.handleConnectionError()
+        }
         return
       }
 
@@ -436,7 +448,11 @@ export class SSETransport implements Transport {
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
-        if (controller.signal.aborted || this.abortController !== controller) {
+        if (
+          controller.signal.aborted ||
+          this.abortController !== controller ||
+          this.isClosingOrClosed()
+        ) {
           return
         }
 
@@ -453,6 +469,13 @@ export class SSETransport implements Transport {
         buffer = remaining
 
         for (const frame of frames) {
+          if (
+            controller.signal.aborted ||
+            this.abortController !== controller ||
+            this.isClosingOrClosed()
+          ) {
+            return
+          }
           // Any frame (including keepalive comments) proves the connection is alive
           this.resetLivenessTimer()
           this.settleNonOrigin403Recovered()
@@ -590,7 +613,9 @@ export class SSETransport implements Transport {
       )
     }
 
-    this.onEventCallback?.(ev)
+    if (!this.isClosingOrClosed()) {
+      this.onEventCallback?.(ev)
+    }
   }
 
   /**
@@ -804,6 +829,7 @@ export class SSETransport implements Transport {
    */
   private readonly onLivenessTimeout = (): void => {
     this.livenessTimer = null
+    if (this.isClosingOrClosed()) return
     const lateMs = this.silentForMs() - LIVENESS_TIMEOUT_MS
     if (
       (lateMs > SSE_SLEEP_LATE_THRESHOLD_MS || this.frameWaitTimer !== null) &&
@@ -829,6 +855,7 @@ export class SSETransport implements Transport {
    * treat the connection as dead and reconnect.
    */
   private resetLivenessTimer(): void {
+    if (this.isClosingOrClosed()) return
     const nowWall = Date.now()
     this.lastActivityTime = nowWall
     this.lastLivenessEvidenceAtMs = nowWall
@@ -938,14 +965,15 @@ export class SSETransport implements Transport {
         logForDebugging(
           `SSETransport: POST ${response.status} body=${jsonStringify(response.data).slice(0, 200)}`,
         )
-        // 4xx errors (except 429) are permanent - don't retry
+        // 3xx redirects (blocked by maxRedirects: 0) and 4xx errors (except 429) are permanent - don't retry
         if (
-          response.status >= 400 &&
-          response.status < 500 &&
-          response.status !== 429
+          (response.status >= 300 && response.status < 400) ||
+          (response.status >= 400 &&
+            response.status < 500 &&
+            response.status !== 429)
         ) {
           logForDebugging(
-            `SSETransport: POST returned ${response.status} (client error), not retrying`,
+            `SSETransport: POST returned ${response.status} (non-retryable), not retrying`,
           )
           logForDiagnosticsNoPII('warn', 'cli_sse_post_client_error', {
             status: response.status,

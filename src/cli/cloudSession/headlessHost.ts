@@ -101,12 +101,18 @@ function extractHttpStatus(error: unknown): number | undefined {
   return undefined
 }
 
-function isPermanentPollError(error: unknown): boolean {
+export function isPermanentPollError(error: unknown): boolean {
   const status = extractHttpStatus(error)
   if (status === 401 || status === 403 || status === 404) return true
   if (error instanceof Error) {
     if (error.name === 'UntrustedDeviceError') return true
-    if (/\b(?:HTTP\s+)?(?:401|403|404)\b/i.test(error.message)) return true
+    if (
+      /\b(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?:\s+code)?\s*[:=]?\s*)(?:401|403|404)\b/i.test(
+        error.message,
+      )
+    ) {
+      return true
+    }
   }
   return false
 }
@@ -120,6 +126,9 @@ export async function hostHeadlessCloudSession(opts: {
   notApplied: HeadlessCloudNotApplied[]
   serveOnly: boolean
   entry: 'create' | 'attach'
+  features?: HeadlessCloudFeatureHandles
+  seedAbort?: AbortController
+  pollEvents?: typeof pollRemoteSessionEvents
   openingRequests?: Array<{
     request: { subtype: 'set_permission_mode'; mode: PermissionMode }
     required: boolean
@@ -141,7 +150,8 @@ export async function hostHeadlessCloudSession(opts: {
       HEADLESS_CLOUD_QUEUE_CAP,
       Boolean(opts.replayUserMessages),
     )
-  const features = opts.sdkHost?.features ?? new HeadlessCloudFeatureHandles()
+  const features =
+    opts.features ?? opts.sdkHost?.features ?? new HeadlessCloudFeatureHandles()
   // densable `tn.installOAuthBridge` @202380172 — hut() ∧ Wmt(io.requestOAuthTokenRefresh)
   if (
     hasSdkOauthRefresh() &&
@@ -227,6 +237,11 @@ export async function hostHeadlessCloudSession(opts: {
       }
       return
     }
+    if (frames.heldForInit.length > 0) {
+      for (const held of frames.releaseHeld()) {
+        io.outbound.enqueue(held as StdoutMessage)
+      }
+    }
     if (bag.type === 'result') {
       features.noteReply(sanitized)
       features.noteTurnEnded()
@@ -234,12 +249,18 @@ export async function hostHeadlessCloudSession(opts: {
     io.outbound.enqueue(sanitized)
   }
 
+  let permanentPollError: string | null = null
+  let resolvePermanentPollError!: (msg: string) => void
+  const permanentPollErrorPromise = new Promise<string>(resolve => {
+    resolvePermanentPollError = resolve
+  })
+
   const pollLoop = (async () => {
     let consecutiveFailures = 0
     while (!stop && !pollAbort.signal.aborted) {
       let delayMs = POLL_BASE_INTERVAL_MS
       try {
-        const page = await pollRemoteSessionEvents(
+        const page = await (opts.pollEvents ?? pollRemoteSessionEvents)(
           opts.sessionId,
           lastEventId,
           { skipMetadata: true },
@@ -252,10 +273,16 @@ export async function hostHeadlessCloudSession(opts: {
       } catch (error) {
         logForDebugging(`[headlessCloud] poll failed: ${errorMessage(error)}`)
         if (isPermanentPollError(error)) {
+          const detail = errorMessage(error)
           logForDebugging(
-            `[headlessCloud] stopping poll loop on permanent error: ${errorMessage(error)}`,
+            `[headlessCloud] stopping poll loop on permanent error: ${detail}`,
             { level: 'warn' },
           )
+          permanentPollError = `Cloud session polling failed permanently: ${detail}`
+          stop = true
+          pollAbort.abort()
+          resolvePermanentPollError(permanentPollError)
+          void io.structuredInput.return(undefined).catch(() => undefined)
           break
         }
         consecutiveFailures += 1
@@ -291,8 +318,7 @@ export async function hostHeadlessCloudSession(opts: {
       )
       if (!openingRes.ok) {
         if (opening.required) {
-          const message = `failed to apply ${opening.describe}: ${openingRes.reason}`
-          writeHeadlessCloudError(`Error: ${message}`)
+          const message = `Error: failed to apply ${opening.describe}: ${openingRes.reason}`
           return { message, exitCode: 1 }
         }
         logForDebugging(
@@ -301,7 +327,27 @@ export async function hostHeadlessCloudSession(opts: {
         )
       }
     }
-    for await (const message of io.structuredInput) {
+    const inputIter = io.structuredInput[Symbol.asyncIterator]()
+    while (!stop && permanentPollError === null) {
+      const nextInput = inputIter.next().then(
+        r => ({ kind: 'input' as const, r }),
+        () => ({
+          kind: 'input' as const,
+          r: { done: true as const, value: undefined },
+        }),
+      )
+      const step = await Promise.race([
+        nextInput,
+        permanentPollErrorPromise.then(err => ({
+          kind: 'poll_error' as const,
+          err,
+        })),
+      ])
+      if (step.kind === 'poll_error') {
+        return { message: `Error: ${step.err}`, exitCode: 1 }
+      }
+      if (step.r.done) break
+      const message = step.r.value
       if (message.type === 'control_request') {
         const msg = message as unknown as {
           request_id: string
@@ -428,16 +474,9 @@ export async function hostHeadlessCloudSession(opts: {
           continue
         }
         if (queued === 'refused') {
-          writeHeadlessCloudError(
-            'Error: too many messages are waiting for the cloud session',
-          )
-          stop = true
-          pollAbort.abort()
-          io.outbound.done()
-          await drain
-          await pollLoop.catch(() => undefined)
           return {
-            message: 'too many messages are waiting for the cloud session',
+            message:
+              'Error: too many messages are waiting for the cloud session',
             exitCode: 1,
           }
         }
@@ -481,12 +520,15 @@ export async function hostHeadlessCloudSession(opts: {
             })
           }
           queuedSends = Math.max(0, queuedSends - 1)
-          writeHeadlessCloudError(
-            `Error: failed to send message to cloud session ${opts.sessionId}: ${sent.reason}`,
-          )
-          return { message: sent.reason, exitCode: 1 }
+          return {
+            message: `Error: failed to send message to cloud session ${opts.sessionId}: ${sent.reason}`,
+            exitCode: 1,
+          }
         }
       }
+    }
+    if (permanentPollError !== null) {
+      return { message: `Error: ${permanentPollError}`, exitCode: 1 }
     }
   } finally {
     stop = true
@@ -496,10 +538,9 @@ export async function hostHeadlessCloudSession(opts: {
     frames.close()
     await features.dispose()
     await liveness.stop()
-    const seedExitAbort = new AbortController()
     const seedNotice = await waitDirSyncSeedAtExit(
       opts.sessionId,
-      seedExitAbort,
+      opts.seedAbort ?? new AbortController(),
     )
     if (seedNotice) printHeadlessCloudNotice(seedNotice.text)
     await drain
@@ -614,10 +655,13 @@ export async function runHeadlessCloudHost(
       notApplied: applied.entries,
       serveOnly: honours.includes('attachServeRequest'),
       entry: opts.entry,
+      features,
+      seedAbort: openedWithNotices.seedAbort,
       openingRequests: openedWithNotices.openingRequests,
       sdkHost: opts.sdkHost,
     })
   } finally {
+    await features.dispose().catch(() => undefined)
     await Promise.resolve(opened.dispose?.()).catch(() => undefined)
   }
   if (result.message && result.exitCode === 0) {

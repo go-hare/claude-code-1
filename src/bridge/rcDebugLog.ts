@@ -4,39 +4,50 @@
  * Ink's stdout capture in the REPL / bridge UI.
  */
 import {
-  appendFileSync,
-  chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
-  lstatSync,
+  fchmodSync,
+  fstatSync,
   mkdirSync,
+  openSync,
+  writeSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
+import { redactSecrets } from './debugUtils.js'
 
 const LOG_PATH = join(homedir(), '.claude', 'rc-debug.log')
 
-function ensureLogDir() {
-  const dir = join(homedir(), '.claude')
+function ensureLogDir(logPath: string) {
+  const dir = dirname(logPath)
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 })
 }
 
-function isSymlinkPath(path: string): boolean {
+function appendSafeLogLine(logPath: string, content: string): void {
+  ensureLogDir(logPath)
+  const flags =
+    fsConstants.O_WRONLY |
+    fsConstants.O_CREAT |
+    fsConstants.O_APPEND |
+    (process.platform === 'win32' ? 0 : (fsConstants.O_NOFOLLOW ?? 0))
+  const fd = openSync(logPath, flags, 0o600)
   try {
-    return lstatSync(path).isSymbolicLink()
-  } catch {
-    return false
-  }
-}
-
-function tightenLogPermissions(): void {
-  if (process.platform === 'win32') return
-  try {
-    if (!isSymlinkPath(LOG_PATH)) {
-      chmodSync(LOG_PATH, 0o600)
+    const st = fstatSync(fd)
+    if (!st.isFile()) return
+    if (process.platform !== 'win32') {
+      try {
+        fchmodSync(fd, 0o600)
+      } catch {
+        // best-effort
+      }
     }
-  } catch {
-    // best-effort
+    if (content.length > 0) {
+      writeSync(fd, content, undefined, 'utf8')
+    }
+  } finally {
+    closeSync(fd)
   }
 }
 
@@ -44,34 +55,27 @@ const rcDebugLogHostSlot = new HostSlot<{ headerWritten: boolean }>(() => ({
   headerWritten: false,
 }))
 
-export function rcLog(msg: string): void {
+export function rcLog(msg: string, logPath: string = LOG_PATH): void {
   try {
     const hostState = rcDebugLogHostSlot.of(getBootstrapSessionHost())
+    const sanitized = redactSecrets(msg)
     if (!hostState.headerWritten) {
-      ensureLogDir()
-      if (isSymlinkPath(LOG_PATH)) return
-      appendFileSync(
-        LOG_PATH,
+      appendSafeLogLine(
+        logPath,
         `\n===== RC-DEBUG session ${new Date().toISOString()} =====\n`,
-        { mode: 0o600 },
       )
-      tightenLogPermissions()
       hostState.headerWritten = true
     }
-    if (isSymlinkPath(LOG_PATH)) return
     const ts = new Date().toISOString().slice(11, 23) // HH:mm:ss.SSS
-    appendFileSync(LOG_PATH, `[${ts}] ${msg}\n`, { mode: 0o600 })
+    appendSafeLogLine(logPath, `[${ts}] ${sanitized}\n`)
   } catch {
     // best-effort — never crash the bridge
   }
 }
 
 /** Clear the log file at session start. */
-export function rcLogClear(): void {
+export function rcLogClear(logPath: string = LOG_PATH): void {
   try {
-    ensureLogDir()
-    if (isSymlinkPath(LOG_PATH)) return
-    appendFileSync(LOG_PATH, '', { mode: 0o600 })
-    tightenLogPermissions()
+    appendSafeLogLine(logPath, '')
   } catch {}
 }

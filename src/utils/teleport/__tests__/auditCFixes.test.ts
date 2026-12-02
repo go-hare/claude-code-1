@@ -6,7 +6,7 @@ import {
   expect,
   test,
 } from 'bun:test'
-import { lstatSync, readFileSync } from 'fs'
+import { lstatSync, readFileSync, constants as fsConstants } from 'fs'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
@@ -23,7 +23,12 @@ import {
   sendPayloadToRemoteSession,
   updateSessionTitle,
 } from '../api.js'
+import { createAndUploadGitBundle } from '../gitBundle.js'
 import { makeSeedAdminDir } from '../seedGitAdmin.js'
+import {
+  findDriftedEnvKey as findDriftedEnvKeyBase,
+  seedGitReadOnlyNoFollowFlags,
+} from '../seedGitEnvSnapshot.js'
 import {
   dropPreSettingsEnvSnapshot,
   getPreSettingsEnvSnapshot,
@@ -31,10 +36,12 @@ import {
   runSeedGitHardened,
   seedGitDollarE,
   seedGitIr,
+  seedGitJ,
   seedGitS,
 } from '../seedGitHardened.js'
 import { probeSeedGitLayout } from '../seedGitLayout.js'
 import { refuseSeedSteerEnv } from '../seedGitSteer.js'
+import { buildSeedWipCommit } from '../seedWipWriteTree.js'
 
 const axiosHandle = setupAxiosMock()
 const origPath = process.env.PATH
@@ -244,18 +251,165 @@ describe('Auditor C fixes — Teleport hardening', () => {
     }
   })
 
-  test('C-H14 & C-M18: gitBundle rejects leading-dash baseRef and does not call AbortSignal.any unconditionally', () => {
-    const src = readFileSync(join(import.meta.dir, '../gitBundle.ts'), 'utf8')
-    expect(src).toContain("baseRef.startsWith('-')")
-    expect(src).toContain("'--end-of-options'")
-    expect(src).toContain('combineAbortSignalsCompat')
-    expect(src).not.toContain('? budget\n        : AbortSignal.any(')
+  test('C-H14 & R3-M16: gitBundle rejects leading-dash baseRef; buildSeedWipCommit rejects symlinked .git/info dir', async () => {
+    if (process.platform === 'win32') return
+    const root = await mkdtemp(join(tmpdir(), 'seed-wip-symlink-'))
+    try {
+      const repo = join(root, 'repo')
+      const extInfo = join(root, 'external-info')
+      await mkdir(repo)
+      await mkdir(extInfo)
+      const git = async (args: string[]) =>
+        execFileNoThrowWithCwd(gitExe(), args, { cwd: repo })
+      expect((await git(['init'])).code).toBe(0)
+      await writeFile(join(repo, 'a.txt'), 'v1\n')
+      expect((await git(['add', 'a.txt'])).code).toBe(0)
+      expect(
+        (
+          await git([
+            '-c',
+            'user.email=t@t',
+            '-c',
+            'user.name=t',
+            'commit',
+            '-m',
+            'init',
+          ])
+        ).code,
+      ).toBe(0)
 
-    const wipSrc = readFileSync(
-      join(import.meta.dir, '../seedWipWriteTree.ts'),
-      'utf8',
+      // Leading-dash baseRef must be refused behaviorally before invoking git
+      const badBundle = await createAndUploadGitBundle(
+        {
+          oauthToken: 'test-token',
+          sessionId: 'sess_test',
+          baseUrl: 'https://api.example.test',
+        },
+        { cwd: repo, baseRef: '--exec=evil', forceScope: 'squashed' },
+      )
+      expect(badBundle.success).toBe(false)
+      if (!badBundle.success) {
+        expect(badBundle.error).toContain('Invalid baseRef')
+      }
+
+      // Make a working-tree change so buildSeedWipCommit inspects .git/info/attributes
+      await writeFile(join(repo, 'a.txt'), 'v2\n')
+      await writeFile(join(extInfo, 'attributes'), '*.txt text\n')
+      const infoDir = join(repo, '.git', 'info')
+      await rm(infoDir, { recursive: true, force: true })
+      await symlink(extInfo, infoDir)
+
+      const probed = await probeSeedGitLayout(repo)
+      expect(probed.kind).toBe('read')
+      if (probed.kind !== 'read') return
+
+      const res = await buildSeedWipCommit(repo, probed.layout)
+      expect(res.kind).toBe('failed')
+      if (res.kind === 'failed') {
+        expect(res.step).toBe('check-attr')
+        expect(res.detail).toContain('could not be read as a plain file')
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  test('R3-C1: jailSeedGitEnv blocks paths with spaces, empty segments, relative paths, and $ORIGIN tokens', () => {
+    if (process.platform === 'win32') return
+    const reach = ['/tmp/my repo']
+    const jailed = jailSeedGitEnv(
+      reach,
+      {
+        PATH: '/usr/bin:/tmp/my repo/bin',
+        GIT_EXEC_PATH: '/tmp/my repo/libexec',
+        DYLD_LIBRARY_PATH: '/tmp/my repo/lib',
+        LD_LIBRARY_PATH: ':/usr/lib',
+        LD_PRELOAD: './evil.so',
+        LD_AUDIT: '/usr/lib/$ORIGIN/../../evil.so',
+        DYLD_FRAMEWORK_PATH: '/usr/lib',
+      },
+      '/tmp/my repo',
     )
-    expect(wipSrc).toContain('open(path, seedGitReadOnlyNoFollowFlags())')
+    expect(jailed.PATH).toBe('/usr/bin')
+    expect(jailed.GIT_EXEC_PATH).toBeUndefined()
+    expect(jailed.DYLD_LIBRARY_PATH).toBeUndefined()
+    expect(jailed.LD_LIBRARY_PATH).toBeUndefined()
+    expect(jailed.LD_PRELOAD).toBeUndefined()
+    expect(jailed.LD_AUDIT).toBeUndefined()
+    // Clean absolute path outside reach is preserved
+    expect(jailed.DYLD_FRAMEWORK_PATH).toBe('/usr/lib')
+
+    // Trailing empty segment & double-colon in LD_LIBRARY_PATH fail closed
+    expect(
+      jailSeedGitEnv(reach, { LD_LIBRARY_PATH: '/usr/lib:' }).LD_LIBRARY_PATH,
+    ).toBeUndefined()
+    expect(
+      jailSeedGitEnv(reach, { LD_LIBRARY_PATH: '/usr/lib::/lib' })
+        .LD_LIBRARY_PATH,
+    ).toBeUndefined()
+    // Space-separated LD_PRELOAD with one segment under reach fails closed
+    expect(
+      jailSeedGitEnv(reach, {
+        LD_PRELOAD: '/usr/lib/ok.so /tmp/my repo/evil.so',
+      }).LD_PRELOAD,
+    ).toBeUndefined()
+    // Clean GIT_EXEC_PATH & LD_PRELOAD outside reach remain preserved
+    const clean = jailSeedGitEnv(reach, {
+      GIT_EXEC_PATH: '/usr/libexec/git-core',
+      LD_PRELOAD: '/usr/lib/libok1.so /usr/lib/libok2.so',
+    })
+    expect(clean.GIT_EXEC_PATH).toBe('/usr/libexec/git-core')
+    expect(clean.LD_PRELOAD).toBe('/usr/lib/libok1.so /usr/lib/libok2.so')
+  })
+
+  test('R3-H5 & R3-L21: findDriftedEnvKey detects deleted steered env vars under allowTrustedOverlay; nofollow flags match platform', () => {
+    const prevTmpdir = process.env.TMPDIR
+    try {
+      process.env.TMPDIR = '/var/tmp/original-r3-h5'
+      getPreSettingsEnvSnapshot()
+      expect(seedGitJ()?.TMPDIR).toBe('/var/tmp/original-r3-h5')
+
+      // Deleting TMPDIR (current === undefined) must NOT silently match empty trustedOverlay
+      expect(
+        findDriftedEnvKeyBase(['TMPDIR'], {
+          currentEnv: {},
+          allowTrustedOverlay: true,
+          trustedOverlay: {},
+        }),
+      ).toBe('TMPDIR')
+
+      // Explicit matching non-undefined trustedOverlay value IS allowed
+      expect(
+        findDriftedEnvKeyBase(['TMPDIR'], {
+          currentEnv: { TMPDIR: '/var/tmp/trusted-overlay' },
+          allowTrustedOverlay: true,
+          trustedOverlay: { TMPDIR: '/var/tmp/trusted-overlay' },
+        }),
+      ).toBeUndefined()
+
+      // Explicit undefined in trustedOverlay still does not mask deletion
+      expect(
+        findDriftedEnvKeyBase(['TMPDIR'], {
+          currentEnv: {},
+          allowTrustedOverlay: true,
+          trustedOverlay: { TMPDIR: undefined },
+        }),
+      ).toBe('TMPDIR')
+    } finally {
+      if (prevTmpdir === undefined) delete process.env.TMPDIR
+      else process.env.TMPDIR = prevTmpdir
+    }
+
+    const flags = seedGitReadOnlyNoFollowFlags()
+    if (process.platform === 'win32') {
+      expect(flags).toBe(fsConstants.O_RDONLY)
+    } else {
+      expect(flags).toBe(
+        fsConstants.O_RDONLY |
+          (fsConstants.O_NOFOLLOW ?? 0) |
+          (fsConstants.O_NONBLOCK ?? 0),
+      )
+    }
   })
 
   test('C-H15: teleport/api validates sessionId, enforces maxRedirects: 0, and bounds maxContentLength', async () => {

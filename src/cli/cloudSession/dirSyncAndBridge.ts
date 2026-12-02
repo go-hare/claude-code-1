@@ -102,6 +102,8 @@ export function directorySyncEnvelope(opts: {
 export type DirSyncPendingSeed = {
   state: () => 'started' | 'done' | 'cut' | 'arming' | string
   completion: Promise<unknown>
+  abort?: AbortController
+  cancel?: () => void
   cutShortLine?: string
   cutBeforeArmedLine?: string
 }
@@ -135,14 +137,19 @@ export const DIR_SYNC_SEED_WAIT_MS = 5000
  */
 export async function waitDirSyncSeedAtExit(
   sessionId: string,
-  abort: AbortController,
+  abort: AbortController = new AbortController(),
   timeoutMs = DIR_SYNC_SEED_WAIT_MS,
   seams?: { takePendingSeed?: (id: string) => DirSyncPendingSeed | null },
 ): Promise<HeadlessCloudNotice | undefined> {
   const h = (seams?.takePendingSeed ?? takePendingDirSyncSeed)(sessionId)
   if (h === null) return
+  const cancelSeed = (): void => {
+    abort.abort()
+    if (h.abort && h.abort !== abort) h.abort.abort()
+    h.cancel?.()
+  }
   const g = h.state()
-  if (g !== 'started' && g !== 'done') abort.abort()
+  if (g !== 'started' && g !== 'done') cancelSeed()
   let v = false
   try {
     v = await Promise.race([
@@ -159,7 +166,7 @@ export async function waitDirSyncSeedAtExit(
           `[headlessCloud] the directory-sync seed was still uploading after ${timeoutMs}ms; cancelling it`,
         )
       }
-      abort.abort()
+      cancelSeed()
       return {
         level: 'warning',
         text: h.cutShortLine ?? DIR_SYNC_CUT_SHORT,

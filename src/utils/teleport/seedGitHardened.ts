@@ -238,7 +238,7 @@ export function findDriftedEnvKey(
 
 /** densable `j` / `_612` `PYb` / `ot` */
 export function seedGitJ(): NodeJS.ProcessEnv | undefined {
-  return peekPreSettingsEnvSnapshot()
+  return resolvePreSettingsEnvSnapshot()
 }
 
 /** densable `K` — home keys `Re` compares to the `j()` snapshot. */
@@ -1054,24 +1054,55 @@ export function filterSeedPath(pathValue: string, reach: string[]): string {
 export function jailSeedGitEnv(
   reach: string[] | undefined,
   env: NodeJS.ProcessEnv = seedGitVn(),
+  workTree?: string,
 ): NodeJS.ProcessEnv {
   if (reach === undefined) return env
-  const pathKeys = Object.keys(env).filter(key =>
-    getPlatform() === 'windows' ? key.toUpperCase() === 'PATH' : key === 'PATH',
-  )
-  const underReach = (path: string) =>
-    path !== '' &&
-    (reach.some(root => seedPathContains(root, path)) ||
-      reach.some(root => seedPathContains(root, seedGitRealpath(path))))
   const isWin = getPlatform() === 'windows'
-  const splitJail = (value: string) =>
-    isWin ? value.split(delimiter) : value.split(/[:\s]+/)
+  const pathKeys = Object.keys(env).filter(key =>
+    isWin ? key.toUpperCase() === 'PATH' : key === 'PATH',
+  )
+  const underReach = (path: string) => {
+    const candidates = [path, resolve(path), seedGitRealpath(path)]
+    if (workTree) {
+      const fromWorkTree = resolve(workTree, path)
+      candidates.push(fromWorkTree, seedGitRealpath(fromWorkTree))
+    }
+    return candidates.some(candidate =>
+      reach.some(root => seedPathContains(root, candidate)),
+    )
+  }
+  const splitJailSegments = (key: string, value: string): string[] => {
+    if (isWin) return value.split(delimiter)
+    if (key === 'LD_PRELOAD') {
+      // glibc ld.so splits LD_PRELOAD on both ':' and whitespace.
+      // Preserve explicit empty colon segments (leading/trailing/::).
+      if (
+        value === '' ||
+        value.startsWith(':') ||
+        value.endsWith(':') ||
+        value.includes('::')
+      ) {
+        return ['']
+      }
+      return value.split(/[:\s]+/)
+    }
+    // Colon-delimited loader vars (LD_LIBRARY_PATH, DYLD_*, LD_AUDIT) and
+    // GIT_EXEC_PATH must NOT split on spaces, otherwise repo paths containing
+    // spaces (e.g. "/tmp/my repo/libexec") would evade containment checks.
+    return value.split(delimiter)
+  }
+  const isUnsafeJailSegment = (seg: string): boolean =>
+    seg === '' || seg.includes('$') || !isAbsolute(seg) || underReach(seg)
   const jailKeySet = new Set(JAIL_PATH_ENV.map(k => k.toUpperCase()))
   const drop = Object.keys(env).filter(key => {
     const matched = isWin
       ? jailKeySet.has(key.toUpperCase())
       : (JAIL_PATH_ENV as readonly string[]).includes(key)
-    return matched && splitJail(env[key] ?? '').some(underReach)
+    if (!matched) return false
+    const value = env[key]
+    if (value === undefined) return false
+    if (underReach(value)) return true
+    return splitJailSegments(key, value).some(isUnsafeJailSegment)
   })
   return {
     ...(drop.length === 0 ? env : omitKeys(env, [...drop])),
@@ -1180,7 +1211,8 @@ export async function runSeedGitHardened(
   const reach =
     opts.reach ??
     (opts.layout?.bound === true ? seedGitReach(cwd, opts.layout) : undefined)
-  const jailed = jailSeedGitEnv(reach)
+  const workTree = opts.layout?.workTree ?? cwd
+  const jailed = jailSeedGitEnv(reach, undefined, workTree)
   const git =
     reach === undefined && seedGitJ() === undefined
       ? gitExe()

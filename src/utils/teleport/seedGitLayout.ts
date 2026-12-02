@@ -34,8 +34,6 @@ import {
 } from './seedGitLinked.js'
 import type { SeedGitRun } from './seedWipInspect.js'
 
-const HARDENED_C = SEED_GIT_HARDENED_C
-
 const HARDENED_ENV: NodeJS.ProcessEnv = {
   GIT_ALLOW_PROTOCOL: 'file:git:http:https:ssh',
   GIT_TERMINAL_PROMPT: '0',
@@ -153,7 +151,7 @@ function makeRun(
   return async (args, env, input) => {
     const result = await execFileNoThrowWithCwd(
       gitExe(),
-      [...HARDENED_C, ...args],
+      [...SEED_GIT_HARDENED_C, ...args],
       {
         cwd,
         abortSignal: signal,
@@ -399,7 +397,7 @@ export async function probeSeedGitLayout(
           },
           reach,
         })
-      : execFileNoThrowWithCwd(gitExe(), [...HARDENED_C, ...args], {
+      : execFileNoThrowWithCwd(gitExe(), [...SEED_GIT_HARDENED_C, ...args], {
           cwd: resolved,
           abortSignal: signal,
           preserveOutputOnError: false,
