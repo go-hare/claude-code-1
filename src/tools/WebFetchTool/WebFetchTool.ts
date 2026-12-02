@@ -704,7 +704,7 @@ export async function formatFetchedWebResult({
     result = `Nothing left to read from offset ${offset}: this page's text is ${content.length} characters long.`
   } else if (
     isPreapproved &&
-    contentType.includes('text/markdown') &&
+    contentType.toLowerCase().includes('text/markdown') &&
     remaining.length < MAX_MARKDOWN_LENGTH
   ) {
     result = remaining

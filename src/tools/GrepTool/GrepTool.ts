@@ -1,4 +1,4 @@
-import { isAbsolute, join, relative } from 'path'
+import { isAbsolute, join, relative, sep } from 'path'
 import { z } from 'zod/v4'
 import {
   buildTool,
@@ -15,14 +15,24 @@ import { getFsImplementation } from 'src/utils/fsOperations.js'
 import { lazySchema } from 'src/utils/lazySchema.js'
 import { expandPath, toRelativePath } from 'src/utils/path.js'
 import { remoteHostForwardRefusal } from 'src/services/tools/remoteToolHost.js'
-import { checkReadPermissionForTool } from 'src/utils/permissions/filesystem.js'
+import {
+  checkReadPermissionForTool,
+  getFileReadIgnorePatterns,
+} from 'src/utils/permissions/filesystem.js'
 import {
   noteApprovedFileToolPath,
   takeApprovedFileToolPath,
 } from 'src/utils/fileToolApprovedOpen.js'
+import { getPlatform } from 'src/utils/platform.js'
 import {
   compileReadDenyRgGlobs,
+  filterReadDeniedPathsChunked,
+  getMacosContainerExclusionGlobs,
+  getMacosContainersDescriptionNote,
+  getRipgrepNoFollowAnyArgs,
+  normalizeLeadingDotSlashGlob,
   openSearchRoot,
+  readDenyPatternsNeedPerResultCheck,
   type SearchRoot,
 } from 'src/utils/searchRootGuard.js'
 import type { PermissionDecision } from 'src/utils/permissions/PermissionResult.js'
@@ -87,11 +97,14 @@ const inputSchema = lazySchema(() =>
     '-i': semanticBoolean(z.boolean().optional()).describe(
       'Case insensitive search (rg -i)',
     ),
+    '-o': semanticBoolean(z.boolean().optional()).describe(
+      'Print only the matched (non-empty) parts of each matching line, one match per output line (rg -o / --only-matching). Requires output_mode: "content", ignored otherwise. Defaults to false.',
+    ),
     type: z
       .string()
       .optional()
       .describe(
-        'File type to search (rg --type). Common types: js, py, rust, go, java, etc. More efficient than include for standard file types.',
+        'File type to search (rg --type). Common types: js, py, rust, go, java, etc. More efficient than glob for standard file types.',
       ),
     head_limit: semanticNumber(z.number().optional()).describe(
       'Limit output to first N lines/entries, equivalent to "| head -N". Works across all output modes: content (limits output lines), files_with_matches (limits file paths), count (limits count entries). Defaults to 250 when unspecified. Pass 0 for unlimited (use sparingly — large result sets waste context).',
@@ -254,7 +267,7 @@ export const GrepTool = buildTool({
   maxResultSizeChars: 20_000,
   strict: true,
   async description() {
-    return getDescription()
+    return getDescription() + getMacosContainersDescriptionNote()
   },
   userFacingName() {
     return 'Search'
@@ -293,7 +306,7 @@ export const GrepTool = buildTool({
     return rulePattern => matchWildcardPattern(rulePattern, pattern)
   },
   async prompt() {
-    return getDescription()
+    return getDescription() + getMacosContainersDescriptionNote()
   },
   renderToolUseMessage,
   renderToolUseErrorMessage,
@@ -455,6 +468,7 @@ export const GrepTool = buildTool({
           context,
           '-n': show_line_numbers = true,
           '-i': case_insensitive = false,
+          '-o': only_matching = false,
           head_limit,
           offset = 0,
           multiline = false,
@@ -465,7 +479,19 @@ export const GrepTool = buildTool({
         const absolutePath = path
           ? expandPath(path, deps.cwd?.())
           : effectiveCwd
-        const args = ['--hidden']
+        const permissionContext = deps.permissions()
+        const approved = takeApprovedFileToolPath(
+          absolutePath,
+          callCtx.toolUseId,
+          'read',
+        )
+        const root = await openSearchRoot(absolutePath, approved)
+
+        const args = [
+          '--hidden',
+          '--no-follow',
+          ...(root ? getRipgrepNoFollowAnyArgs(root) : []),
+        ]
 
         // Exclude VCS directories to avoid noise from version control metadata
         for (const dir of VCS_DIRECTORIES_TO_EXCLUDE) {
@@ -492,21 +518,24 @@ export const GrepTool = buildTool({
           args.push('-c')
         }
 
-        // In content mode, always pass `--null` and `-n` to ripgrep so file paths
-        // end unambiguously at `\0` (avoiding `:`/`-` filename ambiguity when
-        // sorting/relativizing) and line-number prefixes can be stripped when
-        // `show_line_numbers` is false (matching official 2.1.328).
+        // Official 2.1.332 (#67): when `-o` is set in content mode, use `--json`
+        // so submatches carry exact byte offsets (fixing non-UTF-8 line numbers,
+        // multiline trailing empty lines, and empty EOF matches with no newline).
+        const useJsonContent = output_mode === 'content' && only_matching
         if (output_mode === 'content') {
-          args.push('--null', '-n')
+          args.push(useJsonContent ? '--json' : '--null', '-n')
+          if (only_matching) {
+            args.push('-o')
+          }
         }
 
-        // Add context flags (-C/context takes precedence over context_before/context_after)
+        // Official 2.1.332 (#67): `-C: 0` / `context: 0` must NOT suppress `-A` or `-B`.
         if (output_mode === 'content') {
-          if (context !== undefined) {
-            args.push('-C', context.toString())
-          } else if (context_c !== undefined) {
-            args.push('-C', context_c.toString())
-          } else {
+          const effectiveContext = context || (context_c ?? context)
+          if (effectiveContext !== undefined) {
+            args.push('-C', effectiveContext.toString())
+          }
+          if (!effectiveContext) {
             if (context_before !== undefined) {
               args.push('-B', context_before.toString())
             }
@@ -529,33 +558,19 @@ export const GrepTool = buildTool({
           args.push('--type', type)
         }
 
+        const userGlobs: string[] = []
         if (glob) {
-          // Split on commas and spaces, but preserve patterns with braces
-          const globPatterns: string[] = []
-          const rawPatterns = glob.split(/\s+/)
-
-          for (const rawPattern of rawPatterns) {
-            // If pattern contains braces, don't split further
-            if (rawPattern.includes('{') && rawPattern.includes('}')) {
-              globPatterns.push(rawPattern)
-            } else {
-              // Split on commas for patterns without braces
-              globPatterns.push(...rawPattern.split(',').filter(Boolean))
-            }
-          }
-
-          for (const globPattern of globPatterns.filter(Boolean)) {
-            args.push('--glob', globPattern)
+          // Official 2.1.334 (#514): split commas outside braces/brackets (e.g.
+          // `*.{ts,tsx},*.js`) and strip leading `./` relative to search root.
+          for (const rawGlob of splitGrepGlobPatterns(glob)) {
+            const normalizedGlob = root
+              ? normalizeLeadingDotSlashGlob(rawGlob, root)
+              : rawGlob
+            userGlobs.push(normalizedGlob)
+            args.push('--glob', normalizedGlob)
           }
         }
 
-        const permissionContext = deps.permissions()
-        const approved = takeApprovedFileToolPath(
-          absolutePath,
-          callCtx.toolUseId,
-          'read',
-        )
-        const root = await openSearchRoot(absolutePath, approved)
         let results: string[] = []
         if (root) {
           let boundTaskOutput:
@@ -563,6 +578,8 @@ export const GrepTool = buildTool({
             | undefined
           try {
             await root.recheckBeforeSpawn()
+            const readDenyPatterns =
+              getFileReadIgnorePatterns(permissionContext)
             for (const denyGlob of compileReadDenyRgGlobs(
               permissionContext,
               root,
@@ -574,6 +591,21 @@ export const GrepTool = buildTool({
               absolutePath,
             )) {
               args.push('--glob', exclusion)
+            }
+
+            // Official 2.1.333 (#331): skip ~/Library/Containers and
+            // ~/Library/Group Containers on macOS when searching from above them,
+            // unless the user's glob explicitly names Containers.
+            const globBase =
+              root.relativeOutput || root.spawnCwd === root.canonical
+                ? root.canonical
+                : root.spawnCwd
+            for (const containerExcl of getMacosContainerExclusionGlobs(
+              root.canonical,
+              globBase,
+              userGlobs,
+            )) {
+              args.push('--glob', containerExcl)
             }
 
             const taskOutputCandidate = isTaskOutputFilePath(absolutePath)
@@ -608,10 +640,57 @@ export const GrepTool = buildTool({
               }
               throw err
             })
+
+            if (useJsonContent) {
+              const hasContextBreaks = [
+                context,
+                context_c,
+                context_before,
+                context_after,
+              ].some(v => typeof v === 'number' && v > 0)
+              results = parseGrepJsonContentLines(results, {
+                contextBreaks: hasContextBreaks,
+                onlyMatching: true,
+                includeFilename: root.isDirectory,
+              })
+            }
+
             if (root.relativeOutput) {
               results = results.map(line =>
                 absolutizeRipgrepLine(line, root, output_mode),
               )
+            }
+
+            // Official 2.1.333 (#268): chunked async Read-deny post-filter so
+            // large match sets with Read deny rules never freeze the event loop.
+            if (readDenyPatterns.size > 0 && root.isDirectory) {
+              const checkAll =
+                root.judgeEveryResult === true ||
+                readDenyPatternsNeedPerResultCheck(readDenyPatterns, root)
+              const linePaths = new Map<string, string>()
+              const uniquePaths = new Set<string>()
+              for (const line of results) {
+                const extracted = extractPathFromGrepResultLine(
+                  line,
+                  output_mode,
+                )
+                if (extracted !== null) {
+                  linePaths.set(line, extracted)
+                  uniquePaths.add(extracted)
+                }
+              }
+              const deniedSet = await filterReadDeniedPathsChunked(
+                Array.from(uniquePaths),
+                permissionContext,
+                checkAll,
+                callCtx.signal,
+              )
+              if (deniedSet.size > 0) {
+                results = results.filter(line => {
+                  const p = linePaths.get(line)
+                  return p === undefined || !deniedSet.has(p)
+                })
+              }
             }
           } finally {
             await boundTaskOutput?.close()
@@ -1014,4 +1093,206 @@ export function sortGrepCountLines(lines: readonly string[]): string[] {
     })
     .sort(compareGrepFileGroups)
     .flatMap(entry => entry.lines)
+}
+
+/**
+ * Official 2.1.334 `Drs` (#514): split a Grep `glob` parameter on whitespace
+ * and on depth-0 commas outside `{...}` braces and `[...]` character classes
+ * (so `*.{ts,tsx},*.js` splits into `['*.{ts,tsx}', '*.js']`).
+ */
+export function splitGrepGlobPatterns(
+  glob: string,
+  isWindows = getPlatform() === 'windows',
+): string[] {
+  const out: string[] = []
+  const tokens = glob.split(/\s+/)
+  const tokenRe = isWindows
+    ? /\\,|\[[!^]?\]?[^\]]*\]|[{},]/g
+    : /\\.|\[[!^]?\]?[^\]]*\]|[{},]/g
+  for (const token of tokens) {
+    if (token.includes('{') && token.includes('}')) {
+      let depth = 0
+      let start = 0
+      for (const m of token.matchAll(tokenRe)) {
+        const ch = m[0]
+        const idx = m.index ?? 0
+        if (ch === '{') {
+          depth++
+        } else if (ch === '}') {
+          depth = Math.max(0, depth - 1)
+        } else if (ch === ',' && depth === 0) {
+          out.push(token.slice(start, idx))
+          start = idx + 1
+        }
+      }
+      out.push(token.slice(start))
+    } else {
+      out.push(...token.split(',').filter(Boolean))
+    }
+  }
+  return out.filter(Boolean)
+}
+
+function extractPathFromGrepResultLine(
+  line: string,
+  outputMode: 'content' | 'files_with_matches' | 'count',
+): string | null {
+  let rawPath: string
+  if (outputMode === 'content') {
+    const nulIdx = line.indexOf('\0')
+    if (nulIdx < 0) return null
+    rawPath = line.substring(0, nulIdx)
+  } else if (outputMode === 'count') {
+    const colonIdx = line.lastIndexOf(':')
+    rawPath = colonIdx > 0 ? line.substring(0, colonIdx) : line
+  } else {
+    rawPath = line
+  }
+  return sep === '\\' ? rawPath.replaceAll('/', '\\') : rawPath
+}
+
+const MAX_GREP_LINE_CHARS = 500
+
+type RgJsonTextOrBytes = { text?: string; bytes?: string }
+type RgJsonSubmatch = {
+  match?: RgJsonTextOrBytes
+  start?: number
+  end?: number
+}
+type RgJsonEvent = {
+  type?: string
+  data?: {
+    path?: RgJsonTextOrBytes
+    lines?: RgJsonTextOrBytes
+    line_number?: number | null
+    submatches?: RgJsonSubmatch[]
+    binary_offset?: number | null
+  }
+}
+
+function decodeRgTextOrBytes(val: RgJsonTextOrBytes | undefined): string {
+  if (val?.text !== undefined) return val.text
+  if (val?.bytes !== undefined) {
+    return Buffer.from(val.bytes, 'base64').toString('utf8')
+  }
+  return ''
+}
+
+function stripSingleTrailing(str: string, suffix: string): string {
+  return str.endsWith(suffix) ? str.slice(0, -suffix.length) : str
+}
+
+function omitLongGrepLine(line: string, kind: 'match' | 'context'): string {
+  return line.length > MAX_GREP_LINE_CHARS
+    ? `[Omitted long ${kind === 'match' ? 'matching' : 'context'} line]`
+    : line
+}
+
+/**
+ * Official 2.1.332 `qrs` + `hje` (#67): parse `rg --json` events into
+ * `\0`-delimited content lines, preserving:
+ * - empty matches at EOF with no trailing newline (`""` -> 1 output line)
+ * - multiline `-o` matches without spurious blank lines (single trailing `\n` strip)
+ * - exact byte-offset line numbering in non-UTF-8 files (`lines.bytes` base64)
+ */
+export function parseGrepJsonContentLines(
+  jsonLines: readonly string[],
+  opts: {
+    contextBreaks: boolean
+    onlyMatching: boolean
+    includeFilename?: boolean
+  },
+): string[] {
+  const { contextBreaks, onlyMatching, includeFilename = true } = opts
+  const out: string[] = []
+  let currentPath: string | null = null
+  let lastLineNumber = -1
+  let fileStartIdx = 0
+
+  for (const raw of jsonLines) {
+    if (!raw.startsWith('{')) continue
+    let evt: RgJsonEvent
+    try {
+      evt = JSON.parse(raw) as RgJsonEvent
+    } catch {
+      continue
+    }
+    if (evt.type === 'begin') {
+      currentPath = decodeRgTextOrBytes(evt.data?.path)
+      lastLineNumber = -1
+      fileStartIdx = out.length
+      continue
+    }
+    if (evt.type === 'end') {
+      if (
+        typeof evt.data?.binary_offset === 'number' &&
+        out.length > fileStartIdx
+      ) {
+        const prefix = includeFilename && currentPath ? `${currentPath}\0` : ''
+        out.push(
+          `${prefix}binary file matches (found "\\0" byte around offset ${evt.data.binary_offset})`,
+        )
+      }
+      currentPath = null
+      continue
+    }
+    if (evt.type !== 'match' && evt.type !== 'context') continue
+
+    const data = evt.data ?? {}
+    const filePath = decodeRgTextOrBytes(data.path) || currentPath || ''
+    const prefix = includeFilename && filePath !== '' ? `${filePath}\0` : ''
+    const lineNumber = data.line_number ?? 0
+    const linesText = decodeRgTextOrBytes(data.lines).replace(/\r?\n$/, '')
+
+    if (contextBreaks && out.length > 0 && lineNumber > lastLineNumber + 1) {
+      out.push('--')
+    }
+
+    if (evt.type === 'match' && onlyMatching && data.submatches?.length) {
+      const rawLineBytes =
+        data.lines?.bytes === undefined
+          ? Buffer.from(linesText)
+          : Buffer.from(data.lines.bytes, 'base64')
+      let curLine = lineNumber
+      let nextNl = rawLineBytes.indexOf(10)
+      for (const sub of data.submatches) {
+        const subStart = sub.start ?? 0
+        while (nextNl >= 0 && nextNl < subStart) {
+          curLine++
+          nextNl = rawLineBytes.indexOf(10, nextNl + 1)
+        }
+        const matchStr = stripSingleTrailing(
+          decodeRgTextOrBytes(sub.match),
+          '\n',
+        )
+        const parts = matchStr.split('\n')
+        for (let idx = 0; idx < parts.length; idx++) {
+          const cleaned = stripSingleTrailing(parts[idx]!, '\r')
+          out.push(
+            `${prefix}${curLine + idx}:${omitLongGrepLine(cleaned, 'match')}`,
+          )
+        }
+      }
+      let extraLines = 0
+      for (let i = 0; i < linesText.length; i++) {
+        if (linesText.charCodeAt(i) === 10) extraLines++
+      }
+      lastLineNumber = lineNumber + extraLines
+      continue
+    }
+
+    const kind = evt.type === 'match' ? 'match' : 'context'
+    const sepChar = kind === 'match' ? ':' : '-'
+    const splitLines = linesText
+      .split('\n')
+      .map(l => stripSingleTrailing(l, '\r'))
+    for (let idx = 0; idx < splitLines.length; idx++) {
+      out.push(
+        `${prefix}${lineNumber + idx}${sepChar}${omitLongGrepLine(splitLines[idx]!, kind)}`,
+      )
+    }
+    lastLineNumber = lineNumber + splitLines.length - 1
+  }
+
+  return out
 }

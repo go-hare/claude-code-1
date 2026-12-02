@@ -64,6 +64,7 @@ import {
   initialize,
   refreshConfig,
   reset,
+  scrubAfterCommand,
 } from './adapter/lifecycle.js'
 import {
   resolveSandboxFilesystemDisabled,
@@ -159,6 +160,78 @@ export function isSandboxFencingOutsideReads(): boolean {
 // Export interface and implementation
 // ============================================================================
 
+/**
+ * Official 2.1.333 #302 (`bvn`, `Tvn`, `uvn`): classify macOS `sandbox-exec`
+ * startup refusal messages — in particular `sandbox_apply: Operation not permitted`,
+ * which indicates Claude Code is already running inside another macOS sandbox.
+ */
+const MACOS_SANDBOX_EXEC_REFUSAL_RE =
+  /^(?:sandbox-exec: (?<refused>data object length \d+ exceeds maximum \(\d+\)|profile too large|Error reading string|(?<nested>sandbox_apply: Operation not permitted)|(?<vague>profile compilation failed|sandbox_apply: Invalid argument))|(?<aborted>Assertion failed: \(diff <= INSTR_JUMP_\w+\)))/m
+
+export type MacOsSandboxApplyFailure = {
+  cause:
+    | 'already_in_a_sandbox'
+    | 'one_path_too_long'
+    | 'lists_too_long'
+    | 'lists_probably_too_long'
+  macosSaid: string
+}
+
+export function classifyMacOsSandboxApplyFailure(
+  stderr: string,
+  profileBytes = 0,
+): MacOsSandboxApplyFailure | undefined {
+  const match = MACOS_SANDBOX_EXEC_REFUSAL_RE.exec(stderr)
+  const macosSaid = match?.groups?.refused ?? match?.groups?.aborted
+  if (macosSaid === undefined) return undefined
+  if (match?.groups?.nested !== undefined) {
+    return { cause: 'already_in_a_sandbox', macosSaid }
+  }
+  if (macosSaid === 'Error reading string') {
+    return { cause: 'one_path_too_long', macosSaid }
+  }
+  if (match?.groups?.vague === undefined) {
+    return { cause: 'lists_too_long', macosSaid }
+  }
+  return profileBytes > 65_536
+    ? { cause: 'lists_probably_too_long', macosSaid }
+    : undefined
+}
+
+export function formatMacOsSandboxApplyFailureMessage(
+  failure: MacOsSandboxApplyFailure,
+  denyPathCount = 0,
+): string {
+  const prefix = `sandbox-exec: ${failure.macosSaid}. The command did not run:`
+  if (failure.cause === 'already_in_a_sandbox') {
+    return `${prefix} macOS refused to start Claude Code's sandbox, most likely because Claude Code already runs inside another macOS sandbox, such as one from an organization's launcher. Sandboxed commands will keep failing until this is fixed, so tell the user. If either sandbox comes from the user's organization, their administrator may have to decide which one stays. If neither does, the user can start Claude Code outside the other sandbox, or review Claude Code's own with /sandbox. Changing the sandbox's settings is their step, not Claude's.`
+  }
+  if (failure.cause === 'one_path_too_long') {
+    return `${prefix} one path in the sandbox configuration is too long for macOS. Sandboxed commands will keep failing until this is fixed, so tell the user.`
+  }
+  return `${prefix} the sandbox's lists of paths are ${failure.cause === 'lists_probably_too_long' ? 'probably ' : ''}too long for macOS, which limits their total size. Sandboxed commands will keep failing until this is fixed, so tell the user. The sandbox denies ${denyPathCount} paths.`
+}
+
+function annotateStderrWithSandboxFailures(
+  command: string,
+  stderr: string,
+): string {
+  const annotated = BaseSandboxManager.annotateStderrWithSandboxFailures(
+    command,
+    stderr,
+  )
+  if (getPlatform() === 'macos' || stderr.includes('sandbox-exec:')) {
+    const failure = classifyMacOsSandboxApplyFailure(stderr)
+    if (failure?.cause === 'already_in_a_sandbox') {
+      const note = formatMacOsSandboxApplyFailureMessage(failure)
+      if (!annotated.includes(note)) {
+        return annotated ? `${annotated.trimEnd()}\n\n${note}` : note
+      }
+    }
+  }
+  return annotated
+}
+
 export interface ISandboxManager {
   initialize(sandboxAskCallback?: SandboxAskCallback): Promise<void>
   isSupportedPlatform(): boolean
@@ -211,7 +284,11 @@ export interface ISandboxManager {
     cwd?: string,
     wrapOptions?: { keepsSandboxOn?: boolean },
   ): Promise<{ argv: string[]; env: NodeJS.ProcessEnv }>
-  cleanupAfterCommand(): void
+  cleanupAfterCommand(options?: {
+    skipsScrubs?: boolean
+    wroteOnlyItsOwnScratch?: boolean
+  }): void
+  scrubAfterCommand(): void
   getSandboxViolationStore(): SandboxViolationStore
   annotateStderrWithSandboxFailures(command: string, stderr: string): string
   getLinuxGlobPatternWarnings(): string[]
@@ -301,9 +378,9 @@ export const SandboxManager: ISandboxManager = {
   getLinuxSocksSocketPath: BaseSandboxManager.getLinuxSocksSocketPath,
   waitForNetworkInitialization: BaseSandboxManager.waitForNetworkInitialization,
   getSandboxViolationStore: BaseSandboxManager.getSandboxViolationStore,
-  annotateStderrWithSandboxFailures:
-    BaseSandboxManager.annotateStderrWithSandboxFailures,
+  annotateStderrWithSandboxFailures,
   cleanupAfterCommand,
+  scrubAfterCommand,
 }
 
 // ============================================================================

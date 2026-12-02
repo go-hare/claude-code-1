@@ -1,11 +1,218 @@
+import { lstat } from 'fs/promises'
+import { availableParallelism } from 'os'
 import { basename, dirname, isAbsolute, join, sep } from 'path'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import type { ToolPermissionContext } from '../Tool.js'
 import { isEnvTruthy } from './envUtils.js'
 import { takeApprovedFileToolPath } from './fileToolApprovedOpen.js'
-import { compileReadDenyRgGlobs, openSearchRoot } from './searchRootGuard.js'
+import { isUncOrNtObjectPath } from './path.js'
 import { getPlatform } from './platform.js'
 import { getGlobExclusionsForPluginCache } from './plugins/orphanedPluginFilter.js'
-import { ripGrep } from './ripgrep.js'
+import {
+  getGlobTimeoutMs,
+  RIPGREP_MAX_BUFFER_SIZE,
+  ripGrep,
+  RipgrepTimeoutError,
+} from './ripgrep.js'
+import {
+  compileReadDenyRgGlobs,
+  getMacosContainerExclusionGlobs,
+  getRipgrepNoFollowAnyArgs,
+  normalizeLeadingDotSlashGlob,
+  openSearchRoot,
+  type SearchRoot,
+} from './searchRootGuard.js'
+
+const GLOB_PARALLEL_STAT_BUFFER_SLACK = 131_072
+const GLOB_PARALLEL_STAT_BATCH_SIZE = 1024
+const GLOB_PARALLEL_MIN_CONCURRENCY = 4
+
+export const GLOB_TIMED_OUT_NOTICE =
+  'The search stopped before it finished, most likely at its time limit, so these results are incomplete: more matches may exist. Search a more specific path or pattern.'
+
+/**
+ * Official 2.1.332 `ojn` (#92): compute parallel stat worker count from CPU
+ * parallelism and optional `UV_THREADPOOL_SIZE` / `GOMAXPROCS` caps.
+ * 6 CPUs -> 6 - ceil(6/4) = 4 >= GLOB_PARALLEL_MIN_CONCURRENCY (4);
+ * 5 CPUs -> 5 - ceil(5/4) = 3 < 4.
+ */
+export function computeGlobWorkerConcurrency(
+  cpuCount = availableParallelism(),
+  envCaps: readonly (string | undefined)[] = [
+    process.env.UV_THREADPOOL_SIZE,
+    process.env.GOMAXPROCS,
+  ],
+): number {
+  const effective = Math.min(
+    cpuCount,
+    ...envCaps.map(v => Number(v) || Infinity),
+  )
+  return Math.max(1, effective - Math.ceil(effective / 4))
+}
+
+/**
+ * Official 2.1.332 `ejn` (#92): enable parallel folder walk + parallel mtime
+ * sorting on Windows machines with 6+ CPUs (concurrency >= 4) when searching a
+ * local drive folder.
+ */
+export function shouldUseParallelWindowsGlobWalk(
+  root: Pick<SearchRoot, 'isDirectory' | 'lexical' | 'canonical'>,
+  concurrency = computeGlobWorkerConcurrency(),
+  platform = getPlatform(),
+): boolean {
+  if (platform !== 'windows') return false
+  if (!root.isDirectory || concurrency < GLOB_PARALLEL_MIN_CONCURRENCY) {
+    return false
+  }
+  if (
+    isUncOrNtObjectPath(root.lexical) ||
+    isUncOrNtObjectPath(root.canonical)
+  ) {
+    return false
+  }
+  if (!/^[A-Za-z]:/.test(root.canonical)) {
+    return false
+  }
+  try {
+    if (
+      getFeatureValue_CACHED_MAY_BE_STALE('tengu_calm_jellyfish', true) ===
+      false
+    ) {
+      return false
+    }
+  } catch {
+    // GrowthBook optional
+  }
+  return true
+}
+
+function hitRipgrepOutputBufferCeiling(lines: readonly string[]): boolean {
+  let bytes = 0
+  for (const line of lines) {
+    bytes += Buffer.byteLength(line) + 1
+  }
+  return bytes >= RIPGREP_MAX_BUFFER_SIZE - GLOB_PARALLEL_STAT_BUFFER_SLACK
+}
+
+function makeWalkOrderKey(p: string): string {
+  return p.toUpperCase().replaceAll('\\', '\0').replaceAll('/', '\0')
+}
+
+async function isNonSymlinkAncestorDir(
+  dirPath: string,
+  rootPath: string,
+  cache: Map<string, Promise<boolean>>,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (dirPath.length <= rootPath.length) return true
+  const existing = cache.get(dirPath)
+  if (existing !== undefined) return existing
+  const pending = isNonSymlinkAncestorDir(
+    dirname(dirPath),
+    rootPath,
+    cache,
+    signal,
+  ).then(async parentOk => {
+    if (!parentOk || signal.aborted) return false
+    try {
+      const st = await lstat(dirPath)
+      return st.isDirectory() && !st.isSymbolicLink()
+    } catch {
+      return false
+    }
+  })
+  cache.set(dirPath, pending)
+  return pending
+}
+
+/**
+ * Official 2.1.332 `djn` (#92): stat discovered files in parallel batches and
+ * sort by `mtimeNs` ascending (oldest first, matching `rg --sort=modified`),
+ * returning partial sorted results with `ranOutOfTime: true` if the time
+ * budget expires.
+ */
+export async function sortPathsByMtimeParallel(
+  paths: readonly string[],
+  rootPath: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+  concurrency = computeGlobWorkerConcurrency(),
+): Promise<{ paths: string[]; ranOutOfTime: boolean }> {
+  if (signal.aborted) {
+    throw signal.reason ?? new Error('The operation was aborted')
+  }
+  if (paths.length < 2) {
+    return { paths: [...paths], ranOutOfTime: false }
+  }
+  const entries: Array<{
+    path: string
+    walkKey: string
+    modified: bigint | null
+  }> = paths
+    .map(p => ({ path: p, walkKey: makeWalkOrderKey(p), modified: null }))
+    .sort((a, b) =>
+      a.walkKey < b.walkKey ? -1 : a.walkKey > b.walkKey ? 1 : 0,
+    )
+
+  const deadline = Date.now() + Math.max(1, timeoutMs)
+  let ranOutOfTime = false
+  const dirCache = new Map<string, Promise<boolean>>()
+
+  for (
+    let batchStart = 0;
+    batchStart < entries.length;
+    batchStart += GLOB_PARALLEL_STAT_BATCH_SIZE
+  ) {
+    if (signal.aborted) {
+      throw signal.reason ?? new Error('The operation was aborted')
+    }
+    if (Date.now() >= deadline) {
+      ranOutOfTime = true
+      break
+    }
+    const batchEnd = Math.min(
+      batchStart + GLOB_PARALLEL_STAT_BATCH_SIZE,
+      entries.length,
+    )
+    let nextIdx = batchStart
+    const workerCount = Math.max(1, concurrency)
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (nextIdx < batchEnd) {
+          if (signal.aborted) return
+          if (Date.now() >= deadline) {
+            ranOutOfTime = true
+            return
+          }
+          const item = entries[nextIdx++]!
+          try {
+            const parentOk = await isNonSymlinkAncestorDir(
+              dirname(item.path),
+              rootPath,
+              dirCache,
+              signal,
+            )
+            if (parentOk && !signal.aborted) {
+              const st = await lstat(item.path, { bigint: true })
+              item.modified = st.mtimeNs
+            }
+          } catch {
+            // Unstat'd files stay modified: null and sort last
+          }
+        }
+      }),
+    )
+    if (ranOutOfTime) break
+  }
+
+  entries.sort((a, b) => {
+    if (a.modified === b.modified) return 0
+    if (a.modified === null) return 1
+    if (b.modified === null) return -1
+    return a.modified < b.modified ? -1 : 1
+  })
+  return { paths: entries.map(e => e.path), ranOutOfTime }
+}
 
 /**
  * Extracts the static base directory from a glob pattern.
@@ -67,7 +274,7 @@ export async function glob(
   { limit, offset }: { limit: number; offset: number },
   abortSignal: AbortSignal,
   toolPermissionContext: ToolPermissionContext,
-): Promise<{ files: string[]; truncated: boolean }> {
+): Promise<{ files: string[]; truncated: boolean; timedOut?: boolean }> {
   let searchDir = cwd
   let searchPattern = filePattern
 
@@ -81,47 +288,113 @@ export async function glob(
     }
   }
 
+  const approved = takeApprovedFileToolPath(searchDir)
+  const root = await openSearchRoot(searchDir, approved)
+  if (!root) return { files: [], truncated: false }
+
+  // Official 2.1.334 (#514): strip leading `./` from relative glob patterns.
+  const normalizedPattern = normalizeLeadingDotSlashGlob(searchPattern, root)
+
   // Use ripgrep for better memory performance
   // --files: list files instead of searching content
   // --glob: filter by pattern
-  // --sort=modified: sort by modification time (oldest first)
   // --no-ignore: don't respect .gitignore (default true, set CLAUDE_CODE_GLOB_NO_IGNORE=false to respect .gitignore)
   // --hidden: include hidden files (default true, set CLAUDE_CODE_GLOB_HIDDEN=false to exclude)
   // Note: use || instead of ?? to treat empty string as unset (defaulting to true)
   const noIgnore = isEnvTruthy(process.env.CLAUDE_CODE_GLOB_NO_IGNORE || 'true')
   const hidden = isEnvTruthy(process.env.CLAUDE_CODE_GLOB_HIDDEN || 'true')
-  const args = [
+  const baseArgs = [
     '--files',
     '--glob',
-    searchPattern,
-    '--sort=modified',
+    normalizedPattern,
     ...(noIgnore ? ['--no-ignore'] : []),
     ...(hidden ? ['--hidden'] : []),
+    ...getRipgrepNoFollowAnyArgs(root),
   ]
 
-  const approved = takeApprovedFileToolPath(searchDir)
-  const root = await openSearchRoot(searchDir, approved)
-  if (!root) return { files: [], truncated: false }
-
   let absolutePaths: string[]
+  let timedOut = false
   try {
     await root.recheckBeforeSpawn()
     for (const pattern of compileReadDenyRgGlobs(toolPermissionContext, root)) {
-      args.push('--glob', pattern)
+      baseArgs.push('--glob', pattern)
     }
 
     for (const exclusion of await getGlobExclusionsForPluginCache(searchDir)) {
-      args.push('--glob', exclusion)
+      baseArgs.push('--glob', exclusion)
     }
 
-    const allPaths = await ripGrep(args, root.target, abortSignal, {
-      rejectOnInputError: true,
-      cwd: root.spawnCwd,
-    })
+    // Official 2.1.333 (#331): skip ~/Library/Containers and ~/Library/Group Containers
+    // on macOS when searching from an ancestor folder, unless pattern names Containers.
+    const globBase =
+      root.relativeOutput || root.spawnCwd === root.canonical
+        ? root.canonical
+        : root.spawnCwd
+    for (const containerExcl of getMacosContainerExclusionGlobs(
+      root.canonical,
+      globBase,
+      [normalizedPattern],
+    )) {
+      baseArgs.push('--glob', containerExcl)
+    }
 
-    absolutePaths = allPaths.map(p =>
+    const sortedArgs = [...baseArgs, '--sort=modified']
+    let useParallelWalk = shouldUseParallelWindowsGlobWalk(root)
+    const startedAt = Date.now()
+
+    const runRg = async (
+      rgArgs: string[],
+    ): Promise<{ lines: string[]; timedOut: boolean }> => {
+      try {
+        const lines = await ripGrep(rgArgs, root.target, abortSignal, {
+          rejectOnInputError: true,
+          cwd: root.spawnCwd,
+        })
+        return { lines, timedOut: false }
+      } catch (err) {
+        // Official 2.1.332 (#92): when search stops at its time limit, list
+        // whatever files were found so far instead of failing with no output.
+        if (
+          err instanceof RipgrepTimeoutError &&
+          err.partialResults.length > 0
+        ) {
+          return { lines: err.partialResults, timedOut: true }
+        }
+        throw err
+      }
+    }
+
+    let rgResult = await runRg(useParallelWalk ? baseArgs : sortedArgs)
+    if (
+      useParallelWalk &&
+      !rgResult.timedOut &&
+      !abortSignal.aborted &&
+      hitRipgrepOutputBufferCeiling(rgResult.lines)
+    ) {
+      useParallelWalk = false
+      rgResult = await runRg(sortedArgs)
+    }
+    timedOut = rgResult.timedOut
+
+    absolutePaths = rgResult.lines.map(p =>
       isAbsolute(p) ? p : join(root.canonical, p),
     )
+
+    if (useParallelWalk) {
+      const timeoutMs = getGlobTimeoutMs()
+      const remainingMs = Math.max(
+        startedAt + timeoutMs - Date.now(),
+        timeoutMs / 4,
+      )
+      const sorted = await sortPathsByMtimeParallel(
+        absolutePaths,
+        root.lexical,
+        remainingMs,
+        abortSignal,
+      )
+      absolutePaths = sorted.paths
+      if (sorted.ranOutOfTime) timedOut = true
+    }
   } finally {
     await root.close()
   }
@@ -129,5 +402,5 @@ export async function glob(
   const truncated = absolutePaths.length > offset + limit
   const files = absolutePaths.slice(offset, offset + limit)
 
-  return { files, truncated }
+  return { files, truncated, ...(timedOut ? { timedOut: true } : {}) }
 }

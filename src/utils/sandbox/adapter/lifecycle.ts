@@ -417,13 +417,14 @@ export async function reset(): Promise<void> {
   return BaseSandboxManager.reset()
 }
 
-export function cleanupAfterCommand(): void {
-  BaseSandboxManager.cleanupAfterCommand()
+export function scrubAfterCommand(options?: {
+  wroteOnlyItsOwnScratch?: boolean
+}): void {
   scrubBareGitRepoFiles()
-  // Official 2.1.326 #23: remove 0-byte Linux placeholders (e.g. .git/config.lock)
-  cleanupLinuxSandboxPlaceholderFiles()
-  // Official 2.1.326 #301: set aside unexpected entries planted in .git/
-  quarantineUnexpectedGitDirEntries()
+  if (!options?.wroteOnlyItsOwnScratch) {
+    // Official 2.1.326 #301: set aside unexpected entries planted in .git/
+    quarantineUnexpectedGitDirEntries()
+  }
   // densable LZ — spare settings.json symlink hops outside write roots
   scrubSymlinkedDenyPaths({
     getConfig: () => BaseSandboxManager.getConfig?.(),
@@ -432,6 +433,20 @@ export function cleanupAfterCommand(): void {
       recordWrapWriteRoots(cfg)
     },
   })
+}
+
+export function cleanupAfterCommand(options?: {
+  skipsScrubs?: boolean
+  wroteOnlyItsOwnScratch?: boolean
+}): void {
+  BaseSandboxManager.cleanupAfterCommand()
+  // Official 2.1.326 #23: remove 0-byte Linux placeholders (e.g. .git/config.lock)
+  cleanupLinuxSandboxPlaceholderFiles()
+  if (!options?.skipsScrubs) {
+    scrubAfterCommand({
+      wroteOnlyItsOwnScratch: options?.wroteOnlyItsOwnScratch,
+    })
+  }
 }
 
 /**

@@ -15,6 +15,7 @@ import type {
   NotebookOutputImage,
 } from '../types/notebook.js'
 import { getFsImplementation } from './fsOperations.js'
+import { detectImageFormatFromBase64Strict } from './imageResizer.js'
 import { expandPath } from './path.js'
 import { jsonParse } from './slowOperations.js'
 
@@ -43,17 +44,14 @@ function processOutputText(text: string | string[] | undefined): string {
 function extractImage(
   data: Record<string, unknown>,
 ): NotebookOutputImage | undefined {
-  if (typeof data['image/png'] === 'string') {
-    return {
-      image_data: data['image/png'].replace(/\s/g, ''),
-      media_type: 'image/png',
-    }
-  }
-  if (typeof data['image/jpeg'] === 'string') {
-    return {
-      image_data: data['image/jpeg'].replace(/\s/g, ''),
-      media_type: 'image/jpeg',
-    }
+  for (const key of ['image/png', 'image/jpeg']) {
+    const raw = data[key]
+    if (typeof raw !== 'string') continue
+    const cleaned = raw.replace(/\s/g, '')
+    const mediaType = detectImageFormatFromBase64Strict(cleaned)
+    return mediaType === null
+      ? undefined
+      : { image_data: cleaned, media_type: mediaType }
   }
   return undefined
 }

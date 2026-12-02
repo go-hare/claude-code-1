@@ -179,6 +179,26 @@ export const getMinDebugLogLevel = memoizePerHost((): DebugLogLevel => {
   return 'debug'
 })
 
+/**
+ * Gold 334 `FJa` (`debugLogTakesLevel`): returns true when `level` meets or
+ * exceeds the configured minimum debug log level.
+ */
+export function debugLogTakesLevel(level: DebugLogLevel): boolean {
+  return LEVEL_ORDER[level] >= LEVEL_ORDER[getMinDebugLogLevel()]
+}
+
+/**
+ * Gold 334 `wfn` (`mayWriteDebugLog`): returns true when debug logging at
+ * `level` is currently enabled and would actually be written (used by
+ * `LSPClient` stderr flood throttling, #27).
+ */
+export function mayWriteDebugLog(level: DebugLogLevel = 'debug'): boolean {
+  return (
+    debugLogTakesLevel(level) &&
+    (process.env.USER_TYPE === 'ant' || isDebugMode())
+  )
+}
+
 const isDebugModeEnvOrArgv = memoizePerHost((): boolean => {
   return (
     isEnvTruthy(process.env.DEBUG) ||

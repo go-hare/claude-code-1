@@ -1389,9 +1389,42 @@ export const evaluateToolPermission: CanUseToolFn = async (
             }
           }
         }
-        // densable: unavailable always denies — except #1730 (`server_call_unavailable_input_too_long`
-        // / `context_too_large`) when no `autoMode` deny rules exist and an interactive terminal can ask.
+        // Gold 334 #112 (`chunk-gd6s5pqh.js @3835494`): in Desktop app's Code
+        // tab and VS Code, plan mode entered from Manual ('default') or Accept
+        // edits ('acceptEdits') asks for approval instead of refusing when no
+        // auto mode safety check can judge a command.
         if (classifierResult.unavailable) {
+          const { shouldPlanModeAskWithoutAutoVerdict } =
+            // eslint-disable-next-line @typescript-eslint/no-require-imports
+            require('./permissionSetup.js') as typeof import('./permissionSetup.js')
+          const hasSdkUrl = process.argv.some(
+            arg => arg === '--sdk-url' || arg.startsWith('--sdk-url='),
+          )
+          if (
+            shouldPlanModeAskWithoutAutoVerdict({
+              effectiveMode: effectiveModeForAuto,
+              prePlanMode: layeredPermissionContext.prePlanMode,
+              shouldAvoidPermissionPrompts:
+                layeredPermissionContext.shouldAvoidPermissionPrompts === true,
+              isSubagent: context.agentId !== undefined,
+              forRemoteExecution: context.forRemoteExecution === true,
+              classifierOnly: classifierOnly !== undefined,
+              hasSdkUrl,
+            })
+          ) {
+            logEvent('tengu_auto_mode_fallback_to_ask', {
+              reason:
+                'no_classifier_for_call' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              toolName: sanitizeToolNameForAnalytics(tool.name),
+            })
+            return {
+              ...result,
+              personOnly: true,
+              hooksMayRefuse: true,
+              hooksMayAllow: false,
+              planAskWithoutVerdict: true,
+            }
+          }
           const isInputTooLong =
             classifierResult.errorKind ===
               SERVER_CALL_UNAVAILABLE_INPUT_TOO_LONG ||

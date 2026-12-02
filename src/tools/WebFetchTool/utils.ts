@@ -10,6 +10,7 @@ import { isEnvTruthy } from 'src/utils/envUtils.js'
 import { getSmallFastModel } from 'src/utils/model/model.js'
 import {
   AbortError,
+  errorMessage,
   TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
 } from 'src/utils/errors.js'
 import { getWebFetchUserAgent } from 'src/utils/http.js'
@@ -39,6 +40,37 @@ class EgressBlockedError extends Error {
     )
     this.name = 'EgressBlockedError'
   }
+}
+
+/**
+ * Official 2.1.334 (#505): Axios wraps Node's multi-address connect failures
+ * (Happy Eyeballs `AggregateError` with an empty `.message`), which previously
+ * produced an empty `WebFetchRequestError` and surfaced as "Command failed with
+ * no output". Unwrap `cause` (or direct `errors`) and fall back to `code` or
+ * `'Connection failed'`.
+ */
+export function formatWebFetchAxiosErrorMessage(error: {
+  message?: string
+  cause?: unknown
+  errors?: unknown
+  code?: string
+}): string {
+  const aggregateErrors =
+    error.cause instanceof AggregateError
+      ? error.cause.errors
+      : error instanceof AggregateError
+        ? error.errors
+        : Array.isArray(error.errors)
+          ? error.errors
+          : undefined
+  return (
+    error.message ||
+    (aggregateErrors
+      ? aggregateErrors.map(errorMessage).filter(Boolean).join('; ')
+      : '') ||
+    error.code ||
+    'Connection failed'
+  )
 }
 
 export class WebFetchRequestError extends Error {
@@ -608,11 +640,12 @@ export async function getWithPermittedRedirects(
     }
 
     if (axios.isAxiosError(error) && !axios.isCancel(error)) {
+      const detail = formatWebFetchAxiosErrorMessage(error)
       const isCloudSession = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
       const message =
         error.code === 'ENOTFOUND' && isCloudSession
-          ? `${error.message}. In this cloud session a host fails to resolve like this when it is outside the session's allowed network domains, or does not exist. If another host has failed the same way, stop trying more sites: carry on without them, and say in your answer that ${new URL(url).hostname} has to be allowed in the session's network settings. Fetch it again only once the user says it is allowed.`
-          : error.message
+          ? `${detail}. In this cloud session a host fails to resolve like this when it is outside the session's allowed network domains, or does not exist. If another host has failed the same way, stop trying more sites: carry on without them, and say in your answer that ${new URL(url).hostname} has to be allowed in the session's network settings. Fetch it again only once the user says it is allowed.`
+          : detail
       throw new WebFetchRequestError(message, error.code)
     }
 
@@ -775,7 +808,7 @@ export async function getURLMarkdownContent(
 
   let markdownContent: string
   let contentBytes: number
-  if (contentType.includes('text/html')) {
+  if (contentType.toLowerCase().includes('text/html')) {
     markdownContent = await convertHtmlToMarkdown(htmlContent)
     contentBytes = Buffer.byteLength(markdownContent)
   } else {

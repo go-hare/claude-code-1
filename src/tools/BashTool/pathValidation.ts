@@ -1,5 +1,7 @@
+import { AsyncLocalStorage, AsyncResource } from 'async_hooks'
 import { homedir } from 'os'
 import { isAbsolute, normalize, posix, resolve } from 'path'
+import { isDeepStrictEqual } from 'util'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
 import type { ToolPermissionContext } from 'src/Tool.js'
 import type { Redirect, SimpleCommand } from 'src/utils/bash/ast.js'
@@ -1105,7 +1107,120 @@ function checkLinkCommandProtectedPaths(
   return null
 }
 
-function validateCommandPaths(
+/**
+ * Official 2.1.333 #309 (`JLs`, `ZLs`, `Eoe`, `HVe`, `iwe`, `sLt`, `dNr`):
+ * Cooperative event-loop yielding during path validation so keys, Esc, and
+ * Ctrl+C remain responsive on slow disks when a Bash command touches many
+ * files (including in auto mode).
+ */
+export const PERMISSION_YIELD_BUDGET_MS = 50
+export const PERMISSION_YIELD_MAX_RETRIES = 3
+
+export const permissionYieldClock = {
+  now(): number {
+    return performance.now()
+  },
+}
+
+type PermissionYieldStore = {
+  premises?: {
+    now: () => unknown
+    first?: { read: unknown }
+  }
+  lastAt: number
+  premisesChanged: boolean
+}
+
+const permissionYieldAls = new AsyncLocalStorage<PermissionYieldStore>()
+
+export function* yieldMap<T, R>(
+  items: readonly T[],
+  fn: (item: T, index: number) => R,
+): Generator<void, R[], void> {
+  const out: R[] = []
+  for (let i = 0; i < items.length; i++) {
+    out.push(fn(items[i]!, i))
+    yield
+  }
+  return out
+}
+
+export function runSyncGenerator<T>(gen: Generator<void, T, void>): T {
+  for (;;) {
+    const step = gen.next()
+    if (step.done) return step.value
+  }
+}
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => setImmediate(resolve))
+}
+
+export async function drivePermissionYieldGenerator<T>(
+  gen: Generator<void, T, void>,
+): Promise<T> {
+  const store = permissionYieldAls.getStore()
+  for (;;) {
+    const step = gen.next()
+    if (step.done) return step.value
+    if (
+      store?.premises !== undefined &&
+      permissionYieldClock.now() - store.lastAt > PERMISSION_YIELD_BUDGET_MS
+    ) {
+      const { premises } = store
+      if (premises.first === undefined) {
+        premises.first = { read: premises.now() }
+      }
+      await yieldToEventLoop()
+      const wasUnchanged = !store.premisesChanged
+      store.premisesChanged = true
+      store.premisesChanged = !(
+        wasUnchanged && isDeepStrictEqual(premises.first.read, premises.now())
+      )
+      store.lastAt = permissionYieldClock.now()
+    }
+  }
+}
+
+export async function runWithPermissionYield<T>(
+  readPremises: () => unknown,
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (permissionYieldAls.getStore() !== undefined) {
+    return fn()
+  }
+  for (let attempt = 1; ; attempt++) {
+    const trackPremises = attempt <= PERMISSION_YIELD_MAX_RETRIES
+    const store: PermissionYieldStore = {
+      premises: trackPremises
+        ? { now: AsyncResource.bind(readPremises) }
+        : undefined,
+      lastAt: permissionYieldClock.now(),
+      premisesChanged: false,
+    }
+    let retry = false
+    try {
+      const value = await permissionYieldAls.run(store, fn)
+      if (!store.premisesChanged) {
+        return value
+      }
+      retry = true
+    } catch (err) {
+      if (!store.premisesChanged) {
+        throw err
+      }
+      retry = true
+    } finally {
+      store.premises = undefined
+    }
+    if (!retry) {
+      break
+    }
+  }
+  return fn()
+}
+
+function* validateCommandPathsGen(
   command: PathCommand,
   args: string[],
   cwd: string,
@@ -1113,7 +1228,7 @@ function validateCommandPaths(
   compoundCommandHasCd?: boolean,
   operationTypeOverride?: FileOperationType,
   astCmd?: SimpleCommand,
-): PermissionResult {
+): Generator<void, PermissionResult, void> {
   const extractor = PATH_EXTRACTORS[command]
   const paths = extractor(args)
   const operationType = operationTypeOverride ?? COMMAND_OPERATION_TYPE[command]
@@ -1204,8 +1319,10 @@ function validateCommandPaths(
       : paths.length >= 2
         ? paths.slice(0, -1)
         : []
-    for (const src of readSources) {
-      const readCheck = validatePath(src, cwd, toolPermissionContext, 'read')
+    const readChecks = yield* yieldMap(readSources, src =>
+      validatePath(src, cwd, toolPermissionContext, 'read'),
+    )
+    for (const readCheck of readChecks) {
       if (!readCheck.allowed && readCheck.decisionReason?.type === 'rule') {
         return {
           behavior: 'deny',
@@ -1214,9 +1331,11 @@ function validateCommandPaths(
         }
       }
     }
-    for (const p of allWritePaths) {
+    const writeChecks = yield* yieldMap(allWritePaths, p => {
       const isSource = command === 'cp' && !cpDestSet!.has(p)
-      const check = validateSingleTarget(p, isSource)
+      return validateSingleTarget(p, isSource)
+    })
+    for (const check of writeChecks) {
       if (!check.allowed && check.decisionReason?.type === 'rule') {
         return {
           behavior: 'deny',
@@ -1352,13 +1471,11 @@ function validateCommandPaths(
     }
   }
 
-  for (const path of allWritePaths) {
+  const targetChecks = yield* yieldMap(allWritePaths, path => {
     const isSource = command === 'cp' && !cpDestSet!.has(path)
-    const { allowed, resolvedPath, decisionReason } = validateSingleTarget(
-      path,
-      isSource,
-    )
-
+    return validateSingleTarget(path, isSource)
+  })
+  for (const { allowed, resolvedPath, decisionReason } of targetChecks) {
     if (!allowed) {
       const workingDirs = Array.from(
         allWorkingDirectories(toolPermissionContext),
@@ -1397,19 +1514,19 @@ function validateCommandPaths(
   }
 }
 
-export function createPathChecker(
+function createPathCheckerGen(
   command: PathCommand,
   operationTypeOverride?: FileOperationType,
 ) {
-  return (
+  return function* (
     args: string[],
     cwd: string,
     context: ToolPermissionContext,
     compoundCommandHasCd?: boolean,
     astCmd?: SimpleCommand,
-  ): PermissionResult => {
+  ): Generator<void, PermissionResult, void> {
     // First check normal path validation (which includes explicit deny rules)
-    const result = validateCommandPaths(
+    const result = yield* validateCommandPathsGen(
       command,
       args,
       cwd,
@@ -1507,6 +1624,23 @@ export function createPathChecker(
   }
 }
 
+export function createPathChecker(
+  command: PathCommand,
+  operationTypeOverride?: FileOperationType,
+) {
+  const genChecker = createPathCheckerGen(command, operationTypeOverride)
+  return (
+    args: string[],
+    cwd: string,
+    context: ToolPermissionContext,
+    compoundCommandHasCd?: boolean,
+    astCmd?: SimpleCommand,
+  ): PermissionResult =>
+    runSyncGenerator(
+      genChecker(args, cwd, context, compoundCommandHasCd, astCmd),
+    )
+}
+
 /**
  * Parses command arguments using shell-quote, converting glob objects to strings.
  * This is necessary because shell-quote parses patterns like *.txt as glob objects,
@@ -1555,12 +1689,12 @@ function parseCommandArguments(cmd: string): string[] {
  * @param compoundCommandHasCd - Whether the full compound command contains a cd
  * @returns PermissionResult - 'passthrough' if not a path command, otherwise validation result
  */
-function validateSinglePathCommand(
+function* validateSinglePathCommandGen(
   cmd: string,
   cwd: string,
   toolPermissionContext: ToolPermissionContext,
   compoundCommandHasCd?: boolean,
-): PermissionResult {
+): Generator<void, PermissionResult, void> {
   // SECURITY: Strip wrapper commands (timeout, nice, nohup, time) before extracting
   // the base command. Without this, dangerous commands wrapped with these utilities
   // would bypass path validation since the wrapper command (e.g., 'timeout') would
@@ -1606,11 +1740,16 @@ function validateSinglePathCommand(
       : undefined
 
   // Validate all paths are within allowed directories
-  const pathChecker = createPathChecker(
+  const pathChecker = createPathCheckerGen(
     baseCmd as PathCommand,
     operationTypeOverride,
   )
-  return pathChecker(args, cwd, toolPermissionContext, compoundCommandHasCd)
+  return yield* pathChecker(
+    args,
+    cwd,
+    toolPermissionContext,
+    compoundCommandHasCd,
+  )
 }
 
 /**
@@ -1619,12 +1758,12 @@ function validateSinglePathCommand(
  * shell-quote single-quote backslash bug that causes parseCommandArguments
  * to silently return [] and skip path validation.
  */
-function validateSinglePathCommandArgv(
+function* validateSinglePathCommandArgvGen(
   cmd: SimpleCommand,
   cwd: string,
   toolPermissionContext: ToolPermissionContext,
   compoundCommandHasCd?: boolean,
-): PermissionResult {
+): Generator<void, PermissionResult, void> {
   const argv = stripWrappersFromArgv(cmd.argv)
   if (argv.length === 0) {
     return {
@@ -1658,11 +1797,11 @@ function validateSinglePathCommandArgv(
     sedCommandIsAllowedByAllowlist(stripSafeWrappers(cmd.text))
       ? ('read' as FileOperationType)
       : undefined
-  const pathChecker = createPathChecker(
+  const pathChecker = createPathCheckerGen(
     baseCmd as PathCommand,
     operationTypeOverride,
   )
-  return pathChecker(
+  return yield* pathChecker(
     args,
     cwd,
     toolPermissionContext,
@@ -1687,13 +1826,12 @@ export function isDiscardOutputRedirectTarget(target: string): boolean {
   return false
 }
 
-/** @internal exported for unit tests (cd-compound-redirect /dev/null exception) */
-export function validateOutputRedirections(
+function* validateOutputRedirectionsGen(
   redirections: Array<{ target: string; operator: '>' | '>>' }>,
   cwd: string,
   toolPermissionContext: ToolPermissionContext,
   compoundCommandHasCd?: boolean,
-): PermissionResult {
+): Generator<void, PermissionResult, void> {
   // SECURITY: Block output redirections in compound commands containing 'cd'
   // This prevents bypassing path safety checks via directory changes before redirections.
   // Example attack: cd .claude/ && echo "malicious" > settings.json
@@ -1705,14 +1843,13 @@ export function validateOutputRedirections(
   const nonDiscard = redirections.filter(
     r => !isDiscardOutputRedirectTarget(r.target),
   )
-  const validations = nonDiscard
-    .filter(
-      r =>
-        !compoundCommandHasCd ||
-        isAbsolute(r.target) ||
-        r.target.startsWith('~'),
-    )
-    .map(r => validatePath(r.target, cwd, toolPermissionContext, 'create'))
+  const targetsToValidate = nonDiscard.filter(
+    r =>
+      !compoundCommandHasCd || isAbsolute(r.target) || r.target.startsWith('~'),
+  )
+  const validations = yield* yieldMap(targetsToValidate, r =>
+    validatePath(r.target, cwd, toolPermissionContext, 'create'),
+  )
 
   const ruleDeny = validations.find(
     v => !v.allowed && v.decisionReason?.type === 'rule',
@@ -1804,6 +1941,23 @@ export function validateOutputRedirections(
   }
 }
 
+/** @internal exported for unit tests (cd-compound-redirect /dev/null exception) */
+export function validateOutputRedirections(
+  redirections: Array<{ target: string; operator: '>' | '>>' }>,
+  cwd: string,
+  toolPermissionContext: ToolPermissionContext,
+  compoundCommandHasCd?: boolean,
+): PermissionResult {
+  return runSyncGenerator(
+    validateOutputRedirectionsGen(
+      redirections,
+      cwd,
+      toolPermissionContext,
+      compoundCommandHasCd,
+    ),
+  )
+}
+
 /**
  * densable 2.1.232 #43 — validate Bash input redirections (`< file`) as reads.
  * Matches argument-form path checks: deny rules → deny; outside working dirs → ask.
@@ -1888,6 +2042,46 @@ export function checkPathConstraints(
   astRedirects?: Redirect[],
   astCommands?: SimpleCommand[],
 ): PermissionResult {
+  return runSyncGenerator(
+    checkPathConstraintsGen(
+      input,
+      cwd,
+      toolPermissionContext,
+      compoundCommandHasCd,
+      astRedirects,
+      astCommands,
+    ),
+  )
+}
+
+export function checkPathConstraintsAsync(
+  input: BashToolInput,
+  cwd: string,
+  toolPermissionContext: ToolPermissionContext,
+  compoundCommandHasCd?: boolean,
+  astRedirects?: Redirect[],
+  astCommands?: SimpleCommand[],
+): Promise<PermissionResult> {
+  return drivePermissionYieldGenerator(
+    checkPathConstraintsGen(
+      input,
+      cwd,
+      toolPermissionContext,
+      compoundCommandHasCd,
+      astRedirects,
+      astCommands,
+    ),
+  )
+}
+
+export function* checkPathConstraintsGen(
+  input: BashToolInput,
+  cwd: string,
+  toolPermissionContext: ToolPermissionContext,
+  compoundCommandHasCd?: boolean,
+  astRedirects?: Redirect[],
+  astCommands?: SimpleCommand[],
+): Generator<void, PermissionResult, void> {
   // SECURITY: Process substitution >(cmd) can execute commands that write to files
   // without those files appearing as redirect targets. For example:
   //   echo secret > >(tee .git/config)
@@ -1938,7 +2132,7 @@ export function checkPathConstraints(
       },
     }
   }
-  const redirectionResult = validateOutputRedirections(
+  const redirectionResult = yield* validateOutputRedirectionsGen(
     redirections,
     cwd,
     toolPermissionContext,
@@ -1962,7 +2156,7 @@ export function checkPathConstraints(
   // (isDangerousRemovalPath etc). The AST already resolved argv correctly.
   if (astCommands) {
     for (const cmd of astCommands) {
-      const result = validateSinglePathCommandArgv(
+      const result = yield* validateSinglePathCommandArgvGen(
         cmd,
         cwd,
         toolPermissionContext,
@@ -1975,7 +2169,7 @@ export function checkPathConstraints(
   } else {
     const commands = splitCommand_DEPRECATED(input.command)
     for (const cmd of commands) {
-      const result = validateSinglePathCommand(
+      const result = yield* validateSinglePathCommandGen(
         cmd,
         cwd,
         toolPermissionContext,

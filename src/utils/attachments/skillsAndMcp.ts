@@ -29,6 +29,7 @@ import {
   getMcpInstructionsDelta,
 } from '../mcpInstructionsDelta.js'
 import { COMPUTER_USE_MCP_SERVER_NAME } from '../computerUse/common.js'
+import { isComputerUseGuideStanding } from '../computerUse/setup.js'
 import { CLAUDE_IN_CHROME_MCP_SERVER_NAME } from '../claudeInChrome/common.js'
 import { CHROME_SEARCH_EXTRA_TOOLS_INSTRUCTIONS } from '../claudeInChrome/prompt.js'
 import {
@@ -213,8 +214,16 @@ export function getAgentListingDeltaAttachment(
   ]
 }
 
-/** densable uIt (@188666600) — built-in computer-use client-side MCP instructions. */
-const COMPUTER_USE_MCP_INSTRUCTIONS = `You have a computer-use MCP available (tools named \`mcp__computer-use__*\`). It lets you take screenshots of the user's desktop and control it with mouse clicks, keyboard input, and scrolling.
+/**
+ * Official 2.1.334 (#82, gold `o3n` in chunk-gd6s5pqh.js): compact computer-use
+ * summary injected until Claude actually loads the `computer-use` skill.
+ */
+export const COMPUTER_USE_MCP_SHORT_INSTRUCTIONS = `Computer use lets Claude see and operate apps on the person's own computer, by taking screenshots and then clicking, typing, and scrolling. Computer use is for native desktop apps and for work that spans several apps, not for websites: browsers on the person's computer are view-only to computer use, so anything on a live website goes through browser tools.
+
+The computer use tools are the mcp__computer-use__ tools. If a \`computer-use\` skill is listed, Claude loads that skill with the Skill tool as its first step on any request to use an app on the person's computer or look at their screen, even before those tools are loaded.`
+
+/** densable uIt / official 2.1.334 `G1o` — full built-in computer-use MCP guide. */
+export const COMPUTER_USE_MCP_INSTRUCTIONS = `You have a computer-use MCP available (tools named \`mcp__computer-use__*\`). It lets you take screenshots of the user's desktop and control it with mouse clicks, keyboard input, and scrolling.
 
 **Pick the right tool for the app.** Each tier trades speed/precision against coverage:
 
@@ -228,11 +237,11 @@ This is about what's available, not error handling — if a dedicated MCP tool e
 
 **Loading via ToolSearch — load in bulk, not one-by-one:** if computer-use tools are in the deferred list, load them ALL in a single ToolSearch call: \`{ query: "computer-use", max_results: 30 }\`. The keyword search matches the server-name substring in every tool name, so one query returns the entire toolkit. Don't use \`select:\` for individual tools — that's one round-trip per tool.
 
-**Access flow:** before any computer-use action you must call \`request_access\` with the list of applications you need. The user approves each application explicitly, and you may need to call it again mid-task if you discover you need another application. Finder is an application like any other: clicking the desktop, the Dock, or a Finder window (including Go to Folder) requires a Finder grant. The menu bar does not, as long as the app that is frontmost is one you already have access to.
+**Access flow:** before any computer-use action you must call \`request_access\` with the list of applications you need. The user approves each application explicitly, and you may need to call it again mid-task if you discover you need another application. Finder is an application like any other: clicking the desktop, the Dock, or a Finder window (including Go to Folder) requires a Finder grant. The menu bar does not, as long as the app that is frontmost is one you have at tier "full".
 
 **Tiered apps:** some apps are granted at a restricted tier based on their category — the tier is displayed in the approval dialog and returned in the \`request_access\` response:
 - **Browsers** (Safari, Chrome, Firefox, Edge, Arc, etc.) → tier **"read"**: visible in screenshots, but clicks and typing are blocked. You can read what's already on screen. For navigation, clicking, or form-filling, use the claude-in-chrome MCP (tools named \`mcp__claude-in-chrome__*\`; load via ToolSearch if deferred).
-- **Terminals and IDEs** (Terminal, iTerm, VS Code, JetBrains, etc.) → tier **"click"**: visible and left-clickable, but typing, key presses, right-click, modifier-clicks, and drag-drop are blocked. You can click a Run button or scroll test output, but cannot type into the editor or integrated terminal, cannot right-click (the context menu has Paste), and cannot drag text onto them. For shell commands, use the Bash tool.
+- **Terminals and IDEs** (Terminal, iTerm, VS Code, JetBrains, etc.) → tier **"click"**: visible and left-clickable, but typing, key presses, right-click, modifier-clicks, drag-drop, and the menu bar are blocked. You can click a Run button or scroll test output, but cannot type into the editor or integrated terminal, cannot right-click (the context menu has Paste), and cannot drag text onto them. For shell commands, use the Bash tool. Never use it, AppleScript or other scripting to get around these limits.
 - **Everything else** → tier **"full"**: no restrictions.
 
 The tier is enforced by the frontmost-app check: if a tier-"read" app is in front, \`left_click\` returns an error; if a tier-"click" app is in front, \`type\` and \`right_click\` return errors. The error tells you what tier the app has and what to do instead. \`open_application\` works at any tier — bringing an app forward is a read-level operation.
@@ -245,6 +254,21 @@ The tier is enforced by the frontmost-app check: if a tier-"read" app is in fron
 
 **Financial actions - do not execute trades or move money.** Budgeting and accounting apps (Quicken, YNAB, QuickBooks, etc.) are granted at full tier so you can categorize transactions, generate reports, and help the user organize their finances. But never execute a trade, place an order, send money, or initiate a transfer on the user's behalf - always ask the user to perform those actions themselves.`
 
+/**
+ * Official 2.1.334 (#82, gold `t3n` in chunk-gd6s5pqh.js): use compact
+ * computer-use MCP instructions when the `computer-use` skill guide is standing
+ * and the Skill + ToolSearch tools are available to load the full guide on demand.
+ */
+export function shouldUseCompactComputerUseInstructions(
+  tools: Tools,
+  guideStanding = isComputerUseGuideStanding(),
+): boolean {
+  if (!guideStanding) return false
+  const hasSkillTool = tools.some(t => t.name === 'Skill')
+  const hasToolSearch = tools.some(t => t.name === 'ToolSearch')
+  return hasSkillTool && hasToolSearch
+}
+
 // Exported for compact.ts / reactiveCompact.ts — single source of truth for the gate.
 export function getMcpInstructionsDeltaAttachment(
   mcpClients: MCPServerConnection[],
@@ -254,12 +278,15 @@ export function getMcpInstructionsDeltaAttachment(
 ): Attachment[] {
   if (!isMcpInstructionsDeltaEnabled()) return []
 
-  // The chrome SearchExtraTools hint is client-authored and SearchExtraTools-conditional;
-  // computer-use client-side instructions are unconditional (filtered to connected servers).
+  // Official 2.1.334 (#82): emit compact computer-use instructions when the
+  // `computer-use` skill guide is standing, deferring the full guide until use.
+  const computerUseBlock = shouldUseCompactComputerUseInstructions(tools)
+    ? COMPUTER_USE_MCP_SHORT_INSTRUCTIONS
+    : COMPUTER_USE_MCP_INSTRUCTIONS
   const clientSide: ClientSideInstruction[] = [
     {
       serverName: COMPUTER_USE_MCP_SERVER_NAME,
-      block: COMPUTER_USE_MCP_INSTRUCTIONS,
+      block: computerUseBlock,
     },
   ]
   if (

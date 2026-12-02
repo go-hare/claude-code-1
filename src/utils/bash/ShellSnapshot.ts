@@ -1,8 +1,9 @@
 import { execFile } from 'child_process'
 import { execa } from 'execa'
+import { realpathSync } from 'fs'
 import { mkdir, stat } from 'fs/promises'
 import * as os from 'os'
-import { join } from 'path'
+import { basename, dirname, join, relative, sep } from 'path'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { logEvent } from 'src/services/analytics/index.js'
 import { registerCleanup } from '../cleanupRegistry.js'
@@ -156,6 +157,7 @@ function createArgv0ShellFunction(
   binaryPath: string,
   prependArgs: string[] = [],
   fallbackArgs: string[] = [],
+  beforeExecLines: string[] = [],
 ): string {
   const quotedPath = quote([binaryPath])
   const argSuffix =
@@ -172,6 +174,7 @@ function createArgv0ShellFunction(
   return [
     `function ${funcName} {`,
     ...fallbackBlock,
+    ...beforeExecLines,
     '  if [[ -n $ZSH_VERSION ]]; then',
     `    ARGV0=${argv0} ${quotedPath} ${argSuffix}`,
     '  elif [[ "$OSTYPE" == "msys" ]] || [[ "$OSTYPE" == "cygwin" ]] || [[ "$OSTYPE" == "win32" ]]; then',
@@ -298,11 +301,128 @@ export const UGREP_SYSTEM_GREP_FALLBACK_PATTERNS = [
   '--null-data',
 ] as const
 
+/**
+ * Official 2.1.334 `x5o` (#516): single-quote `hash` and `typeset` so a user's
+ * shell alias named `hash` or `typeset` does not expand on every Bash command
+ * when the snapshot checks whether `rg` is already available.
+ */
+export const RG_AVAILABILITY_CHECK =
+  "! 'hash' rg 2>/dev/null && ! 'typeset' -f rg >/dev/null 2>&1"
+
+const MACOS_CONTAINER_DIRS = ['Containers', 'Group Containers'] as const
+
+/**
+ * Official 2.1.333 `E9r()` (#331): macOS app-container directories under
+ * `~/Library/` to skip when `find` or `grep` searches from above them.
+ */
+export function getMacOsContainerExclusionPaths(
+  platform: string = getPlatform(),
+  homeDir: string = os.homedir(),
+): string[] {
+  if (
+    platform !== 'macos' ||
+    !getFeatureValue_CACHED_MAY_BE_STALE('tengu_vivid_harbor', true)
+  ) {
+    return []
+  }
+  let realHome = homeDir
+  try {
+    realHome = realpathSync(homeDir)
+  } catch {
+    // Keep logical homeDir if realpath fails
+  }
+  const homes = realHome === homeDir ? [homeDir] : [homeDir, realHome]
+  return [
+    ...new Set(
+      homes.flatMap(h =>
+        MACOS_CONTAINER_DIRS.map(dir => join(h, 'Library', dir)),
+      ),
+    ),
+  ]
+}
+
+/**
+ * Official 2.1.333 `y5o()` (#331): shell snippet injected into the embedded
+ * `find` (bfs) and `grep` (ugrep) wrappers on macOS to skip
+ * `~/Library/Containers` and `~/Library/Group Containers` when searching from
+ * a parent directory, unless explicitly named in the command arguments.
+ */
+export function buildMacOsContainerExclusionLines(
+  cmd: 'find' | 'grep',
+  excludedPaths: readonly string[],
+): string[] {
+  if (excludedPaths.length === 0) return []
+  const argvRef = '${1+"$@"}'
+  const names = [...new Set(excludedPaths.map(p => basename(p)))]
+  const ancestorDirs = new Set<string>()
+  for (const p of excludedPaths) {
+    for (let d = dirname(p); d !== dirname(d); d = dirname(d)) {
+      ancestorDirs.add(d)
+    }
+  }
+  const namedPattern = names
+    .filter(n => !names.some(other => other !== n && n.includes(other)))
+    .flatMap(n => [...new Set([n, n.toLowerCase()])])
+    .map(n => `*${quote([n])}*`)
+    .join('|')
+  const roots = [...ancestorDirs, sep]
+  const rootPattern = roots
+    .flatMap(r => (r === sep ? [sep] : [quote([r]), `${quote([r])}/`]))
+    .join('|')
+  const hereTest = roots.map(r => `. -ef ${quote([r])}`).join(' || ')
+
+  const uniqueByBase: string[] = []
+  const seenBase = new Set<string>()
+  for (const p of excludedPaths) {
+    const b = basename(p)
+    if (!seenBase.has(b)) {
+      seenBase.add(b)
+      uniqueByBase.push(p)
+    }
+  }
+
+  return [
+    '    local _cc_word _cc_named _cc_tell _cc_root _cc_here _cc_bare || return 2',
+    '    \\builtin unset _cc_word _cc_named _cc_tell _cc_root _cc_here _cc_bare || return 2',
+    '    local +i _cc_word _cc_named _cc_tell _cc_root _cc_here _cc_bare',
+    '    _cc_named= _cc_tell= _cc_root= _cc_here= _cc_bare=',
+    `    for _cc_word in ${argvRef}; do case "$_cc_word" in ${namedPattern}${cmd === 'find' ? '|-exec|-execdir|-ok|-okdir|-delete|-rm|-fprint|-fprint0|-fprintf|-fls|-print0' : ''}) _cc_named=1 ;; ${rootPattern}) _cc_root=1 ;; .|./) _cc_here=1 ;;${cmd === 'grep' ? ' -[rR]*|-[!-]*[rR]*|--recursive|--dereference-recursive) _cc_tell=1 ;; -*) ;; *) _cc_bare=x${_cc_bare:+x} ;;' : ''} esac; done`,
+    '    _cc_word=',
+    ...(cmd === 'grep'
+      ? [
+          '    if [[ -n $_cc_root && ( -n $_cc_here || -z $_cc_bare ) ]]; then _cc_named=1; fi',
+        ]
+      : []),
+    cmd === 'find'
+      ? `    case "\${1--print}" in -[a-z][a-z]*|'('|'!') _cc_here=1 ;; esac`
+      : '    if [[ $_cc_bare == x ]]; then _cc_here=1; fi',
+    '    if [[ -z $_cc_named ]]; then',
+    ...(cmd === 'find'
+      ? uniqueByBase.map(
+          p =>
+            `      if [[ -e ${quote([p])} ]]; then _cc_tell=1; set -- ${quote(['-exclude', '(', '-type', 'd', '-name', basename(p), '-iname', basename(p), '-samefile', p, ')'])} ${argvRef}; fi`,
+        )
+      : roots.map(r => {
+          const prefix = r === sep ? sep : r + sep
+          const excludeArgs = excludedPaths
+            .filter(p => p.startsWith(prefix))
+            .map(
+              p =>
+                `--exclude-dir=/${relative(r, p).replace(/[\\*?[\]{}]/g, '\\$&')}`,
+            )
+          return `      if [[ ${r === sep ? '-n $_cc_root || ' : ''}. -ef ${quote([r])} ]]; then set -- ${quote(excludeArgs)} ${argvRef}; fi`
+        })),
+    `      if [[ -n $_cc_tell && ( -n $_cc_root || ( -n $_cc_here && ( ${hereTest} ) ) ) ]]; then _cc_word=$(printf '%s\\n' ${quote([`${cmd}: skips ${names.map(n => `~/Library/${n}`).join(' and ')} (data from other apps). To search one, give its path.`])} >&2) || true; fi`,
+    '    fi',
+  ]
+}
+
 export function createFindGrepShellIntegration(): string | null {
   if (!hasEmbeddedSearchTools()) {
     return null
   }
   const binaryPath = embeddedSearchToolsBinaryPath()
+  const containerExclusions = getMacOsContainerExclusionPaths()
   return [
     // User shell configs may define aliases like `alias find=gfind` or
     // `alias grep=ggrep` (common on macOS with Homebrew GNU tools). The
@@ -312,12 +432,14 @@ export function createFindGrepShellIntegration(): string | null {
     // (same fix the rg integration uses).
     'unalias find 2>/dev/null || true',
     'unalias grep 2>/dev/null || true',
-    createArgv0ShellFunction('find', 'bfs', binaryPath, [
-      '-S',
-      'dfs',
-      '-regextype',
-      'findutils-default',
-    ]),
+    createArgv0ShellFunction(
+      'find',
+      'bfs',
+      binaryPath,
+      ['-S', 'dfs', '-regextype', 'findutils-default'],
+      [],
+      buildMacOsContainerExclusionLines('find', containerExclusions),
+    ),
     // Official 2.1.326 #52: pass `--encoding=UTF-8` so ugrep does not silently
     // skip valid UTF-8 / non-ASCII text files, and fall back to system `grep`
     // for ugrep-incompatible flags.
@@ -334,6 +456,7 @@ export function createFindGrepShellIntegration(): string | null {
         ...VCS_DIRECTORIES_TO_EXCLUDE.map(d => `--exclude-dir=${d}`),
       ],
       [...UGREP_SYSTEM_GREP_FALLBACK_PATTERNS],
+      buildMacOsContainerExclusionLines('grep', containerExclusions),
     ),
   ].join('\n')
 }
@@ -547,14 +670,13 @@ export async function getClaudeCodeSnapshotContent(
 
   let content = ''
 
-  // Check if rg is available, if not create an alias/function to bundled ripgrep
-  // We use a subshell to unalias rg before checking, so that user aliases like
-  // `alias rg='rg --smart-case'` don't shadow the real binary check. The subshell
-  // ensures we don't modify the user's aliases in the parent shell.
+  // Check if rg is available, if not create an alias/function to bundled ripgrep.
+  // Official 2.1.334 `x5o` (#516): single-quote `hash` and `typeset` so a user's
+  // shell alias named `hash` or `typeset` does not expand on every Bash command.
   content += `
       # Check for rg availability
       echo "# Check for rg availability" >> "$SNAPSHOT_FILE"
-      echo "if ! (unalias rg 2>/dev/null; command -v rg) >/dev/null 2>&1; then" >> "$SNAPSHOT_FILE"
+      echo "if ${RG_AVAILABILITY_CHECK}; then" >> "$SNAPSHOT_FILE"
   `
 
   if (rgIntegration.type === 'function') {

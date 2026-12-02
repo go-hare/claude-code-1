@@ -343,10 +343,76 @@ export const mouseScroll: InputBackend['mouseScroll'] = async (
   await jxa(script)
 }
 
+/**
+ * Official 2.1.334 (#96): per-character settle delay on macOS when typing
+ * safely with focus checks between characters (making long typing slower
+ * while preventing mid-string focus hijack into an unapproved app).
+ */
+export const DARWIN_TYPE_CHAR_DELAY_MS = 10
+
+export interface DarwinTypeSafetyOptions {
+  /** Called before each character is posted; returning false aborts remaining characters. */
+  beforeChar?: () => boolean | Promise<boolean>
+  /** Delay in ms between characters (defaults to DARWIN_TYPE_CHAR_DELAY_MS). */
+  charDelayMs?: number
+  /** Custom sender override (primarily for unit tests). */
+  sendChar?: (char: string) => Promise<void>
+}
+
+export interface DarwinTypeSafetyResult {
+  typedCount: number
+  aborted: boolean
+}
+
+function delayMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+/**
+ * Official 2.1.334 (#96): type text character-by-character on macOS with an
+ * optional pre-character focus/abort guard and inter-character settle delay.
+ */
+export async function typeTextSafely(
+  text: string,
+  opts: DarwinTypeSafetyOptions = {},
+): Promise<DarwinTypeSafetyResult> {
+  if (text.length === 0) return { typedCount: 0, aborted: false }
+  if (text.includes('\0')) {
+    throw new Error('Null byte is not allowed in typeText input')
+  }
+  const chars = [...text]
+  const charDelayMs = opts.charDelayMs ?? DARWIN_TYPE_CHAR_DELAY_MS
+  const sendChar =
+    opts.sendChar ??
+    (async (ch: string) => {
+      const inv = buildTypeTextOsascript(ch)
+      if (!inv) return
+      await osascript(inv.script, inv.args)
+    })
+
+  let typedCount = 0
+  for (let i = 0; i < chars.length; i++) {
+    if (i > 0 && charDelayMs > 0) {
+      await delayMs(charDelayMs)
+    }
+    if (opts.beforeChar && !(await opts.beforeChar())) {
+      return { typedCount, aborted: true }
+    }
+    await sendChar(chars[i]!)
+    typedCount++
+  }
+  return { typedCount, aborted: false }
+}
+
 export const typeText: InputBackend['typeText'] = async text => {
   const invocation = buildTypeTextOsascript(text)
   if (!invocation) return
-  await osascript(invocation.script, invocation.args)
+  if ([...text].length <= 1) {
+    await osascript(invocation.script, invocation.args)
+    return
+  }
+  await typeTextSafely(text)
 }
 
 export const getFrontmostAppInfo: InputBackend['getFrontmostAppInfo'] = () => {

@@ -2080,12 +2080,12 @@ async function callUploadAsset(
     if (contentType === undefined) {
       return emptyErr(`unsupported asset type "${ext}"`)
     }
+    const limit = assetUploadByteLimit(contentType)
     const admitted =
       typeof publishSource === 'string'
-        ? readAdmittedUploadBytes(expanded, publishSource)
+        ? readAdmittedUploadBytes(expanded, publishSource, limit)
         : { kind: 'unverified' as const }
     if (admitted.kind !== 'ok') return emptyErr(UPLOAD_PIN_SOURCE_UNVERIFIED)
-    const limit = assetUploadByteLimit(contentType)
     if (admitted.bytes.length === 0 || admitted.bytes.length > limit) {
       return emptyErr(
         admitted.bytes.length === 0

@@ -205,6 +205,94 @@ export function assertRegularFileWithinMaxBytes(
   }
 }
 
+const WINDOWS_ROOT_REALPATH_FALLBACK_CODES = new Set([
+  'EPERM',
+  'EACCES',
+  'EINVAL',
+  'ENOSYS',
+  'ENOTSUP',
+  'UNKNOWN',
+])
+
+/**
+ * Official 2.1.333 (#223): true when `filePath` is a Windows drive root such as
+ * `Z:\`, `Z:/`, or `Z:`.
+ */
+export function isWindowsDriveRoot(
+  filePath: string,
+  platform = getPlatform(),
+): boolean {
+  return platform === 'windows' && /^[A-Za-z]:[\\/]?$/.test(filePath)
+}
+
+/**
+ * Official `ome` fallback (2.1.333 #223): when `realpathSync` fails with
+ * `EPERM`/`EACCES` (or root-unsupported errno on a Windows virtual/network
+ * drive root), verify each path segment below the root is not a symlink; if
+ * symlink-free and reachable, return the normalized path as canonical instead
+ * of refusing tool calls at the root of network or virtual drives.
+ */
+function fallbackResolveWithoutSymlinks(
+  fs: FsOperations,
+  filePath: string,
+  rootErrorCode: string | undefined,
+): string | null {
+  const winDriveRoot = isWindowsDriveRoot(filePath)
+  if (winDriveRoot) {
+    if (
+      rootErrorCode !== undefined &&
+      !WINDOWS_ROOT_REALPATH_FALLBACK_CODES.has(rootErrorCode)
+    ) {
+      return null
+    }
+    const normalizedRoot = `${filePath[0]}:${filePath.includes('/') ? '/' : '\\'}`
+    try {
+      fs.statSync(normalizedRoot)
+      return normalizedRoot.normalize('NFC')
+    } catch (statErr) {
+      const statCode = getErrnoCode(statErr)
+      if (statCode === 'ENOENT' || statCode === 'ENOTDIR') {
+        return null
+      }
+      if (
+        statCode !== undefined &&
+        WINDOWS_ROOT_REALPATH_FALLBACK_CODES.has(statCode)
+      ) {
+        return normalizedRoot.normalize('NFC')
+      }
+      return null
+    }
+  }
+
+  if (rootErrorCode !== 'EPERM' && rootErrorCode !== 'EACCES') {
+    return null
+  }
+
+  const resolved = nodePath.resolve(filePath)
+  const { root } = nodePath.parse(resolved)
+  const segments = resolved
+    .slice(root.length)
+    .split(/[\\/]+/)
+    .filter(Boolean)
+  let current = root
+  for (const seg of segments) {
+    current = nodePath.join(current, seg)
+    try {
+      const st = fs.lstatSync(current)
+      if (st.isSymbolicLink()) return null
+    } catch (segErr) {
+      const segCode = getErrnoCode(segErr)
+      if (segCode === 'ENOENT' || segCode === 'ENOTDIR') {
+        return null
+      }
+      if (segCode !== 'EPERM' && segCode !== 'EACCES') {
+        return null
+      }
+    }
+  }
+  return resolved.normalize('NFC')
+}
+
 export function safeResolvePath(
   fs: FsOperations,
   filePath: string,
@@ -213,6 +301,36 @@ export function safeResolvePath(
   // requests (DNS/SMB) during validation on Windows
   if (filePath.startsWith('//') || filePath.startsWith('\\\\')) {
     return { resolvedPath: filePath, isSymlink: false, isCanonical: false }
+  }
+
+  // Official 2.1.333 (#223): Windows network/virtual drive roots (e.g. Z:\)
+  // may reject lstatSync or realpathSync (GetFinalPathNameByHandleW) with
+  // EPERM/EACCES/EINVAL/ENOSYS/UNKNOWN. Try realpathSync directly first, then
+  // fall back to treating a verified drive root as canonical.
+  if (isWindowsDriveRoot(filePath)) {
+    const normalizedRoot = `${filePath[0]}:${filePath.includes('/') ? '/' : '\\'}`
+    try {
+      const resolvedPath = fs.realpathSync(normalizedRoot)
+      return {
+        resolvedPath,
+        isSymlink: resolvedPath !== normalizedRoot && resolvedPath !== filePath,
+        isCanonical: true,
+      }
+    } catch (err) {
+      const fallback = fallbackResolveWithoutSymlinks(
+        fs,
+        filePath,
+        getErrnoCode(err),
+      )
+      if (fallback !== null) {
+        return {
+          resolvedPath: fallback,
+          isSymlink: false,
+          isCanonical: true,
+        }
+      }
+      return { resolvedPath: filePath, isSymlink: false, isCanonical: false }
+    }
   }
 
   try {
@@ -239,7 +357,19 @@ export function safeResolvePath(
       // resolution on this path.
       isCanonical: true,
     }
-  } catch (_error) {
+  } catch (error) {
+    const fallback = fallbackResolveWithoutSymlinks(
+      fs,
+      filePath,
+      getErrnoCode(error),
+    )
+    if (fallback !== null) {
+      return {
+        resolvedPath: fallback,
+        isSymlink: fallback !== filePath,
+        isCanonical: true,
+      }
+    }
     // If lstat/realpath fails for any reason (ENOENT, broken symlink,
     // EACCES, ELOOP, etc.), return the original path to allow operations
     // to proceed

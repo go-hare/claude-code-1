@@ -204,17 +204,10 @@ export function parseJSONL<T>(data: string | Buffer): T[] {
 
 const MAX_JSONL_READ_BYTES = 100 * 1024 * 1024
 
-/**
- * Reads and parses a JSONL file, reading at most the last 100 MB.
- * For files larger than 100 MB, reads the tail and skips the first partial line.
- *
- * 100 MB is more than sufficient since the longest context window we support
- * is ~2M tokens, which is well under 100 MB of JSONL.
- */
-export async function readJSONLFile<T>(filePath: string): Promise<T[]> {
+async function readJSONLFileRawBuffer(filePath: string): Promise<Buffer> {
   const { size } = await stat(filePath)
   if (size <= MAX_JSONL_READ_BYTES) {
-    return parseJSONL<T>(await readFile(filePath))
+    return readFile(filePath)
   }
   await using fd = await open(filePath, 'r')
   const buf = Buffer.allocUnsafe(MAX_JSONL_READ_BYTES)
@@ -233,9 +226,53 @@ export async function readJSONLFile<T>(filePath: string): Promise<T[]> {
   // Skip the first partial line
   const newlineIndex = buf.indexOf(0x0a)
   if (newlineIndex !== -1 && newlineIndex < totalRead - 1) {
-    return parseJSONL<T>(buf.subarray(newlineIndex + 1, totalRead))
+    return buf.subarray(newlineIndex + 1, totalRead)
   }
-  return parseJSONL<T>(buf.subarray(0, totalRead))
+  return buf.subarray(0, totalRead)
+}
+
+/**
+ * Reads and parses a JSONL file, reading at most the last 100 MB.
+ * For files larger than 100 MB, reads the tail and skips the first partial line.
+ *
+ * 100 MB is more than sufficient since the longest context window we support
+ * is ~2M tokens, which is well under 100 MB of JSONL.
+ */
+export async function readJSONLFile<T>(filePath: string): Promise<T[]> {
+  return parseJSONL<T>(await readJSONLFileRawBuffer(filePath))
+}
+
+/**
+ * Gold 334 `Sjd` (#27): reads and parses a large JSONL file incrementally,
+ * invoking `maybeYield()` between chunks so the event loop remains responsive
+ * to keystrokes while `/stats` reads large session transcripts.
+ */
+export async function readJSONLFileYielding<T>(
+  filePath: string,
+  maybeYield: () => Promise<void>,
+): Promise<T[]> {
+  const buf = await readJSONLFileRawBuffer(filePath)
+  const bufLen = buf.length
+  let start = 0
+  if (buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    start = 3
+  }
+  const results: T[] = []
+  const CHUNK_BYTES = 262_144
+  while (start < bufLen) {
+    const chunkEnd = Math.min(bufLen, start + CHUNK_BYTES)
+    let lineEnd = buf.indexOf(0x0a, chunkEnd)
+    if (lineEnd === -1) lineEnd = bufLen
+    else lineEnd += 1
+    const slice = buf.subarray(start, lineEnd)
+    const parsed = parseJSONL<T>(slice)
+    for (const item of parsed) {
+      results.push(item)
+    }
+    start = lineEnd
+    await maybeYield()
+  }
+  return results
 }
 
 export function addItemToJSONCArray(content: string, newItem: unknown): string {

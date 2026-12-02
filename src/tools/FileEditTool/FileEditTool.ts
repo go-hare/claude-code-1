@@ -1,4 +1,3 @@
-import { isUtf8 } from 'buffer'
 import { createHash } from 'crypto'
 import { isAbsolute, sep } from 'path'
 import { z } from 'zod/v4'
@@ -49,8 +48,11 @@ import {
 } from 'src/utils/fileHistory.js'
 import { logFileOperation } from 'src/utils/fileOperationAnalytics.js'
 import {
+  detectBufferTextEncoding,
   detectLineEndingsForString,
+  formatNonTextFileRefusal,
   type LineEndingType,
+  type NonTextReason,
 } from 'src/utils/fileRead.js'
 import { formatFileSize } from 'src/utils/format.js'
 import { getFsImplementation } from 'src/utils/fsOperations.js'
@@ -1053,37 +1055,11 @@ export const FileEditTool = buildTool({
 
 // --
 
-type NonTextReason = 'not_utf8' | 'nul' | 'utf16be'
-
-const NON_TEXT_REASON_DESCRIPTIONS: Record<NonTextReason, string> = {
-  not_utf8:
-    'is not valid UTF-8: it uses a legacy encoding such as Windows-1252, Shift-JIS or GBK, or it is binary',
-  nul: 'has NUL bytes in its first 8 KB: binary data, UTF-16/UTF-32 without a byte-order mark, or text with embedded NULs',
-  utf16be:
-    'is UTF-16 big-endian (it starts FE FF), which these tools cannot write',
-}
-
-export function formatNonTextFileRefusal(reason: NonTextReason): string {
-  return `File ${NON_TEXT_REASON_DESCRIPTIONS[reason]}. These tools write UTF-8 (or UTF-16LE behind its byte-order mark) and never convert a file's encoding on their own, so nothing was written. If the file is text, make the change with a shell command that reads and writes it in its own encoding (iconv, or PowerShell Get-Content/Set-Content -Encoding), or ask the user whether to convert it to UTF-8 first. To replace the whole file with new UTF-8 text anyway, delete it first, then Write it.`
-}
-
-export function detectBufferTextEncoding(buf: Buffer): {
-  encoding: BufferEncoding
-  notText?: NonTextReason
-} {
-  if (buf.byteLength >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
-    return { encoding: 'utf16le' }
-  }
-  if (buf.byteLength >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-    return { encoding: 'utf8', notText: 'utf16be' }
-  }
-  if (buf.subarray(0, 8000).includes(0)) {
-    return { encoding: 'utf8', notText: 'nul' }
-  }
-  return isUtf8(buf)
-    ? { encoding: 'utf8' }
-    : { encoding: 'utf8', notText: 'not_utf8' }
-}
+export {
+  detectBufferTextEncoding,
+  formatNonTextFileRefusal,
+  type NonTextReason,
+} from 'src/utils/fileRead.js'
 
 function stripBom(content: string): string {
   return content.charCodeAt(0) === 0xfeff ? content.slice(1) : content

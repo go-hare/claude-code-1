@@ -40,6 +40,7 @@ import { getErrnoCode, isENOENT } from './errors.js'
 import { pathExists } from './file.js'
 import { logError } from './log.js'
 import { isUnsafeNetworkOrNtIncludePath } from './path.js'
+import { resetPlanFileCacheToUnknown } from './plans.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 import { recordFileHistorySnapshot } from './sessionStorage.js'
 
@@ -1341,6 +1342,9 @@ async function applySnapshot(
       })
     }
   }
+  // Gold 334 `Dms` (#229): invalidate plan file cache after rewinding so
+  // subsequent plan reads see the restored on-disk plan rather than stale state.
+  resetPlanFileCacheToUnknown()
   return { filesChanged, filesFailed, skippedPaths }
 }
 

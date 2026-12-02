@@ -21,8 +21,8 @@ import { DL, setFrameDlDepsForTests } from './frameDl.js'
 import { frameControlPlaneHeaders } from './mint.js'
 import { un } from './store.js'
 
-/** densable Nee — per-asset upload cap (non-SVG). */
-export const ASSET_UPLOAD_MAX_BYTES = 20_971_520
+/** Official 2.1.333 (#313, SEA `Oao`): per-asset upload cap (non-SVG) = 32 MiB. */
+export const ASSET_UPLOAD_MAX_BYTES = 33_554_432
 /** densable pMw — SVG upload cap. */
 export const ASSET_SVG_UPLOAD_MAX_BYTES = 2_097_152
 /** densable hGi */

@@ -269,6 +269,13 @@ export type PermissionAskDecision<
    */
   userFeedback?: string
   /**
+   * Gold 334 #112 (`planAskWithoutVerdict`): set when plan mode in Desktop Code
+   * tab or VS Code falls back to asking for approval instead of refusing when
+   * no auto-mode safety check can judge a command (for plans entered from
+   * Manual/'default' or Accept edits/'acceptEdits').
+   */
+  planAskWithoutVerdict?: boolean
+  /**
    * densable 2.1.289 WKe / `_o` `forcedByCaller`. Engine confirmWithUser
    * stamps this on the AskUserQuestion ask so the descriptor can set
    * `isEngineConfirm`.

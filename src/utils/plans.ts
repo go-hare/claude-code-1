@@ -86,6 +86,17 @@ export function clearAllPlanSlugs(): void {
 }
 
 /**
+ * Gold 334 `q9o` (#229): invalidate cached plan file entries back to unknown
+ * after a file-history rewind so subsequent `getPlan()` reads see the restored
+ * on-disk/backend plan instead of a stale cached absent/old state.
+ */
+export function resetPlanFileCacheToUnknown(): void {
+  const state = getPlansSessionState()
+  if (state.planFileCache === null) return
+  state.planFileCache.clear()
+}
+
+/**
  * 2.1.323 #2014 (SEA `wl` / `Rl` / `Yo` / `El` / `Pl` @284739743):
  * Refuse any plan write under a custom `plansDirectory` that cannot be
  * proven to stay inside the project root (resolving symlinks on existing

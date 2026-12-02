@@ -18,7 +18,11 @@ import { getFsImplementation, safeResolvePath } from './fsOperations.js'
 
 export type LineEndingType = 'CRLF' | 'LF'
 
-export type NonTextReason = 'not_utf8' | 'nul' | 'utf16be'
+export type NonTextReason =
+  | 'not_utf8'
+  | 'nul'
+  | 'utf16be'
+  | 'utf16le_odd_length'
 
 const NON_TEXT_REASON_DESCRIPTIONS: Record<NonTextReason, string> = {
   not_utf8:
@@ -26,23 +30,56 @@ const NON_TEXT_REASON_DESCRIPTIONS: Record<NonTextReason, string> = {
   nul: 'has NUL bytes in its first 8 KB: binary data, UTF-16/UTF-32 without a byte-order mark, or text with embedded NULs',
   utf16be:
     'is UTF-16 big-endian (it starts FE FF), which these tools cannot write',
+  utf16le_odd_length:
+    'starts with the UTF-16LE byte-order mark (FF FE) but has an odd number of bytes',
 }
 
 /**
- * Official `G3t` / `formatNonTextFileRefusal` (2.1.299 #690).
+ * Official `Pmo` / `formatNonTextFileRefusal` (2.1.299 #690, 2.1.333 #248).
  */
 export function formatNonTextFileRefusal(reason: NonTextReason): string {
-  return `File ${NON_TEXT_REASON_DESCRIPTIONS[reason]}. These tools write UTF-8 (or UTF-16LE behind its byte-order mark) and never convert a file's encoding on their own, so nothing was written. If the file is text, make the change with a shell command that reads and writes it in its own encoding (iconv, or PowerShell Get-Content/Set-Content -Encoding), or ask the user whether to convert it to UTF-8 first. To replace the whole file with new UTF-8 text anyway, delete it first, then Write it.`
+  switch (reason) {
+    case 'utf16le_odd_length':
+      return `File ${NON_TEXT_REASON_DESCRIPTIONS[reason]}. Saving it would drop its last byte, so nothing was written. Fix its length with a shell command, or ask the user, then Read it again.`
+    case 'utf16be':
+    case 'not_utf8':
+    case 'nul':
+      return `File ${NON_TEXT_REASON_DESCRIPTIONS[reason]}. These tools write UTF-8 (or UTF-16LE behind its byte-order mark) and never convert a file's encoding on their own, so nothing was written. If the file is text, make the change with a shell command that reads and writes it in its own encoding (iconv, or PowerShell Get-Content/Set-Content -Encoding), or ask the user whether to convert it to UTF-8 first. To replace the whole file with new UTF-8 text anyway, delete it first, then Write it.`
+  }
 }
 
 /**
- * Official `U7e` — detect UTF-16LE BOM vs non-text (UTF-16BE / NUL / invalid UTF-8).
+ * Official `CLd` (2.1.333 #248) — Read-side advisory notice for non-text /
+ * odd-length UTF-16LE files.
+ */
+export function formatNonTextReadNotice(reason: NonTextReason): string {
+  switch (reason) {
+    case 'utf16le_odd_length':
+      return `[This file ${NON_TEXT_REASON_DESCRIPTIONS[reason]}. Its last byte is not shown above. Edit will refuse it until its length is fixed; Write can replace it.]`
+    case 'utf16be':
+    case 'not_utf8':
+    case 'nul': {
+      const suffix =
+        reason === 'not_utf8'
+          ? ' Its undecodable bytes show above as U+FFFD.'
+          : ''
+      return `[This file ${NON_TEXT_REASON_DESCRIPTIONS[reason]}.${suffix} Edit and Write will refuse it: change it with a shell command that keeps its encoding, or ask the user whether to convert it to UTF-8.]`
+    }
+  }
+}
+
+/**
+ * Official `yet` — detect UTF-16LE BOM (including odd-byte-count refusal #248)
+ * vs non-text (UTF-16BE / NUL / invalid UTF-8).
  */
 export function detectBufferTextEncoding(buf: Buffer): {
   encoding: BufferEncoding
   notText?: NonTextReason
 } {
   if (buf.byteLength >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    if (buf.byteLength % 2 !== 0) {
+      return { encoding: 'utf16le', notText: 'utf16le_odd_length' }
+    }
     return { encoding: 'utf16le' }
   }
   if (buf.byteLength >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {

@@ -1,9 +1,23 @@
 import { spawn } from 'child_process'
-import { mkdtemp, mkdir, rm, copyFile, writeFile } from 'fs/promises'
+import { constants as fsConstants, type FSWatcher, watch as fsWatch } from 'fs'
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  readlink,
+  realpath,
+  rm,
+  writeFile,
+} from 'fs/promises'
 import { tmpdir } from 'os'
-import { join } from 'path'
+import { dirname, join, sep } from 'path'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from 'src/utils/envUtils.js'
 import { logForDebugging } from 'src/utils/debug.js'
+import { getPlatform } from 'src/utils/platform.js'
 import { parseForSecurityFromAst } from 'src/utils/bash/ast.js'
 import { getParserModule } from 'src/utils/bash/bashParser.js'
 import { splitCommand_DEPRECATED } from 'src/utils/bash/commands.js'
@@ -27,6 +41,15 @@ const MAX_CHANGED_FILES = 200
 /** densable mer / ger — hunk size gate */
 const MAX_HUNK_LINES = 400
 const MAX_HUNK_CHARS = 64_000
+
+/** Official 2.1.333 #301 (`L$`, `Nde`, `drr`, `lrr`): timeout & give-up budgets. */
+export const BASH_EDIT_DIFF_SHORT_TIMEOUT_MS =
+  process.platform === 'win32' ? 2000 : 750
+export const BASH_EDIT_DIFF_LONG_TIMEOUT_MS = 10_000
+export const BASH_EDIT_DIFF_MAX_HARD_FAILURES = 2
+export const BASH_EDIT_DIFF_MAX_SLOW_FAILURES = 8
+/** Official 2.1.333 #275 (`Yrr`): delay before re-checking a removed-and-recreated dir on Linux. */
+export const BASH_EDIT_DIFF_RECREATED_DIR_RECHECK_MS = 5
 
 const GIT_STATE_SWITCH_SUBCOMMANDS = [
   'checkout',
@@ -176,6 +199,116 @@ export function commandHasGitStateSwitch(command: string): boolean {
   }
 }
 
+type RepoBudgetState = {
+  hardFailures: Map<string, number>
+  slowFailures: Map<string, number>
+  quickRepos: Set<string>
+}
+
+const repoBudgetSlot = new RootSessionSlot<RepoBudgetState>(() => ({
+  hardFailures: new Map(),
+  slowFailures: new Map(),
+  quickRepos: new Set(),
+}))
+
+function getRepoBudgetState(): RepoBudgetState {
+  return repoBudgetSlot.of(getBootstrapSession())
+}
+
+function isSnugCatmullEnabled(): boolean {
+  return getFeatureValue_CACHED_MAY_BE_STALE('tengu_snug_catmull', true)
+}
+
+/** Official 2.1.333 #301 (`N$`): true once hard failures >= 2 or slow failures >= 8 without quick success. */
+export function hasBashEditDiffGivenUpOnRepo(repoRoot: string): boolean {
+  const state = getRepoBudgetState()
+  if (
+    (state.hardFailures.get(repoRoot) ?? 0) >= BASH_EDIT_DIFF_MAX_HARD_FAILURES
+  ) {
+    return true
+  }
+  return (
+    isSnugCatmullEnabled() &&
+    (state.slowFailures.get(repoRoot) ?? 0) >= BASH_EDIT_DIFF_MAX_SLOW_FAILURES
+  )
+}
+
+/** Official 2.1.333 #301 (`Ett`): a quick success clears consecutive slow-failure count (unless already given up). */
+export function recordBashEditDiffQuickSuccess(repoRoot: string): void {
+  const state = getRepoBudgetState()
+  state.quickRepos.add(repoRoot)
+  if (!hasBashEditDiffGivenUpOnRepo(repoRoot)) {
+    state.slowFailures.delete(repoRoot)
+  }
+}
+
+/** Official 2.1.333 #301 (`Arr` / `Prr`): record a short-timeout failure; returns true if caller may keep private dir and retry with longer timeout. */
+export function recordBashEditDiffSlowFailure(repoRoot: string): boolean {
+  const state = getRepoBudgetState()
+  const wasGivenUp = hasBashEditDiffGivenUpOnRepo(repoRoot)
+  const next = (state.slowFailures.get(repoRoot) ?? 0) + 1
+  if (!isSnugCatmullEnabled() || next >= BASH_EDIT_DIFF_MAX_SLOW_FAILURES) {
+    state.slowFailures.set(repoRoot, next)
+    if (!wasGivenUp && hasBashEditDiffGivenUpOnRepo(repoRoot)) {
+      logForDebugging(`bashEditDiff: giving up on ${repoRoot} for this session`)
+    }
+    return false
+  }
+  state.slowFailures.set(repoRoot, next)
+  state.quickRepos.delete(repoRoot)
+  return true
+}
+
+/** Official 2.1.333 #301 (`Q5t`): record a hard snapshot/status failure (increments both hard and slow counters). */
+export function recordBashEditDiffHardFailure(repoRoot: string): void {
+  const state = getRepoBudgetState()
+  const wasGivenUp = hasBashEditDiffGivenUpOnRepo(repoRoot)
+  state.hardFailures.set(repoRoot, (state.hardFailures.get(repoRoot) ?? 0) + 1)
+  state.slowFailures.set(repoRoot, (state.slowFailures.get(repoRoot) ?? 0) + 1)
+  state.quickRepos.delete(repoRoot)
+  if (!wasGivenUp && hasBashEditDiffGivenUpOnRepo(repoRoot)) {
+    logForDebugging(`bashEditDiff: giving up on ${repoRoot} for this session`)
+  }
+}
+
+export function _resetBashEditDiffRepoBudgetForTesting(): void {
+  const state = getRepoBudgetState()
+  state.hardFailures.clear()
+  state.slowFailures.clear()
+  state.quickRepos.clear()
+}
+
+/**
+ * Official 2.1.332 #71 (`H3t`): race a bashEditDiff promise against the
+ * command's AbortSignal (Esc) so waiting on a slow git diff never blocks
+ * cancellation or holds the next message.
+ */
+export async function awaitBashEditDiffWithAbort<T>(
+  promise: Promise<T>,
+  fallback: T,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) {
+    void promise.catch(() => {})
+    return fallback
+  }
+  let onAbort: (() => void) | undefined
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>(resolve => {
+        onAbort = () => resolve(fallback)
+        signal.addEventListener('abort', onAbort, { once: true })
+      }),
+    ])
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener('abort', onAbort)
+    }
+  }
+}
+
 function runGit(
   args: string[],
   opts: {
@@ -183,9 +316,14 @@ function runGit(
     env?: NodeJS.ProcessEnv
     timeout?: number
     input?: string
+    signal?: AbortSignal
   },
-): Promise<{ stdout: string; code: number }> {
+): Promise<{ stdout: string; code: number; timedOut: boolean }> {
   return new Promise(resolve => {
+    if (opts.signal?.aborted) {
+      resolve({ stdout: '', code: 1, timedOut: false })
+      return
+    }
     const child = spawn('git', args, {
       cwd: opts.cwd,
       env: { ...process.env, ...opts.env, GIT_OPTIONAL_LOCKS: '1' },
@@ -195,27 +333,40 @@ function runGit(
       child.stdin.end(opts.input)
     }
     let stdout = ''
+    let timedOut = false
     child.stdout?.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8')
     })
-    const timer = setTimeout(() => {
+    const onAbort = () => {
       child.kill('SIGKILL')
-    }, opts.timeout ?? 10_000)
-    child.on('close', code => {
+    }
+    opts.signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill('SIGKILL')
+    }, opts.timeout ?? BASH_EDIT_DIFF_LONG_TIMEOUT_MS)
+    const finish = (code: number) => {
       clearTimeout(timer)
-      resolve({ stdout, code: code ?? 1 })
+      opts.signal?.removeEventListener('abort', onAbort)
+      resolve({ stdout, code, timedOut })
+    }
+    child.on('close', code => {
+      finish(code ?? 1)
     })
     child.on('error', () => {
-      clearTimeout(timer)
-      resolve({ stdout: '', code: 1 })
+      finish(1)
     })
   })
 }
 
-async function resolveRepoRoot(cwd: string): Promise<string | null> {
+async function resolveRepoRoot(
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<string | null> {
   const { stdout, code } = await runGit(['rev-parse', '--show-toplevel'], {
     cwd,
     timeout: 2000,
+    signal,
   })
   if (code !== 0) return null
   const root = stdout.trim()
@@ -342,7 +493,12 @@ export function parsePorcelainV2Status(stdout: string): {
 async function syncPrivateIndexAndWriteTree(
   repoRoot: string,
   env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
 ): Promise<string | null> {
+  const budget = getRepoBudgetState()
+  const statusTimeout = budget.quickRepos.has(repoRoot)
+    ? BASH_EDIT_DIFF_SHORT_TIMEOUT_MS
+    : BASH_EDIT_DIFF_LONG_TIMEOUT_MS
   const statusRes = await runGit(
     [
       'status',
@@ -353,27 +509,44 @@ async function syncPrivateIndexAndWriteTree(
       '--no-renames',
       '--ignore-submodules=all',
     ],
-    { cwd: repoRoot, env, timeout: 10_000 },
+    { cwd: repoRoot, env, timeout: statusTimeout, signal },
   )
   if (statusRes.code !== 0) {
+    if (!signal?.aborted) {
+      if (
+        statusRes.timedOut &&
+        statusTimeout === BASH_EDIT_DIFF_SHORT_TIMEOUT_MS &&
+        recordBashEditDiffSlowFailure(repoRoot)
+      ) {
+        logForDebugging(
+          `bashEditDiff: status ran past ${statusTimeout} ms; keeping the private directory, and the next read gets longer`,
+        )
+      } else {
+        recordBashEditDiffHardFailure(repoRoot)
+      }
+    }
     return null
   }
   const { changed, deleted, untrackedDirectories } = parsePorcelainV2Status(
     statusRes.stdout,
   )
-  if (untrackedDirectories.length > 0) {
+  // Official 2.1.333 #275 (`x3i`): if a previously indexed path was removed and
+  // replaced by a directory on disk, include it in untrackedDirectories so
+  // `ls-files --others` picks up the new files inside it.
+  const dirsToScan = [...untrackedDirectories]
+  for (const rel of deleted) {
+    const st = await lstat(join(repoRoot, rel)).catch(() => null)
+    if (st?.isDirectory()) {
+      dirsToScan.push(`${rel}/`)
+    }
+  }
+  if (dirsToScan.length > 0) {
     const lsRes = await runGit(
-      [
-        'ls-files',
-        '-z',
-        '--others',
-        '--exclude-standard',
-        '--',
-        ...untrackedDirectories,
-      ],
-      { cwd: repoRoot, env, timeout: 10_000 },
+      ['ls-files', '-z', '--others', '--exclude-standard', '--', ...dirsToScan],
+      { cwd: repoRoot, env, timeout: statusTimeout, signal },
     )
     if (lsRes.code !== 0) {
+      if (!signal?.aborted) recordBashEditDiffHardFailure(repoRoot)
       return null
     }
     for (const f of lsRes.stdout.split('\0')) {
@@ -388,11 +561,15 @@ async function syncPrivateIndexAndWriteTree(
       {
         cwd: repoRoot,
         env,
-        timeout: 10_000,
+        timeout: statusTimeout,
         input: `${deleted.join('\0')}\0`,
+        signal,
       },
     )
-    if (rmRes.code !== 0) return null
+    if (rmRes.code !== 0) {
+      if (!signal?.aborted) recordBashEditDiffHardFailure(repoRoot)
+      return null
+    }
   }
   if (changed.length > 0) {
     const addRes = await runGit(
@@ -400,21 +577,28 @@ async function syncPrivateIndexAndWriteTree(
       {
         cwd: repoRoot,
         env,
-        timeout: 10_000,
+        timeout: statusTimeout,
         input: `${changed.join('\0')}\0`,
+        signal,
       },
     )
-    if (addRes.code !== 0) return null
+    if (addRes.code !== 0) {
+      if (!signal?.aborted) recordBashEditDiffHardFailure(repoRoot)
+      return null
+    }
   }
   const tree = await runGit(['write-tree'], {
     cwd: repoRoot,
     env,
-    timeout: 10_000,
+    timeout: statusTimeout,
+    signal,
   })
   const sha = tree.stdout.trim()
   if (tree.code !== 0 || !/^[0-9a-f]{40,64}$/.test(sha)) {
+    if (!signal?.aborted) recordBashEditDiffHardFailure(repoRoot)
     return null
   }
+  recordBashEditDiffQuickSuccess(repoRoot)
   return sha
 }
 
@@ -423,15 +607,22 @@ async function syncPrivateIndexAndWriteTree(
  */
 export async function takeBashEditDiffSnapshot(
   cwd: string,
+  signal?: AbortSignal,
 ): Promise<BashEditDiffSnapshot | 'unavailable' | null> {
   try {
-    const repoRoot = await resolveRepoRoot(cwd)
+    if (signal?.aborted) return null
+    const repoRoot = await resolveRepoRoot(cwd, signal)
     if (!repoRoot) return null
+    if (hasBashEditDiffGivenUpOnRepo(repoRoot)) return null
     const gitDirResult = await runGit(['rev-parse', '--absolute-git-dir'], {
       cwd: repoRoot,
       timeout: 2000,
+      signal,
     })
-    if (gitDirResult.code !== 0) return 'unavailable'
+    if (gitDirResult.code !== 0) {
+      if (!signal?.aborted) recordBashEditDiffHardFailure(repoRoot)
+      return 'unavailable'
+    }
     const realGitDir = gitDirResult.stdout.trim()
     const privateDir = await mkdtemp(join(tmpdir(), 'cc-bash-edit-diff-'))
     await mkdir(join(privateDir, 'objects', 'info'), { recursive: true })
@@ -456,7 +647,7 @@ export async function takeBashEditDiffSnapshot(
       // empty index is fine
     }
     const env = { GIT_DIR: privateDir, GIT_WORK_TREE: repoRoot }
-    const treeSha = await syncPrivateIndexAndWriteTree(repoRoot, env)
+    const treeSha = await syncPrivateIndexAndWriteTree(repoRoot, env, signal)
     if (!treeSha) {
       await rm(privateDir, { recursive: true, force: true }).catch(() => {})
       return 'unavailable'
@@ -568,6 +759,7 @@ export function consumePrewarmedBashEditDiffSnapshot(
   cwd: string,
   toolUseId?: string,
   now: () => number = Date.now,
+  signal?: AbortSignal,
 ): Promise<BashEditDiffSnapshot | 'unavailable' | null> {
   const snapshots = getPrewarmedSnapshots()
   const nowMs = now()
@@ -581,7 +773,7 @@ export function consumePrewarmedBashEditDiffSnapshot(
     }
     cleanupPrewarmedSnapshotPromise(existing.promise)
   }
-  return takeBashEditDiffSnapshot(cwd)
+  return takeBashEditDiffSnapshot(cwd, signal)
 }
 
 export function discardPrewarmedBashEditDiffSnapshot(
@@ -615,11 +807,12 @@ export function _resetPrewarmedBashEditDiffSnapshotsForTesting(): void {
  */
 export async function diffBashEditDiffSnapshot(
   snapshot: BashEditDiffSnapshot,
+  signal?: AbortSignal,
 ): Promise<BashEditDiff> {
   const { repoRoot, gitDirectory, tree } = snapshot
   const env = { GIT_DIR: gitDirectory, GIT_WORK_TREE: repoRoot }
   try {
-    const nextTree = await syncPrivateIndexAndWriteTree(repoRoot, env)
+    const nextTree = await syncPrivateIndexAndWriteTree(repoRoot, env, signal)
     if (!nextTree) {
       return { files: [], moreFiles: 0, unavailable: true }
     }
@@ -637,7 +830,7 @@ export async function diffBashEditDiffSnapshot(
         tree,
         nextTree,
       ],
-      { cwd: repoRoot, env, timeout: 10_000 },
+      { cwd: repoRoot, env, timeout: BASH_EDIT_DIFF_LONG_TIMEOUT_MS, signal },
     )
     if (code !== 0) {
       return { files: [], moreFiles: 0, unavailable: true }
@@ -754,4 +947,264 @@ export function formatBashEditDiffForToolResult(
   }
   parts.push('</bash_edit_diff>')
   return parts.join('\n')
+}
+
+export type ObservedFileOrLink =
+  | Buffer
+  | { link: Buffer }
+  | 'missing'
+  | 'not-a-file'
+  | 'too-large'
+  | 'unreadable'
+
+/**
+ * Official 2.1.332 #24 (`Wsr` / `ysr`): read an observed path without following
+ * symlinks so symlinks yield `{ link: Buffer }` (readlink bytes) rather than
+ * dereferenced target file content.
+ */
+export async function readObservedFileOrLink(
+  filePath: string,
+  maxBytes: number,
+  platform: string = getPlatform(),
+): Promise<ObservedFileOrLink> {
+  const readLinkBytes = async (): Promise<ObservedFileOrLink> => {
+    try {
+      const target = await readlink(filePath, { encoding: 'buffer' })
+      if (target.length > maxBytes) return 'too-large'
+      return {
+        link:
+          platform === 'windows'
+            ? Buffer.from(target.toString('utf8').replaceAll('\\', '/'))
+            : target,
+      }
+    } catch {
+      return 'unreadable'
+    }
+  }
+  if (platform === 'windows') {
+    const st = await lstat(filePath).catch(() => null)
+    if (st?.isSymbolicLink()) return readLinkBytes()
+  }
+  let handle: Awaited<ReturnType<typeof open>> | undefined
+  try {
+    const flags =
+      fsConstants.O_RDONLY |
+      (platform === 'windows'
+        ? 0
+        : (fsConstants.O_NOFOLLOW ?? 0) |
+          (fsConstants.O_NONBLOCK ?? 0) |
+          (fsConstants.O_NOCTTY ?? 0))
+    handle = await open(filePath, flags)
+    const st = await handle.stat()
+    if (!st.isFile()) return 'not-a-file'
+    if (st.size > maxBytes) return 'too-large'
+    const buf = await handle.readFile()
+    return buf.length > maxBytes ? 'too-large' : buf
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? (err as { code?: unknown }).code
+        : undefined
+    if (code === 'ENOENT' || code === 'ENOTDIR') return 'missing'
+    if (code === 'ELOOP') return readLinkBytes()
+    if (code === 'EISDIR') return 'not-a-file'
+    return 'unreadable'
+  } finally {
+    await handle?.close().catch(() => {})
+  }
+}
+
+export type RecordedReadFileEntry = {
+  content: string
+  timestamp: number
+  isFullFile?: boolean
+}
+
+/**
+ * Official 2.1.332 #24 (`E9i` / `Isr`): resolve the "before" bytes for each
+ * observed path. When `symlinkPaths.has(relPath)` is true (i.e. the path on
+ * disk is a symlink), NEVER use `readFileState` (which holds dereferenced
+ * target content from a prior Read through the symlink); fall back to
+ * `lastSeen` or git `cat-file` (`missingFromCache`).
+ */
+export function resolveRecordedBeforeContent(params: {
+  repoRoot: string
+  paths: Iterable<string>
+  symlinkPaths: ReadonlySet<string>
+  readFileState?: ReadonlyMap<string, RecordedReadFileEntry>
+  lastSeen?: ReadonlyMap<string, { content: Buffer | null; at: number }>
+  basePaths?: ReadonlySet<string> | null
+  commandStartedAt: number
+}): {
+  before: Map<string, Buffer | null>
+  fromHost: Set<string>
+  needsGitLookup: string[]
+} {
+  const before = new Map<string, Buffer | null>()
+  const fromHost = new Set<string>()
+  const needsGitLookup: string[] = []
+  for (const relPath of params.paths) {
+    const prev = params.lastSeen?.get(relPath)
+    const readEntry = params.symlinkPaths.has(relPath)
+      ? undefined
+      : params.readFileState?.get(join(params.repoRoot, relPath))
+    if (
+      readEntry &&
+      readEntry.content !== '' &&
+      readEntry.isFullFile !== false &&
+      readEntry.timestamp < params.commandStartedAt &&
+      (!prev || readEntry.timestamp > prev.at)
+    ) {
+      before.set(relPath, Buffer.from(readEntry.content, 'utf8'))
+      fromHost.add(relPath)
+    } else if (prev) {
+      before.set(relPath, prev.content)
+    } else if (params.basePaths && !params.basePaths.has(relPath)) {
+      before.set(relPath, null)
+    } else {
+      needsGitLookup.push(relPath)
+    }
+  }
+  return { before, fromHost, needsGitLookup }
+}
+
+export type LinuxDirWatchState = {
+  root: string
+  realRoot: string
+  watchers: Map<string, FSWatcher>
+  ignored: Set<string>
+  failed: boolean
+  maxWatches: number
+  onChangedPath: (changedPath: string) => void
+  attachWatch: (dirPath: string) => boolean
+}
+
+function closeWatchersUnder(
+  watchers: Map<string, FSWatcher>,
+  dirPath: string,
+): void {
+  const prefix = dirPath + sep
+  for (const [key, watcher] of [...watchers]) {
+    if (key === dirPath || key.startsWith(prefix)) {
+      watcher.close()
+      watchers.delete(key)
+    }
+  }
+}
+
+/**
+ * Official 2.1.333 #275 (`Tve`): on Linux inotify, when a folder is removed
+ * and immediately re-created by a command (`rm -rf dir && mkdir dir && ...`),
+ * the initial `lstat(dir)` during the `rename` handler can return ENOENT.
+ * Wait `recheckDelayMs` (`Yrr = 5ms`), re-check `lstat` if the parent is still
+ * watched, verify `realpath`, re-attach the watcher, and record newly created
+ * files inside the re-created folder.
+ */
+export async function reattachRecreatedLinuxDirWatch(
+  state: LinuxDirWatchState,
+  dirPath: string,
+  recheckDelayMs = BASH_EDIT_DIFF_RECREATED_DIR_RECHECK_MS,
+): Promise<void> {
+  if (state.failed || state.ignored.has(dirPath)) return
+  const hadWatcher = state.watchers.has(dirPath)
+  if (hadWatcher) {
+    closeWatchersUnder(state.watchers, dirPath)
+    state.onChangedPath(dirPath + sep)
+  }
+  let statResult = await lstat(dirPath).catch(() => null)
+  const wasRecreated = statResult === null && hadWatcher
+  if (wasRecreated) {
+    await new Promise<void>(resolve => setTimeout(resolve, recheckDelayMs))
+    if (state.watchers.has(dirname(dirPath))) {
+      statResult = await lstat(dirPath).catch(() => null)
+    }
+  }
+  if (
+    statResult === null ||
+    !statResult.isDirectory() ||
+    state.failed ||
+    state.watchers.has(dirPath) ||
+    state.ignored.has(dirPath)
+  ) {
+    return
+  }
+  if (state.watchers.size >= state.maxWatches || !state.attachWatch(dirPath)) {
+    state.failed = true
+    return
+  }
+  let entries: Array<{ name: string | Buffer; isDirectory: () => boolean }>
+  try {
+    entries = await readdir(dirPath, { withFileTypes: true })
+  } catch {
+    return
+  }
+  if (wasRecreated) {
+    const resolvedDir = await realpath(dirPath).catch(() => null)
+    const expectedDir =
+      dirPath === state.root
+        ? state.realRoot
+        : dirPath.startsWith(state.root + sep)
+          ? join(state.realRoot, dirPath.slice(state.root.length + 1))
+          : dirPath
+    if (resolvedDir === null || resolvedDir !== expectedDir) {
+      closeWatchersUnder(state.watchers, dirPath)
+      return
+    }
+  }
+  if (state.ignored.has(dirPath)) return
+  for (const entry of entries) {
+    if (state.failed) return
+    const entryName = String(entry.name)
+    const childPath = join(dirPath, entryName)
+    if (entry.isDirectory()) {
+      if (entryName !== '.git' && !state.ignored.has(childPath)) {
+        await reattachRecreatedLinuxDirWatch(state, childPath, recheckDelayMs)
+      }
+    } else {
+      state.onChangedPath(childPath)
+    }
+  }
+}
+
+export function createSimpleLinuxDirWatcher(
+  root: string,
+  realRoot: string,
+  onChangedPath: (changedPath: string) => void,
+): LinuxDirWatchState {
+  const state: LinuxDirWatchState = {
+    root,
+    realRoot,
+    watchers: new Map(),
+    ignored: new Set(),
+    failed: false,
+    maxWatches: 30_000,
+    onChangedPath,
+    attachWatch(dirPath: string): boolean {
+      try {
+        const w = fsWatch(dirPath, { persistent: false }, (event, filename) => {
+          const full =
+            typeof filename === 'string' && filename.length > 0
+              ? join(dirPath, filename)
+              : null
+          if (full && event === 'rename') {
+            void reattachRecreatedLinuxDirWatch(state, full)
+          }
+          if (full) {
+            onChangedPath(full)
+          }
+        })
+        w.on('error', () => {
+          if (state.watchers.get(dirPath) === w) {
+            state.watchers.delete(dirPath)
+          }
+          w.close()
+        })
+        state.watchers.set(dirPath, w)
+        return true
+      } catch {
+        return false
+      }
+    },
+  }
+  return state
 }

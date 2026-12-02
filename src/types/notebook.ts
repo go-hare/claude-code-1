@@ -43,6 +43,7 @@ export type NotebookCell = {
   execution_count?: number | null // 代码格执行计数
   outputs?: NotebookCellOutput[] // 代码格输出列表
   metadata?: Record<string, unknown> // 额外元数据（编辑工具会写入）
+  attachments?: Record<string, unknown> // markdown/raw 附件（如粘贴图片）
 }
 
 /** Notebook 顶层 metadata 中与语言相关的子集。 */
@@ -63,7 +64,7 @@ export type NotebookContent = {
 /** 规范化后的内联图片载荷（送入模型 image block）。 */
 export type NotebookOutputImage = {
   image_data: string // base64 无空白
-  media_type: 'image/png' | 'image/jpeg' // MIME 子类型
+  media_type: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' // MIME 子类型
 }
 
 /** 经 `processOutput` 规范化后的流式输出（供工具消息使用）。 */

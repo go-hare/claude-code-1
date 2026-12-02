@@ -54,6 +54,21 @@ import designSyncPackage from './design-sync/package-source.md' with {
 import designSyncStorybook from './design-sync/storybook-source.md' with {
   type: 'text',
 }
+import designSyncStoryImportsMjs from './design-sync/lib/story-imports.mjs.txt' with {
+  type: 'text',
+}
+import designSyncSourceStorybookMjs from './design-sync/lib/source-storybook.mjs.txt' with {
+  type: 'text',
+}
+import designSyncPreviewGenStorybookMjs from './design-sync/lib/preview-gen-storybook.mjs.txt' with {
+  type: 'text',
+}
+import designSyncLayoutPreflightMjs from './design-sync/lib/layout-preflight.mjs.txt' with {
+  type: 'text',
+}
+import designSyncLayoutCssMjs from './design-sync/lib/layout-css.mjs.txt' with {
+  type: 'text',
+}
 import runMd from './run/SKILL.md' with { type: 'text' }
 import runElectronMd from './run/examples/electron.md' with { type: 'text' }
 import runSkillGeneratorMd from './run-skill-generator/SKILL.md' with {
@@ -89,6 +104,11 @@ export const DESIGN_SYNC_MD = designSyncMd
 export const DESIGN_SYNC_FILES: Record<string, string> = {
   'package-source.md': designSyncPackage,
   'storybook-source.md': designSyncStorybook,
+  'lib/story-imports.mjs': designSyncStoryImportsMjs,
+  'lib/source-storybook.mjs': designSyncSourceStorybookMjs,
+  'lib/preview-gen-storybook.mjs': designSyncPreviewGenStorybookMjs,
+  'lib/layout-preflight.mjs': designSyncLayoutPreflightMjs,
+  'lib/layout-css.mjs': designSyncLayoutCssMjs,
 }
 export const RUN_MD = runMd
 export const RUN_FILES: Record<string, string> = {

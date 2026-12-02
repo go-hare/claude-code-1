@@ -808,6 +808,7 @@ export function readPinnedUploadBytes(input: {
 export function readAdmittedUploadBytes(
   spelled: string,
   sha256: string,
+  maxBytes: number = ADMITTED_SOURCE_MAX_BYTES,
 ): { kind: 'ok'; bytes: Buffer } | { kind: 'unverified' } {
   if (isNetworkUncPath(spelled)) return { kind: 'unverified' }
   let listed: BigIntStats
@@ -819,7 +820,7 @@ export function readAdmittedUploadBytes(
   if (listed.isSymbolicLink() || !listed.isFile() || listed.nlink !== 1n) {
     return { kind: 'unverified' }
   }
-  if (listed.size > BigInt(ADMITTED_SOURCE_MAX_BYTES)) {
+  if (listed.size > BigInt(maxBytes)) {
     return { kind: 'unverified' }
   }
   const flags =
@@ -839,7 +840,7 @@ export function readAdmittedUploadBytes(
       opened.nlink !== 1n ||
       opened.ino !== listed.ino ||
       opened.dev !== listed.dev ||
-      opened.size > BigInt(ADMITTED_SOURCE_MAX_BYTES)
+      opened.size > BigInt(maxBytes)
     ) {
       return { kind: 'unverified' }
     }

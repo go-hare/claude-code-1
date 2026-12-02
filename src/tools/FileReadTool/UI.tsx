@@ -54,7 +54,7 @@ export function renderToolUseMessage(
     );
   }
   if (verbose && (offset || limit)) {
-    const startLine = offset ?? 1;
+    const startLine = Math.max(1, offset ?? 1);
     const lineRange = limit ? `lines ${startLine}-${startLine + limit - 1}` : `from line ${startLine}`;
     return (
       <>

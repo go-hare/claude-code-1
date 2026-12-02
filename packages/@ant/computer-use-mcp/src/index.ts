@@ -53,6 +53,7 @@ export { API_RESIZE_PARAMS, targetImageSize } from './imageResize.js'
 export type { ResizeParams } from './imageResize.js'
 
 export {
+  checkKeyFocusMatchesFrontmost,
   defersLockAcquire,
   handleToolCall,
   setComputerUseSessionHostResolver,

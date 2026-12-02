@@ -14,6 +14,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'path'
 import { getErrnoCode } from './errors.js'
 import {
   getFsImplementation,
+  isWindowsDriveRoot,
   resolveDeepestExistingAncestorSync,
   safeResolvePath,
 } from './fsOperations.js'
@@ -90,9 +91,20 @@ export function pathAncestors(filePath: string): string[] {
 export function pathIsApproved(
   approved: ReadonlySet<string>,
   filePath: string,
+  platform?: Parameters<typeof isWindowsDriveRoot>[1],
 ): boolean {
   if (approved.has(filePath) || approved.has(filePath.normalize('NFC'))) {
     return true
+  }
+  if (isWindowsDriveRoot(filePath, platform)) {
+    const drive = filePath[0]
+    if (
+      approved.has(`${drive}:\\`) ||
+      approved.has(`${drive}:/`) ||
+      approved.has(`${drive}:`)
+    ) {
+      return true
+    }
   }
   try {
     return approved.has(resolve(filePath))
@@ -504,8 +516,13 @@ export function collectSymlinkHops(filePath: string): string[] {
   } catch {
     // hop walk is best-effort; Jo below still records the resolved leaf
   }
-  const { resolvedPath, isSymlink } = safeResolvePath(fsImpl, t)
-  if (isSymlink && resolvedPath !== t) hops.add(resolvedPath)
+  const { resolvedPath, isSymlink, isCanonical } = safeResolvePath(fsImpl, t)
+  if ((isSymlink || isCanonical) && resolvedPath !== t) hops.add(resolvedPath)
+  if (isWindowsDriveRoot(t)) {
+    const drive = t[0]
+    hops.add(`${drive}:\\`)
+    hops.add(`${drive}:/`)
+  }
   return Array.from(hops)
 }
 

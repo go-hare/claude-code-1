@@ -29,7 +29,7 @@ export function formatLspServerStartFailureWarning(
   serverName: string,
   command: string,
   error: unknown,
-  opts?: { isNonInteractive?: boolean },
+  opts?: { isNonInteractive?: boolean; startupTimeoutMs?: number },
 ): string {
   const heading = `Language server "${sanitizeLspLabel(serverName)}" couldn't start`
   const hasWhitespace = /\s/.test(command)
@@ -40,6 +40,10 @@ export function formatLspServerStartFailureWarning(
     opts?.isNonInteractive ?? getIsNonInteractiveSession()
   const disableHint =
     "If you don't need it, disable the plugin that provides it."
+
+  if (opts?.startupTimeoutMs !== undefined) {
+    return `${heading}: it timed out, with no answer within ${opts.startupTimeoutMs}ms. If it needs longer, raise startupTimeout in the plugin's LSP config. ${disableHint}`
+  }
 
   switch (getErrnoCode(error)) {
     case 'ENOENT':
@@ -91,8 +95,14 @@ function emitLspStartFailureWarning(
   serverName: string,
   command: string,
   error: unknown,
+  startupTimeoutMs?: number,
 ): string {
-  const warning = formatLspServerStartFailureWarning(serverName, command, error)
+  const warning = formatLspServerStartFailureWarning(
+    serverName,
+    command,
+    error,
+    { startupTimeoutMs },
+  )
   for (const listener of getLspStartFailureWarningListeners()) {
     try {
       listener(serverName, warning)
@@ -130,6 +140,14 @@ const MAX_RETRIES_FOR_TRANSIENT_ERRORS = 3
  * Actual delays: 500ms, 1000ms, 2000ms
  */
 const RETRY_BASE_DELAY_MS = 500
+/** Gold 334 `RZn`: default request & silent-server startup wait timeout (60s, #204). */
+export const DEFAULT_LSP_REQUEST_TIMEOUT_MS = 60_000
+/** Gold 334 `KTs`: default graceful shutdown timeout (60s). */
+const DEFAULT_LSP_SHUTDOWN_TIMEOUT_MS = 60_000
+/** Gold 334 `vZn`: fast shutdown timeout when aborting a starting/failed server (1s). */
+const FAST_SHUTDOWN_TIMEOUT_MS = 1_000
+/** Max cap for explicit startupTimeout (same as gold `Zd` = 600s). */
+const MAX_STARTUP_TIMEOUT_MS = 600_000
 /**
  * LSP server instance interface returned by createLSPServerInstance.
  * Manages the lifecycle of a single LSP server with state tracking and health monitoring.
@@ -197,18 +215,6 @@ export function createLSPServerInstance(
   name: string,
   config: ScopedLspServerConfig,
 ): LSPServerInstance {
-  // Validate that unimplemented fields are not set
-  if (config.restartOnCrash !== undefined) {
-    throw new Error(
-      `LSP server '${name}': restartOnCrash is not yet implemented. Remove this field from the configuration.`,
-    )
-  }
-  if (config.shutdownTimeout !== undefined) {
-    throw new Error(
-      `LSP server '${name}': shutdownTimeout is not yet implemented. Remove this field from the configuration.`,
-    )
-  }
-
   // Private state encapsulated via closures. Lazy-require LSPClient so
   // vscode-jsonrpc (~129KB) only loads when an LSP server is actually
   // instantiated, not when the static import chain reaches this module.
@@ -223,6 +229,23 @@ export function createLSPServerInstance(
   let warnedStartFailure = false
   let restartCount = 0
   let crashRecoveryCount = 0
+  let maxRecoveryLogged = false
+  let inFlightStart: Promise<void> | undefined
+  let stoppedWhileStarting = false
+  let cleanupPromise: Promise<void> | undefined
+  let startBeganAt = 0
+  const startupTimeoutMs =
+    config.startupTimeout === undefined
+      ? undefined
+      : Math.min(config.startupTimeout, MAX_STARTUP_TIMEOUT_MS)
+  const startupTimeoutMessage = `LSP server '${name}' timed out after ${startupTimeoutMs}ms during initialization. If it needs longer, raise startupTimeout in the plugin's LSP config.`
+  const requestTimeoutMs =
+    config.requestTimeout ?? DEFAULT_LSP_REQUEST_TIMEOUT_MS
+  const stillStartingMessage = `LSP server '${name}' is still starting. It did not answer within ${requestTimeoutMs}ms. Try again later, or run /reload-plugins.`
+  const fastShutdownTimeoutMs = Math.min(
+    config.shutdownTimeout ?? FAST_SHUTDOWN_TIMEOUT_MS,
+    FAST_SHUTDOWN_TIMEOUT_MS,
+  )
   // Propagate crash state so ensureServerStarted can restart on next use.
   // Without this, state stays 'running' after crash and the server is never
   // restarted (zombie state).
@@ -232,34 +255,85 @@ export function createLSPServerInstance(
     crashRecoveryCount++
   })
 
+  function waitWithStartBudget(promise: Promise<void>): Promise<void> {
+    const elapsed =
+      startupTimeoutMs === undefined ? performance.now() - startBeganAt : 0
+    if (elapsed >= requestTimeoutMs) {
+      return Promise.reject(new Error(stillStartingMessage))
+    }
+    return withTimeout(
+      promise,
+      requestTimeoutMs - elapsed,
+      stillStartingMessage,
+    )
+  }
+
   /**
    * Starts the LSP server and initializes it with workspace information.
-   *
-   * If the server is already running or starting, this method returns immediately.
-   * On failure, sets state to 'error', logs for monitoring, and throws.
+   * Gold 334 `tt` / `st` / `yt` (#204):
+   * - If the server exits during startup, fails immediately.
+   * - If the server stays silent with no `startupTimeout` configured, the call
+   *   gives up after `requestTimeout` (60s by default) instead of hanging forever.
    *
    * @throws {Error} If server fails to start or initialize
    */
   async function start(): Promise<void> {
-    if (state === 'running' || state === 'starting') {
+    while (inFlightStart) {
+      if (state === 'starting') {
+        return waitWithStartBudget(inFlightStart)
+      }
+      await inFlightStart.catch(() => {})
+    }
+    if (state === 'running') {
       return
+    }
+    startBeganAt = performance.now()
+    inFlightStart = startImpl().finally(() => {
+      inFlightStart = undefined
+    })
+    if (startupTimeoutMs !== undefined) {
+      return inFlightStart
+    }
+    return waitWithStartBudget(inFlightStart)
+  }
+
+  async function startImpl(): Promise<void> {
+    if (
+      state === 'error' &&
+      crashRecoveryCount > 0 &&
+      config.restartOnCrash === false
+    ) {
+      throw (
+        lastError ??
+        new Error(`LSP server '${name}' crashed (restartOnCrash is false)`)
+      )
     }
 
     // Cap crash-recovery attempts so a persistently crashing server doesn't
     // spawn unbounded child processes on every incoming request.
     const maxRestarts = config.maxRestarts ?? 3
     if (state === 'error' && crashRecoveryCount > maxRestarts) {
-      const error = new Error(
-        `LSP server '${name}' exceeded max crash recovery attempts (${maxRestarts})`,
+      if (!maxRecoveryLogged) {
+        maxRecoveryLogged = true
+        const error = new Error(
+          `LSP server '${name}' exceeded max crash recovery attempts (${maxRestarts})` +
+            (lastError ? `; last crash: ${lastError.message}` : ''),
+        )
+        lastError = error
+        logError(error)
+      }
+      throw (
+        lastError ??
+        new Error(
+          `LSP server '${name}' exceeded max crash recovery attempts (${maxRestarts})`,
+        )
       )
-      lastError = error
-      logError(error)
-      throw error
     }
 
     let initPromise: Promise<unknown> | undefined
     try {
       state = 'starting'
+      stoppedWhileStarting = false
       logForDebugging(`Starting LSP server instance: ${name}`)
 
       // Start the client
@@ -345,34 +419,44 @@ export function createLSPServerInstance(
       }
 
       initPromise = client.initialize(initParams)
-      if (config.startupTimeout !== undefined) {
-        await withTimeout(
-          initPromise,
-          config.startupTimeout,
-          `LSP server '${name}' timed out after ${config.startupTimeout}ms during initialization`,
-        )
+      if (startupTimeoutMs !== undefined) {
+        await withTimeout(initPromise, startupTimeoutMs, startupTimeoutMessage)
       } else {
         await initPromise
+      }
+
+      if (state !== 'starting') {
+        throw lastError ?? new Error('LSP server crashed during startup')
       }
 
       state = 'running'
       startTime = new Date()
       crashRecoveryCount = 0
+      maxRecoveryLogged = false
+      lastStartWarning = undefined
       logForDebugging(`LSP server instance started: ${name}`)
     } catch (error) {
-      // Clean up the spawned child process on timeout/error
-      client.stop().catch(() => {})
       // Prevent unhandled rejection from abandoned initialize promise
       initPromise?.catch(() => {})
+      if (stoppedWhileStarting) {
+        throw new Error(`LSP server '${name}' was stopped while starting`)
+      }
+      // Clean up the spawned child process on timeout/error
+      cleanupPromise = client.stop(fastShutdownTimeoutMs).catch(() => {})
       state = 'error'
       lastError = error as Error
+      const timedOut = errorMessage(error) === startupTimeoutMessage
       if (!warnedStartFailure) {
         warnedStartFailure = true
         lastStartWarning = emitLspStartFailureWarning(
           name,
           config.command,
           error,
+          timedOut ? startupTimeoutMs : undefined,
         )
+      }
+      if (timedOut) {
+        crashRecoveryCount++
       }
       logError(error)
       throw error
@@ -391,13 +475,26 @@ export function createLSPServerInstance(
     if (state === 'stopped' || state === 'stopping') {
       return
     }
+    const wasStarting = state === 'starting'
+    stoppedWhileStarting = wasStarting
 
     try {
       state = 'stopping'
-      await client.stop()
+      if (cleanupPromise) {
+        await cleanupPromise
+      }
+      await client.stop(
+        wasStarting
+          ? fastShutdownTimeoutMs
+          : (config.shutdownTimeout ?? DEFAULT_LSP_SHUTDOWN_TIMEOUT_MS),
+      )
       state = 'stopped'
       logForDebugging(`LSP server instance stopped: ${name}`)
     } catch (error) {
+      if (wasStarting) {
+        state = 'stopped'
+        return
+      }
       state = 'error'
       lastError = error as Error
       logError(error)
@@ -479,6 +576,7 @@ export function createLSPServerInstance(
     }
 
     let lastAttemptError: Error | undefined
+    const timeoutMessage = `no response after ${requestTimeoutMs}ms`
 
     for (
       let attempt = 0;
@@ -486,7 +584,11 @@ export function createLSPServerInstance(
       attempt++
     ) {
       try {
-        return await client.sendRequest(method, params)
+        return await withTimeout(
+          client.sendRequest<T>(method, params),
+          requestTimeoutMs,
+          timeoutMessage,
+        )
       } catch (error) {
         lastAttemptError = error as Error
 

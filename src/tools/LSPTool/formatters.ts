@@ -34,14 +34,10 @@ function formatUri(uri: string | undefined, cwd?: string): string {
   }
 
   // Remove file:// protocol if present
-  // On Windows, file:///C:/path becomes /C:/path after replacing file://
-  // We need to strip the leading slash for Windows drive-letter paths
   let filePath = uri.replace(/^file:\/\//, '')
-  if (/^\/[A-Za-z]:/.test(filePath)) {
-    filePath = filePath.slice(1)
-  }
 
-  // Decode URI encoding - handle malformed URIs gracefully
+  // Decode URI encoding BEFORE checking for Windows drive letters so
+  // percent-encoded drive colons (e.g. file:///C%3A/foo) are handled too (#490).
   try {
     filePath = decodeURIComponent(filePath)
   } catch (error) {
@@ -52,6 +48,12 @@ function formatUri(uri: string | undefined, cwd?: string): string {
       { level: 'warn' },
     )
     // filePath already contains the un-decoded path, which is still usable
+  }
+
+  // On Windows, file:///C:/path (or file:///C%3A/path after decoding) becomes /C:/path
+  // Strip the leading slash for Windows drive-letter paths
+  if (/^\/[A-Za-z]:/.test(filePath)) {
+    filePath = filePath.slice(1)
   }
 
   // Convert to relative path if cwd is provided
@@ -302,6 +304,17 @@ function symbolKindToString(kind: SymbolKind): string {
 }
 
 /**
+ * Returns the 1-based line number of a symbol's name (`selectionRange`),
+ * falling back to `range` when `selectionRange` is absent (#525, gold `to`).
+ */
+function getSymbolStartLine(symbol: {
+  range: { start: { line: number } }
+  selectionRange?: { start: { line: number } }
+}): number {
+  return (symbol.selectionRange ?? symbol.range).start.line + 1
+}
+
+/**
  * Formats a single DocumentSymbol with indentation
  */
 function formatDocumentSymbolNode(
@@ -317,7 +330,7 @@ function formatDocumentSymbolNode(
     line += ` ${symbol.detail}`
   }
 
-  const symbolLine = symbol.range.start.line + 1
+  const symbolLine = getSymbolStartLine(symbol)
   line += ` - Line ${symbolLine}`
 
   lines.push(line)
@@ -439,7 +452,7 @@ function formatCallHierarchyItem(
   }
 
   const filePath = formatUri(item.uri, cwd)
-  const line = item.range.start.line + 1
+  const line = getSymbolStartLine(item)
   const kind = symbolKindToString(item.kind)
   let result = `${item.name} (${kind}) - ${filePath}:${line}`
   if (item.detail) {
@@ -513,7 +526,7 @@ export function formatIncomingCallsResult(
         continue // Already logged above
       }
       const kind = symbolKindToString(call.from.kind)
-      const line = call.from.range.start.line + 1
+      const line = getSymbolStartLine(call.from)
       let callLine = `  ${call.from.name} (${kind}) - Line ${line}`
 
       // Show call sites within the caller
@@ -573,7 +586,7 @@ export function formatOutgoingCallsResult(
         continue // Already logged above
       }
       const kind = symbolKindToString(call.to.kind)
-      const line = call.to.range.start.line + 1
+      const line = getSymbolStartLine(call.to)
       let callLine = `  ${call.to.name} (${kind}) - Line ${line}`
 
       // Show call sites within the current function

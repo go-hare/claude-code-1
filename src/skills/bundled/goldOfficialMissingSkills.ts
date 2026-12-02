@@ -18,6 +18,10 @@ import { ARTIFACT_TOOL_NAME } from 'src/tools/ArtifactTool/prompt.js'
 import { isArtifactToolEligible } from '../../utils/artifactUrl.js'
 import { applyDatavizCallout } from './datavizCallout.js'
 import {
+  DESIGN_SYNC_STILL_CONNECTING_PROMPT,
+  sessionOnceArtifactsServerSettles,
+} from './design-sync/designSyncRoad.js'
+import {
   CLAUDE_DESIGN_LIST_OPERATION,
   CLAUDE_DESIGN_TOOL_NAME,
   isClaudeDesignToolEnabled,
@@ -753,8 +757,11 @@ export function registerDesignSyncSkill(): void {
     userInvocable: true,
     isEnabled: () => isDesignSyncOffered(),
     files: DESIGN_SYNC_FILES,
-    async getPromptForCommand(args) {
-      let body = skillBody(DESIGN_SYNC_MD)
+    async getPromptForCommand(args, context) {
+      const settled = await sessionOnceArtifactsServerSettles(context)
+      let body = settled.isConnecting
+        ? DESIGN_SYNC_STILL_CONNECTING_PROMPT
+        : skillBody(DESIGN_SYNC_MD)
       if (args.trim()) {
         body += `\n\n## Hint\n\n\`\`\`\n${args.trim()}\n\`\`\``
       }

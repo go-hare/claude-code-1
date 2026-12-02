@@ -698,3 +698,193 @@ export function scrubBareGitRepoFiles(): void {
     }
   }
 }
+
+/**
+ * Official 2.1.333 #278 (`Sgt`, `IWr`, `Lvn`, `DWr`):
+ * Synchronously confirm whether a Linux bwrap pid 1 has already exited before
+ * falling back to the two-phase `scrubAfterCommand()` + `cleanupAfterCommand()`
+ * path. Previously `hasEnded()` only checked an async flag that hadn't resolved
+ * yet when the command exited, causing `scrubAfterCommand()` and
+ * `cleanupAfterCommand()` to both walk large `.git` directories (doubled pause).
+ */
+export const LINUX_SANDBOX_EXIT_POLL_TRIES = 20
+
+export type LinuxSandboxProcOps = {
+  statSync: (pid: number) => string | undefined
+  exists: (pid: number) => boolean
+  sleepSync?: (ms: number) => void
+}
+
+function defaultSleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+export function parseProcStatStartTimeAndState(
+  statLine: string,
+): { state: string; startTime: string; numThreads: number } | undefined {
+  const rparen = statLine.lastIndexOf(')')
+  if (rparen === -1) return undefined
+  const fields = statLine.slice(rparen + 2).split(' ')
+  const state = fields[0]
+  const numThreads = Number.parseInt(fields[17] ?? '', 10)
+  const startTime = fields[19]
+  if (!state || !startTime) return undefined
+  return { state, startTime, numThreads }
+}
+
+export function classifyLinuxSandboxPidStat(
+  statLine: string | undefined,
+  expectedStartTime: string,
+): 'gone' | 'running' | 'unknown' {
+  if (statLine === undefined) return 'gone'
+  const parsed = parseProcStatStartTimeAndState(statLine)
+  if (parsed === undefined) return 'unknown'
+  if (parsed.startTime !== expectedStartTime) return 'gone'
+  if (
+    (parsed.state === 'Z' || parsed.state === 'X') &&
+    parsed.numThreads === 1
+  ) {
+    return 'gone'
+  }
+  return 'running'
+}
+
+export class LinuxSandboxPidTracker {
+  private endedFlag = false
+  private failedFlag = false
+  private trackedPid: { pid: number; startTime: string } | undefined
+  private readonly ops: LinuxSandboxProcOps
+  private readonly endedPromise: Promise<void>
+  private readonly killFn?: () => Promise<void>
+
+  constructor(params: {
+    pid?: number
+    startTime?: string
+    ended?: Promise<void>
+    kill?: () => Promise<void>
+    ops?: LinuxSandboxProcOps
+  }) {
+    this.ops = params.ops ?? {
+      statSync(pid: number): string | undefined {
+        try {
+          // eslint-disable-next-line custom-rules/no-sync-fs -- #278 sync poll before double-scrub fallback
+          return readFileSync(`/proc/${pid}/stat`, 'utf8')
+        } catch (err) {
+          const code = getErrnoCode(err)
+          if (code === 'ENOENT' || code === 'ESRCH') return undefined
+          throw err
+        }
+      },
+      exists(pid: number): boolean {
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch (err) {
+          return getErrnoCode(err) === 'EPERM'
+        }
+      },
+    }
+    if (params.pid !== undefined && params.startTime) {
+      this.trackedPid = { pid: params.pid, startTime: params.startTime }
+    }
+    this.killFn = params.kill
+    this.endedPromise = (params.ended ?? Promise.resolve()).then(() => {
+      this.endedFlag = true
+    })
+  }
+
+  markFailed(): void {
+    this.failedFlag = true
+  }
+
+  /**
+   * Official 2.1.333 #278 (`Sgt.hasEnded`): poll `/proc/<pid>/stat` up to
+   * `LINUX_SANDBOX_EXIT_POLL_TRIES` (20) times with 1ms sleeps so an already-
+   * exiting bwrap process is observed as gone synchronously, avoiding a second
+   * full `.git` directory scan.
+   */
+  hasEnded(): boolean {
+    const info = this.trackedPid
+    if (this.endedFlag || this.failedFlag || info === undefined) {
+      return this.endedFlag
+    }
+    const sleepSync = this.ops.sleepSync ?? defaultSleepSync
+    try {
+      for (let i = 0; ; i++) {
+        const statLine = this.ops.statSync(info.pid)
+        const verdict =
+          statLine === undefined && this.ops.exists(info.pid)
+            ? 'running'
+            : classifyLinuxSandboxPidStat(statLine, info.startTime)
+        if (verdict !== 'running' || i === LINUX_SANDBOX_EXIT_POLL_TRIES) {
+          if (verdict === 'gone') {
+            this.endedFlag = true
+          }
+          return verdict === 'gone'
+        }
+        sleepSync(1)
+      }
+    } catch {
+      return false
+    }
+  }
+
+  ended(): Promise<void> {
+    return this.endedPromise
+  }
+
+  async kill(): Promise<void> {
+    await this.killFn?.()
+  }
+}
+
+/**
+ * Official 2.1.333 #278 (`Z3o` / `eXo`): run single-pass `cleanupAfterCommand`
+ * when the sandbox child has already ended (verified via `tracker.hasEnded()`),
+ * falling back to two-phase `scrubAfterCommand` + `kill` + `cleanupAfterCommand`
+ * only when the sandbox pid is genuinely still alive.
+ */
+export async function runSandboxedPostCommandCleanup(params: {
+  childExited: boolean
+  tracker?: LinuxSandboxPidTracker
+  cleanupAfterCommand: () => void
+  scrubAfterCommand: () => void
+  maxWaitMs?: number
+}): Promise<{ scrubCalls: number; cleanupCalls: number }> {
+  let scrubCalls = 0
+  let cleanupCalls = 0
+  const runCleanup = () => {
+    cleanupCalls++
+    params.cleanupAfterCommand()
+  }
+  const runScrub = () => {
+    scrubCalls++
+    params.scrubAfterCommand()
+  }
+  if (!params.childExited) {
+    runScrub()
+    return { scrubCalls, cleanupCalls }
+  }
+  if (params.tracker === undefined || params.tracker.hasEnded()) {
+    runCleanup()
+    return { scrubCalls, cleanupCalls }
+  }
+  const maxWaitMs = params.maxWaitMs ?? 250
+  const twoPhase = (async () => {
+    runScrub()
+    await params.tracker!.kill()
+    await params.tracker!.ended()
+    runCleanup()
+  })()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  await Promise.race([
+    twoPhase,
+    new Promise<void>(resolve => {
+      timer = setTimeout(resolve, maxWaitMs)
+      timer.unref?.()
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer)
+  })
+  return { scrubCalls, cleanupCalls }
+}

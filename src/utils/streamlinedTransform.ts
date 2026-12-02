@@ -104,11 +104,14 @@ function getToolSummaryText(counts: ToolCounts): string | undefined {
 }
 
 /**
- * Count tool uses in an assistant message and add to existing counts.
+ * Count tool uses in an assistant message and add to existing counts,
+ * recording each `tool_use.id -> category` so unrun/declined tool calls
+ * reported in subsequent `user` tool_result messages can be subtracted (#23).
  */
 function accumulateToolUses(
   message: SDKAssistantMessage,
   counts: ToolCounts,
+  toolCategoryById?: Map<string, keyof ToolCounts>,
 ): void {
   const content = message.message!.content
   if (!Array.isArray(content)) {
@@ -119,8 +122,83 @@ function accumulateToolUses(
     if (block.type === 'tool_use' && 'name' in block) {
       const category = categorizeToolName(block.name as string)
       counts[category]++
+      if (toolCategoryById && typeof block.id === 'string') {
+        toolCategoryById.set(block.id, category)
+      }
     }
   }
+}
+
+const REJECTED_TOOL_USE_PREFIX =
+  "The user doesn't want to proceed with this tool use."
+
+/**
+ * Gold 334 #23: identify tool_use_ids on a user message whose tool call never
+ * ran (declined permission prompt, cancelled sibling call behind a declined
+ * prompt in a restarted session, or `tool_result_meta` carrying
+ * `non_execution_kind` / `call_ended: 'not_started'`).
+ */
+export function extractUnrunToolUseIdsFromUserMessage(
+  message: StdoutMessage,
+): string[] {
+  if (message.type !== 'user') return []
+  const ext = message as unknown as {
+    message?: { content?: unknown }
+    tool_result_meta?: Array<{
+      id?: string
+      non_execution_kind?: string
+      call_ended?: string
+      permission_decision?: { decision?: string }
+    }>
+    toolDenialKind?: string
+    remoteToolDenialKind?: string
+    toolCallEnded?: string
+    toolUseResult?: unknown
+  }
+  const unrunIds = new Set<string>()
+  if (Array.isArray(ext.tool_result_meta)) {
+    for (const entry of ext.tool_result_meta) {
+      if (
+        typeof entry?.id === 'string' &&
+        (entry.call_ended === 'not_started' ||
+          typeof entry.non_execution_kind === 'string' ||
+          entry.permission_decision?.decision === 'reject')
+      ) {
+        unrunIds.add(entry.id)
+      }
+    }
+  }
+  const content = ext.message?.content
+  if (Array.isArray(content)) {
+    const hasMessageLevelDenial =
+      ext.toolCallEnded === 'not_started' ||
+      typeof ext.toolDenialKind === 'string' ||
+      typeof ext.remoteToolDenialKind === 'string' ||
+      ext.toolUseResult === 'User rejected tool use'
+    for (const block of content) {
+      if (
+        typeof block === 'object' &&
+        block !== null &&
+        (block as { type?: unknown }).type === 'tool_result' &&
+        typeof (block as { tool_use_id?: unknown }).tool_use_id === 'string'
+      ) {
+        const tr = block as {
+          tool_use_id: string
+          is_error?: boolean
+          content?: unknown
+        }
+        if (
+          hasMessageLevelDenial ||
+          (tr.is_error === true &&
+            typeof tr.content === 'string' &&
+            tr.content.startsWith(REJECTED_TOOL_USE_PREFIX))
+        ) {
+          unrunIds.add(tr.tool_use_id)
+        }
+      }
+    }
+  }
+  return [...unrunIds]
 }
 
 /**
@@ -131,6 +209,7 @@ export function createStreamlinedTransformer(): (
   message: StdoutMessage,
 ) => StdoutMessage | null {
   let cumulativeCounts = createEmptyToolCounts()
+  const toolCategoryById = new Map<string, keyof ToolCounts>()
 
   return function transformToStreamlined(
     message: StdoutMessage,
@@ -148,11 +227,13 @@ export function createStreamlinedTransformer(): (
         accumulateToolUses(
           message as unknown as SDKAssistantMessage,
           cumulativeCounts,
+          toolCategoryById,
         )
 
         if (text.length > 0) {
           // Text message: emit text only, reset counts
           cumulativeCounts = createEmptyToolCounts()
+          toolCategoryById.clear()
           return {
             type: 'streamlined_text',
             text,
@@ -175,12 +256,28 @@ export function createStreamlinedTransformer(): (
         }
       }
 
+      case 'user': {
+        // Gold 334 #23: subtract tool calls that never ran (declined /
+        // not_started) so subsequent summary lines do not count them as done.
+        const unrunIds = extractUnrunToolUseIdsFromUserMessage(message)
+        for (const id of unrunIds) {
+          const category = toolCategoryById.get(id)
+          if (category !== undefined) {
+            cumulativeCounts[category] = Math.max(
+              0,
+              cumulativeCounts[category] - 1,
+            )
+            toolCategoryById.delete(id)
+          }
+        }
+        return null
+      }
+
       case 'result':
         // Keep result messages as-is (they have structured_output, permission_denials)
         return message
 
       case 'system':
-      case 'user':
       case 'stream_event':
       case 'tool_progress':
       case 'auth_status':

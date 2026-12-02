@@ -49,8 +49,18 @@ const MAX_TOTAL_DIAGNOSTICS = 30
 // Max files to track for deduplication - prevents unbounded memory growth
 const MAX_DELIVERED_FILES = 500
 
+type FirstPendingEntry = {
+  file: DiagnosticFile
+  publishers: Set<string>
+}
+
 type LspDiagnosticSessionState = {
   pendingDiagnostics: Map<string, PendingLSPDiagnostic>
+  // Gold 334 UZn.firstPending (#240): coalesce repeated publishDiagnostics for
+  // the same file URI while idle or during long commands so pending memory
+  // stays bounded and the next turn does not freeze deduplicating thousands of
+  // duplicate entries.
+  firstPending: Map<string, FirstPendingEntry>
   // Cross-turn deduplication: tracks diagnostics that have been delivered
   // Maps file URI to a set of diagnostic keys (hash of message+severity+range)
   // Using LRUCache to prevent unbounded growth in long sessions
@@ -60,6 +70,7 @@ type LspDiagnosticSessionState = {
 const lspDiagnosticStateSlot = new RootSessionSlot<LspDiagnosticSessionState>(
   () => ({
     pendingDiagnostics: new Map<string, PendingLSPDiagnostic>(),
+    firstPending: new Map<string, FirstPendingEntry>(),
     deliveredDiagnostics: new LRUCache<string, Set<string>>({
       max: MAX_DELIVERED_FILES,
     }),
@@ -79,9 +90,11 @@ function getLspDiagnosticState(): LspDiagnosticSessionState {
  */
 export function registerPendingLSPDiagnostic({
   serverName,
+  plugin,
   files,
 }: {
   serverName: string
+  plugin?: string
   files: DiagnosticFile[]
 }): void {
   // Use UUID for guaranteed uniqueness (handles rapid registrations)
@@ -91,13 +104,44 @@ export function registerPendingLSPDiagnostic({
     `LSP Diagnostics: Registering ${files.length} diagnostic file(s) from ${serverName} (ID: ${diagnosticId})`,
   )
 
-  const { pendingDiagnostics } = getLspDiagnosticState()
-  pendingDiagnostics.set(diagnosticId, {
-    serverName,
-    files,
-    timestamp: Date.now(),
-    attachmentSent: false,
+  const { pendingDiagnostics, firstPending, deliveredDiagnostics } =
+    getLspDiagnosticState()
+  const publisherKey = jsonStringify([serverName, plugin])
+  const keptFiles = files.flatMap(file => {
+    const existing = firstPending.get(file.uri)
+    if (!existing) {
+      const copy: DiagnosticFile = {
+        ...file,
+        diagnostics: [...file.diagnostics],
+      }
+      firstPending.set(file.uri, {
+        file: copy,
+        publishers: new Set([publisherKey]),
+      })
+      return [copy]
+    }
+    try {
+      existing.file.diagnostics =
+        deliverableFiles([existing.file, file], deliveredDiagnostics, 'peek')[0]
+          ?.diagnostics ?? []
+    } catch {
+      return [file]
+    }
+    if (existing.publishers.has(publisherKey)) {
+      return []
+    }
+    existing.publishers.add(publisherKey)
+    return [{ uri: file.uri, diagnostics: [] }]
   })
+
+  if (keptFiles.length > 0 || files.length === 0) {
+    pendingDiagnostics.set(diagnosticId, {
+      serverName,
+      files: keptFiles,
+      timestamp: Date.now(),
+      attachmentSent: false,
+    })
+  }
 }
 
 /**
@@ -140,64 +184,74 @@ function createDiagnosticKey(diag: {
 }
 
 /**
- * Deduplicates diagnostics by file URI and diagnostic content.
- * Also filters out diagnostics that were already delivered in previous turns.
- * Two diagnostics are considered duplicates if they have the same:
- * - File URI
- * - Range (start/end line and character)
- * - Message
- * - Severity
- * - Source and code (if present)
+ * Deduplicates and caps diagnostics by file URI and diagnostic content.
+ * Matches gold 334 `UZn.deliverableFiles(files, cacheMethod)`.
  */
-function deduplicateDiagnosticFiles(
+function deliverableFiles(
   allFiles: DiagnosticFile[],
   deliveredDiagnostics: LRUCache<string, Set<string>>,
+  cacheMethod: 'get' | 'peek',
 ): DiagnosticFile[] {
-  // Group diagnostics by file URI
-  const fileMap = new Map<string, Set<string>>()
-  const dedupedFiles: DiagnosticFile[] = []
-
-  for (const file of allFiles) {
-    if (!fileMap.has(file.uri)) {
-      fileMap.set(file.uri, new Set())
-      dedupedFiles.push({ uri: file.uri, diagnostics: [] })
+  const byUri = new Map<
+    string,
+    {
+      published: DiagnosticFile[]
+      previouslyDelivered: Set<string> | undefined
     }
+  >()
+  for (const file of allFiles) {
+    const existing = byUri.get(file.uri)
+    if (existing) {
+      existing.published.push(file)
+    } else {
+      byUri.set(file.uri, {
+        published: [file],
+        previouslyDelivered: deliveredDiagnostics[cacheMethod](file.uri),
+      })
+    }
+  }
 
-    const seenDiagnostics = fileMap.get(file.uri)!
-    const dedupedFile = dedupedFiles.find(f => f.uri === file.uri)!
-
-    // Get previously delivered diagnostics for this file (for cross-turn dedup)
-    const previouslyDelivered = deliveredDiagnostics.get(file.uri) || new Set()
-
-    for (const diag of file.diagnostics) {
+  const dedupedFiles: DiagnosticFile[] = []
+  let remainingTotal = MAX_TOTAL_DIAGNOSTICS
+  for (const [uri, { published, previouslyDelivered }] of byUri) {
+    if (remainingTotal === 0) break
+    const seen = new Set<string>()
+    const kept: DiagnosticFile['diagnostics'] = []
+    const sorted = published
+      .flatMap(f => f.diagnostics)
+      .sort(
+        (a, b) => severityToNumber(a.severity) - severityToNumber(b.severity),
+      )
+    for (const diag of sorted) {
+      if (kept.length === MAX_DIAGNOSTICS_PER_FILE || remainingTotal === 0) {
+        break
+      }
       try {
         const key = createDiagnosticKey(diag)
-
-        // Skip if already seen in this batch OR already delivered in previous turns
-        if (seenDiagnostics.has(key) || previouslyDelivered.has(key)) {
+        if (seen.has(key) || previouslyDelivered?.has(key)) {
           continue
         }
-
-        seenDiagnostics.add(key)
-        dedupedFile.diagnostics.push(diag)
+        seen.add(key)
       } catch (error: unknown) {
         const err = toError(error)
         const truncatedMessage =
           diag.message?.substring(0, 100) || '<no message>'
         logError(
           new Error(
-            `Failed to deduplicate diagnostic in ${file.uri}: ${err.message}. ` +
+            `Failed to deduplicate diagnostic in ${uri}: ${err.message}. ` +
               `Diagnostic message: ${truncatedMessage}`,
           ),
         )
-        // Include the diagnostic anyway to avoid losing information
-        dedupedFile.diagnostics.push(diag)
       }
+      kept.push(diag)
+      remainingTotal--
+    }
+    if (kept.length > 0) {
+      dedupedFiles.push({ uri, diagnostics: kept })
     }
   }
 
-  // Filter out files with no diagnostics after deduplication
-  return dedupedFiles.filter(f => f.diagnostics.length > 0)
+  return dedupedFiles
 }
 
 /**
@@ -211,7 +265,8 @@ export function checkForLSPDiagnostics(): Array<{
   serverName: string
   files: DiagnosticFile[]
 }> {
-  const { pendingDiagnostics, deliveredDiagnostics } = getLspDiagnosticState()
+  const { pendingDiagnostics, firstPending, deliveredDiagnostics } =
+    getLspDiagnosticState()
   logForDebugging(
     `LSP Diagnostics: Checking registry - ${pendingDiagnostics.size} pending`,
   )
@@ -236,7 +291,7 @@ export function checkForLSPDiagnostics(): Array<{
   // Deduplicate diagnostics across all files
   let dedupedFiles: DiagnosticFile[]
   try {
-    dedupedFiles = deduplicateDiagnosticFiles(allFiles, deliveredDiagnostics)
+    dedupedFiles = deliverableFiles(allFiles, deliveredDiagnostics, 'get')
   } catch (error: unknown) {
     const err = toError(error)
     logError(new Error(`Failed to deduplicate LSP diagnostics: ${err.message}`))
@@ -244,17 +299,12 @@ export function checkForLSPDiagnostics(): Array<{
     dedupedFiles = allFiles
   }
 
-  // Only mark as sent AFTER successful deduplication, then delete from map.
-  // Entries are tracked in deliveredDiagnostics LRU for dedup, so we don't
-  // need to keep them in pendingDiagnostics after delivery.
+  // Only mark as sent AFTER successful deduplication, then clear pending maps.
   for (const diagnostic of diagnosticsToMark) {
     diagnostic.attachmentSent = true
   }
-  for (const [id, diagnostic] of pendingDiagnostics) {
-    if (diagnostic.attachmentSent) {
-      pendingDiagnostics.delete(id)
-    }
-  }
+  pendingDiagnostics.clear()
+  firstPending.clear()
 
   const originalCount = allFiles.reduce(
     (sum, f) => sum + f.diagnostics.length,
@@ -362,11 +412,12 @@ export function checkForLSPDiagnostics(): Array<{
  * and should only be cleared when files are edited or on session reset.
  */
 export function clearAllLSPDiagnostics(): void {
-  const { pendingDiagnostics } = getLspDiagnosticState()
+  const { pendingDiagnostics, firstPending } = getLspDiagnosticState()
   logForDebugging(
     `LSP Diagnostics: Clearing ${pendingDiagnostics.size} pending diagnostic(s)`,
   )
   pendingDiagnostics.clear()
+  firstPending.clear()
 }
 
 /**
@@ -374,12 +425,45 @@ export function clearAllLSPDiagnostics(): void {
  * Used on session reset or for testing.
  */
 export function resetAllLSPDiagnosticState(): void {
-  const { pendingDiagnostics, deliveredDiagnostics } = getLspDiagnosticState()
+  const { pendingDiagnostics, firstPending, deliveredDiagnostics } =
+    getLspDiagnosticState()
   logForDebugging(
     `LSP Diagnostics: Resetting all state (${pendingDiagnostics.size} pending, ${deliveredDiagnostics.size} files tracked)`,
   )
   pendingDiagnostics.clear()
+  firstPending.clear()
   deliveredDiagnostics.clear()
+}
+
+/**
+ * Clear pending diagnostics referencing a specific file URI (#240, gold `qZn`).
+ */
+export function clearPendingDiagnosticsForFile(fileUri: string): void {
+  const { pendingDiagnostics, firstPending } = getLspDiagnosticState()
+  firstPending.delete(fileUri)
+  let purged = 0
+  for (const [id, entry] of pendingDiagnostics) {
+    const remaining = entry.files.filter(f => f.uri !== fileUri)
+    if (remaining.length === entry.files.length) continue
+    if (remaining.length === 0) {
+      pendingDiagnostics.delete(id)
+    } else {
+      entry.files = remaining
+    }
+    purged++
+  }
+  if (purged > 0) {
+    logForDebugging(
+      `LSP Diagnostics: Purged ${purged} pending entry(ies) referencing ${fileUri}`,
+    )
+  }
+}
+
+/**
+ * Returns the number of pending diagnostic batches in the registry.
+ */
+export function getPendingDiagnosticCount(): number {
+  return getLspDiagnosticState().pendingDiagnostics.size
 }
 
 /**

@@ -32,8 +32,10 @@ import { logForDebugging } from '../debug.js';
 import { detectImageFormatFromBase64 } from '../imageResizer.js';
 import { getActiveSessionFromAls, getBootstrapSessionHost, HostSlot, runWithSession } from '../sessionHost.js';
 import { checkComputerUseLock, tryAcquireComputerUseLock } from './computerUseLock.js';
-import { registerEscHotkey } from './escHotkey.js';
+import { getTerminalBundleId } from './common.js';
+import { handleEscapeBetweenCalls, registerEscHotkey } from './escHotkey.js';
 import { getChicagoCoordinateMode } from './gates.js';
+import { requireComputerUseInput } from './inputLoader.js';
 import {
   ensureComputerUseSessionHostResolver,
   getComputerUseHostAdapter,
@@ -64,11 +66,13 @@ type Binding = {
 type WrapperHostState = {
   binding: Binding | undefined;
   currentToolUseContext: ToolUseContext | undefined;
+  callsInFlight: number;
 };
 
 const wrapperHostSlot = new HostSlot<WrapperHostState>(() => ({
   binding: undefined,
   currentToolUseContext: undefined,
+  callsInFlight: 0,
 }));
 
 function getWrapperHostState(): WrapperHostState {
@@ -261,14 +265,41 @@ export function buildSessionContext(): ComputerUseSessionContext {
         // holds a pump retain until unregisterEscHotkey() in cleanup.ts.
         const capturedSession = getActiveSessionFromAls();
         const escRegistered = registerEscHotkey(() => {
-          const abortTurn = (): void => {
+          const handleEsc = (): void => {
+            const state = getWrapperHostState();
+            const currentContext = state.currentToolUseContext;
+            if (!currentContext) return;
+            if (state.callsInFlight === 0) {
+              // Official 2.1.334 (#39, gold `U(e)`): between actions, Esc when
+              // Claude Code's window or an allowed app is in front stops
+              // computer use (or forwards CSI-u Esc to focused terminal prompt).
+              try {
+                const frontmostBundleId = requireComputerUseInput().getFrontmostAppInfo()?.bundleId;
+                const allowedBundleIds = (currentContext.getAppState().computerUseMcpState?.allowedApps ?? []).map(
+                  app => app.bundleId,
+                );
+                handleEscapeBetweenCalls({
+                  frontmostBundleId,
+                  terminalBundleId: getTerminalBundleId(),
+                  allowedBundleIds,
+                  isSubagent: currentContext.agentId !== undefined,
+                  hasActiveTurn: !currentContext.abortController.signal.aborted,
+                  onStopTurn: () => {
+                    currentContext.abortController.abort();
+                  },
+                });
+              } catch (err) {
+                logForDebugging(`[cu-esc] escape between calls threw: ${String(err)}`);
+              }
+              return;
+            }
             logForDebugging('[cu-esc] user escape, aborting turn');
-            tuc().abortController.abort();
+            currentContext.abortController.abort();
           };
           if (capturedSession !== undefined && getActiveSessionFromAls() !== capturedSession) {
-            runWithSession(capturedSession, abortTurn);
+            runWithSession(capturedSession, handleEsc);
           } else {
-            abortTurn();
+            handleEsc();
           }
         });
         tuc().sendOSNotification?.({
@@ -312,10 +343,17 @@ type ComputerUseMCPToolOverrides = ReturnType<typeof getComputerUseMCPRenderingO
 
 export function getComputerUseMCPToolOverrides(toolName: string): ComputerUseMCPToolOverrides {
   const call: CallOverride = async (args, context: ToolUseContext) => {
-    getWrapperHostState().currentToolUseContext = context;
-    const { dispatch } = getOrBind();
-
-    const { telemetry, ...result } = await dispatch(toolName, args);
+    const hostState = getWrapperHostState();
+    hostState.currentToolUseContext = context;
+    hostState.callsInFlight++;
+    let dispatchResult: CuCallToolResult;
+    try {
+      const { dispatch } = getOrBind();
+      dispatchResult = await dispatch(toolName, args);
+    } finally {
+      hostState.callsInFlight--;
+    }
+    const { telemetry, ...result } = dispatchResult;
 
     if (telemetry?.error_kind) {
       logForDebugging(`[Computer Use MCP] ${toolName} error_kind=${telemetry.error_kind}`);

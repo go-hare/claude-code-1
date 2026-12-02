@@ -1,4 +1,5 @@
 import { type ChildProcess, spawn } from 'child_process'
+import type { Readable } from 'stream'
 import {
   createMessageConnection,
   type MessageConnection,
@@ -11,10 +12,95 @@ import type {
   InitializeResult,
   ServerCapabilities,
 } from 'vscode-languageserver-protocol'
-import { logForDebugging } from '../../utils/debug.js'
+import { logForDebugging, mayWriteDebugLog } from '../../utils/debug.js'
 import { errorMessage } from '../../utils/errors.js'
 import { logError } from '../../utils/log.js'
+import { sleep } from '../../utils/sleep.js'
 import { subprocessEnv } from '../../utils/subprocessEnv.js'
+
+const STDERR_THROTTLE_WINDOW_MS = 100
+const STDERR_THROTTLE_MAX_BYTES = 2_000_000
+const STDERR_THROTTLE_CHUNK_OVERHEAD = 1_000
+const STDERR_THROTTLE_BURST_BUDGET_MS = 3_000
+const STDERR_THROTTLE_LOW_WATER_BYTES = STDERR_THROTTLE_MAX_BYTES / 10
+
+function yieldNextTurn(): Promise<void> {
+  if (typeof setImmediate === 'function') {
+    return new Promise(resolve => setImmediate(resolve))
+  }
+  return sleep(0)
+}
+
+/**
+ * Gold 334 `nFe` (#27): throttle/yield a child process stderr stream so a
+ * language server flooding stderr (especially with debug logging on) cannot
+ * starve keystrokes on the event loop.
+ */
+export function throttleChildStderrStream(
+  stream: Readable,
+  shouldYieldImmediately: () => boolean = () => false,
+  canUseBurstBudget: () => boolean = () => false,
+): void {
+  let windowEnd = 0
+  let bytesInWindow = 0
+  let burstBudgetMs = STDERR_THROTTLE_BURST_BUDGET_MS
+  let bursting = false
+  let paused = false
+
+  stream.on('data', (chunk: Buffer | string) => {
+    if (shouldYieldImmediately()) {
+      stream.pause()
+      void yieldNextTurn().then(() => stream.resume())
+      return
+    }
+    const now = performance.now()
+    if (now >= windowEnd) {
+      if (bytesInWindow < STDERR_THROTTLE_LOW_WATER_BYTES) {
+        burstBudgetMs += STDERR_THROTTLE_WINDOW_MS
+        bursting = false
+      } else if (bursting && bytesInWindow <= STDERR_THROTTLE_MAX_BYTES) {
+        burstBudgetMs -= STDERR_THROTTLE_WINDOW_MS
+      }
+      if (now - windowEnd >= STDERR_THROTTLE_WINDOW_MS) {
+        burstBudgetMs += now - windowEnd
+      }
+      burstBudgetMs = Math.max(
+        0,
+        Math.min(burstBudgetMs, STDERR_THROTTLE_BURST_BUDGET_MS),
+      )
+      bursting &&= burstBudgetMs > 0
+      windowEnd = now + STDERR_THROTTLE_WINDOW_MS
+      bytesInWindow = 0
+    }
+    bytesInWindow += chunk.length + STDERR_THROTTLE_CHUNK_OVERHEAD
+    const overLimit = bytesInWindow > STDERR_THROTTLE_MAX_BYTES
+    if (!overLimit && !bursting) return
+    stream.pause()
+    if (paused) return
+    paused = true
+    let delayMs = 0
+    if (overLimit) {
+      delayMs = windowEnd - now
+      if (canUseBurstBudget()) {
+        delayMs = Math.max(0, delayMs - burstBudgetMs)
+        burstBudgetMs = Math.max(0, burstBudgetMs - STDERR_THROTTLE_WINDOW_MS)
+      }
+      windowEnd = now + delayMs
+      bursting = delayMs === 0
+    }
+    void (delayMs > 0 ? sleep(delayMs) : yieldNextTurn()).then(() => {
+      windowEnd = Math.max(windowEnd, performance.now())
+      stream.read(
+        stream.readableEncoding
+          ? undefined
+          : Math.min(stream.readableLength, stream.readableHighWaterMark),
+      )
+      paused = false
+      stream.resume()
+    })
+  })
+}
+
 /**
  * LSP client interface.
  */
@@ -37,7 +123,7 @@ export type LSPClient = {
     method: string,
     handler: (params: TParams) => TResult | Promise<TResult>,
   ) => void
-  stop: () => Promise<void>
+  stop: (timeoutMs?: number) => Promise<void>
 }
 
 /**
@@ -57,9 +143,16 @@ export function createLSPClient(
   let connection: MessageConnection | undefined
   let capabilities: ServerCapabilities | undefined
   let isInitialized = false
+  let hasInitializedOnce = false
   let startFailed = false
   let startError: Error | undefined
   let isStopping = false // Track intentional shutdown to avoid spurious error logging
+  let stderrListener: ((data: string) => void) | undefined
+  let processErrorListener: ((error: Error) => void) | undefined
+  let processExitListener:
+    | ((code: number | null, signal: NodeJS.Signals | null) => void)
+    | undefined
+  let stdinErrorListener: ((error: Error) => void) | undefined
   // Queue handlers registered before connection ready (lazy initialization support)
   const pendingHandlers: Array<{
     method: string
@@ -73,6 +166,55 @@ export function createLSPClient(
   function checkStartFailed(): void {
     if (startFailed) {
       throw startError || new Error(`LSP server ${serverName} failed to start`)
+    }
+  }
+
+  function disposeConnectionSafe(conn: MessageConnection | undefined): void {
+    if (!conn) return
+    try {
+      conn.dispose()
+    } catch (error) {
+      logForDebugging(
+        `Connection disposal failed for ${serverName}: ${errorMessage(error)}`,
+      )
+    }
+  }
+
+  function cleanupChildProcess(
+    child: ChildProcess,
+    conn: MessageConnection | undefined,
+  ): void {
+    disposeConnectionSafe(conn)
+    if (child === process) {
+      if (processErrorListener) {
+        child.removeListener('error', processErrorListener)
+      }
+      if (processExitListener) {
+        child.removeListener('exit', processExitListener)
+      }
+      if (child.stdin && stdinErrorListener) {
+        child.stdin.removeListener('error', stdinErrorListener)
+      }
+      if (child.stderr && stderrListener) {
+        child.stderr.removeListener('data', stderrListener)
+      }
+      processErrorListener = undefined
+      processExitListener = undefined
+      stdinErrorListener = undefined
+      stderrListener = undefined
+    }
+    if (
+      typeof child.exitCode === 'number' ||
+      typeof child.signalCode === 'string'
+    ) {
+      return
+    }
+    try {
+      child.kill()
+    } catch (error) {
+      logForDebugging(
+        `Process kill failed for ${serverName} (may already be dead): ${errorMessage(error)}`,
+      )
     }
   }
 
@@ -93,6 +235,11 @@ export function createLSPClient(
         cwd?: string
       },
     ): Promise<void> {
+      startFailed = false
+      startError = undefined
+      isInitialized = false
+      hasInitializedOnce = false
+      isStopping = false
       try {
         // 1. Spawn LSP server process
         process = spawn(command, args, {
@@ -130,18 +277,26 @@ export function createLSPClient(
           spawnedProcess.once('error', onError)
         })
 
-        // Capture stderr for server diagnostics and errors
+        // Capture stderr for server diagnostics and errors, with gold 334 nFe
+        // flood throttling so debug logging never starves keystrokes (#27).
         if (process.stderr) {
-          process.stderr.on('data', (data: Buffer) => {
-            const output = data.toString().trim()
+          stderrListener = (data: string) => {
+            const output = data.trim()
             if (output) {
               logForDebugging(`[LSP SERVER ${serverName}] ${output}`)
             }
-          })
+          }
+          process.stderr.setEncoding('utf8').on('data', stderrListener)
+          throttleChildStderrStream(
+            process.stderr,
+            () => process === spawnedProcess && mayWriteDebugLog(),
+            () => process === spawnedProcess,
+          )
         }
 
         // Handle process errors (after successful spawn, e.g., crash during operation)
-        process.on('error', error => {
+        processErrorListener = error => {
+          if (process !== spawnedProcess) return
           if (!isStopping) {
             startFailed = true
             startError = error
@@ -151,31 +306,46 @@ export function createLSPClient(
               ),
             )
           }
-        })
+        }
+        process.on('error', processErrorListener)
 
-        process.on('exit', (code, _signal) => {
-          if (code !== 0 && code !== null && !isStopping) {
+        // Gold 334 #204: fail pending initialize/requests immediately when the
+        // server exits during startup (even with exit code 0) or crashes later.
+        processExitListener = (code, signal) => {
+          if (process !== spawnedProcess) return
+          const unexpectedExit =
+            code === null ? signal !== null : code !== 0 || !hasInitializedOnce
+          if (unexpectedExit && !isStopping) {
             isInitialized = false
-            startFailed = false
-            startError = undefined
-            const crashError = new Error(
-              `LSP server ${serverName} crashed with exit code ${code}`,
-            )
+            const exitDetail =
+              code === null ? `killed by signal ${signal}` : `exit code ${code}`
+            const message =
+              code === 0
+                ? `LSP server ${serverName} exited with code 0 before it finished starting`
+                : `LSP server ${serverName} crashed with ${exitDetail}`
+            const crashError = new Error(message)
             logError(crashError)
+            startFailed = true
+            startError = crashError
+            cleanupChildProcess(spawnedProcess, connection)
+            process = undefined
+            connection = undefined
             onCrash?.(crashError)
           }
-        })
+        }
+        process.on('exit', processExitListener)
 
         // Handle stdin stream errors to prevent unhandled promise rejections
         // when the LSP server process exits before we finish writing
-        process.stdin.on('error', (error: Error) => {
+        stdinErrorListener = (error: Error) => {
           if (!isStopping) {
             logForDebugging(
               `LSP server ${serverName} stdin error: ${error.message}`,
             )
           }
           // Error is logged but not thrown - the connection error handler will catch this
-        })
+        }
+        process.stdin.on('error', stdinErrorListener)
 
         // 2. Create JSON-RPC connection
         const reader = new StreamMessageReader(process.stdout)
@@ -186,7 +356,7 @@ export function createLSPClient(
         // This prevents unhandled promise rejections when the server crashes or closes unexpectedly
         connection.onError(([error, _message, _code]) => {
           // Only log if not intentionally stopping (avoid spurious errors during shutdown)
-          if (!isStopping) {
+          if (!isStopping && process === spawnedProcess) {
             startFailed = true
             startError = error
             logError(
@@ -199,7 +369,7 @@ export function createLSPClient(
 
         connection.onClose(() => {
           // Only treat as error if not intentionally stopping
-          if (!isStopping) {
+          if (!isStopping && process === spawnedProcess) {
             isInitialized = false
             // Don't set startFailed here - the connection may close after graceful shutdown
             logForDebugging(`LSP server ${serverName} connection closed`)
@@ -259,9 +429,10 @@ export function createLSPClient(
       }
 
       checkStartFailed()
+      const conn = connection
 
       try {
-        const result: InitializeResult = await connection.sendRequest(
+        const result: InitializeResult = await conn.sendRequest(
           'initialize',
           params,
         )
@@ -269,9 +440,15 @@ export function createLSPClient(
         capabilities = result.capabilities
 
         // Send initialized notification
-        await connection.sendNotification('initialized', {})
+        await conn.sendNotification('initialized', {})
+
+        checkStartFailed()
+        if (connection !== conn) {
+          throw new Error('LSP server stopped during initialize')
+        }
 
         isInitialized = true
+        hasInitializedOnce = true
         logForDebugging(`LSP server ${serverName} initialized`)
 
         return result
@@ -282,7 +459,7 @@ export function createLSPClient(
             `LSP server ${serverName} initialize failed: ${err.message}`,
           ),
         )
-        throw error
+        throw (startFailed && startError) || error
       }
     },
 
@@ -370,17 +547,52 @@ export function createLSPClient(
       connection.onRequest(method, handler)
     },
 
-    async stop(): Promise<void> {
+    async stop(timeoutMs?: number): Promise<void> {
       let shutdownError: Error | undefined
 
       // Mark as stopping to prevent error handlers from logging spurious errors
       isStopping = true
+      const proc = process
+      const conn = connection
+      let exitSent = false
 
       try {
-        if (connection) {
-          // Try to send shutdown request and exit notification
-          await connection.sendRequest('shutdown', {})
-          await connection.sendNotification('exit', {})
+        if (conn) {
+          const shutdownTask = (async () => {
+            let reqErr: unknown
+            try {
+              await conn.sendRequest('shutdown', {})
+            } catch (err) {
+              reqErr = err
+            }
+            try {
+              exitSent = true
+              await conn.sendNotification('exit', {})
+            } catch (err) {
+              throw reqErr ?? err
+            }
+            if (reqErr !== undefined) throw reqErr
+          })()
+          shutdownTask.catch(() => {})
+          if (timeoutMs !== undefined) {
+            let timer: ReturnType<typeof setTimeout>
+            await Promise.race([
+              shutdownTask,
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(
+                  () =>
+                    reject(
+                      new Error(
+                        `LSP server '${serverName}' timed out after ${timeoutMs}ms during shutdown`,
+                      ),
+                    ),
+                  timeoutMs,
+                )
+              }),
+            ]).finally(() => clearTimeout(timer!))
+          } else {
+            await shutdownTask
+          }
         }
       } catch (error) {
         const err = error as Error
@@ -388,51 +600,34 @@ export function createLSPClient(
           new Error(`LSP server ${serverName} stop failed: ${err.message}`),
         )
         shutdownError = err
-        // Continue to cleanup despite shutdown failure
-      } finally {
-        // Always cleanup resources, even if shutdown/exit failed
-        if (connection) {
+        if (!exitSent) {
           try {
-            connection.dispose()
-          } catch (error) {
-            // Log but don't throw - disposal errors are less critical
-            logForDebugging(
-              `Connection disposal failed for ${serverName}: ${errorMessage(error)}`,
-            )
+            conn?.sendNotification('exit', {}).catch(() => {})
+          } catch {
+            // ignore
           }
-          connection = undefined
         }
-
-        if (process) {
-          // Remove event listeners to prevent memory leaks
-          process.removeAllListeners('error')
-          process.removeAllListeners('exit')
-          if (process.stdin) {
-            process.stdin.removeAllListeners('error')
-          }
-          if (process.stderr) {
-            process.stderr.removeAllListeners('data')
-          }
-
-          try {
-            process.kill()
-          } catch (error) {
-            // Process might already be dead, which is fine
-            logForDebugging(
-              `Process kill failed for ${serverName} (may already be dead): ${errorMessage(error)}`,
-            )
-          }
+      } finally {
+        const isCurrentProc = process === proc
+        if (proc) {
+          cleanupChildProcess(proc, conn)
+        } else if (conn) {
+          disposeConnectionSafe(conn)
+        }
+        if (process === proc) {
           process = undefined
         }
-
-        isInitialized = false
-        capabilities = undefined
-        isStopping = false // Reset for potential restart
-        // Don't reset startFailed - preserve error state for diagnostics
-        // startFailed and startError remain as-is
-        if (shutdownError) {
-          startFailed = true
-          startError = shutdownError
+        if (connection === conn) {
+          connection = undefined
+        }
+        if (isCurrentProc) {
+          isInitialized = false
+          capabilities = undefined
+          isStopping = false // Reset for potential restart
+          if (shutdownError) {
+            startFailed = true
+            startError = shutdownError
+          }
         }
 
         logForDebugging(`LSP client stopped for ${serverName}`)

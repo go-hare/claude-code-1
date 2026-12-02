@@ -292,6 +292,8 @@ export function collectPermissionRuleDoctorAdvisories(): string[] {
         (rule.ruleBehavior === 'deny' || rule.ruleBehavior === 'ask') &&
         !toolName.startsWith('mcp__') &&
         !toolName.includes('_') &&
+        !toolName.includes('*') &&
+        !(toolName === 'Cd' && rule.ruleBehavior === 'deny') &&
         !knownToolNames.has(toolName)
       ) {
         advisories.add(`Permission ${rule.ruleBehavior} rule "${ruleStr}" matches no known tool — check for typos.`);

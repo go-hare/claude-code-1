@@ -31,7 +31,10 @@ import {
   formatCodeReviewForegroundForkResult,
 } from '../utils/codeReviewFormat.js'
 import { getGlobalConfig, saveGlobalConfig } from '../utils/config.js'
-import { getCachedRepositoryHost } from '../utils/detectRepository.js'
+import {
+  detectCurrentRepositoryWithHost,
+  getCachedRepositoryHost,
+} from '../utils/detectRepository.js'
 import { isUltrareviewEnabled } from './review/ultrareviewEnabled.js'
 
 export {
@@ -557,6 +560,7 @@ export function buildPrompt(
   maxFindingsCap?: number | 'all',
   cell?: string,
   usesReportFindings = false,
+  reviewMdText = '',
 ): string {
   const isBugsOnlyCell = (cell ?? '').startsWith('bugs-')
   const header = `You are performing a thorough code review at **${level}** effort level.`
@@ -668,6 +672,7 @@ If no issues found, ${isBugsOnlyCell && !usesReportFindings ? 'return `[]` (form
     header,
     targetInstr,
     phases,
+    reviewMdText,
     comment ? buildCommentInstructions(isBugsOnlyCell) : '',
     fix ? FIX_INSTRUCTIONS : '',
   ]
@@ -895,6 +900,59 @@ const codeReview = {
           unrecognizedLevel,
         })
       : ''
+
+    // Official 2.1.333 (#151) & 2.1.334 (#425): dynamically load root + folder
+    // REVIEW.md module (matching gold `await import(...)` in chunk-65dycmy1.js).
+    let reviewMdText = ''
+    if (
+      !context.options?.isSkillPreload &&
+      getFeatureValue_CACHED_MAY_BE_STALE('tengu_floating_flame', true) !==
+        false
+    ) {
+      const { findReviewMd, isValidGitDiffRange, reviewMdSection } =
+        await import('./review/reviewMd.js')
+      const firstToken = target.split(' ', 1)[0] ?? ''
+      const diffRange =
+        !target ||
+        (target === `${firstToken} plus uncommitted changes` &&
+          isValidGitDiffRange(firstToken) !== undefined)
+          ? ''
+          : isValidGitDiffRange(target)
+      const permissionContext = context.getAppState?.()
+        ?.toolPermissionContext ?? {
+        mode: 'default' as const,
+        additionalWorkingDirectories: new Map(),
+        alwaysAllowRules: {},
+        alwaysDenyRules: {},
+        alwaysAskRules: {},
+        isBypassPermissionsModeAvailable: false,
+      }
+      const found = await findReviewMd(diffRange, permissionContext).catch(
+        () => undefined,
+      )
+      const urlRepo =
+        found !== undefined && /^https?:\/\//i.test(firstToken)
+          ? await detectCurrentRepositoryWithHost()
+          : undefined
+      if (
+        found !== undefined &&
+        (urlRepo === undefined ||
+          (urlRepo !== null &&
+            firstToken
+              .toLowerCase()
+              .replace(/^https?:\/\//, '')
+              .startsWith(
+                `${urlRepo.host}/${urlRepo.owner}/${urlRepo.name}/`.toLowerCase(),
+              )))
+      ) {
+        reviewMdText = reviewMdSection(
+          found,
+          !usesReportFindings,
+          ['text', 'json'].includes(getPrintOutputFormat() ?? ''),
+        )
+      }
+    }
+
     const prompt = buildPrompt(
       level,
       target,
@@ -910,6 +968,7 @@ const codeReview = {
       maxResolved.stated,
       cell,
       usesReportFindings,
+      reviewMdText,
     )
     return [{ type: 'text', text: prompt }]
   },

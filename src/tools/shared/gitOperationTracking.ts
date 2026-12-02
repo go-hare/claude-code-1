@@ -346,6 +346,10 @@ export type PrAction =
   | 'commented'
   | 'closed'
   | 'ready'
+  | 'reopened'
+  | 'draft'
+  | 'auto-merge-enabled'
+  | 'auto-merge-disabled'
 
 const GH_PR_ACTIONS: readonly { re: RegExp; action: PrAction; op: string }[] = [
   { re: /\bgh\s+pr\s+create\b/, action: 'created', op: 'pr_create' },
@@ -452,19 +456,140 @@ export function parseGitPushBranch(output: string): string | undefined {
 }
 
 /**
- * Extract target ref from `git merge <ref>` / `git rebase <ref>` command.
- * Skips flags and keywords — first non-flag argument is the ref.
+ * Official 2.1.333 #272 (`d6` / `u6`): detect `gh` warning lines indicating
+ * the PR was already in the target state (e.g. `! Pull request #42 is already merged`)
+ * so git summaries don't falsely report it as newly merged or closed.
  */
-function parseRefFromCommand(
+const ALREADY_MERGED_OR_QUEUED_RE_PART = 'merged|queued to merge'
+const ALREADY_STATE_BY_ACTION: Partial<Record<PrAction, string>> = {
+  merged: ALREADY_MERGED_OR_QUEUED_RE_PART,
+  closed: 'closed|merged',
+  reopened: 'open|merged',
+  ready: '"ready for review"',
+  draft: '"in draft"',
+  'auto-merge-enabled': ALREADY_MERGED_OR_QUEUED_RE_PART,
+  'auto-merge-disabled': ALREADY_MERGED_OR_QUEUED_RE_PART,
+}
+
+export function isGhPrAlreadyInTargetState(
+  action: PrAction,
+  prNumber: number,
+  output: string,
+): boolean {
+  const statePattern = ALREADY_STATE_BY_ACTION[action]
+  if (statePattern === undefined) return false
+  return new RegExp(
+    String.raw`! Pull request [^\s#]*#${prNumber}\b.{0,300} (?:is|was) already (?:${statePattern})$`,
+    'm',
+  ).test(output)
+}
+
+/**
+ * Strip single- and double-quoted regions (replacing with a placeholder) so
+ * regexes for flags/operators don't match text inside quoted arguments.
+ */
+function maskQuotedStrings(
+  input: string,
+  replacer: (len: number) => string,
+): string {
+  return input.replace(/'[^']*'|"([^"\\]|\\.)*"/g, m => replacer(m.length))
+}
+
+/**
+ * Official 2.1.333 #209 (`a6`): detect pull requests opened with `gh api`
+ * including multi-line commands (backslash continuations), quoted endpoint
+ * paths (`'repos/owner/repo/pulls'`), and `--input` / `--input=...` bodies.
+ */
+export function isGhApiPrCreateCommand(command: string): boolean {
+  if (!/\bgh\s+api\b/.test(command)) return false
+  const flattened = command.replace(/\\\r?\n|\0/g, ' ')
+  // Mask quoted strings containing whitespace/operators, but unquote simple
+  // path tokens like 'repos/owner/repo/pulls' so endpoint matching sees them.
+  const nul = String.fromCharCode(0)
+  const nulSpanRe = new RegExp(`${nul} *${nul}`, 'g')
+  const normalized = maskQuotedStrings(
+    flattened,
+    len => `${nul}${' '.repeat(Math.max(0, len - 2))}${nul}`,
+  ).replace(nulSpanRe, (match, offset: number) => {
+    const inner = flattened.slice(offset + 1, offset + match.length - 1)
+    return /[\s&|;]/.test(inner) ? ' ' : inner
+  })
+  const segments = normalized.split(/[&|;\n]/)
+  for (const seg of segments) {
+    const words = seg.trim().split(/\s+/).filter(Boolean)
+    const apiIdx = words.findIndex(
+      (word, idx) => word === 'api' && /\bgh$/.test(words[idx - 1] ?? ''),
+    )
+    if (apiIdx < 0) continue
+    const args = words.slice(apiIdx + 1)
+    if (
+      !args.some(arg => /^\/?repos\/(?:[^/]+\/[^/]+|\$[^/]+)\/pulls$/.test(arg))
+    ) {
+      continue
+    }
+    let methodIdx = -1
+    for (let i = args.length - 1; i >= 0; i--) {
+      if (/^(?:-X|--method(?:=|$))/.test(args[i]!)) {
+        methodIdx = i
+        break
+      }
+    }
+    if (methodIdx < 0) {
+      if (
+        args.some(arg =>
+          /^(?:-[fF]|--(?:field|raw-field|input)(?:=|$))/.test(arg),
+        )
+      ) {
+        return true
+      }
+      continue
+    }
+    const methodVal =
+      args[methodIdx]!.replace(/^(?:-X|--method)=?/, '') || args[methodIdx + 1]
+    if (methodVal?.toUpperCase() === 'POST') {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Official 2.1.333 #272 (`f6` / `p6`): extract target ref from
+ * `git merge <ref>` / `git rebase <ref>` without mistaking a flag's value
+ * (e.g. `-m "msg"`, `-s ort`, `-X theirs`, `--strategy=ort`) or shell
+ * punctuation/redirects as the branch name.
+ */
+const GIT_MERGE_REBASE_VALUE_FLAGS_RE =
+  /^(?:-[efinqv]*[CFsxX]|--(?:cleanup|empty|exec|file|into-name|message|strategy|strategy-option|trailer|whitespace))$/
+
+export function parseRefFromCommand(
   command: string,
-  verb: string,
+  verb: 'merge' | 'rebase',
 ): string | undefined {
-  const after = command.split(gitCmdRe(verb))[1]
-  if (!after) return undefined
-  for (const t of after.trim().split(/\s+/)) {
-    if (/^[&|;><]/.test(t)) break
-    if (t.startsWith('-')) continue
-    return t
+  const re = verb === 'merge' ? GIT_MERGE_RE : GIT_REBASE_RE
+  const masked = maskQuotedStrings(command, () => "''")
+  const source = re.test(masked) ? masked : command
+  const match = source.match(re)
+  if (match?.index === undefined) return undefined
+  const after = maskQuotedStrings(
+    source.slice(match.index + match[0].length),
+    () => "''",
+  )
+    .replace(/[\\`]\r?\n/g, ' ')
+    .split(/[&|;)\n]/)[0]!
+    .trim()
+    .split(/\s+/)
+  let skipNextValue = false
+  for (const token of after) {
+    if (!token) continue
+    if (/^(?:[\d*]*[<>]|#)|[(`]|\\$|''./.test(token)) return undefined
+    if (!skipNextValue && !token.startsWith('-')) {
+      return /^[^"'$<>*?\\]+$/.test(token) ? token : undefined
+    }
+    skipNextValue =
+      !skipNextValue &&
+      (GIT_MERGE_REBASE_VALUE_FLAGS_RE.test(token) ||
+        (verb === 'merge' && /^-[envq]*m$/.test(token)))
   }
   return undefined
 }
@@ -484,7 +609,7 @@ export function detectGitOperation(
   commit?: { sha: string; kind: CommitKind }
   push?: { branch: string }
   branch?: { ref: string; action: BranchAction }
-  pr?: { number: number; url?: string; action: PrAction }
+  pr?: { number: number; url?: string; action: PrAction; changed?: boolean }
 } {
   const result: ReturnType<typeof detectGitOperation> = {}
   // commit and cherry-pick both produce "[branch sha] msg" output
@@ -528,6 +653,12 @@ export function detectGitOperation(
     } else {
       const num = parsePrNumberFromText(output)
       if (num) result.pr = { number: num.prNumber, action: prAction }
+    }
+    if (
+      result.pr &&
+      isGhPrAlreadyInTargetState(prAction, result.pr.number, output)
+    ) {
+      result.pr.changed = false
     }
   }
   return result
@@ -650,13 +781,16 @@ export function trackGitOperations(
   const isPrEndpoint = command.match(
     /https?:\/\/[^\s'"]*\/(pulls|pull-requests|merge[-_]requests)(?!\/\d)/i,
   )
-  if (isCurlPost && isPrEndpoint) {
+  // Official 2.1.333 #209 (`RP` + `a6`): count and link PRs created via `curl`
+  // REST API or `gh api` (including multi-line, quoted path, or `--input`).
+  const isGhApiPrCreate = !prHit && isGhApiPrCreateCommand(command)
+  if ((isCurlPost && isPrEndpoint) || isGhApiPrCreate) {
     logEvent('tengu_git_operation', {
       operation:
         'pr_create' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     })
     getPrCounter()?.add(1)
-    // densable K$s on curl REST create
+    // densable K$s on curl / gh api REST create
     linkPrFromCreateStdout(stdout)
   }
 

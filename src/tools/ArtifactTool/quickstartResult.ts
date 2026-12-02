@@ -22,6 +22,9 @@ const DESIGN_SYSTEMS_LEFT_OUT =
   '[Design systems left out, as this call asked: nothing about them was listed or read. If the user or the session named one, read it with its own call.]'
 const DESIGN_SYSTEM_NOT_ATTACHED =
   '[Design system not attached — its README is left out to keep this result small; read it with its own call.]'
+/** Official 2.1.333 (#266, SEA `chunk-5eqzpvyy.js` `r` / `lhd`). */
+export const QUICKSTART_ASK_FIRST_NOTE =
+  "A note from Claude Code, not from this type's publisher. If the system prompt describes questions to ask before a new deck or design, they come before the artifact is started, where it calls for them. Once they have been asked for this request, whether answered, skipped, left empty or timed out, nothing more needs asking."
 const AUTO_OPEN = ' and `auto_open: "after_first_write"`'
 const DOCS_CONNECTOR_FALSE =
   'No first-party Claude Docs connector (for reading and writing documents) is attached in this session, and a Docs Artifact type can be filled only through it, so no Artifact types were listed. Make the document as a page instead: call quickstart again with `intent: "other"` (or `intent: "design"` when layout or print matter more than the text). A document the user asks for as a .docx file stays with the skill for that format.'
@@ -311,21 +314,40 @@ function designSystemsInstanceListing(bag: Record<string, unknown>): {
       item !== null && typeof item === 'object',
   )
   if (rows.length === 0) return { text: '', keepEvenIfOverBudget: false }
+  const userNonePrefix =
+    systems.user_none === true
+      ? 'This user has chosen to have no default for this type.\n'
+      : ''
   return {
-    text: rows
-      .map((row, index) => quoteDesignSystemInstance(row, index === 0))
-      .join('\n'),
+    text:
+      userNonePrefix +
+      rows
+        .map((row, index) => quoteDesignSystemInstance(row, index === 0))
+        .join('\n'),
     keepEvenIfOverBudget: false,
   }
 }
 
-/** Gold `Tyo` analog — attached README text only, no minify export. */
+/** Gold `Tyo` / `GCl` analog — attached README text or unavailable note. */
 function defaultReadmeAttachment(bag: Record<string, unknown>): {
   attached: boolean
   text: string
 } {
   const system = asRecord(bag.design_system)
-  if (system === undefined || !Array.isArray(system.docs)) {
+  if (system === undefined) {
+    return { attached: false, text: '' }
+  }
+  const unavailable =
+    typeof system.unavailable === 'string' && system.unavailable.trim() !== ''
+      ? system.unavailable.trim()
+      : undefined
+  if (typeof system.url !== 'string') {
+    return {
+      attached: false,
+      text: `\n\n[Design system not attached — ${unavailable ?? 'no default could be found'}.]`,
+    }
+  }
+  if (!Array.isArray(system.docs)) {
     return { attached: false, text: '' }
   }
   const parts: string[] = []
@@ -337,10 +359,7 @@ function defaultReadmeAttachment(bag: Record<string, unknown>): {
   const projectReadme = system.docs.some(
     doc => asRecord(doc)?.path === 'project/README.md',
   )
-  const cards =
-    typeof system.url === 'string'
-      ? `${otherTokenCards(system.url, system.store === true, projectReadme, system.token_files)}\n\n`
-      : ''
+  const cards = `${otherTokenCards(system.url, system.store === true, projectReadme, system.token_files)}\n\n`
   return { attached: true, text: `\n\n${cards}${parts.join('\n\n')}` }
 }
 
@@ -511,12 +530,16 @@ export function formatQuickstartResult(output: {
       return `Quickstart for ${label}: this account lists no ${titled} type to start from${off}, so make it as a plain page.${guidance}`
     }
     const row = quoteTypeLine(match)
+    const askFirstPrefix =
+      bag.ask_first === true && (intent === 'slides' || intent === 'design')
+        ? `${QUICKSTART_ASK_FIRST_NOTE}\n\n`
+        : ''
     const start =
       intent === 'document'
         ? documentFromType(typeUrl)
         : `${publishFromType(typeUrl, bag)}${startKitDirSentences(bag)}`
     return withDesignSystemsAppendix(
-      `Quickstart for ${label}. ${standsInFor(bag)}\n\nThe Artifact type to start from:\n${row}${matchOfNote(bag, titled)}\n\n${start}`,
+      `${askFirstPrefix}Quickstart for ${label}. ${standsInFor(bag)}\n\nThe Artifact type to start from:\n${row}${matchOfNote(bag, titled)}\n\n${start}`,
       bag,
     )
   }

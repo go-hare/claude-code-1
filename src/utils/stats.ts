@@ -5,7 +5,7 @@ import type { Entry, TranscriptMessage } from '../types/logs.js'
 import { logForDebugging } from './debug.js'
 import { errorMessage, isENOENT } from './errors.js'
 import { getFsImplementation } from './fsOperations.js'
-import { readJSONLFile } from './json.js'
+import { readJSONLFile, readJSONLFileYielding } from './json.js'
 import { SYNTHETIC_MODEL } from './messages.js'
 import { getProjectsDir, isTranscriptMessage } from './sessionPaths.js'
 import { jsonParse } from './slowOperations.js'
@@ -104,6 +104,35 @@ type ProcessOptions = {
 }
 
 /**
+ * Gold 334 `bp` / `wp` / `IFt` (#27): yield to the event loop cooperatively
+ * when `/stats` reads large transcripts (> 1 MiB) or iterates many entries,
+ * preventing multi-second keystroke lag while `/stats` is open or after it closes.
+ */
+export const LARGE_TRANSCRIPT_STREAM_THRESHOLD_BYTES = 1_048_576
+export const STATS_YIELD_BUDGET_MS = 20
+
+function yieldToEventLoopOnce(): Promise<void> {
+  if (typeof setImmediate === 'function') {
+    return new Promise(resolve => setImmediate(resolve))
+  }
+  return new Promise(resolve => setTimeout(resolve, 0))
+}
+
+export function createStatsCooperativeYield(
+  yieldBudgetMs: number = STATS_YIELD_BUDGET_MS,
+): { maybeYield: () => Promise<void> } {
+  let lastYieldAt = performance.now()
+  async function maybeYield(): Promise<void> {
+    if (performance.now() - lastYieldAt <= yieldBudgetMs) {
+      return
+    }
+    await yieldToEventLoopOnce()
+    lastYieldAt = performance.now()
+  }
+  return { maybeYield }
+}
+
+/**
  * Process session files and extract stats.
  * Can filter by date range.
  */
@@ -113,6 +142,7 @@ async function processSessionFiles(
 ): Promise<ProcessedStats> {
   const { fromDate, toDate } = options
   const fs = getFsImplementation()
+  const { maybeYield } = createStatsCooperativeYield(STATS_YIELD_BUDGET_MS)
 
   const dailyActivityMap = new Map<string, DailyActivity>()
   const dailyModelTokensMap = new Map<string, { [modelName: string]: number }>()
@@ -129,9 +159,9 @@ async function processSessionFiles(
     const results = await Promise.all(
       batch.map(async sessionFile => {
         try {
+          let fileSize: number | undefined
           // If we have a fromDate filter, skip files that haven't been modified since then
           if (fromDate) {
-            let fileSize = 0
             try {
               const fileStat = await fs.stat(sessionFile)
               const fileModifiedDate = toDateString(fileStat.mtime)
@@ -150,7 +180,7 @@ async function processSessionFiles(
             // For large files, peek at the session start date before reading everything.
             // Sessions that pass the mtime filter but started before fromDate are skipped
             // (e.g. a month-old session resumed today gets a new mtime write but old start date).
-            if (fileSize > 65536) {
+            if (fileSize !== undefined && fileSize > 65536) {
               const startDate = await readSessionStartDate(sessionFile)
               if (startDate && isDateBefore(startDate, fromDate)) {
                 return {
@@ -162,7 +192,16 @@ async function processSessionFiles(
               }
             }
           }
-          const entries = await readJSONLFile<Entry>(sessionFile)
+          if (fileSize === undefined) {
+            fileSize = (await fs.stat(sessionFile)).size
+          }
+          // Gold 334 #27: defer parsing large transcripts (> 1 MiB) so they are
+          // parsed one-by-one with cooperative yields instead of blocking the
+          // event loop in parallel.
+          const entries =
+            fileSize > LARGE_TRANSCRIPT_STREAM_THRESHOLD_BYTES
+              ? null
+              : await readJSONLFile<Entry>(sessionFile)
           return { sessionFile, entries, error: null, skipped: false }
         } catch (error) {
           return { sessionFile, entries: null, error, skipped: false }
@@ -170,8 +209,17 @@ async function processSessionFiles(
       }),
     )
 
-    for (const { sessionFile, entries, error, skipped } of results) {
+    for (const item of results) {
+      const { sessionFile, skipped } = item
       if (skipped) continue
+      let { entries, error } = item
+      if (!entries && !error) {
+        try {
+          entries = await readJSONLFileYielding<Entry>(sessionFile, maybeYield)
+        } catch (readErr) {
+          error = readErr
+        }
+      }
       if (error || !entries) {
         logForDebugging(
           `Failed to read session file ${sessionFile}: ${errorMessage(error)}`,
@@ -260,6 +308,7 @@ async function processSessionFiles(
 
       // Process messages for tool usage and model stats
       for (const message of mainMessages) {
+        await maybeYield()
         if (message.type === 'assistant') {
           const content = message.message?.content
           if (Array.isArray(content)) {

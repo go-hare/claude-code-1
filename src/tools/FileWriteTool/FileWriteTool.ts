@@ -762,7 +762,7 @@ export const FileWriteTool = buildTool({
             }
           }
 
-          if (meta?.notText) {
+          if (meta?.notText && meta.notText !== 'utf16le_odd_length') {
             throw new Error(formatNonTextFileRefusal(meta.notText))
           }
 

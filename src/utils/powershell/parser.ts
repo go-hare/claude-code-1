@@ -1,5 +1,8 @@
 import { execa } from 'execa'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { logForDebugging } from '../debug.js'
+import { isEnvTruthy } from '../envUtils.js'
+import { errorMessage, getErrnoCode } from '../errors.js'
 import { memoizeWithLRU } from '../memoize.js'
 import { resolvePwshParseTimeoutMs } from '../residualMsEnvGates.js'
 import { getCachedPowerShellPath } from '../shell/powershellDetection.js'
@@ -1222,6 +1225,217 @@ export function hasPowerShellParseTimeCodeLoad(command: string): boolean {
 }
 
 /**
+ * Official 2.1.334 #450 (`$k`): extract a concise spawn error from `execa`
+ * rejections so the PowerShell permission prompt never displays thousands of
+ * characters of `-EncodedCommand` base64 argv text.
+ */
+export function formatPowerShellSpawnError(err: unknown): string {
+  if (
+    typeof err === 'object' &&
+    err !== null &&
+    'shortMessage' in err &&
+    (err as { shortMessage?: unknown }).shortMessage !== undefined
+  ) {
+    return getErrnoCode(err) || 'unknown error'
+  }
+  const msg = errorMessage(err)
+  return msg.replace(
+    /-EncodedCommand\s+[A-Za-z0-9+/=]{32,}/gi,
+    '-EncodedCommand [omitted]',
+  )
+}
+
+/**
+ * Official 2.1.333 #154 (`mH`): returns true when overlapping the slow first
+ * PowerShell parser attempt with its retry is enabled. Setting
+ * `CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP=1` stops the slow parser
+ * before its retry starts so the two never run concurrently.
+ */
+export function isPowerShellParserOverlapEnabled(): boolean {
+  return (
+    !isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP) &&
+    getFeatureValue_CACHED_MAY_BE_STALE('tengu_pwsh_parser_overlap', true) !==
+      false
+  )
+}
+
+type ParserAttemptResult = {
+  stdout: string
+  stderr: string
+  code: number | null
+  timedOut: boolean
+  spawnError: string | null
+}
+
+type SpawnParserAttemptFn = (opts: {
+  pwshPath: string
+  args: string[]
+  input: string
+  timeoutMs: number
+  signal: AbortSignal
+}) => Promise<{
+  stdout: string
+  stderr: string
+  timedOut: boolean
+  failed: boolean
+  exitCode?: number
+}>
+
+const defaultSpawnParserAttempt: SpawnParserAttemptFn = ({
+  pwshPath,
+  args,
+  input,
+  timeoutMs,
+  signal,
+}) =>
+  execa(pwshPath, args, {
+    input,
+    timeout: timeoutMs,
+    signal,
+    reject: false,
+  })
+
+async function settleParserAttempt(
+  promise: ReturnType<SpawnParserAttemptFn>,
+  wallCapMs: number,
+): Promise<ParserAttemptResult> {
+  try {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const raced = await Promise.race([
+      promise,
+      new Promise<undefined>(resolve => {
+        timer = setTimeout(() => resolve(undefined), wallCapMs)
+        timer.unref?.()
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer)
+    })
+    if (raced === undefined) {
+      void promise.catch(() => {})
+      return {
+        stdout: '',
+        stderr: '',
+        code: 1,
+        timedOut: true,
+        spawnError: null,
+      }
+    }
+    return {
+      stdout: raced.stdout,
+      stderr: raced.stderr,
+      timedOut: raced.timedOut,
+      code: raced.failed ? (raced.exitCode ?? 1) : 0,
+      spawnError: null,
+    }
+  } catch (err: unknown) {
+    return {
+      stdout: '',
+      stderr: '',
+      code: null,
+      timedOut: false,
+      spawnError: formatPowerShellSpawnError(err),
+    }
+  }
+}
+
+/**
+ * Official 2.1.333 #154 + 2.1.334 #450 (`mH`): run up to 2 parser attempts.
+ * When `CLAUDE_CODE_DISABLE_POWERSHELL_PARSER_OVERLAP=1`, attempt 0 is timed
+ * out and aborted before attempt 1 starts; otherwise attempt 0 is given extra
+ * grace time to race alongside attempt 1 and the loser is aborted.
+ */
+export async function runPowerShellParseAttempts(params: {
+  pwshPath: string
+  args: string[]
+  input: string
+  parseTimeoutMs: number
+  spawnAttempt?: SpawnParserAttemptFn
+  allowOverlap?: boolean
+}): Promise<ParserAttemptResult> {
+  const {
+    pwshPath,
+    args,
+    input,
+    parseTimeoutMs,
+    spawnAttempt = defaultSpawnParserAttempt,
+    allowOverlap = isPowerShellParserOverlapEnabled(),
+  } = params
+  let last: ParserAttemptResult = {
+    stdout: '',
+    stderr: '',
+    code: null,
+    timedOut: false,
+    spawnError: null,
+  }
+  let overlappingFirst: Promise<ParserAttemptResult> | undefined
+  const sharedAbort = new AbortController()
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const overlapThisAttempt = attempt === 0 && allowOverlap
+    const attemptAbort = allowOverlap ? sharedAbort : new AbortController()
+    const procTimeoutMs = overlapThisAttempt
+      ? parseTimeoutMs * 2
+      : parseTimeoutMs
+    const attemptPromise = settleParserAttempt(
+      Promise.resolve().then(() =>
+        spawnAttempt({
+          pwshPath,
+          args,
+          input,
+          timeoutMs: procTimeoutMs,
+          signal: attemptAbort.signal,
+        }),
+      ),
+      procTimeoutMs + 1000,
+    )
+    let result: ParserAttemptResult | undefined
+    if (overlappingFirst !== undefined) {
+      const winner = await Promise.any(
+        [overlappingFirst, attemptPromise].map(async p => {
+          const r = await p
+          if (r.code === 0) return r
+          throw r
+        }),
+      ).catch(() => undefined)
+      sharedAbort.abort()
+      result = winner ?? (await attemptPromise)
+    } else if (overlapThisAttempt) {
+      let overlapTimer: ReturnType<typeof setTimeout> | undefined
+      result = await Promise.race([
+        attemptPromise,
+        new Promise<undefined>(resolve => {
+          overlapTimer = setTimeout(() => resolve(undefined), parseTimeoutMs)
+          overlapTimer.unref?.()
+        }),
+      ]).finally(() => {
+        if (overlapTimer !== undefined) clearTimeout(overlapTimer)
+      })
+      if (result === undefined) {
+        overlappingFirst = attemptPromise
+        continue
+      }
+    } else {
+      result = await attemptPromise
+      if (result.timedOut) {
+        attemptAbort.abort()
+      }
+    }
+    last = result
+    if (last.code === 0) break
+    logForDebugging(
+      `PowerShell parser: ${
+        last.spawnError
+          ? `failed to spawn pwsh: ${last.spawnError}`
+          : last.timedOut
+            ? `pwsh timed out after ${parseTimeoutMs}ms`
+            : `pwsh exited ${last.code}: ${last.stderr}`
+      } (attempt ${attempt + 1})`,
+    )
+    if (last.spawnError) break
+  }
+  return last
+}
+
+/**
  * Parse a PowerShell command using the native AST parser.
  * Spawns pwsh to parse the command and returns structured results.
  * Results are memoized by command string.
@@ -1291,41 +1505,20 @@ async function parsePowerShellCommandImpl(
     encodedScript,
   ]
 
-  // Spawn pwsh with one retry on timeout. On loaded CI runners (Windows
-  // especially), pwsh spawn + .NET JIT + ParseInput occasionally exceeds 5s
-  // even after CAN_SPAWN_PARSE_SCRIPT() warms the JIT. execa kills the process
-  // but exitCode is undefined, which the old code reported as the misleading
-  // "pwsh exited with code 1:" with empty stderr. A single retry absorbs
-  // transient load spikes; a double timeout is reported as PwshTimeout.
   const parseTimeoutMs = getParseTimeoutMs()
-  let stdout = ''
-  let stderr = ''
-  let code: number | null = null
-  let timedOut = false
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const result = await execa(pwshPath, args, {
-        input: encodedInput,
-        timeout: parseTimeoutMs,
-        reject: false,
-      })
-      stdout = result.stdout
-      stderr = result.stderr
-      timedOut = result.timedOut
-      code = result.failed ? (result.exitCode ?? 1) : 0
-    } catch (e: unknown) {
-      logForDebugging(
-        `PowerShell parser: failed to spawn pwsh: ${e instanceof Error ? e.message : e}`,
-      )
-      return makeInvalidResult(
-        command,
-        `Failed to spawn PowerShell: ${e instanceof Error ? e.message : e}`,
-        'PwshSpawnError',
-      )
-    }
-    if (!timedOut) break
-    logForDebugging(
-      `PowerShell parser: pwsh timed out after ${parseTimeoutMs}ms (attempt ${attempt + 1})`,
+  const { stdout, stderr, code, timedOut, spawnError } =
+    await runPowerShellParseAttempts({
+      pwshPath,
+      args,
+      input: encodedInput,
+      parseTimeoutMs,
+    })
+
+  if (spawnError) {
+    return makeInvalidResult(
+      command,
+      `Failed to spawn PowerShell: ${spawnError}`,
+      'PwshSpawnError',
     )
   }
 

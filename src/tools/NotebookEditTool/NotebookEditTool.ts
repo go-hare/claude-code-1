@@ -95,7 +95,15 @@ export const outputSchema = lazySchema(() =>
     old_source: z
       .string()
       .optional()
-      .describe('The previous cell source before modification'),
+      .describe(
+        'The previous cell source (replace/delete only). Enables cell-relative diff rendering without re-reading the notebook.',
+      ),
+    old_cell_type: z
+      .enum(['code', 'markdown', 'raw'])
+      .optional()
+      .describe(
+        'The type that the cell had (replace/delete only). A type that nbformat does not define counts as raw.',
+      ),
     cell_id: z
       .string()
       .optional()
@@ -133,6 +141,7 @@ const MAX_REMOTE_NOTEBOOK_OLD_SOURCE_CHARS = 100_000
  */
 const outputSchemaAcrossProcesses = lazySchema(() =>
   outputSchema()
+    .omit({ old_cell_type: true })
     .extend({
       notebook_path: z.string().optional(),
       new_source: z.string().optional(),
@@ -145,6 +154,24 @@ const outputSchemaAcrossProcesses = lazySchema(() =>
 type OutputSchemaAcrossProcesses = ReturnType<
   typeof outputSchemaAcrossProcesses
 >
+
+/**
+ * Official 2.1.332 `Ftr` (#53): returns true when a notebook cell has a
+ * non-empty `attachments` plain object (such as pasted images).
+ */
+function hasCellAttachments(cell: NotebookCell): boolean {
+  if (
+    typeof cell.attachments !== 'object' ||
+    cell.attachments === null ||
+    Array.isArray(cell.attachments)
+  ) {
+    return false
+  }
+  for (const _ in cell.attachments) {
+    return true
+  }
+  return false
+}
 
 /**
  * Official 2.1.321 #1914 (`uT` / ToolExecutionError): thrown on all
@@ -635,7 +662,22 @@ export const NotebookEditTool = buildTool({
             }
           }
 
+          let old_source: string | undefined
+          const existingCellType = notebook.cells[cellIndex]?.cell_type
+          const old_cell_type: 'code' | 'markdown' | 'raw' | undefined =
+            edit_mode === 'insert'
+              ? undefined
+              : existingCellType === 'code' || existingCellType === 'markdown'
+                ? existingCellType
+                : 'raw'
+
           if (edit_mode === 'delete') {
+            const deletedCell = notebook.cells[cellIndex]
+            if (deletedCell) {
+              old_source = Array.isArray(deletedCell.source)
+                ? deletedCell.source.join('')
+                : deletedCell.source
+            }
             notebook.cells.splice(cellIndex, 1)
           } else if (edit_mode === 'insert') {
             let new_cell: NotebookCell
@@ -664,13 +706,35 @@ export const NotebookEditTool = buildTool({
                 `Cell with index ${cellIndex} does not exist in notebook.`,
               )
             }
-            targetCell.source = new_source
-            if (targetCell.cell_type === 'code') {
-              targetCell.execution_count = null
-              targetCell.outputs = []
+            if (
+              cell_type === 'code' &&
+              targetCell.cell_type !== 'code' &&
+              hasCellAttachments(targetCell)
+            ) {
+              throw new NotebookEditExecutionError(
+                "The notebook was not changed: this cell has attachments (such as pasted images), and a code cell cannot hold attachments. To add code after this cell, use edit_mode=insert with cell_type=code and the same cell_id. To edit this cell's text, leave out cell_type and keep any `attachment:` links in new_source. Deleting this cell loses the attachments, so do that only if the user agrees.",
+              )
             }
-            if (cell_type && cell_type !== targetCell.cell_type) {
+            old_source = Array.isArray(targetCell.source)
+              ? targetCell.source.join('')
+              : targetCell.source
+            targetCell.source = new_source
+            if (cell_type) {
               targetCell.cell_type = cell_type
+            }
+            switch (targetCell.cell_type) {
+              case 'code':
+                targetCell.execution_count = null
+                targetCell.outputs = []
+                if (!hasCellAttachments(targetCell)) {
+                  delete targetCell.attachments
+                }
+                break
+              case 'markdown':
+              case 'raw':
+                Reflect.deleteProperty(targetCell, 'execution_count')
+                Reflect.deleteProperty(targetCell, 'outputs')
+                break
             }
           }
           // Write back to file, preserving the original trailing newline (#416).
@@ -698,9 +762,13 @@ export const NotebookEditTool = buildTool({
             offset: undefined,
             limit: undefined,
           })
-          const data = {
+          const data: Output = {
             new_source,
-            cell_type: cell_type ?? 'code',
+            ...(old_source !== undefined ? { old_source } : {}),
+            ...(old_cell_type !== undefined ? { old_cell_type } : {}),
+            cell_type:
+              (edit_mode === 'delete' ? undefined : cell_type) ??
+              (old_cell_type === 'markdown' ? 'markdown' : 'code'),
             language,
             edit_mode,
             cell_id: new_cell_id || undefined,

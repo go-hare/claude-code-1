@@ -38,6 +38,7 @@
 
 import type { CallToolResult } from '@modelcontextprotocol/server'
 import { randomUUID } from 'node:crypto'
+import type { FrontmostApp } from './executor.js'
 
 /** Detect actual image MIME type from base64 data by decoding the magic bytes. */
 function detectMimeFromBase64(b64: string): string {
@@ -2806,6 +2807,64 @@ async function handleClickVariant(
   return okText('Clicked.')
 }
 
+const KEY_FOCUS_SCRIPT_WARNING =
+  ' Keystrokes typed by scripts or automation tools usually go to whatever holds keyboard focus, so they could reach an app the user has not approved.'
+
+function describeKeyFocusOwner(owner: FrontmostApp | null): string {
+  return owner
+    ? `"${owner.displayName || owner.bundleId}" holds keyboard focus`
+    : 'No app holds keyboard focus (focus anomaly)'
+}
+
+/**
+ * Official 2.1.334 (#96, gold `Wo` + `Fe` in chunk-93cng32d.js): verify that
+ * keyboard focus on macOS belongs to the approved frontmost application before
+ * or during text/key delivery. Refuses input if focus is in an unknown process,
+ * held by another app, or unavailable.
+ */
+export async function checkKeyFocusMatchesFrontmost(
+  adapter: ComputerUseHostAdapter,
+  approvedFrontmost: FrontmostApp | null,
+  overrides: ComputerUseOverrides,
+  actionLabel: string,
+  _phase: 'recheck' | 'atkey' = 'recheck',
+): Promise<CuCallToolResult | null> {
+  if (!adapter.executor.getKeyFocusApp) return null
+  const currentFrontmost = await adapter.executor.getFrontmostApp()
+  if (
+    approvedFrontmost === null ||
+    currentFrontmost === null ||
+    currentFrontmost.bundleId !== approvedFrontmost.bundleId
+  ) {
+    const why = currentFrontmost
+      ? `"${currentFrontmost.displayName || currentFrontmost.bundleId}" became frontmost mid-delivery`
+      : 'no app is frontmost (focus anomaly)'
+    const approvedLabel = approvedFrontmost
+      ? `"${approvedFrontmost.displayName || approvedFrontmost.bundleId}"`
+      : 'a different focus state'
+    return errorResult(
+      `${actionLabel}: ${why}. Keystrokes follow key focus, so the remaining input was NOT delivered — it was approved for ${approvedLabel} only. Take a screenshot to see where focus went and what was actually typed before retrying.`,
+      'state_conflict',
+    )
+  }
+
+  const keyFocus = await adapter.executor.getKeyFocusApp()
+  if (keyFocus === null || keyFocus === 'unknown_process') {
+    return errorResult(
+      `${actionLabel}: ${describeKeyFocusOwner(null)} while "${approvedFrontmost.displayName || approvedFrontmost.bundleId}" is frontmost. Keystrokes go to the app holding keyboard focus, so the remaining input was NOT delivered. Left-click inside "${approvedFrontmost.displayName || approvedFrontmost.bundleId}" to give it keyboard focus (or ask the user to dismiss the panel), take a screenshot to see what was actually typed, then retry.${KEY_FOCUS_SCRIPT_WARNING}`,
+      'state_conflict',
+    )
+  }
+  if (keyFocus.bundleId === approvedFrontmost.bundleId) {
+    return null
+  }
+  void overrides
+  return errorResult(
+    `${actionLabel}: ${describeKeyFocusOwner(keyFocus)} while "${approvedFrontmost.displayName || approvedFrontmost.bundleId}" is frontmost. Keystrokes go to the app holding keyboard focus, so the remaining input was NOT delivered. Left-click inside "${approvedFrontmost.displayName || approvedFrontmost.bundleId}" to give it keyboard focus (or ask the user to dismiss the panel), take a screenshot to see what was actually typed, then retry.${KEY_FOCUS_SCRIPT_WARNING}`,
+    'state_conflict',
+  )
+}
+
 async function handleType(
   adapter: ComputerUseHostAdapter,
   args: Record<string, unknown>,
@@ -2822,6 +2881,20 @@ async function handleType(
     'keyboard',
   )
   if (gate) return gate
+
+  const approvedFrontmost = adapter.executor.getKeyFocusApp
+    ? await adapter.executor.getFrontmostApp()
+    : null
+  if (adapter.executor.getKeyFocusApp) {
+    const focusErr = await checkKeyFocusMatchesFrontmost(
+      adapter,
+      approvedFrontmost,
+      overrides,
+      'Typing refused',
+      'recheck',
+    )
+    if (focusErr) return focusErr
+  }
 
   // §6 item 3 — clipboard-paste fast path for multi-line. Sub-gated AND
   // requires clipboardWrite grant. The save/restore + read-back-verify
@@ -2858,6 +2931,16 @@ async function handleType(
       )
     }
     await sleep(INTER_GRAPHEME_SLEEP_MS)
+    if (i > 0 && adapter.executor.getKeyFocusApp) {
+      const midFocusErr = await checkKeyFocusMatchesFrontmost(
+        adapter,
+        approvedFrontmost,
+        overrides,
+        `Typing stopped after ${i} of ${graphemes.length} graphemes, part-way through`,
+        'atkey',
+      )
+      if (midFocusErr) return midFocusErr
+    }
     if (g === '\n' || g === '\r' || g === '\r\n') {
       await adapter.executor.key('return')
     } else if (g === '\t') {
@@ -2918,6 +3001,18 @@ async function handleKey(
     'keyboard',
   )
   if (gate) return gate
+
+  if (adapter.executor.getKeyFocusApp) {
+    const approvedFrontmost = await adapter.executor.getFrontmostApp()
+    const focusErr = await checkKeyFocusMatchesFrontmost(
+      adapter,
+      approvedFrontmost,
+      overrides,
+      `Key "${keySequence}" refused`,
+      'recheck',
+    )
+    if (focusErr) return focusErr
+  }
 
   await adapter.executor.key(keySequence, repeat)
   return okText('Key pressed.')
@@ -3502,6 +3597,18 @@ async function handleHoldKey(
     'keyboard',
   )
   if (gate) return gate
+
+  if (adapter.executor.getKeyFocusApp) {
+    const approvedFrontmost = await adapter.executor.getFrontmostApp()
+    const focusErr = await checkKeyFocusMatchesFrontmost(
+      adapter,
+      approvedFrontmost,
+      overrides,
+      `Hold key "${text}" refused`,
+      'recheck',
+    )
+    if (focusErr) return focusErr
+  }
 
   const keyNames = parseKeyChord(text)
   await adapter.executor.holdKey(keyNames, duration * 1000)

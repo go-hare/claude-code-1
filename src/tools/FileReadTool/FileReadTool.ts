@@ -1822,8 +1822,8 @@ async function callInner(
       filePath: file_path,
       content: outContent,
       numLines: outLineCount,
-      // densable: startLine = k!==void0 ? Math.max(1,i) : i
-      startLine: tokenCapBanner !== undefined ? Math.max(1, offset) : offset,
+      // Official 2.1.334 (#512): always clamp startLine to >= 1 even when offset === 0
+      startLine: Math.max(1, offset),
       totalLines,
       ...(tokenCapBanner !== undefined && {
         truncatedByTokenCap: true as const,

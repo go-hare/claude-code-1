@@ -89,6 +89,44 @@ export type { WebSearchProgress } from 'src/types/tools.js'
 
 import type { WebSearchProgress } from 'src/types/tools.js'
 
+/**
+ * Official 2.1.332 (#76): strip empty `allowed_domains`/`blocked_domains`
+ * arrays and deduplicate repeated entries before schema validation and API
+ * dispatch so Anthropic's web_search tool never rejects empty/duplicate lists.
+ */
+export function coerceWebSearchInput(
+  input: unknown,
+): { input: z.infer<InputSchema>; shapeClass: string } | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return null
+  }
+  const raw = input as Record<string, unknown>
+  const out: Record<string, unknown> = { ...raw }
+  const reasons: string[] = []
+  for (const key of ['allowed_domains', 'blocked_domains'] as const) {
+    const val = raw[key]
+    if (!Array.isArray(val)) continue
+    if (val.length === 0) {
+      delete out[key]
+      reasons.push(`${key}_empty`)
+    } else {
+      const deduped = Array.from(new Set(val))
+      if (deduped.length < val.length) {
+        out[key] = deduped
+        reasons.push(`${key}_repeated`)
+      }
+    }
+  }
+  return reasons.length > 0
+    ? { input: out as z.infer<InputSchema>, shapeClass: reasons.join(',') }
+    : null
+}
+
+function sanitizeDomains(domains?: string[]): string[] | undefined {
+  if (!domains || domains.length === 0) return undefined
+  return Array.from(new Set(domains))
+}
+
 export const WebSearchTool = buildTool({
   name: WEB_SEARCH_TOOL_NAME,
   searchHint: 'search the web for current information',
@@ -123,6 +161,7 @@ export const WebSearchTool = buildTool({
   isReadOnly() {
     return true
   },
+  coerceInput: coerceWebSearchInput,
   toAutoClassifierInput(input) {
     return input.query
   },
@@ -262,8 +301,8 @@ export const WebSearchTool = buildTool({
             const ccr = await searchViaCcrSessionWorker({
               query,
               signal,
-              allowedDomains: input.allowed_domains,
-              blockedDomains: input.blocked_domains,
+              allowedDomains: sanitizeDomains(input.allowed_domains),
+              blockedDomains: sanitizeDomains(input.blocked_domains),
             })
             const durationSeconds = (performance.now() - startTime) / 1000
             if (!ccr.ok) {
@@ -332,8 +371,8 @@ export const WebSearchTool = buildTool({
           signal,
           effectiveSignal =>
             adapter.search(query, {
-              allowedDomains: input.allowed_domains,
-              blockedDomains: input.blocked_domains,
+              allowedDomains: sanitizeDomains(input.allowed_domains),
+              blockedDomains: sanitizeDomains(input.blocked_domains),
               numResults: input.num_results,
               livecrawl: input.livecrawl,
               searchType: input.search_type,

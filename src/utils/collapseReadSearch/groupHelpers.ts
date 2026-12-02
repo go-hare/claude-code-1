@@ -420,7 +420,13 @@ export function scanBashResultForGitOps(
     const toolResult = c as { type: 'tool_result'; tool_use_id: string }
     const command = group.bashCommands?.get(toolResult.tool_use_id)
     if (!command) continue
-    const { commit, push, branch, pr } = detectGitOperation(command, combined)
+    const {
+      commit,
+      push,
+      branch,
+      pr: rawPr,
+    } = detectGitOperation(command, combined)
+    const pr = rawPr?.changed === false ? undefined : rawPr
     if (commit) group.commits?.push(commit)
     if (push) group.pushes?.push(push)
     if (branch) group.branches?.push(branch)

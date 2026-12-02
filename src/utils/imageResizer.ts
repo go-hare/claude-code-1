@@ -987,14 +987,15 @@ async function createUltraCompressedJPEG(
 }
 
 /**
- * Detect image format from a buffer using magic bytes
- * @param buffer Buffer containing image data
- * @returns Media type string (e.g., 'image/png', 'image/jpeg') or 'image/png' as default
+ * Detect image format from a buffer using magic bytes.
+ * Returns null if the bytes do not match a known image format (gold `ob`).
  */
-export function detectImageFormatFromBuffer(buffer: Buffer): ImageMediaType {
-  if (buffer.length < 4) return 'image/png' // default
+export function detectImageFormatFromBufferStrict(
+  buffer: Buffer,
+): ImageMediaType | null {
+  if (buffer.length < 4) return null
 
-  // Check PNG signature
+  // PNG: 89 50 4E 47
   if (
     buffer[0] === 0x89 &&
     buffer[1] === 0x50 &&
@@ -1004,36 +1005,83 @@ export function detectImageFormatFromBuffer(buffer: Buffer): ImageMediaType {
     return 'image/png'
   }
 
-  // Check JPEG signature (FFD8FF)
+  // JPEG: FF D8 FF
   if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
     return 'image/jpeg'
   }
 
-  // Check GIF signature (GIF87a or GIF89a)
-  if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46) {
+  // GIF: GIF87a or GIF89a
+  if (
+    buffer.length >= 6 &&
+    buffer[0] === 0x47 &&
+    buffer[1] === 0x49 &&
+    buffer[2] === 0x46 &&
+    buffer[3] === 0x38 &&
+    (buffer[4] === 0x37 || buffer[4] === 0x39) &&
+    buffer[5] === 0x61
+  ) {
     return 'image/gif'
   }
 
-  // Check WebP signature (RIFF....WEBP)
+  // WebP: RIFF....WEBP
   if (
     buffer[0] === 0x52 &&
     buffer[1] === 0x49 &&
     buffer[2] === 0x46 &&
-    buffer[3] === 0x46
+    buffer[3] === 0x46 &&
+    buffer.length >= 12 &&
+    buffer[8] === 0x57 &&
+    buffer[9] === 0x45 &&
+    buffer[10] === 0x42 &&
+    buffer[11] === 0x50
   ) {
-    if (
-      buffer.length >= 12 &&
-      buffer[8] === 0x57 &&
-      buffer[9] === 0x45 &&
-      buffer[10] === 0x42 &&
-      buffer[11] === 0x50
-    ) {
-      return 'image/webp'
-    }
+    return 'image/webp'
   }
 
-  // Default to PNG if unknown
-  return 'image/png'
+  return null
+}
+
+const BASE64_ALPHABET =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+const BASE64_HEADER_CHARS = 16
+
+/**
+ * Official 2.1.334 `oYs` (#521): validate base64 syntax and sniff image format
+ * from the leading decoded magic bytes. Returns null for invalid base64 or
+ * unrecognized image bytes.
+ */
+export function detectImageFormatFromBase64Strict(
+  base64Data: string,
+): ImageMediaType | null {
+  if (
+    !(base64Data.endsWith('=')
+      ? base64Data.length % 4 === 0
+      : base64Data.length % 4 !== 1) ||
+    !/^[A-Za-z0-9+/]*={0,2}$/.test(base64Data)
+  ) {
+    return null
+  }
+  const bytes: number[] = []
+  let acc = 0
+  let bits = 0
+  for (const ch of base64Data.slice(0, BASE64_HEADER_CHARS).replace(/=/g, '')) {
+    acc = ((acc << 6) | BASE64_ALPHABET.indexOf(ch)) & 4095
+    bits += 6
+    if (bits >= 8) {
+      bits -= 8
+      bytes.push((acc >> bits) & 255)
+    }
+  }
+  return detectImageFormatFromBufferStrict(Buffer.from(bytes))
+}
+
+/**
+ * Detect image format from a buffer using magic bytes
+ * @param buffer Buffer containing image data
+ * @returns Media type string (e.g., 'image/png', 'image/jpeg') or 'image/png' as default
+ */
+export function detectImageFormatFromBuffer(buffer: Buffer): ImageMediaType {
+  return detectImageFormatFromBufferStrict(buffer) ?? 'image/png'
 }
 
 /**

@@ -238,6 +238,20 @@ export const LSPTool = buildTool({
         // Get the LSP server manager
         const manager = getLspServerManager()
         if (!manager) {
+          const finalStatus = getInitializationStatus()
+          if (finalStatus.status === 'failed') {
+            logForDebugging(
+              `LSP initialization failed: ${finalStatus.error.message}`,
+              { level: 'error' },
+            )
+            return {
+              data: {
+                operation: input.operation,
+                result: `LSP initialization failed: ${finalStatus.error.message}`,
+                filePath: input.filePath,
+              },
+            }
+          }
           // Log this system-level failure for tracking
           logError(
             new Error(
@@ -540,27 +554,29 @@ function countUniqueFiles(locations: Location[]): number {
 }
 
 /**
- * Extracts a file path from a file:// URI, decoding percent-encoded characters.
+ * Extracts a file path from a file:// URI, decoding percent-encoded characters
+ * before normalizing Windows drive-letter paths (e.g. `file:///C%3A/...`, #490).
  */
-function uriToFilePath(uri: string): string {
+export function uriToFilePath(uri: string): string {
   let filePath = uri.replace(/^file:\/\//, '')
-  // On Windows, file:///C:/path becomes /C:/path — strip the leading slash
-  if (/^\/[A-Za-z]:/.test(filePath)) {
-    filePath = filePath.slice(1)
-  }
   try {
     filePath = decodeURIComponent(filePath)
   } catch {
     // Use un-decoded path if malformed
+  }
+  // On Windows, file:///C:/path (or file:///C%3A/path after decoding) becomes /C:/path — strip the leading slash
+  if (/^\/[A-Za-z]:/.test(filePath)) {
+    filePath = filePath.slice(1)
   }
   return filePath
 }
 
 /**
  * Filters out locations whose file paths are gitignored.
- * Uses `git check-ignore` with batched path arguments for efficiency.
+ * Uses `git check-ignore -z --stdin` with NUL-delimited paths so non-ASCII
+ * filenames and Windows drive paths are matched verbatim without git quoting (#490).
  */
-async function filterGitIgnoredLocations<T extends Location>(
+export async function filterGitIgnoredLocations<T extends Location>(
   locations: T[],
   cwd: string,
 ): Promise<T[]> {
@@ -581,7 +597,7 @@ async function filterGitIgnoredLocations<T extends Location>(
     return locations
   }
 
-  // Batch check paths with git check-ignore
+  // Batch check paths with git check-ignore -z --stdin
   // Exit code 0 = at least one path is ignored, 1 = none ignored, 128 = not a git repo
   const ignoredPaths = new Set<string>()
   const BATCH_SIZE = 50
@@ -589,19 +605,19 @@ async function filterGitIgnoredLocations<T extends Location>(
     const batch = uniquePaths.slice(i, i + BATCH_SIZE)
     const result = await execFileNoThrowWithCwd(
       'git',
-      ['check-ignore', ...batch],
+      ['check-ignore', '-z', '--stdin'],
       {
         cwd,
+        input: batch.map(p => `${p}\0`).join(''),
         preserveOutputOnError: false,
         timeout: 5_000,
       },
     )
 
     if (result.code === 0 && result.stdout) {
-      for (const line of result.stdout.split('\n')) {
-        const trimmed = line.trim()
-        if (trimmed) {
-          ignoredPaths.add(trimmed)
+      for (const ignoredPath of result.stdout.split('\0')) {
+        if (ignoredPath) {
+          ignoredPaths.add(ignoredPath)
         }
       }
     }

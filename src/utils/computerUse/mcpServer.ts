@@ -43,7 +43,12 @@ async function tryGetInstalledAppNames(): Promise<string[] | undefined> {
     )
     return undefined
   }
-  return filterAppsForDescription(installed, homedir())
+  const names = filterAppsForDescription(installed, homedir())
+  // Official 2.1.334 (chunk-w4jsxd9v.js): guarantee Finder is listed when present/not denied.
+  if (process.platform === 'darwin' && !names.includes('Finder')) {
+    names.unshift('Finder')
+  }
+  return names
 }
 
 /**
@@ -68,7 +73,9 @@ export async function createComputerUseMcpServerForCli(): Promise<
   const coordinateMode = getChicagoCoordinateMode()
   const server = createComputerUseMcpServer(adapter, coordinateMode)
 
-  const installedAppNames = await tryGetInstalledAppNames()
+  const installedAppNames = adapter.isDisabled()
+    ? undefined
+    : await tryGetInstalledAppNames()
   const tools = buildComputerUseTools(
     adapter.executor.capabilities,
     coordinateMode,

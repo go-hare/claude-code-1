@@ -1,3 +1,4 @@
+import { spawn } from 'child_process';
 import { getSentinelCategory } from '@ant/computer-use-mcp/sentinelApps';
 import type {
   CuAppPermTier,
@@ -8,10 +9,14 @@ import type {
 import { DEFAULT_GRANT_FLAGS } from '@ant/computer-use-mcp/types';
 import figures from 'figures';
 import * as React from 'react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Box, Dialog, Text, useModalOrTerminalSize, useTerminalSize } from '@anthropic/ink';
+import { getSessionId } from '../../../bootstrap/state.js';
 import { CONFIRM_SELECT_ARM_MS, confirmSelectRefused } from '../../ConfirmSelect.js';
+import { getTerminalBundleId } from '../../../utils/computerUse/common.js';
+import { requireComputerUseSwift } from '../../../utils/computerUse/swiftLoader.js';
 import { execFileNoThrow } from '../../../utils/execFileNoThrow.js';
+import { getBootstrapSessionHost, HostSlot } from '../../../utils/sessionHost.js';
 import { plural } from '../../../utils/stringUtils.js';
 import type { OptionWithDescription } from '../../CustomSelect/select.js';
 import { Select } from '../../CustomSelect/select.js';
@@ -43,48 +48,266 @@ export function ComputerUseApproval({ request, onDone }: ComputerUseApprovalProp
 
 // ── TCC panel ─────────────────────────────────────────────────────────────
 
-type TccOption = 'open_accessibility' | 'open_screen_recording' | 'retry';
+export type TccPermissionState = NonNullable<CuPermissionRequest['tccState']>;
+export type TccOption = 'open_accessibility' | 'open_screen_recording' | 'retry' | 'restart';
 
-function ComputerUseTccPanel({
+/** Official 2.1.334 (#439, gold `EMt = 2000`): live TCC poll cadence while panel is open. */
+export const TCC_POLL_INTERVAL_MS = 2000;
+
+const TCC_PROBE_TIMEOUT_MS = 3000;
+const TCC_PROBE_JXA_SCRIPT = `ObjC.import('Cocoa');
+ObjC.import('CoreGraphics');
+ObjC.bindFunction('AXIsProcessTrusted', ['bool', []]);
+ObjC.bindFunction('CGPreflightScreenCaptureAccess', ['bool', []]);
+JSON.stringify({accessibility: $.AXIsProcessTrusted(), screenRecording: $.CGPreflightScreenCaptureAccess()});`;
+
+type TccPanelHostState = {
+  openedScreenRecordingSettings: boolean;
+};
+
+const tccPanelHostSlot = new HostSlot<TccPanelHostState>(() => ({
+  openedScreenRecordingSettings: false,
+}));
+
+export function getOpenedScreenRecordingSettings(): boolean {
+  return tccPanelHostSlot.of(getBootstrapSessionHost()).openedScreenRecordingSettings;
+}
+
+export function setOpenedScreenRecordingSettings(opened: boolean): void {
+  tccPanelHostSlot.of(getBootstrapSessionHost()).openedScreenRecordingSettings = opened;
+}
+
+/**
+ * Official 2.1.334 (#439, gold `mFe` in chunk-2jzab4yg.js): probe live macOS
+ * Accessibility + Screen Recording permissions via JXA so the TCC panel updates
+ * as soon as the user toggles each switch in System Settings.
+ */
+export async function probeMacOsTccPermissions(): Promise<TccPermissionState | undefined> {
+  if (process.platform !== 'darwin') return undefined;
+  const { stdout, code } = await execFileNoThrow(
+    '/usr/bin/osascript',
+    ['-l', 'JavaScript', '-e', TCC_PROBE_JXA_SCRIPT],
+    { timeout: TCC_PROBE_TIMEOUT_MS, useCwd: false },
+  );
+  try {
+    const parsed: unknown = JSON.parse(stdout);
+    if (
+      code === 0 &&
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      typeof (parsed as { accessibility?: unknown }).accessibility === 'boolean' &&
+      typeof (parsed as { screenRecording?: unknown }).screenRecording === 'boolean'
+    ) {
+      return {
+        accessibility: (parsed as { accessibility: boolean }).accessibility,
+        screenRecording: (parsed as { screenRecording: boolean }).screenRecording,
+      };
+    }
+  } catch {
+    // Ignore parse failure — keep previous live state.
+  }
+  return undefined;
+}
+
+/**
+ * Official 2.1.334 (#439, gold `DMt` in chunk-2jzab4yg.js): name the user's
+ * terminal app in System Settings instructions.
+ */
+export function getComputerUseTerminalDisplayName(
+  terminalBundleId?: string | null,
+  runningApps?: ReadonlyArray<{ bundleId: string; displayName: string }>,
+): string {
+  const bundleId = terminalBundleId === undefined ? getTerminalBundleId() : terminalBundleId;
+  if (!bundleId) return 'your terminal app';
+  try {
+    const apps = runningApps ?? requireComputerUseSwift().apps.listRunning();
+    const rawName = apps.find(app => app.bundleId === bundleId)?.displayName?.trim() ?? '';
+    return rawName ? `${rawName}, the app Claude Code runs in` : 'your terminal app';
+  } catch {
+    return 'your terminal app';
+  }
+}
+
+export function formatRestartFallbackMessage(sessionId: string): string {
+  return `Couldn't restart. Quit Claude Code and run: claude --resume ${sessionId}`;
+}
+
+/**
+ * Official 2.1.334 (#81 & #439, gold `OFe`): build TCC dialog select options.
+ * Includes `"Restart and resume this chat"` when Screen Recording is missing,
+ * the user opened Screen Recording settings, and the session can restart.
+ */
+export function buildComputerUseTccOptions(
+  tccState: TccPermissionState,
+  showRestartAndResume: boolean,
+): OptionWithDescription<TccOption>[] {
+  const opts: OptionWithDescription<TccOption>[] = [];
+  if (!tccState.accessibility) {
+    opts.push({
+      label: 'Open System Settings → Accessibility',
+      value: 'open_accessibility',
+    });
+  }
+  if (!tccState.screenRecording) {
+    opts.push({
+      label: 'Open System Settings → Screen Recording',
+      value: 'open_screen_recording',
+    });
+  }
+  opts.push({ label: 'Try again', value: 'retry' });
+  if (showRestartAndResume) {
+    opts.push({
+      label: 'Restart and resume this chat',
+      value: 'restart',
+    });
+  }
+  return opts;
+}
+
+/**
+ * Official 2.1.334 (#81, gold `fFe`): relaunch Claude Code with `--resume <sessionId>`
+ * after granting Screen Recording permission.
+ */
+export async function restartAndResumeComputerUseChat(
+  sessionId: string,
+  opts?: {
+    execPath?: string;
+    argv?: readonly string[];
+    spawnFn?: typeof spawn;
+    onRelaunched?: () => void;
+  },
+): Promise<{ restarted: boolean; fallbackMessage?: string }> {
+  if (!sessionId) {
+    return { restarted: false, fallbackMessage: formatRestartFallbackMessage(sessionId) };
+  }
+  const execPath = opts?.execPath ?? process.execPath;
+  const argv = opts?.argv ?? process.argv;
+  const spawnFn = opts?.spawnFn ?? spawn;
+  // Preserve script entrypoint when running via bun/node <script>, otherwise invoke binary directly.
+  const entryArgs =
+    argv.length > 1 && argv[1] && !argv[1].startsWith('-') ? [argv[1], '--resume', sessionId] : ['--resume', sessionId];
+  try {
+    const child = spawnFn(execPath, entryArgs, {
+      stdio: 'inherit',
+      detached: true,
+    });
+    child.unref?.();
+    opts?.onRelaunched?.();
+    return { restarted: true };
+  } catch {
+    return {
+      restarted: false,
+      fallbackMessage: formatRestartFallbackMessage(sessionId),
+    };
+  }
+}
+
+type SwiftWithRequestScreenRecording = {
+  tcc?: {
+    requestScreenRecording?: () => void;
+  };
+};
+
+export type ComputerUseTccPanelProps = {
+  tccState: TccPermissionState;
+  onDone: () => void;
+  probeTcc?: () => Promise<TccPermissionState | undefined>;
+  terminalNameOverride?: string;
+  canRestartOverride?: boolean;
+  onRestartAndResume?: () => Promise<void>;
+  onOpenSettingsUrl?: (url: string) => void;
+  onRequestScreenRecording?: () => void;
+};
+
+export function ComputerUseTccPanel({
   tccState,
   onDone,
-}: {
-  tccState: NonNullable<CuPermissionRequest['tccState']>;
-  onDone: () => void;
-}): React.ReactNode {
-  const options = useMemo<OptionWithDescription<TccOption>[]>(() => {
-    const opts: OptionWithDescription<TccOption>[] = [];
-    if (!tccState.accessibility) {
-      opts.push({
-        label: 'Open System Settings → Accessibility',
-        value: 'open_accessibility',
+  probeTcc = probeMacOsTccPermissions,
+  terminalNameOverride,
+  canRestartOverride,
+  onRestartAndResume,
+  onOpenSettingsUrl,
+  onRequestScreenRecording,
+}: ComputerUseTccPanelProps): React.ReactNode {
+  const [restarting, setRestarting] = useState(false);
+  const [openedScreenRecording, setOpenedScreenRecording] = useState(() => getOpenedScreenRecordingSettings());
+  const [openedAnySettings, setOpenedAnySettings] = useState(() => getOpenedScreenRecordingSettings());
+  const [liveTcc, setLiveTcc] = useState<TccPermissionState>(tccState);
+  const [terminalName] = useState<string>(() => terminalNameOverride ?? getComputerUseTerminalDisplayName());
+
+  const sessionId = getSessionId();
+  const canRestart = canRestartOverride ?? (!tccState.screenRecording && Boolean(sessionId));
+  const showRestartAndResume = canRestart && openedScreenRecording;
+  const bothGranted = liveTcc.accessibility && liveTcc.screenRecording;
+
+  // Official 2.1.334 (#439, gold `od(Co, bo ? null : EMt, {immediate: true})`):
+  // live-poll TCC state every 2000ms until both Accessibility and Screen Recording are granted.
+  useEffect(() => {
+    if (bothGranted) return;
+    let cancelled = false;
+    const poll = (): void => {
+      void probeTcc().then(next => {
+        if (!cancelled && next) {
+          setLiveTcc(next);
+        }
       });
+    };
+    poll();
+    const timer = setInterval(poll, TCC_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [bothGranted, probeTcc]);
+
+  const options = useMemo<OptionWithDescription<TccOption>[]>(
+    () => buildComputerUseTccOptions(tccState, showRestartAndResume),
+    [tccState.accessibility, tccState.screenRecording, showRestartAndResume],
+  );
+
+  const openSystemSettings = (url: string): void => {
+    if (onOpenSettingsUrl) {
+      onOpenSettingsUrl(url);
+      return;
     }
-    if (!tccState.screenRecording) {
-      opts.push({
-        label: 'Open System Settings → Screen Recording',
-        value: 'open_screen_recording',
-      });
-    }
-    opts.push({ label: 'Try again', value: 'retry' });
-    return opts;
-  }, [tccState.accessibility, tccState.screenRecording]);
+    void execFileNoThrow('open', [url], { useCwd: false });
+  };
 
   function onChange(value: TccOption): void {
+    if (restarting) return;
     switch (value) {
       case 'open_accessibility':
-        void execFileNoThrow(
-          'open',
-          ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'],
-          { useCwd: false },
-        );
+        // Official 2.1.334 (#439): open System Settings Accessibility pane directly
+        // without calling requestAccessibility() so macOS only opens one window.
+        setOpenedAnySettings(true);
+        openSystemSettings('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
         return;
       case 'open_screen_recording':
-        void execFileNoThrow(
-          'open',
-          ['x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'],
-          { useCwd: false },
-        );
+        try {
+          if (onRequestScreenRecording) {
+            onRequestScreenRecording();
+          } else {
+            (requireComputerUseSwift() as unknown as SwiftWithRequestScreenRecording).tcc?.requestScreenRecording?.();
+          }
+        } catch {
+          // Non-fatal: still open System Settings Screen Recording pane.
+        }
+        setOpenedScreenRecordingSettings(true);
+        setOpenedScreenRecording(true);
+        setOpenedAnySettings(true);
+        openSystemSettings('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+        return;
+      case 'restart':
+        if (canRestart) {
+          setRestarting(true);
+          const restartPromise = onRestartAndResume
+            ? onRestartAndResume()
+            : restartAndResumeComputerUseChat(sessionId).then(() => undefined);
+          void restartPromise.finally(() => {
+            setRestarting(false);
+            onDone();
+          });
+        }
         return;
       case 'retry':
         // Resolve with deny-all — the model re-calls request_access, which
@@ -94,20 +317,22 @@ function ComputerUseTccPanel({
     }
   }
 
+  const plusHint = openedAnySettings && !bothGranted ? ' Not in the list? Click + below the list.' : '';
+
   return (
-    <Dialog title="Computer Use needs macOS permissions" onCancel={onDone}>
+    <Dialog title="Computer use needs macOS permissions" onCancel={onDone}>
       <Box flexDirection="column" paddingX={1} paddingY={1} gap={1}>
         <Box flexDirection="column">
           <Text>
-            Accessibility: {tccState.accessibility ? `${figures.tick} granted` : `${figures.cross} not granted`}
+            Accessibility: {liveTcc.accessibility ? `${figures.tick} granted` : `${figures.cross} not granted`}
           </Text>
           <Text>
-            Screen Recording: {tccState.screenRecording ? `${figures.tick} granted` : `${figures.cross} not granted`}
+            Screen Recording: {liveTcc.screenRecording ? `${figures.tick} granted` : `${figures.cross} not granted`}
           </Text>
         </Box>
         <Text dimColor>
-          Grant the missing permissions in System Settings, then select &quot;Try again&quot;. macOS may require you to
-          restart Claude Code after granting Screen Recording.
+          In System Settings, turn on {terminalName}, then select &quot;Try again&quot;. macOS may require you to
+          restart Claude Code after granting Screen Recording.{plusHint}
         </Text>
         {/* Official 2.1.326 #315: disable printable keybindings so stray letters cannot navigate/select TCC actions. */}
         <Select options={options} disablePrintableKeybindings onChange={onChange} onCancel={onDone} />

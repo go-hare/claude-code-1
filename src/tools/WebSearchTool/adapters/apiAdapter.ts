@@ -27,15 +27,24 @@ import { asSystemPrompt } from 'src/utils/systemPromptType.js'
 import type { SearchResult, SearchOptions, WebSearchAdapter } from './types.js'
 import { withWebSearchDeadline } from './deadline.js'
 
-function makeToolSchema(input: {
+function normalizeDomainList(domains?: string[]): string[] | undefined {
+  if (!domains || domains.length === 0) {
+    return undefined
+  }
+  return Array.from(new Set(domains))
+}
+
+export function makeToolSchema(input: {
   allowedDomains?: string[]
   blockedDomains?: string[]
 }): BetaWebSearchTool20250305 {
+  const allowedDomains = normalizeDomainList(input.allowedDomains)
+  const blockedDomains = normalizeDomainList(input.blockedDomains)
   return {
     type: 'web_search_20250305',
     name: 'web_search',
-    allowed_domains: input.allowedDomains,
-    blocked_domains: input.blockedDomains,
+    ...(allowedDomains ? { allowed_domains: allowedDomains } : {}),
+    ...(blockedDomains ? { blocked_domains: blockedDomains } : {}),
     max_uses: 8,
   }
 }

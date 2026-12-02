@@ -12,7 +12,12 @@ import { getCwd, runWithCwd } from 'src/utils/cwd.js'
 import { isENOENT } from 'src/utils/errors.js'
 import { FILE_NOT_FOUND_CWD_NOTE, suggestPathUnderCwd } from 'src/utils/file.js'
 import { getFsImplementation } from 'src/utils/fsOperations.js'
-import { extractGlobBaseDirectory, glob } from 'src/utils/glob.js'
+import {
+  extractGlobBaseDirectory,
+  GLOB_TIMED_OUT_NOTICE,
+  glob,
+} from 'src/utils/glob.js'
+import { getMacosContainersDescriptionNote } from 'src/utils/searchRootGuard.js'
 import { noteApprovedFileToolPath } from 'src/utils/fileToolApprovedOpen.js'
 import { lazySchema } from 'src/utils/lazySchema.js'
 import { expandPath, toRelativePath } from 'src/utils/path.js'
@@ -54,6 +59,12 @@ const outputSchema = lazySchema(() =>
     truncated: z
       .boolean()
       .describe('Whether results were truncated (limited to 100 files)'),
+    timedOut: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when the time limit stopped the search after these paths were read, so more matches may exist. Absent otherwise.',
+      ),
   }),
 )
 type OutputSchema = ReturnType<typeof outputSchema>
@@ -68,7 +79,7 @@ export const GlobTool = buildTool({
   backgrounding: 'never',
   maxResultSizeChars: 100_000,
   async description() {
-    return DESCRIPTION
+    return DESCRIPTION + getMacosContainersDescriptionNote()
   },
   userFacingName,
   getToolUseSummary,
@@ -104,7 +115,7 @@ export const GlobTool = buildTool({
     return rulePattern => matchWildcardPattern(rulePattern, pattern)
   },
   async prompt() {
-    return DESCRIPTION
+    return DESCRIPTION + getMacosContainersDescriptionNote()
   },
   renderToolUseMessage,
   renderToolUseErrorMessage,
@@ -196,7 +207,7 @@ export const GlobTool = buildTool({
         const start = Date.now()
         const limit = callCtx.globLimits?.maxResults ?? 100
         const effectiveCwd = getEffectiveCwd()
-        const { files, truncated } = await glob(
+        const { files, truncated, timedOut } = await glob(
           input.pattern,
           getEffectivePath(input.path),
           { limit, offset: 0 },
@@ -212,6 +223,7 @@ export const GlobTool = buildTool({
           durationMs: Date.now() - start,
           numFiles: filenames.length,
           truncated,
+          ...(timedOut ? { timedOut: true } : {}),
         }
         return {
           data: output,
@@ -220,24 +232,27 @@ export const GlobTool = buildTool({
     }
   },
   mapToolResultToToolResultBlockParam(output, toolUseID) {
+    const prefix = output.timedOut ? `${GLOB_TIMED_OUT_NOTICE}\n\n` : ''
     if (output.filenames.length === 0) {
       return {
         tool_use_id: toolUseID,
         type: 'tool_result',
-        content: 'No files found',
+        content: `${prefix}No files found`,
       }
     }
     return {
       tool_use_id: toolUseID,
       type: 'tool_result',
-      content: [
-        ...output.filenames,
-        ...(output.truncated
-          ? [
-              '(Results are truncated. Consider using a more specific path or pattern.)',
-            ]
-          : []),
-      ].join('\n'),
+      content:
+        prefix +
+        [
+          ...output.filenames,
+          ...(output.truncated
+            ? [
+                '(Results are truncated. Consider using a more specific path or pattern.)',
+              ]
+            : []),
+        ].join('\n'),
     }
   },
 } satisfies ToolDef<InputSchema, Output>)

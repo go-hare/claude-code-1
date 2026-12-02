@@ -105,6 +105,13 @@ export interface ComputerExecutor {
   ): Promise<void>
   scroll(x: number, y: number, dx: number, dy: number): Promise<void>
   getFrontmostApp(): Promise<FrontmostApp | null>
+  /**
+   * Official 2.1.334 (#96, gold `getKeyFocusApp` in chunk-4c974x38.js / chunk-93cng32d.js):
+   * returns the application currently holding macOS keyboard focus (which may
+   * differ from the frontmost app when a system sheet/spotlight/popup is active),
+   * `'unknown_process'` if the focused PID has no bundle ID, or `null` if unavailable.
+   */
+  getKeyFocusApp?(): Promise<FrontmostApp | 'unknown_process' | null>
   appUnderPoint(
     x: number,
     y: number,

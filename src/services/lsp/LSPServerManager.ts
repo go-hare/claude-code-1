@@ -232,7 +232,12 @@ export function createLSPServerManager(): LSPServerManager {
     const server = getServerForFile(filePath)
     if (!server) return undefined
 
-    if (server.state === 'stopped' || server.state === 'error') {
+    if (server.state !== 'running' && server.state !== 'stopping') {
+      for (const [uri, serverName] of openedFiles) {
+        if (serverName === server.name) {
+          openedFiles.delete(uri)
+        }
+      }
       try {
         await server.start()
       } catch (error) {
@@ -244,6 +249,7 @@ export function createLSPServerManager(): LSPServerManager {
         )
         throw error
       }
+      return getServerForFile(filePath)
     }
 
     return server
@@ -295,9 +301,18 @@ export function createLSPServerManager(): LSPServerManager {
       return
     }
 
-    // Get language ID from server's extensionToLanguage mapping
-    const ext = path.extname(filePath).toLowerCase()
-    const languageId = server.config.extensionToLanguage[ext] || 'plaintext'
+    // Get language ID from server's extensionToLanguage mapping (case-insensitive
+    // fallback so plugins declaring e.g. `.R` match `.r` / `.R` files, #534)
+    const rawExt = path.extname(filePath)
+    const ext = rawExt.toLowerCase()
+    const { extensionToLanguage } = server.config
+    const languageId =
+      extensionToLanguage[rawExt] ||
+      extensionToLanguage[ext] ||
+      Object.entries(extensionToLanguage).find(
+        ([k]) => k.toLowerCase() === ext,
+      )?.[1] ||
+      'plaintext'
 
     try {
       await server.sendNotification('textDocument/didOpen', {

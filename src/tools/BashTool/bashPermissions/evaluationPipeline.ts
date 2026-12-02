@@ -56,7 +56,10 @@ import {
   bashCommandIsSafeAsync_DEPRECATED,
   stripSafeHeredocSubstitutions,
 } from '../bashSecurity.js'
-import { checkPathConstraints } from '../pathValidation.js'
+import {
+  checkPathConstraintsAsync,
+  runWithPermissionYield,
+} from '../pathValidation.js'
 import { checkAccountEmailUserAgent } from 'src/utils/permissions/accountEmailUserAgentCheck.js'
 import { commandWritesToGitInternalPaths } from '../readOnlyValidation.js'
 import { shouldUseSandbox } from '../shouldUseSandbox.js'
@@ -209,11 +212,15 @@ export async function bashToolHasPermission(
   }
 
   const astCapture: { astResult?: ParseForSecurityResult } = {}
-  const innerResult = await bashToolHasPermissionInner(
-    input,
-    context,
-    getCommandSubcommandPrefixFn,
-    astCapture,
+  const innerResult = await runWithPermissionYield(
+    () => context.getAppState().toolPermissionContext,
+    () =>
+      bashToolHasPermissionInner(
+        input,
+        context,
+        getCommandSubcommandPrefixFn,
+        astCapture,
+      ),
   )
   if (
     astCapture.astResult?.kind === 'too-complex' &&
@@ -788,7 +795,7 @@ async function bashToolHasPermissionInner(
       // `| echo done` to `cd .claude && echo x > settings.json` routed through
       // this path with compoundCommandHasCd=false, letting the redirect write
       // to .claude/settings.json without the cd+redirect block firing.
-      const pathResult = checkPathConstraints(
+      const pathResult = await checkPathConstraintsAsync(
         input,
         getCwd(),
         appState.toolPermissionContext,
@@ -1035,7 +1042,7 @@ async function bashToolHasPermissionInner(
   // checkPathConstraints uses them directly instead of re-parsing with
   // shell-quote (which has a known single-quote backslash misparsing bug
   // that can silently hide redirect operators).
-  const pathResult = checkPathConstraints(
+  const pathResult = await checkPathConstraintsAsync(
     input,
     getCwd(),
     appState.toolPermissionContext,

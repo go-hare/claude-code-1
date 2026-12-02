@@ -10,6 +10,8 @@
 export function debugMock() {
   return {
     getMinDebugLogLevel: () => 'debug' as const,
+    debugLogTakesLevel: () => false,
+    mayWriteDebugLog: () => false,
     isDebugMode: () => false,
     enableDebugLogging: () => false,
     getDebugFilter: () => null,

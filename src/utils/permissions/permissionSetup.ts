@@ -2749,3 +2749,83 @@ export function _resetWorktreeAddDirPinStateForTesting(): void {
   worktreeAddDirPinState.pinned = []
   worktreeAddDirPinState.launchFolder = undefined
 }
+
+/**
+ * Gold 334 `rP()` (`chunk-hscbqxh8.js @10938`, #112): returns true when running
+ * inside VS Code or the Desktop app's Code tab (and not a child/sub-agent).
+ */
+export function isDesktopCodeTabOrVsCodeHost(
+  entrypoint: string | undefined = process.env.CLAUDE_CODE_ENTRYPOINT,
+): boolean {
+  if (isEnvTruthy(process.env.CLAUDECODE)) return false
+  if (isEnvTruthy(process.env.CLAUDE_CODE_CHILD_SESSION)) return false
+  return entrypoint === 'claude-vscode' || entrypoint === 'claude-desktop'
+}
+
+/**
+ * Gold 334 `P3s()` (`chunk-gd6s5pqh.js @3787707`, #112): returns true if
+ * configured auto-mode hard_deny or non-flag soft_deny rules exist, which
+ * prevent falling back to manual ask in plan mode without a classifier verdict.
+ */
+export function hasAutoModeDenyRulesBlockingPlanFallback(): boolean {
+  const sources: readonly SettingSource[] = [
+    'userSettings',
+    'flagSettings',
+    'policySettings',
+  ]
+  for (const src of sources) {
+    const autoMode = getSettingsForSource(src)?.autoMode as
+      | { hard_deny?: unknown[]; soft_deny?: unknown[] }
+      | undefined
+    if (Array.isArray(autoMode?.hard_deny) && autoMode.hard_deny.length > 0) {
+      return true
+    }
+    if (
+      src !== 'flagSettings' &&
+      Array.isArray(autoMode?.soft_deny) &&
+      autoMode.soft_deny.length > 0
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Gold 334 #112 (`chunk-gd6s5pqh.js @3835494`): in Desktop app's Code tab or
+ * VS Code, when in plan mode entered from Manual (`default`) or Accept edits
+ * (`acceptEdits`) and no auto-mode safety check can judge a command, ask for
+ * user approval instead of refusing.
+ */
+export function shouldPlanModeAskWithoutAutoVerdict(params: {
+  effectiveMode: PermissionMode
+  prePlanMode: PermissionMode | undefined
+  shouldAvoidPermissionPrompts: boolean
+  isSubagent?: boolean
+  forRemoteExecution?: boolean
+  classifierOnly?: boolean
+  hasSdkUrl?: boolean
+  entrypoint?: string
+  hasBlockingDenyRules?: boolean
+}): boolean {
+  if (params.isSubagent) return false
+  if (params.forRemoteExecution) return false
+  if (params.hasSdkUrl) return false
+  if (params.shouldAvoidPermissionPrompts) return false
+  if (params.classifierOnly) return false
+  if (!isDesktopCodeTabOrVsCodeHost(params.entrypoint)) return false
+  if (params.effectiveMode !== 'plan') return false
+  if (
+    params.prePlanMode !== 'default' &&
+    params.prePlanMode !== 'acceptEdits'
+  ) {
+    return false
+  }
+  if (
+    params.hasBlockingDenyRules ??
+    hasAutoModeDenyRulesBlockingPlanFallback()
+  ) {
+    return false
+  }
+  return true
+}

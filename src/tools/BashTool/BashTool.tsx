@@ -161,6 +161,7 @@ import {
   matchBashHookIfPattern,
 } from './hookIfFallback.js';
 import {
+  awaitBashEditDiffWithAbort,
   consumePrewarmedBashEditDiffSnapshot,
   diffBashEditDiffSnapshot,
   discardPrewarmedBashEditDiffSnapshot,
@@ -1565,7 +1566,16 @@ export const BashTool = Object.assign(
             const skipGitSwitch = captureEditDiff && isGitStateSwitchCommand(input.command);
             const editDiffSnapshot =
               captureEditDiff && !skipGitSwitch
-                ? await consumePrewarmedBashEditDiffSnapshot(getEffectiveCwd(), callCtx.toolUseId)
+                ? await awaitBashEditDiffWithAbort(
+                    consumePrewarmedBashEditDiffSnapshot(
+                      getEffectiveCwd(),
+                      callCtx.toolUseId,
+                      Date.now,
+                      abortController.signal,
+                    ),
+                    null,
+                    abortController.signal,
+                  )
                 : null;
             const coordinatorWriteValidation = await validateCoordinatorBashWriteAccess(input.command, deps.agentId);
             if (!coordinatorWriteValidation.result) {
@@ -1841,7 +1851,11 @@ export const BashTool = Object.assign(
                 : editDiffSnapshot === 'unavailable'
                   ? { files: [], moreFiles: 0, unavailable: true }
                   : editDiffSnapshot && !wasInterrupted && !result.backgroundTaskId
-                    ? await diffBashEditDiffSnapshot(editDiffSnapshot)
+                    ? await awaitBashEditDiffWithAbort(
+                        diffBashEditDiffSnapshot(editDiffSnapshot, abortController.signal),
+                        undefined,
+                        abortController.signal,
+                      )
                     : undefined,
             };
 

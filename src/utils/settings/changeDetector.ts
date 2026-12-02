@@ -87,6 +87,8 @@ const pendingDeletions = new Map<string, ReturnType<typeof setTimeout>>()
 let pendingDirs = new Set<string>()
 const appearedDirs = new Set<string>()
 const creationWatchers = new Map<string, { close(): void }>()
+const symlinkTargetWatchers = new Map<string, { close(): void }>()
+let policySymlinkPollTimer: ReturnType<typeof setInterval> | undefined
 let directoryCheckTimer: ReturnType<typeof setInterval> | undefined
 let realpathToCanonical = new Map<string, string>()
 const watchedProjectCwdCounts = new Map<string, number>()
@@ -493,8 +495,196 @@ function closeWatcher(previous: FSWatcher): void {
 function closeCreationWatchers(): void {
   if (directoryCheckTimer) clearInterval(directoryCheckTimer)
   directoryCheckTimer = undefined
+  if (policySymlinkPollTimer) clearInterval(policySymlinkPollTimer)
+  policySymlinkPollTimer = undefined
   for (const w of creationWatchers.values()) w.close()
   creationWatchers.clear()
+  for (const w of symlinkTargetWatchers.values()) w.close()
+  symlinkTargetWatchers.clear()
+}
+
+/**
+ * Gold 334 `qe` `Z` map (#292): build the map of symlink-target-only
+ * directories (such as `/nix/store` under Nix / home-manager) to the exact
+ * filename(s) we care about inside them, so the watcher never enumerates or
+ * stats unrelated entries in huge, busy folders.
+ */
+export function buildSymlinkTargetWatchedNames(
+  dirs: readonly string[],
+  settingsFiles: ReadonlySet<string>,
+  symlinkMap: ReadonlyMap<string, string>,
+): Map<string, string[]> {
+  const watchedNamesByDir = new Map<string, string[]>()
+  for (const resolvedTarget of symlinkMap.keys()) {
+    watchedNamesByDir.set(
+      platformPath.normalize(platformPath.dirname(resolvedTarget)),
+      [],
+    )
+  }
+  for (const p of [...settingsFiles, ...dirs]) {
+    const dir = platformPath.normalize(platformPath.dirname(p))
+    const list = watchedNamesByDir.get(dir)
+    if (list) {
+      const base = platformPath.basename(p)
+      if (!list.includes(base)) {
+        list.push(base)
+      }
+    }
+  }
+  for (const f of settingsFiles) {
+    if (!symlinkMap.has(f)) {
+      watchedNamesByDir.delete(platformPath.normalize(platformPath.dirname(f)))
+    }
+  }
+  return watchedNamesByDir
+}
+
+const SYMLINK_NULL_FILENAME_THROTTLE_MS = 1000
+
+/**
+ * Gold 334 #292 (`R` + `namesToWatch`): attach a filtered `fs.watch` on a
+ * symlink-target-only directory (e.g. `/nix/store`) that ignores all unrelated
+ * filenames in O(1) without ever calling `readdir`.
+ */
+function watchSymlinkTargetDirectoryFiltered(
+  dir: string,
+  names: readonly string[],
+  onTargetEvent: (fullPath: string) => void,
+): void {
+  if (symlinkTargetWatchers.has(dir) || names.length === 0) return
+  const allowed = new Set(names)
+  let nullThrottleTimer: ReturnType<typeof setTimeout> | undefined
+  let nullPending = false
+  const emitAll = () => {
+    for (const name of allowed) {
+      onTargetEvent(platformPath.join(dir, name))
+    }
+  }
+  const triggerThrottled = () => {
+    if (nullThrottleTimer) {
+      nullPending = true
+      return
+    }
+    emitAll()
+    nullThrottleTimer = setTimeout(() => {
+      nullThrottleTimer = undefined
+      if (nullPending) {
+        nullPending = false
+        triggerThrottled()
+      }
+    }, SYMLINK_NULL_FILENAME_THROTTLE_MS)
+    nullThrottleTimer.unref()
+  }
+  try {
+    const w: DirectoryWatcher = watchDirectory(dir, (_event, filename) => {
+      if (filename === null) {
+        triggerThrottled()
+        return
+      }
+      if (!allowed.has(filename)) {
+        return
+      }
+      onTargetEvent(platformPath.join(dir, filename))
+    })
+    w.on('error', err => {
+      logForDebugging(
+        `[settings] symlink target watcher error on ${dir}: ${errorMessage(err)}`,
+        { level: 'warn' },
+      )
+      handleNativeWatchError(err)
+    })
+    symlinkTargetWatchers.set(dir, {
+      close() {
+        if (nullThrottleTimer) clearTimeout(nullThrottleTimer)
+        nullThrottleTimer = undefined
+        w.close()
+      },
+    })
+  } catch (err) {
+    logForDebugging(
+      `[settings] cannot watch symlink target directory ${dir}: ${errorMessage(err)}`,
+      { level: 'warn' },
+    )
+    handleNativeWatchError(err)
+  }
+}
+
+/**
+ * Gold 334 `Wt` (#292): when `policySettings` is a symlink (e.g. into
+ * `/nix/store`), poll its `realpath` so symlink retargeting is detected even
+ * without watching the entire store directory.
+ */
+function startPolicySymlinkRetargetPoll(lifecycle: number): void {
+  const policyPath = getSettingsFilePathForSource('policySettings')
+  if (!policyPath || policySymlinkPollTimer) return
+  const normalizedPolicy = platformPath.normalize(policyPath)
+  let currentResolved: string | undefined
+  for (const [resolved, canonical] of realpathToCanonical) {
+    if (canonical === normalizedPolicy) {
+      currentResolved = resolved
+      break
+    }
+  }
+  if (currentResolved === undefined) return
+  let checking = false
+  policySymlinkPollTimer = setInterval(() => {
+    if (checking || disposed || lifecycle !== lifecycleGeneration) return
+    checking = true
+    void realpath(normalizedPolicy)
+      .catch(err =>
+        getErrnoCode(err) === 'ENOENT' ? undefined : currentResolved,
+      )
+      .then(next => {
+        if (
+          disposed ||
+          lifecycle !== lifecycleGeneration ||
+          next === currentResolved
+        ) {
+          return
+        }
+        currentResolved = next
+        if (next === undefined) {
+          handleDelete(normalizedPolicy)
+        }
+        appearedDirs.add(platformPath.dirname(normalizedPolicy))
+        void rebuildWatchTargets()
+      })
+      .finally(() => {
+        checking = false
+      })
+  }, watchPollInterval())
+  policySymlinkPollTimer.unref()
+}
+
+const WATCH_REPLACE_MAX_RETRIES = 3
+const WATCH_REPLACE_RETRY_DELAY_MS = 50
+
+/**
+ * Gold 334 #474 (`#P` retry loop `ct = 3`): retry transient `ENOENT` when a
+ * settings file is being atomically replaced just as Claude Code begins
+ * watching it.
+ */
+export async function statWithReplaceRetry(
+  filePath: string,
+  retries: number = WATCH_REPLACE_MAX_RETRIES,
+  delayMs: number = WATCH_REPLACE_RETRY_DELAY_MS,
+): Promise<Stats | null> {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await stat(filePath)
+    } catch (err) {
+      const code = getErrnoCode(err)
+      if (code === 'ENOENT' && attempt < retries) {
+        await new Promise(resolve => setTimeout(resolve, delayMs))
+        continue
+      }
+      if (code === 'ENOENT' || code === 'ENOTDIR') {
+        return null
+      }
+      throw err
+    }
+  }
+  return null
 }
 
 /** Official dVr.si — retarget, preserve directories discovered during rehome,
@@ -529,10 +719,32 @@ function attachWatchTargets(targets: WatchTargets, generation: number): void {
       return
     }
     const usesPolling = polling
+    const symlinkTargetNamesByDir = buildSymlinkTargetWatchedNames(
+      dirs,
+      settingsFiles,
+      realpathToCanonical,
+    )
+    // Gold 334 #292: never hand a symlink-target-only directory (such as
+    // `/nix/store`) to chokidar as a watched directory, which would readdir
+    // and lstat tens of thousands of unrelated entries on every store write.
+    const chokidarTargets: string[] = []
+    for (const dir of dirs) {
+      const normalizedDir = platformPath.normalize(dir)
+      const narrowNames = symlinkTargetNamesByDir.get(normalizedDir)
+      if (narrowNames && narrowNames.length > 0) {
+        if (usesPolling) {
+          for (const name of narrowNames) {
+            chokidarTargets.push(platformPath.join(normalizedDir, name))
+          }
+        }
+        continue
+      }
+      chokidarTargets.push(dir)
+    }
     logForDebugging(
       `Watching for changes in setting files ${[...settingsFiles].join(', ')}...${dropInDir ? ` and drop-in directory ${dropInDir}` : ''}${usesPolling ? ` (polling every ${watchPollInterval()}ms)` : ''}`,
     )
-    const current = chokidar.watch(dirs, {
+    const current = chokidar.watch(chokidarTargets, {
       persistent: true,
       ignoreInitial: true,
       depth: 0,
@@ -571,12 +783,31 @@ function attachWatchTargets(targets: WatchTargets, generation: number): void {
       current.once('ready', resolve)
     })
     const isCurrent = () => !disposed && generation === watchGeneration
+    if (!usesPolling) {
+      for (const [targetDir, names] of symlinkTargetNamesByDir) {
+        watchSymlinkTargetDirectoryFiltered(targetDir, names, fullPath => {
+          if (!isCurrent()) return
+          handleChange(fullPath)
+        })
+      }
+    }
     const wrapWatchReport =
       (handler: (path: string) => void) =>
       (path: string, fileStats?: Stats): void => {
         if (!isCurrent()) return
         const canonical = canonicalPath(path)
+        const prevStats = lastWatchStats.get(canonical)
         if (fileStats) lastWatchStats.set(canonical, fileStats)
+        // Gold 334 #474: if the file's inode changed (atomic replace), re-watch
+        // its path so we never stay pinned to an unlinked inode.
+        if (
+          prevStats &&
+          fileStats &&
+          prevStats.ino !== fileStats.ino &&
+          !usesPolling
+        ) {
+          current.add(path)
+        }
         const handled = firstReadHandledStats.get(canonical)
         firstReadHandledStats.delete(canonical)
         if (handled && fileStats && sameFileStat(fileStats, handled)) {
@@ -594,6 +825,12 @@ function attachWatchTargets(targets: WatchTargets, generation: number): void {
       if (process.platform === 'darwin') current.add(platformPath.dirname(path))
       handleDelete(path)
     })
+    current.on('unlinkDir', path => {
+      if (!isCurrent()) return
+      if (activeSettingsFiles.has(platformPath.normalize(path))) {
+        handleDelete(path)
+      }
+    })
     current.on('add', wrapWatchReport(handleAdd))
     current.on('error', (err: unknown) => {
       if (!isCurrent()) return
@@ -603,6 +840,7 @@ function attachWatchTargets(targets: WatchTargets, generation: number): void {
       if (!usesPolling) handleNativeWatchError(err)
     })
     void catchUp(settingsFiles, ready, generation, lifecycle)
+    startPolicySymlinkRetargetPoll(lifecycle)
     if (!usesPolling) probeNativeWatcher(lifecycle)
   })
 }
@@ -665,7 +903,10 @@ async function checkChangedBeforeWatchLive(
   if (!hasFirstReadStat(filePath)) return null
   const ownWrite = getOwnWriteBeforeFirstCheck(filePath)
   try {
-    const currentStat = await stat(filePath)
+    // Gold 334 #474: retry transient ENOENT when the file is being atomically
+    // replaced right as Claude Code begins watching it.
+    const currentStat = await statWithReplaceRetry(filePath)
+    if (currentStat === null) return null
     const firstStat = getFirstReadStat(filePath)
     if (
       firstStat === undefined ||
@@ -742,19 +983,25 @@ async function catchUp(
         return
       }
       try {
-        let before = preWatchStat ?? (await stat(path))
+        let before = preWatchStat ?? (await statWithReplaceRetry(path))
+        if (!before) return
         while (!disposed && generation === watchGeneration) {
           await new Promise(resolve =>
             setTimeout(resolve, stabilityThreshold()),
           )
-          const after = await stat(path)
+          const after = await statWithReplaceRetry(path)
+          if (!after) return
           if (
             disposed ||
             generation !== watchGeneration ||
             lifecycle !== lifecycleGeneration
           )
             return
-          if (before.size === after.size && before.mtimeMs === after.mtimeMs) {
+          if (
+            before.size === after.size &&
+            before.mtimeMs === after.mtimeMs &&
+            before.ino === after.ino
+          ) {
             if (!after.isFile()) return
             const lastWatched = lastWatchStats.get(path)
             if (
@@ -776,6 +1023,15 @@ async function catchUp(
                   `Settings file ${path} changed before its watch was live`,
                 )
                 firstReadHandledStats.set(path, after)
+                // Gold 334 #474: ensure watcher is attached to the new inode
+                // (and parent dir on macOS) if the file was atomically replaced
+                // while watching started.
+                if (watcher && !polling) {
+                  watcher.add(path)
+                  if (process.platform === 'darwin') {
+                    watcher.add(platformPath.dirname(path))
+                  }
+                }
               }
               handleChange(path)
             }

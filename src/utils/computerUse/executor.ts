@@ -57,6 +57,136 @@ import { requireComputerUseSwift } from './swiftLoader.js'
 
 const SCREENSHOT_JPEG_QUALITY = 0.75
 
+/** Official 2.1.334 (#96, gold `ie` in chunk-4c974x38.js): synthetic bundle ID for macOS menu bar. */
+export const SYSTEM_MENU_BAR_BUNDLE_ID = 'com.anthropic.cu.systemMenuBar'
+
+/** Official 2.1.334 (#96, gold `nr = 2` in chunk-4c974x38.js): max pointer drift in logical px before refusing press. */
+export const POINTER_DRIFT_TOLERANCE_PX = 2
+
+export type CachedPointOwner = {
+  x: number
+  y: number
+  owner: string | null
+}
+
+/**
+ * Official 2.1.334 (#96, gold `H` in chunk-4c974x38.js): refuse a mouse press
+ * if the pointer is no longer within 2px of the checked target point.
+ */
+export function assertPointerAtTarget(
+  target: { x: number; y: number },
+  actual: { x: number; y: number },
+  opts?: { afterAClick?: boolean },
+): void {
+  if (
+    Math.abs(actual.x - target.x) > POINTER_DRIFT_TOLERANCE_PX ||
+    Math.abs(actual.y - target.y) > POINTER_DRIFT_TOLERANCE_PX
+  ) {
+    throw new Error(
+      `The pointer is not where Claude moved it, so ${opts?.afterAClick ? 'only part of the double or triple click was sent. Take a screenshot to see what it did' : 'no mouse button was pressed'}. If the user moved the mouse, try again. If this keeps happening, an app may be holding the pointer, or the display settings changed since Claude Code started: ask the user to do this step or to restart Claude Code.`,
+    )
+  }
+}
+
+/**
+ * Official 2.1.334 (#96, gold `ke` in chunk-4c974x38.js): enforce macOS menu
+ * bar ownership rules — menu bar actions require a tier-"full" app in front,
+ * a known menu bar owner PID, and that owner matching the frontmost PID.
+ */
+export function checkMacOsMenuBarAction(opts: {
+  frontmostIsFullTier: boolean
+  menuOwnerPid: number | null
+  frontmostPid: number | null
+}): void {
+  if (!opts.frontmostIsFullTier) {
+    throw new Error(
+      'Refused: that point is on the menu bar, and no app granted at tier "full" is in front. Clicks below the bar still work, and the user can use the menu bar themselves.',
+    )
+  }
+  if (opts.menuOwnerPid === null) {
+    throw new Error(
+      'Refused: that point is on the menu bar, and macOS did not say whose menus the bar shows. If the menus are those of an app granted at tier "full", click one of its windows on that display, take a screenshot, and try again. Otherwise, or if this keeps happening, ask the user to use the menu bar themselves.',
+    )
+  }
+  if (opts.frontmostPid === null || opts.menuOwnerPid !== opts.frontmostPid) {
+    throw new Error(
+      'Refused: that point is on the menu bar, and the bar shows the menus of an app other than the one in front. If that app is granted at tier "full", click one of its windows, take a screenshot, and try again. Otherwise the user can use the menu bar themselves.',
+    )
+  }
+}
+
+/**
+ * Official 2.1.334 (#96, gold `drag` check in chunk-4c974x38.js): re-verify
+ * the window owner at both endpoints of a drag before pressing the mouse button.
+ */
+export async function verifyDragEndpointOwners(
+  endpoints: ReadonlyArray<{ x: number; y: number }>,
+  cachedOwners: readonly CachedPointOwner[],
+  resolveOwner: (x: number, y: number) => Promise<string | null>,
+): Promise<void> {
+  for (const pt of endpoints) {
+    const cached = cachedOwners.find(c => c.x === pt.x && c.y === pt.y)
+    if (
+      cached !== undefined &&
+      (await resolveOwner(pt.x, pt.y)) !== cached.owner
+    ) {
+      throw new Error(
+        'The window at one end of the drag changed after it was checked, so the drag was refused. Take a new screenshot and try again.',
+      )
+    }
+  }
+}
+
+const WINDOW_OWNER_AT_POINT_JXA = `
+ObjC.import('Cocoa');
+ObjC.import('CoreGraphics');
+ObjC.bindFunction('CGWindowListCopyWindowInfo', ['id', ['unsigned int', 'unsigned int']]);
+var INCLUDING_WINDOW = 8;
+function run(argv) {
+  $.NSApplication.sharedApplication;
+  var primaryHeight = $.NSScreen.screens.objectAtIndex(0).frame.size.height;
+  var windowNumber = Number($.NSWindow.windowNumberAtPointBelowWindowWithWindowNumber(
+    $.NSMakePoint(parseFloat(argv[0]), primaryHeight - parseFloat(argv[1])),
+    0,
+  ));
+  if (windowNumber === 0) {
+    return '';
+  }
+  var row = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(INCLUDING_WINDOW, windowNumber))[0];
+  var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(row.kCGWindowOwnerPID);
+  if (!app || app.isNil()) {
+    return '';
+  }
+  var bundleId = app.bundleIdentifier;
+  return !bundleId || bundleId.isNil() ? '' : bundleId.js;
+}
+`
+
+async function queryMacOsWindowOwnerAtPoint(
+  x: number,
+  y: number,
+): Promise<string | null> {
+  const { stdout, code } = await execFileNoThrow(
+    '/usr/bin/osascript',
+    [
+      '-l',
+      'JavaScript',
+      '-e',
+      WINDOW_OWNER_AT_POINT_JXA,
+      '--',
+      String(x),
+      String(y),
+    ],
+    { timeout: 3000, useCwd: false },
+  )
+  if (code !== 0) {
+    throw new Error(
+      'macOS did not say which window is at the target point, so the action stopped and any held mouse button was released. Take a new screenshot and try again. If this keeps happening, tell the user.',
+    )
+  }
+  return stdout.trim() || null
+}
+
 /** Logical → physical → API target dims. See `targetImageSize` + COORDINATES.md. */
 function computeTargetDims(
   logicalW: number,
@@ -370,6 +500,8 @@ export function createCliExecutor(opts: {
     ).capabilities?.screenshotFiltering === 'native'
       ? 'native'
       : 'none'
+
+  let cachedPointOwners: CachedPointOwner[] = []
 
   return {
     capabilities: {
@@ -739,9 +871,18 @@ export function createCliExecutor(opts: {
       from: { x: number; y: number } | undefined,
       to: { x: number; y: number },
     ): Promise<void> {
-      const input = requireComputerUseInput()
+      const input = getInput()
       if (from !== undefined) {
         await moveAndSettle(input, from.x, from.y)
+      }
+      const startPt = from ?? (await input.mouseLocation())
+      // Official 2.1.334 (#96): re-verify window owners at both drag endpoints.
+      if (cachedPointOwners.length > 0) {
+        await verifyDragEndpointOwners(
+          [to, startPt],
+          cachedPointOwners,
+          queryMacOsWindowOwnerAtPoint,
+        )
       }
       await input.mouseButton('left', 'press')
       await sleep(MOVE_SETTLE_MS)
@@ -774,16 +915,55 @@ export function createCliExecutor(opts: {
       // and don't touch the real foreground. Return the first allowed app
       // so the frontmost gate in toolCalls.ts passes — the real foreground
       // is irrelevant since we never touch it.
-      const info = requireComputerUseInput().getFrontmostAppInfo()
+      const info = getInput().getFrontmostAppInfo()
       if (!info || !info.bundleId) return null
       return { bundleId: info.bundleId, displayName: info.appName }
+    },
+
+    async getKeyFocusApp(): Promise<FrontmostApp | 'unknown_process' | null> {
+      const input = getInput() as Input & {
+        cuKeyFocusApp?: () => {
+          pid: number
+          bundleId?: string | null
+          appName?: string | null
+        } | null
+      }
+      if (typeof input.cuKeyFocusApp !== 'function') {
+        const info = input.getFrontmostAppInfo()
+        if (!info || !info.bundleId) return null
+        return { bundleId: info.bundleId, displayName: info.appName }
+      }
+      const frontBundle = input.getFrontmostAppInfo()?.bundleId
+      const focused = input.cuKeyFocusApp()
+      if (!focused) return null
+      if (!focused.bundleId) {
+        logForDebugging(
+          `[computer-use] key-focus owner pid ${focused.pid} has no bundle id`,
+        )
+        return 'unknown_process'
+      }
+      if (focused.bundleId === frontBundle) {
+        const rechecked = input.getFrontmostAppInfo()?.bundleId
+        if (rechecked !== frontBundle) return null
+      }
+      return {
+        bundleId: focused.bundleId,
+        displayName: focused.appName ?? focused.bundleId,
+      }
     },
 
     async appUnderPoint(
       x: number,
       y: number,
     ): Promise<{ bundleId: string; displayName: string } | null> {
-      return cu.apps.appUnderPoint(x, y)
+      const hit = await cu.apps.appUnderPoint(x, y)
+      cachedPointOwners = cachedPointOwners
+        .filter(c => c.x !== x || c.y !== y)
+        .slice(-1)
+      if (hit && hit.bundleId && hit.bundleId !== SYSTEM_MENU_BAR_BUNDLE_ID) {
+        cachedPointOwners.push({ x, y, owner: hit.bundleId })
+      }
+      return hit
     },
 
     async listInstalledApps(): Promise<InstalledApp[]> {

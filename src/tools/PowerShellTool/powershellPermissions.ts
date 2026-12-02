@@ -1041,7 +1041,12 @@ export async function powershellToolHasPermission(
           toolPermissionContext.blockReadsOutsideWorkingDirectories,
       }) as unknown as PermissionResult
     }
-    const parseErrorReason = `Command contains malformed syntax that cannot be parsed: ${parsed.errors[0]?.message ?? 'unknown error'}`
+    const rawParseErrorMsg = parsed.errors[0]?.message ?? 'unknown error'
+    const cleanParseErrorMsg = rawParseErrorMsg.replace(
+      /-EncodedCommand\s+[A-Za-z0-9+/=]{32,}/gi,
+      '-EncodedCommand [omitted]',
+    )
+    const parseErrorReason = `Command contains malformed syntax that cannot be parsed: ${cleanParseErrorMsg}`
     if (toolPermissionContext.blockReadsOutsideWorkingDirectories === true) {
       return buildOutsideReadUnanalyzableAsk(
         parseErrorReason,

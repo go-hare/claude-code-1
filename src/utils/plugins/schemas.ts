@@ -1242,6 +1242,14 @@ export const LspServerConfigSchema = lazySchema(() =>
       .positive()
       .optional()
       .describe('Maximum time to wait for server startup (milliseconds)'),
+    requestTimeout: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        'Maximum time to wait for an LSP request or silent startup wait (milliseconds)',
+      ),
     shutdownTimeout: z
       .number()
       .int()

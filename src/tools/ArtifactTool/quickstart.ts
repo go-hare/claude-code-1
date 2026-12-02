@@ -729,7 +729,7 @@ async function fetchStoreReadmeDoc(opts: {
     }
     const parsed = parseStoreReadmeText(files.data)
     if (parsed.text !== undefined) {
-      return { doc: { path: FILES_README, text: parsed.text } }
+      return { doc: clipDesignSystemGuideReadme(parsed.text, FILES_README) }
     }
     if (parsed.empty === true) {
       return { empty: true, why: 'its README.md in the store is empty' }
@@ -743,12 +743,206 @@ async function fetchStoreReadmeDoc(opts: {
 
 const GUIDE_READ_OWN = 'read it with its own call, which may ask the user'
 const GUIDE_HOST_REFUSED = 'the content host refused or failed'
-/** Gold `K` — published guide HTML cap. */
+/** Gold `U` / `Q` / `be` — published guide README cap & tail/head budgets (#54). */
 const GUIDE_HTML_MAX = 12_000
+const GUIDE_TAIL_BUDGET = 7_000
+const GUIDE_HEAD_RESERVE = 400
+const GENERATED_TAIL_MARKERS = [
+  '\n## Consuming this system (generated',
+  '\n## Index (generated',
+] as const
+const GENERATED_TAIL_CLIP_MARKER =
+  '[…authored guide clipped here; its generated tail follows…]'
+const MOVED_SECTION_HEADING_RE =
+  /^## (?:Moved to Claude|Migrated from the standalone version|Migrated from a legacy design system)[ \t\r]*$/gm
+const MOVED_REQUIRED_PREFIXES = [
+  '- **Design canvas:**',
+  '- **Slides deck:**',
+] as const
+const MOVED_EXTRA_PREFIXES = [
+  '- For each component, ',
+  '- The map of every file',
+] as const
+const MOVED_LOAD_CLIP_MARKER =
+  '[…authored guide clipped here; the lines on what to load follow…]'
+const MOVED_LINES_LEFT_OUT_MARKER =
+  '[…lines left out here; read the whole README for them…]'
 const NEEDS_APPROVAL = `reading it here first needs the user's approval, which this call does not ask for — ${GUIDE_READ_OWN}`
 
+/** Official 2.1.333 (#266, SEA `Onn`). */
+export const ALREADY_ANSWERED_QUESTIONS_CLAUSE =
+  'a form, a card or a question in words has been answered, skipped or timed out for this request: then ask nothing, use the design system or look the user picked ("my design system" with none named: the only one listed, or one the list shows as theirs, saying which first; never another editor\'s on a guess), else your own look, and name the systems when you hand over'
+
+/** Official 2.1.334 (#440, SEA `WCl` when `userNone && rows.length > 0`). */
+export const USER_NONE_DEFAULT_WHY =
+  'this user has chosen to have no default design system: they have already answered the design-system question, and asking it again, alone or among other questions, would make them repeat the answer — build with your own look, without offering or using the listed ones, unless they name one, ask for one or ask what they have'
+
+function codePointLen(text: string): number {
+  return Array.from(text).length
+}
+
+function sliceCodePoints(text: string, max: number): string {
+  if (max <= 0) return ''
+  const chars = Array.from(text)
+  return chars.length <= max ? text : chars.slice(0, max).join('')
+}
+
+/** Gold `Re` — water-filling per-line cap for preserved moved-section lines. */
+function computeWaterFillLineCap(lines: string[], budget: number): number {
+  const lengths = lines.map(codePointLen).sort((a, b) => a - b)
+  let remaining = budget
+  let cap = remaining
+  for (const [idx, len] of lengths.entries()) {
+    cap = Math.floor(remaining / (lengths.length - idx))
+    if (len > cap) break
+    remaining -= len
+  }
+  return cap
+}
+
+/** Gold `_e` — shorten long backtick-separated lists before hard-slicing a line. */
+function trimPreservedLoadLine(line: string, maxChars: number): string {
+  let out = line
+  for (let i = 0; i < 4 && codePointLen(out) > maxChars; i++) {
+    let longest: RegExpExecArray | undefined
+    for (const m of out.matchAll(/(?:`[^`]+`, )+/g)) {
+      if (!longest || m[0].length >= longest[0].length) {
+        longest = m
+      }
+    }
+    if (longest?.index === undefined) break
+    const excess = codePointLen(out) - maxChars + 4
+    const trimmed = sliceCodePoints(
+      longest[0],
+      Math.max(0, codePointLen(longest[0]) - excess),
+    )
+    const lastSep = trimmed.lastIndexOf('`, ')
+    out = `${out.slice(0, longest.index)}${trimmed.slice(0, lastSep < 0 ? 0 : lastSep + 3)}[…] ${out.slice(longest.index + longest[0].length)}`
+  }
+  return codePointLen(out) <= maxChars
+    ? out
+    : `${sliceCodePoints(out, Math.max(0, maxChars - 4))} […]`
+}
+
+/**
+ * Official 2.1.332 (#54, SEA `Ee`): preserve the "Moved to Claude" /
+ * "Migrated from the standalone version" / "Migrated from a legacy design
+ * system" section's load-list lines (`- **Design canvas:**`, `- **Slides
+ * deck:**`, `- For each component, `, `- The map of every file`) when clipping
+ * a long design-system README.
+ */
+function clipMovedDesignSystemReadme(
+  text: string,
+  tailIdx: number,
+): string | undefined {
+  const matches = [...text.matchAll(MOVED_SECTION_HEADING_RE)]
+  const sectionIdx = matches.at(-1)?.index
+  if (sectionIdx === undefined) return undefined
+  const tail = tailIdx > sectionIdx ? text.slice(tailIdx) : ''
+  const sectionLines = text
+    .slice(sectionIdx, text.length - tail.length)
+    .split('\n')
+  const findLast = (prefix: string) =>
+    sectionLines.findLastIndex(line => line.startsWith(prefix))
+  if (MOVED_REQUIRED_PREFIXES.every(p => findLast(p) === -1)) {
+    return undefined
+  }
+  const keepIndices = new Set(
+    [...MOVED_REQUIRED_PREFIXES, ...MOVED_EXTRA_PREFIXES].map(findLast),
+  )
+  const before = text.slice(0, sectionIdx)
+  const sectionBudget = Math.max(
+    GUIDE_TAIL_BUDGET,
+    GUIDE_HTML_MAX - codePointLen(before),
+  )
+  const lineCap = computeWaterFillLineCap(
+    sectionLines.filter((_, idx) => keepIndices.has(idx)),
+    sectionBudget -
+      GUIDE_HEAD_RESERVE -
+      Math.min(codePointLen(tail), sectionBudget / 2),
+  )
+  const renderSection = (extraBudget: number): string => {
+    let budget = extraBudget
+    const out: string[] = []
+    sectionLines.forEach((line, idx) => {
+      if (idx === 0 || keepIndices.has(idx)) {
+        out.push(
+          idx === 0 ? line.trimEnd() : trimPreservedLoadLine(line, lineCap),
+        )
+      } else if (codePointLen(line) < budget) {
+        out.push(line)
+        budget -= codePointLen(line) + 1
+      } else if (line.trim() !== '') {
+        budget = 0
+        if (out.at(-1) !== MOVED_LINES_LEFT_OUT_MARKER) {
+          out.push(MOVED_LINES_LEFT_OUT_MARKER)
+        }
+      }
+    })
+    return out.join('\n') + tail
+  }
+  const minSection = sliceCodePoints(renderSection(0), sectionBudget)
+  const leftover =
+    GUIDE_HTML_MAX - codePointLen(before) - codePointLen(minSection)
+  if (leftover < 0) {
+    const headBudget =
+      codePointLen(before) + leftover - codePointLen(MOVED_LOAD_CLIP_MARKER) - 2
+    return `${sliceCodePoints(before, headBudget)}\n${MOVED_LOAD_CLIP_MARKER}\n${minSection}`
+  }
+  return (
+    before +
+    sliceCodePoints(
+      renderSection(leftover),
+      codePointLen(minSection) + leftover,
+    )
+  )
+}
+
+/**
+ * Official 2.1.332 (#54, SEA `G`): clip a design-system README to 12,000 chars
+ * while preserving the moved/migrated file-loading list and generated tail.
+ */
+export function clipDesignSystemGuideReadme(
+  rawText: string,
+  path: string = FILES_README,
+): { path: string; text: string; chars: number; clipped?: boolean } {
+  const len = codePointLen(rawText)
+  if (len <= GUIDE_HTML_MAX) {
+    return { path, text: rawText, chars: len }
+  }
+  const tailIdx =
+    GENERATED_TAIL_MARKERS.map(m => rawText.lastIndexOf(m)).find(
+      idx => idx !== -1,
+    ) ?? -1
+  const movedClipped = clipMovedDesignSystemReadme(rawText, tailIdx)
+  if (movedClipped !== undefined) {
+    return { path, text: movedClipped, chars: len, clipped: true }
+  }
+  if (tailIdx === -1) {
+    return {
+      path,
+      text: sliceCodePoints(rawText, GUIDE_HTML_MAX),
+      chars: len,
+      clipped: true,
+    }
+  }
+  const tail = sliceCodePoints(rawText.slice(tailIdx), GUIDE_TAIL_BUDGET)
+  const headBudget =
+    GUIDE_HTML_MAX -
+    codePointLen(tail) -
+    codePointLen(GENERATED_TAIL_CLIP_MARKER) -
+    2
+  const head = sliceCodePoints(rawText.slice(0, tailIdx), headBudget)
+  return {
+    path,
+    text: `${head}\n${GENERATED_TAIL_CLIP_MARKER}\n${tail}`,
+    chars: len,
+    clipped: true,
+  }
+}
+
 type GuideFileRead = {
-  doc?: { path: string; text: string }
+  doc?: { path: string; text: string; chars?: number; clipped?: boolean }
   why?: string
   failed?: string
 }
@@ -776,9 +970,7 @@ async function readGuidePublishedFile(opts: {
   if (read.kind === 'ok') {
     const html = read.bytes.toString('utf8')
     if (html.trim() === '') return GUIDE_EMPTY
-    const text =
-      html.length > GUIDE_HTML_MAX ? html.slice(0, GUIDE_HTML_MAX) : html
-    return { doc: { path: opts.path, text } }
+    return { doc: clipDesignSystemGuideReadme(html, opts.path) }
   }
   if (read.reason === 'http_404') return GUIDE_EMPTY
   return {
@@ -1158,6 +1350,7 @@ async function fetchDesignSystemInstances(opts: {
   rows: DesignSystemInstance[]
   overflow: boolean
   unavailable: boolean
+  userNone: boolean
 }> {
   const url = `${opts.origin}/api/frame/types/${encodeURIComponent(opts.slug)}/instances?limit=200`
   try {
@@ -1174,14 +1367,33 @@ async function fetchDesignSystemInstances(opts: {
         rows: [],
         overflow: false,
         unavailable: res.status === 404,
+        userNone: false,
       }
     }
     const body = (await res.json()) as {
       instances?: unknown
       next_page_token?: unknown
+      default?: unknown
     }
+    const bodyDefault =
+      body.default !== null && typeof body.default === 'object'
+        ? (body.default as {
+            effective?: unknown
+            scope?: unknown
+            user_none?: unknown
+          })
+        : undefined
+    const userNone = bodyDefault?.user_none === true
     const raw = Array.isArray(body.instances) ? body.instances : []
-    const rows: DesignSystemInstance[] = []
+    const parsedRaw: Array<{
+      slug: string
+      title: string
+      rel: 'mine' | 'shared'
+      description?: string
+      created_at?: string
+      audience?: string
+      default?: 'user' | 'org'
+    }> = []
     for (const item of raw) {
       if (item === null || typeof item !== 'object') continue
       const rec = item as Record<string, unknown>
@@ -1194,26 +1406,68 @@ async function fetchDesignSystemInstances(opts: {
         typeof rec.title === 'string' && rec.title.trim()
           ? rec.title
           : 'Untitled'
-      const row: DesignSystemInstance = {
+      parsedRaw.push({
+        slug,
         title,
-        url: typeUrlForSlug(slug, opts.origin),
         rel,
-      }
-      if (typeof rec.description === 'string' && rec.description) {
-        row.description = rec.description
-      }
-      if (typeof rec.created_at === 'string') row.created_at = rec.created_at
-      if (rel === 'shared' && typeof rec.audience === 'string') {
-        row.audience = rec.audience
-      }
-      if (rec.default === 'user' || rec.default === 'org') {
-        row.default = rec.default
+        ...(typeof rec.description === 'string' && rec.description
+          ? { description: rec.description }
+          : {}),
+        ...(typeof rec.created_at === 'string'
+          ? { created_at: rec.created_at }
+          : {}),
+        ...(rel === 'shared' && typeof rec.audience === 'string'
+          ? { audience: rec.audience }
+          : {}),
+        ...(rec.default === 'user' || rec.default === 'org'
+          ? { default: rec.default }
+          : {}),
+      })
+    }
+    const findByRowDefault = (scope: 'user' | 'org') =>
+      parsedRaw.find(r => r.default === scope)?.slug
+    const effectiveSlug = userNone
+      ? undefined
+      : (
+          (typeof bodyDefault?.effective === 'string'
+            ? bodyDefault.effective
+            : undefined) ??
+          findByRowDefault('user') ??
+          findByRowDefault('org')
+        )?.toLowerCase()
+    const effectiveScope =
+      effectiveSlug === undefined
+        ? undefined
+        : bodyDefault?.scope === 'user' || bodyDefault?.scope === 'org'
+          ? bodyDefault.scope
+          : (parsedRaw.find(r => r.slug.toLowerCase() === effectiveSlug)
+              ?.default ?? 'org')
+    let markedDefault = false
+    const rows: DesignSystemInstance[] = []
+    for (const item of parsedRaw) {
+      const isDefault =
+        !markedDefault && item.slug.toLowerCase() === effectiveSlug
+      if (isDefault) markedDefault = true
+      const row: DesignSystemInstance = {
+        title: item.title,
+        url: typeUrlForSlug(item.slug, opts.origin),
+        rel: item.rel,
+        ...(item.description !== undefined
+          ? { description: item.description }
+          : {}),
+        ...(item.created_at !== undefined
+          ? { created_at: item.created_at }
+          : {}),
+        ...(item.audience !== undefined ? { audience: item.audience } : {}),
+        ...(isDefault && effectiveScope !== undefined
+          ? { default: effectiveScope }
+          : {}),
       }
       rows.push(row)
     }
     const overflow =
       typeof body.next_page_token === 'string' && body.next_page_token !== ''
-    return { err: null, rows, overflow, unavailable: false }
+    return { err: null, rows, overflow, unavailable: false, userNone }
   } catch (error) {
     if (opts.signal?.aborted) throw error
     return {
@@ -1221,18 +1475,37 @@ async function fetchDesignSystemInstances(opts: {
       rows: [],
       overflow: false,
       unavailable: false,
+      userNone: false,
     }
   }
 }
 
-function pickDefaultDesignSystem(
+function summarizeListedDesignSystems(rows: DesignSystemInstance[]): string {
+  const head = rows
+    .slice(0, 3)
+    .map(
+      r => `${JSON.stringify((r.title || 'Untitled').slice(0, 40))} ${r.url}`,
+    )
+  return rows.length > 3
+    ? `${head.join(', ')}, and ${rows.length - 3} more`
+    : head.join(', ')
+}
+
+export function pickDefaultDesignSystem(
   rows: DesignSystemInstance[],
   overflow: boolean,
+  userNone = false,
 ):
   | { url: string; source: { default: string; title: string } }
   | { url: undefined; why: string } {
   const marked = rows.find(r => r.default !== undefined)
   if (marked?.default === undefined || marked.url === undefined) {
+    if (userNone && rows.length > 0) {
+      return {
+        url: undefined,
+        why: USER_NONE_DEFAULT_WHY,
+      }
+    }
     if (rows.length === 0) {
       return {
         url: undefined,
@@ -1241,7 +1514,7 @@ function pickDefaultDesignSystem(
     }
     return {
       url: undefined,
-      why: `no default is set among the ${rows.length}${overflow ? ' or more' : ''} design systems the account lists — name the listed systems to the user and ask which to use before creating, then read their pick with its own call; with nobody to ask, build without one`,
+      why: `no default is set among the ${rows.length}${overflow ? ' or more' : ''} design systems the account lists — name the listed systems to the user and ask which to use before creating, then read their pick with its own call, unless ${ALREADY_ANSWERED_QUESTIONS_CLAUSE}; with nobody to ask, build without one; they are ${summarizeListedDesignSystems(rows)}`,
     }
   }
   return {
@@ -1314,9 +1587,14 @@ async function listDesignSystems(opts: {
     ...(instances.length < listed.rows.length ? { more: true } : {}),
     ...(listed.overflow ? { overflow: true } : {}),
     ...(listed.unavailable ? { unavailable: true } : {}),
+    ...(listed.userNone ? { user_none: true } : {}),
   }
   if (listed.unavailable) return bag
-  const picked = pickDefaultDesignSystem(listed.rows, listed.overflow)
+  const picked = pickDefaultDesignSystem(
+    listed.rows,
+    listed.overflow,
+    listed.userNone,
+  )
   if (picked.url === undefined) {
     bag.design_system = { unavailable: picked.why }
     return bag

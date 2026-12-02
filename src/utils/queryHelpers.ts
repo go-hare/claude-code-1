@@ -131,6 +131,99 @@ function getToolProgressLastSentTime(): Map<string, number> {
   return toolProgressLastSentTimeBySession.of(fallbackQueryHelpersSession)
 }
 
+export type ToolResultMetaEntry = {
+  id: string
+  non_execution_kind?: string
+  call_ended?: 'not_started'
+  permission_decision?: {
+    decision: 'allow' | 'reject'
+    source: string
+  }
+}
+
+/**
+ * Gold 334 `sPs` (`chunk-215r6g14.js @20032`, #23): extract the
+ * `non_execution_kind` from a single-error tool_result message's
+ * `tool_result_meta` when rehydrating a restarted session.
+ */
+export function extractRemoteToolDenialKind(
+  toolResultMeta: unknown,
+  content: unknown,
+): string | undefined {
+  if (!Array.isArray(toolResultMeta) || !Array.isArray(content)) {
+    return undefined
+  }
+  const toolResults = content.filter(
+    (
+      b,
+    ): b is { type: 'tool_result'; tool_use_id?: string; is_error?: boolean } =>
+      typeof b === 'object' &&
+      b !== null &&
+      (b as { type?: unknown }).type === 'tool_result',
+  )
+  if (toolResults.length !== 1 || toolResults[0]?.is_error !== true) {
+    return undefined
+  }
+  const targetId = toolResults[0].tool_use_id
+  for (const entry of toolResultMeta) {
+    if (
+      typeof entry === 'object' &&
+      entry !== null &&
+      (entry as { id?: unknown }).id === targetId &&
+      typeof (entry as { non_execution_kind?: unknown }).non_execution_kind ===
+        'string'
+    ) {
+      return (entry as { non_execution_kind: string }).non_execution_kind
+    }
+  }
+  return undefined
+}
+
+/**
+ * Gold 334 `qFr` (`chunk-gd6s5pqh.js @4237139`, #23): build `tool_result_meta`
+ * for user tool_result messages that carry non-execution / denial metadata so
+ * claude.ai summary lines and restarted sessions know the tool never ran.
+ */
+export function buildToolResultMetaForMessage(
+  msg: Message,
+): ToolResultMetaEntry[] {
+  if (msg.type !== 'user') return []
+  const ext = msg as unknown as {
+    toolDenialKind?: string
+    remoteToolDenialKind?: string
+    toolCallEnded?: 'not_started'
+    permissionDecision?: { decision: 'allow' | 'reject'; source: string }
+    message?: { content?: unknown }
+  }
+  const denialKind = ext.toolDenialKind ?? ext.remoteToolDenialKind
+  const callEnded = ext.toolCallEnded
+  const permDecision = ext.permissionDecision
+  if (
+    denialKind === undefined &&
+    callEnded === undefined &&
+    permDecision === undefined
+  ) {
+    return []
+  }
+  const content = ext.message?.content
+  if (!Array.isArray(content)) return []
+  const toolResults = content.filter(
+    (b): b is { type: 'tool_result'; tool_use_id: string } =>
+      typeof b === 'object' &&
+      b !== null &&
+      (b as { type?: unknown }).type === 'tool_result' &&
+      typeof (b as { tool_use_id?: unknown }).tool_use_id === 'string',
+  )
+  if (toolResults.length !== 1) return []
+  const entry: ToolResultMetaEntry = {
+    id: toolResults[0]!.tool_use_id,
+    ...(denialKind !== undefined && { non_execution_kind: denialKind }),
+    ...(callEnded !== undefined && { call_ended: callEnded }),
+    ...(permDecision !== undefined && { permission_decision: permDecision }),
+  }
+  return [entry]
+}
+
 export function* normalizeMessage(message: Message): Generator<SDKMessage> {
   switch (message.type) {
     case 'assistant':
@@ -289,8 +382,25 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
       }
       break
     }
-    case 'user':
+    case 'user': {
+      const metaEntries = buildToolResultMetaForMessage(message)
       for (const _ of normalizeMessages([message])) {
+        const msgContent = _.type === 'user' ? _.message?.content : undefined
+        const contentIds = new Set(
+          Array.isArray(msgContent)
+            ? msgContent
+                .filter(
+                  (b): b is { type: 'tool_result'; tool_use_id: string } =>
+                    typeof b === 'object' &&
+                    b !== null &&
+                    (b as { type?: unknown }).type === 'tool_result' &&
+                    typeof (b as { tool_use_id?: unknown }).tool_use_id ===
+                      'string',
+                )
+                .map(b => b.tool_use_id)
+            : [],
+        )
+        const matchedMeta = metaEntries.filter(m => contentIds.has(m.id))
         yield {
           type: 'user',
           message: _.message,
@@ -305,9 +415,11 @@ export function* normalizeMessage(message: Message): Generator<SDKMessage> {
                 ...(_.mcpMeta as Record<string, unknown>),
               }
             : _.toolUseResult,
-        }
+          ...(matchedMeta.length > 0 && { tool_result_meta: matchedMeta }),
+        } as SDKMessage
       }
       return
+    }
     default:
     // yield nothing
   }
@@ -430,6 +542,7 @@ export async function* handleOrphanedPermission(
   yield sdkAssistantMessage
 
   // Execute the tool - errors are handled internally by runToolUse
+  const isOrphanedDeny = permissionResult.behavior === 'deny'
   for await (const update of runTools(
     [finalToolUseBlock],
     [assistantMessage],
@@ -437,15 +550,32 @@ export async function* handleOrphanedPermission(
     processUserInputContext,
   )) {
     if (update.message) {
-      mutableMessages.push(update.message)
+      // Gold 334 #23 (`Fe` / `Yt` / `qFr`): when an orphaned permission prompt
+      // in a restarted session was declined, tag the resulting error message as
+      // not started / user-rejected so summary lines never count it as done.
+      const annotatedMessage =
+        isOrphanedDeny && update.message.type === 'user'
+          ? ({
+              ...update.message,
+              toolDenialKind: 'user-rejected',
+              toolCallEnded: 'not_started',
+              permissionDecision: {
+                decision: 'reject',
+                source: 'user_reject',
+              },
+            } as Message)
+          : update.message
+      mutableMessages.push(annotatedMessage)
       if (persistSession) {
         await recordTranscript(mutableMessages)
       }
 
+      const metaEntries = buildToolResultMetaForMessage(annotatedMessage)
       const sdkMessage: SDKMessage = {
-        ...update.message,
+        ...annotatedMessage,
         session_id: getSessionId(),
         parent_tool_use_id: null,
+        ...(metaEntries.length > 0 && { tool_result_meta: metaEntries }),
       } as SDKMessage
 
       yield sdkMessage

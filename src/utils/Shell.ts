@@ -1156,7 +1156,22 @@ export async function exec(
         // on macOS. Keep before any await so callers awaiting .result see a clean
         // working tree in the same microtask.
         if (shouldUseSandbox) {
-          SandboxManager.cleanupAfterCommand()
+          // Official 2.1.333 #278 (`Z3o`): when the child has exited, run a
+          // single cleanupAfterCommand() pass; if still running (backgrounded),
+          // defer final cleanup to child exit rather than scanning twice.
+          if (childProcess && shouldDeferCwdTrackingUnlink(childProcess)) {
+            SandboxManager.scrubAfterCommand()
+            let cleaned = false
+            const onEnd = () => {
+              if (cleaned) return
+              cleaned = true
+              SandboxManager.cleanupAfterCommand()
+            }
+            childProcess.once('exit', onEnd)
+            childProcess.once('error', onEnd)
+          } else {
+            SandboxManager.cleanupAfterCommand()
+          }
         }
         // Only foreground tasks update the cwd
         if (result && !preventCwdChanges && !result.backgroundTaskId) {

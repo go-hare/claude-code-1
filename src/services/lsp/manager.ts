@@ -221,9 +221,15 @@ export async function waitForInitialization(): Promise<void> {
     return
   }
 
-  // If pending and we have a promise, wait for it
-  if (state.initializationState === 'pending' && state.initializationPromise) {
-    await state.initializationPromise
+  // Loop in case a plugin reload (`reinitializeLspServerManager`) replaces
+  // `initializationPromise` while we are awaiting the previous generation (#534).
+  let awaited: Promise<void> | undefined
+  while (
+    state.initializationState === 'pending' &&
+    state.initializationPromise !== awaited
+  ) {
+    awaited = state.initializationPromise
+    await awaited
   }
 
   // If not started, return immediately (nothing to wait for)

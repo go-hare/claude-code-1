@@ -5,8 +5,47 @@ import type { ScopedMcpServerConfig } from '../../services/mcp/types.js'
 
 import { isInBundledMode } from '../bundledMode.js'
 import { distRoot } from '../distRoot.js'
+import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { CLI_CU_CAPABILITIES, COMPUTER_USE_MCP_SERVER_NAME } from './common.js'
 import { getChicagoCoordinateMode } from './gates.js'
+
+type ComputerUseSetupHostState = {
+  registeredConfig: ScopedMcpServerConfig | undefined
+  isGuideStanding: (() => boolean) | undefined
+}
+
+const setupHostSlot = new HostSlot<ComputerUseSetupHostState>(() => ({
+  registeredConfig: undefined,
+  isGuideStanding: undefined,
+}))
+
+export function getComputerUseRegisteredConfig():
+  | ScopedMcpServerConfig
+  | undefined {
+  return setupHostSlot.of(getBootstrapSessionHost()).registeredConfig
+}
+
+export function setComputerUseGuideStandingResolver(
+  resolver: (() => boolean) | undefined,
+): void {
+  setupHostSlot.of(getBootstrapSessionHost()).isGuideStanding = resolver
+}
+
+/**
+ * Official 2.1.334 (#82, gold `ud().isGuideStanding?.() === true`): returns true
+ * when the bundled `computer-use` skill guide is available so initial MCP
+ * instructions can use the compact summary until Claude invokes the skill.
+ */
+export function isComputerUseGuideStanding(): boolean {
+  const state = setupHostSlot.of(getBootstrapSessionHost())
+  return state.isGuideStanding?.() === true
+}
+
+export function _resetComputerUseSetupStateForTesting(): void {
+  const state = setupHostSlot.of(getBootstrapSessionHost())
+  state.registeredConfig = undefined
+  state.isGuideStanding = undefined
+}
 
 /**
  * Build the dynamic MCP config + allowed tool names. Mirror of
@@ -36,14 +75,18 @@ export function setupComputerUseMCP(): {
     ? ['--computer-use-mcp']
     : [join(distRoot, 'cli.js'), '--computer-use-mcp']
 
+  const config: ScopedMcpServerConfig = {
+    type: 'stdio',
+    command: process.execPath,
+    args,
+    scope: 'dynamic',
+  } as const
+
+  setupHostSlot.of(getBootstrapSessionHost()).registeredConfig = config
+
   return {
     mcpConfig: {
-      [COMPUTER_USE_MCP_SERVER_NAME]: {
-        type: 'stdio',
-        command: process.execPath,
-        args,
-        scope: 'dynamic',
-      } as const,
+      [COMPUTER_USE_MCP_SERVER_NAME]: config,
     },
     allowedTools,
   }

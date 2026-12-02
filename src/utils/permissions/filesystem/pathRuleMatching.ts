@@ -384,17 +384,51 @@ function getRelativeRuleCandidateRoots(
   return Array.from(roots)
 }
 
-export function matchingRuleForInput(
-  path: string,
+type CompiledRootBucket = {
+  effectivePatternMap: Map<string, PermissionRule>
+  ig: ReturnType<typeof ignore>
+  candidateRoots: string[] | null
+}
+
+type CompiledRuleIndex = {
+  buckets: CompiledRootBucket[]
+  relativeRoots: string[]
+}
+
+const MAX_COMPILED_CACHE_ENTRIES = 16
+const compiledRuleIndexCache = new WeakMap<
+  object,
+  Map<string, CompiledRuleIndex>
+>()
+
+function getCompiledRuleIndex(
   toolPermissionContext: ToolPermissionContext,
   toolType: 'edit' | 'read',
   behavior: 'allow' | 'deny' | 'ask',
-): PermissionRule | null {
-  let fileAbsolutePath = expandPath(path)
+): CompiledRuleIndex {
+  const rulesSource =
+    behavior === 'allow'
+      ? toolPermissionContext.alwaysAllowRules
+      : behavior === 'deny'
+        ? toolPermissionContext.alwaysDenyRules
+        : toolPermissionContext.alwaysAskRules
+  const cwd = getCwd()
+  const originalCwd = getOriginalCwd()
+  const addDirsKey =
+    behavior === 'allow'
+      ? ''
+      : Array.from(toolPermissionContext.additionalWorkingDirectories.keys())
+          .sort()
+          .join('\0')
+  const rulesSig = Object.entries(rulesSource)
+    .map(([src, arr]) => `${src}:${arr.join('\x1f')}`)
+    .join('\x1e')
+  const cacheKey = `${toolType}\0${behavior}\0${cwd}\0${originalCwd}\0${addDirsKey}\0${rulesSig}`
 
-  // On Windows, convert to POSIX format to match against permission patterns
-  if (getPlatform() === 'windows' && fileAbsolutePath.includes('\\')) {
-    fileAbsolutePath = windowsPathToPosixPath(fileAbsolutePath)
+  let byKey = compiledRuleIndexCache.get(rulesSource)
+  if (byKey) {
+    const cached = byKey.get(cacheKey)
+    if (cached !== undefined) return cached
   }
 
   const patternsByRoot = getPatternsByRoot(
@@ -408,11 +442,8 @@ export function matchingRuleForInput(
     toolPermissionContext,
   )
 
-  // Check each root for a matching pattern
+  const buckets: CompiledRootBucket[] = []
   for (const [root, patternMap] of patternsByRoot.entries()) {
-    // For filesystem-root (`//...`) allow rules, also index canonical OS
-    // ancestor-resolved variants (e.g. `/var/...` -> `/private/var/...` on
-    // macOS) without following symlinks at the rule directory or leaf.
     const effectivePatternMap = new Map<string, PermissionRule>(patternMap)
     if (allowMode && root === DIR_SEP) {
       for (const [pattern, rule] of patternMap.entries()) {
@@ -422,23 +453,58 @@ export function matchingRuleForInput(
         }
       }
     }
-
-    // densable APs.getIg: o1d(_, behavior==="allow")
     const patterns = Array.from(effectivePatternMap.keys()).map(pattern =>
       adjustPermissionPatternForIgnore(pattern, allowMode),
     )
-
     const ig = ignore().add(patterns)
-    let candidateRoots: string[]
+    let candidateRoots: string[] | null = null
     if (root !== null) {
       const realRoot =
         allowMode && root !== DIR_SEP ? getRealNonSymlinkDir(root) : null
       candidateRoots = realRoot ? [root, realRoot] : [root]
-    } else {
-      candidateRoots = relativeRoots
     }
+    buckets.push({ effectivePatternMap, ig, candidateRoots })
+  }
 
-    for (const candidateRoot of candidateRoots) {
+  const compiled: CompiledRuleIndex = { buckets, relativeRoots }
+  if (!byKey) {
+    byKey = new Map()
+    compiledRuleIndexCache.set(rulesSource, byKey)
+  }
+  if (byKey.size >= MAX_COMPILED_CACHE_ENTRIES) {
+    const oldest = byKey.keys().next().value
+    if (oldest !== undefined) byKey.delete(oldest)
+  }
+  byKey.set(cacheKey, compiled)
+  return compiled
+}
+
+export function matchingRuleForInput(
+  path: string,
+  toolPermissionContext: ToolPermissionContext,
+  toolType: 'edit' | 'read',
+  behavior: 'allow' | 'deny' | 'ask',
+): PermissionRule | null {
+  let fileAbsolutePath = expandPath(path)
+
+  // On Windows, convert to POSIX format to match against permission patterns
+  if (getPlatform() === 'windows' && fileAbsolutePath.includes('\\')) {
+    fileAbsolutePath = windowsPathToPosixPath(fileAbsolutePath)
+  }
+
+  // Official 2.1.333 (#268, gold `St()` WeakMap cache): reuse compiled `ignore`
+  // instances and resolved roots across calls for the same rules object + cwd
+  // so post-filtering thousands of Grep matches never freezes the event loop.
+  const { buckets, relativeRoots } = getCompiledRuleIndex(
+    toolPermissionContext,
+    toolType,
+    behavior,
+  )
+
+  for (const { effectivePatternMap, ig, candidateRoots } of buckets) {
+    const rootsToCheck = candidateRoots ?? relativeRoots
+
+    for (const candidateRoot of rootsToCheck) {
       // Use cross-platform relative path helper for POSIX-style patterns
       const relativePathStr = relativePath(
         candidateRoot,

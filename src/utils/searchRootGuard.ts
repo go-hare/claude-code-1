@@ -8,20 +8,27 @@
  * Gold body is contract. Do NOT invent a `/proc/self/fd` ancestor walk.
  */
 
-import { constants } from 'fs'
+import { constants, realpathSync } from 'fs'
 import { access, open, readlink, stat, type FileHandle } from 'fs/promises'
 import ignore from 'ignore'
-import { isAbsolute, relative, sep } from 'path'
+import { homedir } from 'os'
+import { isAbsolute, join, relative, sep } from 'path'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import type { ToolPermissionContext } from '../Tool.js'
 import { getCwd } from './cwd.js'
 import { getErrnoCode } from './errors.js'
 import {
   collectSymlinkHops,
+  pathIsApproved,
   refusingPathOnlyRipgrepMessage,
   refusingSearchAfterPermissionMessage,
   SymlinkResolutionChangedError,
 } from './fileToolApprovedOpen.js'
-import { getFsImplementation, safeResolvePath } from './fsOperations.js'
+import {
+  getFsImplementation,
+  isWindowsDriveRoot,
+  safeResolvePath,
+} from './fsOperations.js'
 import {
   isNtObjectNamespacePath,
   isUncOrNtObjectPath,
@@ -29,6 +36,7 @@ import {
 } from './path.js'
 import {
   getFileReadIgnorePatterns,
+  matchingRuleForInput,
   normalizePatternsToPath,
 } from './permissions/filesystem.js'
 import { getPlatform } from './platform.js'
@@ -216,7 +224,9 @@ export async function openSearchRoot(
       throw searchRefusal(lexical)
     }
     const canonical = resolved.resolvedPath
-    if (!approved.has(canonical)) throw searchRefusal(lexical)
+    if (!approved.has(canonical) && !pathIsApproved(approved, canonical)) {
+      throw searchRefusal(lexical)
+    }
 
     const recheck = (): void => {
       assertApprovedHops(lexical, approved)
@@ -231,8 +241,14 @@ export async function openSearchRoot(
     } catch (err) {
       const code = getErrnoCode(err)
       if (code === 'ENOENT' || code === 'ENOTDIR') return null
-      if (code === 'EACCES' || code === 'EPERM') throw searchRefusal(lexical)
-      throw err
+      if (isWindowsDriveRoot(canonical, platform)) {
+        // Official 2.1.333 (#223): root of a virtual/network Windows drive
+        // is always a directory even if stat rejects with EPERM/EACCES/EINVAL.
+        isDirectory = true
+      } else {
+        if (code === 'EACCES' || code === 'EPERM') throw searchRefusal(lexical)
+        throw err
+      }
     }
 
     const spawnCwd = ripgrepSpawnCwd(canonical, rgPath)
@@ -444,4 +460,215 @@ export function compileReadDenyRgGlobs(
     }
   }
   return out
+}
+
+function isStrictlyInsideRelative(rel: string): boolean {
+  return (
+    rel !== '' &&
+    rel !== '..' &&
+    !rel.startsWith(`..${sep}`) &&
+    !isAbsolute(rel)
+  )
+}
+
+/**
+ * Official 2.1.334 `eQs` (#514): strip leading `./` (or `!./`) from glob
+ * patterns so ripgrep matches relative to the search root instead of looking
+ * for a literal `.` segment.
+ */
+export function normalizeLeadingDotSlashGlob(
+  pattern: string,
+  root: Pick<
+    SearchRoot,
+    'isDirectory' | 'relativeOutput' | 'spawnCwd' | 'canonical' | 'target'
+  >,
+): string {
+  const match = /^(!?)(?:\.\/+)+(?=[^/])/.exec(pattern)
+  if (match === null || !root.isDirectory) return pattern
+  const rest = pattern.slice(match[0].length)
+  if (
+    root.relativeOutput ||
+    root.spawnCwd === root.canonical ||
+    root.spawnCwd === root.target
+  ) {
+    return `${match[1]}/${rest}`
+  }
+  const rel = relative(root.spawnCwd, root.target)
+  if (isStrictlyInsideRelative(rel)) {
+    const escaped = rel.replaceAll('\\', '/').replace(/[*?[\]{}]/g, '[$&]')
+    return `${match[1]}/${escaped}/${rest}`
+  }
+  return pattern
+}
+
+/**
+ * Official 2.1.334 `QJs` (#549): pass `--no-follow-any` to embedded ripgrep
+ * when searching relative to `.` so symlinked ignore files are not followed
+ * in sessions using embedded ripgrep.
+ */
+export function getRipgrepNoFollowAnyArgs(
+  root: Pick<SearchRoot, 'target'>,
+): string[] {
+  const cmd = ripgrepCommand()
+  if (cmd.mode !== 'embedded' || root.target !== '.') return []
+  return ['--no-follow-any']
+}
+
+const MACOS_CONTAINER_DIRS = ['Containers', 'Group Containers'] as const
+const MACOS_CONTAINERS_GATE = 'tengu_vivid_harbor'
+
+function tryRealpathSync(p: string): string {
+  try {
+    return realpathSync(p)
+  } catch {
+    return p
+  }
+}
+
+/**
+ * Official 2.1.333 `E9r` (#331): returns `~/Library/Containers` and
+ * `~/Library/Group Containers` on macOS (deduplicated across lexical and
+ * realpath homedir).
+ */
+export function getMacosContainerDirs(
+  platform = getPlatform(),
+  home = homedir(),
+): string[] {
+  if (platform !== 'macos') return []
+  try {
+    if (
+      getFeatureValue_CACHED_MAY_BE_STALE(MACOS_CONTAINERS_GATE, true) === false
+    ) {
+      return []
+    }
+  } catch {
+    // GrowthBook optional
+  }
+  const homes = new Set([home, tryRealpathSync(home)])
+  const dirs = new Set<string>()
+  for (const h of homes) {
+    for (const sub of MACOS_CONTAINER_DIRS) {
+      dirs.add(join(h, 'Library', sub))
+    }
+  }
+  return Array.from(dirs)
+}
+
+/**
+ * Official 2.1.333 `HKo` (#331): description suffix appended to Grep/Glob
+ * descriptions on macOS when container skipping is active.
+ */
+export function getMacosContainersDescriptionNote(
+  platform = getPlatform(),
+): string {
+  return getMacosContainerDirs(platform).length > 0
+    ? "\n- Skips `~/Library/Containers` and `~/Library/Group Containers` (other apps' data) when searching from a parent folder, unless the glob has `Containers` in it. To search one, set `path` to it."
+    : ''
+}
+
+/**
+ * Official 2.1.333 `nQs` (#331): compute ripgrep `--glob` exclusions for
+ * `~/Library/Containers` and `~/Library/Group Containers` when searching from
+ * an ancestor directory on macOS, unless a user glob explicitly mentions
+ * `Containers`.
+ */
+export function getMacosContainerExclusionGlobs(
+  canonicalRoot: string,
+  globBase: string,
+  userGlobs: readonly string[] = [],
+  platform = getPlatform(),
+  home = homedir(),
+): string[] {
+  if (userGlobs.some(g => /^[^!].*Containers|^Containers/.test(g))) {
+    return []
+  }
+  const containerDirs = getMacosContainerDirs(platform, home)
+  if (containerDirs.length === 0) return []
+  const candidates = containerDirs
+    .flatMap(d => [d, join('/System/Volumes/Data', d)])
+    .map(d => d.normalize('NFC'))
+  const globs = new Set<string>()
+  for (const candidate of candidates) {
+    if (!isStrictlyInsideRelative(relative(canonicalRoot, candidate))) continue
+    const rel = relative(globBase, candidate).replaceAll('\\', '/')
+    if (!isStrictlyInsideRelative(rel)) continue
+    globs.add(`!/${rel.replace(/[\\*?[\]{}]/g, '\\$&')}`)
+  }
+  return Array.from(globs)
+}
+
+/**
+ * Official 2.1.333 `RKo` + `pt` (#268): returns true when any Read deny rule
+ * pattern contains characters that ripgrep `--glob` cannot faithfully enforce
+ * (character classes `[...]`, backslashes `\`, or trailing whitespace).
+ */
+export function readDenyPatternsNeedPerResultCheck(
+  patternsByRoot: Map<string | null, string[]>,
+  root?: Pick<SearchRoot, 'canonical' | 'lexical'>,
+): boolean {
+  const hasComplex = (p: string): boolean =>
+    p.includes('[') || p.includes('\\') || /\s$/.test(p)
+  if (root !== undefined) {
+    for (const base of new Set([root.canonical, root.lexical])) {
+      for (const pat of normalizePatternsToPath(patternsByRoot, base)) {
+        if (hasComplex(pat)) return true
+      }
+    }
+  }
+  for (const patterns of patternsByRoot.values()) {
+    for (const pat of patterns) {
+      if (hasComplex(pat)) return true
+    }
+  }
+  return false
+}
+
+const NON_ASCII_RE = /[^\p{ASCII}]/u
+
+/** Official 2.1.333 `p8o` (#268): non-ASCII paths need JS-side deny check. */
+export function pathNeedsReadDenyRecheck(filePath: string): boolean {
+  return NON_ASCII_RE.test(filePath)
+}
+
+const READ_DENY_FILTER_BATCH_SIZE = 64
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise(resolve => setImmediate(resolve))
+}
+
+/**
+ * Official 2.1.333 `Drs` / `m8o` (#268): chunked, event-loop-yielding Read-deny
+ * post-filter for Grep result paths. Processes at most 64 unique paths per turn
+ * and skips pure-ASCII paths when `checkAll` is false (already filtered by rg
+ * `--glob`), eliminating UI freezes on large match sets with Read deny rules.
+ */
+export async function filterReadDeniedPathsChunked(
+  uniquePaths: readonly string[],
+  toolPermissionContext: ToolPermissionContext,
+  checkAll: boolean,
+  signal?: AbortSignal,
+): Promise<Set<string>> {
+  const denied = new Set<string>()
+  if (uniquePaths.length === 0) return denied
+  for (let i = 0; i < uniquePaths.length; i += READ_DENY_FILTER_BATCH_SIZE) {
+    if (i > 0) {
+      await yieldToEventLoop()
+      if (signal?.aborted) {
+        throw signal.reason ?? new Error('The operation was aborted')
+      }
+    }
+    const end = Math.min(i + READ_DENY_FILTER_BATCH_SIZE, uniquePaths.length)
+    for (let j = i; j < end; j++) {
+      const p = uniquePaths[j]!
+      if ((!checkAll && !pathNeedsReadDenyRecheck(p)) || denied.has(p)) {
+        continue
+      }
+      if (
+        matchingRuleForInput(p, toolPermissionContext, 'read', 'deny') !== null
+      ) {
+        denied.add(p)
+      }
+    }
+  }
+  return denied
 }

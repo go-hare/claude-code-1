@@ -319,16 +319,28 @@ export function ripgrepCommand(): {
   rgPath: string
   rgArgs: string[]
   argv0?: string
+  mode: RipgrepConfig['mode']
 } {
   const config = getRipgrepConfig()
   return {
     rgPath: config.command,
     rgArgs: config.args,
     argv0: config.argv0,
+    mode: config.mode,
   }
 }
 
-const MAX_BUFFER_SIZE = 20_000_000 // 20MB; large monorepos can have 200k+ files
+export const RIPGREP_MAX_BUFFER_SIZE = 20_000_000 // 20MB; large monorepos can have 200k+ files
+const MAX_BUFFER_SIZE = RIPGREP_MAX_BUFFER_SIZE
+
+export function getGlobTimeoutMs(): number {
+  const envSeconds =
+    parseInt(process.env.CLAUDE_CODE_GLOB_TIMEOUT_SECONDS || '', 10) || 0
+  if (envSeconds > 0) {
+    return Math.min(envSeconds * 1000, 2_147_483_647)
+  }
+  return getPlatform() === 'wsl' ? 60_000 : 20_000
+}
 
 /**
  * Check if an error is EAGAIN (resource temporarily unavailable).
