@@ -1,6 +1,6 @@
 import { randomBytes } from 'crypto'
 import { constants as fsConstants } from 'fs'
-import { lstat, open, realpath, stat, unlink } from 'fs/promises'
+import { lstat, open, realpath, unlink } from 'fs/promises'
 import { join } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
 import { logForDebugging } from '../debug.js'
@@ -67,9 +67,115 @@ const activeInProcessLocks = new Map<string, InProcessWorktreeLockEntry>()
 const inProcessLockOpTails = new Map<string, Promise<void>>()
 
 const LOCK_OP_GUARD_FILE = 'claude-lock-op.lock'
-const LOCK_OP_GUARD_RETRIES = 12
-const LOCK_OP_GUARD_RETRY_MS = 25
+const LOCK_OP_GUARD_TIMEOUT_MS = 5_000
+const LOCK_OP_GUARD_MIN_RETRY_MS = 25
+const LOCK_OP_GUARD_MAX_RETRY_MS = 120
 const LOCK_OP_GUARD_STALE_MS = 10_000
+
+class WorktreeLockGuardError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'WorktreeLockGuardError'
+  }
+}
+
+type LockOpGuardPayload = {
+  pid?: number
+  procStart?: string
+}
+
+function parseLockOpGuardPayload(raw: string): LockOpGuardPayload {
+  const trimmed = raw.trim()
+  if (!trimmed) return {}
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      pid?: unknown
+      procStart?: unknown
+    }
+    if (parsed && typeof parsed === 'object') {
+      return {
+        ...(typeof parsed.pid === 'number' &&
+        Number.isInteger(parsed.pid) &&
+        parsed.pid > 0
+          ? { pid: parsed.pid }
+          : {}),
+        ...(typeof parsed.procStart === 'string' && parsed.procStart.length > 0
+          ? { procStart: parsed.procStart }
+          : {}),
+      }
+    }
+  } catch {
+    const num = Number(trimmed)
+    if (Number.isInteger(num) && num > 0) {
+      return { pid: num }
+    }
+  }
+  return {}
+}
+
+async function tryReapStaleLockOpGuard(
+  candidateGuard: string,
+): Promise<boolean> {
+  const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0
+  let fh: Awaited<ReturnType<typeof open>> | null = null
+  let ino: number | bigint
+  let mtimeMs: number
+  let raw = ''
+  try {
+    fh = await open(candidateGuard, fsConstants.O_RDONLY | noFollowFlag)
+    const st = await fh.stat()
+    if (!st.isFile()) return false
+    ino = st.ino
+    mtimeMs = st.mtimeMs
+    raw = await fh.readFile({ encoding: 'utf8' })
+  } catch {
+    return false
+  } finally {
+    await fh?.close().catch(() => {})
+  }
+
+  const ageMs = Date.now() - mtimeMs
+  const { pid, procStart } = parseLockOpGuardPayload(raw)
+  let isStale = false
+  if (pid !== undefined) {
+    if (pid !== process.pid) {
+      if (isProcessGone(pid)) {
+        isStale = true
+      } else if (
+        procStart !== undefined &&
+        (await provenSameProcessAsync(pid, procStart)) === false
+      ) {
+        isStale = true
+      } else if (ageMs > LOCK_OP_GUARD_STALE_MS) {
+        const stillSameLive =
+          isProcessRunning(pid) &&
+          (procStart === undefined ||
+            (await processLstartMatches(pid, procStart)))
+        if (!stillSameLive) {
+          isStale = true
+        }
+      }
+    }
+  } else if (ageMs > LOCK_OP_GUARD_STALE_MS) {
+    isStale = true
+  }
+
+  if (!isStale) return false
+
+  // Verify the guard file's inode & mtime did not change before unlinking so
+  // racing reapers cannot delete a freshly-created guard owned by a 3rd process.
+  const beforeUnlink = await lstat(candidateGuard).catch(() => null)
+  if (
+    !beforeUnlink ||
+    !beforeUnlink.isFile() ||
+    beforeUnlink.ino !== ino ||
+    beforeUnlink.mtimeMs !== mtimeMs
+  ) {
+    return false
+  }
+  await unlink(candidateGuard).catch(() => {})
+  return true
+}
 
 type ParsedWorktreeLock = {
   pid: number
@@ -146,10 +252,13 @@ async function readCurrentWorktreeLockReason(
  * Serialize lock inspection + unlock/re-lock operations per worktree across
  * both in-process hosts/tasks and concurrent processes via an exclusive
  * `O_CREAT|O_EXCL` advisory guard file inside the worktree's git admin dir.
+ * Fails closed (`WorktreeLockGuardError`) when the guard cannot be acquired
+ * within the retry window so callers never run unlocked concurrently.
  */
 async function withWorktreeLockOp<T>(
   worktreePath: string,
   fn: (ctx: { worktreeKey: string; adminDir: string | null }) => Promise<T>,
+  opts?: { guardTimeoutMs?: number },
 ): Promise<T> {
   const worktreeKey = await resolveWorktreeIdentityKey(worktreePath)
   const prev = inProcessLockOpTails.get(worktreeKey) ?? Promise.resolve()
@@ -160,38 +269,84 @@ async function withWorktreeLockOp<T>(
   inProcessLockOpTails.set(worktreeKey, next)
   await prev
   let guardPath: string | null = null
+  let guardIno: number | bigint | undefined
   try {
     const adminDir = await resolveWorktreeGitAdminDir(worktreePath)
     if (adminDir) {
       const candidateGuard = join(adminDir, LOCK_OP_GUARD_FILE)
-      for (let attempt = 0; attempt < LOCK_OP_GUARD_RETRIES; attempt++) {
+      const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0
+      const timeoutMs = opts?.guardTimeoutMs ?? LOCK_OP_GUARD_TIMEOUT_MS
+      const deadline = Date.now() + timeoutMs
+      const ownProcStart = buildProcessStartIdentityFields(
+        await ownProcStartAsync(),
+      ).procStart
+      const payload = JSON.stringify({
+        pid: process.pid,
+        ...(ownProcStart ? { procStart: ownProcStart } : {}),
+      })
+      let attempt = 0
+      for (;;) {
         try {
           const fh = await open(
             candidateGuard,
-            fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+            fsConstants.O_CREAT |
+              fsConstants.O_EXCL |
+              fsConstants.O_WRONLY |
+              noFollowFlag,
             0o600,
           )
-          await fh.writeFile(`${process.pid}\n`, 'utf8').catch(() => {})
-          await fh.close().catch(() => {})
+          try {
+            const st = await fh.stat()
+            guardIno = st.ino
+            await fh.writeFile(`${payload}\n`, 'utf8')
+          } finally {
+            await fh.close().catch(() => {})
+          }
           guardPath = candidateGuard
           break
         } catch (err) {
-          if (getErrnoCode(err) !== 'EEXIST') {
+          const code = getErrnoCode(err)
+          if (code === 'ENOENT' || code === 'ENOTDIR') {
+            // Admin directory vanished concurrently; proceed without guard so
+            // caller sees the missing worktree/admin dir cleanly.
             break
           }
-          const st = await stat(candidateGuard).catch(() => null)
-          if (st && Date.now() - st.mtimeMs > LOCK_OP_GUARD_STALE_MS) {
-            await unlink(candidateGuard).catch(() => {})
+          if (code !== 'EEXIST') {
+            throw new WorktreeLockGuardError(
+              `failed to acquire worktree lock guard ${candidateGuard}: ${errorMessage(err)}`,
+            )
+          }
+          const reaped = await tryReapStaleLockOpGuard(candidateGuard)
+          if (reaped) {
             continue
           }
-          await sleep(LOCK_OP_GUARD_RETRY_MS)
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) {
+            throw new WorktreeLockGuardError(
+              `timed out waiting for worktree lock guard ${candidateGuard}`,
+            )
+          }
+          const baseDelay = Math.min(
+            LOCK_OP_GUARD_MAX_RETRY_MS,
+            LOCK_OP_GUARD_MIN_RETRY_MS + attempt * 10,
+          )
+          const jitter = Math.floor(Math.random() * 25)
+          await sleep(Math.min(remaining, baseDelay + jitter))
+          attempt++
         }
       }
     }
     return await fn({ worktreeKey, adminDir })
   } finally {
     if (guardPath) {
-      await unlink(guardPath).catch(() => {})
+      const cur = await lstat(guardPath).catch(() => null)
+      if (
+        cur &&
+        cur.isFile() &&
+        (guardIno === undefined || cur.ino === guardIno)
+      ) {
+        await unlink(guardPath).catch(() => {})
+      }
     }
     releaseInProcess()
     if (inProcessLockOpTails.get(worktreeKey) === next) {
@@ -246,7 +401,7 @@ function isForeignLiveWorktreeLock(
     }
     return isSameProcessForeignOwner(parsed.ownerToken, {
       expectedOwnerToken: opts?.expectedOwnerToken,
-      allowSameHostAgent: opts?.allowSameHostAgent ?? true,
+      allowSameHostAgent: opts?.allowSameHostAgent ?? false,
     })
   }
   if (!isProcessRunning(parsed.pid)) return false
@@ -278,7 +433,7 @@ async function isForeignLiveWorktreeLockWithStart(
     }
     return isSameProcessForeignOwner(parsed.ownerToken, {
       expectedOwnerToken: opts?.expectedOwnerToken,
-      allowSameHostAgent: opts?.allowSameHostAgent ?? true,
+      allowSameHostAgent: opts?.allowSameHostAgent ?? false,
     })
   }
   return (
@@ -290,28 +445,31 @@ async function isForeignLiveWorktreeLockWithStart(
 /**
  * densable One — ok to remove: no lock, or our/dead `fH` lock.
  * Unknown lock reason → false (keep).
+ * Defaults `allowSameHostAgent: false` so background sweeps never delete a
+ * live same-host background agent's worktree; owning teardown passes
+ * `expectedOwnerToken` (or explicit `allowSameHostAgent: true`).
  */
 export function canReapDespiteLock(
   lockReason: string | undefined,
-  opts?: { expectedOwnerToken?: string },
+  opts?: { expectedOwnerToken?: string; allowSameHostAgent?: boolean },
 ): boolean {
   if (lockReason === undefined) return true
   if (!CLAUDE_WORKTREE_LOCK_REASON.test(lockReason)) return false
   return !isForeignLiveWorktreeLock(lockReason, {
     expectedOwnerToken: opts?.expectedOwnerToken,
-    allowSameHostAgent: true,
+    allowSameHostAgent: opts?.allowSameHostAgent ?? false,
   })
 }
 
 export async function canReapDespiteLockAsync(
   lockReason: string | undefined,
-  opts?: { expectedOwnerToken?: string },
+  opts?: { expectedOwnerToken?: string; allowSameHostAgent?: boolean },
 ): Promise<boolean> {
   if (lockReason === undefined) return true
   if (!CLAUDE_WORKTREE_LOCK_REASON.test(lockReason)) return false
   return !(await isForeignLiveWorktreeLockWithStart(lockReason, {
     expectedOwnerToken: opts?.expectedOwnerToken,
-    allowSameHostAgent: true,
+    allowSameHostAgent: opts?.allowSameHostAgent ?? false,
   }))
 }
 
@@ -378,6 +536,10 @@ export async function lockClaudeWorktree(
   gitRoot: string,
   name: string,
   kind: 'session' | 'agent',
+  opts?: {
+    onAcquired?: (ownerToken: string) => void
+    guardTimeoutMs?: number
+  },
 ): Promise<boolean> {
   try {
     // densable HF(await ZC()).procStart — only `.procStart` (not procStartFt).
@@ -408,6 +570,7 @@ export async function lockClaudeWorktree(
       if (kind === 'session') {
         setHostOwnedWorktreeLockToken(worktreeKey, ownerToken)
       }
+      opts?.onAcquired?.(ownerToken)
     }
 
     return await withWorktreeLockOp(
@@ -470,6 +633,7 @@ export async function lockClaudeWorktree(
               getHostOwnedWorktreeLockToken(worktreeKey) ===
                 parsedExisting.ownerToken
             ) {
+              opts?.onAcquired?.(parsedExisting.ownerToken)
               return true
             }
             // Active lock belongs to another host or another agent in this process.
@@ -505,6 +669,9 @@ export async function lockClaudeWorktree(
         await recordAcquired(worktreeKey)
         return true
       },
+      opts?.guardTimeoutMs !== undefined
+        ? { guardTimeoutMs: opts.guardTimeoutMs }
+        : undefined,
     )
   } catch (error) {
     logForDebugging(
@@ -556,46 +723,71 @@ export async function worktreeLockNamesThisProcess(
 export async function releaseWorktreeLockIfReapable(
   worktreePath: string,
   gitRoot: string,
-  opts?: { expectedOwnerToken?: string; requireDead?: boolean },
+  opts?: {
+    expectedOwnerToken?: string
+    requireDead?: boolean
+    allowSameHostAgent?: boolean
+    guardTimeoutMs?: number
+  },
 ): Promise<{ unlocked: boolean; lockReason?: string; unreadable?: boolean }> {
-  return withWorktreeLockOp(worktreePath, async ({ worktreeKey, adminDir }) => {
-    let reason: string | undefined
-    try {
-      reason = await readCurrentWorktreeLockReason(
-        worktreePath,
-        gitRoot,
-        adminDir,
-      )
-    } catch {
+  try {
+    return await withWorktreeLockOp(
+      worktreePath,
+      async ({ worktreeKey, adminDir }) => {
+        let reason: string | undefined
+        try {
+          reason = await readCurrentWorktreeLockReason(
+            worktreePath,
+            gitRoot,
+            adminDir,
+          )
+        } catch {
+          return { unlocked: false, unreadable: true }
+        }
+        if (reason === undefined) {
+          deleteHostOwnedWorktreeLockToken(
+            worktreeKey,
+            opts?.expectedOwnerToken,
+          )
+          return { unlocked: true }
+        }
+        if (opts?.requireDead) {
+          if (
+            !(await isDeadClaudeWorktreeLockAsync(reason)) ||
+            !(await canReapDespiteLockAsync(reason))
+          ) {
+            return { unlocked: false, lockReason: reason }
+          }
+        } else if (
+          !(await canReapDespiteLockAsync(reason, {
+            expectedOwnerToken: opts?.expectedOwnerToken,
+            allowSameHostAgent: opts?.allowSameHostAgent ?? false,
+          }))
+        ) {
+          return { unlocked: false, lockReason: reason }
+        }
+        await unlockAgentWorktree(worktreePath, gitRoot)
+        const ownerToken = parseClaudeWorktreeLockOwner(reason) ?? undefined
+        unregisterInProcessLockToken(ownerToken)
+        deleteHostOwnedWorktreeLockToken(
+          worktreeKey,
+          opts?.expectedOwnerToken ?? ownerToken,
+        )
+        return { unlocked: true, lockReason: reason }
+      },
+      opts?.guardTimeoutMs !== undefined
+        ? { guardTimeoutMs: opts.guardTimeoutMs }
+        : undefined,
+    )
+  } catch (error) {
+    if (error instanceof WorktreeLockGuardError) {
+      logForDebugging(`[worktree] ${error.message}; leaving lock in place`, {
+        level: 'warn',
+      })
       return { unlocked: false, unreadable: true }
     }
-    if (reason === undefined) {
-      deleteHostOwnedWorktreeLockToken(worktreeKey, opts?.expectedOwnerToken)
-      return { unlocked: true }
-    }
-    if (opts?.requireDead) {
-      if (
-        !(await isDeadClaudeWorktreeLockAsync(reason)) ||
-        !(await canReapDespiteLockAsync(reason))
-      ) {
-        return { unlocked: false, lockReason: reason }
-      }
-    } else if (
-      !(await canReapDespiteLockAsync(reason, {
-        expectedOwnerToken: opts?.expectedOwnerToken,
-      }))
-    ) {
-      return { unlocked: false, lockReason: reason }
-    }
-    await unlockAgentWorktree(worktreePath, gitRoot)
-    const ownerToken = parseClaudeWorktreeLockOwner(reason) ?? undefined
-    unregisterInProcessLockToken(ownerToken)
-    deleteHostOwnedWorktreeLockToken(
-      worktreeKey,
-      opts?.expectedOwnerToken ?? ownerToken,
-    )
-    return { unlocked: true, lockReason: reason }
-  })
+    throw error
+  }
 }
 
 /**
@@ -638,7 +830,14 @@ export async function unlockAgentWorktree(
   worktreePath: string,
   gitRoot: string,
 ): Promise<void> {
-  await execFileNoThrowWithCwd(
+  const worktreeKey = await resolveWorktreeIdentityKey(worktreePath)
+  const adminDir = await resolveWorktreeGitAdminDir(worktreePath).catch(
+    () => null,
+  )
+  const before = await readAdminDirLockReason(adminDir).catch(() => ({
+    ok: false as const,
+  }))
+  const res = await execFileNoThrowWithCwd(
     gitExe(),
     ['worktree', 'unlock', '--', worktreePath],
     {
@@ -646,6 +845,20 @@ export async function unlockAgentWorktree(
       env: gitWorktreeEnv(),
     },
   )
+  if (res.code === 0) {
+    const beforeToken =
+      before.ok && before.reason !== undefined
+        ? (parseClaudeWorktreeLockOwner(before.reason) ?? undefined)
+        : undefined
+    if (beforeToken !== undefined) {
+      unregisterInProcessLockToken(beforeToken)
+    }
+    for (const [token, entry] of [...activeInProcessLocks.entries()]) {
+      if (entry.worktreeKey === worktreeKey) {
+        unregisterInProcessLockToken(token)
+      }
+    }
+  }
 }
 
 /**
@@ -763,7 +976,7 @@ export async function restoreWorktreeConfigExtension(
         (error: unknown) =>
           isENOENT(error) || getErrnoCode(error) === 'ENOTDIR',
       )
-      if (missing && canReapDespiteLock(row.lockReason)) continue
+      if (missing && (await canReapDespiteLockAsync(row.lockReason))) continue
       remaining++
     }
     if (remaining > 1) return

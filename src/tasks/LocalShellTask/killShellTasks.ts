@@ -9,7 +9,7 @@ import { isDisklessActive } from '../../utils/disklessGuards.js'
 import { logError } from '../../utils/log.js'
 import { dequeueAllMatching } from '../../utils/messageQueueManager.js'
 import {
-  appendTaskOutput,
+  appendTaskOutputTrailer,
   evictTaskOutput,
   getTaskOutputPath,
 } from '../../utils/task/diskOutput.js'
@@ -44,6 +44,8 @@ export type LiveShellKillHandle = {
   status: string
   kill: () => void
   pid?: number
+  /** True only when the child was spawned with `detached: true` (own POSIX process group). */
+  detached?: boolean
   result?: Promise<unknown>
 }
 
@@ -83,17 +85,24 @@ function trackKillBackstop(
           () => true,
           () => true,
         )
-      : Promise.resolve(false)
+      : new Promise<boolean>(() => {})
     const timedOut = new Promise<boolean>(resolve => {
       timer = setTimeout(() => resolve(false), SHELL_KILL_BACKSTOP_MS)
       timer.unref?.()
     })
     const didSettle = await Promise.race([settled, timedOut])
     if (timer) clearTimeout(timer)
-    if (!didSettle && handle.pid !== undefined && handle.pid > 1) {
-      if (process.platform !== 'win32' && handle.pid !== process.pid) {
+    if (
+      !didSettle &&
+      handle.pid !== undefined &&
+      handle.pid > 1 &&
+      handle.pid !== process.pid &&
+      (handle.status === 'running' || handle.status === 'backgrounded')
+    ) {
+      if (process.platform !== 'win32' && handle.detached === true) {
         try {
-          // Prefer process-group SIGKILL so detached grandchild processes are not orphaned.
+          // Process was spawned detached (own POSIX process group): SIGKILL the
+          // group so grandchild processes are not orphaned.
           process.kill(-handle.pid, 'SIGKILL')
         } catch {
           try {
@@ -213,8 +222,9 @@ export function killTask(taskId: string, registry: TaskRegistry): void {
     const safeOutputFile = isDisklessActive() ? '' : getTaskOutputPath(taskId)
     if (killedTask && !wasNotified) {
       if (writeKilledFooter && !isDisklessActive()) {
-        appendTaskOutput(
+        appendTaskOutputTrailer(
           taskId,
+          'killed',
           formatLocalShellExitFooter('killed', undefined),
         )
       }

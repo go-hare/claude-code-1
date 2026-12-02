@@ -18,7 +18,7 @@ import {
   isEnvTruthy,
 } from '../utils/envUtils.js'
 import { findCanonicalGitRoot } from '../utils/git.js'
-import { sanitizePath } from '../utils/path.js'
+import { resolveLegacyLongProjectDirNameSync } from '../utils/sessionStoragePortable.js'
 import {
   getEnabledSettingSources,
   isSettingSourceEnabled,
@@ -462,9 +462,12 @@ function computeAutoMemPath(): string {
     return override
   }
   const projectsDir = join(getMemoryBaseDir(), 'projects')
-  return (
-    join(projectsDir, sanitizePath(getAutoMemBase()), AUTO_MEM_DIRNAME) + sep
-  ).normalize('NFC')
+  const dirName = resolveLegacyLongProjectDirNameSync(
+    projectsDir,
+    getAutoMemBase(),
+    AUTO_MEM_DIRNAME,
+  )
+  return join(projectsDir, dirName, AUTO_MEM_DIRNAME).normalize('NFC') + sep
 }
 
 function createGetAutoMemPath() {

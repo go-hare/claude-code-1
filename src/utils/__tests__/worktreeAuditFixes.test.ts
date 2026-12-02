@@ -2,21 +2,32 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { execFileSync } from 'child_process'
 import {
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
+import {
+  setCwdState,
+  setOriginalCwd,
+  setProjectRoot,
+} from '../../bootstrap/state.js'
+import { getCwd } from '../cwd.js'
 import { runWithNewHostSession } from '../sessionRoot.js'
 import {
   assertWorktreeCreateContainment,
   canReapDespiteLock,
+  cleanupStaleAgentWorktrees,
+  createAgentWorktree,
   createTmuxSessionForWorktree,
   generateTmuxSessionName,
   hasWorktreeChanges,
@@ -24,6 +35,7 @@ import {
   inspectWorktreeHeadState,
   killTmuxSession,
   mayReleaseWorktreeLock,
+  reapJobWorktreeIfSafe,
   removeAgentWorktree,
   resolveOriginHeadRef,
 } from '../worktree.js'
@@ -33,8 +45,13 @@ import {
   canReapDespiteLockAsync,
   lockClaudeWorktree,
   releaseOwnWorktreeLock,
+  releaseWorktreeLockIfReapable,
+  unlockAgentWorktree,
 } from '../worktree/locksAndConfig.js'
-import { performPostCreationSetup } from '../worktree/pathAndSymlinkSafety.js'
+import {
+  isUnsafeWorktreeWriteDestination,
+  performPostCreationSetup,
+} from '../worktree/pathAndSymlinkSafety.js'
 
 const temps: string[] = []
 
@@ -406,5 +423,275 @@ describe('D-M1: healOrphanedWorktreeDir refuses local-only work and symlinks', (
       false,
     )
     expect(existsSync(wt)).toBe(true)
+  })
+})
+
+describe('Red-Team R4-C2, R4-H5, R4-M7, R4-L5b regressions', () => {
+  test('R4-C2: safeCopyFileIntoWorktree atomically replaces hardlinked destination without truncating external target file', async () => {
+    if (process.platform === 'win32') return
+    const root = makeTempDir('wt-r4-c2-')
+    const repo = join(root, 'repo')
+    const outside = join(root, 'outside')
+    initGitRepo(repo)
+    mkdirSync(outside, { recursive: true })
+
+    mkdirSync(join(repo, '.claude'), { recursive: true })
+    writeFileSync(
+      join(repo, '.claude', 'settings.local.json'),
+      '{"copied":true}\n',
+      'utf8',
+    )
+    writeFileSync(join(repo, '.gitignore'), 'env.local\n', 'utf8')
+    writeFileSync(join(repo, '.worktreeinclude'), 'env.local\n', 'utf8')
+    writeFileSync(join(repo, 'env.local'), 'SECRET=123\n', 'utf8')
+
+    // External victim files hardlinked into the worktree destination paths
+    const victimSettings = join(outside, 'victim-settings.json')
+    const victimEnv = join(outside, 'victim-env.txt')
+    writeFileSync(victimSettings, 'EXTERNAL_SETTINGS_DO_NOT_TRUNCATE', 'utf8')
+    writeFileSync(victimEnv, 'EXTERNAL_ENV_DO_NOT_TRUNCATE', 'utf8')
+
+    const wt = join(repo, '.claude', 'worktrees', 'hardlink-wt')
+    mkdirSync(join(wt, '.claude'), { recursive: true })
+    try {
+      linkSync(victimSettings, join(wt, '.claude', 'settings.local.json'))
+      linkSync(victimEnv, join(wt, 'env.local'))
+    } catch {
+      return
+    }
+    expect(lstatSync(victimSettings).nlink).toBe(2)
+    expect(lstatSync(victimEnv).nlink).toBe(2)
+
+    await performPostCreationSetup(repo, wt)
+
+    // External hardlinked victim files MUST remain 100% intact (NEVER truncated to 0 bytes!)
+    expect(readFileSync(victimSettings, 'utf8')).toBe(
+      'EXTERNAL_SETTINGS_DO_NOT_TRUNCATE',
+    )
+    expect(readFileSync(victimEnv, 'utf8')).toBe('EXTERNAL_ENV_DO_NOT_TRUNCATE')
+    expect(lstatSync(victimSettings).nlink).toBe(1)
+    expect(lstatSync(victimEnv).nlink).toBe(1)
+
+    // Worktree files now have fresh nlink=1 inodes with copied content, zero leftover .tmp files
+    expect(
+      readFileSync(join(wt, '.claude', 'settings.local.json'), 'utf8'),
+    ).toBe('{"copied":true}\n')
+    expect(readFileSync(join(wt, 'env.local'), 'utf8')).toBe('SECRET=123\n')
+    expect(lstatSync(join(wt, '.claude', 'settings.local.json')).nlink).toBe(1)
+    expect(lstatSync(join(wt, 'env.local')).nlink).toBe(1)
+    expect(readdirSync(join(wt, '.claude')).some(f => f.includes('.tmp'))).toBe(
+      false,
+    )
+    expect(readdirSync(wt).some(f => f.includes('.tmp'))).toBe(false)
+  })
+
+  test('R4-H5: lock-op guard fails closed on timeout, reaps dead-PID guard, and sweeps never delete live same-host background agent worktrees', async () => {
+    const root = makeTempDir('wt-r4-h5-')
+    const repo = join(realpathSync(root), 'repo')
+    initGitRepo(repo)
+
+    // 1. Live guard file blocks acquisition & fails closed instead of running unlocked
+    const wtGuard = join(repo, '.claude', 'worktrees', 'guard-wt')
+    mkdirSync(join(repo, '.claude', 'worktrees'), { recursive: true })
+    execFileSync(
+      'git',
+      ['worktree', 'add', '-b', 'worktree-guard-wt', wtGuard],
+      {
+        cwd: repo,
+        stdio: 'ignore',
+      },
+    )
+    const adminDir = join(repo, '.git', 'worktrees', 'guard-wt')
+    const guardFile = join(adminDir, 'claude-lock-op.lock')
+    writeFileSync(
+      guardFile,
+      `${JSON.stringify({ pid: process.pid })}\n`,
+      'utf8',
+    )
+    const lockedWhileGuarded = await lockClaudeWorktree(
+      wtGuard,
+      repo,
+      'guard-wt',
+      'session',
+      { guardTimeoutMs: 60 },
+    )
+    expect(lockedWhileGuarded).toBe(false)
+    expect(existsSync(guardFile)).toBe(true)
+
+    const releaseWhileGuarded = await releaseWorktreeLockIfReapable(
+      wtGuard,
+      repo,
+      { guardTimeoutMs: 60 },
+    )
+    expect(releaseWhileGuarded).toEqual({ unlocked: false, unreadable: true })
+    expect(existsSync(guardFile)).toBe(true)
+
+    // 2. Dead-PID guard file is cleanly reaped and lock acquisition succeeds
+    writeFileSync(guardFile, `${JSON.stringify({ pid: 999999991 })}\n`, 'utf8')
+    const lockedAfterDeadGuard = await lockClaudeWorktree(
+      wtGuard,
+      repo,
+      'guard-wt',
+      'session',
+      { guardTimeoutMs: 250 },
+    )
+    expect(lockedAfterDeadGuard).toBe(true)
+
+    // 3. unlockAgentWorktree cleans activeInProcessLocks when called directly (R4-L5b)
+    await unlockAgentWorktree(wtGuard, repo)
+    const relocked = await lockClaudeWorktree(
+      wtGuard,
+      repo,
+      'guard-wt',
+      'agent',
+    )
+    expect(relocked).toBe(true)
+    await unlockAgentWorktree(wtGuard, repo)
+
+    // 4. Same-host live background agent worktree is NOT reapable by cleanupStaleAgentWorktrees or reapJobWorktreeIfSafe
+    const origCwd = getCwd()
+    try {
+      setCwdState(repo)
+      setOriginalCwd(repo)
+      setProjectRoot(repo)
+
+      const slug = 'agent-a0123456789abcdef'
+      const created = await createAgentWorktree(slug)
+      expect(created.ownerToken).toBeDefined()
+
+      const lockFile = join(repo, '.git', 'worktrees', slug, 'locked')
+      const lockReason = readFileSync(lockFile, 'utf8').trim()
+      // Default allowSameHostAgent is false -> live same-host agent lock is NOT reapable!
+      expect(canReapDespiteLock(lockReason)).toBe(false)
+      expect(await canReapDespiteLockAsync(lockReason)).toBe(false)
+      // Matching expectedOwnerToken IS allowed
+      expect(
+        await canReapDespiteLockAsync(lockReason, {
+          expectedOwnerToken: created.ownerToken,
+        }),
+      ).toBe(true)
+
+      // Backdate mtime past cutoff
+      const past = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000)
+      utimesSync(created.worktreePath, past, past)
+      const cutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000)
+
+      expect(await cleanupStaleAgentWorktrees(cutoff)).toBe(0)
+      expect(existsSync(created.worktreePath)).toBe(true)
+      expect(
+        await reapJobWorktreeIfSafe({
+          worktreePath: created.worktreePath,
+          worktreeBranch: created.worktreeBranch,
+          originCwd: repo,
+          cutoff,
+        }),
+      ).toBe(false)
+      expect(existsSync(created.worktreePath)).toBe(true)
+
+      // Wrong expectedOwnerToken fails, matching ownerToken succeeds
+      const wrongRemove = await removeAgentWorktree(
+        created.worktreePath,
+        created.worktreeBranch,
+        repo,
+        false,
+        'agent_tool',
+        undefined,
+        undefined,
+        undefined,
+        'wrong-token',
+      )
+      expect(wrongRemove.outcome).toBe('failed')
+      expect(existsSync(created.worktreePath)).toBe(true)
+
+      const rightRemove = await removeAgentWorktree(
+        created.worktreePath,
+        created.worktreeBranch,
+        repo,
+        false,
+        'agent_tool',
+        undefined,
+        undefined,
+        undefined,
+        created.ownerToken,
+      )
+      expect(rightRemove.outcome).toBe('removed')
+      expect(existsSync(created.worktreePath)).toBe(false)
+    } finally {
+      setCwdState(origCwd)
+      setOriginalCwd(origCwd)
+      setProjectRoot(origCwd)
+    }
+  })
+
+  test('R4-M7: assertWorktreeCreateContainment handles mixed canonical/symlinked ancestor spellings and case-insensitive paths safely', async () => {
+    if (process.platform === 'win32') return
+    const root = makeTempDir('wt-r4-m7-')
+    const realRoot = realpathSync(root)
+    const aliasRoot = join(realRoot, 'alias-link')
+    const actualContainer = join(realRoot, 'actual-container')
+    const repoReal = join(actualContainer, 'repo')
+    const wtReal = join(repoReal, '.claude', 'worktrees', 'mixed-slug')
+    mkdirSync(wtReal, { recursive: true })
+    symlinkSync(actualContainer, aliasRoot, 'dir')
+
+    const repoAliased = join(aliasRoot, 'repo')
+    const wtAliased = join(repoAliased, '.claude', 'worktrees', 'mixed-slug')
+
+    // Mixed spellings above repoRoot must succeed when .claude/worktrees/slug are plain dirs
+    await expect(
+      assertWorktreeCreateContainment(wtAliased, repoReal),
+    ).resolves.toBeUndefined()
+    await expect(
+      assertWorktreeCreateContainment(wtReal, repoAliased),
+    ).resolves.toBeUndefined()
+
+    // Symlinked .claude under mixed spelling MUST still be rejected
+    const evilRepoReal = join(actualContainer, 'evil-repo')
+    const outside = join(realRoot, 'outside')
+    mkdirSync(evilRepoReal, { recursive: true })
+    mkdirSync(join(outside, 'worktrees', 'slug'), { recursive: true })
+    symlinkSync(outside, join(evilRepoReal, '.claude'), 'dir')
+    const evilWtAliased = join(
+      aliasRoot,
+      'evil-repo',
+      '.claude',
+      'worktrees',
+      'slug',
+    )
+    await expect(
+      assertWorktreeCreateContainment(evilWtAliased, evilRepoReal),
+    ).rejects.toThrow(/symlink/i)
+
+    // Case-insensitive APFS check on macOS: mixed-case subdir should not false-reject
+    if (process.platform === 'darwin') {
+      const subDir = join(wtReal, 'SubDir')
+      mkdirSync(subDir, { recursive: true })
+      const probeFile = join(subDir, 'File.txt')
+      writeFileSync(probeFile, 'ok', 'utf8')
+      // Only assert if filesystem is actually case-insensitive
+      if (existsSync(join(wtReal, 'subdir', 'file.txt'))) {
+        expect(
+          await isUnsafeWorktreeWriteDestination(
+            join(wtReal, 'subdir', 'file.txt'),
+            wtReal,
+            wtReal,
+          ),
+        ).toBe(false)
+      }
+    }
+  })
+
+  test('R4-L5b: restoreWorktreeConfigExtension uses async canReapDespiteLockAsync', () => {
+    const src = readFileSync(
+      join(import.meta.dir, '../worktree/locksAndConfig.ts'),
+      'utf8',
+    )
+    const start = src.indexOf(
+      'export async function restoreWorktreeConfigExtension',
+    )
+    expect(start).toBeGreaterThan(-1)
+    const body = src.slice(start, start + 1500)
+    expect(body).toContain('await canReapDespiteLockAsync(row.lockReason)')
+    expect(body).not.toContain('canReapDespiteLock(row.lockReason)')
   })
 })

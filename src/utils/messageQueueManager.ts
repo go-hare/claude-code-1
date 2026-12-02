@@ -560,6 +560,40 @@ function logOperation(operation: QueueOperation, content?: string): void {
 
 const CANCEL_PENDING_CAP = 256
 
+const QUEUE_ITEM_TOKEN = Symbol('queueItemToken')
+
+type TaggedQueuedCommand = QueuedCommand & {
+  [QUEUE_ITEM_TOKEN]?: symbol
+}
+
+function getQueueItemToken(cmd: QueuedCommand): symbol | undefined {
+  return (cmd as TaggedQueuedCommand)[QUEUE_ITEM_TOKEN]
+}
+
+function attachQueueItemToken(
+  cmd: QueuedCommand,
+  token: symbol = Symbol('queueItem'),
+): QueuedCommand {
+  if (getQueueItemToken(cmd) === token) {
+    return cmd
+  }
+  Object.defineProperty(cmd, QUEUE_ITEM_TOKEN, {
+    value: token,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  })
+  return cmd
+}
+
+function preserveQueueItemToken(
+  prev: QueuedCommand,
+  next: QueuedCommand,
+): QueuedCommand {
+  const token = getQueueItemToken(prev)
+  return token !== undefined ? attachQueueItemToken(next, token) : next
+}
+
 /**
  * Instantiable command queue (official `MessageQueueInstance` / `zVe` value).
  * Encapsulates the queue array, frozen snapshot, change/event signals,
@@ -627,10 +661,12 @@ export class MessageQueueInstance {
 
   private replaceCommandAt(index: number, nextCmd: QueuedCommand): void {
     const prevCmd = this.commandQueue[index]
-    this.commandQueue[index] = nextCmd
+    const tagged =
+      prevCmd !== undefined ? preserveQueueItemToken(prevCmd, nextCmd) : nextCmd
+    this.commandQueue[index] = tagged
     if (prevCmd !== undefined && this.activeHold?.marked.has(prevCmd)) {
       this.activeHold.marked.delete(prevCmd)
-      this.activeHold.marked.add(nextCmd)
+      this.activeHold.marked.add(tagged)
     }
   }
 
@@ -642,7 +678,7 @@ export class MessageQueueInstance {
     ) {
       return null
     }
-    const heldCmd: QueuedCommand = { ...cmd, passive: true }
+    const heldCmd = preserveQueueItemToken(cmd, { ...cmd, passive: true })
     this.activeHold.marked.add(heldCmd)
     return heldCmd
   }
@@ -799,10 +835,10 @@ export class MessageQueueInstance {
     if (!admitted.admitted) return admitted
 
     const stamped = withMainThreadAgentId(stripPeerCommandHopChain(command))
-    const baseQueued: QueuedCommand = {
+    const baseQueued = attachQueueItemToken({
       ...stamped,
       priority: stamped.priority ?? 'next',
-    }
+    })
     const queued = this.applyHoldBack(baseQueued) ?? baseQueued
     if (opts.ahead) this.commandQueue.unshift(queued)
     else this.commandQueue.push(queued)
@@ -944,13 +980,13 @@ export class MessageQueueInstance {
         ? getTurnAttributionKey()
         : undefined)
     const stamped = withMainThreadAgentId(stripPeerCommandHopChain(queued))
-    const baseEntry: QueuedCommand = {
+    const baseEntry = attachQueueItemToken({
       ...stamped,
       priority: stamped.priority ?? 'later',
       ...(inheritedKey !== undefined
         ? { inheritedTurnAttributionKey: inheritedKey }
         : {}),
-    }
+    })
     const entry = this.applyHoldBack(baseEntry) ?? baseEntry
     this.commandQueue.push(entry)
     this.notifySubscribers()
@@ -1089,10 +1125,23 @@ export class MessageQueueInstance {
     commandsToRemove: QueuedCommand[],
   ): QueuedCommand[] {
     if (commandsToRemove.length === 0) return []
+    const refSet = new Set<QueuedCommand>(commandsToRemove)
+    const tokenSet = new Set<symbol>()
+    for (const cmd of commandsToRemove) {
+      const token = getQueueItemToken(cmd)
+      if (token !== undefined) tokenSet.add(token)
+    }
     const removed: QueuedCommand[] = []
     for (let i = this.commandQueue.length - 1; i >= 0; i--) {
-      if (commandsToRemove.includes(this.commandQueue[i]!)) {
-        removed.unshift(this.commandQueue.splice(i, 1)[0]!)
+      const current = this.commandQueue[i]!
+      const currentToken = getQueueItemToken(current)
+      if (
+        refSet.has(current) ||
+        (currentToken !== undefined && tokenSet.has(currentToken))
+      ) {
+        const [spliced] = this.commandQueue.splice(i, 1)
+        this.activeHold?.marked.delete(spliced!)
+        removed.unshift(spliced!)
       }
     }
     if (removed.length > 0) {
@@ -1307,7 +1356,7 @@ export class MessageQueueInstance {
         const cmd = this.commandQueue[i]!
         if (hold.marked.has(cmd)) {
           const { passive: _p, ...rest } = cmd
-          this.commandQueue[i] = rest
+          this.commandQueue[i] = preserveQueueItemToken(cmd, rest)
         }
       }
       throw err
@@ -1322,7 +1371,7 @@ export class MessageQueueInstance {
         const cmd = this.commandQueue[i]!
         if (!hold.marked.has(cmd)) continue
         const { passive: _p, ...rest } = cmd
-        this.commandQueue[i] = rest
+        this.commandQueue[i] = preserveQueueItemToken(cmd, rest)
         releasedCount++
       }
       if (releasedCount === 0) return 0
@@ -1341,7 +1390,7 @@ export class MessageQueueInstance {
       if (!marked.has(cmd) || !pred(cmd)) continue
       marked.delete(cmd)
       const { passive: _p, ...rest } = cmd
-      this.commandQueue[i] = rest
+      this.commandQueue[i] = preserveQueueItemToken(cmd, rest)
       releasedCount++
     }
     if (releasedCount > 0) this.notifySubscribers()
@@ -1703,18 +1752,26 @@ export class MessageQueueInstance {
 
   countRemainingWakePollEventsAfter(taken: readonly QueuedCommand[]): number {
     const takenSet = new Set(taken)
+    const takenTokens = new Set<symbol>()
+    for (const cmd of taken) {
+      const token = getQueueItemToken(cmd)
+      if (token !== undefined) takenTokens.add(token)
+    }
     const mainAgentId = getMainThreadAgentId()
     const targetAgentId =
       taken.find(cmd => cmd.mode === 'poll-event')?.agentId ??
       taken.find(cmd => cmd.agentId !== undefined)?.agentId ??
       mainAgentId
-    return this.commandQueue.filter(
-      cmd =>
+    return this.commandQueue.filter(cmd => {
+      const token = getQueueItemToken(cmd)
+      return (
         cmd.mode === 'poll-event' &&
         cmd.pollEvent?.wake === true &&
         !takenSet.has(cmd) &&
-        (cmd.agentId ?? mainAgentId) === targetAgentId,
-    ).length
+        (token === undefined || !takenTokens.has(token)) &&
+        (cmd.agentId ?? mainAgentId) === targetAgentId
+      )
+    }).length
   }
 
   /**

@@ -26,6 +26,7 @@ import {
   getTaskOutputSize,
   initTaskOutput,
   MAX_TASK_OUTPUT_BYTES,
+  openTaskOutputRead,
   resolveTaskOutputReadPath,
   validateTaskOutputId,
 } from '../diskOutput.js'
@@ -234,5 +235,104 @@ describe('D-H12: DiskTaskOutput Windows EBUSY trailer retry & diskless safety', 
     return writer.flush().then(() => {
       expect(readFileSync(outPath, 'utf8')).toBe('body\n\n[killed]\n')
     })
+  })
+})
+
+describe('Red-Team R4-H2 & R4-L1: diskOutput symlink containment & Windows reserved IDs', () => {
+  test('R4-L1: validateTaskOutputId rejects Windows reserved device names and trailing dots/spaces', () => {
+    for (const bad of [
+      'CON',
+      'con',
+      'NUL',
+      'PRN',
+      'AUX',
+      'COM1',
+      'com9',
+      'LPT1',
+      'lpt9',
+      'CON.txt',
+      'nul.output',
+      'trailing.',
+      'trailing ',
+    ]) {
+      expect(() => validateTaskOutputId(bad)).toThrow(/Invalid task ID/)
+    }
+    expect(() => validateTaskOutputId('console-task-1')).not.toThrow()
+  })
+
+  test('R4-H2: dangling pre-session symlink fails closed and post-inheritance symlink swap at target or parent dir is refused on both resolve and open', async () => {
+    if (process.platform === 'win32') return
+    const prevConfig = process.env.CLAUDE_CONFIG_DIR
+    const fakeConfig = realpathSync(makeTempDir('r4-h2-cfg-'))
+    const externalDir = realpathSync(makeTempDir('r4-h2-ext-'))
+    process.env.CLAUDE_CONFIG_DIR = fakeConfig
+    try {
+      const secretFile = join(externalDir, 'id_rsa')
+      writeFileSync(secretFile, 'PRIVATE_SSH_KEY\n')
+      const externalJsonl = join(externalDir, 'tricked.jsonl')
+      writeFileSync(externalJsonl, '{"secret":"escaped"}\n')
+
+      const projectsDir = join(fakeConfig, 'projects')
+      const realProj = join(projectsDir, 'p-real')
+      mkdirSync(realProj, { recursive: true })
+      const symProj = join(projectsDir, 'p-sym')
+      symlinkSync(externalDir, symProj)
+
+      const tasksDir = getTaskOutputDir()
+      mkdirSync(tasksDir, { recursive: true })
+      _setLinksInheritedBeforeForTest(Date.now() + 60_000)
+
+      // 1. Dangling pre-session symlink -> nonexistent .jsonl MUST fail closed (not cached!)
+      const danglingTarget = join(realProj, 'future.jsonl')
+      const danglingLink = join(tasksDir, `dangling-${Date.now()}.output`)
+      symlinkSync(danglingTarget, danglingLink)
+      await expect(resolveTaskOutputReadPath(danglingLink)).rejects.toThrow(
+        /unregistered symlink/,
+      )
+      await expect(openTaskOutputRead(danglingLink)).rejects.toThrow(
+        /unregistered symlink/,
+      )
+
+      // 2. Pre-session symlink traversing symlinked subdir under projects/ MUST fail closed
+      const symSubdirLink = join(tasksDir, `symsub-${Date.now()}.output`)
+      symlinkSync(join(symProj, 'tricked.jsonl'), symSubdirLink)
+      await expect(resolveTaskOutputReadPath(symSubdirLink)).rejects.toThrow(
+        /unregistered symlink/,
+      )
+
+      // 3. Inherited pre-session symlink where target .jsonl is later swapped to symlink -> external secret
+      const transcript = join(realProj, 'a.jsonl')
+      writeFileSync(transcript, '{"ok":true}\n')
+      const inheritedLink = join(tasksDir, `inherited-${Date.now()}.output`)
+      symlinkSync(transcript, inheritedLink)
+      // Initially succeeds and caches in linkedOutputs
+      await expect(resolveTaskOutputReadPath(inheritedLink)).resolves.toBe(
+        transcript,
+      )
+
+      // Attacker swaps target a.jsonl -> externalDir/id_rsa
+      rmSync(transcript)
+      symlinkSync(secretFile, transcript)
+      await expect(resolveTaskOutputReadPath(inheritedLink)).rejects.toThrow(
+        /task output swap refused/,
+      )
+      await expect(openTaskOutputRead(inheritedLink)).rejects.toThrow(
+        /task output swap refused/,
+      )
+
+      // 4. Attacker swaps parent dir p-real -> externalDir containing plain tricked.jsonl
+      rmSync(realProj, { recursive: true, force: true })
+      symlinkSync(externalDir, realProj)
+      writeFileSync(join(externalDir, 'a.jsonl'), '{"evil":true}\n')
+      await expect(resolveTaskOutputReadPath(inheritedLink)).rejects.toThrow(
+        /task output swap refused/,
+      )
+      await expect(openTaskOutputRead(inheritedLink)).rejects.toThrow(
+        /task output swap refused/,
+      )
+    } finally {
+      if (prevConfig === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = prevConfig
+    }
   })
 })

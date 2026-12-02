@@ -28,7 +28,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from 'path'
 import {
   type FileTailWindow,
   type InternalEventReadResult,
-  METADATA_MARKER_BUFS,
+  isMetadataLineBuffer,
   RESUME_HEAD_FILENAME,
   RESUME_HEAD_HEADER_LEN,
   RESUME_HEAD_HEADER_PREFIX,
@@ -1220,6 +1220,11 @@ export async function planResumeHeadForTranscript(
   opts?: {
     previousGeneration?: number
     ignoreMinGain?: boolean
+    /** Pre-collected metadata row offsets/lengths from `scanPreBoundaryMetadata` to avoid a redundant full-file scan. */
+    precomputedRows?: {
+      rowOffsets: number[]
+      rowLengths: number[]
+    }
   },
 ): Promise<ResumeHeadData | null> {
   if (isDisklessActive()) return null
@@ -1260,7 +1265,21 @@ export async function planResumeHeadForTranscript(
     const rowLengths: number[] = []
     let totalPreservedBytes = 0
 
-    if (boundaryOffset > 0) {
+    if (opts?.precomputedRows !== undefined) {
+      const { rowOffsets: preOffsets, rowLengths: preLengths } =
+        opts.precomputedRows
+      const count = Math.min(preOffsets.length, preLengths.length)
+      for (let i = 0; i < count; i++) {
+        const off = preOffsets[i]!
+        const len = preLengths[i]!
+        if (len <= 0 || off < 0 || off + len >= boundaryOffset) continue
+        if (totalPreservedBytes + len + 1 <= RESUME_HEAD_MAX_PRESERVED_BYTES) {
+          rowOffsets.push(off)
+          rowLengths.push(len)
+          totalPreservedBytes += len + 1
+        }
+      }
+    } else if (boundaryOffset > 0) {
       const CHUNK_SIZE = 64 * 1024
       const MAX_META_LINE_BYTES = 256 * 1024
       const readBuf = Buffer.allocUnsafe(CHUNK_SIZE)
@@ -1272,18 +1291,14 @@ export async function planResumeHeadForTranscript(
       const inspectLine = (buf: Buffer, offset: number): void => {
         if (buf.length === 0 || offset + buf.length >= boundaryOffset) return
         if (buf.length > RESUME_HEAD_MAX_PRESERVED_BYTES) return
-        for (const marker of METADATA_MARKER_BUFS) {
-          if (buf.includes(marker)) {
-            if (
-              totalPreservedBytes + buf.length + 1 <=
-              RESUME_HEAD_MAX_PRESERVED_BYTES
-            ) {
-              rowOffsets.push(offset)
-              rowLengths.push(buf.length)
-              totalPreservedBytes += buf.length + 1
-            }
-            break
-          }
+        if (!isMetadataLineBuffer(buf)) return
+        if (
+          totalPreservedBytes + buf.length + 1 <=
+          RESUME_HEAD_MAX_PRESERVED_BYTES
+        ) {
+          rowOffsets.push(offset)
+          rowLengths.push(buf.length)
+          totalPreservedBytes += buf.length + 1
         }
       }
 

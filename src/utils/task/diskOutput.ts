@@ -102,6 +102,7 @@ type HostDiskOutputState = {
   >
   pendingOutputOps: Set<Promise<unknown>>
   linkedOutputs: Map<string, string>
+  inheritedProjectLinks: Set<string>
   linksInheritedBefore: number
   inheritedLinkLines: Map<string, number>
 }
@@ -112,6 +113,7 @@ const diskOutputStateSlot = new RootSessionSlot<HostDiskOutputState>(() => ({
   outputPathBindings: new Map(),
   pendingOutputOps: new Set(),
   linkedOutputs: new Map(),
+  inheritedProjectLinks: new Set(),
   linksInheritedBefore: PROCESS_START_MS,
   inheritedLinkLines: new Map(),
 }))
@@ -187,6 +189,7 @@ export function _resetTaskOutputDirForTest(): void {
   const state = getHostDiskOutputState()
   state.taskOutputDir = undefined
   state.linkedOutputs.clear()
+  state.inheritedProjectLinks.clear()
   state.outputPathBindings.clear()
   state.linksInheritedBefore = PROCESS_START_MS
   state.inheritedLinkLines.clear()
@@ -411,6 +414,7 @@ function pruneLinkedOutputsMap(state: HostDiskOutputState): void {
     if (oldestKey === undefined) break
     const oldestTarget = state.linkedOutputs.get(oldestKey)
     state.linkedOutputs.delete(oldestKey)
+    state.inheritedProjectLinks.delete(oldestKey)
     if (oldestTarget !== undefined) {
       state.outputPathBindings.delete(oldestTarget)
     }
@@ -449,6 +453,14 @@ function getRecordedTargetIdentity(
   return id
 }
 
+function isLexicallyUnderProjectsRoot(target: string): boolean {
+  const projectsRoot = join(resolve(getClaudeConfigHomeDir()), 'projects')
+  const normalizedTarget = resolve(target)
+  return foldCaseForPlatform(normalizedTarget).startsWith(
+    foldCaseForPlatform(projectsRoot + sep),
+  )
+}
+
 async function isAllowedPreSessionProjectTranscriptTarget(
   rawTarget: string,
 ): Promise<boolean> {
@@ -463,22 +475,46 @@ async function isAllowedPreSessionProjectTranscriptTarget(
   const projectsRoot = join(configRoot, 'projects')
   const normalizedTarget = resolve(rawTarget)
   if (
-    !normalizedTarget.startsWith(projectsRoot + sep) ||
+    !foldCaseForPlatform(normalizedTarget).startsWith(
+      foldCaseForPlatform(projectsRoot + sep),
+    ) ||
     !normalizedTarget.toLowerCase().endsWith('.jsonl')
   ) {
     return false
   }
-  // If the target already exists, verify its realpath also stays strictly inside
-  // <configRoot>/projects/ and ends with .jsonl (preventing symlink bounce out of projects/).
+  // Fail closed if projectsRoot or target does not resolve, or if any segment
+  // under projectsRoot (including the target file itself) is a symlink.
   const [realProjectsRoot, realTarget] = await Promise.all([
     realpath(projectsRoot).catch(() => null),
     realpath(normalizedTarget).catch(() => null),
   ])
-  if (realTarget !== null) {
+  if (realProjectsRoot === null || realTarget === null) {
+    return false
+  }
+  if (
+    !foldCaseForPlatform(realTarget).startsWith(
+      foldCaseForPlatform(realProjectsRoot + sep),
+    ) ||
+    !realTarget.toLowerCase().endsWith('.jsonl')
+  ) {
+    return false
+  }
+  const relSegments = normalizedTarget
+    .slice(projectsRoot.length + sep.length)
+    .split(sep)
+    .filter(Boolean)
+  if (relSegments.length === 0) {
+    return false
+  }
+  let cur = projectsRoot
+  for (let i = 0; i < relSegments.length; i++) {
+    cur = join(cur, relSegments[i]!)
+    const segStat = await lstatOrNull(cur)
+    if (segStat === null || segStat.isSymbolicLink()) {
+      return false
+    }
     if (
-      realProjectsRoot === null ||
-      !realTarget.startsWith(realProjectsRoot + sep) ||
-      !realTarget.toLowerCase().endsWith('.jsonl')
+      i === relSegments.length - 1 ? !segStat.isFile() : !segStat.isDirectory()
     ) {
       return false
     }
@@ -522,6 +558,11 @@ async function inheritPreSessionOutputSymlink(
     )
   }
   await registerLinkedOutput(canonicalLinkPath, rawTarget, state)
+  if (inProjectsTranscript) {
+    state.inheritedProjectLinks.add(
+      canonicalizeTaskOutputPath(canonicalLinkPath, state),
+    )
+  }
   return rawTarget
 }
 
@@ -862,10 +903,13 @@ function hasControlChar(value: string): boolean {
   return false
 }
 
+const WIN_RESERVED_TASK_ID_RE =
+  /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i
+
 /**
  * Validate `taskId` before joining into `<tasksDir>/<taskId>.output`.
  * Rejects path separators, traversal segments (`..`, `.`), NUL/control bytes,
- * Windows drive/ADS colons, and empty/overlong IDs.
+ * Windows drive/ADS colons, Windows reserved device names, and empty/overlong IDs.
  */
 export function validateTaskOutputId(taskId: string): void {
   if (
@@ -878,6 +922,9 @@ export function validateTaskOutputId(taskId: string): void {
     taskId.includes('\\') ||
     taskId.includes('..') ||
     taskId.includes(':') ||
+    taskId.endsWith('.') ||
+    taskId.endsWith(' ') ||
+    WIN_RESERVED_TASK_ID_RE.test(taskId) ||
     hasControlChar(taskId)
   ) {
     throw new Error(
@@ -959,6 +1006,13 @@ async function resolveTaskOutputReadPathWithState(
       }
       return resolveTaskOutputReadPathWithState(target, depth + 1, false, state)
     }
+    // Refuse symlinks at `target` BEFORE following with realpath, and re-verify
+    // projects/ containment for inherited or project-transcript links.
+    const rawTargetStat = await lstatOrNull(target)
+    if (rawTargetStat === null) return null
+    if (rawTargetStat.isSymbolicLink() || !rawTargetStat.isFile()) {
+      throw new TaskOutputSwapRefusedError(canonical, TASK_OUTPUT_NOT_REGULAR)
+    }
     let resolvedTarget: string
     try {
       resolvedTarget = await realpath(target)
@@ -971,6 +1025,32 @@ async function resolveTaskOutputReadPathWithState(
         canonical,
         'output link leads back into the tasks tree',
       )
+    }
+    if (
+      state.inheritedProjectLinks.has(canonical) ||
+      isLexicallyUnderProjectsRoot(target)
+    ) {
+      if (!(await isAllowedPreSessionProjectTranscriptTarget(target))) {
+        throw new TaskOutputSwapRefusedError(
+          canonical,
+          'output link target escaped projects transcript root',
+        )
+      }
+      const realProjectsRoot = await realpath(
+        join(resolve(getClaudeConfigHomeDir()), 'projects'),
+      ).catch(() => null)
+      if (
+        realProjectsRoot === null ||
+        !foldCaseForPlatform(resolvedTarget).startsWith(
+          foldCaseForPlatform(realProjectsRoot + sep),
+        ) ||
+        !resolvedTarget.toLowerCase().endsWith('.jsonl')
+      ) {
+        throw new TaskOutputSwapRefusedError(
+          canonical,
+          'output link target escaped projects transcript root',
+        )
+      }
     }
     const targetStat = await lstatOrNull(resolvedTarget)
     if (targetStat === null) return null
@@ -1044,10 +1124,17 @@ async function openTaskOutputReadWithState(
       return openTaskOutputReadWithState(target, depth + 1, false, state)
     }
     // Authorized symlink to external transcript (e.g. ~/.claude/projects/.../*.jsonl)
+    // Refuse symlinks at `target` BEFORE realpath/open and re-verify projects/ containment.
+    let rawTargetStat: Awaited<ReturnType<typeof lstat>>
     let resolvedTarget: string
-    let targetStat: Awaited<ReturnType<typeof lstat>>
     let fh: FileHandle
     try {
+      const preStat = await lstatOrNull(target)
+      if (preStat === null) return null
+      if (preStat.isSymbolicLink() || !preStat.isFile()) {
+        throw new TaskOutputSwapRefusedError(canonical, TASK_OUTPUT_NOT_REGULAR)
+      }
+      rawTargetStat = preStat
       resolvedTarget = await realpath(target)
       if (isUnderTaskOutputRoot(resolvedTarget)) {
         throw new TaskOutputSwapRefusedError(
@@ -1055,12 +1142,37 @@ async function openTaskOutputReadWithState(
           'output link leads back into the tasks tree',
         )
       }
-      targetStat = await lstat(resolvedTarget)
+      if (
+        state.inheritedProjectLinks.has(canonical) ||
+        isLexicallyUnderProjectsRoot(target)
+      ) {
+        if (!(await isAllowedPreSessionProjectTranscriptTarget(target))) {
+          throw new TaskOutputSwapRefusedError(
+            canonical,
+            'output link target escaped projects transcript root',
+          )
+        }
+        const realProjectsRoot = await realpath(
+          join(resolve(getClaudeConfigHomeDir()), 'projects'),
+        ).catch(() => null)
+        if (
+          realProjectsRoot === null ||
+          !foldCaseForPlatform(resolvedTarget).startsWith(
+            foldCaseForPlatform(realProjectsRoot + sep),
+          ) ||
+          !resolvedTarget.toLowerCase().endsWith('.jsonl')
+        ) {
+          throw new TaskOutputSwapRefusedError(
+            canonical,
+            'output link target escaped projects transcript root',
+          )
+        }
+      }
       fh =
         process.platform === 'win32'
-          ? await open(resolvedTarget, 'r')
+          ? await open(target, 'r')
           : await open(
-              resolvedTarget,
+              target,
               fsConstants.O_RDONLY | O_NOFOLLOW | (fsConstants.O_NONBLOCK ?? 0),
             )
     } catch (e) {
@@ -1072,8 +1184,8 @@ async function openTaskOutputReadWithState(
       const fdStat = await fh.stat()
       if (
         !fdStat.isFile() ||
-        fdStat.ino !== targetStat.ino ||
-        fdStat.dev !== targetStat.dev
+        fdStat.ino !== rawTargetStat.ino ||
+        fdStat.dev !== rawTargetStat.dev
       ) {
         throw new TaskOutputSwapRefusedError(
           canonical,
@@ -1823,6 +1935,7 @@ export async function _clearOutputsForTest(): Promise<void> {
   }
   state.diskOutputs.clear()
   state.linkedOutputs.clear()
+  state.inheritedProjectLinks.clear()
   state.outputPathBindings.clear()
 }
 
@@ -1856,6 +1969,7 @@ export function appendTaskOutput(taskId: string, content: string): void {
 export function appendTaskOutputTrailer(
   taskId: string,
   outcome: 'killed' | { exitCode: number | null | undefined },
+  formattedContent?: string,
 ): void {
   validateTaskOutputId(taskId)
   if (isDisklessActive()) {
@@ -1863,10 +1977,11 @@ export function appendTaskOutputTrailer(
   }
   const output = getOrCreateOutput(taskId)
   if (outcome === 'killed') {
-    output.appendTrailer('\n[killed]\n', 'killed')
+    output.appendTrailer(formattedContent ?? '\n[killed]\n', 'killed')
   } else {
     output.appendTrailer(
-      `\n[exited with code ${outcome.exitCode ?? 'unknown'}]\n`,
+      formattedContent ??
+        `\n[exited with code ${outcome.exitCode ?? 'unknown'}]\n`,
       'exited',
     )
   }
@@ -1913,6 +2028,7 @@ export function evictTaskOutput(taskId: string): Promise<void> {
           if (st === null || !st.isSymbolicLink()) {
             const prevTarget = state.linkedOutputs.get(outputPath)
             state.linkedOutputs.delete(outputPath)
+            state.inheritedProjectLinks.delete(outputPath)
             if (prevTarget !== undefined) {
               state.outputPathBindings.delete(prevTarget)
             }
@@ -2071,6 +2187,7 @@ export async function cleanupTaskOutput(taskId: string): Promise<void> {
   )
   const prevTarget = state.linkedOutputs.get(outputPath)
   state.linkedOutputs.delete(outputPath)
+  state.inheritedProjectLinks.delete(outputPath)
   if (prevTarget !== undefined) {
     state.outputPathBindings.delete(prevTarget)
   }

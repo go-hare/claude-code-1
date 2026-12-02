@@ -410,10 +410,77 @@ const METADATA_TYPE_MARKERS = [
 export const METADATA_MARKER_BUFS = METADATA_TYPE_MARKERS.map(m =>
   Buffer.from(m),
 )
+export const METADATA_TYPES: ReadonlySet<string> = new Set(
+  METADATA_TYPE_MARKERS.map(m => m.slice('"type":"'.length, -1)),
+)
 // Must be >= longest marker + 1 (for leading `{`) so resolveMetadataBuf never
 // compares past the end of `carry` on straddling lines (e.g. 28-byte markers).
 export const METADATA_PREFIX_BOUND =
   Math.max(...METADATA_MARKER_BUFS.map(b => b.length)) + 3
+
+/**
+ * Returns true iff `buf` represents a genuine top-level session metadata JSONL
+ * entry. Fast-paths anchored `{"type":"<meta>"` at byte 1 (zero JSON.parse);
+ * falls back to JSON.parse verification on non-anchored marker hits so user or
+ * assistant message bodies quoting `"type":"mode"` etc. never produce false
+ * positives.
+ */
+export function isMetadataLineBuffer(buf: Buffer): boolean {
+  const len = buf.length
+  if (len < 12) return false
+  let start = 0
+  while (
+    start < len &&
+    (buf[start] === 0x20 || buf[start] === 0x09 || buf[start] === 0x0d)
+  ) {
+    start++
+  }
+  if (start >= len || buf[start] !== 0x7b /* { */) return false
+
+  // Fast path: anchored `{"type":"<meta>"` as the first JSON key.
+  const keyStart = start + 1
+  for (const marker of METADATA_MARKER_BUFS) {
+    const after = keyStart + marker.length
+    if (
+      after < len &&
+      buf.compare(marker, 0, marker.length, keyStart, after) === 0
+    ) {
+      const nextByte = buf[after]
+      if (
+        nextByte === 0x2c /* , */ ||
+        nextByte === 0x7d /* } */ ||
+        nextByte === 0x20 ||
+        nextByte === 0x09
+      ) {
+        return true
+      }
+    }
+  }
+
+  // Slow path: marker appears elsewhere in the line (either reordered top-level
+  // keys or a user/assistant message quoting `"type":"..."`). Parse & verify
+  // top-level `entry.type` to eliminate false positives.
+  let anyMarker = false
+  for (const marker of METADATA_MARKER_BUFS) {
+    if (buf.includes(marker)) {
+      anyMarker = true
+      break
+    }
+  }
+  if (!anyMarker) return false
+  try {
+    const parsed: unknown = JSON.parse(buf.toString('utf8'))
+    return (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      typeof (parsed as { type?: unknown }).type === 'string' &&
+      METADATA_TYPES.has((parsed as { type: string }).type)
+    )
+  } catch {
+    return false
+  }
+}
 
 export const LOW_MEMORY_CHUNK_BYTES = 256 * 1024
 export const LOW_MEMORY_MAX_LINE_BYTES = 16 * 1024 * 1024

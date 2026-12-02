@@ -5,6 +5,7 @@ import {
   collapseBacklogTaskNotifications,
   consume,
   countRemainingWakePollEventsAfter,
+  createMessageQueue,
   demoteFromNow,
   dequeueAll,
   dequeueAllMatching,
@@ -317,5 +318,72 @@ describe('D-M4: messageQueueManager accounting, snapshot immutability, and FIFO 
     } finally {
       unsub()
     }
+  })
+})
+
+describe('Red-Team R4-H1: stable queue item identity survives shallow-clone replacements', () => {
+  test('consume(snap) and remove(snap) still remove items after promoteToNow, demoteFromNow, promoteMainThreadQueueToNow, settleScreening, forgoRequeue, holdBack, release, and letHeldBackGo', () => {
+    // 1. Exact repro from redteam_4.md: snap -> promoteToNow -> consume(snap)
+    const q = createMessageQueue()
+    const id1 = '00000000-0000-4000-8000-000000000001'
+    q.enqueue({
+      value: 'hello',
+      mode: 'prompt',
+      uuid: id1 as never,
+      priority: 'next',
+    })
+    const snap1 = q.getCommands()
+    expect(q.promoteToNow(id1)).toBe(true)
+    const consumed: string[] = []
+    q.subscribeCommandsConsumed(cmds => {
+      for (const c of cmds) consumed.push(String(c.value))
+    })
+    q.consume(snap1, { reason: 'absorbed_mid_turn' })
+    expect(q.getLength()).toBe(0)
+    expect(consumed).toEqual(['hello'])
+
+    // 2. Chain ALL shallow-clone mutations on an item and verify original snap still removes it
+    const id2 = '00000000-0000-4000-8000-000000000002'
+    q.enqueue({
+      value: 'multi-mutated',
+      mode: 'prompt',
+      uuid: id2 as never,
+      priority: 'next',
+      screeningPending: true,
+      requeueIfInterruptedWithinMs: 5000,
+    })
+    const origSnap = q.getCommands()
+    expect(q.promoteMainThreadQueueToNow()).toBe(1)
+    expect(q.demoteFromNow(id2, 'later')).toBe(true)
+    expect(q.settleScreening(id2, { drainOnly: true })).toBe(true)
+    q.forgoRequeue(id2)
+    const releaseHold = q.holdBack(c => c.uuid === id2)
+    expect(q.letHeldBackGo(c => c.uuid === id2)).toBe(1)
+    releaseHold()
+    // Re-hold and release via releaseHold() closure too
+    const releaseHold2 = q.holdBack(c => c.uuid === id2)
+    expect(releaseHold2()).toBe(1)
+
+    // Even after 7 shallow-clone replacements, consuming original snapshot removes it
+    q.consume(origSnap, { reason: 'absorbed_mid_turn' })
+    expect(q.getLength()).toBe(0)
+    // Snapshot object itself was never mutated in place
+    expect(origSnap[0]!.priority).toBe('next')
+    expect(origSnap[0]!.screeningPending).toBe(true)
+
+    // 3. remove(snap) also removes after holdBack without release
+    const id3 = '00000000-0000-4000-8000-000000000003'
+    q.enqueue({ value: 'held-remove', mode: 'prompt', uuid: id3 as never })
+    const snap3 = q.getCommands()
+    const release3 = q.holdBack(c => c.uuid === id3)
+    q.remove(snap3)
+    expect(q.getLength()).toBe(0)
+    expect(release3()).toBe(0)
+
+    // 4. Phantom object with same uuid but never enqueued does NOT match
+    const id4 = '00000000-0000-4000-8000-000000000004'
+    q.enqueue({ value: 'real-4', mode: 'prompt', uuid: id4 as never })
+    q.consume([{ value: 'real-4', mode: 'prompt', uuid: id4 as never }])
+    expect(q.getLength()).toBe(1)
   })
 })

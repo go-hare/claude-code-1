@@ -40,6 +40,7 @@ import { logError } from '../log.js'
 import {
   getAgentTranscriptPath,
   getProjectDir,
+  getProjectsDir,
   getTranscriptPath,
   getTranscriptPathForSession,
   isChainParticipant,
@@ -69,7 +70,15 @@ import {
   mkdir,
   stat,
 } from 'fs/promises'
-import { basename, dirname, join } from 'path'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -681,6 +690,48 @@ export async function hydrateRemoteSession(
  *
  * Prefetch form: hydratePrefetch = [fgRead, subagentRead, tipValidation].
  */
+/**
+ * Walk and `lstat` every path segment from `anchorDir` down to `targetDir`
+ * BEFORE calling `mkdir(..., { recursive: true })` so an existing intermediate
+ * symlink cannot be traversed to create directories outside `anchorDir`.
+ */
+async function hasSymlinkOrNonDirAncestor(
+  anchorDir: string,
+  targetDir: string,
+): Promise<boolean> {
+  const absAnchor = resolve(anchorDir)
+  const absTarget = resolve(targetDir)
+  const rel = relative(absAnchor, absTarget)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    return true
+  }
+  const anchorStat = await lstat(absAnchor).catch(err =>
+    isENOENT(err) ? null : err,
+  )
+  if (anchorStat instanceof Error) return true
+  if (
+    anchorStat !== null &&
+    (anchorStat.isSymbolicLink() || !anchorStat.isDirectory())
+  ) {
+    return true
+  }
+  if (!rel) return false
+  let cur = absAnchor
+  for (const part of rel.split(sep)) {
+    if (!part || part === '.' || part === '..') return true
+    cur = join(cur, part)
+    const st = await lstat(cur).catch(err => (isENOENT(err) ? null : err))
+    if (st instanceof Error) return true
+    if (st === null) {
+      break
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return true
+    }
+  }
+  return false
+}
+
 export async function hydrateFromCCRv2InternalEvents(
   sessionId: string,
   prefetch?: CCRHydratePrefetch | null,
@@ -751,7 +802,23 @@ export async function hydrateFromCCRv2InternalEvents(
     let events = fgRead.events
     const stats = fgRead.stats
     // Official 2.1.323 #1992: honor sessionProjectDir so hydrated transcripts
-    // land in the pinned session directory.
+    // land in the pinned session directory. Verify non-symlink ancestry and
+    // containment BEFORE mkdir or foreground writes.
+    const projectsDir = getProjectsDir()
+    const pinnedProjectDir = getSessionProjectDir()
+    const fgProjectDir = isDisklessActive()
+      ? null
+      : (pinnedProjectDir ?? getProjectDir(getOriginalCwd()))
+    // When sessionProjectDir was explicitly pinned (e.g. cross-project resume),
+    // anchor containment at projectsDir if inside it, otherwise at dirname(pinned).
+    // When unpinned, ALWAYS anchor strictly at projectsDir.
+    const fgAnchorDir =
+      fgProjectDir !== null &&
+      pinnedProjectDir !== null &&
+      (relative(resolve(projectsDir), resolve(fgProjectDir)).startsWith('..') ||
+        isAbsolute(relative(resolve(projectsDir), resolve(fgProjectDir))))
+        ? dirname(resolve(fgProjectDir))
+        : projectsDir
     if (isDisklessActive()) {
       logDisklessWriteSkipped(
         'sessionStorage:hydrateFromCCRv2InternalEvents',
@@ -760,10 +827,38 @@ export async function hydrateFromCCRv2InternalEvents(
           sessionId,
         ),
       )
-    } else {
-      const projectDir =
-        getSessionProjectDir() ?? getProjectDir(getOriginalCwd())
-      await mkdir(projectDir, { recursive: true, mode: 0o700 })
+    } else if (fgProjectDir) {
+      if (await hasSymlinkOrNonDirAncestor(fgAnchorDir, fgProjectDir)) {
+        logForDebugging(
+          `hydrateFromCCRv2InternalEvents: refusing symlinked or escaped project directory before foreground write`,
+          { level: 'warn' },
+        )
+        return false
+      }
+      await mkdir(fgProjectDir, { recursive: true, mode: 0o700 })
+      if (!(await isPathWithinDir(fgProjectDir, fgAnchorDir))) {
+        logForDebugging(
+          `hydrateFromCCRv2InternalEvents: project directory escapes projects root`,
+          { level: 'warn' },
+        )
+        return false
+      }
+      const existingSessionFile = await lstat(sessionFile).catch(err =>
+        isENOENT(err) ? null : err,
+      )
+      if (
+        existingSessionFile instanceof Error ||
+        (existingSessionFile !== null &&
+          (existingSessionFile.isSymbolicLink() ||
+            !existingSessionFile.isFile())) ||
+        resolve(dirname(sessionFile)) !== resolve(fgProjectDir)
+      ) {
+        logForDebugging(
+          `hydrateFromCCRv2InternalEvents: refusing symlinked or unexpected foreground sessionFile target`,
+          { level: 'warn' },
+        )
+        return false
+      }
     }
 
     const onDisk = await tailPromise
@@ -985,24 +1080,22 @@ export async function hydrateFromCCRv2InternalEvents(
             )
             continue
           }
-          // Refuse if existing session or subagents directories are symlinks
-          // that could redirect writes outside the project directory.
+          // Walk and lstat EVERY segment from fgAnchorDir down to dirname(agentFile)
+          // BEFORE mkdir(..., { recursive: true }) so an intermediate symlink
+          // (e.g. subagents/a -> /outside) cannot create dirs outside sessionDir.
           const sessionDir = join(sessionProjectDir, sessionId)
-          let symlinkDetected = false
-          for (const ancestor of [
-            sessionDir,
-            expectedSubagentsRoot,
-            dirname(agentFile),
-          ]) {
-            const st = await lstat(ancestor).catch(() => null)
-            if (st?.isSymbolicLink()) {
-              symlinkDetected = true
-              break
-            }
-          }
-          if (symlinkDetected) {
+          if (
+            (await hasSymlinkOrNonDirAncestor(
+              fgAnchorDir,
+              dirname(agentFile),
+            )) ||
+            (await hasSymlinkOrNonDirAncestor(
+              sessionProjectDir,
+              dirname(agentFile),
+            ))
+          ) {
             logForDebugging(
-              `hydrateFromCCRv2InternalEvents: refusing symlinked subagents directory`,
+              `hydrateFromCCRv2InternalEvents: refusing symlinked or escaped subagents ancestor directory`,
               { level: 'warn' },
             )
             continue

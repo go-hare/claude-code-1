@@ -1,11 +1,17 @@
 /**
  * densable `vIt` — Monitor({ws}) via `ws` (proxy / tls / maxPayload / cf-mitigated).
  */
+import { createHash, randomBytes } from 'crypto'
 import type { LookupAddress } from 'dns'
 import { lookup as dnsLookup } from 'dns/promises'
+import { EventEmitter } from 'events'
 import type { Agent, IncomingMessage } from 'http'
 import { isIP, type LookupFunction } from 'net'
-import type { ConnectionOptions } from 'tls'
+import {
+  connect as tlsConnect,
+  type ConnectionOptions,
+  type TLSSocket,
+} from 'tls'
 import WebSocket from 'ws'
 import { monitorSocketRegistry, oF } from '../services/artifactAutoReact/oF.js'
 import {
@@ -285,13 +291,511 @@ export function isBlockedMonitorHostname(host: string): boolean {
     return true
   }
   const ipVer = isIP(normalized)
-  if (ipVer === 4) {
-    return normalized.startsWith('127.') || isBlockedAddress(normalized)
-  }
-  if (ipVer === 6) {
-    return normalized === '::1' || isBlockedAddress(normalized)
+  if (ipVer === 4 || ipVer === 6) {
+    return isBlockedAddress(normalized, { allowLoopback: false })
   }
   return false
+}
+
+const WS_MAGIC_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+const MAX_UPGRADE_HEADER_BYTES = 65_536
+const RESERVED_UPGRADE_HEADERS = new Set([
+  'host',
+  'upgrade',
+  'connection',
+  'sec-websocket-key',
+  'sec-websocket-version',
+  'sec-websocket-protocol',
+  'sec-websocket-extensions',
+])
+
+export type MonitorWsSocketLike = EventEmitter & {
+  readyState: number
+  send: (data: string) => void
+  terminate: () => void
+  readonly _socket?: { remoteAddress?: string }
+}
+
+function encodeMaskedClientFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length
+  let headerLen = 2
+  if (len >= 126 && len <= 0xffff) headerLen = 4
+  else if (len > 0xffff) headerLen = 10
+  const mask = randomBytes(4)
+  const out = Buffer.allocUnsafe(headerLen + 4 + len)
+  out[0] = 0x80 | (opcode & 0x0f)
+  if (len < 126) {
+    out[1] = 0x80 | len
+  } else if (len <= 0xffff) {
+    out[1] = 0x80 | 126
+    out.writeUInt16BE(len, 2)
+  } else {
+    out[1] = 0x80 | 127
+    out.writeBigUInt64BE(BigInt(len), 2)
+  }
+  mask.copy(out, headerLen)
+  const bodyOffset = headerLen + 4
+  for (let i = 0; i < len; i++) {
+    out[bodyOffset + i] = payload[i]! ^ mask[i & 3]!
+  }
+  return out
+}
+
+/**
+ * RFC 6455 WebSocket client over `node:tls.connect` pinned to a pre-validated IP.
+ *
+ * Bun's built-in `ws` shim (`BunWebSocket`) silently ignores `options.lookup`,
+ * ignores `tls.serverName` / `checkServerIdentity` on IP URLs, and exposes no
+ * `_socket`. Dialing `node:tls.connect({ host: pinned.address, servername })`
+ * guarantees zero second DNS lookup (no DNS-rebinding TOCTOU) while preserving
+ * full TLS SNI and OpenSSL certificate SAN/CN verification against the URL host.
+ */
+class PinnedTlsWebSocket extends EventEmitter implements MonitorWsSocketLike {
+  readyState: number = WebSocket.CONNECTING
+  protocol = ''
+  readonly _socket: TLSSocket
+  private readonly maxPayload: number
+  private readonly expectedAccept: string
+  private readonly requestedProtocols: string[]
+  private upgraded = false
+  private closed = false
+  private sentCloseFrame = false
+  private closeCode = 1006
+  private closeReason: Buffer = Buffer.alloc(0)
+  private rxBuf: Buffer = Buffer.alloc(0)
+  private fragOpcode: number | null = null
+  private fragChunks: Buffer[] = []
+  private fragBytes = 0
+
+  constructor(
+    url: string,
+    pinned: LookupAddress,
+    protocols: string[] | undefined,
+    opts: {
+      headers?: Record<string, string>
+      tls?: ConnectionOptions
+      maxPayload?: number
+    } = {},
+  ) {
+    super()
+    const parsed = new URL(url)
+    if (parsed.protocol !== 'wss:') {
+      throw new MonitorWsPreconditionError(
+        `PinnedTlsWebSocket requires wss: URL, got ${parsed.protocol}`,
+      )
+    }
+    if (!isIP(pinned.address)) {
+      throw new MonitorWsPreconditionError(
+        `PinnedTlsWebSocket requires a pinned IP literal, got ${pinned.address}`,
+      )
+    }
+    if (isBlockedAddress(pinned.address)) {
+      throw new MonitorWsPreconditionError(
+        `${parsed.hostname} resolves to ${pinned.address}, which is in a private, link-local, or cloud-metadata range`,
+      )
+    }
+    const host = parsed.hostname.replace(/^\[|\]$/g, '')
+    const port = parsed.port !== '' ? Number(parsed.port) : 443
+    const pathTarget = `${parsed.pathname || '/'}${parsed.search}`
+    if (/[\r\n]/.test(pathTarget) || /[\r\n]/.test(parsed.host)) {
+      throw new MonitorWsPreconditionError(
+        `invalid control characters in WebSocket target ${url}`,
+      )
+    }
+    this.maxPayload = opts.maxPayload ?? MAX_PAYLOAD
+    this.requestedProtocols = protocols ? [...protocols] : []
+    const wsKey = randomBytes(16).toString('base64')
+    this.expectedAccept = createHash('sha1')
+      .update(`${wsKey}${WS_MAGIC_GUID}`)
+      .digest('base64')
+
+    const headerLines: string[] = [
+      `GET ${pathTarget} HTTP/1.1`,
+      `Host: ${parsed.host}`,
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Key: ${wsKey}`,
+      'Sec-WebSocket-Version: 13',
+    ]
+    if (this.requestedProtocols.length > 0) {
+      headerLines.push(
+        `Sec-WebSocket-Protocol: ${this.requestedProtocols.join(', ')}`,
+      )
+    }
+    for (const [k, v] of Object.entries(opts.headers ?? {})) {
+      const lower = k.toLowerCase()
+      if (RESERVED_UPGRADE_HEADERS.has(lower)) continue
+      if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(k) || /[\r\n\0]/.test(v)) {
+        continue
+      }
+      headerLines.push(`${k}: ${v}`)
+    }
+    const upgradeRequest = `${headerLines.join('\r\n')}\r\n\r\n`
+
+    // Always bind SNI & cert verification to `host` while connecting directly
+    // to the already-validated pinned IP literal (zero DNS queries inside tlsConnect).
+    const tlsSock = tlsConnect({
+      ...(opts.tls ?? {}),
+      host: pinned.address,
+      port,
+      servername: host,
+    })
+    this._socket = tlsSock
+
+    tlsSock.once('secureConnect', () => {
+      if (this.closed || this.readyState !== WebSocket.CONNECTING) return
+      const peerAddr = tlsSock.remoteAddress
+      if (peerAddr && isBlockedAddress(peerAddr)) {
+        this.failAndTerminate(
+          new MonitorWsPreconditionError(
+            `peer address ${peerAddr} is in a private, link-local, or cloud-metadata range`,
+          ),
+        )
+        return
+      }
+      tlsSock.write(upgradeRequest)
+    })
+
+    tlsSock.on('data', (chunk: Buffer) => {
+      if (this.closed) return
+      this.rxBuf =
+        this.rxBuf.length === 0 ? chunk : Buffer.concat([this.rxBuf, chunk])
+      if (!this.upgraded) {
+        this.tryConsumeUpgradeResponse()
+      }
+      if (this.upgraded && !this.closed && this.rxBuf.length > 0) {
+        this.consumeFrames()
+      }
+    })
+
+    tlsSock.on('error', (err: Error) => {
+      if (this.closed) return
+      this.emitErrorSafe(err)
+      this.finishClose(1006, Buffer.alloc(0))
+    })
+
+    tlsSock.on('close', () => {
+      this.finishClose(this.closeCode, this.closeReason)
+    })
+  }
+
+  private emitErrorSafe(err: Error): void {
+    if (this.listenerCount('error') > 0) {
+      this.emit('error', err)
+    }
+  }
+
+  private failAndTerminate(err: Error, closeCode?: number): void {
+    if (this.closed) return
+    if (closeCode !== undefined && this.upgraded && !this.sentCloseFrame) {
+      this.sendCloseFrame(closeCode)
+    }
+    this.emitErrorSafe(err)
+    this.terminate()
+  }
+
+  private sendCloseFrame(code?: number): void {
+    if (this.sentCloseFrame || this._socket.destroyed) return
+    this.sentCloseFrame = true
+    const payload = code !== undefined ? Buffer.allocUnsafe(2) : Buffer.alloc(0)
+    if (code !== undefined) payload.writeUInt16BE(code, 0)
+    try {
+      this._socket.write(encodeMaskedClientFrame(0x8, payload))
+    } catch {
+      // ignore write error on closing socket
+    }
+  }
+
+  private finishClose(code: number, reason: Buffer): void {
+    if (this.closed) return
+    this.closed = true
+    this.readyState = WebSocket.CLOSED
+    this.rxBuf = Buffer.alloc(0)
+    this.fragChunks = []
+    this.fragOpcode = null
+    this.fragBytes = 0
+    if (!this._socket.destroyed) {
+      this._socket.destroy()
+    }
+    this.emit('close', code, reason)
+  }
+
+  private tryConsumeUpgradeResponse(): void {
+    const headerEnd = this.rxBuf.indexOf('\r\n\r\n')
+    if (headerEnd === -1) {
+      if (this.rxBuf.length > MAX_UPGRADE_HEADER_BYTES) {
+        this.failAndTerminate(
+          new Error('WebSocket upgrade response headers exceeded limit'),
+        )
+      }
+      return
+    }
+    const headerText = this.rxBuf.subarray(0, headerEnd).toString('latin1')
+    this.rxBuf = this.rxBuf.subarray(headerEnd + 4)
+    const lines = headerText.split('\r\n')
+    const statusLine = lines[0] ?? ''
+    const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})(?:\s|$)/i.exec(statusLine)
+    if (!statusMatch) {
+      this.failAndTerminate(
+        new Error(`Malformed HTTP upgrade status line: ${statusLine}`),
+      )
+      return
+    }
+    const statusCode = Number(statusMatch[1])
+    const headers: Record<string, string> = {}
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i]!
+      const colon = line.indexOf(':')
+      if (colon <= 0) continue
+      const key = line.slice(0, colon).trim().toLowerCase()
+      const val = line.slice(colon + 1).trim()
+      headers[key] =
+        headers[key] !== undefined ? `${headers[key]}, ${val}` : val
+    }
+
+    if (statusCode !== 101) {
+      const fakeRes = {
+        statusCode,
+        headers,
+        resume: () => {},
+      } as unknown as IncomingMessage
+      if (this.listenerCount('unexpected-response') > 0) {
+        this.emit('unexpected-response', null, fakeRes)
+      } else {
+        this.emitErrorSafe(
+          new Error(`Unexpected server response: ${statusCode}`),
+        )
+      }
+      this.terminate()
+      return
+    }
+
+    const upgrade = (headers.upgrade ?? '').toLowerCase()
+    const connTokens = (headers.connection ?? '')
+      .toLowerCase()
+      .split(',')
+      .map(s => s.trim())
+    const accept = headers['sec-websocket-accept'] ?? ''
+    if (
+      upgrade !== 'websocket' ||
+      !connTokens.includes('upgrade') ||
+      accept !== this.expectedAccept
+    ) {
+      this.failAndTerminate(
+        new Error('Invalid WebSocket 101 upgrade handshake headers'),
+      )
+      return
+    }
+    const serverProto = headers['sec-websocket-protocol']
+    if (serverProto !== undefined) {
+      if (
+        this.requestedProtocols.length === 0 ||
+        !this.requestedProtocols.includes(serverProto)
+      ) {
+        this.failAndTerminate(
+          new Error(
+            `Server sent unrequested WebSocket subprotocol: ${serverProto}`,
+          ),
+        )
+        return
+      }
+      this.protocol = serverProto
+    }
+
+    this.upgraded = true
+    this.readyState = WebSocket.OPEN
+    this.emit('open')
+  }
+
+  private consumeFrames(): void {
+    while (!this.closed && this.rxBuf.length >= 2) {
+      const b0 = this.rxBuf[0]!
+      const b1 = this.rxBuf[1]!
+      const fin = (b0 & 0x80) !== 0
+      const rsv = b0 & 0x70
+      const opcode = b0 & 0x0f
+      const masked = (b1 & 0x80) !== 0
+      const len7 = b1 & 0x7f
+
+      if (rsv !== 0 || masked) {
+        this.failAndTerminate(
+          new Error('Invalid WebSocket frame flags from server'),
+          1002,
+        )
+        return
+      }
+
+      const isControl = opcode >= 0x8
+      if (isControl) {
+        if (
+          !fin ||
+          len7 > 125 ||
+          (opcode !== 0x8 && opcode !== 0x9 && opcode !== 0xa)
+        ) {
+          this.failAndTerminate(
+            new Error('Invalid WebSocket control frame'),
+            1002,
+          )
+          return
+        }
+      } else if (opcode !== 0x0 && opcode !== 0x1 && opcode !== 0x2) {
+        this.failAndTerminate(
+          new Error(`Unsupported WebSocket opcode: ${opcode}`),
+          1002,
+        )
+        return
+      }
+
+      let headerLen = 2
+      let payloadLen = len7
+      if (len7 === 126) {
+        if (this.rxBuf.length < 4) return
+        headerLen = 4
+        payloadLen = this.rxBuf.readUInt16BE(2)
+      } else if (len7 === 127) {
+        if (this.rxBuf.length < 10) return
+        headerLen = 10
+        const hi = this.rxBuf.readUInt32BE(2)
+        const lo = this.rxBuf.readUInt32BE(6)
+        if ((hi & 0x80000000) !== 0) {
+          this.failAndTerminate(
+            new Error('Invalid 64-bit WebSocket payload length'),
+            1002,
+          )
+          return
+        }
+        payloadLen = hi * 0x100000000 + lo
+        if (!Number.isSafeInteger(payloadLen)) {
+          this.failAndTerminate(
+            new RangeError('Max payload size exceeded'),
+            1009,
+          )
+          return
+        }
+      }
+
+      if (!isControl) {
+        const totalSize = (opcode === 0x0 ? this.fragBytes : 0) + payloadLen
+        if (totalSize > this.maxPayload) {
+          this.failAndTerminate(
+            new RangeError(
+              `Max payload size exceeded (${totalSize} > ${this.maxPayload})`,
+            ),
+            1009,
+          )
+          return
+        }
+      }
+
+      if (this.rxBuf.length < headerLen + payloadLen) return
+
+      const payload = Buffer.from(
+        this.rxBuf.subarray(headerLen, headerLen + payloadLen),
+      )
+      this.rxBuf = this.rxBuf.subarray(headerLen + payloadLen)
+
+      if (opcode === 0x8) {
+        let code = 1005
+        let reason: Buffer = Buffer.alloc(0)
+        if (payload.length === 1) {
+          code = 1002
+        } else if (payload.length >= 2) {
+          code = payload.readUInt16BE(0)
+          reason = payload.subarray(2)
+        }
+        this.closeCode = code
+        this.closeReason = reason
+        if (!this.sentCloseFrame) {
+          this.sendCloseFrame(code === 1005 ? undefined : code)
+        }
+        this.readyState = WebSocket.CLOSING
+        this._socket.end()
+        this.finishClose(code, reason)
+        return
+      }
+      if (opcode === 0x9) {
+        this.emit('ping', payload)
+        if (this.readyState === WebSocket.OPEN && !this._socket.destroyed) {
+          try {
+            this._socket.write(encodeMaskedClientFrame(0xa, payload))
+          } catch {
+            // ignore write error
+          }
+        }
+        continue
+      }
+      if (opcode === 0xa) {
+        this.emit('pong', payload)
+        continue
+      }
+
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (this.fragOpcode !== null) {
+          this.failAndTerminate(
+            new Error(
+              'Received new data frame before fragmented message ended',
+            ),
+            1002,
+          )
+          return
+        }
+        if (fin) {
+          this.emit('message', payload, opcode === 0x2)
+        } else {
+          this.fragOpcode = opcode
+          this.fragChunks = [payload]
+          this.fragBytes = payload.length
+        }
+        continue
+      }
+
+      // Continuation frame (0x0)
+      if (this.fragOpcode === null) {
+        this.failAndTerminate(
+          new Error('Unexpected WebSocket continuation frame'),
+          1002,
+        )
+        return
+      }
+      this.fragChunks.push(payload)
+      this.fragBytes += payload.length
+      if (fin) {
+        const full = Buffer.concat(this.fragChunks, this.fragBytes)
+        const isBinary = this.fragOpcode === 0x2
+        this.fragOpcode = null
+        this.fragChunks = []
+        this.fragBytes = 0
+        this.emit('message', full, isBinary)
+      }
+    }
+  }
+
+  send(data: string): void {
+    if (this.readyState !== WebSocket.OPEN || this._socket.destroyed) {
+      throw new Error('WebSocket is not open')
+    }
+    this._socket.write(encodeMaskedClientFrame(0x1, Buffer.from(data, 'utf8')))
+  }
+
+  terminate(): void {
+    if (!this._socket.destroyed) {
+      this._socket.destroy()
+    }
+    this.finishClose(this.closeCode, this.closeReason)
+  }
+}
+
+export function createPinnedTlsWebSocket(
+  url: string,
+  pinned: LookupAddress,
+  protocols?: string[],
+  opts?: {
+    headers?: Record<string, string>
+    tls?: ConnectionOptions
+    maxPayload?: number
+  },
+): MonitorWsSocketLike {
+  return new PinnedTlsWebSocket(url, pinned, protocols, opts)
 }
 
 /**
@@ -359,6 +863,7 @@ export async function resolveMonitorWsUrl(
   headers?: Record<string, string>
   tls?: ConnectionOptions
   lookup?: LookupFunction
+  pinnedAddress?: LookupAddress
 }> {
   let parsed: URL
   try {
@@ -415,11 +920,13 @@ export async function resolveMonitorWsUrl(
   const v4 = records.find(r => r.family === 4) ?? records[0]!
   if (parsed.protocol === 'wss:') {
     // Keep original URL so TLS SNI and certificate hostname verification use
-    // the real hostname, while pinning DNS resolution via custom `lookup` to
-    // prevent DNS-rebinding TOCTOU past `isBlockedAddress`.
+    // the real hostname, while pinning DNS resolution via `pinnedAddress` (used
+    // by `PinnedTlsWebSocket` on Bun where `BunWebSocket` ignores `lookup`) and
+    // custom `lookup` (used by Node `ws`) to prevent DNS-rebinding TOCTOU.
     return {
       url,
       lookup: createPinnedMonitorLookup(host, v4),
+      pinnedAddress: { address: v4.address, family: v4.family },
       ...(opts.tls !== undefined ? { tls: opts.tls } : {}),
     }
   }
@@ -481,7 +988,7 @@ export async function spawnMonitorWebSocket(
   const taskId = input.reuseTaskId ?? generateTaskId('monitor_ws')
   const startedAt = Date.now()
   const taskRef: { id?: string } = { id: taskId }
-  let socket: WebSocket | undefined
+  let socket: MonitorWsSocketLike | undefined
   let closeHandle: (() => void) | undefined
   const pump = createMonitorStreamPump({
     description: input.description,
@@ -586,20 +1093,37 @@ export async function spawnMonitorWebSocket(
   })
 
   try {
-    socket = new WebSocket(resolved.url, input.protocols, {
-      ...(typeof Bun !== 'undefined'
-        ? proxyUrl
-          ? { proxy: proxyUrl }
-          : {}
-        : agent !== undefined
-          ? { agent }
-          : {}),
-      ...(resolved.lookup ? { lookup: resolved.lookup } : {}),
-      ...resolved.tls,
-      ...(resolved.tls ? { tls: resolved.tls } : {}),
-      headers: { ...extraHeaders, ...(resolved.headers ?? {}) },
-      maxPayload: MAX_PAYLOAD,
-    })
+    if (
+      typeof Bun !== 'undefined' &&
+      !proxyUrl &&
+      resolved.pinnedAddress !== undefined
+    ) {
+      socket = createPinnedTlsWebSocket(
+        resolved.url,
+        resolved.pinnedAddress,
+        input.protocols,
+        {
+          headers: { ...extraHeaders, ...(resolved.headers ?? {}) },
+          tls: resolved.tls,
+          maxPayload: MAX_PAYLOAD,
+        },
+      )
+    } else {
+      socket = new WebSocket(resolved.url, input.protocols, {
+        ...(typeof Bun !== 'undefined'
+          ? proxyUrl
+            ? { proxy: proxyUrl }
+            : {}
+          : agent !== undefined
+            ? { agent }
+            : {}),
+        ...(resolved.lookup ? { lookup: resolved.lookup } : {}),
+        ...resolved.tls,
+        ...(resolved.tls ? { tls: resolved.tls } : {}),
+        headers: { ...extraHeaders, ...(resolved.headers ?? {}) },
+        maxPayload: MAX_PAYLOAD,
+      }) as unknown as MonitorWsSocketLike
+    }
   } catch (error) {
     if (timeoutId) clearTimeout(timeoutId)
     unregisterCleanup()
@@ -745,7 +1269,7 @@ export async function spawnMonitorWebSocket(
     })
   })
 
-  sock.on('message', (data, isBinary) => {
+  sock.on('message', (data: WebSocket.RawData, isBinary: boolean) => {
     inSession(() => {
       if (!stillRunning()) return
       lastActivity = Date.now()
@@ -788,36 +1312,39 @@ export async function spawnMonitorWebSocket(
 
   // densable vIt @194298050 — register unconditionally (on Bun Windows 101 may
   // fire here too; `if (g === 101) return` ignores a working upgrade).
-  sock.on('unexpected-response', (_req, res: IncomingMessage | undefined) => {
-    inSession(() => {
-      const g = res?.statusCode ?? 0
-      if (g === 101) return
-      const headers = res?.headers ?? {}
-      const cf = headers['cf-mitigated'] !== undefined
-      upgradeReject = upgradeRejectCode(g, cf)
-      logForDebugging(
-        `[callWs] upgrade rejected: status=${g} cf-mitigated=${String(headers['cf-mitigated'])} cf-ray=${String(headers['cf-ray'])}`,
-      )
-      res?.resume?.()
-      if (!input.quietLifecycle && stillRunning()) {
-        notifyMonitorStreamEvent(
-          input.description,
-          `[WebSocket upgrade rejected: HTTP ${g}]`,
-          taskId,
-          {
-            isHousekeeping: true,
-            agentId: input.agentId,
-            turnAttribution: 'none',
-          },
+  sock.on(
+    'unexpected-response',
+    (_req: unknown, res: IncomingMessage | undefined) => {
+      inSession(() => {
+        const g = res?.statusCode ?? 0
+        if (g === 101) return
+        const headers = res?.headers ?? {}
+        const cf = headers['cf-mitigated'] !== undefined
+        upgradeReject = upgradeRejectCode(g, cf)
+        logForDebugging(
+          `[callWs] upgrade rejected: status=${g} cf-mitigated=${String(headers['cf-mitigated'])} cf-ray=${String(headers['cf-ray'])}`,
         )
-      }
-      try {
-        sock.terminate()
-      } catch {
-        // ignore
-      }
-    })
-  })
+        res?.resume?.()
+        if (!input.quietLifecycle && stillRunning()) {
+          notifyMonitorStreamEvent(
+            input.description,
+            `[WebSocket upgrade rejected: HTTP ${g}]`,
+            taskId,
+            {
+              isHousekeeping: true,
+              agentId: input.agentId,
+              turnAttribution: 'none',
+            },
+          )
+        }
+        try {
+          sock.terminate()
+        } catch {
+          // ignore
+        }
+      })
+    },
+  )
 
   sock.on('error', (err: Error) => {
     inSession(() => {

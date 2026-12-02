@@ -15,6 +15,8 @@ import {
   fstatSync,
   openSync,
   readSync,
+  renameSync,
+  statSync,
   writeSync,
 } from 'fs'
 import {
@@ -129,6 +131,67 @@ export async function writeFileAtomicDurably(
     await fsRename(tmpPath, fullPath)
     renamed = true
     await fsyncDirBestEffort(fullPath)
+  } finally {
+    if (handle !== undefined) {
+      await handle.close().catch(() => {})
+    }
+    if (!renamed) {
+      await unlink(tmpPath).catch(() => {})
+    }
+  }
+}
+
+/**
+ * Atomic durable rewrite guarded by a same-tick synchronous `statSync` check
+ * right before `renameSync` (matching `compactTranscriptFileAtomic`). Returns
+ * `false` without replacing `fullPath` when a concurrent synchronous write
+ * (`appendEntryToFile`) modified `fullPath` between read and rename.
+ */
+export async function writeFileAtomicDurablyIfUnchanged(
+  fullPath: string,
+  content: string | Buffer | Uint8Array,
+  beforeStat: { ino: number | bigint; size: number; mtimeMs: number },
+  mode = 0o600,
+): Promise<boolean> {
+  if (isDisklessActive()) {
+    logDisklessWriteSkipped(
+      'sessionStorage:writeFileAtomicDurablyIfUnchanged',
+      fullPath,
+    )
+    return true
+  }
+  const tmpPath = `${fullPath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
+  let handle: Awaited<ReturnType<typeof fsOpen>> | undefined
+  let renamed = false
+  try {
+    handle = await fsOpen(tmpPath, 'wx', mode)
+    if (typeof content === 'string') {
+      await handle.writeFile(content, 'utf8')
+    } else {
+      await handle.writeFile(content)
+    }
+    try {
+      await handle.sync()
+    } catch {
+      // Some FUSE/virtual filesystems reject fsync on regular files
+    }
+    await handle.close()
+    handle = undefined
+    // Same-tick synchronous stat + rename prevents any concurrent synchronous
+    // appendEntryToFile (saveCustomTitle/saveTag/reAppendSessionMetadata) from
+    // interleaving between verification and replacement.
+    const finalStat = statSync(fullPath)
+    if (
+      finalStat.ino !== beforeStat.ino ||
+      finalStat.size !== beforeStat.size ||
+      finalStat.mtimeMs !== beforeStat.mtimeMs
+    ) {
+      return false
+    }
+    renameSync(tmpPath, fullPath)
+    renamed = true
+    await fsyncDirBestEffort(fullPath)
+    return true
   } finally {
     if (handle !== undefined) {
       await handle.close().catch(() => {})

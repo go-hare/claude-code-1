@@ -39,6 +39,7 @@ import {
   getProjectDirNameOverride,
   isSafeSessionId,
   projectDirNameOverrideCacheKey,
+  sanitizePathLegacyWyhash,
 } from './sessionStoragePortable.js'
 
 // ── isTranscriptMessage / isChainParticipant ──
@@ -106,6 +107,9 @@ export function getTranscriptPath(): string {
 }
 
 export function getTranscriptPathForSession(sessionId: string): string {
+  if (!isSafeSessionId(sessionId)) {
+    throw new Error('Invalid sessionId for transcript path')
+  }
   // When asking for the CURRENT session's transcript, honor sessionProjectDir
   // the same way getTranscriptPath() does. Without this, hooks get a
   // transcript_path computed from originalCwd while the actual file was
@@ -143,18 +147,23 @@ function getSessionPathsHostState(): SessionPathsHostState {
   return sessionPathsHostSlot.of(getBootstrapSessionHost())
 }
 
-const SAFE_AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_@-]{0,127}$/
+const SAFE_AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.@-]{0,127}$/
 const SAFE_SUBDIR_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
-const WIN_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i
+const WIN_RESERVED_SEGMENT_RE =
+  /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i
 
 /**
  * Strictly validate an agentId before interpolating it into `agent-${agentId}.jsonl`.
- * Rejects path separators (`/`, `\`), `.` / `..`, NUL, control characters, whitespace,
- * leading hyphens, Windows reserved device names, and empty/overlong strings.
+ * Allows safe internal single dots (e.g. deterministic teammate IDs like
+ * `researcher@my.project`) while rejecting path separators (`/`, `\`), leading
+ * or trailing `.`, consecutive `..`, NUL, control characters, whitespace,
+ * leading hyphens, Windows reserved device names (including stems before `.`),
+ * and empty/overlong strings.
  */
 export function isSafeAgentId(agentId: unknown): agentId is string {
   if (typeof agentId !== 'string') return false
   if (!SAFE_AGENT_ID_RE.test(agentId)) return false
+  if (agentId.endsWith('.') || agentId.includes('..')) return false
   if (WIN_RESERVED_SEGMENT_RE.test(agentId)) return false
   return true
 }
@@ -199,14 +208,7 @@ export function getAgentTranscriptPath(agentId: AgentId): string {
   // transcript is at sessionProjectDir, subagent transcripts are too.
   const projectDir = getSessionProjectDir() ?? getProjectDir(getOriginalCwd())
   const sessionId = getSessionId()
-  if (
-    !sessionId ||
-    sessionId === '.' ||
-    sessionId === '..' ||
-    sessionId.includes('/') ||
-    sessionId.includes('\\') ||
-    sessionId.includes('\0')
-  ) {
+  if (!isSafeSessionId(sessionId)) {
     throw new Error('Invalid sessionId for agent transcript path')
   }
   const subdir = getSessionPathsHostState().agentTranscriptSubdirs.get(agentId)
@@ -527,6 +529,9 @@ export async function isObserverSidecarReattachable(
 export function getMainSessionObserverPointerPath(
   sessionId: string = getSessionId(),
 ): string {
+  if (!isSafeSessionId(sessionId)) {
+    throw new Error('Invalid sessionId for observer pointer path')
+  }
   // Same projectDir resolution as getTranscriptPath / getTranscriptPathForSession.
   const projectDir =
     sessionId === getSessionId()
@@ -740,14 +745,33 @@ export async function listRemoteAgentMetadata(): Promise<
 // ── sessionIdExists / getNodeEnv ──
 export function sessionIdExists(sessionId: string): boolean {
   if (!isSafeSessionId(sessionId)) return false
-  const projectDir = getProjectDir(getOriginalCwd())
+  const cwd = getOriginalCwd()
+  const projectDir = getProjectDir(cwd)
   const sessionFile = join(projectDir, `${sessionId}.jsonl`)
   const fs = getFsImplementation()
   try {
     fs.statSync(sessionFile)
     return true
   } catch {
-    return false
+    // Also check legacy pre-upgrade Bun Wyhash sibling directory for long (>200-char)
+    // project paths when no explicit project dir name override is active.
+    if (getProjectDirNameOverride()) {
+      return false
+    }
+    const legacySlug = sanitizePathLegacyWyhash(cwd)
+    if (legacySlug === null) {
+      return false
+    }
+    const legacyDir = join(getProjectsDir(), legacySlug)
+    const legacyFile = join(legacyDir, `${sessionId}.jsonl`)
+    try {
+      const dirStat = fs.lstatSync(legacyDir)
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return false
+      const fileStat = fs.lstatSync(legacyFile)
+      return !fileStat.isSymbolicLink() && fileStat.isFile()
+    } catch {
+      return false
+    }
   }
 }
 

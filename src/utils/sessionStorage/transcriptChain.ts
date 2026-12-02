@@ -1215,6 +1215,16 @@ export class CheckpointReachTracker {
     this.postRewindRows = undefined
   }
 
+  reset(): void {
+    this.cleared = false
+    this.rewoundClear = false
+    this.checkpointLeafUuid = undefined
+    this.checkpointExplicit = false
+    this.lastPromptWasRewound = false
+    this.rewindCutUuid = undefined
+    this.postRewindRows = undefined
+  }
+
   onLastPrompt(lp: {
     leafUuid?: UUID | null
     explicit?: boolean

@@ -52,7 +52,7 @@ import {
 } from '../../utils/bashTaskDeliveryOutcomes.js';
 import type { ShellCommand } from '../../utils/ShellCommand.js';
 import {
-  appendTaskOutput,
+  appendTaskOutputTrailer,
   evictTaskOutput,
   getTaskOutputPath,
   getTaskOutputSize,
@@ -1002,7 +1002,11 @@ export async function enqueueShellNotification(
 
   // Official ADt: if(!u?.isAdopted) RW(`[exited with code ${r??"unknown"}]`)
   if (shouldAppendLocalShellExitFooter(claimedTask) && !isDisklessActive()) {
-    appendTaskOutput(taskId, formatLocalShellExitFooter(status, exitCode));
+    appendTaskOutputTrailer(
+      taskId,
+      status === 'killed' ? 'killed' : { exitCode },
+      formatLocalShellExitFooter(status, exitCode),
+    );
   }
 
   // Gold YVe has no speculation abort (K3 claimed + IPe/y/m/Di only).
@@ -1232,9 +1236,29 @@ export async function spawnShellTask(
     cancelStallWatchdog();
     disposeQuietCheckin();
     disposePressureReap();
-    disposeDeadline('killed');
+    disposeDeadline('failed');
     releaseShellKeepalive();
     unregisterCleanup();
+    try {
+      shellCommand.kill();
+      shellCommand.cleanup();
+    } catch (killErr) {
+      logError(killErr);
+    }
+    updateTaskState<LocalShellTaskState>(taskId, setAppState, task => {
+      if (task.status !== 'running') {
+        return task;
+      }
+      return {
+        ...task,
+        status: 'failed',
+        shellCommand: null,
+        unregisterCleanup: undefined,
+        cleanupTimeoutId: undefined,
+        endTime: Date.now(),
+      };
+    });
+    void evictTaskOutput(taskId);
     throw setupErr;
   }
 

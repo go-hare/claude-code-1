@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'fs'
+import { execFileSync } from 'child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'fs'
+import https from 'https'
+import { tmpdir } from 'os'
 import { join } from 'path'
+import tls from 'tls'
 import { WebSocketServer } from 'ws'
 import { monitorSocketRegistry } from '../../services/artifactAutoReact/oF.js'
 import type { AppState } from '../../state/AppState.js'
@@ -11,6 +15,9 @@ import {
   resetCommandQueue,
 } from '../../utils/messageQueueManager.js'
 import {
+  createPinnedTlsWebSocket,
+  isBlockedMonitorHostname,
+  MonitorWsPreconditionError,
   resolveMonitorWsUrl,
   spawnMonitorWebSocket,
 } from '../../utils/monitorWsSpawn.js'
@@ -22,7 +29,14 @@ import {
   killAsyncAgent,
   registerAsyncAgent,
 } from '../LocalAgentTask/LocalAgentTask.js'
-import { killTask } from '../LocalShellTask/killShellTasks.js'
+import {
+  _resetLiveShellKillStateForTesting,
+  awaitPendingShellKillBackstops,
+  killLiveShellCommands,
+  killTask,
+  registerLiveShellCommand,
+  SHELL_KILL_BACKSTOP_MS,
+} from '../LocalShellTask/killShellTasks.js'
 import {
   backgroundTask,
   spawnShellTask,
@@ -468,5 +482,323 @@ describe('D-H14 & D-M5: Shell, LocalAgent, and RemoteAgent lifecycle & pure upda
     expect(src).toContain('MAX_REMOTE_LOG_EVENTS')
     expect(src).toContain('pollTimer.unref?.()')
     expect(src).toContain('clearTimeout(pollTimer)')
+  })
+})
+
+describe('Red-Team R4-C1, R4-H4, R4-M5, R4-L2, R4-L4 regressions', () => {
+  afterEach(() => {
+    _resetLiveShellKillStateForTesting()
+  })
+
+  test('R4-C1: PinnedTlsWebSocket pins wss:// directly to IP with real SNI, cert SAN check, upgrade rejection, and zero DNS rebinding', async () => {
+    // 1. resolveMonitorWsUrl returns pinnedAddress for unproxied wss:
+    const resolved = await resolveMonitorWsUrl(
+      'wss://good.example:8443/events',
+      {},
+      (async () => [{ address: '93.184.216.34', family: 4 }]) as never,
+    )
+    expect(resolved.pinnedAddress).toEqual({
+      address: '93.184.216.34',
+      family: 4,
+    })
+
+    // 2. isBlockedMonitorHostname consistently blocks all loopback encodings
+    expect(isBlockedMonitorHostname('127.0.0.2')).toBe(true)
+    expect(isBlockedMonitorHostname('::1')).toBe(true)
+    expect(isBlockedMonitorHostname('0:0:0:0:0:0:0:1')).toBe(true)
+    expect(isBlockedMonitorHostname('::ffff:127.0.0.1')).toBe(true)
+
+    // 3. createPinnedTlsWebSocket rejects blocked metadata IP synchronously
+    expect(() =>
+      createPinnedTlsWebSocket('wss://good.example/ws', {
+        address: '169.254.169.254',
+        family: 4,
+      }),
+    ).toThrow(MonitorWsPreconditionError)
+
+    // 4. End-to-end TLS cert verification & RFC 6455 message/ping/close over pinned IP
+    const dir = mkdtempSync(join(tmpdir(), 'r4-c1-tls-'))
+    try {
+      execFileSync(
+        'openssl',
+        [
+          'req',
+          '-x509',
+          '-newkey',
+          'rsa:2048',
+          '-nodes',
+          '-keyout',
+          join(dir, 'key.pem'),
+          '-out',
+          join(dir, 'cert.pem'),
+          '-days',
+          '1',
+          '-subj',
+          '/CN=good.example',
+          '-addext',
+          'subjectAltName=DNS:good.example',
+        ],
+        { stdio: 'pipe' },
+      )
+      const key = readFileSync(join(dir, 'key.pem'))
+      const cert = readFileSync(join(dir, 'cert.pem'))
+
+      let seenHost = ''
+      let serverSawPong = false
+      const server = https.createServer({ key, cert })
+      const wss = new WebSocketServer({ server })
+      wss.on('connection', (ws, req) => {
+        seenHost = req.headers.host ?? ''
+        let gotEcho = false
+        const maybeClose = () => {
+          if (gotEcho && serverSawPong) {
+            ws.close(1000, 'bye')
+          }
+        }
+        ws.on('pong', () => {
+          serverSawPong = true
+          maybeClose()
+        })
+        ws.on('message', m => {
+          ws.send(`echo:${m.toString()}`)
+          gotEcho = true
+          maybeClose()
+        })
+        ws.ping('hb')
+      })
+      await new Promise<void>(r => server.listen(0, '127.0.0.1', r))
+      const port = (server.address() as { port: number }).port
+
+      try {
+        // 4a. Matching hostname `good.example` pinned to 127.0.0.1 succeeds without DNS
+        const received: string[] = []
+        let sawPing = false
+        let closeInfo: { code: number; reason: string } | undefined
+        await new Promise<void>((resolve, reject) => {
+          const sock = createPinnedTlsWebSocket(
+            `wss://good.example:${port}/stream`,
+            { address: '127.0.0.1', family: 4 },
+            undefined,
+            { tls: { ca: cert, rejectUnauthorized: true } },
+          )
+          sock.on('open', () => {
+            expect(sock._socket?.remoteAddress).toBe('127.0.0.1')
+            sock.send('hello-pinned')
+          })
+          sock.on('ping', () => {
+            sawPing = true
+          })
+          sock.on('message', (data: Buffer) => {
+            received.push(data.toString('utf8'))
+          })
+          sock.on('error', reject)
+          sock.on('close', (code: number, reason: Buffer) => {
+            closeInfo = { code, reason: reason.toString('utf8') }
+            resolve()
+          })
+        })
+        expect(seenHost).toBe(`good.example:${port}`)
+        expect(sawPing).toBe(true)
+        expect(serverSawPong).toBe(true)
+        expect(received).toEqual(['echo:hello-pinned'])
+        expect(closeInfo).toEqual({ code: 1000, reason: 'bye' })
+
+        // 4b. Mismatched hostname `evil.example` pinned to same IP MUST fail TLS cert SAN verification!
+        let mismatchErr: Error | undefined
+        let openedOnMismatch = false
+        await new Promise<void>(resolve => {
+          const sock = createPinnedTlsWebSocket(
+            `wss://evil.example:${port}/stream`,
+            { address: '127.0.0.1', family: 4 },
+            undefined,
+            { tls: { ca: cert, rejectUnauthorized: true } },
+          )
+          sock.on('open', () => {
+            openedOnMismatch = true
+            sock.terminate()
+          })
+          sock.on('error', (err: Error) => {
+            mismatchErr = err
+          })
+          sock.on('close', () => resolve())
+        })
+        expect(openedOnMismatch).toBe(false)
+        expect(mismatchErr).toBeDefined()
+        expect(mismatchErr!.message).toMatch(
+          /altname|does not match|certificate/i,
+        )
+
+        // 4c. Non-101 HTTP upgrade rejection emits unexpected-response with headers
+        const rejectServer = tls.createServer({ key, cert }, rawSock => {
+          rawSock.once('data', () => {
+            rawSock.end(
+              'HTTP/1.1 403 Forbidden\r\ncf-mitigated: challenge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n',
+            )
+          })
+        })
+        await new Promise<void>(r => rejectServer.listen(0, '127.0.0.1', r))
+        const rejectPort = (rejectServer.address() as { port: number }).port
+        let unexpectedStatus = 0
+        let unexpectedCf: string | undefined
+        try {
+          await new Promise<void>(resolve => {
+            const sock = createPinnedTlsWebSocket(
+              `wss://good.example:${rejectPort}/stream`,
+              { address: '127.0.0.1', family: 4 },
+              undefined,
+              { tls: { ca: cert, rejectUnauthorized: true } },
+            )
+            sock.on(
+              'unexpected-response',
+              (
+                _req: unknown,
+                res: { statusCode?: number; headers?: Record<string, string> },
+              ) => {
+                unexpectedStatus = res.statusCode ?? 0
+                unexpectedCf = res.headers?.['cf-mitigated']
+              },
+            )
+            sock.on('close', () => resolve())
+          })
+        } finally {
+          rejectServer.close()
+        }
+        expect(unexpectedStatus).toBe(403)
+        expect(unexpectedCf).toBe('challenge')
+      } finally {
+        wss.close()
+        server.close()
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('R4-H4: trackKillBackstop waits full grace period when result is undefined and only signals -pid when detached === true', async () => {
+    const killSignals: Array<{
+      pid: number
+      signal: string | number | undefined
+      at: number
+    }> = []
+    const origProcessKill = process.kill
+    ;(process as unknown as { kill: typeof process.kill }).kill = ((
+      pid: number,
+      signal?: string | number,
+    ) => {
+      killSignals.push({ pid, signal, at: Date.now() })
+      return true
+    }) as typeof process.kill
+
+    try {
+      const startedAt = Date.now()
+      const unregNonDetached = registerLiveShellCommand({
+        status: 'running',
+        pid: 888_111,
+        // detached omitted (defaults false) and result undefined!
+        kill: () => {},
+      })
+      const unregDetached = registerLiveShellCommand({
+        status: 'running',
+        pid: 888_222,
+        detached: true,
+        kill: () => {},
+      })
+
+      killLiveShellCommands()
+      // Must NOT fire SIGKILL immediately at 0ms when result is undefined!
+      await Bun.sleep(100)
+      expect(killSignals).toHaveLength(0)
+
+      await awaitPendingShellKillBackstops()
+      const elapsed = Date.now() - startedAt
+      expect(elapsed).toBeGreaterThanOrEqual(SHELL_KILL_BACKSTOP_MS - 100)
+
+      const nonDetachedCall = killSignals.find(s => Math.abs(s.pid) === 888_111)
+      expect(nonDetachedCall).toBeDefined()
+      // Non-detached child MUST receive positive pid (never -pid)
+      expect(nonDetachedCall!.pid).toBe(888_111)
+      expect(nonDetachedCall!.signal).toBe('SIGKILL')
+
+      const detachedCall = killSignals.find(s => Math.abs(s.pid) === 888_222)
+      expect(detachedCall).toBeDefined()
+      // Detached child on POSIX receives -pid process group SIGKILL
+      expect(detachedCall!.pid).toBe(
+        process.platform === 'win32' ? 888_222 : -888_222,
+      )
+      expect(detachedCall!.signal).toBe('SIGKILL')
+
+      unregNonDetached()
+      unregDetached()
+    } finally {
+      ;(process as unknown as { kill: typeof process.kill }).kill =
+        origProcessKill
+    }
+  })
+
+  test('R4-M5: spawnShellTask kills shellCommand and transitions task to failed if setup throws', async () => {
+    await runWithNewHostSession({}, async () => {
+      let app = { tasks: {} } as unknown as AppState
+      const setAppState = (updater: (prev: AppState) => AppState): void => {
+        app = updater(app)
+      }
+      let killCalls = 0
+      let cleanupCalls = 0
+      const taskId = `sh-setup-throw-${Date.now()}`
+      const fakeShell = {
+        taskOutput: {
+          taskId,
+          flush: async () => {},
+          clear: () => {},
+        },
+        background: () => {
+          throw new Error('synthetic background setup failure')
+        },
+        kill: () => {
+          killCalls++
+        },
+        cleanup: () => {
+          cleanupCalls++
+        },
+        result: new Promise(() => {}),
+      }
+
+      await expect(
+        spawnShellTask(
+          {
+            command: 'failing-setup',
+            description: 'failing-setup',
+            shellCommand: fakeShell as never,
+          },
+          {
+            getAppState: () => app,
+            setAppState,
+          } as never,
+        ),
+      ).rejects.toThrow(/synthetic background setup failure/)
+
+      expect(killCalls).toBe(1)
+      expect(cleanupCalls).toBe(1)
+      expect(app.tasks[taskId]?.status).toBe('failed')
+    })
+  })
+
+  test('R4-L2 & R4-L4: exit-footer writers use appendTaskOutputTrailer and RemoteAgentTask guards all early-return paths with raceTerminated', () => {
+    const shellSrc = readFileSync(
+      join(import.meta.dir, '../LocalShellTask/LocalShellTask.tsx'),
+      'utf8',
+    )
+    const killSrc = readFileSync(
+      join(import.meta.dir, '../LocalShellTask/killShellTasks.ts'),
+      'utf8',
+    )
+    expect(shellSrc).toContain('appendTaskOutputTrailer(')
+    expect(killSrc).toContain('appendTaskOutputTrailer(')
+
+    const remoteSrc = readFileSync(
+      join(import.meta.dir, '../RemoteAgentTask/RemoteAgentTask.tsx'),
+      'utf8',
+    )
+    const matches = remoteSrc.match(/let raceTerminated = false/g) ?? []
+    expect(matches.length).toBeGreaterThanOrEqual(4)
   })
 })

@@ -7,7 +7,7 @@
  */
 
 import type { UUID } from 'crypto'
-import type { Dirent } from 'fs'
+import { type Dirent, lstatSync } from 'fs'
 import { open as fsOpen, lstat, readdir, realpath } from 'fs/promises'
 import {
   basename,
@@ -499,6 +499,73 @@ export function sanitizePath(name: string): string {
   return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${simpleHash(name)}`
 }
 
+/**
+ * Legacy pre-upgrade Bun Wyhash directory slug for project paths exceeding
+ * `MAX_SANITIZED_LENGTH` chars. Returns `null` when the path is short (no hash
+ * suffix) or when `Bun.hash` is unavailable in the current runtime.
+ */
+export function sanitizePathLegacyWyhash(name: string): string | null {
+  const sanitized = sanitizePathRaw(name)
+  if (sanitized.length <= MAX_SANITIZED_LENGTH) {
+    return null
+  }
+  const bunHash =
+    typeof globalThis.Bun !== 'undefined' &&
+    typeof globalThis.Bun.hash === 'function'
+      ? globalThis.Bun.hash
+      : null
+  if (bunHash === null) {
+    return null
+  }
+  return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${bunHash(name).toString(36)}`
+}
+
+/**
+ * Resolve the project directory name under `projectsDir`, preserving pre-upgrade
+ * Bun Wyhash directories for long (>200-char) project paths when the new djb2
+ * directory (or `probeSubpath` inside it) does not yet exist on disk.
+ * Refuses symlinked project directories or symlinked probe targets.
+ */
+export function resolveLegacyLongProjectDirNameSync(
+  projectsDir: string,
+  projectPath: string,
+  probeSubpath?: string,
+): string {
+  const primary = sanitizePath(projectPath)
+  const legacy = sanitizePathLegacyWyhash(projectPath)
+  if (legacy === null || legacy === primary) {
+    return primary
+  }
+  const primaryDir = join(projectsDir, primary)
+  const primaryProbe = probeSubpath
+    ? join(primaryDir, probeSubpath)
+    : primaryDir
+  try {
+    const primaryStat = lstatSync(primaryProbe)
+    if (!primaryStat.isSymbolicLink()) {
+      return primary
+    }
+  } catch {
+    // primary does not exist yet — check legacy Wyhash sibling
+  }
+  const legacyDir = join(projectsDir, legacy)
+  try {
+    const legacyDirStat = lstatSync(legacyDir)
+    if (legacyDirStat.isSymbolicLink() || !legacyDirStat.isDirectory()) {
+      return primary
+    }
+    if (probeSubpath) {
+      const legacyProbeStat = lstatSync(join(legacyDir, probeSubpath))
+      if (legacyProbeStat.isSymbolicLink()) {
+        return primary
+      }
+    }
+    return legacy
+  } catch {
+    return primary
+  }
+}
+
 // ---------------------------------------------------------------------------
 // densable 2.1.239 #17 / #18 — resume slug collision + last-message mtime
 // ---------------------------------------------------------------------------
@@ -808,11 +875,19 @@ export async function dirBelongsToProject(
  * Short paths never prefix-match (would steal sibling project-foo).
  */
 export async function findProjectDirs(projectPath: string): Promise<string[]> {
+  const projectsDir = getProjectsDir()
   const exact = getProjectDir(projectPath)
   const found: string[] = []
   try {
-    await readdir(exact)
-    found.push(exact)
+    const exactStat = await lstat(exact)
+    if (
+      !exactStat.isSymbolicLink() &&
+      exactStat.isDirectory() &&
+      (await isPathWithinDir(exact, projectsDir))
+    ) {
+      await readdir(exact)
+      found.push(exact)
+    }
   } catch {
     // exact may be absent when only a hash-mismatched sibling exists
   }
@@ -822,7 +897,6 @@ export async function findProjectDirs(projectPath: string): Promise<string[]> {
     return found
   }
 
-  const projectsDir = getProjectsDir()
   const caseInsensitive = process.platform === 'win32'
   const norm = (s: string) => (caseInsensitive ? s.toLowerCase() : s)
   const prefix = norm(sanitized.slice(0, MAX_SANITIZED_LENGTH) + '-')

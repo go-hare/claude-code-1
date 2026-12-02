@@ -557,6 +557,7 @@ export async function createAgentWorktree(slug: string): Promise<{
   headCommit?: string
   gitRoot?: string
   hookBased?: boolean
+  ownerToken?: string
 }> {
   validateWorktreeSlug(slug)
 
@@ -618,7 +619,18 @@ export async function createAgentWorktree(slug: string): Promise<{
   )
 
   // densable Cjr @216895517 — agents always take the lock (kind=agent).
-  await lockClaudeWorktree(worktreePath, gitRoot, slug, 'agent')
+  let ownerToken: string | undefined
+  await lockClaudeWorktree(worktreePath, gitRoot, slug, 'agent', {
+    onAcquired: token => {
+      ownerToken = token
+    },
+  })
 
-  return { worktreePath, worktreeBranch, headCommit, gitRoot }
+  return {
+    worktreePath,
+    worktreeBranch,
+    headCommit,
+    gitRoot,
+    ...(ownerToken !== undefined ? { ownerToken } : {}),
+  }
 }

@@ -8,7 +8,7 @@
  */
 
 import type { Dirent } from 'fs'
-import { readFile, readdir, stat } from 'fs/promises'
+import { lstat, readFile, readdir, stat } from 'fs/promises'
 import { basename, join } from 'path'
 import { getWorktreePathsPortable } from './getWorktreePathsPortable.js'
 import type { LiteSessionFile } from './sessionStoragePortable.js'
@@ -215,6 +215,8 @@ export async function listCandidates(
   // break reopen / list when the real session file lives elsewhere.
   let dirents: Dirent[]
   try {
+    const dirStat = await lstat(projectDir)
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return []
     dirents = await readdir(projectDir, { withFileTypes: true })
   } catch {
     return []

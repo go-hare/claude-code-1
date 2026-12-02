@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto'
 import { constants as fsConstants, statSync } from 'fs'
 import {
   lstat,
@@ -6,6 +7,7 @@ import {
   readdir,
   readlink,
   realpath,
+  rename,
   rmdir,
   unlink,
   symlink,
@@ -108,10 +110,28 @@ export function isUnsafeSymlinkDirectoryEntry(dir: string): boolean {
   return dir.split(/[/\\]/).some(segment => DOTDOT_VARIANT_RE.test(segment))
 }
 
+function foldWorktreePath(p: string): string {
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? p.toLowerCase()
+    : p
+}
+
+function worktreePathsEqual(a: string, b: string): boolean {
+  if (a === b) {
+    return true
+  }
+  return (
+    (process.platform === 'win32' || process.platform === 'darwin') &&
+    a.toLowerCase() === b.toLowerCase()
+  )
+}
+
 function isPathEqualOrInsideRoot(candidate: string, realRoot: string): boolean {
-  if (candidate === realRoot) return true
-  const prefix = realRoot.endsWith(sep) ? realRoot : realRoot + sep
-  return candidate.startsWith(prefix)
+  const c = foldWorktreePath(candidate)
+  const r = foldWorktreePath(realRoot)
+  if (c === r) return true
+  const prefix = r.endsWith(sep) ? r : r + sep
+  return c.startsWith(prefix)
 }
 
 /**
@@ -127,7 +147,7 @@ export async function isUnsafeWorktreeWriteDestination(
 ): Promise<boolean> {
   const rel = relative(worktreePath, destPath)
   if (rel === '' || isAbsolute(rel)) return true
-  if (destPath !== join(worktreePath, rel)) return true
+  if (!worktreePathsEqual(destPath, join(worktreePath, rel))) return true
 
   const isWin = process.platform === 'win32'
   for (const seg of rel.split(sep)) {
@@ -159,7 +179,7 @@ export async function isUnsafeWorktreeWriteDestination(
         realWorktree,
         relative(worktreePath, ancestor),
       )
-      if (realAncestor !== expectedRealAncestor) {
+      if (!worktreePathsEqual(realAncestor, expectedRealAncestor)) {
         return true
       }
       break
@@ -204,7 +224,7 @@ export async function isUnsafeWorktreeWriteDestination(
     if (isWin || destStat.isFile() || destStat.isDirectory()) {
       try {
         const realDest = await realpath(destPath)
-        if (realDest !== join(realWorktree, rel)) return true
+        if (!worktreePathsEqual(realDest, join(realWorktree, rel))) return true
       } catch {
         return true
       }
@@ -378,12 +398,12 @@ export async function assertWorktreeCreatePathsNotSymlinked(
  * must still be the expected location. Catches races / residual redirects
  * after the pre-create xqi guard.
  */
-function worktreePathsEqual(a: string, b: string): boolean {
-  if (a === b) {
-    return true
-  }
-  // Windows: drive-letter / 8.3 short-name casing only.
-  return process.platform === 'win32' && a.toLowerCase() === b.toLowerCase()
+function isRelativePathInside(rel: string): boolean {
+  return (
+    Boolean(rel) &&
+    !isAbsolute(rel) &&
+    !rel.split(sep).some(seg => seg === '' || seg === '.' || seg === '..')
+  )
 }
 
 export async function assertWorktreeCreateContainment(
@@ -436,8 +456,34 @@ export async function assertWorktreeCreateContainment(
   if (repoRoot !== undefined) {
     baseDir = resolve(repoRoot)
     relFromBase = relative(baseDir, expected)
+    // If repoRoot and worktreePath differ only by a trusted ancestor alias
+    // above repoRoot (e.g. /tmp vs /private/tmp on macOS), align baseDir to the
+    // ancestor of `expected` that canonicalizes to realpath(repoRoot) so the
+    // per-component lstat check still audits every component below repoRoot.
+    if (!isRelativePathInside(relFromBase)) {
+      const realRepo = await realpath(baseDir).catch(() => null)
+      if (realRepo !== null) {
+        let candidate = dirname(expected)
+        for (;;) {
+          const candidateReal = await realpath(candidate).catch(() => null)
+          if (
+            candidateReal !== null &&
+            worktreePathsEqual(candidateReal, realRepo)
+          ) {
+            baseDir = candidate
+            relFromBase = relative(baseDir, expected)
+            break
+          }
+          const parent = dirname(candidate)
+          if (parent === candidate) break
+          candidate = parent
+        }
+      }
+    }
     const wtRelPrefix = join('.claude', 'worktrees') + sep
-    requireUnderWorktreesDir = relFromBase.startsWith(wtRelPrefix)
+    requireUnderWorktreesDir = foldWorktreePath(relFromBase).startsWith(
+      foldWorktreePath(wtRelPrefix),
+    )
   } else if (
     basename(dirname(expected)) === 'worktrees' &&
     basename(dirname(dirname(expected))) === '.claude'
@@ -450,13 +496,7 @@ export async function assertWorktreeCreateContainment(
     relFromBase = basename(expected)
   }
 
-  if (
-    !relFromBase ||
-    isAbsolute(relFromBase) ||
-    relFromBase
-      .split(sep)
-      .some(seg => seg === '' || seg === '.' || seg === '..')
-  ) {
+  if (!isRelativePathInside(relFromBase)) {
     logEvent('git_worktree_create_containment_failed', {})
     throw new Error(
       `Cannot create worktree: ${worktreePath} is not contained within allowed base directory ${baseDir}`,
@@ -618,7 +658,7 @@ async function safeCopyFileIntoWorktree(
   if (
     !srcRel ||
     isAbsolute(srcRel) ||
-    srcPath !== join(repoRoot, srcRel) ||
+    !worktreePathsEqual(srcPath, join(repoRoot, srcRel)) ||
     srcRel.split(sep).some(seg => seg === '' || seg === '.' || seg === '..')
   ) {
     return 'refused'
@@ -670,26 +710,35 @@ async function safeCopyFileIntoWorktree(
     return 'refused'
   }
 
-  // 3. Copy with O_NOFOLLOW on both ends to prevent TOCTOU symlink redirection.
+  // 3. Copy with O_NOFOLLOW on source and write to a fresh O_CREAT|O_EXCL temp
+  // file in dirname(destPath) before atomically renaming into place. This NEVER
+  // opens destPath with O_TRUNC, so pre-existing hardlinked external files
+  // (nlink > 1) are never truncated or corrupted in the kernel.
   const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0
   let srcFh: Awaited<ReturnType<typeof open>> | null = null
   let dstFh: Awaited<ReturnType<typeof open>> | null = null
+  let tmpPath: string | null = null
   try {
     srcFh = await open(srcPath, fsConstants.O_RDONLY | noFollowFlag)
     const srcFstat = await srcFh.stat()
     if (!srcFstat.isFile()) {
       return 'refused'
     }
+    const candidateTmp = join(
+      dirname(destPath),
+      `.claude-wt-copy-${process.pid}-${randomBytes(8).toString('hex')}.tmp`,
+    )
     dstFh = await open(
-      destPath,
+      candidateTmp,
       fsConstants.O_WRONLY |
         fsConstants.O_CREAT |
-        fsConstants.O_TRUNC |
+        fsConstants.O_EXCL |
         noFollowFlag,
       srcFstat.mode & 0o777,
     )
+    tmpPath = candidateTmp
     const dstFstat = await dstFh.stat()
-    if (!dstFstat.isFile() || Number(dstFstat.nlink) > 1) {
+    if (!dstFstat.isFile() || Number(dstFstat.nlink) !== 1) {
       return 'refused'
     }
     const buf = Buffer.allocUnsafe(SAFE_COPY_CHUNK_BYTES)
@@ -705,6 +754,23 @@ async function safeCopyFileIntoWorktree(
         written += res.bytesWritten
       }
     }
+    await dstFh.close()
+    dstFh = null
+
+    // Refuse if destPath was raced into a symlink or directory before rename.
+    try {
+      const destStat = await lstat(destPath)
+      if (destStat.isSymbolicLink() || destStat.isDirectory()) {
+        return 'refused'
+      }
+    } catch (err) {
+      if (!isENOENT(err)) {
+        return 'refused'
+      }
+    }
+
+    await rename(tmpPath, destPath)
+    tmpPath = null
     return 'copied'
   } catch (err) {
     if (isENOENT(err)) return 'enoent'
@@ -714,6 +780,9 @@ async function safeCopyFileIntoWorktree(
   } finally {
     await dstFh?.close().catch(() => {})
     await srcFh?.close().catch(() => {})
+    if (tmpPath !== null) {
+      await unlink(tmpPath).catch(() => {})
+    }
   }
 }
 

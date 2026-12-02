@@ -13,9 +13,11 @@ import {
 } from 'fs'
 import { tmpdir } from 'os'
 import { dirname, join } from 'path'
+import { clearAutoMemPathCache, getAutoMemPath } from '../../memdir/paths.js'
 import {
   getOriginalCwd,
   setOriginalCwd,
+  setProjectRoot,
   switchSession,
 } from '../../bootstrap/state.js'
 import { asAgentId, asSessionId } from '../../types/ids.js'
@@ -27,14 +29,18 @@ import {
   listSessionsImpl,
 } from '../listSessionsImpl.js'
 import {
+  clearAgentTranscriptSubdir,
   getAgentTranscriptPath,
+  getMainSessionObserverPointerPath,
   isSafeAgentId,
+  sessionIdExists,
   setAgentTranscriptSubdir,
 } from '../sessionPaths.js'
 import { createSessionHost } from '../sessionHost.js'
 import { createRootSession, runWithSession } from '../sessionRoot.js'
 import {
   canonicalizePath,
+  findProjectDirs,
   getProjectDir,
   getProjectsDir,
   isSafeSessionId,
@@ -42,14 +48,19 @@ import {
   readTranscriptForLoad,
   resolveSessionFilePath,
   sanitizePath,
+  sanitizePathLegacyWyhash,
   sanitizePathRaw,
 } from '../sessionStoragePortable.js'
 import {
   applySnipRemovals,
   buildConversationChain,
+  CheckpointReachTracker,
   hasLeafCheckpointInTranscriptFile,
 } from '../sessionStorage/transcriptChain.js'
-import { iterateTranscriptFileLines } from '../sessionStorage/fsHelpers.js'
+import {
+  appendEntryToFile,
+  iterateTranscriptFileLines,
+} from '../sessionStorage/fsHelpers.js'
 import {
   getActiveProjectSessionFile,
   isNotChainParent,
@@ -238,6 +249,7 @@ describe('Auditor D — C2: remote agentId validation and subagent path containm
     expect(isSafeAgentId('sub-1')).toBe(true)
     expect(isSafeAgentId('a1234567890abcdef')).toBe(true)
     expect(isSafeAgentId('worker@my-team')).toBe(true)
+    expect(isSafeAgentId('researcher@my.project')).toBe(true)
 
     for (const bad of [
       '',
@@ -248,9 +260,13 @@ describe('Auditor D — C2: remote agentId validation and subagent path containm
       'a/b',
       'a\\b',
       'bad\0id',
-      'foo.bar',
+      '.leading-dot',
+      'trailing-dot.',
+      'foo..bar',
       '-flag',
       'CON',
+      'CON.txt',
+      'nul.1',
     ]) {
       expect(isSafeAgentId(bad)).toBe(false)
       expect(() => getAgentTranscriptPath(asAgentId(bad))).toThrow()
@@ -1625,5 +1641,425 @@ describe('Auditor D — M3 & L1: diskless guards, atomic sidecars, sync flush, q
     )
     expect(markedA).toEqual(['/host-a/session.jsonl'])
     expect(markedB).toEqual([])
+  })
+})
+
+describe('Red-Team R4-H3, R4-M1..M4, R4-M6, R4-L3, R4-L5a regressions', () => {
+  test('R4-H3: legacy Bun Wyhash long-path auto-memory dir and sessionIdExists are preserved without orphaning', async () => {
+    const root = makeTempDir('r4-h3-wyhash-')
+    const configDir = join(root, 'config')
+    const longProject = join(
+      root,
+      'x'.repeat(70),
+      'y'.repeat(70),
+      'z'.repeat(70),
+      'repo',
+    )
+    mkdirSync(configDir, { recursive: true })
+    mkdirSync(longProject, { recursive: true })
+    process.env.CLAUDE_CONFIG_DIR = configDir
+
+    const legacySlug = sanitizePathLegacyWyhash(longProject)
+    const primarySlug = sanitizePath(longProject)
+    expect(legacySlug).not.toBeNull()
+    expect(legacySlug).not.toBe(primarySlug)
+
+    const projectsDir = join(configDir, 'projects')
+    const legacyProjectDir = join(projectsDir, legacySlug!)
+    const legacyMemDir = join(legacyProjectDir, 'memory')
+    mkdirSync(legacyMemDir, { recursive: true })
+    writeFileSync(join(legacyMemDir, 'MEMORY.md'), '# Pre-upgrade memory\n')
+    const sid = randomUUID()
+    writeFileSync(
+      join(legacyProjectDir, `${sid}.jsonl`),
+      '{"type":"user"}\n',
+      'utf8',
+    )
+
+    const host = createSessionHost()
+    const session = createRootSession({
+      host,
+      id: sid,
+      project: {
+        originalCwd: longProject,
+        projectRoot: longProject,
+        cwd: longProject,
+      },
+    })
+    runWithSession(session, () => {
+      setOriginalCwd(longProject)
+      setProjectRoot(longProject)
+      clearAutoMemPathCache()
+
+      // 1. Pre-upgrade legacy Wyhash memory dir is discovered when primary djb2 dir does not exist
+      const resolvedMem = getAutoMemPath()
+      expect(resolvedMem).toContain(legacySlug!)
+      expect(existsSync(join(resolvedMem, 'MEMORY.md'))).toBe(true)
+
+      // 2. sessionIdExists finds pre-upgrade Wyhash session
+      expect(sessionIdExists(sid)).toBe(true)
+      expect(sessionIdExists(randomUUID())).toBe(false)
+
+      // 3. Once primary djb2 memory dir exists, primary wins
+      const primaryMemDir = join(projectsDir, primarySlug, 'memory')
+      mkdirSync(primaryMemDir, { recursive: true })
+      clearAutoMemPathCache()
+      expect(getAutoMemPath()).toContain(primarySlug)
+    })
+  })
+
+  test('R4-M1: CheckpointReachTracker.reset() clears all state and resetForLowMemoryStreamFallback clears checkpoint + metadata maps', () => {
+    const tracker = new CheckpointReachTracker()
+    const u1 = randomUUID() as UUID
+    const u2 = randomUUID() as UUID
+    tracker.onLastPrompt({
+      leafUuid: u1,
+      explicit: true,
+      rewound: true,
+      cutUuid: u2,
+    })
+    expect(tracker.checkpointLeafUuid).toBe(u1)
+    expect(tracker.lastPromptWasRewound).toBe(true)
+    expect(tracker.rewindCutUuid).toBe(u2)
+    expect(tracker.postRewindRows).toBeDefined()
+
+    tracker.reset()
+    expect(tracker.cleared).toBe(false)
+    expect(tracker.rewoundClear).toBe(false)
+    expect(tracker.checkpointLeafUuid).toBeUndefined()
+    expect(tracker.checkpointExplicit).toBe(false)
+    expect(tracker.lastPromptWasRewound).toBe(false)
+    expect(tracker.rewindCutUuid).toBeUndefined()
+    expect(tracker.postRewindRows).toBeUndefined()
+
+    const loaderSrc = readFileSync(
+      join(import.meta.dir, '../sessionStorage/transcriptLoader.ts'),
+      'utf8',
+    )
+    const resetIdx = loaderSrc.indexOf('const resetForLowMemoryStreamFallback')
+    expect(resetIdx).toBeGreaterThan(-1)
+    const body = loaderSrc.slice(resetIdx, resetIdx + 1600)
+    expect(body).toContain('checkpoint.reset()')
+    expect(body).toContain('goals.clear()')
+    expect(body).toContain('historySuppressed.clear()')
+    expect(body).toContain('bridgeSessionIds.clear()')
+  })
+
+  test('R4-M2: planResumeHeadForTranscript ignores quoted metadata markers in message bodies and accepts reordered top-level metadata', async () => {
+    const root = makeTempDir('r4-m2-meta-')
+    const file = join(root, `${randomUUID()}.jsonl`)
+    const sid = randomUUID()
+
+    // User messages quoting `"type":"mode"` and `"type":"custom-title"` inside content
+    const noisyRows = Array.from({ length: 12 }, (_, i) =>
+      JSON.stringify({
+        parentUuid: null,
+        isSidechain: false,
+        type: 'user',
+        uuid: randomUUID(),
+        sessionId: sid,
+        timestamp: `2026-01-01T00:00:${String(i).padStart(2, '0')}.000Z`,
+        message: {
+          role: 'user',
+          content: `Discussing {"type":"mode","mode":"fake"} and {"type":"custom-title","customTitle":"fake"} ${'x'.repeat(200_000)}`,
+        },
+      }),
+    )
+    // Two genuine metadata rows: one anchored, one with reordered keys
+    const genuine1 = JSON.stringify({
+      type: 'custom-title',
+      customTitle: 'Real Title',
+      sessionId: sid,
+    })
+    const genuine2 = JSON.stringify({
+      sessionId: sid,
+      type: 'mode',
+      mode: 'plan',
+    })
+    const prefix = `${[...noisyRows, genuine1, genuine2].join('\n')}\n`
+    const boundaryOffset = Buffer.byteLength(prefix, 'utf8')
+    const cbLine = JSON.stringify({
+      parentUuid: null,
+      isSidechain: false,
+      type: 'system',
+      subtype: 'compact_boundary',
+      uuid: randomUUID(),
+      sessionId: sid,
+      timestamp: '2026-01-01T01:00:00.000Z',
+      content: 'Compacted',
+    })
+    writeFileSync(file, `${prefix}${cbLine}\n`, 'utf8')
+
+    const planned = await planResumeHeadForTranscript(
+      file,
+      statSync(file).size,
+      boundaryOffset,
+      { ignoreMinGain: true },
+    )
+    expect(planned).not.toBeNull()
+    // ONLY the 2 genuine metadata rows are indexed (NOT the 12 noisy user messages!)
+    expect(planned!.rowOffsets.length).toBe(2)
+    expect(planned!.rowLengths.length).toBe(2)
+  })
+
+  test('R4-M3: getTranscriptPathForSession, getMainSessionObserverPointerPath, and getAgentTranscriptPath enforce isSafeSessionId', () => {
+    for (const badSid of ['../evil', 'a/b', 'bad.dot', 'CON', '']) {
+      expect(() => getTranscriptPathForSession(badSid)).toThrow(
+        /Invalid sessionId/,
+      )
+      expect(() => getMainSessionObserverPointerPath(badSid)).toThrow(
+        /Invalid sessionId/,
+      )
+    }
+    expect(isSafeAgentId('researcher@my.project')).toBe(true)
+    const p = getAgentTranscriptPath(asAgentId('researcher@my.project'))
+    expect(p.endsWith('agent-researcher@my.project.jsonl')).toBe(true)
+  })
+
+  test('R4-M4: hydrateFromCCRv2InternalEvents refuses symlinked intermediate subagent subdir BEFORE mkdir and refuses symlinked foreground sessionFile', async () => {
+    if (process.platform === 'win32') return
+    const root = makeTempDir('r4-m4-hydrate-')
+    const configDir = join(root, 'config')
+    const workDir = join(root, 'work')
+    const outsideDir = join(root, 'outside')
+    mkdirSync(configDir, { recursive: true })
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+    process.env.CLAUDE_CONFIG_DIR = configDir
+
+    // 1. Multi-level subdir a/b/c where subagents/a is symlink to outsideDir
+    const sid1 = randomUUID()
+    const host1 = createSessionHost()
+    const sess1 = createRootSession({
+      host: host1,
+      id: sid1,
+      project: { originalCwd: workDir, projectRoot: workDir, cwd: workDir },
+    })
+    await runWithSession(sess1, async () => {
+      const projDir = getProjectDir(workDir)
+      const subagentsRoot = join(projDir, sid1, 'subagents')
+      mkdirSync(subagentsRoot, { recursive: true })
+      symlinkSync(outsideDir, join(subagentsRoot, 'a'))
+      setAgentTranscriptSubdir('deep-agent', 'a/b/c')
+      try {
+        setInternalEventReader(
+          async () => ({
+            events: [
+              {
+                payload: {
+                  type: 'user',
+                  uuid: randomUUID(),
+                  sessionId: sid1,
+                  message: { role: 'user', content: 'fg' },
+                },
+              },
+            ],
+          }),
+          async () => ({
+            events: [
+              {
+                session_agent_id: 'deep-agent',
+                payload: {
+                  type: 'user',
+                  uuid: randomUUID(),
+                  sessionId: sid1,
+                  message: { role: 'user', content: 'sub' },
+                },
+              },
+            ],
+          }),
+        )
+        await hydrateFromCCRv2InternalEvents(sid1, null, false, false)
+        // MUST NOT have created b/c inside outsideDir!
+        expect(existsSync(join(outsideDir, 'b'))).toBe(false)
+      } finally {
+        clearAgentTranscriptSubdir('deep-agent')
+      }
+    })
+
+    // 2. Foreground sessionFile symlink to outside victim is refused before writing
+    const sid2 = randomUUID()
+    const victimFg = join(outsideDir, 'fg-victim.jsonl')
+    writeFileSync(victimFg, 'DO_NOT_OVERWRITE\n', 'utf8')
+    const host2 = createSessionHost()
+    const sess2 = createRootSession({
+      host: host2,
+      id: sid2,
+      project: { originalCwd: workDir, projectRoot: workDir, cwd: workDir },
+    })
+    await runWithSession(sess2, async () => {
+      const projDir = getProjectDir(workDir)
+      mkdirSync(projDir, { recursive: true })
+      symlinkSync(victimFg, join(projDir, `${sid2}.jsonl`))
+      setInternalEventReader(
+        async () => ({
+          events: [
+            {
+              payload: {
+                type: 'user',
+                uuid: randomUUID(),
+                sessionId: sid2,
+                message: { role: 'user', content: 'overwrite attempt' },
+              },
+            },
+          ],
+        }),
+        async () => ({ events: [] }),
+      )
+      const ok = await hydrateFromCCRv2InternalEvents(sid2, null, false, false)
+      expect(ok).toBe(false)
+      expect(readFileSync(victimFg, 'utf8')).toBe('DO_NOT_OVERWRITE\n')
+    })
+  })
+
+  test('R4-M6: walkChainBeforeParse resets pre-compaction checkpointCleared when compact_boundary has type first', async () => {
+    const root = makeTempDir('r4-m6-cb-')
+    const file = join(root, `${randomUUID()}.jsonl`)
+    const sid = randomUUID()
+    const cbUuid = randomUUID() as UUID
+    const postUuid = randomUUID() as UUID
+
+    // Make file > 512KB so walkChainBeforeParse pre-filter triggers, with an
+    // explicit clear checkpoint BEFORE a compact_boundary whose first key is "type"
+    const bigPre = JSON.stringify({
+      parentUuid: null,
+      isSidechain: false,
+      type: 'user',
+      uuid: randomUUID(),
+      sessionId: sid,
+      timestamp: '2026-01-01T00:00:00.000Z',
+      message: { role: 'user', content: 'a'.repeat(600_000) },
+    })
+    const clearCheckpoint = JSON.stringify({
+      type: 'last-prompt',
+      leafUuid: null,
+      explicit: true,
+      sessionId: sid,
+    })
+    // First key is "type", NOT "parentUuid"!
+    const compactBoundaryTypeFirst = JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      parentUuid: null,
+      isSidechain: false,
+      uuid: cbUuid,
+      sessionId: sid,
+      timestamp: '2026-01-01T01:00:00.000Z',
+      content: 'Compacted',
+    })
+    const postMsg = JSON.stringify({
+      parentUuid: cbUuid,
+      isSidechain: false,
+      type: 'user',
+      uuid: postUuid,
+      sessionId: sid,
+      timestamp: '2026-01-01T01:00:01.000Z',
+      message: { role: 'user', content: 'post-compact survivor' },
+    })
+    writeFileSync(
+      file,
+      `${[bigPre, clearCheckpoint, compactBoundaryTypeFirst, postMsg].join('\n')}\n`,
+      'utf8',
+    )
+
+    const loaded = await loadTranscriptFile(file)
+    expect(loaded.messages.has(postUuid)).toBe(true)
+    expect(loaded.leafUuids.has(postUuid)).toBe(true)
+  })
+
+  test('R4-L3: removeMessageByUuid evicts targetUuid from sessionMessagesCache and preserves concurrent sync append', async () => {
+    const root = makeTempDir('r4-l3-rm-')
+    const configDir = join(root, 'config')
+    const workDir = join(root, 'work')
+    mkdirSync(configDir, { recursive: true })
+    mkdirSync(workDir, { recursive: true })
+    process.env.CLAUDE_CONFIG_DIR = configDir
+
+    const sid = randomUUID() as UUID
+    const host = createSessionHost()
+    const session = createRootSession({
+      host,
+      id: sid,
+      project: { originalCwd: workDir, projectRoot: workDir, cwd: workDir },
+    })
+
+    await runWithSession(session, async () => {
+      const targetUuid = randomUUID() as UUID
+      const keepUuid = randomUUID() as UUID
+      await recordTranscript([
+        createUserMessage({ content: 'remove me', uuid: targetUuid }),
+        createUserMessage({ content: 'keep me', uuid: keepUuid }),
+      ])
+      await flushSessionStorage()
+
+      // Populate sessionMessagesCache
+      const beforeCached = await getSessionMessages(sid)
+      expect(beforeCached.has(targetUuid)).toBe(true)
+
+      const sessionFile = getProject().sessionFile!
+      // Interleave a synchronous appendEntryToFile while removal runs
+      const rmPromise = removeTranscriptMessage(targetUuid)
+      appendEntryToFile(sessionFile, {
+        type: 'custom-title',
+        customTitle: 'Sync Title Must Survive',
+        sessionId: sid,
+      })
+      await rmPromise
+      await flushSessionStorage()
+      await new Promise(r => setTimeout(r, 10))
+
+      const raw = readFileSync(sessionFile, 'utf8')
+      const parsedLines = raw
+        .trim()
+        .split('\n')
+        .map(
+          line => JSON.parse(line) as { uuid?: string; customTitle?: string },
+        )
+      const uuids = parsedLines.map(l => l.uuid).filter(Boolean)
+      expect(uuids).not.toContain(targetUuid)
+      expect(uuids).toContain(keepUuid)
+      expect(
+        parsedLines.some(l => l.customTitle === 'Sync Title Must Survive'),
+      ).toBe(true)
+      expect((await getSessionMessages(sid)).has(targetUuid)).toBe(false)
+    })
+  })
+
+  test('R4-L5a: findProjectDirs and listSessionsImpl refuse symlinked exact project dir', async () => {
+    if (process.platform === 'win32') return
+    const root = makeTempDir('r4-l5a-sym-')
+    const configDir = join(root, 'config')
+    const workDir = join(root, 'work')
+    const externalDir = join(root, 'external-sessions')
+    mkdirSync(join(configDir, 'projects'), { recursive: true })
+    mkdirSync(workDir, { recursive: true })
+    mkdirSync(externalDir, { recursive: true })
+    process.env.CLAUDE_CONFIG_DIR = configDir
+
+    const sid = randomUUID()
+    writeFileSync(
+      join(externalDir, `${sid}.jsonl`),
+      `${JSON.stringify({
+        type: 'user',
+        uuid: randomUUID(),
+        parentUuid: null,
+        sessionId: sid,
+        cwd: workDir,
+        timestamp: '2026-01-01T00:00:00.000Z',
+        message: { role: 'user', content: 'escaped session' },
+      })}\n`,
+      'utf8',
+    )
+
+    const canonWork = await canonicalizePath(workDir)
+    const exactProjectDir = getProjectDir(canonWork)
+    symlinkSync(externalDir, exactProjectDir, 'dir')
+
+    expect(await findProjectDirs(canonWork)).toEqual([])
+    const listed = await listSessionsImpl({
+      dir: workDir,
+      includeWorktrees: false,
+    })
+    expect(listed).toEqual([])
   })
 })

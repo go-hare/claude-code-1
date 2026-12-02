@@ -230,6 +230,7 @@ export async function removeAgentWorktree(
   expectedResolvedPath?: string,
   extra?: string,
   persist?: { storageV5?: unknown; credentials?: unknown },
+  expectedOwnerToken?: string,
 ): Promise<RemoveAgentWorktreeResult> {
   if (hookBased) {
     if (
@@ -477,7 +478,21 @@ export async function removeAgentWorktree(
     checkedOutBranch = symbolic.code === 0 ? symbolic.stdout.trim() : null
   }
 
-  const lockRelease = await releaseWorktreeLockIfReapable(worktreePath, gitRoot)
+  const isSweepReason =
+    reason === 'stale_cleanup' ||
+    reason === 'job_retention_sweep' ||
+    reason === 'job_delete' ||
+    reason === 'job_delete_force'
+  const lockRelease = await releaseWorktreeLockIfReapable(
+    worktreePath,
+    gitRoot,
+    {
+      ...(expectedOwnerToken !== undefined ? { expectedOwnerToken } : {}),
+      // Sweeps NEVER reap a live same-host background agent's worktree;
+      // owning teardown paths pass expectedOwnerToken (or explicit non-sweep reason).
+      allowSameHostAgent: expectedOwnerToken === undefined && !isSweepReason,
+    },
+  )
   if (!lockRelease.unlocked) {
     if (lockRelease.unreadable && !alreadyGone) {
       logForDebugging(

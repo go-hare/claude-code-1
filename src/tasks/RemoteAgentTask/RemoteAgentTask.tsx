@@ -952,9 +952,18 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
         cachedReviewContent === null &&
         getFeatureValue_CACHED_MAY_BE_STALE('tengu_linear_brook', true)
       ) {
-        updateTaskState<RemoteAgentTaskState>(taskId, context.setAppState, t =>
-          t.status === 'running' ? { ...t, status: 'failed', endTime: Date.now() } : t,
-        );
+        let raceTerminated = false;
+        updateTaskState<RemoteAgentTaskState>(taskId, context.setAppState, t => {
+          if (t.status !== 'running') {
+            raceTerminated = true;
+            return t;
+          }
+          return { ...t, status: 'failed', endTime: Date.now() };
+        });
+        if (raceTerminated) {
+          stopPolling();
+          return;
+        }
         const stripped = response.startupFailure.replace(/[<>]/g, '').slice(0, 200);
         const reason = stripped ? `cloud session could not start: ${stripped}` : 'cloud session could not start';
         enqueueRemoteReviewFailureNotification(taskId, reason, context.setAppState);
@@ -966,9 +975,18 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
       }
 
       if (response.sessionStatus === 'archived') {
-        updateTaskState<RemoteAgentTaskState>(taskId, context.setAppState, t =>
-          t.status === 'running' ? { ...t, status: 'completed', endTime: Date.now() } : t,
-        );
+        let raceTerminated = false;
+        updateTaskState<RemoteAgentTaskState>(taskId, context.setAppState, t => {
+          if (t.status !== 'running') {
+            raceTerminated = true;
+            return t;
+          }
+          return { ...t, status: 'completed', endTime: Date.now() };
+        });
+        if (raceTerminated) {
+          stopPolling();
+          return;
+        }
         const richContent = tryExtractRichContent(task, accumulatedLog);
         if (richContent) {
           enqueueRichRemoteNotification(
@@ -994,9 +1012,18 @@ function startRemoteSessionPolling(taskId: string, context: TaskContext): () => 
         const completionResult = await checker(task.remoteTaskMetadata);
         if (!isRunning) return;
         if (completionResult !== null) {
-          updateTaskState<RemoteAgentTaskState>(taskId, context.setAppState, t =>
-            t.status === 'running' ? { ...t, status: 'completed', endTime: Date.now() } : t,
-          );
+          let raceTerminated = false;
+          updateTaskState<RemoteAgentTaskState>(taskId, context.setAppState, t => {
+            if (t.status !== 'running') {
+              raceTerminated = true;
+              return t;
+            }
+            return { ...t, status: 'completed', endTime: Date.now() };
+          });
+          if (raceTerminated) {
+            stopPolling();
+            return;
+          }
           const richContent = tryExtractRichContent(task, accumulatedLog);
           if (richContent) {
             enqueueRichRemoteNotification(

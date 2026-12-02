@@ -124,7 +124,7 @@ import {
   appendEntryToExistingFileSync,
   appendEntryToFile,
   readFileTailSync,
-  writeFileAtomicDurably,
+  writeFileAtomicDurablyIfUnchanged,
 } from './fsHelpers.js'
 import {
   getResumeHeadPath,
@@ -1405,45 +1405,78 @@ class Project implements SessionProjectHandle {
         await this.drainQueuesOnce().catch(() => {})
 
         await this.hostState.leftoverAppendSerial.run(sessionFile, async () => {
+          const evictFromMessagesCache = (): void => {
+            for (const cachedPromise of this.hostState.sessionMessagesCache.values()) {
+              void cachedPromise
+                .then(uuidSet => {
+                  uuidSet.delete(targetUuid)
+                })
+                .catch(() => {})
+            }
+          }
           try {
-            const st = await stat(sessionFile)
-            if (st.size === 0) return
-            if (st.size > MAX_TOMBSTONE_REWRITE_BYTES) {
-              logForDebugging(
-                `Skipping tombstone removal: session file too large (${formatFileSize(st.size)})`,
-                { level: 'warn' },
+            const MAX_REWRITE_ATTEMPTS = 3
+            for (let attempt = 0; attempt < MAX_REWRITE_ATTEMPTS; attempt++) {
+              const beforeStat = await stat(sessionFile)
+              if (beforeStat.size === 0) {
+                evictFromMessagesCache()
+                return
+              }
+              if (beforeStat.size > MAX_TOMBSTONE_REWRITE_BYTES) {
+                logForDebugging(
+                  `Skipping tombstone removal: session file too large (${formatFileSize(beforeStat.size)})`,
+                  { level: 'warn' },
+                )
+                return
+              }
+              const content = await readFile(sessionFile, { encoding: 'utf-8' })
+              const rawLines = content.split('\n')
+              const lines = rawLines.filter((line: string) => {
+                if (!line.trim() || !line.includes(targetUuid)) return true
+                try {
+                  const parsed: unknown = jsonParse(line)
+                  if (
+                    parsed &&
+                    typeof parsed === 'object' &&
+                    !Array.isArray(parsed)
+                  ) {
+                    return (parsed as { uuid?: unknown }).uuid !== targetUuid
+                  }
+                  return true
+                } catch {
+                  return true // Keep malformed lines
+                }
+              })
+              if (lines.length === rawLines.length) {
+                evictFromMessagesCache()
+                return
+              }
+              // Official 2.1.323 #2064 (`W4t` + `m3e`): atomic durable rewrite
+              // guarded by a same-tick statSync before renameSync so concurrent
+              // synchronous appendEntryToFile calls are never silently overwritten.
+              const replaced = await writeFileAtomicDurablyIfUnchanged(
+                sessionFile,
+                lines.join('\n'),
+                beforeStat,
+                0o600,
               )
+              if (!replaced) {
+                continue
+              }
+              evictFromMessagesCache()
+              const headPath = getResumeHeadPath(
+                sessionFile,
+                dirname(dirname(sessionFile)),
+              )
+              if (headPath) {
+                scheduleWriteResumeHead(headPath, null)
+              }
               return
             }
-            const content = await readFile(sessionFile, { encoding: 'utf-8' })
-            const rawLines = content.split('\n')
-            const lines = rawLines.filter((line: string) => {
-              if (!line.trim() || !line.includes(targetUuid)) return true
-              try {
-                const parsed: unknown = jsonParse(line)
-                if (
-                  parsed &&
-                  typeof parsed === 'object' &&
-                  !Array.isArray(parsed)
-                ) {
-                  return (parsed as { uuid?: unknown }).uuid !== targetUuid
-                }
-                return true
-              } catch {
-                return true // Keep malformed lines
-              }
-            })
-            if (lines.length === rawLines.length) return
-            // Official 2.1.323 #2064 (`W4t` + `m3e`): atomic durable rewrite so
-            // crashes or NFS/FUSE errors never truncate the saved session.
-            await writeFileAtomicDurably(sessionFile, lines.join('\n'), 0o600)
-            const headPath = getResumeHeadPath(
-              sessionFile,
-              dirname(dirname(sessionFile)),
+            logForDebugging(
+              `removeMessageByUuid: aborted after ${MAX_REWRITE_ATTEMPTS} concurrent file modifications on ${sessionFile}`,
+              { level: 'warn' },
             )
-            if (headPath) {
-              scheduleWriteResumeHead(headPath, null)
-            }
           } catch {
             // Silently ignore errors - the file might not exist yet
           }

@@ -54,11 +54,12 @@ import { basename, dirname, join, resolve } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
 import { StringDecoder } from 'string_decoder'
 import {
+  isMetadataLineBuffer,
   LOW_MEMORY_CHUNK_BYTES,
   LOW_MEMORY_MAX_LINE_BYTES,
   MAX_CACHED_SESSION_FILES,
   METADATA_MARKER_BUFS,
-  METADATA_PREFIX_BOUND,
+  RESUME_HEAD_MAX_PRESERVED_BYTES,
 } from './types.js'
 import {
   awaitWithOptionalAbort,
@@ -492,102 +493,162 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
   }
 }
 
-// null = carry spans whole chunk. Skips concat when carry provably isn't
-// a metadata line (markers sit at byte 1 after `{`).
-function resolveMetadataBuf(
-  carry: Buffer | null,
-  chunkBuf: Buffer,
-): Buffer | null {
-  if (carry === null || carry.length === 0) return chunkBuf
-  if (carry.length < METADATA_PREFIX_BOUND) {
-    return Buffer.concat([carry, chunkBuf])
-  }
-  if (carry[0] === 0x7b /* { */) {
-    for (const m of METADATA_MARKER_BUFS) {
-      if (carry.compare(m, 0, m.length, 1, 1 + m.length) === 0) {
-        return Buffer.concat([carry, chunkBuf])
-      }
-    }
-  }
-  const firstNl = chunkBuf.indexOf(0x0a)
-  return firstNl === -1 ? null : chunkBuf.subarray(firstNl + 1)
-}
-
 /**
- * Lightweight forward scan of [0, endOffset) collecting only metadata-entry lines.
+ * Lightweight forward scan of [0, endOffset) collecting genuine top-level
+ * metadata-entry lines AND their exact `(rowOffsets, rowLengths)` byte spans so
+ * `planResumeHeadForTranscript` can reuse them without a redundant full-file scan.
+ *
  * Uses raw Buffer chunks and byte-level marker matching — no readline, no per-line
  * string conversion for the ~99% of lines that are message content.
- *
- * Fast path: if a chunk contains zero markers (the common case — metadata entries
- * are <50 per session), the entire chunk is skipped without line splitting.
+ * Fast path: if a chunk contains zero markers and no carry is pending, the entire
+ * chunk is skipped without line splitting.
  */
 async function scanPreBoundaryMetadata(
   filePath: string,
   endOffset: number,
-): Promise<string[]> {
-  const { createReadStream } = await import('fs')
+): Promise<{
+  metadataLines: string[]
+  rowOffsets: number[]
+  rowLengths: number[]
+}> {
   const NEWLINE = 0x0a
+  const CHUNK_SIZE = 64 * 1024
+  const MAX_META_LINE_BYTES = 256 * 1024
 
-  const stream = createReadStream(filePath, { end: endOffset - 1 })
   const metadataLines: string[] = []
-  let carry: Buffer | null = null
+  const rowOffsets: number[] = []
+  const rowLengths: number[] = []
+  let totalPreservedBytes = 0
 
-  for await (const chunk of stream) {
-    const chunkBuf = chunk as Buffer
-    const buf = resolveMetadataBuf(carry, chunkBuf)
-    if (buf === null) {
-      carry = null
-      continue
+  if (endOffset <= 0) {
+    return { metadataLines, rowOffsets, rowLengths }
+  }
+
+  const fh = await fsOpen(filePath, 'r')
+  const readBuf = Buffer.allocUnsafe(CHUNK_SIZE)
+  let filePos = 0
+  let lineStartOffset = 0
+  let lineBuf: Buffer = Buffer.alloc(0)
+  let skipOversizeLine = false
+
+  const inspectCompleteLine = (fullLine: Buffer, offset: number): void => {
+    if (fullLine.length === 0) return
+    if (!isMetadataLineBuffer(fullLine)) return
+    metadataLines.push(fullLine.toString('utf8'))
+    if (
+      offset + fullLine.length < endOffset &&
+      fullLine.length <= RESUME_HEAD_MAX_PRESERVED_BYTES &&
+      totalPreservedBytes + fullLine.length + 1 <=
+        RESUME_HEAD_MAX_PRESERVED_BYTES
+    ) {
+      rowOffsets.push(offset)
+      rowLengths.push(fullLine.length)
+      totalPreservedBytes += fullLine.length + 1
     }
+  }
 
-    // Fast path: most chunks contain zero metadata markers. Skip line splitting.
-    let hasAnyMarker = false
-    for (const m of METADATA_MARKER_BUFS) {
-      if (buf.includes(m)) {
-        hasAnyMarker = true
-        break
+  try {
+    while (filePos < endOffset) {
+      const toRead = Math.min(CHUNK_SIZE, endOffset - filePos)
+      const res = await fh.read(readBuf, 0, toRead, filePos)
+      if (res.bytesRead <= 0) break
+      const chunk = readBuf.subarray(0, res.bytesRead)
+      let cursor = 0
+
+      // If a previous line straddled the chunk boundary, finish that single
+      // line first before testing whether the remainder of `chunk` can be
+      // fast-skipped (prevents missing a marker split across chunk boundaries).
+      if (lineBuf.length > 0 || skipOversizeLine) {
+        const firstNl = chunk.indexOf(NEWLINE)
+        if (firstNl === -1) {
+          if (!skipOversizeLine) {
+            if (lineBuf.length + chunk.length > MAX_META_LINE_BYTES) {
+              skipOversizeLine = true
+              lineBuf = Buffer.alloc(0)
+            } else {
+              lineBuf = Buffer.concat([lineBuf, chunk])
+            }
+          }
+          filePos += res.bytesRead
+          continue
+        }
+        if (!skipOversizeLine) {
+          const seg = chunk.subarray(0, firstNl)
+          const fullLine =
+            lineBuf.length === 0 ? seg : Buffer.concat([lineBuf, seg])
+          inspectCompleteLine(fullLine, lineStartOffset)
+        }
+        lineBuf = Buffer.alloc(0)
+        skipOversizeLine = false
+        cursor = firstNl + 1
+        lineStartOffset = filePos + cursor
       }
-    }
 
-    if (hasAnyMarker) {
-      let lineStart = 0
-      let nl = buf.indexOf(NEWLINE)
-      while (nl !== -1) {
-        // Bounded marker check: only look within this line's byte range
-        for (const m of METADATA_MARKER_BUFS) {
-          const mIdx = buf.indexOf(m, lineStart)
-          if (mIdx !== -1 && mIdx < nl) {
-            metadataLines.push(buf.toString('utf-8', lineStart, nl))
-            break
+      const rest = cursor === 0 ? chunk : chunk.subarray(cursor)
+      let hasAnyMarker = false
+      for (const m of METADATA_MARKER_BUFS) {
+        if (rest.includes(m)) {
+          hasAnyMarker = true
+          break
+        }
+      }
+
+      if (!hasAnyMarker) {
+        const lastNl = chunk.lastIndexOf(NEWLINE)
+        if (lastNl >= cursor) {
+          lineStartOffset = filePos + lastNl + 1
+          const tail = chunk.subarray(lastNl + 1)
+          if (tail.length > MAX_META_LINE_BYTES) {
+            skipOversizeLine = true
+            lineBuf = Buffer.alloc(0)
+          } else {
+            lineBuf = tail.length > 0 ? Buffer.from(tail) : Buffer.alloc(0)
+          }
+        } else if (rest.length > 0) {
+          if (rest.length > MAX_META_LINE_BYTES) {
+            skipOversizeLine = true
+            lineBuf = Buffer.alloc(0)
+          } else {
+            lineBuf = Buffer.from(rest)
           }
         }
-        lineStart = nl + 1
-        nl = buf.indexOf(NEWLINE, lineStart)
+        filePos += res.bytesRead
+        continue
       }
-      carry = buf.subarray(lineStart)
-    } else {
-      // No markers in this chunk — just preserve the incomplete trailing line
-      const lastNl = buf.lastIndexOf(NEWLINE)
-      carry = lastNl >= 0 ? buf.subarray(lastNl + 1) : buf
+
+      while (cursor < chunk.length) {
+        const nl = chunk.indexOf(NEWLINE, cursor)
+        if (nl === -1) {
+          const tail = chunk.subarray(cursor)
+          if (tail.length > MAX_META_LINE_BYTES) {
+            skipOversizeLine = true
+            lineBuf = Buffer.alloc(0)
+          } else if (tail.length > 0) {
+            lineBuf = Buffer.from(tail)
+          }
+          break
+        }
+        inspectCompleteLine(chunk.subarray(cursor, nl), lineStartOffset)
+        cursor = nl + 1
+        lineStartOffset = filePos + cursor
+      }
+      filePos += res.bytesRead
     }
 
-    // Guard against quadratic carry growth for pathological huge lines
-    // (e.g., a 10 MB tool-output line with no newline). Real metadata entries
-    // are <1 KB, so if carry exceeds this we're mid-message-content — drop it.
-    if (carry.length > 64 * 1024) carry = null
-  }
-
-  // Final incomplete line (no trailing newline at endOffset)
-  if (carry !== null && carry.length > 0) {
-    for (const m of METADATA_MARKER_BUFS) {
-      if (carry.includes(m)) {
-        metadataLines.push(carry.toString('utf-8'))
-        break
-      }
+    // Final incomplete line (no trailing newline before endOffset): include in
+    // metadataLines if valid, but do NOT index into resume-head rowOffsets.
+    if (
+      !skipOversizeLine &&
+      lineBuf.length > 0 &&
+      isMetadataLineBuffer(lineBuf)
+    ) {
+      metadataLines.push(lineBuf.toString('utf8'))
     }
+  } finally {
+    await fh.close().catch(() => {})
   }
 
-  return metadataLines
+  return { metadataLines, rowOffsets, rowLengths }
 }
 
 /**
@@ -816,6 +877,28 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
       }
     } else {
       metaRanges.push(pos, lineEnd)
+      const cbIdx = buf.indexOf(COMPACT_BOUNDARY_MARKER, pos)
+      if (cbIdx !== -1 && cbIdx < lineEnd) {
+        const sysIdx = buf.indexOf(SYSTEM_TYPE_MARKER, pos)
+        if (sysIdx !== -1 && sysIdx < lineEnd) {
+          try {
+            const parsed = jsonParse(
+              buf.toString('utf8', pos, nl === -1 ? len : nl),
+            ) as { type?: unknown; subtype?: unknown }
+            if (
+              parsed?.type === 'system' &&
+              parsed.subtype === 'compact_boundary'
+            ) {
+              checkpointLeafUuid = undefined
+              checkpointCutUuid = undefined
+              checkpointCleared = false
+              checkpointByteOffset = -1
+            }
+          } catch {
+            // ignore malformed line
+          }
+        }
+      }
       const lpIdx = buf.indexOf(LAST_PROMPT_TYPE, pos)
       if (lpIdx !== -1 && lpIdx < lineEnd) {
         const luIdx = buf.indexOf(LEAF_UUID_KEY, pos)
@@ -1431,12 +1514,14 @@ export async function loadTranscriptFile(
               hasPreservedSegment = scan.hasPreservedSegment
               tailTorn = !(await fileEndsWithNewline(filePath, size))
               if (scan.boundaryStartOffset > 0) {
-                metadataLines = await scanPreBoundaryMetadata(
+                const preScan = await scanPreBoundaryMetadata(
                   filePath,
                   scan.boundaryStartOffset,
                 )
+                metadataLines = preScan.metadataLines
                 // Official 2.1.328 (`Pde`, `chunk@294254613.js @420598, @714199`):
                 // persist `resume-head.jsonl` so subsequent loads skip pre-compact bytes.
+                // Pass pre-collected metadata row spans to avoid a 3rd full-file scan.
                 const headPath = getResumeHeadPath(
                   filePath,
                   dirname(dirname(filePath)),
@@ -1446,6 +1531,12 @@ export async function loadTranscriptFile(
                     filePath,
                     size,
                     scan.boundaryStartOffset,
+                    {
+                      precomputedRows: {
+                        rowOffsets: preScan.rowOffsets,
+                        rowLengths: preScan.rowLengths,
+                      },
+                    },
                   )
                     .then(planned => {
                       if (planned) {
@@ -1866,12 +1957,43 @@ export async function loadTranscriptFile(
     const resetForLowMemoryStreamFallback = (): void => {
       useStreamingLowMemory = true
       messages.clear()
+      summaries.clear()
+      customTitles.clear()
+      aiTitles.clear()
+      tags.clear()
+      agentNames.clear()
+      agentColors.clear()
+      agentSettings.clear()
+      prNumbers.clear()
+      prUrls.clear()
+      prRepositories.clear()
+      modes.clear()
+      permissionModes.clear()
+      sessionModels.clear()
+      replModes.clear()
+      worktreeStates.clear()
+      devModsFolders.clear()
+      goals.clear()
+      bridgeSessionIds.clear()
+      bridgeLastSeqs.clear()
+      bridgeDialogKindsBySession.clear()
+      bridgeSessionGroupingIds.clear()
+      bridgeNoBackfill.clear()
+      bridgeOwnerAccountUuids.clear()
+      bridgeOwnerOrganizationUuids.clear()
+      historySuppressed.clear()
+      costStates.clear()
+      fileHistorySnapshots.clear()
+      attributionSnapshots.clear()
+      endedByModelSessions.clear()
+      relocatedCwds.clear()
       droppedParentMap.clear()
       progressBridge.clear()
       contentReplacements.clear()
       agentContentReplacements.clear()
       contextCollapseCommits.length = 0
       contextCollapseSnapshot = undefined
+      checkpoint.reset()
       lastNonSidechainUuid = undefined
     }
     if (useStreamingLowMemory) {
