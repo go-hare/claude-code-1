@@ -96,22 +96,46 @@ export async function startRendezvousServer(): Promise<void> {
 
   // Read & scrub per-session rendezvous auth token from env or tokens file.
   // When configured, peers must authenticate before displacing `hostState.client`
-  // or sending any control/reply frames. When unconfigured (legacy / unit tests
-  // without token), connections are admitted immediately for compatibility.
+  // or sending any control/reply frames. When CLAUDE_BG_SOCKET_TOKENS_PATH is
+  // explicitly set, ALWAYS scrub env, unlink the file after reading so Bash
+  // child processes never see ptyAuth/rvAuth, and fail CLOSED if unreadable or
+  // missing `rvAuth` (mirrors ptyHost.ts).
   let rvAuthToken = process.env.CLAUDE_BG_RV_AUTH
   delete process.env.CLAUDE_BG_RV_AUTH
   const tokensPath = process.env.CLAUDE_BG_SOCKET_TOKENS_PATH
-  if (!rvAuthToken && tokensPath) {
+  if (tokensPath) {
+    delete process.env.CLAUDE_BG_SOCKET_TOKENS_PATH
     const tokens = await readSocketTokensFile(tokensPath)
+    await unlink(tokensPath).catch(() => {
+      // Best-effort cleanup so child subprocesses cannot recover socket tokens
+    })
     if (tokens?.rvAuth) {
       rvAuthToken = tokens.rvAuth
+    } else if (!rvAuthToken) {
+      if (process.env.CLAUDE_CODE_DEBUG) {
+        process.stderr.write(
+          `[bg-rv] refusing to start unauthenticated: tokens file unreadable or missing rvAuth (${tokensPath})\n`,
+        )
+      }
+      return
     }
   }
 
   await unlink(sockPath).catch(() => {})
 
+  const AUTH_DEADLINE_MS = 5_000
+  const MAX_UNAUTH_BUFFER_BYTES = 64 * 1024
+
   const server = createServer((socket: Socket) => {
     let authenticated = !rvAuthToken
+    let authDeadlineTimer: ReturnType<typeof setTimeout> | undefined
+
+    const clearAuthDeadline = (): void => {
+      if (authDeadlineTimer !== undefined) {
+        clearTimeout(authDeadlineTimer)
+        authDeadlineTimer = undefined
+      }
+    }
 
     const admitClient = (): void => {
       // Only one client at a time (daemon supervisor)
@@ -124,15 +148,28 @@ export async function startRendezvousServer(): Promise<void> {
       if (jobDir) maybeArmStartupWedgeForHost(jobDir, hostState)
     }
 
-    socket.on('error', () => socket.destroy())
+    socket.on('error', () => {
+      clearAuthDeadline()
+      socket.destroy()
+    })
     socket.once('close', () => {
+      clearAuthDeadline()
       if (hostState.client === socket) hostState.client = undefined
     })
 
     if (authenticated) {
       admitClient()
     } else {
-      socket.setTimeout(5_000, () => {
+      // Security (M6): enforce a HARD wall-clock auth deadline (not just
+      // inactivity socket.setTimeout) so slowloris peers dripping 1 byte every
+      // few seconds cannot hold open unauthenticated sockets indefinitely.
+      authDeadlineTimer = setTimeout(() => {
+        if (!authenticated) {
+          socket.destroy()
+        }
+      }, AUTH_DEADLINE_MS)
+      authDeadlineTimer.unref()
+      socket.setTimeout(AUTH_DEADLINE_MS, () => {
         if (!authenticated) socket.destroy()
       })
     }
@@ -140,7 +177,22 @@ export async function startRendezvousServer(): Promise<void> {
     let buf = ''
     const decoder = new StringDecoder('utf8')
     socket.on('data', (chunk: Buffer) => {
+      if (
+        !authenticated &&
+        buf.length + chunk.length > MAX_UNAUTH_BUFFER_BYTES
+      ) {
+        buf = ''
+        clearAuthDeadline()
+        socket.destroy()
+        return
+      }
       buf += decoder.write(chunk)
+      if (!authenticated && buf.length > MAX_UNAUTH_BUFFER_BYTES) {
+        buf = ''
+        clearAuthDeadline()
+        socket.destroy()
+        return
+      }
       let nl: number
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl)
@@ -151,10 +203,12 @@ export async function startRendezvousServer(): Promise<void> {
           try {
             parsed = jsonParse(line)
           } catch {
+            clearAuthDeadline()
             socket.destroy()
             return
           }
           if (!parsed || typeof parsed !== 'object') {
+            clearAuthDeadline()
             socket.destroy()
             return
           }
@@ -162,10 +216,12 @@ export async function startRendezvousServer(): Promise<void> {
           const isAuthFrame = rec.type === 'auth' || rec.role === 'supervisor'
           const presented = rec.auth ?? rec.token
           if (!isAuthFrame || !verifyPtyAuthToken(presented, rvAuthToken)) {
+            clearAuthDeadline()
             socket.destroy()
             return
           }
           authenticated = true
+          clearAuthDeadline()
           socket.setTimeout(0)
           admitClient()
           continue

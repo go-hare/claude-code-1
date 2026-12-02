@@ -332,7 +332,16 @@ export function storeListSessionsByOwnerUuid(uuid: string): SessionRecord[] {
   // otherwise Dashboard polling steals CLI sessions before POST /web/bind.
   for (const [sessionId, session] of sessions) {
     if (resultIds.has(sessionId)) continue
-    if (session.source === 'acp') {
+    const envUsername = session.environmentId
+      ? (environments.get(session.environmentId)?.username ?? null)
+      : null
+    const effectiveUsername = session.username ?? envUsername
+    if (effectiveUsername === uuid) {
+      result.push(session)
+      resultIds.add(sessionId)
+      continue
+    }
+    if (session.source === 'acp' && !effectiveUsername) {
       result.push(session)
       resultIds.add(sessionId)
     }
@@ -376,6 +385,29 @@ export function storeGetPendingWorkItem(
     }
   }
   return undefined
+}
+
+const TERMINAL_WORK_ITEM_STATES = new Set([
+  'completed',
+  'stopped',
+  'failed',
+  'cancelled',
+])
+
+export function storeHasActiveWorkItemForSession(
+  environmentId: string,
+  sessionId: string,
+): boolean {
+  for (const item of workItems.values()) {
+    if (
+      item.environmentId === environmentId &&
+      item.sessionId === sessionId &&
+      !TERMINAL_WORK_ITEM_STATES.has(item.state)
+    ) {
+      return true
+    }
+  }
+  return false
 }
 
 export function storeUpdateWorkItem(

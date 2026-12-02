@@ -5,7 +5,8 @@
  */
 
 import { structuredPatch } from 'diff'
-import { open, realpath } from 'fs/promises'
+import { constants as fsConstants } from 'fs'
+import { lstat, open, realpath } from 'fs/promises'
 import { basename, dirname, isAbsolute, join } from 'path'
 import type { ToolPermissionContext } from '../Tool.js'
 import { getCwd } from '../utils/cwd.js'
@@ -238,17 +239,27 @@ type WorktreeFile =
   | { kind: 'ok'; content: string }
 
 /** densable `_45` `Ot` — regular file, nlink 1, identity, read gate. */
-async function readWorktreeFile(
+export async function readWorktreeFile(
   absPath: string,
   permissionContext: ToolPermissionContext,
 ): Promise<WorktreeFile> {
+  if (process.platform === 'win32') {
+    const pre = await lstat(absPath).catch(() => null)
+    if (pre === null) return { kind: 'missing' }
+    if (pre.isSymbolicLink() || !pre.isFile()) return { kind: 'restricted' }
+  }
+  const openFlags =
+    process.platform === 'win32'
+      ? fsConstants.O_RDONLY
+      : fsConstants.O_RDONLY |
+        (fsConstants.O_NOFOLLOW ?? 0) |
+        (fsConstants.O_NONBLOCK ?? 0)
   let handle: Awaited<ReturnType<typeof open>>
   try {
-    handle = await open(absPath, 'r')
+    handle = await open(absPath, openFlags)
   } catch (err) {
-    return (err as { code?: string })?.code === 'ENOENT'
-      ? { kind: 'missing' }
-      : { kind: 'restricted' }
+    const code = (err as { code?: string })?.code
+    return code === 'ENOENT' ? { kind: 'missing' } : { kind: 'restricted' }
   }
   try {
     const stat = await handle.stat({ bigint: true })
@@ -269,9 +280,22 @@ async function readWorktreeFile(
     if (!pathIsReadable(resolved, permissionContext)) {
       return { kind: 'restricted' }
     }
+    // Verify opened fd matches lstat(resolved) (dev, ino) to close TOCTOU symlink swaps.
+    const resolvedStat = await lstat(resolved, { bigint: true }).catch(
+      () => null,
+    )
+    if (
+      resolvedStat === null ||
+      !resolvedStat.isFile() ||
+      resolvedStat.dev !== stat.dev ||
+      resolvedStat.ino !== stat.ino
+    ) {
+      return { kind: 'restricted' }
+    }
     if (stat.size > BigInt(MAX_FILE_BYTES)) return { kind: 'too-large' }
-    const content = await handle.readFile({ encoding: 'utf-8' })
-    return { kind: 'ok', content }
+    const buf = await handle.readFile()
+    if (buf.length > MAX_FILE_BYTES) return { kind: 'too-large' }
+    return { kind: 'ok', content: buf.toString('utf-8') }
   } catch {
     return { kind: 'restricted' }
   } finally {
@@ -490,6 +514,12 @@ export async function listIntentToAddFiles(root: string): Promise<string[]> {
     if (!rec || rec.length < 4) continue
     const x = rec[0]
     const y = rec[1]
+    // Porcelain v1 -z: rename ('R') and copy ('C') emit a second NUL-delimited
+    // token for the source path; skip it so it cannot be parsed as a status row.
+    if (x === 'R' || x === 'C' || y === 'R' || y === 'C') {
+      i++
+      continue
+    }
     // Porcelain v1: ' A' (space + A) is an intent-to-add (`git add -N`) entry.
     if (x === ' ' && y === 'A') {
       const p = rec.slice(3)

@@ -14,6 +14,7 @@ import {
 } from '../plugins/marketplaceManager.js'
 import { SandboxManager } from '../sandbox/sandbox-adapter.js'
 import {
+  isSafeRefName,
   readWorktreeHeadSha,
   resolveGitDir,
   resolveRef,
@@ -33,6 +34,7 @@ import {
   gitWorktreeEnv,
 } from './constantsAndState.js'
 import {
+  assertHookWorktreePathSafe,
   assertWorktreeCreateContainment,
   assertWorktreeCreatePathsNotSymlinked,
   performPostCreationSetup,
@@ -41,7 +43,11 @@ import {
   worktreePathFor,
   worktreesDir,
 } from './pathAndSymlinkSafety.js'
-import { parsePRReference, resolvePrFetchSpecs } from './prAndTmux.js'
+import {
+  generateTmuxSessionName,
+  parsePRReference,
+  resolvePrFetchSpecs,
+} from './prAndTmux.js'
 import {
   assertGitRefTargetPlain,
   assertWorktreeNotForeignRepo,
@@ -180,12 +186,17 @@ export async function getOrCreateWorktree(
     let lastErr = ''
     let fetched = false
     for (const spec of fetchSpecs) {
+      if (!isSafeRefName(spec)) continue
       const { code: prFetchCode, stderr: prFetchStderr } =
-        await execFileNoThrowWithCwd(gitExe(), ['fetch', 'origin', spec], {
-          cwd: repoRoot,
-          stdin: 'ignore',
-          env: fetchEnv,
-        })
+        await execFileNoThrowWithCwd(
+          gitExe(),
+          ['fetch', 'origin', '--', spec],
+          {
+            cwd: repoRoot,
+            stdin: 'ignore',
+            env: fetchEnv,
+          },
+        )
       if (prFetchCode === 0) {
         fetched = true
         break
@@ -210,17 +221,20 @@ export async function getOrCreateWorktree(
       getDefaultBranch(),
       resolveGitDir(repoRoot),
     ])
-    const originRef = `origin/${defaultBranch}`
-    const originSha = gitDir
-      ? await resolveRef(gitDir, `refs/remotes/origin/${defaultBranch}`)
-      : null
-    if (originSha) {
+    const safeDefaultBranch =
+      defaultBranch && isSafeRefName(defaultBranch) ? defaultBranch : null
+    const originRef = safeDefaultBranch ? `origin/${safeDefaultBranch}` : null
+    const originSha =
+      safeDefaultBranch && gitDir
+        ? await resolveRef(gitDir, `refs/remotes/origin/${safeDefaultBranch}`)
+        : null
+    if (originSha && originRef) {
       baseBranch = originRef
       baseSha = originSha
-    } else {
+    } else if (safeDefaultBranch && originRef) {
       const { code: fetchCode } = await execFileNoThrowWithCwd(
         gitExe(),
-        ['fetch', 'origin', defaultBranch],
+        ['fetch', 'origin', '--', safeDefaultBranch],
         { cwd: repoRoot, stdin: 'ignore', env: fetchEnv },
       )
       if (fetchCode === 0) {
@@ -228,13 +242,17 @@ export async function getOrCreateWorktree(
         baseSource = 'origin_default'
       } else {
         logForDebugging(
-          `[worktree] fetch of origin/${defaultBranch} failed — basing worktree on local HEAD`,
+          `[worktree] fetch of origin/${safeDefaultBranch} failed — basing worktree on local HEAD`,
           { level: 'warn' },
         )
         baseBranch = 'HEAD'
         baseSource = 'head'
         revParseCwd = options?.fromCwd ?? repoRoot
       }
+    } else {
+      baseBranch = 'HEAD'
+      baseSource = 'head'
+      revParseCwd = options?.fromCwd ?? repoRoot
     }
   }
 
@@ -242,13 +260,16 @@ export async function getOrCreateWorktree(
   // above only covers the "origin/<branch> already exists locally" case.
   // #783: use `^{commit}` to disambiguate a tag/branch named like a commit ID.
   if (!baseSha) {
+    if (!isSafeRefName(baseBranch)) {
+      throw new Error(`Invalid base branch ref "${baseBranch}"`)
+    }
     const {
       stdout,
       stderr,
       code: shaCode,
     } = await execFileNoThrowWithCwd(
       gitExe(),
-      ['rev-parse', `${baseBranch}^{commit}`],
+      ['rev-parse', '--verify', '--end-of-options', `${baseBranch}^{commit}`],
       { cwd: revParseCwd, env: gitWorktreeEnv() },
     )
     if (shaCode !== 0) {
@@ -265,6 +286,12 @@ export async function getOrCreateWorktree(
     baseSha = stdout.trim()
   }
 
+  if (!isSafeRefName(worktreeBranch) || !isSafeRefName(baseSha)) {
+    throw new Error(
+      `Invalid git ref when creating worktree: branch="${worktreeBranch}" base="${baseSha}"`,
+    )
+  }
+
   const sparsePaths = getInitialSettings().worktree?.sparsePaths
   const addArgs = ['worktree', 'add']
   if (sparsePaths?.length) {
@@ -272,7 +299,7 @@ export async function getOrCreateWorktree(
   }
   // -B (not -b): reset any orphan branch left behind by a removed worktree dir.
   // Saves a `git branch -D` subprocess (~15ms spawn overhead) on every create.
-  addArgs.push('-B', worktreeBranch, worktreePath, baseSha)
+  addArgs.push('-B', worktreeBranch, '--', worktreePath, baseSha)
 
   // Official 2.1.319 #1780 + 2.1.323 #2196 (`ref_target_not_plain` / `CTt`):
   // Before creating a worktree with `git worktree add -B`, verify `.git` and
@@ -318,7 +345,7 @@ export async function getOrCreateWorktree(
   // densable: post-add realpath containment (defense in depth after xqi)
   // Official `g`: M4 remove+prune, else unlink `.git`, then rethrow.
   try {
-    await assertWorktreeCreateContainment(worktreePath)
+    await assertWorktreeCreateContainment(worktreePath, repoRoot)
   } catch (error) {
     await teardownFailedWorktreeCreate(worktreePath, repoRoot, { prune: true })
     throw error
@@ -481,6 +508,7 @@ export async function execIntoTmuxWorktree(args: string[]): Promise<{
     worktreeDir = hookResult.worktreePath
     repoName = basename(findCanonicalGitRoot(getCwd()) ?? getCwd())
     try {
+      await assertHookWorktreePathSafe(worktreeDir, getCwd())
       await assertIsolationWorktreeAllowed(
         worktreeDir,
         [],
@@ -533,9 +561,11 @@ export async function execIntoTmuxWorktree(args: string[]): Promise<{
     }
   }
 
-  // Sanitize for tmux session name (replace / and . with _)
-  const tmuxSessionName =
-    `${repoName}_${worktreeBranchName(worktreeName)}`.replace(/[/.]/g, '_')
+  // Sanitize for tmux session name (replace / and . with _, guard leading `-`)
+  const tmuxSessionName = generateTmuxSessionName(
+    repoName,
+    worktreeBranchName(worktreeName),
+  )
 
   // Build new args without --tmux and --worktree (we're already in the worktree)
   const newArgs: string[] = []

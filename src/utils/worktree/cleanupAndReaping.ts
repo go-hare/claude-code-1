@@ -46,10 +46,10 @@ import {
   stillResolvesToRepository,
 } from './gitRefsAndInspection.js'
 import {
-  canReapDespiteLock,
+  canReapDespiteLockAsync,
   releaseStaleClaudeWorktreeLocks,
+  releaseWorktreeLockIfReapable,
   restoreWorktreeConfigExtension,
-  unlockAgentWorktree,
 } from './locksAndConfig.js'
 
 function refuseNoRootRemoval(
@@ -477,13 +477,36 @@ export async function removeAgentWorktree(
     checkedOutBranch = symbolic.code === 0 ? symbolic.stdout.trim() : null
   }
 
-  await unlockAgentWorktree(worktreePath, gitRoot)
+  const lockRelease = await releaseWorktreeLockIfReapable(worktreePath, gitRoot)
+  if (!lockRelease.unlocked) {
+    if (lockRelease.unreadable && !alreadyGone) {
+      logForDebugging(
+        `removeAgentWorktree: kept ${worktreePath} — cannot read the worktree registry to verify lock ownership`,
+        { level: 'warn' },
+      )
+      return {
+        outcome: 'failed',
+        errorSummary:
+          'cannot read the worktree registry to verify lock ownership',
+      }
+    }
+    if (!lockRelease.unreadable) {
+      logForDebugging(
+        `removeAgentWorktree: kept ${worktreePath} — locked by another live process, host, or unknown reason (${lockRelease.lockReason || 'no reason'})`,
+        { level: 'warn' },
+      )
+      return {
+        outcome: 'failed',
+        errorSummary: `worktree is locked by another live owner or unknown reason (${lockRelease.lockReason || 'no reason'})`,
+      }
+    }
+  }
 
   const adminDir = await resolveWorktreeAdminDir(worktreePath)
   const { code: removeCode, stderr: removeError } =
     await execFileNoThrowWithCwd(
       gitExe(),
-      ['worktree', 'remove', '--force', worktreePath],
+      ['worktree', 'remove', '--force', '--', worktreePath],
       { cwd: gitRoot, env: gitWorktreeEnv({ LC_ALL: 'C' }) },
     )
 
@@ -622,7 +645,7 @@ export async function reapJobWorktreeIfSafe(
       break
     }
   }
-  if (!canReapDespiteLock(matched?.lockReason)) {
+  if (!(await canReapDespiteLockAsync(matched?.lockReason))) {
     logForDebugging(
       `reapJobWorktreeIfSafe: kept ${worktreePath} — locked by a live Claude Code process, or with a reason we did not write (${matched?.lockReason})`,
     )
@@ -745,7 +768,9 @@ export async function cleanupStaleAgentWorktrees(
     }
     try {
       if (
-        !canReapDespiteLock(await porcelainLockReason(worktreePath, gitRoot))
+        !(await canReapDespiteLockAsync(
+          await porcelainLockReason(worktreePath, gitRoot),
+        ))
       ) {
         logForDebugging(
           `cleanupStaleAgentWorktrees: kept ${worktreePath} — locked by a live Claude Code process, or with a reason we did not write`,

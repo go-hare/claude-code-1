@@ -12,8 +12,25 @@ const SHUTDOWN_TIMEOUT_MS = 5000
 
 interface ManagedProcess {
   child: ChildProcess
-  exited: Promise<number>
-  stopping: boolean
+  exited?: Promise<number>
+  stopping?: boolean
+}
+
+function waitForChildExit(child: ChildProcess): Promise<number> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(child.exitCode ?? 1)
+  }
+  return new Promise<number>(resolve => {
+    let settled = false
+    const finish = (code: number | null) => {
+      if (settled) return
+      settled = true
+      resolve(code ?? 1)
+    }
+    child.once('error', () => finish(1))
+    child.once('exit', code => finish(code))
+    child.once('close', code => finish(code))
+  })
 }
 
 export class ProcessManager {
@@ -74,7 +91,10 @@ export class ProcessManager {
     return instance
   }
 
-  stop(id: string): boolean {
+  async stop(
+    id: string,
+    timeoutMs: number = SHUTDOWN_TIMEOUT_MS,
+  ): Promise<boolean> {
     const managed = this.processes.get(id)
     if (!managed) return false
     const inst = this.instances.get(id)
@@ -83,10 +103,50 @@ export class ProcessManager {
       `stopping instance ${id.slice(0, 8)} pid=${managed.child.pid}`,
     )
     managed.stopping = true
-    managed.child.kill('SIGTERM')
-    // Immediately mark as stopped to prevent stale state
+    const exitPromise = managed.exited ?? waitForChildExit(managed.child)
+    managed.exited = exitPromise
+    try {
+      managed.child.kill('SIGTERM')
+    } catch {}
+
+    let timeoutTimer: ReturnType<typeof setTimeout> | undefined
+    const timeout = new Promise<'timeout'>(resolve => {
+      timeoutTimer = setTimeout(() => resolve('timeout'), timeoutMs)
+      timeoutTimer.unref?.()
+    })
+    try {
+      const outcome = await Promise.race([exitPromise.catch(() => 1), timeout])
+      if (
+        outcome === 'timeout' &&
+        managed.child.exitCode === null &&
+        managed.child.signalCode === null
+      ) {
+        try {
+          managed.child.kill('SIGKILL')
+          log('manager', `sent SIGKILL to ${id.slice(0, 8)}`)
+        } catch {}
+        let killTimer: ReturnType<typeof setTimeout> | undefined
+        try {
+          await Promise.race([
+            exitPromise.catch(() => 1),
+            new Promise<void>(resolve => {
+              killTimer = setTimeout(resolve, 1000)
+              killTimer.unref?.()
+            }),
+          ])
+        } finally {
+          if (killTimer !== undefined) clearTimeout(killTimer)
+        }
+      }
+    } finally {
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
+    }
+
+    this.processes.delete(id)
     if (inst) {
       inst.status = 'stopped'
+      inst.exitCode = managed.child.exitCode ?? 1
+      inst.pid = undefined
     }
     return true
   }
@@ -94,7 +154,7 @@ export class ProcessManager {
   remove(id: string): boolean {
     const instance = this.instances.get(id)
     if (!instance) return false
-    if (instance.status === 'running') return false
+    if (instance.status === 'running' || this.processes.has(id)) return false
     instance.subscribers.clear()
     this.instances.delete(id)
     log('manager', `removed instance ${id.slice(0, 8)} group=${instance.group}`)
@@ -146,7 +206,9 @@ export class ProcessManager {
     try {
       await Promise.race([
         Promise.all(
-          running.map(([, managed]) => managed.exited.catch(() => {})),
+          running.map(([, managed]) =>
+            (managed.exited ?? waitForChildExit(managed.child)).catch(() => {}),
+          ),
         ),
         timeout,
       ])

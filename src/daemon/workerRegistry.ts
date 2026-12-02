@@ -804,6 +804,8 @@ export async function runScheduledWorker(
 
   let runningCount = 0
   const queuedCounts = new Map<string, number>()
+  const queuedTasks: ScheduledTaskConfig[] = []
+  const activePromises = new Set<Promise<void>>()
   const nextRunById = new Map<string, number>()
   const parsedCronById = new Map<
     string,
@@ -817,6 +819,13 @@ export async function runScheduledWorker(
     parsedCronById.set(task.id, fields)
     const next = computeNextCronRun(fields, nowDate)
     if (next) nextRunById.set(task.id, next.getTime())
+  }
+
+  const launchTask = (task: ScheduledTaskConfig): void => {
+    const p = runSingleTask(task).finally(() => {
+      activePromises.delete(p)
+    })
+    activePromises.add(p)
   }
 
   const runSingleTask = async (task: ScheduledTaskConfig): Promise<void> => {
@@ -871,6 +880,17 @@ export async function runScheduledWorker(
       clearTimeout(timeout)
       signal.removeEventListener('abort', onParentAbort)
       runningCount = Math.max(0, runningCount - 1)
+      while (
+        !signal.aborted &&
+        runningCount < maxConcurrent &&
+        queuedTasks.length > 0
+      ) {
+        const nextTask = queuedTasks.shift()!
+        const remaining = (queuedCounts.get(nextTask.id) ?? 1) - 1
+        if (remaining <= 0) queuedCounts.delete(nextTask.id)
+        else queuedCounts.set(nextTask.id, remaining)
+        launchTask(nextTask)
+      }
     }
   }
 
@@ -888,9 +908,10 @@ export async function runScheduledWorker(
 
         const queued = queuedCounts.get(task.id) ?? 0
         if (runningCount < maxConcurrent) {
-          void runSingleTask(task)
+          launchTask(task)
         } else if (queued < task.maxQueued) {
           queuedCounts.set(task.id, queued + 1)
+          queuedTasks.push(task)
           log(`[scheduled:${task.id}] queued (${queued + 1}/${task.maxQueued})`)
         } else {
           log(`[scheduled:${task.id}] dropped (maxConcurrent=${maxConcurrent})`)
@@ -900,6 +921,10 @@ export async function runScheduledWorker(
       }
     }
     await abortableSleep(soonestMs, signal)
+  }
+
+  while (activePromises.size > 0) {
+    await Promise.allSettled(activePromises)
   }
 }
 

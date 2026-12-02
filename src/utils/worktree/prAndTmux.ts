@@ -109,7 +109,7 @@ export async function resolvePrFetchSpecs(
 ): Promise<string[]> {
   const { code, stdout } = await execFileNoThrowWithCwd(
     gitExe(),
-    ['remote', 'get-url', 'origin'],
+    ['remote', 'get-url', '--', 'origin'],
     { cwd: repoRoot, preserveOutputOnError: false, env: gitWorktreeEnv() },
   )
   let remoteUrl: string | null =
@@ -127,12 +127,12 @@ export async function resolvePrFetchSpecs(
             .trim()
             .split(/\r?\n/)
             .map(s => s.trim())
-            .find(Boolean)
+            .find(s => s.length > 0 && !s.startsWith('-'))
         : undefined
     if (first) {
       const u = await execFileNoThrowWithCwd(
         gitExe(),
-        ['remote', 'get-url', first],
+        ['remote', 'get-url', '--', first],
         { cwd: repoRoot, preserveOutputOnError: false, env: gitWorktreeEnv() },
       )
       if (u.code === 0 && u.stdout.trim()) remoteUrl = u.stdout.trim()
@@ -195,7 +195,14 @@ export function generateTmuxSessionName(
 ): string {
   const repoName = basename(repoPath)
   const combined = `${repoName}_${branch}`
-  return combined.replace(/[/.]/g, '_')
+  const sanitized = combined.replace(/[/.]/g, '_')
+  // Prevent `-`-prefixed repo directories from injecting tmux options when
+  // passed to `tmux new-session -s` / `has-session -t` / `kill-session -t`.
+  return sanitized.startsWith('-') ? `_${sanitized}` : sanitized
+}
+
+function isSafeTmuxArg(value: string): boolean {
+  return value.length > 0 && !value.startsWith('-') && !value.includes('\0')
 }
 
 export async function isTmuxAvailable(): Promise<boolean> {
@@ -222,6 +229,12 @@ export async function createTmuxSessionForWorktree(
   sessionName: string,
   worktreePath: string,
 ): Promise<{ created: boolean; error?: string }> {
+  if (!isSafeTmuxArg(sessionName) || !isSafeTmuxArg(worktreePath)) {
+    return {
+      created: false,
+      error: 'Invalid tmux session name or worktree path',
+    }
+  }
   const { code, stderr } = await execFileNoThrow('tmux', [
     'new-session',
     '-d',
@@ -239,6 +252,9 @@ export async function createTmuxSessionForWorktree(
 }
 
 export async function killTmuxSession(sessionName: string): Promise<boolean> {
+  if (!isSafeTmuxArg(sessionName)) {
+    return false
+  }
   const { code } = await execFileNoThrow('tmux', [
     'kill-session',
     '-t',

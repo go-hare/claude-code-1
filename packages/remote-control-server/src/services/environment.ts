@@ -61,6 +61,7 @@ export function registerEnvironment(
         environmentId: record.id,
         title: req.machine_name || 'ACP Agent',
         source: 'acp',
+        username: req.username ?? record.username,
       })
       sessionId = session.id
     }

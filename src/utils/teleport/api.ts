@@ -20,6 +20,7 @@ import {
   getClaudeAIOAuthTokens,
 } from '../auth.js'
 import { getOAuthTokenFromFileDescriptor } from '../authFileDescriptor.js'
+import { validateBridgeId } from '../bridgeId.js'
 import { getGlobalConfig } from '../config.js'
 import { logForDebugging } from '../debug.js'
 import { parseGitHubRepository } from '../detectRepository.js'
@@ -75,7 +76,7 @@ export async function axiosGetWithRetry<T>(
 
   for (let attempt = 0; attempt <= MAX_TELEPORT_RETRIES; attempt++) {
     try {
-      return await axios.get<T>(url, config)
+      return await axios.get<T>(url, { maxRedirects: 0, ...config })
     } catch (error) {
       lastError = error
 
@@ -550,6 +551,7 @@ export async function fetchSession(
       'Cloud sessions are only available on the first-party Anthropic API provider.',
     )
   }
+  validateBridgeId(sessionId, 'sessionId')
   const accessToken =
     opts?.accessToken ?? (await prepareApiRequest()).accessToken
 
@@ -563,6 +565,7 @@ export async function fetchSession(
   }>(url, {
     headers,
     timeout: 15000,
+    maxRedirects: 0,
     validateStatus: status => status < 500,
   })
 
@@ -650,6 +653,7 @@ export async function sendPayloadToRemoteSession(
     }
   }
   try {
+    validateBridgeId(sessionId, 'sessionId')
     const { accessToken } = await prepareApiRequest()
     const url = `${getOauthConfig().BASE_API_URL}/v1/code/sessions/${sessionId}/events`
     const headers = getOAuthHeaders(accessToken)
@@ -661,6 +665,7 @@ export async function sendPayloadToRemoteSession(
         headers,
         validateStatus: status => status < 500,
         timeout: 30000,
+        maxRedirects: 0,
       },
     )
     if (response.status === 200 || response.status === 201) {
@@ -743,6 +748,7 @@ export async function updateSessionTitle(
   try {
     // densable UNi uses J7 (first-party); soft-fail boolean like densable
     if (getAPIProvider() !== 'firstParty') return false
+    validateBridgeId(sessionId, 'sessionId')
     const { accessToken } = await prepareApiRequest()
 
     const url = `${getOauthConfig().BASE_API_URL}/v1/code/sessions/${sessionId}`
@@ -756,6 +762,8 @@ export async function updateSessionTitle(
       { title },
       {
         headers,
+        timeout: 15000,
+        maxRedirects: 0,
         validateStatus: status => status < 500,
       },
     )
@@ -786,6 +794,7 @@ export async function markSessionRead(
 ): Promise<void> {
   try {
     if (getAPIProvider() !== 'firstParty') return
+    validateBridgeId(sessionId, 'sessionId')
     const { accessToken } = await prepareApiRequest()
     const url = `${getOauthConfig().BASE_API_URL}/v1/code/sessions/${sessionId}/mark_read`
     const response = await axios.post(
@@ -794,6 +803,7 @@ export async function markSessionRead(
       {
         headers: getOAuthHeaders(accessToken),
         timeout: 10_000,
+        maxRedirects: 0,
         validateStatus: s => s < 500,
       },
     )
@@ -818,6 +828,7 @@ export async function reportClientPresence(
 ): Promise<number | null> {
   try {
     if (getAPIProvider() !== 'firstParty') return null
+    validateBridgeId(sessionId, 'sessionId')
     const { accessToken } = await prepareApiRequest()
     const url = `${getOauthConfig().BASE_API_URL}/v1/code/sessions/${sessionId}/client/presence`
     const response = await axios.post(
@@ -826,6 +837,7 @@ export async function reportClientPresence(
       {
         headers: getOAuthHeaders(accessToken),
         timeout: 10_000,
+        maxRedirects: 0,
         validateStatus: s => s < 500,
       },
     )
@@ -935,6 +947,7 @@ export async function openCloudEventsSession(
       'Cloud sessions are only available on the first-party Anthropic API provider.',
     )
   }
+  validateBridgeId(sessionId, 'sessionId')
   const { accessToken } = await prepareApiRequest()
   const sessionUrl = `${getOauthConfig().BASE_API_URL}/v1/code/sessions/${sessionId}`
   const headers = await oauthHeadersWithTrustedDevice(accessToken)
@@ -951,6 +964,8 @@ export async function openCloudEventsSession(
   }
 }
 
+const DEFAULT_CLOUD_EVENTS_MAX_CONTENT_LENGTH = 32 * 1024 * 1024
+
 /**
  * densable `Le` — GET `${sessionUrl}/events` (15s, never-throw status, catch→null).
  */
@@ -960,15 +975,27 @@ export function getCloudSessionEventsPage(
   params: Record<string, unknown>,
   maxContentLength?: number,
 ): Promise<AxiosResponse<CloudEventsHttpBody> | null> {
+  const effectiveMaxContentLength =
+    typeof maxContentLength === 'number' &&
+    Number.isFinite(maxContentLength) &&
+    maxContentLength > 0
+      ? maxContentLength
+      : DEFAULT_CLOUD_EVENTS_MAX_CONTENT_LENGTH
   return axios
     .get<CloudEventsHttpBody>(`${sessionUrl}/events`, {
       headers,
       params,
       timeout: 15000,
+      maxRedirects: 0,
       validateStatus: () => true,
-      maxContentLength: maxContentLength ?? -1,
+      maxContentLength: effectiveMaxContentLength,
     })
-    .catch(() => null)
+    .catch(err => {
+      logForDebugging(
+        `[getCloudSessionEventsPage] request error: ${errorMessage(err)}`,
+      )
+      return null
+    })
 }
 
 /**

@@ -394,10 +394,15 @@ const METADATA_TYPE_MARKERS = [
   '"type":"agent-setting"',
   '"type":"mode"',
   '"type":"permission-mode"',
+  '"type":"repl-mode"',
   '"type":"session-model"',
   '"type":"worktree-state"',
   '"type":"dev-mods"',
   '"type":"bridge-session"',
+  '"type":"history-suppression"',
+  '"type":"relocated"',
+  '"type":"cost-state"',
+  '"type":"content-replacement"',
   '"type":"goal"',
   '"type":"goal-cleared"',
   '"type":"pr-link"',
@@ -405,8 +410,10 @@ const METADATA_TYPE_MARKERS = [
 export const METADATA_MARKER_BUFS = METADATA_TYPE_MARKERS.map(m =>
   Buffer.from(m),
 )
-// Longest marker is 24 bytes (`"type":"permission-mode"`); +1 for leading `{` = 25.
-export const METADATA_PREFIX_BOUND = 27
+// Must be >= longest marker + 1 (for leading `{`) so resolveMetadataBuf never
+// compares past the end of `carry` on straddling lines (e.g. 28-byte markers).
+export const METADATA_PREFIX_BOUND =
+  Math.max(...METADATA_MARKER_BUFS.map(b => b.length)) + 3
 
 export const LOW_MEMORY_CHUNK_BYTES = 256 * 1024
 export const LOW_MEMORY_MAX_LINE_BYTES = 16 * 1024 * 1024
@@ -547,7 +554,10 @@ export const RESERVED_AGENT_NAMES = new Set(['team-lead', 'main', 'lead'])
 
 export const RESUME_HEAD_FILENAME = 'resume-head.jsonl'
 export const RESUME_HEAD_VERSION = 1
-export const RESUME_HEAD_RULES = 1
+// Rules v2: full [0, boundaryOffset) metadata scan (no 1 MiB blind spot) +
+// expanded METADATA_TYPE_MARKERS (history-suppression, relocated, repl-mode,
+// cost-state, content-replacement). Cleanly invalidates stale v1 sidecars.
+export const RESUME_HEAD_RULES = 2
 export const RESUME_HEAD_MAX_BYTES = 1_048_576
 export const RESUME_HEAD_MIN_ROW_STRIDE = 32
 export const RESUME_HEAD_MAX_PRESERVED_BYTES = 8_388_608

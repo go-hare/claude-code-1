@@ -10,11 +10,7 @@ import {
   automationStatesEqual,
   getAutomationStateEventPayload,
 } from '../../services/automationState'
-import {
-  apiKeyAuth,
-  acceptCliHeaders,
-  sessionIngressAuth,
-} from '../../auth/middleware'
+import { acceptCliHeaders, sessionIngressAuth } from '../../auth/middleware'
 import { getEventBus } from '../../transport/event-bus'
 import { storeGetSessionWorker, storeUpsertSessionWorker } from '../../store'
 
@@ -116,24 +112,32 @@ app.post(
 
     const now = new Date()
     storeUpsertSessionWorker(sessionId, { lastHeartbeatAt: now })
+    getEventBus(sessionId).setWorkerConnected(true)
     touchSession(sessionId)
     return c.json({ status: 'ok', last_heartbeat_at: now.toISOString() }, 200)
   },
 )
 
 /** POST /v1/code/sessions/:id/worker/register — Register worker */
-app.post('/:id/worker/register', acceptCliHeaders, apiKeyAuth, async c => {
-  const sessionId = c.req.param('id')!
-  const session = getSession(sessionId)
-  if (!session) {
-    return c.json(
-      { error: { type: 'not_found', message: 'Session not found' } },
-      404,
-    )
-  }
+app.post(
+  '/:id/worker/register',
+  acceptCliHeaders,
+  sessionIngressAuth,
+  async c => {
+    const sessionId = c.req.param('id')!
+    const session = getSession(sessionId)
+    if (!session) {
+      return c.json(
+        { error: { type: 'not_found', message: 'Session not found' } },
+        404,
+      )
+    }
 
-  const epoch = incrementEpoch(sessionId)
-  return c.json({ worker_epoch: epoch }, 200)
-})
+    const epoch = incrementEpoch(sessionId)
+    storeUpsertSessionWorker(sessionId, { lastHeartbeatAt: new Date() })
+    getEventBus(sessionId).setWorkerConnected(true)
+    return c.json({ worker_epoch: epoch }, 200)
+  },
+)
 
 export default app

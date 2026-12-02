@@ -3,6 +3,7 @@ import {
   parseSseChunk,
   type SseParserState,
 } from '../../remote/SessionsV2Client.js'
+import { checkAndRefreshOAuthTokenIfNeeded } from '../../utils/auth.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { logError } from '../../utils/log.js'
 import type { BridgeSessionsWatchApi } from '../bridgeApi.js'
@@ -80,6 +81,7 @@ type BridgeWatchClock = {
 type BridgeWatchOptions = {
   api: BridgeSessionsWatchApi
   getAccessToken: () => Promise<string | undefined> | string | undefined
+  onAuth401?: (staleToken: string) => Promise<boolean> | boolean
   onFrame: (frame: BridgeWatchFrame) => void
   onDroppedFrame?: () => void
   onStateChange?: (state: BridgeWatchState, reason?: string) => void
@@ -372,11 +374,39 @@ export function createBridgeSessionsWatch(
     })
   }
 
+  let consecutiveAuth401Retries = 0
+  const MAX_CONSECUTIVE_AUTH_401_RETRIES = 2
+
+  async function tryRefreshAuthOn401(
+    staleToken: string,
+    gen: number,
+  ): Promise<string | undefined> {
+    if (consecutiveAuth401Retries >= MAX_CONSECUTIVE_AUTH_401_RETRIES) {
+      return undefined
+    }
+    consecutiveAuth401Retries++
+    try {
+      if (opts.onAuth401) {
+        const refreshed = await opts.onAuth401(staleToken)
+        if (!refreshed || gen !== generation) return undefined
+        const next = await opts.getAccessToken()
+        return next || undefined
+      }
+      await checkAndRefreshOAuthTokenIfNeeded()
+      if (gen !== generation) return undefined
+      const next = await opts.getAccessToken()
+      if (!next || next === staleToken) return undefined
+      return next
+    } catch {
+      return undefined
+    }
+  }
+
   async function runAttempt(
     gen: number,
     signal: AbortSignal,
   ): Promise<WatchEndOutcome> {
-    const token = await opts.getAccessToken()
+    let token = await opts.getAccessToken()
     if (gen !== generation) return { end: 'network' }
     if (!token) return { end: 'auth' }
 
@@ -387,15 +417,31 @@ export function createBridgeSessionsWatch(
     if (!(tokenAge >= 0 && tokenAge < WATCH_RESUME_TOKEN_TTL_MS)) {
       const waitMs = nextMintAtMonotonic - clock.monotonicNow()
       if (waitMs > 0) {
+        // Intentional local mint cooldown must not be miscounted as network silence
+        // by the connect watchdog: cancel watchdog while cooling down and re-arm after.
+        cancelWatchdog?.()
+        cancelWatchdog = undefined
         await waitDelay(waitMs, signal)
+        if (gen !== generation) return { end: 'network' }
+        lastActivity = stamp()
+        armWatchdog(gen)
       }
       if (gen !== generation) return { end: 'network' }
       lastActivity = stamp()
       resumeToken = undefined
       nextMintAtMonotonic =
         clock.monotonicNow() + WATCH_MINT_COOLDOWN_MS * (1 + 0.5 * rand())
-      const minted = await api.mintResumeToken(token, signal)
+      let minted = await api.mintResumeToken(token, signal)
       if (gen !== generation) return { end: 'network' }
+      if (minted.status === 401) {
+        const freshToken = await tryRefreshAuthOn401(token, gen)
+        if (gen !== generation) return { end: 'network' }
+        if (freshToken) {
+          token = freshToken
+          minted = await api.mintResumeToken(token, signal)
+          if (gen !== generation) return { end: 'network' }
+        }
+      }
       if (minted.status !== 200) {
         return minted.status === 404 || minted.status === 410
           ? { end: 'http_unexpected' }
@@ -411,10 +457,23 @@ export function createBridgeSessionsWatch(
     }
 
     if (resumeToken === undefined) return { end: 'network' }
-    const opened = await api.open(token, resumeToken.value, signal)
+    let opened = await api.open(token, resumeToken.value, signal)
     if (gen !== generation) {
       opened.body?.destroy()
       return { end: 'network' }
+    }
+    if (opened.status === 401) {
+      opened.body?.destroy()
+      const freshToken = await tryRefreshAuthOn401(token, gen)
+      if (gen !== generation) return { end: 'network' }
+      if (freshToken) {
+        token = freshToken
+        opened = await api.open(token, resumeToken.value, signal)
+        if (gen !== generation) {
+          opened.body?.destroy()
+          return { end: 'network' }
+        }
+      }
     }
     if (opened.status !== 200) {
       return opened.status === 410 && clock.now() - resumeToken.at < 30_000
@@ -424,6 +483,7 @@ export function createBridgeSessionsWatch(
     if (!opened.body) {
       return { end: 'not_event_stream' }
     }
+    consecutiveAuth401Retries = 0
     return readWatchStream(opened.body, signal, gen)
   }
 
@@ -467,6 +527,7 @@ export function createBridgeSessionsWatch(
         delayMs = computeBackoffMs(true)
         break
       case 'slept':
+        nextMintAtMonotonic = 0
         delayMs = 0
         break
       case 'closed':

@@ -5,7 +5,7 @@
  * No hook-forward fleet. No laptop FS engine. Seams for realpath `_t` + judge.
  */
 
-import { isAbsolute } from 'path'
+import { isAbsolute, posix } from 'path'
 
 /** gold leftover unique tI @181365189 — absolute path this version can place. */
 export function isPlaceableAbsolutePath(path: string): boolean {
@@ -801,9 +801,28 @@ function uniqueStrings(values: string[]): string[] {
  */
 export function extraReachVolumeRoots(
   judgement: ExtraReachJudgement,
-  _launchDir: string,
+  launchDir: string,
 ): string[] {
   if (judgement.verdict === 'foreign') return [judgement.spelling]
+  const roots: string[] = []
+  for (const candidate of [judgement.spelling, launchDir]) {
+    const drive = /^[A-Za-z]:[\\/]/.exec(candidate)
+    if (drive) {
+      roots.push(`${drive[0][0]!.toUpperCase()}:\\`)
+      continue
+    }
+    const unc = /^(\\\\[^\\]+\\[^\\]+)/.exec(candidate)
+    if (unc?.[1]) {
+      roots.push(unc[1])
+    }
+  }
+  if (roots.length > 0) return uniqueStrings(roots)
+  if (process.platform === 'win32') {
+    const sysDrive = process.env.SystemDrive
+    if (sysDrive && /^[A-Za-z]:$/.test(sysDrive)) {
+      return [`${sysDrive.toUpperCase()}\\`]
+    }
+  }
   return ['/']
 }
 
@@ -1601,6 +1620,27 @@ export function envAssignArgvRefuse(
   return
 }
 
+const DANGEROUS_GIT_CONFIG_KEY =
+  /^(?:core\.(?:fsmonitor|sshcommand|askpass|editor|pager|gitproxy)|credential(?:\..+)?\.helper|filter\..+\.(?:clean|smudge|process)|remote\..+\.(?:uploadpack|receivepack)|merge\..+\.driver|diff(?:\..+)?\.(?:external|textconv)|difftool(?:\..+)?\.cmd|mergetool(?:\..+)?\.cmd|gpg\.(?:\w+\.)?program|sequence\.editor|uploadpack\.packobjectshook|protocol\.ext\.allow)$/i
+
+function isGitPathInReachOrTraversal(
+  value: string,
+  ctx: ShellScanContext,
+): boolean {
+  if (value === '') return false
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(value)) return true
+  if (ctx.roots.length === 0) return false
+  let expanded = value
+  if (/^\$(?:HOME|\{HOME\})(?=\/|$)/.test(expanded)) {
+    expanded = ctx.home + expanded.replace(/^\$(?:HOME|\{HOME\})/, '')
+  } else if (/^~[A-Za-z0-9._-]*(?=\/|$)/.test(expanded)) {
+    expanded = ctx.home + expanded.replace(/^~[A-Za-z0-9._-]*/, '')
+  }
+  if (!expanded.startsWith('/')) return false
+  const norm = posix.normalize(expanded)
+  return ctx.roots.some(root => pathIsUnder(norm, posix.normalize(root)))
+}
+
 /**
  * leftover `pi` @202250082 BODY 1564 B — git argv scanner.
  */
@@ -1608,6 +1648,7 @@ export function gitArgvRefuse(
   argv: ArgvToken[],
   envTokens: ArgvToken[] = [],
   nested: string[] = [],
+  ctx: ShellScanContext = { roots: [], home: '' },
 ): string | undefined {
   if (
     envTokens.some(
@@ -1627,21 +1668,101 @@ export function gitArgvRefuse(
       g = argv[s]?.text
     } else if (h.startsWith('--config-env=')) g = h.slice(13)
     else if (/^-c./.test(h)) g = h.slice(2)
-    else if (/^--exec-path=(?![/~])/.test(h)) {
-      return gitExecPathInLaunchDirRefuseCopy()
+    else if (h === '--exec-path') {
+      s += 1
+      const execPath = argv[s]?.text ?? ''
+      if (
+        !isVouchedPath(execPath) ||
+        isGitPathInReachOrTraversal(execPath, ctx)
+      ) {
+        return gitExecPathInLaunchDirRefuseCopy()
+      }
+      continue
+    } else if (h.startsWith('--exec-path=')) {
+      const execPath = h.slice(12)
+      if (
+        !isVouchedPath(execPath) ||
+        isGitPathInReachOrTraversal(execPath, ctx)
+      ) {
+        return gitExecPathInLaunchDirRefuseCopy()
+      }
+      continue
+    } else if (
+      h === '--upload-pack' ||
+      h.startsWith('--upload-pack=') ||
+      h === '--receive-pack' ||
+      h.startsWith('--receive-pack=') ||
+      h === '-u' ||
+      /^-u./.test(h) ||
+      h === '--git-dir' ||
+      h.startsWith('--git-dir=') ||
+      h === '--work-tree' ||
+      h.startsWith('--work-tree=') ||
+      h === '-C' ||
+      /^-C./.test(h)
+    ) {
+      const flagName = h.includes('=')
+        ? h.slice(0, h.indexOf('='))
+        : /^-[uC]./.test(h)
+          ? h.slice(0, 2)
+          : h
+      return gitConfigRunsFromCheckoutRefuseCopy(flagName)
     }
     if (g === undefined) {
+      if (
+        h === 'archive' ||
+        h === 'push' ||
+        h === 'send-pack' ||
+        h === 'fetch-pack'
+      ) {
+        const rest = argv.slice(s + 1)
+        for (const tok of rest) {
+          if (
+            tok.text === '--exec' ||
+            tok.text.startsWith('--exec=') ||
+            tok.text === '--upload-pack' ||
+            tok.text.startsWith('--upload-pack=') ||
+            tok.text === '--receive-pack' ||
+            tok.text.startsWith('--receive-pack=')
+          ) {
+            return gitConfigRunsFromCheckoutRefuseCopy(
+              tok.text.includes('=')
+                ? tok.text.slice(0, tok.text.indexOf('='))
+                : tok.text,
+            )
+          }
+        }
+        continue
+      }
       if (/^(?:bisect|submodule|rebase)$/.test(h)) {
         const R = argv.slice(s + 1)
-        const I = R.findIndex(x => /^(?:run|foreach|-x|--exec)$/.test(x.text))
-        if (I !== -1 && R[I + 1] !== undefined) {
-          nested.push(
-            R.slice(I + 1)
-              .map(x => x.text)
-              .join(' '),
-          )
+        for (let idx = 0; idx < R.length; idx += 1) {
+          const tok = R[idx]!.text
+          if (tok.startsWith('--exec=')) {
+            nested.push(tok.slice(7))
+            continue
+          }
+          if (/^-x.+$/.test(tok)) {
+            nested.push(tok.slice(2))
+            continue
+          }
+          if (/^(?:run|foreach|-x|--exec)$/.test(tok)) {
+            if (R[idx + 1] !== undefined) {
+              if (tok === '-x' || tok === '--exec') {
+                nested.push(R[idx + 1]!.text)
+                idx += 1
+              } else {
+                nested.push(
+                  R.slice(idx + 1)
+                    .map(x => x.text)
+                    .join(' '),
+                )
+                break
+              }
+            }
+          }
         }
-        break
+        continue
       }
       continue
     }
@@ -1649,17 +1770,23 @@ export function gitArgvRefuse(
     const w = v === -1 ? g : g.slice(0, v)
     const b = v === -1 ? '' : g.slice(v + 1)
     if (/^core\.hookspath$/i.test(w)) {
-      if (!/^(?:\/|~\/)/.test(b) || /^~[+-]/.test(b)) {
+      if (
+        !/^(?:\/|~\/)/.test(b) ||
+        /^~[+-]/.test(b) ||
+        isGitPathInReachOrTraversal(b, ctx)
+      ) {
         return gitHooksPathOnRefuseCopy()
       }
-    } else if (/^include(?:if\.[^=]*)?\.path$/i.test(w) && !isVouchedPath(b)) {
+    } else if (
+      /^include(?:if\.[^=]*)?\.path$/i.test(w) &&
+      (!isVouchedPath(b) || isGitPathInReachOrTraversal(b, ctx))
+    ) {
       return gitConfigIncludedFromLaunchDirRefuseCopy()
     } else if (
       b.startsWith('!') ||
       (b.includes('/') && !/^[/~$]/.test(b)) ||
-      /^(?:core\.(?:fsmonitor|sshcommand|askpass|editor|pager|gitproxy)|credential\.helper|diff\.external|gpg\.(?:\w+\.)?program|sequence\.editor|uploadpack\.packobjectshook)$/i.test(
-        w,
-      )
+      isGitPathInReachOrTraversal(b, ctx) ||
+      DANGEROUS_GIT_CONFIG_KEY.test(w)
     ) {
       return gitConfigRunsFromCheckoutRefuseCopy(w)
     }
@@ -3551,7 +3678,7 @@ export function scanShellCommand(
   if (W !== undefined && W.text.endsWith('.dart') && isRelativeWordToken(W)) {
     return relativeScriptNameRefuseCopy()
   }
-  if (U === 'git') return gitArgvRefuse(n, r, nested)
+  if (U === 'git') return gitArgvRefuse(n, r, nested, ctx)
   if (U === 'java') {
     const D = n.findIndex(J => J.text === '-jar')
     const F = n.findIndex(J => /^(?:-cp|-classpath|--class-path)$/.test(J.text))

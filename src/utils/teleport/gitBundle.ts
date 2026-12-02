@@ -630,9 +630,20 @@ async function _bundleWithFallback(
     : (squashedTree ?? 'HEAD^{tree}')
   const parentArgs: string[] = []
   if (baseRef) {
+    if (baseRef.startsWith('-') || /[\0\r\n\s]/.test(baseRef)) {
+      return {
+        ok: false,
+        error: `Invalid baseRef: ${clipSeedGitError(baseRef, huOpts.hardened)}`,
+        failReason: 'git_error',
+      }
+    }
     const [headTree, baseTree] = await Promise.all(
       [treeRef, `${baseRef}^{tree}`].map(ref =>
-        runTCtHu(gitRoot, ['rev-parse', ref], huOpts),
+        runTCtHu(
+          gitRoot,
+          ['rev-parse', '--verify', '--end-of-options', ref],
+          huOpts,
+        ),
       ),
     )
     if (
@@ -647,11 +658,23 @@ async function _bundleWithFallback(
         failReason: 'no_changes',
       }
     }
-    const baseCommit = await runTCtHu(
-      gitRoot,
-      ['commit-tree', `${baseRef}^{tree}`, '-m', 'seed-base'],
-      huOpts,
-    )
+    const resolvedBaseTree =
+      baseTree.code === 0 && /^[0-9a-f]{40,64}$/.test(baseTree.stdout.trim())
+        ? baseTree.stdout.trim()
+        : null
+    const baseCommit =
+      resolvedBaseTree !== null
+        ? await runTCtHu(
+            gitRoot,
+            ['commit-tree', resolvedBaseTree, '-m', 'seed-base'],
+            huOpts,
+          )
+        : {
+            code: baseTree.code || 1,
+            stdout: '',
+            stderr: baseTree.stderr || 'invalid baseRef tree',
+            exitCode: baseTree.code || 1,
+          }
     if (baseCommit.code === 0) {
       parentArgs.push('-p', baseCommit.stdout.trim())
     } else {
@@ -722,6 +745,35 @@ async function _bundleWithFallback(
 // densable Jes opts: { cwd, signal, baseRef, forceScope } — baseRef is
 // ultrareview merge-base / EMPTY_TREE_SHA; forceScope:"squashed" for
 // no_merge_base empty-tree fallback (skip --all/HEAD tiers).
+function combineAbortSignalsCompat(signals: AbortSignal[]): {
+  signal: AbortSignal
+  dispose: () => void
+} {
+  if (typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any(signals), dispose: () => {} }
+  }
+  const ac = new AbortController()
+  const cleanups: Array<() => void> = []
+  for (const s of signals) {
+    if (s.aborted) {
+      ac.abort(s.reason)
+      break
+    }
+    const onAbort = () => {
+      if (!ac.signal.aborted) ac.abort(s.reason)
+    }
+    s.addEventListener('abort', onAbort, { once: true })
+    cleanups.push(() => s.removeEventListener('abort', onAbort))
+  }
+  return {
+    signal: ac.signal,
+    dispose: () => {
+      for (const fn of cleanups) fn()
+      cleanups.length = 0
+    },
+  }
+}
+
 export async function createAndUploadGitBundle(
   config: FilesApiConfig,
   opts?: {
@@ -767,12 +819,12 @@ export async function createAndUploadGitBundle(
   // `await using T` — X4n lives until this function returns.
   const harden = shouldRunSeedListingGate(opts?.hardenForDeviceSessions)
   const budget = harden ? AbortSignal.timeout(180000) : undefined
+  const combinedSignal =
+    budget !== undefined && opts?.signal !== undefined
+      ? combineAbortSignalsCompat([opts.signal, budget])
+      : undefined
   const signal =
-    budget === undefined
-      ? opts?.signal
-      : opts?.signal === undefined
-        ? budget
-        : AbortSignal.any([opts.signal, budget])
+    combinedSignal?.signal ?? (budget === undefined ? opts?.signal : budget)
   const abortedUpload = (): BundleUploadResult => {
     if (opts?.signal?.aborted === true || budget?.aborted !== true) {
       return { success: false, error: 'Bundle cancelled' }
@@ -1279,6 +1331,7 @@ export async function createAndUploadGitBundle(
       }
     }
   } finally {
+    combinedSignal?.dispose()
     if (admin?.kind === 'made') await admin.dispose()
   }
 }

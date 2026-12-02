@@ -19,7 +19,7 @@
 import { feature } from 'bun:bundle'
 import type { Dirent } from 'fs'
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'fs/promises'
-import { dirname, join } from 'path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'path'
 import {
   getOriginalCwd,
   getSessionId,
@@ -37,6 +37,7 @@ import { sanitizePath } from './path.js'
 import { getBootstrapSessionHost, HostSlot } from './sessionHost.js'
 import {
   getProjectDirNameOverride,
+  isSafeSessionId,
   projectDirNameOverrideCacheKey,
 } from './sessionStoragePortable.js'
 
@@ -142,6 +143,33 @@ function getSessionPathsHostState(): SessionPathsHostState {
   return sessionPathsHostSlot.of(getBootstrapSessionHost())
 }
 
+const SAFE_AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_@-]{0,127}$/
+const SAFE_SUBDIR_SEG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
+const WIN_RESERVED_SEGMENT_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i
+
+/**
+ * Strictly validate an agentId before interpolating it into `agent-${agentId}.jsonl`.
+ * Rejects path separators (`/`, `\`), `.` / `..`, NUL, control characters, whitespace,
+ * leading hyphens, Windows reserved device names, and empty/overlong strings.
+ */
+export function isSafeAgentId(agentId: unknown): agentId is string {
+  if (typeof agentId !== 'string') return false
+  if (!SAFE_AGENT_ID_RE.test(agentId)) return false
+  if (WIN_RESERVED_SEGMENT_RE.test(agentId)) return false
+  return true
+}
+
+function isSafeAgentSubdir(subdir: string): boolean {
+  if (!subdir || subdir.includes('\\') || subdir.includes('\0')) return false
+  const parts = subdir.split('/')
+  return (
+    parts.length > 0 &&
+    parts.every(
+      p => SAFE_SUBDIR_SEG_RE.test(p) && !WIN_RESERVED_SEGMENT_RE.test(p),
+    )
+  )
+}
+
 // In-memory map of agentId → subdirectory for grouping related subagent
 // transcripts (e.g. workflow runs write to subagents/workflows/<runId>/).
 // Populated before the agent runs; consulted by getAgentTranscriptPath.
@@ -149,6 +177,12 @@ export function setAgentTranscriptSubdir(
   agentId: string,
   subdir: string,
 ): void {
+  if (!isSafeAgentId(agentId)) {
+    throw new Error(`Invalid agentId for transcript subdir: ${agentId}`)
+  }
+  if (!isSafeAgentSubdir(subdir)) {
+    throw new Error(`Invalid transcript subdir: ${subdir}`)
+  }
   getSessionPathsHostState().agentTranscriptSubdirs.set(agentId, subdir)
 }
 
@@ -157,16 +191,36 @@ export function clearAgentTranscriptSubdir(agentId: string): void {
 }
 
 export function getAgentTranscriptPath(agentId: AgentId): string {
+  if (!isSafeAgentId(agentId)) {
+    throw new Error('Invalid agentId for transcript path')
+  }
   // Same sessionProjectDir consistency as getTranscriptPathForSession —
   // subagent transcripts live under the session dir, so if the session
   // transcript is at sessionProjectDir, subagent transcripts are too.
   const projectDir = getSessionProjectDir() ?? getProjectDir(getOriginalCwd())
   const sessionId = getSessionId()
+  if (
+    !sessionId ||
+    sessionId === '.' ||
+    sessionId === '..' ||
+    sessionId.includes('/') ||
+    sessionId.includes('\\') ||
+    sessionId.includes('\0')
+  ) {
+    throw new Error('Invalid sessionId for agent transcript path')
+  }
   const subdir = getSessionPathsHostState().agentTranscriptSubdirs.get(agentId)
-  const base = subdir
-    ? join(projectDir, sessionId, 'subagents', subdir)
-    : join(projectDir, sessionId, 'subagents')
-  return join(base, `agent-${agentId}.jsonl`)
+  if (subdir !== undefined && !isSafeAgentSubdir(subdir)) {
+    throw new Error('Invalid agent transcript subdir')
+  }
+  const subagentsRoot = join(projectDir, sessionId, 'subagents')
+  const base = subdir ? join(subagentsRoot, subdir) : subagentsRoot
+  const filePath = join(base, `agent-${agentId}.jsonl`)
+  const rel = relative(resolve(subagentsRoot), resolve(filePath))
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error('Agent transcript path escapes subagents directory')
+  }
+  return filePath
 }
 
 function getAgentMetadataPath(agentId: AgentId): string {
@@ -323,8 +377,8 @@ export async function writeAgentMetadata(
       // Best-effort preserve; fall through to write as given.
     }
   }
-  await mkdir(dirname(path), { recursive: true })
-  await writeFile(path, JSON.stringify(toWrite))
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  await writeFile(path, JSON.stringify(toWrite), { mode: 0o600 })
 }
 
 export async function readAgentMetadata(
@@ -496,8 +550,8 @@ export async function writeMainSessionObserverPointer(
     return
   }
   const path = getMainSessionObserverPointerPath(sessionId)
-  await mkdir(dirname(path), { recursive: true })
-  await writeFile(path, JSON.stringify(pointer))
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  await writeFile(path, JSON.stringify(pointer), { mode: 0o600 })
 }
 
 export async function readMainSessionObserverPointer(
@@ -585,6 +639,9 @@ function getRemoteAgentsDir(): string {
 }
 
 function getRemoteAgentMetadataPath(taskId: string): string {
+  if (!isSafeAgentId(taskId)) {
+    throw new Error('Invalid taskId for remote agent metadata path')
+  }
   return join(getRemoteAgentsDir(), `remote-agent-${taskId}.meta.json`)
 }
 
@@ -609,8 +666,8 @@ export async function writeRemoteAgentMetadata(
     return
   }
   const path = getRemoteAgentMetadataPath(taskId)
-  await mkdir(dirname(path), { recursive: true })
-  await writeFile(path, JSON.stringify(metadata))
+  await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+  await writeFile(path, JSON.stringify(metadata), { mode: 0o600 })
 }
 
 export async function readRemoteAgentMetadata(
@@ -682,6 +739,7 @@ export async function listRemoteAgentMetadata(): Promise<
 
 // ── sessionIdExists / getNodeEnv ──
 export function sessionIdExists(sessionId: string): boolean {
+  if (!isSafeSessionId(sessionId)) return false
   const projectDir = getProjectDir(getOriginalCwd())
   const sessionFile = join(projectDir, `${sessionId}.jsonl`)
   const fs = getFsImplementation()

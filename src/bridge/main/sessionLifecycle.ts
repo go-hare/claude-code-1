@@ -170,6 +170,7 @@ export function createOnSessionDone(
     sessionWorktrees,
     timedOutSessions,
     titledSessions,
+    derivedTitles,
     v2Sessions,
     crashedSessionIds,
     keptOfflineWorktrees,
@@ -200,6 +201,7 @@ export function createOnSessionDone(
       titleWriter.forget(compatId)
       logger.removeSession(compatId)
       titledSessions.delete(compatId)
+      derivedTitles.delete(compatId)
       v2Sessions.delete(sessionId)
       // Clear per-session timeout timer
       const timer = sessionTimers.get(sessionId)
@@ -613,7 +615,7 @@ export async function dispatchWorkItem(
         `spawning session: sessionId=${sessionId} sdkUrl=${sdkUrl}` +
           ` useCcrV2=${useCcrV2} workerEpoch=${workerEpoch}` +
           ` dir=${sessionDir}` +
-          ` accessToken=${secret.session_ingress_token ? secret.session_ingress_token.slice(0, 8) + '...' : 'NONE'}`,
+          ` accessToken=${secret.session_ingress_token ? '[REDACTED]' : 'NONE'}`,
       )
       // densable RQt autoDefault/artifact/machineSettings — stamp child env on spawn only.
       let autoDefault = false

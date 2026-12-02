@@ -1,5 +1,7 @@
 import axios from 'axios'
+import { validateBridgeId } from '../utils/bridgeId.js'
 import { jsonParse, jsonStringify } from '../utils/slowOperations.js'
+import { isLocalhostUrl } from './debugUtils.js'
 import type { WorkSecret } from './types.js'
 
 /** Decode a base64url-encoded work secret and validate its version. */
@@ -39,8 +41,8 @@ export function decodeWorkSecret(secret: string): WorkSecret {
  * and /v1/ for production (Envoy rewrites /v1/ → /v2/).
  */
 export function buildSdkUrl(apiBaseUrl: string, sessionId: string): string {
-  const isLocalhost =
-    apiBaseUrl.includes('localhost') || apiBaseUrl.includes('127.0.0.1')
+  validateBridgeId(sessionId, 'sessionId')
+  const isLocalhost = isLocalhostUrl(apiBaseUrl)
   const protocol = apiBaseUrl.startsWith('https') ? 'wss' : 'ws'
   const version = isLocalhost ? 'v2' : 'v1'
   const host = apiBaseUrl.replace(/^https?:\/\//, '').replace(/\/+$/, '')
@@ -82,6 +84,7 @@ export function buildCCRv2SdkUrl(
   apiBaseUrl: string,
   sessionId: string,
 ): string {
+  validateBridgeId(sessionId, 'sessionId')
   const base = apiBaseUrl.replace(/\/+$/, '')
   return `${base}/v1/code/sessions/${sessionId}`
 }
@@ -108,6 +111,7 @@ export async function registerWorker(
         'anthropic-version': '2023-06-01',
       },
       timeout: 10_000,
+      maxRedirects: 0,
     },
   )
   // protojson serializes int64 as a string to avoid JS number precision loss;

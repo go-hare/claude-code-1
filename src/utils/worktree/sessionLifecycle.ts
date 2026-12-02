@@ -1,7 +1,6 @@
 import { lstat, realpath, utimes } from 'fs/promises'
 import { basename, resolve } from 'path'
 import { getSessionId } from '../../bootstrap/state.js'
-import { saveCurrentProjectConfig } from '../config.js'
 import { getCwd, hasScopedCwd, setCwd } from '../cwd.js'
 import { logForDebugging } from '../debug.js'
 import { hasActiveSessionAls } from '../sessionRoot.js'
@@ -26,7 +25,9 @@ import {
   type WorktreeSession,
   clearActiveWorktreeSession,
   getCurrentWorktreeSession,
+  getHostOwnedWorktreeLockToken,
   gitWorktreeEnv,
+  persistActiveWorktreeSessionToProjectConfig,
   setCurrentWorktreeSession,
 } from './constantsAndState.js'
 import {
@@ -39,21 +40,20 @@ import {
   resolveWorktreeExitTargetDir,
   validateWorktreeSlug,
   worktreeBranchName,
+  worktreePathIdentityKey,
 } from './pathAndSymlinkSafety.js'
 import {
   cleanupWorktreeReftableAdminDir,
   deleteWorktreeBranch,
   listPorcelainWorktrees,
-  porcelainLockReason,
   resolveWorktreeAdminDir,
 } from './gitRefsAndInspection.js'
 import {
-  canReapDespiteLock,
   lockClaudeWorktree,
   releaseOwnWorktreeLock,
+  releaseWorktreeLockIfReapable,
   resolveWorktreeLockGitRoot,
   restoreWorktreeConfigExtension,
-  unlockAgentWorktree,
   worktreeLockNamesThisProcess,
 } from './locksAndConfig.js'
 import { getOrCreateWorktree } from './creationAndSetup.js'
@@ -99,6 +99,7 @@ export async function enterExistingWorktreeSession(
       await releaseOwnWorktreeLock(
         prev.worktreePath,
         resolveWorktreeLockGitRoot(prev.originalCwd, prev.worktreePath),
+        prev.lockOwnerToken,
       )
     }
   }
@@ -129,10 +130,7 @@ export async function enterExistingWorktreeSession(
   }
   setCurrentWorktreeSession(enteredSession)
 
-  saveCurrentProjectConfig(current => ({
-    ...current,
-    activeWorktreeSession: enteredSession,
-  }))
+  persistActiveWorktreeSessionToProjectConfig(enteredSession)
 
   return enteredSession
 }
@@ -199,6 +197,7 @@ export async function adoptWorktreeForBgBoot(
   if (!locked) {
     return null
   }
+  const adoptedKey = worktreePathIdentityKey(realCwd)
   const session: WorktreeSession = {
     originalCwd: gitRoot,
     worktreePath: cwd,
@@ -208,12 +207,10 @@ export async function adoptWorktreeForBgBoot(
     sessionId: getSessionId(),
     hookBased: false,
     enteredExisting: false,
+    lockOwnerToken: getHostOwnedWorktreeLockToken(adoptedKey),
   }
   setCurrentWorktreeSession(session)
-  saveCurrentProjectConfig(current => ({
-    ...current,
-    activeWorktreeSession: session,
-  }))
+  persistActiveWorktreeSessionToProjectConfig(session)
   return session
 }
 
@@ -234,6 +231,7 @@ export async function createWorktreeForSession(
   // refuse must leave getCurrentWorktreeSession() unchanged. Disk orphan
   // on ODt fail is also SEA; do not invent cleanup.
   let session: WorktreeSession
+  let lockedGitRoot: string | undefined
   const hookResult = await executeWorktreeCreateHook(slug)
   if (hookResult) {
     // Official 2.1.325 #2364: refuse hook paths going through a symlink inside the project.
@@ -287,6 +285,12 @@ export async function createWorktreeForSession(
       slug,
       'session',
     )
+    const wtKey = worktreePathIdentityKey(
+      await realpath(worktreePath).catch(() => worktreePath),
+    )
+    if (locked) {
+      lockedGitRoot = gitRoot
+    }
     session = {
       originalCwd,
       worktreePath,
@@ -300,20 +304,31 @@ export async function createWorktreeForSession(
       enteredExisting: locked ? undefined : true,
       usedSparsePaths:
         (getInitialSettings().worktree?.sparsePaths?.length ?? 0) > 0,
+      ...(locked
+        ? { lockOwnerToken: getHostOwnedWorktreeLockToken(wtKey) }
+        : {}),
     }
   }
 
-  await assertIsolationWorktreeAllowed(
-    session.worktreePath,
-    [],
-    liveLaunchDirs(originalCwd, findCanonicalGitRoot(originalCwd)),
-  )
+  try {
+    await assertIsolationWorktreeAllowed(
+      session.worktreePath,
+      [],
+      liveLaunchDirs(originalCwd, findCanonicalGitRoot(originalCwd)),
+    )
+  } catch (error) {
+    if (lockedGitRoot && !session.hookBased && !session.enteredExisting) {
+      await releaseOwnWorktreeLock(
+        session.worktreePath,
+        lockedGitRoot,
+        session.lockOwnerToken,
+      ).catch(() => {})
+    }
+    throw error
+  }
 
   setCurrentWorktreeSession(session)
-  saveCurrentProjectConfig(current => ({
-    ...current,
-    activeWorktreeSession: session,
-  }))
+  persistActiveWorktreeSessionToProjectConfig(session)
 
   return session
 }
@@ -352,6 +367,7 @@ export async function keepWorktree(): Promise<void> {
       await releaseOwnWorktreeLock(
         worktreePath,
         isExistingDirectorySync(lockGitRoot) ? lockGitRoot : targetDir,
+        session.lockOwnerToken,
       )
     }
 
@@ -359,10 +375,7 @@ export async function keepWorktree(): Promise<void> {
     setCurrentWorktreeSession(null)
 
     // Update config
-    saveCurrentProjectConfig(current => ({
-      ...current,
-      activeWorktreeSession: undefined,
-    }))
+    persistActiveWorktreeSessionToProjectConfig(null, session.sessionId)
 
     logForDebugging(
       `Linked worktree preserved at: ${worktreePath}${worktreeBranch ? ` on branch: ${worktreeBranch}` : ''}`,
@@ -427,16 +440,22 @@ export async function cleanupWorktree(persist?: {
 
     if (!hookRemoved) {
       try {
-        const lockReason = await porcelainLockReason(worktreePath, gitRoot)
-        if (!canReapDespiteLock(lockReason)) {
+        const lockRelease = await releaseWorktreeLockIfReapable(
+          worktreePath,
+          gitRoot,
+          { expectedOwnerToken: session.lockOwnerToken },
+        )
+        if (lockRelease.unreadable) {
+          throw new Error('cannot read the worktree registry')
+        }
+        if (!lockRelease.unlocked) {
           logForDebugging(
-            `cleanupWorktree: kept ${worktreePath} — locked by another live Claude Code process, or with a reason we did not write (${lockReason || 'no reason'})`,
+            `cleanupWorktree: kept ${worktreePath} — locked by another live Claude Code process, or with a reason we did not write (${lockRelease.lockReason || 'no reason'})`,
             { level: 'warn' },
           )
           clearActiveWorktreeSession()
           return false
         }
-        await unlockAgentWorktree(worktreePath, gitRoot)
         let skipReparse = false
         if (hookBased && getPlatform() === 'windows') {
           const listed = await listPorcelainWorktrees(gitRoot).catch(() => null)
@@ -466,7 +485,7 @@ export async function cleanupWorktree(persist?: {
         const { code: removeCode, stderr: removeError } =
           await execFileNoThrowWithCwd(
             gitExe(),
-            ['worktree', 'remove', '--force', worktreePath],
+            ['worktree', 'remove', '--force', '--', worktreePath],
             { cwd: gitRoot, env: gitWorktreeEnv() },
           )
         if (removeCode !== 0) {
@@ -590,14 +609,16 @@ export async function createAgentWorktree(slug: string): Promise<{
     logForDebugging(`Resuming existing agent worktree at: ${worktreePath}`)
   }
 
-  // densable Cjr @216895517 — agents always take the lock (kind=agent).
-  await lockClaudeWorktree(worktreePath, gitRoot, slug, 'agent')
-
+  // Verify isolation containment BEFORE locking so a refused worktree never
+  // strands a live-PID lock until process exit.
   await assertIsolationWorktreeAllowed(
     worktreePath,
     [],
     liveLaunchDirs(fromCwd, gitRoot),
   )
+
+  // densable Cjr @216895517 — agents always take the lock (kind=agent).
+  await lockClaudeWorktree(worktreePath, gitRoot, slug, 'agent')
 
   return { worktreePath, worktreeBranch, headCommit, gitRoot }
 }

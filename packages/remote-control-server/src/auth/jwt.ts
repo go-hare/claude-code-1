@@ -28,8 +28,19 @@ function base64urlDecode(str: string): string {
   return Buffer.from(padded, 'base64').toString('utf-8')
 }
 
+function getSigningKeys(): string[] {
+  return (process.env.RCS_API_KEYS ?? '')
+    .split(',')
+    .map(key => key.trim())
+    .filter(Boolean)
+}
+
 function getSigningKeyOptional(): string | null {
-  return process.env.RCS_API_KEYS?.split(',').filter(Boolean)[0] ?? null
+  return getSigningKeys()[0] ?? null
+}
+
+export function hasJwtSigningKey(): boolean {
+  return getSigningKeyOptional() !== null
 }
 
 function getSigningKey(): string {
@@ -67,8 +78,8 @@ export function generateWorkerJwt(
  * Uses timing-safe comparison to prevent timing attacks.
  */
 export function verifyWorkerJwt(token: string): JwtPayload | null {
-  const signingKey = getSigningKeyOptional()
-  if (!signingKey) return null
+  const signingKeys = getSigningKeys()
+  if (signingKeys.length === 0) return null
 
   const parts = token.split('.')
   if (parts.length !== 3) return null
@@ -90,20 +101,26 @@ export function verifyWorkerJwt(token: string): JwtPayload | null {
     return null
   }
 
-  // Verify signature
+  // Verify signature against ALL configured RCS_API_KEYS to support key rotation
   const signingInput = `${headerB64}.${payloadB64}`
-  const expectedSig = createHmac('sha256', signingKey)
-    .update(signingInput)
-    .digest()
   const actualSig = Buffer.from(
     signatureB64.replace(/-/g, '+').replace(/_/g, '/'),
     'base64',
   )
+  let signatureMatches = false
+  for (const key of signingKeys) {
+    const expectedSig = createHmac('sha256', key).update(signingInput).digest()
+    if (
+      expectedSig.length === actualSig.length &&
+      timingSafeEqual(expectedSig, actualSig)
+    ) {
+      signatureMatches = true
+      break
+    }
+  }
+  if (!signatureMatches) return null
 
-  if (expectedSig.length !== actualSig.length) return null
-  if (!timingSafeEqual(expectedSig, actualSig)) return null
-
-  // Decode & validate payload
+  // Decode & validate payload (including mandatory `role === 'worker'`)
   try {
     const parsed: unknown = JSON.parse(base64urlDecode(payloadB64))
     if (!parsed || typeof parsed !== 'object') return null
@@ -112,7 +129,8 @@ export function verifyWorkerJwt(token: string): JwtPayload | null {
       typeof payload.exp !== 'number' ||
       !Number.isFinite(payload.exp) ||
       typeof payload.session_id !== 'string' ||
-      payload.session_id.length === 0
+      payload.session_id.length === 0 ||
+      payload.role !== 'worker'
     ) {
       return null
     }

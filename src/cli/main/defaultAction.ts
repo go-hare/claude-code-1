@@ -36,6 +36,7 @@ import {
   getFeatureValue_CACHED_MAY_BE_STALE,
   hasGrowthBookEnvOverride,
   initializeGrowthBook,
+  resetGrowthBook,
 } from '../../services/analytics/growthbook.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -103,6 +104,7 @@ import { setAllHookEventsEnabled } from '../../utils/hooks/hookEvents.js'
 import { safeParseJSON } from '../../utils/json.js'
 import { logError } from '../../utils/log.js'
 import { applyConfigEnvironmentVariables } from '../../utils/managedEnv.js'
+import { configureGlobalAgents } from '../../utils/proxy.js'
 import {
   getDefaultMainLoopModel,
   getUserSpecifiedModelSetting,
@@ -1176,7 +1178,29 @@ export async function runDefaultAction(params: {
   }
 
   if (getIsNonInteractiveSession()) {
+    const prevTransportEnv = [
+      process.env.HTTPS_PROXY,
+      process.env.https_proxy,
+      process.env.HTTP_PROXY,
+      process.env.http_proxy,
+      process.env.NO_PROXY,
+      process.env.no_proxy,
+      process.env.ANTHROPIC_BASE_URL,
+    ]
     applyConfigEnvironmentVariables()
+    const nextTransportEnv = [
+      process.env.HTTPS_PROXY,
+      process.env.https_proxy,
+      process.env.HTTP_PROXY,
+      process.env.http_proxy,
+      process.env.NO_PROXY,
+      process.env.no_proxy,
+      process.env.ANTHROPIC_BASE_URL,
+    ]
+    if (nextTransportEnv.some((v, i) => v !== prevTransportEnv[i])) {
+      configureGlobalAgents()
+      resetGrowthBook({ preservePendingExposures: true })
+    }
     void getSystemContext()
     void getUserContext()
     void ensureModelStringsInitialized()

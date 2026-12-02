@@ -1,4 +1,6 @@
-import { lstat, realpath } from 'fs/promises'
+import { randomBytes } from 'crypto'
+import { constants as fsConstants } from 'fs'
+import { lstat, open, realpath, stat, unlink } from 'fs/promises'
 import { join } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
 import { logForDebugging } from '../debug.js'
@@ -6,6 +8,7 @@ import { errorMessage, getErrnoCode, isENOENT } from '../errors.js'
 import { execFileNoThrowWithCwd } from '../execFileNoThrow.js'
 import {
   getCommonDir,
+  isSafeRefName,
   resolveGitDir,
   resolveRef,
 } from '../git/gitFilesystem.js'
@@ -19,16 +22,24 @@ import {
   buildProcessStartIdentityFields,
   isProcessGone,
   isProcessRunning,
+  isSameProcess,
   ownProcStartAsync,
   processLstartMatches,
+  provenSameProcessAsync,
 } from '../genericProcessUtils.js'
+import { sleep } from '../sleep.js'
 import {
   CLAUDE_WORKTREE_LOCK_REASON,
   ENABLED_WORKTREE_CONFIG_KEY,
   type PorcelainWorktree,
   STALE_LOCK_RELEASE_CAP,
+  deleteHostOwnedWorktreeLockToken,
+  getActiveWorktreeHost,
   getCurrentWorktreeSession,
+  getHostOwnedWorktreeLockToken,
+  getWorktreeHostLockId,
   gitWorktreeEnv,
+  setHostOwnedWorktreeLockToken,
 } from './constantsAndState.js'
 import {
   isRefusedWorktreeSweepPath,
@@ -40,36 +51,239 @@ import {
   listPorcelainWorktrees,
   porcelainLockReason,
   resolveOriginHeadRef,
+  resolveWorktreeGitAdminDir,
   unlinkDanglingWorktreeGitPointer,
   writeWorktreeBaseline,
 } from './gitRefsAndInspection.js'
 
-/**
- * densable Tjr — lock pid is some other live process.
- * `n===process.pid || !j_(n)` → false.
- */
-function isForeignLiveWorktreeLock(lockReason: string): boolean {
+type InProcessWorktreeLockEntry = {
+  ownerToken: string
+  host: object
+  worktreeKey: string
+  kind: 'session' | 'agent'
+}
+
+const activeInProcessLocks = new Map<string, InProcessWorktreeLockEntry>()
+const inProcessLockOpTails = new Map<string, Promise<void>>()
+
+const LOCK_OP_GUARD_FILE = 'claude-lock-op.lock'
+const LOCK_OP_GUARD_RETRIES = 12
+const LOCK_OP_GUARD_RETRY_MS = 25
+const LOCK_OP_GUARD_STALE_MS = 10_000
+
+type ParsedWorktreeLock = {
+  pid: number
+  procStart: string | undefined
+  ownerToken: string | undefined
+}
+
+function parseWorktreeLock(
+  lockReason: string | undefined,
+): ParsedWorktreeLock | null {
+  if (lockReason === undefined || lockReason.length > 512) return null
   const match = lockReason.match(CLAUDE_WORKTREE_LOCK_REASON)
-  if (!match) return false
-  const pid = Number(match[1])
-  if (pid === process.pid || !isProcessRunning(pid)) return false
+  if (!match) return null
+  return {
+    pid: Number(match[1]),
+    procStart: match[2],
+    ownerToken: match[3],
+  }
+}
+
+function unregisterInProcessLockToken(ownerToken: string | undefined): void {
+  if (!ownerToken) return
+  const entry = activeInProcessLocks.get(ownerToken)
+  if (entry) {
+    activeInProcessLocks.delete(ownerToken)
+    if (entry.host === getActiveWorktreeHost()) {
+      deleteHostOwnedWorktreeLockToken(entry.worktreeKey, ownerToken)
+    }
+  }
+}
+
+async function resolveWorktreeIdentityKey(
+  worktreePath: string,
+): Promise<string> {
+  return worktreePathIdentityKey(
+    await realpath(worktreePath).catch(() => worktreePath),
+  )
+}
+
+async function readAdminDirLockReason(
+  adminDir: string | null,
+): Promise<{ ok: true; reason: string | undefined } | { ok: false }> {
+  if (!adminDir) return { ok: false }
+  const lockedFile = join(adminDir, 'locked')
+  const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0
+  let fh: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    fh = await open(lockedFile, fsConstants.O_RDONLY | noFollowFlag)
+    const st = await fh.stat()
+    if (!st.isFile()) return { ok: false }
+    const content = await fh.readFile({ encoding: 'utf8' })
+    return { ok: true, reason: content.trim() }
+  } catch (err) {
+    if (isENOENT(err)) return { ok: true, reason: undefined }
+    return { ok: false }
+  } finally {
+    await fh?.close().catch(() => {})
+  }
+}
+
+async function readCurrentWorktreeLockReason(
+  worktreePath: string,
+  gitRoot: string,
+  adminDir: string | null,
+): Promise<string | undefined> {
+  const direct = await readAdminDirLockReason(adminDir)
+  if (direct.ok) {
+    return direct.reason
+  }
+  return porcelainLockReason(worktreePath, gitRoot)
+}
+
+/**
+ * Serialize lock inspection + unlock/re-lock operations per worktree across
+ * both in-process hosts/tasks and concurrent processes via an exclusive
+ * `O_CREAT|O_EXCL` advisory guard file inside the worktree's git admin dir.
+ */
+async function withWorktreeLockOp<T>(
+  worktreePath: string,
+  fn: (ctx: { worktreeKey: string; adminDir: string | null }) => Promise<T>,
+): Promise<T> {
+  const worktreeKey = await resolveWorktreeIdentityKey(worktreePath)
+  const prev = inProcessLockOpTails.get(worktreeKey) ?? Promise.resolve()
+  let releaseInProcess!: () => void
+  const next = new Promise<void>(resolve => {
+    releaseInProcess = resolve
+  })
+  inProcessLockOpTails.set(worktreeKey, next)
+  await prev
+  let guardPath: string | null = null
+  try {
+    const adminDir = await resolveWorktreeGitAdminDir(worktreePath)
+    if (adminDir) {
+      const candidateGuard = join(adminDir, LOCK_OP_GUARD_FILE)
+      for (let attempt = 0; attempt < LOCK_OP_GUARD_RETRIES; attempt++) {
+        try {
+          const fh = await open(
+            candidateGuard,
+            fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
+            0o600,
+          )
+          await fh.writeFile(`${process.pid}\n`, 'utf8').catch(() => {})
+          await fh.close().catch(() => {})
+          guardPath = candidateGuard
+          break
+        } catch (err) {
+          if (getErrnoCode(err) !== 'EEXIST') {
+            break
+          }
+          const st = await stat(candidateGuard).catch(() => null)
+          if (st && Date.now() - st.mtimeMs > LOCK_OP_GUARD_STALE_MS) {
+            await unlink(candidateGuard).catch(() => {})
+            continue
+          }
+          await sleep(LOCK_OP_GUARD_RETRY_MS)
+        }
+      }
+    }
+    return await fn({ worktreeKey, adminDir })
+  } finally {
+    if (guardPath) {
+      await unlink(guardPath).catch(() => {})
+    }
+    releaseInProcess()
+    if (inProcessLockOpTails.get(worktreeKey) === next) {
+      inProcessLockOpTails.delete(worktreeKey)
+    }
+  }
+}
+
+function isSameProcessForeignOwner(
+  ownerToken: string | undefined,
+  opts?: { expectedOwnerToken?: string; allowSameHostAgent?: boolean },
+): boolean {
+  if (ownerToken === undefined) {
+    return false
+  }
+  const active = activeInProcessLocks.get(ownerToken)
+  if (active) {
+    if (opts?.expectedOwnerToken !== undefined) {
+      return ownerToken !== opts.expectedOwnerToken
+    }
+    if (active.host !== getActiveWorktreeHost()) {
+      return true
+    }
+    if (!opts?.allowSameHostAgent && active.kind === 'agent') {
+      return true
+    }
+    return false
+  }
+  if (opts?.expectedOwnerToken !== undefined) {
+    return ownerToken !== opts.expectedOwnerToken
+  }
+  return false
+}
+
+/**
+ * densable Tjr — lock belongs to some other live process, or to another live
+ * host / concurrent owner in this same process. Honors the `start` token to
+ * defeat PID reuse and the `owner` token to prevent same-process collisions.
+ */
+function isForeignLiveWorktreeLock(
+  lockReason: string,
+  opts?: { expectedOwnerToken?: string; allowSameHostAgent?: boolean },
+): boolean {
+  const parsed = parseWorktreeLock(lockReason)
+  if (!parsed) return false
+  if (parsed.pid === process.pid) {
+    if (
+      parsed.procStart !== undefined &&
+      !isSameProcess(process.pid, parsed.procStart)
+    ) {
+      return false
+    }
+    return isSameProcessForeignOwner(parsed.ownerToken, {
+      expectedOwnerToken: opts?.expectedOwnerToken,
+      allowSameHostAgent: opts?.allowSameHostAgent ?? true,
+    })
+  }
+  if (!isProcessRunning(parsed.pid)) return false
+  if (
+    parsed.procStart !== undefined &&
+    !isSameProcess(parsed.pid, parsed.procStart)
+  ) {
+    return false
+  }
   return true
 }
 
 /**
- * densable WHt — foreign live lock whose start token still matches.
- * `n!==process.pid && j_(n) && await WF(n, t[2])`.
+ * densable WHt — foreign live lock whose start token still matches, OR a live
+ * lock held by another host/agent owner in this same process.
  */
 async function isForeignLiveWorktreeLockWithStart(
   lockReason: string | undefined,
+  opts?: { expectedOwnerToken?: string; allowSameHostAgent?: boolean },
 ): Promise<boolean> {
-  const match = lockReason?.match(CLAUDE_WORKTREE_LOCK_REASON)
-  if (!match) return false
-  const pid = Number(match[1])
+  const parsed = parseWorktreeLock(lockReason)
+  if (!parsed) return false
+  if (parsed.pid === process.pid) {
+    if (
+      parsed.procStart !== undefined &&
+      !(await processLstartMatches(process.pid, parsed.procStart))
+    ) {
+      return false
+    }
+    return isSameProcessForeignOwner(parsed.ownerToken, {
+      expectedOwnerToken: opts?.expectedOwnerToken,
+      allowSameHostAgent: opts?.allowSameHostAgent ?? true,
+    })
+  }
   return (
-    pid !== process.pid &&
-    isProcessRunning(pid) &&
-    (await processLstartMatches(pid, match[2]))
+    isProcessRunning(parsed.pid) &&
+    (await processLstartMatches(parsed.pid, parsed.procStart))
   )
 }
 
@@ -77,18 +291,42 @@ async function isForeignLiveWorktreeLockWithStart(
  * densable One — ok to remove: no lock, or our/dead `fH` lock.
  * Unknown lock reason → false (keep).
  */
-export function canReapDespiteLock(lockReason: string | undefined): boolean {
+export function canReapDespiteLock(
+  lockReason: string | undefined,
+  opts?: { expectedOwnerToken?: string },
+): boolean {
   if (lockReason === undefined) return true
   if (!CLAUDE_WORKTREE_LOCK_REASON.test(lockReason)) return false
-  return !isForeignLiveWorktreeLock(lockReason)
+  return !isForeignLiveWorktreeLock(lockReason, {
+    expectedOwnerToken: opts?.expectedOwnerToken,
+    allowSameHostAgent: true,
+  })
 }
 
-/** densable ajr — fH lock whose pid is gone (`$ee`, not `!j_`). */
-function isDeadClaudeWorktreeLock(lockReason: string | undefined): boolean {
-  if (lockReason === undefined || lockReason.length > 512) return false
-  const match = lockReason.match(CLAUDE_WORKTREE_LOCK_REASON)
-  if (!match) return false
-  return isProcessGone(Number(match[1]))
+export async function canReapDespiteLockAsync(
+  lockReason: string | undefined,
+  opts?: { expectedOwnerToken?: string },
+): Promise<boolean> {
+  if (lockReason === undefined) return true
+  if (!CLAUDE_WORKTREE_LOCK_REASON.test(lockReason)) return false
+  return !(await isForeignLiveWorktreeLockWithStart(lockReason, {
+    expectedOwnerToken: opts?.expectedOwnerToken,
+    allowSameHostAgent: true,
+  }))
+}
+
+/** densable ajr — fH lock whose pid is gone (`$ee`) or whose start token proves PID reuse. */
+async function isDeadClaudeWorktreeLockAsync(
+  lockReason: string | undefined,
+): Promise<boolean> {
+  const parsed = parseWorktreeLock(lockReason)
+  if (!parsed) return false
+  if (isProcessGone(parsed.pid)) return true
+  if (parsed.pid !== process.pid && parsed.procStart !== undefined) {
+    const same = await provenSameProcessAsync(parsed.pid, parsed.procStart)
+    if (same === false) return true
+  }
+  return false
 }
 
 /** densable ylu / claudeWorktreeLockPid — parse Claude lock pid from porcelain. */
@@ -98,6 +336,13 @@ export function parseClaudeWorktreeLockPid(
   const match = lockReason?.match(CLAUDE_WORKTREE_LOCK_REASON)
   if (!match) return null
   return Number(match[1])
+}
+
+export function parseClaudeWorktreeLockOwner(
+  lockReason: string | undefined,
+): string | null {
+  const match = lockReason?.match(CLAUDE_WORKTREE_LOCK_REASON)
+  return match?.[3] ?? null
 }
 
 /** densable ylu — export-table alias of parseClaudeWorktreeLockPid. */
@@ -126,7 +371,7 @@ export function resolveWorktreeLockGitRoot(
 
 /**
  * densable Cjr @216881038 / lockAgentWorktree — `git worktree lock --reason`.
- * Returns true when this process owns (or re-took) the lock; false → guest.
+ * Returns true when this host/caller owns (or re-took) the lock; false → guest.
  */
 export async function lockClaudeWorktree(
   worktreePath: string,
@@ -139,57 +384,128 @@ export async function lockClaudeWorktree(
     const procStart = buildProcessStartIdentityFields(
       await ownProcStartAsync(),
     ).procStart
-    const reason = procStart
+    const ownerToken = `${getWorktreeHostLockId()}-${randomBytes(6).toString('hex')}`
+    const baseReason = procStart
       ? `claude ${kind} ${name} (pid ${process.pid} start ${procStart})`
       : `claude ${kind} ${name} (pid ${process.pid})`
+    const reason = `${baseReason.slice(0, -1)} owner ${ownerToken})`
+    const currentHost = getActiveWorktreeHost()
+
     const tryLock = () =>
       execFileNoThrowWithCwd(
         gitExe(),
-        ['worktree', 'lock', '--reason', reason, worktreePath],
+        ['worktree', 'lock', '--reason', reason, '--', worktreePath],
         { cwd: gitRoot, env: gitWorktreeEnv() },
       )
-    const first = await tryLock()
-    if (first.code === 0) return true
-    let existing: string | undefined
-    try {
-      existing = await porcelainLockReason(worktreePath, gitRoot)
-    } catch (error) {
-      logForDebugging(
-        `[worktree] failed to lock ${kind} worktree ${worktreePath} and could not read the registry (${errorMessage(error)}); treating this session as a guest`,
-      )
-      return false
+
+    const recordAcquired = async (worktreeKey: string): Promise<void> => {
+      activeInProcessLocks.set(ownerToken, {
+        ownerToken,
+        host: currentHost,
+        worktreeKey,
+        kind,
+      })
+      if (kind === 'session') {
+        setHostOwnedWorktreeLockToken(worktreeKey, ownerToken)
+      }
     }
-    if (existing === undefined) {
-      // Lock failed and porcelain shows no lock — do not claim ownership
-      // (would unlock on exit via releaseOwnWorktreeLock / enteredExisting).
-      logForDebugging(
-        `[worktree] failed to lock ${kind} worktree ${worktreePath}: ${first.stderr.trim()}; treating this session as a guest`,
-      )
-      return false
-    }
-    if (
-      !CLAUDE_WORKTREE_LOCK_REASON.test(existing) ||
-      isForeignLiveWorktreeLock(existing)
-    ) {
-      logForDebugging(
-        `[worktree] ${worktreePath} is already locked (${existing || 'no reason'}); leaving the existing lock in place — this session is a guest, not the owner`,
-      )
-      return false
-    }
-    if (
-      Number(existing.match(CLAUDE_WORKTREE_LOCK_REASON)?.[1]) === process.pid
-    ) {
-      return true
-    }
-    await unlockAgentWorktree(worktreePath, gitRoot)
-    const second = await tryLock()
-    if (second.code !== 0) {
-      logForDebugging(
-        `[worktree] failed to re-lock ${kind} worktree ${worktreePath} after clearing a stale lock: ${second.stderr.trim()}; treating this session as a guest`,
-      )
-      return false
-    }
-    return true
+
+    return await withWorktreeLockOp(
+      worktreePath,
+      async ({ worktreeKey, adminDir }) => {
+        const first = await tryLock()
+        if (first.code === 0) {
+          await recordAcquired(worktreeKey)
+          return true
+        }
+        let existing: string | undefined
+        try {
+          existing = await readCurrentWorktreeLockReason(
+            worktreePath,
+            gitRoot,
+            adminDir,
+          )
+        } catch (error) {
+          logForDebugging(
+            `[worktree] failed to lock ${kind} worktree ${worktreePath} and could not read the registry (${errorMessage(error)}); treating this session as a guest`,
+          )
+          return false
+        }
+        if (existing === undefined) {
+          // Lock failed and porcelain shows no lock — do not claim ownership
+          // (would unlock on exit via releaseOwnWorktreeLock / enteredExisting).
+          logForDebugging(
+            `[worktree] failed to lock ${kind} worktree ${worktreePath}: ${first.stderr.trim()}; treating this session as a guest`,
+          )
+          return false
+        }
+        if (
+          !CLAUDE_WORKTREE_LOCK_REASON.test(existing) ||
+          (await isForeignLiveWorktreeLockWithStart(existing, {
+            allowSameHostAgent: false,
+          }))
+        ) {
+          logForDebugging(
+            `[worktree] ${worktreePath} is already locked (${existing || 'no reason'}); leaving the existing lock in place — this session is a guest, not the owner`,
+          )
+          return false
+        }
+        const parsedExisting = parseWorktreeLock(existing)
+        if (parsedExisting && parsedExisting.pid === process.pid) {
+          const sameProc =
+            parsedExisting.procStart === undefined ||
+            (await processLstartMatches(process.pid, parsedExisting.procStart))
+          if (sameProc) {
+            if (parsedExisting.ownerToken === undefined) {
+              // Legacy same-process lock without owner token: only session re-entry
+              // may treat it as already ours; concurrent agents remain guests.
+              return kind === 'session'
+            }
+            const active = activeInProcessLocks.get(parsedExisting.ownerToken)
+            if (
+              active &&
+              active.host === currentHost &&
+              active.kind === 'session' &&
+              kind === 'session' &&
+              getHostOwnedWorktreeLockToken(worktreeKey) ===
+                parsedExisting.ownerToken
+            ) {
+              return true
+            }
+            // Active lock belongs to another host or another agent in this process.
+            if (active) {
+              logForDebugging(
+                `[worktree] ${worktreePath} is already locked by another in-process owner (${existing}); leaving the existing lock in place — this session is a guest, not the owner`,
+              )
+              return false
+            }
+          }
+        }
+        // Existing lock is stale/dead — re-verify atomically before unlocking and re-locking.
+        const latest = await readCurrentWorktreeLockReason(
+          worktreePath,
+          gitRoot,
+          adminDir,
+        )
+        if (latest !== existing) {
+          logForDebugging(
+            `[worktree] lock on ${worktreePath} changed concurrently during stale-lock recovery; treating this session as a guest`,
+          )
+          return false
+        }
+        await unlockAgentWorktree(worktreePath, gitRoot)
+        unregisterInProcessLockToken(parsedExisting?.ownerToken)
+        const second = await tryLock()
+        if (second.code !== 0) {
+          logForDebugging(
+            `[worktree] failed to re-lock ${kind} worktree ${worktreePath} after clearing a stale lock: ${second.stderr.trim()}; treating this session as a guest`,
+          )
+          return false
+        }
+        await recordAcquired(worktreeKey)
+        return true
+      },
+    )
   } catch (error) {
     logForDebugging(
       `[worktree] failed to lock ${kind} worktree ${worktreePath}: ${errorMessage(error)}; treating this session as a guest`,
@@ -199,34 +515,109 @@ export async function lockClaudeWorktree(
 }
 
 /**
- * densable U @204223670 — porcelain lock pid is this process.
+ * densable U @204223670 — porcelain lock belongs to this process (and this host
+ * when an owner token is present).
  */
 export async function worktreeLockNamesThisProcess(
   worktreePath: string,
   gitRoot: string,
 ): Promise<boolean> {
   try {
-    return (
-      parseClaudeWorktreeLockPid(
-        await porcelainLockReason(worktreePath, gitRoot),
-      ) === process.pid
-    )
+    const reason = await porcelainLockReason(worktreePath, gitRoot)
+    if (parseClaudeWorktreeLockPid(reason) !== process.pid) {
+      return false
+    }
+    const parsed = parseWorktreeLock(reason)
+    if (!parsed) return false
+    if (
+      parsed.procStart !== undefined &&
+      !(await processLstartMatches(process.pid, parsed.procStart))
+    ) {
+      return false
+    }
+    if (parsed.ownerToken !== undefined) {
+      const active = activeInProcessLocks.get(parsed.ownerToken)
+      if (active && active.host !== getActiveWorktreeHost()) {
+        return false
+      }
+    }
+    return true
   } catch {
     return false
   }
 }
 
 /**
+ * Atomically verify lock ownership inside the per-worktree lock-op guard and
+ * unlock only if the lock is absent or confirmed reapable / owned by caller.
+ * Returns `true` if unlocked (or already unlocked), `false` if held by a
+ * foreign live owner or unknown reason.
+ */
+export async function releaseWorktreeLockIfReapable(
+  worktreePath: string,
+  gitRoot: string,
+  opts?: { expectedOwnerToken?: string; requireDead?: boolean },
+): Promise<{ unlocked: boolean; lockReason?: string; unreadable?: boolean }> {
+  return withWorktreeLockOp(worktreePath, async ({ worktreeKey, adminDir }) => {
+    let reason: string | undefined
+    try {
+      reason = await readCurrentWorktreeLockReason(
+        worktreePath,
+        gitRoot,
+        adminDir,
+      )
+    } catch {
+      return { unlocked: false, unreadable: true }
+    }
+    if (reason === undefined) {
+      deleteHostOwnedWorktreeLockToken(worktreeKey, opts?.expectedOwnerToken)
+      return { unlocked: true }
+    }
+    if (opts?.requireDead) {
+      if (
+        !(await isDeadClaudeWorktreeLockAsync(reason)) ||
+        !(await canReapDespiteLockAsync(reason))
+      ) {
+        return { unlocked: false, lockReason: reason }
+      }
+    } else if (
+      !(await canReapDespiteLockAsync(reason, {
+        expectedOwnerToken: opts?.expectedOwnerToken,
+      }))
+    ) {
+      return { unlocked: false, lockReason: reason }
+    }
+    await unlockAgentWorktree(worktreePath, gitRoot)
+    const ownerToken = parseClaudeWorktreeLockOwner(reason) ?? undefined
+    unregisterInProcessLockToken(ownerToken)
+    deleteHostOwnedWorktreeLockToken(
+      worktreeKey,
+      opts?.expectedOwnerToken ?? ownerToken,
+    )
+    return { unlocked: true, lockReason: reason }
+  })
+}
+
+/**
  * densable Ejr / releaseOwnWorktreeLock @216880667.
- * Unlock when One/canReapDespiteLock says the porcelain lock is ours or dead.
+ * Unlock atomically when the lock is ours (matching owner token) or dead.
  */
 export async function releaseOwnWorktreeLock(
   worktreePath: string,
   gitRoot: string,
+  expectedOwnerToken?: string,
 ): Promise<void> {
   try {
-    if (canReapDespiteLock(await porcelainLockReason(worktreePath, gitRoot))) {
-      await unlockAgentWorktree(worktreePath, gitRoot)
+    const worktreeKey = await resolveWorktreeIdentityKey(worktreePath)
+    const token =
+      expectedOwnerToken ?? getHostOwnedWorktreeLockToken(worktreeKey)
+    const result = await releaseWorktreeLockIfReapable(worktreePath, gitRoot, {
+      expectedOwnerToken: token,
+    })
+    if (result.unreadable) {
+      logForDebugging(
+        `[worktree] left the lock on ${worktreePath} — cannot read the worktree registry to verify ownership`,
+      )
     }
   } catch (error) {
     logForDebugging(
@@ -235,11 +626,11 @@ export async function releaseOwnWorktreeLock(
   }
 }
 
-/** densable One / mayReleaseWorktreeLock — export alias of canReapDespiteLock. */
+/** densable One / mayReleaseWorktreeLock — async check honoring start & owner tokens. */
 export async function mayReleaseWorktreeLock(
   lockReason: string | undefined,
 ): Promise<boolean> {
-  return canReapDespiteLock(lockReason)
+  return canReapDespiteLockAsync(lockReason)
 }
 
 /** densable OI / unlockAgentWorktree. */
@@ -247,10 +638,14 @@ export async function unlockAgentWorktree(
   worktreePath: string,
   gitRoot: string,
 ): Promise<void> {
-  await execFileNoThrowWithCwd(gitExe(), ['worktree', 'unlock', worktreePath], {
-    cwd: gitRoot,
-    env: gitWorktreeEnv(),
-  })
+  await execFileNoThrowWithCwd(
+    gitExe(),
+    ['worktree', 'unlock', '--', worktreePath],
+    {
+      cwd: gitRoot,
+      env: gitWorktreeEnv(),
+    },
+  )
 }
 
 /**
@@ -284,7 +679,7 @@ export async function releaseStaleClaudeWorktreeLocks(
       continue
     }
     if (isRefusedWorktreeSweepPath(row.worktreePath)) continue
-    if (!isDeadClaudeWorktreeLock(row.lockReason)) continue
+    if (!(await isDeadClaudeWorktreeLockAsync(row.lockReason))) continue
     const hasGit = await lstat(join(row.worktreePath, '.git')).then(
       () => true,
       () => false,
@@ -309,22 +704,20 @@ export async function releaseStaleClaudeWorktreeLocks(
     ) {
       continue
     }
-    const reread = await listPorcelainWorktrees(gitRoot).catch(
-      (error: unknown) => {
-        logForDebugging(
-          `releaseStaleClaudeWorktreeLocks: kept ${row.worktreePath} — cannot re-read the worktree registry at release time (${errorMessage(error)})`,
-        )
-        return [] as PorcelainWorktree[]
-      },
+    const released = await releaseWorktreeLockIfReapable(
+      row.worktreePath,
+      gitRoot,
+      { requireDead: true },
     )
-    const live = reread.find(item => item.worktreePath === row.worktreePath)
-    if (
-      !isDeadClaudeWorktreeLock(live?.lockReason) ||
-      !canReapDespiteLock(live?.lockReason)
-    ) {
+    if (released.unreadable) {
+      logForDebugging(
+        `releaseStaleClaudeWorktreeLocks: kept ${row.worktreePath} — cannot re-read the worktree registry at release time`,
+      )
       continue
     }
-    await unlockAgentWorktree(row.worktreePath, gitRoot)
+    if (!released.unlocked || released.lockReason === undefined) {
+      continue
+    }
     attempted++
   }
   if (attempted > 0) {
@@ -452,9 +845,10 @@ export async function resetResumedWorktreeIfFullyUpstream(
   } catch {
     return null
   }
+  if (!isSafeRefName(originSha)) return null
   const reset = await execFileNoThrowWithCwd(
     gitExe(),
-    ['reset', '--hard', originSha],
+    ['reset', '--hard', '--end-of-options', originSha],
     { cwd: worktreePath, env: gitWorktreeEnv() },
   )
   if (reset.code !== 0) return null
@@ -477,7 +871,7 @@ export async function teardownFailedWorktreeCreate(
   if (await isWorktreePathRemovable(worktreePath)) {
     await execFileNoThrowWithCwd(
       gitExe(),
-      ['worktree', 'remove', '--force', worktreePath],
+      ['worktree', 'remove', '--force', '--', worktreePath],
       { cwd: repoRoot, env: gitWorktreeEnv() },
     )
     if (opts?.prune) {

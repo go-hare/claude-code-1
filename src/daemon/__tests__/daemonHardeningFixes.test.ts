@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import { spawnSync } from 'node:child_process'
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -90,6 +91,7 @@ describe('Daemon hardening fixes (S7 + M1 + M2 + L2)', () => {
     }
     delete process.env.CLAUDE_BG_RENDEZVOUS_SOCK
     delete process.env.CLAUDE_BG_RV_AUTH
+    delete process.env.CLAUDE_BG_SOCKET_TOKENS_PATH
     for (const dir of tempDirs.splice(0)) {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -385,5 +387,87 @@ describe('Daemon hardening fixes (S7 + M1 + M2 + L2)', () => {
     expect(res.status).toBe(1)
     const errContent = readFileSync(`${sockPath}.err`, 'utf8')
     expect(errContent).toContain('refusing to start unauthenticated')
+  })
+
+  test('A-M6: rendezvousServer fails closed on unreadable/missing-rvAuth tokens file, scrubs & unlinks tokens file, and caps pre-auth buffer', async () => {
+    if (process.platform === 'win32') return
+    const dir = makeTempDir('rv-m6-')
+
+    // 1. Missing tokens file -> fails CLOSED (no socket created) and scrubs env
+    const sock1 = join(dir, 'rv1.sock')
+    process.env.CLAUDE_BG_RENDEZVOUS_SOCK = sock1
+    process.env.CLAUDE_BG_SOCKET_TOKENS_PATH = join(dir, 'missing.tokens.json')
+    await startRendezvousServer()
+    expect(process.env.CLAUDE_BG_SOCKET_TOKENS_PATH).toBeUndefined()
+    expect(existsSync(sock1)).toBe(false)
+    stopRendezvousServer()
+
+    // 2. Tokens file without rvAuth -> fails CLOSED, scrubs env, and unlinks tokens file
+    const sock2 = join(dir, 'rv2.sock')
+    const partialTokens = join(dir, 'partial.tokens.json')
+    writeFileSync(
+      partialTokens,
+      JSON.stringify({ ptyAuth: 'only-pty' }),
+      'utf8',
+    )
+    process.env.CLAUDE_BG_RENDEZVOUS_SOCK = sock2
+    process.env.CLAUDE_BG_SOCKET_TOKENS_PATH = partialTokens
+    await startRendezvousServer()
+    expect(process.env.CLAUDE_BG_SOCKET_TOKENS_PATH).toBeUndefined()
+    expect(existsSync(partialTokens)).toBe(false)
+    expect(existsSync(sock2)).toBe(false)
+    stopRendezvousServer()
+
+    // 3. Valid tokens file -> unlinks tokens file, scrubs env, enforces rvAuth,
+    //    and disconnects unauthenticated clients flooding >64 KiB without newline
+    const sock3 = join(dir, 'rv3.sock')
+    const validTokens = join(dir, 'valid.tokens.json')
+    const rvSecret = mintPtyAuthToken()
+    writeFileSync(
+      validTokens,
+      JSON.stringify({ ptyAuth: 'pty-tok', rvAuth: rvSecret }),
+      'utf8',
+    )
+    process.env.CLAUDE_BG_RENDEZVOUS_SOCK = sock3
+    process.env.CLAUDE_BG_SOCKET_TOKENS_PATH = validTokens
+    await startRendezvousServer()
+    expect(process.env.CLAUDE_BG_SOCKET_TOKENS_PATH).toBeUndefined()
+    expect(existsSync(validTokens)).toBe(false)
+    expect(existsSync(sock3)).toBe(true)
+
+    try {
+      const floodDisconnected = await new Promise<boolean>(resolve => {
+        const s = new Socket()
+        s.once('connect', () => {
+          s.write('A'.repeat(70 * 1024))
+        })
+        s.once('close', () => resolve(true))
+        s.once('error', () => resolve(true))
+        s.connect(sock3)
+      })
+      expect(floodDisconnected).toBe(true)
+
+      // Authenticated supervisor still connects cleanly with rvSecret
+      let ready = false
+      const rv = connectRendezvous(
+        sock3,
+        () => {},
+        () => {},
+        () => {
+          ready = true
+        },
+        rvSecret,
+      )
+      try {
+        for (let i = 0; i < 40 && !ready; i++) {
+          await new Promise(r => setTimeout(r, 15))
+        }
+        expect(ready).toBe(true)
+      } finally {
+        rv.close()
+      }
+    } finally {
+      stopRendezvousServer()
+    }
   })
 })

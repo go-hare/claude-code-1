@@ -52,6 +52,13 @@ import {
 } from '../sandbox/sandbox-adapter.js'
 import { SETTING_SOURCES, type SettingSource } from '../settings/constants.js'
 import { getSettingsForSource } from '../settings/settings.js'
+import {
+  dropPreSettingsEnvSnapshot,
+  findDriftedEnvKey as findDriftedEnvKeyBase,
+  getPreSettingsEnvSnapshot,
+  peekPreSettingsEnvSnapshot,
+  resolvePreSettingsEnvSnapshot,
+} from './seedGitEnvSnapshot.js'
 import { seedPathContains } from './seedGitInclude.js'
 
 /** densable `Fe` (`_` @ `_752`) */
@@ -148,11 +155,6 @@ class SeedGitHardenedHostState {
   pathFilterCache = new Map<string, string>()
   /** densable `xn` — `Ir` caches successful `$e` only */
   gitWhichCache = new Map<string, string>()
-  /**
-   * densable `_612` `oe.preSettingsEnvSnapshot`.
-   * `get` lazily freezes `{...process.env}`; `peek`/`j()` is undefined until then.
-   */
-  preSettingsEnvSnapshot: NodeJS.ProcessEnv | undefined = undefined
   windowsAppsAliasCache: { key: string; aliasDirs: string[] } | undefined =
     undefined
   /** densable `_615` `S` host `ensured` */
@@ -208,25 +210,30 @@ function envGet(env: NodeJS.ProcessEnv, name: string): string | undefined {
   return key === undefined ? undefined : env[key]
 }
 
+export {
+  dropPreSettingsEnvSnapshot,
+  getPreSettingsEnvSnapshot,
+  peekPreSettingsEnvSnapshot,
+  resolvePreSettingsEnvSnapshot,
+}
+
 /**
- * densable `OYb` / `Ge` — first call captures process-start env.
- * Export so settings/bootstrap can import later.
+ * Checks whether any key in `keys` drifted in `currentEnv` compared to the
+ * pre-settings startup snapshot. When `allowTrustedOverlay` is true, non-home
+ * keys matching trusted settings (`seedGitRe()`) are permitted.
  */
-export function getPreSettingsEnvSnapshot(): NodeJS.ProcessEnv {
-  const hostState = getSeedGitHostState()
-  return (hostState.preSettingsEnvSnapshot ??= Object.freeze({
-    ...process.env,
-  }))
-}
-
-/** densable `PYb` / `ot` / `j()` */
-export function peekPreSettingsEnvSnapshot(): NodeJS.ProcessEnv | undefined {
-  return getSeedGitHostState().preSettingsEnvSnapshot
-}
-
-/** densable `RYb` / `SYb` / `st` / `it` */
-export function dropPreSettingsEnvSnapshot(): void {
-  getSeedGitHostState().preSettingsEnvSnapshot = undefined
+export function findDriftedEnvKey(
+  keys: readonly string[],
+  opts?: {
+    currentEnv?: NodeJS.ProcessEnv
+    allowTrustedOverlay?: boolean
+    strictKeys?: readonly string[]
+  },
+): string | undefined {
+  return findDriftedEnvKeyBase(keys, {
+    ...opts,
+    trustedOverlay: opts?.allowTrustedOverlay ? seedGitRe() : undefined,
+  })
 }
 
 /** densable `j` / `_612` `PYb` / `ot` */
@@ -328,7 +335,10 @@ export function seedGitVn(): NodeJS.ProcessEnv {
 /** densable `_825` `ft` */
 function seedGitFt(dir: string): boolean {
   if (!isAbsolute(dir)) return false
-  return WIN_PATH_ENTRY.test(dir)
+  if (getPlatform() === 'windows') {
+    return WIN_PATH_ENTRY.test(dir)
+  }
+  return dir.startsWith('/')
 }
 
 /** densable `_841` `kr` */
@@ -620,7 +630,31 @@ export function seedGitS(env: NodeJS.ProcessEnv = process.env): string {
   const dir = join(seedGitN(env), 'claude')
   if (dir !== hostState.seedGitSEnsured) {
     if (typeof process.getuid === 'function') {
-      mkdirSync(dir, { recursive: true, mode: 448 })
+      const uid = process.getuid()
+      try {
+        const st = lstatSync(dir)
+        if (st.isSymbolicLink() || !st.isDirectory() || st.uid !== uid) {
+          throw new Error(
+            `Refusing unsafe seed temp directory ${dir}: expected user-owned directory`,
+          )
+        }
+      } catch (err) {
+        const code =
+          err !== null &&
+          typeof err === 'object' &&
+          'code' in err &&
+          typeof err.code === 'string'
+            ? err.code
+            : undefined
+        if (code !== 'ENOENT') throw err
+        mkdirSync(dir, { recursive: true, mode: 448 })
+      }
+      const post = lstatSync(dir)
+      if (post.isSymbolicLink() || !post.isDirectory() || post.uid !== uid) {
+        throw new Error(
+          `Refusing unsafe seed temp directory ${dir}: expected user-owned directory`,
+        )
+      }
       chmodSync(dir, 448)
     } else {
       try {
@@ -1029,11 +1063,16 @@ export function jailSeedGitEnv(
     path !== '' &&
     (reach.some(root => seedPathContains(root, path)) ||
       reach.some(root => seedPathContains(root, seedGitRealpath(path))))
+  const isWin = getPlatform() === 'windows'
   const splitJail = (value: string) =>
-    getPlatform() === 'windows' ? value.split(delimiter) : value.split(/[:\s]+/)
-  const drop = JAIL_PATH_ENV.filter(key =>
-    splitJail(env[key] ?? '').some(underReach),
-  )
+    isWin ? value.split(delimiter) : value.split(/[:\s]+/)
+  const jailKeySet = new Set(JAIL_PATH_ENV.map(k => k.toUpperCase()))
+  const drop = Object.keys(env).filter(key => {
+    const matched = isWin
+      ? jailKeySet.has(key.toUpperCase())
+      : (JAIL_PATH_ENV as readonly string[]).includes(key)
+    return matched && splitJail(env[key] ?? '').some(underReach)
+  })
   return {
     ...(drop.length === 0 ? env : omitKeys(env, [...drop])),
     ...Object.fromEntries(

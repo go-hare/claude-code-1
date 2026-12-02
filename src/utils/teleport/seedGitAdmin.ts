@@ -4,7 +4,6 @@
  * Gold: gold-forged-X4n-to.txt (`symlink as qt`, `Ne`, `yr`, `Rn`/`K`).
  */
 
-import { constants } from 'fs'
 import {
   lstat,
   mkdir,
@@ -22,7 +21,8 @@ import { getClaudeConfigHomeDir } from '../envUtils.js'
 import { getProcessLstartString } from '../genericProcessUtils.js'
 import { getPlatform } from '../platform.js'
 import { sanitizeSeedDisplay, truncateSeedDisplay } from './seedDisplay.js'
-import { washSeedStderr } from './seedGitBundleUxo.js'
+import { seedGitHe, washSeedStderr } from './seedGitBundleUxo.js'
+import { findDriftedEnvKey } from './seedGitEnvSnapshot.js'
 import { seedPathContains } from './seedGitInclude.js'
 import type { SeedGitRun } from './seedWipInspect.js'
 
@@ -87,12 +87,11 @@ function fail(
 }
 
 /**
- * densable `Rn(K)`. `j()` is `_612` `PYb`/`ot` =
- * `peekPreSettingsEnvSnapshot()` — no local host. Official
- * `if(n===void 0)return` skips the drift check.
+ * densable `Rn(K)` — detect post-startup drift in config-home env keys
+ * against the pre-settings startup snapshot.
  */
-function driftedConfigHome(_keys: readonly string[]): string | undefined {
-  return undefined
+function driftedConfigHome(keys: readonly string[]): string | undefined {
+  return findDriftedEnvKey(keys)
 }
 
 /** densable `Me` */
@@ -108,7 +107,7 @@ async function readUtf8File(path: string): Promise<string | undefined> {
     const st = await lstat(path).catch(() => null)
     if (st === null || !st.isFile()) return
   }
-  const fh = await open(path, constants.O_RDONLY)
+  const fh = await open(path, seedGitHe())
   try {
     const st = await fh.stat()
     if (!st.isFile() || st.size > 4096) return
@@ -163,7 +162,7 @@ async function copyRegularFile(
   }
   let src
   try {
-    src = await open(from, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    src = await open(from, seedGitHe())
   } catch (err) {
     if (getErrnoCode(err) === 'ENOENT') return
     throw err

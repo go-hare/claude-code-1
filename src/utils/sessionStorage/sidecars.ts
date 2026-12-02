@@ -23,14 +23,7 @@ import { isHoverRestOn } from '../storageV5/hoverRestPin.js'
 import { getPinnedStorageV5 } from '../storageV5/index.js'
 import { validateUuid } from '../uuid.js'
 import { createHash } from 'crypto'
-import {
-  open as fsOpen,
-  mkdir,
-  readFile,
-  stat,
-  unlink,
-  writeFile,
-} from 'fs/promises'
+import { open as fsOpen, mkdir, readFile, stat, unlink } from 'fs/promises'
 import { basename, dirname, isAbsolute, join, relative, sep } from 'path'
 import {
   type FileTailWindow,
@@ -51,7 +44,6 @@ import {
   RESUME_HEAD_RULES,
   RESUME_HEAD_SHA256_RE,
   RESUME_HEAD_VERSION,
-  RESUME_HEAD_WINDOW_BYTES,
   type ResumeHeadData,
   type ResumeHeadParseResult,
   SAVED_CHAT_CROSS_MACHINE_REFUSAL_REASON,
@@ -63,7 +55,11 @@ import {
   type TranscriptPersistenceBind,
 } from './types.js'
 import { getHostSessionStorageState } from './sessionState.js'
-import { readFileTailAsync } from './fsHelpers.js'
+import {
+  readExactFromHandle,
+  readFileTailAsync,
+  writeFileAtomicDurably,
+} from './fsHelpers.js'
 
 /** densable Etf — sibling path of session jsonl: `….ccr-tip.json`. */
 export function getCCRTipPathForSession(sessionId: string): string {
@@ -206,10 +202,7 @@ export async function writeCCRTip(
       return
     }
     await mkdir(dirname(tipPath), { recursive: true, mode: 0o700 })
-    await writeFile(tipPath, jsonStringify(body), {
-      encoding: 'utf8',
-      mode: 0o600,
-    })
+    await writeFileAtomicDurably(tipPath, jsonStringify(body), 0o600)
   } catch (err) {
     logForDebugging(`Failed to write CCR tip sidecar: ${errorMessage(err)}`)
   }
@@ -571,9 +564,11 @@ export async function writeCustomTitleSidecar(
       return
     }
     await mkdir(dirname(sidecar), { recursive: true, mode: 0o700 })
-    await writeFile(sidecar, jsonStringify({ customTitle: title }), {
-      mode: 0o600,
-    })
+    await writeFileAtomicDurably(
+      sidecar,
+      jsonStringify({ customTitle: title }),
+      0o600,
+    )
   } catch (err) {
     logForDebugging(`writeSessionTitleSidecar: ${errorMessage(err)}`, {
       level: 'error',
@@ -748,14 +743,10 @@ export function getResumeHeadPath(
   return join(dir, sessionId, RESUME_HEAD_FILENAME)
 }
 
-function resumeHeadWindowStart(boundaryOffset: number): number {
-  return Math.max(0, boundaryOffset - RESUME_HEAD_WINDOW_BYTES)
-}
-
 function isResumeHeadTooScattered(
   rowOffsets: readonly number[],
   rowLengths: readonly number[],
-  windowStart: number,
+  scanLimit: number,
 ): { pieces: number; tooScattered: boolean } {
   let pieces = 0
   let lastPiece = -1
@@ -769,11 +760,13 @@ function isResumeHeadTooScattered(
     pieces += endPiece - Math.max(startPiece, lastPiece + 1) + 1
     lastPiece = endPiece
   }
+  const maxPiecesForSpan = Math.max(
+    2,
+    Math.floor(scanLimit / (4 * RESUME_HEAD_PIECE_BYTES)),
+  )
   return {
     pieces,
-    tooScattered:
-      pieces > RESUME_HEAD_MAX_PIECES ||
-      pieces * 4 > Math.floor(windowStart / RESUME_HEAD_PIECE_BYTES),
+    tooScattered: pieces > RESUME_HEAD_MAX_PIECES || pieces > maxPiecesForSpan,
   }
 }
 
@@ -883,7 +876,6 @@ export function parseResumeHead(
 
   const rowOffsets: number[] = []
   const rowLengths: number[] = []
-  const windowStart = resumeHeadWindowStart(boundaryOffset)
   let totalBytes = 0
   let prevEnd = -1
   for (let i = 0; i < obj.rowOffsets.length; i++) {
@@ -897,7 +889,6 @@ export function parseResumeHead(
       length < 1 ||
       length > RESUME_HEAD_MAX_PRESERVED_BYTES ||
       offset <= prevEnd ||
-      offset >= windowStart ||
       offset + length >= boundaryOffset
     ) {
       return 'malformed'
@@ -909,7 +900,8 @@ export function parseResumeHead(
   }
   if (
     totalBytes > RESUME_HEAD_MAX_PRESERVED_BYTES ||
-    isResumeHeadTooScattered(rowOffsets, rowLengths, windowStart).tooScattered
+    isResumeHeadTooScattered(rowOffsets, rowLengths, boundaryOffset)
+      .tooScattered
   ) {
     return 'malformed'
   }
@@ -1069,21 +1061,25 @@ export async function tryLoadResumeHeadRows(
   const fh = await fsOpen(filePath, 'r')
   try {
     const probeBuf = Buffer.allocUnsafe(head.boundaryLength)
-    const { bytesRead } = await fh.read(
-      probeBuf,
-      0,
-      head.boundaryLength,
-      head.boundaryOffset,
-    )
-    if (bytesRead !== head.boundaryLength) return null
+    if (
+      !(await readExactFromHandle(
+        fh,
+        probeBuf,
+        head.boundaryLength,
+        head.boundaryOffset,
+      ))
+    ) {
+      return null
+    }
     if (resumeHeadSha256(probeBuf) !== head.probe) return null
 
     const rowChunks: Buffer[] = []
     for (let i = 0; i < head.rowOffsets.length; i++) {
       const len = head.rowLengths[i]!
       const rowBuf = Buffer.allocUnsafe(len + 1)
-      const res = await fh.read(rowBuf, 0, len, head.rowOffsets[i]!)
-      if (res.bytesRead !== len) return null
+      if (!(await readExactFromHandle(fh, rowBuf, len, head.rowOffsets[i]!))) {
+        return null
+      }
       rowBuf[len] = 0x0a
       rowChunks.push(rowBuf)
     }
@@ -1111,7 +1107,9 @@ export async function tryLoadResumeHeadRows(
     return {
       preservedRows,
       postBoundaryBuf: finalTail,
-      hasPreservedSegment: finalTail.includes('"preservedSegment"'),
+      hasPreservedSegment:
+        finalTail.includes('"preservedSegment"') ||
+        finalTail.includes('"preservedMessages"'),
       boundaryOffset: head.boundaryOffset,
     }
   } finally {
@@ -1177,7 +1175,7 @@ export async function writeResumeHeadFile(
     if (!transcriptExists) return
     await mkdir(sessionDir, { recursive: true, mode: 0o700 })
     const serialized = serializeResumeHead(head, tableKey)
-    await writeFile(headPath, serialized, { mode: 0o600 })
+    await writeFileAtomicDurably(headPath, serialized, 0o600)
   } catch (err) {
     if (!isENOENT(err)) {
       logForDebugging(
@@ -1255,14 +1253,16 @@ export async function planResumeHeadForTranscript(
     }
     const probe = resumeHeadSha256(slice.subarray(0, boundaryLength))
 
-    // Collect metadata row offsets/lengths strictly before windowStart.
-    const windowStart = resumeHeadWindowStart(boundaryOffset)
+    // Collect all complete metadata rows across [0, boundaryOffset) so
+    // metadata written right before compaction (e.g. reAppendSessionMetadata
+    // inside the last 1 MiB) is never dropped and straddling rows are never truncated.
     const rowOffsets: number[] = []
     const rowLengths: number[] = []
     let totalPreservedBytes = 0
 
-    if (windowStart > 0) {
+    if (boundaryOffset > 0) {
       const CHUNK_SIZE = 64 * 1024
+      const MAX_META_LINE_BYTES = 256 * 1024
       const readBuf = Buffer.allocUnsafe(CHUNK_SIZE)
       let filePos = 0
       let lineStartOffset = 0
@@ -1270,8 +1270,7 @@ export async function planResumeHeadForTranscript(
       let skipOversizeLine = false
 
       const inspectLine = (buf: Buffer, offset: number): void => {
-        if (buf.length === 0 || offset >= windowStart) return
-        if (offset + buf.length >= boundaryOffset) return
+        if (buf.length === 0 || offset + buf.length >= boundaryOffset) return
         if (buf.length > RESUME_HEAD_MAX_PRESERVED_BYTES) return
         for (const marker of METADATA_MARKER_BUFS) {
           if (buf.includes(marker)) {
@@ -1288,8 +1287,8 @@ export async function planResumeHeadForTranscript(
         }
       }
 
-      while (filePos < windowStart) {
-        const toRead = Math.min(CHUNK_SIZE, windowStart - filePos)
+      while (filePos < boundaryOffset) {
+        const toRead = Math.min(CHUNK_SIZE, boundaryOffset - filePos)
         const res = await fh.read(readBuf, 0, toRead, filePos)
         if (res.bytesRead <= 0) break
         const chunk = readBuf.subarray(0, res.bytesRead)
@@ -1299,7 +1298,7 @@ export async function planResumeHeadForTranscript(
           if (nl === -1) {
             if (!skipOversizeLine) {
               const tail = chunk.subarray(cursor)
-              if (lineBuf.length + tail.length > 64 * 1024) {
+              if (lineBuf.length + tail.length > MAX_META_LINE_BYTES) {
                 skipOversizeLine = true
                 lineBuf = Buffer.alloc(0)
               } else {
@@ -1324,13 +1323,14 @@ export async function planResumeHeadForTranscript(
         }
         filePos += res.bytesRead
       }
-      if (!skipOversizeLine && lineBuf.length > 0) {
-        inspectLine(lineBuf, lineStartOffset)
-      }
+      // Do NOT inspect an unterminated trailing `lineBuf` at `boundaryOffset` —
+      // every valid line preceding `compact_boundary` ends with `\n` before
+      // `boundaryOffset`, so an unterminated buffer would record a truncated length.
     }
 
     if (
-      isResumeHeadTooScattered(rowOffsets, rowLengths, windowStart).tooScattered
+      isResumeHeadTooScattered(rowOffsets, rowLengths, boundaryOffset)
+        .tooScattered
     ) {
       return null
     }

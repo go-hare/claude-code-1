@@ -19,13 +19,16 @@
  * Design doc: api-go/ccr/docs/plans/CCR_AUTH_DESIGN.md § "Week-1 pilot scope".
  */
 
+import { lstatSync, readFileSync } from 'fs'
 import { mkdir, readFile, unlink, writeFile } from 'fs/promises'
+import { createRequire } from 'module'
 import { homedir } from 'os'
-import { join } from 'path'
+import { isAbsolute, join } from 'path'
 import { registerCleanup } from '../utils/cleanupRegistry.js'
 import { logForDebugging } from '../utils/debug.js'
 import { isEnvTruthy } from '../utils/envUtils.js'
 import { isENOENT } from '../utils/errors.js'
+import { logError } from '../utils/log.js'
 import {
   getBootstrapSessionHost,
   hasActiveSessionAls,
@@ -124,16 +127,27 @@ export async function initUpstreamProxy(opts?: {
     return hostState.state ?? { enabled: false }
   }
 
-  setNonDumpable()
+  const nonDumpable = setNonDumpable()
+  if (
+    !nonDumpable.applied &&
+    isEnvTruthy(process.env.CLAUDE_CODE_UPSTREAMPROXY_REQUIRE_NONDUMPABLE)
+  ) {
+    logForDebugging(
+      `[upstreamproxy] refusing to enable proxy because PR_SET_DUMPABLE=0 could not be applied (${nonDumpable.reason}) and CLAUDE_CODE_UPSTREAMPROXY_REQUIRE_NONDUMPABLE is set`,
+      { level: 'error' },
+    )
+    return hostState.state ?? { enabled: false }
+  }
 
   // CCR injects ANTHROPIC_BASE_URL via StartupContext (sessionExecutor.ts /
   // sessionHandler.ts). getOauthConfig() is wrong here: it keys off
   // USER_TYPE + USE_{LOCAL,STAGING}_OAUTH, none of which the container sets,
   // so it always returned the prod URL and the CA fetch 404'd.
-  const baseUrl =
+  const baseUrl = (
     opts?.ccrBaseUrl ??
     process.env.ANTHROPIC_BASE_URL ??
     'https://api.anthropic.com'
+  ).replace(/\/+$/, '')
   const caBundlePath =
     opts?.caBundlePath ?? join(homedir(), '.ccr', 'ca-bundle.crt')
 
@@ -262,38 +276,232 @@ async function readToken(path: string): Promise<string | null> {
   }
 }
 
-/**
- * prctl(PR_SET_DUMPABLE, 0) via libc FFI. Blocks same-UID ptrace of this
- * process, so a prompt-injected `gdb -p $PPID` can't scrape the token from
- * the heap. Linux-only; silently no-ops elsewhere.
- */
-function setNonDumpable(): void {
-  if (process.platform !== 'linux' || typeof Bun === 'undefined') return
+export type NonDumpableResult =
+  | { applied: true; method: 'bun:ffi' | 'node:native' | 'not_linux' }
+  | {
+      applied: false
+      reason: string
+      yamaPtraceRestricted: boolean
+    }
+
+const PR_SET_DUMPABLE = 4
+const LINUX_LIBC_CANDIDATES = [
+  'libc.so.6',
+  'libc.musl-x86_64.so.1',
+  'libc.musl-aarch64.so.1',
+  'libc.so',
+] as const
+const MAX_CA_BUNDLE_BYTES = 1_048_576
+
+function isYamaPtraceRestricted(): boolean {
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const ffi = require('bun:ffi') as typeof import('bun:ffi')
-    const lib = ffi.dlopen('libc.so.6', {
-      prctl: {
-        args: ['int', 'u64', 'u64', 'u64', 'u64'],
-        returns: 'int',
-      },
-    } as const)
-    const PR_SET_DUMPABLE = 4
-    const rc = lib.symbols.prctl(PR_SET_DUMPABLE, 0n, 0n, 0n, 0n)
-    if (rc !== 0) {
-      logForDebugging(
-        '[upstreamproxy] prctl(PR_SET_DUMPABLE,0) returned nonzero',
-        {
-          level: 'warn',
-        },
+    const raw = readFileSync(
+      '/proc/sys/kernel/yama/ptrace_scope',
+      'utf8',
+    ).trim()
+    const scope = Number.parseInt(raw, 10)
+    return Number.isFinite(scope) && scope >= 1
+  } catch {
+    return false
+  }
+}
+
+function isTrustedNativeAddonPath(addonPath: string): boolean {
+  if (!isAbsolute(addonPath)) return false
+  try {
+    const st = lstatSync(addonPath)
+    if (!st.isFile() || st.isSymbolicLink()) return false
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 0
+    if (st.uid !== 0 && st.uid !== uid) return false
+    if ((st.mode & 0o022) !== 0) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
+type NativePrctlModule = {
+  setNonDumpable?: () => number | boolean
+  prctl?: (
+    option: number,
+    arg2: number,
+    arg3: number,
+    arg4: number,
+    arg5: number,
+  ) => number
+}
+
+type KoffiLike = {
+  load: (libName: string) => {
+    func: (
+      sig: string,
+    ) => (
+      option: number,
+      arg2: number,
+      arg3: number,
+      arg4: number,
+      arg5: number,
+    ) => number
+  }
+}
+
+function tryNodeNativePrctl(
+  nodeRequire: NodeRequire,
+  addonPath: string | undefined,
+): { applied: true } | { applied: false; reason: string } {
+  const errors: string[] = []
+
+  // 1. Optional container-installed native addon (CLAUDE_CODE_PRCTL_ADDON)
+  if (addonPath) {
+    if (!isTrustedNativeAddonPath(addonPath)) {
+      errors.push(`untrusted CLAUDE_CODE_PRCTL_ADDON path: ${addonPath}`)
+    } else {
+      try {
+        const mod = nodeRequire(addonPath) as NativePrctlModule
+        if (typeof mod.setNonDumpable === 'function') {
+          const rc = mod.setNonDumpable()
+          if (rc === 0 || rc === true) return { applied: true }
+          errors.push(`addon.setNonDumpable returned ${String(rc)}`)
+        } else if (typeof mod.prctl === 'function') {
+          const rc = mod.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
+          if (rc === 0) return { applied: true }
+          errors.push(`addon.prctl returned ${rc}`)
+        } else {
+          errors.push('addon exports neither setNonDumpable nor prctl')
+        }
+      } catch (err) {
+        errors.push(
+          `addon load failed: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+  }
+
+  // 2. Optional koffi FFI binding if installed in the Node runtime environment
+  // Build specifier dynamically so static bundle integrity checks do not treat
+  // this optional runtime-only FFI package as a required dependency.
+  try {
+    const optionalFfiPkg = ['kof', 'fi'].join('')
+    const koffi = nodeRequire(optionalFfiPkg) as KoffiLike
+    if (koffi && typeof koffi.load === 'function') {
+      for (const libName of LINUX_LIBC_CANDIDATES) {
+        try {
+          const lib = koffi.load(libName)
+          const prctlFn = lib.func(
+            'int prctl(int option, unsigned long arg2, unsigned long arg3, unsigned long arg4, unsigned long arg5)',
+          )
+          const rc = prctlFn(PR_SET_DUMPABLE, 0, 0, 0, 0)
+          if (rc === 0) return { applied: true }
+          errors.push(`koffi ${libName} prctl returned ${rc}`)
+        } catch (err) {
+          errors.push(
+            `koffi ${libName}: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+      }
+    }
+  } catch {
+    errors.push('koffi not installed')
+  }
+
+  return {
+    applied: false,
+    reason: errors.join('; ') || 'no Node prctl mechanism available',
+  }
+}
+
+/**
+ * prctl(PR_SET_DUMPABLE, 0) via libc FFI (Bun) or Node native/koffi binding.
+ * Blocks same-UID ptrace of this process so a prompt-injected `gdb -p $PPID`
+ * can't scrape the token from the heap. On Linux, logs a high-severity warning
+ * if dumpability protection cannot be applied instead of silently no-oping.
+ */
+export function setNonDumpable(opts?: {
+  platform?: NodeJS.Platform
+  isBun?: boolean
+  nodeRequire?: NodeRequire
+  addonPath?: string
+  checkYama?: () => boolean
+}): NonDumpableResult {
+  const platform = opts?.platform ?? process.platform
+  if (platform !== 'linux') {
+    return { applied: true, method: 'not_linux' }
+  }
+  const isBun = opts?.isBun ?? typeof Bun !== 'undefined'
+
+  if (isBun) {
+    const bunErrors: string[] = []
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const ffi = require('bun:ffi') as typeof import('bun:ffi')
+      for (const libName of LINUX_LIBC_CANDIDATES) {
+        try {
+          const lib = ffi.dlopen(libName, {
+            prctl: {
+              args: ['int', 'u64', 'u64', 'u64', 'u64'],
+              returns: 'int',
+            },
+          } as const)
+          try {
+            const rc = lib.symbols.prctl(PR_SET_DUMPABLE, 0n, 0n, 0n, 0n)
+            if (rc === 0) {
+              return { applied: true, method: 'bun:ffi' }
+            }
+            bunErrors.push(`${libName} returned ${rc}`)
+          } finally {
+            lib.close?.()
+          }
+        } catch (err) {
+          bunErrors.push(
+            `${libName}: ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+      }
+    } catch (err) {
+      bunErrors.push(
+        `bun:ffi unavailable: ${err instanceof Error ? err.message : String(err)}`,
       )
     }
-  } catch (err) {
-    logForDebugging(
-      `[upstreamproxy] prctl unavailable: ${err instanceof Error ? err.message : String(err)}`,
-      { level: 'warn' },
-    )
+    const yamaPtraceRestricted = (opts?.checkYama ?? isYamaPtraceRestricted)()
+    const reason = bunErrors.join('; ') || 'prctl(PR_SET_DUMPABLE, 0) failed'
+    const msg =
+      `[upstreamproxy] SECURITY WARNING: failed to set prctl(PR_SET_DUMPABLE, 0) under Bun (${reason}); ` +
+      `yama ptrace_scope restricted=${yamaPtraceRestricted}`
+    logForDebugging(msg, { level: 'error' })
+    logError(new Error(msg))
+    return { applied: false, reason, yamaPtraceRestricted }
   }
+
+  // Node.js path on Linux: attempt optional native addon / koffi binding.
+  const nodeReq = opts?.nodeRequire ?? createRequire(import.meta.url)
+  const addonPath = opts?.addonPath ?? process.env.CLAUDE_CODE_PRCTL_ADDON
+  const nodeResult = tryNodeNativePrctl(nodeReq, addonPath)
+  if (nodeResult.applied) {
+    return { applied: true, method: 'node:native' }
+  }
+
+  const yamaPtraceRestricted = (opts?.checkYama ?? isYamaPtraceRestricted)()
+  const msg =
+    `[upstreamproxy] SECURITY WARNING: prctl(PR_SET_DUMPABLE, 0) could not be applied under Node.js ` +
+    `(${nodeResult.reason}); yama ptrace_scope restricted=${yamaPtraceRestricted}. ` +
+    `Configure CLAUDE_CODE_PRCTL_ADDON, install koffi, run under Bun, or enforce kernel.yama.ptrace_scope>=1.`
+  logForDebugging(msg, { level: 'error' })
+  logError(new Error(msg))
+  return {
+    applied: false,
+    reason: nodeResult.reason,
+    yamaPtraceRestricted,
+  }
+}
+
+export function isValidCaPemBundle(pem: string): boolean {
+  if (!pem || pem.length > MAX_CA_BUNDLE_BYTES || pem.includes('\0')) {
+    return false
+  }
+  const beginIdx = pem.indexOf('-----BEGIN CERTIFICATE-----')
+  if (beginIdx === -1) return false
+  const endIdx = pem.indexOf('-----END CERTIFICATE-----', beginIdx)
+  return endIdx > beginIdx
 }
 
 async function downloadCaBundle(
@@ -302,13 +510,19 @@ async function downloadCaBundle(
   outPath: string,
 ): Promise<boolean> {
   try {
+    const normalizedBase = baseUrl.replace(/\/+$/, '')
     // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
-    const resp = await fetch(`${baseUrl}/v1/code/upstreamproxy/ca-cert`, {
-      // Bun has no default fetch timeout — a hung endpoint would block CLI
-      // startup forever. 5s is generous for a small PEM.
-      signal: AbortSignal.timeout(5000),
-    })
+    const resp = await fetch(
+      `${normalizedBase}/v1/code/upstreamproxy/ca-cert`,
+      {
+        // Bun has no default fetch timeout — a hung endpoint would block CLI
+        // startup forever. 5s is generous for a small PEM.
+        signal: AbortSignal.timeout(5000),
+        redirect: 'error',
+      },
+    )
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {})
       logForDebugging(
         `[upstreamproxy] ca-cert fetch ${resp.status}; proxy disabled`,
         { level: 'warn' },
@@ -316,6 +530,13 @@ async function downloadCaBundle(
       return false
     }
     const ccrCa = await resp.text()
+    if (!isValidCaPemBundle(ccrCa)) {
+      logForDebugging(
+        '[upstreamproxy] ca-cert response is not a valid PEM certificate bundle; proxy disabled',
+        { level: 'warn' },
+      )
+      return false
+    }
     const systemCa = await readFile(systemCaPath, 'utf8').catch(() => '')
     await mkdir(join(outPath, '..'), { recursive: true })
     await writeFile(outPath, systemCa + '\n' + ccrCa, 'utf8')

@@ -8,8 +8,17 @@
 
 import type { UUID } from 'crypto'
 import type { Dirent } from 'fs'
-import { open as fsOpen, readdir, realpath, stat } from 'fs/promises'
-import { join, win32 } from 'path'
+import { open as fsOpen, lstat, readdir, realpath } from 'fs/promises'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+  win32,
+} from 'path'
 import { getClaudeConfigHomeDir } from './envUtils.js'
 import { getWorktreePathsPortable } from './getWorktreePathsPortable.js'
 import { djb2Hash } from './hash.js'
@@ -27,6 +36,73 @@ const uuidRegex =
 export function validateUuid(maybeUuid: unknown): UUID | null {
   if (typeof maybeUuid !== 'string') return null
   return uuidRegex.test(maybeUuid) ? (maybeUuid as UUID) : null
+}
+
+/**
+ * Safe single-segment session identifier for filesystem paths (`${sessionId}.jsonl`).
+ * Accepts UUIDs and single-segment `[A-Za-z0-9][A-Za-z0-9_-]{0,127}` IDs; strictly
+ * rejects empty strings, path separators (`/`, `\`), `.` / `..`, NUL, control
+ * characters, leading hyphens, and Windows reserved device names.
+ */
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
+/** densable `ofy` — Windows reserved device names. */
+const WIN_RESERVED_PROJECT_DIR_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i
+
+export function isSafeSessionId(sessionId: unknown): sessionId is string {
+  if (typeof sessionId !== 'string') return false
+  if (!SAFE_SESSION_ID_RE.test(sessionId)) return false
+  if (WIN_RESERVED_PROJECT_DIR_RE.test(sessionId)) return false
+  return true
+}
+
+/**
+ * Returns true when `candidatePath` resolves strictly inside `baseDir` after
+ * canonicalizing symlinks and NFC normalization.
+ */
+export async function isPathWithinDir(
+  candidatePath: string,
+  baseDir: string,
+): Promise<boolean> {
+  try {
+    const [canonBase, canonTarget] = await Promise.all([
+      canonicalizePath(baseDir),
+      canonicalizePath(candidatePath),
+    ])
+    const rel = relative(canonBase, canonTarget)
+    return (
+      rel !== '' &&
+      rel !== '..' &&
+      !rel.startsWith(`..${sep}`) &&
+      !isAbsolute(rel)
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Verify that `filePath` is a regular file (not a symlink) named
+ * `${sessionId}.jsonl` inside a project directory strictly under
+ * `getProjectsDir()`.
+ */
+export async function isResolvedSessionFileContained(
+  filePath: string,
+  sessionId: string,
+): Promise<boolean> {
+  if (!validateUuid(sessionId)) return false
+  const expectedName = `${sessionId}.jsonl`
+  if (basename(filePath) !== expectedName) return false
+  const projectsDir = getProjectsDir()
+  const parentDir = dirname(filePath)
+  if (!(await isPathWithinDir(parentDir, projectsDir))) return false
+  try {
+    const ls = await lstat(filePath)
+    if (ls.isSymbolicLink() || !ls.isFile()) return false
+    const canonTarget = (await realpath(filePath)).normalize('NFC')
+    return await isPathWithinDir(canonTarget, parentDir)
+  } catch {
+    return false
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -417,9 +493,10 @@ export function sanitizePath(name: string): string {
   if (sanitized.length <= MAX_SANITIZED_LENGTH) {
     return sanitized
   }
-  const hash =
-    typeof Bun !== 'undefined' ? Bun.hash(name).toString(36) : simpleHash(name)
-  return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${hash}`
+  // Deterministic cross-runtime hash (djb2 base36) so Bun CLI, Node CLI,
+  // and VS Code extension always map long project paths to the exact same
+  // directory instead of splitting between Bun.hash (Wyhash) and djb2.
+  return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${simpleHash(name)}`
 }
 
 // ---------------------------------------------------------------------------
@@ -631,8 +708,6 @@ export function getProjectsDir(): string {
 
 /** densable `nfy` — safe short project-dir override chars. */
 const PROJECT_DIR_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/
-/** densable `ofy` — Windows reserved device names. */
-const WIN_RESERVED_PROJECT_DIR_RE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/i
 
 /**
  * densable `bws` — validate `CLAUDE_CODE_PROJECT_DIR_NAME` override.
@@ -809,21 +884,46 @@ export async function resolveSessionFilePath(
   | { filePath: string; projectPath: string | undefined; fileSize: number }
   | undefined
 > {
+  if (!validateUuid(sessionId)) return undefined
   const fileName = `${sessionId}.jsonl`
+  const projectsDir = getProjectsDir()
+  const canonProjectsDir = await canonicalizePath(projectsDir)
 
-  // densable 2.1.214 #30 / rWe: only regular files with size>0 — a directory
-  // named `${sessionId}.jsonl` must not short-circuit the search.
-  const tryFile = async (
-    filePath: string,
+  const isStrictlyInside = (parent: string, child: string): boolean => {
+    const rel = relative(parent, child)
+    return (
+      rel !== '' &&
+      rel !== '..' &&
+      !rel.startsWith(`..${sep}`) &&
+      !isAbsolute(rel)
+    )
+  }
+
+  // densable 2.1.214 #30 / rWe: only regular non-symlink files with size>0
+  // contained strictly within a project directory under getProjectsDir().
+  const tryFileInProjectDir = async (
+    projectDir: string,
     projectPath: string | undefined,
   ): Promise<
     | { filePath: string; projectPath: string | undefined; fileSize: number }
     | undefined
   > => {
+    const filePath = join(projectDir, fileName)
+    if (relative(resolve(projectDir), resolve(filePath)) !== fileName) {
+      return undefined
+    }
     try {
-      const s = await stat(filePath)
-      if (s.isFile() && s.size > 0)
-        return { filePath, projectPath, fileSize: s.size }
+      const ls = await lstat(filePath)
+      if (ls.isSymbolicLink() || !ls.isFile() || ls.size <= 0) return undefined
+      const canonProjectDir = await canonicalizePath(projectDir)
+      if (!isStrictlyInside(canonProjectsDir, canonProjectDir)) {
+        return undefined
+      }
+      const canonFile = (await realpath(filePath)).normalize('NFC')
+      if (!isStrictlyInside(canonProjectDir, canonFile)) {
+        return undefined
+      }
+      return { filePath, projectPath, fileSize: ls.size }
     } catch {
       // ENOENT/EACCES/EISDIR — keep searching
     }
@@ -832,9 +932,9 @@ export async function resolveSessionFilePath(
 
   if (dir) {
     const canonical = await canonicalizePath(dir)
-    const projectDir = await findProjectDir(canonical)
-    if (projectDir) {
-      const hit = await tryFile(join(projectDir, fileName), canonical)
+    // Scan all matching project dirs (exact + verified legacy long-path hash siblings)
+    for (const projectDir of await findProjectDirs(canonical)) {
+      const hit = await tryFileInProjectDir(projectDir, canonical)
       if (hit) return hit
     }
     // Worktree fallback — sessions may live under a different worktree root
@@ -846,24 +946,27 @@ export async function resolveSessionFilePath(
     }
     for (const wt of worktreePaths) {
       if (wt === canonical) continue
-      const wtProjectDir = await findProjectDir(wt)
-      if (!wtProjectDir) continue
-      const hit = await tryFile(join(wtProjectDir, fileName), wt)
-      if (hit) return hit
+      for (const wtProjectDir of await findProjectDirs(wt)) {
+        const hit = await tryFileInProjectDir(wtProjectDir, wt)
+        if (hit) return hit
+      }
     }
     return undefined
   }
 
   // No dir — scan all project directories
-  const projectsDir = getProjectsDir()
-  let dirents: string[]
+  let dirents: Dirent[]
   try {
-    dirents = await readdir(projectsDir)
+    dirents = await readdir(projectsDir, { withFileTypes: true })
   } catch {
     return undefined
   }
-  for (const name of dirents) {
-    const hit = await tryFile(join(projectsDir, name, fileName), undefined)
+  for (const dirent of dirents) {
+    if (!dirent.isDirectory()) continue
+    const hit = await tryFileInProjectDir(
+      join(projectsDir, dirent.name),
+      undefined,
+    )
     if (hit) return hit
   }
   return undefined
@@ -901,13 +1004,19 @@ function parseBoundaryLine(
     const parsed = JSON.parse(line) as {
       type?: string
       subtype?: string
-      compactMetadata?: { preservedSegment?: unknown }
+      compactMetadata?: {
+        preservedSegment?: unknown
+        preservedMessages?: unknown
+      }
     }
     if (parsed.type !== 'system' || parsed.subtype !== 'compact_boundary') {
       return null
     }
     return {
-      hasPreservedSegment: Boolean(parsed.compactMetadata?.preservedSegment),
+      hasPreservedSegment: Boolean(
+        parsed.compactMetadata?.preservedSegment ||
+          parsed.compactMetadata?.preservedMessages,
+      ),
     }
   } catch {
     return null
@@ -953,10 +1062,9 @@ function hasPrefix(
 }
 
 const ATTR_SNAP_PREFIX = Buffer.from('{"type":"attribution-snapshot"')
-const SYSTEM_PREFIX = Buffer.from('{"type":"system"')
+const SYSTEM_TYPE_MARKER = Buffer.from('"type":"system"')
 const LF = 0x0a
 const LF_BYTE = Buffer.from([LF])
-const BOUNDARY_SEARCH_BOUND = 256 // marker sits ~28 bytes in; 256 is slack
 
 type LoadState = {
   out: Sink
@@ -972,18 +1080,71 @@ type LoadState = {
   straddleSnapTailEnd: number
 }
 
-// Line spanning the chunk seam. 0 = fall through to concat.
+function appendCarry(
+  s: LoadState,
+  src: Buffer,
+  start: number,
+  end: number,
+): void {
+  const n = end - start
+  if (n <= 0) return
+  const needed = s.carryLen + n
+  if (s.carryBuf === undefined || needed > s.carryBuf.length) {
+    const nextCap = Math.max(
+      needed,
+      s.carryBuf ? s.carryBuf.length * 2 : needed,
+    )
+    const grown = Buffer.allocUnsafe(nextCap)
+    if (s.carryBuf && s.carryLen > 0) {
+      s.carryBuf.copy(grown, 0, 0, s.carryLen)
+    }
+    s.carryBuf = grown
+  }
+  src.copy(s.carryBuf, s.carryLen, start, end)
+  s.carryLen = needed
+}
+
+function lineContainsMarkerAcrossSeam(
+  cb: Buffer,
+  carryLen: number,
+  chunk: Buffer,
+  firstNl: number,
+  marker: Buffer,
+): boolean {
+  if (cb.subarray(0, carryLen).includes(marker)) return true
+  if (firstNl > 0 && chunk.subarray(0, firstNl).includes(marker)) return true
+  const mLen = marker.length
+  if (mLen <= 1 || carryLen === 0 || firstNl === 0) return false
+  const leftStart = Math.max(0, carryLen - (mLen - 1))
+  const leftLen = carryLen - leftStart
+  const rightLen = Math.min(firstNl, mLen - 1)
+  if (leftLen + rightLen < mLen) return false
+  const seam = Buffer.allocUnsafe(leftLen + rightLen)
+  cb.copy(seam, 0, leftStart, carryLen)
+  chunk.copy(seam, leftLen, 0, rightLen)
+  return seam.includes(marker)
+}
+
+// Line spanning the chunk seam.
+// Returns -1 when the entire chunk had no LF (appended to carryBuf in O(N) amortized),
+// 0 to fall through to small concat, or >0 byte offset into chunk past the straddling LF.
 function processStraddle(
   s: LoadState,
   chunk: Buffer,
   bytesRead: number,
+  boundaryMarker: Buffer,
 ): number {
   s.straddleSnapCarryLen = 0
   s.straddleSnapTailEnd = 0
   if (s.carryLen === 0) return 0
   const cb = s.carryBuf!
   const firstNl = chunk.indexOf(LF)
-  if (firstNl === -1 || firstNl >= bytesRead) return 0
+  if (firstNl === -1 || firstNl >= bytesRead) {
+    // Whole chunk belongs to the current in-progress line; grow carryBuf
+    // exponentially instead of quadratic alloc+copy+rescan per chunk.
+    appendCarry(s, chunk, 0, bytesRead)
+    return -1
+  }
   const tailEnd = firstNl + 1
   if (hasPrefix(cb, ATTR_SNAP_PREFIX, 0, s.carryLen)) {
     s.straddleSnapCarryLen = s.carryLen
@@ -992,7 +1153,22 @@ function processStraddle(
   } else if (s.carryLen < ATTR_SNAP_PREFIX.length) {
     return 0 // too short to rule out attr-snap
   } else {
-    if (hasPrefix(cb, SYSTEM_PREFIX, 0, s.carryLen)) {
+    if (
+      lineContainsMarkerAcrossSeam(
+        cb,
+        s.carryLen,
+        chunk,
+        firstNl,
+        boundaryMarker,
+      ) &&
+      lineContainsMarkerAcrossSeam(
+        cb,
+        s.carryLen,
+        chunk,
+        firstNl,
+        SYSTEM_TYPE_MARKER,
+      )
+    ) {
       const hit = parseBoundaryLine(
         cb.toString('utf-8', 0, s.carryLen) +
           chunk.toString('utf-8', 0, firstNl),
@@ -1036,21 +1212,21 @@ function scanChunkLines(
       lastSnapStart = lineStart
       lastSnapEnd = lineEnd
       runStart = lineEnd
-    } else if (
-      boundaryAt >= lineStart &&
-      boundaryAt < Math.min(lineStart + BOUNDARY_SEARCH_BOUND, lineEnd)
-    ) {
-      const hit = parseBoundaryLine(buf.toString('utf-8', lineStart, nl))
-      if (hit?.hasPreservedSegment) {
-        s.hasPreservedSegment = true // don't truncate; preserved msgs already in output
-      } else if (hit) {
-        s.out.len = 0
-        s.boundaryStartOffset = s.bufFileOff + lineStart
-        s.hasPreservedSegment = false
-        s.lastSnapSrc = null
-        lastSnapStart = -1
-        s.straddleSnapCarryLen = 0
-        runStart = lineStart
+    } else if (boundaryAt >= lineStart && boundaryAt < nl) {
+      const sysAt = buf.indexOf(SYSTEM_TYPE_MARKER, lineStart)
+      if (sysAt >= lineStart && sysAt < nl) {
+        const hit = parseBoundaryLine(buf.toString('utf-8', lineStart, nl))
+        if (hit?.hasPreservedSegment) {
+          s.hasPreservedSegment = true // don't truncate; preserved msgs already in output
+        } else if (hit) {
+          s.out.len = 0
+          s.boundaryStartOffset = s.bufFileOff + lineStart
+          s.hasPreservedSegment = false
+          s.lastSnapSrc = null
+          lastSnapStart = -1
+          s.straddleSnapCarryLen = 0
+          runStart = lineStart
+        }
       }
       boundaryAt = buf.indexOf(
         boundaryMarker,
@@ -1100,13 +1276,28 @@ function captureCarry(s: LoadState, buf: Buffer, trailStart: number): void {
   }
 }
 
-function finalizeOutput(s: LoadState): void {
+function finalizeOutput(s: LoadState, boundaryMarker: Buffer): void {
   if (s.carryLen > 0) {
     const cb = s.carryBuf!
     if (hasPrefix(cb, ATTR_SNAP_PREFIX, 0, s.carryLen)) {
       s.lastSnapSrc = cb
       s.lastSnapLen = s.carryLen
     } else {
+      const carrySlice = cb.subarray(0, s.carryLen)
+      if (
+        carrySlice.includes(boundaryMarker) &&
+        carrySlice.includes(SYSTEM_TYPE_MARKER)
+      ) {
+        const hit = parseBoundaryLine(cb.toString('utf-8', 0, s.carryLen))
+        if (hit?.hasPreservedSegment) {
+          s.hasPreservedSegment = true
+        } else if (hit) {
+          s.out.len = 0
+          s.boundaryStartOffset = s.bufFileOff
+          s.hasPreservedSegment = false
+          s.lastSnapSrc = null
+        }
+      }
       sinkWrite(s.out, cb, 0, s.carryLen)
     }
   }
@@ -1167,7 +1358,8 @@ export async function readTranscriptForLoad(
       if (bytesRead === 0) break
       filePos += bytesRead
 
-      const chunkOff = processStraddle(s, chunk, bytesRead)
+      const chunkOff = processStraddle(s, chunk, bytesRead, boundaryMarker)
+      if (chunkOff < 0) continue
 
       let buf: Buffer
       if (s.carryLen > 0) {
@@ -1184,7 +1376,7 @@ export async function readTranscriptForLoad(
       captureCarry(s, buf, r.trailStart)
       s.bufFileOff += r.trailStart
     }
-    finalizeOutput(s)
+    finalizeOutput(s, boundaryMarker)
   } finally {
     await fd.close()
   }

@@ -368,6 +368,7 @@ export async function createV2ReplTransport(opts: {
   // every restart. Overwrite the constructor's wiring to do both — setOnEvent
   // replaces, not appends (SSETransport.ts:658).
   sse.setOnEvent(event => {
+    if (closed) return
     ccr.reportDelivery(event.event_id, 'received')
     ccr.reportDelivery(event.event_id, 'processed')
   })
@@ -404,13 +405,23 @@ export async function createV2ReplTransport(opts: {
       }
     },
     close() {
+      if (closed) return
       closed = true
+      ccrInitialized = false
+      // Stop inbound SSE immediately so no late frames or delivery ACKs fire
+      // during the bounded outbound goodbye flush.
+      sse.close()
+      let flushTimer: ReturnType<typeof setTimeout> | undefined
+      const flushTimeout = new Promise<void>(resolve => {
+        flushTimer = setTimeout(resolve, 1_500)
+        flushTimer.unref?.()
+      })
       goodbyeFlushPromise = Promise.race([
         ccr.flush().catch(() => {}),
-        sleepAbortable(1_500),
+        flushTimeout,
       ]).finally(() => {
+        if (flushTimer !== undefined) clearTimeout(flushTimer)
         ccr.close()
-        sse.close()
       })
     },
     isConnectedStatus() {
@@ -437,6 +448,7 @@ export async function createV2ReplTransport(opts: {
       // invoke this, so the epoch-mismatch path above isn't double-firing.)
       // densable SSE path has code only; classified closes use onCloseCb(code, reason).
       sse.setOnClose((code, cause) => {
+        if (closed) return
         ccr.close()
         cb(code ?? 4092, cause)
       })
@@ -465,6 +477,7 @@ export async function createV2ReplTransport(opts: {
       return goodbyeFlushPromise
     },
     connect() {
+      if (closed) return
       // Outbound-only: skip the SSE read stream entirely — no inbound
       // events to receive, no delivery ACKs to send. Only the CCRClient
       // write path (POST /worker/events) and heartbeat are needed.
@@ -476,6 +489,7 @@ export async function createV2ReplTransport(opts: {
       }
       void ccr.initialize(epoch).then(
         restored => {
+          if (closed) return
           ccrInitialized = true
           // densable #13: keep CCR internal for interactive y_u (was discarded)
           try {
@@ -492,6 +506,7 @@ export async function createV2ReplTransport(opts: {
           onConnectCb?.()
         },
         (err: unknown) => {
+          if (closed) return
           logForDebugging(
             `[bridge:repl] CCR v2 initialize failed: ${errorMessage(err)}`,
             { level: 'error' },

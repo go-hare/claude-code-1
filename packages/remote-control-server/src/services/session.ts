@@ -1,5 +1,6 @@
 import {
   storeCreateSession,
+  storeGetEnvironment,
   storeGetSession,
   storeIsSessionOwner,
   storeUpdateSession,
@@ -152,8 +153,20 @@ export function resolveOwnedWebSessionId(
   }
 
   const existingSession = storeGetSession(existingId)
+  const envUsername = existingSession?.environmentId
+    ? (storeGetEnvironment(existingSession.environmentId)?.username ?? null)
+    : null
+  const effectiveUsername = existingSession?.username ?? envUsername
+
+  if (effectiveUsername && effectiveUsername === uuid) {
+    return existingId
+  }
+
   if (existingSession?.source === 'acp') {
-    if (options?.hasApiKey || options?.allowSharedAcpRead) {
+    if (options?.hasApiKey) {
+      return existingId
+    }
+    if (options?.allowSharedAcpRead && !effectiveUsername) {
       return existingId
     }
     return null

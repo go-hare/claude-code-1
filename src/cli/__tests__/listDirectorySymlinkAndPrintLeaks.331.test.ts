@@ -168,6 +168,39 @@ describe('S6: list_directory rejects symlinks to Read-denied or outside-workspac
       expect(res.error).toContain('read_rule')
     })
   })
+
+  test('A-L2: intermediate ancestor symlink to canonical path failing screenNetworkPathG1 is rejected with unsupported_name', async () => {
+    if (process.platform === 'linux') return
+
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'cc-al2-screen-')))
+    tempDirs.push(root)
+
+    const workspace = join(root, 'workspace')
+    // Canonical directory contains a `~\d` segment flagged by screenNetworkPathG1,
+    // reached via an innocent ancestor symlink whose leaf `sub` is NOT itself a symlink.
+    const tildeDir = join(workspace, 'short~1')
+    const nestedSub = join(tildeDir, 'sub')
+    mkdirSync(nestedSub, { recursive: true })
+    writeFileSync(join(nestedSub, 'file.txt'), 'hi', 'utf8')
+
+    const innocentParentLink = join(workspace, 'innocent-parent')
+    symlinkSync(tildeDir, innocentParentLink)
+    const viaAncestorLink = join(innocentParentLink, 'sub')
+
+    const basePerm = getDefaultAppState().toolPermissionContext
+    const permissionContext: ToolPermissionContext = {
+      ...basePerm,
+      additionalWorkingDirectories: new Map([
+        [workspace, { path: workspace, source: 'session' as const }],
+      ]),
+    }
+
+    await runWithCwd(workspace, async () => {
+      const res = await runListDirectory(viaAncestorLink, permissionContext)
+      expect(res.ok).toBe(false)
+      expect(res.error).toContain('unsupported_name')
+    })
+  })
 })
 
 describe('M7: headless streaming session cleans up process, queue, and settings listeners on teardown', () => {

@@ -627,7 +627,7 @@ async function readBoundedJson(res: Response): Promise<unknown> {
         total += take
       }
     } finally {
-      reader.cancel().catch(() => {})
+      await reader.cancel().catch(() => {})
       reader.releaseLock()
     }
     if (total === 0) return undefined
@@ -668,12 +668,45 @@ function isTimeoutError(err: unknown): boolean {
   return err instanceof Error && err.name === 'TimeoutError'
 }
 
+function combineAbortSignalsCompat(signals: AbortSignal[]): {
+  signal: AbortSignal
+  dispose: () => void
+} {
+  if (typeof AbortSignal.any === 'function') {
+    return { signal: AbortSignal.any(signals), dispose: () => {} }
+  }
+  const ac = new AbortController()
+  const cleanups: Array<() => void> = []
+  for (const s of signals) {
+    if (s.aborted) {
+      ac.abort(s.reason)
+      break
+    }
+    const onAbort = () => {
+      if (!ac.signal.aborted) ac.abort(s.reason)
+    }
+    s.addEventListener('abort', onAbort, { once: true })
+    cleanups.push(() => s.removeEventListener('abort', onAbort))
+  }
+  return {
+    signal: ac.signal,
+    dispose: () => {
+      for (const fn of cleanups) fn()
+      cleanups.length = 0
+    },
+  }
+}
+
+const SESSIONS_V2_MAX_AUTH_RECOVERY_ATTEMPTS = 3
+
 // ── SessionsV2Client (official `class Te`) ────────────────────────────────
 
 export class SessionsV2Client {
   private state: ClientState = 'idle'
   private abortController: AbortController | null = null
   private reconnectAttempts = 0
+  private auth401Attempts = 0
+  private untrustedDeviceAttempts = 0
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private livenessTimer: ReturnType<typeof setTimeout> | null = null
   private driftTimer: ReturnType<typeof setInterval> | null = null
@@ -943,6 +976,10 @@ export class SessionsV2Client {
       )
       return
     }
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
     this.state = 'connecting'
     this.closedCause = null
     this.connectedSince = Date.now()
@@ -1038,9 +1075,13 @@ export class SessionsV2Client {
         `[SessionsV2Client] Connect error: ${errorMessage(err)}`,
         { level: 'error' },
       )
-      this.runInBoundSession(() => {
-        this.callbacks.onError?.(toError(err))
-      })
+      try {
+        this.runInBoundSession(() => {
+          this.callbacks.onError?.(toError(err))
+        })
+      } catch (cbErr) {
+        logError(toError(cbErr))
+      }
       if (this.abortController !== controller) return
       this.handleStreamEnd()
       return
@@ -1058,25 +1099,51 @@ export class SessionsV2Client {
       }
       clearTimeout(connectTimer)
       if (this.abortController !== controller) return
+      if (timedOut) {
+        logForDebugging(
+          `[SessionsV2Client] Connect timed out after ${this.connectTimeoutMs}ms while reading HTTP ${response.status} body, reconnecting`,
+          { level: 'error' },
+        )
+        this.handleStreamEnd()
+        return
+      }
+      if (controller.signal.aborted) return
 
       if (response.status === 401 && !withheld && this.onAuth401) {
+        if (this.auth401Attempts >= SESSIONS_V2_MAX_AUTH_RECOVERY_ATTEMPTS) {
+          logForDebugging(
+            `[SessionsV2Client] 401 refresh cap (${SESSIONS_V2_MAX_AUTH_RECOVERY_ATTEMPTS}) reached, closing permanently`,
+            { level: 'warn' },
+          )
+          this.state = 'closed'
+          this.closedCause = 'permanentHttp'
+          try {
+            this.runInBoundSession(() => {
+              this.callbacks.onClose?.()
+            })
+          } catch (cbErr) {
+            logError(toError(cbErr))
+          }
+          return
+        }
         logForDebugging('[SessionsV2Client] 401 on SSE connect — refreshing')
         const refreshed = await this.runInBoundSession(() =>
           this.onAuth401!(bearer),
         ).catch(() => false)
         if (this.abortController !== controller) return
-        if (
-          !refreshed &&
-          this.reconnectAttempts >= SESSIONS_V2_MAX_RECONNECT_ATTEMPTS &&
-          this.keepRedialling
-        ) {
+        if (!refreshed) {
           this.state = 'closed'
-          this.closedCause = 'exhausted'
-          this.runInBoundSession(() => {
-            this.callbacks.onClose?.()
-          })
+          this.closedCause = 'permanentHttp'
+          try {
+            this.runInBoundSession(() => {
+              this.callbacks.onClose?.()
+            })
+          } catch (cbErr) {
+            logError(toError(cbErr))
+          }
           return
         }
+        this.auth401Attempts++
         this.handleStreamEnd()
         return
       }
@@ -1085,13 +1152,17 @@ export class SessionsV2Client {
         response.status === 403
           ? parseUntrustedDeviceRefusal(body403)
           : undefined
-      if (untrusted !== undefined) {
+      if (
+        untrusted !== undefined &&
+        this.untrustedDeviceAttempts < SESSIONS_V2_MAX_AUTH_RECOVERY_ATTEMPTS
+      ) {
         const recovered = await this.recoverTrustedDeviceToken(
           untrusted,
           headers['X-Trusted-Device-Token'],
         )
         if (this.abortController !== controller) return
         if (recovered) {
+          this.untrustedDeviceAttempts++
           logForDebugging(
             '[SessionsV2Client] untrusted_device on SSE connect — re-enrolled, reconnecting',
           )
@@ -1114,9 +1185,13 @@ export class SessionsV2Client {
               : undefined
         this.state = 'closed'
         this.closedCause = 'permanentHttp'
-        this.runInBoundSession(() => {
-          this.callbacks.onClose?.(closeReason)
-        })
+        try {
+          this.runInBoundSession(() => {
+            this.callbacks.onClose?.(closeReason)
+          })
+        } catch (cbErr) {
+          logError(toError(cbErr))
+        }
         return
       }
 
@@ -1126,7 +1201,7 @@ export class SessionsV2Client {
 
     clearTimeout(connectTimer)
     if (this.abortController !== controller) {
-      response.body.cancel().catch(() => {})
+      await response.body.cancel().catch(() => {})
       return
     }
 
@@ -1144,6 +1219,8 @@ export class SessionsV2Client {
 
     this.state = 'connected'
     this.reconnectAttempts = 0
+    this.auth401Attempts = 0
+    this.untrustedDeviceAttempts = 0
     const connectInfo: SessionsV2ConnectInfo = {
       gapMs: this.downSince === undefined ? 0 : Date.now() - this.downSince,
       driftRedial: this.driftRedial,
@@ -1153,9 +1230,22 @@ export class SessionsV2Client {
     this.resetLivenessTimer()
     this.startDriftWatch()
     logForDebugging('[SessionsV2Client] Connected')
-    this.runInBoundSession(() => {
-      this.callbacks.onConnected?.(connectInfo)
-    })
+    try {
+      this.runInBoundSession(() => {
+        this.callbacks.onConnected?.(connectInfo)
+      })
+    } catch (cbErr) {
+      logError(toError(cbErr))
+    }
+
+    if (
+      this.abortController !== controller ||
+      controller.signal.aborted ||
+      this.isStateClosed()
+    ) {
+      await response.body.cancel().catch(() => {})
+      return
+    }
 
     const reader = response.body.getReader()
     let parserState: SseParserState | undefined
@@ -1193,6 +1283,7 @@ export class SessionsV2Client {
         { level: 'error' },
       )
     } finally {
+      await reader.cancel().catch(() => {})
       reader.releaseLock()
     }
 
@@ -1299,11 +1390,15 @@ export class SessionsV2Client {
           payload.type === 'control_request' ||
           payload.type === 'control_response'
         ) {
-          this.callbacks.onStoredControlFrame?.({
-            payload,
-            source,
-            sequenceNum: Number.isNaN(seqNum) ? undefined : seqNum,
-          })
+          try {
+            this.callbacks.onStoredControlFrame?.({
+              payload,
+              source,
+              sequenceNum: Number.isNaN(seqNum) ? undefined : seqNum,
+            })
+          } catch (cbErr) {
+            logError(toError(cbErr))
+          }
         }
 
         const baseExtras: Record<string, unknown> = {
@@ -1318,12 +1413,12 @@ export class SessionsV2Client {
           ...(source === 'worker' && extractWorkerAttestationExtras(frame)),
         }
 
-        if (source !== undefined && source !== 'worker') {
+        if (source !== 'worker') {
           if (payload.type === 'control_response') {
             const resp = (payload as SDKControlResponse).response
             if (this.issuedRequestIds.has(resp.request_id)) {
               logForDebugging(
-                `[SessionsV2Client] Dropping control_response for this client's request_id from source=${source} — only the worker may answer our RPCs`,
+                `[SessionsV2Client] Dropping control_response for this client's request_id from source=${source ?? 'unknown'} — only the worker may answer our RPCs`,
                 { level: 'warn' },
               )
               return
@@ -1376,11 +1471,15 @@ export class SessionsV2Client {
               if (att === 'unverified') {
                 this.rereadTrustedDeviceToken()
               }
-              this.callbacks.onOwnRequestEchoed?.(reqId, att)
+              try {
+                this.callbacks.onOwnRequestEchoed?.(reqId, att)
+              } catch (cbErr) {
+                logError(toError(cbErr))
+              }
               return
             }
             logForDebugging(
-              `[SessionsV2Client] Dropping ${payload.type} from source=${source}`,
+              `[SessionsV2Client] Dropping ${payload.type} from source=${source ?? 'unknown'}`,
             )
             return
           }
@@ -1422,6 +1521,7 @@ export class SessionsV2Client {
 
         if (
           payload.type === 'control_response' &&
+          frame.source === 'worker' &&
           typeof (payload as SDKControlResponse).response?.request_id ===
             'string' &&
           this.liveOnlyRequestIds.delete(
@@ -1485,7 +1585,11 @@ export class SessionsV2Client {
         logForDebugging(
           '[SessionsV2Client] catch_up_truncated — transcript gap',
         )
-        this.callbacks.onCatchUpTruncated?.()
+        try {
+          this.callbacks.onCatchUpTruncated?.()
+        } catch (cbErr) {
+          logError(toError(cbErr))
+        }
         return
 
       case 'session_update': {
@@ -1583,9 +1687,13 @@ export class SessionsV2Client {
       )
       this.state = 'closed'
       this.closedCause = 'exhausted'
-      this.runInBoundSession(() => {
-        this.callbacks.onClose?.()
-      })
+      try {
+        this.runInBoundSession(() => {
+          this.callbacks.onClose?.()
+        })
+      } catch (cbErr) {
+        logError(toError(cbErr))
+      }
       return
     }
 
@@ -1602,6 +1710,10 @@ export class SessionsV2Client {
     logForDebugging(
       `[SessionsV2Client] Reconnecting in ${Math.round(delayMs)}ms (attempt ${this.reconnectAttempts}/${this.keepRedialling ? '∞' : SESSIONS_V2_MAX_RECONNECT_ATTEMPTS}, from_sequence_num=${this.lastSequenceNum})`,
     )
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
     this.reconnectTimer = setTimeout(() => {
       this.runInBoundSession(() => {
         this.reconnectTimer = null
@@ -1612,15 +1724,20 @@ export class SessionsV2Client {
     this.reconnectTimer.unref?.()
 
     if (!budgetExhausted) {
-      this.runInBoundSession(() => {
-        this.callbacks.onReconnecting?.()
-      })
+      try {
+        this.runInBoundSession(() => {
+          this.callbacks.onReconnecting?.()
+        })
+      } catch (cbErr) {
+        logError(toError(cbErr))
+      }
     }
   }
 
   private readonly onLivenessTimeout = (): void => {
     this.runInBoundSession(() => {
       this.livenessTimer = null
+      const timedOutController = this.abortController
       logForDebugging('[SessionsV2Client] Liveness timeout, reconnecting', {
         level: 'warn',
       })
@@ -1635,7 +1752,13 @@ export class SessionsV2Client {
       } catch (err) {
         logError(toError(err))
       }
-      this.abortController?.abort()
+      if (
+        this.state === 'closed' ||
+        this.abortController !== timedOutController
+      ) {
+        return
+      }
+      timedOutController?.abort()
       this.abortController = null
       this.handleStreamEnd()
     })
@@ -1726,50 +1849,59 @@ export class SessionsV2Client {
   > {
     const timeoutMs = opts.timeoutMs ?? SESSIONS_V2_POST_TIMEOUT_MS
     const timeoutSignal = AbortSignal.timeout(timeoutMs)
-    const signal = opts.signal
-      ? AbortSignal.any([opts.signal, timeoutSignal])
-      : timeoutSignal
+    const combined = opts.signal
+      ? combineAbortSignalsCompat([opts.signal, timeoutSignal])
+      : undefined
+    const signal = combined?.signal ?? timeoutSignal
 
-    const res = await this.doFetch(url, {
-      method: 'POST',
-      headers,
-      body: jsonStringify(body),
-      signal,
-    })
+    let res: Response
+    try {
+      res = await this.doFetch(url, {
+        method: 'POST',
+        headers,
+        body: jsonStringify(body),
+        signal,
+      })
 
-    if (res.ok) {
-      const json = (await res.json().catch(() => ({}))) as {
-        results?: Array<{ sequence_num?: number | string }>
-        sequence_num?: number | string
+      if (res.ok) {
+        const json = (await res.json().catch(async () => {
+          await res.body?.cancel().catch(() => {})
+          return {}
+        })) as {
+          results?: Array<{ sequence_num?: number | string }>
+          sequence_num?: number | string
+        }
+        const first = json.results?.[0]
+        const rawSeq = first?.sequence_num ?? json.sequence_num
+        const seq =
+          rawSeq !== undefined ? Number.parseInt(String(rawSeq), 10) : NaN
+        return { ok: true, sequence_num: Number.isNaN(seq) ? 0 : seq }
       }
-      const first = json.results?.[0]
-      const rawSeq = first?.sequence_num ?? json.sequence_num
-      const seq =
-        rawSeq !== undefined ? Number.parseInt(String(rawSeq), 10) : NaN
-      return { ok: true, sequence_num: Number.isNaN(seq) ? 0 : seq }
-    }
 
-    let refusal: UntrustedDeviceRefusal | undefined
-    let inactive = false
-    let tooLarge = res.status === 413
+      let refusal: UntrustedDeviceRefusal | undefined
+      let inactive = false
+      let tooLarge = res.status === 413
 
-    if (res.status === 403) {
-      refusal = parseUntrustedDeviceRefusal(await readBoundedJson(res))
-    } else if (res.status === 409) {
-      inactive = isSessionNotActiveBody(await readBoundedJson(res))
-    } else if (res.status === 400) {
-      tooLarge = isTooLargeErrorBody(await readBoundedJson(res))
-    } else {
-      await res.body?.cancel().catch(() => {})
-    }
+      if (res.status === 403) {
+        refusal = parseUntrustedDeviceRefusal(await readBoundedJson(res))
+      } else if (res.status === 409) {
+        inactive = isSessionNotActiveBody(await readBoundedJson(res))
+      } else if (res.status === 400) {
+        tooLarge = isTooLargeErrorBody(await readBoundedJson(res))
+      } else {
+        await res.body?.cancel().catch(() => {})
+      }
 
-    return {
-      ok: false,
-      status: res.status,
-      refusal,
-      inactive,
-      tooLarge,
-      sentDeviceToken: headers['X-Trusted-Device-Token'],
+      return {
+        ok: false,
+        status: res.status,
+        refusal,
+        inactive,
+        tooLarge,
+        sentDeviceToken: headers['X-Trusted-Device-Token'],
+      }
+    } finally {
+      combined?.dispose()
     }
   }
 
@@ -1977,6 +2109,10 @@ export class SessionsV2Client {
     return this.state === 'connected'
   }
 
+  private isStateClosed(): boolean {
+    return this.state === 'closed'
+  }
+
   isRevivable(): boolean {
     return this.closedCause === 'exhausted'
   }
@@ -2018,6 +2154,8 @@ export class SessionsV2Client {
     logForDebugging('[SessionsV2Client] Force reconnect')
     this.markDown()
     this.reconnectAttempts = 0
+    this.auth401Attempts = 0
+    this.untrustedDeviceAttempts = 0
     this.clearLivenessTimer()
     this.clearDriftWatch()
     if (this.reconnectTimer !== null) {

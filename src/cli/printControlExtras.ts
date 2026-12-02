@@ -2816,14 +2816,38 @@ export function dispatchPrintControlExtra(
         const canonical = await realpath(absPath).catch((err: unknown) => {
           throw err
         })
-        if (
-          matchingRuleForInput(canonical, permissionContext, 'read', 'deny') !==
-            null ||
-          matchingRuleForInput(canonical, permissionContext, 'read', 'ask') !==
-            null
-        ) {
-          deps.sendError(listDenied('read_rule'))
+        const canonicalScreen = screenNetworkPathG1(
+          canonical,
+          canonical,
+          trusted,
+        )
+        if (!canonicalScreen.ok) {
+          deps.sendError(listDenied('unsupported_name'))
           return
+        }
+        const canonicalCandidates = canonicalScreen.pathsToCheck.includes(
+          canonical,
+        )
+          ? canonicalScreen.pathsToCheck
+          : [canonical, ...canonicalScreen.pathsToCheck]
+        for (const candidate of canonicalCandidates) {
+          if (
+            matchingRuleForInput(
+              candidate,
+              permissionContext,
+              'read',
+              'deny',
+            ) !== null ||
+            matchingRuleForInput(
+              candidate,
+              permissionContext,
+              'read',
+              'ask',
+            ) !== null
+          ) {
+            deps.sendError(listDenied('read_rule'))
+            return
+          }
         }
         if (!pathInAllowedWorkingPath(canonical, permissionContext)) {
           deps.sendError(listDenied('invalid_path'))

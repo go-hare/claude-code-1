@@ -38,8 +38,11 @@ import {
   isTranscriptMessage,
 } from '../sessionPaths.js'
 import {
+  MAX_SANITIZED_LENGTH,
   SKIP_PRECOMPACT_THRESHOLD,
+  findProjectDirs,
   readTranscriptForLoad,
+  sanitizePathRaw,
 } from '../sessionStoragePortable.js'
 import { jsonParse } from '../slowOperations.js'
 import type { ContentReplacementRecord } from '../toolResultStorage.js'
@@ -225,10 +228,10 @@ export async function loadTranscriptFromFile(
             bridgeOwnerAccountUuid: bridgeOwnerAccountUuids.get(sessionId),
             bridgeOwnerOrganizationUuid:
               bridgeOwnerOrganizationUuids.get(sessionId),
-            sessionHistorySuppressed: historySuppressed.has(sessionId)
-              ? true
-              : undefined,
           }
+        : {}),
+      ...(historySuppressed.has(sessionId)
+        ? { sessionHistorySuppressed: true }
         : {}),
     }
     // densable 2.1.223 #8 — prefer last relocated stamp for projectPath
@@ -241,6 +244,9 @@ export async function loadTranscriptFromFile(
   }
 
   // json log files
+  if (isDisklessActive()) {
+    throw new Error('No messages found in transcript file')
+  }
   const content = await readFile(filePath, { encoding: 'utf-8' })
   let parsed: unknown
 
@@ -339,13 +345,16 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
         log.sessionId != null
           ? relocatedCwds.get(log.sessionId as UUID)
           : undefined
-      if (!fallbackGoal && !relocated) return log
+      const suppressed =
+        log.sessionId != null && historySuppressed.has(log.sessionId as UUID)
+      if (!fallbackGoal && !relocated && !suppressed) return log
       return {
         ...log,
         ...(fallbackGoal ? { goal: fallbackGoal } : {}),
         ...(relocated
           ? { relocatedCwd: relocated, projectPath: relocated }
           : {}),
+        ...(suppressed ? { sessionHistorySuppressed: true } : {}),
       }
     }
 
@@ -366,13 +375,16 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
         log.sessionId != null
           ? relocatedCwds.get(log.sessionId as UUID)
           : undefined
-      if (!fallbackGoal && !relocated) return log
+      const suppressed =
+        log.sessionId != null && historySuppressed.has(log.sessionId as UUID)
+      if (!fallbackGoal && !relocated && !suppressed) return log
       return {
         ...log,
         ...(fallbackGoal ? { goal: fallbackGoal } : {}),
         ...(relocated
           ? { relocatedCwd: relocated, projectPath: relocated }
           : {}),
+        ...(suppressed ? { sessionHistorySuppressed: true } : {}),
       }
     }
 
@@ -466,13 +478,13 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
             bridgeOwnerAccountUuid: bridgeOwnerAccountUuids.get(sessionId),
             bridgeOwnerOrganizationUuid:
               bridgeOwnerOrganizationUuids.get(sessionId),
-            sessionHistorySuppressed: sessionId
-              ? historySuppressed.has(sessionId)
-                ? true
-                : undefined
-              : undefined,
           }
         : { bridgeSessionId: undefined }),
+      ...(sessionId && historySuppressed.has(sessionId)
+        ? { sessionHistorySuppressed: true }
+        : log.sessionHistorySuppressed
+          ? { sessionHistorySuppressed: true }
+          : {}),
     }
   } catch {
     // If loading fails, return the original log
@@ -658,6 +670,45 @@ function pickDepthOneUuidCandidate(
   return candidates.at(-1)!
 }
 
+function isTopLevelSidechainTrue(
+  buf: Buffer,
+  lineStart: number,
+  lineEnd: number,
+  sidechainTrue: Buffer,
+): boolean {
+  const firstHit = buf.indexOf(sidechainTrue, lineStart)
+  if (firstHit === -1 || firstHit >= lineEnd) return false
+  const QUOTE = 0x22
+  const BACKSLASH = 0x5c
+  const OPEN_BRACE = 0x7b
+  const CLOSE_BRACE = 0x7d
+  let depth = 0
+  let inString = false
+  let escapeNext = false
+  let nextHit = firstHit
+  for (let i = lineStart; i < lineEnd; i++) {
+    if (i === nextHit) {
+      if (depth === 1 && !inString) return true
+      nextHit = buf.indexOf(sidechainTrue, i + 1)
+      if (nextHit === -1 || nextHit >= lineEnd) return false
+    }
+    const b = buf[i]!
+    if (escapeNext) {
+      escapeNext = false
+    } else if (inString) {
+      if (b === BACKSLASH) escapeNext = true
+      else if (b === QUOTE) inString = false
+    } else if (b === QUOTE) {
+      inString = true
+    } else if (b === OPEN_BRACE) {
+      depth++
+    } else if (b === CLOSE_BRACE) {
+      depth--
+    }
+  }
+  return false
+}
+
 function walkChainBeforeParse(buf: Buffer): Buffer {
   const NEWLINE = 0x0a
   const OPEN_BRACE = 0x7b
@@ -665,6 +716,10 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
   const PARENT_PREFIX = Buffer.from('{"parentUuid":')
   const UUID_KEY = Buffer.from('"uuid":"')
   const SIDECHAIN_TRUE = Buffer.from('"isSidechain":true')
+  const LAST_PROMPT_TYPE = Buffer.from('"type":"last-prompt"')
+  const LEAF_UUID_KEY = Buffer.from('"leafUuid":')
+  const COMPACT_BOUNDARY_MARKER = Buffer.from('"compact_boundary"')
+  const SYSTEM_TYPE_MARKER = Buffer.from('"type":"system"')
   const UUID_LEN = 36
   const TS_SUFFIX = Buffer.from('","timestamp":"')
   const TS_SUFFIX_LEN = TS_SUFFIX.length
@@ -679,6 +734,13 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
   const metaRanges: number[] = []
   const uuidToSlot = new Map<string, number>()
 
+  // Track `last-prompt` rewind/clear checkpoints so pre-parse pruning never
+  // discards `checkpointLeafUuid` and resurrects a rewound branch.
+  let checkpointLeafUuid: string | undefined
+  let checkpointCutUuid: string | undefined
+  let checkpointCleared = false
+  let checkpointByteOffset = -1
+
   let pos = 0
   const len = buf.length
   while (pos < len) {
@@ -692,21 +754,6 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
       // `{"parentUuid":null,` or `{"parentUuid":"<36 chars>",`
       const parentStart =
         buf[pos + PREFIX_LEN] === QUOTE ? pos + PREFIX_LEN + 1 : -1
-      // The top-level uuid is immediately followed by `","timestamp":"` in
-      // user/assistant/attachment entries (the create* helpers put them
-      // adjacent; both always defined). But the suffix is NOT unique:
-      //   - agent_progress entries carry a nested Message in data.message,
-      //     serialized BEFORE top-level uuid — that inner Message has its
-      //     own uuid,timestamp adjacent, so its bytes also satisfy the
-      //     suffix check.
-      //   - mcpMeta/toolUseResult come AFTER top-level uuid and hold
-      //     server-controlled Record<string,unknown> — a server returning
-      //     {uuid:"<36>",timestamp:"..."} would also match.
-      // Collect all suffix matches; a single one is unambiguous (common
-      // case), multiple need a brace-depth check to pick the one at
-      // JSON nesting depth 1. Entries with NO suffix match (some progress
-      // variants put timestamp BEFORE uuid → `"uuid":"<36>"}` at EOL)
-      // have only one `"uuid":"` and the first-match fallback is sound.
       let firstAny = -1
       let suffix0 = -1
       let suffixN: number[] | undefined
@@ -742,48 +789,138 @@ function walkChainBeforeParse(buf: Buffer): Buffer {
         const uuid = buf.toString('latin1', uuidStart, uuidStart + UUID_LEN)
         uuidToSlot.set(uuid, msgIdx.length)
         msgIdx.push(pos, lineEnd, parentStart)
+        const cbIdx = buf.indexOf(COMPACT_BOUNDARY_MARKER, pos)
+        if (cbIdx !== -1 && cbIdx < lineEnd) {
+          const sysIdx = buf.indexOf(SYSTEM_TYPE_MARKER, pos)
+          if (sysIdx !== -1 && sysIdx < lineEnd) {
+            try {
+              const parsed = jsonParse(
+                buf.toString('utf8', pos, nl === -1 ? len : nl),
+              ) as { type?: unknown; subtype?: unknown }
+              if (
+                parsed?.type === 'system' &&
+                parsed.subtype === 'compact_boundary'
+              ) {
+                checkpointLeafUuid = undefined
+                checkpointCutUuid = undefined
+                checkpointCleared = false
+                checkpointByteOffset = -1
+              }
+            } catch {
+              // ignore malformed line
+            }
+          }
+        }
       } else {
         metaRanges.push(pos, lineEnd)
       }
     } else {
       metaRanges.push(pos, lineEnd)
+      const lpIdx = buf.indexOf(LAST_PROMPT_TYPE, pos)
+      if (lpIdx !== -1 && lpIdx < lineEnd) {
+        const luIdx = buf.indexOf(LEAF_UUID_KEY, pos)
+        if (luIdx !== -1 && luIdx < lineEnd) {
+          try {
+            const parsed = jsonParse(
+              buf.toString('utf8', pos, nl === -1 ? len : nl),
+            ) as {
+              type?: unknown
+              leafUuid?: unknown
+              explicit?: unknown
+              rewound?: unknown
+              cutUuid?: unknown
+            }
+            if (parsed?.type === 'last-prompt') {
+              if (typeof parsed.leafUuid === 'string' && parsed.leafUuid) {
+                checkpointLeafUuid = parsed.leafUuid
+                checkpointCutUuid =
+                  parsed.rewound === true && typeof parsed.cutUuid === 'string'
+                    ? parsed.cutUuid
+                    : undefined
+                checkpointCleared = false
+                checkpointByteOffset = pos
+              } else if (parsed.leafUuid === null && parsed.explicit === true) {
+                checkpointLeafUuid = undefined
+                checkpointCutUuid = undefined
+                checkpointCleared = true
+                checkpointByteOffset = pos
+              }
+            }
+          } catch {
+            // ignore malformed line
+          }
+        }
+      }
     }
     pos = lineEnd
   }
 
-  // Leaf = last non-sidechain entry. isSidechain is the 2nd or 3rd key
-  // (after parentUuid, maybe logicalParentUuid) so indexOf from lineStart
-  // finds it within a few dozen bytes when present; when absent it spills
-  // into the next line, caught by the bounds check.
-  let leafSlot = -1
+  // Last non-sidechain entry (verified at JSON depth 1 so message content
+  // quoting `"isSidechain":true` never misclassifies a main-chain row).
+  let lastNonSidechainSlot = -1
   for (let i = msgIdx.length - 3; i >= 0; i -= 3) {
-    const sc = buf.indexOf(SIDECHAIN_TRUE, msgIdx[i]!)
-    if (sc === -1 || sc >= msgIdx[i + 1]!) {
-      leafSlot = i
+    if (
+      !isTopLevelSidechainTrue(buf, msgIdx[i]!, msgIdx[i + 1]!, SIDECHAIN_TRUE)
+    ) {
+      lastNonSidechainSlot = i
       break
     }
   }
-  if (leafSlot < 0) return buf
 
-  // Walk parentUuid to root. Collect kept-message line starts and sum their
-  // byte lengths so we can decide whether the concat is worth it. A dangling
-  // parent (uuid not in file) is the normal termination for forked sessions
-  // and post-boundary chains -- same semantics as buildConversationChain.
-  // Correctness against index poisoning rests on the timestamp suffix check
-  // above: a nested `"uuid":"` match without the suffix never becomes uk.
+  const sawMsgAfterCheckpoint =
+    checkpointByteOffset >= 0 &&
+    lastNonSidechainSlot >= 0 &&
+    msgIdx[lastNonSidechainSlot]! > checkpointByteOffset
+
+  if (checkpointCleared && !sawMsgAfterCheckpoint) {
+    return buf
+  }
+
+  const seedSlots: number[] = []
+  if (checkpointLeafUuid !== undefined) {
+    const cpSlot = uuidToSlot.get(checkpointLeafUuid)
+    if (cpSlot === undefined) {
+      // Checkpoint leaf wasn't indexed (e.g. non-standard key ordering);
+      // bail out rather than risk dropping the checkpoint and reviving a dead branch.
+      return buf
+    }
+    seedSlots.push(cpSlot)
+    if (
+      sawMsgAfterCheckpoint &&
+      lastNonSidechainSlot >= 0 &&
+      lastNonSidechainSlot !== cpSlot
+    ) {
+      seedSlots.push(lastNonSidechainSlot)
+    }
+    if (checkpointCutUuid !== undefined) {
+      const cutSlot = uuidToSlot.get(checkpointCutUuid)
+      if (cutSlot !== undefined && !seedSlots.includes(cutSlot)) {
+        seedSlots.push(cutSlot)
+      }
+    }
+  } else {
+    if (lastNonSidechainSlot < 0) return buf
+    seedSlots.push(lastNonSidechainSlot)
+  }
+
+  // Walk parentUuid to root from all active seed leaves. Collect kept-message
+  // line starts and sum their byte lengths so we can decide whether the concat
+  // is worth it.
   const seen = new Set<number>()
   const chain = new Set<number>()
   let chainBytes = 0
-  let slot: number | undefined = leafSlot
-  while (slot !== undefined) {
-    if (seen.has(slot)) break
-    seen.add(slot)
-    chain.add(msgIdx[slot]!)
-    chainBytes += msgIdx[slot + 1]! - msgIdx[slot]!
-    const parentStart = msgIdx[slot + 2]!
-    if (parentStart < 0) break
-    const parent = buf.toString('latin1', parentStart, parentStart + UUID_LEN)
-    slot = uuidToSlot.get(parent)
+  for (const seedSlot of seedSlots) {
+    let slot: number | undefined = seedSlot
+    while (slot !== undefined) {
+      if (seen.has(slot)) break
+      seen.add(slot)
+      chain.add(msgIdx[slot]!)
+      chainBytes += msgIdx[slot + 1]! - msgIdx[slot]!
+      const parentStart = msgIdx[slot + 2]!
+      if (parentStart < 0) break
+      const parent = buf.toString('latin1', parentStart, parentStart + UUID_LEN)
+      slot = uuidToSlot.get(parent)
+    }
   }
 
   // parseJSONL cost scales with bytes, not entry count. A session can have
@@ -937,6 +1074,9 @@ export async function streamTranscriptFileLowMemory(
   onEntries: (entries: Entry[]) => void,
   opts?: { chunkBytes?: number; maxLineBytes?: number },
 ): Promise<{ linesParsed: number; linesSkipped: number }> {
+  if (isDisklessActive()) {
+    return { linesParsed: 0, linesSkipped: 0 }
+  }
   const chunkBytes = Math.max(4096, opts?.chunkBytes ?? LOW_MEMORY_CHUNK_BYTES)
   const maxLineBytes = opts?.maxLineBytes ?? LOW_MEMORY_MAX_LINE_BYTES
   const chunkBuf = Buffer.allocUnsafe(chunkBytes)
@@ -949,10 +1089,15 @@ export async function streamTranscriptFileLowMemory(
   const flushLine = (rawLine: string): void => {
     const trimmed = rawLine.trim()
     if (!trimmed) return
-    if (trimmed.includes('"type":"attribution-snapshot"')) return
+    // Fast skip only for top-level attribution-snapshot lines (never match
+    // substrings quoted inside user/assistant message bodies).
+    if (trimmed.startsWith('{"type":"attribution-snapshot"')) return
     try {
       const parsed = jsonParse(trimmed) as Entry
       if (parsed && typeof parsed === 'object') {
+        if ((parsed as { type?: unknown }).type === 'attribution-snapshot') {
+          return
+        }
         onEntries([parsed])
         linesParsed++
       }
@@ -1200,6 +1345,48 @@ export async function loadTranscriptFile(
     return root !== undefined && root === findPromptRoot(cpUuid, cutUuid)
   }
 
+  if (isDisklessActive()) {
+    return {
+      messages,
+      summaries,
+      customTitles,
+      aiTitles,
+      tags,
+      agentNames,
+      agentColors,
+      agentSettings,
+      prNumbers,
+      prUrls,
+      prRepositories,
+      modes,
+      permissionModes,
+      sessionModels,
+      worktreeStates,
+      replModes,
+      devModsFolders,
+      goals,
+      fileHistorySnapshots,
+      attributionSnapshots,
+      contentReplacements,
+      agentContentReplacements,
+      contextCollapseCommits,
+      contextCollapseSnapshot,
+      leafUuids: new Set<UUID>(),
+      endedByModelSessions,
+      relocatedCwds,
+      bridgeSessionIds,
+      bridgeLastSeqs,
+      bridgeDialogKindsBySession,
+      bridgeSessionGroupingIds,
+      bridgeNoBackfill,
+      bridgeOwnerAccountUuids,
+      bridgeOwnerOrganizationUuids,
+      historySuppressed,
+      costStates,
+      readTruncated: false,
+    }
+  }
+
   try {
     // For large transcripts, avoid materializing megabytes of stale content.
     // Single forward chunked read: attribution-snapshot lines are skipped at
@@ -1418,6 +1605,16 @@ export async function loadTranscriptFile(
           historySuppressed.add(entry.sessionId)
         } else if (entry.type === 'cost-state' && entry.sessionId) {
           costStates.set(entry.sessionId as UUID, entry)
+        } else if (entry.type === 'content-replacement') {
+          if (entry.agentId) {
+            const existing = agentContentReplacements.get(entry.agentId) ?? []
+            agentContentReplacements.set(entry.agentId, existing)
+            existing.push(...entry.replacements)
+          } else {
+            const existing = contentReplacements.get(entry.sessionId) ?? []
+            contentReplacements.set(entry.sessionId, existing)
+            existing.push(...entry.replacements)
+          }
         }
       }
     }
@@ -1513,6 +1710,21 @@ export async function loadTranscriptFile(
             contextCollapseCommits.length = 0
             contextCollapseSnapshot = undefined
             checkpoint.onCompactBoundary()
+            // In streaming low-memory mode, evict pre-boundary messages on
+            // non-preserved boundaries so `messages` stays bounded to the
+            // active post-compaction working set instead of accumulating the
+            // entire multi-GB history in RAM.
+            if (useStreamingLowMemory && !opts?.keepAllLeaves) {
+              const meta = mergedEntry.compactMetadata as
+                | { preservedSegment?: unknown; preservedMessages?: unknown }
+                | undefined
+              if (!meta?.preservedSegment && !meta?.preservedMessages) {
+                messages.clear()
+                messages.set(mergedEntry.uuid, mergedEntry)
+                droppedParentMap.clear()
+                progressBridge.clear()
+              }
+            }
           }
         } else if (entry.type === 'last-prompt') {
           const lp = entry as LastPromptMessage & { cutUuid?: UUID }
@@ -1651,6 +1863,17 @@ export async function loadTranscriptFile(
     // yields, or stream directly from disk when low on memory so earlier
     // conversation history is preserved.
     const TRANSCRIPT_PARSE_CHUNK_BYTES = 256 * 1024
+    const resetForLowMemoryStreamFallback = (): void => {
+      useStreamingLowMemory = true
+      messages.clear()
+      droppedParentMap.clear()
+      progressBridge.clear()
+      contentReplacements.clear()
+      agentContentReplacements.clear()
+      contextCollapseCommits.length = 0
+      contextCollapseSnapshot = undefined
+      lastNonSidechainUuid = undefined
+    }
     if (useStreamingLowMemory) {
       await streamTranscriptFileLowMemory(filePath, processEntries)
     } else if (buf !== null && buf.length <= TRANSCRIPT_PARSE_CHUNK_BYTES) {
@@ -1658,23 +1881,37 @@ export async function loadTranscriptFile(
         processEntries(parseJSONL<Entry>(buf))
       } catch (parseErr) {
         if (isLowMemoryReadError(parseErr)) {
+          resetForLowMemoryStreamFallback()
           await streamTranscriptFileLowMemory(filePath, processEntries)
         } else {
           throw parseErr
         }
       }
     } else if (buf !== null) {
-      let offset = 0
-      while (offset < buf.length) {
-        let end = Math.min(offset + TRANSCRIPT_PARSE_CHUNK_BYTES, buf.length)
-        if (end < buf.length) {
-          const nl = buf.indexOf(0x0a, end)
-          end = nl === -1 ? buf.length : nl + 1
+      try {
+        let offset = 0
+        while (offset < buf.length) {
+          let end = Math.min(offset + TRANSCRIPT_PARSE_CHUNK_BYTES, buf.length)
+          if (end < buf.length) {
+            const nl = buf.indexOf(0x0a, end)
+            end = nl === -1 ? buf.length : nl + 1
+          }
+          processEntries(parseJSONL<Entry>(buf.subarray(offset, end)))
+          offset = end
+          if (offset < buf.length) {
+            await new Promise<void>(resolve => setImmediate(resolve))
+          }
         }
-        processEntries(parseJSONL<Entry>(buf.subarray(offset, end)))
-        offset = end
-        if (offset < buf.length) {
-          await new Promise<void>(resolve => setImmediate(resolve))
+      } catch (parseErr) {
+        if (isLowMemoryReadError(parseErr)) {
+          logForDebugging(
+            `loadTranscriptFile: low memory parsing chunks of ${filePath}, falling back to chunked streaming reader`,
+            { level: 'warn' },
+          )
+          resetForLowMemoryStreamFallback()
+          await streamTranscriptFileLowMemory(filePath, processEntries)
+        } else {
+          throw parseErr
         }
       }
     }
@@ -1857,11 +2094,36 @@ export async function loadTranscriptFile(
 export async function loadSessionFile(
   sessionId: UUID,
 ): Promise<Awaited<ReturnType<typeof loadTranscriptFile>>> {
-  const sessionFile = join(
-    getSessionProjectDir() ?? getProjectDir(getOriginalCwd()),
-    `${sessionId}.jsonl`,
-  )
-  return loadTranscriptFile(sessionFile)
+  if (isDisklessActive()) {
+    return loadTranscriptFile('')
+  }
+  const pinnedDir = getSessionProjectDir()
+  if (pinnedDir) {
+    return loadTranscriptFile(join(pinnedDir, `${sessionId}.jsonl`))
+  }
+  const cwd = getOriginalCwd()
+  const primaryFile = join(getProjectDir(cwd), `${sessionId}.jsonl`)
+  if (sanitizePathRaw(cwd).length > MAX_SANITIZED_LENGTH) {
+    const primaryExists = await stat(primaryFile).then(
+      s => s.isFile(),
+      () => false,
+    )
+    if (!primaryExists) {
+      const projectDirs = await findProjectDirs(cwd)
+      for (const dir of projectDirs) {
+        const candidate = join(dir, `${sessionId}.jsonl`)
+        if (candidate === primaryFile) continue
+        const exists = await stat(candidate).then(
+          s => s.isFile(),
+          () => false,
+        )
+        if (exists) {
+          return loadTranscriptFile(candidate)
+        }
+      }
+    }
+  }
+  return loadTranscriptFile(primaryFile)
 }
 
 /**
@@ -2311,10 +2573,10 @@ export async function loadAllLogsFromSessionFile(
             bridgeOwnerAccountUuid: bridgeOwnerAccountUuids.get(sessionId),
             bridgeOwnerOrganizationUuid:
               bridgeOwnerOrganizationUuids.get(sessionId),
-            sessionHistorySuppressed: historySuppressed.has(sessionId)
-              ? true
-              : undefined,
           }
+        : {}),
+      ...(historySuppressed.has(sessionId)
+        ? { sessionHistorySuppressed: true }
         : {}),
     })
   }

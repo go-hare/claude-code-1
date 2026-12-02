@@ -21,6 +21,8 @@ import v1Sessions from './routes/v1/sessions'
 import v1SessionIngress from './routes/v1/session-ingress'
 import { websocket } from './transport/ws-shared'
 import v2CodeSessions from './routes/v2/code-sessions'
+import v2ClientEventsStream from './routes/v2/client-events-stream'
+import v2ClientEvents from './routes/v2/client-events'
 import v2Worker from './routes/v2/worker'
 import v2WorkerEventsStream from './routes/v2/worker-events-stream'
 import v2WorkerEvents from './routes/v2/worker-events'
@@ -105,6 +107,8 @@ app.route('/v2/session_ingress', v1SessionIngress)
 
 // v2 Code Sessions routes
 app.route('/v1/code/sessions', v2CodeSessions)
+app.route('/v1/code/sessions', v2ClientEventsStream)
+app.route('/v1/code/sessions', v2ClientEvents)
 app.route('/v1/code/sessions', v2Worker)
 app.route('/v1/code/sessions', v2WorkerEventsStream)
 app.route('/v1/code/sessions', v2WorkerEvents)

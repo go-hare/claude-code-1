@@ -17,13 +17,36 @@ const MAX_EVENTS_PER_BUS = 5000
 
 export class EventBus {
   private subscribers = new Set<Subscriber>()
+  private workerStatusSubscribers = new Set<(connected: boolean) => void>()
   private events: SessionEvent[] = []
   private seqNum = 0
   private closed = false
+  private workerConnected = false
 
   subscribe(callback: Subscriber): () => void {
     this.subscribers.add(callback)
     return () => this.subscribers.delete(callback)
+  }
+
+  subscribeWorkerStatus(callback: (connected: boolean) => void): () => void {
+    this.workerStatusSubscribers.add(callback)
+    return () => this.workerStatusSubscribers.delete(callback)
+  }
+
+  setWorkerConnected(connected: boolean): void {
+    if (this.closed || this.workerConnected === connected) return
+    this.workerConnected = connected
+    for (const cb of this.workerStatusSubscribers) {
+      try {
+        cb(connected)
+      } catch (err) {
+        logError(`[RC-DEBUG] bus worker status subscriber error:`, err)
+      }
+    }
+  }
+
+  isWorkerConnected(): boolean {
+    return this.workerConnected
   }
 
   subscriberCount(): number {
@@ -69,6 +92,7 @@ export class EventBus {
   close() {
     this.closed = true
     this.subscribers.clear()
+    this.workerStatusSubscribers.clear()
   }
 }
 

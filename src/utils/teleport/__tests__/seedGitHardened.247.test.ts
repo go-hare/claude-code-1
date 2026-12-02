@@ -206,10 +206,16 @@ describe('densable V / pe / qn / tr / Bn', () => {
 })
 
 describe('densable $e / Qfd / Ir', () => {
-  test('$e empty or relative PATH is official null', () => {
+  test('$e empty or relative PATH is official null; POSIX absolute PATH works on non-Windows', () => {
     expect(seedGitDollarE('git', '')).toBeNull()
     expect(seedGitDollarE('git', 'relative-dir')).toBeNull()
-    expect(seedGitDollarE('git', `/usr/bin${delimiter}/bin`)).toBeNull()
+    if (process.platform === 'win32') {
+      expect(seedGitDollarE('git', `/usr/bin${delimiter}/bin`)).toBeNull()
+    } else {
+      const found = seedGitDollarE('git', process.env.PATH ?? '/usr/bin:/bin')
+      expect(found).not.toBeNull()
+      expect(found?.toLowerCase()).toContain('git')
+    }
   })
 
   test('$e walks Windows-absolute PATH; Ir caches hits only', () => {

@@ -50,7 +50,7 @@ export function createApp(manager: ProcessManager): Hono {
     )
   })
 
-  app.post('/api/instances/:id/stop', c => {
+  app.post('/api/instances/:id/stop', async c => {
     const id = c.req.param('id')
     const inst = manager.get(id)
     if (!inst) {
@@ -61,7 +61,7 @@ export function createApp(manager: ProcessManager): Hono {
       logReq('POST', `/api/instances/${id.slice(0, 8)}/stop`, 400)
       return c.json({ error: 'not running' }, 400)
     }
-    manager.stop(inst.id)
+    await manager.stop(inst.id)
     logReq('POST', `/api/instances/${id.slice(0, 8)}/stop`, 200)
     return c.json({ ok: true })
   })

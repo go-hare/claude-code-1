@@ -16,6 +16,19 @@ import {
 } from './consentAndDialogs.js'
 import { describeCloudHostedControlRoute } from './controlRouting.js'
 
+export const MAX_AGENT_REQUEST_TRACKED_IDS = 4096
+export const WORKER_HELD_FOR_INIT_CAP = 512
+
+function boundedSetAdd(set: Set<string>, value: string, cap: number): void {
+  if (set.has(value)) return
+  while (set.size >= cap) {
+    const oldest = set.values().next().value
+    if (oldest === undefined) break
+    set.delete(oldest)
+  }
+  set.add(value)
+}
+
 /**
  * densable `class Ke` @202327093 — agent→host permission/dialog queue.
  */
@@ -33,13 +46,20 @@ export class HeadlessCloudAgentRequests {
   get settledCount(): number {
     return this.settledTotal
   }
+  markAskedOfHost(id: string): void {
+    boundedSetAdd(this.askedOfHost, id, MAX_AGENT_REQUEST_TRACKED_IDS)
+  }
+  markDerivedId(id: string): void {
+    boundedSetAdd(this.derivedIds, id, MAX_AGENT_REQUEST_TRACKED_IDS)
+  }
   cancel(id: string): void {
-    this.retiredIds.add(id)
+    boundedSetAdd(this.retiredIds, id, MAX_AGENT_REQUEST_TRACKED_IDS)
     this.inFlight.get(id)?.abort()
   }
   cancelAll(): void {
     this.tearingDown = true
     for (const c of this.inFlight.values()) c.abort()
+    this.inFlight.clear()
   }
 }
 
@@ -49,6 +69,9 @@ export class HeadlessCloudAgentRequests {
 export class HeadlessCloudHostRequests {
   pendingInterrupt: string | null = null
   announcedCancelled = new Set<string>()
+  markAnnouncedCancelled(id: string): void {
+    boundedSetAdd(this.announcedCancelled, id, MAX_AGENT_REQUEST_TRACKED_IDS)
+  }
   handleControlRequest(
     request: { subtype?: string; mode?: string; settings?: unknown },
     { strict }: { strict: boolean },
@@ -699,7 +722,14 @@ export class HeadlessCloudFrames {
         this.releaseHeld()
         return 'emit'
       }
+      if (this.heldForInit.length >= WORKER_HELD_FOR_INIT_CAP) {
+        return 'drop'
+      }
       this.heldForInit.push(this.sanitize(event as Record<string, unknown>))
+      this.maxHeldForInit = Math.max(
+        this.maxHeldForInit,
+        this.heldForInit.length,
+      )
       return 'hold'
     }
     return 'emit'

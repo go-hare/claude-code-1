@@ -1,5 +1,11 @@
 import type { Context, Next } from 'hono'
 import { config } from '../config'
+import { resolveExistingSessionId } from '../services/session'
+import {
+  storeGetEnvironment,
+  storeGetSession,
+  storeIsSessionOwner,
+} from '../store'
 import { validateApiKey } from './api-key'
 import { isWebSocketOriginAllowed } from './cors'
 import { verifyWorkerJwt } from './jwt'
@@ -113,7 +119,14 @@ export async function sessionIngressAuth(c: Context, next: Next) {
   const payload = verifyWorkerJwt(token)
   if (payload) {
     const routeSessionId = c.req.param('id') || c.req.param('sessionId')
-    if (routeSessionId && payload.session_id !== routeSessionId) {
+    const resolvedId = routeSessionId
+      ? (resolveExistingSessionId(routeSessionId) ?? routeSessionId)
+      : undefined
+    if (
+      routeSessionId &&
+      payload.session_id !== routeSessionId &&
+      payload.session_id !== resolvedId
+    ) {
       return c.json(
         {
           error: {
@@ -131,6 +144,101 @@ export async function sessionIngressAuth(c: Context, next: Next) {
 
   return c.json(
     { error: { type: 'unauthorized', message: 'Invalid API key or JWT' } },
+    401,
+  )
+}
+
+export async function clientSessionV2Auth(c: Context, next: Next) {
+  const token = extractWebSocketAuthToken(c)
+  if (!token) {
+    return c.json(
+      { error: { type: 'unauthorized', message: 'Missing auth token' } },
+      401,
+    )
+  }
+
+  const routeId = c.req.param('id') || c.req.param('sessionId') || ''
+  const resolvedId = routeId
+    ? (resolveExistingSessionId(routeId) ?? routeId)
+    : ''
+  const session = resolvedId ? storeGetSession(resolvedId) : undefined
+  const envUsername = session?.environmentId
+    ? (storeGetEnvironment(session.environmentId)?.username ?? null)
+    : null
+  const sessionUsername = session?.username ?? envUsername
+
+  if (validateApiKey(token)) {
+    const reqUsername = c.req.header('X-Username') || c.req.query('username')
+    if (reqUsername) {
+      c.set('username', reqUsername)
+      if (session && sessionUsername && sessionUsername !== reqUsername) {
+        return c.json(
+          {
+            error: {
+              type: 'forbidden',
+              message: 'Session belongs to another user',
+            },
+          },
+          403,
+        )
+      }
+    }
+    await next()
+    return
+  }
+
+  const tokenUsername = resolveToken(token)
+  if (tokenUsername) {
+    if (!session) {
+      return c.json(
+        { error: { type: 'not_found', message: 'Session not found' } },
+        404,
+      )
+    }
+    const isOwner =
+      storeIsSessionOwner(resolvedId, tokenUsername) ||
+      (sessionUsername !== null && sessionUsername === tokenUsername)
+    if (!isOwner) {
+      return c.json(
+        { error: { type: 'forbidden', message: 'Not your session' } },
+        403,
+      )
+    }
+    c.set('username', tokenUsername)
+    c.set('uuid', tokenUsername)
+    await next()
+    return
+  }
+
+  const jwtPayload = verifyWorkerJwt(token)
+  if (jwtPayload) {
+    if (
+      routeId &&
+      jwtPayload.session_id !== routeId &&
+      jwtPayload.session_id !== resolvedId
+    ) {
+      return c.json(
+        {
+          error: {
+            type: 'forbidden',
+            message: 'JWT session_id does not match target session',
+          },
+        },
+        403,
+      )
+    }
+    c.set('jwtPayload', jwtPayload)
+    await next()
+    return
+  }
+
+  return c.json(
+    {
+      error: {
+        type: 'unauthorized',
+        message: 'Invalid API key, session token, or JWT',
+      },
+    },
     401,
   )
 }

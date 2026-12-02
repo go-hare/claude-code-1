@@ -390,6 +390,15 @@ export class RemoteSessionManager {
       `[RemoteSessionManager] Connecting to session ${this.config.sessionId}`,
     )
 
+    if (this.websocket) {
+      this.websocket.close()
+      this.websocket = null
+    }
+    if (this.client) {
+      this.client.close()
+      this.client = null
+    }
+
     if (this.shouldUseLegacyWebSocket()) {
       const wsCallbacks: SessionsWebSocketCallbacks = {
         onMessage: (message, extras) => this.handleMessage(message, extras),
@@ -722,6 +731,12 @@ export class RemoteSessionManager {
   private retirePermissionRequest(requestId: string): void {
     this.pendingPermissionRequests.delete(requestId)
     this.retiredPermissionRequestIds.add(requestId)
+    if (this.retiredPermissionRequestIds.size > SEEN_CONTROL_RESPONSE_ID_CAP) {
+      const first = this.retiredPermissionRequestIds.values().next().value
+      if (first !== undefined) {
+        this.retiredPermissionRequestIds.delete(first)
+      }
+    }
   }
 
   private recordReinstatablePermissionRequest(

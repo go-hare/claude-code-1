@@ -19,6 +19,7 @@ import {
   extractJsonStringField,
   extractLastJsonStringField,
   extractTypedJsonlField,
+  findProjectDirs,
   isSlugCollisionCollapsedCwd,
   lastMessageAtMsFromTail,
   readHeadAndTail,
@@ -93,8 +94,22 @@ async function trackSessionBranchingAnalytics(
 }
 
 export async function fetchLogs(limit?: number): Promise<LogOption[]> {
-  const projectDir = getProjectDir(getOriginalCwd())
-  const logs = await getSessionFilesLite(projectDir, limit, getOriginalCwd())
+  const cwd = getOriginalCwd()
+  const projectDirs = await findProjectDirs(cwd)
+  let logs: LogOption[]
+  if (projectDirs.length <= 1) {
+    logs = await getSessionFilesLite(
+      projectDirs[0] ?? getProjectDir(cwd),
+      limit,
+      cwd,
+    )
+  } else {
+    const perDir = await Promise.all(
+      projectDirs.map(dir => getSessionFilesLite(dir, undefined, cwd)),
+    )
+    const deduped = deduplicateLogsBySessionId(perDir.flat())
+    logs = limit && deduped.length > limit ? deduped.slice(0, limit) : deduped
+  }
 
   await trackSessionBranchingAnalytics(logs)
 
@@ -174,6 +189,7 @@ export async function getLastSessionLog(
     goals,
     contextCollapseCommits,
     contextCollapseSnapshot,
+    leafUuids,
     bridgeSessionIds,
     bridgeLastSeqs,
     bridgeDialogKindsBySession,
@@ -194,8 +210,12 @@ export async function getLastSessionLog(
     messagesCache.set(sessionId, Promise.resolve(new Set(messages.keys())))
   }
 
-  // Find the most recent non-sidechain message
-  const lastMessage = findLatestMessage(messages.values(), m => !m.isSidechain)
+  // Find the most recent non-sidechain leaf message (honors CheckpointReachTracker
+  // so rewound or explicitly `/clear`-ed turns are never resurrected).
+  const lastMessage = findLatestMessage(
+    messages.values(),
+    m => !m.isSidechain && leafUuids.has(m.uuid),
+  )
   if (!lastMessage) return null
 
   // Build the transcript chain from the last message
@@ -245,10 +265,10 @@ export async function getLastSessionLog(
           bridgeOwnerAccountUuid: bridgeOwnerAccountUuids.get(sessionId),
           bridgeOwnerOrganizationUuid:
             bridgeOwnerOrganizationUuids.get(sessionId),
-          sessionHistorySuppressed: historySuppressed.has(sessionId)
-            ? true
-            : undefined,
         }
+      : {}),
+    ...(historySuppressed.has(sessionId)
+      ? { sessionHistorySuppressed: true }
       : {}),
   }
 }
@@ -423,13 +443,22 @@ async function getStatOnlyLogsForWorktrees(
 
   if (worktreePaths.length <= 1) {
     const cwd = getOriginalCwd()
-    const projectDir = getProjectDir(cwd)
-    return getSessionFilesLite(
-      projectDir,
-      undefined,
-      cwd,
-      worktreePaths.length > 0 ? worktreePaths : undefined,
+    const ownWorktrees = worktreePaths.length > 0 ? worktreePaths : undefined
+    const projectDirs = await findProjectDirs(cwd)
+    if (projectDirs.length <= 1) {
+      return getSessionFilesLite(
+        projectDirs[0] ?? getProjectDir(cwd),
+        undefined,
+        cwd,
+        ownWorktrees,
+      )
+    }
+    const perDir = await Promise.all(
+      projectDirs.map(dir =>
+        getSessionFilesLite(dir, undefined, cwd, ownWorktrees),
+      ),
     )
+    return deduplicateLogsBySessionId(perDir.flat())
   }
 
   // On Windows, drive letter case can differ between git worktree list

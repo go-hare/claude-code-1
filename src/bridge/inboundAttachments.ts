@@ -353,24 +353,42 @@ function isRetryableDownloadStatus(status: number): boolean {
 }
 
 function isRetryableDownloadError(err: unknown): boolean {
-  if (err === null || typeof err !== 'object') return true
+  if (err === null || typeof err !== 'object') return false
   const code = (err as { code?: unknown }).code
+  if (
+    code === 'ERR_BAD_RESPONSE' ||
+    code === 'ERR_BAD_REQUEST' ||
+    code === 'ERR_FR_MAX_BODY_LENGTH_EXCEEDED' ||
+    code === 'ERR_FR_TOO_MANY_REDIRECTS'
+  ) {
+    return false
+  }
+  const msg = (err as { message?: unknown }).message
+  if (
+    typeof msg === 'string' &&
+    /maxContentLength|maxBodyLength|size of .* exceeded|maximum redirects/i.test(
+      msg,
+    )
+  ) {
+    return false
+  }
   if (
     code === 'ECONNABORTED' ||
     code === 'ETIMEDOUT' ||
     code === 'ECONNRESET' ||
-    code === 'ERR_CANCELED' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ERR_NETWORK' ||
     code === 'EPIPE' ||
     code === 'ENOTFOUND' ||
-    code === 'EAI_AGAIN'
+    code === 'EAI_AGAIN' ||
+    code === 'EHOSTUNREACH'
   ) {
     return true
   }
-  const msg = (err as { message?: unknown }).message
   if (typeof msg === 'string' && /timeout|stall|socket|network/i.test(msg)) {
     return true
   }
-  return true
+  return false
 }
 
 function sleepBackoff(attempt: number): Promise<void> {
@@ -426,6 +444,7 @@ async function resolveOne(
           headers: { Authorization: `Bearer ${token}` },
           responseType: 'arraybuffer',
           timeout: DOWNLOAD_TIMEOUT_MS,
+          maxRedirects: 0,
           maxContentLength: maxBytes,
           maxBodyLength: maxBytes,
           validateStatus: () => true,

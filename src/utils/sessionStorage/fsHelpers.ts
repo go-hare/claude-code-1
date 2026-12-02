@@ -102,7 +102,7 @@ export async function fsyncDirBestEffort(filePath: string): Promise<void> {
  */
 export async function writeFileAtomicDurably(
   fullPath: string,
-  content: string,
+  content: string | Buffer | Uint8Array,
   mode = 0o600,
 ): Promise<void> {
   if (isDisklessActive()) {
@@ -114,7 +114,11 @@ export async function writeFileAtomicDurably(
   let renamed = false
   try {
     handle = await fsOpen(tmpPath, 'wx', mode)
-    await handle.writeFile(content, 'utf8')
+    if (typeof content === 'string') {
+      await handle.writeFile(content, 'utf8')
+    } else {
+      await handle.writeFile(content)
+    }
     try {
       await handle.sync()
     } catch {
@@ -446,17 +450,23 @@ export function readFileTailSync(fullPath: string): string {
 export async function* iterateTranscriptFileLines(
   filePath: string,
 ): AsyncGenerator<string> {
+  if (isDisklessActive()) return
   const { createReadStream } = await import('fs')
   const { createInterface } = await import('readline')
+  let stream: ReturnType<typeof createReadStream> | undefined
+  let rl: ReturnType<typeof createInterface> | undefined
   try {
-    const stream = createReadStream(filePath, { encoding: 'utf8' })
-    const rl = createInterface({ input: stream, crlfDelay: Infinity })
+    stream = createReadStream(filePath, { encoding: 'utf8' })
+    rl = createInterface({ input: stream, crlfDelay: Infinity })
     for await (const line of rl) {
       yield line
     }
   } catch (err) {
     if (isENOENT(err)) return
     throw err
+  } finally {
+    rl?.close()
+    stream?.destroy()
   }
 }
 

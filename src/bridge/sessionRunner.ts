@@ -759,8 +759,11 @@ export function createSessionSpawner(deps: SessionSpawnerDeps): SessionSpawner {
         },
         writeStdin(data: string): void {
           if (child.stdin && !child.stdin.destroyed) {
+            const safeLog = data.includes('update_environment_variables')
+              ? '{"type":"update_environment_variables","variables":"[REDACTED]"}'
+              : debugTruncate(data)
             deps.onDebug(
-              `[bridge:ws] sessionId=${opts.sessionId} >>> ${debugTruncate(data)}`,
+              `[bridge:ws] sessionId=${opts.sessionId} >>> ${safeLog}`,
             )
             child.stdin.write(data)
           }

@@ -14,12 +14,12 @@
 
 import { spawn as nodeSpawn } from 'node:child_process'
 import { randomBytes, timingSafeEqual } from 'crypto'
-import { mkdir, readdir, unlink, writeFile } from 'fs/promises'
+import { chmod, mkdir, readdir, unlink, writeFile } from 'fs/promises'
 import { createConnection, createServer, type Server } from 'net'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import { freemem } from 'os'
 import { realpath } from 'fs/promises'
-import { unlinkSync } from 'fs'
+import { chmodSync, mkdirSync, unlinkSync } from 'fs'
 import {
   BgWorker,
   type DispatchRequest,
@@ -283,14 +283,25 @@ export function recvSpareClaim(
       socket.on('error', expectedNonce ? () => socket.destroy() : fail)
     })
     server.on('error', fail)
-    if (onListening) {
-      server.once('listening', () => {
+    server.once('listening', () => {
+      if (process.platform !== 'win32') {
+        try {
+          chmodSync(claimSockPath, 0o600)
+        } catch (err) {
+          fail(err)
+          return
+        }
+      }
+      if (onListening) {
         try {
           onListening()
         } catch (err) {
           fail(err)
         }
-      })
+      }
+    })
+    if (process.platform !== 'win32') {
+      mkdirSync(dirname(claimSockPath), { recursive: true, mode: 0o700 })
     }
     server.listen(claimSockPath)
   })
@@ -628,6 +639,7 @@ export async function spawnSpare(opts: {
   const spareDir = getSpareDir()
 
   await mkdir(spareDir, { recursive: true, mode: 0o700 }).catch(() => {})
+  await chmod(spareDir, 0o700).catch(() => {})
   await unlink(ptySock).catch(() => {})
   await unlink(claimSock).catch(() => {})
 

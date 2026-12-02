@@ -65,6 +65,8 @@ import {
 import { getBranch } from '../../utils/git.js'
 import { gracefulShutdown } from '../../utils/gracefulShutdown.js'
 import { applyConfigEnvironmentVariables } from '../../utils/managedEnv.js'
+import { configureGlobalAgents } from '../../utils/proxy.js'
+import { resetGrowthBook } from '../../services/analytics/growthbook.js'
 import { getMainLoopModel } from '../../utils/model/model.js'
 import {
   permissionModeSuppliedOnInvocationFromKo,
@@ -339,7 +341,29 @@ export async function runHeadlessLaunch(params: {
   // Apply full environment variables in print mode since trust dialog is bypassed
   // This includes potentially dangerous environment variables from untrusted sources
   // but print mode is considered trusted (as documented in help text)
+  const prevTransportEnv = [
+    process.env.HTTPS_PROXY,
+    process.env.https_proxy,
+    process.env.HTTP_PROXY,
+    process.env.http_proxy,
+    process.env.NO_PROXY,
+    process.env.no_proxy,
+    process.env.ANTHROPIC_BASE_URL,
+  ]
   applyConfigEnvironmentVariables()
+  const nextTransportEnv = [
+    process.env.HTTPS_PROXY,
+    process.env.https_proxy,
+    process.env.HTTP_PROXY,
+    process.env.http_proxy,
+    process.env.NO_PROXY,
+    process.env.no_proxy,
+    process.env.ANTHROPIC_BASE_URL,
+  ]
+  if (nextTransportEnv.some((v, i) => v !== prevTransportEnv[i])) {
+    configureGlobalAgents()
+    resetGrowthBook({ preservePendingExposures: true })
+  }
 
   // Initialize telemetry after env vars are applied so OTEL endpoint env vars and
   // otelHeadersHelper (which requires trust to execute) are available.

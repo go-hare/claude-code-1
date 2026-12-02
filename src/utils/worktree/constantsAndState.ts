@@ -1,7 +1,9 @@
+import { randomBytes } from 'crypto'
 import { saveCurrentProjectConfig } from '../config.js'
 import {
   exitSessionContext,
   getBootstrapSessionHost,
+  hasActiveSessionAls,
   HostSlot,
 } from '../sessionRoot.js'
 import { stripClaudeAuthEnvVars } from '../subprocessEnv.js'
@@ -46,7 +48,7 @@ export const CLAUDE_BASE = 'CLAUDE_BASE'
 
 /** densable fH — lock reason we wrote (`claude agent|session … (pid N)`). */
 export const CLAUDE_WORKTREE_LOCK_REASON =
-  /^claude (?:agent|session) .{1,255} \(pid (\d{1,10})(?: start (.{1,255}))?\)$/
+  /^claude (?:agent|session) .{1,255} \(pid (\d{1,10})(?: start (.{1,255}?))?(?: owner ([A-Za-z0-9._-]{1,128}))?\)$/
 
 // Env vars to prevent git/SSH from prompting for credentials (which hangs the CLI).
 // GIT_TERMINAL_PROMPT=0 prevents git from opening /dev/tty for credential prompts.
@@ -131,15 +133,19 @@ export type WorktreeSession = {
    * worktree entry so project skills, commands, and agents remain discoverable.
    */
   extensionRoot?: string
+  /** Per-host/session owner token recorded in the git worktree lock reason. */
+  lockOwnerToken?: string
 }
 
 type WorktreeHostState = {
   currentWorktreeSession: WorktreeSession | null
+  hostLockId: string
+  ownedLockTokens: Map<string, string>
 }
 
 const fallbackWorktreeHost: object = {}
 
-function getActiveWorktreeHost(): object {
+export function getActiveWorktreeHost(): object {
   try {
     const host = getBootstrapSessionHost()
     if (
@@ -156,10 +162,68 @@ function getActiveWorktreeHost(): object {
 
 const worktreeHostSlot = new HostSlot<WorktreeHostState>(() => ({
   currentWorktreeSession: null,
+  hostLockId: randomBytes(6).toString('hex'),
+  ownedLockTokens: new Map(),
 }))
 
 function getWorktreeHostState(): WorktreeHostState {
   return worktreeHostSlot.of(getActiveWorktreeHost())
+}
+
+export function getWorktreeHostLockId(): string {
+  return getWorktreeHostState().hostLockId
+}
+
+export function getHostOwnedWorktreeLockToken(
+  worktreeKey: string,
+): string | undefined {
+  return getWorktreeHostState().ownedLockTokens.get(worktreeKey)
+}
+
+export function setHostOwnedWorktreeLockToken(
+  worktreeKey: string,
+  ownerToken: string,
+): void {
+  getWorktreeHostState().ownedLockTokens.set(worktreeKey, ownerToken)
+}
+
+export function deleteHostOwnedWorktreeLockToken(
+  worktreeKey: string,
+  expectedToken?: string,
+): void {
+  const map = getWorktreeHostState().ownedLockTokens
+  if (expectedToken === undefined || map.get(worktreeKey) === expectedToken) {
+    map.delete(worktreeKey)
+  }
+}
+
+export function persistActiveWorktreeSessionToProjectConfig(
+  session: WorktreeSession | null,
+  expectedSessionId?: string,
+): void {
+  // Multi-host ALS sessions isolate their worktree state in worktreeHostSlot;
+  // writing to global project config would clobber concurrent hosts.
+  if (hasActiveSessionAls()) {
+    return
+  }
+  saveCurrentProjectConfig(current => {
+    if (session === null) {
+      if (
+        expectedSessionId !== undefined &&
+        current.activeWorktreeSession?.sessionId !== expectedSessionId
+      ) {
+        return current
+      }
+      return {
+        ...current,
+        activeWorktreeSession: undefined,
+      }
+    }
+    return {
+      ...current,
+      activeWorktreeSession: session,
+    }
+  })
 }
 
 export function setCurrentWorktreeSession(
@@ -215,11 +279,9 @@ export function restoreWorktreeSession(session: WorktreeSession | null): void {
 }
 
 export function clearActiveWorktreeSession(): void {
+  const prevSessionId = getCurrentWorktreeSession()?.sessionId
   setCurrentWorktreeSession(null)
-  saveCurrentProjectConfig(current => ({
-    ...current,
-    activeWorktreeSession: undefined,
-  }))
+  persistActiveWorktreeSessionToProjectConfig(null, prevSessionId)
 }
 
 /** densable 2.1.248 #35 `j` — job fields used at bg-boot adopt. */

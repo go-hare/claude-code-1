@@ -43,13 +43,13 @@ import {
   isPersistenceSuppressed,
 } from '../sessionPersistenceStatus.js'
 import {
-  LITE_READ_BUF_SIZE,
   SKIP_PRECOMPACT_THRESHOLD,
   extractLastJsonStringField,
   extractTypedJsonlField,
   readTranscriptForLoad,
 } from '../sessionStoragePortable.js'
 import { jsonParse, jsonStringify } from '../slowOperations.js'
+import { isHoverRestOn } from '../storageV5/hoverRestPin.js'
 import { getPinnedStorageV5 } from '../storageV5/index.js'
 import type { ContentReplacementRecord } from '../toolResultStorage.js'
 import {
@@ -65,6 +65,7 @@ import {
   appendFileSync as fsAppendFileSync,
   constants as fsConstants,
   fstatSync,
+  mkdirSync,
   openSync,
   writeSync,
 } from 'fs'
@@ -112,18 +113,17 @@ import {
   isLiveBridgeSuppressed,
   isLocalGcEnabled,
   isPromptFlushTranscriptEntry,
+  markNotChainParent,
   notifySessionTitleChanged,
   recordTranscriptFullDiskError,
   refreshHostStorageSessionRef,
-  registerTornTailHook,
+  registerDefaultTornTailHook,
   runWithHostStorageSession,
 } from './sessionState.js'
 import {
   appendEntryToExistingFileSync,
   appendEntryToFile,
-  readExactFromHandle,
   readFileTailSync,
-  writeExactToHandle,
   writeFileAtomicDurably,
 } from './fsHelpers.js'
 import {
@@ -618,11 +618,38 @@ class Project implements SessionProjectHandle {
         queue = []
         this.writeQueues.set(filePath, queue)
       }
-      // Drop oldest entries when queue exceeds limit to prevent unbounded memory growth
+      // Drop oldest entries when queue exceeds limit to prevent unbounded memory growth.
+      // Evict dropped transcript message UUIDs from messageSet and mark them
+      // non-chain-parents so subsequent messages do not chain onto missing parents.
       if (queue.length >= 1000) {
         const dropped = queue.splice(0, queue.length - 999)
+        const droppedUuids: UUID[] = []
         for (const d of dropped) {
+          if (
+            isTranscriptMessage(d.entry) &&
+            typeof d.entry.uuid === 'string'
+          ) {
+            droppedUuids.push(d.entry.uuid)
+            markNotChainParent(d.entry.uuid)
+          }
           d.resolve()
+        }
+        if (droppedUuids.length > 0) {
+          const sid = getSessionId() as UUID | undefined
+          const cached = sid
+            ? this.hostState.sessionMessagesCache.get(sid)
+            : undefined
+          if (cached !== undefined) {
+            void cached.then(set => {
+              for (const u of droppedUuids) {
+                set.delete(u)
+              }
+            })
+          }
+          logForDebugging(
+            `writeQueue overflow for ${filePath}: dropped ${dropped.length} oldest entries (${droppedUuids.length} transcript messages evicted from messageSet)`,
+            { level: 'warn' },
+          )
         }
       }
       queue.push({ entry, resolve })
@@ -643,15 +670,31 @@ class Project implements SessionProjectHandle {
       clearTimeout(this.flushTimer)
       this.flushTimer = null
     }
-    this.flushTimer = setTimeout(async () => {
-      this.flushTimer = null
-      this.activeDrain = this.drainWriteQueue()
-      await this.activeDrain
-      this.activeDrain = null
+    this.flushTimer = setTimeout(() => {
+      void this.runScheduledDrain()
+    }, 0)
+  }
+
+  private async runScheduledDrain(): Promise<void> {
+    this.flushTimer = null
+    const drain = this.drainWriteQueue()
+    this.activeDrain = drain
+    try {
+      await drain
+    } catch (err) {
+      logForDebugging(
+        `Scheduled transcript drain failed: ${errorMessage(err)}`,
+        { level: 'error' },
+      )
+    } finally {
+      if (this.activeDrain === drain) {
+        this.activeDrain = null
+      }
+      // If more items arrived during drain, schedule again
       if (this.writeQueues.size > 0) {
         this.scheduleDrain()
       }
-    }, 0)
+    }
   }
 
   /**
@@ -674,6 +717,7 @@ class Project implements SessionProjectHandle {
       clearTimeout(this.flushTimer)
       this.flushTimer = null
     }
+    const effectiveStorageV5 = getPinnedStorageV5()
     for (const [filePath, queue] of this.writeQueues) {
       if (queue.length === 0) continue
       const batch = queue.splice(0)
@@ -682,14 +726,41 @@ class Project implements SessionProjectHandle {
         content += jsonStringify(entry) + '\n'
       }
       if (content.length > 0) {
-        if (isDisklessActive()) {
+        const bind =
+          effectiveStorageV5 !== undefined
+            ? resolveMainSessionTranscriptKey(filePath, effectiveStorageV5)
+            : undefined
+        const backend = bind?.backend as LeftoverStorageV5Append | undefined
+        const routeViaStorageV5 =
+          bind !== undefined &&
+          backend !== undefined &&
+          typeof backend.append === 'function' &&
+          (isDisklessActive() || isHoverRestOn())
+        if (routeViaStorageV5) {
+          const seal = this.tornTailSealPending(filePath)
+          const payload = seal ? `\n${content}` : content
+          if (seal) this.tornTailSealLanded(filePath)
+          void backend
+            .append(bind.key, leftoverDxr(payload), {})
+            .catch(() => {})
+        } else if (isDisklessActive()) {
           logDisklessWriteSkipped(
             'sessionStorage:flushQueuedWritesSync',
             filePath,
           )
         } else {
           try {
-            fsAppendFileSync(filePath, content, { mode: 0o600 })
+            this.sealTornTailSync(filePath)
+            try {
+              fsAppendFileSync(filePath, content, { mode: 0o600 })
+            } catch (firstErr) {
+              if (getErrnoCode(firstErr) === 'ENOENT') {
+                mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 })
+                fsAppendFileSync(filePath, content, { mode: 0o600 })
+              } else {
+                throw firstErr
+              }
+            }
             if (filePath === this.sessionFile) {
               this.bytesSinceCompact += Buffer.byteLength(content, 'utf8')
             }
@@ -715,15 +786,8 @@ class Project implements SessionProjectHandle {
     if (this.flushTimer) {
       return
     }
-    this.flushTimer = setTimeout(async () => {
-      this.flushTimer = null
-      this.activeDrain = this.drainWriteQueue()
-      await this.activeDrain
-      this.activeDrain = null
-      // If more items arrived during drain, schedule again
-      if (this.writeQueues.size > 0) {
-        this.scheduleDrain()
-      }
+    this.flushTimer = setTimeout(() => {
+      void this.runScheduledDrain()
     }, this.FLUSH_INTERVAL_MS)
   }
 
@@ -759,83 +823,98 @@ class Project implements SessionProjectHandle {
   }
 
   private async drainQueuesOnce(): Promise<void> {
-    for (const [filePath, queue] of this.writeQueues) {
-      if (queue.length === 0) {
-        continue
-      }
-      const batch = queue.splice(0)
-
-      let content = ''
-      let sawCompactBoundary = false
-      const resolvers: Array<() => void> = []
-      const mirrored: Entry[] | undefined =
-        this.mirrors.length > 0 ? [] : undefined
-
-      for (const { entry, resolve } of batch) {
-        if (isTranscriptMessage(entry) && isCompactBoundaryMessage(entry)) {
-          sawCompactBoundary = true
+    try {
+      for (const [filePath, queue] of this.writeQueues) {
+        if (queue.length === 0) {
+          continue
         }
-        const line = jsonStringify(entry) + '\n'
+        const batch = queue.splice(0)
 
-        if (content.length + line.length >= this.MAX_CHUNK_BYTES) {
-          // Flush chunk and resolve its entries before starting a new one
-          await this.appendToFile(filePath, content)
-          if (mirrored) {
-            this.fireMirror(filePath, mirrored.slice())
-            mirrored.length = 0
+        let content = ''
+        let sawCompactBoundary = false
+        const resolvers: Array<() => void> = []
+        const mirrored: Entry[] | undefined =
+          this.mirrors.length > 0 ? [] : undefined
+
+        try {
+          for (const { entry, resolve } of batch) {
+            if (isTranscriptMessage(entry) && isCompactBoundaryMessage(entry)) {
+              sawCompactBoundary = true
+            }
+            const line = jsonStringify(entry) + '\n'
+
+            if (content.length + line.length >= this.MAX_CHUNK_BYTES) {
+              // Flush chunk and resolve its entries before starting a new one
+              await this.appendToFile(filePath, content)
+              if (mirrored) {
+                this.fireMirror(filePath, mirrored.slice())
+                mirrored.length = 0
+              }
+              for (const r of resolvers) {
+                r()
+              }
+              resolvers.length = 0
+              content = ''
+            }
+
+            content += line
+            resolvers.push(resolve)
+            mirrored?.push(entry)
           }
+
+          if (content.length > 0) {
+            await this.appendToFile(filePath, content)
+            if (mirrored) {
+              this.fireMirror(filePath, mirrored)
+            }
+            for (const r of resolvers) {
+              r()
+            }
+            resolvers.length = 0
+          }
+        } finally {
+          // Ensure callers awaiting enqueueWrite never hang if appendToFile throws.
           for (const r of resolvers) {
             r()
           }
           resolvers.length = 0
-          content = ''
         }
 
-        content += line
-        resolvers.push(resolve)
-        mirrored?.push(entry)
-      }
-
-      if (content.length > 0) {
-        await this.appendToFile(filePath, content)
-        if (mirrored) {
-          this.fireMirror(filePath, mirrored)
-        }
-        for (const r of resolvers) {
-          r()
-        }
-      }
-
-      // Official 2.1.328 (`Pde`, `chunk@294254613.js @420598, @714199`):
-      // when a compact_boundary flushes to a transcript, refresh its
-      // `resume-head.jsonl` side-file if it meets the size gain threshold.
-      if (sawCompactBoundary && !isDisklessActive()) {
-        const headPath = getResumeHeadPath(filePath, dirname(dirname(filePath)))
-        if (headPath) {
-          void stat(filePath)
-            .then(async st => {
-              if (st.size <= SKIP_PRECOMPACT_THRESHOLD) return
-              const scan = await readTranscriptForLoad(filePath, st.size)
-              if (scan.boundaryStartOffset > 0) {
-                const planned = await planResumeHeadForTranscript(
-                  filePath,
-                  st.size,
-                  scan.boundaryStartOffset,
-                )
-                if (planned) {
-                  scheduleWriteResumeHead(headPath, planned)
+        // Official 2.1.328 (`Pde`, `chunk@294254613.js @420598, @714199`):
+        // when a compact_boundary flushes to a transcript, refresh its
+        // `resume-head.jsonl` side-file if it meets the size gain threshold.
+        if (sawCompactBoundary && !isDisklessActive()) {
+          const headPath = getResumeHeadPath(
+            filePath,
+            dirname(dirname(filePath)),
+          )
+          if (headPath) {
+            void stat(filePath)
+              .then(async st => {
+                if (st.size <= SKIP_PRECOMPACT_THRESHOLD) return
+                const scan = await readTranscriptForLoad(filePath, st.size)
+                if (scan.boundaryStartOffset > 0) {
+                  const planned = await planResumeHeadForTranscript(
+                    filePath,
+                    st.size,
+                    scan.boundaryStartOffset,
+                  )
+                  if (planned) {
+                    scheduleWriteResumeHead(headPath, planned)
+                  }
                 }
-              }
-            })
-            .catch(() => {})
+              })
+              .catch(() => {})
+          }
         }
       }
-    }
-
-    // Clean up empty queues
-    for (const [filePath, queue] of this.writeQueues) {
-      if (queue.length === 0) {
-        this.writeQueues.delete(filePath)
+    } finally {
+      // Clean up empty queues even on write failure so scheduleDrain does not
+      // spin on an empty map entry.
+      for (const [filePath, queue] of this.writeQueues) {
+        if (queue.length === 0) {
+          this.writeQueues.delete(filePath)
+        }
       }
     }
 
@@ -858,25 +937,30 @@ class Project implements SessionProjectHandle {
   ): Promise<void> {
     if (!isLocalGcEnabled() || isDisklessActive()) return
     try {
-      const fileStat = await stat(filePath)
-      if (fileStat.size < this.minCompactFileBytes) return
-      const res = await compactTranscriptFileAtomic(filePath, shouldKeepLine)
-      if (res.compacted) {
-        // Invalidate stale resume-head.jsonl side-file after transcript rewrite
-        const headPath = getResumeHeadPath(filePath, dirname(dirname(filePath)))
-        if (headPath) {
-          scheduleWriteResumeHead(headPath, null)
+      await this.hostState.leftoverAppendSerial.run(filePath, async () => {
+        const fileStat = await stat(filePath)
+        if (fileStat.size < this.minCompactFileBytes) return
+        const res = await compactTranscriptFileAtomic(filePath, shouldKeepLine)
+        if (res.compacted) {
+          // Invalidate stale resume-head.jsonl side-file after transcript rewrite
+          const headPath = getResumeHeadPath(
+            filePath,
+            dirname(dirname(filePath)),
+          )
+          if (headPath) {
+            scheduleWriteResumeHead(headPath, null)
+          }
+          logEvent('tengu_transcript_compact', {
+            bytesBefore: res.bytesBefore,
+            bytesAfter: res.bytesAfter,
+          })
+        } else if (res.abortedReason) {
+          logEvent('tengu_transcript_compact_failed', {
+            reason:
+              res.abortedReason as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+          })
         }
-        logEvent('tengu_transcript_compact', {
-          bytesBefore: res.bytesBefore,
-          bytesAfter: res.bytesAfter,
-        })
-      } else if (res.abortedReason) {
-        logEvent('tengu_transcript_compact_failed', {
-          reason:
-            res.abortedReason as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-        })
-      }
+      })
     } catch (err) {
       logEvent('tengu_transcript_compact_failed', {
         reason: 'io',
@@ -1290,104 +1374,83 @@ class Project implements SessionProjectHandle {
    * Remove a message from the transcript by UUID.
    * Used for tombstoning orphaned messages from failed streaming attempts.
    *
-   * The target is almost always the most recently appended entry, so we
-   * read only the tail, locate the line, and splice it out with a
-   * positional write + truncate instead of rewriting the whole file.
+   * Serializes through both `drainChain` (flushing pending queued writes first)
+   * and `leftoverAppendSerial` (preventing concurrent append races), matches
+   * ONLY the exact parsed JSON top-level `uuid` field (never raw substring),
+   * and rewrites via atomic temp-file + fsync + rename so crashes or concurrent
+   * appends can never truncate or lose trailing messages.
    */
   async removeMessageByUuid(targetUuid: UUID): Promise<void> {
     return this.trackWrite(async () => {
       if (this.sessionFile === null || isDisklessActive()) return
-      try {
-        let fileSize = 0
-        const fh = await fsOpen(this.sessionFile, 'r+')
-        try {
-          const { size } = await fh.stat()
-          fileSize = size
-          if (size === 0) return
-
-          const chunkLen = Math.min(size, LITE_READ_BUF_SIZE)
-          const tailStart = size - chunkLen
-          const buf = Buffer.allocUnsafe(chunkLen)
-          // Official 2.1.323 #2064 (`qma`): loop over short reads (NFS/FUSE) so
-          // a partial read never truncates the tail of the session file.
-          const readOk = await readExactFromHandle(fh, buf, chunkLen, tailStart)
-          if (!readOk) {
-            logForDebugging(
-              'Skipping tombstone removal: the session file ended before its reported size, so it was left unchanged',
-              { level: 'warn' },
-            )
-            return
-          }
-          const tail = buf
-
-          // Entries are serialized via JSON.stringify (no key-value
-          // whitespace). Search for the full `"uuid":"..."` pattern, not
-          // just the bare UUID, so we do not match the same value sitting
-          // in `parentUuid` of a child entry. UUIDs are pure ASCII so a
-          // byte-level search is correct.
-          const needle = `"uuid":"${targetUuid}"`
-          const matchIdx = tail.lastIndexOf(needle)
-
-          if (matchIdx >= 0) {
-            // 0x0a never appears inside a UTF-8 multi-byte sequence, so
-            // byte-scanning for line boundaries is safe even if the chunk
-            // starts mid-character.
-            const prevNl = tail.lastIndexOf(0x0a, matchIdx)
-            // If the preceding newline is outside our chunk and we did not
-            // read from the start of the file, the line is longer than the
-            // window - fall through to the slow path.
-            if (prevNl >= 0 || tailStart === 0) {
-              const lineStart = prevNl + 1 // 0 when prevNl === -1
-              const nextNl = tail.indexOf(0x0a, matchIdx + needle.length)
-              const lineEnd = nextNl >= 0 ? nextNl + 1 : chunkLen
-
-              const absLineStart = tailStart + lineStart
-              const afterLen = chunkLen - lineEnd
-              // Truncate first, then re-append the trailing lines using
-              // exact write loop (`sGs`) so short writes on NFS/FUSE never
-              // drop trailing messages.
-              await fh.truncate(absLineStart)
-              if (afterLen > 0) {
-                await writeExactToHandle(
-                  fh,
-                  tail.subarray(lineEnd, chunkLen),
-                  absLineStart,
-                )
-              }
-              return
+      const op = this.drainChain.then(async () => {
+        const sessionFile = this.sessionFile
+        if (sessionFile === null || isDisklessActive()) return
+        // Strip matching buffered entries before draining remaining queued writes
+        const queued = this.writeQueues.get(sessionFile)
+        if (queued && queued.length > 0) {
+          for (let i = queued.length - 1; i >= 0; i--) {
+            const item = queued[i]!
+            if ((item.entry as { uuid?: unknown }).uuid === targetUuid) {
+              queued.splice(i, 1)
+              item.resolve()
             }
           }
-        } finally {
-          await fh.close()
+          if (queued.length === 0) {
+            this.writeQueues.delete(sessionFile)
+          }
         }
+        // Drain any remaining queued entries first so concurrent writes land on
+        // disk before the atomic rewrite instead of being lost.
+        await this.drainQueuesOnce().catch(() => {})
 
-        // Slow path: target was not in the last 64KB. Rare - requires many
-        // large entries to have landed between the write and the tombstone.
-        if (fileSize > MAX_TOMBSTONE_REWRITE_BYTES) {
-          logForDebugging(
-            `Skipping tombstone removal: session file too large (${formatFileSize(fileSize)})`,
-            { level: 'warn' },
-          )
-          return
-        }
-        const content = await readFile(this.sessionFile, { encoding: 'utf-8' })
-        const rawLines = content.split('\n')
-        const lines = rawLines.filter((line: string) => {
-          if (!line.trim()) return true
+        await this.hostState.leftoverAppendSerial.run(sessionFile, async () => {
           try {
-            const entry = jsonParse(line)
-            return entry.uuid !== targetUuid
+            const st = await stat(sessionFile)
+            if (st.size === 0) return
+            if (st.size > MAX_TOMBSTONE_REWRITE_BYTES) {
+              logForDebugging(
+                `Skipping tombstone removal: session file too large (${formatFileSize(st.size)})`,
+                { level: 'warn' },
+              )
+              return
+            }
+            const content = await readFile(sessionFile, { encoding: 'utf-8' })
+            const rawLines = content.split('\n')
+            const lines = rawLines.filter((line: string) => {
+              if (!line.trim() || !line.includes(targetUuid)) return true
+              try {
+                const parsed: unknown = jsonParse(line)
+                if (
+                  parsed &&
+                  typeof parsed === 'object' &&
+                  !Array.isArray(parsed)
+                ) {
+                  return (parsed as { uuid?: unknown }).uuid !== targetUuid
+                }
+                return true
+              } catch {
+                return true // Keep malformed lines
+              }
+            })
+            if (lines.length === rawLines.length) return
+            // Official 2.1.323 #2064 (`W4t` + `m3e`): atomic durable rewrite so
+            // crashes or NFS/FUSE errors never truncate the saved session.
+            await writeFileAtomicDurably(sessionFile, lines.join('\n'), 0o600)
+            const headPath = getResumeHeadPath(
+              sessionFile,
+              dirname(dirname(sessionFile)),
+            )
+            if (headPath) {
+              scheduleWriteResumeHead(headPath, null)
+            }
           } catch {
-            return true // Keep malformed lines
+            // Silently ignore errors - the file might not exist yet
           }
         })
-        if (lines.length === rawLines.length) return
-        // Official 2.1.323 #2064 (`W4t` + `m3e`): atomic durable rewrite so
-        // NFS/FUSE crashes never truncate the saved session on slow path.
-        await writeFileAtomicDurably(this.sessionFile, lines.join('\n'), 0o600)
-      } catch {
-        // Silently ignore errors - the file might not exist yet
-      }
+      })
+      this.drainChain = op.catch(() => {})
+      await op
     })
   }
 
@@ -2289,7 +2352,8 @@ export function leftoverAppendEntryToFileAsync(
   })
 }
 
-registerTornTailHook({
-  getCurrentSessionFile: () => getProject().sessionFile,
+registerDefaultTornTailHook({
+  getCurrentSessionFile: () =>
+    getHostSessionStorageState().project?.sessionFile ?? null,
   markTornTail: filePath => leftoverWdr(filePath),
 })

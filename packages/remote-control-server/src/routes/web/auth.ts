@@ -9,6 +9,7 @@ import {
 import { resolveToken } from '../../auth/token'
 import {
   storeBindSession,
+  storeGetEnvironment,
   storeGetSession,
   storeGetSessionOwners,
 } from '../../store'
@@ -75,6 +76,26 @@ app.post('/bind', requireJsonContentType, async c => {
   const isUnowned = !owners || owners.size === 0
   const isAlreadyOwner = owners?.has(uuid) === true
   const isSharedAcp = session?.source === 'acp'
+  const parentEnvUsername = session?.environmentId
+    ? (storeGetEnvironment(session.environmentId)?.username ?? null)
+    : null
+  const sessionTenantUsername = session?.username ?? parentEnvUsername
+
+  if (
+    !hasApiKey &&
+    sessionTenantUsername &&
+    sessionTenantUsername !== (tokenUsername ?? uuid)
+  ) {
+    return c.json(
+      {
+        error: {
+          type: 'forbidden',
+          message: 'Session belongs to another user',
+        },
+      },
+      403,
+    )
+  }
 
   if (isSharedAcp && !hasApiKey && !isAlreadyOwner) {
     return c.json(

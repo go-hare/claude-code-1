@@ -7,7 +7,7 @@ import {
   archiveSession,
   resolveExistingSessionId,
 } from '../../services/session'
-import { createWorkItem } from '../../services/work-dispatch'
+import { createWorkItem, WorkDispatchError } from '../../services/work-dispatch'
 import { apiKeyAuth, acceptCliHeaders } from '../../auth/middleware'
 import { publishSessionEvent } from '../../services/transport'
 
@@ -24,7 +24,19 @@ app.post('/', acceptCliHeaders, apiKeyAuth, async c => {
     try {
       await createWorkItem(body.environment_id, session.id)
     } catch (err) {
-      logError(`[RCS] Failed to create work item: ${(err as Error).message}`)
+      const message = err instanceof Error ? err.message : String(err)
+      logError(`[RCS] Failed to create work item: ${message}`)
+      if (err instanceof WorkDispatchError && err.code === 'missing_api_key') {
+        try {
+          archiveSession(session.id)
+        } catch {
+          // best-effort cleanup
+        }
+        return c.json(
+          { error: { type: 'server_not_configured', message } },
+          503,
+        )
+      }
     }
   }
 

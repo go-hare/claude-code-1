@@ -12,15 +12,18 @@
  */
 
 import { join } from 'path'
+import { getFlagSettingsPath } from '../../bootstrap/state.js'
 import { uniq } from '../array.js'
 import { logForDebugging } from '../debug.js'
 import { errorMessage } from '../errors.js'
+import { getAppliedGlobalConfigEnv } from '../managedEnv.js'
 import {
   getSettingsFilePathForSource,
   getSettingsForSource,
   parseSettingsFile,
 } from '../settings/settings.js'
 import type { SettingSource } from '../settings/constants.js'
+import { findDriftedEnvKey } from './seedGitEnvSnapshot.js'
 
 /** densable `K` / TCt `W4n` */
 export const SEED_STEER_HOME_KEYS = [
@@ -57,11 +60,17 @@ export const SEED_STEER_KEYS = [
   'DYLD_FALLBACK_FRAMEWORK_PATH',
 ] as const
 
-/** densable `Se` — `_n`/Pe flagSettings branch skipped. */
-const CLOUD_REACHABLE_SOURCES = [
+/** densable `Se` + optional `flagSettings` when `--settings` is configured. */
+const CLOUD_REACHABLE_BASE_SOURCES = [
   'projectSettings',
   'localSettings',
 ] as const satisfies readonly SettingSource[]
+
+function getCloudReachableSources(): readonly SettingSource[] {
+  return getFlagSettingsPath() !== undefined
+    ? [...CLOUD_REACHABLE_BASE_SOURCES, 'flagSettings']
+    : CLOUD_REACHABLE_BASE_SOURCES
+}
 
 const REACHABLE =
   'a settings file a cloud session could reach (this repository\u2019s .claude/settings.json or .claude/settings.local.json, or a --settings file)'
@@ -89,7 +98,7 @@ function settingsFileUnreadable(path: string): boolean {
 function settingsFilesUnreadable(layout: SeedSteerWorkTree): boolean {
   const paths = uniq(
     [
-      ...CLOUD_REACHABLE_SOURCES.map(source =>
+      ...getCloudReachableSources().map(source =>
         getSettingsFilePathForSource(source),
       ),
       join(layout.workTree, '.claude', 'settings.json'),
@@ -100,11 +109,24 @@ function settingsFilesUnreadable(layout: SeedSteerWorkTree): boolean {
 }
 
 /**
- * densable `Rn` / `V4n`. Startup env `j()` is unset here — official
- * `if(n===void 0)return` skips the moved check.
+ * densable `Rn` / `V4n` — detect post-startup drift in steered env keys
+ * against the pre-settings startup snapshot.
  */
-function driftedSteerEnv(_keys: readonly string[]): string | undefined {
-  return undefined
+function driftedSteerEnv(keys: readonly string[]): string | undefined {
+  const trustedOverlay: NodeJS.ProcessEnv = { ...getAppliedGlobalConfigEnv() }
+  if (findDriftedEnvKey(SEED_STEER_HOME_KEYS) === undefined) {
+    for (const source of ['userSettings', 'policySettings'] as const) {
+      const env = getSettingsForSource(source)?.env
+      if (env && typeof env === 'object') {
+        Object.assign(trustedOverlay, env)
+      }
+    }
+  }
+  return findDriftedEnvKey(keys, {
+    allowTrustedOverlay: true,
+    trustedOverlay,
+    strictKeys: SEED_STEER_HOME_KEYS,
+  })
 }
 
 /** densable `fXo` */
@@ -132,7 +154,7 @@ export function refuseSeedSteerEnv(
   const keys = SEED_STEER_KEYS as readonly string[]
   try {
     if (settingsFilesUnreadable(layout)) return { kind: 'unreadable' }
-    for (const source of CLOUD_REACHABLE_SOURCES) {
+    for (const source of getCloudReachableSources()) {
       const name = Object.keys(getSettingsForSource(source)?.env ?? {}).find(
         key => keys.includes(key.toUpperCase()),
       )

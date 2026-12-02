@@ -5,6 +5,7 @@ import { logForDebugging } from '../../utils/debug.js'
 import { rcLog } from '../../bridge/rcDebugLog.js'
 import { logForDiagnosticsNoPII } from '../../utils/diagLogs.js'
 import { errorMessage } from '../../utils/errors.js'
+import { getProxyFetchOptions } from '../../utils/proxy.js'
 import { getSessionIngressAuthHeaders } from '../../utils/sessionIngressAuth.js'
 import { sleep } from '../../utils/sleep.js'
 import { jsonParse, jsonStringify } from '../../utils/slowOperations.js'
@@ -31,6 +32,10 @@ const RECONNECT_MAX_DELAY_MS = 30_000
 const RECONNECT_GIVE_UP_MS = 600_000
 /** Server sends keepalives every 15s; treat connection as dead after 45s of silence. */
 const LIVENESS_TIMEOUT_MS = 45_000
+/** Maximum time to wait for initial HTTP response headers before aborting and retrying. */
+const CONNECT_TIMEOUT_MS = 30_000
+/** Maximum time for a single HTTP POST write before retrying. */
+const POST_TIMEOUT_MS = 30_000
 /**
  * Official 2.1.328 #1666 (`s_n = 1e4`, `Zs = 20`, `n1o`, `qzs` in
  * `chunk@314581121.js @189198, @211151`): detect host sleep/pause from late
@@ -294,20 +299,32 @@ export class SSETransport implements Transport {
     const controller = new AbortController()
     this.abortController = controller
     const freshSocket = this.redialsOnNewSocket
+    let connectTimedOut = false
+    const connectTimer = setTimeout(() => {
+      connectTimedOut = true
+      controller.abort()
+    }, CONNECT_TIMEOUT_MS)
+    connectTimer.unref?.()
 
     try {
+      const proxyOpts = getProxyFetchOptions({ url: sseUrl.href })
       // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
       const response = await fetch(sseUrl.href, {
+        ...proxyOpts,
         headers,
         signal: controller.signal,
+        redirect: 'error',
         ...(freshSocket ? { keepalive: false } : {}),
-      })
+      } as RequestInit)
+      clearTimeout(connectTimer)
 
       if (controller.signal.aborted || this.abortController !== controller) {
+        await response.body?.cancel().catch(() => {})
         return
       }
 
       if (!response.ok) {
+        await response.body?.cancel().catch(() => {})
         const now = Date.now()
         const rejectSource =
           response.status === 403
@@ -341,7 +358,9 @@ export class SSETransport implements Transport {
               ? closedCauseFor403(rejectSource, this.nonOrigin403Streak)
               : undefined
           this.nonOrigin403Streak = null
+          this.cleanupTimersAndMonitors()
           this.state = 'closed'
+          this.abortController = null
           this.onCloseCallback?.(response.status, cause)
           return
         }
@@ -372,8 +391,22 @@ export class SSETransport implements Transport {
       // Read the SSE stream
       await this.readStream(response.body, controller)
     } catch (error) {
-      if (controller.signal.aborted || this.abortController !== controller) {
-        // Intentional close or superseded by a newer connection (e.g. onNetworkChange)
+      clearTimeout(connectTimer)
+      if (this.abortController !== controller) {
+        // Superseded by a newer connection (e.g. onNetworkChange) or closed
+        return
+      }
+      if (connectTimedOut && !this.isClosingOrClosed()) {
+        logForDebugging(
+          `SSETransport: Connect timed out after ${CONNECT_TIMEOUT_MS}ms, reconnecting`,
+          { level: 'error' },
+        )
+        logForDiagnosticsNoPII('error', 'cli_sse_connect_error')
+        this.handleConnectionError()
+        return
+      }
+      if (controller.signal.aborted) {
+        // Intentional close
         return
       }
 
@@ -476,6 +509,7 @@ export class SSETransport implements Transport {
       )
       logForDiagnosticsNoPII('error', 'cli_sse_stream_read_error')
     } finally {
+      await reader.cancel().catch(() => {})
       reader.releaseLock()
     }
 
@@ -619,8 +653,10 @@ export class SSETransport implements Transport {
 
       this.reconnectTimer = setTimeout(() => {
         this.reconnectTimer = null
+        if (this.state === 'closing' || this.state === 'closed') return
         void this.connect()
       }, delay)
+      this.reconnectTimer.unref?.()
     } else {
       logForDebugging(
         `SSETransport: Reconnection time budget exhausted after ${Math.round(elapsed / 1000)}s`,
@@ -630,7 +666,9 @@ export class SSETransport implements Transport {
         reconnectAttempts: this.reconnectAttempts,
         elapsedMs: elapsed,
       })
+      this.cleanupTimersAndMonitors()
       this.state = 'closed'
+      this.abortController = null
       this.onCloseCallback?.()
     }
   }
@@ -642,11 +680,16 @@ export class SSETransport implements Transport {
    * (`keepalive: false`) instead of reusing a stale half-open pooled socket.
    */
   public reopenAtOnce(reason: 'renewal' | 'sleep' | 'long_poll'): void {
+    if (this.state === 'closing' || this.state === 'closed') return
     if (this.refreshHeaders) {
       const freshHeaders = this.refreshHeaders()
       Object.assign(this.headers, freshHeaders)
     }
     this.clearLivenessTimer()
+    if (this.frameWaitTimer) {
+      clearTimeout(this.frameWaitTimer)
+      this.frameWaitTimer = null
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
@@ -665,8 +708,10 @@ export class SSETransport implements Transport {
     this.redialsOnNewSocket = reason === 'sleep'
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null
+      if (this.state === 'closing' || this.state === 'closed') return
       void this.connect()
     }, 0)
+    this.reconnectTimer.unref?.()
   }
 
   /**
@@ -728,6 +773,7 @@ export class SSETransport implements Transport {
       this.lastLivenessEvidenceMonotonicMs,
       stalledMs,
     )
+    this.frameWaitTimer.unref?.()
   }
 
   private readonly onFrameWaitEnd = (
@@ -789,6 +835,7 @@ export class SSETransport implements Transport {
     this.lastLivenessEvidenceMonotonicMs = performance.now()
     this.clearLivenessTimer()
     this.livenessTimer = setTimeout(this.onLivenessTimeout, LIVENESS_TIMEOUT_MS)
+    this.livenessTimer.unref?.()
   }
 
   private clearLivenessTimer(): void {
@@ -878,6 +925,8 @@ export class SSETransport implements Transport {
       try {
         const response = await axios.post(this.postUrl, message, {
           headers,
+          timeout: POST_TIMEOUT_MS,
+          maxRedirects: 0,
           validateStatus: alwaysValidStatus,
         })
 
@@ -950,6 +999,10 @@ export class SSETransport implements Transport {
     return this.state === 'closed'
   }
 
+  private isClosingOrClosed(): boolean {
+    return this.state === 'closing' || this.state === 'closed'
+  }
+
   setOnData(callback: (data: string) => void): void {
     this.onData = callback
   }
@@ -970,7 +1023,7 @@ export class SSETransport implements Transport {
     this.onEventCallback = callback
   }
 
-  close(): void {
+  private cleanupTimersAndMonitors(): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
@@ -983,8 +1036,11 @@ export class SSETransport implements Transport {
     this.stopListeningForSleep = undefined
     this.clearLivenessTimer()
     this.stopNetworkChangeMonitor()
+  }
 
-    this.state = 'closing'
+  close(): void {
+    this.cleanupTimersAndMonitors()
+    this.state = 'closed'
     this.abortController?.abort()
     this.abortController = null
   }

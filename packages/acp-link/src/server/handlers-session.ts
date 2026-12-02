@@ -63,11 +63,30 @@ export async function handleNewSession(
 
   try {
     const sessionCwd = params.cwd || AGENT_CWD
+    const defaultPermissionMode =
+      getDefaultPermissionMode() ?? process.env.ACP_PERMISSION_MODE
     let permissionMode: string | undefined
+    let baseMeta: Record<string, unknown> | undefined
     try {
+      let metaPermissionMode: string | undefined
+      if (params._meta) {
+        const { permissionMode: rawMetaMode, ...restMeta } = params._meta
+        baseMeta = restMeta
+        if (rawMetaMode !== undefined) {
+          if (typeof rawMetaMode !== 'string') {
+            throw new Error(
+              'Invalid permissionMode: expected a non-empty string.',
+            )
+          }
+          metaPermissionMode = resolveNewSessionPermissionMode(
+            rawMetaMode,
+            defaultPermissionMode,
+          )
+        }
+      }
       permissionMode = resolveNewSessionPermissionMode(
-        params.permissionMode,
-        getDefaultPermissionMode(),
+        params.permissionMode ?? metaPermissionMode,
+        defaultPermissionMode,
       )
     } catch (error) {
       sendJsonRpcError(
@@ -81,9 +100,9 @@ export async function handleNewSession(
       return
     }
     const meta =
-      params._meta || permissionMode
+      baseMeta !== undefined || permissionMode
         ? {
-            ...(params._meta ?? {}),
+            ...(baseMeta ?? {}),
             ...(permissionMode ? { permissionMode } : {}),
           }
         : undefined

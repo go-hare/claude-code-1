@@ -9,6 +9,7 @@ import {
 } from '../../auth/middleware'
 import { getAutomationStateSnapshot } from '../../services/automationState'
 import {
+  archiveSession,
   createSession,
   getSession,
   isSessionClosedStatus,
@@ -24,7 +25,7 @@ import {
   storeGetSessionWorker,
   storeIsSessionOwner,
 } from '../../store'
-import { createWorkItem } from '../../services/work-dispatch'
+import { createWorkItem, WorkDispatchError } from '../../services/work-dispatch'
 import { createSSEStream } from '../../transport/sse-writer'
 import { getEventBus } from '../../transport/event-bus'
 
@@ -138,7 +139,23 @@ app.post('/sessions', requireJsonContentType, uuidAuth, async c => {
     try {
       await createWorkItem(body.environment_id, session.id)
     } catch (err) {
-      logError(`[RCS] Failed to create work item: ${(err as Error).message}`)
+      const message = err instanceof Error ? err.message : String(err)
+      logError(`[RCS] Failed to create work item: ${message}`)
+      try {
+        archiveSession(session.id)
+      } catch {
+        // best-effort cleanup so failed dispatch does not leave a live dead session
+      }
+      if (err instanceof WorkDispatchError) {
+        if (err.code === 'missing_api_key') {
+          return c.json(
+            { error: { type: 'server_not_configured', message } },
+            503,
+          )
+        }
+        return c.json({ error: { type: 'invalid_request', message } }, 400)
+      }
+      return c.json({ error: { type: 'work_dispatch_failed', message } }, 500)
     }
   }
 

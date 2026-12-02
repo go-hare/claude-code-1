@@ -31,7 +31,13 @@ export function toClientPayload(event: SessionEvent): Record<string, unknown> {
       | Record<string, unknown>
       | undefined
     if (existingResponse) {
-      return { type: 'control_response', response: existingResponse }
+      return {
+        type: 'control_response',
+        response: existingResponse,
+        ...(typeof payload?.uuid === 'string' && payload.uuid
+          ? { uuid: payload.uuid }
+          : {}),
+      }
     }
 
     const updatedInput = payload?.updated_input as
@@ -77,6 +83,17 @@ export function toClientPayload(event: SessionEvent): Record<string, unknown> {
       type: 'control_request',
       request_id: payload?.request_id ?? event.id,
       request: payload?.request ?? payload,
+      ...(typeof payload?.uuid === 'string' && payload.uuid
+        ? { uuid: payload.uuid }
+        : {}),
+    }
+  }
+
+  if (event.type === 'control_cancel_request') {
+    return {
+      type: 'control_cancel_request',
+      request_id: payload?.request_id ?? '',
+      uuid: messageUuid,
     }
   }
 

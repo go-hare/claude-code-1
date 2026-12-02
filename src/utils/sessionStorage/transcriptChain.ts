@@ -19,9 +19,10 @@ import { jsonParse } from '../slowOperations.js'
 import type { ContentReplacementRecord } from '../toolResultStorage.js'
 import { REPL_TOOL_NAME } from 'src/tools/REPLTool/constants.js'
 import { type UUID, randomUUID } from 'crypto'
-import { readFile } from 'fs/promises'
+import { open as fsOpen } from 'fs/promises'
 import { basename, join, resolve } from 'path'
 import { logEvent } from 'src/services/analytics/index.js'
+import { StringDecoder } from 'string_decoder'
 import {
   CHAIN_TIMESTAMP_FALLBACK_WINDOW_MS,
   DISALLOWED_PUT_BACK_ATTACHMENT_TYPES,
@@ -892,8 +893,14 @@ export function applySnipRemovals(
   // subsequent survivors sharing the same chain segment don't re-walk.
   const resolve = (start: UUID): UUID | null => {
     const path: UUID[] = []
+    const visited = new Set<UUID>()
     let cur: UUID | null | undefined = start
     while (cur && toDelete.has(cur)) {
+      if (visited.has(cur)) {
+        cur = null
+        break
+      }
+      visited.add(cur)
       path.push(cur)
       cur = deletedParent.get(cur)
       if (cur === undefined) {
@@ -901,8 +908,9 @@ export function applySnipRemovals(
         break
       }
     }
-    for (const p of path) deletedParent.set(p, cur)
-    return cur
+    const target: UUID | null = cur ?? null
+    for (const p of path) deletedParent.set(p, target)
+    return target
   }
   let relinkedCount = 0
   for (const [uuid, msg] of messages) {
@@ -997,15 +1005,80 @@ function isLeafCheckpointLine(line: string): boolean {
   }
 }
 
+const LEAF_CHECKPOINT_SCAN_CHUNK_BYTES = 256 * 1024
+const LEAF_CHECKPOINT_MAX_LINE_BYTES = 64 * 1024
+
 export async function hasLeafCheckpointInTranscriptFile(
   filePath: string,
 ): Promise<boolean> {
   if (isDisklessActive()) return false
+  let fh: Awaited<ReturnType<typeof fsOpen>> | undefined
   try {
-    const raw = await readFile(filePath, 'utf8')
-    return raw.split('\n').some(isLeafCheckpointLine)
+    fh = await fsOpen(filePath, 'r')
+    const chunkBuf = Buffer.allocUnsafe(LEAF_CHECKPOINT_SCAN_CHUNK_BYTES)
+    const decoder = new StringDecoder('utf8')
+    let carry = ''
+    let droppingOversizedLine = false
+    let offset = 0
+
+    const processDecoded = (text: string): boolean => {
+      let start = 0
+      for (;;) {
+        const nl = text.indexOf('\n', start)
+        if (nl === -1) {
+          if (!droppingOversizedLine) {
+            const tail = text.slice(start)
+            if (carry.length + tail.length > LEAF_CHECKPOINT_MAX_LINE_BYTES) {
+              carry = ''
+              droppingOversizedLine = true
+            } else {
+              carry += tail
+            }
+          }
+          return false
+        }
+        const seg = text.slice(start, nl)
+        start = nl + 1
+        if (droppingOversizedLine) {
+          droppingOversizedLine = false
+          carry = ''
+          continue
+        }
+        const line = carry ? carry + seg : seg
+        carry = ''
+        if (line && isLeafCheckpointLine(line)) {
+          return true
+        }
+      }
+    }
+
+    for (;;) {
+      const { bytesRead } = await fh.read(
+        chunkBuf,
+        0,
+        LEAF_CHECKPOINT_SCAN_CHUNK_BYTES,
+        offset,
+      )
+      if (bytesRead <= 0) break
+      offset += bytesRead
+      if (processDecoded(decoder.write(chunkBuf.subarray(0, bytesRead)))) {
+        return true
+      }
+    }
+    const trailing = decoder.end()
+    if (trailing && processDecoded(trailing)) {
+      return true
+    }
+    if (!droppingOversizedLine && carry && isLeafCheckpointLine(carry)) {
+      return true
+    }
+    return false
   } catch {
     return false
+  } finally {
+    if (fh !== undefined) {
+      await fh.close().catch(() => {})
+    }
   }
 }
 
@@ -2037,11 +2110,15 @@ function recoverOrphanedParallelToolResults(
     const group = siblingsByMsgId.get(msgId) ?? [asst]
     const orphanedSiblings = group.filter(s => !seen.has(s.uuid))
     const orphanedTRs: TranscriptMessage[] = []
+    const addedTRUuids = new Set<UUID>()
     for (const member of group) {
       const trs = toolResultsByAsst.get(member.uuid)
       if (!trs) continue
       for (const tr of trs) {
-        if (!seen.has(tr.uuid)) orphanedTRs.push(tr)
+        if (!seen.has(tr.uuid) && !addedTRUuids.has(tr.uuid)) {
+          addedTRUuids.add(tr.uuid)
+          orphanedTRs.push(tr)
+        }
       }
     }
     if (orphanedSiblings.length === 0 && orphanedTRs.length === 0) continue

@@ -138,6 +138,7 @@ export async function listBridgePeerSessions(
       response = await axios.get(url, {
         headers,
         timeout: 15_000,
+        maxRedirects: 0,
         validateStatus: (s: number) => s < 500,
       })
     } catch (err) {

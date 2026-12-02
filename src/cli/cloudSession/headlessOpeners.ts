@@ -194,7 +194,7 @@ async function openHeadlessCloudCreate(
         kind: 'opened' as const,
         sessionId: created.id,
         notices: [...syncNotices, ...bundleNotices],
-        bound: true,
+        bound: te.status === 'bound',
       }
     })
     return opened
@@ -216,6 +216,17 @@ async function openHeadlessCloudAttach(
   sessionId: string,
   serveOnly: boolean,
 ): Promise<HeadlessCloudOpenerResult> {
+  let trust: ReturnType<typeof startRepositoryTrustPoll> | undefined
+  let registration: ReturnType<typeof registerAttachDevice> | undefined
+  let bridge: Awaited<ReturnType<typeof startLaptopDeviceBridge>> | undefined
+  let disposed = false
+  const disposeHandles = async (): Promise<void> => {
+    if (disposed) return
+    disposed = true
+    await Promise.resolve(bridge?.stop('attach_exit')).catch(() => undefined)
+    await Promise.resolve(registration?.stop()).catch(() => undefined)
+    trust?.stop()
+  }
   try {
     logEvent('tengu_remote_attach_session', {
       session_id:
@@ -312,7 +323,7 @@ async function openHeadlessCloudAttach(
       session: Promise.resolve(preflight.snapshot),
     })
     const bound = await isAttachBound(binding)
-    const trust = startRepositoryTrustPoll({ sessionId })
+    trust = startRepositoryTrustPoll({ sessionId })
     const dirSync = await attachDirSyncLookup({
       sessionId,
       boundToThisMachine: bound,
@@ -321,7 +332,8 @@ async function openHeadlessCloudAttach(
     if (dirSync.handle === undefined && dirSync.why === 'lookup_failed') {
       logRemoteHeadlessFeatureBad('attach_dir_sync_lookup_failed')
     }
-    void (await askHostDeviceMcpConsent({ dialogs: args.dialogs }))
+    const mcpConsent = await askHostDeviceMcpConsent({ dialogs: args.dialogs })
+    const mcpConsentRefusedUnsaved = mcpConsent === 'refusal_unsaved'
     if (
       serveOnly &&
       dirSync.handle === undefined &&
@@ -334,11 +346,11 @@ async function openHeadlessCloudAttach(
       })
     }
     const resolved = await binding
-    const registration = registerAttachDevice({
+    registration = registerAttachDevice({
       sessionId,
       binding: Promise.resolve(resolved),
     })
-    await startLaptopDeviceBridge({
+    bridge = await startLaptopDeviceBridge({
       sessionId,
       deviceId: resolved.status === 'bound' ? resolved.deviceId : undefined,
       dirSync: dirSync.handle,
@@ -348,8 +360,7 @@ async function openHeadlessCloudAttach(
     try {
       await readCloudStreamPosition(sessionId)
     } catch (error) {
-      await registration.stop()
-      trust?.stop()
+      await disposeHandles()
       logRemoteHeadlessFeatureBad('attach_stream_position')
       return {
         kind: 'failed',
@@ -372,6 +383,8 @@ async function openHeadlessCloudAttach(
       kind: 'opened',
       sessionId,
       bound: resolved.status === 'bound',
+      ...(mcpConsentRefusedUnsaved && { mcpConsentRefusedUnsaved: true }),
+      dispose: disposeHandles,
       openingRequests: openingPermissionModeRequests(args.permissionModeCli, {
         serveOnly,
       }),
@@ -391,6 +404,7 @@ async function openHeadlessCloudAttach(
       ],
     }
   } catch (error) {
+    await disposeHandles()
     logRemoteHeadlessFeatureBad('attach_stream_position')
     return {
       kind: 'failed',

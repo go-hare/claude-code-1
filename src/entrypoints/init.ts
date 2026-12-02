@@ -51,6 +51,7 @@ import {
   applyConfigEnvironmentVariables,
   applySafeConfigEnvironmentVariables,
 } from '../utils/managedEnv.js'
+import { getPreSettingsEnvSnapshot } from '../utils/teleport/seedGitEnvSnapshot.js'
 import { configureGlobalMTLS } from '../utils/mtls.js'
 import {
   ensureScratchpadDir,
@@ -447,6 +448,10 @@ export const init = memoizePerHost(async (): Promise<void> => {
         await seedUserSettings(pinned, getSettingsOwner())
       }
     }
+
+    // Capture pre-settings env snapshot before managed env vars are applied
+    // so hardened git seed drift checks see the true startup environment.
+    getPreSettingsEnvSnapshot()
 
     // Apply only safe environment variables before trust dialog
     // Full environment variables are applied after trust is established

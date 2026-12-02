@@ -43,12 +43,17 @@ import {
   getTranscriptPath,
   getTranscriptPathForSession,
   isChainParticipant,
+  isSafeAgentId,
 } from '../sessionPaths.js'
 import {
   getPersistenceSuppressCause,
   isPersistenceSuppressed,
 } from '../sessionPersistenceStatus.js'
-import { LITE_READ_BUF_SIZE } from '../sessionStoragePortable.js'
+import {
+  LITE_READ_BUF_SIZE,
+  isPathWithinDir,
+  isSafeSessionId,
+} from '../sessionStoragePortable.js'
 import { jsonStringify } from '../slowOperations.js'
 import { isHoverRestOn } from '../storageV5/hoverRestPin.js'
 import { repointTaskOutputSymlinks } from '../task/diskOutput.js'
@@ -60,10 +65,11 @@ import {
   appendFile as fsAppendFile,
   rename as fsRename,
   utimes as fsUtimes,
+  lstat,
   mkdir,
   stat,
 } from 'fs/promises'
-import { dirname, join } from 'path'
+import { basename, dirname, join } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -222,26 +228,30 @@ export async function recordSidechainTranscript(
   startingParentUuid?: UUID | null,
 ) {
   const { inFlightSidechainWrites } = getHostSessionStorageState()
-  const work = getProject().insertMessageChain(
-    cleanMessagesForLogging(messages),
-    true,
-    agentId,
-    startingParentUuid,
-  )
+  const runWork = () =>
+    getProject().insertMessageChain(
+      cleanMessagesForLogging(messages),
+      true,
+      agentId,
+      startingParentUuid,
+    )
   if (!agentId) {
-    await work
+    await runWork()
     return
   }
   const prev = inFlightSidechainWrites.get(agentId)
-  const tracked = (prev ? prev.catch(() => {}).then(() => work) : work).finally(
-    () => {
+  const serialized = (prev ? prev.catch(() => {}) : Promise.resolve()).then(
+    runWork,
+  )
+  const tracked = serialized
+    .catch(() => {})
+    .finally(() => {
       if (inFlightSidechainWrites.get(agentId) === tracked) {
         inFlightSidechainWrites.delete(agentId)
       }
-    },
-  )
+    })
   inFlightSidechainWrites.set(agentId, tracked)
-  await work
+  await serialized
 }
 
 export async function recordQueueOperation(queueOp: QueueOperationMessage) {
@@ -611,6 +621,13 @@ export async function hydrateRemoteSession(
   sessionId: string,
   ingressUrl: string,
 ): Promise<boolean> {
+  if (!isSafeSessionId(sessionId)) {
+    logForDebugging(
+      `hydrateRemoteSession: rejected unsafe sessionId: ${sessionId}`,
+      { level: 'warn' },
+    )
+    return false
+  }
   switchSession(asSessionId(sessionId), null, 'remote_attach')
 
   const project = getProject()
@@ -676,6 +693,13 @@ export async function hydrateFromCCRv2InternalEvents(
     false,
   ),
 ): Promise<boolean> {
+  if (!isSafeSessionId(sessionId)) {
+    logForDebugging(
+      `hydrateFromCCRv2InternalEvents: rejected unsafe sessionId: ${sessionId}`,
+      { level: 'warn' },
+    )
+    return false
+  }
   const startMs = Date.now()
   switchSession(asSessionId(sessionId), null, 'remote_attach')
 
@@ -916,6 +940,13 @@ export async function hydrateFromCCRv2InternalEvents(
         for (const e of subEvents) {
           const agentId = e.session_agent_id || e.agent_id || ''
           if (!agentId) continue
+          if (!isSafeAgentId(agentId)) {
+            logForDebugging(
+              `hydrateFromCCRv2InternalEvents: skipping unsafe remote agentId`,
+              { level: 'warn' },
+            )
+            continue
+          }
           let list = byAgent.get(agentId)
           if (!list) {
             list = []
@@ -923,6 +954,12 @@ export async function hydrateFromCCRv2InternalEvents(
           }
           list.push(e.payload)
         }
+        const sessionProjectDir = isDisklessActive()
+          ? null
+          : (getSessionProjectDir() ?? getProjectDir(getOriginalCwd()))
+        const expectedSubagentsRoot = sessionProjectDir
+          ? join(sessionProjectDir, sessionId, 'subagents')
+          : null
         for (const [agentId, entries] of byAgent) {
           const agentFile = isDisklessActive()
             ? safeDisklessTranscriptPath(
@@ -934,6 +971,39 @@ export async function hydrateFromCCRv2InternalEvents(
             logDisklessWriteSkipped(
               'sessionStorage:hydrateFromCCRv2InternalEvents:subagent',
               agentFile,
+            )
+            continue
+          }
+          if (
+            basename(agentFile) !== `agent-${agentId}.jsonl` ||
+            !sessionProjectDir ||
+            !expectedSubagentsRoot
+          ) {
+            logForDebugging(
+              `hydrateFromCCRv2InternalEvents: refusing unexpected agent transcript path`,
+              { level: 'warn' },
+            )
+            continue
+          }
+          // Refuse if existing session or subagents directories are symlinks
+          // that could redirect writes outside the project directory.
+          const sessionDir = join(sessionProjectDir, sessionId)
+          let symlinkDetected = false
+          for (const ancestor of [
+            sessionDir,
+            expectedSubagentsRoot,
+            dirname(agentFile),
+          ]) {
+            const st = await lstat(ancestor).catch(() => null)
+            if (st?.isSymbolicLink()) {
+              symlinkDetected = true
+              break
+            }
+          }
+          if (symlinkDetected) {
+            logForDebugging(
+              `hydrateFromCCRv2InternalEvents: refusing symlinked subagents directory`,
+              { level: 'warn' },
             )
             continue
           }
@@ -952,6 +1022,24 @@ export async function hydrateFromCCRv2InternalEvents(
             continue
           }
           await mkdir(dirname(agentFile), { recursive: true, mode: 0o700 })
+          if (
+            !(await isPathWithinDir(dirname(agentFile), sessionProjectDir)) ||
+            !(await isPathWithinDir(dirname(agentFile), sessionDir))
+          ) {
+            logForDebugging(
+              `hydrateFromCCRv2InternalEvents: agent transcript dir escapes session directory`,
+              { level: 'warn' },
+            )
+            continue
+          }
+          const existingTarget = await lstat(agentFile).catch(() => null)
+          if (existingTarget?.isSymbolicLink()) {
+            logForDebugging(
+              `hydrateFromCCRv2InternalEvents: refusing symlinked agent transcript target`,
+              { level: 'warn' },
+            )
+            continue
+          }
           await writeTranscriptPayloads(agentFile, entries, 'w')
         }
         logForDebugging(
@@ -1050,6 +1138,7 @@ export async function saveExplicitClearCheckpoint(
     try {
       await fsAppendFile(targetPath, `${jsonStringify(entry)}\n`, {
         encoding: 'utf8',
+        mode: 0o600,
       })
     } catch {
       // Best-effort — directory or file may not exist yet for an empty session

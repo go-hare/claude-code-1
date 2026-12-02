@@ -18,8 +18,10 @@ import { sleep } from '../../utils/sleep.js'
 import {
   BridgeFatalError,
   createBridgeApiClient,
+  stripGitUrlCredentials,
   validateBridgeId,
 } from '../bridgeApi.js'
+import { isInsecureNonLocalhostHttpUrl } from '../debugUtils.js'
 import {
   createBridgePointerWriteQueue,
   environmentRevivedAtAfter,
@@ -289,11 +291,7 @@ export async function bridgeMainImpl(args: string[]): Promise<void> {
   const baseUrl = getBridgeBaseUrl()
 
   // For non-localhost targets, require HTTPS to protect credentials.
-  if (
-    baseUrl.startsWith('http://') &&
-    !baseUrl.includes('localhost') &&
-    !baseUrl.includes('127.0.0.1')
-  ) {
+  if (isInsecureNonLocalhostHttpUrl(baseUrl)) {
     console.error(
       'Error: Remote Control base URL uses HTTP. Only HTTPS or localhost HTTP is allowed.',
     )
@@ -623,7 +621,7 @@ export async function bridgeMainImpl(args: string[]): Promise<void> {
   }
 
   logForDebugging(
-    `[bridge:init] bridgeId=${bridgeId}${reuseEnvironmentId ? ` reuseEnvironmentId=${reuseEnvironmentId}` : ''} dir=${dir} branch=${branch} gitRepoUrl=${gitRepoUrl} machine=${machineName}`,
+    `[bridge:init] bridgeId=${bridgeId}${reuseEnvironmentId ? ` reuseEnvironmentId=${reuseEnvironmentId}` : ''} dir=${dir} branch=${branch} gitRepoUrl=${stripGitUrlCredentials(gitRepoUrl)} machine=${machineName}`,
   )
   logForDebugging(
     `[bridge:init] apiBaseUrl=${baseUrl} sessionIngressUrl=${sessionIngressUrl}`,

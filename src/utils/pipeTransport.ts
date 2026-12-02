@@ -21,7 +21,8 @@
 
 import { randomBytes, timingSafeEqual } from 'crypto'
 import { createServer, createConnection, type Server, type Socket } from 'net'
-import { mkdir, unlink, readdir, writeFile } from 'fs/promises'
+import { chmodSync } from 'fs'
+import { chmod, mkdir, unlink, readdir, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { EventEmitter } from 'events'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
@@ -185,7 +186,11 @@ export function getPipePath(name: string): string {
 }
 
 async function ensurePipesDir(): Promise<void> {
-  await mkdir(getPipesDir(), { recursive: true })
+  const dir = getPipesDir()
+  await mkdir(dir, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32') {
+    await chmod(dir, 0o700).catch(() => {})
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +390,13 @@ export class PipeServer extends EventEmitter {
               hostname: hostname(),
             }),
           ).catch(() => {})
+        } else {
+          try {
+            chmodSync(this.socketPath, 0o600)
+          } catch (err) {
+            reject(err)
+            return
+          }
         }
         resolve()
       })

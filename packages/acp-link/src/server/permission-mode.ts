@@ -1,4 +1,5 @@
 import { getDefaultPermissionMode } from './runtime-state.js'
+import { JSONRPC_INVALID_PARAMS } from './types.js'
 
 export const ACP_LINK_PERMISSION_MODE_ALIASES = {
   auto: 'auto',
@@ -12,6 +13,26 @@ export const ACP_LINK_PERMISSION_MODE_ALIASES = {
 
 export type AcpLinkPermissionMode =
   (typeof ACP_LINK_PERMISSION_MODE_ALIASES)[keyof typeof ACP_LINK_PERMISSION_MODE_ALIASES]
+
+export function assertPermissionModeAllowedByPolicy(
+  requestedMode: string,
+  defaultMode: string | undefined = getDefaultPermissionMode() ??
+    process.env.ACP_PERMISSION_MODE,
+): void {
+  const normalized = requestedMode.trim().toLowerCase()
+  if (normalized !== 'bypasspermissions' && normalized !== 'bypass') {
+    return
+  }
+  const localDefault = resolveAcpLinkPermissionMode(defaultMode)
+  if (localDefault === 'bypassPermissions') {
+    return
+  }
+  const err = new Error(
+    'bypassPermissions requires local ACP_PERMISSION_MODE=bypassPermissions before a client can request it.',
+  ) as Error & { code: number }
+  err.code = JSONRPC_INVALID_PARAMS
+  throw err
+}
 
 export function resolveNewSessionPermissionMode(
   requestedMode: string | undefined,
@@ -32,9 +53,11 @@ export function resolveNewSessionPermissionMode(
     return 'bypassPermissions'
   }
 
-  throw new Error(
+  const err = new Error(
     'bypassPermissions requires local ACP_PERMISSION_MODE=bypassPermissions before a client can request it.',
-  )
+  ) as Error & { code: number }
+  err.code = JSONRPC_INVALID_PARAMS
+  throw err
 }
 
 export function resolveAcpLinkPermissionMode(

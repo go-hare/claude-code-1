@@ -33,6 +33,8 @@ import { getSettingsForSource } from '../utils/settings/settings.js';
 import { getEnabledSettingSources } from '../utils/settings/constants.js';
 import { showSetupDialog } from '../interactiveHelpers.js';
 import { resetGrowthBook, initializeGrowthBook } from '../services/analytics/growthbook.js';
+import { applyConfigEnvironmentVariables } from '../utils/managedEnv.js';
+import { configureGlobalAgents } from '../utils/proxy.js';
 import { clearPluginCache } from '../utils/plugins/pluginLoader.js';
 import { logError } from '../utils/log.js';
 
@@ -129,6 +131,8 @@ export async function ensureAgentsWorkspaceTrust(
         <TrustDialog commands={commands} onDone={() => done()} />
       ));
       setSessionTrustAccepted(true);
+      applyConfigEnvironmentVariables();
+      configureGlobalAgents();
       clearPluginCache('post-trust: re-discover project @skills-dir plugins');
       resetGrowthBook({ preservePendingExposures: true });
       void initializeGrowthBook().catch(err => logError(err));

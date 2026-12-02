@@ -219,24 +219,33 @@ export function resolveBridgeProxySetting(
 /**
  * Official 2.1.326 #337 (`Cm`): wrap `HttpsProxyAgent.connect` with a 25s
  * connect timeout so a proxy that stalls CONNECT fails with `ETIMEDOUT`.
+ * Uses a per-call scoped view of `connectOpts` instead of mutating shared
+ * `agent.connectOpts.signal` so pooled agents are never poisoned across requests.
  */
 export function attachBridgeProxyConnectTimeout(
   agent: HttpsProxyAgent<string>,
   timeoutMs: number = BRIDGE_PROXY_CONNECT_TIMEOUT_MS,
 ): HttpsProxyAgent<string> {
-  const origConnect = agent.connect.bind(agent)
+  const origConnect = agent.connect
   agent.connect = async (req, opts) => {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
     if (typeof timer === 'object' && 'unref' in timer) timer.unref()
-    const connectOpts = (
+    const baseConnectOpts = (
       agent as unknown as { connectOpts?: Record<string, unknown> }
     ).connectOpts
-    if (connectOpts) {
-      connectOpts.signal = controller.signal
-    }
+    const perCallAgent: HttpsProxyAgent<string> = baseConnectOpts
+      ? Object.create(agent, {
+          connectOpts: {
+            value: { ...baseConnectOpts, signal: controller.signal },
+            enumerable: true,
+            configurable: true,
+            writable: true,
+          },
+        })
+      : agent
     try {
-      return await origConnect(req, opts)
+      return await origConnect.call(perCallAgent, req, opts)
     } catch (err) {
       if (controller.signal.aborted) {
         throw Object.assign(
@@ -258,6 +267,39 @@ export type BridgeProxyAxiosOptions = {
   proxy?: false
   httpsAgent?: HttpsProxyAgent<string>
   httpAgent?: HttpsProxyAgent<string>
+}
+
+const MAX_CACHED_BRIDGE_PROXY_AGENTS = 16
+const bridgeProxyAgentCache = new Map<string, HttpsProxyAgent<string>>()
+
+export function clearBridgeProxyAgentCacheForTests(): void {
+  for (const agent of bridgeProxyAgentCache.values()) {
+    agent.destroy()
+  }
+  bridgeProxyAgentCache.clear()
+}
+
+function getOrCreateBridgeProxyAgent(
+  proxyUrl: string,
+  timeoutMs: number,
+): HttpsProxyAgent<string> {
+  const key = `${proxyUrl}\0${timeoutMs}`
+  const existing = bridgeProxyAgentCache.get(key)
+  if (existing) return existing
+  if (bridgeProxyAgentCache.size >= MAX_CACHED_BRIDGE_PROXY_AGENTS) {
+    const oldestKey = bridgeProxyAgentCache.keys().next().value
+    if (oldestKey !== undefined) {
+      const oldest = bridgeProxyAgentCache.get(oldestKey)
+      bridgeProxyAgentCache.delete(oldestKey)
+      oldest?.destroy()
+    }
+  }
+  const agent = attachBridgeProxyConnectTimeout(
+    new HttpsProxyAgent(proxyUrl, { keepAlive: true }),
+    timeoutMs,
+  )
+  bridgeProxyAgentCache.set(key, agent)
+  return agent
 }
 
 /**
@@ -285,10 +327,7 @@ export function buildBridgeProxyAxiosOptions(
       'The proxy setting (HTTPS_PROXY or ALL_PROXY) is not an http or https URL, so this request was not sent.',
     )
   }
-  const agent = attachBridgeProxyConnectTimeout(
-    new HttpsProxyAgent(setting.proxyUrl),
-    timeoutMs,
-  )
+  const agent = getOrCreateBridgeProxyAgent(setting.proxyUrl, timeoutMs)
   return {
     proxy: false,
     httpsAgent: agent,

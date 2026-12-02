@@ -69,6 +69,7 @@ export type HostSessionStorageState = {
   toolResultCopiesOnDiskState: 'whole' | 'slim'
   sessionMessagesCache: Map<UUID, Promise<Set<UUID>>>
   resumeHeadWriteChains: Map<string, Promise<void>>
+  tornTailHook: TornTailHook | undefined
 }
 
 const liveHostStorageStates = new Set<WeakRef<HostSessionStorageState>>()
@@ -122,6 +123,7 @@ export const hostSessionStorageSlot =
       toolResultCopiesOnDiskState: 'whole',
       sessionMessagesCache: new Map(),
       resumeHeadWriteChains: new Map(),
+      tornTailHook: undefined,
     }
     if (liveHostStorageStates.size > 64) {
       pruneDeadHostStorageStates()
@@ -656,28 +658,39 @@ export function getSessionMessagesCache(): Map<UUID, Promise<Set<UUID>>> {
 export function clearSessionMessagesCache(): void {
   getHostSessionStorageState().sessionMessagesCache.clear()
 }
-type TornTailHook = {
+export type TornTailHook = {
   getCurrentSessionFile: () => string | null
   markTornTail: (filePath: string) => void
 }
 
-let tornTailHook: TornTailHook | undefined
+// Static fallback hook wired once by project.ts to avoid a circular import;
+// per-host / per-session hooks registered via registerTornTailHook are isolated
+// on HostSessionStorageState (RootSessionSlot) so hosts never clobber each other.
+let defaultTornTailHook: TornTailHook | undefined
 
-export function registerTornTailHook(hook: TornTailHook): void {
-  tornTailHook = hook
+export function registerDefaultTornTailHook(hook: TornTailHook): void {
+  defaultTornTailHook = hook
+}
+
+export function registerTornTailHook(hook: TornTailHook | undefined): void {
+  getHostSessionStorageState().tornTailHook = hook
 }
 
 export function getActiveProjectSessionFile(): string | null {
-  if (tornTailHook) {
-    return tornTailHook.getCurrentSessionFile()
+  const state = getHostSessionStorageState()
+  const hook = state.tornTailHook ?? defaultTornTailHook
+  if (hook) {
+    return hook.getCurrentSessionFile()
   }
-  return getHostSessionStorageState().project?.sessionFile ?? null
+  return state.project?.sessionFile ?? null
 }
 
 export function markTornTailForNextAppend(filePath: string): void {
-  if (tornTailHook) {
-    tornTailHook.markTornTail(filePath)
+  const state = getHostSessionStorageState()
+  const hook = state.tornTailHook ?? defaultTornTailHook
+  if (hook) {
+    hook.markTornTail(filePath)
     return
   }
-  getHostSessionStorageState().project?.sealTornTailOnNextAppend(filePath)
+  state.project?.sealTornTailOnNextAppend(filePath)
 }

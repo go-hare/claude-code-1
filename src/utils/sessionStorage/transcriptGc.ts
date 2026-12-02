@@ -1,15 +1,11 @@
 import { isDisklessActive, logDisklessWriteSkipped } from '../disklessGuards.js'
 import { jsonParse } from '../slowOperations.js'
-import {
-  open as fsOpen,
-  rename as fsRename,
-  readFile,
-  stat,
-  unlink,
-} from 'fs/promises'
+import { renameSync, statSync } from 'fs'
+import { open as fsOpen, stat, unlink } from 'fs/promises'
+import { StringDecoder } from 'string_decoder'
 import type { GcRowDisposition } from './types.js'
 import { shouldSkipLowYieldCompact } from './sessionState.js'
-import { fsyncDirBestEffort } from './fsHelpers.js'
+import { fsyncDirBestEffort, writeExactToHandle } from './fsHelpers.js'
 
 const GC_ROW_DISPOSITION: Record<string, GcRowDisposition> = {
   user: 'transcript',
@@ -91,14 +87,20 @@ function getGcRowDisposition(type: string): GcRowDisposition {
  * while preserving `accumulate` metadata rows, the latest `last-wins` metadata
  * rows, post-boundary rows, and unparseable lines.
  */
-export function buildTranscriptGcKeepLineSet(
-  lines: readonly string[],
-): Set<number> {
-  type CompactMetaShape = {
-    preservedMessages?: { uuids?: string[] }
-    preservedSegment?: { headUuid?: string; tailUuid?: string }
-  }
+type CompactMetaShape = {
+  preservedMessages?: { uuids?: string[] }
+  preservedSegment?: { headUuid?: string; tailUuid?: string }
+}
 
+/**
+ * Streaming line-by-line analyzer backing both `buildTranscriptGcKeepLineSet`
+ * (in-memory string array) and Pass 1 of `compactTranscriptFileAtomic` (multi-GB
+ * streaming without retaining raw line strings in RAM).
+ */
+function createTranscriptGcKeepAnalyzer(): {
+  feedLine: (raw: string, i: number) => void
+  finalize: (totalLines: number) => Set<number>
+} {
   let lastBoundaryIdx = -1
   let lastNonPreservedBoundaryIdx = -1
   let lastCompactMeta: CompactMetaShape | undefined
@@ -113,10 +115,13 @@ export function buildTranscriptGcKeepLineSet(
   const lastMeta = new Map<string, { idx: number; type: string }>()
   const supersededLastWins = new Set<number>()
   const tombstoneIdx = new Set<number>()
+  const emptyIdx = new Set<number>()
 
-  for (let i = 0; i < lines.length; i++) {
-    const raw = lines[i]
-    if (!raw) continue
+  const feedLine = (raw: string, i: number): void => {
+    if (!raw) {
+      emptyIdx.add(i)
+      return
+    }
     let start = 0
     while (start < raw.length && raw.charCodeAt(start) === 0) start++
     const line = start > 0 ? raw.slice(start) : raw
@@ -131,16 +136,16 @@ export function buildTranscriptGcKeepLineSet(
     }
     if (!obj) {
       keepIdx.add(i)
-      continue
+      return
     }
     const type = typeof obj.type === 'string' ? obj.type : ''
     if (!type) {
       keepIdx.add(i)
-      continue
+      return
     }
     if (type === 'tombstone') {
       tombstoneIdx.add(i)
-      continue
+      return
     }
     if (type === 'file-history-snapshot' && typeof obj.messageId === 'string') {
       snapshotByMsgId.set(obj.messageId, i)
@@ -197,91 +202,105 @@ export function buildTranscriptGcKeepLineSet(
     }
   }
 
-  const buildFallbackAllNonTombstone = (): Set<number> => {
-    const fallback = new Set<number>()
-    for (let i = 0; i < lines.length; i++) {
-      if (!lines[i]) continue
-      if (tombstoneIdx.has(i) || supersededLastWins.has(i)) continue
-      fallback.add(i)
-    }
-    return fallback
-  }
-
-  if (lastBoundaryIdx < 0) {
-    return buildFallbackAllNonTombstone()
-  }
-
-  // Preserve compactMetadata.preservedMessages or compactMetadata.preservedSegment
-  if (Array.isArray(lastCompactMeta?.preservedMessages?.uuids)) {
-    for (const uuid of lastCompactMeta.preservedMessages.uuids) {
-      const rec = transcriptByUuid.get(uuid)
-      if (!rec) {
-        return buildFallbackAllNonTombstone()
+  const finalize = (totalLines: number): Set<number> => {
+    const buildFallbackAllNonTombstone = (): Set<number> => {
+      const fallback = new Set<number>()
+      for (let i = 0; i < totalLines; i++) {
+        if (emptyIdx.has(i)) continue
+        if (tombstoneIdx.has(i) || supersededLastWins.has(i)) continue
+        fallback.add(i)
       }
-      keepIdx.add(rec.idx)
-      const snapIdx = snapshotByMsgId.get(uuid)
-      if (snapIdx !== undefined) keepIdx.add(snapIdx)
-      const deltaIdxs = deltasByMsgId.get(uuid)
-      if (deltaIdxs) {
-        for (const d of deltaIdxs) keepIdx.add(d)
-      }
+      return fallback
     }
-  } else if (
-    lastCompactMeta?.preservedSegment?.headUuid &&
-    lastCompactMeta?.preservedSegment?.tailUuid
-  ) {
-    const { headUuid, tailUuid } = lastCompactMeta.preservedSegment
-    let cur: string | null | undefined = tailUuid
-    const seen = new Set<string>()
-    while (cur && !seen.has(cur)) {
-      seen.add(cur)
-      const rec = transcriptByUuid.get(cur)
-      if (rec) {
+
+    if (lastBoundaryIdx < 0) {
+      return buildFallbackAllNonTombstone()
+    }
+
+    // Preserve compactMetadata.preservedMessages or compactMetadata.preservedSegment
+    if (Array.isArray(lastCompactMeta?.preservedMessages?.uuids)) {
+      for (const uuid of lastCompactMeta.preservedMessages.uuids) {
+        const rec = transcriptByUuid.get(uuid)
+        if (!rec) {
+          return buildFallbackAllNonTombstone()
+        }
         keepIdx.add(rec.idx)
-        const snapIdx = snapshotByMsgId.get(cur)
+        const snapIdx = snapshotByMsgId.get(uuid)
         if (snapIdx !== undefined) keepIdx.add(snapIdx)
-        const deltaIdxs = deltasByMsgId.get(cur)
+        const deltaIdxs = deltasByMsgId.get(uuid)
         if (deltaIdxs) {
           for (const d of deltaIdxs) keepIdx.add(d)
         }
-        if (cur === headUuid) break
       }
-      cur = rec?.parent
-    }
-    if (cur !== headUuid) {
-      return buildFallbackAllNonTombstone()
-    }
-  }
-
-  // Preserve direct pre-boundary parents of post-boundary transcript messages
-  for (const { parent, idx } of transcriptByUuid.values()) {
-    if (!parent || idx < lastBoundaryIdx) continue
-    const parentRec = transcriptByUuid.get(parent)
-    if (parentRec && parentRec.idx < lastBoundaryIdx) {
-      keepIdx.add(parentRec.idx)
-    }
-  }
-
-  // Retain the latest pre-boundary `last-wins` metadata rows (`ztn`), dropping
-  // `attribution-snapshot` rows at or before the latest non-preserved boundary.
-  for (const { idx, type } of lastMeta.values()) {
-    if (
-      idx < lastBoundaryIdx &&
-      (type !== 'attribution-snapshot' || idx > lastNonPreservedBoundaryIdx)
+    } else if (
+      lastCompactMeta?.preservedSegment?.headUuid &&
+      lastCompactMeta?.preservedSegment?.tailUuid
     ) {
-      keepIdx.add(idx)
+      const { headUuid, tailUuid } = lastCompactMeta.preservedSegment
+      let cur: string | null | undefined = tailUuid
+      const seen = new Set<string>()
+      while (cur && !seen.has(cur)) {
+        seen.add(cur)
+        const rec = transcriptByUuid.get(cur)
+        if (rec) {
+          keepIdx.add(rec.idx)
+          const snapIdx = snapshotByMsgId.get(cur)
+          if (snapIdx !== undefined) keepIdx.add(snapIdx)
+          const deltaIdxs = deltasByMsgId.get(cur)
+          if (deltaIdxs) {
+            for (const d of deltaIdxs) keepIdx.add(d)
+          }
+          if (cur === headUuid) break
+        }
+        cur = rec?.parent
+      }
+      if (cur !== headUuid) {
+        return buildFallbackAllNonTombstone()
+      }
     }
+
+    // Preserve direct pre-boundary parents of post-boundary transcript messages
+    for (const { parent, idx } of transcriptByUuid.values()) {
+      if (!parent || idx < lastBoundaryIdx) continue
+      const parentRec = transcriptByUuid.get(parent)
+      if (parentRec && parentRec.idx < lastBoundaryIdx) {
+        keepIdx.add(parentRec.idx)
+      }
+    }
+
+    // Retain the latest pre-boundary `last-wins` metadata rows (`ztn`), dropping
+    // `attribution-snapshot` rows at or before the latest non-preserved boundary.
+    for (const { idx, type } of lastMeta.values()) {
+      if (
+        idx < lastBoundaryIdx &&
+        (type !== 'attribution-snapshot' || idx > lastNonPreservedBoundaryIdx)
+      ) {
+        keepIdx.add(idx)
+      }
+    }
+
+    const result = new Set<number>()
+    for (let i = 0; i < totalLines; i++) {
+      if (emptyIdx.has(i)) continue
+      if (tombstoneIdx.has(i) || supersededLastWins.has(i)) continue
+      if (i >= lastBoundaryIdx || keepIdx.has(i)) {
+        result.add(i)
+      }
+    }
+    return result
   }
 
-  const result = new Set<number>()
+  return { feedLine, finalize }
+}
+
+export function buildTranscriptGcKeepLineSet(
+  lines: readonly string[],
+): Set<number> {
+  const analyzer = createTranscriptGcKeepAnalyzer()
   for (let i = 0; i < lines.length; i++) {
-    if (!lines[i]) continue
-    if (tombstoneIdx.has(i) || supersededLastWins.has(i)) continue
-    if (i >= lastBoundaryIdx || keepIdx.has(i)) {
-      result.add(i)
-    }
+    analyzer.feedLine(lines[i] ?? '', i)
   }
-  return result
+  return analyzer.finalize(lines.length)
 }
 
 export function defaultTranscriptGcKeepLine(line: string): boolean {
@@ -422,11 +441,77 @@ async function readCompactSamples(
   }
 }
 
+const GC_STREAM_CHUNK_BYTES = 256 * 1024
+
+/**
+ * Stream non-empty JSONL lines from `[0, maxBytes)` of `filePath`, splitting
+ * strictly on `\n` (stripping trailing `\r`) and preserving U+2028 / U+2029.
+ */
+async function streamTranscriptJsonlFileLines(
+  filePath: string,
+  maxBytes: number,
+  onLine: (line: string, index: number) => void | Promise<void>,
+): Promise<void> {
+  const fh = await fsOpen(filePath, 'r')
+  const readBuf = Buffer.allocUnsafe(GC_STREAM_CHUNK_BYTES)
+  const decoder = new StringDecoder('utf8')
+  let carry = ''
+  let lineIndex = 0
+  let pos = 0
+
+  const emitText = async (text: string): Promise<void> => {
+    let start = 0
+    for (;;) {
+      const nl = text.indexOf('\n', start)
+      if (nl === -1) {
+        carry += text.slice(start)
+        break
+      }
+      const seg = text.slice(start, nl)
+      start = nl + 1
+      let line = carry ? carry + seg : seg
+      carry = ''
+      if (line.endsWith('\r')) {
+        line = line.slice(0, -1)
+      }
+      if (line.length > 0) {
+        await onLine(line, lineIndex++)
+      }
+    }
+  }
+
+  try {
+    while (pos < maxBytes) {
+      const toRead = Math.min(GC_STREAM_CHUNK_BYTES, maxBytes - pos)
+      const { bytesRead } = await fh.read(readBuf, 0, toRead, pos)
+      if (bytesRead <= 0) break
+      pos += bytesRead
+      await emitText(decoder.write(readBuf.subarray(0, bytesRead)))
+    }
+    const trailing = decoder.end()
+    if (trailing) {
+      await emitText(trailing)
+    }
+    if (carry.length > 0) {
+      let line = carry
+      if (line.endsWith('\r')) {
+        line = line.slice(0, -1)
+      }
+      if (line.length > 0) {
+        await onLine(line, lineIndex++)
+      }
+    }
+  } finally {
+    await fh.close().catch(() => {})
+  }
+}
+
 /**
  * 2.1.304 #968 + 2.1.323 #2104 (SEA performCompactTranscript): Atomically
- * compact a transcript JSONL file via temp file + sync + rename, guarding
- * against concurrent rewrites by another process with `ino` + `size` +
- * `mtimeMs` + 3-slice content sample verification and trailing-newline check.
+ * compact a transcript JSONL file via streaming reads + temp file + sync +
+ * rename, guarding against OOM on multi-GB transcripts and concurrent writes
+ * with `ino` + `size` + `mtimeMs` + 3-slice content sample verification and a
+ * final synchronous stat+rename check immediately before replacing the file.
  */
 export async function compactTranscriptFileAtomic(
   filePath: string,
@@ -462,23 +547,93 @@ export async function compactTranscriptFileAtomic(
       abortedReason: 'snapshot_mid_line',
     }
   }
-  const content = await readFile(filePath, 'utf8')
-  const { compacted, skippedLowYield, bytesBefore, reclaimableBytes } =
-    compactTranscriptJsonl(content, shouldKeepLine)
-  if (skippedLowYield || reclaimableBytes === 0) {
-    return {
-      compacted: false,
-      skippedLowYield,
-      bytesBefore,
-      bytesAfter: bytesBefore,
+
+  const bytesBefore = beforeStat.size
+  let defaultKeepSet: Set<number> | undefined
+  if (shouldKeepLine === defaultTranscriptGcKeepLine) {
+    // Pass 1 (streaming): build keep-line indices without retaining raw line strings.
+    const analyzer = createTranscriptGcKeepAnalyzer()
+    const lineByteLengths: number[] = []
+    await streamTranscriptJsonlFileLines(filePath, bytesBefore, (line, idx) => {
+      analyzer.feedLine(line, idx)
+      lineByteLengths.push(Buffer.byteLength(line, 'utf8') + 1)
+    })
+    defaultKeepSet = analyzer.finalize(lineByteLengths.length)
+    let keptBytes = 0
+    for (const idx of defaultKeepSet) {
+      keptBytes += lineByteLengths[idx] ?? 0
+    }
+    const reclaimableBytes = Math.max(0, bytesBefore - keptBytes)
+    if (reclaimableBytes === 0) {
+      return {
+        compacted: false,
+        skippedLowYield: false,
+        bytesBefore,
+        bytesAfter: bytesBefore,
+      }
+    }
+    if (shouldSkipLowYieldCompact(bytesBefore, reclaimableBytes)) {
+      return {
+        compacted: false,
+        skippedLowYield: true,
+        bytesBefore,
+        bytesAfter: bytesBefore,
+      }
     }
   }
+
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
   let handle: Awaited<ReturnType<typeof fsOpen>> | undefined
   let renamed = false
   try {
     handle = await fsOpen(tmpPath, 'wx', 0o600)
-    await handle.writeFile(compacted, 'utf8')
+    let outBuf = ''
+    let bytesWrittenTotal = 0
+    const flushOut = async (): Promise<void> => {
+      if (outBuf.length === 0) return
+      const payload = Buffer.from(outBuf, 'utf8')
+      outBuf = ''
+      await writeExactToHandle(handle!, payload, null)
+      bytesWrittenTotal += payload.byteLength
+    }
+
+    await streamTranscriptJsonlFileLines(
+      filePath,
+      bytesBefore,
+      async (line, idx) => {
+        const keep =
+          defaultKeepSet !== undefined
+            ? defaultKeepSet.has(idx)
+            : shouldKeepLine(line, idx)
+        if (!keep) return
+        outBuf += `${line}\n`
+        if (outBuf.length >= GC_STREAM_CHUNK_BYTES) {
+          await flushOut()
+        }
+      },
+    )
+    await flushOut()
+
+    if (defaultKeepSet === undefined) {
+      const reclaimableBytes = Math.max(0, bytesBefore - bytesWrittenTotal)
+      if (reclaimableBytes === 0) {
+        return {
+          compacted: false,
+          skippedLowYield: false,
+          bytesBefore,
+          bytesAfter: bytesBefore,
+        }
+      }
+      if (shouldSkipLowYieldCompact(bytesBefore, reclaimableBytes)) {
+        return {
+          compacted: false,
+          skippedLowYield: true,
+          bytesBefore,
+          bytesAfter: bytesBefore,
+        }
+      }
+    }
+
     try {
       await handle.sync()
     } catch {
@@ -486,6 +641,7 @@ export async function compactTranscriptFileAtomic(
     }
     await handle.close()
     handle = undefined
+
     const currentStat = await stat(filePath)
     // Official 2.1.323 #2104: check inode (`ino`), size, mtimeMs, AND 3-slice
     // byte samples so concurrent replacement or in-place rewrite by another
@@ -516,14 +672,31 @@ export async function compactTranscriptFileAtomic(
         abortedReason: 'source_changed',
       }
     }
-    await fsRename(tmpPath, filePath)
+    // Final synchronous stat + rename in the same JS tick prevents any
+    // in-process synchronous appendEntryToFile (saveCustomTitle/saveTag/etc.)
+    // from interleaving between sample verification and rename.
+    const finalStat = statSync(filePath)
+    if (
+      finalStat.ino !== beforeStat.ino ||
+      finalStat.size !== beforeStat.size ||
+      finalStat.mtimeMs !== beforeStat.mtimeMs
+    ) {
+      return {
+        compacted: false,
+        skippedLowYield: false,
+        bytesBefore,
+        bytesAfter: finalStat.size,
+        abortedReason: 'source_changed',
+      }
+    }
+    renameSync(tmpPath, filePath)
     renamed = true
     await fsyncDirBestEffort(filePath)
     return {
       compacted: true,
       skippedLowYield: false,
       bytesBefore,
-      bytesAfter: Buffer.byteLength(compacted, 'utf8'),
+      bytesAfter: bytesWrittenTotal,
     }
   } finally {
     if (handle !== undefined) {

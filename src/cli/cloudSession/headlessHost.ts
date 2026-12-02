@@ -1,7 +1,10 @@
+import axios from 'axios'
+import { realpath as fsRealpath } from 'fs/promises'
 import { StructuredIO } from 'src/cli/structuredIO.js'
 import { homedir } from 'os'
 import { randomUUID } from 'crypto'
 import { getOriginalCwd } from 'src/bootstrap/state.js'
+import { getClaudeConfigHomeDir } from 'src/utils/envUtils.js'
 import { findGitRoot } from 'src/utils/git.js'
 import { errorMessage } from 'src/utils/errors.js'
 import { logForDebugging, setHasFormattedOutput } from 'src/utils/debug.js'
@@ -82,7 +85,33 @@ import {
   HeadlessCloudAgentRequests,
 } from './protocolQueues.js'
 
-async function hostHeadlessCloudSession(opts: {
+const POLL_BASE_INTERVAL_MS = 1000
+const POLL_MAX_BACKOFF_MS = 30_000
+const MAX_SEEN_EVENT_IDS = 4096
+
+function extractHttpStatus(error: unknown): number | undefined {
+  if (axios.isAxiosError(error)) {
+    return error.response?.status
+  }
+  if (error !== null && typeof error === 'object') {
+    const rec = error as { status?: unknown; response?: { status?: unknown } }
+    if (typeof rec.status === 'number') return rec.status
+    if (typeof rec.response?.status === 'number') return rec.response.status
+  }
+  return undefined
+}
+
+function isPermanentPollError(error: unknown): boolean {
+  const status = extractHttpStatus(error)
+  if (status === 401 || status === 403 || status === 404) return true
+  if (error instanceof Error) {
+    if (error.name === 'UntrustedDeviceError') return true
+    if (/\b(?:HTTP\s+)?(?:401|403|404)\b/i.test(error.message)) return true
+  }
+  return false
+}
+
+export async function hostHeadlessCloudSession(opts: {
   input: AsyncIterable<string>
   replayUserMessages?: boolean
   includePartialMessages?: boolean
@@ -124,6 +153,8 @@ async function hostHeadlessCloudSession(opts: {
   let lastEventId: string | null = null
   let stop = false
   const pollAbort = new AbortController()
+  let pollSleepAbort: AbortController | null = null
+  const seenEventIds = new Set<string>()
   let queuedSends = 0
   const frames = new HeadlessCloudFrames({
     entry: opts.entry,
@@ -134,7 +165,9 @@ async function hostHeadlessCloudSession(opts: {
       controlOnly: opts.serveOnly,
       queuedSendCount: () => queuedSends,
       reconnect: () => {
-        lastEventId = null
+        // Wake the poll sleep immediately without resetting lastEventId so
+        // previously delivered session history is not replayed as duplicates.
+        pollSleepAbort?.abort()
       },
       line: (level, text) => {
         if (level === 'warning') {
@@ -158,7 +191,26 @@ async function hostHeadlessCloudSession(opts: {
   if (opts.entry === 'attach') liveness.noteWorkerReady()
 
   const emitWorkerEvent = (event: StdoutMessage): void => {
-    const bag = event as { type?: string; subtype?: string }
+    const bag = event as {
+      type?: string
+      subtype?: string
+      uuid?: unknown
+      id?: unknown
+    }
+    const dedupKey =
+      typeof bag.uuid === 'string'
+        ? bag.uuid
+        : typeof bag.id === 'string'
+          ? bag.id
+          : undefined
+    if (dedupKey !== undefined) {
+      if (seenEventIds.has(dedupKey)) return
+      if (seenEventIds.size >= MAX_SEEN_EVENT_IDS) {
+        const oldest = seenEventIds.values().next().value
+        if (oldest !== undefined) seenEventIds.delete(oldest)
+      }
+      seenEventIds.add(dedupKey)
+    }
     const action = frames.handle(bag, 'worker')
     liveness.noteInbound(bag)
     if (action === 'drop' || action === 'hold') return
@@ -183,27 +235,52 @@ async function hostHeadlessCloudSession(opts: {
   }
 
   const pollLoop = (async () => {
+    let consecutiveFailures = 0
     while (!stop && !pollAbort.signal.aborted) {
+      let delayMs = POLL_BASE_INTERVAL_MS
       try {
         const page = await pollRemoteSessionEvents(
           opts.sessionId,
           lastEventId,
           { skipMetadata: true },
         )
+        consecutiveFailures = 0
         if (page.lastEventId) lastEventId = page.lastEventId
         for (const event of page.newEvents) {
           emitWorkerEvent(event as StdoutMessage)
         }
       } catch (error) {
         logForDebugging(`[headlessCloud] poll failed: ${errorMessage(error)}`)
+        if (isPermanentPollError(error)) {
+          logForDebugging(
+            `[headlessCloud] stopping poll loop on permanent error: ${errorMessage(error)}`,
+            { level: 'warn' },
+          )
+          break
+        }
+        consecutiveFailures += 1
+        delayMs = Math.min(
+          POLL_MAX_BACKOFF_MS,
+          POLL_BASE_INTERVAL_MS * 2 ** Math.min(consecutiveFailures, 5),
+        )
       }
-      await sleep(1000, pollAbort.signal)
+      if (stop || pollAbort.signal.aborted) break
+      const sleepAc = new AbortController()
+      pollSleepAbort = sleepAc
+      const onPollAbort = () => sleepAc.abort()
+      pollAbort.signal.addEventListener('abort', onPollAbort, { once: true })
+      try {
+        await sleep(delayMs, sleepAc.signal)
+      } finally {
+        pollAbort.signal.removeEventListener('abort', onPollAbort)
+        if (pollSleepAbort === sleepAc) pollSleepAbort = null
+      }
     }
   })()
 
   try {
     for (const opening of opts.openingRequests ?? []) {
-      await sendPayloadToRemoteSession(
+      const openingRes = await sendPayloadToRemoteSession(
         opts.sessionId,
         {
           type: 'control_request',
@@ -212,6 +289,17 @@ async function hostHeadlessCloudSession(opts: {
         },
         '[headlessCloud openingPermissionMode]',
       )
+      if (!openingRes.ok) {
+        if (opening.required) {
+          const message = `failed to apply ${opening.describe}: ${openingRes.reason}`
+          writeHeadlessCloudError(`Error: ${message}`)
+          return { message, exitCode: 1 }
+        }
+        logForDebugging(
+          `[headlessCloud] optional opening request (${opening.describe}) failed: ${openingRes.reason}`,
+          { level: 'warn' },
+        )
+      }
     }
     for await (const message of io.structuredInput) {
       if (message.type === 'control_request') {
@@ -284,15 +372,23 @@ async function hostHeadlessCloudSession(opts: {
         }
         if (subtype === 'interrupt') {
           liveness.noteInterrupt()
-          await interruptRemoteSession(opts.sessionId)
-          enqueueControlSuccess(io, msg.request_id)
+          try {
+            await interruptRemoteSession(opts.sessionId)
+            enqueueControlSuccess(io, msg.request_id)
+          } catch (error) {
+            enqueueControlError(
+              io,
+              msg.request_id,
+              errorMessage(error) || 'Failed to interrupt remote session',
+            )
+          }
           continue
         }
         if (subtype === 'end_session') {
           enqueueControlSuccess(io, msg.request_id)
           stop = true
           pollAbort.abort()
-          continue
+          break
         }
         if (subtype === 'set_permission_mode' && opts.serveOnly) {
           enqueueControlError(
@@ -354,19 +450,19 @@ async function hostHeadlessCloudSession(opts: {
           'uuid' in message && typeof message.uuid === 'string'
             ? message.uuid
             : undefined
-        if (sendUuid) outbound.ledger.postStart(sendUuid)
-        const sent = await sendEventToRemoteSession(opts.sessionId, user)
-        outbound.shift()
+        const shiftedItem = outbound.shift()
+        const sent = await sendEventToRemoteSession(
+          opts.sessionId,
+          user,
+          sendUuid ? { uuid: sendUuid } : undefined,
+        )
         if (sent.ok) {
-          if (sendUuid) outbound.ledger.postOk(sendUuid)
+          if (shiftedItem) outbound.confirmPosted(shiftedItem)
           queuedSends = Math.max(0, queuedSends - 1)
           features.noteMessageSent({ content: user })
           liveness.noteSendOk({ afterStop: true })
           if (opts.replayUserMessages) {
-            const uuid =
-              'uuid' in message && typeof message.uuid === 'string'
-                ? message.uuid
-                : randomUUID()
+            const uuid = sendUuid ?? randomUUID()
             io.outbound.enqueue(
               replayCloudUserMessage(
                 opts.sessionId,
@@ -377,14 +473,17 @@ async function hostHeadlessCloudSession(opts: {
           }
         }
         if (!sent.ok) {
+          if (shiftedItem) {
+            outbound.postsInFlight.delete(shiftedItem)
+            outbound.failItem(shiftedItem, sent.reason, {
+              posted: true,
+              outcome: 'failed',
+            })
+          }
+          queuedSends = Math.max(0, queuedSends - 1)
           writeHeadlessCloudError(
             `Error: failed to send message to cloud session ${opts.sessionId}: ${sent.reason}`,
           )
-          stop = true
-          pollAbort.abort()
-          io.outbound.done()
-          await drain
-          await pollLoop.catch(() => undefined)
           return { message: sent.reason, exitCode: 1 }
         }
       }
@@ -397,11 +496,15 @@ async function hostHeadlessCloudSession(opts: {
     frames.close()
     await features.dispose()
     await liveness.stop()
-    const seedNotice = await waitDirSyncSeedAtExit(opts.sessionId, pollAbort)
+    const seedExitAbort = new AbortController()
+    const seedNotice = await waitDirSyncSeedAtExit(
+      opts.sessionId,
+      seedExitAbort,
+    )
     if (seedNotice) printHeadlessCloudNotice(seedNotice.text)
+    await drain
+    await pollLoop.catch(() => undefined)
   }
-  await drain
-  await pollLoop.catch(() => undefined)
   return { exitCode: 0 }
 }
 
@@ -446,63 +549,77 @@ export async function runHeadlessCloudHost(
     return
   }
   const bound = opened.kind === 'opened' && opened.bound === true
-  void composeExtraReachForCloudHooks({
-    kind: 'forward',
-    launchDir: getOriginalCwd(),
-    projectDir: findGitRoot(getOriginalCwd()) ?? getOriginalCwd(),
-    configHome: homedir(),
-    extraReachRoots: [],
-    realpath: async p => p,
-  })
-  void mergeReachEnv(emptyReachMemory(), {
-    path: homedir(),
-    real: homedir(),
-  })
-  void legacyConfigFileCache({}, { path: homedir() })
-  const packs = await attachHeadlessFeatures<HeadlessCloudFeaturePack>(
-    [
-      c =>
-        createSettingsToCloudPack({
-          forwardHomeSettings: args.forwardHomeSettings ?? true,
-        })({
-          bound,
-          trigger: c.trigger,
-          settingsToCloud: true,
-        }),
-      c =>
-        createCloudHooksPack()({
-          trigger: c.trigger,
-          bound,
-          sessionId: opened.sessionId,
-        }),
-      () =>
-        createCloudToolsPack()({
-          bound,
-          servedTools: bound ? {} : undefined,
-        }),
-    ],
-    { trigger: opts.entry },
-  )
-  features.adopt(packs as HeadlessCloudFeaturePack[])
-  const applied = notAppliedReport(
-    refused.policy.notApplied,
-    null,
-    opts.entry,
-    honours,
-  )
-  const openedWithNotices = mergeOpenedCloudSessionNotices(opened, applied)
-  const result = await hostHeadlessCloudSession({
-    input: refused.input,
-    replayUserMessages: args.effectiveReplayUserMessages,
-    includePartialMessages: args.effectiveIncludePartialMessages,
-    sessionId: openedWithNotices.sessionId,
-    notices: [...applied.notices, ...(openedWithNotices.notices ?? [])],
-    notApplied: applied.entries,
-    serveOnly: honours.includes('attachServeRequest'),
-    entry: opts.entry,
-    openingRequests: openedWithNotices.openingRequests,
-    sdkHost: opts.sdkHost,
-  })
+  const withholdHostMcp = opened.mcpConsentRefusedUnsaved === true
+  let result: HeadlessCloudHostResult
+  try {
+    const configHome = getClaudeConfigHomeDir()
+    const realpathSafe = (p: string): Promise<string> =>
+      fsRealpath(p).catch(() => p)
+    await composeExtraReachForCloudHooks({
+      kind: 'forward',
+      launchDir: getOriginalCwd(),
+      projectDir: findGitRoot(getOriginalCwd()) ?? getOriginalCwd(),
+      configHome,
+      extraReachRoots: [],
+      realpath: realpathSafe,
+    }).catch(() => undefined)
+    void mergeReachEnv(emptyReachMemory(), {
+      path: configHome,
+      real: await realpathSafe(configHome),
+    })
+    void legacyConfigFileCache({}, { path: homedir() })
+    const packs = await attachHeadlessFeatures<HeadlessCloudFeaturePack>(
+      [
+        c =>
+          createSettingsToCloudPack({
+            forwardHomeSettings: args.forwardHomeSettings ?? true,
+          })({
+            bound,
+            trigger: c.trigger,
+            settingsToCloud: true,
+          }),
+        c =>
+          createCloudHooksPack()({
+            trigger: c.trigger,
+            bound,
+            sessionId: opened.sessionId,
+          }),
+        () =>
+          createCloudToolsPack()({
+            bound,
+            ...(withholdHostMcp
+              ? {
+                  servedTools: undefined,
+                  servedToolsUnavailable: 'device_mcp_refusal_unsaved',
+                }
+              : { servedTools: bound ? {} : undefined }),
+          }),
+      ],
+      { trigger: opts.entry },
+    )
+    features.adopt(packs as HeadlessCloudFeaturePack[])
+    const applied = notAppliedReport(
+      refused.policy.notApplied,
+      null,
+      opts.entry,
+      honours,
+    )
+    const openedWithNotices = mergeOpenedCloudSessionNotices(opened, applied)
+    result = await hostHeadlessCloudSession({
+      input: refused.input,
+      replayUserMessages: args.effectiveReplayUserMessages,
+      includePartialMessages: args.effectiveIncludePartialMessages,
+      sessionId: openedWithNotices.sessionId,
+      notices: [...applied.notices, ...(openedWithNotices.notices ?? [])],
+      notApplied: applied.entries,
+      serveOnly: honours.includes('attachServeRequest'),
+      entry: opts.entry,
+      openingRequests: openedWithNotices.openingRequests,
+      sdkHost: opts.sdkHost,
+    })
+  } finally {
+    await Promise.resolve(opened.dispose?.()).catch(() => undefined)
+  }
   if (result.message && result.exitCode === 0) {
     printHeadlessCloudNotice(result.message)
   } else if (result.message) {

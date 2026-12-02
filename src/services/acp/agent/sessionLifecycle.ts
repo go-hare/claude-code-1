@@ -31,7 +31,10 @@ import {
   createRootSession,
   runWithSession,
 } from '../../../utils/sessionRoot.js'
-import { resolveSessionFilePath } from '../../../utils/sessionStoragePortable.js'
+import {
+  resolveSessionFilePath,
+  validateUuid,
+} from '../../../utils/sessionStoragePortable.js'
 import {
   rollbackAcpSessionEnv,
   syncAcpSharedBackendMode,
@@ -56,6 +59,9 @@ export async function getOrCreateAcpSession(
     replay?: boolean
   },
 ): Promise<NewSessionResponse> {
+  if (!validateUuid(params.sessionId)) {
+    throw new Error('Invalid sessionId')
+  }
   const shouldReplay = params.replay !== false
   const existingSession = ctx.sessions.get(params.sessionId)
   if (existingSession) {
@@ -245,6 +251,9 @@ export async function replayAcpSessionHistory(
     cwd: string
   },
 ): Promise<void> {
+  if (!validateUuid(params.sessionId)) {
+    throw new Error('Invalid sessionId')
+  }
   const existingSession = ctx.sessions.get(params.sessionId)
   const hostSession =
     existingSession?.hostSession ??
@@ -365,6 +374,9 @@ export async function loadAcpForkSourceMessages(
     cwd: string
   },
 ): Promise<{ initialMessages: Message[] | undefined }> {
+  if (!validateUuid(params.sessionId)) {
+    throw new Error('Invalid sessionId')
+  }
   const existingSource = sessions.get(params.sessionId)
   if (existingSource) {
     return runWithSession(existingSource.hostSession, async () => {

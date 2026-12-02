@@ -205,6 +205,41 @@ describe('JWT', () => {
           ),
         ),
       ).toBeNull()
+      // non-worker role rejected (A-L3)
+      expect(
+        verifyWorkerJwt(
+          sign(
+            { alg: 'HS256', typ: 'JWT' },
+            { session_id: 's1', role: 'admin', iat: future - 10, exp: future },
+          ),
+        ),
+      ).toBeNull()
+      // missing role rejected (A-L3)
+      expect(
+        verifyWorkerJwt(
+          sign(
+            { alg: 'HS256', typ: 'JWT' },
+            { session_id: 's1', iat: future - 10, exp: future },
+          ),
+        ),
+      ).toBeNull()
+    })
+
+    test('verifies tokens signed with any rotated key in RCS_API_KEYS (A-L3)', () => {
+      process.env.RCS_API_KEYS = 'old-key'
+      const oldToken = generateWorkerJwt('ses_rotated', 3600)
+
+      // Rotate: new-key is primary, old-key remains secondary during rollout
+      process.env.RCS_API_KEYS = 'new-key, old-key'
+      const newToken = generateWorkerJwt('ses_rotated_new', 3600)
+
+      expect(verifyWorkerJwt(oldToken)?.session_id).toBe('ses_rotated')
+      expect(verifyWorkerJwt(newToken)?.session_id).toBe('ses_rotated_new')
+
+      // Once old-key is removed, oldToken is rejected
+      process.env.RCS_API_KEYS = 'new-key'
+      expect(verifyWorkerJwt(oldToken)).toBeNull()
+      expect(verifyWorkerJwt(newToken)?.session_id).toBe('ses_rotated_new')
     })
   })
 })

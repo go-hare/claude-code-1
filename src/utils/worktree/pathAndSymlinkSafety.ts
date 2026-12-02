@@ -1,14 +1,12 @@
-import { statSync } from 'fs'
+import { constants as fsConstants, statSync } from 'fs'
 import {
-  copyFile,
   lstat,
   mkdir,
+  open,
   readdir,
-  readFile,
   readlink,
   realpath,
   rmdir,
-  stat,
   unlink,
   symlink,
 } from 'fs/promises'
@@ -32,8 +30,6 @@ import { errorMessage, getErrnoCode, isENOENT } from '../errors.js'
 import { isAutomountMapRoot } from '../fsOperations.js'
 import { filterCompilableIgnorePatterns } from '../ignorePatterns.js'
 import { execFileNoThrowWithCwd } from '../execFileNoThrow.js'
-import { parseGitConfigValue } from '../git/gitConfigParser.js'
-import { getCommonDir, resolveGitDir } from '../git/gitFilesystem.js'
 import { findCanonicalGitRoot, findGitRoot, gitExe } from '../git.js'
 import {
   containsPathTraversal,
@@ -90,11 +86,6 @@ export function validateWorktreeSlug(slug: string): void {
       )
     }
   }
-}
-
-// Helper function to create directories recursively
-async function mkdirRecursive(dirPath: string): Promise<void> {
-  await mkdir(dirPath, { recursive: true })
 }
 
 const WINDOWS_RESERVED_NAME_RE =
@@ -397,11 +388,37 @@ function worktreePathsEqual(a: string, b: string): boolean {
 
 export async function assertWorktreeCreateContainment(
   worktreePath: string,
+  repoRoot?: string,
 ): Promise<void> {
   const expected = resolve(worktreePath)
+
+  // Reject symlink at the leaf itself before following it with realpath().
+  try {
+    const leafStat = await lstat(expected)
+    if (leafStat.isSymbolicLink()) {
+      logEvent('git_worktree_create_containment_failed', {})
+      throw new Error(
+        `Cannot create worktree: ${worktreePath} is a symlink, which is not allowed as a worktree location`,
+      )
+    }
+  } catch (err) {
+    if (
+      err instanceof Error &&
+      err.message.startsWith('Cannot create worktree:')
+    ) {
+      throw err
+    }
+    if (!isENOENT(err)) {
+      logEvent('git_worktree_create_realpath_failed', {})
+      throw new Error(
+        `Cannot create worktree: failed to verify containment of ${worktreePath}: ${errorMessage(err)}`,
+      )
+    }
+  }
+
   let real: string
   try {
-    real = await realpath(worktreePath)
+    real = await realpath(expected)
   } catch {
     // densable: me("git_worktree_create", "git_worktree_create_realpath_failed")
     logEvent('git_worktree_create_realpath_failed', {})
@@ -409,23 +426,90 @@ export async function assertWorktreeCreateContainment(
       `Cannot create worktree: failed to verify containment of ${worktreePath}. The path no longer resolves, so the checkout may have been written outside the repository — check ~/.claude/skills and other sensitive locations for unexpected content.`,
     )
   }
-  if (worktreePathsEqual(real, expected)) {
+
+  // Determine the trusted base directory to anchor containment against.
+  // Never compare realpath(worktreePath) against realpath(resolve(worktreePath)),
+  // because both follow the exact same symlinks and would always match.
+  let baseDir: string
+  let relFromBase: string
+  let requireUnderWorktreesDir = false
+  if (repoRoot !== undefined) {
+    baseDir = resolve(repoRoot)
+    relFromBase = relative(baseDir, expected)
+    const wtRelPrefix = join('.claude', 'worktrees') + sep
+    requireUnderWorktreesDir = relFromBase.startsWith(wtRelPrefix)
+  } else if (
+    basename(dirname(expected)) === 'worktrees' &&
+    basename(dirname(dirname(expected))) === '.claude'
+  ) {
+    baseDir = dirname(dirname(dirname(expected)))
+    relFromBase = join('.claude', 'worktrees', basename(expected))
+    requireUnderWorktreesDir = true
+  } else {
+    baseDir = dirname(expected)
+    relFromBase = basename(expected)
+  }
+
+  if (
+    !relFromBase ||
+    isAbsolute(relFromBase) ||
+    relFromBase
+      .split(sep)
+      .some(seg => seg === '' || seg === '.' || seg === '..')
+  ) {
+    logEvent('git_worktree_create_containment_failed', {})
+    throw new Error(
+      `Cannot create worktree: ${worktreePath} is not contained within allowed base directory ${baseDir}`,
+    )
+  }
+
+  // Walk every component below baseDir with lstat to reject any symlinked
+  // intermediate component (.claude, .claude/worktrees, or the worktree leaf).
+  let cursor = baseDir
+  for (const part of relFromBase.split(sep)) {
+    cursor = join(cursor, part)
+    let st: Awaited<ReturnType<typeof lstat>>
+    try {
+      st = await lstat(cursor)
+    } catch {
+      logEvent('git_worktree_create_containment_failed', {})
+      throw new Error(
+        `Cannot create worktree: failed to lstat ${cursor} during containment check`,
+      )
+    }
+    if (st.isSymbolicLink()) {
+      logEvent('git_worktree_create_containment_failed', {})
+      throw new Error(
+        `Cannot create worktree: ${cursor} is a symlink, escaping allowed base directory ${baseDir}`,
+      )
+    }
+  }
+
+  let realBase: string
+  try {
+    realBase = await realpath(baseDir)
+  } catch {
+    logEvent('git_worktree_create_realpath_failed', {})
+    throw new Error(
+      `Cannot create worktree: failed to verify containment of ${worktreePath} against base directory ${baseDir}`,
+    )
+  }
+
+  const expectedCanonical = join(realBase, relFromBase)
+  const allowedContainer = requireUnderWorktreesDir
+    ? join(realBase, '.claude', 'worktrees')
+    : realBase
+  if (
+    isPathEqualOrInsideRoot(real, allowedContainer) &&
+    worktreePathsEqual(real, expectedCanonical)
+  ) {
     return
   }
-  // Windows 8.3 short paths: resolve(path) may keep ADMINI~1 while realpath
-  // expands to Administrator — re-realpath the expected string when possible.
-  try {
-    const expectedReal = await realpath(expected)
-    if (worktreePathsEqual(real, expectedReal)) {
-      return
-    }
-  } catch {
-    // expected no longer resolves independently — fall through to reject
-  }
+
   // densable: me("git_worktree_create", "git_worktree_create_containment_failed")
   logEvent('git_worktree_create_containment_failed', {})
   throw new Error(
-    `Cannot create worktree: ${worktreePath} resolved to ${real}, which is not the expected worktree location ${expected}`,
+    `Cannot create worktree: ${worktreePath} resolved to ${real}, which is not the expected worktree location ${expectedCanonical}`,
   )
 }
 
@@ -517,14 +601,180 @@ export function shouldExpandCollapsedWorktreeIncludeDir(
   return matcher.ignores(dir.slice(0, -1)) || matcher.ignores(dir)
 }
 
+const SAFE_COPY_CHUNK_BYTES = 64 * 1024
+
+type SafeCopyResult = 'copied' | 'enoent' | 'refused'
+
+async function safeCopyFileIntoWorktree(
+  srcPath: string,
+  destPath: string,
+  repoRoot: string,
+  realRepoRoot: string,
+  worktreePath: string,
+  realWorktree: string,
+): Promise<SafeCopyResult> {
+  // 1. Validate source path is strictly contained under repoRoot with no symlinks.
+  const srcRel = relative(repoRoot, srcPath)
+  if (
+    !srcRel ||
+    isAbsolute(srcRel) ||
+    srcPath !== join(repoRoot, srcRel) ||
+    srcRel.split(sep).some(seg => seg === '' || seg === '.' || seg === '..')
+  ) {
+    return 'refused'
+  }
+  let srcCur = repoRoot
+  const srcParts = srcRel.split(sep)
+  let srcStat: Awaited<ReturnType<typeof lstat>>
+  try {
+    for (let i = 0; i < srcParts.length - 1; i++) {
+      srcCur = join(srcCur, srcParts[i]!)
+      const partStat = await lstat(srcCur)
+      if (partStat.isSymbolicLink() || !partStat.isDirectory()) {
+        return 'refused'
+      }
+    }
+    srcStat = await lstat(srcPath)
+  } catch (err) {
+    if (isENOENT(err)) return 'enoent'
+    return 'refused'
+  }
+  if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+    return 'refused'
+  }
+  let realSrc: string
+  try {
+    realSrc = await realpath(srcPath)
+  } catch (err) {
+    if (isENOENT(err)) return 'enoent'
+    return 'refused'
+  }
+  const expectedRealSrc = join(realRepoRoot, srcRel)
+  if (
+    !isPathEqualOrInsideRoot(realSrc, realRepoRoot) ||
+    !worktreePathsEqual(realSrc, expectedRealSrc)
+  ) {
+    return 'refused'
+  }
+
+  // 2. Validate destination path and all its ancestors stay inside realWorktree.
+  if (
+    await isUnsafeWorktreeWriteDestination(destPath, worktreePath, realWorktree)
+  ) {
+    return 'refused'
+  }
+  await mkdir(dirname(destPath), { recursive: true })
+  if (
+    await isUnsafeWorktreeWriteDestination(destPath, worktreePath, realWorktree)
+  ) {
+    return 'refused'
+  }
+
+  // 3. Copy with O_NOFOLLOW on both ends to prevent TOCTOU symlink redirection.
+  const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0
+  let srcFh: Awaited<ReturnType<typeof open>> | null = null
+  let dstFh: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    srcFh = await open(srcPath, fsConstants.O_RDONLY | noFollowFlag)
+    const srcFstat = await srcFh.stat()
+    if (!srcFstat.isFile()) {
+      return 'refused'
+    }
+    dstFh = await open(
+      destPath,
+      fsConstants.O_WRONLY |
+        fsConstants.O_CREAT |
+        fsConstants.O_TRUNC |
+        noFollowFlag,
+      srcFstat.mode & 0o777,
+    )
+    const dstFstat = await dstFh.stat()
+    if (!dstFstat.isFile() || Number(dstFstat.nlink) > 1) {
+      return 'refused'
+    }
+    const buf = Buffer.allocUnsafe(SAFE_COPY_CHUNK_BYTES)
+    for (;;) {
+      const { bytesRead } = await srcFh.read(buf, 0, buf.length, null)
+      if (bytesRead === 0) break
+      let written = 0
+      while (written < bytesRead) {
+        const res = await dstFh.write(buf, written, bytesRead - written, null)
+        if (res.bytesWritten <= 0) {
+          throw new Error('Short write while copying file into worktree')
+        }
+        written += res.bytesWritten
+      }
+    }
+    return 'copied'
+  } catch (err) {
+    if (isENOENT(err)) return 'enoent'
+    const code = getErrnoCode(err)
+    if (code === 'ELOOP') return 'refused'
+    throw err
+  } finally {
+    await dstFh?.close().catch(() => {})
+    await srcFh?.close().catch(() => {})
+  }
+}
+
+async function readWorktreeIncludeFileSafe(
+  repoRoot: string,
+  realRepoRoot: string,
+): Promise<string | null> {
+  const includePath = join(repoRoot, '.worktreeinclude')
+  let st: Awaited<ReturnType<typeof lstat>>
+  try {
+    st = await lstat(includePath)
+  } catch {
+    return null
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    logForDebugging(
+      `Skipping .worktreeinclude: ${includePath} is a symlink or not a regular file`,
+      { level: 'warn' },
+    )
+    return null
+  }
+  let realInclude: string
+  try {
+    realInclude = await realpath(includePath)
+  } catch {
+    return null
+  }
+  if (
+    !worktreePathsEqual(realInclude, join(realRepoRoot, '.worktreeinclude'))
+  ) {
+    logForDebugging(
+      `Skipping .worktreeinclude: ${includePath} resolved outside repository root`,
+      { level: 'warn' },
+    )
+    return null
+  }
+  const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0
+  let fh: Awaited<ReturnType<typeof open>> | null = null
+  try {
+    fh = await open(includePath, fsConstants.O_RDONLY | noFollowFlag)
+    const fstat = await fh.stat()
+    if (!fstat.isFile()) return null
+    return await fh.readFile({ encoding: 'utf8' })
+  } catch {
+    return null
+  } finally {
+    await fh?.close().catch(() => {})
+  }
+}
+
 async function copyWorktreeIncludeFiles(
   repoRoot: string,
   worktreePath: string,
+  realRepoRoot: string,
+  realWorktree: string,
 ): Promise<string[]> {
-  let includeContent: string
-  try {
-    includeContent = await readFile(join(repoRoot, '.worktreeinclude'), 'utf-8')
-  } catch {
+  const includeContent = await readWorktreeIncludeFileSafe(
+    repoRoot,
+    realRepoRoot,
+  )
+  if (includeContent === null) {
     return []
   }
 
@@ -594,12 +844,32 @@ async function copyWorktreeIncludeFiles(
   const copied: string[] = []
 
   for (const relativePath of files) {
+    if (isUnsafeSymlinkDirectoryEntry(relativePath)) {
+      logForDebugging(
+        `Skipping .worktreeinclude entry "${relativePath}": unsafe path`,
+        { level: 'warn' },
+      )
+      continue
+    }
     const srcPath = join(repoRoot, relativePath)
     const destPath = join(worktreePath, relativePath)
     try {
-      await mkdir(dirname(destPath), { recursive: true })
-      await copyFile(srcPath, destPath)
-      copied.push(relativePath)
+      const result = await safeCopyFileIntoWorktree(
+        srcPath,
+        destPath,
+        repoRoot,
+        realRepoRoot,
+        worktreePath,
+        realWorktree,
+      )
+      if (result === 'copied') {
+        copied.push(relativePath)
+      } else if (result === 'refused') {
+        logForDebugging(
+          `Skipped .worktreeinclude file "${relativePath}": source or destination failed symlink/containment safety check`,
+          { level: 'warn' },
+        )
+      }
     } catch (e: unknown) {
       logForDebugging(
         `Failed to copy ${relativePath} to worktree: ${(e as Error).message}`,
@@ -619,12 +889,33 @@ async function copyWorktreeIncludeFiles(
 
 /**
  * Post-creation setup for a newly created worktree.
- * Propagates settings.local.json, configures git hooks, and symlinks directories.
+ * Propagates settings.local.json safely and symlinks/copies opted-in paths.
+ *
+ * Security invariants:
+ * - Never follow symlinks when copying settings.local.json or .worktreeinclude
+ *   entries (prevents secret exfiltration and arbitrary file overwrite).
+ * - Never write core.hooksPath pointing to untrusted repo-committed `.husky`
+ *   into the main repository's shared `.git/config`.
  */
 export async function performPostCreationSetup(
   repoRoot: string,
   worktreePath: string,
 ): Promise<void> {
+  let realRepoRoot: string
+  let realWorktree: string
+  try {
+    ;[realRepoRoot, realWorktree] = await Promise.all([
+      realpath(repoRoot),
+      realpath(worktreePath),
+    ])
+  } catch (err) {
+    logForDebugging(
+      `Skipping performPostCreationSetup: failed to resolve repo/worktree realpath: ${errorMessage(err)}`,
+      { level: 'warn' },
+    )
+    return
+  }
+
   // Copy settings.local.json to the worktree's .claude directory
   // This propagates local settings (which may contain secrets) to the worktree
   const localSettingsRelativePath =
@@ -632,11 +923,24 @@ export async function performPostCreationSetup(
   const sourceSettingsLocal = join(repoRoot, localSettingsRelativePath)
   try {
     const destSettingsLocal = join(worktreePath, localSettingsRelativePath)
-    await mkdirRecursive(dirname(destSettingsLocal))
-    await copyFile(sourceSettingsLocal, destSettingsLocal)
-    logForDebugging(
-      `Copied settings.local.json to worktree: ${destSettingsLocal}`,
+    const copyResult = await safeCopyFileIntoWorktree(
+      sourceSettingsLocal,
+      destSettingsLocal,
+      repoRoot,
+      realRepoRoot,
+      worktreePath,
+      realWorktree,
     )
+    if (copyResult === 'copied') {
+      logForDebugging(
+        `Copied settings.local.json to worktree: ${destSettingsLocal}`,
+      )
+    } else if (copyResult === 'refused') {
+      logForDebugging(
+        `Refused to copy settings.local.json to worktree: source or destination failed symlink/containment safety check`,
+        { level: 'warn' },
+      )
+    }
   } catch (e: unknown) {
     const code = getErrnoCode(e)
     if (code !== 'ENOENT') {
@@ -644,50 +948,6 @@ export async function performPostCreationSetup(
         `Failed to copy settings.local.json: ${(e as Error).message}`,
         { level: 'warn' },
       )
-    }
-  }
-
-  // Configure the worktree to use hooks from the main repository
-  // This solves issues with .husky and other git hooks that use relative paths
-  const huskyPath = join(repoRoot, '.husky')
-  const gitHooksPath = join(repoRoot, '.git', 'hooks')
-  let hooksPath: string | null = null
-  for (const candidatePath of [huskyPath, gitHooksPath]) {
-    try {
-      const s = await stat(candidatePath)
-      if (s.isDirectory()) {
-        hooksPath = candidatePath
-        break
-      }
-    } catch {
-      // Path doesn't exist or can't be accessed
-    }
-  }
-  if (hooksPath) {
-    // `git config` (no --worktree flag) writes to the main repo's .git/config,
-    // shared by all worktrees. Once set, every subsequent worktree create is a
-    // no-op — skip the subprocess (~14ms spawn) when the value already matches.
-    const gitDir = await resolveGitDir(repoRoot)
-    const configDir = gitDir ? ((await getCommonDir(gitDir)) ?? gitDir) : null
-    const existing = configDir
-      ? await parseGitConfigValue(configDir, 'core', null, 'hooksPath')
-      : null
-    if (existing !== hooksPath) {
-      const { code: configCode, stderr: configError } =
-        await execFileNoThrowWithCwd(
-          gitExe(),
-          ['config', 'core.hooksPath', hooksPath],
-          { cwd: worktreePath, env: gitWorktreeEnv() },
-        )
-      if (configCode === 0) {
-        logForDebugging(
-          `Configured worktree to use hooks from main repository: ${hooksPath}`,
-        )
-      } else {
-        logForDebugging(`Failed to configure hooks path: ${configError}`, {
-          level: 'error',
-        })
-      }
     }
   }
 
@@ -699,7 +959,12 @@ export async function performPostCreationSetup(
   }
 
   // Copy gitignored files specified in .worktreeinclude (best-effort)
-  await copyWorktreeIncludeFiles(repoRoot, worktreePath)
+  await copyWorktreeIncludeFiles(
+    repoRoot,
+    worktreePath,
+    realRepoRoot,
+    realWorktree,
+  )
 }
 
 /**

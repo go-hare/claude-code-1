@@ -58,6 +58,8 @@ import {
 } from '../routes/acp'
 import acpRoutes from '../routes/acp'
 import v2CodeSessions from '../routes/v2/code-sessions'
+import v2ClientEventsStream from '../routes/v2/client-events-stream'
+import v2ClientEvents from '../routes/v2/client-events'
 import v2Worker from '../routes/v2/worker'
 import v2WorkerEventsStream from '../routes/v2/worker-events-stream'
 import v2WorkerEvents from '../routes/v2/worker-events'
@@ -66,13 +68,26 @@ import webSessions from '../routes/web/sessions'
 import webControl from '../routes/web/control'
 import webEnvironments from '../routes/web/environments'
 
+const originalRcsApiKeys = process.env.RCS_API_KEYS
+
+afterAll(() => {
+  if (originalRcsApiKeys === undefined) {
+    delete process.env.RCS_API_KEYS
+  } else {
+    process.env.RCS_API_KEYS = originalRcsApiKeys
+  }
+})
+
 function createApp() {
+  process.env.RCS_API_KEYS = mockConfig.apiKeys.join(',')
   const app = new Hono()
   app.route('/v1/sessions', v1Sessions)
   app.route('/v1/environments', v1Environments)
   app.route('/v1/environments', v1EnvironmentsWork)
   app.route('/v2/session_ingress', v1SessionIngress)
   app.route('/v1/code/sessions', v2CodeSessions)
+  app.route('/v1/code/sessions', v2ClientEventsStream)
+  app.route('/v1/code/sessions', v2ClientEvents)
   app.route('/v1/code/sessions', v2Worker)
   app.route('/v1/code/sessions', v2WorkerEventsStream)
   app.route('/v1/code/sessions', v2WorkerEvents)
@@ -639,10 +654,20 @@ describe('Web Auth Routes', () => {
     })
     const { id } = await resJson(sessRes)
 
+    const crossTenantRes = await app.request('/web/bind', {
+      method: 'POST',
+      headers: {
+        ...webUserAuth('other-user'),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ sessionId: id }),
+    })
+    expect(crossTenantRes.status).toBe(403)
+
     const bindRes = await app.request('/web/bind', {
       method: 'POST',
       headers: {
-        ...webUserAuth('test-uuid'),
+        ...webUserAuth('testuser'),
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ sessionId: id }),
@@ -1116,16 +1141,45 @@ describe('Web Session Routes', () => {
     expect(histRes.status).toBe(404)
   })
 
-  test('POST /web/sessions with invalid environment_id — handles work item error', async () => {
+  test('POST /web/sessions with invalid environment_id — fails clearly with 400 instead of returning a 200 dead session', async () => {
     const res = await app.request('/web/sessions', {
       method: 'POST',
       headers: { ...user1Auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ environment_id: 'env_nonexistent' }),
     })
-    // Session is still created even if work item fails
-    expect(res.status).toBe(200)
+    expect(res.status).toBe(400)
     const body = await resJson(res)
-    expect(body.id).toMatch(/^session_/)
+    expect(body.error?.type).toBe('invalid_request')
+    expect(body.error?.message).toContain('not found')
+  })
+
+  test('POST /web/sessions with environment_id when RCS_API_KEYS is unset — fails clearly with 503 instead of returning a 200 dead session', async () => {
+    const envRes = await app.request('/v1/environments/bridge', {
+      method: 'POST',
+      headers: { ...AUTH_HEADERS, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machine_name: 'unset-key-mac' }),
+    })
+    const { environment_id } = await resJson(envRes)
+
+    const savedKeys = process.env.RCS_API_KEYS
+    delete process.env.RCS_API_KEYS
+    try {
+      const res = await app.request('/web/sessions', {
+        method: 'POST',
+        headers: {
+          ...webUserAuth('testuser'),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ environment_id }),
+      })
+      expect(res.status).toBe(503)
+      const body = await resJson(res)
+      expect(body.error?.type).toBe('server_not_configured')
+    } finally {
+      if (savedKeys !== undefined) {
+        process.env.RCS_API_KEYS = savedKeys
+      }
+    }
   })
 
   test('GET /web/sessions/:id/events — returns SSE stream', async () => {

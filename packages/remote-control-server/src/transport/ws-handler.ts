@@ -19,14 +19,6 @@ const cleanupBySession = new Map<string, CleanupEntry>()
 // Track all active WS connections for graceful shutdown
 const activeConnections = new Set<WSContext>()
 
-// Server-side keepalive interval (configurable via RCS_WS_KEEPALIVE_INTERVAL).
-// Sends data frames to keep reverse proxies from closing idle connections.
-const SERVER_KEEPALIVE_INTERVAL_MS = (config.wsKeepaliveInterval || 20) * 1000
-
-// If no client data received within this threshold, the connection is
-// considered dead. Set to 3x keepalive to tolerate one missed interval.
-const CLIENT_ACTIVITY_TIMEOUT_MS = SERVER_KEEPALIVE_INTERVAL_MS * 3
-
 /**
  * Convert internal EventBus event -> SDK message for bridge client.
  */
@@ -39,7 +31,8 @@ function toSDKMessage(event: SessionEvent): string {
 /** Called from onOpen — subscribes to event bus, forwards outbound events to bridge WS */
 export function handleWebSocketOpen(ws: WSContext, sessionId: string) {
   const openTime = Date.now()
-  const lastClientActivity = Date.now()
+  const keepaliveIntervalMs = (config.wsKeepaliveInterval || 20) * 1000
+  const clientActivityTimeoutMs = keepaliveIntervalMs * 3
   log(`[RC-DEBUG] [WS] Open session=${sessionId}`)
   activeConnections.add(ws)
 
@@ -53,6 +46,7 @@ export function handleWebSocketOpen(ws: WSContext, sessionId: string) {
   }
 
   const bus = getEventBus(sessionId)
+  bus.setWorkerConnected(true)
 
   // Replay ALL events (inbound + outbound) so the bridge can reconstruct
   // the full conversation history — assistant replies are inbound events.
@@ -89,38 +83,39 @@ export function handleWebSocketOpen(ws: WSContext, sessionId: string) {
     }
   })
 
-  const keepalive = setInterval(() => {
+  const entry: CleanupEntry = {
+    unsub,
+    keepalive: undefined as unknown as ReturnType<typeof setInterval>,
+    ws,
+    openTime,
+    lastClientActivity: openTime,
+  }
+
+  entry.keepalive = setInterval(() => {
     if (ws.readyState !== 1) {
-      clearInterval(keepalive)
+      clearInterval(entry.keepalive)
       return
     }
-    // Check if client is still alive — close if no data received for too long
-    const silenceMs = Date.now() - lastClientActivity
-    if (silenceMs > CLIENT_ACTIVITY_TIMEOUT_MS) {
+    const silenceMs = Date.now() - entry.lastClientActivity
+    if (silenceMs > clientActivityTimeoutMs) {
       log(
         `[WS] Client inactive for ${Math.round(silenceMs / 1000)}s on session=${sessionId}, closing dead connection`,
       )
       try {
         ws.close(1000, 'client inactive')
       } catch {
-        clearInterval(keepalive)
+        clearInterval(entry.keepalive)
       }
       return
     }
     try {
       ws.send('{"type":"keep_alive"}\n')
     } catch {
-      clearInterval(keepalive)
+      clearInterval(entry.keepalive)
     }
-  }, SERVER_KEEPALIVE_INTERVAL_MS)
+  }, keepaliveIntervalMs)
 
-  cleanupBySession.set(sessionId, {
-    unsub,
-    keepalive,
-    ws,
-    openTime,
-    lastClientActivity,
-  })
+  cleanupBySession.set(sessionId, entry)
 }
 
 /**
@@ -131,9 +126,8 @@ export function handleWebSocketMessage(
   sessionId: string,
   data: string,
 ) {
-  // Track client activity for dead-connection detection
   const entry = cleanupBySession.get(sessionId)
-  if (entry) {
+  if (entry && entry.ws === ws) {
     entry.lastClientActivity = Date.now()
   }
   const lines = data.split('\n').filter(l => l.trim())
@@ -156,16 +150,20 @@ export function handleWebSocketClose(
   activeConnections.delete(ws)
 
   const entry = cleanupBySession.get(sessionId)
-  const duration = entry ? Math.round((Date.now() - entry.openTime) / 1000) : -1
+  const isCurrent = entry?.ws === ws
+  const duration = isCurrent
+    ? Math.round((Date.now() - entry.openTime) / 1000)
+    : -1
 
   log(
     `[WS] Close session=${sessionId} code=${code ?? 'none'} reason=${reason || '(none)'} duration=${duration}s`,
   )
 
-  if (entry) {
+  if (isCurrent) {
     entry.unsub()
     clearInterval(entry.keepalive)
     cleanupBySession.delete(sessionId)
+    getEventBus(sessionId).setWorkerConnected(false)
   }
 }
 

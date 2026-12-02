@@ -1,3 +1,4 @@
+import type * as acp from '@agentclientprotocol/sdk'
 import type { WSContext } from 'hono/ws'
 import type { JsonRpc2ClientMessage, JsonRpc2Response } from '../ws-message.js'
 import {
@@ -11,6 +12,7 @@ import {
   sendJsonRpcError,
   sendJsonRpcResult,
 } from './client-send.js'
+import { assertPermissionModeAllowedByPolicy } from './permission-mode.js'
 import {
   handleCancel,
   handleListSessions,
@@ -337,6 +339,7 @@ export async function handleJsonRpcSetSessionMode(
     )
     return
   }
+  assertPermissionModeAllowedByPolicy(payload.modeId)
   const result = await state.connection.setSessionMode({
     sessionId,
     modeId: payload.modeId,
@@ -381,6 +384,12 @@ export async function handleJsonRpcSetSessionConfigOption(
       true,
     )
     return
+  }
+  if (
+    !isBoolOption &&
+    (payload.configId === 'mode' || payload.configId === 'permissionMode')
+  ) {
+    assertPermissionModeAllowedByPolicy(payload.value as string)
   }
   const result = await state.connection.setSessionConfigOption(
     isBoolOption
@@ -481,6 +490,64 @@ export async function handleJsonRpcCloseSession(
   for (const [promptId, mappedSessionId] of state.inFlightPromptSessions) {
     if (mappedSessionId === sessionId) {
       state.inFlightPromptSessions.delete(promptId)
+    }
+  }
+  if (state.sessionId === sessionId) {
+    state.sessionId = null
+    state.modelState = null
+  }
+  sendJsonRpcResult(ws, rpcId, result ?? {})
+}
+
+export async function handleJsonRpcDeleteSession(
+  ws: WSContext,
+  params: unknown,
+  rpcId: JsonRpcId,
+): Promise<void> {
+  const payload = payloadRecord(params, 'session/delete')
+  const state = clients.get(ws)
+  const explicitSessionId = optionalStringField(
+    payload,
+    'sessionId',
+    'session/delete.sessionId',
+  )
+  const sessionId = explicitSessionId ?? state?.sessionId ?? undefined
+  if (!sessionId) {
+    throw new Error('Invalid session/delete payload')
+  }
+  if (!state?.connection) {
+    sendJsonRpcError(
+      ws,
+      state,
+      rpcId,
+      JSONRPC_INVALID_REQUEST,
+      'Not connected to agent',
+      true,
+    )
+    return
+  }
+  cancelPendingPermissions(state, sessionId)
+  const reqParams: Record<string, unknown> = {
+    sessionId,
+    ...(isRecord(payload._meta) ? { _meta: payload._meta } : {}),
+  }
+  const conn = state.connection as acp.ClientSideConnection & {
+    unstable_deleteSession?: (
+      req: Record<string, unknown>,
+    ) => Promise<Record<string, unknown>>
+  }
+  const result =
+    typeof conn.extMethod === 'function'
+      ? await conn.extMethod('session/delete', reqParams)
+      : typeof conn.unstable_deleteSession === 'function'
+        ? await conn.unstable_deleteSession(reqParams)
+        : await state.connection.extMethod('session/delete', reqParams)
+  cancelPendingPermissions(state, sessionId)
+  if (state.inFlightPromptSessions) {
+    for (const [promptId, mappedSessionId] of state.inFlightPromptSessions) {
+      if (mappedSessionId === sessionId) {
+        state.inFlightPromptSessions.delete(promptId)
+      }
     }
   }
   if (state.sessionId === sessionId) {
@@ -598,6 +665,7 @@ export const JSONRPC_METHOD_HANDLERS: Record<
   'session/set_mode': handleJsonRpcSetSessionMode,
   'session/set_config_option': handleJsonRpcSetSessionConfigOption,
   'session/close': handleJsonRpcCloseSession,
+  'session/delete': handleJsonRpcDeleteSession,
 }
 
 /**

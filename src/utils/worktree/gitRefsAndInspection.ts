@@ -18,19 +18,29 @@ import { getCwd } from '../cwd.js'
 import { logForDebugging } from '../debug.js'
 import { errorMessage, getErrnoCode, isENOENT } from '../errors.js'
 import { execFileNoThrowWithCwd } from '../execFileNoThrow.js'
-import { readWorktreeGitDir, resolveGitDir } from '../git/gitFilesystem.js'
+import {
+  isSafeRefName,
+  readWorktreeGitDir,
+  resolveGitDir,
+} from '../git/gitFilesystem.js'
 import { findCanonicalGitRoot, findGitRoot, gitExe } from '../git.js'
 import { hasPathDotSegment } from '../path.js'
 import {
   CLAUDE_BASE,
   ENABLED_WORKTREE_CONFIG_KEY,
   type PorcelainWorktree,
+  WORKTREE_UNREMOVABLE_REPARSE,
   type WorktreeBaseSource,
   type WorktreeHeadState,
   type WorktreeResumeSkipReason,
   gitWorktreeEnv,
 } from './constantsAndState.js'
-import { isWorktreePathNetworkRelativeToCwd } from './pathAndSymlinkSafety.js'
+import {
+  assertWorktreeCreatePathsNotSymlinked,
+  isWorktreePathNetworkRelativeToCwd,
+  isWorktreePathRemovable,
+  worktreesDir,
+} from './pathAndSymlinkSafety.js'
 
 /**
  * Official 2.1.207: sparse linked worktrees need extensions.worktreeConfig.
@@ -712,7 +722,7 @@ function isWorktreeBaselineSha(value: string): boolean {
  * gitdir (MXe), and dot-segment in the raw pointer (DHt). Local OGr
  * `readWorktreeGitDir` is the resolve-only half — do not call it alone here.
  */
-async function resolveWorktreeGitAdminDir(
+export async function resolveWorktreeGitAdminDir(
   worktreePath: string,
 ): Promise<string | null> {
   try {
@@ -790,13 +800,14 @@ export async function resolveOriginHeadRef(
     ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD'],
     { cwd: gitRoot, env: gitWorktreeEnv() },
   )
-  if (symbolic.code === 0 && symbolic.stdout.trim()) {
-    return symbolic.stdout.trim()
+  const symRef = symbolic.stdout.trim()
+  if (symbolic.code === 0 && symRef && isSafeRefName(symRef)) {
+    return symRef
   }
   for (const ref of ['origin/main', 'origin/master']) {
     const verified = await execFileNoThrowWithCwd(
       gitExe(),
-      ['rev-parse', '--verify', '-q', ref],
+      ['rev-parse', '--verify', '-q', '--end-of-options', ref],
       { cwd: gitRoot, env: gitWorktreeEnv() },
     )
     if (verified.code === 0) return ref
@@ -811,16 +822,24 @@ export async function isUpstreamGoneWithNoUniqueCommits(
   worktreePath: string,
   originHeadRef: string,
 ): Promise<boolean> {
+  if (!isSafeRefName(originHeadRef)) return false
   const head = await execFileNoThrowWithCwd(
     gitExe(),
     ['symbolic-ref', '-q', 'HEAD'],
     { cwd: worktreePath, env: gitWorktreeEnv() },
   )
   const ref = head.stdout.trim()
-  if (head.code !== 0 || !ref) return false
+  if (
+    head.code !== 0 ||
+    !ref ||
+    !ref.startsWith('refs/') ||
+    !isSafeRefName(ref)
+  ) {
+    return false
+  }
   const track = await execFileNoThrowWithCwd(
     gitExe(),
-    ['for-each-ref', '--format=%(upstream:track,nobracket)', ref],
+    ['for-each-ref', '--format=%(upstream:track,nobracket)', '--', ref],
     { cwd: worktreePath, env: gitWorktreeEnv() },
   )
   if (track.code !== 0 || track.stdout.trim() !== 'gone') return false
@@ -832,6 +851,7 @@ export async function isUpstreamGoneWithNoUniqueCommits(
       '--right-only',
       '--no-merges',
       '--max-count=1',
+      '--end-of-options',
       `${originHeadRef}...HEAD`,
       '--',
     ],
@@ -1005,10 +1025,13 @@ export async function hasWorktreeChanges(
     return true
   }
 
+  if (!isSafeRefName(headCommit)) {
+    return true
+  }
   const { code: revListCode, stdout: revListOutput } =
     await execFileNoThrowWithCwd(
       gitExe(),
-      ['rev-list', '--count', `${headCommit}..HEAD`, '--'],
+      ['rev-list', '--count', '--end-of-options', `${headCommit}..HEAD`, '--'],
       { cwd: worktreePath, env: gitWorktreeEnv() },
     )
   if (revListCode !== 0) {
@@ -1024,15 +1047,31 @@ export async function hasWorktreeChanges(
 /**
  * 2.1.302 #916 (SEA Fys): Self-heal an orphaned worktree directory whose `.git`
  * file points to a nonexistent admin directory (so git 2.56+ won't refuse
- * creating or resuming the worktree), unless it belongs to another repo or has
- * unpushed commits.
+ * creating or resuming the worktree), unless it belongs to another repo, has
+ * local/untracked working-tree files, fails symlink/containment guards, or has
+ * unpushed/unmerged commits.
  */
 export async function healOrphanedWorktreeDir(
   repoRoot: string,
   worktreePath: string,
   worktreeBranch: string,
 ): Promise<boolean> {
-  const worktreeGitDir = await readWorktreeGitDir(worktreePath)
+  // Reject symlinks on .claude / .claude/worktrees / worktreePath first.
+  await assertWorktreeCreatePathsNotSymlinked(repoRoot, worktreePath)
+
+  // Verify worktreePath is a real directory strictly inside <repoRoot>/.claude/worktrees.
+  let wtStat: Awaited<ReturnType<typeof lstat>>
+  try {
+    wtStat = await lstat(worktreePath)
+  } catch {
+    return false
+  }
+  if (wtStat.isSymbolicLink() || !wtStat.isDirectory()) {
+    return false
+  }
+
+  // Use resolveWorktreeGitAdminDir (refuses symlink `.git`, network gitdir, dot segments).
+  const worktreeGitDir = await resolveWorktreeGitAdminDir(worktreePath)
   if (!worktreeGitDir) return false
 
   let missingAdminDir = false
@@ -1042,6 +1081,23 @@ export async function healOrphanedWorktreeDir(
     missingAdminDir = isENOENT(err)
   }
   if (!missingAdminDir) return false
+
+  // Verify containment of worktreePath under realpath(repoRoot)/.claude/worktrees.
+  const [realRepoRoot, realWtPath] = await Promise.all([
+    realpath(repoRoot).catch(() => null),
+    realpath(worktreePath).catch(() => null),
+  ])
+  const expectedWtRoot = realRepoRoot ? worktreesDir(realRepoRoot) : null
+  const wtPrefix = expectedWtRoot
+    ? expectedWtRoot.endsWith(sep)
+      ? expectedWtRoot
+      : expectedWtRoot + sep
+    : null
+  if (!realWtPath || !wtPrefix || !realWtPath.startsWith(wtPrefix)) {
+    throw new Error(
+      `Orphaned worktree dir at ${worktreePath} failed repository containment verification — refusing to self-heal.`,
+    )
+  }
 
   const repoGitDir = await resolveGitDir(repoRoot)
   if (repoGitDir) {
@@ -1060,6 +1116,27 @@ export async function healOrphanedWorktreeDir(
     }
   }
 
+  // Without a git admin dir/index we cannot verify working-tree dirtiness;
+  // refuse to delete any orphaned directory that contains files besides `.git`.
+  const dirEntries = await readdir(worktreePath).catch(() => null)
+  if (dirEntries === null) {
+    throw new Error(
+      `Orphaned worktree dir at ${worktreePath} could not be inspected — refusing to self-heal.`,
+    )
+  }
+  const nonGitEntries = dirEntries.filter(entry => entry !== '.git')
+  if (nonGitEntries.length > 0) {
+    throw new Error(
+      `Orphaned worktree dir at ${worktreePath} still contains ${nonGitEntries.length} file(s)/folder(s) that cannot be verified against a missing git admin dir — refusing to self-heal. Remove ${worktreePath} manually if it has no work to keep.`,
+    )
+  }
+
+  if (!isSafeRefName(worktreeBranch)) {
+    throw new Error(
+      `Orphaned worktree dir at ${worktreePath} has unsafe branch name "${worktreeBranch}" — refusing to self-heal.`,
+    )
+  }
+
   const remoteRes = await execFileNoThrowWithCwd(gitExe(), ['remote'], {
     cwd: repoRoot,
     env: gitWorktreeEnv(),
@@ -1072,7 +1149,7 @@ export async function healOrphanedWorktreeDir(
 
   const revParseRes = await execFileNoThrowWithCwd(
     gitExe(),
-    ['rev-parse', '--verify', '--quiet', worktreeBranch],
+    ['rev-parse', '--verify', '--quiet', '--end-of-options', worktreeBranch],
     { cwd: repoRoot, env: gitWorktreeEnv() },
   )
   if (revParseRes.code !== 0 && revParseRes.stderr.trim().length > 0) {
@@ -1081,22 +1158,62 @@ export async function healOrphanedWorktreeDir(
     )
   }
 
-  if (remoteRes.stdout.trim().length > 0 && revParseRes.code === 0) {
-    const unpushedRes = await execFileNoThrowWithCwd(
-      gitExe(),
-      ['rev-list', '--max-count=1', worktreeBranch, '--not', '--remotes', '--'],
-      { cwd: repoRoot, env: gitWorktreeEnv() },
+  if (revParseRes.code === 0) {
+    const hasRemotes = remoteRes.stdout.trim().length > 0
+    if (hasRemotes) {
+      const unpushedRes = await execFileNoThrowWithCwd(
+        gitExe(),
+        [
+          'rev-list',
+          '--max-count=1',
+          '--not',
+          '--remotes',
+          '--not',
+          '--end-of-options',
+          worktreeBranch,
+          '--',
+        ],
+        { cwd: repoRoot, env: gitWorktreeEnv() },
+      )
+      if (unpushedRes.code !== 0) {
+        throw new Error(
+          `Orphaned worktree dir at ${worktreePath} but rev-list on ${worktreeBranch} failed (${unpushedRes.stderr.trim() || 'nothing'}) — refusing to self-heal. Remove ${worktreePath} manually if it has no work to keep.`,
+        )
+      }
+      if (unpushedRes.stdout.trim().length > 0) {
+        throw new Error(
+          `Orphaned worktree dir at ${worktreePath} but branch ${worktreeBranch} has unpushed commits — refusing to self-heal. Push or delete the branch, then retry.`,
+        )
+      }
+    } else {
+      // Local-only repo (no remotes): verify branch has no commits unique
+      // from HEAD so self-heal + `worktree add -B` cannot destroy local work.
+      const unmergedRes = await execFileNoThrowWithCwd(
+        gitExe(),
+        [
+          'rev-list',
+          '--max-count=1',
+          '--not',
+          'HEAD',
+          '--not',
+          '--end-of-options',
+          worktreeBranch,
+          '--',
+        ],
+        { cwd: repoRoot, env: gitWorktreeEnv() },
+      )
+      if (unmergedRes.code !== 0 || unmergedRes.stdout.trim().length > 0) {
+        throw new Error(
+          `Orphaned worktree dir at ${worktreePath} in a local-only repository and branch ${worktreeBranch} has unmerged local commits — refusing to self-heal. Merge or delete the branch, then retry.`,
+        )
+      }
+    }
+  }
+
+  if (!(await isWorktreePathRemovable(worktreePath))) {
+    throw new Error(
+      `Orphaned worktree dir at ${worktreePath} refused removal: ${WORKTREE_UNREMOVABLE_REPARSE}`,
     )
-    if (unpushedRes.code !== 0) {
-      throw new Error(
-        `Orphaned worktree dir at ${worktreePath} but rev-list on ${worktreeBranch} failed (${unpushedRes.stderr.trim() || 'nothing'}) — refusing to self-heal. Remove ${worktreePath} manually if it has no work to keep.`,
-      )
-    }
-    if (unpushedRes.stdout.trim().length > 0) {
-      throw new Error(
-        `Orphaned worktree dir at ${worktreePath} but branch ${worktreeBranch} has unpushed commits — refusing to self-heal. Push or delete the branch, then retry.`,
-      )
-    }
   }
 
   await rm(worktreePath, { recursive: true, force: true })
@@ -1147,10 +1264,18 @@ export async function inspectWorktreeHeadState(params: {
   const countAgainstOriginal = async (
     refs: string[],
   ): Promise<number | null> => {
-    if (!originalHeadCommit) return null
+    if (!originalHeadCommit || !isSafeRefName(originalHeadCommit)) return null
+    if (refs.some(r => !isSafeRefName(r))) return null
     const res = await execFileNoThrowWithCwd(
       gitExe(),
-      ['rev-list', '--count', ...refs, '--not', originalHeadCommit, '--'],
+      [
+        'rev-list',
+        '--count',
+        '--end-of-options',
+        ...refs,
+        `^${originalHeadCommit}`,
+        '--',
+      ],
       { cwd: worktreePath, env: gitWorktreeEnv() },
     )
     if (res.code !== 0) return null

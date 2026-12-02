@@ -1,4 +1,5 @@
 import type { SDKMessage } from '../entrypoints/agentSdkTypes.js'
+import { validateBridgeId } from '../utils/bridgeId.js'
 import { logForDebugging } from '../utils/debug.js'
 import { errorMessage } from '../utils/errors.js'
 import {
@@ -201,6 +202,7 @@ export async function createBridgeSession(params: {
     response = await axios.post(url, requestBody, {
       headers,
       timeout: 15_000,
+      maxRedirects: 0,
       ...(url.startsWith('https:') && {
         transport: createTlsHandshakeTimeoutTransport(15_000),
       }),
@@ -295,7 +297,10 @@ export async function getBridgeSessionWithNotFound(
   }
 
   // densable uses getCodeSession with useV2 gate; compat path matches archive.
-  const compatId = toCompatSessionId(sessionId) || sessionId
+  const compatId = validateBridgeId(
+    toCompatSessionId(sessionId) || sessionId,
+    'sessionId',
+  )
   const url = `${opts?.baseUrl ?? getOauthConfig().BASE_API_URL}/v1/sessions/${compatId}`
   logForDebugging(`[bridge] Fetching session ${compatId}`)
 
@@ -304,6 +309,7 @@ export async function getBridgeSessionWithNotFound(
     response = await axios.get<BridgeSessionInfo>(url, {
       headers,
       timeout: 10_000,
+      maxRedirects: 0,
       validateStatus: () => true,
     })
   } catch (err: unknown) {
@@ -372,7 +378,8 @@ export async function archiveBridgeSession(
     'x-organization-uuid': orgUUID,
   }
 
-  const url = `${opts?.baseUrl ?? getOauthConfig().BASE_API_URL}/v1/sessions/${toCompatSessionId(sessionId)}/archive`
+  const compatId = validateBridgeId(toCompatSessionId(sessionId), 'sessionId')
+  const url = `${opts?.baseUrl ?? getOauthConfig().BASE_API_URL}/v1/sessions/${compatId}/archive`
   try {
     const response = await axios.post(
       url,
@@ -380,6 +387,7 @@ export async function archiveBridgeSession(
       {
         headers,
         timeout: opts?.timeoutMs ?? 10_000,
+        maxRedirects: 0,
         validateStatus: s => s < 500,
       },
     )
@@ -429,7 +437,8 @@ export async function updateBridgeSessionTitle(
     'x-organization-uuid': orgUUID,
   }
 
-  const url = `${opts?.baseUrl ?? getOauthConfig().BASE_API_URL}/v1/sessions/${toCompatSessionId(sessionId)}`
+  const compatId = validateBridgeId(toCompatSessionId(sessionId), 'sessionId')
+  const url = `${opts?.baseUrl ?? getOauthConfig().BASE_API_URL}/v1/sessions/${compatId}`
   try {
     const response = await axios.patch(
       url,
@@ -437,6 +446,7 @@ export async function updateBridgeSessionTitle(
       {
         headers,
         timeout: opts?.timeoutMs ?? 10_000,
+        maxRedirects: 0,
         validateStatus: s => s < 500,
       },
     )

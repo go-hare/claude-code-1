@@ -683,7 +683,7 @@ describe('AcpAgent', () => {
     test('extMethod routes session/delete to unstable_deleteSession', async () => {
       const agent = new AcpAgent(makeConn())
       const result = await agent.extMethod('session/delete', {
-        sessionId: 'nonexistent-sid-for-delete-test',
+        sessionId: '00000000-0000-4000-8000-000000000101',
       })
       // Idempotent: returns empty object even when session doesn't exist
       expect(result).toEqual({})
@@ -707,10 +707,10 @@ describe('AcpAgent', () => {
       const agent = new AcpAgent(makeConn())
       // No file exists for this ID; both calls must succeed (per spec §Semantics)
       const r1 = await agent.unstable_deleteSession({
-        sessionId: 'definitely-missing-id-1',
+        sessionId: '00000000-0000-4000-8000-000000000102',
       })
       const r2 = await agent.unstable_deleteSession({
-        sessionId: 'definitely-missing-id-2',
+        sessionId: '00000000-0000-4000-8000-000000000103',
       })
       expect(r1).toEqual({})
       expect(r2).toEqual({})
@@ -919,7 +919,7 @@ describe('AcpAgent', () => {
 
     test('can prompt after resumeSession with previously unknown sessionId', async () => {
       const agent = new AcpAgent(makeConn())
-      const sid = 'restored-session-id-1234'
+      const sid = '00000000-0000-4000-8000-000000000201'
       await agent.unstable_resumeSession({
         sessionId: sid,
         cwd: '/tmp',
@@ -945,7 +945,7 @@ describe('AcpAgent', () => {
       } as any)
 
       const agent = new AcpAgent(makeConn())
-      const sid = 'resume-no-replay-id'
+      const sid = '00000000-0000-4000-8000-000000000202'
 
       // First resume loads from disk — MUST NOT replay via session/update
       await agent.unstable_resumeSession({
@@ -969,7 +969,7 @@ describe('AcpAgent', () => {
   describe('loadSession', () => {
     test('creates new session with the requested sessionId', async () => {
       const agent = new AcpAgent(makeConn())
-      const requestedId = 'aaaa-bbbb-cccc'
+      const requestedId = '00000000-0000-4000-8000-000000000203'
       await agent.loadSession({
         sessionId: requestedId,
         cwd: '/tmp',
@@ -980,7 +980,7 @@ describe('AcpAgent', () => {
 
     test('can prompt after loadSession', async () => {
       const agent = new AcpAgent(makeConn())
-      const sid = 'loaded-session-id'
+      const sid = '00000000-0000-4000-8000-000000000204'
       await agent.loadSession({
         sessionId: sid,
         cwd: '/tmp',
@@ -1005,7 +1005,7 @@ describe('AcpAgent', () => {
       } as any)
 
       const agent = new AcpAgent(makeConn())
-      const sid = 'load-replays-id'
+      const sid = '00000000-0000-4000-8000-000000000205'
 
       await agent.loadSession({
         sessionId: sid,
@@ -1500,7 +1500,7 @@ describe('AcpAgent', () => {
 
     test('resumeSession calls switchSession with the requested sessionId', async () => {
       const agent = new AcpAgent(makeConn())
-      const requestedId = 'resume-test-session-id'
+      const requestedId = '00000000-0000-4000-8000-000000000206'
       await agent.unstable_resumeSession({
         sessionId: requestedId,
         cwd: '/tmp',
@@ -1515,7 +1515,7 @@ describe('AcpAgent', () => {
 
     test('loadSession calls switchSession with the requested sessionId', async () => {
       const agent = new AcpAgent(makeConn())
-      const requestedId = 'load-test-session-id'
+      const requestedId = '00000000-0000-4000-8000-000000000207'
       await agent.loadSession({
         sessionId: requestedId,
         cwd: '/tmp',

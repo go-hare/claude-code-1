@@ -173,16 +173,20 @@ export async function runBridgeLoopShutdown(
         remainingWorktrees.map(async wt => {
           let clean = false
           if (wt.headCommit) {
+            let timeoutId: ReturnType<typeof setTimeout> | undefined
             try {
               const dirty = await Promise.race([
                 hasWorktreeChanges(wt.worktreePath, wt.headCommit),
-                new Promise<boolean>(resolve =>
-                  setTimeout(() => resolve(true), 3_000),
-                ),
+                new Promise<boolean>(resolve => {
+                  timeoutId = setTimeout(() => resolve(true), 3_000)
+                  timeoutId.unref?.()
+                }),
               ])
               clean = !dirty
             } catch {
               clean = false
+            } finally {
+              if (timeoutId !== undefined) clearTimeout(timeoutId)
             }
           }
           const decision = shouldKeepWorktreeOnBridgeShutdown({

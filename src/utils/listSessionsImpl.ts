@@ -19,8 +19,10 @@ import {
   extractJsonStringField,
   extractLastJsonStringField,
   extractTypedJsonlField,
-  findProjectDir,
+  findProjectDirs,
   getProjectsDir,
+  isResolvedSessionFileContained,
+  isSafeSessionId,
   isSlugCollisionCollapsedCwd,
   MAX_SANITIZED_LENGTH,
   readSessionLite,
@@ -398,11 +400,17 @@ async function gatherProjectCandidates(
 
   const ownWorktrees = worktreePaths.length > 0 ? worktreePaths : undefined
 
-  // No worktrees (or git not available / scanning disabled) — just scan the single project dir
+  // No worktrees (or git not available / scanning disabled) — scan all matching
+  // project dirs (exact + verified legacy long-path hash siblings).
   if (worktreePaths.length <= 1) {
-    const projectDir = await findProjectDir(canonicalDir)
-    if (!projectDir) return []
-    return listCandidates(projectDir, doStat, canonicalDir, ownWorktrees)
+    const projectDirs = await findProjectDirs(canonicalDir)
+    if (projectDirs.length === 0) return []
+    const perDir = await Promise.all(
+      projectDirs.map(projectDir =>
+        listCandidates(projectDir, doStat, canonicalDir, ownWorktrees),
+      ),
+    )
+    return perDir.flat()
   }
 
   // Worktree-aware scanning: find all project dirs matching any worktree
@@ -429,19 +437,25 @@ async function gatherProjectCandidates(
   try {
     allDirents = await readdir(projectsDir, { withFileTypes: true })
   } catch {
-    // Fall back to single project dir
-    const projectDir = await findProjectDir(canonicalDir)
-    if (!projectDir) return []
-    return listCandidates(projectDir, doStat, canonicalDir, ownWorktrees)
+    // Fall back to canonical project dir(s)
+    const projectDirs = await findProjectDirs(canonicalDir)
+    if (projectDirs.length === 0) return []
+    const perDir = await Promise.all(
+      projectDirs.map(projectDir =>
+        listCandidates(projectDir, doStat, canonicalDir, ownWorktrees),
+      ),
+    )
+    return perDir.flat()
   }
 
   const all: Candidate[] = []
   const seenDirs = new Set<string>()
 
   // Always include the user's actual directory (handles subdirectories
-  // like /repo/packages/my-app that won't match worktree root prefixes)
-  const canonicalProjectDir = await findProjectDir(canonicalDir)
-  if (canonicalProjectDir) {
+  // like /repo/packages/my-app that won't match worktree root prefixes,
+  // plus legacy long-path hash siblings).
+  const canonicalProjectDirs = await findProjectDirs(canonicalDir)
+  for (const canonicalProjectDir of canonicalProjectDirs) {
     const dirBase = basename(canonicalProjectDir)
     seenDirs.add(caseInsensitive ? dirBase.toLowerCase() : dirBase)
     all.push(
@@ -549,8 +563,12 @@ export async function getSessionInfoImpl(
   sessionId: string,
   dir?: string,
 ): Promise<SessionInfo | null> {
+  if (!isSafeSessionId(sessionId)) return null
   const resolved = await resolveSessionFilePath(sessionId, dir)
   if (!resolved) return null
+  if (!(await isResolvedSessionFileContained(resolved.filePath, sessionId))) {
+    return null
+  }
   const lite = await readSessionLite(resolved.filePath)
   if (!lite) return null
   return parseSessionInfoFromLite(sessionId, lite, resolved.projectPath)
@@ -565,8 +583,12 @@ export async function getSessionMessagesImpl(
   sessionId: string,
   dir?: string,
 ): Promise<unknown[] | null> {
+  if (!isSafeSessionId(sessionId)) return null
   const resolved = await resolveSessionFilePath(sessionId, dir)
   if (!resolved) return null
+  if (!(await isResolvedSessionFileContained(resolved.filePath, sessionId))) {
+    return null
+  }
   let raw: string
   try {
     raw = await readFile(resolved.filePath, 'utf8')

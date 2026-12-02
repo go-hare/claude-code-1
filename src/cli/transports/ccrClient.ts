@@ -365,6 +365,7 @@ export class CcrWorkerStateUploader {
   private requeued: Record<string, unknown> | null = null
   private requeuedMetadata: Record<string, unknown> | null = null
   private closingToNewPatches = new AbortController()
+  private closeAbort = new AbortController()
   private hasDroppedSomething = false
   private closed = false
   private readonly config: CcrWorkerStateUploaderConfig
@@ -451,11 +452,11 @@ export class CcrWorkerStateUploader {
   }
 
   close(): void {
-    void this.drain()
     this.closed = true
     this.pending = null
     this.requeued = null
     this.requeuedMetadata = null
+    this.closeAbort.abort()
   }
 
   async flush(): Promise<boolean> {
@@ -529,7 +530,8 @@ export class CcrWorkerStateUploader {
         return
       }
       failures++
-      await sleep(this.retryDelay(failures))
+      await sleep(this.retryDelay(failures), this.closeAbort.signal)
+      if (this.closed) return
       if (this.pending && !this.closed) {
         if (isRequeued) {
           if (!('worker_status' in current)) {
@@ -1177,6 +1179,7 @@ export class CCRClient {
             params: { include_hearth: true },
             validateStatus: alwaysValidStatus,
             timeout: 30_000,
+            maxRedirects: 0,
           })
           if (response.status >= 200 && response.status < 300) {
             const data = response.data as WorkerStateResponse & {
@@ -1244,6 +1247,7 @@ export class CCRClient {
         },
         validateStatus: alwaysValidStatus,
         timeout,
+        maxRedirects: 0,
         ...(maxBodyLength !== undefined ? { maxBodyLength } : {}),
         ...(maxContentLength !== undefined ? { maxContentLength } : {}),
       }
@@ -1871,6 +1875,7 @@ export class CCRClient {
           },
           validateStatus: alwaysValidStatus,
           timeout: 30_000,
+          maxRedirects: 0,
         })
       } catch (error) {
         logForDebugging(

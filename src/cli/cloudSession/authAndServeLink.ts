@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { getOauthConfig } from 'src/constants/oauth.js'
 import { getOauthAccountInfo } from 'src/utils/auth.js'
+import { validateBridgeId } from 'src/utils/bridgeId.js'
 import { errorMessage } from 'src/utils/errors.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import {
@@ -81,16 +82,17 @@ export async function postSessionDeviceBind(
   attestation: DeviceBindAttestation,
   credentials?: SessionDeviceBindCredentials,
 ): Promise<SessionDeviceBindResult> {
-  const url = `${getOauthConfig().BASE_API_URL}/v1/code/sessions/${sessionId}/device`
-  const body = {
-    target_device_id: attestation.deviceUUID,
-    bind_attestation: {
-      kid: attestation.kid,
-      signature: attestation.signature,
-    },
-    bind_attestation_issued_at: attestation.issuedAt,
-  }
   try {
+    validateBridgeId(sessionId, 'sessionId')
+    const url = `${getOauthConfig().BASE_API_URL}/v1/code/sessions/${sessionId}/device`
+    const body = {
+      target_device_id: attestation.deviceUUID,
+      bind_attestation: {
+        kid: attestation.kid,
+        signature: attestation.signature,
+      },
+      bind_attestation_issued_at: attestation.issuedAt,
+    }
     const response = await axios.post(url, body, {
       headers: {
         'Content-Type': 'application/json',
@@ -99,6 +101,7 @@ export async function postSessionDeviceBind(
         }),
       },
       timeout: 10_000,
+      maxRedirects: 0,
       validateStatus: () => true,
     })
     if (response.status >= 200 && response.status < 300) {

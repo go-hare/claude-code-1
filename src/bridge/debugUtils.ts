@@ -9,12 +9,28 @@ import { jsonStringify } from '../utils/slowOperations.js'
 const DEBUG_MSG_LIMIT = 2000
 
 const SECRET_FIELD_NAMES = [
+  'CLAUDE_CODE_SESSION_ACCESS_TOKEN',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
   'session_ingress_token',
   'environment_secret',
   'access_token',
+  'refresh_token',
+  'api_key',
   'secret',
   'token',
 ]
+
+const FULL_REDACT_FIELDS = new Set([
+  'CLAUDE_CODE_SESSION_ACCESS_TOKEN',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'session_ingress_token',
+  'environment_secret',
+  'access_token',
+  'refresh_token',
+  'api_key',
+])
 
 const SECRET_PATTERN = new RegExp(
   `"(${SECRET_FIELD_NAMES.join('|')})"\\s*:\\s*"([^"]*)"`,
@@ -25,7 +41,7 @@ const REDACT_MIN_LENGTH = 16
 
 export function redactSecrets(s: string): string {
   return s.replace(SECRET_PATTERN, (_match, field: string, value: string) => {
-    if (value.length < REDACT_MIN_LENGTH) {
+    if (FULL_REDACT_FIELDS.has(field) || value.length < REDACT_MIN_LENGTH) {
       return `"${field}":"[REDACTED]"`
     }
     const redacted = `${value.slice(0, 8)}...${value.slice(-4)}`
@@ -33,9 +49,40 @@ export function redactSecrets(s: string): string {
   })
 }
 
-/** Truncate a string for debug logging, collapsing newlines. */
+/**
+ * Returns true iff `rawUrl` parses as a valid URL whose hostname is strictly
+ * a loopback address (`localhost`, `127.0.0.1`, `::1`, or `[::1]`).
+ */
+export function isLocalhostUrl(rawUrl: string): boolean {
+  try {
+    const { hostname } = new URL(rawUrl)
+    const lower = hostname.toLowerCase()
+    return (
+      lower === 'localhost' ||
+      lower === '127.0.0.1' ||
+      lower === '::1' ||
+      lower === '[::1]'
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Returns true when `rawUrl` uses plaintext `http:` for a non-localhost host.
+ */
+export function isInsecureNonLocalhostHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    return parsed.protocol === 'http:' && !isLocalhostUrl(rawUrl)
+  } catch {
+    return rawUrl.toLowerCase().startsWith('http://')
+  }
+}
+
+/** Truncate a string for debug logging, redacting secrets and collapsing newlines. */
 export function debugTruncate(s: string): string {
-  const flat = s.replace(/\n/g, '\\n')
+  const flat = redactSecrets(s).replace(/\n/g, '\\n')
   if (flat.length <= DEBUG_MSG_LIMIT) {
     return flat
   }

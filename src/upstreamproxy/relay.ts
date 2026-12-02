@@ -34,7 +34,6 @@ import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
 // WebSocket takes a proxy URL directly. Preloaded in startNodeRelay so
 // openTunnel stays synchronous and the CONNECT state machine doesn't race.
 type WSCtor = typeof import('ws').default
-let nodeWSCtor: WSCtor | undefined
 
 // Intersection of the surface openTunnel touches. Both undici's
 // globalThis.WebSocket and the ws package satisfy this via property-style
@@ -49,11 +48,28 @@ type WebSocketLike = Pick<
   | 'close'
   | 'readyState'
   | 'binaryType'
->
+> & {
+  OPEN?: number
+  _socket?: {
+    pause?: () => void
+    resume?: () => void
+  }
+}
+
+const WS_OPEN = 1
 
 // Envoy per-request buffer cap. Week-1 Datadog payloads won't hit this, but
 // design for it so git-push doesn't need a relay rewrite.
 const MAX_CHUNK_BYTES = 512 * 1024
+
+// Cap buffered client bytes before upstream WS opens (prevents pre-open OOM).
+export const MAX_PENDING_BYTES = 4 * 1024 * 1024
+
+// Cap buffered downstream bytes when TCP client stalls reading (prevents OOM).
+export const MAX_WRITE_BUF_BYTES = 8 * 1024 * 1024
+
+// Upstream WS handshake timeout so stalled upgrades cannot leak connections.
+export const DEFAULT_WS_CONNECT_TIMEOUT_MS = 30_000
 
 // Sidecar idle timeout is 50s; ping well inside that.
 const PING_INTERVAL_MS = 30_000
@@ -177,15 +193,24 @@ export function decodeChunk(buf: Uint8Array): Uint8Array | null {
   let len = 0
   let shift = 0
   let i = 1
+  let terminated = false
   while (i < buf.length) {
     const b = buf[i]!
-    len |= (b & 0x7f) << shift
+    if (shift === 28 && (b & 0x7f) > 0x0f) {
+      return null
+    }
+    // Use unsigned 32-bit arithmetic so shift === 28 cannot produce a negative int
+    len = (len + (b & 0x7f) * 2 ** shift) >>> 0
     i++
-    if ((b & 0x80) === 0) break
+    if ((b & 0x80) === 0) {
+      terminated = true
+      break
+    }
     shift += 7
     if (shift > 28) return null
   }
-  if (i + len > buf.length) return null
+  if (!terminated) return null
+  if (len > buf.length - i) return null
   return buf.subarray(i, i + len)
 }
 
@@ -284,7 +309,7 @@ function createHeadTimeoutSweeper(
   let young = new Map<ConnState, HeadTimeoutEntry>()
   let old = new Map<ConnState, HeadTimeoutEntry>()
   let timer: ReturnType<typeof setInterval> | null = null
-  const destroyTimers = new Set<ReturnType<typeof setTimeout>>()
+  const destroyTimers = new Map<ReturnType<typeof setTimeout>, () => void>()
 
   const cancelDestroy = (st: ConnState): void => {
     const dt = st.destroyTimer
@@ -305,6 +330,13 @@ function createHeadTimeoutSweeper(
     if (st.destroyTimer) {
       cancelDestroy(st)
     }
+    const destroySock = () => {
+      try {
+        sock.destroy?.()
+      } catch {
+        // ignore
+      }
+    }
     const dt = setTimeout(() => {
       if (destroyTimers.delete(dt)) {
         hostState.activeDestroyTimerCount = Math.max(
@@ -316,18 +348,14 @@ function createHeadTimeoutSweeper(
         st.destroyTimer = undefined
         st.cancelDestroy = undefined
       }
-      try {
-        sock.destroy?.()
-      } catch {
-        // ignore
-      }
+      destroySock()
     }, HEAD_TIMEOUT_DESTROY_GRACE_MS)
     if (typeof dt === 'object' && 'unref' in dt) {
       dt.unref()
     }
     st.destroyTimer = dt
     st.cancelDestroy = () => cancelDestroy(st)
-    destroyTimers.add(dt)
+    destroyTimers.set(dt, destroySock)
     hostState.activeDestroyTimerCount++
   }
 
@@ -394,14 +422,16 @@ function createHeadTimeoutSweeper(
         clearInterval(timer)
         timer = null
       }
-      for (const dt of destroyTimers) {
-        clearTimeout(dt)
-      }
+      const pendingDestroys = [...destroyTimers.entries()]
+      destroyTimers.clear()
       hostState.activeDestroyTimerCount = Math.max(
         0,
-        hostState.activeDestroyTimerCount - destroyTimers.size,
+        hostState.activeDestroyTimerCount - pendingDestroys.length,
       )
-      destroyTimers.clear()
+      for (const [dt, destroySock] of pendingDestroys) {
+        clearTimeout(dt)
+        destroySock()
+      }
     },
   }
 }
@@ -411,7 +441,9 @@ type ConnState = {
   ws?: WebSocketLike
   connectBuf: Buffer
   pinger?: ReturnType<typeof setInterval>
+  wsConnectTimer?: ReturnType<typeof setTimeout>
   pending: Buffer[]
+  pendingBytes: number
   wsOpen: boolean
   established: boolean
   connectRejected?: boolean
@@ -423,14 +455,16 @@ type ConnState = {
   counted: boolean
   /** Callback to remove from the head-timeout sweeper. */
   untrackHead?: () => void
-  /** Bounded hard-destroy fallback timer after half-close (408/503). */
+  /** Bounded hard-destroy fallback timer after half-close (408/503/400/405/status). */
   destroyTimer?: ReturnType<typeof setTimeout>
   /** Callback to cancel `destroyTimer` and remove it from the sweeper set. */
   cancelDestroy?: () => void
+  /** Schedule bounded hard-destroy after sock.end(). */
+  scheduleDestroy?: () => void
 }
 
 type ClientSocket = {
-  write: (data: Uint8Array | string) => void
+  write: (data: Uint8Array | string) => boolean
   end: () => void
   destroy?: () => void
 }
@@ -440,6 +474,7 @@ function newConnState(hostState: UpstreamProxyRelayHostState): ConnState {
     hostState,
     connectBuf: Buffer.alloc(0),
     pending: [],
+    pendingBytes: 0,
     wsOpen: false,
     established: false,
     closed: false,
@@ -458,12 +493,12 @@ function trackAcceptedConn(
   if (relayStats.clientConnections >= maxClientConnections) {
     relayStats.clientConnectionsRefused++
     st.awaitingHead = false
-    st.closed = true
     try {
       sock.write(buildTooManyConnectionsResponse(maxClientConnections))
     } catch {
       // ignore
     }
+    st.closed = true
     try {
       sock.end()
     } catch {
@@ -479,6 +514,7 @@ function trackAcceptedConn(
   }
   sweeper.track({ sock, st })
   st.untrackHead = () => sweeper.untrack(st)
+  st.scheduleDestroy = () => sweeper.scheduleDestroy(sock, st)
   return true
 }
 
@@ -493,6 +529,7 @@ export async function startUpstreamProxyRelay(opts: {
   token: string
   maxClientConnections?: number
   requestHeadTimeoutMs?: number
+  wsConnectTimeoutMs?: number
 }): Promise<UpstreamProxyRelay> {
   const hostState = getUpstreamProxyRelayHostState()
   const authHeader =
@@ -502,6 +539,8 @@ export async function startUpstreamProxyRelay(opts: {
     opts.maxClientConnections ?? DEFAULT_MAX_CLIENT_CONNECTIONS
   const requestHeadTimeoutMs =
     opts.requestHeadTimeoutMs ?? DEFAULT_REQUEST_HEAD_TIMEOUT_MS
+  const wsConnectTimeoutMs =
+    opts.wsConnectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS
   hostState.relayStats.maxClientConnections = maxClientConnections
   hostState.relayStats.requestHeadTimeoutMs = requestHeadTimeoutMs
 
@@ -513,6 +552,7 @@ export async function startUpstreamProxyRelay(opts: {
           wsAuthHeader,
           maxClientConnections,
           requestHeadTimeoutMs,
+          wsConnectTimeoutMs,
         )
       : await startNodeRelay(
           opts.wsUrl,
@@ -520,6 +560,7 @@ export async function startUpstreamProxyRelay(opts: {
           wsAuthHeader,
           maxClientConnections,
           requestHeadTimeoutMs,
+          wsConnectTimeoutMs,
         )
 
   logForDebugging(`[upstreamproxy] relay listening on 127.0.0.1:${relay.port}`)
@@ -532,10 +573,12 @@ function startBunRelay(
   wsAuthHeader: string,
   maxClientConnections = DEFAULT_MAX_CLIENT_CONNECTIONS,
   requestHeadTimeoutMs = DEFAULT_REQUEST_HEAD_TIMEOUT_MS,
+  wsConnectTimeoutMs = DEFAULT_WS_CONNECT_TIMEOUT_MS,
 ): UpstreamProxyRelay {
-  type BunState = ConnState & { writeBuf: Uint8Array[] }
+  type BunState = ConnState & { writeBuf: Uint8Array[]; writeBufBytes: number }
   const hostState = getUpstreamProxyRelayHostState()
   const sweeper = createHeadTimeoutSweeper(requestHeadTimeoutMs, hostState)
+  const activeStates = new Set<BunState>()
   hostState.relayStats.maxClientConnections = maxClientConnections
   hostState.relayStats.requestHeadTimeoutMs = requestHeadTimeoutMs
 
@@ -548,14 +591,30 @@ function startBunRelay(
     st: BunState,
   ): ClientSocket => ({
     write: payload => {
+      if (st.closed) return false
       const bytes =
         typeof payload === 'string' ? Buffer.from(payload, 'utf8') : payload
       if (st.writeBuf.length > 0) {
+        if (st.writeBufBytes + bytes.length > MAX_WRITE_BUF_BYTES) {
+          abortWriteOverflow(sock, st)
+          return false
+        }
         st.writeBuf.push(bytes)
-        return
+        st.writeBufBytes += bytes.length
+        return false
       }
       const n = sock.write(bytes)
-      if (n < bytes.length) st.writeBuf.push(bytes.subarray(n))
+      if (n < bytes.length) {
+        const rem = bytes.subarray(n)
+        if (st.writeBufBytes + rem.length > MAX_WRITE_BUF_BYTES) {
+          abortWriteOverflow(sock, st)
+          return false
+        }
+        st.writeBuf.push(rem)
+        st.writeBufBytes += rem.length
+        return false
+      }
+      return true
     },
     end: () => sock.end(),
     destroy: () => {
@@ -567,14 +626,43 @@ function startBunRelay(
     },
   })
 
+  const abortWriteOverflow = (
+    sock: { end: () => void; terminate?: () => void },
+    st: BunState,
+  ): void => {
+    recordRelayFailure(
+      'client_write_buffer_overflow',
+      st.connectTarget,
+      undefined,
+      st.hostState,
+    )
+    st.writeBuf = []
+    st.writeBufBytes = 0
+    cleanupConn(st)
+    try {
+      if (typeof sock.terminate === 'function') {
+        sock.terminate()
+      } else {
+        sock.end()
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   // eslint-disable-next-line custom-rules/require-bun-typeof-guard -- caller dispatches on typeof Bun
   const server = Bun.listen<BunState>({
     hostname: '127.0.0.1',
     port: 0,
     socket: {
       open(sock) {
-        const st: BunState = { ...newConnState(hostState), writeBuf: [] }
+        const st: BunState = {
+          ...newConnState(hostState),
+          writeBuf: [],
+          writeBufBytes: 0,
+        }
         sock.data = st
+        activeStates.add(st)
         trackAcceptedConn(
           makeAdapter(sock, st),
           st,
@@ -584,7 +672,7 @@ function startBunRelay(
       },
       data(sock, data) {
         const st = sock.data
-        if (st.closed) return
+        if (!st || st.closed) return
         handleData(
           makeAdapter(sock, st),
           st,
@@ -592,28 +680,43 @@ function startBunRelay(
           wsUrl,
           authHeader,
           wsAuthHeader,
+          undefined,
+          wsConnectTimeoutMs,
         )
       },
       drain(sock) {
         const st = sock.data
+        if (!st) return
         while (st.writeBuf.length > 0) {
           const chunk = st.writeBuf[0]!
           const n = sock.write(chunk)
           if (n < chunk.length) {
             st.writeBuf[0] = chunk.subarray(n)
+            st.writeBufBytes = Math.max(0, st.writeBufBytes - n)
             return
           }
           st.writeBuf.shift()
+          st.writeBufBytes = Math.max(0, st.writeBufBytes - chunk.length)
         }
       },
       close(sock) {
-        sweeper.cancelDestroy(sock.data)
-        cleanupConn(sock.data)
+        const st = sock.data
+        if (!st) return
+        activeStates.delete(st)
+        st.writeBuf = []
+        st.writeBufBytes = 0
+        sweeper.cancelDestroy(st)
+        cleanupConn(st)
       },
       error(sock, err) {
         logForDebugging(`[upstreamproxy] client socket error: ${err.message}`)
-        sweeper.cancelDestroy(sock.data)
-        cleanupConn(sock.data)
+        const st = sock.data
+        if (!st) return
+        activeStates.delete(st)
+        st.writeBuf = []
+        st.writeBufBytes = 0
+        sweeper.cancelDestroy(st)
+        cleanupConn(st)
       },
     },
   })
@@ -621,6 +724,12 @@ function startBunRelay(
   return {
     port: server.port,
     stop: () => {
+      for (const st of activeStates) {
+        st.writeBuf = []
+        st.writeBufBytes = 0
+        cleanupConn(st)
+      }
+      activeStates.clear()
       sweeper.stop()
       server.stop(true)
     },
@@ -635,10 +744,12 @@ export async function startNodeRelay(
   wsAuthHeader: string,
   maxClientConnections = DEFAULT_MAX_CLIENT_CONNECTIONS,
   requestHeadTimeoutMs = DEFAULT_REQUEST_HEAD_TIMEOUT_MS,
+  wsConnectTimeoutMs = DEFAULT_WS_CONNECT_TIMEOUT_MS,
 ): Promise<UpstreamProxyRelay> {
   const hostState = getUpstreamProxyRelayHostState()
-  nodeWSCtor = (await import('ws')).default
+  const wsCtor: WSCtor = (await import('ws')).default
   const states = new WeakMap<NodeSocket, ConnState>()
+  const activeSockets = new Set<NodeSocket>()
   const sweeper = createHeadTimeoutSweeper(requestHeadTimeoutMs, hostState)
   hostState.relayStats.maxClientConnections = maxClientConnections
   hostState.relayStats.requestHeadTimeoutMs = requestHeadTimeoutMs
@@ -646,20 +757,46 @@ export async function startNodeRelay(
   const server = createServer(sock => {
     const st = newConnState(hostState)
     states.set(sock, st)
+    activeSockets.add(sock)
     const adapter: ClientSocket = {
       write: payload => {
-        sock.write(typeof payload === 'string' ? payload : Buffer.from(payload))
+        if (st.closed || sock.destroyed) return false
+        const buf = typeof payload === 'string' ? payload : Buffer.from(payload)
+        const nextLen =
+          sock.writableLength +
+          (typeof buf === 'string' ? Buffer.byteLength(buf) : buf.length)
+        if (nextLen > MAX_WRITE_BUF_BYTES) {
+          recordRelayFailure(
+            'client_write_buffer_overflow',
+            st.connectTarget,
+            undefined,
+            st.hostState,
+          )
+          cleanupConn(st)
+          sock.destroy()
+          return false
+        }
+        const ok = sock.write(buf)
+        if (!ok) {
+          st.ws?._socket?.pause?.()
+        }
+        return ok
       },
       end: () => sock.end(),
       destroy: () => sock.destroy(),
     }
+    sock.on('drain', () => {
+      st.ws?._socket?.resume?.()
+    })
     sock.on('close', () => {
+      activeSockets.delete(sock)
       const s = states.get(sock)
       if (s) sweeper.cancelDestroy(s)
       cleanupConn(s)
     })
     sock.on('error', err => {
       logForDebugging(`[upstreamproxy] client socket error: ${err.message}`)
+      activeSockets.delete(sock)
       const s = states.get(sock)
       if (s) sweeper.cancelDestroy(s)
       cleanupConn(s)
@@ -669,13 +806,29 @@ export async function startNodeRelay(
     }
     sock.on('data', (data: Buffer) => {
       if (st.closed) return
-      handleData(adapter, st, data, wsUrl, authHeader, wsAuthHeader)
+      handleData(
+        adapter,
+        st,
+        data,
+        wsUrl,
+        authHeader,
+        wsAuthHeader,
+        wsCtor,
+        wsConnectTimeoutMs,
+      )
     })
   })
 
   return new Promise((resolve, reject) => {
-    server.once('error', reject)
+    const onStartupError = (err: Error) => {
+      reject(err)
+    }
+    server.once('error', onStartupError)
     server.listen(0, '127.0.0.1', () => {
+      server.off('error', onStartupError)
+      server.on('error', err => {
+        logForDebugging(`[upstreamproxy] relay server error: ${err.message}`)
+      })
       const addr = server.address()
       if (addr === null || typeof addr === 'string') {
         reject(new Error('upstreamproxy: server has no TCP address'))
@@ -685,11 +838,135 @@ export async function startNodeRelay(
         port: addr.port,
         stop: () => {
           sweeper.stop()
+          for (const sock of activeSockets) {
+            const s = states.get(sock)
+            cleanupConn(s)
+            try {
+              sock.destroy()
+            } catch {
+              // ignore
+            }
+          }
+          activeSockets.clear()
           server.close()
         },
       })
     })
   })
+}
+
+/**
+ * Parse and validate an HTTP CONNECT authority (`host:port`).
+ * Returns `{ host, port }` when syntactically valid, or `null` otherwise.
+ */
+export function parseConnectTarget(
+  target: string,
+): { host: string; port: number } | null {
+  if (!target || /[\s\r\n\0]/.test(target)) return null
+  let host: string
+  let portStr: string
+  if (target.startsWith('[')) {
+    const close = target.indexOf(']:')
+    if (close === -1) return null
+    host = target.slice(1, close)
+    portStr = target.slice(close + 2)
+    if (!host || !/^[0-9a-fA-F:]+$/.test(host) || !host.includes(':')) {
+      return null
+    }
+  } else {
+    const colon = target.lastIndexOf(':')
+    if (colon <= 0 || target.indexOf(':') !== colon) return null
+    host = target.slice(0, colon)
+    portStr = target.slice(colon + 1)
+    if (
+      host.length > 253 ||
+      !/^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/.test(host) ||
+      host.includes('..')
+    ) {
+      return null
+    }
+  }
+  if (!/^[1-9]\d{0,4}$/.test(portStr)) return null
+  const port = Number(portStr)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { host, port }
+}
+
+/**
+ * Defense-in-depth client-side blocklist for loopback and cloud metadata hosts
+ * on CONNECT targets.
+ */
+export function isBlockedConnectHost(host: string): boolean {
+  const lower = host.toLowerCase()
+  if (
+    lower === 'localhost' ||
+    lower.endsWith('.localhost') ||
+    lower === 'metadata.google.internal' ||
+    lower === 'metadata.goog' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower === '::' ||
+    lower === 'fd00:ec2::254'
+  ) {
+    return true
+  }
+  if (
+    lower.startsWith('127.') ||
+    lower.startsWith('169.254.') ||
+    lower.startsWith('::ffff:127.') ||
+    lower.startsWith('::ffff:169.254.') ||
+    lower.startsWith('fe80:')
+  ) {
+    return true
+  }
+  return false
+}
+
+function closeClientResponse(
+  sock: ClientSocket,
+  st: ConnState,
+  response: string,
+): void {
+  st.connectBuf = Buffer.alloc(0)
+  st.awaitingHead = false
+  st.untrackHead?.()
+  try {
+    sock.write(response)
+  } catch {
+    // ignore
+  }
+  try {
+    sock.end()
+  } catch {
+    // ignore
+  }
+  const schedule = st.scheduleDestroy
+  cleanupConn(st)
+  schedule?.()
+}
+
+function enqueuePending(
+  sock: ClientSocket,
+  st: ConnState,
+  chunk: Buffer,
+): boolean {
+  if (st.pendingBytes + chunk.length > MAX_PENDING_BYTES) {
+    recordRelayFailure(
+      'pending_buffer_overflow',
+      st.connectTarget,
+      undefined,
+      st.hostState,
+    )
+    closeClientResponse(
+      sock,
+      st,
+      'HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n',
+    )
+    return false
+  }
+  st.pending.push(Buffer.from(chunk))
+  st.pendingBytes += chunk.length
+  return true
 }
 
 /**
@@ -703,64 +980,127 @@ function handleData(
   wsUrl: string,
   authHeader: string,
   wsAuthHeader: string,
+  wsCtor: WSCtor | undefined,
+  wsConnectTimeoutMs: number,
 ): void {
   // Phase 1: accumulate until we've seen the full CONNECT request
   // (terminated by CRLF CRLF). curl/gh send this in one packet, but
   // don't assume that.
   if (!st.ws) {
+    if (st.connectBuf.length + data.length > 8192) {
+      closeClientResponse(
+        sock,
+        st,
+        'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n',
+      )
+      return
+    }
     st.connectBuf = Buffer.concat([st.connectBuf, data])
     const headerEnd = st.connectBuf.indexOf('\r\n\r\n')
     if (headerEnd === -1) {
-      // Guard against a client that never sends CRLFCRLF.
-      if (st.connectBuf.length > 8192) {
-        sock.write('HTTP/1.1 400 Bad Request\r\n\r\n')
-        sock.end()
-      }
       return
     }
     const reqHead = st.connectBuf.subarray(0, headerEnd).toString('utf8')
     st.awaitingHead = false
     st.untrackHead?.()
-    const firstLine = reqHead.split('\r\n')[0] ?? ''
+    const headLines = reqHead.split('\r\n')
+    if (headLines.some(line => line.includes('\r') || line.includes('\n'))) {
+      closeClientResponse(
+        sock,
+        st,
+        'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n',
+      )
+      return
+    }
+    const firstLine = headLines[0] ?? ''
     // densable 2.1.251 #48: GET /__agentproxy/status → recentRelayFailures.
     if (
-      /^GET\s+\/__agentproxy\/status(\?\S*)?\s+HTTP\/1\.[01]$/i.test(firstLine)
+      /^GET[ \t]+\/__agentproxy\/status(\?[^\s\r\n]*)?[ \t]+HTTP\/1\.[01]$/i.test(
+        firstLine,
+      )
     ) {
       const body = buildAgentProxyStatusBody(undefined, st.hostState)
-      sock.write(
+      closeClientResponse(
+        sock,
+        st,
         'HTTP/1.1 200 OK\r\n' +
           'Content-Type: application/json; charset=utf-8\r\n' +
           `Content-Length: ${Buffer.byteLength(body)}\r\n` +
           'Connection: close\r\n\r\n' +
           body,
       )
-      sock.end()
       return
     }
-    const m = firstLine.match(/^CONNECT\s+(\S+)\s+HTTP\/1\.[01]$/i)
+    const m = firstLine.match(
+      /^CONNECT[ \t]+([^\s\r\n]+)[ \t]+(HTTP\/1\.[01])$/i,
+    )
     if (!m) {
-      sock.write('HTTP/1.1 405 Method Not Allowed\r\n\r\n')
-      sock.end()
+      closeClientResponse(
+        sock,
+        st,
+        'HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n',
+      )
       return
     }
-    st.connectTarget = m[1]
+    const target = m[1]!
+    const parsedTarget = parseConnectTarget(target)
+    if (!parsedTarget) {
+      closeClientResponse(
+        sock,
+        st,
+        'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n',
+      )
+      return
+    }
+    if (isBlockedConnectHost(parsedTarget.host)) {
+      recordRelayFailure(
+        'connect_target_blocked',
+        target,
+        'connect_rejected',
+        st.hostState,
+      )
+      closeClientResponse(
+        sock,
+        st,
+        'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n',
+      )
+      return
+    }
+    const sanitizedConnectLine = `CONNECT ${target} ${m[2]!.toUpperCase()}`
+    st.connectTarget = target
     // Stash any bytes that arrived after the CONNECT header so
     // openTunnel can flush them once the WS is open.
     const trailing = st.connectBuf.subarray(headerEnd + 4)
-    if (trailing.length > 0) {
-      st.pending.push(Buffer.from(trailing))
-    }
     st.connectBuf = Buffer.alloc(0)
-    openTunnel(sock, st, firstLine, wsUrl, authHeader, wsAuthHeader)
+    if (trailing.length > 0 && !enqueuePending(sock, st, trailing)) {
+      return
+    }
+    openTunnel(
+      sock,
+      st,
+      sanitizedConnectLine,
+      wsUrl,
+      authHeader,
+      wsAuthHeader,
+      wsCtor,
+      wsConnectTimeoutMs,
+    )
     return
   }
   // Phase 2: WS exists. If it isn't OPEN yet, buffer; ws.onopen will
   // flush. Once open, pump client bytes to WS in chunks.
   if (!st.wsOpen) {
-    st.pending.push(Buffer.from(data))
+    enqueuePending(sock, st, data)
     return
   }
   forwardToWs(st.ws, data)
+}
+
+function clearWsConnectTimer(st: ConnState): void {
+  if (st.wsConnectTimer) {
+    clearTimeout(st.wsConnectTimer)
+    st.wsConnectTimer = undefined
+  }
 }
 
 function openTunnel(
@@ -770,6 +1110,8 @@ function openTunnel(
   wsUrl: string,
   authHeader: string,
   wsAuthHeader: string,
+  wsCtor: WSCtor | undefined,
+  wsConnectTimeoutMs: number,
 ): void {
   // core/websocket/stream.go picks JSON vs binary-proto from the upgrade
   // request's Content-Type header (defaults to JSON). Without application/proto
@@ -780,8 +1122,8 @@ function openTunnel(
     Authorization: wsAuthHeader,
   }
   let ws: WebSocketLike
-  if (nodeWSCtor) {
-    ws = new nodeWSCtor(wsUrl, {
+  if (wsCtor) {
+    ws = new wsCtor(wsUrl, {
       headers,
       agent: getWebSocketProxyAgent(wsUrl),
       ...getWebSocketTLSOptions(),
@@ -797,7 +1139,38 @@ function openTunnel(
   ws.binaryType = 'arraybuffer'
   st.ws = ws
 
+  if (wsConnectTimeoutMs > 0) {
+    const ct = setTimeout(() => {
+      st.wsConnectTimer = undefined
+      if (st.closed || st.wsOpen) return
+      recordRelayFailure(
+        'ws_connect_timeout',
+        st.connectTarget,
+        'connect_unreachable',
+        st.hostState,
+      )
+      closeClientResponse(
+        sock,
+        st,
+        'HTTP/1.1 504 Gateway Timeout\r\nConnection: close\r\n\r\n',
+      )
+    }, wsConnectTimeoutMs)
+    if (typeof ct === 'object' && 'unref' in ct) {
+      ct.unref()
+    }
+    st.wsConnectTimer = ct
+  }
+
   ws.onopen = () => {
+    clearWsConnectTimer(st)
+    if (st.closed) {
+      try {
+        ws.close()
+      } catch {
+        // already closing
+      }
+      return
+    }
     // First chunk carries the CONNECT line plus Proxy-Authorization so the
     // server can auth the tunnel and know the target host:port. Server
     // responds with its own "HTTP/1.1 200" over the tunnel; we just pipe it.
@@ -816,12 +1189,17 @@ function openTunnel(
       forwardToWs(ws, buf)
     }
     st.pending = []
+    st.pendingBytes = 0
     // Not all WS implementations expose ping(); empty chunk works as an
     // application-level keepalive the server can ignore.
     st.pinger = setInterval(sendKeepalive, PING_INTERVAL_MS, ws)
+    if (typeof st.pinger === 'object' && 'unref' in st.pinger) {
+      st.pinger.unref()
+    }
   }
 
   ws.onmessage = ev => {
+    if (st.closed) return
     const raw =
       ev.data instanceof ArrayBuffer
         ? new Uint8Array(ev.data)
@@ -855,6 +1233,7 @@ function openTunnel(
   }
 
   ws.onerror = ev => {
+    clearWsConnectTimer(st)
     const msg = 'message' in ev ? String(ev.message) : 'websocket error'
     logForDebugging(`[upstreamproxy] ws error: ${msg}`)
     // densable #48: mid-tunnel drop → bare reset at tool; status names host/reason.
@@ -862,15 +1241,18 @@ function openTunnel(
       recordRelayFailure(msg, st.connectTarget, undefined, st.hostState)
     }
     if (st.closed) return
-    st.closed = true
     if (!st.established) {
       sock.write('HTTP/1.1 502 Bad Gateway\r\n\r\n')
     }
+    st.closed = true
     sock.end()
+    const schedule = st.scheduleDestroy
     cleanupConn(st)
+    schedule?.()
   }
 
   ws.onclose = () => {
+    clearWsConnectTimer(st)
     if (st.closed) return
     st.closed = true
     if (st.established && !st.connectRejected) {
@@ -882,12 +1264,14 @@ function openTunnel(
       )
     }
     sock.end()
+    const schedule = st.scheduleDestroy
     cleanupConn(st)
+    schedule?.()
   }
 }
 
 function sendKeepalive(ws: WebSocketLike): void {
-  if (ws.readyState === WebSocket.OPEN) {
+  if (ws.readyState === (ws.OPEN ?? WS_OPEN)) {
     ws.send(
       encodeChunk(new Uint8Array(0)) as unknown as Parameters<
         WebSocketLike['send']
@@ -897,7 +1281,7 @@ function sendKeepalive(ws: WebSocketLike): void {
 }
 
 function forwardToWs(ws: WebSocketLike, data: Buffer): void {
-  if (ws.readyState !== WebSocket.OPEN) return
+  if (ws.readyState !== (ws.OPEN ?? WS_OPEN)) return
   for (let off = 0; off < data.length; off += MAX_CHUNK_BYTES) {
     const slice = new Uint8Array(data.subarray(off, off + MAX_CHUNK_BYTES))
     ws.send(
@@ -908,7 +1292,13 @@ function forwardToWs(ws: WebSocketLike, data: Buffer): void {
 
 function cleanupConn(st: ConnState | undefined): void {
   if (!st) return
-  if (st.pinger) clearInterval(st.pinger)
+  if (st.pinger) {
+    clearInterval(st.pinger)
+    st.pinger = undefined
+  }
+  clearWsConnectTimer(st)
+  st.pending = []
+  st.pendingBytes = 0
   st.awaitingHead = false
   st.untrackHead?.()
   st.cancelDestroy?.()
@@ -924,7 +1314,7 @@ function cleanupConn(st: ConnState | undefined): void {
   // #48 "connection reset". Server/WS abort still records in onerror/onclose
   // before calling cleanupConn.
   st.closed = true
-  if (st.ws && st.ws.readyState <= WebSocket.OPEN) {
+  if (st.ws && st.ws.readyState <= (st.ws.OPEN ?? WS_OPEN)) {
     try {
       st.ws.close()
     } catch {

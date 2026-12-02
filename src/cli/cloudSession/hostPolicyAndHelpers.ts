@@ -63,6 +63,8 @@ export type HeadlessCloudOpenerResult =
       kind: 'opened'
       sessionId: string
       bound?: boolean
+      mcpConsentRefusedUnsaved?: boolean
+      dispose?: () => Promise<void> | void
       notices?: HeadlessCloudNotice[]
       openingRequests?: Array<{
         request: { subtype: 'set_permission_mode'; mode: PermissionMode }

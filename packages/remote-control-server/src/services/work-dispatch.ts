@@ -3,17 +3,39 @@ import {
   storeCreateWorkItem,
   storeGetWorkItem,
   storeGetPendingWorkItem,
+  storeHasActiveWorkItemForSession,
   storeUpdateWorkItem,
   storeListSessionsByEnvironment,
   storeGetEnvironment,
 } from '../store'
 import { config } from '../config'
 import { getBaseUrl } from '../config'
-import { generateWorkerJwt } from '../auth/jwt'
+import { generateWorkerJwt, hasJwtSigningKey } from '../auth/jwt'
 import type { WorkResponse } from '../types/api'
+
+export type WorkDispatchErrorCode =
+  | 'env_not_found'
+  | 'env_inactive'
+  | 'missing_api_key'
+
+export class WorkDispatchError extends Error {
+  readonly code: WorkDispatchErrorCode
+
+  constructor(code: WorkDispatchErrorCode, message: string) {
+    super(message)
+    this.name = 'WorkDispatchError'
+    this.code = code
+  }
+}
 
 /** Encode work secret as base64url JSON with a session-scoped worker JWT */
 function encodeWorkSecret(sessionId: string): string {
+  if (!hasJwtSigningKey()) {
+    throw new WorkDispatchError(
+      'missing_api_key',
+      'No API key configured (RCS_API_KEYS) for worker JWT signing',
+    )
+  }
   const token = generateWorkerJwt(sessionId, config.jwtExpiresIn)
   const payload = {
     version: 1,
@@ -33,10 +55,14 @@ export async function createWorkItem(
   // Validate environment exists and is active
   const env = storeGetEnvironment(environmentId)
   if (!env) {
-    throw new Error(`Environment ${environmentId} not found`)
+    throw new WorkDispatchError(
+      'env_not_found',
+      `Environment ${environmentId} not found`,
+    )
   }
   if (env.status !== 'active') {
-    throw new Error(
+    throw new WorkDispatchError(
+      'env_inactive',
       `Environment ${environmentId} is not active (status: ${env.status})`,
     )
   }
@@ -111,7 +137,10 @@ export function heartbeatWork(workId: string): {
 /** Reconnect: re-queue sessions associated with an environment */
 export function reconnectWorkForEnvironment(envId: string) {
   const activeSessions = storeListSessionsByEnvironment(envId).filter(
-    s => s.status === 'idle',
+    s =>
+      s.status === 'idle' &&
+      s.source !== 'acp' &&
+      !storeHasActiveWorkItemForSession(envId, s.id),
   )
   const promises = activeSessions.map(s => createWorkItem(envId, s.id))
   return Promise.all(promises)

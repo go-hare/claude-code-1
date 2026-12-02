@@ -13,6 +13,7 @@ import { getErrnoCode } from '../errors.js'
 import { logForDebugging } from '../debug.js'
 import { getPlatform } from '../platform.js'
 import { isSeedCredentialPath } from './seedCredentialPath.js'
+import { seedGitReadOnlyNoFollowFlags } from './seedGitEnvSnapshot.js'
 import type { SeedGitLayout } from './seedGitLayout.js'
 import {
   classifySeedListing,
@@ -88,7 +89,7 @@ async function readInfoAttributes(commonDir: string): Promise<AttrSnapshot> {
     if (getPlatform() === 'windows' && !(await lstat(path)).isFile()) {
       return { kind: 'unreadable', bytes: null }
     }
-    const handle = await open(path, 'r')
+    const handle = await open(path, seedGitReadOnlyNoFollowFlags())
     try {
       const st = await handle.stat()
       if (!st.isFile() || st.size > ATTR_MAX) {

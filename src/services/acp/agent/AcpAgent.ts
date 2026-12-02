@@ -49,6 +49,8 @@ import { listSessionsImpl } from '../../../utils/listSessionsImpl.js'
 import {
   resolveSessionFilePath,
   canonicalizePath,
+  isResolvedSessionFileContained,
+  validateUuid,
 } from '../../../utils/sessionStoragePortable.js'
 import { getOriginalCwd } from '../../../bootstrap/state.js'
 import { runWithSession } from '../../../utils/sessionRoot.js'
@@ -296,6 +298,9 @@ export class AcpAgent implements Agent {
   async unstable_deleteSession(params: {
     sessionId: string
   }): Promise<Record<string, never>> {
+    if (!validateUuid(params.sessionId)) {
+      throw new Error('Invalid sessionId')
+    }
     const active = this.sessions.get(params.sessionId)
     // Tear down in-memory session first if present so any running prompt is
     // cancelled and buffered writes flush before unlinking the transcript.
@@ -313,12 +318,22 @@ export class AcpAgent implements Agent {
         )
       : await resolveSessionFilePath(params.sessionId)
     if (resolved) {
-      try {
-        await unlink(resolved.filePath)
-      } catch (err) {
-        // ENOENT is fine — file was concurrently removed. Any other error
-        // (EACCES, EISDIR, ...) we propagate.
-        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+      const contained = active
+        ? await runWithSession(active.hostSession, () =>
+            isResolvedSessionFileContained(resolved.filePath, params.sessionId),
+          )
+        : await isResolvedSessionFileContained(
+            resolved.filePath,
+            params.sessionId,
+          )
+      if (contained) {
+        try {
+          await unlink(resolved.filePath)
+        } catch (err) {
+          // ENOENT is fine — file was concurrently removed. Any other error
+          // (EACCES, EISDIR, ...) we propagate.
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err
+        }
       }
     }
     return {}
@@ -336,6 +351,9 @@ export class AcpAgent implements Agent {
       const sessionId = params.sessionId
       if (typeof sessionId !== 'string' || sessionId.length === 0) {
         throw new Error('session/delete requires a non-empty sessionId')
+      }
+      if (!validateUuid(sessionId)) {
+        throw new Error('session/delete received an invalid sessionId')
       }
       return this.unstable_deleteSession({ sessionId })
     }

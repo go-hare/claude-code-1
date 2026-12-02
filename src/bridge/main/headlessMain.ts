@@ -71,12 +71,9 @@ export async function runBridgeHeadlessImpl(
   }
 
   const { getBridgeBaseUrl } = await import('../bridgeConfig.js')
+  const { isInsecureNonLocalhostHttpUrl } = await import('../debugUtils.js')
   const baseUrl = getBridgeBaseUrl()
-  if (
-    baseUrl.startsWith('http://') &&
-    !baseUrl.includes('localhost') &&
-    !baseUrl.includes('127.0.0.1')
-  ) {
+  if (isInsecureNonLocalhostHttpUrl(baseUrl)) {
     throw new BridgeHeadlessPermanentError(
       'Remote Control base URL uses HTTP. Only HTTPS or localhost HTTP is allowed.',
     )

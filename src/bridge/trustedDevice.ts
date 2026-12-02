@@ -101,9 +101,7 @@ export function isProactiveEnrollmentDisabled(): boolean {
 export async function readStoredTrustedDeviceToken(): Promise<
   string | undefined
 > {
-  const envToken = process.env.CLAUDE_TRUSTED_DEVICE_TOKEN
-  if (envToken) return envToken
-  return getSecureStorage().read()?.trustedDeviceToken
+  return readStoredToken()
 }
 
 /**
@@ -285,7 +283,7 @@ export async function enrollTrustedDevice(opts?: {
       )
       return
     }
-    if (isProactiveEnrollmentDisabled()) {
+    if (trigger !== 'server_denied' && isProactiveEnrollmentDisabled()) {
       logForDebugging(
         `[trusted-device] Proactive enrollment disabled via ${DISABLE_PROACTIVE_ENROLLMENT}, skipping`,
       )
@@ -359,6 +357,7 @@ export async function enrollTrustedDevice(opts?: {
             'Content-Type': 'application/json',
           },
           timeout: 10_000,
+          maxRedirects: 0,
           validateStatus: s => s < 500,
         },
       )
