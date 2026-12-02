@@ -6,6 +6,7 @@
  * so host-realm objects, Errors, Promises, Arrays, and functions NEVER leak
  * across the VM boundary.
  */
+import { types as utilTypes } from 'node:util'
 import { REPL_UNAWAITED_PROMISE_ERROR } from '../constants.js'
 import { formatThrownValueSafe } from './boundedFormatting.js'
 import type {
@@ -48,14 +49,12 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
   const _ReflectApply = Reflect.apply;
   const _defineProperty = _Object.defineProperty;
   const _create = _Object.create;
-  const _getPrototypeOf = _Object.getPrototypeOf;
   const _getOwnPropertyDescriptor = _Object.getOwnPropertyDescriptor;
   const _getOwnPropertyNames = _Object.getOwnPropertyNames;
   const _mapSet = _Map.prototype.set;
   const _setAdd = _Set.prototype.add;
   const _promiseThen = _Promise.prototype.then;
   const _stringSplit = _String.prototype.split;
-  const _stringSlice = _String.prototype.slice;
   const _objProto = _Object.prototype;
   const _arrProto = _Array.prototype;
   const _SymbolSpecies = Symbol.species;
@@ -190,33 +189,6 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
       }
     }
     return err;
-  };
-
-  const clipText = (text) =>
-    text.length > 65536 ? _ReflectApply(_stringSlice, text, makeArgs2(0, 65536)) : text;
-
-  // Read string data property walking up to 4 prototype hops without ever
-  // invoking user-defined accessor getters.
-  const readDataStringProp = (obj, key) => {
-    let cur = obj;
-    for (let hop = 0; hop < 4 && cur !== null && cur !== undefined; hop++) {
-      let desc;
-      try {
-        desc = _getOwnPropertyDescriptor(cur, key);
-      } catch {
-        return undefined;
-      }
-      if (desc !== undefined) {
-        if ('get' in desc || 'set' in desc) return undefined;
-        return typeof desc.value === 'string' ? clipText(desc.value) : undefined;
-      }
-      try {
-        cur = _getPrototypeOf(cur);
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
   };
 
   const newObj = () => _create(_objProto);
@@ -396,9 +368,12 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
     return fn;
   };
 
-  // Security (P0-5): Settle any VM return value / Promise / custom thenable
+  // Security (P0-5 / R1-H1): Settle any VM return value / Promise / custom thenable
   // completely inside the VM realm so host resolve/reject callbacks are NEVER
   // passed to user-overridden Promise.prototype.then or custom thenables.
+  // Never inspect rejected objects inside the VM (where util.types.isProxy is
+  // unavailable): hand the raw rejected value straight to host \`onErr\`, which
+  // guards every hop with \`util.types.isProxy\` and \`util.types.isNativeError\`.
   const settleResult = (val, onOk, onErr) => {
     const settled = new _Promise((vmResolve) => {
       vmResolve(val);
@@ -421,42 +396,8 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
           }
         },
         (e) => {
-          let hasExtracted = false;
-          let msg = '';
-          let name = '';
-          let stack = '';
-          if (e === null || e === undefined) {
-            hasExtracted = true;
-            msg = e === null ? 'null' : 'undefined';
-          } else {
-            const t = typeof e;
-            if (
-              t === 'string' ||
-              t === 'number' ||
-              t === 'boolean' ||
-              t === 'bigint' ||
-              t === 'symbol'
-            ) {
-              hasExtracted = true;
-              try {
-                msg = clipText(_String(e));
-              } catch {
-                msg = '<unprintable thrown value>';
-              }
-            } else if (t === 'object') {
-              const dataMsg = readDataStringProp(e, 'message');
-              const dataName = readDataStringProp(e, 'name');
-              const dataStack = readDataStringProp(e, 'stack');
-              if (dataMsg !== undefined || dataName !== undefined) {
-                hasExtracted = true;
-                msg = dataMsg ?? '';
-                name = dataName && dataName.length > 0 ? dataName : 'Error';
-                stack = dataStack ?? '';
-              }
-            }
-          }
           try {
-            onErr(hasExtracted, msg, name, stack, hasExtracted ? undefined : e);
+            onErr(e);
           } catch {
             // Never unwind host error into VM microtask
           }
@@ -465,9 +406,11 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
     );
   };
 
-  // Security (P0-4 / M2): Private lexical invocation stack for compiled script
-  // factories and timer callbacks (zero properties on globalThis/sandbox).
-  const _pendingCalls = new _Array();
+  // Security (P0-4 / M2 / R1-C1): Private lexical invocation stack backed by a
+  // null-prototype object so Array.prototype / Object.prototype accessors can
+  // NEVER intercept pending frames, factory arguments, or callbacks.
+  const _pendingCalls = _create(null);
+  let _pendingDepth = 0;
   const makeArgsFrom = (rawArgs) => {
     const args = _create(null);
     const len = rawArgs && typeof rawArgs.length === 'number' ? rawArgs.length : 0;
@@ -481,25 +424,29 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
     const frame = _create(null);
     frame.fn = fn;
     frame.args = makeArgs2(arg0, arg1);
-    const depth = _pendingCalls.length + 1;
-    _pendingCalls[depth - 1] = frame;
-    return depth;
+    const idx = _pendingDepth;
+    _pendingCalls[idx] = frame;
+    _pendingDepth = idx + 1;
+    return _pendingDepth;
   };
   const armCallbackInvoke = (fn, rawArgs) => {
     const frame = _create(null);
     frame.fn = fn;
     frame.args = makeArgsFrom(rawArgs);
-    const depth = _pendingCalls.length + 1;
-    _pendingCalls[depth - 1] = frame;
-    return depth;
+    const idx = _pendingDepth;
+    _pendingCalls[idx] = frame;
+    _pendingDepth = idx + 1;
+    return _pendingDepth;
   };
   const disarmFactoryInvoke = (expectedDepth) => {
     if (typeof expectedDepth === 'number' && expectedDepth >= 1) {
-      if (_pendingCalls.length >= expectedDepth) {
-        _pendingCalls.length = expectedDepth - 1;
+      while (_pendingDepth >= expectedDepth) {
+        _pendingDepth -= 1;
+        delete _pendingCalls[_pendingDepth];
       }
-    } else if (_pendingCalls.length > 0) {
-      _pendingCalls.length -= 1;
+    } else if (_pendingDepth > 0) {
+      _pendingDepth -= 1;
+      delete _pendingCalls[_pendingDepth];
     }
   };
 
@@ -534,9 +481,11 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
       _initBridge = null;
       return b;
     }
-    if (_pendingCalls.length === 0) return undefined;
-    const frame = _pendingCalls[_pendingCalls.length - 1];
-    _pendingCalls.length -= 1;
+    if (_pendingDepth === 0) return undefined;
+    const idx = _pendingDepth - 1;
+    const frame = _pendingCalls[idx];
+    delete _pendingCalls[idx];
+    _pendingDepth = idx;
     if (!frame || typeof frame.fn !== 'function') return undefined;
     return _ReflectApply(frame.fn, undefined, frame.args);
   };
@@ -592,14 +541,72 @@ type RawBridgeExtras = {
   settleResult?: (
     val: unknown,
     onOk: (v: unknown) => void,
-    onErr: (
-      hasExtracted: boolean,
-      msg: string,
-      name: string,
-      stack: string,
-      rawErr: unknown,
-    ) => void,
+    onErr: (rawErr: unknown) => void,
   ) => void
+}
+
+const MAX_VM_ERR_TEXT_CHARS = 65_536
+
+function clipVmErrText(text: string): string {
+  return text.length > MAX_VM_ERR_TEXT_CHARS
+    ? text.slice(0, MAX_VM_ERR_TEXT_CHARS)
+    : text
+}
+
+function readSafeVmErrorProp(obj: object, key: string): string | undefined {
+  let cur: object | null = obj
+  for (let hop = 0; hop < 4 && cur !== null; hop++) {
+    if (utilTypes.isProxy(cur)) return undefined
+    let desc: PropertyDescriptor | undefined
+    try {
+      desc = Object.getOwnPropertyDescriptor(cur, key)
+    } catch {
+      return undefined
+    }
+    if (desc !== undefined) {
+      if ('get' in desc || 'set' in desc) return undefined
+      return typeof desc.value === 'string'
+        ? clipVmErrText(desc.value)
+        : undefined
+    }
+    try {
+      cur = Object.getPrototypeOf(cur)
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+function extractSettledVmError(rawErr: unknown): unknown {
+  if (rawErr === null) return 'null'
+  if (rawErr === undefined) return 'undefined'
+  if (typeof rawErr === 'string') return clipVmErrText(rawErr)
+  const t = typeof rawErr
+  if (t === 'number' || t === 'boolean' || t === 'bigint') {
+    return clipVmErrText(String(rawErr))
+  }
+  if (t === 'symbol') {
+    try {
+      return clipVmErrText(Symbol.prototype.toString.call(rawErr))
+    } catch {
+      return '<unprintable thrown value>'
+    }
+  }
+  if (t === 'object') {
+    const obj = rawErr as object
+    if (utilTypes.isProxy(obj)) {
+      return '[Proxy]'
+    }
+    const dataMsg = readSafeVmErrorProp(obj, 'message')
+    const dataName = readSafeVmErrorProp(obj, 'name')
+    const dataStack = readSafeVmErrorProp(obj, 'stack')
+    if (dataMsg !== undefined || dataName !== undefined) {
+      const name = dataName && dataName.length > 0 ? dataName : 'Error'
+      return reconstructHostErrorFromVm(dataMsg ?? '', name, dataStack ?? '')
+    }
+  }
+  return formatThrownValueSafe(rawErr)
 }
 
 const rawBridgeExtrasByBridge = new WeakMap<RealmBridge, RawBridgeExtras>()
@@ -692,22 +699,11 @@ export function settleVmResult(
         val => {
           finish({ ok: true, value: val })
         },
-        (hasExtracted, msg, name, stack, rawErr) => {
-          if (hasExtracted) {
-            if (name.length > 0) {
-              finish({
-                ok: false,
-                error: reconstructHostErrorFromVm(msg, name, stack),
-              })
-            } else {
-              finish({ ok: false, error: msg })
-            }
-          } else {
-            // Security (M1): Never pass a raw VM object into host catch where
-            // `String(err)` or property access could run untrusted `toString()`
-            // or getters. Format safely without invoking getters/Proxy traps.
-            finish({ ok: false, error: formatThrownValueSafe(rawErr) })
-          }
+        rawErr => {
+          // Security (M1 / R1-H1): Extract/format on the host side with
+          // `utilTypes.isProxy` guards at every hop so async thrown Proxies
+          // or `Object.create(Proxy)` NEVER execute untrusted traps.
+          finish({ ok: false, error: extractSettledVmError(rawErr) })
         },
       )
     } catch (err) {

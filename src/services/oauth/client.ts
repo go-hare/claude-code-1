@@ -415,6 +415,11 @@ export async function refreshOAuthToken(
       }
     }
 
+    // R1-H3: Only mark subscriptionType as profile-verified when /api/oauth/profile
+    // actually returned a rawProfile payload (fetchProfileInfo still returns a truthy
+    // null-filled object with rawProfile: undefined on network/HTTP failure).
+    const profileVerified = Boolean(profileInfo?.rawProfile)
+
     return {
       accessToken,
       refreshToken: newRefreshToken,
@@ -423,10 +428,10 @@ export async function refreshOAuthToken(
       scopes,
       subscriptionType:
         profileInfo?.subscriptionType ?? existing?.subscriptionType ?? null,
-      subscriptionTypeSource: profileInfo
+      subscriptionTypeSource: profileVerified
         ? 'profile'
         : existing?.subscriptionTypeSource,
-      subscriptionTypeVerifiedAt: profileInfo
+      subscriptionTypeVerifiedAt: profileVerified
         ? Date.now()
         : existing?.subscriptionTypeVerifiedAt,
       rateLimitTier:

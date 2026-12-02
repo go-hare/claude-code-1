@@ -485,24 +485,50 @@ export function createReleaseRedirectGuard(
         typeof options.protocol === 'string'
           ? options.protocol
           : currentUrl.protocol
-      const rawHost =
-        typeof options.host === 'string' && options.host.length > 0
-          ? (options.host.match(/:/g)?.length ?? 0) > 1 &&
-            !options.host.startsWith('[')
-            ? `[${options.host}]`
-            : options.host
-          : typeof options.hostname === 'string'
-            ? (() => {
-                const bracketedHostname =
-                  options.hostname.includes(':') &&
-                  !options.hostname.startsWith('[')
-                    ? `[${options.hostname}]`
-                    : options.hostname
-                return options.port
-                  ? `${bracketedHostname}:${String(options.port)}`
-                  : bracketedHostname
-              })()
-            : currentUrl.host
+      const explicitPort =
+        (typeof options.port === 'number' && Number.isFinite(options.port)) ||
+        (typeof options.port === 'string' && options.port.trim().length > 0)
+          ? String(options.port).trim()
+          : ''
+      const bracketIfIpv6 = (hostStr: string): string =>
+        hostStr.includes(':') && !hostStr.startsWith('[')
+          ? `[${hostStr}]`
+          : hostStr
+      let rawHost: string
+      if (
+        typeof options.hostname === 'string' &&
+        options.hostname.length > 0 &&
+        explicitPort.length > 0
+      ) {
+        // R1-M6: Prefer hostname + explicit port so a portless options.host
+        // never drops options.port and bypasses cross-port credential stripping.
+        rawHost = `${bracketIfIpv6(options.hostname)}:${explicitPort}`
+      } else if (typeof options.host === 'string' && options.host.length > 0) {
+        const hostVal = options.host
+        const isBareIpv6 =
+          (hostVal.match(/:/g)?.length ?? 0) > 1 && !hostVal.startsWith('[')
+        if (isBareIpv6) {
+          rawHost = explicitPort
+            ? `[${hostVal}]:${explicitPort}`
+            : `[${hostVal}]`
+        } else if (hostVal.startsWith('[')) {
+          const hasPort = /\]:\d+$/.test(hostVal)
+          rawHost =
+            !hasPort && explicitPort ? `${hostVal}:${explicitPort}` : hostVal
+        } else {
+          const hasPort = hostVal.includes(':')
+          rawHost =
+            !hasPort && explicitPort ? `${hostVal}:${explicitPort}` : hostVal
+        }
+      } else if (
+        typeof options.hostname === 'string' &&
+        options.hostname.length > 0
+      ) {
+        const hostVal = bracketIfIpv6(options.hostname)
+        rawHost = explicitPort ? `${hostVal}:${explicitPort}` : hostVal
+      } else {
+        rawHost = currentUrl.host
+      }
       const pathname = typeof options.path === 'string' ? options.path : '/'
       nextUrl = new URL(`${protocol}//${rawHost}${pathname}`)
     }

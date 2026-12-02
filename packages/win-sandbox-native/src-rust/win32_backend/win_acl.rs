@@ -147,6 +147,68 @@ fn inspect_file_identity_and_deny_aces(
 /// `expected_owner_sid` when provided), and currently carries an explicit `Low` (`S-1-16-4096`)
 /// Mandatory Integrity Label — ONLY then raising the label to `Medium` (`S-1-16-8192`) directly
 /// on the same handle via `SetSecurityInfo(LABEL_SECURITY_INFORMATION)`.
+/// R1-H2: Verifies on a live kernel handle (without following symlinks/reparse points) that
+/// `path` is NOT a protected OS system path and is owned by `expected_owner_sid` (never a
+/// privileged/system SID like `BUILTIN\Administrators` `S-1-5-32-544` or another user) BEFORE
+/// lowering its integrity level to Low on `allow_write`.
+fn is_path_eligible_for_low_il(
+    path: &Path,
+    expected_owner_sid: Option<&str>,
+) -> Result<bool, BackendError> {
+    let path_str = path.to_string_lossy();
+    if is_protected_system_path_for_il_restore(&path_str) {
+        return Ok(false);
+    }
+    if reject_symlinks_and_reparse_points(path).is_err() {
+        return Ok(false);
+    }
+    let wide = to_wide_null(&path_str);
+    unsafe {
+        let h = CreateFileW(
+            wide.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        );
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            return Ok(false);
+        }
+        let _handle_guard = OwnedHandle(h);
+        let mut info: ByHandleFileInformation = std::mem::zeroed();
+        if GetFileInformationByHandle(h, &mut info) == FALSE
+            || (info.dw_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Ok(false);
+        }
+        let mut owner_sid: *mut c_void = ptr::null_mut();
+        let mut sd: *mut c_void = ptr::null_mut();
+        let sec_rc = GetSecurityInfo(
+            h,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut sd,
+        );
+        let _sd_guard = OwnedLocalAlloc(sd);
+        if sec_rc != 0 {
+            return Ok(false);
+        }
+        let Some(owner_str) = sid_ptr_to_string(owner_sid) else {
+            return Ok(false);
+        };
+        Ok(is_owner_sid_eligible_for_low_il(
+            &owner_str,
+            expected_owner_sid,
+        ))
+    }
+}
+
 ///
 /// Returns `Ok(true)` if raised from Low -> Medium, `Ok(false)` if no-op (not Low IL), or `Err`
 /// if rejected/failed. Never downgrades Medium/High/System IL targets.
@@ -226,19 +288,12 @@ pub(super) fn restore_low_integrity_to_medium_atomic(
                 path.display()
             ))
         })?;
-        if is_privileged_owner_sid(&owner_str) {
+        if !is_owner_sid_eligible_for_low_il(&owner_str, expected_owner_sid) {
             return Err(BackendError::validation(format!(
-                "Refusing integrity-level restore on '{}': owned by privileged SID '{owner_str}'",
-                path.display()
+                "Refusing integrity-level restore on '{}': owner '{owner_str}' is ineligible or does not match expected user SID '{:?}'",
+                path.display(),
+                expected_owner_sid
             )));
-        }
-        if let Some(expected) = expected_owner_sid {
-            if !owner_str.eq_ignore_ascii_case(expected) {
-                return Err(BackendError::validation(format!(
-                    "Refusing integrity-level restore on '{}': owner '{owner_str}' does not match user SID '{expected}'",
-                    path.display()
-                )));
-            }
         }
 
         // Inspect live SACL mandatory label ACE (ignoring INHERIT_ONLY_ACE).
@@ -872,6 +927,16 @@ pub fn cmd_denies(req: &DeniesRequest) -> Result<DeniesResponse, BackendError> {
         }
         let path = Path::new(path_str);
         if !path.exists() {
+            extras_skipped += 1;
+            continue;
+        }
+        // R1-H2: Check owner eligibility BEFORE granting Modify / lowering IL so Admin-owned
+        // or cross-user workspaces (which cannot be restored later) are never lowered to Low IL
+        // and never leave wedged stale `A:` entries in denies.json.
+        if !matches!(
+            is_path_eligible_for_low_il(path, current_sid.as_deref()),
+            Ok(true)
+        ) {
             extras_skipped += 1;
             continue;
         }

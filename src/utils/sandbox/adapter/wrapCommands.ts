@@ -448,8 +448,9 @@ function buildWindowsNativeWrapArgv(
   if (typeof proxyPort === 'number' && proxyPort >= 1024) {
     args.push('--proxy-port', String(proxyPort))
   } else {
-    // M5: when no proxy port is active/allowed, pass --no-net explicitly so
-    // srt-win strips proxy env vars and enforces no-network WFP policy.
+    // R1-C2: when no proxy port is active for this command, pass --no-net so
+    // srt-win strips proxy env vars without requiring WFP proxy-range filter
+    // uninstall on normally installed machines.
     args.push('--no-net')
   }
   if (!areWindowsLocalConnectionsOn()) {

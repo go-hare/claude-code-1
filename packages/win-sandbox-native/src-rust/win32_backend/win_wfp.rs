@@ -666,6 +666,7 @@ pub fn cmd_wfp_status(opts: &StatusOptions) -> Result<WfpStatus, BackendError> {
 
 pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError> {
     validate_install_options(opts)?;
+    let effective_allow_loopback = opts.allow_loopback && !opts.no_net;
 
     if !opts.force {
         if let Some(prev) = load_wfp_config() {
@@ -699,7 +700,7 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
             opts.sandbox_user.clone(),
             "--sublayer-guid".to_string(),
             opts.sublayer_guid.clone(),
-            if opts.allow_loopback {
+            if effective_allow_loopback {
                 "--allow-loopback".to_string()
             } else {
                 "--no-allow-loopback".to_string()
@@ -801,7 +802,7 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
             }
 
             let install_proxy_loopback = should_install_proxy_loopback_filters(
-                opts.allow_loopback,
+                effective_allow_loopback,
                 opts.no_net,
                 opts.proxy_port_range_explicit,
             );
@@ -810,7 +811,7 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
                 &guid,
                 &sandbox_sid,
                 opts.proxy_port_range,
-                opts.allow_loopback,
+                effective_allow_loopback,
                 install_proxy_loopback,
             )
         })();
@@ -833,7 +834,7 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
     // Persist actual WFP config metadata + harden state_dir() ACLs (R3-P0-3 & R3-P2-1 & S1 & H1)
     save_wfp_config(opts)?;
     let installed_proxy_range = if should_install_proxy_loopback_filters(
-        opts.allow_loopback,
+        effective_allow_loopback,
         opts.no_net,
         opts.proxy_port_range_explicit,
     ) {
@@ -847,7 +848,7 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
     let filters = compute_wfp_filter_count(
         "installed",
         installed_proxy_range.is_some(),
-        opts.allow_loopback,
+        effective_allow_loopback,
     );
 
     Ok(StatusResponse {
@@ -863,7 +864,7 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
         },
         wfp: WfpStatus {
             state: "installed".to_string(),
-            allow_loopback: opts.allow_loopback,
+            allow_loopback: effective_allow_loopback,
             sublayer_guid: Some(opts.sublayer_guid.clone()),
             proxy_port_range: installed_proxy_range,
             filters,
@@ -908,6 +909,9 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
     let guid = parse_guid_struct(&opts.sublayer_guid)?;
     let mut errors: Vec<String> = Vec::new();
     let current_sid = current_user_sid();
+    // R1-H2: Load trusted `realUserSid` persisted in Admin-only `wfp-config.json` so
+    // elevated uninstall refuses cross-user Low->Medium IL escalation via `denies.json`.
+    let persisted_real_user_sid = load_wfp_config().and_then(|c| c.real_user_sid);
 
     // R3-P1-5 & P0-1 & P1-E1 & P1-E2 & S3 & H1: Revoke tracked allow_write grants (`A:`)
     // and deny ACEs (`R:`/`W:`) before removing account, checking icacls exit statuses,
@@ -962,7 +966,10 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
                                         ));
                                         continue;
                                     }
-                                    match restore_low_integrity_to_medium_atomic(path_ref, None) {
+                                    match restore_low_integrity_to_medium_atomic(
+                                        path_ref,
+                                        persisted_real_user_sid.as_deref(),
+                                    ) {
                                         Ok(_) => {}
                                         Err(err) => {
                                             entry_ok = false;
@@ -972,21 +979,22 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
                                             ));
                                         }
                                     }
-                                    if entry_ok {
-                                        let rm_ok = Command::new(&icacls)
-                                            .arg(&clean_path)
-                                            .arg("/remove:g")
-                                            .arg(&sid_arg)
-                                            .arg("/L")
-                                            .status()
-                                            .map(|s| s.success())
-                                            .unwrap_or(false);
-                                        if !rm_ok {
-                                            entry_ok = false;
-                                            errors.push(format!(
-                                                "icacls /remove:g failed for '{clean_path}'"
-                                            ));
-                                        }
+                                    // R1-H2: Always revoke the sandbox user's Modify grant even if
+                                    // IL restoration was declined for an ineligible/cross-user owner,
+                                    // so sandbox write grants are never left behind on uninstall.
+                                    let rm_ok = Command::new(&icacls)
+                                        .arg(&clean_path)
+                                        .arg("/remove:g")
+                                        .arg(&sid_arg)
+                                        .arg("/L")
+                                        .status()
+                                        .map(|s| s.success())
+                                        .unwrap_or(false);
+                                    if !rm_ok {
+                                        entry_ok = false;
+                                        errors.push(format!(
+                                            "icacls /remove:g failed for '{clean_path}'"
+                                        ));
                                     }
                                 } else if key.starts_with("R:") || key.starts_with("W:") {
                                     let rm_ok = Command::new(&icacls)

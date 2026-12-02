@@ -119,15 +119,18 @@ export class OAuthService {
             rateLimitTier: null,
             hasExtraUsageEnabled: null,
             billingType: null,
+            rawProfile: undefined,
           }
         : await client.fetchProfileInfo(tokenResponse.access_token)
 
+      // R1-H3: Condition profile verification strictly on rawProfile presence so
+      // a failed /api/oauth/profile fetch never stamps subscriptionTypeSource='profile'.
       return this.formatTokens(
         tokenResponse,
         profileInfo.subscriptionType,
         profileInfo.rateLimitTier,
         profileInfo.rawProfile,
-        !options?.skipProfileFetch,
+        Boolean(profileInfo.rawProfile),
       )
     } catch (error) {
       // If we have a pending response, send an error redirect before closing

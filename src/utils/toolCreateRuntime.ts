@@ -1109,6 +1109,10 @@ function createCallContextFromLegacy<
  *   a separate worker process with ZERO ALS), synthesizes a valid
  *   `ToolUseContext` purely from the explicit `deps` + `callCtx` fields.
  */
+export function isProjectedToolDeps(deps: ToolDeps): boolean {
+  return rawContextByDeps.has(deps)
+}
+
 export function resolveToolUseContext<
   P extends ToolProgressData = ToolProgressData,
 >(deps: ToolDeps, callCtx?: ToolCallContext<P>): ToolUseContext {

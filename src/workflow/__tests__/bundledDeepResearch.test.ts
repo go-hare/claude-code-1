@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
   clearBundledWorkflows,
@@ -125,5 +125,30 @@ describe('bundled code-review workflow (2.1.207 CDd)', () => {
       'utf8',
     )
     expect(publishSource).toContain('copyBundledWorkflowsToPlatformPkg')
+
+    // R1-M4: Verify every @go-hare/claude-code-* platform manifest actually
+    // includes "workflow/" or "workflow/bundled" in its npm "files" array.
+    const platformPkgsRoot = resolve(
+      import.meta.dir,
+      '../../../packages/@go-hare',
+    )
+    const platformDirs = readdirSync(platformPkgsRoot).filter(name =>
+      name.startsWith('claude-code-'),
+    )
+    expect(platformDirs.length).toBeGreaterThanOrEqual(8)
+    for (const dir of platformDirs) {
+      const manifest = JSON.parse(
+        readFileSync(resolve(platformPkgsRoot, dir, 'package.json'), 'utf8'),
+      ) as { files?: string[] }
+      const files = manifest.files ?? []
+      const includesWorkflow = files.some(
+        entry =>
+          entry === 'workflow' ||
+          entry === 'workflow/' ||
+          entry === 'workflow/bundled' ||
+          entry === 'workflow/bundled/',
+      )
+      expect(includesWorkflow).toBe(true)
+    }
   })
 })

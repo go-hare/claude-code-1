@@ -20,7 +20,9 @@ pub(super) const INFINITE: Dword = 0xFFFF_FFFF;
 pub(super) const TOKEN_ASSIGN_PRIMARY: Dword = 0x0001;
 pub(super) const TOKEN_DUPLICATE: Dword = 0x0002;
 pub(super) const TOKEN_QUERY: Dword = 0x0008;
+pub(super) const TOKEN_ADJUST_PRIVILEGES: Dword = 0x0020;
 pub(super) const TOKEN_ADJUST_DEFAULT: Dword = 0x0080;
+pub(super) const SE_PRIVILEGE_ENABLED: Dword = 0x0000_0002;
 pub(super) const TOKEN_USER_INFO_CLASS: Dword = 1;
 pub(super) const TOKEN_ELEVATION_INFO_CLASS: Dword = 20;
 pub(super) const TOKEN_INTEGRITY_LEVEL_INFO_CLASS: Dword = 25;
@@ -112,6 +114,7 @@ pub(super) const ERROR_ACCESS_DENIED: Dword = 5;
 pub(super) const ERROR_INSUFFICIENT_BUFFER: Dword = 122;
 pub(super) const ERROR_NOT_FOUND: Dword = 1168;
 pub(super) const ERROR_CANCELLED: Dword = 1223;
+pub(super) const ERROR_NOT_ALL_ASSIGNED: Dword = 1300;
 pub(super) const ERROR_PRIVILEGE_NOT_HELD: Dword = 1314;
 pub(super) const E_ACCESSDENIED: Dword = 0x8007_0005;
 
@@ -228,6 +231,26 @@ pub(super) struct TokenElevation {
 #[repr(C)]
 pub(super) struct TokenMandatoryLabel {
     pub label: SidAndAttributes,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct Luid {
+    pub low_part: Dword,
+    pub high_part: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct LuidAndAttributes {
+    pub luid: Luid,
+    pub attributes: Dword,
+}
+
+#[repr(C)]
+pub(super) struct TokenPrivileges {
+    pub privilege_count: Dword,
+    pub privileges: [LuidAndAttributes; 1],
 }
 
 #[repr(C)]
@@ -634,6 +657,19 @@ extern "system" {
         token_information_class: Dword,
         token_information: *const c_void,
         token_information_length: Dword,
+    ) -> Bool;
+    pub(super) fn LookupPrivilegeValueW(
+        lp_system_name: Lpcwstr,
+        lp_name: Lpcwstr,
+        lp_luid: *mut Luid,
+    ) -> Bool;
+    pub(super) fn AdjustTokenPrivileges(
+        token_handle: Handle,
+        disable_all_privileges: Bool,
+        new_state: *const TokenPrivileges,
+        buffer_length: Dword,
+        previous_state: *mut TokenPrivileges,
+        return_length: *mut Dword,
     ) -> Bool;
     pub(super) fn GetLengthSid(p_sid: *mut c_void) -> Dword;
     pub(super) fn EqualSid(p_sid1: *const c_void, p_sid2: *const c_void) -> Bool;

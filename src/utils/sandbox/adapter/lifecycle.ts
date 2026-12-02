@@ -386,7 +386,10 @@ export async function reset(): Promise<void> {
 
   if (hasActiveSessionAls()) {
     const otherStartedHosts = getLiveSandboxHostStates().filter(
-      state => state !== hostState && state.sandboxStartedOnce,
+      state =>
+        state !== hostState &&
+        state.sandboxStartedOnce &&
+        !state.sandboxDisabledThisSession,
     )
     if (otherStartedHosts.length > 0) {
       // Keep proxyOwnerHostStateRef pointing to the host whose ALS owns the

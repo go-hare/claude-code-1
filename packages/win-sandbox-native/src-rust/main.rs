@@ -31,7 +31,7 @@ fn print_usage() {
            srt-win status [--sublayer-guid <guid>] [--json]\n\
            srt-win user status [--json]\n\
            srt-win user trust-ca <caCertPath>\n\
-           srt-win install [--user <name>] [--sid <sid>] [--sublayer-guid <guid>] [--proxy-port-range <start>-<end>] [--allow-loopback|--no-allow-loopback] [--force]\n\
+           srt-win install [--user <name>] [--sid <sid>] [--sublayer-guid <guid>] [--proxy-port-range <start>-<end>] [--allow-loopback|--no-allow-loopback] [--no-net] [--force]\n\
            srt-win uninstall [--user <name>] [--sublayer-guid <guid>] [--keep-user]\n\
            srt-win wfp status [--sublayer-guid <guid>] [--json]\n\
            srt-win wfp verify [--target <host:port>]\n\
@@ -182,7 +182,6 @@ fn handle_install(args: &[String]) -> Result<i32, BackendError> {
             }
             "--no-net" => {
                 opts.no_net = true;
-                opts.allow_loopback = false;
             }
             "--force" => {
                 opts.force = true;
@@ -199,6 +198,11 @@ fn handle_install(args: &[String]) -> Result<i32, BackendError> {
             }
         }
         i += 1;
+    }
+
+    // R1-C2: Enforce `--no-net` precedence over `--allow-loopback` regardless of CLI flag order.
+    if opts.no_net {
+        opts.allow_loopback = false;
     }
 
     let resp = cmd_install(&opts)?;

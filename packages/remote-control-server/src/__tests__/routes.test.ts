@@ -313,15 +313,18 @@ describe('V1 Session Routes', () => {
     expect(body.environment_id).toBe(environment_id)
   })
 
-  test('POST /v1/sessions with invalid environment_id — session created, work item fails silently', async () => {
+  test('POST /v1/sessions with invalid environment_id — fails with 400 and leaves no orphan session row', async () => {
     const sessRes = await app.request('/v1/sessions', {
       method: 'POST',
       headers: { ...AUTH_HEADERS, 'Content-Type': 'application/json' },
       body: JSON.stringify({ environment_id: 'env_nonexistent' }),
     })
-    expect(sessRes.status).toBe(200)
+    expect(sessRes.status).toBe(400)
     const body = await resJson(sessRes)
-    expect(body.id).toMatch(/^session_/)
+    expect(body.error?.type).toBe('invalid_request')
+    expect(body.error?.message).toContain('not found')
+    const { storeListSessions } = await import('../store')
+    expect(storeListSessions()).toHaveLength(0)
   })
 
   test('POST /v1/sessions with events — publishes initial events', async () => {
@@ -1141,7 +1144,8 @@ describe('Web Session Routes', () => {
     expect(histRes.status).toBe(404)
   })
 
-  test('POST /web/sessions with invalid environment_id — fails clearly with 400 instead of returning a 200 dead session', async () => {
+  test('POST /web/sessions with invalid environment_id — fails clearly with 400 and leaves no orphan session row', async () => {
+    const { storeListSessions } = await import('../store')
     const res = await app.request('/web/sessions', {
       method: 'POST',
       headers: { ...user1Auth, 'Content-Type': 'application/json' },
@@ -1151,9 +1155,11 @@ describe('Web Session Routes', () => {
     const body = await resJson(res)
     expect(body.error?.type).toBe('invalid_request')
     expect(body.error?.message).toContain('not found')
+    expect(storeListSessions()).toHaveLength(0)
   })
 
-  test('POST /web/sessions with environment_id when RCS_API_KEYS is unset — fails clearly with 503 instead of returning a 200 dead session', async () => {
+  test('POST /web/sessions with environment_id when RCS_API_KEYS is unset — fails clearly with 503 and leaves no orphan session row', async () => {
+    const { storeListSessions } = await import('../store')
     const envRes = await app.request('/v1/environments/bridge', {
       method: 'POST',
       headers: { ...AUTH_HEADERS, 'Content-Type': 'application/json' },
@@ -1175,6 +1181,7 @@ describe('Web Session Routes', () => {
       expect(res.status).toBe(503)
       const body = await resJson(res)
       expect(body.error?.type).toBe('server_not_configured')
+      expect(storeListSessions()).toHaveLength(0)
     } finally {
       if (savedKeys !== undefined) {
         process.env.RCS_API_KEYS = savedKeys

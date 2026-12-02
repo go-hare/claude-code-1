@@ -868,11 +868,16 @@ describe('win-sandbox-native (srt-win 2.1.331)', () => {
       })
       expect(badGuidRun.exitCode).toBe(SRT_WIN_EXIT_CODES.WFP_ERROR)
 
-      // S2: Reinstall with allowLoopback=false -> --no-allow-loopback succeeds AND strips NO_PROXY/no_proxy
-      await provider.install({
+      // S2 & R1-C2: Reinstall with allowLoopback=false keeps narrow proxy range [60080, 60089]
+      // (filters 1-4), so BOTH proxied runs AND per-command --no-net runs succeed!
+      const noLoopbackStatus = await provider.install({
         sublayerGuid: installedGuid,
         allowLoopback: false,
       })
+      expect(noLoopbackStatus.wfp.state).toBe('installed')
+      expect(noLoopbackStatus.wfp.allowLoopback).toBe(false)
+      expect(noLoopbackStatus.wfp.proxyPortRange).toEqual([60080, 60089])
+
       const noLoopbackOk = await provider.spawnSandboxed({
         command: '/bin/sh',
         args: [
@@ -888,6 +893,57 @@ describe('win-sandbox-native (srt-win 2.1.331)', () => {
       })
       expect(noLoopbackOk.exitCode).toBe(0)
       expect(noLoopbackOk.stdout).toBe('http://127.0.0.1:60082|unset|unset')
+
+      // R1-C2: Per-command --no-net --no-allow-loopback on a proxy-installed host
+      // strips proxy env vars and succeeds without demanding WFP filter removal.
+      const offlineRunOnProxyHost = await provider.spawnSandboxed({
+        command: '/bin/sh',
+        args: [
+          '-c',
+          'printf "%s|%s|%s" "${HTTP_PROXY:-unset}" "${HTTPS_PROXY:-unset}" "${NO_PROXY:-unset}"',
+        ],
+        noNet: true,
+        allowLoopback: false,
+      })
+      expect(offlineRunOnProxyHost.exitCode).toBe(0)
+      expect(offlineRunOnProxyHost.stdout).toBe('unset|unset|unset')
+
+      // R1-C2: Explicit `srt-win install --no-net --allow-loopback` (flag-order bug fix)
+      // MUST force allowLoopback=false and omit proxy filters (filters=2, proxyPortRange=null).
+      const noNetFlagOrder = Bun.spawnSync(
+        [
+          provider.srtWinCommand.exe,
+          ...provider.srtWinCommand.prependArgs,
+          'install',
+          '--sublayer-guid',
+          installedGuid,
+          '--no-net',
+          '--allow-loopback',
+          '--force',
+        ],
+        {
+          env: { ...process.env, SRT_WIN_TEST_STATE_DIR: stateDir },
+        },
+      )
+      expect(noNetFlagOrder.exitCode).toBe(0)
+      const parsedNoNet = JSON.parse(
+        noNetFlagOrder.stdout.toString('utf8'),
+      ) as {
+        wfp: {
+          allowLoopback: boolean
+          proxyPortRange: [number, number] | null
+          filters: number
+        }
+      }
+      expect(parsedNoNet.wfp.allowLoopback).toBe(false)
+      expect(parsedNoNet.wfp.proxyPortRange).toBeNull()
+      expect(parsedNoNet.wfp.filters).toBe(2)
+
+      // Restore proxy-enabled install for any later assertions
+      await provider.install({
+        sublayerGuid: installedGuid,
+        allowLoopback: false,
+      })
     } finally {
       rmSync(otherStateDir, { recursive: true, force: true })
     }

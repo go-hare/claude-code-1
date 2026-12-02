@@ -520,9 +520,11 @@ async function nodeHttpFetchWithLookup(
     const requestFn =
       targetUrl.protocol === 'https:' ? httpsRequest : httpRequest
     let settled = false
+    let cleanupActiveStreams: ((err: Error) => void) | undefined
     const finish = (fn: () => void) => {
       if (settled) return
       settled = true
+      cleanupActiveStreams = undefined
       signal?.removeEventListener('abort', onAbort)
       fn()
     }
@@ -617,14 +619,16 @@ async function nodeHttpFetchWithLookup(
           )
         ) {
           decompressed = true
+          // R1-M7: Cap every zlib/brotli decoder's output length natively.
+          const zlibOpts = { maxOutputLength: maxResponseBytes + 1 }
           for (let i = ceList.length - 1; i >= 0; i--) {
             const enc = ceList[i]
             const decoder =
               enc === 'gzip' || enc === 'x-gzip'
-                ? createGunzip()
+                ? createGunzip(zlibOpts)
                 : enc === 'deflate'
-                  ? createInflate()
-                  : createBrotliDecompress()
+                  ? createInflate(zlibOpts)
+                  : createBrotliDecompress(zlibOpts)
             decoders.push(decoder)
             outputStream = outputStream.pipe(decoder)
           }
@@ -636,6 +640,26 @@ async function nodeHttpFetchWithLookup(
           }
           res.destroy(err)
           req.destroy(err)
+        }
+        cleanupActiveStreams = destroyAll
+
+        // R1-M7: Enforce maxResponseBytes on intermediate decompression layers
+        // as defense-in-depth alongside zlib `maxOutputLength`.
+        for (let i = 0; i < decoders.length - 1; i++) {
+          let layerBytes = 0
+          decoders[i]!.on('data', (chunk: Buffer | string) => {
+            layerBytes +=
+              typeof chunk === 'string'
+                ? Buffer.byteLength(chunk, 'utf8')
+                : chunk.byteLength
+            if (layerBytes > maxResponseBytes) {
+              const err = new Error(
+                `${errorPrefix}: response body exceeded maximum size of ${maxResponseBytes} bytes`,
+              )
+              destroyAll(err)
+              finish(() => reject(err))
+            }
+          })
         }
 
         if (decompressed) {
@@ -677,8 +701,16 @@ async function nodeHttpFetchWithLookup(
         })
         for (const d of decoders) {
           d.on('error', err => {
-            destroyAll(toError(err))
-            finish(() => reject(err))
+            const normalized =
+              err &&
+              typeof err === 'object' &&
+              (err as { code?: unknown }).code === 'ERR_BUFFER_TOO_LARGE'
+                ? new Error(
+                    `${errorPrefix}: response body exceeded maximum size of ${maxResponseBytes} bytes`,
+                  )
+                : toError(err)
+            destroyAll(normalized)
+            finish(() => reject(normalized))
           })
         }
         outputStream.on('end', () => {
@@ -717,7 +749,11 @@ async function nodeHttpFetchWithLookup(
         signal?.reason instanceof Error
           ? signal.reason
           : new Error('The operation was aborted')
-      req.destroy(reason)
+      if (cleanupActiveStreams) {
+        cleanupActiveStreams(reason)
+      } else {
+        req.destroy(reason)
+      }
       finish(() => reject(reason))
     }
     signal?.addEventListener('abort', onAbort, { once: true })

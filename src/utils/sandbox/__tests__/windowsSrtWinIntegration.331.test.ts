@@ -18,9 +18,7 @@ import {
   createSrtWinNativeProvider,
   resolveSrtWinBinaryPath,
 } from '../../../../packages/win-sandbox-native/src/index.js'
-import * as platformMod from '../../platform.js'
 import { runWithNewHostSession } from '../../sessionHost.js'
-import * as settingsMod from '../../settings/settings.js'
 import type { SettingsJson } from '../../settings/types.js'
 import {
   _resetSandboxHeldStateForTesting,
@@ -81,6 +79,8 @@ afterEach(async () => {
 
 describe('Windows srt-win @anthropic-ai/sandbox-runtime integration & cmd.exe /s /c quoting (P0-1, P1-7)', () => {
   test('convertToSandboxRuntimeConfig populates config.windows from trusted sources and ignores untrusted project settings', async () => {
+    const platformMod = await import('../../platform.js')
+    const settingsMod = await import('../../settings/settings.js')
     const platSpy = spyOn(platformMod, 'getPlatform').mockReturnValue('windows')
     const binPath = resolveSrtWinBinaryPath()!
     const trustedGuid = '33445566-7788-4999-aabb-ccddeeff0011'
@@ -151,6 +151,8 @@ describe('Windows srt-win @anthropic-ai/sandbox-runtime integration & cmd.exe /s
       proxyPortRange: [60080, 60089],
     })
 
+    const platformMod = await import('../../platform.js')
+    const settingsMod = await import('../../settings/settings.js')
     const platSpy = spyOn(platformMod, 'getPlatform').mockReturnValue('windows')
     const settingsObj = {
       sandbox: {
@@ -173,50 +175,56 @@ describe('Windows srt-win @anthropic-ai/sandbox-runtime integration & cmd.exe /s
 
     try {
       await runWithNewHostSession({}, async () => {
-        const provider = adaptSrtWinNativeProvider(
-          createSrtWinNativeProvider({
-            srtWin: { exe: scopedBinPath, prependArgs: [] },
-          }),
-        )
-        registerWindowsSandboxNativeProvider(provider)
+        try {
+          const provider = adaptSrtWinNativeProvider(
+            createSrtWinNativeProvider({
+              srtWin: { exe: scopedBinPath, prependArgs: [] },
+            }),
+          )
+          registerWindowsSandboxNativeProvider(provider)
 
-        Object.defineProperty(process, 'platform', {
-          value: 'win32',
-          configurable: true,
-        })
+          Object.defineProperty(process, 'platform', {
+            value: 'win32',
+            configurable: true,
+          })
 
-        await SandboxManager.ensureInitializedForWrap({ keepsSandboxOn: true })
-        expect(isSandboxDisabledThisSession()).toBe(false)
+          await SandboxManager.ensureInitializedForWrap({
+            keepsSandboxOn: true,
+          })
+          expect(isSandboxDisabledThisSession()).toBe(false)
 
-        const proxyPort = BaseSandboxManager.getProxyPort()
-        expect(typeof proxyPort).toBe('number')
-        expect(proxyPort!).toBeGreaterThanOrEqual(60080)
-        expect(proxyPort!).toBeLessThanOrEqual(60089)
+          const proxyPort = BaseSandboxManager.getProxyPort()
+          expect(typeof proxyPort).toBe('number')
+          expect(proxyPort!).toBeGreaterThanOrEqual(60080)
+          expect(proxyPort!).toBeLessThanOrEqual(60089)
 
-        const { argv, env } = await SandboxManager.wrapWithSandboxArgv(
-          'printf "%s|%s" "$HTTP_PROXY" "$SRT_WIN_SANDBOXED"',
-          '/bin/sh',
-          undefined,
-          undefined,
-          workDir,
-        )
-        expect(argv[0]).toBe(scopedBinPath)
-        expect(argv[1]).toBe('--srt-win')
-        expect(argv[2]).toBe('exec')
+          const { argv, env } = await SandboxManager.wrapWithSandboxArgv(
+            'printf "%s|%s" "$HTTP_PROXY" "$SRT_WIN_SANDBOXED"',
+            '/bin/sh',
+            undefined,
+            undefined,
+            workDir,
+          )
+          expect(argv[0]).toBe(scopedBinPath)
+          expect(argv[1]).toBe('--srt-win')
+          expect(argv[2]).toBe('exec')
 
-        const child = spawnSync(argv[0]!, argv.slice(1), {
-          encoding: 'utf8',
-          cwd: workDir,
-          env,
-        })
-        expect(child.status).toBe(0)
-        expect(child.stdout).toContain(`:${proxyPort}|1`)
+          const child = spawnSync(argv[0]!, argv.slice(1), {
+            encoding: 'utf8',
+            cwd: workDir,
+            env,
+          })
+          expect(child.status).toBe(0)
+          expect(child.stdout).toContain(`:${proxyPort}|1`)
 
-        await SandboxManager.reset()
-        const holdersAfterReset = JSON.parse(
-          readFileSync(join(stateDir, 'acl-holders.json'), 'utf8'),
-        ) as { entries: unknown[] }
-        expect(holdersAfterReset.entries).toEqual([])
+          await SandboxManager.reset()
+          const holdersAfterReset = JSON.parse(
+            readFileSync(join(stateDir, 'acl-holders.json'), 'utf8'),
+          ) as { entries: unknown[] }
+          expect(holdersAfterReset.entries).toEqual([])
+        } finally {
+          await SandboxManager.reset().catch(() => {})
+        }
       })
     } finally {
       platSpy.mockRestore()
@@ -233,6 +241,8 @@ describe('Windows srt-win @anthropic-ai/sandbox-runtime integration & cmd.exe /s
       emptyStateDir,
     )
 
+    const platformMod = await import('../../platform.js')
+    const settingsMod = await import('../../settings/settings.js')
     const platSpy = spyOn(platformMod, 'getPlatform').mockReturnValue('windows')
     const sandboxUserSettings = {
       sandbox: {
@@ -255,32 +265,36 @@ describe('Windows srt-win @anthropic-ai/sandbox-runtime integration & cmd.exe /s
 
     try {
       await runWithNewHostSession({}, async () => {
-        const provider = adaptSrtWinNativeProvider(
-          createSrtWinNativeProvider({
-            srtWin: { exe: scopedEmptyBin, prependArgs: [] },
-          }),
-        )
-        registerWindowsSandboxNativeProvider(provider)
-
-        Object.defineProperty(process, 'platform', {
-          value: 'win32',
-          configurable: true,
-        })
-
-        let caught: unknown
         try {
-          await SandboxManager.ensureInitializedForWrap({
-            keepsSandboxOn: false,
+          const provider = adaptSrtWinNativeProvider(
+            createSrtWinNativeProvider({
+              srtWin: { exe: scopedEmptyBin, prependArgs: [] },
+            }),
+          )
+          registerWindowsSandboxNativeProvider(provider)
+
+          Object.defineProperty(process, 'platform', {
+            value: 'win32',
+            configurable: true,
           })
-        } catch (err) {
-          caught = err
+
+          let caught: unknown
+          try {
+            await SandboxManager.ensureInitializedForWrap({
+              keepsSandboxOn: false,
+            })
+          } catch (err) {
+            caught = err
+          }
+          expect(caught).toBeInstanceOf(SandboxInitFailedError)
+          expect((caught as Error).message).not.toContain(
+            'no srt-win path configured',
+          )
+          expect((caught as Error).message).toContain('not provisioned')
+          expect(isSandboxDisabledThisSession()).toBe(true)
+        } finally {
+          await SandboxManager.reset().catch(() => {})
         }
-        expect(caught).toBeInstanceOf(SandboxInitFailedError)
-        expect((caught as Error).message).not.toContain(
-          'no srt-win path configured',
-        )
-        expect((caught as Error).message).toContain('not provisioned')
-        expect(isSandboxDisabledThisSession()).toBe(true)
       })
 
       const mxcSettings = {
@@ -296,46 +310,52 @@ describe('Windows srt-win @anthropic-ai/sandbox-runtime integration & cmd.exe /s
       initSpy.mockReturnValue(mxcSettings)
 
       await runWithNewHostSession({}, async () => {
-        registerWindowsSandboxNativeProvider({
-          kind: 'bun-ant',
-          hasMxcSdk: true,
-          async checkStatus() {
-            return {
-              user: { provisioned: false, credPresent: false },
-              wfp: { state: 'absent' },
-            }
-          },
-          async install() {
-            return { status: 0, stdout: '{}', stderr: '' }
-          },
-          async uninstall() {
-            return { status: 0, stdout: '{}', stderr: '' }
-          },
-          async probeMxc() {
-            return {
-              tier: 'base-container',
-              needsDaclAugmentation: false,
-              probes: {
-                baseContainerSupportsDenyPaths: true,
-                baseContainerSupportsIdentitylessLoopbackProxy: true,
-                baseContainerSupportsIngressHostLoopbackAllow: true,
-                uiCapabilities: {
-                  canBlockClipboardRead: true,
-                  canBlockClipboardWrite: true,
-                  canBlockInputInjection: true,
+        try {
+          registerWindowsSandboxNativeProvider({
+            kind: 'bun-ant',
+            hasMxcSdk: true,
+            async checkStatus() {
+              return {
+                user: { provisioned: false, credPresent: false },
+                wfp: { state: 'absent' },
+              }
+            },
+            async install() {
+              return { status: 0, stdout: '{}', stderr: '' }
+            },
+            async uninstall() {
+              return { status: 0, stdout: '{}', stderr: '' }
+            },
+            async probeMxc() {
+              return {
+                tier: 'base-container',
+                needsDaclAugmentation: false,
+                probes: {
+                  baseContainerSupportsDenyPaths: true,
+                  baseContainerSupportsIdentitylessLoopbackProxy: true,
+                  baseContainerSupportsIngressHostLoopbackAllow: true,
+                  uiCapabilities: {
+                    canBlockClipboardRead: true,
+                    canBlockClipboardWrite: true,
+                    canBlockInputInjection: true,
+                  },
                 },
-              },
-            }
-          },
-        })
+              }
+            },
+          })
 
-        Object.defineProperty(process, 'platform', {
-          value: 'win32',
-          configurable: true,
-        })
+          Object.defineProperty(process, 'platform', {
+            value: 'win32',
+            configurable: true,
+          })
 
-        await SandboxManager.ensureInitializedForWrap({ keepsSandboxOn: true })
-        expect(isSandboxDisabledThisSession()).toBe(false)
+          await SandboxManager.ensureInitializedForWrap({
+            keepsSandboxOn: true,
+          })
+          expect(isSandboxDisabledThisSession()).toBe(false)
+        } finally {
+          await SandboxManager.reset().catch(() => {})
+        }
       })
     } finally {
       platSpy.mockRestore()
@@ -346,6 +366,8 @@ describe('Windows srt-win @anthropic-ai/sandbox-runtime integration & cmd.exe /s
   })
 
   test('P1-7: cmd.exe /d /s /c wraps payload in outer quotes without backslash-escaping inner quotes', async () => {
+    const platformMod = await import('../../platform.js')
+    const settingsMod = await import('../../settings/settings.js')
     const platSpy = spyOn(platformMod, 'getPlatform').mockReturnValue('windows')
     const settingsObj = {
       sandbox: {

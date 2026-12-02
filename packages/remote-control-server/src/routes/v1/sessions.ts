@@ -7,7 +7,11 @@ import {
   archiveSession,
   resolveExistingSessionId,
 } from '../../services/session'
-import { createWorkItem, WorkDispatchError } from '../../services/work-dispatch'
+import {
+  createWorkItem,
+  validateWorkDispatchTarget,
+  WorkDispatchError,
+} from '../../services/work-dispatch'
 import { apiKeyAuth, acceptCliHeaders } from '../../auth/middleware'
 import { publishSessionEvent } from '../../services/transport'
 
@@ -17,6 +21,28 @@ const app = new Hono()
 app.post('/', acceptCliHeaders, apiKeyAuth, async c => {
   const body = await c.req.json()
   const username = c.get('username')
+
+  // R1-M5: Validate environment & JWT signing key BEFORE creating a session row
+  // so invalid dispatch requests fail consistently with no orphan archived rows.
+  if (body.environment_id) {
+    try {
+      validateWorkDispatchTarget(body.environment_id)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      logError(`[RCS] Rejected work dispatch target: ${message}`)
+      if (err instanceof WorkDispatchError) {
+        if (err.code === 'missing_api_key') {
+          return c.json(
+            { error: { type: 'server_not_configured', message } },
+            503,
+          )
+        }
+        return c.json({ error: { type: 'invalid_request', message } }, 400)
+      }
+      return c.json({ error: { type: 'work_dispatch_failed', message } }, 500)
+    }
+  }
+
   const session = createSession({ ...body, username })
 
   // Create work item if environment is specified
@@ -26,17 +52,21 @@ app.post('/', acceptCliHeaders, apiKeyAuth, async c => {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       logError(`[RCS] Failed to create work item: ${message}`)
-      if (err instanceof WorkDispatchError && err.code === 'missing_api_key') {
-        try {
-          archiveSession(session.id)
-        } catch {
-          // best-effort cleanup
-        }
-        return c.json(
-          { error: { type: 'server_not_configured', message } },
-          503,
-        )
+      try {
+        archiveSession(session.id)
+      } catch {
+        // best-effort cleanup
       }
+      if (err instanceof WorkDispatchError) {
+        if (err.code === 'missing_api_key') {
+          return c.json(
+            { error: { type: 'server_not_configured', message } },
+            503,
+          )
+        }
+        return c.json({ error: { type: 'invalid_request', message } }, 400)
+      }
+      return c.json({ error: { type: 'work_dispatch_failed', message } }, 500)
     }
   }
 

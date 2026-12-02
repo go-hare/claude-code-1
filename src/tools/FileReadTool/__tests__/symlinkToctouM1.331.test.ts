@@ -217,12 +217,17 @@ describe('M1: FileReadTool & fileToolApprovedOpen dual symlink-TOCTOU hardening'
     expect(stats.byPathSize).toBeLessThanOrEqual(512)
 
     // Evicted entry MUST fail CLOSED with PermissionCheckExpiredError on read lane
-    expect(() =>
-      takeApprovedFileToolPath(victimFile, 'tu-evict-0', 'read'),
-    ).toThrow(PermissionCheckExpiredError)
-    expect(() =>
-      takeApprovedFileToolPath(victimFile, 'tu-evict-0', 'read'),
-    ).toThrow(permissionCheckExpiredReadMessage(victimFile))
+    // and consume the eviction record cleanly on throw (R1-M1).
+    let evictedErr: unknown
+    try {
+      takeApprovedFileToolPath(victimFile, 'tu-evict-0', 'read')
+    } catch (e) {
+      evictedErr = e
+    }
+    expect(evictedErr).toBeInstanceOf(PermissionCheckExpiredError)
+    expect((evictedErr as Error).message).toBe(
+      permissionCheckExpiredReadMessage(victimFile),
+    )
 
     // Non-evicted recent entry still resolves cleanly
     const recentPath = join(dir, 'file-559.txt')
@@ -234,7 +239,26 @@ describe('M1: FileReadTool & fileToolApprovedOpen dual symlink-TOCTOU hardening'
     expect(recentApproved.has(recentPath)).toBe(true)
   })
 
-  test('A-M4: FileReadTool macOS screenshot altPath fallback enforces Read deny rules and approved-open binding', async () => {
+  test('R1-M1: long-session >4096 unconsumed evictions do NOT irreversibly poison future reads', async () => {
+    const dir = await makeTempDir('m1-no-poison-')
+    const freshFile = join(dir, 'fresh.txt')
+    await writeFile(freshFile, 'hello\n')
+
+    // Simulate >4096 unconsumed permission checks (e.g., long-running daemon)
+    for (let i = 0; i < 4700; i++) {
+      noteApprovedFileToolPath(join(dir, `stale-${i}.txt`), `tu-stale-${i}`)
+    }
+
+    // A brand-new toolUseId that was never evicted MUST NOT be poisoned
+    const approved = takeApprovedFileToolPath(
+      freshFile,
+      'tu-brand-new-after-churn',
+      'read',
+    )
+    expect(approved.has(freshFile)).toBe(true)
+  })
+
+  test('A-M4 / R1-H4: FileReadTool macOS screenshot altPath fallback enforces deny/symlink rules while supporting one-shot out-of-CWD reads & ENOENT', async () => {
     if (process.platform !== 'darwin') return
 
     // Valid minimal 1x1 transparent PNG
@@ -269,33 +293,73 @@ describe('M1: FileReadTool & fileToolApprovedOpen dual symlink-TOCTOU hardening'
       deniedBound.call({ file_path: requestedPath }, denyCtx),
     ).rejects.toThrow(/denied|blocked|permission/i)
 
-    // 2. When permitted, fallback routes through openReadBoundToApproval on altPath
+    // 2. R1-H4: Realistic non-bypassPermissions default mode with NO additionalWorkingDirectories
+    //    (one-shot approved out-of-CWD Desktop screenshot read) MUST succeed and bind via openReadBoundToApproval
     const openSpy = spyOn(approvedOpenMod, 'openReadBoundToApproval')
     try {
-      const allowDeps = createExplicitToolDeps({
+      const defaultOutOfCwdDeps = createExplicitToolDeps({
         permissions: () => ({
-          mode: 'bypassPermissions',
-          additionalWorkingDirectories: new Map([
-            [dir, { path: dir, source: 'session' }],
-          ]),
+          mode: 'default',
+          additionalWorkingDirectories: new Map(),
           alwaysAllowRules: {},
           alwaysDenyRules: {},
           alwaysAskRules: {},
-          isBypassPermissionsModeAvailable: true,
+          isBypassPermissionsModeAvailable: false,
         }),
       })
-      const allowedBound = FileReadTool.create(allowDeps)
-      const allowCtx = createToolCallContext({ toolUseId: 'tu-shot-allow' })
-      await allowedBound.checkPermissions?.(
+      const oneShotBound = FileReadTool.create(defaultOutOfCwdDeps)
+      const oneShotCtx = createToolCallContext({
+        toolUseId: 'tu-shot-oneshot-default',
+      })
+      const initialDecision = await oneShotBound.checkPermissions?.(
         { file_path: requestedPath },
-        allowCtx,
+        oneShotCtx,
       )
-      const res = await allowedBound.call(
+      expect(initialDecision?.behavior).toBe('ask')
+      // User approves once -> tool call() runs
+      const res = await oneShotBound.call(
         { file_path: requestedPath },
-        allowCtx,
+        oneShotCtx,
       )
       expect(res.data.type).toBe('image')
       expect(openSpy.mock.calls.some(call => call[0] === altPath)).toBe(true)
+
+      // 3. R1-H4: Missing out-of-CWD screenshot (neither space nor U+202F exists)
+      //    MUST produce ENOENT ("File does not exist"), NOT "Permission denied"
+      const missingRequested = join(
+        dir,
+        'Screenshot 2026-01-01 at 11.11.11 AM.png',
+      )
+      const missingCtx = createToolCallContext({ toolUseId: 'tu-shot-missing' })
+      await oneShotBound.checkPermissions?.(
+        { file_path: missingRequested },
+        missingCtx,
+      )
+      await expect(
+        oneShotBound.call({ file_path: missingRequested }, missingCtx),
+      ).rejects.toThrow(/File does not exist/i)
+
+      // 4. R1-H4: Symlink at altPath pointing elsewhere outside CWD MUST NOT bypass ask
+      const secretDir = await makeTempDir('m4-secret-')
+      const secretFile = join(secretDir, 'secret.png')
+      await writeFile(secretFile, TINY_PNG)
+      const symlinkRequested = join(
+        dir,
+        'Screenshot 2026-01-01 at 12.12.12 AM.png',
+      )
+      const symlinkAlt = join(
+        dir,
+        'Screenshot 2026-01-01 at 12.12.12\u202fAM.png',
+      )
+      await symlink(secretFile, symlinkAlt)
+      const symCtx = createToolCallContext({ toolUseId: 'tu-shot-symlink' })
+      await oneShotBound.checkPermissions?.(
+        { file_path: symlinkRequested },
+        symCtx,
+      )
+      await expect(
+        oneShotBound.call({ file_path: symlinkRequested }, symCtx),
+      ).rejects.toThrow(/requested permissions|denied|permission/i)
     } finally {
       openSpy.mockRestore()
     }

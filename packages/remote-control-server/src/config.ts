@@ -2,7 +2,10 @@ export const config = {
   version: process.env.RCS_VERSION || '0.1.0',
   port: parseInt(process.env.RCS_PORT || '3000', 10),
   host: process.env.RCS_HOST || '0.0.0.0',
-  apiKeys: (process.env.RCS_API_KEYS || '').split(',').filter(Boolean),
+  apiKeys: (process.env.RCS_API_KEYS || '')
+    .split(',')
+    .map(key => key.trim())
+    .filter(Boolean),
   baseUrl: process.env.RCS_BASE_URL || '',
   pollTimeout: parseInt(process.env.RCS_POLL_TIMEOUT || '8', 10),
   heartbeatInterval: parseInt(process.env.RCS_HEARTBEAT_INTERVAL || '20', 10),

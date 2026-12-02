@@ -103,6 +103,50 @@ describe('S5 + L2: Auto-updater redirect hardening, version validation, and offi
       (crossOriginOpts.headers as Record<string, string>)['X-Custom'],
     ).toBe('safe')
     expect(crossOriginOpts.auth).toBeUndefined()
+
+    // 5. R1-M6: Cross-port redirect where options.host lacks :port alongside options.port MUST strip credentials
+    const crossPortHostOpts: Record<string, unknown> = {
+      protocol: 'https:',
+      host: 'downloads.claude.ai',
+      port: 8443,
+      path: '/releases/2.1.331',
+      headers: {
+        Authorization: 'Bearer secret-port-token',
+        Cookie: 'session=port-secret',
+        'X-Keep': 'ok',
+      },
+      auth: 'user:pass',
+    }
+    const portGuard = createReleaseRedirectGuard(
+      'https://downloads.claude.ai/releases/latest',
+    )
+    portGuard(crossPortHostOpts, { headers: {}, statusCode: 302 })
+    expect(
+      (crossPortHostOpts.headers as Record<string, string>).Authorization,
+    ).toBeUndefined()
+    expect(
+      (crossPortHostOpts.headers as Record<string, string>).Cookie,
+    ).toBeUndefined()
+    expect(
+      (crossPortHostOpts.headers as Record<string, string>)['X-Keep'],
+    ).toBe('ok')
+    expect(crossPortHostOpts.auth).toBeUndefined()
+
+    // 6. R1-M6: Bare IPv6 options.host + options.port MUST preserve port and strip cross-port credentials
+    const ipv6PortOpts: Record<string, unknown> = {
+      protocol: 'https:',
+      host: '2001:db8::1',
+      port: 8443,
+      path: '/releases/2.1.331',
+      headers: { Authorization: 'Bearer ipv6-secret' },
+    }
+    const ipv6Guard = createReleaseRedirectGuard(
+      'https://[2001:db8::1]/releases/latest',
+    )
+    ipv6Guard(ipv6PortOpts, { headers: {}, statusCode: 302 })
+    expect(
+      (ipv6PortOpts.headers as Record<string, string>).Authorization,
+    ).toBeUndefined()
   })
 
   test('S5: fetchReleaseWithRetry strips Authorization header across origins on real HTTP redirect', async () => {

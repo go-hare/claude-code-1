@@ -636,7 +636,15 @@ describe('Official 2.1.331 TurnHandoffManager multi-tenant state machine & secur
       }).success,
     ).toBe(true)
 
-    // P2-5: hydrateFromHandoffSnapshot calls JSON.stringify once (no double stringify in schema refine)
+    // P2-5: hydrateFromHandoffSnapshot calls JSON.stringify once (no double stringify in schema refine).
+    // Warm up Zod v4's one-time JIT compiler for staged_files before spying on JSON.stringify,
+    // since cold Zod JIT compilation calls JSON.stringify on schema property names.
+    TurnHandoffSnapshotSchema.safeParse({
+      v: 1,
+      worker_epoch: 1,
+      session_id: 'sess-jit-warmup',
+      staged_files: [{ path: 'warmup.ts', content: '' }],
+    })
     const manager = new TurnHandoffManager()
     const stringifySpy = spyOn(JSON, 'stringify')
     try {

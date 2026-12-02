@@ -303,7 +303,7 @@ export function formatThrownErrorHeader(err: unknown): string {
   }
   if (typeof err === 'object') {
     if (utilTypes.isProxy(err)) return '[Proxy]'
-    if (err instanceof Error) {
+    if (utilTypes.isNativeError(err)) {
       const nameRaw = readSafeErrorDataString(err, 'name')
       const message = readSafeErrorDataString(err, 'message') ?? ''
       const name = nameRaw && nameRaw.length > 0 ? nameRaw : 'Error'

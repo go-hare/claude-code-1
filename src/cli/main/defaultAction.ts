@@ -104,7 +104,6 @@ import { setAllHookEventsEnabled } from '../../utils/hooks/hookEvents.js'
 import { safeParseJSON } from '../../utils/json.js'
 import { logError } from '../../utils/log.js'
 import { applyConfigEnvironmentVariables } from '../../utils/managedEnv.js'
-import { configureGlobalAgents } from '../../utils/proxy.js'
 import {
   getDefaultMainLoopModel,
   getUserSpecifiedModelSetting,
@@ -1178,28 +1177,27 @@ export async function runDefaultAction(params: {
   }
 
   if (getIsNonInteractiveSession()) {
-    const prevTransportEnv = [
-      process.env.HTTPS_PROXY,
-      process.env.https_proxy,
-      process.env.HTTP_PROXY,
-      process.env.http_proxy,
-      process.env.NO_PROXY,
-      process.env.no_proxy,
-      process.env.ANTHROPIC_BASE_URL,
-    ]
+    const transportEnvKeys = [
+      'HTTPS_PROXY',
+      'https_proxy',
+      'HTTP_PROXY',
+      'http_proxy',
+      'ALL_PROXY',
+      'all_proxy',
+      'NO_PROXY',
+      'no_proxy',
+      'ANTHROPIC_BASE_URL',
+      'NODE_EXTRA_CA_CERTS',
+      'CLAUDE_CODE_CLIENT_CERT',
+      'CLAUDE_CODE_CLIENT_KEY',
+    ] as const
+    const prevTransportEnv = transportEnvKeys.map(k => process.env[k])
     applyConfigEnvironmentVariables()
-    const nextTransportEnv = [
-      process.env.HTTPS_PROXY,
-      process.env.https_proxy,
-      process.env.HTTP_PROXY,
-      process.env.http_proxy,
-      process.env.NO_PROXY,
-      process.env.no_proxy,
-      process.env.ANTHROPIC_BASE_URL,
-    ]
-    if (nextTransportEnv.some((v, i) => v !== prevTransportEnv[i])) {
-      configureGlobalAgents()
+    if (
+      transportEnvKeys.some((k, i) => process.env[k] !== prevTransportEnv[i])
+    ) {
       resetGrowthBook({ preservePendingExposures: true })
+      void initializeGrowthBook()
     }
     void getSystemContext()
     void getUserContext()

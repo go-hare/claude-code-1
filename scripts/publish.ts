@@ -306,6 +306,27 @@ function copyBundledWorkflowsToPlatformPkg(platformKey: string): void {
     copied++
   }
   if (copied > 0) {
+    // Verify the platform package manifest publishes workflow/bundled assets.
+    const pkgJsonPath = join(ROOT, info.pkgDir, 'package.json')
+    if (existsSync(pkgJsonPath)) {
+      const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8')) as {
+        files?: unknown
+      }
+      const pkgFiles = Array.isArray(pkg.files) ? pkg.files : []
+      const hasWorkflowEntry = pkgFiles.some(
+        entry =>
+          entry === 'workflow' ||
+          entry === 'workflow/' ||
+          entry === 'workflow/bundled' ||
+          entry === 'workflow/bundled/',
+      )
+      if (!hasWorkflowEntry) {
+        console.error(
+          `Platform package manifest ${pkgJsonPath} is missing "workflow/" or "workflow/bundled" in "files"`,
+        )
+        process.exit(1)
+      }
+    }
     console.log(`Copied ${copied} bundled workflow(s) to ${destDir}`)
   }
 }

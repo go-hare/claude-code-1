@@ -101,6 +101,29 @@ describe('Auditor A M3: ssrfGuardedOidcFetch DNS error handling & decompression'
         res.end(gzipSync(Buffer.alloc(10_000, 'A')))
         return
       }
+      if (req.url === '/zipbomb-3layer') {
+        res.writeHead(200, {
+          'Content-Type': 'text/plain',
+          'Content-Encoding': 'gzip, gzip, gzip',
+        })
+        const layer1 = gzipSync(Buffer.alloc(64_000, 'B'))
+        const layer2 = gzipSync(layer1)
+        const layer3 = gzipSync(layer2)
+        res.end(layer3)
+        return
+      }
+      if (req.url === '/slow-gzip') {
+        res.writeHead(200, {
+          'Content-Type': 'text/plain',
+          'Content-Encoding': 'gzip',
+        })
+        // Send partial gzip stream and keep connection open until client aborts
+        const partial = gzipSync(
+          Buffer.from('partial-stream-payload'),
+        ).subarray(0, 10)
+        res.write(partial)
+        return
+      }
       res.writeHead(404)
       res.end()
     })
@@ -151,5 +174,39 @@ describe('Auditor A M3: ssrfGuardedOidcFetch DNS error handling & decompression'
         },
       ),
     ).rejects.toThrow(/exceeded maximum size/i)
+
+    // R1-M7: 3-layer compressed zip bomb (gzip, gzip, gzip) is capped and rejected
+    await expect(
+      executeSsrfBoundFetchHop(
+        new URL(`http://idp.example:${srv.port}/zipbomb-3layer`),
+        undefined,
+        {
+          lookup: loopbackLookup,
+          allowLoopback: true,
+          maxResponseBytes: 1024,
+        },
+      ),
+    ).rejects.toThrow(/exceeded maximum size/i)
+
+    // R1-M7: Aborting while a compressed response stream is active tears down decoders/res cleanly
+    const abortController = new AbortController()
+    const abortTimer = setTimeout(() => {
+      abortController.abort(new Error('client-cancelled-gzip'))
+    }, 30)
+    try {
+      await expect(
+        executeSsrfBoundFetchHop(
+          new URL(`http://idp.example:${srv.port}/slow-gzip`),
+          { signal: abortController.signal },
+          {
+            lookup: loopbackLookup,
+            allowLoopback: true,
+            maxResponseBytes: 1024,
+          },
+        ),
+      ).rejects.toThrow(/client-cancelled-gzip/i)
+    } finally {
+      clearTimeout(abortTimer)
+    }
   })
 })

@@ -109,25 +109,22 @@ type PendingApprovalEntry = {
 type PendingApprovalStore = {
   byPath: Map<string, PendingApprovalEntry[]>
   byToolUse: Map<string, Set<string>>
-  evictedToolUseKeys: Set<string>
-  evictedPoisoned: boolean
-  evictedUntaggedPaths: Set<string>
-  evictedUntaggedPoisoned: boolean
+  evictedToolUseKeys: Map<string, number>
+  evictedUntaggedPaths: Map<string, number>
 }
 
 const MAX_PENDING_PER_PATH = 64
 const MAX_PENDING_BY_TOOL_USE = 512
 const MAX_EVICTED_TOOL_USE_KEYS = 4096
+const EVICTED_APPROVAL_TTL_MS = 10 * 60 * 1000
 
 const fallbackFileToolApprovedOpenSession = { root: {} as object }
 const pendingApprovalBySession = new RootSessionSlot<PendingApprovalStore>(
   () => ({
     byPath: new Map(),
     byToolUse: new Map(),
-    evictedToolUseKeys: new Set(),
-    evictedPoisoned: false,
-    evictedUntaggedPaths: new Set(),
-    evictedUntaggedPoisoned: false,
+    evictedToolUseKeys: new Map(),
+    evictedUntaggedPaths: new Map(),
   }),
 )
 
@@ -153,17 +150,29 @@ function parsePendingToolUseKey(
   return { toolUseId: key.slice(0, sep), absolute: key.slice(sep + 1) }
 }
 
+function pruneExpiredEvictions(map: Map<string, number>, now: number): void {
+  for (const [k, evictedAt] of map) {
+    if (now - evictedAt > EVICTED_APPROVAL_TTL_MS) {
+      map.delete(k)
+    } else {
+      // Map preserves insertion order; timestamps are monotonically non-decreasing.
+      break
+    }
+  }
+}
+
 function recordEvictedToolUseKey(
   store: PendingApprovalStore,
   key: string,
 ): void {
-  store.evictedToolUseKeys.add(key)
-  if (store.evictedToolUseKeys.size > MAX_EVICTED_TOOL_USE_KEYS) {
-    store.evictedPoisoned = true
-    const oldest = store.evictedToolUseKeys.values().next().value
-    if (oldest !== undefined) {
-      store.evictedToolUseKeys.delete(oldest)
-    }
+  const now = Date.now()
+  pruneExpiredEvictions(store.evictedToolUseKeys, now)
+  store.evictedToolUseKeys.delete(key)
+  store.evictedToolUseKeys.set(key, now)
+  while (store.evictedToolUseKeys.size > MAX_EVICTED_TOOL_USE_KEYS) {
+    const oldest = store.evictedToolUseKeys.keys().next().value
+    if (oldest === undefined) break
+    store.evictedToolUseKeys.delete(oldest)
   }
 }
 
@@ -171,14 +180,22 @@ function recordEvictedUntaggedPath(
   store: PendingApprovalStore,
   absolute: string,
 ): void {
-  store.evictedUntaggedPaths.add(absolute)
-  if (store.evictedUntaggedPaths.size > MAX_EVICTED_TOOL_USE_KEYS) {
-    store.evictedUntaggedPoisoned = true
-    const oldest = store.evictedUntaggedPaths.values().next().value
-    if (oldest !== undefined) {
-      store.evictedUntaggedPaths.delete(oldest)
-    }
+  const now = Date.now()
+  pruneExpiredEvictions(store.evictedUntaggedPaths, now)
+  store.evictedUntaggedPaths.delete(absolute)
+  store.evictedUntaggedPaths.set(absolute, now)
+  while (store.evictedUntaggedPaths.size > MAX_EVICTED_TOOL_USE_KEYS) {
+    const oldest = store.evictedUntaggedPaths.keys().next().value
+    if (oldest === undefined) break
+    store.evictedUntaggedPaths.delete(oldest)
   }
+}
+
+function consumeValidEviction(map: Map<string, number>, key: string): boolean {
+  const evictedAt = map.get(key)
+  if (evictedAt === undefined) return false
+  map.delete(key)
+  return Date.now() - evictedAt <= EVICTED_APPROVAL_TTL_MS
 }
 
 function removeFromPathQueue(
@@ -279,6 +296,26 @@ export function noteApprovedFileToolPath(
 }
 
 /**
+ * Roll back a pre-permission snapshot when `checkPermissions` returned `deny`
+ * so denied tool checks do not accumulate unconsumed entries in `byToolUse`.
+ */
+export function discardApprovedFileToolPath(
+  filePath: string,
+  toolUseId?: string,
+): void {
+  const absolute = expandPath(filePath)
+  const store = getPendingApprovalStore()
+  if (toolUseId !== undefined) {
+    const key = pendingToolUseKey(toolUseId, absolute)
+    store.byToolUse.delete(key)
+    removeFromPathQueue(store, absolute, e => e.toolUseId === toolUseId)
+    getBootstrapSession().writePermissionStash.consume(toolUseId, absolute)
+  } else {
+    removeFromPathQueue(store, absolute, e => e.toolUseId === undefined)
+  }
+}
+
+/**
  * densable `i3` @176443367 — consume writePermissionStash, else per-toolUseId
  * or ref-counted per-path pending snapshot (so concurrent reads/writes of the
  * same path never evict each other's pre-permission snapshot). Evicted entries
@@ -315,9 +352,10 @@ export function takeApprovedFileToolPath(
       removeFromPathQueue(store, absolute, e => e.toolUseId === toolUseId)
       return byId
     }
-    // Security (M4): fail CLOSED when this toolUseId's approval snapshot was
-    // evicted (never fall back to re-snapshotting the current on-disk symlink).
-    if (store.evictedToolUseKeys.has(key) || store.evictedPoisoned) {
+    // Security (M4 / R1-M1): fail CLOSED when this toolUseId's approval snapshot was
+    // evicted within TTL, and consume (delete) the eviction key on throw rather than
+    // latching an irreversible session-wide poison flag.
+    if (consumeValidEviction(store.evictedToolUseKeys, key)) {
       throw new PermissionCheckExpiredError(
         lane === 'write'
           ? permissionCheckExpiredWriteMessage(absolute)
@@ -333,10 +371,7 @@ export function takeApprovedFileToolPath(
     if (untagged !== undefined) {
       return untagged.hops
     }
-    if (
-      store.evictedUntaggedPaths.delete(absolute) ||
-      store.evictedUntaggedPoisoned
-    ) {
+    if (consumeValidEviction(store.evictedUntaggedPaths, absolute)) {
       throw new PermissionCheckExpiredError(
         lane === 'write'
           ? permissionCheckExpiredWriteMessage(absolute)
@@ -354,10 +389,7 @@ export function takeApprovedFileToolPath(
     }
     return entry.hops
   }
-  if (
-    store.evictedUntaggedPaths.delete(absolute) ||
-    store.evictedUntaggedPoisoned
-  ) {
+  if (consumeValidEviction(store.evictedUntaggedPaths, absolute)) {
     throw new PermissionCheckExpiredError(
       lane === 'write'
         ? permissionCheckExpiredWriteMessage(absolute)
@@ -372,9 +404,7 @@ export function clearApprovedFileToolPathsForTests(): void {
   store.byPath.clear()
   store.byToolUse.clear()
   store.evictedToolUseKeys.clear()
-  store.evictedPoisoned = false
   store.evictedUntaggedPaths.clear()
-  store.evictedUntaggedPoisoned = false
 }
 
 export function getPendingApprovalStoreStatsForTests(): {

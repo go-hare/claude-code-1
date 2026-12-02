@@ -47,7 +47,6 @@ import { isEnvTruthy, isRunningOnHomespace } from './utils/envUtils.js';
 import { type FpsMetrics, FpsTracker } from './utils/fpsTracker.js';
 import { updateGithubRepoPathMapping } from './utils/githubRepoPathMapping.js';
 import { applyConfigEnvironmentVariables } from './utils/managedEnv.js';
-import { configureGlobalAgents } from './utils/proxy.js';
 import type { PermissionMode } from './utils/permissions/PermissionMode.js';
 import {
   getFrameTimingLogPath,
@@ -271,6 +270,43 @@ function setupScreensResult(
   return { onboardingShown, mcpApprovalSkipWarning };
 }
 
+const TRANSPORT_ENV_KEYS = [
+  'HTTPS_PROXY',
+  'https_proxy',
+  'HTTP_PROXY',
+  'http_proxy',
+  'ALL_PROXY',
+  'all_proxy',
+  'NO_PROXY',
+  'no_proxy',
+  'ANTHROPIC_BASE_URL',
+  'NODE_EXTRA_CA_CERTS',
+  'CLAUDE_CODE_CLIENT_CERT',
+  'CLAUDE_CODE_CLIENT_KEY',
+] as const;
+
+/**
+ * Apply settings-configured environment variables (which already reconfigures
+ * global proxy/CA/mTLS agents internally) and reset + re-initialize GrowthBook
+ * whenever transport/proxy/CA/mTLS env vars changed so interactive sessions do
+ * not stay stuck with a torn-down GrowthBook client (`state.client === null`).
+ */
+export function applyConfigEnvAndRefreshGrowthBook(opts?: { onInitError?: (err: unknown) => void }): boolean {
+  const prevTransportEnv = TRANSPORT_ENV_KEYS.map(key => process.env[key]);
+  applyConfigEnvironmentVariables();
+  const changed = TRANSPORT_ENV_KEYS.some((key, idx) => process.env[key] !== prevTransportEnv[idx]);
+  if (changed) {
+    resetGrowthBook({ preservePendingExposures: true });
+    const initPromise = initializeGrowthBook();
+    if (opts?.onInitError) {
+      void initPromise.catch(opts.onInitError);
+    } else {
+      void initPromise;
+    }
+  }
+  return changed;
+}
+
 export async function showSetupScreens(
   root: Root,
   permissionMode: PermissionMode,
@@ -400,29 +436,7 @@ export async function showSetupScreens(
   // In bypass mode (CI/CD, automation), we trust the environment so apply all variables
   // In normal mode, this happens after the trust dialog is accepted
   // This includes potentially dangerous environment variables from untrusted sources
-  const prevTransportEnv = [
-    process.env.HTTPS_PROXY,
-    process.env.https_proxy,
-    process.env.HTTP_PROXY,
-    process.env.http_proxy,
-    process.env.NO_PROXY,
-    process.env.no_proxy,
-    process.env.ANTHROPIC_BASE_URL,
-  ];
-  applyConfigEnvironmentVariables();
-  const nextTransportEnv = [
-    process.env.HTTPS_PROXY,
-    process.env.https_proxy,
-    process.env.HTTP_PROXY,
-    process.env.http_proxy,
-    process.env.NO_PROXY,
-    process.env.no_proxy,
-    process.env.ANTHROPIC_BASE_URL,
-  ];
-  if (nextTransportEnv.some((v, i) => v !== prevTransportEnv[i])) {
-    configureGlobalAgents();
-    resetGrowthBook({ preservePendingExposures: true });
-  }
+  applyConfigEnvAndRefreshGrowthBook();
 
   // Initialize telemetry after env vars are applied so OTEL endpoint env vars and
   // otelHeadersHelper (which requires trust to execute) are available.

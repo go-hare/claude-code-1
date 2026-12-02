@@ -238,6 +238,20 @@ export class QueryEngine {
             setMainLoopModelOverride(latch.previousOverride)
           }
           clearRefusalFallbackModelLatch('model_pick')
+          // R1-M2: Clear any main-loop model override and inline flag-settings
+          // `model` key so `set_model({ model: null })` genuinely resets to the
+          // default model instead of falling through to a prior flag model.
+          setMainLoopModelOverride(undefined)
+          const existingFlagSettings = getFlagSettingsInline()
+          if (
+            existingFlagSettings &&
+            Object.hasOwn(existingFlagSettings, 'model')
+          ) {
+            const { model: _droppedFlagModel, ...restFlagSettings } =
+              existingFlagSettings
+            setFlagSettingsInline(restFlagSettings)
+            settingsChangeDetector.notifyChange('flagSettings')
+          }
           this.config.userSpecifiedModel = intent.model ?? undefined
           this.setModelSupersededFlagModel = true
         } else if (intent.type === 'set_max_thinking_tokens') {
@@ -250,6 +264,7 @@ export class QueryEngine {
         } else if (intent.type === 'apply_flag_settings') {
           const valid = this.applyFlagSettingsOverlay(intent.settings, true)
           if (valid && Object.hasOwn(intent.settings, 'model')) {
+            this.config.userSpecifiedModel = undefined
             this.setModelSupersededFlagModel = false
           }
         }

@@ -74,6 +74,7 @@ import {
   readNotebook,
 } from 'src/utils/notebook.js'
 import {
+  discardApprovedFileToolPath,
   noteApprovedFileToolPath,
   openReadBoundToApproval,
   snapshotApprovedReadIdentity,
@@ -873,11 +874,15 @@ export const FileReadTool = buildTool({
           resolvedFilePath !== input.file_path
             ? { ...input, file_path: resolvedFilePath }
             : input
-        return checkReadPermissionForTool(
+        const decision = checkReadPermissionForTool(
           FileReadTool,
           resolvedInput,
           deps.permissions(),
         )
+        if (decision.behavior === 'deny') {
+          discardApprovedFileToolPath(resolvedFilePath, callCtx?.toolUseId)
+        }
+        return decision
       },
       async validateInput({ file_path, pages, ...rest }) {
         // densable BT() && xd(n) — named host is not forwarded (errorCode 14)
@@ -1175,9 +1180,12 @@ export const FileReadTool = buildTool({
             const altPath = getAlternateScreenshotPath(fullFilePath)
             if (altPath) {
               try {
-                // Security (M4): route macOS screenshot alternate path through
-                // permission checks, cross-machine chat check, and approved-open
-                // symlink binding rather than bypassing them in callInner.
+                // Security (M4 / R1-H4): route macOS screenshot alternate path
+                // through deny rules, cross-machine chat check, and approved-open
+                // symlink binding, while allowing one-shot approved out-of-CWD
+                // regular screenshot reads (same parent directory, differing only
+                // in space vs U+202F before AM/PM) and preserving ENOENT when the
+                // alternate path also does not exist.
                 noteApprovedFileToolPath(altPath, callCtx.toolUseId)
                 const altPermission = await checkReadPermissionForTool(
                   FileReadTool,
@@ -1189,7 +1197,7 @@ export const FileReadTool = buildTool({
                   callCtx.toolUseId,
                   'read',
                 )
-                if (altPermission.behavior !== 'allow') {
+                if (altPermission.behavior === 'deny') {
                   throw new Error(
                     altPermission.message ||
                       `Permission denied to read ${altPath}`,
@@ -1203,6 +1211,23 @@ export const FileReadTool = buildTool({
                     toolName: FILE_READ_TOOL_NAME,
                   },
                 )
+                // Check existence / symlink status before rejecting 'ask' so a
+                // missing out-of-CWD alternate screenshot falls through to ENOENT
+                // and a symlink alternate outside allowed dirs cannot bypass ask.
+                const altStat = await lstat(altPath)
+                const isSameParentOutOfCwdAsk =
+                  altPermission.behavior === 'ask' &&
+                  altPermission.decisionReason?.type === 'workingDir' &&
+                  !altStat.isSymbolicLink()
+                if (
+                  altPermission.behavior !== 'allow' &&
+                  !isSameParentOutOfCwdAsk
+                ) {
+                  throw new Error(
+                    altPermission.message ||
+                      `Permission denied to read ${altPath}`,
+                  )
+                }
                 const altPinnedInode =
                   getPlatform() === 'macos'
                     ? await snapshotApprovedReadIdentity(altApprovedPaths)

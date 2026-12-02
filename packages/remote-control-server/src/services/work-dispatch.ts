@@ -48,11 +48,12 @@ function encodeWorkSecret(sessionId: string): string {
   return Buffer.from(JSON.stringify(payload)).toString('base64url')
 }
 
-export async function createWorkItem(
-  environmentId: string,
-  sessionId: string,
-): Promise<string> {
-  // Validate environment exists and is active
+/**
+ * Pre-validate that `environmentId` exists, is active, and a JWT signing key
+ * (`RCS_API_KEYS`) is configured BEFORE creating a session row so invalid
+ * dispatch requests never leave orphaned archived sessions behind.
+ */
+export function validateWorkDispatchTarget(environmentId: string): void {
   const env = storeGetEnvironment(environmentId)
   if (!env) {
     throw new WorkDispatchError(
@@ -66,6 +67,19 @@ export async function createWorkItem(
       `Environment ${environmentId} is not active (status: ${env.status})`,
     )
   }
+  if (!hasJwtSigningKey()) {
+    throw new WorkDispatchError(
+      'missing_api_key',
+      'No API key configured (RCS_API_KEYS) for worker JWT signing',
+    )
+  }
+}
+
+export async function createWorkItem(
+  environmentId: string,
+  sessionId: string,
+): Promise<string> {
+  validateWorkDispatchTarget(environmentId)
 
   const secret = encodeWorkSecret(sessionId)
   const record = storeCreateWorkItem({ environmentId, sessionId, secret })

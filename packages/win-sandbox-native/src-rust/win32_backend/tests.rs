@@ -338,15 +338,36 @@ fn enforces_self_sid_refusal_and_security_helpers() {
     assert!(!deny_ace_applies_to_target(WIN_OBJECT_INHERIT_ACE_FLAG, true));
     assert!(deny_ace_applies_to_target(0, false));
 
-    // M5: WFP filters 3 & 4 omitted under --no-net or --no-allow-loopback without explicit proxy range
-    assert!(!should_install_proxy_loopback_filters(false, false, false));
+    // R1-H2: Owner SID eligibility for Low-IL lowering and Low->Medium restoration
+    assert!(is_owner_sid_eligible_for_low_il(user_sid, Some(user_sid)));
+    assert!(!is_owner_sid_eligible_for_low_il(user_sid, None));
+    assert!(!is_owner_sid_eligible_for_low_il(
+        "S-1-5-21-100-200-300-1002",
+        Some(user_sid)
+    ));
+    assert!(!is_owner_sid_eligible_for_low_il(
+        "S-1-5-32-544",
+        Some("S-1-5-32-544")
+    ));
+    assert!(!is_owner_sid_eligible_for_low_il(
+        "S-1-5-18",
+        Some(user_sid)
+    ));
+
+    // R1-C2: Narrow TCP-only proxy-range WFP filters (3 & 4) stay installed unless `--no-net`
+    // is explicitly passed to `install`. Per-command `--no-net` is decoupled from demanding
+    // proxy-range filter uninstall on normal proxy-installed machines, while an explicit
+    // `--no-net` install fails closed if loopback or proxy-range permit filters remain active.
+    assert!(should_install_proxy_loopback_filters(false, false, false));
     assert!(!should_install_proxy_loopback_filters(true, true, true));
+    assert!(!should_install_proxy_loopback_filters(false, true, false));
     assert!(should_install_proxy_loopback_filters(false, false, true));
     assert!(should_install_proxy_loopback_filters(true, false, false));
     assert!(enforce_no_net_wfp_policy(true, false, true).is_err());
+    assert!(enforce_no_net_wfp_policy(true, true, false).is_err());
     assert!(enforce_no_net_wfp_policy(true, false, false).is_ok());
-    assert!(enforce_no_net_wfp_policy(true, true, true).is_ok());
     assert!(enforce_no_net_wfp_policy(false, false, true).is_ok());
+    assert!(enforce_no_net_wfp_policy(false, true, true).is_ok());
 
     // S3: Tracked ACL map + schema_version 4 + file identity & live ACE verification
     let legacy_arr =
@@ -596,11 +617,21 @@ fn windows_backend_invariants_s1_s2_s3_and_regressions() {
     assert!(win_src.contains("OWNER_SECURITY_INFORMATION"));
     assert!(win_src.contains("LABEL_SECURITY_INFORMATION"));
     assert!(win_src.contains("is_integrity_level_eligible_for_medium_restore"));
-    // M5: INHERIT_ONLY_ACE rejected, TCP-only proxy WFP filters, no-net WFP policy enforced
+    // M5 / R1-C2 / R1-H2 / R1-M3: INHERIT_ONLY_ACE rejected, TCP-only proxy WFP filters,
+    // no-net WFP policy, owner eligibility before Low-IL lowering, trusted realUserSid in
+    // wfp-config.json, unconditional /remove:g on uninstall, and SeTakeOwnershipPrivilege.
     assert!(win_src.contains("deny_ace_applies_to_target(hdr.ace_flags, is_dir)"));
     assert!(win_src.contains("should_install_proxy_loopback_filters("));
     assert!(win_src.contains("enforce_no_net_wfp_policy("));
     assert!(win_src.contains("FWPM_CONDITION_IP_PROTOCOL"));
+    assert!(win_src.contains("is_path_eligible_for_low_il("));
+    assert!(win_src.contains("is_owner_sid_eligible_for_low_il("));
+    assert!(win_src.contains("persisted_real_user_sid"));
+    assert!(win_src.contains("SeTakeOwnershipPrivilege"));
+    assert!(win_src.contains("LookupPrivilegeValueW"));
+    assert!(win_src.contains("AdjustTokenPrivileges"));
+    let main_src = include_str!("../main.rs");
+    assert!(main_src.contains("if opts.no_net {\n        opts.allow_loopback = false;\n    }"));
     // L4: No redundant case-insensitive http_proxy/https_proxy overwrites in win_process.rs
     let win_process_src = include_str!("win_process.rs");
     assert!(!win_process_src.contains(r#"set_final_var("http_proxy""#));

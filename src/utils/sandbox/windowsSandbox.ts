@@ -19,7 +19,9 @@ import {
   X509Certificate,
 } from 'node:crypto'
 import {
+  accessSync,
   closeSync,
+  constants as fsConstants,
   existsSync,
   fstatSync,
   lstatSync,
@@ -134,6 +136,7 @@ export type WindowsMxcProbeResult = {
 
 export type WindowsInstallOptions = {
   allowLoopback?: boolean
+  noNet?: boolean
   sublayerGuid?: string
   proxyPortRange?: readonly [number, number]
   timeoutMs?: number
@@ -260,6 +263,7 @@ export type WindowsSandboxInstallFlowOptions = {
   caDir?: string
   willTlsTerminate?: boolean
   allowLoopback?: boolean
+  noNet?: boolean
   sublayerGuid?: string
   proxyPortRange?: readonly [number, number]
 }
@@ -530,6 +534,7 @@ export function adaptSrtWinNativeProvider(
       try {
         const status = await srtProvider.install({
           allowLoopback: installOpts?.allowLoopback,
+          noNet: installOpts?.noNet,
           sublayerGuid: installOpts?.sublayerGuid,
           proxyPortRange: installOpts?.proxyPortRange
             ? [installOpts.proxyPortRange[0], installOpts.proxyPortRange[1]]
@@ -1507,23 +1512,54 @@ function queryNativeWindowsSystemRootViaFfi(): string | null {
   return null
 }
 
+const VERIFIED_SYSTEM32_PE_BINARIES = [
+  'icacls.exe',
+  'ntoskrnl.exe',
+  'kernel32.dll',
+  'ntdll.dll',
+  'whoami.exe',
+] as const
+
+function isVerifiedWindowsPeBinary(filePath: string): boolean {
+  rejectWindowsCaSymlinksAndReparsePoints(filePath, { platform: 'win32' })
+  const st = lstatSync(filePath)
+  if (!st.isFile() || st.isSymbolicLink() || st.size < 4096) {
+    return false
+  }
+  const fd = openSync(filePath, 'r')
+  try {
+    const fdStat = fstatSync(fd)
+    if (!fdStat.isFile() || fdStat.size < 4096) {
+      return false
+    }
+    const header = Buffer.alloc(2)
+    const bytesRead = readSync(fd, header, 0, 2, 0)
+    return bytesRead === 2 && header[0] === 0x4d && header[1] === 0x5a
+  } finally {
+    closeSync(fd)
+  }
+}
+
+function isReadOnlySystem32Dir(systemRoot: string): boolean {
+  try {
+    accessSync(win32.join(systemRoot, 'System32'), fsConstants.W_OK)
+    return false
+  } catch {
+    return true
+  }
+}
+
 function isVerifiedWindowsSystem32Root(systemRoot: string): boolean {
   try {
     const sys32Dir = win32.join(systemRoot, 'System32')
-    const icaclsPath = win32.join(sys32Dir, 'icacls.exe')
-    const kernelPath = win32.join(sys32Dir, 'ntoskrnl.exe')
     rejectWindowsCaSymlinksAndReparsePoints(systemRoot, { platform: 'win32' })
     rejectWindowsCaSymlinksAndReparsePoints(sys32Dir, { platform: 'win32' })
-    rejectWindowsCaSymlinksAndReparsePoints(icaclsPath, { platform: 'win32' })
-    rejectWindowsCaSymlinksAndReparsePoints(kernelPath, { platform: 'win32' })
-    const icaclsStat = lstatSync(icaclsPath)
-    const kernelStat = lstatSync(kernelPath)
-    return (
-      icaclsStat.isFile() &&
-      !icaclsStat.isSymbolicLink() &&
-      kernelStat.isFile() &&
-      !kernelStat.isSymbolicLink()
-    )
+    for (const bin of VERIFIED_SYSTEM32_PE_BINARIES) {
+      if (!isVerifiedWindowsPeBinary(win32.join(sys32Dir, bin))) {
+        return false
+      }
+    }
+    return true
   } catch {
     return false
   }
@@ -1542,15 +1578,26 @@ export function resolveTrustedWindowsSystemRoot(
   if (nativeRoot && isVerifiedWindowsSystem32Root(nativeRoot)) {
     return nativeRoot
   }
-  if (isVerifiedWindowsSystem32Root(defaultRoot)) {
+  const candidate = process.env.SystemRoot?.trim().replace(/\//g, '\\')
+  const candidateVerified =
+    candidate !== undefined &&
+    STRICT_WINDOWS_SYSTEM_ROOT_RE.test(candidate) &&
+    candidate.toLowerCase() !== defaultRoot.toLowerCase() &&
+    isVerifiedWindowsSystem32Root(candidate)
+  const defaultVerified = isVerifiedWindowsSystem32Root(defaultRoot)
+  if (defaultVerified) {
+    // Prefer C:\Windows unless it is user-writable (fake non-OS-drive drop)
+    // while a strict SystemRoot candidate has a protected read-only System32.
+    if (
+      candidateVerified &&
+      !isReadOnlySystem32Dir(defaultRoot) &&
+      isReadOnlySystem32Dir(candidate)
+    ) {
+      return candidate
+    }
     return defaultRoot
   }
-  const candidate = process.env.SystemRoot?.trim().replace(/\//g, '\\')
-  if (
-    candidate &&
-    STRICT_WINDOWS_SYSTEM_ROOT_RE.test(candidate) &&
-    isVerifiedWindowsSystem32Root(candidate)
-  ) {
+  if (candidateVerified) {
     return candidate
   }
   return defaultRoot
@@ -1778,7 +1825,7 @@ function resolveWindowsRealUserSid(
   }
   try {
     const systemRoot = resolveTrustedWindowsSystemRoot(platform)
-    const whoamiPath = join(systemRoot, 'System32', 'whoami.exe')
+    const whoamiPath = win32.join(systemRoot, 'System32', 'whoami.exe')
     const out = execFileSync(whoamiPath, ['/user', '/fo', 'csv', '/nh'], {
       encoding: 'utf8',
       windowsHide: true,
@@ -2443,13 +2490,19 @@ export function runWindowsSandboxInstallFlow(
         opts?.provider ??
         getWindowsSandboxNativeProvider(targetHost) ??
         ensureDefaultWindowsSandboxNativeProvider()
-      const allowLoopback =
-        opts?.allowLoopback ?? areWindowsLocalConnectionsOn()
+      const noNet = opts?.noNet === true
+      const allowLoopback = noNet
+        ? false
+        : (opts?.allowLoopback ?? areWindowsLocalConnectionsOn())
+      const proxyPortRange = noNet
+        ? undefined
+        : (opts?.proxyPortRange ?? WINDOWS_SANDBOX_DEFAULT_PROXY_PORT_RANGE)
       onProgress?.('Installing Windows sandbox account and WFP rules...')
       const status = await installWindowsSandboxAsync({
         allowLoopback,
+        noNet: noNet ? true : undefined,
         sublayerGuid: opts?.sublayerGuid,
-        proxyPortRange: opts?.proxyPortRange,
+        proxyPortRange,
         timeoutMs,
         provider,
         onProgress,

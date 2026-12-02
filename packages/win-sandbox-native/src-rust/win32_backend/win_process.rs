@@ -245,10 +245,15 @@ fn cmd_run_with_mode(opts: &RunOptions, exec_mode: bool) -> Result<i32, BackendE
             ));
         }
     };
-    // S2 & M5: Fail closed if caller requested `--no-allow-loopback` while WFP allows loopback,
-    // or `--no-net --no-allow-loopback` while persistent proxy loopback filters (3 & 4) are installed.
+    // S2 & R1-C2: Fail closed if caller requested `--no-allow-loopback` while WFP allows loopback,
+    // or if an explicit `--no-net` installation still has persistent loopback/proxy-range filters.
+    let installed_no_net = persisted.as_ref().is_some_and(|c| c.no_net);
     enforce_loopback_policy_match(opts.allow_loopback, wfp_allows_loopback)?;
-    enforce_no_net_wfp_policy(opts.no_net, opts.allow_loopback, wfp_allows_proxy_loopback)?;
+    enforce_no_net_wfp_policy(
+        installed_no_net,
+        wfp_allows_loopback,
+        wfp_allows_proxy_loopback,
+    )?;
 
     // P0-4: Retrieve sandbox user credential from Windows Credential Manager and fail closed
     // if missing or if LogonUserW fails (NEVER fall back to OpenProcessToken(GetCurrentProcess())).

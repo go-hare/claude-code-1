@@ -913,11 +913,19 @@ describe('Provider lifecycle, error classifiers, and deduplicated install flow',
     const caDir = makeTempDir('win-install-flow-ca-')
     let installCalls = 0
     let verifyCalls = 0
+    const receivedInstallOpts: Array<{
+      allowLoopback?: boolean
+      proxyPortRange?: readonly [number, number]
+    }> = []
     const progressEvents: string[] = []
 
     const slowProvider = makeMockProvider({
-      install: async () => {
+      install: async opts => {
         installCalls++
+        receivedInstallOpts.push({
+          allowLoopback: opts?.allowLoopback,
+          proxyPortRange: opts?.proxyPortRange,
+        })
         await new Promise(resolve => setTimeout(resolve, 25))
         return { status: 0, stdout: 'ok', stderr: '' }
       },
@@ -954,6 +962,9 @@ describe('Provider lifecycle, error classifiers, and deduplicated install flow',
 
       expect(res1).toBe(res2)
       expect(installCalls).toBe(1)
+      expect(receivedInstallOpts[0]?.proxyPortRange).toEqual(
+        WINDOWS_SANDBOX_DEFAULT_PROXY_PORT_RANGE,
+      )
       expect(verifyCalls).toBe(1)
       expect(res1.cancelled).toBe(false)
       expect(res1.wfpVerify?.exitCode).toBe(0)

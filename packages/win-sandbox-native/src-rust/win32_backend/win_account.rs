@@ -17,7 +17,9 @@ pub(super) struct WfpPersistedConfig {
     pub sandbox_user: Option<String>,
     pub sublayer_guid: Option<String>,
     pub allow_loopback: bool,
+    pub no_net: bool,
     pub proxy_port_range: Option<[u16; 2]>,
+    pub real_user_sid: Option<String>,
 }
 
 /// S1: Resolve Windows `ProgramData` directory via Win32 `SHGetKnownFolderPath(FOLDERID_ProgramData)`
@@ -209,13 +211,80 @@ pub(super) fn well_known_sid_to_owned_sid(sid_str: &str) -> Result<OwnedSid, Bac
     }
 }
 
-/// H1: Opens `dir` with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`, verifies
-/// on the live kernel handle that it is a real directory (not a reparse point/junction), takes
-/// ownership to `BUILTIN\Administrators` (`S-1-5-32-544`) when elevated, and verifies the owner
-/// is `SYSTEM` (`S-1-5-18`) or `Administrators` (`S-1-5-32-544`) so a pre-existing directory
-/// created by an unprivileged user never retains implicit `WRITE_DAC`.
+/// R1-M3: Enables a named privilege (e.g. `SeTakeOwnershipPrivilege` or `SeBackupPrivilege`)
+/// on the current process token so elevated operations succeed against pre-created directories
+/// whose DACL was stripped by an unprivileged user.
+fn enable_process_privilege(privilege_name: &str) -> Result<(), BackendError> {
+    let priv_w = to_wide_null(privilege_name);
+    unsafe {
+        let mut token: Handle = ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == FALSE
+        {
+            return Err(BackendError::runtime(format!(
+                "OpenProcessToken(TOKEN_ADJUST_PRIVILEGES) failed for '{privilege_name}' with error {}",
+                GetLastError()
+            )));
+        }
+        let _token_guard = OwnedHandle(token);
+
+        let mut luid = Luid {
+            low_part: 0,
+            high_part: 0,
+        };
+        if LookupPrivilegeValueW(ptr::null(), priv_w.as_ptr(), &mut luid) == FALSE {
+            return Err(BackendError::runtime(format!(
+                "LookupPrivilegeValueW('{privilege_name}') failed with error {}",
+                GetLastError()
+            )));
+        }
+
+        let tp = TokenPrivileges {
+            privilege_count: 1,
+            privileges: [LuidAndAttributes {
+                luid,
+                attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        if AdjustTokenPrivileges(
+            token,
+            FALSE,
+            &tp,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ) == FALSE
+        {
+            return Err(BackendError::runtime(format!(
+                "AdjustTokenPrivileges('{privilege_name}') failed with error {}",
+                GetLastError()
+            )));
+        }
+        let err = GetLastError();
+        if err == ERROR_NOT_ALL_ASSIGNED {
+            return Err(BackendError::runtime(format!(
+                "Privilege '{privilege_name}' is not held by the current process token"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// H1 & R1-M3: Opens `dir` with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS`,
+/// verifies on the live kernel handle that it is a real directory (not a reparse point/junction),
+/// enables `SeTakeOwnershipPrivilege` (+ `SeBackupPrivilege`) and takes ownership to
+/// `BUILTIN\Administrators` (`S-1-5-32-544`) when elevated, and verifies the owner is `SYSTEM`
+/// (`S-1-5-18`) or `Administrators` (`S-1-5-32-544`) so a pre-existing directory created by an
+/// unprivileged user never retains implicit `WRITE_DAC` or blocks install with a locked DACL.
 fn take_and_verify_trusted_state_dir_owner(dir: &Path) -> Result<(), BackendError> {
     let elevated = is_process_elevated();
+    if elevated {
+        let _ = enable_process_privilege("SeTakeOwnershipPrivilege");
+        let _ = enable_process_privilege("SeBackupPrivilege");
+    }
     let desired_access = if elevated {
         READ_CONTROL | WRITE_OWNER
     } else {
@@ -325,6 +394,10 @@ pub(super) fn harden_state_dir_acl(
     dir: &Path,
     real_user_sid: Option<&str>,
 ) -> Result<(), BackendError> {
+    if is_process_elevated() {
+        let _ = enable_process_privilege("SeTakeOwnershipPrivilege");
+        let _ = enable_process_privilege("SeBackupPrivilege");
+    }
     // S1 & H1: Reject symlinks and NTFS reparse points on target & ancestors BEFORE creating or invoking icacls.exe.
     reject_symlinks_and_reparse_points(dir).map_err(BackendError::validation)?;
     std::fs::create_dir_all(dir).map_err(|e| {
@@ -471,10 +544,15 @@ pub(super) fn wfp_config_file() -> PathBuf {
 
 pub(super) fn save_wfp_config(opts: &InstallOptions) -> Result<(), BackendError> {
     let dir = state_dir();
-    let real_sid = opts.real_user_sid.clone().or_else(current_user_sid);
+    let real_sid = opts
+        .real_user_sid
+        .clone()
+        .or_else(current_user_sid)
+        .filter(|sid| validate_windows_sid(sid).is_ok());
     harden_state_dir_acl(&dir, real_sid.as_deref())?;
+    let effective_allow_loopback = opts.allow_loopback && !opts.no_net;
     let install_proxy_filters = should_install_proxy_loopback_filters(
-        opts.allow_loopback,
+        effective_allow_loopback,
         opts.no_net,
         opts.proxy_port_range_explicit,
     );
@@ -483,12 +561,18 @@ pub(super) fn save_wfp_config(opts: &InstallOptions) -> Result<(), BackendError>
     } else {
         "null".to_string()
     };
+    let real_sid_json = match real_sid.as_deref() {
+        Some(sid) => json_escape_string(sid),
+        None => "null".to_string(),
+    };
     let json = format!(
-        "{{\"sandboxUser\":{},\"sublayerGuid\":{},\"allowLoopback\":{},\"proxyPortRange\":{}}}",
+        "{{\"sandboxUser\":{},\"sublayerGuid\":{},\"allowLoopback\":{},\"noNet\":{},\"proxyPortRange\":{},\"realUserSid\":{}}}",
         json_escape_string(&opts.sandbox_user),
         json_escape_string(&opts.sublayer_guid),
-        opts.allow_loopback,
+        effective_allow_loopback,
+        opts.no_net,
         proxy_range_json,
+        real_sid_json,
     );
     write_state_file_safely(&wfp_config_file(), &json)
 }
@@ -513,6 +597,10 @@ pub(super) fn load_wfp_config() -> Option<WfpPersistedConfig> {
         .get("allowLoopback")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    let no_net = map
+        .get("noNet")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
     let proxy_port_range = map
         .get("proxyPortRange")
         .and_then(JsonValue::as_array)
@@ -525,11 +613,18 @@ pub(super) fn load_wfp_config() -> Option<WfpPersistedConfig> {
                 None
             }
         });
+    let real_user_sid = map
+        .get("realUserSid")
+        .and_then(JsonValue::as_str)
+        .filter(|sid| validate_windows_sid(sid).is_ok())
+        .map(ToString::to_string);
     Some(WfpPersistedConfig {
         sandbox_user,
         sublayer_guid,
         allow_loopback,
+        no_net,
         proxy_port_range,
+        real_user_sid,
     })
 }
 

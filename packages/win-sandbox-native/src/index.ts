@@ -126,6 +126,7 @@ export interface WindowsSandboxInstallOptions {
   sublayerGuid?: string
   proxyPortRange?: [number, number]
   allowLoopback?: boolean
+  noNet?: boolean
   timeoutMs?: number
 }
 
@@ -991,6 +992,9 @@ export function createSrtWinNativeProvider(
         args.push('--no-allow-loopback')
       } else if (opts?.allowLoopback === true) {
         args.push('--allow-loopback')
+      }
+      if (opts?.noNet === true) {
+        args.push('--no-net')
       }
 
       const stdout = await execSrtWinChecked({

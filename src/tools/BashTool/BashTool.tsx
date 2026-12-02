@@ -19,7 +19,7 @@ import {
 } from 'src/services/analytics/index.js';
 import { notifyVscodeFileUpdated } from 'src/services/mcp/vscodeSdkMcp.js';
 import type { SetToolJSXFn, ToolCallContext, ToolDeps, ToolUseContext, ValidationResult } from 'src/Tool.js';
-import { buildTool, findToolByName, resolveToolUseContext, type ToolDef } from 'src/Tool.js';
+import { buildTool, findToolByName, isProjectedToolDeps, resolveToolUseContext, type ToolDef } from 'src/Tool.js';
 import { formatDuration } from 'src/utils/format.js';
 import {
   BashWaitAfterJobsState,
@@ -1417,8 +1417,7 @@ export const BashTool = Object.assign(
       };
     },
     create(deps: ToolDeps) {
-      const probedCtx = resolveToolUseContext(deps);
-      const isExplicitDeps = probedCtx !== resolveToolUseContext(deps);
+      const isExplicitDeps = !isProjectedToolDeps(deps);
       const getEffectiveCwd = (): string => deps.cwd?.() ?? getCwd();
       const withEffectiveCwd = <T,>(fn: () => T): T => {
         if (!deps.cwd) return fn();

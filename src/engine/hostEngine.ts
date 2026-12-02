@@ -452,6 +452,9 @@ export function createHostEngine<TPrepared = HostTurnIntent>(
           break
         }
         pendingFlagSettings = Object.keys(merged).length > 0 ? merged : null
+        if (Object.hasOwn(intent.settings, 'model')) {
+          pendingModel = null
+        }
         log(
           `[engine] send apply_flag_settings keys=${Object.keys(intent.settings).join(',')}`,
         )

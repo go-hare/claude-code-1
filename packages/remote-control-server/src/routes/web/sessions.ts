@@ -25,7 +25,11 @@ import {
   storeGetSessionWorker,
   storeIsSessionOwner,
 } from '../../store'
-import { createWorkItem, WorkDispatchError } from '../../services/work-dispatch'
+import {
+  createWorkItem,
+  validateWorkDispatchTarget,
+  WorkDispatchError,
+} from '../../services/work-dispatch'
 import { createSSEStream } from '../../transport/sse-writer'
 import { getEventBus } from '../../transport/event-bus'
 
@@ -122,6 +126,24 @@ app.post('/sessions', requireJsonContentType, uuidAuth, async c => {
         },
         403,
       )
+    }
+    // R1-M5: Validate environment existence/status & JWT signing key BEFORE
+    // creating a session row so failed requests never leave orphan archived rows.
+    try {
+      validateWorkDispatchTarget(body.environment_id)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      logError(`[RCS] Rejected web work dispatch target: ${message}`)
+      if (err instanceof WorkDispatchError) {
+        if (err.code === 'missing_api_key') {
+          return c.json(
+            { error: { type: 'server_not_configured', message } },
+            503,
+          )
+        }
+        return c.json({ error: { type: 'invalid_request', message } }, 400)
+      }
+      return c.json({ error: { type: 'work_dispatch_failed', message } }, 500)
     }
   }
   const session = createSession({

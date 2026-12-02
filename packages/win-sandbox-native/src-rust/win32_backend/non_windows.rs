@@ -30,6 +30,7 @@ struct TestPersistedState {
     ca_cert_pem: Option<String>,
     wfp_state: String,
     allow_loopback: bool,
+    no_net: bool,
     sublayer_guid: Option<String>,
     proxy_port_range: Option<[u16; 2]>,
     profile_read_granted: bool,
@@ -52,6 +53,7 @@ impl Default for TestPersistedState {
             ca_cert_pem: None,
             wfp_state: "absent".to_string(),
             allow_loopback: false,
+            no_net: false,
             sublayer_guid: None,
             proxy_port_range: None,
             profile_read_granted: false,
@@ -136,7 +138,7 @@ impl TestPersistedState {
         }
         ids_json.push('}');
         format!(
-            "{{\"provisioned\":{},\"credPresent\":{},\"realUserSid\":{},\"sandboxUser\":{},\"sandboxUserSid\":{},\"seclogonState\":{},\"caCertThumb\":{},\"caCertPem\":{},\"wfpState\":{},\"allowLoopback\":{},\"sublayerGuid\":{},\"proxyPortRange\":{},\"profileReadGranted\":{},\"denyRead\":{},\"denyWrite\":{},\"allowWrite\":{},\"denyIdentities\":{}}}",
+            "{{\"provisioned\":{},\"credPresent\":{},\"realUserSid\":{},\"sandboxUser\":{},\"sandboxUserSid\":{},\"seclogonState\":{},\"caCertThumb\":{},\"caCertPem\":{},\"wfpState\":{},\"allowLoopback\":{},\"noNet\":{},\"sublayerGuid\":{},\"proxyPortRange\":{},\"profileReadGranted\":{},\"denyRead\":{},\"denyWrite\":{},\"allowWrite\":{},\"denyIdentities\":{}}}",
             self.provisioned,
             self.cred_present,
             json_opt_string(&self.real_user_sid),
@@ -147,6 +149,7 @@ impl TestPersistedState {
             json_opt_string(&self.ca_cert_pem),
             json_escape_string(&self.wfp_state),
             self.allow_loopback,
+            self.no_net,
             json_opt_string(&self.sublayer_guid),
             port_range,
             self.profile_read_granted,
@@ -209,6 +212,7 @@ impl TestPersistedState {
             ca_cert_pem: get_opt_str("caCertPem"),
             wfp_state: get_opt_str("wfpState").unwrap_or_else(|| "absent".into()),
             allow_loopback: get_bool("allowLoopback"),
+            no_net: get_bool("noNet"),
             sublayer_guid: get_opt_str("sublayerGuid"),
             proxy_port_range,
             profile_read_granted: get_bool("profileReadGranted"),
@@ -365,6 +369,7 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
         .sandbox_user
         .as_deref()
         .is_some_and(|u| u.eq_ignore_ascii_case(&opts.sandbox_user));
+    let effective_allow_loopback = opts.allow_loopback && !opts.no_net;
     let state = TestPersistedState {
         provisioned: true,
         cred_present: true,
@@ -375,10 +380,11 @@ pub fn cmd_install(opts: &InstallOptions) -> Result<StatusResponse, BackendError
         ca_cert_thumb: if preserve_ca { prev.ca_cert_thumb } else { None },
         ca_cert_pem: if preserve_ca { prev.ca_cert_pem } else { None },
         wfp_state: "installed".to_string(),
-        allow_loopback: opts.allow_loopback,
+        allow_loopback: effective_allow_loopback,
+        no_net: opts.no_net,
         sublayer_guid: Some(opts.sublayer_guid.clone()),
         proxy_port_range: if should_install_proxy_loopback_filters(
-            opts.allow_loopback,
+            effective_allow_loopback,
             opts.no_net,
             opts.proxy_port_range_explicit,
         ) {
@@ -408,6 +414,7 @@ pub fn cmd_uninstall(opts: &UninstallOptions) -> Result<StatusResponse, BackendE
         let mut state = load_state(&dir)?;
         state.wfp_state = "absent".to_string();
         state.allow_loopback = false;
+        state.no_net = false;
         state.sublayer_guid = None;
         state.proxy_port_range = None;
         save_state(&dir, &state)?;
@@ -715,12 +722,12 @@ pub fn cmd_run(opts: &RunOptions) -> Result<i32, BackendError> {
     if let Some(ref requested_guid) = validated.sublayer_guid {
         verify_persisted_wfp_for_cannot_read(state.sublayer_guid.as_deref(), requested_guid)?;
     }
-    // S2 & M5: Fail closed when `--no-allow-loopback` conflicts with persisted `allow_loopback: true`,
-    // or when `--no-net --no-allow-loopback` conflicts with persisted proxy loopback filters (3 & 4).
+    // S2 & R1-C2: Fail closed when `--no-allow-loopback` conflicts with persisted `allow_loopback: true`,
+    // or when an explicit `--no-net` installation still has loopback or proxy-range permit filters.
     enforce_loopback_policy_match(opts.allow_loopback, state.allow_loopback)?;
     enforce_no_net_wfp_policy(
-        opts.no_net,
-        opts.allow_loopback,
+        state.no_net,
+        state.allow_loopback,
         state.proxy_port_range.is_some(),
     )?;
 
@@ -1170,8 +1177,8 @@ pub fn cmd_exec(opts: &ExecOptions) -> Result<i32, BackendError> {
     }
     enforce_loopback_policy_match(run.allow_loopback, state.allow_loopback)?;
     enforce_no_net_wfp_policy(
-        run.no_net,
-        run.allow_loopback,
+        state.no_net,
+        state.allow_loopback,
         state.proxy_port_range.is_some(),
     )?;
 

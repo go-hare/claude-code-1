@@ -530,6 +530,28 @@ pub fn is_privileged_owner_sid(owner_sid: &str) -> bool {
         || lower.starts_with("s-1-5-80-")
 }
 
+/// R1-H2: Returns `true` iff `owner_sid` is eligible for Low-IL lowering and subsequent
+/// Low->Medium restoration: must NOT be a privileged/system SID (e.g. Administrators
+/// `S-1-5-32-544`, SYSTEM `S-1-5-18`, TrustedInstaller `S-1-5-80-*`) and must match a
+/// trusted non-empty `expected_owner_sid` (fail-closed when `expected_owner_sid` is `None`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_owner_sid_eligible_for_low_il(
+    owner_sid: &str,
+    expected_owner_sid: Option<&str>,
+) -> bool {
+    let trimmed = owner_sid.trim();
+    if trimmed.is_empty() || is_privileged_owner_sid(trimmed) {
+        return false;
+    }
+    match expected_owner_sid {
+        Some(expected) => {
+            let exp = expected.trim();
+            !exp.is_empty() && trimmed.eq_ignore_ascii_case(exp)
+        }
+        None => false,
+    }
+}
+
 /// H1: Returns true if `owner_sid` is an acceptable owner of `%ProgramData%\sandbox-runtime`
 /// (`SYSTEM` `S-1-5-18` or `Administrators` `S-1-5-32-544`).
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -605,34 +627,33 @@ pub fn deny_ace_applies_to_target(ace_flags: u8, is_dir: bool) -> bool {
     }
 }
 
-/// M5: Determines whether persistent WFP filters 3 & 4 (loopback proxy-port TCP permit)
-/// should be installed during `srt-win install`.
-/// - Under `--no-net`: NEVER install loopback proxy permit filters.
-/// - Under `--no-allow-loopback` without an explicit `--proxy-port-range`: OMIT filters
-///   3 & 4 so ephemeral loopback ports `[49152, 65535]` are NOT left unconditionally open.
-/// - With `--allow-loopback` OR an explicitly configured `--proxy-port-range` (and not
-///   `--no-net`), install TCP-only filters 3 & 4 for `proxy_port_range`.
+/// R1-C2: Determines whether persistent WFP filters 3 & 4 (narrow TCP-only loopback
+/// proxy-port permit, defaulting to 60080-60089) should be installed during `srt-win install`.
+/// - Keep narrow TCP-only proxy-range filters 3 & 4 installed unless `--no-net` is explicitly
+///   passed to `srt-win install`, so default `--no-allow-loopback` installs still permit
+///   proxied egress through Claude Code's local HTTP/HTTPS proxy while blocking all other
+///   loopback ports (filters 5 & 6 omitted).
 pub fn should_install_proxy_loopback_filters(
-    allow_loopback: bool,
+    _allow_loopback: bool,
     no_net: bool,
-    proxy_port_range_explicit: bool,
+    _proxy_port_range_explicit: bool,
 ) -> bool {
-    if no_net {
-        return false;
-    }
-    allow_loopback || proxy_port_range_explicit
+    !no_net
 }
 
-/// M5: Fails closed if `srt-win run --no-net --no-allow-loopback` is invoked while persistent
-/// WFP loopback proxy-range filters (3 & 4) are still installed.
+/// R1-C2: Fails closed when an explicit `--no-net` installation (`installed_no_net == true`)
+/// still has persistent loopback (5 & 6) or proxy-range (3 & 4) WFP permit filters active.
+/// Per-command `--no-net` (e.g. when no proxy port is active for a single command) strips
+/// proxy env vars without demanding Admin-level uninstall of filters 3 & 4 on normal
+/// proxy-installed machines.
 pub fn enforce_no_net_wfp_policy(
-    no_net: bool,
-    allow_loopback: bool,
-    proxy_loopback_permit_present: bool,
+    installed_no_net: bool,
+    wfp_allows_loopback: bool,
+    wfp_allows_proxy_loopback: bool,
 ) -> Result<(), BackendError> {
-    if no_net && !allow_loopback && proxy_loopback_permit_present {
+    if installed_no_net && (wfp_allows_loopback || wfp_allows_proxy_loopback) {
         return Err(BackendError::wfp(
-            "WFP persistent loopback proxy-range filters (3 & 4) are installed, conflicting with '--no-net --no-allow-loopback'; re-run 'srt-win install --no-allow-loopback' (or '--no-net') as administrator",
+            "WFP persistent loopback or proxy-range permit filters are installed despite '--no-net' installation; re-run 'srt-win install --no-net' as administrator",
         ));
     }
     Ok(())

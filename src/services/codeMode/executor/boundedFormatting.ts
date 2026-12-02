@@ -394,7 +394,7 @@ export function formatThrownValueSafe(
   if (utilTypes.isProxy(obj)) {
     return '[Proxy]'
   }
-  if (obj instanceof Error) {
+  if (utilTypes.isNativeError(obj)) {
     const errName = readSafeDataStringProp(obj, 'name', 256)
     const errMsg = readSafeDataStringProp(obj, 'message', maxChars)
     const resolvedName = errName && errName.length > 0 ? errName : 'Error'
