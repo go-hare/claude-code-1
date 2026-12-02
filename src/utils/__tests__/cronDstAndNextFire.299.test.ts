@@ -52,6 +52,7 @@ describe('2.1.299 cron DST & nextFireAt alignments', () => {
 
   test('#666: computeNextCronRun skips repeated DST fall-back hour for recurring crons and respects oneShot', () => {
     const prevTz = process.env.TZ
+    const prevResolvedTz = Intl.DateTimeFormat().resolvedOptions().timeZone
     process.env.TZ = 'America/New_York'
     try {
       // 2026-11-01 01:30 EDT (first 1:30am, UTC 05:30)
@@ -82,8 +83,14 @@ describe('2.1.299 cron DST & nextFireAt alignments', () => {
         })?.toISOString(),
       ).toBe('2026-11-01T06:16:00.000Z')
     } finally {
-      if (prevTz === undefined) delete process.env.TZ
-      else process.env.TZ = prevTz
+      if (prevTz === undefined) {
+        // Bun/JSC does not reset ICU timezone on `delete process.env.TZ` alone;
+        // assign previous resolved TZ first so Intl.DateTimeFormat reverts cleanly.
+        process.env.TZ = prevResolvedTz
+        delete process.env.TZ
+      } else {
+        process.env.TZ = prevTz
+      }
     }
   })
 })

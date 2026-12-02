@@ -712,17 +712,25 @@ export class StructuredIO implements StructuredIOHandle {
   }
 
   /**
+   * Official 2.1.332 (#66): return the first still-pending permission/dialog
+   * prompt details so `heldRequiresActionProvider` keeps `requires_action`
+   * sticky across background task reports.
+   */
+  getFirstPendingActionDetails(): RequiresActionDetails | undefined {
+    for (const [requestId, details] of this.publishedPendingActionDetails) {
+      if (this.pendingRequests.has(requestId)) {
+        return details
+      }
+    }
+    return undefined
+  }
+
+  /**
    * Official republishSurvivingPendingAction — after one park resolves, re-emit
    * the remaining pending_action so host UIs stay blocked on the survivor.
    */
   republishSurvivingPendingAction(): void {
-    let survivor: RequiresActionDetails | undefined
-    for (const [requestId, details] of this.publishedPendingActionDetails) {
-      if (this.pendingRequests.has(requestId)) {
-        survivor = details
-        break
-      }
-    }
+    const survivor = this.getFirstPendingActionDetails()
     if (!survivor) return
     republishPendingAction(survivor)
   }

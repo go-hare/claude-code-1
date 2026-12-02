@@ -17,6 +17,7 @@ import {
 } from 'react';
 import { every } from 'src/utils/set.js';
 import { getIsRemoteMode } from '../bootstrap/state.js';
+import { isTerminalProgressBarBuiltinEnabled } from '../plugins/builtinPlugins.js';
 import { getBootstrapSession, getUserPromptWaitingFor, subscribeUserPromptWaiting } from '../utils/sessionHost.js';
 import type { Command } from '../commands.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
@@ -1769,6 +1770,7 @@ const MessagesImpl = ({
   const { progress } = useTerminalNotification();
   const prevProgressState = useRef<string | null>(null);
   const progressEnabled =
+    isTerminalProgressBarBuiltinEnabled() &&
     resolveUserIntentSetting('terminalProgressBarEnabled', true).value &&
     !getIsRemoteMode() &&
     !(proactiveModule?.isProactiveActive() ?? false) &&

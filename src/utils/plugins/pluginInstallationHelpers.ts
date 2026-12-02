@@ -27,6 +27,7 @@ import {
   getEnabledPluginIdsForScope,
   type ResolutionResult,
   resolveDependencyClosure,
+  resolveOptionalDependencies,
 } from './dependencyResolver.js'
 import {
   compareConsentedEntryHelper,
@@ -837,16 +838,18 @@ export async function installResolvedPlugin({
           ?.allowCrossMarketplaceDependenciesOn
       : undefined) ?? [],
   )
+  const lookupDep = async (id: string) => {
+    if (depInfo.has(id)) return depInfo.get(id)!.entry
+    if (id === pluginId) return entry
+    const info = await getPluginById(id)
+    if (info) depInfo.set(id, info)
+    return info?.entry ?? null
+  }
+  const enabledForScope = getEnabledPluginIdsForScope(settingSource)
   const resolution = await resolveDependencyClosure(
     pluginId,
-    async id => {
-      if (depInfo.has(id)) return depInfo.get(id)!.entry
-      if (id === pluginId) return entry
-      const info = await getPluginById(id)
-      if (info) depInfo.set(id, info)
-      return info?.entry ?? null
-    },
-    getEnabledPluginIdsForScope(settingSource),
+    lookupDep,
+    enabledForScope,
     allowedCrossMarketplaces,
   )
   if (!resolution.ok) {
@@ -857,11 +860,26 @@ export async function installResolvedPlugin({
     }
   }
 
+  // Official 2.1.333 (#279): resolve ALL optional dependencies independently
+  // and include non-policy-blocked ones in the install closure.
+  const optionalResolution = await resolveOptionalDependencies(
+    resolution.closure,
+    lookupDep,
+    new Set([...enabledForScope, ...resolution.closure]),
+    allowedCrossMarketplaces,
+  )
+  const fullClosure = [
+    ...resolution.closure,
+    ...optionalResolution.installable.filter(
+      id => !resolution.closure.includes(id) && !isPluginBlockedByPolicy(id),
+    ),
+  ]
+
   // ── Policy guard for transitive dependencies ──
   // The root plugin was already checked above, but any dependency in the
   // closure could also be policy-blocked. Check before writing to settings
   // so a non-blocked plugin can't pull in a blocked dependency.
-  for (const id of resolution.closure) {
+  for (const id of fullClosure) {
     if (id !== pluginId && isPluginBlockedByPolicy(id)) {
       return {
         ok: false,
@@ -874,7 +892,7 @@ export async function installResolvedPlugin({
 
   // ── ACTION: write entire closure to settings in one call ──
   const closureEnabled: Record<string, true> = {}
-  for (const id of resolution.closure) closureEnabled[id] = true
+  for (const id of fullClosure) closureEnabled[id] = true
   const { error } = updateSettingsForSource(settingSource, {
     enabledPlugins: {
       ...getSettingsForSource(settingSource)?.enabledPlugins,
@@ -894,7 +912,7 @@ export async function installResolvedPlugin({
   let rootCommandStderr: string | undefined
   const olderVersionNotes: string[] = []
   const knownMarketplaces = await loadKnownMarketplacesConfigSafe()
-  for (const id of resolution.closure) {
+  for (const id of fullClosure) {
     let info = depInfo.get(id)
     // Root wasn't pre-seeded (caller didn't pass marketplaceInstallLocation
     // for a non-local source). Fetch now; it's needed for the cache write.

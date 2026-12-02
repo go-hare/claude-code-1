@@ -158,6 +158,7 @@ import {
 } from '../computerUse/computerUseLock.js'
 import { releasePump, retainPump } from '../computerUse/drainRunLoop.js'
 import {
+  _resetEscHotkeyStateForTesting,
   notifyExpectedEscape,
   unregisterEscHotkey,
 } from '../computerUse/escHotkey.js'
@@ -1267,6 +1268,7 @@ describe('Wave 6 Agent 5: ALS multi-host isolation (ArtifactAutoReact, SkillLear
           retainPump()
           notifyExpectedEscape()
           unregisterEscHotkey()
+          _resetEscHotkeyStateForTesting()
           stopBridge()
           updateIndicator('host-a')
           hideIndicator()

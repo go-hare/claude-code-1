@@ -352,6 +352,29 @@ export function addToTotalSessionCost(
     type: 'cacheCreation',
   })
 
+  // Official 2.1.333 (#186): emit `session.measure` with cost and promptCache status.
+  const cacheReadTokens = usage.cache_read_input_tokens ?? 0
+  const cacheCreateTokens = usage.cache_creation_input_tokens ?? 0
+  const cacheWarm = cacheReadTokens > 0 || cacheCreateTokens > 0
+  const ttlMs =
+    attribution?.intendedPromptCacheTtl === '1h' ? 3_600_000 : 300_000
+  void import('./utils/plugins/functionHooks/promptAndSession.js')
+    .then(({ dispatchSessionMeasure }) =>
+      dispatchSessionMeasure(['cost', 'promptCache'], {
+        cost: {
+          usd: cost,
+          model,
+          inputTokens: usage.input_tokens,
+          outputTokens: usage.output_tokens,
+        },
+        promptCache: {
+          isWarm: cacheWarm,
+          ...(cacheWarm ? { expiresAt: Date.now() + ttlMs } : {}),
+        },
+      }),
+    )
+    .catch(() => {})
+
   let totalCost = cost
   for (const advisorUsage of getAdvisorUsage(usage)) {
     const advisorCost = calculateUSDCost(advisorUsage.model, advisorUsage)

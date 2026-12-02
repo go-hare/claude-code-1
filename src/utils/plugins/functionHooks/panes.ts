@@ -13,6 +13,7 @@ import {
 } from './constants.js'
 import { clientFaultSiteKey, releaseClientFaultMount } from './faultRender.js'
 import { runFunctionHookChain } from './hookChain.js'
+import { resolvePaneCloseWaiters } from './runtimeWave334.js'
 import {
   bumpRasterFrames,
   fhState,
@@ -742,7 +743,13 @@ function bumpPaneRemountGeneration(id: string): void {
   )
 }
 
-export function dropPluginPane(id: string): void {
+export function dropPluginPane(
+  id: string,
+  closePayload?: {
+    origin?: { plugin?: string; kind?: string }
+    value?: unknown
+  },
+): void {
   const at = fhState().pluginPanes.findIndex(pane => pane.id === id)
   if (at >= 0) fhState().pluginPanes.splice(at, 1)
   fhState().paneOpenIds.delete(id)
@@ -784,6 +791,10 @@ export function dropPluginPane(id: string): void {
   bumpPluginFieldSeatGeneration('Pane', id)
   fhState().ideSites.delete(ideSiteKey('Pane', id))
   unmountRequest(id)
+  // Official 2.1.333 (#194): resolve any pending `$.ui.open({ wait: true })`
+  // waiters regardless of whether the pane closed via Escape, user close,
+  // `$.ui.close`, or plugin unload.
+  resolvePaneCloseWaiters(id, closePayload ?? {})
   notifyPanesListeners()
   bumpRasterFrames()
 }
@@ -795,14 +806,14 @@ export function dropPluginPane(id: string): void {
  */
 export async function closePluginPane(
   id?: string,
-  origin: { kind: string } = { kind: 'person' },
+  origin: { kind: string; plugin?: string } = { kind: 'person' },
 ): Promise<void> {
   const target = id ?? fhState().shownPaneId
   if (target === null || target === undefined) return
   const already = fhState().paneClosing.has(target)
   const pane = fhState().pluginPanes.find(item => item.id === target)
   const unload = origin.kind === 'unload'
-  if (unload) dropPluginPane(target)
+  if (unload) dropPluginPane(target, { origin })
   if (already) return
   const owner = pane?.plugin
   const hasCloseHook = fhState().loadedModules.some(
@@ -813,7 +824,7 @@ export async function closePluginPane(
       ),
   )
   if (!hasCloseHook) {
-    if (!unload) dropPluginPane(target)
+    if (!unload) dropPluginPane(target, { origin })
     // densable `j` forgetDismissed — person close forgets asked latch.
     if (origin.kind === 'person' && owner !== undefined) {
       forgetAskedPane({ plugin: owner, id: target })
@@ -826,7 +837,7 @@ export async function closePluginPane(
     let closedId: string | undefined
     await runFunctionHookChain('ui.close', { id: target, origin }, event => {
       const nextId = typeof event.id === 'string' ? event.id : target
-      dropPluginPane(nextId)
+      dropPluginPane(nextId, { origin })
       closedId = nextId
       return Promise.resolve({ value: undefined })
     })

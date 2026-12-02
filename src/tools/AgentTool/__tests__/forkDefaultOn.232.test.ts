@@ -146,7 +146,7 @@ describe('fork default ON densable 232 #1', () => {
       join(__dirname, '..', 'AgentTool.tsx'),
       'utf8',
     )
-    expect(agentTool).toContain('(!h && run_in_background !== false)')
+    expect(agentTool).toContain('resolveDefaultBackgroundForAgentCall({')
     expect(agentTool).toContain('(!isWebFetchSpawn && b)')
   })
 

@@ -347,6 +347,9 @@ export type McpJsonConfig = z.infer<ReturnType<typeof McpJsonConfigSchema>>
 export type McpCallWatchdog = {
   armedAt: number
   openQuestions?: number
+  /** Official 2.1.333 (#201): per-call correlation keys so reqIds bind to one watchdog. */
+  toolUseId?: string
+  mark?: string
   /** Official 2.1.333 (#201) `Fe`: per-call JSON-RPC request tracking. */
   requestSent?: (requestId: string | number) => void
   requestTaken?: (requestId: string | number) => void

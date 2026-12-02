@@ -502,6 +502,7 @@ export function createCliExecutor(opts: {
       : 'none'
 
   let cachedPointOwners: CachedPointOwner[] = []
+  let lastMenuBarPoint: { x: number; y: number } | undefined
 
   return {
     capabilities: {
@@ -831,7 +832,33 @@ export function createCliExecutor(opts: {
         safeMods !== undefined ? trackHeldChord(safeMods) : undefined
       try {
         const input = getInput()
+        if (
+          lastMenuBarPoint &&
+          lastMenuBarPoint.x === x &&
+          lastMenuBarPoint.y === y
+        ) {
+          const front = input.getFrontmostAppInfo()
+          const frontPid =
+            front &&
+            'pid' in front &&
+            typeof (front as { pid?: unknown }).pid === 'number'
+              ? (front as { pid: number }).pid
+              : null
+          checkMacOsMenuBarAction({
+            frontmostIsFullTier: Boolean(front?.bundleId),
+            menuOwnerPid: frontPid,
+            frontmostPid: frontPid,
+          })
+          lastMenuBarPoint = undefined
+        }
         await moveAndSettle(input, x, y)
+        if (
+          cachedPointOwners.some(c => c.x === x && c.y === y) &&
+          typeof input.mouseLocation === 'function'
+        ) {
+          const actual = await input.mouseLocation()
+          assertPointerAtTarget({ x, y }, actual)
+        }
         if (safeMods && safeMods.length > 0) {
           await runOnMainLoop(() =>
             withModifiers(input, safeMods, () =>
@@ -960,8 +987,12 @@ export function createCliExecutor(opts: {
       cachedPointOwners = cachedPointOwners
         .filter(c => c.x !== x || c.y !== y)
         .slice(-1)
-      if (hit && hit.bundleId && hit.bundleId !== SYSTEM_MENU_BAR_BUNDLE_ID) {
-        cachedPointOwners.push({ x, y, owner: hit.bundleId })
+      if (hit && hit.bundleId) {
+        if (hit.bundleId === SYSTEM_MENU_BAR_BUNDLE_ID) {
+          lastMenuBarPoint = { x, y }
+        } else {
+          cachedPointOwners.push({ x, y, owner: hit.bundleId })
+        }
       }
       return hit
     },

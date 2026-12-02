@@ -274,6 +274,25 @@ export function restoreSessionStateFromLog(
   }))
 
   // Restore file history state (always reset to empty default when snapshots are absent)
+  // Official 2.1.333 (#165): restore transcript-persisted mod `$.state` entries on resume.
+  const persistedPluginState = (
+    result as {
+      pluginTranscriptState?: readonly import('./plugins/functionHooks/runtimeWave334.js').TranscriptPersistedStateEntry[]
+    }
+  ).pluginTranscriptState
+  if (Array.isArray(persistedPluginState) && persistedPluginState.length > 0) {
+    void Promise.all([
+      import('./plugins/functionHooks/runtimeWave334.js'),
+      import('./plugins/functionHooks/state.js'),
+    ])
+      .then(([{ restoreTranscriptPersistedState }, { fhState }]) => {
+        restoreTranscriptPersistedState(
+          persistedPluginState,
+          fhState().pluginState,
+        )
+      })
+      .catch(() => {})
+  }
   if (result.fileHistorySnapshots && result.fileHistorySnapshots.length > 0) {
     fileHistoryRestoreStateFromLog(result.fileHistorySnapshots, newState => {
       setAppState(prev => ({ ...prev, fileHistory: newState }))

@@ -54,6 +54,7 @@ import {
   markNotChainParent,
 } from 'src/utils/sessionStorage.js'
 import {
+  setHeldRequiresActionProvider,
   setPermissionModeChangedListener,
   notifyInternalMetadataChanged,
   notifySessionStateChanged,
@@ -997,6 +998,13 @@ export function runHeadlessStreaming<
     })
   })
 
+  // Official 2.1.332 (#66): keep standing permission/dialog prompts sticky
+  // across background task reports so `decideIdleReportState()` never clears
+  // `requires_action` while a user prompt is still awaiting response.
+  setHeldRequiresActionProvider(() =>
+    structuredIO.getFirstPendingActionDetails(),
+  )
+
   // Official 2.1.333 (#270): forward goal metadata onto the SDK stream for
   // non-remote transports (local, SSH, and WSL sessions in Desktop Code tab).
   const localGoalForwarder = new LocalGoalMetadataForwarder({
@@ -1015,6 +1023,7 @@ export function runHeadlessStreaming<
         : null
     },
   })
+  streamCtx.localGoalForwarder = localGoalForwarder
 
   // Abort the current operation when a 'now' priority message arrives, AND
   // wake an idle streaming session when a background task/agent finishes
@@ -1051,6 +1060,60 @@ export function runHeadlessStreaming<
     }
   })
 
+  // Official 2.1.333 (#172): wire saved-session reader for `$.session.read(id)` in print/SDK mode.
+  void import('src/utils/plugins/functionHooks/runtimeWave334.js')
+    .then(({ setSavedSessionsReader }) => {
+      setSavedSessionsReader(async id => {
+        try {
+          const { getTranscriptPathForSession } = await import(
+            'src/utils/sessionStorage.js'
+          )
+          const { loadTranscriptFile } = await import(
+            'src/utils/sessionStorage/transcriptLoader.js'
+          )
+          const transcriptPath = getTranscriptPathForSession(id as UUID)
+          const loaded = await loadTranscriptFile(transcriptPath)
+          if (!loaded) return undefined
+          const rows: Array<{
+            uuid: string
+            handle: string
+            role: 'user' | 'assistant'
+            text: string
+            timestamp: string
+          }> = []
+          for (const entry of loaded.messages.values()) {
+            if (entry.type !== 'user' && entry.type !== 'assistant') continue
+            const rawContent = (entry as { message?: { content?: unknown } })
+              .message?.content
+            const text =
+              typeof rawContent === 'string'
+                ? rawContent
+                : Array.isArray(rawContent)
+                  ? rawContent
+                      .map(b =>
+                        b && typeof b === 'object' && 'text' in b
+                          ? String((b as { text?: unknown }).text ?? '')
+                          : '',
+                      )
+                      .filter(Boolean)
+                      .join('\n')
+                  : ''
+            rows.push({
+              uuid: entry.uuid,
+              handle: `row:${entry.uuid}`,
+              role: entry.type,
+              text,
+              timestamp: entry.timestamp ?? new Date().toISOString(),
+            })
+          }
+          return rows
+        } catch {
+          return undefined
+        }
+      })
+    })
+    .catch(() => {})
+
   disposeSessionListeners = () => {
     transcriptMirrorDisposed = true
     transcriptMirrorOutput = null
@@ -1061,9 +1124,16 @@ export function runHeadlessStreaming<
     process.off('SIGINT', sigintHandler)
     process.off('SIGTERM', sigtermHandler)
     unregisterRunStateCleanup()
+    setHeldRequiresActionProvider(null)
     setPermissionModeChangedListener(null)
     setBackgroundCeilingProvider(undefined)
     setSpawnedTurnTakenCallback(undefined)
+    void import('src/utils/plugins/functionHooks/runtimeWave334.js')
+      .then(({ drainSessionWaitUntil, setSavedSessionsReader }) => {
+        setSavedSessionsReader(null)
+        return drainSessionWaitUntil()
+      })
+      .catch(() => {})
   }
 
   // Initialize MCP/plugin lifecycle, turn runner, UDS inbox, and Kairos cron

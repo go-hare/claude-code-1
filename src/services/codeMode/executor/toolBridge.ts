@@ -250,6 +250,17 @@ export type CreateCodeModeToolBridgeOptions = {
   scriptAbortController: AbortController
   getScriptAutoBlockedReason: () => string | undefined
   allowedToolNames: ReadonlySet<string> | undefined
+  largeMcpResultCapChars?: number
+}
+
+export type CodeModeRetainedCallRow = {
+  toolName: string
+  isMcp?: boolean
+  phase: 'complete'
+  result?: unknown
+  resultBeforeReadBack?: unknown
+  largeRead?: unknown
+  servedText?: unknown
 }
 
 export type CodeModeToolBridge = {
@@ -263,6 +274,8 @@ export type CodeModeToolBridge = {
   >
   collectedContextLayers: NonNullable<ToolResult<unknown>['contextLayers']>
   collectedMedia: REPLMediaBlock[]
+  retainedCallRows: CodeModeRetainedCallRow[]
+  releaseRetainedCallRows: () => void
   isHookHalted: () => boolean
   getHookStopReason: () => string | undefined
 }
@@ -284,8 +297,10 @@ export function createCodeModeToolBridge(
     scriptAbortController,
     getScriptAutoBlockedReason,
     allowedToolNames,
+    largeMcpResultCapChars = DEFAULT_REPL_LARGE_MCP_RESULT_CAP_CHARS,
   } = opts
 
+  const isHeadless = initialContext.options?.isNonInteractiveSession === true
   let activeCwd = initialCwd
   let activeScriptContext: ToolUseContext = initialContext
   let scriptHookHalted = false
@@ -305,6 +320,14 @@ export function createCodeModeToolBridge(
     ToolResult<unknown>['contextLayers']
   > = []
   const collectedMedia: REPLMediaBlock[] = []
+  const retainedCallRows: CodeModeRetainedCallRow[] = []
+
+  const releaseRetainedCallRows = (): void => {
+    for (let i = 0; i < retainedCallRows.length; i++) {
+      retainedCallRows[i] = releaseRetainedReplCallRow(retainedCallRows[i]!)
+    }
+    retainedCallRows.length = 0
+  }
 
   const recordHookFeedbackMessage = (
     msg: AttachmentMessage | undefined,
@@ -1180,6 +1203,21 @@ export function createCodeModeToolBridge(
     if (mediaBlocks.length > 0) {
       collectedMedia.push(...mediaBlocks)
     }
+    // Official 2.1.333 (#282): retain call row metadata with large MCP/shell
+    // payloads stripped immediately on completion, then released when the
+    // script settles.
+    const callRow: CodeModeRetainedCallRow = {
+      toolName,
+      isMcp: isMcpTool(target),
+      phase: 'complete',
+      result: out.data,
+    }
+    stripLargeReplToolResultForMemory(
+      callRow,
+      largeMcpResultCapChars,
+      isHeadless,
+    )
+    retainedCallRows.push(callRow)
     return out.data
   }
 
@@ -1192,6 +1230,8 @@ export function createCodeModeToolBridge(
     collectedContextModifiers,
     collectedContextLayers,
     collectedMedia,
+    retainedCallRows,
+    releaseRetainedCallRows,
     isHookHalted: () => scriptHookHalted,
     getHookStopReason: () => scriptHookStopReason,
   }

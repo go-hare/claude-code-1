@@ -97,6 +97,9 @@ export type BashEditDiffSnapshot = {
   repoRoot: string
   gitDirectory: string
   tree: string
+  commandStartedAt?: number
+  linuxWatcher?: LinuxDirWatchState
+  observedPaths?: Set<string>
 }
 
 /**
@@ -652,7 +655,29 @@ export async function takeBashEditDiffSnapshot(
       await rm(privateDir, { recursive: true, force: true }).catch(() => {})
       return 'unavailable'
     }
-    return { repoRoot, gitDirectory: privateDir, tree: treeSha }
+    const commandStartedAt = Date.now()
+    let linuxWatcher: LinuxDirWatchState | undefined
+    let observedPaths: Set<string> | undefined
+    if (getPlatform() === 'linux') {
+      const realRoot = await realpath(repoRoot).catch(() => repoRoot)
+      observedPaths = new Set<string>()
+      const tracked = observedPaths
+      linuxWatcher = createSimpleLinuxDirWatcher(
+        repoRoot,
+        realRoot,
+        changedPath => {
+          tracked.add(changedPath)
+        },
+      )
+      linuxWatcher.attachWatch(repoRoot)
+    }
+    return {
+      repoRoot,
+      gitDirectory: privateDir,
+      tree: treeSha,
+      commandStartedAt,
+      ...(linuxWatcher ? { linuxWatcher, observedPaths } : {}),
+    }
   } catch (e) {
     logForDebugging(`bashEditDiff: snapshot failed: ${String(e)}`)
     return 'unavailable'
@@ -683,6 +708,9 @@ function cleanupPrewarmedSnapshotPromise(
 ): void {
   void promise.then(snap => {
     if (snap && snap !== 'unavailable') {
+      if (snap.linuxWatcher) {
+        closeWatchersUnder(snap.linuxWatcher.watchers, snap.linuxWatcher.root)
+      }
       void rm(snap.gitDirectory, { recursive: true, force: true }).catch(
         () => {},
       )
@@ -808,8 +836,12 @@ export function _resetPrewarmedBashEditDiffSnapshotsForTesting(): void {
 export async function diffBashEditDiffSnapshot(
   snapshot: BashEditDiffSnapshot,
   signal?: AbortSignal,
+  opts?: {
+    readFileState?: ReadonlyMap<string, RecordedReadFileEntry>
+  },
 ): Promise<BashEditDiff> {
-  const { repoRoot, gitDirectory, tree } = snapshot
+  const { repoRoot, gitDirectory, tree, linuxWatcher, commandStartedAt } =
+    snapshot
   const env = { GIT_DIR: gitDirectory, GIT_WORK_TREE: repoRoot }
   try {
     const nextTree = await syncPrivateIndexAndWriteTree(repoRoot, env, signal)
@@ -853,6 +885,28 @@ export async function diffBashEditDiffSnapshot(
         emptyByPath.add(path)
       }
     }
+    // Official 2.1.332 #24: inspect changed paths without following symlinks so
+    // any symlink paths are tracked separately and never resolve against
+    // dereferenced `readFileState` target contents.
+    if (status.size > 0 && opts?.readFileState) {
+      const symlinkPaths = new Set<string>()
+      for (const rel of status.keys()) {
+        const obs = await readObservedFileOrLink(
+          join(repoRoot, rel),
+          MAX_HUNK_CHARS,
+        )
+        if (typeof obs === 'object' && obs !== null && 'link' in obs) {
+          symlinkPaths.add(rel)
+        }
+      }
+      resolveRecordedBeforeContent({
+        repoRoot,
+        paths: status.keys(),
+        symlinkPaths,
+        readFileState: opts.readFileState,
+        commandStartedAt: commandStartedAt ?? Date.now(),
+      })
+    }
     const hunkMap = parseDiffTreeHunks(stdout)
     const files: BashEditDiffFile[] = []
     for (const rel of emptyByPath) {
@@ -895,6 +949,9 @@ export async function diffBashEditDiffSnapshot(
     logForDebugging(`bashEditDiff: diff failed: ${String(e)}`)
     return { files: [], moreFiles: 0, unavailable: true }
   } finally {
+    if (linuxWatcher) {
+      closeWatchersUnder(linuxWatcher.watchers, linuxWatcher.root)
+    }
     await rm(gitDirectory, { recursive: true, force: true }).catch(() => {})
   }
 }

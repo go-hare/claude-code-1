@@ -693,7 +693,44 @@ export async function getAttachments(
       ...mainThreadAttachmentResults.flat(),
     ] as Attachment[]
   ).filter(a => a !== undefined && a !== null)
-  return filterWithheldMemoryDuplicates(combined)
+  const deduped = filterWithheldMemoryDuplicates(combined)
+  // Official 2.1.333 (#337) & 2.1.334 (#444): dispatch `prompt.attachment`
+  // mod hooks with resume cache & plugin-update invalidation when hooked.
+  try {
+    const { hasMatchingFunctionHook } = await import(
+      './plugins/functionHooks/state.js'
+    )
+    if (hasMatchingFunctionHook('prompt.attachment')) {
+      const { dispatchPromptAttachmentHook } = await import(
+        './plugins/functionHooks/uiRender.js'
+      )
+      const isResume = Boolean(options?.isResume)
+      const transformed: Attachment[] = []
+      for (let i = 0; i < deduped.length; i++) {
+        const att = deduped[i]!
+        const key = `${att.type}:${i}`
+        const res = await dispatchPromptAttachmentHook(
+          key,
+          att as unknown as Record<string, unknown>,
+          { isResume },
+        )
+        if (res.action === 'omit') continue
+        if (
+          res.action === 'rewrite' &&
+          res.value &&
+          typeof res.value === 'object'
+        ) {
+          transformed.push(res.value as Attachment)
+        } else {
+          transformed.push(att)
+        }
+      }
+      return transformed
+    }
+  } catch {
+    // hook failure must not break attachment pipeline
+  }
+  return deduped
 }
 
 export async function* getAttachmentMessages(

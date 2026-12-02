@@ -90,6 +90,94 @@ export type McpTransportBuildState = {
   useFirstPartyAuth: boolean
   lacksHelperHeaders: boolean
   firstPartyBearerBag: FirstPartyBearerBag
+  /**
+   * Official 2.1.333 (#201): invoked when a POST `text/event-stream` response
+   * for a JSON-RPC `tools/call` request reaches EOF in the custom fetch wrapper.
+   */
+  onPostEventStreamEnd?: (reqId: string | number) => void
+}
+
+function extractToolCallRequestIdsFromBody(
+  body: unknown,
+): Array<string | number> {
+  if (typeof body !== 'string' || body.length === 0) return []
+  try {
+    const parsed: unknown = JSON.parse(body)
+    const items = Array.isArray(parsed) ? parsed : [parsed]
+    const ids: Array<string | number> = []
+    for (const item of items) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        (item as { method?: unknown }).method === 'tools/call'
+      ) {
+        const id = (item as { id?: unknown }).id
+        if (typeof id === 'string' || typeof id === 'number') {
+          ids.push(id)
+        }
+      }
+    }
+    return ids
+  } catch {
+    return []
+  }
+}
+
+/**
+ * Official 2.1.333 (#201): detect POST `text/event-stream` EOF in the custom
+ * HTTP fetch wrapper instead of relying on `@modelcontextprotocol/client`'s
+ * non-existent `onRequestStreamEnd` send option.
+ */
+export function wrapFetchForPostEventStreamEnd(
+  baseFetch: FetchLike,
+  transportState: Pick<McpTransportBuildState, 'onPostEventStreamEnd'>,
+): FetchLike {
+  return async (input, init) => {
+    const method = (init?.method ?? 'GET').toUpperCase()
+    const reqIds =
+      method === 'POST' ? extractToolCallRequestIdsFromBody(init?.body) : []
+    const res = await baseFetch(input, init)
+    if (reqIds.length === 0 || !res.ok || res.body === null) {
+      return res
+    }
+    const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
+    if (!contentType.includes('text/event-stream')) {
+      return res
+    }
+    let ended = false
+    const notifyEnded = () => {
+      if (ended) return
+      ended = true
+      for (const reqId of reqIds) {
+        transportState.onPostEventStreamEnd?.(reqId)
+      }
+    }
+    const reader = res.body.getReader()
+    const wrappedBody = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read()
+          if (done) {
+            controller.close()
+            notifyEnded()
+            return
+          }
+          controller.enqueue(value)
+        } catch (err) {
+          notifyEnded()
+          controller.error(err)
+        }
+      },
+      cancel(reason) {
+        return reader.cancel(reason)
+      },
+    })
+    return new Response(wrappedBody, {
+      status: res.status,
+      statusText: res.statusText,
+      headers: res.headers,
+    })
+  }
 }
 
 export type InitialMcpTransportResult = {
@@ -540,13 +628,16 @@ export async function buildInitialMcpTransport(
       `Proxy options: ${proxyOptions.dispatcher ? 'custom dispatcher' : 'default'}`,
     )
 
-    const httpBaseFetch = wrapFetchWithResponseLimit(
-      wrapRemoteMcpFetch(
-        authProvider,
-        firstPartyBag,
-        serverRef,
-        Object.keys(combinedHeaders),
+    const httpBaseFetch = wrapFetchForPostEventStreamEnd(
+      wrapFetchWithResponseLimit(
+        wrapRemoteMcpFetch(
+          authProvider,
+          firstPartyBag,
+          serverRef,
+          Object.keys(combinedHeaders),
+        ),
       ),
+      transportState,
     )
     const allowLegacySse = shouldApplyLegacyHttpSseGet401Guard({
       isCcrProxy: isMcpCcrProxyServerConfig(serverRef),
@@ -649,8 +740,9 @@ export async function buildInitialMcpTransport(
     const fetchWithAuth = createClaudeAiProxyFetch(globalThis.fetch)
 
     const proxyOptions = getProxyFetchOptions()
-    const timedFetch = wrapFetchWithResponseLimit(
-      wrapFetchWithTimeout(fetchWithAuth),
+    const timedFetch = wrapFetchForPostEventStreamEnd(
+      wrapFetchWithResponseLimit(wrapFetchWithTimeout(fetchWithAuth)),
+      transportState,
     )
     const transportOptions: StreamableHTTPClientTransportOptions = {
       // Wrap fetchWithAuth with fresh timeout per request.
@@ -829,20 +921,25 @@ export async function recreateMcpTransportForPinnedLegacy(
         ? cliOwnedBearer || sessionIngressToken
         : undefined
     const proxyOptions = getProxyFetchOptions()
-    const httpFetch = wrapFetchWithResponseLimit(
-      wrapLegacyHttpSseGet401Guard(
-        wrapRemoteMcpFetch(
-          authProvider,
-          firstPartyBag,
-          serverRef,
-          Object.keys(combinedHeaders),
+    const httpFetch = wrapFetchForPostEventStreamEnd(
+      wrapFetchWithResponseLimit(
+        wrapLegacyHttpSseGet401Guard(
+          wrapRemoteMcpFetch(
+            authProvider,
+            firstPartyBag,
+            serverRef,
+            Object.keys(combinedHeaders),
+          ),
+          shouldApplyLegacyHttpSseGet401Guard({
+            isCcrProxy: isMcpCcrProxyServerConfig(serverRef),
+            isFirstPartyAnthropicMcp: isFirstPartyAnthropicMcpUrl(
+              serverRef.url,
+            ),
+            isCliOwnedBearer: isCliOwnedBearerConfig(serverRef),
+          }),
         ),
-        shouldApplyLegacyHttpSseGet401Guard({
-          isCcrProxy: isMcpCcrProxyServerConfig(serverRef),
-          isFirstPartyAnthropicMcp: isFirstPartyAnthropicMcpUrl(serverRef.url),
-          isCliOwnedBearer: isCliOwnedBearerConfig(serverRef),
-        }),
       ),
+      transportState,
     )
     const transportOptions: StreamableHTTPClientTransportOptions = {
       ...(authProvider
@@ -879,8 +976,9 @@ export async function recreateMcpTransportForPinnedLegacy(
     // eslint-disable-next-line eslint-plugin-n/no-unsupported-features/node-builtins
     const fetchWithAuth = createClaudeAiProxyFetch(globalThis.fetch)
     const proxyOptions = getProxyFetchOptions()
-    const timedFetch = wrapFetchWithResponseLimit(
-      wrapFetchWithTimeout(fetchWithAuth),
+    const timedFetch = wrapFetchForPostEventStreamEnd(
+      wrapFetchWithResponseLimit(wrapFetchWithTimeout(fetchWithAuth)),
+      transportState,
     )
     const transportOptions: StreamableHTTPClientTransportOptions = {
       fetch: isStatelessClaudeAiProxy(serverRef)

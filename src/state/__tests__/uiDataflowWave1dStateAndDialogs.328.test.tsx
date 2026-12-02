@@ -553,7 +553,8 @@ describe('Wave 1D Domain 4: Dialogs, permissions, focus arbitration & CustomSele
     expect(selectInputSrc).toMatch(
       /if \(key\.tab && onInputModeToggle && liveFocused !== undefined\)[\s\S]{0,120}stopImmediatePropagation/,
     );
-    expect(selectInputSrc).toMatch(/if \(key\.pageDown\)[\s\S]{0,80}stopImmediatePropagation/);
+    // Official 2.1.332 (#113) added jumpsGoToNo handling inside key.pageDown before stopImmediatePropagation
+    expect(selectInputSrc).toMatch(/if \(key\.pageDown\)[\s\S]{0,200}stopImmediatePropagation/);
 
     const promptSrc = readFileSync(join(ROOT, 'src/components/permissions/PermissionPrompt.tsx'), 'utf8');
     expect(promptSrc).toContain('defaultFocusValue={defaultFocusValue}');

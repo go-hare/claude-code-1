@@ -29,8 +29,11 @@ import {
 import { getReplSessions, NO_EVALS } from '../replSessions.js'
 import { CodeModeAutoVerdictTracker } from './autoVerdict.js'
 import {
+  CODE_MODE_SEARCH_TOOLS_LIMITS,
   elideReplOutputPart,
   formatArgsBounded,
+  formatCodeModeDescribeToolDescription,
+  formatCodeModeSearchToolAbout,
   formatValueForOutput,
 } from './boundedFormatting.js'
 import {
@@ -43,48 +46,6 @@ import {
   sealForRealm,
 } from './realmBridge.js'
 import { quoteCodeModeShellArg } from './shellTemplate.js'
-
-const VM_SEARCH_TOOLS_DEFAULT_LIMIT = 8
-const VM_SEARCH_TOOLS_MAX_LIMIT = 25
-const VM_SEARCH_TOOLS_SHORT_DESC_CHARS = 160
-const VM_SEARCH_TOOLS_MULTI_DESC_BUDGET = 8_000
-const VM_SEARCH_TOOLS_MCP_FLOOR_CHARS = 280
-const VM_SEARCH_TOOLS_MCP_MAX_CHARS = 20_000
-const VM_SEARCH_TOOLS_BUILTIN_MAX_CHARS = 4_000
-
-function formatVmSearchToolAbout(
-  isMcp: boolean,
-  description: string,
-  remainingBudget: number,
-): string {
-  if (!isMcp) {
-    const firstLine = description.trim().split(/\r?\n/, 1)[0]?.trim() ?? ''
-    return firstLine.length <= VM_SEARCH_TOOLS_SHORT_DESC_CHARS
-      ? firstLine
-      : `${firstLine.slice(0, VM_SEARCH_TOOLS_SHORT_DESC_CHARS)}\u2026`
-  }
-  const normalized = description.trim().replace(/\s+/g, ' ')
-  if (
-    normalized.length <=
-    Math.max(remainingBudget, VM_SEARCH_TOOLS_MCP_FLOOR_CHARS)
-  ) {
-    return normalized
-  }
-  const head = normalized.slice(0, VM_SEARCH_TOOLS_SHORT_DESC_CHARS)
-  return `${head}\u2026 The description has ${normalized.length - head.length} more characters. Read them with describeTool(name) before a call.`
-}
-
-function formatVmDescribeToolDescription(
-  isMcp: boolean,
-  description: string,
-): string {
-  const cap = isMcp
-    ? VM_SEARCH_TOOLS_MCP_MAX_CHARS
-    : VM_SEARCH_TOOLS_BUILTIN_MAX_CHARS
-  return description.length <= cap
-    ? description
-    : `${description.slice(0, cap)}\u2026`
-}
 import {
   CODE_MODE_MAX_STRIDE,
   CODE_MODE_STEP_BUDGET,
@@ -791,8 +752,8 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
         .trim()
       const max =
         typeof limit === 'number' && Number.isFinite(limit) && limit > 0
-          ? Math.min(Math.floor(limit), VM_SEARCH_TOOLS_MAX_LIMIT)
-          : VM_SEARCH_TOOLS_DEFAULT_LIMIT
+          ? Math.min(Math.floor(limit), CODE_MODE_SEARCH_TOOLS_LIMITS.maxLimit)
+          : CODE_MODE_SEARCH_TOOLS_LIMITS.defaultLimit
       const matches = getBinding()
         .toolDescriptors.filter(
           d =>
@@ -805,13 +766,13 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
       // Show long MCP tool descriptions whole where they fit in the shared
       // search budget (20,000 chars for a single match, 8,000 chars across
       // multiple matches).
-      let remainingDescBudget =
+      let remainingDescBudget: number =
         matches.length === 1
-          ? VM_SEARCH_TOOLS_MCP_MAX_CHARS
-          : VM_SEARCH_TOOLS_MULTI_DESC_BUDGET
+          ? CODE_MODE_SEARCH_TOOLS_LIMITS.mcpMaxDescChars
+          : CODE_MODE_SEARCH_TOOLS_LIMITS.multiMatchDescBudget
       return matches.map(d => {
         const isMcp = d.isMcp === true || d.name.startsWith('mcp__')
-        const about = formatVmSearchToolAbout(
+        const about = formatCodeModeSearchToolAbout(
           isMcp,
           d.description,
           remainingDescBudget,
@@ -828,7 +789,10 @@ export function createCodeModeVmSession(): PersistentCodeModeVmSession {
     const isMcp = found.isMcp === true || found.name.startsWith('mcp__')
     return {
       name: found.name,
-      description: formatVmDescribeToolDescription(isMcp, found.description),
+      description: formatCodeModeDescribeToolDescription(
+        isMcp,
+        found.description,
+      ),
     }
   })
   sandbox.tools = session.bridge.createRealmObj([

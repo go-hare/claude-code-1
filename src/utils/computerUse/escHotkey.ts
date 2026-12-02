@@ -188,7 +188,7 @@ export function unregisterEscHotkey(): void {
 }
 
 export function notifyExpectedEscape(): void {
-  lastOwnEscapeAt = performance.now()
+  recordOwnEscapeTimestamp()
   if (!registered) return
   getSwiftHotkey()?.notifyExpectedEscape()
 }

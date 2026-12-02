@@ -628,22 +628,33 @@ describe('Wave 3A Code Mode Alignment (2.1.331 -> 2.1.334)', () => {
     const stripped = stripLatestRejectedMediaBlock(
       [
         {
-          role: 'user',
-          content: [
-            {
-              type: 'tool_result',
-              tool_use_id: 'repl_1',
-              content: [{ type: 'text', text: 'read image' }, badImage],
-            },
-          ],
+          type: 'user',
+          message: {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'repl_1',
+                content: [{ type: 'text', text: 'read image' }, badImage],
+              },
+            ],
+          },
         } as never,
       ],
       'image',
     )
     expect(stripped.removed).toBe(true)
+    const strippedUser = stripped.messages[0] as unknown as {
+      type: string
+      message: {
+        content: Array<{ content: Array<{ type: string; text?: string }> }>
+      }
+    }
+    expect(strippedUser.type).toBe('user')
+    expect(strippedUser.message.content[0]!.content[1]!.type).toBe('text')
     expect(isRejectedMediaBlock(badImage)).toBe(true)
 
-    // Also test via createApiErrorAdapter when API returns 400 "Could not process image" without index
+    // Also test via createApiErrorAdapter when API returns 400 "Could not process PDF" without index
     clearRejectedMediaBlocksForTests()
     const badPdf = {
       type: 'document' as const,
@@ -656,14 +667,17 @@ describe('Wave 3A Code Mode Alignment (2.1.331 -> 2.1.334)', () => {
     const state = {
       messagesForAPI: [
         {
-          role: 'user',
-          content: [
-            {
-              type: 'tool_result',
-              tool_use_id: 'repl_2',
-              content: [{ type: 'text', text: 'read pdf' }, badPdf],
-            },
-          ],
+          type: 'user',
+          message: {
+            role: 'user',
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: 'repl_2',
+                content: [{ type: 'text', text: 'read pdf' }, badPdf],
+              },
+            ],
+          },
         },
       ],
       targetedMediaStripCounts: new Map<string, number>(),

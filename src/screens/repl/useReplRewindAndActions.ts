@@ -193,6 +193,18 @@ export function useReplRewindAndActions(params: {
         rewindToMessageIndex: messageIndex,
       })
 
+      // Official 2.1.333 (#165): rewind transcript-persisted mod `$.state`
+      // entries back to the surviving turn index.
+      const keptTurnCount = keptMessages.filter(m => m.type === 'user').length
+      void Promise.all([
+        import('../../utils/plugins/functionHooks/runtimeWave334.js'),
+        import('../../utils/plugins/functionHooks/state.js'),
+      ])
+        .then(([{ rewindTranscriptPersistedState }, { fhState }]) => {
+          rewindTranscriptPersistedState(keptTurnCount, fhState().pluginState)
+        })
+        .catch(() => {})
+
       try {
         const keptTracked = collectTrackedFilePathsFromMessages(keptMessages)
         const slicedTracked =

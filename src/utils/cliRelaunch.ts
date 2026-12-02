@@ -1134,41 +1134,39 @@ export function updateBgRespawnFlag(
     const { basename } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('path') as typeof import('path')
-    const { readBgJobState, writeBgJobState } =
+    const { patchBgJobStateLocked } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('../daemon/jobState.js') as typeof import('../daemon/jobState.js')
     const short = basename(jobDir)
     if (!short) return false
-    const state = readBgJobState(short)
-    if (!state?.respawnFlags) return false
-
-    const flagsToStrip = [flag, ...aliases]
-    const nextFlags: string[] = []
-    for (let i = 0; i < state.respawnFlags.length; i++) {
-      const tok = state.respawnFlags[i]!
-      if (flagsToStrip.some(f => tok === f || tok.startsWith(`${f}=`))) {
-        if (!tok.includes('=') && state.respawnFlags[i + 1] !== undefined) {
-          i++
+    let changed = false
+    void patchBgJobStateLocked(short, state => {
+      if (!state.respawnFlags) return null
+      const flagsToStrip = [flag, ...aliases]
+      const nextFlags: string[] = []
+      for (let i = 0; i < state.respawnFlags.length; i++) {
+        const tok = state.respawnFlags[i]!
+        if (flagsToStrip.some(f => tok === f || tok.startsWith(`${f}=`))) {
+          if (!tok.includes('=') && state.respawnFlags[i + 1] !== undefined) {
+            i++
+          }
+          continue
         }
-        continue
+        nextFlags.push(tok)
       }
-      nextFlags.push(tok)
-    }
-    if (value !== null) {
-      nextFlags.push(flag, value)
-    }
-    if (
-      nextFlags.length === state.respawnFlags.length &&
-      nextFlags.every((f, idx) => f === state.respawnFlags[idx])
-    ) {
-      return false
-    }
-    writeBgJobState(short, {
-      ...state,
-      respawnFlags: nextFlags,
-      updatedAt: new Date().toISOString(),
+      if (value !== null) {
+        nextFlags.push(flag, value)
+      }
+      if (
+        nextFlags.length === state.respawnFlags.length &&
+        nextFlags.every((f, idx) => f === state.respawnFlags[idx])
+      ) {
+        return null
+      }
+      changed = true
+      return { respawnFlags: nextFlags }
     })
-    return true
+    return changed
   } catch {
     return false
   }

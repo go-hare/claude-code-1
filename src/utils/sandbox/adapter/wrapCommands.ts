@@ -1221,8 +1221,25 @@ export async function wrapWithSandbox(
     (hasMultipleStartedSandboxHosts()
       ? convertToSandboxRuntimeConfig(getSettings_DEPRECATED())
       : undefined)
+  // Official 2.1.334 #441: on macOS, when corporate CAs are trusted via
+  // NODE_EXTRA_CA_CERTS or extra PEM certs, prepend the GIT_CONFIG_SYSTEM
+  // shell prelude so sandboxed `git` commands trust those CAs automatically.
+  let commandToWrap = command
+  if (plat === 'macos') {
+    try {
+      const caFile = await getCachedMacOsSandboxCommandCaFile()
+      if (caFile) {
+        const prelude = buildSandboxGitCaShellPrelude(caFile)
+        if (prelude) {
+          commandToWrap = `${prelude}; ${command}`
+        }
+      }
+    } catch {
+      // Fail open: CA file generation must never block sandboxed commands.
+    }
+  }
   const wrapped = await BaseSandboxManager.wrapWithSandbox(
-    command,
+    commandToWrap,
     binShell,
     effectiveCustomConfig,
     abortSignal,
@@ -1282,6 +1299,24 @@ function normalizePemFingerprint(pem: string): string {
 
 function escapeGitConfigString(value: string): string {
   return value.replace(/[\\"]/g, '\\$&')
+}
+
+let cachedMacOsCaEnvKey: string | undefined
+let cachedMacOsCaPromise: Promise<SandboxCommandCaFile | undefined> | undefined
+
+function getCachedMacOsSandboxCommandCaFile(): Promise<
+  SandboxCommandCaFile | undefined
+> {
+  const envKey = process.env.NODE_EXTRA_CA_CERTS?.trim() ?? ''
+  if (cachedMacOsCaPromise && cachedMacOsCaEnvKey === envKey) {
+    return cachedMacOsCaPromise
+  }
+  cachedMacOsCaEnvKey = envKey
+  cachedMacOsCaPromise = buildMacOsSandboxCommandCaFile({
+    extraCaPemBlocks: [],
+    platform: 'macos',
+  }).catch(() => undefined)
+  return cachedMacOsCaPromise
 }
 
 export async function buildMacOsSandboxCommandCaFile(opts: {

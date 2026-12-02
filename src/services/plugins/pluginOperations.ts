@@ -34,6 +34,7 @@ import {
   formatReverseDependentsSuffix,
   qualifyDependency,
   resolveDependencyClosure,
+  resolveOptionalDependencies,
 } from '../../utils/plugins/dependencyResolver.js'
 import { denyCommandProducerDir } from '../../utils/plugins/commandProducerDirs.js'
 import { re } from '../../utils/plugins/escapeSafeText.js'
@@ -1596,7 +1597,21 @@ export async function resolveAndInstallUpdatedPluginDependencies(opts: {
   }
 
   const directDeps = extractManifestDependencyNames(manifest, opts.entry)
-  if (directDeps.length === 0) {
+  const optionalDirectDeps = extractManifestDependencyNames(
+    manifest
+      ? ({
+          dependencies: (manifest as { optionalDependencies?: unknown[] })
+            .optionalDependencies,
+        } as unknown as PluginManifest)
+      : undefined,
+    opts.entry
+      ? ({
+          dependencies: (opts.entry as { optionalDependencies?: unknown[] })
+            .optionalDependencies,
+        } as unknown as PluginMarketplaceEntry)
+      : undefined,
+  )
+  if (directDeps.length === 0 && optionalDirectDeps.length === 0) {
     return { ok: true, installedDependencies: [], suffix: '' }
   }
 
@@ -1604,25 +1619,47 @@ export async function resolveAndInstallUpdatedPluginDependencies(opts: {
     opts.lookupDependency ??
     (async (depId: string) => {
       if (depId === opts.pluginId) {
-        return { dependencies: directDeps }
+        return {
+          dependencies: directDeps,
+          optionalDependencies: optionalDirectDeps,
+        }
       }
       const info = await getPluginById(depId).catch(() => null)
       if (!info) return null
       return {
         dependencies: extractManifestDependencyNames(undefined, info.entry),
+        optionalDependencies: extractManifestDependencyNames(undefined, {
+          dependencies: (info.entry as { optionalDependencies?: unknown[] })
+            .optionalDependencies,
+        } as unknown as PluginMarketplaceEntry),
       }
     })
 
-  const resolution = await resolveDependencyClosure(
-    opts.pluginId,
-    lookup,
-    new Set(),
-  )
+  const resolution =
+    directDeps.length > 0
+      ? await resolveDependencyClosure(opts.pluginId, lookup, new Set())
+      : ({ ok: true, closure: [opts.pluginId] } as const)
   const orderedDeps = resolution.ok
     ? resolution.closure.filter(id => id !== opts.pluginId)
     : directDeps
         .map(dep => qualifyDependency(dep, opts.pluginId))
         .filter(id => id !== opts.pluginId)
+
+  // Official 2.1.333 (#279): resolve ALL optional dependencies independently
+  // so plugin updates install every resolvable optional dependency instead of
+  // stopping after the first one.
+  if (optionalDirectDeps.length > 0) {
+    const optRes = await resolveOptionalDependencies(
+      [opts.pluginId],
+      lookup,
+      new Set([opts.pluginId, ...orderedDeps]),
+    )
+    for (const optId of optRes.installable) {
+      if (!orderedDeps.includes(optId)) {
+        orderedDeps.push(optId)
+      }
+    }
+  }
 
   const diskData = loadInstalledPluginsFromDisk()
   const isInstalled =
@@ -1812,6 +1849,28 @@ export async function performPluginUpdate({
           : installation.sourceCommand,
         pluginId,
       }
+    }
+  }
+
+  // Official 2.1.334 (#517): verify claude.ai-hosted plugin identity before
+  // re-downloading or updating across projects.
+  const installedData = loadInstalledPluginsFromDisk()
+  const existingProjects = (installedData.plugins[pluginId] ?? []).map(
+    r => r.projectPath,
+  )
+  const claudeAiCheck = checkClaudeAiHostedPluginUpdateAllowed({
+    source: entry.source,
+    installedClaudeAiPluginId: (installation as { claudeAiPluginId?: string })
+      .claudeAiPluginId,
+    targetProjectPath: projectPath,
+    existingInstallProjects: existingProjects,
+  })
+  if (!claudeAiCheck.allowed) {
+    return {
+      success: false,
+      message: `Cannot update "${pluginName}": hosted plugin identity changed (${claudeAiCheck.reason ?? 'disallowed'}).`,
+      pluginId,
+      scope,
     }
   }
 

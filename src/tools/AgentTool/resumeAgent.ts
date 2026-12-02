@@ -72,6 +72,9 @@ import { getParentSessionId } from 'src/utils/teammate.js'
 import { reconstructForSubagentResume } from 'src/utils/toolResultStorage.js'
 import {
   applyObserverExactToolPool,
+  clearAgentsThatKnowTheirFilesForTests,
+  getAgentsThatKnowTheirFilesSet,
+  markSubagentCreatedInCurrentProcess,
   resolveAgentTools,
   runAsyncAgentLifecycle,
 } from './agentToolUtils.js'
@@ -207,9 +210,7 @@ export const RESUMED_SUBAGENT_FILES_NOTICE_KILLSWITCH =
 export const RESUMED_SUBAGENT_UNPUSHED_FILES_NOTICE =
   'This session was restarted in a new process, possibly on another machine, and its working directories may have been set up afresh. Files that were created or changed before that and not pushed may be missing or without those changes. Check that each file you need exists and still holds the changes before you rely on it. To check, run nothing that may ask the user for permission, such as git fetch, git -C or cd with git. If a file you need is missing or lacks changes, get back what was pushed or redo the work only where the task you have now asks for it, since it may have been undone on purpose. In your report, say in one sentence what you had to redo and what is still missing.'
 
-const agentsThatKnowTheirFilesBySession = new RootSessionSlot<Set<string>>(
-  () => new Set<string>(),
-)
+export { markSubagentCreatedInCurrentProcess }
 
 export function isRunnerProcessRestartResumeSession(): boolean {
   const resumePrompt = process.env.CLAUDE_CODE_RESUME_PROMPT ?? ''
@@ -221,10 +222,6 @@ export function isRunnerProcessRestartResumeSession(): boolean {
   )
 }
 
-export function markSubagentCreatedInCurrentProcess(agentId: string): void {
-  agentsThatKnowTheirFilesBySession.of(getBootstrapSession()).add(agentId)
-}
-
 export function getResumedSubagentFilesNotice(
   agentId: string,
   isResumed: boolean,
@@ -233,7 +230,7 @@ export function getResumedSubagentFilesNotice(
   const inRunnerResume =
     opts?.isRunnerResume ?? isRunnerProcessRestartResumeSession()
   if (!inRunnerResume) return undefined
-  const known = agentsThatKnowTheirFilesBySession.of(getBootstrapSession())
+  const known = getAgentsThatKnowTheirFilesSet()
   if (!isResumed) {
     known.add(agentId)
     return undefined
@@ -251,7 +248,7 @@ export function getResumedSubagentFilesNotice(
 
 export function clearResumesInFlightForTests(): void {
   resumesInFlightBySession.peek(getBootstrapSession())?.clear()
-  agentsThatKnowTheirFilesBySession.peek(getBootstrapSession())?.clear()
+  clearAgentsThatKnowTheirFilesForTests()
 }
 
 /**

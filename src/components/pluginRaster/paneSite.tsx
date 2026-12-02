@@ -673,12 +673,31 @@ function PluginPaneSiteBody({
   const hotkeys = useMemo(() => hotkeyMapOfDrawing(drawn), [drawn]);
   useInput(
     (input, key, event) => {
+      // Official 2.1.333 (#179): dispatch `ui.key` for Pane keystrokes when hooked.
+      if (hasMatchingFunctionHook('ui.key', { component: 'Pane' })) {
+        void import('../../utils/plugins/functionHooks/uiRender.js')
+          .then(({ dispatchUiKeyEvent }) =>
+            dispatchUiKeyEvent({
+              key: input,
+              ctrl: key.ctrl,
+              meta: key.meta,
+              shift: key.shift,
+              component: 'Pane',
+              requestId: pane.id,
+              plugin: pane.plugin,
+            }),
+          )
+          .catch(() => {});
+      }
       const hits = resolveHotkeyPresses(input, key, hotkeys);
       if (hits.length === 0) return;
       for (const hit of hits) firePress(hit.plugin, hit.handle);
       event.stopImmediatePropagation();
     },
-    { isActive: paneRingActive && hotkeys.size > 0, prepend: true },
+    {
+      isActive: paneRingActive && (hotkeys.size > 0 || hasMatchingFunctionHook('ui.key', { component: 'Pane' })),
+      prepend: true,
+    },
   );
   useKeybinding(
     'pane:next',

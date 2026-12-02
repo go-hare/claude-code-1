@@ -3,6 +3,7 @@ import { homedir } from 'os'
 import { isAbsolute, normalize, posix, resolve } from 'path'
 import { isDeepStrictEqual } from 'util'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
+import { isIgnoringBelowRmCheck } from 'src/services/codeMode/executor/shellTemplate.js'
 import type { ToolPermissionContext } from 'src/Tool.js'
 import type { Redirect, SimpleCommand } from 'src/utils/bash/ast.js'
 import {
@@ -1346,9 +1347,14 @@ function* validateCommandPathsGen(
     }
   }
 
-  // Official 2.1.326 #308: ask before write/remove/move/copy commands reach
-  // Claude Code's sign-in files (directly or via an ancestor directory).
-  if (operationType !== 'read') {
+  // Official 2.1.326 #308 + 2.1.334 #471 (`o2e.getStore()?.ignoreBelowRm`):
+  // ask before write/remove/move/copy commands reach Claude Code's sign-in files
+  // (directly or via an ancestor directory), skipping below-`rm` traversal when
+  // retrying a dangerous-removal check with `ignoreBelowRm`.
+  if (
+    operationType !== 'read' &&
+    !(command === 'rm' && isIgnoringBelowRmCheck())
+  ) {
     const pathsToCheckForSignIn =
       command === 'cp' && cpSourceTargetsDestContents(args, cpSources)
         ? [...allWritePaths, ...paths.slice(-1)]
@@ -1536,8 +1542,11 @@ function createPathCheckerGen(
       astCmd,
     )
 
-    // If explicitly denied, respect that (don't override with dangerous path message)
-    if (result.behavior === 'deny') {
+    // If explicitly denied, respect that (don't override with dangerous path message),
+    // except during a Code Mode `ignoreBelowRm` retry (#471) where we still want
+    // `checkDangerousRemovalPaths` to surface any `dangerousRemoval` circuit breaker.
+    const ignoreBelowRm = command === 'rm' && isIgnoringBelowRmCheck()
+    if (result.behavior === 'deny' && !ignoreBelowRm) {
       return result
     }
 
@@ -1550,6 +1559,10 @@ function createPathCheckerGen(
       if (dangerousPathResult.behavior !== 'passthrough') {
         return dangerousPathResult
       }
+    }
+
+    if (result.behavior === 'deny') {
+      return result
     }
 
     // If it's a passthrough, return it directly

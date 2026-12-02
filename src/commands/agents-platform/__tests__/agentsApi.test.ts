@@ -8,8 +8,6 @@ import {
   mock,
   test,
 } from 'bun:test'
-import { debugMock } from '../../../../tests/mocks/debug.js'
-import { logMock } from '../../../../tests/mocks/log.js'
 import { setupAxiosMock } from '../../../../tests/mocks/axios.js'
 import {
   oauthConfigMock,
@@ -17,10 +15,6 @@ import {
   restoreTeleportApiMock,
   teleportApiMock,
 } from '../../../../tests/mocks/oauthSurface.js'
-
-// Mock side-effect modules first
-mock.module('src/utils/log.ts', logMock)
-mock.module('src/utils/debug.ts', debugMock)
 
 // ── Workspace API key mock ──────────────────────────────────────────────────
 const mockApiKey = 'sk-ant-api03-test-agents-key'
@@ -83,18 +77,22 @@ afterAll(() => {
   mock.module('src/utils/teleport/api.js', restoreTeleportApiMock)
 })
 
+let prevApiKey: string | undefined
+
 beforeEach(() => {
   axiosGetMock.mockClear()
   axiosPostMock.mockClear()
   axiosDeleteMock.mockClear()
   prepareWorkspaceApiRequestMock.mockClear()
   // Ensure ANTHROPIC_API_KEY is set for happy-path tests
+  prevApiKey = process.env['ANTHROPIC_API_KEY']
   process.env['ANTHROPIC_API_KEY'] = mockApiKey
 })
 
 afterEach(() => {
-  // Clean up env var to avoid test pollution
-  delete process.env['ANTHROPIC_API_KEY']
+  // Restore env var to avoid test pollution
+  if (prevApiKey === undefined) delete process.env['ANTHROPIC_API_KEY']
+  else process.env['ANTHROPIC_API_KEY'] = prevApiKey
 })
 
 // afterEach handled above

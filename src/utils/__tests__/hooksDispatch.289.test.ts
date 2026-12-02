@@ -33,6 +33,8 @@ import {
   shouldFailClosedHookInput,
 } from '../hooks/hookInputHelpers.js'
 import { formatHookProgressText } from '../hooks/hooksSettings.js'
+import { boundHookResultOutputs } from '../hooks/hookEngine.js'
+import { normalizePreSkillShellCommandOutput } from '../hooks/hookOutputProcessor.js'
 
 // Evaluate the real executor with inert boundaries: no settings, subprocesses,
 // API calls, or process-global mock.module registrations are involved.
@@ -162,6 +164,8 @@ function harness(
     shouldDowngradeMissingHookScriptExit2,
     shouldFailClosedHookInput,
     formatHookProgressText,
+    boundHookResultOutputs,
+    normalizePreSkillShellCommandOutput,
     CLASSIC_HOOK_HOP_SITE: {},
     logError: () => {},
     validateHookInputSize: () => {},
@@ -422,6 +426,7 @@ describe('densable 289 hook dispatch', () => {
           type: 'attachment',
           attachment,
         }),
+        normalizePreSkillShellCommandOutput,
       },
     )
     for (const value of [null, false, 0, '']) {

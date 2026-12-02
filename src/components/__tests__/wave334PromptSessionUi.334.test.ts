@@ -468,6 +468,10 @@ describe('Wave 5B — Session Bootstrap, State, Recovery, Cancel, Side Chats, Hi
   })
 
   test('#257: queued prompts typed while working are flushed to history on exit without duplicates', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cc-w334-257-'))
+    tempDirs.push(dir)
+    saveEnv(['CLAUDE_CONFIG_DIR'])
+    process.env.CLAUDE_CONFIG_DIR = dir
     const queue = [
       {
         mode: 'prompt' as const,

@@ -460,6 +460,9 @@ export function planCodeModeFromSession(
   const autoBackgroundEligible =
     isResumedCodeMode &&
     shouldRunCodeModeScriptInBackground(session.permissionMode, true)
+  const unsettledAsyncEvals = isResumedCodeMode
+    ? findUnsettledAsyncReplEvals(session.messages)
+    : []
 
   if (!canRun && session.sdkUrlWorker !== true) {
     if (!isResumedCodeMode) {
@@ -586,6 +589,7 @@ export function planCodeModeFromSession(
         ...(waitForNextPrompt ? { waitForNextPrompt: true } : {}),
         ...(interruptedScriptNotice ? { interruptedScriptNotice } : {}),
         ...(autoBackgroundEligible ? { autoBackgroundEligible: true } : {}),
+        ...(unsettledAsyncEvals.length > 0 ? { unsettledAsyncEvals } : {}),
       }
     : {
         pin: undefined,
@@ -595,6 +599,7 @@ export function planCodeModeFromSession(
         ...(waitForNextPrompt ? { waitForNextPrompt: true } : {}),
         ...(interruptedScriptNotice ? { interruptedScriptNotice } : {}),
         ...(autoBackgroundEligible ? { autoBackgroundEligible: true } : {}),
+        ...(unsettledAsyncEvals.length > 0 ? { unsettledAsyncEvals } : {}),
       }
 }
 

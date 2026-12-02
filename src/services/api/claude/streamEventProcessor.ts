@@ -66,7 +66,10 @@ import {
   settleSafeguardOnMessage,
 } from '../serverClassifier.js'
 import { FallbackTriggeredError } from '../withRetry.js'
-import { recordMediaItemCapSuccess } from './apiErrorAdaptation.js'
+import {
+  consumePendingReplacedImagesErrorMessage,
+  recordMediaItemCapSuccess,
+} from './apiErrorAdaptation.js'
 import { lastAssistantMessageId } from './messageParams.js'
 import { isResumedUsageMessageDelta } from './streamResumption.js'
 import {
@@ -389,6 +392,12 @@ export async function* processStreamEvent(deps: {
       if (runtime.confirmPendingMaxTokensCeiling) {
         runtime.confirmPendingMaxTokensCeiling()
         runtime.confirmPendingMaxTokensCeiling = undefined
+      }
+      adaptation.onReplayedThinkingReplyBegun?.()
+      const replacedImagesErr =
+        consumePendingReplacedImagesErrorMessage(adaptation)
+      if (replacedImagesErr) {
+        yield replacedImagesErr
       }
       runtime.partialMessage = part.message
       // Official 2.1.328 `Kys` (`chunk@294254613.js:3439150`): latch

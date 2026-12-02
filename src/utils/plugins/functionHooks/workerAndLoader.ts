@@ -2845,6 +2845,13 @@ export function transpilePluginSourceFast(
       Bun?: {
         Transpiler?: new (opts: {
           loader: 'ts' | 'tsx' | 'js' | 'jsx'
+          tsconfig?: {
+            compilerOptions?: {
+              jsx?: string
+              jsxFactory?: string
+              jsxFragmentFactory?: string
+            }
+          }
         }) => { transformSync(code: string): string }
       }
     }
@@ -2858,7 +2865,16 @@ export function transpilePluginSourceFast(
           : fileName.endsWith('.ts') || fileName.endsWith('.mts')
             ? 'ts'
             : 'js'
-      const transpiler = new bunRuntime.Transpiler({ loader })
+      const transpiler = new bunRuntime.Transpiler({
+        loader,
+        tsconfig: {
+          compilerOptions: {
+            jsx: 'react',
+            jsxFactory: 'h',
+            jsxFragmentFactory: 'Fragment',
+          },
+        },
+      })
       return transpiler.transformSync(source)
     } catch {
       // Fall through to TypeScript compiler if Bun.Transpiler fails on edge syntax

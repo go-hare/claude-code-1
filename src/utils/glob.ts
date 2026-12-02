@@ -388,7 +388,7 @@ export async function glob(
       )
       const sorted = await sortPathsByMtimeParallel(
         absolutePaths,
-        root.lexical,
+        root.canonical,
         remainingMs,
         abortSignal,
       )

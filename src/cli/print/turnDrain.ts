@@ -994,6 +994,9 @@ export async function runDrainCommandQueue(
                 streamCtx.rapidFollowupPreempt.noteFrame(
                   message as unknown as Record<string, unknown>,
                 )
+                streamCtx.localGoalForwarder?.noteFrame(
+                  message as unknown as Record<string, unknown>,
+                )
                 // Official 2.1.326 #239: stream partial text/thinking deltas
                 // to Remote Control viewers as they are written.
                 if (

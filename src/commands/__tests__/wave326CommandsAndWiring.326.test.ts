@@ -232,7 +232,8 @@ describe('Wave 326 Group 4D: Commands & Sub-Wave 326-I Wiring', () => {
       'utf8',
     )
     expect(autofixSrc).toContain('archiveRemoteSession')
-    expect(autofixSrc).toContain('Stop it here:')
+    // Official 2.1.333 (#276) delegates stop-failed wording to formatAutofixStopFailedMessage
+    expect(autofixSrc).toContain('formatAutofixStopFailedMessage')
 
     // #323 untrustedAddedFolder returns folder descriptor when checkPersistedTrust=false
     const tmpDir = mkdtempSync(join(tmpdir(), 'claude-untrusted-dir-'))

@@ -22,8 +22,8 @@ describe('Agent background-by-default (official 208)', () => {
   })
 
   test('shouldRunAsync uses densable wo h/b/D with !== false default', () => {
-    // densable wo: b = ... || (!h && p!==false); D = ... || (!Mv(e) && b)
-    expect(agentToolSource).toContain('(!h && run_in_background !== false)')
+    // densable wo: b = resolveDefaultBackgroundForAgentCall(...); D = ... || (!Mv(e) && b)
+    expect(agentToolSource).toContain('resolveDefaultBackgroundForAgentCall({')
     expect(agentToolSource).toContain('(!isWebFetchSpawn && b)')
     expect(agentToolSource).toContain(
       'isRemoteIsolation || (D && !spawnBackgroundTasksDisabled)',

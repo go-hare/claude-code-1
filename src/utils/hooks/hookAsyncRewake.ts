@@ -46,13 +46,11 @@ const ASYNC_REWAKE_CAPPED_EVENTS = new Set<string>([
 type AsyncRewakeCapState = {
   wakes: Map<string, number>
   isHolding: boolean
-  listeners: Set<() => void>
 }
 
 const hostRewakeCapSlot = new HostSlot<AsyncRewakeCapState>(() => ({
   wakes: new Map(),
   isHolding: false,
-  listeners: new Set(),
 }))
 
 function getRewakeCapState(): AsyncRewakeCapState {
@@ -63,28 +61,6 @@ function setRewakeHolding(holding: boolean): void {
   const state = getRewakeCapState()
   if (state.isHolding === holding) return
   state.isHolding = holding
-  for (const listener of state.listeners) {
-    try {
-      listener()
-    } catch (err) {
-      logForDebugging(
-        `rewake hold listener failed: ${err instanceof Error ? err.message : String(err)}`,
-        { level: 'error' },
-      )
-    }
-  }
-}
-
-export function subscribeAsyncRewakeHolding(
-  listener: (isHolding: boolean) => void,
-): () => void {
-  const state = getRewakeCapState()
-  listener(state.isHolding)
-  const wrapped = () => listener(state.isHolding)
-  state.listeners.add(wrapped)
-  return () => {
-    state.listeners.delete(wrapped)
-  }
 }
 
 export function resetAsyncRewakeCap(): void {

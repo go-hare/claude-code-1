@@ -1555,7 +1555,7 @@ export function isQueuedBackgroundNoticeMessage(
   const isTaskNotificationText =
     typeof text === 'string' &&
     text.trimStart().startsWith('<task-notification>')
-  if (raw.queueTranscriptOnly === true) {
+  if (raw.queueTranscriptOnly === true && !raw.isMeta) {
     return true
   }
   if (raw.origin?.kind === 'task-notification' && isTaskNotificationText) {

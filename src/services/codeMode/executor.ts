@@ -238,15 +238,7 @@ export function formatCodeModeBackgroundCommandNotice(
  * Official 2.1.332 (#61, `CAl` in `chunk-zz6zy082.js`): inform Claude of the
  * time limit on background commands in `claude -p` and the Agent SDK.
  */
-export function formatCodeModeBackgroundTimeLimitGuidance(options: {
-  toolName: 'Bash' | 'PowerShell'
-  defaultBackgroundTimeoutMs: number
-  maxBackgroundTimeoutMs: number
-}): string {
-  const { toolName, defaultBackgroundTimeoutMs, maxBackgroundTimeoutMs } =
-    options
-  return `Time limit: in this session a command that moved to the background at its timeout is stopped after ${defaultBackgroundTimeoutMs} ms there. To leave a job running, start it with \`await ${toolName}({command, run_in_background: true, timeout})\`. The call returns at once, the script's output names the task and the file with its output, and \`timeout\` is how long the job may run (${defaultBackgroundTimeoutMs} ms if you give none${maxBackgroundTimeoutMs > defaultBackgroundTimeoutMs ? `, at most ${maxBackgroundTimeoutMs} ms` : ''}).`
-}
+export { formatCodeModeBackgroundTimeLimitGuidance } from './executor/toolHelpers.js'
 
 export async function executeCodeModeScript(
   options: ExecuteCodeModeScriptOptions,

@@ -262,7 +262,9 @@ describe('densable 2.1.248 #1 --restricted / CLAUDE_CODE_RESTRICTED', () => {
 
     const exitBg = src('../../components/BackgroundAndExit.tsx')
     expect(exitBg).toContain("isRestrictedSession() ? ['--restricted'] : []")
-    expect(exitBg).toContain('reattachEnv: restrictedSpawnEnv()')
+    // Official 2.1.333 (#203) merges CLAUDE_BG_LAUNCH_MODEL_REQUEST on top of restrictedSpawnEnv()
+    expect(exitBg).toContain('const baseReattachEnv = restrictedSpawnEnv();')
+    expect(exitBg).toContain('reattachEnv,')
 
     const log = src('../log.ts')
     expect(log).toContain('addToInMemoryErrorLog(errorInfo)')

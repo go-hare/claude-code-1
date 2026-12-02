@@ -36,7 +36,7 @@ import {
   type McpApprovalSkipWarning,
 } from '../../services/mcpServerApproval.js';
 import { resolveTrustRootNote } from '../../components/TrustDialog/trustDialogCopy.js';
-import { readBgJobState, patchBgJobState } from '../../daemon/jobState.js';
+import { updateJobCwdLocked } from '../../daemon/jobState.js';
 import {
   clearMemoryFileCaches,
   getClaudeMds,
@@ -92,24 +92,15 @@ function persistTrustAfterSuccessfulMove(directory: string): void {
  * densable Srd — when this process is a bg job worker, rehome job state cwd.
  * Continues on failure (caller logs). No-op outside CLAUDE_JOB_DIR + SESSION_KIND=bg.
  */
-export function rehomeBgJobCwd(directory: string): void {
+export async function rehomeBgJobCwd(directory: string): Promise<void> {
   const jobDir = process.env.CLAUDE_JOB_DIR;
   if (!jobDir || process.env.CLAUDE_CODE_SESSION_KIND !== 'bg') {
     return;
   }
-  // densable Ma/nm take full job dir; local jobState APIs take short id.
+  // Official 2.1.334 (#528) JWo: update cwd/originCwd under withOwnJobStateLock
+  // so `/cd` never clobbers a concurrent status/tempo save.
   const short = process.env.CLAUDE_BG_SHORT || basename(jobDir);
-  const current = readBgJobState(short);
-  if (!current) return;
-  const nextOrigin = current.worktreePath ? current.originCwd : directory;
-  if (current.cwd === directory && current.originCwd === nextOrigin) {
-    return;
-  }
-  // densable re-reads before write; patchBgJobState re-reads under the hood.
-  patchBgJobState(short, {
-    cwd: directory,
-    originCwd: current.worktreePath ? current.originCwd : directory,
-  });
+  await updateJobCwdLocked(short, directory);
 }
 
 /**
@@ -271,7 +262,7 @@ export async function relocateSessionCwd(
   }
 
   try {
-    rehomeBgJobCwd(getCwd());
+    await rehomeBgJobCwd(getCwd());
   } catch (e) {
     logForDebugging(`directory move: bg session state rehome failed (continuing): ${e}`, { level: 'error' });
   }

@@ -5,7 +5,10 @@ import { toError } from '../../utils/errors.js'
 import { logError } from '../../utils/log.js'
 import { jsonStringify } from '../../utils/slowOperations.js'
 import type { DiagnosticFile } from '../diagnosticTracking.js'
-import { registerPendingLSPDiagnostic } from './LSPDiagnosticRegistry.js'
+import {
+  clearPendingDiagnosticsForFile,
+  registerPendingLSPDiagnostic,
+} from './LSPDiagnosticRegistry.js'
 import type { LSPServerManager } from './LSPServerManager.js'
 
 /**
@@ -198,6 +201,7 @@ export function registerLSPNotificationHandlers(
               diagnosticFiles.length === 0 ||
               firstFile.diagnostics.length === 0
             ) {
+              clearPendingDiagnosticsForFile(diagnosticParams.uri)
               logForDebugging(
                 `Skipping empty diagnostics from ${serverName} for ${diagnosticParams.uri}`,
               )

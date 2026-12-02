@@ -143,12 +143,13 @@ describe('v2.1.311–314 effort, prompts, refusal, foundry, gateway alignment', 
       new Headers(),
     )
     expect(isFoundryDeploymentNotFoundError(err)).toBe(true)
-    expect(resolveFoundryFamilyFallbackModel('claude-opus-4-6')).toBe(
-      'claude-opus-4-5',
-    )
-    expect(resolveFoundryFamilyFallbackModel('claude-sonnet-4-6')).toBe(
-      'claude-sonnet-4-5',
-    )
+    const preRetirementMs = Date.UTC(2026, 4, 1)
+    expect(
+      resolveFoundryFamilyFallbackModel('claude-opus-4-6', preRetirementMs),
+    ).toBe('claude-opus-4-5')
+    expect(
+      resolveFoundryFamilyFallbackModel('claude-sonnet-4-6', preRetirementMs),
+    ).toBe('claude-sonnet-4-5')
   })
 
   test('#1362 tool_search session latch toggles cleanly', () => {

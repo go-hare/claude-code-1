@@ -316,6 +316,22 @@ export async function clearConversation({
   setConversationId?: (id: UUID) => void
   taskRegistry?: import('../../utils/taskRegistry.js').TaskRegistry
 }): Promise<void> {
+  // Official 2.1.333 (#176): allow `session.load` mod hooks to veto `/clear`.
+  try {
+    const { dispatchSessionLoadHook } = await import(
+      '../../utils/plugins/functionHooks/promptAndSession.js'
+    )
+    const loadVerdict = await dispatchSessionLoadHook(
+      { id: getSessionId(), kind: 'clear' },
+      async () => ({ id: getSessionId() }),
+    )
+    if ('skip' in loadVerdict && typeof loadVerdict.skip === 'string') {
+      return
+    }
+  } catch {
+    // hook failure must not break /clear
+  }
+
   // Execute SessionEnd + function-hook `session.end` (`reason: 'clear'`) before
   // session ID rotation (`regenerateSessionId`). Per-hook `_go` vs bound `Kfe`.
   const sessionEndTimeoutMs = getSessionEndHookTimeoutMs()
@@ -687,6 +703,36 @@ export async function clearConversation({
     process.env.CLAUDE_CODE_SESSION_ID = getSessionId()
   }
   await resetSessionFilePointer()
+
+  // Official 2.1.334 (#528) `$la`: update bg job resumeSessionId/linkScanPath
+  // under `withOwnJobStateLock` so `/clear` never clobbers a concurrent status save.
+  if (
+    process.env.CLAUDE_JOB_DIR &&
+    process.env.CLAUDE_CODE_SESSION_KIND === 'bg'
+  ) {
+    try {
+      const { basename } = await import('path')
+      const { updateJobResumeSessionIdLocked } = await import(
+        '../../daemon/jobState.js'
+      )
+      const { getTranscriptPath } = await import(
+        '../../utils/sessionStorage.js'
+      )
+      const short =
+        process.env.CLAUDE_BG_SHORT || basename(process.env.CLAUDE_JOB_DIR)
+      if (short) {
+        let linkScanPath: string | undefined
+        try {
+          linkScanPath = getTranscriptPath()
+        } catch {
+          // ignore if transcript path unavailable
+        }
+        await updateJobResumeSessionIdLocked(short, newSessionId, linkScanPath)
+      }
+    } catch {
+      // best-effort when job state is unavailable
+    }
+  }
 
   // Preserved local_agent tasks had their TaskOutput symlink baked against the
   // old session ID at spawn time, but post-clear transcript writes land under

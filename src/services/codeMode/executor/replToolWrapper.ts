@@ -53,6 +53,7 @@ import { createCodeModeToolBridge } from './toolBridge.js'
 import {
   buildConciseCodeModeToolDescription,
   diffCodeModeMcpServerStatus,
+  formatCodeModeBackgroundTimeLimitGuidance,
   resolveCodeModeEffectiveTools,
 } from './toolHelpers.js'
 import type {
@@ -196,7 +197,11 @@ export function wrapReplToolForCodeModeWithExecutor(
       // command time limits in `claude -p` and the Agent SDK.
       if (isHeadless && shellToolName !== undefined) {
         extraSafetyLines.push(
-          `- Time limit: in this session a command that moved to the background at its timeout is stopped after 600000 ms there. To leave a job running, start it with \`await ${shellToolName}({command, run_in_background: true, timeout})\`. The call returns at once, the script's output names the task and the file with its output, and \`timeout\` is how long the job may run (600000 ms if you give none, at most 7200000 ms).`,
+          `- ${formatCodeModeBackgroundTimeLimitGuidance({
+            toolName: shellToolName,
+            defaultBackgroundTimeoutMs: 600_000,
+            maxBackgroundTimeoutMs: 7_200_000,
+          })}`,
         )
       }
       const runtimeGuidance = [
@@ -614,6 +619,7 @@ export function wrapReplToolForCodeModeWithExecutor(
                   settledExecution = res
                   return res.result
                 } finally {
+                  bridge.releaseRetainedCallRows()
                   codeModeAutoVerdictTracker.endScript(scriptId)
                   if (onParentAbort !== undefined) {
                     parentSignal.removeEventListener('abort', onParentAbort)
@@ -735,6 +741,7 @@ export function wrapReplToolForCodeModeWithExecutor(
             try {
               execution = await runScript(scriptAbortController.signal)
             } finally {
+              bridge.releaseRetainedCallRows()
               codeModeAutoVerdictTracker.endScript(scriptId)
               if (onParentAbort !== undefined) {
                 parentSignal.removeEventListener('abort', onParentAbort)

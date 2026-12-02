@@ -39,6 +39,8 @@ import { GlobalKeybindingHandlers } from '../../hooks/useGlobalKeybindings.js';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
 import { KeybindingSetup } from '../../keybindings/KeybindingProviderSetup.js';
 import { useShortcutDisplay } from '../../keybindings/useShortcutDisplay.js';
+import { isTabTitleMarkBuiltinEnabled } from '../../plugins/builtinPlugins.js';
+import { markedTitle } from '../../plugins/bundled/builtinPluginFormatters.js';
 import type { AppState } from '../../state/AppStateStore.js';
 import type { InProcessTeammateTaskState } from '../../tasks/InProcessTeammateTask/types.js';
 import type { LocalAgentTaskState } from '../../tasks/LocalAgentTask/LocalAgentTask.js';
@@ -432,9 +434,6 @@ export function TranscriptSearchBar({
   );
 }
 
-// densable 2.1.228 #16: szi=["◐","◑"] (was 227 nUi=["⠂","⠐"]).
-const TITLE_ANIMATION_FRAMES = ['◐', '◑'];
-const TITLE_STATIC_PREFIX = '✳';
 const TITLE_ANIMATION_INTERVAL_MS = 960;
 
 /**
@@ -454,23 +453,38 @@ export function AnimatedTerminalTitle({
   noPrefix: boolean;
 }): null {
   const terminalFocused = useTerminalFocus();
+  useEffect(() => {
+    void import('../../utils/plugins/functionHooks/runtimeWave334.js')
+      .then(({ syncEngineReadonlyState }) =>
+        syncEngineReadonlyState({ focus: terminalFocused ? 'focused' : 'blurred' }),
+      )
+      .catch(() => {});
+  }, [terminalFocused]);
   const [frame, setFrame] = useState(0);
+  const effectiveNoPrefix = noPrefix || !isTabTitleMarkBuiltinEnabled();
+  const marked = markedTitle({
+    text: title,
+    status: isAnimating ? 'busy' : 'idle',
+    showsStatus: effectiveNoPrefix,
+  });
+  const markCount = marked.marks?.length ?? 0;
   useEffect(() => {
     if (!isAnimating) {
       setFrame(0);
       return;
     }
-    if (disabled || noPrefix || !terminalFocused) return;
+    if (disabled || effectiveNoPrefix || !terminalFocused || markCount <= 1) return;
     const interval = setInterval(
-      setFrame => setFrame(f => (f + 1) % TITLE_ANIMATION_FRAMES.length),
+      (setFrame, len) => setFrame(f => (f + 1) % len),
       TITLE_ANIMATION_INTERVAL_MS,
       setFrame,
+      markCount,
     );
     return () => clearInterval(interval);
-  }, [disabled, noPrefix, isAnimating, terminalFocused]);
+  }, [disabled, effectiveNoPrefix, isAnimating, terminalFocused, markCount]);
   // Idle / waiting: densable static ✳. Never leave a busy ◐/◑ frozen in the tab.
-  const prefix = isAnimating ? (TITLE_ANIMATION_FRAMES[frame] ?? TITLE_STATIC_PREFIX) : TITLE_STATIC_PREFIX;
-  useTerminalTitle(disabled ? null : noPrefix ? title : `${prefix} ${title}`);
+  const prefix = marked.marks && marked.marks.length > 0 ? marked.marks[frame % marked.marks.length] : undefined;
+  useTerminalTitle(disabled ? null : prefix ? `${prefix} ${marked.text}` : marked.text);
   return null;
 }
 

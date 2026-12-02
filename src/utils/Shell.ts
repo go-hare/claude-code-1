@@ -59,6 +59,11 @@ import {
 import { isEnvTruthy, stripDaemonForceColorFromEnv } from './envUtils.js'
 import { SandboxManager } from './sandbox/sandbox-adapter.js'
 import {
+  LinuxSandboxPidTracker,
+  parseProcStatStartTimeAndState,
+  runSandboxedPostCommandCleanup,
+} from './sandbox/adapter/gitDirGuard.js'
+import {
   getSessionEnvironmentVariables,
   invalidateSessionEnvCache,
 } from './sessionEnvironment.js'
@@ -1194,11 +1199,56 @@ export async function exec(
         // on macOS. Keep before any await so callers awaiting .result see a clean
         // working tree in the same microtask.
         if (shouldUseSandbox) {
-          // Official 2.1.333 #278 (`Z3o`): when the child has exited, run a
-          // single cleanupAfterCommand() pass; if still running (backgrounded),
-          // defer final cleanup to child exit rather than scanning twice.
-          if (childProcess && shouldDeferCwdTrackingUnlink(childProcess)) {
-            SandboxManager.scrubAfterCommand()
+          // Official 2.1.333 #278 (`Z3o`): when the child has exited, use
+          // `LinuxSandboxPidTracker` + `runSandboxedPostCommandCleanup` so a
+          // single cleanupAfterCommand() pass runs when the Linux sandbox pid
+          // has already ended, falling back to two-phase scrub+cleanup only
+          // when the sandbox pid is genuinely still alive (or backgrounded).
+          const childExited =
+            !childProcess || !shouldDeferCwdTrackingUnlink(childProcess)
+          const plat = getPlatform()
+          let linuxTracker: LinuxSandboxPidTracker | undefined
+          const sandboxChild = childProcess
+          if (
+            (plat === 'linux' || plat === 'wsl') &&
+            sandboxChild?.pid !== undefined
+          ) {
+            let startTime: string | undefined
+            try {
+              const statLine = readFileSync(
+                `/proc/${sandboxChild.pid}/stat`,
+                'utf8',
+              )
+              startTime = parseProcStatStartTimeAndState(statLine)?.startTime
+            } catch {
+              // Process already exited before /proc read
+            }
+            const endedPromise = childExited
+              ? Promise.resolve()
+              : new Promise<void>(resolve => {
+                  sandboxChild.once('exit', () => resolve())
+                  sandboxChild.once('error', () => resolve())
+                })
+            linuxTracker = new LinuxSandboxPidTracker({
+              pid: sandboxChild.pid,
+              startTime,
+              ended: endedPromise,
+              kill: async () => {
+                try {
+                  sandboxChild.kill('SIGKILL')
+                } catch {
+                  // already dead
+                }
+              },
+            })
+          }
+          if (!childExited && childProcess) {
+            await runSandboxedPostCommandCleanup({
+              childExited: false,
+              tracker: linuxTracker,
+              cleanupAfterCommand: () => SandboxManager.cleanupAfterCommand(),
+              scrubAfterCommand: () => SandboxManager.scrubAfterCommand(),
+            })
             let cleaned = false
             const onEnd = () => {
               if (cleaned) return
@@ -1208,7 +1258,12 @@ export async function exec(
             childProcess.once('exit', onEnd)
             childProcess.once('error', onEnd)
           } else {
-            SandboxManager.cleanupAfterCommand()
+            await runSandboxedPostCommandCleanup({
+              childExited: true,
+              tracker: linuxTracker,
+              cleanupAfterCommand: () => SandboxManager.cleanupAfterCommand(),
+              scrubAfterCommand: () => SandboxManager.scrubAfterCommand(),
+            })
           }
         }
         // Only foreground tasks update the cwd

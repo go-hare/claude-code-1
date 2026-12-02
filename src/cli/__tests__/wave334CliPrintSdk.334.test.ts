@@ -58,7 +58,8 @@ import { processPreMappedToolResultBlock } from '../../utils/toolResultStorage.j
 
 describe('Wave 4B CLI Entry, Print, SDK, Remote Control & Guards (2.1.334)', () => {
   afterEach(() => {
-    letSessionTurnClose()
+    resetSessionStateForTests()
+    _resetStdoutDrainStateForTesting()
   })
 
   // #20: HostOnlyWaitTracker signals waiting on dialog / MCP elicitation

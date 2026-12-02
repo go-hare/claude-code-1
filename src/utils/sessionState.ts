@@ -426,6 +426,38 @@ export function notifySessionStateChanged(
     keepPendingForBg ? (heldStanding ?? details) : details,
   )
 
+  // Official 2.1.333 (#177): emit `session.state` hook on busy/waiting/idle transitions.
+  const hookStatus =
+    hostState.currentState === 'running'
+      ? ('busy' as const)
+      : hostState.currentState === 'requires_action'
+        ? ('waiting' as const)
+        : ('idle' as const)
+  const effectiveDetails = keepPendingForBg
+    ? (heldStanding ?? details)
+    : details
+  const waitingFor:
+    | 'permission prompt'
+    | 'input needed'
+    | 'dialog open'
+    | undefined =
+    hookStatus === 'waiting'
+      ? effectiveDetails?.tool_name === 'AskUserQuestion'
+        ? 'input needed'
+        : effectiveDetails?.tool_name?.startsWith('dialog:')
+          ? 'dialog open'
+          : 'permission prompt'
+      : undefined
+  void import('./plugins/functionHooks/promptAndSession.js')
+    .then(({ dispatchSessionStateChange }) =>
+      dispatchSessionStateChange(
+        waitingFor !== undefined
+          ? { status: hookStatus, waitingFor }
+          : { status: hookStatus },
+      ),
+    )
+    .catch(() => {})
+
   // Mirror details into external_metadata so GetSession carries the
   // pending-action context without proto changes. Cleared via RFC 7396
   // null on the next non-blocked transition.

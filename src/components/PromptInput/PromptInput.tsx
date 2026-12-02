@@ -51,6 +51,8 @@ import { usePromptRawInput } from './promptInput/usePromptRawInput.js';
 import { usePromptSessionContext } from './promptInput/usePromptSessionContext.js';
 import { usePromptSubmit } from './promptInput/usePromptSubmit.js';
 import { usePromptInputPlaceholder } from './usePromptInputPlaceholder.js';
+import { getPluginPlaceholderSite } from '../markdownCodeBlockSiteRegistry.js';
+import { getSessionId } from '../../bootstrap/state.js';
 import { useShowFastIconHint } from './useShowFastIconHint.js';
 import { hideSessionTitleFromTasks, useSwarmBanner } from './useSwarmBanner.js';
 import { isVimModeEnabled } from './utils.js';
@@ -574,7 +576,10 @@ function PromptInput({
     [setShowBashesDialog],
   );
 
-  const placeholder = typeahead.showPromptSuggestion && promptSuggestion ? promptSuggestion : defaultPlaceholder;
+  const [pluginPlaceholder, setPluginPlaceholder] = useState<string | null>(null);
+  const resolvedDefaultPlaceholder = pluginPlaceholder ?? defaultPlaceholder;
+  const placeholder =
+    typeahead.showPromptSuggestion && promptSuggestion ? promptSuggestion : resolvedDefaultPlaceholder;
   const isInputWrapped = useMemo(() => input.includes('\n'), [input]);
 
   // Portal dialog to DialogOverlay in fullscreen so it escapes the bottom
@@ -802,6 +807,16 @@ function PromptInput({
       marginTop={(feature('KAIROS') || feature('KAIROS_BRIEF')) && session.briefOwnsGap ? 0 : 1}
       onPaste={footerItemSelected ? handleFooterPaste : undefined}
     >
+      {(() => {
+        const PlaceholderSite = getPluginPlaceholderSite();
+        return PlaceholderSite ? (
+          <PlaceholderSite
+            sessionId={getSessionId()}
+            defaultText={defaultPlaceholder ?? null}
+            onPlaceholder={setPluginPlaceholder}
+          />
+        ) : null;
+      })()}
       {!isFullscreenEnvEnabled() && (
         <PromptInputQueuedCommands abortController={abortController} mcpClients={mcpClients} />
       )}

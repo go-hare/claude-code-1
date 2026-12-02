@@ -1032,7 +1032,8 @@ describe('CF-1 [P2] Corrupt attachment validation (bgs/nxe) & createSystemAPIErr
       }),
     ).toBe(false)
 
-    // skill_listing bounds
+    // skill_listing bounds (Official 2.1.334 #541 removed the 4096 skill count cap,
+    // keeping per-name length <= 512 and string type validation)
     expect(
       isValidAttachmentPayload({
         type: 'skill_listing',
@@ -1044,7 +1045,7 @@ describe('CF-1 [P2] Corrupt attachment validation (bgs/nxe) & createSystemAPIErr
         type: 'skill_listing',
         names: Array.from({ length: 4097 }, (_, i) => `s${i}`),
       }),
-    ).toBe(false)
+    ).toBe(true)
     expect(
       isValidAttachmentPayload({
         type: 'skill_listing',

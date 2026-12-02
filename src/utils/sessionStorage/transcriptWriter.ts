@@ -610,6 +610,25 @@ export async function recordContextCollapseSnapshot(snapshot: {
 }
 
 export async function flushSessionStorage(): Promise<void> {
+  // Official 2.1.333 (#165): snapshot any transcript-persisted mod `$.state`
+  // entries into the transcript before flushing when present.
+  try {
+    const { snapshotTranscriptPersistedState } = await import(
+      '../plugins/functionHooks/runtimeWave334.js'
+    )
+    const entries = snapshotTranscriptPersistedState()
+    if (entries.length > 0) {
+      await getProject().appendEntry({
+        type: 'plugin-transcript-state',
+        sessionId: getSessionId(),
+        entries,
+      } as unknown as Parameters<
+        ReturnType<typeof getProject>['appendEntry']
+      >[0])
+    }
+  } catch {
+    // best-effort — never block transcript flush
+  }
   await getProject().flush()
 }
 

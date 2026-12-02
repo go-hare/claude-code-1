@@ -1,10 +1,13 @@
 import { feature } from 'bun:bundle'
 import { useMemo } from 'react'
+import { getSessionId } from 'src/bootstrap/state.js'
 import { useCommandQueue } from 'src/hooks/useCommandQueue.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { useAppState } from 'src/state/AppState.js'
 import { getGlobalConfig } from 'src/utils/config.js'
 import { getExampleCommandFromCache } from 'src/utils/exampleCommands.js'
+import { isExamplePromptsBuiltinEnabled } from '../../plugins/builtinPlugins.js'
+import { exampleOf } from '../../plugins/bundled/builtinPluginFormatters.js'
 import { isQueuedCommandEditable } from 'src/utils/messageQueueManager.js'
 import { isKbCohesionFixesEnabled } from 'src/utils/systemPromptArms.js'
 import { truncate } from 'src/utils/truncate.js'
@@ -184,6 +187,8 @@ export function usePromptInputPlaceholder({
     s => s.notifications.current?.key === 'cloud-line-take-back-pending',
   )
   const takingBack = isTakingBack ?? takeBackNotificationActive
+  const examplePromptsEnabled = isExamplePromptsBuiltinEnabled()
+
   const placeholder = useMemo(() => {
     if (input !== '') {
       return
@@ -239,9 +244,12 @@ export function usePromptInputPlaceholder({
       submitCount < 1 &&
       !hasMessages &&
       promptSuggestionEnabled &&
+      examplePromptsEnabled &&
       !proactiveModule?.isProactiveActive()
     ) {
-      return getExampleCommandFromCache()
+      return (
+        getExampleCommandFromCache() || exampleOf({ sessionId: getSessionId() })
+      )
     }
   }, [
     input,
@@ -252,6 +260,7 @@ export function usePromptInputPlaceholder({
     submitCount,
     hasMessages,
     promptSuggestionEnabled,
+    examplePromptsEnabled,
     viewingAgentName,
   ])
 

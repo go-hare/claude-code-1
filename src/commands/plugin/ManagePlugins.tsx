@@ -48,6 +48,7 @@ import type { Tool } from '../../Tool.js';
 import type { LoadedPlugin, PluginError } from '../../types/plugin.js';
 import { count } from '../../utils/array.js';
 import { openBrowser } from '../../utils/browser.js';
+import { getGlobalConfig } from '../../utils/config.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { errorMessage, toError } from '../../utils/errors.js';
 import { logError } from '../../utils/log.js';
@@ -59,6 +60,7 @@ import type { HeadersHelperPaneShown } from '../../utils/plugins/marketplaceHead
 import type { MarketplaceSource, PluginMarketplaceEntry } from '../../utils/plugins/schemas.js';
 import { getLoadedFunctionHooksModules } from '../../utils/plugins/functionHooksModules.js';
 import {
+  dedupeDisabledFavoriteItems,
   gateHeadersHelperPaneForAction,
   getModNounConsumersForPlugin,
   pluginErrorMatchesPluginId,
@@ -74,6 +76,7 @@ import {
 import { getPluginDataDirSize, pluginDataDirPath } from '../../utils/plugins/pluginDirectories.js';
 import { getFlaggedPlugins, markFlaggedPluginsSeen, removeFlaggedPlugin } from '../../utils/plugins/pluginFlagging.js';
 import { type PersistablePluginScope, parsePluginIdentifier } from '../../utils/plugins/pluginIdentifier.js';
+import { getPluginSkillCollisionWarnings } from '../../utils/plugins/loadPluginCommands.js';
 import { loadAllPlugins } from '../../utils/plugins/pluginLoader.js';
 import {
   loadPluginOptions,
@@ -848,9 +851,18 @@ export function ManagePlugins({
     for (const state of pluginStates) {
       const pluginId = `${state.plugin.name}@${state.marketplace}`;
       const isEnabled = mergedSettings?.enabledPlugins?.[pluginId] !== false;
-      // Official 2.1.334 (#494): match load errors strictly by pluginId so a failed
-      // namesake from another marketplace never marks a working plugin as errored.
-      const errors = pluginErrors.filter(e => pluginErrorMatchesPluginId(e, pluginId, state.plugin.name));
+      // Official 2.1.334 (#494) & 2.1.333 (#280): match load errors strictly by
+      // pluginId and surface any duplicate skill name collision warnings for this plugin.
+      const collisionErrors: PluginError[] = getPluginSkillCollisionWarnings(pluginId).map(w => ({
+        type: 'generic-error',
+        source: pluginId,
+        plugin: state.plugin.name,
+        error: w.message,
+      }));
+      const errors = [
+        ...pluginErrors.filter(e => pluginErrorMatchesPluginId(e, pluginId, state.plugin.name)),
+        ...collisionErrors,
+      ];
 
       // Built-in plugins use 'builtin' scope; others look up from V2 data.
       const originalScope = state.plugin.isBuiltin ? 'builtin' : state.scope || 'user';
@@ -897,14 +909,15 @@ export function ManagePlugins({
       return grouped.flatMap(group => group.items.map(entry => entry.item));
     }
 
-    // Find orphan errors (errors for plugins that failed to load entirely)
-    const matchedPluginIds = new Set(pluginsWithChildren.map(({ item }) => item.id));
-    const matchedPluginNames = new Set(pluginsWithChildren.map(({ item }) => item.name));
+    // Find orphan errors (errors for plugins that failed to load entirely).
+    // Official 2.1.334 (#494): match via pluginErrorMatchesPluginId so a failed
+    // namesake from another marketplace is never dropped when a working copy exists.
     const orphanErrorsBySource = new Map<string, typeof pluginErrors>();
     for (const error of pluginErrors) {
       if (
-        matchedPluginIds.has(error.source) ||
-        ('plugin' in error && typeof error.plugin === 'string' && matchedPluginNames.has(error.plugin))
+        pluginsWithChildren.some(({ item }) =>
+          pluginErrorMatchesPluginId(error as { source?: string; plugin?: string }, item.id, item.name),
+        )
       ) {
         continue;
       }
@@ -1085,6 +1098,27 @@ export function ManagePlugins({
         unified.push(...group);
       }
       unified.push(...standaloneMcpsInScope);
+    }
+
+    // Official 2.1.334 (#494): if favorites are present, deduplicate disabled
+    // favorites so a favorited plugin never appears twice in the Installed tab.
+    const rawFavorites = (getGlobalConfig() as { favoritePlugins?: readonly string[] }).favoritePlugins;
+    if (Array.isArray(rawFavorites) && rawFavorites.length > 0) {
+      const favoriteSet = new Set(rawFavorites);
+      const favoriteItems = unified.filter(item => item.type === 'plugin' && favoriteSet.has(item.id));
+      if (favoriteItems.length > 0) {
+        const disabledItems = unified.filter(item => item.type === 'plugin' && !item.isEnabled);
+        const dedupedDisabledIds = new Set(
+          dedupeDisabledFavoriteItems(favoriteItems, disabledItems).map(item => item.id),
+        );
+        const favoriteIds = new Set(favoriteItems.map(item => item.id));
+        const nonFavoriteItems = unified.filter(item => {
+          if (item.type !== 'plugin') return true;
+          if (!item.isEnabled) return dedupedDisabledIds.has(item.id);
+          return !favoriteIds.has(item.id);
+        });
+        return [...favoriteItems, ...nonFavoriteItems];
+      }
     }
 
     return unified;

@@ -37,6 +37,7 @@ import {
   setupSdkMcpClients,
   swapMcpServerTools,
 } from '../../services/mcp/client.js'
+import { getServerCacheKey } from '../../services/mcp/connectionHelpers.js'
 import {
   isCliOwnedConfig,
   markCliOwnedConfig,
@@ -323,13 +324,15 @@ describe('ALS Multi-Host MCP Isolation (2.1.331)', () => {
         }
 
         // Evicting 'postgres' in Host A must NOT evict Host B's cache
-        expect(fetchToolsForClient.cache.has('postgres')).toBe(true)
-        fetchToolsForClient.cache.delete('postgres')
-        fetchResourcesForClient.cache.delete('postgres')
-        fetchCommandsForClient.cache.delete('postgres')
-        expect(fetchToolsForClient.cache.has('postgres')).toBe(false)
-        expect(fetchResourcesForClient.cache.has('postgres')).toBe(false)
-        expect(fetchCommandsForClient.cache.has('postgres')).toBe(false)
+        // Official 2.1.333 (#211): fetch caches are keyed by getServerCacheKey(name, config)
+        const keyA = getServerCacheKey(clientA.name, clientA.config)
+        expect(fetchToolsForClient.cache.has(keyA)).toBe(true)
+        fetchToolsForClient.cache.delete(keyA)
+        fetchResourcesForClient.cache.delete(keyA)
+        fetchCommandsForClient.cache.delete(keyA)
+        expect(fetchToolsForClient.cache.has(keyA)).toBe(false)
+        expect(fetchResourcesForClient.cache.has(keyA)).toBe(false)
+        expect(fetchCommandsForClient.cache.has(keyA)).toBe(false)
       }),
       runWithNewHostSession({ diskless: true }, async () => {
         // Wait for Host A to populate its 'postgres' caches first so a shared
@@ -375,12 +378,13 @@ describe('ALS Multi-Host MCP Isolation (2.1.331)', () => {
           expect(JSON.stringify(rendered)).toContain('prompt-from-B:invoices')
         }
 
-        // Wait a tick for Host A's .cache.delete('postgres') to run and verify
+        // Wait a tick for Host A's .cache.delete(keyA) to run and verify
         // Host B's caches are still populated!
         await new Promise<void>(r => setTimeout(r, 10))
-        expect(fetchToolsForClient.cache.has('postgres')).toBe(true)
-        expect(fetchResourcesForClient.cache.has('postgres')).toBe(true)
-        expect(fetchCommandsForClient.cache.has('postgres')).toBe(true)
+        const keyB = getServerCacheKey(clientB.name, clientB.config)
+        expect(fetchToolsForClient.cache.has(keyB)).toBe(true)
+        expect(fetchResourcesForClient.cache.has(keyB)).toBe(true)
+        expect(fetchCommandsForClient.cache.has(keyB)).toBe(true)
         expect(fetchToolsForClient.cache.size()).toBe(1)
       }),
     ])
@@ -449,14 +453,15 @@ describe('ALS Multi-Host MCP Isolation (2.1.331)', () => {
           'mcp__postgres__tool_host_a',
         ])
         connA = setup.clients[0] as ConnectedMCPServer
+        const keyA = getServerCacheKey(connA.name, connA.config)
         connA.client.setNotificationHandler(
           'notifications/tools/list_changed',
           async () => {
             observedNotificationSessionId = getActiveSessionFromAls()?.id
-            fetchToolsForClient.cache.delete('postgres')
+            fetchToolsForClient.cache.delete(keyA)
           },
         )
-        expect(fetchToolsForClient.cache.has('postgres')).toBe(true)
+        expect(fetchToolsForClient.cache.has(keyA)).toBe(true)
         return session
       },
     )
@@ -472,7 +477,11 @@ describe('ALS Multi-Host MCP Isolation (2.1.331)', () => {
           'mcp__postgres__tool_host_b',
         ])
         connB = setup.clients[0] as ConnectedMCPServer
-        expect(fetchToolsForClient.cache.has('postgres')).toBe(true)
+        expect(
+          fetchToolsForClient.cache.has(
+            getServerCacheKey(connB.name, connB.config),
+          ),
+        ).toBe(true)
         return session
       },
     )
@@ -492,10 +501,18 @@ describe('ALS Multi-Host MCP Isolation (2.1.331)', () => {
     // Verify Host A's cache was invalidated while Host B's cache was NOT touched
     const { runWithSession } = await import('../sessionRoot.js')
     runWithSession(hostARun, () => {
-      expect(fetchToolsForClient.cache.has('postgres')).toBe(false)
+      expect(
+        fetchToolsForClient.cache.has(
+          getServerCacheKey(connA.name, connA.config),
+        ),
+      ).toBe(false)
     })
     runWithSession(hostBRun, () => {
-      expect(fetchToolsForClient.cache.has('postgres')).toBe(true)
+      expect(
+        fetchToolsForClient.cache.has(
+          getServerCacheKey(connB.name, connB.config),
+        ),
+      ).toBe(true)
     })
 
     await connA.cleanup()

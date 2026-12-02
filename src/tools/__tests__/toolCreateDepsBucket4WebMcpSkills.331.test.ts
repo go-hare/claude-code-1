@@ -653,7 +653,7 @@ describe('Official 2.1.331 Tool.create(deps) — Bucket 4 (Web, MCP, Cron, Remot
       ),
     ).toEqual({
       behavior: 'passthrough',
-      message: 'Remote trigger management requires classifier review.',
+      message: 'Managing cloud scheduled tasks requires classifier review.',
     })
 
     const defaultInst = RemoteTriggerTool.create(

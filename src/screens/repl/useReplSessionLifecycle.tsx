@@ -223,6 +223,29 @@ export function useReplSessionLifecycle(params: {
       const resumeStart = performance.now();
       const prevSessionId = getSessionId();
       try {
+        // Official 2.1.333 (#176): allow `session.load` mod hooks to veto `/resume` or `/branch`.
+        try {
+          const { dispatchSessionLoadHook } = await import('../../utils/plugins/functionHooks/promptAndSession.js');
+          const loadVerdict = await dispatchSessionLoadHook(
+            {
+              id: sessionId,
+              messages: log.messages,
+              kind: entrypoint === 'fork' ? 'branch' : 'resume',
+            },
+            async () => ({ id: sessionId }),
+          );
+          if ('skip' in loadVerdict && typeof loadVerdict.skip === 'string') {
+            addNotification({
+              key: 'session-load-vetoed',
+              priority: 'immediate',
+              color: 'warning',
+              text: loadVerdict.skip,
+            });
+            return;
+          }
+        } catch {
+          // hook failure must not break resume
+        }
         const codeModePlan = planCodeModeFromSession(
           {
             replMode: (log as { replMode?: boolean }).replMode,
@@ -566,7 +589,11 @@ export function useReplSessionLifecycle(params: {
         }
 
         setMessages(() => messages);
-        setSubmitCount(countUserPromptsInMessages(messages));
+        const resumedTurnCount = countUserPromptsInMessages(messages);
+        setSubmitCount(resumedTurnCount);
+        void import('../../utils/plugins/functionHooks/runtimeWave334.js')
+          .then(({ setTranscriptStateTurnIndex }) => setTranscriptStateTurnIndex(resumedTurnCount))
+          .catch(() => {});
 
         setToolJSX({ jsx: null, shouldHidePromptInput: false, clearLocalJSX: true });
         repinScroll(true, 'session-resume');
@@ -719,10 +746,9 @@ export function useReplSessionLifecycle(params: {
         const jobDir = process.env.CLAUDE_JOB_DIR;
         if (jobDir) {
           try {
-            const { readBgJobState, writeBgJobState, isTerminalState } = await import('../../daemon/jobState.js');
+            const { isTerminalState, patchBgJobStateLocked } = await import('../../daemon/jobState.js');
             const short = jobDir.split('/').pop()!;
-            const state = readBgJobState(short);
-            if (state) {
+            await patchBgJobStateLocked(short, state => {
               isEmptyBgQuit =
                 isEmptyBgQuit &&
                 !state.name &&
@@ -732,33 +758,19 @@ export function useReplSessionLifecycle(params: {
                 !state.bridgeSessionId &&
                 (state.inFlight?.tasks ?? 0) === 0 &&
                 (state.inFlight?.queued ?? 0) === 0;
-            }
-            if (state && !isTerminalState(state)) {
+              if (isTerminalState(state)) return null;
               const now = new Date().toISOString();
-              if (isEmptyBgQuit) {
-                writeBgJobState(short, {
-                  ...state,
-                  state: 'stopped',
-                  detail: 'empty-quit',
-                  tempo: 'idle',
-                  inFlight: undefined,
-                  needs: undefined,
-                  updatedAt: now,
-                  firstTerminalAt: state.firstTerminalAt ?? now,
-                });
-              } else {
-                writeBgJobState(short, {
-                  ...state,
-                  state: 'stopped',
-                  detail: 'stopped from session',
-                  tempo: 'idle',
-                  inFlight: undefined,
-                  needs: undefined,
-                  updatedAt: now,
-                  firstTerminalAt: state.firstTerminalAt ?? now,
-                });
-              }
-            }
+              const basePatch = {
+                state: 'stopped' as const,
+                tempo: 'idle' as const,
+                inFlight: undefined,
+                needs: undefined,
+                firstTerminalAt: state.firstTerminalAt ?? now,
+              };
+              return isEmptyBgQuit
+                ? { ...basePatch, detail: 'empty-quit' }
+                : { ...basePatch, detail: 'stopped from session' };
+            });
           } catch {}
         }
         const detachMsg = isEmptyBgQuit ? 'empty-quit' : 'Session stopped.';
@@ -796,6 +808,95 @@ export function useReplSessionLifecycle(params: {
       responseStreaming: queryGuard.isRunning,
     });
   }, [store, queryGuard, messageQueue, messagesRef, setPke]);
+
+  // Official 2.1.333 (#175, #172): bind `$.session.load` host handler and
+  // saved-sessions reader (`$.session.read(id)`) for interactive REPL mods.
+  useEffect(() => {
+    let active = true;
+    void import('../../utils/plugins/functionHooks/runtimeWave334.js')
+      .then(({ setSavedSessionsReader, setSessionLoadHandler }) => {
+        if (!active) return;
+        setSessionLoadHandler(async ({ id, messages: replacementMessages }) => {
+          if (Array.isArray(replacementMessages)) {
+            setMessages(() => replacementMessages as MessageType[]);
+            return { id: id ?? getSessionId() };
+          }
+          if (typeof id === 'string' && id !== '') {
+            try {
+              const { getTranscriptPathForSession } = await import('../../utils/sessionStorage.js');
+              const { loadTranscriptFile } = await import('../../utils/sessionStorage/transcriptLoader.js');
+              const loaded = await loadTranscriptFile(getTranscriptPathForSession(id as UUID));
+              if (!loaded) {
+                return { skip: `Session "${id}" not found` };
+              }
+              const loadedMessages = [...loaded.messages.values()];
+              await resume(
+                id as UUID,
+                {
+                  messages: loadedMessages,
+                  sessionId: id,
+                } as unknown as LogOption,
+                'slash_command_session_id',
+              );
+              return { id };
+            } catch (err) {
+              return { skip: err instanceof Error ? err.message : String(err) };
+            }
+          }
+          return { skip: 'session.load requires an id or messages array' };
+        });
+        setSavedSessionsReader(async id => {
+          try {
+            const { getTranscriptPathForSession } = await import('../../utils/sessionStorage.js');
+            const { loadTranscriptFile } = await import('../../utils/sessionStorage/transcriptLoader.js');
+            const loaded = await loadTranscriptFile(getTranscriptPathForSession(id as UUID));
+            if (!loaded) return undefined;
+            const rows: Array<{
+              uuid: string;
+              handle: string;
+              role: 'user' | 'assistant';
+              text: string;
+              timestamp: string;
+            }> = [];
+            for (const entry of loaded.messages.values()) {
+              if (entry.type !== 'user' && entry.type !== 'assistant') continue;
+              const rawContent = (entry as { message?: { content?: unknown } }).message?.content;
+              const text =
+                typeof rawContent === 'string'
+                  ? rawContent
+                  : Array.isArray(rawContent)
+                    ? rawContent
+                        .map(b =>
+                          b && typeof b === 'object' && 'text' in b ? String((b as { text?: unknown }).text ?? '') : '',
+                        )
+                        .filter(Boolean)
+                        .join('\n')
+                    : '';
+              rows.push({
+                uuid: entry.uuid,
+                handle: `row:${entry.uuid}`,
+                role: entry.type,
+                text,
+                timestamp: entry.timestamp ?? new Date().toISOString(),
+              });
+            }
+            return rows;
+          } catch {
+            return undefined;
+          }
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      void import('../../utils/plugins/functionHooks/runtimeWave334.js')
+        .then(({ setSavedSessionsReader, setSessionLoadHandler }) => {
+          setSessionLoadHandler(null);
+          setSavedSessionsReader(null);
+        })
+        .catch(() => {});
+    };
+  }, [resume, setMessages]);
 
   return {
     offerResumeReturnIfNeeded,

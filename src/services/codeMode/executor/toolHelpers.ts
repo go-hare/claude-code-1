@@ -70,58 +70,27 @@ export function shouldAutoStartCodeModeTurnAfterCommand(opts: {
 }
 
 /**
- * Official 2.1.332 (#89) tool-search description constants (`Cu`, `vu`, `qi`,
- * `Iu`, `Mu`, `Ki`, `Lu` in `chunk-5ej2kk40.js`).
+ * Official 2.1.332 (#89): tool-search description constants and formatters
+ * (defined in leaf `boundedFormatting.ts` so `vmSession.ts` stays cycle-free).
  */
-export const CODE_MODE_SEARCH_TOOLS_LIMITS = {
-  defaultLimit: 8,
-  maxLimit: 25,
-  shortDescChars: 160,
-  multiMatchDescBudget: 8_000,
-  mcpFloorChars: 280,
-  mcpMaxDescChars: 20_000,
-  builtinMaxDescChars: 4_000,
-} as const
+export {
+  CODE_MODE_SEARCH_TOOLS_LIMITS,
+  formatCodeModeDescribeToolDescription,
+  formatCodeModeSearchToolAbout,
+} from './boundedFormatting.js'
 
 /**
- * Official 2.1.332 (#89, `zu` in `chunk-5ej2kk40.js`): show long MCP tool
- * descriptions whole where they fit inside the search budget (or floor of 280
- * chars), falling back to a clear `describeTool(name)` hint when truncated.
+ * Official 2.1.332 (#61, `CAl` in `chunk-zz6zy082.js`): inform Claude of the
+ * time limit on background commands in `claude -p` and the Agent SDK.
  */
-export function formatCodeModeSearchToolAbout(
-  isMcp: boolean,
-  description: string,
-  remainingBudget: number,
-): string {
-  const { shortDescChars, mcpFloorChars } = CODE_MODE_SEARCH_TOOLS_LIMITS
-  if (!isMcp) {
-    const firstLine = description.trim().split(/\r?\n/, 1)[0]?.trim() ?? ''
-    return firstLine.length <= shortDescChars
-      ? firstLine
-      : `${firstLine.slice(0, shortDescChars)}\u2026`
-  }
-  const normalized = description.trim().replace(/\s+/g, ' ')
-  if (normalized.length <= Math.max(remainingBudget, mcpFloorChars)) {
-    return normalized
-  }
-  const head = normalized.slice(0, shortDescChars)
-  return `${head}\u2026 The description has ${normalized.length - head.length} more characters. Read them with describeTool(name) before a call.`
-}
-
-/**
- * Official 2.1.332 (#89): cap `describeTool()` description at `Ki` (20,000)
- * for MCP tools and `Lu` (4,000) for built-in tools.
- */
-export function formatCodeModeDescribeToolDescription(
-  isMcp: boolean,
-  description: string,
-): string {
-  const cap = isMcp
-    ? CODE_MODE_SEARCH_TOOLS_LIMITS.mcpMaxDescChars
-    : CODE_MODE_SEARCH_TOOLS_LIMITS.builtinMaxDescChars
-  return description.length <= cap
-    ? description
-    : `${description.slice(0, cap)}\u2026`
+export function formatCodeModeBackgroundTimeLimitGuidance(options: {
+  toolName: 'Bash' | 'PowerShell'
+  defaultBackgroundTimeoutMs: number
+  maxBackgroundTimeoutMs: number
+}): string {
+  const { toolName, defaultBackgroundTimeoutMs, maxBackgroundTimeoutMs } =
+    options
+  return `Time limit: in this session a command that moved to the background at its timeout is stopped after ${defaultBackgroundTimeoutMs} ms there. To leave a job running, start it with \`await ${toolName}({command, run_in_background: true, timeout})\`. The call returns at once, the script's output names the task and the file with its output, and \`timeout\` is how long the job may run (${defaultBackgroundTimeoutMs} ms if you give none${maxBackgroundTimeoutMs > defaultBackgroundTimeoutMs ? `, at most ${maxBackgroundTimeoutMs} ms` : ''}).`
 }
 
 /**

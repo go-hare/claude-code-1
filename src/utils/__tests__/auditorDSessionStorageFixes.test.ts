@@ -1573,6 +1573,20 @@ describe('Auditor D — M3 & L1: diskless guards, atomic sidecars, sync flush, q
       const msgSet = new Set<UUID>()
       getSessionMessagesCache().set(sid, Promise.resolve(msgSet))
 
+      // Official 2.1.332 (#52): the first prompt-flush entry starts an
+      // immediate drain when no drain is active. Append a seed user entry first
+      // so activeDrain is in flight, leaving firstUuid queued in writeQueues
+      // when the subsequent 1005 entries force overflow.
+      await project.appendEntry({
+        type: 'user',
+        uuid: randomUUID() as UUID,
+        parentUuid: null,
+        isSidechain: false,
+        sessionId: sid,
+        timestamp: '2026-01-01T00:00:00.000Z',
+        message: { role: 'user', content: 'seed-active-drain' },
+      } as unknown as TranscriptMessage)
+
       const firstUuid = randomUUID() as UUID
       await project.appendEntry({
         type: 'user',

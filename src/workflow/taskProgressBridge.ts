@@ -123,6 +123,12 @@ export type WorkflowTaskProgressBinding = {
    * - `true`: never rate-limit (tests / print flood OK)
    */
   rateLimitSdk?: boolean
+  /**
+   * Official 2.1.334 (#152): resolve the core subagent ID (e.g. `a1b2c3d`)
+   * associated with an engine numeric `agentId` index so `workflow_agent`
+   * progress entries carry `agentId` and match `agentControllers`.
+   */
+  getCoreAgentId?: (agentIndex: number) => string | undefined
 }
 
 type PhaseIndexMap = Map<string, number>
@@ -167,8 +173,15 @@ function phaseIndexFor(
 export function mapProgressEventToSdk(
   event: ProgressEvent,
   buf: PhaseIndexState,
+  coreAgentId?: string,
 ): SdkWorkflowProgress | null {
   const now = Date.now()
+  const resolvedCoreAgentId =
+    coreAgentId ??
+    ('coreAgentId' in event &&
+    typeof (event as { coreAgentId?: unknown }).coreAgentId === 'string'
+      ? (event as { coreAgentId: string }).coreAgentId
+      : undefined)
   switch (event.type) {
     case 'run_started': {
       // densable B03: reserve phase indices from meta.phases in declaration order.
@@ -216,6 +229,7 @@ export function mapProgressEventToSdk(
         state: 'start',
         startedAt: now,
         lastProgressAt: now,
+        ...(resolvedCoreAgentId ? { agentId: resolvedCoreAgentId } : {}),
         ...(event.model ? { model: event.model } : {}),
         ...(event.agentType ? { agentType: event.agentType } : {}),
         ...(event.isolation ? { isolation: event.isolation } : {}),
@@ -236,6 +250,7 @@ export function mapProgressEventToSdk(
         tokens: event.tokenCount,
         toolCalls: event.toolCount,
         lastProgressAt: now,
+        ...(resolvedCoreAgentId ? { agentId: resolvedCoreAgentId } : {}),
         ...(event.lastToolName ? { lastToolName: event.lastToolName } : {}),
       }
     }
@@ -248,6 +263,7 @@ export function mapProgressEventToSdk(
         phaseIndex,
         phaseTitle: event.phase,
         lastProgressAt: now,
+        ...(resolvedCoreAgentId ? { agentId: resolvedCoreAgentId } : {}),
       }
       if (event.result.kind === 'ok') {
         const preview =
@@ -386,9 +402,20 @@ export function installWorkflowTaskProgressBridge(
       }
     }
 
-    const batch = buf.pending
+    const rawBatch = buf.pending
     buf.pending = []
     buf.pendingLogCount = 0
+    const batch = binding.getCoreAgentId
+      ? rawBatch.map(item => {
+          if (item.type === 'workflow_agent' && item.agentId === undefined) {
+            const coreId = binding.getCoreAgentId?.(item.index)
+            if (coreId) {
+              return { ...item, agentId: coreId }
+            }
+          }
+          return item
+        })
+      : rawBatch
 
     // densable tm8 / Vss: always merge full batch (incl. logs) into task state first.
     let totalTokens = 0
@@ -475,7 +502,14 @@ export function installWorkflowTaskProgressBridge(
         setWorkflowDeclaredPhases(binding.taskId, titles, binding.setAppState)
       }
     }
-    const mapped = mapProgressEventToSdk(event, buf)
+    const binding = opts.getBinding(runId)
+    const eventCoreAgentId =
+      event.type === 'agent_started' ||
+      event.type === 'agent_progress' ||
+      event.type === 'agent_done'
+        ? binding?.getCoreAgentId?.(event.agentId)
+        : undefined
+    const mapped = mapProgressEventToSdk(event, buf, eventCoreAgentId)
     if (mapped) {
       buf.pending.push(mapped)
       // Official 2.1.334 `Ol` (#238): bound pending workflow_log entries during

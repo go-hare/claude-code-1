@@ -195,8 +195,8 @@ export function useUiRenderHost(opts: {
       if (hadHookRef.current) {
         hadHookRef.current = false
         setSettled(undefined)
+        setHoldExpired(false)
       }
-      setHoldExpired(false)
       return
     }
     hadHookRef.current = true

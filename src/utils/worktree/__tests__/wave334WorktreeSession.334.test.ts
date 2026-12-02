@@ -241,10 +241,13 @@ describe('Wave 4B Worktrees, SessionStorage, Purge, Rewind, CD, BOM & UI (2.1.33
       return true
     }) as typeof process.stderr.write
 
+    let exitCodeAfter: number | string | undefined
     try {
       await purgeProjectHandler({ yes: true }, projectDir)
+      exitCodeAfter = process.exitCode
     } finally {
       process.stderr.write = origStderrWrite
+      process.exitCode = prevExitCode ?? 0
       if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
       else process.env.CLAUDE_CONFIG_DIR = prevConfigDir
     }
@@ -252,8 +255,7 @@ describe('Wave 4B Worktrees, SessionStorage, Purge, Rewind, CD, BOM & UI (2.1.33
     const stderrText = stderrChunks.join('')
     expect(stderrText).toContain('history.jsonl was not rewritten')
     expect(stderrText).toContain('symlink')
-    expect(process.exitCode).toBe(1)
-    process.exitCode = prevExitCode ?? 0
+    expect(exitCodeAfter).toBe(1)
     // Target file must remain untouched
     expect(readFileSync(targetHistory, 'utf8')).toContain('secret')
   })

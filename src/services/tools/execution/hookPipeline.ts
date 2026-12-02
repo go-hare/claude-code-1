@@ -44,7 +44,10 @@ import {
   shouldPreserveManagedToolHookPass,
   type ToolCallManagedPass,
 } from '../../../utils/hooks/toolCallManagedPass.js'
-import { createProgressMessage } from '../../../utils/messages.js'
+import {
+  createProgressMessage,
+  createUserMessage,
+} from '../../../utils/messages.js'
 import { decisionReasonToOTelSource } from '../../../utils/permissions/permissionDecisionReasons.js'
 import {
   pinValue,
@@ -296,6 +299,121 @@ async function dispatchToolCallCore(
   executeCore: ExecuteCoreToolCallFn,
   toolCallCapture?: ToolCallCoreCapture,
 ): Promise<MessageUpdateLazy[]> {
+  // Official 2.1.333 (#184): dispatch `tool.run` mod hooks supporting `content`
+  // blocks and `isEnd` turn termination when a mod hooks `tool.run`.
+  if (
+    !isInsideAgentSpawnLaunch() &&
+    hasMatchingFunctionHook('tool.run', { tool: tool.name })
+  ) {
+    const rawCoerced = tool.coerceInput
+      ? tool.coerceInput(input)?.input
+      : undefined
+    const baseInput = isPlainRecord(rawCoerced) ? rawCoerced : input
+    const { dispatchToolRunHook } = await import(
+      '../../../utils/plugins/functionHooks/toolsAndAgents.js'
+    )
+    let coreMessages: MessageUpdateLazy[] | undefined
+    const runAnswer = await dispatchToolRunHook(
+      {
+        tool: tool.name,
+        input: baseInput,
+        tool_use_id: toolUseID,
+        agentId: toolUseContext.agentId,
+      },
+      async finalEvent => {
+        const nextInput = extractToolInputFromHookEvent(finalEvent)
+        const capture: ToolCallCoreCapture = {}
+        coreMessages = await executeCore(
+          tool,
+          toolUseID,
+          nextInput as { [key: string]: boolean | string | number },
+          toolUseContext,
+          canUseTool,
+          assistantMessage,
+          messageId,
+          requestId,
+          mcpServerType,
+          mcpServerBaseUrl,
+          onToolProgress,
+          capture,
+        )
+        if (toolCallCapture) {
+          toolCallCapture.lastCoreInput = nextInput
+          if (capture.output) {
+            toolCallCapture.output = capture.output
+            toolCallCapture.durationMs = capture.durationMs
+          }
+        }
+        const value = capture.output
+          ? capture.output.value
+          : extractToolUseResultFromMessages(coreMessages)
+        return { result: value }
+      },
+      { signal: toolUseContext.abortController?.signal },
+    )
+    if (runAnswer.deny !== undefined) {
+      return [
+        {
+          message: createUserMessage({
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: toolUseID,
+                content: runAnswer.deny,
+                is_error: true,
+              },
+            ],
+            toolUseResult: runAnswer.deny,
+            sourceToolAssistantUUID: assistantMessage.uuid,
+          }),
+        },
+      ]
+    }
+    if (runAnswer.content !== undefined && runAnswer.content.length > 0) {
+      return [
+        {
+          message: createUserMessage({
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: toolUseID,
+                content: runAnswer.content as unknown as string,
+                ...(runAnswer.isError ? { is_error: true } : {}),
+              },
+            ],
+            toolUseResult: runAnswer.result,
+            sourceToolAssistantUUID: assistantMessage.uuid,
+          }),
+        },
+      ]
+    }
+    if (coreMessages !== undefined) {
+      return coreMessages
+    }
+    if ('result' in runAnswer) {
+      const rendered =
+        typeof runAnswer.result === 'string'
+          ? runAnswer.result
+          : jsonStringify(runAnswer.result)
+      return [
+        {
+          message: createUserMessage({
+            content: [
+              {
+                type: 'tool_result',
+                tool_use_id: toolUseID,
+                content: rendered,
+                ...(runAnswer.isError ? { is_error: true } : {}),
+              },
+            ],
+            toolUseResult: runAnswer.result,
+            sourceToolAssistantUUID: assistantMessage.uuid,
+          }),
+        },
+      ]
+    }
+  }
+
   if (!isInsideAgentSpawnLaunch() && hasMatchingFunctionHook('tool.call')) {
     const rawCoerced = tool.coerceInput
       ? tool.coerceInput(input)?.input

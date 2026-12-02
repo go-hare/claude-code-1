@@ -3,6 +3,7 @@ import { useCallback, useEffect } from 'react';
 import { type AppState, useAppStateStore, useSetAppState } from '../state/AppState.js';
 import { dismissToastItem, holdToastItem } from '../components/toastStore.js';
 import { notificationsHoldToasts } from '../utils/replDiffMouseHost.js';
+import { hasMatchingFunctionHook } from '../utils/plugins/functionHooks/state.js';
 import { getActiveSessionFromAls, getBootstrapSession, RootSessionSlot, runWithSession } from '../utils/sessionHost.js';
 import type { Theme } from '../utils/theme.js';
 
@@ -258,6 +259,8 @@ export function enqueueNotificationsOutsideReact(
   processNotificationQueue(setAppState);
 }
 
+const uiOfferCheckedNotifs = new WeakSet<Notification>();
+
 export function useNotifications(): {
   addNotification: AddNotificationFn;
   removeNotification: RemoveNotificationFn;
@@ -276,6 +279,34 @@ export function useNotifications(): {
 
   const addNotification = useCallback<AddNotificationFn>(
     (notif: Notification) => {
+      // Official 2.1.333 (#323): allow `ui.offer` mod hooks to decline upsell/hint
+      // toasts (including `closed-issue-notice`) before enqueueing them.
+      if (
+        !notif.pinned &&
+        (notif.key === 'closed-issue-notice' || notif.priority === 'low') &&
+        !uiOfferCheckedNotifs.has(notif) &&
+        hasMatchingFunctionHook('ui.offer', { id: notif.key })
+      ) {
+        uiOfferCheckedNotifs.add(notif);
+        void import('../utils/plugins/functionHooks/uiRender.js')
+          .then(({ dispatchUiOfferHook }) =>
+            dispatchUiOfferHook({
+              kind: notif.key === 'closed-issue-notice' ? 'hint' : 'upsell',
+              place: 'toast',
+              id: notif.key,
+            }),
+          )
+          .then(verdict => {
+            if (verdict.isShown) {
+              addNotification(notif);
+            }
+          })
+          .catch(() => {
+            addNotification(notif);
+          });
+        return;
+      }
+
       // densable Nu: pinned notices occupy the dedicated list, not current/queue.
       if (notif.pinned) {
         setAppState(prev => {

@@ -794,6 +794,82 @@ export function onChangeAppState({
     }
   }
 
+  // Official 2.1.333 (#191/#192): mirror engine read-only `$.state` slots
+  // (`mode`, `rules`, `servers`, `plugins`) when AppState changes.
+  if (
+    newState.toolPermissionContext !== oldState.toolPermissionContext ||
+    newState.mcp.clients !== oldState.mcp.clients ||
+    newState.plugins !== oldState.plugins
+  ) {
+    const mode = newState.toolPermissionContext.mode
+    const rules = {
+      rules: [
+        ...Object.entries(
+          newState.toolPermissionContext.alwaysAllowRules ?? {},
+        ).flatMap(([source, list]) =>
+          (list ?? []).map(rule => ({
+            behavior: 'allow' as const,
+            rule,
+            source,
+          })),
+        ),
+        ...Object.entries(
+          newState.toolPermissionContext.alwaysDenyRules ?? {},
+        ).flatMap(([source, list]) =>
+          (list ?? []).map(rule => ({
+            behavior: 'deny' as const,
+            rule,
+            source,
+          })),
+        ),
+        ...Object.entries(
+          newState.toolPermissionContext.alwaysAskRules ?? {},
+        ).flatMap(([source, list]) =>
+          (list ?? []).map(rule => ({
+            behavior: 'ask' as const,
+            rule,
+            source,
+          })),
+        ),
+      ],
+      directories: [
+        ...(
+          newState.toolPermissionContext.additionalWorkingDirectories ??
+          new Map()
+        ).values(),
+      ].map(dir => ({ path: dir.path, source: dir.source })),
+    }
+    const servers = newState.mcp.clients.map(c => ({
+      name: c.name,
+      scope: c.config?.scope ?? 'user',
+      state:
+        c.type === 'connected' ||
+        c.type === 'pending' ||
+        c.type === 'failed' ||
+        c.type === 'needs-auth' ||
+        c.type === 'disabled'
+          ? c.type
+          : ('failed' as const),
+    }))
+    const plugins = [
+      ...(newState.plugins?.enabled ?? []).map(p => ({
+        name: p.name,
+        scope: p.source ?? 'user',
+        state: 'enabled' as const,
+      })),
+      ...(newState.plugins?.disabled ?? []).map(p => ({
+        name: p.name,
+        scope: p.source ?? 'user',
+        state: 'disabled' as const,
+      })),
+    ]
+    void import('../utils/plugins/functionHooks/runtimeWave334.js')
+      .then(({ syncEngineReadonlyState }) =>
+        syncEngineReadonlyState({ mode, rules, servers, plugins }),
+      )
+      .catch(() => {})
+  }
+
   // settings: clear auth-related caches when settings change
   // This ensures apiKeyHelper and AWS/GCP credential changes take effect immediately
   if (newState.settings !== oldState.settings) {

@@ -205,7 +205,10 @@ import {
   admitWebFetchTool,
   agentContextSpawnDepth,
 } from 'src/utils/webFetchAdmission.js'
-import { resolveAgentTools } from './agentToolUtils.js'
+import {
+  markSubagentCreatedInCurrentProcess,
+  resolveAgentTools,
+} from './agentToolUtils.js'
 import { FORK_SUBAGENT_TYPE } from './forkSubagent.js'
 import { type AgentDefinition, isBuiltInAgent } from './loadAgentsDir.js'
 import { omitClaudeMdUserContext } from 'src/utils/omitClaudeMd.js'
@@ -1437,6 +1440,9 @@ async function* runAgentInner({
   await waitForSubagentModelSettings(resolvedAgentModel, toolUseContext)
 
   const agentId = override?.agentId ? override.agentId : createAgentId()
+  if (!override?.agentId) {
+    markSubagentCreatedInCurrentProcess(agentId)
+  }
 
   // Route this agent's transcript into a grouping subdirectory if requested
   // (e.g. workflow subagents write to subagents/workflows/<runId>/).

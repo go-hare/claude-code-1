@@ -41,9 +41,9 @@ export function splitCustomSystemPrompt(prompt: string): string[] {
   const prefix = `${lines.slice(0, idx).join('\n')}\n`
   const suffix = `\n${lines.slice(idx + 1).join('\n')}`
   return [
-    ...(prefix.trim() ? [prefix] : []),
+    ...(hasVisibleSystemPromptText(prefix) ? [prefix] : []),
     SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
-    ...(suffix.trim() ? [suffix] : []),
+    ...(hasVisibleSystemPromptText(suffix) ? [suffix] : []),
   ]
 }
 

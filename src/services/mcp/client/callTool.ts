@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import {
   ProtocolErrorCode,
@@ -440,7 +441,17 @@ async function callMCPTool({
   let armIdleWatchdog: (() => void) | undefined
   // Official S={armedAt:0} registered on transportErrorState for mid-call drop.
   const trackedRequests = new Map<string, 'sent' | 'taken'>()
-  const callWatchdog: McpCallWatchdog = { armedAt: 0, openQuestions: 0 }
+  const toolUseId =
+    typeof meta?.['claudecode/toolUseId'] === 'string'
+      ? meta['claudecode/toolUseId']
+      : undefined
+  const callMark = toolUseId === undefined ? randomUUID() : undefined
+  const callWatchdog: McpCallWatchdog = {
+    armedAt: 0,
+    openQuestions: 0,
+    toolUseId,
+    mark: callMark,
+  }
   const transportState = transportErrorState
   transportState?.activeCallWatchdogs.add(callWatchdog)
   let rejectTransportDrop: ((err: Error) => void) | undefined
@@ -479,7 +490,7 @@ async function callMCPTool({
       rejectTransportDrop?.(
         Object.assign(
           new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
-            `MCP server "${name}": the answer stream for tool "${tool}" ended with no answer`,
+            formatMcpServerNeverAnsweredError(name, tool),
             'MCP answer stream ended mid-call',
           ),
           {
@@ -512,7 +523,9 @@ async function callMCPTool({
           )
           rejectTransportDrop?.(
             new TelemetrySafeError_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS(
-              `MCP server "${name}" transport dropped mid-call; response for tool "${tool}" was lost`,
+              trackedRequests.size > 0
+                ? formatMcpServerNeverAnsweredError(name, tool)
+                : `MCP server "${name}" transport dropped mid-call; response for tool "${tool}" was lost`,
               'MCP transport lost mid-call',
             ),
           )
@@ -583,7 +596,10 @@ async function callMCPTool({
         {
           name: tool,
           arguments: args,
-          _meta: meta,
+          _meta:
+            callMark !== undefined
+              ? { ...meta, 'claudecode/callMark': callMark }
+              : meta,
         },
         {
           signal,

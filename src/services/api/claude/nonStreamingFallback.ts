@@ -82,6 +82,7 @@ import {
   type RetryContext,
   withRetry,
 } from '../withRetry.js'
+import { consumePendingReplacedImagesErrorMessage } from './apiErrorAdaptation.js'
 import {
   adjustParamsForNonStreaming,
   getAPIMetadata,
@@ -409,6 +410,12 @@ async function* materializeNonStreamingResult(deps: {
     fallbackRequestIdForEvent,
     logDroppedCount,
   } = deps
+
+  adaptation.onReplayedThinkingReplyBegun?.()
+  const replacedImagesErr = consumePendingReplacedImagesErrorMessage(adaptation)
+  if (replacedImagesErr) {
+    yield replacedImagesErr
+  }
 
   let nonStreamContent: unknown[] = Array.isArray(result.content)
     ? [...result.content]
@@ -1398,6 +1405,11 @@ export async function* handleRetryError(deps: {
         return 'return'
       }
 
+      const replacedImagesErr =
+        consumePendingReplacedImagesErrorMessage(adaptation)
+      if (replacedImagesErr) {
+        yield replacedImagesErr
+      }
       yield getAssistantMessageFromError(error, errorModel, {
         messages,
         messagesForAPI: adaptation.messagesForAPI,
@@ -1424,6 +1436,11 @@ export async function* handleRetryError(deps: {
       return 'return'
     }
 
+    const replacedImagesErr =
+      consumePendingReplacedImagesErrorMessage(adaptation)
+    if (replacedImagesErr) {
+      yield replacedImagesErr
+    }
     yield getAssistantMessageFromError(error, errorModel, {
       messages,
       messagesForAPI: adaptation.messagesForAPI,

@@ -33,7 +33,11 @@ import {
   createFileStateCacheWithSizeLimit,
   type FileStateCache,
 } from './fileStateCache.js'
-import { isNotEmptyMessage, normalizeMessages } from './messages.js'
+import {
+  createUserMessage,
+  isNotEmptyMessage,
+  normalizeMessages,
+} from './messages.js'
 import { expandPath } from './path.js'
 import { getSafeToolFilePathFromRaw } from './safeToolInput.js'
 import type {
@@ -193,9 +197,14 @@ export function buildToolResultMetaForMessage(
     remoteToolDenialKind?: string
     toolCallEnded?: 'not_started'
     permissionDecision?: { decision: 'allow' | 'reject'; source: string }
+    tool_result_meta?: unknown
     message?: { content?: unknown }
   }
-  const denialKind = ext.toolDenialKind ?? ext.remoteToolDenialKind
+  const content = ext.message?.content
+  const denialKind =
+    ext.toolDenialKind ??
+    ext.remoteToolDenialKind ??
+    extractRemoteToolDenialKind(ext.tool_result_meta, content)
   const callEnded = ext.toolCallEnded
   const permDecision = ext.permissionDecision
   if (
@@ -205,7 +214,6 @@ export function buildToolResultMetaForMessage(
   ) {
     return []
   }
-  const content = ext.message?.content
   if (!Array.isArray(content)) return []
   const toolResults = content.filter(
     (b): b is { type: 'tool_result'; tool_use_id: string } =>
@@ -543,6 +551,7 @@ export async function* handleOrphanedPermission(
 
   // Execute the tool - errors are handled internally by runToolUse
   const isOrphanedDeny = permissionResult.behavior === 'deny'
+  let yieldedToolResult = false
   for await (const update of runTools(
     [finalToolUseBlock],
     [assistantMessage],
@@ -550,6 +559,7 @@ export async function* handleOrphanedPermission(
     processUserInputContext,
   )) {
     if (update.message) {
+      yieldedToolResult = true
       // Gold 334 #23 (`Fe` / `Yt` / `qFr`): when an orphaned permission prompt
       // in a restarted session was declined, tag the resulting error message as
       // not started / user-rejected so summary lines never count it as done.
@@ -580,6 +590,34 @@ export async function* handleOrphanedPermission(
 
       yield sdkMessage
     }
+  }
+  // Official 2.1.333 (#255): if an orphaned/late permission tool call was
+  // skipped without yielding a tool_result, emit an explicit is_error sentinel
+  // so Claude never mistakes it for a completed call returning nothing.
+  if (!yieldedToolResult) {
+    const skippedBlock = buildSkippedLatePermissionToolResult(
+      toolUseID,
+      toolName,
+    )
+    const skippedMessage = createUserMessage({
+      content: [skippedBlock],
+    })
+    const annotatedSkipped = {
+      ...skippedMessage,
+      toolDenialKind: 'cancelled',
+      toolCallEnded: 'not_started' as const,
+    } as Message
+    mutableMessages.push(annotatedSkipped)
+    if (persistSession) {
+      await recordTranscript(mutableMessages)
+    }
+    const metaEntries = buildToolResultMetaForMessage(annotatedSkipped)
+    yield {
+      ...annotatedSkipped,
+      session_id: getSessionId(),
+      parent_tool_use_id: null,
+      ...(metaEntries.length > 0 && { tool_result_meta: metaEntries }),
+    } as SDKMessage
   }
 }
 

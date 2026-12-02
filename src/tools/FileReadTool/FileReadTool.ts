@@ -104,6 +104,11 @@ import {
 } from 'src/utils/permissions/filesystem.js'
 import type { PermissionDecision } from 'src/utils/permissions/PermissionResult.js'
 import {
+  detectBufferTextEncoding,
+  formatNonTextReadNotice,
+  type NonTextReason,
+} from 'src/utils/fileRead.js'
+import {
   decoupleSlicedString,
   FileTooLargeError,
   readFileInRange,
@@ -408,6 +413,7 @@ function wrapAllowLargeError(
  * emitted without polluting file content (content stays pure page bytes).
  */
 const tokenCapBannerByOutput = new WeakMap<object, string>()
+const nonTextReadNoticeByOutput = new WeakMap<object, NonTextReason>()
 
 /** densable YAu */
 export function storeTokenCapBanner(data: object, banner: string): void {
@@ -1339,6 +1345,11 @@ export const FileReadTool = buildTool({
               : `<system-reminder>Warning: the file exists but is shorter than the provided offset (${data.file.startLine}). The file has ${data.file.totalLines} lines.</system-reminder>`
         }
 
+        const nonTextReason = nonTextReadNoticeByOutput.get(data)
+        if (nonTextReason !== undefined) {
+          content = `${content}\n\n${formatNonTextReadNotice(nonTextReason)}`
+        }
+
         return {
           tool_use_id: toolUseID,
           type: 'tool_result',
@@ -1836,6 +1847,36 @@ async function callInner(
   }
   if (isAutoMemFile(fullFilePath)) {
     memoryFileMtimes.set(data, mtimeMs)
+  }
+  // Official 2.1.333 (#248): detect non-text / odd-length UTF-16LE files on Read
+  // so `mapToolResultToToolResultBlockParam` appends the advisory notice.
+  if (totalBytes > 0) {
+    try {
+      const sampleLen = Math.min(totalBytes, 8192)
+      const probeBuf = Buffer.alloc(sampleLen)
+      const probeHandle = await open(resolvedFilePath, 'r')
+      try {
+        const { bytesRead } = await probeHandle.read(probeBuf, 0, sampleLen, 0)
+        const slice = probeBuf.subarray(0, bytesRead)
+        const detected = detectBufferTextEncoding(slice)
+        if (detected.notText !== undefined) {
+          // For UTF-16LE BOM, odd length must be evaluated against totalBytes
+          // (not the truncated 8192-byte sample).
+          if (
+            detected.notText !== 'utf16le_odd_length' ||
+            totalBytes % 2 !== 0
+          ) {
+            nonTextReadNoticeByOutput.set(data, detected.notText)
+          }
+        } else if (detected.encoding === 'utf16le' && totalBytes % 2 !== 0) {
+          nonTextReadNoticeByOutput.set(data, 'utf16le_odd_length')
+        }
+      } finally {
+        await probeHandle.close().catch(() => {})
+      }
+    } catch {
+      // Best-effort advisory check only; never fail Read
+    }
   }
 
   logFileOperation({

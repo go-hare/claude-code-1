@@ -141,8 +141,8 @@ export function createReplHostEngine(deps: {
                 )
               },
               isImmediateWakeItem: item => {
-                const cmd = item as QueuedCommand
-                return cmd.endsIdleTurn === true
+                const cmd = item as QueuedCommand & { endedAWait?: boolean }
+                return cmd.endsIdleTurn === true && cmd.endedAWait !== true
               },
               onPendingStatus: pending => {
                 enqueueReplStatusPollEvent({ ledger: pending })

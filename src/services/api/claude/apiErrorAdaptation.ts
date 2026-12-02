@@ -48,7 +48,9 @@ import {
   stickyRejectBeta,
 } from '../../../bootstrap/state.js'
 import type { Tools } from '../../../Tool.js'
-import type { Message } from '../../../types/message.js'
+import type { AssistantMessage, Message } from '../../../types/message.js'
+import { createAssistantAPIErrorMessage } from '../../../utils/messages.js'
+import { replaceListedImagesInMessages } from '../../../utils/messages/apiNormalizer.js'
 import { clearBetasCaches } from '../../../utils/betas.js'
 import {
   clampEffortToCap,
@@ -79,10 +81,13 @@ import {
   findRejectedBetaHeaders,
   isThinkingDisabledRefusedError,
   isUnprocessableMediaError,
+  parseImageDimensionsTooLargeError,
   parseMediaErrorLocation,
+  type ReplacedImagesRecord,
   stripTargetedMediaBlock,
 } from '../errors.js'
 import {
+  getReplayedThinkingAcceptedByHost,
   isUnexplained400Or422ForReplayedThinking,
   markDisabledThinkingRefused,
   MidConvSystemRetryError,
@@ -136,9 +141,35 @@ export function stripLatestRejectedMediaBlock(
 
   for (let mi = messages.length - 1; mi >= 0; mi--) {
     const msg = messages[mi]
-    if (!msg || typeof msg !== 'object' || !('content' in msg)) continue
-    const content = msg.content
-    if (!Array.isArray(content)) continue
+    if (!msg || typeof msg !== 'object') continue
+    const hasNestedMessage =
+      'message' in msg &&
+      msg.message !== null &&
+      typeof msg.message === 'object' &&
+      Array.isArray((msg.message as { content?: unknown }).content)
+    const content = hasNestedMessage
+      ? (msg.message as { content: unknown[] }).content
+      : 'content' in msg &&
+          Array.isArray((msg as unknown as { content?: unknown }).content)
+        ? (msg as unknown as { content: unknown[] }).content
+        : undefined
+    if (!content) continue
+
+    const withReplacedContent = (
+      nextContent: unknown[],
+    ): NormalizedApiMessage =>
+      (hasNestedMessage
+        ? {
+            ...msg,
+            message: {
+              ...(msg as { message: Record<string, unknown> }).message,
+              content: nextContent,
+            },
+          }
+        : {
+            ...msg,
+            content: nextContent,
+          }) as NormalizedApiMessage
 
     for (let ci = content.length - 1; ci >= 0; ci--) {
       const block = content[ci]
@@ -147,10 +178,7 @@ export function stripLatestRejectedMediaBlock(
         const nextContent = [...content]
         nextContent[ci] = placeholder(block)
         const nextMessages = [...messages]
-        nextMessages[mi] = {
-          ...msg,
-          content: nextContent,
-        } as NormalizedApiMessage
+        nextMessages[mi] = withReplacedContent(nextContent)
         return { messages: nextMessages, removed: true }
       }
       if (
@@ -169,10 +197,7 @@ export function stripLatestRejectedMediaBlock(
             const nextContent = [...content]
             nextContent[ci] = { ...block, content: nextTrContent }
             const nextMessages = [...messages]
-            nextMessages[mi] = {
-              ...msg,
-              content: nextContent,
-            } as NormalizedApiMessage
+            nextMessages[mi] = withReplacedContent(nextContent)
             return { messages: nextMessages, removed: true }
           }
         }
@@ -252,6 +277,43 @@ export function recordMediaItemCapSuccess(params: {
 }
 
 /**
+ * Official 2.1.334 (#311 `o8t`): consume any selectively replaced oversized
+ * image record from `state` and build the synthetic API error message that
+ * `normalizeMessagesForAPI` reads on subsequent turns so only those images
+ * stay replaced.
+ */
+export function consumePendingReplacedImagesErrorMessage(
+  state: ApiRequestAdaptationState,
+): (AssistantMessage & { replacedImages: ReplacedImagesRecord }) | undefined {
+  const pending = state.pendingReplacedImages
+  if (!pending) return undefined
+  state.pendingReplacedImages = undefined
+  const synthetic = createAssistantAPIErrorMessage({
+    content: pending.replacedImages.placeholder,
+    error: 'invalid_request',
+  })
+  return {
+    ...synthetic,
+    replacedImages: pending.replacedImages,
+  }
+}
+
+const IMAGE_DIMENSIONS_TOO_LARGE_MAX_STRIPS = 3
+
+function extractProbeMessages(
+  messages: readonly NormalizedApiMessage[],
+): Array<{ content?: unknown }> {
+  return messages.map(m => ({
+    content:
+      'message' in m && m.message && typeof m.message === 'object'
+        ? (m.message as { content?: unknown }).content
+        : 'content' in m
+          ? (m as { content?: unknown }).content
+          : undefined,
+  }))
+}
+
+/**
  * densable aggregator @184994549: zue → Kue → Vue → dY → dGe on unique
  * `r.onError` tokens. Yue `surface:resume-prefill` is not a retry token.
  */
@@ -281,7 +343,7 @@ export function createApiErrorAdapter(deps: {
     state.rejectedBetas.add(header)
   }
 
-  const replayedThinkingAcceptedBy = new Set<string>()
+  const replayedThinkingAcceptedBy = getReplayedThinkingAcceptedByHost()
   const replayedThinkingProbe = new ReplayedThinkingProbe(
     replayedThinkingAcceptedBy,
     options.model,
@@ -299,11 +361,13 @@ export function createApiErrorAdapter(deps: {
     replayedThinkingSnapshot = undefined
     replayedThinkingStrippedRef = undefined
   }
+  state.onReplayedThinkingReplyBegun = () => {
+    replayedThinkingProbe.onReplyBegun(
+      extractProbeMessages(state.messagesForAPI),
+    )
+  }
 
-  return (error: unknown): string | undefined => {
-    if (replayedThinkingProbe.isRefusedToo(error)) {
-      restoreReplayedThinkingIfUnchanged()
-    }
+  const tryEarlierAdaptations = (error: unknown): string | undefined => {
     const lastBetas = state.lastRequestBetas ?? []
     const token = classifyThinkingDisplayRetry(
       error,
@@ -584,12 +648,72 @@ export function createApiErrorAdapter(deps: {
       return `retry:media-item-limit:${nextLimit}`
     }
 
-    // Official 2.1.326 (#47) `F7s` / `qir` / `c9t`: when a 400 error points at
-    // a specific message/content(/tool_result.content) image or PDF block,
-    // remove ONLY that failing block and retry instead of dropping sibling PDFs
-    // or triggering the ToolSearchRefusalError catch-all (which drops deferred
-    // tools and busts the prompt cache).
+    // Official 2.1.334 (#311 `Eur` / `_Md` / `orn`): when a 400 reports
+    // `image_dimensions_too_large` with explicit wire `paths`, selectively
+    // replace ONLY those listed images and record `replacedImages` so later
+    // turns keep them replaced without stripping other images.
     if (error instanceof APIError && error.status === 400) {
+      const imgDimDetails = parseImageDimensionsTooLargeError(error)
+      const stripCount = state.replacedImagesStripCount ?? 0
+      if (imgDimDetails && stripCount < IMAGE_DIMENSIONS_TOO_LARGE_MAX_STRIPS) {
+        const wireMessages =
+          state.lastSentWireMessages ??
+          state.messagesForAPI.map(m =>
+            'message' in m && m.message && typeof m.message === 'object'
+              ? m.message
+              : m,
+          )
+        const replaced = replaceListedImagesInMessages(
+          state.messagesForAPI,
+          wireMessages,
+          imgDimDetails,
+          state.pendingReplacedImages?.replacedImages.placeholder,
+        )
+        if (replaced) {
+          const nextCount = stripCount + 1
+          state.replacedImagesStripCount = nextCount
+          state.messagesForAPI = replaced.messages
+          if (state.midConvFallback) {
+            const prevFallback = state.midConvFallback
+            state.midConvFallback = () =>
+              replaceListedImagesInMessages(
+                prevFallback(),
+                wireMessages,
+                imgDimDetails,
+                replaced.replacedImages.placeholder,
+              )?.messages ?? prevFallback()
+          }
+          const mergedSources = Array.from(
+            new Set([
+              ...(state.pendingReplacedImages?.replacedImages.sources ?? []),
+              ...replaced.replacedImages.sources,
+            ]),
+          )
+          state.pendingReplacedImages = {
+            reason: error.message,
+            replacedImages: {
+              placeholder: replaced.replacedImages.placeholder,
+              sources: mergedSources,
+            },
+          }
+          logForDebugging(
+            `[media-strip] Selectively replaced ${replaced.replacedImages.sources.length} oversized image(s) (>${imgDimDetails.max_side_length_pixels}px) and retrying`,
+            { level: 'warn' },
+          )
+          logEvent('tengu_media_block_strip_retry', {
+            kind: 'image' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+            targeted: 1,
+          })
+          return `retry:media-strip-too-large:${nextCount}`
+        }
+        return undefined
+      }
+
+      // Official 2.1.326 (#47) `F7s` / `qir` / `c9t`: when a 400 error points at
+      // a specific message/content(/tool_result.content) image or PDF block,
+      // remove ONLY that failing block and retry instead of dropping sibling PDFs
+      // or triggering the ToolSearchRefusalError catch-all (which drops deferred
+      // tools and busts the prompt cache).
       const mediaLoc = parseMediaErrorLocation(error.message)
       const boundedErrMsg =
         error.message.length > 16_384
@@ -621,12 +745,22 @@ export function createApiErrorAdapter(deps: {
           // Official 2.1.334 (#470): record the rejected block's fingerprint
           // and also keep `midConvFallback` in sync so the rejected image/PDF
           // is never sent again on fallback or subsequent turns.
-          const targetMsg = state.messagesForAPI[mediaLoc.messageIdx] as
-            | { content?: unknown[] }
-            | undefined
-          const targetBlock = Array.isArray(targetMsg?.content)
-            ? targetMsg.content[mediaLoc.contentIdx]
-            : undefined
+          const targetMsg = state.messagesForAPI[mediaLoc.messageIdx]
+          const targetContent =
+            targetMsg &&
+            'message' in targetMsg &&
+            targetMsg.message &&
+            typeof targetMsg.message === 'object' &&
+            Array.isArray(targetMsg.message.content)
+              ? targetMsg.message.content
+              : targetMsg &&
+                  'content' in targetMsg &&
+                  Array.isArray(
+                    (targetMsg as unknown as { content?: unknown }).content,
+                  )
+                ? (targetMsg as unknown as { content: unknown[] }).content
+                : undefined
+          const targetBlock = targetContent?.[mediaLoc.contentIdx]
           if (
             effectiveNestedIdx !== undefined &&
             targetBlock &&
@@ -798,15 +932,33 @@ export function createApiErrorAdapter(deps: {
       return 'retry:thinking-disabled-refused'
     }
 
+    return undefined
+  }
+
+  return (error: unknown): string | undefined => {
+    if (replayedThinkingProbe.isRefusedToo(error)) {
+      restoreReplayedThinkingIfUnchanged()
+    }
+    let earlierToken: string | undefined
+    try {
+      earlierToken = tryEarlierAdaptations(error)
+    } catch (err) {
+      if (replayedThinkingProbe.giveWay()) {
+        restoreReplayedThinkingIfUnchanged()
+      }
+      throw err
+    }
+    if (earlierToken !== undefined) {
+      if (replayedThinkingProbe.giveWay()) {
+        restoreReplayedThinkingIfUnchanged()
+      }
+      return earlierToken
+    }
+
     // Official 2.1.334 #433 (`a8t` / `Mxt`): when a gateway rewrites an
     // unexplained 400 or 422 on a request carrying earlier thinking blocks,
     // silently resend once, then resend without earlier thinking blocks.
-    const apiMessagesForProbe = state.messagesForAPI.map(m => ({
-      content:
-        'message' in m && m.message && typeof m.message === 'object'
-          ? (m.message as { content?: unknown }).content
-          : undefined,
-    }))
+    const apiMessagesForProbe = extractProbeMessages(state.messagesForAPI)
     if (isUnexplained400Or422ForReplayedThinking(error)) {
       const step = replayedThinkingProbe.nextStep(apiMessagesForProbe)
       if (step === 'repeat') {

@@ -668,16 +668,17 @@ describe('function-hooks classic pattern', () => {
         { name: 'reviewer', description: 'reviews PRs' },
       ]),
     ).rejects.toThrow('prompt is a non-empty string')
+    // Official 2.1.333 (#171): $.agent.register returns { agent, dispose() }
     expect(
       await callPluginInterface('demo', { name: 'agent', method: 'register' }, [
         { name: 'reviewer', description: 'reviews PRs', prompt: 'review' },
       ]),
-    ).toEqual({ agent: 'demo:reviewer' })
+    ).toEqual({ agent: 'demo:reviewer', dispose: expect.any(Function) })
     expect(
       await callPluginInterface('demo', { name: 'agent', method: 'register' }, [
         { name: 'reviewer', description: 'reviews PRs', prompt: 'review' },
       ]),
-    ).toEqual({ agent: 'demo:reviewer' })
+    ).toEqual({ agent: 'demo:reviewer', dispose: expect.any(Function) })
     const defs = getRegisteredPluginAgentDefinitions()
     expect(defs.some(d => d.agentType === 'demo:reviewer')).toBe(true)
     setFunctionHooksAppStateReader(
@@ -859,7 +860,7 @@ describe('function-hooks classic pattern', () => {
           isolation: 'worktree',
         },
       ]),
-    ).toEqual({ agent: 'demo:reviewer-plus' })
+    ).toEqual({ agent: 'demo:reviewer-plus', dispose: expect.any(Function) })
     const leftover = getRegisteredPluginAgentDefinitions().find(
       d => d.agentType === 'demo:reviewer-plus',
     )
@@ -887,20 +888,21 @@ describe('function-hooks classic pattern', () => {
         { command: 'ship' },
       ]),
     ).rejects.toThrow('no command named /ship in this session')
+    // Official 2.1.333 (#171): $.command.register returns { command, dispose() }
     expect(
       await callPluginInterface(
         'demo',
         { name: 'command', method: 'register' },
         [{ name: 'ship', description: 'ship it', argumentHint: '[env]' }],
       ),
-    ).toEqual({ command: 'ship' })
+    ).toEqual({ command: 'ship', dispose: expect.any(Function) })
     expect(
       await callPluginInterface(
         'demo',
         { name: 'command', method: 'register' },
         [{ name: 'ship', description: 'ship it', argumentHint: '[env]' }],
       ),
-    ).toEqual({ command: 'ship' })
+    ).toEqual({ command: 'ship', dispose: expect.any(Function) })
     await expect(
       callPluginInterface('other', { name: 'command', method: 'register' }, [
         { name: 'ship', description: 'other ship' },
@@ -1475,11 +1477,14 @@ describe('function-hooks classic pattern', () => {
   })
 
   test('session.messages check; turns counts users; callers; finalize freeze', async () => {
+    // Official 2.1.333 (#167/#172/#173): $.session.messages also accepts id, name, last, after
     await expect(
       callPluginInterface('demo', { name: 'session', method: 'messages' }, [
         { foo: 1 },
       ]),
-    ).rejects.toThrow('takes { agentId, as } or nothing (not foo)')
+    ).rejects.toThrow(
+      'takes { agentId, as, id, name, last, after } or nothing (not foo)',
+    )
     setFunctionHooksAppStateReader(
       () =>
         ({

@@ -30,6 +30,8 @@ import {
   isDesktopCodeTabSession,
   isLocalThirdPartyDesktopManagedSession,
   MANAGED_SUBAGENT_MODEL_ENV_KEYS,
+  stripNonClaudeModelsBesideGateway,
+  stripSmallAutoCompactWindowBesideGateway,
 } from './settings/hostModelOverlay.js'
 import {
   getSettings_DEPRECATED,
@@ -788,6 +790,30 @@ function filterSettingsEnv(
   env: Record<string, string> | undefined,
   source = 'settings',
 ): Record<string, string> {
+  // Official 2.1.332 (#110 / #111): in Claude Desktop's Code tab on first-party
+  // Anthropic API, strip non-Claude model IDs and <200K auto-compact windows
+  // from user/project/local settings that also specify a replaced gateway URL.
+  const firstPartyCodeTab =
+    isDesktopCodeTabSession() && !isLocalThirdPartyDesktopManagedSession()
+  const hostSpawnHadAnthropicBaseUrl = hostSpawnHasKey('ANTHROPIC_BASE_URL')
+  let preFiltered = env
+  if (preFiltered && firstPartyCodeTab) {
+    const modelsStripped = stripNonClaudeModelsBesideGateway(preFiltered, {
+      firstPartyCodeTab,
+      source,
+      hostSpawnHadAnthropicBaseUrl,
+    })
+    const windowStripped = stripSmallAutoCompactWindowBesideGateway(
+      modelsStripped.env,
+      {
+        firstPartyCodeTab,
+        source,
+        hostSpawnHadAnthropicBaseUrl,
+        rawSettingsEnv: preFiltered,
+      },
+    )
+    preFiltered = windowStripped.env
+  }
   // densable N first in the gold filter chain (project/local vyr keys),
   // followed by SEA Q() PROJECT_SCOPE_BLOCKED_ENV_VARS stripping.
   return applyEnvWithBareProxyGuard(
@@ -795,7 +821,7 @@ function filterSettingsEnv(
       withoutHostManagedProviderVars(
         withoutSSHTunnelVars(
           stripProjectScopeBlockedEnv(
-            stripProjectScopedTracingEnv(env, source),
+            stripProjectScopedTracingEnv(preFiltered, source),
             source,
           ),
         ),

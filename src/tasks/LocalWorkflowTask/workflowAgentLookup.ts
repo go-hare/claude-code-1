@@ -14,6 +14,7 @@ export type WorkflowAgentTaskLike = TaskStateBase & {
   workflowProgress?: ReadonlyArray<{
     type: string
     agentId?: string
+    coreAgentId?: string
     index?: number
     label?: string
   }>
@@ -21,6 +22,7 @@ export type WorkflowAgentTaskLike = TaskStateBase & {
 
 export type RunningWorkflowAgentRef = {
   agentId: string
+  coreAgentId: string
   controller: AbortController
   label: string | undefined
   workflow: WorkflowAgentTaskLike
@@ -70,10 +72,14 @@ export function listRunningWorkflowAgents(
       const progressEntry = task.workflowProgress?.find(
         item =>
           item.type === 'workflow_agent' &&
-          (item.agentId === agentId || String(item.index) === agentId),
+          (item.agentId === agentId ||
+            item.coreAgentId === agentId ||
+            String(item.index) === agentId),
       )
       result.push({
         agentId,
+        coreAgentId:
+          progressEntry?.agentId ?? progressEntry?.coreAgentId ?? agentId,
         controller,
         label:
           progressEntry?.type === 'workflow_agent'

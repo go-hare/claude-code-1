@@ -72,7 +72,6 @@ import {
   invalidatePromptAttachmentCache,
   isValidUiKeyAction,
   registerPaneCloseWaiter,
-  resolvePaneCloseWaiters,
   setCachedPromptAttachmentDecision,
   UI_OFFER_CLOSED_ISSUE_ID,
 } from './runtimeWave334.js'
@@ -829,11 +828,8 @@ export async function runUiHost(
     }
     if (!originOk) hostCheck(op, "origin is the engine's to set", plugin)
     const id = String(input.id)
-    // densable JFt — single drop path (NFr + Ide Map + shown/focused).
-    dropPluginPane(id)
-    // Official 2.1.333 (#194): resolve any pending `$.ui.open({ wait: true })`
-    // callers with the `value` passed to `$.ui.close`.
-    resolvePaneCloseWaiters(id, {
+    // densable JFt — single drop path (NFr + Ide Map + shown/focused + wait resolution).
+    dropPluginPane(id, {
       origin: { kind: 'plugin', ...(plugin ? { plugin } : {}) },
       ...('value' in input ? { value: input.value } : {}),
     })

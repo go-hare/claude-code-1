@@ -5,6 +5,7 @@ import { logMock } from '../../../../tests/mocks/log.js'
 import { snapshotModuleExports } from '../../../../tests/mocks/settings.js'
 import {
   cleanupRegistryMock,
+  restoreCleanupRegistryModule,
   speculationMock,
 } from '../../../../tests/mocks/taskSurface.js'
 
@@ -55,6 +56,7 @@ afterAll(() => {
   mock.module('../../../utils/task/diskOutput.js', () => ({
     ...diskOutputSnap,
   }))
+  mock.module('src/utils/cleanupRegistry.js', restoreCleanupRegistryModule)
   mock.module('src/services/analytics/index.js', () => ({ ...analyticsSnap }))
 })
 

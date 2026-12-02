@@ -589,23 +589,17 @@ export async function writeBgWorktreeMetaToJobState(
   const id = resolveBgShort()
   if (!id) return
   try {
-    const { readBgJobState, writeBgJobState } = await import(
-      '../daemon/jobState.js'
-    )
-    const current = readBgJobState(id)
-    if (!current) return
-    const next = mergeWorktreeMetaForJob(meta, current)
-    if (
-      next.worktreePath === current.worktreePath &&
-      next.worktreeBranch === current.worktreeBranch &&
-      next.worktreeHookBased === current.worktreeHookBased
-    ) {
-      return
-    }
-    writeBgJobState(id, {
-      ...current,
-      ...next,
-      updatedAt: new Date().toISOString(),
+    const { patchBgJobStateLocked } = await import('../daemon/jobState.js')
+    await patchBgJobStateLocked(id, current => {
+      const next = mergeWorktreeMetaForJob(meta, current)
+      if (
+        next.worktreePath === current.worktreePath &&
+        next.worktreeBranch === current.worktreeBranch &&
+        next.worktreeHookBased === current.worktreeHookBased
+      ) {
+        return null
+      }
+      return next
     })
   } catch {
     // never throw into UI path
@@ -614,28 +608,21 @@ export async function writeBgWorktreeMetaToJobState(
 
 /**
  * densable u7u — when ihs fires, patch fan/budget/inFlight if fan key or
- * budget key changed. densable:
- *   o = items.length>0 ? items : void 0
- *   i = o===void 0 || Jat(o)===Jat(r.fan)   // empty items → keep current fan
- *   s = Xat(budget)===Xat(r.budget)
- *   if (i&&s) return  // no write (inFlight not refreshed if both same)
- * Skips terminal/blocked (densable gg / tempo blocked).
+ * budget key changed, and refresh `inFlight` via `updateJobInFlightLocked`
+ * (Official 2.1.334 #294 `hit`, including settled sessions so `retireIfSettled`
+ * reclaims idle workers once background tasks finish).
  */
 export async function writeBgFanBudgetToJobState(): Promise<void> {
   const id = resolveBgShort()
   if (!id) return
   try {
-    const {
-      readBgJobState,
-      writeBgJobState,
-      withOwnJobStateLock,
-      isTerminalState,
-    } = await import('../daemon/jobState.js')
-    await withOwnJobStateLock(id, () => {
-      const current = readBgJobState(id)
-      if (!current) return
-      if (isTerminalState(current) || current.state === 'crashed') return
-      if (current.tempo === 'blocked') return
+    const { isTerminalState, patchBgJobStateLocked, updateJobInFlightLocked } =
+      await import('../daemon/jobState.js')
+    const snap = snapshotInFlightForTurnEnd()
+    let wroteFanOrBudget = false
+    await patchBgJobStateLocked(id, current => {
+      if (isTerminalState(current) || current.state === 'crashed') return null
+      if (current.tempo === 'blocked') return null
       const reg = getBgInFlightRegistry()
       const items = reg.items ?? []
       // densable: empty items → nextFan void 0 → fanSame always true (keep fan)
@@ -652,17 +639,25 @@ export async function writeBgFanBudgetToJobState(): Promise<void> {
         budgetProgressKey(
           current.budget as { spent?: number; target?: number } | undefined,
         )
-      if (fanSame && budgetSame) return
-      // densable elt: fan:i?r.fan:o — when nextFan void 0 and !fanSame never happens;
-      // when budget changes alone, fan stays current.fan; budget may clear to void 0.
-      writeBgJobState(id, {
-        ...current,
+      if (fanSame && budgetSame) return null
+      wroteFanOrBudget = true
+      return {
         fan: fanSame ? current.fan : nextFan,
         budget: budgetSame ? current.budget : nextBudget,
-        inFlight: snapshotInFlightForTurnEnd(),
-        updatedAt: new Date().toISOString(),
-      })
+        inFlight: snap,
+      }
     })
+    if (!wroteFanOrBudget) {
+      await updateJobInFlightLocked(
+        id,
+        {
+          count: snap.tasks,
+          kinds: snap.kinds,
+          queued: snap.queued,
+        },
+        { includeSettled: true },
+      )
+    }
   } catch {
     // never throw
   }

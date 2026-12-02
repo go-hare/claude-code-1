@@ -41,7 +41,10 @@ import type { QuotaRejectedQuerySourceBucket } from '../../claudeAiLimits.js'
 import type { LangfuseSpan } from '../../langfuse/index.js'
 import type { RefusedToolSchemaResolver } from '../../mcp/mcpToolSchema.js'
 import type { AutoModeServerContextResolved } from '../autoModeServerContext.js'
-import type { Context1mBetaRetryPhase } from '../errors.js'
+import type {
+  Context1mBetaRetryPhase,
+  ReplacedImagesRecord,
+} from '../errors.js'
 import type { GlobalCacheStrategy, NonNullableUsage } from '../logging.js'
 import type { ModelRedirectTrackingState } from '../modelRedirectGuard.js'
 import type { ServerClassifierRequest } from '../serverClassifier.js'
@@ -427,6 +430,17 @@ export type ApiRequestAdaptationState = {
   targetedMediaStripCounts: Map<string, number>
   loggedEffortClamp: boolean
   serverClassifierRequest: ServerClassifierRequest | undefined
+  /** Official 2.1.334 (#311): last wire messages array sent to the API for path resolution. */
+  lastSentWireMessages?: readonly unknown[]
+  /** Official 2.1.334 (#311): retry counter for image_dimensions_too_large selective strips. */
+  replacedImagesStripCount?: number
+  /** Official 2.1.334 (#311): pending replacedImages to attach to a synthetic API error message. */
+  pendingReplacedImages?: {
+    reason: string
+    replacedImages: ReplacedImagesRecord
+  }
+  /** Official 2.1.334 (#433): notify ReplayedThinkingProbe when response streaming begins. */
+  onReplayedThinkingReplyBegun?: () => void
 }
 
 export type StreamEnvelopeState = {

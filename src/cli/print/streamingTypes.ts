@@ -18,6 +18,7 @@ import type {
 import type { createPrintTaskNotificationCoalesceState } from 'src/cli/printTaskNotificationCoalesce.js'
 import type { CutOffReRunStopTracker } from 'src/cli/rapidFollowupPreempt.js'
 import type { RapidFollowupPreemptController } from 'src/cli/rapidFollowupPreempt.js'
+import type { LocalGoalMetadataForwarder } from './turnRunner.js'
 import type { StructuredIO } from 'src/cli/structuredIO.js'
 import type { Command } from 'src/commands.js'
 import type {
@@ -230,6 +231,7 @@ export type HeadlessStreamingContext = {
     endSessionRequested: boolean
   }
   readonly rapidFollowupPreempt: RapidFollowupPreemptController
+  localGoalForwarder?: LocalGoalMetadataForwarder
   readonly declareSdkRapidFollowupPreempt: (enabled: boolean) => void
   readonly idleTimeout: ReturnType<typeof createIdleTimeoutManager>
   readonly elicitationRegistered: Map<string, object>

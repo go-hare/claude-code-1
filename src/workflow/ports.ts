@@ -49,6 +49,8 @@ type RunBinding = {
   progress: WorkflowTaskProgressBinding
   /** agentId → AbortController. Registered when backend starts an agent; killAgent uses it for precise abort. */
   agentAbortControllers: Map<number, AbortController>
+  /** Official 2.1.334 (#152): engine numeric agentId → core subagent ID string. */
+  coreAgentIds: Map<number, string>
 }
 
 /** Constructs a WorkflowHostContext from toolUseContext on each tool invocation. */
@@ -126,6 +128,13 @@ export function createWorkflowPorts(opts: {
           'getAppState is required to register workflow tasks',
         )
       }
+      const withholdScriptFromSdkEvents =
+        'withholdScriptFromSdkEvents' in regOpts
+          ? Boolean(
+              (regOpts as { withholdScriptFromSdkEvents?: boolean })
+                .withholdScriptFromSdkEvents,
+            )
+          : undefined
       const taskId = registerLocalWorkflowTask(setAppState, {
         description,
         workflowName: regOpts.workflowName,
@@ -134,6 +143,9 @@ export function createWorkflowPorts(opts: {
         ...(regOpts.toolUseId ? { toolUseId: regOpts.toolUseId } : {}),
         abortController,
         ...(regOpts.runId ? { workflowRunId: regOpts.runId } : {}),
+        ...(withholdScriptFromSdkEvents !== undefined
+          ? { withholdScriptFromSdkEvents }
+          : {}),
         getAppState,
         agentId: bundle.agentId,
       })
@@ -155,6 +167,7 @@ export function createWorkflowPorts(opts: {
       // Prefer AppState startTime if the task is already registered (registerTask
       // sets it); fall back to now so emit duration_ms stays non-zero.
       const startTime = getAppState().tasks?.[taskId]?.startTime ?? Date.now()
+      const coreAgentIds = new Map<number, string>()
       bindings.set(resolvedRunId, {
         runId: resolvedRunId,
         taskId,
@@ -168,9 +181,11 @@ export function createWorkflowPorts(opts: {
           summary: regOpts.summary ?? description,
           startTime,
           setAppState,
+          getCoreAgentId: index => coreAgentIds.get(index),
           ...(regOpts.toolUseId ? { toolUseId: regOpts.toolUseId } : {}),
         },
         agentAbortControllers: new Map(),
+        coreAgentIds,
       })
       logForDebugging(
         `workflow task registered: ${resolvedRunId} (${regOpts.workflowName})`,
@@ -222,12 +237,31 @@ export function createWorkflowPorts(opts: {
       const b = bindings.get(runId)
       if (!b) return
       b.agentAbortControllers.set(agentId, ac)
+      if (coreAgentId) {
+        b.coreAgentIds.set(agentId, coreAgentId)
+      }
       const controllerKey = coreAgentId ?? String(agentId)
       b.setAppState(prev => {
         const t = prev.tasks?.[b.taskId]
         if (!t || t.type !== 'local_workflow') return prev
         const nextControllers = new Map(t.agentControllers ?? [])
         nextControllers.set(controllerKey, ac)
+        let nextProgress = t.workflowProgress
+        if (coreAgentId && t.workflowProgress) {
+          let patched = false
+          const mapped = t.workflowProgress.map(item => {
+            if (
+              item.type === 'workflow_agent' &&
+              item.index === agentId &&
+              item.agentId !== coreAgentId
+            ) {
+              patched = true
+              return { ...item, agentId: coreAgentId }
+            }
+            return item
+          })
+          if (patched) nextProgress = mapped
+        }
         return {
           ...prev,
           tasks: {
@@ -235,6 +269,7 @@ export function createWorkflowPorts(opts: {
             [b.taskId]: {
               ...t,
               agentControllers: nextControllers,
+              workflowProgress: nextProgress,
             },
           },
         }

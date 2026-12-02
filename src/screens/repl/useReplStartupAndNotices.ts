@@ -579,19 +579,12 @@ export function useReplStartupAndNotices(params: {
       m.disarmStartupWedgeWatchdog()
       const jobDir = process.env.CLAUDE_JOB_DIR
       if (!jobDir) return
-      const { readBgJobState, writeBgJobState } = await import(
-        '../../daemon/jobState.js'
-      )
+      const { patchBgJobStateLocked } = await import('../../daemon/jobState.js')
       const short = jobDir.split(/[/\\]/).pop()
       if (!short) return
-      const state = readBgJobState(short)
-      if (state?.detail === m.STARTUP_DETAIL_RPT) {
-        writeBgJobState(short, {
-          ...state,
-          detail: '',
-          updatedAt: new Date().toISOString(),
-        })
-      }
+      await patchBgJobStateLocked(short, state =>
+        state.detail === m.STARTUP_DETAIL_RPT ? { detail: '' } : null,
+      )
     })
   }, [])
 
@@ -776,6 +769,42 @@ export function useReplStartupAndNotices(params: {
       ),
     ])
   }, [setMessages])
+
+  // Official 2.1.333 (#280) & 2.1.332 (#105): surface plugin skill collision
+  // warnings and reserved built-in/plugin skill startup notices once per mount.
+  const skillNoticesShownRef = useRef(false)
+  useEffect(() => {
+    if (skillNoticesShownRef.current) return
+    skillNoticesShownRef.current = true
+    void Promise.all([
+      import('../../utils/plugins/pluginReservedName.js').catch(() => null),
+      import('../../utils/plugins/loadPluginCommands.js').catch(() => null),
+    ]).then(([reservedMod, pluginCmdMod]) => {
+      const reservedNotices =
+        reservedMod?.getReservedSkillStartupNotices() ?? []
+      for (let i = 0; i < reservedNotices.length; i++) {
+        const text = reservedNotices[i]
+        if (text) {
+          addNotification({
+            key: `reserved-skill-notice-${i}`,
+            text,
+            color: 'warning',
+            priority: 'low',
+          })
+        }
+      }
+      const collisionWarnings =
+        pluginCmdMod?.getPluginSkillCollisionWarnings() ?? []
+      for (const warning of collisionWarnings) {
+        addNotification({
+          key: `plugin-skill-collision-${warning.pluginId}-${warning.skillName}`,
+          text: warning.message,
+          color: 'warning',
+          priority: 'low',
+        })
+      }
+    })
+  }, [addNotification])
 
   // Official 2.1.323 Xxt (#1975): one-time Perforce mode notice
   const perforceNoticeShownRef = useRef(false)

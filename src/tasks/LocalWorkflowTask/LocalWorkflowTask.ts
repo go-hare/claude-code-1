@@ -125,6 +125,7 @@ export function registerLocalWorkflowTask(
     agentId?: AgentId
     abortController?: AbortController
     workflowRunId?: string
+    withholdScriptFromSdkEvents?: boolean
     getAppState?: () => AppState
   },
 ): string {
@@ -152,6 +153,9 @@ export function registerLocalWorkflowTask(
     agentId: opts.agentId,
     abortController: opts.abortController,
     agentControllers: new Map(),
+    ...(opts.withholdScriptFromSdkEvents !== undefined
+      ? { withholdScriptFromSdkEvents: opts.withholdScriptFromSdkEvents }
+      : {}),
   }
   registerTask(task, setAppState)
   // densable: if (u && !Ce()) YP(u, `workflow:${t}`, taskRegistry)
@@ -243,7 +247,23 @@ export function applyWorkflowProgressDeltas(
         const key = `${delta.type}:${delta.index}`
         const existing = indexMap.get(key)
         if (existing !== undefined) {
-          next[existing] = delta
+          const prevItem = next[existing]
+          if (
+            delta.type === 'workflow_agent' &&
+            prevItem?.type === 'workflow_agent'
+          ) {
+            next[existing] = {
+              ...delta,
+              ...(delta.agentId === undefined && prevItem.agentId !== undefined
+                ? { agentId: prevItem.agentId }
+                : {}),
+              ...(delta.label === undefined && prevItem.label !== undefined
+                ? { label: prevItem.label }
+                : {}),
+            }
+          } else {
+            next[existing] = delta
+          }
         } else {
           indexMap.set(key, next.length)
           next.push(delta)

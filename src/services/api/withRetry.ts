@@ -980,6 +980,18 @@ const disabledThinkingRefusedByHost = new HostSlot<Set<string>>(
   () => new Set<string>(),
 )
 
+const replayedThinkingAcceptedByHost = new HostSlot<Set<string>>(
+  () => new Set<string>(),
+)
+
+export function getReplayedThinkingAcceptedByHost(): Set<string> {
+  return replayedThinkingAcceptedByHost.of(getBootstrapSessionHost())
+}
+
+export function clearReplayedThinkingAcceptedByHost(): void {
+  replayedThinkingAcceptedByHost.of(getBootstrapSessionHost()).clear()
+}
+
 export function isDisabledThinkingRefused(model: string): boolean {
   return disabledThinkingRefusedByHost
     .of(getBootstrapSessionHost())
@@ -996,10 +1008,11 @@ export function clearDisabledThinkingRefused(): void {
   disabledThinkingRefusedByHost.of(getBootstrapSessionHost()).clear()
 }
 
-// Clear learned disabled-thinking refusals on session switch (/clear, /resume, etc.)
+// Clear learned disabled-thinking refusals and replayed-thinking acceptances on session switch
 onSessionSwitch(
   () => {
     clearDisabledThinkingRefused()
+    clearReplayedThinkingAcceptedByHost()
   },
   { scope: 'global' },
 )

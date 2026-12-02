@@ -5,6 +5,7 @@ import { AccessibilityContext, Box, type ClickEvent, Text, stringWidth } from '@
 import { truncatePathMiddle, truncateToWidth } from '../../utils/format.js';
 import { truncateStartToWidth, truncateToWidthNoEllipsis } from '../../utils/truncate.js';
 import type { Theme } from '../../utils/theme.js';
+import { getPluginCommandRowSite } from '../markdownCodeBlockSiteRegistry.js';
 import { QueryHighlightedText } from './QueryHighlightedText.js';
 
 export type SuggestionItem = {
@@ -226,16 +227,15 @@ const SuggestionItemRow = memo(function SuggestionItemRow({
       />
     </Text>
   );
-  if (!overflow) return mainLine;
-
-  const indent = displayTextWidth + tagWidth + laneWidth;
-  return (
+  const rowContent = !overflow ? (
+    mainLine
+  ) : (
     <Box flexDirection="column">
       {mainLine}
       <Text wrap="truncate">
-        {' '.repeat(indent)}
+        {' '.repeat(displayTextWidth + tagWidth + laneWidth)}
         <QueryHighlightedText
-          text={truncateToWidth(overflow, Math.max(0, columns - indent - 4))}
+          text={truncateToWidth(overflow, Math.max(0, columns - (displayTextWidth + tagWidth + laneWidth) - 4))}
           query={item.query}
           color={descriptionColor}
           isSelected={isSelected}
@@ -245,6 +245,24 @@ const SuggestionItemRow = memo(function SuggestionItemRow({
       </Text>
     </Box>
   );
+
+  if (item.displayText.startsWith('/')) {
+    const CommandRowSite = getPluginCommandRowSite();
+    if (CommandRowSite) {
+      return (
+        <CommandRowSite
+          command={{
+            name: item.displayText.slice(1),
+            description: item.description,
+            source: item.sourceTag,
+          }}
+        >
+          {rowContent}
+        </CommandRowSite>
+      );
+    }
+  }
+  return rowContent;
 });
 
 function menuKindLane(item: SuggestionItem): { kindLaneText: string; kindLabel: string; sourceText: string } {

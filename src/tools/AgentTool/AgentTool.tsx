@@ -142,6 +142,7 @@ import {
   formatSubagentSafeguardsGuidance,
   isSubagentSafeguardsRefusal,
   getLastToolUseName,
+  markSubagentCreatedInCurrentProcess,
   readMaxTurnsReached,
   parkAgentOnKeepaliveDeferNotify,
   runAsyncAgentLifecycle,
@@ -1287,6 +1288,7 @@ async function executeAgentCall(
 
   // Create a stable agent ID early so it can be used for worktree slug
   const earlyAgentId = createAgentId();
+  markSubagentCreatedInCurrentProcess(earlyAgentId);
 
   // Official observer pairing densable (G0t/o5r plan+install): reserve
   // observer task id keyed by observed earlyAgentId. Host is pairing-scoped

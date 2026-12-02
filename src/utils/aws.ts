@@ -734,6 +734,29 @@ export function hostManagedAwsProviderChain(
         if (ssoCreds) {
           return async () => ssoCreds
         }
+        // Official 2.1.333 #284: if the active AWS profile uses `login_session`
+        // (`aws login`), read the cached login token fresh from disk on every
+        // resolution so expired/refreshed tokens are never hidden by memoization.
+        try {
+          const { readFile } = await import('fs/promises')
+          const rawConfig = await readFile(configFile, 'utf8')
+          const sections = parseAwsIniSections(rawConfig, 'config')
+          const activeProfileName = profile?.trim() || 'default'
+          const loginSession =
+            sections[activeProfileName]?.login_session?.trim()
+          if (loginSession) {
+            return async () => {
+              const token = await readAwsLoginTokenFileFresh(loginSession)
+              return {
+                accessKeyId: token.accessToken.accessKeyId,
+                secretAccessKey: token.accessToken.secretAccessKey,
+                sessionToken: token.accessToken.sessionToken,
+              }
+            }
+          }
+        } catch {
+          // Fall through to standard fromIni provider
+        }
       }
       const { fromIni } = await import('@aws-sdk/credential-providers')
       const pathA = configFile ?? credsFile

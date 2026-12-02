@@ -2273,6 +2273,9 @@ async function getMessagesForSlashCommand(
                 undefined,
                 stackedExpansion.hookMessages,
                 modelScheduledOrigin,
+                false,
+                undefined,
+                true,
               );
               const stackedHead = next.messages[0];
               if (stackedHead?.type === 'user' && !stackedHead.isMeta) {
@@ -2439,6 +2442,8 @@ export async function processPromptSlashCommand(
     [],
     undefined,
     readOnlySkillLoad,
+    undefined,
+    true,
   );
 }
 
@@ -2457,6 +2462,8 @@ async function getMessagesForPromptSlashCommand(
   readOnlySkillLoad = false,
   /** Official 2.1.328 (`chunk@319394973.js:48800`): non-diff IDE selection. */
   ideSelection?: IDESelection,
+  /** Official 2.1.334 (#478): restrict mid-turn Skill / stacked prompt attachments to @-mentions + nested memory. */
+  inputMentionsOnly = false,
 ): Promise<SlashCommandResult> {
   // densable `Le`: `IQ(o)&&!I` — user slash on coordinator main summarizes;
   // Skill tool passes I so this gate is false and the body loads read-only.
@@ -2664,8 +2671,9 @@ async function getMessagesForPromptSlashCommand(
           skipAtMentions,
           planSlugSeed: args,
           // Official 2.1.334 (#478): avoid re-emitting turn-level agent list
-          // and MCP server instructions for each Skill call in the same reply.
-          inputMentionsOnly: true,
+          // and MCP server instructions for each Skill call in the same reply,
+          // while preserving IDE selection & planSlugSeed on user slash turns.
+          ...(inputMentionsOnly ? { inputMentionsOnly: true } : {}),
         } as GetAttachmentsOptions,
       ),
     );

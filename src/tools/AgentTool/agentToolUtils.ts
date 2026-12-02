@@ -2181,3 +2181,19 @@ export function hasOwnWorkKeepaliveReason(
   }
   return false
 }
+
+const agentsThatKnowTheirFilesBySession = new RootSessionSlot<Set<string>>(
+  () => new Set<string>(),
+)
+
+export function getAgentsThatKnowTheirFilesSet(): Set<string> {
+  return agentsThatKnowTheirFilesBySession.of(getBootstrapSession())
+}
+
+export function markSubagentCreatedInCurrentProcess(agentId: string): void {
+  agentsThatKnowTheirFilesBySession.of(getBootstrapSession()).add(agentId)
+}
+
+export function clearAgentsThatKnowTheirFilesForTests(): void {
+  agentsThatKnowTheirFilesBySession.peek(getBootstrapSession())?.clear()
+}

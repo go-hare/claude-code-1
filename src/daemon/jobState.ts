@@ -256,8 +256,18 @@ export function withOwnJobStateLock<T>(
   fn: () => Promise<T> | T,
 ): Promise<T> {
   const key = short || 'own-state.json'
-  const prev = ownJobStateQueues.get(key) ?? Promise.resolve()
-  const next = prev.catch(() => undefined).then(() => fn())
+  const prev = ownJobStateQueues.get(key)
+  let next: Promise<T>
+  if (!prev) {
+    try {
+      const immediate = fn()
+      next = Promise.resolve(immediate)
+    } catch (err) {
+      next = Promise.reject(err)
+    }
+  } else {
+    next = prev.catch(() => undefined).then(() => fn())
+  }
   const settled = next.finally(() => {
     if (ownJobStateQueues.get(key) === settled) {
       ownJobStateQueues.delete(key)
@@ -279,22 +289,19 @@ export async function saveBgSuggestedReply(
 ): Promise<boolean> {
   const trimmed = suggestion.trim()
   if (!trimmed || !short) return false
-  return withOwnJobStateLock(short, () => {
-    const current = readBgJobState(short)
+  let saved = false
+  await patchBgJobStateLocked(short, current => {
     if (
-      !current ||
       current.tempo !== 'blocked' ||
       current.needs !== expectedNeeds ||
       current.suggestedReply === suggestion
     ) {
-      return false
+      return null
     }
-    writeBgJobState(short, {
-      ...current,
-      suggestedReply: suggestion,
-    })
-    return true
+    saved = true
+    return { suggestedReply: suggestion }
   })
+  return saved
 }
 
 export function patchBgJobState(

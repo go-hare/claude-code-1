@@ -144,6 +144,14 @@ describe('Wave 334 Mods UI, Perf & Hooks (#74, #119, #249, #296, #297, #299, #30
     expect(js).not.toContain(': number')
     expect(js).toContain('register')
 
+    const jsx = transpilePluginSourceFast(
+      'export function draw(label: string) { return <><span>{label}</span></> }',
+      'draw.tsx',
+    )
+    expect(jsx).toContain('h(')
+    expect(jsx).toContain('Fragment')
+    expect(jsx).not.toContain('jsxDEV')
+
     const src = 'export function register(on) { on("tool.call", () => {}) }'
     const first = scanFunctionHookSource(src, 'mod.ts')
     const second = scanFunctionHookSource(src, 'mod.ts')

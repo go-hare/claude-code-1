@@ -30,6 +30,7 @@ import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js';
 import { countCharInString } from '../utils/stringUtils.js';
 import type { ThemeName } from '../utils/theme.js';
 import { hasMatchingFunctionHook } from '../utils/plugins/functionHooks/state.js';
+import { getPluginCodeBlockSite } from './markdownCodeBlockSiteRegistry.js';
 import { MarkdownTable } from './MarkdownTable.js';
 
 type Props = {
@@ -669,10 +670,10 @@ function MarkdownBody({
         const wrap = isLast ? tailWrap : undefined;
         const hintNode = isLast ? leftoverHintNode() : null;
         const ansi = renderAnsiLeaf(rendered.replace(/\n$/, ''), wrap);
-        // Official 2.1.333 (#299): isolate fenced code blocks as structured
-        // blocks when a mod hooks `CodeBlock` so subsequent blocks after the
-        // code fence never cause the CodeBlock drawing to be lost to scrollback.
-        pushStructuredBlock(
+        const codeTok = token as Tokens.Code;
+        const hasCodeBlockHook = hasMatchingFunctionHook('ui.render', { component: 'CodeBlock' });
+        const CodeBlockSite = hasCodeBlockHook ? getPluginCodeBlockSite() : null;
+        const fallbackBlock =
           color || hintNode ? (
             <Box flexDirection="column" minWidth={0}>
               <Text color={color} wrap={wrap}>
@@ -684,6 +685,21 @@ function MarkdownBody({
             <Box flexDirection="column" minWidth={0}>
               {ansi}
             </Box>
+          );
+        // Official 2.1.333 (#299): isolate fenced code blocks as structured
+        // blocks via PluginCodeBlockSite when a mod hooks `CodeBlock` so
+        // subsequent blocks after the code fence never lose the drawing to scrollback.
+        pushStructuredBlock(
+          CodeBlockSite ? (
+            <CodeBlockSite
+              requestId={`code-block:${index}:${hashContent(codeTok.text)}`}
+              code={codeTok.text}
+              language={codeTok.lang || undefined}
+            >
+              {fallbackBlock}
+            </CodeBlockSite>
+          ) : (
+            fallbackBlock
           ),
           'code',
         );

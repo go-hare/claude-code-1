@@ -441,7 +441,10 @@ describe('Conversation Flow Wave 2 (CF-6) — official 2.1.328 query & REPL alig
       join(ROOT, 'src/screens/REPL.tsx'),
       join(ROOT, 'src/screens/repl'),
     )
-    expect(replSrc).toContain('const hasLocalRunningTurn = Boolean(')
+    // Official 2.1.333 (#219): hasLocalRunningTurn delegates to shouldWaitForLocalTurnStop
+    expect(replSrc).toContain(
+      'const hasLocalRunningTurn = shouldWaitForLocalTurnStop(',
+    )
     expect(replSrc).toContain(
       '[onCancel] stop-wait timeout reached; forcing queryGuard end',
     )

@@ -802,6 +802,8 @@ type TeamContextAttachment = {
  */
 export type GetAttachmentsOptions = {
   skipSkillDiscovery?: boolean
+  /** Official 2.1.333 (#337): true when replaying/resuming attachments so `prompt.attachment` cache may be reused. */
+  isResume?: boolean
   /**
    * densable 2.1.228 #12 xTt — skip @-file / MCP resource / agent mention
    * expansion for hardened skill bodies (syncedSkills on local machine, mcp).

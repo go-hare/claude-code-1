@@ -207,6 +207,16 @@ export type CodeModeResumePlan = {
    * that variables, functions, and timers from earlier scripts are gone.
    */
   startedEmptyNote?: string
+  /**
+   * Official 2.1.334 #469 (`Vbr` in chunk-2kr4mcb7.js): genuinely unsettled
+   * async REPL dispatches (`asyncDispatched: true`) that never received a
+   * matching Poll / `poll_events` settlement before the session ended.
+   */
+  unsettledAsyncEvals?: Array<{
+    toolUseId: string
+    evalId: number
+    recordedAt?: string
+  }>
 }
 
 export type ResumedTranscriptMessageLike = {

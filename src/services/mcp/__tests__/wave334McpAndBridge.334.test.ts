@@ -57,12 +57,17 @@ import {
   MCP_ANSWER_STREAM_ENDED_GRACE_MS,
   MCP_UNKNOWN_OUTCOME_SUFFIX,
 } from '../client/callTool.js'
-import { handleSseErrorEndpointGuard } from '../client/connect.js'
+import {
+  bindHttpToolCallWatchdogTransport,
+  handleSseErrorEndpointGuard,
+} from '../client/connect.js'
 import {
   BoundedReadBuffer,
   paceStdioStdout,
   StdoutOverflowError,
+  wrapFetchForPostEventStreamEnd,
 } from '../client/connectTransports.js'
+import { createMcpTransportErrorState } from '../transportErrorState.js'
 import {
   SSE_RECONNECT_MIN_INTERVAL_MS,
   SSE_RECONNECT_QUICK_BURST_LIMIT,
@@ -362,6 +367,99 @@ describe('Wave 4A (2.1.332–2.1.334): MCP Transports, Reconnect, Forms, WSL & U
     expect(msg).toContain('my-http-server')
     expect(msg).toContain('run_query')
     expect(msg).toContain(MCP_UNKNOWN_OUTCOME_SUFFIX)
+  })
+
+  test('#201: POST text/event-stream EOF notifies only owning call watchdog', async () => {
+    const endedIds: Array<string | number> = []
+    const transportBuildState: {
+      onPostEventStreamEnd?: (reqId: string | number) => void
+    } = {}
+    const fakeFetch: Parameters<typeof wrapFetchForPostEventStreamEnd>[0] =
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(': keepalive\n\n'))
+              controller.close()
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'text/event-stream' } },
+        )
+    const wrappedFetch = wrapFetchForPostEventStreamEnd(
+      fakeFetch,
+      transportBuildState,
+    )
+
+    const errorState = createMcpTransportErrorState()
+    const sentMessages: unknown[] = []
+    const fakeTransport = {
+      start: async () => {},
+      close: async () => {},
+      send: async (msg: unknown) => {
+        sentMessages.push(msg)
+        const res = await wrappedFetch('https://mcp.example.test/mcp', {
+          method: 'POST',
+          body: JSON.stringify(msg),
+        })
+        await res.text()
+      },
+      onmessage: undefined as ((msg: unknown) => void) | undefined,
+    }
+    bindHttpToolCallWatchdogTransport(
+      fakeTransport as unknown as Parameters<
+        typeof bindHttpToolCallWatchdogTransport
+      >[0],
+      errorState,
+      transportBuildState,
+    )
+
+    const wdAEvents: string[] = []
+    const wdBEvents: string[] = []
+    errorState.activeCallWatchdogs.add({
+      armedAt: 0,
+      toolUseId: 'tu_a',
+      requestSent: id => wdAEvents.push(`sent:${id}`),
+      requestTaken: id => wdAEvents.push(`taken:${id}`),
+      answerStreamEnded: id => {
+        endedIds.push(id)
+        wdAEvents.push(`ended:${id}`)
+      },
+    })
+    errorState.activeCallWatchdogs.add({
+      armedAt: 0,
+      mark: 'mark_b',
+      requestSent: id => wdBEvents.push(`sent:${id}`),
+      requestTaken: id => wdBEvents.push(`taken:${id}`),
+      answerStreamEnded: id => {
+        endedIds.push(id)
+        wdBEvents.push(`ended:${id}`)
+      },
+    })
+
+    await fakeTransport.send({
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'tools/call',
+      params: { name: 'a', _meta: { 'claudecode/toolUseId': 'tu_a' } },
+    })
+    await fakeTransport.send({
+      jsonrpc: '2.0',
+      id: 99,
+      method: 'tools/call',
+      params: { name: 'b', _meta: { 'claudecode/callMark': 'mark_b' } },
+    })
+
+    expect(wdAEvents).toEqual(['sent:42', 'ended:42', 'taken:42'])
+    expect(wdBEvents).toEqual(['sent:99', 'ended:99', 'taken:99'])
+    expect(endedIds).toEqual([42, 99])
+    // Internal callMark must be stripped from the outbound wire message
+    expect(
+      (
+        sentMessages[1] as {
+          params?: { _meta?: Record<string, unknown> }
+        }
+      ).params?._meta,
+    ).toEqual({})
   })
 
   test('#55: MCP task IDs up to 1,024 chars accepted and sidecar filenames hashed safely', () => {

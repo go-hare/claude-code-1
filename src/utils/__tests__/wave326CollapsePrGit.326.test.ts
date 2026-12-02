@@ -85,7 +85,13 @@ describe('Wave 326 Group 4B — Git / PR / Notebook / Output / UI', () => {
       join(ROOT, 'src/components/shell/OutputLine.tsx'),
       'utf8',
     )
-    expect(outputLineSrc).toContain('if (/^\\s/.test(line))')
+    const terminalSrc = readFileSync(
+      join(ROOT, 'src/utils/terminal.ts'),
+      'utf8',
+    )
+    // Official 2.1.334 (#477/#536) moved tryFormatJson to src/utils/terminal.ts and re-exports it from OutputLine.tsx
+    expect(outputLineSrc).toContain('tryFormatJson')
+    expect(terminalSrc).toContain('if (/^\\s/.test(line))')
 
     const thinkingSrc = readFileSync(
       join(ROOT, 'src/components/messages/HighlightedThinkingText.tsx'),

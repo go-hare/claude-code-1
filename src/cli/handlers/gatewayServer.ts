@@ -224,7 +224,7 @@ export const GatewayConfigSchema = z.object({
   auth: AuthConfigSchema.optional(),
   upstreams: UpstreamsConfigSchema.optional(),
   telemetry: TelemetryConfigSchema.optional(),
-  auto_include_builtin_models: z.boolean().default(true),
+  auto_include_builtin_models: z.boolean().optional(),
   models: z.array(ModelEntrySchema).optional(),
   pricing: PricingConfigSchema.optional(),
   managed: ManagedPolicyConfigSchema.optional(),
@@ -1442,6 +1442,14 @@ export async function startGatewayServer(
     maxRequestBodyBytes?: number
     warn?: (msg: string) => void
     onAuditRow?: (row: GatewayRefusedAuditRow) => void
+    checkSpendLimit?: (ctx: {
+      path: string
+      model?: string
+      token?: string
+    }) =>
+      | Promise<Parameters<typeof buildGatewaySpendLimit429Response>[0] | null>
+      | Parameters<typeof buildGatewaySpendLimit429Response>[0]
+      | null
   },
 ): Promise<GatewayServerHandle> {
   // Official 2.1.334 #426: validate managed policies before opening sockets or
@@ -1595,12 +1603,12 @@ export async function startGatewayServer(
         }
 
         // Auth middleware for all non-health routes.
+        const clientToken = extractClientToken(req)
         if (authRequired) {
-          const candidate = extractClientToken(req)
           if (
-            !candidate ||
+            !clientToken ||
             allowedTokens.length === 0 ||
-            !constantTimeTokenMatch(candidate, allowedTokens)
+            !constantTimeTokenMatch(clientToken, allowedTokens)
           ) {
             sendJson(res, 401, {
               error: {
@@ -1612,17 +1620,27 @@ export async function startGatewayServer(
           }
         }
 
-        // Static / built-in model catalog (#103: Sonnet 5.5 is 2nd built-in model).
-        if (
-          method === 'GET' &&
-          pathname === '/v1/models' &&
-          (config.models || config.auto_include_builtin_models !== false)
-        ) {
+        // Static / built-in model catalog (#103: Sonnet 5.5 is 2nd built-in model;
+        // #424: include normalized modelPricing payload when pricing is configured).
+        // When an Anthropic upstream is configured without explicit `models` or
+        // `auto_include_builtin_models: true`, proxy `/v1/models` to the upstream.
+        const serveLocalModels =
+          config.models !== undefined ||
+          config.auto_include_builtin_models === true ||
+          (config.auto_include_builtin_models !== false &&
+            !config.upstreams?.anthropic?.url)
+        if (method === 'GET' && pathname === '/v1/models' && serveLocalModels) {
+          const autoIncludeBuiltin =
+            config.auto_include_builtin_models ?? config.models === undefined
           const modelList = resolveGatewayBuiltinModelList({
             configuredModels: config.models,
-            autoIncludeBuiltinModels: config.auto_include_builtin_models,
+            autoIncludeBuiltinModels: autoIncludeBuiltin,
           })
-          sendJson(res, 200, { data: modelList })
+          const clientPricing = buildGatewayClientPricingPayload(config.pricing)
+          sendJson(res, 200, {
+            data: modelList,
+            ...(clientPricing ? { modelPricing: clientPricing } : {}),
+          })
           return
         }
 
@@ -1736,6 +1754,33 @@ export async function startGatewayServer(
             ? await readRequestBody(req, maxRequestBodyBytes)
             : undefined
           const requestedModel = extractRequestedModelFromBody(body)
+          // Official 2.1.333 #153: enforce configured spend-limit hook before proxying.
+          if (opts?.checkSpendLimit) {
+            const spendBlock = await opts.checkSpendLimit({
+              path: pathname,
+              model: requestedModel,
+              token: clientToken,
+            })
+            if (spendBlock) {
+              const resp429 = buildGatewaySpendLimit429Response(spendBlock)
+              opts?.onAuditRow?.(
+                buildGatewayRefusedAuditRow({
+                  requestId:
+                    typeof req.headers['x-request-id'] === 'string'
+                      ? req.headers['x-request-id']
+                      : `gw-${requests}`,
+                  status: resp429.status,
+                  reason:
+                    resp429.body.error.details?.error_code ??
+                    'spend_limit_blocked',
+                  path: pathname,
+                  model: requestedModel,
+                }),
+              )
+              sendJson(res, resp429.status, resp429.body, resp429.headers)
+              return
+            }
+          }
           const targetUrl = joinUrlPath(
             upstream.url,
             pathname,

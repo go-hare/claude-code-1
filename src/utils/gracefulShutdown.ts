@@ -1807,6 +1807,17 @@ export async function gracefulShutdown(
     // Ignore SessionEnd hook exceptions (including AbortError on timeout)
   }
 
+  // Official 2.1.333 (#189): drain pending `$.session.waitUntil` promises
+  // registered by mods before process exit (capped at SESSION_WAIT_UNTIL_CAP_MS).
+  try {
+    const { drainSessionWaitUntil } = await import(
+      './plugins/functionHooks/runtimeWave334.js'
+    )
+    await drainSessionWaitUntil()
+  } catch {
+    // best-effort — never block shutdown
+  }
+
   // Official 2.1.333 (#218): run post-SessionEnd cleanups (such as extracted
   // zip plugin temp directories) only AFTER SessionEnd hooks have finished.
   try {

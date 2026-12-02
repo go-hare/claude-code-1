@@ -1296,7 +1296,8 @@ export async function lingerForAsyncReplEvents(opts: {
       item =>
         typeof item === 'object' &&
         item !== null &&
-        (item as { endsIdleTurn?: unknown }).endsIdleTurn === true,
+        (item as { endsIdleTurn?: unknown }).endsIdleTurn === true &&
+        (item as { endedAWait?: unknown }).endedAWait !== true,
     )
   }
   if (hasImmediateWake()) return

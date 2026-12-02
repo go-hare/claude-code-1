@@ -41,6 +41,7 @@ import { MessageModel } from './MessageModel.js';
 import { shouldRenderStatically } from './shouldRenderStatically.js';
 import { MessageTimestamp, shouldShowMessageTimestamp } from './MessageTimestamp.js';
 import { OffscreenFreeze } from './OffscreenFreeze.js';
+import { getPluginNamedRowSite } from './markdownCodeBlockSiteRegistry.js';
 
 export type Props = {
   message: RenderableMessage;
@@ -156,6 +157,36 @@ function MessageRowImpl({
   const isTranscriptMode = screen === 'transcript';
   const isGrouped = msg.type === 'grouped_tool_use';
   const isCollapsed = msg.type === 'collapsed_read_search';
+  // Official 2.1.333 (#166): render named rows appended via `$.session.append({ name, data, content? })`.
+  if (
+    msg.type === 'attachment' &&
+    'attachment' in msg &&
+    msg.attachment &&
+    typeof msg.attachment === 'object' &&
+    (msg.attachment as { type?: string }).type === 'plugin_named_row'
+  ) {
+    const att = msg.attachment as {
+      type: 'plugin_named_row';
+      name?: string;
+      text?: string;
+      data?: unknown;
+    };
+    if (typeof att.name === 'string') {
+      const NamedRowSite = getPluginNamedRowSite();
+      if (NamedRowSite) {
+        return (
+          <NamedRowSite
+            row={{
+              uuid: msg.uuid,
+              name: att.name,
+              text: typeof att.text === 'string' ? att.text : '',
+              data: att.data,
+            }}
+          />
+        );
+      }
+    }
+  }
   if (msg.type === 'work_segment' || msg.type === 'speaker_label' || msg.type === 'recap_fold') {
     return (
       <Message

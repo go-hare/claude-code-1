@@ -5,6 +5,7 @@ import type {
 } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { createHash } from 'crypto'
 import { getBootstrapSession, RootSessionSlot } from './sessionHost.js'
+import { hasVisibleSystemPromptText } from './systemPrompt.js'
 import { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from 'src/constants/prompts.js'
 import { getSystemContext, getUserContext } from 'src/context.js'
 import { isAnalyticsDisabled } from 'src/services/analytics/config.js'
@@ -640,12 +641,10 @@ export function splitSysPromptPrefix(
   // cache breakpoint instead of merging everything into a single block.
   const staticJoined = staticParts.join('\n\n')
   const dynamicJoined = dynamicParts.join('\n\n')
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: official 2.1.334 `k4o` explicitly excludes ASCII control separators U+001C–U+001F and U+0085
-  const hasVisibleText = (s: string) => /[^\s\u001c-\u001f\u0085]/.test(s)
   const splitAtBoundary =
     fallbackBoundaryIndex !== -1 &&
-    hasVisibleText(staticJoined) &&
-    hasVisibleText(dynamicJoined)
+    hasVisibleSystemPromptText(staticJoined) &&
+    hasVisibleSystemPromptText(dynamicJoined)
 
   const result: SystemPromptBlock[] = []
   if (attributionHeader)

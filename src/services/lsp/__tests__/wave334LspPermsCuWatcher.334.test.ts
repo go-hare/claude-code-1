@@ -576,6 +576,10 @@ describe('Wave 2B (2.1.334) — LSP, Permissions, Computer Use, Query/Stats & Se
 
   // ── #39: Esc between actions stops computer use on macOS ─────────────────
   describe('#39: Esc stops computer use between actions when terminal or allowed app is in front', () => {
+    beforeEach(() => {
+      _resetEscHotkeyStateForTesting()
+    })
+
     afterEach(() => {
       _resetEscHotkeyStateForTesting()
     })

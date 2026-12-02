@@ -773,6 +773,7 @@ export function createParamsFromContext(deps: {
     // values AND object keys (e.g. broken emoji characters in tool_use input
     // parameter names) before serialization so strict JSON parsers accept them.
     sanitizeLoneSurrogatesInPlace(messagesWithBreakpoints, true)
+    state.lastSentWireMessages = messagesWithBreakpoints
 
     return {
       model: normalizeModelStringForAPI(options.model),

@@ -28,6 +28,7 @@ import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js';
 import { useNotifications } from '../../context/notifications.js';
 import { getBootstrapSession, RootSessionSlot } from '../../utils/sessionRoot.js';
 import { cleanPromptHintText, resolvePromptHintText } from '../PromptInput/PromptInputFooterSuggestions.js';
+import { registerPluginUiSites } from '../markdownCodeBlockSiteRegistry.js';
 import {
   hasPluginDrawing,
   isEngineFallback,
@@ -1275,3 +1276,11 @@ export function PluginCodeBlockSite({
     </Box>
   );
 }
+
+registerPluginUiSites({
+  CodeBlock: PluginCodeBlockSite,
+  Ask: PluginAskSite,
+  CommandRow: PluginCommandRowSite,
+  Placeholder: PluginPlaceholderSite,
+  NamedRow: PluginNamedRowSite,
+});

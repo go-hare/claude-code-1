@@ -78,6 +78,8 @@ import { connectAuthStatusCode } from '../connectAuthClassify.js'
 import { classifyFirstPartyAuthRejection } from '../mcpFirstPartyAutoAuth.js'
 import type {
   ConnectedMCPServer,
+  McpCallWatchdog,
+  McpTransportErrorState,
   MCPServerConnection,
   ScopedMcpServerConfig,
 } from '../types.js'
@@ -163,6 +165,129 @@ export function handleSseErrorEndpointGuard(opts: {
     triggered = true
   }
   return triggered
+}
+
+const MCP_CALL_MARK_META_KEY = 'claudecode/callMark'
+
+/**
+ * Official 2.1.333 (#201): associate each HTTP `tools/call` JSON-RPC `reqId`
+ * exclusively with its owning `McpCallWatchdog` (matched by `toolUseId` or
+ * internal `claudecode/callMark`, stripped before sending on the wire) and
+ * route POST `text/event-stream` EOF notifications from the custom fetch
+ * wrapper to that single owner rather than broadcasting to concurrent calls.
+ */
+export function bindHttpToolCallWatchdogTransport(
+  boundTransport: Transport & {
+    send: (message: unknown, options?: Record<string, unknown>) => Promise<void>
+  },
+  transportErrorState: McpTransportErrorState,
+  transportState: Pick<McpTransportBuildState, 'onPostEventStreamEnd'>,
+): void {
+  const reqIdToWatchdog = new Map<string, McpCallWatchdog>()
+  transportState.onPostEventStreamEnd = reqId => {
+    const owner = reqIdToWatchdog.get(String(reqId))
+    owner?.answerStreamEnded?.(reqId)
+  }
+
+  const origSend = boundTransport.send.bind(boundTransport)
+  boundTransport.send = async (message, sendOpts) => {
+    const msgObj =
+      message && typeof message === 'object'
+        ? (message as {
+            id?: string | number
+            method?: unknown
+            params?: { _meta?: Record<string, unknown> } & Record<
+              string,
+              unknown
+            >
+          })
+        : undefined
+    const reqId =
+      msgObj?.id !== undefined && msgObj?.method === 'tools/call'
+        ? msgObj.id
+        : undefined
+    if (reqId === undefined) {
+      return origSend(message, sendOpts)
+    }
+
+    const meta = msgObj?.params?._meta
+    const toolUseId =
+      typeof meta?.['claudecode/toolUseId'] === 'string'
+        ? meta['claudecode/toolUseId']
+        : undefined
+    const mark =
+      typeof meta?.[MCP_CALL_MARK_META_KEY] === 'string'
+        ? meta[MCP_CALL_MARK_META_KEY]
+        : undefined
+
+    let outboundMessage: unknown = message
+    if (
+      meta !== undefined &&
+      MCP_CALL_MARK_META_KEY in meta &&
+      msgObj?.params
+    ) {
+      const cleanedMeta: Record<string, unknown> = {}
+      for (const [k, v] of Object.entries(meta)) {
+        if (k !== MCP_CALL_MARK_META_KEY) cleanedMeta[k] = v
+      }
+      outboundMessage = {
+        ...msgObj,
+        params: {
+          ...msgObj.params,
+          _meta: cleanedMeta,
+        },
+      }
+    }
+
+    const candidates = [...transportErrorState.activeCallWatchdogs]
+    const matched =
+      toolUseId !== undefined
+        ? candidates.filter(wd => wd.toolUseId === toolUseId)
+        : mark !== undefined
+          ? candidates.filter(wd => wd.mark === mark)
+          : candidates.length === 1
+            ? candidates
+            : []
+    const owner = matched.length === 1 ? matched[0] : undefined
+    if (owner === undefined) {
+      return origSend(outboundMessage, sendOpts)
+    }
+
+    const reqKey = String(reqId)
+    reqIdToWatchdog.set(reqKey, owner)
+    owner.requestSent?.(reqId)
+    try {
+      await origSend(outboundMessage, sendOpts)
+      owner.requestTaken?.(reqId)
+    } catch (sendErr) {
+      reqIdToWatchdog.delete(reqKey)
+      owner.requestNotRun?.(reqId)
+      throw sendErr
+    }
+  }
+
+  const origOnMessage = boundTransport.onmessage
+  boundTransport.onmessage = (msg, extra) => {
+    if (transportErrorState.consecutiveErrors !== 0) {
+      transportErrorState.consecutiveErrors = 0
+    }
+    if (
+      msg &&
+      typeof msg === 'object' &&
+      'id' in msg &&
+      !('method' in msg) &&
+      (msg as { id?: string | number }).id !== undefined
+    ) {
+      const answeredId = (msg as { id: string | number }).id
+      const reqKey = String(answeredId)
+      const owner = reqIdToWatchdog.get(reqKey)
+      if (owner !== undefined) {
+        reqIdToWatchdog.delete(reqKey)
+        owner.requestAnswered?.(answeredId)
+      }
+    }
+    origOnMessage?.(msg, extra)
+  }
 }
 
 /**
@@ -977,80 +1102,24 @@ export async function connectToServerImpl(
       })
     }
 
-    // Official 2.1.333 (#201) `chunk-qr1speva.js @222947`: wrap HTTP transport
-    // `send` and `onmessage` to forward `onRequestStreamEnd` into active tool
-    // call watchdogs so closed response streams without a GET stream fail fast
-    // instead of hanging up to 5 minutes.
+    // Official 2.1.333 (#201): bind per-call watchdog ownership & POST
+    // `text/event-stream` EOF notification from the custom fetch wrapper so
+    // closed response streams without an answer fail fast without affecting
+    // concurrent sibling tool calls.
     if (
       (serverRef.type === 'http' || serverRef.type === 'claudeai-proxy') &&
       client.transport
     ) {
-      const boundTransport = client.transport as Transport & {
-        send: (
-          message: unknown,
-          options?: Record<string, unknown>,
-        ) => Promise<void>
-      }
-      const origSend = boundTransport.send.bind(boundTransport)
-      boundTransport.send = async (message, sendOpts) => {
-        const msgObj =
-          message && typeof message === 'object'
-            ? (message as { id?: string | number; method?: unknown })
-            : undefined
-        const reqId =
-          msgObj?.id !== undefined && msgObj?.method === 'tools/call'
-            ? msgObj.id
-            : undefined
-        if (reqId === undefined) {
-          return origSend(message, sendOpts)
-        }
-        const activeWatchdogs = [...transportErrorState.activeCallWatchdogs]
-        for (const wd of activeWatchdogs) {
-          wd.requestSent?.(reqId)
-        }
-        const origOnRequestStreamEnd =
-          sendOpts && typeof sendOpts.onRequestStreamEnd === 'function'
-            ? (sendOpts.onRequestStreamEnd as () => void)
-            : undefined
-        try {
-          await origSend(message, {
-            ...sendOpts,
-            onRequestStreamEnd: () => {
-              origOnRequestStreamEnd?.()
-              for (const wd of transportErrorState.activeCallWatchdogs) {
-                wd.answerStreamEnded?.(reqId)
-              }
-            },
-          })
-          for (const wd of activeWatchdogs) {
-            wd.requestTaken?.(reqId)
-          }
-        } catch (sendErr) {
-          for (const wd of activeWatchdogs) {
-            wd.requestNotRun?.(reqId)
-          }
-          throw sendErr
-        }
-      }
-      const origOnMessage = boundTransport.onmessage
-      boundTransport.onmessage = (msg, extra) => {
-        if (transportErrorState.consecutiveErrors !== 0) {
-          transportErrorState.consecutiveErrors = 0
-        }
-        if (
-          msg &&
-          typeof msg === 'object' &&
-          'id' in msg &&
-          !('method' in msg) &&
-          (msg as { id?: string | number }).id !== undefined
-        ) {
-          const answeredId = (msg as { id: string | number }).id
-          for (const wd of transportErrorState.activeCallWatchdogs) {
-            wd.requestAnswered?.(answeredId)
-          }
-        }
-        origOnMessage?.(msg, extra)
-      }
+      bindHttpToolCallWatchdogTransport(
+        client.transport as Transport & {
+          send: (
+            message: unknown,
+            options?: Record<string, unknown>,
+          ) => Promise<void>
+        },
+        transportErrorState,
+        transportState,
+      )
     }
 
     // Enhanced error handler with detailed logging
