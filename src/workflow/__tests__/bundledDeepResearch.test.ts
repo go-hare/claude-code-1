@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import {
@@ -102,9 +103,24 @@ describe('bundled code-review workflow (2.1.207 CDd)', () => {
       resolve(import.meta.dir, '../bundled/init.ts'),
       'utf8',
     )
-    expect(initSource).toContain("with { type: 'text' }")
+    expect(initSource).toContain("with { type: 'macro' }")
     expect(initSource).toContain('deep-research.js')
     expect(initSource).toContain('code-review.js')
+    // Must also load cleanly via synchronous CJS require() (used by commands.ts / main.tsx
+    // under `bun run dev`), where Bun 1.3.x drops `with { type: 'text' }` on `.js` files.
+    const initPath = resolve(import.meta.dir, '../bundled/init.ts')
+    const cjsProbe = spawnSync(
+      process.execPath,
+      [
+        '-e',
+        `const m = require(${JSON.stringify(initPath)}); m.initBundledWorkflows(); console.log('CJS_INIT_OK');`,
+      ],
+      { encoding: 'utf8' },
+    )
+    expect(cjsProbe.status).toBe(0)
+    expect(cjsProbe.stdout).toContain('CJS_INIT_OK')
+    expect(cjsProbe.stderr).not.toContain('Top-level return')
+
     // Must not hard-require on-disk readFileSync when embedded source is present
     initBundledWorkflows()
     const embeddedDeep = getBundledWorkflow('deep-research')

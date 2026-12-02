@@ -12,8 +12,10 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { registerBundledWorkflow } from '@claude-code/workflow-engine'
 import { distRoot } from '../../utils/distRoot.js'
-import codeReviewEmbedded from './code-review.js' with { type: 'text' }
-import deepResearchEmbedded from './deep-research.js' with { type: 'text' }
+import { embedBundledWorkflow } from './embedMacro.js' with { type: 'macro' }
+
+const codeReviewEmbedded = embedBundledWorkflow('code-review.js')
+const deepResearchEmbedded = embedBundledWorkflow('deep-research.js')
 
 const CURRENT_DIR = dirname(fileURLToPath(import.meta.url))
 
