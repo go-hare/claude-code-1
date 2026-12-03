@@ -113,9 +113,8 @@ function UltraplanSessionDetail({ session, onDone, onBack, onKill }: Omit<Props,
         <Box flexDirection="column" gap={1}>
           <Text dimColor>This will terminate the cloud session.</Text>
           <ConfirmSelect
+            risky
             cancelFirst
-            focus="cancel"
-            hideIndexes
             confirmLabel={confirmLabel}
             cancelLabel="Back"
             onConfirm={() => {
@@ -302,9 +301,8 @@ function ReviewSessionDetail({ session, onDone, onBack, onKill }: Omit<Props, 't
             far are discarded.
           </Text>
           <ConfirmSelect
-            hideIndexes
+            risky
             cancelFirst
-            focus="cancel"
             confirmLabel="Stop ultrareview"
             cancelLabel="Back"
             onConfirm={() => {

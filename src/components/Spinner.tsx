@@ -20,7 +20,7 @@ import { formatDuration, formatNumber } from '../utils/format.js';
 import type { Theme } from 'src/utils/theme.js';
 import { activityManager } from '../utils/activityManager.js';
 import { isSpinnerTipsBuiltinEnabled } from '../plugins/builtinPlugins.js';
-import { getSpinnerVerbs } from '../constants/spinnerVerbs.js';
+import { getSpinnerVerbs, resolveSpinnerVerbsWithHooks } from '../constants/spinnerVerbs.js';
 import { MessageResponse } from './MessageResponse.js';
 import { TaskListV2 } from './TaskListV2.js';
 import { useTasksV2 } from '../hooks/useTasksV2.js';
@@ -491,7 +491,19 @@ function SpinnerWithVerbInner({
   );
   // densable Cn `defaultVerb:W.props.word` — HAS rewrite of word.
   // densable Cn `[ct]=g(()=>hN(DTt())??"Working")`, verb `S||ct`.
-  const [fallbackVerb] = useState(() => sample(getSpinnerVerbs()) ?? 'Working');
+  const [fallbackVerb, setFallbackVerb] = useState(() => sample(getSpinnerVerbs()) ?? 'Working');
+  useEffect(() => {
+    let cancelled = false;
+    void resolveSpinnerVerbsWithHooks().then(verbs => {
+      if (cancelled || verbs.length === 0) return;
+      if (!verbs.includes(fallbackVerb)) {
+        setFallbackVerb(sample(verbs) ?? 'Working');
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fallbackVerb]);
   const randomVerb = rewrittenDefaultVerb || leftoverDefaultVerb || fallbackVerb;
 
   // densable pt: current todo activeForm, else subject, whitespace collapsed.

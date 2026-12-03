@@ -9,8 +9,8 @@ import { KeyboardEvent, useInput } from '@anthropic/ink';
 import { useOptionalKeybindingContext } from '../keybindings/KeybindingContext.js';
 import { keystrokesEqual } from '../keybindings/resolver.js';
 import type { ParsedKeystroke } from '../keybindings/types.js';
+import { useOptionalAppState } from '../state/AppState.js';
 import { normalizeFullWidthSpace } from '../utils/stringUtils.js';
-import { getInitialSettings } from '../utils/settings/settings.js';
 import { useVoiceEnabled } from './useVoiceEnabled.js';
 import type { VoiceMode } from './useVoice.js';
 
@@ -151,6 +151,12 @@ const HOLD_THRESHOLD = 5;
 // Number of rapid key events to start showing warmup feedback.
 const WARMUP_THRESHOLD = 2;
 
+// Official 2.1.334 (`chunk-a0wpwaxa.js` `gr = 2000`, `jn = 700`): tap-mode
+// cooldown windows so accidental double-taps right after stopping do not
+// immediately restart recording.
+const TAP_COOLDOWN_MS = 2000;
+const TAP_SHORT_COOLDOWN_MS = 700;
+
 // Match a KeyboardEvent against a ParsedKeystroke. Replaces the legacy
 // matchesKeystroke(input, Key, ...) path which assumed useInput's raw
 // `input` arg — KeyboardEvent.key holds normalized names (e.g. 'space',
@@ -196,7 +202,7 @@ type UseVoiceIntegrationArgs = {
   insertTextRef: React.RefObject<InsertTextHandle | null>;
   mode?: string;
   isActive?: boolean;
-  onAutoSubmit?: (text: string) => boolean | void;
+  onAutoSubmit?: (text: string) => boolean | undefined;
 };
 
 type InterimRange = { start: number; end: number };
@@ -345,9 +351,8 @@ export function useVoiceIntegration({
   const voiceInterimTranscriptRaw = useVoiceState(s => s.voiceInterimTranscript);
   const voiceInterimTranscript = feature('VOICE_MODE') ? voiceInterimTranscriptRaw : '';
 
-  const voiceSettings = (getInitialSettings() as { voice?: { mode?: VoiceMode; autoSubmit?: boolean } }).voice;
-  const voiceMode: VoiceMode = voiceSettings?.mode === 'tap' ? 'tap' : 'hold';
-  const voiceAutoSubmit = voiceSettings?.autoSubmit === true;
+  const voiceMode = useOptionalAppState<VoiceMode>(s => (s.settings.voice?.mode === 'tap' ? 'tap' : 'hold'), 'hold');
+  const voiceAutoSubmit = useOptionalAppState(s => s.settings.voice?.autoSubmit === true, false);
 
   // Set the voice anchor for focus mode (where recording starts via terminal
   // focus, not key hold). Key-hold sets the anchor in stripTrailing.
@@ -552,27 +557,52 @@ export function useVoiceIntegration({
  * Known broken: modifier+space (NUL → parsed as ctrl+backtick), chords
  * (discrete sequences, no hold). Validation warns on these.
  */
-export function useVoiceKeybindingHandler({
-  voiceHandleKeyEvent,
-  stripTrailing,
-  resetAnchor,
-  noteStrayKey,
-  isActive,
-}: {
+export type VoiceKeybindingHandlerProps = {
   voiceHandleKeyEvent: (fallbackMs?: number) => void;
+  voiceCancelRecording?: () => void;
   stripTrailing: (maxStrip: number, opts?: StripOpts) => number;
   resetAnchor: () => void;
+  canResumeTap?: () => boolean;
   noteStrayKey?: (char: string | null) => void;
   isActive: boolean;
-}): { handleKeyDown: (e: KeyboardEvent) => void } {
-  const getVoiceState = useGetVoiceState();
-  const setVoiceState = useSetVoiceState();
-  const keybindingContext = useOptionalKeybindingContext();
-  const isModalOverlayActive = useIsModalOverlayActive();
+  isComposerShown?: boolean;
+  composerTakesTypedKeys?: boolean;
+  getInputValue?: () => string;
+  setInputValueWithCursor?: (value: string, cursor: number) => void;
+};
+
+export function useVoiceKeybindingHandler(props: VoiceKeybindingHandlerProps): {
+  handleKeyDown: (e: KeyboardEvent) => void;
+} {
   const voiceEnabledRaw = useVoiceEnabled();
   const voiceEnabled = feature('VOICE_MODE') ? voiceEnabledRaw : false;
   const voiceStateRaw = useVoiceState(s => s.voiceState);
   const voiceState = feature('VOICE_MODE') ? voiceStateRaw : 'idle';
+  return useVoiceKeybindingHandlerCore(props, voiceEnabled, voiceState);
+}
+
+export function useVoiceKeybindingHandlerCore(
+  {
+    voiceHandleKeyEvent,
+    voiceCancelRecording,
+    stripTrailing,
+    resetAnchor,
+    canResumeTap,
+    noteStrayKey,
+    isActive,
+    isComposerShown = true,
+    composerTakesTypedKeys = true,
+    getInputValue,
+    setInputValueWithCursor,
+  }: VoiceKeybindingHandlerProps,
+  voiceEnabled: boolean,
+  voiceState: 'idle' | 'recording' | 'processing',
+): { handleKeyDown: (e: KeyboardEvent) => void } {
+  const getVoiceState = useGetVoiceState();
+  const setVoiceState = useSetVoiceState();
+  const keybindingContext = useOptionalKeybindingContext();
+  const isModalOverlayActive = useIsModalOverlayActive();
+  const voiceMode = useOptionalAppState<VoiceMode>(s => (s.settings.voice?.mode === 'tap' ? 'tap' : 'hold'), 'hold');
 
   // Find the configured key for voice:pushToTalk from keybinding context.
   // Forward iteration with last-wins (matching the resolver): if a later
@@ -636,11 +666,15 @@ export function useVoiceKeybindingHandler({
   // Used to avoid swallowing keypresses during focus-mode recording.
   const isHoldActiveRef = useRef(false);
   const cancelResetTimerRef = useRef<(() => void) | null>(null);
+  const lastTapEndRef = useRef(-Infinity);
+  const cancelDeferredTapTimerRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     return () => {
       cancelResetTimerRef.current?.();
       cancelResetTimerRef.current = null;
+      cancelDeferredTapTimerRef.current?.();
+      cancelDeferredTapTimerRef.current = null;
     };
   }, []);
 
@@ -661,6 +695,18 @@ export function useVoiceKeybindingHandler({
     }
   }, [voiceState, setVoiceState]);
 
+  const resetWarmup = (): void => {
+    if (rapidCountRef.current === 0) return;
+    cancelResetTimerRef.current?.();
+    cancelResetTimerRef.current = null;
+    rapidCountRef.current = 0;
+    charsInInputRef.current = 0;
+    setVoiceState(prev => {
+      if (!prev.voiceWarmingUp) return prev;
+      return { ...prev, voiceWarmingUp: false };
+    });
+  };
+
   const handleKeyDown = (e: KeyboardEvent): void => {
     if (!voiceEnabled) return;
 
@@ -674,6 +720,25 @@ export function useVoiceKeybindingHandler({
     //     onCancel) has focus; PromptInput is mounted but focus=false.
     if (!isActive || isModalOverlayActive) return;
 
+    const prevLastTapEnd = lastTapEndRef.current;
+    lastTapEndRef.current = -Infinity;
+    const hadDeferredTap = cancelDeferredTapTimerRef.current !== null;
+    cancelDeferredTapTimerRef.current?.();
+    cancelDeferredTapTimerRef.current = null;
+
+    // Official 2.1.334 (`chunk-a0wpwaxa.js` `z3t`): Escape or Ctrl+C cancels
+    // active recording (or processing while composer is visible).
+    const isCancelKey = e.key === 'escape' || (e.key === 'c' && e.ctrl && !e.shift);
+    const currentVoiceState = getVoiceState().voiceState;
+    if (isCancelKey && (currentVoiceState === 'recording' || (currentVoiceState === 'processing' && isComposerShown))) {
+      e.stopImmediatePropagation();
+      voiceCancelRecording?.();
+      resetAnchor();
+      return;
+    }
+
+    if (bareChar !== null && !composerTakesTypedKeys) return;
+
     // null means the user overrode the default (null-unbind/reassign) —
     // hold-to-talk is disabled via binding. To toggle the feature
     // itself, use /voice.
@@ -683,21 +748,96 @@ export function useVoiceKeybindingHandler({
     // batched auto-repeat like "vvv") with a modifier reject so e.g.
     // ctrl+v doesn't trip a "v" binding. Modifier combos go through
     // matchesKeyboardEvent (one event per repeat, no batching).
-    let repeatCount: number;
+    let repeatCount: number | null;
     if (bareChar !== null) {
-      if (e.ctrl || e.meta || e.shift) return;
-      // When bound to space, also accept U+3000 (full-width space) —
-      // CJK IMEs emit it for the same physical key.
-      const normalized = bareChar === ' ' ? normalizeFullWidthSpace(e.key) : e.key;
-      // Fast-path: normal typing (any char that isn't the bound one)
-      // bails here without allocating. The repeat() check only matters
-      // for batched auto-repeat (input.length > 1) which is rare.
-      if (normalized[0] !== bareChar) return;
-      if (normalized.length > 1 && normalized !== bareChar.repeat(normalized.length)) return;
-      repeatCount = normalized.length;
+      if (e.ctrl || e.meta || e.shift) {
+        repeatCount = null;
+      } else {
+        // When bound to space, also accept U+3000 (full-width space) —
+        // CJK IMEs emit it for the same physical key.
+        const normalized = bareChar === ' ' ? normalizeFullWidthSpace(e.key) : e.key;
+        repeatCount =
+          normalized[0] === bareChar && (normalized.length === 1 || normalized === bareChar.repeat(normalized.length))
+            ? normalized.length
+            : null;
+      }
     } else {
-      if (!matchesKeyboardEvent(e, voiceKeystroke)) return;
-      repeatCount = 1;
+      repeatCount = matchesKeyboardEvent(e, voiceKeystroke) ? 1 : null;
+    }
+
+    if (repeatCount === null) {
+      resetWarmup();
+      // Official 2.1.334 (`chunk-a0wpwaxa.js` `z3t`): in tap mode after kept
+      // unsent text (`canResumeTap()`), typing a printable key right after Space
+      // cancels the tap recording and inserts `bareChar + key` into the input.
+      if (
+        voiceMode === 'tap' &&
+        bareChar !== null &&
+        (currentVoiceState === 'recording' || hadDeferredTap) &&
+        e.key.length === 1 &&
+        !e.ctrl &&
+        !e.meta &&
+        canResumeTap?.()
+      ) {
+        e.stopImmediatePropagation();
+        voiceCancelRecording?.();
+        const nextVal = (getInputValue?.() ?? '') + bareChar + e.key;
+        setInputValueWithCursor?.(nextVal, nextVal.length);
+      }
+      return;
+    }
+
+    // ── Tap-to-toggle mode (Official 2.1.334 `z3t` `me === "tap"`) ──
+    if (voiceMode === 'tap') {
+      const stateNow = getVoiceState().voiceState;
+      const isFirstTap = rapidCountRef.current === 0;
+      const canStart = (): boolean => (getInputValue ? getInputValue() === '' : true) || canResumeTap?.() === true;
+      if (stateNow === 'idle' && isFirstTap && (!isComposerShown || !canStart())) {
+        return;
+      }
+      if (stateNow === 'processing' && bareChar !== null && isFirstTap) {
+        noteStrayKey?.(bareChar);
+      } else {
+        e.stopImmediatePropagation();
+      }
+      rapidCountRef.current += repeatCount;
+      const startTap = (): void => {
+        stripTrailing(0, { anchor: true });
+        voiceHandleKeyEvent();
+        if (getVoiceState().voiceState === 'idle') {
+          resetAnchor();
+        }
+      };
+      cancelResetTimerRef.current?.();
+      const tapResetTimer = setTimeout(() => {
+        cancelResetTimerRef.current = null;
+        resetWarmup();
+      }, RAPID_KEY_GAP_MS);
+      cancelResetTimerRef.current = () => clearTimeout(tapResetTimer);
+      const isStarting = stateNow === 'idle' && isFirstTap;
+      lastTapEndRef.current = isStarting ? prevLastTapEnd : Date.now();
+      if (stateNow === 'recording') {
+        if (bareChar !== null) {
+          stripTrailing(repeatCount, { char: bareChar, floor: 0 });
+        }
+        if (isFirstTap) {
+          voiceHandleKeyEvent();
+        }
+      } else if (isStarting) {
+        const gapSinceLastTap = Date.now() - prevLastTapEnd;
+        if (gapSinceLastTap >= TAP_COOLDOWN_MS) {
+          startTap();
+        } else if (repeatCount === 1) {
+          const deferredTimer = setTimeout(() => {
+            cancelDeferredTapTimerRef.current = null;
+            if (gapSinceLastTap >= TAP_SHORT_COOLDOWN_MS && canStart()) {
+              startTap();
+            }
+          }, RAPID_KEY_GAP_MS);
+          cancelDeferredTapTimerRef.current = () => clearTimeout(deferredTimer);
+        }
+      }
+      return;
     }
 
     // Guard: only swallow keypresses when recording was triggered by
@@ -707,7 +847,6 @@ export function useVoiceKeybindingHandler({
     // from the store so that if voiceHandleKeyEvent() fails to transition
     // state (module not loaded, stream unavailable) we don't permanently
     // swallow keypresses.
-    const currentVoiceState = getVoiceState().voiceState;
     if (isHoldActiveRef.current && currentVoiceState !== 'idle') {
       // Already recording — swallow continued keypresses and forward
       // to voice for release detection. For bare chars, defensively
@@ -828,13 +967,7 @@ export function useVoiceKeybindingHandler({
 // TODO(onKeyDown-migration): temporary shim so existing JSX callers
 // (<VoiceKeybindingHandler .../>) keep compiling. Remove once REPL.tsx
 // wires handleKeyDown directly.
-export function VoiceKeybindingHandler(props: {
-  voiceHandleKeyEvent: (fallbackMs?: number) => void;
-  stripTrailing: (maxStrip: number, opts?: StripOpts) => number;
-  resetAnchor: () => void;
-  noteStrayKey?: (char: string | null) => void;
-  isActive: boolean;
-}): null {
+export function VoiceKeybindingHandler(props: VoiceKeybindingHandlerProps): null {
   useVoiceKeybindingHandler(props);
   return null;
 }

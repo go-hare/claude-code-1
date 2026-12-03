@@ -1,4 +1,5 @@
 import { spawn } from 'child_process'
+import { structuredPatch } from 'diff'
 import { constants as fsConstants, type FSWatcher, watch as fsWatch } from 'fs'
 import {
   copyFile,
@@ -13,10 +14,14 @@ import {
   writeFile,
 } from 'fs/promises'
 import { tmpdir } from 'os'
-import { dirname, join, sep } from 'path'
+import { dirname, isAbsolute, join, relative, sep } from 'path'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { isEnvDefinedFalsy, isEnvTruthy } from 'src/utils/envUtils.js'
 import { logForDebugging } from 'src/utils/debug.js'
+import {
+  type FileState,
+  isFullEnoughFileRead,
+} from 'src/utils/fileStateCache.js'
 import { getPlatform } from 'src/utils/platform.js'
 import { parseForSecurityFromAst } from 'src/utils/bash/ast.js'
 import { getParserModule } from 'src/utils/bash/bashParser.js'
@@ -50,6 +55,10 @@ export const BASH_EDIT_DIFF_MAX_HARD_FAILURES = 2
 export const BASH_EDIT_DIFF_MAX_SLOW_FAILURES = 8
 /** Official 2.1.333 #275 (`Yrr`): delay before re-checking a removed-and-recreated dir on Linux. */
 export const BASH_EDIT_DIFF_RECREATED_DIR_RECHECK_MS = 5
+/** Official 2.1.334 (`E3t` in `chunk-gd6s5pqh.js @6129877`): max observed paths before falling back to git diff-tree. */
+export const BASH_EDIT_DIFF_MAX_OBSERVED_PATHS = 1000
+/** Total byte budget across observed file reads in a single watch-driven diff (gold `C3t`). */
+const BASH_EDIT_DIFF_TOTAL_OBSERVED_BYTES = 2 * 1024 * 1024
 
 const GIT_STATE_SWITCH_SUBCOMMANDS = [
   'checkout',
@@ -666,10 +675,14 @@ export async function takeBashEditDiffSnapshot(
         repoRoot,
         realRoot,
         changedPath => {
+          if (tracked.size >= BASH_EDIT_DIFF_MAX_OBSERVED_PATHS) {
+            if (linuxWatcher) linuxWatcher.overflow = true
+            return
+          }
           tracked.add(changedPath)
         },
       )
-      linuxWatcher.attachWatch(repoRoot)
+      await attachLinuxDirWatchTree(linuxWatcher, repoRoot)
     }
     return {
       repoRoot,
@@ -835,23 +848,404 @@ export function _resetPrewarmedBashEditDiffSnapshotsForTesting(): void {
   snapshots.clear()
 }
 
+export type ReadFileStateLike = {
+  get(key: string): RecordedReadFileEntry | FileState | undefined
+}
+
+function runGitBuffer(
+  args: string[],
+  opts: {
+    cwd: string
+    env?: NodeJS.ProcessEnv
+    timeout?: number
+    input?: string
+    signal?: AbortSignal
+  },
+): Promise<{ stdout: Buffer; code: number; timedOut: boolean }> {
+  return new Promise(resolve => {
+    if (opts.signal?.aborted) {
+      resolve({ stdout: Buffer.alloc(0), code: 1, timedOut: false })
+      return
+    }
+    const child = spawn('git', args, {
+      cwd: opts.cwd,
+      env: { ...process.env, ...opts.env, GIT_OPTIONAL_LOCKS: '1' },
+      stdio: [opts.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'ignore'],
+    })
+    if (opts.input !== undefined && child.stdin) {
+      child.stdin.end(opts.input)
+    }
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    let timedOut = false
+    child.stdout?.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length
+      if (totalBytes > BASH_EDIT_DIFF_TOTAL_OBSERVED_BYTES * 4) {
+        child.kill('SIGKILL')
+        return
+      }
+      chunks.push(chunk)
+    })
+    const onAbort = () => {
+      child.kill('SIGKILL')
+    }
+    opts.signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => {
+      timedOut = true
+      child.kill('SIGKILL')
+    }, opts.timeout ?? BASH_EDIT_DIFF_LONG_TIMEOUT_MS)
+    const finish = (code: number) => {
+      clearTimeout(timer)
+      opts.signal?.removeEventListener('abort', onAbort)
+      resolve({ stdout: Buffer.concat(chunks), code, timedOut })
+    }
+    child.on('close', code => {
+      finish(code ?? 1)
+    })
+    child.on('error', () => {
+      finish(1)
+    })
+  })
+}
+
 /**
- * densable S5t + Official 2.1.327 #418 — diff-tree -r --raw -p between
- * snapshot tree and current tree.
- * Binary files (no text hunks, non-empty), too-large files (failing hunksFit),
- * and files past MAX_DIFF_FILES are omitted from `files`, counted in
- * `moreFiles`, and named in `changedFiles` (up to MAX_CHANGED_FILES).
+ * Official 2.1.334 `E9i` (`cat-file --batch`): fetch pre-command blobs from
+ * the snapshot tree for paths that were not served from `readFileState`
+ * (including ALL symlinks, since symlinks must compare link targets).
+ */
+async function catFileBatchFromPrivateGit(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv,
+  tree: string,
+  relPaths: readonly string[],
+  signal?: AbortSignal,
+): Promise<Map<string, Buffer | null> | null> {
+  const out = new Map<string, Buffer | null>()
+  if (relPaths.length === 0) return out
+  const input = `${relPaths.map(p => `${tree}:${p}`).join('\n')}\n`
+  const { stdout, code } = await runGitBuffer(['cat-file', '--batch'], {
+    cwd: repoRoot,
+    env,
+    input,
+    timeout: BASH_EDIT_DIFF_LONG_TIMEOUT_MS,
+    signal,
+  })
+  if (code !== 0) return null
+  let offset = 0
+  for (const relPath of relPaths) {
+    const nl = stdout.indexOf(10, offset)
+    if (nl === -1) return null
+    const header = stdout.subarray(offset, nl).toString('utf8')
+    offset = nl + 1
+    if (header.endsWith(' missing')) {
+      out.set(relPath, null)
+      continue
+    }
+    const parts = header.split(' ')
+    const size = Number(parts.at(-1))
+    const kind = parts.at(-2)
+    if (
+      !Number.isInteger(size) ||
+      size < 0 ||
+      offset + size + 1 > stdout.length
+    ) {
+      return null
+    }
+    out.set(
+      relPath,
+      kind === 'blob'
+        ? Buffer.from(stdout.subarray(offset, offset + size))
+        : null,
+    )
+    offset += size + 1
+  }
+  return out
+}
+
+async function checkIgnoredNewPaths(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv,
+  relPaths: readonly string[],
+  signal?: AbortSignal,
+): Promise<Set<string> | null> {
+  const safePaths = relPaths.filter(p => !p.startsWith(':'))
+  if (safePaths.length === 0) return new Set()
+  const { stdout, code } = await runGit(
+    ['check-ignore', '-z', '--stdin', '--no-index'],
+    {
+      cwd: repoRoot,
+      env,
+      input: `${safePaths.join('\0')}\0`,
+      timeout: BASH_EDIT_DIFF_LONG_TIMEOUT_MS,
+      signal,
+    },
+  )
+  if (code !== 0 && code !== 1) return null
+  return new Set(stdout.split('\0').filter(Boolean))
+}
+
+function isBinaryBuffer(buf: Buffer | null): boolean {
+  return buf !== null && buf.includes(0)
+}
+
+function buildDiffHunksFromStrings(
+  relPath: string,
+  beforeStr: string,
+  afterStr: string,
+): BashEditDiffHunk[] {
+  const patch = structuredPatch(relPath, relPath, beforeStr, afterStr, '', '', {
+    context: 3,
+  })
+  return patch.hunks.map(h => ({
+    oldStart: h.oldStart,
+    oldLines: h.oldLines,
+    newStart: h.newStart,
+    newLines: h.newLines,
+    lines: h.lines.filter(line => line !== ''),
+  }))
+}
+
+/**
+ * Official 2.1.334 `Isr` + `E9i`: compute diffs directly from watch-observed
+ * paths + `resolveRecordedBeforeContent(...)`, falling back to git `cat-file`
+ * only for `needsGitLookup` paths (including symlinks) and returning `null`
+ * to trigger a full git `diff-tree` fallback on overflow / watcher failure /
+ * directory-delete ambiguity.
+ */
+async function tryComputeDirectObservedDiff(
+  snapshot: BashEditDiffSnapshot,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+  readFileState?: ReadFileStateLike,
+): Promise<BashEditDiff | null> {
+  const { repoRoot, tree, commandStartedAt, linuxWatcher, observedPaths } =
+    snapshot
+  if (observedPaths === undefined) return null
+  if (
+    linuxWatcher?.failed ||
+    linuxWatcher?.overflow ||
+    observedPaths.size > BASH_EDIT_DIFF_MAX_OBSERVED_PATHS
+  ) {
+    return null
+  }
+  const realRepoRoot = await realpath(repoRoot).catch(() => repoRoot)
+  const relSet = new Set<string>()
+  for (const rawPath of observedPaths) {
+    if (rawPath.endsWith(sep) || rawPath.endsWith('/')) {
+      // Directory removal/recreation marker: fall back to git diff-tree so we
+      // do not miss deleted files beneath the directory.
+      return null
+    }
+    let rel: string
+    if (isAbsolute(rawPath)) {
+      const fromRepo = relative(repoRoot, rawPath).split(sep).join('/')
+      if (
+        fromRepo &&
+        fromRepo !== '.' &&
+        !fromRepo.startsWith('../') &&
+        fromRepo !== '..'
+      ) {
+        rel = fromRepo
+      } else {
+        const fromReal = relative(realRepoRoot, rawPath).split(sep).join('/')
+        if (
+          fromReal &&
+          fromReal !== '.' &&
+          !fromReal.startsWith('../') &&
+          fromReal !== '..'
+        ) {
+          rel = fromReal
+        } else {
+          // Handle symlinked ancestor paths (e.g. macOS `/var/folders` -> `/private/var/folders`).
+          const realParent = await realpath(dirname(rawPath)).catch(() => null)
+          if (realParent === null) continue
+          const base = rawPath
+            .slice(dirname(rawPath).length)
+            .replace(/^[\\/]+/, '')
+          rel = relative(realRepoRoot, join(realParent, base))
+            .split(sep)
+            .join('/')
+        }
+      }
+    } else {
+      rel = rawPath.split(sep).join('/')
+    }
+    if (
+      !rel ||
+      rel === '.' ||
+      rel === '..' ||
+      rel.startsWith('../') ||
+      rel === '.git' ||
+      rel.startsWith('.git/')
+    ) {
+      continue
+    }
+    relSet.add(rel)
+    if (relSet.size > BASH_EDIT_DIFF_MAX_OBSERVED_PATHS) {
+      return null
+    }
+  }
+  if (relSet.size === 0) {
+    return { files: [], moreFiles: 0 }
+  }
+
+  const after = new Map<string, Buffer | null>()
+  const symlinkPaths = new Set<string>()
+  const omittedTooLarge: string[] = []
+  let totalReadBytes = 0
+
+  for (const rel of relSet) {
+    const budget = Math.min(
+      MAX_HUNK_CHARS,
+      Math.max(0, BASH_EDIT_DIFF_TOTAL_OBSERVED_BYTES - totalReadBytes),
+    )
+    const obs = await readObservedFileOrLink(join(repoRoot, rel), budget)
+    if (obs === 'missing') {
+      after.set(rel, null)
+    } else if (obs === 'too-large' || obs === 'unreadable') {
+      omittedTooLarge.push(rel)
+    } else if (obs === 'not-a-file') {
+    } else if (Buffer.isBuffer(obs)) {
+      totalReadBytes += obs.length
+      after.set(rel, obs)
+    } else {
+      symlinkPaths.add(rel)
+      after.set(rel, obs.link)
+    }
+  }
+
+  const { before, fromHost, needsGitLookup } = resolveRecordedBeforeContent({
+    repoRoot,
+    paths: after.keys(),
+    symlinkPaths,
+    readFileState,
+    commandStartedAt: commandStartedAt ?? Date.now(),
+  })
+
+  if (needsGitLookup.length > 0) {
+    const fetched = await catFileBatchFromPrivateGit(
+      repoRoot,
+      env,
+      tree,
+      needsGitLookup,
+      signal,
+    )
+    if (fetched === null) return null
+    for (const [rel, blob] of fetched) {
+      before.set(rel, blob)
+    }
+  }
+
+  const newlyCreatedCandidates = [
+    ...[...after.entries()]
+      .filter(
+        ([rel, cur]) => cur !== null && (before.get(rel) ?? null) === null,
+      )
+      .map(([rel]) => rel),
+    ...omittedTooLarge,
+  ]
+  const ignoredSet =
+    newlyCreatedCandidates.length > 0
+      ? await checkIgnoredNewPaths(
+          repoRoot,
+          env,
+          newlyCreatedCandidates,
+          signal,
+        )
+      : new Set<string>()
+  if (ignoredSet === null) return null
+
+  const files: BashEditDiffFile[] = []
+  const changedRelPaths: string[] = []
+  const keptTooLarge = omittedTooLarge.filter(rel => !ignoredSet.has(rel))
+
+  for (const [rel, afterRaw] of after) {
+    if (ignoredSet.has(rel)) continue
+    const beforeBuf = before.get(rel) ?? null
+    if (beforeBuf === null && afterRaw === null) continue
+    const afterBuf =
+      afterRaw !== null && fromHost.has(rel) && !isBinaryBuffer(afterRaw)
+        ? Buffer.from(
+            afterRaw.toString('utf8').replaceAll('\r\n', '\n'),
+            'utf8',
+          )
+        : afterRaw
+    if (beforeBuf !== null && afterBuf !== null && beforeBuf.equals(afterBuf)) {
+      continue
+    }
+    changedRelPaths.push(rel)
+    if (
+      files.length >= MAX_DIFF_FILES ||
+      isBinaryBuffer(beforeBuf) ||
+      isBinaryBuffer(afterBuf)
+    ) {
+      continue
+    }
+    const beforeStr = beforeBuf?.toString('utf8') ?? ''
+    const afterStr = afterBuf?.toString('utf8') ?? ''
+    if (beforeStr === '' && afterStr === '') {
+      files.push({
+        filePath: join(repoRoot, rel),
+        hunks: [],
+        ...(beforeBuf === null ? { created: true } : { deleted: true }),
+      })
+      continue
+    }
+    const hunks = buildDiffHunksFromStrings(rel, beforeStr, afterStr)
+    if (!hunksFit(hunks)) continue
+    files.push({
+      filePath: join(repoRoot, rel),
+      hunks,
+      ...(beforeBuf === null ? { created: true } : {}),
+      ...(afterBuf === null ? { deleted: true } : {}),
+    })
+  }
+
+  const totalChanged = changedRelPaths.length + keptTooLarge.length
+  if (totalChanged === 0) {
+    return { files: [], moreFiles: 0 }
+  }
+  const changedFiles = [...changedRelPaths, ...keptTooLarge]
+    .slice(0, MAX_CHANGED_FILES)
+    .map(rel => join(repoRoot, rel))
+  return {
+    files,
+    moreFiles: Math.max(0, totalChanged - files.length),
+    changedFiles,
+    ...(keptTooLarge.length > 0 ? { unavailable: true } : {}),
+  }
+}
+
+/**
+ * densable S5t + Official 2.1.327 #418 + Official 2.1.334 #24/#275/#301:
+ * When watch data is complete (e.g. Linux recursive watcher without overflow),
+ * compute diffs directly via `observedPaths` + `resolveRecordedBeforeContent`
+ * (falling back to git `cat-file` only for `needsGitLookup`, including all
+ * symlinks). Otherwise fall back to private-index `diff-tree -r --raw -p`.
  */
 export async function diffBashEditDiffSnapshot(
   snapshot: BashEditDiffSnapshot,
   signal?: AbortSignal,
   opts?: {
-    readFileState?: ReadonlyMap<string, RecordedReadFileEntry>
+    readFileState?: ReadFileStateLike
   },
 ): Promise<BashEditDiff> {
   const { repoRoot, gitDirectory, tree, commandStartedAt } = snapshot
   const env = { GIT_DIR: gitDirectory, GIT_WORK_TREE: repoRoot }
   try {
+    const directWatchDiff = await tryComputeDirectObservedDiff(
+      snapshot,
+      env,
+      signal,
+      opts?.readFileState,
+    )
+    if (directWatchDiff !== null) {
+      if (!directWatchDiff.unavailable) {
+        recordBashEditDiffQuickSuccess(repoRoot)
+      }
+      return directWatchDiff
+    }
+
     const nextTree = await syncPrivateIndexAndWriteTree(repoRoot, env, signal)
     if (!nextTree) {
       return { files: [], moreFiles: 0, unavailable: true }
@@ -893,11 +1287,15 @@ export async function diffBashEditDiffSnapshot(
         emptyByPath.add(path)
       }
     }
+    const hunkMap = parseDiffTreeHunks(stdout)
     // Official 2.1.332 #24: inspect changed paths without following symlinks so
-    // any symlink paths are tracked separately and never resolve against
-    // dereferenced `readFileState` target contents.
+    // any symlink paths compare link targets (via git diff-tree) and NEVER
+    // resolve against dereferenced `readFileState` target contents, while
+    // regular files with a pre-command `readFileState` baseline can directly
+    // compute hunks from `before` vs current disk bytes.
     if (status.size > 0 && opts?.readFileState) {
       const symlinkPaths = new Set<string>()
+      const observedAfter = new Map<string, Buffer>()
       for (const rel of status.keys()) {
         const obs = await readObservedFileOrLink(
           join(repoRoot, rel),
@@ -905,17 +1303,41 @@ export async function diffBashEditDiffSnapshot(
         )
         if (typeof obs === 'object' && obs !== null && 'link' in obs) {
           symlinkPaths.add(rel)
+        } else if (Buffer.isBuffer(obs)) {
+          observedAfter.set(rel, obs)
         }
       }
-      resolveRecordedBeforeContent({
+      const { before, fromHost } = resolveRecordedBeforeContent({
         repoRoot,
         paths: status.keys(),
         symlinkPaths,
         readFileState: opts.readFileState,
         commandStartedAt: commandStartedAt ?? Date.now(),
       })
+      for (const rel of fromHost) {
+        if (symlinkPaths.has(rel)) continue
+        const beforeBuf = before.get(rel)
+        const afterBuf = observedAfter.get(rel)
+        if (
+          beforeBuf &&
+          afterBuf &&
+          !isBinaryBuffer(beforeBuf) &&
+          !isBinaryBuffer(afterBuf)
+        ) {
+          const normalizedAfter = afterBuf
+            .toString('utf8')
+            .replaceAll('\r\n', '\n')
+          const directHunks = buildDiffHunksFromStrings(
+            rel,
+            beforeBuf.toString('utf8'),
+            normalizedAfter,
+          )
+          if (directHunks.length > 0 && hunksFit(directHunks)) {
+            hunkMap.set(rel, directHunks)
+          }
+        }
+      }
     }
-    const hunkMap = parseDiffTreeHunks(stdout)
     const files: BashEditDiffFile[] = []
     for (const rel of emptyByPath) {
       if (files.length >= MAX_DIFF_FILES) break
@@ -1089,11 +1511,23 @@ export type RecordedReadFileEntry = {
  * target content from a prior Read through the symlink); fall back to
  * `lastSeen` or git `cat-file` (`missingFromCache`).
  */
+function isEntryFullReadForBashEditDiff(
+  entry: RecordedReadFileEntry | FileState,
+): boolean {
+  if ('isFullFile' in entry && entry.isFullFile !== undefined) {
+    return entry.isFullFile
+  }
+  if ('offset' in entry || 'limit' in entry || 'isPartialView' in entry) {
+    return isFullEnoughFileRead(entry as FileState)
+  }
+  return true
+}
+
 export function resolveRecordedBeforeContent(params: {
   repoRoot: string
   paths: Iterable<string>
   symlinkPaths: ReadonlySet<string>
-  readFileState?: ReadonlyMap<string, RecordedReadFileEntry>
+  readFileState?: ReadFileStateLike
   lastSeen?: ReadonlyMap<string, { content: Buffer | null; at: number }>
   basePaths?: ReadonlySet<string> | null
   commandStartedAt: number
@@ -1113,7 +1547,7 @@ export function resolveRecordedBeforeContent(params: {
     if (
       readEntry &&
       readEntry.content !== '' &&
-      readEntry.isFullFile !== false &&
+      isEntryFullReadForBashEditDiff(readEntry) &&
       readEntry.timestamp < params.commandStartedAt &&
       (!prev || readEntry.timestamp > prev.at)
     ) {
@@ -1136,9 +1570,53 @@ export type LinuxDirWatchState = {
   watchers: Map<string, FSWatcher>
   ignored: Set<string>
   failed: boolean
+  overflow?: boolean
   maxWatches: number
   onChangedPath: (changedPath: string) => void
   attachWatch: (dirPath: string) => boolean
+}
+
+/**
+ * Official 2.1.334 (`Asr`/`Psr`/`Isr` in `chunk-gd6s5pqh.js @6129877`):
+ * Recursively attach `linuxWatcher` across non-ignored subdirectories beneath
+ * `startDir` (skipping `.git` and symlinks), marking `state.failed = true` if
+ * `state.maxWatches` is exceeded or `attachWatch` fails.
+ */
+export async function attachLinuxDirWatchTree(
+  state: LinuxDirWatchState,
+  startDir: string,
+): Promise<void> {
+  const queue: string[] = [startDir]
+  while (queue.length > 0) {
+    if (state.failed) return
+    const dir = queue.shift()!
+    if (state.ignored.has(dir) || state.watchers.has(dir)) continue
+    if (state.watchers.size >= state.maxWatches || !state.attachWatch(dir)) {
+      state.failed = true
+      return
+    }
+    let entries: Array<{
+      name: string | Buffer
+      isDirectory: () => boolean
+      isSymbolicLink: () => boolean
+    }>
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (state.failed) return
+      const name = String(entry.name)
+      if (name === '.git' || entry.isSymbolicLink() || !entry.isDirectory()) {
+        continue
+      }
+      const childPath = join(dir, name)
+      if (!state.ignored.has(childPath)) {
+        queue.push(childPath)
+      }
+    }
+  }
 }
 
 function closeWatchersUnder(

@@ -245,20 +245,16 @@ describe('Wave 4A Mods / FunctionHooks / Plugins / Skills alignment', () => {
     )
   })
 
-  test('#449 plugin-authoring SKILL.md gates terminal commands on terminal presence and mentions sharing only when asked', async () => {
+  test('#449 plugin-authoring SKILL.md gates terminal commands and mentions sharing only when asked (updated in 2.1.334)', async () => {
     const skillPath = join(
       process.cwd(),
       'src/skills/bundled/plugin-authoring/SKILL.md',
     )
     const content = await readFile(skillPath, 'utf8')
-    expect(content).toContain('Where this session has a terminal')
-    expect(content).toContain(
-      'Where this session has no terminal, there is no command to run',
-    )
-    expect(content).toContain('SHARING IT.')
-    expect(content).toContain(
-      'Until then, sharing goes unmentioned unless the person raises it.',
-    )
+    expect(content).toContain('claude plugin validate <mod folder>')
+    expect(content).toContain('claude plugin test <mod folder>')
+    expect(content).toContain('Sharing a mod')
+    expect(content).toContain('done when the person asks')
   })
 
   test('#352 pluginValidateHandler prints README install advice without changing exit code under --strict', async () => {

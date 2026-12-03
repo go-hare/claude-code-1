@@ -20,6 +20,7 @@ import {
   getPluginToolRegistrar,
 } from '../pluginToolLoopbackRegistrar.js'
 import {
+  forgetPluginRegisteredTools,
   getPluginRegisteredTool,
   getPluginToolServerKey,
   isPendingPluginToolServerRemoval,
@@ -140,9 +141,80 @@ function buildCachedBlocks(
   }))
 }
 
+const MODEL_COMPLETE_THINKING_MIN_BUDGET = 1024
+const MODEL_COMPLETE_THINKING_DEFAULT_MAX_TOKENS = 16384
+
+/**
+ * Official 2.1.334 (`jhi` in chunk-gd6s5pqh.js, #188): guard `thinking: true`
+ * on `$.model.complete` / `$.model.stream` against session/org/model/budget
+ * constraints. Requires `maxTokens >= 2048` (`Math.floor(maxTokens / 2) >= 1024`),
+ * model thinking support, and session/org thinking not disabled.
+ */
+export async function resolveModelCompleteThinkingBudget(
+  model: string,
+  requestedMaxTokens: number,
+): Promise<number | undefined> {
+  try {
+    const halfBudget = Math.floor(requestedMaxTokens / 2)
+    if (halfBudget < MODEL_COMPLETE_THINKING_MIN_BUDGET) {
+      return undefined
+    }
+    const { isThinkingDisabled } = await import(
+      '../../residualFinalEnvGates.js'
+    )
+    if (isThinkingDisabled()) {
+      return undefined
+    }
+    const { modelSupportsThinking } = await import('../../thinking.js')
+    if (!modelSupportsThinking(model)) {
+      return undefined
+    }
+    const appState = fhState().functionHooksAppStateReader?.()
+    if (appState?.thinkingEnabled === false) {
+      return undefined
+    }
+    try {
+      const { getInitialSettings } = await import('../../settings/settings.js')
+      const settings = getInitialSettings() as
+        | { alwaysThinkingEnabled?: boolean; maxThinkingTokens?: number }
+        | undefined
+      if (settings?.alwaysThinkingEnabled === false) {
+        return undefined
+      }
+      const envBudget = process.env.MAX_THINKING_TOKENS
+        ? Number.parseInt(process.env.MAX_THINKING_TOKENS, 10)
+        : undefined
+      const capBudget =
+        typeof envBudget === 'number' &&
+        Number.isFinite(envBudget) &&
+        envBudget > 0
+          ? envBudget
+          : typeof settings?.maxThinkingTokens === 'number' &&
+              settings.maxThinkingTokens > 0
+            ? settings.maxThinkingTokens
+            : undefined
+      if (
+        capBudget !== undefined &&
+        capBudget < MODEL_COMPLETE_THINKING_MIN_BUDGET
+      ) {
+        return undefined
+      }
+      return Math.max(
+        MODEL_COMPLETE_THINKING_MIN_BUDGET,
+        Math.min(halfBudget, capBudget ?? halfBudget),
+      )
+    } catch {
+      return Math.max(MODEL_COMPLETE_THINKING_MIN_BUDGET, halfBudget)
+    }
+  } catch {
+    return undefined
+  }
+}
+
 export async function runModelComplete(
   input: Record<string, unknown>,
   plugin?: string,
+  opts?: { signal?: AbortSignal; onText?: (chunk: string) => void },
 ): Promise<unknown> {
   const inputError = validateModelCompleteInput({
     model: input.model,
@@ -216,22 +288,45 @@ export async function runModelComplete(
       `${prefix}$.model.complete: maxTokens ${maxTokens} is past what ${model} can produce in one reply (${upperLimit})`,
     )
   }
+  // Official 2.1.334 (`XMo` / `jhi`, #188): when `thinking: true`, default maxTokens
+  // ceiling is min(16384, upperLimit) and thinking budget is gated by session/org/model/
+  // maxTokens >= 2048 checks.
+  const thinkingCandidateMaxTokens =
+    typeof maxTokens === 'number'
+      ? maxTokens
+      : Math.min(MODEL_COMPLETE_THINKING_DEFAULT_MAX_TOKENS, upperLimit)
+  const thinkingBudget =
+    thinkingParam === true
+      ? await resolveModelCompleteThinkingBudget(
+          model,
+          thinkingCandidateMaxTokens,
+        )
+      : undefined
   // densable BEe: let[ve,Ee]=Cae(ge); xe=Math.min((s??y9n)+Ee,_e)
   // Past-throw above compares raw maxTokens to upperLimit BEFORE adding Ee.
-  const { thinkingOverride, maxOutputTokens: maxOutputTokensOverride } =
+  const { thinkingOverride, maxOutputTokens: baseMaxOutputTokens } =
     modelCompleteTokenBudget(
       model,
-      typeof maxTokens === 'number' ? maxTokens : undefined,
+      thinkingBudget !== undefined
+        ? thinkingCandidateMaxTokens
+        : typeof maxTokens === 'number'
+          ? maxTokens
+          : undefined,
       upperLimit,
     )
+  const maxOutputTokensOverride =
+    thinkingBudget !== undefined
+      ? Math.min(thinkingCandidateMaxTokens, upperLimit)
+      : baseMaxOutputTokens
   // densable BEe: j = h === undefined ? undefined : Math.min(h, Sg)
   const cappedTimeoutMs =
     typeof timeoutMs === 'number'
       ? Math.min(timeoutMs, MODEL_COMPLETE_TIMEOUT_CAP_MS)
       : undefined
-  const { queryModelWithoutStreaming } = await import(
+  const { queryModelWithoutStreaming, queryModelWithStreaming } = await import(
     '../../../services/api/claude.js'
   )
+  const { modelSupportsStructuredOutputs } = await import('../../betas.js')
   const { createUserMessage, extractTextContent } = await import(
     '../../messages.js'
   )
@@ -239,45 +334,53 @@ export async function runModelComplete(
   const { createAbortController } = await import('../../abortController.js')
   const { getEmptyToolPermissionContext } = await import('../../../Tool.js')
   const systemStr = typeof input.system === 'string' ? input.system : ''
-  const schemaInstruction =
-    schemaParam !== undefined
-      ? `Respond with valid JSON matching this JSON Schema:\n${JSON.stringify(schemaParam)}`
-      : ''
-  const combinedSystemStr =
-    systemStr !== '' && schemaInstruction !== ''
-      ? `${systemStr}\n\n${schemaInstruction}`
-      : systemStr || schemaInstruction
-  const systemBlocksBuilt = buildCachedBlocks(combinedSystemStr, systemBlocks)
+  const systemBlocksBuilt = buildCachedBlocks(systemStr, systemBlocks)
   const system = Array.isArray(systemBlocksBuilt)
     ? asSystemPrompt(systemBlocksBuilt.map(b => b.text))
-    : combinedSystemStr !== ''
-      ? asSystemPrompt([combinedSystemStr])
+    : systemStr !== ''
+      ? asSystemPrompt([systemStr])
       : asSystemPrompt([])
   const userContent = buildCachedBlocks(prompt, promptBlocks)
   const controller = createAbortController()
+  const onExternalAbort = () => controller.abort(opts?.signal?.reason)
+  if (opts?.signal?.aborted) {
+    controller.abort(opts.signal.reason)
+  } else if (opts?.signal) {
+    opts.signal.addEventListener('abort', onExternalAbort, { once: true })
+  }
   const started = Date.now()
-  // Official 2.1.333 (#188): explicit `thinking: boolean` overrides default
-  // thinking config (`true` -> adaptive, `false` -> disabled).
-  const effectiveThinkingOverride =
-    typeof thinkingParam === 'boolean' ? thinkingParam : thinkingOverride
+  // Official 2.1.334 (#188): apply real thinking budget when guarded `thinking: true`
+  // passes; otherwise disable thinking unless model requires adaptive thinking.
   const thinkingConfig =
-    effectiveThinkingOverride === false
-      ? ({ type: 'disabled', mechanical: true } as const)
-      : ({ type: 'adaptive' } as const)
-  const work = queryModelWithoutStreaming({
+    thinkingBudget !== undefined
+      ? ({ type: 'enabled', budgetTokens: thinkingBudget } as const)
+      : thinkingParam === false || thinkingOverride === false
+        ? ({ type: 'disabled', mechanical: true } as const)
+        : ({ type: 'adaptive' } as const)
+  const isSchemaApplied =
+    schemaParam !== undefined && modelSupportsStructuredOutputs(model)
+  const queryParams = {
     messages: [createUserMessage({ content: userContent })],
     systemPrompt: system,
     thinkingConfig,
-    tools: [],
+    tools: [] as [],
     signal: controller.signal,
     options: {
       model,
-      querySource: 'hook_prompt',
+      querySource: 'hook_prompt' as const,
       isNonInteractiveSession: true,
       hasAppendSystemPrompt: false,
-      agents: [],
-      mcpTools: [],
+      agents: [] as [],
+      mcpTools: [] as [],
       maxOutputTokensOverride,
+      ...(schemaParam !== undefined
+        ? {
+            outputFormat: {
+              type: 'json_schema' as const,
+              schema: schemaParam,
+            },
+          }
+        : {}),
       effortValue:
         typeof effort === 'string'
           ? (effort as (typeof EFFORT_LEVELS)[number])
@@ -286,14 +389,52 @@ export async function runModelComplete(
         return getEmptyToolPermissionContext()
       },
     },
-  })
+  }
+  type ModelCompleteMessage = Awaited<
+    ReturnType<typeof queryModelWithoutStreaming>
+  >
+  const runStreamingCollect = async (): Promise<ModelCompleteMessage> => {
+    let assistantMessage: ModelCompleteMessage | undefined
+    for await (const ev of queryModelWithStreaming(queryParams)) {
+      if (ev.type === 'stream_event') {
+        const raw = ev.event as
+          | {
+              type?: unknown
+              delta?: { type?: unknown; text?: unknown }
+            }
+          | undefined
+        if (
+          raw?.type === 'content_block_delta' &&
+          raw.delta?.type === 'text_delta' &&
+          typeof raw.delta.text === 'string' &&
+          raw.delta.text !== ''
+        ) {
+          opts?.onText?.(raw.delta.text)
+        }
+      } else if (ev.type === 'assistant') {
+        assistantMessage = ev as ModelCompleteMessage
+      }
+    }
+    if (!assistantMessage) {
+      if (controller.signal.aborted) {
+        throw new Error('Request was aborted.')
+      }
+      throw new Error('No assistant message found')
+    }
+    return assistantMessage
+  }
+  const work =
+    opts?.onText !== undefined
+      ? runStreamingCollect()
+      : queryModelWithoutStreaming(queryParams)
   let response: Awaited<typeof work>
+  let deadlineTimer: ReturnType<typeof setTimeout> | undefined
   try {
     if (typeof cappedTimeoutMs === 'number') {
       response = await Promise.race([
         work,
         new Promise<never>((_, reject) => {
-          setTimeout(() => {
+          deadlineTimer = setTimeout(() => {
             controller.abort()
             reject(new Error(MODEL_COMPLETE_DEADLINE))
           }, cappedTimeoutMs)
@@ -304,6 +445,7 @@ export async function runModelComplete(
     }
   } catch (error) {
     const aborted =
+      opts?.signal?.aborted === true ||
       controller.signal.aborted ||
       (error instanceof Error && error.message === MODEL_COMPLETE_DEADLINE)
     if (aborted) {
@@ -311,6 +453,7 @@ export async function runModelComplete(
         isAnswered: false,
         reason: 'aborted',
         usage: EMPTY_MODEL_USAGE,
+        model,
         ...(error instanceof Error && error.message === MODEL_COMPLETE_DEADLINE
           ? { timedOutAfterMs: timeoutMs }
           : {}),
@@ -322,7 +465,11 @@ export async function runModelComplete(
       reason: isModModelUsageLimitError(error) ? 'rate-limit' : 'api-error',
       error: errMsg,
       usage: EMPTY_MODEL_USAGE,
+      model,
     }
+  } finally {
+    if (deadlineTimer !== undefined) clearTimeout(deadlineTimer)
+    opts?.signal?.removeEventListener('abort', onExternalAbort)
   }
   // Official 2.1.327 (#406): surface API/usage-limit error responses immediately
   // to the mod instead of returning an error text as a model answer or hanging.
@@ -339,6 +486,7 @@ export async function runModelComplete(
       reason: isLimit ? 'rate-limit' : 'api-error',
       error: errText,
       usage: EMPTY_MODEL_USAGE,
+      model,
     }
   }
   const text = extractTextContent(
@@ -380,13 +528,19 @@ export async function runModelComplete(
       model: answeredModel,
     }
   }
-  return { isAnswered: true, text, usage, model: answeredModel }
+  return {
+    isAnswered: true,
+    text,
+    usage,
+    model: answeredModel,
+    ...(schemaParam !== undefined ? { isSchemaApplied } : {}),
+  }
 }
 
 /**
- * Official 2.1.333 (#187): `$.model.stream` — yields text pieces as a model
- * completion is written and resolves to the final `ModelCompleteResult`
- * (including `model`).
+ * Official 2.1.334 (`iLo`, #187): `$.model.stream` — yields text pieces
+ * incrementally as the API emits `text_delta` events and resolves to the
+ * final `ModelCompleteResult` (including `model` and `isSchemaApplied`).
  */
 export async function* runModelStream(
   input: Record<string, unknown>,
@@ -400,37 +554,73 @@ export async function* runModelStream(
       usage: EMPTY_MODEL_USAGE,
     }
   }
-  // Allow `model.stream` hook interception or fall back to streaming chunks
-  // from `runModelComplete`.
-  if (hasMatchingFunctionHook('model.stream', input)) {
-    const hooked = await runFunctionHookChain(
-      'model.stream',
-      input,
-      async finalInput => runModelComplete(finalInput, plugin),
-      undefined,
-      undefined,
-      { origin: resolveHookCallOrigin(plugin), signal },
-    )
-    if (
-      isEventRecord(hooked) &&
-      hooked.isAnswered === true &&
-      typeof hooked.text === 'string' &&
-      hooked.text !== ''
-    ) {
-      yield { text: hooked.text }
+  const streamController = new AbortController()
+  const onAbort = () => streamController.abort(signal?.reason)
+  signal?.addEventListener('abort', onAbort, { once: true })
+  let pendingText = ''
+  let done = false
+  let yieldedAny = false
+  let wake = Promise.withResolvers<void>()
+  const onText = (delta: string) => {
+    if (!done && delta !== '') {
+      pendingText += delta
+      wake.resolve()
     }
-    return hooked
   }
-  const completed = await runModelComplete(input, plugin)
-  if (
-    isEventRecord(completed) &&
-    completed.isAnswered === true &&
-    typeof completed.text === 'string' &&
-    completed.text !== ''
-  ) {
-    yield { text: completed.text }
+  const workPromise = (
+    hasMatchingFunctionHook('model.stream', input)
+      ? runFunctionHookChain(
+          'model.stream',
+          input,
+          async finalInput =>
+            runModelComplete(finalInput, plugin, {
+              signal: streamController.signal,
+              onText,
+            }),
+          undefined,
+          undefined,
+          {
+            origin: resolveHookCallOrigin(plugin),
+            signal: streamController.signal,
+          },
+        )
+      : runModelComplete(input, plugin, {
+          signal: streamController.signal,
+          onText,
+        })
+  ).finally(() => {
+    done = true
+    wake.resolve()
+  })
+  workPromise.catch(() => {})
+  try {
+    while (!done || pendingText !== '') {
+      if (pendingText === '' && !done) {
+        await wake.promise
+        wake = Promise.withResolvers<void>()
+      }
+      const chunk = pendingText
+      pendingText = ''
+      if (chunk !== '') {
+        yieldedAny = true
+        yield { text: chunk }
+      }
+    }
+    const completed = await workPromise
+    if (
+      !yieldedAny &&
+      isEventRecord(completed) &&
+      completed.isAnswered === true &&
+      typeof completed.text === 'string' &&
+      completed.text !== ''
+    ) {
+      yield { text: completed.text }
+    }
+    return completed
+  } finally {
+    signal?.removeEventListener('abort', onAbort)
+    streamController.abort()
   }
-  return completed
 }
 
 /** densable `v_t` — drop trailing assistant tool_use so a fork can cache-hit. */
@@ -1398,18 +1588,10 @@ export function registerPluginAgent(
       `${prefix !== '' ? `${prefix}: ` : ''}$.agent.register: "${name}" refused: ${specError}`,
     )
   }
-  // Official 2.1.333 (#171): `$.agent.register` returns `{ agent, dispose() }`.
+  // Official 2.1.334 (#171): `$.agent.register` returns `{ agent, dispose() }`.
+  // `dispose()` removes ONLY this single registered agent from pluginAgents and AppState.
   const dispose = (): void => {
-    const existing = fhState().pluginAgents.get(id)
-    if (existing && existing.plugin === prefix) {
-      fhState().pluginAgents.delete(id)
-      const remaining = [...fhState().pluginAgents.values()].some(
-        entry => entry.plugin === prefix,
-      )
-      if (!remaining) {
-        dropPluginAgentDefinitions(prefix)
-      }
-    }
+    disposePluginAgent(prefix, name)
   }
   const held = fhState().pluginAgents.get(id)
   if (held !== undefined && jsonEqual(held.spec, input)) {
@@ -1418,6 +1600,21 @@ export function registerPluginAgent(
   fhState().pluginAgents.set(id, { plugin: prefix, spec: { ...input } })
   writePluginAgentDefinition(toPluginAgentDefinition(prefix, name, input))
   return { agent: id, dispose }
+}
+
+/**
+ * Official 2.1.334 (`registration.dispose` kind="agent", #171): remove a single
+ * registered plugin agent by `(plugin, name)` without dropping sibling agents.
+ */
+export function disposePluginAgent(plugin: string, name: string): boolean {
+  const id = agentRegisterId(plugin, name)
+  const existing = fhState().pluginAgents.get(id)
+  if (!existing || existing.plugin !== plugin) {
+    return false
+  }
+  fhState().pluginAgents.delete(id)
+  dropSinglePluginAgentDefinition(id)
+  return true
 }
 
 function toPluginAgentDefinition(
@@ -1527,6 +1724,23 @@ export function dropPluginAgentDefinitions(plugin: string): void {
     if (!current) return prev
     const keep = (item: AgentDefinition) =>
       !(item.source === 'plugin' && item.agentType.startsWith(prefix))
+    return {
+      ...prev,
+      agentDefinitions: {
+        ...current,
+        activeAgents: current.activeAgents.filter(keep),
+        allAgents: current.allAgents.filter(keep),
+      },
+    }
+  })
+}
+
+function dropSinglePluginAgentDefinition(agentId: string): void {
+  fhState().functionHooksAppStateWriter?.(prev => {
+    const current = prev.agentDefinitions
+    if (!current) return prev
+    const keep = (item: AgentDefinition) =>
+      !(item.source === 'plugin' && item.agentType === agentId)
     return {
       ...prev,
       agentDefinitions: {
@@ -2376,7 +2590,7 @@ export async function runToolRegister(
 async function registerPluginTool(
   input: Record<string, unknown>,
   plugin?: string,
-): Promise<{ tool: string; dispose: () => void }> {
+): Promise<{ tool: string; dispose: () => Promise<void> }> {
   const spec = checkToolRegisterInput(input, plugin)
   const prefix = plugin !== undefined && plugin !== '' ? plugin : ''
   if (prefix === '') {
@@ -2390,9 +2604,8 @@ async function registerPluginTool(
   }
 
   const name = spec.name
-  const makeDispose = (): (() => void) => () => {
-    const ownedMap = ownPluginRegisteredTools(prefix)
-    ownedMap.delete(name)
+  const makeDispose = (): (() => Promise<void>) => async () => {
+    await disposePluginTool(prefix, name)
   }
 
   const host = getPluginToolSessionHost()
@@ -2512,6 +2725,46 @@ async function registerPluginTool(
     { level: 'warn' },
   )
   return { tool: qualified, dispose: makeDispose() }
+}
+
+/**
+ * Official 2.1.334 (`registration.dispose` kind="tool", #171): actually remove
+ * the tool from `pluginToolRegistry` and unmount or refresh the plugin's MCP
+ * server on the session host so the tool disappears from the model's tool list.
+ */
+export async function disposePluginTool(
+  plugin: string,
+  name: string,
+): Promise<boolean> {
+  const owned = ownPluginRegisteredTools(plugin)
+  if (!owned.has(name)) {
+    return false
+  }
+  owned.delete(name)
+  const remaining = [...owned.values()]
+  const host = getPluginToolSessionHost()
+  const serverKey = getPluginToolServerKey(plugin)
+  if (remaining.length === 0) {
+    const removedKey = forgetPluginRegisteredTools(plugin)
+    const keys = removedKey
+      ? [removedKey]
+      : serverKey !== undefined
+        ? [serverKey]
+        : []
+    if (keys.length > 0) {
+      await awaitPluginToolSessionUnmount(keys)
+    }
+    return true
+  }
+  const registrar = getPluginToolRegistrar()
+  if (host && registrar) {
+    if (typeof registrar.ready === 'function') {
+      await registrar.ready()
+    }
+    const { key, config } = registrar(plugin, remaining)
+    await host.addMcpServer(key, config)
+  }
+  return true
 }
 
 function isReservedMcpServerName(name: string): boolean {

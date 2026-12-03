@@ -234,8 +234,7 @@ export function AutoModeRulesTab({
           /auto-mode-setup.
         </Text>
         <ConfirmSelect
-          hideIndexes
-          focus="cancel"
+          risky
           confirmLabel="Replace built-in environment"
           cancelLabel="Cancel"
           onConfirm={() => {
@@ -310,8 +309,7 @@ export function AutoModeRulesTab({
         <Text>{mode.entry.text}</Text>
         {lastInSection ? <Text italic>This is the last extra rule in {sectionLabel(mode.entry.section)}.</Text> : null}
         <ConfirmSelect
-          hideIndexes
-          focus="cancel"
+          risky
           confirmLabel="Delete"
           cancelLabel="Cancel"
           onConfirm={() => {

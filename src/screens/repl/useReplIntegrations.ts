@@ -46,6 +46,10 @@ const useVoiceIntegration: typeof import('../../hooks/useVoiceIntegration.js').u
         stripTrailing: () => 0,
         handleKeyEvent: () => {},
         resetAnchor: () => {},
+        cancelRecording: () => {},
+        noteStrayKey: () => {},
+        canResumeTap: () => false,
+        finishTapWithTextGone: () => {},
         interimRange: null,
       })
 const useProactive =
@@ -110,6 +114,9 @@ export function useReplIntegrations(params: {
   setInputValueRaw: (value: string) => void
   inputValueRef: React.RefObject<string>
   insertTextRef: React.RefObject<InsertTextHandle | null>
+  inputMode?: string
+  isVoiceActive?: boolean
+  onVoiceAutoSubmit?: (text: string) => boolean | undefined
   isLoading: boolean
   focusedInputDialog: FocusedInputDialog
   handleIncomingPrompt: (
@@ -154,6 +161,9 @@ export function useReplIntegrations(params: {
     setInputValueRaw,
     inputValueRef,
     insertTextRef,
+    inputMode,
+    isVoiceActive,
+    onVoiceAutoSubmit,
     isLoading,
     focusedInputDialog,
     handleIncomingPrompt,
@@ -256,6 +266,9 @@ export function useReplIntegrations(params: {
     setInputValueRaw,
     inputValueRef,
     insertTextRef,
+    mode: inputMode,
+    isActive: isVoiceActive,
+    onAutoSubmit: onVoiceAutoSubmit,
   })
   const voice: ReturnType<
     typeof import('../../hooks/useVoiceIntegration.js').useVoiceIntegration

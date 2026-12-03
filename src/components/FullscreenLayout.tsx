@@ -1570,6 +1570,13 @@ export type FullscreenLayoutProps = {
   dockWidth?: number;
   /** densable tot `dockTail` (`Nc`) — fills the prompt anchor margin gap under `dock`. */
   dockTail?: ReactNode;
+  /**
+   * Official 2.1.334 (#423 `f4t` `fullSlot` in `chunk-2kpej1e8.js`):
+   * When a plugin pane requests `placement: 'full'`, expand either the dock
+   * slot (`'dock'`) or the inline above-prompt slot (`'inline'`) to fill the
+   * terminal viewport.
+   */
+  fullSlot?: 'dock' | 'inline' | null;
   /** Official 2.1.323 (#2096) `onLinkNotOpened` — called when Ctrl+clicking an http(s) link fails to open a browser. */
   onLinkNotOpened?: (url: string) => void;
 };
@@ -1725,6 +1732,7 @@ export function FullscreenLayout({
   dock,
   dockWidth = 0,
   dockTail,
+  fullSlot = null,
   top,
   header,
   onLinkNotOpened,
@@ -1925,7 +1933,10 @@ export function FullscreenLayout({
     const sticky = hideSticky ? null : stickyPrompt;
     const headerPrompt = sticky != null && sticky !== 'clicked' ? sticky : null;
     const padCollapsed = sticky != null;
-    const dockVisible = dock != null && dockWidth > 0;
+    const isDockFull = fullSlot === 'dock';
+    const isInlineFull = fullSlot === 'inline';
+    const isAnyFull = fullSlot !== null;
+    const dockVisible = dock != null && (isDockFull || (dockWidth > 0 && !isInlineFull));
     const showPill = !hidePill && pillVisible;
     const pillNode = showPill ? (
       <NewMessagesPill
@@ -1947,8 +1958,9 @@ export function FullscreenLayout({
         ref={abovePromptRef}
         flexDirection="column"
         flexShrink={0}
-        width="100%"
-        maxHeight={bottomMaxHeight}
+        width={isDockFull ? abovePromptColumns : '100%'}
+        maxHeight={isInlineFull ? rawTerminalRows : bottomMaxHeight}
+        justifyContent={isInlineFull ? 'flex-end' : 'flex-start'}
         overflowY="hidden"
         display={modalVisible ? 'none' : 'flex'}
       >
@@ -1963,14 +1975,32 @@ export function FullscreenLayout({
         <PromptOverlayProvider container={promptContainerRef}>
           <Box flexDirection="column" flexGrow={1} overflow="hidden" width="100%">
             {showHeader && (
-              <Box flexShrink={0} width="100%" height={HEADER_ROWS} overflow="hidden">
+              <Box
+                flexShrink={0}
+                width="100%"
+                height={HEADER_ROWS}
+                overflow="hidden"
+                display={isAnyFull ? 'none' : 'flex'}
+              >
                 {header}
               </Box>
             )}
             {/* $xc — scroll + sidebar row */}
             <Box flexDirection="row" flexGrow={1} overflow="hidden" width="100%">
-              <Box flexDirection="column" flexGrow={1} overflow="hidden">
-                <Box flexDirection="row" flexGrow={1} overflow="hidden" width="100%" alignItems="stretch">
+              <Box
+                flexDirection="column"
+                flexGrow={isDockFull ? 0 : 1}
+                width={isDockFull ? 0 : undefined}
+                overflow="hidden"
+              >
+                <Box
+                  flexDirection="row"
+                  flexGrow={isAnyFull ? 0 : 1}
+                  height={isAnyFull ? 0 : undefined}
+                  overflow="hidden"
+                  width="100%"
+                  alignItems="stretch"
+                >
                   {/* densable tot `jg`/`Me` — left column sees columns=mainColumns
                     so Ec Jump-to-bottom centers in the transcript, not the
                     full terminal (sidebar is a sibling outside this context). */}
@@ -2015,7 +2045,9 @@ export function FullscreenLayout({
                       sidebar
                     ))}
                 </Box>
-                {dockWidth > 0 ? (
+                {isInlineFull ? (
+                  <TerminalSizeContext value={terminalSize}>{abovePromptBox}</TerminalSizeContext>
+                ) : dockWidth > 0 ? (
                   <TerminalSizeContext value={abovePromptTerminalSize}>{abovePromptBox}</TerminalSizeContext>
                 ) : (
                   abovePromptBox
@@ -2024,16 +2056,16 @@ export function FullscreenLayout({
               {dock != null && (
                 <Box
                   flexDirection="column"
-                  width={dockWidth}
+                  width={isDockFull ? columns : dockWidth}
                   flexShrink={0}
                   overflow="hidden"
                   display={dockVisible ? 'flex' : 'none'}
                 >
-                  {dock}
+                  {isDockFull ? <TerminalSizeContext value={terminalSize}>{dock}</TerminalSizeContext> : dock}
                 </Box>
               )}
             </Box>
-            {/* Uxc — prompt chrome (hidden while ozs visible). maxHeight is Ne minus measured abovePrompt. */}
+            {/* Uxc — prompt chrome (hidden while ozs visible or plugin pane is full). maxHeight is Ne minus measured abovePrompt. */}
             <PromptChromeBudgetContext value={promptMaxHeight}>
               <Box
                 ref={promptContainerRef}
@@ -2041,7 +2073,7 @@ export function FullscreenLayout({
                 flexShrink={0}
                 width="100%"
                 maxHeight={promptMaxHeight}
-                display={modalVisible ? 'none' : 'flex'}
+                display={modalVisible || isAnyFull ? 'none' : 'flex'}
               >
                 <Box
                   ref={promptInnerRef}

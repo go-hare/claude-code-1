@@ -1839,7 +1839,9 @@ export const BashTool = Object.assign(
               bashEditDiff = { files: [], moreFiles: 0, unavailable: true };
             } else if (editDiffSnapshot && !wasInterrupted && !result.backgroundTaskId) {
               bashEditDiff = await awaitBashEditDiffWithAbort(
-                diffBashEditDiffSnapshot(editDiffSnapshot, abortController.signal),
+                diffBashEditDiffSnapshot(editDiffSnapshot, abortController.signal, {
+                  readFileState: deps.readFileState,
+                }),
                 undefined,
                 abortController.signal,
               );

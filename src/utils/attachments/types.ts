@@ -428,6 +428,8 @@ export type Attachment =
       isMeta?: boolean
       /** densable KRr drain — GetTask snapshot on mid-turn queued_command. */
       taskDelivery?: unknown
+      /** Official 2.1.332 #104 (`j7o` / `hostsOwnTurn`): SDK / `claude -p` mid-turn user prompt. */
+      hostsOwnTurn?: boolean
     }
   | {
       type: 'output_style'

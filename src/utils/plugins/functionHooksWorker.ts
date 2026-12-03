@@ -44,12 +44,26 @@ type DispatchMessage = {
   environments: string[]
   /** densable u8e `{only}` — owning plugin alone (N1t / dO). */
   only?: string
-  origin?: { readonly plugin: string; readonly tier: string }
+  origin?: {
+    readonly plugin: string
+    readonly tier: string
+    readonly pluginId?: string
+    readonly isOfficial?: true
+    readonly isByPerson?: true
+    readonly agentId?: string
+    readonly tool_use_id?: string
+  }
   hookOrigin?: readonly (
     | string
     | { readonly plugin: string; readonly registration: number }
   )[]
   floors?: readonly HopFloor[]
+  dialogClients?: unknown
+}
+type DialogClientsMessage = {
+  type: 'dialog_clients'
+  site: string
+  clients: unknown
 }
 type NextResult = {
   type: 'next_result'
@@ -89,7 +103,7 @@ type CallMessage = {
   environmentId: string
   call?: { name?: string; method?: string; args?: unknown[] }
   callers?: unknown
-  stream?: boolean
+  stream?: number | boolean
   provided?: unknown
   hookOrigin?: readonly (
     | string
@@ -149,6 +163,14 @@ if (parentPort) {
     log: (text, level) => port.postMessage({ type: 'log', text, level }),
     hookFailed: report => port.postMessage({ type: 'hook_failed', ...report }),
   })
+  // Official 2.1.334 (`J` in hooks-worker.js): report unhandled rejections to host.
+  process.on('unhandledRejection', reason => {
+    port.postMessage({
+      type: 'unhandled',
+      error: reason instanceof Error ? reason.message : String(reason),
+    })
+  })
+  const dialogClientsBySite = new Map<string, unknown>()
   const environments = new Map<string, { port?: MessagePort }>()
   const tails = new Map<
     string,
@@ -187,11 +209,16 @@ if (parentPort) {
     | StreamPullMessage
     | StreamCloseMessage
     | EngineCreateMessage
+    | DialogClientsMessage
 
   port.on('message', (message: Frame) => {
     bumpStamp()
     if (message.type === 'ping') {
       port.postMessage({ type: 'pong', n: message.n })
+      return
+    }
+    if (message.type === 'dialog_clients') {
+      dialogClientsBySite.set(message.site, message.clients)
       return
     }
     if (message.type === 'call_abort') {
@@ -368,13 +395,31 @@ if (parentPort) {
           args,
           callers,
           hookOrigin,
-          { signal: callAbort.signal },
+          {
+            signal: callAbort.signal,
+            ...(typeof message.stream === 'number'
+              ? { stream: message.stream }
+              : {}),
+            ...(message.provided !== undefined
+              ? { provided: message.provided }
+              : {}),
+          },
         )
-        port.postMessage({
-          type: 'call_result',
-          callId: message.callId,
-          value,
-        })
+        try {
+          port.postMessage({
+            type: 'call_result',
+            callId: message.callId,
+            value,
+          })
+        } catch (cloneErr) {
+          port.postMessage({
+            type: 'call_error',
+            callId: message.callId,
+            error: `$.${name}.${method} returned a value that is not plain data: ${
+              cloneErr instanceof Error ? cloneErr.message : String(cloneErr)
+            }`,
+          })
+        }
       } catch (err) {
         port.postMessage({
           type: 'call_error',
@@ -536,7 +581,17 @@ if (parentPort) {
           signal: abort.signal,
         },
       )
-      port.postMessage({ type: 'result', id: message.id, returned: value })
+      try {
+        port.postMessage({ type: 'result', id: message.id, returned: value })
+      } catch (cloneErr) {
+        port.postMessage({
+          type: 'error',
+          id: message.id,
+          error: `result not cloneable: ${
+            cloneErr instanceof Error ? cloneErr.message : String(cloneErr)
+          }`,
+        })
+      }
     } finally {
       inFlight.delete(message.id)
     }

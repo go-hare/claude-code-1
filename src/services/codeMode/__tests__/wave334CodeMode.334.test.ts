@@ -56,7 +56,6 @@ import {
   formatCodeModeSearchToolAbout,
   shouldAutoStartCodeModeTurnAfterCommand,
 } from '../executor/toolHelpers.js'
-import { preserveCodeModeReadFileBaselinesOnCompact } from '../executor/vmSession.js'
 import {
   consumeReplConversationResumed,
   evaluateCodeModeEligibility,
@@ -718,8 +717,8 @@ describe('Wave 3A Code Mode Alignment (2.1.331 -> 2.1.334)', () => {
     expect(isRejectedMediaBlock(badImage)).toBe(true)
   })
 
-  test('#471: rm of many files does not freeze, ignoreBelowRm retry works, and pre-execution Esc does not count MCP call', async () => {
-    // 1. Checking rm of 2,000 safe local files returns immediately without calling slow checkPermissions
+  test('#471: rm of many files checks permissions with ignoreBelowRm retry, checks sent command, and pre-execution Esc does not count MCP call', async () => {
+    // 1. Checking rm of 2,000 safe local files runs checkPermissions cleanly (no 64-arg bypass)
     let permCalls = 0
     const manyFiles = Array.from(
       { length: 2000 },
@@ -738,33 +737,37 @@ describe('Wave 3A Code Mode Alignment (2.1.331 -> 2.1.334)', () => {
       {} as never,
     )
     expect(refusal).toBeUndefined()
-    expect(permCalls).toBe(0)
+    expect(permCalls).toBe(1)
     expect(performance.now() - t0).toBeLessThan(100)
 
     // 2. When initial checkPermissions returns deny without dangerousRemoval, retries with ignoreBelowRm: true
-    const seenIgnoreFlags: boolean[] = []
+    // and checks both candidate and sent command (refusing when candidate triggers dangerousRemoval and sent does not)
+    const seenChecks: Array<{ cmd: string; ignored: boolean }> = []
     const retryRefusal = await checkPrefixedCodeModeShellCommand(
       {
         name: 'Bash',
-        checkPermissions: async () => {
+        checkPermissions: async (input: { command: string }) => {
           const ignored = isIgnoringBelowRmCheck()
-          seenIgnoreFlags.push(ignored)
+          seenChecks.push({ cmd: input.command, ignored })
           if (!ignored) {
             return { behavior: 'deny', message: 'blocked by rule' }
           }
-          return {
-            behavior: 'deny',
-            decisionReason: {
-              circuitBreaker: 'dangerousRemoval',
-              reason: 'Target resolves to root',
-            },
+          if (!input.command.startsWith("cd '/tmp'")) {
+            return {
+              behavior: 'deny',
+              decisionReason: {
+                circuitBreaker: 'dangerousRemoval',
+                reason: 'Target resolves to root',
+              },
+            }
           }
+          return { behavior: 'allow' }
         },
       } as never,
       { command: `cd '/tmp' && rm -rf "$DIR"` },
       {} as never,
     )
-    expect(seenIgnoreFlags).toEqual([false, true])
+    expect(seenChecks.map(c => c.ignored)).toEqual([false, true, true])
     expect(retryRefusal).toContain('Target resolves to root')
 
     // 3. Pressing Esc at an MCP call's permission prompt (CodeModePreExecutionRefusalError) does NOT count it as called
@@ -800,7 +803,7 @@ describe('Wave 3A Code Mode Alignment (2.1.331 -> 2.1.334)', () => {
       })
 
       // Simulate /compact preserving pre-compaction baseline
-      preserveCodeModeReadFileBaselinesOnCompact(readFileState)
+      readFileState.clearForCompaction()
       expect(readFileState.get(filePath)).toBeUndefined()
       expect(readFileState.readBeforeCompaction(filePath)).toBeDefined()
 

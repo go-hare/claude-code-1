@@ -120,6 +120,8 @@ import {
   stepDownRestrictedFamilyAliasPick,
   stepDownUnavailableDefaultModel,
 } from '../../utils/model/modelAllowlist.js'
+import { modelSupportsAutoMode } from '../../utils/betas.js'
+import { isAutoModeActive } from '../../utils/permissions/autoModeState.js'
 import { ensureModelStringsInitialized } from '../../utils/model/modelStrings.js'
 import { getAPIProvider } from '../../utils/model/providers.js'
 import {
@@ -1288,7 +1290,16 @@ export async function runDefaultAction(params: {
     if (steppedFamily !== null) {
       userSpecifiedModel = steppedFamily
     } else if (isDefaultPick) {
-      const steppedDefault = stepDownUnavailableDefaultModel(userSpecifiedModel)
+      const steppedDefault = stepDownUnavailableDefaultModel(
+        userSpecifiedModel,
+        {
+          isAutoMode:
+            options.permissionMode === 'auto' ||
+            isDefaultPermissionModeAuto() ||
+            isAutoModeActive(),
+          isAutoModeSupported: modelSupportsAutoMode,
+        },
+      )
       if (steppedDefault !== null) {
         userSpecifiedModel = steppedDefault
       }

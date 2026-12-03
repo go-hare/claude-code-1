@@ -13,6 +13,11 @@ import {
   getCurrentProjectConfig,
   getGlobalConfig,
 } from '../../../utils/config.js'
+import {
+  clearPeerInboundAlwaysDeliver,
+  getPeerInboundAlwaysDeliverState,
+  setPeerInboundAlwaysDeliver,
+} from '../../../utils/crossSessionInbound.js'
 import { getClaudeConfigHomeDir, isEnvTruthy } from '../../../utils/envUtils.js'
 import {
   getBootstrapSession,
@@ -148,15 +153,11 @@ export async function persistUnattendedServingConsent(
 }
 
 type ConfigSessionState = {
-  sessionAlwaysDeliverState:
-    | { scope: 'mine' | 'anyone'; madeIn: 'bypass' | 'prompting' }
-    | undefined
   orgMemoryReadRowSeen: boolean
   orgMemoryWritesRowSeen: boolean
 }
 
 const configStateBySession = new RootSessionSlot<ConfigSessionState>(() => ({
-  sessionAlwaysDeliverState: undefined,
   orgMemoryReadRowSeen: false,
   orgMemoryWritesRowSeen: false,
 }))
@@ -168,7 +169,7 @@ export function getConfigSessionState(): ConfigSessionState {
 export function getAlwaysDeliverInSessionState():
   | { scope: 'mine' | 'anyone'; madeIn: 'bypass' | 'prompting' }
   | undefined {
-  return getConfigSessionState().sessionAlwaysDeliverState
+  return getPeerInboundAlwaysDeliverState()
 }
 
 export function setAlwaysDeliverInSessionState(
@@ -176,7 +177,7 @@ export function setAlwaysDeliverInSessionState(
     | { scope: 'mine' | 'anyone'; madeIn: 'bypass' | 'prompting' }
     | undefined,
 ): void {
-  getConfigSessionState().sessionAlwaysDeliverState = next
+  setPeerInboundAlwaysDeliver(next)
 }
 
 export function getRemoteMessageReceiptsWithSource():
@@ -226,7 +227,7 @@ export function resetConfigRowSeenFlagsForTesting(): void {
   const state = getConfigSessionState()
   state.orgMemoryReadRowSeen = false
   state.orgMemoryWritesRowSeen = false
-  state.sessionAlwaysDeliverState = undefined
+  clearPeerInboundAlwaysDeliver()
 }
 
 export function buildAlwaysDeliverBinding(

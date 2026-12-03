@@ -101,6 +101,12 @@ describe('Wave 326 Group 3 — Code Mode (#1, #74, #75, #76, #232, #233, #293)',
       name: 'PowerShell',
       checkPermissions: async (input: { command: string }) => {
         seenCommands.push(input.command)
+        if (
+          input.command.startsWith('Set-Location') ||
+          input.command.startsWith('$env:')
+        ) {
+          return { behavior: 'allow' }
+        }
         return {
           behavior: 'deny',
           decisionReason: {
@@ -122,7 +128,7 @@ describe('Wave 326 Group 3 — Code Mode (#1, #74, #75, #76, #232, #233, #293)',
     )
     expect(psRefusal).toContain('This command was not run')
     expect(psRefusal).toContain('Removal target uses a shell variable')
-    expect(seenCommands.at(-1)).toBe('Remove-Item -Recurse -Force $target')
+    expect(seenCommands).toContain('Remove-Item -Recurse -Force $target')
 
     // Other PowerShell removal aliases (del, ri, rd, rmdir, erase)
     for (const verb of ['del', 'ri', 'rd', 'rmdir', 'erase']) {
@@ -134,7 +140,7 @@ describe('Wave 326 Group 3 — Code Mode (#1, #74, #75, #76, #232, #233, #293)',
         {} as never,
       )
       expect(res).toContain('This command was not run')
-      expect(seenCommands.at(-1)).toBe(`${verb} $target`)
+      expect(seenCommands).toContain(`${verb} $target`)
     }
 
     // Non-removal PowerShell command is ignored

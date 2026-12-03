@@ -320,6 +320,11 @@ export class HostOnlyWaitTracker {
   private leave?: () => void
   private timer?: ReturnType<typeof setTimeout>
 
+  constructor(
+    private readonly enterDelayMs = 1000,
+    private readonly leaveDelayMs = 500,
+  ) {}
+
   connect(onEnter: () => () => void): void {
     this.teardown()
     this.onEnter = onEnter
@@ -367,7 +372,7 @@ export class HostOnlyWaitTracker {
         }
         this.teardown()
       },
-      want ? 1000 : 500,
+      want ? this.enterDelayMs : this.leaveDelayMs,
     )
     t.unref?.()
     this.timer = t
@@ -451,6 +456,30 @@ export function compactLargeInitializeLine(line: string): string {
   }
 }
 
+/**
+ * Official 2.1.334 (`chunk-xa7frv11.js` `jzn` / `USr`, #20):
+ * Dialog kinds handled on Remote Control vs exclusively on the SDK host.
+ * `USr(kind)` returns true if `kind` can be forwarded to Remote Control
+ * (either supported on remote_control or not an sdk_host-only kind).
+ */
+const REMOTE_CONTROL_SUPPORTED_DIALOG_KINDS = new Set([
+  'refusal_fallback_prompt',
+  'fable_overage_consent_prompt',
+])
+
+const SDK_HOST_ONLY_DIALOG_KINDS = new Set([
+  'auto_mode_server_fallback',
+  'enum_prompt',
+  'send_to_project_remote_control_offer',
+])
+
+export function isDialogKindForwardableToRemoteControl(
+  dialogKind: string,
+): boolean {
+  if (REMOTE_CONTROL_SUPPORTED_DIALOG_KINDS.has(dialogKind)) return true
+  return !SDK_HOST_ONLY_DIALOG_KINDS.has(dialogKind)
+}
+
 export class StructuredIO implements StructuredIOHandle {
   readonly structuredInput: AsyncGenerator<
     StdinMessage | SDKControlCancelRequest | SDKMessage
@@ -504,7 +533,9 @@ export class StructuredIO implements StructuredIOHandle {
   // error from the API.
   private readonly resolvedToolUseIds = new Set<string>()
   private prependedLines: string[] = []
-  private onControlRequestSent?: (request: SDKControlRequest) => boolean | void
+  private onControlRequestSent?: (
+    request: SDKControlRequest,
+  ) => boolean | undefined
   private onControlRequestResolved?: (requestId: string) => void
 
   /**
@@ -845,7 +876,7 @@ export class StructuredIO implements StructuredIOHandle {
    * requests to claude.ai.
    */
   setOnControlRequestSent(
-    callback: ((request: SDKControlRequest) => boolean | void) | undefined,
+    callback: ((request: SDKControlRequest) => boolean | undefined) | undefined,
   ): void {
     this.onControlRequestSent = callback
   }
@@ -1250,7 +1281,8 @@ export class StructuredIO implements StructuredIOHandle {
       subtype !== 'can_use_tool' &&
       !(
         subtype === 'request_user_dialog' &&
-        (request as { dialog_kind?: string }).dialog_kind === 'mcp_auth'
+        (request as { dialog_kind?: string }).dialog_kind ===
+          'send_to_project_remote_control_offer'
       )
     ) {
       holdHostOnlyWait()

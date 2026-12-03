@@ -947,7 +947,8 @@ models:
       '2023-06-01',
     )
 
-    // 5. /v1/traces and /v1/logs OTLP relay reaches mock collector with telemetry headers
+    // 5. /v1/traces and /v1/logs OTLP relay fans out asynchronously (2.1.334 #445)
+    //    and reaches mock collector with configured telemetry headers
     const tracesRes = await fetch(`${gateway.url}/v1/traces`, {
       method: 'POST',
       headers: {
@@ -956,7 +957,7 @@ models:
       },
       body: JSON.stringify({ resourceSpans: [{ span: 's1' }] }),
     })
-    expect(tracesRes.status).toBe(202)
+    expect(tracesRes.status).toBe(200)
 
     const logsRes = await fetch(`${gateway.url}/v1/logs`, {
       method: 'POST',
@@ -966,14 +967,18 @@ models:
       },
       body: JSON.stringify({ resourceLogs: [{ log: 'l1' }] }),
     })
-    expect(logsRes.status).toBe(202)
+    expect(logsRes.status).toBe(200)
+
+    for (let i = 0; i < 40 && capturedOtlp.length < 2; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
 
     expect(capturedOtlp).toHaveLength(2)
-    expect(capturedOtlp[0]?.url).toBe('/v1/traces')
-    expect(capturedOtlp[0]?.headers['x-collector-tenant']).toBe('acme-corp')
-    expect(capturedOtlp[0]?.headers.authorization).toBeUndefined()
-    expect(capturedOtlp[1]?.url).toBe('/v1/logs')
-    expect(capturedOtlp[1]?.headers['x-api-key']).toBeUndefined()
+    const tracesHit = capturedOtlp.find(r => r.url === '/v1/traces')
+    const logsHit = capturedOtlp.find(r => r.url === '/v1/logs')
+    expect(tracesHit?.headers['x-collector-tenant']).toBe('acme-corp')
+    expect(tracesHit?.headers.authorization).toBeUndefined()
+    expect(logsHit?.headers['x-api-key']).toBeUndefined()
 
     const stats = gateway.stats()
     expect(stats.inferenceRequests).toBe(1)
@@ -1575,7 +1580,10 @@ telemetry:
       body: '{}',
       redirect: 'manual',
     })
-    expect(otlpRes.status).toBe(302)
+    expect(otlpRes.status).toBe(200)
+    for (let i = 0; i < 20 && capturedInits.length < 2; i++) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
     expect(capturedInits).toHaveLength(2)
     expect(capturedInits[0]?.redirect).toBe('manual')
     expect(capturedInits[1]?.redirect).toBe('manual')

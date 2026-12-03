@@ -3,10 +3,10 @@
  * Leftover Session is official S. host is leftover SessionHost (official Ke).
  */
 import { registerInkHostAdapter } from '@anthropic/ink/host-adapter'
-import { createHash } from 'crypto'
 import { realpathSync } from 'fs'
 import { cwd } from 'process'
 import { randomUUID } from './crypto.js'
+import { deriveRootSessionIdFromRemoteEnv } from './sessionUrl.js'
 import { HostSlot, RootSessionSlot } from './hostSlot.js'
 import {
   exitSessionContext,
@@ -85,35 +85,10 @@ function nfcPath(e: string): string {
   return e.normalize('NFC')
 }
 
-/** Official Z @178495915 — namespace for i7. */
-const REMOTE_SESSION_NAMESPACE = '3ab19d7e-9f35-45c2-926e-75e271cc60b3'
-
-/**
- * Official i7 @178495421.
- * `function i7(e,t){… sha1 namespace+name … UUID}`
- */
-function namespacedSessionId(e: string, t: string): string {
-  const o = Buffer.from(t.replace(/-/g, ''), 'hex')
-  const r = createHash('sha1').update(o).update(Buffer.from(e, 'utf8')).digest()
-  r[6] = (r[6] & 15) | 80
-  r[8] = (r[8] & 63) | 128
-  const i = r.subarray(0, 16).toString('hex')
-  return `${i.slice(0, 8)}-${i.slice(8, 12)}-${i.slice(12, 16)}-${i.slice(16, 20)}-${i.slice(20, 32)}`
-}
-
 function isEnvTruthyLocal(value: string | undefined): boolean {
   if (!value) return false
   const norm = value.trim().toLowerCase()
   return norm === '1' || norm === 'true' || norm === 'yes' || norm === 'on'
-}
-
-/**
- * Official avt @178495998 sha=9a39cc0b3ca7bb29
- * `function avt(){let e=process.env.CLAUDE_CODE_REMOTE_SESSION_ID?.trim();return e?i7(e,Z):null}`
- */
-function remoteSessionId(): string | null {
-  const e = process.env.CLAUDE_CODE_REMOTE_SESSION_ID?.trim()
-  return e ? namespacedSessionId(e, REMOTE_SESSION_NAMESPACE) : null
 }
 
 /**
@@ -139,25 +114,15 @@ export function isChildSessionWithoutSdkUrl(
 }
 
 /**
- * Official `gor`: returns `null` when running as an isolated child session
- * unless `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID` is truthy.
+ * Official `gor` / `Fcr` (Official avt @178495998 + Official i7 @178495421):
+ * derives deterministic UUIDv5 from `CLAUDE_CODE_REMOTE_SESSION_ID` unless
+ * running as an isolated child session without `CLAUDE_CODE_DISABLE_NESTED_SESSION_ID`.
  */
 export function isolatedRemoteSessionId(
   argv: readonly string[] = process.argv ?? [],
   env: NodeJS.ProcessEnv = process.env,
 ): string | null {
-  const raw = env.CLAUDE_CODE_REMOTE_SESSION_ID?.trim()
-  const remoteId = raw
-    ? namespacedSessionId(raw, REMOTE_SESSION_NAMESPACE)
-    : null
-  if (remoteId === null) return null
-  if (
-    isChildSessionWithoutSdkUrl(argv, env) &&
-    !isEnvTruthyLocal(env.CLAUDE_CODE_DISABLE_NESTED_SESSION_ID)
-  ) {
-    return null
-  }
-  return remoteId
+  return deriveRootSessionIdFromRemoteEnv(env, argv)
 }
 
 export type SessionProject = {
@@ -496,7 +461,7 @@ export function runWithNewHostSession<T>(
   const sessionCwd = (opts.cwd ?? originalCwd).normalize('NFC')
   const session = createRootSession({
     host,
-    id: opts.id ?? randomUUID(),
+    id: opts.id ?? deriveRootSessionIdFromRemoteEnv() ?? randomUUID(),
     parentId: opts.parentId,
     project: {
       originalCwd,

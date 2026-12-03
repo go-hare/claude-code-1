@@ -531,12 +531,18 @@ export function approvedPathSetFor(filePath: string): Set<string> {
   return new Set(collectSymlinkHops(filePath))
 }
 
-/** densable UWt flags: O_NOFOLLOW except Windows. */
+/**
+ * densable UWt + Official 2.1.332 #10 (`D5()` in `chunk-4hb3t9hm.js @8088`):
+ * `O_RDONLY | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW` on POSIX so opening a named
+ * pipe (FIFO) with no writer never blocks in `open()`.
+ */
 export function readOpenFlags(platform: Platform): number {
   const base =
     platform === 'windows'
       ? constants.O_RDONLY
-      : constants.O_RDONLY | (constants.O_NOCTTY ?? 0)
+      : constants.O_RDONLY |
+        (constants.O_NONBLOCK ?? 0) |
+        (constants.O_NOCTTY ?? 0)
   if (platform === 'windows') return base
   return base | (constants.O_NOFOLLOW ?? 0)
 }
@@ -604,6 +610,8 @@ export type ApprovedRead = {
   ioPath: string
   canonicalPath: string
   handle: FileHandle
+  /** Official 2.1.332 #10: true when handle was opened non-blockingly on a FIFO. */
+  polledPipe?: boolean
   close: () => Promise<void>
 }
 
@@ -775,14 +783,11 @@ export async function openApprovedRead(
     if (!hopsOk.has(hop)) throw readRefusal(filePath)
   }
   const platform = getPlatform()
+  const withNofollow = readOpenFlags(platform)
   const withoutNofollow =
     platform === 'windows'
-      ? constants.O_RDONLY
-      : constants.O_RDONLY | (constants.O_NOCTTY ?? 0)
-  const withNofollow =
-    platform === 'windows'
-      ? withoutNofollow
-      : withoutNofollow | (constants.O_NOFOLLOW ?? 0)
+      ? withNofollow
+      : withNofollow & ~(constants.O_NOFOLLOW ?? 0)
 
   const openLeaf = async (
     openPath: string,
@@ -797,6 +802,12 @@ export async function openApprovedRead(
       !skipMacosSymlink,
       signal,
     )
+    const isFifo =
+      platform !== 'windows' &&
+      (await handle
+        .stat()
+        .then(st => st.isFIFO())
+        .catch(() => false))
     if (platform === 'linux' || platform === 'wsl') {
       let procTarget: string | null = null
       try {
@@ -817,6 +828,7 @@ export async function openApprovedRead(
           ioPath: `/proc/${process.pid}/fd/${handle.fd}`,
           canonicalPath: openPath,
           handle,
+          ...(isFifo ? { polledPipe: true } : {}),
           close: () => handle.close(),
         }
       }
@@ -825,6 +837,7 @@ export async function openApprovedRead(
       ioPath: openPath,
       canonicalPath: openPath,
       handle,
+      ...(isFifo ? { polledPipe: true } : {}),
       close: () => handle.close(),
     }
   }
@@ -853,13 +866,33 @@ export async function openApprovedRead(
       }
       throw readRefusal(filePath)
     }
+    // Official 2.1.332 #10: `safeResolvePath` intentionally returns
+    // `isCanonical: false` for FIFOs to avoid blocking `realpathSync`. Open
+    // non-blockingly with `O_NOFOLLOW | O_NONBLOCK`; if it is an approved FIFO,
+    // hand back the handle marked `polledPipe: true` so `FileReadTool` runs the
+    // 20-second writer wait loop instead of refusing it as an uncanonical link.
     const probed = await openAbortable(
       filePath,
-      withoutNofollow,
+      withNofollow,
       platform,
       false,
       signal,
     )
+    const probedIsFifo =
+      platform !== 'windows' &&
+      (await probed
+        .stat()
+        .then(st => st.isFIFO())
+        .catch(() => false))
+    if (probedIsFifo && hopsOk.has(filePath)) {
+      return {
+        canonicalPath: filePath,
+        ioPath: filePath,
+        handle: probed,
+        polledPipe: true,
+        close: () => probed.close(),
+      }
+    }
     await probed.close()
     throw readRefusal(filePath)
   }
@@ -897,10 +930,17 @@ export async function openApprovedRead(
         if (!hopsOk.has(hop)) throw readRefusal(filePath)
       }
     }
+    const canonicalIsFifo =
+      platform !== 'windows' &&
+      (await handle
+        .stat()
+        .then(st => st.isFIFO())
+        .catch(() => false))
     return {
       canonicalPath: canonical,
       ioPath,
       handle,
+      ...(canonicalIsFifo ? { polledPipe: true } : {}),
       close: () => handle.close(),
     }
   } catch (err) {

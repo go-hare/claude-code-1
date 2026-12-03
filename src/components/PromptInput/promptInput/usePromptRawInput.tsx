@@ -11,6 +11,9 @@ import type { Message } from '../../../types/message.js';
 import type { PromptInputMode } from '../../../types/textInputTypes.js';
 import { isMacosOptionChar, MACOS_OPTION_SPECIAL_CHARS } from '../../../utils/keyboardShortcuts.js';
 import { getPlatform } from '../../../utils/platform.js';
+import { hasMatchingFunctionHook } from '../../../utils/plugins/functionHooks/state.js';
+import { dispatchUiKeyEvent, isUiKeyWayOut } from '../../../utils/plugins/functionHooks/uiRender.js';
+import { resolvePaneInkKeyName } from '../../pluginRaster/paneSite.js';
 import { getModeFromInput } from '../inputModes.js';
 import { computeNfcInsertResult } from '../utils.js';
 import type { PromptAddNotification, PromptAppStore, PromptSetAppState } from './types.js';
@@ -111,6 +114,53 @@ export function usePromptRawInput({
     !showFastModePicker &&
     !showThinkingToggle &&
     !isSearchingHistory;
+
+  const hasPromptUiKeyHook = hasMatchingFunctionHook('ui.key');
+  // Official 2.1.334 (#179): dispatch `ui.key` for component: 'Prompt' with
+  // `isWayOut` bypass so Ctrl+C/Ctrl+D/Ctrl+Z/app:interrupt never get trapped.
+  useInput(
+    (char, key, event) => {
+      if (!isRawPromptInputActive) return;
+      const keyName = resolvePaneInkKeyName(char, key);
+      const defaultAction =
+        keyName === 'return' && (key.shift || key.meta)
+          ? 'chat:newline'
+          : key.ctrl && keyName === 'r'
+            ? 'history:search'
+            : key.ctrl && keyName === '_'
+              ? 'chat:undo'
+              : keyName === 'pageup'
+                ? 'scroll:pageUp'
+                : keyName === 'pagedown'
+                  ? 'scroll:pageDown'
+                  : undefined;
+      const uiKeyInput = {
+        key: keyName,
+        ctrl: key.ctrl,
+        meta: key.meta,
+        shift: key.shift,
+        component: 'Prompt' as const,
+        requestId: 'prompt',
+        ...(defaultAction !== undefined ? { action: defaultAction } : {}),
+      };
+      if (isUiKeyWayOut(uiKeyInput)) return;
+      if (!hasMatchingFunctionHook('ui.key', uiKeyInput)) return;
+      event.stopImmediatePropagation();
+      void dispatchUiKeyEvent(uiKeyInput)
+        .then(res => {
+          if (res.consumed) return;
+          if (res.action === 'chat:newline') {
+            const liveVal = liveInputRef.current;
+            const liveOff = cursorOffsetRef.current;
+            const nextVal = `${liveVal.slice(0, liveOff)}\n${liveVal.slice(liveOff)}`;
+            onChange(nextVal);
+            setCursorOffset(liveOff + 1);
+          }
+        })
+        .catch(() => {});
+    },
+    { isActive: isRawPromptInputActive && hasPromptUiKeyHook, prepend: true },
+  );
 
   useInput(
     (char, key) => {

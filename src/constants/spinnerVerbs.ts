@@ -23,6 +23,23 @@ export function getSpinnerVerbs(): string[] {
   return config.verbs.length > 0 ? [...baseVerbs, ...config.verbs] : baseVerbs
 }
 
+/**
+ * Official 2.1.334 (#338/#339): resolve working spinner verbs through any
+ * loaded `ui.verbs` (`tense: 'working'`) function hooks (including mods).
+ */
+export async function resolveSpinnerVerbsWithHooks(): Promise<string[]> {
+  const base = getSpinnerVerbs()
+  try {
+    const { dispatchUiVerbs } = await import(
+      '../utils/plugins/functionHooks/uiRender.js'
+    )
+    const { verbs } = await dispatchUiVerbs({ tense: 'working', verbs: base })
+    return verbs.length > 0 ? verbs : base
+  } catch {
+    return base
+  }
+}
+
 // Spinner verbs for loading messages
 export const SPINNER_VERBS = [
   'Accomplishing',

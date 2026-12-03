@@ -2,20 +2,25 @@
  * densable 2.1.289 DesignSync (`Ze` / `rUt`).
  * `call` runs `ne` (`dispatchDesignSync`) against toolState.get(oH).
  */
-import { stat } from 'fs/promises'
-import { resolve } from 'path'
+import { lstat, stat } from 'fs/promises'
+import { join, resolve } from 'path'
 import {
   buildTool,
   resolveToolUseContext,
   type ToolDef,
   type ToolDeps,
+  type Tools,
   type ValidationResult,
 } from 'src/Tool.js'
+import type { MCPServerConnection } from 'src/services/mcp/types.js'
 import type { PermissionResult } from 'src/types/permissions.js'
 import { isArtifactToolRegistered } from 'src/utils/artifactUrl.js'
 import { getCwd } from 'src/utils/cwd.js'
 import { logForDebugging } from 'src/utils/debug.js'
-import { AbortError, errorMessage } from 'src/utils/errors.js'
+import { isEnvTruthy } from 'src/utils/envUtils.js'
+import { AbortError, errorMessage, isENOENT } from 'src/utils/errors.js'
+import { findGitRoot } from 'src/utils/git.js'
+import { getPlatform } from 'src/utils/platform.js'
 import { isPolicyLimitsAllowed } from 'src/utils/policyLimitsCore.js'
 import { isEssentialTrafficOnly } from 'src/utils/privacyLevel.js'
 import { getAPIProvider } from 'src/utils/model/providers.js'
@@ -704,4 +709,170 @@ export function resolveDesignSyncRoad(
     }
   }
   return { to: 'standalone', whyNoArtifact: why, reason }
+}
+
+/** Gold `L8e` & `Nql` (`chunk-hw3dqx48.js`) for standalone fallback preface. */
+export const DESIGN_SYNC_STANDALONE_CLOSURE_NOTICE =
+  'Standalone Claude Design (claude.ai/design) closes by December 14, 2026. Claude Design now lives in Claude.'
+export const DESIGN_SYNC_STANDALONE_FALLBACK_NOTICE =
+  'This session can’t publish your design system to Claude, so this sync goes to standalone Claude Design.'
+
+const DESIGN_SYNC_REQUIRED_MCP_TOOLS = [
+  'list_types',
+  'create_from_type',
+  'list_files',
+  'write_files',
+  'publish_files',
+] as const
+
+const ARTIFACT_BUILTIN_TOOL_NAME = 'Artifact'
+const CLAUDE_ARTIFACTS_SERVER = 'claude-artifacts'
+
+function isEnvExplicitlyFalse(value: string | undefined): boolean {
+  if (value === undefined) return false
+  const normalized = value.trim().toLowerCase()
+  return normalized === '0' || normalized === 'false' || normalized === 'no'
+}
+
+/**
+ * Official 2.1.334 `A(tools, mcpClients)` (`chunk-m2hmr4re.js`):
+ * Inspect session tools, MCP clients, and env flags to compute artifact
+ * publishing capabilities for `/design-sync`.
+ */
+export function inspectDesignSyncArtifactCapabilities(input: {
+  tools?: Tools
+  mcpClients?: readonly MCPServerConnection[]
+  isConnecting?: boolean
+  organizationDeniedArtifacts?: boolean
+  env?: NodeJS.ProcessEnv
+}): DesignSyncArtifactCapabilities {
+  const env = input.env ?? process.env
+  const tools = input.tools ?? []
+  const mcpClients = input.mcpClients ?? []
+
+  const inCloud = isEnvTruthy(env.CLAUDE_CODE_REMOTE)
+  const entrypoint = env.CLAUDE_CODE_ENTRYPOINT
+  const isDrivenFromElsewhere =
+    isEnvTruthy(env.CLAUDE_CODE_REMOTE_CONTROL) ||
+    entrypoint === 'remote' ||
+    entrypoint === 'remote_desktop' ||
+    entrypoint === 'remote_mobile'
+
+  const artifactClients =
+    inCloud || isDrivenFromElsewhere
+      ? []
+      : mcpClients.filter(c => c.name === CLAUDE_ARTIFACTS_SERVER)
+
+  const isConnecting =
+    input.isConnecting ?? artifactClients.some(c => c.type === 'pending')
+
+  const hasMcpConnected = artifactClients.some(c => c.type === 'connected')
+  const hasTools =
+    hasMcpConnected &&
+    DESIGN_SYNC_REQUIRED_MCP_TOOLS.every(reqName =>
+      tools.some(
+        t =>
+          t.mcpInfo?.serverName === CLAUDE_ARTIFACTS_SERVER &&
+          t.mcpInfo.toolName === reqName,
+      ),
+    )
+
+  const orgDenied = input.organizationDeniedArtifacts === true
+  const hasBuiltIn =
+    !inCloud &&
+    !isDrivenFromElsewhere &&
+    !orgDenied &&
+    tools.some(t => t.name === ARTIFACT_BUILTIN_TOOL_NAME && !t.isMcp)
+
+  const builtinFlagsOff =
+    isEnvExplicitlyFalse(env.CLAUDE_CODE_ARTIFACT_MULTI_FILE) ||
+    isEnvExplicitlyFalse(env.CLAUDE_CODE_ARTIFACT_TYPES) ||
+    isEnvExplicitlyFalse(env.CLAUDE_CODE_ARTIFACT_TYPE_CATALOG)
+
+  const toolSet: 'mcp' | 'builtin' | null = hasTools
+    ? 'mcp'
+    : !isConnecting && hasBuiltIn && !builtinFlagsOff
+      ? 'builtin'
+      : null
+
+  return {
+    inCloud,
+    isDrivenFromElsewhere,
+    organizationDeniedArtifacts: orgDenied,
+    hasTools,
+    isConnecting,
+    hasBuiltIn,
+    hasArtifactTool: hasBuiltIn || hasTools,
+    mayHaveTypesIfStartedNow: false,
+    toolSet,
+    artifactToolName: ARTIFACT_BUILTIN_TOOL_NAME,
+    artifactsServerName: CLAUDE_ARTIFACTS_SERVER,
+  }
+}
+
+/**
+ * Official 2.1.334 `Dt` `.design-sync/artifact.json` check (`chunk-m2hmr4re.js`):
+ * Returns true if any candidate directory contains `.design-sync/artifact.json`
+ * or has a `.design-sync` entry that is a symlink / unreadable (cannot be safely
+ * checked, so `/design-sync` stops rather than syncing elsewhere).
+ */
+export async function hasDesignSyncRepoArtifactJson(
+  candidateDirs: readonly string[],
+): Promise<boolean> {
+  for (const dir of new Set(candidateDirs)) {
+    const dsDir = join(dir, '.design-sync')
+    try {
+      const dirStat = await lstat(dsDir)
+      if (dirStat.isSymbolicLink()) {
+        logForDebugging(
+          `[design-sync] ${dsDir} is a link, or cannot be told from one, so nothing is looked for in it`,
+        )
+        return true
+      }
+      if (getPlatform() === 'windows' && !dirStat.isDirectory()) {
+        return true
+      }
+      await lstat(join(dsDir, 'artifact.json'))
+      return true
+    } catch (err) {
+      if (isENOENT(err)) {
+        continue
+      }
+      logForDebugging(
+        `[design-sync] could not look for .design-sync/artifact.json in ${dir}: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Official 2.1.334 #553 (`Dt` end-to-end): inspect capabilities + repo
+ * `.design-sync/artifact.json` across `cwd` and git root, and resolve the road.
+ */
+export async function resolveDesignSyncRoadForSession(input: {
+  tools?: Tools
+  mcpClients?: readonly MCPServerConnection[]
+  isConnecting?: boolean
+  organizationDeniedArtifacts?: boolean
+  cwd: string
+  gitRoot?: string | null
+  env?: NodeJS.ProcessEnv
+}): Promise<DesignSyncRoadResult> {
+  const caps = inspectDesignSyncArtifactCapabilities({
+    tools: input.tools,
+    mcpClients: input.mcpClients,
+    isConnecting: input.isConnecting,
+    organizationDeniedArtifacts: input.organizationDeniedArtifacts,
+    env: input.env,
+  })
+  if (caps.toolSet !== null || caps.isConnecting) {
+    return resolveDesignSyncRoad(caps)
+  }
+  const gitRoot =
+    input.gitRoot !== undefined ? input.gitRoot : findGitRoot(input.cwd)
+  const dirs = gitRoot ? [input.cwd, gitRoot] : [input.cwd]
+  const hasRepoArtifactJson = await hasDesignSyncRepoArtifactJson(dirs)
+  return resolveDesignSyncRoad(caps, { hasRepoArtifactJson })
 }

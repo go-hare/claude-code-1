@@ -421,6 +421,23 @@ export const GATEWAY_OTEL_FANOUT_FAIL_THRESHOLD = 5
 export const GATEWAY_OTEL_FANOUT_OPEN_MS = 30_000
 const GATEWAY_OTEL_PAYLOAD_REFUSED_STATUSES = new Set([400, 413, 415, 422, 431])
 
+export function normalizeGatewayTelemetryDestinations(
+  telemetry: GatewayConfig['telemetry'],
+): GatewayTelemetryDestination[] {
+  const forwardTo = telemetry?.forward_to
+  if (!forwardTo) return []
+  if (Array.isArray(forwardTo)) return forwardTo
+  return [
+    {
+      url: forwardTo,
+      headers: telemetry?.headers ?? {},
+      metrics: true,
+      logs: true,
+      traces: true,
+    },
+  ]
+}
+
 export class GatewayTelemetryFanout {
   private readonly states = new Map<
     GatewayTelemetryDestination,
@@ -1466,6 +1483,13 @@ export async function startGatewayServer(
     warn: warnLog,
     timeoutMs: config.telemetry?.timeout_ms ?? 10_000,
   })
+  // Official 2.1.334 #445 (`chunk-nwvdh2a9.js @263332`): normalize a single
+  // string `telemetry.forward_to` once at startup into a 1-element destination
+  // array so every OTLP export routes through `GatewayTelemetryFanout` with
+  // stable collector identity for per-collector/per-signal circuit breakers.
+  const telemetryDestinations = normalizeGatewayTelemetryDestinations(
+    config.telemetry,
+  )
   const maxRequestBodyBytes =
     opts?.maxRequestBodyBytes ?? MAX_REQUEST_BODY_BYTES
   const startedAt = Date.now()
@@ -1657,71 +1681,28 @@ export async function startGatewayServer(
             return
           }
 
-          // Official 2.1.334 #445: array forward_to fans out asynchronously
-          // with per-collector/per-signal breakers and responds 200 immediately
-          // so a failing collector never blocks other collectors or model requests.
-          if (Array.isArray(forwardTo)) {
-            const contentType =
-              typeof req.headers['content-type'] === 'string'
-                ? req.headers['content-type']
-                : 'application/x-protobuf'
-            const contentEncoding =
-              typeof req.headers['content-encoding'] === 'string'
-                ? req.headers['content-encoding']
-                : undefined
+          // Official 2.1.334 #445: both single-string and array `forward_to`
+          // route asynchronously through `GatewayTelemetryFanout` with
+          // per-collector/per-signal circuit breakers and respond 200
+          // immediately so a failing collector never blocks callers.
+          const contentType =
+            typeof req.headers['content-type'] === 'string'
+              ? req.headers['content-type']
+              : 'application/x-protobuf'
+          const contentEncoding =
+            typeof req.headers['content-encoding'] === 'string'
+              ? req.headers['content-encoding']
+              : undefined
+          if (telemetryDestinations.length > 0) {
             void telemetryFanout.fanout(
               pathname as GatewayTelemetrySignalPath,
               body,
               contentType,
               contentEncoding,
-              forwardTo,
+              telemetryDestinations,
             )
-            sendJson(res, 200, {})
-            return
           }
-
-          const targetUrl = joinUrlPath(forwardTo, pathname, parsedUrl.search)
-          const forwardHeaders = buildSafeForwardHeaders(req, {
-            trustedProxies,
-            stripAuthHeaders: true,
-            extraHeaders: config.telemetry?.headers,
-          })
-          const timeoutMs = config.telemetry?.timeout_ms ?? 15_000
-          const upstreamSignal = createUpstreamSignal(res, timeoutMs)
-          try {
-            const upstreamRes = await fetchImpl(targetUrl, {
-              method: 'POST',
-              headers: forwardHeaders,
-              body:
-                body.byteLength > 0
-                  ? new Uint8Array(
-                      body.buffer as ArrayBuffer,
-                      body.byteOffset,
-                      body.byteLength,
-                    )
-                  : undefined,
-              redirect: 'manual',
-              signal: upstreamSignal.signal,
-            })
-            await writeFetchResponse(res, upstreamRes)
-          } catch (err) {
-            if (!res.headersSent && !upstreamSignal.clientAborted()) {
-              sendJson(res, 502, {
-                error: {
-                  type: 'bad_gateway',
-                  message: `OTLP collector relay failed: ${err instanceof Error ? err.message : String(err)}`,
-                },
-              })
-            } else if (!res.writableEnded && !res.destroyed) {
-              try {
-                res.destroy()
-              } catch {
-                // ignore closed socket
-              }
-            }
-          } finally {
-            upstreamSignal.cleanup()
-          }
+          sendJson(res, 200, {})
           return
         }
 

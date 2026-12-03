@@ -48,11 +48,16 @@ import {
 import { wrapReplToolForCodeModeWithExecutor } from './executor/replToolWrapper.js'
 import {
   buildCodeModeShellEnvPrefix,
+  checkCodeModeShellSettingsSafety,
   quoteCodeModeShellArg,
-  renderCodeModeShellTemplate,
+  renderCodeModeShellTemplateWithParts,
+  type ShellTemplatePart,
 } from './executor/shellTemplate.js'
 import {
+  expandCodeModeEditSurrogateBoundaries,
   findClosestEditMatchHint,
+  halfAtEnd,
+  halfAtStart,
   isNoOpCodeModeEdit,
 } from './executor/toolHelpers.js'
 import {
@@ -127,22 +132,36 @@ export {
   applyCodeModePlan,
   cloudMoveRefusal,
   didSessionEndDuringCodeModeScript,
+  findUnsettledAsyncReplEvals,
+  formatLostAsyncEvalNotice,
+  formatLostSubagentAsyncEvalNotice,
   inferReplModeFromMessages,
   planCodeModeFromSession,
+  reportLostReplEvals,
+  reportLostSubagentReplEvals,
 } from './executor/resumePlan.js'
 export {
   buildCodeModeShellEnvPrefix,
+  checkCodeModeShellSettingsSafety,
   checkPrefixedCodeModeShellCommand,
+  isListFromText,
+  LIST_FROM_TEXT_REFUSAL,
+  markListFromText,
   quoteCodeModeShellArg,
   renderCodeModeShellTemplate,
+  renderCodeModeShellTemplateWithParts,
 } from './executor/shellTemplate.js'
 export {
   buildConciseCodeModeToolDescription,
   diffCodeModeMcpServerStatus,
+  expandCodeModeEditSurrogateBoundaries,
   expandCodeModePath,
   extractApprovalUserFeedback,
   extractEnteredWorktreePath,
   findClosestEditMatchHint,
+  halfAtEnd,
+  halfAtStart,
+  isCodeModeBatchEditArgs,
   isNoOpCodeModeEdit,
   normalizeCodeModeToolInput,
   resolveCodeModeEffectiveTools,
@@ -466,6 +485,37 @@ export async function executeCodeModeScript(
         noOp: true,
       }
     }
+    // Official 2.1.334 (`file.prelude.js`): protect UTF-16 surrogate pairs
+    // when `old_string` starts or ends on a half surrogate.
+    let effectiveInput = input
+    if (
+      toolName === 'Edit' &&
+      inputObj &&
+      typeof inputObj.file_path === 'string' &&
+      typeof inputObj.old_string === 'string' &&
+      typeof inputObj.new_string === 'string' &&
+      halfAtStart(inputObj.old_string) + halfAtEnd(inputObj.old_string) > 0
+    ) {
+      const cached =
+        scriptReadCache.get(inputObj.file_path) ??
+        getCachedFileContent?.(inputObj.file_path)
+      if (cached !== undefined) {
+        const expanded = expandCodeModeEditSurrogateBoundaries(
+          cached,
+          inputObj.old_string,
+          inputObj.new_string,
+          { replaceAll: inputObj.replace_all === true },
+        )
+        if (!expanded.ok) {
+          throw new Error(expanded.error)
+        }
+        effectiveInput = {
+          ...inputObj,
+          old_string: expanded.oldString,
+          new_string: expanded.newString,
+        }
+      }
+    }
     const callId = ++nextCallSeq
     const callLabel =
       (toolName === 'Bash' || toolName === 'PowerShell') &&
@@ -487,7 +537,7 @@ export async function executeCodeModeScript(
     if (shouldPause) timerRef?.pause()
     try {
       const toolPromise = Promise.resolve(
-        invokeTool(toolName, input, execAbortController.signal),
+        invokeTool(toolName, effectiveInput, execAbortController.signal),
       )
       void toolPromise.catch(() => {})
       const result = await Promise.race([toolPromise, stopPromise])
@@ -634,6 +684,7 @@ export async function executeCodeModeScript(
   const createShellRunner = (
     command: string,
     initialTimeout?: number,
+    parts: ShellTemplatePart[] = [],
   ): CodeModeShellRunner => {
     return async (
       nothrow: boolean,
@@ -646,15 +697,31 @@ export async function executeCodeModeScript(
       }
       const ms = msOverride ?? initialTimeout
       let cmd = String(command)
+      const effectiveParts: ShellTemplatePart[] =
+        parts.length > 0
+          ? parts
+          : [{ kind: 'raw', text: cmd, index: 0, path: '' }]
+      const settingValues: string[] = []
       if (envVal !== undefined) {
         cmd = buildCodeModeShellEnvPrefix(envVal, shellKind) + cmd
+        if (envVal && typeof envVal === 'object' && !Array.isArray(envVal)) {
+          for (const val of Object.values(envVal as Record<string, unknown>)) {
+            settingValues.push(String(val))
+          }
+        }
       }
       if (cwdVal !== undefined) {
+        settingValues.push(String(cwdVal))
         const quotedCwd = quoteCodeModeShellArg(cwdVal, shellKind)
         cmd =
           (shellKind === 'powershell'
             ? `Set-Location -LiteralPath ${quotedCwd} -ErrorAction Stop; `
             : `cd ${quotedCwd} && `) + cmd
+      }
+      if (settingValues.length > 0) {
+        checkCodeModeShellSettingsSafety(effectiveParts, settingValues, {
+          shellKind,
+        })
       }
       const shellToolName = shellKind === 'powershell' ? 'PowerShell' : 'Bash'
       onProgress?.({
@@ -721,12 +788,12 @@ export async function executeCodeModeScript(
 
   const dispatchDollar = (first: unknown, values: unknown[]) => {
     if (Array.isArray(first) && Object.hasOwn(first, 'raw')) {
-      const rendered = renderCodeModeShellTemplate(
+      const { cmd, parts } = renderCodeModeShellTemplateWithParts(
         first as readonly string[] & { raw?: readonly string[] },
         values,
         { shellKind, mayLeaveUnquoted },
       )
-      return createShellRunner(rendered)
+      return createShellRunner(cmd, undefined, parts)
     }
     return createShellRunner(
       String(first),

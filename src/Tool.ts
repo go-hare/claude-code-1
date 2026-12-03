@@ -380,7 +380,7 @@ export type ToolUseContext = {
   renderedCommand?: {
     name?: string
     source?: string
-    preloadedBy?: { agentId?: string }
+    preloadedBy?: { agentId?: string; agentType?: string }
   }
   abortController: AbortController
   /**

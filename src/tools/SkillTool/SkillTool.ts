@@ -619,11 +619,16 @@ async function executeForkedSkill(
     contextLayers,
     recordInvocation,
     forkReadFileState,
-  } = await prepareForkedCommandContext(command, args || '', context, {
-    replaceCommandRules: deferRules,
-    freezeCommandDenies: deferRules,
-    deferInvocationRecording: deferRules,
-  })
+  } = await prepareForkedCommandContext(
+    command,
+    args || '',
+    { ...context, skillInvokedBy: 'claude' },
+    {
+      replaceCommandRules: deferRules,
+      freezeCommandDenies: deferRules,
+      deferInvocationRecording: deferRules,
+    },
+  )
   const permissionLayers =
     contextLayers.length > 0
       ? [...(context.permissionLayers ?? []), ...contextLayers]
@@ -948,7 +953,7 @@ async function executeSkillCall(
       commandName,
       args || '', // Pass args if provided
       commands,
-      context,
+      { ...context, skillInvokedBy: 'claude' },
       [],
       coordinatorMain,
     )

@@ -461,12 +461,39 @@ export function AnimatedTerminalTitle({
       .catch(() => {});
   }, [terminalFocused]);
   const [frame, setFrame] = useState(0);
+  const [hookTitle, setHookTitle] = useState<{ text: string; marks?: readonly string[] } | null>(null);
   const effectiveNoPrefix = noPrefix || !isTabTitleMarkBuiltinEnabled();
-  const marked = markedTitle({
-    text: title,
-    status: isAnimating ? 'busy' : 'idle',
-    showsStatus: effectiveNoPrefix,
-  });
+  const status = isAnimating ? 'busy' : 'idle';
+  useEffect(() => {
+    let cancelled = false;
+    void import('../../utils/plugins/functionHooks/uiRender.js')
+      .then(async ({ dispatchUiTitle }) => {
+        const { hasMatchingFunctionHook } = await import('../../utils/plugins/functionHooks/state.js');
+        const input = {
+          text: title,
+          status: status as 'busy' | 'idle',
+          showsStatus: effectiveNoPrefix,
+        };
+        if (!hasMatchingFunctionHook('ui.title', input)) {
+          if (!cancelled) setHookTitle(null);
+          return;
+        }
+        const res = await dispatchUiTitle(input);
+        if (!cancelled) setHookTitle({ text: res.text, marks: res.marks });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [title, status, effectiveNoPrefix]);
+  const marked =
+    hookTitle !== null
+      ? hookTitle
+      : markedTitle({
+          text: title,
+          status,
+          showsStatus: effectiveNoPrefix,
+        });
   const markCount = marked.marks?.length ?? 0;
   useEffect(() => {
     if (!isAnimating) {
@@ -525,7 +552,7 @@ export type TranscriptViewProps = {
   globalKeybindingProps: React.ComponentProps<typeof GlobalKeybindingHandlers>;
   voice: Pick<
     ReturnType<typeof import('../../hooks/useVoiceIntegration.js').useVoiceIntegration>,
-    'handleKeyEvent' | 'stripTrailing' | 'resetAnchor'
+    'handleKeyEvent' | 'cancelRecording' | 'stripTrailing' | 'resetAnchor' | 'canResumeTap' | 'noteStrayKey'
   >;
   onSubmit: React.ComponentProps<typeof CommandKeybindingHandlers>['onSubmit'];
   cancelRequestProps: React.ComponentProps<typeof CancelRequestHandler>;
@@ -655,9 +682,14 @@ export function TranscriptView({
       {feature('VOICE_MODE') ? (
         <VoiceKeybindingHandler
           voiceHandleKeyEvent={voice.handleKeyEvent}
+          voiceCancelRecording={voice.cancelRecording}
           stripTrailing={voice.stripTrailing}
           resetAnchor={voice.resetAnchor}
+          canResumeTap={voice.canResumeTap}
+          noteStrayKey={voice.noteStrayKey}
           isActive={!toolJSX?.isLocalJSXCommand}
+          isComposerShown={false}
+          composerTakesTypedKeys={false}
         />
       ) : null}
       <CommandKeybindingHandlers onSubmit={onSubmit} isActive={!toolJSX?.isLocalJSXCommand} />

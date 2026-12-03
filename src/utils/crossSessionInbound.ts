@@ -314,6 +314,12 @@ export function getPeerInboundCurrentModeClass(): PermissionModeClass {
   return self === null ? 'bypass' : permissionModeClassOf(self)
 }
 
+export function getPeerInboundAlwaysDeliverState():
+  | AlwaysDeliverState
+  | undefined {
+  return getCrossSessionInboundState().alwaysDeliver
+}
+
 export function getPeerInboundAlwaysDeliverScope():
   | AlwaysDeliverScope
   | 'paused'

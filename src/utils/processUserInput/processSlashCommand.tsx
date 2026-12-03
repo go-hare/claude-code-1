@@ -1247,11 +1247,30 @@ async function processSlashCommandBody(
           return resolved.outcome?.kind === 'proceed';
         }
       : undefined;
+    // Official 2.1.334 #2 (`chunk-j88wr9cf.js @23012`): stamp `skillInvokedBy`
+    // (`'claude'` for model-scheduled turns, `'user'` for user-typed/SDK slash
+    // commands, `undefined` → `'other'` for channel/system/unknown origins).
+    const isUserOrSdkSlash =
+      submissionOrigin === undefined &&
+      (wakeupSource === undefined ||
+        wakeupSource === 'typed' ||
+        wakeupSource === 'queued' ||
+        wakeupSource === 'sdk' ||
+        wakeupSource === 'user');
+    const resolvedSkillInvokedBy: 'user' | 'claude' | undefined = modelScheduledOrigin
+      ? 'claude'
+      : isUserOrSdkSlash
+        ? 'user'
+        : undefined;
+    const contextWithSkillInvoker: ProcessUserInputContext = {
+      ...context,
+      skillInvokedBy: context.skillInvokedBy ?? resolvedSkillInvokedBy,
+    };
     const ran = await getMessagesForSlashCommand(
       commandName,
       argsToRun,
       setToolJSX,
-      context,
+      contextWithSkillInvoker,
       precedingInputBlocks,
       imageContentBlocks,
       isAlreadyProcessing,
@@ -2435,7 +2454,7 @@ export async function processPromptSlashCommand(
   return getMessagesForPromptSlashCommand(
     command,
     args,
-    context,
+    { ...context, skillInvokedBy: 'claude' },
     [],
     imageContentBlocks,
     undefined,
@@ -2558,6 +2577,7 @@ async function getMessagesForPromptSlashCommand(
   const result = await getSkillPromptBlocks(command, args, {
     ...context,
     promptShellHandOff,
+    renderedCommand: { name: command.name, source: command.source },
     ...((modelScheduledOrigin || readOnlySkillLoad) && {
       options: {
         ...context.options,

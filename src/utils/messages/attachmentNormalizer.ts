@@ -29,6 +29,11 @@ import { DiagnosticTrackingService } from '../../services/diagnosticTracking.js'
 import type { MessageOrigin, UserMessage } from '../../types/message.js'
 import { isAgentSwarmsEnabled } from '../agentSwarmsEnabled.js'
 import {
+  isDeepTwilightEnabled,
+  modelSupportsMidTurnUserAsHuman,
+} from '../attachments/tasksTeamsHooks.js'
+import { getMainLoopModel } from '../model/model.js'
+import {
   type Attachment,
   type ExtendedAttachment328,
   memoryHeader,
@@ -610,17 +615,36 @@ ${skillsContent}${reloadFooter}`,
           : undefined)) as MessageOrigin | undefined
 
       // Official 2.1.328 (`zu(Q)` = `Q === undefined || Q.kind === 'human'`) &
-      // Official 2.1.332 (#104): mark relayed text `isSynthetic: true` as meta;
-      // otherwise human input drained mid-turn (with `origin === undefined` or
-      // `origin.kind === 'human'`) stays visible as the user's own message.
+      // Official 2.1.332 (#104 `H4n` / `kdr` / `adr` / `j7o`): mark relayed text
+      // `isSynthetic: true` as meta; when a host-owned mid-turn prompt
+      // (`hostsOwnTurn: true`) is drained from SDK / `claude -p`, count it as
+      // the user's own message when `isDeepTwilightEnabled()` and
+      // `modelSupportsMidTurnUserAsHuman(activeModel)` hold, and otherwise mark
+      // it `isMeta: true`.
       const isSyntheticRelayed =
         (attachment as { isSynthetic?: boolean }).isSynthetic === true
+      const isHostMidTurn =
+        (attachment as { hostsOwnTurn?: boolean }).hostsOwnTurn === true
+      let activeModel: string | undefined
+      if (isHostMidTurn) {
+        try {
+          activeModel = getMainLoopModel()
+        } catch {
+          activeModel = undefined
+        }
+      }
+      const hostMidTurnCountsAsHuman =
+        isHostMidTurn &&
+        !isSyntheticRelayed &&
+        isDeepTwilightEnabled() &&
+        modelSupportsMidTurnUserAsHuman(activeModel)
       const isHumanOrigin =
-        !isSyntheticRelayed && (origin === undefined || origin.kind === 'human')
+        !isSyntheticRelayed &&
+        (origin?.kind === 'human' ||
+          (origin === undefined &&
+            (!isHostMidTurn || hostMidTurnCountsAsHuman)))
       const metaProp =
-        isSyntheticRelayed ||
-        (origin !== undefined && !isHumanOrigin) ||
-        attachment.isMeta
+        isSyntheticRelayed || !isHumanOrigin || attachment.isMeta
           ? ({ isMeta: true } as const)
           : {}
 

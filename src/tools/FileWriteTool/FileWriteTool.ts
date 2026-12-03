@@ -593,11 +593,13 @@ export const FileWriteTool = buildTool({
               errorCode: 2,
             }
           }
-          // Official 2.1.334 (#473): even when the unread gate is skipped
-          // (e.g. Code Mode after `/compact`), still compare against the
-          // pre-compaction read baseline so a script cannot overwrite an
-          // outside edit of a file that was read before `/compact`.
+          // Official 2.1.334 (#473 `Vpe`): even when the unread gate is skipped
+          // (e.g. Code Mode after `/compact` or files named by compaction),
+          // compare against `readBeforeCompactionToCompare` so an outside edit
+          // of a pre-compaction baseline (including compare-only entries) is
+          // always detected before overwriting.
           const preCompactRead =
+            deps.readFileState.readBeforeCompactionToCompare?.(fullFilePath) ??
             deps.readFileState.readBeforeCompaction?.(fullFilePath)
           if (
             preCompactRead &&
@@ -793,9 +795,11 @@ export const FileWriteTool = buildTool({
               ) {
                 throw new Error(FILE_UNEXPECTEDLY_MODIFIED_ERROR)
               }
-              // Official 2.1.334 (#473): check pre-compaction read baseline so
-              // Code Mode writes after `/compact` never overwrite outside edits.
+              // Official 2.1.334 (#473 `Vpe`): check pre-compaction compare
+              // baseline (including compare-only / namedByCompaction entries)
+              // so post-compact writes never overwrite outside edits.
               const preCompactRead =
+                readFileState.readBeforeCompactionToCompare?.(fullFilePath) ??
                 readFileState.readBeforeCompaction?.(fullFilePath)
               if (
                 preCompactRead &&

@@ -64,6 +64,7 @@ import { PRESS_ANSWER_MS } from './heldPressStore.js'
 import {
   fillUnappliedRewriteEffect,
   noteHookSkipFirst,
+  recordHooksPassedBy,
   runFunctionHookChain,
 } from './hookChain.js'
 import { handleHostOp } from './hostOp.js'
@@ -364,6 +365,10 @@ export class FunctionHooksWorkerClient
   >()
   private readonly ports = new Map<string, MessagePort>()
   private readonly pendingHostAborts = new Map<string, AbortController>()
+  private readonly openHostStreams = new Map<
+    string,
+    { iter: AsyncIterator<unknown>; ac: AbortController }
+  >()
   private readonly ownerSessionRef: WeakRef<Session> | undefined
   private unregisterCleanup: (() => void) | undefined
   private callCounter = 0
@@ -420,6 +425,23 @@ export class FunctionHooksWorkerClient
     }
     if (message.type === 'hook_failed') {
       this.noteHookFailed(message)
+      return
+    }
+    if (message.type === 'passed_by') {
+      if (message.sighting) {
+        recordHooksPassedBy({
+          plugins: [message.sighting.plugin],
+          event: message.sighting.event,
+          by: message.sighting.by,
+        })
+      }
+      return
+    }
+    if (message.type === 'unhandled') {
+      logForDebugging(
+        `hooks worker unhandled rejection: ${String(message.error ?? '')}`,
+        { level: 'warn' },
+      )
       return
     }
     if (message.type === 'next') {
@@ -714,6 +736,13 @@ export class FunctionHooksWorkerClient
       ac.abort(new Error(reason))
     }
     this.pendingHostAborts.clear()
+    for (const [streamKey, entry] of this.openHostStreams) {
+      this.openHostStreams.delete(streamKey)
+      entry.ac.abort(new Error(reason))
+      if (typeof entry.iter.return === 'function') {
+        void Promise.resolve(entry.iter.return(undefined)).catch(() => {})
+      }
+    }
     for (const [spawnId, iter] of fhState().activeProcessSpawns) {
       fhState().activeProcessSpawns.delete(spawnId)
       if (typeof iter.return === 'function') {
@@ -753,8 +782,158 @@ export class FunctionHooksWorkerClient
           if (abortId) {
             const ac = this.pendingHostAborts.get(abortId)
             this.pendingHostAborts.delete(abortId)
-            ac?.abort(new Error('op aborted'))
+            ac?.abort(new Error(String(message.reason ?? 'op aborted')))
           }
+          if (typeof message.opId === 'number') {
+            const streamKey = `${plugin.name}:${message.opId}`
+            const entry = this.openHostStreams.get(streamKey)
+            if (entry) {
+              entry.ac.abort(new Error(String(message.reason ?? 'op aborted')))
+            }
+          }
+          return
+        }
+        if (message.type === 'op_close') {
+          if (typeof message.opId === 'number') {
+            const streamKey = `${plugin.name}:${message.opId}`
+            const entry = this.openHostStreams.get(streamKey)
+            this.openHostStreams.delete(streamKey)
+            if (entry) {
+              entry.ac.abort(new Error('stream closed'))
+              if (typeof entry.iter.return === 'function') {
+                void Promise.resolve(entry.iter.return(undefined)).catch(
+                  () => {},
+                )
+              }
+            }
+          }
+          return
+        }
+        if (message.type === 'op_pull') {
+          const opId = message.opId
+          const streamKey = `${plugin.name}:${String(opId)}`
+          const openMeta = isEventRecord(message.open)
+            ? message.open
+            : undefined
+          const runPull = async (): Promise<void> => {
+            let entry = this.openHostStreams.get(streamKey)
+            if (!entry) {
+              if (!openMeta) {
+                channel.port1.postMessage({
+                  type: 'op_error',
+                  opId,
+                  error: 'no host stream is open for this opId',
+                })
+                return
+              }
+              const ac = new AbortController()
+              const rawArgs = Array.isArray(openMeta.args)
+                ? [...openMeta.args]
+                : []
+              if (rawArgs.length > 0 && isEventRecord(rawArgs[0])) {
+                rawArgs[0] = { ...rawArgs[0], signal: ac.signal }
+              }
+              const registration =
+                typeof openMeta.registration === 'number'
+                  ? openMeta.registration
+                  : undefined
+              const forwardedOrigin = Array.isArray(openMeta.hookOrigin)
+                ? (openMeta.hookOrigin as readonly HookOriginEntry[])
+                : registration !== undefined
+                  ? ([{ plugin: plugin.name, registration }] as const)
+                  : undefined
+              const rawServing = isEventRecord(openMeta.serving)
+                ? openMeta.serving
+                : undefined
+              const forwardedServing: HookServingContext | undefined =
+                rawServing !== undefined
+                  ? {
+                      ...(typeof rawServing.cwd === 'string' && {
+                        cwd: rawServing.cwd,
+                      }),
+                      ...(typeof rawServing.turnHeld === 'string' && {
+                        turnHeld: rawServing.turnHeld,
+                      }),
+                      ...(Array.isArray(rawServing.listedMedia) && {
+                        listedMedia:
+                          rawServing.listedMedia as readonly string[],
+                      }),
+                      ...(typeof rawServing.isPersonInitiated === 'boolean' && {
+                        isPersonInitiated: rawServing.isPersonInitiated,
+                      }),
+                      ...(typeof rawServing.isDispatchingValue ===
+                        'boolean' && {
+                        isDispatching: () =>
+                          rawServing.isDispatchingValue === true,
+                      }),
+                    }
+                  : undefined
+              const openOp = () =>
+                handleHostOp(String(openMeta.op ?? ''), rawArgs, plugin.name)
+              const openWithServing = () =>
+                forwardedServing !== undefined
+                  ? activeHookServingAls.run(forwardedServing, openOp)
+                  : openOp()
+              const opened = await (forwardedOrigin !== undefined
+                ? activeHookOriginAls.run(forwardedOrigin, openWithServing)
+                : openWithServing())
+              if (
+                opened === null ||
+                typeof opened !== 'object' ||
+                !(Symbol.asyncIterator in (opened as object))
+              ) {
+                channel.port1.postMessage({
+                  type: 'op_result',
+                  opId,
+                  value: { done: true, value: opened },
+                })
+                return
+              }
+              entry = {
+                iter: (opened as AsyncIterable<unknown>)[
+                  Symbol.asyncIterator
+                ](),
+                ac,
+              }
+              this.openHostStreams.set(streamKey, entry)
+            }
+            const step = await entry.iter.next()
+            if (step.done === true) {
+              this.openHostStreams.delete(streamKey)
+            }
+            try {
+              channel.port1.postMessage({
+                type: 'op_result',
+                opId,
+                value: { done: step.done === true, value: step.value },
+              })
+            } catch (cloneErr) {
+              this.openHostStreams.delete(streamKey)
+              entry.ac.abort()
+              if (typeof entry.iter.return === 'function') {
+                void Promise.resolve(entry.iter.return(undefined)).catch(
+                  () => {},
+                )
+              }
+              channel.port1.postMessage({
+                type: 'op_error',
+                opId,
+                error: `a chunk that is not plain data: ${
+                  cloneErr instanceof Error
+                    ? cloneErr.message
+                    : String(cloneErr)
+                }`,
+              })
+            }
+          }
+          void runPull().catch(err => {
+            this.openHostStreams.delete(streamKey)
+            channel.port1.postMessage({
+              type: 'op_error',
+              opId,
+              error: err instanceof Error ? err.message : String(err),
+            })
+          })
           return
         }
         if (message.type !== 'op') return
@@ -856,6 +1035,15 @@ export class FunctionHooksWorkerClient
     const plugin = this.names.get(name)
     if (plugin !== undefined) this.overruns.delete(plugin)
     this.names.delete(name)
+    for (const [streamKey, entry] of this.openHostStreams) {
+      if (streamKey.startsWith(`${name}:`)) {
+        this.openHostStreams.delete(streamKey)
+        entry.ac.abort(new Error('environment unloaded'))
+        if (typeof entry.iter.return === 'function') {
+          void Promise.resolve(entry.iter.return(undefined)).catch(() => {})
+        }
+      }
+    }
     this.ports.get(name)?.close()
     this.ports.delete(name)
     this.post({ type: 'unload', environmentId: name })
@@ -1021,13 +1209,140 @@ export class FunctionHooksWorkerClient
     environmentId: string,
     call: { name: string; method: string; args?: unknown[] },
     callers: unknown[] = [],
+    options?: {
+      stream?: number
+      provided?: unknown
+      hookOrigin?: readonly HookOriginEntry[]
+      signal?: AbortSignal
+    },
   ): Promise<WorkerReply> {
     if (this.died !== undefined) return Promise.reject(new Error(this.died))
     const callId = ++this.callCounter
+    const signal = options?.signal
     return new Promise((resolve, reject) => {
-      this.pendingCalls.set(callId, { resolve, reject })
-      this.post({ type: 'call', callId, environmentId, call, callers })
+      const onAbort = () => {
+        if (this.died === undefined) {
+          this.post({
+            type: 'call_abort',
+            callId,
+            environmentId,
+            reason:
+              signal?.reason instanceof Error
+                ? signal.reason.message
+                : String(signal?.reason ?? 'call aborted'),
+          })
+        }
+      }
+      this.pendingCalls.set(callId, {
+        resolve: reply => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve(reply)
+        },
+        reject: err => {
+          signal?.removeEventListener('abort', onAbort)
+          reject(err)
+        },
+      })
+      try {
+        this.post({
+          type: 'call',
+          callId,
+          environmentId,
+          call,
+          callers,
+          ...(options?.stream !== undefined ? { stream: options.stream } : {}),
+          ...(options?.provided !== undefined
+            ? { provided: options.provided }
+            : {}),
+          ...(options?.hookOrigin !== undefined
+            ? { hookOrigin: options.hookOrigin }
+            : {}),
+        })
+      } catch (err) {
+        this.pendingCalls.delete(callId)
+        signal?.removeEventListener('abort', onAbort)
+        reject(
+          new Error(
+            `$.${call.name}.${call.method}: arguments are not plain data: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          ),
+        )
+        return
+      }
+      if (signal?.aborted) {
+        onAbort()
+      } else {
+        signal?.addEventListener('abort', onAbort, { once: true })
+      }
     })
+  }
+
+  sendDialogClients(site: string, clients: unknown): void {
+    if (this.died !== undefined) return
+    this.post({ type: 'dialog_clients', site, clients })
+  }
+
+  /**
+   * Official 2.1.334 (`aLo`, #195): pull a streaming noun (`async function*`)
+   * across worker IPC using positive `stream` pull IDs and negative `-stream`
+   * close frames so an AsyncGenerator is never cloned over MessagePort.
+   */
+  async *callInterfaceStream<TChunk = unknown, TReturn = unknown>(
+    environmentId: string,
+    call: { name: string; method: string; args?: unknown[] },
+    callers: unknown[] = [],
+    options?: {
+      provided?: unknown
+      hookOrigin?: readonly HookOriginEntry[]
+      signal?: AbortSignal
+    },
+  ): AsyncGenerator<TChunk, TReturn, unknown> {
+    const streamId = ++this.callCounter
+    let opened = false
+    let finished = false
+    try {
+      while (true) {
+        if (options?.signal?.aborted) {
+          throw new Error(`$.${call.name}.${call.method}: aborted`)
+        }
+        const reply = await this.callInterface(
+          environmentId,
+          opened ? { name: call.name, method: call.method, args: [] } : call,
+          callers,
+          {
+            stream: streamId,
+            ...(!opened && options?.provided !== undefined
+              ? { provided: options.provided }
+              : {}),
+            ...(options?.hookOrigin !== undefined
+              ? { hookOrigin: options.hookOrigin }
+              : {}),
+            ...(options?.signal !== undefined
+              ? { signal: options.signal }
+              : {}),
+          },
+        )
+        opened = true
+        const step = isEventRecord(reply.value)
+          ? { done: reply.value.done === true, value: reply.value.value }
+          : { done: true, value: reply.value }
+        if (step.done) {
+          finished = true
+          return step.value as TReturn
+        }
+        yield step.value as TChunk
+      }
+    } finally {
+      if (opened && !finished && this.died === undefined) {
+        void this.callInterface(
+          environmentId,
+          { name: call.name, method: call.method, args: [] },
+          callers,
+          { stream: -streamId },
+        ).catch(() => {})
+      }
+    }
   }
 
   press(
@@ -1103,6 +1418,13 @@ export class FunctionHooksWorkerClient
       ac.abort(new Error('hooks worker stopped'))
     }
     this.pendingHostAborts.clear()
+    for (const [streamKey, entry] of this.openHostStreams) {
+      this.openHostStreams.delete(streamKey)
+      entry.ac.abort(new Error('hooks worker stopped'))
+      if (typeof entry.iter.return === 'function') {
+        void Promise.resolve(entry.iter.return(undefined)).catch(() => {})
+      }
+    }
     for (const port of this.ports.values()) port.close()
     this.ports.clear()
     return this.worker.terminate()

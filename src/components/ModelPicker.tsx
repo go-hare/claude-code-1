@@ -58,11 +58,13 @@ import {
   toPersistableEffort,
   unpinAllEffortLaunchPins,
 } from '../utils/effort.js';
+import { modelSupportsAutoMode } from '../utils/betas.js';
 import { has1mContext } from '../utils/context.js';
 import { isEnvTruthy } from '../utils/envUtils.js';
 import { isModelAlias } from '../utils/model/aliases.js';
 import { isSameFablePickerRow } from '../utils/model/fablePicker.js';
-import { isModelAllowed } from '../utils/model/modelAllowlist.js';
+import { isModelAllowed, stepDownUnavailableDefaultModel } from '../utils/model/modelAllowlist.js';
+import { isAutoModeActive } from '../utils/permissions/autoModeState.js';
 import {
   getCanonicalName,
   getDefaultMainLoopModel,
@@ -657,8 +659,15 @@ export function ModelPicker({
   );
 
   function commitSelection(value: string, persistAsDefault: boolean): void {
+    const selected =
+      value === NO_PREFERENCE
+        ? resolveDefaultPickerModelPick(undefined, {
+            isAutoMode: isAutoModeActive(),
+            isAutoModeSupported: modelSupportsAutoMode,
+          })
+        : value;
     if (persistAsDefault) {
-      onSetDefault?.(value === NO_PREFERENCE ? null : value);
+      onSetDefault?.(selected);
     }
     const selectedModel = resolveOptionModel(value);
     const effortForModel: EffortLevel | undefined =
@@ -707,7 +716,6 @@ export function ModelPicker({
     const selectedEffort =
       hasToggledEffort && selectedModel && modelSupportsEffort(selectedModel) ? effortForModel : undefined;
     const deferredCommit = deferEffortApply ? commitEffort : undefined;
-    const selected = value === NO_PREFERENCE ? null : value;
     onSelect(selected, selectedEffort, deferredCommit);
   }
 
@@ -943,9 +951,37 @@ export function ModelPicker({
   return <Pane color="permission">{content}</Pane>;
 }
 
+/**
+ * Official 2.1.332 (#101): when the user picks "Default" in `/model` and the
+ * resolved default model is unavailable/blocked, step down to an older allowed
+ * model (respecting active auto mode via `isAutoModeSupported`). Returns `null`
+ * when the default itself is allowed or no step-down candidate exists.
+ */
+export function resolveDefaultPickerModelPick(
+  defaultModel?: string,
+  opts?: {
+    isAllowed?: (model: string) => boolean;
+    isAutoMode?: boolean;
+    isAutoModeSupported?: (model: string) => boolean;
+  },
+): string | null {
+  const base = defaultModel ?? getDefaultMainLoopModel();
+  const allowed = opts?.isAllowed ?? isModelAllowed;
+  if (allowed(base)) return null;
+  return stepDownUnavailableDefaultModel(base, {
+    isAllowed: allowed,
+    isAutoMode: opts?.isAutoMode ?? isAutoModeActive(),
+    isAutoModeSupported: opts?.isAutoModeSupported ?? modelSupportsAutoMode,
+  });
+}
+
 function resolveOptionModel(value?: string): string | undefined {
   if (!value) return undefined;
-  return value === NO_PREFERENCE ? getDefaultMainLoopModel() : parseUserSpecifiedModel(value);
+  if (value === NO_PREFERENCE) {
+    const base = getDefaultMainLoopModel();
+    return resolveDefaultPickerModelPick(base) ?? base;
+  }
+  return parseUserSpecifiedModel(value);
 }
 
 /**

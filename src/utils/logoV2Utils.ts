@@ -1,3 +1,5 @@
+import { mkdir, readFile, writeFile } from 'fs/promises'
+import { dirname, join } from 'path'
 import { coerce } from 'semver'
 import stripAnsi from 'strip-ansi'
 import { getDirectConnectServerUrl, getSessionId } from '../bootstrap/state.js'
@@ -6,7 +8,7 @@ import type { LogOption } from '../types/logs.js'
 import { getSubscriptionName, isClaudeAISubscriber } from './auth.js'
 import { getGlobalConfig } from './config.js'
 import { getCwd } from './cwd.js'
-import { isEnvTruthy } from './envUtils.js'
+import { getClaudeConfigHomeDir, isEnvTruthy } from './envUtils.js'
 import { getDisplayPath } from './file.js'
 import {
   truncate,
@@ -61,9 +63,52 @@ export type ProgramBadgeInfo = {
   isWarning: boolean
 }
 
-const programBadgesBySession = new RootSessionSlot<{
+type ProgramBadgesStoreState = {
   byModel: Map<string, ProgramBadgeEntry>
-}>(() => ({ byModel: new Map() }))
+  version: number
+  fetchedAt: number
+  listeners: Set<() => void>
+}
+
+const programBadgesBySession = new RootSessionSlot<ProgramBadgesStoreState>(
+  () => ({
+    byModel: new Map(),
+    version: 0,
+    fetchedAt: 0,
+    listeners: new Set(),
+  }),
+)
+
+function notifyProgramBadgeListeners(slot: ProgramBadgesStoreState): void {
+  slot.version++
+  for (const listener of slot.listeners) {
+    try {
+      listener()
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+/**
+ * Official 2.1.332 #8 (`le` / `programBadgeRows` in `chunk-hgmjaxv3.js`):
+ * External-store subscribe/snapshot pair for `useSyncExternalStore` in
+ * `CondensedLogo` so program badges live-update when bootstrap / catalog /
+ * `.badges.json` hydration completes.
+ */
+export function subscribeSessionModelProgramBadges(
+  listener: () => void,
+): () => void {
+  const slot = programBadgesBySession.of(getBootstrapSession())
+  slot.listeners.add(listener)
+  return () => {
+    slot.listeners.delete(listener)
+  }
+}
+
+export function getSessionModelProgramBadgesVersion(): number {
+  return programBadgesBySession.of(getBootstrapSession()).version
+}
 
 /**
  * Official 2.1.332 #8: record per-model Cyber Verification Program / program
@@ -72,6 +117,7 @@ const programBadgesBySession = new RootSessionSlot<{
  */
 export function setSessionModelProgramBadges(
   entries: Record<string, ProgramBadgeEntry | undefined>,
+  fetchedAt: number = Date.now(),
 ): void {
   const slot = programBadgesBySession.of(getBootstrapSession())
   slot.byModel.clear()
@@ -80,10 +126,148 @@ export function setSessionModelProgramBadges(
       slot.byModel.set(modelId.toLowerCase(), badge)
     }
   }
+  slot.fetchedAt = fetchedAt
+  notifyProgramBadgeListeners(slot)
 }
 
 export function clearSessionModelProgramBadges(): void {
-  programBadgesBySession.of(getBootstrapSession()).byModel.clear()
+  const slot = programBadgesBySession.of(getBootstrapSession())
+  slot.byModel.clear()
+  slot.fetchedAt = 0
+  notifyProgramBadgeListeners(slot)
+}
+
+type PersistedProgramBadgesPayload = {
+  version: number
+  fetchedAt: number
+  models: Array<{
+    id: string
+    program_badge?: ProgramBadgeEntry
+  }>
+}
+
+/**
+ * Official 2.1.334 `ne(scope)` (`chunk-cbejg3nd.js @13701`):
+ * Resolve the `.badges.json` disk cache path for the active claude.ai OAuth
+ * account scope.
+ */
+export function getSessionProgramBadgesCachePath(scopeKey?: string): string {
+  const rawScope =
+    scopeKey ??
+    getGlobalConfig().oauthAccount?.organizationUuid ??
+    getGlobalConfig().oauthAccount?.accountUuid ??
+    'default'
+  const safeScope = rawScope.replace(/[^A-Za-z0-9._-]/g, '_') || 'default'
+  return join(
+    getClaudeConfigHomeDir(),
+    'cache',
+    'model-catalog',
+    `${safeScope}.badges.json`,
+  )
+}
+
+/**
+ * Extract a `Record<string, ProgramBadgeEntry>` from catalog or bootstrap
+ * model rows that carry a `program_badge` field.
+ */
+export function extractProgramBadgesFromRows(
+  rows: ReadonlyArray<{
+    id?: string
+    apiName?: string
+    program_badge?: ProgramBadgeEntry | null
+  }>,
+): Record<string, ProgramBadgeEntry> {
+  const out: Record<string, ProgramBadgeEntry> = {}
+  for (const row of rows) {
+    const id = row.id ?? row.apiName
+    const badge = row.program_badge
+    if (
+      typeof id === 'string' &&
+      id.trim() !== '' &&
+      badge &&
+      typeof badge.message === 'string' &&
+      badge.message.trim() !== ''
+    ) {
+      out[id] = {
+        message: badge.message,
+        ...(badge.variant !== undefined ? { variant: badge.variant } : {}),
+      }
+    }
+  }
+  return out
+}
+
+/**
+ * Official 2.1.334 `WXt` (`chunk-cbejg3nd.js @14261`):
+ * Update in-memory `programBadgesBySession` (notifying subscribers) and
+ * persist the compact `.badges.json` cache file on disk.
+ */
+export async function persistSessionModelProgramBadges(
+  entries: Record<string, ProgramBadgeEntry | undefined>,
+  opts?: {
+    fetchedAt?: number
+    cachePath?: string
+    scopeKey?: string
+  },
+): Promise<void> {
+  const fetchedAt = opts?.fetchedAt ?? Date.now()
+  setSessionModelProgramBadges(entries, fetchedAt)
+  const payload: PersistedProgramBadgesPayload = {
+    version: 1,
+    fetchedAt,
+    models: Object.entries(entries)
+      .filter(
+        (pair): pair is [string, ProgramBadgeEntry] =>
+          pair[1] !== undefined && typeof pair[1].message === 'string',
+      )
+      .map(([id, badge]) => ({ id, program_badge: badge })),
+  }
+  const cachePath =
+    opts?.cachePath ?? getSessionProgramBadgesCachePath(opts?.scopeKey)
+  try {
+    await mkdir(dirname(cachePath), { recursive: true, mode: 0o700 })
+    await writeFile(cachePath, JSON.stringify(payload), {
+      encoding: 'utf8',
+      mode: 0o600,
+    })
+  } catch {
+    // Best-effort cache write — never disrupt startup or bootstrap
+  }
+}
+
+/**
+ * Official 2.1.334 `IWr` (`chunk-cbejg3nd.js @14465`):
+ * Rehydrate program badges from `.badges.json` when the on-disk entry is newer
+ * than the session's current `fetchedAt`, notifying `useSyncExternalStore`
+ * subscribers so `CondensedLogo` updates immediately.
+ */
+export async function rehydrateSessionModelProgramBadges(opts?: {
+  cachePath?: string
+  scopeKey?: string
+}): Promise<boolean> {
+  const cachePath =
+    opts?.cachePath ?? getSessionProgramBadgesCachePath(opts?.scopeKey)
+  try {
+    const raw = await readFile(cachePath, 'utf8')
+    const parsed = JSON.parse(raw) as Partial<PersistedProgramBadgesPayload>
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.fetchedAt !== 'number' ||
+      !Array.isArray(parsed.models)
+    ) {
+      return false
+    }
+    const slot = programBadgesBySession.of(getBootstrapSession())
+    if (parsed.fetchedAt <= slot.fetchedAt) {
+      return false
+    }
+    const extracted = extractProgramBadgesFromRows(parsed.models)
+    setSessionModelProgramBadges(extracted, parsed.fetchedAt)
+    return true
+  } catch {
+    return false
+  }
 }
 
 /**

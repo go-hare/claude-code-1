@@ -1,6 +1,8 @@
 import { feature } from 'bun:bundle';
 import * as React from 'react';
+import { BLACK_CIRCLE } from '../../constants/figures.js';
 import { useSettings } from '../../hooks/useSettings.js';
+import { useOptionalAppState } from '../../state/AppState.js';
 import { Box, Text, useAnimationFrame } from '@anthropic/ink';
 import { interpolateColor, toRGBColor } from '../Spinner/utils.js';
 
@@ -19,9 +21,18 @@ export function VoiceIndicator(props: Props): React.ReactNode {
   return <VoiceIndicatorImpl {...props} />;
 }
 
-function VoiceIndicatorImpl({ voiceState }: Props): React.ReactNode {
+export function VoiceIndicatorImpl({ voiceState }: Props): React.ReactNode {
+  const voiceMode = useOptionalAppState(s => (s.settings.voice?.mode === 'tap' ? 'tap' : 'hold'), 'hold');
   switch (voiceState) {
     case 'recording':
+      if (voiceMode === 'tap') {
+        return (
+          <Text>
+            <Text color="error">{BLACK_CIRCLE} REC</Text>
+            <Text dimColor> · tap to send</Text>
+          </Text>
+        );
+      }
       return <Text dimColor>listening…</Text>;
     case 'processing':
       return <ProcessingShimmer />;
@@ -45,7 +56,7 @@ function ProcessingShimmer(): React.ReactNode {
   const [ref, time] = useAnimationFrame(reducedMotion ? null : 50);
 
   if (reducedMotion) {
-    return <Text color="warning">Voice: processing…</Text>;
+    return <Text color="warning">Transcribing…</Text>;
   }
 
   const elapsedSec = time / 1000;
@@ -54,7 +65,7 @@ function ProcessingShimmer(): React.ReactNode {
 
   return (
     <Box ref={ref}>
-      <Text color={color}>Voice: processing…</Text>
+      <Text color={color}>Transcribing…</Text>
     </Box>
   );
 }

@@ -152,6 +152,10 @@ function normalizeCacheKey(key: string): string {
 export class FileStateCache {
   private cache: LRUCache<string, FileState>
   private readsBeforeCompaction: LRUCache<string, FileState> | undefined
+  /** Official 2.1.334 #473 (`chunk-6ctk7c03.js`): paths kept only for staleness compare, hidden from `readBeforeCompaction()`. */
+  private readsBeforeCompactionToCompareOnly = new Set<string>()
+  /** Official 2.1.334 #473 (`chunk-6ctk7c03.js`): paths named by compaction summaries/attachments. */
+  private namedByCompactionPaths = new Set<string>()
   private everHeld = new Set<string>()
   private startOnly = new Set<string>()
 
@@ -184,6 +188,22 @@ export class FileStateCache {
 
   startOnlyPaths(): string[] {
     return [...this.startOnly]
+  }
+
+  markNamedByCompaction(key: string): void {
+    this.namedByCompactionPaths.add(normalizeCacheKey(key))
+  }
+
+  namedByCompaction(key: string): boolean {
+    return this.namedByCompactionPaths.has(normalizeCacheKey(key))
+  }
+
+  namedByCompactionPathList(): string[] {
+    return [...this.namedByCompactionPaths]
+  }
+
+  markReadBeforeCompactionToCompareOnly(key: string): void {
+    this.readsBeforeCompactionToCompareOnly.add(normalizeCacheKey(key))
   }
 
   holdsOnlyStartOf(key: string): boolean {
@@ -231,6 +251,7 @@ export class FileStateCache {
     this.cache.set(normalized, nextEntry)
     if (fullFileRead) {
       this.readsBeforeCompaction?.delete(normalized)
+      this.readsBeforeCompactionToCompareOnly.delete(normalized)
     }
     this.remember(normalized)
     return this
@@ -254,17 +275,22 @@ export class FileStateCache {
   delete(key: string): boolean {
     const normalized = normalizeCacheKey(key)
     this.readsBeforeCompaction?.delete(normalized)
+    this.readsBeforeCompactionToCompareOnly.delete(normalized)
     return this.cache.delete(normalized)
   }
 
   clear(): void {
     this.cache.clear()
     this.readsBeforeCompaction = undefined
+    this.readsBeforeCompactionToCompareOnly.clear()
+    this.namedByCompactionPaths.clear()
   }
 
   /**
-   * Official 2.1.326 (#241): preserve hash-only metadata for previously read
-   * files across compaction so post-compact reads/edits avoid slow full diffs.
+   * Official 2.1.326 (#241) + 2.1.334 (#473): preserve hash-only metadata for
+   * previously read files across compaction, along with compare-only and
+   * `namedByCompactionPaths` tracking so post-compact writes still detect
+   * outside edits.
    */
   clearForCompaction(): void {
     const retained =
@@ -274,13 +300,33 @@ export class FileStateCache {
       const val = entry.value
       if (!val.isPartialView && !val.refreshedBehindModel && !retained.has(k)) {
         retained.set(k, { ...val, content: '' })
+        this.readsBeforeCompactionToCompareOnly.delete(k)
       }
     }
+    const preservedCompareOnly = [...this.readsBeforeCompactionToCompareOnly]
+    const preservedNamed = [...this.namedByCompactionPaths]
     this.clear()
     this.readsBeforeCompaction = retained
+    for (const k of preservedCompareOnly) {
+      this.readsBeforeCompactionToCompareOnly.add(k)
+    }
+    for (const k of preservedNamed) {
+      this.namedByCompactionPaths.add(k)
+    }
   }
 
   readBeforeCompaction(key: string): FileState | undefined {
+    const normalized = normalizeCacheKey(key)
+    return this.readsBeforeCompactionToCompareOnly.has(normalized)
+      ? undefined
+      : this.readsBeforeCompaction?.peek(normalized)
+  }
+
+  /**
+   * Official 2.1.334 #473 (`chunk-6ctk7c03.js`): read pre-compaction baseline
+   * for staleness comparison even when the path is compare-only.
+   */
+  readBeforeCompactionToCompare(key: string): FileState | undefined {
     return this.readsBeforeCompaction?.peek(normalizeCacheKey(key))
   }
 
@@ -289,11 +335,13 @@ export class FileStateCache {
     const entry = this.cache.peek(normalized)
     if (entry !== undefined && !entry.refreshedBehindModel) {
       this.readsBeforeCompaction?.set(normalized, { ...entry, content: '' })
+      this.readsBeforeCompactionToCompareOnly.delete(normalized)
     }
   }
 
   forgetReadsBeforeCompaction(): void {
     this.readsBeforeCompaction = undefined
+    this.readsBeforeCompactionToCompareOnly.clear()
   }
 
   copyReadsBeforeCompactionFrom(other: FileStateCache): void {
@@ -302,6 +350,12 @@ export class FileStateCache {
         max: this.cache.max,
       })
       this.readsBeforeCompaction.load(other.readsBeforeCompaction.dump())
+      for (const k of other.readsBeforeCompactionToCompareOnly) {
+        this.readsBeforeCompactionToCompareOnly.add(k)
+      }
+    }
+    for (const k of other.namedByCompactionPaths) {
+      this.namedByCompactionPaths.add(k)
     }
   }
 
@@ -391,6 +445,9 @@ export function mergeFileStateCaches(
     if (!existing || fileState.timestamp > existing.timestamp) {
       merged.set(filePath, fileState)
     }
+  }
+  for (const p of second.namedByCompactionPathList()) {
+    merged.markNamedByCompaction(p)
   }
   return merged
 }

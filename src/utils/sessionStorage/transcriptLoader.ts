@@ -245,6 +245,7 @@ export async function loadTranscriptFromFile(
               latestPluginTranscriptState,
           }
         : {}),
+      ...(readTruncated ? { readTruncated: true } : {}),
     }
     // densable 2.1.223 #8 — prefer last relocated stamp for projectPath
     const relocated = relocatedCwds.get(sessionId)
@@ -349,6 +350,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       historySuppressed,
       pluginTranscriptStates,
       latestPluginTranscriptState,
+      readTruncated,
     } = await loadTranscriptFile(sessionFile)
 
     // Official 2.1.334 (#460 `Wut` in `chunk-gd6s5pqh.js`): when a transcript
@@ -463,6 +465,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
         ...(restoredPluginTranscriptState !== undefined
           ? { pluginTranscriptState: restoredPluginTranscriptState }
           : {}),
+        ...(readTruncated ? { readTruncated: true } : {}),
       }
       return hydratedEmpty
     }
@@ -587,6 +590,7 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       ...(restoredPluginTranscriptState !== undefined
         ? { pluginTranscriptState: restoredPluginTranscriptState }
         : {}),
+      ...(readTruncated ? { readTruncated: true } : {}),
     }
     return hydratedFull
   } catch {
@@ -2758,6 +2762,7 @@ export async function loadAllLogsFromSessionFile(
     historySuppressed,
     pluginTranscriptStates,
     latestPluginTranscriptState,
+    readTruncated,
   } = await loadTranscriptFile(sessionFile, { keepAllLeaves: true })
 
   if (messages.size === 0) return []
@@ -2865,6 +2870,7 @@ export async function loadAllLogsFromSessionFile(
               latestPluginTranscriptState,
           }
         : {}),
+      ...(readTruncated ? { readTruncated: true } : {}),
     })
   }
 

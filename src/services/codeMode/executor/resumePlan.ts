@@ -2,6 +2,7 @@
  * Code Mode session resume planner, transcript `replMode` inference,
  * interrupted-script detection, and cloud-move refusal helpers.
  */
+import { enqueueReplEvalPollEvent } from '../../../utils/messageQueueManager.js'
 import { saveReplMode } from '../../../utils/sessionStorage.js'
 import {
   CODE_MODE_ENV_VAR,
@@ -276,6 +277,11 @@ export function didSessionEndDuringCodeModeScript(
 
 const NO_SUCH_TOOL_PREFIX = '<tool_use_error>Error: No such tool available: '
 const REPL_UNAVAILABLE_PREFIX = 'Error: REPL tool is not available'
+const REPL_OUTPUT_HEAD_RE = /^\s*(?:<repl-output[\s>]|\(dispatched #\d+\))/
+const CARRIED_MOD_MARKER_PREFIXES = [
+  '<artifact-content-authored-by-others/>',
+  '<remote-control-device-report/>',
+] as const
 const REPL_TOOL_NAMES_FOR_INFERENCE = new Set(['REPL', 'Eval'])
 const ORDINARY_PRIMITIVE_TOOLS_FOR_INFERENCE = new Set([
   'Bash',
@@ -290,6 +296,105 @@ const ORDINARY_PRIMITIVE_TOOLS_FOR_INFERENCE = new Set([
   'WebFetch',
   'WebSearch',
 ])
+
+/**
+ * Official 2.1.334 `QCe` (`chunk-8t1h1tjf.js @1348`): strip carried mod-added
+ * marker wrapper lines before matching `<repl-output>` or `(dispatched #N)`.
+ */
+function stripModWrapperPrefix(text: string): string {
+  let out = text
+  for (const marker of CARRIED_MOD_MARKER_PREFIXES) {
+    if (out.startsWith(`${marker}\n`)) {
+      out = out.slice(marker.length + 1)
+    }
+  }
+  return out
+}
+
+/**
+ * Official 2.1.334 `svs` (`chunk-2kr4mcb7.js @1239`): lost async eval text
+ * when Claude Code exited before a dispatched async REPL eval settled.
+ */
+export function formatLostAsyncEvalNotice(evalId: number): string {
+  return `eval #${evalId} never settled: the process that was running it exited. Its result is lost and the script is no longer running; a command it had started may have run on.`
+}
+
+/**
+ * Official 2.1.334 `h` (`chunk-2kr4mcb7.js @1380`): lost async eval text for
+ * resumed subagents whose async REPL eval never reported back.
+ */
+export function formatLostSubagentAsyncEvalNotice(evalId: number): string {
+  return `eval #${evalId} never reported back: your earlier run ended or was stopped, or Claude Code exited, before its result reached you. Its result is lost and the script is no longer running. A command the script had started may still have run to completion.`
+}
+
+function isRecordedBeforeCurrentProcess(recordedAt?: string): boolean {
+  if (recordedAt === undefined) return true
+  const parsed = Date.parse(recordedAt)
+  if (!Number.isFinite(parsed)) return true
+  return parsed < performance.timeOrigin
+}
+
+/**
+ * Official 2.1.334 `bQd` (`chunk-2kr4mcb7.js @3597`, #469): report unsettled
+ * async REPL evals from a previous process by enqueueing a `status="lost"`
+ * `repl_eval` poll event for each unsettled eval.
+ */
+export function reportLostReplEvals(
+  messagesOrUnsettled:
+    | readonly ResumedTranscriptMessageLike[]
+    | ReadonlyArray<{ toolUseId: string; evalId: number; recordedAt?: string }>
+    | undefined,
+  opts?: { startsTurn?: boolean; agentId?: string; isSubagent?: boolean },
+): number {
+  if (!messagesOrUnsettled || messagesOrUnsettled.length === 0) return 0
+  const first = messagesOrUnsettled[0] as Record<string, unknown>
+  const unsettled =
+    first && typeof first.evalId === 'number'
+      ? (messagesOrUnsettled as ReadonlyArray<{
+          toolUseId: string
+          evalId: number
+          recordedAt?: string
+        }>)
+      : findUnsettledAsyncReplEvals(
+          messagesOrUnsettled as readonly ResumedTranscriptMessageLike[],
+        )
+  const lost = opts?.isSubagent
+    ? unsettled
+    : unsettled.filter(e => isRecordedBeforeCurrentProcess(e.recordedAt))
+  if (lost.length === 0) return 0
+  const formatText = opts?.isSubagent
+    ? formatLostSubagentAsyncEvalNotice
+    : formatLostAsyncEvalNotice
+  const startsTurn = opts?.startsTurn ?? true
+  for (const entry of lost) {
+    enqueueReplEvalPollEvent({
+      evalId: entry.evalId,
+      content: formatText(entry.evalId),
+      status: 'lost',
+      startsTurn,
+      ...(opts?.agentId !== undefined ? { agentId: opts.agentId } : {}),
+    })
+  }
+  return lost.length
+}
+
+/**
+ * Official 2.1.334 `AQd` (`chunk-2kr4mcb7.js @4156`, #469): report unsettled
+ * async REPL evals for a resumed subagent.
+ */
+export function reportLostSubagentReplEvals(
+  messages: readonly ResumedTranscriptMessageLike[] | undefined,
+  agentId: string,
+  trackedEvalIds?: ReadonlySet<number>,
+): number {
+  const unsettled = findUnsettledAsyncReplEvals(messages).filter(
+    e => !trackedEvalIds?.has(e.evalId),
+  )
+  return reportLostReplEvals(unsettled, {
+    agentId,
+    isSubagent: true,
+  })
+}
 
 function extractToolResultBlockText(content: unknown): string {
   if (typeof content === 'string') return content
@@ -346,20 +451,36 @@ export function inferReplModeFromMessages(
           content?: unknown
         }
         if (typeof rec.tool_use_id !== 'string') continue
-        const text = extractToolResultBlockText(rec.content)
+        // Official 2.1.334 `_` (`chunk-3kr8yyap.js @29023`): strip mod-added
+        // wrapper prefix (`QCe(s) || u`) before matching `<repl-output>` or
+        // `(dispatched #N)`.
+        const headBlocks = Array.isArray(rec.content)
+          ? rec.content.slice(0, 2)
+          : [rec.content]
+        const [firstText = '', secondText = ''] = headBlocks.map(item =>
+          typeof item === 'string'
+            ? item
+            : item &&
+                typeof item === 'object' &&
+                (item as { type?: unknown }).type === 'text' &&
+                typeof (item as { text?: unknown }).text === 'string'
+              ? (item as { text: string }).text
+              : '',
+        )
         if (rec.is_error !== true) {
-          if (
-            !text.startsWith(NO_SUCH_TOOL_PREFIX) &&
-            !text.startsWith(REPL_UNAVAILABLE_PREFIX)
-          ) {
+          const stripped =
+            firstText === ''
+              ? ''
+              : stripModWrapperPrefix(firstText) || secondText
+          if (REPL_OUTPUT_HEAD_RE.test(stripped)) {
             replResult.add(rec.tool_use_id)
           }
           inPool.add(rec.tool_use_id)
           continue
         }
         if (
-          !text.startsWith(NO_SUCH_TOOL_PREFIX) &&
-          !text.startsWith(REPL_UNAVAILABLE_PREFIX)
+          !firstText.startsWith(NO_SUCH_TOOL_PREFIX) &&
+          !firstText.startsWith(REPL_UNAVAILABLE_PREFIX)
         ) {
           inPool.add(rec.tool_use_id)
         }
@@ -414,12 +535,18 @@ function isSandboxHostListsBlockingCodeMode(): boolean {
   return typeof maybeFn === 'function' ? maybeFn() === true : false
 }
 
-function buildCodeModeTakenOutReminder(header: string): string {
+function buildCodeModeTakenOutReminder(
+  header: string,
+  messages?: readonly ResumedTranscriptMessageLike[],
+): string {
   return [
     header,
     'Do not call REPL or Eval. They may still be in your tool list, but every call to them is refused. Disregard their descriptions, including the statement that you have no other tools.',
     'Use your other tools instead.',
     'The variables and functions that your earlier scripts defined are gone.',
+    ...findUnsettledAsyncReplEvals(messages).map(o =>
+      formatLostAsyncEvalNotice(o.evalId),
+    ),
     `If this conversation later continues in a session that gives you no tools other than REPL and Eval, ${CODE_MODE_NAME} is on there: disregard this reminder.`,
   ].join('\n- ')
 }
@@ -576,6 +703,7 @@ export function planCodeModeFromSession(
         notice,
         reminder: buildCodeModeTakenOutReminder(
           `${CODE_MODE_NAME} is off in this session.`,
+          session.messages,
         ),
       },
     }
@@ -608,7 +736,10 @@ export function planCodeModeFromSession(
  * marks the resumed REPL context as started empty (#87), and persists the
  * resulting `replMode` state to session storage.
  */
-export function applyCodeModePlan(plan: CodeModeResumePlan): void {
+export function applyCodeModePlan(
+  plan: CodeModeResumePlan,
+  opts?: { startsTurn?: boolean },
+): void {
   if (plan.unpin) {
     unpinCodeMode()
   } else if (plan.pin !== undefined) {
@@ -616,6 +747,11 @@ export function applyCodeModePlan(plan: CodeModeResumePlan): void {
   }
   if (plan.startedEmptyNote !== undefined) {
     setReplConversationResumed(true)
+  }
+  if (plan.unsettledAsyncEvals && plan.unsettledAsyncEvals.length > 0) {
+    reportLostReplEvals(plan.unsettledAsyncEvals, {
+      startsTurn: opts?.startsTurn ?? plan.waitForNextPrompt !== true,
+    })
   }
   try {
     saveReplMode(isCodeModeEnabled())

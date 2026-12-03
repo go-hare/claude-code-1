@@ -23,7 +23,10 @@ import {
 } from '@anthropic/ink';
 import { useRegisterOverlay } from '../../context/overlayContext.js';
 import { useKeybindings } from '../../keybindings/useKeybinding.js';
-import type { LocalWorkflowTaskState } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js';
+import {
+  formatWorkflowResumePrompt,
+  type LocalWorkflowTaskState,
+} from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js';
 import type { SdkWorkflowAgentProgress, SdkWorkflowProgress } from '../../types/workflowProgress.js';
 import { formatDuration, truncateToWidth } from '../../utils/format.js';
 import { plural } from '../../utils/stringUtils.js';
@@ -70,6 +73,7 @@ type Props = {
   onSkipAgent?: (agentId: string) => void;
   onRetryAgent?: (agentId: string) => void;
   onPause?: () => void;
+  onResume?: (resumePrompt: string) => void;
   initialPhaseIndex?: number;
   /** Reserve reply rows when not in a modal. */
   promptVisibleBelow?: boolean;
@@ -653,6 +657,7 @@ export function WorkflowDetailDialog({
   onSkipAgent,
   onRetryAgent,
   onPause,
+  onResume,
   initialPhaseIndex,
   promptVisibleBelow = false,
 }: Props): React.ReactNode {
@@ -813,6 +818,8 @@ export function WorkflowDetailDialog({
   const canRetryAgent = liveSelected && Boolean(onRetryAgent);
   const canStopWorkflow = running && Boolean(onKill) && level === 'phases';
   const canPauseWorkflow = running && Boolean(onPause);
+  const canResumeWorkflow =
+    task.status === 'paused' && Boolean(task.workflowFile) && Boolean(task.workflowRunId) && Boolean(onResume);
 
   const handleKeyDown = (e: KeyboardEvent): void => {
     if (e.ctrl || e.meta) return;
@@ -891,9 +898,10 @@ export function WorkflowDetailDialog({
       onRetryAgent?.(selectedAgent.agentId ?? String(selectedAgent.index));
       return;
     }
-    if (e.key === 'p' && canPauseWorkflow) {
+    if (e.key === 'p' && (canPauseWorkflow || canResumeWorkflow)) {
       e.preventDefault();
-      onPause?.();
+      if (canPauseWorkflow) onPause?.();
+      else if (canResumeWorkflow) onResume?.(formatWorkflowResumePrompt(task));
     }
   };
 
@@ -926,6 +934,7 @@ export function WorkflowDetailDialog({
   if (canStopWorkflow) hints.push('x stop workflow');
   if (canRetryAgent) hints.push('r restart');
   if (canPauseWorkflow) hints.push('p pause');
+  else if (canResumeWorkflow) hints.push('p resume');
   if (level === 'agents' && phases.length > 0) {
     hints.push(filterLabel ? `f filter: ${filterLabel}` : 'f filter');
   }

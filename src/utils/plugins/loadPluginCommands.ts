@@ -516,6 +516,10 @@ function createPluginCommand(
           finalContent,
           {
             ...context,
+            renderedCommand: context.renderedCommand ?? {
+              name: commandName,
+              source: 'plugin',
+            },
             getAppState() {
               const appState = context.getAppState()
               return {

@@ -256,6 +256,25 @@ export async function ensurePublishedModelCatalogLoaded(opts?: {
         state.activePublishedCatalogSource = res.source.kind
         state.byId = rebuilt.byId
         state.byProviderId = rebuilt.byProviderId
+        try {
+          const {
+            extractProgramBadgesFromRows,
+            persistSessionModelProgramBadges,
+          } =
+            // eslint-disable-next-line @typescript-eslint/no-require-imports
+            require('../logoV2Utils.js') as typeof import('../logoV2Utils.js')
+          const catalogBadges = extractProgramBadgesFromRows(
+            res.document.models as ReadonlyArray<{
+              id?: string
+              program_badge?: { message: string; variant?: string } | null
+            }>,
+          )
+          if (Object.keys(catalogBadges).length > 0) {
+            void persistSessionModelProgramBadges(catalogBadges)
+          }
+        } catch {
+          // isolation — optional
+        }
       }
     } catch {
       // Fail open to compiled catalog

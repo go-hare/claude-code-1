@@ -326,6 +326,10 @@ const command = {
       promptContent,
       {
         ...context,
+        renderedCommand: context.renderedCommand ?? {
+          name: 'commit-push-pr',
+          source: 'builtin',
+        },
         getAppState() {
           const appState = context.getAppState()
           return {

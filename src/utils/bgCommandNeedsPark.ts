@@ -89,29 +89,32 @@ export async function writeBgCommandNeedsPark(
   if (!short && !process.env.CLAUDE_JOB_DIR) return { kind: 'refused' }
   if (!short) return { kind: 'refused' }
   try {
-    const { readBgJobState, writeBgJobState } = await import(
-      '../daemon/jobState.js'
-    )
-    const n = readBgJobState(short)
-    if (!n) return { kind: 'refused' }
-    if (n.tempo === 'blocked' && n.needs === needs) return { kind: 'already' }
-    if (n.tempo === 'blocked' && n.needs !== EMPTY_PROMPT_NEEDS) {
-      return { kind: 'refused' }
-    }
-    const prior: Prior = {
-      tempo: n.tempo,
-      needs: n.needs,
-      detail: n.detail,
-    }
-    const next: BgJobState = {
-      ...n,
-      tempo: 'blocked',
-      detail,
-      needs,
-      updatedAt: new Date().toISOString(),
-    }
-    writeBgJobState(short, next)
-    return { kind: 'wrote', prior }
+    const { readBgJobState, withOwnJobStateLock, writeBgJobState } =
+      await import('../daemon/jobState.js')
+    return await withOwnJobStateLock(short, () => {
+      const n = readBgJobState(short)
+      if (!n) return { kind: 'refused' } as const
+      if (n.tempo === 'blocked' && n.needs === needs) {
+        return { kind: 'already' } as const
+      }
+      if (n.tempo === 'blocked' && n.needs !== EMPTY_PROMPT_NEEDS) {
+        return { kind: 'refused' } as const
+      }
+      const prior: Prior = {
+        tempo: n.tempo,
+        needs: n.needs,
+        detail: n.detail,
+      }
+      const next: BgJobState = {
+        ...n,
+        tempo: 'blocked',
+        detail,
+        needs,
+        updatedAt: new Date().toISOString(),
+      }
+      writeBgJobState(short, next)
+      return { kind: 'wrote', prior } as const
+    })
   } catch {
     return { kind: 'refused' }
   }
@@ -127,17 +130,14 @@ export async function clearBgCommandNeedsPark(
   const short = resolveJobShort()
   if (!short) return
   try {
-    const { readBgJobState, writeBgJobState } = await import(
-      '../daemon/jobState.js'
-    )
-    const n = readBgJobState(short)
-    if (!n || n.tempo !== 'blocked' || n.needs !== needs) return
-    writeBgJobState(short, {
-      ...n,
-      tempo: prior.tempo,
-      needs: prior.needs,
-      detail: prior.detail,
-      updatedAt: new Date().toISOString(),
+    const { patchBgJobStateLocked } = await import('../daemon/jobState.js')
+    await patchBgJobStateLocked(short, n => {
+      if (n.tempo !== 'blocked' || n.needs !== needs) return null
+      return {
+        tempo: prior.tempo,
+        needs: prior.needs,
+        detail: prior.detail,
+      }
     })
   } catch {
     // never throw into command path

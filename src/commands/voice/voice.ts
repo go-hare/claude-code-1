@@ -104,6 +104,24 @@ export function findVoiceEnabledOverrideMessage(
   return null
 }
 
+export type VoiceCommandModeArg = 'hold' | 'tap' | 'off' | 'invalid' | undefined
+
+/**
+ * Official 2.1.334 (`chunk-2mfpgpq2.js` `M`): parse `/voice [hold|tap|off]`
+ * mode argument. Preserves repo-local `doubao`/`anthropic` provider shortcuts
+ * separately in `call()`.
+ */
+export function parseVoiceModeArg(
+  args: string | undefined,
+): VoiceCommandModeArg {
+  const normalized = args?.trim().toLowerCase() ?? ''
+  if (normalized === '') return undefined
+  if (normalized === 'hold' || normalized === 'tap' || normalized === 'off') {
+    return normalized
+  }
+  return 'invalid'
+}
+
 export const call: LocalCommandCall = async args => {
   // Check kill-switch before allowing voice mode
   if (!isVoiceAvailable()) {
@@ -115,10 +133,19 @@ export const call: LocalCommandCall = async args => {
 
   const currentSettings = getInitialSettings()
   const isCurrentlyEnabled = isVoiceSettingEnabled(currentSettings)
-  const providerArg = args?.trim().toLowerCase()
+  const rawArg = args?.trim().toLowerCase() ?? ''
+  const isProviderArg = rawArg === 'doubao' || rawArg === 'anthropic'
+  const modeArg = isProviderArg ? undefined : parseVoiceModeArg(args)
+
+  if (modeArg === 'invalid') {
+    return {
+      type: 'text' as const,
+      value: `Unknown mode: "${args?.trim() ?? ''}". Use hold, tap, or off.`,
+    }
+  }
 
   // Handle provider argument when already enabled — switch backend only
-  if (isCurrentlyEnabled && providerArg === 'doubao') {
+  if (isCurrentlyEnabled && rawArg === 'doubao') {
     const result = updateSettingsForSource('userSettings', {
       voiceProvider: 'doubao',
     })
@@ -131,14 +158,19 @@ export const call: LocalCommandCall = async args => {
     }
     settingsChangeDetector.notifyChange('userSettings')
     const key = getShortcutDisplay('voice:pushToTalk', 'Chat', 'Space')
+    const activeMode = currentSettings.voice?.mode === 'tap' ? 'tap' : 'hold'
+    const instruction =
+      activeMode === 'tap'
+        ? `Tap ${key} (with input empty) to start, tap again to send.`
+        : `Hold ${key} to record.`
     return {
       type: 'text' as const,
-      value: `Voice mode switched to Doubao ASR. Hold ${key} to record.`,
+      value: `Voice mode switched to Doubao ASR. ${instruction}`,
     }
   }
 
   // Handle provider argument when already enabled — switch to anthropic
-  if (isCurrentlyEnabled && providerArg === 'anthropic') {
+  if (isCurrentlyEnabled && rawArg === 'anthropic') {
     const result = updateSettingsForSource('userSettings', {
       voiceProvider: 'anthropic',
     })
@@ -151,15 +183,20 @@ export const call: LocalCommandCall = async args => {
     }
     settingsChangeDetector.notifyChange('userSettings')
     const key = getShortcutDisplay('voice:pushToTalk', 'Chat', 'Space')
+    const activeMode = currentSettings.voice?.mode === 'tap' ? 'tap' : 'hold'
+    const instruction =
+      activeMode === 'tap'
+        ? `Tap ${key} (with input empty) to start, tap again to send.`
+        : `Hold ${key} to record.`
     return {
       type: 'text' as const,
-      value: `Voice mode switched to Anthropic STT. Hold ${key} to record.`,
+      value: `Voice mode switched to Anthropic STT. ${instruction}`,
     }
   }
 
-  // Official 2.1.325 (#2278): detect higher-precedence settings holding voice.enabled
-  const wantDisable =
-    providerArg === 'off' || (!providerArg && isCurrentlyEnabled)
+  // Official 2.1.325 (#2278) & 2.1.334 (`chunk-2mfpgpq2.js`): detect higher-precedence
+  // settings holding voice.enabled.
+  const wantDisable = modeArg === 'off' || (!rawArg && isCurrentlyEnabled)
   const overrideMsg = findVoiceEnabledOverrideMessage(wantDisable)
   if (overrideMsg !== null) {
     return {
@@ -185,12 +222,25 @@ export const call: LocalCommandCall = async args => {
     logEvent('tengu_voice_toggled', { enabled: false })
     return {
       type: 'text' as const,
-      value: 'Voice mode disabled.',
+      value: 'Turned off voice mode',
     }
   }
 
-  // Toggle ON — determine provider from argument or default
-  const provider = providerArg === 'doubao' ? 'doubao' : 'anthropic'
+  // Toggle ON (or switch between hold / tap mode)
+  const provider =
+    rawArg === 'doubao'
+      ? 'doubao'
+      : rawArg === 'anthropic'
+        ? 'anthropic'
+        : currentSettings.voiceProvider === 'doubao'
+          ? 'doubao'
+          : 'anthropic'
+  const nextMode: 'hold' | 'tap' =
+    modeArg === 'hold' || modeArg === 'tap'
+      ? modeArg
+      : currentSettings.voice?.mode === 'tap'
+        ? 'tap'
+        : 'hold'
 
   // Run pre-flight checks
   const { isVoiceStreamAvailable } = await import(
@@ -249,10 +299,13 @@ export const call: LocalCommandCall = async args => {
     }
   }
 
-  // All checks passed — enable voice with provider
+  // All checks passed — enable voice with selected mode & provider
   const result = updateSettingsForSource('userSettings', {
     voiceEnabled: true,
-    voice: withVoiceEnabledFlag(currentSettings.voice, true),
+    voice: {
+      ...withVoiceEnabledFlag(currentSettings.voice, true),
+      mode: nextMode,
+    },
     ...(provider === 'doubao' ? { voiceProvider: 'doubao' } : {}),
   })
   if (result.error) {
@@ -263,10 +316,16 @@ export const call: LocalCommandCall = async args => {
     }
   }
   settingsChangeDetector.notifyChange('userSettings')
-  logEvent('tengu_voice_toggled', { enabled: true })
-  const key = getShortcutDisplay('voice:pushToTalk', 'Chat', 'Space')
+  logEvent('tengu_voice_toggled', {
+    enabled: true,
+    tap_mode: nextMode === 'tap',
+  })
+  const key = getShortcutDisplay('voice:pushToTalk', 'Chat', 'space')
+  const instruction =
+    nextMode === 'tap'
+      ? `Tap ${key} (with input empty) to start, tap again to send.`
+      : `Hold ${key} to record.`
   let langNote = ''
-  const providerLabel = provider === 'doubao' ? 'Doubao ASR' : 'Anthropic'
   // Doubao backend handles all languages natively — skip language hints
   if (provider !== 'doubao') {
     const stt = normalizeLanguageForSTT(currentSettings.language)
@@ -275,7 +334,7 @@ export const call: LocalCommandCall = async args => {
     const priorCount = langChanged ? 0 : (cfg.voiceLangHintShownCount ?? 0)
     const showHint = !stt.fellBackFrom && priorCount < LANG_HINT_MAX_SHOWS
     if (stt.fellBackFrom) {
-      langNote = ` Note: "${stt.fellBackFrom}" is not a supported dictation language; using English. Change it via /config.`
+      langNote = ` "${stt.fellBackFrom}" isn't a supported dictation language; using English. Change it in /config.`
     } else if (showHint) {
       langNote = ` Dictation language: ${stt.code} (/config to change).`
     }
@@ -287,8 +346,9 @@ export const call: LocalCommandCall = async args => {
       }))
     }
   }
+  const providerNote = provider === 'doubao' ? ' (Doubao ASR)' : ''
   return {
     type: 'text' as const,
-    value: `Voice mode enabled (${providerLabel}). Hold ${key} to record.${langNote}`,
+    value: `Turned on voice mode (${nextMode})${providerNote}. ${instruction}${langNote}`,
   }
 }

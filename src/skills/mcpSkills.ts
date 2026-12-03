@@ -166,7 +166,7 @@ async function fetchMcpSkillsForClientImpl(
         // dispatch use `server:skill`.
         const rawName = resource.uri.slice(SKILL_URI_PREFIX.length)
         const normalizedServer = normalizeNameForMCP(client.name)
-        const colonDisplayName = `${normalizedServer}:${rawName}`
+        const colonDisplayName = formatMcpSkillMenuName(client.name, rawName)
         const skillName = `mcp__${normalizedServer}__${rawName}`
 
         const parsed = parseSkillFrontmatterFields(

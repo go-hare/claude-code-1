@@ -47,13 +47,7 @@ export function RemoveWorkspaceDirectory({
         <Text bold>{directoryPath}</Text>
       </Box>
       <Text>Claude Code will no longer have access to files in this directory.</Text>
-      <ConfirmSelect
-        hideIndexes
-        disablePrintableKeybindings
-        focus="cancel"
-        onConfirm={handleRemove}
-        onCancel={onCancel}
-      />
+      <ConfirmSelect risky onConfirm={handleRemove} onCancel={onCancel} />
     </Dialog>
   );
 }

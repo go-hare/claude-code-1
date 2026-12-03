@@ -1674,6 +1674,23 @@ export function shouldOmitPromptFromHistory(
   return false
 }
 
+/**
+ * Official 2.1.334 (#257 `PQl` / `flushOnExit`): drain in-flight history
+ * flushes and immediately flush any remaining pending entries to disk before
+ * process exit.
+ */
+export async function flushHistoryOnExit(): Promise<void> {
+  const state = getHistorySessionState()
+  let seen: Promise<void> | null = null
+  while (state.currentFlushPromise && state.currentFlushPromise !== seen) {
+    seen = state.currentFlushPromise
+    await seen
+  }
+  if (state.pendingEntries.length > 0) {
+    await immediateFlushHistory(state)
+  }
+}
+
 export function addToHistory(
   command: HistoryEntry | string,
   options?: { armUndo?: boolean },
@@ -1691,28 +1708,14 @@ export function addToHistory(
     const capturedSession = getActiveSessionFromAls()
     registerCleanup(async () => {
       state.cleanupRegistered = false
-      const drain = async () => {
-        // densable `bty`: drain in-flight flush chain, then final flush
-        let seen: Promise<void> | null = null
-        while (
-          state.currentFlushPromise &&
-          state.currentFlushPromise !== seen
-        ) {
-          seen = state.currentFlushPromise
-          await seen
-        }
-        if (state.pendingEntries.length > 0) {
-          await immediateFlushHistory(state)
-        }
-      }
       if (
         capturedSession !== undefined &&
         getActiveSessionFromAls() !== capturedSession
       ) {
-        await runWithSession(capturedSession, drain)
+        await runWithSession(capturedSession, flushHistoryOnExit)
         return
       }
-      await drain()
+      await flushHistoryOnExit()
     })
   }
 

@@ -7,10 +7,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Text, type KeyboardEvent, useAnimationFrame } from '@anthropic/ink';
 import type { Theme } from '@anthropic/ink';
-import { useAppState, useAppStateStore, useSetAppState } from '../../state/AppState.js';
+import { useAppState, useAppStateStore, useMessageQueue, useSetAppState } from '../../state/AppState.js';
 import { createTaskRegistry } from '../../utils/taskRegistry.js';
-import type { LocalWorkflowTaskState } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js';
-import { isLocalWorkflowTask } from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js';
+import {
+  enqueueWorkflowResumePrompt,
+  formatWorkflowResumePrompt,
+  isLocalWorkflowTask,
+  type LocalWorkflowTaskState,
+} from '../../tasks/LocalWorkflowTask/LocalWorkflowTask.js';
 import { Byline } from '../../components/design-system/Byline.js';
 import { Dialog } from '../../components/design-system/Dialog.js';
 import { KeyboardShortcutHint } from '../../components/design-system/KeyboardShortcutHint.js';
@@ -114,6 +118,7 @@ export function WorkflowHistoryDialog({
   const tasks = useAppState(s => s.tasks);
   const setAppState = useSetAppState();
   const store = useAppStateStore();
+  const messageQueue = useMessageQueue();
   const [diskRuns, setDiskRuns] = useState<RunProgress[]>([]);
   const [loading, setLoading] = useState(true);
   const [mode, setMode] = useState<Mode>({ mode: 'list' });
@@ -227,6 +232,13 @@ export function WorkflowHistoryDialog({
     { context: 'Confirmation', isActive: mode.mode === 'list' && !loading },
   );
 
+  const resumeItem = (item: HistoryItem | undefined): void => {
+    if (!item || item.status !== 'paused' || !item.scriptPath || !item.workflowRunId) return;
+    const resumePrompt = formatWorkflowResumePrompt(item);
+    enqueueWorkflowResumePrompt(messageQueue, resumePrompt);
+    onDone('Workflow resume queued');
+  };
+
   const handleKeyDown = (e: KeyboardEvent): void => {
     if (mode.mode === 'detail') {
       if (e.key === 'left') {
@@ -235,6 +247,14 @@ export function WorkflowHistoryDialog({
       } else if (e.key === 'x' && detailItem?.status === 'running' && detailItem.live) {
         e.preventDefault();
         killItem(detailItem);
+      } else if (
+        e.key === 'p' &&
+        detailItem?.status === 'paused' &&
+        detailItem.scriptPath &&
+        detailItem.workflowRunId
+      ) {
+        e.preventDefault();
+        resumeItem(detailItem);
       }
       return;
     }
@@ -242,6 +262,9 @@ export function WorkflowHistoryDialog({
     if (e.key === 'x' && focused?.status === 'running' && focused.live) {
       e.preventDefault();
       killItem(focused);
+    } else if (e.key === 'p' && focused?.status === 'paused' && focused.scriptPath && focused.workflowRunId) {
+      e.preventDefault();
+      resumeItem(focused);
     }
   };
 

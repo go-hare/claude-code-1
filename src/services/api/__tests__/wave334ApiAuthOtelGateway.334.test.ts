@@ -847,12 +847,34 @@ describe('Wave 1B (2.1.331 -> 2.1.334): Named Pipe, Effort, RateLimitMsg, Sandbo
   test('#441 macOS sandbox corporate CA file & GIT_CONFIG_SYSTEM shell prelude', async () => {
     const dir = makeTempDir('sandbox-ca-')
     const fakeSystemCa = join(dir, 'system.pem')
-    const fakeCorpPem =
-      '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtestcorp\n-----END CERTIFICATE-----'
-    writeFileSync(
-      fakeSystemCa,
-      '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApublicroot\n-----END CERTIFICATE-----\n',
-    )
+    const fakeCorpPem = [
+      '-----BEGIN CERTIFICATE-----',
+      'MIIBfjCCASWgAwIBAgIUAoR681k5lFL6zGnPRFMQyjcPq+YwCgYIKoZIzj0EAwIw',
+      'FTETMBEGA1UEAwwKVGVzdENvcnBDQTAeFw0yNjEyMDMwMjE3MTVaFw0zNjExMzAw',
+      'MjE3MTVaMBUxEzARBgNVBAMMClRlc3RDb3JwQ0EwWTATBgcqhkjOPQIBBggqhkjO',
+      'PQMBBwNCAATQdaSMOfNDVGm1cmC0x/IMoul5OPfIIV4v9p5dwqIy23zNjorPog9A',
+      '9NVnvYmmM1s6gbGjh/hd2dEn5pj47F9go1MwUTAdBgNVHQ4EFgQUzgQ3pOKfbmUx',
+      'oxdiQjMu5AxN9tUwHwYDVR0jBBgwFoAUzgQ3pOKfbmUxoxdiQjMu5AxN9tUwDwYD',
+      'VR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiAuldH+4tjgT2mFyScBPAqv',
+      'dl5oS3UBjrYQRS5Alg+z6wIgfSvhWBETfQSWY+xX988/7rveBuhsqtmPqY7YKvvN',
+      'llQ=',
+      '-----END CERTIFICATE-----',
+    ].join('\n')
+    const fakeSystemPem = [
+      '-----BEGIN CERTIFICATE-----',
+      'MIIBhzCCAS2gAwIBAgIUMUcAqyQFeLAmfYRTBSyqVKtIkQwwCgYIKoZIzj0EAwIw',
+      'GTEXMBUGA1UEAwwOVGVzdFN5c3RlbVJvb3QwHhcNMjYxMjAzMDIxNzE1WhcNMzYx',
+      'MTMwMDIxNzE1WjAZMRcwFQYDVQQDDA5UZXN0U3lzdGVtUm9vdDBZMBMGByqGSM49',
+      'AgEGCCqGSM49AwEHA0IABLiXaNhyR7D+mJ/W3tYKTFoW7yysgfH1KMX0OtIFOc0F',
+      '6jM/cL0PBOAritrHFBz3w996ao6yl28j2uD/UiE3arujUzBRMB0GA1UdDgQWBBTK',
+      'qm3Ho+HQunVfOg/B3mkTC5hmQzAfBgNVHSMEGDAWgBTKqm3Ho+HQunVfOg/B3mkT',
+      'C5hmQzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIGCDxfgTH8xr',
+      '/oNUdWEuHpW6biHY5r4Yydlp1TuuZ1SwAiEA54rHPlJrvkQpOy+H9FMwdcsNuYyt',
+      '6/WdnZz6RhOipGE=',
+      '-----END CERTIFICATE-----',
+      '',
+    ].join('\n')
+    writeFileSync(fakeSystemCa, fakeSystemPem)
 
     // Non-macOS returns undefined
     expect(

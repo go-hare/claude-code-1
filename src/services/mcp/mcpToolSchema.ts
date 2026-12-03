@@ -17,7 +17,6 @@ import type {
   JsonSchemaValidator,
   jsonSchemaValidator,
 } from '@modelcontextprotocol/client'
-import { AjvJsonSchemaValidator } from '@modelcontextprotocol/client/validators/ajv'
 import type { ValidateFunction } from 'ajv/dist/2020.js'
 import type { AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS } from '../analytics/metadata.js'
 import { logEvent } from '../analytics/index.js'
@@ -113,17 +112,32 @@ export function stripLegacyJsonSchemaDialect<T extends Record<string, unknown>>(
 
 /**
  * Official 2.1.328 (`LegacyDialectToleratingValidator` / `class vi`
- * @chunk@335138039.js@146748): AJV jsonSchemaValidator wrapper that strips
- * legacy `$schema` dialect URIs before delegating to `AjvJsonSchemaValidator`.
+ * @chunk@335138039.js@146748) + 2.1.334 (#94): lazy AJV jsonSchemaValidator
+ * wrapper that strips legacy `$schema` dialect URIs and defers loading and
+ * instantiating `AjvJsonSchemaValidator` until the first `getValidator()` call.
  */
 export class LegacyDialectToleratingValidator implements jsonSchemaValidator {
-  private readonly inner = new AjvJsonSchemaValidator()
+  private inner: jsonSchemaValidator | undefined
+
+  get isInitialized(): boolean {
+    return this.inner !== undefined
+  }
+
+  private getInner(): jsonSchemaValidator {
+    if (this.inner === undefined) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { AjvJsonSchemaValidator } =
+        require('@modelcontextprotocol/client/validators/ajv') as typeof import('@modelcontextprotocol/client/validators/ajv')
+      this.inner = new AjvJsonSchemaValidator()
+    }
+    return this.inner
+  }
 
   getValidator<T>(schema: JsonSchemaType): JsonSchemaValidator<T> {
     const stripped = stripLegacyJsonSchemaDialect(
       schema as Record<string, unknown>,
     )
-    return this.inner.getValidator<T>(stripped as JsonSchemaType)
+    return this.getInner().getValidator<T>(stripped as JsonSchemaType)
   }
 }
 

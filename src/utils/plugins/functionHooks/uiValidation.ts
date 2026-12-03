@@ -638,7 +638,9 @@ export function uiRenderEnginePropsCheck(
   return undefined
 }
 
-/** densable `di` — ui.render / $.ui.resolve argument. */
+const NAMED_ROW_COMPONENT_RE = /^[a-z][A-Za-z0-9]{0,63}$/
+
+/** densable `di` — ui.render / $.ui.resolve argument (including named-row components, #166). */
 export function uiRenderArgCheck(input: unknown): string | undefined {
   if (
     !isEventRecord(input) ||
@@ -648,9 +650,20 @@ export function uiRenderArgCheck(input: unknown): string | undefined {
     return 'takes a ui.render argument (e.surface names the surface)'
   }
   const component = String(input.component)
-  return Object.hasOwn(UI_RENDER_COMPONENTS, component)
-    ? undefined
-    : `takes a ui.render argument (e.component "${component}" is not a component the engine draws)`
+  if (Object.hasOwn(UI_RENDER_COMPONENTS, component)) {
+    return undefined
+  }
+  if (
+    typeof input.plugin === 'string' &&
+    input.plugin !== '' &&
+    input.plugin !== '*' &&
+    !(input.plugin in Object.prototype) &&
+    NAMED_ROW_COMPONENT_RE.test(component) &&
+    !(component in Object.prototype)
+  ) {
+    return undefined
+  }
+  return `takes a ui.render argument (e.component "${component}" is not a component the engine draws)`
 }
 
 /**

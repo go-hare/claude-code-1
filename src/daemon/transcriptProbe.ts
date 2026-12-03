@@ -421,12 +421,15 @@ export function resolveRespawnLaunchPrompt(opts: {
 export async function clearQueuedPrompt(short: string): Promise<boolean> {
   if (!short) return false
   try {
-    const { readBgJobState, patchBgJobState } = await import('./jobState.js')
-    const state = readBgJobState(short)
-    if (!state || state.queuedPrompt === undefined) return false
-    // patchBgJobState treats explicit undefined as delete (densable void 0).
-    patchBgJobState(short, { queuedPrompt: undefined })
-    return true
+    const { patchBgJobStateLocked } = await import('./jobState.js')
+    let cleared = false
+    await patchBgJobStateLocked(short, state => {
+      if (state.queuedPrompt === undefined) return null
+      cleared = true
+      // patchBgJobStateLocked treats explicit undefined as delete (densable void 0).
+      return { queuedPrompt: undefined }
+    })
+    return cleared
   } catch {
     return false
   }

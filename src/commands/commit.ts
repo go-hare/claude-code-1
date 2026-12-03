@@ -138,6 +138,10 @@ const command = {
       promptContent,
       {
         ...context,
+        renderedCommand: context.renderedCommand ?? {
+          name: 'commit',
+          source: 'builtin',
+        },
         getAppState() {
           const appState = context.getAppState()
           return {

@@ -1080,3 +1080,38 @@ export function readUnsizedFileBytesSync(
     }
   }
 }
+
+/**
+ * Official 2.1.332 #10 (`chunk-4hb3t9hm.js` / `chunk-3bqxacbn.js`):
+ * Read a text file asynchronously while protecting against named pipes (FIFOs)
+ * with no writer (non-blocking open + 20s `NAMED_PIPE_WRITER_WAIT_MS` timeout).
+ */
+export async function readTextFileWithFifoTimeout(
+  filePath: string,
+  opts?: {
+    writerWaitMs?: number
+    maxBytes?: number
+    signal?: AbortSignal
+  },
+): Promise<{ content: string; mtimeMs: number; totalBytes: number }> {
+  const { NAMED_PIPE_WRITER_WAIT_MS, readFileInRange } = await import(
+    './readFileInRange.js'
+  )
+  const result = await readFileInRange(
+    filePath,
+    0,
+    undefined,
+    opts?.maxBytes,
+    opts?.signal,
+    {
+      polledPipe: {
+        writerWaitMs: opts?.writerWaitMs ?? NAMED_PIPE_WRITER_WAIT_MS,
+      },
+    },
+  )
+  return {
+    content: result.content,
+    mtimeMs: result.mtimeMs,
+    totalBytes: result.totalBytes,
+  }
+}

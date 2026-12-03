@@ -7,6 +7,7 @@ import { useEffect, useRef } from 'react';
 import type { ToolUseConfirm } from '../../components/permissions/PermissionRequest.js';
 import { formatPluginToastKey, getToasts, pushToast } from '../../components/toastStore.js';
 import type { Notification } from '../../context/notifications.js';
+import { useNotifications } from '../../context/notifications.js';
 import type { HostEngine } from '../../engine/hostEngine.js';
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js';
 import { resetMicrocompactState } from '../../services/compact/microCompact.js';
@@ -56,6 +57,84 @@ import type { TurnController } from './TurnController.js';
 const proactiveModule = feature('PROACTIVE') || feature('KAIROS') ? require('../../proactive/index.js') : null;
 /* eslint-enable @typescript-eslint/no-require-imports */
 
+export function formatPluginBarToastKey(plugin: string, key: string): string {
+  return `plugin-line-${key}:${plugin}`;
+}
+
+export type ReplPluginUiToastPayload = {
+  plugin: string;
+  text: string;
+  timeoutMs?: number;
+  place?: 'bar';
+  key?: string;
+  priority?: 'low' | 'medium';
+  isRemoval?: boolean;
+};
+
+/**
+ * Official 2.1.334 (#193): Route `$.ui.toast` for both `place: 'bar'` and normal
+ * toasts, preserving deterministic keys for replacement, forwarding `priority`,
+ * and removing by key on `isRemoval: true` (never rendering a blank toast).
+ */
+export function handleReplPluginUiToast(
+  toast: ReplPluginUiToastPayload,
+  deps: {
+    store: Store<AppState>;
+    addNotification: (notif: Notification) => void;
+    removeNotification: (key: string) => void;
+    isFullscreen?: () => boolean;
+  },
+): void {
+  const { store, addNotification, removeNotification } = deps;
+  const timeoutMs = toast.timeoutMs ?? 4000;
+
+  if (toast.isRemoval === true) {
+    if (toast.key !== undefined) {
+      removeNotification(formatPluginBarToastKey(toast.plugin, toast.key));
+    }
+    return;
+  }
+
+  if (toast.place === 'bar') {
+    const trimmed = toast.text.trim();
+    const barKey =
+      toast.key !== undefined
+        ? formatPluginBarToastKey(toast.plugin, toast.key)
+        : formatPluginBarToastKey(toast.plugin, randomUUID());
+    if (trimmed === '') {
+      if (toast.key !== undefined) {
+        removeNotification(barKey);
+      }
+      return;
+    }
+    addNotification({
+      key: barKey,
+      kind: 'event',
+      text: toast.text,
+      priority: toast.priority ?? 'medium',
+      timeoutMs,
+    });
+    const { current, queue } = store.getState().notifications;
+    logForDebugging(`$.ui.toast: bar line ${barKey} (current=${current?.key ?? 'nothing'}, ${queue.length} queued)`);
+    return;
+  }
+
+  if ((deps.isFullscreen ?? isFullscreenEnvEnabled)()) {
+    pushToast(randomUUID(), toast.text, toast.plugin, timeoutMs);
+    logForDebugging(`$.ui.toast: stacked (${getToasts().length} up)`);
+    return;
+  }
+  addNotification({
+    key: formatPluginToastKey(toast.plugin, randomUUID()),
+    kind: 'event',
+    text: `${toast.plugin}: ${toast.text}`,
+    priority: 'immediate',
+    timeoutMs: toast.timeoutMs ?? 4000,
+  });
+  const { current, queue } = store.getState().notifications;
+  logForDebugging(`$.ui.toast: shown as ${current?.key ?? 'nothing'} (${queue.length} queued)`);
+}
+
 /**
  * Registers function-hooks host callbacks (`$.ui.ask`, `$.ui.toast`, `$.ui.log`,
  * `$.tool.register`, `$.agent.spawn`, `$.turn.abort`, `$.session.compact`,
@@ -74,6 +153,7 @@ export function useReplPluginAndCompactHost(params: {
       | ((prev: Record<string, ScopedMcpServerConfig> | undefined) => Record<string, ScopedMcpServerConfig>),
   ) => void;
   addNotification: (notif: Notification) => void;
+  removeNotification?: (key: string) => void;
   getToolUseContext: (
     messages: MessageType[],
     newMessages: MessageType[],
@@ -100,6 +180,7 @@ export function useReplPluginAndCompactHost(params: {
     dynamicMcpConfigRef,
     onChangeDynamicMcpConfig,
     addNotification,
+    removeNotification: removeNotificationParam,
     getToolUseContext,
     canUseTool,
     mainLoopModel,
@@ -112,6 +193,9 @@ export function useReplPluginAndCompactHost(params: {
     activeCompactionAbortRef,
     abortInFlightCompaction,
   } = params;
+
+  const { removeNotification: contextRemoveNotification } = useNotifications();
+  const removeNotification = removeNotificationParam ?? contextRemoveNotification;
 
   // densable `$.ui.ask` / `$.ui.toast` / `$.tool.register` host bindings
   useEffect(() => {
@@ -170,20 +254,11 @@ export function useReplPluginAndCompactHost(params: {
       isToolWithheldByDenyRule: tool => Boolean(getDenyRuleForTool(store.getState().toolPermissionContext, tool)),
     });
     setUiToastShowHandler(toast => {
-      if (isFullscreenEnvEnabled()) {
-        pushToast(randomUUID(), toast.text, toast.plugin, toast.timeoutMs ?? 4000);
-        logForDebugging(`$.ui.toast: stacked (${getToasts().length} up)`);
-        return;
-      }
-      addNotification({
-        key: formatPluginToastKey(toast.plugin, randomUUID()),
-        kind: 'event',
-        text: `${toast.plugin}: ${toast.text}`,
-        priority: 'immediate',
-        timeoutMs: toast.timeoutMs ?? 4000,
+      handleReplPluginUiToast(toast, {
+        store,
+        addNotification,
+        removeNotification,
       });
-      const { current, queue } = store.getState().notifications;
-      logForDebugging(`$.ui.toast: shown as ${current?.key ?? 'nothing'} (${queue.length} queued)`);
     });
     setUiAskHostHandler(input => {
       const toolUseID = randomUUID();
@@ -226,7 +301,7 @@ export function useReplPluginAndCompactHost(params: {
       setFunctionHooksAppStateWriter(undefined);
       setPluginToolSessionHost(undefined);
     };
-  }, [store, addNotification, onChangeDynamicMcpConfig, messagesRef, dynamicMcpConfigRef]);
+  }, [store, addNotification, removeNotification, onChangeDynamicMcpConfig, messagesRef, dynamicMcpConfigRef]);
 
   // densable useUiLog — $.ui.log lines become notice-level system messages.
   useEffect(() => {

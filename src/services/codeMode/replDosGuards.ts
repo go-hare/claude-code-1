@@ -424,6 +424,7 @@ export type ReplCodec = {
   ) => boolean
   isPlainKind: (value: object) => boolean
   namesOf: (value: object) => string[]
+  readsQuietly: (value: object, key: string) => boolean
   treeOf: (
     root: unknown,
     shown?: (value: object) => string | undefined,
@@ -436,8 +437,27 @@ export type ReplCodec = {
     shown?: (value: object) => string | undefined,
     whole?: boolean,
   ) => string
-  decode: (text: string) => unknown
+  /** Official 2.1.334 (`kernel.prelude.js`): encode with out-of-band long strings (`>= 64` chars or `'\0'`). */
+  encodeWithLong: (
+    value: unknown,
+    shown?: (value: object) => string | undefined,
+    whole?: boolean,
+  ) => { text: string; long: string[] }
+  decode: (text: string, long?: readonly string[]) => unknown
 }
+
+export const REPL_LONG_STRING_MARK = '\0'
+export const REPL_LEAST_LONG_CHARS = 64
+export const REPL_LONG_ALONE = JSON.stringify(REPL_LONG_STRING_MARK)
+const REPL_MOST_PROTOTYPES = 64
+
+const REPL_ERROR_STACK_KEYS: ReadonlySet<string> = new Set([
+  'line',
+  'column',
+  'originalLine',
+  'originalColumn',
+  'sourceURL',
+])
 
 const CONVERSION_KEYS: ReadonlyArray<string | symbol> = [
   'valueOf',
@@ -698,6 +718,116 @@ function requireText(
     : refuseCodec('not text')
 }
 
+function copyContainer(
+  data: unknown,
+  names: readonly string[] | undefined,
+): Record<string, unknown> | unknown[] {
+  const copy: Record<string, unknown> | unknown[] =
+    names === undefined ? [] : Object.create(null)
+  const count = (names ?? (data as unknown[])).length
+  for (let i = 0; i < count; i++) {
+    if (names === undefined) {
+      ;(copy as unknown[])[i] = (data as unknown[])[i]
+    } else {
+      const key = names[i]!
+      ;(copy as Record<string, unknown>)[key] = (
+        data as Record<string, unknown>
+      )[key]
+    }
+  }
+  return copy
+}
+
+/**
+ * Official 2.1.334 (`kernel.prelude.js`): hoist strings `>= 64` chars (or
+ * equal to `MARK = '\0'`) out-of-band into `long[]` and replace them with
+ * `MARK` placeholders (copy-on-write).
+ */
+export function withoutLong(data: unknown, long: string[]): unknown {
+  if (typeof data === 'string') {
+    if (data.length < REPL_LEAST_LONG_CHARS && data !== REPL_LONG_STRING_MARK) {
+      return data
+    }
+    long.push(data)
+    return REPL_LONG_STRING_MARK
+  }
+  if (data === null || typeof data !== 'object') {
+    return data
+  }
+  const names = Array.isArray(data) ? undefined : Object.keys(data)
+  const count = (names ?? (data as unknown[])).length
+  let copy: Record<string, unknown> | unknown[] | undefined
+  for (let i = 0; i < count; i++) {
+    const key = names === undefined ? i : names[i]!
+    const before = long.length
+    const val =
+      names === undefined
+        ? (data as unknown[])[i]
+        : (data as Record<string, unknown>)[key as string]
+    const member = withoutLong(val, long)
+    if (long.length > before) {
+      copy ??= copyContainer(data, names)
+      if (names === undefined) {
+        ;(copy as unknown[])[i] = member
+      } else {
+        ;(copy as Record<string, unknown>)[key as string] = member
+      }
+    }
+  }
+  return copy ?? data
+}
+
+/**
+ * Official 2.1.334 (`kernel.prelude.js`): restore `MARK = '\0'` placeholders
+ * in traversal order from `long[]`, throwing TypeError('not its long strings')
+ * if the count does not match.
+ */
+export function withLong(data: unknown, long: readonly string[]): unknown {
+  let placed = 0
+  const fill = (holder: Record<string, unknown> | unknown[]): void => {
+    const isArr = Array.isArray(holder)
+    const names = isArr ? undefined : Object.keys(holder)
+    const count = isArr ? holder.length : names!.length
+    for (let i = 0; i < count; i++) {
+      const member = isArr
+        ? holder[i]
+        : (holder as Record<string, unknown>)[names![i]!]
+      if (member === REPL_LONG_STRING_MARK) {
+        const restored = requireText(long[placed++])
+        if (isArr) {
+          holder[i] = restored
+        } else {
+          ;(holder as Record<string, unknown>)[names![i]!] = restored
+        }
+      } else if (member !== null && typeof member === 'object') {
+        fill(member as Record<string, unknown> | unknown[])
+      }
+    }
+  }
+  const root: { data: unknown } = { data }
+  fill(root)
+  return placed === long.length
+    ? root.data
+    : refuseCodec('not its long strings')
+}
+
+/**
+ * Official 2.1.334 (`kernel.prelude.js` `charsOf`): compute total character
+ * count of wire text plus out-of-band long strings (NaN if any entry is not
+ * a string).
+ */
+export function charsOfWirePayload(
+  text: string,
+  long: readonly unknown[],
+): number {
+  let chars = text.length
+  for (let i = 0; i < long.length; i++) {
+    const each = long[i]
+    chars += typeof each === 'string' ? each.length : Number.NaN
+  }
+  return chars
+}
+
 export function defaultKindOf(value: object): ReplValueKind | undefined {
   if (Object.getPrototypeOf(value) === hostObjectProto) {
     return undefined
@@ -744,6 +874,28 @@ export function createReplCodec(options: ReplCodecOptions = {}): ReplCodec {
   const tooLong = new TypeError(REPL_CALL_TOO_LARGE_ERROR)
   const atMost = (count: number): number =>
     count < mostItems ? count : mostItems
+
+  // Official 2.1.334 (`kernel.prelude.js` `readsQuietly`): walk up to
+  // MOST_PROTOTYPES (64) hops to verify reading `key` on `value` hits only
+  // built-in Error prototypes or primitive own data properties (no Proxy/getter).
+  const readsQuietly = (value: object, key: string): boolean => {
+    let hop: object | null = value
+    for (let hops = 0; hops < REPL_MOST_PROTOTYPES; hops++) {
+      if (hop === null || ERROR_PROTO_NAMES.has(hop)) {
+        return true
+      }
+      if (hides(hop)) {
+        return false
+      }
+      const found = Object.getOwnPropertyDescriptor(hop, key)
+      if (found !== undefined) {
+        const kind = found.value === null ? 'null' : typeof found.value
+        return 'value' in found && kind !== 'object' && kind !== 'function'
+      }
+      hop = Object.getPrototypeOf(hop) as object | null
+    }
+    return false
+  }
 
   const namesOf = (value: object): string[] => {
     const length = readOwnData(value, 'length')
@@ -900,12 +1052,17 @@ export function createReplCodec(options: ReplCodecOptions = {}): ReplCodec {
           ? counted(String(val))
           : null
       }
-      const allKeys = Reflect.ownKeys(err)
+      const isQuiet = readsQuietly(err, 'name') && readsQuietly(err, 'message')
+      const allKeys = isQuiet ? Reflect.ownKeys(err) : Object.keys(err)
       const members: Array<[string, unknown, boolean]> = []
       const cap = atMost(allKeys.length)
       for (let i = 0; i < cap; i++) {
         const key = allKeys[i]
-        if (typeof key !== 'string' || ERROR_KEYS_NOT_COPIED.has(key)) {
+        if (
+          typeof key !== 'string' ||
+          ERROR_KEYS_NOT_COPIED.has(key) ||
+          (!isQuiet && REPL_ERROR_STACK_KEYS.has(key))
+        ) {
           continue
         }
         const desc = Object.getOwnPropertyDescriptor(err, key)
@@ -917,7 +1074,7 @@ export function createReplCodec(options: ReplCodecOptions = {}): ReplCodec {
           members.push([counted(key), written, desc.enumerable === true])
         }
       }
-      const stack = readWord('stack')
+      const stack = isQuiet ? readWord('stack') : null
       const proto = Object.getPrototypeOf(err) as object | null
       const ctorName =
         proto !== null ? (ERROR_PROTO_NAMES.get(proto) ?? null) : null
@@ -1326,6 +1483,7 @@ export function createReplCodec(options: ReplCodecOptions = {}): ReplCodec {
     isPlain,
     isPlainKind,
     namesOf,
+    readsQuietly,
     treeOf,
     readTree,
     tooLong,
@@ -1335,12 +1493,27 @@ export function createReplCodec(options: ReplCodecOptions = {}): ReplCodec {
         : isPlain(value, shown)
           ? JSON.stringify(value)
           : `~${JSON.stringify(treeOf(value, shown, whole))}`,
-    decode: text =>
-      text[0] === '='
-        ? text.slice(1)
-        : text[0] === '~'
-          ? readTree(JSON.parse(text.slice(1)) as unknown)
-          : (JSON.parse(text) as unknown),
+    encodeWithLong: (value, shown, whole) => {
+      const long: string[] = []
+      const text =
+        typeof value === 'string' || isPlain(value, shown)
+          ? JSON.stringify(withoutLong(value, long))
+          : `~${JSON.stringify(withoutLong(treeOf(value, shown, whole), long))}`
+      return { text, long }
+    },
+    decode: (text, long) => {
+      if (text[0] === '=' && long === undefined) {
+        return text.slice(1)
+      }
+      const isTree = text[0] === '~'
+      const parsed = JSON.parse(isTree ? text.slice(1) : text) as unknown
+      const data =
+        (long !== undefined && long.length > 0) ||
+        text.includes(REPL_LONG_ALONE)
+          ? withLong(parsed, long ?? [])
+          : parsed
+      return isTree ? readTree(data) : data
+    },
   }
 }
 
@@ -1653,6 +1826,7 @@ export type ReplHostCall = {
   args: readonly unknown[]
   tag: number
   id?: number
+  long?: string[]
   reply: (json: string) => void
   refuse: (message: string) => void
 }
@@ -1734,6 +1908,10 @@ export class ReplHostLink {
   private nextCallId = 0
   private queued: ReplHostCall[] = []
   private queuedChars = 0
+  /** Official 2.1.334 (`bunlink.prelude.js`): out-of-band long strings staged for the next reply. */
+  private longOfReply: string[] = []
+  /** Official 2.1.334 (`bunlink.prelude.js`): out-of-band long strings staged via `send('+', text)` before a host call. */
+  private pendingCallLong: string[] = []
 
   constructor(options: {
     ops?: ReadonlyMap<string, ReplHostOpSpec>
@@ -1758,22 +1936,90 @@ export class ReplHostLink {
   }
 
   /**
-   * Official `Ae.#y(name, args)`: returns a wire reply string (`"!..."` on
-   * refusal, string call ID for async ops, JSON payload for sync ops, `""` for
-   * notify ops).
+   * Official 2.1.334 (`bunlink.prelude.js` `addLong`): stage an out-of-band
+   * long string for the upcoming `+`-framed host reply.
    */
-  send(name: string, args: readonly unknown[], tag = 0): string {
+  addLong(index: number, text: string): void {
+    this.longOfReply.length = index
+    this.longOfReply[index] = text
+  }
+
+  /**
+   * Official 2.1.334 (`bunlink.prelude.js` `parsed`): decode a host reply,
+   * attaching staged `longOfReply` as `{ ...parsed, t }` when `+`-prefixed.
+   */
+  parseFramedReply(reply: string): unknown {
+    if (reply[0] !== '+') {
+      return JSON.parse(reply) as unknown
+    }
+    const t = this.longOfReply
+    this.longOfReply = []
+    return { ...(JSON.parse(reply.slice(1)) as Record<string, unknown>), t }
+  }
+
+  /**
+   * Official 2.1.334 (`bunlink.prelude.js`): frame an outgoing reply with
+   * out-of-band long strings staged via `addLong`.
+   */
+  formatFramedReply(
+    payload: Record<string, unknown>,
+    long: readonly string[] = [],
+  ): string {
+    if (long.length === 0) {
+      return JSON.stringify(payload)
+    }
+    for (let i = 0; i < long.length; i++) {
+      this.addLong(i, long[i]!)
+    }
+    return `+${JSON.stringify(payload)}`
+  }
+
+  /**
+   * Consume any staged out-of-band call long strings sent via `send('+', text)`.
+   */
+  takePendingCallLong(): string[] {
+    const out = this.pendingCallLong
+    this.pendingCallLong = []
+    return out
+  }
+
+  /**
+   * Official `Ae.#y(name, args)` + 2.1.334 `bunlink.prelude.js` `+` long-string
+   * framing: returns a wire reply string (`"!..."` on refusal, string call ID
+   * for async ops, JSON payload for sync ops, `""` for notify ops).
+   */
+  send(
+    name: string,
+    args: readonly unknown[],
+    tag = 0,
+    long?: readonly string[],
+  ): string {
+    if (name === '+') {
+      if (args.length < 1 || typeof args[0] !== 'string') {
+        return `!${REPL_PRIMITIVE_ONLY_ARGS_ERROR}`
+      }
+      this.pendingCallLong.push(args[0])
+      return ''
+    }
+    if (long !== undefined && long.length > 0) {
+      for (let i = 0; i < long.length; i++) {
+        this.pendingCallLong.push(long[i]!)
+      }
+    }
     const spec = this.ops.get(name)
     if (spec === undefined || !args.every(isHostCallPrimitive)) {
+      this.pendingCallLong = []
       return `!${REPL_PRIMITIVE_ONLY_ARGS_ERROR}`
     }
     let replyText =
       spec.mode === 'sync' ? '!REPL: the host failed to answer.' : ''
+    const stagedLong = this.takePendingCallLong()
     const call: ReplHostCall = {
       name,
       args,
       tag,
       id: spec.mode === 'async' ? ++this.nextCallId : undefined,
+      ...(stagedLong.length > 0 ? { long: stagedLong } : {}),
       reply: (json: string) => {
         replyText = json
       },
@@ -1816,6 +2062,11 @@ export class ReplHostLink {
     for (const arg of call.args) {
       if (typeof arg === 'string') {
         this.queuedChars += arg.length
+      }
+    }
+    if (call.long) {
+      for (const s of call.long) {
+        this.queuedChars += s.length
       }
     }
     return true

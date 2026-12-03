@@ -172,6 +172,73 @@ export function isPluginBlockedProcessEnvVar(
   return RUNTIME_INJECTION_ENV_PREFIXES.some(p => upper.startsWith(p))
 }
 
+/**
+ * Official 2.1.334 (`af` in chunk-7qdj875k.js): ANSI-C `$'...'` quote a single
+ * argv token safely for `/bin/sh` / `bash` sandbox wrapping.
+ */
+function ansiCQuote(arg: string): string {
+  return `$'${Buffer.from(arg)
+    .toString('latin1')
+    .replace(
+      /[^\w./:=,@%+-]/g,
+      ch => `\\x${ch.charCodeAt(0).toString(16).padStart(2, '0')}`,
+    )}'`
+}
+
+/**
+ * Official 2.1.334 (`Bfr`, #169): wrap a plugin command argv with
+ * `SandboxManager.wrapWithSandbox` when `sandbox: true`. Throws if sandboxing
+ * is unavailable/disabled or argv/env is unspellable.
+ */
+export async function buildSandboxedPluginCommand(
+  command: string[],
+  customEnv: Record<string, string>,
+  hasInput: boolean,
+): Promise<{ shell: string; args: string[] }> {
+  if (process.platform === 'win32') {
+    throw new Error('the sandbox is off or not available in this session')
+  }
+  const { SandboxManager } = await import('../../sandbox/sandbox-adapter.js')
+  if (!SandboxManager.isSandboxingEnabled()) {
+    throw new Error('the sandbox is off or not available in this session')
+  }
+  const bin = command[0] ?? ''
+  if (/^-$|=/.test(bin)) {
+    throw new Error('a sandboxed command cannot be "-" or have "=" in its name')
+  }
+  if (command.some(a => a.includes('\x00'))) {
+    throw new Error('a sandboxed command cannot hold a NUL byte')
+  }
+  const envEntries = Object.entries(customEnv)
+  if (envEntries.some(([k]) => !/^[A-Za-z_]\w*$/.test(k))) {
+    throw new Error(
+      'a sandboxed env name is letters, digits and "_", with no digit first',
+    )
+  }
+  const execLine = `exec /usr/bin/env -- ${command.map(ansiCQuote).join(' ')}${hasInput ? ' <&0' : ''}`
+  const wrapped = await SandboxManager.wrapWithSandbox(execLine)
+  return { shell: '/bin/sh', args: ['-c', wrapped] }
+}
+
+type BunSpawnTerminalHost = {
+  spawn?: (
+    cmd: string[],
+    opts: {
+      cwd?: string
+      env?: NodeJS.ProcessEnv
+      terminal?: {
+        cols: number
+        rows: number
+        data: (term: unknown, data: Uint8Array) => void
+      }
+    },
+  ) => {
+    exited: Promise<number>
+    kill: (signal?: number | string) => void
+    terminal?: { close: () => void }
+  }
+}
+
 export async function runProcess(
   argv: unknown,
   init: Record<string, unknown> | undefined,
@@ -215,6 +282,7 @@ export async function runProcess(
       : `$.process.run(${bin}) `
   const baseEnv = buildHostScopedProcessEnv()
   const childEnv: NodeJS.ProcessEnv = { ...baseEnv }
+  const customEnv: Record<string, string> = {}
   if (isEventRecord(init?.env)) {
     for (const [k, v] of Object.entries(init.env)) {
       if (typeof v !== 'string') continue
@@ -224,6 +292,7 @@ export async function runProcess(
         )
       }
       childEnv[k] = v
+      customEnv[k] = v
     }
   }
   const { isMacOsMissingGitShim, MACOS_GIT_NOT_INSTALLED_MESSAGE } =
@@ -239,24 +308,111 @@ export async function runProcess(
   }
   const terminal = init?.terminal === true
   const sandbox = init?.sandbox === true
+  if (terminal && (init?.stdin !== undefined || sandbox)) {
+    throw new Error(
+      `${prefix}refused: init.terminal goes with neither init.stdin nor init.sandbox`,
+    )
+  }
   if (terminal && childEnv.TERM === undefined) {
     childEnv.TERM = process.env.TERM || 'xterm-256color'
   }
-  if (sandbox) {
-    // Official 2.1.333 (#169): sandbox option marks sandboxed execution;
-    // on Windows or when sandbox is explicitly unavailable, refuse/exit non-zero.
-    if (process.platform === 'win32') {
-      return {
-        exitCode: 1,
-        stdout: '',
-        stderr: 'sandbox is not available on Windows',
-        isStdoutTruncated: false,
-        isStderrTruncated: false,
+  // Official 2.1.334 (#169): real PTY execution via Bun.spawn({ terminal }) when
+  // `terminal: true` on POSIX, with clean fallback when runtime lacks PTY.
+  const bunHost = (globalThis as { Bun?: BunSpawnTerminalHost }).Bun
+  if (
+    terminal &&
+    process.platform !== 'win32' &&
+    typeof bunHost?.spawn === 'function'
+  ) {
+    const chunks: Buffer[] = []
+    let taken = 0
+    let truncated = false
+    let timedOut = false
+    const cols =
+      typeof process.stdout?.columns === 'number' && process.stdout.columns > 0
+        ? process.stdout.columns
+        : 80
+    const rows =
+      typeof process.stdout?.rows === 'number' && process.stdout.rows > 0
+        ? process.stdout.rows
+        : 24
+    try {
+      const proc = bunHost.spawn(command, {
+        cwd,
+        env: childEnv,
+        terminal: {
+          cols,
+          rows,
+          data(_term, data) {
+            const buf = Buffer.from(data)
+            const room = PROCESS_RUN_CAPTURE_BYTES - taken
+            if (buf.byteLength > room) truncated = true
+            if (room <= 0) return
+            const slice = truncated ? buf.subarray(0, room) : buf
+            chunks.push(slice)
+            taken += slice.byteLength
+          },
+        },
+      })
+      const timer = setTimeout(() => {
+        timedOut = true
+        try {
+          proc.kill('SIGTERM')
+        } catch {
+          // ignore
+        }
+        setTimeout(() => {
+          try {
+            proc.kill('SIGKILL')
+          } catch {
+            // ignore
+          }
+        }, PROCESS_RUN_KILL_GRACE_MS).unref()
+      }, timeoutMs)
+      timer.unref()
+      try {
+        const exitCode = await proc.exited
+        proc.terminal?.close()
+        if (timedOut) {
+          throw new Error(
+            `${prefix}aborted: still running after ${timeoutMs}ms`,
+          )
+        }
+        const joined = Buffer.concat(chunks)
+        return {
+          exitCode,
+          stdout: truncated
+            ? new TextDecoder().decode(joined, { stream: true })
+            : joined.toString('utf8'),
+          stderr: '',
+          isStdoutTruncated: truncated,
+          isStderrTruncated: false,
+        }
+      } finally {
+        clearTimeout(timer)
       }
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith(prefix)) throw err
+      // Fall through to standard spawn if PTY allocation failed on host
     }
-    childEnv.CLAUDE_CODE_SANDBOX = '1'
   }
-  const child = spawn(bin, command.slice(1), {
+  let spawnBin = bin
+  let spawnArgs = command.slice(1)
+  if (sandbox) {
+    try {
+      const wrapped = await buildSandboxedPluginCommand(
+        command,
+        customEnv,
+        typeof init?.stdin === 'string',
+      )
+      spawnBin = wrapped.shell
+      spawnArgs = wrapped.args
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new Error(`${prefix}refused: ${msg}`)
+    }
+  }
+  const child = spawn(spawnBin, spawnArgs, {
     cwd,
     env: childEnv,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -410,19 +566,31 @@ export async function* spawnProcessStream(
     yield { stream: 'stderr', text: MACOS_GIT_NOT_INSTALLED_MESSAGE }
     return { code: 127, signal: null }
   }
+  if (
+    req.terminal === true &&
+    (req.input !== undefined || req.sandbox === true)
+  ) {
+    throw new Error(
+      `${label}: refused: terminal goes with neither input nor sandbox`,
+    )
+  }
   if (req.terminal === true && spawnEnv.TERM === undefined) {
     spawnEnv.TERM = process.env.TERM || 'xterm-256color'
   }
+  let spawnBin = command
+  let spawnArgs = args
   if (req.sandbox === true) {
-    if (process.platform === 'win32') {
-      yield { stream: 'stderr', text: 'sandbox is not available on Windows' }
-      return { code: 1, signal: null }
-    }
-    spawnEnv.CLAUDE_CODE_SANDBOX = '1'
+    const wrapped = await buildSandboxedPluginCommand(
+      req.argv,
+      req.env ?? {},
+      req.input !== undefined,
+    )
+    spawnBin = wrapped.shell
+    spawnArgs = wrapped.args
   }
   let child: ReturnType<typeof spawn>
   try {
-    child = spawn(command, args, {
+    child = spawn(spawnBin, spawnArgs, {
       cwd: resolvedCwd,
       env: spawnEnv,
       stdio: [req.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],

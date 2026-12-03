@@ -771,7 +771,17 @@ export async function executeShellCommandsInPrompt(
     shellTool.name,
     commands.length,
     slashCommandName,
-    context,
+    {
+      ...context,
+      ...(context.renderedCommand?.preloadedBy
+        ? {
+            agentId: context.renderedCommand.preloadedBy
+              .agentId as ToolUseContext['agentId'],
+          }
+        : {}),
+      options: effectiveOptions,
+      promptShellHandOff: undefined,
+    },
   )
 
   await Promise.all(

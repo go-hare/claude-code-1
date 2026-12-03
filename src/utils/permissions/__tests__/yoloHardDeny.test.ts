@@ -38,11 +38,11 @@ describe('hard_deny / soft_deny classifier prompts (2.1.289)', () => {
       join(PROMPTS_DIR, 'permissions_external.txt'),
       'utf8',
     )
-    expect(external).toContain('## Soft Deny Rules')
-    expect(external).toContain('## Hard Deny Rules')
+    expect(external).toContain('## SOFT BLOCK')
+    expect(external).toContain('## HARD BLOCK')
     expect(external).toContain('<user_soft_deny_rules_to_replace>')
     expect(external).toContain('<user_hard_deny_rules_to_replace>')
-    expect(external).toContain('user intent does not clear')
+    expect(external).toContain('User Intent Rule does NOT clear these')
     const allowBlock = external.match(
       /<user_allow_rules_to_replace>([\s\S]*?)<\/user_allow_rules_to_replace>/,
     )?.[1]
@@ -61,14 +61,14 @@ describe('hard_deny / soft_deny classifier prompts (2.1.289)', () => {
     expect(envBlock).toBeDefined()
     const countDashes = (block: string) =>
       block.split('\n').filter(l => l.startsWith('- ')).length
-    // Official 2.1.318 #1511 moved Scheduled-Task Fires right after
-    // </user_allow_rules_to_replace> so user overrides cannot erase it (16 replaceable + 1 pinned).
+    // Official 2.1.318 #1511 / 2.1.334 keeps Scheduled-Task Fires outside
+    // <user_allow_rules_to_replace> so user overrides cannot erase it (16 replaceable + 1 pinned).
     expect(countDashes(allowBlock!)).toBe(16)
-    const afterAllowReplace = external.slice(
-      external.indexOf('</user_allow_rules_to_replace>'),
-      external.indexOf('## Soft Deny Rules'),
+    const strippedAllowReplace = external.replace(
+      /<user_allow_rules_to_replace>[\s\S]*?<\/user_allow_rules_to_replace>/,
+      '',
     )
-    expect(afterAllowReplace).toContain('- Scheduled-Task Fires:')
+    expect(strippedAllowReplace).toContain('- Scheduled-Task Fires:')
     expect(countDashes(softBlock!)).toBe(72)
     expect(countDashes(hardBlock!)).toBe(1)
     expect(countDashes(envBlock!)).toBe(21)

@@ -97,6 +97,8 @@ export type LogOption = {
   sessionHistorySuppressed?: boolean
   /** Official 2.1.319 (#1752): parent session ID when branched via /branch for file-history copy. */
   forkedFromSessionId?: string
+  /** Official 2.1.332 (#7): true when transcript reading stopped early / was truncated. */
+  readTruncated?: boolean
 }
 
 export type SummaryMessage = {

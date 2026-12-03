@@ -16,6 +16,7 @@ import { isAbsolute, join, relative, sep } from 'path'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import type { ToolPermissionContext } from '../Tool.js'
 import { getCwd } from './cwd.js'
+import { isEnvTruthy } from './envUtils.js'
 import { getErrnoCode } from './errors.js'
 import {
   collectSymlinkHops,
@@ -526,6 +527,25 @@ function tryRealpathSync(p: string): string {
 }
 
 /**
+ * Official 2.1.334 `Va()` (`chunk-hscbqxh8.js` -> `cL() && !wS()`):
+ * true for top-level Claude Desktop Code tab sessions (`claude-desktop` or
+ * `claude-desktop-3p`, not nested inside `CLAUDECODE` and not a child/cowork
+ * session).
+ */
+export function isDesktopCodeTabForMacosContainerSkip(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const entrypoint = env.CLAUDE_CODE_ENTRYPOINT
+  if (entrypoint !== 'claude-desktop' && entrypoint !== 'claude-desktop-3p') {
+    return false
+  }
+  if (isEnvTruthy(env.CLAUDECODE) || isEnvTruthy(env.CLAUDE_CODE_IS_COWORK)) {
+    return false
+  }
+  return true
+}
+
+/**
  * Official 2.1.333 `E9r` (#331): returns `~/Library/Containers` and
  * `~/Library/Group Containers` on macOS (deduplicated across lexical and
  * realpath homedir).
@@ -555,13 +575,29 @@ export function getMacosContainerDirs(
 }
 
 /**
+ * Official 2.1.334 `kt()` (#331, `chunk-ske14yhy.js @26200`):
+ * Grep/Glob container exclusion is gated behind the Desktop Code tab check
+ * `Va()`, whereas macOS `find`/`grep` protection (`Ge()`) stays macOS-wide.
+ */
+export function getGrepGlobMacosContainerDirs(
+  platform = getPlatform(),
+  home = homedir(),
+  isDesktopCodeTab = isDesktopCodeTabForMacosContainerSkip(),
+): string[] {
+  return isDesktopCodeTab ? getMacosContainerDirs(platform, home) : []
+}
+
+/**
  * Official 2.1.333 `HKo` (#331): description suffix appended to Grep/Glob
- * descriptions on macOS when container skipping is active.
+ * descriptions on macOS Desktop Code tab sessions when container skipping is
+ * active.
  */
 export function getMacosContainersDescriptionNote(
   platform = getPlatform(),
+  isDesktopCodeTab = isDesktopCodeTabForMacosContainerSkip(),
 ): string {
-  return getMacosContainerDirs(platform).length > 0
+  return getGrepGlobMacosContainerDirs(platform, homedir(), isDesktopCodeTab)
+    .length > 0
     ? "\n- Skips `~/Library/Containers` and `~/Library/Group Containers` (other apps' data) when searching from a parent folder, unless the glob has `Containers` in it. To search one, set `path` to it."
     : ''
 }
@@ -569,8 +605,8 @@ export function getMacosContainersDescriptionNote(
 /**
  * Official 2.1.333 `nQs` (#331): compute ripgrep `--glob` exclusions for
  * `~/Library/Containers` and `~/Library/Group Containers` when searching from
- * an ancestor directory on macOS, unless a user glob explicitly mentions
- * `Containers`.
+ * an ancestor directory in a macOS Desktop Code tab session (`Va()`), unless
+ * a user glob explicitly mentions `Containers`.
  */
 export function getMacosContainerExclusionGlobs(
   canonicalRoot: string,
@@ -578,11 +614,16 @@ export function getMacosContainerExclusionGlobs(
   userGlobs: readonly string[] = [],
   platform = getPlatform(),
   home = homedir(),
+  isDesktopCodeTab = isDesktopCodeTabForMacosContainerSkip(),
 ): string[] {
   if (userGlobs.some(g => /^[^!].*Containers|^Containers/.test(g))) {
     return []
   }
-  const containerDirs = getMacosContainerDirs(platform, home)
+  const containerDirs = getGrepGlobMacosContainerDirs(
+    platform,
+    home,
+    isDesktopCodeTab,
+  )
   if (containerDirs.length === 0) return []
   const candidates = containerDirs
     .flatMap(d => [d, join('/System/Volumes/Data', d)])

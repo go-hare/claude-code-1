@@ -79,6 +79,7 @@ const UndercoverAutoCallout =
 export function ReplInlinePluginPane({
   panesDocked,
   hasShownPluginPane,
+  isFull = false,
   transcriptCols,
   transcriptRows,
   pluginInlineRows,
@@ -93,6 +94,7 @@ export function ReplInlinePluginPane({
 }: {
   panesDocked: boolean;
   hasShownPluginPane: boolean;
+  isFull?: boolean;
   transcriptCols: number;
   transcriptRows: number;
   pluginInlineRows: number;
@@ -106,26 +108,28 @@ export function ReplInlinePluginPane({
   inlineGripRightReserve: number;
 }): React.ReactNode {
   if (panesDocked || !hasShownPluginPane) return null;
+  const effectiveRows = isFull ? transcriptRows : pluginInlineRows;
   return (
     <Box
       flexDirection="column"
       flexShrink={0}
       width={transcriptCols}
-      maxHeight={pluginInlineRows}
+      height={isFull ? effectiveRows : undefined}
+      maxHeight={effectiveRows}
       overflow="hidden"
       position="relative"
     >
       <PluginPaneSite
-        fill={false}
+        fill={isFull}
         columns={transcriptCols}
-        rows={pluginInlineRows}
+        rows={effectiveRows}
         isWorking={isLoading}
         promptEmpty={promptEmpty}
         queueEditing={queueEditIndex !== null}
         promptOwnsEscape={promptOwnsEscape}
-        lit={inlineGripLit}
+        lit={isFull ? false : inlineGripLit}
       />
-      {pluginInlineRows > 0 && transcriptCols > 0 ? (
+      {!isFull && pluginInlineRows > 0 && transcriptCols > 0 ? (
         <>
           {inlineGripLeftCols > 0 ? (
             <PluginRowGrip

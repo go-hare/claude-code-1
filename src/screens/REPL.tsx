@@ -272,6 +272,24 @@ const shouldShowAntModelSwitch =
     : (): boolean => false;
 /* eslint-enable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
 
+export type PluginPaneFullSlot = 'dock' | 'inline' | null;
+
+/**
+ * Official 2.1.334 (#423 `qwe` / `xm` in `chunk-2jzab4yg.js`):
+ * When the shown plugin pane requests `placement === 'full'` and no blocking
+ * dialog/local JSX/overlay owns the screen, expand it to fill the full terminal
+ * via either the dock slot (fullscreen with dock room) or the inline slot.
+ */
+export function resolvePluginPaneFullSlot(params: {
+  placement?: 'widget' | 'full';
+  isFullscreen: boolean;
+  dockOfferedWidth: number;
+  canTakeFullScreen: boolean;
+}): PluginPaneFullSlot {
+  if (params.placement !== 'full' || !params.canTakeFullScreen) return null;
+  return params.isFullscreen && params.dockOfferedWidth > 0 ? 'dock' : 'inline';
+}
+
 /**
  * Official 2.1.328 `yko` wrapper around `kje` (REPLInner): provides
  * `RenderPacingContext` (`SY`) for `useVirtualScroll` sticky-range gating.
@@ -1710,6 +1728,22 @@ function REPLInner({
     setInputValueRaw,
     inputValueRef,
     insertTextRef,
+    inputMode,
+    isVoiceActive: !toolJSX?.shouldHidePromptInput && screen !== 'transcript',
+    onVoiceAutoSubmit: text => {
+      void onSubmit(text, {
+        setCursorOffset: () => {},
+        clearBuffer: () => {
+          if (insertTextRef.current) {
+            insertTextRef.current.setInputWithCursor('', 0);
+          } else {
+            setInputValueRaw('');
+          }
+        },
+        resetHistory: () => {},
+      });
+      return true;
+    },
     isLoading,
     focusedInputDialog,
     handleIncomingPrompt,
@@ -1953,6 +1987,16 @@ function REPLInner({
   const pluginPaneFocused = shownPluginPane !== undefined && getPanesState().focusedId === shownPluginPane.id;
   const ultraplanChoiceShowing = focusedInputDialog === 'ultraplan-choice' && Boolean(ultraplanPendingChoice);
   const promptInputMounted = !toolJSX?.shouldHidePromptInput && !hidePromptForHardNms && !disabled;
+  const pluginPaneFullSlot = resolvePluginPaneFullSlot({
+    placement: shownPluginPane?.placement,
+    isFullscreen: isFullscreenEnvEnabled(),
+    dockOfferedWidth: pluginDockOffered,
+    canTakeFullScreen: promptInputMounted && !hasBlockingOpenDialogs && !kZt,
+  });
+  const effectivePluginDockWidth =
+    pluginPaneFullSlot === 'dock' ? transcriptCols : pluginPaneFullSlot === 'inline' ? 0 : pluginDockWidth;
+  const effectivePanesDocked = pluginPaneFullSlot === null ? panesDocked : pluginPaneFullSlot === 'dock';
+  const effectivePluginInlineRows = pluginPaneFullSlot === 'inline' ? transcriptRows : pluginInlineRows;
 
   const mainReturn = (
     <KeybindingSetup>
@@ -1966,13 +2010,26 @@ function REPLInner({
       {feature('VOICE_MODE') ? (
         <VoiceKeybindingHandler
           voiceHandleKeyEvent={voice.handleKeyEvent}
+          voiceCancelRecording={voice.cancelRecording}
           stripTrailing={voice.stripTrailing}
           resetAnchor={voice.resetAnchor}
+          canResumeTap={voice.canResumeTap}
+          noteStrayKey={voice.noteStrayKey}
           isActive={!toolJSX?.isLocalJSXCommand}
+          isComposerShown={promptInputMounted}
+          composerTakesTypedKeys={promptInputMounted && !(isVimModeEnabled() && vimMode !== 'INSERT')}
+          getInputValue={() => inputValueRef.current}
+          setInputValueWithCursor={(val, cursorOffset) => {
+            if (insertTextRef.current) {
+              insertTextRef.current.setInputWithCursor(val, cursorOffset);
+            } else {
+              setInputValueRaw(val);
+            }
+          }}
         />
       ) : null}
       <CommandKeybindingHandlers onSubmit={onSubmit} isActive={!toolJSX?.isLocalJSXCommand} />
-      {shownPluginPane !== undefined ? (
+      {shownPluginPane !== undefined && pluginPaneFullSlot === null ? (
         panesDocked ? (
           <PluginPaneKeyResize
             isActive={pluginPaneFocused}
@@ -2040,11 +2097,12 @@ function REPLInner({
                   onAskAboutSelection={kZt ? undefined : setIDESelection}
                 />
               }
-              dockWidth={pluginDockWidth}
+              dockWidth={effectivePluginDockWidth}
+              fullSlot={pluginPaneFullSlot}
               dock={
-                pluginDockWidth > 0 ? (
+                effectivePluginDockWidth > 0 ? (
                   <PluginPaneDockHost
-                    width={pluginDockWidth}
+                    width={effectivePluginDockWidth}
                     isWorking={isLoading}
                     promptEmpty={promptEmpty}
                     queueEditing={queueEditIndex !== null}
@@ -2196,11 +2254,12 @@ function REPLInner({
                       </Box>
                     )}
                   <ReplInlinePluginPane
-                    panesDocked={panesDocked}
+                    panesDocked={effectivePanesDocked}
                     hasShownPluginPane={shownPluginPane !== undefined}
+                    isFull={pluginPaneFullSlot === 'inline'}
                     transcriptCols={transcriptCols}
                     transcriptRows={transcriptRows}
-                    pluginInlineRows={pluginInlineRows}
+                    pluginInlineRows={effectivePluginInlineRows}
                     isLoading={isLoading}
                     promptEmpty={promptEmpty}
                     queueEditIndex={queueEditIndex}

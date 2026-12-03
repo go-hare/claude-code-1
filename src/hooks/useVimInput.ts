@@ -550,8 +550,7 @@ export function useVimInput(props: UseVimInputProps): VimInputState {
       else if (key.delete)
         vimInput =
           expectsVisualMotion && state.command.type !== 'count' ? 'x' : ''
-
-      if (!vimInput) return
+      else if (!vimInput || [...vimInput].length > 1) return
 
       const res = visualTransition(
         state.command,

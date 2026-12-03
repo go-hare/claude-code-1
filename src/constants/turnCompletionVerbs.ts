@@ -29,3 +29,26 @@ export function turnCompletionVerbFromUuid(uuid: string): string {
   const index = (djb2Hash(uuid) >>> 0) % TURN_COMPLETION_VERBS.length
   return TURN_COMPLETION_VERBS[index] ?? FALLBACK_VERB
 }
+
+/**
+ * Official 2.1.334 (#338/#339): resolve turn-completion (`done`) verbs through
+ * `ui.verbs` function hooks and pick by `uuid`.
+ */
+export async function resolveTurnCompletionVerbWithHooks(
+  uuid: string,
+): Promise<string> {
+  const base = isSpinnerVerbsBuiltinEnabled()
+    ? TURN_COMPLETION_VERBS
+    : [FALLBACK_VERB]
+  try {
+    const { dispatchUiVerbs } = await import(
+      '../utils/plugins/functionHooks/uiRender.js'
+    )
+    const { verbs } = await dispatchUiVerbs({ tense: 'done', verbs: base })
+    const pool = verbs.length > 0 ? verbs : base
+    const index = (djb2Hash(uuid) >>> 0) % pool.length
+    return pool[index] ?? FALLBACK_VERB
+  } catch {
+    return turnCompletionVerbFromUuid(uuid)
+  }
+}

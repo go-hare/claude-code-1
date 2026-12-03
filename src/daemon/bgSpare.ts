@@ -48,6 +48,7 @@ import { isEnvTruthy } from '../utils/envUtils.js'
 import { errorMessage } from '../utils/errors.js'
 import { isInBundledMode } from '../utils/bundledMode.js'
 import { restrictedSpawnEnv } from '../utils/restricted.js'
+import { deriveRootSessionIdFromRemoteEnv } from '../utils/sessionUrl.js'
 import { stripOAuthScopesIfTokenRemoved } from '../utils/subprocessEnv.js'
 import {
   getFeatureValue_CACHED_MAY_BE_STALE,
@@ -436,6 +437,15 @@ export async function applySpareClaimAndRunMain(
   })
 
   process.argv = [process.argv[0]!, process.argv[1]!, ...claim.argv]
+  // Official 2.1.334 (#46 `chunk-yfws3eb5.js`): when the claim carries no
+  // explicit sessionId, derive the deterministic UUIDv5 from
+  // CLAUDE_CODE_REMOTE_SESSION_ID (after applying claim.env + claim.argv).
+  if (!claim.sessionId) {
+    const derived = deriveRootSessionIdFromRemoteEnv()
+    if (derived) {
+      switchSession(asSessionId(derived), null, 'spare_claim')
+    }
+  }
   const { main } = await mainImport
   await main()
 }

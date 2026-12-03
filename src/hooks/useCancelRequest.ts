@@ -13,6 +13,7 @@ import {
   useMessageQueue,
   useSetAppState,
 } from 'src/state/AppState.js'
+import { isMainThreadQueuedCommand } from '../bootstrap/state.js'
 import { isVimModeEnabled } from '../components/PromptInput/utils.js'
 import type { ToolUseConfirm } from '../components/permissions/PermissionRequest.js'
 import type { SpinnerMode } from '../components/Spinner/types.js'
@@ -49,7 +50,10 @@ export function markChildCompletionsTranscriptOnlyOnStop(queue: {
 }): number {
   return queue.makeTranscriptOnly(
     cmd =>
-      cmd.mode === 'task-notification' && cmd.childCompletion !== undefined,
+      isMainThreadQueuedCommand(cmd) &&
+      cmd.passive !== true &&
+      (cmd as { waitsOutStop?: boolean }).waitsOutStop !== true &&
+      cmd.childCompletion !== undefined,
   )
 }
 
@@ -312,7 +316,12 @@ export function CancelRequestHandler(props: CancelRequestHandlerProps): null {
       const running = Object.entries(tasks).filter(
         ([, t]) => t.type === 'local_agent' && t.status === 'running',
       )
-      if (running.length === 0) return false
+      if (running.length === 0) {
+        if (passive) {
+          markChildCompletionsTranscriptOnlyOnStop(messageQueue)
+        }
+        return false
+      }
       killAllRunningAgentTasks(
         tasks,
         createTaskRegistry(store.getState, setAppState),
@@ -336,9 +345,7 @@ export function CancelRequestHandler(props: CancelRequestHandlerProps): null {
         mode: 'task-notification',
         ...(passive ? { passive: true, priority: 'next' as const } : {}),
       })
-      if (passive) {
-        markChildCompletionsTranscriptOnlyOnStop(messageQueue)
-      }
+      markChildCompletionsTranscriptOnlyOnStop(messageQueue)
       onAgentsKilled()
       return true
     },
@@ -356,6 +363,9 @@ export function CancelRequestHandler(props: CancelRequestHandlerProps): null {
     if (canCancelRunningTask || hasEditableQueuedCommands) {
       handleCancel()
     }
+    // Official 2.1.334 #35 (`chunk-2jzab4yg.js @597975`): unconditionally mark
+    // unread main-thread childCompletion notifications transcript-only on stop.
+    markChildCompletionsTranscriptOnlyOnStop(messageQueue)
   }, [
     isViewingTeammate,
     killAllAgentsAndNotify,
@@ -363,6 +373,7 @@ export function CancelRequestHandler(props: CancelRequestHandlerProps): null {
     canCancelRunningTask,
     hasEditableQueuedCommands,
     handleCancel,
+    messageQueue,
   ])
 
   useKeybinding('app:interrupt', handleInterrupt, {
@@ -420,7 +431,8 @@ export function CancelRequestHandler(props: CancelRequestHandlerProps): null {
         // ignore
       }
       messageQueue.clear()
-      killAllAgentsAndNotify()
+      killAllAgentsAndNotify({ passive: true })
+      markChildCompletionsTranscriptOnlyOnStop(messageQueue)
       return
     }
     // First press -- show confirmation hint in status bar

@@ -2817,20 +2817,17 @@ export const SettingsSchema = lazySchema(() =>
               ),
           }
         : {}),
+      voice: VoiceSettingsSchema()
+        .optional()
+        .describe(
+          'Voice mode settings (hold-to-talk / tap-to-toggle dictation)',
+        ),
       ...(feature('VOICE_MODE')
         ? {
             voiceEnabled: z
               .boolean()
               .optional()
               .describe('Enable voice mode (hold-to-talk dictation)'),
-            voice: z
-              .object({
-                enabled: z
-                  .boolean()
-                  .optional()
-                  .describe('Enable voice mode (hold-to-talk dictation)'),
-              })
-              .optional(),
             voiceProvider: z
               .enum(['anthropic', 'doubao'])
               .optional()
@@ -3239,6 +3236,29 @@ export type SkillHookMatcher = {
   skillRoot: string
   skillName: string
 }
+
+export const VoiceSettingsSchema = lazySchema(() =>
+  z.object({
+    enabled: z
+      .boolean()
+      .optional()
+      .describe('Enable voice mode (hold-to-talk dictation)'),
+    mode: z
+      .enum(['hold', 'tap'])
+      .optional()
+      .describe(
+        "'hold' (default): hold to talk. 'tap': tap to start, tap to stop+submit.",
+      ),
+    autoSubmit: z
+      .boolean()
+      .optional()
+      .describe(
+        'Submit the prompt when hold-to-talk is released (hold mode only)',
+      ),
+  }),
+)
+
+export type VoiceSettings = z.infer<ReturnType<typeof VoiceSettingsSchema>>
 
 export type AllowedMcpServerEntry = z.infer<
   ReturnType<typeof AllowedMcpServerEntrySchema>

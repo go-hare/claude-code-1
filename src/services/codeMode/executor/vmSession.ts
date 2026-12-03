@@ -893,17 +893,6 @@ function isMainThreadPollCommand(cmd: PollEventQueueCommandLike): boolean {
 }
 
 /**
- * Official 2.1.334 (#473): preserve pre-compaction file read baselines when
- * `/compact` runs during a Code Mode session so scripts with cached variables
- * cannot overwrite outside edits of files read before compaction.
- */
-export function preserveCodeModeReadFileBaselinesOnCompact(
-  readFileState: { clearForCompaction?: () => void } | undefined,
-): void {
-  readFileState?.clearForCompaction?.()
-}
-
-/**
  * Official `endMainThreadConversation` (`chunk@313694282.js @8309`):
  * Clears ONLY the main-thread (`REPL_MAIN_THREAD_KEY`) Code Mode VM session
  * and `ReplSessions` entry (preserving surviving background subagents' VMs!),

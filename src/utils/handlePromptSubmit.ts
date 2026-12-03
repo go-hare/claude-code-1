@@ -22,6 +22,7 @@ import type { QuerySource } from '../constants/querySource.js'
 import {
   addToHistory,
   expandPastedTextRefs,
+  flushHistoryOnExit,
   formatUnavailablePastedRefsMessage,
   parseReferences,
   processPastedRefs,
@@ -416,7 +417,7 @@ export function flushPendingQueuedPromptHistory(
       continue
     }
     try {
-      addToHistory(entry)
+      addToHistory(entry, { armUndo: false })
       cmd.historyEntry = undefined
       flushed++
     } catch (err) {
@@ -436,6 +437,7 @@ export function registerQueuedPromptHistoryExitCleanup(
 ): () => void {
   return registerCleanup(() => {
     flushPendingQueuedPromptHistory(getQueue())
+    return flushHistoryOnExit()
   })
 }
 

@@ -235,6 +235,10 @@ const securityReviewBaseCommand = createMovedToPluginCommand({
       parsed.content,
       {
         ...context,
+        renderedCommand: context.renderedCommand ?? {
+          name: 'security-review',
+          source: 'builtin',
+        },
         getAppState() {
           const appState = context.getAppState()
           return {

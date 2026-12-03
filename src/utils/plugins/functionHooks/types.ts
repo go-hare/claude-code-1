@@ -875,6 +875,9 @@ export type WorkerReply = {
   skip?: { kind?: string; why?: string }
   text?: string
   level?: string
+  sighting?: PassedByRecord
+  site?: string
+  clients?: unknown
 }
 
 export type PendingJob = {
@@ -1026,7 +1029,14 @@ export interface FunctionHooksWorkerClientLike {
     environmentId: string,
     call: { name: string; method: string; args?: unknown[] },
     callers?: unknown[],
+    options?: {
+      stream?: number
+      provided?: unknown
+      hookOrigin?: readonly HookOriginEntry[]
+      signal?: AbortSignal
+    },
   ): Promise<WorkerReply>
+  sendDialogClients?(site: string, clients: unknown): void
   press(
     environmentId: string,
     handle: unknown,

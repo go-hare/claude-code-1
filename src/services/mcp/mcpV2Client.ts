@@ -20,7 +20,6 @@ import {
   type JsonSchemaValidator,
   type jsonSchemaValidator,
 } from '@modelcontextprotocol/client'
-import { AjvJsonSchemaValidator } from '@modelcontextprotocol/client/validators/ajv'
 import { PRODUCT_URL } from '../../constants/product.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
@@ -541,12 +540,28 @@ export const DENSABLE_JSON_SCHEMA_DRAFT_URIS = new Set([
 ])
 
 /**
- * densable k0i — Ajv validator that strips `$schema` when it is in kpS
- * (after trailing `#` strip) so tool output schemas still validate.
+ * densable k0i + 2.1.334 (#94) — lazy Ajv validator that strips `$schema`
+ * when it is in kpS (after trailing `#` strip) so tool output schemas still
+ * validate, while deferring loading and instantiating `AjvJsonSchemaValidator`
+ * until the first `getValidator()` call.
  * Implements client@2 `jsonSchemaValidator` (no cast at Client construction).
  */
 export class DensableAjvJsonSchemaValidator implements jsonSchemaValidator {
-  private readonly inner = new AjvJsonSchemaValidator()
+  private inner: jsonSchemaValidator | undefined
+
+  get isInitialized(): boolean {
+    return this.inner !== undefined
+  }
+
+  private getInner(): jsonSchemaValidator {
+    if (this.inner === undefined) {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { AjvJsonSchemaValidator } =
+        require('@modelcontextprotocol/client/validators/ajv') as typeof import('@modelcontextprotocol/client/validators/ajv')
+      this.inner = new AjvJsonSchemaValidator()
+    }
+    return this.inner
+  }
 
   getValidator<T>(schema: JsonSchemaType): JsonSchemaValidator<T> {
     const draft = (schema as { $schema?: unknown }).$schema
@@ -557,9 +572,9 @@ export class DensableAjvJsonSchemaValidator implements jsonSchemaValidator {
       const { $schema: _drop, ...rest } = schema as JsonSchemaType & {
         $schema?: unknown
       }
-      return this.inner.getValidator<T>(rest as JsonSchemaType)
+      return this.getInner().getValidator<T>(rest as JsonSchemaType)
     }
-    return this.inner.getValidator<T>(schema)
+    return this.getInner().getValidator<T>(schema)
   }
 }
 

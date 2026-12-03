@@ -47,7 +47,8 @@ const bootstrapResponseSchema = lazySchema(() =>
         override_user_effort: z.boolean().nullish(),
       })
       .nullish(),
-    // densable model_access → modelAccessCache (S8t maxEffortLevel).
+    // densable model_access → modelAccessCache (S8t maxEffortLevel) +
+    // Official 2.1.332 #8 program_badge for Cyber Verification Program header.
     model_access: z
       .array(
         z
@@ -55,14 +56,32 @@ const bootstrapResponseSchema = lazySchema(() =>
             api_name: z.string(),
             entitled: z.boolean(),
             max_effort_level: z.string().nullish(),
+            program_badge: z
+              .object({
+                message: z.string(),
+                variant: z.string().optional(),
+              })
+              .nullish(),
           })
-          .transform(({ api_name, entitled, max_effort_level }) => ({
-            apiName: api_name,
-            entitled,
-            ...(max_effort_level != null
-              ? { maxEffortLevel: max_effort_level }
-              : {}),
-          })),
+          .transform(
+            ({ api_name, entitled, max_effort_level, program_badge }) => ({
+              apiName: api_name,
+              entitled,
+              ...(max_effort_level != null
+                ? { maxEffortLevel: max_effort_level }
+                : {}),
+              ...(program_badge != null ? { program_badge } : {}),
+            }),
+          ),
+      )
+      .nullish(),
+    program_badges: z
+      .record(
+        z.string(),
+        z.object({
+          message: z.string(),
+          variant: z.string().optional(),
+        }),
       )
       .nullish(),
     oauth_account: z
@@ -264,6 +283,36 @@ async function fetchBootstrapDataBody(): Promise<void> {
         : response.org_model_default === null
           ? null
           : undefined
+
+    // Official 2.1.332 #8 (`WXt` / `IWr` in `chunk-cbejg3nd.js`): populate and
+    // persist `.badges.json` when OAuth bootstrap metadata carries program badges.
+    try {
+      const {
+        extractProgramBadgesFromRows,
+        persistSessionModelProgramBadges,
+        rehydrateSessionModelProgramBadges,
+      } =
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        require('../../utils/logoV2Utils.js') as typeof import('../../utils/logoV2Utils.js')
+      const fromModelAccess = response.model_access
+        ? extractProgramBadgesFromRows(response.model_access)
+        : {}
+      const mergedBadges = {
+        ...fromModelAccess,
+        ...(response.program_badges ?? {}),
+      }
+      if (Object.keys(mergedBadges).length > 0) {
+        await persistSessionModelProgramBadges(mergedBadges, {
+          scopeKey: orgUuid ?? undefined,
+        })
+      } else {
+        await rehydrateSessionModelProgramBadges({
+          scopeKey: orgUuid ?? undefined,
+        })
+      }
+    } catch {
+      // isolation — optional
+    }
 
     // Only persist if data actually changed — avoids a config write on every startup.
     const config = getGlobalConfig()

@@ -386,6 +386,7 @@ export async function prepareForkedCommandContext(
   const promptShellHandOff: Array<{ tool: string; command: string }> = []
   const skillPrompt = await getSkillPromptBlocks(command, args, {
     ...context,
+    renderedCommand: { name: command.name, source: command.source },
     promptShellHandOff:
       command.agent === undefined ? promptShellHandOff : undefined,
   })

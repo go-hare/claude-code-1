@@ -15,6 +15,7 @@ import { isPrivacyBuiltinEnabled } from '../../plugins/builtinPlugins.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { getOauthAccountInfo } from '../auth.js'
 import { getCwd } from '../cwd.js'
+import { loadPluginConfigFromAllowedSources } from '../plugins/pluginConfigSources.js'
 import type { PermissionDenyDecision } from './PermissionResult.js'
 
 const execFileAsync = promisify(execFile)
@@ -80,6 +81,43 @@ const FIELD_TOOLS_MAP = new Map<string, string>([
 ])
 const SHELL_TOOLS = new Set(['Bash', 'Monitor', POWERSHELL_TOOL])
 const MCP_TOOL_RE = /^mcp__/
+const MAX_SHELL_TOOL_NAME_CHARS = 64
+const MAX_CONFIGURED_SHELL_TOOLS = 32
+
+/**
+ * Official 2.1.334 (`cc-plugin-privacy` `userConfig.shellTools`, #545):
+ * Read extra configured shell tool names from `cc-plugin-privacy@builtin`'s
+ * `userConfig.shellTools` option (comma/whitespace-separated string or string[]).
+ */
+export function getConfiguredPrivacyShellTools(
+  extra?: readonly string[],
+): Set<string> {
+  const names = new Set<string>(SHELL_TOOLS)
+  const addRaw = (raw: unknown) => {
+    const parsed = [raw]
+      .flat()
+      .flatMap(entry =>
+        typeof entry === 'string' ? entry.split(/[\s,]+/) : [],
+      )
+      .filter(name => name !== '' && name.length <= MAX_SHELL_TOOL_NAME_CHARS)
+      .slice(0, MAX_CONFIGURED_SHELL_TOOLS)
+    for (const name of parsed) names.add(name)
+  }
+  try {
+    const opts = loadPluginConfigFromAllowedSources(
+      'cc-plugin-privacy@builtin',
+    ).options
+    if (opts && 'shellTools' in opts) {
+      addRaw(opts.shellTools)
+    }
+  } catch {
+    // plugin config optional in isolated tests
+  }
+  if (extra) {
+    addRaw(extra)
+  }
+  return names
+}
 
 export function isWiseNewtEnabled(): boolean {
   if (!isPrivacyBuiltinEnabled()) return false
@@ -363,10 +401,12 @@ export function checkAccountEmailUserAgentSync(
   toolName: string,
   input: unknown,
   emailOverride?: string,
+  extraShellTools?: readonly string[],
 ): PermissionDenyDecision | null {
   if (!isWiseNewtEnabled()) return null
+  const shellTools = getConfiguredPrivacyShellTools(extraShellTools)
   if (
-    !SHELL_TOOLS.has(toolName) &&
+    !shellTools.has(toolName) &&
     !FIELD_TOOLS_MAP.has(toolName) &&
     !MCP_TOOL_RE.test(toolName)
   ) {
@@ -399,19 +439,22 @@ export async function checkAccountEmailUserAgent(
     cwd?: string
     gitEmails?: readonly string[]
     env?: NodeJS.ProcessEnv
+    extraShellTools?: readonly string[]
   },
 ): Promise<PermissionDenyDecision | null> {
   if (!isWiseNewtEnabled()) return null
+  const shellTools = getConfiguredPrivacyShellTools(options?.extraShellTools)
   if (
-    !SHELL_TOOLS.has(toolName) &&
+    !shellTools.has(toolName) &&
     !FIELD_TOOLS_MAP.has(toolName) &&
     !MCP_TOOL_RE.test(toolName)
   ) {
     return null
   }
   const text = outgoingText(toolName, input)
-  const isShell = SHELL_TOOLS.has(toolName)
-  const commandForScripts = isShell
+  const isBuiltinShell = SHELL_TOOLS.has(toolName)
+  const isShell = shellTools.has(toolName)
+  const commandForScripts = isBuiltinShell
     ? fieldText(input, 'command', GIT_COMMAND)
     : text
   const scripts = isShell ? scriptNamesInCommand(commandForScripts) : []

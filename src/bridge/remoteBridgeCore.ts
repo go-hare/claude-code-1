@@ -2454,7 +2454,7 @@ export async function initEnvLessBridgeCore(
       })) as StdoutMessage[]
       void transport.writeBatch(events)
     },
-    sendControlRequest(request: SDKControlRequest) {
+    sendControlRequest(request: SDKControlRequest): boolean {
       const subtype = (request as { request?: { subtype?: string } }).request
         ?.subtype
       // official pe.set({request}); Ze.delete
@@ -2468,7 +2468,13 @@ export async function initEnvLessBridgeCore(
       ) {
         pendingForwards.markLocalOnly(request.request_id)
         logForDebugging(`${NOT_FORWARDING_GATED_DIALOG} ${request.request_id}`)
-        return
+        return false
+      }
+      if (authRecoveryInFlight()) {
+        logForDebugging(
+          `[remote-bridge] Dropping control_request during 401 recovery: ${request.request_id}`,
+        )
+        return false
       }
       const event: TransportMessage = {
         ...request,
@@ -2513,6 +2519,7 @@ export async function initEnvLessBridgeCore(
       logForDebugging(
         `[remote-bridge] Sent control_request request_id=${request.request_id}`,
       )
+      return true
     },
     sendControlResponse(response: SDKControlResponse) {
       pendingForwards.forgetPendingForward(

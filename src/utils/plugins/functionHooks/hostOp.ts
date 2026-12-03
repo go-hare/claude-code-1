@@ -15,6 +15,7 @@ import {
   openSync,
   readSync,
   renameSync,
+  rmdirSync,
   statSync,
   unlinkSync,
   utimesSync,
@@ -76,6 +77,7 @@ import {
   listSessionMessages,
   readPromptMediaById,
   registerPluginCommand,
+  disposePluginCommand,
   runPluginCommand,
   runPromptFill,
   runPromptSubmit,
@@ -97,6 +99,7 @@ import {
   activeHookServingAls,
   checkPluginInputRefusal,
   fhState,
+  hasMatchingFunctionHook,
   isStateOwnerMatch,
   noteStateRead,
   readStateRef,
@@ -106,6 +109,8 @@ import {
 } from './state.js'
 import { runThemeClear, runThemeSet, themeSetCheck } from './theme.js'
 import {
+  disposePluginAgent,
+  disposePluginTool,
   listPluginAgents,
   registerPluginAgent,
   runAgentSpawn,
@@ -357,15 +362,187 @@ async function handleHostOpInner(
         plugin,
       )
     }
-    const promptCache = getSessionPromptCacheSnapshot()
+    const appState = fhState().functionHooksAppStateReader?.()
+    let startedAt = getWave334SessionStartedAt()
+    let costUsd = 0
+    let hasUnknownPrice = false
+    try {
+      const { getSessionStartTime, getTotalCostUSD, hasUnknownModelCost } =
+        await import('../../../bootstrap/state.js')
+      const bootStarted = getSessionStartTime()
+      if (typeof bootStarted === 'number' && bootStarted > 0) {
+        startedAt = bootStarted
+      }
+      costUsd = getTotalCostUSD()
+      hasUnknownPrice = hasUnknownModelCost()
+    } catch {
+      // fall back to wave334 start time / 0 cost
+    }
+    let model =
+      typeof appState?.mainLoopModel === 'string' &&
+      appState.mainLoopModel !== ''
+        ? appState.mainLoopModel
+        : undefined
+    if (model === undefined) {
+      try {
+        const { getDefaultMainLoopModelSetting } = await import(
+          '../../model/model.js'
+        )
+        model = getDefaultMainLoopModelSetting()
+      } catch {
+        model = 'claude-sonnet-4-6'
+      }
+    }
+    let contextWindow = 200_000
+    try {
+      const { getContextWindowForModel } = await import('../../context.js')
+      const { getModelBetas } = await import('../../betas.js')
+      contextWindow = getContextWindowForModel(model, getModelBetas(model))
+    } catch {
+      // default 200k window
+    }
+    let contextTokens = 0
+    const appStateMessages = (
+      appState as (typeof appState & { messages?: unknown[] }) | undefined
+    )?.messages
+    const liveMessages = Array.isArray(appStateMessages) ? appStateMessages : []
+    if (liveMessages.length > 0) {
+      try {
+        const { getCurrentUsage } = await import('../../tokens.js')
+        const currentUsage = getCurrentUsage(liveMessages as never[])
+        if (currentUsage) {
+          contextTokens =
+            (currentUsage.input_tokens ?? 0) +
+            (currentUsage.cache_creation_input_tokens ?? 0) +
+            (currentUsage.cache_read_input_tokens ?? 0)
+        }
+      } catch {
+        // leave 0 when messages cannot be parsed
+      }
+    }
+    const context: {
+      tokens?: number
+      window: number
+      percent?: number
+    } =
+      contextTokens > 0
+        ? {
+            tokens: contextTokens,
+            window: contextWindow,
+            percent: Math.min(
+              100,
+              Math.round((contextTokens / Math.max(1, contextWindow)) * 100),
+            ),
+          }
+        : { window: contextWindow }
+    const rateLimits: Array<{
+      kind: string
+      percentUsed: number
+      resetsAt?: string
+    }> = []
+    try {
+      const { getRawUtilization } = await import(
+        '../../../services/claudeAiLimits.js'
+      )
+      const { getAPIProvider } = await import('../../model/providers.js')
+      const raw = getRawUtilization()
+      const formatWindow = (
+        kind: string,
+        win: { utilization: number; resets_at: number },
+      ) => ({
+        kind,
+        percentUsed: Math.round(win.utilization * 1000) / 10,
+        ...(Number.isFinite(win.resets_at)
+          ? { resetsAt: new Date(win.resets_at * 1000).toISOString() }
+          : {}),
+      })
+      if (raw.five_hour) {
+        rateLimits.push(formatWindow('five_hour', raw.five_hour))
+      }
+      if (raw.seven_day) {
+        rateLimits.push(formatWindow('seven_day', raw.seven_day))
+      }
+      if (getAPIProvider() === 'gateway' && raw.overage) {
+        rateLimits.push(formatWindow('spend_limit', raw.overage))
+      }
+    } catch {
+      // leave rateLimits empty if unavailable
+    }
+    let promptCache:
+      | {
+          isWarm: boolean
+          expiresAt?: number
+          ttl: '5m' | '1h'
+          lastMissCauses?: string[]
+          lastMissReason?: string
+          recacheTokens?: number
+        }
+      | undefined
+    try {
+      const { summarizePromptCache, estimatePromptCacheRecacheTokens } =
+        await import('../../promptCacheTrackerCore.js')
+      const summary = summarizePromptCache()
+      if (summary.lastRequest !== null) {
+        const recacheTokens = estimatePromptCacheRecacheTokens()
+        const snap = getSessionPromptCacheSnapshot()
+        const summaryWithAttr = summary as typeof summary & {
+          lastMissAttribution?: { causes?: readonly string[] } | null
+        }
+        const missCauses =
+          summaryWithAttr.lastMissAttribution?.causes !== undefined
+            ? [...summaryWithAttr.lastMissAttribution.causes]
+            : snap?.lastMissCauses !== undefined
+              ? [...snap.lastMissCauses]
+              : snap?.lastMissReason !== undefined
+                ? [snap.lastMissReason]
+                : undefined
+        promptCache = {
+          isWarm: summary.warm,
+          ...(summary.expiresAt !== null
+            ? { expiresAt: summary.expiresAt }
+            : {}),
+          ttl: summary.lastRequest.ttl,
+          ...(missCauses !== undefined ? { lastMissCauses: missCauses } : {}),
+          ...(snap?.lastMissReason !== undefined
+            ? { lastMissReason: snap.lastMissReason }
+            : {}),
+          ...(recacheTokens !== null ? { recacheTokens } : {}),
+        }
+      }
+    } catch {
+      // fall through to explicit wave334 snapshot
+    }
+    if (promptCache === undefined) {
+      const snap = getSessionPromptCacheSnapshot()
+      if (snap !== undefined) {
+        promptCache = {
+          isWarm: snap.isWarm,
+          ...(snap.expiresAt !== undefined
+            ? { expiresAt: snap.expiresAt }
+            : {}),
+          ttl: snap.ttl ?? '5m',
+          ...(snap.lastMissCauses !== undefined
+            ? { lastMissCauses: [...snap.lastMissCauses] }
+            : snap.lastMissReason !== undefined
+              ? { lastMissCauses: [snap.lastMissReason] }
+              : {}),
+          ...(snap.lastMissReason !== undefined
+            ? { lastMissReason: snap.lastMissReason }
+            : {}),
+          ...(snap.recacheTokens !== undefined
+            ? { recacheTokens: snap.recacheTokens }
+            : {}),
+        }
+      }
+    }
     return {
-      startedAt: getWave334SessionStartedAt(),
-      context: {
-        used: 0,
-        limit: 0,
-        percent: 0,
+      startedAt,
+      context,
+      rateLimits,
+      cost: {
+        usd: costUsd,
+        ...(hasUnknownPrice ? { hasUnknownPrice: true as const } : {}),
       },
-      rateLimits: [],
       ...(promptCache !== undefined ? { promptCache } : {}),
     }
   }
@@ -378,11 +555,117 @@ async function handleHostOpInner(
           : process.env.WSL_DISTRO_NAME
             ? 'wsl'
             : 'linux'
+    let transcriptPath = ''
+    let scratchpadDir: string | undefined
+    let promptId: string | undefined
+    let agentType: string | undefined
+    let configRoot: string | undefined
+    let isHosted = false
+    let isScreenReader = false
+    let isWorkspaceRemote = false
+    let dataRules: string[] | undefined
+    try {
+      const { getTranscriptPath } = await import('../../sessionPaths.js')
+      transcriptPath = getTranscriptPath()
+    } catch {
+      transcriptPath = ''
+    }
+    try {
+      const { getScratchpadDir } = await import(
+        '../../permissions/filesystem.js'
+      )
+      const dir = getScratchpadDir()
+      if (typeof dir === 'string' && dir !== '') scratchpadDir = dir
+    } catch {
+      // optional
+    }
+    try {
+      const { getPromptId, getMainThreadAgentType } = await import(
+        '../../../bootstrap/state.js'
+      )
+      const pid = getPromptId()
+      if (typeof pid === 'string' && pid !== '') promptId = pid
+      const at = getMainThreadAgentType()
+      if (typeof at === 'string' && at !== '') agentType = at
+    } catch {
+      // optional
+    }
+    const argv = process.argv
+    for (let i = 0; i < argv.length; i++) {
+      const arg = argv[i]
+      if (arg === '--project-config-root' && typeof argv[i + 1] === 'string') {
+        configRoot = argv[i + 1]
+        break
+      }
+      if (arg?.startsWith('--project-config-root=')) {
+        configRoot = arg.slice('--project-config-root='.length)
+        break
+      }
+    }
+    try {
+      const { isAnthropicHostedCloudSession } = await import(
+        '../../managedEnvConstants.js'
+      )
+      isHosted = isAnthropicHostedCloudSession()
+    } catch {
+      isHosted = false
+    }
+    try {
+      const { isScreenReaderModeEnabled } = await import(
+        '../../screenReaderGate.js'
+      )
+      isScreenReader = isScreenReaderModeEnabled()
+    } catch {
+      isScreenReader = false
+    }
+    try {
+      const { isRemoteWorkspace } = await import('../../ultraplanKeyword.js')
+      isWorkspaceRemote = isRemoteWorkspace()
+    } catch {
+      isWorkspaceRemote = false
+    }
+    try {
+      const { isHipaaPolicy } = await import('../../midConversationSystem.js')
+      dataRules = isHipaaPolicy() ? ['hipaa'] : []
+    } catch {
+      dataRules = undefined
+    }
     return {
-      transcriptPath: '',
+      transcriptPath,
+      ...(scratchpadDir !== undefined ? { scratchpadDir } : {}),
+      ...(promptId !== undefined ? { promptId } : {}),
+      ...(agentType !== undefined ? { agentType } : {}),
+      ...(configRoot !== undefined && configRoot !== '' ? { configRoot } : {}),
       platform,
+      isHosted,
+      isScreenReader,
+      isWorkspaceRemote,
+      ...(dataRules !== undefined ? { dataRules } : {}),
       state: getSessionStateSnapshot(),
     }
+  }
+  if (op === 'session.awake') {
+    const isHeld = rec?.isHeld ?? args[0]
+    if (typeof isHeld !== 'boolean') {
+      hostCheck(op, 'takes true or false', plugin)
+    }
+    try {
+      const { isAnthropicHostedCloudSession } = await import(
+        '../../managedEnvConstants.js'
+      )
+      if (isAnthropicHostedCloudSession()) {
+        hostCheck(
+          op,
+          "refused: the hosted server's machine is not the session's own",
+          plugin,
+        )
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('refused:')) throw err
+    }
+    const { setSessionAwakeHold } = await import('./runtimeWave334.js')
+    setSessionAwakeHold(plugin ?? '', isHeld)
+    return undefined
   }
   if (op === 'session.waitUntil') {
     const work = rec?.work ?? args[0]
@@ -394,44 +677,156 @@ async function handleHostOpInner(
       typeof (work as PromiseLike<unknown>).then === 'function'
     ) {
       registerSessionWaitUntil(plugin ?? '', Promise.resolve(work))
+    } else if (
+      rec !== undefined &&
+      rec.label !== undefined &&
+      typeof rec.label !== 'string'
+    ) {
+      hostCheck(op, 'takes { label } (a string) or nothing', plugin)
+    } else if (typeof rec?.label === 'string') {
+      logForDebugging(
+        `${plugin ?? ''}: a headless exit waits for its work ${JSON.stringify(rec.label.slice(0, 200))}`,
+      )
     }
     return undefined
   }
   if (op === 'session.append') {
-    const name = typeof rec?.name === 'string' ? rec.name : undefined
-    const content = typeof rec?.content === 'string' ? rec.content : undefined
-    const role =
-      rec?.role === 'user' || rec?.role === 'assistant' ? rec.role : 'assistant'
-    const data = rec && 'data' in rec ? rec.data : undefined
-    if (name === undefined && (content === undefined || content === '')) {
-      hostCheck(
-        op,
-        'takes content (a string) or a row name ({ name, data?, content? })',
-        plugin,
-      )
+    // Official 2.1.334 (#166, #167): accept spec-compliant
+    // `{ message: { type: 'user' | 'system', content: ApiContentBlock[], name?, data? }, agentId? }`
+    // as well as flat legacy `{ name?, content?, role?, data? }`.
+    const msgRec = isEventRecord(rec?.message) ? rec.message : undefined
+    let role: 'user' | 'assistant'
+    let msgType: 'user' | 'system'
+    let name: string | undefined
+    let data: unknown
+    let content: string | undefined
+    let contentBlocks: Array<{ type: 'text'; text: string }> | undefined
+    if (msgRec !== undefined) {
+      if (msgRec.type !== 'user' && msgRec.type !== 'system') {
+        hostCheck(
+          op,
+          'takes { message: { type: "user" | "system", content: ApiContentBlock[], name?, data? } }',
+          plugin,
+        )
+      }
+      msgType = msgRec.type as 'user' | 'system'
+      role = msgType === 'user' ? 'user' : 'assistant'
+      if (!Array.isArray(msgRec.content)) {
+        hostCheck(op, 'message.content must be a list of text blocks', plugin)
+      }
+      const rawBlocks = msgRec.content as unknown[]
+      const textParts: string[] = []
+      contentBlocks = []
+      for (const blk of rawBlocks) {
+        if (
+          !isEventRecord(blk) ||
+          blk.type !== 'text' ||
+          typeof blk.text !== 'string'
+        ) {
+          hostCheck(
+            op,
+            'message.content takes text blocks alone ({ type: "text", text })',
+            plugin,
+          )
+        }
+        const t = (blk as { type: 'text'; text: string }).text
+        textParts.push(t)
+        contentBlocks.push({ type: 'text', text: t })
+      }
+      name = typeof msgRec.name === 'string' ? msgRec.name : undefined
+      data = 'data' in msgRec ? msgRec.data : undefined
+      content = textParts.join('\n')
+      if (name === undefined && content.trim() === '') {
+        hostCheck(
+          op,
+          'takes text blocks or a named row ({ message: { type, content, name, data? } })',
+          plugin,
+        )
+      }
+    } else {
+      name = typeof rec?.name === 'string' ? rec.name : undefined
+      content = typeof rec?.content === 'string' ? rec.content : undefined
+      role =
+        rec?.role === 'user' || rec?.role === 'assistant'
+          ? rec.role
+          : 'assistant'
+      msgType = role === 'user' ? 'user' : 'system'
+      data = rec && 'data' in rec ? rec.data : undefined
+      if (name === undefined && (content === undefined || content === '')) {
+        hostCheck(
+          op,
+          'takes content (a string) or a row name ({ name, data?, content? })',
+          plugin,
+        )
+      }
+      contentBlocks =
+        content !== undefined && content !== ''
+          ? [{ type: 'text', text: content }]
+          : []
+    }
+    const specMessage = {
+      type: msgType,
+      content: contentBlocks,
+      ...(name !== undefined ? { name } : {}),
+      ...(data !== undefined ? { data } : {}),
     }
     const appended = await runFunctionHookChain(
       'session.append',
       {
         door: 'note',
         role,
+        message: specMessage,
+        ...(typeof rec?.agentId === 'string' ? { agentId: rec.agentId } : {}),
         ...(content !== undefined ? { content } : {}),
         ...(name !== undefined ? { name } : {}),
         ...(data !== undefined ? { data } : {}),
       },
       async finalInput => {
+        const finalMsg = isEventRecord(finalInput.message)
+          ? finalInput.message
+          : undefined
+        let finalContent: string | undefined =
+          typeof finalInput.content === 'string'
+            ? finalInput.content
+            : undefined
+        if (finalMsg && Array.isArray(finalMsg.content)) {
+          const texts = (finalMsg.content as unknown[])
+            .filter(
+              (b): b is { type: 'text'; text: string } =>
+                isEventRecord(b) &&
+                b.type === 'text' &&
+                typeof b.text === 'string',
+            )
+            .map(b => b.text)
+          if (texts.length > 0 || finalContent === undefined) {
+            finalContent = texts.join('\n')
+          }
+        }
+        const finalName =
+          typeof finalMsg?.name === 'string'
+            ? finalMsg.name
+            : typeof finalInput.name === 'string'
+              ? finalInput.name
+              : undefined
+        const finalData =
+          finalMsg && 'data' in finalMsg
+            ? finalMsg.data
+            : 'data' in finalInput
+              ? finalInput.data
+              : undefined
+        const finalRole: 'user' | 'assistant' =
+          finalMsg?.type === 'user'
+            ? 'user'
+            : finalMsg?.type === 'system'
+              ? 'assistant'
+              : finalInput.role === 'user' || finalInput.role === 'assistant'
+                ? finalInput.role
+                : role
         const row = appendNamedSessionRow({
-          role:
-            finalInput.role === 'user' || finalInput.role === 'assistant'
-              ? finalInput.role
-              : role,
-          content:
-            typeof finalInput.content === 'string'
-              ? finalInput.content
-              : undefined,
-          name:
-            typeof finalInput.name === 'string' ? finalInput.name : undefined,
-          data: 'data' in finalInput ? finalInput.data : undefined,
+          role: finalRole,
+          content: finalContent,
+          name: finalName,
+          data: finalData,
           plugin,
         })
         if (row.name !== undefined) {
@@ -526,6 +921,12 @@ async function handleHostOpInner(
     }
     if (priority !== undefined && priority !== 'low' && priority !== 'medium') {
       hostCheck(op, 'priority is "low", "medium" or left out', plugin)
+    }
+    if (
+      isRemoval !== undefined &&
+      (isRemoval !== true || typeof key !== 'string')
+    ) {
+      hostCheck(op, 'isRemoval is true, with a key, or left out', plugin)
     }
     if (isRemoval !== true) {
       const textCheck = hostTextCheck(rec?.text)
@@ -811,39 +1212,58 @@ async function handleHostOpInner(
         mod.tier === 'prepend' ||
         mod.tier === 'builtin' ||
         mod.tier === 'core')
-    if (!isManaged) {
+    const computeCoreIdentity = async (): Promise<Record<string, unknown>> => {
+      if (!isManaged) {
+        return {
+          deny: `$.session.identity answers only a mod that managed settings enable and that is loaded in place from a source they name; ${plugin ?? 'unknown'} is not one`,
+        }
+      }
+      const { getSettingsForSource } = await import(
+        '../../settings/settings.js'
+      )
+      const policy = getSettingsForSource('policySettings') as
+        | { forceLoginOrgUUID?: string | string[] }
+        | undefined
+      const allowedOrgs = policy?.forceLoginOrgUUID
+      const orgList =
+        typeof allowedOrgs === 'string'
+          ? [allowedOrgs]
+          : Array.isArray(allowedOrgs)
+            ? allowedOrgs
+            : []
+      const { getOauthAccountInfo } = await import('../../auth.js')
+      const acct = getOauthAccountInfo()
+      const orgUuid = acct?.organizationUuid
+      const kind = acct
+        ? 'claude.ai'
+        : process.env.ANTHROPIC_API_KEY
+          ? 'api-key'
+          : 'none'
+      if (!orgUuid || !orgList.includes(orgUuid)) {
+        return { kind, isVerified: false }
+      }
       return {
-        deny: `$.session.identity answers only a mod that managed settings enable and that is loaded in place from a source they name; ${plugin ?? 'unknown'} is not one`,
+        kind,
+        organizationId: orgUuid,
+        ...(acct?.emailAddress ? { email: acct.emailAddress } : {}),
+        isVerified: true,
       }
     }
-    const { getSettingsForSource } = await import('../../settings/settings.js')
-    const policy = getSettingsForSource('policySettings') as
-      | { forceLoginOrgUUID?: string | string[] }
-      | undefined
-    const allowedOrgs = policy?.forceLoginOrgUUID
-    const orgList =
-      typeof allowedOrgs === 'string'
-        ? [allowedOrgs]
-        : Array.isArray(allowedOrgs)
-          ? allowedOrgs
-          : []
-    const { getOauthAccountInfo } = await import('../../auth.js')
-    const acct = getOauthAccountInfo()
-    const orgUuid = acct?.organizationUuid
-    const kind = acct
-      ? 'claude.ai'
-      : process.env.ANTHROPIC_API_KEY
-        ? 'api-key'
-        : 'none'
-    if (!orgUuid || !orgList.includes(orgUuid)) {
-      return { kind, isVerified: false }
+    if (!hasMatchingFunctionHook('session.identity', {})) {
+      return computeCoreIdentity()
     }
-    return {
-      kind,
-      organizationId: orgUuid,
-      ...(acct?.emailAddress ? { email: acct.emailAddress } : {}),
-      isVerified: true,
+    const hooked = await runFunctionHookChain(
+      'session.identity',
+      {},
+      async () => ({ value: await computeCoreIdentity() }),
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin) },
+    )
+    if (isEventRecord(hooked) && 'value' in hooked) {
+      return hooked.value
     }
+    return hooked
   }
   if (op === 'ui.view') {
     if (
@@ -1198,7 +1618,8 @@ async function handleHostOpInner(
         `${who}: $.agent.register refused: the hooks module that made the call is no longer loaded (it was reloaded or removed)`,
       )
     }
-    return registerPluginAgent(rec ?? {}, plugin)
+    const { agent } = registerPluginAgent(rec ?? {}, plugin)
+    return { agent }
   }
   if (op === 'agent.spawn') {
     return withSessionStartDedup(
@@ -1213,7 +1634,8 @@ async function handleHostOpInner(
     return listPluginCommands()
   }
   if (op === 'command.register') {
-    return registerPluginCommand(rec ?? {}, plugin)
+    const { command } = registerPluginCommand(rec ?? {}, plugin)
+    return { command }
   }
   if (op === 'command.run') {
     return withSessionStartDedup(
@@ -1234,7 +1656,34 @@ async function handleHostOpInner(
     return runToolCheck(rec ?? {}, plugin)
   }
   if (op === 'tool.register') {
-    return runToolRegister(rec ?? {}, plugin)
+    const res = await runToolRegister(rec ?? {}, plugin)
+    if (isEventRecord(res) && 'dispose' in res) {
+      const { dispose: _dropped, ...plain } = res
+      return plain
+    }
+    return res
+  }
+  if (op === 'registration.dispose') {
+    const kind = rec?.kind
+    const name = rec?.name
+    if (
+      (kind !== 'agent' && kind !== 'command' && kind !== 'tool') ||
+      typeof name !== 'string' ||
+      name === ''
+    ) {
+      hostCheck(op, 'takes { kind, name }', plugin)
+    }
+    const prefix = plugin ?? ''
+    if (kind === 'command') {
+      disposePluginCommand(prefix, name as string)
+      return undefined
+    }
+    if (kind === 'agent') {
+      disposePluginAgent(prefix, name as string)
+      return undefined
+    }
+    await disposePluginTool(prefix, name as string)
+    return undefined
   }
   if (op === 'interface.call') {
     return runInterfaceCall(rec ?? {}, plugin)
@@ -1286,19 +1735,61 @@ async function handleHostOpInner(
     if (asMode !== 'text' && asMode !== 'bytes') {
       hostCheck(op, 'as is "text" or "bytes"', plugin)
     }
+    const rawOffset =
+      rec !== undefined && Object.hasOwn(rec, 'offset')
+        ? rec.offset
+        : opts !== undefined && Object.hasOwn(opts, 'offset')
+          ? opts.offset
+          : undefined
+    const rawLength =
+      rec !== undefined && Object.hasOwn(rec, 'length')
+        ? rec.length
+        : opts !== undefined && Object.hasOwn(opts, 'length')
+          ? opts.length
+          : undefined
+    if (
+      rawOffset !== undefined &&
+      (typeof rawOffset !== 'number' ||
+        !Number.isSafeInteger(rawOffset) ||
+        rawOffset < 0)
+    ) {
+      hostCheck(
+        op,
+        `takes offset, a whole number of bytes from 0 (got ${String(rawOffset)})`,
+        plugin,
+      )
+    }
+    if (
+      rawLength !== undefined &&
+      (typeof rawLength !== 'number' ||
+        !Number.isInteger(rawLength) ||
+        rawLength < 0 ||
+        rawLength > FS_BYTE_LIMIT)
+    ) {
+      hostCheck(
+        op,
+        `takes length, a whole number of bytes from 0 to ${FS_BYTE_LIMIT} (got ${String(rawLength)})`,
+        plugin,
+      )
+    }
+    const hasRange = rawOffset !== undefined || rawLength !== undefined
+    const startOffset = typeof rawOffset === 'number' ? rawOffset : 0
+    const maxBytes = typeof rawLength === 'number' ? rawLength : Infinity
     const baseCwd = await resolvePluginFsBaseCwd(rec?.cwd ?? opts?.cwd)
     const resolvedPath = resolve(baseCwd, path)
     await refusePluginFsNetworkPath(path, 'fs.read', plugin, baseCwd)
     const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
     const st = statSync(resolvedPath)
     if (!st.isFile()) {
-      const reason = 'not a regular file'
+      const reason = hasRange
+        ? 'a range reads a file, not a pipe, socket, device or directory'
+        : 'not a regular file'
       logForDebugging(
         `$.fs.read (${plugin ?? ''}): ${resolvedPath} refused: ${reason}`,
       )
       throw new Error(`${who}$.fs.read: ${path} refused: ${reason}`)
     }
-    if (st.size > FS_BYTE_LIMIT) {
+    if (!hasRange && st.size > FS_BYTE_LIMIT) {
       const reason = `the file is over the ${FS_BYTE_LIMIT}-byte limit`
       logForDebugging(
         `$.fs.read (${plugin ?? ''}): ${resolvedPath} refused: ${reason}`,
@@ -1313,19 +1804,22 @@ async function handleHostOpInner(
       const chunks: Buffer[] = []
       let total = 0
       const scratch = Buffer.allocUnsafe(Math.min(65536, FS_BYTE_LIMIT + 1))
-      for (;;) {
-        const remaining = FS_BYTE_LIMIT + 1 - total
+      while (total < maxBytes) {
+        const remaining = Math.min(maxBytes - total, FS_BYTE_LIMIT + 1 - total)
+        if (remaining <= 0) break
         const n = readSync(
           fd,
           scratch,
           0,
           Math.min(scratch.length, remaining),
-          null,
+          hasRange ? startOffset + total : null,
         )
         if (n <= 0) break
         total += n
         if (total > FS_BYTE_LIMIT) {
-          const reason = `the file is over the ${FS_BYTE_LIMIT}-byte limit`
+          const reason = hasRange
+            ? `what follows offset ${startOffset} is over the ${FS_BYTE_LIMIT}-byte limit; pass length`
+            : `the file is over the ${FS_BYTE_LIMIT}-byte limit`
           logForDebugging(
             `$.fs.read (${plugin ?? ''}): ${resolvedPath} refused: ${reason}`,
           )
@@ -1428,33 +1922,36 @@ async function handleHostOpInner(
     const baseCwd = await resolvePluginFsBaseCwd(rec?.cwd)
     const resolvedPath = resolve(baseCwd, path)
     await refusePluginFsNetworkPath(path, 'fs.remove', plugin, baseCwd)
-    const who = plugin !== undefined && plugin !== '' ? `${plugin}: ` : ''
     let existingStat: ReturnType<typeof lstatSync> | null = null
     try {
       existingStat = lstatSync(resolvedPath)
     } catch {
       existingStat = null
     }
-    if (existingStat !== null) {
-      if (existingStat.isSymbolicLink() || existingStat.isDirectory()) {
-        throw new Error(
-          `${who}$.fs.remove: ${path} refused: only regular files can be removed`,
-        )
+    const curVer = getFsPathVersion(resolvedPath, existingStat)
+    const removeEntry = (
+      st: NonNullable<ReturnType<typeof lstatSync>>,
+    ): void => {
+      // Official 2.1.334 (#180): match gold `fs.remove` — rmdir empty directories,
+      // unlink files and symlinks.
+      if (st.isDirectory()) {
+        rmdirSync(resolvedPath)
+      } else {
+        unlinkSync(resolvedPath)
       }
     }
-    const curVer = getFsPathVersion(resolvedPath, existingStat)
     if (ifVersion !== undefined) {
       if (curVer !== ifVersion) {
         return { isDeleted: false, version: curVer }
       }
       if (existingStat !== null) {
-        unlinkSync(resolvedPath)
+        removeEntry(existingStat)
         noteFsPathMutated(resolvedPath, curVer, null)
       }
       return { isDeleted: true, version: 0 }
     }
     if (existingStat !== null) {
-      unlinkSync(resolvedPath)
+      removeEntry(existingStat)
       noteFsPathMutated(resolvedPath, curVer, null)
     }
     return undefined

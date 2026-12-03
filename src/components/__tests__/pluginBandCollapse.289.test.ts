@@ -1086,7 +1086,7 @@ describe('densable 2.1.289 soft remainder xze / l$ / d$ / m$', () => {
     expect(above).toContain('hotkeyMapOfDrawing(drawn)')
     expect(above).toContain('resolveHotkeyPresses(input, key, bandHotkeys)')
     expect(above).toContain(
-      'ringActive && !inputFocused && !selectFocused && bandHotkeys.size > 0',
+      'ringActive && !inputFocused && !selectFocused && (bandHotkeys.size > 0 || hasUiKeyHook)',
     )
     // semantic panes helpers; m$ exported densable-shaped
     expect(src).toContain('getPanesState')

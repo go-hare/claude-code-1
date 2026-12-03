@@ -1887,6 +1887,8 @@ export async function loadMessagesFromJsonlPath(path: string): Promise<{
   permissionMode?: PermissionMode
   /** Persisted user-selected model (`session-model` JSONL entry). */
   sessionModel?: string
+  /** Official 2.1.332 (#7): true when transcript reading stopped early / was truncated. */
+  readTruncated?: boolean
 }> {
   const {
     messages: byUuid,
@@ -1897,6 +1899,7 @@ export async function loadMessagesFromJsonlPath(path: string): Promise<{
     devModsFolders,
     permissionModes,
     sessionModels,
+    readTruncated,
   } = await loadTranscriptFile(path)
   let tip: (typeof byUuid extends Map<UUID, infer T> ? T : never) | null = null
   let tipTs = 0
@@ -1908,7 +1911,13 @@ export async function loadMessagesFromJsonlPath(path: string): Promise<{
       tip = m
     }
   }
-  if (!tip) return { messages: [], sessionId: undefined }
+  if (!tip) {
+    return {
+      messages: [],
+      sessionId: undefined,
+      ...(readTruncated ? { readTruncated: true } : {}),
+    }
+  }
   const chain = buildConversationChain(byUuid, tip)
   // Leaf's sessionId — forked sessions copy chain[0] from the source
   // transcript, so the root retains the source session's ID. Matches
@@ -1923,6 +1932,7 @@ export async function loadMessagesFromJsonlPath(path: string): Promise<{
     devModsFolder: sessionId ? devModsFolders.get(sessionId) : undefined,
     permissionMode: sessionId ? permissionModes?.get(sessionId) : undefined,
     sessionModel: sessionId ? sessionModels?.get(sessionId) : undefined,
+    ...(readTruncated ? { readTruncated: true } : {}),
   }
 }
 
@@ -2113,6 +2123,8 @@ export async function loadConversationForResume(
   sessionModel?: string
   /** #520: SessionStart hooks still running after CLAUDE_CODE_RESUME_SESSIONSTART_HOOKS_WAIT_MS. */
   overdueSessionStartHooks?: OverdueSessionStartHooks
+  /** Official 2.1.332 (#7): true when transcript reading stopped early / was truncated. */
+  readTruncated?: boolean
 } | null> {
   let resolvedHookPromise: Promise<(() => void) | undefined> | undefined
   const fireSessionResolved = (
@@ -2148,6 +2160,7 @@ export async function loadConversationForResume(
     let devModsFromJsonl: string | undefined
     let permissionModeFromJsonl: PermissionMode | undefined
     let sessionModelFromJsonl: string | undefined
+    let readTruncatedFromJsonl: boolean | undefined
 
     if (source === undefined) {
       // --continue: most recent session, skipping live --bg/daemon sessions
@@ -2188,6 +2201,7 @@ export async function loadConversationForResume(
       devModsFromJsonl = loaded.devModsFolder
       permissionModeFromJsonl = loaded.permissionMode
       sessionModelFromJsonl = loaded.sessionModel
+      readTruncatedFromJsonl = loaded.readTruncated
       if (sessionId) {
         fireSessionResolved(sessionId, sourceJsonlFile)
         await resolvedHookPromise
@@ -2347,6 +2361,9 @@ export async function loadConversationForResume(
       sessionModel: log?.sessionModel ?? sessionModelFromJsonl,
       deferredToolUse,
       overdueSessionStartHooks,
+      ...(log?.readTruncated || readTruncatedFromJsonl
+        ? { readTruncated: true }
+        : {}),
     }
   } catch (error) {
     cleanupSessionResolved()

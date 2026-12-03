@@ -394,6 +394,63 @@ type BunImageInstance = {
     opts?: { fit?: string; withoutEnlargement?: boolean },
   ): BunImageInstance
   png(): { toBuffer(): Promise<Buffer> }
+  webp?(opts?: { lossless?: boolean; quality?: number }): {
+    toBuffer(): Promise<Buffer>
+  }
+  jpeg?(opts?: { quality?: number }): { toBuffer(): Promise<Buffer> }
+}
+
+/** Gold 334 `poe` (`chunk-9fen02gm.js`): 512 KB cap for direct WebP clipboard encode. */
+const DIRECT_WEBP_MAX_BYTES = 512_000
+
+/**
+ * Gold 334 `X9s` / `K()` (`chunk-71k50qtx.js`): resolve direct WebP encoding mode
+ * (`'off' | 'lossless' | 'all'`) from GrowthBook `tengu_parsed_eagle`.
+ */
+function getDirectWebpMode(): 'off' | 'lossless' | 'all' {
+  const mode = getFeatureValue_CACHED_MAY_BE_STALE<string>(
+    'tengu_parsed_eagle',
+    'off',
+  )
+  return mode === 'lossless' || mode === 'all' ? mode : 'off'
+}
+
+/**
+ * Gold 334 `oqe` + `X9s` (#307): try WebP before PNG on `Bun.Image` clipboard
+ * captures when `tengu_parsed_eagle` is enabled, falling back cleanly to PNG
+ * when WebP is disabled, unavailable, or exceeds size thresholds.
+ */
+export async function encodeClipboardImageWithWebpPreference(
+  img: BunImageInstance,
+  mode: 'off' | 'lossless' | 'all' = getDirectWebpMode(),
+  maxBytes: number = DIRECT_WEBP_MAX_BYTES,
+): Promise<Buffer> {
+  if (mode !== 'off' && typeof img.webp === 'function') {
+    try {
+      const lossless = await img.webp({ lossless: true }).toBuffer()
+      if (lossless.length <= maxBytes / 2) {
+        return lossless
+      }
+      if (mode === 'all') {
+        const lossy = await img
+          .webp({ lossless: false, quality: 90 })
+          .toBuffer()
+        if (lossy.length <= maxBytes) {
+          if (typeof img.jpeg === 'function') {
+            const jpeg = await img.jpeg({ quality: 90 }).toBuffer()
+            if (jpeg.length <= maxBytes && lossy.length < jpeg.length) {
+              return lossless.length <= lossy.length ? lossless : lossy
+            }
+          } else {
+            return lossless.length <= lossy.length ? lossless : lossy
+          }
+        }
+      }
+    } catch (e) {
+      logForDebugging(`WebP step: an encode failed: ${e}`, { level: 'error' })
+    }
+  }
+  return img.png().toBuffer()
 }
 
 type BunImageCtor = {
@@ -470,6 +527,51 @@ function readPngIhdrDims(
     width: buffer.readUInt32BE(16),
     height: buffer.readUInt32BE(20),
   }
+}
+
+function readWebpDims(
+  buffer: Buffer,
+): { width: number; height: number } | undefined {
+  if (
+    buffer.length < 30 ||
+    buffer.toString('ascii', 0, 4) !== 'RIFF' ||
+    buffer.toString('ascii', 8, 12) !== 'WEBP'
+  ) {
+    return undefined
+  }
+  const chunk = buffer.toString('ascii', 12, 16)
+  if (chunk === 'VP8X' && buffer.length >= 30) {
+    const width = 1 + (buffer[24]! | (buffer[25]! << 8) | (buffer[26]! << 16))
+    const height = 1 + (buffer[27]! | (buffer[28]! << 8) | (buffer[29]! << 16))
+    return { width, height }
+  }
+  if (chunk === 'VP8L' && buffer.length >= 25 && buffer[20] === 0x2f) {
+    const b0 = buffer[21]!
+    const b1 = buffer[22]!
+    const b2 = buffer[23]!
+    const b3 = buffer[24]!
+    const width = 1 + (((b1 & 0x3f) << 8) | b0)
+    const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6))
+    return { width, height }
+  }
+  if (
+    chunk === 'VP8 ' &&
+    buffer.length >= 30 &&
+    buffer[23] === 0x9d &&
+    buffer[24] === 0x01 &&
+    buffer[25] === 0x2a
+  ) {
+    const width = buffer.readUInt16LE(26) & 0x3fff
+    const height = buffer.readUInt16LE(28) & 0x3fff
+    return { width, height }
+  }
+  return undefined
+}
+
+function readEncodedImageDims(
+  buffer: Buffer,
+): { width: number; height: number } | undefined {
+  return readPngIhdrDims(buffer) ?? readWebpDims(buffer)
 }
 
 /**
@@ -767,8 +869,10 @@ export async function getImageFromClipboard(): Promise<ImageWithDimensions | nul
           withoutEnlargement: true,
         })
       }
-      const buf = await img.png().toBuffer()
-      const displayDims = (needsResize ? readPngIhdrDims(buf) : undefined) ?? {
+      const buf = await encodeClipboardImageWithWebpPreference(img)
+      const displayDims = (needsResize
+        ? readEncodedImageDims(buf)
+        : undefined) ?? {
         width,
         height,
       }

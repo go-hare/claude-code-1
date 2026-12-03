@@ -14,6 +14,7 @@ import { errorMessage } from './errors.js'
 import {
   patchBgJobState,
   readBgJobState,
+  withOwnJobStateLock,
   type BgJobState,
 } from '../daemon/jobState.js'
 import { jsonParse, jsonStringify } from './slowOperations.js'
@@ -247,63 +248,66 @@ export async function patchBgJobDirRespawnFlags(
 ): Promise<void> {
   const jobDir = process.env.CLAUDE_JOB_DIR
   if (!jobDir || process.env.CLAUDE_CODE_SESSION_KIND !== 'bg') return
-  const current = readJobDirState(jobDir)
-  if (!current?.respawnFlags) return
-  const nextFlags = rewriteRespawnFlags(
-    current.respawnFlags,
-    longFlag,
-    aliases,
-    value,
-  )
-  if (
-    nextFlags.length === current.respawnFlags.length &&
-    nextFlags.every((flag, i) => flag === current.respawnFlags[i])
-  ) {
-    return
-  }
-  const latest = readJobDirState(jobDir) ?? current
-  const allowName = shouldAllowJobNameUpdate(latest, previousNames)
-  const next: BgJobState = {
-    ...latest,
-    ...(allowName ? patch : {}),
-    respawnFlags: rewriteRespawnFlags(
-      latest.respawnFlags ?? current.respawnFlags,
+  const lockKey = basename(jobDir) || jobDir
+  await withOwnJobStateLock(lockKey, async () => {
+    const current = readJobDirState(jobDir)
+    if (!current?.respawnFlags) return
+    const nextFlags = rewriteRespawnFlags(
+      current.respawnFlags,
       longFlag,
       aliases,
       value,
-    ),
-    updatedAt: new Date().toISOString(),
-  }
-  const key = resolveJobDirStorageV5Key(jobDir, [JOB_STATE_FILE])
-  const v5 = asStorageV5Write(storageV5)
-  if (v5 && key) {
-    try {
-      const written = await v5.write(key, jsonStringify(next, null, 2), {
-        mode: 384,
-        parent: 'mustExist',
-      })
-      if (!written.ok) {
+    )
+    if (
+      nextFlags.length === current.respawnFlags.length &&
+      nextFlags.every((flag, i) => flag === current.respawnFlags[i])
+    ) {
+      return
+    }
+    const latest = readJobDirState(jobDir) ?? current
+    const allowName = shouldAllowJobNameUpdate(latest, previousNames)
+    const next: BgJobState = {
+      ...latest,
+      ...(allowName ? patch : {}),
+      respawnFlags: rewriteRespawnFlags(
+        latest.respawnFlags ?? current.respawnFlags,
+        longFlag,
+        aliases,
+        value,
+      ),
+      updatedAt: new Date().toISOString(),
+    }
+    const key = resolveJobDirStorageV5Key(jobDir, [JOB_STATE_FILE])
+    const v5 = asStorageV5Write(storageV5)
+    if (v5 && key) {
+      try {
+        const written = await v5.write(key, jsonStringify(next, null, 2), {
+          mode: 384,
+          parent: 'mustExist',
+        })
+        if (!written.ok) {
+          logForDebugging(
+            `[jobs] leftover Li v5 state write failed: ${written.error.code}`,
+            { level: 'error' },
+          )
+        }
+      } catch (err) {
         logForDebugging(
-          `[jobs] leftover Li v5 state write failed: ${written.error.code}`,
+          `[jobs] leftover Li v5 state write failed: ${errorMessage(err)}`,
           { level: 'error' },
         )
       }
+      return
+    }
+    try {
+      writeJobDirState(jobDir, next)
     } catch (err) {
       logForDebugging(
-        `[jobs] leftover Li v5 state write failed: ${errorMessage(err)}`,
+        `[jobs] leftover Li state write failed: ${errorMessage(err)}`,
         { level: 'error' },
       )
     }
-    return
-  }
-  try {
-    writeJobDirState(jobDir, next)
-  } catch (err) {
-    logForDebugging(
-      `[jobs] leftover Li state write failed: ${errorMessage(err)}`,
-      { level: 'error' },
-    )
-  }
+  })
 }
 
 /**
@@ -316,15 +320,17 @@ export async function patchBgJobRegistrySessionName(
   _storageV5: unknown,
   previousNames?: readonly string[],
 ): Promise<boolean> {
-  const current = readBgJobState(short)
-  if (!current) return false
-  if (current.name === name) return true
-  const latest = readBgJobState(short) ?? current
-  if (latest.name === name || (source === 'auto' && latest.name)) return true
-  if (!shouldAllowJobNameUpdate(latest, previousNames)) return false
-  const written = patchBgJobState(short, {
-    name,
-    nameSource: source,
+  return withOwnJobStateLock(short, () => {
+    const current = readBgJobState(short)
+    if (!current) return false
+    if (current.name === name) return true
+    const latest = readBgJobState(short) ?? current
+    if (latest.name === name || (source === 'auto' && latest.name)) return true
+    if (!shouldAllowJobNameUpdate(latest, previousNames)) return false
+    const written = patchBgJobState(short, {
+      name,
+      nameSource: source,
+    })
+    return written !== null
   })
-  return written !== null
 }

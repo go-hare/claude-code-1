@@ -181,13 +181,7 @@ function RuleDetails({
         {ruleDescription}
         <Text>Are you sure you want to delete this permission rule?</Text>
         {/* Official 2.1.326 #29: disable printable keybindings on delete confirmation. */}
-        <ConfirmSelect
-          hideIndexes
-          disablePrintableKeybindings
-          focus="cancel"
-          onConfirm={onDelete}
-          onCancel={onCancel}
-        />
+        <ConfirmSelect risky onConfirm={onDelete} onCancel={onCancel} />
       </Box>
       <Box marginLeft={3}>
         {exitState.pending ? (

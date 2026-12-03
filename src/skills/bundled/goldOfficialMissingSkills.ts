@@ -5,6 +5,7 @@
  */
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/index.mjs'
 import { isPolicyLimitsAllowed } from '../../cli/leftoverTulip.js'
+import { getCwd } from '../../utils/cwd.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { isHipaaPolicy } from '../../utils/midConversationSystem.js'
 import { getAPIProvider } from '../../utils/model/providers.js'
@@ -15,12 +16,14 @@ import {
   registerBundledSkill,
 } from '../bundledSkills.js'
 import { ARTIFACT_TOOL_NAME } from 'src/tools/ArtifactTool/prompt.js'
+import {
+  DESIGN_SYNC_STANDALONE_CLOSURE_NOTICE,
+  DESIGN_SYNC_STANDALONE_FALLBACK_NOTICE,
+  resolveDesignSyncRoadForSession,
+} from 'src/tools/DesignSyncTool/DesignSyncTool.js'
 import { isArtifactToolEligible } from '../../utils/artifactUrl.js'
 import { applyDatavizCallout } from './datavizCallout.js'
-import {
-  DESIGN_SYNC_STILL_CONNECTING_PROMPT,
-  sessionOnceArtifactsServerSettles,
-} from './design-sync/designSyncRoad.js'
+import { sessionOnceArtifactsServerSettles } from './design-sync/designSyncRoad.js'
 import {
   CLAUDE_DESIGN_LIST_OPERATION,
   CLAUDE_DESIGN_TOOL_NAME,
@@ -759,13 +762,36 @@ export function registerDesignSyncSkill(): void {
     files: DESIGN_SYNC_FILES,
     async getPromptForCommand(args, context) {
       const settled = await sessionOnceArtifactsServerSettles(context)
-      let body = settled.isConnecting
-        ? DESIGN_SYNC_STILL_CONNECTING_PROMPT
-        : skillBody(DESIGN_SYNC_MD)
-      if (args.trim()) {
-        body += `\n\n## Hint\n\n\`\`\`\n${args.trim()}\n\`\`\``
+      const road = await resolveDesignSyncRoadForSession({
+        tools: settled.tools,
+        mcpClients: settled.mcpClients,
+        isConnecting: settled.isConnecting,
+        cwd: getCwd(),
+        organizationDeniedArtifacts: !isPolicyLimitsAllowed(
+          'allow_cobalt_plinth',
+        ),
+      })
+      const parts: string[] = []
+      switch (road.to) {
+        case 'nowhere':
+          parts.push(road.prompt)
+          break
+        case 'artifact':
+          parts.push(
+            `Publish to a Design System artifact on claude.ai using the \`${road.toolSet}\` tool set.\n\n${skillBody(DESIGN_SYNC_MD)}`,
+          )
+          break
+        case 'standalone':
+          parts.push(
+            `Before anything else, tell the user this, as written: "${DESIGN_SYNC_STANDALONE_CLOSURE_NOTICE} ${DESIGN_SYNC_STANDALONE_FALLBACK_NOTICE}" Then tell them briefly why this session can't publish, from what follows. Any step it names is for a later run, and this run goes on. ${road.whyNoArtifact} Now carry on with the text below.`,
+            skillBody(DESIGN_SYNC_MD),
+          )
+          break
       }
-      return [{ type: 'text', text: body }]
+      if (args.trim()) {
+        parts.push(`## Hint\n\n\`\`\`\n${args.trim()}\n\`\`\``)
+      }
+      return [{ type: 'text', text: parts.join('\n\n') }]
     },
   })
 }

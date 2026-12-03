@@ -18,6 +18,7 @@ import {
 } from 'fs'
 import {
   access as fsAccess,
+  lstat as fsLstat,
   mkdir as fsMkdir,
   readFile as fsReadFile,
   unlink as fsUnlink,
@@ -30,9 +31,12 @@ import {
   getAdditionalDirectoriesForClaudeMd,
   getOriginalCwd,
 } from '../../../bootstrap/state.js'
+import { getCACertificates, withoutBlockedCerts } from '../../caCerts.js'
 import { getCwd } from '../../cwd.js'
 import { logForDebugging } from '../../debug.js'
+import { isENOENT } from '../../errors.js'
 import { getPlatform } from '../../platform.js'
+import { getBootstrapSessionHost, HostSlot } from '../../sessionHost.js'
 import { getSettings_DEPRECATED } from '../../settings/settings.js'
 import { recheckReadDenyAndCredentialMasksBeforeWrap } from '../readDenyRecheck.js'
 import {
@@ -1301,22 +1305,89 @@ function escapeGitConfigString(value: string): string {
   return value.replace(/[\\"]/g, '\\$&')
 }
 
-let cachedMacOsCaEnvKey: string | undefined
-let cachedMacOsCaPromise: Promise<SandboxCommandCaFile | undefined> | undefined
+type MacOsSandboxCaHostCache = {
+  writes: WeakMap<readonly string[], Promise<SandboxCommandCaFile | undefined>>
+  failureReported: WeakSet<readonly string[]>
+}
 
-function getCachedMacOsSandboxCommandCaFile(): Promise<
-  SandboxCommandCaFile | undefined
-> {
-  const envKey = process.env.NODE_EXTRA_CA_CERTS?.trim() ?? ''
-  if (cachedMacOsCaPromise && cachedMacOsCaEnvKey === envKey) {
-    return cachedMacOsCaPromise
+const macOsSandboxCaHostSlot = new HostSlot<MacOsSandboxCaHostCache>(() => ({
+  writes: new WeakMap(),
+  failureReported: new WeakSet(),
+}))
+
+/**
+ * Official 2.1.334 #441 (`cPn` in `chunk-gd6s5pqh.js @1153861`):
+ * Cache the macOS sandboxed-git CA + gitconfig bundle per `SessionHost` keyed
+ * by `getCACertificates()` identity, verify cached temp files via `lstat` +
+ * `uid === process.getuid?.()` before reusing, and rebuild if removed or
+ * replaced.
+ */
+export async function getCachedMacOsSandboxCommandCaFile(opts?: {
+  platform?: string
+  systemCaPath?: string
+  systemGitConfigPath?: string
+  outputDir?: string
+  getCerts?: () => readonly string[] | undefined
+}): Promise<SandboxCommandCaFile | undefined> {
+  if ((opts?.platform ?? getPlatform()) !== 'macos') return undefined
+  const state = macOsSandboxCaHostSlot.of(getBootstrapSessionHost())
+  let certs: readonly string[] | undefined
+  let inflight: Promise<SandboxCommandCaFile | undefined> | undefined
+  try {
+    certs = opts?.getCerts ? opts.getCerts() : getCACertificates()
+    if (certs === undefined) return undefined
+    inflight = state.writes.get(certs)
+    if (inflight !== undefined) {
+      const existing = await inflight
+      if (existing === undefined) return undefined
+      const stats = await Promise.all(
+        [existing.path, existing.gitConfigPath].map(filePath =>
+          fsLstat(filePath).catch((err: unknown) => {
+            if (!isENOENT(err)) throw err
+            return undefined
+          }),
+        ),
+      )
+      const expectedUid = process.getuid?.()
+      if (
+        stats.every(
+          st =>
+            st?.isFile() &&
+            (expectedUid === undefined || st.uid === expectedUid),
+        )
+      ) {
+        return existing
+      }
+      const concurrent = state.writes.get(certs)
+      if (concurrent !== undefined && concurrent !== inflight) {
+        inflight = concurrent
+        return await inflight
+      }
+    }
+    inflight = buildMacOsSandboxCommandCaFile({
+      extraCaPemBlocks: certs,
+      platform: opts?.platform ?? 'macos',
+      systemCaPath: opts?.systemCaPath,
+      systemGitConfigPath: opts?.systemGitConfigPath,
+      outputDir: opts?.outputDir,
+    })
+    state.writes.set(certs, inflight)
+    return await inflight
+  } catch (err) {
+    logForDebugging(
+      `[sandbox] sandboxed commands get no CA file, so their git trusts what it did without one: ${err instanceof Error ? err.message : String(err)}`,
+      { level: 'warn' },
+    )
+    if (certs !== undefined) {
+      if (state.writes.get(certs) === inflight) {
+        state.writes.delete(certs)
+      }
+      if (!state.failureReported.has(certs)) {
+        state.failureReported.add(certs)
+      }
+    }
+    return undefined
   }
-  cachedMacOsCaEnvKey = envKey
-  cachedMacOsCaPromise = buildMacOsSandboxCommandCaFile({
-    extraCaPemBlocks: [],
-    platform: 'macos',
-  }).catch(() => undefined)
-  return cachedMacOsCaPromise
 }
 
 export async function buildMacOsSandboxCommandCaFile(opts: {
@@ -1325,6 +1396,10 @@ export async function buildMacOsSandboxCommandCaFile(opts: {
   systemCaPath?: string
   systemGitConfigPath?: string
   outputDir?: string
+  extraBlockedCerts?: {
+    certificates?: ReadonlySet<string>
+    keys?: ReadonlySet<string>
+  }
 }): Promise<SandboxCommandCaFile | undefined> {
   const plat = opts.platform ?? getPlatform()
   if (plat !== 'macos') return undefined
@@ -1347,30 +1422,37 @@ export async function buildMacOsSandboxCommandCaFile(opts: {
     rootCertificates.map(normalizePemFingerprint),
   )
 
-  const extraCerts: string[] = []
-  for (const block of opts.extraCaPemBlocks) {
-    extraCerts.push(...extractPemCertificates(block))
-  }
+  const extraBlocks: string[] = [...opts.extraCaPemBlocks]
   const nodeExtraCaPath = process.env.NODE_EXTRA_CA_CERTS?.trim()
   if (nodeExtraCaPath) {
     try {
       const nodeExtraRaw = await fsReadFile(nodeExtraCaPath, 'utf8')
-      extraCerts.push(...extractPemCertificates(nodeExtraRaw))
+      extraBlocks.push(nodeExtraRaw)
     } catch {
       // ignore unreadable NODE_EXTRA_CA_CERTS
     }
   }
 
+  const verifiedCerts = new Set<string>()
+  const filteredPem =
+    withoutBlockedCerts(
+      [systemPemRaw, ...extraBlocks].join('\n'),
+      "the sandboxed commands' CA file",
+      verifiedCerts,
+      opts.extraBlockedCerts,
+    ) ?? ''
+
   const seen = new Set<string>()
   const mergedCerts: string[] = []
   let privateCertCount = 0
 
-  for (const cert of [...extractPemCertificates(systemPemRaw), ...extraCerts]) {
+  for (const cert of extractPemCertificates(filteredPem)) {
     const fp = normalizePemFingerprint(cert)
-    if (seen.has(fp)) continue
+    const isSystem = systemFingerprints.has(fp)
+    if (seen.has(fp) || !(isSystem || verifiedCerts.has(cert))) continue
     seen.add(fp)
     mergedCerts.push(cert)
-    if (!systemFingerprints.has(fp) && !nodeRootFingerprints.has(fp)) {
+    if (!isSystem && !nodeRootFingerprints.has(fp)) {
       privateCertCount++
     }
   }

@@ -12,16 +12,16 @@ function read(rel: string): string {
   return readFileSync(join(root, rel), 'utf8')
 }
 
-/** densable 216 categorical light hex order (slot 1..8). */
+/** densable 2.1.334 categorical light hex order (slot 1..8). */
 const DENSABLE_LIGHT_ORDER = [
-  '#2a78d6', // blue
-  '#eb6834', // orange
-  '#1baf7a', // aqua
-  '#eda100', // yellow
-  '#e87ba4', // magenta
-  '#008300', // green
-  '#6250d6', // violet (updated in 2.1.296+)
-  '#e34948', // red
+  '#257de0', // blue
+  '#f47230', // orange
+  '#00b894', // aqua
+  '#f2a600', // yellow
+  '#ee7fac', // magenta
+  '#008a17', // green
+  '#6a4ce2', // violet
+  '#ec4647', // red
 ] as const
 
 const DENSABLE_CSV = DENSABLE_LIGHT_ORDER.join(',')
@@ -39,8 +39,8 @@ describe('dataviz 2.1.216 palette + series ladder', () => {
     }
     expect(lights.slice(0, 8)).toEqual([...DENSABLE_LIGHT_ORDER])
     // orange is slot 2, not last
-    expect(lights[1]).toBe('#eb6834')
-    expect(lights[7]).toBe('#e34948')
+    expect(lights[1]).toBe('#f47230')
+    expect(lights[7]).toBe('#ec4647')
   })
 
   test('palette.md four-series / all-pairs guidance', () => {

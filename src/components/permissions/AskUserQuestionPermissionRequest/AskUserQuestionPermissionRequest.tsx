@@ -507,6 +507,7 @@ function AskUserQuestionPermissionRequestBody({
   return (
     <PluginAskUserQuestionSite
       requestId={toolUseConfirm.toolUseID}
+      toolUseId={toolUseConfirm.toolUseID}
       toolName={toolUseConfirm.tool.name}
       questions={questions}
       metadataSource={metadataSource}

@@ -501,6 +501,31 @@ export function runInterfaceCall(
   )
 }
 
+const UI_KEY_WAY_OUT_ACTIONS = new Set([
+  'app:interrupt',
+  'app:exit',
+  'chat:killAgents',
+])
+
+/**
+ * Official 2.1.334 (`isWayOut` in chunk-2jzab4yg.js, #179): escape-hatch keys
+ * (`Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `app:interrupt`, `app:exit`, `chat:killAgents`)
+ * always bypass `ui.key` plugin interception.
+ */
+export function isUiKeyWayOut(input: {
+  key: string
+  ctrl?: boolean
+  action?: string
+}): boolean {
+  if (input.ctrl === true && /^[cdz]$/i.test(input.key)) {
+    return true
+  }
+  if (input.action !== undefined && UI_KEY_WAY_OUT_ACTIONS.has(input.action)) {
+    return true
+  }
+  return false
+}
+
 /**
  * Official 2.1.333 (#179): dispatch `ui.key` event in the terminal (prompt,
  * pane, or above-prompt band). A hook can pass on, consume, or swap `action`
@@ -522,6 +547,9 @@ export async function dispatchUiKeyEvent(
   consumed: boolean
   action?: string
 }> {
+  if (isUiKeyWayOut(input)) {
+    return { consumed: false, action: input.action }
+  }
   if (!hasMatchingFunctionHook('ui.key', input)) {
     return { consumed: false, action: input.action }
   }
@@ -584,6 +612,89 @@ export async function dispatchUiOfferHook(
 
 export function isClosedIssueNoticeOfferId(id: string): boolean {
   return id === UI_OFFER_CLOSED_ISSUE_ID
+}
+
+export type UiTitleInput = {
+  text: string
+  status: 'busy' | 'idle' | 'waiting'
+  showsStatus?: boolean
+  isMultiplexed?: boolean
+  isAsciiOnly?: boolean
+}
+
+export type UiTitleResult = {
+  text: string
+  marks?: string[]
+  progress?: 'busy' | 'none' | number
+}
+
+/**
+ * Official 2.1.334 (#333/#334): dispatch `ui.title` function hooks (including
+ * `cc-plugin-title-mark` and `cc-plugin-terminal-progress`).
+ */
+export async function dispatchUiTitle(
+  input: UiTitleInput,
+): Promise<UiTitleResult> {
+  const fallback: UiTitleResult = { text: input.text }
+  if (!hasMatchingFunctionHook('ui.title', input)) {
+    return fallback
+  }
+  const out = await runFunctionHookChain(
+    'ui.title',
+    { ...input },
+    async finalInput => ({
+      text: typeof finalInput.text === 'string' ? finalInput.text : input.text,
+    }),
+  )
+  if (!isEventRecord(out)) return fallback
+  const text = typeof out.text === 'string' ? out.text : input.text
+  const marks =
+    Array.isArray(out.marks) && out.marks.every(m => typeof m === 'string')
+      ? (out.marks as string[])
+      : undefined
+  const progress =
+    out.progress === 'busy' ||
+    out.progress === 'none' ||
+    typeof out.progress === 'number'
+      ? out.progress
+      : undefined
+  return {
+    text,
+    ...(marks !== undefined ? { marks } : {}),
+    ...(progress !== undefined ? { progress } : {}),
+  }
+}
+
+/**
+ * Official 2.1.334 (#338/#339): dispatch `ui.verbs` function hooks (including
+ * `cc-plugin-verbs`) for `tense: 'working' | 'done'`.
+ */
+export async function dispatchUiVerbs(input: {
+  tense: 'working' | 'done'
+  verbs: readonly string[]
+}): Promise<{ verbs: string[] }> {
+  const baseVerbs = [...input.verbs]
+  if (!hasMatchingFunctionHook('ui.verbs', input)) {
+    return { verbs: baseVerbs }
+  }
+  const out = await runFunctionHookChain(
+    'ui.verbs',
+    { tense: input.tense, verbs: baseVerbs },
+    async finalInput => ({
+      verbs: Array.isArray(finalInput.verbs)
+        ? finalInput.verbs.filter((v): v is string => typeof v === 'string')
+        : baseVerbs,
+    }),
+  )
+  if (
+    isEventRecord(out) &&
+    Array.isArray(out.verbs) &&
+    out.verbs.every(v => typeof v === 'string') &&
+    out.verbs.length > 0
+  ) {
+    return { verbs: [...(out.verbs as string[])] }
+  }
+  return { verbs: baseVerbs }
 }
 
 /**

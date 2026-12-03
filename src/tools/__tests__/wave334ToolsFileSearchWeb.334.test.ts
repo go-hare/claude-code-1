@@ -401,14 +401,20 @@ describe('Wave 2A (2.1.332–2.1.334): Grep, Glob, SearchRootGuard, Windows Driv
     expect(getRipgrepNoFollowAnyArgs({ target: '/tmp/project' })).toEqual([])
   })
 
-  test('#331: macOS container exclusions skip Containers when searching above home, bypassed when explicitly requested', () => {
+  test('#331: macOS container exclusions skip Containers on Desktop Code tab when searching above home, bypassed when explicitly requested or outside Desktop Code tab', () => {
     const home = '/Users/tester'
+    // Outside Desktop Code tab (e.g. CLI), Grep/Glob does not skip Containers
+    expect(
+      getMacosContainerExclusionGlobs(home, home, [], 'macos', home, false),
+    ).toEqual([])
+
     const fromHome = getMacosContainerExclusionGlobs(
       home,
       home,
       [],
       'macos',
       home,
+      true,
     )
     expect(fromHome).toEqual([
       '!/Library/Containers',
@@ -421,6 +427,7 @@ describe('Wave 2A (2.1.332–2.1.334): Grep, Glob, SearchRootGuard, Windows Driv
       [],
       'macos',
       home,
+      true,
     )
     expect(fromLib).toEqual(['!/Containers', '!/Group Containers'])
 
@@ -432,6 +439,7 @@ describe('Wave 2A (2.1.332–2.1.334): Grep, Glob, SearchRootGuard, Windows Driv
         ['Library/Containers/**'],
         'macos',
         home,
+        true,
       ),
     ).toEqual([])
     expect(
@@ -441,6 +449,7 @@ describe('Wave 2A (2.1.332–2.1.334): Grep, Glob, SearchRootGuard, Windows Driv
         ['**/Containers/*.plist'],
         'macos',
         home,
+        true,
       ),
     ).toEqual([])
   })

@@ -422,9 +422,9 @@ describe('#545 datavizContent updates', () => {
       ),
       'utf8',
     )
-    expect(palette).toContain('#6250d6')
-    expect(palette).toContain('#0ca30c')
-    expect(palette).toContain('#f0efec')
+    expect(palette).toContain('#6a4ce2')
+    expect(palette).toContain('#0aac23')
+    expect(palette).toContain('#f9f9f9')
     expect(palette).not.toContain('#4a3aa7')
 
     const marks = readFileSync(

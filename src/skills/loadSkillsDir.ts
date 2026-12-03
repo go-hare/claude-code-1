@@ -703,6 +703,10 @@ export function createSkillCommand({
           finalContent,
           {
             ...toolUseContext,
+            renderedCommand: toolUseContext.renderedCommand ?? {
+              name: skillName,
+              source,
+            },
             getAppState() {
               const appState = toolUseContext.getAppState()
               return {

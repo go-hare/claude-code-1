@@ -12,6 +12,7 @@
  * - `PostToolUse` / `PostToolUseFailure` hooks, `EnterWorktree` cwd sync,
  *   expired MCP auth sync, approval feedback, Skill body & media extraction.
  */
+import { open as openFile } from 'node:fs/promises'
 import type { REPLMediaBlock } from 'src/tools/REPLTool/REPLTool.js'
 import { setCwdState } from '../../../bootstrap/state.js'
 import type { HostPermissionLayer } from '../../../engine/hostPermissionLayers.js'
@@ -69,16 +70,107 @@ export class CodeModePreExecutionRefusalError extends Error {
 }
 
 /**
- * Official 2.1.333 (#282, `Io` / `pn` / `fn` / `Nt` in chunk-gy6zqtc7.js):
- * Drop large MCP tool results and shell read-back copies from retained progress
- * records once a call finishes so Code Mode does not retain megabytes in RAM.
+ * Official 2.1.333 (#282, `vo` / `Io` / `pn` / `fn` / `mn` / `Nt` in
+ * chunk-gy6zqtc7.js + `Yr`/`Rn` in chunk-5ej2kk40.js):
+ * Drop large MCP tool results, large `Read` file contents (`largeRead` +
+ * `stripForStorage`), and shell read-back copies (`resultBeforeReadBack`)
+ * from retained progress records once a call finishes so Code Mode does not
+ * retain megabytes in RAM.
  */
 export const DEFAULT_REPL_LARGE_MCP_RESULT_CAP_CHARS = 100_000
+export const DEFAULT_REPL_LARGE_READ_MAX_SIZE_BYTES = 256 * 1024
+const SHELL_READ_BACK_MAX_BYTES = 1024 * 1024
 
 export function formatReplDroppedLargeResultPlaceholder(
   capChars: number,
 ): string {
   return `[Result not kept here: it is over the ${capChars.toLocaleString('en-US')} characters kept for one call.]`
+}
+
+function measureReadResultBytes(result: unknown): number {
+  if (typeof result !== 'object' || result === null || !('file' in result)) {
+    return 0
+  }
+  const file = (result as { file?: unknown }).file
+  if (typeof file !== 'object' || file === null) return 0
+  if (
+    'content' in file &&
+    typeof (file as { content?: unknown }).content === 'string'
+  ) {
+    return Buffer.byteLength((file as { content: string }).content, 'utf8')
+  }
+  if ('cells' in file && Array.isArray((file as { cells?: unknown }).cells)) {
+    return Buffer.byteLength(
+      JSON.stringify((file as { cells: unknown[] }).cells),
+    )
+  }
+  return 0
+}
+
+function stripReadResultForStorage(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null) return result
+  const rec = result as Record<string, unknown>
+  if (typeof rec.file !== 'object' || rec.file === null) return result
+  const file = rec.file as Record<string, unknown>
+  if (rec.type === 'text' && typeof file.content === 'string') {
+    if (file.content === '') return result
+    return { ...rec, file: { ...file, content: '' } }
+  }
+  if (rec.type === 'notebook' && Array.isArray(file.cells)) {
+    if (file.cells.length === 0) return result
+    return { ...rec, file: { ...file, cells: [] } }
+  }
+  return result
+}
+
+async function expandShellPersistedOutputForScript(
+  data: unknown,
+): Promise<unknown> {
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) {
+    return data
+  }
+  const rec = data as Record<string, unknown>
+  const persistedPath =
+    typeof rec.persistedOutputPath === 'string' ? rec.persistedOutputPath : ''
+  if (!persistedPath) return data
+  let handle: Awaited<ReturnType<typeof openFile>> | undefined
+  try {
+    handle = await openFile(persistedPath, 'r')
+    const stat = await handle.stat()
+    if (!stat.isFile()) return data
+    const totalSize =
+      typeof rec.persistedOutputSize === 'number'
+        ? rec.persistedOutputSize
+        : stat.size
+    const readCap = Math.min(stat.size, SHELL_READ_BACK_MAX_BYTES)
+    const buf = Buffer.allocUnsafe(readCap)
+    let bytesReadTotal = 0
+    while (bytesReadTotal < readCap) {
+      const { bytesRead } = await handle.read(
+        buf,
+        bytesReadTotal,
+        readCap - bytesReadTotal,
+        bytesReadTotal,
+      )
+      if (bytesRead === 0) break
+      bytesReadTotal += bytesRead
+    }
+    let text = buf.toString('utf8', 0, bytesReadTotal)
+    const truncated = totalSize > bytesReadTotal
+    if (truncated) {
+      const lastNl = text.lastIndexOf('\n')
+      if (lastNl > 0) text = text.slice(0, lastNl + 1)
+    }
+    return {
+      ...rec,
+      stdout: text,
+      ...(truncated ? { stdoutTruncated: true } : {}),
+    }
+  } catch {
+    return data
+  } finally {
+    await handle?.close().catch(() => {})
+  }
 }
 
 export function stripLargeReplToolResultForMemory(
@@ -88,11 +180,17 @@ export function stripLargeReplToolResultForMemory(
     phase?: string
     result?: unknown
     resultBeforeReadBack?: unknown
-    largeRead?: unknown
+    largeRead?: { stopReportText?: string; remoteText?: string } | unknown
     servedText?: unknown
   },
   capChars: number = DEFAULT_REPL_LARGE_MCP_RESULT_CAP_CHARS,
   isHeadless = false,
+  options?: {
+    maxReadSizeBytes?: number
+    stripForStorage?: (output: unknown) => unknown
+    stopReportText?: string
+    remoteText?: string
+  },
 ): void {
   if (record.phase !== 'complete') return
   if (
@@ -105,6 +203,31 @@ export function stripLargeReplToolResultForMemory(
     return
   }
   const isMcp = record.isMcp === true || record.toolName.startsWith('mcp__')
+  // Official 2.1.334 `vo()` (`chunk-gy6zqtc7.js @59215`): strip large `Read`
+  // text payloads from retained progress records via `stripForStorage` and
+  // record `largeRead` metadata.
+  if (
+    record.toolName === 'Read' &&
+    !isMcp &&
+    record.servedText === undefined &&
+    record.largeRead === undefined &&
+    typeof record.result === 'object' &&
+    record.result !== null &&
+    (record.result as { type?: unknown }).type === 'text'
+  ) {
+    const maxReadBytes =
+      options?.maxReadSizeBytes ?? DEFAULT_REPL_LARGE_READ_MAX_SIZE_BYTES
+    if (measureReadResultBytes(record.result) > maxReadBytes) {
+      record.largeRead = {
+        stopReportText: options?.stopReportText,
+        remoteText: options?.remoteText,
+      }
+      record.result = options?.stripForStorage
+        ? options.stripForStorage(record.result)
+        : stripReadResultForStorage(record.result)
+      return
+    }
+  }
   if (
     !isMcp ||
     record.largeRead !== undefined ||
@@ -118,9 +241,17 @@ export function stripLargeReplToolResultForMemory(
         ? record.result
         : JSON.stringify(record.result ?? null)
     if (serialized !== undefined && serialized.length > capChars) {
+      record.largeRead = {
+        stopReportText: undefined,
+        remoteText: options?.remoteText,
+      }
       record.result = formatReplDroppedLargeResultPlaceholder(capChars)
     }
   } catch {
+    record.largeRead = {
+      stopReportText: undefined,
+      remoteText: options?.remoteText,
+    }
     record.result = formatReplDroppedLargeResultPlaceholder(capChars)
   }
 }
@@ -1203,22 +1334,39 @@ export function createCodeModeToolBridge(
     if (mediaBlocks.length > 0) {
       collectedMedia.push(...mediaBlocks)
     }
-    // Official 2.1.333 (#282): retain call row metadata with large MCP/shell
-    // payloads stripped immediately on completion, then released when the
-    // script settles.
+    // Official 2.1.333 (#282, `Rn` + `Yr` in chunk-5ej2kk40.js @98908,115471):
+    // For Bash/PowerShell results with a persisted spill file, expand output
+    // for the script while stamping `resultBeforeReadBack` on the retained row
+    // so `stripLargeReplToolResultForMemory` drops the expanded copy from RAM.
+    const isShellTool = toolName === 'Bash' || toolName === 'PowerShell'
+    const resultBeforeReadBack = isShellTool ? out.data : undefined
+    const scriptData = isShellTool
+      ? await expandShellPersistedOutputForScript(out.data)
+      : out.data
     const callRow: CodeModeRetainedCallRow = {
       toolName,
       isMcp: isMcpTool(target),
       phase: 'complete',
-      result: out.data,
+      result: scriptData,
+      ...(isShellTool &&
+      resultBeforeReadBack !== undefined &&
+      scriptData !== resultBeforeReadBack
+        ? { resultBeforeReadBack }
+        : {}),
     }
     stripLargeReplToolResultForMemory(
       callRow,
       largeMcpResultCapChars,
       isHeadless,
+      {
+        stripForStorage:
+          typeof target.stripForStorage === 'function'
+            ? output => target.stripForStorage!(output)
+            : undefined,
+      },
     )
     retainedCallRows.push(callRow)
-    return out.data
+    return scriptData
   }
 
   return {

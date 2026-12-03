@@ -1895,6 +1895,15 @@ async function* runAgentInner({
         const content = await getSkillPromptBlocks(skill, '', {
           ...toolUseContext,
           promptShellHandOff,
+          renderedCommand: {
+            name: skill.name,
+            source: skill.source,
+            preloadedBy: {
+              agentId,
+              agentType: agentDefinition.agentType,
+            },
+          },
+          skillInvokedBy: undefined,
           options: {
             ...toolUseContext.options,
             isSkillPreload: true,

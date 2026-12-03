@@ -48,7 +48,9 @@ describe('FullscreenLayout Wrn 2.1.234 (empty-transcript chrome)', () => {
     expect(src).toMatch(
       /Math\.max\(1, terminalRows - FULLSCREEN_BOTTOM_CHROME_ROWS\)/,
     )
-    expect(src).toMatch(/maxHeight=\{bottomMaxHeight\}/)
+    expect(src).toMatch(
+      /maxHeight=\{isInlineFull \? rawTerminalRows : bottomMaxHeight\}/,
+    )
     expect(src).toMatch(/maxHeight=\{promptMaxHeight\}/)
     expect(src).not.toMatch(
       /maxHeight=\{abovePrompt != null \? promptMaxHeight : bottomMaxHeight\}/,

@@ -384,6 +384,11 @@ describe('Wave 334 Mods API Wave (#159, #161-#196, #300, #322, #323, #336, #337,
       validateProcessSpawnRequest({
         argv: ['echo', 'hi'],
         terminal: true,
+      }),
+    ).toBeUndefined()
+    expect(
+      validateProcessSpawnRequest({
+        argv: ['echo', 'hi'],
         sandbox: true,
       }),
     ).toBeUndefined()
@@ -394,35 +399,37 @@ describe('Wave 334 Mods API Wave (#159, #161-#196, #300, #322, #323, #336, #337,
       }),
     ).toBe('terminal is a boolean')
 
+    await expect(
+      runProcess(
+        [process.execPath, '-e', 'console.log("hi")'],
+        { cwd: tempDir, terminal: true, sandbox: true },
+        'proc-mod',
+      ),
+    ).rejects.toThrow(
+      'init.terminal goes with neither init.stdin nor init.sandbox',
+    )
+
     const res = await runProcess(
       [
         process.execPath,
         '-e',
-        'console.log(process.env.CLAUDE_CODE_SANDBOX || "")',
+        'process.stdout.write(String(Boolean(process.stdout.isTTY)))',
       ],
-      { cwd: tempDir, terminal: true, sandbox: true },
+      { cwd: tempDir, terminal: true },
       'proc-mod',
     )
     expect(res.exitCode).toBe(0)
-    expect(res.stdout.trim()).toBe('1')
-
-    const chunks: string[] = []
-    for await (const chunk of spawnProcessStream(
-      {
-        argv: [
-          process.execPath,
-          '-e',
-          'console.log(process.env.CLAUDE_CODE_SANDBOX || "")',
-        ],
-        cwd: tempDir,
-        terminal: true,
-        sandbox: true,
-      },
-      'proc-mod',
-    )) {
-      chunks.push(chunk.text)
+    if (process.platform !== 'win32') {
+      expect(res.stdout.trim()).toBe('true')
     }
-    expect(chunks.join('').trim()).toBe('1')
+
+    await expect(
+      runProcess(
+        [process.execPath, '-e', 'console.log("sandbox")'],
+        { cwd: tempDir, sandbox: true },
+        'proc-mod',
+      ),
+    ).rejects.toThrow('the sandbox is off or not available in this session')
   })
 
   test('#170 $.http.stream, { base64 } request bodies, timeoutMs up to 10min, redirect:"manual"', async () => {

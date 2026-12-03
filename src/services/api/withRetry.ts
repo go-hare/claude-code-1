@@ -44,6 +44,7 @@ import {
   clearAwsCredentialsCache,
   clearGcpCredentialsCache,
   getClaudeAIOAuthTokens,
+  getSubscriptionType,
   handleOAuth401Error,
   hasAnthropicApiKeyAuth,
   invalidateDefaultAwsProviderChainDebounced,
@@ -51,6 +52,12 @@ import {
   isClaudeAISubscriber,
   isEnterpriseSubscriber,
 } from '../../utils/auth.js'
+import { modelSupportsAutoMode } from '../../utils/betas.js'
+import { isAutoModeActive } from '../../utils/permissions/autoModeState.js'
+import {
+  getSettings_DEPRECATED,
+  getSettingsForSource,
+} from '../../utils/settings/settings.js'
 import {
   isProfileAuthActive,
   isUsableStoredClaudeAiLogin,
@@ -622,6 +629,17 @@ interface RetryOptions {
   isNonStreamingRequest?: boolean
   /** Official 2.1.328 `r.isResumePrefillRequest` — excludes 4xx prefill errors from last_resort fallback. */
   isResumePrefillRequest?: boolean
+  /** Official 2.1.332 #28/#29 overrides (defaults from settings/policySettings). */
+  availableModels?: readonly string[]
+  isAvailableModelsEnforced?: boolean
+  /** Official 2.1.332 #101 (`fke` -> `Ixe`): auto-mode guard overrides. */
+  isAutoMode?: boolean
+  isAutoModeSupported?: (model: string) => boolean
+  toolFreeHelper?: boolean
+  /** Official 2.1.332 #30 (`IOt` -> `Z2r`/`_Cs`/`iYl`): model accessibility probe override. */
+  probeModelAccess?: (
+    model: string,
+  ) => Promise<'accessible' | 'refused' | 'temporary' | undefined>
 }
 
 export class CannotRetryError extends Error {
@@ -1355,10 +1373,62 @@ export function resolveEnforcedAvailableModelsStepDown(
   return sameFamily[idx + 1]
 }
 
+function resolveEffectiveAvailableModelsSettings(options: {
+  availableModels?: readonly string[]
+  isAvailableModelsEnforced?: boolean
+}): {
+  availableModels: readonly string[] | undefined
+  isAvailableModelsEnforced: boolean
+} {
+  let availableModels = options.availableModels
+  if (availableModels === undefined) {
+    try {
+      availableModels = getSettings_DEPRECATED()?.availableModels
+    } catch {
+      availableModels = undefined
+    }
+  }
+  let isAvailableModelsEnforced = options.isAvailableModelsEnforced
+  if (isAvailableModelsEnforced === undefined) {
+    try {
+      isAvailableModelsEnforced =
+        getSettingsForSource('policySettings')?.availableModelsMatch === 'exact'
+    } catch {
+      isAvailableModelsEnforced = false
+    }
+  }
+  return { availableModels, isAvailableModelsEnforced }
+}
+
+function isModelPermittedUnderActiveAutoMode(
+  candidateModel: string,
+  options: {
+    toolFreeHelper?: boolean
+    isAutoMode?: boolean
+    isAutoModeSupported?: (model: string) => boolean
+  },
+): boolean {
+  if (options.toolFreeHelper === true) return true
+  let autoActive = options.isAutoMode
+  if (autoActive === undefined) {
+    try {
+      autoActive = isAutoModeActive()
+    } catch {
+      autoActive = false
+    }
+  }
+  if (!autoActive) return true
+  const check = options.isAutoModeSupported ?? modelSupportsAutoMode
+  return check(candidateModel)
+}
+
 /**
- * Official 2.1.316 X$e + 2.1.332 #28/#29/#30 (`Lqe` / `fke`): resolve an older
- * model in the same family when a 3P cloud provider (Bedrock, Vertex, Foundry,
- * Google Cloud Agent Platform, etc.) returns an availability / access error.
+ * Official 2.1.316 X$e + 2.1.332 #28/#29/#30/#101 (`Lqe` / `fke`): resolve an
+ * older model in the same family when a 3P cloud provider (Bedrock, Vertex,
+ * Foundry, Google Cloud Agent Platform, etc.) returns an availability / access
+ * error. Defaults `availableModels` from settings and
+ * `isAvailableModelsEnforced` from `policySettings.availableModelsMatch === 'exact'`,
+ * and enforces the auto-mode compatibility guard (`Ixe`).
  */
 export function resolveAccessFallbackModel(options: {
   model: string
@@ -1366,6 +1436,9 @@ export function resolveAccessFallbackModel(options: {
   provider?: string
   availableModels?: readonly string[]
   isAvailableModelsEnforced?: boolean
+  isAutoMode?: boolean
+  isAutoModeSupported?: (model: string) => boolean
+  toolFreeHelper?: boolean
 }): string | undefined {
   if (
     isEnvTruthy(process.env.CLAUDE_CODE_NO_MODEL_FALLBACK) ||
@@ -1373,6 +1446,8 @@ export function resolveAccessFallbackModel(options: {
   ) {
     return undefined
   }
+  const { availableModels, isAvailableModelsEnforced } =
+    resolveEffectiveAvailableModelsSettings(options)
   const provider = options.provider ?? getAPIProvider()
   if (
     options.accessFallbackModel !== undefined &&
@@ -1383,10 +1458,11 @@ export function resolveAccessFallbackModel(options: {
         options.model,
         options.accessFallbackModel,
         {
-          availableModels: options.availableModels,
-          isAvailableModelsEnforced: options.isAvailableModelsEnforced,
+          availableModels,
+          isAvailableModelsEnforced,
         },
-      )
+      ) &&
+      isModelPermittedUnderActiveAutoMode(options.accessFallbackModel, options)
     ) {
       return options.accessFallbackModel
     }
@@ -1397,11 +1473,15 @@ export function resolveAccessFallbackModel(options: {
   }
   // #29: enforced availableModels list with older models in the same family (newest first)
   const enforcedNext = resolveEnforcedAvailableModelsStepDown(options.model, {
-    availableModels: options.availableModels,
-    isAvailableModelsEnforced: options.isAvailableModelsEnforced,
+    availableModels,
+    isAvailableModelsEnforced,
     provider,
   })
-  if (enforcedNext !== undefined && enforcedNext !== options.model) {
+  if (
+    enforcedNext !== undefined &&
+    enforcedNext !== options.model &&
+    isModelPermittedUnderActiveAutoMode(enforcedNext, options)
+  ) {
     return enforcedNext
   }
   const entry = resolveCatalogEntryForModel(options.model)
@@ -1413,10 +1493,11 @@ export function resolveAccessFallbackModel(options: {
     if (
       resolved !== options.model &&
       isModelAllowedByAvailableModelsFallback(options.model, resolved, {
-        availableModels: options.availableModels,
-        isAvailableModelsEnforced: options.isAvailableModelsEnforced,
+        availableModels,
+        isAvailableModelsEnforced,
         olderFamilyModels: [resolved],
-      })
+      }) &&
+      isModelPermittedUnderActiveAutoMode(resolved, options)
     ) {
       return resolved
     }
@@ -1456,6 +1537,9 @@ export function resolveUnrecognizedGatewayModelRefusalFallback(
     provider?: string
     availableModels?: readonly string[]
     isAvailableModelsEnforced?: boolean
+    isAutoMode?: boolean
+    isAutoModeSupported?: (model: string) => boolean
+    toolFreeHelper?: boolean
   },
   error: unknown,
 ): string | undefined {
@@ -1487,13 +1571,112 @@ export function resolveUnrecognizedGatewayModelRefusalFallback(
     if (status === 401 && !mentionsModel) return undefined
     if (status !== 403 && status !== 401) return undefined
   }
+  const { availableModels, isAvailableModelsEnforced } =
+    resolveEffectiveAvailableModelsSettings(options)
   return resolveAccessFallbackModel({
     model: options.model,
     accessFallbackModel: options.accessFallbackModel,
     provider,
-    availableModels: options.availableModels,
-    isAvailableModelsEnforced: options.isAvailableModelsEnforced,
+    availableModels,
+    isAvailableModelsEnforced,
+    isAutoMode: options.isAutoMode,
+    isAutoModeSupported: options.isAutoModeSupported,
+    toolFreeHelper: options.toolFreeHelper,
   })
+}
+
+export type ModelAccessProbeVerdict =
+  | 'accessible'
+  | 'refused'
+  | 'temporary'
+  | undefined
+
+function collectFallbackProbeChain(
+  candidate: string,
+  provider: string,
+): string[] {
+  const chain: string[] = [candidate]
+  const seen = new Set<string>([candidate])
+  let current = candidate
+  for (let depth = 0; depth < 4; depth++) {
+    const entry = resolveCatalogEntryForModel(current)
+    if (!entry?.fallback_3p) break
+    const next = resolveCatalogFallbackModelId(
+      entry.fallback_3p,
+      provider as APIProvider,
+    )
+    if (!next || seen.has(next)) break
+    seen.add(next)
+    chain.push(next)
+    current = next
+  }
+  return chain
+}
+
+/**
+ * Official 2.1.334 #30 (`IOt` -> `_Cs` + `iYl` in `chunk-gd6s5pqh.js @2886858`):
+ * Before triggering `last_resort` fallback on an unrecognized gateway 4xx:
+ * 1. `_Cs`: on 401/403, probe `options.model`; if it is `'accessible'`, do NOT
+ *    fall back (the 401/403 was not model inaccessibility).
+ * 2. `iYl`: probe the candidate fallback chain (`[candidate, ...older]`); only
+ *    proceed if at least one candidate returns `undefined` or `'accessible'`.
+ * 3. Check `options.signal?.aborted` and re-confirm `$Ot(options, error) === candidate`.
+ */
+export async function probeUnrecognizedGatewayModelRefusalFallback(
+  options: {
+    model: string
+    fallbackModel?: string
+    accessFallbackModel?: string
+    isNonStreamingRequest?: boolean
+    isResumePrefillRequest?: boolean
+    provider?: string
+    availableModels?: readonly string[]
+    isAvailableModelsEnforced?: boolean
+    isAutoMode?: boolean
+    isAutoModeSupported?: (model: string) => boolean
+    toolFreeHelper?: boolean
+    signal?: AbortSignal
+    probeModelAccess?: (model: string) => Promise<ModelAccessProbeVerdict>
+  },
+  error: unknown,
+): Promise<string | undefined> {
+  const candidate = resolveUnrecognizedGatewayModelRefusalFallback(
+    options,
+    error,
+  )
+  if (candidate === undefined || candidate === options.model) {
+    return undefined
+  }
+  const probe =
+    options.probeModelAccess ??
+    (async (_model: string): Promise<ModelAccessProbeVerdict> => undefined)
+  const status = error instanceof APIError ? error.status : undefined
+  // Gold `_Cs`: on 401/403, if the original model is still accessible, don't fall back.
+  const originalAccessible =
+    (status === 401 || status === 403) &&
+    (await probe(options.model)) === 'accessible'
+  let canFallback = false
+  if (!originalAccessible) {
+    // Gold `iYl`: probe [candidate, ...older]; accept first undefined or 'accessible'.
+    const provider = options.provider ?? getAPIProvider()
+    for (const target of collectFallbackProbeChain(candidate, provider)) {
+      const verdict = await probe(target)
+      if (verdict === undefined || verdict === 'accessible') {
+        canFallback = true
+        break
+      }
+    }
+  }
+  if (options.signal?.aborted) {
+    throw new APIUserAbortError()
+  }
+  if (
+    canFallback &&
+    resolveUnrecognizedGatewayModelRefusalFallback(options, error) === candidate
+  ) {
+    return candidate
+  }
+  return undefined
 }
 
 /**
@@ -2362,9 +2545,10 @@ export async function* withRetry<T>(
         }
         // Official 2.1.332 #30 (`IOt` / `Gio`): when a gateway in front of
         // Bedrock / GCP Agent Platform / Foundry refuses a model in its own
-        // custom 4xx wording, step down to an older model in that family.
+        // custom 4xx wording, probe original + candidate accessibility (`_Cs`
+        // and `iYl`) before stepping down to an older model in that family.
         const unrecognizedFallback =
-          resolveUnrecognizedGatewayModelRefusalFallback(options, error)
+          await probeUnrecognizedGatewayModelRefusalFallback(options, error)
         if (unrecognizedFallback && unrecognizedFallback !== options.model) {
           logEvent('tengu_api_model_not_found_fallback_triggered', {
             original_model:
@@ -3149,13 +3333,42 @@ const SPEND_CAP_OVERAGE_REASONS = new Set([
   'org_level_disabled_until',
 ])
 
-/** densable Y8f */
+/** densable Y8f / NOt */
 const SPEND_OR_CREDITS_OVERAGE_REASONS = new Set([
   ...SPEND_CAP_OVERAGE_REASONS,
   'out_of_credits',
   'org_level_disabled',
   'org_service_level_disabled',
 ])
+
+/**
+ * Official 2.1.334 `RCs` (`chunk-gd6s5pqh.js @2892041`):
+ * Admin-configured overage/credit limit reasons that stop the retry watchdog
+ * when `CLAUDE_CODE_RETRY_WATCHDOG_END_AT_ADMIN_LIMIT` is truthy on non-Pro/Max
+ * (Team/Enterprise) accounts.
+ */
+export const ADMIN_LIMIT_OVERAGE_REASONS = new Set([
+  'overage_not_provisioned',
+  'member_level_disabled',
+  'member_zero_credit_limit',
+  'group_zero_credit_limit',
+  'seat_tier_level_disabled',
+  'seat_tier_zero_credit_limit',
+  'seat_tier_unlimited_fallback_suppressed',
+  'no_limits_configured',
+])
+
+const UNIFIED_STATUS_HEADER = 'anthropic-ratelimit-unified-status'
+
+/** Gold `qh()` (`chunk-ehazcs7r.js`): true for individual Pro/Max Claude.ai plans. */
+function isProOrMaxSubscriber(): boolean {
+  try {
+    const sub = getSubscriptionType()
+    return isClaudeAISubscriber() && (sub === 'pro' || sub === 'max')
+  } catch {
+    return false
+  }
+}
 
 /** densable xew — body may quote the key with or without backslashes */
 const OVERAGE_DISABLED_REASON_IN_BODY =
@@ -3184,10 +3397,13 @@ export function isTransientNonUnified429(error: APIError): boolean {
 }
 
 /**
- * densable 2.1.239 Rew — 429 spend-limit / out-of-credits must not retry
- * (watchdog included). Header n9f always fails; Y8f fails when the response
- * has no unified claim/overage-status pair; body `exceeded_limit` + Y8f
- * reason also fails.
+ * densable 2.1.239 Rew + Official 2.1.334 `CCs` (`chunk-gd6s5pqh.js @2892041`):
+ * 429 spend-limit / out-of-credits must not retry (watchdog included). Header
+ * `zio` always fails; `NOt` fails when the response has no unified
+ * claim/overage-status pair; when `CLAUDE_CODE_RETRY_WATCHDOG_END_AT_ADMIN_LIMIT`
+ * is truthy under retry watchdog on rejected overage 429s for non-Pro/Max
+ * accounts, both `NOt` and `RCs` (`ADMIN_LIMIT_OVERAGE_REASONS`) fail fast;
+ * body `exceeded_limit` + `NOt` reason also fails.
  */
 export function isSpendLimitOrOutOfCreditsError(error: APIError): boolean {
   if (error.status !== 429) {
@@ -3197,11 +3413,23 @@ export function isSpendLimitOrOutOfCreditsError(error: APIError): boolean {
     return true
   }
   const reason = error.headers?.get?.(OVERAGE_DISABLED_REASON_HEADER)
+  const claim = error.headers?.get?.(UNIFIED_CLAIM_HEADER)
+  const unifiedStatus =
+    error.headers?.get?.(UNIFIED_STATUS_HEADER) ?? 'rejected'
+  const endAtAdminLimit =
+    isRetryWatchdogEnabled() &&
+    isEnvTruthy(process.env.CLAUDE_CODE_RETRY_WATCHDOG_END_AT_ADMIN_LIMIT) &&
+    (!claim || claim === 'overage') &&
+    unifiedStatus === 'rejected' &&
+    !isProOrMaxSubscriber()
   if (
     reason &&
     (SPEND_CAP_OVERAGE_REASONS.has(reason) ||
       (!hasUnifiedRateLimitHeaders(error) &&
-        SPEND_OR_CREDITS_OVERAGE_REASONS.has(reason)))
+        SPEND_OR_CREDITS_OVERAGE_REASONS.has(reason)) ||
+      (endAtAdminLimit &&
+        (SPEND_OR_CREDITS_OVERAGE_REASONS.has(reason) ||
+          ADMIN_LIMIT_OVERAGE_REASONS.has(reason))))
   ) {
     return true
   }

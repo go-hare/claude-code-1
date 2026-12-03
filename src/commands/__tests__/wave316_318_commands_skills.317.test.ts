@@ -185,13 +185,13 @@ describe('Wave 316-318 Commands / Hooks / Skills / Tasks alignment', () => {
     )
   })
 
-  test('#1594 plugin-authoring/SKILL.md includes one-line mod sharing offer guidance', () => {
+  test('#1594 plugin-authoring/SKILL.md includes mod sharing guidance (updated 2.1.334)', () => {
     const md = readFileSync(
       join(ROOT, 'src/skills/bundled/plugin-authoring/SKILL.md'),
       'utf8',
     )
-    expect(md).toContain('SHARING IT.')
-    expect(md).toContain('offer once, in one line, to share the mod')
+    expect(md).toContain('Sharing a mod, the GitHub road')
+    expect(md).toContain('/plugin install <mod> --marketplace <owner>/<repo>')
   })
 
   test('#1677 managed-agents-onboarding*.md documents default auto permission policy', () => {

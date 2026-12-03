@@ -52,6 +52,7 @@ import { buildSdkInitializeResponse } from 'src/cli/headless/HeadlessControlPlan
 import { hasUnsafePathChars } from 'src/commands/cd/cdPermission.js'
 import { isRemoteControlOriginForSetCwd } from './startupAndAccount.js'
 import { logEvent } from 'src/services/analytics/index.js'
+import { isDialogKindForwardableToRemoteControl } from 'src/cli/structuredIO.js'
 import { handleRegisterRepoRoot } from 'src/commands/add-dir/registerRepoRoot.js'
 import { expandPath } from 'src/utils/path.js'
 import { applyPermissionUpdate } from 'src/utils/permissions/PermissionUpdate.js'
@@ -1104,11 +1105,23 @@ export async function handleRemoteAndSessionControlRequest(
             // host-only dialog, unforwarded permission prompt, or MCP elicitation.
             for (const pending of [
               ...streamCtx.structuredIO.getPendingPermissionRequests(),
-              ...streamCtx.structuredIO.getPendingUserDialogRequests(),
+              ...streamCtx.structuredIO
+                .getPendingUserDialogRequests()
+                .filter(({ request: req }) => {
+                  const inner = req as {
+                    subtype?: string
+                    dialog_kind?: string
+                  }
+                  return (
+                    inner.subtype !== 'request_user_dialog' ||
+                    (typeof inner.dialog_kind === 'string' &&
+                      isDialogKindForwardableToRemoteControl(inner.dialog_kind))
+                  )
+                }),
             ]) {
-              const forwarded = handle.sendControlRequest(pending) as unknown
+              const forwarded = handle.sendControlRequest(pending)
               if (
-                forwarded === false &&
+                !forwarded &&
                 (pending.request as { subtype?: string }).subtype ===
                   'can_use_tool'
               ) {
@@ -1117,22 +1130,15 @@ export async function handleRemoteAndSessionControlRequest(
                 streamCtx.structuredIO.endHostOnlyWait(pending.request_id)
               }
             }
-            const handleWithDialogReport = handle as unknown as {
-              reportBlockingDialog?: (kind: string, open: boolean) => void
-            }
-            if (
-              typeof handleWithDialogReport.reportBlockingDialog === 'function'
-            ) {
+            if (typeof handle.reportBlockingDialog === 'function') {
               streamCtx.structuredIO.hostOnlyWait.connect(() => {
-                handleWithDialogReport.reportBlockingDialog?.(
-                  'host_prompt',
-                  true,
-                )
+                handle.reportBlockingDialog?.('host_prompt', true)
+                const startedAt = Date.now()
                 return () => {
-                  handleWithDialogReport.reportBlockingDialog?.(
-                    'host_prompt',
-                    false,
-                  )
+                  handle.reportBlockingDialog?.('host_prompt', false)
+                  logEvent('bridge_host_prompt_wait', {
+                    duration_ms: Date.now() - startedAt,
+                  })
                 }
               })
             }

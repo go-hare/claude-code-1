@@ -77,9 +77,16 @@ type Props = {
   onCancel: () => void;
   confirmLabel?: string;
   cancelLabel?: string;
+  /**
+   * Official 2.1.334 (#113 `Qr` in `chunk-htqfgydt.js`): destructive / risky
+   * confirmation — defaults focus to "cancel", hides indexes, disables
+   * printable keybindings, prevents wrap on Down from last item, and routes
+   * Home/End/PgUp/PgDn jumps to "cancel" (`jumpsGoToNo`).
+   */
+  risky?: boolean;
   /** Cancel row before confirm. Default false (confirm first). */
   cancelFirst?: boolean;
-  /** Initial focus. Default "confirm". */
+  /** Initial focus. Default "cancel" when risky, else "confirm". */
   focus?: ConfirmChoice;
   hideIndexes?: boolean;
   /** Official 2.1.326 (#24): override Up from first item (e.g. prevent wrap to Yes). */
@@ -196,17 +203,20 @@ function ScreenReaderConfirm({
   );
 }
 
+function noop(): void {}
+
 export function ConfirmSelect({
   onConfirm,
   onCancel,
   confirmLabel = 'Yes',
   cancelLabel = 'No',
+  risky = false,
   cancelFirst = false,
-  focus = 'confirm',
-  hideIndexes = false,
+  focus = risky ? 'cancel' : 'confirm',
+  hideIndexes = risky,
   onUpFromFirstItem,
-  onDownFromLastItem,
-  disablePrintableKeybindings = false,
+  onDownFromLastItem = risky ? noop : undefined,
+  disablePrintableKeybindings = risky,
   refuseInput,
   openedAt,
   windowMs,
@@ -234,6 +244,8 @@ export function ConfirmSelect({
       options={confirmSelectOrder(cancelFirst).map(choice => (choice === 'confirm' ? confirm : cancel))}
       hideIndexes={hideIndexes}
       disablePrintableKeybindings={disablePrintableKeybindings}
+      declineValue="cancel"
+      jumpsGoToNo={risky}
       onUpFromFirstItem={onUpFromFirstItem}
       onDownFromLastItem={onDownFromLastItem}
       isDisabled={!armed}

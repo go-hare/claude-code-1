@@ -1,6 +1,12 @@
 import { createHash, randomUUID, type UUID } from 'crypto'
-import { isEnvTruthy } from './envUtils.js'
 import { validateUuid } from './uuid.js'
+
+function isEnvTruthyLocal(envVar: string | boolean | undefined): boolean {
+  if (!envVar) return false
+  if (typeof envVar === 'boolean') return envVar
+  const normalizedValue = envVar.toLowerCase().trim()
+  return ['1', 'true', 'yes', 'on'].includes(normalizedValue)
+}
 
 /**
  * Official 2.1.334 (`chunk-9ty2jdw4.js` `r`): fixed UUIDv5 namespace for
@@ -51,7 +57,7 @@ export function isNestedChildSession(
   env: NodeJS.ProcessEnv = process.env,
   argv: readonly string[] = process.argv ?? [],
 ): boolean {
-  if (!isEnvTruthy(env.CLAUDE_CODE_CHILD_SESSION)) return false
+  if (!isEnvTruthyLocal(env.CLAUDE_CODE_CHILD_SESSION)) return false
   if (deriveRemoteSessionUuid(env) === null) return false
   const dd = argv.indexOf('--')
   const head = argv.slice(0, dd === -1 ? undefined : dd)
@@ -73,7 +79,7 @@ export function deriveRootSessionIdFromRemoteEnv(
 ): UUID | null {
   if (
     isNestedChildSession(env, argv) &&
-    !isEnvTruthy(env.CLAUDE_CODE_DISABLE_NESTED_SESSION_ID)
+    !isEnvTruthyLocal(env.CLAUDE_CODE_DISABLE_NESTED_SESSION_ID)
   ) {
     return null
   }

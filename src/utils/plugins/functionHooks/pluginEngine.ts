@@ -39,6 +39,7 @@ import {
 } from './constants.js'
 import { runFunctionHookChain } from './hookChain.js'
 import { handleHostOp } from './hostOp.js'
+import { registerSessionWaitUntil } from './runtimeWave334.js'
 import {
   activeHookOriginAls,
   activeHookServingAls,
@@ -58,6 +59,26 @@ import type {
 } from './types.js'
 import { fillWithheldUiResolveTable, makeUiResolveTable } from './uiResolve.js'
 import { blitPayload, uiRenderArgCheck } from './uiValidation.js'
+
+/**
+ * Official 2.1.334 (`Sd`, #171): attach worker-side idempotent `dispose()`
+ * calling `registration.dispose` host op so no function is ever sent over MessagePort.
+ */
+function attachRegistrationDispose(
+  environmentId: string,
+  kind: 'agent' | 'command' | 'tool',
+  name: string,
+  result: unknown,
+): unknown {
+  if (!isEventRecord(result)) return result
+  let disposed = false
+  const dispose = (): Promise<unknown> => {
+    if (disposed) return Promise.resolve(undefined)
+    disposed = true
+    return hostOp(environmentId, 'registration.dispose', [{ kind, name }])
+  }
+  return { ...result, dispose }
+}
 
 /**
  * densable `Kg` `$.agent`: list the task registry, register a plugin agent
@@ -83,7 +104,9 @@ function engineAgent(
           ),
         )
       }
-      return hostOp(environmentId, 'agent.register', [picked])
+      return hostOp(environmentId, 'agent.register', [picked]).then(res =>
+        attachRegistrationDispose(environmentId, 'agent', name, res),
+      )
     },
     spawn: async (input: unknown) => {
       const rec = isEventRecord(input) ? input : undefined
@@ -262,7 +285,9 @@ function engineCommand(
           ...(argumentHint !== undefined && { argumentHint }),
           ...(immediate !== undefined && { immediate }),
         },
-      ])
+      ]).then(res =>
+        attachRegistrationDispose(environmentId, 'command', name, res),
+      )
     },
     run: (input: unknown) => {
       const rec = isEventRecord(input)
@@ -356,7 +381,14 @@ function engineTool(
           ...(input.whenToUse !== undefined && { whenToUse: input.whenToUse }),
           ...(input.title !== undefined && { title: input.title }),
         },
-      ])
+      ]).then(res =>
+        attachRegistrationDispose(
+          environmentId,
+          'tool',
+          String(input.name),
+          res,
+        ),
+      )
     },
     list: () => hostOp(environmentId, 'tool.list', [{}]),
     call: async (input: unknown) => {
@@ -641,8 +673,16 @@ function engineAudio(
 function engineFs(environmentId: string): Record<string, unknown> {
   return {
     read: (path: unknown, opts?: unknown) => {
-      const as = isEventRecord(opts) ? opts.as : undefined
-      return hostOp(environmentId, 'fs.read', [{ path, as: as ?? 'text' }])
+      const rec = isEventRecord(opts) ? opts : undefined
+      const as = rec?.as
+      return hostOp(environmentId, 'fs.read', [
+        {
+          path,
+          as: as ?? 'text',
+          ...(rec?.offset !== undefined ? { offset: rec.offset } : {}),
+          ...(rec?.length !== undefined ? { length: rec.length } : {}),
+        },
+      ])
     },
     write: (path: unknown, text: unknown, opts?: unknown) => {
       const rec = isEventRecord(opts) ? opts : undefined
@@ -1052,6 +1092,8 @@ export function pluginEngine(
         ])
       },
       info: () => hostOp(environmentId, 'session.info', [{}]),
+      awake: (isHeld: unknown) =>
+        hostOp(environmentId, 'session.awake', [{ isHeld }]),
       append: (input: unknown) => {
         const rec = isEventRecord(input) ? input : {}
         return hostOp(environmentId, 'session.append', [rec])
@@ -1060,8 +1102,41 @@ export function pluginEngine(
         const rec = isEventRecord(input) ? input : {}
         return hostOp(environmentId, 'session.load', [rec])
       },
-      waitUntil: (work: unknown) =>
-        hostOp(environmentId, 'session.waitUntil', [{ work }]),
+      waitUntil: (work: unknown, opts?: unknown) => {
+        // Official 2.1.334 (`ks`, #189): keep the Promise/AbortSignal on the
+        // worker/local side instead of cloning a Promise over MessagePort.
+        const label =
+          isEventRecord(opts) && typeof opts.label === 'string'
+            ? opts.label
+            : undefined
+        const ac = new AbortController()
+        let promise: Promise<unknown> | undefined
+        if (typeof work === 'function') {
+          try {
+            promise = Promise.resolve(
+              (work as (signal: AbortSignal) => unknown)(ac.signal),
+            )
+          } catch (err) {
+            promise = Promise.reject(err)
+          }
+        } else if (
+          work !== null &&
+          (typeof work === 'object' || typeof work === 'function') &&
+          typeof (work as PromiseLike<unknown>).then === 'function'
+        ) {
+          promise = Promise.resolve(work)
+        }
+        if (promise !== undefined) {
+          const tracked = promise
+            .catch(() => undefined)
+            .finally(() => ac.abort())
+          registerSessionWaitUntil(mod.name, tracked)
+        }
+        void hostOp(environmentId, 'session.waitUntil', [
+          ...(label !== undefined ? [{ label }] : [{}]),
+        ]).catch(() => undefined)
+        return undefined
+      },
       compact: (input?: unknown) => {
         const instructions = isEventRecord(input)
           ? input.instructions
@@ -1168,13 +1243,23 @@ export function pluginEngine(
           if (typeof url !== 'string' || url === '') {
             throw new Error(`${mod.name}: $.http.stream takes a URL`)
           }
-          const gen = (await hostOp(environmentId, 'http.stream', [
-            {
-              url,
-              ...(normalizedInit !== undefined ? { init: normalizedInit } : {}),
-            },
-          ])) as AsyncGenerator<{ text: string }, unknown, unknown>
-          return yield* gen
+          const signal =
+            isEventRecord(init) && isAbortSignal(init.signal)
+              ? init.signal
+              : undefined
+          return yield* hostStreamOp<{ text: string }, unknown>(
+            environmentId,
+            'http.stream',
+            [
+              {
+                url,
+                ...(normalizedInit !== undefined
+                  ? { init: normalizedInit }
+                  : {}),
+              },
+            ],
+            signal,
+          )
         })()
       },
     },
@@ -1342,10 +1427,12 @@ export function pluginEngine(
               usage: { ...EMPTY_MODEL_USAGE },
             }
           }
-          const gen = (await hostOp(environmentId, 'model.stream', [
-            normalized,
-          ])) as AsyncGenerator<{ text: string }, unknown, unknown>
-          return yield* gen
+          return yield* hostStreamOp<{ text: string }, unknown>(
+            environmentId,
+            'model.stream',
+            [normalized],
+            signal,
+          )
         })()
       },
       fork: (input: unknown) => hostOp(environmentId, 'model.fork', [input]),
@@ -1449,6 +1536,151 @@ function hostOp(
       ...(cloneableServing !== undefined && { serving: cloneableServing }),
     })
   })
+}
+
+/**
+ * Official 2.1.334 (`ee` in hooks-worker.js, #170, #187): pull streaming host
+ * ops (`http.stream`, `model.stream`, `process.spawn`) chunk-by-chunk via
+ * `op_pull` / `op_close` / `op_abort` so an AsyncGenerator is never cloned
+ * across MessagePort.
+ */
+async function* hostStreamOp<TChunk = unknown, TReturn = unknown>(
+  environmentId: string,
+  op: string,
+  args: unknown[],
+  signal?: AbortSignal,
+): AsyncGenerator<TChunk, TReturn, unknown> {
+  const port = fhState().hostOpPorts.get(environmentId)
+  if (!port) {
+    const firstArg =
+      signal !== undefined && args.length > 0 && isEventRecord(args[0])
+        ? [{ ...args[0], signal }, ...args.slice(1)]
+        : args
+    const gen = (await handleHostOp(
+      op,
+      firstArg,
+      environmentId,
+    )) as AsyncGenerator<TChunk, TReturn, unknown>
+    return yield* gen
+  }
+  const opId = ++fhState().hostOpCounter
+  const activeOrigin = activeHookOriginAls.getStore()
+  const activeFrame = activeOrigin?.at(-1)
+  const registration =
+    activeFrame !== undefined &&
+    typeof activeFrame !== 'string' &&
+    activeFrame.plugin === environmentId
+      ? activeFrame.registration
+      : undefined
+  const activeServing = activeHookServingAls.getStore()
+  const cloneableServing =
+    activeServing !== undefined
+      ? {
+          ...(activeServing.cwd !== undefined && { cwd: activeServing.cwd }),
+          ...(activeServing.turnHeld !== undefined && {
+            turnHeld: activeServing.turnHeld,
+          }),
+          ...(activeServing.listedMedia !== undefined && {
+            listedMedia: [...activeServing.listedMedia],
+          }),
+          ...(activeServing.isPersonInitiated !== undefined && {
+            isPersonInitiated: activeServing.isPersonInitiated,
+          }),
+          ...(typeof activeServing.isDispatching === 'function' && {
+            isDispatchingValue: activeServing.isDispatching(),
+          }),
+        }
+      : undefined
+  const openMeta = {
+    op,
+    args,
+    ...(registration !== undefined && { registration }),
+    ...(activeOrigin !== undefined &&
+      activeOrigin.length > 0 && { hookOrigin: activeOrigin }),
+    ...(cloneableServing !== undefined && { serving: cloneableServing }),
+  }
+  let opened = false
+  let finished = false
+  const pullOnce = (): Promise<{ done: boolean; value: unknown }> => {
+    if (fhState().hostOpPorts.get(environmentId) !== port) {
+      return Promise.reject(
+        new Error(`${op}: the plugin's environment is unloaded`),
+      )
+    }
+    return new Promise<{ done: boolean; value: unknown }>((resolve, reject) => {
+      const onAbort = () => {
+        port.postMessage({
+          type: 'op_abort',
+          opId,
+          reason:
+            signal?.reason instanceof Error
+              ? signal.reason.message
+              : String(signal?.reason ?? `${op} aborted`),
+        })
+      }
+      fhState().pendingHostOps.set(opId, {
+        resolve: val => {
+          signal?.removeEventListener('abort', onAbort)
+          const step = isEventRecord(val)
+            ? { done: val.done === true, value: val.value }
+            : { done: true, value: val }
+          resolve(step)
+        },
+        reject: err => {
+          signal?.removeEventListener('abort', onAbort)
+          reject(err)
+        },
+      })
+      try {
+        port.postMessage({
+          type: 'op_pull',
+          opId,
+          ...(!opened ? { open: openMeta } : {}),
+        })
+        opened = true
+      } catch (err) {
+        fhState().pendingHostOps.delete(opId)
+        signal?.removeEventListener('abort', onAbort)
+        reject(
+          new Error(
+            `${op}: arguments are not plain data: ${
+              err instanceof Error ? err.message : String(err)
+            }`,
+          ),
+        )
+        return
+      }
+      if (signal?.aborted) {
+        onAbort()
+      } else {
+        signal?.addEventListener('abort', onAbort, { once: true })
+      }
+    })
+  }
+  try {
+    while (true) {
+      let step: { done: boolean; value: unknown }
+      try {
+        step = await pullOnce()
+      } catch (err) {
+        finished = true
+        throw err
+      }
+      if (step.done) {
+        finished = true
+        return step.value as TReturn
+      }
+      yield step.value as TChunk
+    }
+  } finally {
+    if (
+      opened &&
+      !finished &&
+      fhState().hostOpPorts.get(environmentId) === port
+    ) {
+      port.postMessage({ type: 'op_close', opId })
+    }
+  }
 }
 
 /** A namespace whose methods record the call, then go through the host port. */
@@ -1562,16 +1794,54 @@ export function finalizeOwnedTable(
   fhState().finalizedEnvironments.add(environmentId)
 }
 
+const openCallStreams = new Map<
+  number,
+  { iter: AsyncIterator<unknown>; ac: AbortController }
+>()
+
 export async function callPluginInterface(
   environmentId: string,
   call: { name: string; method: string },
   args: unknown[] = [],
   callers: unknown[] = [],
   hookOrigin?: readonly HookOriginEntry[],
-  options?: { signal?: AbortSignal; agentId?: string; tool_use_id?: string },
+  options?: {
+    signal?: AbortSignal
+    agentId?: string
+    tool_use_id?: string
+    stream?: number
+    provided?: unknown
+  },
 ): Promise<unknown> {
   if (fhState().workerReplacementPromise !== undefined) {
     await waitForWorkerReplacement('interface.call')
+  }
+  // Official 2.1.334 (#195): streaming noun `async function*` over worker IPC.
+  // Positive `stream` opens/pulls next `{ done, value }`; negative `-stream` closes it.
+  if (typeof options?.stream === 'number') {
+    const streamId = options.stream
+    if (streamId < 0) {
+      const key = Math.abs(streamId)
+      const entry = openCallStreams.get(key)
+      openCallStreams.delete(key)
+      if (entry) {
+        entry.ac.abort(new Error('stream closed'))
+        if (typeof entry.iter.return === 'function') {
+          await Promise.resolve(entry.iter.return(undefined)).catch(
+            () => undefined,
+          )
+        }
+      }
+      return { done: true, value: undefined }
+    }
+    const existing = openCallStreams.get(streamId)
+    if (existing) {
+      const step = await existing.iter.next()
+      if (step.done === true) {
+        openCallStreams.delete(streamId)
+      }
+      return { done: step.done === true, value: step.value }
+    }
   }
   const resolvedOrigin = hookOrigin ?? activeHookOriginAls.getStore()
   const resolvedServing = activeHookServingAls.getStore()
@@ -1584,13 +1854,32 @@ export async function callPluginInterface(
       const table = own?.[call.name]
       const method = table?.[call.method]
       if (typeof method === 'function') {
+        const streamAc =
+          typeof options?.stream === 'number' && options.stream > 0
+            ? new AbortController()
+            : undefined
+        if (streamAc && options?.signal) {
+          if (options.signal.aborted) streamAc.abort(options.signal.reason)
+          else {
+            options.signal.addEventListener(
+              'abort',
+              () => streamAc.abort(options.signal?.reason),
+              { once: true },
+            )
+          }
+        }
         // Official 2.1.333 (#195): streaming noun methods (`async function*`)
         // and second parameter with no default receives `{ signal }`.
         const invokeArgs =
           method.length >= 2 && clonedArgs.length < 2
             ? [
                 clonedArgs[0],
-                { signal: options?.signal ?? new AbortController().signal },
+                {
+                  signal:
+                    streamAc?.signal ??
+                    options?.signal ??
+                    new AbortController().signal,
+                },
               ]
             : clonedArgs
         const out = method(...invokeArgs)
@@ -1599,9 +1888,25 @@ export async function callPluginInterface(
           typeof out === 'object' &&
           Symbol.asyncIterator in (out as object)
         ) {
+          if (typeof options?.stream === 'number' && options.stream > 0) {
+            const iter = (out as AsyncIterable<unknown>)[Symbol.asyncIterator]()
+            openCallStreams.set(options.stream, {
+              iter,
+              ac: streamAc ?? new AbortController(),
+            })
+            const step = await iter.next()
+            if (step.done === true) {
+              openCallStreams.delete(options.stream)
+            }
+            return { done: step.done === true, value: step.value }
+          }
           return out
         }
-        return await out
+        const resolved = await out
+        if (typeof options?.stream === 'number' && options.stream > 0) {
+          return { done: true, value: resolved }
+        }
+        return resolved
       }
       const engine = pluginEngine({ name: environmentId }, environmentId)
       const ns = engine[call.name]
@@ -1616,7 +1921,11 @@ export async function callPluginInterface(
           `$.${call.name} (${environmentId}) has no method ${call.method}`,
         )
       }
-      return await fn(...clonedArgs)
+      const resolved = await fn(...clonedArgs)
+      if (typeof options?.stream === 'number' && options.stream > 0) {
+        return { done: true, value: resolved }
+      }
+      return resolved
     } finally {
       fhState().interfaceCallerStack.pop()
     }

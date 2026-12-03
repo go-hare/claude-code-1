@@ -685,12 +685,9 @@ export function registerPluginCommand(
     }),
     ...(input.immediate !== undefined && { immediate: input.immediate }),
   }
-  // Official 2.1.333 (#171): `$.command.register` returns `{ command, dispose() }`.
+  // Official 2.1.334 (#171): `$.command.register` returns `{ command, dispose() }`.
   const dispose = (): void => {
-    const held = fhState().pluginCommands.get(name)
-    if (held && held.plugin === prefix) {
-      fhState().pluginCommands.delete(name)
-    }
+    disposePluginCommand(prefix, name)
   }
   if (
     owner === prefix &&
@@ -700,6 +697,23 @@ export function registerPluginCommand(
   }
   fhState().pluginCommands.set(name, { plugin: prefix, spec })
   return { command: name, dispose }
+}
+
+/**
+ * Official 2.1.334 (`registration.dispose` kind="command", #171): remove a
+ * registered plugin slash command and invalidate cached command lists.
+ */
+export function disposePluginCommand(plugin: string, name: string): boolean {
+  const held = fhState().pluginCommands.get(name)
+  if (!held || held.plugin !== plugin) {
+    return false
+  }
+  fhState().pluginCommands.delete(name)
+  fhState().hookRegistrationEpoch += 1
+  void import('../../../commands.js')
+    .then(({ clearCommandsCache }) => clearCommandsCache())
+    .catch(() => {})
+  return true
 }
 
 export async function runPluginCommand(

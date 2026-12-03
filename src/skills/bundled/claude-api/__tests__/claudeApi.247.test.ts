@@ -52,8 +52,8 @@ describe('claude-api cost-optimize densable 2.1.247 #4', () => {
       '## Step 0: Establish scope, quality bar, and baseline',
     )
     expect(md).toContain('## Step 1: Profile where the tokens go')
-    expect(md).toContain('GET /v1/organizations/usage_report/messages')
-    expect(md).toContain('GET /v1/organizations/cost_report')
+    expect(md).toContain('GET /v1/organizations/analytics/usage')
+    expect(md).toContain('GET /v1/organizations/analytics/cost')
     expect(md).toContain('## Workload shape -> lever')
     expect(md).toContain('## Step 4: Deliverables')
     expect(md).toContain(

@@ -3,11 +3,12 @@ import radio from '../index.js'
 import { openRadio } from '../radio.js'
 
 describe('/radio (2.1.251 #56)', () => {
-  test('command is local and has no provider or enable gate', () => {
+  test('command is local and gated only by cc-plugin-promos (2.1.334 #334)', () => {
     expect(radio.name).toBe('radio')
     expect(radio.type).toBe('local')
     expect(radio.supportsNonInteractive).toBe(false)
-    expect(radio).not.toHaveProperty('isEnabled')
+    expect(typeof radio.isEnabled).toBe('function')
+    expect(radio.isEnabled?.()).toBe(true)
     expect(radio).not.toHaveProperty('availability')
   })
 

@@ -1110,7 +1110,13 @@ export function repeatVisualOp(
 ): void {
   const { from, to } = getSpanRange(ctx, span, linewise)
   if (from === to && !(linewise && ctx.text.length > 0)) return
-  applyVisualRangeOp(op, from, to, ctx, linewise)
+  applyVisualRangeOp(
+    op,
+    ctx.cursor.snapOutOfPlaceholder(from, 'start'),
+    ctx.cursor.snapOutOfPlaceholder(to, 'end'),
+    ctx,
+    linewise,
+  )
 }
 
 function applyVisualPasteRange(

@@ -561,6 +561,17 @@ function ElicitationFormDialog({
     updateValidationError(fieldName, validation.isValid ? undefined : validation.error);
   }
 
+  function finishFieldResolution(fieldName: string, controller: AbortController) {
+    if (resolveAbortRef.current.get(fieldName) !== controller) return;
+    resolveAbortRef.current.delete(fieldName);
+    setResolvingFields(prev => {
+      if (!prev.has(fieldName)) return prev;
+      const next = new Set(prev);
+      next.delete(fieldName);
+      return next;
+    });
+  }
+
   function resolveFieldAsync(fieldName: string, schema: PrimitiveSchemaDefinition, rawValue: string) {
     // Abort any existing resolution for this field
     abortFieldResolution(fieldName);
@@ -574,7 +585,7 @@ function ElicitationFormDialog({
     void validateElicitationInputAsync(rawValue, schema, effectiveSignal).then(
       result => {
         if (controller.signal.aborted) return;
-        abortFieldResolution(fieldName);
+        finishFieldResolution(fieldName, controller);
 
         if (result.isValid) {
           setField(fieldName, result.value);
@@ -606,7 +617,7 @@ function ElicitationFormDialog({
       },
       () => {
         if (!controller.signal.aborted) {
-          abortFieldResolution(fieldName);
+          finishFieldResolution(fieldName, controller);
         }
       },
     );

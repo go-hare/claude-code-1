@@ -1067,17 +1067,20 @@ export function ManagePlugins({
     // Create a map of scope -> items for proper merging
     const itemsByScope = new Map<string, UnifiedInstalledItem[]>();
 
-    // Add plugins with their child MCPs
+    // Add plugins with their child MCPs (exclude built-ins from the Installed tab
+    // since they are shown in the dedicated Built-in tab, #158).
     for (const { item, originalScope, childMcps } of pluginsWithChildren) {
+      if (originalScope === 'builtin') {
+        continue;
+      }
       const scope = item.scope;
       if (!itemsByScope.has(scope)) {
         itemsByScope.set(scope, []);
       }
       itemsByScope.get(scope)!.push(item);
       // Add child MCPs right after the plugin, indented (use original scope, not 'flagged').
-      // Built-in plugins map to 'user' for display since MCP ConfigScope doesn't include 'builtin'.
       for (const { displayName, client } of childMcps) {
-        const displayScope = originalScope === 'builtin' ? 'user' : originalScope;
+        const displayScope = originalScope;
         if (!itemsByScope.has(displayScope)) {
           itemsByScope.set(displayScope, []);
         }

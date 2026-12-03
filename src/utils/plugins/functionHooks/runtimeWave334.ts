@@ -108,7 +108,10 @@ export type SessionStateSnapshot = {
 export type SessionPromptCacheSnapshot = {
   isWarm: boolean
   expiresAt?: number
+  ttl?: '5m' | '1h'
   lastMissReason?: string
+  lastMissCauses?: string[]
+  recacheTokens?: number
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +265,7 @@ type Wave334Runtime = {
   savedSessionsReader:
     | ((id: string) => Promise<AppendedSessionRow[] | undefined>)
     | null
+  awakeHolds: Set<string>
 }
 
 function createInitialWave334Runtime(): Wave334Runtime {
@@ -290,6 +294,7 @@ function createInitialWave334Runtime(): Wave334Runtime {
     sessionLoadHandler: null,
     sessionAppendRowHandler: null,
     savedSessionsReader: null,
+    awakeHolds: new Set(),
   }
 }
 
@@ -825,4 +830,23 @@ export function resolveAllPaneCloseWaiters(
       })
     }
   }
+}
+
+// --- `$.session.awake` (cc-plugin-keep-awake) ---
+
+export function setSessionAwakeHold(plugin: string, isHeld: boolean): void {
+  const holds = w334State().awakeHolds
+  if (isHeld) {
+    holds.add(plugin)
+  } else {
+    holds.delete(plugin)
+  }
+}
+
+export function hasSessionAwakeHold(): boolean {
+  return w334State().awakeHolds.size > 0
+}
+
+export function getSessionAwakeHolders(): string[] {
+  return [...w334State().awakeHolds]
 }

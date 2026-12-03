@@ -1,6 +1,6 @@
 import { feature } from 'bun:bundle';
 import chalk from 'chalk';
-import { type ReactNode, useContext, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { coerce } from 'semver';
 import {
   AccessibilityContext,
@@ -39,9 +39,12 @@ import {
   formatProgramBadgeSuffix,
   getLogoDisplayData,
   getModelProgramBadge,
+  getSessionModelProgramBadgesVersion,
   hasUnseenReleaseVersion,
+  rehydrateSessionModelProgramBadges,
   sanitizeWelcomeAgentName,
   sanitizeWelcomeCwd,
+  subscribeSessionModelProgramBadges,
   truncatePath,
 } from '../../utils/logoV2Utils.js';
 import { parseUserSpecifiedModel, renderModelSetting } from '../../utils/model/model.js';
@@ -646,9 +649,18 @@ export function CondensedLogo({ oneShotsAllowed = true }: Props = {}): ReactNode
     );
   }
 
-  // Official 2.1.332 #8 (`ut` / `Ye` in `chunk-hgmjaxv3.js`): Cyber Verification
+  // Official 2.1.332 #8 (`ut` / `le` in `chunk-hgmjaxv3.js`): Cyber Verification
   // Program access tier beside the model name when signed in with claude.ai and
-  // the tier applies to this model.
+  // the tier applies to this model. Subscribed via `useSyncExternalStore` so
+  // async `.badges.json` rehydration and bootstrap updates re-render live.
+  useSyncExternalStore(
+    subscribeSessionModelProgramBadges,
+    getSessionModelProgramBadgesVersion,
+    getSessionModelProgramBadgesVersion,
+  );
+  useEffect(() => {
+    void rehydrateSessionModelProgramBadges();
+  }, []);
   const programBadge = getModelProgramBadge(resolvedModel);
   const programBadgeWidth = stringWidth(formatProgramBadgeSuffix(programBadge));
   const programBadgeNode: ReactNode = programBadge ? (

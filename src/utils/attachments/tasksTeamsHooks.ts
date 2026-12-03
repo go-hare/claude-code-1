@@ -176,6 +176,11 @@ export async function getQueuedCommandAttachments(
             : extractTextContent(_.value, '\n')
         prompt = [{ type: 'text' as const, text: textValue }, ...imageBlocks]
       }
+      const hostsOwnTurn =
+        _.mode === 'prompt' &&
+        !_.isMeta &&
+        _.origin === undefined &&
+        isDeepTwilightEnabled()
       return {
         type: 'queued_command' as const,
         prompt,
@@ -186,6 +191,7 @@ export async function getQueuedCommandAttachments(
         commandMode: _.mode,
         origin: _.origin,
         isMeta: _.isMeta,
+        ...(hostsOwnTurn ? { hostsOwnTurn: true } : {}),
         ...(_.taskDelivery !== undefined && { taskDelivery: _.taskDelivery }),
       }
     }),

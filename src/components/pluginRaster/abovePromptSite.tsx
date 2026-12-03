@@ -42,6 +42,8 @@ import { useHasOpenDialogs } from '../../dialog/DialogStoreContext.js';
 import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js';
 import { useNotifications } from '../../context/notifications.js';
 import { useAppState } from '../../state/AppState.js';
+import { dispatchUiKeyEvent, isUiKeyWayOut } from '../../utils/plugins/functionHooks/uiRender.js';
+import { resolvePaneInkKeyName } from './paneSite.js';
 import {
   getPromptInputStoreValue,
   setPromptInputStoreValue,
@@ -752,15 +754,78 @@ export function PluginAbovePromptSite({
     },
     [onHoldsBandChange],
   );
+  const hasUiKeyHook = hasMatchingFunctionHook('ui.key');
   useInput(
     (input, key, event) => {
+      const keyName = resolvePaneInkKeyName(input, key);
+      const defaultAction =
+        keyName === 'tab' && key.shift
+          ? 'abovePrompt:previous'
+          : keyName === 'tab'
+            ? 'abovePrompt:next'
+            : keyName === 'pageup'
+              ? 'pane:pageUp'
+              : keyName === 'pagedown'
+                ? 'pane:pageDown'
+                : keyName === 'up'
+                  ? 'pane:scrollUp'
+                  : keyName === 'down'
+                    ? 'pane:scrollDown'
+                    : undefined;
+      const uiKeyInput = {
+        key: keyName,
+        ctrl: key.ctrl,
+        meta: key.meta,
+        shift: key.shift,
+        component: 'AbovePrompt' as const,
+        requestId: 'above-prompt',
+        ...(defaultAction !== undefined ? { action: defaultAction } : {}),
+      };
+      if (!isUiKeyWayOut(uiKeyInput) && hasMatchingFunctionHook('ui.key', uiKeyInput)) {
+        event.stopImmediatePropagation();
+        void dispatchUiKeyEvent(uiKeyInput)
+          .then(res => {
+            if (res.consumed) return;
+            if (res.action === 'abovePrompt:next') {
+              ring['abovePrompt:next']?.();
+              return;
+            }
+            if (res.action === 'abovePrompt:previous') {
+              ring['abovePrompt:previous']?.();
+              return;
+            }
+            if (res.action === 'abovePrompt:highlightNext') {
+              bandSelect.handlers['abovePrompt:highlightNext']?.();
+              return;
+            }
+            if (res.action === 'abovePrompt:highlightPrevious') {
+              bandSelect.handlers['abovePrompt:highlightPrevious']?.();
+              return;
+            }
+            if (
+              res.action === 'pane:scrollUp' ||
+              res.action === 'pane:scrollDown' ||
+              res.action === 'pane:pageUp' ||
+              res.action === 'pane:pageDown' ||
+              res.action === 'pane:top' ||
+              res.action === 'pane:bottom'
+            ) {
+              abovePromptHandlers[res.action]?.();
+              return;
+            }
+            const hits = resolveHotkeyPresses(input, key, bandHotkeys);
+            for (const hit of hits) firePress(hit.plugin, hit.handle);
+          })
+          .catch(() => {});
+        return;
+      }
       const hits = resolveHotkeyPresses(input, key, bandHotkeys);
       if (hits.length === 0) return;
       for (const hit of hits) firePress(hit.plugin, hit.handle);
       event.stopImmediatePropagation();
     },
     {
-      isActive: ringActive && !inputFocused && !selectFocused && bandHotkeys.size > 0,
+      isActive: ringActive && !inputFocused && !selectFocused && (bandHotkeys.size > 0 || hasUiKeyHook),
       prepend: true,
     },
   );

@@ -111,6 +111,8 @@ import {
 import {
   decoupleSlicedString,
   FileTooLargeError,
+  NAMED_PIPE_WRITER_WAIT_MS,
+  readFifoHandleInRange,
   readFileInRange,
   type ReadFileRangeResult,
 } from 'src/utils/readFileInRange.js'
@@ -2047,13 +2049,14 @@ function sliceTextInRange(
  * without ever re-opening `displayPath` by pathname — closing the macOS /
  * Windows symlink-swap TOCTOU window where `/proc/self/fd` is unavailable.
  */
-async function readFileInRangeFromHandle(
+export async function readFileInRangeFromHandle(
   handle: FileHandle,
   displayPath: string,
   offset = 0,
   maxLines?: number,
   maxBytes?: number,
   signal?: AbortSignal,
+  polledPipe?: { writerWaitMs?: number },
 ): Promise<ReadFileRangeResult> {
   signal?.throwIfAborted()
   const stats = await handle.stat()
@@ -2061,6 +2064,22 @@ async function readFileInRangeFromHandle(
   if (stats.isDirectory()) {
     throw new Error(
       `EISDIR: illegal operation on a directory, read '${displayPath}'`,
+    )
+  }
+
+  // Official 2.1.332 #10 (`glt` / `gba`): when reading from an approval-bound
+  // handle opened non-blockingly on a named pipe (FIFO), run the 20s
+  // `polledPipe` wait/read loop so it neither hangs in `open()` nor returns
+  // premature empty/EAGAIN before a writer connects.
+  if (stats.isFIFO()) {
+    return readFifoHandleInRange(
+      handle,
+      stats.mtimeMs,
+      offset,
+      maxLines,
+      maxBytes,
+      signal,
+      { writerWaitMs: polledPipe?.writerWaitMs ?? NAMED_PIPE_WRITER_WAIT_MS },
     )
   }
 

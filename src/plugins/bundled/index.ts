@@ -24,6 +24,14 @@ import {
   EXAMPLE_PROMPTS_PLUGIN_NAME,
   registerExamplePromptsBuiltinPlugin,
 } from './examplePrompts.js'
+import {
+  HIPAA_DEFAULT_PLUGIN_NAME,
+  registerHipaaDefaultBuiltinPlugin,
+} from './hipaaDefault.js'
+import {
+  KEEP_AWAKE_PLUGIN_NAME,
+  registerKeepAwakeBuiltinPlugin,
+} from './keepAwake.js'
 import { MERMAID_PLUGIN_NAME, registerMermaidBuiltinPlugin } from './mermaid.js'
 import {
   MODS_GUIDE_PLUGIN_NAME,
@@ -90,6 +98,9 @@ export function initBuiltinPlugins(): void {
   registerBuiltinPluginModule(PRIVACY_PLUGIN_NAME, () => ({
     registerPlugin: registerPrivacyBuiltinPlugin,
   }))
+  registerBuiltinPluginModule(HIPAA_DEFAULT_PLUGIN_NAME, () => ({
+    registerPlugin: registerHipaaDefaultBuiltinPlugin,
+  }))
   registerWeixinBuiltinPlugin()
   if (process.env.CLAUDE_CODE_ENTRYPOINT === 'local-agent') return
   registerBuiltinPluginModule(PLUGIN_AUTHORING_PLUGIN_NAME, () => ({
@@ -125,6 +136,9 @@ export function initBuiltinPlugins(): void {
     }))
     registerBuiltinPluginModule(EXAMPLE_PROMPTS_PLUGIN_NAME, () => ({
       registerPlugin: registerExamplePromptsBuiltinPlugin,
+    }))
+    registerBuiltinPluginModule(KEEP_AWAKE_PLUGIN_NAME, () => ({
+      registerPlugin: registerKeepAwakeBuiltinPlugin,
     }))
   }
   if (offerRemoteOff || isVerbsPluginAvailable()) {

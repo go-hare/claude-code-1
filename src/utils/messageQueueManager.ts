@@ -2808,6 +2808,7 @@ export function enqueueReplEvalPollEvent(opts: {
   evalId: number
   content: string
   isError?: boolean
+  status?: 'error' | 'lost'
   ms?: number
   agentId?: string
   toolUseId?: string
@@ -2821,20 +2822,26 @@ export function enqueueReplEvalPollEvent(opts: {
   if (opts.ms !== undefined) {
     attrs.ms = String(Math.max(0, Math.round(opts.ms)))
   }
-  if (opts.isError) {
+  if (opts.status !== undefined) {
+    attrs.status = opts.status
+  } else if (opts.isError) {
     attrs.status = 'error'
   }
   const rawEnvelope = buildPollEventEnvelope({
     kind: POLL_EVENT_KIND_REPL_EVAL,
     at: new Date().toISOString(),
-    content: '',
+    content: opts.status === 'lost' ? opts.content : '',
     attributes: attrs,
-    children: [
-      {
-        tag: opts.isError ? 'error' : 'result',
-        text: opts.content,
-      },
-    ],
+    ...(opts.status === 'lost'
+      ? {}
+      : {
+          children: [
+            {
+              tag: opts.isError ? 'error' : 'result',
+              text: opts.content,
+            },
+          ],
+        }),
   })
   const nonce = mintPollEventNonce()
   const envelope = stampPollEventNonce(rawEnvelope, nonce, 'element')

@@ -312,7 +312,7 @@ describe('Wave 334 Mods UI, Perf & Hooks (#74, #119, #249, #296, #297, #299, #30
       'utf8',
     )
     expect(paneSiteSrc).toContain(
-      "import { dispatchUiKeyEvent } from '../../utils/plugins/functionHooks/uiRender.js'",
+      "import { dispatchUiKeyEvent, isUiKeyWayOut } from '../../utils/plugins/functionHooks/uiRender.js'",
     )
     expect(paneSiteSrc).toContain(
       "hasMatchingFunctionHook('ui.key', uiKeyInput)",

@@ -108,7 +108,12 @@ export type ReplBridgeHandle = {
   writeMessages(messages: Message[]): void
   writeSdkMessages(messages: SDKMessage[]): void
   markTranscriptReset?(): void
-  sendControlRequest(request: SDKControlRequest): void
+  /**
+   * Forward a control_request (e.g. can_use_tool) from the SDK/local CLI to
+   * remote clients. Returns true if forwarded, false if kept local-only or
+   * transport is unavailable (Official 2.1.334 #20).
+   */
+  sendControlRequest(request: SDKControlRequest): boolean
   sendControlResponse(response: SDKControlResponse): void
   sendControlCancelRequest(requestId: string): void
   sendResult(): void
@@ -2069,12 +2074,12 @@ export async function initBridgeCore(
       })) as TransportMessage[]
       void transport.writeBatch(events as StdoutMessage[])
     },
-    sendControlRequest(request: SDKControlRequest) {
+    sendControlRequest(request: SDKControlRequest): boolean {
       if (!transport) {
         logForDebugging(
           '[bridge:repl] Transport not configured, skipping control_request',
         )
-        return
+        return false
       }
       const event: TransportMessage = {
         ...request,
@@ -2084,6 +2089,7 @@ export async function initBridgeCore(
       logForDebugging(
         `[bridge:repl] Sent control_request request_id=${request.request_id}`,
       )
+      return true
     },
     sendControlResponse(response: SDKControlResponse) {
       if (!transport) {

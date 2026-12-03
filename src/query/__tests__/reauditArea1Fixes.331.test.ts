@@ -1320,7 +1320,8 @@ upstreams:
     expect(cleanWire).toContain('\r\n0\r\n\r\n')
   })
 
-  test('OTLP /v1/traces mid-stream upstream error also aborts without fake EOF while normal streams complete cleanly', async () => {
+  test('OTLP /v1/traces single-string forward_to fans out asynchronously without blocking client on upstream failure (2.1.334 #445)', async () => {
+    const seenUrls: string[] = []
     let mode: 'fail' | 'ok' = 'fail'
     const gw = await startGatewayServer(
       parseGatewayConfig(`
@@ -1331,43 +1332,23 @@ telemetry:
   forward_to: http://127.0.0.1:9998
 `),
       {
-        fetchImpl: async () => {
+        fetchImpl: async url => {
+          seenUrls.push(String(url))
           if (mode === 'ok') {
             return new Response('otlp-ok', { status: 200 })
           }
-          let pulls = 0
-          const stream = new ReadableStream<Uint8Array>({
-            async pull(controller) {
-              pulls += 1
-              if (pulls === 1) {
-                controller.enqueue(new TextEncoder().encode('otlp-partial'))
-              } else {
-                await tick(15)
-                controller.error(new Error('otlp upstream timeout'))
-              }
-            },
-          })
-          return new Response(stream, {
-            status: 200,
-            headers: { 'content-type': 'text/plain' },
-          })
+          throw new Error('otlp upstream timeout')
         },
       },
     )
     gatewayCloseHandles.push(gw.close)
 
-    let otlpRejected = false
-    try {
-      const res = await fetch(`${gw.url}/v1/traces`, {
-        method: 'POST',
-        body: '{}',
-      })
-      expect(res.status).toBe(200)
-      await res.text()
-    } catch {
-      otlpRejected = true
-    }
-    expect(otlpRejected).toBe(true)
+    const failRes = await fetch(`${gw.url}/v1/traces`, {
+      method: 'POST',
+      body: '{}',
+    })
+    expect(failRes.status).toBe(200)
+    expect(await failRes.json()).toEqual({})
 
     mode = 'ok'
     const okRes = await fetch(`${gw.url}/v1/traces`, {
@@ -1375,7 +1356,15 @@ telemetry:
       body: '{}',
     })
     expect(okRes.status).toBe(200)
-    expect(await okRes.text()).toBe('otlp-ok')
+    expect(await okRes.json()).toEqual({})
+
+    for (let i = 0; i < 20 && seenUrls.length < 2; i++) {
+      await tick(10)
+    }
+    expect(seenUrls).toEqual([
+      'http://127.0.0.1:9998/v1/traces',
+      'http://127.0.0.1:9998/v1/traces',
+    ])
   })
 })
 

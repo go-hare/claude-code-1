@@ -90,6 +90,9 @@ export function isResponsiveModePluginAvailable(): boolean {
 export function registerResponsiveModeBuiltinPlugin(): void {
   registerBuiltinPlugin({
     name: RESPONSIVE_MODE_PLUGIN_NAME,
+    displayName: 'Responsive mode',
+    summary: 'A short reply before Claude works',
+    category: 'model-input',
     description: RESPONSIVE_MODE_PLUGIN_DESCRIPTION,
     defaultEnabled: false,
     isAvailable: isResponsiveModePluginAvailable,

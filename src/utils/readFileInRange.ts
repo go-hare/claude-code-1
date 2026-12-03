@@ -132,11 +132,7 @@ export function createPolledPipeReadable(
               ? (err as { code?: unknown }).code
               : undefined
           if (!stream.destroyed && code === 'EAGAIN') {
-            if (timedOut && !sawWriter) {
-              stream.destroy(new NamedPipeTimeoutError())
-              return
-            }
-            sawWriter = sawWriter || false
+            sawWriter = true
             const delayMs = ++eagainCount > 30_000 ? 50 : 1
             pollTimer = setTimeout(() => {
               if (!stream.destroyed) stream._read(0)
@@ -219,6 +215,41 @@ export class FileTooLargeError extends Error {
 // ---------------------------------------------------------------------------
 // Public entry point
 // ---------------------------------------------------------------------------
+
+/**
+ * Official 2.1.332 #10 (`glt` -> `Y` -> `gba`): read lines `[offset, offset + maxLines)`
+ * from an already-open FIFO `FileHandle` (opened with `O_NONBLOCK`) using the
+ * 20-second `createPolledPipeReadable` wait/read loop. Caller retains handle
+ * ownership (`closeHandleOnClose: false`).
+ */
+export async function readFifoHandleInRange(
+  handle: FileHandle,
+  mtimeMs: number,
+  offset = 0,
+  maxLines?: number,
+  maxBytes?: number,
+  signal?: AbortSignal,
+  opts?: {
+    writerWaitMs?: number
+    truncateOnByteLimit?: boolean
+  },
+): Promise<ReadFileRangeResult> {
+  const pipeStream = createPolledPipeReadable(handle, {
+    writerWaitMs: opts?.writerWaitMs ?? NAMED_PIPE_WRITER_WAIT_MS,
+    signal,
+    closeHandleOnClose: false,
+  })
+  pipeStream.setEncoding('utf8')
+  return readFileInRangeFromStream(
+    pipeStream,
+    mtimeMs,
+    offset,
+    maxLines,
+    maxBytes,
+    opts?.truncateOnByteLimit ?? false,
+    0,
+  )
+}
 
 export async function readFileInRange(
   filePath: string,

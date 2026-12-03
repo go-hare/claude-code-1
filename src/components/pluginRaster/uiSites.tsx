@@ -1157,9 +1157,25 @@ export function PluginPlaceholderSite({
 }
 
 /**
- * Official 2.1.333 (#166): drawing for named rows appended via
- * `$.session.append({ name, data, content? })` — terminal raises `ui.render`
- * at the row's `name` and shows one dim line of its text where no mod draws it.
+ * Official 2.1.334 (`NJe` / `D8` / `nde`, #166): split a named row identifier
+ * like `"notes.recap"` into `{ plugin: "notes", component: "recap" }`.
+ */
+export function splitNamedRowIdentifier(name: string): {
+  plugin?: string;
+  component: string;
+} {
+  const m = /^(.+)\.([a-z][A-Za-z0-9]{0,63})$/.exec(name);
+  if (m && m[1] !== '*' && !(m[1]! in Object.prototype) && !(m[2]! in Object.prototype)) {
+    return { plugin: m[1], component: m[2]! };
+  }
+  return { component: name };
+}
+
+/**
+ * Official 2.1.334 (#166, #167): drawing for named rows appended via
+ * `$.session.append({ message: { type, content, name, data } })` — terminal
+ * raises `ui.render` with `{ plugin, component, requestId: 'row:' + uuid }`
+ * and shows one dim line of its text where no mod draws it.
  */
 export function PluginNamedRowSite({
   row,
@@ -1168,38 +1184,39 @@ export function PluginNamedRowSite({
 }): ReactNode {
   const { columns, rows } = useTerminalSize();
   const isFullscreen = isFullscreenEnvEnabled();
+  const { plugin: rowPlugin, component: rowComponent } = useMemo(() => splitNamedRowIdentifier(row.name), [row.name]);
+  const requestId = `row:${row.uuid}`;
   const props = useMemo(
     () => ({
-      name: row.name,
       text: row.text,
       ...(row.data !== undefined ? { data: row.data } : {}),
     }),
-    [row.name, row.text, row.data],
+    [row.text, row.data],
   );
   const hasHook = hasMatchingFunctionHook('ui.render', {
     surface: 'terminal',
-    component: row.name,
+    ...(rowPlugin !== undefined ? { plugin: rowPlugin } : {}),
+    component: rowComponent,
     props,
   });
   const renderInput = useMemo(
     () => ({
       surface: 'terminal',
-      component: row.name,
-      requestId: `named-row:${row.uuid}`,
+      ...(rowPlugin !== undefined ? { plugin: rowPlugin } : {}),
+      component: rowComponent,
+      requestId,
       viewport: { columns, rows, isFullscreen },
       props,
     }),
-    [row.name, row.uuid, columns, rows, isFullscreen, props],
+    [rowPlugin, rowComponent, requestId, columns, rows, isFullscreen, props],
   );
   const { drawn } = useRenderDrawing(
     hasHook ? renderInput : null,
-    `named-row\0${row.uuid}\0${row.name}\0${row.text}\0${String(columns)}`,
+    `row\0${row.uuid}\0${row.name}\0${row.text}\0${String(columns)}`,
   );
   if (hasHook && hasPluginDrawing(drawn)) {
-    const owner = extractDrawnPlugin(drawn, row.name, `named-row:${row.uuid}`) ?? (getLastUiRenderPlugin() || '');
-    return (
-      <DrawingNode node={drawn} plugin={owner} requestId={`named-row:${row.uuid}`} index={0} component={row.name} />
-    );
+    const owner = extractDrawnPlugin(drawn, rowComponent, requestId) ?? rowPlugin ?? (getLastUiRenderPlugin() || '');
+    return <DrawingNode node={drawn} plugin={owner} requestId={requestId} index={0} component={rowComponent} />;
   }
   const singleLine = row.text.replace(/[\r\n]+/g, ' ').trim();
   if (singleLine === '') return null;

@@ -102,13 +102,7 @@ export function IdeDisableAutoConnectDialog({ onComplete }: IdeDisableAutoConnec
       onCancel={handleCancel}
       color="ide"
     >
-      <ConfirmSelect
-        hideIndexes
-        cancelFirst
-        focus="cancel"
-        onConfirm={() => handleSelect('yes')}
-        onCancel={handleCancel}
-      />
+      <ConfirmSelect risky cancelFirst onConfirm={() => handleSelect('yes')} onCancel={handleCancel} />
     </Dialog>
   );
 }

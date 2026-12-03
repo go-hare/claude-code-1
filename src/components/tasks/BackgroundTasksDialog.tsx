@@ -295,6 +295,7 @@ const killWorkflowTask = workflowTaskModule?.killWorkflowTask ?? null;
 const skipWorkflowAgent = workflowTaskModule?.skipWorkflowAgent ?? null;
 const retryWorkflowAgent = workflowTaskModule?.retryWorkflowAgent ?? null;
 const pauseWorkflowTask = workflowTaskModule?.pauseWorkflowTask ?? null;
+const enqueueWorkflowResumePrompt = workflowTaskModule?.enqueueWorkflowResumePrompt ?? null;
 const WorkflowDetailDialog = feature('WORKFLOW_SCRIPTS')
   ? (require('./WorkflowDetailDialog.js') as typeof import('./WorkflowDetailDialog.js')).WorkflowDetailDialog
   : null;
@@ -1280,6 +1281,13 @@ export function BackgroundTasksDialog({
                 pauseWorkflowTask(task.id, registry);
               }
             : undefined;
+        const onResume =
+          task.status === 'paused' && enqueueWorkflowResumePrompt
+            ? (resumePrompt: string) => {
+                enqueueWorkflowResumePrompt(messageQueue, resumePrompt);
+                onDone('Workflow resume queued', { display: 'system' });
+              }
+            : undefined;
         return (
           <WorkflowDetailDialog
             key={`workflow-${task.id}`}
@@ -1290,6 +1298,7 @@ export function BackgroundTasksDialog({
             onSkipAgent={onSkip}
             onRetryAgent={onRetry}
             onPause={onPause}
+            onResume={onResume}
             promptVisibleBelow={promptVisibleBelow}
           />
         );

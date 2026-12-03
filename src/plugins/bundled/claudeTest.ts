@@ -941,6 +941,9 @@ export function registerClaudeTestBuiltinPlugin(): void {
   helperState.reportRuns = reportClaudeTestRuns
   registerBuiltinPlugin({
     name: CLAUDE_TEST_PLUGIN_NAME,
+    displayName: 'Claude Test',
+    summary: 'Runs browser specs against your dev server',
+    category: 'skills-and-agents',
     description: CLAUDE_TEST_PLUGIN_DESCRIPTION,
     version: CLAUDE_TEST_PLUGIN_VERSION,
     isAvailable: isClaudeTestPluginAvailable,

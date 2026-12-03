@@ -23,7 +23,9 @@ describe('densable 2.1.289 tot Ne bottom chrome', () => {
     expect(src).toContain(
       'Math.max(1, terminalRows - FULLSCREEN_BOTTOM_CHROME_ROWS)',
     )
-    expect(src).toContain('maxHeight={bottomMaxHeight}')
+    expect(src).toContain(
+      'maxHeight={isInlineFull ? rawTerminalRows : bottomMaxHeight}',
+    )
     expect(src).toContain('maxHeight={promptMaxHeight}')
     expect(src).not.toContain(
       'maxHeight={abovePrompt != null ? promptMaxHeight : bottomMaxHeight}',

@@ -37,7 +37,7 @@ import {
   unregisterPluginScrollSite,
   updatePluginScrollSite,
 } from '../../utils/plugins/functionHooksModules.js';
-import { dispatchUiKeyEvent } from '../../utils/plugins/functionHooks/uiRender.js';
+import { dispatchUiKeyEvent, isUiKeyWayOut } from '../../utils/plugins/functionHooks/uiRender.js';
 import { useIsOverlayActive, useRegisterOverlay } from '../../context/overlayContext.js';
 import { useHasOpenDialogs } from '../../dialog/DialogStoreContext.js';
 import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js';
@@ -745,7 +745,7 @@ function PluginPaneSiteBody({
         plugin: pane.plugin,
         ...(defaultAction !== undefined ? { action: defaultAction } : {}),
       };
-      if (hasMatchingFunctionHook('ui.key', uiKeyInput)) {
+      if (!isUiKeyWayOut(uiKeyInput) && hasMatchingFunctionHook('ui.key', uiKeyInput)) {
         event.stopImmediatePropagation();
         void dispatchUiKeyEvent(uiKeyInput)
           .then(res => {

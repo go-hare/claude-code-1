@@ -2777,7 +2777,9 @@ async function streamCompactSummary({
             shareSetResponseLength: true,
           },
         })
-        const assistantMsg = getLastAssistantMessage(result.messages)
+        const assistantMsg =
+          extractCompactSummaryMessage(result.messages) ??
+          getLastAssistantMessage(result.messages)
         const assistantText = assistantMsg
           ? getAssistantMessageText(assistantMsg)
           : null
@@ -3047,12 +3049,111 @@ async function streamCompactSummary({
  * @param preservedMessages Messages kept post-compact; Read results here are skipped
  * @returns Array of attachment messages for the most recently accessed files that fit within token budget
  */
+/**
+ * Official 2.1.334 `qmo` (`chunk-s9erqytd.js @7356`): follow-up retry prompt
+ * issued when a cache-shared compact response hits the output token limit.
+ */
+export const COMPACT_SUMMARY_OUTPUT_LIMIT_RETRY_PROMPT =
+  "Output token limit hit again, so this summary is too long to finish. Give the whole summary again from the start in one <summary> block of at most about 2,000 words. Think only briefly and leave out the <analysis> block. Keep every section, above all the user's requests and who each came from, pending tasks, current work and next step. Keep security-relevant instructions and limits verbatim, and what any additional instructions ask to keep. Cut other code, quotes and detail."
+
+/**
+ * Official 2.1.334 `pG` (`chunk-gqvfk89r.js @491791`): returns true when the
+ * continuation messages after `qmo` only emit a closing `</summary>` without
+ * opening a new `<summary>` block (meaning the summary started earlier).
+ */
+export function isSplitClosingSummaryContinuation(
+  messages: readonly Message[],
+): boolean {
+  let joined = ''
+  for (const msg of messages) {
+    if (msg.type !== 'assistant' || msg.isApiErrorMessage) continue
+    const content = msg.message?.content
+    if (!Array.isArray(content)) continue
+    for (const block of content) {
+      if (block.type === 'text') {
+        joined += block.text
+      }
+    }
+  }
+  return joined.includes('</summary>') && !joined.includes('<summary>')
+}
+
+/**
+ * Official 2.1.334 `Cto` (`chunk-gqvfk89r.js @491791`): extract the best
+ * non-error assistant summary message from cache-shared compact fork messages,
+ * slicing past a `qmo` output-limit retry unless the tail is a split closing
+ * continuation (`pG`), and preferring the last assistant message containing
+ * `<summary>`.
+ */
+export function extractCompactSummaryMessage(
+  messages: readonly Message[],
+): AssistantMessage | undefined {
+  let candidateMessages = messages
+  let retryIdx = -1
+  for (let i = candidateMessages.length - 1; i >= 0; i--) {
+    const m = candidateMessages[i]
+    if (
+      m?.type === 'user' &&
+      m.message?.content === COMPACT_SUMMARY_OUTPUT_LIMIT_RETRY_PROMPT
+    ) {
+      retryIdx = i
+      break
+    }
+  }
+  if (
+    retryIdx !== -1 &&
+    !isSplitClosingSummaryContinuation(candidateMessages.slice(retryIdx + 1))
+  ) {
+    candidateMessages = candidateMessages.slice(retryIdx + 1)
+  }
+  const getTextBlocks = (
+    m: Message,
+  ): Array<{ type: 'text'; text: string }> | null => {
+    if (m.type !== 'assistant' || m.isApiErrorMessage) return null
+    const content = m.message?.content
+    if (!Array.isArray(content)) return null
+    const texts = content.filter(
+      (block): block is { type: 'text'; text: string } => block.type === 'text',
+    )
+    return texts.length > 0 ? texts : null
+  }
+
+  for (let i = candidateMessages.length - 1; i >= 0; i--) {
+    const m = candidateMessages[i]!
+    const texts = getTextBlocks(m)
+    if (
+      texts !== null &&
+      texts.some(block => block.text.includes('<summary>'))
+    ) {
+      return m as AssistantMessage
+    }
+  }
+  for (let i = candidateMessages.length - 1; i >= 0; i--) {
+    const m = candidateMessages[i]!
+    if (getTextBlocks(m) !== null) {
+      return m as AssistantMessage
+    }
+  }
+  return undefined
+}
+
 export async function createPostCompactFileAttachments(
-  readFileState: Record<string, { content: string; timestamp: number }>,
+  readFileState: Record<
+    string,
+    { content: string; timestamp: number; isPartialView?: boolean }
+  >,
   toolUseContext: ToolUseContext,
   maxFiles: number,
   preservedMessages: Message[] = [],
 ): Promise<AttachmentMessage[]> {
+  // Official 2.1.334 #473 (`ubs` in `chunk-gd6s5pqh.js @2592621`): mark
+  // pre-compaction partial views as namedByCompaction so post-compact writes
+  // still check compare-only baselines against outside edits.
+  for (const [filename, state] of Object.entries(readFileState)) {
+    if (state.isPartialView === true) {
+      toolUseContext.readFileState.markNamedByCompaction?.(filename)
+    }
+  }
   const preservedReadPaths = collectReadToolFilePaths(preservedMessages)
   const recentFiles = Object.entries(readFileState)
     .map(([filename, state]) => ({ filename, ...state }))
@@ -3110,6 +3211,9 @@ export async function createPostCompactFileAttachments(
       usedTokens += attachmentTokens
       if (entry.stagedState !== undefined) {
         toolUseContext.readFileState.set(entry.filename, entry.stagedState)
+      }
+      if (entry.message.attachment.type === 'compact_file_reference') {
+        toolUseContext.readFileState.markNamedByCompaction?.(entry.filename)
       }
       kept.push(entry.message)
     }

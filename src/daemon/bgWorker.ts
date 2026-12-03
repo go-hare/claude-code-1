@@ -67,6 +67,7 @@ import {
   type BgJobState,
   readBgJobState,
   writeBgJobState,
+  patchBgJobStateLocked,
   withOwnJobStateLock,
   getJobDirPath,
   isTerminalState,
@@ -1049,14 +1050,14 @@ export function createExecTracker(jobDir: string): ExecTracker {
     const hash = `${state}|${tempo}|${detail}`
     if (hash === lastHash) return
     lastHash = hash
-    const current = readBgJobState(jobDir.split('/').pop()!)
-    if (!current || disposed) return
-    writeBgJobState(jobDir.split('/').pop()!, {
-      ...current,
-      state: state as BgJobState['state'],
-      tempo: tempo as BgJobState['tempo'],
-      detail,
-      updatedAt: new Date().toISOString(),
+    const short = jobDir.split('/').pop()!
+    void patchBgJobStateLocked(short, () => {
+      if (disposed) return null
+      return {
+        state: state as BgJobState['state'],
+        tempo: tempo as BgJobState['tempo'],
+        detail,
+      }
     })
   }
 

@@ -71,9 +71,8 @@ export function BypassPermissionsModeDialog({ onAccept }: Props): React.ReactNod
       </Box>
 
       <ConfirmSelect
-        hideIndexes
+        risky
         cancelFirst
-        focus="cancel"
         confirmLabel="Yes, I accept"
         cancelLabel="No, exit"
         onConfirm={() => onChange('accept')}

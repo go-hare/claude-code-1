@@ -253,6 +253,91 @@ export function isNoOpCodeModeEdit(input: Record<string, unknown>): boolean {
 }
 
 /**
+ * Official 2.1.334 (`file.prelude.js-gnfp6qns.txt`): detect when a string
+ * starts with a trailing UTF-16 low surrogate (0xDC00-0xDFFF) or ends with a
+ * leading UTF-16 high surrogate (0xD800-0xDBFF).
+ */
+export function halfAtStart(text: string): 0 | 1 {
+  return text.length > 0 && (text.charCodeAt(0) & 0xfc00) === 0xdc00 ? 1 : 0
+}
+
+export function halfAtEnd(text: string): 0 | 1 {
+  return text.length > 0 &&
+    (text.charCodeAt(text.length - 1) & 0xfc00) === 0xd800
+    ? 1
+    : 0
+}
+
+function countLiteralOccurrences(haystack: string, needle: string): number {
+  if (needle.length === 0) return 0
+  let n = 0
+  let i = 0
+  while ((i = haystack.indexOf(needle, i)) >= 0) {
+    n++
+    i += needle.length
+  }
+  return n
+}
+
+/**
+ * Official 2.1.334 (`file.prelude.js-gnfp6qns.txt`): expand an edit's old/new
+ * strings across UTF-16 surrogate-pair boundaries when `old_string` starts or
+ * ends mid-codepoint, refusing if expanding changes the match count so an edit
+ * can never split or corrupt half of a surrogate pair.
+ */
+export function expandCodeModeEditSurrogateBoundaries(
+  fileContent: string,
+  oldString: string,
+  newString: string,
+  options?: { replaceAll?: boolean; editIndex?: number },
+):
+  | { ok: true; oldString: string; newString: string }
+  | { ok: false; error: string } {
+  const lead = halfAtStart(oldString)
+  const trail = halfAtEnd(oldString)
+  if (lead + trail === 0) {
+    return { ok: true, oldString, newString }
+  }
+  const matches = countLiteralOccurrences(fileContent, oldString)
+  if (matches === 0) {
+    return { ok: true, oldString, newString }
+  }
+  if (matches > 1 && options?.replaceAll !== true) {
+    return { ok: true, oldString, newString }
+  }
+  const at = fileContent.indexOf(oldString)
+  const before = fileContent.slice(at - lead, at)
+  const after = fileContent.slice(
+    at + oldString.length,
+    at + oldString.length + trail,
+  )
+  const expandedOld = before + oldString + after
+  const expandedNew = before + newString + after
+  if (countLiteralOccurrences(fileContent, expandedOld) !== matches) {
+    const label =
+      options?.editIndex !== undefined ? `edit ${options.editIndex + 1}: ` : ''
+    return {
+      ok: false,
+      error: `${label}the old text starts or ends in half of a character; the file is untouched`,
+    }
+  }
+  return { ok: true, oldString: expandedOld, newString: expandedNew }
+}
+
+/**
+ * Official 2.1.334 (`file.prelude.js-gnfp6qns.txt`): classify positional
+ * `edit(path, a, b, c)` calls — batch mode ONLY when `Array.isArray(a) &&
+ * typeof b !== 'string'` so passing an array as `old` alongside a string `next`
+ * reports a type error instead of silently entering batch mode.
+ */
+export function isCodeModeBatchEditArgs(
+  a: unknown,
+  b: unknown,
+): a is unknown[] {
+  return Array.isArray(a) && typeof b !== 'string'
+}
+
+/**
  * Official 2.1.325 #2314: expand leading `~` / `~/` / `~\` against `homedir()`
  * and resolve relative paths against the live working directory (`getCwd()`,
  * which follows `EnterWorktree` / `ExitWorktree`), preventing `~` paths from
