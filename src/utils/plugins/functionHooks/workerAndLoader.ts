@@ -69,9 +69,13 @@ import {
 } from './hookChain.js'
 import { handleHostOp } from './hostOp.js'
 import { notifyPanesListeners } from './panes.js'
-import { resolveAllPaneCloseWaiters } from './runtimeWave334.js'
+import {
+  resolveAllPaneCloseWaiters,
+  setSessionAwakeHold,
+} from './runtimeWave334.js'
 import {
   claudeCodeModule,
+  closeCallStreamsForEnvironment,
   createClaudeCodeExports,
   getSuppressedInterfaceMeta,
 } from './pluginEngine.js'
@@ -364,11 +368,16 @@ export class FunctionHooksWorkerClient
     { resolve: (reply: WorkerReply) => void; reject: (err: Error) => void }
   >()
   private readonly ports = new Map<string, MessagePort>()
-  private readonly pendingHostAborts = new Map<string, AbortController>()
+  private readonly pendingHostAborts = new Map<
+    string,
+    { ac: AbortController; environmentId: string }
+  >()
   private readonly openHostStreams = new Map<
     string,
     { iter: AsyncIterator<unknown>; ac: AbortController }
   >()
+  private readonly openingHostStreamAborts = new Map<string, AbortController>()
+  private readonly closingHostStreams = new Set<string>()
   private readonly ownerSessionRef: WeakRef<Session> | undefined
   private unregisterCleanup: (() => void) | undefined
   private callCounter = 0
@@ -726,16 +735,25 @@ export class FunctionHooksWorkerClient
     }
     this.inFlight.clear()
     this.overruns.clear()
+    const deadPlugins = [...this.names.keys()]
     this.names.clear()
+    for (const pluginName of deadPlugins) {
+      setSessionAwakeHold(pluginName, false)
+    }
     this.rejectAll(this.pendingCalls, reason)
     this.rejectAll(this.pendingPresses, reason)
     this.rejectAll(this.pendingBuilds, reason)
     this.rejectAll(this.pendingResolves, reason)
     this.rejectAll(this.loads, reason)
-    for (const ac of this.pendingHostAborts.values()) {
-      ac.abort(new Error(reason))
+    for (const entry of this.pendingHostAborts.values()) {
+      entry.ac.abort(new Error(reason))
     }
     this.pendingHostAborts.clear()
+    for (const ac of this.openingHostStreamAborts.values()) {
+      ac.abort(new Error(reason))
+    }
+    this.openingHostStreamAborts.clear()
+    this.closingHostStreams.clear()
     for (const [streamKey, entry] of this.openHostStreams) {
       this.openHostStreams.delete(streamKey)
       entry.ac.abort(new Error(reason))
@@ -780,15 +798,21 @@ export class FunctionHooksWorkerClient
           const abortId =
             typeof message.abortId === 'string' ? message.abortId : undefined
           if (abortId) {
-            const ac = this.pendingHostAborts.get(abortId)
+            const abortEntry = this.pendingHostAborts.get(abortId)
             this.pendingHostAborts.delete(abortId)
-            ac?.abort(new Error(String(message.reason ?? 'op aborted')))
+            abortEntry?.ac.abort(
+              new Error(String(message.reason ?? 'op aborted')),
+            )
           }
           if (typeof message.opId === 'number') {
             const streamKey = `${plugin.name}:${message.opId}`
             const entry = this.openHostStreams.get(streamKey)
             if (entry) {
               entry.ac.abort(new Error(String(message.reason ?? 'op aborted')))
+            }
+            const openingAc = this.openingHostStreamAborts.get(streamKey)
+            if (openingAc) {
+              openingAc.abort(new Error(String(message.reason ?? 'op aborted')))
             }
           }
           return
@@ -805,6 +829,11 @@ export class FunctionHooksWorkerClient
                   () => {},
                 )
               }
+            } else if (this.openingHostStreamAborts.has(streamKey)) {
+              this.closingHostStreams.add(streamKey)
+              this.openingHostStreamAborts
+                .get(streamKey)
+                ?.abort(new Error('stream closed'))
             }
           }
           return
@@ -874,14 +903,25 @@ export class FunctionHooksWorkerClient
                 forwardedServing !== undefined
                   ? activeHookServingAls.run(forwardedServing, openOp)
                   : openOp()
-              const opened = await (forwardedOrigin !== undefined
-                ? activeHookOriginAls.run(forwardedOrigin, openWithServing)
-                : openWithServing())
+              this.openingHostStreamAborts.set(streamKey, ac)
+              let opened: unknown
+              try {
+                opened = await (forwardedOrigin !== undefined
+                  ? activeHookOriginAls.run(forwardedOrigin, openWithServing)
+                  : openWithServing())
+              } finally {
+                this.openingHostStreamAborts.delete(streamKey)
+              }
+              const closedDuringOpen =
+                this.closingHostStreams.delete(streamKey) ||
+                this.died !== undefined ||
+                !this.names.has(plugin.name)
               if (
                 opened === null ||
                 typeof opened !== 'object' ||
                 !(Symbol.asyncIterator in (opened as object))
               ) {
+                if (closedDuringOpen) return
                 channel.port1.postMessage({
                   type: 'op_result',
                   opId,
@@ -889,12 +929,17 @@ export class FunctionHooksWorkerClient
                 })
                 return
               }
-              entry = {
-                iter: (opened as AsyncIterable<unknown>)[
-                  Symbol.asyncIterator
-                ](),
-                ac,
+              const iter = (opened as AsyncIterable<unknown>)[
+                Symbol.asyncIterator
+              ]()
+              if (closedDuringOpen) {
+                ac.abort(new Error('stream closed'))
+                if (typeof iter.return === 'function') {
+                  void Promise.resolve(iter.return(undefined)).catch(() => {})
+                }
+                return
               }
+              entry = { iter, ac }
               this.openHostStreams.set(streamKey, entry)
             }
             const step = await entry.iter.next()
@@ -927,7 +972,20 @@ export class FunctionHooksWorkerClient
             }
           }
           void runPull().catch(err => {
+            this.closingHostStreams.delete(streamKey)
+            this.openingHostStreamAborts.delete(streamKey)
+            const failedEntry = this.openHostStreams.get(streamKey)
             this.openHostStreams.delete(streamKey)
+            if (failedEntry) {
+              failedEntry.ac.abort(
+                err instanceof Error ? err : new Error(String(err)),
+              )
+              if (typeof failedEntry.iter.return === 'function') {
+                void Promise.resolve(failedEntry.iter.return(undefined)).catch(
+                  () => {},
+                )
+              }
+            }
             channel.port1.postMessage({
               type: 'op_error',
               opId,
@@ -979,7 +1037,10 @@ export class FunctionHooksWorkerClient
           const abortId = rawArgs[0].abortId
           abortIdForCleanup = abortId
           const ac = new AbortController()
-          this.pendingHostAborts.set(abortId, ac)
+          this.pendingHostAborts.set(abortId, {
+            ac,
+            environmentId: plugin.name,
+          })
           const { abortId: _dropped, ...rest } = rawArgs[0]
           rawArgs[0] = { ...rest, signal: ac.signal }
         }
@@ -1031,10 +1092,28 @@ export class FunctionHooksWorkerClient
     })
   }
 
+  hasEnvironment(name: string): boolean {
+    return this.names.has(name)
+  }
+
   unload(name: string): void {
     const plugin = this.names.get(name)
     if (plugin !== undefined) this.overruns.delete(plugin)
     this.names.delete(name)
+    setSessionAwakeHold(name, false)
+    for (const [abortId, entry] of this.pendingHostAborts) {
+      if (entry.environmentId === name) {
+        this.pendingHostAborts.delete(abortId)
+        entry.ac.abort(new Error('environment unloaded'))
+      }
+    }
+    for (const [streamKey, ac] of this.openingHostStreamAborts) {
+      if (streamKey.startsWith(`${name}:`)) {
+        this.openingHostStreamAborts.delete(streamKey)
+        this.closingHostStreams.add(streamKey)
+        ac.abort(new Error('environment unloaded'))
+      }
+    }
     for (const [streamKey, entry] of this.openHostStreams) {
       if (streamKey.startsWith(`${name}:`)) {
         this.openHostStreams.delete(streamKey)
@@ -1414,10 +1493,20 @@ export class FunctionHooksWorkerClient
   stop(): Promise<number> {
     this.unregisterCleanup?.()
     this.unregisterCleanup = undefined
-    for (const ac of this.pendingHostAborts.values()) {
-      ac.abort(new Error('hooks worker stopped'))
+    const livePlugins = [...this.names.keys()]
+    this.names.clear()
+    for (const pluginName of livePlugins) {
+      setSessionAwakeHold(pluginName, false)
+    }
+    for (const entry of this.pendingHostAborts.values()) {
+      entry.ac.abort(new Error('hooks worker stopped'))
     }
     this.pendingHostAborts.clear()
+    for (const ac of this.openingHostStreamAborts.values()) {
+      ac.abort(new Error('hooks worker stopped'))
+    }
+    this.openingHostStreamAborts.clear()
+    this.closingHostStreams.clear()
     for (const [streamKey, entry] of this.openHostStreams) {
       this.openHostStreams.delete(streamKey)
       entry.ac.abort(new Error('hooks worker stopped'))
@@ -1487,6 +1576,8 @@ export function unloadModule(name: string): void {
   }
   forgetPluginSessionAuthHandles(name)
   themeClearOnUnload(name)
+  closeCallStreamsForEnvironment(name)
+  setSessionAwakeHold(name, false)
   fhState().ownedTables.delete(name)
   fhState().resolvedTables.delete(name)
   fhState().resolvedByKey.delete(name)

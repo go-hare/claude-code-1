@@ -13,7 +13,7 @@ import { openPath } from '../../utils/browser.js';
 /* eslint-disable @typescript-eslint/no-require-imports */
 const teamMemSaved = feature('TEAMMEM') ? (require('./teamMemSaved.js') as typeof import('./teamMemSaved.js')) : null;
 /* eslint-enable @typescript-eslint/no-require-imports */
-import { turnCompletionVerbFromUuid } from '../../constants/turnCompletionVerbs.js';
+import { resolveTurnCompletionVerbWithHooks, turnCompletionVerbFromUuid } from '../../constants/turnCompletionVerbs.js';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
 import { isMainThreadQueuedCommand } from '../../bootstrap/state.js';
 import { isTerminalTaskStatus } from '../../Task.js';
@@ -471,7 +471,18 @@ function TurnDurationMessage({
   const viewportColumns = panesViewport?.conversationColumns ?? columns;
   // densable ig(uuid): hash-stable verb; remount must not reshuffle history.
   const uuid = typeof message.uuid === 'string' ? message.uuid : '';
-  const verb = turnCompletionVerbFromUuid(uuid);
+  const [verb, setVerb] = useState(() => turnCompletionVerbFromUuid(uuid));
+  React.useEffect(() => {
+    let cancelled = false;
+    void resolveTurnCompletionVerbWithHooks(uuid).then(resolved => {
+      if (!cancelled) {
+        setVerb(prev => (prev === resolved ? prev : resolved));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [uuid]);
   const rendered = useUiRenderHost({
     component: 'TurnDuration',
     requestId: uuid,

@@ -7,10 +7,12 @@
  * sets died on the host, which aborts inFlight.
  */
 import { type MessagePort, parentPort, workerData } from 'worker_threads'
+import { setDialogClientsForSite } from './functionHooks/runtimeWave334.js'
 import type { HopFloor } from './functionHooksHop.js'
 import {
   bindHostOpPort,
   callPluginInterface,
+  closeCallStreamsForEnvironment,
   type FunctionHookPlugin,
   finalizeOwnedTable,
   invokePress,
@@ -162,6 +164,7 @@ if (parentPort) {
   setFunctionHooksHost({
     log: (text, level) => port.postMessage({ type: 'log', text, level }),
     hookFailed: report => port.postMessage({ type: 'hook_failed', ...report }),
+    passedBy: sighting => port.postMessage({ type: 'passed_by', sighting }),
   })
   // Official 2.1.334 (`J` in hooks-worker.js): report unhandled rejections to host.
   process.on('unhandledRejection', reason => {
@@ -170,7 +173,6 @@ if (parentPort) {
       error: reason instanceof Error ? reason.message : String(reason),
     })
   })
-  const dialogClientsBySite = new Map<string, unknown>()
   const environments = new Map<string, { port?: MessagePort }>()
   const tails = new Map<
     string,
@@ -218,7 +220,7 @@ if (parentPort) {
       return
     }
     if (message.type === 'dialog_clients') {
-      dialogClientsBySite.set(message.site, message.clients)
+      setDialogClientsForSite(message.site, message.clients)
       return
     }
     if (message.type === 'call_abort') {
@@ -290,6 +292,7 @@ if (parentPort) {
 
   async function handle(message: Frame): Promise<void> {
     if (message.type === 'unload') {
+      closeCallStreamsForEnvironment(message.environmentId)
       await sameThread(() => retireFunctionHooksModule(message.environmentId))
       const env = environments.get(message.environmentId)
       env?.port?.close()

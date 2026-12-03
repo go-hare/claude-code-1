@@ -62,6 +62,126 @@ import {
   type RealmBridge,
 } from './types.js'
 
+/**
+ * Official 2.1.334 (`file.prelude.js-gnfp6qns.txt`): classify positional
+ * `edit(path, a, b, c)` calls — batch mode ONLY when `Array.isArray(a) &&
+ * typeof b !== 'string'` so passing an array as `old` alongside a string `next`
+ * reports a type error instead of silently entering batch mode.
+ */
+export function isCodeModeBatchEditArgs(
+  a: unknown,
+  b: unknown,
+): a is unknown[] {
+  return Array.isArray(a) && typeof b !== 'string'
+}
+
+export type NormalizedCodeModeEditCall =
+  | { kind: 'single'; input: unknown }
+  | {
+      kind: 'batch'
+      filePath: string
+      edits: Array<{
+        old_string: string
+        new_string: string
+        replace_all?: boolean
+      }>
+    }
+
+/**
+ * Official 2.1.334 (`file.prelude.js`): normalize VM `Edit(...)` / `edit(...)`
+ * invocations supporting both object form `{ file_path, old_string, new_string }`
+ * and positional forms `edit(path, old, next, opts?)` / `edit(path, edits, opts?)`.
+ */
+export function normalizeCodeModeEditInvocation(
+  args: readonly unknown[],
+): NormalizedCodeModeEditCall {
+  if (args.length === 0) {
+    return { kind: 'single', input: {} }
+  }
+  if (typeof args[0] !== 'string') {
+    return { kind: 'single', input: args[0] }
+  }
+  const [filePath, a, b, c] = args
+  if (isCodeModeBatchEditArgs(a, b)) {
+    const batchOpts =
+      typeof b === 'object' && b !== null
+        ? (b as { all?: unknown; replace_all?: unknown })
+        : undefined
+    const defaultReplaceAll =
+      batchOpts?.all === true || batchOpts?.replace_all === true
+    const edits: Array<{
+      old_string: string
+      new_string: string
+      replace_all?: boolean
+    }> = []
+    for (let i = 0; i < a.length; i++) {
+      const item = a[i]
+      if (Array.isArray(item)) {
+        const [oldStr, newStr, itemOpts] = item as [
+          unknown,
+          unknown,
+          { all?: unknown; replace_all?: unknown } | undefined,
+        ]
+        if (typeof oldStr !== 'string' || typeof newStr !== 'string') {
+          throw new TypeError(
+            `Edit: batch edit ${i + 1} must be [old_string, new_string] of strings`,
+          )
+        }
+        const replaceAll =
+          itemOpts?.all === true ||
+          itemOpts?.replace_all === true ||
+          defaultReplaceAll
+        edits.push({
+          old_string: oldStr,
+          new_string: newStr,
+          ...(replaceAll ? { replace_all: true } : {}),
+        })
+      } else if (typeof item === 'object' && item !== null) {
+        const rec = item as Record<string, unknown>
+        const oldStr = rec.old_string ?? rec.old
+        const newStr = rec.new_string ?? rec.new ?? rec.next
+        if (typeof oldStr !== 'string' || typeof newStr !== 'string') {
+          throw new TypeError(
+            `Edit: batch edit ${i + 1} must specify string old_string and new_string`,
+          )
+        }
+        const replaceAll =
+          rec.replace_all === true || rec.all === true || defaultReplaceAll
+        edits.push({
+          old_string: oldStr,
+          new_string: newStr,
+          ...(replaceAll ? { replace_all: true } : {}),
+        })
+      } else {
+        throw new TypeError(
+          `Edit: batch edit ${i + 1} must be [old_string, new_string] or { old_string, new_string }`,
+        )
+      }
+    }
+    return { kind: 'batch', filePath, edits }
+  }
+  if (typeof a !== 'string' || typeof b !== 'string') {
+    throw new TypeError(
+      'Edit: positional edit(path, old_string, new_string) requires string old_string and new_string',
+    )
+  }
+  const singleOpts =
+    typeof c === 'object' && c !== null
+      ? (c as { all?: unknown; replace_all?: unknown })
+      : undefined
+  const replaceAll =
+    singleOpts?.all === true || singleOpts?.replace_all === true
+  return {
+    kind: 'single',
+    input: {
+      file_path: filePath,
+      old_string: a,
+      new_string: b,
+      ...(replaceAll ? { replace_all: true } : {}),
+    },
+  }
+}
+
 export type CodeModeExecutorSessionState = {
   persistentVmSessionsByKey: Map<string, PersistentCodeModeVmSession>
   codeModeAutoVerdictTracker: CodeModeAutoVerdictTracker
@@ -355,6 +475,35 @@ export function ensureToolGlobalBound(
 ): void {
   if (session.boundToolNames.has(globalName)) return
   session.boundToolNames.add(globalName)
+  if (canonicalToolName === 'Edit') {
+    session.sandbox[globalName] = sealAsyncForRealm(
+      session,
+      async (...args: unknown[]) => {
+        const normalized = normalizeCodeModeEditInvocation(args)
+        const binding = getCurrentEvalBinding(session)
+        if (normalized.kind === 'single') {
+          return binding.guardedCall('Edit', normalized.input)
+        }
+        const results: unknown[] = []
+        for (const edit of normalized.edits) {
+          results.push(
+            await binding.guardedCall('Edit', {
+              file_path: normalized.filePath,
+              old_string: edit.old_string,
+              new_string: edit.new_string,
+              ...(edit.replace_all ? { replace_all: true } : {}),
+            }),
+          )
+        }
+        return {
+          filePath: normalized.filePath,
+          editsApplied: results.length,
+          results,
+        }
+      },
+    )
+    return
+  }
   session.sandbox[globalName] = sealAsyncForRealm(
     session,
     (input: unknown = {}) =>

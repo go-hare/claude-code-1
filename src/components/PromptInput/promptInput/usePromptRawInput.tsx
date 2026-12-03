@@ -1,5 +1,14 @@
-import { Text, useInput } from '@anthropic/ink';
-import type * as React from 'react';
+import {
+  replayInputEvent,
+  Text,
+  useApp,
+  useInput,
+  useOptionalKeybindingContext,
+  useStdin,
+  type KeyHoldAsker,
+  type KeyHoldKey,
+} from '@anthropic/ink';
+import * as React from 'react';
 import type { AppState } from 'src/state/AppState.js';
 import type { FooterItem } from 'src/state/AppStateStore.js';
 import { isQueuedCommandEditable } from 'src/utils/messageQueueManager.js';
@@ -116,31 +125,114 @@ export function usePromptRawInput({
     !isSearchingHistory;
 
   const hasPromptUiKeyHook = hasMatchingFunctionHook('ui.key');
-  // Official 2.1.334 (#179): dispatch `ui.key` for component: 'Prompt' with
-  // `isWayOut` bypass so Ctrl+C/Ctrl+D/Ctrl+Z/app:interrupt never get trapped.
+  const { askKeys } = useApp();
+  const { internal_eventEmitter } = useStdin();
+  const keybindingCtx = useOptionalKeybindingContext();
+
+  const resolvePromptDefaultAction = (
+    keyName: string,
+    mods: { ctrl: boolean; shift: boolean; meta: boolean },
+  ): string | undefined =>
+    keyName === 'return' && (mods.shift || mods.meta)
+      ? 'chat:newline'
+      : mods.ctrl && keyName === 'r'
+        ? 'history:search'
+        : mods.ctrl && keyName === '_'
+          ? 'chat:undo'
+          : keyName === 'pageup'
+            ? 'scroll:pageUp'
+            : keyName === 'pagedown'
+              ? 'scroll:pageDown'
+              : undefined;
+
+  const runSwappedPromptAction = (action: string): boolean => {
+    if (action === 'chat:newline') {
+      const liveVal = liveInputRef.current;
+      const liveOff = cursorOffsetRef.current;
+      const nextVal = `${liveVal.slice(0, liveOff)}\n${liveVal.slice(liveOff)}`;
+      onChange(nextVal);
+      setCursorOffset(liveOff + 1);
+      return true;
+    }
+    return keybindingCtx?.invokeAction(action) === true;
+  };
+
+  // Official 2.1.334 (`Zv` in chunk-2jzab4yg.js, #179): register on App's
+  // `askKeys` KeyHold so unconsumed keys replay through normal Ink dispatch
+  // (BaseTextInput.onKeyDown + KeybindingSetup + useInput) without ever being
+  // swallowed, and `isWayOut` bypasses escape-hatch keys.
+  const promptAskerRef = React.useRef<KeyHoldAsker | null>(null);
+  const promptAskerImpl: KeyHoldAsker = {
+    seat: () => (isRawPromptInputActive ? 'Prompt:site:prompt' : undefined),
+    isWayOut(holdKey: KeyHoldKey) {
+      const keyName = holdKey.name !== '' ? holdKey.name.toLowerCase() : holdKey.key;
+      const defaultAction = resolvePromptDefaultAction(keyName, holdKey);
+      return isUiKeyWayOut({
+        key: keyName,
+        ctrl: holdKey.ctrl,
+        ...(defaultAction !== undefined ? { action: defaultAction } : {}),
+      });
+    },
+    askFor(holdKey: KeyHoldKey) {
+      if (!isRawPromptInputActive || holdKey.superKey) return undefined;
+      if (keybindingCtx?.pendingChord !== null && keybindingCtx?.pendingChord !== undefined) {
+        return undefined;
+      }
+      const keyName = holdKey.name !== '' ? holdKey.name.toLowerCase() : holdKey.key;
+      const defaultAction = resolvePromptDefaultAction(keyName, holdKey);
+      const uiKeyInput = {
+        key: keyName,
+        ctrl: holdKey.ctrl,
+        meta: holdKey.meta,
+        shift: holdKey.shift,
+        component: 'Prompt' as const,
+        requestId: 'site:prompt',
+        ...(defaultAction !== undefined ? { action: defaultAction } : {}),
+      };
+      if (isUiKeyWayOut(uiKeyInput)) return undefined;
+      if (!hasMatchingFunctionHook('ui.key', uiKeyInput)) return undefined;
+      return async ({ signal, pass, take }) => {
+        const res = await dispatchUiKeyEvent(uiKeyInput, { signal });
+        if (res.consumed) {
+          take('ui.key');
+          return;
+        }
+        const swappedAction = res.action;
+        pass(() =>
+          swappedAction !== undefined && swappedAction !== uiKeyInput.action
+            ? runSwappedPromptAction(swappedAction)
+            : false,
+        );
+      };
+    },
+  };
+  if (promptAskerRef.current === null) {
+    promptAskerRef.current = { ...promptAskerImpl };
+  } else {
+    Object.assign(promptAskerRef.current, promptAskerImpl);
+  }
+  React.useLayoutEffect(() => {
+    const asker = promptAskerRef.current;
+    if (!askKeys || !asker) return;
+    return askKeys(asker);
+  }, [askKeys]);
+
+  // Fallback for direct `internal_eventEmitter.emit('input', inputEvent)` paths
+  // (e.g. harnesses without Ink `<App>` `askKeys`): replay unconsumed events
+  // via `replayInputEvent` with `event.isReplayed` guard so downstream
+  // listeners always receive the keystroke.
   useInput(
     (char, key, event) => {
-      if (!isRawPromptInputActive) return;
+      if (!isRawPromptInputActive || event.isReplayed) return;
       const keyName = resolvePaneInkKeyName(char, key);
-      const defaultAction =
-        keyName === 'return' && (key.shift || key.meta)
-          ? 'chat:newline'
-          : key.ctrl && keyName === 'r'
-            ? 'history:search'
-            : key.ctrl && keyName === '_'
-              ? 'chat:undo'
-              : keyName === 'pageup'
-                ? 'scroll:pageUp'
-                : keyName === 'pagedown'
-                  ? 'scroll:pageDown'
-                  : undefined;
+      const defaultAction = resolvePromptDefaultAction(keyName, key);
       const uiKeyInput = {
         key: keyName,
         ctrl: key.ctrl,
         meta: key.meta,
         shift: key.shift,
         component: 'Prompt' as const,
-        requestId: 'prompt',
+        requestId: 'site:prompt',
         ...(defaultAction !== undefined ? { action: defaultAction } : {}),
       };
       if (isUiKeyWayOut(uiKeyInput)) return;
@@ -149,17 +241,16 @@ export function usePromptRawInput({
       void dispatchUiKeyEvent(uiKeyInput)
         .then(res => {
           if (res.consumed) return;
-          if (res.action === 'chat:newline') {
-            const liveVal = liveInputRef.current;
-            const liveOff = cursorOffsetRef.current;
-            const nextVal = `${liveVal.slice(0, liveOff)}\n${liveVal.slice(liveOff)}`;
-            onChange(nextVal);
-            setCursorOffset(liveOff + 1);
+          if (res.action !== undefined && res.action !== uiKeyInput.action) {
+            if (runSwappedPromptAction(res.action)) return;
           }
+          replayInputEvent(internal_eventEmitter, event);
         })
-        .catch(() => {});
+        .catch(() => {
+          replayInputEvent(internal_eventEmitter, event);
+        });
     },
-    { isActive: isRawPromptInputActive && hasPromptUiKeyHook, prepend: true },
+    { isActive: isRawPromptInputActive && hasPromptUiKeyHook && !askKeys, prepend: true },
   );
 
   useInput(

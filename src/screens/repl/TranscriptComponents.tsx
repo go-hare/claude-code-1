@@ -8,10 +8,12 @@ import {
   isNativeCursorEnabled,
   MenuWaitContext,
   stringWidth,
+  TerminalWriteContext,
   Text,
   useDeclaredCursor,
   useSearchInput,
   useTerminalFocus,
+  useTerminalNotification,
   useTerminalTitle,
 } from '@anthropic/ink';
 import { feature } from 'bun:bundle';
@@ -437,6 +439,33 @@ export function TranscriptSearchBar({
 const TITLE_ANIMATION_INTERVAL_MS = 960;
 
 /**
+ * Official 2.1.334 (`ui.title` `progress` -> OSC 9;4): map a `ui.title` hook's
+ * `progress` value (`'busy' | 'none' | number`) to `useTerminalNotification().progress` args.
+ */
+export function mapUiTitleProgressToTerminalProgress(
+  value: 'busy' | 'none' | number | undefined,
+): { state: 'indeterminate' | 'completed' | 'running'; percentage?: number } | null {
+  if (value === 'busy') return { state: 'indeterminate' };
+  if (value === 'none') return { state: 'completed' };
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return { state: 'running', percentage: Math.max(0, Math.min(100, Math.round(value))) };
+  }
+  return null;
+}
+
+function HookTitleProgressEffect({ value }: { value: 'busy' | 'none' | number }): null {
+  const { progress } = useTerminalNotification();
+  useEffect(() => {
+    const mapped = mapUiTitleProgressToTerminalProgress(value);
+    if (mapped) {
+      progress(mapped.state, mapped.percentage);
+    }
+  }, [progress, value]);
+  useEffect(() => () => progress(null), [progress]);
+  return null;
+}
+
+/**
  * Sets the terminal tab title, with an animated prefix glyph while a query
  * is running. Isolated from REPL so the 960ms animation tick re-renders only
  * this leaf component.
@@ -451,8 +480,9 @@ export function AnimatedTerminalTitle({
   title: string;
   disabled: boolean;
   noPrefix: boolean;
-}): null {
+}): React.ReactNode {
   const terminalFocused = useTerminalFocus();
+  const hasTerminalWrite = React.useContext(TerminalWriteContext) !== null;
   useEffect(() => {
     void import('../../utils/plugins/functionHooks/runtimeWave334.js')
       .then(({ syncEngineReadonlyState }) =>
@@ -461,7 +491,11 @@ export function AnimatedTerminalTitle({
       .catch(() => {});
   }, [terminalFocused]);
   const [frame, setFrame] = useState(0);
-  const [hookTitle, setHookTitle] = useState<{ text: string; marks?: readonly string[] } | null>(null);
+  const [hookTitle, setHookTitle] = useState<{
+    text: string;
+    marks?: readonly string[];
+    progress?: 'busy' | 'none' | number;
+  } | null>(null);
   const effectiveNoPrefix = noPrefix || !isTabTitleMarkBuiltinEnabled();
   const status = isAnimating ? 'busy' : 'idle';
   useEffect(() => {
@@ -479,7 +513,13 @@ export function AnimatedTerminalTitle({
           return;
         }
         const res = await dispatchUiTitle(input);
-        if (!cancelled) setHookTitle({ text: res.text, marks: res.marks });
+        if (!cancelled) {
+          setHookTitle({
+            text: res.text,
+            marks: res.marks,
+            ...(res.progress !== undefined ? { progress: res.progress } : {}),
+          });
+        }
       })
       .catch(() => {});
     return () => {
@@ -512,6 +552,9 @@ export function AnimatedTerminalTitle({
   // Idle / waiting: densable static ✳. Never leave a busy ◐/◑ frozen in the tab.
   const prefix = marked.marks && marked.marks.length > 0 ? marked.marks[frame % marked.marks.length] : undefined;
   useTerminalTitle(disabled ? null : prefix ? `${prefix} ${marked.text}` : marked.text);
+  if (!disabled && hasTerminalWrite && hookTitle?.progress !== undefined) {
+    return <HookTitleProgressEffect value={hookTitle.progress} />;
+  }
   return null;
 }
 

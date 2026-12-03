@@ -1,4 +1,5 @@
 import { nonAlphanumericKeys, type ParsedKey } from '../parse-keypress.js'
+import type { EventEmitter } from './emitter.js'
 import { Event } from './event.js'
 import { isSgrMouseResidue } from './keyboard-event.js'
 
@@ -229,13 +230,40 @@ export class InputEvent extends Event {
   readonly keypress: ParsedKey
   readonly key: Key
   readonly input: string
+  /**
+   * True when this event was re-emitted after an async key interceptor (e.g.
+   * `ui.key` hook) declined to consume the original event. Interceptors must
+   * skip re-intercepting replayed events so normal downstream handlers run.
+   */
+  readonly isReplayed: boolean
 
-  constructor(keypress: ParsedKey) {
+  constructor(keypress: ParsedKey, replayed = false) {
     super()
     const [key, input] = parseKey(keypress)
 
     this.keypress = keypress
     this.key = key
     this.input = input
+    this.isReplayed = replayed
   }
+
+  /** Create a fresh, un-stopped clone marked as replayed for re-dispatch. */
+  createReplay(): InputEvent {
+    return new InputEvent(this.keypress, true)
+  }
+}
+
+/**
+ * Re-emit an unconsumed `InputEvent` on `emitter` as a fresh replayed event
+ * so all downstream `useInput` / `useKeybinding` listeners receive it without
+ * re-triggering async key interceptors or chord interception.
+ */
+export function replayInputEvent(
+  emitter: EventEmitter | undefined,
+  event: InputEvent,
+): InputEvent | undefined {
+  if (!emitter) return undefined
+  const replayed = event.createReplay()
+  emitter.emit('input', replayed)
+  return replayed
 }

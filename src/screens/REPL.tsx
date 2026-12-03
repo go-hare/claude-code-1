@@ -1712,6 +1712,11 @@ function REPLInner({
     sandboxAsker,
   });
 
+  const subscribeVoiceInput = useCallback(
+    (listener: (value: string) => void) => draftController.subscribe(() => listener(draftController.value)),
+    [draftController],
+  );
+
   // 15. Background integrations (voice, inbox, pipes, scheduled tasks, proactive, navigation)
   const { voice, takePendingPastes } = useReplIntegrations({
     store,
@@ -1728,6 +1733,7 @@ function REPLInner({
     setInputValueRaw,
     inputValueRef,
     insertTextRef,
+    subscribeInput: subscribeVoiceInput,
     inputMode,
     isVoiceActive: !toolJSX?.shouldHidePromptInput && screen !== 'transcript',
     onVoiceAutoSubmit: text => {
@@ -1993,10 +1999,8 @@ function REPLInner({
     dockOfferedWidth: pluginDockOffered,
     canTakeFullScreen: promptInputMounted && !hasBlockingOpenDialogs && !kZt,
   });
-  const effectivePluginDockWidth =
-    pluginPaneFullSlot === 'dock' ? transcriptCols : pluginPaneFullSlot === 'inline' ? 0 : pluginDockWidth;
   const effectivePanesDocked = pluginPaneFullSlot === null ? panesDocked : pluginPaneFullSlot === 'dock';
-  const effectivePluginInlineRows = pluginPaneFullSlot === 'inline' ? transcriptRows : pluginInlineRows;
+  const pluginDockHostWidth = pluginPaneFullSlot === 'inline' ? 0 : pluginDockWidth;
 
   const mainReturn = (
     <KeybindingSetup>
@@ -2097,12 +2101,13 @@ function REPLInner({
                   onAskAboutSelection={kZt ? undefined : setIDESelection}
                 />
               }
-              dockWidth={effectivePluginDockWidth}
+              dockWidth={pluginDockWidth}
               fullSlot={pluginPaneFullSlot}
               dock={
-                effectivePluginDockWidth > 0 ? (
+                pluginDockHostWidth > 0 || pluginPaneFullSlot === 'dock' ? (
                   <PluginPaneDockHost
-                    width={effectivePluginDockWidth}
+                    width={pluginDockHostWidth}
+                    isFull={pluginPaneFullSlot === 'dock'}
                     isWorking={isLoading}
                     promptEmpty={promptEmpty}
                     queueEditing={queueEditIndex !== null}
@@ -2259,7 +2264,7 @@ function REPLInner({
                     isFull={pluginPaneFullSlot === 'inline'}
                     transcriptCols={transcriptCols}
                     transcriptRows={transcriptRows}
-                    pluginInlineRows={effectivePluginInlineRows}
+                    pluginInlineRows={pluginInlineRows}
                     isLoading={isLoading}
                     promptEmpty={promptEmpty}
                     queueEditIndex={queueEditIndex}
@@ -2269,19 +2274,24 @@ function REPLInner({
                     inlineGripLeftCols={inlineGripLeftCols}
                     inlineGripRightReserve={inlineGripRightReserve}
                   />
-                  <ReplAbovePromptSurveys
-                    promptInputMounted={promptInputMounted}
-                    setInputValue={setInputValue}
-                    postCompactSurvey={postCompactSurvey}
-                    memorySurvey={memorySurvey}
-                    feedbackSurvey={feedbackSurvey}
-                    frustrationDetection={frustrationDetection}
-                    skillImprovementSurvey={skillImprovementSurvey}
-                    didAutoRunIssueRef={didAutoRunIssueRef}
-                    handleSurveyRequestFeedback={handleSurveyRequestFeedback}
-                    isLoading={isLoading}
-                    promptEmpty={promptEmpty}
-                  />
+                  <Box
+                    flexDirection="column"
+                    display={pluginPaneFullSlot === 'inline' && isFullscreenEnvEnabled() ? 'none' : 'flex'}
+                  >
+                    <ReplAbovePromptSurveys
+                      promptInputMounted={promptInputMounted}
+                      setInputValue={setInputValue}
+                      postCompactSurvey={postCompactSurvey}
+                      memorySurvey={memorySurvey}
+                      feedbackSurvey={feedbackSurvey}
+                      frustrationDetection={frustrationDetection}
+                      skillImprovementSurvey={skillImprovementSurvey}
+                      didAutoRunIssueRef={didAutoRunIssueRef}
+                      handleSurveyRequestFeedback={handleSurveyRequestFeedback}
+                      isLoading={isLoading}
+                      promptEmpty={promptEmpty}
+                    />
+                  </Box>
                 </>
               }
               bottom={

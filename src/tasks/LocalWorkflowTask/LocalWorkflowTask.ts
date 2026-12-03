@@ -481,7 +481,7 @@ export function formatWorkflowResumePrompt(task: {
 }): string {
   const scriptPath = task.scriptPath ?? task.workflowFile ?? ''
   const runId = task.workflowRunId ?? ''
-  const call = `Workflow({scriptPath: '${scriptPath}', resumeFromRunId: '${runId}'})`
+  const call = `Workflow({scriptPath: ${JSON.stringify(scriptPath)}, resumeFromRunId: ${JSON.stringify(runId)}})`
   return `Resume the paused workflow by calling: ${call} — agent() calls return cached results up to the first one that failed, no longer matches or never started.`
 }
 

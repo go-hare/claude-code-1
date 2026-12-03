@@ -280,6 +280,11 @@ export function recordHooksPassedBy(opts: {
       by: opts.by,
       line,
     })
+    fhState().functionHooksHost?.passedBy?.({
+      plugin,
+      event: opts.event,
+      by: opts.by,
+    })
     try {
       const { recordPluginUiLog } =
         // eslint-disable-next-line @typescript-eslint/no-require-imports

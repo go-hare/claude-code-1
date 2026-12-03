@@ -1819,6 +1819,13 @@ export function FullscreenLayout({
     if (!modalVisible) return;
     return clearSelection;
   }, [modalVisible, clearSelection]);
+  // Official 2.1.334 (`chunk-2kpej1e8.js` `f4t`): clear transcript selection
+  // on entering AND exiting a `placement: "full"` plugin pane.
+  useLayoutEffect(() => {
+    if (fullSlot === null) return;
+    clearSelection();
+    return clearSelection;
+  }, [fullSlot, clearSelection]);
   const [stickyPrompt, setStickyPrompt] = useState<StickyPrompt | null>(null);
   const chromeCtx = useMemo(() => ({ setStickyPrompt }), []);
   // Official 2.1.328 `pdn` (@318476113 @21404 & @23151): `Fe = xs(zx) ?? false; Ge = qx(Fe) ? TDe : 0`.
@@ -2005,7 +2012,13 @@ export function FullscreenLayout({
                     so Ec Jump-to-bottom centers in the transcript, not the
                     full terminal (sidebar is a sibling outside this context). */}
                   <TerminalSizeContext value={mainTerminalSize}>
-                    <Box flexDirection="column" flexGrow={1} width={mainColumns} overflow="hidden">
+                    <Box
+                      flexDirection="column"
+                      flexGrow={1}
+                      width={mainColumns}
+                      minWidth={isAnyFull ? mainColumns : undefined}
+                      overflow="hidden"
+                    >
                       {top}
                       {headerPrompt != null && (
                         <StickyPromptHeader

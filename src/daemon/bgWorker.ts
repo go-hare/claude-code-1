@@ -1058,6 +1058,10 @@ export function createExecTracker(jobDir: string): ExecTracker {
         tempo: tempo as BgJobState['tempo'],
         detail,
       }
+    }).catch(err => {
+      logForDebugging(
+        `bgWorker execTracker failed to patch job state for ${short}: ${String(err)}`,
+      )
     })
   }
 

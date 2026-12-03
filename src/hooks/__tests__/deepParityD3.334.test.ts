@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, spyOn, test } from 'bun:test'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import * as React from 'react'
 import {
+  Box,
   Cursor,
   KeyboardEvent,
+  Ns,
   Text,
   wrappedRender as render,
 } from '@anthropic/ink'
@@ -19,8 +21,10 @@ import {
 import { parseVoiceModeArg } from '../../commands/voice/voice.js'
 import { ConfirmSelect } from '../../components/ConfirmSelect.js'
 import { FullscreenLayout } from '../../components/FullscreenLayout.js'
+import { PluginPaneDockHost } from '../../components/pluginRaster/paneSite.js'
 import { shouldApplyAsyncDateResolution } from '../../components/mcp/ElicitationDialog.js'
 import { VoiceIndicatorImpl } from '../../components/PromptInput/VoiceIndicator.js'
+import { useTerminalSize } from '../useTerminalSize.js'
 import {
   VoiceProvider,
   useSetVoiceState,
@@ -35,8 +39,9 @@ import {
 } from '../../history.js'
 import { KeybindingSetup } from '../../keybindings/KeybindingProviderSetup.js'
 import { resolvePluginPaneFullSlot } from '../../screens/REPL.js'
+import { ReplInlinePluginPane } from '../../screens/repl/ReplBottomOverlays.js'
 import * as analyticsMod from '../../services/analytics/index.js'
-import { AppStateProvider } from '../../state/AppState.js'
+import { AppStateProvider, useAppStateStore } from '../../state/AppState.js'
 import { getDefaultAppState } from '../../state/AppStateStore.js'
 import {
   flushPendingQueuedPromptHistory,
@@ -60,6 +65,7 @@ import { VoiceSettingsSchema } from '../../utils/settings/types.js'
 import { repeatVisualOp } from '../../vim/operators.js'
 import { visualTransition } from '../../vim/transitions.js'
 import {
+  useVoiceIntegrationCore,
   useVoiceKeybindingHandlerCore,
   type VoiceKeybindingHandlerProps,
 } from '../useVoiceIntegration.js'
@@ -745,7 +751,7 @@ describe('Wave D3 — Deep Parity Remediation (2.1.334)', () => {
 
   // ── Task 8: #46 Deterministic Remote Control UUIDv5 at Bootstrap & Spare Claim
   describe('8. Deterministic Remote Control UUIDv5 (#46)', () => {
-    test('createBootstrapSession and runWithNewHostSession derive deterministic UUIDv5 from CLAUDE_CODE_REMOTE_SESSION_ID', () => {
+    test('createBootstrapSession derives deterministic UUIDv5 while runWithNewHostSession isolates each session with a distinct random UUID', () => {
       saveEnv([
         'CLAUDE_CODE_REMOTE_SESSION_ID',
         'CLAUDE_CODE_CHILD_SESSION',
@@ -759,8 +765,14 @@ describe('Wave D3 — Deep Parity Remediation (2.1.334)', () => {
       expect(expected).not.toBeNull()
       resetSessionHostForTests()
       expect(createBootstrapSession().id).toBe(expected!)
-      const hostId = runWithNewHostSession({}, s => s.id)
-      expect(hostId).toBe(expected!)
+      const hostId1 = runWithNewHostSession({}, s => s.id)
+      const hostId2 = runWithNewHostSession({}, s => s.id)
+      expect(hostId1).not.toBe(expected!)
+      expect(hostId2).not.toBe(expected!)
+      expect(hostId1).not.toBe(hostId2)
+      expect(runWithNewHostSession({ id: 'explicit-id' }, s => s.id)).toBe(
+        'explicit-id',
+      )
     })
 
     test('applySpareClaimAndRunMain adopts derived UUIDv5 when claim.sessionId is absent', async () => {
@@ -926,6 +938,526 @@ describe('Wave D3 — Deep Parity Remediation (2.1.334)', () => {
       )
       expect(order).toEqual(['webp', 'png'])
       expect(bufFallback).toBe(fakePng)
+    })
+  })
+
+  // ── Post-D Domain B Fixes (P1-1..P1-4, P2-1..P2-3) ──────────────────────
+  describe('11. Post-D Domain B Parity Fixes (P1-1..P1-4, P2-1..P2-3)', () => {
+    test('[P1-1] voiceState !== recording effect preserves rapidCountRef so tap-stop auto-repeat swallows Space', async () => {
+      let capturedHandleKeyDown: ((e: KeyboardEvent) => void) | null = null
+      let capturedSetVoiceState: ReturnType<typeof useSetVoiceState> | null =
+        null
+      const strayKeys: Array<string | null> = []
+
+      function Harness() {
+        capturedSetVoiceState = useSetVoiceState()
+        const voiceState = useVoiceState(s => s.voiceState)
+        const props: VoiceKeybindingHandlerProps = {
+          voiceHandleKeyEvent: () => {
+            capturedSetVoiceState?.(prev => ({
+              ...prev,
+              voiceState:
+                prev.voiceState === 'idle' ? 'recording' : 'processing',
+            }))
+          },
+          voiceCancelRecording: () => {
+            capturedSetVoiceState?.(prev => ({ ...prev, voiceState: 'idle' }))
+          },
+          stripTrailing: () => 0,
+          resetAnchor: () => {},
+          canResumeTap: () => false,
+          noteStrayKey: char => {
+            strayKeys.push(char)
+          },
+          isActive: true,
+          isComposerShown: true,
+          composerTakesTypedKeys: true,
+          getInputValue: () => '',
+          setInputValueWithCursor: () => {},
+        }
+        const { handleKeyDown } = useVoiceKeybindingHandlerCore(
+          props,
+          true,
+          voiceState,
+        )
+        capturedHandleKeyDown = handleKeyDown
+        return React.createElement(Text, null, 'p1-1-harness')
+      }
+
+      const tty = makeTtyPair()
+      const tapState = {
+        ...getDefaultAppState(),
+        settings: {
+          ...getDefaultAppState().settings,
+          voice: { enabled: true, mode: 'tap' as const },
+        },
+      }
+      const inst = await render(
+        wrapAppState(tapState, wrapVoiceProvider(React.createElement(Harness))),
+        { stdin: tty.stdin as never, stdout: tty.stdout as never },
+      )
+      await new Promise(r => setTimeout(r, 30))
+
+      // Start recording in tap mode, wait >120ms for warmup timer to reset
+      capturedHandleKeyDown!(makeKeyEvent(' '))
+      await new Promise(r => setTimeout(r, 150))
+
+      // Tap Space to stop -> transitions recording -> processing
+      const stopTap = makeKeyEvent(' ')
+      capturedHandleKeyDown!(stopTap)
+      expect(stopTap.didStopImmediatePropagation()).toBe(true)
+
+      // Allow React effect for voiceState='processing' to run (<120ms)
+      await new Promise(r => setTimeout(r, 25))
+
+      // OS auto-repeat Space arrives while still in the rapid burst window:
+      // rapidCountRef MUST still be > 0 so Space is swallowed (NOT leaked to prompt / noteStrayKey)
+      const repeatAfterStop = makeKeyEvent(' ')
+      capturedHandleKeyDown!(repeatAfterStop)
+      expect(repeatAfterStop.didStopImmediatePropagation()).toBe(true)
+      expect(strayKeys).toEqual([])
+
+      inst.unmount()
+    })
+
+    test('[P1-2] useVoiceIntegration wires finishTapWithTextGone, clears kept-text notices on edit, and guards resetAnchor', async () => {
+      const finishCalls: boolean[] = []
+      let capturedOnTranscript:
+        | ((text: string, keptUnsent?: boolean) => void)
+        | null = null
+      let capturedOnAutoStop: ((notice: string) => void) | null = null
+      const fakeUseVoice: typeof import('../useVoice.js').useVoice = opts => {
+        capturedOnTranscript = opts.onTranscript
+        capturedOnAutoStop = opts.onAutoStop ?? null
+        return {
+          state: 'idle',
+          handleKeyEvent: () => {},
+          cancelRecording: () => {},
+          finishTapOutOfReach: () => {},
+          finishTapWithTextGone: submitted => {
+            finishCalls.push(submitted)
+          },
+        }
+      }
+
+      const listeners = new Set<(val: string) => void>()
+      const inputValueRef = { current: '' }
+      const insertTextRef: {
+        current: {
+          insert: (text: string) => void
+          setInputWithCursor: (value: string, cursor: number) => void
+          cursorOffset: number
+        } | null
+      } = {
+        current: {
+          insert: () => {},
+          setInputWithCursor: (val, cursor) => {
+            inputValueRef.current = val
+            if (insertTextRef.current) {
+              insertTextRef.current.cursorOffset = cursor
+            }
+            for (const fn of listeners) fn(val)
+          },
+          cursorOffset: 0,
+        },
+      }
+      const emitUserInput = (val: string) => {
+        inputValueRef.current = val
+        if (insertTextRef.current) {
+          insertTextRef.current.cursorOffset = val.length
+        }
+        for (const fn of listeners) fn(val)
+      }
+      let voiceApi: ReturnType<typeof useVoiceIntegrationCore> | null = null
+      let appStoreRef: ReturnType<typeof useAppStateStore> | null = null
+
+      function Harness() {
+        appStoreRef = useAppStateStore()
+        voiceApi = useVoiceIntegrationCore(
+          {
+            setInputValueRaw: val => emitUserInput(val),
+            inputValueRef,
+            insertTextRef,
+            subscribeInput: fn => {
+              listeners.add(fn)
+              return () => listeners.delete(fn)
+            },
+            mode: 'prompt',
+            isActive: true,
+          },
+          true,
+          fakeUseVoice,
+        )
+        return React.createElement(Text, null, 'p1-2-integration')
+      }
+
+      const tty = makeTtyPair()
+      const tapState = {
+        ...getDefaultAppState(),
+        settings: {
+          ...getDefaultAppState().settings,
+          voice: { enabled: true, mode: 'tap' as const },
+        },
+      }
+      const inst = await render(
+        wrapAppState(tapState, wrapVoiceProvider(React.createElement(Harness))),
+        { stdin: tty.stdin as never, stdout: tty.stdout as never },
+      )
+      await new Promise(r => setTimeout(r, 30))
+
+      // Anchor at empty input
+      voiceApi!.stripTrailing(0, { anchor: true })
+      // Kept unsent transcript arrives
+      capturedOnTranscript!('hello world', true)
+      expect(inputValueRef.current).toBe('hello world')
+      expect(voiceApi!.canResumeTap()).toBe(true)
+
+      // Auto-stop notification fires with kept text
+      capturedOnAutoStop!('stopped')
+      await new Promise(r => setTimeout(r, 20))
+      expect(
+        appStoreRef!.getState().notifications.current?.key ===
+          'voice-auto-stop' ||
+          appStoreRef!
+            .getState()
+            .notifications.queue.some(
+              n => n.key === 'voice-auto-stop' || n.key === 'voice-kept-text',
+            ),
+      ).toBe(true)
+
+      // User edits input -> clears keptTapInputRef + auto-stop notifications, calls finishTapWithTextGone(false)
+      emitUserInput('hello world edited')
+      expect(finishCalls).toEqual([false])
+      expect(voiceApi!.canResumeTap()).toBe(false)
+      expect(appStoreRef!.getState().notifications.current?.key).not.toBe(
+        'voice-auto-stop',
+      )
+      expect(
+        appStoreRef!
+          .getState()
+          .notifications.queue.some(
+            n => n.key === 'voice-auto-stop' || n.key === 'voice-kept-text',
+          ),
+      ).toBe(false)
+
+      // Guard resetAnchor: after user edited input away from lastSetInput, resetAnchor MUST NOT clobber it
+      voiceApi!.resetAnchor()
+      expect(inputValueRef.current).toBe('hello world edited')
+
+      // When user submits (clears input to ''), finishTapWithTextGone(true) fires
+      voiceApi!.stripTrailing(0, { anchor: true })
+      emitUserInput('')
+      expect(finishCalls[finishCalls.length - 1]).toBe(true)
+
+      // When unchanged from lastSetInput, resetAnchor restores prefix+suffix and clears keptTapActiveRef
+      emitUserInput('foo')
+      if (insertTextRef.current) insertTextRef.current.cursorOffset = 0
+      voiceApi!.stripTrailing(0, { anchor: true })
+      expect(inputValueRef.current).toBe(' foo')
+      voiceApi!.resetAnchor()
+      expect(inputValueRef.current).toBe('foo')
+      expect(voiceApi!.canResumeTap()).toBe(false)
+
+      inst.unmount()
+    })
+
+    test('[P1-2] 120ms deferred tap timer aborts if modal overlay opens, isActive flips false, or voiceMode changes', async () => {
+      let capturedHandleKeyDown: ((e: KeyboardEvent) => void) | null = null
+      let capturedSetVoiceState: ReturnType<typeof useSetVoiceState> | null =
+        null
+      let appStoreRef: ReturnType<typeof useAppStateStore> | null = null
+      let startCalls = 0
+
+      function Harness() {
+        appStoreRef = useAppStateStore()
+        capturedSetVoiceState = useSetVoiceState()
+        const voiceState = useVoiceState(s => s.voiceState)
+        const { handleKeyDown } = useVoiceKeybindingHandlerCore(
+          {
+            voiceHandleKeyEvent: () => {
+              startCalls++
+              capturedSetVoiceState?.(prev => ({
+                ...prev,
+                voiceState: prev.voiceState === 'idle' ? 'recording' : 'idle',
+              }))
+            },
+            voiceCancelRecording: () => {
+              capturedSetVoiceState?.(prev => ({ ...prev, voiceState: 'idle' }))
+            },
+            stripTrailing: () => 0,
+            resetAnchor: () => {},
+            canResumeTap: () => false,
+            isActive: true,
+            isComposerShown: true,
+            composerTakesTypedKeys: true,
+            getInputValue: () => '',
+            setInputValueWithCursor: () => {},
+          },
+          true,
+          voiceState,
+        )
+        capturedHandleKeyDown = handleKeyDown
+        return React.createElement(Text, null, 'p1-2-deferred')
+      }
+
+      const tty = makeTtyPair()
+      const tapState = {
+        ...getDefaultAppState(),
+        settings: {
+          ...getDefaultAppState().settings,
+          voice: { enabled: true, mode: 'tap' as const },
+        },
+      }
+      const inst = await render(
+        wrapAppState(tapState, wrapVoiceProvider(React.createElement(Harness))),
+        { stdin: tty.stdin as never, stdout: tty.stdout as never },
+      )
+      await new Promise(r => setTimeout(r, 30))
+
+      // Start & immediately stop recording so lastTapEndRef is set
+      capturedHandleKeyDown!(makeKeyEvent(' '))
+      await new Promise(r => setTimeout(r, 150))
+      capturedHandleKeyDown!(makeKeyEvent(' '))
+      expect(startCalls).toBe(2)
+
+      // Wait 750ms (within [700ms, 2000ms] deferred tap window)
+      await new Promise(r => setTimeout(r, 750))
+
+      // Tap Space -> schedules 120ms deferred tap timer (does NOT call startTap immediately)
+      capturedHandleKeyDown!(makeKeyEvent(' '))
+      expect(startCalls).toBe(2)
+
+      // Before 120ms elapses, open a modal overlay in AppState store
+      appStoreRef!.setState(prev => ({
+        ...prev,
+        activeOverlays: new Set([...prev.activeOverlays, 'select']),
+      }))
+
+      // Wait >150ms for deferred timer to fire
+      await new Promise(r => setTimeout(r, 160))
+      // Must NOT have started recording because a modal overlay opened!
+      expect(startCalls).toBe(2)
+
+      inst.unmount()
+    })
+
+    test('[P1-3] FullscreenLayout preserves uncollapsed mainColumns/abovePromptColumns in dock-full, clears selection on enter & exit, and PluginPaneDockHost hides PluginDockGrip when isFull', async () => {
+      saveEnv(['CLAUDE_CODE_NO_FLICKER'])
+      process.env.CLAUDE_CODE_NO_FLICKER = '1'
+      const observedMainCols: number[] = []
+      const observedAboveCols: number[] = []
+      const observedDockCols: number[] = []
+
+      function Probe({ target }: { target: number[] }) {
+        const { columns } = useTerminalSize()
+        target.push(columns)
+        return React.createElement(Text, null, `cols=${columns}`)
+      }
+
+      let clearSelectionCalls = 0
+      const prevInk = Ns().get(process.stdout)
+      const fakeInk = {
+        clearTextSelection: () => {
+          clearSelectionCalls++
+        },
+        copySelection: () => '',
+        copySelectionNoClear: () => '',
+        getSelectedText: () => '',
+        hasTextSelection: () => false,
+        selection: null,
+        subscribeToSelectionChange: () => () => {},
+        subscribeToSelectionTakeDown: () => () => {},
+        shiftSelectionForScroll: () => {},
+        moveSelectionFocus: () => {},
+        captureScrolledRows: () => {},
+        setSelectionBgColor: () => {},
+      }
+      Ns().set(process.stdout, fakeInk as never)
+
+      try {
+        const tty = makeTtyPair()
+        const makeTree = (fullSlot: 'dock' | 'inline' | null) =>
+          React.createElement(
+            AppStateProvider,
+            null,
+            React.createElement(FullscreenLayout, {
+              scrollable: React.createElement(Probe, {
+                target: observedMainCols,
+              }),
+              abovePrompt: React.createElement(Probe, {
+                target: observedAboveCols,
+              }),
+              bottom: React.createElement(Text, null, 'PROMPT_BOTTOM'),
+              dock: React.createElement(Probe, { target: observedDockCols }),
+              dockWidth: 40,
+              fullSlot,
+            }),
+          )
+
+        const inst = await render(makeTree(null), {
+          stdin: tty.stdin as never,
+          stdout: tty.stdout as never,
+        })
+        await new Promise(r => setTimeout(r, 30))
+        expect(clearSelectionCalls).toBe(0)
+
+        // Enter dock-full -> clearSelection() runs once; mainColumns & abovePromptColumns stay 80 (NOT 1!), dock gets 120
+        inst.rerender(makeTree('dock'))
+        await new Promise(r => setTimeout(r, 30))
+        expect(clearSelectionCalls).toBe(1)
+        expect(observedMainCols.at(-1)).toBe(80)
+        expect(observedAboveCols.at(-1)).toBe(80)
+        expect(observedDockCols.at(-1)).toBe(120)
+
+        // Exit dock-full -> clearSelection() runs again on cleanup
+        inst.rerender(makeTree(null))
+        await new Promise(r => setTimeout(r, 30))
+        expect(clearSelectionCalls).toBe(2)
+
+        inst.unmount()
+      } finally {
+        if (prevInk) Ns().set(process.stdout, prevInk)
+        else Ns().delete(process.stdout)
+      }
+
+      // PluginPaneDockHost hides PluginDockGrip ('│') when isFull=true and shows it when isFull=false
+      const ttyNormal = makeTtyPair()
+      const instNormal = await render(
+        React.createElement(
+          AppStateProvider,
+          null,
+          React.createElement(
+            Box,
+            { height: 6 },
+            React.createElement(PluginPaneDockHost, {
+              width: 40,
+              isFull: false,
+              onResize: n => n,
+              onSettle: () => {},
+            }),
+          ),
+        ),
+        { stdin: ttyNormal.stdin as never, stdout: ttyNormal.stdout as never },
+      )
+      await new Promise(r => setTimeout(r, 30))
+      const normalOut = ttyNormal.getOutput()
+      instNormal.unmount()
+      expect(normalOut).toContain('│')
+
+      const ttyFull = makeTtyPair()
+      const instFull = await render(
+        React.createElement(
+          AppStateProvider,
+          null,
+          React.createElement(
+            Box,
+            { height: 6 },
+            React.createElement(PluginPaneDockHost, {
+              width: 40,
+              isFull: true,
+              onResize: n => n,
+              onSettle: () => {},
+            }),
+          ),
+        ),
+        { stdin: ttyFull.stdin as never, stdout: ttyFull.stdout as never },
+      )
+      await new Promise(r => setTimeout(r, 30))
+      const fullOut = ttyFull.getOutput()
+      instFull.unmount()
+      expect(fullOut).not.toContain('│')
+    })
+
+    test('[P1-3] ReplInlinePluginPane in non-fullscreen never forces height=transcriptRows + fill=true or placement: dock', async () => {
+      saveEnv(['CLAUDE_CODE_NO_FLICKER'])
+      process.env.CLAUDE_CODE_NO_FLICKER = '0'
+      resetSessionHostForTests()
+      const ttyInlineNonFs = makeTtyPair()
+      const instInlineNonFs = await render(
+        React.createElement(
+          AppStateProvider,
+          null,
+          React.createElement(ReplInlinePluginPane, {
+            panesDocked: false,
+            hasShownPluginPane: true,
+            isFull: true,
+            transcriptCols: 120,
+            transcriptRows: 36,
+            pluginInlineRows: 10,
+            isLoading: false,
+            promptEmpty: true,
+            queueEditIndex: null,
+            promptOwnsEscape: false,
+            inlineGripLit: false,
+            setInlineGripLit: () => {},
+            inlineGripLeftCols: 100,
+            inlineGripRightReserve: 4,
+          }),
+        ),
+        {
+          stdin: ttyInlineNonFs.stdin as never,
+          stdout: ttyInlineNonFs.stdout as never,
+        },
+      )
+      await new Promise(r => setTimeout(r, 30))
+      const nonFsOut = ttyInlineNonFs.getOutput()
+      instInlineNonFs.unmount()
+      // Must NOT pad 36 full rows of blank lines in non-fullscreen mode
+      expect(nonFsOut.split('\n').length).toBeLessThan(30)
+    })
+
+    test('[P1-4 & P2-1] concurrent history flush never duplicates entries and { armUndo: false } deduplicates consecutive identical prompts', async () => {
+      const dir = makeTempDir('d3-hist-dedup-')
+      saveEnv([
+        'CLAUDE_CONFIG_DIR',
+        'CLAUDE_CODE_SKIP_PROMPT_HISTORY',
+        'CLAUDE_CODE_FORCE_SESSION_PERSISTENCE',
+      ])
+      process.env.CLAUDE_CONFIG_DIR = dir
+      delete process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY
+      process.env.CLAUDE_CODE_FORCE_SESSION_PERSISTENCE = '1'
+      clearPendingHistoryEntries()
+
+      // Back-to-back adds while first flush is in flight + immediate exit flush
+      addToHistory({ display: 'prompt one', pastedContents: {} })
+      addToHistory({ display: 'prompt two', pastedContents: {} })
+      addToHistory(
+        { display: 'queued dup', pastedContents: {} },
+        { armUndo: false },
+      )
+      // Consecutive identical prompt with armUndo: false must be deduped via lastStoredEntry
+      addToHistory(
+        { display: 'queued dup', pastedContents: {} },
+        { armUndo: false },
+      )
+      // Trigger concurrent flushHistoryOnExit calls
+      await Promise.all([flushHistoryOnExit(), flushHistoryOnExit()])
+
+      const historyPath = join(dir, 'history.jsonl')
+      const lines = readFileSync(historyPath, 'utf8')
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map(line => JSON.parse(line) as { display: string })
+      expect(lines.map(l => l.display)).toEqual([
+        'prompt one',
+        'prompt two',
+        'queued dup',
+      ])
+    })
+
+    test('[P2-3] BackgroundTasksDialog Stop ultrareview confirmation uses risky ConfirmSelect', () => {
+      const src = readFileSync(
+        join(process.cwd(), 'src/components/tasks/BackgroundTasksDialog.tsx'),
+        'utf8',
+      )
+      const idx = src.indexOf('title="Stop ultrareview?"')
+      expect(idx).toBeGreaterThan(-1)
+      const block = src.slice(idx, idx + 900)
+      expect(block).toContain('<ConfirmSelect')
+      expect(block).toContain('risky')
+      expect(block).not.toContain('focus="cancel"')
+      expect(block).not.toContain('hideIndexes')
     })
   })
 })

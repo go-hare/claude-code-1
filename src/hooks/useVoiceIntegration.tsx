@@ -1,6 +1,6 @@
 import { feature } from 'bun:bundle';
 import * as React from 'react';
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef } from 'react';
 import { useNotifications } from '../context/notifications.js';
 import { useIsModalOverlayActive } from '../context/overlayContext.js';
 import { useGetVoiceState, useSetVoiceState, useVoiceState } from '../context/voice.js';
@@ -9,7 +9,7 @@ import { KeyboardEvent, useInput } from '@anthropic/ink';
 import { useOptionalKeybindingContext } from '../keybindings/KeybindingContext.js';
 import { keystrokesEqual } from '../keybindings/resolver.js';
 import type { ParsedKeystroke } from '../keybindings/types.js';
-import { useOptionalAppState } from '../state/AppState.js';
+import { AppStoreContext, useOptionalAppState } from '../state/AppState.js';
 import { normalizeFullWidthSpace } from '../utils/stringUtils.js';
 import { useVoiceEnabled } from './useVoiceEnabled.js';
 import type { VoiceMode } from './useVoice.js';
@@ -200,6 +200,8 @@ type UseVoiceIntegrationArgs = {
   setInputValueRaw: (value: string) => void;
   inputValueRef: React.RefObject<string>;
   insertTextRef: React.RefObject<InsertTextHandle | null>;
+  /** Subscribe to prompt input value changes (gold `composer.subscribe`). */
+  subscribeInput?: (listener: (value: string) => void) => () => void;
   mode?: string;
   isActive?: boolean;
   onAutoSubmit?: (text: string) => boolean | undefined;
@@ -230,14 +232,23 @@ type UseVoiceIntegrationResult = {
   interimRange: InterimRange | null;
 };
 
-export function useVoiceIntegration({
-  setInputValueRaw,
-  inputValueRef,
-  insertTextRef,
-  mode,
-  isActive = true,
-  onAutoSubmit,
-}: UseVoiceIntegrationArgs): UseVoiceIntegrationResult {
+export function useVoiceIntegration(args: UseVoiceIntegrationArgs): UseVoiceIntegrationResult {
+  return useVoiceIntegrationCore(args, feature('VOICE_MODE') ? true : false, voiceNs.useVoice);
+}
+
+export function useVoiceIntegrationCore(
+  {
+    setInputValueRaw,
+    inputValueRef,
+    insertTextRef,
+    subscribeInput,
+    mode,
+    isActive = true,
+    onAutoSubmit,
+  }: UseVoiceIntegrationArgs,
+  voiceFeatureEnabled: boolean,
+  useVoiceImpl: typeof import('./useVoice.js').useVoice = voiceNs.useVoice,
+): UseVoiceIntegrationResult {
   const { addNotification, removeNotification } = useNotifications();
   const isModalOverlayActive = useIsModalOverlayActive();
 
@@ -309,7 +320,7 @@ export function useVoiceIntegration({
         }
       }
       const newValue = stripped + gap + afterCursor;
-      if (anchor) lastSetInputRef.current = newValue;
+      if (anchor || lastSetInputRef.current === prev) lastSetInputRef.current = newValue;
       if (newValue === prev && stripCount === 0) return remaining;
       if (insertTextRef.current) {
         insertTextRef.current.setInputWithCursor(newValue, stripped.length);
@@ -333,23 +344,25 @@ export function useVoiceIntegration({
     const suffix = voiceSuffixRef.current;
     voicePrefixRef.current = null;
     voiceSuffixRef.current = '';
+    if (inputValueRef.current !== lastSetInputRef.current) return;
     const restored = prefix + suffix;
     if (insertTextRef.current) {
       insertTextRef.current.setInputWithCursor(restored, prefix.length);
     } else {
       setInputValueRaw(restored);
     }
-  }, [setInputValueRaw, insertTextRef]);
+    keptTapActiveRef.current = false;
+  }, [setInputValueRaw, inputValueRef, insertTextRef]);
 
   // Voice state selectors. useVoiceEnabled = user intent (settings) +
   // auth + GB kill-switch, with the auth half memoized on authVersion so
   // render loops never hit a cold keychain spawn.
   const voiceEnabledRaw = useVoiceEnabled();
-  const voiceEnabled = feature('VOICE_MODE') ? voiceEnabledRaw : false;
+  const voiceEnabled = voiceFeatureEnabled ? voiceEnabledRaw : false;
   const voiceStateRaw = useVoiceState(s => s.voiceState);
-  const voiceState = feature('VOICE_MODE') ? voiceStateRaw : ('idle' as const);
+  const voiceState = voiceFeatureEnabled ? voiceStateRaw : ('idle' as const);
   const voiceInterimTranscriptRaw = useVoiceState(s => s.voiceInterimTranscript);
-  const voiceInterimTranscript = feature('VOICE_MODE') ? voiceInterimTranscriptRaw : '';
+  const voiceInterimTranscript = voiceFeatureEnabled ? voiceInterimTranscriptRaw : '';
 
   const voiceMode = useOptionalAppState<VoiceMode>(s => (s.settings.voice?.mode === 'tap' ? 'tap' : 'hold'), 'hold');
   const voiceAutoSubmit = useOptionalAppState(s => s.settings.voice?.autoSubmit === true, false);
@@ -357,7 +370,7 @@ export function useVoiceIntegration({
   // Set the voice anchor for focus mode (where recording starts via terminal
   // focus, not key hold). Key-hold sets the anchor in stripTrailing.
   useEffect(() => {
-    if (!feature('VOICE_MODE')) return;
+    if (!voiceFeatureEnabled) return;
     if (voiceState === 'recording' && voicePrefixRef.current === null) {
       const input = inputValueRef.current;
       const offset = insertTextRef.current?.cursorOffset ?? input.length;
@@ -385,13 +398,21 @@ export function useVoiceIntegration({
       }
       strayKeyRef.current = null;
     }
-  }, [voiceState, voiceMode, inputValueRef, insertTextRef, setInputValueRaw, clearAutoStopNotifications]);
+  }, [
+    voiceFeatureEnabled,
+    voiceState,
+    voiceMode,
+    inputValueRef,
+    insertTextRef,
+    setInputValueRaw,
+    clearAutoStopNotifications,
+  ]);
 
   // Live-update the prompt input with the interim transcript as voice
   // transcribes speech. The prefix (user-typed text before the cursor) is
   // preserved and the transcript is inserted between prefix and suffix.
   useEffect(() => {
-    if (!feature('VOICE_MODE')) return;
+    if (!voiceFeatureEnabled) return;
     if (voicePrefixRef.current === null) return;
     const prefix = voicePrefixRef.current;
     const suffix = voiceSuffixRef.current;
@@ -417,11 +438,11 @@ export function useVoiceIntegration({
     } else {
       setInputValueRaw(newValue);
     }
-  }, [voiceInterimTranscript, setInputValueRaw, inputValueRef, insertTextRef]);
+  }, [voiceFeatureEnabled, voiceInterimTranscript, setInputValueRaw, inputValueRef, insertTextRef]);
 
   const handleVoiceTranscript = useCallback(
     (text: string, keptUnsent = false) => {
-      if (!feature('VOICE_MODE')) return;
+      if (!voiceFeatureEnabled) return;
       const prefix = voicePrefixRef.current;
       // No voice anchor — voice was reset (or never started). Nothing to do.
       if (prefix === null) return;
@@ -463,10 +484,19 @@ export function useVoiceIntegration({
         onAutoSubmit(resolved.newInput.slice(0, resolved.newInput.length - resolved.strayTail.length));
       }
     },
-    [setInputValueRaw, inputValueRef, insertTextRef, voiceMode, voiceAutoSubmit, mode, onAutoSubmit],
+    [
+      voiceFeatureEnabled,
+      setInputValueRaw,
+      inputValueRef,
+      insertTextRef,
+      voiceMode,
+      voiceAutoSubmit,
+      mode,
+      onAutoSubmit,
+    ],
   );
 
-  const voice = voiceNs.useVoice({
+  const voice = useVoiceImpl({
     onTranscript: handleVoiceTranscript,
     onError: (message: string) => {
       addNotification({
@@ -479,26 +509,55 @@ export function useVoiceIntegration({
     },
     onAutoStop: (notice: string) => {
       const kept = inputValueRef.current === keptTapInputRef.current && keptTapInputRef.current !== null;
-      addNotification({
+      const notif = {
         key: VOICE_AUTO_STOP_NOTIFICATION_KEY,
         text: kept ? `text kept, Enter to send · ${notice}` : notice,
-        color: 'warning',
-        priority: 'immediate',
+        color: 'warning' as const,
+        priority: 'immediate' as const,
         timeoutMs: 10_000,
-      });
+      };
+      addNotification(notif);
+      if (kept) {
+        addNotification({
+          ...notif,
+          key: VOICE_KEPT_TEXT_NOTIFICATION_KEY,
+          priority: 'medium',
+          timeoutMs: 2147483647,
+        });
+      }
     },
     enabled: voiceEnabled,
     focusMode: false,
     mode: voiceMode,
   });
 
+  useEffect(() => clearAutoStopNotifications, [clearAutoStopNotifications]);
+
   // Official 2.1.332 #116: stop tap-mode dictation with reason if a panel covers the prompt.
   useEffect(() => {
-    if (!feature('VOICE_MODE')) return;
+    if (!voiceFeatureEnabled) return;
     if ((!isActive || isModalOverlayActive) && voiceState === 'recording') {
       voice.finishTapOutOfReach(false);
     }
-  }, [isActive, isModalOverlayActive, voiceState, voice]);
+  }, [voiceFeatureEnabled, isActive, isModalOverlayActive, voiceState, voice]);
+
+  // Official 2.1.334 (`chunk-a0wpwaxa.js` `fmn`): observe input changes so
+  // editing/submitting clears kept tap state & auto-stop notices and stops
+  // active tap recording via finishTapWithTextGone(val === '').
+  const { finishTapWithTextGone } = voice;
+  useEffect(() => {
+    if (!voiceFeatureEnabled) return;
+    if (!subscribeInput) return;
+    return subscribeInput(val => {
+      if (keptTapInputRef.current !== null && keptTapInputRef.current !== val) {
+        keptTapInputRef.current = null;
+        clearAutoStopNotifications();
+      }
+      if (lastSetInputRef.current !== val) {
+        finishTapWithTextGone(val === '');
+      }
+    });
+  }, [voiceFeatureEnabled, subscribeInput, finishTapWithTextGone, clearAutoStopNotifications]);
 
   const canResumeTap = useCallback(
     () =>
@@ -511,7 +570,7 @@ export function useVoiceIntegration({
   // Compute the character range of interim (not-yet-finalized) transcript
   // text in the input value, so the UI can dim it.
   const interimRange = useMemo((): InterimRange | null => {
-    if (!feature('VOICE_MODE')) return null;
+    if (!voiceFeatureEnabled) return null;
     if (voicePrefixRef.current === null) return null;
     if (voiceInterimTranscript.length === 0) return null;
     const prefix = voicePrefixRef.current;
@@ -519,7 +578,7 @@ export function useVoiceIntegration({
     const start = prefix.length + (needsSpace ? 1 : 0);
     const end = start + voiceInterimTranscript.length;
     return { start, end };
-  }, [voiceInterimTranscript]);
+  }, [voiceFeatureEnabled, voiceInterimTranscript]);
 
   return {
     stripTrailing,
@@ -603,6 +662,15 @@ export function useVoiceKeybindingHandlerCore(
   const keybindingContext = useOptionalKeybindingContext();
   const isModalOverlayActive = useIsModalOverlayActive();
   const voiceMode = useOptionalAppState<VoiceMode>(s => (s.settings.voice?.mode === 'tap' ? 'tap' : 'hold'), 'hold');
+  const appStore = useContext(AppStoreContext);
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const isComposerShownRef = useRef(isComposerShown);
+  isComposerShownRef.current = isComposerShown;
+  const isModalOverlayActiveRef = useRef(isModalOverlayActive);
+  isModalOverlayActiveRef.current = isModalOverlayActive;
+  const voiceModeRef = useRef(voiceMode);
+  voiceModeRef.current = voiceMode;
 
   // Find the configured key for voice:pushToTalk from keybinding context.
   // Forward iteration with last-wins (matching the resolver): if a later
@@ -682,11 +750,13 @@ export function useVoiceKeybindingHandlerCore(
   // ends when key-repeat stops (state → 'processing'); keeping the ref
   // set through 'processing' swallows new space presses the user types
   // while the transcript finalizes.
+  // Official 2.1.334 (`chunk-a0wpwaxa.js` `z3t`): only reset isHoldActiveRef
+  // and recordingFloorRef here; rapidCountRef & charsInInputRef are owned by
+  // resetWarmup so tap-mode stop auto-repeat and hold-mode processing->idle
+  // continuity are preserved.
   useEffect(() => {
     if (voiceState !== 'recording') {
       isHoldActiveRef.current = false;
-      rapidCountRef.current = 0;
-      charsInInputRef.current = 0;
       recordingFloorRef.current = 0;
       setVoiceState(prev => {
         if (!prev.voiceWarmingUp) return prev;
@@ -830,7 +900,23 @@ export function useVoiceKeybindingHandlerCore(
         } else if (repeatCount === 1) {
           const deferredTimer = setTimeout(() => {
             cancelDeferredTapTimerRef.current = null;
-            if (gapSinceLastTap >= TAP_SHORT_COOLDOWN_MS && canStart()) {
+            const latestState = appStore?.getState();
+            const hasLiveModalOverlay = latestState
+              ? Array.from(latestState.activeOverlays).some(id => id !== 'autocomplete')
+              : isModalOverlayActiveRef.current;
+            const liveVoiceMode = latestState
+              ? latestState.settings.voice?.mode === 'tap'
+                ? 'tap'
+                : 'hold'
+              : voiceModeRef.current;
+            if (
+              gapSinceLastTap >= TAP_SHORT_COOLDOWN_MS &&
+              isActiveRef.current &&
+              isComposerShownRef.current &&
+              !hasLiveModalOverlay &&
+              liveVoiceMode === 'tap' &&
+              canStart()
+            ) {
               startTap();
             }
           }, RAPID_KEY_GAP_MS);

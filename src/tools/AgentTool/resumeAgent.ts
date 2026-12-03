@@ -1273,6 +1273,31 @@ async function resumeAgentBackgroundAfterClaim({
       })()
     : []
 
+  // Official 2.1.334 `AQd` (#469): report unsettled async REPL evals for a
+  // resumed subagent unless the live session still tracks them.
+  try {
+    const [{ reportLostSubagentReplEvals }, { getReplSessions }] =
+      await Promise.all([
+        import('src/services/codeMode/executor/resumePlan.js'),
+        import('src/services/codeMode/replSessions.js'),
+      ])
+    const replSessions = getReplSessions()
+    const trackedEvalIds = new Set<number>()
+    for (const entry of replSessions.access(agentId, () => undefined).list()) {
+      trackedEvalIds.add(entry.id)
+    }
+    for (const evalId of replSessions.undelivered(agentId)) {
+      trackedEvalIds.add(evalId)
+    }
+    reportLostSubagentReplEvals(
+      resumedMessages as unknown as readonly import('src/services/codeMode/executor/types.js').ResumedTranscriptMessageLike[],
+      agentId,
+      trackedEvalIds,
+    )
+  } catch {
+    // Best-effort lost async REPL eval reporting on subagent resume
+  }
+
   const runAgentParams: Parameters<typeof runAgent>[0] = {
     agentDefinition: selectedAgent,
     promptMessages: continueInterruptedTurn

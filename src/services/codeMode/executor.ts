@@ -49,6 +49,7 @@ import { wrapReplToolForCodeModeWithExecutor } from './executor/replToolWrapper.
 import {
   buildCodeModeShellEnvPrefix,
   checkCodeModeShellSettingsSafety,
+  guardListsFromMcpOutput,
   quoteCodeModeShellArg,
   renderCodeModeShellTemplateWithParts,
   type ShellTemplatePart,
@@ -94,6 +95,7 @@ import {
   prepareReplToolArgsForLongLists,
   REPL_LONG_LIST_LIMITS,
   ReplHostCallValidationError,
+  ReplHostLink,
   ReplTurnCallBudget,
   resolveReplDosLimits,
   summarizeReplErrorLine,
@@ -385,6 +387,18 @@ export async function executeCodeModeScript(
     extraObjectPrototypes: [vmSession.bridge.realmObjectPrototype],
     extraArrayPrototypes: [vmSession.bridge.realmArrayPrototype],
   })
+  const replyCodec = createReplCodec({
+    mostItems: 100_000,
+    mostDepth: 64,
+    mostDigits: 1024,
+    mostChars: Number.MAX_SAFE_INTEGER,
+    hides: value =>
+      value === sandbox || value === globalThis || utilTypes.isProxy(value),
+  })
+  const hostLink = new ReplHostLink({
+    onCall: () => {},
+    limits: resolvedDosLimits,
+  })
 
   const evalTurnState = makeTurnState()
 
@@ -604,7 +618,36 @@ export async function executeCodeModeScript(
           backgroundNotices.push(bgNotice)
         }
       }
-      return result
+      // Official 2.1.334 (`bunlink.prelude.js` + `kernel.prelude.js`):
+      // Frame host replies containing long strings (>= REPL_LEAST_LONG_CHARS)
+      // through ReplHostLink out-of-band '+' framing (`encodeWithLong` ->
+      // `formatFramedReply` -> `parseFramedReply` -> `decode`), then mark
+      // arrays in MCP tool outputs via `markListFromText` so `$` refuses
+      // direct unquoted interpolation with `LIST_FROM_TEXT_REFUSAL`.
+      let deliveredResult = result
+      if (result !== undefined && result !== null) {
+        try {
+          const { text: replyText, long: replyLong } =
+            replyCodec.encodeWithLong(result, undefined, true)
+          if (replyLong.length > 0) {
+            const framed = hostLink.formatFramedReply(
+              { v: replyText },
+              replyLong,
+            )
+            const parsed = hostLink.parseFramedReply(framed) as {
+              v: string
+              t?: string[]
+            }
+            deliveredResult = replyCodec.decode(parsed.v, parsed.t ?? [])
+          }
+        } catch {
+          // Non-JSON-serializable host reply values fall through to realmBridge cloneToRealm.
+        }
+      }
+      if (toolName.startsWith('mcp__')) {
+        return guardListsFromMcpOutput(deliveredResult)
+      }
+      return deliveredResult
     } catch (err) {
       // Official 2.1.334 (#471): do not count a tool call that was refused or
       // cancelled (e.g. Esc at permission prompt) before execution started.

@@ -324,18 +324,11 @@ export function expandCodeModeEditSurrogateBoundaries(
   return { ok: true, oldString: expandedOld, newString: expandedNew }
 }
 
-/**
- * Official 2.1.334 (`file.prelude.js-gnfp6qns.txt`): classify positional
- * `edit(path, a, b, c)` calls — batch mode ONLY when `Array.isArray(a) &&
- * typeof b !== 'string'` so passing an array as `old` alongside a string `next`
- * reports a type error instead of silently entering batch mode.
- */
-export function isCodeModeBatchEditArgs(
-  a: unknown,
-  b: unknown,
-): a is unknown[] {
-  return Array.isArray(a) && typeof b !== 'string'
-}
+export {
+  isCodeModeBatchEditArgs,
+  type NormalizedCodeModeEditCall,
+  normalizeCodeModeEditInvocation,
+} from './vmSession.js'
 
 /**
  * Official 2.1.325 #2314: expand leading `~` / `~/` / `~\` against `homedir()`

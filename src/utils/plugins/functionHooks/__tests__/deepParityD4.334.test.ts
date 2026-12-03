@@ -1,3 +1,11 @@
+import {
+  EventEmitter,
+  InputEvent,
+  KeyHold,
+  replayInputEvent,
+  type KeyHoldAsker,
+  type KeyHoldKey,
+} from '@anthropic/ink'
 import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test'
 import {
   existsSync,
@@ -66,6 +74,7 @@ import {
   registerVerbsBuiltinPlugin,
   registerVerbsHooks,
 } from '../../../../plugins/bundled/verbs.js'
+import { mapUiTitleProgressToTerminalProgress } from '../../../../screens/repl/TranscriptComponents.js'
 import {
   formatPluginBarToastKey,
   handleReplPluginUiToast,
@@ -90,13 +99,29 @@ import {
 } from '../../pluginToolRegistry.js'
 import { setPluginToolSessionHost } from '../../pluginToolSessionHost.js'
 import { handleHostOp } from '../hostOp.js'
-import { runProcess, setGuardedHttpTransportForTests } from '../processAndIo.js'
 import {
+  callPluginInterface,
+  closeCallStreamsForEnvironment,
+  getOpenCallStreamCountForTests,
+  pluginEngine,
+  wrapHookStream,
+} from '../pluginEngine.js'
+import {
+  buildSandboxedPluginCommand,
+  runProcess,
+  setGuardedHttpTransportForTests,
+} from '../processAndIo.js'
+import {
+  drainSessionWaitUntil,
   getAppendedSessionRows,
+  getDialogClientsForSite,
   getSessionAwakeHolders,
   hasSessionAwakeHold,
   resetWave334RuntimeForTests,
+  setDialogClientsForSite,
   setSessionAppendRowHandler,
+  setSessionAwakeDriver,
+  setSessionAwakeHold,
 } from '../runtimeWave334.js'
 import {
   fhState,
@@ -115,11 +140,13 @@ import {
   dispatchUiTitle,
   dispatchUiVerbs,
   isUiKeyWayOut,
+  runInterfaceCall,
 } from '../uiRender.js'
 import { uiRenderArgCheck } from '../uiValidation.js'
 import {
   FunctionHooksWorkerClient,
   setLoadedFunctionHooksModules,
+  unloadModule,
 } from '../workerAndLoader.js'
 
 const ROOT = process.cwd()
@@ -407,14 +434,14 @@ export const register = (on) => {
       await resolveModelCompleteThinkingBudget('claude-sonnet-4-6', 4096),
     ).toBeUndefined()
 
-    // runModelStream with a hook yields chunks and preserves model
+    // runModelStream dispatches `model.complete` (official kTi/iLo) and yields text as one piece when intercepted
     setLoadedFunctionHooksModules([
       {
         name: 'stream-mod',
-        patterns: ['model.stream'],
+        patterns: ['model.complete'],
         hooks: [
           {
-            pattern: 'model.stream',
+            pattern: 'model.complete',
             hook: () => ({
               isAnswered: true,
               text: 'hello stream',
@@ -1033,5 +1060,605 @@ export const register = (on) => {
       'src/skills/bundled/datavizContent/references/marks-and-anatomy.md',
     )
     expect(readFileSync(marksPath, 'utf8')).toContain('0 / 10K / 20K')
+  })
+
+  test('Post-D P0-1: KeyHold askKeys & replayInputEvent pass unconsumed keys through without swallowing, site:prompt, and full Zv.isWayOut', async () => {
+    // 1. Full gold Zv.isWayOut coverage
+    for (const wayOut of [
+      { key: 'c', ctrl: true },
+      { key: 'd', ctrl: true },
+      { key: 'z', ctrl: true },
+      { key: 'escape' },
+      { key: 'x', action: 'app:interrupt' },
+      { key: 'x', action: 'app:exit' },
+      { key: 'x', action: 'chat:killAgents' },
+      { key: 'x', action: 'pane:close' },
+      { key: 'x', action: 'abovePrompt:toggle' },
+      { key: 'x', action: 'chat:cancel' },
+      { key: 'x', action: 'abovePrompt:leave' },
+      { key: 'x', action: 'confirm:no' },
+    ]) {
+      expect(isUiKeyWayOut(wayOut)).toBe(true)
+    }
+    expect(isUiKeyWayOut({ key: 'a', ctrl: false })).toBe(false)
+
+    // 2. KeyHold replays unconsumed keystrokes AND flushes FIFO queued keys
+    type TestEntry = {
+      key: KeyHoldKey
+      soloKeypress: boolean
+      arrivedAt: number
+    }
+    const dispatched: string[] = []
+    const hold = new KeyHold<TestEntry>({
+      keyOf: entry => entry.key,
+      replay: (_entry, fn) => fn(),
+      dispatch: entry => dispatched.push(entry.key.key),
+    })
+    let releaseFirst!: () => void
+    const asker: KeyHoldAsker = {
+      seat: () => 'Prompt:site:prompt',
+      isWayOut: k => isUiKeyWayOut({ key: k.name || k.key, ctrl: k.ctrl }),
+      askFor: k => {
+        if (k.key === 'a') {
+          return async ({ pass }) => {
+            await new Promise<void>(r => {
+              releaseFirst = r
+            })
+            pass()
+          }
+        }
+        if (k.key === 'x') {
+          return async ({ take }) => {
+            take('ui.key')
+          }
+        }
+        return undefined
+      },
+    }
+    hold.askers.add(asker)
+    const makeEntry = (ch: string): TestEntry => ({
+      soloKeypress: true,
+      arrivedAt: Date.now(),
+      key: {
+        name: ch,
+        key: ch,
+        sequence: ch,
+        ctrl: false,
+        shift: false,
+        meta: false,
+        superKey: false,
+        parsed: {
+          kind: 'key',
+          name: ch,
+          fn: false,
+          ctrl: false,
+          meta: false,
+          shift: false,
+          option: false,
+          super: false,
+          sequence: ch,
+          raw: ch,
+        },
+      },
+    })
+    expect(hold.takes(makeEntry('a'))).toBe(true)
+    // While 'a' is held, 'b' queues in FIFO order
+    expect(hold.takes(makeEntry('b'))).toBe(true)
+    expect(dispatched).toEqual([])
+    releaseFirst()
+    await new Promise(r => setTimeout(r, 15))
+    expect(dispatched).toEqual(['a', 'b'])
+
+    // Consumed key 'x' is NOT dispatched
+    expect(hold.takes(makeEntry('x'))).toBe(true)
+    await new Promise(r => setTimeout(r, 15))
+    expect(dispatched).toEqual(['a', 'b'])
+
+    // 3. Direct InputEvent fallback: replayInputEvent delivers to downstream listeners with isReplayed=true
+    const emitter = new EventEmitter()
+    let interceptCount = 0
+    const receivedDownstream: string[] = []
+    emitter.prependListener('input', (event: InputEvent) => {
+      if (event.isReplayed) return
+      interceptCount++
+      event.stopImmediatePropagation()
+      queueMicrotask(() => {
+        replayInputEvent(emitter, event)
+      })
+    })
+    emitter.on('input', (event: InputEvent) => {
+      receivedDownstream.push(`${event.input}:${event.isReplayed}`)
+    })
+    emitter.emit(
+      'input',
+      new InputEvent({
+        kind: 'key',
+        name: 'k',
+        fn: false,
+        ctrl: false,
+        meta: false,
+        shift: false,
+        option: false,
+        super: false,
+        sequence: 'k',
+        raw: 'k',
+      }),
+    )
+    await new Promise(r => setTimeout(r, 10))
+    expect(interceptCount).toBe(1)
+    expect(receivedDownstream).toEqual(['k:true'])
+
+    // 4. Prompt uses 'site:prompt' and wires askKeys + replayInputEvent; AbovePrompt wires askKeys + replayInputEvent
+    const promptSrc = readFileSync(
+      join(
+        ROOT,
+        'src/components/PromptInput/promptInput/usePromptRawInput.tsx',
+      ),
+      'utf8',
+    )
+    expect(promptSrc).toContain("requestId: 'site:prompt'")
+    expect(promptSrc).toContain('askKeys')
+    expect(promptSrc).toContain('replayInputEvent')
+    const aboveSrc = readFileSync(
+      join(ROOT, 'src/components/pluginRaster/abovePromptSite.tsx'),
+      'utf8',
+    )
+    expect(aboveSrc).toContain('askKeys')
+    expect(aboveSrc).toContain('replayInputEvent')
+  })
+
+  test('Post-D P1-1: $.session.waitUntil rejects functions, refuses hosted cloud, and genuinely waits on host in worker mode', async () => {
+    // 1. Rejects function arguments
+    const eng = pluginEngine({ name: 'wait-mod' }, 'wait-mod') as {
+      session: { waitUntil: (work: unknown, opts?: unknown) => unknown }
+    }
+    expect(() => eng.session.waitUntil(() => Promise.resolve())).toThrow(
+      'wait-mod: $.session.waitUntil takes a promise, not a function',
+    )
+
+    // 2. Refuses Anthropic-hosted cloud sessions
+    const prevRemote = process.env.CLAUDE_CODE_REMOTE
+    const prevKind = process.env.CLAUDE_CODE_ENVIRONMENT_KIND
+    try {
+      process.env.CLAUDE_CODE_REMOTE = '1'
+      delete process.env.CLAUDE_CODE_ENVIRONMENT_KIND
+      await expect(
+        handleHostOp(
+          'session.waitUntil',
+          [{ label: 'cloud-work' }],
+          'wait-mod',
+        ),
+      ).rejects.toThrow(
+        "refused: the hosted server's exit is not the session's own",
+      )
+    } finally {
+      if (prevRemote === undefined) delete process.env.CLAUDE_CODE_REMOTE
+      else process.env.CLAUDE_CODE_REMOTE = prevRemote
+      if (prevKind === undefined)
+        delete process.env.CLAUDE_CODE_ENVIRONMENT_KIND
+      else process.env.CLAUDE_CODE_ENVIRONMENT_KIND = prevKind
+    }
+
+    // 3. Real worker mode: host drainSessionWaitUntil genuinely waits until worker promise settles
+    const waitModDir = join(tempDir, 'wait-worker-mod')
+    mkdirSync(join(waitModDir, 'hooks'), { recursive: true })
+    writeFileSync(
+      join(waitModDir, 'hooks', 'register.ts'),
+      [
+        'export const register = (on) => {',
+        "  on('session.start', async ($, e, next) => {",
+        '    const work = new Promise(resolve => {',
+        '      $.clock.after(80, async () => {',
+        "        await $.store.set('wu', 'done')",
+        '        resolve()',
+        '      })',
+        '    })',
+        "    $.session.waitUntil(work, { label: 'flush-marker' })",
+        '    return { ...(await next(e)), ok: true }',
+        '  })',
+        '}',
+      ].join('\n'),
+    )
+    const worker = new FunctionHooksWorkerClient()
+    try {
+      const loaded = await worker.load({
+        name: 'wait-worker-mod',
+        path: waitModDir,
+      })
+      expect(loaded.type).toBe('loaded')
+      await worker.dispatch(
+        'session.start',
+        {},
+        ['wait-worker-mod'],
+        async arg => arg,
+      )
+      await new Promise(r => setTimeout(r, 15))
+      expect(fhState().pluginStore.get('wait-worker-mod\0wu')).toBeUndefined()
+      const drained = await drainSessionWaitUntil({ capMs: 2000 })
+      expect(drained).toEqual({ settled: 1, timedOut: false })
+      expect(fhState().pluginStore.get('wait-worker-mod\0wu')).toBe('done')
+    } finally {
+      await worker.stop()
+    }
+  })
+
+  test('Post-D P1-2: $.model.stream dispatches model.complete (not model.stream) and exposes HookStream.result', async () => {
+    let sawModelStreamHook = false
+    let sawModelCompleteHook = false
+    setLoadedFunctionHooksModules([
+      {
+        name: 'wrong-event-mod',
+        patterns: ['model.stream'],
+        hooks: [
+          {
+            pattern: 'model.stream',
+            hook: () => {
+              sawModelStreamHook = true
+              return { isAnswered: true, text: 'wrong' }
+            },
+          },
+        ],
+      },
+      {
+        name: 'right-event-mod',
+        patterns: ['model.complete'],
+        hooks: [
+          {
+            pattern: 'model.complete',
+            hook: () => {
+              sawModelCompleteHook = true
+              return {
+                isAnswered: true,
+                text: 'from model.complete',
+                model: 'claude-sonnet-4-6',
+                usage: {
+                  input_tokens: 3,
+                  output_tokens: 4,
+                  cache_read_input_tokens: 0,
+                  cache_creation_input_tokens: 0,
+                },
+              }
+            },
+          },
+        ],
+      },
+    ])
+    const eng = pluginEngine({ name: 'caller-mod' }, 'caller-mod') as {
+      model: {
+        stream: (req: Record<string, unknown>) => AsyncGenerator<
+          { text: string },
+          unknown,
+          unknown
+        > & {
+          result: Promise<{
+            isAnswered: boolean
+            text?: string
+            model?: string
+          }>
+        }
+      }
+      http: {
+        stream: (url: string) => AsyncGenerator<
+          { text: string },
+          unknown,
+          unknown
+        > & {
+          result: Promise<{ status: number; ok: boolean; text: string }>
+        }
+      }
+    }
+    const reply = eng.model.stream({
+      model: 'claude-sonnet-4-6',
+      prompt: 'ping',
+    })
+    expect(reply.result).toBeInstanceOf(Promise)
+    const pieces: string[] = []
+    for await (const piece of reply) {
+      pieces.push(piece.text)
+    }
+    const finalModelRes = await reply.result
+    expect(sawModelStreamHook).toBe(false)
+    expect(sawModelCompleteHook).toBe(true)
+    expect(pieces).toEqual(['from model.complete'])
+    expect(finalModelRes.isAnswered).toBe(true)
+    expect(finalModelRes.model).toBe('claude-sonnet-4-6')
+
+    // HookStream.result on $.http.stream
+    setGuardedHttpTransportForTests(async () => ({
+      status: 200,
+      headers: { 'content-type': 'text/plain' },
+      readTextUpTo: async () => 'chunked-http',
+      readBytesStrict: async () => Buffer.from('chunked-http'),
+      async *streamText() {
+        yield 'chunked-http'
+      },
+      discard: () => {},
+    }))
+    try {
+      const httpReply = eng.http.stream('https://example.com/stream')
+      expect(httpReply.result).toBeInstanceOf(Promise)
+      const httpChunks: string[] = []
+      for await (const c of httpReply) {
+        httpChunks.push(c.text)
+      }
+      const httpRes = await httpReply.result
+      expect(httpChunks).toEqual(['chunked-http'])
+      expect(httpRes.status).toBe(200)
+      expect(httpRes.ok).toBe(true)
+    } finally {
+      setGuardedHttpTransportForTests(undefined)
+    }
+
+    // Early close rejects .result with gold message
+    const early = wrapHookStream(async function* () {
+      yield 'one'
+      yield 'two'
+      return 'done'
+    })
+    expect(await early.next()).toEqual({ done: false, value: 'one' })
+    await early.return('cancelled')
+    await expect(early.result).rejects.toThrow(
+      'the stream was closed before its result',
+    )
+  })
+
+  test('Post-D P1-3: buildSandboxedPluginCommand uses bash (not /bin/sh) and PTY terminal closes in finally on error', async () => {
+    const enabledSpy = spyOn(
+      SandboxManager,
+      'isSandboxingEnabled',
+    ).mockReturnValue(true)
+    const wrapSpy = spyOn(SandboxManager, 'wrapWithSandbox').mockImplementation(
+      async (cmd: string) => cmd,
+    )
+    spies.push(enabledSpy, wrapSpy)
+    const built = await buildSandboxedPluginCommand(
+      ['echo', "hello\nworld's"],
+      {},
+      false,
+    )
+    expect(built.shell).toBe('bash')
+    expect(built.args[0]).toBe('-c')
+    expect(built.args[1]).toContain("$'")
+
+    // Verify PTY close runs in finally even when proc.exited rejects
+    const procSrc = readFileSync(
+      join(ROOT, 'src/utils/plugins/functionHooks/processAndIo.ts'),
+      'utf8',
+    )
+    const finallyBlock = procSrc.slice(
+      procSrc.indexOf('const exitCode = await proc.exited'),
+      procSrc.indexOf(
+        '// Fall through to standard spawn if PTY allocation failed',
+      ),
+    )
+    expect(finallyBlock).toContain('finally {')
+    expect(finallyBlock.indexOf('proc.terminal?.close()')).toBeGreaterThan(
+      finallyBlock.indexOf('finally {'),
+    )
+  })
+
+  test('Post-D P1-4: openCallStreams cleans up on throw/unload, runInterfaceCall streams over worker IPC, passed_by forwards from worker, and dialogClients cleans up', async () => {
+    // 1. openCallStreams cleans up on throw & unload
+    let cleanedUp = false
+    fhState().ownedTables.set('stream-err-mod', {
+      svc: {
+        failing: async function* () {
+          try {
+            yield 'first'
+            throw new Error('boom mid-stream')
+          } finally {
+            cleanedUp = true
+          }
+        },
+        hanging: async function* () {
+          try {
+            yield 'hello'
+            await new Promise(() => {})
+          } finally {
+            cleanedUp = true
+          }
+        },
+      },
+    })
+    const beforeCount = getOpenCallStreamCountForTests()
+    expect(
+      await callPluginInterface(
+        'stream-err-mod',
+        { name: 'svc', method: 'failing' },
+        [],
+        [],
+        undefined,
+        { stream: 901 },
+      ),
+    ).toEqual({ done: false, value: 'first' })
+    expect(getOpenCallStreamCountForTests()).toBe(beforeCount + 1)
+    await expect(
+      callPluginInterface(
+        'stream-err-mod',
+        { name: 'svc', method: 'failing' },
+        [],
+        [],
+        undefined,
+        { stream: 901 },
+      ),
+    ).rejects.toThrow('boom mid-stream')
+    expect(getOpenCallStreamCountForTests()).toBe(beforeCount)
+
+    cleanedUp = false
+    await callPluginInterface(
+      'stream-err-mod',
+      { name: 'svc', method: 'hanging' },
+      [],
+      [],
+      undefined,
+      { stream: 902 },
+    )
+    expect(getOpenCallStreamCountForTests()).toBe(beforeCount + 1)
+    closeCallStreamsForEnvironment('stream-err-mod')
+    expect(getOpenCallStreamCountForTests()).toBe(beforeCount)
+    await new Promise(r => setTimeout(r, 10))
+    expect(cleanedUp).toBe(true)
+
+    // 2. dialogClientsBySite stores and clears on empty/null
+    setDialogClientsForSite('pane:1', [{ id: 'c1' }])
+    expect(getDialogClientsForSite('pane:1')).toEqual([{ id: 'c1' }])
+    setDialogClientsForSite('pane:1', [])
+    expect(getDialogClientsForSite('pane:1')).toBeUndefined()
+
+    // 3. Real worker: runInterfaceCall({ stream: true }) uses callInterfaceStream & worker emits passed_by
+    const ifaceModDir = join(tempDir, 'iface-stream-mod')
+    mkdirSync(join(ifaceModDir, 'hooks'), { recursive: true })
+    writeFileSync(
+      join(ifaceModDir, 'hooks', 'register.ts'),
+      [
+        'export const register = (on) => {',
+        "  on('engine.create', async (_$, e, next) => {",
+        '    const out = await next(e)',
+        '    return {',
+        '      ...out,',
+        '      demo: {',
+        '        async *ticks(input) {',
+        "          yield { n: 1, tag: input?.tag ?? '' }",
+        "          yield { n: 2, tag: input?.tag ?? '' }",
+        '          return { total: 2 }',
+        '        },',
+        '      },',
+        '    }',
+        '  })',
+        '}',
+      ].join('\n'),
+    )
+    const worker = new FunctionHooksWorkerClient()
+    const prevWorker = fhState().functionHooksWorker
+    fhState().functionHooksWorker = worker
+    try {
+      const loaded = await worker.load({
+        name: 'iface-stream-mod',
+        path: ifaceModDir,
+      })
+      expect(loaded.type).toBe('loaded')
+      await worker.engineCreate({}, ['iface-stream-mod'])
+      const streamRes = runInterfaceCall(
+        {
+          owner: 'iface-stream-mod',
+          name: 'demo',
+          method: 'ticks',
+          args: [{ tag: 'w' }],
+          stream: true,
+        },
+        'caller',
+      ) as AsyncGenerator<{ n: number; tag: string }, { total: number }>
+      const items: Array<{ n: number; tag: string }> = []
+      let ret: { total: number } | undefined
+      while (true) {
+        const s = await streamRes.next()
+        if (s.done) {
+          ret = s.value
+          break
+        }
+        items.push(s.value)
+      }
+      expect(items).toEqual([
+        { n: 1, tag: 'w' },
+        { n: 2, tag: 'w' },
+      ])
+      expect(ret).toEqual({ total: 2 })
+    } finally {
+      fhState().functionHooksWorker = prevWorker
+      await worker.stop()
+    }
+
+    // Verify worker emits passed_by and closes call streams on unload
+    const workerSrc = readFileSync(
+      join(ROOT, 'src/utils/plugins/functionHooksWorker.ts'),
+      'utf8',
+    )
+    expect(workerSrc).toContain("type: 'passed_by'")
+    expect(workerSrc).toContain('closeCallStreamsForEnvironment')
+    expect(workerSrc).toContain('setDialogClientsForSite')
+  })
+
+  test('Post-D P2-1 & P2-2: TranscriptComponents forwards ui.title progress, Spinner fixes fallbackVerb loop, SystemTextMessage wires resolveTurnCompletionVerbWithHooks', () => {
+    expect(mapUiTitleProgressToTerminalProgress('busy')).toEqual({
+      state: 'indeterminate',
+    })
+    expect(mapUiTitleProgressToTerminalProgress('none')).toEqual({
+      state: 'completed',
+    })
+    expect(mapUiTitleProgressToTerminalProgress(42.6)).toEqual({
+      state: 'running',
+      percentage: 43,
+    })
+    expect(mapUiTitleProgressToTerminalProgress(undefined)).toBeNull()
+
+    const transcriptSrc = readFileSync(
+      join(ROOT, 'src/screens/repl/TranscriptComponents.tsx'),
+      'utf8',
+    )
+    expect(transcriptSrc).toContain('res.progress')
+    expect(transcriptSrc).toContain('HookTitleProgressEffect')
+
+    const spinnerSrc = readFileSync(
+      join(ROOT, 'src/components/Spinner.tsx'),
+      'utf8',
+    )
+    expect(spinnerSrc).toContain('initialFallbackVerbRef')
+    expect(spinnerSrc).not.toContain('}, [fallbackVerb]);')
+
+    const sysMsgSrc = readFileSync(
+      join(ROOT, 'src/components/messages/SystemTextMessage.tsx'),
+      'utf8',
+    )
+    expect(sysMsgSrc).toContain('resolveTurnCompletionVerbWithHooks')
+  })
+
+  test('Post-D P2-3: session.usage populates context.breakdown when requested, and awakeHolds drives preventSleep + clears on unload', async () => {
+    // 1. session.usage breakdown
+    const noBreakdown = (await handleHostOp(
+      'session.usage',
+      [{}],
+      'usage-mod',
+    )) as { context: { window: number; breakdown?: Record<string, unknown> } }
+    expect(noBreakdown.context.breakdown).toBeUndefined()
+
+    const summary = (await handleHostOp(
+      'session.usage',
+      [{ breakdown: 'summary', columns: 80 }],
+      'usage-mod',
+    )) as { context: { window: number; breakdown?: Record<string, unknown> } }
+    expect(summary.context.breakdown).toBeDefined()
+    expect(Array.isArray(summary.context.breakdown?.categories)).toBe(true)
+    expect(typeof summary.context.breakdown?.totalTokens).toBe('number')
+    expect(typeof summary.context.breakdown?.maxTokens).toBe('number')
+    expect(summary.context.breakdown?.messageBreakdown).toBeUndefined()
+
+    const full = (await handleHostOp(
+      'session.usage',
+      [{ breakdown: 'full', columns: 80 }],
+      'usage-mod',
+    )) as { context: { window: number; breakdown?: Record<string, unknown> } }
+    expect(full.context.breakdown).toBeDefined()
+    expect(Array.isArray(full.context.breakdown?.gridRows)).toBe(true)
+
+    // 2. awakeHolds calls host preventSleep driver on transitions & clears on unload
+    const events: string[] = []
+    setSessionAwakeDriver({
+      start: () => events.push('start'),
+      stop: () => events.push('stop'),
+    })
+    try {
+      setSessionAwakeHold('awake-mod', true)
+      setSessionAwakeHold('awake-mod', true) // idempotent: no duplicate start
+      expect(hasSessionAwakeHold()).toBe(true)
+      expect(getSessionAwakeHolders()).toEqual(['awake-mod'])
+      expect(events).toEqual(['start'])
+
+      unloadModule('awake-mod')
+      expect(hasSessionAwakeHold()).toBe(false)
+      expect(getSessionAwakeHolders()).toEqual([])
+      expect(events).toEqual(['start', 'stop'])
+    } finally {
+      setSessionAwakeDriver(null)
+    }
   })
 })

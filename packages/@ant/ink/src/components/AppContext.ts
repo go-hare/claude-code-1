@@ -2,6 +2,7 @@ import { createContext } from 'react'
 import type { DOMElement } from '../core/dom.js'
 import type { ClickEvent } from '../core/events/click-event.js'
 import type { FocusManager } from '../core/focus.js'
+import type { KeyHoldAsker } from '../core/keyHold.js'
 import type { TerminalImages } from '../core/terminalImages.js'
 
 /** densable `subscribeClicks` listener — hit node (or null) + ClickEvent (or null). */
@@ -61,6 +62,11 @@ export type Props = {
    * allocate/transmit/free here; onRender drains.
    */
   readonly terminalImages: TerminalImages | null
+  /**
+   * Official 2.1.334 (`K_().askKeys`): register an async key interceptor on
+   * App's `KeyHold` queue. Unconsumed keys replay through normal dispatch.
+   */
+  readonly askKeys?: (asker: KeyHoldAsker) => () => void
 }
 
 /**

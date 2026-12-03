@@ -1113,6 +1113,12 @@ type HistorySessionState = {
   cleanupRegistered: boolean
   lastAddedEntry: LogEntry | null
   /**
+   * Official 2.1.334 (`chunk-2m2mmnwq.js` `lastStoredEntry`): last entry stored
+   * regardless of `armUndo`, used for consecutive-duplicate suppression while
+   * keeping `lastAddedEntry` reserved for interactive undo (`armUndo !== false`).
+   */
+  lastStoredEntry: LogEntry | null
+  /**
    * densable `VDo`: last addToHistory was a consecutive-duplicate suppress.
    * removeLastFromHistory then only clears this flag (no entry to undo).
    */
@@ -1137,6 +1143,7 @@ const historySessionStateSlot = new RootSessionSlot<HistorySessionState>(
     currentFlushPromise: null,
     cleanupRegistered: false,
     lastAddedEntry: null,
+    lastStoredEntry: null,
     lastAddWasDeduped: false,
     skippedHistoryKeys: new Set<string>(),
     inFlightFlushEntries: null,
@@ -1231,51 +1238,52 @@ async function immediateFlushHistory(
     return true
   }
 
-  // Snapshot — concurrent adds may push to pendingEntries during the write.
-  const snapshot = state.pendingEntries.slice()
-  state.inFlightFlushEntries = new Set(snapshot)
-  try {
-    return await withHistoryFileWriteLock(historyPath, async () => {
-      let release: (() => Promise<void>) | undefined
-      try {
-        // Ensure the file exists before acquiring lock (append mode creates if missing)
-        await writeFile(historyPath, '', {
-          encoding: 'utf8',
-          mode: 0o600,
-          flag: 'a',
-        })
+  return await withHistoryFileWriteLock(historyPath, async () => {
+    if (state.pendingEntries.length === 0) {
+      return true
+    }
+    // Snapshot inside the write lock so concurrent flushes never snapshot and
+    // append the same pending entries twice.
+    const snapshot = state.pendingEntries.slice()
+    state.inFlightFlushEntries = new Set(snapshot)
+    let release: (() => Promise<void>) | undefined
+    try {
+      // Ensure the file exists before acquiring lock (append mode creates if missing)
+      await writeFile(historyPath, '', {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'a',
+      })
 
-        release = await lock(historyPath, {
-          stale: 10000,
-          retries: {
-            retries: 3,
-            minTimeout: 50,
-          },
-          onCompromised: (err: unknown) => {
-            logForDebugging(`History lock compromised: ${err}`)
-          },
-        })
+      release = await lock(historyPath, {
+        stale: 10000,
+        retries: {
+          retries: 3,
+          minTimeout: 50,
+        },
+        onCompromised: (err: unknown) => {
+          logForDebugging(`History lock compromised: ${err}`)
+        },
+      })
 
-        const jsonLines = snapshot.map(entry => jsonStringify(entry) + '\n')
-        await appendFile(historyPath, jsonLines.join(''), { mode: 0o600 })
+      const jsonLines = snapshot.map(entry => jsonStringify(entry) + '\n')
+      await appendFile(historyPath, jsonLines.join(''), { mode: 0o600 })
 
-        // densable: only drop the snapshotted entries (identity), keep concurrent adds
-        const written = new Set(snapshot)
-        state.pendingEntries = state.pendingEntries.filter(e => !written.has(e))
-        return true
-      } catch (error) {
-        logForDebugging(`Failed to write prompt history: ${error}`)
-        // Keep pendingEntries intact so retry / cleanup can re-attempt.
-        return false
-      } finally {
-        if (release) {
-          await release().catch(() => {})
-        }
+      // densable: only drop the snapshotted entries (identity), keep concurrent adds
+      const written = new Set(snapshot)
+      state.pendingEntries = state.pendingEntries.filter(e => !written.has(e))
+      return true
+    } catch (error) {
+      logForDebugging(`Failed to write prompt history: ${error}`)
+      // Keep pendingEntries intact so retry / cleanup can re-attempt.
+      return false
+    } finally {
+      state.inFlightFlushEntries = null
+      if (release) {
+        await release().catch(() => {})
       }
-    })
-  } finally {
-    state.inFlightFlushEntries = null
-  }
+    }
+  })
 }
 
 /**
@@ -1314,11 +1322,13 @@ async function flushPromptHistory(
       // Avoid trying again in a hot loop
       await sleep(500)
       // densable: success → reset retries; failure → increment
-      state.currentFlushPromise = flushPromptHistory(
-        state,
-        ok ? 0 : retries + 1,
-      )
-      void state.currentFlushPromise
+      if (!state.isWriting) {
+        state.currentFlushPromise = flushPromptHistory(
+          state,
+          ok ? 0 : retries + 1,
+        )
+        void state.currentFlushPromise
+      }
     }
   }
 }
@@ -1337,10 +1347,11 @@ async function addToPromptHistory(
   const sessionId = getSessionId()
   const armUndo = options?.armUndo !== false
 
-  // densable `_ty` / VDo — consecutive duplicate suppress
+  // densable `_ty` / VDo — consecutive duplicate suppress (against lastStoredEntry
+  // so `{ armUndo: false }` entries still deduplicate consecutive identical prompts).
   if (
     isConsecutiveDuplicateHistory(
-      state.lastAddedEntry,
+      state.lastStoredEntry,
       entry,
       project,
       sessionId,
@@ -1395,12 +1406,15 @@ async function addToPromptHistory(
   }
 
   state.pendingEntries.push(logEntry)
+  state.lastStoredEntry = logEntry
   if (armUndo) {
     state.lastAddedEntry = logEntry
     state.lastAddWasDeduped = false
   }
-  state.currentFlushPromise = flushPromptHistory(state, 0)
-  void state.currentFlushPromise
+  if (!state.isWriting) {
+    state.currentFlushPromise = flushPromptHistory(state, 0)
+    void state.currentFlushPromise
+  }
 }
 
 /**
@@ -1727,6 +1741,7 @@ export function clearPendingHistoryEntries(): void {
   state.pendingEntries = []
   state.clearedDrafts = []
   state.lastAddedEntry = null
+  state.lastStoredEntry = null
   state.lastAddWasDeduped = false
   state.skippedHistoryKeys.clear()
   state.inFlightFlushEntries = null
@@ -1750,6 +1765,9 @@ export function removeLastFromHistory(): void {
   if (!state.lastAddedEntry) return
   const entry = state.lastAddedEntry
   state.lastAddedEntry = null
+  if (state.lastStoredEntry === entry) {
+    state.lastStoredEntry = null
+  }
 
   const idx = state.pendingEntries.lastIndexOf(entry)
   if (idx !== -1) {

@@ -50,6 +50,31 @@ const BLOCKED_CA_ENTRIES: ReadonlyArray<{ certificate: string; key: string }> =
   [
     {
       certificate:
+        '86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b',
+      key: '8d417db2dd8bf5e3084d1e3f196d583849d81bdd4c00c70b9d39369e96b8c782',
+    },
+    {
+      certificate:
+        'bc4d809b15189d78db3e1d8cf4f9726a795da1643ca5f1358e1ddb0edc0d7eb3',
+      key: 'eabc185c4e82d942b1a5978ba3c0181487d6b3b9974e5c49f72f6d0bd9637150',
+    },
+    {
+      certificate:
+        '40f6af0346a99aa1cd1d555a4e9cce62c7f9634603ee406615833dc8c8d00367',
+      key: '376a1a7082a593dccc20d561d119e9ab8d30f11cc321d0a37fa41f0df284e01c',
+    },
+    {
+      certificate:
+        '125609aa301da0a249b97a8239cb6a34216f44dcac9f3954b14292f2e8c8608f',
+      key: 'b7408b4d2be0238ba37004dd34e276c6019bd2f24c9db7d4980f5f6c359a4bcc',
+    },
+    {
+      certificate:
+        '0d74ef67c88de3560365e225aef976f915e901347b73352d81ab5b4132bb2150',
+      key: '941ea0cbce0926d9f34ec667cee669b61fd39f4338fa0b91048d5749d8880d25',
+    },
+    {
+      certificate:
         '1997770a5633fb6d0440abf7d7e87e15d795f094f8c2959dadb00e785866bf48',
       key: '1cbbd4cb5eec6a287e34636c07c78378fa3eb3c6d3fb0563286870f283d87034',
     },
@@ -120,10 +145,10 @@ const BLOCKED_CA_ENTRIES: ReadonlyArray<{ certificate: string; key: string }> =
     },
   ]
 
-const BLOCKED_CA_CERT_HASHES = new Set(
+export const BLOCKED_CA_CERT_HASHES: ReadonlySet<string> = new Set(
   BLOCKED_CA_ENTRIES.map(e => e.certificate),
 )
-const BLOCKED_CA_KEY_HASHES = new Set([
+export const BLOCKED_CA_KEY_HASHES: ReadonlySet<string> = new Set([
   ...BLOCKED_CA_ENTRIES.map(e => e.key),
   'ebed6475c2c2d80fcb199f3fe8dd6e6b3ce60b77eb15d4e42c3dec0c6f5b5105',
   '49dd353dc2b919a3770645117d0e60c16115e7d1bc259eefe734b00ea434fe5f',
@@ -470,6 +495,17 @@ export const getCACertificates = memoizePerHost((): string[] | undefined => {
   /* eslint-enable @typescript-eslint/no-require-imports */
 
   const certs: string[] = []
+  const pushFilteredCerts = (
+    rawCerts: readonly string[],
+    sourceLabel: string,
+  ): void => {
+    for (const raw of rawCerts) {
+      const cleaned = withoutBlockedCerts(raw, sourceLabel)
+      if (cleaned !== undefined) {
+        certs.push(cleaned)
+      }
+    }
+  }
 
   if (useSystemCA) {
     // Load system CA store (Bun API)
@@ -478,7 +514,7 @@ export const getCACertificates = memoizePerHost((): string[] | undefined => {
     ).getCACertificates
     const systemCAs = getCACerts?.('system')
     if (systemCAs && systemCAs.length > 0) {
-      certs.push(...systemCAs)
+      pushFilteredCerts(systemCAs, 'system')
       logForDebugging(
         `CA certs: Loaded ${certs.length} system CA certificates (--use-system-ca)`,
       )
@@ -491,31 +527,35 @@ export const getCACertificates = memoizePerHost((): string[] | undefined => {
       return undefined
     } else {
       // System CA API returned empty or unavailable; fall back to bundled root certs
-      certs.push(...tls.rootCertificates)
+      pushFilteredCerts(tls.rootCertificates, 'bundled')
       logForDebugging(
         `CA certs: Loaded ${certs.length} bundled root certificates as base (--use-system-ca fallback)`,
       )
     }
   } else {
     // Must include bundled Mozilla CAs as base since ca replaces defaults
-    certs.push(...tls.rootCertificates)
+    pushFilteredCerts(tls.rootCertificates, 'bundled')
     logForDebugging(
       `CA certs: Loaded ${certs.length} bundled root certificates as base`,
     )
   }
 
-  // Append extra certs from file
+  // Append extra certs from file (filtered through revoked CA deny-list matching gold oe()/at())
   let parsedExtraCerts: string | undefined
   if (extraCertsPath) {
     try {
       const extraCert = getFsImplementation().readFileSync(extraCertsPath, {
         encoding: 'utf8',
       })
-      parsedExtraCerts = parseExtraCACertificatesContent(
+      const salvagedExtra = parseExtraCACertificatesContent(
         extraCert,
         tls,
         extraCertsPath,
       )
+      parsedExtraCerts =
+        salvagedExtra !== undefined
+          ? withoutBlockedCerts(salvagedExtra, 'NODE_EXTRA_CA_CERTS')
+          : undefined
       if (parsedExtraCerts !== undefined) {
         certs.push(parsedExtraCerts)
         logForDebugging(

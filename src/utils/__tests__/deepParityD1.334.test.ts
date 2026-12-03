@@ -2,9 +2,11 @@ import { afterEach, describe, expect, test } from 'bun:test'
 import { execFileSync } from 'child_process'
 import { createHash, X509Certificate } from 'crypto'
 import {
+  chmodSync,
   constants as fsConstants,
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -23,6 +25,7 @@ import {
 import { resolveDefaultPickerModelPick } from 'src/components/ModelPicker.js'
 import {
   ADMIN_LIMIT_OVERAGE_REASONS,
+  defaultProbeModelAccess,
   isSpendLimitOrOutOfCreditsError,
   probeUnrecognizedGatewayModelRefusalFallback,
   resolveAccessFallbackModel,
@@ -35,10 +38,13 @@ import {
 } from 'src/services/compact/compact.js'
 import {
   attachLinuxDirWatchTree,
+  awaitPendingLinuxDirWatches,
+  collectIgnoredLinuxWatchDirs,
   createSimpleLinuxDirWatcher,
   diffBashEditDiffSnapshot,
   disposeBashEditDiffSnapshot,
   takeBashEditDiffSnapshot,
+  trackPendingLinuxDirWatch,
 } from 'src/tools/BashTool/bashEditDiff.js'
 import {
   hasDesignSyncRepoArtifactJson,
@@ -51,8 +57,15 @@ import type {
   UserMessage,
 } from 'src/types/message.js'
 import { getQueuedCommandAttachments } from 'src/utils/attachments/tasksTeamsHooks.js'
-import { withoutBlockedCerts } from 'src/utils/caCerts.js'
+import {
+  BLOCKED_CA_CERT_HASHES,
+  BLOCKED_CA_KEY_HASHES,
+  clearCACertsCache,
+  getCACertificates,
+  withoutBlockedCerts,
+} from 'src/utils/caCerts.js'
 import { readTextFileWithFifoTimeout } from 'src/utils/file.js'
+import { getFsImplementation } from 'src/utils/fsOperations.js'
 import {
   cloneFileStateCache,
   createFileStateCacheWithSizeLimit,
@@ -357,15 +370,33 @@ describe('Wave D1 Deep Alignment Remediation (2.1.334)', () => {
     await disposeBashEditDiffSnapshot(snap)
   })
 
-  test('#10 Named pipe (FIFO) non-blocking open flags + approved-handle 20s timeout & delayed writer delivery', async () => {
+  test('#10 Named pipe (FIFO) blocking readOpenFlags + non-blocking FIFO probe + 20s timeout & fsOperations.readFile FIFO wiring', async () => {
     if (process.platform === 'win32') return
-    // POSIX readOpenFlags must include O_NONBLOCK | O_NOCTTY | O_NOFOLLOW
+    // P1-1: POSIX readOpenFlags MUST NOT include O_NONBLOCK (regular files are
+    // reopened blocking after non-blocking FIFO probe, matching gold Qee).
     const flags = readOpenFlags('macos')
-    expect((flags & (fsConstants.O_NONBLOCK ?? 0)) !== 0).toBe(true)
+    expect((flags & (fsConstants.O_NONBLOCK ?? 0)) === 0).toBe(true)
     expect((flags & (fsConstants.O_NOCTTY ?? 0)) !== 0).toBe(true)
     expect((flags & (fsConstants.O_NOFOLLOW ?? 0)) !== 0).toBe(true)
+    const linuxFlags = readOpenFlags('linux')
+    expect((linuxFlags & (fsConstants.O_NONBLOCK ?? 0)) === 0).toBe(true)
 
     const dir = makeTempDir('fifo-334-')
+    // Regular file opens blocking (polledPipe is undefined)
+    const regularPath = join(dir, 'regular.txt')
+    writeFileSync(regularPath, 'hello regular\n')
+    const openedReg = await openReadBoundToApproval(
+      regularPath,
+      approvedPathSetFor(regularPath),
+    )
+    try {
+      expect(openedReg.polledPipe).toBeUndefined()
+      const content = await openedReg.handle.readFile({ encoding: 'utf8' })
+      expect(content).toBe('hello regular\n')
+    } finally {
+      await openedReg.close()
+    }
+
     const fifoPath = join(dir, '.env')
     execFileSync('mkfifo', [fifoPath])
 
@@ -417,6 +448,20 @@ describe('Wave D1 Deep Alignment Remediation (2.1.334)', () => {
     await expect(
       readTextFileWithFifoTimeout(fifoPath, { writerWaitMs: 60 }),
     ).rejects.toThrow(NamedPipeTimeoutError)
+
+    // 4. P1-6: getFsImplementation().readFile routes FIFO UTF-8 reads through
+    // readTextFileWithFifoTimeout so delayed writers deliver content safely.
+    const fsWriteTimer = setTimeout(() => {
+      writeFileSync(fifoPath, 'FROM_FS_READFILE=ok\n')
+    }, 25)
+    try {
+      const fsContent = await getFsImplementation().readFile(fifoPath, {
+        encoding: 'utf8',
+      })
+      expect(fsContent).toContain('FROM_FS_READFILE=ok')
+    } finally {
+      clearTimeout(fsWriteTimer)
+    }
   })
 
   test('#441 macOS sandbox CA builder filters blocked certs, uses 0o600 mode, caches in HostSlot, and rebuilds if temp file deleted', async () => {
@@ -868,5 +913,278 @@ telemetry:
     expect(txt).toContain('## HARD BLOCK')
     expect(txt).toContain('## SOFT BLOCK')
     expect(txt).toContain('## ALLOW (exceptions)')
+  })
+
+  test('P0-1: revoked CA deny-list has all 19 gold entries and getCACertificates applies withoutBlockedCerts', () => {
+    expect(BLOCKED_CA_CERT_HASHES.size).toBe(19)
+    const restoredPairs: ReadonlyArray<[string, string]> = [
+      [
+        '86a1ecba089c4a8d3bbe2734c612ba341d813e043cf9e8a862cd5c57a36bbe6b',
+        '8d417db2dd8bf5e3084d1e3f196d583849d81bdd4c00c70b9d39369e96b8c782',
+      ],
+      [
+        'bc4d809b15189d78db3e1d8cf4f9726a795da1643ca5f1358e1ddb0edc0d7eb3',
+        'eabc185c4e82d942b1a5978ba3c0181487d6b3b9974e5c49f72f6d0bd9637150',
+      ],
+      [
+        '40f6af0346a99aa1cd1d555a4e9cce62c7f9634603ee406615833dc8c8d00367',
+        '376a1a7082a593dccc20d561d119e9ab8d30f11cc321d0a37fa41f0df284e01c',
+      ],
+      [
+        '125609aa301da0a249b97a8239cb6a34216f44dcac9f3954b14292f2e8c8608f',
+        'b7408b4d2be0238ba37004dd34e276c6019bd2f24c9db7d4980f5f6c359a4bcc',
+      ],
+      [
+        '0d74ef67c88de3560365e225aef976f915e901347b73352d81ab5b4132bb2150',
+        '941ea0cbce0926d9f34ec667cee669b61fd39f4338fa0b91048d5749d8880d25',
+      ],
+    ]
+    for (const [certHash, keyHash] of restoredPairs) {
+      expect(BLOCKED_CA_CERT_HASHES.has(certHash)).toBe(true)
+      expect(BLOCKED_CA_KEY_HASHES.has(keyHash)).toBe(true)
+    }
+    // 19 entry keys + 8 extra SPKI key hashes from gold `ehi` = 27
+    expect(BLOCKED_CA_KEY_HASHES.size).toBe(27)
+
+    // Verify getCACertificates loads & filters NODE_EXTRA_CA_CERTS without dropping valid certs
+    const dir = makeTempDir('ca-store-334-')
+    const extraPath = join(dir, 'extra.pem')
+    writeFileSync(extraPath, `${TEST_CORP_CA_PEM}\n`)
+    setEnv('NODE_EXTRA_CA_CERTS', extraPath)
+    clearCACertsCache()
+    try {
+      const store = getCACertificates()
+      expect(store).toBeDefined()
+      expect(store!.some(pem => pem.includes('MIIBfjCCASWgAwIBAgIUAoR6'))).toBe(
+        true,
+      )
+    } finally {
+      clearCACertsCache()
+    }
+  })
+
+  test('P1-2/P1-3: Linux watcher tracks pending reattach, closes FDs on maxWatches, skips ignored dirs, preserves diff-tree symlink-to-file T hunks, and ignores untouched large files', async () => {
+    const repo = makeTempDir('bash-diff-p12-334-')
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo })
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], {
+      cwd: repo,
+    })
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo })
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n')
+    mkdirSync(join(repo, 'node_modules', 'pkg'), { recursive: true })
+    writeFileSync(join(repo, 'node_modules', 'pkg', 'index.js'), 'export {}\n')
+    mkdirSync(join(repo, 'src', 'sub'), { recursive: true })
+    writeFileSync(join(repo, 'src', 'sub', 'a.txt'), 'secret target A\n')
+    symlinkSync('src/sub/a.txt', join(repo, 'link-to-file.txt'))
+    // Large tracked file (> MAX_HUNK_CHARS = 128 KiB)
+    const largePath = join(repo, 'big.txt')
+    writeFileSync(largePath, 'A'.repeat(160 * 1024))
+    execFileSync('git', ['add', '.'], { cwd: repo })
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo })
+
+    // 1. P1-3: collectIgnoredLinuxWatchDirs populates ignored dirs so attachLinuxDirWatchTree skips node_modules
+    const ignoredDirs = await collectIgnoredLinuxWatchDirs(repo)
+    expect(ignoredDirs.has(join(repo, 'node_modules'))).toBe(true)
+    const watched: string[] = []
+    const watchState = createSimpleLinuxDirWatcher(repo, repo, () => {})
+    for (const d of ignoredDirs) watchState.ignored.add(d)
+    watchState.attachWatch = (dirPath: string) => {
+      watched.push(dirPath)
+      watchState.watchers.set(dirPath, {
+        close() {},
+      } as unknown as ReturnType<typeof import('fs').watch>)
+      return true
+    }
+    await attachLinuxDirWatchTree(watchState, repo)
+    expect(watched).toContain(join(repo, 'src', 'sub'))
+    expect(watched.some(p => p.includes('node_modules'))).toBe(false)
+
+    // 2. P1-3: hitting maxWatches closes ALL opened watchers immediately (zero FD leak)
+    let closedCount = 0
+    const capped = createSimpleLinuxDirWatcher(repo, repo, () => {})
+    capped.maxWatches = 1
+    capped.attachWatch = (dirPath: string) => {
+      capped.watchers.set(dirPath, {
+        close() {
+          closedCount++
+        },
+      } as unknown as ReturnType<typeof import('fs').watch>)
+      return true
+    }
+    await attachLinuxDirWatchTree(capped, repo)
+    expect(capped.failed).toBe(true)
+    expect(capped.watchers.size).toBe(0)
+    expect(closedCount).toBe(1)
+
+    // 3. P1-2: pending reattach promise is awaited; timeout marks failed & falls back to git diff-tree
+    let neverResolvesClosed = 0
+    const pendingWatcher = createSimpleLinuxDirWatcher(repo, repo, () => {})
+    pendingWatcher.watchers.set(repo, {
+      close() {
+        neverResolvesClosed++
+      },
+    } as unknown as ReturnType<typeof import('fs').watch>)
+    trackPendingLinuxDirWatch(
+      pendingWatcher,
+      new Promise<void>(() => {
+        // intentionally never settles
+      }),
+    )
+    expect(await awaitPendingLinuxDirWatches(pendingWatcher, 20)).toBe(false)
+    expect(pendingWatcher.failed).toBe(true)
+    expect(pendingWatcher.watchers.size).toBe(0)
+    expect(neverResolvesClosed).toBe(1)
+
+    // 4. P1-3: untouched large tracked file in observedPaths does NOT falsely report unavailable
+    const snap = await takeBashEditDiffSnapshot(repo)
+    expect(snap).not.toBeNull()
+    expect(snap).not.toBe('unavailable')
+    if (!snap || snap === 'unavailable') throw new Error('expected snapshot')
+    try {
+      snap.observedPaths = new Set([largePath])
+      const untouchedDiff = await diffBashEditDiffSnapshot(snap)
+      expect(untouchedDiff.unavailable).toBeUndefined()
+      expect(untouchedDiff.files).toEqual([])
+    } finally {
+      await disposeBashEditDiffSnapshot(snap)
+    }
+
+    // 5. P1-3: diff-tree fallback skips fromHost overwrite when symlink is replaced by regular file (status 'T')
+    const snap2 = await takeBashEditDiffSnapshot(repo)
+    expect(snap2).not.toBeNull()
+    expect(snap2).not.toBe('unavailable')
+    if (!snap2 || snap2 === 'unavailable') throw new Error('expected snapshot')
+    try {
+      const readFileState = createFileStateCacheWithSizeLimit(50)
+      readFileState.set(join(repo, 'link-to-file.txt'), {
+        content: 'secret target A\n',
+        timestamp: (snap2.commandStartedAt ?? Date.now()) - 1000,
+        offset: undefined,
+        limit: undefined,
+      })
+      unlinkSync(join(repo, 'link-to-file.txt'))
+      writeFileSync(join(repo, 'link-to-file.txt'), 'brand new regular file\n')
+      // Force diff-tree fallback by clearing observedPaths
+      snap2.observedPaths = undefined
+      const typeChangeDiff = await diffBashEditDiffSnapshot(snap2, undefined, {
+        readFileState,
+      })
+      const tcFile = typeChangeDiff.files.find(f =>
+        f.filePath.endsWith('link-to-file.txt'),
+      )
+      expect(tcFile).toBeDefined()
+      const tcLines = tcFile!.hunks.flatMap(h => h.lines).join('\n')
+      expect(tcLines).toContain('-src/sub/a.txt')
+      expect(tcLines).toContain('+brand new regular file')
+      expect(tcLines).not.toContain('secret target A')
+    } finally {
+      await disposeBashEditDiffSnapshot(snap2)
+    }
+  })
+
+  test('P1-4: defaultProbeModelAccess probes Bedrock/Vertex cleanly, handles 200/429/403/500/abort, and never throws', async () => {
+    // Non-Bedrock/Vertex returns undefined without calling createClient
+    let called = false
+    expect(
+      await defaultProbeModelAccess('claude-opus-4-7', {
+        provider: 'firstParty',
+        createClient: async () => {
+          called = true
+          throw new Error('should not be called')
+        },
+      }),
+    ).toBeUndefined()
+    expect(called).toBe(false)
+
+    // 200 -> 'accessible'
+    expect(
+      await defaultProbeModelAccess('us.anthropic.claude-opus-4-7', {
+        provider: 'bedrock',
+        createClient: async () => ({
+          messages: {
+            create: async () => ({ id: 'msg_ok' }),
+          },
+        }),
+      }),
+    ).toBe('accessible')
+
+    // 429 -> 'accessible' (rate-limited proves access)
+    expect(
+      await defaultProbeModelAccess('claude-opus-4-7@20260401', {
+        provider: 'vertex',
+        createClient: async () => ({
+          messages: {
+            create: async () => {
+              throw makeApiError(429, 'rate limited')
+            },
+          },
+        }),
+      }),
+    ).toBe('accessible')
+
+    // 403 / 404 -> 'inaccessible'
+    expect(
+      await defaultProbeModelAccess('us.anthropic.claude-opus-4-7', {
+        provider: 'bedrock',
+        createClient: async () => ({
+          messages: {
+            create: async () => {
+              throw makeApiError(403, 'AccessDeniedException')
+            },
+          },
+        }),
+      }),
+    ).toBe('inaccessible')
+
+    // 500 / unexpected error -> undefined (never throws)
+    expect(
+      await defaultProbeModelAccess('us.anthropic.claude-opus-4-7', {
+        provider: 'bedrock',
+        createClient: async () => ({
+          messages: {
+            create: async () => {
+              throw makeApiError(500, 'internal error')
+            },
+          },
+        }),
+      }),
+    ).toBeUndefined()
+
+    // Aborted signal -> undefined without invoking client
+    const ac = new AbortController()
+    ac.abort()
+    expect(
+      await defaultProbeModelAccess('us.anthropic.claude-opus-4-7', {
+        provider: 'bedrock',
+        signal: ac.signal,
+        createClient: async () => {
+          throw new Error('should not be called when aborted')
+        },
+      }),
+    ).toBeUndefined()
+  })
+
+  test('P2-3: sandbox CA builder writes atomically with 0o600 files, 0o700 outputDir, and leaves no temp files', async () => {
+    const dir = makeTempDir('ca-atomic-334-')
+    if (process.platform !== 'win32') {
+      chmodSync(dir, 0o755)
+    }
+    const sysCaPath = join(dir, 'sys.pem')
+    writeFileSync(sysCaPath, TEST_SYSTEM_CA_PEM)
+    const built = await getCachedMacOsSandboxCommandCaFile({
+      platform: 'macos',
+      systemCaPath: sysCaPath,
+      systemGitConfigPath: join(dir, 'no-gitconfig'),
+      outputDir: dir,
+      getCerts: () => [TEST_CORP_CA_PEM],
+    })
+    expect(built).toBeDefined()
+    if (process.platform !== 'win32') {
+      expect(statSync(dir).mode & 0o777).toBe(0o700)
+      expect(statSync(built!.path).mode & 0o777).toBe(0o600)
+      expect(statSync(built!.gitConfigPath).mode & 0o777).toBe(0o600)
+    }
+    const leftoverTmp = readdirSync(dir).filter(f => f.includes('.tmp-'))
+    expect(leftoverTmp).toEqual([])
   })
 })

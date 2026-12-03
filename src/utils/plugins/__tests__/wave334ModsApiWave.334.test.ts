@@ -774,10 +774,10 @@ describe('Wave 334 Mods API Wave (#159, #161-#196, #300, #322, #323, #336, #337,
   })
 
   test('#187 & #188 $.model.stream yields chunks and model result names model', async () => {
-    expect(FUNCTION_HOOK_EVENTS).toContain('model.stream')
+    expect(FUNCTION_HOOK_EVENTS).toContain('model.complete')
     installLiveMod('model-mod', [
       {
-        pattern: 'model.stream',
+        pattern: 'model.complete',
         hook: () => ({
           isAnswered: true,
           text: 'streamed answer',

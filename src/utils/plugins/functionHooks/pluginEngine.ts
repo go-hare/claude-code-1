@@ -39,7 +39,6 @@ import {
 } from './constants.js'
 import { runFunctionHookChain } from './hookChain.js'
 import { handleHostOp } from './hostOp.js'
-import { registerSessionWaitUntil } from './runtimeWave334.js'
 import {
   activeHookOriginAls,
   activeHookServingAls,
@@ -1103,38 +1102,29 @@ export function pluginEngine(
         return hostOp(environmentId, 'session.load', [rec])
       },
       waitUntil: (work: unknown, opts?: unknown) => {
-        // Official 2.1.334 (`ks`, #189): keep the Promise/AbortSignal on the
-        // worker/local side instead of cloning a Promise over MessagePort.
-        const label =
-          isEventRecord(opts) && typeof opts.label === 'string'
-            ? opts.label
-            : undefined
-        const ac = new AbortController()
-        let promise: Promise<unknown> | undefined
+        // Official 2.1.334 (`ks` in chunk-w7692969.js, #189): reject function
+        // arguments and bridge completion to the host via `ac.signal` so the
+        // host's `drainSessionWaitUntil()` genuinely waits for worker-side work.
+        const labelPrefix = `${mod.name}: $.session.waitUntil`
         if (typeof work === 'function') {
-          try {
-            promise = Promise.resolve(
-              (work as (signal: AbortSignal) => unknown)(ac.signal),
-            )
-          } catch (err) {
-            promise = Promise.reject(err)
-          }
-        } else if (
-          work !== null &&
-          (typeof work === 'object' || typeof work === 'function') &&
-          typeof (work as PromiseLike<unknown>).then === 'function'
-        ) {
-          promise = Promise.resolve(work)
+          throw new Error(`${labelPrefix} takes a promise, not a function`)
         }
-        if (promise !== undefined) {
-          const tracked = promise
-            .catch(() => undefined)
-            .finally(() => ac.abort())
-          registerSessionWaitUntil(mod.name, tracked)
-        }
-        void hostOp(environmentId, 'session.waitUntil', [
-          ...(label !== undefined ? [{ label }] : [{}]),
-        ]).catch(() => undefined)
+        const payload: Record<string, unknown> =
+          isEventRecord(opts) && 'label' in opts ? { label: opts.label } : {}
+        const ac = new AbortController()
+        void hostOpWithSignal(
+          environmentId,
+          'session.waitUntil',
+          payload,
+          ac.signal,
+        ).catch(() => undefined)
+        void Promise.resolve(work)
+          .catch(() => undefined)
+          .finally(() => {
+            setImmediate(() => {
+              ac.abort(new Error(`${labelPrefix} ended`))
+            })
+          })
         return undefined
       },
       compact: (input?: unknown) => {
@@ -1239,7 +1229,7 @@ export function pluginEngine(
               ...(init.redirect !== undefined && { redirect: init.redirect }),
             }
           : undefined
-        return (async function* () {
+        return wrapHookStream(async function* () {
           if (typeof url !== 'string' || url === '') {
             throw new Error(`${mod.name}: $.http.stream takes a URL`)
           }
@@ -1260,7 +1250,7 @@ export function pluginEngine(
             ],
             signal,
           )
-        })()
+        })
       },
     },
     process: {
@@ -1419,7 +1409,7 @@ export function pluginEngine(
         const normalized = isEventRecord(input)
           ? normalizeModelCompleteInput(input)
           : input
-        return (async function* () {
+        return wrapHookStream(async function* () {
           if (signal?.aborted === true) {
             return {
               isAnswered: false,
@@ -1433,7 +1423,7 @@ export function pluginEngine(
             [normalized],
             signal,
           )
-        })()
+        })
       },
       fork: (input: unknown) => hostOp(environmentId, 'model.fork', [input]),
       classify: (text: unknown, labels: unknown, options?: unknown) =>
@@ -1442,6 +1432,47 @@ export function pluginEngine(
     settings: engineSettings(mod.name, environmentId),
     env: hostTable('env', ['get', 'set'], environmentId),
     uiLog,
+  }
+}
+
+/**
+ * Official 2.1.334 (`I8` in chunk-w7692969.js): wrap an AsyncGenerator into a
+ * `HookStream<TChunk, TResult>` exposing an enumerable `.result` promise that
+ * resolves with the generator's final return value (or rejects if the stream
+ * throws or is closed before returning its result).
+ */
+export function wrapHookStream<TChunk, TResult>(
+  source:
+    | AsyncGenerator<TChunk, TResult, unknown>
+    | (() => AsyncGenerator<TChunk, TResult, unknown>),
+): AsyncGenerator<TChunk, TResult, unknown> & {
+  readonly result: Promise<TResult>
+} {
+  const deferred = Promise.withResolvers<TResult>()
+  deferred.promise.catch(() => {})
+  let settled = false
+  async function* wrapped(): AsyncGenerator<TChunk, TResult, unknown> {
+    const iter = typeof source === 'function' ? source() : source
+    try {
+      const value = yield* iter
+      settled = true
+      deferred.resolve(value)
+      return value
+    } catch (err) {
+      settled = true
+      deferred.reject(err)
+      throw err
+    } finally {
+      if (!settled) {
+        deferred.reject(new Error('the stream was closed before its result'))
+      }
+    }
+  }
+  return Object.defineProperty(wrapped(), 'result', {
+    value: deferred.promise,
+    enumerable: true,
+  }) as AsyncGenerator<TChunk, TResult, unknown> & {
+    readonly result: Promise<TResult>
   }
 }
 
@@ -1796,8 +1827,32 @@ export function finalizeOwnedTable(
 
 const openCallStreams = new Map<
   number,
-  { iter: AsyncIterator<unknown>; ac: AbortController }
+  {
+    environmentId: string
+    iter: AsyncIterator<unknown>
+    ac: AbortController
+  }
 >()
+
+/**
+ * Abort, close, and remove all open streaming interface calls belonging to
+ * `environmentId` when that plugin unloads.
+ */
+export function closeCallStreamsForEnvironment(environmentId: string): void {
+  for (const [streamId, entry] of openCallStreams) {
+    if (entry.environmentId !== environmentId) continue
+    openCallStreams.delete(streamId)
+    entry.ac.abort(new Error('environment unloaded'))
+    if (typeof entry.iter.return === 'function') {
+      void Promise.resolve(entry.iter.return(undefined)).catch(() => undefined)
+    }
+  }
+}
+
+/** Test-only helper to inspect currently tracked streaming call count. */
+export function getOpenCallStreamCountForTests(): number {
+  return openCallStreams.size
+}
 
 export async function callPluginInterface(
   environmentId: string,
@@ -1836,11 +1891,22 @@ export async function callPluginInterface(
     }
     const existing = openCallStreams.get(streamId)
     if (existing) {
-      const step = await existing.iter.next()
-      if (step.done === true) {
+      try {
+        const step = await existing.iter.next()
+        if (step.done === true) {
+          openCallStreams.delete(streamId)
+        }
+        return { done: step.done === true, value: step.value }
+      } catch (err) {
         openCallStreams.delete(streamId)
+        existing.ac.abort(err instanceof Error ? err : new Error(String(err)))
+        if (typeof existing.iter.return === 'function') {
+          void Promise.resolve(existing.iter.return(undefined)).catch(
+            () => undefined,
+          )
+        }
+        throw err
       }
-      return { done: step.done === true, value: step.value }
     }
   }
   const resolvedOrigin = hookOrigin ?? activeHookOriginAls.getStore()
@@ -1890,15 +1956,28 @@ export async function callPluginInterface(
         ) {
           if (typeof options?.stream === 'number' && options.stream > 0) {
             const iter = (out as AsyncIterable<unknown>)[Symbol.asyncIterator]()
+            const ac = streamAc ?? new AbortController()
             openCallStreams.set(options.stream, {
+              environmentId,
               iter,
-              ac: streamAc ?? new AbortController(),
+              ac,
             })
-            const step = await iter.next()
-            if (step.done === true) {
+            try {
+              const step = await iter.next()
+              if (step.done === true) {
+                openCallStreams.delete(options.stream)
+              }
+              return { done: step.done === true, value: step.value }
+            } catch (err) {
               openCallStreams.delete(options.stream)
+              ac.abort(err instanceof Error ? err : new Error(String(err)))
+              if (typeof iter.return === 'function') {
+                void Promise.resolve(iter.return(undefined)).catch(
+                  () => undefined,
+                )
+              }
+              throw err
             }
-            return { done: step.done === true, value: step.value }
           }
           return out
         }

@@ -9,7 +9,7 @@
 
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime'
 import { SandboxManager as BaseSandboxManager } from '@anthropic-ai/sandbox-runtime'
-import { createHash } from 'crypto'
+import { createHash, randomBytes } from 'crypto'
 import {
   constants as fsConstants,
   existsSync,
@@ -18,9 +18,11 @@ import {
 } from 'fs'
 import {
   access as fsAccess,
+  chmod as fsChmod,
   lstat as fsLstat,
   mkdir as fsMkdir,
   readFile as fsReadFile,
+  rename as fsRename,
   unlink as fsUnlink,
   writeFile as fsWriteFile,
 } from 'fs/promises'
@@ -1466,6 +1468,7 @@ export async function buildMacOsSandboxCommandCaFile(opts: {
 
   const outputDir = opts.outputDir ?? joinPath(tmpdir(), 'claude-sandbox-ca')
   await fsMkdir(outputDir, { recursive: true, mode: 0o700 })
+  await fsChmod(outputDir, 0o700).catch(() => {})
 
   const caBundleContent = `${mergedCerts.join('\n')}\n`
   const caHash = createHash('sha256')
@@ -1501,15 +1504,28 @@ export async function buildMacOsSandboxCommandCaFile(opts: {
     .slice(0, 16)
   const gitConfigPath = joinPath(outputDir, `command-git-${gitHash}.gitconfig`)
 
+  const writeAtomicPrivateFile = async (
+    targetPath: string,
+    content: string,
+  ): Promise<void> => {
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
+    try {
+      await fsWriteFile(tmpPath, content, {
+        encoding: 'utf8',
+        mode: 0o600,
+        flag: 'wx',
+      })
+      await fsChmod(tmpPath, 0o600).catch(() => {})
+      await fsRename(tmpPath, targetPath)
+    } catch (err) {
+      await fsUnlink(tmpPath).catch(() => {})
+      throw err
+    }
+  }
+
   try {
-    await fsWriteFile(caPath, caBundleContent, {
-      encoding: 'utf8',
-      mode: 0o600,
-    })
-    await fsWriteFile(gitConfigPath, gitConfigContent, {
-      encoding: 'utf8',
-      mode: 0o600,
-    })
+    await writeAtomicPrivateFile(caPath, caBundleContent)
+    await writeAtomicPrivateFile(gitConfigPath, gitConfigContent)
   } catch (err) {
     await Promise.all([
       fsUnlink(caPath).catch(() => {}),

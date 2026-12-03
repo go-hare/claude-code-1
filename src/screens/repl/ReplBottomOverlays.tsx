@@ -108,26 +108,36 @@ export function ReplInlinePluginPane({
   inlineGripRightReserve: number;
 }): React.ReactNode {
   if (panesDocked || !hasShownPluginPane) return null;
-  const effectiveRows = isFull ? transcriptRows : pluginInlineRows;
+  // Official 2.1.334 (#423 `Zhe` `We = _e && le === "fullscreen"`): only force
+  // full-viewport height + fill + isFull in fullscreen mode so non-fullscreen
+  // layouts never overflow or misreport placement: "dock".
+  const isFullscreen = isFullscreenEnvEnabled();
+  const fillFull = isFull && isFullscreen;
+  const effectiveRows = fillFull
+    ? transcriptRows
+    : isFull
+      ? pluginPaneInlineRows(transcriptRows, 'inline', transcriptRows)
+      : pluginInlineRows;
   return (
     <Box
       flexDirection="column"
       flexShrink={0}
       width={transcriptCols}
-      height={isFull ? effectiveRows : undefined}
+      height={fillFull ? effectiveRows : undefined}
       maxHeight={effectiveRows}
       overflow="hidden"
       position="relative"
     >
       <PluginPaneSite
-        fill={isFull}
+        fill={fillFull}
+        isFull={fillFull}
         columns={transcriptCols}
         rows={effectiveRows}
         isWorking={isLoading}
         promptEmpty={promptEmpty}
         queueEditing={queueEditIndex !== null}
         promptOwnsEscape={promptOwnsEscape}
-        lit={isFull ? false : inlineGripLit}
+        lit={fillFull ? false : inlineGripLit}
       />
       {!isFull && pluginInlineRows > 0 && transcriptCols > 0 ? (
         <>

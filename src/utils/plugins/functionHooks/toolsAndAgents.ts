@@ -567,15 +567,18 @@ export async function* runModelStream(
       wake.resolve()
     }
   }
+  // Official 2.1.334 (`kTi` / `iLo`, #187): `$.model.stream` dispatches the
+  // `model.complete` hook event. When a hook matches, omit `onText` so hook
+  // rewrites are not leaked as pre-rewrite deltas; the completed text is
+  // yielded as one piece below. When no hook intercepts, stream deltas live.
   const workPromise = (
-    hasMatchingFunctionHook('model.stream', input)
+    hasMatchingFunctionHook('model.complete', input)
       ? runFunctionHookChain(
-          'model.stream',
+          'model.complete',
           input,
           async finalInput =>
             runModelComplete(finalInput, plugin, {
               signal: streamController.signal,
-              onText,
             }),
           undefined,
           undefined,

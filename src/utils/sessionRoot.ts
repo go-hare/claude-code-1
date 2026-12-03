@@ -461,7 +461,7 @@ export function runWithNewHostSession<T>(
   const sessionCwd = (opts.cwd ?? originalCwd).normalize('NFC')
   const session = createRootSession({
     host,
-    id: opts.id ?? deriveRootSessionIdFromRemoteEnv() ?? randomUUID(),
+    id: opts.id ?? randomUUID(),
     parentId: opts.parentId,
     project: {
       originalCwd,

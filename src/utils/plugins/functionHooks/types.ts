@@ -195,6 +195,7 @@ export type FunctionHookFailedReport = {
 export type FunctionHooksHost = {
   log: (text: string, level?: string) => void
   hookFailed: (report: FunctionHookFailedReport) => void
+  passedBy?: (sighting: { plugin: string; event: string; by: string }) => void
 }
 
 export type PassedByRecord = {
@@ -1036,6 +1037,17 @@ export interface FunctionHooksWorkerClientLike {
       signal?: AbortSignal
     },
   ): Promise<WorkerReply>
+  callInterfaceStream?<TChunk = unknown, TReturn = unknown>(
+    environmentId: string,
+    call: { name: string; method: string; args?: unknown[] },
+    callers?: unknown[],
+    options?: {
+      provided?: unknown
+      hookOrigin?: readonly HookOriginEntry[]
+      signal?: AbortSignal
+    },
+  ): AsyncGenerator<TChunk, TReturn, unknown>
+  hasEnvironment?(name: string): boolean
   sendDialogClients?(site: string, clients: unknown): void
   press(
     environmentId: string,

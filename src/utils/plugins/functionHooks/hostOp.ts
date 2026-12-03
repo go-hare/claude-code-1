@@ -3,7 +3,10 @@
  * Extracted from src/utils/plugins/functionHooksModules.ts.
  */
 import { logForDebugging } from '../../debug.js'
-import { isProjectScopeBlockedEnvVar } from '../../managedEnvConstants.js'
+import {
+  isAnthropicHostedCloudSession,
+  isProjectScopeBlockedEnvVar,
+} from '../../managedEnvConstants.js'
 import { getPromptInputCursorState } from '../../promptInputCursorStore.js'
 import { randomUUID } from 'crypto'
 import {
@@ -32,6 +35,7 @@ import {
   firstRecord,
   hostCheck,
   hostTextCheck,
+  isAbortSignal,
   isEventRecord,
   mapUiNotifyChannel,
   pathFrom,
@@ -420,10 +424,209 @@ async function handleHostOpInner(
         // leave 0 when messages cannot be parsed
       }
     }
+    let breakdown: Record<string, unknown> | undefined
+    if (rec?.breakdown === 'summary' || rec?.breakdown === 'full') {
+      const requestedBreakdown = rec.breakdown
+      const columns = typeof rec.columns === 'number' ? rec.columns : undefined
+      try {
+        const { analyzeContextUsage } = await import('../../analyzeContext.js')
+        const { getEmptyToolPermissionContext } = await import(
+          '../../../Tool.js'
+        )
+        const appExtra = appState as
+          | (typeof appState & {
+              toolPermissionContext?: ReturnType<
+                typeof getEmptyToolPermissionContext
+              >
+              mcp?: { tools?: unknown[] }
+              agentDefinitions?: {
+                activeAgents?: unknown[]
+                allAgents?: unknown[]
+              }
+            })
+          | undefined
+        const permCtx =
+          appExtra?.toolPermissionContext ?? getEmptyToolPermissionContext()
+        const rawTools = Array.isArray(appExtra?.mcp?.tools)
+          ? appExtra.mcp.tools
+          : []
+        const agentDefs = {
+          activeAgents: Array.isArray(appExtra?.agentDefinitions?.activeAgents)
+            ? appExtra.agentDefinitions.activeAgents
+            : [],
+          allAgents: Array.isArray(appExtra?.agentDefinitions?.allAgents)
+            ? appExtra.agentDefinitions.allAgents
+            : [],
+        }
+        const data = await analyzeContextUsage(
+          liveMessages as never[],
+          model,
+          async () => permCtx,
+          rawTools as never,
+          agentDefs as never,
+          columns,
+        )
+        // Official 2.1.334 (`LNn` / `NNn` in chunk-gd6s5pqh.js): map ContextData
+        // to SessionContextBreakdown; include detailed `messageBreakdown` only
+        // when `breakdown === 'full'`.
+        breakdown = {
+          categories: data.categories.map(cat => {
+            const extra = cat as typeof cat & { id?: string; kind?: string }
+            return {
+              ...(extra.id !== undefined ? { id: extra.id } : {}),
+              name: cat.name,
+              tokens: cat.tokens,
+              color: cat.color,
+              isDeferred: cat.isDeferred ?? false,
+              ...(extra.kind !== undefined ? { kind: extra.kind } : {}),
+            }
+          }),
+          totalTokens: data.totalTokens,
+          maxTokens: data.maxTokens,
+          rawMaxTokens: data.rawMaxTokens,
+          ...(data.autocompactSource !== undefined
+            ? { autocompactSource: data.autocompactSource }
+            : {}),
+          percentage: data.percentage,
+          gridRows: data.gridRows.map(row =>
+            row.map(sq => ({
+              color: sq.color,
+              isFilled: sq.isFilled,
+              categoryName: sq.categoryName,
+              tokens: sq.tokens,
+              percentage: sq.percentage,
+              squareFullness: sq.squareFullness,
+            })),
+          ),
+          model: data.model,
+          memoryFiles: data.memoryFiles.map(f => ({
+            path: f.path,
+            type: f.type,
+            tokens: f.tokens,
+          })),
+          mcpTools: data.mcpTools.map(
+            ({ name, serverName, tokens, isLoaded = true }) => ({
+              name,
+              serverName,
+              tokens,
+              isLoaded,
+            }),
+          ),
+          agents: data.agents.map(({ agentType, source, tokens }) => ({
+            agentType,
+            source,
+            tokens,
+          })),
+          ...(data.slashCommands !== undefined
+            ? {
+                slashCommands: {
+                  totalCommands: data.slashCommands.totalCommands,
+                  includedCommands: data.slashCommands.includedCommands,
+                  tokens: data.slashCommands.tokens,
+                },
+              }
+            : {}),
+          ...(data.skills !== undefined
+            ? {
+                skills: {
+                  totalSkills: data.skills.totalSkills,
+                  includedSkills: data.skills.includedSkills,
+                  tokens: data.skills.tokens,
+                  skillFrontmatter: data.skills.skillFrontmatter.map(skill => {
+                    const extra = skill as typeof skill & {
+                      pluginName?: string
+                    }
+                    return {
+                      name: skill.name,
+                      source: skill.source,
+                      ...(extra.pluginName !== undefined
+                        ? { pluginName: extra.pluginName }
+                        : {}),
+                      tokens: skill.tokens,
+                    }
+                  }),
+                },
+              }
+            : {}),
+          ...(data.autoCompactThreshold !== undefined
+            ? { autoCompactThreshold: data.autoCompactThreshold }
+            : {}),
+          isAutoCompactEnabled: data.isAutoCompactEnabled,
+          apiUsage:
+            data.apiUsage !== null
+              ? {
+                  input_tokens: data.apiUsage.input_tokens,
+                  output_tokens: data.apiUsage.output_tokens,
+                  cache_creation_input_tokens:
+                    data.apiUsage.cache_creation_input_tokens,
+                  cache_read_input_tokens:
+                    data.apiUsage.cache_read_input_tokens,
+                }
+              : null,
+          ...(requestedBreakdown === 'full' &&
+          data.messageBreakdown !== undefined
+            ? (() => {
+                const mb =
+                  data.messageBreakdown as typeof data.messageBreakdown & {
+                    redirectedContextTokens?: number
+                    unattributedTokens?: number
+                  }
+                return {
+                  messageBreakdown: {
+                    toolCallTokens: mb.toolCallTokens,
+                    toolResultTokens: mb.toolResultTokens,
+                    attachmentTokens: mb.attachmentTokens,
+                    assistantMessageTokens: mb.assistantMessageTokens,
+                    userMessageTokens: mb.userMessageTokens,
+                    ...(mb.redirectedContextTokens !== undefined
+                      ? { redirectedContextTokens: mb.redirectedContextTokens }
+                      : {}),
+                    ...(mb.unattributedTokens !== undefined
+                      ? { unattributedTokens: mb.unattributedTokens }
+                      : {}),
+                    toolCallsByType: mb.toolCallsByType.map(
+                      ({ name, callTokens, resultTokens }) => ({
+                        name,
+                        callTokens,
+                        resultTokens,
+                      }),
+                    ),
+                    attachmentsByType: mb.attachmentsByType.map(
+                      ({ name, tokens }) => ({ name, tokens }),
+                    ),
+                  },
+                }
+              })()
+            : {}),
+          isPersistedOffBox: false,
+        }
+      } catch {
+        const pct = Math.min(
+          100,
+          Math.round((contextTokens / Math.max(1, contextWindow)) * 100),
+        )
+        breakdown = {
+          categories: [],
+          totalTokens: contextTokens,
+          maxTokens: contextWindow,
+          rawMaxTokens: contextWindow,
+          percentage: pct,
+          gridRows: [],
+          model,
+          memoryFiles: [],
+          mcpTools: [],
+          agents: [],
+          isAutoCompactEnabled: true,
+          apiUsage: null,
+          isPersistedOffBox: false,
+        }
+      }
+    }
     const context: {
       tokens?: number
       window: number
       percent?: number
+      breakdown?: Record<string, unknown>
     } =
       contextTokens > 0
         ? {
@@ -433,8 +636,12 @@ async function handleHostOpInner(
               100,
               Math.round((contextTokens / Math.max(1, contextWindow)) * 100),
             ),
+            ...(breakdown !== undefined ? { breakdown } : {}),
           }
-        : { window: contextWindow }
+        : {
+            window: contextWindow,
+            ...(breakdown !== undefined ? { breakdown } : {}),
+          }
     const rateLimits: Array<{
       kind: string
       percentUsed: number
@@ -668,25 +875,49 @@ async function handleHostOpInner(
     return undefined
   }
   if (op === 'session.waitUntil') {
-    const work = rec?.work ?? args[0]
-    if (work instanceof Promise) {
-      registerSessionWaitUntil(plugin ?? '', work)
-    } else if (
-      typeof work === 'object' &&
-      work !== null &&
-      typeof (work as PromiseLike<unknown>).then === 'function'
-    ) {
-      registerSessionWaitUntil(plugin ?? '', Promise.resolve(work))
-    } else if (
+    // Official 2.1.334 (`chunk-gd6s5pqh.js @4639124` + `bvo`):
+    // refuse Anthropic-hosted cloud sessions, validate `{ label }`, and
+    // register a host-side promise tied to `rec.signal` (which aborts when
+    // worker-side work finishes or the plugin unloads / worker terminates).
+    if (isAnthropicHostedCloudSession()) {
+      hostCheck(
+        op,
+        "refused: the hosted server's exit is not the session's own",
+        plugin,
+      )
+    }
+    if (
       rec !== undefined &&
       rec.label !== undefined &&
       typeof rec.label !== 'string'
     ) {
       hostCheck(op, 'takes { label } (a string) or nothing', plugin)
-    } else if (typeof rec?.label === 'string') {
-      logForDebugging(
-        `${plugin ?? ''}: a headless exit waits for its work ${JSON.stringify(rec.label.slice(0, 200))}`,
-      )
+    }
+    const work = rec?.work ?? args[0]
+    if (work instanceof Promise) {
+      registerSessionWaitUntil(plugin ?? '', work)
+      return undefined
+    }
+    if (
+      typeof work === 'object' &&
+      work !== null &&
+      typeof (work as PromiseLike<unknown>).then === 'function'
+    ) {
+      registerSessionWaitUntil(plugin ?? '', Promise.resolve(work))
+      return undefined
+    }
+    const label = typeof rec?.label === 'string' ? rec.label : ''
+    logForDebugging(
+      `${plugin ?? ''}: a headless exit waits for its work ${JSON.stringify(label.slice(0, 200))}`,
+    )
+    const signal =
+      rec !== undefined && isAbortSignal(rec.signal) ? rec.signal : undefined
+    if (signal !== undefined && !signal.aborted) {
+      const waitPromise = new Promise<void>(resolve => {
+        signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+      registerSessionWaitUntil(plugin ?? '', waitPromise)
+      await waitPromise
     }
     return undefined
   }

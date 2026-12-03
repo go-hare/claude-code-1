@@ -57,6 +57,7 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
   const _stringSplit = _String.prototype.split;
   const _objProto = _Object.prototype;
   const _arrProto = _Array.prototype;
+  const _arrSlice = _arrProto.slice;
   const _SymbolSpecies = Symbol.species;
 
   // Null-prototype descriptor avoids Object.prototype getter/setter pollution.
@@ -194,6 +195,15 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
   const newObj = () => _create(_objProto);
   const newNullObj = () => _create(null);
   const newArray = (len) => new _Array(len);
+  const markListFromText = (arr) => {
+    const desc = _create(null);
+    desc.value = _arrSlice;
+    desc.writable = true;
+    desc.enumerable = false;
+    desc.configurable = true;
+    _defineProperty(arr, 'slice', desc);
+    return arr;
+  };
   const newDate = (ms) => new _Date(ms);
   const newRegExp = (source, flags) => new _RegExp(source, flags);
   const newUint8Array = (len, readByte) => {
@@ -454,6 +464,7 @@ export function createRealmBridgeInitSource(invokeSlotName: string): string {
     newObj,
     newNullObj,
     newArray,
+    markListFromText,
     newDate,
     newRegExp,
     newUint8Array,
@@ -805,6 +816,9 @@ export function buildHostRealmBridge(rawBridge: RawRealmBridge): RealmBridge {
       seenMap.set(objVal, arr)
       for (let i = 0; i < srcArr.length; i++) {
         rawBridge.defineDataProp(arr, i, cloneToRealm(srcArr[i], seenMap))
+      }
+      if (Object.hasOwn(srcArr, 'slice')) {
+        rawBridge.markListFromText(arr)
       }
       return arr
     }

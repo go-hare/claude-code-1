@@ -1,9 +1,15 @@
 import {
   Box,
+  replayInputEvent,
+  useApp,
   useInput,
   useKeybinding,
+  useOptionalKeybindingContext,
   useRegisterKeybindingContext,
+  useStdin,
   type DOMElement,
+  type KeyHoldAsker,
+  type KeyHoldKey,
   type WheelEvent,
 } from '@anthropic/ink';
 import {
@@ -755,69 +761,145 @@ export function PluginAbovePromptSite({
     [onHoldsBandChange],
   );
   const hasUiKeyHook = hasMatchingFunctionHook('ui.key');
-  useInput(
-    (input, key, event) => {
-      const keyName = resolvePaneInkKeyName(input, key);
-      const defaultAction =
-        keyName === 'tab' && key.shift
-          ? 'abovePrompt:previous'
-          : keyName === 'tab'
-            ? 'abovePrompt:next'
-            : keyName === 'pageup'
-              ? 'pane:pageUp'
-              : keyName === 'pagedown'
-                ? 'pane:pageDown'
-                : keyName === 'up'
-                  ? 'pane:scrollUp'
-                  : keyName === 'down'
-                    ? 'pane:scrollDown'
-                    : undefined;
+  const { askKeys } = useApp();
+  const { internal_eventEmitter } = useStdin();
+  const keybindingCtx = useOptionalKeybindingContext();
+  const abovePromptUiKeyActive = ringActive && !inputFocused && !selectFocused;
+
+  const resolveAbovePromptDefaultAction = (keyName: string, shift: boolean): string | undefined =>
+    keyName === 'tab' && shift
+      ? 'abovePrompt:previous'
+      : keyName === 'tab'
+        ? 'abovePrompt:next'
+        : keyName === 'pageup'
+          ? 'pane:pageUp'
+          : keyName === 'pagedown'
+            ? 'pane:pageDown'
+            : keyName === 'up'
+              ? 'pane:scrollUp'
+              : keyName === 'down'
+                ? 'pane:scrollDown'
+                : undefined;
+
+  const runAbovePromptAction = (action: string): boolean => {
+    if (action === 'abovePrompt:next') {
+      ring['abovePrompt:next']?.();
+      return true;
+    }
+    if (action === 'abovePrompt:previous') {
+      ring['abovePrompt:previous']?.();
+      return true;
+    }
+    if (action === 'abovePrompt:highlightNext') {
+      bandSelect.handlers['abovePrompt:highlightNext']?.();
+      return true;
+    }
+    if (action === 'abovePrompt:highlightPrevious') {
+      bandSelect.handlers['abovePrompt:highlightPrevious']?.();
+      return true;
+    }
+    if (
+      action === 'pane:scrollUp' ||
+      action === 'pane:scrollDown' ||
+      action === 'pane:pageUp' ||
+      action === 'pane:pageDown' ||
+      action === 'pane:top' ||
+      action === 'pane:bottom'
+    ) {
+      abovePromptHandlers[action]?.();
+      return true;
+    }
+    return keybindingCtx?.invokeAction(action) === true;
+  };
+
+  // Official 2.1.334 (`Zv` in chunk-2jzab4yg.js, #179): register on App's
+  // `askKeys` KeyHold so unconsumed keys replay cleanly to band hotkeys and
+  // downstream handlers instead of being swallowed.
+  const abovePromptAskerRef = useRef<KeyHoldAsker | null>(null);
+  const abovePromptAskerImpl: KeyHoldAsker = {
+    seat: () => (abovePromptUiKeyActive ? 'AbovePrompt:above-prompt' : undefined),
+    isWayOut(holdKey: KeyHoldKey) {
+      const keyName = holdKey.name !== '' ? holdKey.name.toLowerCase() : holdKey.key;
+      const defaultAction = resolveAbovePromptDefaultAction(keyName, holdKey.shift);
+      return isUiKeyWayOut({
+        key: keyName,
+        ctrl: holdKey.ctrl,
+        ...(defaultAction !== undefined ? { action: defaultAction } : {}),
+      });
+    },
+    askFor(holdKey: KeyHoldKey) {
+      if (!abovePromptUiKeyActive || holdKey.superKey) return undefined;
+      if (keybindingCtx?.pendingChord !== null && keybindingCtx?.pendingChord !== undefined) {
+        return undefined;
+      }
+      const keyName = holdKey.name !== '' ? holdKey.name.toLowerCase() : holdKey.key;
+      const defaultAction = resolveAbovePromptDefaultAction(keyName, holdKey.shift);
       const uiKeyInput = {
         key: keyName,
-        ctrl: key.ctrl,
-        meta: key.meta,
-        shift: key.shift,
+        ctrl: holdKey.ctrl,
+        meta: holdKey.meta,
+        shift: holdKey.shift,
         component: 'AbovePrompt' as const,
         requestId: 'above-prompt',
         ...(defaultAction !== undefined ? { action: defaultAction } : {}),
       };
-      if (!isUiKeyWayOut(uiKeyInput) && hasMatchingFunctionHook('ui.key', uiKeyInput)) {
-        event.stopImmediatePropagation();
-        void dispatchUiKeyEvent(uiKeyInput)
-          .then(res => {
-            if (res.consumed) return;
-            if (res.action === 'abovePrompt:next') {
-              ring['abovePrompt:next']?.();
-              return;
-            }
-            if (res.action === 'abovePrompt:previous') {
-              ring['abovePrompt:previous']?.();
-              return;
-            }
-            if (res.action === 'abovePrompt:highlightNext') {
-              bandSelect.handlers['abovePrompt:highlightNext']?.();
-              return;
-            }
-            if (res.action === 'abovePrompt:highlightPrevious') {
-              bandSelect.handlers['abovePrompt:highlightPrevious']?.();
-              return;
-            }
-            if (
-              res.action === 'pane:scrollUp' ||
-              res.action === 'pane:scrollDown' ||
-              res.action === 'pane:pageUp' ||
-              res.action === 'pane:pageDown' ||
-              res.action === 'pane:top' ||
-              res.action === 'pane:bottom'
-            ) {
-              abovePromptHandlers[res.action]?.();
-              return;
-            }
-            const hits = resolveHotkeyPresses(input, key, bandHotkeys);
-            for (const hit of hits) firePress(hit.plugin, hit.handle);
-          })
-          .catch(() => {});
-        return;
+      if (isUiKeyWayOut(uiKeyInput)) return undefined;
+      if (!hasMatchingFunctionHook('ui.key', uiKeyInput)) return undefined;
+      return async ({ signal, pass, take }) => {
+        const res = await dispatchUiKeyEvent(uiKeyInput, { signal });
+        if (res.consumed) {
+          take('ui.key');
+          return;
+        }
+        const swappedAction = res.action;
+        pass(() =>
+          swappedAction !== undefined && swappedAction !== uiKeyInput.action
+            ? runAbovePromptAction(swappedAction)
+            : false,
+        );
+      };
+    },
+  };
+  if (abovePromptAskerRef.current === null) {
+    abovePromptAskerRef.current = { ...abovePromptAskerImpl };
+  } else {
+    Object.assign(abovePromptAskerRef.current, abovePromptAskerImpl);
+  }
+  useLayoutEffect(() => {
+    const asker = abovePromptAskerRef.current;
+    if (!askKeys || !asker) return;
+    return askKeys(asker);
+  }, [askKeys]);
+
+  useInput(
+    (input, key, event) => {
+      if (!askKeys && !event.isReplayed) {
+        const keyName = resolvePaneInkKeyName(input, key);
+        const defaultAction = resolveAbovePromptDefaultAction(keyName, key.shift);
+        const uiKeyInput = {
+          key: keyName,
+          ctrl: key.ctrl,
+          meta: key.meta,
+          shift: key.shift,
+          component: 'AbovePrompt' as const,
+          requestId: 'above-prompt',
+          ...(defaultAction !== undefined ? { action: defaultAction } : {}),
+        };
+        if (!isUiKeyWayOut(uiKeyInput) && hasMatchingFunctionHook('ui.key', uiKeyInput)) {
+          event.stopImmediatePropagation();
+          void dispatchUiKeyEvent(uiKeyInput)
+            .then(res => {
+              if (res.consumed) return;
+              if (res.action !== undefined && res.action !== uiKeyInput.action) {
+                if (runAbovePromptAction(res.action)) return;
+              }
+              replayInputEvent(internal_eventEmitter, event);
+            })
+            .catch(() => {
+              replayInputEvent(internal_eventEmitter, event);
+            });
+          return;
+        }
       }
       const hits = resolveHotkeyPresses(input, key, bandHotkeys);
       if (hits.length === 0) return;
@@ -825,7 +907,7 @@ export function PluginAbovePromptSite({
       event.stopImmediatePropagation();
     },
     {
-      isActive: ringActive && !inputFocused && !selectFocused && (bandHotkeys.size > 0 || hasUiKeyHook),
+      isActive: abovePromptUiKeyActive && (bandHotkeys.size > 0 || (hasUiKeyHook && !askKeys)),
       prepend: true,
     },
   );

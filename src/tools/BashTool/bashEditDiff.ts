@@ -342,6 +342,7 @@ function runGit(
       stdio: [opts.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     })
     if (opts.input !== undefined && child.stdin) {
+      child.stdin.on('error', () => {})
       child.stdin.end(opts.input)
     }
     let stdout = ''
@@ -432,7 +433,10 @@ function parseDiffTreeHunks(stdout: string): Map<string, BashEditDiffHunk[]> {
       }
     }
     if (current) fileHunks.push(current)
-    if (fileHunks.length > 0) hunks.set(path, fileHunks)
+    if (fileHunks.length > 0) {
+      const existing = hunks.get(path)
+      hunks.set(path, existing ? [...existing, ...fileHunks] : fileHunks)
+    }
   }
   return hunks
 }
@@ -621,6 +625,8 @@ export async function takeBashEditDiffSnapshot(
   cwd: string,
   signal?: AbortSignal,
 ): Promise<BashEditDiffSnapshot | 'unavailable' | null> {
+  let privateDir: string | undefined
+  let linuxWatcher: LinuxDirWatchState | undefined
   try {
     if (signal?.aborted) return null
     const repoRoot = await resolveRepoRoot(cwd, signal)
@@ -636,7 +642,7 @@ export async function takeBashEditDiffSnapshot(
       return 'unavailable'
     }
     const realGitDir = gitDirResult.stdout.trim()
-    const privateDir = await mkdtemp(join(tmpdir(), 'cc-bash-edit-diff-'))
+    privateDir = await mkdtemp(join(tmpdir(), 'cc-bash-edit-diff-'))
     await mkdir(join(privateDir, 'objects', 'info'), { recursive: true })
     await mkdir(join(privateDir, 'refs', 'heads'), { recursive: true })
     await mkdir(join(privateDir, 'info'), { recursive: true })
@@ -662,10 +668,10 @@ export async function takeBashEditDiffSnapshot(
     const treeSha = await syncPrivateIndexAndWriteTree(repoRoot, env, signal)
     if (!treeSha) {
       await rm(privateDir, { recursive: true, force: true }).catch(() => {})
+      privateDir = undefined
       return 'unavailable'
     }
     const commandStartedAt = Date.now()
-    let linuxWatcher: LinuxDirWatchState | undefined
     let observedPaths: Set<string> | undefined
     if (getPlatform() === 'linux') {
       const realRoot = await realpath(repoRoot).catch(() => repoRoot)
@@ -682,7 +688,18 @@ export async function takeBashEditDiffSnapshot(
           tracked.add(changedPath)
         },
       )
+      const ignoredDirs = await collectIgnoredLinuxWatchDirs(
+        repoRoot,
+        env,
+        signal,
+      )
+      for (const dir of ignoredDirs) {
+        linuxWatcher.ignored.add(dir)
+      }
       await attachLinuxDirWatchTree(linuxWatcher, repoRoot)
+      if (linuxWatcher.failed) {
+        closeAllLinuxWatchers(linuxWatcher)
+      }
     }
     return {
       repoRoot,
@@ -692,6 +709,12 @@ export async function takeBashEditDiffSnapshot(
       ...(linuxWatcher ? { linuxWatcher, observedPaths } : {}),
     }
   } catch (e) {
+    if (linuxWatcher) {
+      closeAllLinuxWatchers(linuxWatcher)
+    }
+    if (privateDir) {
+      await rm(privateDir, { recursive: true, force: true }).catch(() => {})
+    }
     logForDebugging(`bashEditDiff: snapshot failed: ${String(e)}`)
     return 'unavailable'
   }
@@ -873,6 +896,7 @@ function runGitBuffer(
       stdio: [opts.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'ignore'],
     })
     if (opts.input !== undefined && child.stdin) {
+      child.stdin.on('error', () => {})
       child.stdin.end(opts.input)
     }
     const chunks: Buffer[] = []
@@ -1005,6 +1029,67 @@ function buildDiffHunksFromStrings(
   }))
 }
 
+const BASH_EDIT_DIFF_WATCH_SETTLE_TIMEOUT_MS = 500
+
+async function filterChangedLargePaths(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv,
+  tree: string,
+  candidates: readonly string[],
+  signal?: AbortSignal,
+): Promise<string[] | null> {
+  if (candidates.length === 0) return []
+  const lsTree = await runGit(
+    ['ls-tree', '-r', '-z', tree, '--', ...candidates],
+    { cwd: repoRoot, env, timeout: BASH_EDIT_DIFF_SHORT_TIMEOUT_MS, signal },
+  )
+  if (lsTree.code !== 0) return null
+  const baselineOids = new Map<string, string>()
+  for (const record of lsTree.stdout.split('\0')) {
+    if (!record) continue
+    const tabIdx = record.indexOf('\t')
+    if (tabIdx === -1) continue
+    const meta = record.slice(0, tabIdx).split(' ')
+    const oid = meta[2]
+    const rel = record.slice(tabIdx + 1)
+    if (oid && rel) {
+      baselineOids.set(rel, oid)
+    }
+  }
+  const changed: string[] = []
+  const trackedCandidates: string[] = []
+  for (const rel of candidates) {
+    if (!baselineOids.has(rel)) {
+      changed.push(rel)
+    } else {
+      trackedCandidates.push(rel)
+    }
+  }
+  if (trackedCandidates.length === 0) {
+    return changed
+  }
+  const hashed = await runGit(['hash-object', '--stdin-paths'], {
+    cwd: repoRoot,
+    env,
+    timeout: BASH_EDIT_DIFF_LONG_TIMEOUT_MS,
+    input: `${trackedCandidates.map(rel => join(repoRoot, rel)).join('\n')}\n`,
+    signal,
+  })
+  if (hashed.code !== 0) return null
+  const currentOids = hashed.stdout
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(line => line.length > 0)
+  for (let i = 0; i < trackedCandidates.length; i++) {
+    const rel = trackedCandidates[i]!
+    const currentOid = currentOids[i]
+    if (!currentOid || currentOid !== baselineOids.get(rel)) {
+      changed.push(rel)
+    }
+  }
+  return changed
+}
+
 /**
  * Official 2.1.334 `Isr` + `E9i`: compute diffs directly from watch-observed
  * paths + `resolveRecordedBeforeContent(...)`, falling back to git `cat-file`
@@ -1021,6 +1106,15 @@ async function tryComputeDirectObservedDiff(
   const { repoRoot, tree, commandStartedAt, linuxWatcher, observedPaths } =
     snapshot
   if (observedPaths === undefined) return null
+  if (linuxWatcher?.pending && linuxWatcher.pending.size > 0) {
+    const settled = await awaitPendingLinuxDirWatches(
+      linuxWatcher,
+      BASH_EDIT_DIFF_WATCH_SETTLE_TIMEOUT_MS,
+    )
+    if (!settled) {
+      return null
+    }
+  }
   if (
     linuxWatcher?.failed ||
     linuxWatcher?.overflow ||
@@ -1095,16 +1189,31 @@ async function tryComputeDirectObservedDiff(
   let totalReadBytes = 0
 
   for (const rel of relSet) {
+    const fullPath = join(repoRoot, rel)
     const budget = Math.min(
       MAX_HUNK_CHARS,
       Math.max(0, BASH_EDIT_DIFF_TOTAL_OBSERVED_BYTES - totalReadBytes),
     )
-    const obs = await readObservedFileOrLink(join(repoRoot, rel), budget)
+    const obs = await readObservedFileOrLink(fullPath, budget)
     if (obs === 'missing') {
       after.set(rel, null)
     } else if (obs === 'too-large' || obs === 'unreadable') {
       omittedTooLarge.push(rel)
     } else if (obs === 'not-a-file') {
+      // A newly created or recreated directory observed by inotify may have
+      // files written inside it before its watcher attached; fall back to
+      // `git diff-tree` when we cannot prove it was already watched.
+      const isDir = await lstat(fullPath).then(
+        st => st.isDirectory(),
+        () => false,
+      )
+      if (isDir && (!linuxWatcher || !linuxWatcher.watchers.has(fullPath))) {
+        if (linuxWatcher) {
+          linuxWatcher.failed = true
+          closeAllLinuxWatchers(linuxWatcher)
+        }
+        return null
+      }
     } else if (Buffer.isBuffer(obs)) {
       totalReadBytes += obs.length
       after.set(rel, obs)
@@ -1157,7 +1266,21 @@ async function tryComputeDirectObservedDiff(
 
   const files: BashEditDiffFile[] = []
   const changedRelPaths: string[] = []
-  const keptTooLarge = omittedTooLarge.filter(rel => !ignoredSet.has(rel))
+  const nonIgnoredTooLarge = omittedTooLarge.filter(rel => !ignoredSet.has(rel))
+  // Only report a large observed file as `unavailable` if its bytes actually
+  // changed relative to the baseline tree (an untouched tracked large file
+  // that merely got an inotify event must not flip the diff to unavailable).
+  const keptTooLarge =
+    nonIgnoredTooLarge.length > 0
+      ? await filterChangedLargePaths(
+          repoRoot,
+          env,
+          tree,
+          nonIgnoredTooLarge,
+          signal,
+        )
+      : []
+  if (keptTooLarge === null) return null
 
   for (const [rel, afterRaw] of after) {
     if (ignoredSet.has(rel)) continue
@@ -1271,15 +1394,20 @@ export async function diffBashEditDiffSnapshot(
     }
     const status = new Map<string, string>()
     const emptyByPath = new Set<string>()
+    const oldSymlinkOrTypeChangePaths = new Set<string>()
     for (const match of stdout.matchAll(
-      /^:\d{6} \d{6} (\S+) (\S+) ([A-Z])\t(.+)$/gm,
+      /^:(\d{6}) (\d{6}) (\S+) (\S+) ([A-Z])\t(.+)$/gm,
     )) {
-      const oldOid = match[1] ?? ''
-      const newOid = match[2] ?? ''
-      const statusCode = match[3] ?? 'M'
-      const path = unescapeGitPath(match[4] ?? '')
+      const oldMode = match[1] ?? ''
+      const oldOid = match[3] ?? ''
+      const newOid = match[4] ?? ''
+      const statusCode = match[5] ?? 'M'
+      const path = unescapeGitPath(match[6] ?? '')
       if (!path) continue
       status.set(path, statusCode)
+      if (oldMode === '120000' || statusCode === 'T') {
+        oldSymlinkOrTypeChangePaths.add(path)
+      }
       if (
         (statusCode === 'A' && EMPTY_BLOB_SHAS.has(newOid)) ||
         (statusCode === 'D' && EMPTY_BLOB_SHAS.has(oldOid))
@@ -1289,14 +1417,16 @@ export async function diffBashEditDiffSnapshot(
     }
     const hunkMap = parseDiffTreeHunks(stdout)
     // Official 2.1.332 #24: inspect changed paths without following symlinks so
-    // any symlink paths compare link targets (via git diff-tree) and NEVER
-    // resolve against dereferenced `readFileState` target contents, while
+    // any symlink paths (including symlink-to-regular-file type changes with
+    // oldMode 120000 or status 'T') compare link targets via git diff-tree and
+    // NEVER resolve against dereferenced `readFileState` target contents, while
     // regular files with a pre-command `readFileState` baseline can directly
     // compute hunks from `before` vs current disk bytes.
     if (status.size > 0 && opts?.readFileState) {
-      const symlinkPaths = new Set<string>()
+      const symlinkPaths = new Set<string>(oldSymlinkOrTypeChangePaths)
       const observedAfter = new Map<string, Buffer>()
       for (const rel of status.keys()) {
+        if (symlinkPaths.has(rel)) continue
         const obs = await readObservedFileOrLink(
           join(repoRoot, rel),
           MAX_HUNK_CHARS,
@@ -1569,6 +1699,7 @@ export type LinuxDirWatchState = {
   realRoot: string
   watchers: Map<string, FSWatcher>
   ignored: Set<string>
+  pending?: Set<Promise<void>>
   failed: boolean
   overflow?: boolean
   maxWatches: number
@@ -1576,11 +1707,125 @@ export type LinuxDirWatchState = {
   attachWatch: (dirPath: string) => boolean
 }
 
+function closeAllLinuxWatchers(state: LinuxDirWatchState): void {
+  for (const watcher of state.watchers.values()) {
+    try {
+      watcher.close()
+    } catch {
+      // ignore close errors
+    }
+  }
+  state.watchers.clear()
+}
+
+function isUnderIgnoredDir(state: LinuxDirWatchState, target: string): boolean {
+  if (state.ignored.size === 0) return false
+  if (state.ignored.has(target)) return true
+  for (const ignoredDir of state.ignored) {
+    if (target.startsWith(ignoredDir + sep)) {
+      return true
+    }
+  }
+  return false
+}
+
+export function trackPendingLinuxDirWatch(
+  state: LinuxDirWatchState,
+  promise: Promise<void>,
+): void {
+  const pending = (state.pending ??= new Set())
+  const tracked = promise
+    .catch(() => {
+      state.failed = true
+      closeAllLinuxWatchers(state)
+    })
+    .finally(() => {
+      pending.delete(tracked)
+    })
+  pending.add(tracked)
+}
+
+export async function awaitPendingLinuxDirWatches(
+  state: LinuxDirWatchState,
+  timeoutMs = BASH_EDIT_DIFF_WATCH_SETTLE_TIMEOUT_MS,
+): Promise<boolean> {
+  if (state.failed) return false
+  const pending = state.pending
+  if (!pending || pending.size === 0) return true
+  const deadline = Date.now() + timeoutMs
+  while (pending.size > 0) {
+    if (state.failed) return false
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      state.failed = true
+      closeAllLinuxWatchers(state)
+      return false
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timedOut = await Promise.race([
+      Promise.all([...pending]).then(() => false),
+      new Promise<boolean>(resolve => {
+        timer = setTimeout(() => resolve(true), remaining)
+      }),
+    ])
+    if (timer !== undefined) clearTimeout(timer)
+    if (timedOut) {
+      state.failed = true
+      closeAllLinuxWatchers(state)
+      return false
+    }
+  }
+  return !state.failed
+}
+
+/**
+ * Official 2.1.334 `vrr` (`chunk-gd6s5pqh.js @6099421`): collect git-ignored
+ * directories so Linux recursive inotify watching skips `node_modules` and
+ * other heavy ignored subtrees instead of exhausting `maxWatches`.
+ */
+export async function collectIgnoredLinuxWatchDirs(
+  repoRoot: string,
+  env?: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<Set<string>> {
+  const ignored = new Set<string>()
+  const result = await runGit(
+    [
+      'status',
+      '--porcelain=v2',
+      '-z',
+      '--untracked-files=normal',
+      '--ignored=matching',
+      '--no-renames',
+      '--ignore-submodules=all',
+    ],
+    {
+      cwd: repoRoot,
+      env,
+      timeout: BASH_EDIT_DIFF_SHORT_TIMEOUT_MS,
+      signal,
+    },
+  )
+  if (result.code !== 0) {
+    return ignored
+  }
+  for (const entry of result.stdout.split('\0')) {
+    if (entry.startsWith('! ') && entry.endsWith('/')) {
+      const rel = entry.slice(2, -1)
+      if (rel.length > 0) {
+        ignored.add(join(repoRoot, rel))
+      }
+    }
+  }
+  return ignored
+}
+
 /**
  * Official 2.1.334 (`Asr`/`Psr`/`Isr` in `chunk-gd6s5pqh.js @6129877`):
  * Recursively attach `linuxWatcher` across non-ignored subdirectories beneath
- * `startDir` (skipping `.git` and symlinks), marking `state.failed = true` if
- * `state.maxWatches` is exceeded or `attachWatch` fails.
+ * `startDir` (skipping `.git` and symlinks), marking `state.failed = true` and
+ * closing all opened watchers if `state.maxWatches` is exceeded or `attachWatch`
+ * fails.
  */
 export async function attachLinuxDirWatchTree(
   state: LinuxDirWatchState,
@@ -1590,9 +1835,10 @@ export async function attachLinuxDirWatchTree(
   while (queue.length > 0) {
     if (state.failed) return
     const dir = queue.shift()!
-    if (state.ignored.has(dir) || state.watchers.has(dir)) continue
+    if (isUnderIgnoredDir(state, dir) || state.watchers.has(dir)) continue
     if (state.watchers.size >= state.maxWatches || !state.attachWatch(dir)) {
       state.failed = true
+      closeAllLinuxWatchers(state)
       return
     }
     let entries: Array<{
@@ -1612,7 +1858,7 @@ export async function attachLinuxDirWatchTree(
         continue
       }
       const childPath = join(dir, name)
-      if (!state.ignored.has(childPath)) {
+      if (!isUnderIgnoredDir(state, childPath)) {
         queue.push(childPath)
       }
     }
@@ -1645,7 +1891,7 @@ export async function reattachRecreatedLinuxDirWatch(
   dirPath: string,
   recheckDelayMs = BASH_EDIT_DIFF_RECREATED_DIR_RECHECK_MS,
 ): Promise<void> {
-  if (state.failed || state.ignored.has(dirPath)) return
+  if (state.failed || isUnderIgnoredDir(state, dirPath)) return
   const hadWatcher = state.watchers.has(dirPath)
   if (hadWatcher) {
     closeWatchersUnder(state.watchers, dirPath)
@@ -1664,12 +1910,13 @@ export async function reattachRecreatedLinuxDirWatch(
     !statResult.isDirectory() ||
     state.failed ||
     state.watchers.has(dirPath) ||
-    state.ignored.has(dirPath)
+    isUnderIgnoredDir(state, dirPath)
   ) {
     return
   }
   if (state.watchers.size >= state.maxWatches || !state.attachWatch(dirPath)) {
     state.failed = true
+    closeAllLinuxWatchers(state)
     return
   }
   let entries: Array<{ name: string | Buffer; isDirectory: () => boolean }>
@@ -1691,13 +1938,13 @@ export async function reattachRecreatedLinuxDirWatch(
       return
     }
   }
-  if (state.ignored.has(dirPath)) return
+  if (isUnderIgnoredDir(state, dirPath)) return
   for (const entry of entries) {
     if (state.failed) return
     const entryName = String(entry.name)
     const childPath = join(dirPath, entryName)
     if (entry.isDirectory()) {
-      if (entryName !== '.git' && !state.ignored.has(childPath)) {
+      if (entryName !== '.git' && !isUnderIgnoredDir(state, childPath)) {
         await reattachRecreatedLinuxDirWatch(state, childPath, recheckDelayMs)
       }
     } else {
@@ -1716,6 +1963,7 @@ export function createSimpleLinuxDirWatcher(
     realRoot,
     watchers: new Map(),
     ignored: new Set(),
+    pending: new Set(),
     failed: false,
     maxWatches: 30_000,
     onChangedPath,
@@ -1728,8 +1976,12 @@ export function createSimpleLinuxDirWatcher(
             typeof filename === 'string' && filename.length > 0
               ? join(dirPath, filename)
               : null
+          if (full && isUnderIgnoredDir(state, full)) return
           if (full && event === 'rename') {
-            void reattachRecreatedLinuxDirWatch(state, full)
+            trackPendingLinuxDirWatch(
+              state,
+              reattachRecreatedLinuxDirWatch(state, full),
+            )
           }
           if (full) {
             onChangedPath(full)

@@ -492,18 +492,19 @@ function SpinnerWithVerbInner({
   // densable Cn `defaultVerb:W.props.word` — HAS rewrite of word.
   // densable Cn `[ct]=g(()=>hN(DTt())??"Working")`, verb `S||ct`.
   const [fallbackVerb, setFallbackVerb] = useState(() => sample(getSpinnerVerbs()) ?? 'Working');
+  const initialFallbackVerbRef = useRef(fallbackVerb);
   useEffect(() => {
     let cancelled = false;
     void resolveSpinnerVerbsWithHooks().then(verbs => {
       if (cancelled || verbs.length === 0) return;
-      if (!verbs.includes(fallbackVerb)) {
+      if (!verbs.includes(initialFallbackVerbRef.current)) {
         setFallbackVerb(sample(verbs) ?? 'Working');
       }
     });
     return () => {
       cancelled = true;
     };
-  }, [fallbackVerb]);
+  }, []);
   const randomVerb = rewrittenDefaultVerb || leftoverDefaultVerb || fallbackVerb;
 
   // densable pt: current todo activeForm, else subject, whitespace collapsed.

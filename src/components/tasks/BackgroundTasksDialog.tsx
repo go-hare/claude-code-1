@@ -361,11 +361,10 @@ function ConfirmStopReviewDialog({ onStop, onBack }: { onStop: () => void; onBac
           are discarded.
         </Text>
         <ConfirmSelect
+          risky
+          cancelFirst
           confirmLabel="Stop ultrareview"
           cancelLabel="Back"
-          cancelFirst
-          focus="cancel"
-          hideIndexes
           onConfirm={() => handleChoice('stop')}
           onCancel={() => handleChoice('back')}
         />

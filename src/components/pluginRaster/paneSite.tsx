@@ -97,6 +97,8 @@ import { rebuild, useRenderDrawing } from './drawingElements.js';
  */
 export type PluginPaneSiteProps = {
   fill?: boolean;
+  /** Official 2.1.334 (#423 `T0` `wt`): true when filling the full fullscreen viewport. */
+  isFull?: boolean;
   columns?: number;
   rows?: number;
   /** densable mee `working` — skip Esc-close while a turn is in flight. */
@@ -115,11 +117,13 @@ export type PluginPaneSiteProps = {
 };
 
 /**
- * densable `Mee` — dock row host. `he=$l(Js(ref).height)` then QT
+ * densable `Mee` / 2.1.334 `gye` — dock row host. `he=$l(Js(ref).height)` then QT
  * `rows:he, fill:!0`. First frame he=0 → QT gate keeps pee unmounted.
+ * When `isFull` is true, occupies the full terminal width/rows and hides `<PluginDockGrip>`.
  */
 export function PluginPaneDockHost({
   width,
+  isFull = false,
   isWorking = false,
   promptEmpty = true,
   queueEditing = false,
@@ -128,6 +132,7 @@ export function PluginPaneDockHost({
   onSettle,
 }: {
   width: number;
+  isFull?: boolean;
   isWorking?: boolean;
   promptEmpty?: boolean;
   queueEditing?: boolean;
@@ -135,21 +140,25 @@ export function PluginPaneDockHost({
   onResize: (next: number) => number;
   onSettle: () => void;
 }): ReactNode {
+  const { columns: terminalColumns, rows: terminalRows } = useTerminalSize();
   const hostRef = useRef<DOMElement | null>(null);
-  const hostRows = useYogaMeasure(() => measurePluginClientBox(hostRef.current).height);
+  const measuredHostRows = useYogaMeasure(() => measurePluginClientBox(hostRef.current).height);
+  const hostRows = isFull ? terminalRows : measuredHostRows;
   const isFocused = useSyncExternalStore(
     subscribePanes,
     () => getPanesState().focusedId !== null,
     () => getPanesState().focusedId !== null,
   );
-  if (width <= 0) return null;
-  const columns = Math.max(0, width - DOCK_GRIP_COLUMNS);
+  if (width <= 0 && !isFull) return null;
+  const boxWidth = isFull ? terminalColumns : width;
+  const columns = isFull ? terminalColumns : Math.max(0, width - DOCK_GRIP_COLUMNS);
   return (
-    <Box ref={hostRef} flexGrow={1} flexDirection="row" width={width}>
-      <PluginDockGrip columns={width} onResize={onResize} onSettle={onSettle} isFocused={isFocused} />
+    <Box ref={hostRef} flexGrow={1} flexDirection="row" width={boxWidth}>
+      {!isFull && <PluginDockGrip columns={width} onResize={onResize} onSettle={onSettle} isFocused={isFocused} />}
       <Box flexGrow={1} flexDirection="column" width={columns}>
         <PluginPaneSite
           fill
+          isFull={isFull}
           columns={columns}
           rows={hostRows}
           isWorking={isWorking}
@@ -164,6 +173,7 @@ export function PluginPaneDockHost({
 
 export function PluginPaneSite({
   fill = false,
+  isFull = false,
   columns,
   rows,
   isWorking = false,
@@ -202,6 +212,7 @@ export function PluginPaneSite({
     <PaneErrorBoundary key={resetKey} resetKey={resetKey} onError={onPaneDrawError}>
       <PluginPaneSiteBody
         fill={fill}
+        isFull={isFull}
         columns={columns}
         rows={rows}
         isWorking={isWorking}
@@ -222,6 +233,7 @@ type ShownPluginPane = NonNullable<ReturnType<typeof getShownPluginPane>>;
  */
 function PluginPaneSiteBody({
   fill = false,
+  isFull = false,
   columns,
   rows,
   isWorking = false,
@@ -299,10 +311,9 @@ function PluginPaneSiteBody({
     rows: panesViewport?.rows ?? terminalSize.rows,
     isFullscreen,
   };
-  // Official 2.1.334 (#423): support `placement: "full"` in fullscreen mode
-  // so a mod's pane fills the terminal until Esc.
-  const effectivePlacement: 'full' | 'dock' | 'inline' =
-    pane.placement === 'full' && isFullscreen ? 'full' : fill ? 'dock' : 'inline';
+  // Official 2.1.334 (#423 `T0`): report `placement: "full"` only when the host
+  // explicitly granted full viewport (`isFull && isFullscreen`); otherwise dock/inline.
+  const effectivePlacement: 'full' | 'dock' | 'inline' = isFull && isFullscreen ? 'full' : fill ? 'dock' : 'inline';
   const input = {
     surface: 'terminal',
     component: 'Pane',

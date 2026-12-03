@@ -489,7 +489,7 @@ export function KeybindingSetup({
 function ChordInterceptor({ interceptChord }: { interceptChord: (input: string, key: Key) => boolean }): null {
   const handleInput = useCallback(
     (input: string, key: Key, event: InputEvent) => {
-      if (captureCheckedEvents.has(event)) {
+      if (event.isReplayed || captureCheckedEvents.has(event)) {
         return;
       }
       if (interceptChord(input, key)) {

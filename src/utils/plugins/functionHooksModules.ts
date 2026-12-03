@@ -112,7 +112,9 @@ export {
 } from './functionHooks/panes.js'
 export {
   callPluginInterface,
+  closeCallStreamsForEnvironment,
   finalizeOwnedTable,
+  wrapHookStream,
 } from './functionHooks/pluginEngine.js'
 export {
   holdPress,

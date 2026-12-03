@@ -165,7 +165,16 @@ export {
 } from './core/events/click-event.js'
 export { EventEmitter } from './core/events/emitter.js'
 export { Event } from './core/events/event.js'
-export { InputEvent } from './core/events/input-event.js'
+export { InputEvent, replayInputEvent } from './core/events/input-event.js'
+export {
+  KeyHold,
+  KEY_HOLD_TIMEOUT_MS,
+  type KeyHoldAsker,
+  type KeyHoldCallbacks,
+  type KeyHoldKey,
+  type KeyHoldRoot,
+  type KeyHoldTimedEntry,
+} from './core/keyHold.js'
 export {
   TerminalFocusEvent,
   type TerminalFocusEventType,

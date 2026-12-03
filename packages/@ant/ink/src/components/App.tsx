@@ -35,6 +35,7 @@ export function setAppCallbacks(cb: AppCallbacks): void {
 
 import { EventEmitter } from '../core/events/emitter.js';
 import { createJediTermInputState, rewriteJediTermInput } from '../core/jediTermInput.js';
+import { KeyHold, type KeyHoldAsker, type KeyHoldKey } from '../core/keyHold.js';
 import {
   createKeyReader,
   flushKeys,
@@ -489,6 +490,65 @@ export default class App extends PureComponent<Props, State> {
   mouseDownAt = 0;
   /** densable `inputNow` — `()=>this.readArrivedAt??Date.now()`. */
   inputNow = (): number => this.readArrivedAt ?? Date.now();
+  /** Official 2.1.334 (`keyHold` / `askKeys` in chunk-0t7v6vfg.js). */
+  keyHold = new KeyHold<HeldInputEntry>({
+    keyOf: (entry): KeyHoldKey | undefined => {
+      if (entry.item.kind !== 'key' || /^(wheel(up|down)|mouse)$/.test(entry.item.name ?? '')) {
+        return undefined;
+      }
+      const parsed = entry.item;
+      const keyChar =
+        parsed.name === 'enter'
+          ? '\n'
+          : parsed.name === 'space'
+            ? ' '
+            : typeof parsed.sequence === 'string' && parsed.sequence.length > 0 && !parsed.ctrl && !parsed.meta
+              ? parsed.sequence
+              : (parsed.name ?? '');
+      return {
+        name: parsed.name ?? '',
+        key: keyChar,
+        sequence: parsed.sequence ?? '',
+        ctrl: parsed.ctrl,
+        shift: parsed.shift,
+        meta: parsed.meta || parsed.option,
+        superKey: parsed.super,
+        parsed,
+      };
+    },
+    replay: (entry, fn) => {
+      const prevPressedAt = this.pressedAt;
+      const prevArrived = this.readArrivedAt;
+      this.pressedAt = entry.pressedAt;
+      this.readArrivedAt = entry.arrivedAt;
+      try {
+        reconciler.discreteUpdates(
+          () => {
+            reconciler.flushSyncWork();
+            fn();
+          },
+          null,
+          null,
+          null,
+          null,
+        );
+      } catch (err) {
+        defaultCallbacks.logError(err);
+      } finally {
+        this.pressedAt = prevPressedAt;
+        this.readArrivedAt = prevArrived;
+      }
+    },
+    dispatch: entry => {
+      dispatchHeldInputEntry(this, entry);
+    },
+  });
+  askKeys = (asker: KeyHoldAsker): (() => void) => {
+    this.keyHold.askers.add(asker);
+    return () => {
+      this.keyHold.askers.delete(asker);
+    };
+  };
   /** Official 2.1.327 (#520): timestamp of the latest SIGCONT resume. */
   resumedAt: number | undefined = undefined;
   /** Official 2.1.327 (#520): stamp SIGCONT resume time on both instance and module. */
@@ -594,6 +654,7 @@ export default class App extends PureComponent<Props, State> {
             isHoverTracked: this.props.isHoverTracked,
             retainFinePointer: this.props.retainFinePointer ?? (() => () => {}),
             terminalImages: this.props.terminalImages,
+            askKeys: this.askKeys,
           }}
         >
           <StdinContext.Provider
@@ -633,6 +694,7 @@ export default class App extends PureComponent<Props, State> {
 
   override componentWillUnmount() {
     this.appUnmounted = true;
+    this.keyHold.release();
     this.props.rootNode.setRawMode = undefined;
     if (this.props.stdout.isTTY) {
       this.props.stdout.write(SHOW_CURSOR);
@@ -1109,6 +1171,7 @@ function processKeysInBatch(app: App, items: ParsedInput[], skipAttachQuiet?: bo
       continue;
     }
     if (item.kind === 'mouse') {
+      app.keyHold.release();
       noteMouseObserved();
       if (item.action === 'press' && !isHoverMotionButton(item.button) && !getTerminalFocused()) {
         app.handleTerminalFocus(true);
@@ -1149,26 +1212,46 @@ function processKeysInBatch(app: App, items: ParsedInput[], skipAttachQuiet?: bo
       if (multiFlush && flushed) reconciler.flushSyncWork();
       flushed = true;
     }
-    if (item.kind === 'paste') {
-      app.props.dispatchPasteEvent(item.text, app.pressedAt);
-      continue;
-    }
-    if (item.name === 'z' && item.ctrl && canSuspendOnCtrlZ()) {
-      app.handleSuspend();
-      continue;
-    }
-    app.handleInput(item.sequence);
-    if (item.name === 'wheelup' || item.name === 'wheeldown' || item.name === 'mouse') {
-      if (item.name !== 'mouse') {
-        noteMouseObserved();
-        app.props.dispatchWheelEvent(convertWheelIfPixels(app, item));
-      }
-    } else if (app.props.dispatchKeyboardEvent(item, { soloKeypress, pressedAt: app.pressedAt })) {
-      reconciler.flushSyncWork();
-      processKeysInBatch(app, splitEscPrefixedKey(item.sequence ?? ''), true, undefined);
+    const entry: HeldInputEntry = {
+      item,
+      soloKeypress,
+      arrivedAt: app.inputNow(),
+      pressedAt: app.pressedAt,
+    };
+    if (!app.keyHold.takes(entry)) {
+      dispatchHeldInputEntry(app, entry);
     }
   }
   if (multiFlush && flushed) reconciler.flushSyncWork();
+}
+
+type HeldInputEntry = {
+  readonly item: Extract<ParsedInput, { kind: 'key' | 'paste' }>;
+  readonly soloKeypress: boolean;
+  readonly arrivedAt: number;
+  readonly pressedAt: number;
+};
+
+function dispatchHeldInputEntry(app: App, entry: HeldInputEntry): void {
+  const { item, soloKeypress } = entry;
+  if (item.kind === 'paste') {
+    app.props.dispatchPasteEvent(item.text, app.pressedAt);
+    return;
+  }
+  if (item.name === 'z' && item.ctrl && canSuspendOnCtrlZ()) {
+    app.handleSuspend();
+    return;
+  }
+  app.handleInput(item.sequence);
+  if (item.name === 'wheelup' || item.name === 'wheeldown' || item.name === 'mouse') {
+    if (item.name !== 'mouse') {
+      noteMouseObserved();
+      app.props.dispatchWheelEvent(convertWheelIfPixels(app, item));
+    }
+  } else if (app.props.dispatchKeyboardEvent(item, { soloKeypress, pressedAt: app.pressedAt })) {
+    reconciler.flushSyncWork();
+    processKeysInBatch(app, splitEscPrefixedKey(item.sequence ?? ''), true, undefined);
+  }
 }
 
 /**

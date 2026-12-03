@@ -532,17 +532,16 @@ export function approvedPathSetFor(filePath: string): Set<string> {
 }
 
 /**
- * densable UWt + Official 2.1.332 #10 (`D5()` in `chunk-4hb3t9hm.js @8088`):
- * `O_RDONLY | O_NONBLOCK | O_NOCTTY | O_NOFOLLOW` on POSIX so opening a named
- * pipe (FIFO) with no writer never blocks in `open()`.
+ * densable UWt / Official 2.1.334 `Qee` (`chunk-zpyb6108.js @39000`):
+ * `O_RDONLY | O_NOCTTY | O_NOFOLLOW` on POSIX (blocking). FIFOs are probed
+ * non-blockingly with `| O_NONBLOCK` inside `openApprovedRead` and reopened
+ * blocking without `O_NONBLOCK` whenever `!isFIFO()`.
  */
 export function readOpenFlags(platform: Platform): number {
   const base =
     platform === 'windows'
       ? constants.O_RDONLY
-      : constants.O_RDONLY |
-        (constants.O_NONBLOCK ?? 0) |
-        (constants.O_NOCTTY ?? 0)
+      : constants.O_RDONLY | (constants.O_NOCTTY ?? 0)
   if (platform === 'windows') return base
   return base | (constants.O_NOFOLLOW ?? 0)
 }
@@ -784,10 +783,53 @@ export async function openApprovedRead(
   }
   const platform = getPlatform()
   const withNofollow = readOpenFlags(platform)
-  const withoutNofollow =
-    platform === 'windows'
-      ? withNofollow
-      : withNofollow & ~(constants.O_NOFOLLOW ?? 0)
+  const nonBlockBit = platform === 'windows' ? 0 : (constants.O_NONBLOCK ?? 0)
+
+  // Official 2.1.334 `Qee` (`chunk-zpyb6108.js @39500`): probe with `O_NONBLOCK`
+  // on POSIX so unserved FIFOs never block in `open()`, check `isFIFO()`, and
+  // if `!isFIFO()` close and reopen blocking WITHOUT `O_NONBLOCK`.
+  const openProbingFifo = async (
+    openPath: string,
+    flags: number,
+    useMacosSymlink: boolean,
+  ): Promise<{ handle: FileHandle; polledPipe: boolean }> => {
+    if (platform === 'windows' || nonBlockBit === 0 || isProcFdPath(openPath)) {
+      const handle = await openAbortable(
+        openPath,
+        flags,
+        platform,
+        useMacosSymlink,
+        signal,
+      )
+      return { handle, polledPipe: false }
+    }
+    const probed = await openAbortable(
+      openPath,
+      flags | nonBlockBit,
+      platform,
+      useMacosSymlink,
+      signal,
+    ).catch(err => {
+      if (getErrnoCode(err) === 'EAGAIN') return undefined
+      throw err
+    })
+    const isFifo =
+      (await probed?.stat().catch(() => undefined))?.isFIFO() === true
+    if (isFifo && probed !== undefined) {
+      return { handle: probed, polledPipe: true }
+    }
+    if (probed !== undefined) {
+      await probed.close().catch(() => {})
+    }
+    const handle = await openAbortable(
+      openPath,
+      flags,
+      platform,
+      useMacosSymlink,
+      signal,
+    )
+    return { handle, polledPipe: false }
+  }
 
   const openLeaf = async (
     openPath: string,
@@ -795,19 +837,11 @@ export async function openApprovedRead(
   ): Promise<ApprovedRead> => {
     if ((await fsPromises.lstat(openPath)).isSymbolicLink())
       throw readRefusal(filePath)
-    const handle = await openAbortable(
+    const { handle, polledPipe } = await openProbingFifo(
       openPath,
       withNofollow,
-      platform,
       !skipMacosSymlink,
-      signal,
     )
-    const isFifo =
-      platform !== 'windows' &&
-      (await handle
-        .stat()
-        .then(st => st.isFIFO())
-        .catch(() => false))
     if (platform === 'linux' || platform === 'wsl') {
       let procTarget: string | null = null
       try {
@@ -828,7 +862,7 @@ export async function openApprovedRead(
           ioPath: `/proc/${process.pid}/fd/${handle.fd}`,
           canonicalPath: openPath,
           handle,
-          ...(isFifo ? { polledPipe: true } : {}),
+          ...(polledPipe ? { polledPipe: true } : {}),
           close: () => handle.close(),
         }
       }
@@ -837,7 +871,7 @@ export async function openApprovedRead(
       ioPath: openPath,
       canonicalPath: openPath,
       handle,
-      ...(isFifo ? { polledPipe: true } : {}),
+      ...(polledPipe ? { polledPipe: true } : {}),
       close: () => handle.close(),
     }
   }
@@ -866,47 +900,68 @@ export async function openApprovedRead(
       }
       throw readRefusal(filePath)
     }
-    // Official 2.1.332 #10: `safeResolvePath` intentionally returns
-    // `isCanonical: false` for FIFOs to avoid blocking `realpathSync`. Open
+    // Official 2.1.334 #10 (`Qee`): `safeResolvePath` intentionally returns
+    // `isCanonical: false` for FIFOs to avoid blocking `realpathSync`. Probe
     // non-blockingly with `O_NOFOLLOW | O_NONBLOCK`; if it is an approved FIFO,
-    // hand back the handle marked `polledPipe: true` so `FileReadTool` runs the
-    // 20-second writer wait loop instead of refusing it as an uncanonical link.
+    // verify Linux `/proc/self/fd/${fd}` and post-open `collectSymlinkHops`
+    // TOCTOU invariants before returning `{ handle: probed, polledPipe: true }`.
     const probed = await openAbortable(
       filePath,
-      withNofollow,
+      withNofollow | nonBlockBit,
       platform,
       false,
       signal,
     )
-    const probedIsFifo =
-      platform !== 'windows' &&
-      (await probed
-        .stat()
-        .then(st => st.isFIFO())
-        .catch(() => false))
-    if (probedIsFifo && hopsOk.has(filePath)) {
+    try {
+      const probedIsFifo =
+        platform !== 'windows' &&
+        (await probed
+          .stat()
+          .then(st => st.isFIFO())
+          .catch(() => false))
+      if (!probedIsFifo || !hopsOk.has(filePath)) {
+        throw readRefusal(filePath)
+      }
+      let ioPath = filePath
+      if (platform === 'linux' || platform === 'wsl') {
+        let procTarget: string | null = null
+        try {
+          procTarget = await readlink(`/proc/self/fd/${probed.fd}`)
+        } catch {
+          procTarget = null
+        }
+        if (procTarget !== null) {
+          if (procTarget !== filePath && !hopsOk.has(procTarget)) {
+            throw readRefusal(filePath)
+          }
+          ioPath = `/proc/${process.pid}/fd/${probed.fd}`
+        }
+      }
+      if (ioPath === filePath) {
+        for (const hop of collectSymlinkHops(filePath)) {
+          if (!hopsOk.has(hop)) throw readRefusal(filePath)
+        }
+      }
       return {
         canonicalPath: filePath,
-        ioPath: filePath,
+        ioPath,
         handle: probed,
         polledPipe: true,
         close: () => probed.close(),
       }
+    } catch (err) {
+      await probed.close().catch(() => {})
+      throw err
     }
-    await probed.close()
-    throw readRefusal(filePath)
   }
   if (!hopsOk.has(resolved.resolvedPath)) throw readRefusal(filePath)
   const canonical = resolved.resolvedPath
   let handle: FileHandle
+  let polledPipe = false
   try {
-    handle = await openAbortable(
-      canonical,
-      withNofollow,
-      platform,
-      true,
-      signal,
-    )
+    const opened = await openProbingFifo(canonical, withNofollow, true)
+    handle = opened.handle
+    polledPipe = opened.polledPipe
   } catch (err) {
     if (getErrnoCode(err) === 'ELOOP') throw readRefusal(filePath)
     throw err
@@ -930,17 +985,11 @@ export async function openApprovedRead(
         if (!hopsOk.has(hop)) throw readRefusal(filePath)
       }
     }
-    const canonicalIsFifo =
-      platform !== 'windows' &&
-      (await handle
-        .stat()
-        .then(st => st.isFIFO())
-        .catch(() => false))
     return {
       canonicalPath: canonical,
       ioPath,
       handle,
-      ...(canonicalIsFifo ? { polledPipe: true } : {}),
+      ...(polledPipe ? { polledPipe: true } : {}),
       close: () => handle.close(),
     }
   } catch (err) {

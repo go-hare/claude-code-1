@@ -170,6 +170,35 @@ export function markListFromText<T extends unknown[]>(arr: T): T {
   return arr
 }
 
+/**
+ * Official 2.1.334 (`kernel.prelude.js` `reply.g ? parts.guardLists(value) : value`):
+ * Recursively mark every array in a JSON-parsed MCP tool output with
+ * `markListFromText` so interpolating MCP-returned lists into `$` triggers
+ * `LIST_FROM_TEXT_REFUSAL`.
+ */
+export function guardListsFromMcpOutput<T>(
+  value: T,
+  seen = new WeakSet<object>(),
+): T {
+  if (value === null || typeof value !== 'object') {
+    return value
+  }
+  const obj = value as object
+  if (seen.has(obj)) return value
+  seen.add(obj)
+  if (Array.isArray(obj)) {
+    markListFromText(obj)
+    for (let i = 0; i < obj.length; i++) {
+      guardListsFromMcpOutput(obj[i], seen)
+    }
+    return value
+  }
+  for (const v of Object.values(obj as Record<string, unknown>)) {
+    guardListsFromMcpOutput(v, seen)
+  }
+  return value
+}
+
 export function quoteCodeModeShellArg(
   value: unknown,
   shellKind: 'bash' | 'powershell' = 'bash',

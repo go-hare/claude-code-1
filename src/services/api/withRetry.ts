@@ -1587,9 +1587,96 @@ export function resolveUnrecognizedGatewayModelRefusalFallback(
 
 export type ModelAccessProbeVerdict =
   | 'accessible'
+  | 'inaccessible'
   | 'refused'
   | 'temporary'
   | undefined
+
+const MODEL_ACCESS_PROBE_TIMEOUT_MS = 8_000
+
+/**
+ * Official 2.1.334 `Z2r` (`chunk-gqvfk89r.js @511527`) + `probeBedrockModel` /
+ * `probeVertexModel`: lightweight Bedrock/Vertex model availability probe used
+ * by `probeUnrecognizedGatewayModelRefusalFallback` when no custom probe is
+ * supplied. Honors `signal` and never throws.
+ */
+export async function defaultProbeModelAccess(
+  model: string,
+  opts?: {
+    provider?: string
+    signal?: AbortSignal
+    createClient?: (targetModel: string) => Promise<{
+      messages: {
+        create: (
+          body: {
+            model: string
+            max_tokens: number
+            messages: Array<{ role: 'user'; content: string }>
+          },
+          requestOptions?: {
+            maxRetries?: number
+            timeout?: number
+            signal?: AbortSignal
+          },
+        ) => Promise<unknown>
+      }
+    }>
+  },
+): Promise<ModelAccessProbeVerdict> {
+  const provider = opts?.provider ?? getAPIProvider()
+  if (provider !== 'bedrock' && provider !== 'vertex') {
+    return undefined
+  }
+  if (opts?.signal?.aborted) {
+    return undefined
+  }
+  try {
+    const client = opts?.createClient
+      ? await opts.createClient(model)
+      : await (await import('./client.js')).getAnthropicClient({
+          model,
+          maxRetries: 0,
+        })
+    if (opts?.signal?.aborted) {
+      return undefined
+    }
+    await client.messages.create(
+      {
+        model,
+        max_tokens: 1,
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+      {
+        maxRetries: 0,
+        timeout: MODEL_ACCESS_PROBE_TIMEOUT_MS,
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+      },
+    )
+    return 'accessible'
+  } catch (err) {
+    if (opts?.signal?.aborted) {
+      return undefined
+    }
+    const status =
+      err instanceof APIError
+        ? err.status
+        : typeof err === 'object' &&
+            err !== null &&
+            'status' in err &&
+            typeof (err as { status?: unknown }).status === 'number'
+          ? (err as { status: number }).status
+          : undefined
+    // Matches gold `chunk-z8k0rr9t.js`: HTTP 429 proves the model exists and
+    // the caller has access to it (merely rate-limited).
+    if (status === 429) {
+      return 'accessible'
+    }
+    if (status === 400 || status === 401 || status === 403 || status === 404) {
+      return 'inaccessible'
+    }
+    return undefined
+  }
+}
 
 function collectFallbackProbeChain(
   candidate: string,
@@ -1647,9 +1734,14 @@ export async function probeUnrecognizedGatewayModelRefusalFallback(
   if (candidate === undefined || candidate === options.model) {
     return undefined
   }
+  const provider = options.provider ?? getAPIProvider()
   const probe =
     options.probeModelAccess ??
-    (async (_model: string): Promise<ModelAccessProbeVerdict> => undefined)
+    ((targetModel: string) =>
+      defaultProbeModelAccess(targetModel, {
+        provider,
+        signal: options.signal,
+      }))
   const status = error instanceof APIError ? error.status : undefined
   // Gold `_Cs`: on 401/403, if the original model is still accessible, don't fall back.
   const originalAccessible =
@@ -1658,7 +1750,6 @@ export async function probeUnrecognizedGatewayModelRefusalFallback(
   let canFallback = false
   if (!originalAccessible) {
     // Gold `iYl`: probe [candidate, ...older]; accept first undefined or 'accessible'.
-    const provider = options.provider ?? getAPIProvider()
     for (const target of collectFallbackProbeChain(candidate, provider)) {
       const verdict = await probe(target)
       if (verdict === undefined || verdict === 'accessible') {

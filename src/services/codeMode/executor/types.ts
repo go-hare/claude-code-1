@@ -262,6 +262,7 @@ export type RawRealmBridge = {
   newObj: () => object
   newNullObj: () => object
   newArray: (len: number) => unknown[]
+  markListFromText: (arr: unknown[]) => unknown[]
   newDate: (ms: number) => Date
   newRegExp: (source: string, flags: string) => RegExp
   newUint8Array: (

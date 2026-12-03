@@ -266,6 +266,8 @@ type Wave334Runtime = {
     | ((id: string) => Promise<AppendedSessionRow[] | undefined>)
     | null
   awakeHolds: Set<string>
+  awakeDriver: { start: () => void; stop: () => void } | null
+  dialogClientsBySite: Map<string, unknown>
 }
 
 function createInitialWave334Runtime(): Wave334Runtime {
@@ -295,6 +297,8 @@ function createInitialWave334Runtime(): Wave334Runtime {
     sessionAppendRowHandler: null,
     savedSessionsReader: null,
     awakeHolds: new Set(),
+    awakeDriver: null,
+    dialogClientsBySite: new Map(),
   }
 }
 
@@ -308,6 +312,7 @@ function w334State(): Wave334Runtime {
 
 export function resetWave334RuntimeForTests(): void {
   resolveAllPaneCloseWaiters()
+  clearAllSessionAwakeHolds()
   Object.assign(w334State(), createInitialWave334Runtime())
 }
 
@@ -834,12 +839,48 @@ export function resolveAllPaneCloseWaiters(
 
 // --- `$.session.awake` (cc-plugin-keep-awake) ---
 
+function invokeAwakeDriver(action: 'start' | 'stop'): void {
+  const custom = w334State().awakeDriver
+  if (custom !== null) {
+    if (action === 'start') custom.start()
+    else custom.stop()
+    return
+  }
+  void import('../../../services/preventSleep.js')
+    .then(mod => {
+      if (action === 'start') mod.startPreventSleep()
+      else mod.stopPreventSleep()
+    })
+    .catch(() => {})
+}
+
+export function setSessionAwakeDriver(
+  driver: { start: () => void; stop: () => void } | null,
+): void {
+  w334State().awakeDriver = driver
+}
+
+/**
+ * Official 2.1.334 (`Q6` in chunk-gd6s5pqh.js): per-plugin keep-awake hold set.
+ * Transitions call the host prevent-sleep driver (`startPreventSleep` /
+ * `stopPreventSleep`) once per plugin hold added/removed.
+ */
 export function setSessionAwakeHold(plugin: string, isHeld: boolean): void {
   const holds = w334State().awakeHolds
-  if (isHeld) {
+  if (!isHeld) {
+    if (holds.delete(plugin)) {
+      invokeAwakeDriver('stop')
+    }
+  } else if (!holds.has(plugin)) {
     holds.add(plugin)
-  } else {
-    holds.delete(plugin)
+    invokeAwakeDriver('start')
+  }
+}
+
+export function clearAllSessionAwakeHolds(): void {
+  const holds = w334State().awakeHolds
+  for (const plugin of [...holds]) {
+    setSessionAwakeHold(plugin, false)
   }
 }
 
@@ -849,4 +890,23 @@ export function hasSessionAwakeHold(): boolean {
 
 export function getSessionAwakeHolders(): string[] {
   return [...w334State().awakeHolds]
+}
+
+// --- Worker `dialog_clients` state (`ILe.holdClients` in hooks-worker.js) ---
+
+export function setDialogClientsForSite(site: string, clients: unknown): void {
+  const map = w334State().dialogClientsBySite
+  if (
+    clients === undefined ||
+    clients === null ||
+    (Array.isArray(clients) && clients.length === 0)
+  ) {
+    map.delete(site)
+  } else {
+    map.set(site, clients)
+  }
+}
+
+export function getDialogClientsForSite(site: string): unknown {
+  return w334State().dialogClientsBySite.get(site)
 }

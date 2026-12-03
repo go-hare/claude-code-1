@@ -114,6 +114,7 @@ export function useReplIntegrations(params: {
   setInputValueRaw: (value: string) => void
   inputValueRef: React.RefObject<string>
   insertTextRef: React.RefObject<InsertTextHandle | null>
+  subscribeInput?: (listener: (value: string) => void) => () => void
   inputMode?: string
   isVoiceActive?: boolean
   onVoiceAutoSubmit?: (text: string) => boolean | undefined
@@ -161,6 +162,7 @@ export function useReplIntegrations(params: {
     setInputValueRaw,
     inputValueRef,
     insertTextRef,
+    subscribeInput,
     inputMode,
     isVoiceActive,
     onVoiceAutoSubmit,
@@ -266,6 +268,7 @@ export function useReplIntegrations(params: {
     setInputValueRaw,
     inputValueRef,
     insertTextRef,
+    subscribeInput,
     mode: inputMode,
     isActive: isVoiceActive,
     onAutoSubmit: onVoiceAutoSubmit,

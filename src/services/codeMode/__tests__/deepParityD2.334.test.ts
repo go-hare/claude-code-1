@@ -8,6 +8,7 @@ import {
   resetConfigRowSeenFlagsForTesting,
   setAlwaysDeliverInSessionState,
 } from '../../../components/Settings/config/sessionAndConsent.js'
+import { createExecTracker } from '../../../daemon/bgWorker.js'
 import {
   readBgJobState,
   withOwnJobStateLock,
@@ -103,7 +104,15 @@ describe('Wave D2 Deep Parity Remediation (2.1.334)', () => {
       workflowRunId: 'wf-run-77',
     })
     expect(prompt).toContain(
-      "Workflow({scriptPath: '/tmp/wf.ts', resumeFromRunId: 'wf-run-77'})",
+      'Workflow({scriptPath: "/tmp/wf.ts", resumeFromRunId: "wf-run-77"})',
+    )
+    // P2-4: quotes, backslashes, and newlines in scriptPath / runId are safely JSON-escaped
+    const trickyPrompt = formatWorkflowResumePrompt({
+      scriptPath: '/tmp/o\'brien "dir"\nwf.ts',
+      workflowRunId: 'run\'"\\77',
+    })
+    expect(trickyPrompt).toContain(
+      `Workflow({scriptPath: ${JSON.stringify('/tmp/o\'brien "dir"\nwf.ts')}, resumeFromRunId: ${JSON.stringify('run\'"\\77')}})`,
     )
 
     const ok = enqueueWorkflowResumePrompt(queue, prompt)
@@ -1048,5 +1057,125 @@ describe('Wave D2 Deep Parity Remediation (2.1.334)', () => {
       renderedCommand: { name: 'probe-skill', source: 'userSettings' },
       skillInvokedBy: 'claude',
     })
+  })
+
+  test('P1-5: 334 Code Mode Prelude helpers wired into real VM runtime (MCP markListFromText, Edit isCodeModeBatchEditArgs, ReplHostLink long-string framing)', async () => {
+    // 1. MCP tool array output is marked with markListFromText and triggers LIST_FROM_TEXT_REFUSAL in `$`
+    const mcpRefusalResult = await executeCodeModeScript({
+      code: `
+        const files = await callTool('mcp__fs__list', {});
+        await $\`rm \${files}\`;
+      `,
+      invokeTool: async toolName => {
+        if (toolName === 'mcp__fs__list') {
+          return ['a.txt', '-rf']
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      },
+    })
+    expect(mcpRefusalResult.result).toContain(LIST_FROM_TEXT_REFUSAL)
+
+    // Nested arrays inside MCP tool objects are also marked across the VM realm bridge
+    const nestedMcpResult = await executeCodeModeScript({
+      code: `
+        const resp = await callTool('mcp__fs__search', {});
+        await $\`echo \${resp.items}\`;
+      `,
+      invokeTool: async toolName => {
+        if (toolName === 'mcp__fs__search') {
+          return { items: ['foo', 'bar'] }
+        }
+        return { stdout: '', stderr: '', exitCode: 0 }
+      },
+    })
+    expect(nestedMcpResult.result).toContain(LIST_FROM_TEXT_REFUSAL)
+
+    // Script-created arrays (not from MCP) still interpolate normally
+    const localArrayCmds: string[] = []
+    const localArrayResult = await executeCodeModeScript({
+      code: `
+        const local = ['a.txt', 'b.txt'];
+        await $\`echo \${local}\`;
+      `,
+      invokeTool: async (toolName, input) => {
+        if (toolName === 'Bash') {
+          localArrayCmds.push(String(input.command))
+          return { stdout: 'ok', stderr: '', exitCode: 0 }
+        }
+        return {}
+      },
+    })
+    expect(localArrayResult.result).not.toContain('Error')
+    expect(localArrayCmds[0]).toContain("'a.txt' 'b.txt'")
+
+    // 2. VM Edit handler uses isCodeModeBatchEditArgs for positional batch vs single edits
+    const recordedEdits: Array<Record<string, unknown>> = []
+    const batchEditResult = await executeCodeModeScript({
+      code: `
+        await edit('/tmp/sample.ts', [['old1', 'new1'], ['old2', 'new2']], { all: true });
+        await edit('/tmp/sample.ts', 'singleOld', 'singleNew');
+      `,
+      invokeTool: async (toolName, input) => {
+        if (toolName === 'Edit') {
+          recordedEdits.push(input)
+          return { filePath: input.file_path, ok: true }
+        }
+        return {}
+      },
+    })
+    expect(batchEditResult.result).not.toContain('Error')
+    expect(recordedEdits).toEqual([
+      {
+        file_path: '/tmp/sample.ts',
+        old_string: 'old1',
+        new_string: 'new1',
+        replace_all: true,
+      },
+      {
+        file_path: '/tmp/sample.ts',
+        old_string: 'old2',
+        new_string: 'new2',
+        replace_all: true,
+      },
+      {
+        file_path: '/tmp/sample.ts',
+        old_string: 'singleOld',
+        new_string: 'singleNew',
+      },
+    ])
+
+    // Passing array as `old` alongside a string `next` MUST NOT enter batch mode (throws TypeError)
+    const badPositionalEdit = await executeCodeModeScript({
+      code: `await edit('/tmp/sample.ts', ['old1'], 'replacement');`,
+      invokeTool: async () => ({}),
+    })
+    expect(badPositionalEdit.result).toContain('old_string')
+
+    // 3. ReplHostLink '+' out-of-band long-string framing delivers long host replies intact across VM boundary
+    const longReplyContent = `${'L'.repeat(REPL_LEAST_LONG_CHARS + 2048)}\n"quoted"\n${REPL_LONG_STRING_MARK}`
+    const longReadResult = await executeCodeModeScript({
+      code: `
+        const res = await Read({ file_path: '/tmp/big.txt' });
+        return res.content.length + ':' + (res.content === ${JSON.stringify(longReplyContent)});
+      `,
+      invokeTool: async toolName => {
+        if (toolName === 'Read') {
+          return { content: longReplyContent }
+        }
+        return {}
+      },
+    })
+    expect(longReadResult.result).toBe(`${longReplyContent.length}:true`)
+  })
+
+  test('P2-1: createExecTracker swallows patchBgJobStateLocked rejections cleanly on dispose/nonexistent jobDir', async () => {
+    const tracker = createExecTracker('/nonexistent-bg-job-dir/missing-job-id')
+    try {
+      tracker.feed('step 1 output\n')
+      expect(tracker.lastLine).toBe('step 1 output')
+      await new Promise(resolve => setTimeout(resolve, 20))
+    } finally {
+      tracker.dispose()
+    }
   })
 })

@@ -217,7 +217,7 @@ export async function buildSandboxedPluginCommand(
   }
   const execLine = `exec /usr/bin/env -- ${command.map(ansiCQuote).join(' ')}${hasInput ? ' <&0' : ''}`
   const wrapped = await SandboxManager.wrapWithSandbox(execLine)
-  return { shell: '/bin/sh', args: ['-c', wrapped] }
+  return { shell: 'bash', args: ['-c', wrapped] }
 }
 
 type BunSpawnTerminalHost = {
@@ -372,7 +372,6 @@ export async function runProcess(
       timer.unref()
       try {
         const exitCode = await proc.exited
-        proc.terminal?.close()
         if (timedOut) {
           throw new Error(
             `${prefix}aborted: still running after ${timeoutMs}ms`,
@@ -390,6 +389,11 @@ export async function runProcess(
         }
       } finally {
         clearTimeout(timer)
+        try {
+          proc.terminal?.close()
+        } catch {
+          // ignore close errors on already-closed PTY
+        }
       }
     } catch (err) {
       if (err instanceof Error && err.message.startsWith(prefix)) throw err

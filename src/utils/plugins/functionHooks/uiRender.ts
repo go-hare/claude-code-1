@@ -481,7 +481,7 @@ export async function evaluateUiRender(
 export function runInterfaceCall(
   input: Record<string, unknown>,
   plugin?: string,
-): Promise<unknown> {
+): Promise<unknown> | AsyncGenerator<unknown, unknown, unknown> {
   if (
     typeof input.name !== 'string' ||
     typeof input.method !== 'string' ||
@@ -494,23 +494,59 @@ export function runInterfaceCall(
     hostCheck('interface.call', "takes one input, its event's e", plugin)
   }
   const owner = typeof input.owner === 'string' ? input.owner : (plugin ?? '')
-  return runtimeBridge.callPluginInterface(
-    owner,
-    { name: String(input.name), method: String(input.method) },
-    input.args,
-  )
+  const name = String(input.name)
+  const method = String(input.method)
+  const signal =
+    input.signal !== null &&
+    typeof input.signal === 'object' &&
+    typeof (input.signal as AbortSignal).aborted === 'boolean'
+      ? (input.signal as AbortSignal)
+      : undefined
+  const worker = fhState().functionHooksWorker
+  if (
+    worker != null &&
+    worker.died === undefined &&
+    worker.hasEnvironment?.(owner) === true
+  ) {
+    if (
+      input.stream === true &&
+      typeof worker.callInterfaceStream === 'function'
+    ) {
+      return worker.callInterfaceStream(
+        owner,
+        { name, method, args: input.args },
+        [],
+        ...(signal !== undefined ? [{ signal }] : []),
+      )
+    }
+    return worker
+      .callInterface(
+        owner,
+        { name, method, args: input.args },
+        [],
+        ...(signal !== undefined ? [{ signal }] : []),
+      )
+      .then(reply => reply.value)
+  }
+  return runtimeBridge.callPluginInterface(owner, { name, method }, input.args)
 }
 
 const UI_KEY_WAY_OUT_ACTIONS = new Set([
   'app:interrupt',
   'app:exit',
   'chat:killAgents',
+  'pane:close',
+  'abovePrompt:toggle',
+  'chat:cancel',
+  'abovePrompt:leave',
+  'confirm:no',
 ])
 
 /**
- * Official 2.1.334 (`isWayOut` in chunk-2jzab4yg.js, #179): escape-hatch keys
- * (`Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `app:interrupt`, `app:exit`, `chat:killAgents`)
- * always bypass `ui.key` plugin interception.
+ * Official 2.1.334 (`Zv.isWayOut` in chunk-2jzab4yg.js, #179): escape-hatch keys
+ * (`Ctrl+C`, `Ctrl+D`, `Ctrl+Z`, `escape`, `app:interrupt`, `app:exit`,
+ * `chat:killAgents`, `pane:close`, `abovePrompt:toggle`, `chat:cancel`,
+ * `abovePrompt:leave`, `confirm:no`) always bypass `ui.key` plugin interception.
  */
 export function isUiKeyWayOut(input: {
   key: string
@@ -518,6 +554,9 @@ export function isUiKeyWayOut(input: {
   action?: string
 }): boolean {
   if (input.ctrl === true && /^[cdz]$/i.test(input.key)) {
+    return true
+  }
+  if (input.key.toLowerCase() === 'escape') {
     return true
   }
   if (input.action !== undefined && UI_KEY_WAY_OUT_ACTIONS.has(input.action)) {
