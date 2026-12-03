@@ -1851,31 +1851,9 @@ async function callInner(
   // Official 2.1.333 (#248): detect non-text / odd-length UTF-16LE files on Read
   // so `mapToolResultToToolResultBlockParam` appends the advisory notice.
   if (totalBytes > 0) {
-    try {
-      const sampleLen = Math.min(totalBytes, 8192)
-      const probeBuf = Buffer.alloc(sampleLen)
-      const probeHandle = await open(resolvedFilePath, 'r')
-      try {
-        const { bytesRead } = await probeHandle.read(probeBuf, 0, sampleLen, 0)
-        const slice = probeBuf.subarray(0, bytesRead)
-        const detected = detectBufferTextEncoding(slice)
-        if (detected.notText !== undefined) {
-          // For UTF-16LE BOM, odd length must be evaluated against totalBytes
-          // (not the truncated 8192-byte sample).
-          if (
-            detected.notText !== 'utf16le_odd_length' ||
-            totalBytes % 2 !== 0
-          ) {
-            nonTextReadNoticeByOutput.set(data, detected.notText)
-          }
-        } else if (detected.encoding === 'utf16le' && totalBytes % 2 !== 0) {
-          nonTextReadNoticeByOutput.set(data, 'utf16le_odd_length')
-        }
-      } finally {
-        await probeHandle.close().catch(() => {})
-      }
-    } catch {
-      // Best-effort advisory check only; never fail Read
+    const notice = await probeNonTextReadNotice(resolvedFilePath, totalBytes)
+    if (notice !== undefined) {
+      nonTextReadNoticeByOutput.set(data, notice)
     }
   }
 
@@ -1908,6 +1886,49 @@ async function callInner(
   })
 
   return { data }
+}
+
+/**
+ * Official 2.1.333 (#248): best-effort non-blocking probe for non-text /
+ * odd-length UTF-16LE files. Uses `O_RDONLY | O_NONBLOCK` and verifies
+ * `stat().isFile()` so named pipes (FIFOs) never hang on `open()`.
+ */
+export async function probeNonTextReadNotice(
+  resolvedFilePath: string,
+  totalBytes: number,
+): Promise<NonTextReason | undefined> {
+  if (totalBytes <= 0) return undefined
+  try {
+    const sampleLen = Math.min(totalBytes, 8192)
+    const probeBuf = Buffer.alloc(sampleLen)
+    const probeHandle = await open(
+      resolvedFilePath,
+      fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0),
+    )
+    try {
+      if (!(await probeHandle.stat()).isFile()) {
+        return undefined
+      }
+      const { bytesRead } = await probeHandle.read(probeBuf, 0, sampleLen, 0)
+      const slice = probeBuf.subarray(0, bytesRead)
+      const detected = detectBufferTextEncoding(slice)
+      if (detected.notText !== undefined) {
+        // For UTF-16LE BOM, odd length must be evaluated against totalBytes
+        // (not the truncated 8192-byte sample).
+        if (detected.notText !== 'utf16le_odd_length' || totalBytes % 2 !== 0) {
+          return detected.notText
+        }
+      } else if (detected.encoding === 'utf16le' && totalBytes % 2 !== 0) {
+        return 'utf16le_odd_length'
+      }
+      return undefined
+    } finally {
+      await probeHandle.close().catch(() => {})
+    }
+  } catch {
+    // Best-effort advisory check only; never fail Read
+    return undefined
+  }
 }
 
 /** densable Tu — count char occurrences without importing stringUtils cycle. */

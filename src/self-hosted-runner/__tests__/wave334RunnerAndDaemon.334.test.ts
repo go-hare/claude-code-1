@@ -28,8 +28,44 @@ import {
   updateJobCwdLocked,
   updateJobInFlightLocked,
   updateJobResumeSessionIdLocked,
+  withOwnJobStateLock,
   writeBgJobState,
 } from '../../daemon/jobState.js'
+import {
+  getWebFetchSilenceMs,
+  WebFetchSilenceWatchdog,
+} from '../../tools/WebFetchTool/utils.js'
+import {
+  buildRelaunchProcessEnv,
+  consumeGcTimerForThisProcessEnv,
+  updateBgRespawnFlag,
+} from '../../utils/cliRelaunch.js'
+import {
+  clearHookEventState,
+  emitHookProgress,
+  emitHookResponse,
+  emitHookStarted,
+  enableStopHookEventsFromEnv,
+  type HookExecutionEvent,
+  registerHookEventHandler,
+} from '../../utils/hooks/hookEvents.js'
+import {
+  isProjectScopeBlockedEnvVar,
+  PROJECT_SCOPE_BLOCKED_ENV_VARS,
+} from '../../utils/managedEnvConstants.js'
+import {
+  getPowerShellParseScriptBody,
+  isPowerShellLibraryLoadGuardEnabled,
+  POWERSHELL_LIBRARY_LOAD_GUARD_PREAMBLE,
+} from '../../utils/powershell/parser.js'
+import {
+  drainSdkEvents,
+  resetSdkEventQueueForTests,
+} from '../../utils/sdkEventQueue.js'
+import {
+  notifySessionStateChanged,
+  resetSessionStateForTests,
+} from '../../utils/sessionState.js'
 import {
   getBgInFlightRegistry,
   setBgInFlightRegistry,
@@ -587,5 +623,301 @@ describe('Wave 4A (2.1.333–2.1.334): Background Daemon', () => {
       if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
       else process.env.CLAUDE_CONFIG_DIR = prevConfigDir
     }
+  })
+
+  test('withOwnJobStateLock: zero unhandledRejection on sync/async failure and serializes synchronous re-entrant calls', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      await expect(
+        withOwnJobStateLock('rej-key', () => {
+          throw new Error('sync boom')
+        }),
+      ).rejects.toThrow('sync boom')
+
+      await expect(
+        withOwnJobStateLock('rej-key', async () => {
+          await Promise.resolve()
+          throw new Error('async boom')
+        }),
+      ).rejects.toThrow('async boom')
+
+      // Flush macrotask turn to ensure no stray unhandledRejection fires
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(unhandled).toEqual([])
+
+      // Synchronous re-entrancy: calling withOwnJobStateLock inside an
+      // uncontended fn must queue behind the active lock rather than running
+      // concurrently or clobbering the queue map.
+      const order: string[] = []
+      let innerPromise: Promise<void> | undefined
+      const outerPromise = withOwnJobStateLock('reentrant-key', () => {
+        order.push('outer:start')
+        innerPromise = withOwnJobStateLock('reentrant-key', async () => {
+          order.push('inner:start')
+          await Promise.resolve()
+          order.push('inner:end')
+        })
+        order.push('outer:end')
+      })
+      const thirdPromise = withOwnJobStateLock('reentrant-key', () => {
+        order.push('third')
+      })
+      await Promise.all([outerPromise, innerPromise, thirdPromise])
+      expect(order).toEqual([
+        'outer:start',
+        'outer:end',
+        'inner:start',
+        'inner:end',
+        'third',
+      ])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  test('updateBgRespawnFlag: reports expected change when lock is contended and applies patch after lock releases', async () => {
+    const prevConfigDir = process.env.CLAUDE_CONFIG_DIR
+    const dir = makeTempDir('daemon-respawn-contended-')
+    process.env.CLAUDE_CONFIG_DIR = dir
+    try {
+      const short = 'jcontended'
+      const now = new Date().toISOString()
+      writeBgJobState(short, {
+        state: 'working',
+        detail: 'running',
+        tempo: 'active',
+        intent: 'test',
+        sessionId: 'sess_contended',
+        cwd: dir,
+        template: 'default',
+        createdAt: now,
+        updatedAt: now,
+        firstTerminalAt: null,
+        output: null,
+        children: null,
+        respawnFlags: ['--verbose', '--permission-mode', 'default'],
+      })
+
+      let releaseHolder!: () => void
+      const holderReady = new Promise<void>(resolve => {
+        releaseHolder = resolve
+      })
+      const holderPromise = withOwnJobStateLock(short, async () => {
+        await holderReady
+        const cur = readBgJobState(short)
+        if (cur) {
+          writeBgJobState(short, { ...cur, detail: 'holder-updated' })
+        }
+      })
+
+      // While holder owns the lock, updateBgRespawnFlag queues its patch and
+      // still returns true (expected change) instead of falsely returning false.
+      const changed = updateBgRespawnFlag(
+        '--permission-mode',
+        [],
+        'acceptEdits',
+        {
+          CLAUDE_JOB_DIR: join(dir, 'jobs', short),
+          CLAUDE_CODE_SESSION_KIND: 'bg',
+        },
+      )
+      expect(changed).toBe(true)
+
+      releaseHolder()
+      await holderPromise
+      // Drain the queued respawn-flag update
+      await withOwnJobStateLock(short, () => {})
+
+      const finalState = readBgJobState(short)
+      expect(finalState?.detail).toBe('holder-updated')
+      expect(finalState?.respawnFlags).toEqual([
+        '--verbose',
+        '--permission-mode',
+        'acceptEdits',
+      ])
+    } finally {
+      if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+      else process.env.CLAUDE_CONFIG_DIR = prevConfigDir
+    }
+  })
+
+  test('#66: notifySessionStateChanged emits hostState.currentState on SDK stream when preservePendingAction keeps requires_action', () => {
+    const prevEmit = process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS
+    process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS = '1'
+    resetSessionStateForTests()
+    resetSdkEventQueueForTests()
+    try {
+      notifySessionStateChanged('requires_action', {
+        tool_name: 'AskUserQuestion',
+        action_description: 'Need approval',
+        tool_use_id: 'tu_66',
+        request_id: 'req_66',
+      })
+      // Clear initial event, then transition to idle with preservePendingAction: true
+      drainSdkEvents()
+      notifySessionStateChanged('idle', undefined, {
+        preservePendingAction: true,
+      })
+      const events = drainSdkEvents()
+      const stateEvent = events.find(
+        e => e.type === 'system' && e.subtype === 'session_state_changed',
+      ) as { state?: string } | undefined
+      expect(stateEvent?.state).toBe('requires_action')
+    } finally {
+      if (prevEmit === undefined) {
+        delete process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS
+      } else {
+        process.env.CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS = prevEmit
+      }
+      resetSessionStateForTests()
+      resetSdkEventQueueForTests()
+    }
+  })
+
+  test('2.1.334 CLI env vars: WebFetch silence watchdog, PowerShell library load guard, Stop hook events, GC timer & relaunch seat launch', async () => {
+    // 1. CLAUDE_CODE_WEBFETCH_SILENCE_MS
+    const prevSilence = process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS
+    try {
+      delete process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS
+      expect(getWebFetchSilenceMs()).toBe(0)
+      process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS = '250'
+      expect(getWebFetchSilenceMs()).toBe(1000)
+      process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS = '4500'
+      expect(getWebFetchSilenceMs()).toBe(4500)
+
+      const wd = new WebFetchSilenceWatchdog(25)
+      try {
+        expect(wd.signal.aborted).toBe(false)
+        await new Promise(resolve => setTimeout(resolve, 45))
+        expect(wd.signal.aborted).toBe(true)
+        expect(wd.timings().timeout_ms).toBe(25)
+      } finally {
+        wd.stop()
+      }
+    } finally {
+      if (prevSilence === undefined) {
+        delete process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS
+      } else {
+        process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS = prevSilence
+      }
+    }
+
+    // 2. CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD
+    const prevPsGuard =
+      process.env.CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD
+    try {
+      delete process.env.CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD
+      expect(isPowerShellLibraryLoadGuardEnabled()).toBe(true)
+      expect(getPowerShellParseScriptBody()).toContain(
+        POWERSHELL_LIBRARY_LOAD_GUARD_PREAMBLE,
+      )
+      process.env.CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD = '1'
+      expect(isPowerShellLibraryLoadGuardEnabled()).toBe(false)
+      expect(getPowerShellParseScriptBody()).not.toContain(
+        POWERSHELL_LIBRARY_LOAD_GUARD_PREAMBLE,
+      )
+    } finally {
+      if (prevPsGuard === undefined) {
+        delete process.env.CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD
+      } else {
+        process.env.CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD =
+          prevPsGuard
+      }
+    }
+
+    // 3. CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS
+    const prevStopHooks = process.env.CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS
+    clearHookEventState()
+    try {
+      const seen: HookExecutionEvent[] = []
+      registerHookEventHandler(ev => seen.push(ev))
+      process.env.CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS = '1'
+      enableStopHookEventsFromEnv()
+      expect(process.env.CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS).toBeUndefined()
+
+      emitHookStarted('h1', 'stop-hook', 'Stop')
+      emitHookProgress({
+        hookId: 'h1',
+        hookName: 'stop-hook',
+        hookEvent: 'Stop',
+        stdout: 'chunk',
+        stderr: '',
+        output: 'chunk',
+      })
+      emitHookResponse({
+        hookId: 'h1',
+        hookName: 'stop-hook',
+        hookEvent: 'Stop',
+        output: 'done',
+        stdout: 'done',
+        stderr: '',
+        outcome: 'success',
+      })
+      emitHookStarted('h2', 'other-hook', 'PreToolUse')
+      expect(seen.map(e => `${e.hookEvent}:${e.type}`)).toEqual([
+        'Stop:started',
+        'Stop:response',
+      ])
+    } finally {
+      clearHookEventState()
+      if (prevStopHooks === undefined) {
+        delete process.env.CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS
+      } else {
+        process.env.CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS = prevStopHooks
+      }
+    }
+
+    // 4. CLAUDE_CODE_GC_TIMER_FOR_THIS_PROCESS
+    const fakeEnv: NodeJS.ProcessEnv = {
+      BUN_GC_TIMER_INTERVAL: '5000',
+      CLAUDE_CODE_GC_TIMER_FOR_THIS_PROCESS: '1',
+      KEEP_ME: 'yes',
+    }
+    expect(consumeGcTimerForThisProcessEnv(fakeEnv)).toBe(true)
+    expect(fakeEnv.BUN_GC_TIMER_INTERVAL).toBeUndefined()
+    expect(fakeEnv.CLAUDE_CODE_GC_TIMER_FOR_THIS_PROCESS).toBeUndefined()
+    expect(fakeEnv.KEEP_ME).toBe('yes')
+    expect(consumeGcTimerForThisProcessEnv(fakeEnv)).toBe(false)
+
+    // 5. CLAUDE_CODE_RELAUNCH_SEAT_LAUNCH & managedEnvConstants
+    const relaunched = buildRelaunchProcessEnv({
+      processEnv: {
+        CLAUDE_CODE_RELAUNCH_SEAT_LAUNCH: '{"handed":true}',
+        OTHER_VAR: 'keep',
+      },
+    })
+    expect(relaunched.CLAUDE_CODE_RELAUNCH_SEAT_LAUNCH).toBeUndefined()
+    expect(relaunched.OTHER_VAR).toBe('keep')
+
+    expect(
+      PROJECT_SCOPE_BLOCKED_ENV_VARS.has(
+        'CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD',
+      ),
+    ).toBe(true)
+    expect(
+      isProjectScopeBlockedEnvVar(
+        'CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD',
+        '1',
+      ),
+    ).toBe(true)
+    expect(
+      isProjectScopeBlockedEnvVar('CLAUDE_CODE_RELAUNCH_SEAT_LAUNCH', '1'),
+    ).toBe(true)
+    expect(
+      isProjectScopeBlockedEnvVar('CLAUDE_CODE_DISABLE_SUBAGENT_NAMES', '1'),
+    ).toBe(false)
+    expect(
+      isProjectScopeBlockedEnvVar('CLAUDE_CODE_DISABLE_SUBAGENT_NAMES', '0'),
+    ).toBe(true)
+    expect(
+      isProjectScopeBlockedEnvVar('CLAUDE_CODE_DISABLE_IN_PLACE_DELTAS', '1'),
+    ).toBe(false)
+    expect(
+      isProjectScopeBlockedEnvVar('CLAUDE_CODE_DISABLE_IN_PLACE_DELTAS', '0'),
+    ).toBe(true)
   })
 })

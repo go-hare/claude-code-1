@@ -380,6 +380,7 @@ const MAX_HTTP_CONTENT_LENGTH = 10 * 1024 * 1024
 // Overridable via settings.webFetchHttpTimeoutMs (set in /web-tools panel).
 const DEFAULT_FETCH_TIMEOUT_MS = 60_000
 const DEFAULT_WEBFETCH_DEADLINE_MS = 300_000
+const MIN_WEBFETCH_SILENCE_MS = 1_000
 const MAX_SAFE_TIMEOUT_MS = 2_147_483_647
 
 export function getWebFetchDeadlineMs(): number {
@@ -391,6 +392,80 @@ export function getWebFetchDeadlineMs(): number {
     }
   }
   return DEFAULT_WEBFETCH_DEADLINE_MS
+}
+
+/**
+ * Official 2.1.334 (`chunk-pasf51yk.js @5053` `fZl`): optional inactivity
+ * timeout for WebFetch responses (`CLAUDE_CODE_WEBFETCH_SILENCE_MS`).
+ * Returns 0 when unset/disabled, or clamps positive values to `[1000, MAX_SAFE_TIMEOUT_MS]`.
+ */
+export function getWebFetchSilenceMs(): number {
+  const envRaw = process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS
+  if (envRaw !== undefined) {
+    const parsed = Number(envRaw)
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return Math.min(
+        Math.max(parsed, MIN_WEBFETCH_SILENCE_MS),
+        MAX_SAFE_TIMEOUT_MS,
+      )
+    }
+  }
+  return 0
+}
+
+/**
+ * Official 2.1.334 (`chunk-gd6s5pqh.js @2272151` `GGe`): aborts a stalled
+ * WebFetch request if no headers/bytes arrive within `limitMs`.
+ */
+export class WebFetchSilenceWatchdog {
+  readonly limitMs: number
+  private readonly controller = new AbortController()
+  private lastBytesAt = Date.now()
+  private longestMs = 0
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private isStopped = false
+
+  constructor(limitMs: number) {
+    this.limitMs = limitMs
+    this.arm()
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal
+  }
+
+  noteBytes(): void {
+    if (this.isStopped) return
+    const now = Date.now()
+    this.longestMs = Math.max(this.longestMs, now - this.lastBytesAt)
+    this.lastBytesAt = now
+    this.arm()
+  }
+
+  stop(): void {
+    this.isStopped = true
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+    this.longestMs = Math.max(this.longestMs, Date.now() - this.lastBytesAt)
+  }
+
+  timings(): Record<string, number> {
+    return this.limitMs === 0
+      ? {}
+      : { timeout_ms: this.limitMs, stall_duration_ms: this.longestMs }
+  }
+
+  private arm(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+    if (this.limitMs > 0) {
+      this.timer = setTimeout(() => this.controller.abort(), this.limitMs)
+    }
+  }
 }
 
 function getFetchTimeoutMs(): number {
@@ -514,17 +589,25 @@ export async function getWithPermittedRedirects(
   redirectChecker: (originalUrl: string, redirectUrl: string) => boolean,
   depth = 0,
   deadlineSignal?: AbortSignal,
+  silenceWatchdog?: WebFetchSilenceWatchdog,
 ): Promise<AxiosResponse<ArrayBuffer> | RedirectInfo> {
   if (deadlineSignal === undefined) {
     const deadlineMs = getWebFetchDeadlineMs()
+    const watchdog =
+      silenceWatchdog ?? new WebFetchSilenceWatchdog(getWebFetchSilenceMs())
     if (deadlineMs === 0) {
-      return getWithPermittedRedirects(
-        url,
-        signal,
-        redirectChecker,
-        depth,
-        new AbortController().signal,
-      )
+      try {
+        return await getWithPermittedRedirects(
+          url,
+          signal,
+          redirectChecker,
+          depth,
+          new AbortController().signal,
+          watchdog,
+        )
+      } finally {
+        if (silenceWatchdog === undefined) watchdog.stop()
+      }
     }
     const deadlineController = new AbortController()
     const timer = setTimeout(() => deadlineController.abort(), deadlineMs)
@@ -535,9 +618,11 @@ export async function getWithPermittedRedirects(
         redirectChecker,
         depth,
         deadlineController.signal,
+        watchdog,
       )
     } finally {
       clearTimeout(timer)
+      if (silenceWatchdog === undefined) watchdog.stop()
     }
   }
   if (depth > MAX_REDIRECTS) {
@@ -574,9 +659,16 @@ export async function getWithPermittedRedirects(
       // densable optional
     }
   }
+  const combinedSignals =
+    silenceWatchdog && silenceWatchdog.limitMs > 0
+      ? AbortSignal.any([signal, deadlineSignal, silenceWatchdog.signal])
+      : AbortSignal.any([signal, deadlineSignal])
   try {
     return await axios.get(fetchUrl, {
-      signal: AbortSignal.any([signal, deadlineSignal]),
+      signal: combinedSignals,
+      ...(silenceWatchdog && silenceWatchdog.limitMs > 0
+        ? { onDownloadProgress: () => silenceWatchdog.noteBytes() }
+        : {}),
       timeout: getFetchTimeoutMs(),
       maxRedirects: 0,
       responseType: 'arraybuffer',
@@ -608,6 +700,7 @@ export async function getWithPermittedRedirects(
           redirectChecker,
           depth + 1,
           deadlineSignal,
+          silenceWatchdog,
         )
       } else {
         // Return redirect information to the caller
@@ -636,6 +729,18 @@ export async function getWithPermittedRedirects(
       throw new WebFetchRequestError(
         `Fetch did not complete within the ${getWebFetchDeadlineMs() / 1000}s deadline`,
         'EDEADLINE',
+      )
+    }
+
+    if (
+      axios.isCancel(error) &&
+      silenceWatchdog &&
+      silenceWatchdog.signal.aborted &&
+      !signal.aborted
+    ) {
+      throw new WebFetchRequestError(
+        `No data for ${silenceWatchdog.limitMs / 1000}s. The site or this network isn't answering.`,
+        'ESILENCE',
       )
     }
 

@@ -1394,6 +1394,7 @@ export async function dispatchSessionLoadHook(
   const payload: Record<string, unknown> = {
     ...(input.id !== undefined ? { id: input.id } : {}),
     ...(input.messages !== undefined ? { messages: input.messages } : {}),
+    ...(input.kind !== undefined ? { kind: input.kind } : {}),
   }
   if (!hasMatchingFunctionHook('session.load', payload)) {
     return performLoad({ id: input.id, messages: input.messages })

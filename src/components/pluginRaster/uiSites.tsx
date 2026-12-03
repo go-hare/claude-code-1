@@ -1145,7 +1145,7 @@ export function PluginPlaceholderSite({
     if (!hasHook || drawn === undefined) return defaultText;
     const ep = enginePropsFromDrawn(drawn);
     if (ep && 'text' in ep) {
-      if (ep.text === null) return defaultText;
+      if (ep.text === null) return null;
       if (typeof ep.text === 'string') return sanitizePlaceholderLine(ep.text);
     }
     return defaultText;

@@ -165,6 +165,7 @@ import {
   consumePrewarmedBashEditDiffSnapshot,
   diffBashEditDiffSnapshot,
   discardPrewarmedBashEditDiffSnapshot,
+  disposeBashEditDiffSnapshot,
   formatBashEditDiffForToolResult,
   isBashEditDiffEnabled,
   isGitStateSwitchCommand,
@@ -1579,6 +1580,7 @@ export const BashTool = Object.assign(
                 : null;
             const coordinatorWriteValidation = await validateCoordinatorBashWriteAccess(input.command, deps.agentId);
             if (!coordinatorWriteValidation.result) {
+              await disposeBashEditDiffSnapshot(editDiffSnapshot);
               return {
                 data: {
                   stdout: '',
@@ -1796,6 +1798,9 @@ export const BashTool = Object.assign(
                   isImage = false;
                 }
               }
+            } catch (err) {
+              await disposeBashEditDiffSnapshot(editDiffSnapshot);
+              throw err;
             } finally {
               await outputCleanup.dispose();
             }
@@ -1826,6 +1831,22 @@ export const BashTool = Object.assign(
               );
             }
 
+            let bashEditDiff: Out['bashEditDiff'];
+            if (skipGitSwitch) {
+              await disposeBashEditDiffSnapshot(editDiffSnapshot);
+              bashEditDiff = { files: [], moreFiles: 0, skipped: true };
+            } else if (editDiffSnapshot === 'unavailable') {
+              bashEditDiff = { files: [], moreFiles: 0, unavailable: true };
+            } else if (editDiffSnapshot && !wasInterrupted && !result.backgroundTaskId) {
+              bashEditDiff = await awaitBashEditDiffWithAbort(
+                diffBashEditDiffSnapshot(editDiffSnapshot, abortController.signal),
+                undefined,
+                abortController.signal,
+              );
+            } else if (editDiffSnapshot) {
+              await disposeBashEditDiffSnapshot(editDiffSnapshot);
+            }
+
             const data: Out = {
               stdout: compressedStdout,
               stderr: mergeBashStderr(stderrForShellReset, sandboxViolationSuffix, EOL),
@@ -1847,17 +1868,7 @@ export const BashTool = Object.assign(
                   : undefined,
               persistedOutputPath,
               persistedOutputSize,
-              bashEditDiff: skipGitSwitch
-                ? { files: [], moreFiles: 0, skipped: true }
-                : editDiffSnapshot === 'unavailable'
-                  ? { files: [], moreFiles: 0, unavailable: true }
-                  : editDiffSnapshot && !wasInterrupted && !result.backgroundTaskId
-                    ? await awaitBashEditDiffWithAbort(
-                        diffBashEditDiffSnapshot(editDiffSnapshot, abortController.signal),
-                        undefined,
-                        abortController.signal,
-                      )
-                    : undefined,
+              bashEditDiff,
             };
 
             return {

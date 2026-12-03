@@ -1055,7 +1055,9 @@ export async function fetchToolsForClientImpl(
         client.name,
         'tools/list 401/403 on claude.ai proxy — flagging needs-auth',
       )
-      hostState.fetchToolsMemo.cache.delete(client.name)
+      hostState.fetchToolsMemo.cache.delete(
+        getServerCacheKey(client.name, client.config),
+      )
       const empty: Tool[] = []
       recordDiscoveryFetchErrorForResult(
         empty,
@@ -1070,7 +1072,9 @@ export async function fetchToolsForClientImpl(
     } else {
       logMCPError(client.name, `Failed to fetch tools: ${msg}`)
     }
-    hostState.fetchToolsMemo.cache.delete(client.name)
+    hostState.fetchToolsMemo.cache.delete(
+      getServerCacheKey(client.name, client.config),
+    )
     const empty: Tool[] = []
     recordDiscoveryFetchErrorForResult(
       empty,

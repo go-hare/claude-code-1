@@ -876,9 +876,11 @@ export async function setupSdkMcpClients(
           protocolEra: readClientProtocolEra(client),
         }
 
-        // densable Rd: mr().toolLists.delete + at.invalidateMcpSkillsForServer —
-        // local memo is fetchTools / fetchMcpSkills keyed by server name.
-        fetchToolsForClient.cache.delete(name)
+        // Official 2.1.334 (#211): evict per-name+config tool cache before
+        // fetching tools for the fresh SDK MCP server connection.
+        fetchToolsForClient.cache.delete(
+          getServerCacheKey(connectedClient.name, connectedClient.config),
+        )
         if (feature('MCP_SKILLS')) {
           fetchMcpSkillsForClient!.cache.delete(name)
         }

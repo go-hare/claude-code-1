@@ -6,6 +6,7 @@ import { truncatePathMiddle, truncateToWidth } from '../../utils/format.js';
 import { truncateStartToWidth, truncateToWidthNoEllipsis } from '../../utils/truncate.js';
 import type { Theme } from '../../utils/theme.js';
 import { getPluginCommandRowSite } from '../markdownCodeBlockSiteRegistry.js';
+import { hasMatchingFunctionHook } from '../../utils/plugins/functionHooksModules.js';
 import { QueryHighlightedText } from './QueryHighlightedText.js';
 
 export type SuggestionItem = {
@@ -246,7 +247,10 @@ const SuggestionItemRow = memo(function SuggestionItemRow({
     </Box>
   );
 
-  if (item.displayText.startsWith('/')) {
+  if (
+    item.displayText.startsWith('/') &&
+    hasMatchingFunctionHook('ui.render', { surface: 'terminal', component: 'CommandRow' })
+  ) {
     const CommandRowSite = getPluginCommandRowSite();
     if (CommandRowSite) {
       return (

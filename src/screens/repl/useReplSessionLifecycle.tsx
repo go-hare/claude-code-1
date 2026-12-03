@@ -133,7 +133,12 @@ export function useReplSessionLifecycle(params: {
   setPke: React.Dispatch<React.SetStateAction<PkeState>>;
 }): {
   offerResumeReturnIfNeeded: (msgs: readonly MessageType[]) => void;
-  resume: (sessionId: UUID, log: LogOption, entrypoint: ResumeEntrypoint) => Promise<void>;
+  resume: (
+    sessionId: UUID,
+    log: LogOption,
+    entrypoint: ResumeEntrypoint,
+    options?: { skipSessionLoadHook?: boolean },
+  ) => Promise<void>;
   handleExit: () => Promise<void>;
 } {
   const {
@@ -219,32 +224,40 @@ export function useReplSessionLifecycle(params: {
   }, [initialMessages, initialMessage, offerResumeReturnIfNeeded]);
 
   const resume = useCallback(
-    async (sessionId: UUID, log: LogOption, entrypoint: ResumeEntrypoint) => {
+    async (
+      sessionId: UUID,
+      log: LogOption,
+      entrypoint: ResumeEntrypoint,
+      options?: { skipSessionLoadHook?: boolean },
+    ) => {
       const resumeStart = performance.now();
       const prevSessionId = getSessionId();
       try {
         // Official 2.1.333 (#176): allow `session.load` mod hooks to veto `/resume` or `/branch`.
-        try {
-          const { dispatchSessionLoadHook } = await import('../../utils/plugins/functionHooks/promptAndSession.js');
-          const loadVerdict = await dispatchSessionLoadHook(
-            {
-              id: sessionId,
-              messages: log.messages,
-              kind: entrypoint === 'fork' ? 'branch' : 'resume',
-            },
-            async () => ({ id: sessionId }),
-          );
-          if ('skip' in loadVerdict && typeof loadVerdict.skip === 'string') {
-            addNotification({
-              key: 'session-load-vetoed',
-              priority: 'immediate',
-              color: 'warning',
-              text: loadVerdict.skip,
-            });
-            return;
+        // Skip when already dispatched via `$.session.load` hostOp so hooks only fire once.
+        if (!options?.skipSessionLoadHook) {
+          try {
+            const { dispatchSessionLoadHook } = await import('../../utils/plugins/functionHooks/promptAndSession.js');
+            const loadVerdict = await dispatchSessionLoadHook(
+              {
+                id: sessionId,
+                messages: log.messages,
+                kind: entrypoint === 'fork' ? 'branch' : 'resume',
+              },
+              async () => ({ id: sessionId }),
+            );
+            if ('skip' in loadVerdict && typeof loadVerdict.skip === 'string') {
+              addNotification({
+                key: 'session-load-vetoed',
+                priority: 'immediate',
+                color: 'warning',
+                text: loadVerdict.skip,
+              });
+              return;
+            }
+          } catch {
+            // hook failure must not break resume
           }
-        } catch {
-          // hook failure must not break resume
         }
         const codeModePlan = planCodeModeFromSession(
           {
@@ -590,9 +603,13 @@ export function useReplSessionLifecycle(params: {
 
         setMessages(() => messages);
         const resumedTurnCount = countUserPromptsInMessages(messages);
+        const resumedUserMessageCount = messages.filter(m => m.type === 'user').length;
         setSubmitCount(resumedTurnCount);
         void import('../../utils/plugins/functionHooks/runtimeWave334.js')
-          .then(({ setTranscriptStateTurnIndex }) => setTranscriptStateTurnIndex(resumedTurnCount))
+          .then(({ setSessionResumedForPromptAttachments, setTranscriptStateTurnIndex }) => {
+            setTranscriptStateTurnIndex(resumedUserMessageCount);
+            setSessionResumedForPromptAttachments(true);
+          })
           .catch(() => {});
 
         setToolJSX({ jsx: null, shouldHidePromptInput: false, clearLocalJSX: true });
@@ -809,88 +826,107 @@ export function useReplSessionLifecycle(params: {
     });
   }, [store, queryGuard, messageQueue, messagesRef, setPke]);
 
-  // Official 2.1.333 (#175, #172): bind `$.session.load` host handler and
-  // saved-sessions reader (`$.session.read(id)`) for interactive REPL mods.
+  // Official 2.1.333 (#166, #175, #172): bind `$.session.load` host handler,
+  // named `$.session.append` row emitter, and saved-sessions reader (`$.session.read(id)`)
+  // for interactive REPL mods.
   useEffect(() => {
     let active = true;
     void import('../../utils/plugins/functionHooks/runtimeWave334.js')
-      .then(({ setSavedSessionsReader, setSessionLoadHandler }) => {
-        if (!active) return;
-        setSessionLoadHandler(async ({ id, messages: replacementMessages }) => {
-          if (Array.isArray(replacementMessages)) {
-            setMessages(() => replacementMessages as MessageType[]);
-            return { id: id ?? getSessionId() };
-          }
-          if (typeof id === 'string' && id !== '') {
+      .then(
+        ({
+          setSavedSessionsReader,
+          setSessionAppendRowHandler,
+          setSessionLoadHandler,
+          setTranscriptStateTurnIndex,
+        }) => {
+          if (!active) return;
+          setSessionAppendRowHandler(row => {
+            if (row.name === undefined) return;
+            const attachmentMsg = {
+              type: 'attachment',
+              uuid: row.uuid as UUID,
+              timestamp: row.timestamp,
+              attachment: {
+                type: 'plugin_named_row',
+                name: row.name,
+                text: row.text,
+                ...(row.data !== undefined ? { data: row.data } : {}),
+              },
+            } as unknown as MessageType;
+            setMessages(prev => [...prev, attachmentMsg]);
+          });
+          setSessionLoadHandler(async ({ id, messages: replacementMessages }) => {
+            if (Array.isArray(replacementMessages)) {
+              const nextMsgs = replacementMessages as MessageType[];
+              setMessages(() => nextMsgs);
+              setTranscriptStateTurnIndex(nextMsgs.filter(m => m.type === 'user').length);
+              return { id: id ?? getSessionId() };
+            }
+            if (typeof id === 'string' && id !== '') {
+              try {
+                const { getTranscriptPathForSession } = await import('../../utils/sessionStorage.js');
+                const { loadTranscriptFromFile } = await import('../../utils/sessionStorage/transcriptLoader.js');
+                const loadedLog = await loadTranscriptFromFile(getTranscriptPathForSession(id as UUID));
+                await resume(id as UUID, loadedLog, 'slash_command_session_id', {
+                  skipSessionLoadHook: true,
+                });
+                return { id };
+              } catch (err) {
+                return { skip: err instanceof Error ? err.message : String(err) };
+              }
+            }
+            return { skip: 'session.load requires an id or messages array' };
+          });
+          setSavedSessionsReader(async id => {
             try {
               const { getTranscriptPathForSession } = await import('../../utils/sessionStorage.js');
               const { loadTranscriptFile } = await import('../../utils/sessionStorage/transcriptLoader.js');
               const loaded = await loadTranscriptFile(getTranscriptPathForSession(id as UUID));
-              if (!loaded) {
-                return { skip: `Session "${id}" not found` };
-              }
-              const loadedMessages = [...loaded.messages.values()];
-              await resume(
-                id as UUID,
-                {
-                  messages: loadedMessages,
-                  sessionId: id,
-                } as unknown as LogOption,
-                'slash_command_session_id',
-              );
-              return { id };
-            } catch (err) {
-              return { skip: err instanceof Error ? err.message : String(err) };
-            }
-          }
-          return { skip: 'session.load requires an id or messages array' };
-        });
-        setSavedSessionsReader(async id => {
-          try {
-            const { getTranscriptPathForSession } = await import('../../utils/sessionStorage.js');
-            const { loadTranscriptFile } = await import('../../utils/sessionStorage/transcriptLoader.js');
-            const loaded = await loadTranscriptFile(getTranscriptPathForSession(id as UUID));
-            if (!loaded) return undefined;
-            const rows: Array<{
-              uuid: string;
-              handle: string;
-              role: 'user' | 'assistant';
-              text: string;
-              timestamp: string;
-            }> = [];
-            for (const entry of loaded.messages.values()) {
-              if (entry.type !== 'user' && entry.type !== 'assistant') continue;
-              const rawContent = (entry as { message?: { content?: unknown } }).message?.content;
-              const text =
-                typeof rawContent === 'string'
-                  ? rawContent
-                  : Array.isArray(rawContent)
+              if (!loaded) return undefined;
+              const rows: Array<{
+                uuid: string;
+                handle: string;
+                role: 'user' | 'assistant';
+                text: string;
+                timestamp: string;
+              }> = [];
+              for (const entry of loaded.messages.values()) {
+                if (entry.type !== 'user' && entry.type !== 'assistant') continue;
+                const rawContent = (entry as { message?: { content?: unknown } }).message?.content;
+                const text =
+                  typeof rawContent === 'string'
                     ? rawContent
-                        .map(b =>
-                          b && typeof b === 'object' && 'text' in b ? String((b as { text?: unknown }).text ?? '') : '',
-                        )
-                        .filter(Boolean)
-                        .join('\n')
-                    : '';
-              rows.push({
-                uuid: entry.uuid,
-                handle: `row:${entry.uuid}`,
-                role: entry.type,
-                text,
-                timestamp: entry.timestamp ?? new Date().toISOString(),
-              });
+                    : Array.isArray(rawContent)
+                      ? rawContent
+                          .map(b =>
+                            b && typeof b === 'object' && 'text' in b
+                              ? String((b as { text?: unknown }).text ?? '')
+                              : '',
+                          )
+                          .filter(Boolean)
+                          .join('\n')
+                      : '';
+                rows.push({
+                  uuid: entry.uuid,
+                  handle: `row:${entry.uuid}`,
+                  role: entry.type,
+                  text,
+                  timestamp: entry.timestamp ?? new Date().toISOString(),
+                });
+              }
+              return rows;
+            } catch {
+              return undefined;
             }
-            return rows;
-          } catch {
-            return undefined;
-          }
-        });
-      })
+          });
+        },
+      )
       .catch(() => {});
     return () => {
       active = false;
       void import('../../utils/plugins/functionHooks/runtimeWave334.js')
-        .then(({ setSavedSessionsReader, setSessionLoadHandler }) => {
+        .then(({ setSavedSessionsReader, setSessionAppendRowHandler, setSessionLoadHandler }) => {
+          setSessionAppendRowHandler(null);
           setSessionLoadHandler(null);
           setSavedSessionsReader(null);
         })

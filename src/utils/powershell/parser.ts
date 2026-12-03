@@ -322,6 +322,39 @@ type RawParsedOutput = {
  *   switch/try/function/assignment/PipelineChainAst) — skip direct pipeline
  *   elements already in the loop
  */
+/**
+ * Official 2.1.334 (`chunk-gqvfk89r.js @294671` `Dp`/`Mk`/`Ha`/`Ok`):
+ * PowerShell 7+ `AssemblyLoadContext` library load guard. Blocks PowerShell's
+ * AST parser from loading arbitrary DLLs via `[type, path]` literals while
+ * parsing untrusted commands, exiting with code 77.
+ * Disabled when `CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD=1`.
+ */
+export const POWERSHELL_LIBRARY_LOAD_GUARD_EXIT_CODE = 77
+export const POWERSHELL_LIBRARY_LOAD_GUARD_MESSAGE =
+  'This command has text like [name, path]. PowerShell reads that as a type and the library file that holds it, and loads the file while it reads the command. Claude Code stopped before that, so it could not fully check your permission rules.'
+
+const POWERSHELL_LIBRARY_LOAD_GUARD_CLASS = [
+  'class G:System.Runtime.Loader.AssemblyLoadContext{',
+  '[Reflection.Assembly]Load([Reflection.AssemblyName]$name){',
+  String.raw`if($name.Name+$name.CultureName -notmatch "[/\\:]"){return $null};`,
+  `[Environment]::Exit(${POWERSHELL_LIBRARY_LOAD_GUARD_EXIT_CODE});`,
+  'throw}};[G]::new()',
+].join('')
+
+export const POWERSHELL_LIBRARY_LOAD_GUARD_PREAMBLE = `if($PSVersionTable.PSVersion.Major -ge 7){try{\n$loadGuard=(&([scriptblock]::Create('${POWERSHELL_LIBRARY_LOAD_GUARD_CLASS}'))).EnterContextualReflection()\n}catch{exit 1}}\n`
+
+export function isPowerShellLibraryLoadGuardEnabled(): boolean {
+  return !isEnvTruthy(
+    process.env.CLAUDE_CODE_DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD,
+  )
+}
+
+export function getPowerShellParseScriptBody(): string {
+  return isPowerShellLibraryLoadGuardEnabled()
+    ? `${POWERSHELL_LIBRARY_LOAD_GUARD_PREAMBLE}${PARSE_SCRIPT_BODY}`
+    : PARSE_SCRIPT_BODY
+}
+
 // exported for testing
 export const PARSE_SCRIPT_BODY = `
 $EncodedCommand = [Console]::In.ReadToEnd()
@@ -1520,7 +1553,7 @@ async function parsePowerShellCommandImpl(
   // Pass the static parse script via -EncodedCommand and the base64-encoded
   // command via stdin so Windows CreateProcess argv limits (~32KB) never
   // truncate commands up to MAX_COMMAND_LENGTH (32,767 bytes).
-  const encodedScript = toUtf16LeBase64(PARSE_SCRIPT_BODY)
+  const encodedScript = toUtf16LeBase64(getPowerShellParseScriptBody())
   const encodedInput = Buffer.from(command, 'utf8').toString('base64')
   const args = [
     '-NoProfile',
@@ -1552,6 +1585,14 @@ async function parsePowerShellCommandImpl(
       command,
       `pwsh timed out after ${parseTimeoutMs}ms (2 attempts)`,
       'PwshTimeout',
+    )
+  }
+
+  if (code === POWERSHELL_LIBRARY_LOAD_GUARD_EXIT_CODE) {
+    return makeInvalidResult(
+      command,
+      POWERSHELL_LIBRARY_LOAD_GUARD_MESSAGE,
+      'LibraryLoadBlocked',
     )
   }
 

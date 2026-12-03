@@ -100,7 +100,10 @@ import {
   setResumeHintLaunchFlags,
 } from '../../utils/gracefulShutdown.js'
 import { applyMainThreadAgentHooks } from '../../utils/hooks/applyMainThreadAgentHooks.js'
-import { setAllHookEventsEnabled } from '../../utils/hooks/hookEvents.js'
+import {
+  enableStopHookEventsFromEnv,
+  setAllHookEventsEnabled,
+} from '../../utils/hooks/hookEvents.js'
 import { safeParseJSON } from '../../utils/json.js'
 import { logError } from '../../utils/log.js'
 import { applyConfigEnvironmentVariables } from '../../utils/managedEnv.js'
@@ -632,6 +635,7 @@ export async function runDefaultAction(params: {
   if (includeHookEvents || isRemoteEnvEnabled()) {
     setAllHookEventsEnabled(true)
   }
+  enableStopHookEventsFromEnv()
 
   // Auto-set input/output formats, verbose mode, and print mode when SDK URL is provided
   if (sdkUrl) {

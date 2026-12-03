@@ -9,6 +9,10 @@ import {
   resolvePromptHintWithSelection,
   sanitizePlaceholderLine,
 } from '../uiSites.js'
+import {
+  resolveDefaultPaneKeyAction,
+  resolvePaneInkKeyName,
+} from '../paneSite.js'
 import { runFunctionHookChain } from '../../../utils/plugins/functionHooks/hookChain.js'
 import { getShownPluginPane } from '../../../utils/plugins/functionHooks/panes.js'
 import { fhState } from '../../../utils/plugins/functionHooks/state.js'
@@ -275,5 +279,70 @@ describe('Wave 334 Mods UI, Perf & Hooks (#74, #119, #249, #296, #297, #299, #30
       'Ignoring initialUserMessage from a SessionStart hook: its plugin loaded after the session started',
     )
     expect(loadSrc).toContain('runLateLoadedPluginSessionStartHooks')
+  })
+
+  test('R3 P1 #14: Pane ui.key maps Ink Key flags to canonical key names, computes default actions, and statically imports dispatchUiKeyEvent', () => {
+    expect(resolvePaneInkKeyName('', { upArrow: true })).toBe('up')
+    expect(resolvePaneInkKeyName('', { downArrow: true })).toBe('down')
+    expect(resolvePaneInkKeyName('', { leftArrow: true })).toBe('left')
+    expect(resolvePaneInkKeyName('', { rightArrow: true })).toBe('right')
+    expect(resolvePaneInkKeyName('', { return: true })).toBe('return')
+    expect(resolvePaneInkKeyName('', { escape: true })).toBe('escape')
+    expect(resolvePaneInkKeyName('', { tab: true })).toBe('tab')
+    expect(resolvePaneInkKeyName('', { backspace: true })).toBe('backspace')
+    expect(resolvePaneInkKeyName('', { delete: true })).toBe('delete')
+    expect(resolvePaneInkKeyName('', { pageUp: true })).toBe('pageup')
+    expect(resolvePaneInkKeyName('', { pageDown: true })).toBe('pagedown')
+    expect(resolvePaneInkKeyName('', { home: true })).toBe('home')
+    expect(resolvePaneInkKeyName('', { end: true })).toBe('end')
+    expect(resolvePaneInkKeyName('j', {})).toBe('j')
+
+    expect(resolveDefaultPaneKeyAction('up', {})).toBe('pane:scrollUp')
+    expect(resolveDefaultPaneKeyAction('down', {})).toBe('pane:scrollDown')
+    expect(resolveDefaultPaneKeyAction('tab', { shift: true })).toBe(
+      'abovePrompt:previous',
+    )
+    expect(resolveDefaultPaneKeyAction('tab', {})).toBe('abovePrompt:next')
+    expect(resolveDefaultPaneKeyAction('return', {})).toBe('abovePrompt:press')
+    expect(resolveDefaultPaneKeyAction('escape', {})).toBe('abovePrompt:leave')
+    expect(resolveDefaultPaneKeyAction('up', { ctrl: true })).toBeUndefined()
+
+    const paneSiteSrc = readFileSync(
+      join(ROOT, 'src/components/pluginRaster/paneSite.tsx'),
+      'utf8',
+    )
+    expect(paneSiteSrc).toContain(
+      "import { dispatchUiKeyEvent } from '../../utils/plugins/functionHooks/uiRender.js'",
+    )
+    expect(paneSiteSrc).toContain(
+      "hasMatchingFunctionHook('ui.key', uiKeyInput)",
+    )
+    expect(paneSiteSrc).toContain('event.stopImmediatePropagation()')
+  })
+
+  test('R3 P2 #5: UI render sites are gated on hasMatchingFunctionHook and Placeholder { text: null } clears instead of falling back', () => {
+    const promptInputSrc = readFileSync(
+      join(ROOT, 'src/components/PromptInput/PromptInput.tsx'),
+      'utf8',
+    )
+    const footerSugSrc = readFileSync(
+      join(ROOT, 'src/components/PromptInput/PromptInputFooterSuggestions.tsx'),
+      'utf8',
+    )
+    const permReqSrc = readFileSync(
+      join(ROOT, 'src/components/permissions/PermissionRequest.tsx'),
+      'utf8',
+    )
+    const uiSitesSrc = readFileSync(
+      join(ROOT, 'src/components/pluginRaster/uiSites.tsx'),
+      'utf8',
+    )
+
+    expect(promptInputSrc).toContain("component: 'Placeholder'")
+    expect(promptInputSrc).toContain('hasPlaceholderHook')
+    expect(promptInputSrc).toContain('active: boolean')
+    expect(footerSugSrc).toContain("component: 'CommandRow'")
+    expect(permReqSrc).toContain("component: 'Ask'")
+    expect(uiSitesSrc).toContain('if (ep.text === null) return null;')
   })
 })

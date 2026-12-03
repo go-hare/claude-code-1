@@ -4,6 +4,7 @@ import { EnterPlanModeTool } from 'src/tools/EnterPlanModeTool/EnterPlanModeTool
 import { ExitPlanModeV2Tool } from 'src/tools/ExitPlanModeTool/ExitPlanModeV2Tool.js';
 import { useKeybinding } from '../../keybindings/useKeybinding.js';
 import { getPluginAskSite } from '../markdownCodeBlockSiteRegistry.js';
+import { hasMatchingFunctionHook } from '../../utils/plugins/functionHooksModules.js';
 import type { Tool } from '../../Tool.js';
 import { AskUserQuestionTool } from 'src/tools/AskUserQuestionTool/AskUserQuestionTool.js';
 import { BashTool } from 'src/tools/BashTool/BashTool.js';
@@ -127,7 +128,9 @@ export function PermissionRequest({
   );
 
   const PermissionComponent = permissionComponentForTool(toolUseConfirm.tool);
-  const AskSite = getPluginAskSite();
+  const AskSite = hasMatchingFunctionHook('ui.render', { surface: 'terminal', component: 'Ask' })
+    ? getPluginAskSite()
+    : null;
 
   return (
     <>

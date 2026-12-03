@@ -27,10 +27,10 @@
 
 | Wave | Commit | 覆盖项数 | 变更范围 |
 | ---- | ------ | -------- | -------- |
-| Wave 1 | `811c6d46c` | 73 | Models、Pricing、Compact、API、Auth、OTEL、Gateway（W1A 32 + W1B 41） |
-| Wave 2 | `1a673f599` | 57 | Tools、Bash/PS、LSP、Sandbox、Computer Use、`/code-review`（W2A 25 + W2B 32） |
+| Wave 1 | `811c6d46c` | 72 | Models、Pricing、Compact、API、Auth、OTEL、Gateway（W1A 32 + W1B 40） |
+| Wave 2 | `1a673f599` | 56 | Tools、Bash/PS、LSP、Sandbox、Computer Use、`/code-review`（W2A 25 + W2B 31） |
 | Wave 3 | `ce24e2a22` | 64 | Code Mode、Hooks、Workflow、Agents、Tasks、Teams（W3A 27 + W3B 37） |
-| Wave 4 | `74d128228` | 76 | MCP、Runner、Bridge、Daemon、Worktree、SessionStorage、CLI/Print/SDK（W4A 35 + W4B 41） |
+| Wave 4 | `74d128228` | 75 | MCP、Runner、Bridge、Daemon、Worktree、SessionStorage、CLI/Print/SDK（W4A 35 + W4B 40） |
 | Wave 5 | `775a46e2c` | 74 | TUI/Ink、Vim、Keybindings、Scroll/Diff/ANSI/JSON、ImagePaste、Voice、Watchers、UI（W5A 33 + W5B 41） |
 | Wave 6 | `44a75767e` | 98 | Mods Runtime 2.1.333–334 API、Worker、Render Sites、`claude-code.d.ts.txt`、Built-in Plugins、Plugin CLI/Cache、Skills、Privacy（W6A 56 + W6B 42） |
 
@@ -50,4 +50,8 @@
     9. `mcp/client/connectTransports.ts` / `connect.ts` / `callTool.ts` `#201` 通过 fetch 包装层检测 POST `text/event-stream` EOF，并按 `reqId` 精确绑定对应调用的 `McpCallWatchdog`。
   - **P1 生产接线与回归修复**：补齐 `#311` 图像按列表剔除、`#528`/`#294`/`#523` `jobState` 加锁调用链、`#494` `ManagePlugins` 同名失败插件孤儿过滤与 `dedupeDisabledFavoriteItems`、`#270` `LocalGoalMetadataForwarder.noteFrame`、`#297` `useUiRenderHost.ts` 无 hook 零多余渲染、Wave 6 Mods Runtime 15 项事件/宿主绑定与 5 项 React UI Render Sites 接线、`#517`/`#279`/`#66`/`#280`/`#105` 插件运维与通知接线、Waves 1–3 全部 P1 未接线函数（Gateway、macOS Sandbox CA、BashEditDiff、Linux Sandbox Cleanup、Computer Use、FileRead、CodeMode、HostModelOverlay），以及 `conversationRecovery.ts` / `processSlashCommand.tsx` 两处真实生产回归。
   - **跨文件测试污染清零**：修复 `cronDstAndNextFire.299.test.ts` JSC ICU `TZ` 泄漏、`agentsApi.test.ts` 冗余 `mock.module(log/debug)`、`alsMultiHostWave6ComputerUseArtifactSkillLearning.331.test.ts` Esc 状态泄漏、`wave334CliPrintSdk.334.test.ts` / `wave334PromptSessionUi.334.test.ts` / `wave334WorktreeSession.334.test.ts` 清理隔离。
+- **二轮落盘后 3 路独立只读审查与全量修复（0 P0 + 17 P1 + 8 P2 全部清零）**：
+  - **Core/API/Tools/Sandbox/LSP/CU（R1，7 P1 + 2 P2）**：macOS 菜单栏 owner PID + full-tier 校验、`#433` `stripAllThinkingBlocks` + `setPendingThinkingStripped` 快照恢复、`#311` 3 次上限早退防误删、`#278` spawn 期采集 `/proc/<pid>/stat` + `alreadyEnded` 同步判断、`bashEditDiff` `disposeBashEditDiffSnapshot` 消除 Linux `FSWatcher`/临时目录泄漏、`passiveFeedback`/`LSPDiagnosticRegistry` `file://` URI 归一化、`FileReadTool` `O_NONBLOCK` + `isFile()` 编码探测防 FIFO 阻塞、`#470` 嵌套 `tool_result` 媒体子块指纹、`managedEnv.ts` 透传 `activeProviderIsGateway`。
+  - **MCP/Daemon/SessionState/EnvVars（R2，3 P1 + 2 P2）**：`#211` 4 处缓存失效切至 `getServerCacheKey`、`withOwnJobStateLock` 非拒绝尾链消除 `unhandledRejection` + 同步重入保护 + `updateBgRespawnFlag` 竞争修复、`#201` 改用 `@modelcontextprotocol/client` 原生 `onRequestStreamEnd` 移除 `wrapFetchForPostEventStreamEnd`/`reqIdToWatchdog` 并限定 `claudecode/callMark` 仅用于 HTTP/proxy、`#66` `session_state_changed` 发射 `hostState.currentState`、审计 31 个官方新增 `CLAUDE_CODE_*` 环境变量并落地全部 CLI 适用项（`WEBFETCH_SILENCE_MS`、`DISABLE_POWERSHELL_LIBRARY_LOAD_GUARD`、`EMIT_STOP_HOOK_EVENTS`、`GC_TIMER_FOR_THIS_PROCESS`、`RELAUNCH_SEAT_LAUNCH`、`DISABLE_SUBAGENT_NAMES`、`DISABLE_IN_PLACE_DELTAS` 等，其余 21 项确认为 Anthropic 内部/宿主专用 N/A）。
+  - **Mods Runtime/Plugins/UI/Board（R3，7 P1 + 5 P2）**：`#165` `plugin-transcript-state` 加载恢复 + dirty-gated flush + 活会话 turnIndex 推进、`#184` `tool.run` 包装 `tool.call` + 改写结果/错误 + `toolEndsTurn`、`#166` `$.session.append` 注入 `plugin_named_row` 消息、`#179` `paneSite` 静态 `ui.key` 同步拦截/特殊键映射/action 执行、`#175/#176` `loadTranscriptFromFile` + 单次 hook + `kind` 透传、`#494` `ManagePlugins` 收藏与子 MCP 分组保序 + 详情页 `pluginErrorMatchesPluginId`、`runtimeWave334` 迁入 `RootSessionSlot` + 重载唤醒 `paneWaiters`、`#337/#444` `pluginVersion` 摘要与稳定内容哈希键、UI Render Sites 按 `hasMatchingFunctionHook` 门控与 `Placeholder` `{ text: null }` 清空、`#279` 更新态传递可选依赖与策略过滤、`.jsx` 转译守卫及看板波次计数核准。
 - **架构与质量红线**：`import.meta.dir` 生产代码 `0` 处、`as any` 生产代码 `0` 处、`bun run check:arch` 全部 6 项红线 0 违例、`bun run check:mocks` 0 新增未还原 mock。

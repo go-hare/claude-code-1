@@ -25,6 +25,7 @@ import {
   fetchResourcesForClient,
   fetchToolsForClient,
   getMcpToolsCommandsAndResources,
+  getServerCacheKey,
   markMcpServerRemovedFromSession,
   reconnectMcpServerImpl,
   registerMcpToolsSwapper,
@@ -1475,10 +1476,10 @@ export function useManageMCPConnections(
               const refreshSeq = beginMcpToolRefreshSequence(client)
               try {
                 // Grab cached promise before invalidating to log previous count
-                const previousToolsPromise = fetchToolsForClient.cache.get(
-                  client.name,
-                )
-                fetchToolsForClient.cache.delete(client.name)
+                const cacheKey = getServerCacheKey(client.name, client.config)
+                const previousToolsPromise =
+                  fetchToolsForClient.cache.get(cacheKey)
+                fetchToolsForClient.cache.delete(cacheKey)
                 const newTools = await fetchToolsForClient(client)
                 // Official 325 #1893: discard stale/failed refreshes so tools are never wiped.
                 if (client.toolsListError) {
@@ -1563,7 +1564,9 @@ export function useManageMCPConnections(
               try {
                 // Skills come from resources, not prompts — don't invalidate their
                 // cache here. fetchMcpSkillsForClient returns the cached result.
-                fetchCommandsForClient.cache.delete(client.name)
+                fetchCommandsForClient.cache.delete(
+                  getServerCacheKey(client.name, client.config),
+                )
                 const [mcpPrompts, mcpSkills] = await Promise.all([
                   fetchCommandsForClient(client),
                   feature('MCP_SKILLS')
@@ -1628,14 +1631,15 @@ export function useManageMCPConnections(
                   commandBelongsToServer(c, client.name),
                 )
               try {
-                fetchResourcesForClient.cache.delete(client.name)
+                const cacheKey = getServerCacheKey(client.name, client.config)
+                fetchResourcesForClient.cache.delete(cacheKey)
                 if (feature('MCP_SKILLS')) {
                   // Skills are discovered from resources, so refresh them too.
                   // Invalidate prompts cache as well: we write commands here,
                   // and a concurrent prompts/list_changed could otherwise have
                   // us stomp its fresh result with our cached stale one.
                   fetchMcpSkillsForClient!.cache.delete(client.name)
-                  fetchCommandsForClient.cache.delete(client.name)
+                  fetchCommandsForClient.cache.delete(cacheKey)
                   const settled = await Promise.allSettled([
                     fetchResourcesForClient(client),
                     fetchCommandsForClient(client),

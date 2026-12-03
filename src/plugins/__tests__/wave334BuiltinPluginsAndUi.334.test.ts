@@ -10,6 +10,9 @@ import {
   getModNounConsumersForPlugin,
   pluginErrorMatchesPluginId,
 } from '../../commands/plugin/pluginDetailsHelpers.js'
+import { hoistFavoritePluginGroups } from '../../commands/plugin/ManagePlugins.js'
+import { resolveAndInstallUpdatedPluginDependencies } from '../../services/plugins/pluginOperations.js'
+import * as pluginPolicyMod from '../../utils/plugins/pluginPolicy.js'
 import { getSpinnerVerbs } from '../../constants/spinnerVerbs.js'
 import { turnCompletionVerbFromUuid } from '../../constants/turnCompletionVerbs.js'
 import {
@@ -606,5 +609,119 @@ describe('Official 2.1.334 Wave 6B — Built-in Plugins, /plugin UI, Privacy & M
       { email: undefined, cwd: dir, gitEmails: ['dev-git@example.com'] },
     )
     expect(afterDisable).toBeNull()
+  })
+
+  test('R3 P1 #16: hoistFavoritePluginGroups keeps child MCP rows attached to favorited plugins and preserves scope continuity', () => {
+    const unified = [
+      {
+        type: 'plugin',
+        id: 'proj-a@mkt',
+        name: 'proj-a',
+        marketplace: 'mkt',
+        scope: 'project',
+        isEnabled: true,
+        errors: [],
+      },
+      {
+        type: 'plugin',
+        id: 'user-fav@mkt',
+        name: 'user-fav',
+        marketplace: 'mkt',
+        scope: 'user',
+        isEnabled: false,
+        errors: [],
+      },
+      {
+        type: 'mcp',
+        id: 'mcp:plugin:user-fav:db',
+        name: 'db',
+        scope: 'user',
+        indented: true,
+        status: 'connected',
+      },
+      {
+        type: 'plugin',
+        id: 'user-other@mkt',
+        name: 'user-other',
+        marketplace: 'mkt',
+        scope: 'user',
+        isEnabled: true,
+        errors: [],
+      },
+    ] as any[]
+
+    const { items, favoriteSectionIds } = hoistFavoritePluginGroups(unified, [
+      'user-fav@mkt',
+    ])
+    expect(items.map(i => i.id)).toEqual([
+      'user-fav@mkt',
+      'mcp:plugin:user-fav:db',
+      'proj-a@mkt',
+      'user-other@mkt',
+    ])
+    expect(favoriteSectionIds.has('user-fav@mkt')).toBe(true)
+    expect(favoriteSectionIds.has('mcp:plugin:user-fav:db')).toBe(true)
+    expect(favoriteSectionIds.has('proj-a@mkt')).toBe(false)
+    expect(favoriteSectionIds.has('user-other@mkt')).toBe(false)
+  })
+
+  test('R3 P2 #6: resolveAndInstallUpdatedPluginDependencies resolves transitive optional deps and filters policy-blocked optional deps', async () => {
+    const policySpy = spyOn(
+      pluginPolicyMod,
+      'isPluginBlockedByPolicy',
+    ).mockImplementation(id => id === 'blocked-opt@mkt')
+    try {
+      const installed: string[] = []
+      const res = await resolveAndInstallUpdatedPluginDependencies({
+        pluginId: 'root@mkt',
+        pluginName: 'root',
+        versionedPath: '/nonexistent',
+        scope: 'user',
+        projectPath: undefined,
+        manifest: {
+          name: 'root',
+          dependencies: ['req-dep'],
+        } as any,
+        lookupDependency: async depId => {
+          if (depId === 'root@mkt') {
+            return { dependencies: ['req-dep'], optionalDependencies: [] }
+          }
+          if (depId === 'req-dep@mkt') {
+            return {
+              dependencies: [],
+              optionalDependencies: ['good-opt', 'blocked-opt'],
+            }
+          }
+          if (depId === 'good-opt@mkt' || depId === 'blocked-opt@mkt') {
+            return { dependencies: [], optionalDependencies: [] }
+          }
+          return null
+        },
+        isInstalledAtScope: () => false,
+        installDependency: async depId => {
+          installed.push(depId)
+          return { success: true, message: 'ok' }
+        },
+      })
+      expect(res.ok).toBe(true)
+      expect(installed).toEqual(['req-dep@mkt', 'good-opt@mkt'])
+    } finally {
+      policySpy.mockRestore()
+    }
+  })
+
+  test('R3 P2 #8: alignment-332-334.md Waves 1-6 sum to 439 (+4 baseline = 443 HAVE)', () => {
+    const board = readFileSync(
+      join(
+        process.cwd(),
+        'docs/upstream-extraction/v2.1.332-334/boards/alignment-332-334.md',
+      ),
+      'utf8',
+    )
+    const waveCounts = [
+      ...board.matchAll(/^\| Wave [1-6] \| `[^`]+` \| (\d+) \|/gm),
+    ].map(m => Number(m[1]))
+    expect(waveCounts).toEqual([72, 56, 64, 75, 74, 98])
+    expect(waveCounts.reduce((a, b) => a + b, 0)).toBe(439)
   })
 })

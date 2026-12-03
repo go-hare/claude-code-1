@@ -562,6 +562,82 @@ export function filterManagedDisabledPlugins(plugins: LoadedPlugin[]): LoadedPlu
   });
 }
 
+/**
+ * Official 2.1.334 (#494): hoist favorited plugins to the top of the Installed
+ * list while keeping each favorited plugin bundled with its contiguous indented
+ * child MCP rows, deduplicating disabled favorites, and returning the set of
+ * item IDs placed in the Favorites section so scope headers stay contiguous.
+ */
+export function hoistFavoritePluginGroups(
+  unified: readonly UnifiedInstalledItem[],
+  rawFavorites: readonly string[] | undefined,
+): { items: UnifiedInstalledItem[]; favoriteSectionIds: Set<string> } {
+  const favoriteSectionIds = new Set<string>();
+  if (!Array.isArray(rawFavorites) || rawFavorites.length === 0) {
+    return { items: [...unified], favoriteSectionIds };
+  }
+  const favoriteSet = new Set(rawFavorites);
+  const groups: UnifiedInstalledItem[][] = [];
+  let i = 0;
+  while (i < unified.length) {
+    const item = unified[i]!;
+    if (item.type === 'plugin' || item.type === 'failed-plugin' || item.type === 'flagged-plugin') {
+      const group: UnifiedInstalledItem[] = [item];
+      i++;
+      let nextItem = unified[i];
+      while (nextItem?.type === 'mcp' && nextItem.indented) {
+        group.push(nextItem);
+        i++;
+        nextItem = unified[i];
+      }
+      groups.push(group);
+    } else {
+      groups.push([item]);
+      i++;
+    }
+  }
+
+  const favoriteGroups: UnifiedInstalledItem[][] = [];
+  const favoriteLeadItems: Array<UnifiedInstalledItem & { type: 'plugin' }> = [];
+  const disabledLeadItems: Array<UnifiedInstalledItem & { type: 'plugin' }> = [];
+  for (const group of groups) {
+    const lead = group[0]!;
+    if (lead.type === 'plugin') {
+      if (!lead.isEnabled) disabledLeadItems.push(lead);
+      if (favoriteSet.has(lead.id)) {
+        favoriteGroups.push(group);
+        favoriteLeadItems.push(lead);
+      }
+    }
+  }
+  if (favoriteGroups.length === 0) {
+    return { items: [...unified], favoriteSectionIds };
+  }
+
+  const dedupedDisabledIds = new Set(
+    dedupeDisabledFavoriteItems(favoriteLeadItems, disabledLeadItems).map(item => item.id),
+  );
+  const favoriteIds = new Set(favoriteLeadItems.map(item => item.id));
+  const nonFavoriteGroups = groups.filter(group => {
+    const lead = group[0]!;
+    if (lead.type !== 'plugin') return true;
+    if (!lead.isEnabled) return dedupedDisabledIds.has(lead.id);
+    return !favoriteIds.has(lead.id);
+  });
+
+  const result: UnifiedInstalledItem[] = [];
+  for (const group of favoriteGroups) {
+    for (const entry of group) {
+      favoriteSectionIds.add(entry.id);
+      result.push(entry);
+    }
+  }
+  for (const group of nonFavoriteGroups) {
+    result.push(...group);
+  }
+  return { items: result, favoriteSectionIds };
+}
+
 export function ManagePlugins({
   isBuiltinTab = false,
   setViewState: setParentViewState,
@@ -821,7 +897,10 @@ export function ManagePlugins({
   };
 
   // Derive unified items from plugins and MCP servers
-  const unifiedItems = useMemo(() => {
+  const { items: unifiedItems, favoriteSectionIds } = useMemo((): {
+    items: UnifiedInstalledItem[];
+    favoriteSectionIds: Set<string>;
+  } => {
     const mergedSettings = getSettings_DEPRECATED();
 
     // Build map of plugin name -> child MCPs
@@ -906,7 +985,10 @@ export function ManagePlugins({
         .filter(({ originalScope }) => originalScope === 'builtin')
         .map(({ item }) => item);
       const grouped = groupBuiltinPluginsByCategory(builtinItems);
-      return grouped.flatMap(group => group.items.map(entry => entry.item));
+      return {
+        items: grouped.flatMap(group => group.items.map(entry => entry.item)),
+        favoriteSectionIds: new Set<string>(),
+      };
     }
 
     // Find orphan errors (errors for plugins that failed to load entirely).
@@ -1100,28 +1182,11 @@ export function ManagePlugins({
       unified.push(...standaloneMcpsInScope);
     }
 
-    // Official 2.1.334 (#494): if favorites are present, deduplicate disabled
-    // favorites so a favorited plugin never appears twice in the Installed tab.
+    // Official 2.1.334 (#494): if favorites are present, hoist each favorited
+    // plugin together with its contiguous indented child MCP rows, deduplicate
+    // disabled favorites, and keep scope headers contiguous.
     const rawFavorites = (getGlobalConfig() as { favoritePlugins?: readonly string[] }).favoritePlugins;
-    if (Array.isArray(rawFavorites) && rawFavorites.length > 0) {
-      const favoriteSet = new Set(rawFavorites);
-      const favoriteItems = unified.filter(item => item.type === 'plugin' && favoriteSet.has(item.id));
-      if (favoriteItems.length > 0) {
-        const disabledItems = unified.filter(item => item.type === 'plugin' && !item.isEnabled);
-        const dedupedDisabledIds = new Set(
-          dedupeDisabledFavoriteItems(favoriteItems, disabledItems).map(item => item.id),
-        );
-        const favoriteIds = new Set(favoriteItems.map(item => item.id));
-        const nonFavoriteItems = unified.filter(item => {
-          if (item.type !== 'plugin') return true;
-          if (!item.isEnabled) return dedupedDisabledIds.has(item.id);
-          return !favoriteIds.has(item.id);
-        });
-        return [...favoriteItems, ...nonFavoriteItems];
-      }
-    }
-
-    return unified;
+    return hoistFavoritePluginGroups(unified, rawFavorites);
   }, [isBuiltinTab, pluginStates, mcpClients, pluginErrors, pendingToggles, flaggedPlugins]);
 
   // Mark flagged plugins as seen when the Installed view renders them.
@@ -2503,13 +2568,18 @@ export function ManagePlugins({
     const pluginId = `${selectedPlugin.plugin.name}@${selectedPlugin.marketplace}`;
     const isEnabled = mergedSettings?.enabledPlugins?.[pluginId] !== false;
 
-    // Compute plugin errors section
-    const filteredPluginErrors = pluginErrors.filter(
-      e =>
-        ('plugin' in e && e.plugin === selectedPlugin.plugin.name) ||
-        e.source === pluginId ||
-        e.source.startsWith(`${selectedPlugin.plugin.name}@`),
-    );
+    // Official 2.1.334 (#494) & 2.1.333 (#280): match load errors strictly by
+    // pluginId and surface any duplicate skill name collision warnings.
+    const collisionErrors: PluginError[] = getPluginSkillCollisionWarnings(pluginId).map(w => ({
+      type: 'generic-error',
+      source: pluginId,
+      plugin: selectedPlugin.plugin.name,
+      error: w.message,
+    }));
+    const filteredPluginErrors = [
+      ...pluginErrors.filter(e => pluginErrorMatchesPluginId(e, pluginId, selectedPlugin.plugin.name)),
+      ...collisionErrors,
+    ];
     const oe = Wr(selectedPlugin.plugin.manifest);
     const pluginErrorsSection =
       filteredPluginErrors.length === 0 ? null : (
@@ -2986,13 +3056,25 @@ export function ManagePlugins({
         const currentGroupHeader = isBuiltinTab && item.type === 'plugin' ? (item.builtinGroupLabel ?? 'Other') : null;
         const prevGroupHeader =
           isBuiltinTab && prevItem && prevItem.type === 'plugin' ? (prevItem.builtinGroupLabel ?? 'Other') : null;
-        const showScopeHeader = isBuiltinTab
-          ? currentGroupHeader !== prevGroupHeader
-          : !prevItem || prevItem.scope !== item.scope;
+        const currentSectionKey = isBuiltinTab
+          ? currentGroupHeader
+          : favoriteSectionIds.has(item.id)
+            ? 'favorites'
+            : item.scope;
+        const prevSectionKey = !prevItem
+          ? null
+          : isBuiltinTab
+            ? prevGroupHeader
+            : favoriteSectionIds.has(prevItem.id)
+              ? 'favorites'
+              : prevItem.scope;
+        const showScopeHeader = !prevItem || currentSectionKey !== prevSectionKey;
 
         // Get scope label
         const getScopeLabel = (scope: string): string => {
           switch (scope) {
+            case 'favorites':
+              return 'Favorites';
             case 'flagged':
               return 'Flagged';
             case 'project':
@@ -3023,7 +3105,11 @@ export function ManagePlugins({
                   color={item.scope === 'flagged' ? 'warning' : undefined}
                   bold={item.scope === 'flagged'}
                 >
-                  {isBuiltinTab && currentGroupHeader ? currentGroupHeader : getScopeLabel(item.scope)}
+                  {isBuiltinTab && currentGroupHeader
+                    ? currentGroupHeader
+                    : favoriteSectionIds.has(item.id)
+                      ? 'Favorites'
+                      : getScopeLabel(item.scope)}
                 </Text>
               </Box>
             )}

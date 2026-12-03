@@ -201,7 +201,9 @@ export function registerLSPNotificationHandlers(
               diagnosticFiles.length === 0 ||
               firstFile.diagnostics.length === 0
             ) {
-              clearPendingDiagnosticsForFile(diagnosticParams.uri)
+              clearPendingDiagnosticsForFile(
+                firstFile?.uri ?? diagnosticParams.uri,
+              )
               logForDebugging(
                 `Skipping empty diagnostics from ${serverName} for ${diagnosticParams.uri}`,
               )

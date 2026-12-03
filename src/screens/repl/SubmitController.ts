@@ -43,6 +43,7 @@ import type { PastedContent } from '../../utils/config.js'
 import { getCwd } from '../../utils/cwd.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { toError } from '../../utils/errors.js'
+import { setTranscriptStateTurnIndex } from '../../utils/plugins/functionHooks/runtimeWave334.js'
 import type { FileStateCache } from '../../utils/fileStateCache.js'
 import {
   isVelvetPandaEnabled,
@@ -468,6 +469,12 @@ export class SubmitController {
       }
       deps.setIDESelection(undefined)
       deps.setSubmitCount(_ => _ + 1)
+      // Official 2.1.333 (#165): advance transcript-persisted `$.state` turn
+      // index synchronously as each live user turn commits so rewind rolls back
+      // state written on or after the rewound turn.
+      const nextTurnCount =
+        deps.getMessages().filter(m => m.type === 'user').length + 1
+      setTranscriptStateTurnIndex(nextTurnCount)
       helpers.clearBuffer()
       deps.onResetTipPickedThisTurn()
 

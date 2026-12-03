@@ -257,6 +257,22 @@ export function withOwnJobStateLock<T>(
 ): Promise<T> {
   const key = short || 'own-state.json'
   const prev = ownJobStateQueues.get(key)
+  // Register a deferred placeholder lock entry BEFORE invoking `fn()` so
+  // synchronous re-entrant calls on the same `key` queue behind this entry
+  // instead of executing concurrently and clobbering the queue tail.
+  let release!: () => void
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  ownJobStateQueues.set(key, gate)
+
+  const cleanup = () => {
+    if (ownJobStateQueues.get(key) === gate) {
+      ownJobStateQueues.delete(key)
+    }
+    release()
+  }
+
   let next: Promise<T>
   if (!prev) {
     try {
@@ -266,14 +282,11 @@ export function withOwnJobStateLock<T>(
       next = Promise.reject(err)
     }
   } else {
-    next = prev.catch(() => undefined).then(() => fn())
+    next = prev.then(() => fn())
   }
-  const settled = next.finally(() => {
-    if (ownJobStateQueues.get(key) === settled) {
-      ownJobStateQueues.delete(key)
-    }
-  })
-  ownJobStateQueues.set(key, settled)
+  // Use a non-rejecting tail (`then(cleanup, cleanup)`) instead of
+  // `finally(cleanup)` so rejecting callers never trigger `unhandledRejection`.
+  next.then(cleanup, cleanup)
   return next
 }
 

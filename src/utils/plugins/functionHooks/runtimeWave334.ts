@@ -8,6 +8,7 @@
  * `ui.key` / `ui.offer` / CAS helpers modular and cycle-free.
  */
 import { randomUUID } from 'crypto'
+import { RootSessionSlot, getBootstrapSession } from '../../sessionHost.js'
 import { notifyDrawingReadersOfKeys } from './faultRender.js'
 import { stateKey } from './state.js'
 
@@ -238,6 +239,7 @@ type Wave334Runtime = {
   appendedRows: AppendedSessionRow[]
   promptAttachmentCache: Map<string, PromptAttachmentHookDecision>
   promptAttachmentGeneration: number
+  isSessionResumedForPromptAttachments: boolean
   storeVersions: Map<string, number>
   fsVersionBump: Map<string, number>
   paneWaiters: Map<
@@ -256,6 +258,7 @@ type Wave334Runtime = {
         messages?: readonly unknown[]
       }) => Promise<{ id: string; skip?: undefined } | { skip: string }>)
     | null
+  sessionAppendRowHandler: ((row: AppendedSessionRow) => void) | null
   savedSessionsReader:
     | ((id: string) => Promise<AppendedSessionRow[] | undefined>)
     | null
@@ -280,18 +283,27 @@ function createInitialWave334Runtime(): Wave334Runtime {
     appendedRows: [],
     promptAttachmentCache: new Map(),
     promptAttachmentGeneration: 0,
+    isSessionResumedForPromptAttachments: false,
     storeVersions: new Map(),
     fsVersionBump: new Map(),
     paneWaiters: new Map(),
     sessionLoadHandler: null,
+    sessionAppendRowHandler: null,
     savedSessionsReader: null,
   }
 }
 
-let wave334State: Wave334Runtime = createInitialWave334Runtime()
+const wave334Slot = new RootSessionSlot<Wave334Runtime>(
+  createInitialWave334Runtime,
+)
+
+function w334State(): Wave334Runtime {
+  return wave334Slot.of(getBootstrapSession())
+}
 
 export function resetWave334RuntimeForTests(): void {
-  wave334State = createInitialWave334Runtime()
+  resolveAllPaneCloseWaiters()
+  Object.assign(w334State(), createInitialWave334Runtime())
 }
 
 // --- Engine Read-only State (#191, #192) ---
@@ -299,7 +311,7 @@ export function resetWave334RuntimeForTests(): void {
 export function getEngineReadonlyState<K extends EngineStateKey>(
   key: K,
 ): { value: EngineStateValues[K]; version: number } {
-  const slot = wave334State.engineState[key]
+  const slot = w334State().engineState[key]
   return {
     value: slot.value as EngineStateValues[K],
     version: slot.version,
@@ -310,9 +322,10 @@ export function setEngineReadonlyState<K extends EngineStateKey>(
   key: K,
   value: EngineStateValues[K],
 ): number {
-  const slot = wave334State.engineState[key]
+  const runtime = w334State()
+  const slot = runtime.engineState[key]
   const nextVersion = slot.version + 1
-  ;(wave334State.engineState[key] as EngineStateSlot<K>) = {
+  ;(runtime.engineState[key] as EngineStateSlot<K>) = {
     value,
     version: nextVersion,
   }
@@ -343,46 +356,49 @@ export function syncEngineReadonlyState(
 // --- Transcript-Persisted Plugin State (#165) ---
 
 function upsertCurrentTurnTranscriptCheckpoint(): void {
-  const turnIndex = wave334State.currentTurnIndex
-  const snapshot = new Map(wave334State.transcriptState)
-  const existingIndex = wave334State.transcriptHistory.findIndex(
+  const runtime = w334State()
+  const turnIndex = runtime.currentTurnIndex
+  const snapshot = new Map(runtime.transcriptState)
+  const existingIndex = runtime.transcriptHistory.findIndex(
     item => item.turnIndex === turnIndex,
   )
   if (existingIndex >= 0) {
-    wave334State.transcriptHistory[existingIndex] = { turnIndex, snapshot }
+    runtime.transcriptHistory[existingIndex] = { turnIndex, snapshot }
   } else {
-    wave334State.transcriptHistory.push({ turnIndex, snapshot })
+    runtime.transcriptHistory.push({ turnIndex, snapshot })
   }
 }
 
 export function setTranscriptStateTurnIndex(turnIndex: number): void {
-  wave334State.currentTurnIndex = turnIndex
+  w334State().currentTurnIndex = turnIndex
   upsertCurrentTurnTranscriptCheckpoint()
 }
 
 export function recordTranscriptPersistedState(
   entry: Omit<TranscriptPersistedStateEntry, 'turnIndex'>,
 ): void {
+  const runtime = w334State()
   const fullKey = stateKey({
     plugin: entry.plugin,
     key: entry.key,
     id: entry.id,
   })
-  wave334State.transcriptState.set(fullKey, {
+  runtime.transcriptState.set(fullKey, {
     ...entry,
-    turnIndex: wave334State.currentTurnIndex,
+    turnIndex: runtime.currentTurnIndex,
   })
   upsertCurrentTurnTranscriptCheckpoint()
 }
 
 export function snapshotTranscriptPersistedState(): TranscriptPersistedStateEntry[] {
-  return [...wave334State.transcriptState.values()].map(entry => ({ ...entry }))
+  return [...w334State().transcriptState.values()].map(entry => ({ ...entry }))
 }
 
 export function restoreTranscriptPersistedState(
   entries: readonly TranscriptPersistedStateEntry[],
   pluginStateMap: Map<string, { value: unknown; version: number }>,
 ): void {
+  const runtime = w334State()
   const touchedKeys: string[] = []
   for (const entry of entries) {
     const fullKey = stateKey({
@@ -390,7 +406,7 @@ export function restoreTranscriptPersistedState(
       key: entry.key,
       id: entry.id,
     })
-    wave334State.transcriptState.set(fullKey, { ...entry })
+    runtime.transcriptState.set(fullKey, { ...entry })
     const existing = pluginStateMap.get(fullKey)
     const nextVersion = Math.max((existing?.version ?? 0) + 1, entry.version)
     pluginStateMap.set(fullKey, { value: entry.value, version: nextVersion })
@@ -405,20 +421,21 @@ export function rewindTranscriptPersistedState(
   toTurnIndex: number,
   pluginStateMap: Map<string, { value: unknown; version: number }>,
 ): void {
-  const checkpoint = [...wave334State.transcriptHistory]
+  const runtime = w334State()
+  const checkpoint = [...runtime.transcriptHistory]
     .reverse()
     .find(item => item.turnIndex <= toTurnIndex)
   const restored = checkpoint ? new Map(checkpoint.snapshot) : new Map()
   const touched: string[] = []
-  for (const key of wave334State.transcriptState.keys()) {
+  for (const key of runtime.transcriptState.keys()) {
     if (!restored.has(key)) {
       pluginStateMap.delete(key)
       touched.push(key)
     }
   }
-  wave334State.transcriptState = restored
-  wave334State.currentTurnIndex = toTurnIndex
-  wave334State.transcriptHistory = wave334State.transcriptHistory.filter(
+  runtime.transcriptState = restored
+  runtime.currentTurnIndex = toTurnIndex
+  runtime.transcriptHistory = runtime.transcriptHistory.filter(
     item => item.turnIndex <= toTurnIndex,
   )
   for (const [key, entry] of restored.entries()) {
@@ -437,7 +454,7 @@ export function rewindTranscriptPersistedState(
 // --- Session State (#177) ---
 
 export function getSessionStateSnapshot(): SessionStateSnapshot {
-  return { ...wave334State.sessionState }
+  return { ...w334State().sessionState }
 }
 
 export function setSessionStateSnapshot(next: SessionStateSnapshot): {
@@ -445,7 +462,8 @@ export function setSessionStateSnapshot(next: SessionStateSnapshot): {
   prev: SessionStateSnapshot
   next: SessionStateSnapshot
 } {
-  const prev = wave334State.sessionState
+  const runtime = w334State()
+  const prev = runtime.sessionState
   const normalized: SessionStateSnapshot =
     next.status === 'waiting' && next.waitingFor !== undefined
       ? { status: 'waiting', waitingFor: next.waitingFor }
@@ -453,7 +471,7 @@ export function setSessionStateSnapshot(next: SessionStateSnapshot): {
   const changed =
     prev.status !== normalized.status ||
     prev.waitingFor !== normalized.waitingFor
-  wave334State.sessionState = normalized
+  runtime.sessionState = normalized
   return { changed, prev, next: normalized }
 }
 
@@ -462,7 +480,7 @@ export function setSessionStateSnapshot(next: SessionStateSnapshot): {
 export function getSessionPromptCacheSnapshot(
   now = Date.now(),
 ): SessionPromptCacheSnapshot | undefined {
-  const snap = wave334State.promptCache
+  const snap = w334State().promptCache
   if (!snap) return undefined
   const isWarm =
     snap.isWarm && (snap.expiresAt === undefined || snap.expiresAt > now)
@@ -478,18 +496,19 @@ export function getSessionPromptCacheSnapshot(
 export function recordSessionPromptCacheSnapshot(
   next: SessionPromptCacheSnapshot,
 ): { changed: boolean; snapshot: SessionPromptCacheSnapshot } {
-  const prev = wave334State.promptCache
+  const runtime = w334State()
+  const prev = runtime.promptCache
   const changed =
     prev === undefined ||
     prev.isWarm !== next.isWarm ||
     prev.expiresAt !== next.expiresAt ||
     prev.lastMissReason !== next.lastMissReason
-  wave334State.promptCache = { ...next }
+  runtime.promptCache = { ...next }
   return { changed, snapshot: { ...next } }
 }
 
 export function getWave334SessionStartedAt(): number {
-  return wave334State.sessionStartedAt
+  return w334State().sessionStartedAt
 }
 
 // --- `$.session.waitUntil` (#189) ---
@@ -498,29 +517,31 @@ export function registerSessionWaitUntil(
   plugin: string,
   promise: Promise<unknown>,
 ): void {
+  const runtime = w334State()
   const entry = { plugin, promise }
-  wave334State.waitUntilEntries.push(entry)
+  runtime.waitUntilEntries.push(entry)
   void promise.finally(() => {
-    const idx = wave334State.waitUntilEntries.indexOf(entry)
-    if (idx >= 0) wave334State.waitUntilEntries.splice(idx, 1)
+    const idx = runtime.waitUntilEntries.indexOf(entry)
+    if (idx >= 0) runtime.waitUntilEntries.splice(idx, 1)
   })
 }
 
 export function clearSessionWaitUntilForPlugin(plugin: string): void {
-  wave334State.waitUntilEntries = wave334State.waitUntilEntries.filter(
+  const runtime = w334State()
+  runtime.waitUntilEntries = runtime.waitUntilEntries.filter(
     entry => entry.plugin !== plugin,
   )
 }
 
 export function getPendingSessionWaitUntilCount(): number {
-  return wave334State.waitUntilEntries.length
+  return w334State().waitUntilEntries.length
 }
 
 export async function drainSessionWaitUntil(options?: {
   capMs?: number
   signal?: AbortSignal
 }): Promise<{ settled: number; timedOut: boolean }> {
-  const entries = [...wave334State.waitUntilEntries]
+  const entries = [...w334State().waitUntilEntries]
   if (entries.length === 0) return { settled: 0, timedOut: false }
   const capMs = Math.min(
     Math.max(1, options?.capMs ?? SESSION_WAIT_UNTIL_CAP_MS),
@@ -592,29 +613,42 @@ export function appendNamedSessionRow(input: {
     ...(input.plugin !== undefined ? { plugin: input.plugin } : {}),
     timestamp: new Date().toISOString(),
   }
-  wave334State.appendedRows.push(row)
+  w334State().appendedRows.push(row)
   return row
 }
 
 export function getAppendedSessionRows(filter?: {
   name?: string
 }): AppendedSessionRow[] {
+  const rows = w334State().appendedRows
   if (filter?.name !== undefined) {
-    return wave334State.appendedRows.filter(row => row.name === filter.name)
+    return rows.filter(row => row.name === filter.name)
   }
-  return [...wave334State.appendedRows]
+  return [...rows]
+}
+
+export function setSessionAppendRowHandler(
+  handler: ((row: AppendedSessionRow) => void) | null,
+): void {
+  w334State().sessionAppendRowHandler = handler
+}
+
+export function getSessionAppendRowHandler():
+  | ((row: AppendedSessionRow) => void)
+  | null {
+  return w334State().sessionAppendRowHandler
 }
 
 export function setSavedSessionsReader(
   reader: ((id: string) => Promise<AppendedSessionRow[] | undefined>) | null,
 ): void {
-  wave334State.savedSessionsReader = reader
+  w334State().savedSessionsReader = reader
 }
 
 export function getSavedSessionsReader():
   | ((id: string) => Promise<AppendedSessionRow[] | undefined>)
   | null {
-  return wave334State.savedSessionsReader
+  return w334State().savedSessionsReader
 }
 
 // --- `$.session.load` host binding (#175, #176) ---
@@ -627,7 +661,7 @@ export function setSessionLoadHandler(
       }) => Promise<{ id: string; skip?: undefined } | { skip: string }>)
     | null,
 ): void {
-  wave334State.sessionLoadHandler = handler
+  w334State().sessionLoadHandler = handler
 }
 
 export function getSessionLoadHandler():
@@ -636,7 +670,7 @@ export function getSessionLoadHandler():
       messages?: readonly unknown[]
     }) => Promise<{ id: string; skip?: undefined } | { skip: string }>)
   | null {
-  return wave334State.sessionLoadHandler
+  return w334State().sessionLoadHandler
 }
 
 // --- `prompt.attachment` Resume Cache & Plugin-Update Invalidation (#337, #444) ---
@@ -645,11 +679,12 @@ export function getCachedPromptAttachmentDecision(
   attachmentKey: string,
   currentHookSignature: string,
 ): PromptAttachmentHookDecision | undefined {
-  const fullKey = `${wave334State.promptAttachmentGeneration}\0${attachmentKey}`
-  const cached = wave334State.promptAttachmentCache.get(fullKey)
+  const runtime = w334State()
+  const fullKey = `${runtime.promptAttachmentGeneration}\0${attachmentKey}`
+  const cached = runtime.promptAttachmentCache.get(fullKey)
   if (!cached) return undefined
   if (cached.hookSignature !== currentHookSignature) {
-    wave334State.promptAttachmentCache.delete(fullKey)
+    runtime.promptAttachmentCache.delete(fullKey)
     return undefined
   }
   return cached
@@ -659,31 +694,42 @@ export function setCachedPromptAttachmentDecision(
   attachmentKey: string,
   decision: PromptAttachmentHookDecision,
 ): void {
-  const fullKey = `${wave334State.promptAttachmentGeneration}\0${attachmentKey}`
-  wave334State.promptAttachmentCache.set(fullKey, decision)
+  const runtime = w334State()
+  const fullKey = `${runtime.promptAttachmentGeneration}\0${attachmentKey}`
+  runtime.promptAttachmentCache.set(fullKey, decision)
 }
 
 export function invalidatePromptAttachmentCache(): void {
-  wave334State.promptAttachmentGeneration += 1
-  wave334State.promptAttachmentCache.clear()
+  const runtime = w334State()
+  runtime.promptAttachmentGeneration += 1
+  runtime.promptAttachmentCache.clear()
+}
+
+export function setSessionResumedForPromptAttachments(resumed: boolean): void {
+  w334State().isSessionResumedForPromptAttachments = resumed
+}
+
+export function isSessionResumedForPromptAttachments(): boolean {
+  return w334State().isSessionResumedForPromptAttachments
 }
 
 // --- Store & FS CAS Version Helpers (#180, #182) ---
 
 export function getStoreKeyVersion(compositeKey: string): number {
-  return wave334State.storeVersions.get(compositeKey) ?? 0
+  return w334State().storeVersions.get(compositeKey) ?? 0
 }
 
 export function bumpStoreKeyVersion(
   compositeKey: string,
   deleted = false,
 ): number {
+  const runtime = w334State()
   if (deleted) {
-    wave334State.storeVersions.set(compositeKey, 0)
+    runtime.storeVersions.set(compositeKey, 0)
     return 0
   }
-  const next = (wave334State.storeVersions.get(compositeKey) ?? 0) + 1
-  wave334State.storeVersions.set(compositeKey, next)
+  const next = (runtime.storeVersions.get(compositeKey) ?? 0) + 1
+  runtime.storeVersions.set(compositeKey, next)
   return next
 }
 
@@ -693,7 +739,7 @@ export function getFsPathVersion(
 ): number {
   if (stat === null) return 0
   const base = computeFsVersion(stat)
-  const bump = wave334State.fsVersionBump.get(resolvedPath) ?? 0
+  const bump = w334State().fsVersionBump.get(resolvedPath) ?? 0
   return base + bump
 }
 
@@ -702,16 +748,17 @@ export function noteFsPathMutated(
   previousVersion: number,
   nextStat: { mtimeMs: number; size: number; ino?: number } | null,
 ): number {
+  const runtime = w334State()
   if (nextStat === null) {
-    wave334State.fsVersionBump.delete(resolvedPath)
+    runtime.fsVersionBump.delete(resolvedPath)
     return 0
   }
   let candidate = getFsPathVersion(resolvedPath, nextStat)
   if (candidate <= previousVersion) {
     const bump =
-      (wave334State.fsVersionBump.get(resolvedPath) ?? 0) +
+      (runtime.fsVersionBump.get(resolvedPath) ?? 0) +
       (previousVersion - candidate + 1)
-    wave334State.fsVersionBump.set(resolvedPath, bump)
+    runtime.fsVersionBump.set(resolvedPath, bump)
     candidate = getFsPathVersion(resolvedPath, nextStat)
   }
   return candidate
@@ -727,16 +774,17 @@ export function registerPaneCloseWaiter(
     value?: unknown
   }) => void,
 ): () => void {
-  let set = wave334State.paneWaiters.get(paneId)
+  const waiters = w334State().paneWaiters
+  let set = waiters.get(paneId)
   if (!set) {
     set = new Set()
-    wave334State.paneWaiters.set(paneId, set)
+    waiters.set(paneId, set)
   }
   set.add(resolve)
   return () => {
     set?.delete(resolve)
     if (set && set.size === 0) {
-      wave334State.paneWaiters.delete(paneId)
+      waiters.delete(paneId)
     }
   }
 }
@@ -745,14 +793,36 @@ export function resolvePaneCloseWaiters(
   paneId: string,
   payload: { origin?: { plugin?: string; kind?: string }; value?: unknown },
 ): void {
-  const set = wave334State.paneWaiters.get(paneId)
+  const waiters = w334State().paneWaiters
+  const set = waiters.get(paneId)
   if (!set) return
-  wave334State.paneWaiters.delete(paneId)
+  waiters.delete(paneId)
   for (const fn of set) {
     fn({
       isPlaced: true,
       ...(payload.origin !== undefined ? { origin: payload.origin } : {}),
       ...(payload.value !== undefined ? { value: payload.value } : {}),
     })
+  }
+}
+
+export function resolveAllPaneCloseWaiters(
+  payload: {
+    origin?: { plugin?: string; kind?: string }
+    value?: unknown
+  } = {},
+): void {
+  const waiters = w334State().paneWaiters
+  if (waiters.size === 0) return
+  const allSets = [...waiters.values()]
+  waiters.clear()
+  for (const set of allSets) {
+    for (const fn of set) {
+      fn({
+        isPlaced: true,
+        ...(payload.origin !== undefined ? { origin: payload.origin } : {}),
+        ...(payload.value !== undefined ? { value: payload.value } : {}),
+      })
+    }
   }
 }

@@ -796,12 +796,16 @@ function filterSettingsEnv(
   const firstPartyCodeTab =
     isDesktopCodeTabSession() && !isLocalThirdPartyDesktopManagedSession()
   const hostSpawnHadAnthropicBaseUrl = hostSpawnHasKey('ANTHROPIC_BASE_URL')
+  const activeProviderIsGateway = isEnvTruthy(
+    process.env.CLAUDE_CODE_USE_GATEWAY,
+  )
   let preFiltered = env
   if (preFiltered && firstPartyCodeTab) {
     const modelsStripped = stripNonClaudeModelsBesideGateway(preFiltered, {
       firstPartyCodeTab,
       source,
       hostSpawnHadAnthropicBaseUrl,
+      activeProviderIsGateway,
     })
     const windowStripped = stripSmallAutoCompactWindowBesideGateway(
       modelsStripped.env,
@@ -809,6 +813,7 @@ function filterSettingsEnv(
         firstPartyCodeTab,
         source,
         hostSpawnHadAnthropicBaseUrl,
+        activeProviderIsGateway,
         rawSettingsEnv: preFiltered,
       },
     )

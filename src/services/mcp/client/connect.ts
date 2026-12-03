@@ -78,7 +78,6 @@ import { connectAuthStatusCode } from '../connectAuthClassify.js'
 import { classifyFirstPartyAuthRejection } from '../mcpFirstPartyAutoAuth.js'
 import type {
   ConnectedMCPServer,
-  McpCallWatchdog,
   McpTransportErrorState,
   MCPServerConnection,
   ScopedMcpServerConfig,
@@ -170,25 +169,25 @@ export function handleSseErrorEndpointGuard(opts: {
 const MCP_CALL_MARK_META_KEY = 'claudecode/callMark'
 
 /**
- * Official 2.1.333 (#201): associate each HTTP `tools/call` JSON-RPC `reqId`
- * exclusively with its owning `McpCallWatchdog` (matched by `toolUseId` or
- * internal `claudecode/callMark`, stripped before sending on the wire) and
- * route POST `text/event-stream` EOF notifications from the custom fetch
- * wrapper to that single owner rather than broadcasting to concurrent calls.
+ * Official 2.1.334 (#201, `chunk-qr1speva.js @222947`): associate each HTTP
+ * `tools/call` JSON-RPC `reqId` exclusively with its owning `McpCallWatchdog`
+ * (matched by `toolUseId` or internal `claudecode/callMark`, stripped before
+ * sending on the wire) and pass `@modelcontextprotocol/client`'s native
+ * `onRequestStreamEnd` callback through `transport.send(...)` so resumable
+ * SSE streams with priming events are never aborted prematurely and no
+ * per-request Map entry can leak on cancel/timeout.
  */
 export function bindHttpToolCallWatchdogTransport(
   boundTransport: Transport & {
-    send: (message: unknown, options?: Record<string, unknown>) => Promise<void>
+    send: (
+      message: unknown,
+      options?: Record<string, unknown> & {
+        onRequestStreamEnd?: () => void
+      },
+    ) => Promise<void>
   },
   transportErrorState: McpTransportErrorState,
-  transportState: Pick<McpTransportBuildState, 'onPostEventStreamEnd'>,
 ): void {
-  const reqIdToWatchdog = new Map<string, McpCallWatchdog>()
-  transportState.onPostEventStreamEnd = reqId => {
-    const owner = reqIdToWatchdog.get(String(reqId))
-    owner?.answerStreamEnded?.(reqId)
-  }
-
   const origSend = boundTransport.send.bind(boundTransport)
   boundTransport.send = async (message, sendOpts) => {
     const msgObj =
@@ -253,14 +252,21 @@ export function bindHttpToolCallWatchdogTransport(
       return origSend(outboundMessage, sendOpts)
     }
 
-    const reqKey = String(reqId)
-    reqIdToWatchdog.set(reqKey, owner)
     owner.requestSent?.(reqId)
     try {
-      await origSend(outboundMessage, sendOpts)
+      const existingOnRequestStreamEnd =
+        typeof sendOpts?.onRequestStreamEnd === 'function'
+          ? sendOpts.onRequestStreamEnd
+          : undefined
+      await origSend(outboundMessage, {
+        ...sendOpts,
+        onRequestStreamEnd: () => {
+          existingOnRequestStreamEnd?.()
+          owner.answerStreamEnded?.(reqId)
+        },
+      })
       owner.requestTaken?.(reqId)
     } catch (sendErr) {
-      reqIdToWatchdog.delete(reqKey)
       owner.requestNotRun?.(reqId)
       throw sendErr
     }
@@ -279,11 +285,8 @@ export function bindHttpToolCallWatchdogTransport(
       (msg as { id?: string | number }).id !== undefined
     ) {
       const answeredId = (msg as { id: string | number }).id
-      const reqKey = String(answeredId)
-      const owner = reqIdToWatchdog.get(reqKey)
-      if (owner !== undefined) {
-        reqIdToWatchdog.delete(reqKey)
-        owner.requestAnswered?.(answeredId)
+      for (const wd of transportErrorState.activeCallWatchdogs) {
+        wd.requestAnswered?.(answeredId)
       }
     }
     origOnMessage?.(msg, extra)
@@ -1102,10 +1105,10 @@ export async function connectToServerImpl(
       })
     }
 
-    // Official 2.1.333 (#201): bind per-call watchdog ownership & POST
-    // `text/event-stream` EOF notification from the custom fetch wrapper so
-    // closed response streams without an answer fail fast without affecting
-    // concurrent sibling tool calls.
+    // Official 2.1.334 (#201): bind per-call watchdog ownership & pass native
+    // `onRequestStreamEnd` through `transport.send(...)` so closed response
+    // streams without an answer fail fast without affecting concurrent sibling
+    // tool calls or prematurely aborting resumable SSE streams.
     if (
       (serverRef.type === 'http' || serverRef.type === 'claudeai-proxy') &&
       client.transport
@@ -1114,11 +1117,12 @@ export async function connectToServerImpl(
         client.transport as Transport & {
           send: (
             message: unknown,
-            options?: Record<string, unknown>,
+            options?: Record<string, unknown> & {
+              onRequestStreamEnd?: () => void
+            },
           ) => Promise<void>
         },
         transportErrorState,
-        transportState,
       )
     }
 
@@ -1288,12 +1292,12 @@ export async function connectToServerImpl(
       hostState.liveMcpClients.delete(client)
       cleanupUnregister?.()
 
-      // Also clear fetch caches (keyed by server name). Reconnection
+      // Also clear fetch caches (keyed by getServerCacheKey). Reconnection
       // creates a new connection object; without clearing, the next
       // fetch would return stale tools/resources from the old connection.
-      fetchToolsForClient.cache.delete(name)
-      fetchResourcesForClient.cache.delete(name)
-      fetchCommandsForClient.cache.delete(name)
+      fetchToolsForClient.cache.delete(key)
+      fetchResourcesForClient.cache.delete(key)
+      fetchCommandsForClient.cache.delete(key)
       if (feature('MCP_SKILLS')) {
         fetchMcpSkillsForClient!.cache.delete(name)
       }

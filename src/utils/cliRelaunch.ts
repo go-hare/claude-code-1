@@ -276,8 +276,27 @@ export const RELAUNCH_ALWAYS_DROP_ENV = [
   'CLAUDE_BRIDGE_REATTACH_OWNER_ORG',
   'CLAUDE_BRIDGE_REATTACH_NO_BACKFILL',
   'CLAUDE_CODE_RELAUNCH_TERMINAL_SIZE',
+  'CLAUDE_CODE_RELAUNCH_SEAT_LAUNCH',
   'CLAUDE_BG_LAUNCH_MODEL_REQUEST',
 ] as const
+
+/**
+ * Official 2.1.334 (`chunk-hs3r55ng.js` `Cac`): when
+ * `CLAUDE_CODE_GC_TIMER_FOR_THIS_PROCESS` is set, drop both
+ * `BUN_GC_TIMER_INTERVAL` and `CLAUDE_CODE_GC_TIMER_FOR_THIS_PROCESS` from the
+ * process environment after startup so child processes do not inherit the
+ * parent's single-process GC timer override.
+ */
+export function consumeGcTimerForThisProcessEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (!env.CLAUDE_CODE_GC_TIMER_FOR_THIS_PROCESS) {
+    return false
+  }
+  delete env.BUN_GC_TIMER_INTERVAL
+  delete env.CLAUDE_CODE_GC_TIMER_FOR_THIS_PROCESS
+  return true
+}
 
 export type TuiRelaunchTarget = 'fullscreen' | 'default' | string
 
@@ -1117,6 +1136,37 @@ export async function acceptTuiRelaunch(input: {
   }
 }
 
+function computeNextRespawnFlags(
+  respawnFlags: readonly string[] | undefined,
+  flag: string,
+  aliases: readonly string[],
+  value: string | null,
+): string[] | null {
+  if (!respawnFlags) return null
+  const flagsToStrip = [flag, ...aliases]
+  const nextFlags: string[] = []
+  for (let i = 0; i < respawnFlags.length; i++) {
+    const tok = respawnFlags[i]!
+    if (flagsToStrip.some(f => tok === f || tok.startsWith(`${f}=`))) {
+      if (!tok.includes('=') && respawnFlags[i + 1] !== undefined) {
+        i++
+      }
+      continue
+    }
+    nextFlags.push(tok)
+  }
+  if (value !== null) {
+    nextFlags.push(flag, value)
+  }
+  if (
+    nextFlags.length === respawnFlags.length &&
+    nextFlags.every((f, idx) => f === respawnFlags[idx])
+  ) {
+    return null
+  }
+  return nextFlags
+}
+
 /**
  * Official `GN` (#1578) — update a flag (e.g. `--permission-mode`) in a
  * background session's `respawnFlags` inside `CLAUDE_JOB_DIR/state.json`
@@ -1134,38 +1184,34 @@ export function updateBgRespawnFlag(
     const { basename } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('path') as typeof import('path')
-    const { patchBgJobStateLocked } =
+    const { patchBgJobStateLocked, readBgJobState } =
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       require('../daemon/jobState.js') as typeof import('../daemon/jobState.js')
     const short = basename(jobDir)
     if (!short) return false
+    let ranSync = false
     let changed = false
     void patchBgJobStateLocked(short, state => {
-      if (!state.respawnFlags) return null
-      const flagsToStrip = [flag, ...aliases]
-      const nextFlags: string[] = []
-      for (let i = 0; i < state.respawnFlags.length; i++) {
-        const tok = state.respawnFlags[i]!
-        if (flagsToStrip.some(f => tok === f || tok.startsWith(`${f}=`))) {
-          if (!tok.includes('=') && state.respawnFlags[i + 1] !== undefined) {
-            i++
-          }
-          continue
-        }
-        nextFlags.push(tok)
-      }
-      if (value !== null) {
-        nextFlags.push(flag, value)
-      }
-      if (
-        nextFlags.length === state.respawnFlags.length &&
-        nextFlags.every((f, idx) => f === state.respawnFlags[idx])
-      ) {
-        return null
-      }
+      ranSync = true
+      const nextFlags = computeNextRespawnFlags(
+        state.respawnFlags,
+        flag,
+        aliases,
+        value,
+      )
+      if (!nextFlags) return null
       changed = true
       return { respawnFlags: nextFlags }
-    })
+    }).catch(() => {})
+    if (!ranSync) {
+      // Lock was contended so the locked updater is queued asynchronously;
+      // compute the expected change from current state rather than falsely
+      // returning `false`.
+      const current = readBgJobState(short)
+      changed =
+        computeNextRespawnFlags(current?.respawnFlags, flag, aliases, value) !==
+        null
+    }
     return changed
   } catch {
     return false

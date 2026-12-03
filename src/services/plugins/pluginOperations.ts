@@ -1645,19 +1645,17 @@ export async function resolveAndInstallUpdatedPluginDependencies(opts: {
         .map(dep => qualifyDependency(dep, opts.pluginId))
         .filter(id => id !== opts.pluginId)
 
-  // Official 2.1.333 (#279): resolve ALL optional dependencies independently
-  // so plugin updates install every resolvable optional dependency instead of
-  // stopping after the first one.
-  if (optionalDirectDeps.length > 0) {
-    const optRes = await resolveOptionalDependencies(
-      [opts.pluginId],
-      lookup,
-      new Set([opts.pluginId, ...orderedDeps]),
-    )
-    for (const optId of optRes.installable) {
-      if (!orderedDeps.includes(optId)) {
-        orderedDeps.push(optId)
-      }
+  // Official 2.1.333 (#279): resolve ALL optional dependencies (including
+  // transitive optional dependencies on required deps) independently and filter
+  // out policy-blocked plugins (matching pluginInstallationHelpers.ts).
+  const optRes = await resolveOptionalDependencies(
+    [opts.pluginId, ...orderedDeps],
+    lookup,
+    new Set([opts.pluginId, ...orderedDeps]),
+  )
+  for (const optId of optRes.installable) {
+    if (!orderedDeps.includes(optId) && !isPluginBlockedByPolicy(optId)) {
+      orderedDeps.push(optId)
     }
   }
 

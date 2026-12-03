@@ -27,6 +27,7 @@ import {
   forgetAllPluginRegisteredTools,
   forgetPluginRegisteredTools,
 } from '../pluginToolRegistry.js'
+import { createHash } from 'crypto'
 import { existsSync, readFileSync, realpathSync } from 'fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path'
 import { fileURLToPath, pathToFileURL } from 'url'
@@ -67,6 +68,7 @@ import {
 } from './hookChain.js'
 import { handleHostOp } from './hostOp.js'
 import { notifyPanesListeners } from './panes.js'
+import { resolveAllPaneCloseWaiters } from './runtimeWave334.js'
 import {
   claudeCodeModule,
   createClaudeCodeExports,
@@ -235,6 +237,7 @@ export function setLoadedFunctionHooksModules(
   fhState().pluginInputSeatStore.setState(() => new Map())
   fhState().pluginSelectSeatStore.setState(() => new Map())
   fhState().pluginFieldSeatGenerationStore.setState(() => new Map())
+  resolveAllPaneCloseWaiters()
   notifyPanesListeners()
   resetClientFaultRuns()
   resetClientMessageQueue()
@@ -274,6 +277,10 @@ function replaceLoadedFunctionHooksModules(
       }),
       ...(mod.pluginStorageId !== undefined && {
         pluginStorageId: mod.pluginStorageId,
+      }),
+      ...(mod.isOfficial !== undefined && { isOfficial: mod.isOfficial }),
+      ...(mod.pluginVersion !== undefined && {
+        pluginVersion: mod.pluginVersion,
       }),
       ...(mod.link !== undefined && { link: mod.link }),
       ...(mod.tier !== undefined && { tier: mod.tier }),
@@ -1845,6 +1852,7 @@ export async function loadFunctionHooksModules(
       }
       loadedAnyWorkerPlugin = true
       const registered = Array.isArray(reply.registered) ? reply.registered : []
+      const computedPluginVersion = computePluginVersion(plugin)
       for (const mod of registered.filter(isWorkerModule)) {
         loaded.push({
           name: mod.name,
@@ -1864,6 +1872,9 @@ export async function loadFunctionHooksModules(
           }),
           ...(plugin.source !== undefined && {
             pluginStorageId: plugin.source,
+          }),
+          ...(computedPluginVersion !== undefined && {
+            pluginVersion: computedPluginVersion,
           }),
           ...(plugin.link !== undefined && { link: plugin.link }),
           ...(plugin.tier !== undefined && { tier: plugin.tier }),
@@ -2633,6 +2644,7 @@ export async function loadRegisterNamespace(
       if (
         file.endsWith('.ts') ||
         file.endsWith('.tsx') ||
+        file.endsWith('.jsx') ||
         file.endsWith('.mts')
       ) {
         source = transpilePluginSourceFast(source, file)
@@ -3290,6 +3302,7 @@ async function recordRegisterPatterns(
           registerFilePath,
         )
       : []
+  const computedPluginVersion = computePluginVersion(plugin, source)
   return {
     name: plugin.name,
     root: plugin.path,
@@ -3297,11 +3310,55 @@ async function recordRegisterPatterns(
     hooks,
     ...(surfaceModules.length > 0 && { surfaceModules }),
     ...(plugin.source !== undefined && { pluginStorageId: plugin.source }),
+    ...(computedPluginVersion !== undefined && {
+      pluginVersion: computedPluginVersion,
+    }),
     ...(plugin.link !== undefined && { link: plugin.link }),
     ...(plugin.tier !== undefined && { tier: plugin.tier }),
     ...(plugin.tier === 'prepend' && { isManaged: true }),
     ...(nativeModule !== undefined && { native: true }),
   }
+}
+
+function computePluginVersion(
+  plugin: FunctionHookPlugin,
+  source?: string,
+): string | undefined {
+  let manifestVersion: string | undefined
+  if (plugin.path && plugin.path !== BUILTIN_MARKETPLACE_NAME) {
+    try {
+      const manifestRaw = readFileSync(
+        join(plugin.path, '.claude-plugin', 'plugin.json'),
+        'utf8',
+      )
+      const parsed = JSON.parse(manifestRaw) as { version?: unknown }
+      if (typeof parsed.version === 'string' && parsed.version !== '') {
+        manifestVersion = parsed.version
+      }
+    } catch {
+      // manifest optional
+    }
+  }
+  let effectiveSource = source
+  if (
+    effectiveSource === undefined &&
+    plugin.path &&
+    plugin.path !== BUILTIN_MARKETPLACE_NAME
+  ) {
+    try {
+      effectiveSource = readFileSync(join(plugin.path, REGISTER_FILE), 'utf8')
+    } catch {
+      effectiveSource = undefined
+    }
+  }
+  const sourceDigest =
+    effectiveSource && effectiveSource !== ''
+      ? createHash('sha256').update(effectiveSource).digest('hex').slice(0, 12)
+      : undefined
+  if (manifestVersion && sourceDigest) {
+    return `${manifestVersion}:${sourceDigest}`
+  }
+  return manifestVersion ?? sourceDigest
 }
 
 runtimeBridge.unloadModule = unloadModule

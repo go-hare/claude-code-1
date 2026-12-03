@@ -9,6 +9,7 @@
 import { HOOK_EVENTS } from 'src/entrypoints/sdk/coreTypes.js'
 
 import { logForDebugging } from '../debug.js'
+import { isEnvTruthy } from '../envUtils.js'
 import { getPendingStdoutBytes } from '../process.js'
 import { getBootstrapSessionHost } from '../sessionHost.js'
 
@@ -65,6 +66,7 @@ type HostHookEventState = {
   pendingEvents: HookExecutionEvent[]
   eventHandler: HookEventHandler | null
   allHookEventsEnabled: boolean
+  stopStartAndEndEnabled: boolean
 }
 
 const hookEventStateByHost = new WeakMap<object, HostHookEventState>()
@@ -77,6 +79,7 @@ function getHostHookEventState(): HostHookEventState {
       pendingEvents: [],
       eventHandler: null,
       allHookEventsEnabled: false,
+      stopStartAndEndEnabled: false,
     }
     hookEventStateByHost.set(host, state)
   }
@@ -130,12 +133,31 @@ function shouldEmit(hookEvent: string): boolean {
   return shouldEmitForState(getHostHookEventState(), hookEvent)
 }
 
+function shouldEmitStartAndEndForState(
+  state: HostHookEventState,
+  hookEvent: string,
+): boolean {
+  if (shouldEmitForState(state, hookEvent)) return true
+  if (
+    hookEvent === 'Stop' &&
+    (state.stopStartAndEndEnabled ||
+      isEnvTruthy(process.env.CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS))
+  ) {
+    return true
+  }
+  return false
+}
+
+function shouldEmitStartAndEnd(hookEvent: string): boolean {
+  return shouldEmitStartAndEndForState(getHostHookEventState(), hookEvent)
+}
+
 export function emitHookStarted(
   hookId: string,
   hookName: string,
   hookEvent: string,
 ): void {
-  if (!shouldEmit(hookEvent)) return
+  if (!shouldEmitStartAndEnd(hookEvent)) return
 
   emit({
     type: 'started',
@@ -235,7 +257,7 @@ export function emitHookResponse(data: {
     )
   }
 
-  if (!shouldEmit(data.hookEvent)) return
+  if (!shouldEmitStartAndEnd(data.hookEvent)) return
 
   emit({
     type: 'response',
@@ -252,9 +274,23 @@ export function setAllHookEventsEnabled(enabled: boolean): void {
   getHostHookEventState().allHookEventsEnabled = enabled
 }
 
+/**
+ * Official 2.1.334 (`chunk-gd6s5pqh.js @1030057` `X6l`): latch emission of
+ * `Stop` hook `hook_started` / `hook_response` events when
+ * `CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS` is truthy and clear the env var so
+ * child processes do not inherit it.
+ */
+export function enableStopHookEventsFromEnv(): void {
+  if (isEnvTruthy(process.env.CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS)) {
+    getHostHookEventState().stopStartAndEndEnabled = true
+  }
+  delete process.env.CLAUDE_CODE_EMIT_STOP_HOOK_EVENTS
+}
+
 export function clearHookEventState(): void {
   const state = getHostHookEventState()
   state.eventHandler = null
   state.pendingEvents.length = 0
   state.allHookEventsEnabled = false
+  state.stopStartAndEndEnabled = false
 }

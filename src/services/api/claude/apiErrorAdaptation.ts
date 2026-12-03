@@ -41,6 +41,9 @@ import {
 import {
   classifyThinkingDisplayRetry,
   setPendingThinkingStripped,
+  stripAllThinkingBlocks,
+  takePendingThinkingStripped,
+  thinkingStrippedAttachment,
 } from 'src/utils/thinking.js'
 import {
   markRelayThinkingStripRecorded,
@@ -349,15 +352,32 @@ export function createApiErrorAdapter(deps: {
     options.model,
     options.querySource,
   )
-  let replayedThinkingSnapshot: NormalizedApiMessage[] | undefined
+  let replayedThinkingSnapshot:
+    | {
+        messagesForAPI: NormalizedApiMessage[]
+        pendingThinkingStripped: ReturnType<typeof takePendingThinkingStripped>
+      }
+    | undefined
   let replayedThinkingStrippedRef: NormalizedApiMessage[] | undefined
   const restoreReplayedThinkingIfUnchanged = (): void => {
-    if (
+    const unchanged =
       replayedThinkingSnapshot !== undefined &&
       state.messagesForAPI === replayedThinkingStrippedRef
-    ) {
-      state.messagesForAPI = replayedThinkingSnapshot
+    if (unchanged && replayedThinkingSnapshot !== undefined) {
+      state.messagesForAPI = replayedThinkingSnapshot.messagesForAPI
+      // Clear the 'all' strip attachment stashed by the probe and restore any
+      // prior pending attachment (matching official 2.1.334 `i8t`).
+      takePendingThinkingStripped()
+      if (replayedThinkingSnapshot.pendingThinkingStripped !== undefined) {
+        setPendingThinkingStripped(
+          replayedThinkingSnapshot.pendingThinkingStripped,
+        )
+      }
     }
+    logForDebugging(
+      `[thinking] the request sent without its earlier thinking was refused too, or another recovery took over. ${unchanged ? 'That thinking is back in the request, and no strip is recorded.' : 'The messages were rewritten meanwhile, so the thinking stays out.'}`,
+      { level: 'warn' },
+    )
     replayedThinkingSnapshot = undefined
     replayedThinkingStrippedRef = undefined
   }
@@ -654,57 +674,59 @@ export function createApiErrorAdapter(deps: {
     // turns keep them replaced without stripping other images.
     if (error instanceof APIError && error.status === 400) {
       const imgDimDetails = parseImageDimensionsTooLargeError(error)
-      const stripCount = state.replacedImagesStripCount ?? 0
-      if (imgDimDetails && stripCount < IMAGE_DIMENSIONS_TOO_LARGE_MAX_STRIPS) {
-        const wireMessages =
-          state.lastSentWireMessages ??
-          state.messagesForAPI.map(m =>
-            'message' in m && m.message && typeof m.message === 'object'
-              ? m.message
-              : m,
+      if (imgDimDetails) {
+        const stripCount = state.replacedImagesStripCount ?? 0
+        if (stripCount < IMAGE_DIMENSIONS_TOO_LARGE_MAX_STRIPS) {
+          const wireMessages =
+            state.lastSentWireMessages ??
+            state.messagesForAPI.map(m =>
+              'message' in m && m.message && typeof m.message === 'object'
+                ? m.message
+                : m,
+            )
+          const replaced = replaceListedImagesInMessages(
+            state.messagesForAPI,
+            wireMessages,
+            imgDimDetails,
+            state.pendingReplacedImages?.replacedImages.placeholder,
           )
-        const replaced = replaceListedImagesInMessages(
-          state.messagesForAPI,
-          wireMessages,
-          imgDimDetails,
-          state.pendingReplacedImages?.replacedImages.placeholder,
-        )
-        if (replaced) {
-          const nextCount = stripCount + 1
-          state.replacedImagesStripCount = nextCount
-          state.messagesForAPI = replaced.messages
-          if (state.midConvFallback) {
-            const prevFallback = state.midConvFallback
-            state.midConvFallback = () =>
-              replaceListedImagesInMessages(
-                prevFallback(),
-                wireMessages,
-                imgDimDetails,
-                replaced.replacedImages.placeholder,
-              )?.messages ?? prevFallback()
+          if (replaced) {
+            const nextCount = stripCount + 1
+            state.replacedImagesStripCount = nextCount
+            state.messagesForAPI = replaced.messages
+            if (state.midConvFallback) {
+              const prevFallback = state.midConvFallback
+              state.midConvFallback = () =>
+                replaceListedImagesInMessages(
+                  prevFallback(),
+                  wireMessages,
+                  imgDimDetails,
+                  replaced.replacedImages.placeholder,
+                )?.messages ?? prevFallback()
+            }
+            const mergedSources = Array.from(
+              new Set([
+                ...(state.pendingReplacedImages?.replacedImages.sources ?? []),
+                ...replaced.replacedImages.sources,
+              ]),
+            )
+            state.pendingReplacedImages = {
+              reason: error.message,
+              replacedImages: {
+                placeholder: replaced.replacedImages.placeholder,
+                sources: mergedSources,
+              },
+            }
+            logForDebugging(
+              `[media-strip] Selectively replaced ${replaced.replacedImages.sources.length} oversized image(s) (>${imgDimDetails.max_side_length_pixels}px) and retrying`,
+              { level: 'warn' },
+            )
+            logEvent('tengu_media_block_strip_retry', {
+              kind: 'image' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+              targeted: 1,
+            })
+            return `retry:media-strip-too-large:${nextCount}`
           }
-          const mergedSources = Array.from(
-            new Set([
-              ...(state.pendingReplacedImages?.replacedImages.sources ?? []),
-              ...replaced.replacedImages.sources,
-            ]),
-          )
-          state.pendingReplacedImages = {
-            reason: error.message,
-            replacedImages: {
-              placeholder: replaced.replacedImages.placeholder,
-              sources: mergedSources,
-            },
-          }
-          logForDebugging(
-            `[media-strip] Selectively replaced ${replaced.replacedImages.sources.length} oversized image(s) (>${imgDimDetails.max_side_length_pixels}px) and retrying`,
-            { level: 'warn' },
-          )
-          logEvent('tengu_media_block_strip_retry', {
-            kind: 'image' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-            targeted: 1,
-          })
-          return `retry:media-strip-too-large:${nextCount}`
         }
         return undefined
       }
@@ -772,6 +794,22 @@ export function createApiErrorAdapter(deps: {
                 effectiveNestedIdx
               ],
             )
+          } else if (
+            targetBlock &&
+            typeof targetBlock === 'object' &&
+            (targetBlock as { type?: unknown }).type === 'tool_result' &&
+            Array.isArray((targetBlock as { content?: unknown[] }).content)
+          ) {
+            for (const item of (targetBlock as { content: unknown[] })
+              .content) {
+              if (
+                item &&
+                typeof item === 'object' &&
+                (item as { type?: unknown }).type === mediaLoc.kind
+              ) {
+                recordRejectedMediaBlock(item)
+              }
+            }
           } else {
             recordRejectedMediaBlock(targetBlock)
           }
@@ -970,31 +1008,20 @@ export function createApiErrorAdapter(deps: {
         return 'retry:replayed-thinking-probe-repeat'
       }
       if (step === 'strip') {
-        replayedThinkingSnapshot = state.messagesForAPI
-        const stripped = state.messagesForAPI.map(m => {
-          if (
-            m.type === 'assistant' &&
-            m.message &&
-            Array.isArray(m.message.content)
-          ) {
-            const nextContent = m.message.content.filter(
-              block =>
-                block.type !== 'thinking' && block.type !== 'redacted_thinking',
-            )
-            if (nextContent.length !== m.message.content.length) {
-              return {
-                ...m,
-                message: {
-                  ...m.message,
-                  content: nextContent,
-                },
-              }
-            }
-          }
-          return m
-        })
-        state.messagesForAPI = stripped
-        replayedThinkingStrippedRef = stripped
+        const stripped = stripAllThinkingBlocks(
+          state.messagesForAPI as Message[],
+        )
+        if (stripped === state.messagesForAPI) {
+          return undefined
+        }
+        const prevPendingThinkingStripped = takePendingThinkingStripped()
+        replayedThinkingSnapshot = {
+          messagesForAPI: state.messagesForAPI,
+          pendingThinkingStripped: prevPendingThinkingStripped,
+        }
+        state.messagesForAPI = stripped as NormalizedApiMessage[]
+        replayedThinkingStrippedRef = state.messagesForAPI
+        setPendingThinkingStripped(thinkingStrippedAttachment('all'))
         logForDebugging(
           '[thinking] unexplained HTTP 400 or 422 on a request that sent earlier thinking back; stripping all thinking blocks and retrying.',
           { level: 'warn' },

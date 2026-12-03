@@ -603,7 +603,7 @@ export function notifySessionStateChanged(
     enqueueSdkEvent({
       type: 'system',
       subtype: 'session_state_changed',
-      state,
+      state: hostState.currentState,
     })
   }
 }

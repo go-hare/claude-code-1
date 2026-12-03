@@ -52,6 +52,7 @@ import {
   formatPeerInboundExpiredNotice,
 } from '../../../utils/peerInboundHoldUi.js'
 import {
+  callMCPToolWithUrlElicitationRetry,
   formatMcpServerNeverAnsweredError,
   MCP_ANSWER_STREAM_ENDED_CODE,
   MCP_ANSWER_STREAM_ENDED_GRACE_MS,
@@ -65,8 +66,13 @@ import {
   BoundedReadBuffer,
   paceStdioStdout,
   StdoutOverflowError,
-  wrapFetchForPostEventStreamEnd,
 } from '../client/connectTransports.js'
+import {
+  fetchCommandsForClient,
+  fetchResourcesForClient,
+  fetchToolsForClient,
+  getServerCacheKey,
+} from '../client.js'
 import { createMcpTransportErrorState } from '../transportErrorState.js'
 import {
   SSE_RECONNECT_MIN_INTERVAL_MS,
@@ -369,39 +375,21 @@ describe('Wave 4A (2.1.332–2.1.334): MCP Transports, Reconnect, Forms, WSL & U
     expect(msg).toContain(MCP_UNKNOWN_OUTCOME_SUFFIX)
   })
 
-  test('#201: POST text/event-stream EOF notifies only owning call watchdog', async () => {
+  test('#201: native onRequestStreamEnd passthrough notifies only owning watchdog, preserves resumable SSE, and strips callMark', async () => {
     const endedIds: Array<string | number> = []
-    const transportBuildState: {
-      onPostEventStreamEnd?: (reqId: string | number) => void
-    } = {}
-    const fakeFetch: Parameters<typeof wrapFetchForPostEventStreamEnd>[0] =
-      async () =>
-        new Response(
-          new ReadableStream({
-            start(controller) {
-              controller.enqueue(new TextEncoder().encode(': keepalive\n\n'))
-              controller.close()
-            },
-          }),
-          { status: 200, headers: { 'content-type': 'text/event-stream' } },
-        )
-    const wrappedFetch = wrapFetchForPostEventStreamEnd(
-      fakeFetch,
-      transportBuildState,
-    )
-
+    const callerEndEvents: string[] = []
     const errorState = createMcpTransportErrorState()
     const sentMessages: unknown[] = []
+    const capturedCallbacks: Array<(() => void) | undefined> = []
     const fakeTransport = {
       start: async () => {},
       close: async () => {},
-      send: async (msg: unknown) => {
+      send: async (
+        msg: unknown,
+        opts?: { onRequestStreamEnd?: () => void },
+      ) => {
         sentMessages.push(msg)
-        const res = await wrappedFetch('https://mcp.example.test/mcp', {
-          method: 'POST',
-          body: JSON.stringify(msg),
-        })
-        await res.text()
+        capturedCallbacks.push(opts?.onRequestStreamEnd)
       },
       onmessage: undefined as ((msg: unknown) => void) | undefined,
     }
@@ -410,48 +398,75 @@ describe('Wave 4A (2.1.332–2.1.334): MCP Transports, Reconnect, Forms, WSL & U
         typeof bindHttpToolCallWatchdogTransport
       >[0],
       errorState,
-      transportBuildState,
     )
 
     const wdAEvents: string[] = []
     const wdBEvents: string[] = []
-    errorState.activeCallWatchdogs.add({
+    const wdA = {
       armedAt: 0,
       toolUseId: 'tu_a',
-      requestSent: id => wdAEvents.push(`sent:${id}`),
-      requestTaken: id => wdAEvents.push(`taken:${id}`),
-      answerStreamEnded: id => {
+      requestSent: (id: string | number) => wdAEvents.push(`sent:${id}`),
+      requestTaken: (id: string | number) => wdAEvents.push(`taken:${id}`),
+      requestAnswered: (id: string | number) =>
+        wdAEvents.push(`answered:${id}`),
+      answerStreamEnded: (id: string | number) => {
         endedIds.push(id)
         wdAEvents.push(`ended:${id}`)
       },
-    })
-    errorState.activeCallWatchdogs.add({
+    }
+    const wdB = {
       armedAt: 0,
       mark: 'mark_b',
-      requestSent: id => wdBEvents.push(`sent:${id}`),
-      requestTaken: id => wdBEvents.push(`taken:${id}`),
-      answerStreamEnded: id => {
+      requestSent: (id: string | number) => wdBEvents.push(`sent:${id}`),
+      requestTaken: (id: string | number) => wdBEvents.push(`taken:${id}`),
+      requestAnswered: (id: string | number) =>
+        wdBEvents.push(`answered:${id}`),
+      answerStreamEnded: (id: string | number) => {
         endedIds.push(id)
         wdBEvents.push(`ended:${id}`)
       },
-    })
+    }
+    errorState.activeCallWatchdogs.add(wdA)
+    errorState.activeCallWatchdogs.add(wdB)
 
-    await fakeTransport.send({
-      jsonrpc: '2.0',
-      id: 42,
-      method: 'tools/call',
-      params: { name: 'a', _meta: { 'claudecode/toolUseId': 'tu_a' } },
-    })
-    await fakeTransport.send({
-      jsonrpc: '2.0',
-      id: 99,
-      method: 'tools/call',
-      params: { name: 'b', _meta: { 'claudecode/callMark': 'mark_b' } },
-    })
+    // Call A: resumable SSE stream with priming event — transport schedules
+    // reconnection and does NOT invoke onRequestStreamEnd before answer arrives.
+    await fakeTransport.send(
+      {
+        jsonrpc: '2.0',
+        id: 42,
+        method: 'tools/call',
+        params: { name: 'a', _meta: { 'claudecode/toolUseId': 'tu_a' } },
+      },
+      { onRequestStreamEnd: () => callerEndEvents.push('caller_a') },
+    )
+    // Call B: non-resumable stream ends without answer — SDK calls onRequestStreamEnd.
+    await fakeTransport.send(
+      {
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'tools/call',
+        params: { name: 'b', _meta: { 'claudecode/callMark': 'mark_b' } },
+      },
+      { onRequestStreamEnd: () => callerEndEvents.push('caller_b') },
+    )
 
-    expect(wdAEvents).toEqual(['sent:42', 'ended:42', 'taken:42'])
-    expect(wdBEvents).toEqual(['sent:99', 'ended:99', 'taken:99'])
-    expect(endedIds).toEqual([42, 99])
+    // Neither call aborted prematurely before SDK invokes onRequestStreamEnd
+    expect(endedIds).toEqual([])
+    expect(typeof capturedCallbacks[0]).toBe('function')
+    expect(typeof capturedCallbacks[1]).toBe('function')
+
+    // Simulate SDK firing onRequestStreamEnd ONLY for call B
+    capturedCallbacks[1]!()
+    expect(callerEndEvents).toEqual(['caller_b'])
+    expect(endedIds).toEqual([99])
+    expect(wdAEvents).toEqual(['sent:42', 'taken:42'])
+    expect(wdBEvents).toEqual(['sent:99', 'taken:99', 'ended:99'])
+
+    // Simulate answer arriving for call A via transport.onmessage
+    fakeTransport.onmessage?.({ jsonrpc: '2.0', id: 42, result: {} })
+    expect(wdAEvents).toEqual(['sent:42', 'taken:42', 'answered:42'])
+
     // Internal callMark must be stripped from the outbound wire message
     expect(
       (
@@ -460,6 +475,156 @@ describe('Wave 4A (2.1.332–2.1.334): MCP Transports, Reconnect, Forms, WSL & U
         }
       ).params?._meta,
     ).toEqual({})
+  })
+
+  test('#201: non-HTTP MCP tool calls never inject claudecode/callMark while HTTP calls without toolUseId do', async () => {
+    const stdioCalls: Array<{ _meta?: Record<string, unknown> }> = []
+    const httpCalls: Array<{ _meta?: Record<string, unknown> }> = []
+
+    const stdioClient = {
+      type: 'connected' as const,
+      name: 'stdio-srv',
+      capabilities: { tools: {} },
+      config: {
+        type: 'stdio' as const,
+        command: 'echo',
+        scope: 'local' as const,
+      },
+      cleanup: async () => {},
+      client: {
+        callTool: async (params: { _meta?: Record<string, unknown> }) => {
+          stdioCalls.push(params)
+          return { content: [{ type: 'text', text: 'ok' }] }
+        },
+      },
+    }
+    const httpClient = {
+      type: 'connected' as const,
+      name: 'http-srv',
+      capabilities: { tools: {} },
+      config: {
+        type: 'http' as const,
+        url: 'https://mcp.example.test/mcp',
+        scope: 'local' as const,
+      },
+      cleanup: async () => {},
+      client: {
+        callTool: async (params: { _meta?: Record<string, unknown> }) => {
+          httpCalls.push(params)
+          return { content: [{ type: 'text', text: 'ok' }] }
+        },
+      },
+    }
+
+    const controller = new AbortController()
+    await callMCPToolWithUrlElicitationRetry({
+      client: stdioClient as never,
+      clientConnection: stdioClient as never,
+      tool: 'ping',
+      args: {},
+      signal: controller.signal,
+      setAppState: () => {},
+    })
+    await callMCPToolWithUrlElicitationRetry({
+      client: httpClient as never,
+      clientConnection: httpClient as never,
+      tool: 'ping',
+      args: {},
+      signal: controller.signal,
+      setAppState: () => {},
+    })
+
+    expect(stdioCalls).toHaveLength(1)
+    expect(stdioCalls[0]?._meta).toBeUndefined()
+    expect(httpCalls).toHaveLength(1)
+    expect(typeof httpCalls[0]?._meta?.['claudecode/callMark']).toBe('string')
+  })
+
+  test('#211: fetchToolsForClient evicts cache by getServerCacheKey(name, config) on failure without touching same-name sibling', async () => {
+    let shouldFailA = true
+    let callsA = 0
+    const cfgA = {
+      type: 'http' as const,
+      url: 'https://a.example.test/mcp',
+      scope: 'local' as const,
+    }
+    const cfgB = {
+      type: 'http' as const,
+      url: 'https://b.example.test/mcp',
+      scope: 'local' as const,
+    }
+    const keyA = getServerCacheKey('shared-srv', cfgA)
+    const keyB = getServerCacheKey('shared-srv', cfgB)
+    expect(keyA).not.toBe(keyB)
+
+    const clientA = {
+      type: 'connected' as const,
+      name: 'shared-srv',
+      capabilities: { tools: {} },
+      config: cfgA,
+      cleanup: async () => {},
+      client: {
+        request: async () => {
+          callsA++
+          if (shouldFailA) throw new Error('permanent tools/list error')
+          return {
+            tools: [
+              {
+                name: 'tool_after_retry',
+                description: 'ok',
+                inputSchema: { type: 'object', properties: {} },
+              },
+            ],
+          }
+        },
+      },
+    }
+    const clientB = {
+      type: 'connected' as const,
+      name: 'shared-srv',
+      capabilities: { tools: {} },
+      config: cfgB,
+      cleanup: async () => {},
+      client: {
+        request: async () => ({
+          tools: [
+            {
+              name: 'tool_from_b',
+              description: 'ok',
+              inputSchema: { type: 'object', properties: {} },
+            },
+          ],
+        }),
+      },
+    }
+
+    fetchToolsForClient.cache.delete(keyA)
+    fetchToolsForClient.cache.delete(keyB)
+    fetchResourcesForClient.cache.delete(keyA)
+    fetchCommandsForClient.cache.delete(keyA)
+    try {
+      // Seed sibling B first
+      const toolsB = await fetchToolsForClient(clientB as never)
+      expect(toolsB).toHaveLength(1)
+      expect(fetchToolsForClient.cache.has(keyB)).toBe(true)
+
+      // Client A fails → cache entry under keyA MUST be evicted
+      const failedToolsA = await fetchToolsForClient(clientA as never)
+      expect(failedToolsA).toEqual([])
+      expect(fetchToolsForClient.cache.has(keyA)).toBe(false)
+      // Sibling B under keyB MUST remain cached
+      expect(fetchToolsForClient.cache.has(keyB)).toBe(true)
+
+      // Subsequent fetch for A succeeds instead of returning stale cached empty array
+      const callsBeforeRetry = callsA
+      shouldFailA = false
+      const retriedToolsA = await fetchToolsForClient(clientA as never)
+      expect(retriedToolsA).toHaveLength(1)
+      expect(callsA).toBeGreaterThan(callsBeforeRetry)
+    } finally {
+      fetchToolsForClient.cache.delete(keyA)
+      fetchToolsForClient.cache.delete(keyB)
+    }
   })
 
   test('#55: MCP task IDs up to 1,024 chars accepted and sidecar filenames hashed safely', () => {

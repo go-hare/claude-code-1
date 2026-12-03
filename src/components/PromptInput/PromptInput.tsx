@@ -52,6 +52,7 @@ import { usePromptSessionContext } from './promptInput/usePromptSessionContext.j
 import { usePromptSubmit } from './promptInput/usePromptSubmit.js';
 import { usePromptInputPlaceholder } from './usePromptInputPlaceholder.js';
 import { getPluginPlaceholderSite } from '../markdownCodeBlockSiteRegistry.js';
+import { hasMatchingFunctionHook } from '../../utils/plugins/functionHooksModules.js';
 import { getSessionId } from '../../bootstrap/state.js';
 import { useShowFastIconHint } from './useShowFastIconHint.js';
 import { hideSessionTitleFromTasks, useSwarmBanner } from './useSwarmBanner.js';
@@ -576,8 +577,24 @@ function PromptInput({
     [setShowBashesDialog],
   );
 
-  const [pluginPlaceholder, setPluginPlaceholder] = useState<string | null>(null);
-  const resolvedDefaultPlaceholder = pluginPlaceholder ?? defaultPlaceholder;
+  const hasPlaceholderHook = hasMatchingFunctionHook('ui.render', {
+    surface: 'terminal',
+    component: 'Placeholder',
+  });
+  const [pluginPlaceholder, setPluginPlaceholder] = useState<{
+    active: boolean;
+    text: string | null;
+  }>({ active: false, text: null });
+  const handlePluginPlaceholder = useCallback((text: string | null) => {
+    setPluginPlaceholder({ active: true, text });
+  }, []);
+  useEffect(() => {
+    if (!hasPlaceholderHook) {
+      setPluginPlaceholder(prev => (prev.active ? { active: false, text: null } : prev));
+    }
+  }, [hasPlaceholderHook]);
+  const resolvedDefaultPlaceholder =
+    hasPlaceholderHook && pluginPlaceholder.active ? (pluginPlaceholder.text ?? undefined) : defaultPlaceholder;
   const placeholder =
     typeahead.showPromptSuggestion && promptSuggestion ? promptSuggestion : resolvedDefaultPlaceholder;
   const isInputWrapped = useMemo(() => input.includes('\n'), [input]);
@@ -807,16 +824,18 @@ function PromptInput({
       marginTop={(feature('KAIROS') || feature('KAIROS_BRIEF')) && session.briefOwnsGap ? 0 : 1}
       onPaste={footerItemSelected ? handleFooterPaste : undefined}
     >
-      {(() => {
-        const PlaceholderSite = getPluginPlaceholderSite();
-        return PlaceholderSite ? (
-          <PlaceholderSite
-            sessionId={getSessionId()}
-            defaultText={defaultPlaceholder ?? null}
-            onPlaceholder={setPluginPlaceholder}
-          />
-        ) : null;
-      })()}
+      {hasPlaceholderHook
+        ? (() => {
+            const PlaceholderSite = getPluginPlaceholderSite();
+            return PlaceholderSite ? (
+              <PlaceholderSite
+                sessionId={getSessionId()}
+                defaultText={defaultPlaceholder ?? null}
+                onPlaceholder={handlePluginPlaceholder}
+              />
+            ) : null;
+          })()
+        : null}
       {!isFullscreenEnvEnabled() && (
         <PromptInputQueuedCommands abortController={abortController} mcpClients={mcpClients} />
       )}

@@ -760,10 +760,12 @@ export class LinuxSandboxPidTracker {
   constructor(params: {
     pid?: number
     startTime?: string
+    alreadyEnded?: boolean
     ended?: Promise<void>
     kill?: () => Promise<void>
     ops?: LinuxSandboxProcOps
   }) {
+    this.endedFlag = Boolean(params.alreadyEnded)
     this.ops = params.ops ?? {
       statSync(pid: number): string | undefined {
         try {

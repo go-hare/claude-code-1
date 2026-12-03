@@ -445,7 +445,10 @@ async function callMCPTool({
     typeof meta?.['claudecode/toolUseId'] === 'string'
       ? meta['claudecode/toolUseId']
       : undefined
-  const callMark = toolUseId === undefined ? randomUUID() : undefined
+  const isHttpTransport =
+    config.type === 'http' || config.type === 'claudeai-proxy'
+  const callMark =
+    isHttpTransport && toolUseId === undefined ? randomUUID() : undefined
   const callWatchdog: McpCallWatchdog = {
     armedAt: 0,
     openQuestions: 0,

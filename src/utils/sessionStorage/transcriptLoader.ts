@@ -45,6 +45,7 @@ import {
   sanitizePathRaw,
 } from '../sessionStoragePortable.js'
 import { jsonParse } from '../slowOperations.js'
+import type { TranscriptPersistedStateEntry } from '../plugins/functionHooks/runtimeWave334.js'
 import type { ContentReplacementRecord } from '../toolResultStorage.js'
 import { validateUuid } from '../uuid.js'
 import type { UUID } from 'crypto'
@@ -139,6 +140,8 @@ export async function loadTranscriptFromFile(
       bridgeOwnerAccountUuids,
       bridgeOwnerOrganizationUuids,
       historySuppressed,
+      pluginTranscriptStates,
+      latestPluginTranscriptState,
       readTruncated,
     } = await loadTranscriptFile(filePath)
 
@@ -233,6 +236,14 @@ export async function loadTranscriptFromFile(
         : {}),
       ...(historySuppressed.has(sessionId)
         ? { sessionHistorySuppressed: true }
+        : {}),
+      ...((pluginTranscriptStates.get(sessionId) ??
+        latestPluginTranscriptState) !== undefined
+        ? {
+            pluginTranscriptState:
+              pluginTranscriptStates.get(sessionId) ??
+              latestPluginTranscriptState,
+          }
         : {}),
     }
     // densable 2.1.223 #8 — prefer last relocated stamp for projectPath
@@ -336,6 +347,8 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       bridgeOwnerAccountUuids,
       bridgeOwnerOrganizationUuids,
       historySuppressed,
+      pluginTranscriptStates,
+      latestPluginTranscriptState,
     } = await loadTranscriptFile(sessionFile)
 
     // Official 2.1.334 (#460 `Wut` in `chunk-gd6s5pqh.js`): when a transcript
@@ -375,8 +388,12 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
       const restoredBridgeOwnerAccountUuid = bridgeOwnerAccountUuids.get(sid)
       const restoredBridgeOwnerOrganizationUuid =
         bridgeOwnerOrganizationUuids.get(sid)
+      const restoredPluginTranscriptState =
+        pluginTranscriptStates.get(sid) ?? latestPluginTranscriptState
 
-      return {
+      const hydratedEmpty: LogOption & {
+        pluginTranscriptState?: TranscriptPersistedStateEntry[]
+      } = {
         ...log,
         ...(fallbackGoal ? { goal: fallbackGoal } : {}),
         ...(relocated
@@ -443,7 +460,11 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
               bridgeOwnerOrganizationUuid: restoredBridgeOwnerOrganizationUuid,
             }
           : {}),
+        ...(restoredPluginTranscriptState !== undefined
+          ? { pluginTranscriptState: restoredPluginTranscriptState }
+          : {}),
       }
+      return hydratedEmpty
     }
 
     if (messages.size === 0) {
@@ -466,7 +487,12 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
     // Leaf's sessionId — forked sessions copy chain[0] from the source, but
     // metadata entries (custom-title etc.) are keyed by the current session.
     const sessionId = mostRecentLeaf.sessionId as UUID | undefined
-    return {
+    const restoredPluginTranscriptState =
+      (sessionId ? pluginTranscriptStates.get(sessionId) : undefined) ??
+      latestPluginTranscriptState
+    const hydratedFull: LogOption & {
+      pluginTranscriptState?: TranscriptPersistedStateEntry[]
+    } = {
       ...log,
       messages: dropMalformedAttachmentsOnLoad(removeExtraFields(transcript)),
       firstPrompt: extractFirstPrompt(transcript),
@@ -558,7 +584,11 @@ export async function loadFullLog(log: LogOption): Promise<LogOption> {
         : log.sessionHistorySuppressed
           ? { sessionHistorySuppressed: true }
           : {}),
+      ...(restoredPluginTranscriptState !== undefined
+        ? { pluginTranscriptState: restoredPluginTranscriptState }
+        : {}),
     }
+    return hydratedFull
   } catch {
     // If loading fails, return the original log
     return log
@@ -1379,6 +1409,9 @@ export async function loadTranscriptFile(
   historySuppressed: Set<UUID>
   /** densable costStates — last-wins `type:"cost-state"` per sessionId. */
   costStates: Map<UUID, CostStateEntry>
+  /** Official 2.1.333 (#165): last-wins `type:"plugin-transcript-state"` per sessionId. */
+  pluginTranscriptStates: Map<UUID, TranscriptPersistedStateEntry[]>
+  latestPluginTranscriptState: TranscriptPersistedStateEntry[] | undefined
   /** Official 2.1.328 (#370/#479): true when transcript read ended short or damaged. */
   readTruncated?: boolean
 }> {
@@ -1409,6 +1442,11 @@ export async function loadTranscriptFile(
   const bridgeOwnerOrganizationUuids = new Map<UUID, string>()
   const historySuppressed = new Set<UUID>()
   const costStates = new Map<UUID, CostStateEntry>()
+  const pluginTranscriptStates = new Map<
+    UUID,
+    TranscriptPersistedStateEntry[]
+  >()
+  let latestPluginTranscriptState: TranscriptPersistedStateEntry[] | undefined
   const fileHistorySnapshots = new Map<UUID, FileHistorySnapshotMessage>()
   const attributionSnapshots = new Map<UUID, AttributionSnapshotMessage>()
   const contentReplacements = new Map<UUID, ContentReplacementRecord[]>()
@@ -1538,6 +1576,8 @@ export async function loadTranscriptFile(
       bridgeOwnerOrganizationUuids,
       historySuppressed,
       costStates,
+      pluginTranscriptStates,
+      latestPluginTranscriptState,
       readTruncated: false,
     }
   }
@@ -1768,6 +1808,21 @@ export async function loadTranscriptFile(
           historySuppressed.add(entry.sessionId)
         } else if (entry.type === 'cost-state' && entry.sessionId) {
           costStates.set(entry.sessionId as UUID, entry)
+        } else if (
+          (entry as { type?: string }).type === 'plugin-transcript-state'
+        ) {
+          const stateEntry = entry as unknown as {
+            type: 'plugin-transcript-state'
+            sessionId?: UUID
+            entries?: readonly TranscriptPersistedStateEntry[]
+          }
+          if (Array.isArray(stateEntry.entries)) {
+            const copied = stateEntry.entries.map(item => ({ ...item }))
+            latestPluginTranscriptState = copied
+            if (stateEntry.sessionId) {
+              pluginTranscriptStates.set(stateEntry.sessionId, copied)
+            }
+          }
         } else if (entry.type === 'content-replacement') {
           if (entry.agentId) {
             const existing = agentContentReplacements.get(entry.agentId) ?? []
@@ -2018,6 +2073,21 @@ export async function loadTranscriptFile(
           historySuppressed.add(entry.sessionId)
         } else if (entry.type === 'cost-state' && entry.sessionId) {
           costStates.set(entry.sessionId as UUID, entry)
+        } else if (
+          (entry as { type?: string }).type === 'plugin-transcript-state'
+        ) {
+          const stateEntry = entry as unknown as {
+            type: 'plugin-transcript-state'
+            sessionId?: UUID
+            entries?: readonly TranscriptPersistedStateEntry[]
+          }
+          if (Array.isArray(stateEntry.entries)) {
+            const copied = stateEntry.entries.map(item => ({ ...item }))
+            latestPluginTranscriptState = copied
+            if (stateEntry.sessionId) {
+              pluginTranscriptStates.set(stateEntry.sessionId, copied)
+            }
+          }
         }
       }
     }
@@ -2055,6 +2125,8 @@ export async function loadTranscriptFile(
       bridgeOwnerOrganizationUuids.clear()
       historySuppressed.clear()
       costStates.clear()
+      pluginTranscriptStates.clear()
+      latestPluginTranscriptState = undefined
       fileHistorySnapshots.clear()
       attributionSnapshots.clear()
       endedByModelSessions.clear()
@@ -2259,6 +2331,8 @@ export async function loadTranscriptFile(
     bridgeOwnerOrganizationUuids,
     historySuppressed,
     costStates,
+    pluginTranscriptStates,
+    latestPluginTranscriptState,
     readTruncated: readEndedEarly,
   }
 
@@ -2682,6 +2756,8 @@ export async function loadAllLogsFromSessionFile(
     bridgeOwnerAccountUuids,
     bridgeOwnerOrganizationUuids,
     historySuppressed,
+    pluginTranscriptStates,
+    latestPluginTranscriptState,
   } = await loadTranscriptFile(sessionFile, { keepAllLeaves: true })
 
   if (messages.size === 0) return []
@@ -2780,6 +2856,14 @@ export async function loadAllLogsFromSessionFile(
         : {}),
       ...(historySuppressed.has(sessionId)
         ? { sessionHistorySuppressed: true }
+        : {}),
+      ...((pluginTranscriptStates.get(sessionId) ??
+        latestPluginTranscriptState) !== undefined
+        ? {
+            pluginTranscriptState:
+              pluginTranscriptStates.get(sessionId) ??
+              latestPluginTranscriptState,
+          }
         : {}),
     })
   }

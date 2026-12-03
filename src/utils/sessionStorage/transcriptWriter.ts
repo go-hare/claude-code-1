@@ -609,22 +609,40 @@ export async function recordContextCollapseSnapshot(snapshot: {
   })
 }
 
+const lastFlushedPluginTranscriptStateByHost = new WeakMap<
+  object,
+  Map<string, string>
+>()
+
 export async function flushSessionStorage(): Promise<void> {
   // Official 2.1.333 (#165): snapshot any transcript-persisted mod `$.state`
-  // entries into the transcript before flushing when present.
+  // entries into the transcript before flushing, only when the snapshot
+  // actually changed since the last flush for this session.
   try {
     const { snapshotTranscriptPersistedState } = await import(
       '../plugins/functionHooks/runtimeWave334.js'
     )
     const entries = snapshotTranscriptPersistedState()
-    if (entries.length > 0) {
-      await getProject().appendEntry({
-        type: 'plugin-transcript-state',
-        sessionId: getSessionId(),
-        entries,
-      } as unknown as Parameters<
-        ReturnType<typeof getProject>['appendEntry']
-      >[0])
+    const sessionId = getSessionId()
+    const hostState = getHostSessionStorageState()
+    let flushedBySession = lastFlushedPluginTranscriptStateByHost.get(hostState)
+    if (!flushedBySession) {
+      flushedBySession = new Map<string, string>()
+      lastFlushedPluginTranscriptStateByHost.set(hostState, flushedBySession)
+    }
+    const prevSerialized = flushedBySession.get(sessionId)
+    if (entries.length > 0 || prevSerialized !== undefined) {
+      const nextSerialized = jsonStringify(entries)
+      if (nextSerialized !== prevSerialized) {
+        await getProject().appendEntry({
+          type: 'plugin-transcript-state',
+          sessionId,
+          entries,
+        } as unknown as Parameters<
+          ReturnType<typeof getProject>['appendEntry']
+        >[0])
+        flushedBySession.set(sessionId, nextSerialized)
+      }
     }
   } catch {
     // best-effort — never block transcript flush

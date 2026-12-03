@@ -703,18 +703,27 @@ function getPrewarmedSnapshots(): Map<string, PrewarmedSnapshotEntry> {
   return prewarmedSnapshotsSlot.of(getBootstrapSession())
 }
 
+/**
+ * Dispose a Bash edit diff snapshot: mark any Linux inotify watcher failed so
+ * in-flight async re-attachments cannot reopen FDs, close all active watchers,
+ * and remove the temporary private git directory.
+ */
+export async function disposeBashEditDiffSnapshot(
+  snap: BashEditDiffSnapshot | 'unavailable' | null | undefined,
+): Promise<void> {
+  if (!snap || snap === 'unavailable') return
+  if (snap.linuxWatcher) {
+    snap.linuxWatcher.failed = true
+    closeWatchersUnder(snap.linuxWatcher.watchers, snap.linuxWatcher.root)
+  }
+  await rm(snap.gitDirectory, { recursive: true, force: true }).catch(() => {})
+}
+
 function cleanupPrewarmedSnapshotPromise(
   promise: Promise<BashEditDiffSnapshot | 'unavailable' | null>,
 ): void {
   void promise.then(snap => {
-    if (snap && snap !== 'unavailable') {
-      if (snap.linuxWatcher) {
-        closeWatchersUnder(snap.linuxWatcher.watchers, snap.linuxWatcher.root)
-      }
-      void rm(snap.gitDirectory, { recursive: true, force: true }).catch(
-        () => {},
-      )
-    }
+    void disposeBashEditDiffSnapshot(snap)
   })
 }
 
@@ -840,8 +849,7 @@ export async function diffBashEditDiffSnapshot(
     readFileState?: ReadonlyMap<string, RecordedReadFileEntry>
   },
 ): Promise<BashEditDiff> {
-  const { repoRoot, gitDirectory, tree, linuxWatcher, commandStartedAt } =
-    snapshot
+  const { repoRoot, gitDirectory, tree, commandStartedAt } = snapshot
   const env = { GIT_DIR: gitDirectory, GIT_WORK_TREE: repoRoot }
   try {
     const nextTree = await syncPrivateIndexAndWriteTree(repoRoot, env, signal)
@@ -949,10 +957,7 @@ export async function diffBashEditDiffSnapshot(
     logForDebugging(`bashEditDiff: diff failed: ${String(e)}`)
     return { files: [], moreFiles: 0, unavailable: true }
   } finally {
-    if (linuxWatcher) {
-      closeWatchersUnder(linuxWatcher.watchers, linuxWatcher.root)
-    }
-    await rm(gitDirectory, { recursive: true, force: true }).catch(() => {})
+    await disposeBashEditDiffSnapshot(snapshot)
   }
 }
 
@@ -1237,8 +1242,10 @@ export function createSimpleLinuxDirWatcher(
     maxWatches: 30_000,
     onChangedPath,
     attachWatch(dirPath: string): boolean {
+      if (state.failed) return false
       try {
         const w = fsWatch(dirPath, { persistent: false }, (event, filename) => {
+          if (state.failed) return
           const full =
             typeof filename === 'string' && filename.length > 0
               ? join(dirPath, filename)
@@ -1250,6 +1257,10 @@ export function createSimpleLinuxDirWatcher(
             onChangedPath(full)
           }
         })
+        if (state.failed) {
+          w.close()
+          return false
+        }
         w.on('error', () => {
           if (state.watchers.get(dirPath) === w) {
             state.watchers.delete(dirPath)

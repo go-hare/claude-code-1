@@ -28,6 +28,7 @@
  */
 
 import type {
+  AppGrant,
   ComputerExecutor,
   DisplayGeometry,
   FrontmostApp,
@@ -37,7 +38,11 @@ import type {
   ScreenshotResult,
 } from '@ant/computer-use-mcp'
 
-import { API_RESIZE_PARAMS, targetImageSize } from '@ant/computer-use-mcp'
+import {
+  API_RESIZE_PARAMS,
+  getDefaultTierForApp,
+  targetImageSize,
+} from '@ant/computer-use-mcp'
 import { logForDebugging } from '../debug.js'
 import { errorMessage } from '../errors.js'
 import { execFileNoThrow } from '../execFileNoThrow.js'
@@ -97,11 +102,15 @@ export function checkMacOsMenuBarAction(opts: {
   frontmostIsFullTier: boolean
   menuOwnerPid: number | null
   frontmostPid: number | null
+  enforceOwnerCheck?: boolean
 }): void {
   if (!opts.frontmostIsFullTier) {
     throw new Error(
       'Refused: that point is on the menu bar, and no app granted at tier "full" is in front. Clicks below the bar still work, and the user can use the menu bar themselves.',
     )
+  }
+  if (opts.enforceOwnerCheck === false) {
+    return
   }
   if (opts.menuOwnerPid === null) {
     throw new Error(
@@ -113,6 +122,204 @@ export function checkMacOsMenuBarAction(opts: {
       'Refused: that point is on the menu bar, and the bar shows the menus of an app other than the one in front. If that app is granted at tier "full", click one of its windows, take a screenshot, and try again. Otherwise the user can use the menu bar themselves.',
     )
   }
+}
+
+/**
+ * Official 2.1.334 (#96, gold `gn` in chunk-4c974x38.js): check whether the
+ * frontmost application is granted at tier `"full"` in the active session.
+ */
+export function isFrontmostAppFullTier(
+  front:
+    | { bundleId?: string | null; appName?: string | null }
+    | null
+    | undefined,
+  allowedApps?: ReadonlyArray<
+    Pick<AppGrant, 'bundleId' | 'displayName' | 'tier'>
+  >,
+  fallbackAllowedBundleIds?: readonly string[],
+): boolean {
+  const bundleId = front?.bundleId
+  if (!bundleId) return false
+  const lower = bundleId.toLowerCase()
+  if (allowedApps !== undefined) {
+    const grant = allowedApps.find(a => a.bundleId.toLowerCase() === lower)
+    if (!grant) return false
+    const effectiveTier =
+      grant.tier ??
+      getDefaultTierForApp(bundleId, front.appName ?? grant.displayName ?? '')
+    return effectiveTier === 'full'
+  }
+  if (fallbackAllowedBundleIds !== undefined) {
+    if (!fallbackAllowedBundleIds.some(id => id.toLowerCase() === lower)) {
+      return false
+    }
+  }
+  return getDefaultTierForApp(bundleId, front.appName ?? '') === 'full'
+}
+
+type MenuBarProbeWord =
+  | 'icon'
+  | null
+  | { kind: 'title' | 'bar'; pid: number }
+  | undefined
+
+/**
+ * Official 2.1.334 (#96, gold `hn` in chunk-4c974x38.js): parse one token from
+ * the macOS AX menu bar probe output.
+ */
+export function parseMacOsMenuBarProbeWord(word: string): MenuBarProbeWord {
+  if (word === 'icon') return 'icon'
+  if (word === '-') return null
+  const match = /^(title|bar):([1-9]\d*)$/.exec(word)
+  if (!match) return undefined
+  return {
+    kind: match[1] === 'bar' ? 'bar' : 'title',
+    pid: Number(match[2]),
+  }
+}
+
+/**
+ * Official 2.1.334 (#96, gold `Lt` in chunk-4c974x38.js): resolve the owning
+ * PID of the menu bar on the target display from AX probe words across all
+ * displays (target display's two words first, followed by other displays).
+ */
+export function resolveMacOsMenuBarOwnerPid(
+  words: readonly string[],
+  displayCount: number,
+): number | null {
+  if (displayCount <= 0) return null
+  const parsed = words.map(parseMacOsMenuBarProbeWord)
+  if (parsed.length !== 2 * displayCount || parsed.includes(undefined)) {
+    return null
+  }
+  const [first, second, ...others] = parsed
+  for (const candidate of [first, second]) {
+    if (
+      candidate !== null &&
+      typeof candidate === 'object' &&
+      candidate.kind === 'title'
+    ) {
+      return candidate.pid
+    }
+  }
+  const barCandidate = first === 'icon' ? second : first
+  if (
+    barCandidate === null ||
+    typeof barCandidate !== 'object' ||
+    barCandidate.kind !== 'bar'
+  ) {
+    return null
+  }
+  const { pid } = barCandidate
+  return others.some(
+    c =>
+      c !== null &&
+      typeof c === 'object' &&
+      c.kind === 'title' &&
+      c.pid === pid,
+  )
+    ? pid
+    : null
+}
+
+const MENU_BAR_OWNER_JXA = `
+ObjC.import('ApplicationServices');
+ObjC.bindFunction('AXIsProcessTrusted', ['bool', []]);
+ObjC.bindFunction('AXUIElementCreateSystemWide', ['id', []]);
+ObjC.bindFunction('AXUIElementSetMessagingTimeout', ['int', ['id', 'float']]);
+ObjC.bindFunction('AXUIElementCopyElementAtPosition', ['int', ['id', 'float', 'float', 'id*']]);
+ObjC.bindFunction('AXUIElementCopyAttributeValue', ['int', ['id', 'id', 'id*']]);
+ObjC.bindFunction('AXUIElementGetPid', ['int', ['id', 'int*']]);
+function answerAt(screen, x, y) {
+  var element = $(), role = $(), subrole = $(), pid = Ref();
+  if ($.AXUIElementCopyElementAtPosition(screen, parseFloat(x), parseFloat(y), element) !== 0) {
+    return '-';
+  }
+  $.AXUIElementCopyAttributeValue(element, $('AXRole'), role);
+  $.AXUIElementCopyAttributeValue(element, $('AXSubrole'), subrole);
+  if (role.js === 'AXMenuBarItem' && subrole.js === 'AXMenuExtra') {
+    return 'icon';
+  }
+  var kind = role.js === 'AXMenuBarItem' ? 'title' : role.js === 'AXMenuBar' ? 'bar' : '';
+  return kind && $.AXUIElementGetPid(element, pid) === 0 ? kind + ':' + pid[0] : '-';
+}
+function run(argv) {
+  if (!$.AXIsProcessTrusted()) {
+    return '';
+  }
+  var screen = $.AXUIElementCreateSystemWide();
+  $.AXUIElementSetMessagingTimeout(screen, 1);
+  var words = [];
+  for (var i = 0; i + 2 < argv.length; i += 3) {
+    words.push(answerAt(screen, argv[i], argv[i + 2]), answerAt(screen, argv[i + 1], argv[i + 2]));
+  }
+  return words.join(' ');
+}
+`
+
+const MENU_BAR_PROBE_OFFSET = { x: 27, y: 10 }
+
+type DisplayBounds = {
+  width: number
+  height: number
+  originX?: number
+  originY?: number
+}
+
+async function queryMacOsMenuBarOwnerPid(
+  point: { x: number; y: number },
+  displays: readonly DisplayBounds[],
+): Promise<number | null> {
+  const target = displays.find(
+    d =>
+      point.x >= (d.originX ?? 0) &&
+      point.x < (d.originX ?? 0) + d.width &&
+      point.y >= (d.originY ?? 0) &&
+      point.y < (d.originY ?? 0) + d.height,
+  )
+  if (!target) return null
+  const coordsFor = (d: DisplayBounds): string[] => {
+    const ox = d.originX ?? 0
+    const oy = d.originY ?? 0
+    return [
+      String(ox + MENU_BAR_PROBE_OFFSET.x),
+      String(ox + d.width - MENU_BAR_PROBE_OFFSET.x),
+      String(oy + MENU_BAR_PROBE_OFFSET.y),
+    ]
+  }
+  const args = [
+    ...coordsFor(target),
+    ...displays.filter(d => d !== target).flatMap(coordsFor),
+  ]
+  const { stdout, code } = await execFileNoThrow(
+    '/usr/bin/osascript',
+    ['-l', 'JavaScript', '-e', MENU_BAR_OWNER_JXA, '--', ...args],
+    { timeout: 3000, useCwd: false },
+  )
+  if (code !== 0) return null
+  const trimmed = stdout.trim()
+  if (!trimmed) return null
+  return resolveMacOsMenuBarOwnerPid(trimmed.split(' '), displays.length)
+}
+
+const FRONTMOST_PID_JXA = `
+ObjC.import('AppKit');
+function run() {
+  var app = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+  if (!app || app.isNil()) return '';
+  return String(app.processIdentifier);
+}
+`
+
+async function queryMacOsFrontmostPid(): Promise<number | null> {
+  const { stdout, code } = await execFileNoThrow(
+    '/usr/bin/osascript',
+    ['-l', 'JavaScript', '-e', FRONTMOST_PID_JXA],
+    { timeout: 3000, useCwd: false },
+  )
+  if (code !== 0) return null
+  const pid = Number(stdout.trim())
+  return Number.isInteger(pid) && pid > 0 ? pid : null
 }
 
 /**
@@ -452,10 +659,18 @@ export function createCliExecutor(opts: {
   getMouseAnimationEnabled: () => boolean
   getHideBeforeActionEnabled: () => boolean
   getAllowSystemKeyCombos?: () => boolean
+  getAllowedApps?: () => ReadonlyArray<
+    Pick<AppGrant, 'bundleId' | 'displayName' | 'tier'>
+  >
   /** Optional test injection hooks for keyboard/mouse input & run-loop pump. */
   getInput?: () => Input
   swiftOverride?: ReturnType<typeof requireComputerUseSwift>
   runOnMainLoop?: <T>(fn: () => Promise<T>) => Promise<T>
+  queryMenuBarOwnerPid?: (pt: {
+    x: number
+    y: number
+  }) => Promise<number | null>
+  queryFrontmostPid?: () => Promise<number | null>
 }): ComputerExecutor {
   // Non-macOS: delegate entirely to the cross-platform executor.
   // No macOS code paths, no drainRunLoop, no @ant packages.
@@ -503,6 +718,7 @@ export function createCliExecutor(opts: {
 
   let cachedPointOwners: CachedPointOwner[] = []
   let lastMenuBarPoint: { x: number; y: number } | undefined
+  let lastAllowedBundleIds: readonly string[] | undefined
 
   return {
     capabilities: {
@@ -517,6 +733,7 @@ export function createCliExecutor(opts: {
       allowlistBundleIds: string[],
       displayId?: number,
     ): Promise<string[]> {
+      lastAllowedBundleIds = [...allowlistBundleIds]
       if (!getHideBeforeActionEnabled() || cuScreenshotFiltering === 'none') {
         return []
       }
@@ -837,19 +1054,75 @@ export function createCliExecutor(opts: {
           lastMenuBarPoint.x === x &&
           lastMenuBarPoint.y === y
         ) {
+          const menuBarPt = lastMenuBarPoint
+          lastMenuBarPoint = undefined
           const front = input.getFrontmostAppInfo()
-          const frontPid =
+          const frontmostIsFullTier = isFrontmostAppFullTier(
+            front,
+            opts.getAllowedApps?.(),
+            lastAllowedBundleIds,
+          )
+          const cuWithAppScoped = cu as typeof cu & {
+            appScoped?: { frontmostPid?: () => number | null }
+          }
+          const inlineFrontPid =
             front &&
             'pid' in front &&
             typeof (front as { pid?: unknown }).pid === 'number'
               ? (front as { pid: number }).pid
               : null
+          const hasCustomInputWithoutPidHooks =
+            opts.getInput !== undefined &&
+            opts.queryFrontmostPid === undefined &&
+            opts.queryMenuBarOwnerPid === undefined &&
+            typeof cuWithAppScoped.appScoped?.frontmostPid !== 'function' &&
+            inlineFrontPid === null
+
+          const frontmostPid: number | null = opts.queryFrontmostPid
+            ? await opts.queryFrontmostPid()
+            : typeof cuWithAppScoped.appScoped?.frontmostPid === 'function'
+              ? cuWithAppScoped.appScoped.frontmostPid()
+              : inlineFrontPid !== null
+                ? inlineFrontPid
+                : process.platform === 'darwin' &&
+                    !hasCustomInputWithoutPidHooks
+                  ? await queryMacOsFrontmostPid()
+                  : null
+
+          const menuOwnerPid: number | null | undefined =
+            opts.queryMenuBarOwnerPid
+              ? await opts.queryMenuBarOwnerPid(menuBarPt)
+              : process.platform === 'darwin' &&
+                  !hasCustomInputWithoutPidHooks &&
+                  frontmostPid !== null
+                ? await queryMacOsMenuBarOwnerPid(
+                    menuBarPt,
+                    cu.display.listAll(),
+                  )
+                : undefined
+
+          const enforceOwnerCheck =
+            menuOwnerPid !== undefined && frontmostPid !== null
+          let resolvedMenuOwnerPid = menuOwnerPid ?? null
+          if (
+            enforceOwnerCheck &&
+            resolvedMenuOwnerPid !== null &&
+            typeof cu.apps.listRunning === 'function'
+          ) {
+            const running = cu.apps.listRunning() as Array<{ pid?: number }>
+            const hasPids = running.some(
+              r => typeof r.pid === 'number' && r.pid > 0,
+            )
+            if (hasPids && !running.some(r => r.pid === resolvedMenuOwnerPid)) {
+              resolvedMenuOwnerPid = -1
+            }
+          }
           checkMacOsMenuBarAction({
-            frontmostIsFullTier: Boolean(front?.bundleId),
-            menuOwnerPid: frontPid,
-            frontmostPid: frontPid,
+            frontmostIsFullTier,
+            menuOwnerPid: resolvedMenuOwnerPid,
+            frontmostPid,
+            enforceOwnerCheck,
           })
-          lastMenuBarPoint = undefined
         }
         await moveAndSettle(input, x, y)
         if (

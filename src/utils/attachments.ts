@@ -1,3 +1,4 @@
+import { createHash } from 'crypto'
 import { feature } from 'bun:bundle'
 import { type ToolUseContext, toolMatchesName } from '../Tool.js'
 import type { IDESelection } from '../hooks/useIdeSelection.js'
@@ -701,14 +702,24 @@ export async function getAttachments(
       './plugins/functionHooks/state.js'
     )
     if (hasMatchingFunctionHook('prompt.attachment')) {
-      const { dispatchPromptAttachmentHook } = await import(
-        './plugins/functionHooks/uiRender.js'
-      )
-      const isResume = Boolean(options?.isResume)
+      const [
+        { dispatchPromptAttachmentHook },
+        { isSessionResumedForPromptAttachments },
+      ] = await Promise.all([
+        import('./plugins/functionHooks/uiRender.js'),
+        import('./plugins/functionHooks/runtimeWave334.js'),
+      ])
+      const isResume =
+        options?.isResume !== undefined
+          ? Boolean(options.isResume)
+          : isSessionResumedForPromptAttachments()
       const transformed: Attachment[] = []
-      for (let i = 0; i < deduped.length; i++) {
-        const att = deduped[i]!
-        const key = `${att.type}:${i}`
+      const seenKeyCounts = new Map<string, number>()
+      for (const att of deduped) {
+        const baseKey = computeStablePromptAttachmentKey(att)
+        const occurrence = seenKeyCounts.get(baseKey) ?? 0
+        seenKeyCounts.set(baseKey, occurrence + 1)
+        const key = occurrence === 0 ? baseKey : `${baseKey}#${occurrence}`
         const res = await dispatchPromptAttachmentHook(
           key,
           att as unknown as Record<string, unknown>,
@@ -766,4 +777,40 @@ export async function* getAttachmentMessages(
   for (const attachment of attachments) {
     yield createAttachmentMessage(attachment)
   }
+}
+
+function stableAttachmentJson(value: unknown): string {
+  const seen = new WeakSet<object>()
+  const normalize = (v: unknown): unknown => {
+    if (v === null || typeof v !== 'object') return v
+    if (seen.has(v)) return '[Circular]'
+    seen.add(v)
+    if (Array.isArray(v)) {
+      return v.map(normalize)
+    }
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+      out[key] = normalize((v as Record<string, unknown>)[key])
+    }
+    return out
+  }
+  try {
+    return JSON.stringify(normalize(value)) ?? ''
+  } catch {
+    return String(value)
+  }
+}
+
+/**
+ * Official 2.1.333 (#337) & 2.1.334 (#444): compute a stable attachment cache
+ * key from attachment type + canonical content digest instead of array index.
+ */
+export function computeStablePromptAttachmentKey(att: Attachment): string {
+  const digest = createHash('sha256')
+    .update(att.type)
+    .update('\0')
+    .update(stableAttachmentJson(att))
+    .digest('hex')
+    .slice(0, 16)
+  return `${att.type}:${digest}`
 }

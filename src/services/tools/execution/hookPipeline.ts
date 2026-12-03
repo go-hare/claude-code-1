@@ -284,7 +284,7 @@ export type ExecuteCoreToolCallFn = (
   toolCallCapture?: ToolCallCoreCapture,
 ) => Promise<MessageUpdateLazy[]>
 
-async function dispatchToolCallCore(
+export async function dispatchToolCallCore(
   tool: Tool,
   toolUseID: string,
   input: { [key: string]: boolean | string | number },
@@ -299,8 +299,10 @@ async function dispatchToolCallCore(
   executeCore: ExecuteCoreToolCallFn,
   toolCallCapture?: ToolCallCoreCapture,
 ): Promise<MessageUpdateLazy[]> {
-  // Official 2.1.333 (#184): dispatch `tool.run` mod hooks supporting `content`
-  // blocks and `isEnd` turn termination when a mod hooks `tool.run`.
+  // Official 2.1.333 (#184): compose `tool.run` AROUND `tool.call` + core so
+  // `tool.call` hooks still execute when `tool.run` calls `next()`, rewritten
+  // `result`/`isError` after `next()` are honored, and `isEnd: true` propagates
+  // `toolEndsTurn: true` onto the non-error tool result message.
   if (
     !isInsideAgentSpawnLaunch() &&
     hasMatchingFunctionHook('tool.run', { tool: tool.name })
@@ -313,6 +315,7 @@ async function dispatchToolCallCore(
       '../../../utils/plugins/functionHooks/toolsAndAgents.js'
     )
     let coreMessages: MessageUpdateLazy[] | undefined
+    let coreResult: unknown
     const runAnswer = await dispatchToolRunHook(
       {
         tool: tool.name,
@@ -323,7 +326,7 @@ async function dispatchToolCallCore(
       async finalEvent => {
         const nextInput = extractToolInputFromHookEvent(finalEvent)
         const capture: ToolCallCoreCapture = {}
-        coreMessages = await executeCore(
+        coreMessages = await dispatchToolCallInner(
           tool,
           toolUseID,
           nextInput as { [key: string]: boolean | string | number },
@@ -335,22 +338,65 @@ async function dispatchToolCallCore(
           mcpServerType,
           mcpServerBaseUrl,
           onToolProgress,
+          executeCore,
           capture,
         )
         if (toolCallCapture) {
-          toolCallCapture.lastCoreInput = nextInput
+          toolCallCapture.lastCoreInput = capture.lastCoreInput ?? nextInput
           if (capture.output) {
             toolCallCapture.output = capture.output
             toolCallCapture.durationMs = capture.durationMs
           }
+          if (capture.synthesizedOutput) {
+            toolCallCapture.synthesizedOutput = capture.synthesizedOutput
+          }
+          if (capture.context) {
+            toolCallCapture.context = capture.context
+          }
+          if (capture.deny !== undefined) {
+            toolCallCapture.deny = capture.deny
+          }
+          if (capture.hookSynthesized) {
+            toolCallCapture.hookSynthesized = capture.hookSynthesized
+          }
         }
-        const value = capture.output
-          ? capture.output.value
-          : extractToolUseResultFromMessages(coreMessages)
-        return { result: value }
+        coreResult =
+          capture.synthesizedOutput !== undefined
+            ? capture.synthesizedOutput.value
+            : capture.output
+              ? capture.output.value
+              : extractToolUseResultFromMessages(coreMessages)
+        return { result: coreResult }
       },
       { signal: toolUseContext.abortController?.signal },
     )
+    const applyIsEnd = (updates: MessageUpdateLazy[]): MessageUpdateLazy[] => {
+      if (runAnswer.isEnd !== true) return updates
+      return updates.map(u => {
+        const msg = u.message
+        if (msg.type !== 'user') return u
+        const content = msg.message?.content
+        const isErrorResult =
+          Array.isArray(content) &&
+          content.some(
+            block =>
+              typeof block === 'object' &&
+              block !== null &&
+              'type' in block &&
+              block.type === 'tool_result' &&
+              'is_error' in block &&
+              block.is_error === true,
+          )
+        if (isErrorResult) return u
+        return {
+          ...u,
+          message: {
+            ...msg,
+            toolEndsTurn: true,
+          },
+        }
+      })
+    }
     if (runAnswer.deny !== undefined) {
       return [
         {
@@ -383,18 +429,25 @@ async function dispatchToolCallCore(
             ],
             toolUseResult: runAnswer.result,
             sourceToolAssistantUUID: assistantMessage.uuid,
+            ...(runAnswer.isEnd === true && !runAnswer.isError
+              ? { toolEndsTurn: true }
+              : {}),
           }),
         },
       ]
     }
-    if (coreMessages !== undefined) {
-      return coreMessages
+    if (
+      coreMessages !== undefined &&
+      !runAnswer.isError &&
+      (!('result' in runAnswer) || Object.is(runAnswer.result, coreResult))
+    ) {
+      return applyIsEnd(coreMessages)
     }
-    if ('result' in runAnswer) {
+    if ('result' in runAnswer || runAnswer.isError) {
       const rendered =
         typeof runAnswer.result === 'string'
           ? runAnswer.result
-          : jsonStringify(runAnswer.result)
+          : jsonStringify(runAnswer.result ?? '')
       return [
         {
           message: createUserMessage({
@@ -408,12 +461,50 @@ async function dispatchToolCallCore(
             ],
             toolUseResult: runAnswer.result,
             sourceToolAssistantUUID: assistantMessage.uuid,
+            ...(runAnswer.isEnd === true && !runAnswer.isError
+              ? { toolEndsTurn: true }
+              : {}),
           }),
         },
       ]
     }
+    if (coreMessages !== undefined) {
+      return applyIsEnd(coreMessages)
+    }
   }
 
+  return dispatchToolCallInner(
+    tool,
+    toolUseID,
+    input,
+    toolUseContext,
+    canUseTool,
+    assistantMessage,
+    messageId,
+    requestId,
+    mcpServerType,
+    mcpServerBaseUrl,
+    onToolProgress,
+    executeCore,
+    toolCallCapture,
+  )
+}
+
+async function dispatchToolCallInner(
+  tool: Tool,
+  toolUseID: string,
+  input: { [key: string]: boolean | string | number },
+  toolUseContext: ToolUseContext,
+  canUseTool: CanUseToolFn,
+  assistantMessage: AssistantMessage,
+  messageId: string,
+  requestId: string | undefined,
+  mcpServerType: McpServerType,
+  mcpServerBaseUrl: ReturnType<typeof getLoggingSafeMcpBaseUrl>,
+  onToolProgress: OnToolProgressFn,
+  executeCore: ExecuteCoreToolCallFn,
+  toolCallCapture?: ToolCallCoreCapture,
+): Promise<MessageUpdateLazy[]> {
   if (!isInsideAgentSpawnLaunch() && hasMatchingFunctionHook('tool.call')) {
     const rawCoerced = tool.coerceInput
       ? tool.coerceInput(input)?.input

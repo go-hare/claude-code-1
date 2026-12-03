@@ -60,6 +60,7 @@ import {
   appendNamedSessionRow,
   getEngineReadonlyState,
   getFsPathVersion,
+  getSessionAppendRowHandler,
   getSessionLoadHandler,
   getSessionPromptCacheSnapshot,
   getSessionStateSnapshot,
@@ -433,6 +434,9 @@ async function handleHostOpInner(
           data: 'data' in finalInput ? finalInput.data : undefined,
           plugin,
         })
+        if (row.name !== undefined) {
+          getSessionAppendRowHandler()?.(row)
+        }
         return { uuid: row.uuid, handle: row.handle }
       },
       undefined,

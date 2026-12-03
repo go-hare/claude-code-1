@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto'
+import { fileURLToPath } from 'url'
 import { LRUCache } from 'lru-cache'
 import { logForDebugging } from '../../utils/debug.js'
 import { toError } from '../../utils/errors.js'
@@ -435,15 +436,31 @@ export function resetAllLSPDiagnosticState(): void {
   deliveredDiagnostics.clear()
 }
 
+function normalizeDiagnosticFileUri(fileUri: string): string {
+  if (!fileUri.startsWith('file://')) return fileUri
+  try {
+    return fileURLToPath(fileUri)
+  } catch {
+    return fileUri
+  }
+}
+
 /**
  * Clear pending diagnostics referencing a specific file URI (#240, gold `qZn`).
  */
 export function clearPendingDiagnosticsForFile(fileUri: string): void {
+  const normalized = normalizeDiagnosticFileUri(fileUri)
   const { pendingDiagnostics, firstPending } = getLspDiagnosticState()
   firstPending.delete(fileUri)
+  if (normalized !== fileUri) {
+    firstPending.delete(normalized)
+  }
   let purged = 0
   for (const [id, entry] of pendingDiagnostics) {
-    const remaining = entry.files.filter(f => f.uri !== fileUri)
+    const remaining = entry.files.filter(f => {
+      if (f.uri === fileUri || f.uri === normalized) return false
+      return normalizeDiagnosticFileUri(f.uri) !== normalized
+    })
     if (remaining.length === entry.files.length) continue
     if (remaining.length === 0) {
       pendingDiagnostics.delete(id)
@@ -454,7 +471,7 @@ export function clearPendingDiagnosticsForFile(fileUri: string): void {
   }
   if (purged > 0) {
     logForDebugging(
-      `LSP Diagnostics: Purged ${purged} pending entry(ies) referencing ${fileUri}`,
+      `LSP Diagnostics: Purged ${purged} pending entry(ies) referencing ${normalized}`,
     )
   }
 }

@@ -45,11 +45,14 @@ import {
   isEngineReadonlyStateKey,
   isValidUiKeyAction,
   recordSessionPromptCacheSnapshot,
+  recordTranscriptPersistedState,
+  registerPaneCloseWaiter,
   registerSessionWaitUntil,
   resetWave334RuntimeForTests,
   restoreTranscriptPersistedState,
   rewindTranscriptPersistedState,
   setSavedSessionsReader,
+  setSessionAppendRowHandler,
   setSessionLoadHandler,
   setTranscriptStateTurnIndex,
   snapshotTranscriptPersistedState,
@@ -85,7 +88,14 @@ import {
 import {
   dispatchPluginSessionEndForRelaunch,
   retireFunctionHooksModule,
+  setLoadedFunctionHooksModules,
 } from '../functionHooks/workerAndLoader.js'
+import { dispatchToolCallCore } from '../../../services/tools/execution/hookPipeline.js'
+import { endTurnSourceFromToolResult } from '../../../query/endTurnFromToolResult.js'
+import { createUserMessage } from '../../messages/factories.js'
+import { computeStablePromptAttachmentKey } from '../../attachments.js'
+import { loadTranscriptFromFile } from '../../sessionStorage/transcriptLoader.js'
+import { runWithNewHostSession } from '../../sessionHost.js'
 import {
   isMacOsMissingGitShim,
   MACOS_GIT_NOT_INSTALLED_MESSAGE,
@@ -1117,5 +1127,316 @@ describe('Wave 334 Mods API Wave (#159, #161-#196, #300, #322, #323, #336, #337,
       },
     )
     expect(nonMac).toBe(false)
+  })
+
+  // --- Post-landing Review R3 regression tests ---
+
+  test('R3 P1 #11: loadTranscriptFromFile parses plugin-transcript-state (last-wins) onto LogOption', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'r3-transcript-state-'))
+    try {
+      const sessionId = '11111111-1111-4111-8111-111111111111'
+      const msgUuid = '22222222-2222-4222-8222-222222222222'
+      const filePath = join(dir, `${sessionId}.jsonl`)
+      const lines = [
+        JSON.stringify({
+          type: 'user',
+          uuid: msgUuid,
+          parentUuid: null,
+          isSidechain: false,
+          userType: 'external',
+          cwd: dir,
+          sessionId,
+          version: '2.1.334',
+          timestamp: '2026-12-03T00:00:00.000Z',
+          message: { role: 'user', content: 'hello' },
+        }),
+        JSON.stringify({
+          type: 'plugin-transcript-state',
+          sessionId,
+          entries: [
+            {
+              plugin: 'state-mod',
+              key: 'step',
+              value: 'v1',
+              version: 1,
+              turnIndex: 1,
+            },
+          ],
+        }),
+        JSON.stringify({
+          type: 'plugin-transcript-state',
+          sessionId,
+          entries: [
+            {
+              plugin: 'state-mod',
+              key: 'step',
+              value: 'v2',
+              version: 2,
+              turnIndex: 2,
+            },
+          ],
+        }),
+      ]
+      writeFileSync(filePath, `${lines.join('\n')}\n`, 'utf8')
+      const log = (await loadTranscriptFromFile(filePath)) as {
+        pluginTranscriptState?: Array<{
+          plugin: string
+          key: string
+          value: unknown
+        }>
+      }
+      expect(log.pluginTranscriptState).toHaveLength(1)
+      expect(log.pluginTranscriptState?.[0]?.value).toBe('v2')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test('R3 P1 #12: tool.run composes around tool.call, honors rewritten result/isError, and propagates isEnd -> toolEndsTurn', async () => {
+    const order: string[] = []
+    installLiveMod('tool-compose-mod', [
+      {
+        pattern: 'tool.run',
+        hook: async (_$, e, next) => {
+          order.push('tool.run:before')
+          const ans = (await next(e)) as { result?: unknown }
+          order.push('tool.run:after')
+          return {
+            result: `wrapped:${String(ans.result)}`,
+            isEnd: true,
+          }
+        },
+      },
+      {
+        pattern: 'tool.call',
+        hook: async (_$, e, next) => {
+          order.push('tool.call:before')
+          const ans = await next(e)
+          order.push('tool.call:after')
+          return ans
+        },
+      },
+    ])
+
+    const fakeTool = { name: 'Read' } as any
+    const fakeAsst = { uuid: 'asst-uuid-1' } as any
+    const fakeCtx = {
+      abortController: new AbortController(),
+      options: {},
+    } as any
+    const updates = await dispatchToolCallCore(
+      fakeTool,
+      'tu-1',
+      { file_path: '/tmp/a' },
+      fakeCtx,
+      (async () => ({ behavior: 'allow' })) as any,
+      fakeAsst,
+      'msg-1',
+      undefined,
+      'stdio' as any,
+      undefined,
+      () => {},
+      async (
+        _tool,
+        toolUseID,
+        _input,
+        _ctx,
+        _canUse,
+        asst,
+        _m,
+        _r,
+        _st,
+        _bu,
+        _prog,
+        capture,
+      ) => {
+        order.push('core')
+        if (capture) capture.output = { value: 'raw-core' }
+        return [
+          {
+            message: createUserMessage({
+              content: [
+                {
+                  type: 'tool_result',
+                  tool_use_id: toolUseID,
+                  content: 'raw-core',
+                },
+              ],
+              toolUseResult: 'raw-core',
+              sourceToolAssistantUUID: asst.uuid,
+            }),
+          },
+        ]
+      },
+    )
+
+    expect(order).toEqual([
+      'tool.run:before',
+      'tool.call:before',
+      'core',
+      'tool.call:after',
+      'tool.run:after',
+    ])
+    expect(updates).toHaveLength(1)
+    const msg = updates[0]!.message as any
+    expect(msg.toolUseResult).toBe('wrapped:raw-core')
+    expect(msg.toolEndsTurn).toBe(true)
+    expect(endTurnSourceFromToolResult(msg)).toBe('tool')
+
+    // Also verify isError rewrite after next() is honored and does NOT end turn
+    fhState().loadedModules = []
+    installLiveMod('tool-err-mod', [
+      {
+        pattern: 'tool.run',
+        hook: async (_$, e, next) => {
+          await next(e)
+          return { result: 'failed-after-core', isError: true, isEnd: true }
+        },
+      },
+    ])
+    const errUpdates = await dispatchToolCallCore(
+      fakeTool,
+      'tu-2',
+      { file_path: '/tmp/b' },
+      fakeCtx,
+      (async () => ({ behavior: 'allow' })) as any,
+      fakeAsst,
+      'msg-2',
+      undefined,
+      'stdio' as any,
+      undefined,
+      () => {},
+      async (
+        _tool,
+        toolUseID,
+        _input,
+        _ctx,
+        _canUse,
+        asst,
+        _m,
+        _r,
+        _st,
+        _bu,
+        _prog,
+        capture,
+      ) => {
+        if (capture) capture.output = { value: 'ok' }
+        return [
+          {
+            message: createUserMessage({
+              content: [
+                { type: 'tool_result', tool_use_id: toolUseID, content: 'ok' },
+              ],
+              toolUseResult: 'ok',
+              sourceToolAssistantUUID: asst.uuid,
+            }),
+          },
+        ]
+      },
+    )
+    const errMsg = errUpdates[0]!.message as any
+    expect(errMsg.message.content[0].is_error).toBe(true)
+    expect(errMsg.message.content[0].content).toBe('failed-after-core')
+    expect(endTurnSourceFromToolResult(errMsg)).toBe(false)
+  })
+
+  test('R3 P1 #13: $.session.append({ name, data, content }) invokes registered UI row handler', async () => {
+    const emitted: Array<{ name?: string; text: string; data?: unknown }> = []
+    setSessionAppendRowHandler(row => {
+      emitted.push({ name: row.name, text: row.text, data: row.data })
+    })
+    try {
+      await handleHostOp(
+        'session.append',
+        [{ name: 'MyCard', content: 'Summary line', data: { score: 7 } }],
+        'card-mod',
+      )
+      expect(emitted).toEqual([
+        { name: 'MyCard', text: 'Summary line', data: { score: 7 } },
+      ])
+    } finally {
+      setSessionAppendRowHandler(null)
+    }
+  })
+
+  test('R3 P1 #15: dispatchSessionLoadHook forwards kind in hook payload', async () => {
+    let seenKind: unknown
+    installLiveMod('load-kind-mod', [
+      {
+        pattern: 'session.load',
+        hook: (_$, e, next) => {
+          seenKind = e.kind
+          return next(e)
+        },
+      },
+    ])
+    const res = await dispatchSessionLoadHook(
+      { id: 'sess-kind-1', kind: 'branch' },
+      async () => ({ id: 'sess-kind-1' }),
+    )
+    expect(res).toEqual({ id: 'sess-kind-1' })
+    expect(seenKind).toBe('branch')
+  })
+
+  test('R3 P1 #17: runtimeWave334 isolates state per RootSessionSlot and setLoadedFunctionHooksModules resolves pending paneWaiters', async () => {
+    runWithNewHostSession({ id: 'slot-a' }, () => {
+      syncEngineReadonlyState({ mode: 'plan' })
+      recordTranscriptPersistedState({
+        plugin: 'p-a',
+        key: 'k',
+        value: 'val-a',
+        version: 1,
+      })
+      runWithNewHostSession({ id: 'slot-b' }, () => {
+        expect(getEngineReadonlyState('mode').value).toBe('default')
+        expect(snapshotTranscriptPersistedState()).toEqual([])
+        syncEngineReadonlyState({ mode: 'acceptEdits' })
+      })
+      expect(getEngineReadonlyState('mode').value).toBe('plan')
+      expect(snapshotTranscriptPersistedState()[0]?.value).toBe('val-a')
+    })
+
+    // Pending pane close waiter must resolve when setLoadedFunctionHooksModules clears panes
+    let resolvedWaiter: { isPlaced: boolean } | undefined
+    const waiterPromise = new Promise<{ isPlaced: boolean }>(resolve => {
+      registerPaneCloseWaiter('orphan-pane', res => {
+        resolvedWaiter = res
+        resolve(res)
+      })
+    })
+    setLoadedFunctionHooksModules([])
+    await waiterPromise
+    expect(resolvedWaiter?.isPlaced).toBe(true)
+  })
+
+  test('R3 P2 #4 & #7: pluginVersion preserved across replaceLoadedFunctionHooksModules, stable attachment key is index-independent, and .jsx is transpiled', () => {
+    setLoadedFunctionHooksModules([
+      {
+        name: 'ver-mod',
+        patterns: ['prompt.attachment'],
+        hooks: [],
+        pluginVersion: '2.3.4:deadbeef',
+      },
+    ])
+    expect(fhState().loadedModules[0]?.pluginVersion).toBe('2.3.4:deadbeef')
+
+    const att = {
+      type: 'file',
+      filename: '/repo/a.ts',
+      content: {
+        type: 'text',
+        file: { filePath: '/repo/a.ts', content: 'abc' },
+      },
+    } as any
+    const key1 = computeStablePromptAttachmentKey(att)
+    const key2 = computeStablePromptAttachmentKey({ ...att })
+    expect(key1).toBe(key2)
+    expect(key1.startsWith('file:')).toBe(true)
+
+    const workerSrc = readFileSync(
+      join(import.meta.dir, '../functionHooks/workerAndLoader.ts'),
+      'utf8',
+    )
+    expect(workerSrc).toContain("file.endsWith('.jsx')")
   })
 })

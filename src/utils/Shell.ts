@@ -1134,6 +1134,25 @@ export async function exec(
       }
     }
 
+    // Official 2.1.333 #278: capture Linux sandbox `/proc/<pid>/stat` startTime
+    // immediately after spawn while the child is still alive (reading it after
+    // exit fails with ENOENT and leaves `trackedPid` unset).
+    const spawnPlatform = getPlatform()
+    let linuxSandboxStartTime: string | undefined
+    if (
+      shouldUseSandbox &&
+      (spawnPlatform === 'linux' || spawnPlatform === 'wsl') &&
+      childProcess?.pid !== undefined
+    ) {
+      try {
+        const statLine = readFileSync(`/proc/${childProcess.pid}/stat`, 'utf8')
+        linuxSandboxStartTime =
+          parseProcStatStartTimeAndState(statLine)?.startTime
+      } catch {
+        // Process already exited before /proc read or /proc unavailable
+      }
+    }
+
     if (canUseWaitingPowerShell) {
       childProcess.once('exit', () => {
         markPowerShellCommandEnded()
@@ -1213,15 +1232,17 @@ export async function exec(
             (plat === 'linux' || plat === 'wsl') &&
             sandboxChild?.pid !== undefined
           ) {
-            let startTime: string | undefined
-            try {
-              const statLine = readFileSync(
-                `/proc/${sandboxChild.pid}/stat`,
-                'utf8',
-              )
-              startTime = parseProcStatStartTimeAndState(statLine)?.startTime
-            } catch {
-              // Process already exited before /proc read
+            let startTime = linuxSandboxStartTime
+            if (startTime === undefined && !childExited) {
+              try {
+                const statLine = readFileSync(
+                  `/proc/${sandboxChild.pid}/stat`,
+                  'utf8',
+                )
+                startTime = parseProcStatStartTimeAndState(statLine)?.startTime
+              } catch {
+                // Process already exited before /proc read
+              }
             }
             const endedPromise = childExited
               ? Promise.resolve()
@@ -1232,6 +1253,7 @@ export async function exec(
             linuxTracker = new LinuxSandboxPidTracker({
               pid: sandboxChild.pid,
               startTime,
+              alreadyEnded: childExited,
               ended: endedPromise,
               kill: async () => {
                 try {

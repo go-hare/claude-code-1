@@ -1210,7 +1210,13 @@ export class ReplayedThinkingProbe {
         },
       )
     }
-    if (wasOut || hasReplayedThinkingBlocks(messages)) {
+    if (
+      (wasOut || hasReplayedThinkingBlocks(messages)) &&
+      !(
+        this.isFirstPartyDirect() &&
+        this.env.ANTHROPIC_UNIX_SOCKET === undefined
+      )
+    ) {
       this.acceptedBy.add(this.model)
     }
   }

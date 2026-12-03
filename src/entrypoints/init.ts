@@ -356,6 +356,14 @@ export const init = memoizePerHost(async (): Promise<void> => {
   const initStartTime = Date.now()
   logForDiagnosticsNoPII('info', 'init_started')
   profileCheckpoint('init_function_start')
+  try {
+    const { consumeGcTimerForThisProcessEnv } = await import(
+      '../utils/cliRelaunch.js'
+    )
+    consumeGcTimerForThisProcessEnv()
+  } catch {
+    // optional startup cleanup
+  }
 
   // Validate configs are valid and enable configuration system
   try {

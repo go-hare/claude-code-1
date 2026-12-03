@@ -4,6 +4,7 @@ import {
   useKeybinding,
   useRegisterKeybindingContext,
   type DOMElement,
+  type Key,
   type WheelEvent,
 } from '@anthropic/ink';
 import {
@@ -36,6 +37,7 @@ import {
   unregisterPluginScrollSite,
   updatePluginScrollSite,
 } from '../../utils/plugins/functionHooksModules.js';
+import { dispatchUiKeyEvent } from '../../utils/plugins/functionHooks/uiRender.js';
 import { useIsOverlayActive, useRegisterOverlay } from '../../context/overlayContext.js';
 import { useHasOpenDialogs } from '../../dialog/DialogStoreContext.js';
 import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js';
@@ -671,23 +673,89 @@ function PluginPaneSiteBody({
     isActive: paneRingActive && paneFocusables.length > 0 && paneMaxOffset === 0,
   });
   const hotkeys = useMemo(() => hotkeyMapOfDrawing(drawn), [drawn]);
+  const executePaneUiKeyAction = useCallback(
+    (action: string | undefined): boolean => {
+      switch (action) {
+        case 'pane:scrollUp':
+          if (panePixelActive) {
+            paneScrollBy(-1);
+          } else {
+            paneRing['pane:scrollUp']?.();
+          }
+          return true;
+        case 'pane:scrollDown':
+          if (panePixelActive) {
+            paneScrollBy(1);
+          } else {
+            paneRing['pane:scrollDown']?.();
+          }
+          return true;
+        case 'pane:pageUp':
+          if (panePixelActive) paneScrollBy(-Math.max(1, paneViewport));
+          return true;
+        case 'pane:pageDown':
+          if (panePixelActive) paneScrollBy(Math.max(1, paneViewport));
+          return true;
+        case 'pane:top':
+          if (panePixelActive) paneScrollBy(-paneTreeRows);
+          return true;
+        case 'pane:bottom':
+          if (panePixelActive) paneScrollBy(paneTreeRows);
+          return true;
+        case 'abovePrompt:next':
+          paneRing['abovePrompt:next']?.();
+          return true;
+        case 'abovePrompt:previous':
+          paneRing['abovePrompt:previous']?.();
+          return true;
+        case 'abovePrompt:press':
+          paneRing['abovePrompt:press']?.();
+          return true;
+        case 'abovePrompt:leave':
+          paneRing['abovePrompt:leave']?.();
+          return true;
+        case 'abovePrompt:highlightNext':
+          paneSelect.handlers['abovePrompt:highlightNext']?.();
+          return true;
+        case 'abovePrompt:highlightPrevious':
+          paneSelect.handlers['abovePrompt:highlightPrevious']?.();
+          return true;
+        default:
+          return false;
+      }
+    },
+    [panePixelActive, paneScrollBy, paneViewport, paneTreeRows, paneRing, paneSelect],
+  );
+  const hasUiKeyHook = hasMatchingFunctionHook('ui.key');
   useInput(
     (input, key, event) => {
-      // Official 2.1.333 (#179): dispatch `ui.key` for Pane keystrokes when hooked.
-      if (hasMatchingFunctionHook('ui.key', { component: 'Pane' })) {
-        void import('../../utils/plugins/functionHooks/uiRender.js')
-          .then(({ dispatchUiKeyEvent }) =>
-            dispatchUiKeyEvent({
-              key: input,
-              ctrl: key.ctrl,
-              meta: key.meta,
-              shift: key.shift,
-              component: 'Pane',
-              requestId: pane.id,
-              plugin: pane.plugin,
-            }),
-          )
+      // Official 2.1.333 (#179): synchronously check `ui.key` match with
+      // canonical Ink key name and default pane action, stop propagation before
+      // async dispatch, and execute any returned action (or hotkey fallback)
+      // when not consumed.
+      const keyName = resolvePaneInkKeyName(input, key);
+      const defaultAction = resolveDefaultPaneKeyAction(keyName, key);
+      const uiKeyInput = {
+        key: keyName,
+        ctrl: key.ctrl,
+        meta: key.meta,
+        shift: key.shift,
+        component: 'Pane' as const,
+        requestId: pane.id,
+        plugin: pane.plugin,
+        ...(defaultAction !== undefined ? { action: defaultAction } : {}),
+      };
+      if (hasMatchingFunctionHook('ui.key', uiKeyInput)) {
+        event.stopImmediatePropagation();
+        void dispatchUiKeyEvent(uiKeyInput)
+          .then(res => {
+            if (res.consumed) return;
+            if (executePaneUiKeyAction(res.action)) return;
+            const hits = resolveHotkeyPresses(input, key, hotkeys);
+            for (const hit of hits) firePress(hit.plugin, hit.handle);
+          })
           .catch(() => {});
+        return;
       }
       const hits = resolveHotkeyPresses(input, key, hotkeys);
       if (hits.length === 0) return;
@@ -695,7 +763,7 @@ function PluginPaneSiteBody({
       event.stopImmediatePropagation();
     },
     {
-      isActive: paneRingActive && (hotkeys.size > 0 || hasMatchingFunctionHook('ui.key', { component: 'Pane' })),
+      isActive: paneRingActive && (hotkeys.size > 0 || hasUiKeyHook),
       prepend: true,
     },
   );
@@ -891,4 +959,56 @@ function PluginPaneSiteBody({
       </FocusedPressContext.Provider>
     </ClickedPressContext.Provider>
   );
+}
+
+/**
+ * Official 2.1.333 (#179): map Ink `Key` flags to canonical `ui.key` names
+ * so special keys (arrows, Enter, Escape, Tab, PageUp/PageDown, Home/End,
+ * Backspace, Delete) are reported by name instead of `""`.
+ */
+export function resolvePaneInkKeyName(input: string, key: Partial<Key>): string {
+  if (key.upArrow) return 'up';
+  if (key.downArrow) return 'down';
+  if (key.leftArrow) return 'left';
+  if (key.rightArrow) return 'right';
+  if (key.return) return 'return';
+  if (key.escape) return 'escape';
+  if (key.tab) return 'tab';
+  if (key.backspace) return 'backspace';
+  if (key.delete) return 'delete';
+  if (key.pageUp) return 'pageup';
+  if (key.pageDown) return 'pagedown';
+  if (key.home) return 'home';
+  if (key.end) return 'end';
+  return input;
+}
+
+/**
+ * Official 2.1.333 (#179): default Pane action corresponding to a key press
+ * so `ui.key` hooks receive `{ action }` and can pass it through or swap it.
+ */
+export function resolveDefaultPaneKeyAction(keyName: string, key: Partial<Key>): string | undefined {
+  if (key.ctrl || key.meta) return undefined;
+  switch (keyName) {
+    case 'up':
+      return 'pane:scrollUp';
+    case 'down':
+      return 'pane:scrollDown';
+    case 'pageup':
+      return 'pane:pageUp';
+    case 'pagedown':
+      return 'pane:pageDown';
+    case 'home':
+      return 'pane:top';
+    case 'end':
+      return 'pane:bottom';
+    case 'tab':
+      return key.shift ? 'abovePrompt:previous' : 'abovePrompt:next';
+    case 'return':
+      return 'abovePrompt:press';
+    case 'escape':
+      return 'abovePrompt:leave';
+    default:
+      return undefined;
+  }
 }
