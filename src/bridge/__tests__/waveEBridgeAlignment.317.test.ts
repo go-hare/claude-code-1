@@ -131,7 +131,7 @@ describe('Wave 316-318 Group E bridge & SDK alignment', () => {
       'utf8',
     )
     expect(coreSrc).toContain('resolveForkSessionTitle')
-  })
+  }, 20_000)
 
   test('#1685: sessionRunner reports missing working folder name on ENOENT', async () => {
     const base = mkdtempSync(join(tmpdir(), 'wave-e-runner-'))

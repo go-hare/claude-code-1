@@ -20,9 +20,10 @@ import type { Message } from '../../../types/message.js';
 import type { PromptInputMode } from '../../../types/textInputTypes.js';
 import { isMacosOptionChar, MACOS_OPTION_SPECIAL_CHARS } from '../../../utils/keyboardShortcuts.js';
 import { getPlatform } from '../../../utils/platform.js';
-import { hasMatchingFunctionHook } from '../../../utils/plugins/functionHooks/state.js';
+import { getPanesState } from '../../../utils/plugins/functionHooks/panes.js';
+import { fhState, hasMatchingFunctionHook } from '../../../utils/plugins/functionHooks/state.js';
 import { dispatchUiKeyEvent, isUiKeyWayOut } from '../../../utils/plugins/functionHooks/uiRender.js';
-import { resolvePaneInkKeyName } from '../../pluginRaster/paneSite.js';
+import { resolveKeyHoldUiKeyName, resolvePaneInkKeyName } from '../../pluginRaster/paneSite.js';
 import { getModeFromInput } from '../inputModes.js';
 import { computeNfcInsertResult } from '../utils.js';
 import type { PromptAddNotification, PromptAppStore, PromptSetAppState } from './types.js';
@@ -157,15 +158,25 @@ export function usePromptRawInput({
     return keybindingCtx?.invokeAction(action) === true;
   };
 
+  const isAnyPluginFocusSiteHeld = (): boolean => {
+    if (getPanesState().focusedId !== null) return true;
+    for (const site of fhState().pluginFocusSites.values()) {
+      if (site.host?.isHeldNow() === true) return true;
+    }
+    return false;
+  };
+
   // Official 2.1.334 (`Zv` in chunk-2jzab4yg.js, #179): register on App's
   // `askKeys` KeyHold so unconsumed keys replay through normal Ink dispatch
   // (BaseTextInput.onKeyDown + KeybindingSetup + useInput) without ever being
-  // swallowed, and `isWayOut` bypasses escape-hatch keys.
-  const promptAskerRef = React.useRef<KeyHoldAsker | null>(null);
+  // swallowed, `isWayOut` bypasses escape-hatch keys, and `promptAsker` yields
+  // whenever any plugin focus site (AbovePrompt/Pane) is held so at most ONE
+  // seat is active at any instant.
   const promptAskerImpl: KeyHoldAsker = {
-    seat: () => (isRawPromptInputActive ? 'Prompt:site:prompt' : undefined),
+    seat: () => (isRawPromptInputActive && !isAnyPluginFocusSiteHeld() ? 'Prompt:site:prompt' : undefined),
     isWayOut(holdKey: KeyHoldKey) {
-      const keyName = holdKey.name !== '' ? holdKey.name.toLowerCase() : holdKey.key;
+      const keyName = resolveKeyHoldUiKeyName(holdKey);
+      if (keyName === undefined) return false;
       const defaultAction = resolvePromptDefaultAction(keyName, holdKey);
       return isUiKeyWayOut({
         key: keyName,
@@ -174,11 +185,12 @@ export function usePromptRawInput({
       });
     },
     askFor(holdKey: KeyHoldKey) {
-      if (!isRawPromptInputActive || holdKey.superKey) return undefined;
+      if (!isRawPromptInputActive || isAnyPluginFocusSiteHeld() || holdKey.superKey) return undefined;
       if (keybindingCtx?.pendingChord !== null && keybindingCtx?.pendingChord !== undefined) {
         return undefined;
       }
-      const keyName = holdKey.name !== '' ? holdKey.name.toLowerCase() : holdKey.key;
+      const keyName = resolveKeyHoldUiKeyName(holdKey);
+      if (keyName === undefined) return undefined;
       const defaultAction = resolvePromptDefaultAction(keyName, holdKey);
       const uiKeyInput = {
         key: keyName,
@@ -206,16 +218,11 @@ export function usePromptRawInput({
       };
     },
   };
-  if (promptAskerRef.current === null) {
-    promptAskerRef.current = { ...promptAskerImpl };
-  } else {
-    Object.assign(promptAskerRef.current, promptAskerImpl);
-  }
+  const [promptAsker] = React.useState<KeyHoldAsker>(() => ({ ...promptAskerImpl }));
   React.useLayoutEffect(() => {
-    const asker = promptAskerRef.current;
-    if (!askKeys || !asker) return;
-    return askKeys(asker);
-  }, [askKeys]);
+    Object.assign(promptAsker, promptAskerImpl);
+  });
+  React.useLayoutEffect(() => askKeys?.(promptAsker), [askKeys, promptAsker]);
 
   // Fallback for direct `internal_eventEmitter.emit('input', inputEvent)` paths
   // (e.g. harnesses without Ink `<App>` `askKeys`): replay unconsumed events
@@ -223,7 +230,7 @@ export function usePromptRawInput({
   // listeners always receive the keystroke.
   useInput(
     (char, key, event) => {
-      if (!isRawPromptInputActive || event.isReplayed) return;
+      if (!isRawPromptInputActive || isAnyPluginFocusSiteHeld() || event.isReplayed) return;
       const keyName = resolvePaneInkKeyName(char, key);
       const defaultAction = resolvePromptDefaultAction(keyName, key);
       const uiKeyInput = {

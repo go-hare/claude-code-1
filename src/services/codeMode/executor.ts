@@ -14,6 +14,9 @@ import { randomBytes } from 'node:crypto'
 import { types as utilTypes } from 'node:util'
 import * as vm from 'node:vm'
 import type { Tool } from '../../Tool.js'
+import { getCwd } from '../../utils/cwd.js'
+import { getFsImplementation } from '../../utils/fsOperations.js'
+import { expandPath } from '../../utils/path.js'
 import {
   REPL_MAIN_THREAD_KEY,
   REPL_MAX_TIMEOUT_MS,
@@ -891,6 +894,56 @@ export async function executeCodeModeScript(
     () => evalId,
   )
 
+  const readFileForBatchEdit = async (
+    filePath: string,
+  ): Promise<{ content?: string; error?: string }> => {
+    const resolved = expandPath(filePath, getCwd())
+    const fs = getFsImplementation()
+    try {
+      const stats = await fs.stat(resolved)
+      if (!stats.isFile()) {
+        return { error: 'not a regular file' }
+      }
+      if (stats.size > 10 * 1024 * 1024) {
+        return {}
+      }
+      const content = await fs.readFile(resolved, {
+        encoding: 'utf-8',
+      })
+      return { content }
+    } catch (err) {
+      const code = (err as { code?: unknown } | undefined)?.code
+      if (code === 'ENOENT' && (!allowedTools || allowedTools.has('Read'))) {
+        try {
+          const readResult = await guardedCall('Read', { file_path: filePath })
+          if (readResult !== null && typeof readResult === 'object') {
+            const rec = readResult as {
+              content?: unknown
+              file?: { content?: unknown }
+              ok?: { content?: unknown }
+              error?: unknown
+            }
+            if (typeof rec.file?.content === 'string') {
+              return { content: rec.file.content }
+            }
+            if (typeof rec.content === 'string') {
+              return { content: rec.content }
+            }
+            if (typeof rec.ok?.content === 'string') {
+              return { content: rec.ok.content }
+            }
+            if (typeof rec.error === 'string' && rec.error.length > 0) {
+              return { error: rec.error }
+            }
+          }
+        } catch {
+          // fall through to unavailable
+        }
+      }
+      return {}
+    }
+  }
+
   const binding: CodeModeEvalBinding = {
     outside: false,
     ended: false,
@@ -910,6 +963,7 @@ export async function executeCodeModeScript(
     getStopMessage,
     isOverMemory: checkIsOverMemory,
     guardedCall,
+    readFileForBatchEdit,
     dispatchDollar,
   }
 

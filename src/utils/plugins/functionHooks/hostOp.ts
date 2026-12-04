@@ -3,10 +3,17 @@
  * Extracted from src/utils/plugins/functionHooksModules.ts.
  */
 import { logForDebugging } from '../../debug.js'
+import { isDisklessActive } from '../../disklessGuards.js'
 import {
   isAnthropicHostedCloudSession,
   isProjectScopeBlockedEnvVar,
 } from '../../managedEnvConstants.js'
+import { firstPartyNameToCanonical } from '../../model/canonicalName.js'
+import { getMarketingNameForModel } from '../../model/model.js'
+import {
+  getDensableCatalogModel,
+  resolveCatalogIdFromProviderId,
+} from '../../model/modelCatalogCapabilities.js'
 import { getPromptInputCursorState } from '../../promptInputCursorStore.js'
 import { randomUUID } from 'crypto'
 import {
@@ -424,6 +431,38 @@ async function handleHostOpInner(
         // leave 0 when messages cannot be parsed
       }
     }
+    const isPersistedOffBox =
+      isDisklessActive() ||
+      isAnthropicHostedCloudSession() ||
+      process.env.CLAUDE_CODE_ENVIRONMENT_KIND === 'bridge' ||
+      appState?.replBridgeConnected === true ||
+      appState?.replBridgeSessionActive === true ||
+      typeof appState?.remoteSessionUrl === 'string'
+    const resolveBreakdownModelLabel = (
+      modelId: string,
+    ): string | undefined => {
+      const trimmed = modelId.trim()
+      if (trimmed === '') return undefined
+      const has1mSuffix = trimmed.toLowerCase().endsWith('[1m]')
+      const stripped = trimmed.replace(/\[1m\]/gi, '').trim()
+      const lower = stripped.toLowerCase()
+      const viaProvider = resolveCatalogIdFromProviderId(lower)
+      const catalogEntry =
+        getDensableCatalogModel(stripped) ??
+        getDensableCatalogModel(lower) ??
+        getDensableCatalogModel(firstPartyNameToCanonical(lower)) ??
+        (viaProvider !== undefined
+          ? getDensableCatalogModel(viaProvider)
+          : undefined)
+      if (catalogEntry !== undefined) {
+        const suffix =
+          has1mSuffix && catalogEntry.context?.supports_1m_suffix
+            ? ' (1M context)'
+            : ''
+        return catalogEntry.display_name + suffix
+      }
+      return getMarketingNameForModel(trimmed)
+    }
     let breakdown: Record<string, unknown> | undefined
     if (rec?.breakdown === 'summary' || rec?.breakdown === 'full') {
       const requestedBreakdown = rec.breakdown
@@ -466,9 +505,10 @@ async function handleHostOpInner(
           agentDefs as never,
           columns,
         )
+        const modelLabel = resolveBreakdownModelLabel(data.model)
         // Official 2.1.334 (`LNn` / `NNn` in chunk-gd6s5pqh.js): map ContextData
         // to SessionContextBreakdown; include detailed `messageBreakdown` only
-        // when `breakdown === 'full'`.
+        // when `breakdown === 'full'` and not diskless (`CJt(n)`).
         breakdown = {
           categories: data.categories.map(cat => {
             const extra = cat as typeof cat & { id?: string; kind?: string }
@@ -564,6 +604,7 @@ async function handleHostOpInner(
                 }
               : null,
           ...(requestedBreakdown === 'full' &&
+          !isDisklessActive() &&
           data.messageBreakdown !== undefined
             ? (() => {
                 const mb =
@@ -598,13 +639,15 @@ async function handleHostOpInner(
                 }
               })()
             : {}),
-          isPersistedOffBox: false,
+          ...(modelLabel !== undefined ? { modelLabel } : {}),
+          isPersistedOffBox,
         }
       } catch {
         const pct = Math.min(
           100,
           Math.round((contextTokens / Math.max(1, contextWindow)) * 100),
         )
+        const fallbackModelLabel = resolveBreakdownModelLabel(model)
         breakdown = {
           categories: [],
           totalTokens: contextTokens,
@@ -618,7 +661,10 @@ async function handleHostOpInner(
           agents: [],
           isAutoCompactEnabled: true,
           apiUsage: null,
-          isPersistedOffBox: false,
+          ...(fallbackModelLabel !== undefined
+            ? { modelLabel: fallbackModelLabel }
+            : {}),
+          isPersistedOffBox,
         }
       }
     }
@@ -1703,7 +1749,12 @@ async function handleHostOpInner(
       : isEventRecord(args[1])
         ? args[1]
         : undefined
-    return streamHttp(url, init, plugin)
+    return streamHttp(
+      url,
+      init,
+      plugin,
+      isAbortSignal(rec?.signal) ? rec.signal : undefined,
+    )
   }
   if (op === 'process.run') {
     const argv = rec ? rec.argv : args[0]
@@ -1726,59 +1777,30 @@ async function handleHostOpInner(
       cwd?: string
       env?: Record<string, string>
       input?: string
+      terminal?: boolean
+      sandbox?: boolean
+      signal?: unknown
     }
-    return spawnProcessStream(req, plugin ?? 'unknown')
-  }
-  if (op === 'process.spawn.open') {
-    const problem = validateProcessSpawnRequest(rec)
-    if (problem !== undefined) {
-      hostCheck('process.spawn', problem, plugin)
-    }
-    const req = rec as {
-      argv: string[]
-      cwd?: string
-      env?: Record<string, string>
-      input?: string
-    }
-    const spawnId = randomUUID()
-    const gen = spawnProcessStream(req, plugin ?? 'unknown')
-    fhState().activeProcessSpawns.set(spawnId, gen)
-    return { spawnId }
-  }
-  if (op === 'process.spawn.next') {
-    const spawnId = typeof rec?.spawnId === 'string' ? rec.spawnId : ''
-    const gen = fhState().activeProcessSpawns.get(spawnId)
-    if (!gen) {
-      return { done: true, value: { code: null, signal: null } }
-    }
-    try {
-      const step = await gen.next()
-      if (step.done) {
-        fhState().activeProcessSpawns.delete(spawnId)
-      }
-      return { done: Boolean(step.done), value: step.value }
-    } catch (err) {
-      fhState().activeProcessSpawns.delete(spawnId)
-      throw err
-    }
-  }
-  if (op === 'process.spawn.close') {
-    const spawnId = typeof rec?.spawnId === 'string' ? rec.spawnId : ''
-    const gen = fhState().activeProcessSpawns.get(spawnId)
-    if (gen) {
-      fhState().activeProcessSpawns.delete(spawnId)
-      await gen.return({ code: null, signal: null }).catch(() => undefined)
-    }
-    return undefined
+    return spawnProcessStream(req, plugin ?? 'unknown', {
+      ...(isAbortSignal(req.signal) ? { signal: req.signal } : {}),
+    })
   }
   if (op === 'ui.ask') {
     return runUiAsk(args, plugin)
   }
   if (op === 'model.complete') {
-    return runModelComplete(rec ?? {}, plugin)
+    return runModelComplete(
+      rec ?? {},
+      plugin,
+      isAbortSignal(rec?.signal) ? { signal: rec.signal } : undefined,
+    )
   }
   if (op === 'model.stream') {
-    return runModelStream(rec ?? {}, plugin)
+    return runModelStream(
+      rec ?? {},
+      plugin,
+      isAbortSignal(rec?.signal) ? rec.signal : undefined,
+    )
   }
   if (op === 'model.classify') {
     return runModelClassify(rec ?? {}, plugin)

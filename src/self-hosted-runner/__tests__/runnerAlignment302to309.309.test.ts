@@ -146,12 +146,12 @@ describe('v2.1.302-309 self-hosted-runner 1:1 alignment', () => {
       const out = await runGitPrepare(
         {
           repoPath: dir,
-          gitURL: 'https://example.com/a/b.git',
-          authURL: 'https://example.com/a/b.git',
+          gitURL: 'https://127.0.0.1:1/a/b.git',
+          authURL: 'https://127.0.0.1:1/a/b.git',
           onDebug: () => {},
         },
         dir,
-        ['ls-remote', '--heads', 'https://example.com/a/b.git', 'HEAD'],
+        ['ls-remote', '--heads', 'https://127.0.0.1:1/a/b.git', 'HEAD'],
       ).catch(e => String(e))
       // Even when ls-remote fails network, GIT_CONFIG was NOT stripped from env;
       // verify stripping happens when getAuthToken is set (proxy mode):

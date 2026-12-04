@@ -31,7 +31,7 @@ describe('claude-api upgrade densable 2.1.239', () => {
   test('sdk-upgrade.md is inlined and executable', () => {
     const md = SKILL_FILES['python/claude-api/sdk-upgrade.md']
     expect(md).toBeDefined()
-    expect(md!).toContain('# Upgrading the `anthropic` Python SDK: 0.x → 1.x')
+    expect(md!).toContain('# Upgrading the `anthropic` Python SDK: 0.x -> 1.x')
     expect(md!).toContain('/claude-api upgrade')
     expect(md!).toContain('Step 0')
     expect(md!.length).toBeGreaterThan(10000)

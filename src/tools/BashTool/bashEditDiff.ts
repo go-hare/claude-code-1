@@ -710,6 +710,7 @@ export async function takeBashEditDiffSnapshot(
     }
   } catch (e) {
     if (linuxWatcher) {
+      linuxWatcher.failed = true
       closeAllLinuxWatchers(linuxWatcher)
     }
     if (privateDir) {

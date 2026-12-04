@@ -1,4 +1,9 @@
 import { logForDebugging } from '../../utils/debug.js'
+import { hasMatchingFunctionHook } from '../../utils/plugins/functionHooks/state.js'
+import {
+  dispatchUiTip,
+  type UiTipCandidate,
+} from '../../utils/plugins/functionHooks/uiRender.js'
 import { getReplDiffHost } from '../../utils/sessionHost.js'
 import { getSettings_DEPRECATED } from '../../utils/settings/settings.js'
 import {
@@ -200,6 +205,19 @@ function sanitizedTipAnalyticsId(tip: Tip): string {
   return tip.id
 }
 
+function uiTipSourceFor(id: string): UiTipCandidate['source'] {
+  if (id.startsWith('org-') || id.startsWith('override-')) {
+    return 'organization'
+  }
+  if (id.startsWith('marketplace-plugin:')) {
+    return 'marketplace'
+  }
+  if (id.startsWith('served-')) {
+    return 'served'
+  }
+  return 'shipped'
+}
+
 export async function getTipToShowOnSpinner(
   context: TipContext,
 ): Promise<Tip | undefined> {
@@ -210,6 +228,47 @@ export async function getTipToShowOnSpinner(
 
   // densable Vhe: Whe → qhe. Official picker has no force-id pin.
   const tips = await getRelevantTips(context)
+
+  // Official 2.1.334 (`q$t` in chunk-2jzab4yg.js): dispatch `ui.tip` mod
+  // hooks with `{ candidates }` whenever any `ui.tip` hook is registered.
+  if (hasMatchingFunctionHook('ui.tip')) {
+    const candidates: UiTipCandidate[] = tips.map(tip => {
+      const sessions = getSessionsSinceLastShown(tip.id)
+      return {
+        id: tip.id,
+        source: uiTipSourceFor(tip.id),
+        priority: tip.priority ?? 0,
+        ...(tip.label !== undefined ? { label: tip.label } : {}),
+        sessionsSinceShown: Number.isFinite(sessions) ? sessions : null,
+      }
+    })
+    const orgOrMarketplaceTips = tips.filter(t => {
+      const source = uiTipSourceFor(t.id)
+      return source === 'organization' || source === 'marketplace'
+    })
+    const picked = await dispatchUiTip(candidates, remaining => {
+      const byId = new Map(orgOrMarketplaceTips.map(t => [t.id, t]))
+      const matching = remaining
+        .map(c => byId.get(c.id))
+        .filter((t): t is Tip => t !== undefined)
+      return selectTipWithLongestTimeSinceShown(matching)?.id ?? null
+    })
+    if (picked.text !== undefined) {
+      const customText = picked.text
+      return {
+        id: `plugin-tip:${picked.id}`,
+        ...(picked.label !== undefined ? { label: picked.label } : {}),
+        content: async () => customText,
+        cooldownSessions: 0,
+        isRelevant: async () => true,
+      }
+    }
+    if (picked.id === null) {
+      return undefined
+    }
+    return tips.find(t => t.id === picked.id)
+  }
+
   if (tips.length === 0) {
     return undefined
   }
@@ -222,8 +281,10 @@ export function recordShownTip(
   surface: 'spinner' | 'startup' = 'spinner',
   _storageV5?: unknown,
 ): void {
-  // Record in history
-  recordTipShown(tip.id)
+  // Record in history (custom `plugin-tip:` tips are not persisted in shipped history)
+  if (!tip.id.startsWith('plugin-tip:')) {
+    recordTipShown(tip.id)
+  }
 
   // Log event for analytics
   logEvent('tengu_tip_shown', {

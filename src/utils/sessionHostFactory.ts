@@ -477,6 +477,7 @@ export class ExtensionsConfig {
   #n: string[] = []
   #o: string[] | undefined = undefined
   #r: string[] = []
+  #instructionDirs: string[] = []
   #i: unknown[] = []
   #a = false
   #s: unknown = undefined
@@ -519,6 +520,12 @@ export class ExtensionsConfig {
   replaceAdditionalDirectoriesForClaudeMd(e: string[]): void {
     this.#r = e
   }
+  instructionDirectories(): string[] {
+    return this.#instructionDirs
+  }
+  replaceInstructionDirectories(e: string[]): void {
+    this.#instructionDirs = e
+  }
   allowedChannels(): unknown[] {
     return this.#i
   }
@@ -555,6 +562,7 @@ export class ExtensionsConfig {
     this.#n = []
     this.clearSyncedPluginDirs()
     this.#r = []
+    this.#instructionDirs = []
     this.#i = []
     this.#a = false
     this.#s = undefined

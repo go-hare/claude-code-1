@@ -8,6 +8,14 @@ import { readdir, readFile, stat } from 'fs/promises'
 import { basename, dirname, join, resolve, sep } from 'path'
 import { setUseCoworkPlugins } from '../../bootstrap/state.js'
 import {
+  type BuiltinPluginOrgLock,
+  builtinListingOf,
+  getBuiltinPluginDisplayName,
+  getBuiltinPluginOrgLock,
+  isBuiltinPluginsInitialized,
+} from '../../plugins/builtinPlugins.js'
+import { isEnvTruthy } from '../../utils/envUtils.js'
+import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_PII_TAGGED,
   logEvent,
@@ -23,6 +31,7 @@ import {
   VALID_UPDATE_SCOPES,
 } from '../../services/plugins/pluginCliCommands.js'
 import {
+  type BuiltinPluginCategory,
   getPluginErrorMessage,
   getPluginWarningHint,
   getPluginWarningMessage,
@@ -398,12 +407,97 @@ async function measureDirectoryBytes(dirPath: string): Promise<number> {
   return total
 }
 
+export type BuiltinPluginListEntry = {
+  id: string
+  version: string
+  scope: 'user' | 'managed'
+  enabled: boolean
+  errors?: string[]
+  notes?: string[]
+  hasUserConfig?: boolean
+  displayName?: string
+  summary?: string
+  category?: BuiltinPluginCategory
+  defaultEnabled?: boolean
+  lock?: BuiltinPluginOrgLock
+}
+
+/**
+ * Official 2.1.334 (`chunk-mdqqrn12.js` `EYd`): build built-in plugin entries
+ * for `claude plugin list`. Locked-off built-ins (disabled via policySettings)
+ * are excluded unless `--json` and `--locked-off` are both passed (and not in
+ * remote mode).
+ */
+export function buildBuiltinPluginListEntries(params: {
+  allLoadedPlugins: readonly LoadedPlugin[]
+  loadErrors: readonly import('../../types/plugin.js').PluginError[]
+  loadWarnings: readonly import('../../types/plugin.js').PluginWarning[]
+  options: {
+    json?: boolean
+    cowork?: boolean
+    lockedOff?: boolean
+  }
+  isBuiltinInitialized?: boolean
+  isRemote?: boolean
+}): BuiltinPluginListEntry[] {
+  const includeBuiltins =
+    !params.options.cowork &&
+    (params.isBuiltinInitialized ?? isBuiltinPluginsInitialized())
+  if (!includeBuiltins) return []
+  const includeListingMeta =
+    Boolean(params.options.json) &&
+    !(params.isRemote ?? isEnvTruthy(process.env.CLAUDE_CODE_REMOTE))
+
+  return params.allLoadedPlugins
+    .filter(
+      p =>
+        p.isBuiltin === true &&
+        ((includeListingMeta && Boolean(params.options.lockedOff)) ||
+          getBuiltinPluginOrgLock(p.source) !== 'off'),
+    )
+    .sort((a, b) => a.source.localeCompare(b.source))
+    .map(p => {
+      const pErrors = params.loadErrors
+        .filter(
+          e => e.source === p.source || ('plugin' in e && e.plugin === p.name),
+        )
+        .map(getPluginErrorMessage)
+      const pNotes = params.loadWarnings
+        .filter(w => w.source === p.source || (w.plugin && w.plugin === p.name))
+        .map(getPluginWarningMessage)
+      const orgLock = getBuiltinPluginOrgLock(p.source)
+      const listing = includeListingMeta ? builtinListingOf(p) : undefined
+      const hasUserConfig =
+        p.manifest.userConfig !== undefined &&
+        Object.keys(p.manifest.userConfig).length > 0
+      return {
+        id: p.source,
+        version: p.manifest.version ?? 'unknown',
+        scope: orgLock !== undefined ? 'managed' : 'user',
+        enabled: p.enabled !== false,
+        ...(pErrors.length > 0 ? { errors: pErrors } : {}),
+        ...(pNotes.length > 0 ? { notes: pNotes } : {}),
+        ...(hasUserConfig ? { hasUserConfig: true } : {}),
+        ...(includeListingMeta
+          ? {
+              displayName: getBuiltinPluginDisplayName(p.name),
+              summary: listing?.summary,
+              category: listing?.group,
+              defaultEnabled: listing?.isOnByDefault,
+              ...(listing?.lock !== undefined ? { lock: listing.lock } : {}),
+            }
+          : {}),
+      }
+    })
+}
+
 // plugin list (lines 5217–5416)
 export async function pluginListHandler(options: {
   json?: boolean
   available?: boolean
   cowork?: boolean
   dataSize?: boolean | string
+  lockedOff?: boolean
 }): Promise<void> {
   if (options.cowork) setUseCoworkPlugins(true)
   logEvent('tengu_plugin_list_command', {})
@@ -456,25 +550,34 @@ export async function pluginListHandler(options: {
   const inlineLoadErrors = loadErrors.filter(
     e => e.source.endsWith('@inline') || e.source.startsWith('inline['),
   )
+  const builtinEntries = buildBuiltinPluginListEntries({
+    allLoadedPlugins,
+    loadErrors,
+    loadWarnings,
+    options,
+  })
 
   if (options.json) {
     // Create a map of plugin source to loaded plugin for quick lookup
     const loadedPluginMap = new Map(allLoadedPlugins.map(p => [p.source, p]))
 
-    const plugins: Array<{
-      id: string
-      version: string
-      scope: string
-      enabled: boolean
-      installPath: string
-      installedAt?: string
-      lastUpdated?: string
-      projectPath?: string
-      mcpServers?: Record<string, unknown>
-      errors?: string[]
-      warnings?: string[]
-      dataSizeBytes?: number
-    }> = []
+    const plugins: Array<
+      | {
+          id: string
+          version: string
+          scope: string
+          enabled: boolean
+          installPath: string
+          installedAt?: string
+          lastUpdated?: string
+          projectPath?: string
+          mcpServers?: Record<string, unknown>
+          errors?: string[]
+          warnings?: string[]
+          dataSizeBytes?: number
+        }
+      | BuiltinPluginListEntry
+    > = []
 
     const { getClaudeConfigHomeDir } = await import('../../utils/envUtils.js')
     for (const pluginId of pluginIds.sort()) {
@@ -616,6 +719,8 @@ export async function pluginListHandler(options: {
       })
     }
 
+    plugins.push(...builtinEntries)
+
     // If --available is set, also load available plugins from marketplaces
     if (options.available) {
       const available: Array<{
@@ -671,7 +776,8 @@ export async function pluginListHandler(options: {
   if (
     pluginIds.length === 0 &&
     inlinePlugins.length === 0 &&
-    syncedPlugins.length === 0
+    syncedPlugins.length === 0 &&
+    builtinEntries.length === 0
   ) {
     // inlineLoadErrors can exist with zero inline plugins (e.g. --plugin-dir
     // points at a nonexistent path). Don't early-exit over them — fall
@@ -851,6 +957,28 @@ export async function pluginListHandler(options: {
       printCli(
         `  ${figures.pointer} ${e.source}: ${figures.cross} ${getPluginErrorMessage(e)}\n`,
       )
+    }
+  }
+
+  if (builtinEntries.length > 0) {
+    printCli('Built-in plugins:\n')
+    for (const entry of builtinEntries) {
+      const status = entry.errors
+        ? formatCliError('failed to load')
+        : entry.enabled
+          ? formatCliSuccess('enabled')
+          : formatCliInactive('disabled')
+      printCli(`  ${figures.pointer} ${entry.id}`)
+      printCli(
+        `    Status: ${status}${entry.scope === 'managed' ? ' · required by your org' : ''}`,
+      )
+      for (const err of entry.errors ?? []) {
+        printCli(`    Error: ${err}`)
+      }
+      for (const note of entry.notes ?? []) {
+        printCli(`    Note: ${note}`)
+      }
+      printCli('')
     }
   }
 

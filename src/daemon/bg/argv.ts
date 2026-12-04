@@ -85,6 +85,7 @@ const ROOT_VALUE_OPTIONS = new Set([
   '--correlation-id',
   '--forward-home-settings',
   '--project-config-root',
+  '--instruction-dirs',
   '--attach-serve',
   '--runner-declares',
   '--session-began-as-copy',

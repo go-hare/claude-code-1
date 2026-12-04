@@ -1,30 +1,85 @@
 // Content for the claude-api bundled skill.
-// Each .md file is inlined as a string at build time via Bun's text loader.
-// densable 2.1.221 layout: language dirs use `{lang}/claude-api/*` + shared/*.
+// Each file is inlined as a string at build time via Bun's text loader.
+// Official 2.1.334 layout (`chunk-nw9w0abt.js`): `{lang}/{claude-api,managed-agents}/*` + `shared/*`.
 
+import skillPrompt from './claude-api/SKILL.md' with { type: 'text' }
+import csharpClaudeApiBatches from './claude-api/csharp/claude-api/batches.md' with {
+  type: 'text',
+}
+import csharpClaudeApiFilesApi from './claude-api/csharp/claude-api/files-api.md' with {
+  type: 'text',
+}
 import csharpClaudeApiOpentelemetry from './claude-api/csharp/claude-api/opentelemetry.md' with {
   type: 'text',
 }
-import csharpClaudeApi from './claude-api/csharp/claude-api/README.md' with {
+import csharpClaudeApiReadme from './claude-api/csharp/claude-api/README.md' with {
+  type: 'text',
+}
+import csharpClaudeApiStreaming from './claude-api/csharp/claude-api/streaming.md' with {
+  type: 'text',
+}
+import csharpClaudeApiToolUse from './claude-api/csharp/claude-api/tool-use.md' with {
   type: 'text',
 }
 import curlExamples from './claude-api/curl/examples.md' with { type: 'text' }
+import curlManagedAgents from './claude-api/curl/managed-agents.md' with {
+  type: 'text',
+}
+import goClaudeApiFilesApi from './claude-api/go/claude-api/files-api.md' with {
+  type: 'text',
+}
 import goClaudeApiOpentelemetry from './claude-api/go/claude-api/opentelemetry.md' with {
   type: 'text',
 }
-import goClaudeApi from './claude-api/go/claude-api/README.md' with {
+import goClaudeApiReadme from './claude-api/go/claude-api/README.md' with {
+  type: 'text',
+}
+import goClaudeApiStreaming from './claude-api/go/claude-api/streaming.md' with {
+  type: 'text',
+}
+import goClaudeApiToolUse from './claude-api/go/claude-api/tool-use.md' with {
+  type: 'text',
+}
+import goManagedAgentsReadme from './claude-api/go/managed-agents/README.md' with {
+  type: 'text',
+}
+import javaClaudeApiFilesApi from './claude-api/java/claude-api/files-api.md' with {
   type: 'text',
 }
 import javaClaudeApiOpentelemetry from './claude-api/java/claude-api/opentelemetry.md' with {
   type: 'text',
 }
-import javaClaudeApi from './claude-api/java/claude-api/README.md' with {
+import javaClaudeApiReadme from './claude-api/java/claude-api/README.md' with {
+  type: 'text',
+}
+import javaClaudeApiStreaming from './claude-api/java/claude-api/streaming.md' with {
+  type: 'text',
+}
+import javaClaudeApiToolUse from './claude-api/java/claude-api/tool-use.md' with {
+  type: 'text',
+}
+import javaManagedAgentsReadme from './claude-api/java/managed-agents/README.md' with {
+  type: 'text',
+}
+import phpClaudeApiBatches from './claude-api/php/claude-api/batches.md' with {
+  type: 'text',
+}
+import phpClaudeApiFilesApi from './claude-api/php/claude-api/files-api.md' with {
   type: 'text',
 }
 import phpClaudeApiOpentelemetry from './claude-api/php/claude-api/opentelemetry.md' with {
   type: 'text',
 }
-import phpClaudeApi from './claude-api/php/claude-api/README.md' with {
+import phpClaudeApiReadme from './claude-api/php/claude-api/README.md' with {
+  type: 'text',
+}
+import phpClaudeApiStreaming from './claude-api/php/claude-api/streaming.md' with {
+  type: 'text',
+}
+import phpClaudeApiToolUse from './claude-api/php/claude-api/tool-use.md' with {
+  type: 'text',
+}
+import phpManagedAgentsReadme from './claude-api/php/managed-agents/README.md' with {
   type: 'text',
 }
 import pythonClaudeApiBatches from './claude-api/python/claude-api/batches.md' with {
@@ -48,17 +103,34 @@ import pythonClaudeApiStreaming from './claude-api/python/claude-api/streaming.m
 import pythonClaudeApiToolUse from './claude-api/python/claude-api/tool-use.md' with {
   type: 'text',
 }
+import pythonManagedAgentsReadme from './claude-api/python/managed-agents/README.md' with {
+  type: 'text',
+}
 import rubyClaudeApiOpentelemetry from './claude-api/ruby/claude-api/opentelemetry.md' with {
   type: 'text',
 }
-import rubyClaudeApi from './claude-api/ruby/claude-api/README.md' with {
+import rubyClaudeApiReadme from './claude-api/ruby/claude-api/README.md' with {
   type: 'text',
 }
-import skillPrompt from './claude-api/SKILL.md' with { type: 'text' }
+import rubyClaudeApiStreaming from './claude-api/ruby/claude-api/streaming.md' with {
+  type: 'text',
+}
+import rubyClaudeApiToolUse from './claude-api/ruby/claude-api/tool-use.md' with {
+  type: 'text',
+}
+import rubyManagedAgentsReadme from './claude-api/ruby/managed-agents/README.md' with {
+  type: 'text',
+}
 import sharedAdminApi from './claude-api/shared/admin-api.md' with {
   type: 'text',
 }
 import sharedAgentDesign from './claude-api/shared/agent-design.md' with {
+  type: 'text',
+}
+import sharedAnthropicCli from './claude-api/shared/anthropic-cli.md' with {
+  type: 'text',
+}
+import sharedApiSignIn from './claude-api/shared/api-sign-in.md' with {
   type: 'text',
 }
 import sharedApiVersionMigration from './claude-api/shared/api-version-migration.md' with {
@@ -73,10 +145,34 @@ import sharedCostOptimization from './claude-api/shared/cost-optimization.md' wi
 import sharedErrorCodes from './claude-api/shared/error-codes.md' with {
   type: 'text',
 }
+import sharedEvalsBuildEval from './claude-api/shared/evals/build-eval.md' with {
+  type: 'text',
+}
+import sharedEvalsCostHillclimb from './claude-api/shared/evals/cost-hillclimb.md' with {
+  type: 'text',
+}
+import sharedEvalsEvalAudit from './claude-api/shared/evals/eval-audit.md' with {
+  type: 'text',
+}
+import sharedEvalsEvalHillclimb from './claude-api/shared/evals/eval-hillclimb.md' with {
+  type: 'text',
+}
+import sharedEvalsReportBuildReportLite from './claude-api/shared/evals/report/build-report-lite.mjs.txt' with {
+  type: 'text',
+}
+import sharedEvalsReportRunnerScaffold from './claude-api/shared/evals/report/runner-scaffold.mjs.txt' with {
+  type: 'text',
+}
+import sharedEvalsReportSchema from './claude-api/shared/evals/report/SCHEMA.md' with {
+  type: 'text',
+}
+import sharedGoogleCloudAnthropicManaged from './claude-api/shared/google-cloud-anthropic-managed.md' with {
+  type: 'text',
+}
 import sharedLatencyOptimization from './claude-api/shared/latency-optimization.md' with {
   type: 'text',
 }
-import sharedLatencyOptimizationProbe from './claude-api/shared/latency-optimization/latency_probe.py.txt' with {
+import sharedLatencyOptimizationLatencyProbe from './claude-api/shared/latency-optimization/latency_probe.py.txt' with {
   type: 'text',
 }
 import sharedLatencyOptimizationLevers from './claude-api/shared/latency-optimization/levers.md' with {
@@ -91,52 +187,94 @@ import sharedLatencyOptimizationSearch from './claude-api/shared/latency-optimiz
 import sharedLiveSources from './claude-api/shared/live-sources.md' with {
   type: 'text',
 }
+import sharedManagedAgentsApiReference from './claude-api/shared/managed-agents-api-reference.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsClientPatterns from './claude-api/shared/managed-agents-client-patterns.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsCore from './claude-api/shared/managed-agents-core.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsEnvironments from './claude-api/shared/managed-agents-environments.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsEvents from './claude-api/shared/managed-agents-events.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsMemory from './claude-api/shared/managed-agents-memory.md' with {
+  type: 'text',
+}
 import sharedManagedAgentsMultiagent from './claude-api/shared/managed-agents-multiagent.md' with {
   type: 'text',
 }
-import sharedQuickstartBugHunter from './claude-api/shared/managed-agents-quickstarts/bug-hunter.md' with {
+import sharedManagedAgentsOnboardingFromQuickstart from './claude-api/shared/managed-agents-onboarding-from-quickstart.md' with {
   type: 'text',
 }
-import sharedQuickstartContractTracker from './claude-api/shared/managed-agents-quickstarts/contract-tracker.md' with {
+import sharedManagedAgentsOnboardingFromUrl from './claude-api/shared/managed-agents-onboarding-from-url.md' with {
   type: 'text',
 }
-import sharedQuickstartDataAnalyst from './claude-api/shared/managed-agents-quickstarts/data-analyst.md' with {
+import sharedManagedAgentsOnboarding from './claude-api/shared/managed-agents-onboarding.md' with {
   type: 'text',
 }
-import sharedQuickstartDeepResearcher from './claude-api/shared/managed-agents-quickstarts/deep-researcher.md' with {
+import sharedManagedAgentsOutcomes from './claude-api/shared/managed-agents-outcomes.md' with {
   type: 'text',
 }
-import sharedQuickstartFieldMonitor from './claude-api/shared/managed-agents-quickstarts/field-monitor.md' with {
+import sharedManagedAgentsOverview from './claude-api/shared/managed-agents-overview.md' with {
   type: 'text',
 }
-import sharedQuickstartIncidentCommander from './claude-api/shared/managed-agents-quickstarts/incident-commander.md' with {
+import sharedManagedAgentsQuickstartsBugHunter from './claude-api/shared/managed-agents-quickstarts/bug-hunter.md' with {
   type: 'text',
 }
-import sharedQuickstartSprintRetroFacilitator from './claude-api/shared/managed-agents-quickstarts/sprint-retro-facilitator.md' with {
+import sharedManagedAgentsQuickstartsContractTracker from './claude-api/shared/managed-agents-quickstarts/contract-tracker.md' with {
   type: 'text',
 }
-import sharedQuickstartStockWatchlistScanner from './claude-api/shared/managed-agents-quickstarts/stock-watchlist-scanner.md' with {
+import sharedManagedAgentsQuickstartsDataAnalyst from './claude-api/shared/managed-agents-quickstarts/data-analyst.md' with {
   type: 'text',
 }
-import sharedQuickstartStructuredExtractor from './claude-api/shared/managed-agents-quickstarts/structured-extractor.md' with {
+import sharedManagedAgentsQuickstartsDeepResearcher from './claude-api/shared/managed-agents-quickstarts/deep-researcher.md' with {
   type: 'text',
 }
-import sharedQuickstartSupportAgent from './claude-api/shared/managed-agents-quickstarts/support-agent.md' with {
+import sharedManagedAgentsQuickstartsFieldMonitor from './claude-api/shared/managed-agents-quickstarts/field-monitor.md' with {
   type: 'text',
 }
-import sharedQuickstartSupportToEngEscalator from './claude-api/shared/managed-agents-quickstarts/support-to-eng-escalator.md' with {
+import sharedManagedAgentsQuickstartsIncidentCommander from './claude-api/shared/managed-agents-quickstarts/incident-commander.md' with {
   type: 'text',
 }
-import sharedQuickstartVideoExplainerMaker from './claude-api/shared/managed-agents-quickstarts/video-explainer-maker.md' with {
+import sharedManagedAgentsQuickstartsSprintRetroFacilitator from './claude-api/shared/managed-agents-quickstarts/sprint-retro-facilitator.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsQuickstartsStockWatchlistScanner from './claude-api/shared/managed-agents-quickstarts/stock-watchlist-scanner.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsQuickstartsStructuredExtractor from './claude-api/shared/managed-agents-quickstarts/structured-extractor.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsQuickstartsSupportAgent from './claude-api/shared/managed-agents-quickstarts/support-agent.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsQuickstartsSupportToEngEscalator from './claude-api/shared/managed-agents-quickstarts/support-to-eng-escalator.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsQuickstartsVideoExplainerMaker from './claude-api/shared/managed-agents-quickstarts/video-explainer-maker.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsScheduledDeployments from './claude-api/shared/managed-agents-scheduled-deployments.md' with {
   type: 'text',
 }
 import sharedManagedAgentsSecure from './claude-api/shared/managed-agents-secure.md' with {
   type: 'text',
 }
-import sharedManagedAgentsSelfHosted from './claude-api/shared/managed-agents-self-hosted-sandboxes.md' with {
+import sharedManagedAgentsSelfHostedSandboxes from './claude-api/shared/managed-agents-self-hosted-sandboxes.md' with {
   type: 'text',
 }
 import sharedManagedAgentsTools from './claude-api/shared/managed-agents-tools.md' with {
+  type: 'text',
+}
+import sharedManagedAgentsWebhooks from './claude-api/shared/managed-agents-webhooks.md' with {
+  type: 'text',
+}
+import sharedMessageThreads from './claude-api/shared/message-threads.md' with {
   type: 'text',
 }
 import sharedModelMigration from './claude-api/shared/model-migration.md' with {
@@ -144,6 +282,21 @@ import sharedModelMigration from './claude-api/shared/model-migration.md' with {
 }
 import sharedModels from './claude-api/shared/models.md' with { type: 'text' }
 import sharedOpentelemetry from './claude-api/shared/opentelemetry.md' with {
+  type: 'text',
+}
+import sharedPlatformAvailability from './claude-api/shared/platform-availability.md' with {
+  type: 'text',
+}
+import sharedPreservedThinkingMigration from './claude-api/shared/preserved-thinking-migration.md' with {
+  type: 'text',
+}
+import sharedPreservedThinkingMigrationCauses from './claude-api/shared/preserved-thinking-migration/causes.md' with {
+  type: 'text',
+}
+import sharedPreservedThinkingMigrationDropBlockProbe from './claude-api/shared/preserved-thinking-migration/drop_block_probe.py.txt' with {
+  type: 'text',
+}
+import sharedPreservedThinkingMigrationPrefixDiff from './claude-api/shared/preserved-thinking-migration/prefix_diff.py.txt' with {
   type: 'text',
 }
 import sharedPromptAudit from './claude-api/shared/prompt-audit.md' with {
@@ -176,27 +329,38 @@ import typescriptClaudeApiStreaming from './claude-api/typescript/claude-api/str
 import typescriptClaudeApiToolUse from './claude-api/typescript/claude-api/tool-use.md' with {
   type: 'text',
 }
+import typescriptManagedAgentsReadme from './claude-api/typescript/managed-agents/README.md' with {
+  type: 'text',
+}
 
 // @[MODEL LAUNCH]: Update the model IDs/names below. These are substituted into {{VAR}}
 // placeholders in the .md files at runtime before the skill prompt is sent.
 // After updating these constants, manually update the two files that still hardcode models:
 //   - claude-api/SKILL.md (Current Models pricing table)
 //   - claude-api/shared/models.md (full model catalog with legacy versions and alias mappings)
-// densable 2.1.219 #23 — default Opus 5 + migration path from Opus 4.8; Sonnet 5 current.
+// Official 2.1.334 (`Bh` in chunk-nw9w0abt.js): full 18-key model catalog vars
+// (plus SONNET_NEXT_* aliases for sdk-upgrade templates).
 export const SKILL_MODEL_VARS = {
-  OPUS_ID: 'claude-opus-5',
-  OPUS_NAME: 'Claude Opus 5',
-  PREV_OPUS_ID: 'claude-opus-4-8',
-  PREV_OPUS_NAME: 'Claude Opus 4.8',
-  SONNET_ID: 'claude-sonnet-5',
-  SONNET_NAME: 'Claude Sonnet 5',
-  // densable also aliases SONNET_NEXT_* to the current Sonnet 5 id/name.
-  SONNET_NEXT_ID: 'claude-sonnet-5',
-  SONNET_NEXT_NAME: 'Claude Sonnet 5',
-  HAIKU_ID: 'claude-haiku-4-5',
-  HAIKU_NAME: 'Claude Haiku 4.5',
-  // Previous Sonnet ID — used in "do not append date suffixes" example in SKILL.md.
-  PREV_SONNET_ID: 'claude-sonnet-4-6',
+  FABLE_ID: 'claude-fable-5-2',
+  FABLE_NAME: 'Claude Fable 5.2',
+  MYTHOS_ID: 'claude-mythos-5-2',
+  MYTHOS_NAME: 'Claude Mythos 5.2',
+  PREV_FABLE_ID: 'claude-fable-5-1',
+  PREV_FABLE_NAME: 'Claude Fable 5.1',
+  PREV_MYTHOS_ID: 'claude-mythos-5-1',
+  PREV_MYTHOS_NAME: 'Claude Mythos 5.1',
+  OPUS_ID: 'claude-opus-5-5',
+  OPUS_NAME: 'Claude Opus 5.5',
+  PREV_OPUS_ID: 'claude-opus-5',
+  PREV_OPUS_NAME: 'Claude Opus 5',
+  SONNET_ID: 'claude-sonnet-5-5',
+  SONNET_NAME: 'Claude Sonnet 5.5',
+  HAIKU_ID: 'claude-haiku-5-5',
+  HAIKU_NAME: 'Claude Haiku 5.5',
+  PREV_SONNET_ID: 'claude-sonnet-5',
+  PREV_SONNET_NAME: 'Claude Sonnet 5',
+  SONNET_NEXT_ID: 'claude-sonnet-5-5',
+  SONNET_NEXT_NAME: 'Claude Sonnet 5.5',
 } satisfies Record<string, string>
 
 export const SKILL_PROMPT: string = skillPrompt
@@ -210,77 +374,136 @@ export {
 } from './claudeApi.js'
 
 export const SKILL_FILES: Record<string, string> = {
+  'csharp/claude-api/batches.md': csharpClaudeApiBatches,
+  'csharp/claude-api/files-api.md': csharpClaudeApiFilesApi,
   'csharp/claude-api/opentelemetry.md': csharpClaudeApiOpentelemetry,
-  'csharp/claude-api/README.md': csharpClaudeApi,
+  'csharp/claude-api/README.md': csharpClaudeApiReadme,
+  'csharp/claude-api/streaming.md': csharpClaudeApiStreaming,
+  'csharp/claude-api/tool-use.md': csharpClaudeApiToolUse,
   'curl/examples.md': curlExamples,
+  'curl/managed-agents.md': curlManagedAgents,
+  'go/claude-api/files-api.md': goClaudeApiFilesApi,
   'go/claude-api/opentelemetry.md': goClaudeApiOpentelemetry,
-  'go/claude-api/README.md': goClaudeApi,
+  'go/claude-api/README.md': goClaudeApiReadme,
+  'go/claude-api/streaming.md': goClaudeApiStreaming,
+  'go/claude-api/tool-use.md': goClaudeApiToolUse,
+  'go/managed-agents/README.md': goManagedAgentsReadme,
+  'java/claude-api/files-api.md': javaClaudeApiFilesApi,
   'java/claude-api/opentelemetry.md': javaClaudeApiOpentelemetry,
-  'java/claude-api/README.md': javaClaudeApi,
+  'java/claude-api/README.md': javaClaudeApiReadme,
+  'java/claude-api/streaming.md': javaClaudeApiStreaming,
+  'java/claude-api/tool-use.md': javaClaudeApiToolUse,
+  'java/managed-agents/README.md': javaManagedAgentsReadme,
+  'php/claude-api/batches.md': phpClaudeApiBatches,
+  'php/claude-api/files-api.md': phpClaudeApiFilesApi,
   'php/claude-api/opentelemetry.md': phpClaudeApiOpentelemetry,
-  'php/claude-api/README.md': phpClaudeApi,
-  'python/claude-api/README.md': pythonClaudeApiReadme,
-  'python/claude-api/sdk-upgrade.md': pythonClaudeApiSdkUpgrade,
+  'php/claude-api/README.md': phpClaudeApiReadme,
+  'php/claude-api/streaming.md': phpClaudeApiStreaming,
+  'php/claude-api/tool-use.md': phpClaudeApiToolUse,
+  'php/managed-agents/README.md': phpManagedAgentsReadme,
   'python/claude-api/batches.md': pythonClaudeApiBatches,
   'python/claude-api/files-api.md': pythonClaudeApiFilesApi,
   'python/claude-api/opentelemetry.md': pythonClaudeApiOpentelemetry,
+  'python/claude-api/README.md': pythonClaudeApiReadme,
+  'python/claude-api/sdk-upgrade.md': pythonClaudeApiSdkUpgrade,
   'python/claude-api/streaming.md': pythonClaudeApiStreaming,
   'python/claude-api/tool-use.md': pythonClaudeApiToolUse,
+  'python/managed-agents/README.md': pythonManagedAgentsReadme,
   'ruby/claude-api/opentelemetry.md': rubyClaudeApiOpentelemetry,
-  'ruby/claude-api/README.md': rubyClaudeApi,
+  'ruby/claude-api/README.md': rubyClaudeApiReadme,
+  'ruby/claude-api/streaming.md': rubyClaudeApiStreaming,
+  'ruby/claude-api/tool-use.md': rubyClaudeApiToolUse,
+  'ruby/managed-agents/README.md': rubyManagedAgentsReadme,
   'shared/admin-api.md': sharedAdminApi,
   'shared/agent-design.md': sharedAgentDesign,
+  'shared/anthropic-cli.md': sharedAnthropicCli,
+  'shared/api-sign-in.md': sharedApiSignIn,
   'shared/api-version-migration.md': sharedApiVersionMigration,
   'shared/claude-platform-on-aws.md': sharedClaudePlatformOnAws,
   'shared/cost-optimization.md': sharedCostOptimization,
   'shared/error-codes.md': sharedErrorCodes,
+  'shared/evals/build-eval.md': sharedEvalsBuildEval,
+  'shared/evals/cost-hillclimb.md': sharedEvalsCostHillclimb,
+  'shared/evals/eval-audit.md': sharedEvalsEvalAudit,
+  'shared/evals/eval-hillclimb.md': sharedEvalsEvalHillclimb,
+  'shared/evals/report/build-report-lite.mjs': sharedEvalsReportBuildReportLite,
+  'shared/evals/report/runner-scaffold.mjs': sharedEvalsReportRunnerScaffold,
+  'shared/evals/report/SCHEMA.md': sharedEvalsReportSchema,
+  'shared/google-cloud-anthropic-managed.md': sharedGoogleCloudAnthropicManaged,
   'shared/latency-optimization.md': sharedLatencyOptimization,
   'shared/latency-optimization/latency_probe.py':
-    sharedLatencyOptimizationProbe,
+    sharedLatencyOptimizationLatencyProbe,
   'shared/latency-optimization/levers.md': sharedLatencyOptimizationLevers,
   'shared/latency-optimization/measuring.md':
     sharedLatencyOptimizationMeasuring,
   'shared/latency-optimization/search.md': sharedLatencyOptimizationSearch,
   'shared/live-sources.md': sharedLiveSources,
+  'shared/managed-agents-api-reference.md': sharedManagedAgentsApiReference,
+  'shared/managed-agents-client-patterns.md': sharedManagedAgentsClientPatterns,
+  'shared/managed-agents-core.md': sharedManagedAgentsCore,
+  'shared/managed-agents-environments.md': sharedManagedAgentsEnvironments,
+  'shared/managed-agents-events.md': sharedManagedAgentsEvents,
+  'shared/managed-agents-memory.md': sharedManagedAgentsMemory,
   'shared/managed-agents-multiagent.md': sharedManagedAgentsMultiagent,
-  'shared/managed-agents-quickstarts/bug-hunter.md': sharedQuickstartBugHunter,
+  'shared/managed-agents-onboarding-from-quickstart.md':
+    sharedManagedAgentsOnboardingFromQuickstart,
+  'shared/managed-agents-onboarding-from-url.md':
+    sharedManagedAgentsOnboardingFromUrl,
+  'shared/managed-agents-onboarding.md': sharedManagedAgentsOnboarding,
+  'shared/managed-agents-outcomes.md': sharedManagedAgentsOutcomes,
+  'shared/managed-agents-overview.md': sharedManagedAgentsOverview,
+  'shared/managed-agents-quickstarts/bug-hunter.md':
+    sharedManagedAgentsQuickstartsBugHunter,
   'shared/managed-agents-quickstarts/contract-tracker.md':
-    sharedQuickstartContractTracker,
+    sharedManagedAgentsQuickstartsContractTracker,
   'shared/managed-agents-quickstarts/data-analyst.md':
-    sharedQuickstartDataAnalyst,
+    sharedManagedAgentsQuickstartsDataAnalyst,
   'shared/managed-agents-quickstarts/deep-researcher.md':
-    sharedQuickstartDeepResearcher,
+    sharedManagedAgentsQuickstartsDeepResearcher,
   'shared/managed-agents-quickstarts/field-monitor.md':
-    sharedQuickstartFieldMonitor,
+    sharedManagedAgentsQuickstartsFieldMonitor,
   'shared/managed-agents-quickstarts/incident-commander.md':
-    sharedQuickstartIncidentCommander,
+    sharedManagedAgentsQuickstartsIncidentCommander,
   'shared/managed-agents-quickstarts/sprint-retro-facilitator.md':
-    sharedQuickstartSprintRetroFacilitator,
+    sharedManagedAgentsQuickstartsSprintRetroFacilitator,
   'shared/managed-agents-quickstarts/stock-watchlist-scanner.md':
-    sharedQuickstartStockWatchlistScanner,
+    sharedManagedAgentsQuickstartsStockWatchlistScanner,
   'shared/managed-agents-quickstarts/structured-extractor.md':
-    sharedQuickstartStructuredExtractor,
+    sharedManagedAgentsQuickstartsStructuredExtractor,
   'shared/managed-agents-quickstarts/support-agent.md':
-    sharedQuickstartSupportAgent,
+    sharedManagedAgentsQuickstartsSupportAgent,
   'shared/managed-agents-quickstarts/support-to-eng-escalator.md':
-    sharedQuickstartSupportToEngEscalator,
+    sharedManagedAgentsQuickstartsSupportToEngEscalator,
   'shared/managed-agents-quickstarts/video-explainer-maker.md':
-    sharedQuickstartVideoExplainerMaker,
+    sharedManagedAgentsQuickstartsVideoExplainerMaker,
+  'shared/managed-agents-scheduled-deployments.md':
+    sharedManagedAgentsScheduledDeployments,
   'shared/managed-agents-secure.md': sharedManagedAgentsSecure,
   'shared/managed-agents-self-hosted-sandboxes.md':
-    sharedManagedAgentsSelfHosted,
+    sharedManagedAgentsSelfHostedSandboxes,
   'shared/managed-agents-tools.md': sharedManagedAgentsTools,
+  'shared/managed-agents-webhooks.md': sharedManagedAgentsWebhooks,
+  'shared/message-threads.md': sharedMessageThreads,
   'shared/model-migration.md': sharedModelMigration,
   'shared/models.md': sharedModels,
   'shared/opentelemetry.md': sharedOpentelemetry,
+  'shared/platform-availability.md': sharedPlatformAvailability,
+  'shared/preserved-thinking-migration.md': sharedPreservedThinkingMigration,
+  'shared/preserved-thinking-migration/causes.md':
+    sharedPreservedThinkingMigrationCauses,
+  'shared/preserved-thinking-migration/drop_block_probe.py':
+    sharedPreservedThinkingMigrationDropBlockProbe,
+  'shared/preserved-thinking-migration/prefix_diff.py':
+    sharedPreservedThinkingMigrationPrefixDiff,
   'shared/prompt-audit.md': sharedPromptAudit,
   'shared/prompt-caching.md': sharedPromptCaching,
   'shared/token-counting.md': sharedTokenCounting,
   'shared/tool-use-concepts.md': sharedToolUseConcepts,
-  'typescript/claude-api/README.md': typescriptClaudeApiReadme,
   'typescript/claude-api/batches.md': typescriptClaudeApiBatches,
   'typescript/claude-api/files-api.md': typescriptClaudeApiFilesApi,
   'typescript/claude-api/opentelemetry.md': typescriptClaudeApiOpentelemetry,
+  'typescript/claude-api/README.md': typescriptClaudeApiReadme,
   'typescript/claude-api/streaming.md': typescriptClaudeApiStreaming,
   'typescript/claude-api/tool-use.md': typescriptClaudeApiToolUse,
+  'typescript/managed-agents/README.md': typescriptManagedAgentsReadme,
 }

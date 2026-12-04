@@ -362,6 +362,9 @@ export type CodeModeEvalBinding = {
   getStopMessage: () => string
   isOverMemory: (isFirstRead: boolean) => boolean
   guardedCall: (toolName: unknown, input?: unknown) => Promise<unknown>
+  readFileForBatchEdit?: (
+    filePath: string,
+  ) => Promise<{ content?: string; error?: string }>
   dispatchDollar: (first: unknown, values: unknown[]) => CodeModeShellRunner
 }
 

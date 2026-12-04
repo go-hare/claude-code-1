@@ -927,20 +927,6 @@ export const NodeFsOperations: FsOperations = {
   },
 
   async readFile(fsPath, options) {
-    // Official 2.1.334 #10: guard async UTF-8 text reads against unserved
-    // named pipes (FIFOs) so reading a FIFO times out after 20s instead of
-    // hanging indefinitely in `fs.promises.readFile`.
-    if (
-      process.platform !== 'win32' &&
-      (options.encoding === 'utf8' || options.encoding === 'utf-8')
-    ) {
-      const st = await statPromise(fsPath).catch(() => null)
-      if (st?.isFIFO()) {
-        const { readTextFileWithFifoTimeout } = await import('./file.js')
-        const { content } = await readTextFileWithFifoTimeout(fsPath)
-        return content
-      }
-    }
     return readFilePromise(fsPath, { encoding: options.encoding })
   },
 

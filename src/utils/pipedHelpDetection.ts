@@ -96,6 +96,7 @@ const VALUE_TAKING_OPTIONS = new Set<string>([
   '--metadata',
   '--forward-home-settings',
   '--project-config-root',
+  '--instruction-dirs',
   '--attach-serve',
   '--runner-declares',
   '--session-began-as-copy',

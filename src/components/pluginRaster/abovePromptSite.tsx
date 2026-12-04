@@ -49,7 +49,7 @@ import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js';
 import { useNotifications } from '../../context/notifications.js';
 import { useAppState } from '../../state/AppState.js';
 import { dispatchUiKeyEvent, isUiKeyWayOut } from '../../utils/plugins/functionHooks/uiRender.js';
-import { resolvePaneInkKeyName } from './paneSite.js';
+import { resolveKeyHoldUiKeyName, resolvePaneInkKeyName } from './paneSite.js';
 import {
   getPromptInputStoreValue,
   setPromptInputStoreValue,
@@ -812,14 +812,18 @@ export function PluginAbovePromptSite({
     return keybindingCtx?.invokeAction(action) === true;
   };
 
+  const isAbovePromptSeatActive = (): boolean =>
+    abovePromptUiKeyActive && focusIndexRef.current !== null && getPanesState().focusedId === null;
+
   // Official 2.1.334 (`Zv` in chunk-2jzab4yg.js, #179): register on App's
   // `askKeys` KeyHold so unconsumed keys replay cleanly to band hotkeys and
-  // downstream handlers instead of being swallowed.
-  const abovePromptAskerRef = useRef<KeyHoldAsker | null>(null);
+  // downstream handlers instead of being swallowed, and stay inactive whenever
+  // AbovePrompt is unfocused or a Pane is focused (single active seat).
   const abovePromptAskerImpl: KeyHoldAsker = {
-    seat: () => (abovePromptUiKeyActive ? 'AbovePrompt:above-prompt' : undefined),
+    seat: () => (isAbovePromptSeatActive() ? 'AbovePrompt:above-prompt' : undefined),
     isWayOut(holdKey: KeyHoldKey) {
-      const keyName = holdKey.name !== '' ? holdKey.name.toLowerCase() : holdKey.key;
+      const keyName = resolveKeyHoldUiKeyName(holdKey);
+      if (keyName === undefined) return false;
       const defaultAction = resolveAbovePromptDefaultAction(keyName, holdKey.shift);
       return isUiKeyWayOut({
         key: keyName,
@@ -828,11 +832,12 @@ export function PluginAbovePromptSite({
       });
     },
     askFor(holdKey: KeyHoldKey) {
-      if (!abovePromptUiKeyActive || holdKey.superKey) return undefined;
+      if (!isAbovePromptSeatActive() || holdKey.superKey) return undefined;
       if (keybindingCtx?.pendingChord !== null && keybindingCtx?.pendingChord !== undefined) {
         return undefined;
       }
-      const keyName = holdKey.name !== '' ? holdKey.name.toLowerCase() : holdKey.key;
+      const keyName = resolveKeyHoldUiKeyName(holdKey);
+      if (keyName === undefined) return undefined;
       const defaultAction = resolveAbovePromptDefaultAction(keyName, holdKey.shift);
       const uiKeyInput = {
         key: keyName,
@@ -860,20 +865,15 @@ export function PluginAbovePromptSite({
       };
     },
   };
-  if (abovePromptAskerRef.current === null) {
-    abovePromptAskerRef.current = { ...abovePromptAskerImpl };
-  } else {
-    Object.assign(abovePromptAskerRef.current, abovePromptAskerImpl);
-  }
+  const [abovePromptAsker] = useState<KeyHoldAsker>(() => ({ ...abovePromptAskerImpl }));
   useLayoutEffect(() => {
-    const asker = abovePromptAskerRef.current;
-    if (!askKeys || !asker) return;
-    return askKeys(asker);
-  }, [askKeys]);
+    Object.assign(abovePromptAsker, abovePromptAskerImpl);
+  });
+  useLayoutEffect(() => askKeys?.(abovePromptAsker), [askKeys, abovePromptAsker]);
 
   useInput(
     (input, key, event) => {
-      if (!askKeys && !event.isReplayed) {
+      if (!askKeys && !event.isReplayed && isAbovePromptSeatActive()) {
         const keyName = resolvePaneInkKeyName(input, key);
         const defaultAction = resolveAbovePromptDefaultAction(keyName, key.shift);
         const uiKeyInput = {

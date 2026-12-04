@@ -4,6 +4,7 @@ import {
   setInlinePlugins,
   setInlinePluginsNoMcp,
   setInlinePluginUrls,
+  setInstructionDirectories,
 } from '../../bootstrap/state.js'
 import { init } from '../../entrypoints/init.js'
 import { loadPolicyLimits } from '../../services/policyLimits/index.js'
@@ -107,6 +108,13 @@ export function registerPreActionHook(program: CommanderCommand): void {
     // before .option('--plugin-dir', ...) in the chain — extra-typings
     // builds the type as options are added. Narrow with a runtime guard;
     // the collect accumulator + [] default guarantee string[] in practice.
+    const instructionDirs = thisCommand.getOptionValue('instructionDirs')
+    if (
+      Array.isArray(instructionDirs) &&
+      instructionDirs.every((p: unknown) => typeof p === 'string')
+    ) {
+      setInstructionDirectories(instructionDirs as string[])
+    }
     const pluginDir = concatPluginDirs(
       thisCommand.getOptionValue('pluginDir'),
       appliedInitialize?.pluginDirs,

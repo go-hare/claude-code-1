@@ -173,6 +173,101 @@ export function isPluginBlockedProcessEnvVar(
 }
 
 /**
+ * Official 2.1.334 (`Dn` / `N7t` / `d5e` in chunk-2jzab4yg.js & `Bfr` in chunk-7qdj875k.js):
+ * prefix for isolated child env carrier variables.
+ */
+export const CLAUDE_CODE_CHILD_ENV_PREFIX = 'CLAUDE_CODE_CHILD_ENV_'
+
+/**
+ * Official 2.1.334 (`N7t` in chunk-2jzab4yg.js): env names that are not valid
+ * POSIX shell identifiers, start with a digit or `BASH`, or are special shell
+ * variables (`SHELLOPTS`, `ENV`, `IFS`, `PS*`, `*IGNORE`, `POSIXLY_CORRECT`,
+ * `TMOUT`, `OPTIND`, `PWD`/`OLDPWD`, `SHLVL`, `_`/`h`/`s`/`w`).
+ */
+const SHELL_UNSAFE_ENV_NAME_RE =
+  /\W|^(\d|BASH)|^(SHELLOPTS|ENV|IFS|PS\d|\w*IGNORE|POSIXLY_CORRECT|TMOUT|OPTIND|(OLD)?PWD|SHLVL|[_hsw])$/
+
+const VALID_SHELL_IDENTIFIER_RE = /^[A-Za-z_]\w*$/
+
+export function needsChildEnvIsolation(
+  key: string,
+  value: string | undefined,
+): boolean {
+  if (value === undefined) return false
+  if (key.startsWith(CLAUDE_CODE_CHILD_ENV_PREFIX)) return false
+  return SHELL_UNSAFE_ENV_NAME_RE.test(key) || value.startsWith('() {')
+}
+
+/**
+ * Official 2.1.334 (`d5e` in chunk-2jzab4yg.js): when spawning a plugin child
+ * process on POSIX with any invalid shell variable name, `"() {"` Shellshock
+ * function value, or shell-sensitive custom env var, pack isolated entries into
+ * `CLAUDE_CODE_CHILD_ENV_<n>=<key>=<value>` carriers and exec via `/bin/sh` +
+ * `/usr/bin/env -u CLAUDE_CODE_CHILD_ENV_<n> -- "$CLAUDE_CODE_CHILD_ENV_<n>" "$@"`
+ * so the shell never evaluates `"() {"` or drops/corrupts unsafe names, and the
+ * target child receives the exact intended env with zero carrier leak.
+ */
+export function isolatePluginChildEnv(
+  bin: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  customKeys?: ReadonlySet<string>,
+): {
+  bin: string
+  args: string[]
+  env: NodeJS.ProcessEnv
+  isolatedCount: number
+} {
+  if (process.platform === 'win32') {
+    return { bin, args, env, isolatedCount: 0 }
+  }
+  // POSIX `/usr/bin/env` treats a command operand starting with `=` or matching `-`
+  // even after `--` as an assignment / empty option rather than an executable.
+  if (bin === '-' || bin.includes('=')) {
+    throw new Error(
+      `process command ${JSON.stringify(bin)} cannot contain '=' or be '-'`,
+    )
+  }
+  const entries = Object.entries(env)
+  const hasTrigger = entries.some(
+    ([k, v]) =>
+      v !== undefined &&
+      !k.startsWith(CLAUDE_CODE_CHILD_ENV_PREFIX) &&
+      (!VALID_SHELL_IDENTIFIER_RE.test(k) ||
+        v.startsWith('() {') ||
+        (customKeys?.has(k) === true && SHELL_UNSAFE_ENV_NAME_RE.test(k))),
+  )
+  if (!hasTrigger) {
+    return { bin, args, env, isolatedCount: 0 }
+  }
+  const safeEntries: Array<[string, string | undefined]> = []
+  const carriers: Array<[string, string]> = []
+  for (const [k, v] of entries) {
+    if (v !== undefined && needsChildEnvIsolation(k, v)) {
+      carriers.push([
+        `${CLAUDE_CODE_CHILD_ENV_PREFIX}${carriers.length}`,
+        `${k}=${v}`,
+      ])
+    } else {
+      safeEntries.push([k, v])
+    }
+  }
+  const script = [
+    'exec /usr/bin/env -u PWD -u OLDPWD -u SHLVL -u _',
+    ...carriers.map(([carrier]) => `-u ${carrier}`),
+    '--',
+    ...carriers.map(([carrier]) => `"$${carrier}"`),
+    '"$@"',
+  ].join(' ')
+  return {
+    bin: '/bin/sh',
+    args: ['-c', script, 'sh', bin, ...args],
+    env: Object.fromEntries([...safeEntries, ...carriers]),
+    isolatedCount: carriers.length,
+  }
+}
+
+/**
  * Official 2.1.334 (`af` in chunk-7qdj875k.js): ANSI-C `$'...'` quote a single
  * argv token safely for `/bin/sh` / `bash` sandbox wrapping.
  */
@@ -187,14 +282,20 @@ function ansiCQuote(arg: string): string {
 
 /**
  * Official 2.1.334 (`Bfr`, #169): wrap a plugin command argv with
- * `SandboxManager.wrapWithSandbox` when `sandbox: true`. Throws if sandboxing
- * is unavailable/disabled or argv/env is unspellable.
+ * `SandboxManager.wrapWithSandbox` when `sandbox: true`, isolating custom env
+ * entries via `CLAUDE_CODE_CHILD_ENV_<n>` carrier variables. Throws if
+ * sandboxing is unavailable/disabled or argv/env is unspellable.
  */
 export async function buildSandboxedPluginCommand(
   command: string[],
   customEnv: Record<string, string>,
   hasInput: boolean,
-): Promise<{ shell: string; args: string[] }> {
+): Promise<{
+  shell: string
+  args: string[]
+  carrierEnv: Record<string, string>
+  isolatedKeys: string[]
+}> {
   if (process.platform === 'win32') {
     throw new Error('the sandbox is off or not available in this session')
   }
@@ -210,14 +311,29 @@ export async function buildSandboxedPluginCommand(
     throw new Error('a sandboxed command cannot hold a NUL byte')
   }
   const envEntries = Object.entries(customEnv)
-  if (envEntries.some(([k]) => !/^[A-Za-z_]\w*$/.test(k))) {
+  if (envEntries.some(([k]) => !VALID_SHELL_IDENTIFIER_RE.test(k))) {
     throw new Error(
       'a sandboxed env name is letters, digits and "_", with no digit first',
     )
   }
-  const execLine = `exec /usr/bin/env -- ${command.map(ansiCQuote).join(' ')}${hasInput ? ' <&0' : ''}`
+  const carrierEnv: Record<string, string> = {}
+  const isolatedKeys: string[] = []
+  const exportLines: string[] = []
+  const unsetFlags: string[] = []
+  for (let i = 0; i < envEntries.length; i += 1) {
+    const [k, v] = envEntries[i]!
+    const carrier = `${CLAUDE_CODE_CHILD_ENV_PREFIX}${i}`
+    carrierEnv[carrier] = v
+    isolatedKeys.push(k)
+    exportLines.push(`\\builtin export ${k}="\${${carrier}?}"`)
+    unsetFlags.push(`-u ${carrier} `)
+  }
+  const execLine = [
+    ...exportLines,
+    `\\exec /usr/bin/env ${unsetFlags.join('')}-- ${command.map(ansiCQuote).join(' ')}${hasInput ? ' <&0' : ''}`,
+  ].join(' && ')
   const wrapped = await SandboxManager.wrapWithSandbox(execLine)
-  return { shell: 'bash', args: ['-c', wrapped] }
+  return { shell: 'bash', args: ['-c', wrapped], carrierEnv, isolatedKeys }
 }
 
 type BunSpawnTerminalHost = {
@@ -337,9 +453,15 @@ export async function runProcess(
         ? process.stdout.rows
         : 24
     try {
-      const proc = bunHost.spawn(command, {
+      const ptyIsolated = isolatePluginChildEnv(
+        bin,
+        command.slice(1),
+        childEnv,
+        new Set(Object.keys(customEnv)),
+      )
+      const proc = bunHost.spawn([ptyIsolated.bin, ...ptyIsolated.args], {
         cwd,
-        env: childEnv,
+        env: ptyIsolated.env,
         terminal: {
           cols,
           rows,
@@ -402,6 +524,7 @@ export async function runProcess(
   }
   let spawnBin = bin
   let spawnArgs = command.slice(1)
+  let spawnEnvFinal: NodeJS.ProcessEnv = childEnv
   if (sandbox) {
     try {
       const wrapped = await buildSandboxedPluginCommand(
@@ -411,14 +534,30 @@ export async function runProcess(
       )
       spawnBin = wrapped.shell
       spawnArgs = wrapped.args
+      if (wrapped.isolatedKeys.length > 0) {
+        const nextEnv: NodeJS.ProcessEnv = { ...childEnv }
+        for (const k of wrapped.isolatedKeys) delete nextEnv[k]
+        Object.assign(nextEnv, wrapped.carrierEnv)
+        spawnEnvFinal = nextEnv
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       throw new Error(`${prefix}refused: ${msg}`)
     }
+  } else {
+    const isolated = isolatePluginChildEnv(
+      spawnBin,
+      spawnArgs,
+      childEnv,
+      new Set(Object.keys(customEnv)),
+    )
+    spawnBin = isolated.bin
+    spawnArgs = isolated.args
+    spawnEnvFinal = isolated.env
   }
   const child = spawn(spawnBin, spawnArgs, {
     cwd,
-    env: childEnv,
+    env: spawnEnvFinal,
     stdio: ['pipe', 'pipe', 'pipe'],
   })
   let timedOut = false
@@ -583,6 +722,7 @@ export async function* spawnProcessStream(
   }
   let spawnBin = command
   let spawnArgs = args
+  let spawnEnvFinal: NodeJS.ProcessEnv = spawnEnv
   if (req.sandbox === true) {
     const wrapped = await buildSandboxedPluginCommand(
       req.argv,
@@ -591,12 +731,28 @@ export async function* spawnProcessStream(
     )
     spawnBin = wrapped.shell
     spawnArgs = wrapped.args
+    if (wrapped.isolatedKeys.length > 0) {
+      const nextEnv: NodeJS.ProcessEnv = { ...spawnEnv }
+      for (const k of wrapped.isolatedKeys) delete nextEnv[k]
+      Object.assign(nextEnv, wrapped.carrierEnv)
+      spawnEnvFinal = nextEnv
+    }
+  } else {
+    const isolated = isolatePluginChildEnv(
+      spawnBin,
+      spawnArgs,
+      spawnEnv,
+      req.env ? new Set(Object.keys(req.env)) : undefined,
+    )
+    spawnBin = isolated.bin
+    spawnArgs = isolated.args
+    spawnEnvFinal = isolated.env
   }
   let child: ReturnType<typeof spawn>
   try {
     child = spawn(spawnBin, spawnArgs, {
       cwd: resolvedCwd,
-      env: spawnEnv,
+      env: spawnEnvFinal,
       stdio: [req.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     })
   } catch (err) {

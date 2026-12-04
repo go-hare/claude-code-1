@@ -159,44 +159,73 @@ export function isListFromText(v: unknown): v is unknown[] {
 /**
  * Mark an array parsed from an MCP tool's text so `$` refuses direct
  * unquoted interpolation (`isListFromText(v) === true`).
+ * Clones non-extensible / frozen arrays first so `Object.defineProperty`
+ * never throws `TypeError`.
  */
 export function markListFromText<T extends unknown[]>(arr: T): T {
-  Object.defineProperty(arr, 'slice', {
+  const target = (Object.isExtensible(arr) ? arr : arr.slice()) as T
+  Object.defineProperty(target, 'slice', {
     value: Array.prototype.slice,
     writable: true,
     enumerable: false,
     configurable: true,
   })
-  return arr
+  return target
 }
 
 /**
  * Official 2.1.334 (`kernel.prelude.js` `reply.g ? parts.guardLists(value) : value`):
  * Recursively mark every array in a JSON-parsed MCP tool output with
  * `markListFromText` so interpolating MCP-returned lists into `$` triggers
- * `LIST_FROM_TEXT_REFUSAL`.
+ * `LIST_FROM_TEXT_REFUSAL`. Safely clones non-extensible / frozen arrays (and
+ * frozen container objects holding them) rather than throwing `TypeError`.
  */
 export function guardListsFromMcpOutput<T>(
   value: T,
-  seen = new WeakSet<object>(),
+  seen = new WeakMap<object, unknown>(),
 ): T {
   if (value === null || typeof value !== 'object') {
     return value
   }
   const obj = value as object
-  if (seen.has(obj)) return value
-  seen.add(obj)
+  if (seen.has(obj)) return seen.get(obj) as T
   if (Array.isArray(obj)) {
-    markListFromText(obj)
-    for (let i = 0; i < obj.length; i++) {
-      guardListsFromMcpOutput(obj[i], seen)
+    const target = markListFromText(obj)
+    seen.set(obj, target)
+    if (target !== obj) {
+      seen.set(target, target)
     }
-    return value
+    for (let i = 0; i < target.length; i++) {
+      const next = guardListsFromMcpOutput(target[i], seen)
+      if (next !== target[i]) {
+        target[i] = next
+      }
+    }
+    return target as unknown as T
   }
-  for (const v of Object.values(obj as Record<string, unknown>)) {
-    guardListsFromMcpOutput(v, seen)
+  const record = obj as Record<string, unknown>
+  let targetObj: Record<string, unknown> = record
+  seen.set(obj, targetObj)
+  for (const key of Object.keys(record)) {
+    const orig = record[key]
+    const next = guardListsFromMcpOutput(orig, seen)
+    if (next !== orig) {
+      if (targetObj === record && !Object.isExtensible(record)) {
+        targetObj = { ...record }
+        seen.set(obj, targetObj)
+      }
+      try {
+        targetObj[key] = next
+      } catch {
+        if (targetObj === record) {
+          targetObj = { ...record }
+          seen.set(obj, targetObj)
+        }
+        targetObj[key] = next
+      }
+    }
   }
-  return value
+  return targetObj as unknown as T
 }
 
 export function quoteCodeModeShellArg(

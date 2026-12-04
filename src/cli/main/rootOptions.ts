@@ -1,14 +1,37 @@
 import { feature } from 'bun:bundle'
+import { isAbsolute } from 'path'
 import {
   type Command as CommanderCommand,
+  InvalidArgumentError,
   Option,
 } from '@commander-js/extra-typings'
 import { canUserConfigureAdvisor } from '../../utils/advisor.js'
 import { parseCliEffortArg } from '../../utils/effort.js'
+import { safeParseJSON } from '../../utils/json.js'
 import { PERMISSION_MODES } from '../../utils/permissions/PermissionMode.js'
 import { RESTRICTED_OPTION_HELP } from '../../utils/restricted.js'
 import { THINKING_DISPLAY_CHOICES } from '../../utils/thinking.js'
 import { registerCloudCliOptions } from '../cloudSession.js'
+
+/**
+ * Official 2.1.334 `Wn` (`chunk-j7dq9hkh.js`): parse `--instruction-dirs <json>`
+ * as a JSON array of absolute, null-byte-free paths.
+ */
+export function parseInstructionDirsArg(raw: string): string[] {
+  const parsed: unknown = safeParseJSON(raw, false)
+  if (
+    !Array.isArray(parsed) ||
+    !parsed.every(
+      (entry): entry is string =>
+        typeof entry === 'string' &&
+        isAbsolute(entry) &&
+        !entry.includes('\x00'),
+    )
+  ) {
+    throw new InvalidArgumentError('Expected a JSON list of absolute paths.')
+  }
+  return parsed
+}
 
 export function registerRootOptions(program: CommanderCommand): void {
   program
@@ -874,6 +897,14 @@ export function registerRootOptions(program: CommanderCommand): void {
           .map(s => s.trim())
           .filter(Boolean),
       ])
+      .hideHelp(),
+  )
+  program.addOption(
+    new Option(
+      '--instruction-dirs <json>',
+      'Load instruction files from these added directories, given as a JSON list of absolute paths. A path that is not also an added directory loads nothing (SDK use only)',
+    )
+      .argParser(parseInstructionDirsArg)
       .hideHelp(),
   )
   // Enable teleport/remote flags for all builds but keep them undocumented until GA

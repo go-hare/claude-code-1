@@ -5,8 +5,11 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
+import { readFile as readFileAsync } from 'node:fs/promises'
 import { types as utilTypes } from 'node:util'
 import * as vm from 'node:vm'
+import { expandPath } from '../../../utils/path.js'
+import { getCwd } from '../../../utils/cwd.js'
 import { getMainThreadAgentId } from '../../../bootstrap/state.js'
 import {
   getBootstrapSession,
@@ -468,6 +471,144 @@ export function clearTimersForEvalBinding(
   binding.timers.clear()
 }
 
+function countNonOverlappingOccurrences(text: string, needle: string): number {
+  if (needle.length === 0) return 0
+  let count = 0
+  let pos = 0
+  while (true) {
+    const idx = text.indexOf(needle, pos)
+    if (idx === -1) break
+    count++
+    pos = idx + needle.length
+  }
+  return count
+}
+
+function extractBatchReadContent(readResult: unknown): {
+  content?: string
+  error?: string
+} {
+  if (typeof readResult === 'string') {
+    return { content: readResult }
+  }
+  if (readResult !== null && typeof readResult === 'object') {
+    const rec = readResult as {
+      content?: unknown
+      file?: { content?: unknown }
+      ok?: { content?: unknown }
+      error?: unknown
+    }
+    if (typeof rec.file?.content === 'string') {
+      return { content: rec.file.content }
+    }
+    if (typeof rec.content === 'string') {
+      return { content: rec.content }
+    }
+    if (typeof rec.ok?.content === 'string') {
+      return { content: rec.ok.content }
+    }
+    if (typeof rec.error === 'string' && rec.error.length > 0) {
+      return { error: rec.error }
+    }
+  }
+  return {}
+}
+
+function halfAtStartLocal(s: string): number {
+  if (s.length === 0) return 0
+  const code = s.charCodeAt(0)
+  return code >= 0xdc00 && code <= 0xdfff ? 1 : 0
+}
+
+function halfAtEndLocal(s: string): number {
+  if (s.length === 0) return 0
+  const code = s.charCodeAt(s.length - 1)
+  return code >= 0xd800 && code <= 0xdbff ? 1 : 0
+}
+
+/**
+ * Official 2.1.334 (`file.prelude.js:80-129`): pre-validate every edit pair in
+ * a batch `edit(path, pairs, opts)` call against an in-memory copy of the file
+ * before executing any disk writes, expanding surrogate boundaries and
+ * throwing cleanly with the file untouched if any pair fails.
+ */
+export function validateCodeModeBatchEdits(
+  filePath: string,
+  initialContent: string,
+  edits: ReadonlyArray<{
+    old_string: string
+    new_string: string
+    replace_all?: boolean
+  }>,
+): Array<{
+  old_string: string
+  new_string: string
+  replace_all?: boolean
+}> {
+  let text = initialContent
+  const normalizedEdits: Array<{
+    old_string: string
+    new_string: string
+    replace_all?: boolean
+  }> = []
+  for (let i = 0; i < edits.length; i++) {
+    const edit = edits[i]!
+    const { old_string: oldStr, new_string: newStr } = edit
+    const replaceAll = edit.replace_all === true
+    if (oldStr.length === 0) {
+      throw new Error(
+        `edit ${i + 1} of ${edits.length}: old text is empty; the file is untouched`,
+      )
+    }
+    if (oldStr === newStr) {
+      normalizedEdits.push({
+        old_string: oldStr,
+        new_string: newStr,
+        ...(replaceAll ? { replace_all: true } : {}),
+      })
+      continue
+    }
+    const matches = countNonOverlappingOccurrences(text, oldStr)
+    if (matches === 0) {
+      throw new Error(
+        `edit ${i + 1} of ${edits.length}: text not found in ${filePath} (after the edits before it); the file is untouched.\nText: ${oldStr}`,
+      )
+    }
+    if (matches > 1 && !replaceAll) {
+      throw new Error(
+        `edit ${i + 1} of ${edits.length}: found ${matches} matches in ${filePath}, and an edit must match exactly once; the file is untouched. Pass {all: true} to replace every match, or give more surrounding text.`,
+      )
+    }
+    const at = text.indexOf(oldStr)
+    const lead = halfAtStartLocal(oldStr)
+    const trail = halfAtEndLocal(oldStr)
+    const before = lead > 0 ? text.slice(at - lead, at) : ''
+    const after =
+      trail > 0
+        ? text.slice(at + oldStr.length, at + oldStr.length + trail)
+        : ''
+    const expandedOld = before + oldStr + after
+    const expandedNew = before + newStr + after
+    if (
+      lead + trail > 0 &&
+      countNonOverlappingOccurrences(text, expandedOld) !== matches
+    ) {
+      throw new Error(
+        `edit ${i + 1}: the old text starts or ends in half of a character; the file is untouched`,
+      )
+    }
+    normalizedEdits.push({
+      old_string: expandedOld,
+      new_string: expandedNew,
+      ...(replaceAll ? { replace_all: true } : {}),
+    })
+    text = replaceAll
+      ? text.split(expandedOld).join(expandedNew)
+      : text.replace(expandedOld, () => expandedNew)
+  }
+  return normalizedEdits
+}
+
 export function ensureToolGlobalBound(
   session: PersistentCodeModeVmSession,
   globalName: string,
@@ -484,8 +625,55 @@ export function ensureToolGlobalBound(
         if (normalized.kind === 'single') {
           return binding.guardedCall('Edit', normalized.input)
         }
+        // Official 2.1.334 (`file.prelude.js:75-129`): pre-validate every edit
+        // pair in memory against full untruncated file text before executing any
+        // Edit writes so a failing later pair leaves the file untouched on disk.
+        let plannedEdits = normalized.edits
+        if (normalized.edits.length > 0) {
+          let extracted: { content?: string; error?: string } | undefined
+          if (binding.readFileForBatchEdit) {
+            extracted = await binding.readFileForBatchEdit(normalized.filePath)
+          } else {
+            const resolved = expandPath(normalized.filePath, getCwd())
+            const diskContent = await readFileAsync(resolved, 'utf8').catch(
+              () => undefined,
+            )
+            if (diskContent !== undefined) {
+              extracted = { content: diskContent }
+            } else if (
+              !binding.allowedTools ||
+              binding.allowedTools.has('Read')
+            ) {
+              const readResult = await binding.guardedCall('Read', {
+                file_path: normalized.filePath,
+              })
+              extracted = extractBatchReadContent(readResult)
+            }
+          }
+          if (extracted?.error !== undefined) {
+            throw new Error(`edit: ${normalized.filePath}: ${extracted.error}`)
+          }
+          if (extracted?.content !== undefined) {
+            plannedEdits = validateCodeModeBatchEdits(
+              normalized.filePath,
+              extracted.content,
+              normalized.edits,
+            )
+          } else {
+            for (let i = 0; i < normalized.edits.length; i++) {
+              if (normalized.edits[i]!.old_string.length === 0) {
+                throw new Error(
+                  `edit ${i + 1} of ${normalized.edits.length}: old text is empty; the file is untouched`,
+                )
+              }
+            }
+          }
+        }
         const results: unknown[] = []
-        for (const edit of normalized.edits) {
+        for (const edit of plannedEdits) {
+          if (edit.old_string === edit.new_string) {
+            continue
+          }
           results.push(
             await binding.guardedCall('Edit', {
               file_path: normalized.filePath,

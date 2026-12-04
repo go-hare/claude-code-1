@@ -1,10 +1,16 @@
 import {
   Box,
+  replayInputEvent,
+  useApp,
   useInput,
   useKeybinding,
+  useOptionalKeybindingContext,
   useRegisterKeybindingContext,
+  useStdin,
   type DOMElement,
   type Key,
+  type KeyHoldAsker,
+  type KeyHoldKey,
   type WheelEvent,
 } from '@anthropic/ink';
 import {
@@ -738,35 +744,99 @@ function PluginPaneSiteBody({
     [panePixelActive, paneScrollBy, paneViewport, paneTreeRows, paneRing, paneSelect],
   );
   const hasUiKeyHook = hasMatchingFunctionHook('ui.key');
-  useInput(
-    (input, key, event) => {
-      // Official 2.1.333 (#179): synchronously check `ui.key` match with
-      // canonical Ink key name and default pane action, stop propagation before
-      // async dispatch, and execute any returned action (or hotkey fallback)
-      // when not consumed.
-      const keyName = resolvePaneInkKeyName(input, key);
-      const defaultAction = resolveDefaultPaneKeyAction(keyName, key);
+  const { askKeys } = useApp();
+  const { internal_eventEmitter } = useStdin();
+  const keybindingCtx = useOptionalKeybindingContext();
+
+  const isPaneSeatActive = (): boolean => paneRingActive && paneIsHeldNow();
+
+  // Official 2.1.334 (`Zv` in chunk-2jzab4yg.js, #179): register Pane on App's
+  // `askKeys` KeyHold so unconsumed keys replay cleanly to pane hotkeys and
+  // keybindings without being swallowed, and at most one seat is active at once.
+  const paneAskerImpl: KeyHoldAsker = {
+    seat: () => (isPaneSeatActive() ? `Pane:${pane.id}` : undefined),
+    isWayOut(holdKey: KeyHoldKey) {
+      const keyName = resolveKeyHoldUiKeyName(holdKey);
+      if (keyName === undefined) return false;
+      const defaultAction = resolveDefaultPaneKeyAction(keyName, holdKey);
+      return isUiKeyWayOut({
+        key: keyName,
+        ctrl: holdKey.ctrl,
+        ...(defaultAction !== undefined ? { action: defaultAction } : {}),
+      });
+    },
+    askFor(holdKey: KeyHoldKey) {
+      if (!isPaneSeatActive() || holdKey.superKey) return undefined;
+      if (keybindingCtx?.pendingChord !== null && keybindingCtx?.pendingChord !== undefined) {
+        return undefined;
+      }
+      const keyName = resolveKeyHoldUiKeyName(holdKey);
+      if (keyName === undefined) return undefined;
+      const defaultAction = resolveDefaultPaneKeyAction(keyName, holdKey);
       const uiKeyInput = {
         key: keyName,
-        ctrl: key.ctrl,
-        meta: key.meta,
-        shift: key.shift,
+        ctrl: holdKey.ctrl,
+        meta: holdKey.meta,
+        shift: holdKey.shift,
         component: 'Pane' as const,
         requestId: pane.id,
         plugin: pane.plugin,
         ...(defaultAction !== undefined ? { action: defaultAction } : {}),
       };
-      if (!isUiKeyWayOut(uiKeyInput) && hasMatchingFunctionHook('ui.key', uiKeyInput)) {
-        event.stopImmediatePropagation();
-        void dispatchUiKeyEvent(uiKeyInput)
-          .then(res => {
-            if (res.consumed) return;
-            if (executePaneUiKeyAction(res.action)) return;
-            const hits = resolveHotkeyPresses(input, key, hotkeys);
-            for (const hit of hits) firePress(hit.plugin, hit.handle);
-          })
-          .catch(() => {});
-        return;
+      if (isUiKeyWayOut(uiKeyInput)) return undefined;
+      if (!hasMatchingFunctionHook('ui.key', uiKeyInput)) return undefined;
+      return async ({ signal, pass, take }) => {
+        const res = await dispatchUiKeyEvent(uiKeyInput, { signal });
+        if (res.consumed) {
+          take('ui.key');
+          return;
+        }
+        const swappedAction = res.action;
+        pass(() =>
+          swappedAction !== undefined && swappedAction !== uiKeyInput.action
+            ? executePaneUiKeyAction(swappedAction)
+            : false,
+        );
+      };
+    },
+  };
+  const [paneAsker] = useState<KeyHoldAsker>(() => ({ ...paneAskerImpl }));
+  useLayoutEffect(() => {
+    Object.assign(paneAsker, paneAskerImpl);
+  });
+  useLayoutEffect(() => askKeys?.(paneAsker), [askKeys, paneAsker]);
+
+  useInput(
+    (input, key, event) => {
+      if (!askKeys && !event.isReplayed && isPaneSeatActive()) {
+        // Official 2.1.333 (#179): legacy fallback when mounted without Ink `<App>` `askKeys`.
+        const keyName = resolvePaneInkKeyName(input, key);
+        const defaultAction = resolveDefaultPaneKeyAction(keyName, key);
+        const uiKeyInput = {
+          key: keyName,
+          ctrl: key.ctrl,
+          meta: key.meta,
+          shift: key.shift,
+          component: 'Pane' as const,
+          requestId: pane.id,
+          plugin: pane.plugin,
+          ...(defaultAction !== undefined ? { action: defaultAction } : {}),
+        };
+        if (!isUiKeyWayOut(uiKeyInput) && hasMatchingFunctionHook('ui.key', uiKeyInput)) {
+          event.stopImmediatePropagation();
+          void dispatchUiKeyEvent(uiKeyInput)
+            .then(res => {
+              if (res.consumed) return;
+              if (res.action !== undefined && res.action !== uiKeyInput.action) {
+                if (executePaneUiKeyAction(res.action)) return;
+              }
+              replayInputEvent(internal_eventEmitter, event);
+            })
+            .catch(() => {
+              replayInputEvent(internal_eventEmitter, event);
+            });
+          return;
+        }
       }
       const hits = resolveHotkeyPresses(input, key, hotkeys);
       if (hits.length === 0) return;
@@ -774,7 +844,7 @@ function PluginPaneSiteBody({
       event.stopImmediatePropagation();
     },
     {
-      isActive: paneRingActive && (hotkeys.size > 0 || hasUiKeyHook),
+      isActive: paneRingActive && (hotkeys.size > 0 || (hasUiKeyHook && !askKeys)),
       prepend: true,
     },
   );
@@ -970,6 +1040,22 @@ function PluginPaneSiteBody({
       </FocusedPressContext.Provider>
     </ClickedPressContext.Provider>
   );
+}
+
+/**
+ * Official 2.1.334 (`Oys` in chunk-7qdj875k.js): resolve a `KeyHoldKey` to the
+ * canonical `ui.key` key string. Checks single printable codepoint (`[...key].length === 1`)
+ * BEFORE `name` so Shift+A emits `'A'` (with `shift: true`) instead of `'a'`,
+ * `' '` emits `'space'`, and special/control keys emit their canonical name.
+ */
+export function resolveKeyHoldUiKeyName(holdKey: Pick<KeyHoldKey, 'key' | 'name'>): string | undefined {
+  const chars = [...holdKey.key];
+  const firstCode = chars.length === 1 ? holdKey.key.charCodeAt(0) : -1;
+  const isSinglePrintable = chars.length === 1 && firstCode >= 32 && firstCode !== 127;
+  const isNamed = holdKey.name !== '' && !isSinglePrintable;
+  if (!isSinglePrintable && !isNamed) return undefined;
+  if (isNamed) return holdKey.name.toLowerCase();
+  return holdKey.key === ' ' ? 'space' : holdKey.key;
 }
 
 /**

@@ -3,10 +3,22 @@
  * Each .md is inlined at build time via Bun's text loader.
  */
 
-import skillPrompt from './claudeCodeDocsContent/SKILL.md'
-import claudeTag from './claudeCodeDocsContent/claude-tag.md'
-import liveSources from './claudeCodeDocsContent/live-sources.md'
-import recentChanges from './claudeCodeDocsContent/recent-changes.md'
+import skillPrompt from './claudeCodeDocsContent/SKILL.md' with { type: 'text' }
+import claudeTag from './claudeCodeDocsContent/claude-tag.md' with {
+  type: 'text',
+}
+import liveSources from './claudeCodeDocsContent/live-sources.md' with {
+  type: 'text',
+}
+import pluginEvalQuickref from './claudeCodeDocsContent/plugin-eval-quickref.md' with {
+  type: 'text',
+}
+import pluginEval from './claudeCodeDocsContent/plugin-eval.md' with {
+  type: 'text',
+}
+import recentChanges from './claudeCodeDocsContent/recent-changes.md' with {
+  type: 'text',
+}
 
 export const CLAUDE_CODE_SKILL_NAME = 'claude-code-docs'
 
@@ -21,5 +33,7 @@ export const SKILL_PROMPT: string = skillPrompt
 export const SKILL_FILES: Record<string, string> = {
   'references/claude-tag.md': claudeTag,
   'references/live-sources.md': liveSources,
+  'references/plugin-eval-quickref.md': pluginEvalQuickref,
+  'references/plugin-eval.md': pluginEval,
   'references/recent-changes.md': recentChanges,
 }

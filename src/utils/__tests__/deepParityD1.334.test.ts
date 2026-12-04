@@ -28,6 +28,7 @@ import {
   defaultProbeModelAccess,
   isSpendLimitOrOutOfCreditsError,
   probeUnrecognizedGatewayModelRefusalFallback,
+  resetModelAccessProbeCacheForTests,
   resolveAccessFallbackModel,
   resolveUnrecognizedGatewayModelRefusalFallback,
 } from 'src/services/api/withRetry.js'
@@ -124,6 +125,7 @@ afterEach(() => {
     rmSync(dir, { recursive: true, force: true })
   }
   clearSessionModelProgramBadges()
+  resetModelAccessProbeCacheForTests()
 })
 
 const TEST_CORP_CA_PEM = [
@@ -449,18 +451,24 @@ describe('Wave D1 Deep Alignment Remediation (2.1.334)', () => {
       readTextFileWithFifoTimeout(fifoPath, { writerWaitMs: 60 }),
     ).rejects.toThrow(NamedPipeTimeoutError)
 
-    // 4. P1-6: getFsImplementation().readFile routes FIFO UTF-8 reads through
-    // readTextFileWithFifoTimeout so delayed writers deliver content safely.
-    const fsWriteTimer = setTimeout(() => {
-      writeFileSync(fifoPath, 'FROM_FS_READFILE=ok\n')
+    // 4. P2-A1: hot NodeFsOperations.readFile reads regular files directly
+    // (gold chunk-4hb3t9hm.js, no extra statPromise), while explicit FIFO-aware
+    // readers (readTextFileWithFifoTimeout) handle delayed FIFO writers cleanly.
+    const regularContent = await getFsImplementation().readFile(regularPath, {
+      encoding: 'utf8',
+    })
+    expect(regularContent).toBe('hello regular\n')
+
+    const fifoWriteTimer = setTimeout(() => {
+      writeFileSync(fifoPath, 'FROM_FIFO_READER=ok\n')
     }, 25)
     try {
-      const fsContent = await getFsImplementation().readFile(fifoPath, {
-        encoding: 'utf8',
+      const fifoRes = await readTextFileWithFifoTimeout(fifoPath, {
+        writerWaitMs: 2000,
       })
-      expect(fsContent).toContain('FROM_FS_READFILE=ok')
+      expect(fifoRes.content).toContain('FROM_FIFO_READER=ok')
     } finally {
-      clearTimeout(fsWriteTimer)
+      clearTimeout(fifoWriteTimer)
     }
   })
 
@@ -1122,32 +1130,119 @@ telemetry:
       }),
     ).toBe('accessible')
 
-    // 403 / 404 -> 'inaccessible'
+    // 403 / 404 -> 'inaccessible' (and cached for short TTL per host/model)
+    resetModelAccessProbeCacheForTests()
+    let forbiddenCalls = 0
     expect(
       await defaultProbeModelAccess('us.anthropic.claude-opus-4-7', {
         provider: 'bedrock',
-        createClient: async () => ({
-          messages: {
-            create: async () => {
-              throw makeApiError(403, 'AccessDeniedException')
+        now: 10_000,
+        createClient: async () => {
+          forbiddenCalls++
+          return {
+            messages: {
+              create: async () => {
+                throw makeApiError(403, 'AccessDeniedException')
+              },
             },
-          },
-        }),
+          }
+        },
       }),
     ).toBe('inaccessible')
+    expect(forbiddenCalls).toBe(1)
 
-    // 500 / unexpected error -> undefined (never throws)
+    // Within TTL, cached 'inaccessible' verdict is returned without a second probe
     expect(
       await defaultProbeModelAccess('us.anthropic.claude-opus-4-7', {
         provider: 'bedrock',
-        createClient: async () => ({
-          messages: {
-            create: async () => {
-              throw makeApiError(500, 'internal error')
-            },
-          },
-        }),
+        now: 10_500,
+        createClient: async () => {
+          forbiddenCalls++
+          throw new Error('should hit failed probe cache')
+        },
       }),
+    ).toBe('inaccessible')
+    expect(forbiddenCalls).toBe(1)
+
+    resetModelAccessProbeCacheForTests()
+
+    // 500 / 408 / network error -> 'temporary' (NOT undefined, never cached, never triggers downgrade)
+    let transientCalls = 0
+    expect(
+      await defaultProbeModelAccess('us.anthropic.claude-opus-4-7', {
+        provider: 'bedrock',
+        createClient: async () => {
+          transientCalls++
+          return {
+            messages: {
+              create: async () => {
+                throw makeApiError(500, 'internal error')
+              },
+            },
+          }
+        },
+      }),
+    ).toBe('temporary')
+    expect(transientCalls).toBe(1)
+
+    // Subsequent call after 'temporary' runs again (not cached) and 408 / network error also return 'temporary'
+    expect(
+      await defaultProbeModelAccess('us.anthropic.claude-opus-4-7', {
+        provider: 'bedrock',
+        createClient: async () => {
+          transientCalls++
+          return {
+            messages: {
+              create: async () => {
+                throw new Error('ECONNRESET')
+              },
+            },
+          }
+        },
+      }),
+    ).toBe('temporary')
+    expect(transientCalls).toBe(2)
+
+    // Concurrent in-flight probes for the same (provider, model) coalesce to 1 call
+    let concurrentCalls = 0
+    let releaseProbe!: () => void
+    const gate = new Promise<void>(resolve => {
+      releaseProbe = resolve
+    })
+    const makeSlowClient = async () => {
+      concurrentCalls++
+      return {
+        messages: {
+          create: async () => {
+            await gate
+            return { id: 'msg_coalesced' }
+          },
+        },
+      }
+    }
+    const p1 = defaultProbeModelAccess('us.anthropic.claude-opus-4-7', {
+      provider: 'bedrock',
+      createClient: makeSlowClient,
+    })
+    const p2 = defaultProbeModelAccess('us.anthropic.claude-opus-4-7', {
+      provider: 'bedrock',
+      createClient: makeSlowClient,
+    })
+    releaseProbe()
+    expect(await Promise.all([p1, p2])).toEqual(['accessible', 'accessible'])
+    expect(concurrentCalls).toBe(1)
+
+    // probeUnrecognizedGatewayModelRefusalFallback does NOT downgrade when probe returns 'temporary'
+    expect(
+      await probeUnrecognizedGatewayModelRefusalFallback(
+        {
+          model: 'us.anthropic.claude-opus-4-7',
+          accessFallbackModel: 'us.anthropic.claude-opus-4-6',
+          provider: 'bedrock',
+          probeModelAccess: async () => 'temporary',
+        },
+        makeApiError(403, 'Custom gateway policy block on model'),
+      ),
     ).toBeUndefined()
 
     // Aborted signal -> undefined without invoking client

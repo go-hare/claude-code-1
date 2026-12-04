@@ -21,12 +21,18 @@ import { join } from 'path'
 import * as bootstrapState from '../../../../bootstrap/state.js'
 import radioCommand from '../../../../commands/radio/index.js'
 import stickersCommand from '../../../../commands/stickers/index.js'
+import { resolveKeyHoldUiKeyName } from '../../../../components/pluginRaster/paneSite.js'
 import { splitNamedRowIdentifier } from '../../../../components/pluginRaster/uiSites.js'
 import {
   clearBuiltinPlugins,
   getBuiltinPluginDefinition,
   markBuiltinPluginsInitialized,
 } from '../../../../plugins/builtinPlugins.js'
+import {
+  TIPS_PLUGIN_NAME,
+  registerTipsBuiltinPlugin,
+  registerTipsHooks,
+} from '../../../../plugins/bundled/tips.js'
 import {
   CLAUDE_TEST_PLUGIN_NAME,
   registerClaudeTestBuiltinPlugin,
@@ -79,6 +85,7 @@ import {
   formatPluginBarToastKey,
   handleReplPluginUiToast,
 } from '../../../../screens/repl/useReplPluginAndCompactHost.js'
+import { getTipToShowOnSpinner } from '../../../../services/tips/tipScheduler.js'
 import { getDefaultAppState } from '../../../../state/AppStateStore.js'
 import { createStore } from '../../../../state/store.js'
 import { checkAccountEmailUserAgent } from '../../../permissions/accountEmailUserAgentCheck.js'
@@ -107,10 +114,15 @@ import {
   wrapHookStream,
 } from '../pluginEngine.js'
 import {
+  CLAUDE_CODE_CHILD_ENV_PREFIX,
   buildSandboxedPluginCommand,
+  isolatePluginChildEnv,
   runProcess,
   setGuardedHttpTransportForTests,
+  spawnProcessStream,
 } from '../processAndIo.js'
+import { focusPane, getPanesState, setPanesState } from '../panes.js'
+import { bindPluginFocusHost } from '../uiSites.js'
 import {
   drainSessionWaitUntil,
   getAppendedSessionRows,
@@ -137,10 +149,12 @@ import {
 } from '../toolsAndAgents.js'
 import {
   dispatchUiKeyEvent,
+  dispatchUiTip,
   dispatchUiTitle,
   dispatchUiVerbs,
   isUiKeyWayOut,
   runInterfaceCall,
+  sanitizeUiTipText,
 } from '../uiRender.js'
 import { uiRenderArgCheck } from '../uiValidation.js'
 import {
@@ -1659,6 +1673,958 @@ export const register = (on) => {
       expect(events).toEqual(['start', 'stop'])
     } finally {
       setSessionAwakeDriver(null)
+    }
+  })
+
+  test('Domain C P0-1 + P2-C1 + P2-C2: single active askKeys seat across Prompt/AbovePrompt/Pane, Shift+A casing (Oys), paneSite askKeys, and useLayoutEffect ref sync', async () => {
+    // 1. P2-C1: Oys Shift+letter casing and special keys
+    expect(resolveKeyHoldUiKeyName({ key: 'A', name: 'a' })).toBe('A')
+    expect(resolveKeyHoldUiKeyName({ key: 'a', name: 'a' })).toBe('a')
+    expect(resolveKeyHoldUiKeyName({ key: ' ', name: 'space' })).toBe('space')
+    expect(resolveKeyHoldUiKeyName({ key: '\r', name: 'return' })).toBe(
+      'return',
+    )
+    expect(resolveKeyHoldUiKeyName({ key: '\t', name: 'tab' })).toBe('tab')
+    expect(resolveKeyHoldUiKeyName({ key: '\x1b', name: 'escape' })).toBe(
+      'escape',
+    )
+    expect(resolveKeyHoldUiKeyName({ key: '\x7f', name: 'backspace' })).toBe(
+      'backspace',
+    )
+    expect(resolveKeyHoldUiKeyName({ key: '\x1b[A', name: 'up' })).toBe('up')
+    expect(resolveKeyHoldUiKeyName({ key: '', name: '' })).toBeUndefined()
+
+    // 2. P0-1: Dual-seat exclusivity with real KeyHold + queued keystrokes
+    type Entry = {
+      id: string
+      key: KeyHoldKey
+      soloKeypress: boolean
+      arrivedAt: number
+    }
+    const dispatched: string[] = []
+    const mkKey = (ch: string): KeyHoldKey => ({
+      name: ch.toLowerCase(),
+      key: ch,
+      sequence: ch,
+      ctrl: false,
+      shift: ch !== ch.toLowerCase(),
+      meta: false,
+      superKey: false,
+      parsed: {} as KeyHoldKey['parsed'],
+    })
+
+    let aboveFocused = false
+    const unbindAbove = bindPluginFocusHost({
+      component: 'AbovePrompt',
+      requestId: 'above-prompt',
+      owner: 'band-mod',
+      isHeldNow: () => aboveFocused,
+      holderNow: () => (aboveFocused ? 'band-mod' : undefined),
+      hasElement: () => false,
+      commit: () => undefined,
+    })
+
+    const isAnyHeld = (): boolean => {
+      if (getPanesState().focusedId !== null) return true
+      for (const site of fhState().pluginFocusSites.values()) {
+        if (site.host?.isHeldNow() === true) return true
+      }
+      return false
+    }
+
+    const askedBy: string[] = []
+    let releaseHold: (() => void) | undefined
+    const makeSeatAsker = (
+      label: string,
+      isActive: () => boolean,
+    ): KeyHoldAsker => ({
+      seat: () => (isActive() ? label : undefined),
+      isWayOut: () => false,
+      askFor: holdKey => {
+        if (!isActive()) return undefined
+        const resolved = resolveKeyHoldUiKeyName(holdKey)
+        if (resolved !== 'A') return undefined
+        askedBy.push(`${label}:${resolved}:${String(holdKey.shift)}`)
+        return ({ pass }) =>
+          new Promise<void>(resolve => {
+            releaseHold = () => {
+              pass()
+              resolve()
+            }
+          })
+      },
+    })
+
+    const hold = new KeyHold<Entry>({
+      keyOf: e => e.key,
+      replay: (_entry, fn) => fn(),
+      dispatch: e => dispatched.push(e.id),
+    })
+    hold.askers.add(makeSeatAsker('Prompt:site:prompt', () => !isAnyHeld()))
+    hold.askers.add(
+      makeSeatAsker(
+        'AbovePrompt:above-prompt',
+        () => aboveFocused && getPanesState().focusedId === null,
+      ),
+    )
+    hold.askers.add(
+      makeSeatAsker('Pane:p1', () => getPanesState().focusedId === 'p1'),
+    )
+
+    try {
+      // Case A: Prompt active (AbovePrompt mounted but unfocused) -> queued 'b' MUST NOT be dropped!
+      expect(
+        hold.takes({
+          id: 'prompt-A',
+          key: mkKey('A'),
+          soloKeypress: true,
+          arrivedAt: Date.now(),
+        }),
+      ).toBe(true)
+      expect(
+        hold.takes({
+          id: 'prompt-b',
+          key: mkKey('b'),
+          soloKeypress: true,
+          arrivedAt: Date.now(),
+        }),
+      ).toBe(true)
+      releaseHold?.()
+      await Promise.resolve()
+      expect(askedBy).toEqual(['Prompt:site:prompt:A:true'])
+      expect(dispatched).toEqual(['prompt-A', 'prompt-b'])
+
+      // Case B: AbovePrompt focused -> Prompt yields, AbovePrompt holds seat, queued 'c' preserved
+      askedBy.length = 0
+      dispatched.length = 0
+      aboveFocused = true
+      expect(
+        hold.takes({
+          id: 'band-A',
+          key: mkKey('A'),
+          soloKeypress: true,
+          arrivedAt: Date.now(),
+        }),
+      ).toBe(true)
+      expect(
+        hold.takes({
+          id: 'band-c',
+          key: mkKey('c'),
+          soloKeypress: true,
+          arrivedAt: Date.now(),
+        }),
+      ).toBe(true)
+      releaseHold?.()
+      await Promise.resolve()
+      expect(askedBy).toEqual(['AbovePrompt:above-prompt:A:true'])
+      expect(dispatched).toEqual(['band-A', 'band-c'])
+
+      // Case C: Pane 'p1' focused -> BOTH Prompt and AbovePrompt yield, Pane holds seat, queued 'd' preserved
+      askedBy.length = 0
+      dispatched.length = 0
+      setPanesState(prev => ({
+        ...prev,
+        open: [
+          ...prev.open,
+          {
+            id: 'p1',
+            plugin: 'pane-mod',
+            title: 'Pane 1',
+            columns: 40,
+            rows: 10,
+            bodyRows: 10,
+            openOrder: 1,
+          },
+        ],
+        shownId: 'p1',
+        focusedId: 'p1',
+      }))
+      focusPane('p1')
+      expect(
+        hold.takes({
+          id: 'pane-A',
+          key: mkKey('A'),
+          soloKeypress: true,
+          arrivedAt: Date.now(),
+        }),
+      ).toBe(true)
+      expect(
+        hold.takes({
+          id: 'pane-d',
+          key: mkKey('d'),
+          soloKeypress: true,
+          arrivedAt: Date.now(),
+        }),
+      ).toBe(true)
+      releaseHold?.()
+      await Promise.resolve()
+      expect(askedBy).toEqual(['Pane:p1:A:true'])
+      expect(dispatched).toEqual(['pane-A', 'pane-d'])
+    } finally {
+      setPanesState(prev => ({
+        ...prev,
+        open: [],
+        shownId: null,
+        focusedId: null,
+      }))
+      unbindAbove()
+    }
+
+    // 3. P2-C2 & paneSite askKeys structural verification
+    for (const rel of [
+      'src/components/PromptInput/promptInput/usePromptRawInput.tsx',
+      'src/components/pluginRaster/abovePromptSite.tsx',
+      'src/components/pluginRaster/paneSite.tsx',
+    ]) {
+      const src = readFileSync(join(ROOT, rel), 'utf8')
+      expect(src).toContain('resolveKeyHoldUiKeyName(holdKey)')
+      expect(src).toContain('askKeys?.(')
+      expect(src).not.toContain('AskerRef.current =')
+    }
+    const paneSrc = readFileSync(
+      join(ROOT, 'src/components/pluginRaster/paneSite.tsx'),
+      'utf8',
+    )
+    expect(paneSrc).toContain('!askKeys && !event.isReplayed')
+    expect(paneSrc).toContain('replayInputEvent(internal_eventEmitter, event)')
+  })
+
+  test('Domain C P1-3: $.process.spawn uses wrapHookStream(hostStreamOp) returning AsyncGenerator + .result in both same-thread and worker modes', async () => {
+    // 1. Same-thread mode: returns AsyncGenerator immediately (NOT Promise<AsyncGenerator>) + .result
+    const engine = pluginEngine({ name: 'spawn-st-mod' }, 'spawn-st-mod') as {
+      process: {
+        spawn: (input: unknown) => AsyncGenerator<
+          { stream: 'stdout' | 'stderr'; text: string },
+          { code: number | null; signal: NodeJS.Signals | null }
+        > & {
+          result: Promise<{
+            code: number | null
+            signal: NodeJS.Signals | null
+          }>
+        }
+      }
+    }
+    const stStream = engine.process.spawn({
+      argv: [
+        process.execPath,
+        '-e',
+        'process.stdout.write("hello-same-thread"); process.exit(0)',
+      ],
+      cwd: tempDir,
+    })
+    expect(typeof stStream[Symbol.asyncIterator]).toBe('function')
+    expect(typeof stStream.result?.then).toBe('function')
+    const stChunks: Array<{ stream: string; text: string }> = []
+    for await (const chunk of stStream) {
+      stChunks.push(chunk)
+    }
+    expect(stChunks.map(c => c.text).join('')).toBe('hello-same-thread')
+    expect(await stStream.result).toEqual({ code: 0, signal: null })
+
+    // 2. Worker mode: $.process.spawn streams chunks over op_pull and resolves .result
+    const modDir = join(tempDir, 'spawn-worker-mod')
+    mkdirSync(join(modDir, 'hooks'), { recursive: true })
+    writeFileSync(
+      join(modDir, 'hooks', 'register.ts'),
+      `
+export const register = (on) => {
+  on('session.start', async ($, e, next) => {
+    const stream = $.process.spawn({
+      argv: [${JSON.stringify(process.execPath)}, '-e', 'process.stdout.write("hello-worker"); process.exit(0)'],
+      cwd: ${JSON.stringify(tempDir)},
+    })
+    const out = []
+    for await (const chunk of stream) {
+      out.push(chunk.text)
+    }
+    const res = await stream.result
+    const base = await next(e)
+    return { ...base, output: out.join(''), code: res.code, signal: res.signal }
+  })
+}
+`,
+      'utf8',
+    )
+    const worker = new FunctionHooksWorkerClient()
+    try {
+      const loaded = await worker.load({
+        name: 'spawn-worker-mod',
+        path: modDir,
+      })
+      expect(loaded.type).toBe('loaded')
+      const reply = await worker.dispatch(
+        'session.start',
+        {},
+        ['spawn-worker-mod'],
+        async () => ({ ok: true }),
+      )
+      const returned = reply.returned as Record<string, unknown>
+      expect(returned.output).toBe('hello-worker')
+      expect(returned.code).toBe(0)
+      expect(returned.signal).toBeNull()
+    } finally {
+      await worker.stop()
+    }
+  })
+
+  test('Domain C P1-4: FunctionHooksWorkerClient.stop() and markDied() reject job.streamPull and close openedNextStreams without deadlock', async () => {
+    const modDir = join(tempDir, 'stream-die-mod')
+    mkdirSync(join(modDir, 'hooks'), { recursive: true })
+    writeFileSync(
+      join(modDir, 'hooks', 'register.ts'),
+      `
+export const register = (on) => {
+  on('turn.step', async function* (_$, e, next) {
+    for await (const chunk of next(e)) {
+      yield chunk
+    }
+  })
+}
+`,
+      'utf8',
+    )
+
+    // Case 1: stop() while worker.stream() is mid-pull rejects streamPull and closes openedNextStreams
+    {
+      const worker = new FunctionHooksWorkerClient()
+      let nextStreamClosed = false
+      let releaseNextPull: (() => void) | undefined
+      const loaded = await worker.load({
+        name: 'stream-die-mod',
+        path: modDir,
+      })
+      expect(loaded.type).toBe('loaded')
+
+      const streamGen = worker.stream<{ n: number }, unknown>(
+        'turn.step',
+        {},
+        ['stream-die-mod'],
+        async function* () {
+          try {
+            yield { n: 1 }
+            await new Promise<void>(resolve => {
+              releaseNextPull = resolve
+            })
+            yield { n: 2 }
+          } finally {
+            nextStreamClosed = true
+          }
+        },
+      )
+      const first = await streamGen.next()
+      expect(first).toEqual({ done: false, value: { n: 1 } })
+
+      const secondPull = streamGen.next()
+      const secondPullOutcome = secondPull.then(
+        () => ({ rejected: false, message: '' }),
+        (err: unknown) => ({
+          rejected: true,
+          message: err instanceof Error ? err.message : String(err),
+        }),
+      )
+      // Wait briefly so worker reaches the blocked next stream pull
+      await new Promise(r => setTimeout(r, 30))
+      await worker.stop()
+      const stopOutcome = await secondPullOutcome
+      expect(stopOutcome.rejected).toBe(true)
+      expect(stopOutcome.message).toContain('hooks worker stopped')
+      releaseNextPull?.()
+      await new Promise(r => setTimeout(r, 20))
+      expect(nextStreamClosed).toBe(true)
+    }
+
+    // Case 2: markDied() rejects pending streamPull & closes openedNextStreams
+    {
+      const worker = new FunctionHooksWorkerClient()
+      let nextStreamClosed = false
+      let releaseNextPull: (() => void) | undefined
+      try {
+        const loaded = await worker.load({
+          name: 'stream-die-mod',
+          path: modDir,
+        })
+        expect(loaded.type).toBe('loaded')
+        const streamGen = worker.stream<{ n: number }, unknown>(
+          'turn.step',
+          {},
+          ['stream-die-mod'],
+          async function* () {
+            try {
+              yield { n: 1 }
+              await new Promise<void>(resolve => {
+                releaseNextPull = resolve
+              })
+              yield { n: 2 }
+            } finally {
+              nextStreamClosed = true
+            }
+          },
+        )
+        const first = await streamGen.next()
+        expect(first).toEqual({ done: false, value: { n: 1 } })
+        const secondPull = streamGen.next()
+        const secondPullOutcome = secondPull.then(
+          () => ({ rejected: false, message: '' }),
+          (err: unknown) => ({
+            rejected: true,
+            message: err instanceof Error ? err.message : String(err),
+          }),
+        )
+        await new Promise(r => setTimeout(r, 30))
+        ;(worker as unknown as { markDied: (r: string) => void }).markDied(
+          'simulated worker crash',
+        )
+        const diedOutcome = await secondPullOutcome
+        expect(diedOutcome.rejected).toBe(true)
+        expect(diedOutcome.message).toContain('simulated worker crash')
+        releaseNextPull?.()
+        await new Promise(r => setTimeout(r, 20))
+        expect(nextStreamClosed).toBe(true)
+      } finally {
+        await worker.stop().catch(() => {})
+      }
+    }
+  })
+
+  test('Domain C P1-5: callInterfaceStream forwards AbortSignal on pull #2+ and cleans up openCallStreams on chunk #1 DataCloneError', async () => {
+    // 1. Pull #2+ AbortSignal forwarding in callPluginInterface
+    let seenPull2Abort = false
+    let generatorFinallyRan = false
+    fhState().ownedTables.set('abort-stream-mod', {
+      feed: {
+        async *events(_arg: unknown, ctx: { signal: AbortSignal }) {
+          try {
+            yield { seq: 1 }
+            await new Promise<void>((_resolve, reject) => {
+              if (ctx.signal.aborted) {
+                seenPull2Abort = true
+                reject(new Error('aborted on pull 2'))
+                return
+              }
+              ctx.signal.addEventListener(
+                'abort',
+                () => {
+                  seenPull2Abort = true
+                  reject(new Error('aborted on pull 2'))
+                },
+                { once: true },
+              )
+            })
+            yield { seq: 2 }
+          } finally {
+            generatorFinallyRan = true
+          }
+        },
+      },
+    })
+
+    const pull1Ac = new AbortController()
+    const pull2Ac = new AbortController()
+    const streamId = 9001
+    try {
+      const step1 = (await callPluginInterface(
+        'abort-stream-mod',
+        { name: 'feed', method: 'events' },
+        [{}],
+        [],
+        undefined,
+        { stream: streamId, signal: pull1Ac.signal },
+      )) as { done: boolean; value: unknown }
+      expect(step1).toEqual({ done: false, value: { seq: 1 } })
+      expect(getOpenCallStreamCountForTests()).toBe(1)
+
+      const step2Promise = callPluginInterface(
+        'abort-stream-mod',
+        { name: 'feed', method: 'events' },
+        [],
+        [],
+        undefined,
+        { stream: streamId, signal: pull2Ac.signal },
+      )
+      pull2Ac.abort(new Error('cancel pull 2'))
+      await expect(step2Promise).rejects.toThrow('aborted on pull 2')
+      expect(seenPull2Abort).toBe(true)
+      expect(generatorFinallyRan).toBe(true)
+      expect(getOpenCallStreamCountForTests()).toBe(0)
+    } finally {
+      closeCallStreamsForEnvironment('abort-stream-mod')
+      fhState().ownedTables.delete('abort-stream-mod')
+    }
+
+    // 2. Chunk #1 DataCloneError cleanup in functionHooksWorker.ts
+    const modDir = join(tempDir, 'clone-err-stream-mod')
+    mkdirSync(join(modDir, 'hooks'), { recursive: true })
+    writeFileSync(
+      join(modDir, 'hooks', 'register.ts'),
+      `
+let closedCount = 0
+export const register = (on) => {
+  on('engine.create', async (_$, e, next) => {
+    const out = await next(e)
+    return {
+      ...out,
+      bad: {
+        async *firstUncloneable() {
+          try {
+            yield { fn: () => 'cannot-clone' }
+            yield { ok: true }
+          } finally {
+            closedCount += 1
+          }
+        },
+        closedCount() {
+          return closedCount
+        },
+      },
+    }
+  })
+}
+`,
+      'utf8',
+    )
+    const worker = new FunctionHooksWorkerClient()
+    try {
+      const loaded = await worker.load({
+        name: 'clone-err-stream-mod',
+        path: modDir,
+      })
+      expect(loaded.type).toBe('loaded')
+      await worker.engineCreate({}, ['clone-err-stream-mod'])
+
+      const iter = worker.callInterfaceStream('clone-err-stream-mod', {
+        name: 'bad',
+        method: 'firstUncloneable',
+        args: [],
+      })
+      await expect(iter.next()).rejects.toThrow('not plain data')
+
+      // Generator's finally block must have run via immediate stream: -message.stream close!
+      const countReply = await worker.callInterface('clone-err-stream-mod', {
+        name: 'bad',
+        method: 'closedCount',
+        args: [],
+      })
+      expect(countReply.value).toBe(1)
+    } finally {
+      await worker.stop()
+    }
+  })
+
+  test('Domain C P1-6: ui.tip mod hook dispatches in production and cc-plugin-tips uses on("ui.tip", ...)', async () => {
+    // 1. cc-plugin-tips registers on('ui.tip', ...) and picks longest-unshown / highest-priority
+    registerTipsBuiltinPlugin()
+    const def = getBuiltinPluginDefinition(TIPS_PLUGIN_NAME)
+    expect(def).toBeDefined()
+    const registered: Array<{
+      pattern: string
+      hook: (
+        $: unknown,
+        e: Record<string, unknown>,
+        next: (e: Record<string, unknown>) => Promise<unknown>,
+      ) => unknown
+    }> = []
+    registerTipsHooks((pattern: string, hook: (typeof registered)[0]['hook']) =>
+      registered.push({ pattern, hook }),
+    )
+    expect(registered).toHaveLength(1)
+    expect(registered[0]?.pattern).toBe('ui.tip')
+
+    setLoadedFunctionHooksModules([
+      {
+        name: `builtin:${TIPS_PLUGIN_NAME}`,
+        patterns: ['ui.tip'],
+        hooks: registered,
+      },
+    ])
+
+    const pickedFromBuiltin = await dispatchUiTip(
+      [
+        {
+          id: 'recent-high',
+          source: 'shipped',
+          priority: 100,
+          sessionsSinceShown: 1,
+        },
+        {
+          id: 'old-low',
+          source: 'shipped',
+          priority: 1,
+          sessionsSinceShown: 5,
+        },
+        {
+          id: 'never-low',
+          source: 'shipped',
+          priority: 2,
+          sessionsSinceShown: null,
+        },
+        {
+          id: 'never-high',
+          source: 'shipped',
+          priority: 9,
+          sessionsSinceShown: null,
+        },
+      ],
+      () => null,
+    )
+    expect(pickedFromBuiltin).toEqual({ id: 'never-high' })
+
+    // 2. Custom ui.tip hook overrides tip via getTipToShowOnSpinner & sanitizes ANSI/control chars
+    setLoadedFunctionHooksModules([
+      {
+        name: 'custom-tip-mod',
+        patterns: ['ui.tip'],
+        hooks: [
+          {
+            pattern: 'ui.tip',
+            hook: () => ({
+              id: 'docs-hint',
+              text: '\x1b[32mRead\tthe\nrunbook\x1b[0m',
+              label: 'Guide',
+            }),
+          },
+        ],
+      },
+    ])
+    const tip = await getTipToShowOnSpinner({ session: { host: {} } })
+    expect(tip).toBeDefined()
+    expect(tip?.id).toBe('plugin-tip:docs-hint')
+    expect(tip?.label).toBe('Guide')
+    expect(await tip?.content({ session: { host: {} } })).toBe(
+      'Read the runbook',
+    )
+
+    // 3. Returning { id: null } suppresses spinner tip; empty-after-sanitizing is dropped
+    expect(sanitizeUiTipText('\x1b[31m\u200b\t\n\x1b[0m')).toBe('')
+    setLoadedFunctionHooksModules([
+      {
+        name: 'suppress-tip-mod',
+        patterns: ['ui.tip'],
+        hooks: [
+          {
+            pattern: 'ui.tip',
+            hook: () => ({ id: null }),
+          },
+        ],
+      },
+    ])
+    expect(
+      await getTipToShowOnSpinner({ session: { host: {} } }),
+    ).toBeUndefined()
+  })
+
+  test('Domain C P1-9c: CLAUDE_CODE_CHILD_ENV_* isolates unsafe env names and Shellshock values in runProcess, spawnProcessStream, and sandbox', async () => {
+    // 1. Pure isolation helper: safe env stays direct, unsafe env wraps with CLAUDE_CODE_CHILD_ENV_*
+    const safeWrap = isolatePluginChildEnv('echo', ['hi'], {
+      PATH: '/usr/bin:/bin',
+      NORMAL_VAR: 'ok',
+    })
+    expect(safeWrap.isolatedCount).toBe(0)
+    expect(safeWrap.bin).toBe('echo')
+
+    const unsafeWrap = isolatePluginChildEnv('echo', ['hi'], {
+      PATH: '/usr/bin:/bin',
+      'BAD-NAME': 'val1',
+      SHOCK_FN: '() { echo pwned; }',
+    })
+    expect(unsafeWrap.isolatedCount).toBe(2)
+    expect(unsafeWrap.bin).toBe('/bin/sh')
+    expect(unsafeWrap.env['BAD-NAME']).toBeUndefined()
+    expect(unsafeWrap.env.SHOCK_FN).toBeUndefined()
+    const carrierVals = Object.entries(unsafeWrap.env)
+      .filter(([k]) => k.startsWith(CLAUDE_CODE_CHILD_ENV_PREFIX))
+      .map(([, v]) => v)
+    expect(carrierVals).toContain('BAD-NAME=val1')
+    expect(carrierVals).toContain('SHOCK_FN=() { echo pwned; }')
+
+    // 2. End-to-end runProcess preserves exact env values without leaking CLAUDE_CODE_CHILD_ENV_*
+    const probeScript =
+      'process.stdout.write(JSON.stringify({ bad: process.env["BAD-NAME"], shock: process.env.SHOCK_FN, leaked: Object.keys(process.env).filter(k => k.startsWith("CLAUDE_CODE_CHILD_ENV_")) }))'
+    const runRes = await runProcess(
+      [process.execPath, '-e', probeScript],
+      {
+        cwd: tempDir,
+        env: {
+          'BAD-NAME': 'v-run',
+          SHOCK_FN: '() { echo pwned; }',
+        },
+      },
+      'env-iso-mod',
+    )
+    expect(runRes.exitCode).toBe(0)
+    expect(JSON.parse(runRes.stdout)).toEqual({
+      bad: 'v-run',
+      shock: '() { echo pwned; }',
+      leaked: [],
+    })
+
+    // 3. End-to-end spawnProcessStream applies identical CLAUDE_CODE_CHILD_ENV_* isolation
+    const spawnOut: string[] = []
+    const spawnGen = spawnProcessStream(
+      {
+        argv: [process.execPath, '-e', probeScript],
+        cwd: tempDir,
+        env: {
+          'BAD-NAME': 'v-spawn',
+          SHOCK_FN: '() { echo pwned; }',
+        },
+      },
+      'env-iso-mod',
+    )
+    for await (const chunk of spawnGen) {
+      if (chunk.stream === 'stdout') spawnOut.push(chunk.text)
+    }
+    expect(JSON.parse(spawnOut.join(''))).toEqual({
+      bad: 'v-spawn',
+      shock: '() { echo pwned; }',
+      leaked: [],
+    })
+
+    // 4. buildSandboxedPluginCommand uses CLAUDE_CODE_CHILD_ENV_<n> + \builtin export + -u
+    const wrappedCalls: string[] = []
+    spies.push(
+      spyOn(SandboxManager, 'isSandboxingEnabled').mockReturnValue(true),
+      spyOn(SandboxManager, 'wrapWithSandbox').mockImplementation(async cmd => {
+        wrappedCalls.push(cmd)
+        return cmd
+      }),
+    )
+    const sandboxed = await buildSandboxedPluginCommand(
+      ['/bin/echo', 'hi'],
+      { MY_SECRET: 'tok-123' },
+      false,
+    )
+    expect(sandboxed.carrierEnv).toEqual({ CLAUDE_CODE_CHILD_ENV_0: 'tok-123' })
+    expect(sandboxed.isolatedKeys).toEqual(['MY_SECRET'])
+    expect(wrappedCalls[0]).toContain(
+      '\\builtin export MY_SECRET="${CLAUDE_CODE_CHILD_ENV_0?}"',
+    )
+    expect(wrappedCalls[0]).toContain('-u CLAUDE_CODE_CHILD_ENV_0')
+  })
+
+  test('Domain C P2-C3: context.breakdown populates modelLabel and accurate isPersistedOffBox', async () => {
+    const localStore = createStore({
+      ...getDefaultAppState(),
+      mainLoopModel: 'claude-sonnet-4-6',
+    })
+    setFunctionHooksAppStateReader(() => localStore.getState())
+    const localUsage = (await handleHostOp(
+      'session.usage',
+      [{ breakdown: 'summary', columns: 80 }],
+      'usage-mod',
+    )) as {
+      context: {
+        breakdown?: { modelLabel?: string; isPersistedOffBox?: boolean }
+      }
+    }
+    expect(localUsage.context.breakdown?.modelLabel).toBe('Sonnet 4.6')
+    expect(localUsage.context.breakdown?.isPersistedOffBox).toBe(false)
+
+    // 1M suffix includes " (1M context)" when model supports 1M suffix
+    const oneMStore = createStore({
+      ...getDefaultAppState(),
+      mainLoopModel: 'claude-sonnet-4-6[1m]',
+    })
+    setFunctionHooksAppStateReader(() => oneMStore.getState())
+    const oneMUsage = (await handleHostOp(
+      'session.usage',
+      [{ breakdown: 'summary', columns: 80 }],
+      'usage-mod',
+    )) as {
+      context: {
+        breakdown?: { modelLabel?: string; isPersistedOffBox?: boolean }
+      }
+    }
+    expect(oneMUsage.context.breakdown?.modelLabel).toBe(
+      'Sonnet 4.6 (1M context)',
+    )
+
+    // Active remote bridge sets isPersistedOffBox: true
+    const bridgeStore = createStore({
+      ...getDefaultAppState(),
+      mainLoopModel: 'claude-sonnet-4-6',
+      replBridgeConnected: true,
+    })
+    setFunctionHooksAppStateReader(() => bridgeStore.getState())
+    const bridgeUsage = (await handleHostOp(
+      'session.usage',
+      [{ breakdown: 'summary', columns: 80 }],
+      'usage-mod',
+    )) as {
+      context: {
+        breakdown?: { modelLabel?: string; isPersistedOffBox?: boolean }
+      }
+    }
+    expect(bridgeUsage.context.breakdown?.isPersistedOffBox).toBe(true)
+  })
+
+  test('Pre-Delivery Domain C P1+P2: hostOp forwards signal to http.stream & model.stream, isolatePluginChildEnv rejects /^-$|=/ bin, ui.tip corePick restricts fallback to org/marketplace', async () => {
+    // 1. http.stream honors rec.signal abort via streamHttp 4th argument
+    let observedAbort = false
+    setGuardedHttpTransportForTests(async (_url, reqInit) => {
+      const sig = reqInit.signal
+      return {
+        status: 200,
+        headers: { 'content-type': 'text/plain' },
+        readTextUpTo: async () => '',
+        readBytesStrict: async () => Buffer.alloc(0),
+        async *streamText() {
+          yield 'chunk-1'
+          await new Promise<void>((_resolve, reject) => {
+            if (sig?.aborted) {
+              observedAbort = true
+              reject(new Error('http aborted'))
+              return
+            }
+            sig?.addEventListener(
+              'abort',
+              () => {
+                observedAbort = true
+                reject(new Error('http aborted'))
+              },
+              { once: true },
+            )
+          })
+        },
+        discard: () => {},
+      }
+    })
+    const httpAc = new AbortController()
+    const httpStream = (await handleHostOp(
+      'http.stream',
+      [{ url: 'https://example.com/stream', signal: httpAc.signal }],
+      'stream-abort-mod',
+    )) as AsyncGenerator<unknown, unknown, unknown>
+    expect(await httpStream.next()).toEqual({
+      done: false,
+      value: { text: 'chunk-1' },
+    })
+    const pull2 = httpStream.next()
+    httpAc.abort()
+    await expect(pull2).rejects.toThrow()
+    expect(observedAbort).toBe(true)
+
+    // 2. model.stream forwards rec.signal to runModelStream (mid-stream abort)
+    const modelAc = new AbortController()
+    modelAc.abort()
+    const modelStream = (await handleHostOp(
+      'model.stream',
+      [{ model: 'claude-sonnet-4-6', prompt: 'hi', signal: modelAc.signal }],
+      'stream-abort-mod',
+    )) as AsyncGenerator<unknown, unknown, unknown>
+    const modelDone = await modelStream.next()
+    expect(modelDone.done).toBe(true)
+    expect((modelDone.value as { reason?: string }).reason).toBe('aborted')
+
+    // 3. isolatePluginChildEnv rejects `-` and `FOO=BAR` bin operands
+    if (process.platform !== 'win32') {
+      expect(() =>
+        isolatePluginChildEnv('-', ['arg'], { 'BAD-ENV': '1' }),
+      ).toThrow("cannot contain '=' or be '-'")
+      expect(() =>
+        isolatePluginChildEnv('FOO=BAR', ['arg'], { 'BAD-ENV': '1' }),
+      ).toThrow("cannot contain '=' or be '-'")
+    }
+
+    // 4. ui.tip corePick falls back ONLY to organization/marketplace tips when next(e) runs
+    setLoadedFunctionHooksModules([
+      {
+        name: 'passthrough-tip-mod',
+        patterns: ['ui.tip'],
+        hooks: [
+          {
+            pattern: 'ui.tip',
+            hook: async (_$, input, next) => next(input),
+          },
+        ],
+      },
+    ])
+    const tipResult = await getTipToShowOnSpinner({ session: { host: {} } })
+    if (tipResult !== undefined) {
+      expect(
+        tipResult.id.startsWith('org-') ||
+          tipResult.id.startsWith('override-') ||
+          tipResult.id.startsWith('marketplace-plugin:'),
+      ).toBe(true)
+    }
+
+    // 5. $.model.complete(..., { signal }) forwards abort signal via hostOpWithSignal
+    const modApi = pluginEngine(
+      { name: 'complete-signal-mod' },
+      'complete-signal-mod',
+    ) as {
+      model: {
+        complete: (
+          input: Record<string, unknown>,
+          opts?: { signal?: AbortSignal },
+        ) => Promise<{ isAnswered?: boolean; reason?: string }>
+      }
+    }
+    const completeAc = new AbortController()
+    completeAc.abort()
+    const abortedComplete = await modApi.model.complete(
+      { model: 'claude-sonnet-4-6', prompt: 'cut before run' },
+      { signal: completeAc.signal },
+    )
+    expect(abortedComplete.isAnswered).toBe(false)
+    expect(abortedComplete.reason).toBe('aborted')
+
+    // Verify in-flight worker hostOpWithSignal path carries op_abort when signal aborts
+    const { MessageChannel: NodeMessageChannel } = await import(
+      'worker_threads'
+    )
+    const { bindHostOpPort, unbindHostOpPort } = await import('../state.js')
+    const { port1, port2 } = new NodeMessageChannel()
+    const postedFrames: Array<{
+      type?: string
+      opId?: number
+      op?: string
+      abortId?: string
+      args?: Array<{ abortId?: string }>
+    }> = []
+    let openedOpId: number | undefined
+    port2.on('message', msg => {
+      const rec = msg as (typeof postedFrames)[number]
+      postedFrames.push(rec)
+      if (rec.type === 'op' && typeof rec.opId === 'number') {
+        openedOpId = rec.opId
+      } else if (rec.type === 'op_abort' && openedOpId !== undefined) {
+        port2.postMessage({
+          type: 'op_result',
+          opId: openedOpId,
+          value: { isAnswered: false, reason: 'aborted' },
+        })
+      }
+    })
+    port1.start()
+    port2.start()
+    bindHostOpPort('complete-worker-mod', port1 as never)
+    try {
+      const workerModApi = pluginEngine(
+        { name: 'complete-worker-mod' },
+        'complete-worker-mod',
+      ) as {
+        model: {
+          complete: (
+            input: Record<string, unknown>,
+            opts?: { signal?: AbortSignal },
+          ) => Promise<{ isAnswered?: boolean; reason?: string }>
+        }
+      }
+      const inFlightAc = new AbortController()
+      const pending = workerModApi.model.complete(
+        { model: 'claude-sonnet-4-6', prompt: 'slow prompt' },
+        { signal: inFlightAc.signal },
+      )
+      await new Promise(r => setTimeout(r, 15))
+      inFlightAc.abort()
+      const res = await pending
+      expect(res.isAnswered).toBe(false)
+      expect(res.reason).toBe('aborted')
+      expect(postedFrames.some(f => f.type === 'op_abort')).toBe(true)
+    } finally {
+      unbindHostOpPort('complete-worker-mod')
+      port1.close()
+      port2.close()
     }
   })
 })

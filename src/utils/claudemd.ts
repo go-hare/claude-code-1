@@ -45,11 +45,13 @@ import {
   join,
   parse,
   relative,
+  resolve,
 } from 'path'
 import picomatch from 'picomatch'
 import { logEvent } from 'src/services/analytics/index.js'
 import {
   getAdditionalDirectoriesForClaudeMd,
+  getInstructionDirectories,
   getOriginalCwd,
 } from '../bootstrap/state.js'
 import { truncateEntrypointContent } from '../memdir/memdir.js'
@@ -69,7 +71,11 @@ import { randomUUID } from 'crypto'
 import { getCwd } from './cwd.js'
 import { logForDebugging } from './debug.js'
 import { logForDiagnosticsNoPII } from './diagLogs.js'
-import { getClaudeConfigHomeDir, isEnvTruthy } from './envUtils.js'
+import {
+  getClaudeConfigHomeDir,
+  isEnvDefinedFalsy,
+  isEnvTruthy,
+} from './envUtils.js'
 import { getErrnoCode } from './errors.js'
 import { normalizePathForComparison } from './file.js'
 import { cacheKeys, type FileStateCache } from './fileStateCache.js'
@@ -1499,6 +1505,39 @@ function getMemoryPermissionHoldSignature(): string {
   ].join('|')
 }
 
+/**
+ * Official 2.1.334 `HUe` (`chunk-gd6s5pqh.js`): resolve added directories that
+ * are opted into instruction loading via `--instruction-dirs <json>`.
+ * A directory listed in `--instruction-dirs` loads nothing unless it is ALSO an
+ * added directory (`--add-dir`), `projectSettings` is enabled, and
+ * `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` is not explicitly falsy.
+ */
+function canonicalizeInstructionDir(dir: string): string {
+  const abs = resolve(dir)
+  try {
+    return normalizePathForComparison(getFsImplementation().realpathSync(abs))
+  } catch {
+    return normalizePathForComparison(abs)
+  }
+}
+
+export function getEligibleInstructionDirectories(): string[] {
+  const instructionDirs = getInstructionDirectories()
+  if (
+    instructionDirs.length === 0 ||
+    isEnvDefinedFalsy(
+      process.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD,
+    ) ||
+    !isSettingSourceEnabled('projectSettings')
+  ) {
+    return []
+  }
+  const allowed = new Set(instructionDirs.map(canonicalizeInstructionDir))
+  return getAdditionalDirectoriesForClaudeMd().filter(
+    dir => isAbsolute(dir) && allowed.has(canonicalizeInstructionDir(dir)),
+  )
+}
+
 export const getMemoryFiles = memoizePerRootSession(
   async (forceIncludeExternal: boolean = false): Promise<MemoryFileInfo[]> => {
     if (isDisklessActive()) {
@@ -1686,9 +1725,8 @@ export const getMemoryFiles = memoizePerRootSession(
     }
 
     // Process CLAUDE.md from additional directories (--add-dir) if env var is enabled
-    // This is controlled by CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD and defaults to off
-    // Note: we don't check isSettingSourceEnabled('projectSettings') here because --add-dir
-    // is an explicit user action and the SDK defaults settingSources to [] when not specified
+    // or if specific added directories were opted in via `--instruction-dirs <json>`
+    // (official 2.1.334 `Ahe` / `HUe` / `ABn`).
     let includeAdditionalDirsClaudeMd = isEnvTruthy(
       process.env.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD,
     )
@@ -1700,48 +1738,94 @@ export const getMemoryFiles = memoizePerRootSession(
     } catch {
       // residual helpers optional
     }
-    if (includeAdditionalDirsClaudeMd) {
-      const additionalDirs = getAdditionalDirectoriesForClaudeMd()
-      for (const dir of additionalDirs) {
-        // Try reading CLAUDE.md from the additional directory
-        const projectPath = join(dir, 'CLAUDE.md')
+    const extraDirs = includeAdditionalDirsClaudeMd
+      ? getAdditionalDirectoriesForClaudeMd()
+      : getEligibleInstructionDirectories()
+    const fromInstructionDirsFlagOnly = !includeAdditionalDirsClaudeMd
+    const extraIncludeExternal = includeExternal && !fromInstructionDirsFlagOnly
+    for (const dir of extraDirs) {
+      const boundDirRoot = canonicalizeInstructionDir(dir)
+      const dirReader: MemoryFilePermissionReader | undefined =
+        fromInstructionDirsFlagOnly
+          ? async (filePath, maxBytes) => {
+              const target = canonicalizeInstructionDir(filePath)
+              const prefix = boundDirRoot.endsWith('/')
+                ? boundDirRoot
+                : `${boundDirRoot}/`
+              if (target !== boundDirRoot && !target.startsWith(prefix)) {
+                return undefined
+              }
+              if (withinPermissionReader) {
+                return withinPermissionReader(filePath, maxBytes)
+              }
+              try {
+                const fs = getFsImplementation()
+                const st = await fs.stat(filePath)
+                if (!st.isFile() || st.size > maxBytes) return undefined
+                const raw = await fs.readFile(filePath, { encoding: 'utf-8' })
+                return Buffer.byteLength(raw, 'utf-8') <= maxBytes
+                  ? raw
+                  : undefined
+              } catch (error) {
+                handleMemoryFileReadError(error, filePath)
+                return undefined
+              }
+            }
+          : withinPermissionReader
+      // Try reading CLAUDE.md from the additional directory
+      const projectPath = join(dir, 'CLAUDE.md')
+      result.push(
+        ...(await processMemoryFile(
+          projectPath,
+          'Project',
+          processedPaths,
+          extraIncludeExternal,
+          0,
+          undefined,
+          dirReader,
+        )),
+      )
+
+      // Try reading .claude/CLAUDE.md from the additional directory
+      const dotClaudePath = join(dir, '.claude', 'CLAUDE.md')
+      result.push(
+        ...(await processMemoryFile(
+          dotClaudePath,
+          'Project',
+          processedPaths,
+          extraIncludeExternal,
+          0,
+          undefined,
+          dirReader,
+        )),
+      )
+
+      // Try reading .claude/rules/*.md files from the additional directory
+      const rulesDir = join(dir, '.claude', 'rules')
+      result.push(
+        ...(await processMdRules({
+          rulesDir,
+          type: 'Project',
+          processedPaths,
+          includeExternal: extraIncludeExternal,
+          conditionalRule: false,
+          permissionReader: dirReader,
+        })),
+      )
+
+      // Official 2.1.334 (`chunk-gd6s5pqh.js`): also load CLAUDE.local.md when localSettings is enabled.
+      if (isSettingSourceEnabled('localSettings')) {
+        const localPath = join(dir, 'CLAUDE.local.md')
         result.push(
           ...(await processMemoryFile(
-            projectPath,
-            'Project',
+            localPath,
+            'Local',
             processedPaths,
-            includeExternal,
+            extraIncludeExternal,
             0,
             undefined,
-            withinPermissionReader,
+            dirReader,
           )),
-        )
-
-        // Try reading .claude/CLAUDE.md from the additional directory
-        const dotClaudePath = join(dir, '.claude', 'CLAUDE.md')
-        result.push(
-          ...(await processMemoryFile(
-            dotClaudePath,
-            'Project',
-            processedPaths,
-            includeExternal,
-            0,
-            undefined,
-            withinPermissionReader,
-          )),
-        )
-
-        // Try reading .claude/rules/*.md files from the additional directory
-        const rulesDir = join(dir, '.claude', 'rules')
-        result.push(
-          ...(await processMdRules({
-            rulesDir,
-            type: 'Project',
-            processedPaths,
-            includeExternal,
-            conditionalRule: false,
-            permissionReader: withinPermissionReader,
-          })),
         )
       }
     }

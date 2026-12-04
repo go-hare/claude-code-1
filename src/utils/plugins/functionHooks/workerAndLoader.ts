@@ -383,6 +383,9 @@ export class FunctionHooksWorkerClient
   private callCounter = 0
   private pressCounter = 0
   private resolveCounter = 0
+  private workerExited = false
+  private workerExitCode = 0
+  private terminatePromise: Promise<number> | undefined
   culpritPlugin?: string
 
   private runInOwnerSession<T>(fn: () => T): T {
@@ -411,6 +414,8 @@ export class FunctionHooksWorkerClient
       ),
     )
     this.worker.on('exit', code => {
+      this.workerExited = true
+      this.workerExitCode = code
       if (code !== 0) {
         this.runInOwnerSession(() =>
           this.markDied(`hooks worker exited ${code}`),
@@ -724,16 +729,48 @@ export class FunctionHooksWorkerClient
     pending.clear()
   }
 
+  private drainInFlight(reason: string): void {
+    for (const job of this.inFlight.values()) {
+      job.abort.abort(new Error(reason))
+      job.reject(new Error(reason))
+      if (job.streamPull) {
+        const pull = job.streamPull
+        job.streamPull = undefined
+        pull.reject(new Error(reason))
+      }
+      if (job.openedNextStreams) {
+        for (const gen of job.openedNextStreams.values()) {
+          void Promise.resolve(gen.return(undefined)).catch(() => undefined)
+        }
+        job.openedNextStreams.clear()
+      }
+    }
+    this.inFlight.clear()
+  }
+
+  private terminateWorker(): Promise<number> {
+    if (this.workerExited) {
+      return Promise.resolve(this.workerExitCode)
+    }
+    if (!this.terminatePromise) {
+      this.terminatePromise = Promise.race([
+        Promise.resolve(this.worker.terminate()).catch(
+          () => this.workerExitCode,
+        ),
+        new Promise<number>(resolve =>
+          this.worker.once('exit', code => resolve(code)),
+        ),
+      ])
+    }
+    return this.terminatePromise
+  }
+
   private markDied(reason: string): void {
     if (this.died !== undefined) return
     this.died = reason
     this.unregisterCleanup?.()
     this.unregisterCleanup = undefined
-    for (const job of this.inFlight.values()) {
-      job.abort.abort(new Error(reason))
-      job.reject(new Error(reason))
-    }
-    this.inFlight.clear()
+    this.drainInFlight(reason)
     this.overruns.clear()
     const deadPlugins = [...this.names.keys()]
     this.names.clear()
@@ -772,7 +809,7 @@ export class FunctionHooksWorkerClient
     for (const port of this.ports.values()) port.close()
     this.ports.clear()
     // Terminate runaway/dead worker threads so they never leak or keep the event loop alive
-    void this.worker.terminate().catch(() => {})
+    void this.terminateWorker()
   }
 
   private post(frame: Record<string, unknown>, transfer?: MessagePort[]): void {
@@ -1491,32 +1528,49 @@ export class FunctionHooksWorkerClient
   }
 
   stop(): Promise<number> {
+    const reason = 'hooks worker stopped'
+    if (this.died === undefined) this.died = reason
     this.unregisterCleanup?.()
     this.unregisterCleanup = undefined
+    this.drainInFlight(reason)
+    this.overruns.clear()
     const livePlugins = [...this.names.keys()]
     this.names.clear()
     for (const pluginName of livePlugins) {
       setSessionAwakeHold(pluginName, false)
     }
+    this.rejectAll(this.pendingCalls, reason)
+    this.rejectAll(this.pendingPresses, reason)
+    this.rejectAll(this.pendingBuilds, reason)
+    this.rejectAll(this.pendingResolves, reason)
+    this.rejectAll(this.loads, reason)
     for (const entry of this.pendingHostAborts.values()) {
-      entry.ac.abort(new Error('hooks worker stopped'))
+      entry.ac.abort(new Error(reason))
     }
     this.pendingHostAborts.clear()
     for (const ac of this.openingHostStreamAborts.values()) {
-      ac.abort(new Error('hooks worker stopped'))
+      ac.abort(new Error(reason))
     }
     this.openingHostStreamAborts.clear()
     this.closingHostStreams.clear()
     for (const [streamKey, entry] of this.openHostStreams) {
       this.openHostStreams.delete(streamKey)
-      entry.ac.abort(new Error('hooks worker stopped'))
+      entry.ac.abort(new Error(reason))
       if (typeof entry.iter.return === 'function') {
         void Promise.resolve(entry.iter.return(undefined)).catch(() => {})
       }
     }
+    for (const [spawnId, iter] of fhState().activeProcessSpawns) {
+      fhState().activeProcessSpawns.delete(spawnId)
+      if (typeof iter.return === 'function') {
+        void Promise.resolve(iter.return({ code: null, signal: null })).catch(
+          () => {},
+        )
+      }
+    }
     for (const port of this.ports.values()) port.close()
     this.ports.clear()
-    return this.worker.terminate()
+    return this.terminateWorker()
   }
 }
 
@@ -2787,6 +2841,17 @@ function createRegisterVmMembrane(context: Context): RegisterVmMembrane {
                   err => { throw wrapErr(err) },
                 )
             },
+          }
+          if (v.result && typeof v.result.then === 'function') {
+            const wrappedResult = _Promise.resolve(v.result).then(
+              res => wrapValue(res, new _WeakMap(), undefined, 0),
+              err => { throw wrapErr(err) },
+            )
+            wrappedResult.catch(() => {})
+            _Object.defineProperty(iterObj, 'result', {
+              value: wrappedResult,
+              enumerable: true,
+            })
           }
           seen.set(v, iterObj)
           return iterObj

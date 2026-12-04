@@ -45,7 +45,7 @@ export type { SeatedSpinnerTipSlot }
 
 export const TIPS_PLUGIN_NAME = 'cc-plugin-tips'
 export const TIPS_PLUGIN_DESCRIPTION =
-  'Spinner tips as a plugin: the tip line under the spinner while Claude works, picked once a turn from the tips that fit the session'
+  'Spinner tips: the tip line under the spinner while Claude works. Off, only tips from spinnerTipsOverride or another plugin show'
 export const TIPS_GB_FEATURE = 'tengu_tips_mod'
 export const TIPS_ON_BY_DEFAULT = false
 
@@ -256,19 +256,40 @@ export function hostModuleOf(mod: {
   }
 }
 
-export function registerTipsBuiltinPlugin(): void {
-  const hostModule = {
-    register: (on: unknown) => {
-      const mod =
-        require('../../../vendor/claude-code-mods/mods/cc-plugin-tips/hooks/register.ts') as {
-          registerHooks?: (
-            hookOn: unknown,
-            tipHost: ReturnType<typeof tipHostOf>,
-          ) => unknown
-        }
-      return hostModuleOf(mod).register(on)
+type TipsHookOn = (
+  event: string,
+  handler: (
+    $: unknown,
+    e: {
+      candidates: ReadonlyArray<{
+        id: string
+        priority: number
+        sessionsSinceShown: number | null
+      }>
     },
-  }
+  ) => { id: string | null },
+) => void
+
+/**
+ * Official 2.1.334 (`u(f)` in chunk-44wrjd7x.js): `cc-plugin-tips` registers a
+ * `ui.tip` hook selecting the candidate with the largest `sessionsSinceShown`
+ * (null = never shown = Infinity), tie-breaking by `priority` descending.
+ */
+export function registerTipsHooks(on: unknown): void {
+  const register = on as TipsHookOn
+  register('ui.tip', (_$, e) => {
+    const candidates = Array.isArray(e?.candidates) ? e.candidates : []
+    const [picked] = [...candidates].sort((a, b) =>
+      a.sessionsSinceShown === b.sessionsSinceShown
+        ? b.priority - a.priority
+        : (b.sessionsSinceShown ?? Number.POSITIVE_INFINITY) -
+          (a.sessionsSinceShown ?? Number.POSITIVE_INFINITY),
+    )
+    return { id: picked?.id ?? null }
+  })
+}
+
+export function registerTipsBuiltinPlugin(): void {
   registerBuiltinPlugin({
     name: TIPS_PLUGIN_NAME,
     displayName: 'Spinner tips',
@@ -279,15 +300,11 @@ export function registerTipsBuiltinPlugin(): void {
     isAvailable: isTipsPluginAvailable,
     hooksModule: leftoverFu(
       join(distRoot, 'vendor/claude-code-mods/mods/cc-plugin-tips'),
-      hostModule,
+      { register: registerTipsHooks },
       () => ({
         scan: {
-          hooks: ['session.start'],
-          calls: ['env.get', 'settings.read'],
-          env: {
-            reads: ['CLAUDE_CODE_FORCE_TIP_ID', 'USER_TYPE'],
-            writes: [],
-          },
+          hooks: ['ui.tip'],
+          calls: [],
         },
         files: {},
       }),

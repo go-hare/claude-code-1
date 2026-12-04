@@ -736,6 +736,101 @@ export async function dispatchUiVerbs(input: {
   return { verbs: baseVerbs }
 }
 
+export type UiTipCandidate = {
+  id: string
+  source: 'shipped' | 'organization' | 'marketplace' | 'served'
+  priority: number
+  label?: string
+  sessionsSinceShown: number | null
+}
+
+export type UiTipResult =
+  | { id: string | null; text?: undefined; label?: undefined }
+  | { id: string; text: string; label?: string }
+
+const UI_TIP_CONTROL_RE =
+  /(?:[\p{Cc}\p{Cf}\u2028\u2029\u180e]|[\ufe00-\ufe0f]|[\u{e0100}-\u{e01ef}])/gu
+const UI_TIP_OWN_ID_RE = /^[A-Za-z0-9._-]{1,64}$/
+const UI_TIP_TEXT_MAX = 500
+const UI_TIP_LABEL_MAX = 40
+
+/** Official 2.1.334 (`FTs` in chunk-n8x3k3ta.js): strip ANSI + control/invisible chars. */
+export function sanitizeUiTipText(raw: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI escape sequences
+  const stripped = raw.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+  return stripped
+    .replace(/[\t\n\r\u2028\u2029]+/g, ' ')
+    .replace(UI_TIP_CONTROL_RE, '')
+    .replace(/ {2,}/g, ' ')
+    .trim()
+}
+
+/** Official 2.1.334 (`lNi` in chunk-n8x3k3ta.js): sanitize and cap custom tip label at 40 chars. */
+export function sanitizeUiTipLabel(
+  raw: string | undefined,
+): string | undefined {
+  if (raw === undefined) return undefined
+  const clean = sanitizeUiTipText(raw).slice(0, UI_TIP_LABEL_MAX).trim()
+  return clean === '' ? undefined : clean
+}
+
+/**
+ * Official 2.1.334 (`q$t` in chunk-2jzab4yg.js): dispatch `ui.tip` function
+ * hooks with `{ candidates }` so `cc-plugin-tips` or user mods can pick a
+ * candidate, filter candidates before `next(e)`, return `{ id: null }` for no
+ * tip, or provide a custom `{ id, text, label? }` tip.
+ */
+export async function dispatchUiTip(
+  candidates: readonly UiTipCandidate[],
+  corePick: (
+    remaining: readonly UiTipCandidate[],
+  ) => string | null | Promise<string | null>,
+): Promise<UiTipResult> {
+  if (!hasMatchingFunctionHook('ui.tip')) {
+    return { id: await corePick(candidates) }
+  }
+  const out = await runFunctionHookChain(
+    'ui.tip',
+    { candidates: candidates.map(c => ({ ...c })) },
+    async finalInput => {
+      const nextCandidates = Array.isArray(finalInput.candidates)
+        ? (finalInput.candidates as readonly UiTipCandidate[])
+        : candidates
+      return { id: await corePick(nextCandidates) }
+    },
+  )
+  if (!isEventRecord(out)) {
+    return { id: await corePick(candidates) }
+  }
+  if (typeof out.text === 'string' && typeof out.id === 'string') {
+    if (!UI_TIP_OWN_ID_RE.test(out.id)) {
+      logForDebugging(`ui.tip: invalid own tip id "${out.id}"; dropped`, {
+        level: 'warn',
+      })
+      return { id: null }
+    }
+    const text = sanitizeUiTipText(out.text).slice(0, UI_TIP_TEXT_MAX).trim()
+    if (text === '') {
+      logForDebugging(
+        `ui.tip: tip "${out.id}" is empty after sanitizing; dropped`,
+        { level: 'warn' },
+      )
+      return { id: null }
+    }
+    const label =
+      typeof out.label === 'string' ? sanitizeUiTipLabel(out.label) : undefined
+    return {
+      id: out.id,
+      text,
+      ...(label !== undefined ? { label } : {}),
+    }
+  }
+  if (out.id === null || typeof out.id === 'string') {
+    return { id: out.id }
+  }
+  return { id: await corePick(candidates) }
+}
+
 /**
  * Official 2.1.333 (#337) & 2.1.334 (#444): dispatch `prompt.attachment` hooks
  * with resume reuse cache. A resume reuses a hook's rewrite or leave-out

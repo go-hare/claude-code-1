@@ -143,12 +143,19 @@ export function registerPluginCommands(program: CommanderCommand): void {
       '--data-size [plugin]',
       "Measure each installed plugin's saved data directory, or only the named plugin's (requires --json)",
     )
+    .addOption(
+      new Option(
+        '--locked-off',
+        "Include built-in plugins your organization's settings turn off (requires --json)",
+      ).hideHelp(),
+    )
     .addOption(coworkOption())
     .action(
       async (options: {
         json?: boolean
         available?: boolean
         dataSize?: boolean | string
+        lockedOff?: boolean
         cowork?: boolean
       }) => {
         const { pluginListHandler } = await import('../handlers/plugins.js')

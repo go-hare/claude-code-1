@@ -346,6 +346,24 @@ export function setAdditionalDirectoriesForClaudeMd(
 }
 
 /**
+ * Official 2.1.334 `Zki` (`chunk-2eqf3cr8.js`):
+ * `function Zki(){return n().host.extensionsConfig.instructionDirectories()}`
+ */
+export function getInstructionDirectories(): string[] {
+  return getBootstrapSessionHost().extensionsConfig.instructionDirectories()
+}
+
+/**
+ * Official 2.1.334 `gnl` (`chunk-2eqf3cr8.js`):
+ * `function gnl(e){n().host.extensionsConfig.replaceInstructionDirectories(e)}`
+ */
+export function setInstructionDirectories(directories: string[]): void {
+  getBootstrapSessionHost().extensionsConfig.replaceInstructionDirectories(
+    directories,
+  )
+}
+
+/**
  * official Bp @178581106 sha=d2fd1b015c09a08d
  * `function Bp(){return n().host.extensionsConfig.allowedChannels()}`
  * export alias `Bp as getAllowedChannels`

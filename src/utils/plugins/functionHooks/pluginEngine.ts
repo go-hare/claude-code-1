@@ -1280,13 +1280,20 @@ export function pluginEngine(
                 }),
           },
         ]),
-      spawn: (input: unknown) => {
+      spawn: (input: unknown, options?: { signal?: AbortSignal }) => {
+        const signal = isAbortSignal(options?.signal)
+          ? options.signal
+          : isEventRecord(input) && isAbortSignal(input.signal)
+            ? input.signal
+            : undefined
         const normalizedArgs = isEventRecord(input)
           ? [
               {
                 argv: Array.isArray(input.argv) ? [...input.argv] : input.argv,
                 ...(input.cwd !== undefined && { cwd: input.cwd }),
-                ...(input.env !== undefined && { env: input.env }),
+                ...(input.env !== undefined && {
+                  env: isEventRecord(input.env) ? { ...input.env } : input.env,
+                }),
                 ...(input.input !== undefined && { input: input.input }),
                 ...(input.terminal !== undefined && {
                   terminal: input.terminal,
@@ -1295,38 +1302,12 @@ export function pluginEngine(
               },
             ]
           : [input]
-        if (!fhState().hostOpPorts.has(environmentId)) {
-          return hostOp(environmentId, 'process.spawn', normalizedArgs)
-        }
-        // Worker-mode IPC: bridge AsyncGenerator across MessagePort using
-        // structured-cloneable open/next/close ops to avoid DataCloneError.
-        return (async function* () {
-          const opened = (await hostOp(
-            environmentId,
-            'process.spawn.open',
-            normalizedArgs,
-          )) as { spawnId: string }
-          const spawnId = opened.spawnId
-          let finished = false
-          try {
-            for (;;) {
-              const step = (await hostOp(environmentId, 'process.spawn.next', [
-                { spawnId },
-              ])) as { done: boolean; value: unknown }
-              if (step.done) {
-                finished = true
-                return step.value
-              }
-              yield step.value
-            }
-          } finally {
-            if (!finished) {
-              await hostOp(environmentId, 'process.spawn.close', [
-                { spawnId },
-              ]).catch(() => undefined)
-            }
-          }
-        })()
+        return wrapHookStream(() =>
+          hostStreamOp<
+            { stream: 'stdout' | 'stderr'; text: string },
+            { code: number | null; signal: NodeJS.Signals | null }
+          >(environmentId, 'process.spawn', normalizedArgs, signal),
+        )
       },
     },
     mcp: {
@@ -1392,7 +1373,14 @@ export function pluginEngine(
           ? normalizeModelCompleteInput(input)
           : input
         try {
-          return await hostOp(environmentId, 'model.complete', [normalized])
+          return await (isEventRecord(normalized)
+            ? hostOpWithSignal(
+                environmentId,
+                'model.complete',
+                normalized,
+                signal,
+              )
+            : hostOp(environmentId, 'model.complete', [normalized]))
         } catch (err) {
           if ((signal as AbortSignal | undefined)?.aborted === true) {
             return {
@@ -1891,6 +1879,22 @@ export async function callPluginInterface(
     }
     const existing = openCallStreams.get(streamId)
     if (existing) {
+      const pullSignal = options?.signal
+      if (pullSignal?.aborted) {
+        const reason = pullSignal.reason ?? new Error('stream aborted')
+        openCallStreams.delete(streamId)
+        existing.ac.abort(reason)
+        if (typeof existing.iter.return === 'function') {
+          void Promise.resolve(existing.iter.return(undefined)).catch(
+            () => undefined,
+          )
+        }
+        throw reason instanceof Error ? reason : new Error(String(reason))
+      }
+      const onPullAbort = () => {
+        existing.ac.abort(pullSignal?.reason ?? new Error('stream aborted'))
+      }
+      pullSignal?.addEventListener('abort', onPullAbort, { once: true })
       try {
         const step = await existing.iter.next()
         if (step.done === true) {
@@ -1906,6 +1910,8 @@ export async function callPluginInterface(
           )
         }
         throw err
+      } finally {
+        pullSignal?.removeEventListener('abort', onPullAbort)
       }
     }
   }
@@ -1924,68 +1930,77 @@ export async function callPluginInterface(
           typeof options?.stream === 'number' && options.stream > 0
             ? new AbortController()
             : undefined
-        if (streamAc && options?.signal) {
-          if (options.signal.aborted) streamAc.abort(options.signal.reason)
-          else {
-            options.signal.addEventListener(
-              'abort',
-              () => streamAc.abort(options.signal?.reason),
-              { once: true },
-            )
+        const openSignal = options?.signal
+        const onOpenAbort =
+          streamAc && openSignal
+            ? () => streamAc.abort(openSignal.reason)
+            : undefined
+        if (streamAc && openSignal) {
+          if (openSignal.aborted) streamAc.abort(openSignal.reason)
+          else if (onOpenAbort) {
+            openSignal.addEventListener('abort', onOpenAbort, { once: true })
           }
         }
-        // Official 2.1.333 (#195): streaming noun methods (`async function*`)
-        // and second parameter with no default receives `{ signal }`.
-        const invokeArgs =
-          method.length >= 2 && clonedArgs.length < 2
-            ? [
-                clonedArgs[0],
-                {
-                  signal:
-                    streamAc?.signal ??
-                    options?.signal ??
-                    new AbortController().signal,
-                },
-              ]
-            : clonedArgs
-        const out = method(...invokeArgs)
-        if (
-          out !== null &&
-          typeof out === 'object' &&
-          Symbol.asyncIterator in (out as object)
-        ) {
-          if (typeof options?.stream === 'number' && options.stream > 0) {
-            const iter = (out as AsyncIterable<unknown>)[Symbol.asyncIterator]()
-            const ac = streamAc ?? new AbortController()
-            openCallStreams.set(options.stream, {
-              environmentId,
-              iter,
-              ac,
-            })
-            try {
-              const step = await iter.next()
-              if (step.done === true) {
+        try {
+          // Official 2.1.333 (#195): streaming noun methods (`async function*`)
+          // and second parameter with no default receives `{ signal }`.
+          const invokeArgs =
+            method.length >= 2 && clonedArgs.length < 2
+              ? [
+                  clonedArgs[0],
+                  {
+                    signal:
+                      streamAc?.signal ??
+                      options?.signal ??
+                      new AbortController().signal,
+                  },
+                ]
+              : clonedArgs
+          const out = method(...invokeArgs)
+          if (
+            out !== null &&
+            typeof out === 'object' &&
+            Symbol.asyncIterator in (out as object)
+          ) {
+            if (typeof options?.stream === 'number' && options.stream > 0) {
+              const iter = (out as AsyncIterable<unknown>)[
+                Symbol.asyncIterator
+              ]()
+              const ac = streamAc ?? new AbortController()
+              openCallStreams.set(options.stream, {
+                environmentId,
+                iter,
+                ac,
+              })
+              try {
+                const step = await iter.next()
+                if (step.done === true) {
+                  openCallStreams.delete(options.stream)
+                }
+                return { done: step.done === true, value: step.value }
+              } catch (err) {
                 openCallStreams.delete(options.stream)
+                ac.abort(err instanceof Error ? err : new Error(String(err)))
+                if (typeof iter.return === 'function') {
+                  void Promise.resolve(iter.return(undefined)).catch(
+                    () => undefined,
+                  )
+                }
+                throw err
               }
-              return { done: step.done === true, value: step.value }
-            } catch (err) {
-              openCallStreams.delete(options.stream)
-              ac.abort(err instanceof Error ? err : new Error(String(err)))
-              if (typeof iter.return === 'function') {
-                void Promise.resolve(iter.return(undefined)).catch(
-                  () => undefined,
-                )
-              }
-              throw err
             }
+            return out
           }
-          return out
+          const resolved = await out
+          if (typeof options?.stream === 'number' && options.stream > 0) {
+            return { done: true, value: resolved }
+          }
+          return resolved
+        } finally {
+          if (openSignal && onOpenAbort) {
+            openSignal.removeEventListener('abort', onOpenAbort)
+          }
         }
-        const resolved = await out
-        if (typeof options?.stream === 'number' && options.stream > 0) {
-          return { done: true, value: resolved }
-        }
-        return resolved
       }
       const engine = pluginEngine({ name: environmentId }, environmentId)
       const ns = engine[call.name]

@@ -415,6 +415,16 @@ if (parentPort) {
             value,
           })
         } catch (cloneErr) {
+          if (typeof message.stream === 'number' && message.stream > 0) {
+            await callPluginInterface(
+              message.environmentId,
+              { name, method },
+              [],
+              [],
+              undefined,
+              { stream: -message.stream },
+            ).catch(() => undefined)
+          }
           port.postMessage({
             type: 'call_error',
             callId: message.callId,

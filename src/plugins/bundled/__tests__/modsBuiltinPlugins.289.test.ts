@@ -546,25 +546,37 @@ describe('densable 2.1.289 builtin mods plugins', () => {
       expect(typeof rendered?.text).toBe('string')
       expect(rendered?.text).toContain('┌')
 
-      // Runtime check 2: tips installs picker on interactive session.start
-      await runFunctionHookChain(
-        'session.start',
-        { isInteractive: true },
-        async event => event,
-        'builtin:cc-plugin-tips',
-      )
-      let shownPayload: unknown = 'unset'
-      const slot = {
-        context: () => ({}),
-        storageV5: () => undefined,
-        show: (tip: { text: string; label?: string } | undefined) => {
-          shownPayload = tip
+      // Runtime check 2: cc-plugin-tips (migrated to 2.1.334 `ui.tip`) picks
+      // longest-unshown / highest-priority candidate
+      const pickedTip = (await runFunctionHookChain(
+        'ui.tip',
+        {
+          candidates: [
+            {
+              id: 'recent-high',
+              source: 'shipped',
+              priority: 10,
+              sessionsSinceShown: 1,
+            },
+            {
+              id: 'never-shown-low',
+              source: 'shipped',
+              priority: 1,
+              sessionsSinceShown: null,
+            },
+            {
+              id: 'never-shown-high',
+              source: 'shipped',
+              priority: 5,
+              sessionsSinceShown: null,
+            },
+          ],
         },
-      }
-      getSpinnerTipPluginSeat().seat(slot)
-      expect(getSpinnerTipPluginSeat().pickDue()).toBe(true)
-      getSpinnerTipPluginSeat().vacate(slot)
-      void shownPayload
+        async () => ({ id: null }),
+        'builtin:cc-plugin-tips',
+      )) as { id?: string | null }
+      expect(pickedTip?.id).toBe('never-shown-high')
+      void getSpinnerTipPluginSeat
 
       // Runtime check 3: claude-test skills + dynamic mcpServers + scoped server key
       expect(CLAUDE_TEST_SKILLS.map(s => s.name)).toEqual([

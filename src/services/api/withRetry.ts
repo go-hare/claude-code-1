@@ -574,7 +574,7 @@ export type ApiRetryStatus =
       maxRetries?: number
     }
 
-interface RetryOptions {
+export interface RetryOptions {
   maxRetries?: number
   model: string
   fallbackModel?: string
@@ -637,9 +637,7 @@ interface RetryOptions {
   isAutoModeSupported?: (model: string) => boolean
   toolFreeHelper?: boolean
   /** Official 2.1.332 #30 (`IOt` -> `Z2r`/`_Cs`/`iYl`): model accessibility probe override. */
-  probeModelAccess?: (
-    model: string,
-  ) => Promise<'accessible' | 'refused' | 'temporary' | undefined>
+  probeModelAccess?: (model: string) => Promise<ModelAccessProbeVerdict>
 }
 
 export class CannotRetryError extends Error {
@@ -1589,22 +1587,72 @@ export type ModelAccessProbeVerdict =
   | 'accessible'
   | 'inaccessible'
   | 'refused'
+  | 'denied'
+  | 'failed'
   | 'temporary'
   | undefined
 
 const MODEL_ACCESS_PROBE_TIMEOUT_MS = 8_000
+/** Official 2.1.334 `yf = 600000` (`chunk-ehazcs7r.js`) — failed probe verdict cache TTL (10 min). */
+export const MODEL_ACCESS_PROBE_FAILED_TTL_MS = 600_000
+
+type ModelAccessProbeHostState = {
+  checks: Map<string, Promise<ModelAccessProbeVerdict>>
+  failedChecks: Map<string, { verdict: ModelAccessProbeVerdict; until: number }>
+  answeredAt: Map<string, number>
+}
+
+const modelAccessProbeHostSlot = new HostSlot<ModelAccessProbeHostState>(
+  () => ({
+    checks: new Map(),
+    failedChecks: new Map(),
+    answeredAt: new Map(),
+  }),
+)
+
+function getModelAccessProbeHostState(): ModelAccessProbeHostState {
+  return modelAccessProbeHostSlot.of(getBootstrapSessionHost())
+}
+
+function isCacheableFailedProbeVerdict(
+  verdict: ModelAccessProbeVerdict,
+): boolean {
+  return (
+    verdict === 'inaccessible' ||
+    verdict === 'refused' ||
+    verdict === 'denied' ||
+    verdict === 'failed'
+  )
+}
 
 /**
- * Official 2.1.334 `Z2r` (`chunk-gqvfk89r.js @511527`) + `probeBedrockModel` /
- * `probeVertexModel`: lightweight Bedrock/Vertex model availability probe used
- * by `probeUnrecognizedGatewayModelRefusalFallback` when no custom probe is
- * supplied. Honors `signal` and never throws.
+ * Reset host-scoped in-flight and short-TTL failed probe cache entries.
+ * Intended for unit tests.
+ */
+export function resetModelAccessProbeCacheForTests(): void {
+  const state = getModelAccessProbeHostState()
+  state.checks.clear()
+  state.failedChecks.clear()
+  state.answeredAt.clear()
+}
+
+/**
+ * Official 2.1.334 `Z2r` (`chunk-gqvfk89r.js @511527`) + `axd` (`chunk-ehazcs7r.js`)
+ * + `he` (`chunk-c18x2t9y.js`): lightweight Bedrock/Vertex model availability
+ * probe used by `probeUnrecognizedGatewayModelRefusalFallback` when no custom
+ * probe is supplied. Coalesces concurrent probes per `(provider, model)` on the
+ * current host, caches non-transient failure verdicts for `yf = 600_000` ms,
+ * classifies timeouts / network errors / 408 / 5xx as `'temporary'` (never
+ * `undefined`, so transient outages do not trigger false last-resort downgrades),
+ * honors `signal`, and never throws.
  */
 export async function defaultProbeModelAccess(
   model: string,
   opts?: {
     provider?: string
     signal?: AbortSignal
+    now?: number
+    failedTtlMs?: number
     createClient?: (targetModel: string) => Promise<{
       messages: {
         create: (
@@ -1630,52 +1678,127 @@ export async function defaultProbeModelAccess(
   if (opts?.signal?.aborted) {
     return undefined
   }
-  try {
-    const client = opts?.createClient
-      ? await opts.createClient(model)
-      : await (await import('./client.js')).getAnthropicClient({
-          model,
-          maxRetries: 0,
-        })
-    if (opts?.signal?.aborted) {
-      return undefined
-    }
-    await client.messages.create(
-      {
-        model,
-        max_tokens: 1,
-        messages: [{ role: 'user', content: 'hi' }],
-      },
-      {
-        maxRetries: 0,
-        timeout: MODEL_ACCESS_PROBE_TIMEOUT_MS,
-        ...(opts?.signal ? { signal: opts.signal } : {}),
-      },
-    )
-    return 'accessible'
-  } catch (err) {
-    if (opts?.signal?.aborted) {
-      return undefined
-    }
-    const status =
-      err instanceof APIError
-        ? err.status
-        : typeof err === 'object' &&
-            err !== null &&
-            'status' in err &&
-            typeof (err as { status?: unknown }).status === 'number'
-          ? (err as { status: number }).status
-          : undefined
-    // Matches gold `chunk-z8k0rr9t.js`: HTTP 429 proves the model exists and
-    // the caller has access to it (merely rate-limited).
-    if (status === 429) {
-      return 'accessible'
-    }
-    if (status === 400 || status === 401 || status === 403 || status === 404) {
-      return 'inaccessible'
-    }
-    return undefined
+
+  const now = opts?.now ?? Date.now()
+  const failedTtlMs = opts?.failedTtlMs ?? MODEL_ACCESS_PROBE_FAILED_TTL_MS
+  const state = getModelAccessProbeHostState()
+  const modelKey = model.trim().toLowerCase()
+  const cacheKey = `${provider}\0${modelKey}`
+
+  const cached = state.failedChecks.get(cacheKey)
+  if (cached !== undefined && now < cached.until) {
+    return cached.verdict
   }
+
+  const awaitWithCallerSignal = (
+    promise: Promise<ModelAccessProbeVerdict>,
+  ): Promise<ModelAccessProbeVerdict> => {
+    const signal = opts?.signal
+    if (!signal) {
+      return promise
+    }
+    if (signal.aborted) {
+      return Promise.resolve(undefined)
+    }
+    return new Promise<ModelAccessProbeVerdict>((resolve, reject) => {
+      const onAbort = () => resolve(undefined)
+      signal.addEventListener('abort', onAbort, { once: true })
+      promise.then(
+        verdict => {
+          signal.removeEventListener('abort', onAbort)
+          resolve(signal.aborted ? undefined : verdict)
+        },
+        err => {
+          signal.removeEventListener('abort', onAbort)
+          reject(err)
+        },
+      )
+    })
+  }
+
+  const inFlight = state.checks.get(cacheKey)
+  if (inFlight !== undefined) {
+    return awaitWithCallerSignal(inFlight)
+  }
+
+  const runProbe = async (): Promise<ModelAccessProbeVerdict> => {
+    try {
+      const client = opts?.createClient
+        ? await opts.createClient(model)
+        : await (await import('./client.js')).getAnthropicClient({
+            model,
+            maxRetries: 0,
+          })
+      await client.messages.create(
+        {
+          model,
+          max_tokens: 1,
+          messages: [{ role: 'user', content: 'hi' }],
+        },
+        {
+          maxRetries: 0,
+          timeout: MODEL_ACCESS_PROBE_TIMEOUT_MS,
+          signal: AbortSignal.timeout(MODEL_ACCESS_PROBE_TIMEOUT_MS),
+        },
+      )
+      return 'accessible'
+    } catch (err) {
+      const status =
+        err instanceof APIError
+          ? err.status
+          : typeof err === 'object' &&
+              err !== null &&
+              'status' in err &&
+              typeof (err as { status?: unknown }).status === 'number'
+            ? (err as { status: number }).status
+            : undefined
+      // Matches gold `chunk-z8k0rr9t.js`: HTTP 429 proves the model exists and
+      // the caller has access to it (merely rate-limited).
+      if (status === 429) {
+        return 'accessible'
+      }
+      // Matches gold `he` (`chunk-c18x2t9y.js`): network errors, timeouts (408),
+      // and 5xx outages return `'temporary'` (NOT `undefined`) so `iYl` does
+      // not falsely treat a transient outage as probe-unsupported and downgrade.
+      if (status === undefined || status === 408 || status >= 500) {
+        return 'temporary'
+      }
+      if (
+        status === 400 ||
+        status === 401 ||
+        status === 403 ||
+        status === 404
+      ) {
+        return 'inaccessible'
+      }
+      return 'failed'
+    }
+  }
+
+  const pending = runProbe()
+    .then(verdict => {
+      if (verdict === 'accessible') {
+        state.answeredAt.set(modelKey, now)
+        state.failedChecks.delete(cacheKey)
+      } else if (
+        isCacheableFailedProbeVerdict(verdict) &&
+        (state.answeredAt.get(modelKey) ?? 0) < now
+      ) {
+        state.failedChecks.set(cacheKey, {
+          verdict,
+          until: now + failedTtlMs,
+        })
+      }
+      return verdict
+    })
+    .finally(() => {
+      if (state.checks.get(cacheKey) === pending) {
+        state.checks.delete(cacheKey)
+      }
+    })
+
+  state.checks.set(cacheKey, pending)
+  return awaitWithCallerSignal(pending)
 }
 
 function collectFallbackProbeChain(

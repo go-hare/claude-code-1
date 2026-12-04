@@ -573,6 +573,35 @@ export function getBuiltinPluginOrgLock(
 }
 
 /**
+ * Official 2.1.334 (`chunk-7gaepchq.js` `gHi` / `builtinListingOf`): derive
+ * listing metadata (summary, category group, defaultEnabled, org policy lock)
+ * for a built-in plugin shown by `claude plugin list --json`.
+ */
+export function builtinListingOf(plugin: LoadedPlugin): {
+  summary: string
+  group: BuiltinPluginCategory
+  isOnByDefault: boolean
+  lock?: BuiltinPluginOrgLock
+} {
+  const def = getBuiltinPluginDefinition(plugin.name)
+  const [fallbackSummary = ''] = (plugin.manifest.description ?? '').split(
+    /[:;,.](?:\s|$)|\s[—(]/,
+    1,
+  )
+  const lock: BuiltinPluginOrgLock | undefined = def?.enabledFromPolicyOnly
+    ? plugin.enabled === true
+      ? 'on'
+      : 'off'
+    : getBuiltinPluginOrgLock(plugin.source)
+  return {
+    summary: def?.summary ?? fallbackSummary,
+    group: def?.category ?? 'other',
+    isOnByDefault: plugin.manifest.defaultEnabled ?? true,
+    ...(lock !== undefined ? { lock } : {}),
+  }
+}
+
+/**
  * Official 2.1.333 (#158/#335, gold `Gmr`): Plain display name for a built-in plugin
  * as `/plugin` lists it.
  */

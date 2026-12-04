@@ -25,7 +25,7 @@ describe('functionHooksModules 290 alignment (#4, #144, #149)', () => {
     expect(src).toContain('const PROCESS_SPAWN_HIGH_WATER = 1_048_576')
     expect(src).toContain('async function* spawnProcessStream(')
     expect(src).toContain("return 'takes { argv, cwd?, env?, input? }'")
-    expect(src).toContain("return spawnProcessStream(req, plugin ?? 'unknown')")
+    expect(src).toContain("return spawnProcessStream(req, plugin ?? 'unknown',")
   })
 
   test('#4 ThemeKey/Color hover validation', () => {

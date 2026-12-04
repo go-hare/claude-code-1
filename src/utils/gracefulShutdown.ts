@@ -360,6 +360,7 @@ const RESUME_HINT_DISALLOWED_OPTIONS = new Set([
   'session-began-as-copy',
   'messaging-socket-path',
   'project-config-root',
+  'instruction-dirs',
 ])
 
 const SAFE_FLAG_RE = /^-[\w/:@=+-]*$/
