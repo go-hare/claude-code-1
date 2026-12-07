@@ -323,7 +323,10 @@ export function ConsoleOAuthFlow({
 
   const terminal = useTerminalNotification();
 
-  const gatewayIdpConnection = gatewayIdpConnectionProp ?? resolveConfiguredGatewayIdpConnection();
+  const [resolvedGatewayIdpConnection] = useState(() =>
+    gatewayIdpConnectionProp === undefined ? resolveConfiguredGatewayIdpConnection() : undefined,
+  );
+  const gatewayIdpConnection = gatewayIdpConnectionProp ?? resolvedGatewayIdpConnection;
   const [oauthStatus, setOAuthStatus] = useState<OAuthStatus>(() => {
     if (mode === 'setup-token') {
       return { state: 'ready_to_start' };
@@ -917,6 +920,8 @@ function GatewayIdpConnectStep({
   onCancel: () => void;
 }): React.ReactNode {
   const controllerRef = useRef<GatewayIdpLoginController | null>(null);
+  const onDoneRef = useRef(onDone);
+  onDoneRef.current = onDone;
   const [idpState, setIdpState] = useState<GatewayIdpLoginState>({ state: 'idle' });
   const [pastedUrl, setPastedUrl] = useState('');
   const [cursorOffset, setCursorOffset] = useState(0);
@@ -934,7 +939,7 @@ function GatewayIdpConnectStep({
     const unsub = controller.subscribe(next => {
       setIdpState(next);
       if (next.state === 'done') {
-        onDone();
+        onDoneRef.current();
       }
     });
     void controller.start();
@@ -942,7 +947,7 @@ function GatewayIdpConnectStep({
       unsub();
       controller.cancel();
     };
-  }, [connection, onDone]);
+  }, [connection]);
 
   useKeybinding(
     'confirm:no',

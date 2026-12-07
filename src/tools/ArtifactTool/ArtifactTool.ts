@@ -79,7 +79,10 @@ import {
   formatVerifyResult,
   modelQuotedClip,
 } from './mapToolResultSentences.js'
-import { prepareHtmlForRepublish } from './skeletonUnwrap.js'
+import {
+  prepareHtmlForRepublish,
+  wrapPublishedHtmlSkeleton,
+} from './skeletonUnwrap.js'
 import {
   ARTIFACT_ASSET_TARGET_PIN,
   type ArtifactAssetTargetPin,
@@ -3805,9 +3808,18 @@ async function callUpload(
 
   try {
     // Official 2.1.335 (#23): unwrap unmodified published wrappers on republish
+    // and re-wrap in the canonical published skeleton (matching `Oo(le.body, le.roundTripLang, le.roundTripCover)`),
     // while keeping any user edits to built-in <style> or <body> attributes intact.
-    const preparedHtml =
-      parsedUrl !== null ? prepareHtmlForRepublish(html).body : html
+    let preparedHtml = html
+    if (parsedUrl !== null) {
+      const prep = prepareHtmlForRepublish(html)
+      preparedHtml = prep.unwrapped
+        ? wrapPublishedHtmlSkeleton(prep.body, {
+            lang: prep.lang,
+            cover: prep.cover,
+          })
+        : prep.body
+    }
     const result = await uploadArtifact({
       html: preparedHtml,
       token: uploadCfg.token,

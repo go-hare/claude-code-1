@@ -546,6 +546,12 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       return undefined
     }
 
+    // Official 2.1.335 (#55): compute refresh margin BEFORE noting the token
+    // served so prior 401 refusal / refresh failure states trigger the 300s
+    // fallback margin instead of being overwritten back to `'served'`.
+    const refreshMarginSeconds =
+      this._unrefreshedTokens.marginSeconds(tokenData)
+
     this._lastServedAccessToken = tokenData.accessToken
     this._lastServedRefreshToken = tokenData.refreshToken
     this._unrefreshedTokens.noteServed(tokenData.accessToken)
@@ -565,8 +571,6 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
 
     // Check if token is expired
     const expiresIn = (tokenData.expiresAt - Date.now()) / 1000
-    const refreshMarginSeconds =
-      this._unrefreshedTokens.marginSeconds(tokenData)
 
     // Step-up check: if a 403 insufficient_scope was detected and the current
     // token doesn't have the requested scope, omit refresh_token below so the
@@ -696,6 +700,7 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       context,
       metadataIssuer: this._metadata?.issuer,
       expectedIssuer: this._expectedIssuer,
+      signInEra: this._signInEra,
     })
     this._lastServedAccessToken = tokens.access_token
     if (tokens.refresh_token !== undefined) {

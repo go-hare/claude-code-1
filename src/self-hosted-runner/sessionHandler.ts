@@ -910,6 +910,7 @@ export async function spawnSessionChild(
         result: 'failed',
         exitCode: null,
         stderrTail: `spawn error: ${err.message}`,
+        startError: err.message,
       })
     })
   })

@@ -86,7 +86,9 @@ import type { SDKUserMessage } from 'src/entrypoints/agentSdkTypes.js'
 import { RemoteIO } from 'src/cli/remoteIO.js'
 import {
   formatEarlierMessagesNotLoadedNotice,
+  getLoadedRewindCut,
   hasMissingEarlierMessages,
+  type LoadedRewindCut,
 } from 'src/utils/sessionStorage/transcriptLoader.js'
 import { enqueueSdkEvent } from 'src/utils/sdkEventQueue.js'
 import { getCoordinatorModeModule } from './featureLoaders.js'
@@ -225,6 +227,8 @@ export type LoadInitialMessagesResult = {
   missingEarlierMessagesNotice?: ReturnType<
     typeof createMissingEarlierMessagesNotice
   >
+  /** Official 2.1.335 (#42): rewind cut metadata loaded from transcript. */
+  rewindCut?: LoadedRewindCut
 }
 
 function applyPrintPlanModeResume<TState extends HeadlessAppState = AppState>(
@@ -442,6 +446,9 @@ export async function loadInitialMessages<
             options.outputFormat,
           )
 
+        const rewindCut = getLoadedRewindCut(
+          result.fullPath ?? result.sessionId,
+        )
         return {
           messages: result.messages,
           turnInterruptionState: result.turnInterruptionState,
@@ -449,6 +456,7 @@ export async function loadInitialMessages<
           planModeOnResume,
           deferredToolUse: result.deferredToolUse,
           overdueSessionStartHooks: result.overdueSessionStartHooks,
+          ...(rewindCut !== undefined ? { rewindCut } : {}),
           ...(missingEarlierMessagesNotice
             ? { missingEarlierMessagesNotice }
             : {}),
@@ -895,6 +903,7 @@ export async function loadInitialMessages<
           options.outputFormat,
         )
 
+      const rewindCut = getLoadedRewindCut(result.fullPath ?? result.sessionId)
       return {
         messages: result.messages,
         turnInterruptionState: result.turnInterruptionState,
@@ -902,6 +911,7 @@ export async function loadInitialMessages<
         planModeOnResume,
         deferredToolUse: result.deferredToolUse,
         overdueSessionStartHooks: result.overdueSessionStartHooks,
+        ...(rewindCut !== undefined ? { rewindCut } : {}),
         ...(missingEarlierMessagesNotice
           ? { missingEarlierMessagesNotice }
           : {}),

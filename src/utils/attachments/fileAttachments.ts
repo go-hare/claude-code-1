@@ -419,12 +419,6 @@ function markRefreshedBehindModel(
  */
 const changedFilesResumeOrder = new WeakMap<FileStateCache, string[]>()
 
-export function getChangedFilesResumeOrderForTesting(
-  cache: FileStateCache,
-): string[] | undefined {
-  return changedFilesResumeOrder.get(cache)
-}
-
 export function raceWithAbortAndTrackReadUnderWay<T>(
   signal: AbortSignal | undefined,
   promise: Promise<T>,

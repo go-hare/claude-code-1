@@ -519,6 +519,8 @@ export class UnrefreshedTokenMarginTracker {
   }
 
   noteServed(accessToken: string): void {
+    const prev = this.states.get(accessToken)
+    if (prev === 'refused' || prev === 'failed') return
     this.keep(accessToken, 'served')
   }
 

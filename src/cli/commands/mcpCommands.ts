@@ -74,18 +74,6 @@ export function registerMcpCommands(program: CommanderCommand): void {
 
   // Register the mcp add subcommand (extracted for testability)
   registerMcpAddCommand(mcp)
-  const mcpAddSubcommand = mcp.commands.find(c => c.name() === 'add')
-  if (
-    mcpAddSubcommand &&
-    !mcpAddSubcommand.options.some(o => o.long === '--web')
-  ) {
-    mcpAddSubcommand.addOption(
-      new Option(
-        '--web',
-        'Add the server as a claude.ai connector instead of to local config',
-      ),
-    )
-  }
 
   if (isXaaEnabled()) {
     // Supersedes legacy registerMcpXaaIdpCommand(mcp) with chunk #2465 handler module

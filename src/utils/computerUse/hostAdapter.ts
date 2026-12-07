@@ -1,5 +1,8 @@
 import { spawnSync } from 'node:child_process'
-import { setComputerUseSessionHostResolver } from '@ant/computer-use-mcp'
+import {
+  type AppGrant,
+  setComputerUseSessionHostResolver,
+} from '@ant/computer-use-mcp'
 import type {
   ComputerUseHostAdapter,
   Logger,
@@ -7,6 +10,7 @@ import type {
 } from '@ant/computer-use-mcp/types'
 import { format } from 'util'
 import { logForDebugging } from '../debug.js'
+import { execFileNoThrow } from '../execFileNoThrow.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { COMPUTER_USE_MCP_SERVER_NAME } from './common.js'
 import { recheckAccessibilityWithRunLoopDrain } from './drainRunLoop.js'
@@ -73,21 +77,196 @@ function checkScreenRecordingJXA(): boolean {
   }
 }
 
-type SwiftWithTcc = {
+type SwiftWithTccAndWindow = {
   tcc?: {
     checkAccessibility: () => boolean
     checkScreenRecording: () => boolean
   }
+  display?: {
+    windowNumberAtPoint?: (x: number, y: number) => number
+  }
+  appScoped?: {
+    windowOwner?: (
+      windowNumber: number,
+    ) => Promise<{ bundleId?: string; displayName?: string } | null>
+  }
 }
+
+// ---------------------------------------------------------------------------
+// Official 2.1.335-337 (#74 / #212 `chunk-7cmsh0c3.js`): macOS Dwell &
+// window-at-press-point probes wired into `createCliExecutor`.
+// ---------------------------------------------------------------------------
+
+const DWELL_CONTROL_BUNDLE_ID = 'com.apple.DwellControl'
+const ASSISTIVE_CONTROL_BUNDLE_IDS = [
+  'com.apple.inputmethod.AssistiveControl',
+  'com.apple.AssistiveControl',
+] as const
+
+const DWELL_CHECK_JXA = `
+ObjC.import('AppKit');
+function run(bundleIds) {
+  var all = Number($.NSWorkspace.sharedWorkspace.runningApplications.count);
+  var counts = bundleIds.map(function (bundleId) {
+    return Number($.NSRunningApplication.runningApplicationsWithBundleIdentifier(bundleId).count);
+  });
+  if (!(all > 0) || counts.some(isNaN)) {
+    return '';
+  }
+  return bundleIds.find(function (_bundleId, i) { return counts[i] > 0; }) || 'none';
+}
+`
+
+const WINDOW_NUMBER_AT_POINT_JXA = `
+ObjC.import('Cocoa');
+function run(argv) {
+  $.NSApplication.sharedApplication;
+  var primaryHeight = $.NSScreen.screens.objectAtIndex(0).frame.size.height;
+  var windowNumber = Number($.NSWindow.windowNumberAtPointBelowWindowWithWindowNumber(
+    $.NSMakePoint(parseFloat(argv[0]), primaryHeight - parseFloat(argv[1])),
+    0,
+  ));
+  return String(windowNumber || 0);
+}
+`
+
+const WINDOW_OWNER_BY_NUMBER_JXA = `
+ObjC.import('Cocoa');
+ObjC.import('CoreGraphics');
+ObjC.bindFunction('CGWindowListCopyWindowInfo', ['id', ['unsigned int', 'unsigned int']]);
+var INCLUDING_WINDOW = 8;
+function run(argv) {
+  var windowNumber = parseInt(argv[0], 10);
+  if (!(windowNumber > 0)) return '';
+  var rows = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(INCLUDING_WINDOW, windowNumber));
+  if (!rows || !rows.length) return '';
+  var row = rows[0];
+  var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(row.kCGWindowOwnerPID);
+  if (!app || app.isNil()) return '';
+  var bundleId = app.bundleIdentifier && !app.bundleIdentifier.isNil() ? app.bundleIdentifier.js : '';
+  var displayName = app.localizedName && !app.localizedName.isNil() ? app.localizedName.js : '';
+  return JSON.stringify({ bundleId: bundleId || undefined, displayName: displayName || undefined });
+}
+`
+
+export async function checkDwellEnabledMacOs(): Promise<
+  'off' | 'dwell_active' | 'timeout' | 'osascript_failed'
+> {
+  if (process.platform !== 'darwin') return 'off'
+  const bundleIds = [DWELL_CONTROL_BUNDLE_ID, ...ASSISTIVE_CONTROL_BUNDLE_IDS]
+  const { stdout, code, timedOut } = await execFileNoThrow(
+    '/usr/bin/osascript',
+    ['-l', 'JavaScript', '-e', DWELL_CHECK_JXA, ...bundleIds],
+    { timeout: 2000, useCwd: false },
+  )
+  const answer = code === 0 ? stdout.trim() : ''
+  if (answer === 'none') return 'off'
+  if (
+    answer === DWELL_CONTROL_BUNDLE_ID ||
+    (ASSISTIVE_CONTROL_BUNDLE_IDS as readonly string[]).includes(answer)
+  ) {
+    return 'dwell_active'
+  }
+  return timedOut ? 'timeout' : 'osascript_failed'
+}
+
+export function windowNumberAtPointMacOs(x: number, y: number): number {
+  if (process.platform !== 'darwin') return 0
+  try {
+    const cu = requireComputerUseSwift() as unknown as SwiftWithTccAndWindow
+    if (typeof cu.display?.windowNumberAtPoint === 'function') {
+      return cu.display.windowNumberAtPoint(x, y)
+    }
+  } catch {
+    // Fall back to JXA below
+  }
+  try {
+    const res = spawnSync(
+      '/usr/bin/osascript',
+      [
+        '-l',
+        'JavaScript',
+        '-e',
+        WINDOW_NUMBER_AT_POINT_JXA,
+        '--',
+        String(x),
+        String(y),
+      ],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        encoding: 'utf8',
+        timeout: 2000,
+        windowsHide: true,
+      },
+    )
+    if (res.error || res.status !== 0) return 0
+    const parsed = Number(res.stdout.trim())
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : 0
+  } catch {
+    return 0
+  }
+}
+
+export async function windowOwnerMacOs(
+  windowNumber: number,
+): Promise<{ bundleId?: string; displayName?: string } | null> {
+  if (process.platform !== 'darwin' || windowNumber <= 0) return null
+  try {
+    const cu = requireComputerUseSwift() as unknown as SwiftWithTccAndWindow
+    if (typeof cu.appScoped?.windowOwner === 'function') {
+      return await cu.appScoped.windowOwner(windowNumber)
+    }
+  } catch {
+    // Fall back to JXA below
+  }
+  const { stdout, code } = await execFileNoThrow(
+    '/usr/bin/osascript',
+    [
+      '-l',
+      'JavaScript',
+      '-e',
+      WINDOW_OWNER_BY_NUMBER_JXA,
+      '--',
+      String(windowNumber),
+    ],
+    { timeout: 2000, useCwd: false },
+  )
+  if (code !== 0) return null
+  const trimmed = stdout.trim()
+  if (!trimmed) return null
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      bundleId?: unknown
+      displayName?: unknown
+    }
+    const bundleId =
+      typeof parsed.bundleId === 'string' && parsed.bundleId.length > 0
+        ? parsed.bundleId
+        : undefined
+    const displayName =
+      typeof parsed.displayName === 'string' && parsed.displayName.length > 0
+        ? parsed.displayName
+        : undefined
+    return bundleId || displayName ? { bundleId, displayName } : null
+  } catch {
+    return null
+  }
+}
+
+type AllowedAppsReader = () => ReadonlyArray<
+  Pick<AppGrant, 'bundleId' | 'displayName' | 'tier'>
+>
 
 type HostAdapterHostState = {
   cached: ComputerUseHostAdapter | undefined
   systemKeyCombosGrantReader: () => boolean
+  allowedAppsReader: AllowedAppsReader | undefined
 }
 
 const hostAdapterHostSlot = new HostSlot<HostAdapterHostState>(() => ({
   cached: undefined,
   systemKeyCombosGrantReader: () => false,
+  allowedAppsReader: undefined,
 }))
 
 function getHostAdapterHostState(): HostAdapterHostState {
@@ -112,6 +291,26 @@ export function isComputerUseSystemKeyCombosGranted(): boolean {
     return getHostAdapterHostState().systemKeyCombosGrantReader() === true
   } catch {
     return false
+  }
+}
+
+/**
+ * Register a live allowed-apps grant reader from the bound Computer Use
+ * session context so `#212` `verifyWindowAtPressPoint` sees full tier grants.
+ */
+export function setComputerUseAllowedAppsReader(
+  reader: AllowedAppsReader | undefined,
+): void {
+  getHostAdapterHostState().allowedAppsReader = reader
+}
+
+export function getComputerUseAllowedApps():
+  | ReadonlyArray<Pick<AppGrant, 'bundleId' | 'displayName' | 'tier'>>
+  | undefined {
+  try {
+    return getHostAdapterHostState().allowedAppsReader?.()
+  } catch {
+    return undefined
   }
 }
 
@@ -145,11 +344,15 @@ export function getComputerUseHostAdapter(): ComputerUseHostAdapter {
       getMouseAnimationEnabled: () => getChicagoSubGates().mouseAnimation,
       getHideBeforeActionEnabled: () => getChicagoSubGates().hideBeforeAction,
       getAllowSystemKeyCombos: isComputerUseSystemKeyCombosGranted,
+      getAllowedApps: getComputerUseAllowedApps,
+      checkDwellEnabled: checkDwellEnabledMacOs,
+      windowNumberAtPoint: windowNumberAtPointMacOs,
+      windowOwner: windowOwnerMacOs,
     }),
     ensureOsPermissions: async () => {
       if (process.platform !== 'darwin') return { granted: true }
       const cu = requireComputerUseSwift()
-      const tcc = (cu as unknown as SwiftWithTcc).tcc
+      const tcc = (cu as unknown as SwiftWithTccAndWindow).tcc
       // Native Swift .node module provides tcc.checkAccessibility/checkScreenRecording.
       // When absent (decompiled/reverse-engineered build), fall back to JXA probes.
       if (tcc) {

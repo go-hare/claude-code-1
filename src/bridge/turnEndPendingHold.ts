@@ -40,9 +40,20 @@ export type TurnEndPendingMetadataReporter = {
   ) => RequiresActionDetails[]
 }
 
-function isHoldableControlRequest(
+/**
+ * Official 2.1.337 (`chunk-sq8fp65e.js` `$ne`):
+ * Script / form prompt tool_use_ids use `repl_` or `toolu_cc_` prefixes.
+ * Ordinary tool permission prompts (`toolu_01...`) are NOT script/form prompts.
+ */
+export function isScriptOrFormToolUseId(toolUseId: string): boolean {
+  return toolUseId.startsWith('repl_') || toolUseId.startsWith('toolu_cc_')
+}
+
+export function isHoldableControlRequest(
   req: PendingControlRequestEntry['request'],
-  isScriptOrFormPrompt?: (toolUseId: string) => boolean,
+  isScriptOrFormPrompt: (
+    toolUseId: string,
+  ) => boolean = isScriptOrFormToolUseId,
 ): boolean {
   const inner = req.request
   if (
@@ -54,7 +65,7 @@ function isHoldableControlRequest(
   }
   if (inner.subtype === 'elicitation') return true
   if (typeof inner.tool_use_id !== 'string') return false
-  return isScriptOrFormPrompt ? isScriptOrFormPrompt(inner.tool_use_id) : true
+  return isScriptOrFormPrompt(inner.tool_use_id)
 }
 
 export function createTurnEndPendingHoldState(): TurnEndPendingHoldState {

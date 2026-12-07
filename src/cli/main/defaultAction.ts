@@ -29,7 +29,11 @@ import {
   setUserMsgOptIn,
 } from '../../bootstrap/state.js'
 import { getOauthConfig } from '../../constants/oauth.js'
-import { getSystemContext, getUserContext } from '../../context.js'
+import {
+  getSystemContext,
+  getUserContextReadAhead,
+  USER_CONTEXT_READ_AHEAD_TTL_MS,
+} from '../../context.js'
 import type { StatsStore } from '../../context/stats.js'
 import {
   awaitGrowthBookBeforePermissionMode,
@@ -1247,7 +1251,9 @@ export async function runDefaultAction(params: {
       void initializeGrowthBook()
     }
     void getSystemContext()
-    void getUserContext()
+    // Official 2.1.336 #198: warm userContext via read-ahead (12s TTL) without
+    // latching `userContextConsumed = true` before `/btw` or the first real turn.
+    void getUserContextReadAhead(USER_CONTEXT_READ_AHEAD_TTL_MS)
     void ensureModelStringsInitialized()
   }
 
@@ -1269,6 +1275,30 @@ export async function runDefaultAction(params: {
       null
   ) {
     await initializeGrowthBook()
+  }
+
+  // Official 2.1.337 (#364, `chunk-dmbbd5b1.js@13675`): run Bedrock Mantle 3P
+  // default model fallbacks during interactive/headless startup when the model
+  // is unset or `default` so unavailable Opus defaults fall back cleanly.
+  if (getAPIProvider() === 'mantle') {
+    const requestedModelNorm = options.model?.trim().toLowerCase()
+    if (!requestedModelNorm || requestedModelNorm === 'default') {
+      try {
+        const { apply3PDefaultFallbacks } = await import(
+          '../../utils/model/mantleFallback.js'
+        )
+        const fallbackRes = await apply3PDefaultFallbacks({
+          requestedModel: options.model,
+          headless: getIsNonInteractiveSession(),
+          provider: 'mantle',
+        })
+        for (const line of fallbackRes.lines) {
+          logForDebugging(`[mantle-fallback] ${line}`)
+        }
+      } catch {
+        // Optional 3P fallback probe
+      }
+    }
   }
 
   const launchModelRequest =

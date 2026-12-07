@@ -29,10 +29,8 @@ import {
   WINDOWS_GIT_BASH_PROMPT_HINT,
   wrapEvalForWindowsGitBashCwdTracking,
 } from '../../shell/windowsBashCommandSplit.js'
-import {
-  buildMacOsSandboxedGitCaPreamble,
-  parseAndNormalizePemBundle,
-} from '../../tlsCaCerts.js'
+import { buildSandboxGitCaShellPrelude } from '../../sandbox/adapter/wrapCommands.js'
+import { parseAndNormalizePemBundle } from '../../tlsCaCerts.js'
 import { isAccountEmailUserAgentRefused } from '../accountEmailUserAgentCheck.js'
 import {
   BAKED_AUTO_MODE_CONFIG,
@@ -190,17 +188,18 @@ describe('Wave 2A (2.1.335–2.1.337): Permissions, Sandbox, Shell & Windows', (
       expect(normalized.normalizedPem).not.toContain('\n\n')
     }
 
-    const preamble = buildMacOsSandboxedGitCaPreamble({
-      caFilePath: '/tmp/claude-ca.pem',
+    const preamble = buildSandboxGitCaShellPrelude({
+      path: '/tmp/claude-ca.pem',
       gitConfigPath: '/tmp/claude-gitconfig',
       gitConfigIncludes: ['/etc/gitconfig'],
     })
     expect(preamble).toContain('export GIT_CONFIG_SYSTEM=/tmp/claude-gitconfig')
     expect(preamble).toContain('GIT_SSL_CAINFO')
     expect(
-      buildMacOsSandboxedGitCaPreamble({
-        caFilePath: '/tmp/bad path/ca.pem',
+      buildSandboxGitCaShellPrelude({
+        path: '/tmp/bad path/ca.pem',
         gitConfigPath: '/tmp/gitconfig',
+        gitConfigIncludes: [],
       }),
     ).toBeNull()
   })

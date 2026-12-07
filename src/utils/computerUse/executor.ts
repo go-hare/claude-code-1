@@ -668,9 +668,9 @@ export function createCliExecutor(opts: {
   getMouseAnimationEnabled: () => boolean
   getHideBeforeActionEnabled: () => boolean
   getAllowSystemKeyCombos?: () => boolean
-  getAllowedApps?: () => ReadonlyArray<
-    Pick<AppGrant, 'bundleId' | 'displayName' | 'tier'>
-  >
+  getAllowedApps?: () =>
+    | ReadonlyArray<Pick<AppGrant, 'bundleId' | 'displayName' | 'tier'>>
+    | undefined
   /** Optional test injection hooks for keyboard/mouse input & run-loop pump. */
   getInput?: () => Input
   swiftOverride?: ReturnType<typeof requireComputerUseSwift>
@@ -1163,14 +1163,23 @@ export function createCliExecutor(opts: {
         if (
           opts.windowNumberAtPoint &&
           opts.windowOwner &&
-          opts.getAllowedApps
+          (opts.getAllowedApps || lastAllowedBundleIds !== undefined)
         ) {
+          const resolveAllowedApps = (): ReadonlyArray<
+            Pick<AppGrant, 'bundleId' | 'displayName' | 'tier'>
+          > =>
+            opts.getAllowedApps?.() ??
+            lastAllowedBundleIds?.map(bundleId => ({
+              bundleId,
+              displayName: bundleId,
+            })) ??
+            []
           const windowDecision = await verifyWindowAtPressPoint(
             { x, y },
             {
               windowNumberAtPoint: opts.windowNumberAtPoint,
               windowOwner: opts.windowOwner,
-              getAllowedApps: opts.getAllowedApps,
+              getAllowedApps: resolveAllowedApps,
               findWaitingSession: opts.findWaitingSession,
             },
             { afterAClick: count > 1 },
@@ -1230,6 +1239,12 @@ export function createCliExecutor(opts: {
         await moveAndSettle(input, from.x, from.y)
       }
       const startPt = from ?? (await input.mouseLocation())
+      if (opts.checkDwellEnabled) {
+        const dwellStatus = await opts.checkDwellEnabled()
+        if (dwellStatus !== 'off') {
+          throw new Error(formatDwellRefusalMessage(dwellStatus))
+        }
+      }
       // Official 2.1.334 (#96): re-verify window owners at both drag endpoints.
       if (cachedPointOwners.length > 0) {
         await verifyDragEndpointOwners(

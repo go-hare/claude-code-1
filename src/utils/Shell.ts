@@ -78,6 +78,8 @@ import {
   type WaitingPowerShellLaunch,
 } from './shell/powershellProvider.js'
 import {
+  formatWindowsBashTooLongRefusal,
+  isWindowsBashCommandOverlength,
   planWindowsBashCommandSplit,
   shouldSplitWindowsBashCommand,
 } from './shell/windowsBashCommandSplit.js'
@@ -1055,6 +1057,14 @@ export async function exec(
       return createFailedCommand(plan.message)
     }
     rawShellArgs = ['-c', plan.script, ...plan.argvPieces]
+  } else if (
+    shellType === 'bash' &&
+    !shouldUseSandbox &&
+    isWindowsBashCommandOverlength(commandString)
+  ) {
+    // Official 2.1.337 (#13 `han`/`tengu_merry_orbit`): refuse overlength
+    // Windows Git Bash commands when splitting is disabled or skipped.
+    return createFailedCommand(formatWindowsBashTooLongRefusal('too_long'))
   } else {
     rawShellArgs = provider.getSpawnArgs(commandString)
   }

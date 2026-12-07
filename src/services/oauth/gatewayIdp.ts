@@ -8,6 +8,7 @@
 import { createHash, randomBytes } from 'crypto'
 import { createServer, type Server } from 'http'
 import type { AddressInfo } from 'net'
+import { getSecureStorage } from '../../utils/secureStorage/index.js'
 import { getBootstrapSessionHost, HostSlot } from '../../utils/sessionHost.js'
 
 export const GATEWAY_IDP_CALLBACK_PATH = '/gateway-sign-in/callback'
@@ -354,6 +355,7 @@ export class GatewayIdpLoginController {
     try {
       const handle = await this.deps.startSignIn(this.connection)
       if (gen !== this.generation) {
+        handle.tokens.catch(() => {})
         handle.cancel()
         return
       }
@@ -416,19 +418,95 @@ type StoredGatewayIdpSession = {
   tokens: GatewayIdpTokenSet
 }
 
+export type GatewayIdpSecureStore = {
+  read: () => Record<string, unknown> | null | undefined
+  update: (data: Record<string, unknown>) => {
+    success: boolean
+    warning?: string
+  }
+}
+
+const SECURE_STORAGE_GATEWAY_IDP_KEY = 'hybridGatewayIdpSessions'
+
 const gatewayIdpSessionSlot = new HostSlot<{
   byProvider: Map<GatewayIdpProviderKind, StoredGatewayIdpSession>
-  configuredConnection: GatewayIdpConnection | undefined
+  loadedProviders: Set<GatewayIdpProviderKind>
+  storageOverride: GatewayIdpSecureStore | undefined
 }>(() => ({
   byProvider: new Map(),
-  configuredConnection: undefined,
+  loadedProviders: new Set(),
+  storageOverride: undefined,
 }))
 
-export function setConfiguredGatewayIdpConnection(
-  connection: GatewayIdpConnection | undefined,
+export function setGatewayIdpSecureStoreForTesting(
+  store: GatewayIdpSecureStore | undefined,
 ): void {
-  gatewayIdpSessionSlot.of(getBootstrapSessionHost()).configuredConnection =
-    connection
+  const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
+  slot.storageOverride = store
+  slot.loadedProviders.clear()
+}
+
+function getGatewayIdpSecureStore(): GatewayIdpSecureStore {
+  const override = gatewayIdpSessionSlot.of(
+    getBootstrapSessionHost(),
+  ).storageOverride
+  if (override) return override
+  const secureStorage = getSecureStorage()
+  return {
+    read: () =>
+      (secureStorage.read() as Record<string, unknown> | null | undefined) ??
+      null,
+    update: data => secureStorage.update(data),
+  }
+}
+
+function isStoredGatewayIdpSession(
+  value: unknown,
+): value is StoredGatewayIdpSession {
+  if (!value || typeof value !== 'object') return false
+  const rec = value as Record<string, unknown>
+  const conn = rec.connection as Record<string, unknown> | undefined
+  const tokens = rec.tokens as Record<string, unknown> | undefined
+  if (
+    !conn ||
+    typeof conn !== 'object' ||
+    !tokens ||
+    typeof tokens !== 'object'
+  )
+    return false
+  if (conn.identityProviderSignIn !== true) return false
+  if (conn.provider !== 'firstParty' && conn.provider !== 'bedrock')
+    return false
+  if (typeof conn.url !== 'string' || !conn.url) return false
+  if (typeof tokens.accessToken !== 'string' || !tokens.accessToken)
+    return false
+  if (
+    typeof tokens.expiresAtMs !== 'number' ||
+    !Number.isFinite(tokens.expiresAtMs)
+  )
+    return false
+  return true
+}
+
+function extractSignedInAsFromIdToken(
+  idToken: string | undefined,
+): string | undefined {
+  if (!idToken) return undefined
+  const parts = idToken.split('.')
+  if (parts.length < 2 || !parts[1]) return undefined
+  try {
+    const json = Buffer.from(parts[1], 'base64url').toString('utf8')
+    const claims = JSON.parse(json) as Record<string, unknown>
+    for (const key of ['email', 'preferred_username', 'upn', 'unique_name']) {
+      const val = claims[key]
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return val.trim()
+      }
+    }
+  } catch {
+    // Non-JWT or malformed id_token
+  }
+  return undefined
 }
 
 /**
@@ -438,10 +516,6 @@ export function setConfiguredGatewayIdpConnection(
 export function resolveConfiguredGatewayIdpConnection():
   | GatewayIdpConnection
   | undefined {
-  const explicit = gatewayIdpSessionSlot.of(
-    getBootstrapSessionHost(),
-  ).configuredConnection
-  if (explicit) return explicit
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const { getSettingsForSource } =
@@ -713,15 +787,68 @@ export async function startGatewayIdpLoopbackSignIn(
   }
 }
 
+/**
+ * Official 2.1.335 (#5 `Qfa` in `chunk-az2bdnmg.js@3135`):
+ * Persist a gateway IdP session into secure storage so tokens survive
+ * `claude auth login --organization-gateway` exit and `#331` relaunch.
+ */
+export async function saveGatewayIdpSession(
+  connection: GatewayIdpConnection,
+  tokens: GatewayIdpTokenSet,
+  storage?: GatewayIdpSecureStore,
+): Promise<{ signedInAs?: string }> {
+  const signedInAs =
+    tokens.signedInAs ?? extractSignedInAsFromIdToken(tokens.idToken)
+  const storedTokens: GatewayIdpTokenSet =
+    signedInAs !== undefined ? { ...tokens, signedInAs } : tokens
+  const store = storage ?? getGatewayIdpSecureStore()
+  let saved = false
+  let warning: string | undefined
+  try {
+    const existing = store.read() ?? {}
+    const prevRaw = existing[SECURE_STORAGE_GATEWAY_IDP_KEY]
+    const prevSessions =
+      typeof prevRaw === 'object' && prevRaw !== null && !Array.isArray(prevRaw)
+        ? (prevRaw as Record<string, unknown>)
+        : {}
+    const nextData: Record<string, unknown> = {
+      ...existing,
+      [SECURE_STORAGE_GATEWAY_IDP_KEY]: {
+        ...prevSessions,
+        [connection.provider]: {
+          connection,
+          tokens: storedTokens,
+        } satisfies StoredGatewayIdpSession,
+      },
+    }
+    const res = store.update(nextData)
+    saved = res.success
+    warning = res.warning
+  } catch (err) {
+    warning = err instanceof Error ? err.message : String(err)
+  }
+  if (!saved) {
+    throw new GatewayIdpError(
+      'unknown',
+      warning ||
+        'Your sign-in could not be saved in secure storage. Try again.',
+    )
+  }
+  setActiveGatewayIdpSession(connection, storedTokens)
+  return { signedInAs }
+}
+
 export function createGatewayIdpLoginController(
   connection: GatewayIdpConnection,
-  opts?: { openPage?: (url: string) => void },
+  opts?: {
+    openPage?: (url: string) => void
+    storage?: GatewayIdpSecureStore
+  },
 ): GatewayIdpLoginController {
   return new GatewayIdpLoginController(connection, {
     startSignIn: startGatewayIdpLoopbackSignIn,
-    saveTokens: async (_conn, tokens) => ({
-      signedInAs: tokens.signedInAs,
-    }),
+    saveTokens: (conn, tokens) =>
+      saveGatewayIdpSession(conn, tokens, opts?.storage),
     openPage: opts?.openPage,
   })
 }
@@ -730,17 +857,39 @@ export function setActiveGatewayIdpSession(
   connection: GatewayIdpConnection,
   tokens: GatewayIdpTokenSet,
 ): void {
-  gatewayIdpSessionSlot
-    .of(getBootstrapSessionHost())
-    .byProvider.set(connection.provider, { connection, tokens })
+  const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
+  slot.byProvider.set(connection.provider, { connection, tokens })
+  slot.loadedProviders.add(connection.provider)
 }
 
 export function getActiveGatewayIdpSession(
   provider: GatewayIdpProviderKind,
 ): StoredGatewayIdpSession | undefined {
-  return gatewayIdpSessionSlot
-    .of(getBootstrapSessionHost())
-    .byProvider.get(provider)
+  const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
+  const cached = slot.byProvider.get(provider)
+  if (cached) return cached
+  if (!slot.loadedProviders.has(provider)) {
+    slot.loadedProviders.add(provider)
+    try {
+      const store = getGatewayIdpSecureStore()
+      const data = store.read()
+      const rawMap = data?.[SECURE_STORAGE_GATEWAY_IDP_KEY]
+      if (
+        typeof rawMap === 'object' &&
+        rawMap !== null &&
+        !Array.isArray(rawMap)
+      ) {
+        const candidate = (rawMap as Record<string, unknown>)[provider]
+        if (isStoredGatewayIdpSession(candidate)) {
+          slot.byProvider.set(provider, candidate)
+          return candidate
+        }
+      }
+    } catch {
+      // Ignore secure storage read errors
+    }
+  }
+  return undefined
 }
 
 export function getActiveGatewayIdpBearerToken(
@@ -759,5 +908,5 @@ export function getActiveGatewayIdpBearerToken(
 export function clearActiveGatewayIdpSessionsForTesting(): void {
   const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
   slot.byProvider.clear()
-  slot.configuredConnection = undefined
+  slot.loadedProviders.clear()
 }

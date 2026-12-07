@@ -508,6 +508,18 @@ export async function stopBgJobHandler(
 ): Promise<void> {
   const out = deps?.writeStdout ?? (s => process.stdout.write(s))
   const errOut = deps?.writeStderr ?? (s => process.stderr.write(s))
+  if (target === '--help' || target === '-h') {
+    out(
+      `Usage: claude stop <id>\n\n  Stop a running background session. Its worktree and conversation are kept: run 'claude rm <id>' to remove the worktree and session.\n`,
+    )
+    process.exitCode = 0
+    return
+  }
+  if (target?.startsWith('-')) {
+    errOut(`unknown option '${target}'\nUsage: claude stop <id>\n`)
+    process.exitCode = 1
+    return
+  }
   if (!target) {
     errOut('Usage: claude stop <id>\n')
     process.exitCode = 1

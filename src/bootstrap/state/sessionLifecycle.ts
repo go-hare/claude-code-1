@@ -7,7 +7,9 @@ import { randomUUID } from 'src/utils/crypto.js'
 import {
   getActiveSubconversation,
   getBootstrapSession,
+  getBootstrapSessionHost,
   getSessionSwitchSignal,
+  HostSlot,
   resetSessionHostForTests,
   runWithSession,
 } from 'src/utils/sessionHost.js'
@@ -325,20 +327,24 @@ export function getSessionCreatedTeams(): Set<string> {
 
 // ---------------------------------------------------------------------------
 // Official 2.1.335 (#72): printInputClosed latch on SDK/host stdin EOF
+// Scoped to HostSlot so multi-host sessions and resetStateForTests() isolate cleanly.
 // ---------------------------------------------------------------------------
 
-let printInputClosedFlag = false
+const printInputClosedSlot = new HostSlot<{ closed: boolean }>(() => ({
+  closed: false,
+}))
 
 export function isPrintInputClosed(): boolean {
-  return printInputClosedFlag
+  return printInputClosedSlot.peek(getBootstrapSessionHost())?.closed ?? false
 }
 
 export function markPrintInputClosed(): void {
-  printInputClosedFlag = true
+  printInputClosedSlot.of(getBootstrapSessionHost()).closed = true
 }
 
 export function resetPrintInputClosedForTests(): void {
-  printInputClosedFlag = false
+  const slot = printInputClosedSlot.peek(getBootstrapSessionHost())
+  if (slot) slot.closed = false
 }
 
 /**

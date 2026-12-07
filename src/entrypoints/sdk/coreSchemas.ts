@@ -445,7 +445,13 @@ export const PreToolUseHookInputSchema = lazySchema(() =>
     z.object({
       hook_event_name: z.literal('PreToolUse'),
       tool_name: z.string(),
-      mcp_server: z.object({ name: z.string(), source: z.string() }).optional(),
+      mcp_server: z
+        .object({
+          name: z.string(),
+          source: z.string(),
+          built_in: z.literal(true).optional(),
+        })
+        .optional(),
       tool_input: z.unknown(),
       tool_use_id: z.string(),
     }),
@@ -457,7 +463,13 @@ export const PermissionRequestHookInputSchema = lazySchema(() =>
     z.object({
       hook_event_name: z.literal('PermissionRequest'),
       tool_name: z.string(),
-      mcp_server: z.object({ name: z.string(), source: z.string() }).optional(),
+      mcp_server: z
+        .object({
+          name: z.string(),
+          source: z.string(),
+          built_in: z.literal(true).optional(),
+        })
+        .optional(),
       tool_input: z.unknown(),
       permission_suggestions: z.array(PermissionUpdateSchema()).optional(),
     }),
@@ -469,7 +481,13 @@ export const PostToolUseHookInputSchema = lazySchema(() =>
     z.object({
       hook_event_name: z.literal('PostToolUse'),
       tool_name: z.string(),
-      mcp_server: z.object({ name: z.string(), source: z.string() }).optional(),
+      mcp_server: z
+        .object({
+          name: z.string(),
+          source: z.string(),
+          built_in: z.literal(true).optional(),
+        })
+        .optional(),
       tool_input: z.unknown(),
       tool_response: z.unknown(),
       duration_ms: z.number().optional(),
@@ -483,7 +501,13 @@ export const PostToolUseFailureHookInputSchema = lazySchema(() =>
     z.object({
       hook_event_name: z.literal('PostToolUseFailure'),
       tool_name: z.string(),
-      mcp_server: z.object({ name: z.string(), source: z.string() }).optional(),
+      mcp_server: z
+        .object({
+          name: z.string(),
+          source: z.string(),
+          built_in: z.literal(true).optional(),
+        })
+        .optional(),
       tool_input: z.unknown(),
       tool_use_id: z.string(),
       error: z.string(),
@@ -521,7 +545,13 @@ export const PermissionDeniedHookInputSchema = lazySchema(() =>
     z.object({
       hook_event_name: z.literal('PermissionDenied'),
       tool_name: z.string(),
-      mcp_server: z.object({ name: z.string(), source: z.string() }).optional(),
+      mcp_server: z
+        .object({
+          name: z.string(),
+          source: z.string(),
+          built_in: z.literal(true).optional(),
+        })
+        .optional(),
       tool_input: z.unknown(),
       tool_use_id: z.string(),
       reason: z.string(),

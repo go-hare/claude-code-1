@@ -10,7 +10,11 @@ import {
 } from 'src/services/analytics/index.js'
 import { initializeAnalyticsGates } from 'src/services/analytics/sink.js'
 import { getRelevantTips } from 'src/services/tips/tipRegistry.js'
-import { getSystemContext, getUserContext } from '../context.js'
+import {
+  getSystemContext,
+  getUserContextReadAhead,
+  USER_CONTEXT_READ_AHEAD_TTL_MS,
+} from '../context.js'
 import {
   getInitialMainLoopModel,
   getIsNonInteractiveSession,
@@ -358,7 +362,9 @@ export function startDeferredPrefetches(): void {
 
   // Process-spawning prefetches (consumed at first API call, user is still typing)
   void initUser()
-  void getUserContext()
+  // Official 2.1.336 #198: warm userContext via read-ahead (12s TTL) without
+  // latching `userContextConsumed = true` before `/btw` or the first real turn.
+  void getUserContextReadAhead(USER_CONTEXT_READ_AHEAD_TTL_MS)
   prefetchSystemContextIfSafe()
   void getRelevantTips({
     session: { host: getReplDiffHost() },

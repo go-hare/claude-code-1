@@ -29,6 +29,7 @@ import {
   addToToolDuration,
   getCodeEditToolDecisionCounter,
   getStatsStore,
+  isPrintInputClosed,
 } from '../../bootstrap/state.js'
 import {
   buildCodeEditToolAttributes,
@@ -268,10 +269,12 @@ export async function* runToolUse(
       formatHostDisconnectedToolHint(toolName, {
         wasSeenEarlier,
         hostDisconnected:
-          toolUseContext.options.isNonInteractiveSession &&
-          toolName === 'AskUserQuestion',
+          isPrintInputClosed() ||
+          (toolUseContext.options.isNonInteractiveSession &&
+            toolName === 'AskUserQuestion'),
         canAnswerAskUserQuestion:
-          !toolUseContext.options.isNonInteractiveSession,
+          !toolUseContext.options.isNonInteractiveSession &&
+          !isPrintInputClosed(),
       })
     logForDebugging(`Unknown tool ${toolName}: ${toolUse.id}`)
     logEvent('tengu_tool_use_error', {

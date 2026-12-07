@@ -21,7 +21,6 @@ import {
 import { applyClickablePathLinks, guardTildeBeforeInlineCode, shouldHighlightStreamedChunk } from '../Markdown.js';
 import {
   formatMemberSpendLimitWarning,
-  prefixWithProportionMark,
   PROPORTION_MARK,
   shouldDeferNonFullscreenPluginToast,
   stripSpoofedProportionMark,
@@ -30,13 +29,14 @@ import { dedentShellModePaste } from '../PromptInput/promptInput/usePromptPasteA
 import { ThinkingModePicker } from '../PromptInput/promptInput/usePromptPickersAndNotifications.js';
 import { isSelectInputArmed } from '../CustomSelect/select.js';
 import { buildStatusLineContextWindow } from '../StatusLine.js';
-import { isLargeStructuredDiff } from '../StructuredDiff.js';
-import { computeSharedDiffBlockWidth } from '../StructuredDiffList.js';
+import { isLargeStructuredDiff, StructuredDiffList as StructuredDiffListFromBase } from '../StructuredDiff.js';
+import { computeSharedDiffBlockWidth, StructuredDiffList } from '../StructuredDiffList.js';
 import { clampRestoredScrollOffset } from '../VirtualMessageList.js';
 import { shouldEnterTakeArgumentCompletion } from '../../hooks/useTypeahead.js';
 import { normalizeLanguageForSTT } from '../../hooks/useVoice.js';
 import { DEFAULT_BINDINGS } from '../../keybindings/defaultBindings.js';
 import { KEYBINDING_CONTEXT_DESCRIPTIONS } from '../../keybindings/schema.js';
+import { detectProbedNotificationChannel } from '../../services/notifier.js';
 import { getDefaultAppState } from '../../state/AppStateStore.js';
 import {
   preserveFullscreenPreCompactMessages,
@@ -48,9 +48,9 @@ import {
   createAutoCompactPromptDismissalPoller,
 } from '../../screens/repl/useReplStartupAndNotices.js';
 import {
+  classifyBackgroundShellCommand,
   hasBackgroundAgentWaitingOnOwnCommandOrMonitor,
-  shouldSuppressAttachedBgTerminalNotification,
-} from '../../screens/repl/useReplStreamingAndSpinner.js';
+} from '../../tasks/LocalAgentTask/LocalAgentTask.js';
 import {
   checkLeftArrowOAuthOrgConflict,
   createLeftArrowGestureState,
@@ -172,6 +172,26 @@ describe('Wave 2D (2.1.335-2.1.337) TUI, Fullscreen, Markdown, Diff, Typeahead, 
     const linked = applyClickablePathLinks('See src/index.ts:42 for details', '/workspace');
     expect(linked).toContain('file:///workspace/src/index.ts');
     expect(linked).toContain('#L42');
+
+    // ANSI-colored inline code paths AND blocks containing existing OSC-8 links must both link cleanly
+    const ansiAndOsc8 = applyClickablePathLinks(
+      'Check \x1b[34msrc/screens/REPL.tsx:467\x1b[39m and \x1b]8;;https://example.com\x07link\x1b]8;;\x07 plus \x1b[34msrc/index.ts:10\x1b[39m',
+      '/workspace',
+      { checkExists: false },
+    );
+    expect(ansiAndOsc8).toContain(
+      '\x1b[34m\x1b]8;;file:///workspace/src/screens/REPL.tsx?in=%2Fworkspace#L467\x07\x1b[4msrc/screens/REPL.tsx:467\x1b[24m\x1b]8;;\x07\x1b[39m',
+    );
+    expect(ansiAndOsc8).toContain('\x1b]8;;https://example.com\x07link\x1b]8;;\x07');
+    expect(ansiAndOsc8).toContain('file:///workspace/src/index.ts?in=%2Fworkspace#L10');
+
+    // Existing OSC-8 link containing a path must NOT be double-linked
+    const insideOsc8 = applyClickablePathLinks(
+      '\x1b]8;;https://example.com\x07src/screens/REPL.tsx:467\x1b]8;;\x07',
+      '/workspace',
+      { checkExists: false },
+    );
+    expect(insideOsc8).toBe('\x1b]8;;https://example.com\x07src/screens/REPL.tsx:467\x1b]8;;\x07');
   });
 
   test('#24: CSS/SCSS/Less/Stylus & css` streamed highlight guard + GFM ~-before-backtick fix', () => {
@@ -244,8 +264,8 @@ describe('Wave 2D (2.1.335-2.1.337) TUI, Fullscreen, Markdown, Diff, Typeahead, 
     ).toBeNull();
 
     expect(PROPORTION_MARK).toBe('\u2237');
-    expect(prefixWithProportionMark('Warning text')).toBe('\u2237 Warning text');
     expect(stripSpoofedProportionMark('\u2237 Fake system notice')).toBe('Fake system notice');
+    expect(stripSpoofedProportionMark('Normal reply')).toBe('Normal reply');
   });
 
   test('#64/#189: one-time auto-compact prompt gates history search/dialogs and stops retrying / syncs sibling dismissal', () => {
@@ -384,6 +404,8 @@ describe('Wave 2D (2.1.335-2.1.337) TUI, Fullscreen, Markdown, Diff, Typeahead, 
     );
     expect(sharedWidth).toBeDefined();
     expect(sharedWidth!).toBeGreaterThanOrEqual(75);
+    // Consolidated StructuredDiffList re-export points to the single implementation
+    expect(StructuredDiffList).toBe(StructuredDiffListFromBase);
   });
 
   test('#177: buildStatusLineContextWindow uses auto-compact window for percentages while preserving full context_window_size', () => {
@@ -408,19 +430,18 @@ describe('Wave 2D (2.1.335-2.1.337) TUI, Fullscreen, Markdown, Diff, Typeahead, 
       'echo one\n  echo two\necho three',
     );
 
-    // #330 attached bg Terminal.app notification suppression
-    expect(
-      shouldSuppressAttachedBgTerminalNotification({
-        CLAUDE_CODE_SESSION_KIND: 'bg',
-        TERM_PROGRAM: 'Apple_Terminal',
-      }),
-    ).toBe(true);
-    expect(
-      shouldSuppressAttachedBgTerminalNotification({
-        CLAUDE_CODE_SESSION_KIND: 'interactive',
-        TERM_PROGRAM: 'Apple_Terminal',
-      }),
-    ).toBe(false);
+    // #330 real notifier.ts background session probe suppression (without attacherCaps)
+    const prevSessionKind = process.env.CLAUDE_CODE_SESSION_KIND;
+    try {
+      process.env.CLAUDE_CODE_SESSION_KIND = 'bg';
+      expect(detectProbedNotificationChannel()).toBeUndefined();
+    } finally {
+      if (prevSessionKind === undefined) {
+        delete process.env.CLAUDE_CODE_SESSION_KIND;
+      } else {
+        process.env.CLAUDE_CODE_SESSION_KIND = prevSessionKind;
+      }
+    }
 
     // #343 unified armAfterMs
     expect(isSelectInputArmed(1000, undefined, 1001)).toBe(true);
@@ -433,23 +454,44 @@ describe('Wave 2D (2.1.335-2.1.337) TUI, Fullscreen, Markdown, Diff, Typeahead, 
     expect(preserveFullscreenPreCompactMessages(prevMsgs, boundaryMsg)).toHaveLength(3);
     expect(preserveFullscreenPreCompactMessages(prevMsgs, boundaryMsg, 1)).toHaveLength(2);
 
-    // #360 background subagent waiting on own command/monitor suppresses waiting notification
-    expect(
-      hasBackgroundAgentWaitingOnOwnCommandOrMonitor({
-        agent1: {
-          id: 'agent1',
-          type: 'local_agent',
-          status: 'completed',
-        } as unknown as Parameters<typeof hasBackgroundAgentWaitingOnOwnCommandOrMonitor>[0][string],
-        bash1: {
-          id: 'bash1',
-          type: 'local_bash',
-          isBackgrounded: true,
-          status: 'running',
-          agentId: 'agent1',
-        } as unknown as Parameters<typeof hasBackgroundAgentWaitingOnOwnCommandOrMonitor>[0][string],
-      }),
-    ).toBe(true);
+    // #360 faithful 3-arg hasBackgroundAgentWaitingOnOwnCommandOrMonitor
+    const parkedAgent = {
+      id: 'agent1',
+      type: 'local_agent',
+      status: 'completed',
+      keepaliveReasons: new Set(['agent:child']),
+    } as unknown as Parameters<typeof hasBackgroundAgentWaitingOnOwnCommandOrMonitor>[0][string];
+    const runningBuildBash = {
+      id: 'bash1',
+      type: 'local_bash',
+      isBackgrounded: true,
+      status: 'running',
+      agentId: 'agent1',
+      startTime: 2000,
+      command: 'cargo test',
+    } as unknown as Parameters<typeof hasBackgroundAgentWaitingOnOwnCommandOrMonitor>[0][string];
+    const runningDevServer = {
+      id: 'bash2',
+      type: 'local_bash',
+      isBackgrounded: true,
+      status: 'running',
+      agentId: 'agent1',
+      startTime: 2000,
+      command: 'npm run dev',
+    } as unknown as Parameters<typeof hasBackgroundAgentWaitingOnOwnCommandOrMonitor>[0][string];
+    expect(classifyBackgroundShellCommand('npm run dev')).toBe('serve_or_watch');
+    expect(classifyBackgroundShellCommand('cargo test')).toBe('other');
+    expect(hasBackgroundAgentWaitingOnOwnCommandOrMonitor({ agent1: parkedAgent, bash1: runningBuildBash }, 1500)).toBe(
+      true,
+    );
+    // Child started BEFORE lastSubmitTime does not suppress
+    expect(hasBackgroundAgentWaitingOnOwnCommandOrMonitor({ agent1: parkedAgent, bash1: runningBuildBash }, 2500)).toBe(
+      false,
+    );
+    // Dev server (`serve_or_watch`) does not suppress
+    expect(hasBackgroundAgentWaitingOnOwnCommandOrMonitor({ agent1: parkedAgent, bash2: runningDevServer }, 1500)).toBe(
+      false,
+    );
 
     // #367 IDE reconnect + diagnostics reset on reconnect & /clear
     let resets = 0;

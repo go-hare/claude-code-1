@@ -33,6 +33,8 @@
 | Phase 3 | 4 路独立全链审计（`4d60268c5..2a06417ee`） | 分 A/B/C/D 四域独立审查生产调用链与金版语义，共检出 **37 P0 + 32 P1**（A: 8 P0 + 6 P1；B: 10 P0 + 7 P1；C: 12 P0 + 8 P1；D: 7 P0 + 11 P1） |
 | Phase 4 | 收敛修复与终检闭环（基于 `2a06417ee` 工作树） | 4 路并行清零全部 37 P0 + 32 P1，补齐真实生产入口接线并完成 TypeScript、架构适应度门禁（`check:arch`）与集成/回归同步收口（159 文件） |
 
+- **Phase 5（对抗复审与根因闭环，`4d60268c5..6fb4e9b15`）**：4 路独立只读对抗复审覆盖全量变更，共检出 **18 P0 + 24 P1 + 19 P2**，并核验 22/22 个被修改既有回归测试均未弱化；随后 4 路互不重叠根因闭环修复全部 18 P0、24 P1 及关键 P2 项。
+
 ### Phase 3 → Phase 4 关键收敛摘要（37 P0 + 32 P1 全量清零）
 
 - **Domain A（Core / API / Auth / Enterprise / Windows / Computer Use / Artifact，8 P0 + 6 P1）**：将 `GatewayIdpLoginController` 全链接入 `/login`、`ConsoleOAuthFlow` 与 `claude auth login`（`#5/#128/#164/#331`）；接入 Windows Bash 长命令分片与 `disableWindowsBashCommandSplit`（`#13/#68/#219/#335`）；在 `wrapCommands.ts` 规范化 macOS 沙箱 `git` CA PEM 去除空行（`#56`）；全链打通 Computer Use macOS 安全规则、`UCKeyTranslate` 非拉丁快捷键重映射与 2h/30m/24h 授权过期（`#74/#79/#197/#212/#358`）；回写 `restoreArtifactStateOnResume` 结果至 `appState`（`#51`）；将 Enterprise Admin Console 策略分层、可执行设置、3P Base URL、`allowedAdminConsoleOrgUUIDs` 与 `/status` 来源分类接入生产路径（`#126/#127/#129/#139/#196/#395`）；接入 Mantle `--model default` 回退（`#364`）与 Auto Mode 审查/降级/诊断（`#217/#369/#380`）；补齐子进程 `ANTHROPIC_BASE_URL` 剥离（`#214`）、WebFetch 域名预检（`#147`）、Artifact 外部组织/发布可见性/网关登录报错（`#22/#313/#357`）、GovCloud FIPS 提示（`#213`）及网关消费限额预警（`#370`）。

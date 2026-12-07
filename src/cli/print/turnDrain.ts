@@ -1245,10 +1245,18 @@ export async function runDrainCommandQueue(
       // Official 2.1.335 (#72): surface clear host-disconnected error if stdin
       // closed while a host-provided tool call failed.
       if (isPrintInputClosed()) {
+        const failedToolName =
+          error &&
+          typeof error === 'object' &&
+          'toolName' in error &&
+          typeof (error as { toolName?: unknown }).toolName === 'string' &&
+          (error as { toolName: string }).toolName.length > 0
+            ? (error as { toolName: string }).toolName
+            : undefined
         logForDebugging(
-          formatHostDisconnectedToolError(
-            error instanceof Error ? error.message : String(error),
-          ),
+          failedToolName
+            ? formatHostDisconnectedToolError(failedToolName)
+            : `Host input closed during turn execution: ${error instanceof Error ? error.message : String(error)}`,
           { level: 'warn' },
         )
       }

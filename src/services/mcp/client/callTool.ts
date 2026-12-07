@@ -81,37 +81,6 @@ export async function callIdeRpc(
   return result.content
 }
 
-/** Official 2.1.337 (#389): 50,000-char ceiling for `context.innerCall === true` MCP results. */
-export const INNER_CALL_MCP_RESULT_CEILING_CHARS = 50_000
-
-function applyInnerCallResultCeiling(
-  content: MCPToolCallResult['content'],
-): MCPToolCallResult['content'] {
-  if (typeof content === 'string') {
-    return content.length > INNER_CALL_MCP_RESULT_CEILING_CHARS
-      ? content.slice(0, INNER_CALL_MCP_RESULT_CEILING_CHARS)
-      : content
-  }
-  if (!Array.isArray(content)) return content
-  let remaining = INNER_CALL_MCP_RESULT_CEILING_CHARS
-  const out: ContentBlockParam[] = []
-  for (const block of content) {
-    if (block.type === 'text') {
-      if (remaining <= 0) break
-      if (block.text.length <= remaining) {
-        out.push(block)
-        remaining -= block.text.length
-      } else {
-        out.push({ ...block, text: block.text.slice(0, remaining) })
-        remaining = 0
-      }
-    } else {
-      out.push(block)
-    }
-  }
-  return out
-}
-
 /** @internal Exported for testing. */
 export async function callMCPToolWithUrlElicitationRetry({
   client: connectedClient,
@@ -731,7 +700,10 @@ async function callMCPTool({
       })
     }
 
-    const rawContent = await processMCPResult(
+    // Official 2.1.337 (#389): `innerCall === true` (Code Mode JS callers) passes
+    // skipLargeOutput=true so disk-pointer replacement is skipped, returning the
+    // full payload intact without slicing at 50KB.
+    const content = await processMCPResult(
       result,
       tool,
       name,
@@ -739,8 +711,6 @@ async function callMCPTool({
       hasResultSizeAnnotation || innerCall === true,
       model,
     )
-    const content =
-      innerCall === true ? applyInnerCallResultCeiling(rawContent) : rawContent
     return {
       content,
       _meta: result._meta as Record<string, unknown> | undefined,

@@ -42,6 +42,7 @@ import {
   setYoloClassifierApproval,
 } from '../../../utils/classifierApprovals.js'
 import { errorMessage } from '../../../utils/errors.js'
+import { userPermissionDeniedAbortReason } from '../../../utils/hooks/interruptReason.js'
 import {
   forgetPipePermissionRequest,
   notifyPipePermissionCancel,
@@ -271,6 +272,24 @@ function handleInteractivePermission(
     pipePermissionRequestId = null
   }
 
+  function abortTaggedPermissionDenial(
+    via: 'terminal' | 'client',
+    opts?: {
+      feedback?: string
+      isAbort?: boolean
+      contentBlocks?: ContentBlockParam[]
+    },
+  ): void {
+    const sub = !!ctx.toolUseContext.agentId
+    const willAbort =
+      opts?.isAbort || (!opts?.feedback && !opts?.contentBlocks?.length && !sub)
+    if (willAbort && !ctx.toolUseContext.abortController.signal.aborted) {
+      ctx.toolUseContext.abortController.abort(
+        userPermissionDeniedAbortReason(via),
+      )
+    }
+  }
+
   function clearClassifierIndicator(): void {
     if (feature('BASH_CLASSIFIER')) {
       ctx.updateQueueItem({ classifierCheckInProgress: false })
@@ -353,6 +372,7 @@ function handleInteractivePermission(
         { decision: 'reject', source: { type: 'user_abort' } },
         { permissionPromptStartTimeMs },
       )
+      abortTaggedPermissionDenial('terminal', { isAbort: true })
       resolveOnce(ctx.cancelAndAbort(undefined, true))
     },
     async onAllow(
@@ -412,6 +432,7 @@ function handleInteractivePermission(
         },
         { permissionPromptStartTimeMs },
       )
+      abortTaggedPermissionDenial('terminal', { feedback, contentBlocks })
       resolveOnce(ctx.cancelAndAbort(feedback, undefined, contentBlocks))
     },
     async recheckPermission() {
@@ -536,6 +557,7 @@ function handleInteractivePermission(
                   },
                   { permissionPromptStartTimeMs, input: displayInput },
                 )
+                abortTaggedPermissionDenial('terminal')
                 resolveOnce(ctx.cancelAndAbort(undefined))
               },
             })
@@ -646,6 +668,12 @@ function handleInteractivePermission(
                 return
               }
               popQueuedCommandsOnPermissionDeny()
+              abortTaggedPermissionDenial('terminal', {
+                feedback: dialogResult.feedback,
+                contentBlocks: dialogResult.contentBlocks as
+                  | ContentBlockParam[]
+                  | undefined,
+              })
               resolveOnce(
                 ctx.cancelAndAbort(
                   dialogResult.feedback,
@@ -669,6 +697,7 @@ function handleInteractivePermission(
                 })
                 return
               }
+              abortTaggedPermissionDenial('terminal', { isAbort: true })
               resolveOnce(ctx.cancelAndAbort(undefined, true))
               return
             }
@@ -784,6 +813,10 @@ function handleInteractivePermission(
           },
           { permissionPromptStartTimeMs },
         )
+        abortTaggedPermissionDenial('client', {
+          feedback: response.feedback,
+          contentBlocks: response.contentBlocks,
+        })
         resolveOnce(
           ctx.cancelAndAbort(
             response.feedback,
@@ -910,10 +943,14 @@ function handleInteractivePermission(
             },
             { permissionPromptStartTimeMs },
           )
+          abortTaggedPermissionDenial('client', {
+            feedback: response.message,
+          })
           resolveOnce(ctx.cancelAndAbort(response.message))
         }
       },
       ctx.tool.name,
+      ctx.toolUseContext.agentId,
     )
 
     signal.addEventListener('abort', unsubscribe, { once: true })

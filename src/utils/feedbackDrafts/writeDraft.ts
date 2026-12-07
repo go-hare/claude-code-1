@@ -455,7 +455,9 @@ export async function checkFeedbackDraftTranscriptAvailability(
   }
 }
 
-/** densable leftover Nfs */
+/**
+ * @internal densable leftover Nfs — exported for `feedbackDrafts.247.test.ts`.
+ */
 export async function isFeedbackDraftTranscriptAvailable(
   draft: FeedbackDraft,
   storageV5?: unknown,

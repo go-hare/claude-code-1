@@ -54,6 +54,7 @@ import {
   remoteCancelAbortReason,
   remoteRewindAbortReason,
   systemPermissionDeniedAbortReason,
+  userPermissionDeniedAbortReason,
 } from './utils/hooks/interruptReason.js'
 import {
   DEFAULT_SESSION_EFFORT,
@@ -549,6 +550,18 @@ export class QueryEngine {
             )
           } else if (reason === 'permission-denied') {
             this.abortController.abort(systemPermissionDeniedAbortReason())
+          } else if (reason === 'permission-denied-client') {
+            this.abortController.abort(
+              systemPermissionDeniedAbortReason('client'),
+            )
+          } else if (reason === 'user-permission-denied-terminal') {
+            this.abortController.abort(
+              userPermissionDeniedAbortReason('terminal'),
+            )
+          } else if (reason === 'user-permission-denied-client') {
+            this.abortController.abort(
+              userPermissionDeniedAbortReason('client'),
+            )
           } else if (reason !== undefined) {
             this.abortController.abort(
               typeof DOMException !== 'undefined'

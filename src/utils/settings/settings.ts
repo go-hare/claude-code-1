@@ -376,9 +376,7 @@ function resolvePolicySettingsWithEnvMerge(): {
     winner = mergeManagedEnvPerKey(winner, [local.hkcu])
   }
 
-  if (partlyApplied.length > 0 || skipped.length > 0) {
-    setManagedSourceClassification({ partlyApplied, skipped })
-  }
+  setManagedSourceClassification({ partlyApplied, skipped })
 
   return {
     policySettings: winner,

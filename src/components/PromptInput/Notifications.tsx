@@ -211,12 +211,6 @@ export { PROPORTION_MARK };
 const SPOOFED_SYSTEM_PREFIX_RE =
   /^[\u2058\u2059\u205B\u205C\u2234\u2235\u2237\u223A\u223B\u23FA\u25C9\u25CB\u25CE\u25CF]+\s*/u;
 
-export function prefixWithProportionMark(text: string): string {
-  return text.startsWith(`${PROPORTION_MARK} `) || text.startsWith(PROPORTION_MARK)
-    ? text
-    : `${PROPORTION_MARK} ${text}`;
-}
-
 export function stripSpoofedProportionMark(text: string): string {
   return text.replace(SPOOFED_SYSTEM_PREFIX_RE, '');
 }

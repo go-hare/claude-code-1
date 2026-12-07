@@ -3322,10 +3322,33 @@ export function getAgentRunningChildShellsAndMonitors(
   });
 }
 
+/**
+ * Official 2.1.337 #360 (`chunk-qbbhftzv.js` `Oli`/`HLa`): classify long-lived
+ * dev servers / watchers (`serve_or_watch`) so a parked agent's background dev
+ * server does not suppress `"Claude is waiting for your input"` forever.
+ */
+const SERVE_OR_WATCH_BINARY_RE = /^(?:vite|nodemon|pm2|http-server|serve|uvicorn|gunicorn|streamlit)\b/;
+const SERVE_OR_WATCH_SCRIPT_RE =
+  /^(?:npm|pnpm|bun|yarn)\s+(?:run\s+|run-script\s+)?(?:dev|develop|start|serve|server|watch|preview|storybook)\b/;
+const SERVE_OR_WATCH_TOOL_RE =
+  /^(?:(?:tsc|tsgo|webpack)\b.*\s(?:-w|--watch)\b|webpack\s+(?:serve|watch)\b|tsx\s+watch\b|deno\s+serve\b|cargo\s+watch\b|flask\s+run\b|fastapi\s+(?:dev|run)\b|django-admin\s+runserver\b|rails\s+(?:server|s)\b|mix\s+phx\.server\b|python3?\s+-m\s+http\.server\b)/;
+
+export function classifyBackgroundShellCommand(command: string): 'serve_or_watch' | 'other' {
+  const trimmed = command.trim();
+  if (
+    SERVE_OR_WATCH_BINARY_RE.test(trimmed) ||
+    SERVE_OR_WATCH_SCRIPT_RE.test(trimmed) ||
+    SERVE_OR_WATCH_TOOL_RE.test(trimmed)
+  ) {
+    return 'serve_or_watch';
+  }
+  return 'other';
+}
+
 export function hasBackgroundAgentWaitingOnOwnCommandOrMonitor(
   tasks: Readonly<Record<string, TaskState>>,
   lastSubmitTime: number,
-  classifyShellCommand?: (command: string) => string | undefined,
+  classifyShellCommand: (command: string) => string | undefined = classifyBackgroundShellCommand,
 ): boolean {
   return Object.values(tasks).some(task => {
     if (!isParkedBackgroundAgent(task)) return false;
@@ -3335,7 +3358,7 @@ export function hasBackgroundAgentWaitingOnOwnCommandOrMonitor(
       if (child.type !== 'local_bash') return true;
       const bashChild = child as { kind?: string; command?: string };
       if (bashChild.kind === 'monitor') return true;
-      if (classifyShellCommand && typeof bashChild.command === 'string') {
+      if (typeof bashChild.command === 'string') {
         return classifyShellCommand(bashChild.command) !== 'serve_or_watch';
       }
       return true;

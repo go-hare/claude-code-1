@@ -833,6 +833,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
       overdueSessionStartHooks,
       codeModeWaitForNextPrompt,
       codeModeSwitched,
+      rewindCut,
     } = await loadInitialMessages(setAppState, {
       continue: options.continue,
       teleport: options.teleport,
@@ -1304,6 +1305,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
         deferredToolUse,
         overdueSessionStartHooks,
         codeModeWaitForNextPrompt,
+        rewindCut,
       },
       turnInterruptionState,
       printRequestDialog,

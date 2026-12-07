@@ -25,7 +25,11 @@ import type {
   SDKControlRequest,
   StdoutMessage,
 } from 'src/entrypoints/sdk/controlTypes.js'
-import { buildModelSessionMetadataFrame } from './wave337PrintRuntime.js'
+import {
+  buildModelSessionMetadataFrame,
+  persistDurableStopRow,
+  resolveInterruptHookSource,
+} from './wave337PrintRuntime.js'
 import {
   clientInterruptLabel,
   createInterruptAbortReason,
@@ -64,12 +68,16 @@ import {
   handleIncomingControlCancelRequest,
 } from './interruptAndCancel.js'
 import {
+  dispatchSessionStopHook,
   markSessionStoppedForPluginInput,
   setBackgroundCeilingProvider,
   setSpawnedTurnTakenCallback,
 } from 'src/utils/plugins/functionHooksModules.js'
 import { settlePollEventsDiscardedUndelivered } from 'src/cli/printControlExtras.js'
-import { createAbortController } from 'src/utils/abortController.js'
+import {
+  createAbortController,
+  createAbortErrorReason,
+} from 'src/utils/abortController.js'
 import type { Message } from 'src/types/message.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { errorMessage } from '../../utils/errors.js'
@@ -291,11 +299,25 @@ export function startControlInputLoop(
             const cancelQueued = interruptReq.cancel_queued === true
             const spareBackgroundTasks =
               interruptReq.spare_background_tasks === true
+            const interruptSource = resolveInterruptHookSource(
+              msg.request_id,
+              interruptReq as {
+                interrupted_by?: unknown
+                worker_epoch?: unknown
+              },
+            )
             const hadActiveTurn = Boolean(
               (streamCtx.abortController &&
                 !streamCtx.abortController.signal.aborted) ||
                 sendNowDrainLatch.shouldPropagateStopAfterSendNow(),
             )
+            // Official 2.1.335 (#9): dispatch `session.stop` hook non-blocking on
+            // client-initiated interrupt (matching terminal Esc in useReplCancelAndQueue).
+            void dispatchSessionStopHook({
+              isTurnRunning: hadActiveTurn,
+              source: interruptSource,
+              via: 'client',
+            }).catch(() => {})
             if (
               streamCtx.mcpStartupAbortRef.current &&
               !streamCtx.mcpStartupAbortRef.current.signal.aborted
@@ -320,10 +342,16 @@ export function startControlInputLoop(
                 },
               })
               // Official 2.1.335 (#11): tag remote interrupt abort with remoteCancelAbortReason.
-              streamCtx.abortController.abort(remoteCancelAbortReason('user'))
+              if (interruptSource === 'user') {
+                streamCtx.abortController.abort(remoteCancelAbortReason('user'))
+              } else {
+                streamCtx.abortController.abort(
+                  remoteCancelAbortReason(interruptSource),
+                )
+              }
               void streamCtx.hostEngine.interrupt('remote-cancel')
               // Official 2.1.335 (#26) / 2.1.336 (#144) / 2.1.337 (#356):
-              // record durable stop retirement row for Esc/parked-permission stop.
+              // record and persist durable stop retirement row for Esc/parked-permission stop.
               const pendingAction =
                 streamCtx.structuredIO.getFirstPendingActionDetails()
               void streamCtx.stopRetirementTracker.recordStopRow(
@@ -332,6 +360,7 @@ export function startControlInputLoop(
                   requestId: msg.request_id,
                   toolUseId: pendingAction?.tool_use_id,
                 },
+                row => persistDurableStopRow(row, streamCtx.mutableMessages),
               )
               // Official 2.1.332 (#64): persist buffered transcript messages
               // when an active turn (e.g. a running Code Mode script) is
@@ -407,6 +436,7 @@ export function startControlInputLoop(
                   toolUseId: pendingAction?.tool_use_id,
                   userMessageUuid: queuedAhead?.uuid,
                 },
+                row => persistDurableStopRow(row, streamCtx.mutableMessages),
               )
               streamCtx.printPrewait?.interruptBeforeArm(getCommandQueue())
               interruptReceipt = buildHeadlessInterruptReceipt({
@@ -479,9 +509,11 @@ export function startControlInputLoop(
             if (streamCtx.abortController) {
               streamCtx.sessionStoppedAfterRestart = true
               markSessionStoppedForPluginInput()
-              // Official 2.1.335 (#11): tag session end_session abort with remoteCancelAbortReason('session').
+              // Official 2.1.335 (#11, `chunk-84g9fb67.js@1008137` `Gc("shutdown")`):
+              // abort with `'shutdown'` so normal session end does NOT falsely
+              // fire `Interrupt` hooks.
               streamCtx.abortController.abort(
-                remoteCancelAbortReason('session'),
+                createAbortErrorReason('shutdown'),
               )
             } else {
               streamCtx.sessionStoppedAfterRestart = true
@@ -785,6 +817,23 @@ export function startControlInputLoop(
               (streamCtx.running &&
                 streamCtx.runPhase !== 'waiting_for_agents') ||
               getMainThreadQueueLength() > 0
+            // Official 2.1.335 (#42, `chunk-84g9fb67.js@1034751` `Dq`):
+            // If this rewind target was already cut before restart, return
+            // `cut_already_made` immediately without resurrecting messages.
+            if (!isTurnBusy()) {
+              const alreadyMade =
+                streamCtx.stopRetirementTracker.tryMatchAlreadyMadeRewindCut(
+                  streamCtx.mutableMessages as unknown as readonly {
+                    type?: string
+                    uuid?: string
+                  }[],
+                  req.target_message_uuid,
+                )
+              if (alreadyMade) {
+                streamCtx.sendControlResponseSuccess(msg, alreadyMade)
+                continue
+              }
+            }
             if (isTurnBusy() && req.interrupt_if_running !== true) {
               streamCtx.sendControlResponseSuccess(msg, {
                 rewound: false,
@@ -831,6 +880,7 @@ export function startControlInputLoop(
               continue
             }
             const removed = streamCtx.mutableMessages.splice(cut.index + 1)
+            streamCtx.stopRetirementTracker.clearLoadedRewindCut()
             pruneDetachedToolCalls(removed, streamCtx.mutableMessages)
             streamCtx.sendControlResponseSuccess(msg, {
               rewound: true,

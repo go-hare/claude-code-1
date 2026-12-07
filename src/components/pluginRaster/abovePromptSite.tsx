@@ -8,6 +8,7 @@ import {
   useRegisterKeybindingContext,
   useStdin,
   type DOMElement,
+  type Key,
   type KeyHoldAsker,
   type KeyHoldKey,
   type WheelEvent,
@@ -123,6 +124,29 @@ import {
 } from './focusAndBandHooks.js';
 import { PluginBandCollapseHandle, PluginBandCollapsedHint, PluginBandOverflowCue } from './chromeComponents.js';
 import { rebuild, useRenderDrawing } from './drawingElements.js';
+
+const EMPTY_AHEAD_SELECT_KEY: Key = {
+  upArrow: false,
+  downArrow: false,
+  leftArrow: false,
+  rightArrow: false,
+  pageDown: false,
+  pageUp: false,
+  wheelUp: false,
+  wheelDown: false,
+  home: false,
+  end: false,
+  return: false,
+  escape: false,
+  ctrl: false,
+  shift: false,
+  fn: false,
+  tab: false,
+  backspace: false,
+  delete: false,
+  meta: false,
+  super: false,
+};
 
 /**
  * densable `dAe`: `nWt(xI("AbovePrompt", factory, deps), () => null)`.
@@ -637,27 +661,6 @@ export function PluginAbovePromptSite({
     context: ringContext,
     isActive: ringActive,
   });
-  const bandAheadRouter = createAheadOfRenderInputRouter({
-    isAhead: () => focusIndexRef.current !== renderedFocusIndexRef.current,
-    contextNow: ringContext,
-    focusedNow: typeof focusIndexRef.current === 'number' ? (focusables[focusIndexRef.current] ?? null) : null,
-    contextRendered: ringContext,
-    focusedRendered:
-      typeof renderedFocusIndexRef.current === 'number' ? (focusables[renderedFocusIndexRef.current] ?? null) : null,
-    handlers: {
-      'abovePrompt:press': ring['abovePrompt:press'],
-    },
-  });
-  useKeybinding(
-    'abovePrompt:press',
-    () => {
-      bandAheadRouter.dispatchAction('abovePrompt:press');
-    },
-    {
-      context: ringContext,
-      isActive: ringActive && focusIndex !== null && !selectFocused,
-    },
-  );
   useKeybinding('abovePrompt:leave', ring['abovePrompt:leave'], {
     context: ringContext,
     isActive: ringActive && focusIndex !== null,
@@ -681,6 +684,89 @@ export function PluginAbovePromptSite({
       },
     }),
     [bandInputFocused, bandSelect],
+  );
+  // Official 2.1.337 (#374): build ahead-of-render router from LIVE focusNow vs
+  // rendered focus so rapid Tab→Enter / text / select keys route to the live
+  // target even when React has not painted the moved focus frame yet.
+  const dispatchBandAhead = () => {
+    const focusedNow = focusableAt(focusables, focusIndexRef.current);
+    const focusedRendered = focusableAt(focusables, renderedFocusIndexRef.current);
+    const contextNow =
+      focusIndexRef.current === null ? 'AbovePrompt' : pluginFieldContext(focusedNow?.tag, 'AbovePrompt');
+    const contextRendered =
+      renderedFocusIndexRef.current === null ? 'AbovePrompt' : pluginFieldContext(focusedRendered?.tag, 'AbovePrompt');
+    return createAheadOfRenderInputRouter({
+      isAhead: () => focusIndexRef.current !== renderedFocusIndexRef.current,
+      contextNow,
+      focusedNow,
+      contextRendered,
+      focusedRendered,
+      handlers: {
+        'abovePrompt:press':
+          contextNow === 'AbovePromptSelect' ? bandSelect.handlers['abovePrompt:press'] : ring['abovePrompt:press'],
+        'abovePrompt:highlightNext': bandSelect.handlers['abovePrompt:highlightNext'],
+        'abovePrompt:highlightPrevious': bandSelect.handlers['abovePrompt:highlightPrevious'],
+        'abovePrompt:next': ring['abovePrompt:next'],
+        'abovePrompt:previous': ring['abovePrompt:previous'],
+        'abovePrompt:leave': ring['abovePrompt:leave'],
+      },
+      inputs: {
+        onAction: (action, target) => {
+          if (action === 'abovePrompt:press' && target.tag === 'Select') {
+            bandSelect.handlers['abovePrompt:press']();
+            return true;
+          }
+          if (
+            action === 'abovePrompt:press' &&
+            target.tag === 'Input' &&
+            typeof target.element === 'string' &&
+            target.element !== ''
+          ) {
+            const liveRow = focusables.find(row => row.plugin === target.plugin && row.element === target.element);
+            if (!liveRow) return false;
+            bandInput.submit({
+              plugin: liveRow.plugin,
+              handle: liveRow.handle,
+              element: target.element,
+              ...(typeof liveRow.value === 'string' && { value: liveRow.value }),
+            });
+            return true;
+          }
+          return false;
+        },
+        onText: (text, target) => {
+          if (target.tag !== 'Input' || typeof target.element !== 'string' || target.element === '') {
+            return false;
+          }
+          const liveRow = focusables.find(row => row.plugin === target.plugin && row.element === target.element);
+          if (!liveRow) return false;
+          const current = bandInput.textNow({
+            plugin: liveRow.plugin,
+            element: target.element,
+            ...(typeof liveRow.value === 'string' && { value: liveRow.value }),
+          });
+          bandInput.fields.edit(
+            { plugin: liveRow.plugin, handle: liveRow.handle, element: target.element },
+            current + text,
+          );
+          return true;
+        },
+      },
+      selectKeys: {
+        intercept: (key, target) =>
+          target.tag === 'Select' ? bandSelect.intercept(key, EMPTY_AHEAD_SELECT_KEY) : false,
+      },
+    });
+  };
+  useKeybinding(
+    'abovePrompt:press',
+    () => {
+      dispatchBandAhead().dispatchAction('abovePrompt:press');
+    },
+    {
+      context: ringContext,
+      isActive: ringActive && focusIndex !== null && !selectFocused,
+    },
   );
   useKeybinding('abovePrompt:highlightNext', bandSelect.handlers['abovePrompt:highlightNext'], {
     context: 'AbovePromptSelect',

@@ -1516,13 +1516,10 @@ async function handleHostOpInner(
       const policy = getSettingsForSource('policySettings') as
         | { forceLoginOrgUUID?: string | string[] }
         | undefined
-      const allowedOrgs = policy?.forceLoginOrgUUID
-      const orgList =
-        typeof allowedOrgs === 'string'
-          ? [allowedOrgs]
-          : Array.isArray(allowedOrgs)
-            ? allowedOrgs
-            : []
+      const { matchesOrgUuidPin, normalizeForceLoginOrgUuids } = await import(
+        '../../forceLoginOrg.js'
+      )
+      const orgList = normalizeForceLoginOrgUuids(policy?.forceLoginOrgUUID)
       const { getOauthAccountInfo } = await import('../../auth.js')
       const acct = getOauthAccountInfo()
       const orgUuid = acct?.organizationUuid
@@ -1531,7 +1528,7 @@ async function handleHostOpInner(
         : process.env.ANTHROPIC_API_KEY
           ? 'api-key'
           : 'none'
-      if (!orgUuid || !orgList.includes(orgUuid)) {
+      if (!matchesOrgUuidPin(orgUuid, orgList)) {
         return { kind, isVerified: false }
       }
       return {

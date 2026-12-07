@@ -59,8 +59,10 @@ import {
 import {
   type CompactionResult,
   compactConversation,
+  ERROR_MESSAGE_NOT_ENOUGH_MESSAGES,
   ERROR_MESSAGE_USER_ABORT,
   finalizeHookReplacedCompaction,
+  hasStrippableMedia,
   type RecompactionInfo,
 } from './compact.js'
 import { runPostCompactCleanup } from './postCompactCleanup.js'
@@ -150,7 +152,9 @@ const KNOWN_ATTACHMENT_PART_TYPES = [
 ] as const
 
 export type ThrashRequestInspectionInput = {
-  systemPrompt?: readonly string[]
+  systemPrompt?: readonly unknown[] | string
+  userContext?: Record<string, string>
+  tools?: ReadonlyArray<{ name?: string; description?: unknown }>
   inlineTools?: ReadonlyArray<{ schema?: unknown }>
   messages: readonly Message[]
 }
@@ -232,13 +236,32 @@ export function findLargestRequestPart(
   request: ThrashRequestInspectionInput,
   opts?: { bytesPerToken?: number },
 ): [string, number] | undefined {
-  const bpt = opts?.bytesPerToken ?? 4
+  const bpt = Math.max(1, opts?.bytesPerToken ?? 4)
   const buckets = new Map<string, number>()
-  const sysChars = (request.systemPrompt ?? []).reduce(
-    (sum, s) => sum + (typeof s === 'string' ? s.length : 0),
-    0,
-  )
-  const toolsChars = (request.inlineTools ?? []).reduce((sum, t) => {
+  const add = (key: string, tokens: number): void => {
+    if (tokens > 0) {
+      buckets.set(key, (buckets.get(key) ?? 0) + tokens)
+    }
+  }
+  if (request.systemPrompt !== undefined) {
+    const sysText = Array.isArray(request.systemPrompt)
+      ? request.systemPrompt
+          .map(s => (typeof s === 'string' ? s : JSON.stringify(s)))
+          .join('\n')
+      : String(request.systemPrompt)
+    add('system_prompt', Math.ceil(sysText.length / 4))
+  }
+  if (request.userContext) {
+    for (const [k, v] of Object.entries(request.userContext)) {
+      if (typeof v !== 'string') continue
+      const key =
+        k === 'claudeMd' || k.toLowerCase().includes('instruction')
+          ? 'attachment_instructions'
+          : `attachment_${k}`
+      add(key, Math.ceil(v.length / 4))
+    }
+  }
+  let toolsChars = (request.inlineTools ?? []).reduce((sum, t) => {
     try {
       return (
         sum + (t.schema !== undefined ? JSON.stringify(t.schema).length : 0)
@@ -247,14 +270,15 @@ export function findLargestRequestPart(
       return sum
     }
   }, 0)
-  buckets.set('system_prompt', sysChars / 4)
-  buckets.set('tools', toolsChars / 4)
+  for (const t of request.tools ?? []) {
+    toolsChars +=
+      (t.name?.length ?? 0) +
+      (typeof t.description === 'string' ? t.description.length : 0)
+  }
+  add('tools', Math.ceil(toolsChars / 4))
   for (const msg of request.messages) {
     const bucket = classifyMessagePartForThrash(msg)
-    buckets.set(
-      bucket,
-      (buckets.get(bucket) ?? 0) + estimateMessageTokensRough(msg, bpt),
-    )
+    add(bucket, estimateMessageTokensRough(msg, bpt))
   }
   let best: [string, number] | undefined
   for (const entry of buckets.entries()) {
@@ -268,6 +292,7 @@ export function findLargestRequestPart(
 export type ThrashStopErrorResult = {
   content: string
   afterShrinkingFallback: boolean
+  largestPart?: string
   apiErrorParams?: { largest_part: string }
 }
 
@@ -317,6 +342,7 @@ export function buildThrashStopError(opts: {
       ...(largestPart === 'attachment_instructions' && {
         content: AUTOCOMPACT_THRASHING_INSTRUCTIONS_ERROR,
       }),
+      largestPart,
       apiErrorParams: { largest_part: largestPart },
     }
   } catch {
@@ -339,8 +365,72 @@ export type AutoCompactFailureSummary = {
   detail?: string
 }
 
+const VALID_AUTOCOMPACT_FAILURE_REASONS = new Set<
+  NonNullable<AutoCompactFailureSummary['reason']>
+>(['aborted', 'exhausted', 'too_few_groups', 'media_unstrippable', 'error'])
+
+export function classifyAutoCompactFailure(
+  error: unknown,
+  isUserAbort: boolean,
+  messages?: readonly Message[],
+): AutoCompactFailureSummary {
+  if (isUserAbort) {
+    return { reason: 'aborted' }
+  }
+  if (error && typeof error === 'object') {
+    const rec = error as {
+      compactFailure?: { reason?: unknown; detail?: unknown }
+      reason?: unknown
+      detail?: unknown
+    }
+    const candidate = rec.compactFailure ?? rec
+    if (
+      typeof candidate.reason === 'string' &&
+      VALID_AUTOCOMPACT_FAILURE_REASONS.has(
+        candidate.reason as NonNullable<AutoCompactFailureSummary['reason']>,
+      )
+    ) {
+      const detail =
+        typeof candidate.detail === 'string' && candidate.detail.trim()
+          ? candidate.detail.trim()
+          : undefined
+      return {
+        reason: candidate.reason as NonNullable<
+          AutoCompactFailureSummary['reason']
+        >,
+        ...(detail !== undefined && { detail }),
+      }
+    }
+  }
+  if (hasExactErrorMessage(error, ERROR_MESSAGE_NOT_ENOUGH_MESSAGES)) {
+    return { reason: 'too_few_groups' }
+  }
+  const detail =
+    error instanceof Error
+      ? error.message.trim()
+      : typeof error === 'string'
+        ? error.trim()
+        : ''
+  if (
+    /media_unstrippable|unstrippable|(?:image|document|pdf|media)[^.\n]*too large/i.test(
+      detail,
+    )
+  ) {
+    return { reason: 'media_unstrippable' }
+  }
+  if (/prompt is too long|input is too long|context length/i.test(detail)) {
+    return messages && hasStrippableMedia(messages)
+      ? { reason: 'media_unstrippable' }
+      : { reason: 'exhausted' }
+  }
+  return {
+    reason: 'error',
+    ...(detail ? { detail } : {}),
+  }
+}
+
 export function formatAutoCompactGaveUpMessage(opts: {
-  consecutiveFailures: number
+  consecutiveFailures: number | undefined
   uncountedStopReached?: boolean
   compactFailure?: AutoCompactFailureSummary
   isInterrupted?: boolean
@@ -1273,6 +1363,7 @@ export async function autoCompactIfNeeded(
   uncountedStopReached?: boolean
   consecutiveRapidRefills?: number
   rapidRefillBreakerTripped?: boolean
+  compactFailure?: AutoCompactFailureSummary
 }> {
   if (isEnvTruthy(process.env.DISABLE_COMPACT)) {
     return { wasCompacted: false }
@@ -1538,6 +1629,11 @@ export async function autoCompactIfNeeded(
     const failureState = recordAutoCompactFailure(tracking, {
       uncounted: isUserAbort,
     })
+    const compactFailure = classifyAutoCompactFailure(
+      error,
+      isUserAbort,
+      messages,
+    )
     return {
       wasCompacted: false,
       consecutiveFailures: failureState.consecutiveFailures,
@@ -1545,6 +1641,7 @@ export async function autoCompactIfNeeded(
       ...(failureState.uncountedStopReached
         ? { uncountedStopReached: true }
         : {}),
+      compactFailure,
     }
   }
 }

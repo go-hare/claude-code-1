@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import axios from 'axios'
 import memoize from 'lodash-es/memoize.js'
 import { getOauthConfig } from 'src/constants/oauth.js'
@@ -101,63 +102,107 @@ export function getClaudeAiConnectorListStatus(): ClaudeAiConnectorListStatus {
   return getHostClaudeAiMcpState().connectorListStatus
 }
 
-export function setClaudeAiConnectorListStatus(
-  status: ClaudeAiConnectorListStatus,
-): void {
+function setConnectorListStatus(status: ClaudeAiConnectorListStatus): void {
   getHostClaudeAiMcpState().connectorListStatus = status
 }
 
 export type ClaudeAiConnectorDirectoryMatch = {
+  id: string
+  slug?: string
   name: string
   url: string
-  connectUrl?: string
+  connectUrl: string
+}
+
+const DIRECTORY_SLUG_RE = /^[A-Za-z0-9._-]+$/
+
+/**
+ * Official `OGn(url)` (`chunk-nabrdj4y.js`): normalize URL by stripping query
+ * string, hash, and trailing slash before SHA-256 hashing for directory lookup.
+ */
+export function normalizeUrlForDirectoryHash(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl)
+    parsed.search = ''
+    parsed.hash = ''
+    parsed.pathname = parsed.pathname.replace(/\/$/, '') || '/'
+    return parsed.toString().replace(/\/$/, '')
+  } catch {
+    return rawUrl.replace(/\/$/, '')
+  }
 }
 
 /**
- * Official 2.1.335 (#1, `Ae(url)`): best-effort lookup of a connector URL in
- * claude.ai's connector directory. Returns `undefined` when not found or
- * unreachable so `--web` falls back to custom connector flow.
+ * Official 2.1.335 (#1, `chunk-4emvr1d8.js@622619` `r0a`):
+ * Build the claude.ai directory connector handoff URL (`?needed=<slug_or_id>&return=terminal`).
+ */
+export function buildDirectoryConnectorHandoffUrl(
+  slugOrId: string,
+  baseOrigin?: string,
+): string {
+  const origin =
+    baseOrigin || getOauthConfig().CLAUDE_AI_ORIGIN || 'https://claude.ai'
+  const params = new URLSearchParams({
+    needed: slugOrId,
+    return: 'terminal',
+  })
+  return `${origin}/customize/connectors?${params}`
+}
+
+/**
+ * Official 2.1.335 (#1, `chunk-ebt0ws25.js` `Ae(url)`): best-effort unauthenticated
+ * lookup of a connector URL hash in `/api/directory/servers` (`url_hash=<sha256>`,
+ * `visibility=...`, NO Bearer token, NO plaintext URL leak).
  */
 export async function lookupClaudeAiConnectorDirectory(
   url: string,
+  opts?: { visibility?: readonly string[] },
 ): Promise<ClaudeAiConnectorDirectoryMatch | undefined> {
-  const tokens = getClaudeAIOAuthTokens()
-  if (!tokens?.accessToken) return undefined
+  const visibility = opts?.visibility ?? ['public']
+  if (visibility.length === 0) return undefined
   const oauthConfig = getOauthConfig()
   const baseOrigin = oauthConfig.CLAUDE_AI_ORIGIN || 'https://claude.ai'
+  const urlHash = createHash('sha256')
+    .update(normalizeUrlForDirectoryHash(url))
+    .digest('hex')
+  const query = new URLSearchParams({
+    url_hash: urlHash,
+    visibility: visibility.join(','),
+  })
   try {
     const resp = await axios.get<{
-      data?: Array<{
+      servers?: Array<{
+        id?: string
+        slug?: string
         name?: string
         display_name?: string
-        url?: string
-        connect_url?: string
+        remote?: { url?: string } | null
       }>
-    }>(`${baseOrigin}/api/mcp/directory`, {
-      params: { url },
-      headers: {
-        Authorization: `Bearer ${tokens.accessToken}`,
-        'anthropic-beta': MCP_SERVERS_BETA_HEADER,
-      },
+    }>(`${baseOrigin}/api/directory/servers?${query}`, {
       timeout: FETCH_TIMEOUT_MS,
+      maxRedirects: 0,
       validateStatus: () => true,
     })
-    if (resp.status !== 200 || !Array.isArray(resp.data?.data)) {
+    if (resp.status < 200 || resp.status >= 300) {
       return undefined
     }
-    const normalizedTarget = url.replace(/\/+$/, '').toLowerCase()
-    const match = resp.data.data.find(
-      item =>
-        typeof item.url === 'string' &&
-        item.url.replace(/\/+$/, '').toLowerCase() === normalizedTarget,
+    const servers = Array.isArray(resp.data?.servers) ? resp.data.servers : []
+    if (servers.length !== 1) {
+      return undefined
+    }
+    const item = servers[0]
+    if (!item) return undefined
+    const slugOrId = [item.slug, item.id].find(
+      (v): v is string => typeof v === 'string' && DIRECTORY_SLUG_RE.test(v),
     )
-    if (!match) return undefined
-    const name = match.name || match.display_name
-    if (!name) return undefined
+    const name = item.name || item.display_name
+    if (!slugOrId || !name) return undefined
     return {
+      id: item.id ?? slugOrId,
+      ...(typeof item.slug === 'string' ? { slug: item.slug } : {}),
       name,
-      url: match.url ?? url,
-      connectUrl: match.connect_url,
+      url: item.remote?.url ?? url,
+      connectUrl: buildDirectoryConnectorHandoffUrl(slugOrId, baseOrigin),
     }
   } catch {
     return undefined
@@ -214,6 +259,7 @@ async function fetchClaudeAIMcpConfigsIfEligibleImpl(): Promise<
   try {
     if (isEnvDefinedFalsy(process.env.ENABLE_CLAUDEAI_MCP_SERVERS)) {
       logForDebugging('[claudeai-mcp] Disabled via env var')
+      setConnectorListStatus('ineligible')
       logEvent('tengu_claudeai_mcp_eligibility', {
         state:
           'disabled_env_var' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -241,6 +287,7 @@ async function fetchClaudeAIMcpConfigsIfEligibleImpl(): Promise<
         logForDebugging(
           '[claudeai-mcp] Disabled via disableClaudeAiConnectors setting',
         )
+        setConnectorListStatus('ineligible')
         logEvent('tengu_claudeai_mcp_eligibility', {
           state:
             'disabled_setting' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -254,6 +301,7 @@ async function fetchClaudeAIMcpConfigsIfEligibleImpl(): Promise<
     const tokens = getClaudeAIOAuthTokens()
     if (!tokens?.accessToken) {
       logForDebugging('[claudeai-mcp] No access token')
+      setConnectorListStatus('ineligible')
       logEvent('tengu_claudeai_mcp_eligibility', {
         state:
           'no_oauth_token' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -270,6 +318,7 @@ async function fetchClaudeAIMcpConfigsIfEligibleImpl(): Promise<
       logForDebugging(
         `[claudeai-mcp] Missing user:mcp_servers scope (scopes=${tokens.scopes?.join(',') || 'none'})`,
       )
+      setConnectorListStatus('ineligible')
       logEvent('tengu_claudeai_mcp_eligibility', {
         state:
           'missing_scope' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -349,7 +398,7 @@ async function fetchClaudeAIMcpConfigsIfEligibleImpl(): Promise<
     logForDebugging(
       `[claudeai-mcp] Fetched ${Object.keys(configs).length} servers`,
     )
-    getHostClaudeAiMcpState().connectorListStatus = 'settled'
+    setConnectorListStatus('settled')
     logEvent('tengu_claudeai_mcp_eligibility', {
       state:
         'eligible' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -357,7 +406,7 @@ async function fetchClaudeAIMcpConfigsIfEligibleImpl(): Promise<
     return configs
   } catch {
     logForDebugging(`[claudeai-mcp] Fetch failed`)
-    getHostClaudeAiMcpState().connectorListStatus = 'fetch_failed'
+    setConnectorListStatus('fetch_failed')
     return {}
   }
 }

@@ -100,7 +100,15 @@ type GitStatusPrefetchEntry = {
 type UserContextReadAheadState = {
   standsUntil: number
   startedWalk: boolean
+  cwd: string
 }
+
+/**
+ * Official 2.1.336 #198 (`chunk-84g9fb67.js@519783` `yJ = 12000`):
+ * Startup read-ahead TTL so eager prefetch warms the cache without latching
+ * `userContextConsumed = true` before `/btw` or the first real turn.
+ */
+export const USER_CONTEXT_READ_AHEAD_TTL_MS = 12_000
 
 /**
  * Official 2.1.335 #44 (`chunk-872997pb.js` `B2r`):
@@ -374,12 +382,48 @@ export function prefetchGitStatusForCompaction(
   }
 }
 
-export function getGitStatusReadAtCompaction(): {
+export function getGitStatusReadAtCompactionForTesting(): {
   at: number
   cwd: string
   value?: string | null
 } | null {
   return getContextSessionState().gitStatusReadAtCompaction
+}
+
+const GIT_STATUS_BUDGET_TIMED_OUT = Symbol('git_status_budget_timed_out')
+
+async function getGitStatusWithBudgetOutcome(
+  budgetMs: number = GIT_STATUS_SHORT_WAIT_MS,
+  fetcher: () => Promise<string | null> = getGitStatus,
+): Promise<{ value: string | null; timedOut: boolean }> {
+  const state = getContextSessionState()
+  const cwd = getCwd()
+  if (
+    state.gitStatusReadAtCompaction !== null &&
+    state.gitStatusReadAtCompaction.cwd === cwd &&
+    state.gitStatusReadAtCompaction.value !== undefined &&
+    Date.now() - state.gitStatusReadAtCompaction.at <=
+      GIT_STATUS_PREFETCH_TTL_MS
+  ) {
+    return { value: state.gitStatusReadAtCompaction.value, timedOut: false }
+  }
+  if (budgetMs <= 0) return { value: null, timedOut: true }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const outcome = await Promise.race([
+      fetcher().catch(() => null),
+      new Promise<typeof GIT_STATUS_BUDGET_TIMED_OUT>(resolve => {
+        timer = setTimeout(() => resolve(GIT_STATUS_BUDGET_TIMED_OUT), budgetMs)
+        timer.unref?.()
+      }),
+    ])
+    if (outcome === GIT_STATUS_BUDGET_TIMED_OUT) {
+      return { value: null, timedOut: true }
+    }
+    return { value: outcome, timedOut: false }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 /**
@@ -392,30 +436,8 @@ export async function getGitStatusWithBudget(
   budgetMs: number = GIT_STATUS_SHORT_WAIT_MS,
   fetcher: () => Promise<string | null> = getGitStatus,
 ): Promise<string | null> {
-  const state = getContextSessionState()
-  const cwd = getCwd()
-  if (
-    state.gitStatusReadAtCompaction !== null &&
-    state.gitStatusReadAtCompaction.cwd === cwd &&
-    state.gitStatusReadAtCompaction.value !== undefined &&
-    Date.now() - state.gitStatusReadAtCompaction.at <=
-      GIT_STATUS_PREFETCH_TTL_MS
-  ) {
-    return state.gitStatusReadAtCompaction.value
-  }
-  if (budgetMs <= 0) return null
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      fetcher().catch(() => null),
-      new Promise<null>(resolve => {
-        timer = setTimeout(() => resolve(null), budgetMs)
-        timer.unref?.()
-      }),
-    ])
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
-  }
+  const { value } = await getGitStatusWithBudgetOutcome(budgetMs, fetcher)
+  return value
 }
 
 export function getPendingGitStatusPrefetchForTesting(): GitStatusPrefetchEntry | null {
@@ -502,16 +524,31 @@ export const getSystemContext = memoizePerRootSession(
     } catch {
       // keep raw env fallback
     }
+    const cacheKey = getCwd()
     const state = getContextSessionState()
     const useShortBudget =
       state.useShortGitStatusBudgetOnce || Boolean(getAgentContext()?.agentId)
     state.useShortGitStatusBudgetOnce = false
-    const gitStatus =
-      isRemote || excludeDynamicContext || !shouldIncludeGitInstructions()
-        ? null
-        : useShortBudget
-          ? await getGitStatusWithBudget(GIT_STATUS_SHORT_WAIT_MS)
-          : await getGitStatus()
+    let gitStatusTimedOut = false
+    let gitStatus: string | null = null
+    if (!isRemote && !excludeDynamicContext && shouldIncludeGitInstructions()) {
+      if (useShortBudget) {
+        const outcome = await getGitStatusWithBudgetOutcome(
+          GIT_STATUS_SHORT_WAIT_MS,
+        )
+        gitStatus = outcome.value
+        gitStatusTimedOut = outcome.timedOut
+      } else {
+        gitStatus = await getGitStatus()
+      }
+    }
+
+    // Official 2.1.336 #142: do NOT permanently memoize an empty system context
+    // when the 300ms short budget timed out, so subsequent turns can pick up
+    // `gitStatus` once the underlying git probe completes.
+    if (gitStatusTimedOut) {
+      getSystemContext.cache.delete(cacheKey)
+    }
 
     // Include system prompt injection if set (for cache breaking, ant-only)
     const injection = feature('BREAK_CACHE_COMMAND')
@@ -774,15 +811,30 @@ const getUserContextWrapper = (async (options?: {
   [k: string]: string
 }> => {
   const state = getContextSessionState()
-  if (options?.readAheadTtlMs !== undefined) {
-    const result = await getUserContextMemoized()
-    state.userContextReadAhead = {
-      standsUntil: Date.now() + options.readAheadTtlMs,
-      startedWalk: true,
-    }
-    return result
+  const cwd = getCwd()
+  // Official 2.1.336 #198 (`Cld`): clear stale readAhead when cwd changes.
+  if (
+    state.userContextReadAhead !== undefined &&
+    state.userContextReadAhead.cwd !== cwd
+  ) {
+    state.userContextReadAhead = undefined
   }
   const readAhead = state.userContextReadAhead
+  if (options?.readAheadTtlMs !== undefined) {
+    if (readAhead !== undefined && Date.now() > readAhead.standsUntil) {
+      getUserContextMemoized.cache.clear?.()
+      if (readAhead.startedWalk) {
+        getMemoryFiles.cache.clear?.()
+      }
+    }
+    state.userContextReadAhead = {
+      standsUntil:
+        options.readAheadTtlMs <= 0 ? 0 : Date.now() + options.readAheadTtlMs,
+      startedWalk: true,
+      cwd,
+    }
+    return getUserContextMemoized()
+  }
   state.userContextReadAhead = undefined
   if (readAhead !== undefined && Date.now() > readAhead.standsUntil) {
     getUserContextMemoized.cache.clear?.()

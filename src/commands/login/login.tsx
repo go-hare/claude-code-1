@@ -355,6 +355,9 @@ export function Login(props: {
   >({ phase: 'idle' });
   // Re-snapshot auth status after a key is saved/removed so the row updates immediately
   const [liveAuthStatus, setLiveAuthStatus] = React.useState(props.authStatus);
+  // Memoize once on mount so parent re-renders / terminal resizes do not create
+  // a fresh GatewayIdpConnection with a new fetchedAt timestamp and tear down PKCE.
+  const [gatewayIdpConnection] = React.useState(() => resolveConfiguredGatewayIdpConnection());
 
   const workspaceKeySet = liveAuthStatus !== undefined && liveAuthStatus.workspaceKey.set;
   // Source distinguishes env-var (cannot be deleted from UI) vs settings-saved
@@ -480,7 +483,7 @@ export function Login(props: {
               onHandlesEscapeChange={setOauthHandlesEscape}
               onPlatformStepChange={setInPlatformStep}
               onIdleStateChange={setInOAuthIdle}
-              gatewayIdpConnection={resolveConfiguredGatewayIdpConnection()}
+              gatewayIdpConnection={gatewayIdpConnection}
             />
           </>
         )}

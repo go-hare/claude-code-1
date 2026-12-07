@@ -22,7 +22,7 @@ import {
   TOKEN_REVOKED_ERROR_MESSAGE,
 } from '../../services/api/errors.js';
 import { getIsNonInteractiveSession, getIsRemoteMode } from '../../bootstrap/state.js';
-import { useAppState } from '../../state/AppState.js';
+import { useAppState, useAppStateMaybeOutsideOfProvider } from '../../state/AppState.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { isEnvTruthy } from '../../utils/envUtils.js';
 import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js';
@@ -539,6 +539,7 @@ function AssistantTextMessageBody({
   const { columns } = useTerminalSize();
   const isSelected = useContext(MessageActionsSelectedContext);
   const isInsideMessageResponse = useIsMessageResponse();
+  const viewingAgentTaskId = useAppStateMaybeOutsideOfProvider(s => s.viewingAgentTaskId);
   if (isEmptyMessageText(text)) {
     return null;
   }
@@ -706,8 +707,8 @@ function AssistantTextMessageBody({
               marksPaths={canClickToView({
                 fullscreen: isFullscreenEnvEnabled(),
                 columns,
-                isThinClient: false,
-                isMainFocused: true,
+                isThinClient: getIsRemoteMode(),
+                isMainFocused: !viewingAgentTaskId,
                 hasGitRepo: diffSidebarHasGitRepo(),
               })}
             >

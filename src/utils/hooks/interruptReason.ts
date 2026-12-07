@@ -100,12 +100,26 @@ export function clientInterruptLabel({
     : { source, reason: 'stop', via: 'client' }
 }
 
-/** Gold `jve()` — system permission-denied abort reason. */
-export function systemPermissionDeniedAbortReason(): DOMException {
-  return createInterruptAbortReason(undefined, {
-    source: 'system',
-    reason: 'permission_denied',
-  })
+/** Gold `jve()` / `chunk-hjx212th.js@36154` — system permission-denied abort reason. */
+export function systemPermissionDeniedAbortReason(
+  via?: InterruptHookVia,
+): DOMException {
+  return createInterruptAbortReason(
+    undefined,
+    via !== undefined
+      ? { source: 'system', reason: 'permission_denied', via }
+      : { source: 'system', reason: 'permission_denied' },
+  )
+}
+
+/** User-initiated permission-denied abort reason with optional `via: 'terminal' | 'client'`. */
+export function userPermissionDeniedAbortReason(
+  via?: InterruptHookVia,
+): DOMException {
+  return createInterruptAbortReason(
+    undefined,
+    permissionDeniedInterruptLabel(via),
+  )
 }
 
 /** Gold `nLa()` — client-initiated rewind abort reason. */

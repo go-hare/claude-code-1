@@ -22,6 +22,7 @@ import { isBareMode } from 'src/utils/envUtils.js'
 import type { Theme } from 'src/utils/theme.js'
 import { getLastInteractionTime } from '../../bootstrap/state.js'
 import { countPendingTurnDurationWork } from '../../components/messages/SystemTextMessage.js'
+import { getLastPromptSubmitTime } from '../../components/permissions/submitGuard.js'
 import type { Notification } from '../../context/notifications.js'
 import type { DialogStore } from '../../dialog/index.js'
 import { isTipsModLoaded } from '../../plugins/bundled/tips.js'
@@ -37,7 +38,10 @@ import {
 import type { Store } from '../../state/store.js'
 import { getAllInProcessTeammateTasks } from '../../tasks/InProcessTeammateTask/InProcessTeammateTask.js'
 import { isInProcessTeammateTask } from '../../tasks/InProcessTeammateTask/types.js'
-import { isLocalAgentTask } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
+import {
+  hasBackgroundAgentWaitingOnOwnCommandOrMonitor,
+  isLocalAgentTask,
+} from '../../tasks/LocalAgentTask/LocalAgentTask.js'
 import type { Message as MessageType } from '../../types/message.js'
 import type { RetryStatus } from '../../utils/advisorNetworkStall.js'
 import { count } from '../../utils/array.js'
@@ -92,58 +96,6 @@ import type {
  * controller, spinner overrides/tips/visibility, focused subagent spinner refs,
  * `resetLoadingState`, and deferred swarm turn duration reporting.
  */
-/**
- * Official 2.1.337 (#360) `chunk-bd03k70m.js@745084` (`Tat` / `_at` / `xat`):
- * Returns `true` when any background subagent is waiting on its own running
- * background command or monitor (not quietly parked), so `"Claude is waiting
- * for your input"` does not fire prematurely.
- */
-export function hasBackgroundAgentWaitingOnOwnCommandOrMonitor(
-  tasks: Record<string, AppState['tasks'][string]>,
-): boolean {
-  const all = Object.values(tasks)
-  for (const task of all) {
-    const isAgent =
-      task.type === 'local_agent' ||
-      task.type === 'in_process_teammate' ||
-      task.type === 'local_workflow'
-    if (!isAgent) continue
-    if ((task as { quietlyParked?: boolean }).quietlyParked === true) continue
-    const hasOwnChild = all.some(other => {
-      const otherRec = other as {
-        type?: string
-        status?: string
-        isBackgrounded?: boolean
-        agentId?: string
-      }
-      if (otherRec.status !== 'running' || otherRec.agentId !== task.id) {
-        return false
-      }
-      return (
-        (otherRec.type === 'local_bash' && otherRec.isBackgrounded === true) ||
-        otherRec.type === 'monitor_mcp' ||
-        otherRec.type === 'monitor_ws'
-      )
-    })
-    if (hasOwnChild) return true
-  }
-  return false
-}
-
-/**
- * Official 2.1.337 (#330) `chunk-h1nkv09s.js`: avoid triggering macOS AppleScript
- * Automation permission prompts for Terminal.app notifications when running in
- * an attached background session.
- */
-export function shouldSuppressAttachedBgTerminalNotification(
-  envVars: NodeJS.ProcessEnv = process.env,
-): boolean {
-  return (
-    envVars.CLAUDE_CODE_SESSION_KIND === 'bg' &&
-    envVars.TERM_PROGRAM === 'Apple_Terminal'
-  )
-}
-
 export function useReplStreamingAndSpinner(params: {
   store: Store<AppState>
   setAppState: SetAppState
@@ -437,7 +389,12 @@ export function useReplStreamingAndSpinner(params: {
         subscribe: store.subscribe,
         getSnapshot: () => {
           const tasks = store.getState().tasks
-          if (hasBackgroundAgentWaitingOnOwnCommandOrMonitor(tasks)) {
+          if (
+            hasBackgroundAgentWaitingOnOwnCommandOrMonitor(
+              tasks,
+              getLastPromptSubmitTime(),
+            )
+          ) {
             return true
           }
           return Object.values(tasks).some(

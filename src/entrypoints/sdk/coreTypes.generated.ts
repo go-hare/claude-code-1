@@ -116,21 +116,21 @@ export type HookInput =
   | (HookInputBase & {
       hook_event_name: 'PreToolUse'
       tool_name: string
-      mcp_server?: { name: string; source: string }
+      mcp_server?: { name: string; source: string; built_in?: true }
       tool_input: unknown
       tool_use_id: string
     })
   | (HookInputBase & {
       hook_event_name: 'PermissionRequest'
       tool_name: string
-      mcp_server?: { name: string; source: string }
+      mcp_server?: { name: string; source: string; built_in?: true }
       tool_input: unknown
       permission_suggestions?: PermissionUpdate[]
     })
   | (HookInputBase & {
       hook_event_name: 'PostToolUse'
       tool_name: string
-      mcp_server?: { name: string; source: string }
+      mcp_server?: { name: string; source: string; built_in?: true }
       tool_input: unknown
       tool_response: unknown
       duration_ms?: number
@@ -139,7 +139,7 @@ export type HookInput =
   | (HookInputBase & {
       hook_event_name: 'PostToolUseFailure'
       tool_name: string
-      mcp_server?: { name: string; source: string }
+      mcp_server?: { name: string; source: string; built_in?: true }
       tool_input: unknown
       tool_use_id: string
       error: string
@@ -158,7 +158,7 @@ export type HookInput =
   | (HookInputBase & {
       hook_event_name: 'PermissionDenied'
       tool_name: string
-      mcp_server?: { name: string; source: string }
+      mcp_server?: { name: string; source: string; built_in?: true }
       tool_input: unknown
       tool_use_id: string
       reason: string

@@ -9,6 +9,7 @@
  * - Cleanup on completion or abort
  */
 
+import { randomUUID } from 'crypto'
 import { feature } from 'bun:bundle'
 import type { ContentBlockParam } from '@anthropic-ai/sdk/resources/messages.mjs'
 import { getSystemPrompt } from '../../constants/prompts.js'
@@ -399,12 +400,17 @@ export function createInProcessCanUseTool(
     }
 
     const setToolUseConfirmQueue = getLeaderToolUseConfirmQueue()
+    const bridgeCallbacks = appState.replBridgePermissionCallbacks
 
-    // Standard path: use ToolUseConfirm dialog with worker badge
-    if (setToolUseConfirmQueue) {
+    // Standard path: use ToolUseConfirm dialog with worker badge, racing
+    // alongside Remote Control bridge permission forwarding (#130) when connected.
+    if (setToolUseConfirmQueue || bridgeCallbacks) {
       return new Promise<PermissionDecision>(resolve => {
         let decisionMade = false
         const permissionStartMs = Date.now()
+        const bridgeRequestId = bridgeCallbacks ? randomUUID() : undefined
+        let bridgeUnsubscribe: (() => void) | undefined
+
         // Official 2.1.327 (#426): register permission wait so >= 30s prompts surface
         // an agent_ask_notice instead of reporting the agent as merely running.
         const clearPermissionWait = registerAgentPermissionWait(
@@ -422,13 +428,72 @@ export function createInProcessCanUseTool(
           onPermissionWaitMs?.(Date.now() - permissionStartMs)
         }
 
+        const applyLeaderPermissionUpdates = (
+          permissionUpdates: PermissionUpdate[],
+        ) => {
+          persistPermissionUpdates(permissionUpdates)
+          // densable m4n override path: s(Bie(Ina(un(r)), d)) with preserveMode
+          if (permissionUpdates.length > 0) {
+            const setToolPermissionContext = getLeaderSetToolPermissionContext()
+            if (setToolPermissionContext) {
+              const currentAppState = toolUseContext.getAppState()
+              const updatedContext = applyPermissionUpdates(
+                restoreDangerousPermissions(
+                  currentAppState.toolPermissionContext,
+                ),
+                permissionUpdates,
+              )
+              // Preserve the leader's mode to prevent workers'
+              // transformed 'acceptEdits' context from leaking back
+              // to the coordinator
+              setToolPermissionContext(updatedContext, {
+                preserveMode: true,
+              })
+            }
+          }
+        }
+
+        const cleanupWaiters = (
+          bridgeCleanup:
+            | { kind: 'responded' }
+            | { kind: 'cancel' }
+            | {
+                kind: 'send_and_cancel'
+                response:
+                  | {
+                      behavior: 'allow'
+                      updatedInput?: Record<string, unknown>
+                      updatedPermissions?: PermissionUpdate[]
+                    }
+                  | { behavior: 'deny'; message: string }
+              },
+        ) => {
+          abortController.signal.removeEventListener('abort', onAbortListener)
+          lifecycleSignal?.removeEventListener('abort', onLifecycleAbort)
+          bridgeUnsubscribe?.()
+          bridgeUnsubscribe = undefined
+          if (bridgeCallbacks && bridgeRequestId) {
+            if (bridgeCleanup.kind === 'send_and_cancel') {
+              bridgeCallbacks.sendResponse(
+                bridgeRequestId,
+                bridgeCleanup.response,
+              )
+              bridgeCallbacks.cancelRequest(bridgeRequestId)
+            } else if (bridgeCleanup.kind === 'cancel') {
+              bridgeCallbacks.cancelRequest(bridgeRequestId)
+            }
+          }
+          reportPermissionWait()
+        }
+
         const onAbortListener = () => {
           if (decisionMade) return
           decisionMade = true
-          lifecycleSignal?.removeEventListener('abort', onLifecycleAbort)
-          reportPermissionWait()
+          cleanupWaiters({ kind: 'cancel' })
+          if (setToolUseConfirmQueue) {
+            removeLeaderToolUseConfirm(toolUseID)
+          }
           resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
-          removeLeaderToolUseConfirm(toolUseID)
         }
         // Official 2.1.336 #159 (`chunk-35ayxpvf.js@3275`): stopping the
         // teammate immediately aborts workController & dismisses the leader prompt.
@@ -444,114 +509,164 @@ export function createInProcessCanUseTool(
           once: true,
         })
 
-        // densable NMs: leader bridge mirrors DialogStore (not tip overlay)
-        pushLeaderToolUseConfirm({
-          assistantMessage,
-          tool: tool as Tool,
-          description,
-          input,
-          toolUseContext: {
-            ...toolUseContext,
-            agentId: asAgentId(identity.agentId),
-          },
-          toolUseID,
-          permissionResult: result,
-          permissionPromptStartTimeMs: permissionStartMs,
-          workerBadge: identity.color
-            ? { name: identity.agentName, color: identity.color }
-            : undefined,
-          onUserInteraction() {
-            // No-op for teammates (no classifier auto-approval)
-          },
-          onAbort() {
-            if (decisionMade) return
-            decisionMade = true
-            abortController.signal.removeEventListener('abort', onAbortListener)
-            lifecycleSignal?.removeEventListener('abort', onLifecycleAbort)
-            reportPermissionWait()
-            removeLeaderToolUseConfirm(toolUseID)
-            resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
-          },
-          async onAllow(
-            updatedInput: Record<string, unknown>,
-            permissionUpdates: PermissionUpdate[],
-            feedback?: string,
-            contentBlocks?: ContentBlockParam[],
-          ) {
-            if (decisionMade) return
-            decisionMade = true
-            abortController.signal.removeEventListener('abort', onAbortListener)
-            lifecycleSignal?.removeEventListener('abort', onLifecycleAbort)
-            reportPermissionWait()
-            removeLeaderToolUseConfirm(toolUseID)
-            persistPermissionUpdates(permissionUpdates)
-            // densable m4n override path: s(Bie(Ina(un(r)), d)) with preserveMode
-            if (permissionUpdates.length > 0) {
-              const setToolPermissionContext =
-                getLeaderSetToolPermissionContext()
-              if (setToolPermissionContext) {
-                const currentAppState = toolUseContext.getAppState()
-                const updatedContext = applyPermissionUpdates(
-                  restoreDangerousPermissions(
-                    currentAppState.toolPermissionContext,
-                  ),
-                  permissionUpdates,
-                )
-                // Preserve the leader's mode to prevent workers'
-                // transformed 'acceptEdits' context from leaking back
-                // to the coordinator
-                setToolPermissionContext(updatedContext, {
-                  preserveMode: true,
+        // Official 2.1.336 #130 (`chunk-35ayxpvf.js@4651`): forward teammate
+        // permission prompt to Remote Control with `agent_id` alongside local UI.
+        if (bridgeCallbacks && bridgeRequestId) {
+          const remoteReq = buildTeammateRemoteControlPermissionRequest(
+            identity,
+            (tool as Tool).name,
+            input as Record<string, unknown>,
+            toolUseID,
+          )
+          bridgeCallbacks.sendRequest(
+            bridgeRequestId,
+            remoteReq.tool_name,
+            remoteReq.input,
+            remoteReq.tool_use_id,
+            description,
+            result.suggestions,
+            result.blockedPath,
+            result.suppressAlwaysAllowRule || undefined,
+            undefined,
+            remoteReq.agent_id,
+          )
+          bridgeUnsubscribe = bridgeCallbacks.onResponse(
+            bridgeRequestId,
+            response => {
+              if (
+                response.toolName !== undefined &&
+                response.toolName !== remoteReq.tool_name
+              ) {
+                return
+              }
+              if (decisionMade) return
+              decisionMade = true
+              cleanupWaiters({ kind: 'responded' })
+              if (setToolUseConfirmQueue) {
+                removeLeaderToolUseConfirm(toolUseID)
+              }
+              if (response.behavior === 'allow') {
+                if (response.updatedPermissions?.length) {
+                  applyLeaderPermissionUpdates(response.updatedPermissions)
+                }
+                const finalInput =
+                  response.updatedInput &&
+                  Object.keys(response.updatedInput).length > 0
+                    ? response.updatedInput
+                    : input
+                resolve({
+                  behavior: 'allow',
+                  updatedInput: finalInput,
+                  userModified: false,
+                })
+              } else {
+                const message = response.message
+                  ? `${SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX}${response.message}`
+                  : SUBAGENT_REJECT_MESSAGE
+                resolve({ behavior: 'ask', message })
+              }
+            },
+            remoteReq.tool_name,
+            remoteReq.agent_id,
+          )
+        }
+
+        if (setToolUseConfirmQueue) {
+          // densable NMs: leader bridge mirrors DialogStore (not tip overlay)
+          pushLeaderToolUseConfirm({
+            assistantMessage,
+            tool: tool as Tool,
+            description,
+            input,
+            toolUseContext: {
+              ...toolUseContext,
+              agentId: asAgentId(identity.agentId),
+            },
+            toolUseID,
+            permissionResult: result,
+            permissionPromptStartTimeMs: permissionStartMs,
+            workerBadge: identity.color
+              ? { name: identity.agentName, color: identity.color }
+              : undefined,
+            onUserInteraction() {
+              // No-op for teammates (no classifier auto-approval)
+            },
+            onAbort() {
+              if (decisionMade) return
+              decisionMade = true
+              cleanupWaiters({
+                kind: 'send_and_cancel',
+                response: { behavior: 'deny', message: 'User aborted' },
+              })
+              removeLeaderToolUseConfirm(toolUseID)
+              resolve({ behavior: 'ask', message: SUBAGENT_REJECT_MESSAGE })
+            },
+            async onAllow(
+              updatedInput: Record<string, unknown>,
+              permissionUpdates: PermissionUpdate[],
+              feedback?: string,
+              contentBlocks?: ContentBlockParam[],
+            ) {
+              if (decisionMade) return
+              decisionMade = true
+              cleanupWaiters({
+                kind: 'send_and_cancel',
+                response: {
+                  behavior: 'allow',
+                  updatedInput,
+                  updatedPermissions: permissionUpdates,
+                },
+              })
+              removeLeaderToolUseConfirm(toolUseID)
+              applyLeaderPermissionUpdates(permissionUpdates)
+              const trimmedFeedback = feedback?.trim()
+              resolve({
+                behavior: 'allow',
+                updatedInput,
+                userModified: false,
+                acceptFeedback: trimmedFeedback || undefined,
+                ...(contentBlocks &&
+                  contentBlocks.length > 0 && { contentBlocks }),
+              })
+            },
+            onReject(feedback?: string, contentBlocks?: ContentBlockParam[]) {
+              if (decisionMade) return
+              decisionMade = true
+              const message = feedback
+                ? `${SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX}${feedback}`
+                : SUBAGENT_REJECT_MESSAGE
+              cleanupWaiters({
+                kind: 'send_and_cancel',
+                response: {
+                  behavior: 'deny',
+                  message: feedback || 'User rejected',
+                },
+              })
+              removeLeaderToolUseConfirm(toolUseID)
+              resolve({ behavior: 'ask', message, contentBlocks })
+            },
+            async recheckPermission() {
+              if (decisionMade) return
+              const freshResult = await hasPermissionsToUseTool(
+                tool,
+                input,
+                toolUseContext,
+                assistantMessage,
+                toolUseID,
+              )
+              if (freshResult.behavior === 'allow') {
+                decisionMade = true
+                cleanupWaiters({ kind: 'cancel' })
+                removeLeaderToolUseConfirm(toolUseID)
+                resolve({
+                  ...freshResult,
+                  updatedInput: input,
+                  userModified: false,
                 })
               }
-            }
-            const trimmedFeedback = feedback?.trim()
-            resolve({
-              behavior: 'allow',
-              updatedInput,
-              userModified: false,
-              acceptFeedback: trimmedFeedback || undefined,
-              ...(contentBlocks &&
-                contentBlocks.length > 0 && { contentBlocks }),
-            })
-          },
-          onReject(feedback?: string, contentBlocks?: ContentBlockParam[]) {
-            if (decisionMade) return
-            decisionMade = true
-            abortController.signal.removeEventListener('abort', onAbortListener)
-            lifecycleSignal?.removeEventListener('abort', onLifecycleAbort)
-            reportPermissionWait()
-            removeLeaderToolUseConfirm(toolUseID)
-            const message = feedback
-              ? `${SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX}${feedback}`
-              : SUBAGENT_REJECT_MESSAGE
-            resolve({ behavior: 'ask', message, contentBlocks })
-          },
-          async recheckPermission() {
-            if (decisionMade) return
-            const freshResult = await hasPermissionsToUseTool(
-              tool,
-              input,
-              toolUseContext,
-              assistantMessage,
-              toolUseID,
-            )
-            if (freshResult.behavior === 'allow') {
-              decisionMade = true
-              abortController.signal.removeEventListener(
-                'abort',
-                onAbortListener,
-              )
-              reportPermissionWait()
-              removeLeaderToolUseConfirm(toolUseID)
-              resolve({
-                ...freshResult,
-                updatedInput: input,
-                userModified: false,
-              })
-            }
-          },
-        })
+            },
+          })
+        }
       })
     }
 

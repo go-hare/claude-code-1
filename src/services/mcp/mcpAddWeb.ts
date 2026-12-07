@@ -12,6 +12,7 @@ import {
   refreshGrowthBookFeatures,
 } from '../analytics/growthbook.js'
 import {
+  buildDirectoryConnectorHandoffUrl,
   clearClaudeAIMcpConfigsCache,
   fetchClaudeAIMcpConfigsIfEligible,
   getClaudeAiConnectorListStatus,
@@ -35,7 +36,20 @@ export const MCP_ADD_WEB_MAX_WAIT_MS = 10 * 60_000
 export const MCP_ADD_WEB_MAX_URL_LENGTH = 2048
 export const MCP_ADD_WEB_MAX_NAME_LENGTH = 128
 
-const CLAUDE_AI_CONNECTORS_URL = 'https://claude.ai/settings/connectors'
+const CLAUDE_AI_CONNECTORS_URL = 'https://claude.ai/customize/connectors'
+
+const ORG_MANAGED_INELIGIBLE_REASONS = new Set([
+  'organization_connects',
+  'needs_no_sign_in',
+  'org_managed_no_auth',
+])
+
+const TURNED_OFF_INELIGIBLE_REASONS = new Set([
+  'turned_off_here',
+  'disabled',
+  'disabled_by_user',
+  'disabled_by_org',
+])
 
 export const MCP_ADD_WEB_LOCAL_ADDRESS_ERROR =
   "claude.ai connectors connect from Anthropic's servers, which can't reach a local, private or IPv6 address like this one. To add it to your local config, remove --web and use --transport http."
@@ -121,11 +135,26 @@ function hasPathDotSegments(rawUrl: string): boolean {
   )
 }
 
+/**
+ * Official 2.1.335 (#1, `chunk-4emvr1d8.js@622712` `s0a`):
+ * Build the custom connector add modal URL:
+ * `https://claude.ai/customize/connectors?modal=add-custom-connector&connectorName=...&connectorUrl=...`
+ */
 export function buildCustomConnectorAddUrl(name: string, url: string): string {
-  const target = new URL(CLAUDE_AI_CONNECTORS_URL)
-  target.searchParams.set('add_connector_name', name)
-  target.searchParams.set('add_connector_url', url)
-  return target.toString()
+  const params = new URLSearchParams({
+    modal: 'add-custom-connector',
+    connectorName: name,
+    connectorUrl: url,
+  })
+  return `${CLAUDE_AI_CONNECTORS_URL}?${params}`
+}
+
+/**
+ * Official 2.1.335 (#1, `chunk-4emvr1d8.js@622619` `r0a`):
+ * Re-export directory handoff URL builder (`?needed=<slug_or_id>&return=terminal`).
+ */
+export function buildDirectoryConnectorAddUrl(slugOrId: string): string {
+  return buildDirectoryConnectorHandoffUrl(slugOrId)
 }
 
 export type McpAddWebValidationResult =
@@ -143,10 +172,7 @@ export function validateMcpAddWebInputs(params: {
   featureEnabled?: boolean
   featureDisabledReason?: string
 }): McpAddWebValidationResult {
-  const featureEnabled =
-    params.featureEnabled ??
-    (getFeatureValue_CACHED_MAY_BE_STALE(MCP_ADD_WEB_FLAG, false) === true ||
-      isEnvTruthy(process.env.CLAUDE_CODE_ENABLE_MCP_ADD_WEB))
+  const featureEnabled = params.featureEnabled ?? isMcpAddWebEnabled()
 
   if (!featureEnabled) {
     const lead = params.featureDisabledReason ?? "--web isn't available yet."
@@ -356,15 +382,37 @@ export async function runMcpAddWeb(
   }
 
   const normalizedUrl = validation.parsedUrl.href.replace(/\/+$/, '')
-  const existingEntry = Object.entries(connectors).find(([, cfg]) => {
+  const matchingEntries = Object.entries(connectors).filter(([, cfg]) => {
     const cfgUrl = (cfg as { url?: string }).url
     return (
       typeof cfgUrl === 'string' && cfgUrl.replace(/\/+$/, '') === normalizedUrl
     )
   })
-  const dirEntry = existingEntry
-    ? undefined
-    : await lookupClaudeAiConnectorDirectory(url)
+  const isConnectorConnected = (cfg: unknown): boolean => {
+    const c = cfg as { eligible?: boolean; ineligibleReason?: string }
+    return (
+      c.ineligibleReason === 'connected' ||
+      (c.eligible === true && c.ineligibleReason === undefined)
+    )
+  }
+  const existingConnected = matchingEntries.find(([, cfg]) =>
+    isConnectorConnected(cfg),
+  )
+  const existingOrgManaged = matchingEntries.find(([, cfg]) => {
+    const reason = (cfg as { ineligibleReason?: string }).ineligibleReason
+    return reason !== undefined && ORG_MANAGED_INELIGIBLE_REASONS.has(reason)
+  })
+  const existingTurnedOff =
+    matchingEntries.length > 0 &&
+    matchingEntries.every(([, cfg]) => {
+      const reason = (cfg as { ineligibleReason?: string }).ineligibleReason
+      return reason !== undefined && TURNED_OFF_INELIGIBLE_REASONS.has(reason)
+    })
+
+  const dirEntry =
+    matchingEntries.length > 0
+      ? undefined
+      : await lookupClaudeAiConnectorDirectory(url)
 
   const effectiveName = dirEntry?.name ?? name
   const syntheticConfig = {
@@ -374,7 +422,7 @@ export async function runMcpAddWeb(
     scope: 'claudeai' as const,
   }
   if (
-    !existingEntry &&
+    matchingEntries.length === 0 &&
     !isMcpServerAllowedByPolicy(effectiveName, syntheticConfig)
   ) {
     logEvent('tengu_cli_mcp_add_web', {
@@ -388,7 +436,7 @@ export async function runMcpAddWeb(
     }
   }
 
-  if (existingEntry) {
+  if (existingConnected) {
     logEvent('tengu_cli_mcp_add_web', {
       outcome:
         'already_connected' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -397,6 +445,30 @@ export async function runMcpAddWeb(
       ok: true,
       outcome: 'already_connected',
       message: `A connector at that address is already connected on claude.ai.`,
+    }
+  }
+
+  if (existingOrgManaged) {
+    logEvent('tengu_cli_mcp_add_web', {
+      outcome:
+        'organization_connects' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    })
+    return {
+      ok: true,
+      outcome: 'organization_connects',
+      message: `Your organization manages "${effectiveName}" on claude.ai, so no personal sign-in is required.`,
+    }
+  }
+
+  if (existingTurnedOff) {
+    logEvent('tengu_cli_mcp_add_web', {
+      outcome:
+        'turned_off_here' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    })
+    return {
+      ok: false,
+      outcome: 'turned_off_here',
+      message: `"${effectiveName}" is turned off for Claude Code in your claude.ai connector settings.`,
     }
   }
 
@@ -460,17 +532,23 @@ export async function runMcpAddWeb(
 
     const deadline = Date.now() + MCP_ADD_WEB_MAX_WAIT_MS
     while (!stopped && Date.now() < deadline) {
-      await new Promise<void>(resolve => {
-        const timer = setTimeout(resolve, MCP_ADD_WEB_POLL_INTERVAL_MS)
-        ac.signal.addEventListener(
-          'abort',
-          () => {
-            clearTimeout(timer)
+      let timer: ReturnType<typeof setTimeout> | undefined
+      let onAbort: (() => void) | undefined
+      try {
+        await new Promise<void>(resolve => {
+          onAbort = () => {
+            if (timer !== undefined) clearTimeout(timer)
             resolve()
-          },
-          { once: true },
-        )
-      })
+          }
+          timer = setTimeout(resolve, MCP_ADD_WEB_POLL_INTERVAL_MS)
+          ac.signal.addEventListener('abort', onAbort, { once: true })
+        })
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+        if (onAbort !== undefined) {
+          ac.signal.removeEventListener('abort', onAbort)
+        }
+      }
       if (stopped) break
       clearClaudeAIMcpConfigsCache()
       const latest = await fetchClaudeAIMcpConfigsIfEligible()
@@ -478,7 +556,8 @@ export async function runMcpAddWeb(
         const cfgUrl = (cfg as { url?: string }).url
         return (
           typeof cfgUrl === 'string' &&
-          cfgUrl.replace(/\/+$/, '') === normalizedUrl
+          cfgUrl.replace(/\/+$/, '') === normalizedUrl &&
+          isConnectorConnected(cfg)
         )
       })
       if (found) {

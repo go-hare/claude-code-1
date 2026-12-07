@@ -169,6 +169,25 @@ export function fitsWindowsBashArgvBudget(
   return total <= WINDOWS_BASH_TOTAL_ARGV_LIMIT
 }
 
+/**
+ * Official 2.1.337 (#13 `han(e)` in `chunk-4emvr1d8.js@280808`):
+ * Returns true when a Windows Bash command exceeds the single-arg / argv
+ * safety budget (`!fitsWindowsBashArgvBudget(commandString, [])`) and the
+ * `tengu_merry_orbit` (`WINDOWS_BASH_OVERLENGTH_FLAG`) guard is active.
+ */
+export function isWindowsBashCommandOverlength(
+  commandString: string,
+  opts?: { platform?: string; flagEnabled?: boolean },
+): boolean {
+  const platform = opts?.platform ?? getPlatform()
+  if (platform !== 'windows') return false
+  if (fitsWindowsBashArgvBudget(commandString, [])) return false
+  const enabled =
+    opts?.flagEnabled ??
+    getFeatureValue_CACHED_MAY_BE_STALE(WINDOWS_BASH_OVERLENGTH_FLAG, true)
+  return enabled === true
+}
+
 /** Official `uE(piece)`: pad with spaces & double non-quote-adjacent backslashes for MSYS2. */
 function encodeWindowsBashPiece(piece: string): string {
   return ` ${piece.replace(/\\+"?/g, m => (m.endsWith('"') ? m : m + m.slice(1)))} `

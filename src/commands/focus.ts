@@ -14,10 +14,12 @@ import type {
 } from '../types/command.js'
 import {
   clearFocusModeTips,
+  getSessionBriefTranscript,
   isFocusViewActive,
   setSessionBriefTranscript,
 } from '../utils/focusView.js'
 import { isFullscreenFeatureGateEnabled } from '../utils/fullscreen.js'
+import { setSessionViewMode } from '../utils/sessionState.js'
 import { getInitialSettings } from '../utils/settings/settings.js'
 
 const FULLSCREEN_HINT =
@@ -37,7 +39,9 @@ const focus = {
         context: ToolUseContext & LocalJSXCommandContext,
       ): Promise<null> {
         const settings = getInitialSettings()
-        const appBrief = Boolean(context.getAppState().briefTranscript)
+        const appBrief = Boolean(
+          context.getAppState().briefTranscript ?? getSessionBriefTranscript(),
+        )
 
         if (!isFullscreenFeatureGateEnabled()) {
           if (settings.viewMode === 'focus') {
@@ -53,6 +57,7 @@ const focus = {
               return { ...prev, briefTranscript: false }
             })
             setSessionBriefTranscript(false)
+            setSessionViewMode('default')
             clearFocusModeTips()
             onDone(`Focus view disabled. ${FULLSCREEN_HINT}`, {
               display: 'system',
@@ -69,6 +74,7 @@ const focus = {
           return { ...prev, briefTranscript: next }
         })
         setSessionBriefTranscript(next)
+        setSessionViewMode(next ? 'focus' : 'default')
         clearFocusModeTips()
         onDone(next ? 'Focus view enabled' : 'Focus view disabled', {
           display: 'system',

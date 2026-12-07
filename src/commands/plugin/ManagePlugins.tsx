@@ -32,6 +32,10 @@ import type {
   McpSSEServerConfig,
   McpStdioServerConfig,
 } from '../../services/mcp/types.js';
+import {
+  evaluateLiveMcpServerActionGuard,
+  runSerializedMcpServerAction,
+} from '../../components/mcp/utils/liveServerActionGuard.js';
 import { filterToolsByServer } from '../../services/mcp/utils.js';
 import {
   disablePluginOp,
@@ -43,7 +47,7 @@ import {
   updatePluginOp,
   type InstallableScope,
 } from '../../services/plugins/pluginOperations.js';
-import { useAppState } from '../../state/AppState.js';
+import { useAppState, useAppStateStore } from '../../state/AppState.js';
 import type { Tool } from '../../Tool.js';
 import type { LoadedPlugin, PluginError } from '../../types/plugin.js';
 import { count } from '../../utils/array.js';
@@ -736,6 +740,7 @@ export function ManagePlugins({
   action,
 }: Props): React.ReactNode {
   // App state for MCP access
+  const appStateStore = useAppStateStore();
   const mcpClients = useAppState(s => s.mcp.clients);
   const mcpTools = useAppState(s => s.mcp.tools);
   const pluginErrors = useAppState(s => s.plugins.errors);
@@ -1875,11 +1880,19 @@ export function ManagePlugins({
         toggleChainsRef.current.set(pluginId, wrappedChain);
       }
     } else if (item?.type === 'mcp') {
-      // #372 (2.1.337): Catch toggle persistence errors (especially turning off
-      // computer-use) so inline error + immediate warning notification are shown.
+      // #349 + #372 (2.1.337): Re-check live MCP server state and serialize
+      // concurrent toggles matching MCPRemoteServerMenu / MCPStdioServerMenu,
+      // and surface toggle persistence errors (especially computer-use off).
       setProcessError(null);
       const action: 'enable' | 'disable' = item.client.type !== 'disabled' ? 'disable' : 'enable';
-      void Promise.resolve(toggleMcpServer(item.client.name)).catch((err: unknown) => {
+      const guard = evaluateLiveMcpServerActionGuard(appStateStore.getState().mcp.clients, item.client.name, action);
+      if (!guard.proceed) {
+        setProcessError(guard.message);
+        return;
+      }
+      void runSerializedMcpServerAction(item.client.name, action, () =>
+        Promise.resolve(toggleMcpServer(item.client.name)),
+      ).catch((err: unknown) => {
         const failure = formatMcpToggleFailureForPluginUi(err, item.client.name, action);
         if (mountedRef.current) {
           setProcessError(failure.message);
@@ -1896,7 +1909,7 @@ export function ManagePlugins({
         }
       });
     }
-  }, [selectedIndex, filteredItems, pendingToggles, toggleMcpServer, onManageComplete, addNotification]);
+  }, [selectedIndex, filteredItems, pendingToggles, toggleMcpServer, onManageComplete, addNotification, appStateStore]);
 
   // Handle accept (Enter) in plugin-list
   const handleAccept = React.useCallback(() => {

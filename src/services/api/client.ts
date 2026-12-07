@@ -1211,6 +1211,25 @@ export async function getAnthropicClient({
     }
   }
 
+  // Official 2.1.335 (#5): Enterprise Admin Console first-party gateway IdP bearer
+  let firstPartyGatewayIdpBearer: string | undefined
+  let firstPartyGatewayIdpUrl: string | undefined
+  if (!gatewaySession && requestProvider === 'firstParty') {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const { getActiveGatewayIdpBearerToken, getActiveGatewayIdpSession } =
+        require('../oauth/gatewayIdp.js') as typeof import('../oauth/gatewayIdp.js')
+      const bearer = getActiveGatewayIdpBearerToken('firstParty')
+      if (bearer) {
+        firstPartyGatewayIdpBearer = bearer
+        firstPartyGatewayIdpUrl =
+          getActiveGatewayIdpSession('firstParty')?.connection.url
+      }
+    } catch {
+      // Optional gatewayIdp module
+    }
+  }
+
   // Official gateway client: kTt peel Authorization then set Bearer jwt.
   const gatewayDefaultHeaders = gatewaySession
     ? {
@@ -1219,11 +1238,21 @@ export async function getAnthropicClient({
         ).rest,
         Authorization: `Bearer ${gatewaySession.jwt}`,
       }
-    : undefined
+    : firstPartyGatewayIdpBearer
+      ? {
+          ...extractAuthorizationHeader(
+            (ARGS.defaultHeaders ?? {}) as Record<string, string>,
+          ).rest,
+          Authorization: `Bearer ${firstPartyGatewayIdpBearer}`,
+        }
+      : undefined
 
   // leftover 239 hct/uD / zqt — credentials/<profile>.json is a parallel
   // bearer, not ua()/keychain. Expired-no-refresh throws oRr/DUr.
-  const profileWire = gatewaySession ? null : await getActiveProfileWire()
+  const profileWire =
+    gatewaySession || firstPartyGatewayIdpBearer
+      ? null
+      : await getActiveProfileWire()
   if (profileWire) {
     Object.assign(defaultHeaders, profileWire.extraHeaders)
   }
@@ -1232,27 +1261,33 @@ export async function getAnthropicClient({
   const clientConfig: ConstructorParameters<typeof Anthropic>[0] = {
     apiKey: gatewaySession
       ? null
-      : profileWire
+      : firstPartyGatewayIdpBearer
         ? null
-        : isClaudeAISubscriber()
+        : profileWire
           ? null
-          : apiKey || getAnthropicApiKey(),
+          : isClaudeAISubscriber()
+            ? null
+            : apiKey || getAnthropicApiKey(),
     authToken: gatewaySession
       ? gatewaySession.jwt
-      : profileWire
-        ? profileWire.token
-        : isClaudeAISubscriber()
-          ? getClaudeAIOAuthTokens()?.accessToken
-          : undefined,
-    // Gateway session wins; else profile base_url; else staging OAuth.
+      : firstPartyGatewayIdpBearer
+        ? firstPartyGatewayIdpBearer
+        : profileWire
+          ? profileWire.token
+          : isClaudeAISubscriber()
+            ? getClaudeAIOAuthTokens()?.accessToken
+            : undefined,
+    // Gateway session wins; else firstParty IdP gateway URL; else profile base_url; else staging OAuth.
     ...(gatewaySession
       ? { baseURL: gatewaySession.url }
-      : profileWire?.baseURL
-        ? { baseURL: profileWire.baseURL }
-        : process.env.USER_TYPE === 'ant' &&
-            isEnvTruthy(process.env.USE_STAGING_OAUTH)
-          ? { baseURL: getOauthConfig().BASE_API_URL }
-          : {}),
+      : firstPartyGatewayIdpUrl
+        ? { baseURL: firstPartyGatewayIdpUrl }
+        : profileWire?.baseURL
+          ? { baseURL: profileWire.baseURL }
+          : process.env.USER_TYPE === 'ant' &&
+              isEnvTruthy(process.env.USE_STAGING_OAUTH)
+            ? { baseURL: getOauthConfig().BASE_API_URL }
+            : {}),
     ...ARGS,
     ...(gatewayDefaultHeaders ? { defaultHeaders: gatewayDefaultHeaders } : {}),
     ...(isDebugToStdErr() && { logger: createStderrLogger() }),
@@ -1261,6 +1296,7 @@ export async function getAnthropicClient({
   // densable fk: after provider returns, if(!E&&!h&&!Ex(m).value&&await _F(i)) throw Z9
   if (
     !gatewaySession &&
+    !firstPartyGatewayIdpBearer &&
     !profileWire &&
     !(apiKey || getAnthropicApiKey()) &&
     !getClaudeAIOAuthTokens() &&
@@ -1287,16 +1323,28 @@ export async function getAnthropicClient({
     }
   }
   assertValidOutgoingHeaders({
-    apiKey: oauthSubscriber ? null : apiKey || getAnthropicApiKey(),
+    apiKey:
+      gatewaySession ||
+      firstPartyGatewayIdpBearer ||
+      profileWire ||
+      oauthSubscriber
+        ? null
+        : apiKey || getAnthropicApiKey(),
     getApiKeySource: () => {
       const { source } = getAnthropicApiKeyWithSource({
         skipRetrievingKeyFromApiKeyHelper: true,
       })
       return source === 'none' ? 'unknown' : source
     },
-    authToken: oauthSubscriber
-      ? (getClaudeAIOAuthTokens()?.accessToken ?? null)
-      : null,
+    authToken: gatewaySession
+      ? gatewaySession.jwt
+      : firstPartyGatewayIdpBearer
+        ? firstPartyGatewayIdpBearer
+        : profileWire
+          ? profileWire.token
+          : oauthSubscriber
+            ? (getClaudeAIOAuthTokens()?.accessToken ?? null)
+            : null,
     getAuthTokenSource: () => {
       const { source } = getAuthTokenSource()
       return source === 'CLAUDE_CODE_OAUTH_TOKEN' ||
@@ -1305,7 +1353,7 @@ export async function getAnthropicClient({
         ? source
         : 'claude.ai'
     },
-    defaultHeaders,
+    defaultHeaders: gatewayDefaultHeaders ?? defaultHeaders,
     authorizationSource,
     customHeaderNames: Object.keys(customHeaders),
     envSuppliedHeaderNames: new Set(

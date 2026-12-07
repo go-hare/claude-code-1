@@ -150,8 +150,12 @@ describe('Wave 2C MCP 2.1.335–2.1.337 alignment', () => {
         'sentry',
         'https://mcp.sentry.dev/mcp',
       )
-      expect(handoff).toContain('claude.ai/settings/connectors')
-      expect(handoff).toContain('add_connector_name=sentry')
+      expect(handoff).toContain('claude.ai/customize/connectors')
+      expect(handoff).toContain('modal=add-custom-connector')
+      expect(handoff).toContain('connectorName=sentry')
+      expect(handoff).toContain(
+        'connectorUrl=https%3A%2F%2Fmcp.sentry.dev%2Fmcp',
+      )
     })
   })
 

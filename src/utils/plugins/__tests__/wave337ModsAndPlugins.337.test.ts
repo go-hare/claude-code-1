@@ -320,6 +320,34 @@ export function register(on) {
         'bash "${CLAUDE_PLUGIN_ROOT}/../outside.sh"',
       ),
     ).toThrow(/escapes CLAUDE_PLUGIN_ROOT/)
+
+    // #4 regression: shell-quoted variable adjacent to /../ must not bypass containment
+    for (const bypassCmd of [
+      'sh "$CLAUDE_PLUGIN_ROOT"/../escape.sh',
+      'sh "${CLAUDE_PLUGIN_ROOT}"/../evil.sh',
+      "sh '$CLAUDE_PLUGIN_ROOT'/../evil.sh",
+      'sh "$CLAUDE_PLUGIN_DATA"/../evil.sh',
+      'sh "${CLAUDE_PLUGIN_DATA}"/../evil.sh',
+      'sh --script="$CLAUDE_PLUGIN_ROOT"/../evil.sh',
+    ]) {
+      const check = validatePluginRootContainment(pluginRoot, bypassCmd)
+      expect(check.ok).toBe(false)
+      expect(() =>
+        assertPluginHookCommandContained(pluginRoot, bypassCmd),
+      ).toThrow(/escapes CLAUDE_PLUGIN_ROOT/)
+    }
+
+    // Valid adjacent shell-quoted path inside plugin root remains allowed
+    const validQuoted = validatePluginRootContainment(
+      pluginRoot,
+      'sh "$CLAUDE_PLUGIN_ROOT"/scripts/run.sh',
+    )
+    expect(validQuoted.ok).toBe(true)
+    if (validQuoted.ok) {
+      expect(validQuoted.resolvedPaths).toContain(
+        `${pluginRoot}/scripts/run.sh`,
+      )
+    }
   })
 
   test('#41: PluginCriticalPathCoordinator tracks ui.ask/waiting-pane yield & orphan sweep', () => {

@@ -273,6 +273,7 @@ export function registerClaudeApiSkill({
     description: CLAUDE_API_SKILL_DESCRIPTION,
     whenToUse: CLAUDE_API_MENU_DESCRIPTION,
     allowedTools: ['WebFetch(domain:platform.claude.com)'],
+    disallowedTools: ['Agent(web-fetch)'],
     userInvocable: true,
     disableBridgeInvocation: true,
     isEnabled: () => !disabled,

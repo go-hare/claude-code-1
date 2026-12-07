@@ -66,9 +66,8 @@ export const WINDOWS_LOCAL_VOLUME_DEVICE_RE =
  */
 export function isWindowsLocalVolumePath(path: string): boolean {
   if (!/^[\\/]{2}[?.][\\/]/.test(path)) return false
-  const rest = path.slice(3)
-  if (WINDOWS_REMOTE_OR_UNSAFE_NT_RE.test(rest)) return false
-  return WINDOWS_LOCAL_VOLUME_DEVICE_RE.test(rest)
+  if (isWindowsRemoteOrUnsafeNtDevicePath(path)) return false
+  return WINDOWS_LOCAL_VOLUME_DEVICE_RE.test(path.slice(3))
 }
 
 /**

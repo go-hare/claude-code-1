@@ -98,6 +98,29 @@ import {
 import { PluginDockGrip, PluginPaneCloseMark, PluginPaneTitleStrip } from './chromeComponents.js';
 import { rebuild, useRenderDrawing } from './drawingElements.js';
 
+const EMPTY_PANE_AHEAD_SELECT_KEY: Key = {
+  upArrow: false,
+  downArrow: false,
+  leftArrow: false,
+  rightArrow: false,
+  pageDown: false,
+  pageUp: false,
+  wheelUp: false,
+  wheelDown: false,
+  home: false,
+  end: false,
+  return: false,
+  escape: false,
+  ctrl: false,
+  shift: false,
+  fn: false,
+  tab: false,
+  backspace: false,
+  delete: false,
+  meta: false,
+  super: false,
+};
+
 /**
  * densable `cv` / `Zq` / QT gate: light host around pee.
  * Gold QT: `if(!(N!==void 0&&h.rows>0&&h.columns>0))return null` then mount pee.
@@ -591,30 +614,6 @@ function PluginPaneSiteBody({
       }
     }
   }, [paneFocusIndex, paneFocusables]);
-  const paneAheadRouter = createAheadOfRenderInputRouter({
-    isAhead: () => paneFocusIndexRef.current !== paneRenderedFocusIndex.current,
-    contextNow: paneRingContext,
-    focusedNow:
-      typeof paneFocusIndexRef.current === 'number' ? (paneFocusables[paneFocusIndexRef.current] ?? null) : null,
-    contextRendered: paneRingContext,
-    focusedRendered:
-      typeof paneRenderedFocusIndex.current === 'number'
-        ? (paneFocusables[paneRenderedFocusIndex.current] ?? null)
-        : null,
-    handlers: {
-      'abovePrompt:press': paneRing['abovePrompt:press'],
-    },
-  });
-  useKeybinding(
-    'abovePrompt:press',
-    () => {
-      paneAheadRouter.dispatchAction('abovePrompt:press');
-    },
-    {
-      context: paneRingContext,
-      isActive: paneHeld && (paneFocusIndex !== null || engineHeld !== null) && !selectFocused,
-    },
-  );
   useKeybinding('abovePrompt:leave', paneRing['abovePrompt:leave'], {
     context: paneRingContext,
     isActive: paneHeld && (paneFocusIndex !== null || engineHeld !== null),
@@ -635,6 +634,94 @@ function PluginPaneSiteBody({
   });
   const paneInput = usePluginInputSeat(paneFocusables, 'Pane', pane.id);
   paneInputRef.current = paneInput;
+  // Official 2.1.337 (#374): build ahead-of-render router from LIVE pane focus
+  // vs rendered focus so rapid Tab→Enter / text / select keys route to the live
+  // target even when React has not painted the moved focus frame yet.
+  const dispatchPaneAhead = () => {
+    const focusedNow = focusableAt(paneFocusables, paneFocusIndexRef.current);
+    const focusedRendered =
+      typeof paneRenderedFocusIndex.current === 'number'
+        ? (paneFocusables[paneRenderedFocusIndex.current] ?? null)
+        : null;
+    const contextNow = paneFocusIndexRef.current === null ? 'Pane' : pluginFieldContext(focusedNow?.tag, 'Pane');
+    const contextRendered =
+      paneRenderedFocusIndex.current === null ? 'Pane' : pluginFieldContext(focusedRendered?.tag, 'Pane');
+    return createAheadOfRenderInputRouter({
+      isAhead: () =>
+        paneIsHeldNow() !== paneHeld ||
+        paneFocusIndexRef.current !== paneRenderedFocusIndex.current ||
+        engineHeldRef.current !== paneRenderedEngineHeld.current,
+      contextNow,
+      focusedNow,
+      contextRendered,
+      focusedRendered,
+      handlers: {
+        'abovePrompt:press':
+          contextNow === 'AbovePromptSelect' ? paneSelect.handlers['abovePrompt:press'] : paneRing['abovePrompt:press'],
+        'abovePrompt:highlightNext': paneSelect.handlers['abovePrompt:highlightNext'],
+        'abovePrompt:highlightPrevious': paneSelect.handlers['abovePrompt:highlightPrevious'],
+        'abovePrompt:next': paneRing['abovePrompt:next'],
+        'abovePrompt:previous': paneRing['abovePrompt:previous'],
+        'abovePrompt:leave': paneRing['abovePrompt:leave'],
+      },
+      inputs: {
+        onAction: (action, target) => {
+          if (action === 'abovePrompt:press' && target.tag === 'Select') {
+            paneSelect.handlers['abovePrompt:press']();
+            return true;
+          }
+          if (
+            action === 'abovePrompt:press' &&
+            target.tag === 'Input' &&
+            typeof target.element === 'string' &&
+            target.element !== ''
+          ) {
+            const liveRow = paneFocusables.find(row => row.plugin === target.plugin && row.element === target.element);
+            if (!liveRow) return false;
+            paneInput.submit({
+              plugin: liveRow.plugin,
+              handle: liveRow.handle,
+              element: target.element,
+              ...(typeof liveRow.value === 'string' && { value: liveRow.value }),
+            });
+            return true;
+          }
+          return false;
+        },
+        onText: (text, target) => {
+          if (target.tag !== 'Input' || typeof target.element !== 'string' || target.element === '') {
+            return false;
+          }
+          const liveRow = paneFocusables.find(row => row.plugin === target.plugin && row.element === target.element);
+          if (!liveRow) return false;
+          const current = paneInput.textNow({
+            plugin: liveRow.plugin,
+            element: target.element,
+            ...(typeof liveRow.value === 'string' && { value: liveRow.value }),
+          });
+          paneInput.fields.edit(
+            { plugin: liveRow.plugin, handle: liveRow.handle, element: target.element },
+            current + text,
+          );
+          return true;
+        },
+      },
+      selectKeys: {
+        intercept: (key, target) =>
+          target.tag === 'Select' ? paneSelect.intercept(key, EMPTY_PANE_AHEAD_SELECT_KEY) : false,
+      },
+    });
+  };
+  useKeybinding(
+    'abovePrompt:press',
+    () => {
+      dispatchPaneAhead().dispatchAction('abovePrompt:press');
+    },
+    {
+      context: paneRingContext,
+      isActive: paneHeld && (paneFocusIndex !== null || engineHeld !== null) && !selectFocused,
+    },
+  );
   useKeybinding('abovePrompt:highlightNext', paneSelect.handlers['abovePrompt:highlightNext'], {
     context: 'AbovePromptSelect',
     isActive: selectFocused,

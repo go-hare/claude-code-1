@@ -25,7 +25,7 @@ import type {
 } from 'src/types/message.js';
 import type { PermissionMode } from 'src/types/permissions.js';
 import type { QueuedCommand } from 'src/types/textInputTypes.js';
-import { addInvokedSkill, getSessionId } from '../../bootstrap/state.js';
+import { addInvokedSkill, getClientType, getSessionId, isReplBridgeActive } from '../../bootstrap/state.js';
 import { COMMAND_MESSAGE_TAG, COMMAND_NAME_TAG } from '../../constants/xml.js';
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js';
 import type { IDESelection } from '../../hooks/useIdeSelection.js';
@@ -53,8 +53,9 @@ import {
 import type { PastedContent } from '../config.js';
 import { logForDebugging } from '../debug.js';
 import { isCoordinatorMainThread } from '../../coordinator/coordinatorMode.js';
-import { filterSkillDisallowedToolsForSubagent } from 'src/tools/SkillTool/SkillTool.js';
+import { canRunSkillInBackgroundNow, filterSkillDisallowedToolsForSubagent } from 'src/tools/SkillTool/SkillTool.js';
 import { SKILL_TOOL_NAME } from 'src/tools/SkillTool/constants.js';
+import { isEnvTruthy } from '../envUtils.js';
 import { AbortError, errorMessage, isAbortError, MalformedCommandError } from '../errors.js';
 import { getDisplayPath } from '../file.js';
 import { extractResultText, prepareForkedCommandContext } from '../forkedAgent.js';
@@ -89,6 +90,7 @@ import {
   prepareUserContent,
 } from '../messages.js';
 import type { ModelAlias } from '../model/aliases.js';
+import { getAPIProvider } from '../model/providers.js';
 import { parseToolListFromCLI } from '../permissions/permissionSetup.js';
 import { inputPromptStampTelemetry } from './artStamps.js';
 import { hasPermissionsToUseTool } from '../permissions/permissions.js';
@@ -483,7 +485,18 @@ async function executeForkedSlashCommand(
   const forceSyncFork =
     // Non-interactive / disable-bg handled inside shouldBackgroundForkedSkill
     false;
-  const background = shouldBackgroundForkedSkill(command, forceSyncFork);
+  const backgroundDisabledByEnv = isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS);
+  // Official 2.1.337 #312: align slash-command forked-skill backgrounding parity
+  // with SkillTool (Desktop / Cloud / Remote Control first-party background support).
+  const allowPlatformBackground = canRunSkillInBackgroundNow(command, {
+    isFirstPartyProvider: getAPIProvider() === 'firstParty',
+    isDesktopOrCloudOrRemoteControl:
+      isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) || getClientType() === 'claude-desktop' || isReplBridgeActive(),
+  });
+  const background =
+    !forceSyncFork &&
+    !backgroundDisabledByEnv &&
+    (shouldBackgroundForkedSkill(command, forceSyncFork) || allowPlatformBackground);
   const {
     skillContent,
     modifiedGetAppState,

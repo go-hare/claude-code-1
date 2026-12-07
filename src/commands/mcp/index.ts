@@ -51,10 +51,12 @@ export async function getMcpArgumentCompletions(
     return []
   }
 
-  const targetPrefix = hasTrailingSpace
-    ? tokens.slice(1).join(' ') + (tokens.length > 1 ? ' ' : '')
-    : tokens.slice(1).join(' ')
-  const lowerPrefix = targetPrefix.toLowerCase()
+  const precedingServerTokens = hasTrailingSpace
+    ? tokens.slice(1)
+    : tokens.slice(1, -1)
+  const currentServerToken = hasTrailingSpace ? '' : (tokens.at(-1) ?? '')
+  const typedServerPrefix = precedingServerTokens.map(t => `${t} `).join('')
+  const lowerPrefix = `${typedServerPrefix}${currentServerToken}`.toLowerCase()
 
   const clients = (context.getAppState().mcp.clients ?? []).filter(
     client =>
@@ -86,7 +88,16 @@ export async function getMcpArgumentCompletions(
     },
   ]
 
-  return candidates.filter(c => c.value.toLowerCase().startsWith(lowerPrefix))
+  return candidates
+    .filter(
+      c =>
+        c.value.toLowerCase().startsWith(lowerPrefix) &&
+        c.value.startsWith(typedServerPrefix),
+    )
+    .map(c => ({
+      ...c,
+      value: c.value.slice(typedServerPrefix.length),
+    }))
 }
 
 const mcp = {

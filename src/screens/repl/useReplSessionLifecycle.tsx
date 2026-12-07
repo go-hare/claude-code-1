@@ -58,7 +58,10 @@ import { formatOutsideReplHookFailures } from '../../utils/hooks/hookErrorDispla
 import type { MessageQueueInstance, SetAppState } from '../../utils/messageQueueManager.js';
 import { createSystemMessage, createUserMessage } from '../../utils/messages.js';
 import { copyPlanForFork, copyPlanForResume } from '../../utils/plans.js';
-import { createInstalledPluginsAdoptionWatcher } from '../../utils/plugins/installedPluginsManager.js';
+import {
+  createInstalledPluginsAdoptionWatcher,
+  snapshotInstalledPluginIds,
+} from '../../utils/plugins/installedPluginsManager.js';
 import {
   ensurePluginAgentLoadedForResume,
   mergeCliAgentsIntoDefinitions,
@@ -91,6 +94,50 @@ import { getCurrentWorktreeSession, resolveWorktreeExitTargetDir } from '../../u
 import { extractResumedDanglingReplToolUseIds, extractResumedToolUseIds } from './replHelpers.js';
 import type { InFlightTitleRequest, TitleFallback } from './runReplTurn.js';
 import type { DeferredAdoptResumeRefs, PkeState, SetToolJSXArgs } from './types.js';
+
+/**
+ * Official 2.1.337 (#385, `chunk-84g9fb67.js@407880` `runSessionStartHooksOfNewPlugins`):
+ * Reload active plugins into AppState and run `SessionStart` hooks ONLY for the
+ * newly adopted plugin IDs (never re-running user/project/already-loaded hooks).
+ */
+export async function adoptNewlyInstalledPlugins(params: {
+  added: readonly string[];
+  setAppState: SetAppState;
+  sessionId: string;
+  agentType: string | undefined;
+  model: string;
+  messages: MessageType[];
+  setMessages: (action: React.SetStateAction<MessageType[]>) => void;
+  refreshPlugins?: typeof refreshActivePlugins;
+  runSessionStartHooks?: typeof processSessionStartHooks;
+}): Promise<void> {
+  const {
+    added,
+    setAppState,
+    sessionId,
+    agentType,
+    model,
+    messages,
+    setMessages,
+    refreshPlugins = refreshActivePlugins,
+    runSessionStartHooks = processSessionStartHooks,
+  } = params;
+  if (added.length === 0) return;
+  await refreshPlugins(setAppState);
+  const addedSet = new Set(added);
+  const hookMessages = await runSessionStartHooks('startup', {
+    sessionId,
+    agentType,
+    model,
+    messages,
+    newPluginsOnly: {
+      owed: plugins => plugins.filter(p => addedSet.has(p.pluginId)),
+    },
+  });
+  if (hookMessages.length > 0) {
+    setMessages(prev => [...prev, ...hookMessages]);
+  }
+}
 
 /**
  * Manages REPL session lifecycle transitions: `/resume` & `/branch` (`resume`),
@@ -218,13 +265,37 @@ export function useReplSessionLifecycle(params: {
   );
 
   // Official 2.1.337 (#385): watch installed_plugins.json so plugins installed
-  // from another terminal are adopted into this open session automatically:
-  // reload active plugins into AppState and dispatch SessionStart hooks.
+  // from another terminal or by startup SessionStart hooks are adopted into this
+  // open session automatically: reload active plugins into AppState and dispatch
+  // SessionStart hooks ONLY for the newly adopted plugins.
+  // Snapshot baseline synchronously before effects/startup hooks can race.
   const pluginAdoptionWatcherRef = useRef<ReturnType<typeof createInstalledPluginsAdoptionWatcher> | null>(null);
+  if (pluginAdoptionWatcherRef.current === null) {
+    const loadedPlugins = store.getState().plugins;
+    const loadedIds = [...loadedPlugins.enabled, ...loadedPlugins.disabled]
+      .filter(p => !p.isBuiltin && typeof p.source === 'string' && p.source.length > 0)
+      .map(p => p.source);
+    const baseline = loadedIds.length > 0 ? loadedIds : snapshotInstalledPluginIds();
+    pluginAdoptionWatcherRef.current = createInstalledPluginsAdoptionWatcher(baseline);
+  }
   const adoptPollingInFlightRef = useRef(false);
+  const adoptionContextRef = useRef({
+    setAppState,
+    agentType: mainThreadAgentDefinition?.agentType,
+    model: mainLoopModel,
+    messagesRef,
+    setMessages,
+  });
+  adoptionContextRef.current = {
+    setAppState,
+    agentType: mainThreadAgentDefinition?.agentType,
+    model: mainLoopModel,
+    messagesRef,
+    setMessages,
+  };
   useEffect(() => {
-    const watcher = createInstalledPluginsAdoptionWatcher();
-    pluginAdoptionWatcherRef.current = watcher;
+    const watcher = pluginAdoptionWatcherRef.current;
+    if (!watcher) return;
     const poll = () => {
       if (adoptPollingInFlightRef.current) return;
       try {
@@ -232,38 +303,35 @@ export function useReplSessionLifecycle(params: {
         if (added.length === 0) return;
         adoptPollingInFlightRef.current = true;
         logForDebugging(`[plugins] Adopted ${added.length} newly installed plugin(s): ${added.join(', ')}`);
-        void (async () => {
-          try {
-            await refreshActivePlugins(setAppState);
-            const hookMessages = await processSessionStartHooks('startup', {
-              sessionId: getSessionId(),
-              agentType: mainThreadAgentDefinition?.agentType,
-              model: mainLoopModel,
-              messages: messagesRef.current,
-            });
-            if (hookMessages.length > 0) {
-              setMessages(prev => [...prev, ...hookMessages]);
-            }
-          } catch (err) {
+        const ctx = adoptionContextRef.current;
+        void adoptNewlyInstalledPlugins({
+          added,
+          setAppState: ctx.setAppState,
+          sessionId: getSessionId(),
+          agentType: ctx.agentType,
+          model: ctx.model,
+          messages: ctx.messagesRef.current,
+          setMessages: ctx.setMessages,
+        })
+          .catch(err => {
             logForDebugging(
               `[plugins] Failed to activate adopted plugin(s): ${err instanceof Error ? err.message : String(err)}`,
             );
-          } finally {
+          })
+          .finally(() => {
             adoptPollingInFlightRef.current = false;
-          }
-        })();
+          });
       } catch {
         adoptPollingInFlightRef.current = false;
       }
     };
+    // Poll once on mount to adopt any plugins installed by startup SessionStart hooks.
+    poll();
     const timer = setInterval(poll, 30_000);
     return () => {
       clearInterval(timer);
-      if (pluginAdoptionWatcherRef.current === watcher) {
-        pluginAdoptionWatcherRef.current = null;
-      }
     };
-  }, [setAppState, mainThreadAgentDefinition?.agentType, mainLoopModel, messagesRef, setMessages]);
+  }, []);
 
   // Official 2.1.337 (#336): register terminal-mode subagent resume handler so
   // parked background subagents wake via `resumeAgentBackground` when a Monitor

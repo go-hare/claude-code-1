@@ -34,6 +34,7 @@ import {
 import { asAgentId, toAgentId } from '../types/ids.js'
 import { notifyTaskNotification } from './adoptFailNotify.js'
 import { logForDebugging } from './debug.js'
+import { logError } from './log.js'
 import { escapeXml, unescapeXmlEntities } from './xml.js'
 
 /** Official Agent tool wire names that mark launchedByAgentTool. */
@@ -355,7 +356,7 @@ export function formatWorkerRestartOrphanReminder(
       t.workflow_run_id !== undefined ||
       t.agent_type !== undefined,
   )
-  const recoveryNotice = hasTypedOrphans
+  const builtNotice = hasTypedOrphans
     ? buildContainerRestartOrphanNotice(
         tasks.map(t => ({
           task_id: t.task_id,
@@ -371,7 +372,11 @@ export function formatWorkerRestartOrphanReminder(
         opts?.hasTool ?? (name => name === 'Workflow'),
         opts,
       )
-    : 'Re-create them if still needed.'
+    : ''
+  // Official 2.1.337 #324: when no workflow/agent recovery lines were produced
+  // (e.g. non-workflow/non-agent typed orphans like `local_bash`), preserve the
+  // fallback reminder instead of emitting an empty line.
+  const recoveryNotice = builtNotice || 'Re-create them if still needed.'
   return (
     `<system-reminder>\n` +
     `The container was restarted. The following background tasks were running and are now stopped:\n` +
@@ -2073,26 +2078,40 @@ export type LiveSessionDescriptor = {
 export const COPIED_CRON_HANDOFF_POLL_INTERVAL_MS = 500
 export const COPIED_CRON_HANDOFF_MAX_POLLS = 30
 
+function safeGetCurrentSessionId(): string | undefined {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getSessionId } =
+      require('../bootstrap/state.js') as typeof import('../bootstrap/state.js')
+    return getSessionId()
+  } catch {
+    return undefined
+  }
+}
+
 export function extractCopiedFromSessionIds(
   message: {
     sessionId?: string
     sourceSessionId?: string
+    requestSessionId?: string
+    forkedFrom?: { sessionId?: string } | null
     copiedFromSessionIds?: readonly string[]
   },
   currentSessionId: string,
 ): string[] {
   const out = new Set<string>()
-  if (message.sessionId && message.sessionId !== currentSessionId) {
-    out.add(message.sessionId)
+  const addIfOther = (id: string | undefined): void => {
+    if (id && id !== currentSessionId) {
+      out.add(id)
+    }
   }
-  if (message.sourceSessionId && message.sourceSessionId !== currentSessionId) {
-    out.add(message.sourceSessionId)
-  }
+  addIfOther(message.sessionId)
+  addIfOther(message.sourceSessionId)
+  addIfOther(message.requestSessionId)
+  addIfOther(message.forkedFrom?.sessionId)
   if (Array.isArray(message.copiedFromSessionIds)) {
     for (const id of message.copiedFromSessionIds) {
-      if (id && id !== currentSessionId) {
-        out.add(id)
-      }
+      addIfOther(id)
     }
   }
   return [...out]
@@ -2122,6 +2141,8 @@ export async function deferCopiedSessionCrons<T extends CopiedSessionCronCall>(
     pollIntervalMs?: number
     maxPolls?: number
     onBlockedNotice?: (count: number) => void
+    /** Injectable for testing session-switch bailout. Defaults to `getSessionId()`. */
+    getCurrentSessionId?: () => string | undefined
   },
 ): Promise<{ startedImmediately: T[]; deferredBlocked: T[] }> {
   if (copiedCalls.length === 0) {
@@ -2131,6 +2152,8 @@ export async function deferCopiedSessionCrons<T extends CopiedSessionCronCall>(
   const pollIntervalMs =
     opts.pollIntervalMs ?? COPIED_CRON_HANDOFF_POLL_INTERVAL_MS
   const maxPolls = opts.maxPolls ?? COPIED_CRON_HANDOFF_MAX_POLLS
+  const readSessionId = opts.getCurrentSessionId ?? safeGetCurrentSessionId
+  const capturedSessionId = readSessionId()
 
   const getLiveSourceIds = async (): Promise<Set<string>> => {
     const live = await opts.listLiveSessions()
@@ -2142,8 +2165,11 @@ export async function deferCopiedSessionCrons<T extends CopiedSessionCronCall>(
   }
 
   const liveIds = await getLiveSourceIds()
+  if (readSessionId() !== capturedSessionId) {
+    return { startedImmediately: [], deferredBlocked: [] }
+  }
   const startedImmediately: T[] = []
-  let pending: T[] = []
+  const pending: T[] = []
   for (const call of copiedCalls) {
     const sourceAlive = (call.copiedFrom ?? []).some(id => liveIds.has(id))
     if (sourceAlive) {
@@ -2168,7 +2194,15 @@ export async function deferCopiedSessionCrons<T extends CopiedSessionCronCall>(
           const t = setTimeout(r, pollIntervalMs)
           t.unref?.()
         })
+        // Official 2.1.337 #320 (`chunk-anh03evd.js@29425` `if (W() !== l) return`):
+        // bail out immediately if the session switched/cleared while polling.
+        if (readSessionId() !== capturedSessionId) {
+          return
+        }
         const stillLive = await getLiveSourceIds()
+        if (readSessionId() !== capturedSessionId) {
+          return
+        }
         const ready: T[] = []
         const stillBlocked: T[] = []
         for (const call of current) {
@@ -2183,7 +2217,9 @@ export async function deferCopiedSessionCrons<T extends CopiedSessionCronCall>(
         }
         current = stillBlocked
       }
-    })()
+    })().catch(err => {
+      logError(err)
+    })
   }
   return { startedImmediately, deferredBlocked: pending }
 }

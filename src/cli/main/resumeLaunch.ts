@@ -339,9 +339,18 @@ export async function launchResumeLikeSession(params: {
     }
   }
 
-  // Official 2.1.325 #2347: `--desktop` requires a Claude account sign-in;
-  // when `!isClaudeAISubscriber()`, name the blocking API key, provider, or setting.
+  // Official 2.1.325 #2347 & 2.1.335 #6 (`chunk-cezrhbnw.js@34093`):
+  // `--desktop` first checks platform support (macOS, Windows x64/arm64, or local
+  // Linux desktop — not WSL, Docker, or SSH), then requires a Claude account sign-in.
   if (options.desktop) {
+    const { DESKTOP_UNSUPPORTED_PLATFORM_ERROR, isDesktopSupportedPlatform } =
+      await import('../../commands/desktop/index.js')
+    if (!isDesktopSupportedPlatform()) {
+      await exitWithError(root, DESKTOP_UNSUPPORTED_PLATFORM_ERROR, () =>
+        gracefulShutdown(1),
+      )
+      return
+    }
     if (!isClaudeAISubscriber()) {
       const { formatDesktopSignInError } = await import(
         '../../components/DesktopHandoff.js'

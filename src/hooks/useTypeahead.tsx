@@ -123,8 +123,59 @@ export function shouldEnterTakeArgumentCompletion(
 }
 
 /**
- * Official 2.1.331 `K8e` (@343260552) — run a command's `getArgumentCompletions`
- * callback on the current argument token and map results into typeahead items.
+ * Official 2.1.335 (#2, `chunk-bd03k70m.js` `@706485` `ait`/`dZ`/`GH`):
+ * Initial / preserved `selectedSuggestion` for command-argument completions.
+ * When `!shouldEnterTakeArgumentCompletion(command, input)`, default to `-1`
+ * (no row highlighted) unless re-fetching for the exact same input where the
+ * user already had a row selected.
+ */
+export function resolveCommandArgSelection(params: {
+  command: Pick<Command, 'type' | 'enterTakesArgumentCompletion'> | undefined;
+  input: string;
+  prevInput: string | undefined;
+  prevSuggestions: SuggestionItem[];
+  prevSelection: number;
+  newSuggestions: SuggestionItem[];
+}): number {
+  const { command, input, prevInput, prevSuggestions, prevSelection, newSuggestions } = params;
+  if (newSuggestions.length === 0) return -1;
+  if (shouldEnterTakeArgumentCompletion(command, input)) {
+    return getPreservedSelection(prevSuggestions, prevSelection, newSuggestions);
+  }
+  if (prevInput === input && prevSelection >= 0) {
+    const prevId = prevSuggestions[prevSelection]?.id;
+    return prevId === undefined ? -1 : newSuggestions.findIndex(item => item.id === prevId);
+  }
+  return -1;
+}
+
+/**
+ * Official 2.1.335 (#2, `chunk-bd03k70m.js` `@714287`):
+ * Whether Enter on a `command-arg-` suggestion should submit the user's typed
+ * text as-is instead of applying the completion. Explicit arrow selection
+ * (`userArrowedThis`) is checked FIRST so arrowing onto an item after `/plugin `
+ * accepts it instead of submitting bare `/plugin `.
+ */
+export function shouldSubmitTypedInputOnCommandArgEnter(params: {
+  command: Pick<Command, 'type' | 'enterTakesArgumentCompletion'> | undefined;
+  input: string;
+  selectedSuggestion: number;
+  userArrowedThis: boolean;
+}): boolean {
+  const { command, input, selectedSuggestion, userArrowedThis } = params;
+  if (userArrowedThis) return false;
+  return selectedSuggestion < 0 || !shouldEnterTakeArgumentCompletion(command, input);
+}
+
+/** Single-argument commands that must not re-suggest after a completed first arg (e.g. `/model opus `). */
+const SINGLE_TOKEN_ARG_COMMANDS = new Set(['model', 'effort', 'advisor', 'tui', 'color']);
+/** Multi-pair commands whose `getArgumentCompletions` completes each whitespace-separated token independently. */
+const PER_TOKEN_ARG_COMMANDS = new Set(['config', 'settings']);
+
+/**
+ * Official 2.1.331 `K8e` / 2.1.337 `Ust` (`chunk-bd03k70m.js@672907`) — run a
+ * command's `getArgumentCompletions` callback on the current argument string
+ * and map results into typeahead items.
  */
 export async function fetchCommandArgumentSuggestions(
   input: string,
@@ -134,12 +185,17 @@ export async function fetchCommandArgumentSuggestions(
   const spaceIndex = input.indexOf(' ');
   if (!input.startsWith('/') || spaceIndex === -1) return [];
   const commandName = input.slice(1, spaceIndex);
+  const lowerCommand = commandName.toLowerCase();
   const rawArgs = input.slice(spaceIndex + 1);
   const tokens = rawArgs.split(/\s+/).filter(Boolean);
   const endsWithSpace = rawArgs === '' || /\s$/.test(rawArgs);
   const currentToken = endsWithSpace ? '' : (tokens.at(-1) ?? '');
   const precedingTokens = endsWithSpace ? tokens : tokens.slice(0, -1);
-  const items = await getArgumentCompletions(currentToken, context);
+  if (precedingTokens.length > 0 && SINGLE_TOKEN_ARG_COMMANDS.has(lowerCommand)) {
+    return [];
+  }
+  const argInput = precedingTokens.length === 0 || PER_TOKEN_ARG_COMMANDS.has(lowerCommand) ? currentToken : rawArgs;
+  const items = await getArgumentCompletions(argInput, context);
   const prefix = [`/${commandName}`, ...precedingTokens].join(' ');
   return items.slice(0, 12).map(item => {
     const isFinal = item.isFinal === true || item.value.toLowerCase() === currentToken.toLowerCase();
@@ -647,6 +703,7 @@ export function useTypeahead({
   const latestDirRequestIdRef = useRef(0);
   const latestCustomTitleRequestIdRef = useRef(0);
   const latestCommandArgRequestIdRef = useRef(0);
+  const lastCommandArgInputRef = useRef<string | undefined>(undefined);
   const latestTabRequestIdRef = useRef(0);
   // Official 2.1.334 #498 (`Cr.current`): monotonic generation counter for
   // updateSuggestions so older async path completions cannot overwrite newer input.
@@ -659,6 +716,7 @@ export function useTypeahead({
     latestDirRequestIdRef.current++;
     latestCustomTitleRequestIdRef.current++;
     latestCommandArgRequestIdRef.current++;
+    lastCommandArgInputRef.current = undefined;
     latestTabRequestIdRef.current++;
     setSuggestionsState(() => ({
       commandArgumentHint: undefined,
@@ -1114,8 +1172,9 @@ export function useTypeahead({
                 mcpClients: store.getState().mcp.clients,
               },
             } as unknown as LocalJSXCommandContext;
+            const commandArgInput = value.substring(0, effectiveCursorOffset);
             const pending = fetchCommandArgumentSuggestions(
-              value.substring(0, effectiveCursorOffset),
+              commandArgInput,
               matchedCommand.getArgumentCompletions,
               completionContext,
             );
@@ -1138,19 +1197,31 @@ export function useTypeahead({
             ) {
               return;
             }
+            const isBareCommandWithSpace = /^\/\S+\s+$/.test(commandArgInput);
             if (argSuggestions.length > 0) {
+              const prevForInput = lastCommandArgInputRef.current;
+              lastCommandArgInputRef.current = commandArgInput;
               setSuggestionsState(prev => ({
                 suggestions: argSuggestions,
-                selectedSuggestion: getPreservedSelection(prev.suggestions, prev.selectedSuggestion, argSuggestions),
-                commandArgumentHint: undefined,
+                selectedSuggestion: resolveCommandArgSelection({
+                  command: matchedCommand,
+                  input: commandArgInput,
+                  prevInput: prevForInput,
+                  prevSuggestions: prev.suggestions,
+                  prevSelection: prev.selectedSuggestion,
+                  newSuggestions: argSuggestions,
+                }),
+                commandArgumentHint: isBareCommandWithSpace ? matchedCommand.argumentHint : undefined,
               }));
               setSuggestionType('command');
               setMaxColumnWidth(undefined);
               return;
             }
-            debouncedFetchFileSuggestions.cancel();
-            clearSuggestions();
-            return;
+            if (!isBareCommandWithSpace) {
+              debouncedFetchFileSuggestions.cancel();
+              clearSuggestions();
+              return;
+            }
           }
         }
       }
@@ -1742,7 +1813,14 @@ export function useTypeahead({
           const matchedCmd = cmdName ? findCommandByNameOrAlias(cmdName, commands) : undefined;
           const userArrowedThis =
             arrowedSuggestionIdRef.current !== null && arrowedSuggestionIdRef.current === suggestion.id;
-          if (/^\/\S+\s+$/.test(input) || (!userArrowedThis && !shouldEnterTakeArgumentCompletion(matchedCmd, input))) {
+          if (
+            shouldSubmitTypedInputOnCommandArgEnter({
+              command: matchedCmd,
+              input,
+              selectedSuggestion,
+              userArrowedThis,
+            })
+          ) {
             arrowedSuggestionIdRef.current = null;
             clearSuggestions();
             onSubmit(input, /* isSubmittingSlashCommand */ true);

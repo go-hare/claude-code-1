@@ -46,6 +46,7 @@ import {
 import { updateSessionIngressAuthToken } from '../utils/sessionIngressAuth.js'
 import {
   getCurrentSessionState,
+  notifyInternalMetadataChanged,
   onSessionViewModeChanged,
   setSessionMetadataChangedListener,
   type RequiresActionDetails,
@@ -58,6 +59,7 @@ import {
 import {
   createTurnEndPendingHoldState,
   holdAtTurnEnd,
+  isHoldableControlRequest,
   keepsTurnEnded,
   noteScriptPromptsShown,
   noteStateReported,
@@ -555,6 +557,7 @@ export async function initBridgeCore(
   // Official 2.1.335 (#50) + #151 + #322 + Wave 1B (#41/#182):
   const turnEndHoldState = createTurnEndPendingHoldState()
   const pendingHoldRequests = new Map<string, PendingControlRequestEntry>()
+  let turnEnded = false
   let hasReceivedUserActivity = (initialMessages?.length ?? 0) > 0
   let lastReportedBridgeState: SessionState = 'idle'
   let lastModToolHeartbeatAt = 0
@@ -609,12 +612,15 @@ export async function initBridgeCore(
     details?: Parameters<ReplBridgeTransport['reportState']>[1],
   ): void => {
     lastReportedBridgeState = nextState
+    if (nextState === 'running') {
+      turnEnded = false
+    }
     noteStateReported(turnEndHoldState, pendingHoldRequests, nextState, details)
     getPluginCriticalPathCoordinator().setState(nextState)
     transport?.reportState(nextState, details)
   }
   const unsubscribeViewModeSync = onSessionViewModeChanged(mode => {
-    transport?.reportMetadata?.({ view_mode: mode })
+    notifyInternalMetadataChanged({ view_mode: mode })
   })
   // Official 2.1.336 (#182): pulse bridge/transport liveness clock when short
   // mod tool calls run so cloud sessions do not time out mid-turn.
@@ -1508,7 +1514,7 @@ export async function initBridgeCore(
               ? ((request.request as Record<string, unknown>)
                   .request_id as string)
               : request.request_id
-          if (pendingHoldRequests.delete(elicitationReqId)) {
+          if (pendingHoldRequests.delete(elicitationReqId) && turnEnded) {
             reportAfterTurnEnded(
               turnEndHoldState,
               pendingHoldRequests,
@@ -1658,6 +1664,9 @@ export async function initBridgeCore(
             // No initial messages or already flushed on first connect.
             // WS auto-reconnect path — only signal connected if no flush
             // POST is in-flight. If one is, .finally() owns the lifecycle.
+            if (pendingHoldRequests.size > 0 && turnEnded) {
+              noteScriptPromptsShown(turnEndHoldState, pendingHoldRequests)
+            }
             onStateChange?.('connected')
           }
         })
@@ -1684,7 +1693,8 @@ export async function initBridgeCore(
               const reqId = response.response?.request_id
               if (
                 typeof reqId === 'string' &&
-                pendingHoldRequests.delete(reqId)
+                pendingHoldRequests.delete(reqId) &&
+                turnEnded
               ) {
                 reportAfterTurnEnded(
                   turnEndHoldState,
@@ -2172,6 +2182,7 @@ export async function initBridgeCore(
           !recentPostedUUIDs.has(m.uuid),
       )
       if (filtered.length === 0) return
+      turnEnded = false
 
       // Fire onUserMessage for title derivation. Scan before the flushGate
       // check — prompts are title-worthy even if they queue behind the
@@ -2243,6 +2254,7 @@ export async function initBridgeCore(
         if (msg.uuid) recentPostedUUIDs.add(msg.uuid as string)
         if (msg.type === 'user' || msg.type === 'assistant') {
           hasReceivedUserActivity = true
+          turnEnded = false
         }
       }
       const events: TransportMessage[] = filtered.map(m => ({
@@ -2262,9 +2274,15 @@ export async function initBridgeCore(
         request: request as unknown as PendingControlRequestEntry['request'],
         details: buildPendingHoldDetails(request),
       }
-      if (keepsTurnEnded(turnEndHoldState, reqEntry.request)) {
+      if (isHoldableControlRequest(reqEntry.request)) {
         pendingHoldRequests.set(request.request_id, reqEntry)
-        noteScriptPromptsShown(turnEndHoldState, pendingHoldRequests)
+      }
+      // Official 2.1.337 (`chunk-rgr8rzm0.js`): only hold the ended turn if the
+      // turn had ALREADY ended and this is a real script/form/elicitation prompt.
+      // Mid-turn prompts (especially normal can_use_tool) must NEVER flip holding
+      // to true, or resolving them mid-turn would falsely report 'idle'.
+      if (!(turnEnded && keepsTurnEnded(turnEndHoldState, reqEntry.request))) {
+        turnEnded = false
       }
       const event: TransportMessage = {
         ...request,
@@ -2289,7 +2307,11 @@ export async function initBridgeCore(
       } as TransportMessage
       void transport.write(event as StdoutMessage)
       const reqId = response.response?.request_id
-      if (typeof reqId === 'string' && pendingHoldRequests.delete(reqId)) {
+      if (
+        typeof reqId === 'string' &&
+        pendingHoldRequests.delete(reqId) &&
+        turnEnded
+      ) {
         reportAfterTurnEnded(
           turnEndHoldState,
           pendingHoldRequests,
@@ -2314,7 +2336,7 @@ export async function initBridgeCore(
         session_id: currentSessionId,
       } as TransportMessage
       void transport.write(event as StdoutMessage)
-      if (pendingHoldRequests.delete(requestId)) {
+      if (pendingHoldRequests.delete(requestId) && turnEnded) {
         reportAfterTurnEnded(
           turnEndHoldState,
           pendingHoldRequests,
@@ -2329,6 +2351,7 @@ export async function initBridgeCore(
       )
     },
     sendResult() {
+      turnEnded = true
       if (!transport) {
         logForDebugging(
           `[bridge:repl] sendResult: skipping, transport not configured session=${currentSessionId}`,

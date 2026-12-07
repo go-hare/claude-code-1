@@ -11,9 +11,12 @@
  * - #329: `CloudUsageLimitNotificationGuard` (`repeatsUsageLimitAlert`)
  * - #396: `applyAutoModeUncheckedResultError` (exact gold `CO(e, o)`)
  */
-import { randomUUID } from 'node:crypto'
+import { randomUUID, type UUID } from 'node:crypto'
 import type { MCPServerConnection } from 'src/services/mcp/types.js'
+import type { Message } from 'src/types/message.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
+import type { InterruptHookSource } from 'src/utils/hooks/interruptReason.js'
+import type { LoadedRewindCut } from 'src/utils/sessionStorage/transcriptLoader.js'
 import { sleep } from 'src/utils/sleep.js'
 
 // ---------------------------------------------------------------------------
@@ -95,6 +98,10 @@ export class InterruptedResultWait {
     return this.held !== undefined && !this.settled
   }
 
+  get waitsForOutputEnd(): boolean {
+    return this.held?.until === 'output_end' && !this.settled
+  }
+
   hold(until: 'output_end' | 'result'): void {
     if (this.settled) return
     this.held = { until, atMs: performance.now() }
@@ -148,19 +155,145 @@ export type StopRowKind =
   | 'stop_hook_limit'
 
 export type DurableStopRow = {
+  uuid: UUID
   type: 'system'
   subtype: 'turn_stopped_durable'
   kind: StopRowKind
+  isMeta: true
   requestId?: string
   toolUseId?: string
   userMessageUuid?: string
   timestamp: string
 }
 
+export type AlreadyMadeRewindMatch = {
+  rewound: true
+  targetMessageUuid: string
+  resolution: 'cut_already_made'
+  precedingAssistantUuid: string | null
+}
+
+/**
+ * Official 2.1.335 (#42, `chunk-84g9fb67.js` `Dq` / `cut_already_made`):
+ * When a transcript was resumed after a rewind cut already removed the target
+ * user message, a retried `rewind_conversation` targeting that cut UUID must
+ * succeed as `cut_already_made` instead of failing or resurrecting messages.
+ */
+export function matchAlreadyMadeRewindCut(
+  messages: readonly { type?: string; uuid?: string }[],
+  rewindCut: LoadedRewindCut,
+  targetMessageUuid: string,
+): AlreadyMadeRewindMatch | undefined {
+  if (!rewindCut) return undefined
+  const conversational = messages.filter(
+    m => m.type === 'user' || m.type === 'assistant',
+  )
+  if (rewindCut.clearedToEmpty) {
+    if (
+      conversational.length === 0 &&
+      (rewindCut.cutRow === undefined || rewindCut.cutRow === targetMessageUuid)
+    ) {
+      return {
+        rewound: true,
+        targetMessageUuid,
+        resolution: 'cut_already_made',
+        precedingAssistantUuid: null,
+      }
+    }
+    return undefined
+  }
+  if (
+    rewindCut.cutRow === undefined ||
+    rewindCut.cutRow !== targetMessageUuid
+  ) {
+    return undefined
+  }
+  const anchorUuid = rewindCut.anchorUuid
+  if (anchorUuid === undefined) {
+    if (conversational.length > 0) return undefined
+    return {
+      rewound: true,
+      targetMessageUuid,
+      resolution: 'cut_already_made',
+      precedingAssistantUuid: null,
+    }
+  }
+  const lastConv = conversational[conversational.length - 1]
+  if (lastConv?.uuid !== anchorUuid) {
+    return undefined
+  }
+  return {
+    rewound: true,
+    targetMessageUuid,
+    resolution: 'cut_already_made',
+    precedingAssistantUuid: anchorUuid,
+  }
+}
+
+/**
+ * Official 2.1.335 (#11, `chunk-5zassbkv.js@1273` `NHo`):
+ * Resolve the interrupt hook source (`'user' | 'session' | 'system'`) from an
+ * incoming `control_request` (`interrupt`).
+ */
+export function resolveInterruptHookSource(
+  requestId: string | undefined,
+  request: { interrupted_by?: unknown; worker_epoch?: unknown },
+): InterruptHookSource {
+  if (
+    (typeof requestId === 'string' &&
+      requestId.startsWith('late-bind-interrupt-')) ||
+    request.worker_epoch !== undefined
+  ) {
+    return 'system'
+  }
+  if (
+    request.interrupted_by === 'session' ||
+    request.interrupted_by === 'system'
+  ) {
+    return request.interrupted_by
+  }
+  return 'user'
+}
+
+/**
+ * Official 2.1.335 (#26): Persist a durable stop retirement row into both
+ * `mutableMessages` and session JSONL storage (`recordTranscript` +
+ * `flushSessionStorage`) so restart/resume loads it back and suppresses
+ * interrupted-turn rescue.
+ */
+export async function persistDurableStopRow(
+  row: DurableStopRow,
+  mutableMessages: Message[],
+  deps?: {
+    recordTranscript?: (messages: Message[]) => Promise<unknown>
+    flushSessionStorage?: () => Promise<void>
+  },
+): Promise<void> {
+  const alreadyPresent = mutableMessages.some(
+    m => 'uuid' in m && m.uuid === row.uuid,
+  )
+  if (!alreadyPresent) {
+    mutableMessages.push(row as unknown as Message)
+  }
+  if (deps?.recordTranscript) {
+    await deps.recordTranscript(mutableMessages)
+    if (deps.flushSessionStorage) {
+      await deps.flushSessionStorage()
+    }
+    return
+  }
+  const { recordTranscript, flushSessionStorage } = await import(
+    'src/utils/sessionStorage.js'
+  )
+  await recordTranscript(mutableMessages)
+  await flushSessionStorage()
+}
+
 export class StopRetirementTracker {
   private _stopRowsWritten: Promise<void> = Promise.resolve()
   private _parkedPermissionRetirement = false
   private _rescueSuppressed = false
+  private _loadedRewindCut: LoadedRewindCut = undefined
   private readonly writtenRows: DurableStopRow[] = []
 
   get stopRowsWritten(): Promise<void> {
@@ -179,6 +312,33 @@ export class StopRetirementTracker {
     return this.writtenRows
   }
 
+  get loadedRewindCut(): LoadedRewindCut {
+    return this._loadedRewindCut
+  }
+
+  setLoadedRewindCut(cut: LoadedRewindCut): void {
+    this._loadedRewindCut = cut
+  }
+
+  clearLoadedRewindCut(): void {
+    this._loadedRewindCut = undefined
+  }
+
+  tryMatchAlreadyMadeRewindCut(
+    messages: readonly { type?: string; uuid?: string }[],
+    targetMessageUuid: string,
+  ): AlreadyMadeRewindMatch | undefined {
+    const matched = matchAlreadyMadeRewindCut(
+      messages,
+      this._loadedRewindCut,
+      targetMessageUuid,
+    )
+    if (matched) {
+      this._loadedRewindCut = undefined
+    }
+    return matched
+  }
+
   recordStopRow(
     kind: StopRowKind,
     details: {
@@ -193,9 +353,11 @@ export class StopRetirementTracker {
     }
     this._rescueSuppressed = true
     const row: DurableStopRow = {
+      uuid: randomUUID(),
       type: 'system',
       subtype: 'turn_stopped_durable',
       kind,
+      isMeta: true,
       ...(details.requestId !== undefined
         ? { requestId: details.requestId }
         : {}),

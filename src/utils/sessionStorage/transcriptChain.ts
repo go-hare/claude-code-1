@@ -1703,6 +1703,17 @@ export function slimToolUseResultForResume<T extends TranscriptMessage>(
  * Official 2.1.328 (#645) `Jnn`: memoized parent-walk resolution for terminal
  * non-conversational entries, avoiding O(N^2) repeated walks on large sessions.
  */
+export function isDurableStopTranscriptEntry(
+  entry: TranscriptMessage | undefined,
+): boolean {
+  return (
+    entry !== undefined &&
+    entry.type === 'system' &&
+    'subtype' in entry &&
+    entry.subtype === 'turn_stopped_durable'
+  )
+}
+
 export function resolveTerminalConversationalAncestors(
   terminalMessages: readonly TranscriptMessage[],
   messages: ReadonlyMap<UUID, TranscriptMessage>,
@@ -1730,7 +1741,11 @@ export function resolveTerminalConversationalAncestors(
       }
       seen.add(current.uuid)
       visited.push(current.uuid)
-      if (current.type === 'user' || current.type === 'assistant') {
+      if (
+        current.type === 'user' ||
+        current.type === 'assistant' ||
+        isDurableStopTranscriptEntry(current)
+      ) {
         resolved = current.uuid
         break
       }

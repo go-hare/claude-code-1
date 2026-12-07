@@ -59,6 +59,8 @@ import {
   buildSessionStartTitleChangedFrame,
   CloudUsageLimitNotificationGuard,
   evaluateRestartRescueSuppression,
+  INTERRUPTED_RESULT_FLUSH_MAX_MS,
+  INTERRUPTED_RESULT_WAIT_MAX_MS,
   InterruptedResultWait,
   PreTurnInterruptSparesTracker,
   SendNowAndDrainLatch,
@@ -142,6 +144,7 @@ import {
 import { logForDiagnosticsNoPII } from 'src/utils/diagLogs.js'
 import { createAbortErrorReason } from 'src/utils/abortController.js'
 import {
+  extendShutdownCleanupBudget,
   gracefulShutdown,
   markPrintModeSignalHandlersRegistered,
 } from 'src/utils/gracefulShutdown.js'
@@ -239,6 +242,8 @@ export function runHeadlessStreaming<
      */
     sdkUrl?: string | undefined
     subscribeAppState?: (listener: () => void) => () => void
+    /** Official 2.1.335 (#42): rewind cut loaded from resumed transcript. */
+    rewindCut?: import('src/utils/sessionStorage/transcriptLoader.js').LoadedRewindCut
   },
   turnInterruptionState?: TurnInterruptionState,
   /**
@@ -315,6 +320,9 @@ export function runHeadlessStreaming<
   // Official 2.1.335-2.1.337 shared print runtime trackers
   const interruptedResultWait = new InterruptedResultWait()
   const stopRetirementTracker = new StopRetirementTracker()
+  if (options.rewindCut !== undefined) {
+    stopRetirementTracker.setLoadedRewindCut(options.rewindCut)
+  }
   const preTurnInterruptSpares = new PreTurnInterruptSparesTracker()
   const sendNowDrainLatch = new SendNowAndDrainLatch()
   const usageLimitNotificationGuard = new CloudUsageLimitNotificationGuard()
@@ -999,14 +1007,27 @@ export function runHeadlessStreaming<
       // loopDynamic may be unavailable in partial test mocks
     }
   }
+  const armInterruptedResultShutdownHold = () => {
+    streamCtx.interruptedResultWait.hold(
+      streamCtx.inputClosed ? 'output_end' : 'result',
+    )
+    extendShutdownCleanupBudget(
+      INTERRUPTED_RESULT_WAIT_MAX_MS + INTERRUPTED_RESULT_FLUSH_MAX_MS + 500,
+    )
+  }
   const sigintHandler = () => {
     logForDiagnosticsNoPII('info', 'shutdown_signal', { signal: 'SIGINT' })
+    if (streamCtx.shuttingDownForPrint) {
+      streamCtx.interruptedResultWait.shorten()
+      return
+    }
     streamCtx.shuttingDownForPrint = true
     cancelLoopWakeupsOnSignal('user_abort')
     if (
       streamCtx.abortController &&
       !streamCtx.abortController.signal.aborted
     ) {
+      armInterruptedResultShutdownHold()
       streamCtx.turnAbortedForShutdown = true
       streamCtx.abortController.abort(createAbortErrorReason('user-cancel'))
     }
@@ -1018,6 +1039,10 @@ export function runHeadlessStreaming<
 
   const sigtermHandler = () => {
     logForDiagnosticsNoPII('info', 'shutdown_signal', { signal: 'SIGTERM' })
+    if (streamCtx.shuttingDownForPrint) {
+      streamCtx.interruptedResultWait.shorten()
+      return
+    }
     streamCtx.shuttingDownForPrint = true
     cancelLoopWakeupsOnSignal('remote_cancel')
     if (
@@ -1026,7 +1051,7 @@ export function runHeadlessStreaming<
     ) {
       // Official 2.1.335 (#18): hold SIGTERM shutdown briefly so active
       // command tool_result + transcript flush can land cleanly.
-      streamCtx.interruptedResultWait.hold('result')
+      armInterruptedResultShutdownHold()
       streamCtx.turnAbortedForShutdown = true
       streamCtx.abortController.abort(createAbortErrorReason('remote-cancel'))
     }

@@ -6,6 +6,7 @@ import { Box, Dialog, Link, LoadingState, Text } from '@anthropic/ink';
 import { MemoryFileSelector } from '../../components/memory/MemoryFileSelector.js';
 import { getRelativeMemoryPath } from '../../components/memory/MemoryUpdateNotification.js';
 import type { LocalJSXCommandCall } from '../../types/command.js';
+import { expireUserContextReadAhead } from '../../context.js';
 import { clearMemoryFileCaches, getMemoryFiles } from '../../utils/claudemd.js';
 import { openFileInExternalEditor } from '../../utils/editor.js';
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js';
@@ -66,6 +67,9 @@ function MemoryCommand({
         );
         return;
       }
+      // Official 2.1.336 #198 (`Eld`): expire read-ahead so the next main turn
+      // picks up edits made via `/memory`.
+      expireUserContextReadAhead();
 
       let editorSource = 'default';
       let editorValue = '';
@@ -129,6 +133,9 @@ function MemoryCommand({
 
 export const call: LocalJSXCommandCall = async onDone => {
   clearMemoryFileCaches();
+  // Official 2.1.336 #198 (`chunk-dmpfsyh3.js@33095` `Eld`): expire any
+  // pre-turn userContext read-ahead when `/memory` reloads memory files.
+  expireUserContextReadAhead();
   await getMemoryFiles();
   return <MemoryCommand onDone={onDone} />;
 };

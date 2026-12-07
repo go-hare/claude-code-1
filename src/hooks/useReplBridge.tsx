@@ -990,6 +990,7 @@ export function useReplBridge(
           // Official 2.1.336 (#130): track in-process teammate permission prompts separately
           // so answering a teammate prompt resolves the teammate without touching main-thread state.
           const teammatePermissionTracker = new TeammateBridgePermissionTracker();
+          const teammatePermissionUnsubscribers = new Map<string, () => void>();
 
           // Dispatch incoming control_response messages to registered handlers
           function handlePermissionResponse(msg: SDKControlResponse): void {
@@ -1654,10 +1655,28 @@ export function useReplBridge(
               cancelRequest(requestId) {
                 handle.sendControlCancelRequest(requestId);
                 pendingPermissionHandlers.delete(requestId);
+                const teammateUnsub = teammatePermissionUnsubscribers.get(requestId);
+                if (teammateUnsub) {
+                  teammateUnsub();
+                }
               },
               onResponse(requestId, handler, expectedToolName, agentId) {
                 if (agentId) {
-                  return teammatePermissionTracker.register(requestId, agentId, handler, expectedToolName);
+                  const unsub = teammatePermissionTracker.register(
+                    requestId,
+                    agentId,
+                    response => {
+                      teammatePermissionUnsubscribers.delete(requestId);
+                      handler(response);
+                    },
+                    expectedToolName,
+                  );
+                  const cleanup = () => {
+                    teammatePermissionUnsubscribers.delete(requestId);
+                    unsub();
+                  };
+                  teammatePermissionUnsubscribers.set(requestId, cleanup);
+                  return cleanup;
                 }
                 pendingPermissionHandlers.set(requestId, { handler, expectedToolName });
                 return () => {

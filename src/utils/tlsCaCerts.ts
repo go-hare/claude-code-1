@@ -1,21 +1,14 @@
 /**
- * Official 2.1.335 (#56 `chunk-ttqjyphy.js@4200`, `chunk-46s56jhe.js@32365`,
- * `chunk-872997pb.js@5949301`):
+ * Official 2.1.335 (#56 `chunk-ttqjyphy.js@4200`, `chunk-46s56jhe.js@32365`):
  * Normalize `NODE_EXTRA_CA_CERTS` PEM bundles (stripping blank lines between
- * certificate blocks and inside base64 bodies) and build the macOS sandboxed
- * `git` `GIT_CONFIG_SYSTEM` preamble so HTTPS `git` succeeds when
- * `NODE_EXTRA_CA_CERTS` contains blank lines.
+ * certificate blocks and inside base64 bodies) for macOS sandboxed `git` CA
+ * synthesis in `wrapCommands.ts`.
  */
 
 import { X509Certificate } from 'crypto'
-import { mkdirSync, readFileSync, writeFileSync } from 'fs'
-import { dirname } from 'path'
-import { logForDebugging } from './debug.js'
 
 const PEM_CERT_BLOCK_RE =
   /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g
-
-const SAFE_SHELL_PATH_RE = /^[A-Za-z0-9._/@:+-]+$/
 
 export type NormalizedPemBundleResult =
   | {
@@ -91,83 +84,4 @@ export function parseAndNormalizePemBundle(
     blocks: normalizedBlocks,
     ders,
   }
-}
-
-/**
- * Read a `NODE_EXTRA_CA_CERTS` file and write a blank-line-free normalized CA
- * bundle + matching git config file setting `http.sslCAInfo` for macOS
- * sandboxed `git`.
- */
-export function writeNormalizedCommandCaFiles(opts: {
-  sourceCaPath: string
-  outputCaPath: string
-  outputGitConfigPath: string
-  gitConfigIncludes?: readonly string[]
-}):
-  | {
-      ok: true
-      caFilePath: string
-      gitConfigPath: string
-      gitConfigIncludes: string[]
-    }
-  | { ok: false; reason: string } {
-  let raw: string
-  try {
-    raw = readFileSync(opts.sourceCaPath, 'utf8')
-  } catch (err) {
-    return {
-      ok: false,
-      reason: err instanceof Error ? err.message : String(err),
-    }
-  }
-  const parsed = parseAndNormalizePemBundle(raw)
-  if (!parsed.ok) {
-    return parsed
-  }
-  mkdirSync(dirname(opts.outputCaPath), { recursive: true })
-  writeFileSync(opts.outputCaPath, parsed.normalizedPem, {
-    encoding: 'utf8',
-    mode: 0o600,
-  })
-  const includes = [...(opts.gitConfigIncludes ?? [])]
-  const gitConfigLines = [
-    ...includes.map(inc => `[include]\n\tpath = ${inc}`),
-    `[http]\n\tsslCAInfo = ${opts.outputCaPath}`,
-  ]
-  mkdirSync(dirname(opts.outputGitConfigPath), { recursive: true })
-  writeFileSync(opts.outputGitConfigPath, `${gitConfigLines.join('\n')}\n`, {
-    encoding: 'utf8',
-    mode: 0o600,
-  })
-  return {
-    ok: true,
-    caFilePath: opts.outputCaPath,
-    gitConfigPath: opts.outputGitConfigPath,
-    gitConfigIncludes: includes,
-  }
-}
-
-/**
- * Official 2.1.335 (#56 `chunk-872997pb.js@5949301`):
- * Build shell preamble exporting `GIT_CONFIG_SYSTEM` pointing at the generated
- * config with normalized CA bundle when none of `GIT_SSL_CAINFO`,
- * `GIT_CONFIG_SYSTEM`, or `GIT_CONFIG_NOSYSTEM` is already set.
- */
-export function buildMacOsSandboxedGitCaPreamble(opts: {
-  caFilePath: string
-  gitConfigPath: string
-  gitConfigIncludes?: readonly string[]
-}): string | null {
-  const includes = opts.gitConfigIncludes ?? []
-  const configPaths = [opts.gitConfigPath, ...includes]
-  const allPaths = [opts.caFilePath, ...configPaths]
-  if (!allPaths.every(p => SAFE_SHELL_PATH_RE.test(p))) {
-    logForDebugging(
-      `[sandbox] the shell would take a path apart, so this command's git is not told of the CA file: ${allPaths.join(', ')}`,
-      { level: 'warn' },
-    )
-    return null
-  }
-  const readGuards = configPaths.map(p => `[ ! -r ${p} ] || `).join('')
-  return `if [ -O ${opts.caFilePath} ] && [ -r ${opts.caFilePath} ]; then [ -n "\${GIT_SSL_CAINFO+x}\${GIT_CONFIG_SYSTEM+x}\${GIT_CONFIG_NOSYSTEM+x}" ] || [ ! -O ${opts.gitConfigPath} ] || ${readGuards}export GIT_CONFIG_SYSTEM=${opts.gitConfigPath}; :; fi`
 }

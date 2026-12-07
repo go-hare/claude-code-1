@@ -319,19 +319,31 @@ function extractProbeMessages(
 }
 
 /**
- * Official 2.1.337 (#362): detect HTTP 400 errors caused by an unsupported or
- * rejected advisor model/tool so the request can be retried once with
- * `disableAdvisor: true` (stripping `advisor_20260301` and its beta header).
+ * Official 2.1.337 (#362 `kDt` in `chunk-872997pb.js@3077531`): detect HTTP 400
+ * and 422 errors caused by an unsupported or rejected advisor model/tool so the
+ * request can be retried once with `disableAdvisor: true` (stripping
+ * `advisor_20260301` and its beta header).
  */
 export function isAdvisorRejection400Error(error: unknown): boolean {
-  if (!(error instanceof APIError) || error.status !== 400) {
+  if (
+    !(error instanceof APIError) ||
+    (error.status !== 400 && error.status !== 422)
+  ) {
     return false
   }
-  const lower = (error.message ?? '').toLowerCase()
-  return (
-    lower.includes('cannot be used as an advisor when the request model is') ||
+  const msg = error.message ?? ''
+  const lower = msg.toLowerCase()
+  const isAdvisorToolOrBetaError =
     lower.includes('advisor_20260301') ||
     lower.includes('advisor-tool-2026-03-01') ||
+    lower.includes('the advisor tool is not available') ||
+    lower.includes('cannot be used as an advisor') ||
+    /tools\.\d+\.(?:advisor_\d+\.)?model: /i.test(msg)
+  if (error.status === 422) {
+    return isAdvisorToolOrBetaError
+  }
+  return (
+    isAdvisorToolOrBetaError ||
     ((lower.includes('advisor tool') || lower.includes('advisor model')) &&
       (lower.includes('not supported') ||
         lower.includes('invalid') ||

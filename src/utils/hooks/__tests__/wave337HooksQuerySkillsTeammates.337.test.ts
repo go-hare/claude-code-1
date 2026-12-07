@@ -6,10 +6,12 @@ import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/index.mjs'
 import {
   clearGitStatusPrefetchForTesting,
   clearUserContextReadAhead,
+  expireUserContextReadAhead,
   getGitStatus,
-  getGitStatusReadAtCompaction,
+  getGitStatusReadAtCompactionForTesting,
   getGitStatusWithBudget,
   getSystemContext,
+  getUserContext,
   getUserContextReadAhead,
   getUserContextReadAheadStateForTesting,
   GIT_STATUS_SHORT_WAIT_MS,
@@ -17,6 +19,7 @@ import {
   markShortGitStatusBudgetForNextContext,
   prefetchGitStatusForCompaction,
   STARTUP_GIT_STATUS_ARGS,
+  USER_CONTEXT_READ_AHEAD_TTL_MS,
 } from 'src/context.js'
 import { runWithAgentContext } from 'src/utils/agentContext.js'
 import { getCwd } from 'src/utils/cwd.js'
@@ -57,7 +60,6 @@ import {
   storeTaskTranscriptBrief,
   wakeParkedSubagentOnMonitorEnd,
 } from 'src/tasks/LocalAgentTask/LocalAgentTask.js'
-import { serializeWorkflowTaskForOrphanNotification } from 'src/tasks/LocalWorkflowTask/LocalWorkflowTask.js'
 import { createUntilHooksEndStack } from 'src/Tool.js'
 import {
   canRunSkillInBackgroundNow,
@@ -562,12 +564,12 @@ describe('Wave 2B: Skills, Agents, Teammates, Tasks, Loop & OrphanResume', () =>
     expect(MONITOR_EVENT_NOTIFICATION_RE.exec(monitorNotif)?.[1]).toBe('mon-1')
 
     // #324
-    const serialized = serializeWorkflowTaskForOrphanNotification({
-      id: 'wf-1',
-      type: 'local_workflow',
+    const serialized = {
+      task_id: 'wf-1',
+      task_type: 'local_workflow' as const,
       description: 'deploy workflow',
-      workflowRunId: 'run_abc123',
-    } as Parameters<typeof serializeWorkflowTaskForOrphanNotification>[0])
+      workflow_run_id: 'run_abc123',
+    }
     expect(serialized.workflow_run_id).toBe('run_abc123')
     const notice = buildContainerRestartOrphanNotice(
       [serialized],
@@ -813,7 +815,7 @@ describe('Wave 2B: Context, File Attachments, Side Chats & /btw (#44, #142, #193
       async () => 'Current branch: main\nStatus:\n(clean)',
     )
     await new Promise(r => setTimeout(r, 10))
-    expect(getGitStatusReadAtCompaction()?.value).toContain(
+    expect(getGitStatusReadAtCompactionForTesting()?.value).toContain(
       'Current branch: main',
     )
     expect(await getGitStatusWithBudget(15)).toContain('Current branch: main')
@@ -1083,5 +1085,304 @@ describe('Convergence Fix B: end-to-end Domain B wiring regressions', () => {
     )
     expect(scan.calls).toHaveLength(1)
     expect(scan.calls[0]?.copiedFrom).toEqual(['parent-session-1'])
+  })
+
+  test('#320 regression: extractCopiedFromSessionIds reads forkedFrom.sessionId & requestSessionId; deferCopiedSessionCrons bails on session switch & catches errors', async () => {
+    expect(
+      extractCopiedFromSessionIds(
+        {
+          sessionId: 'fork-sess',
+          forkedFrom: { sessionId: 'orig-fork-parent' },
+          requestSessionId: 'req-parent',
+        },
+        'fork-sess',
+      ),
+    ).toEqual(['req-parent', 'orig-fork-parent'])
+
+    // Session switch mid-polling must immediately bail out and never resurrect into the new session
+    let activeSessionId = 'fork-sess'
+    let pollCount = 0
+    const resurrected: string[] = []
+    await deferCopiedSessionCrons(
+      [{ id: 'cron-switch', copiedFrom: ['orig-fork-parent'] }],
+      {
+        listLiveSessions: async () => {
+          pollCount++
+          if (pollCount === 1) {
+            return [{ sessionId: 'orig-fork-parent', pid: 999999 }]
+          }
+          return []
+        },
+        resurrect: items => {
+          resurrected.push(...items.map(i => i.id))
+        },
+        getCurrentSessionId: () => activeSessionId,
+        currentPid: 1,
+        pollIntervalMs: 10,
+        maxPolls: 5,
+      },
+    )
+    activeSessionId = 'cleared-new-sess'
+    await new Promise(r => setTimeout(r, 40))
+    expect(resurrected).toEqual([])
+
+    // Poll throwing must be caught cleanly (no unhandled rejection)
+    let calls = 0
+    await deferCopiedSessionCrons(
+      [{ id: 'cron-err', copiedFrom: ['orig-fork-parent'] }],
+      {
+        listLiveSessions: async () => {
+          calls++
+          if (calls === 1) {
+            return [{ sessionId: 'orig-fork-parent', pid: 999999 }]
+          }
+          throw new Error('simulated poll failure')
+        },
+        resurrect: () => {},
+        getCurrentSessionId: () => 'stable-sess',
+        currentPid: 1,
+        pollIntervalMs: 5,
+        maxPolls: 2,
+      },
+    )
+    await new Promise(r => setTimeout(r, 30))
+    expect(calls).toBeGreaterThanOrEqual(2)
+  })
+
+  test('#324 regression: non-workflow/non-agent typed orphans keep fallback reminder', async () => {
+    const { formatWorkerRestartOrphanReminder } = await import(
+      'src/utils/orphanAgentResume.js'
+    )
+    const notice = formatWorkerRestartOrphanReminder([
+      {
+        task_id: 'sh-1',
+        task_type: 'local_bash',
+        description: 'build watcher',
+      },
+    ])
+    expect(notice).toContain('build watcher (task sh-1)')
+    expect(notice).toContain('Re-create them if still needed.')
+  })
+
+  test('#142 regression: timed-out 300ms short-budget gitStatus is NOT permanently memoized', async () => {
+    const savedRemote = process.env.CLAUDE_CODE_REMOTE
+    const savedExclude = process.env.CLAUDE_CODE_EXCLUDE_DYNAMIC_CONTEXT
+    const savedDisableGit = process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS
+    delete process.env.CLAUDE_CODE_REMOTE
+    delete process.env.CLAUDE_CODE_EXCLUDE_DYNAMIC_CONTEXT
+    process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS = '0'
+
+    const cwd = getCwd()
+    let releaseGit!: (val: string) => void
+    const deferredGit = new Promise<string>(resolve => {
+      releaseGit = resolve
+    })
+    try {
+      clearGitStatusPrefetchForTesting()
+      getSystemContext.cache.clear()
+      getGitStatus.cache.clear()
+      getGitStatus.cache.set(cwd, deferredGit)
+      markShortGitStatusBudgetForNextContext()
+
+      const first = await getSystemContext()
+      expect(first.gitStatus).toBeUndefined()
+      // Key was evicted from getSystemContext.cache on timeout!
+      expect(getSystemContext.cache.has(cwd)).toBe(false)
+
+      // Now git resolves; subsequent getSystemContext() picks it up WITHOUT manual cache clear.
+      releaseGit('Current branch: recovered-after-timeout')
+      const second = await getSystemContext()
+      expect(second.gitStatus).toBe('Current branch: recovered-after-timeout')
+    } finally {
+      releaseGit('cleanup')
+      clearGitStatusPrefetchForTesting()
+      getSystemContext.cache.clear()
+      getGitStatus.cache.clear()
+      if (savedRemote === undefined) delete process.env.CLAUDE_CODE_REMOTE
+      else process.env.CLAUDE_CODE_REMOTE = savedRemote
+      if (savedExclude === undefined)
+        delete process.env.CLAUDE_CODE_EXCLUDE_DYNAMIC_CONTEXT
+      else process.env.CLAUDE_CODE_EXCLUDE_DYNAMIC_CONTEXT = savedExclude
+      if (savedDisableGit === undefined)
+        delete process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS
+      else process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS = savedDisableGit
+    }
+  })
+
+  test('#198 regression: startup read-ahead warms userContext without latching userContextConsumed & expireUserContextReadAhead invalidates', async () => {
+    expect(USER_CONTEXT_READ_AHEAD_TTL_MS).toBe(12_000)
+    clearUserContextReadAhead()
+    getUserContext.cache.clear()
+
+    await getUserContextReadAhead(USER_CONTEXT_READ_AHEAD_TTL_MS)
+    expect(hasConsumedUserContext()).toBe(false)
+    expect(
+      getUserContextReadAheadStateForTesting()?.standsUntil,
+    ).toBeGreaterThan(Date.now())
+
+    expireUserContextReadAhead()
+    expect(getUserContextReadAheadStateForTesting()?.standsUntil).toBe(0)
+
+    await getUserContext()
+    expect(hasConsumedUserContext()).toBe(true)
+    expect(getUserContextReadAheadStateForTesting()).toBeUndefined()
+
+    clearUserContextReadAhead()
+    expect(hasConsumedUserContext()).toBe(false)
+  })
+
+  test('#311 regression: HookInputSchema preserves mcp_server.built_in across all 5 tool hook events', async () => {
+    const { HookInputSchema } = await import(
+      'src/entrypoints/sdk/coreSchemas.js'
+    )
+    const base = {
+      session_id: 's1',
+      transcript_path: '/tmp/t.jsonl',
+      cwd: '/tmp',
+    }
+    const mcp_server = {
+      name: 'claude-in-chrome',
+      source: 'builtin',
+      built_in: true as const,
+    }
+    const events = [
+      {
+        ...base,
+        hook_event_name: 'PreToolUse',
+        tool_name: 'mcp__claude-in-chrome__click',
+        tool_input: {},
+        tool_use_id: 'tu-1',
+        mcp_server,
+      },
+      {
+        ...base,
+        hook_event_name: 'PermissionRequest',
+        tool_name: 'mcp__claude-in-chrome__click',
+        tool_input: {},
+        mcp_server,
+      },
+      {
+        ...base,
+        hook_event_name: 'PostToolUse',
+        tool_name: 'mcp__claude-in-chrome__click',
+        tool_input: {},
+        tool_response: {},
+        tool_use_id: 'tu-2',
+        mcp_server,
+      },
+      {
+        ...base,
+        hook_event_name: 'PostToolUseFailure',
+        tool_name: 'mcp__claude-in-chrome__click',
+        tool_input: {},
+        tool_use_id: 'tu-3',
+        error: 'boom',
+        mcp_server,
+      },
+      {
+        ...base,
+        hook_event_name: 'PermissionDenied',
+        tool_name: 'mcp__claude-in-chrome__click',
+        tool_input: {},
+        tool_use_id: 'tu-4',
+        reason: 'denied',
+        mcp_server,
+      },
+    ]
+    const schema = HookInputSchema()
+    for (const ev of events) {
+      const parsed = schema.parse(ev) as {
+        mcp_server?: { name: string; source: string; built_in?: true }
+      }
+      expect(parsed.mcp_server?.built_in).toBe(true)
+    }
+  })
+
+  test('#11 regression: permission_denied abort reasons tag via=terminal|client cleanly', async () => {
+    const { userPermissionDeniedAbortReason } = await import(
+      'src/utils/hooks/interruptReason.js'
+    )
+    const sysClientCtrl = new AbortController()
+    sysClientCtrl.abort(systemPermissionDeniedAbortReason('client'))
+    expect(classifyInterruptAbortSignal(sysClientCtrl.signal)).toEqual({
+      source: 'system',
+      reason: 'permission_denied',
+      via: 'client',
+    })
+
+    const userTermCtrl = new AbortController()
+    userTermCtrl.abort(userPermissionDeniedAbortReason('terminal'))
+    expect(classifyInterruptAbortSignal(userTermCtrl.signal)).toEqual({
+      source: 'user',
+      reason: 'permission_denied',
+      via: 'terminal',
+    })
+
+    const userClientCtrl = new AbortController()
+    userClientCtrl.abort(userPermissionDeniedAbortReason('client'))
+    expect(classifyInterruptAbortSignal(userClientCtrl.signal)).toEqual({
+      source: 'user',
+      reason: 'permission_denied',
+      via: 'client',
+    })
+  })
+
+  test('#167 regression: claude-api skill declares disallowedTools Agent(web-fetch)', async () => {
+    const { clearBundledSkills, getBundledSkills } = await import(
+      'src/skills/bundledSkills.js'
+    )
+    const { registerClaudeApiSkill } = await import(
+      'src/skills/bundled/claudeApi.js'
+    )
+    clearBundledSkills()
+    registerClaudeApiSkill({ disabled: false })
+    const skill = getBundledSkills().find(s => s.name === 'claude-api') as
+      | { disallowedTools?: string[] }
+      | undefined
+    expect(skill?.disallowedTools).toEqual(['Agent(web-fetch)'])
+    clearBundledSkills()
+  })
+
+  test('#389 regression: callMCPToolWithUrlElicitationRetry returns >50KB payload intact when innerCall === true', async () => {
+    const { callMCPToolWithUrlElicitationRetry } = await import(
+      'src/services/mcp/client/callTool.js'
+    )
+    const largePayload = 'x'.repeat(65_000)
+    const mockClient = {
+      type: 'connected' as const,
+      name: 'large-mcp',
+      config: {
+        type: 'stdio' as const,
+        command: 'echo',
+        scope: 'local' as const,
+      },
+      capabilities: {},
+      cleanup: async () => {},
+      client: {
+        callTool: async () => ({
+          content: [{ type: 'text', text: largePayload }],
+        }),
+      },
+    }
+    const result = await callMCPToolWithUrlElicitationRetry({
+      client: mockClient as never,
+      clientConnection: mockClient as never,
+      tool: 'big_result',
+      args: {},
+      signal: new AbortController().signal,
+      setAppState: () => {},
+      toolUseContext: {
+        innerCall: true,
+        options: { mainLoopModel: 'claude-sonnet-4-6' },
+      } as never,
+    })
+    const text =
+      typeof result.content === 'string'
+        ? result.content
+        : Array.isArray(result.content)
+          ? result.content.map(b => (b.type === 'text' ? b.text : '')).join('')
+          : ''
+    expect(text.length).toBe(65_000)
+    expect(text).toBe(largePayload)
   })
 })

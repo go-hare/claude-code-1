@@ -8,6 +8,7 @@ import {
 import { getSessionId } from '../bootstrap/state.js'
 import type { QuerySource } from '../constants/querySource.js'
 import type { CanUseToolFn } from '../hooks/useCanUseTool.js'
+import { isAdvisorRejection400Error } from '../services/api/claude/apiErrorAdaptation.js'
 import { isResumedUsageMessageDelta } from '../services/api/claude/streamResumption.js'
 import { isPromptTooLongMessage } from '../services/api/errors.js'
 import { FallbackTriggeredError } from '../services/api/withRetry.js'
@@ -777,6 +778,7 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
             advisorModel: advisorDisabledForTurn
               ? undefined
               : appState.advisorModel,
+            ...(advisorDisabledForTurn && { disableAdvisor: true }),
             continuesCutReply: maxOutputTokensRecoveryCount > 0,
             ...(resumeIncompleteThinking === true && {
               resumeIncompleteThinking: true,
@@ -1607,7 +1609,8 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
         const activeAdvisorModel = toolUseContext.getAppState().advisorModel
         if (
           !advisorDisabledForTurn &&
-          isAdvisorModelRejectionError(innerError, activeAdvisorModel)
+          (isAdvisorModelRejectionError(innerError, activeAdvisorModel) ||
+            isAdvisorRejection400Error(innerError))
         ) {
           advisorDisabledForTurn = true
           logForDebugging(

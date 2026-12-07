@@ -31,6 +31,7 @@ import {
   rewriteResumedSubagentShutdownToolResults,
 } from '../messages.js'
 import { isPrecompactSkipDisabled } from '../residualFinalEnvGates.js'
+import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import {
   getAgentTranscriptPath,
   getProjectDir,
@@ -92,6 +93,7 @@ import {
   extractFirstPrompt,
   findLatestMessage,
   hasMissingEarlierMessages as hasMissingEarlierMessagesInChain,
+  isDurableStopTranscriptEntry,
   isExitSlashCommandEntry,
   isLegacyProgressEntry,
   isLiteLog,
@@ -103,6 +105,55 @@ import {
   resolveTerminalConversationalAncestors,
   slimToolUseResultForResume,
 } from './transcriptChain.js'
+
+/**
+ * Official 2.1.335 (#42): Rewind cut metadata returned by `loadTranscriptFile()`
+ * and threaded into headless streaming so `rewind_conversation` returns
+ * `cut_already_made` instead of resurrecting already-cut retried/edited messages.
+ */
+export type LoadedRewindCut = ReturnType<
+  CheckpointReachTracker['rewindCutOfLoad']
+>
+
+const loadedRewindCutSlot = new HostSlot<{
+  byKey: Map<string, LoadedRewindCut>
+  latest: LoadedRewindCut
+}>(() => ({
+  byKey: new Map(),
+  latest: undefined,
+}))
+
+function recordLoadedRewindCut(
+  filePath: string,
+  fileSessionId: UUID | null,
+  rewindCut: LoadedRewindCut,
+): void {
+  const slot = loadedRewindCutSlot.of(getBootstrapSessionHost())
+  if (slot.byKey.size > 64) {
+    slot.byKey.clear()
+  }
+  slot.byKey.set(filePath, rewindCut)
+  if (fileSessionId) {
+    slot.byKey.set(fileSessionId, rewindCut)
+  }
+  slot.latest = rewindCut
+}
+
+export function getLoadedRewindCut(sessionIdOrPath?: string): LoadedRewindCut {
+  const slot = loadedRewindCutSlot.peek(getBootstrapSessionHost())
+  if (!slot) return undefined
+  if (sessionIdOrPath !== undefined && slot.byKey.has(sessionIdOrPath)) {
+    return slot.byKey.get(sessionIdOrPath)
+  }
+  return slot.latest
+}
+
+export function clearLoadedRewindCutForTests(): void {
+  const slot = loadedRewindCutSlot.peek(getBootstrapSessionHost())
+  if (!slot) return
+  slot.byKey.clear()
+  slot.latest = undefined
+}
 
 /**
  * Loads a transcript from a JSON or JSONL file and converts it to LogOption format
@@ -2299,7 +2350,9 @@ export async function loadTranscriptFile(
       }
       seen.add(current.uuid)
       if (
-        (current.type === 'user' || current.type === 'assistant') &&
+        (current.type === 'user' ||
+          current.type === 'assistant' ||
+          isDurableStopTranscriptEntry(current)) &&
         !isExitSlashCommandEntry(
           current as unknown as {
             type?: string
@@ -2319,7 +2372,12 @@ export async function loadTranscriptFile(
     // `hasUserAssistantChild` and pass it into `Jnn` (no invented GB gate).
     const hasUserAssistantChild = new Set<UUID>()
     for (const msg of messages.values()) {
-      if (msg.parentUuid && (msg.type === 'user' || msg.type === 'assistant')) {
+      if (
+        msg.parentUuid &&
+        (msg.type === 'user' ||
+          msg.type === 'assistant' ||
+          isDurableStopTranscriptEntry(msg))
+      ) {
         hasUserAssistantChild.add(msg.parentUuid)
       }
     }
@@ -2339,6 +2397,7 @@ export async function loadTranscriptFile(
   // 2.1.309 #1139: Fall back to `<dir>/<sessionId>/custom-title.json` sidecar
   // when custom-title is absent from the JSONL transcript.
   const fileSessionId = validateUuid(basename(filePath, '.jsonl'))
+  recordLoadedRewindCut(filePath, fileSessionId, rewindCut)
   if (fileSessionId && !customTitles.has(fileSessionId)) {
     const sidecarTitle = await readCustomTitleSidecar(filePath, fileSessionId)
     if (sidecarTitle) {

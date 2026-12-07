@@ -262,7 +262,7 @@ export function SearchBox({
   width,
   cursorOffset,
   borderless = false,
-  isSearchLineUnpadded = false,
+  isSearchLineUnpadded: _isSearchLineUnpadded = false,
   autoFocus,
   onKeyDown,
   onPaste,
@@ -302,7 +302,7 @@ export function SearchBox({
   );
   // Gold 2.1.337 `BT`: single-line borderless field (no 3-row rounded box).
   const borderCols = 0;
-  const borderRows = showAccent && !isSearchLineUnpadded ? 0 : 0;
+  const borderRows = 0;
   const displayPrefix = isScreenReader && prefix === '⌕' ? (displayQuery ? 'Search:' : null) : prefix;
   const prefixAndQuery = displayPrefix === null ? displayQuery : `${displayPrefix} ${displayQuery}`;
   const prefixOffset = displayPrefix === null ? 0 : displayPrefix.length + 1;

@@ -136,6 +136,10 @@ async function lsTree(
   ref: string,
   paths: string[],
 ): Promise<Map<string, TreeEntry> | null> {
+  // Note: `gitArgs()` already prepends `--literal-pathspecs` (matching official
+  // `chunk-1hq1b94f.js` `H(e)`), so glob chars like `[id]` and `*` are treated
+  // literally without `:(literal)` prefixing (which under `--literal-pathspecs`
+  // would match literal filenames starting with `:(literal)`).
   const { stdout, code } = await execFileNoThrowWithCwd(
     gitExe(),
     gitArgs(['ls-tree', '-r', '-l', '-z', '--full-tree', ref, '--', ...paths]),

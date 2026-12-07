@@ -76,6 +76,33 @@ import {
   waitForHeldOAuthRefresh as waitForAuthHeldOAuthRefresh,
 } from './auth.js'
 
+const shutdownCleanupBudgetSlot = new HostSlot<{ extraBudgetMs: number }>(
+  () => ({ extraBudgetMs: 0 }),
+)
+
+/**
+ * Official 2.1.335 (#18): grant `runCleanupFunctions()` enough headroom for
+ * `InterruptedResultWait.waitForShutdownDrain()` + `flushSessionStorage()`
+ * (2000ms result wait + 1000ms transcript flush) without being prematurely
+ * truncated by the default 2000ms `CLEANUP_DRAIN_TIMEOUT_MS`.
+ */
+export function extendShutdownCleanupBudget(budgetMs: number): void {
+  const slot = shutdownCleanupBudgetSlot.of(getBootstrapSessionHost())
+  slot.extraBudgetMs = Math.max(slot.extraBudgetMs, budgetMs)
+}
+
+export function getEffectiveCleanupDrainTimeoutMs(): number {
+  const extra =
+    shutdownCleanupBudgetSlot.peek(getBootstrapSessionHost())?.extraBudgetMs ??
+    0
+  return Math.max(CLEANUP_DRAIN_TIMEOUT_MS, extra)
+}
+
+export function resetShutdownCleanupBudgetForTests(): void {
+  const slot = shutdownCleanupBudgetSlot.peek(getBootstrapSessionHost())
+  if (slot) slot.extraBudgetMs = 0
+}
+
 /** densable `tlr` — G0 USASCII + SI. */
 const G0_USASCII = '\x1b(B\x0f'
 /** densable `$7t` — disable DEC 2031 theme reports (`CSI ? 2031 l`). */
@@ -1689,6 +1716,7 @@ export async function gracefulShutdown(
     // best-effort — do not block shutdown on PR-link flush failures
   }
   let cleanupTimeoutId: ReturnType<typeof setTimeout> | undefined
+  const cleanupBudgetMs = getEffectiveCleanupDrainTimeoutMs()
   try {
     const cleanupPromise = (async () => {
       try {
@@ -1696,25 +1724,16 @@ export async function gracefulShutdown(
       } catch {
         // Silently ignore cleanup errors
       }
-      // Official 2.1.337 (#342): await Windows process-tree termination before
-      // process.exit so child commands do not outlive Claude Code under heavy load.
-      try {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        const { killAllActiveShellProcessTreesAsync } =
-          require('./ShellCommand.js') as typeof import('./ShellCommand.js')
-        await killAllActiveShellProcessTreesAsync(1500)
-      } catch {
-        // Best-effort process-tree cleanup
-      }
     })()
 
-    // densable: race mEe() against tde=2000 (CLEANUP_DRAIN_TIMEOUT_MS)
+    // densable: race mEe() against CLEANUP_DRAIN_TIMEOUT_MS (or extended drain
+    // budget when #18 InterruptedResultWait holds for tool_result + transcript flush).
     await Promise.race([
       cleanupPromise,
       new Promise((_, reject) => {
         cleanupTimeoutId = setTimeout(
           rej => rej(new CleanupTimeoutError()),
-          CLEANUP_DRAIN_TIMEOUT_MS,
+          cleanupBudgetMs,
           reject,
         )
       }),
@@ -1723,6 +1742,20 @@ export async function gracefulShutdown(
   } catch {
     // Silently handle timeout and other errors
     clearTimeout(cleanupTimeoutId)
+  } finally {
+    resetShutdownCleanupBudgetForTests()
+  }
+
+  // Official 2.1.337 (#342): await Windows process-tree termination in its own
+  // bounded step AFTER cleanup/transcript flush so it never starves
+  // `waitForShutdownDrain` + `flushSessionStorage`.
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { killAllActiveShellProcessTreesAsync } =
+      require('./ShellCommand.js') as typeof import('./ShellCommand.js')
+    await killAllActiveShellProcessTreesAsync(1500)
+  } catch {
+    // Best-effort process-tree cleanup
   }
 
   // 2.1.300 #765 (SEA mqt/F6a/gqt, 2.1.328 wZt/Mbl/TZt): If background work is

@@ -8,8 +8,12 @@ import type { QuerySource } from '../constants/querySource.js'
 import { getUserContext } from '../context.js'
 import { getPromptTooLongTokenGap } from '../services/api/errors.js'
 import {
+  type AutoCompactFailureSummary,
   type AutoCompactTrackingState,
+  buildThrashStopError as buildCanonicalThrashStopError,
   checkRapidRefillBreaker,
+  findLargestRequestPart as findCanonicalLargestRequestPart,
+  formatAutoCompactGaveUpMessage as formatCanonicalAutoCompactGaveUpMessage,
   isAutoCompactEnabled,
   isPrecomputeCompactionEnabled,
 } from '../services/compact/autoCompact.js'
@@ -17,7 +21,6 @@ import {
   AUTOCOMPACT_GAVE_UP_PREFIX,
   AUTOCOMPACT_MEDIA_TOO_LARGE_HINT,
   AUTOCOMPACT_THRASHING_INSTRUCTIONS_ERROR,
-  AUTOCOMPACT_THRASHING_MESSAGE,
   AUTOCOMPACT_TRY_MANUAL_HINT,
   THRASH_LARGEST_PART_DIVISOR,
 } from '../services/compact/autoCompactConstants.js'
@@ -95,87 +98,13 @@ export {
   THRASH_LARGEST_PART_DIVISOR,
 }
 
-function estimateStringTokens(text: string): number {
-  return Math.ceil(text.length / 4)
-}
-
 export function findLargestRequestPart(request: {
   messages: readonly Message[]
   systemPrompt?: SystemPrompt
   userContext?: Record<string, string>
   tools?: readonly { name?: string; description?: unknown }[]
 }): [string, number] | undefined {
-  const buckets = new Map<string, number>()
-  const add = (key: string, tokens: number) => {
-    if (tokens > 0) {
-      buckets.set(key, (buckets.get(key) ?? 0) + tokens)
-    }
-  }
-  if (request.systemPrompt) {
-    const sysText = Array.isArray(request.systemPrompt)
-      ? request.systemPrompt
-          .map(s => (typeof s === 'string' ? s : JSON.stringify(s)))
-          .join('\n')
-      : String(request.systemPrompt)
-    add('system_prompt', estimateStringTokens(sysText))
-  }
-  if (request.userContext) {
-    for (const [k, v] of Object.entries(request.userContext)) {
-      if (typeof v !== 'string') continue
-      if (k === 'claudeMd' || k.toLowerCase().includes('instruction')) {
-        add('attachment_instructions', estimateStringTokens(v))
-      } else {
-        add(`attachment_${k}`, estimateStringTokens(v))
-      }
-    }
-  }
-  if (request.tools) {
-    let toolChars = 0
-    for (const t of request.tools) {
-      toolChars +=
-        (t.name?.length ?? 0) +
-        (typeof t.description === 'string' ? t.description.length : 0)
-    }
-    add('tools', Math.ceil(toolChars / 4))
-  }
-  for (const msg of request.messages) {
-    if (msg.type === 'attachment') {
-      const attType = (msg.attachment as { type?: string }).type ?? 'unknown'
-      const key =
-        attType === 'nested_memory' ||
-        attType === 'claude_md' ||
-        attType === 'instructions'
-          ? 'attachment_instructions'
-          : `attachment_${attType}`
-      add(key, estimateStringTokens(JSON.stringify(msg.attachment)))
-    } else if (msg.type === 'assistant') {
-      add(
-        'assistant',
-        estimateStringTokens(JSON.stringify(msg.message?.content ?? '')),
-      )
-    } else if (msg.type === 'user') {
-      const content = msg.message?.content
-      if (msg.isCompactSummary) {
-        add('summary', estimateStringTokens(JSON.stringify(content ?? '')))
-      } else if (
-        Array.isArray(content) &&
-        content.some(
-          b => b && typeof b === 'object' && b.type === 'tool_result',
-        )
-      ) {
-        add('tool_result', estimateStringTokens(JSON.stringify(content)))
-      } else {
-        add('prompt', estimateStringTokens(JSON.stringify(content ?? '')))
-      }
-    }
-  }
-  let best: [string, number] | undefined
-  for (const entry of buckets.entries()) {
-    if (!best || entry[1] > best[1]) {
-      best = entry
-    }
-  }
-  return best
+  return findCanonicalLargestRequestPart(request)
 }
 
 export function buildThrashStopError(params: {
@@ -186,27 +115,21 @@ export function buildThrashStopError(params: {
   contextWindow: number
   afterShrinkingFallback?: boolean
 }): { content: string; largestPart?: string } {
-  const largest = findLargestRequestPart(params)
-  if (!largest) {
-    return { content: AUTOCOMPACT_THRASHING_MESSAGE }
-  }
-  const [largestPart, largestTokens] = largest
-  if (
-    params.afterShrinkingFallback ||
-    largestTokens < params.contextWindow / THRASH_LARGEST_PART_DIVISOR
-  ) {
-    return { content: AUTOCOMPACT_THRASHING_MESSAGE }
-  }
-  logEvent('tengu_thrash_stop_largest_part', {
-    largest_part:
-      largestPart as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+  const result = buildCanonicalThrashStopError({
+    contextWindow: params.contextWindow,
+    afterShrinkingFallback: params.afterShrinkingFallback,
+    request: {
+      messages: params.messages,
+      systemPrompt: params.systemPrompt,
+      userContext: params.userContext,
+      tools: params.tools,
+    },
   })
   return {
-    content:
-      largestPart === 'attachment_instructions'
-        ? AUTOCOMPACT_THRASHING_INSTRUCTIONS_ERROR
-        : AUTOCOMPACT_THRASHING_MESSAGE,
-    largestPart,
+    content: result.content,
+    ...(result.largestPart !== undefined && {
+      largestPart: result.largestPart,
+    }),
   }
 }
 
@@ -223,46 +146,22 @@ export const AUTO_COMPACT_MEDIA_TOO_LARGE_HINT =
 export function formatAutoCompactGaveUpMessage(params: {
   consecutiveFailures: number | undefined
   uncountedStopReached?: boolean
-  compactFailure?: { reason?: string; detail?: string }
+  compactFailure?: AutoCompactFailureSummary
   querySource: QuerySource
   agentId?: string
   isInterrupted?: boolean
   isNonInteractive?: boolean
 }): string | undefined {
-  const {
-    consecutiveFailures,
-    uncountedStopReached,
-    compactFailure,
-    querySource,
-    agentId,
-    isInterrupted,
-    isNonInteractive,
-  } = params
-  if (
-    (consecutiveFailures !== 3 && !uncountedStopReached) ||
-    isInterrupted ||
-    isNonInteractive ||
-    querySourceFamilyOf(querySource) !== 'main' ||
-    agentId !== undefined
-  ) {
-    return undefined
-  }
-  switch (compactFailure?.reason) {
-    case 'aborted':
-      return undefined
-    case 'exhausted':
-    case 'too_few_groups':
-      return `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${AUTO_COMPACT_TRY_COMPACT_HINT}`
-    case 'media_unstrippable':
-      return `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${AUTO_COMPACT_MEDIA_TOO_LARGE_HINT}`
-    case undefined:
-    case 'error':
-      return compactFailure?.detail
-        ? `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${compactFailure.detail}`
-        : `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${AUTO_COMPACT_TRY_COMPACT_HINT}`
-    default:
-      return `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${AUTO_COMPACT_TRY_COMPACT_HINT}`
-  }
+  return formatCanonicalAutoCompactGaveUpMessage({
+    consecutiveFailures: params.consecutiveFailures,
+    uncountedStopReached: params.uncountedStopReached,
+    compactFailure: params.compactFailure,
+    isInterrupted: params.isInterrupted,
+    isNonInteractive: params.isNonInteractive,
+    isMainThread:
+      querySourceFamilyOf(params.querySource) === 'main' &&
+      params.agentId === undefined,
+  })
 }
 
 /**
@@ -563,12 +462,8 @@ export async function* runProactiveCompactionPhase(deps: {
     uncountedStopReached,
     consecutiveRapidRefills,
     rapidRefillBreakerTripped,
+    compactFailure,
   } = autocompactOutcome
-  const compactFailure = (
-    autocompactOutcome as {
-      compactFailure?: { reason?: string; detail?: string }
-    }
-  ).compactFailure
   queryCheckpoint('query_autocompact_end')
 
   if (

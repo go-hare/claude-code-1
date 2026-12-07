@@ -5,12 +5,18 @@
  * brief/focus transcript surface. Session state is mirrored in module-level
  * EYc (setSessionBriefTranscript) so prompts/settings can read without AppState.
  */
+import { getIsNonInteractiveSession } from '../bootstrap/state/launchOptions.js'
+import {
+  getFlagSettingsInline,
+  setFlagSettingsInline,
+} from '../bootstrap/state/settingsAndExtensions.js'
 import { getGlobalConfig, saveGlobalConfig } from './config.js'
 import { getBootstrapSession, RootSessionSlot } from './sessionRoot.js'
 import {
   getInitialSettings,
   getSettingsForSource,
 } from './settings/settings.js'
+import { resetSettingsCache } from './settings/settingsCache.js'
 
 /** densable sog — tip id suffixes cleared on focus toggle (325: ["", ":L", ":L:R"]). */
 const FOCUS_MODE_TIP_SUFFIXES = ['', ':L', ':L:R'] as const
@@ -71,24 +77,71 @@ export function getSessionBriefTranscript(): boolean | undefined {
 }
 
 /**
+ * Official 2.1.335 (#53, `chunk-xcs73qwa.js` `H6n`):
+ * Apply session/restored viewMode (`'focus' | 'default' | null`) into inline
+ * `flagSettings` and mirror into `sessionBriefTranscript`, refreshing cached
+ * settings so both interactive and non-interactive readers observe it immediately.
+ */
+export function applySessionViewMode(mode: 'focus' | 'default' | null): void {
+  const inline = getFlagSettingsInline()
+  const current =
+    inline?.viewMode === 'focus' || inline?.viewMode === 'default'
+      ? inline.viewMode
+      : null
+  if (current !== mode) {
+    const rest = { ...(inline ?? {}) }
+    if (mode === null) {
+      delete rest.viewMode
+      setFlagSettingsInline(Object.keys(rest).length > 0 ? rest : null)
+    } else {
+      setFlagSettingsInline({ ...rest, viewMode: mode })
+    }
+    resetSettingsCache()
+  }
+  focusViewSessionSlot.of(getBootstrapSession()).sessionBriefTranscript =
+    mode === 'focus' ? true : mode === 'default' ? false : undefined
+}
+
+/**
  * densable focus system-prompt gate:
  * - Non-interactive: only when flag/settings viewMode === "focus"
- * - Interactive: viewMode wins when set; else session briefTranscript (J7t)
+ * - Interactive: flagSettings.viewMode / settings.viewMode wins when set;
+ *   else session briefTranscript (J7t)
  */
 export function resolveFocusViewActiveFromSession(opts: {
   nonInteractive: boolean
 }): boolean {
+  const inlineViewMode = getFlagSettingsInline()?.viewMode
+  const parsedInline =
+    inlineViewMode === 'focus' || inlineViewMode === 'default'
+      ? inlineViewMode
+      : undefined
   if (opts.nonInteractive) {
     const flag =
+      parsedInline ??
       getSettingsForSource('flagSettings')?.viewMode ??
       getInitialSettings().viewMode
     return flag === 'focus'
   }
   const settings = getInitialSettings()
   return isFocusViewActive(
-    settings.viewMode,
+    parsedInline ?? settings.viewMode,
     getSessionBriefTranscript() ?? settings.briefTranscript,
   )
+}
+
+/** Official 2.1.335 (`AKt`): whether focus view is currently enabled. */
+export function isFocusViewEnabled(
+  nonInteractive = getIsNonInteractiveSession(),
+): boolean {
+  return resolveFocusViewActiveFromSession({ nonInteractive })
+}
+
+/** Official 2.1.335 (`Jot`): effective session view mode (`'focus' | 'default'`). */
+export function getEffectiveViewMode(
+  nonInteractive = getIsNonInteractiveSession(),
+): 'focus' | 'default' {
+  return isFocusViewEnabled(nonInteractive) ? 'focus' : 'default'
 }
 
 /**

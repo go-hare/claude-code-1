@@ -74,7 +74,10 @@ import {
   getBootstrapSession,
   RootSessionSlot,
 } from '../../utils/sessionHost.js'
-import { markShortGitStatusBudgetForNextContext } from '../../context.js'
+import {
+  clearUserContextReadAhead,
+  markShortGitStatusBudgetForNextContext,
+} from '../../context.js'
 import { clearSessionCaches } from './caches.js'
 
 const clearSessionStartSlot = new RootSessionSlot<{
@@ -413,6 +416,8 @@ export async function clearConversation({
   // Official 2.1.336 #142: use the 300ms short wait budget for the first
   // `getSystemContext()` after `/clear` so slow `git status` doesn't stall.
   markShortGitStatusBudgetForNextContext()
+  // Official 2.1.336 #198 (`Cld`): clear read-ahead & consumption state on `/clear` / cwd reset.
+  clearUserContextReadAhead()
   // Official 2.1.328 (`chunk@313694282.js @8309`): end ONLY main-thread Code
   // Mode conversation state on /clear so surviving background subagents keep
   // their VM sessions and evals intact.

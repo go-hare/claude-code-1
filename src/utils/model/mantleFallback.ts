@@ -4,8 +4,10 @@
  * when the newest default Opus model is not enabled on the user's account/org.
  */
 
+import type { BedrockMantleClientOptions } from '@anthropic-ai/bedrock-sdk'
 import { logForDebugging } from '../debug.js'
-import { isEnvTruthy } from '../envUtils.js'
+import { getAWSRegion, isEnvTruthy } from '../envUtils.js'
+import { apiKeyFromAuthorizationHeader } from '../residualFinalEnvGates.js'
 import { getSettings_DEPRECATED } from '../settings/settings.js'
 import { getAPIProvider } from './providers.js'
 
@@ -123,13 +125,150 @@ export function classifyMantleProbeError(err: unknown): MantleProbeStatus {
   return 'unknown'
 }
 
+export type DefaultMantleProbeOptions = {
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+  signal?: AbortSignal
+  fetch?: typeof globalThis.fetch
+}
+
+const DEFAULT_MANTLE_PROBE_TIMEOUT_MS = 8000
+
+function parseCustomProbeHeaders(
+  raw: string | undefined,
+): Record<string, string> {
+  const headers: Record<string, string> = {}
+  if (!raw) return headers
+  for (const line of raw.split(/\r?\n/)) {
+    const colonIdx = line.indexOf(':')
+    if (colonIdx <= 0) continue
+    const key = line.slice(0, colonIdx).trim()
+    const value = line.slice(colonIdx + 1).trim()
+    if (key) headers[key] = value
+  }
+  return headers
+}
+
+function peelAuthorizationHeader(headers: Record<string, string>): {
+  authorization?: string
+  rest: Record<string, string>
+} {
+  let authorization: string | undefined
+  const rest: Record<string, string> = {}
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'authorization') {
+      authorization = v
+    } else {
+      rest[k] = v
+    }
+  }
+  return { authorization, rest }
+}
+
+/**
+ * Official 2.1.337 (#364 `C`/`R` in `chunk-dmbbd5b1.js@13675`):
+ * Performs a real 1-token Messages API probe against Amazon Bedrock (Mantle)
+ * using the configured Mantle base URL, region, proxy fetch options, and
+ * bearer / SigV4 / skipAuth credentials, classifying errors with
+ * `classifyMantleProbeError`.
+ */
+export async function defaultMantleProbeModel(
+  mantleId: string,
+  opts: DefaultMantleProbeOptions = {},
+): Promise<MantleProbeStatus> {
+  if (opts.signal?.aborted) {
+    return 'unknown'
+  }
+  const env = opts.env ?? process.env
+  const region = getAWSRegion(env)
+  const baseURL = env.ANTHROPIC_BEDROCK_MANTLE_BASE_URL?.trim() || undefined
+  const targetUrl = baseURL || `https://bedrock-mantle.${region}.api.aws`
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_MANTLE_PROBE_TIMEOUT_MS
+
+  try {
+    const [{ AnthropicBedrockMantle }, { getProxyFetchOptions }] =
+      await Promise.all([
+        import('@anthropic-ai/bedrock-sdk'),
+        import('../proxy.js'),
+      ])
+
+    const customHeaders = parseCustomProbeHeaders(env.ANTHROPIC_CUSTOM_HEADERS)
+    const { authorization: customAuth, rest: nonAuthHeaders } =
+      peelAuthorizationHeader(customHeaders)
+    const bearerToken = env.AWS_BEARER_TOKEN_BEDROCK?.trim()
+    const skipMantleAuth = isEnvTruthy(env.CLAUDE_CODE_SKIP_MANTLE_AUTH)
+
+    const clientOpts: BedrockMantleClientOptions = {
+      awsRegion: region,
+      ...(baseURL ? { baseURL } : {}),
+      maxRetries: 0,
+      timeout: timeoutMs,
+      fetchOptions: getProxyFetchOptions({ url: targetUrl }),
+      ...(opts.fetch ? { fetch: opts.fetch } : {}),
+    }
+
+    if (bearerToken) {
+      clientOpts.apiKey = bearerToken
+      clientOpts.defaultHeaders = {
+        ...nonAuthHeaders,
+        Authorization: `Bearer ${bearerToken}`,
+      }
+    } else if (skipMantleAuth) {
+      if (customAuth) {
+        clientOpts.apiKey =
+          apiKeyFromAuthorizationHeader(customAuth) ?? customAuth
+        clientOpts.defaultHeaders = {
+          ...nonAuthHeaders,
+          Authorization: customAuth,
+        }
+      } else {
+        clientOpts.skipAuth = true
+        clientOpts.defaultHeaders = { ...nonAuthHeaders }
+      }
+    } else {
+      const { refreshAndGetAwsCredentials } = await import(
+        '../auth/cloudCredentials.js'
+      )
+      const awsCreds = await refreshAndGetAwsCredentials()
+      if (awsCreds) {
+        clientOpts.awsAccessKey = awsCreds.accessKeyId
+        clientOpts.awsSecretAccessKey = awsCreds.secretAccessKey
+        clientOpts.awsSessionToken = awsCreds.sessionToken
+      }
+      clientOpts.defaultHeaders = { ...nonAuthHeaders }
+    }
+
+    const client = new AnthropicBedrockMantle(clientOpts)
+    await client.messages.create(
+      {
+        model: mantleId,
+        max_tokens: 1,
+        messages: [{ role: 'user', content: '.' }],
+      },
+      opts.signal ? { signal: opts.signal } : undefined,
+    )
+    return 'accessible'
+  } catch (err) {
+    if (opts.signal?.aborted) {
+      return 'unknown'
+    }
+    const status = classifyMantleProbeError(err)
+    if (status === 'outdated') {
+      logForDebugging(
+        `[mantle-probe] ${mantleId}: needs a newer Claude Code; keeping it so the first request shows the update message`,
+      )
+    }
+    return status
+  }
+}
+
 export type CheckMantleDefaultOptions = {
   defaultCandidate?: MantleOpusCandidate
   fallbackCandidates?: readonly MantleOpusCandidate[]
   availableModels?: readonly string[]
   adminConfiguredModel?: string
   cacheScopeKey?: string
-  probeModel: (mantleId: string) => Promise<MantleProbeStatus>
+  probeModel?: (mantleId: string) => Promise<MantleProbeStatus>
 }
 
 /**
@@ -139,7 +278,7 @@ export type CheckMantleDefaultOptions = {
  * fallback or an exhausted verdict.
  */
 export async function checkMantleDefaultAvailability(
-  opts: CheckMantleDefaultOptions,
+  opts: CheckMantleDefaultOptions = {},
 ): Promise<MantleFallbackResult[]> {
   const candidates =
     opts.fallbackCandidates && opts.fallbackCandidates.length > 0
@@ -148,13 +287,14 @@ export async function checkMantleDefaultAvailability(
   const defaultCand = opts.defaultCandidate ?? candidates[0]
   if (!defaultCand) return []
 
+  const probeModel = opts.probeModel ?? defaultMantleProbeModel
   const cacheScope = opts.cacheScopeKey ?? 'default'
   const probeCached = async (mantleId: string): Promise<MantleProbeStatus> => {
     if (isMantleModelRememberedAccessible(cacheScope, mantleId)) {
       logForDebugging(`[mantle-probe] ${mantleId}: accessible (remembered)`)
       return 'accessible'
     }
-    const verdict = await opts.probeModel(mantleId)
+    const verdict = await probeModel(mantleId)
     if (verdict === 'accessible') {
       rememberAccessibleMantleModel(cacheScope, mantleId)
     }
@@ -248,6 +388,9 @@ export type Apply3PDefaultFallbacksOptions = {
   provider?: string
   env?: NodeJS.ProcessEnv
   availableModels?: readonly string[]
+  timeoutMs?: number
+  signal?: AbortSignal
+  fetch?: typeof globalThis.fetch
   probeModel?: (mantleId: string) => Promise<MantleProbeStatus>
   applyEnvOverride?: (envVar: string, value: string) => void
 }
@@ -283,16 +426,23 @@ export async function apply3PDefaultFallbacks(
   if (env.ANTHROPIC_DEFAULT_OPUS_MODEL?.trim()) {
     return { lines: [] }
   }
-  if (!opts.probeModel) {
-    return { lines: [] }
-  }
+
+  const probeModel =
+    opts.probeModel ??
+    (mantleId =>
+      defaultMantleProbeModel(mantleId, {
+        env,
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+        fetch: opts.fetch,
+      }))
 
   const availableModels =
     opts.availableModels ?? getSettings_DEPRECATED()?.availableModels
   const results = await checkMantleDefaultAvailability({
     availableModels,
-    probeModel: opts.probeModel,
-    cacheScopeKey: `mantle:${env.ANTHROPIC_BEDROCK_MANTLE_BASE_URL ?? 'default'}:${env.AWS_REGION ?? 'default'}`,
+    probeModel,
+    cacheScopeKey: `mantle:${env.ANTHROPIC_BEDROCK_MANTLE_BASE_URL ?? 'default'}:${getAWSRegion(env)}`,
   })
 
   const lines: string[] = []

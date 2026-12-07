@@ -4,8 +4,10 @@ import chalk from 'chalk';
 import { Marked, marked, type Token, type Tokens } from 'marked';
 import React, { useMemo, useRef, type ReactNode } from 'react';
 import { LRUCache } from 'lru-cache';
+import { getIsRemoteMode } from '../bootstrap/state.js';
 import { useSettings } from '../hooks/useSettings.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
+import { useAppStateMaybeOutsideOfProvider } from '../state/AppState.js';
 import { Ansi, Box, NoSelect, Text, useTheme, type Theme } from '@anthropic/ink';
 import {
   type CliHighlight,
@@ -182,10 +184,21 @@ export function guardTildeBeforeInlineCode(source: string): string {
   );
 }
 
-// Official 2.1.335 (#3) / 2.1.337 (#383): clickable repo file path matcher for
-// `marksPaths` conditional underlining (outside OSC 8 / CSI sequences).
-const CLICKABLE_PATH_RE =
-  /(^|[\s([{"'])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::(\d+)(?:-\d+)?)?)/g;
+// Official 2.1.335 (#3) / 2.1.337 (#383): ANSI-escape-aware clickable repo file
+// path matcher for `marksPaths` conditional underlining. Skips ONLY segments
+// already inside an OSC 8 hyperlink while still matching paths wrapped in SGR
+// color escapes (e.g. inline code `\x1b[34msrc/screens/REPL.tsx:467\x1b[39m`).
+const CLICKABLE_PATH_TOKEN_RE = /(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::(\d+)(?:-\d+)?)?/g;
+const CLICKABLE_PATH_BOUNDARY_RE = /^[\s([{"']$/;
+// Matches OSC 8 hyperlink open/close (group 1 = URL; empty URL closes link) or
+// any other ANSI CSI / OSC escape sequence so SGR codes never break boundaries.
+const ANSI_OR_OSC8_RE =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI/OSC escape tokenizer
+  /\x1b\]8;[^;]*;([^\x07\x1b]*)(?:\x07|\x1b\\)|\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/g;
+
+function isClickablePathBoundary(ch: string): boolean {
+  return ch === '' || CLICKABLE_PATH_BOUNDARY_RE.test(ch);
+}
 
 function isReadableRepoPath(relPath: string, rootDir: string): boolean {
   const abs = resolve(rootDir, relPath);
@@ -200,20 +213,61 @@ function isReadableRepoPath(relPath: string, rootDir: string): boolean {
 
 export function applyClickablePathLinks(ansiText: string, cwd?: string, opts?: { checkExists?: boolean }): string {
   if (!ansiText.includes('/')) return ansiText;
-  // Avoid touching text already inside an OSC 8 hyperlink
-  if (ansiText.includes(OSC8_START)) return ansiText;
   const rootDir = cwd ?? getClickToViewRoot();
   const shouldVerifyReadable = opts?.checkExists ?? (cwd === undefined || existsSync(rootDir));
-  return ansiText.replace(CLICKABLE_PATH_RE, (full, prefix: string, matched: string, lineStr: string | undefined) => {
-    const colonIdx = matched.indexOf(':');
-    const relPath = colonIdx >= 0 ? matched.slice(0, colonIdx) : matched;
-    if (shouldVerifyReadable && !isReadableRepoPath(relPath, rootDir)) {
-      return full;
+
+  let out = '';
+  let lastIndex = 0;
+  let inOsc8 = false;
+  let prevVisibleChar = '';
+
+  const linkPlainSegment = (segment: string): string => {
+    if (segment.length === 0) return '';
+    if (inOsc8 || !segment.includes('/')) {
+      prevVisibleChar = segment[segment.length - 1] ?? prevVisibleChar;
+      return segment;
     }
-    const line = lineStr ? Number(lineStr) : undefined;
-    const url = formatClickableFileUrl(relPath, line, rootDir);
-    return `${prefix}${OSC8_START}${url}${OSC8_END}\x1b[4m${matched}\x1b[24m${OSC8_START}${OSC8_END}`;
-  });
+    const boundaryBeforeSegment = prevVisibleChar;
+    const replaced = segment.replace(
+      CLICKABLE_PATH_TOKEN_RE,
+      (matched: string, lineStr: string | undefined, offset: number) => {
+        const beforeChar = offset === 0 ? boundaryBeforeSegment : (segment[offset - 1] ?? '');
+        if (!isClickablePathBoundary(beforeChar)) {
+          return matched;
+        }
+        const colonIdx = matched.indexOf(':');
+        const relPath = colonIdx >= 0 ? matched.slice(0, colonIdx) : matched;
+        if (shouldVerifyReadable && !isReadableRepoPath(relPath, rootDir)) {
+          return matched;
+        }
+        const line = lineStr ? Number(lineStr) : undefined;
+        const url = formatClickableFileUrl(relPath, line, rootDir);
+        return `${OSC8_START}${url}${OSC8_END}\x1b[4m${matched}\x1b[24m${OSC8_START}${OSC8_END}`;
+      },
+    );
+    prevVisibleChar = segment[segment.length - 1] ?? prevVisibleChar;
+    return replaced;
+  };
+
+  ANSI_OR_OSC8_RE.lastIndex = 0;
+  let match: RegExpExecArray | null = ANSI_OR_OSC8_RE.exec(ansiText);
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      out += linkPlainSegment(ansiText.slice(lastIndex, match.index));
+    }
+    const seq = match[0];
+    const osc8Url = match[1];
+    if (osc8Url !== undefined) {
+      inOsc8 = osc8Url.length > 0;
+    }
+    out += seq;
+    lastIndex = match.index + seq.length;
+    match = ANSI_OR_OSC8_RE.exec(ansiText);
+  }
+  if (lastIndex < ansiText.length) {
+    out += linkPlainSegment(ansiText.slice(lastIndex));
+  }
+  return out;
 }
 
 export function wrapHighlightWithCacheAndBudget(
@@ -1016,13 +1070,14 @@ export function StreamingMarkdown({ children, hideTrailingLine = false, marksPat
   // Compiler memoization — same contract as the pre-2.1.207 stablePrefix path.
   'use no memo';
   const { columns } = useTerminalSize();
+  const viewingAgentTaskId = useAppStateMaybeOutsideOfProvider(s => s.viewingAgentTaskId);
   const effectiveMarksPaths =
     marksPaths ??
     canClickToView({
       fullscreen: isFullscreenEnvEnabled(),
       columns,
-      isThinClient: false,
-      isMainFocused: true,
+      isThinClient: getIsRemoteMode(),
+      isMainFocused: !viewingAgentTaskId,
       hasGitRepo: diffSidebarHasGitRepo(),
     });
   configureMarked();

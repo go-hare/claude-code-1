@@ -42,6 +42,8 @@ type ScanMsg = {
   timestamp?: string
   sessionId?: string
   sourceSessionId?: string
+  requestSessionId?: string
+  forkedFrom?: { sessionId?: string } | null
   copiedFromSessionIds?: readonly string[]
   message?: { content?: unknown }
   toolUseResult?: unknown

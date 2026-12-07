@@ -40,6 +40,7 @@ export type AutomationStateMetadata = {
 }
 
 import { isEnvTruthy } from './envUtils.js'
+import { applySessionViewMode, getEffectiveViewMode } from './focusView.js'
 import { NestedChainIdleTracker } from './nestedChainIdle.js'
 import type { PermissionMode } from './permissions/PermissionMode.js'
 import { enqueueSdkEvent } from './sdkEventQueue.js'
@@ -786,16 +787,20 @@ export function parseRestoredViewMode(
 }
 
 export function getSessionViewMode(): SessionViewMode {
-  return getSessionStateHost().viewMode
+  return getEffectiveViewMode()
 }
 
 export function setSessionViewMode(mode: SessionViewMode): void {
   const hostState = getSessionStateHost()
-  if (hostState.viewMode === mode) return
-  hostState.viewMode = mode
+  const prevEffective = getEffectiveViewMode()
+  applySessionViewMode(mode)
+  const nextEffective = getEffectiveViewMode()
+  const changed = hostState.viewMode !== mode || prevEffective !== nextEffective
+  hostState.viewMode = nextEffective
+  if (!changed) return
   for (const listener of [...hostState.viewModeListeners]) {
     try {
-      listener(mode)
+      listener(nextEffective)
     } catch {
       // ignore listener errors
     }
@@ -815,7 +820,8 @@ export function onSessionViewModeChanged(
 /**
  * Official 2.1.335 (#53, `chunk-84g9fb67.js@427106` `oU`):
  * Restores `internal.view_mode` (`'focus' | 'default'`) across cloud/RC wake
- * or restart and syncs subsequent changes via `notifyInternalMetadataChanged`.
+ * or restart into `flagSettings.viewMode` / `focusView` and syncs subsequent
+ * changes via `notifyInternalMetadataChanged`.
  */
 export function restoreAndSyncViewMode(
   restored:
@@ -834,7 +840,8 @@ export function restoreAndSyncViewMode(
   if (lastSynced !== undefined) {
     setSessionViewMode(lastSynced)
   }
-  return onSessionViewModeChanged(nextMode => {
+  return onSessionViewModeChanged(() => {
+    const nextMode = getEffectiveViewMode()
     if (nextMode !== lastSynced) {
       lastSynced = nextMode
       sink.notifyInternalMetadataChanged({ view_mode: nextMode })
@@ -858,6 +865,9 @@ export function resetSessionStateForTests(): void {
   hostState.wipeOwedAfterCompact = false
   hostState.currentState = 'idle'
   hostState.currentAutomationState = null
+  hostState.viewMode = 'default'
+  hostState.viewModeListeners.clear()
+  applySessionViewMode(null)
   hostState.currentMetadata = {}
   hostState.viewMode = 'default'
   hostState.viewModeListeners.clear()
