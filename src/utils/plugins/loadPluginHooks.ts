@@ -67,6 +67,8 @@ type HostPluginHooksState = {
   lastPluginTierSnapshot: string | undefined
   warnedShadowedTierKeys: Set<string>
   pluginHookRegistration: PluginHookRegistration
+  /** #205: Serialized rebuild chain so concurrent /reload-plugins never drop active plugin hooks. */
+  atomicRebuildTail: Promise<void>
 }
 
 const hostPluginHooksSlot = new HostSlot<HostPluginHooksState>(() => ({
@@ -83,6 +85,7 @@ const hostPluginHooksSlot = new HostSlot<HostPluginHooksState>(() => ({
     hookRegistrationRetried: false,
     hookRegistrationArgs: undefined,
   },
+  atomicRebuildTail: Promise.resolve(),
 }))
 
 function hostPluginHooksState(): HostPluginHooksState {
@@ -303,17 +306,9 @@ async function registerPluginHooksOnce(): Promise<void> {
     }
   }
 
-  // Clear-then-register as an atomic pair. Previously the clear lived in
-  // clearPluginHookCache(), which meant any clearAllCaches() call (from
-  // /plugins UI, pluginInstallationHelpers, thinkback, etc.) wiped plugin
-  // hooks from STATE.registeredHooks and left them wiped until someone
-  // happened to call loadPluginHooks() again. SessionStart explicitly awaits
-  // loadPluginHooks() before firing so it always re-registered; Stop has no
-  // such guard, so plugin Stop hooks silently never fired after any plugin
-  // management operation (gh-29767). Doing the clear here makes the swap
-  // atomic — old hooks stay valid until this point, new hooks take over.
-  clearRegisteredPluginHooks()
-  registerHookCallbacks(allPluginHooks)
+  // #205 (2.1.336): Prepare both classic command hooks AND function-hook modules
+  // BEFORE swapping `STATE.registeredHooks`, so a concurrent `/reload-plugins`
+  // or partial error never drops active plugin hooks.
   const seenHookSources = new Set<string>()
   const dedupedBuiltinHookPlugins: FunctionHookPlugin[] = []
   for (const builtinPlugin of listBuiltinFunctionHookPlugins()) {
@@ -350,13 +345,16 @@ async function registerPluginHooksOnce(): Promise<void> {
   seatManagedPlugins(enabled)
   const managedIds = getManagedEnabledPluginIds()
   const tierOrder = resolvePluginHookTierOrder()
-  await loadFunctionHooksModules(
-    orderFunctionHookModules(
-      [...dedupedBuiltinHookPlugins, ...installedHookPlugins],
-      managedIds,
-      tierOrder,
-    ),
+  const orderedFunctionHooks = orderFunctionHookModules(
+    [...dedupedBuiltinHookPlugins, ...installedHookPlugins],
+    managedIds,
+    tierOrder,
   )
+  // Load function-hook modules first; only after modules are ready do we
+  // atomically swap classic plugin hooks in a single synchronous turn.
+  await loadFunctionHooksModules(orderedFunctionHooks)
+  clearRegisteredPluginHooks()
+  registerHookCallbacks(allPluginHooks)
   try {
     await runEngineCreateFold()
   } catch (err) {
@@ -396,7 +394,9 @@ function createLoadPluginHooks(): CachedPluginHooksFn {
     // densable YNo — install $.tool.register HTTP registrar once plugins load.
     ensurePluginToolRegistrarInstalled()
     const reg = state.pluginHookRegistration
-    const flight = registerPluginHooksOnce()
+    const prevRebuild = state.atomicRebuildTail.catch(() => {})
+    const flight = prevRebuild
+      .then(() => registerPluginHooksOnce())
       .then(() => {
         reg.hookRegistrationFailed = false
       })
@@ -409,6 +409,7 @@ function createLoadPluginHooks(): CachedPluginHooksFn {
           reg.hookRegistrationInFlight = undefined
         }
       })
+    state.atomicRebuildTail = flight.catch(() => {})
     reg.hookRegistration = flight
     reg.hookRegistrationInFlight = flight
     state.hooksCache.set(undefined, flight)

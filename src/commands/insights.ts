@@ -12,7 +12,8 @@ import {
   writeFile,
 } from 'fs/promises'
 import { tmpdir } from 'os'
-import { extname, join } from 'path'
+import { extname, join, resolve } from 'path'
+import { pathToFileURL } from 'url'
 import type { Command } from '../commands.js'
 import { queryWithModel } from '../services/api/claude.js'
 import {
@@ -36,6 +37,63 @@ import { jsonParse, jsonStringify } from '../utils/slowOperations.js'
 import { countCharInString } from '../utils/stringUtils.js'
 import { asSystemPrompt } from '../utils/systemPromptType.js'
 import { escapeXmlAttr as escapeHtml } from '../utils/xml.js'
+
+function hasAsciiControlChar(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const cp = text.charCodeAt(i)
+    if (cp <= 0x1f || cp === 0x7f) return true
+  }
+  return false
+}
+
+/**
+ * Official 2.1.335 (#29) `v$(r)`: convert a local filesystem path into a safe
+ * percent-encoded `file://` URL (handles spaces and Windows drive letters,
+ * rejecting control characters, UNC/network paths, and non-empty hostnames).
+ */
+export function pathToSafeFileUrl(filePath: string): string | null {
+  if (!filePath || hasAsciiControlChar(filePath)) {
+    return null
+  }
+  const trimmed = filePath.trim()
+  if (!trimmed) return null
+  // Reject UNC / network / extended device paths
+  if (
+    trimmed.startsWith('\\\\') ||
+    trimmed.startsWith('//') ||
+    trimmed.startsWith('\\\\?\\')
+  ) {
+    return null
+  }
+  try {
+    // Support Windows drive paths cleanly even when evaluated cross-platform
+    if (process.platform !== 'win32' && /^[A-Za-z]:[\\/]/.test(trimmed)) {
+      const drive = trimmed.slice(0, 2)
+      const rest = trimmed.slice(2).replace(/\\/g, '/')
+      const encodedRest = rest
+        .split('/')
+        .map(seg => encodeURIComponent(seg))
+        .join('/')
+      const href = `file:///${drive}${encodedRest.startsWith('/') ? encodedRest : `/${encodedRest}`}`
+      const parsed = new URL(href)
+      if (parsed.hostname !== '' || hasAsciiControlChar(parsed.href)) {
+        return null
+      }
+      return parsed.href
+    }
+    const resolved = resolve(trimmed)
+    if (resolved.startsWith('\\\\') || resolved.startsWith('//')) {
+      return null
+    }
+    const url = pathToFileURL(resolved)
+    if (url.hostname !== '' || hasAsciiControlChar(url.href)) {
+      return null
+    }
+    return url.href
+  } catch {
+    return null
+  }
+}
 
 // Model for facet extraction and summarization (Opus - best quality)
 function getAnalysisModel(): string {
@@ -3018,7 +3076,7 @@ There's nothing to report yet (${scanned.toLocaleString()} ${unit} found).
       ]
     }
 
-    const reportUrl = `file://${htmlPath}`
+    const reportUrl = pathToSafeFileUrl(htmlPath) ?? htmlPath
 
     // Build header with stats
     const sessionLabel =

@@ -10,7 +10,11 @@ import type {
 } from '../../../types/plugin.js'
 import { getCwd } from '../../cwd.js'
 import { logForDebugging } from '../../debug.js'
-import { getClaudeConfigHomeDir, isBareMode } from '../../envUtils.js'
+import {
+  getClaudeConfigHomeDir,
+  isBareMode,
+  isEnvTruthy,
+} from '../../envUtils.js'
 import { errorMessage, isENOENT, isFsInaccessible } from '../../errors.js'
 import { pathExists } from '../../file.js'
 import { isSettingSourceEnabled } from '../../settings/constants.js'
@@ -21,8 +25,13 @@ import {
   getBlockedMarketplaces,
   getStrictKnownMarketplaces,
 } from '../marketplaceHelpers.js'
+import {
+  SYNCED_MANIFEST_LEAF,
+  foldSyncedLeafName,
+  isReservedDottedSyncedName,
+} from '../syncedPluginSyncNames.js'
 import type { Dirent } from 'fs'
-import { readdir, realpath } from 'fs/promises'
+import { readFile, readdir, realpath } from 'fs/promises'
 import { basename, join, relative, sep } from 'path'
 import { createPluginFromPath } from './pluginBuilder.js'
 
@@ -102,6 +111,76 @@ async function hasClaudePluginMarkerDir(dirPath: string): Promise<boolean> {
   }
 }
 
+/**
+ * Gold `Bys` (chunk-5xf9g5cx.js) — parse `~/.claude/skills/manifest.json`
+ * sync manifest. Returns `'claim-all'` on corrupt/unreadable JSON so no folder
+ * is wrongly adopted as a plugin until the manifest is fixed or removed.
+ */
+export function parseSyncManifestClaimedSkills(
+  rawJson: string,
+): Set<string> | 'claim-all' {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawJson)
+  } catch {
+    return 'claim-all'
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return 'claim-all'
+  }
+  const rec = parsed as {
+    skills?: unknown
+    staleDirs?: unknown
+    pendingClaims?: unknown
+  }
+  if (!Array.isArray(rec.skills)) return 'claim-all'
+  if (rec.staleDirs !== undefined && !Array.isArray(rec.staleDirs)) {
+    return 'claim-all'
+  }
+  if (rec.pendingClaims !== undefined && !Array.isArray(rec.pendingClaims)) {
+    return 'claim-all'
+  }
+  const claimed = new Set<string>()
+  for (const item of rec.skills) {
+    if (
+      typeof item === 'object' &&
+      item !== null &&
+      typeof (item as { name?: unknown }).name === 'string'
+    ) {
+      claimed.add(foldSyncedLeafName((item as { name: string }).name))
+    }
+  }
+  for (const stale of (rec.staleDirs as unknown[] | undefined) ?? []) {
+    if (typeof stale === 'string') {
+      claimed.add(foldSyncedLeafName(stale))
+    }
+  }
+  for (const pending of (rec.pendingClaims as unknown[] | undefined) ?? []) {
+    if (typeof pending === 'string') {
+      claimed.add(foldSyncedLeafName(pending))
+    }
+  }
+  return claimed
+}
+
+async function readUserSkillsSyncClaims(
+  rootDir: string,
+): Promise<Set<string> | 'claim-all'> {
+  const manifestPath = join(rootDir, SYNCED_MANIFEST_LEAF)
+  let raw: string
+  try {
+    raw = await readFile(manifestPath, 'utf8')
+  } catch (err) {
+    return isENOENT(err) ? new Set() : 'claim-all'
+  }
+  return parseSyncManifestClaimedSkills(raw)
+}
+
+function isSyncOwnedRootName(name: string): boolean {
+  const folded = foldSyncedLeafName(name)
+  return folded === SYNCED_MANIFEST_LEAF || folded === 'synced'
+}
+
 async function discoverSkillsAsPluginCandidates(
   options?: LoadSkillsAsPluginsOptions,
 ): Promise<SkillsDirCandidate[]> {
@@ -117,7 +196,8 @@ async function discoverSkillsAsPluginCandidates(
     if (isSettingSourceEnabled('userSettings')) {
       roots.push({ dir: userSkillsDir, scope: 'user' })
     }
-    if (isSettingSourceEnabled('projectSettings')) {
+    const isRemoteCloudSession = isEnvTruthy(process.env.CLAUDE_CODE_REMOTE)
+    if (isSettingSourceEnabled('projectSettings') || isRemoteCloudSession) {
       const projectSkillsDir = join(getCwd(), '.claude', 'skills')
       const resolvedUser = await realpath(userSkillsDir).catch(
         () => userSkillsDir,
@@ -136,6 +216,20 @@ async function discoverSkillsAsPluginCandidates(
 
   const candidates: SkillsDirCandidate[] = []
   for (const { dir: rootDir, scope } of roots) {
+    // User scope honors sync manifest claims (`claim-all` on corrupt manifest).
+    let claimedNames: Set<string> = new Set()
+    if (scope === 'user') {
+      const claims = await readUserSkillsSyncClaims(rootDir)
+      if (claims === 'claim-all') {
+        logForDebugging(
+          `[plugins] skills-dir plugin adoption skipped: ${join(rootDir, SYNCED_MANIFEST_LEAF)} is unreadable or not a valid sync manifest, so no folder in ${rootDir} is adopted as a plugin until that file is fixed or removed`,
+          { level: 'warn' },
+        )
+        continue
+      }
+      claimedNames = claims
+    }
+
     let entries: Dirent[]
     try {
       entries = await readdir(rootDir, { withFileTypes: true })
@@ -149,7 +243,22 @@ async function discoverSkillsAsPluginCandidates(
       continue
     }
     for (const entry of entries) {
-      if (entry.name.startsWith('.')) {
+      if (
+        scope === 'user' &&
+        claimedNames.has(foldSyncedLeafName(entry.name))
+      ) {
+        continue
+      }
+      if (scope === 'user' && isSyncOwnedRootName(entry.name)) {
+        logForDebugging(
+          `[plugins] skipping skills-dir entry '${entry.name}': the sync-owned root name is never adopted as a plugin`,
+        )
+        continue
+      }
+      if (
+        isReservedDottedSyncedName(entry.name) ||
+        entry.name.startsWith('.')
+      ) {
         logForDebugging(
           `[plugins] skipping hidden skills-dir entry '${entry.name}': dot-prefixed dirs are never adopted as plugins`,
         )

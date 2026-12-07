@@ -22,6 +22,23 @@ import {
   subscribeRasterFrames,
 } from '../../utils/plugins/functionHooksModules.js'
 import {
+  createAheadOfRenderInputRouter,
+  getPaneScrollOffset,
+  retainFocusHolderAcrossRedraw,
+  setPaneScrollOffset,
+  type AheadOfRenderRouterConfig,
+  type FocusHolderState,
+  type FocusableTargetRef,
+} from '../../utils/plugins/functionHooks/runtimeWave337.js'
+
+export {
+  createAheadOfRenderInputRouter,
+  retainFocusHolderAcrossRedraw,
+  type AheadOfRenderRouterConfig,
+  type FocusHolderState,
+  type FocusableTargetRef,
+}
+import {
   BAND_REQUEST_ID,
   type DrawingFocusable,
   type PluginBandKeysBag,
@@ -73,8 +90,17 @@ export function useBandScrollPlace(input: {
   commit: (next: number) => void
   followEndOn: () => void
 } {
-  const [placed, setPlaced] = useState(0)
+  const [placed, setPlaced] = useState(() =>
+    input.component === 'Pane' && input.requestId !== undefined
+      ? getPaneScrollOffset(input.requestId)
+      : 0,
+  )
   const [followEnd, setFollowEnd] = useState(false)
+  useEffect(() => {
+    if (input.component === 'Pane' && input.requestId !== undefined) {
+      setPaneScrollOffset(input.requestId, placed)
+    }
+  }, [input.component, input.requestId, placed])
   const dims = useRef({
     bodyRows: input.bodyRows,
     contentRows: input.contentRows,

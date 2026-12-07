@@ -217,6 +217,8 @@ export type AgentRunResult = {
   artifactPublishes: unknown[]
   authRejected: boolean | null
   endedOnApiError?: boolean
+  /** #165 (2.1.336): managed `enabledPlugins` prevented local plugin copy from loading. */
+  managedLockFailure?: string | null
   tracePath: string
 }
 
@@ -232,6 +234,8 @@ export type RunReport = {
   auth_rejected?: boolean | null
   ended_on_api_error?: boolean
   aborted?: { server: string; tool: string; reason: string }
+  /** #165 (2.1.336): managed `enabledPlugins` lock failure message (score 0 ungraded). */
+  managed_lock_failure?: string
   /** Official 2.1.327 (#518) — tool calls approved or blocked-from-hook-override by a plugin permission hook. */
   plugin_hook_approvals?: PluginHookApprovalsSummary
 }

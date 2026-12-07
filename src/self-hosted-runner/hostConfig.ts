@@ -194,6 +194,151 @@ export function formatIgnoredHostDefaultModeWarning(
   return `permissions.defaultMode "${rawMode}" in ${join(snapshot.sourceDir, 'settings.json')} is ignored: sessions on a self-hosted runner accept only ${acceptedList} from that file. To allow or deny tools without a prompt, list them under permissions.allow or permissions.deny, then restart the runner. See "Permissions and tool approval" in the self-hosted environments documentation.`
 }
 
+export type ManagedSettingsPostureInput = {
+  permissions?: {
+    defaultMode?: unknown
+    disableAutoMode?: unknown
+  } | null
+  env?: Record<string, unknown> | null
+} | null
+
+export type RunnerHostPosture = {
+  third_party_provider?: true
+  host_default_mode?: 'plan' | 'acceptEdits'
+  managed_disables_auto_mode?: true
+}
+
+const THIRD_PARTY_PROVIDER_ENV_KEYS = [
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_USE_FOUNDRY',
+  'CLAUDE_CODE_USE_MANTLE',
+  'CLAUDE_CODE_USE_GATEWAY',
+  'CLAUDE_CODE_USE_OPENAI',
+  'CLAUDE_CODE_USE_GEMINI',
+  'CLAUDE_CODE_USE_GROK',
+] as const
+
+function isTruthySettingEnvValue(value: unknown): boolean {
+  if (value === true || value === 1) return true
+  if (typeof value !== 'string') return false
+  const v = value.trim().toLowerCase()
+  return v === '1' || v === 'true' || v === 'yes' || v === 'on'
+}
+
+function envUsesThirdPartyProvider(
+  mergedEnv: Record<string, unknown>,
+  procEnv: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const read = (key: string): string | undefined => {
+    const val = mergedEnv[key]
+    if (
+      typeof val === 'string' ||
+      typeof val === 'number' ||
+      typeof val === 'boolean'
+    ) {
+      return String(val)
+    }
+    return undefined
+  }
+  if (procEnv.ANTHROPIC_UNIX_SOCKET) return true
+  if (read('ANTHROPIC_UNIX_SOCKET')) return true
+  for (const key of THIRD_PARTY_PROVIDER_ENV_KEYS) {
+    if (isTruthySettingEnvValue(procEnv[key])) return true
+    if (isTruthySettingEnvValue(read(key))) return true
+  }
+  if (
+    typeof procEnv.ANTHROPIC_BEDROCK_BASE_URL === 'string' &&
+    procEnv.ANTHROPIC_BEDROCK_BASE_URL.trim() !== ''
+  ) {
+    return true
+  }
+  const customBase = read('ANTHROPIC_BASE_URL') ?? procEnv.ANTHROPIC_BASE_URL
+  if (
+    typeof customBase === 'string' &&
+    customBase.trim() !== '' &&
+    !/^https:\/\/api\.anthropic\.com(?:\/|$)/i.test(customBase.trim())
+  ) {
+    return true
+  }
+  return false
+}
+
+function parseSnapshotSettingsObject(
+  snapshot: Pick<HostConfigSnapshot, 'files'> | undefined,
+): Record<string, unknown> {
+  if (!snapshot) return {}
+  const settingsFile = snapshot.files.get('settings.json')
+  if (!settingsFile) return {}
+  try {
+    const parsed: unknown = JSON.parse(settingsFile.buf.toString('utf8'))
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>
+    }
+  } catch {
+    // ignore malformed host settings.json
+  }
+  return {}
+}
+
+/**
+ * Official 2.1.337 `jh(hostSnapshot, managedSettings)` (#400) — report host
+ * posture to Anthropic's service on `/v1/code/sessions/:id/remote` when the
+ * host requests another model provider, defaults to `plan` or `acceptEdits`,
+ * or bans auto mode in managed settings.
+ */
+export function buildRunnerHostPosture(
+  snapshot: Pick<HostConfigSnapshot, 'files'> | undefined,
+  managedSettings: ManagedSettingsPostureInput = null,
+  procEnv: NodeJS.ProcessEnv = process.env,
+): RunnerHostPosture {
+  const hostObj = parseSnapshotSettingsObject(snapshot)
+  const hostPerms =
+    hostObj.permissions &&
+    typeof hostObj.permissions === 'object' &&
+    !Array.isArray(hostObj.permissions)
+      ? (hostObj.permissions as Record<string, unknown>)
+      : undefined
+  const hostEnv =
+    hostObj.env &&
+    typeof hostObj.env === 'object' &&
+    !Array.isArray(hostObj.env)
+      ? (hostObj.env as Record<string, unknown>)
+      : undefined
+  const managedEnv =
+    managedSettings?.env &&
+    typeof managedSettings.env === 'object' &&
+    !Array.isArray(managedSettings.env)
+      ? (managedSettings.env as Record<string, unknown>)
+      : undefined
+
+  const rawDefaultMode =
+    managedSettings?.permissions?.defaultMode ?? hostPerms?.defaultMode
+  const defaultMode =
+    typeof rawDefaultMode === 'string' ? rawDefaultMode : undefined
+
+  const mergedEnv: Record<string, unknown> = {
+    ...(hostEnv ?? {}),
+    ...(managedEnv ?? {}),
+  }
+
+  const posture: RunnerHostPosture = {}
+  if (envUsesThirdPartyProvider(mergedEnv, procEnv)) {
+    posture.third_party_provider = true
+  }
+  if (defaultMode === 'plan' || defaultMode === 'acceptEdits') {
+    posture.host_default_mode = defaultMode
+  }
+  if (
+    managedSettings !== null &&
+    managedSettings !== undefined &&
+    managedSettings.permissions?.disableAutoMode === 'disable'
+  ) {
+    posture.managed_disables_auto_mode = true
+  }
+  return posture
+}
+
 /**
  * densable `Q2h` — snapshot host ~/.claude (or SELF_HOSTED_RUNNER_HOST_CONFIG_DIR).
  * Returns undefined when empty / only invalid mcpServers.

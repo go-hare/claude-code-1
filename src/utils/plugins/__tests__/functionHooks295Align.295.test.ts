@@ -106,13 +106,23 @@ describe('v2.1.295 functionHooks UI alignment', () => {
     expect(buttonNode.children[0]).toBe('Run ')
     expect((buttonNode.children[1] as { type: string }).type).toBe('Text')
 
-    // Rejects Box inside Button
+    // 2.1.336 (#310): Button now accepts picture-card Box/Image/still Svg children,
+    // and rejects disallowed elements like Input or scrolling Box.
+    const cardButton = resolved.Button!({
+      key: 'card-row',
+      children: [resolved.Box!({ children: 'card text' })],
+    }) as { type: string; props: Record<string, unknown> }
+    expect(cardButton.type).toBe('Button')
+    expect(cardButton.props.label).toBe('card text')
+
     expect(() =>
       resolved.Button!({
         key: 'bad-row',
-        children: [resolved.Box!({ children: 'nope' })],
+        children: [resolved.Box!({ overflowY: 'scroll', children: 'nope' })],
       }),
-    ).toThrow('Box inside Button "bad-row" (a Button holds strings and Text)')
+    ).toThrow(
+      'JSX element <Button key="bad-row"> holds strings, Text, Box, Image and a still Svg, not a scrolling <Box>',
+    )
 
     setLoadedFunctionHooksModules([])
   })

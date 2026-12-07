@@ -196,6 +196,10 @@ export type FunctionHooksHost = {
   log: (text: string, level?: string) => void
   hookFailed: (report: FunctionHookFailedReport) => void
   passedBy?: (sighting: { plugin: string; event: string; by: string }) => void
+  hooked?: (
+    environmentId: string,
+    registered: Array<{ pattern: string; matcher?: unknown; caught?: true }>,
+  ) => void
 }
 
 export type PassedByRecord = {
@@ -879,6 +883,8 @@ export type WorkerReply = {
   sighting?: PassedByRecord
   site?: string
   clients?: unknown
+  patterns?: string[]
+  isSettled?: boolean
 }
 
 export type PendingJob = {

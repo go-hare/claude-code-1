@@ -76,6 +76,12 @@ import {
   UI_OFFER_CLOSED_ISSUE_ID,
 } from './runtimeWave334.js'
 import {
+  getPluginCriticalPathCoordinator,
+  getUiViewScrolledBack,
+  setUiViewScrolledBack,
+  subscribeUiViewScrolledBack,
+} from './runtimeWave337.js'
+import {
   bumpRasterFrames,
   fhState,
   getResolvedAnswer,
@@ -325,8 +331,30 @@ export async function evaluateUiRender(
   const component = String(input.component)
   const requestId = typeof input.requestId === 'string' ? input.requestId : ''
   const surface = typeof input.surface === 'string' ? input.surface : 'terminal'
-  const originalEngineProps = isEventRecord(input.props)
-    ? (cloneUiRenderBaselineValue(input.props) as Record<string, unknown>)
+  // #133: inject `view.isScrolledBack` on terminal render sites when tracked.
+  const trackedScrolledBack =
+    surface === 'terminal' ? getUiViewScrolledBack() : undefined
+  const effectiveInput =
+    trackedScrolledBack !== undefined &&
+    isEventRecord(input.props) &&
+    isEventRecord(input.props.view) &&
+    input.props.view.isScrolledBack === undefined
+      ? {
+          ...input,
+          props: {
+            ...input.props,
+            view: {
+              ...input.props.view,
+              isScrolledBack: trackedScrolledBack,
+            },
+          },
+        }
+      : input
+  const originalEngineProps = isEventRecord(effectiveInput.props)
+    ? (cloneUiRenderBaselineValue(effectiveInput.props) as Record<
+        string,
+        unknown
+      >)
     : {}
   // densable `gSt()`: already inside a hook-chain eval → skip sBo, dispatch FBr.
   const skipCache = isInsideHookEval()
@@ -338,7 +366,7 @@ export async function evaluateUiRender(
     isEnded: false,
   }
   const md = clientFaultSiteKey(drawingSite)
-  const propsKey = uiRenderPropsKey(input)
+  const propsKey = uiRenderPropsKey(effectiveInput)
   const version = clientFaultLue(drawingSite)
   const previous =
     skipCache || requestId === ''
@@ -395,7 +423,7 @@ export async function evaluateUiRender(
     drawn = await uiRenderDrawingAls.run(drawing, () =>
       runFunctionHookChain(
         'ui.render',
-        input,
+        effectiveInput,
         async () => UI_RENDER_ENGINE_FALLBACK,
       ),
     )
@@ -566,9 +594,20 @@ export function isUiKeyWayOut(input: {
 }
 
 /**
- * Official 2.1.333 (#179): dispatch `ui.key` event in the terminal (prompt,
- * pane, or above-prompt band). A hook can pass on, consume, or swap `action`
- * for an allowed editing/moving action.
+ * #308 (2.1.337): matches an unbound chord starting with a bound prefix and
+ * ending in a letter (e.g. `"ctrl+x c"`), delivered whole as `key` in `ui.key`.
+ */
+const UNBOUND_CHORD_RE = /^(?:ctrl|alt|meta|shift)\+[a-z0-9]\s+[a-z]$/i
+
+export function isUnboundUiKeyChord(key: string): boolean {
+  return UNBOUND_CHORD_RE.test(key.trim())
+}
+
+/**
+ * Official 2.1.333 (#179) & 2.1.337 (#308): dispatch `ui.key` event in the
+ * terminal (prompt, pane, or above-prompt band), including unbound chords
+ * (`ctrl+x c`) delivered whole as `key`. A hook can pass on, consume, or swap
+ * `action` for an allowed editing/moving action.
  */
 export async function dispatchUiKeyEvent(
   input: {
@@ -585,29 +624,39 @@ export async function dispatchUiKeyEvent(
 ): Promise<{
   consumed: boolean
   action?: string
+  isUnboundChord?: boolean
 }> {
-  if (isUiKeyWayOut(input)) {
+  const isUnboundChord =
+    input.action === undefined && isUnboundUiKeyChord(input.key)
+  if (!isUnboundChord && isUiKeyWayOut(input)) {
     return { consumed: false, action: input.action }
   }
-  if (!hasMatchingFunctionHook('ui.key', input)) {
-    return { consumed: false, action: input.action }
+  const normalizedInput = isUnboundChord
+    ? { ...input, key: input.key.trim() }
+    : input
+  if (!hasMatchingFunctionHook('ui.key', normalizedInput)) {
+    return {
+      consumed: false,
+      action: normalizedInput.action,
+      ...(isUnboundChord ? { isUnboundChord: true } : {}),
+    }
   }
-  let passedAction = input.action
+  let passedAction = normalizedInput.action
   let passed = false
   await runFunctionHookChain(
     'ui.key',
-    { ...input },
+    { ...normalizedInput },
     async finalEvent => {
       passed = true
       const nextAction =
         typeof finalEvent.action === 'string' ? finalEvent.action : undefined
       if (
         nextAction !== undefined &&
-        nextAction !== input.action &&
-        !isValidUiKeyAction(input.component, nextAction)
+        nextAction !== normalizedInput.action &&
+        !isValidUiKeyAction(normalizedInput.component, nextAction)
       ) {
         throw new Error(
-          `ui.key: action "${nextAction}" is not allowed for ${input.component}`,
+          `ui.key: action "${nextAction}" is not allowed for ${normalizedInput.component}`,
         )
       }
       passedAction = nextAction
@@ -617,7 +666,11 @@ export async function dispatchUiKeyEvent(
     undefined,
     options?.signal ? { signal: options.signal } : undefined,
   )
-  return { consumed: !passed, action: passed ? passedAction : undefined }
+  return {
+    consumed: !passed,
+    action: passed ? passedAction : undefined,
+    ...(isUnboundChord ? { isUnboundChord: true } : {}),
+  }
 }
 
 /**
@@ -1047,11 +1100,20 @@ export async function runUiHost(
       }
       notifyPanesListeners()
       bumpRasterFrames()
-      // Official 2.1.333 (#194): `wait: true` resolves when the pane closes,
-      // carrying the `value` passed to `$.ui.close`.
+      // Official 2.1.333 (#194) & 2.1.335 (#41): `wait: true` resolves when
+      // the pane closes and registers a critical-path wait so IDE/Desktop
+      // inbound turns yield immediately instead of stalling 60s.
       if (input.wait === true) {
+        const coordinator = getPluginCriticalPathCoordinator()
+        const waitKey = `ui.pane.wait:${id}:${Date.now()}`
+        coordinator.beginUserDecision()
+        coordinator.notifyCriticalPathWaitBlocking(waitKey)
         return new Promise(resolve => {
-          registerPaneCloseWaiter(id, resolve)
+          registerPaneCloseWaiter(id, result => {
+            coordinator.notifyCriticalPathWaitUnblocking(waitKey)
+            coordinator.endUserDecision()
+            resolve(result)
+          })
         })
       }
       return { isPlaced: true }
@@ -1514,3 +1576,17 @@ export function runUiStatus(plugin: string, text: string | undefined): void {
     }
   })
 }
+
+/**
+ * #133 (2.1.336): Update `view.isScrolledBack` and invalidate `ui.render` sites
+ * ONLY when the boolean flips (not on every scrolled row).
+ */
+export function notifyUiViewScrolledBack(isScrolledBack: boolean): boolean {
+  const flipped = setUiViewScrolledBack(isScrolledBack)
+  if (!flipped) return false
+  bumpFaultRenderFv()
+  bumpRasterFrames()
+  return true
+}
+
+export { subscribeUiViewScrolledBack }

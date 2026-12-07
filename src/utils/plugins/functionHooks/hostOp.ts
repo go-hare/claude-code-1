@@ -56,18 +56,33 @@ import {
 import { notifyDrawingReadersOfKeys } from './faultRender.js'
 import { dispatchTelemetryLog, runFunctionHookChain } from './hookChain.js'
 import {
+  closeHeldProcess,
+  endHeldProcess,
   fetchHttp,
   isPluginBlockedProcessEnvVar,
+  openHeldProcess,
+  readHeldProcess,
   refusePluginFsNetworkPath,
   resolvePluginFsBaseCwd,
   runAudioPlay,
   runAudioSpeak,
   runFsAncestors,
   runProcess,
+  sendHeldProcess,
+  signalHeldProcess,
   spawnProcessStream,
   streamHttp,
+  validateProcessOpenRequest,
+  validateProcessReadArgs,
+  validateProcessSendArgs,
+  validateProcessSignalArgs,
   validateProcessSpawnRequest,
+  type ProcessAllowedSignal,
 } from './processAndIo.js'
+import {
+  emitModToolActivityHeartbeat,
+  getPluginCriticalPathCoordinator,
+} from './runtimeWave337.js'
 import {
   appendNamedSessionRow,
   getEngineReadonlyState,
@@ -1545,7 +1560,9 @@ async function handleHostOpInner(
   if (op === 'ui.view') {
     if (
       !isEventRecord(rec) ||
-      Reflect.ownKeys(rec).some(k => k !== 'agentId') ||
+      Reflect.ownKeys(rec).some(
+        k => k !== 'agentId' && k !== 'isScrolledBack',
+      ) ||
       ('agentId' in rec &&
         (typeof rec.agentId !== 'string' || rec.agentId === ''))
     ) {
@@ -1757,6 +1774,7 @@ async function handleHostOpInner(
     )
   }
   if (op === 'process.run') {
+    emitModToolActivityHeartbeat(op, plugin)
     const argv = rec ? rec.argv : args[0]
     const init = rec
       ? isEventRecord(rec.init)
@@ -1768,6 +1786,7 @@ async function handleHostOpInner(
     return runProcess(argv, init, plugin)
   }
   if (op === 'process.spawn') {
+    emitModToolActivityHeartbeat(op, plugin)
     const problem = validateProcessSpawnRequest(rec)
     if (problem !== undefined) {
       hostCheck(op, problem, plugin)
@@ -1785,8 +1804,181 @@ async function handleHostOpInner(
       ...(isAbortSignal(req.signal) ? { signal: req.signal } : {}),
     })
   }
+  if (op === 'process.open') {
+    emitModToolActivityHeartbeat(op, plugin)
+    const problem = validateProcessOpenRequest(rec)
+    if (problem !== undefined) {
+      hostCheck(op, problem, plugin)
+    }
+    const req = rec as {
+      argv: string[]
+      cwd?: string
+      env?: Record<string, string>
+      sandbox?: boolean
+      terminal?: boolean
+    }
+    const envId = plugin ?? 'unknown'
+    return runFunctionHookChain(
+      'process.open',
+      { ...req },
+      async passed => {
+        const opened = await openHeldProcess(
+          passed as {
+            argv: string[]
+            cwd?: string
+            env?: Record<string, string>
+            sandbox?: boolean
+            terminal?: boolean
+          },
+          envId,
+          envId,
+        )
+        return {
+          token: opened.token,
+          ...(opened.pid !== undefined ? { pid: opened.pid } : {}),
+        }
+      },
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin) },
+    )
+  }
+  if (op === 'process.send') {
+    emitModToolActivityHeartbeat(op, plugin)
+    const problem = validateProcessSendArgs(rec)
+    if (problem !== undefined) {
+      hostCheck(op, problem, plugin)
+    }
+    const envId = plugin ?? 'unknown'
+    const sendArgs = rec as { token: string; text?: string; base64?: string }
+    const stamped =
+      sendArgs.base64 !== undefined && sendArgs.text === undefined
+        ? {
+            ...sendArgs,
+            text: Buffer.from(sendArgs.base64, 'base64').toString('utf8'),
+          }
+        : sendArgs
+    return runFunctionHookChain(
+      'process.send',
+      stamped,
+      async passed => {
+        await sendHeldProcess(
+          passed as { token: string; text?: string; base64?: string },
+          envId,
+        )
+        return undefined
+      },
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin) },
+    )
+  }
+  if (op === 'process.end') {
+    emitModToolActivityHeartbeat(op, plugin)
+    const envId = plugin ?? 'unknown'
+    if (!isEventRecord(rec) || typeof rec.token !== 'string' || !rec.token) {
+      hostCheck(op, 'takes { token }', plugin)
+    }
+    return runFunctionHookChain(
+      'process.end',
+      { token: rec.token },
+      async passed => {
+        await endHeldProcess({ token: String(passed.token) }, envId)
+        return undefined
+      },
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin) },
+    )
+  }
+  if (op === 'process.read') {
+    emitModToolActivityHeartbeat(op, plugin)
+    const problem = validateProcessReadArgs(rec)
+    if (problem !== undefined) {
+      hostCheck(op, problem, plugin)
+    }
+    const envId = plugin ?? 'unknown'
+    const readArgs = rec as { token: string; as?: 'text' | 'bytes' }
+    return runFunctionHookChain(
+      'process.read',
+      { token: readArgs.token, as: readArgs.as ?? 'text' },
+      async passed =>
+        readHeldProcess(
+          {
+            token: String(passed.token),
+            as: passed.as === 'bytes' ? 'bytes' : 'text',
+          },
+          envId,
+        ),
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin) },
+    )
+  }
+  if (op === 'process.signal') {
+    emitModToolActivityHeartbeat(op, plugin)
+    const problem = validateProcessSignalArgs(rec)
+    if (problem !== undefined) {
+      hostCheck(op, problem, plugin)
+    }
+    const envId = plugin ?? 'unknown'
+    const signalArgs = rec as {
+      token: string
+      signal: ProcessAllowedSignal
+      to?: 'child' | 'group'
+    }
+    return runFunctionHookChain(
+      'process.signal',
+      {
+        token: signalArgs.token,
+        signal: signalArgs.signal,
+        to: signalArgs.to ?? 'child',
+      },
+      async passed => {
+        await signalHeldProcess(
+          {
+            token: String(passed.token),
+            signal: passed.signal as ProcessAllowedSignal,
+            to: passed.to === 'group' ? 'group' : 'child',
+          },
+          envId,
+        )
+        return undefined
+      },
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin) },
+    )
+  }
+  if (op === 'process.close') {
+    emitModToolActivityHeartbeat(op, plugin)
+    const envId = plugin ?? 'unknown'
+    if (!isEventRecord(rec) || typeof rec.token !== 'string' || !rec.token) {
+      hostCheck(op, 'takes { token }', plugin)
+    }
+    return runFunctionHookChain(
+      'process.close',
+      { token: rec.token },
+      async passed => {
+        await closeHeldProcess({ token: String(passed.token) }, envId)
+        return undefined
+      },
+      undefined,
+      undefined,
+      { origin: resolveHookCallOrigin(plugin) },
+    )
+  }
   if (op === 'ui.ask') {
-    return runUiAsk(args, plugin)
+    const coordinator = getPluginCriticalPathCoordinator()
+    const waitKey = `ui.ask:${plugin ?? 'unknown'}:${randomUUID()}`
+    coordinator.beginUserDecision()
+    coordinator.notifyCriticalPathWaitBlocking(waitKey)
+    try {
+      return await runUiAsk(args, plugin)
+    } finally {
+      coordinator.notifyCriticalPathWaitUnblocking(waitKey)
+      coordinator.endUserDecision()
+    }
   }
   if (op === 'model.complete') {
     return runModelComplete(
@@ -1903,9 +2095,11 @@ async function handleHostOpInner(
     return runToolList(plugin)
   }
   if (op === 'tool.call') {
+    emitModToolActivityHeartbeat(op, plugin)
     return runToolCall(rec ?? {}, plugin)
   }
   if (op === 'tool.check') {
+    emitModToolActivityHeartbeat(op, plugin)
     return runToolCheck(rec ?? {}, plugin)
   }
   if (op === 'tool.register') {

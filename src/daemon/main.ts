@@ -98,7 +98,11 @@ export type DaemonUpgradePollResult =
   | { shouldRestart: true }
   | {
       shouldRestart: false
-      reason: 'unchanged' | 'stale_binary' | 'launcher_unrunnable'
+      reason:
+        | 'unchanged'
+        | 'stale_binary'
+        | 'launcher_unrunnable'
+        | 'macos_service_active_consumers'
     }
 
 function isOlderVersionBuild(running: string, candidate: string): boolean {
@@ -125,6 +129,9 @@ export function evaluateDaemonUpgradePoll(opts: {
   checkLauncherRunnable?: () => boolean
   getWrapperError?: () => string | null
   getWrapperArgv?: () => string[]
+  /** Official 2.1.336 (#166): defer macOS launchd service upgrade while active sessions hold TCC folder access. */
+  getSnapshotConsumerCount?: () => number
+  platform?: NodeJS.Platform
 }): DaemonUpgradePollResult {
   const { startupVersion, currentVersion, origin, state } = opts
   if (currentVersion === startupVersion || currentVersion === 'unknown') {
@@ -170,6 +177,17 @@ export function evaluateDaemonUpgradePoll(opts: {
       return { shouldRestart: false, reason: 'launcher_unrunnable' }
     }
     state.deferredLauncherLogged = false
+  }
+
+  // Official 2.1.336 (#166) `chunk-09v6j18r.js@65528`: defer macOS launchd service
+  // auto-restart while active background sessions exist so TCC folder grants are not lost.
+  const platform = opts.platform ?? process.platform
+  if (
+    origin === 'service' &&
+    platform === 'darwin' &&
+    (opts.getSnapshotConsumerCount?.() ?? 0) > 0
+  ) {
+    return { shouldRestart: false, reason: 'macos_service_active_consumers' }
   }
 
   log(

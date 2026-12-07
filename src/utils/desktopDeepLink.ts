@@ -9,9 +9,78 @@ import { execFileNoThrow } from './execFileNoThrow.js'
 import { pathExists } from './file.js'
 import { gte as semverGte } from './semver.js'
 
-const MIN_DESKTOP_VERSION = '1.1.2396'
+export const MIN_DESKTOP_VERSION = '1.1.9669'
 const CLAUDE_DESKTOP_BUNDLE_ID = 'com.anthropic.claudefordesktop'
 const SYSTEM_CLAUDE_APP_PATH = '/Applications/Claude.app'
+
+/**
+ * Official 2.1.335 (#6) `Ae` in `chunk-hrr6c3g1.js`: extra Linux PATH dirs for
+ * snap / Nix desktop environments when invoking `xdg-mime` / `xdg-open`.
+ */
+export const LINUX_DESKTOP_EXTRA_PATH =
+  '/snap/bin:/run/current-system/sw/bin:/run/current-system/profile/bin'
+
+/**
+ * Official 2.1.337 (#350) `h` in `chunk-hrr6c3g1.js`: CLI launch flags that
+ * Claude Desktop will not inherit when handing off a session.
+ */
+export const DESKTOP_IGNORED_LAUNCH_FLAGS = new Set([
+  '--add-dir',
+  '--agents',
+  '--allowedTools',
+  '--allowed-tools',
+  '--bare',
+  '--disable-slash-commands',
+  '--disallowedTools',
+  '--disallowed-tools',
+  '--effort',
+  '--fallback-model',
+  '--mcp-config',
+  '--plugin-dir',
+  '--plugin-url',
+  '--restricted',
+  '--safe-mode',
+  '--setting-sources',
+  '--settings',
+  '--strict-mcp-config',
+  '--tools',
+])
+
+/**
+ * Official 2.1.337 (#350) `zXi()` in `chunk-hrr6c3g1.js`: return deduplicated
+ * CLI launch flags from `argv` that Claude Desktop will not use.
+ */
+export function getDesktopIgnoredLaunchFlags(
+  argv: readonly string[] = process.argv.slice(2),
+): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const arg of argv) {
+    if (arg === '--') break
+    if (!arg.startsWith('--')) continue
+    const eqIdx = arg.indexOf('=')
+    const flag = eqIdx === -1 ? arg : arg.slice(0, eqIdx)
+    if (DESKTOP_IGNORED_LAUNCH_FLAGS.has(flag) && !seen.has(flag)) {
+      seen.add(flag)
+      result.push(flag)
+    }
+  }
+  return result
+}
+
+export function buildLinuxDesktopEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const existingPath = env.PATH ?? ''
+  const parts = existingPath.split(':').filter(Boolean)
+  const extras = LINUX_DESKTOP_EXTRA_PATH.split(':').filter(
+    dir => !parts.includes(dir),
+  )
+  return {
+    ...env,
+    PATH: [...parts, ...extras].join(':'),
+  }
+}
 
 async function readDarwinPlistKey(
   appPath: string,
@@ -99,13 +168,14 @@ async function isDesktopInstalled(): Promise<boolean> {
     // Check for Claude.app in /Applications, then ~/Applications (verifying CFBundleIdentifier)
     return (await resolveDarwinClaudeAppPath()) !== null
   } else if (platform === 'linux') {
-    // Check if xdg-mime can find a handler for claude://
+    // Official 2.1.335 (#6): include snap and Nix bin dirs on Linux PATH when
+    // querying `xdg-mime` for the `claude://` handler.
     // Note: xdg-mime returns exit code 0 even with no handler, so check stdout too
-    const { code, stdout } = await execFileNoThrow('xdg-mime', [
-      'query',
-      'default',
-      'x-scheme-handler/claude',
-    ])
+    const { code, stdout } = await execFileNoThrow(
+      'xdg-mime',
+      ['query', 'default', 'x-scheme-handler/claude'],
+      { env: buildLinuxDesktopEnv() },
+    )
     return code === 0 && stdout.trim().length > 0
   } else if (platform === 'win32') {
     // On Windows, try to query the registry for the protocol handler
@@ -199,14 +269,18 @@ export async function getDesktopInstallStatus(): Promise<DesktopInstallStatus> {
 export type DeepLinkLaunchSpec = {
   command: string
   args: string[]
-  options?: { windowsHide?: boolean; leftRunning?: boolean }
+  options?: {
+    windowsHide?: boolean
+    leftRunning?: boolean
+    env?: NodeJS.ProcessEnv
+  }
 }
 
 /**
- * Gold 334 (#259): build the platform command + spawn options to open a
+ * Gold 334 (#259) & 335 (#6): build the platform command + spawn options to open a
  * `claude://` deep link. On Windows, passes `windowsHide: false` and
  * `leftRunning: true` so `cmd /c start` does not inherit `SW_HIDE` into
- * Claude Desktop's main window (which caused Desktop to start hidden).
+ * Claude Desktop's main window. On Linux, augments PATH with snap & Nix dirs.
  */
 export function getDeepLinkLaunchSpec(
   deepLinkUrl: string,
@@ -226,7 +300,11 @@ export function getDeepLinkLaunchSpec(
     return { command: 'open', args: [deepLinkUrl] }
   }
   if (platform === 'linux') {
-    return { command: 'xdg-open', args: [deepLinkUrl] }
+    return {
+      command: 'xdg-open',
+      args: [deepLinkUrl],
+      options: { env: buildLinuxDesktopEnv() },
+    }
   }
   if (platform === 'win32') {
     return {

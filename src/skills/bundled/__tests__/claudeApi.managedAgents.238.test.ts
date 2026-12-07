@@ -12,7 +12,7 @@ describe('claude-api managed-agents densable 2.1.238 #35', () => {
   test('SKILL_FILES inlines shared/managed-agents-tools.md (Uoy)', () => {
     const md = SKILL_FILES['shared/managed-agents-tools.md']
     expect(md).toBeDefined()
-    expect(md!).toContain('# Managed Agents — Tools & Skills')
+    expect(md!).toContain('# Managed Agents - Tools & Skills')
     expect(md!).toContain(
       '### Web search & web fetch settings (domain filters)',
     )
@@ -28,7 +28,7 @@ describe('claude-api managed-agents densable 2.1.238 #35', () => {
   test('SKILL_FILES inlines shared/managed-agents-self-hosted-sandboxes.md ($oy)', () => {
     const md = SKILL_FILES['shared/managed-agents-self-hosted-sandboxes.md']
     expect(md).toBeDefined()
-    expect(md!).toContain('# Managed Agents — Self-Hosted Sandboxes')
+    expect(md!).toContain('# Managed Agents - Self-Hosted Sandboxes')
     expect(md!).toContain('## Memory stores')
     expect(md!).toContain('memory_store_id')
     expect(md!).toContain('/mnt/memory/')

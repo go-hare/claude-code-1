@@ -66,6 +66,12 @@ import {
 } from '../../utils/plugins/marketplaceManager.js'
 import { getPinnedStorageV5 } from '../../utils/storageV5/index.js'
 import { loadPluginMcpServers } from '../../utils/plugins/mcpPluginIntegration.js'
+import {
+  getOrgBlockedPluginRefusal,
+  isPluginRequiredByOrganization,
+  resolvePluginEnabled,
+} from '../../utils/plugins/pluginPolicy.js'
+import { classifyPluginLoadStatus } from '../../utils/plugins/activateAfterInstall.js'
 import { parseMarketplaceInput } from '../../utils/plugins/parseMarketplaceInput.js'
 import {
   parsePluginIdentifier,
@@ -575,9 +581,14 @@ export async function pluginListHandler(options: {
           errors?: string[]
           warnings?: string[]
           dataSizeBytes?: number
+          /** #10 (2.1.335): true when required by managed organization policy. */
+          requiredByOrganization?: boolean
+          /** #199 (2.1.336): distinguishes partial component load failure from full load failure. */
+          loadStatus?: 'loaded' | 'partly-loaded' | 'load-failed'
         }
       | BuiltinPluginListEntry
     > = []
+    const loadedEnabledIds = new Set(loadedEnabled.map(p => p.source))
 
     const { getClaudeConfigHomeDir } = await import('../../utils/envUtils.js')
     for (const pluginId of pluginIds.sort()) {
@@ -628,16 +639,24 @@ export async function pluginListHandler(options: {
           }
         }
 
+        const requiredByOrg = isPluginRequiredByOrganization(pluginId)
+        const loadStatus = classifyPluginLoadStatus(
+          pluginId,
+          loadedEnabledIds,
+          loadErrors,
+        )
         plugins.push({
           id: pluginId,
           version: installation.version || 'unknown',
           scope: installation.scope,
-          enabled: enabledPlugins.has(pluginId),
+          enabled: resolvePluginEnabled(pluginId, enabledPlugins.has(pluginId)),
           installPath: installation.installPath,
           installedAt: installation.installedAt,
           lastUpdated: installation.lastUpdated,
           projectPath: installation.projectPath,
           mcpServers,
+          ...(requiredByOrg ? { requiredByOrganization: true } : {}),
+          ...(loadStatus !== 'loaded' ? { loadStatus } : {}),
           errors: pluginErrors.length > 0 ? pluginErrors : undefined,
           warnings: pluginWarnings.length > 0 ? pluginWarnings : undefined,
           ...(dataSizeBytes !== undefined ? { dataSizeBytes } : {}),
@@ -1009,6 +1028,100 @@ export async function pluginListHandler(options: {
 }
 
 // marketplace add (lines 5433–5487)
+export type ClaudeAiHostedMarketplace = {
+  name: string
+  source: string
+  tierUnavailable?: boolean
+}
+
+export type ClaudeAiMarketplaceCacheState = {
+  hosted: readonly ClaudeAiHostedMarketplace[]
+} | null
+
+/**
+ * #52 (gold `async function wn` in chunk-3w20byn1.js): resolve a `--claudeai`
+ * marketplace name against the local claude.ai cache; when the cache is cold
+ * (`null`) or does not list the requested name right after first sign-in,
+ * trigger an on-demand sync and re-read BEFORE failing with `tier_unavailable`
+ * or `not_listed`.
+ */
+export async function resolveClaudeAiMarketplaceWithColdSync(
+  requestedName: string,
+  deps?: {
+    readCache?: () => Promise<ClaudeAiMarketplaceCacheState>
+    triggerSync?: () => Promise<void>
+  },
+): Promise<
+  | { kind: 'ok'; source: string; syncedOnDemand: boolean }
+  | { kind: 'error'; code: 'tier_unavailable' | 'not_listed'; message: string }
+> {
+  const readCache =
+    deps?.readCache ??
+    (async (): Promise<ClaudeAiMarketplaceCacheState> => {
+      const known = await loadKnownMarketplacesConfigSafe(
+        getPinnedStorageV5(),
+      ).catch(() => null)
+      if (!known) return null
+      const hosted: ClaudeAiHostedMarketplace[] = Object.entries(known).map(
+        ([name, entry]) => ({
+          name,
+          source:
+            typeof entry.source === 'object' && 'url' in entry.source
+              ? String(entry.source.url)
+              : typeof entry.source === 'object' && 'repo' in entry.source
+                ? String(entry.source.repo)
+                : name,
+        }),
+      )
+      return hosted.length > 0 ? { hosted } : null
+    })
+  const triggerSync =
+    deps?.triggerSync ??
+    (async () => {
+      const mod = await import(
+        '../../utils/plugins/syncedPluginCloudSync.js'
+      ).catch(() => null)
+      if (mod) {
+        await mod.syncCloudSyncedPlugins().catch(() => {})
+      }
+    })
+
+  const lookup = (cache: ClaudeAiMarketplaceCacheState) => {
+    if (cache === null) return { kind: 'none' as const }
+    const hit = cache.hosted.find(
+      item => item.name.toLowerCase() === requestedName.toLowerCase(),
+    )
+    if (!hit) return { kind: 'none' as const }
+    if (hit.tierUnavailable) return { kind: 'tier_unavailable' as const, hit }
+    return { kind: 'ok' as const, hit }
+  }
+
+  let cache = await readCache().catch(() => null)
+  let match = lookup(cache)
+  let syncedOnDemand = false
+  if (cache === null || match.kind === 'none') {
+    await triggerSync().catch(() => {})
+    syncedOnDemand = true
+    cache = await readCache().catch(() => null)
+    match = lookup(cache)
+  }
+  if (match.kind === 'ok') {
+    return { kind: 'ok', source: match.hit.source, syncedOnDemand }
+  }
+  if (match.kind === 'tier_unavailable') {
+    return {
+      kind: 'error',
+      code: 'tier_unavailable',
+      message: `Marketplace "${requestedName}" is not available on your current claude.ai plan.`,
+    }
+  }
+  return {
+    kind: 'error',
+    code: 'not_listed',
+    message: `Marketplace "${requestedName}" was not found in your claude.ai account.`,
+  }
+}
+
 export async function marketplaceAddHandler(
   source: string,
   options: {
@@ -1037,6 +1150,18 @@ export async function marketplaceAddHandler(
       const known = await loadKnownMarketplacesConfigSafe(getPinnedStorageV5())
       const match = Object.keys(known).find(k => k === source) ?? null
       return cliOk(jsonStringify({ existing: match }))
+    }
+
+    if (options.claudeai) {
+      // #52 (2.1.335): Cold-cache on-demand sync fallback for `--claudeai` right
+      // after first sign-in so users don't have to start two sessions before
+      // `claude plugin marketplace add --claudeai <name>` succeeds.
+      const resolvedFromClaudeAi =
+        await resolveClaudeAiMarketplaceWithColdSync(source)
+      if (resolvedFromClaudeAi.kind === 'error') {
+        return cliError(formatCliError(resolvedFromClaudeAi.message))
+      }
+      source = resolvedFromClaudeAi.source
     }
 
     const parsed = await parseMarketplaceInput(source)
@@ -1520,6 +1645,28 @@ export async function pluginInstallHandler(
       `Invalid scope: ${scope}. Must be one of: ${VALID_INSTALLABLE_SCOPES.join(', ')}.`,
     )
   }
+  if (options.config && options.config.length > 0) {
+    // #392 (2.1.337): Refuse `--config` options BEFORE prompting/writing for an
+    // org-blocked plugin.
+    const blockedRefusal = getOrgBlockedPluginRefusal(plugin)
+    if (blockedRefusal !== null) {
+      if (options.json) {
+        const { printPluginCliJsonLine } = await import(
+          '../../utils/plugins/pluginAcceptCommand.js'
+        )
+        await printPluginCliJsonLine({
+          command: 'install',
+          outcome: 'failed',
+          plugin,
+          scope,
+          message: blockedRefusal,
+        })
+        await drainAndExit(1)
+      }
+      return cliError(formatCliError(blockedRefusal))
+    }
+  }
+
   // _PROTO_* routes to PII-tagged plugin_name/marketplace_name BQ columns.
   // Unredacted plugin arg was previously logged to general-access
   // additional_metadata for all users — dropped in favor of the privileged

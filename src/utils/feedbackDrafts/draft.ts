@@ -58,6 +58,27 @@ export type FeedbackDraft = {
   status: 'queued' | 'submitted' | 'discarded' | 'expired'
   /** list-time leftover Nfs; stripped before persist */
   transcriptAvailable?: boolean
+  /** Official 2.1.337 (#340): list-time size check (`L === 'too_large'`); stripped before persist */
+  transcriptTooLarge?: boolean
+}
+
+export type FeedbackTranscriptProblem =
+  | 'too_large'
+  | 'unavailable'
+  | 'withheld_3p'
+  | 'uncorroborated'
+
+export const FEEDBACK_TRANSCRIPT_PROBLEM_COPY: Record<
+  FeedbackTranscriptProblem,
+  string
+> = {
+  too_large: 'The transcript was left out because it is too large to include.',
+  unavailable:
+    'The transcript was left out because it is no longer available on disk.',
+  withheld_3p:
+    'The transcript was left out because it contains third-party provider content.',
+  uncorroborated:
+    'The transcript was left out because it could not be verified against this session.',
 }
 
 export type CreateFeedbackDraftInput = {

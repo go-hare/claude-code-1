@@ -82,9 +82,11 @@ import {
 } from './healthMetrics.js'
 import { getPostSessionHookInFlightCount } from './postSessionInFlight.js'
 import {
+  buildRunnerHostPosture,
   formatIgnoredHostDefaultModeWarning,
   snapshotHostConfig,
   type HostConfigSnapshot,
+  type RunnerHostPosture,
 } from './hostConfig.js'
 import { readWarmupCompleteOs } from './prefetchWarmup.js'
 import {
@@ -1383,7 +1385,9 @@ Runtime:
                               a SECOND signal drains immediately. Fractional minutes are accepted.
                               Default: 0 (off — drain on the first signal). Max: ${MAX_MINUTES_FLAG}.
                               [env: SELF_HOSTED_RUNNER_DEFER_SHUTDOWN_MAX_MS, in ms]
-  --git-ssh-rewrite <host>    Rewrite https://<host>/... to git@<host>:... (repeatable).
+  --git-ssh-rewrite <host>    Rewrite https://<host>/... source URLs to git@<host>:... (repeatable).
+                              For SSH-only git hosts. Listing ssh.bitbucket.org also connects
+                              https://bitbucket.org/... sources to git@ssh.bitbucket.org:...
   --git-host-rewrite <f>=<t>  Rewrite https://<f>/... to https://<t>/... (repeatable).
   --use-anthropic-git-proxy   Clone via Anthropic's git proxy.
                               [env: CLAUDE_RUNNER_USE_GIT_PROXY=1]
@@ -2223,6 +2227,30 @@ export async function runPollSkeleton(
           }
         }
 
+        // Official 2.1.337 (#390) `Pa`/`Ia`/`Ma`: track ready-idle state during
+        // init and release re-opened idle sessions at --release-idle-session-min
+        // when sooner than --startup-timeout-min.
+        let readyIdlePhase: 'starting' | 'ready_idle' | 'over' = 'over'
+        let startupUsesIdleRelease = false
+        let startupDeadlineMs = 0
+        const setReadyIdlePhase = (
+          next: 'starting' | 'ready_idle' | 'over',
+        ): void => {
+          if (health) {
+            health.readyIdleSessions =
+              (health.readyIdleSessions ?? 0) +
+              Number(next === 'ready_idle') -
+              Number(readyIdlePhase === 'ready_idle')
+          }
+          readyIdlePhase = next
+        }
+        const canReleaseReadyIdleSooner = (): boolean =>
+          sessionIdleMs > 0 &&
+          !initObserved &&
+          (startupTimeoutMs <= 0 ||
+            (idleTimer !== undefined &&
+              Date.now() + sessionIdleMs < startupDeadlineMs))
+
         const armIdleClock = (
           kind: SessionActivityKind,
           snap?: BgTaskSnapshot & { childAlive?: boolean },
@@ -2309,7 +2337,9 @@ export async function runPollSkeleton(
                 ? 0
                 : retireReleaseRetryMs
               : kind === 'startup'
-                ? startupTimeoutMs
+                ? startupUsesIdleRelease
+                  ? sessionIdleMs
+                  : startupTimeoutMs
                 : sessionIdleMs
           const waitMs = initObserved ? retireReleaseRetryMs : baseMs
           const whenLabel = (): string =>
@@ -2321,7 +2351,9 @@ export async function runPollSkeleton(
           const why = initObserved
             ? standingWhy()
             : kind === 'startup'
-              ? `no child output for ${formatDelayMs(startupTimeoutMs)}`
+              ? startupUsesIdleRelease
+                ? `user idle ${formatDelayMs(baseMs)}`
+                : `no child output for ${formatDelayMs(startupTimeoutMs)}`
               : kind === 'awaiting-action'
                 ? `awaiting user action ${formatDelayMs(baseMs)}`
                 : `user idle ${formatDelayMs(baseMs)}`
@@ -2612,6 +2644,9 @@ export async function runPollSkeleton(
                 )
               })
           }
+          if (kind === 'startup') {
+            startupDeadlineMs = Date.now() + baseMs
+          }
           idleTimer = setTimeout(fireIdleRelease, baseMs, false)
         }
 
@@ -2762,28 +2797,52 @@ export async function runPollSkeleton(
                       )
                     }
                   : undefined,
-                onInitPhase: health
-                  ? ev => {
-                      switch (ev.kind) {
-                        case 'start':
-                          health.initializingSessions++
-                          break
-                        case 'end':
-                          health.initializingSessions--
-                          if (ev.durationSec !== undefined) {
-                            observeInitDuration(
-                              health.sessionInitDurations,
-                              ev.durationSec,
-                            )
-                          }
-                          break
-                        case 'exit-before-init':
-                          health.initializingSessions--
-                          if (ev.failed) health.sessionInitErrors++
-                          break
+                onReadyIdle: (ready, isResumed = false) => {
+                  const next = ready ? 'ready_idle' : 'starting'
+                  if (
+                    readyIdlePhase === 'over' ||
+                    readyIdlePhase === next ||
+                    finished ||
+                    childAc.signal.aborted
+                  ) {
+                    return
+                  }
+                  setReadyIdlePhase(next)
+                  if (lastIdleKind !== 'startup') return
+                  const prevUseIdle = startupUsesIdleRelease
+                  startupUsesIdleRelease =
+                    ready && isResumed && canReleaseReadyIdleSooner()
+                  if (startupUsesIdleRelease !== prevUseIdle) {
+                    armIdleClock('startup')
+                  }
+                  opts.onStatus(
+                    ready
+                      ? `[runner:session] ${sessionId} child is ready and idle with nothing to run${idleTimer === undefined ? '' : `; ${startupUsesIdleRelease ? '--release-idle-session-min applies' : '--startup-timeout-min still applies'}: releases at ${new Date(startupDeadlineMs).toISOString()} unless input arrives`}`
+                      : `[runner:session] ${sessionId} child is no longer idle: it started work or wrote a message`,
+                  )
+                },
+                onInitPhase: ev => {
+                  setReadyIdlePhase(ev.kind === 'start' ? 'starting' : 'over')
+                  if (!health) return
+                  switch (ev.kind) {
+                    case 'start':
+                      health.initializingSessions++
+                      break
+                    case 'end':
+                      health.initializingSessions--
+                      if (ev.durationSec !== undefined) {
+                        observeInitDuration(
+                          health.sessionInitDurations,
+                          ev.durationSec,
+                        )
                       }
-                    }
-                  : undefined,
+                      break
+                    case 'exit-before-init':
+                      health.initializingSessions--
+                      if (ev.failed) health.sessionInitErrors++
+                      break
+                  }
+                },
                 onSessionStartHookError: health
                   ? () => {
                       health.sessionStartHookErrors++
@@ -3457,11 +3516,13 @@ export async function selfHostedRunnerMain(
       process.env.GIT_CONFIG_GLOBAL || join(homedir(), '.gitconfig')
   }
 
+  let hostReports: RunnerHostPosture = {}
   const apiFactory = deps.apiFactory ?? createSelfHostedRunnerApi
   const api = apiFactory({
     baseUrl: args.apiUrl,
     poolSecret: secret,
     onDebug,
+    hostReports: () => hostReports,
   })
   const clientLabel = args.clientLabel ?? (deps.hostname ?? hostname)()
   if (args.lockToAccountId) {
@@ -3773,6 +3834,24 @@ export async function selfHostedRunnerMain(
     if (ignoredDefaultModeWarning) {
       onStatus(ignoredDefaultModeWarning)
     }
+    // Official 2.1.337 (#400): report host posture (third_party_provider,
+    // host_default_mode, managed_disables_auto_mode) on /v1/code/sessions/:id/remote.
+    let managedSettingsForPosture: {
+      permissions?: { defaultMode?: unknown; disableAutoMode?: unknown } | null
+      env?: Record<string, unknown> | null
+    } | null = null
+    try {
+      const { getSettingsForSource } = await import(
+        '../utils/settings/settings.js'
+      )
+      managedSettingsForPosture = getSettingsForSource('policySettings') ?? null
+    } catch {
+      managedSettingsForPosture = null
+    }
+    hostReports = buildRunnerHostPosture(
+      hostConfigSnapshot,
+      managedSettingsForPosture,
+    )
     governedGitConfigSeed = await captureGovernedGitConfigSeed(onDebug)
   } catch (startupErr) {
     await reportAndDeregisterOnPostRegisterFailure(startupErr, {

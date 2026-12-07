@@ -783,6 +783,9 @@ describe('Wave 4A (2.1.333–2.1.334): Background Daemon', () => {
     const prevSilence = process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS
     try {
       delete process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS
+      // Updated in 2.1.336 (#210): default silence timeout is 30_000ms; '0' disables it.
+      expect(getWebFetchSilenceMs()).toBe(30_000)
+      process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS = '0'
       expect(getWebFetchSilenceMs()).toBe(0)
       process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS = '250'
       expect(getWebFetchSilenceMs()).toBe(1000)

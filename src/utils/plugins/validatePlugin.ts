@@ -3798,7 +3798,63 @@ export async function validatePluginContents(
     results.push(unsafePathResult)
   }
 
+  // Official 2.1.336 #134: warn when a plugin has files in its `bin/` folder
+  // (claude.ai refuses a plugin with files in bin/, though Claude Code loads it).
+  const binDirWarning = await validatePluginBinFolderWarning(pluginDir)
+  if (binDirWarning !== null) {
+    results.push(binDirWarning)
+  }
+
   return results
+}
+
+const IGNORED_BIN_METADATA_FILES = new Set([
+  '.DS_Store',
+  'Thumbs.db',
+  'desktop.ini',
+  '__MACOSX',
+])
+
+export const PLUGIN_BIN_FOLDER_WARNING_MESSAGE =
+  'claude.ai refuses a plugin with files in its bin/ folder, though Claude Code loads it. To publish there, move the files to another folder and run them by path.'
+
+/**
+ * #134 (gold chunk-zw4j2vvw.js): emit a warning if the plugin directory has
+ * non-empty `bin/` folder contents. Under `--strict`, this warning causes exit 1.
+ */
+export async function validatePluginBinFolderWarning(
+  pluginDir: string,
+): Promise<ValidationResult | null> {
+  let topEntries: string[]
+  try {
+    topEntries = await readdir(pluginDir)
+  } catch {
+    return null
+  }
+  const binEntry = topEntries.find(name => name.toLowerCase() === 'bin')
+  if (!binEntry) return null
+  const binDir = path.join(pluginDir, binEntry)
+  let files: string[]
+  try {
+    files = (await readdir(binDir)).filter(
+      name => !IGNORED_BIN_METADATA_FILES.has(name),
+    )
+  } catch {
+    return null
+  }
+  if (files.length === 0) return null
+  return {
+    success: true,
+    errors: [],
+    warnings: [
+      {
+        path: 'bin',
+        message: PLUGIN_BIN_FOLDER_WARNING_MESSAGE,
+      },
+    ],
+    filePath: binDir,
+    fileType: 'plugin',
+  }
 }
 
 export const PLUGIN_MCPB_CACHE_SEGMENT = '.mcpb-cache'

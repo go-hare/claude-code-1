@@ -268,6 +268,97 @@ export function extractGlobBaseDirectory(pattern: string): {
   return { baseDir, relativePattern }
 }
 
+export type RelativeGlobSearchScope = {
+  sessionFolder: string
+  folders: string[]
+  searchDir: string
+  relativePattern: string
+  maxDepth: number | undefined
+}
+
+const GLOB_META_RE = /[*?[\]{}!\\]/
+
+/**
+ * Official 2.1.336 `hKo(pattern, cwd)` (#208) — narrow relative glob patterns
+ * that begin with literal folder segment(s) (e.g. `src/**\/*.ts`, `src/*.ts`)
+ * so ripgrep searches only that subfolder (and passes `--max-depth` when there
+ * is no `**` / brace / bracket / escape).
+ */
+export function extractRelativeGlobSearchScope(
+  pattern: string,
+  cwd: string,
+  opts?: {
+    platform?: string
+    noIgnore?: boolean
+    hidden?: boolean
+  },
+): RelativeGlobSearchScope | null {
+  const platform = opts?.platform ?? getPlatform()
+  const noIgnore =
+    opts?.noIgnore ??
+    isEnvTruthy(process.env.CLAUDE_CODE_GLOB_NO_IGNORE || 'true')
+  const hidden =
+    opts?.hidden ?? isEnvTruthy(process.env.CLAUDE_CODE_GLOB_HIDDEN || 'true')
+
+  if (
+    !cwd ||
+    platform === 'windows' ||
+    !noIgnore ||
+    !hidden ||
+    isAbsolute(pattern) ||
+    pattern.startsWith('#')
+  ) {
+    return null
+  }
+  const segments = pattern.split('/')
+  if (
+    segments.some(
+      seg => seg === '' || seg === '.' || seg === '..' || seg !== seg.trim(),
+    )
+  ) {
+    return null
+  }
+  const firstGlobIdx = segments.findIndex(seg => GLOB_META_RE.test(seg))
+  const folders =
+    firstGlobIdx === -1
+      ? segments.slice(0, -1)
+      : segments.slice(0, firstGlobIdx)
+  if (folders.length === 0) return null
+  const searchDir = join(cwd, ...folders)
+  if (isUncOrNtObjectPath(searchDir)) return null
+  const rest = segments.slice(folders.length)
+  if (rest.length === 0) return null
+  const relativePattern = `/${rest.join('/')}`
+  const maxDepth = /\*\*|[[\]{}\\]/.test(relativePattern)
+    ? undefined
+    : rest.length
+  return {
+    sessionFolder: cwd,
+    folders,
+    searchDir,
+    relativePattern,
+    maxDepth,
+  }
+}
+
+/** Verify every leading folder component under `baseDir` is a real non-symlink directory (`zKn`). */
+async function areLeadingFoldersPlainDirectories(
+  baseDir: string,
+  folders: readonly string[],
+): Promise<boolean> {
+  let current = baseDir
+  for (const seg of folders) {
+    current = join(current, seg)
+    try {
+      const st = await lstat(current)
+      if (!st.isDirectory()) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
 export async function glob(
   filePattern: string,
   cwd: string,
@@ -277,6 +368,10 @@ export async function glob(
 ): Promise<{ files: string[]; truncated: boolean; timedOut?: boolean }> {
   let searchDir = cwd
   let searchPattern = filePattern
+  let maxDepth: number | undefined
+
+  const noIgnore = isEnvTruthy(process.env.CLAUDE_CODE_GLOB_NO_IGNORE || 'true')
+  const hidden = isEnvTruthy(process.env.CLAUDE_CODE_GLOB_HIDDEN || 'true')
 
   // Handle absolute paths by extracting the base directory and converting to relative pattern
   // ripgrep's --glob flag only works with relative patterns
@@ -285,6 +380,24 @@ export async function glob(
     if (baseDir) {
       searchDir = baseDir
       searchPattern = relativePattern
+    }
+  } else {
+    // Official 2.1.336 (#208): narrow relative patterns like `src/**/*.ts` to
+    // their leading literal folder (`searchDir`) + `--max-depth` when safe.
+    const relativeScope = extractRelativeGlobSearchScope(filePattern, cwd, {
+      noIgnore,
+      hidden,
+    })
+    if (
+      relativeScope &&
+      (await areLeadingFoldersPlainDirectories(
+        relativeScope.sessionFolder,
+        relativeScope.folders,
+      ))
+    ) {
+      searchDir = relativeScope.searchDir
+      searchPattern = relativeScope.relativePattern
+      maxDepth = relativeScope.maxDepth
     }
   }
 
@@ -301,14 +414,13 @@ export async function glob(
   // --no-ignore: don't respect .gitignore (default true, set CLAUDE_CODE_GLOB_NO_IGNORE=false to respect .gitignore)
   // --hidden: include hidden files (default true, set CLAUDE_CODE_GLOB_HIDDEN=false to exclude)
   // Note: use || instead of ?? to treat empty string as unset (defaulting to true)
-  const noIgnore = isEnvTruthy(process.env.CLAUDE_CODE_GLOB_NO_IGNORE || 'true')
-  const hidden = isEnvTruthy(process.env.CLAUDE_CODE_GLOB_HIDDEN || 'true')
   const baseArgs = [
     '--files',
     '--glob',
     normalizedPattern,
     ...(noIgnore ? ['--no-ignore'] : []),
     ...(hidden ? ['--hidden'] : []),
+    ...(maxDepth === undefined ? [] : ['--max-depth', String(maxDepth)]),
     ...getRipgrepNoFollowAnyArgs(root),
   ]
 

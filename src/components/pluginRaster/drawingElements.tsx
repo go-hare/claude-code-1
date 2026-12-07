@@ -224,6 +224,7 @@ function PluginPressButton({
   variant,
   hover,
   component,
+  cardChildren,
 }: {
   plugin: string;
   handle: unknown;
@@ -236,6 +237,7 @@ function PluginPressButton({
   variant?: string;
   hover?: Record<string, unknown>;
   component?: string;
+  cardChildren?: ReactNode;
 }): ReactNode {
   const focusedPress = useContext(FocusedPressContext);
   const reportHeldFocus = useContext(HeldFocusRefContext);
@@ -245,6 +247,7 @@ function PluginPressButton({
   const hoverScope = usePluginHoverScope(plugin, hover);
   const hoverLit = hover !== undefined && (hoverScope.isScoped ? hoverScope.isHot : boxHovered);
   const hoverTextOverrides = hoverLit ? textStyleFrom(hover) : {};
+  const isCard = cardChildren !== undefined;
   return (
     <Box
       ref={boxRef}
@@ -280,6 +283,21 @@ function PluginPressButton({
         {state => {
           const inverse = state.focused || state.hovered || hasKeyboardFocus;
           const dim = dimColor === true && !inverse;
+          // #310: Picture card Button renders NO brackets, keeping a 1-col left focus/hover bar.
+          if (isCard) {
+            return (
+              <Box flexDirection="row" flexShrink={0}>
+                <Box width={1} flexShrink={0}>
+                  <Text color={inverse ? 'suggestion' : undefined} dimColor={!inverse}>
+                    {inverse ? '▎' : ' '}
+                  </Text>
+                </Box>
+                <Box flexDirection="column" flexShrink={1}>
+                  {cardChildren}
+                </Box>
+              </Box>
+            );
+          }
           if (plain === true) {
             return (
               <Text inverse={inverse} dimColor={dim} {...hoverTextOverrides}>
@@ -644,18 +662,123 @@ const PLUGIN_MARKDOWN_LINK_SCHEMES: ReadonlySet<string> = new Set(['https', 'htt
 
 const PLUGIN_MARKDOWN_LINK_DELAY_MS = 500;
 
+const PROGRESS_SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
+
+/**
+ * #308 (2.1.337): Mod `<Progress>` renderer. Renders a running spinner when
+ * `value` is omitted (indeterminate), or a filled progress bar when `value` is set.
+ */
+function PluginProgress({
+  label,
+  value,
+  max = 100,
+  valueText,
+}: {
+  label: string;
+  value?: number;
+  max?: number;
+  valueText?: string;
+}): ReactNode {
+  const [frame, setFrame] = useState(0);
+  const isRunning = value === undefined;
+  useEffect(() => {
+    if (!isRunning) return;
+    const timer = setInterval(() => {
+      setFrame(prev => (prev + 1) % PROGRESS_SPINNER_FRAMES.length);
+    }, 80);
+    timer.unref?.();
+    return () => clearInterval(timer);
+  }, [isRunning]);
+  if (isRunning) {
+    const glyph = PROGRESS_SPINNER_FRAMES[frame % PROGRESS_SPINNER_FRAMES.length] ?? '⠋';
+    return (
+      <Text>
+        <Text color="suggestion">{glyph}</Text>
+        {` ${label}`}
+        {valueText !== undefined ? ` (${valueText})` : ''}
+      </Text>
+    );
+  }
+  const safeMax = max > 0 ? max : 100;
+  const pct = Math.max(0, Math.min(1, value / safeMax));
+  const width = 16;
+  const filled = Math.round(pct * width);
+  const bar = `${'█'.repeat(filled)}${'░'.repeat(Math.max(0, width - filled))}`;
+  const suffix = valueText ?? `${Math.round(pct * 100)}%`;
+  return (
+    <Box flexDirection="column">
+      <Text>{label}</Text>
+      <Text dimColor>{`${bar} ${suffix}`}</Text>
+    </Box>
+  );
+}
+
+/**
+ * #308 (2.1.337): Mod `<Box overflowY="scroll">` inside a Pane takes remaining
+ * rows and displays a remaining-rows indicator below when content overflows.
+ */
+function PluginScrollableYBox({
+  children,
+  layoutProps,
+  elementKey,
+  elementPlugin,
+}: {
+  children: ReactNode;
+  layoutProps: Record<string, unknown>;
+  elementKey?: string;
+  elementPlugin?: string;
+}): ReactNode {
+  const outerRef = useRef<DOMElement | null>(null);
+  const innerRef = useRef<DOMElement | null>(null);
+  const outerHeight = useYogaMeasure(() => measurePluginClientBox(outerRef.current).height);
+  const innerHeight = useYogaMeasure(() => measurePluginClientBox(innerRef.current).height);
+  const remainingRows = outerHeight > 0 && innerHeight > outerHeight ? Math.max(0, innerHeight - outerHeight) : 0;
+  return (
+    <Box flexDirection="column" flexGrow={1} minHeight={0}>
+      <Box
+        ref={outerRef}
+        flexDirection="column"
+        flexGrow={1}
+        minHeight={0}
+        overflow="hidden"
+        {...(elementKey !== undefined && { elementKey })}
+        {...(elementPlugin !== undefined && { elementPlugin })}
+        {...layoutFrom(layoutProps)}
+      >
+        <Box ref={innerRef} flexDirection="column" flexShrink={0}>
+          {children}
+        </Box>
+      </Box>
+      {remainingRows > 0 && (
+        <Text dimColor wrap="truncate-end">
+          {`↓ ${remainingRows} more ${remainingRows === 1 ? 'row' : 'rows'}`}
+        </Text>
+      )}
+    </Box>
+  );
+}
+
+type MarkdownWithPathsProps = Parameters<typeof Markdown>[0] & {
+  marksPaths?: boolean;
+  linkSchemes?: ReadonlySet<string>;
+};
+
+const MarkdownWithPaths = Markdown as (props: MarkdownWithPathsProps) => ReactNode;
+
 function PluginMarkdown({
   text,
   dimColor,
   press,
   elementKey,
   pressableLinks,
+  marksPaths,
 }: {
   text: string;
   dimColor?: boolean;
   press?: { plugin: string; handle: unknown };
   elementKey?: string;
   pressableLinks?: unknown;
+  marksPaths?: boolean;
 }): ReactNode {
   const clock = useContext(ClockContext);
   const selection = useSelection();
@@ -664,12 +787,14 @@ function PluginMarkdown({
   const latestPressRef = useRef({ press, pressableLinks });
   latestPressRef.current = { press, pressableLinks };
   useEffect(() => () => cancelPendingRef.current?.(), []);
-  const markdownProps = {
+  const markdownProps: MarkdownWithPathsProps = {
+    children: text,
     dimColor,
     linkSchemes: PLUGIN_MARKDOWN_LINK_SCHEMES,
     stripPromptTags: false,
+    ...(marksPaths !== undefined ? { marksPaths } : { marksPaths: true }),
   };
-  const body = <Markdown {...markdownProps}>{text}</Markdown>;
+  const body = <MarkdownWithPaths {...markdownProps} />;
   if (press === undefined) {
     return elementKey === undefined ? (
       body
@@ -1102,10 +1227,25 @@ export function DrawingNode({
   if (type === 'Button') {
     const press = pressOf(node, owner);
     if (press === undefined) return null;
-    const childLabel = childList(node, props)
-      .filter((child): child is string => typeof child === 'string')
-      .join('');
+    const rawChildren = childList(node, props);
+    const hasCardChildren = rawChildren.some(
+      child => typeof child !== 'string' && !(isRecord(child) && child.type === 'Text'),
+    );
+    const childLabel = rawChildren.filter((child): child is string => typeof child === 'string').join('');
     const buttonHover = isRecord(node.hover) ? node.hover : isRecord(props.hover) ? props.hover : undefined;
+    const cardChildren = hasCardChildren
+      ? rawChildren.map((child, i) => (
+          <DrawingNode
+            key={i}
+            node={child}
+            plugin={owner}
+            requestId={req}
+            index={i}
+            engine={engine}
+            component={component}
+          />
+        ))
+      : undefined;
     return (
       <PluginPressButton
         plugin={press.plugin}
@@ -1119,6 +1259,7 @@ export function DrawingNode({
         variant={stringProp(props, node, 'variant')}
         hover={buttonHover}
         component={component}
+        cardChildren={cardChildren}
       />
     );
   }
@@ -1176,6 +1317,16 @@ export function DrawingNode({
       />
     );
   }
+  if (type === 'Progress') {
+    return (
+      <PluginProgress
+        label={stringProp(props, node, 'label') ?? ''}
+        value={numberProp(props, node, 'value')}
+        max={numberProp(props, node, 'max')}
+        valueText={stringProp(props, node, 'valueText')}
+      />
+    );
+  }
   if (type === 'Markdown') {
     const text = stringProp(props, node, 'text') ?? '';
     return (
@@ -1185,6 +1336,7 @@ export function DrawingNode({
         press={'press' in node ? pressOf(node, owner) : undefined}
         elementKey={key}
         pressableLinks={props.pressableLinks}
+        marksPaths={boolProp(props, 'marksPaths')}
       />
     );
   }
@@ -1252,6 +1404,20 @@ export function DrawingNode({
       ? node.group.plugin
       : owner;
   const hover = isRecord(node.hover) ? node.hover : isRecord(props.hover) ? props.hover : undefined;
+  if (type === 'Box' && props.overflowY === 'scroll') {
+    const layoutProps = { ...props };
+    delete layoutProps.key;
+    delete layoutProps.overflowY;
+    return (
+      <PluginScrollableYBox
+        layoutProps={layoutProps}
+        elementKey={key !== undefined ? String(key) : undefined}
+        elementPlugin={owner}
+      >
+        {mapped}
+      </PluginScrollableYBox>
+    );
+  }
   if (type === 'Box' && key !== undefined) {
     const live = seenKeys === undefined || !seenKeys.has(key);
     if (seenKeys !== undefined) seenKeys.add(key);

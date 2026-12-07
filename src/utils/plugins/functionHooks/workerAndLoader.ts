@@ -74,6 +74,14 @@ import {
   setSessionAwakeHold,
 } from './runtimeWave334.js'
 import {
+  getActiveSessionStartFrame,
+  validateLateSessionStartHooks,
+} from './runtimeWave337.js'
+import {
+  closeAllHeldProcesses,
+  closeHeldProcessesForEnvironment,
+} from './processAndIo.js'
+import {
   claudeCodeModule,
   closeCallStreamsForEnvironment,
   createClaudeCodeExports,
@@ -213,6 +221,7 @@ export function setLoadedFunctionHooksModules(
     forgetPluginOwnedMcpServers(name)
   }
   fhState().pluginMcpConnections.clear()
+  void closeAllHeldProcesses('unload')
   fhState().pluginStore.clear()
   fhState().skipFirstLog.clear()
   fhState().skipPersistOnce.clear()
@@ -385,8 +394,13 @@ export class FunctionHooksWorkerClient
   private resolveCounter = 0
   private workerExited = false
   private workerExitCode = 0
+  private workerOnline = false
   private terminatePromise: Promise<number> | undefined
   culpritPlugin?: string
+
+  get isOnline(): boolean {
+    return this.workerOnline
+  }
 
   private runInOwnerSession<T>(fn: () => T): T {
     const owner = this.ownerSessionRef?.deref()
@@ -400,8 +414,9 @@ export class FunctionHooksWorkerClient
     const activeRoot = getActiveSessionFromAls()?.root
     this.ownerSessionRef = activeRoot ? new WeakRef(activeRoot) : undefined
     const stamp = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
+    const marks = new SharedArrayBuffer(3 * Int32Array.BYTES_PER_ELEMENT)
     this.worker = new Worker(resolveFunctionHooksWorkerUrl(), {
-      workerData: { stamp },
+      workerData: { stamp, marks },
       env: buildScrubbedWorkerEnv(),
     })
     this.worker.unref()
@@ -429,6 +444,64 @@ export class FunctionHooksWorkerClient
 
   private handleWorkerMessage(message: WorkerReply): void {
     if (this.died !== undefined) return
+    if (message.type === 'online') {
+      this.workerOnline = true
+      return
+    }
+    if (message.type === 'hooked') {
+      const envId = message.environmentId ?? ''
+      const registered = Array.isArray(message.registered)
+        ? (message.registered as Array<{
+            pattern?: unknown
+            matcher?: unknown
+          }>)
+        : []
+      const patterns = registered
+        .map(item => (typeof item?.pattern === 'string' ? item.pattern : ''))
+        .filter(Boolean)
+      if (envId !== '' && patterns.length > 0) {
+        const target = fhState().loadedModules.find(
+          mod =>
+            (mod.environmentId ?? mod.name) === envId || mod.name === envId,
+        )
+        if (target) {
+          const nextPatterns = [...target.patterns]
+          const nextHooks = [...(target.hooks ?? [])]
+          for (const item of registered) {
+            if (typeof item?.pattern !== 'string') continue
+            if (!nextPatterns.includes(item.pattern)) {
+              nextPatterns.push(item.pattern)
+            }
+            nextHooks.push({
+              pattern: item.pattern,
+              matcher: item.matcher,
+              hook: () => undefined,
+            })
+          }
+          target.patterns = nextPatterns
+          target.hooks = nextHooks
+          fhState().hookRegistrationEpoch += 1
+        }
+        this.post({
+          type: 'hooks_taken',
+          environmentId: envId,
+          patterns,
+        })
+      }
+      return
+    }
+    if (message.type === 'next_abort' || message.type === 'next_close') {
+      const job = this.inFlight.get(message.id ?? -1)
+      const nextId = message.nextId ?? -1
+      const openStream = job?.openedNextStreams?.get(nextId)
+      if (openStream) {
+        job?.openedNextStreams?.delete(nextId)
+        if (typeof openStream.return === 'function') {
+          void Promise.resolve(openStream.return(undefined)).catch(() => {})
+        }
+      }
+      return
+    }
     if (message.type === 'log') {
       const level =
         message.level === 'error' || message.level === 'warn'
@@ -806,6 +879,7 @@ export class FunctionHooksWorkerClient
         )
       }
     }
+    void closeAllHeldProcesses('unload')
     for (const port of this.ports.values()) port.close()
     this.ports.clear()
     // Terminate runaway/dead worker threads so they never leak or keep the event loop alive
@@ -1568,6 +1642,7 @@ export class FunctionHooksWorkerClient
         )
       }
     }
+    void closeAllHeldProcesses('unload')
     for (const port of this.ports.values()) port.close()
     this.ports.clear()
     return this.terminateWorker()
@@ -1631,6 +1706,7 @@ export function unloadModule(name: string): void {
   forgetPluginSessionAuthHandles(name)
   themeClearOnUnload(name)
   closeCallStreamsForEnvironment(name)
+  void closeHeldProcessesForEnvironment(name)
   setSessionAwakeHold(name, false)
   fhState().ownedTables.delete(name)
   fhState().resolvedTables.delete(name)
@@ -3626,6 +3702,7 @@ async function recordRegisterPatterns(
   await warmLazyRuntimeModules()
   const nativeModule = resolveNativeBuiltinHooksModule(plugin)
   let source = ''
+  let scannedHooks: string[] | undefined
   let loaded: { register?: unknown }
   let vmContext: Context | undefined
   const registerFilePath =
@@ -3657,6 +3734,7 @@ async function recordRegisterPatterns(
       )
       return null
     }
+    scannedHooks = scanned.patterns
     try {
       const result = await loadRegisterNamespace(plugin, modulePath)
       loaded = result.namespace
@@ -3675,6 +3753,8 @@ async function recordRegisterPatterns(
   const patterns: string[] = []
   const hooks: LoadedFunctionHook[] = []
   const seen = new Set<string>()
+  const told = new WeakSet<LoadedFunctionHook>()
+  let isRegistered = false
   const on = (
     pattern: unknown,
     matcherOrHook?: unknown,
@@ -3683,8 +3763,25 @@ async function recordRegisterPatterns(
     if (typeof pattern !== 'string') {
       throw new Error(`${plugin.name}: on() pattern is not a string`)
     }
+    const activeStartFrame = getActiveSessionStartFrame(plugin.name)
+    if (isRegistered && activeStartFrame === undefined) {
+      throw new Error(
+        `${plugin.name}: on("${pattern}") after register() returned: on() is for register() and a running session.start hook`,
+      )
+    }
     const parsed = parseFunctionHookPattern(pattern)
     if (!parsed.ok) throw new Error(`${plugin.name}: on(): ${parsed.reason}`)
+    if (activeStartFrame !== undefined) {
+      validateLateSessionStartHooks(
+        {
+          pluginName: plugin.name,
+          ...(scannedHooks !== undefined
+            ? { scan: { hooks: scannedHooks } }
+            : {}),
+        },
+        [pattern],
+      )
+    }
     const hook = maybeHook === undefined ? matcherOrHook : maybeHook
     const matcher = maybeHook === undefined ? undefined : matcherOrHook
     if (typeof hook !== 'function') {
@@ -3731,8 +3828,39 @@ async function recordRegisterPatterns(
       hook: wrappedHook,
     }
     hooks.push(recorded)
+    if (isRegistered && activeStartFrame !== undefined) {
+      activeStartFrame.onLateRegistered?.(pattern)
+      const liveMod = fhState().loadedModules.find(
+        mod => mod.name === plugin.name && mod.status !== 'unloaded',
+      )
+      if (liveMod) {
+        liveMod.patterns = [...liveMod.patterns, pattern]
+        liveMod.hooks = [...(liveMod.hooks ?? []), recorded]
+        fhState().hookRegistrationEpoch += 1
+        queueMicrotask(() => {
+          told.add(recorded)
+          fhState().functionHooksHost.hooked?.(
+            liveMod.environmentId ?? liveMod.name,
+            [
+              {
+                pattern: recorded.pattern,
+                ...(recorded.matcher !== undefined && {
+                  matcher: recorded.matcher,
+                }),
+                ...(recorded.catch !== undefined && { caught: true as const }),
+              },
+            ],
+          )
+        })
+      }
+    }
     return {
       catch(handler: unknown) {
+        if (told.has(recorded)) {
+          throw new Error(
+            `${plugin.name}: on("${pattern}").catch() too late: .catch() goes on the same statement as its on()`,
+          )
+        }
         if (typeof handler !== 'function') {
           throw new Error(
             `${plugin.name}: on("${pattern}").catch() takes a function`,
@@ -3772,6 +3900,8 @@ async function recordRegisterPatterns(
     )
     return null
   }
+  isRegistered = true
+  for (const h of hooks) told.add(h)
   const surfaceModules =
     source !== '' && plugin.path !== BUILTIN_MARKETPLACE_NAME
       ? loadScannedSurfaceModules(

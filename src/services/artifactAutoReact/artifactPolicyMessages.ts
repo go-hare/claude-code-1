@@ -89,3 +89,99 @@ export function formatArtifactPolicyError(params: {
 }): string {
   return `${formatArtifactPolicyUserMessage(params)}\n\n${formatArtifactPolicyToolGuidance(params)}`
 }
+
+/**
+ * Official 2.1.337 (#313) `ayc` & `Xm` (`chunk-kttjp23y.js@261400`):
+ * Describe an artifact's audience and publish confirmation text accurately so
+ * already-shared (`shared_live`, `org`, `users`, `public`, `unknown`)
+ * artifacts are NEVER called "private".
+ */
+export type ArtifactAudienceShareInfo = {
+  mode?: 'owner' | 'org' | 'users' | 'public' | 'agent_scoped' | 'unknown'
+  isSharedLive?: boolean
+  title?: string
+}
+
+export function describeArtifactAudience(
+  share?: ArtifactAudienceShareInfo,
+): string {
+  if (share?.isSharedLive === true && (!share.mode || share.mode === 'owner')) {
+    return 'shared (other people can open it)'
+  }
+  switch (share?.mode) {
+    case undefined:
+    case 'owner':
+      return 'private to the user'
+    case 'unknown':
+      return 'shared, audience unrecognized'
+    case 'org':
+      return 'shared with your organization'
+    case 'users':
+      return 'shared with specific people'
+    case 'public':
+      return 'shared publicly'
+    case 'agent_scoped':
+      return 'shared with agents'
+  }
+}
+
+export function formatArtifactPublishConfirmation(params: {
+  isUpdate: boolean
+  title?: string
+  fileName?: string
+  share?: ArtifactAudienceShareInfo
+}): { lead: string; audienceNote: string; isPrivate: boolean } {
+  const audienceNote = describeArtifactAudience(params.share)
+  const isPrivate =
+    !params.isUpdate &&
+    params.share?.isSharedLive !== true &&
+    (params.share?.mode === undefined || params.share.mode === 'owner')
+  if (params.isUpdate) {
+    const title = params.share?.title || params.title
+    const lead = title
+      ? `update the artifact "${title}"`
+      : params.fileName
+        ? `update an existing artifact from "${params.fileName}"`
+        : 'update an existing artifact'
+    return {
+      lead,
+      audienceNote,
+      isPrivate:
+        params.share?.isSharedLive !== true &&
+        (params.share?.mode === undefined || params.share.mode === 'owner'),
+    }
+  }
+  const label = params.title || params.fileName
+  return {
+    lead: label ? `publish "${label}" as an artifact` : 'publish an artifact',
+    audienceNote,
+    isPrivate,
+  }
+}
+
+/**
+ * Official 2.1.337 (#357): format Artifact login error with gateway awareness.
+ * When the session runs behind an LLM gateway (`provider === 'gateway'` or
+ * `CLAUDE_CODE_USE_GATEWAY`), NEVER advise unsetting `ANTHROPIC_AUTH_TOKEN` or
+ * `ANTHROPIC_API_KEY` (which the session's gateway itself depends on).
+ */
+export function formatArtifactLoginError(params: {
+  provider?: string
+  env?: NodeJS.ProcessEnv
+  feature?: string
+}): string {
+  const env = params.env ?? process.env
+  const feature = params.feature ?? 'Artifacts'
+  const isGateway =
+    params.provider === 'gateway' || isEnvTruthy(env.CLAUDE_CODE_USE_GATEWAY)
+  if (isGateway) {
+    return `${feature} requires a claude.ai account sign-in. This session is using an LLM gateway, which does not support ${feature}. Do not unset your gateway credentials in this session — sign in with a claude.ai account in a separate session to use ${feature}.`
+  }
+  if (env.ANTHROPIC_API_KEY) {
+    return `${feature} requires a claude.ai account sign-in. ANTHROPIC_API_KEY is set, so this session is using API-key auth — unset it (or run in a shell without it) to use ${feature}.`
+  }
+  if (env.ANTHROPIC_AUTH_TOKEN) {
+    return `${feature} requires a claude.ai account sign-in. ANTHROPIC_AUTH_TOKEN is set, so this session is using API-key auth — unset it (or run in a shell without it) to use ${feature}.`
+  }
+  return `${feature} requires a claude.ai account sign-in. Run \`claude auth login\` to sign in.`
+}

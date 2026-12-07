@@ -38,7 +38,14 @@
 
 import type { CallToolResult } from '@modelcontextprotocol/server'
 import { randomUUID } from 'node:crypto'
+import {
+  clampAppTier,
+  classifyAppSafetyCategory,
+  getMaxTierForApp,
+} from './appTiers.js'
 import type { FrontmostApp } from './executor.js'
+import { pruneExpiredComputerUseGrants } from './grantExpiry.js'
+import { validateAppAccessReasonInput } from './safetyRules.js'
 
 /** Detect actual image MIME type from base64 data by decoding the magic bytes. */
 function detectMimeFromBase64(b64: string): string {
@@ -672,18 +679,18 @@ async function runInputActionGates(
     // is wrong (nothing is allowed; use Chrome MCP). At "click", the
     // mouse_full/keyboard-specific messages apply.
     if (frontmostTier === 'read') {
-      // tier "read" is not category-unique (browser AND trading map to it) —
-      // re-look-up so the CiC hint only shows for actual browsers.
+      // tier "read" is not category-unique (browser, remote_desktop, artifact-app, trading)
       const isBrowser =
-        getDeniedCategoryForApp(frontmost.bundleId, frontmost.displayName) ===
-        'browser'
+        classifyAppSafetyCategory(
+          frontmost.bundleId,
+          frontmost.displayName,
+          overrides.holdRemoteDesktops,
+        ) === 'browser'
       return errorResult(
         `"${frontmost.displayName}" is granted at tier "read" — ` +
           `visible in screenshots only, no clicks or typing.` +
           (isBrowser
-            ? ' Use the Claude-in-Chrome MCP for browser interaction (tools ' +
-              'named `mcp__Claude_in_Chrome__*`; load via SearchExtraTools if ' +
-              'deferred).'
+            ? ` ${getBrowserTierGuidance(overrides.hostHasOwnBrowser)}`
             : ' No interaction is permitted; ask the user to take any ' +
               'actions in this app themselves.') +
           TIER_ANTI_SUBVERSION,
@@ -898,12 +905,18 @@ async function runHitTestGate(
     )
   }
   const isBrowser =
-    getDeniedCategoryForApp(target.bundleId, target.displayName) === 'browser'
+    classifyAppSafetyCategory(
+      target.bundleId,
+      target.displayName,
+      overrides.holdRemoteDesktops,
+    ) === 'browser'
   return errorResult(
     `Click at these coordinates would land on "${target.displayName}", ` +
       `which is granted at tier "read" (screenshots only, no interaction). ` +
       (isBrowser
-        ? 'Use the Claude-in-Chrome MCP for browser interaction.'
+        ? overrides.hostHasOwnBrowser
+          ? HOST_OWN_BROWSER_GUIDANCE
+          : 'Use the Claude-in-Chrome MCP for browser interaction.'
         : 'Ask the user to take any actions in this app themselves.') +
       TIER_ANTI_SUBVERSION,
     'tier_insufficient',
@@ -1082,9 +1095,27 @@ async function releaseHeldMouse(
  * Exported for `bindSessionContext` in mcpServer.ts so the async lock gate
  * uses the same set as the sync one.
  */
+/**
+ * Official 2.1.336 (#197) `vt` (`chunk-5764e5e4.js@23161`): browser guidance
+ * when `overrides.hostHasOwnBrowser === true` (e.g. Claude Desktop built-in browser).
+ */
+export const HOST_OWN_BROWSER_GUIDANCE =
+  'To navigate, click or type on a website, use your browser tools: the built-in browser, or Claude in Chrome (tools named `mcp__claude-in-chrome__*`; load via ToolSearch if deferred).'
+
+const DEFAULT_BROWSER_MCP_GUIDANCE =
+  'Use the Claude-in-Chrome MCP for browser interaction (tools named `mcp__claude-in-chrome__*`; load via ToolSearch if deferred).'
+
+function getBrowserTierGuidance(hostHasOwnBrowser?: boolean): string {
+  return hostHasOwnBrowser
+    ? HOST_OWN_BROWSER_GUIDANCE
+    : DEFAULT_BROWSER_MCP_GUIDANCE
+}
+
 export function defersLockAcquire(toolName: string): boolean {
   return (
-    toolName === 'request_access' || toolName === 'list_granted_applications'
+    toolName === 'request_access' ||
+    toolName === 'list_granted_applications' ||
+    toolName === 'list_apps'
   )
 }
 
@@ -1357,7 +1388,10 @@ async function handleRequestAccess(
       // Upfront guidance so the model knows what each tier allows BEFORE
       // hitting the gate. Only included when something was tier-restricted.
       ...(grantedTieredApps.length > 0 && {
-        tierGuidance: buildTierGuidanceMessage(grantedTieredApps),
+        tierGuidance: buildTierGuidanceMessage(grantedTieredApps, {
+          holdRemoteDesktops: overrides.holdRemoteDesktops,
+          hostHasOwnBrowser: overrides.hostHasOwnBrowser,
+        }),
       }),
       screenshotFiltering: adapter.executor.capabilities.screenshotFiltering,
       // Where each granted app currently has open windows, across monitors.
@@ -1582,18 +1616,29 @@ async function buildAccessRequest(
  * inline in the okJson response so the model knows upfront what it can
  * do with each app, instead of learning by hitting the tier gate.
  */
-function buildTierGuidanceMessage(tiered: TieredApp[]): string {
-  // tier "read" is not category-unique — split so browsers get the CiC hint
-  // and trading platforms get "ask the user" instead.
+function buildTierGuidanceMessage(
+  tiered: TieredApp[],
+  opts?: { holdRemoteDesktops?: boolean; hostHasOwnBrowser?: boolean },
+): string {
+  // tier "read" is not category-unique — split so browsers get the browser hint
+  // and trading/remote_desktop/artifact-app get "ask the user" instead.
   const readBrowsers = tiered.filter(
     t =>
       t.tier === 'read' &&
-      getDeniedCategoryForApp(t.bundleId, t.displayName) === 'browser',
+      classifyAppSafetyCategory(
+        t.bundleId,
+        t.displayName,
+        opts?.holdRemoteDesktops,
+      ) === 'browser',
   )
   const readOther = tiered.filter(
     t =>
       t.tier === 'read' &&
-      getDeniedCategoryForApp(t.bundleId, t.displayName) !== 'browser',
+      classifyAppSafetyCategory(
+        t.bundleId,
+        t.displayName,
+        opts?.holdRemoteDesktops,
+      ) !== 'browser',
   )
   const clickTier = tiered.filter(t => t.tier === 'click')
 
@@ -1605,9 +1650,11 @@ function buildTierGuidanceMessage(tiered: TieredApp[]): string {
       `${names} ${readBrowsers.length === 1 ? 'is a browser' : 'are browsers'} — ` +
         `granted at tier "read" (visible in screenshots only; no clicks or ` +
         `typing). You can read what's on screen but cannot navigate, click, ` +
-        `or type into ${readBrowsers.length === 1 ? 'it' : 'them'}. For browser ` +
-        `interaction, use the Claude-in-Chrome MCP (tools named ` +
-        `\`mcp__Claude_in_Chrome__*\`; load via SearchExtraTools if deferred).`,
+        `or type into ${readBrowsers.length === 1 ? 'it' : 'them'}. ` +
+        (opts?.hostHasOwnBrowser
+          ? HOST_OWN_BROWSER_GUIDANCE
+          : `For browser interaction, use the Claude-in-Chrome MCP (tools named ` +
+            `\`mcp__claude-in-chrome__*\`; load via ToolSearch if deferred).`),
     )
   }
 
@@ -1877,7 +1924,10 @@ async function handleRequestTeachAccess(
         },
       }),
       ...(grantedTieredApps.length > 0 && {
-        tierGuidance: buildTierGuidanceMessage(grantedTieredApps),
+        tierGuidance: buildTierGuidanceMessage(grantedTieredApps, {
+          holdRemoteDesktops: overrides.holdRemoteDesktops,
+          hostHasOwnBrowser: overrides.hostHasOwnBrowser,
+        }),
       }),
       teachModeActive,
       screenshotFiltering: adapter.executor.capabilities.screenshotFiltering,
@@ -4178,25 +4228,67 @@ export async function handleToolCall(
   //
   // `.some()` guard keeps the hot path (empty deny list, no legacy grants)
   // zero-alloc.
-  const userDeniedSet = new Set(rawOverrides.userDeniedBundleIds)
-  const overrides: ComputerUseOverrides = rawOverrides.allowedApps.some(
+  const prunedOverrides: ComputerUseOverrides =
+    rawOverrides.lastComputerUseAt !== undefined ||
+    rawOverrides.grantFlagTimestamps !== undefined
+      ? (() => {
+          const pruned = pruneExpiredComputerUseGrants({
+            allowedApps: rawOverrides.allowedApps,
+            grantFlags: rawOverrides.grantFlags,
+            grantFlagTimestamps: rawOverrides.grantFlagTimestamps,
+            lastComputerUseAt: rawOverrides.lastComputerUseAt,
+          })
+          return {
+            ...rawOverrides,
+            allowedApps: pruned.allowedApps,
+            grantFlags: pruned.grantFlags,
+            grantFlagTimestamps: pruned.grantFlagTimestamps,
+          }
+        })()
+      : rawOverrides
+
+  const userDeniedSet = new Set(prunedOverrides.userDeniedBundleIds)
+  const needsClamp = (
+    a: ComputerUseOverrides['allowedApps'][number],
+  ): boolean => {
+    if (a.tier === undefined) return true
+    const maxTier = getMaxTierForApp(
+      a.bundleId,
+      a.displayName,
+      prunedOverrides.holdRemoteDesktops === true,
+    )
+    // Non-raisable read-only apps (browsers, trading, remote_desktop, artifact-app.*)
+    // are always clamped to 'read'.
+    if (maxTier === 'read' && a.tier !== 'read') return true
+    return false
+  }
+  const overrides: ComputerUseOverrides = prunedOverrides.allowedApps.some(
     a =>
-      a.tier === undefined ||
+      needsClamp(a) ||
       userDeniedSet.has(a.bundleId) ||
       isPolicyDenied(a.bundleId, a.displayName),
   )
     ? {
-        ...rawOverrides,
-        allowedApps: rawOverrides.allowedApps
+        ...prunedOverrides,
+        allowedApps: prunedOverrides.allowedApps
           .filter(a => !userDeniedSet.has(a.bundleId))
           .filter(a => !isPolicyDenied(a.bundleId, a.displayName))
-          .map(a =>
-            a.tier !== undefined
-              ? a
-              : { ...a, tier: getDefaultTierForApp(a.bundleId, a.displayName) },
-          ),
+          .map(a => {
+            const maxTier = getMaxTierForApp(
+              a.bundleId,
+              a.displayName,
+              prunedOverrides.holdRemoteDesktops === true,
+            )
+            if (a.tier === undefined) {
+              return { ...a, tier: maxTier }
+            }
+            if (maxTier === 'read' && a.tier !== 'read') {
+              return { ...a, tier: clampAppTier(a.tier, maxTier) }
+            }
+            return a
+          }),
       }
-    : rawOverrides
+    : prunedOverrides
 
   // ─── Gate 1: kill switch ─────────────────────────────────────────────
   if (adapter.isDisabled()) {
@@ -4210,13 +4302,24 @@ export async function handleToolCall(
   // Accessibility + Screen Recording on macOS. Pure check — no dialog,
   // no relaunch. `request_access` is exempted: it threads the ungranted
   // state through to the renderer, which shows a TCC toggle panel instead
-  // of the app list. Every other tool short-circuits here.
+  // of the app list. Official 2.1.336 (#190): `list_apps` may also run
+  // before TCC grant when `adapter.getAppNamesList` is provided.
   const osPerms = await adapter.ensureOsPermissions()
+  const fastAppNamesList =
+    name === 'list_apps' &&
+    (!osPerms.granted || process.platform === 'win32') &&
+    adapter.getAppNamesList !== undefined
+      ? await adapter.getAppNamesList()
+      : undefined
   let tccState: { accessibility: boolean; screenRecording: boolean } | undefined
   if (!osPerms.granted) {
     // Both request_* tools thread tccState through to the renderer's
-    // TCC toggle panel. Every other tool short-circuits.
-    if (name !== 'request_access' && name !== 'request_teach_access') {
+    // TCC toggle panel; `list_apps` with `getAppNamesList` also bypasses TCC.
+    if (
+      name !== 'request_access' &&
+      name !== 'request_teach_access' &&
+      fastAppNamesList === undefined
+    ) {
       return errorResult(
         'Accessibility and Screen Recording permissions are required. ' +
           'Call request_access to show the permission panel.',
@@ -4319,7 +4422,21 @@ export async function handleToolCall(
     // teach_step: blocking UI tool, also not batchable; needs subGates for
     // its action-execution phase.
     if (name === 'request_access') {
+      // Official 2.1.336 (#190): pre-validate `reason` string before running
+      const reasonErr = validateAppAccessReasonInput(name, args)
+      if (reasonErr !== null) {
+        return errorResult(reasonErr.message, 'bad_args')
+      }
       return await handleRequestAccess(adapter, a, overrides, tccState)
+    }
+    if (name === 'list_apps') {
+      if (fastAppNamesList !== undefined) {
+        return okJson({ apps: fastAppNamesList })
+      }
+      const installed = await adapter.executor.listInstalledApps()
+      return okJson({
+        apps: installed.map(app => app.displayName),
+      })
     }
     if (name === 'request_teach_access') {
       return await handleRequestTeachAccess(adapter, a, overrides, tccState)

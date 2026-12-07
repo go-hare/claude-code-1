@@ -76,7 +76,7 @@ describe('claude-api Admin API / CMEK densable 2.1.247 #5', () => {
   test('SKILL.md Quick Task Reference has Organization administration row', () => {
     const skill = readSkill('SKILL.md')
     expect(skill).toContain(
-      '**Organization administration (members, invites, workspaces, API keys, rate limit reports, usage and cost reports, service accounts, WIF resources, CMEK):**',
+      '**Organization administration (members, invites, workspaces, API keys, rate limit reports, usage and cost reports, service accounts, WIF resources, CMEK, user profiles):**',
     )
     expect(skill).toContain(
       'Read `shared/admin-api.md` - `client.beta.organization` endpoint/method table',

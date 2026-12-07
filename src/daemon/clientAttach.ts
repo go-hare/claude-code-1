@@ -1014,7 +1014,10 @@ export function formatBgAttachHeldExitNotice(opts: {
 }): string {
   const platform = opts.platform ?? process.platform
   const isTTY = opts.stdoutIsTTY ?? process.stdout.isTTY === true
-  if (!opts.daemonUp && !opts.viaService && platform !== 'win32' && isTTY) {
+  // Official 2.1.336 (#166) `chunk-yqc69m25.js@45659`: on macOS, launchd service
+  // defers auto-restart while active sessions run (preserving TCC folder grants).
+  const serviceRestart = opts.viaService === true && platform !== 'darwin'
+  if (!opts.daemonUp && !serviceRestart && platform !== 'win32' && isTTY) {
     return `${BG_ATTACH_HELD_EXIT_NOTICE}\n`
   }
   return ''
@@ -1029,12 +1032,14 @@ export function reportBgAttachHeldAtExit(opts: {
   platform?: NodeJS.Platform
   stdoutIsTTY?: boolean
 }): void {
+  const platform = opts.platform ?? process.platform
+  const serviceRestart = opts.viaService === true && platform !== 'darwin'
   const notice = formatBgAttachHeldExitNotice(opts)
   logEvent('tengu_bg_attach_held_at_exit', {
     loop_head: opts.reason === 'loop_head',
     first_attach: opts.reason === 'first_attach',
     daemon_up: opts.daemonUp,
-    service_restart: opts.viaService,
+    service_restart: serviceRestart,
     notice: notice !== '',
   })
   if (opts.alreadyInAlt) {

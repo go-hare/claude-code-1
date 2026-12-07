@@ -211,6 +211,34 @@ export function assertRunnerApiOk(
   throw err
 }
 
+export type ServerConflictKind = 'over' | 'taken'
+
+/**
+ * Official 2.1.335 `s2i(err)` (#15) — classify HTTP 409 conflict responses:
+ * - `session_not_active` -> `'over'` (archived/deleted)
+ * - `epoch_conflict` -> `'taken'` (reassigned to another runner)
+ */
+export function classifyConflictError(
+  err: unknown,
+): ServerConflictKind | undefined {
+  if (getHttpStatusFromError(err) !== 409) return undefined
+  const errorType =
+    err !== null &&
+    typeof err === 'object' &&
+    'errorType' in err &&
+    typeof (err as { errorType?: unknown }).errorType === 'string'
+      ? (err as { errorType: string }).errorType
+      : undefined
+  switch (errorType) {
+    case 'session_not_active':
+      return 'over'
+    case 'epoch_conflict':
+      return 'taken'
+    default:
+      return undefined
+  }
+}
+
 const WORK_ORDER_USED_REFUSAL = {
   cause:
     'this work order has already been used, or another runner already has its session',
@@ -511,6 +539,12 @@ export type SelfHostedRunnerApi = {
   ) => Promise<void>
 }
 
+export type RunnerHostReports = {
+  third_party_provider?: true
+  host_default_mode?: 'plan' | 'acceptEdits'
+  managed_disables_auto_mode?: true
+}
+
 export type CreateSelfHostedRunnerApiOpts = {
   baseUrl: string
   poolSecret: string
@@ -519,6 +553,8 @@ export type CreateSelfHostedRunnerApiOpts = {
   runnerVersion?: string
   /** Official 2.1.334 (#443): override the 60s default per-call wall-clock ceiling. */
   callLimitMs?: number
+  /** Official 2.1.337 (#400): host posture params reported on /v1/code/sessions/:id/remote. */
+  hostReports?: () => RunnerHostReports
 }
 
 function normalizeHint(raw: Record<string, unknown>): SpawnHint {
@@ -920,10 +956,15 @@ export function createSelfHostedRunnerApi(
     async getSessionRemoteConfig(sessionId, sessionToken, signal) {
       assertSafeId(sessionId, 'sessionId')
       debug(`[runner:api] GET /v1/code/sessions/${sessionId}/remote`)
+      const hostReportParams = opts.hostReports?.()
+      const hasParams =
+        hostReportParams !== undefined &&
+        Object.keys(hostReportParams).length > 0
       const res = await http.get(
         `${baseUrl}/v1/code/sessions/${sessionId}/remote`,
         {
           headers: sessionAuthHeaders(sessionToken),
+          ...(hasParams ? { params: hostReportParams } : {}),
           timeout: 15_000,
           signal,
           validateStatus: s => s < 500,

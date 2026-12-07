@@ -112,7 +112,29 @@ export function applyGitHostRewrites(
   return next
 }
 
-/** densable `Ejv` */
+const BITBUCKET_CANONICAL_HOST = 'bitbucket.org'
+const BITBUCKET_SSH_ALIAS_HOSTS = new Set([
+  'ssh.bitbucket.org',
+  'altssh.bitbucket.org',
+])
+
+/**
+ * Official 2.1.335 `hpe(host)` (#82/#86) — canonicalize `ssh.bitbucket.org`
+ * and `altssh.bitbucket.org` to `bitbucket.org` (when no explicit `:port`).
+ */
+export function canonicalizeBitbucketHost(host: string): string {
+  if (/:\d+$/.test(host)) return host
+  const lower = host.toLowerCase()
+  if (
+    lower === BITBUCKET_CANONICAL_HOST ||
+    BITBUCKET_SSH_ALIAS_HOSTS.has(lower)
+  ) {
+    return BITBUCKET_CANONICAL_HOST
+  }
+  return host
+}
+
+/** densable `Ejv` / 2.1.335 `WT` (#82/#86) */
 export function applyGitSshRewrites(
   url: string,
   hosts: Set<string> | string[],
@@ -122,9 +144,23 @@ export function applyGitSshRewrites(
     hosts instanceof Set ? hosts : new Set(hosts.map(h => h.toLowerCase()))
   if (set.size === 0) return url
   const m = url.match(/^https:\/\/([^/]+)\/(.+?)(?:\.git)?$/)
-  if (!m || !set.has(m[1]!.toLowerCase())) return url
-  const host = m[1]!.split(':')[0]!
-  const next = `git@${host}:${m[2]}`
+  if (!m) return url
+  const rawHost = m[1]!
+  const [hostOnly] = rawHost.split(':')
+  const lowerHost = rawHost.toLowerCase()
+  const bbAliases = [...set]
+    .filter(c => canonicalizeBitbucketHost(c) === BITBUCKET_CANONICAL_HOST)
+    .map(c => c.toLowerCase())
+    .filter(c => c !== BITBUCKET_CANONICAL_HOST)
+  const matchedAlias =
+    canonicalizeBitbucketHost(rawHost) === BITBUCKET_CANONICAL_HOST &&
+    !set.has(lowerHost)
+      ? bbAliases.includes(lowerHost)
+        ? lowerHost
+        : bbAliases[0]
+      : undefined
+  if (matchedAlias === undefined && !set.has(lowerHost)) return url
+  const next = `git@${matchedAlias ?? hostOnly}:${m[2]}`
   onDebug?.(`[runner:git] rewrote ${url} -> ${next} (--git-ssh-rewrite)`)
   return next
 }

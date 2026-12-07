@@ -56,6 +56,7 @@ export {
   checkKeyFocusMatchesFrontmost,
   defersLockAcquire,
   handleToolCall,
+  HOST_OWN_BROWSER_GUIDANCE,
   setComputerUseSessionHostResolver,
 } from './toolCalls.js'
 export type {
@@ -63,6 +64,46 @@ export type {
   CuCallToolResult,
   CuErrorKind,
 } from './toolCalls.js'
+
+export {
+  APP_TIER_RANK,
+  ARTIFACT_APP_BUNDLE_PREFIX,
+  clampAllowedAppGrants,
+  clampAppTier,
+  classifyAppSafetyCategory,
+  getMaxTierForApp,
+  isRemoteDesktopApp,
+} from './appTiers.js'
+export type {
+  ClampAllowedAppsOptions,
+  ExtendedAppCategory,
+} from './appTiers.js'
+
+export {
+  COMPUTER_USE_EXPIRING_GRANT_FLAGS,
+  COMPUTER_USE_GRANT_TTL,
+  computeGrantExpiryCutoffs,
+  pruneExpiredComputerUseGrants,
+} from './grantExpiry.js'
+export type {
+  ComputerUseGrantSnapshot,
+  ComputerUseGrantTtlConfig,
+  ExpiringCuGrantFlag,
+  PrunedComputerUseGrants,
+} from './grantExpiry.js'
+
+export {
+  formatClipboardMenuItemError,
+  formatFrontmostTypingGuardError,
+  formatSavePanelRestrictionError,
+  isBlockedClipboardMenuItem,
+  validateAppAccessReasonInput,
+} from './safetyRules.js'
+export type {
+  AppAccessReasonValidationError,
+  FrontmostTypingGuardReason,
+  SavePanelRestrictionReason,
+} from './safetyRules.js'
 
 export { bindSessionContext, createComputerUseMcpServer } from './mcpServer.js'
 export { buildComputerUseTools } from './tools.js'

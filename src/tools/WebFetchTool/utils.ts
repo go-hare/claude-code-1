@@ -4,6 +4,7 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from 'src/services/analytics/index.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/growthbook.js'
 import { queryHaiku, queryWithModel } from 'src/services/api/claude.js'
 import { type EffortValue, resolveAppliedEffort } from 'src/utils/effort.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
@@ -380,8 +381,73 @@ const MAX_HTTP_CONTENT_LENGTH = 10 * 1024 * 1024
 // Overridable via settings.webFetchHttpTimeoutMs (set in /web-tools panel).
 const DEFAULT_FETCH_TIMEOUT_MS = 60_000
 const DEFAULT_WEBFETCH_DEADLINE_MS = 300_000
+export const DEFAULT_WEBFETCH_SILENCE_MS = 30_000
 const MIN_WEBFETCH_SILENCE_MS = 1_000
 const MAX_SAFE_TIMEOUT_MS = 2_147_483_647
+const WEBFETCH_SILENCE_FLAG = 'tengu_humble_gosling'
+const DOMAIN_INFO_TIMEOUT_MS = 10_000
+
+export type DomainSafetyCheckResult =
+  | { status: 'allowed' }
+  | { status: 'blocked' }
+  | { status: 'check_failed'; error: Error; httpStatus?: number }
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false
+  }
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+/**
+ * Official 2.1.336 (#147) `OHs`: check domain safety via Anthropic's
+ * `/api/web/domain_info` preflight endpoint. Guards `res.status === 200 && isPlainObject(res.data)`
+ * so an HTTP proxy returning 200 with an HTML captive/block page reports
+ * `check_failed` instead of falsely reporting `blocked`.
+ */
+export async function checkDomainSafety(
+  domain: string,
+  cache: Map<string, boolean>,
+  signal: AbortSignal,
+): Promise<DomainSafetyCheckResult> {
+  if (cache.has(domain)) {
+    return { status: 'allowed' }
+  }
+  try {
+    const res = await axios.get(
+      `https://api.anthropic.com/api/web/domain_info?domain=${encodeURIComponent(domain)}`,
+      {
+        headers: { 'User-Agent': getWebFetchUserAgent() },
+        signal,
+        timeout: DOMAIN_INFO_TIMEOUT_MS,
+        validateStatus: () => true,
+      },
+    )
+    if (res.status === 200 && isPlainObject(res.data)) {
+      if (res.data.can_fetch === true) {
+        cache.set(domain, true)
+        return { status: 'allowed' }
+      }
+      if (res.data.can_fetch === false) {
+        return { status: 'blocked' }
+      }
+      return { status: 'blocked' }
+    }
+    const err = new Error(`Domain check gave no verdict (status ${res.status})`)
+    return { status: 'check_failed', error: err, httpStatus: res.status }
+  } catch (err) {
+    if (signal.aborted) {
+      throw err
+    }
+    const error = err instanceof Error ? err : new Error(String(err))
+    return {
+      status: 'check_failed',
+      error,
+      httpStatus: axios.isAxiosError(err) ? err.response?.status : undefined,
+    }
+  }
+}
 
 export function getWebFetchDeadlineMs(): number {
   const envRaw = process.env.CLAUDE_CODE_WEBFETCH_DEADLINE_MS
@@ -395,22 +461,34 @@ export function getWebFetchDeadlineMs(): number {
 }
 
 /**
- * Official 2.1.334 (`chunk-pasf51yk.js @5053` `fZl`): optional inactivity
- * timeout for WebFetch responses (`CLAUDE_CODE_WEBFETCH_SILENCE_MS`).
- * Returns 0 when unset/disabled, or clamps positive values to `[1000, MAX_SAFE_TIMEOUT_MS]`.
+ * Official 2.1.336 (#210) `xxd` (`chunk-ne53kmyy.js@5095`): inactivity timeout
+ * for WebFetch responses (`CLAUDE_CODE_WEBFETCH_SILENCE_MS`, falling back to
+ * GrowthBook `tengu_humble_gosling` with default `30_000` ms).
+ * `0` disables the watchdog; non-finite or negative values fall back to `30_000`;
+ * positive values clamp to `[1000, MAX_SAFE_TIMEOUT_MS]`.
  */
 export function getWebFetchSilenceMs(): number {
   const envRaw = process.env.CLAUDE_CODE_WEBFETCH_SILENCE_MS
-  if (envRaw !== undefined) {
-    const parsed = Number(envRaw)
-    if (Number.isFinite(parsed) && parsed > 0) {
-      return Math.min(
-        Math.max(parsed, MIN_WEBFETCH_SILENCE_MS),
+  const candidate: unknown =
+    envRaw !== undefined && envRaw !== ''
+      ? Number(envRaw)
+      : getFeatureValue_CACHED_MAY_BE_STALE(
+          WEBFETCH_SILENCE_FLAG,
+          DEFAULT_WEBFETCH_SILENCE_MS,
+        )
+  if (
+    typeof candidate !== 'number' ||
+    !Number.isFinite(candidate) ||
+    candidate < 0
+  ) {
+    return DEFAULT_WEBFETCH_SILENCE_MS
+  }
+  return candidate === 0
+    ? 0
+    : Math.min(
+        Math.max(candidate, MIN_WEBFETCH_SILENCE_MS),
         MAX_SAFE_TIMEOUT_MS,
       )
-    }
-  }
-  return 0
 }
 
 /**

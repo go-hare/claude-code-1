@@ -20,8 +20,10 @@ import {
   logEvent,
 } from '../services/analytics/index.js'
 import {
+  classifyConflictError,
   isRetryableRunnerError,
   type SelfHostedRunnerApi,
+  type ServerConflictKind,
 } from './runnerApi.js'
 import {
   DEFAULT_POST_SESSION_HOOK_TIMEOUT_MS,
@@ -167,6 +169,9 @@ import {
 
 export type SessionResult = 'completed' | 'failed' | 'interrupted' | 'abandoned'
 
+/** Official 2.1.335 `gv` (#15) — graceful/signal child exit codes when session was taken/deassigned. */
+export const TAKEN_EXIT_CODES: ReadonlySet<number> = new Set([1, 129, 130, 143])
+
 /** densable rBh return shape (xBh reads failureReason / *FailureKind). */
 export type HandleSessionResult = {
   result: SessionResult
@@ -197,6 +202,10 @@ export type HandleSessionOpts = {
     durationSec?: number
     failed?: boolean
   }) => void
+  /** Official 2.1.337 (#390): child reported ready_idle or started work pre-init */
+  onReadyIdle?: (ready: boolean, isResumed?: boolean) => void
+  /** Official 2.1.335 (#15): called when server reports epoch_conflict ('taken') */
+  onFenced?: () => void
   onSessionStartHookError?: () => void
   /** densable onSessionActivity — idle clock / retire release driver */
   onSessionActivity?: SessionActivityHandler
@@ -341,6 +350,8 @@ export type SessionChildResult = {
   result: 'completed' | 'failed' | 'interrupted'
   exitCode: number | null
   stderrTail: string
+  /** Official 2.1.335 (#15): set when child failed to spawn/start */
+  startError?: string
 }
 
 export type SpawnSessionChildOpts = {
@@ -381,6 +392,8 @@ export type SpawnSessionChildOpts = {
   onSessionStartHookError?: () => void
   /** densable `onChildInit` — system/init or SDKStartup marker latches */
   onInitObserved?: () => void
+  /** Official 2.1.337 (#390): child reported ready_idle or started work pre-init */
+  onReadyIdle?: (ready: boolean, isResumed?: boolean) => void
   /** Official 2.1.323 #2172 — request paused release when maxLifetimeMs expires. */
   onMaxLifetimeDeadline?: () => void
   /** stdin write hook for token push (densable A) */
@@ -782,6 +795,8 @@ export async function spawnSessionChild(
     onTokenAck: opts.onTokenAck,
     onSessionStartHookError: opts.onSessionStartHookError,
     onInitObserved: opts.onInitObserved,
+    onReadyIdle: opts.onReadyIdle,
+    workerEpoch: opts.workerEpoch,
     onDebug: opts.onDebug,
     onStatus: opts.onStatus,
     sessionId: opts.sessionId,
@@ -945,7 +960,7 @@ export async function handleSession(
   signal: AbortSignal,
 ): Promise<HandleSessionResult> {
   const {
-    apiClient: api,
+    apiClient: rawApi,
     getRunnerToken,
     baseDir,
     execPath,
@@ -954,6 +969,28 @@ export async function handleSession(
     onDebug,
     onStatus,
   } = opts
+
+  // Official 2.1.335 (#15): track last HTTP 409 conflict ('over' | 'taken')
+  // across postWorkerEvents and session-gone handlers.
+  let lastServerConflict: ServerConflictKind | undefined
+  const api: SelfHostedRunnerApi = {
+    ...rawApi,
+    async postWorkerEvents(...args) {
+      try {
+        await rawApi.postWorkerEvents(...args)
+        lastServerConflict = undefined
+      } catch (err) {
+        const conflict = classifyConflictError(err)
+        if (conflict !== undefined) {
+          lastServerConflict = conflict
+          if (conflict === 'taken') {
+            opts.onFenced?.()
+          }
+        }
+        throw err
+      }
+    },
+  }
 
   onDebug(`[runner:session] Handling session ${sessionId}`)
 
@@ -1044,8 +1081,12 @@ export async function handleSession(
       )
     },
   })
-  /** densable `$e` */
+  /** densable `$e` / 2.1.335 `Ha` (#15) */
   const handleSessionGone = (err: unknown, source: string): boolean => {
+    const conflict = classifyConflictError(err)
+    if (conflict !== undefined) {
+      lastServerConflict = conflict
+    }
     const r = notifyChildSessionGone({
       err,
       source,
@@ -2516,6 +2557,7 @@ export async function handleSession(
         onInitObserved: () => {
           endInitOk()
         },
+        onReadyIdle: opts.onReadyIdle,
         onMaxLifetimeDeadline: opts.onMaxLifetimeDeadline,
         onStdinReady: write => {
           // densable onChildStdinReady: Qt=Wr; if(ke) Wr(Ze)
@@ -2600,34 +2642,57 @@ export async function handleSession(
       // densable: jt==="epoch_stale" → Ge=!0 (skip push-on-release)
       if (y === 'epoch_stale') epochStaleForCleanup = true
     }
-    // densable: clean close when child failed after server end_session
+    // densable / 2.1.335 (#15): clean close when child failed after server
+    // end_session or HTTP 409 session_not_active ('over'), and interrupted/deassign
+    // when child exited with a graceful/signal code after epoch_conflict ('taken')
+    // or signal.reason === 'deassign'.
     let finalResult = childResult.result
     let finalReason: string | undefined
-    if (
-      childResult.result === 'failed' &&
+    let interruptedReason = String(
+      (signal as AbortSignal & { reason?: unknown }).reason ?? '',
+    )
+    const legacySessionGoneCleanClose =
+      lastServerConflict === undefined &&
       sessionGone &&
       (childResult.stderrTail.includes('SDKStartup: exiting without result') ||
         childResult.stderrTail.includes(
           'RemoteIO: transport closed permanently',
         ) ||
         childResult.stderrTail.includes('worker epoch mismatch (409)'))
+    if (
+      finalResult === 'failed' &&
+      ((lastServerConflict === 'over' &&
+        childResult.startError === undefined) ||
+        legacySessionGoneCleanClose)
     ) {
       onStatus(
         `[runner:session] ${sessionId} child exit ${childResult.exitCode ?? 'null'} after server end_session — session archived/deleted; clean close, not a runner failure`,
       )
       finalResult = 'completed'
     }
+    if (
+      finalResult === 'failed' &&
+      childResult.exitCode !== null &&
+      TAKEN_EXIT_CODES.has(childResult.exitCode) &&
+      (lastServerConflict === 'taken' || interruptedReason === 'deassign')
+    ) {
+      finalResult = 'interrupted'
+      interruptedReason = 'deassign'
+      logEvent('self_hosted_session_handle', {
+        outcome:
+          'self_hosted_session_taken_at_exit' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      })
+    }
 
     // densable: if(Tt!==void 0&&(re==="completed"||re==="failed")) h?.(re);
-    // else if(re==="interrupted") h?.(idle-release|deassign ? "completed" : "interrupted")
+    // else if(re==="interrupted") h?.(idle-release|deassign|update ? "completed" : "interrupted")
     if (finalResult === 'completed' || finalResult === 'failed') {
       opts.onChildLifecycle?.(finalResult)
     } else if (finalResult === 'interrupted') {
-      const reason = String(
-        (signal as AbortSignal & { reason?: unknown }).reason ?? '',
-      )
       opts.onChildLifecycle?.(
-        reason === 'idle-release' || reason === 'deassign'
+        interruptedReason === 'idle-release' ||
+          interruptedReason === 'deassign' ||
+          interruptedReason === 'update'
           ? 'completed'
           : 'interrupted',
       )

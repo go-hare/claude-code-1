@@ -32,16 +32,106 @@ export function flattenUiResolveChildren(input: unknown): unknown[] {
   return out
 }
 
-function extractUiChildText(item: unknown): string {
-  if (typeof item === 'string' || typeof item === 'number') return String(item)
-  if (isEventRecord(item) && Array.isArray(item.children)) {
-    const parts: string[] = []
-    for (let i = 0; i < item.children.length; i += 1) {
-      parts.push(extractUiChildText(item.children[i]))
+function isButtonTextRun(node: unknown): boolean {
+  return (
+    typeof node === 'string' || (isEventRecord(node) && node.type === 'Text')
+  )
+}
+
+/**
+ * #310 (gold `buttonText` in chunk-9frc3h1r.js): derive absent `<Button>` label
+ * from children runs and card image/svg `alt`s.
+ */
+export function buttonText(
+  children: readonly unknown[],
+  isCard: boolean,
+): string {
+  const parts = children.map(child => {
+    if (typeof child === 'string') return child
+    if (!isEventRecord(child)) return ''
+    const childProps = isEventRecord(child.props) ? child.props : undefined
+    if (childProps?.display === 'none') return ''
+    if (Array.isArray(child.children) && child.children.length > 0) {
+      return buttonText(child.children, !isButtonTextRun(child))
     }
-    return parts.join('')
+    if (isButtonTextRun(child)) return ''
+    return String(childProps?.alt ?? '')
+  })
+  return isCard
+    ? parts
+        .map(part => part.trim())
+        .filter(Boolean)
+        .join(' ')
+    : parts.join('')
+}
+
+const NEGATIVE_MARGIN_KEYS = [
+  'margin',
+  'marginX',
+  'marginY',
+  'marginTop',
+  'marginBottom',
+  'marginLeft',
+  'marginRight',
+] as const
+
+const BUTTON_ALLOWED_CHILD_TYPES = new Set(['Text', 'Box', 'Image', 'Svg'])
+
+/**
+ * #310 (gold `strayInButton` in chunk-9frc3h1r.js): validate children inside a
+ * `<Button>` (allowing `Text`, `Box`, `Image`, still `Svg`; refusing interactive
+ * `<Svg>` and scrolling/blurred/absolute/negative-margin/hover-display `<Box>`).
+ */
+export function strayInButton(
+  children: readonly unknown[],
+): string | undefined {
+  for (const child of children) {
+    if (typeof child === 'string') continue
+    if (!isEventRecord(child)) return 'a child that is no element'
+    const type = child.type
+    if (typeof type !== 'string') return 'a child that is no element'
+    if (type === 'engine') return 'an engine node'
+    if (!BUTTON_ALLOWED_CHILD_TYPES.has(type)) {
+      return `<${type}>`
+    }
+    const childProps = isEventRecord(child.props) ? child.props : undefined
+    if (type === 'Svg' && childProps?.isInteractive) {
+      return 'an interactive <Svg>'
+    }
+    if (type === 'Box') {
+      if (
+        childProps?.overflowY === 'scroll' ||
+        childProps?.overflowX === 'scroll'
+      ) {
+        return 'a scrolling <Box>'
+      }
+      if (childProps?.blur !== undefined && childProps?.blur !== false) {
+        return 'a blurred <Box>'
+      }
+      if (childProps?.position === 'absolute') {
+        return 'an absolute <Box>'
+      }
+      for (const mKey of NEGATIVE_MARGIN_KEYS) {
+        const mv = childProps?.[mKey]
+        if (typeof mv === 'number' && mv < 0) {
+          return 'a <Box> with a negative margin'
+        }
+      }
+      const hoverRec = isEventRecord(child.hover)
+        ? child.hover
+        : isEventRecord(childProps?.hover)
+          ? childProps.hover
+          : undefined
+      if (hoverRec?.display !== undefined) {
+        return 'a <Box> with hover.display'
+      }
+    }
+    if (Array.isArray(child.children)) {
+      const stray = strayInButton(child.children)
+      if (stray !== undefined) return stray
+    }
   }
-  return ''
+  return undefined
 }
 
 function sanitizeHoverStyleRecord(
@@ -107,35 +197,37 @@ export function makeUiResolveTable(
       let pressStamp: { plugin: string; handle: number } | undefined
       let keepChildren = true
       if (name === 'Button') {
-        for (const child of childList) {
-          if (typeof child === 'string') continue
-          if (
-            isEventRecord(child) &&
-            typeof child.type === 'string' &&
-            child.type === 'Text'
-          ) {
-            continue
-          }
-          const childType =
-            isEventRecord(child) && typeof child.type === 'string'
-              ? child.type === 'engine'
-                ? 'engine node'
-                : child.type
-              : typeof child
-          const buttonLabel =
+        const isChildTheLabel =
+          rest.label === undefined &&
+          childList.length === 1 &&
+          typeof childList[0] === 'string'
+        const held = isChildTheLabel ? [] : childList
+        const isCard = held.length > 0 && !held.every(isButtonTextRun)
+        if (rest.label === undefined && childList.length > 0) {
+          const derived = buttonText(
+            childList,
+            !childList.every(isButtonTextRun),
+          )
+          if (derived !== '' || isChildTheLabel) rest.label = derived
+        }
+        const key = rest.key ?? (held.length === 0 ? rest.label : rawRest.label)
+        if (rest.key === undefined && typeof key === 'string' && key !== '') {
+          rest.key = key
+        }
+        const stray = strayInButton(held)
+        if (stray !== undefined) {
+          const keySuffix =
             typeof rest.key === 'string' && rest.key !== ''
-              ? `Button "${rest.key}"`
-              : 'Button'
+              ? ` key="${rest.key}"`
+              : ''
           throw new Error(
-            `${childType} inside ${buttonLabel} (a Button holds strings and Text)`,
+            `JSX element <Button${keySuffix}> holds strings, Text, Box, Image and a still Svg, not ${stray}`,
           )
         }
-        if (rest.label === undefined && childList.length > 0) {
-          const joined = childList.map(extractUiChildText).join('')
-          if (joined !== '') rest.label = joined
-        }
-        if (rest.key === undefined && typeof rest.label === 'string') {
-          rest.key = rest.label
+        if (isCard && (typeof rest.key !== 'string' || rest.key === '')) {
+          throw new Error(
+            'JSX element <Button> needs a key: its address, what e.element carries at ui.press (the label when absent; a Button of other children than one string has a label or a key)',
+          )
         }
         if (typeof rest.onPress === 'function') {
           const onPress = rest.onPress as (event: unknown) => unknown
@@ -145,6 +237,18 @@ export function makeUiResolveTable(
           pressStamp = { plugin, handle }
         }
         keepChildren = true
+      } else if (name === 'Progress') {
+        if (typeof rest.label !== 'string') {
+          throw new Error(
+            'JSX element <Progress> needs label, a string (what is being done)',
+          )
+        }
+        if (childList.length > 0) {
+          throw new Error(
+            'JSX element <Progress> is a leaf: it takes no children',
+          )
+        }
+        keepChildren = false
       } else if (name === 'Select') {
         if (typeof rest.onSelect === 'function') {
           const onSelect = rest.onSelect as (

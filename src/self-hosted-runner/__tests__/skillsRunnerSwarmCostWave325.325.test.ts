@@ -82,7 +82,7 @@ describe('Wave 325 Group 3 — Skills / Brief / Runner / Swarm / Cost', () => {
     ])
   })
 
-  test('#2352 dataviz choosing-a-form.md includes static-image part-to-whole guidance', () => {
+  test('#2352 dataviz choosing-a-form.md includes part-to-whole guidance', () => {
     const md = readFileSync(
       join(
         process.cwd(),
@@ -90,8 +90,8 @@ describe('Wave 325 Group 3 — Skills / Brief / Runner / Swarm / Cost', () => {
       ),
       'utf8',
     )
-    expect(md).toContain('static image')
-    expect(md).toContain('no hover')
+    expect(md).toContain('Part-to-whole')
+    expect(md).toContain('Tall segmented bar')
     expect(md).toContain('age bands')
   })
 

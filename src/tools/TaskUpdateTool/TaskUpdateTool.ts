@@ -402,29 +402,34 @@ export const TaskUpdateTool = buildTool({
           }
         }
 
+        // Official 2.1.335 (#19): capture blockTask boolean return, track
+        // missing/unreadable peer task IDs, and only push 'blocks'/'blockedBy'
+        // when a dependency was actually added.
+        const missingDependencyIds = new Set<string>()
+
         // Add blocks if provided and not already present
         if (addBlocks && addBlocks.length > 0) {
-          const newBlocks = addBlocks.filter(
-            id => !existingTask.blocks.includes(id),
-          )
-          for (const blockId of newBlocks) {
-            await blockTask(taskListId, taskId, blockId)
-          }
-          if (newBlocks.length > 0) {
-            updatedFields.push('blocks')
+          for (const blockId of addBlocks) {
+            if (existingTask.blocks.includes(blockId)) continue
+            const added = await blockTask(taskListId, taskId, blockId)
+            if (!added) {
+              missingDependencyIds.add(blockId)
+            } else if (!updatedFields.includes('blocks')) {
+              updatedFields.push('blocks')
+            }
           }
         }
 
         // Add blockedBy if provided and not already present (reverse: the blocker blocks this task)
         if (addBlockedBy && addBlockedBy.length > 0) {
-          const newBlockedBy = addBlockedBy.filter(
-            id => !existingTask.blockedBy.includes(id),
-          )
-          for (const blockerId of newBlockedBy) {
-            await blockTask(taskListId, blockerId, taskId)
-          }
-          if (newBlockedBy.length > 0) {
-            updatedFields.push('blockedBy')
+          for (const blockerId of addBlockedBy) {
+            if (existingTask.blockedBy.includes(blockerId)) continue
+            const added = await blockTask(taskListId, blockerId, taskId)
+            if (!added) {
+              missingDependencyIds.add(blockerId)
+            } else if (!updatedFields.includes('blockedBy')) {
+              updatedFields.push('blockedBy')
+            }
           }
         }
 
@@ -433,6 +438,9 @@ export const TaskUpdateTool = buildTool({
             success: true,
             taskId,
             updatedFields,
+            ...(missingDependencyIds.size > 0 && {
+              error: `No dependency added between #${taskId} and ${[...missingDependencyIds].map(id => `#${id}`).join(', ')}: one of the tasks is missing or could not be read`,
+            }),
             statusChange:
               updates.status !== undefined
                 ? { from: existingTask.status, to: updates.status }
@@ -465,6 +473,9 @@ export const TaskUpdateTool = buildTool({
     }
 
     let resultContent = `Updated task #${taskId} ${updatedFields.join(', ')}`
+    if (error) {
+      resultContent += `\n\n${error}`
+    }
     if (ownerNotifyFailed) {
       resultContent +=
         ' (owner assignment notification could not be written to mailbox — mailbox_write_failed)'

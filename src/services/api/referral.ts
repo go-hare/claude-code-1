@@ -178,16 +178,77 @@ export function getCachedReferrerReward(): ReferrerRewardInfo | null {
   return parseReferrerReward(cachedEntry?.referrer_reward)
 }
 
+const DEFAULT_PASSES_LIMIT = 3
+
+export type PassesLastSeenEntry = {
+  remaining: number
+  limit: number | null
+}
+
+type ConfigWithPassesLastSeen = ReturnType<typeof getGlobalConfig> & {
+  passesLastSeenByOrg?: Record<string, PassesLastSeenEntry>
+}
+
 /**
- * Get the cached remaining passes count from eligibility cache
- * Returns the number of remaining passes, or null if not available
+ * Official 2.1.336 (#183) `Ll`: validate a non-negative safe integer count.
+ */
+export function toSafeNonNegativeInt(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : null
+}
+
+/**
+ * Official 2.1.336 (#183) `bmt`: get the cached remaining passes count from
+ * eligibility cache (validated as a safe non-negative integer, or null).
  */
 export function getCachedRemainingPasses(): number | null {
   const orgId = getOauthAccountInfo()?.organizationUuid
   if (!orgId) return null
   const config = getGlobalConfig()
   const cachedEntry = config.passesEligibilityCache?.[orgId]
-  return cachedEntry?.remaining_passes ?? null
+  return toSafeNonNegativeInt(cachedEntry?.remaining_passes)
+}
+
+/**
+ * Official 2.1.336 (#183) `Cui`: reconcile per-org `passesLastSeenByOrg`
+ * against the cached eligibility entry. Resets `passesUpsellSeenCount` and
+ * `hasVisitedPasses` only when `remaining > prevRemaining` OR
+ * (`remaining > 0 && limit > prevLimit`).
+ */
+export function reconcilePassesLastSeenByOrg<
+  T extends ConfigWithPassesLastSeen,
+>(config: T, orgId: string | undefined): T {
+  if (!orgId) return config
+  const cached = config.passesEligibilityCache?.[orgId] as
+    | { remaining_passes?: unknown; limit?: unknown }
+    | undefined
+  const remaining = toSafeNonNegativeInt(cached?.remaining_passes)
+  if (remaining === null) return config
+  const limit = toSafeNonNegativeInt(cached?.limit)
+  const prev = config.passesLastSeenByOrg?.[orgId]
+  if (prev?.remaining === remaining && prev.limit === limit) {
+    return config
+  }
+  const prevRemaining =
+    toSafeNonNegativeInt(prev?.remaining) ?? config.passesLastSeenRemaining ?? 0
+  const prevLimit =
+    toSafeNonNegativeInt(prev?.limit) ??
+    Math.max(DEFAULT_PASSES_LIMIT, prevRemaining)
+  const refreshed =
+    remaining > prevRemaining || (remaining > 0 && (limit ?? 0) > prevLimit)
+  return {
+    ...config,
+    ...(refreshed && {
+      passesUpsellSeenCount: 0,
+      hasVisitedPasses: false,
+      passesLastSeenRemaining: remaining,
+    }),
+    passesLastSeenByOrg: {
+      ...config.passesLastSeenByOrg,
+      [orgId]: { remaining, limit },
+    },
+  }
 }
 
 /**
@@ -219,13 +280,18 @@ export async function fetchAndStorePassesEligibility(): Promise<ReferralEligibil
         timestamp: Date.now(),
       }
 
-      saveGlobalConfig(current => ({
-        ...current,
-        passesEligibilityCache: {
-          ...current.passesEligibilityCache,
-          [orgId]: cacheEntry,
-        },
-      }))
+      saveGlobalConfig(current =>
+        reconcilePassesLastSeenByOrg(
+          {
+            ...current,
+            passesEligibilityCache: {
+              ...current.passesEligibilityCache,
+              [orgId]: cacheEntry,
+            },
+          },
+          orgId,
+        ),
+      )
 
       logForDebugging(
         `Passes eligibility cached for org ${orgId}: ${response.eligible}`,

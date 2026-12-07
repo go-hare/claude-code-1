@@ -9,10 +9,14 @@ import { frameControlPlaneHeaders } from './mint.js'
 /** densable D1w / uem default list limit. */
 export const ARTIFACT_LIST_DEFAULT_LIMIT = 50
 
+const ISO_DATE_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
+
 export type ListedArtifactRow = {
   title: string
   url: string
   updatedAt?: string
+  lastViewedAt?: string
   rel?: string
 }
 
@@ -81,6 +85,16 @@ export async function listArtifactFrames(input: {
             ? artifactViewerUrlFor({ slug, env: 'prod' })
             : undefined
       if (!urlField) continue
+      const rawLastViewed =
+        typeof r.last_viewed_at === 'string'
+          ? r.last_viewed_at
+          : typeof r.lastViewedAt === 'string'
+            ? r.lastViewedAt
+            : undefined
+      const lastViewedAt =
+        rawLastViewed && ISO_DATE_RE.test(rawLastViewed)
+          ? rawLastViewed
+          : undefined
       rows.push({
         title,
         url: urlField,
@@ -89,6 +103,7 @@ export async function listArtifactFrames(input: {
           : typeof r.updated_at === 'string'
             ? { updatedAt: r.updated_at }
             : {}),
+        ...(lastViewedAt !== undefined ? { lastViewedAt } : {}),
         ...(typeof r.rel === 'string' ? { rel: r.rel } : {}),
       })
     }

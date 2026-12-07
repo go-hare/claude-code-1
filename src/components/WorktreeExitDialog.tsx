@@ -9,7 +9,6 @@ import { logForDebugging } from 'src/utils/debug.js';
 import { logError } from 'src/utils/log.js';
 import { Box, Text, Dialog } from '@anthropic/ink';
 import { hasScopedCwd } from '../utils/cwd.js';
-import { execFileNoThrow } from '../utils/execFileNoThrow.js';
 import { getPlansDirectory } from '../utils/plans.js';
 import { hasActiveSessionAls } from '../utils/sessionHost.js';
 import { setCwd } from '../utils/Shell.js';
@@ -20,6 +19,11 @@ import {
   killTmuxSession,
   resolveWorktreeExitTargetDir,
 } from '../utils/worktree.js';
+import {
+  inspectWorktreeExitState,
+  recheckWorktreeBeforeRemoval,
+  type WorktreeExitStatusError,
+} from '../utils/worktree/gitRefsAndInspection.js';
 import { Select } from './CustomSelect/select.js';
 import { Spinner } from './Spinner.js';
 
@@ -50,73 +54,73 @@ export function WorktreeExitDialog({ onDone, onCancel }: Props): React.ReactNode
     'loading',
   );
   const [changes, setChanges] = useState<string[]>([]);
+  const [statusError, setStatusError] = useState<WorktreeExitStatusError>(null);
   const [commitCount, setCommitCount] = useState<number | null>(0);
+  const [nestedWorktrees, setNestedWorktrees] = useState<number>(0);
+  const [downloadsCount, setDownloadsCount] = useState<number | 'unknown'>(0);
   const [resultMessage, setResultMessage] = useState<string | undefined>();
   const worktreeSession = getCurrentWorktreeSession();
   const sessionTitle = useMemo(() => readCurrentSessionTitle(), []);
 
   useEffect(() => {
     async function loadChanges() {
-      let changeLines: string[] = [];
-      // Official 2.1.326 #120: pass -uall so untracked files inside new directories are each counted.
-      const gitStatus = await execFileNoThrow('git', ['status', '--porcelain', '-uall']);
-      if (gitStatus.stdout) {
-        changeLines = gitStatus.stdout.split('\n').filter(_ => _.trim() !== '');
-        setChanges(changeLines);
-      }
+      if (!worktreeSession) return;
+      // Official 2.1.336 (#141): bounded 10s exit git inspection returning 'timed_out'
+      // instead of hanging up to 10 minutes on slow/stuck git.
+      const inspection = await inspectWorktreeExitState(
+        worktreeSession.worktreePath,
+        worktreeSession.originalHeadCommit,
+      );
+      setChanges(inspection.changes);
+      setStatusError(inspection.statusError);
+      setCommitCount(inspection.commitCount);
+      setNestedWorktrees(inspection.nestedWorktrees);
+      setDownloadsCount(inspection.downloadsCount);
 
-      // Check for commits to eject
-      if (worktreeSession) {
-        let count: number | null = null;
-        if (worktreeSession.originalHeadCommit) {
-          // Get commits in worktree that are not in original branch
-          const { stdout: commitsStr, code } = await execFileNoThrow('git', [
-            'rev-list',
-            '--count',
-            `${worktreeSession.originalHeadCommit}..HEAD`,
-          ]);
-          count = code === 0 ? parseInt(commitsStr.trim(), 10) || 0 : null;
-        }
-        setCommitCount(count);
-
-        // If no changes and no commits (and session was not named), clean up silently
-        if (changeLines.length === 0 && count === 0 && !sessionTitle) {
-          setStatus('removing-clean');
-          void cleanupWorktree()
-            .then(removed => {
-              // Official 2.1.323 (#1988): resolve fallback targetDir when originalCwd was deleted.
-              const { targetDir } = resolveWorktreeExitTargetDir(worktreeSession);
-              if (!hasActiveSessionAls() && !hasScopedCwd()) {
-                process.chdir(targetDir);
-              }
-              setCwd(targetDir);
-              recordWorktreeExit();
-              getPlansDirectory.cache.clear?.();
-              if (removed) {
-                logEvent('tengu_worktree_removed', {
-                  source: 'exit_dialog' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-                  commits: 0,
-                  changed_files: 0,
-                });
-                setResultMessage('Worktree removed (no changes)');
-              } else {
-                setResultMessage(`Worktree could not be removed — kept at ${worktreeSession.worktreePath}`);
-              }
-            })
-            .catch(error => {
-              logForDebugging(`Failed to clean up worktree: ${error}`, {
-                level: 'error',
+      // If no changes, no status error, no commits, no nested worktrees/downloads,
+      // and session was not named, clean up silently.
+      if (
+        inspection.statusError === null &&
+        inspection.changes.length === 0 &&
+        inspection.commitCount === 0 &&
+        inspection.nestedWorktrees === 0 &&
+        inspection.downloadsCount === 0 &&
+        !sessionTitle
+      ) {
+        setStatus('removing-clean');
+        void cleanupWorktree()
+          .then(removed => {
+            // Official 2.1.323 (#1988): resolve fallback targetDir when originalCwd was deleted.
+            const { targetDir } = resolveWorktreeExitTargetDir(worktreeSession);
+            if (!hasActiveSessionAls() && !hasScopedCwd()) {
+              process.chdir(targetDir);
+            }
+            setCwd(targetDir);
+            recordWorktreeExit();
+            getPlansDirectory.cache.clear?.();
+            if (removed) {
+              logEvent('tengu_worktree_removed', {
+                source: 'exit_dialog' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                commits: 0,
+                changed_files: 0,
               });
-              setResultMessage('Worktree cleanup failed, exiting anyway');
-            })
-            .then(() => {
-              setStatus('done');
+              setResultMessage('Worktree removed (no changes)');
+            } else {
+              setResultMessage(`Worktree could not be removed — kept at ${worktreeSession.worktreePath}`);
+            }
+          })
+          .catch(error => {
+            logForDebugging(`Failed to clean up worktree: ${error}`, {
+              level: 'error',
             });
-          return;
-        } else {
-          setStatus('asking');
-        }
+            setResultMessage('Worktree cleanup failed, exiting anyway');
+          })
+          .then(() => {
+            setStatus('done');
+          });
+        return;
       }
+      setStatus('asking');
     }
     void loadChanges();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -206,6 +210,38 @@ export function WorktreeExitDialog({ onDone, onCancel }: Props): React.ReactNode
       setStatus('done');
     } else if (value === 'remove' || value === 'remove-with-tmux') {
       setStatus('removing');
+      // Official 2.1.335 (#57): re-check live worktree state right at Remove so
+      // files, commits, nested worktrees, or connector downloads added while the
+      // dialog was open abort removal and keep the worktree (`kept_at_removal`).
+      const liveRecheck = await recheckWorktreeBeforeRemoval(worktreeSession.worktreePath, {
+        changedFiles: changes.length,
+        commits: commitCount,
+        originalHeadCommit: worktreeSession.originalHeadCommit,
+        nestedWorktrees,
+        downloadsCount,
+        hookBased: worktreeSession.hookBased,
+      });
+      if (liveRecheck.keep) {
+        logEvent('tengu_worktree_kept', {
+          commits: commitCount ?? -1,
+          changed_files: changes.length,
+          kept_at_removal: true,
+        });
+        await keepWorktree();
+        const { targetDir } = resolveWorktreeExitTargetDir(worktreeSession);
+        if (!hasActiveSessionAls() && !hasScopedCwd()) {
+          process.chdir(targetDir);
+        }
+        setCwd(targetDir);
+        recordWorktreeExit();
+        getPlansDirectory.cache.clear?.();
+        const tmuxStillRunning = worktreeSession.tmuxSessionName
+          ? ` Tmux session ${worktreeSession.tmuxSessionName} is still running.`
+          : '';
+        setResultMessage(`${liveRecheck.message}${tmuxStillRunning}`);
+        setStatus('done');
+        return;
+      }
       if (worktreeSession.tmuxSessionName) {
         await killTmuxSession(worktreeSession.tmuxSessionName);
       }
@@ -278,8 +314,13 @@ export function WorktreeExitDialog({ onDone, onCancel }: Props): React.ReactNode
   }
 
   const branchName = worktreeSession.worktreeBranch;
-  const hasUncommitted = changes.length > 0;
-  const uncommittedSummary = `${changes.length} uncommitted ${changes.length === 1 ? 'file' : 'files'}`;
+  const hasUncommitted = changes.length > 0 || statusError !== null;
+  const uncommittedSummary =
+    statusError === 'timed_out'
+      ? 'an unknown number of uncommitted files, perhaps none (git took too long to list them)'
+      : statusError === 'failed'
+        ? "uncommitted files that could not be counted (git could not check the worktree's config or read a checkout there)"
+        : `${changes.length} uncommitted ${changes.length === 1 ? 'file' : 'files'}`;
   const hasCommits = commitCount === null || commitCount > 0;
 
   let subtitle = '';

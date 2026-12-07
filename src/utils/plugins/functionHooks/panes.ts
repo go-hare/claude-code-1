@@ -15,6 +15,12 @@ import { clientFaultSiteKey, releaseClientFaultMount } from './faultRender.js'
 import { runFunctionHookChain } from './hookChain.js'
 import { resolvePaneCloseWaiters } from './runtimeWave334.js'
 import {
+  clearPaneScrollOffset,
+  getPaneScrollOffset,
+  recordFullPaneClosedAt,
+  setPaneScrollOffset,
+} from './runtimeWave337.js'
+import {
   bumpRasterFrames,
   fhState,
   ideGet,
@@ -565,10 +571,82 @@ export function showPane(id: string): void {
     !fhState().pluginPanes.some(pane => pane.id === id)
   )
     return
+  // #384: persist current pane's scroll offset before switching tabs, then restore target's.
+  const prevShown = fhState().shownPaneId
+  if (prevShown !== null) {
+    const prevSite = ideGet('Pane', prevShown)
+    if (prevSite !== undefined) {
+      setPaneScrollOffset(prevShown, prevSite.offset)
+    }
+  }
   fhState().shownPaneId = id
+  const nextSite = ideGet('Pane', id)
+  if (nextSite !== undefined) {
+    const savedOffset = getPaneScrollOffset(id)
+    nextSite.offset = Math.min(savedOffset, Math.max(0, nextSite.maxOffset))
+  }
   if (fhState().focusedPaneId !== null) fhState().focusedPaneId = id
   notifyPanesListeners()
   bumpRasterFrames()
+}
+
+/**
+ * #62 (gold `fe(e, o, r)` in chunk-xm65p04d.js): resolve `placement: 'full'`
+ * docking/retention rules so an unasked pane does not dock full-screen after
+ * a long wait unless it was already placed full.
+ */
+export function resolveFullPanePlacement(
+  state: PanesState,
+  pane: Pick<PluginPaneEntry, 'id'> & {
+    focus?: boolean
+    terminalSeat?: 'seated' | 'asked' | 'left'
+  },
+  mode: 'unasked' | 'terminal' | 'remote',
+): { placement?: 'full'; terminalSeat?: 'seated' | 'asked' | 'left' } {
+  const existing = panesIncludingUnplaced(state).find(
+    entry => entry.id === pane.id,
+  ) as
+    | (PluginPaneEntry & { terminalSeat?: 'seated' | 'asked' | 'left' })
+    | undefined
+  if (mode === 'unasked' && existing?.placement !== 'full') {
+    return {}
+  }
+  if (mode === 'terminal') {
+    return {
+      placement: 'full',
+      terminalSeat: state.focusedId === pane.id ? 'seated' : 'asked',
+    }
+  }
+  const seat = existing?.terminalSeat
+  return {
+    placement: 'full',
+    ...(seat !== undefined && !(seat === 'left' && pane.focus === true)
+      ? { terminalSeat: seat }
+      : {}),
+  }
+}
+
+/**
+ * #62 (gold `ctrl+x ctrl+a` guard in chunk-bd03k70m.js): returns `false` when
+ * there is no visible or toggleable plugin panel, preventing `"▸ plugin panel hidden"`
+ * from rendering for an empty panel.
+ */
+export function hasVisibleOrToggleablePluginPanel(opts: {
+  isCollapsed: boolean
+  hasAbovePromptRows: boolean
+  hasOpenPanes?: boolean
+  hasPanelContent?: boolean
+}): boolean {
+  const hasAny =
+    opts.hasAbovePromptRows ||
+    opts.hasOpenPanes === true ||
+    getPanesState().open.length > 0
+  const isEmptyAndUncollapsed =
+    !opts.isCollapsed &&
+    !opts.hasAbovePromptRows &&
+    opts.hasPanelContent !== true &&
+    getPanesState().open.length === 0
+  return hasAny && !isEmptyAndUncollapsed
 }
 
 /**
@@ -751,7 +829,12 @@ export function dropPluginPane(
   },
 ): void {
   const at = fhState().pluginPanes.findIndex(pane => pane.id === id)
+  const dropped = at >= 0 ? fhState().pluginPanes[at] : undefined
   if (at >= 0) fhState().pluginPanes.splice(at, 1)
+  if (dropped?.placement === 'full') {
+    recordFullPaneClosedAt(id)
+  }
+  clearPaneScrollOffset(id)
   fhState().paneOpenIds.delete(id)
   // densable V/JFt: shownId falls back to open.at(-1); focusedId/focusRequest
   // are membership-only → null when the closed id was focused/pending.
@@ -878,5 +961,6 @@ export function scrollPluginPane(
   else next = max
   site.offset = Math.max(0, Math.min(max, next))
   if (site.offset > site.maxOffset) site.maxOffset = site.offset
+  setPaneScrollOffset(shown, site.offset)
   bumpRasterFrames()
 }

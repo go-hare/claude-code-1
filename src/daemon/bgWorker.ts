@@ -2054,6 +2054,24 @@ export class BgWorker {
   get isRetiring(): boolean {
     return this.phase.kind === 'retiring' && this.phase.reason === 'grace'
   }
+  /** Official 2.1.337 (#318): worker is still booting (not yet running or starting/resuming/adopted). */
+  get isBooting(): boolean {
+    return (
+      this.phase.kind !== 'running' ||
+      this.record.pid === 0 ||
+      this.record.state === 'starting' ||
+      this.record.state === 'resuming' ||
+      this.record.state === 'adopted'
+    )
+  }
+  /** Official 2.1.337 (#318): worker has a spawn pending. */
+  get isSpawnPending(): boolean {
+    return this.phase.kind === 'spawning'
+  }
+  /** Official 2.1.337 (#318): worker is held waiting on sign-in / gateway auth. */
+  get heldOnSignIn(): boolean {
+    return this.heldOnGateway || this.record.detail === 'waiting for sign-in'
+  }
   get isUnverified(): boolean {
     return this.unverifiedSock !== undefined
   }

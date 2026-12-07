@@ -148,7 +148,27 @@ export function executeOperatorTextObj(
     objType,
     scope === 'inner',
   )
-  if (!range) return
+  if (!range) {
+    // Official 2.1.336 (#174) `ve`: `ciw` / `ciW` on empty text enters insert
+    // mode at offset 0 and records dot-repeat.
+    if (
+      op === 'change' &&
+      count === 1 &&
+      scope === 'inner' &&
+      ctx.text === '' &&
+      (objType === 'w' || objType === 'W')
+    ) {
+      ctx.enterInsert(0)
+      recordNonYankChange(ctx, {
+        type: 'operatorTextObj',
+        op,
+        objType,
+        scope,
+        count,
+      })
+    }
+    return
+  }
 
   // Official 2.1.334 (#479) `Le`: expand text object bounds out of any
   // image/pasted-text placeholder so ci"/di(/etc. never split a placeholder.

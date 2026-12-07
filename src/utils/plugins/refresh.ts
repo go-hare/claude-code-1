@@ -70,6 +70,8 @@ export type RefreshActivePluginsResult = {
   error_count: number
   /** densable OCe: raw load errors (used by activatePluginsAfterInstall VQS). */
   errors: PluginError[]
+  /** #199: source ids of enabled plugins that loaded (distinguishes partly-loaded vs load-failed). */
+  enabled_ids?: string[]
   /** The refreshed agent definitions, for callers (e.g. print.ts) that also
    * maintain a local mutable reference outside AppState. */
   agentDefinitions: AgentDefinitionsResult
@@ -323,6 +325,7 @@ export async function refreshActivePlugins(
       lsp_count,
       error_count: errors.length + (hook_load_failed ? 1 : 0),
       errors,
+      enabled_ids: enabled.map(p => p.source),
       agentDefinitions,
       pluginCommands,
     }

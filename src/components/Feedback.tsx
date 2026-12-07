@@ -278,17 +278,40 @@ const MODE_COPY: Record<
   },
 };
 
+export type FeedbackBundleTranscriptProblem =
+  | 'transcript_missing'
+  | 'transcript_incomplete'
+  | 'transcript_over_zip_limit';
+
+/** Official 2.1.337 (#340, `chunk-3y00brzc.js` `Le`): omission copy for bundle transcript problems. */
+export const FEEDBACK_BUNDLE_TRANSCRIPT_PROBLEM_COPY: Record<FeedbackBundleTranscriptProblem, string> = {
+  transcript_missing: 'This session has no transcript on disk, so the bundle has the report only.',
+  transcript_incomplete: "The session transcript couldn't be read in full, so the bundle is missing some or all of it.",
+  transcript_over_zip_limit:
+    'The session transcript is too large for one archive, so the bundle has only the start of it.',
+};
+
+export function formatFeedbackBundleTranscriptProblem(problem: string | null | undefined): string | null {
+  if (!problem) return null;
+  if (problem in FEEDBACK_BUNDLE_TRANSCRIPT_PROBLEM_COPY) {
+    return FEEDBACK_BUNDLE_TRANSCRIPT_PROBLEM_COPY[problem as FeedbackBundleTranscriptProblem];
+  }
+  return problem;
+}
+
 /**
- * Official 2.1.328 (#608, SEA `X`): resolve the close/cancel result message so
- * closing `/bug` or `/feedback` after delivery NEVER says "cancelled".
+ * Official 2.1.328 (#608, SEA `X`) & 2.1.337 (#340): resolve the close/cancel
+ * result message so closing `/bug` or `/feedback` after delivery NEVER says
+ * "cancelled", and surfaces any omitted transcript problem.
  */
 export function resolveFeedbackCloseMessage(params: {
   step: Step;
   mode: FeedbackMode;
   bundlePath?: string | null;
   error?: string | null;
+  transcriptProblem?: string | null;
 }): { message: string | undefined; display: CommandResultDisplay } {
-  const { step, mode, bundlePath, error } = params;
+  const { step, mode, bundlePath, error, transcriptProblem } = params;
   if (step === 'done') {
     if (mode === 'share') {
       return { message: undefined, display: 'skip' };
@@ -297,7 +320,14 @@ export function resolveFeedbackCloseMessage(params: {
       return { message: 'Error submitting feedback / bug report', display: 'system' };
     }
     if (mode === 'bundle' && bundlePath) {
-      return { message: `Feedback bundle saved to \`${bundlePath}\``, display: 'system' };
+      const problemText = formatFeedbackBundleTranscriptProblem(transcriptProblem);
+      return {
+        message:
+          problemText === null
+            ? `Feedback bundle saved to \`${bundlePath}\``
+            : `Feedback bundle saved to \`${bundlePath}\`. ${problemText}`,
+        display: 'system',
+      };
     }
     return { message: 'Feedback / bug report submitted', display: 'system' };
   }
@@ -581,6 +611,8 @@ export function Feedback({
   const [description, setDescription] = useState(initialDraft);
   const [localFeedbackId, setFeedbackId] = useState<string | null>(null);
   const [localBundlePath] = useState<string | null>(null);
+  const [localTranscriptProblem, setTranscriptProblem] = useState<string | null>(null);
+  const [localTranscriptLeftOut, setTranscriptLeftOut] = useState(false);
   const [localError, setError] = useState<string | null>(null);
   const [sendStore] = useState<FeedbackSendStore>(() => send ?? createFeedbackSendStore(mode));
   const sendSnapshot = useSyncExternalStore(sendStore.subscribe, sendStore.getSnapshot);
@@ -603,6 +635,10 @@ export function Feedback({
       : localFeedbackId;
   const bundlePath =
     followSendStore && effectiveSnapshot.status === 'saved' ? effectiveSnapshot.bundlePath : localBundlePath;
+  const transcriptProblem =
+    followSendStore && effectiveSnapshot.status === 'saved'
+      ? (effectiveSnapshot.transcriptProblem ?? null)
+      : localTranscriptProblem;
   const isRemote = getIsRemoteMode();
   const [envInfo, setEnvInfo] = useState<{
     isGit: boolean;
@@ -630,7 +666,16 @@ export function Feedback({
     setStep('submitting');
     setError(null);
     setFeedbackId(null);
+    setTranscriptProblem(null);
+    setTranscriptLeftOut(false);
     sendStore.start();
+
+    const failAndReturnToInput = (failureReason: string) => {
+      setError(failureReason);
+      sendStore.fail(failureReason);
+      // Official 2.1.337 (#334): return to userInput with typed description preserved
+      setStep('userInput');
+    };
 
     try {
       // Get sanitized errors for the report
@@ -677,6 +722,7 @@ export function Feedback({
       setTitle(t);
 
       if (result.success) {
+        setTranscriptLeftOut(Boolean(result.transcriptLeftOut));
         if (result.feedbackId) {
           setFeedbackId(result.feedbackId);
           sendStore.deliver(result.feedbackId);
@@ -696,12 +742,15 @@ export function Feedback({
         clearFeedbackDraft(sessionId);
         setStep('done');
       } else {
-        const failureReason = formatFeedbackFailureMessage(result);
-        setError(failureReason);
-        sendStore.fail(failureReason);
-        // Stay on userInput step so user can retry with their content preserved
-        setStep('userInput');
+        failAndReturnToInput(formatFeedbackFailureMessage(result));
       }
+    } catch (err) {
+      // Official 2.1.337 (#334, `chunk-3y00brzc.js` `Pt`): any exception thrown while
+      // building or submitting the report must recover cleanly back to `userInput`
+      // with the user's typed description preserved rather than staying on "Submitting report…".
+      sanitizeAndLogError(err);
+      if (abortSignal.aborted) return;
+      failAndReturnToInput(formatFeedbackFailureMessage({ success: false }));
     } finally {
       sendStore.abandon();
     }
@@ -733,13 +782,14 @@ export function Feedback({
       mode,
       bundlePath: bundlePath ?? (snap.status === 'saved' ? snap.bundlePath : null),
       error,
+      transcriptProblem: transcriptProblem ?? (snap.status === 'saved' ? (snap.transcriptProblem ?? null) : null),
     });
     if (display === 'skip') {
       onDone(undefined, { display: 'skip' });
     } else {
       onDone(message, { display });
     }
-  }, [step, mode, bundlePath, error, followSendStore, sendStore, onDone, sessionId]);
+  }, [step, mode, bundlePath, error, transcriptProblem, followSendStore, sendStore, onDone, sessionId]);
 
   // During text input, use Settings context where only Escape (not 'n') triggers confirm:no.
   // This allows typing 'n' in the text field while still supporting Escape to cancel.
@@ -959,6 +1009,13 @@ export function Feedback({
             <StatusIcon status="success" withSpace />
             Feedback bundle saved
           </Text>
+          {transcriptProblem && (
+            <Box marginTop={1}>
+              <Text color="warning" wrap="wrap">
+                {formatFeedbackBundleTranscriptProblem(transcriptProblem)}
+              </Text>
+            </Box>
+          )}
           {bundlePath && (
             <Box marginTop={1} flexDirection="column">
               <Text>
@@ -986,8 +1043,15 @@ export function Feedback({
             ) : (
               <Text color="success">
                 <StatusIcon status="success" withSpace />
-                Feedback sent
+                {localTranscriptLeftOut ? 'Feedback sent without the transcript' : 'Feedback sent'}
               </Text>
+            )}
+            {localTranscriptLeftOut && !error && (
+              <Box marginTop={1}>
+                <Text color="warning" wrap="wrap">
+                  The transcript was left out because the report was too large to send with it.
+                </Text>
+              </Box>
             )}
             {feedbackId && (
               <>
@@ -1004,7 +1068,20 @@ export function Feedback({
           </Box>
         ) : (
           <Box flexDirection="column">
-            {error ? <Text color="error">{error}</Text> : <Text color="success">Thank you for your report!</Text>}
+            {error ? (
+              <Text color="error">{error}</Text>
+            ) : (
+              <Text color="success">
+                {localTranscriptLeftOut
+                  ? 'Thank you for your report! (Sent without the transcript.)'
+                  : 'Thank you for your report!'}
+              </Text>
+            )}
+            {localTranscriptLeftOut && !error && (
+              <Text color="warning" wrap="wrap">
+                The transcript was left out because the report was too large to send with it.
+              </Text>
+            )}
             {feedbackId && <Text dimColor>Feedback ID: {feedbackId}</Text>}
           </Box>
         ))}
@@ -1209,6 +1286,8 @@ export type FeedbackSubmitResult = {
   failureReason?: string;
   statusCode?: number;
   refusal?: FeedbackRefusal;
+  /** Official 2.1.337 (#340): true when the report succeeded only after stripping the transcript. */
+  transcriptLeftOut?: boolean;
 };
 
 const FEEDBACK_NOT_ENABLED_MSG = 'Feedback has not been enabled for your organization.';
@@ -1432,7 +1511,8 @@ export async function submitFeedback(
   }
   const first = await sender(data, signal);
   if (!first.success && first.payloadTooLarge && data.transcript.length > 0) {
-    return sender({ ...data, transcript: [] }, signal);
+    const retried = await sender({ ...data, transcript: [] }, signal);
+    return retried.success ? { ...retried, transcriptLeftOut: true } : retried;
   }
   if (!first.success && first.failureReason === 'timeout' && data.transcript.length > 0) {
     let serializedLen = 0;
@@ -1442,8 +1522,53 @@ export async function submitFeedback(
       serializedLen = TIMEOUT_STRIP_THRESHOLD_BYTES + 1;
     }
     if (serializedLen > TIMEOUT_STRIP_THRESHOLD_BYTES) {
-      return sender({ ...data, transcript: [] }, signal);
+      const retried = await sender({ ...data, transcript: [] }, signal);
+      return retried.success ? { ...retried, transcriptLeftOut: true } : retried;
     }
   }
   return first;
+}
+
+/**
+ * Official 2.1.337 (#334): run a feedback report build/submit step safely so
+ * any thrown exception transitions state back to `'userInput'` with the typed
+ * description intact rather than leaving the dialog stuck on `'submitting'`.
+ */
+export async function runFeedbackSubmitWithRecovery(params: {
+  buildAndSubmit: () => Promise<FeedbackSubmitResult>;
+  sendStore: FeedbackSendStore;
+  signal?: AbortSignal;
+  onStep: (step: Step) => void;
+  onError: (msg: string | null) => void;
+  onSuccess?: (result: FeedbackSubmitResult) => void;
+}): Promise<FeedbackSubmitResult> {
+  const { buildAndSubmit, sendStore, signal, onStep, onError, onSuccess } = params;
+  onStep('submitting');
+  onError(null);
+  sendStore.start();
+  try {
+    const result = await buildAndSubmit();
+    if (signal?.aborted) return { success: false };
+    if (result.success) {
+      sendStore.deliver(result.feedbackId ?? '');
+      onSuccess?.(result);
+      onStep('done');
+    } else {
+      const msg = formatFeedbackFailureMessage(result);
+      onError(msg);
+      sendStore.fail(msg);
+      onStep('userInput');
+    }
+    return result;
+  } catch (err) {
+    sanitizeAndLogError(err);
+    if (signal?.aborted) return { success: false };
+    const msg = formatFeedbackFailureMessage({ success: false });
+    onError(msg);
+    sendStore.fail(msg);
+    onStep('userInput');
+    return { success: false };
+  } finally {
+    sendStore.abandon();
+  }
 }

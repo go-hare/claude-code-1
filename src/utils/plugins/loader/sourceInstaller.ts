@@ -180,13 +180,68 @@ export function validateNpmInstallSpec(
 }
 
 /**
+ * #187 (2.1.336): bounded short timeout for npm plugin registry lookups so
+ * `claude -p` never stalls 30s at exit when a registry refuses connections
+ * or cannot resolve.
+ */
+export const NPM_REGISTRY_LOOKUP_TIMEOUT_MS = 5_000
+
+/**
+ * #187: Bounded `npm view` registry lookup honoring `AbortSignal` and short timeout.
+ */
+export async function lookupNpmPluginVersion(
+  packageName: string,
+  options: {
+    registry?: string
+    version?: string
+    timeoutMs?: number
+    signal?: AbortSignal
+  } = {},
+): Promise<{ ok: true; version: string } | { ok: false; error: string }> {
+  if (options.signal?.aborted) {
+    return { ok: false, error: 'aborted' }
+  }
+  const { packageSpec, registry } = validateNpmInstallSpec(packageName, options)
+  const args = [
+    'view',
+    '--fetch-retries=0',
+    `--fetch-timeout=${Math.min(options.timeoutMs ?? NPM_REGISTRY_LOOKUP_TIMEOUT_MS, NPM_REGISTRY_LOOKUP_TIMEOUT_MS)}`,
+  ]
+  if (registry) {
+    args.push(`--registry=${registry}`)
+  }
+  args.push('--', packageSpec, 'version')
+  const result = await execFileNoThrow('npm', args, {
+    useCwd: false,
+    timeout: options.timeoutMs ?? NPM_REGISTRY_LOOKUP_TIMEOUT_MS,
+    stdin: 'ignore',
+    ...(options.signal ? { abortSignal: options.signal } : {}),
+  })
+  if (result.code !== 0) {
+    return {
+      ok: false,
+      error: (result.stderr || result.stdout || 'npm view failed').trim(),
+    }
+  }
+  return { ok: true, version: result.stdout.trim() }
+}
+
+/**
  * Install a plugin from npm using a cache keyed by (packageName, version, registry).
  */
 export async function installFromNpm(
   packageName: string,
   targetPath: string,
-  options: { registry?: string; version?: string } = {},
+  options: {
+    registry?: string
+    version?: string
+    timeoutMs?: number
+    signal?: AbortSignal
+  } = {},
 ): Promise<void> {
+  if (options.signal?.aborted) {
+    throw new Error('Failed to install npm package: aborted')
+  }
   const { packageSpec, registry } = validateNpmInstallSpec(packageName, options)
   const cacheKey = createHash('sha256')
     .update(
@@ -204,15 +259,25 @@ export async function installFromNpm(
 
   if (needsInstall) {
     logForDebugging(`Installing npm package ${packageSpec} to cache`)
-    const args = ['install', '--ignore-scripts', '--prefix', npmCachePath]
+    const effectiveTimeout =
+      options.timeoutMs ?? Math.min(getPluginGitTimeoutMs(), 15_000)
+    const args = [
+      'install',
+      '--ignore-scripts',
+      '--fetch-retries=0',
+      `--fetch-timeout=${Math.min(effectiveTimeout, NPM_REGISTRY_LOOKUP_TIMEOUT_MS)}`,
+      '--prefix',
+      npmCachePath,
+    ]
     if (registry) {
       args.push(`--registry=${registry}`)
     }
     args.push('--', packageSpec)
     const result = await execFileNoThrow('npm', args, {
       useCwd: false,
-      timeout: getPluginGitTimeoutMs(),
+      timeout: effectiveTimeout,
       stdin: 'ignore',
+      ...(options.signal ? { abortSignal: options.signal } : {}),
     })
 
     if (result.code !== 0) {
@@ -224,6 +289,30 @@ export async function installFromNpm(
   logForDebugging(
     `Copied npm package ${packageName} from cache to ${targetPath}`,
   )
+}
+
+const GITHUB_SSH_SCP_RE = /^git@github\.com:([^/]+\/[^/\s]+?)(?:\.git)?$/i
+const GITHUB_SSH_URL_RE =
+  /^ssh:\/\/(?:[^@/\s]+@)?github\.com(?::\d+)?\/([^/]+\/[^/\s]+?)(?:\.git)?$/i
+
+/**
+ * #150 (2.1.336, gold `gitHubHttpsFallback` in chunk-stbv3byc.js): convert a
+ * GitHub SSH clone URL (`git@github.com:owner/repo.git` or `ssh://git@github.com/owner/repo.git`)
+ * to its HTTPS fallback URL (`https://github.com/owner/repo.git`).
+ */
+export function toGitHubHttpsFallbackUrl(gitUrl: string): string | null {
+  const trimmed = gitUrl.trim()
+  const match =
+    GITHUB_SSH_SCP_RE.exec(trimmed) ?? GITHUB_SSH_URL_RE.exec(trimmed)
+  if (!match?.[1]) return null
+  return `https://github.com/${match[1]}.git`
+}
+
+const SSH_FAILURE_RE =
+  /permission denied \(publickey\)|host key verification failed|could not read from remote repository|ssh:|connection refused|connection closed by|no such identity/i
+
+export function isSshAuthOrTransportFailure(stderr: string): boolean {
+  return SSH_FAILURE_RE.test(stderr)
 }
 
 /**
@@ -239,6 +328,7 @@ async function gitClone(
   targetPath: string,
   ref?: string,
   sha?: string,
+  options?: { gitHubHttpsFallback?: boolean },
 ): Promise<void> {
   const safeUrl = validateGitUrl(gitUrl)
   const safeRef = ref !== undefined ? validateGitRefArg(ref, 'ref') : undefined
@@ -254,7 +344,7 @@ async function gitClone(
   // Use --recurse-submodules to initialize submodules
   // Always start with shallow clone for efficiency
   // Official 2.1.323 #2050: enable core.longpaths=true for Windows long paths.
-  const args = [
+  const baseArgs = [
     ...hardenedConfigArgs,
     'clone',
     '--depth',
@@ -265,22 +355,45 @@ async function gitClone(
 
   // Add --branch flag for specific ref (works for both branches and tags)
   if (safeRef) {
-    args.push('--branch', safeRef)
+    baseArgs.push('--branch', safeRef)
   }
 
   // If sha is specified, use --no-checkout since we'll checkout the SHA separately
   if (safeSha) {
-    args.push('--no-checkout')
+    baseArgs.push('--no-checkout')
   }
 
-  args.push('--', safeUrl, targetPath)
+  const args = [...baseArgs, '--', safeUrl, targetPath]
 
   const cloneStarted = performance.now()
-  const cloneResult = await execFileNoThrowWithCwd(gitExe(), args, {
+  let cloneResult = await execFileNoThrowWithCwd(gitExe(), args, {
     timeout: timeoutMs,
     stdin: 'ignore',
     env: gitEnv,
   })
+
+  // #150: Fall back from GitHub SSH to HTTPS when SSH fails (e.g. Permission denied (publickey)).
+  if (
+    cloneResult.code !== 0 &&
+    options?.gitHubHttpsFallback !== false &&
+    isSshAuthOrTransportFailure(cloneResult.stderr)
+  ) {
+    const httpsFallbackUrl = toGitHubHttpsFallbackUrl(safeUrl)
+    if (httpsFallbackUrl !== null) {
+      logForDebugging(
+        `GitHub SSH clone failed for ${safeUrl}; retrying over HTTPS (${httpsFallbackUrl})`,
+      )
+      cloneResult = await execFileNoThrowWithCwd(
+        gitExe(),
+        [...baseArgs, '--', httpsFallbackUrl, targetPath],
+        {
+          timeout: timeoutMs,
+          stdin: 'ignore',
+          env: gitEnv,
+        },
+      )
+    }
+  }
 
   if (cloneResult.code !== 0) {
     logPluginFetch(

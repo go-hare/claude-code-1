@@ -26,6 +26,7 @@ export const outputSchema = lazySchema(() =>
           title: z.string(),
           url: z.string(),
           updatedAt: z.string().optional(),
+          lastViewedAt: z.string().optional(),
           rel: z.string().optional(),
         }),
       )

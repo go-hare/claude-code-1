@@ -368,6 +368,21 @@ async function runOne(
     void index
     void runs
     void started
+    // #165 (2.1.336): If managed `enabledPlugins` prevented the local copy of
+    // the plugin from loading, fail the case with score 0 ungraded and exact error.
+    if (agent.managedLockFailure) {
+      failed = true
+      return {
+        score: 0,
+        turns: agent.numTurns,
+        cost_usd: agent.costUsd,
+        judge_cost_usd: 0,
+        graders: [],
+        trace_path: agent.tracePath,
+        error: agent.managedLockFailure,
+        managed_lock_failure: agent.managedLockFailure,
+      }
+    }
     // densable runOne: aborted or mockSetupFailure skip Yi/gradeRun
     if (agent.aborted !== null || agent.mockSetupFailure !== null) {
       return {
@@ -1208,9 +1223,15 @@ export async function runPluginEvalSuite(
       `⚠ In ${approvedHookRuns} ${plural(approvedHookRuns, 'run')}, a plugin's permission hook approved calls that would not otherwise have run, so ${approvedHookRuns === 1 ? "that run's result" : "those runs' results"} may depend on what the calls did. A warning under each of those runs names the tools, as does \`pluginHookApprovals\` under --json. Check that the hook is meant to approve them`,
     )
   }
+  const managedLockFailures = report.cases
+    .flatMap(cse => cse.runs.concat(cse.runs_without ?? []))
+    .filter(run => Boolean(run.managed_lock_failure)).length
   const exitCode = partialReason
     ? 2
-    : allPassed && errors.length === 0 && harnessFailures === 0
+    : allPassed &&
+        errors.length === 0 &&
+        harnessFailures === 0 &&
+        managedLockFailures === 0
       ? 0
       : 1
   await agentRelay?.close()
@@ -1224,4 +1245,71 @@ export async function runPluginEvalSuite(
     ablation,
     harnessFailures,
   }
+}
+
+/**
+ * #165 (gold chunk-vs2afaba.js): verify whether managed `enabledPlugins`
+ * required or disabled the plugin under evaluation so the local copy did not
+ * load (or was shadowed by the organization's copy). Returns exact gold error
+ * message when blocked, or `null` when the local copy loaded cleanly.
+ */
+export function detectManagedPluginEvalLockFailure(input: {
+  targetPluginNames: readonly string[]
+  pluginDirs: readonly string[]
+  loadedPlugins?: ReadonlyArray<{ name: string; path: string; source?: string }>
+  loadWarnings?: ReadonlyArray<{
+    type: string
+    name?: string
+    plugin?: string
+    plugin_enabled?: boolean
+  }>
+  loadErrors?: ReadonlyArray<{ type: string; plugin?: string }>
+}): string | null {
+  const isTarget = (name: string | undefined): name is string =>
+    typeof name === 'string' && input.targetPluginNames.includes(name)
+  const loaded = input.loadedPlugins ?? []
+
+  // Case 1: explicit managed lock warning (`managed-plugin-locked` / `plugin_enabled` flag)
+  const lockedWarning = (input.loadWarnings ?? []).find(
+    w =>
+      isTarget(w.name) &&
+      typeof w.plugin_enabled === 'boolean' &&
+      !loaded.some(p => p.name === w.name && input.pluginDirs.includes(p.path)),
+  )
+  if (lockedWarning && lockedWarning.name) {
+    return lockedWarning.plugin_enabled
+      ? `enabledPlugins in managed settings requires ${lockedWarning.name}, so the local copy of it did not load. Evaluate a copy with a different plugin name`
+      : `enabledPlugins in managed settings turns off ${lockedWarning.name}, so the local copy of it did not load`
+  }
+
+  // Case 2: organization's synced/managed copy shadowed the local copy
+  const shadowed = (input.loadWarnings ?? []).find(w => {
+    if (w.type !== 'synced-plugin-shadowed' || !w.plugin) return false
+    const bare = w.plugin.includes('@') ? w.plugin.split('@')[0]! : w.plugin
+    return (
+      isTarget(bare) &&
+      !loaded.some(p => p.name === bare && input.pluginDirs.includes(p.path))
+    )
+  })
+  if (shadowed?.plugin) {
+    const bare = shadowed.plugin.includes('@')
+      ? shadowed.plugin.split('@')[0]!
+      : shadowed.plugin
+    return `enabledPlugins in managed settings requires ${bare}, and your organization's copy loaded instead of the local one. Evaluate a copy with a different plugin name`
+  }
+
+  // Case 3: generic load error prevented target plugin from loading
+  const genericErr = (input.loadErrors ?? []).find(e => {
+    if (e.type !== 'generic-error' || !e.plugin) return false
+    const bare = e.plugin.includes('@') ? e.plugin.split('@')[0]! : e.plugin
+    return isTarget(bare) && !loaded.some(p => p.source === e.plugin)
+  })
+  if (genericErr?.plugin) {
+    const bare = genericErr.plugin.includes('@')
+      ? genericErr.plugin.split('@')[0]!
+      : genericErr.plugin
+    return `enabledPlugins in managed settings requires ${bare}, so the local copy of it did not load. Evaluate a copy with a different plugin name`
+  }
+
+  return null
 }

@@ -19,6 +19,11 @@ import { getClaudeAIOAuthTokens } from '../../utils/auth.js'
 import { getCwd } from '../../utils/cwd.js'
 import { frameControlPlaneHeaders } from './mint.js'
 import { un } from './store.js'
+import {
+  hasLeadingDashCollectionSegment,
+  READ_DB_DASH_COLLECTION_ERROR,
+  saveReadDbDocumentsToOutDir,
+} from './dbSave.js'
 
 /** Official `pt` = 1 hour TTL for remembered undeclared-database answers. */
 export const DB_UNDECLARED_TTL_MS = 3_600_000
@@ -51,6 +56,7 @@ export type ArtifactDbErrorCode =
 export type ArtifactDbErrorDetails = {
   kind?: string
   reason?: string
+  serverReason?: string
   limit?: number
   op?: 'set' | 'update' | 'delete' | 'str_replace'
   path?: string
@@ -59,6 +65,36 @@ export type ArtifactDbErrorDetails = {
   current?: string | number
   resolvesMe?: boolean
   republishHelps?: boolean
+  external?: boolean
+  isRetry?: boolean
+}
+
+/**
+ * Official 2.1.335 (#22) `qt(code, serverReason, slug, isRetry)` in
+ * `chunk-s60hwyz7.js@62265`: exact diagnostic suffix when `read_db`/`write_db`
+ * receives `not_found` or `whoami_not_found` on an artifact shared from
+ * another organization (`external === true`).
+ */
+export const EXTERNAL_ORG_DB_UNREACHABLE_SUFFIX =
+  " — this artifact belongs to another organization, and Claude Code generally can't reach such an artifact's stored data: the user's role doesn't matter, and there is no setting for it. This is how the product works, not a fault. If the user still has access, they may be able to use the data by opening the artifact in a browser. Tell the user, and do not retry."
+
+export function formatExternalOrgDbSuffix(params: {
+  code: ArtifactDbErrorCode | string
+  serverReason?: string
+  external?: boolean
+  isRetry?: boolean
+}): string {
+  if (
+    params.code !== 'not_found' ||
+    (params.serverReason !== undefined &&
+      params.serverReason !== 'not_found' &&
+      params.serverReason !== 'whoami_not_found') ||
+    params.isRetry === true ||
+    params.external !== true
+  ) {
+    return ''
+  }
+  return EXTERNAL_ORG_DB_UNREACHABLE_SUFFIX
 }
 
 export type ArtifactDbCachedUndeclaredResult = {
@@ -190,12 +226,19 @@ export function formatArtifactDbError(
         return `${prefix}: the version of this artifact served to this session does not declare the database capability (republishing is not available for this artifact; do not retry)`
       }
       return `${prefix}: the version of this artifact served to this session does not declare the database capability`
-    case 'not_found':
+    case 'not_found': {
+      const externalSuffix = formatExternalOrgDbSuffix({
+        code,
+        serverReason: details.serverReason ?? details.reason,
+        external: details.external,
+        isRetry: details.isRetry,
+      })
       if (op === 'write' && details.op === 'update') {
         const target = details.path ?? 'that document'
-        return `${prefix}: ${target} does not exist, so this update was not applied — do not retry update on a missing document; use "set" to create it if it should exist`
+        return `${prefix}: ${target} does not exist, so this update was not applied — do not retry update on a missing document; use "set" to create it if it should exist${externalSuffix}`
       }
-      return `${prefix}: the requested ${details.path ?? 'document'} does not exist`
+      return `${prefix}: the requested ${details.path ?? 'document'} does not exist${externalSuffix}`
+    }
     case 'quota_or_rate': {
       const detail = formatArtifactDbQuotaOrRateReason(
         details.kind ?? details.reason,
@@ -627,6 +670,14 @@ export async function executeArtifactDbAction(params: {
   clearDbUndeclared(parsed.slug)
 
   if (op === 'read' && params.out_dir && body && typeof body === 'object') {
+    if (hasLeadingDashCollectionSegment(params.collection)) {
+      return {
+        id: parsed.slug,
+        url: params.url,
+        expiresAt: '',
+        error: READ_DB_DASH_COLLECTION_ERROR,
+      }
+    }
     const docs = Array.isArray((body as { documents?: unknown[] }).documents)
       ? (body as { documents: Array<{ id?: string; data?: unknown }> })
           .documents
@@ -636,25 +687,16 @@ export async function executeArtifactDbAction(params: {
             data: body,
           },
         ]
-    const savedFiles: string[] = []
-    const skippedFiles: Array<{ filePath: string; reason: string }> = []
-    for (let i = 0; i < docs.length; i++) {
-      const row = docs[i]!
-      const safeId = (row.id ?? `row-${i}`).replace(/[^A-Za-z0-9._-]/g, '_')
-      const saveRes = await saveArtifactDbRowWithMarker(
-        params.out_dir,
-        `${safeId}.json`,
-        JSON.stringify(row, null, 2),
-      )
-      if (saveRes.status === 'written') {
-        savedFiles.push(saveRes.filePath)
-      } else {
-        skippedFiles.push({
-          filePath: saveRes.filePath,
-          reason: saveRes.reason,
-        })
-      }
-    }
+    const { savedFiles, skippedFiles } = await saveReadDbDocumentsToOutDir({
+      outDir: params.out_dir,
+      docs: docs.map((row, i) => ({
+        id: row.id ?? `row-${i}`,
+        content: JSON.stringify(row, null, 2),
+      })),
+      writeOne: (outDir, fileName, content) =>
+        saveArtifactDbRowWithMarker(outDir, fileName, content),
+      signal: params.signal,
+    })
     const summaryLines = [
       `Saved ${savedFiles.length} database row file(s) under ${resolve(getCwd(), params.out_dir)}.`,
       ...skippedFiles.map(s => `Skipped: ${s.reason}`),

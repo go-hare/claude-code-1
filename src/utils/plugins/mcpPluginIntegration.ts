@@ -146,6 +146,8 @@ export async function loadPluginMcpServers(
   const defaultMcpServers = await loadMcpServersFromFile(
     plugin.path,
     '.mcp.json',
+    plugin,
+    errors,
   )
   if (defaultMcpServers) {
     servers = { ...servers, ...defaultMcpServers }
@@ -172,6 +174,8 @@ export async function loadPluginMcpServers(
         const mcpServers = await loadMcpServersFromFile(
           plugin.path,
           mcpServersSpec,
+          plugin,
+          errors,
         )
         if (mcpServers) {
           servers = { ...servers, ...mcpServers }
@@ -190,7 +194,12 @@ export async function loadPluginMcpServers(
                 return await loadMcpServersFromMcpb(plugin, spec, errors)
               }
               // Path to JSON file
-              return await loadMcpServersFromFile(plugin.path, spec)
+              return await loadMcpServersFromFile(
+                plugin.path,
+                spec,
+                plugin,
+                errors,
+              )
             }
             // Inline MCP server configs (sync)
             return spec
@@ -220,6 +229,20 @@ export async function loadPluginMcpServers(
 }
 
 /**
+ * #149 (gold `ze.bom` in chunk-xgb7htqv.js): detect UTF-8 BOM at the start of
+ * a JSON file so plugin `.mcp.json` parse failures produce an actionable error.
+ */
+export const UTF8_BOM_JSON_ERROR_MESSAGE =
+  'JSON Parse error: Unrecognized token (UTF-8 BOM at start of file)'
+
+export function detectUtf8BomInText(content: string): string | null {
+  if (content.charCodeAt(0) === 0xfeff) {
+    return UTF8_BOM_JSON_ERROR_MESSAGE
+  }
+  return null
+}
+
+/**
  * Load MCP servers from a JSON file within a plugin
  * This is a simplified version that doesn't expand environment variables
  * and is specifically for plugin MCP configs
@@ -227,9 +250,13 @@ export async function loadPluginMcpServers(
 async function loadMcpServersFromFile(
   pluginPath: string,
   relativePath: string,
+  plugin?: LoadedPlugin,
+  errors?: PluginError[],
 ): Promise<Record<string, McpServerConfig> | null> {
   const fs = getFsImplementation()
   const filePath = join(pluginPath, relativePath)
+  const errorSource = plugin?.source ?? pluginPath
+  const pluginName = plugin?.name ?? pluginPath
 
   let content: string
   try {
@@ -238,21 +265,86 @@ async function loadMcpServersFromFile(
     if (isENOENT(e)) {
       return null
     }
-    logForDebugging(`Failed to load MCP servers from ${filePath}: ${e}`, {
+    const reason = errorMessage(e)
+    logForDebugging(`Failed to load MCP servers from ${filePath}: ${reason}`, {
       level: 'error',
+    })
+    errors?.push({
+      type: 'mcp-config-invalid',
+      source: errorSource,
+      plugin: pluginName,
+      serverName: relativePath,
+      validationError: `Failed to read ${relativePath}: ${reason}`,
+    })
+    return null
+  }
+
+  // #149: Explicitly detect UTF-8 BOM so `/plugin` surfaces an actionable error
+  // instead of silently swallowing the failure.
+  const bomError = detectUtf8BomInText(content)
+  if (bomError !== null) {
+    logForDebugging(
+      `Failed to load MCP servers from ${filePath}: ${bomError}`,
+      { level: 'error' },
+    )
+    errors?.push({
+      type: 'mcp-config-invalid',
+      source: errorSource,
+      plugin: pluginName,
+      serverName: relativePath,
+      validationError: bomError,
     })
     return null
   }
 
   try {
-    const parsed = jsonParse(content)
+    const parsed: unknown = jsonParse(content)
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed)
+    ) {
+      const validationError = `${relativePath} must contain a JSON object`
+      logForDebugging(`Invalid MCP config in ${filePath}: ${validationError}`, {
+        level: 'error',
+      })
+      errors?.push({
+        type: 'mcp-config-invalid',
+        source: errorSource,
+        plugin: pluginName,
+        serverName: relativePath,
+        validationError,
+      })
+      return null
+    }
 
-    // Check if it's in the .mcp.json format with mcpServers key
-    const mcpServers = parsed.mcpServers || parsed
+    const parsedObj = parsed as Record<string, unknown>
+    const rawMcpServers =
+      parsedObj.mcpServers !== undefined ? parsedObj.mcpServers : parsedObj
+    if (
+      rawMcpServers === null ||
+      typeof rawMcpServers !== 'object' ||
+      Array.isArray(rawMcpServers)
+    ) {
+      const validationError = `${relativePath} "mcpServers" must be a JSON object`
+      logForDebugging(`Invalid MCP config in ${filePath}: ${validationError}`, {
+        level: 'error',
+      })
+      errors?.push({
+        type: 'mcp-config-invalid',
+        source: errorSource,
+        plugin: pluginName,
+        serverName: relativePath,
+        validationError,
+      })
+      return null
+    }
 
-    // Validate each server config
+    // Validate each server config and record per-server `mcp-config-invalid` errors.
     const validatedServers: Record<string, McpServerConfig> = {}
-    for (const [name, config] of Object.entries(mcpServers)) {
+    for (const [name, config] of Object.entries(
+      rawMcpServers as Record<string, unknown>,
+    )) {
       const result = McpServerConfigSchema().safeParse(config)
       if (result.success) {
         validatedServers[name] = result.data
@@ -261,13 +353,28 @@ async function loadMcpServersFromFile(
           `Invalid MCP server config for ${name} in ${filePath}: ${result.error.message}`,
           { level: 'error' },
         )
+        errors?.push({
+          type: 'mcp-config-invalid',
+          source: errorSource,
+          plugin: pluginName,
+          serverName: name,
+          validationError: result.error.message,
+        })
       }
     }
 
     return validatedServers
   } catch (error) {
-    logForDebugging(`Failed to load MCP servers from ${filePath}: ${error}`, {
+    const reason = errorMessage(error)
+    logForDebugging(`Failed to load MCP servers from ${filePath}: ${reason}`, {
       level: 'error',
+    })
+    errors?.push({
+      type: 'mcp-config-invalid',
+      source: errorSource,
+      plugin: pluginName,
+      serverName: relativePath,
+      validationError: reason,
     })
     return null
   }

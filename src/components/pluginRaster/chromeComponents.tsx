@@ -13,8 +13,8 @@ import {
   BORDER_MARK_INSET,
   DOCK_GRIP_COLUMNS,
   MARK_EDGE_COLUMNS,
+  computeVisiblePaneTabs,
   overflowCueText,
-  titleStripStart,
   titleTabColumns,
 } from './drawingHelpers.js';
 import { keepPluginPaneRoom, paneFieldHeldNow, subscribePaneFieldHeld } from './sessionStores.js';
@@ -138,7 +138,7 @@ export function PluginPaneTitleTab({
 }
 
 /**
- * densable `_$` — row of title tabs from `w$` window start.
+ * densable `_$` & #384: row of title tabs with `+N more` overflow counter.
  */
 export function PluginPaneTitleStrip({
   open,
@@ -153,10 +153,10 @@ export function PluginPaneTitleStrip({
   columns: number;
   onPick: (id: string) => void;
 }): ReactNode {
-  const start = titleStripStart({ open, shownId, columns });
+  const { visible, overflowLabel } = computeVisiblePaneTabs({ open, shownId, columns });
   return (
     <Box flexDirection="row" flexShrink={0} width={columns} height={1} gap={1} overflow="hidden">
-      {open.slice(start).map(pane => (
+      {visible.map(pane => (
         <PluginPaneTitleTab
           key={pane.id}
           pane={pane}
@@ -165,6 +165,11 @@ export function PluginPaneTitleStrip({
           onPick={onPick}
         />
       ))}
+      {overflowLabel !== null && (
+        <Text dimColor wrap="truncate-end">
+          {overflowLabel}
+        </Text>
+      )}
     </Box>
   );
 }

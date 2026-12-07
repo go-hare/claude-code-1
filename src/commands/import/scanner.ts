@@ -10,7 +10,15 @@ import {
   writeFile,
 } from 'fs/promises'
 import { homedir } from 'os'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'path'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'path'
 import { getCwd } from '../../utils/cwd.js'
 import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 
@@ -192,6 +200,129 @@ function sortItems(items: ImportableItem[]): ImportableItem[] {
     if (a.scope !== b.scope) return a.scope === 'project' ? -1 : 1
     return a.label.localeCompare(b.label)
   })
+}
+
+const UTF8_NUL_SCAN_BYTES = 8000
+
+/**
+ * Official 2.1.335 (#32) `HIs(buf)` / `lXe(buf)`:
+ * Validate a raw Buffer is genuine UTF-8 text (rejects UTF-16 LE/BE BOMs,
+ * NUL bytes within first 8000 bytes, and invalid UTF-8 byte sequences).
+ */
+export function isValidUtf8Buffer(buf: Uint8Array): boolean {
+  if (buf.byteLength === 0) return true
+  // UTF-16 LE BOM (FF FE)
+  if (buf.byteLength >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return false
+  }
+  // UTF-16 BE BOM (FE FF)
+  if (buf.byteLength >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    return false
+  }
+  // NUL bytes indicate binary or BOM-less UTF-16
+  if (buf.subarray(0, UTF8_NUL_SCAN_BYTES).includes(0)) {
+    return false
+  }
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(buf)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Official 2.1.335 (#32) `chunk-dmxhjy2s.js@10622-11100`:
+ * Append imported instructions into an existing or new CLAUDE.md while
+ * validating raw UTF-8 encoding and guarding with `<!-- imported-from: ... -->`.
+ */
+export async function appendToClaudeMd(opts: {
+  sourcePath: string
+  target: string
+  root: string
+  sourceMarker: string
+  content: string
+  dryRun: boolean
+}): Promise<ImportApplyResult> {
+  if (!(await ensureNoSymlinkEscape(opts.root, opts.target))) {
+    return {
+      skipped: `${basename(opts.target)}: target is outside allowed root or under a symlink`,
+    }
+  }
+  const marker = `<!-- imported-from: ${opts.sourceMarker} -->`
+  let existingText = ''
+  try {
+    const raw = await readFile(opts.target)
+    if (!isValidUtf8Buffer(raw)) {
+      return {
+        skipped: `${basename(opts.target)}: not saved as UTF-8, so it was left unchanged — save it as UTF-8 and import again`,
+      }
+    }
+    existingText = raw.toString('utf8')
+    if (existingText.includes(marker)) {
+      return {
+        skipped: `${basename(opts.target)}: already imported (marker present; not re-synced)`,
+      }
+    }
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? (err as NodeJS.ErrnoException).code
+        : undefined
+    if (code !== 'ENOENT') {
+      throw err
+    }
+  }
+
+  if (opts.dryRun) {
+    return `would append ${basename(opts.sourcePath)} → \`${opts.target}\``
+  }
+
+  const nextContent = `${existingText ? `${existingText}${existingText.endsWith('\n') ? '' : '\n'}\n` : ''}${marker}\n${opts.content.trimEnd()}\n`
+  await mkdir(dirname(opts.target), { recursive: true })
+  await writeFile(opts.target, nextContent, { encoding: 'utf8' })
+
+  const relImportNote =
+    dirname(opts.sourcePath) !== dirname(opts.target) &&
+    /(?:^|\s)@(?![/~@])(?:[^\s\\]|\\ )+/.test(opts.content)
+      ? ' — note: relative @imports in this file now resolve against the new location; convert them to absolute paths if they stop working'
+      : ''
+  return `appended ${basename(opts.sourcePath)} → \`${opts.target}\`${relImportNote}`
+}
+
+function makeClaudeMdAppendItem(opts: {
+  id: string
+  scope: ImportScope
+  label: string
+  sourcePath: string
+  sourceMarker: string
+  content: string
+  target: string
+  root: string
+  warning?: string
+}): ImportableItem {
+  const shellWarning =
+    opts.warning ??
+    (hasShellExecMarker(opts.content)
+      ? 'Contains a Claude Code shell-exec marker (```! or !`…`); review before importing.'
+      : undefined)
+  return {
+    id: opts.id,
+    kind: 'instructions',
+    scope: opts.scope,
+    label: opts.label,
+    warning: shellWarning,
+    fingerprint: sha256Short(opts.content),
+    apply: ({ dryRun }) =>
+      appendToClaudeMd({
+        sourcePath: opts.sourcePath,
+        target: opts.target,
+        root: opts.root,
+        sourceMarker: opts.sourceMarker,
+        content: opts.content,
+        dryRun,
+      }),
+  }
 }
 
 async function writeSafeNewFile(opts: {
@@ -482,11 +613,12 @@ async function scanCodex(
     try {
       const content = await readSafeTextFile(userAgents)
       items.push(
-        makeMarkdownFileItem({
+        makeClaudeMdAppendItem({
           id: 'codex:user:instructions',
-          kind: 'instructions',
           scope: 'user',
           label: '~/.codex/AGENTS.md -> ~/.claude/CLAUDE.md',
+          sourcePath: userAgents,
+          sourceMarker: 'codex:~/.codex/AGENTS.md',
           content,
           target: join(claudeDir, 'CLAUDE.md'),
           root: claudeDir,
@@ -508,11 +640,12 @@ async function scanCodex(
       try {
         const content = await readSafeTextFile(projectAgents)
         items.push(
-          makeMarkdownFileItem({
+          makeClaudeMdAppendItem({
             id: `codex:project:instructions:${fileName}`,
-            kind: 'instructions',
             scope: 'project',
             label: `${fileName} -> CLAUDE.md`,
+            sourcePath: projectAgents,
+            sourceMarker: `codex:${fileName}`,
             content,
             target: join(cwd, 'CLAUDE.md'),
             root: cwd,
@@ -582,11 +715,12 @@ async function scanGemini(
     try {
       const content = await readSafeTextFile(userGeminiMd)
       items.push(
-        makeMarkdownFileItem({
+        makeClaudeMdAppendItem({
           id: 'gemini:user:instructions',
-          kind: 'instructions',
           scope: 'user',
           label: '~/.gemini/GEMINI.md -> ~/.claude/CLAUDE.md',
+          sourcePath: userGeminiMd,
+          sourceMarker: 'gemini:~/.gemini/GEMINI.md',
           content,
           target: join(claudeDir, 'CLAUDE.md'),
           root: claudeDir,
@@ -607,11 +741,12 @@ async function scanGemini(
     try {
       const content = await readSafeTextFile(projectGeminiMd)
       items.push(
-        makeMarkdownFileItem({
+        makeClaudeMdAppendItem({
           id: 'gemini:project:instructions',
-          kind: 'instructions',
           scope: 'project',
           label: 'GEMINI.md -> CLAUDE.md',
+          sourcePath: projectGeminiMd,
+          sourceMarker: 'gemini:GEMINI.md',
           content,
           target: join(cwd, 'CLAUDE.md'),
           root: cwd,
@@ -737,11 +872,12 @@ async function scanCursor(
     try {
       const content = await readSafeTextFile(join(cwd, '.cursorrules'))
       items.push(
-        makeMarkdownFileItem({
+        makeClaudeMdAppendItem({
           id: 'cursor:project:instructions:cursorrules',
-          kind: 'instructions',
           scope: 'project',
           label: '.cursorrules -> CLAUDE.md',
+          sourcePath: join(cwd, '.cursorrules'),
+          sourceMarker: 'cursor:.cursorrules',
           content,
           target: join(cwd, 'CLAUDE.md'),
           root: cwd,

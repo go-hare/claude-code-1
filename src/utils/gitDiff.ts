@@ -230,7 +230,10 @@ async function fetchDiffAgainstRef(
       '--no-optional-locks',
       '-c',
       'diff.relative=false',
+      '-c',
+      'diff.suppressBlankEmpty=false',
       'diff',
+      '--no-color',
       '--shortstat',
       ref,
       '--',
@@ -251,6 +254,8 @@ async function fetchDiffAgainstRef(
       '--no-optional-locks',
       '-c',
       'diff.relative=false',
+      '-c',
+      'diff.suppressBlankEmpty=false',
       'diff',
       ...RAW_GIT_DIFF_FLAGS,
       '--numstat',
@@ -348,7 +353,16 @@ async function fetchWorkingTreeNumstat(
 ): Promise<NumstatResult | null> {
   const { stdout, code } = await execFileNoThrow(
     gitExe(),
-    ['--no-optional-locks', '-c', 'diff.relative=false', 'diff', '--numstat'],
+    [
+      '--no-optional-locks',
+      '-c',
+      'diff.relative=false',
+      '-c',
+      'diff.suppressBlankEmpty=false',
+      'diff',
+      '--no-color',
+      '--numstat',
+    ],
     gitOpts(abort, envOverride),
   )
   if (code !== 0) return null
@@ -564,7 +578,10 @@ export async function fetchGitDiffHunks(
         '--no-optional-locks',
         '-c',
         'diff.relative=false',
+        '-c',
+        'diff.suppressBlankEmpty=false',
         'diff',
+        '--no-color',
         '--shortstat',
         ref,
         '--',
@@ -584,6 +601,8 @@ export async function fetchGitDiffHunks(
         '--no-optional-locks',
         '-c',
         'diff.relative=false',
+        '-c',
+        'diff.suppressBlankEmpty=false',
         'diff',
         ...RAW_GIT_DIFF_FLAGS,
         ref,
@@ -1029,7 +1048,13 @@ export async function fetchSingleFileGitDiff(
  * Extracts only the hunk content (starting from @@) as the patch,
  * and counts additions/deletions.
  */
-function parseRawDiffToToolUseDiff(
+/**
+ * Official 2.1.335 (#45) `si(filename, diffText, status)`:
+ * Track `inHeader` (toggled by `@@` / `diff --git `) instead of filtering
+ * `!line.startsWith('+++')` / `!line.startsWith('---')`, so added/removed code
+ * lines starting with `++` or `--` are counted accurately.
+ */
+export function parseRawDiffToToolUseDiff(
   filename: string,
   rawDiff: string,
   status: 'modified' | 'added',
@@ -1037,18 +1062,22 @@ function parseRawDiffToToolUseDiff(
   const lines = rawDiff.split('\n')
   const patchLines: string[] = []
   let inHunks = false
+  let inHeader = true
   let additions = 0
   let deletions = 0
 
   for (const line of lines) {
     if (line.startsWith('@@')) {
       inHunks = true
+      inHeader = false
+    } else if (line.startsWith('diff --git ')) {
+      inHeader = true
     }
     if (inHunks) {
       patchLines.push(line)
-      if (line.startsWith('+') && !line.startsWith('+++')) {
+      if (line.startsWith('+') && !inHeader) {
         additions++
-      } else if (line.startsWith('-') && !line.startsWith('---')) {
+      } else if (line.startsWith('-') && !inHeader) {
         deletions++
       }
     }

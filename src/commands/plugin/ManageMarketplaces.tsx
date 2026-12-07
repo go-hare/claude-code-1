@@ -102,6 +102,27 @@ export function shouldShowMarketplaceDetailsError(
 
 type InternalViewState = 'list' | 'details' | 'confirm-remove';
 
+/**
+ * #373 (2.1.337): Atomic marketplace removal.
+ * Removes the marketplace source FIRST so that if removal is refused or throws,
+ * no plugins are disabled/uninstalled. Only AFTER removal succeeds are the exact
+ * snapshotted listed plugin IDs marked disabled/uninstalled.
+ */
+export async function removeMarketplaceAtomically(options: {
+  marketplaceName: string;
+  listedPluginIds: readonly string[];
+  removeSource: (name: string) => Promise<void>;
+  disablePlugins: (pluginIds: readonly string[]) => void | Promise<void>;
+}): Promise<{ removed: boolean; uninstalledPluginIds: string[] }> {
+  // Snapshot exact plugin IDs that were listed for removal before starting
+  const exactIds = [...options.listedPluginIds];
+  await options.removeSource(options.marketplaceName);
+  if (exactIds.length > 0) {
+    await options.disablePlugins(exactIds);
+  }
+  return { removed: true, uninstalledPluginIds: exactIds };
+}
+
 export function ManageMarketplaces({
   setViewState,
   error,
@@ -295,27 +316,27 @@ export function ManageMarketplaces({
       const refreshedMarketplaces = new Set<string>();
 
       for (const state of statesToProcess) {
-        // Handle remove
+        // Handle remove (#373: atomic — remove marketplace FIRST before disabling plugins)
         if (state.pendingRemove) {
-          // First uninstall all plugins from this marketplace
-          if (state.installedPlugins && state.installedPlugins.length > 0) {
-            for (const plugin of state.installedPlugins) {
-              const pluginId = createPluginId(plugin.name, state.name);
-              // Mark as disabled/uninstalled
-              accumulatedEnabledPlugins[pluginId] = false;
-            }
-            updateSettingsForSource('userSettings', {
-              enabledPlugins: { ...accumulatedEnabledPlugins },
-            });
-          }
-
-          // Then remove the marketplace
-          await removeMarketplaceSource(state.name, undefined, storageV5, credentials);
+          const listedPluginIds = (state.installedPlugins ?? []).map(plugin => createPluginId(plugin.name, state.name));
+          await removeMarketplaceAtomically({
+            marketplaceName: state.name,
+            listedPluginIds,
+            removeSource: () => removeMarketplaceSource(state.name, undefined, storageV5, credentials),
+            disablePlugins: exactIds => {
+              for (const pluginId of exactIds) {
+                accumulatedEnabledPlugins[pluginId] = false;
+              }
+              updateSettingsForSource('userSettings', {
+                enabledPlugins: { ...accumulatedEnabledPlugins },
+              });
+            },
+          });
           removedCount++;
 
           logEvent('tengu_marketplace_removed', {
             marketplace_name: state.name as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-            plugins_uninstalled: state.installedPlugins?.length || 0,
+            plugins_uninstalled: listedPluginIds.length,
           });
           continue;
         }

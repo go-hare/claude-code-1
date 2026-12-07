@@ -709,6 +709,22 @@ export function registerPluginCommands(program: CommanderCommand): void {
         plugin: string,
         options: { json?: boolean; valuesStdin?: boolean; cowork?: boolean },
       ) => {
+        // #392 (2.1.337): Check org-blocked policy BEFORE prompting/writing options.
+        const { getOrgBlockedPluginRefusal } = await import(
+          '../../utils/plugins/pluginPolicy.js'
+        )
+        const blocked = getOrgBlockedPluginRefusal(plugin)
+        if (blocked !== null) {
+          if (options.json) {
+            process.stdout.write(
+              `${JSON.stringify({ command: 'configure', outcome: 'failed', plugin, message: blocked })}\n`,
+            )
+          } else {
+            process.stderr.write(`${blocked}\n`)
+          }
+          process.exitCode = 1
+          return
+        }
         const { pluginConfigureHandler } = await import(
           '../handlers/pluginConfigure.js'
         )

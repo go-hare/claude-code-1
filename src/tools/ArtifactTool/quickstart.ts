@@ -1330,7 +1330,7 @@ async function saveSystemHalfAnalog(opts: {
   return { dir, files, skipped }
 }
 
-type DesignSystemInstance = {
+export type DesignSystemInstance = {
   title: string
   url: string
   description?: string
@@ -1338,9 +1338,10 @@ type DesignSystemInstance = {
   rel: string
   audience?: string
   default?: string
+  outsidersMayHaveWritten?: boolean
 }
 
-async function fetchDesignSystemInstances(opts: {
+export async function fetchDesignSystemInstances(opts: {
   slug: string
   origin: string
   token?: string
@@ -1351,6 +1352,7 @@ async function fetchDesignSystemInstances(opts: {
   overflow: boolean
   unavailable: boolean
   userNone: boolean
+  dropped: number
 }> {
   const url = `${opts.origin}/api/frame/types/${encodeURIComponent(opts.slug)}/instances?limit=200`
   try {
@@ -1368,6 +1370,7 @@ async function fetchDesignSystemInstances(opts: {
         overflow: false,
         unavailable: res.status === 404,
         userNone: false,
+        dropped: 0,
       }
     }
     const body = (await res.json()) as {
@@ -1385,6 +1388,7 @@ async function fetchDesignSystemInstances(opts: {
         : undefined
     const userNone = bodyDefault?.user_none === true
     const raw = Array.isArray(body.instances) ? body.instances : []
+    let dropped = 0
     const parsedRaw: Array<{
       slug: string
       title: string
@@ -1393,19 +1397,32 @@ async function fetchDesignSystemInstances(opts: {
       created_at?: string
       audience?: string
       default?: 'user' | 'org'
+      outsidersMayHaveWritten?: boolean
     }> = []
     for (const item of raw) {
-      if (item === null || typeof item !== 'object') continue
+      if (item === null || typeof item !== 'object') {
+        dropped++
+        continue
+      }
       const rec = item as Record<string, unknown>
       const slug = typeof rec.slug === 'string' ? rec.slug : ''
-      if (!slug) continue
+      if (!slug) {
+        dropped++
+        continue
+      }
       const rel =
         rec.rel === 'mine' || rec.rel === 'shared' ? rec.rel : undefined
-      if (!rel) continue
+      if (!rel) {
+        dropped++
+        continue
+      }
       const title =
         typeof rec.title === 'string' && rec.title.trim()
           ? rec.title
           : 'Untitled'
+      const outsidersMayHaveWritten =
+        rec.outsiders_may_have_written === true ||
+        rec.outsidersMayHaveWritten === true
       parsedRaw.push({
         slug,
         title,
@@ -1422,6 +1439,7 @@ async function fetchDesignSystemInstances(opts: {
         ...(rec.default === 'user' || rec.default === 'org'
           ? { default: rec.default }
           : {}),
+        ...(outsidersMayHaveWritten ? { outsidersMayHaveWritten: true } : {}),
       })
     }
     const findByRowDefault = (scope: 'user' | 'org') =>
@@ -1462,12 +1480,22 @@ async function fetchDesignSystemInstances(opts: {
         ...(isDefault && effectiveScope !== undefined
           ? { default: effectiveScope }
           : {}),
+        ...(item.outsidersMayHaveWritten
+          ? { outsidersMayHaveWritten: true }
+          : {}),
       }
       rows.push(row)
     }
     const overflow =
       typeof body.next_page_token === 'string' && body.next_page_token !== ''
-    return { err: null, rows, overflow, unavailable: false, userNone }
+    return {
+      err: null,
+      rows,
+      overflow,
+      unavailable: false,
+      userNone,
+      dropped,
+    }
   } catch (error) {
     if (opts.signal?.aborted) throw error
     return {
@@ -1476,6 +1504,7 @@ async function fetchDesignSystemInstances(opts: {
       overflow: false,
       unavailable: false,
       userNone: false,
+      dropped: 0,
     }
   }
 }
@@ -1578,6 +1607,9 @@ async function listDesignSystems(opts: {
     rel: row.rel,
     ...(row.audience !== undefined ? { audience: row.audience } : {}),
     ...(row.default !== undefined ? { default: row.default } : {}),
+    ...(row.outsidersMayHaveWritten
+      ? { outsiders_may_have_written: true }
+      : {}),
   }))
   bag.design_systems = {
     type: one.title,
@@ -1586,6 +1618,7 @@ async function listDesignSystems(opts: {
     instances,
     ...(instances.length < listed.rows.length ? { more: true } : {}),
     ...(listed.overflow ? { overflow: true } : {}),
+    ...(listed.dropped > 0 ? { dropped: listed.dropped } : {}),
     ...(listed.unavailable ? { unavailable: true } : {}),
     ...(listed.userNone ? { user_none: true } : {}),
   }

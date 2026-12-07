@@ -361,13 +361,22 @@ export function transcriptContentCorroboratesDraft(
   return false
 }
 
-/** densable leftover Nfs */
-export async function isFeedbackDraftTranscriptAvailable(
+export type FeedbackDraftTranscriptAvailability =
+  | 'available'
+  | 'too_large'
+  | 'unavailable'
+
+/**
+ * Official 2.1.337 `ye(draft, maxTranscriptBytes, storageV5)` (#340):
+ * Check whether a draft's transcript is available, too large, or unavailable.
+ */
+export async function checkFeedbackDraftTranscriptAvailability(
   draft: FeedbackDraft,
+  maxTranscriptBytes?: number,
   storageV5?: unknown,
-): Promise<boolean> {
+): Promise<FeedbackDraftTranscriptAvailability> {
   const file = await resolveDraftTranscriptPath(draft)
-  if (file === null) return false
+  if (file === null) return 'unavailable'
   const fromThisSession = draft.source_session_id === getSessionId()
   const storage = asStorage(storageV5)
   if (storage) {
@@ -375,32 +384,55 @@ export async function isFeedbackDraftTranscriptAvailable(
     if (key !== undefined) {
       try {
         if (fromThisSession) {
-          return (await storage.statMeta(key)).ok
+          const meta = await storage.statMeta(key)
+          if (!meta.ok) return 'unavailable'
+          const size = (meta.value as { size?: number } | undefined)?.size
+          if (
+            maxTranscriptBytes !== undefined &&
+            typeof size === 'number' &&
+            size > maxTranscriptBytes
+          ) {
+            return 'too_large'
+          }
+          return 'available'
         }
         const read = await storage.read([
           { key, tail: FEEDBACK_TRANSCRIPT_AVAIL_TAIL_BYTES },
         ])
-        if (!read.ok) return false
+        if (!read.ok) return 'unavailable'
         const item = read.value.items[0]
-        return (
-          item.found === true &&
-          item.value !== undefined &&
-          transcriptContentCorroboratesDraft(
+        if (
+          item.found !== true ||
+          item.value === undefined ||
+          !transcriptContentCorroboratesDraft(
             Buffer.from(item.value).toString('utf8'),
             draft,
           )
-        )
+        ) {
+          return 'unavailable'
+        }
+        if (
+          maxTranscriptBytes !== undefined &&
+          typeof item.totalBytes === 'number' &&
+          item.totalBytes > maxTranscriptBytes
+        ) {
+          return 'too_large'
+        }
+        return 'available'
       } catch {
-        return false
+        return 'unavailable'
       }
     }
   }
   if (fromThisSession) {
     try {
-      await stat(file)
-      return true
+      const st = await stat(file)
+      if (maxTranscriptBytes !== undefined && st.size > maxTranscriptBytes) {
+        return 'too_large'
+      }
+      return 'available'
     } catch {
-      return false
+      return 'unavailable'
     }
   }
   try {
@@ -408,14 +440,42 @@ export async function isFeedbackDraftTranscriptAvailable(
       file,
       FEEDBACK_TRANSCRIPT_AVAIL_TAIL_BYTES,
     )
-    return transcriptContentCorroboratesDraft(tail.content, draft)
+    if (!transcriptContentCorroboratesDraft(tail.content, draft)) {
+      return 'unavailable'
+    }
+    if (
+      maxTranscriptBytes !== undefined &&
+      tail.bytesTotal > maxTranscriptBytes
+    ) {
+      return 'too_large'
+    }
+    return 'available'
   } catch {
-    return false
+    return 'unavailable'
   }
 }
 
+/** densable leftover Nfs */
+export async function isFeedbackDraftTranscriptAvailable(
+  draft: FeedbackDraft,
+  storageV5?: unknown,
+  maxTranscriptBytes?: number,
+): Promise<boolean> {
+  return (
+    (await checkFeedbackDraftTranscriptAvailability(
+      draft,
+      maxTranscriptBytes,
+      storageV5,
+    )) === 'available'
+  )
+}
+
 function persistableDraft(draft: FeedbackDraft): FeedbackDraft {
-  const { transcriptAvailable: _ignored, ...rest } = draft
+  const {
+    transcriptAvailable: _ignored,
+    transcriptTooLarge: _ignoredTooLarge,
+    ...rest
+  } = draft
   return rest
 }
 
@@ -425,6 +485,8 @@ export async function listFeedbackDrafts(
     now?: Date
     lightweight?: boolean
     skipTranscriptCheck?: boolean
+    /** Official 2.1.337 (#340): transcripts larger than this are marked `transcriptTooLarge: true` and not offered. */
+    maxTranscriptBytes?: number
   } = {},
   storageV5?: unknown,
 ): Promise<{ queued: FeedbackDraft[]; expired: FeedbackDraft[] }> {
@@ -486,11 +548,18 @@ export async function listFeedbackDrafts(
       }
       return
     }
+    const availability: FeedbackDraftTranscriptAvailability =
+      options.skipTranscriptCheck
+        ? 'unavailable'
+        : await checkFeedbackDraftTranscriptAvailability(
+            draft,
+            options.maxTranscriptBytes,
+            storageV5,
+          )
     queued.push({
       ...draft,
-      transcriptAvailable: options.skipTranscriptCheck
-        ? false
-        : await isFeedbackDraftTranscriptAvailable(draft, storageV5),
+      transcriptAvailable: availability === 'available',
+      ...(availability === 'too_large' ? { transcriptTooLarge: true } : {}),
     })
   }
 

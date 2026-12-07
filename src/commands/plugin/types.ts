@@ -44,6 +44,7 @@ export type ViewState =
   | { type: 'marketplace-list' } // 列出已配置市场
   | { type: 'marketplace-menu' } // 市场相关子菜单
   | { type: 'add-marketplace'; initialValue?: string } // 添加市场；可预填 URL/名称
+  | { type: 'direct-git-install'; address: string } // #309: 直接从 git 地址安装并立即激活
   | {
       type: 'manage-marketplaces' // 管理已保存的市场源
       targetMarketplace?: string // 可选：聚焦某市场

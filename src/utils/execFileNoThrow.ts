@@ -26,6 +26,8 @@ type ExecFileOptions = {
   stdin?: 'ignore' | 'inherit' | 'pipe'
   input?: string
   inheritFd?: number
+  /** Preserve trailing newline when set to false (forwarded to execa). */
+  stripFinalNewline?: boolean
   /** Gold 334 `leftRunning` (#298): unref child, ignore stdio, disable cleanup/kill-on-timeout. */
   leftRunning?: boolean
   /** Gold 334 (#259): explicit windowsHide override (pass false to let Windows show GUI windows). */
@@ -58,6 +60,7 @@ export function execFileNoThrow(
     stdin: options.stdin,
     input: options.input,
     inheritFd: options.inheritFd,
+    stripFinalNewline: options.stripFinalNewline,
     leftRunning: options.leftRunning,
     windowsHide: options.windowsHide,
   })

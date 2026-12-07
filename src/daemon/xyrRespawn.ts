@@ -48,57 +48,235 @@ export async function probeJobPresent(short: string): Promise<boolean> {
 export type KillConfirm = {
   confirmed: boolean
   error?: string
+  noWorkerFound?: boolean
+}
+
+export type KillJobConfirmedOpts = {
+  force?: boolean
+  handoff?: boolean
+  evict?: boolean
+  knownGone?: boolean
+  state?: { state: string; tempo?: string }
+  /** Test hooks for deterministic unit verification */
+  sendRequestImpl?: typeof sendControlRequest
+  yiaFallbackImpl?: typeof killJobYiaFallback
+  readRosterImpl?: () => Promise<{
+    workers: Record<string, { pid: number; procStart?: string }>
+    parseFailed?: boolean
+  }>
+  updateRosterImpl?: (
+    fn: (roster: {
+      workers: Record<string, unknown>
+    }) => { workers: Record<string, unknown> } | undefined,
+  ) => Promise<void>
+  probePidStateImpl?: (
+    pid: number,
+    procStart?: string,
+  ) => Promise<'live' | 'zombie' | 'gone'>
+  killPidImpl?: (pid: number, sig: NodeJS.Signals) => void
+  sleepImpl?: (ms: number) => Promise<void>
+}
+
+async function defaultProbePidState(
+  pid: number,
+  procStart?: string,
+): Promise<'live' | 'zombie' | 'gone'> {
+  if (!Number.isInteger(pid) || pid <= 0) return 'gone'
+  try {
+    process.kill(pid, 0)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code
+    if (code === 'ESRCH') return 'gone'
+    // EPERM means process exists
+  }
+  if (procStart !== undefined) {
+    const { getProcessStartTime, processStartIdentityEquals } = await import(
+      '../utils/genericProcessUtils.js'
+    )
+    const currentStart = getProcessStartTime(pid)
+    if (
+      currentStart !== undefined &&
+      !processStartIdentityEquals(procStart, currentStart)
+    ) {
+      return 'gone'
+    }
+  }
+  // Check zombie state on POSIX via `ps -o stat= -p <pid>`
+  if (process.platform !== 'win32') {
+    try {
+      const { execFileNoThrow } = await import('../utils/execFileNoThrow.js')
+      const res = await execFileNoThrow('ps', [
+        '-o',
+        'stat=',
+        '-p',
+        String(pid),
+      ])
+      if (res.code === 0 && res.stdout.trim().startsWith('Z')) {
+        return 'zombie'
+      }
+    } catch {
+      // fall through as live
+    }
+  }
+  return 'live'
 }
 
 /**
- * densable D9e subset — ask daemon to kill short; retry ESTARTING; treat ENOJOB
- * as confirmed gone. Full Yia SIGTERM roster fallback is best-effort below.
+ * densable D9e / 2.1.335 `Glt` (#27) — ask daemon to kill short; retry up to
+ * 10x200ms on ESTARTING; on ENOJOB/ENOCONN/ETIMEOUT fall back to live-session
+ * scan + direct roster PID/zombie verification so `claude stop` / `claude rm`
+ * never silently succeed when the background service just died.
  */
 export async function killJobConfirmed(
   short: string,
-  opts?: { force?: boolean },
+  opts?: KillJobConfirmedOpts,
 ): Promise<KillConfirm> {
-  void opts
-  let lastError: string | undefined
-  for (let s = 0; s < 10; s++) {
-    const resp = await sendControlRequest(
-      { proto: 1, op: 'kill', short, signal: 'SIGTERM' },
+  const sendReq = opts?.sendRequestImpl ?? sendControlRequest
+  const runYia = opts?.yiaFallbackImpl ?? killJobYiaFallback
+  const sleepFn = opts?.sleepImpl ?? sleep
+  const killPid =
+    opts?.killPidImpl ??
+    ((pid: number, sig: NodeJS.Signals) => process.kill(pid, sig))
+  const handoff = opts?.handoff ? true : undefined
+  const evict = opts?.evict ? true : undefined
+
+  let resp: { ok: boolean; code?: unknown; error?: unknown } = opts?.knownGone
+    ? {
+        ok: false,
+        code: 'ENOJOB',
+        error: 'job already gone (caller-verified)',
+      }
+    : await sendReq(
+        {
+          proto: 1,
+          op: 'kill',
+          short,
+          signal: 'SIGTERM',
+          ...(handoff ? { handoff: true } : {}),
+          ...(evict ? { evict: true } : {}),
+        },
+        { timeoutMs: 5000 },
+      )
+
+  for (
+    let attempt = 0;
+    !resp.ok && resp.code === 'ESTARTING' && attempt < 10;
+    attempt++
+  ) {
+    await sleepFn(200)
+    resp = await sendReq(
+      {
+        proto: 1,
+        op: 'kill',
+        short,
+        signal: 'SIGTERM',
+        ...(handoff ? { handoff: true } : {}),
+        ...(evict ? { evict: true } : {}),
+      },
       { timeoutMs: 5000 },
     )
-    if (resp.ok) return { confirmed: true }
-    const code = typeof resp.code === 'string' ? resp.code : undefined
-    if (code === 'ENOJOB') {
-      // densable: ENOJOB → Yia fallback; if no match, confirmed gone
-      const yia = await killJobYiaFallback(short)
-      if (yia.anyMatch) return { confirmed: yia.confirmed }
-      return { confirmed: true }
-    }
-    if (code === 'ESTARTING') {
-      await sleep(200)
-      continue
+  }
+
+  if (resp.ok) return { confirmed: true }
+
+  const code = typeof resp.code === 'string' ? resp.code : undefined
+  if (code === 'ENOJOB' || code === 'ENOCONN' || code === 'ETIMEOUT') {
+    const yia = await runYia(short)
+    if (yia.anyMatch && code === 'ENOJOB') {
+      return { confirmed: yia.confirmed }
     }
     if (code === 'ENOCONN' || code === 'ETIMEOUT') {
-      const yia = await killJobYiaFallback(short)
-      return { confirmed: yia.anyMatch ? yia.confirmed : true }
+      let confirmed = false
+      let terminalNoWorker = false
+      let noWorkerFound = false
+      if (yia.anyMatch) {
+        confirmed = yia.confirmed
+      } else {
+        const readRosterFn =
+          opts?.readRosterImpl ??
+          (async () => {
+            const { readRoster } = await import('./bgWorker.js')
+            return readRoster({ silent: true })
+          })
+        const roster = await readRosterFn()
+        const entry = roster.workers[short]
+        if (entry !== undefined) {
+          const probe = opts?.probePidStateImpl ?? defaultProbePidState
+          const state = await probe(entry.pid, entry.procStart)
+          if (state === 'zombie') {
+            if (entry.procStart !== undefined) {
+              try {
+                killPid(-entry.pid, 'SIGKILL')
+              } catch {
+                try {
+                  killPid(entry.pid, 'SIGKILL')
+                } catch {
+                  // already reaped
+                }
+              }
+              confirmed = true
+            } else {
+              confirmed = false
+            }
+          } else {
+            confirmed = state !== 'live'
+          }
+        } else {
+          const scanClean = !yia.scanFailed && !roster.parseFailed
+          const isTerm =
+            opts?.state?.state === 'done' ||
+            opts?.state?.state === 'failed' ||
+            opts?.state?.state === 'stopped'
+          terminalNoWorker = code === 'ENOCONN' && scanClean && isTerm
+          confirmed = terminalNoWorker
+          noWorkerFound = scanClean && !confirmed
+        }
+      }
+      if (evict && confirmed && code === 'ENOCONN' && !terminalNoWorker) {
+        const updateRosterFn =
+          opts?.updateRosterImpl ??
+          (async fn => {
+            const { updateRoster } = await import('./bgWorker.js')
+            await updateRoster(r => {
+              fn(r)
+              return r
+            })
+          })
+        await updateRosterFn(r => {
+          delete r.workers[short]
+          return r
+        }).catch(() => {})
+      }
+      return noWorkerFound
+        ? {
+            confirmed,
+            noWorkerFound: true,
+            error:
+              typeof resp.error === 'string'
+                ? resp.error
+                : 'the background service may be restarting. Try again in a moment.',
+          }
+        : { confirmed }
     }
-    lastError = typeof resp.error === 'string' ? resp.error : 'kill failed'
-    break
+    return { confirmed: true }
   }
+
   return {
     confirmed: false,
     error:
-      lastError ??
-      "Couldn't stop the previous worker — supervisor may be starting, retry in a moment",
+      typeof resp.error === 'string'
+        ? resp.error
+        : "Couldn't stop the previous worker — supervisor may be starting, retry in a moment",
   }
 }
 
 /**
  * densable Yia subset — scan concurrent live bg sessions matching jobId/session
- * prefix and SIGTERM them. Returns anyMatch + confirmed (all died).
+ * prefix and SIGTERM them. Returns anyMatch + confirmed (all died) + scanFailed.
  */
 export async function killJobYiaFallback(
   short: string,
-): Promise<{ confirmed: boolean; anyMatch: boolean }> {
+): Promise<{ confirmed: boolean; anyMatch: boolean; scanFailed?: boolean }> {
   try {
     const { listAllLiveSessions } = await import('../utils/udsClient.js')
     const live = await listAllLiveSessions()
@@ -154,7 +332,7 @@ export async function killJobYiaFallback(
     }
     return { confirmed, anyMatch }
   } catch {
-    return { confirmed: true, anyMatch: false }
+    return { confirmed: true, anyMatch: false, scanFailed: true }
   }
 }
 

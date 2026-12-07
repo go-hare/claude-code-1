@@ -1,4 +1,5 @@
-import { lstat, readdir, realpath, rm, stat } from 'fs/promises'
+import { randomBytes } from 'crypto'
+import { lstat, readdir, realpath, rename, rm, stat } from 'fs/promises'
 import { basename, dirname, isAbsolute, join } from 'path'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
@@ -36,6 +37,7 @@ import {
   cleanupWorktreeReftableAdminDir,
   deleteWorktreeBranch,
   isJobWorktreeSafeToReap,
+  isWorktreeRegistrationRaceError,
   isWorktreeToplevelElsewhere,
   listPorcelainWorktrees,
   porcelainLockReason,
@@ -43,8 +45,151 @@ import {
   resolveOriginHeadRef,
   resolveWorktreeAdminDir,
   resolveWorktreeAncestry,
+  retryOnWorktreeRegistrationRace,
   stillResolvesToRepository,
 } from './gitRefsAndInspection.js'
+
+export type NonBlockingWorktreeRemoveOpts = {
+  /** Official 2.1.336 (#181): deregister git worktree even if deletion is interrupted/stopped mid-way. */
+  deregisterIfStopped?: boolean
+  adminDir?: string | null
+  forceTwice?: boolean
+  /** Override platform check in tests (defaults to `process.platform === 'win32' || process.platform === 'darwin'`). */
+  preferRenameAside?: boolean
+  /** When true, wait for background delete to settle (tests); production unrefs/detaches on rename-aside. */
+  awaitBackgroundDelete?: boolean
+}
+
+export type NonBlockingWorktreeRemoveResult = {
+  code: number
+  stderr: string
+  renamedAside?: boolean
+  deregistered?: boolean
+}
+
+/**
+ * Official 2.1.336 (#181) `Cr`/`BBn`: remove a linked worktree without
+ * freezing the UI on Windows or large macOS directory trees.
+ *
+ * When `preferRenameAside` (default on win32/darwin) or `deregisterIfStopped`
+ * is active, atomically renames the worktree directory to a sibling staging
+ * name (`.removing-<hex>`), immediately deregisters it via `git worktree prune`
+ * + reftable admin cleanup, and removes the renamed-aside directory
+ * asynchronously (with event-loop yield) so the user never blocks on deep tree
+ * deletion. Falls back to `git worktree remove --force` (with #20 race retry)
+ * when rename-aside is unavailable.
+ */
+export async function removeWorktreeDirectoryNonBlocking(
+  worktreePath: string,
+  gitRoot: string,
+  opts: NonBlockingWorktreeRemoveOpts = {},
+): Promise<NonBlockingWorktreeRemoveResult> {
+  const preferRenameAside =
+    opts.preferRenameAside ??
+    (process.platform === 'win32' || process.platform === 'darwin')
+  const deregisterIfStopped = opts.deregisterIfStopped === true
+  const adminDir =
+    opts.adminDir !== undefined
+      ? opts.adminDir
+      : await resolveWorktreeAdminDir(worktreePath)
+
+  if (preferRenameAside || deregisterIfStopped) {
+    const parentDir = dirname(worktreePath)
+    const asideName = `.${basename(worktreePath)}.removing-${randomBytes(4).toString('hex')}`
+    const asidePath = join(parentDir, asideName)
+    let renamed = false
+    try {
+      await rename(worktreePath, asidePath)
+      renamed = true
+    } catch {
+      renamed = false
+    }
+
+    if (renamed) {
+      // Immediately deregister from git while the directory is already moved aside.
+      let deregistered = false
+      const pruneRes = await retryOnWorktreeRegistrationRace(
+        () =>
+          execFileNoThrowWithCwd(gitExe(), ['worktree', 'prune'], {
+            cwd: gitRoot,
+            env: gitWorktreeEnv({ LC_ALL: 'C' }),
+          }),
+        isWorktreeRegistrationRaceError,
+      )
+      if (pruneRes.code === 0) {
+        deregistered = true
+      }
+      if (adminDir) {
+        const commonGitDir = await resolveGitDir(gitRoot).catch(() => null)
+        await cleanupWorktreeReftableAdminDir(adminDir, commonGitDir)
+      }
+
+      const bgDelete = new Promise<void>(resolveDelete => {
+        const timer = setTimeout(() => {
+          void rm(asidePath, {
+            recursive: true,
+            force: true,
+            maxRetries: 3,
+            retryDelay: 50,
+          })
+            .catch(err => {
+              logForDebugging(
+                `removeWorktreeDirectoryNonBlocking: async cleanup of ${asidePath} failed: ${errorMessage(err)}`,
+                { level: 'warn' },
+              )
+            })
+            .finally(resolveDelete)
+        }, 0)
+        timer.unref?.()
+      })
+      if (opts.awaitBackgroundDelete) {
+        await bgDelete
+      }
+      return {
+        code: 0,
+        stderr: '',
+        renamedAside: true,
+        deregistered,
+      }
+    }
+  }
+
+  const removeArgs = [
+    'worktree',
+    'remove',
+    '--force',
+    ...(opts.forceTwice ? ['--force'] : []),
+    '--',
+    worktreePath,
+  ]
+  const res = await retryOnWorktreeRegistrationRace(
+    () =>
+      execFileNoThrowWithCwd(gitExe(), removeArgs, {
+        cwd: gitRoot,
+        env: gitWorktreeEnv({ LC_ALL: 'C' }),
+      }),
+    isWorktreeRegistrationRaceError,
+  )
+  if (res.code !== 0 && deregisterIfStopped) {
+    // If git partially deleted or stopped, ensure registration is pruned if path is gone
+    const stillThere = await lstat(worktreePath).then(
+      () => true,
+      () => false,
+    )
+    if (!stillThere) {
+      await retryOnWorktreeRegistrationRace(
+        () =>
+          execFileNoThrowWithCwd(gitExe(), ['worktree', 'prune'], {
+            cwd: gitRoot,
+            env: gitWorktreeEnv({ LC_ALL: 'C' }),
+          }),
+        isWorktreeRegistrationRaceError,
+      )
+      return { code: 0, stderr: res.stderr, deregistered: true }
+    }
+  }
+  return { code: res.code, stderr: res.stderr }
+}
 import {
   canReapDespiteLockAsync,
   releaseStaleClaudeWorktreeLocks,
@@ -519,10 +664,14 @@ export async function removeAgentWorktree(
 
   const adminDir = await resolveWorktreeAdminDir(worktreePath)
   const { code: removeCode, stderr: removeError } =
-    await execFileNoThrowWithCwd(
-      gitExe(),
-      ['worktree', 'remove', '--force', '--', worktreePath],
-      { cwd: gitRoot, env: gitWorktreeEnv({ LC_ALL: 'C' }) },
+    await retryOnWorktreeRegistrationRace(
+      () =>
+        execFileNoThrowWithCwd(
+          gitExe(),
+          ['worktree', 'remove', '--force', '--', worktreePath],
+          { cwd: gitRoot, env: gitWorktreeEnv({ LC_ALL: 'C' }) },
+        ),
+      isWorktreeRegistrationRaceError,
     )
 
   const stillExists = await lstat(worktreePath).then(

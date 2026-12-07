@@ -495,16 +495,32 @@ function maskQuotedStrings(
   return input.replace(/'[^']*'|"([^"\\]|\\.)*"/g, m => replacer(m.length))
 }
 
+export type ParsedGhApiCall = {
+  method: string | undefined
+  args: string[]
+}
+
+const GH_API_PULLS_BASE = String.raw`^/?repos/(?:[^/]+/[^/]+|\$[^/]+)/pulls`
+const GH_API_PULLS_CREATE_RE = new RegExp(`${GH_API_PULLS_BASE}$`)
+const GH_API_PULLS_MERGE_RE = new RegExp(
+  String.raw`${GH_API_PULLS_BASE}/(\d{1,9})/merge$`,
+)
+const GH_API_ERROR_OUTPUT_RE = /(?:^|\})gh: |"documentation_url"/m
+const GH_API_HTML_URL_RE = /"html_url": ?"([^"\s]+)"|^(http\S+)\r?$/gm
+
+function isSingleGhCommand(command: string): boolean {
+  return command.match(/\bgh\s/g)?.length === 1
+}
+
 /**
- * Official 2.1.333 #209 (`a6`): detect pull requests opened with `gh api`
- * including multi-line commands (backslash continuations), quoted endpoint
- * paths (`'repos/owner/repo/pulls'`), and `--input` / `--input=...` bodies.
+ * Official 2.1.335 `SO(command)` (#59) — parse `gh api` invocations out of a
+ * shell command while excluding conditional branches (`||`, `if`, `case`,
+ * `test`, `[ ... ]`, heredoc `||`), and inferring HTTP method from
+ * `-X`/`--method` or `-f`/`-F`/`--field`/`--raw-field`/`--input` (`POST`).
  */
-export function isGhApiPrCreateCommand(command: string): boolean {
-  if (!/\bgh\s+api\b/.test(command)) return false
+export function parseGhApiCalls(command: string): ParsedGhApiCall[] {
+  if (!/\bgh\s+api\b/.test(command)) return []
   const flattened = command.replace(/\\\r?\n|\0/g, ' ')
-  // Mask quoted strings containing whitespace/operators, but unquote simple
-  // path tokens like 'repos/owner/repo/pulls' so endpoint matching sees them.
   const nul = String.fromCharCode(0)
   const nulSpanRe = new RegExp(`${nul} *${nul}`, 'g')
   const normalized = maskQuotedStrings(
@@ -514,19 +530,67 @@ export function isGhApiPrCreateCommand(command: string): boolean {
     const inner = flattened.slice(offset + 1, offset + match.length - 1)
     return /[\s&|;]/.test(inner) ? ' ' : inner
   })
-  const segments = normalized.split(/[&|;\n]/)
-  for (const seg of segments) {
-    const words = seg.trim().split(/\s+/).filter(Boolean)
+
+  // Split preserving separators so we can mark conditional branches (`||`, `if`, `case`, `test`, `[`)
+  const pieces = normalized.split(/(\|\||&&|[|;\n])/)
+  const segments: Array<{ words: string[]; isConditional: boolean }> = []
+  let inConditional = false
+  let prevWasConditionTest = false
+  for (let i = 0; i < pieces.length; i++) {
+    const piece = pieces[i]!
+    if (piece === '||') {
+      inConditional = true
+      continue
+    }
+    if (piece === '&&') {
+      if (prevWasConditionTest) inConditional = true
+      continue
+    }
+    if (piece === ';' || piece === '\n' || piece === '|') {
+      prevWasConditionTest = false
+      continue
+    }
+    const trimmed = piece.trim()
+    if (!trimmed) continue
+    const words = trimmed.split(/\s+/).filter(Boolean)
+    const first = words[0] ?? ''
+    if (
+      first === 'if' ||
+      first === 'elif' ||
+      first === 'else' ||
+      first === 'case' ||
+      first === 'fi' ||
+      first === 'esac'
+    ) {
+      if (first === 'fi' || first === 'esac') {
+        inConditional = false
+        prevWasConditionTest = false
+        continue
+      }
+      inConditional = true
+    }
+    const isTest = first === 'test' || first === '[' || first === '[['
+    const isCond = inConditional || isTest
+    segments.push({ words, isConditional: isCond })
+    prevWasConditionTest = isTest
+  }
+
+  let isFirstCommand = true
+  const out: ParsedGhApiCall[] = []
+  for (const { words, isConditional } of segments) {
     const apiIdx = words.findIndex(
       (word, idx) => word === 'api' && /\bgh$/.test(words[idx - 1] ?? ''),
     )
-    if (apiIdx < 0) continue
-    const args = words.slice(apiIdx + 1)
-    if (
-      !args.some(arg => /^\/?repos\/(?:[^/]+\/[^/]+|\$[^/]+)\/pulls$/.test(arg))
-    ) {
+    if (apiIdx < 0) {
+      isFirstCommand = false
       continue
     }
+    if (isConditional && !isFirstCommand) {
+      isFirstCommand = false
+      continue
+    }
+    isFirstCommand = false
+    const args = words.slice(apiIdx + 1)
     let methodIdx = -1
     for (let i = args.length - 1; i >= 0; i--) {
       if (/^(?:-X|--method(?:=|$))/.test(args[i]!)) {
@@ -535,22 +599,104 @@ export function isGhApiPrCreateCommand(command: string): boolean {
       }
     }
     if (methodIdx < 0) {
-      if (
-        args.some(arg =>
+      out.push({
+        method: args.some(arg =>
           /^(?:-[fF]|--(?:field|raw-field|input)(?:=|$))/.test(arg),
         )
-      ) {
-        return true
-      }
-      continue
-    }
-    const methodVal =
-      args[methodIdx]!.replace(/^(?:-X|--method)=?/, '') || args[methodIdx + 1]
-    if (methodVal?.toUpperCase() === 'POST') {
-      return true
+          ? 'POST'
+          : 'GET',
+        args,
+      })
+    } else {
+      const methodVal =
+        args[methodIdx]!.replace(/^(?:-X|--method)=?/, '') ||
+        args[methodIdx + 1]
+      out.push({
+        method: methodVal?.toUpperCase(),
+        args,
+      })
     }
   }
-  return false
+  return out
+}
+
+/**
+ * Official 2.1.333 #209 / 2.1.335 #59 (`EO`): detect pull requests opened with
+ * `gh api` (POST to `repos/<owner>/<repo>/pulls`).
+ */
+export function isGhApiPrCreateCommand(command: string): boolean {
+  return parseGhApiCalls(command).some(
+    ({ method, args }) =>
+      method === 'POST' && args.some(arg => GH_API_PULLS_CREATE_RE.test(arg)),
+  )
+}
+
+/**
+ * Official 2.1.335 `xO(command, output)` (#59): detect pull request merged via
+ * `gh api -X PUT repos/<owner>/<repo>/pulls/<n>/merge`.
+ */
+export function detectGhApiPrMerge(
+  command: string,
+  output = '',
+): number | undefined {
+  if (
+    !(
+      output.includes('Pull Request successfully merged') ||
+      (isSingleGhCommand(command) &&
+        /\bmerged"?: ?true\b|^true\r?$/im.test(output))
+    ) ||
+    GH_API_ERROR_OUTPUT_RE.test(output)
+  ) {
+    return undefined
+  }
+  const matches = parseGhApiCalls(command)
+    .flatMap(({ method, args }) => (method === 'PUT' ? args : []))
+    .flatMap(arg => {
+      const m = GH_API_PULLS_MERGE_RE.exec(arg)
+      return m?.[1] ? [m[1]] : []
+    })
+  return matches.length === 1 ? Number(matches[0]) : undefined
+}
+
+/**
+ * Official 2.1.335 `V6(command, output)` (#59): recognize both PR merge (`PUT`)
+ * and PR open (`POST`, extracting `"html_url"`) from `gh api`.
+ */
+export function detectGhApiPrOperation(
+  command: string,
+  output: string,
+): { number: number; url?: string; action: 'created' | 'merged' } | undefined {
+  const mergedNum = detectGhApiPrMerge(command, output)
+  if (mergedNum !== undefined) {
+    return { number: mergedNum, action: 'merged' }
+  }
+  if (
+    !isSingleGhCommand(command) ||
+    !isGhApiPrCreateCommand(command) ||
+    GH_API_ERROR_OUTPUT_RE.test(output)
+  ) {
+    return undefined
+  }
+  const urlCandidates = [...output.matchAll(GH_API_HTML_URL_RE)]
+    .map(m => m[1] ?? m[2])
+    .filter((u): u is string => Boolean(u))
+  const found: Array<NonNullable<ReturnType<typeof parsePrUrl>>> = []
+  const seenUrls = new Set<string>()
+  for (const candidate of urlCandidates) {
+    const parsed = findPrInStdout(candidate)
+    if (parsed && !seenUrls.has(parsed.prUrl)) {
+      seenUrls.add(parsed.prUrl)
+      found.push(parsed)
+    }
+  }
+  if (found.length === 1 && found[0]) {
+    return {
+      number: found[0].prNumber,
+      url: found[0].prUrl,
+      action: 'created',
+    }
+  }
+  return undefined
 }
 
 /**
@@ -659,6 +805,12 @@ export function detectGitOperation(
       isGhPrAlreadyInTargetState(prAction, result.pr.number, output)
     ) {
       result.pr.changed = false
+    }
+  } else if (!prAction) {
+    // Official 2.1.335 (#59) `V6`: recognize PR created or merged via `gh api`.
+    const ghApiPr = detectGhApiPrOperation(command, output)
+    if (ghApiPr) {
+      result.pr = ghApiPr
     }
   }
   return result
@@ -781,17 +933,34 @@ export function trackGitOperations(
   const isPrEndpoint = command.match(
     /https?:\/\/[^\s'"]*\/(pulls|pull-requests|merge[-_]requests)(?!\/\d)/i,
   )
-  // Official 2.1.333 #209 (`RP` + `a6`): count and link PRs created via `curl`
-  // REST API or `gh api` (including multi-line, quoted path, or `--input`).
+  // Official 2.1.333 #209 + 2.1.335 #59 (`RP` + `SO`/`V6`): count and link PRs
+  // created or merged via `curl` REST API or `gh api` (extracting `"html_url"`).
   const isGhApiPrCreate = !prHit && isGhApiPrCreateCommand(command)
+  const ghApiPrOp =
+    !prHit && stdout ? detectGhApiPrOperation(command, stdout) : undefined
   if ((isCurlPost && isPrEndpoint) || isGhApiPrCreate) {
     logEvent('tengu_git_operation', {
       operation:
         'pr_create' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     })
     getPrCounter()?.add(1)
-    // densable K$s on curl / gh api REST create
-    linkPrFromCreateStdout(stdout)
+    if (ghApiPrOp?.action === 'created' && ghApiPrOp.url) {
+      const parsed = parsePrUrl(ghApiPrOp.url)
+      if (parsed) {
+        trackPendingPrLink(linkSessionToPrInfo(parsed))
+      } else {
+        linkPrFromCreateStdout(stdout)
+      }
+    } else {
+      // densable K$s on curl / gh api REST create
+      linkPrFromCreateStdout(stdout)
+    }
+  } else if (ghApiPrOp?.action === 'merged') {
+    logEvent('tengu_git_operation', {
+      operation:
+        'pr_merge' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+    })
+    trackPendingPrLink(resolvePrViaGhView(String(ghApiPrOp.number)))
   }
 
   // densable Pc_: any successful git/gh/glab/curl may retry pending branch links

@@ -570,6 +570,8 @@ export async function updatePluginCli(
     const result = await updatePluginOp(plugin, scope, {
       // SEA nyh: explicit:!0 + onEntryHelperDisclosure → bl + f3l
       explicit: true,
+      // #150 (2.1.336): Allow GitHub SSH -> HTTPS fallback when git clone fails
+      gitHubHttpsFallback: true,
       onEntryHelperDisclosure: async (disclosure, helper, helperPluginId) => {
         writeToStdout(`${Io(disclosure)}\n`)
         const { describeEntryHelperShown, withAcceptCommandMatched } =
@@ -622,9 +624,18 @@ export async function updatePluginCli(
         pluginId: result.pluginId,
         scope: result.scope ?? scope,
         message: result.message,
-        updateOutcome: result.alreadyUpToDate ? 'up_to_date' : 'updated',
+        updateOutcome: result.notChecked
+          ? 'not_checked'
+          : result.alreadyUpToDate
+            ? 'up_to_date'
+            : 'updated',
         oldVersion: result.oldVersion,
         newVersion: result.newVersion,
+        ...(result.notChecked ? { notChecked: true } : {}),
+        ...(result.refreshFailed ? { refreshFailed: true } : {}),
+        ...(result.refreshRefusedByPolicy
+          ? { refreshRefusedByPolicy: true }
+          : {}),
       })
     } else {
       if (result.folderNote !== undefined) {

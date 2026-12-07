@@ -46,12 +46,14 @@ export const HEADLESS_PLUGIN_RECORD_DRAIN_MS = 30_000
 type HeadlessPluginInstallHostState = {
   headlessInstallPass: Promise<void> | undefined
   activeHeadlessRecordPromise: Promise<void> | undefined
+  backgroundFetchController: AbortController | undefined
 }
 
 const headlessPluginInstallHostSlot =
   new HostSlot<HeadlessPluginInstallHostState>(() => ({
     headlessInstallPass: undefined,
     activeHeadlessRecordPromise: undefined,
+    backgroundFetchController: undefined,
   }))
 
 function getHeadlessPluginInstallHostState(): HeadlessPluginInstallHostState {
@@ -325,4 +327,68 @@ async function runInstallPluginsForHeadless(opts?: {
   } finally {
     logEvent('tengu_headless_plugin_install', metrics)
   }
+}
+
+/**
+ * #89 (2.1.335): Non-blocking background plugin fetch helper for headless `-p`
+ * and Agent SDK first start. Returns immediately so turn 1 is never delayed;
+ * fetched plugins activate on next start or an explicit `reload_plugins` control
+ * request.
+ */
+export function scheduleHeadlessBackgroundPluginFetch(
+  runner: (signal: AbortSignal) => Promise<unknown> = () =>
+    installPluginsForHeadless(),
+): {
+  started: boolean
+  abort: () => void
+  promise: Promise<void>
+} {
+  const hostState = getHeadlessPluginInstallHostState()
+  if (hostState.headlessInstallPass !== undefined) {
+    return {
+      started: false,
+      abort: () => hostState.backgroundFetchController?.abort(),
+      promise: hostState.headlessInstallPass,
+    }
+  }
+  const ac = new AbortController()
+  hostState.backgroundFetchController = ac
+  const promise = Promise.resolve()
+    .then(async () => {
+      if (ac.signal.aborted) return
+      await runner(ac.signal)
+    })
+    .catch(err => {
+      if (!ac.signal.aborted) {
+        logForDebugging(
+          `scheduleHeadlessBackgroundPluginFetch failed: ${err instanceof Error ? err.message : String(err)}`,
+          { level: 'warn' },
+        )
+      }
+    })
+    .finally(() => {
+      if (hostState.headlessInstallPass === promise) {
+        hostState.headlessInstallPass = undefined
+      }
+      if (hostState.backgroundFetchController === ac) {
+        hostState.backgroundFetchController = undefined
+      }
+    })
+  hostState.headlessInstallPass = promise
+  return {
+    started: true,
+    abort: () => ac.abort(),
+    promise,
+  }
+}
+
+/**
+ * #187 (2.1.336): Abort any in-flight headless background plugin / npm registry
+ * fetch at `-p` exit so shutdown never stalls up to 30s on refused/unresolvable
+ * registries.
+ */
+export function abortPendingHeadlessPluginFetches(): void {
+  const hostState = getHeadlessPluginInstallHostState()
+  hostState.backgroundFetchController?.abort()
+  hostState.backgroundFetchController = undefined
 }

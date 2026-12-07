@@ -9,6 +9,7 @@ import { format } from 'util'
 import { logForDebugging } from '../debug.js'
 import { getBootstrapSessionHost, HostSlot } from '../sessionHost.js'
 import { COMPUTER_USE_MCP_SERVER_NAME } from './common.js'
+import { recheckAccessibilityWithRunLoopDrain } from './drainRunLoop.js'
 import { createCliExecutor } from './executor.js'
 import { getChicagoEnabled, getChicagoSubGates } from './gates.js'
 import { requireComputerUseSwift } from './swiftLoader.js'
@@ -152,7 +153,11 @@ export function getComputerUseHostAdapter(): ComputerUseHostAdapter {
       // Native Swift .node module provides tcc.checkAccessibility/checkScreenRecording.
       // When absent (decompiled/reverse-engineered build), fall back to JXA probes.
       if (tcc) {
-        const accessibility = tcc.checkAccessibility()
+        // Official 2.1.335 (#58) `jWe`: drain CFRunLoop synchronously on retry
+        // so freshly-granted macOS Accessibility permissions take effect
+        // without restarting Claude Code.
+        const accessibility =
+          tcc.checkAccessibility() || recheckAccessibilityWithRunLoopDrain()
         const screenRecording = tcc.checkScreenRecording()
         return accessibility && screenRecording
           ? { granted: true }

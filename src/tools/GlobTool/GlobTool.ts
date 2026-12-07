@@ -14,6 +14,7 @@ import { FILE_NOT_FOUND_CWD_NOTE, suggestPathUnderCwd } from 'src/utils/file.js'
 import { getFsImplementation } from 'src/utils/fsOperations.js'
 import {
   extractGlobBaseDirectory,
+  extractRelativeGlobSearchScope,
   GLOB_TIMED_OUT_NOTICE,
   glob,
 } from 'src/utils/glob.js'
@@ -193,6 +194,12 @@ export const GlobTool = buildTool({
         if (isAbsolute(input.pattern)) {
           const { baseDir } = extractGlobBaseDirectory(input.pattern)
           if (baseDir) noteApprovedFileToolPath(baseDir)
+        } else {
+          const relativeScope = extractRelativeGlobSearchScope(
+            input.pattern,
+            resolvedPath,
+          )
+          if (relativeScope) noteApprovedFileToolPath(relativeScope.searchDir)
         }
         const resolvedInput = deps.cwd
           ? { ...input, path: resolvedPath }

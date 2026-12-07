@@ -31,10 +31,19 @@ export type VertexVerifyError = {
 
 export type VertexVerifyResult = VertexVerifyOk | VertexVerifyError
 
-export function expandHomePath(rawPath: string): string {
+export function expandHomePath(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
   const trimmed = rawPath.trim()
   if (trimmed === '~') return homedir()
   if (trimmed.startsWith('~/')) return join(homedir(), trimmed.slice(2))
+  if (
+    trimmed.startsWith('~\\') &&
+    (platform === 'win32' || trimmed.includes('\\'))
+  ) {
+    return join(homedir(), trimmed.slice(2))
+  }
   return trimmed
 }
 

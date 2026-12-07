@@ -52,6 +52,8 @@ export type RunnerHealthState = {
   lockedAccountEmail: string | null
   pollErrors: Record<PollErrorKind, number>
   initializingSessions: number
+  /** Official 2.1.337 (#390): initializing sessions reported loaded & idle with nothing to run. */
+  readyIdleSessions?: number
   sessionInitErrors: number
   sessionInitDurations: HistogramState
   sessionStartHookErrors: number
@@ -101,6 +103,7 @@ export function createRunnerHealthState(opts: {
     lockedAccountEmail: null,
     pollErrors: emptyPollErrors(),
     initializingSessions: 0,
+    readyIdleSessions: 0,
     sessionInitErrors: 0,
     sessionInitDurations: emptyInitDurationHistogram(),
     sessionStartHookErrors: 0,
@@ -370,6 +373,9 @@ export function renderPrometheusMetrics(
   out += `# HELP ${p}_initializing_sessions Sessions currently in the init phase (handleSession entry to child system/init).\n`
   out += `# TYPE ${p}_initializing_sessions gauge\n`
   out += `${p}_initializing_sessions ${state.initializingSessions}\n`
+  out += `# HELP ${p}_ready_idle_sessions Those of ${p}_initializing_sessions whose Claude Code has reported that it is loaded with nothing to run, and has started no work and written no message since.\n`
+  out += `# TYPE ${p}_ready_idle_sessions gauge\n`
+  out += `${p}_ready_idle_sessions ${state.readyIdleSessions ?? 0}\n`
   out += `# HELP ${p}_session_init_errors_total Sessions that exited as failed before the child reached init (checkout hook / git prep / token issue / pre-init child crash).\n`
   out += `# TYPE ${p}_session_init_errors_total counter\n`
   out += `${p}_session_init_errors_total ${state.sessionInitErrors}\n`

@@ -372,15 +372,16 @@ export async function deleteJob(
 ): Promise<DeleteJobResult> {
   const state = readBgJobState(short)
 
-  // densable xKe kill with evict. knownGone still attempts confirm path;
-  // ENOJOB/ENOCONN fall through to confirmed via killJobConfirmed.
-  void opts.knownGone
-  const kill = await killJobConfirmed(short, { force: opts.force }).catch(
-    (err: unknown) => ({
-      confirmed: false as const,
-      error: errorMessage(err),
-    }),
-  )
+  // densable xKe / 2.1.335 Glt (#27) kill with evict.
+  const kill = await killJobConfirmed(short, {
+    force: opts.force,
+    knownGone: opts.knownGone,
+    evict: true,
+    state: state ?? undefined,
+  }).catch((err: unknown) => ({
+    confirmed: false as const,
+    error: errorMessage(err),
+  }))
   if (!kill.confirmed) {
     logForDebugging(
       `deleteJob: kill unconfirmed for ${short} — skipping jobdir/worktree removal to avoid stranding a live worker`,

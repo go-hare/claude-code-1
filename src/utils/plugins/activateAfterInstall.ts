@@ -37,6 +37,7 @@ type SetAppState = (f: (prev: AppState) => AppState) => void
 
 export type PluginInstallAutoActivateOutcome =
   | 'activated'
+  | 'partly-loaded'
   | 'load-failed'
   | 'reload-required'
 
@@ -278,11 +279,13 @@ export async function activatePluginsAfterInstall(
     installedPluginIds,
   )
 
+  const isPartlyLoaded = reason === 'part_load_error'
   logEvent('tengu_plugin_install_auto_activate', {
-    activated: reason === null,
+    activated: reason === null || isPartlyLoaded,
     ...(reason !== null && {
-      reason:
-        reason as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+      reason: (isPartlyLoaded
+        ? 'plugin_load_error'
+        : reason) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     }),
   })
   // Product counter name densable also emits (Se/Me/fe variants).
@@ -291,6 +294,7 @@ export async function activatePluginsAfterInstall(
   )
 
   if (reason === null) return 'activated'
+  if (reason === 'part_load_error') return 'partly-loaded'
   if (reason === 'plugin_load_error') return 'load-failed'
 
   setAppState(prev =>
@@ -308,6 +312,23 @@ type ActivateFailReason =
   | 'cache_impact'
   | 'refresh_failed'
   | 'plugin_load_error'
+  | 'part_load_error'
+
+/**
+ * #199 (gold `ZI` in chunk-5sj0kj9f.js): classify whether a plugin with load
+ * errors loaded partially (`partly-loaded`) or failed to load completely (`load-failed`).
+ */
+export function classifyPluginLoadStatus(
+  pluginId: string,
+  loadedEnabledIds: ReadonlySet<string>,
+  errors: readonly PluginError[],
+): 'loaded' | 'partly-loaded' | 'load-failed' {
+  const hasErrors = errors.some(e =>
+    errorConcernsInstalledPlugin(e, [pluginId]),
+  )
+  if (!hasErrors) return 'loaded'
+  return loadedEnabledIds.has(pluginId) ? 'partly-loaded' : 'load-failed'
+}
 
 async function tryActivatePluginsAfterInstall(
   getContext: () => ActivatePluginsAfterInstallContext,
@@ -321,20 +342,19 @@ async function tryActivatePluginsAfterInstall(
 
     const result = await refreshActivePlugins(setAppState)
 
-    // densable re-checks cache impact only after WHe installs additional
-    // dependency plugins mid-activate. Without that surface, skip re-assess
-    // (post-refresh MCP delta would false-positive cache_impact).
-
     // densable: error_count > errors.length → refresh_failed (hook load etc.)
     if (result.error_count > result.errors.length) {
       return 'refresh_failed'
     }
-    if (
-      result.errors.some(e =>
-        errorConcernsInstalledPlugin(e, installedPluginIds),
-      )
-    ) {
-      return 'plugin_load_error'
+    const erroredInstalled = installedPluginIds.filter(id =>
+      result.errors.some(e => errorConcernsInstalledPlugin(e, [id])),
+    )
+    if (erroredInstalled.length > 0) {
+      const enabledSet = new Set(result.enabled_ids ?? [])
+      if (erroredInstalled.some(id => !enabledSet.has(id))) {
+        return 'plugin_load_error'
+      }
+      return 'part_load_error'
     }
     return null
   } catch (err) {
@@ -354,6 +374,8 @@ export function formatSingleInstallActivateSuffix(
   switch (outcome) {
     case 'activated':
       return ' Plugin is now active.'
+    case 'partly-loaded':
+      return " Part of the plugin didn't load. See /plugin for details."
     case 'load-failed':
       return " The plugin couldn't be loaded — see /plugin for details."
     case 'reload-required':
@@ -372,6 +394,8 @@ export function formatBatchInstallActivateSuffix(
       return activeCount === 1
         ? ' Plugin is now active.'
         : ' Plugins are now active.'
+    case 'partly-loaded':
+      return " Part of the plugin didn't load. See /plugin for details."
     case 'load-failed':
       return " Some plugins couldn't be loaded — see /plugin for details."
     case 'reload-required':
@@ -390,6 +414,8 @@ export function formatPartialBatchInstallActivateSuffix(
       return successCount === 1
         ? ' The successfully installed plugin is now active.'
         : ' Successfully installed plugins are now active.'
+    case 'partly-loaded':
+      return " Part of the plugin didn't load. See /plugin for details."
     case 'load-failed':
       return " Some installed plugins couldn't be loaded — see /plugin for details."
     case 'reload-required':

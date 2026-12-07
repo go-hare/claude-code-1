@@ -165,6 +165,12 @@ export async function getClaudeDesktopConfigPath(): Promise<string> {
     )
   }
 
+  if (platform === 'linux') {
+    const xdgConfigHome =
+      process.env.XDG_CONFIG_HOME || join(homedir(), '.config')
+    return join(xdgConfigHome, 'Claude', CLAUDE_DESKTOP_CONFIG_FILENAME)
+  }
+
   // First, try USERPROFILE environment variable if available
   const userProfileWsl = process.env.USERPROFILE
     ? windowsPathToWslPath(process.env.USERPROFILE)

@@ -33,6 +33,10 @@ Output: \`{ id, url, expiresAt }\`.
 - \`delete\` — permanent delete (confirm pin + schema gate)
 - \`room_send\` — live room broadcast (host often unbound)
 
+## Sharing and visibility
+- Newly created artifacts start private to the user until the user shares them.
+- Updating an already-shared artifact (\`shared_live\`, org-visible, invited users, or public link) immediately updates what other people with access can open — NEVER tell the user an already-shared or org-visible artifact is "private". Distinguish newly created private artifacts from shared artifacts clearly.
+
 ## Multi-view hash routing
 Only a plain \`#name\` passes between the artifact's link and \`location.hash\`, never \`#/path\`, \`#key=value\`, a \`pushState\` path or a query string. The address bar on the artifact's own page and Share's Copy link follow the page's hash; beside a chat, in a project or in an app the bar may not. Only where a page has several views worth bookmarking or sending, route on the hash: name each in ASCII letters, digits and hyphens (never \`settings\`, \`sidebar\`, \`customize\`, \`upgrade\`, \`downloads\` or \`comment-*\`, which claude.ai reserves) and show the one in \`location.hash\`, or the start view if none, on load and on \`hashchange\`. Keep other state in the page, and keys, tokens or private values out of the hash: it shows in history and copied links.
 

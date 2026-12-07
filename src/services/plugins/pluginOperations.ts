@@ -252,7 +252,19 @@ export type PluginUpdateResult = {
   claudeCodeRangeMiss?: PluginEngineRangeMiss
   /** Official 2.1.328 `Gt`: newer marketplace version that was out of Claude Code range. */
   versionOutOfRange?: string
+  /** #184 (2.1.336): marketplace refresh failed so latest version was not checked. */
+  refreshFailed?: boolean
+  /** #184 (2.1.336): marketplace refresh was refused by org policy. */
+  refreshRefusedByPolicy?: boolean
+  /** #184 (2.1.336): true when remote version could not be checked. */
+  notChecked?: boolean
 }
+
+export {
+  getOrgBlockedPluginRefusal,
+  isPluginRequiredByOrganization,
+  resolvePluginEnabled,
+} from '../../utils/plugins/pluginPolicy.js'
 
 // ============================================================================
 // Helper Functions
@@ -1230,6 +1242,47 @@ export type PluginUpdateCommandSourceOptions = {
   listAvailableVersions?: OlderPluginVersionLister
   /** Internal recursion guard when testing an older compatible candidate version. */
   _olderCandidate?: OlderPluginVersionCandidate
+  /** #150 (2.1.336): fall back from GitHub SSH to HTTPS when SSH fails. */
+  gitHubHttpsFallback?: boolean
+  /** #184 (2.1.336): true when marketplace refresh failed prior to update check. */
+  refreshFailed?: boolean
+  /** #184 (2.1.336): true when marketplace refresh was refused by org policy. */
+  refreshRefusedByPolicy?: boolean
+}
+
+/**
+ * #184 (gold chunk-stbv3byc.js): format up-to-date vs unverified refresh-failed
+ * update message so `claude plugin update` never falsely says "already at the
+ * latest version" when the marketplace could not be refreshed.
+ */
+export function formatPluginUpdateUpToDateMessage(input: {
+  pluginName: string
+  version: string
+  refreshFailed?: boolean
+  refreshRefusedByPolicy?: boolean
+}): {
+  message: string
+  alreadyUpToDate: boolean
+  refreshFailed?: boolean
+  refreshRefusedByPolicy?: boolean
+  notChecked?: boolean
+} {
+  if (input.refreshFailed || input.refreshRefusedByPolicy) {
+    const reason = input.refreshRefusedByPolicy
+      ? 'marketplace refresh was refused by enterprise policy'
+      : 'the marketplace could not be refreshed'
+    return {
+      message: `Could not check whether ${input.pluginName} (${input.version}) has an update: ${reason}.`,
+      alreadyUpToDate: false,
+      refreshFailed: true,
+      ...(input.refreshRefusedByPolicy ? { refreshRefusedByPolicy: true } : {}),
+      notChecked: true,
+    }
+  }
+  return {
+    message: `${input.pluginName} is already at the latest version (${input.version}).`,
+    alreadyUpToDate: true,
+  }
 }
 
 /**
@@ -1909,13 +1962,24 @@ export async function performPluginUpdate({
       }
     }
     if (plan.kind === 'up_to_date') {
+      const status = formatPluginUpdateUpToDateMessage({
+        pluginName,
+        version: plan.version,
+        refreshFailed: options?.refreshFailed,
+        refreshRefusedByPolicy: options?.refreshRefusedByPolicy,
+      })
       return {
-        success: true,
-        message: `${pluginName} is already at the latest version (${plan.version}).`,
+        success: !status.refreshFailed,
+        message: status.message,
         pluginId,
         newVersion: plan.version,
         oldVersion,
-        alreadyUpToDate: true,
+        alreadyUpToDate: status.alreadyUpToDate,
+        ...(status.refreshFailed ? { refreshFailed: true } : {}),
+        ...(status.refreshRefusedByPolicy
+          ? { refreshRefusedByPolicy: true }
+          : {}),
+        ...(status.notChecked ? { notChecked: true } : {}),
         scope,
       }
     }
@@ -2319,16 +2383,27 @@ export async function performPluginUpdate({
           dependencyNote: depCheck.suffix,
         }
       }
+      const status = formatPluginUpdateUpToDateMessage({
+        pluginName,
+        version: newVersion,
+        refreshFailed: options?.refreshFailed,
+        refreshRefusedByPolicy: options?.refreshRefusedByPolicy,
+      })
       return {
-        success: true,
-        message: `${pluginName} is already at the latest version (${newVersion}).`,
+        success: !status.refreshFailed,
+        message: status.message,
         ...(isFolderSource && {
           folderNote: `${pluginName} is read from its folder, ${sourcePath}: nothing to update. Edits there take effect at the next session start or /reload-plugins.`,
         }),
         pluginId,
         newVersion,
         oldVersion,
-        alreadyUpToDate: true,
+        alreadyUpToDate: status.alreadyUpToDate,
+        ...(status.refreshFailed ? { refreshFailed: true } : {}),
+        ...(status.refreshRefusedByPolicy
+          ? { refreshRefusedByPolicy: true }
+          : {}),
+        ...(status.notChecked ? { notChecked: true } : {}),
         scope,
       }
     }

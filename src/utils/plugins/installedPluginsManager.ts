@@ -1804,3 +1804,77 @@ export async function migrateFromEnabledPlugins(opts?: {
     })
   }
 }
+
+// ---------------------------------------------------------------------------
+// #385 (2.1.337): Auto-adopt plugins written to `installed_plugins.json`
+// externally or during `SessionStart` without requiring `/reload-plugins`.
+// ---------------------------------------------------------------------------
+
+export type InstalledPluginsSnapshot = ReadonlySet<string>
+
+export function snapshotInstalledPluginIds(): InstalledPluginsSnapshot {
+  const disk = loadInstalledPluginsFromDisk()
+  return new Set(Object.keys(disk.plugins))
+}
+
+/**
+ * #385 (gold `BR.takeNewPluginsSessionStart` in chunk-84g9fb67.js): re-reads
+ * `installed_plugins.json` from disk, diffs against `knownPluginIds`, clears
+ * the in-memory installed-plugins cache if new plugins appeared, and returns
+ * the newly installed plugin IDs so the session can auto-adopt them and run
+ * their `SessionStart` hooks without requiring `/reload-plugins`.
+ */
+export function takeNewPluginsSessionStart(
+  knownPluginIds: ReadonlySet<string>,
+  freshPluginIds?: ReadonlySet<string>,
+): string[] {
+  const added: string[] = []
+  if (freshPluginIds !== undefined) {
+    for (const id of freshPluginIds) {
+      if (!knownPluginIds.has(id)) {
+        added.push(id)
+      }
+    }
+  } else {
+    const fresh = loadInstalledPluginsFromDisk()
+    for (const id of Object.keys(fresh.plugins)) {
+      if (!knownPluginIds.has(id) && (fresh.plugins[id]?.length ?? 0) > 0) {
+        added.push(id)
+      }
+    }
+  }
+  if (added.length > 0) {
+    clearInstalledPluginsCache()
+    logForDebugging(
+      `takeNewPluginsSessionStart: detected ${added.length} newly installed plugin(s): ${added.join(', ')}`,
+    )
+  }
+  return added
+}
+
+/**
+ * Stateful watcher helper for open sessions to detect externally written
+ * `installed_plugins.json` additions on turn boundaries or fs events.
+ */
+export function createInstalledPluginsAdoptionWatcher(
+  initialIds?: Iterable<string>,
+): {
+  readonly knownIds: ReadonlySet<string>
+  pollNewPlugins: () => string[]
+  markAdopted: (ids: readonly string[]) => void
+} {
+  const known = new Set<string>(initialIds ?? snapshotInstalledPluginIds())
+  return {
+    get knownIds(): ReadonlySet<string> {
+      return known
+    },
+    pollNewPlugins(): string[] {
+      const added = takeNewPluginsSessionStart(known)
+      for (const id of added) known.add(id)
+      return added
+    },
+    markAdopted(ids: readonly string[]): void {
+      for (const id of ids) known.add(id)
+    },
+  }
+}

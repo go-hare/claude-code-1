@@ -2,7 +2,7 @@ import type { Attributes } from '@opentelemetry/api'
 import { execFileNoThrow } from '../execFileNoThrow.js'
 import { getCwd } from '../cwd.js'
 import { isEnvTruthy } from '../envUtils.js'
-import { gitExe } from '../git.js'
+import { canonicalizeGitRemoteHost, gitExe } from '../git.js'
 import { HostSlot } from '../hostSlot.js'
 import { getBootstrapSessionHost } from '../sessionRoot.js'
 
@@ -85,7 +85,7 @@ export function parseVcsRepositoryAttributes(
     let cleanUrl = ''
     const scpMatch = /^(?:[^@\s]+@)?([a-zA-Z0-9.-]+):([^/].*)$/.exec(trimmed)
     if (scpMatch && !trimmed.includes('://')) {
-      host = scpMatch[1] ?? ''
+      host = canonicalizeGitRemoteHost(scpMatch[1] ?? '')
       pathPart = (scpMatch[2] ?? '')
         .replace(/\.git$/i, '')
         .replace(/^\/+|\/+$/g, '')
@@ -93,7 +93,7 @@ export function parseVcsRepositoryAttributes(
     } else {
       try {
         const parsed = new URL(trimmed)
-        host = parsed.hostname
+        host = canonicalizeGitRemoteHost(parsed.hostname)
         pathPart = parsed.pathname
           .replace(/\.git$/i, '')
           .replace(/^\/+|\/+$/g, '')

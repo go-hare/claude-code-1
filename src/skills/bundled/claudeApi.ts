@@ -101,7 +101,9 @@ export function processSkillFiles(
 ): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [path, md] of Object.entries(content.SKILL_FILES)) {
-    out[path] = processSkillMarkdown(md, content.SKILL_MODEL_VARS)
+    out[path] = path.endsWith('.md')
+      ? processSkillMarkdown(md, content.SKILL_MODEL_VARS)
+      : md
   }
   return out
 }
@@ -121,6 +123,7 @@ export const CLAUDE_API_SUBCOMMANDS = [
   'api-version',
   'build-eval',
   'hillclimb',
+  'harness-audit',
   'preserved-thinking-migration',
 ] as const
 
@@ -181,6 +184,9 @@ ${liveSources}
       )
     }
     parts.push(
+      "## Harness Audit Unavailable\n\nThe `harness-audit` command follows `shared/harness-audit.md`, which isn't available this session. If the request is for a harness audit, tell the user the skill's files couldn't be saved and that running `/claude-api` again will retry, then stop without reading the project's files or running git.",
+    )
+    parts.push(
       "## Onboarding From a URL Unavailable\n\nSetting up an agent from a page (`managed-agents-onboard <url>`, or a request in plain words to copy a setup from a cookbook, post or docs page) follows `shared/managed-agents-onboarding-from-url.md`, which isn't available this session. If the request is for that, tell the user it isn't possible right now because the skill's files couldn't be saved and that running `/claude-api` again will retry saving them, then stop without fetching the page or writing any files.",
     )
   } else if (!securityCheckAvailable) {
@@ -213,6 +219,7 @@ ${processSkillMarkdown(readme, content.SKILL_MODEL_VARS).trim()}
     parts.push(`## Detected Language: ${lang}`)
   } else if (
     subcommand !== 'prompt-audit' &&
+    subcommand !== 'harness-audit' &&
     subcommand !== 'managed-agents-secure'
   ) {
     parts.push(

@@ -83,7 +83,12 @@ import {
   type PluginOptionSchema,
   savePluginOptions,
 } from '../../utils/plugins/pluginOptionsStorage.js';
-import { isPluginBlockedByPolicy } from '../../utils/plugins/pluginPolicy.js';
+import {
+  getOrgBlockedPluginRefusal,
+  isPluginBlockedByPolicy,
+  resolvePluginEnabled,
+} from '../../utils/plugins/pluginPolicy.js';
+import { useNotifications } from '../../context/notifications.js';
 import { getPluginEditableScopes } from '../../utils/plugins/pluginStartupCheck.js';
 import {
   getSettings_DEPRECATED,
@@ -638,6 +643,88 @@ export function hoistFavoritePluginGroups(
   return { items: result, favoriteSectionIds };
 }
 
+/**
+ * #372 (2.1.337, gold `LTe` in chunk-xernr4tr.js / `chunk-5sj0kj9f.js`):
+ * Warning notification key & exact message when turning off computer use fails to save.
+ */
+export const COMPUTER_USE_OFF_NOT_SAVED_KEY = 'computer-use-off-not-saved';
+export const COMPUTER_USE_OFF_NOT_SAVED_MESSAGE =
+  'Computer use is still on because the change couldn\u2019t be saved. Run /mcp disable computer-use to try again.';
+
+export function formatMcpToggleFailureForPluginUi(
+  err: unknown,
+  serverName: string,
+  action: 'enable' | 'disable',
+): { message: string; isComputerUseOffNotSaved: boolean } {
+  const raw = errorMessage(err);
+  const isComputerUse =
+    serverName === 'computer-use' || serverName.endsWith(':computer-use') || raw === COMPUTER_USE_OFF_NOT_SAVED_MESSAGE;
+  if (action === 'disable' && isComputerUse) {
+    return {
+      message: COMPUTER_USE_OFF_NOT_SAVED_MESSAGE,
+      isComputerUseOffNotSaved: true,
+    };
+  }
+  return {
+    message: raw || `Failed to ${action} MCP server "${serverName}".`,
+    isComputerUseOffNotSaved: false,
+  };
+}
+
+function pluginHasCommandHooks(plugin: LoadedPlugin): boolean {
+  const hooksConfig = plugin.hooksConfig;
+  if (!hooksConfig || typeof hooksConfig !== 'object') return false;
+  for (const matchers of Object.values(hooksConfig)) {
+    if (!Array.isArray(matchers)) continue;
+    for (const matcher of matchers) {
+      if (!matcher || typeof matcher !== 'object') continue;
+      const hookList = (matcher as { hooks?: unknown }).hooks;
+      if (!Array.isArray(hookList)) continue;
+      for (const hook of hookList) {
+        if (hook && typeof hook === 'object' && (hook as { type?: unknown }).type === 'command') {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * #209 (2.1.337): Hide "Configure options" in `/plugin` when every declared option
+ * has only one choice and its current/effective value already matches `default`,
+ * unless the plugin declares command hooks.
+ */
+export function hasActionableUserConfig(plugin: LoadedPlugin, currentValues?: Record<string, unknown>): boolean {
+  const userConfig = plugin.manifest.userConfig;
+  if (!userConfig || Object.keys(userConfig).length === 0) {
+    return false;
+  }
+  if (pluginHasCommandHooks(plugin)) {
+    return true;
+  }
+  for (const [key, field] of Object.entries(userConfig)) {
+    if (!field || typeof field !== 'object') continue;
+    const rawField = field as {
+      default?: unknown;
+      choices?: readonly unknown[];
+      enum?: readonly unknown[];
+      options?: readonly unknown[];
+    };
+    const choices = rawField.choices ?? rawField.enum ?? rawField.options;
+    const isSingleChoiceMatchingDefault =
+      Array.isArray(choices) &&
+      choices.length === 1 &&
+      rawField.default !== undefined &&
+      choices[0] === rawField.default &&
+      (currentValues === undefined || currentValues[key] === undefined || currentValues[key] === rawField.default);
+    if (!isSingleChoiceMatchingDefault) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function ManagePlugins({
   isBuiltinTab = false,
   setViewState: setParentViewState,
@@ -656,6 +743,7 @@ export function ManagePlugins({
 
   // Search state
   const { focusManager } = useApp();
+  const { addNotification } = useNotifications();
   const searchBoxRef = useRef<DOMElement | null>(null);
   // Official 2.1.328 #614 & #615: View generation & target-plugin guards so
   // slow async saves/removals/uninstalls never reopen a closed page, close an
@@ -929,7 +1017,7 @@ export function ManagePlugins({
 
     for (const state of pluginStates) {
       const pluginId = `${state.plugin.name}@${state.marketplace}`;
-      const isEnabled = mergedSettings?.enabledPlugins?.[pluginId] !== false;
+      const isEnabled = resolvePluginEnabled(pluginId, mergedSettings?.enabledPlugins?.[pluginId] !== false);
       // Official 2.1.334 (#494) & 2.1.333 (#280): match load errors strictly by
       // pluginId and surface any duplicate skill name collision warnings for this plugin.
       const collisionErrors: PluginError[] = getPluginSkillCollisionWarnings(pluginId).map(w => ({
@@ -1365,7 +1453,7 @@ export function ManagePlugins({
         for (const [name, plugins] of Object.entries(pluginsByMarketplace)) {
           const enabledCount = count(plugins, p => {
             const pluginId = `${p.name}@${name}`;
-            return mergedSettings?.enabledPlugins?.[pluginId] !== false;
+            return resolvePluginEnabled(pluginId, mergedSettings?.enabledPlugins?.[pluginId] !== false);
           });
           const disabledCount = plugins.length - enabledCount;
 
@@ -1641,7 +1729,7 @@ export function ManagePlugins({
       }
 
       const settingsAfter = getSettings_DEPRECATED();
-      const enabledAfter = settingsAfter?.enabledPlugins?.[pluginId] !== false;
+      const enabledAfter = resolvePluginEnabled(pluginId, settingsAfter?.enabledPlugins?.[pluginId] !== false);
       if (enabledAfter) {
         isProcessingRef.current = false;
         setIsProcessing(false);
@@ -1698,8 +1786,15 @@ export function ManagePlugins({
       const pending = pendingAutoActionRef.current;
       pendingAutoActionRef.current = undefined;
       if (pending === 'configure') {
+        const pluginId = `${selectedPlugin.plugin.name}@${selectedPlugin.marketplace}`;
+        // #392: Refuse org-blocked plugins BEFORE opening/writing options
+        const orgBlocked = getOrgBlockedPluginRefusal(pluginId);
+        if (orgBlocked) {
+          setResult(re(orgBlocked));
+          return;
+        }
         const schema = selectedPlugin.plugin.manifest.userConfig;
-        if (schema && Object.keys(schema).length > 0) {
+        if (schema && hasActionableUserConfig(selectedPlugin.plugin)) {
           setViewState({ type: 'configuring-options', schema });
         } else {
           setResult(re(`${selectedPlugin.plugin.name} has no options to set.`));
@@ -1720,7 +1815,7 @@ export function ManagePlugins({
       const pluginId = `${item.plugin.name}@${item.marketplace}`;
       const mergedSettings = getSettings_DEPRECATED();
       const currentPending = pendingToggles.get(pluginId);
-      const isEnabled = mergedSettings?.enabledPlugins?.[pluginId] !== false;
+      const isEnabled = resolvePluginEnabled(pluginId, mergedSettings?.enabledPlugins?.[pluginId] !== false);
       const pluginScope = item.scope;
       const isBuiltin = pluginScope === 'builtin';
       if (isBuiltin || isInstallableScope(pluginScope as PersistablePluginScope)) {
@@ -1780,9 +1875,28 @@ export function ManagePlugins({
         toggleChainsRef.current.set(pluginId, wrappedChain);
       }
     } else if (item?.type === 'mcp') {
-      void toggleMcpServer(item.client.name);
+      // #372 (2.1.337): Catch toggle persistence errors (especially turning off
+      // computer-use) so inline error + immediate warning notification are shown.
+      setProcessError(null);
+      const action: 'enable' | 'disable' = item.client.type !== 'disabled' ? 'disable' : 'enable';
+      void Promise.resolve(toggleMcpServer(item.client.name)).catch((err: unknown) => {
+        const failure = formatMcpToggleFailureForPluginUi(err, item.client.name, action);
+        if (mountedRef.current) {
+          setProcessError(failure.message);
+        }
+        if (failure.isComputerUseOffNotSaved) {
+          addNotification({
+            key: COMPUTER_USE_OFF_NOT_SAVED_KEY,
+            kind: 'warning',
+            priority: 'immediate',
+            requeueOnPreempt: true,
+            text: failure.message,
+            wrap: true,
+          });
+        }
+      });
     }
-  }, [selectedIndex, filteredItems, pendingToggles, toggleMcpServer, onManageComplete]);
+  }, [selectedIndex, filteredItems, pendingToggles, toggleMcpServer, onManageComplete, addNotification]);
 
   // Handle accept (Enter) in plugin-list
   const handleAccept = React.useCallback(() => {
@@ -1895,7 +2009,7 @@ export function ManagePlugins({
 
     const mergedSettings = getSettings_DEPRECATED();
     const pluginId = `${selectedPlugin.plugin.name}@${selectedPlugin.marketplace}`;
-    const isEnabled = mergedSettings?.enabledPlugins?.[pluginId] !== false;
+    const isEnabled = resolvePluginEnabled(pluginId, mergedSettings?.enabledPlugins?.[pluginId] !== false);
     const isBuiltin = selectedPlugin.marketplace === 'builtin';
 
     const menuItems: Array<{ label: string; action: () => void }> = [];
@@ -1988,13 +2102,16 @@ export function ManagePlugins({
         });
       }
 
-      if (
-        selectedPlugin.plugin.manifest.userConfig &&
-        Object.keys(selectedPlugin.plugin.manifest.userConfig).length > 0
-      ) {
+      if (selectedPlugin.plugin.manifest.userConfig && hasActionableUserConfig(selectedPlugin.plugin)) {
         menuItems.push({
           label: 'Configure options',
           action: () => {
+            // #392: Check org block policy before opening options dialog
+            const orgBlocked = getOrgBlockedPluginRefusal(pluginId);
+            if (orgBlocked) {
+              setProcessError(orgBlocked);
+              return;
+            }
             setViewState({
               type: 'configuring-options',
               schema: selectedPlugin.plugin.manifest.userConfig!,
@@ -2569,7 +2686,7 @@ export function ManagePlugins({
   if (viewState === 'plugin-details' && selectedPlugin) {
     const mergedSettings = getSettings_DEPRECATED(); // Use merged settings to respect all layers
     const pluginId = `${selectedPlugin.plugin.name}@${selectedPlugin.marketplace}`;
-    const isEnabled = mergedSettings?.enabledPlugins?.[pluginId] !== false;
+    const isEnabled = resolvePluginEnabled(pluginId, mergedSettings?.enabledPlugins?.[pluginId] !== false);
 
     // Official 2.1.334 (#494) & 2.1.333 (#280): match load errors strictly by
     // pluginId and surface any duplicate skill name collision warnings.

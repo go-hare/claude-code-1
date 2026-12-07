@@ -149,14 +149,47 @@ type EngineCreateMessage = {
   payload?: Record<string, unknown>
   environments?: string[]
 }
+type HooksTakenMessage = {
+  type: 'hooks_taken'
+  environmentId: string
+  patterns: string[]
+}
 
 const stamp =
   workerData?.stamp instanceof SharedArrayBuffer
     ? new Int32Array(workerData.stamp)
     : undefined
 
+const marks =
+  workerData?.marks instanceof SharedArrayBuffer
+    ? new Int32Array(workerData.marks)
+    : undefined
+
+const MARKS_DISPATCH_SLOT = 0
+const MARKS_REPLY_ID_SLOT = 1
+const MARKS_REPLY_COUNT_SLOT = 2
+
 function bumpStamp(): void {
   if (stamp) Atomics.add(stamp, 0, 1)
+}
+
+function recordDispatchMark(dispatchId: number): void {
+  if (!marks || marks.length <= MARKS_DISPATCH_SLOT) return
+  const prev = Atomics.load(marks, MARKS_DISPATCH_SLOT)
+  if (dispatchId > prev) {
+    Atomics.store(marks, MARKS_DISPATCH_SLOT, dispatchId)
+  }
+}
+
+function recordReplyMark(
+  replyCounts: Map<number, number>,
+  dispatchId: number,
+): void {
+  const next = (replyCounts.get(dispatchId) ?? 0) + 1
+  replyCounts.set(dispatchId, next)
+  if (!marks || marks.length <= MARKS_REPLY_COUNT_SLOT) return
+  Atomics.store(marks, MARKS_REPLY_ID_SLOT, dispatchId)
+  Atomics.store(marks, MARKS_REPLY_COUNT_SLOT, next)
 }
 
 if (parentPort) {
@@ -165,6 +198,8 @@ if (parentPort) {
     log: (text, level) => port.postMessage({ type: 'log', text, level }),
     hookFailed: report => port.postMessage({ type: 'hook_failed', ...report }),
     passedBy: sighting => port.postMessage({ type: 'passed_by', sighting }),
+    hooked: (environmentId, registered) =>
+      port.postMessage({ type: 'hooked', environmentId, registered }),
   })
   // Official 2.1.334 (`J` in hooks-worker.js): report unhandled rejections to host.
   process.on('unhandledRejection', reason => {
@@ -173,7 +208,11 @@ if (parentPort) {
       error: reason instanceof Error ? reason.message : String(reason),
     })
   })
-  const environments = new Map<string, { port?: MessagePort }>()
+  const environments = new Map<
+    string,
+    { port?: MessagePort; takenCount: number }
+  >()
+  const replyCounts = new Map<number, number>()
   const tails = new Map<
     string,
     { resolve: (value: unknown) => void; reject: (err: Error) => void }
@@ -212,11 +251,19 @@ if (parentPort) {
     | StreamCloseMessage
     | EngineCreateMessage
     | DialogClientsMessage
+    | HooksTakenMessage
 
   port.on('message', (message: Frame) => {
     bumpStamp()
     if (message.type === 'ping') {
       port.postMessage({ type: 'pong', n: message.n })
+      return
+    }
+    if (message.type === 'hooks_taken') {
+      const env = environments.get(message.environmentId)
+      if (env) {
+        env.takenCount += message.patterns.length
+      }
       return
     }
     if (message.type === 'dialog_clients') {
@@ -246,6 +293,7 @@ if (parentPort) {
       return
     }
     if (message.type === 'next_result' || message.type === 'next_error') {
+      recordReplyMark(replyCounts, message.id)
       const key = `${message.id}:${message.nextId}`
       const pending = tails.get(key)
       tails.delete(key)
@@ -261,6 +309,7 @@ if (parentPort) {
       return
     }
     if (message.type === 'next_step') {
+      recordReplyMark(replyCounts, message.id)
       const key = `${message.id}:${message.nextId}`
       const pendingStream = streamTails.get(key)
       streamTails.delete(key)
@@ -314,7 +363,14 @@ if (parentPort) {
         const loaded = await sameThread(() =>
           loadFunctionHooksInProcess([message.args]),
         )
-        environments.set(message.environmentId, { port: message.port })
+        const initialCount = loaded.reduce(
+          (sum, mod) => sum + (mod.hooks?.length ?? 0),
+          0,
+        )
+        environments.set(message.environmentId, {
+          port: message.port,
+          takenCount: initialCount,
+        })
         port.postMessage({
           type: 'loaded',
           environmentId: message.environmentId,
@@ -484,6 +540,7 @@ if (parentPort) {
       return
     }
     if (message.type === 'dispatch_stream') {
+      recordDispatchMark(message.id)
       const abort = new AbortController()
       inFlight.set(message.id, abort)
       let nextStreamId = 0
@@ -498,24 +555,51 @@ if (parentPort) {
           }
           const streamId = ++nextStreamId
           let opened = false
-          while (true) {
-            const step = await new Promise<{ done: boolean; value: unknown }>(
-              (resolve, reject) => {
-                streamTails.set(`${message.id}:${streamId}`, {
-                  resolve,
-                  reject,
-                })
-                port.postMessage({
-                  type: 'next_pull',
-                  id: message.id,
-                  nextId: streamId,
-                  ...(!opened && { open: { argument: event } }),
-                })
-                opened = true
-              },
-            )
-            if (step.done) return step.value
-            yield step.value
+          let finished = false
+          const onAbort = () => {
+            port.postMessage({
+              type: 'next_abort',
+              id: message.id,
+              nextId: streamId,
+              reason:
+                abort.signal.reason instanceof Error
+                  ? abort.signal.reason.message
+                  : String(abort.signal.reason ?? 'aborted'),
+            })
+          }
+          abort.signal.addEventListener('abort', onAbort, { once: true })
+          try {
+            while (true) {
+              const step = await new Promise<{ done: boolean; value: unknown }>(
+                (resolve, reject) => {
+                  streamTails.set(`${message.id}:${streamId}`, {
+                    resolve,
+                    reject,
+                  })
+                  port.postMessage({
+                    type: 'next_pull',
+                    id: message.id,
+                    nextId: streamId,
+                    ...(!opened && { open: { argument: event } }),
+                  })
+                  opened = true
+                },
+              )
+              if (step.done) {
+                finished = true
+                return step.value
+              }
+              yield step.value
+            }
+          } finally {
+            abort.signal.removeEventListener('abort', onAbort)
+            if (opened && !finished) {
+              port.postMessage({
+                type: 'next_close',
+                id: message.id,
+                nextId: streamId,
+              })
+            }
           }
         },
         message.only,
@@ -528,7 +612,9 @@ if (parentPort) {
       const iterator = streams.get(message.id)
       streams.delete(message.id)
       inFlight.delete(message.id)
+      replyCounts.delete(message.id)
       await iterator?.return?.(undefined).catch(() => undefined)
+      port.postMessage({ type: 'error', id: message.id, error: 'closed' })
       return
     }
     if (message.type === 'stream_pull') {
@@ -564,6 +650,7 @@ if (parentPort) {
       return
     }
     if (message.type !== 'dispatch') return
+    recordDispatchMark(message.id)
     const abort = new AbortController()
     inFlight.set(message.id, abort)
     let nextId = 0
@@ -574,7 +661,29 @@ if (parentPort) {
         (event, floors) =>
           new Promise((resolve, reject) => {
             const id = ++nextId
-            tails.set(`${message.id}:${id}`, { resolve, reject })
+            const key = `${message.id}:${id}`
+            const onAbort = () => {
+              port.postMessage({
+                type: 'next_abort',
+                id: message.id,
+                nextId: id,
+                reason:
+                  abort.signal.reason instanceof Error
+                    ? abort.signal.reason.message
+                    : String(abort.signal.reason ?? 'aborted'),
+              })
+            }
+            abort.signal.addEventListener('abort', onAbort, { once: true })
+            tails.set(key, {
+              resolve: res => {
+                abort.signal.removeEventListener('abort', onAbort)
+                resolve(res)
+              },
+              reject: err => {
+                abort.signal.removeEventListener('abort', onAbort)
+                reject(err)
+              },
+            })
             port.postMessage({
               type: 'next',
               id: message.id,
@@ -607,6 +716,8 @@ if (parentPort) {
       }
     } finally {
       inFlight.delete(message.id)
+      replyCounts.delete(message.id)
     }
   }
+  port.postMessage({ type: 'online' })
 }

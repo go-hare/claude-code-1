@@ -1309,6 +1309,32 @@ export function pluginEngine(
           >(environmentId, 'process.spawn', normalizedArgs, signal),
         )
       },
+      open: (input: unknown) => {
+        const normalizedArgs = isEventRecord(input)
+          ? [
+              {
+                argv: Array.isArray(input.argv) ? [...input.argv] : input.argv,
+                ...(input.cwd !== undefined && { cwd: input.cwd }),
+                ...(input.env !== undefined && {
+                  env: isEventRecord(input.env) ? { ...input.env } : input.env,
+                }),
+                ...(input.input !== undefined && { input: input.input }),
+                ...(input.terminal !== undefined && {
+                  terminal: input.terminal,
+                }),
+                ...(input.sandbox !== undefined && { sandbox: input.sandbox }),
+              },
+            ]
+          : [input]
+        return hostOp(environmentId, 'process.open', normalizedArgs)
+      },
+      send: (input: unknown) => hostOp(environmentId, 'process.send', [input]),
+      end: (input: unknown) => hostOp(environmentId, 'process.end', [input]),
+      read: (input: unknown) => hostOp(environmentId, 'process.read', [input]),
+      signal: (input: unknown) =>
+        hostOp(environmentId, 'process.signal', [input]),
+      close: (input: unknown) =>
+        hostOp(environmentId, 'process.close', [input]),
     },
     mcp: {
       call: (server: unknown, tool: unknown, callArgs: unknown = {}) =>

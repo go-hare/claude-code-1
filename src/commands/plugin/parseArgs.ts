@@ -32,6 +32,39 @@ export type ParsedCommand =
 const INSTALL_MARKETPLACE_USAGE =
   'Usage: /plugin install <plugin> --marketplace <source>'
 
+/**
+ * #309 (2.1.336, gold `xjo` in chunk-3sd4rhqe.js): direct git address regex
+ * (`git@host:owner/repo`, `https://host/path`, `owner/repo[#ref|@ref]`).
+ * Must be checked BEFORE splitting on `@` so `git@github.com:owner/repo` and
+ * `owner/repo@v1` are never misparsed as `<plugin>@<marketplace>`.
+ */
+export const DIRECT_GIT_INSTALL_ADDRESS_REGEX =
+  /^(?=[!->@-~]+$)(?!-)(?:[\w.-]+@[^:/@]+:.+|https:\/\/[^/@]+\/.*|[A-Za-z\d](?:[A-Za-z\d-]*[A-Za-z\d])?\/[\w.-]+(?:[#@].+)?)$/
+
+export const DIRECT_PLUGIN_INSTALL_COMMAND_REGEX =
+  /^(?:install|i)\s+(?=[!->@-~]+$)(?!-)(?:(?<address>[\w.-]+@[^:/@]+:.+|https:\/\/[^/@]+\/.*|[A-Za-z\d](?:[A-Za-z\d-]*[A-Za-z\d])?\/[\w.-]+(?:[#@].+)?)|(?<pluginId>[A-Za-z\d][\w.-]*@[A-Za-z\d][\w.-]*))$/
+
+export function isDirectGitInstallAddress(target: string): boolean {
+  return DIRECT_GIT_INSTALL_ADDRESS_REGEX.test(target)
+}
+
+export function parseDirectGitInstallCommand(
+  args: string,
+):
+  | { kind: 'address'; address: string }
+  | { kind: 'pluginId'; pluginId: string }
+  | null {
+  const match = DIRECT_PLUGIN_INSTALL_COMMAND_REGEX.exec(args.trim())
+  if (!match?.groups) return null
+  if (match.groups.address) {
+    return { kind: 'address', address: match.groups.address }
+  }
+  if (match.groups.pluginId) {
+    return { kind: 'pluginId', pluginId: match.groups.pluginId }
+  }
+  return null
+}
+
 /** densable `o` — slash `/plugin install --marketplace`. */
 function parseInstallMarketplaceFlag(
   tokens: string[],
@@ -110,6 +143,13 @@ export function parsePluginArgs(args?: string): ParsedCommand {
       const target = parts[1]
       if (!target) {
         return { type: 'install' }
+      }
+
+      // #309 (2.1.336): Match direct git addresses (`git@host:path`, `https://...`,
+      // `owner/repo[@ref|#ref]`) BEFORE `lastIndexOf('@')` so SSH/pinned git URLs
+      // are never mis-split as `<plugin>@<marketplace>`.
+      if (isDirectGitInstallAddress(target)) {
+        return { type: 'install', marketplace: target }
       }
 
       // Check if it's in format plugin@marketplace

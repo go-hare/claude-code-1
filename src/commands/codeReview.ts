@@ -697,7 +697,13 @@ function gitRemoteHostKind(
   while (h.startsWith('www.')) h = h.slice(4)
   if (h === 'github.com' || h === 'ssh.github.com') return 'github'
   if (h === 'gitlab.com' || h === 'altssh.gitlab.com') return 'gitlab'
-  if (h === 'bitbucket.org' || h === 'altssh.bitbucket.org') return 'bitbucket'
+  if (
+    h === 'bitbucket.org' ||
+    h === 'ssh.bitbucket.org' ||
+    h === 'altssh.bitbucket.org'
+  ) {
+    return 'bitbucket'
+  }
   return 'other'
 }
 

@@ -150,10 +150,53 @@ export type SelfHostedPool = {
   name: string
   created_at?: string
   alive_runner_count: number
+  caller_can_enqueue?: boolean
+}
+
+export const MANAGED_ENVIRONMENTS_DISABLED_MESSAGE =
+  'Your organization turned off Anthropic-hosted environments.'
+
+export const ENVIRONMENT_WRITE_NOT_PERMITTED_MESSAGE =
+  'Environments are managed by your organization, and no Anthropic-hosted one is shared with you.'
+
+function extractEnvironmentApiErrorCode(data: unknown): string | undefined {
+  if (!data || typeof data !== 'object' || !('error' in data)) {
+    return undefined
+  }
+  const err = (data as { error?: unknown }).error
+  if (!err || typeof err !== 'object' || !('details' in err)) {
+    return undefined
+  }
+  const details = (err as { details?: unknown }).details
+  if (
+    details &&
+    typeof details === 'object' &&
+    'error_code' in details &&
+    typeof (details as { error_code?: unknown }).error_code === 'string'
+  ) {
+    return (details as { error_code: string }).error_code
+  }
+  return undefined
+}
+
+function isEnvironment403ErrorCode(error: unknown, code: string): boolean {
+  return (
+    axios.isAxiosError(error) &&
+    error.response?.status === 403 &&
+    extractEnvironmentApiErrorCode(error.response.data) === code
+  )
+}
+
+export function isManagedEnvironmentsDisabledError(error: unknown): boolean {
+  return isEnvironment403ErrorCode(error, 'managed_environments_disabled')
+}
+
+export function isEnvironmentWriteNotPermittedError(error: unknown): boolean {
+  return isEnvironment403ErrorCode(error, 'environment_write_not_permitted')
 }
 
 /**
- * densable `Unn` @179768597 — GET /v1/code/runners/self-hosted/pools.
+ * densable `f1n` / `Unn` — GET /v1/code/runners/self-hosted/pools.
  * firstParty only; empty on missing token/org or any error.
  */
 export async function fetchSelfHostedPools(
@@ -174,6 +217,7 @@ export async function fetchSelfHostedPools(
         name?: string
         created_at?: string
         alive_runner_count?: number
+        caller_can_enqueue?: boolean
       }>
     }>(url, {
       headers: {
@@ -181,6 +225,7 @@ export async function fetchSelfHostedPools(
         'anthropic-beta': CCR_BYOC_BETA,
         'x-organization-uuid': orgUUID,
       },
+      params: { limit: 100, view: 'POOL_VIEW_SNAPSHOT' },
       timeout: 15000,
     })
     if (response.status !== 200) {
@@ -205,6 +250,7 @@ export async function fetchSelfHostedPools(
           name: string
           created_at?: string
           alive_runner_count?: number
+          caller_can_enqueue?: boolean
         } => typeof y.pool_id === 'string' && typeof y.name === 'string',
       )
       .map(y => ({
@@ -213,6 +259,7 @@ export async function fetchSelfHostedPools(
         name: y.name,
         created_at: y.created_at,
         alive_runner_count: y.alive_runner_count ?? 0,
+        caller_can_enqueue: y.caller_can_enqueue,
       }))
   } catch (error) {
     const err = toError(error)
@@ -238,6 +285,8 @@ export async function fetchSelfHostedPools(
     return []
   }
 }
+
+export const fetchSelfHostedRunnerPools = fetchSelfHostedPools
 
 /**
  * Creates a default anthropic_cloud environment for users who have none.

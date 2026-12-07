@@ -63,6 +63,39 @@ function timeoutReject(reject: (e: Error) => void): void {
 export const retainPump = retain
 export const releasePump = release
 
+const DEFAULT_ACCESSIBILITY_RECHECK_ITERATIONS = 100
+
+type SwiftWithTccAndDrain = {
+  tcc?: {
+    checkAccessibility?: () => boolean
+  }
+  _drainMainRunLoop?: () => void
+}
+
+/**
+ * Official 2.1.335 (#58) `jWe()` (`chunk-bd03k70m.js@1364563`):
+ * Synchronously drain the macOS main CFRunLoop while re-checking
+ * `AXIsProcessTrusted` so clicking "Try again" after granting Accessibility
+ * succeeds immediately without restarting Claude Code.
+ */
+export function recheckAccessibilityWithRunLoopDrain(
+  maxIterations: number = DEFAULT_ACCESSIBILITY_RECHECK_ITERATIONS,
+  swiftOverride?: SwiftWithTccAndDrain,
+): boolean {
+  const cu =
+    swiftOverride ??
+    (process.platform === 'darwin'
+      ? (requireComputerUseSwift() as unknown as SwiftWithTccAndDrain)
+      : undefined)
+  const check = cu?.tcc?.checkAccessibility
+  if (typeof check !== 'function') return false
+  for (let i = 0; i < maxIterations; i++) {
+    if (check()) return true
+    cu?._drainMainRunLoop?.()
+  }
+  return check() === true
+}
+
 /**
  * Await `fn()` with the shared drain pump running. Safe to nest — multiple
  * concurrent drainRunLoop() calls share one setInterval.

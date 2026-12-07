@@ -2904,8 +2904,67 @@ export function revParseVerify(
   })
 }
 
-/** densable `Pjv` — checkout -B outcome branch (best-effort) */
-export function createOutcomeBranch(
+/** densable `Eu` — true if `ancestor` is an ancestor of `descendant` */
+export function isAncestorCommit(
+  repoPath: string,
+  ancestor: string,
+  descendant: string,
+  signal?: AbortSignal,
+  spawnImpl: typeof spawn = spawn,
+  timeoutMs = GIT_SHORT_OP_TIMEOUT_MS,
+): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false)
+  return new Promise(resolve => {
+    let settled = false
+    const finish = (ok: boolean): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(ok)
+    }
+    const child = spawnImpl(
+      'git',
+      [
+        ...GIT_SAFE_CONFIG_ARGS,
+        '-C',
+        repoPath,
+        'merge-base',
+        '--is-ancestor',
+        ancestor,
+        descendant,
+      ],
+      {
+        stdio: ['ignore', 'ignore', 'ignore'],
+        cwd: undefined,
+        env: { ...process.env, ...GIT_SCRUB_ENV },
+        windowsHide: true,
+      },
+    )
+    const onAbort = (): void => {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        /* ignore */
+      }
+      finish(false)
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        /* ignore */
+      }
+      finish(false)
+    }, timeoutMs)
+    child.on('close', code => finish(code === 0))
+    child.on('error', () => finish(false))
+  })
+}
+
+/** densable `Pjv` / 2.1.337 `U_` (#321) — checkout -B outcome branch (best-effort) */
+export async function createOutcomeBranch(
   repoPath: string,
   branch: string,
   onDebug: (msg: string) => void,
@@ -2914,15 +2973,15 @@ export function createOutcomeBranch(
   startPoint?: string,
   spawnImpl: typeof spawn = spawn,
 ): Promise<void> {
-  if (signal?.aborted) return Promise.resolve()
-  return new Promise(a => {
+  if (signal?.aborted) return
+  const outcome = await new Promise<'ok' | 'failed' | 'unsettled'>(a => {
     let l = false
-    const c = (): void => {
+    const c = (status: 'ok' | 'failed' | 'unsettled'): void => {
       if (l) return
       l = true
       clearTimeout(m)
       signal?.removeEventListener('abort', p)
-      a()
+      a(status)
     }
     const u = spawnImpl(
       'git',
@@ -2942,6 +3001,9 @@ export function createOutcomeBranch(
         env: {
           ...process.env,
           ...GIT_SCRUB_ENV,
+          ...(startPoint !== undefined
+            ? { GIT_NO_REPLACE_OBJECTS: '1' }
+            : undefined),
           ...(scrubEnv
             ? {
                 GIT_CONFIG_GLOBAL: '/dev/null',
@@ -2961,7 +3023,7 @@ export function createOutcomeBranch(
       } catch {
         /* ignore */
       }
-      c()
+      c('unsettled')
     }
     signal?.addEventListener('abort', p, { once: true })
     const f = startPoint ? GIT_LONG_FS_TIMEOUT_MS : GIT_SHORT_OP_TIMEOUT_MS
@@ -2974,27 +3036,58 @@ export function createOutcomeBranch(
       } catch {
         /* ignore */
       }
-      c()
+      c('unsettled')
     }, f)
     u.on('close', h => {
       if (h === 0) {
         onDebug(
           `[runner:session] created outcome branch '${branch}' in ${repoPath}`,
         )
+        c('ok')
       } else {
         onDebug(
-          `[runner:session] checkout -B '${branch}' in ${repoPath} exited ${h}: ${d.trim()} — continuing on current HEAD`,
+          `[runner:session] checkout -B '${branch}' in ${repoPath} exited ${h}: ${d.trim()}`,
         )
+        c('failed')
       }
-      c()
     })
     u.on('error', h => {
       onDebug(
         `[runner:session] checkout -B '${branch}' spawn failed: ${h} — continuing on current HEAD`,
       )
-      c()
+      c('unsettled')
     })
   })
+
+  // Official 2.1.337 (#321) `U_`: if git refused checkout of the pushed
+  // startPoint on a resumed session, still create the local branch from HEAD
+  // UNLESS refs/heads/<branch> already exists with unpushed local commits
+  // (i.e. not an ancestor of HEAD).
+  if (outcome === 'failed' && startPoint !== undefined && !signal?.aborted) {
+    const existingSha = await revParseVerify(
+      repoPath,
+      `refs/heads/${branch}^{commit}`,
+    )
+    if (
+      existingSha === undefined ||
+      (await isAncestorCommit(repoPath, existingSha, 'HEAD', signal, spawnImpl))
+    ) {
+      return createOutcomeBranch(
+        repoPath,
+        branch,
+        onDebug,
+        signal,
+        scrubEnv,
+        undefined,
+        spawnImpl,
+      )
+    }
+  }
+  if (outcome === 'failed') {
+    onDebug(
+      `[runner:session] outcome branch '${branch}' not created in ${repoPath} — continuing on current HEAD`,
+    )
+  }
 }
 
 /** densable `iBh` — hardened git args for push-on-release resume */

@@ -17,7 +17,7 @@ import {
   FEEDBACK_TRANSCRIPT_SUBMIT_TAIL_BYTES,
   THIRD_PARTY_TRANSCRIPT_MARKERS,
 } from './constants.js'
-import type { FeedbackDraft } from './draft.js'
+import type { FeedbackDraft, FeedbackTranscriptProblem } from './draft.js'
 import {
   formatDraftedFeedbackDescription,
   type FeedbackDraftSubmitSurface,
@@ -64,6 +64,10 @@ export type SubmitQueuedFeedbackDraftResult = {
   error?: string
   payloadTooLarge?: boolean
   feedbackId?: string
+  /** Official 2.1.337 (#340, `Cvn`): true when the user chose to send the transcript but it had to be omitted. */
+  transcriptLeftOut?: boolean
+  /** Official 2.1.337 (#340): specific omission reason when `transcriptLeftOut` is true. */
+  transcriptProblem?: FeedbackTranscriptProblem
 }
 
 function containsThirdPartyTranscriptMarkers(value: string): boolean {
@@ -184,19 +188,22 @@ function leftoverSubmitError(posted: {
 
 async function readSubmitTranscriptTail(
   file: string,
-): Promise<string | undefined> {
+): Promise<{ content: string; truncated: boolean } | undefined> {
   try {
     const { content, bytesRead, bytesTotal } = await readTranscriptTail(
       file,
       FEEDBACK_TRANSCRIPT_SUBMIT_TAIL_BYTES,
     )
-    return dropTornTranscriptHead(content, bytesRead, bytesTotal)
+    return {
+      content: dropTornTranscriptHead(content, bytesRead, bytesTotal),
+      truncated: bytesRead < bytesTotal,
+    }
   } catch {
     return undefined
   }
 }
 
-/** densable leftover ot / Gw / jt */
+/** densable leftover ot / Gw / jt (`Cvn`) */
 export async function submitQueuedFeedbackDraft({
   draft,
   includeTranscript = false,
@@ -209,46 +216,80 @@ export async function submitQueuedFeedbackDraft({
 }: SubmitQueuedFeedbackDraftArgs): Promise<SubmitQueuedFeedbackDraftResult> {
   let transcript = [] as ReturnType<typeof parseDraftTranscriptMessages>
   let rawTranscriptJsonl: string | undefined
+  let transcriptProblem: FeedbackTranscriptProblem | undefined
   const fromThisSession = draft.source_session_id === getSessionId()
-  if (includeTranscript && draft.transcript_ref) {
-    const file = await resolveDraftTranscriptPath(draft)
-    if (fromThisSession) {
-      transcript = sessionMessagesToDraftTranscript(currentSessionMessages)
-      if (file !== null) {
-        const raw = await readSubmitTranscriptTail(file)
-        if (raw !== undefined) {
-          if (containsThirdPartyTranscriptMarkers(raw)) {
-            logForDebugging(
-              'rawTranscriptJsonl withheld from feedback draft submit: contains_3p_transcript_markers',
-            )
-          } else {
-            rawTranscriptJsonl = raw
+  if (includeTranscript) {
+    if (!draft.transcript_ref) {
+      transcriptProblem = 'unavailable'
+    } else if (draft.transcriptTooLarge) {
+      logForDebugging(
+        'draft transcript withheld from feedback submit: too_large_to_check_account',
+      )
+      transcriptProblem = 'too_large'
+    } else {
+      const file = await resolveDraftTranscriptPath(draft)
+      if (fromThisSession) {
+        transcript = sessionMessagesToDraftTranscript(currentSessionMessages)
+        if (file !== null) {
+          const tail = await readSubmitTranscriptTail(file)
+          if (tail !== undefined) {
+            if (containsThirdPartyTranscriptMarkers(tail.content)) {
+              logForDebugging(
+                'rawTranscriptJsonl withheld from feedback draft submit: contains_3p_transcript_markers',
+              )
+              if (transcript.length === 0) {
+                transcriptProblem = 'withheld_3p'
+              }
+            } else {
+              rawTranscriptJsonl = tail.content
+            }
           }
         }
-      }
-    } else if (file !== null) {
-      const raw = await readSubmitTranscriptTail(file)
-      if (raw !== undefined) {
-        if (!transcriptContentCorroboratesDraft(raw, draft)) {
+        if (
+          transcript.length === 0 &&
+          rawTranscriptJsonl === undefined &&
+          transcriptProblem === undefined
+        ) {
+          transcriptProblem = 'unavailable'
+        }
+      } else if (file !== null) {
+        const tail = await readSubmitTranscriptTail(file)
+        if (tail === undefined) {
+          transcriptProblem = 'unavailable'
+        } else if (!transcriptContentCorroboratesDraft(tail.content, draft)) {
           logForDebugging(
             'draft transcript withheld from feedback submit: identity_not_corroborated',
           )
+          transcriptProblem = 'uncorroborated'
+        } else if (tail.truncated) {
+          // Official 2.1.337 (#340, `Cvn`): another session's transcript larger than the
+          // submit tail cap cannot have its full account provenance verified; withhold it.
+          logForDebugging(
+            'draft transcript withheld from feedback submit: too_large_to_check_account',
+          )
+          transcriptProblem = 'too_large'
         } else {
-          transcript = parseDraftTranscriptMessages(raw)
+          transcript = parseDraftTranscriptMessages(tail.content)
           if (transcriptHasThirdPartyMarkers(transcript)) {
             transcript = []
             logForDebugging(
               'draft transcript withheld from feedback submit: contains_3p_transcript_markers',
             )
+            transcriptProblem = 'withheld_3p'
           }
-          if (containsThirdPartyTranscriptMarkers(raw)) {
+          if (containsThirdPartyTranscriptMarkers(tail.content)) {
             logForDebugging(
               'rawTranscriptJsonl withheld from feedback draft submit: contains_3p_transcript_markers',
             )
+            if (transcript.length === 0) {
+              transcriptProblem = 'withheld_3p'
+            }
           } else {
-            rawTranscriptJsonl = raw
+            rawTranscriptJsonl = tail.content
           }
         }
+      } else {
+        transcriptProblem = 'unavailable'
       }
     }
   }
@@ -268,6 +309,8 @@ export async function submitQueuedFeedbackDraft({
     transcript,
     ...(rawTranscriptJsonl !== undefined && { rawTranscriptJsonl }),
   })
+  const transcriptIncluded =
+    payload.transcript.length > 0 || Boolean(payload.rawTranscriptJsonl)
   const posted = await postFeedbackPayload(
     payload,
     signal,
@@ -301,8 +344,7 @@ export async function submitQueuedFeedbackDraft({
         '') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       surface:
         via as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
-      transcript_included: (transcript.length > 0 ||
-      rawTranscriptJsonl !== undefined
+      transcript_included: (transcriptIncluded
         ? 'true'
         : 'false') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
       transcript_trimmed: (trim !== null
@@ -323,7 +365,17 @@ export async function submitQueuedFeedbackDraft({
         '') as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
     })
     recordFeatureSuccess('feedback_draft_submit')
-    return { success: true, feedbackId: posted.feedbackId }
+    const transcriptLeftOut = includeTranscript && !transcriptIncluded
+    return {
+      success: true,
+      feedbackId: posted.feedbackId,
+      ...(transcriptLeftOut
+        ? {
+            transcriptLeftOut: true,
+            transcriptProblem: transcriptProblem ?? 'unavailable',
+          }
+        : {}),
+    }
   }
   recordFeatureFailure(
     'feedback_draft_submit',

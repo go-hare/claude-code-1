@@ -90,16 +90,17 @@ export function Passes({ onDone }: Props): React.ReactNode {
           return;
         }
 
-        // Build pass statuses array
+        // Build pass statuses array (Official 2.1.336 #183: honor max(used, redemptions.length))
         const redemptions = redemptionsData.redemptions || [];
         const maxRedemptions = redemptionsData.limit || 3;
+        const usedCount = Math.max(redemptionsData.used || 0, redemptions.length);
+        const availableCount = Math.max(0, maxRedemptions - usedCount);
         const statuses: PassStatus[] = [];
 
         for (let i = 0; i < maxRedemptions; i++) {
-          const redemption = redemptions[i];
           statuses.push({
             passNumber: i + 1,
-            isAvailable: !redemption,
+            isAvailable: i < availableCount,
           });
         }
 
@@ -181,7 +182,7 @@ export function Passes({ onDone }: Props): React.ReactNode {
         <Text color="permission">Guest passes · {availableCount} left</Text>
 
         <Box flexDirection="row" marginLeft={2}>
-          {sortedPasses.slice(0, 3).map(pass => renderTicket(pass))}
+          {sortedPasses.map(pass => renderTicket(pass))}
         </Box>
 
         {referralLink && (
@@ -192,9 +193,11 @@ export function Passes({ onDone }: Props): React.ReactNode {
 
         <Box flexDirection="column" marginLeft={2}>
           <Text dimColor>
-            {referrerReward
-              ? `Share a free week of Claude Code with friends. If they love it and subscribe, you'll get ${formatCreditAmount(referrerReward)} of extra usage to keep building. `
-              : 'Share a free week of Claude Code with friends. '}
+            {availableCount === 0
+              ? "You've used all your guest passes. "
+              : referrerReward
+                ? `Share a free week of Claude Code with friends. If they love it and subscribe, you'll get ${formatCreditAmount(referrerReward)} of extra usage to keep building. `
+                : 'Share a free week of Claude Code with friends. '}
             <Link
               url={
                 referrerReward

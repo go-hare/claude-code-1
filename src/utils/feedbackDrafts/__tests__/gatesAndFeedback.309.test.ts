@@ -94,6 +94,10 @@ describe('Feedback 2.1.302–2.1.309 alignment', () => {
     )
 
     expect(seenPayloads).toEqual([{ transcriptLen: 1 }, { transcriptLen: 0 }])
-    expect(res).toEqual({ success: true, feedbackId: 'fb-123' })
+    expect(res).toEqual({
+      success: true,
+      feedbackId: 'fb-123',
+      transcriptLeftOut: true,
+    })
   })
 })

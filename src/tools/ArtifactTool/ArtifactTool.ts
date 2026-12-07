@@ -79,6 +79,7 @@ import {
   formatVerifyResult,
   modelQuotedClip,
 } from './mapToolResultSentences.js'
+import { prepareHtmlForRepublish } from './skeletonUnwrap.js'
 import {
   ARTIFACT_ASSET_TARGET_PIN,
   type ArtifactAssetTargetPin,
@@ -3791,8 +3792,12 @@ async function callUpload(
   }
 
   try {
+    // Official 2.1.335 (#23): unwrap unmodified published wrappers on republish
+    // while keeping any user edits to built-in <style> or <body> attributes intact.
+    const preparedHtml =
+      parsedUrl !== null ? prepareHtmlForRepublish(html).body : html
     const result = await uploadArtifact({
-      html,
+      html: preparedHtml,
       token: uploadCfg.token,
       uploadUrl: uploadCfg.uploadUrl,
       hash,

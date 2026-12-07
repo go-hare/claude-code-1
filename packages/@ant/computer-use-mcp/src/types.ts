@@ -261,6 +261,12 @@ export interface ComputerUseHostAdapter {
   getSubGates(): CuSubGates
 
   /**
+   * Official 2.1.336 (#190): optional fast app-names list allowed before TCC
+   * permissions are granted (used by `list_apps`).
+   */
+  getAppNamesList?(): Promise<string[]> | string[]
+
+  /**
    * JPEG decode + crop + raw pixel bytes, for the PixelCompare staleness guard.
    * Injected so this package stays Electron-free. The host implements it via
    * `nativeImage.createFromBuffer(jpeg).crop(rect).toBitmap()` — Chromium's
@@ -309,6 +315,10 @@ export interface ComputerUseSessionContext {
    *  `bindSessionContext` reconstructs `{...dims, base64: ""}` so scaleCoord
    *  works and pixelCompare correctly skips. */
   getLastScreenshotDims?(): ScreenshotDims | undefined
+  /** Official 2.1.336 (#197): true when the host supplies its own built-in browser. */
+  getHostHasOwnBrowser?(): boolean
+  /** Official 2.1.336 (#212): clamp remote desktop / VM / mirrored phone apps to tier 'read'. */
+  getHoldRemoteDesktops?(): boolean
 
   // ── Write-back callbacks ───────────────────────────────────────────
 
@@ -527,6 +537,28 @@ export interface ComputerUseOverrides {
    * same lazy-getter pattern as `checkCuLock`.
    */
   isAborted?: () => boolean
+
+  /**
+   * Official 2.1.336 (#197): true when the host app supplies its own built-in
+   * browser so read-tier browser refusals/guidance do not tell the user to
+   * install Claude in Chrome exclusively.
+   */
+  hostHasOwnBrowser?: boolean
+
+  /**
+   * Official 2.1.336 (#212): when true, clamp remote desktop / VM / mirrored
+   * phone applications to tier `'read'` (screenshots only, no clicks/typing).
+   */
+  holdRemoteDesktops?: boolean
+
+  /**
+   * Official 2.1.335 (#79): optional grant flag timestamps and last CU usage
+   * epoch ms for automatic 2h/30m/24h TTL expiry pruning.
+   */
+  grantFlagTimestamps?: Partial<
+    Record<'clipboardRead' | 'clipboardWrite' | 'systemKeyCombos', number>
+  >
+  lastComputerUseAt?: number
 
   // ── Teach mode ───────────────────────────────────────────────────────
   // Wired only when the host's teachModeEnabled gate is on. All five

@@ -482,6 +482,91 @@ export async function killHandler(target: string | undefined): Promise<void> {
 }
 
 /**
+ * Official 2.1.335 (#27) — `claude stop <id>` handler with guaranteed
+ * stdout/stderr status and `process.exitCode = 1` when kill cannot be
+ * confirmed (e.g. background service just died or is restarting).
+ */
+export async function stopBgJobHandler(
+  target: string | undefined,
+  deps?: {
+    resolvePrefix?: (
+      prefix: string,
+    ) => Promise<
+      | { ok: true; short: string }
+      | { ok: false; kind: 'none' | 'ambiguous'; matches?: string[] }
+    >
+    killJob?: (
+      short: string,
+      opts?: { state?: { state: string; tempo?: string } },
+    ) => Promise<{ confirmed: boolean; error?: string }>
+    readState?: (
+      short: string,
+    ) => { state: string; tempo?: string; worktreePath?: string } | null
+    writeStdout?: (s: string) => void
+    writeStderr?: (s: string) => void
+  },
+): Promise<void> {
+  const out = deps?.writeStdout ?? (s => process.stdout.write(s))
+  const errOut = deps?.writeStderr ?? (s => process.stderr.write(s))
+  if (!target) {
+    errOut('Usage: claude stop <id>\n')
+    process.exitCode = 1
+    return
+  }
+  const resolvePrefix =
+    deps?.resolvePrefix ??
+    (async p => {
+      const { resolveJobShortByPrefix } = await import('./deleteJob.js')
+      return resolveJobShortByPrefix(p)
+    })
+  const resolved = await resolvePrefix(target)
+  if (!resolved.ok) {
+    if (resolved.kind === 'none') {
+      errOut(`No job matching '${target}'\n`)
+    } else {
+      errOut(
+        `Ambiguous prefix '${target}', matches: ${(resolved.matches ?? []).join(', ')}\n`,
+      )
+    }
+    process.exitCode = 1
+    return
+  }
+  const short = resolved.short
+  const readState =
+    deps?.readState ??
+    (s => {
+      const { readBgJobState } =
+        require('./jobState.js') as typeof import('./jobState.js')
+      return readBgJobState(s)
+    })
+  const state = readState(short)
+  const killJob =
+    deps?.killJob ??
+    (async (s, o) => {
+      const { killJobConfirmed } = await import('./xyrRespawn.js')
+      return killJobConfirmed(s, o)
+    })
+  const { confirmed, error } = await killJob(short, {
+    state: state ?? undefined,
+  })
+  if (!confirmed) {
+    errOut(
+      error
+        ? `couldn't confirm ${short} was stopped \u2014 ${error}\n`
+        : `couldn't confirm ${short} was stopped \u2014 the background service may be restarting. Try again in a moment.\n`,
+    )
+    process.exitCode = 1
+    return
+  }
+  out(`stopped ${short}\n`)
+  if (state?.worktreePath) {
+    out(
+      `  worktree kept at ${state.worktreePath}\n  run 'claude rm ${short}' to remove the worktree and session\n`,
+    )
+  }
+}
+
+/**
  * densable gJ_ — `claude rm <id>` / `claude daemon rm <id>`.
  * Delete a background job + worktree via C2e (deleteJob), not bare removeJob.
  */

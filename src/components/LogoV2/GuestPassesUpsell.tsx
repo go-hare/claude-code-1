@@ -7,31 +7,26 @@ import {
   formatCreditAmount,
   getCachedReferrerReward,
   getCachedRemainingPasses,
+  reconcilePassesLastSeenByOrg,
 } from '../../services/api/referral.js';
+import { getOauthAccountInfo } from '../../utils/auth.js';
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js';
 import { getBootstrapSession, RootSessionSlot } from '../../utils/sessionRoot.js';
 
-function resetIfPassesRefreshed(): void {
-  const remaining = getCachedRemainingPasses();
-  if (remaining == null || remaining <= 0) return;
-  const config = getGlobalConfig();
-  const lastSeen = config.passesLastSeenRemaining ?? 0;
-  if (remaining > lastSeen) {
-    saveGlobalConfig(prev => ({
-      ...prev,
-      passesUpsellSeenCount: 0,
-      hasVisitedPasses: false,
-      passesLastSeenRemaining: remaining,
-    }));
-  }
-}
+const MAX_INLINE_TICKET_ICONS = 4;
 
 export function shouldShowGuestPassesUpsell(): boolean {
   const { eligible, hasCache } = checkCachedPassesEligibility();
   // Only show if eligible and cache exists (don't block on fetch)
   if (!eligible || !hasCache) return false;
-  // Reset upsell counters if passes were refreshed (covers both campaign change and pass refresh)
-  resetIfPassesRefreshed();
+  // Official 2.1.336 (#183) `yT`: reconcile per-org passesLastSeenByOrg and
+  // never show the upsell when 0 passes remain.
+  const orgId = getOauthAccountInfo()?.organizationUuid;
+  const before = getGlobalConfig();
+  if (reconcilePassesLastSeenByOrg(before, orgId) !== before) {
+    saveGlobalConfig(prev => reconcilePassesLastSeenByOrg(prev, orgId));
+  }
+  if (getCachedRemainingPasses() === 0) return false;
 
   const config = getGlobalConfig();
   if ((config.passesUpsellSeenCount ?? 0) >= 3) return false;
@@ -66,12 +61,21 @@ export function incrementGuestPassesSeenCount(): void {
 // Condensed layout for mini welcome screen / StatusNotices announcement slot
 export function GuestPassesUpsell(): React.ReactNode {
   const reward = getCachedReferrerReward();
+  const remaining = getCachedRemainingPasses();
+  const collapsed = remaining !== null && remaining > MAX_INLINE_TICKET_ICONS;
+  const iconCount = remaining === null || collapsed ? 1 : Math.max(0, remaining);
+  const label = remaining === null ? 'guest passes' : `${remaining} ${remaining === 1 ? 'guest pass' : 'guest passes'}`;
   return (
     <Text dimColor>
-      <Text color="claude">[✻]</Text> <Text color="claude">[✻]</Text> <Text color="claude">[✻]</Text> ·{' '}
+      {Array.from({ length: iconCount }, (_, idx) => (
+        <React.Fragment key={idx}>
+          <Text color="claude">[✻]</Text>{' '}
+        </React.Fragment>
+      ))}
+      {collapsed && reward ? `${remaining} left ` : null}·{' '}
       {reward
         ? `Share Claude Code and earn ${formatCreditAmount(reward)} in usage credits · /passes`
-        : '3 guest passes at /passes'}
+        : `${label} at /passes`}
     </Text>
   );
 }

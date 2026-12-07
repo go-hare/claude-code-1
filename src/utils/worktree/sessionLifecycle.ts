@@ -57,6 +57,7 @@ import {
   worktreeLockNamesThisProcess,
 } from './locksAndConfig.js'
 import { getOrCreateWorktree } from './creationAndSetup.js'
+import { removeWorktreeDirectoryNonBlocking } from './cleanupAndReaping.js'
 
 /**
  * Enter an existing worktree directory without creating a new one.
@@ -483,11 +484,10 @@ export async function cleanupWorktree(persist?: {
         }
         const adminDir = await resolveWorktreeAdminDir(worktreePath)
         const { code: removeCode, stderr: removeError } =
-          await execFileNoThrowWithCwd(
-            gitExe(),
-            ['worktree', 'remove', '--force', '--', worktreePath],
-            { cwd: gitRoot, env: gitWorktreeEnv() },
-          )
+          await removeWorktreeDirectoryNonBlocking(worktreePath, gitRoot, {
+            deregisterIfStopped: true,
+            adminDir,
+          })
         if (removeCode !== 0) {
           const stillThere = await lstat(worktreePath).then(
             () => true,

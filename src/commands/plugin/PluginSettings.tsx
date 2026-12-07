@@ -14,17 +14,37 @@ import { Byline, Pane, StatusIcon, Tab, Tabs } from '@anthropic/ink';
 import { useExitOnCtrlCDWithKeybindings } from '../../hooks/useExitOnCtrlCDWithKeybindings.js';
 import { Box, Text, useModalOrTerminalSize } from '@anthropic/ink';
 import { useKeybinding, useKeybindings } from '../../keybindings/useKeybinding.js';
-import { useActivePlugins, useAppState } from '../../state/AppState.js';
+import { useActivePlugins, useAppState, useAppStateStore, useSetAppState } from '../../state/AppState.js';
 import type { PluginError, PluginWarning } from '../../types/plugin.js';
 import { uniq } from '../../utils/array.js';
 import { errorMessage } from '../../utils/errors.js';
 import { getMainLoopModel } from '../../utils/model/model.js';
+import { Spinner } from '../../components/Spinner.js';
+import { createPluginGitTag, planPluginTag, quoteGitRootForShell } from '../../utils/plugins/pluginTag.js';
+import {
+  activatePluginsAfterInstall,
+  formatSingleInstallActivateSuffix,
+} from '../../utils/plugins/activateAfterInstall.js';
 import { clearAllCaches } from '../../utils/plugins/cacheUtils.js';
 import { re } from '../../utils/plugins/escapeSafeText.js';
 import { getLoadedFunctionHooksModules } from '../../utils/plugins/functionHooksModules.js';
 import { loadInstalledPluginsV2 } from '../../utils/plugins/installedPluginsManager.js';
 import { loadMarketplacesWithGracefulDegradation } from '../../utils/plugins/marketplaceHelpers.js';
-import { loadKnownMarketplacesConfig, removeMarketplaceSource } from '../../utils/plugins/marketplaceManager.js';
+import {
+  addMarketplaceSource,
+  getMarketplace,
+  loadKnownMarketplacesConfig,
+  removeMarketplaceSource,
+  saveMarketplaceToSettings,
+} from '../../utils/plugins/marketplaceManager.js';
+import { parseMarketplaceInput } from '../../utils/plugins/parseMarketplaceInput.js';
+import { getOrgBlockedPluginRefusal } from '../../utils/plugins/pluginPolicy.js';
+import { installPluginOp } from '../../services/plugins/pluginOperations.js';
+import {
+  aggregatePluginSkillListing,
+  type PluginSkillListingFootprint,
+  resolvePluginFootprintModelAndContext,
+} from '../../utils/usagePluginFootprint.js';
 import { useSessionServices } from '../../context/sessionServices.js';
 import { getPluginEditableScopes } from '../../utils/plugins/pluginStartupCheck.js';
 import type { EditableSettingSource } from '../../utils/settings/constants.js';
@@ -58,12 +78,267 @@ import {
   recordPluginUiClick,
   truncateStatsColumn,
 } from './pluginListHelpers.js';
-import { type ParsedCommand, parsePluginArgs } from './parseArgs.js';
+import { isDirectGitInstallAddress, type ParsedCommand, parsePluginArgs } from './parseArgs.js';
 import type { PluginSettingsProps, ViewState } from './types.js';
 import { PluginEval } from './PluginEval.js';
 import { ValidatePlugin } from './ValidatePlugin.js';
 
 type TabId = 'discover' | 'installed' | 'builtin' | 'marketplaces' | 'errors' | 'stats';
+
+/**
+ * #346 (2.1.337): Plain-text `/plugin help` output passed to
+ * `onComplete(PLUGIN_HELP_TEXT, { display: 'displayOnly' })` so the formatted
+ * command list stays visible on screen instead of disappearing immediately.
+ */
+export const PLUGIN_HELP_TEXT = [
+  'Plugin Command Usage:',
+  '',
+  'Installation:',
+  '  /plugin install - Browse and install plugins',
+  '  /plugin install <marketplace> - Install from specific marketplace',
+  '  /plugin install <git-address> - Install directly from owner/repo, https://…, or git@…',
+  '  /plugin install <plugin> - Install specific plugin',
+  '  /plugin install <plugin>@<market> - Install plugin from marketplace',
+  '  /plugin install <plugin> --marketplace <source> - Install plugin from a marketplace source, adding it first',
+  '',
+  'Management:',
+  '  /plugin list [--enabled|--disabled] - List installed plugins',
+  '  /plugin manage - Manage installed plugins',
+  '  /plugin stats - Show skill usage and context costs',
+  '  /plugin directory [query] - Search the Anthropic Directory in Discover',
+  '  /plugin enable <plugin> - Enable a plugin',
+  '  /plugin disable <plugin> - Disable a plugin',
+  '  /plugin configure <plugin> - Set userConfig options',
+  '  /plugin uninstall <plugin> - Uninstall a plugin',
+  '',
+  'Marketplaces:',
+  '  /plugin marketplace - Marketplace management menu',
+  '  /plugin marketplace add - Add a marketplace',
+  '  /plugin marketplace add <path/url> - Add marketplace directly',
+  '  /plugin marketplace update - Update marketplaces',
+  '  /plugin marketplace update <name> - Update specific marketplace',
+  '  /plugin marketplace remove - Remove a marketplace',
+  '  /plugin marketplace remove <name> - Remove specific marketplace',
+  '  /plugin marketplace list - List all marketplaces',
+  '',
+  'Validation:',
+  '  /plugin validate <path> - Validate a manifest file or directory',
+  '  /plugin tag [path] [--push] [--dry-run] [-f] - Create a release tag for the plugin',
+  '',
+  'Other:',
+  '  /plugin - Main plugin menu',
+  '  /plugin help - Show this help',
+  '  /plugins - Alias for /plugin',
+].join('\n');
+
+/**
+ * #348 (2.1.337, gold `Lc` in chunk-5sj0kj9f.js): Run `/plugin tag` inside a
+ * `try/catch` and always return plain text (never hanging on `Preparing the tag…`
+ * and never passing paths/tags through Markdown rendering).
+ */
+export async function runPluginTagForTui(options: {
+  path?: string;
+  push?: boolean;
+  dryRun?: boolean;
+  force?: boolean;
+  unknownFlag?: string;
+  planFn?: typeof planPluginTag;
+  createFn?: typeof createPluginGitTag;
+}): Promise<string> {
+  if (options.unknownFlag !== undefined) {
+    return `Unknown option for /plugin tag: ${re(options.unknownFlag)}\nUsage: /plugin tag [path] [--push] [--dry-run] [-f]`;
+  }
+  const targetPath = options.path ?? '.';
+  const planFn = options.planFn ?? planPluginTag;
+  const createFn = options.createFn ?? createPluginGitTag;
+  const remote = 'origin';
+  const force = options.force === true;
+  try {
+    const planned = await planFn(targetPath, { force });
+    const lines: string[] = [];
+    for (const warn of planned.warnings) {
+      lines.push(`Warning: ${re(warn)}`);
+    }
+    if (!planned.ok) {
+      lines.push(`Tag failed: ${re(planned.error)}`);
+      return lines.join('\n');
+    }
+    const { plan } = planned;
+    const quotedRoot = quoteGitRootForShell(plan.gitRoot);
+    const pushCmd = `git -C ${quotedRoot} push ${force ? '--force ' : ''}${remote} refs/tags/${plan.tag}`;
+    lines.push(
+      `Plugin:  ${re(plan.pluginName)}`,
+      `Version: ${re(plan.version)} (from ${plan.versionFrom})`,
+      `Tag:     ${re(plan.tag)}`,
+    );
+    if (options.dryRun) {
+      lines.push(
+        '',
+        `Dry run — would create tag ${re(plan.tag)} at HEAD in ${re(plan.gitRoot)}`,
+        `  Push with: ${pushCmd}`,
+      );
+      return lines.join('\n');
+    }
+    const created = await createFn(plan, {
+      push: options.push,
+      force,
+      remote,
+    });
+    if (!created.ok) {
+      lines.push('', `Tag failed: ${re(created.error)}`);
+      return lines.join('\n');
+    }
+    lines.push(
+      '',
+      `${figures.tick} Created tag ${re(plan.tag)}`,
+      created.pushed ? `${figures.tick} Pushed to ${remote}` : `  Push with: ${pushCmd}`,
+      '',
+      'For -m/--message and --remote, use: claude plugin tag --help',
+    );
+    return lines.join('\n');
+  } catch (err) {
+    return `Tag failed: ${re(errorMessage(err))}`;
+  }
+}
+
+function PluginTagView({
+  onComplete,
+  path,
+  push,
+  dryRun,
+  force,
+  unknownFlag,
+}: {
+  onComplete: (message?: string, options?: { display?: 'system' | 'displayOnly' }) => void;
+  path?: string;
+  push?: boolean;
+  dryRun?: boolean;
+  force?: boolean;
+  unknownFlag?: string;
+}): React.ReactNode {
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const output = await runPluginTagForTui({
+        path,
+        push,
+        dryRun,
+        force,
+        unknownFlag,
+      });
+      if (!cancelled) {
+        onComplete(output, { display: 'displayOnly' });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [onComplete, path, push, dryRun, force, unknownFlag]);
+
+  return (
+    <Box>
+      <Spinner />
+      <Text>Preparing the tag…</Text>
+    </Box>
+  );
+}
+
+/**
+ * #309 (2.1.336): Direct install from a git address (`git@…`, `https://…`, `owner/repo`)
+ * via `/plugin install <git address>` with immediate activation (no restart required).
+ */
+function DirectGitInstallView({
+  address,
+  onComplete,
+  onBrowseMarketplace,
+  onInstallComplete,
+}: {
+  address: string;
+  onComplete: (message?: string) => void;
+  onBrowseMarketplace: (marketplaceName: string) => void;
+  onInstallComplete: () => void;
+}): React.ReactNode {
+  const [status, setStatus] = useState(`Adding ${address}…`);
+  const store = useAppStateStore();
+  const setAppState = useSetAppState();
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      try {
+        const parsed = await parseMarketplaceInput(address);
+        if (cancelled) return;
+        if (!parsed || 'error' in parsed) {
+          onComplete(
+            `Failed to parse plugin address "${re(address)}": ${parsed && 'error' in parsed ? parsed.error : 'invalid format'}`,
+          );
+          return;
+        }
+        const { name, resolvedSource } = await addMarketplaceSource(parsed, msg => {
+          if (!cancelled) setStatus(msg);
+        });
+        saveMarketplaceToSettings(name, { source: resolvedSource });
+        clearAllCaches();
+        if (cancelled) return;
+
+        const marketplace = await getMarketplace(name);
+        if (cancelled) return;
+        const entries = marketplace?.plugins ?? [];
+        if (entries.length !== 1 || !entries[0]) {
+          onInstallComplete();
+          onBrowseMarketplace(name);
+          return;
+        }
+
+        const pluginEntry = entries[0];
+        const pluginId = `${pluginEntry.name}@${name}`;
+        // #392: Check org block policy before installing/configuring
+        const orgBlocked = getOrgBlockedPluginRefusal(pluginId);
+        if (orgBlocked) {
+          onComplete(orgBlocked);
+          return;
+        }
+
+        setStatus(`Installing ${pluginId}…`);
+        const installRes = await installPluginOp(pluginId, 'user');
+        if (cancelled) return;
+        if (!installRes.success) {
+          onComplete(`Failed to install ${re(pluginId)}: ${re(installRes.message)}`);
+          return;
+        }
+
+        setStatus(`Activating ${pluginId}…`);
+        const outcome = await activatePluginsAfterInstall(
+          () => {
+            const s = store.getState();
+            return { model: getMainLoopModel(), mcpClients: s.mcp.clients };
+          },
+          setAppState,
+          [pluginId],
+        );
+        if (cancelled) return;
+        if (outcome !== 'activated') {
+          onInstallComplete();
+        }
+        onComplete(`${figures.tick} Installed ${re(pluginId)}.${formatSingleInstallActivateSuffix(outcome)}`);
+      } catch (err) {
+        if (!cancelled) {
+          onComplete(`Failed to install from ${re(address)}: ${re(errorMessage(err))}`);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [address, onComplete, onBrowseMarketplace, onInstallComplete, setAppState, store]);
+
+  return (
+    <Box>
+      <Spinner />
+      <Text>{status}</Text>
+    </Box>
+  );
+}
 
 /** densable `_l` — queued reload toast when the main query is still running. */
 export const PLUGIN_MENU_DEFERRED_RELOAD_MESSAGE =
@@ -804,7 +1079,57 @@ function ErrorsTabContent({
   );
 }
 
-type PluginStatsReportResult = { ok: true; report: SkillDoctorScan } | { ok: false; message: string };
+type PluginStatsReportResult =
+  | {
+      ok: true;
+      report: SkillDoctorScan;
+      skillListingFootprint: PluginSkillListingFootprint;
+    }
+  | { ok: false; message: string };
+
+/**
+ * #354 (2.1.337, gold `Kn` in chunk-4ysxdbpk.js): Render per-plugin skill-listing
+ * context footprint inside `/plugin stats`.
+ */
+export function PluginSkillListingFootprintSection({
+  footprint,
+}: {
+  footprint: PluginSkillListingFootprint;
+}): React.ReactNode {
+  if (footprint.byPlugin.length === 0) {
+    return null;
+  }
+  const overBudgetSuffix = footprint.overBudget
+    ? ' (capped at the listing limit; per-plugin figures above are before the cap)'
+    : '';
+  return (
+    <Box flexDirection="column" marginTop={1}>
+      <Text bold>Plugin skill-listing footprint</Text>
+      <Text dimColor wrap="wrap">
+        What each plugin&apos;s skill descriptions add to the system prompt (cached input after the first turn). Agents
+        and MCP tools not yet counted.
+      </Text>
+      <Box flexDirection="column" marginTop={1}>
+        {footprint.byPlugin.map(row => (
+          <Box key={row.pluginName} flexDirection="row">
+            <Box width={28}>
+              <Text dimColor>{row.pluginName}</Text>
+            </Box>
+            <Text dimColor>
+              {`${row.skillCount} ${plural(row.skillCount, 'skill')} · ~${row.approxTokens} tok/turn`}
+            </Text>
+          </Box>
+        ))}
+        <Box flexDirection="row" marginTop={1}>
+          <Box width={28}>
+            <Text>Total</Text>
+          </Box>
+          <Text>{`~${footprint.totalTokens} tok/turn${overBudgetSuffix}`}</Text>
+        </Box>
+      </Box>
+    </Box>
+  );
+}
 
 function padRight(value: string, width: number): string {
   return value.padEnd(width);
@@ -996,6 +1321,7 @@ function PluginStatsResolved({ reportPromise }: { reportPromise: Promise<PluginS
         unusedFromMcp={unusedFromMcp}
         unusedMcpServers={unusedMcpServers}
       />
+      <PluginSkillListingFootprintSection footprint={result.skillListingFootprint} />
       <DisusedPluginsSection disusedPlugins={disusedPlugins} />
     </Box>
   );
@@ -1039,6 +1365,14 @@ function getInitialViewState(parsedCommand: ParsedCommand): ViewState {
       return { type: 'eval', path: parsedCommand.path };
     case 'install':
       if (parsedCommand.marketplace) {
+        // #309 (2.1.336): Direct git address (`git@...`, `https://...`, `owner/repo`)
+        // installs directly and activates immediately when it resolves to a single plugin.
+        if (!parsedCommand.plugin && isDirectGitInstallAddress(parsedCommand.marketplace)) {
+          return {
+            type: 'direct-git-install',
+            address: parsedCommand.marketplace,
+          };
+        }
         return {
           type: 'browse-marketplace',
           targetMarketplace: parsedCommand.marketplace,
@@ -1187,12 +1521,18 @@ export function PluginSettings({
               mergedCommands.push(cmd);
             }
           }
+          const effectiveModel = mainLoopModel ?? getMainLoopModel();
+          const { charsPerToken, contextTokens } = resolvePluginFootprintModelAndContext(
+            effectiveModel,
+            effectiveModel,
+          );
+          const skillListingFootprint = aggregatePluginSkillListing(mergedCommands, charsPerToken, contextTokens);
           const report = await scanSkillDoctor({
             storageV5,
             options: {
               commands: mergedCommands,
               mcpClients,
-              mainLoopModel: mainLoopModel ?? getMainLoopModel(),
+              mainLoopModel: effectiveModel,
             },
           } as unknown as LocalJSXCommandContext);
           if (report.rows.length === 0) {
@@ -1206,7 +1546,7 @@ export function PluginSettings({
           } else {
             logEvent('cli_skill_doctor', {});
           }
-          return { ok: true, report };
+          return { ok: true, report, skillListingFootprint };
         } catch (err) {
           const cause = err instanceof SkillDoctorStageError ? err.cause : err;
           logError(cause);
@@ -1350,12 +1690,16 @@ export function PluginSettings({
     }
   }, [result, completePluginMenu]);
 
-  // Handle help view completion
+  // #346 (2.1.337): Complete `/plugin help` with displayOnly formatted text so the
+  // command list stays visible on screen instead of closing blank.
   useEffect(() => {
     if (viewState.type === 'help') {
-      completePluginMenu();
+      if (!closeReloadOnce.current) {
+        closeReloadOnce.current = true;
+        onComplete(PLUGIN_HELP_TEXT, { display: 'displayOnly' });
+      }
     }
-  }, [viewState.type, completePluginMenu]);
+  }, [viewState.type, onComplete]);
 
   // Redirect legacy marketplace-menu viewState in an effect instead of during render.
   useEffect(() => {
@@ -1366,50 +1710,38 @@ export function PluginSettings({
 
   // Render different views based on state
   if (viewState.type === 'help') {
+    return null;
+  }
+
+  if (viewState.type === 'tag') {
     return (
-      <Box flexDirection="column">
-        <Text bold>Plugin Command Usage:</Text>
-        <Text> </Text>
-        <Text dimColor>Installation:</Text>
-        <Text> /plugin install - Browse and install plugins</Text>
-        <Text> /plugin install &lt;marketplace&gt; - Install from specific marketplace</Text>
-        <Text> /plugin install &lt;plugin&gt; - Install specific plugin</Text>
-        <Text> /plugin install &lt;plugin&gt;@&lt;market&gt; - Install plugin from marketplace</Text>
-        <Text>
-          {' '}
-          /plugin install &lt;plugin&gt; --marketplace &lt;source&gt; - Install plugin from a marketplace source, adding
-          it first
-        </Text>
-        <Text> </Text>
-        <Text dimColor>Management:</Text>
-        <Text> /plugin list [--enabled|--disabled] - List installed plugins</Text>
-        <Text> /plugin manage - Manage installed plugins</Text>
-        <Text> /plugin stats - Show skill usage and context costs</Text>
-        <Text> /plugin directory [query] - Search the Anthropic Directory in Discover</Text>
-        <Text> /plugin enable &lt;plugin&gt; - Enable a plugin</Text>
-        <Text> /plugin disable &lt;plugin&gt; - Disable a plugin</Text>
-        <Text> /plugin configure &lt;plugin&gt; - Set userConfig options</Text>
-        <Text> /plugin uninstall &lt;plugin&gt; - Uninstall a plugin</Text>
-        <Text> </Text>
-        <Text dimColor>Marketplaces:</Text>
-        <Text> /plugin marketplace - Marketplace management menu</Text>
-        <Text> /plugin marketplace add - Add a marketplace</Text>
-        <Text> /plugin marketplace add &lt;path/url&gt; - Add marketplace directly</Text>
-        <Text> /plugin marketplace update - Update marketplaces</Text>
-        <Text> /plugin marketplace update &lt;name&gt; - Update specific marketplace</Text>
-        <Text> /plugin marketplace remove - Remove a marketplace</Text>
-        <Text> /plugin marketplace remove &lt;name&gt; - Remove specific marketplace</Text>
-        <Text> /plugin marketplace list - List all marketplaces</Text>
-        <Text> </Text>
-        <Text dimColor>Validation:</Text>
-        <Text> /plugin validate &lt;path&gt; - Validate a manifest file or directory</Text>
-        <Text> /plugin tag [path] [--push] [--dry-run] [-f] - Create a release tag for the plugin</Text>
-        <Text> </Text>
-        <Text dimColor>Other:</Text>
-        <Text> /plugin - Main plugin menu</Text>
-        <Text> /plugin help - Show this help</Text>
-        <Text> /plugins - Alias for /plugin</Text>
-      </Box>
+      <PluginTagView
+        onComplete={(msg, opts) => {
+          if (!closeReloadOnce.current) {
+            closeReloadOnce.current = true;
+            onComplete(msg, opts);
+          }
+        }}
+        path={viewState.path}
+        push={viewState.push}
+        dryRun={viewState.dryRun}
+        force={viewState.force}
+        unknownFlag={viewState.unknownFlag}
+      />
+    );
+  }
+
+  if (viewState.type === 'direct-git-install') {
+    return (
+      <DirectGitInstallView
+        address={viewState.address}
+        onComplete={completePluginMenu}
+        onInstallComplete={markPluginsChanged}
+        onBrowseMarketplace={name => {
+          setActiveTab('discover');
+          setViewState({ type: 'browse-marketplace', targetMarketplace: name });
+        }}
+      />
     );
   }
 

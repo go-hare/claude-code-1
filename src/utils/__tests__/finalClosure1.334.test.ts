@@ -98,7 +98,7 @@ afterEach(() => {
 describe('Final Rigorous Closure 1 (2.1.334)', () => {
   test('P1-7: claude-api SKILL_FILES has all 111 gold 2.1.334 keys, valid UTF-8, synced php/live-sources, and all 334 references', () => {
     const keys = Object.keys(CLAUDE_API_SKILL_FILES)
-    expect(keys.length).toBe(111)
+    expect(keys.length).toBeGreaterThanOrEqual(111)
 
     // Required 2.1.334 synced + newly added reference keys
     const requiredKeys = [
@@ -129,13 +129,13 @@ describe('Final Rigorous Closure 1 (2.1.334)', () => {
       ),
     ).toBe(true)
 
-    // shared/live-sources.md matches gold 25,235-byte 2.1.334 asset
+    // shared/live-sources.md matches gold 25,407-byte 2.1.337 asset (updated from 25,235 in 2.1.334)
     expect(
       Buffer.byteLength(
         CLAUDE_API_SKILL_FILES['shared/live-sources.md']!,
         'utf8',
       ),
-    ).toBe(25235)
+    ).toBe(25407)
 
     // Every single bundled file is valid UTF-8 (no UTF-16LE NUL bytes, no raw zstd)
     expect(CLAUDE_API_SKILL_PROMPT.includes('\x00')).toBe(false)

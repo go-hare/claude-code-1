@@ -1,4 +1,4 @@
-# Message Batches API — Python
+# Message Batches API - Python
 
 The Batches API (`POST /v1/messages/batches`) processes Messages API requests asynchronously at 50% of standard prices.
 
@@ -8,7 +8,7 @@ The Batches API (`POST /v1/messages/batches`) processes Messages API requests as
 - Most batches complete within 1 hour; maximum 24 hours
 - Results available for 29 days after creation
 - 50% cost reduction on all token usage
-- All Messages API features supported (vision, tools, caching, etc.)
+- Most Messages API features supported (vision, tools, caching, etc.); a batch request can't set `stream`, `speed`, `fallbacks` or `max_tokens: 0`
 
 ---
 
@@ -79,7 +79,8 @@ for result in client.messages.batches.results(message_batch.id):
             text = next((b.text for b in msg.content if b.type == "text"), "")
             print(f"[{result.custom_id}] {text[:100]}")
         case "errored":
-            if result.result.error.type == "invalid_request":
+            api_error = result.result.error.error
+            if api_error.type == "invalid_request_error":
                 print(f"[{result.custom_id}] Validation error - fix request and retry")
             else:
                 print(f"[{result.custom_id}] Server error - safe to retry")
@@ -102,7 +103,7 @@ print(f"Status: {cancelled.processing_status}")  # "canceling"
 
 ## List Batches (auto-pagination)
 
-Iterating the return value of any `list()` call auto-paginates across all pages — do not index into `.data` if you want the full set:
+Iterating the return value of any `list()` call auto-paginates across all pages - do not index into `.data` if you want the full set:
 
 ```python
 for batch in client.messages.batches.list(limit=20):
@@ -165,7 +166,9 @@ requests = [
         custom_id=f"classify-{i}",
         params=MessageCreateParamsNonStreaming(
             model="{{HAIKU_ID}}",
-            max_tokens=50,
+            # {{HAIKU_NAME}} thinks by default, and thinking counts toward max_tokens
+            max_tokens=1024,
+            output_config={"effort": "low"},
             messages=[{
                 "role": "user",
                 "content": f"Classify as positive/negative/neutral (one word): {text}"

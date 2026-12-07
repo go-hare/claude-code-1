@@ -57,8 +57,10 @@ import {
   formatWorktreeResumeSkipNotice,
   healOrphanedWorktreeDir,
   isBareRepositoryLayoutRoot,
+  isWorktreeRegistrationRaceError,
   readWorktreeBaseline,
   resolveCommonGitDirForRefCheck,
+  retryOnWorktreeRegistrationRace,
   writeWorktreeBaseline,
 } from './gitRefsAndInspection.js'
 import {
@@ -334,10 +336,14 @@ export async function getOrCreateWorktree(
   }
 
   const { code: createCode, stderr: createStderr } =
-    await execFileNoThrowWithCwd(gitExe(), addArgs, {
-      cwd: repoRoot,
-      env: gitWorktreeEnv(),
-    })
+    await retryOnWorktreeRegistrationRace(
+      () =>
+        execFileNoThrowWithCwd(gitExe(), addArgs, {
+          cwd: repoRoot,
+          env: gitWorktreeEnv(),
+        }),
+      isWorktreeRegistrationRaceError,
+    )
   if (createCode !== 0) {
     // densable: me("git_worktree_create", "git_worktree_create_add_failed")
     logEvent('git_worktree_create_add_failed', {})

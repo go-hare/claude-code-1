@@ -291,3 +291,198 @@ export function isAllowManagedModsOnlyEffective(
     ])
   return val === true
 }
+
+// ---------------------------------------------------------------------------
+// #10 & #40: Managed `enabledPlugins` precedence & `requiredByOrganization`
+// ---------------------------------------------------------------------------
+
+/**
+ * #10 (gold `sC` in chunk-3w20byn1.js): true when managed policy requires this
+ * plugin (`policySettings.enabledPlugins[pluginId] === true` or
+ * `installationPreference === 'required'`).
+ */
+export function isPluginRequiredByOrganization(
+  pluginId: string,
+  installationPreference?: string,
+  policyEnabledPlugins?: Record<string, boolean | string[] | undefined> | null,
+): boolean {
+  if (installationPreference === 'required') return true
+  const policyEnabled =
+    policyEnabledPlugins !== undefined
+      ? policyEnabledPlugins
+      : getSettingsForSource('policySettings')?.enabledPlugins
+  return policyEnabled?.[pluginId] === true
+}
+
+/**
+ * #40 (gold `resolvePluginEnabled` / `A9e` in chunk-0bm7dhtf.js & chunk-872997pb.js):
+ * Single source of truth for effective plugin on/off state across
+ * `claude plugin list`, `/plugin` ManagePlugins, and IDE/VS Code bridges.
+ * Managed `policySettings.enabledPlugins` takes precedence (`false` disables,
+ * `true` enables); otherwise falls back to user/project/local setting.
+ */
+export function resolvePluginEnabled(
+  pluginId: string,
+  fallbackEnabled: boolean,
+  policyEnabledPlugins?: Record<string, boolean | string[] | undefined> | null,
+): boolean {
+  const policyEnabled =
+    policyEnabledPlugins !== undefined
+      ? policyEnabledPlugins
+      : getSettingsForSource('policySettings')?.enabledPlugins
+  if (policyEnabled && Object.hasOwn(policyEnabled, pluginId)) {
+    const val = policyEnabled[pluginId]
+    if (val === false) return false
+    if (val === true) return true
+  }
+  return fallbackEnabled
+}
+
+// ---------------------------------------------------------------------------
+// #78: Exclude `enabledPlugins` from dangerous managed settings consent check
+// ---------------------------------------------------------------------------
+
+export type DangerousManagedSettingsSummary = {
+  shellSettings: string[]
+  envVars: string[]
+  sandboxSettings: string[]
+  isolationSettings: string[]
+  hasHooks: boolean
+  payloadSlots: string[]
+}
+
+const DANGEROUS_SHELL_KEYS = [
+  'apiKeyHelper',
+  'awsCredentialExport',
+  'awsAuthRefresh',
+  'gcpAuthRefresh',
+  'statusLine',
+  'fileSuggestion',
+  'otelHeadersHelper',
+] as const
+
+const DANGEROUS_SANDBOX_KEYS = ['sandbox'] as const
+const DANGEROUS_ISOLATION_KEYS = ['isolation', 'worktree'] as const
+
+/**
+ * #78 (gold `TW` in chunk-0tke9r7c.js): extracts only dangerous managed
+ * settings that warrant user approval. `enabledPlugins` is explicitly excluded.
+ */
+export function extractDangerousManagedSettings(
+  settings: Record<string, unknown> | null | undefined,
+): DangerousManagedSettingsSummary {
+  const summary: DangerousManagedSettingsSummary = {
+    shellSettings: [],
+    envVars: [],
+    sandboxSettings: [],
+    isolationSettings: [],
+    hasHooks: false,
+    payloadSlots: [],
+  }
+  if (!isPlainRecord(settings)) return summary
+  for (const key of DANGEROUS_SHELL_KEYS) {
+    if (
+      settings[key] !== undefined &&
+      settings[key] !== null &&
+      settings[key] !== ''
+    ) {
+      summary.shellSettings.push(key)
+    }
+  }
+  if (isPlainRecord(settings.env) && Object.keys(settings.env).length > 0) {
+    summary.envVars.push(...Object.keys(settings.env))
+  }
+  for (const key of DANGEROUS_SANDBOX_KEYS) {
+    if (settings[key] !== undefined) summary.sandboxSettings.push(key)
+  }
+  for (const key of DANGEROUS_ISOLATION_KEYS) {
+    if (settings[key] !== undefined) summary.isolationSettings.push(key)
+  }
+  if (isPlainRecord(settings.hooks) && Object.keys(settings.hooks).length > 0) {
+    summary.hasHooks = true
+  }
+  return summary
+}
+
+export function hasDangerousManagedSettings(
+  settings: Record<string, unknown> | null | undefined,
+): boolean {
+  const s = extractDangerousManagedSettings(settings)
+  return (
+    s.shellSettings.length > 0 ||
+    s.envVars.length > 0 ||
+    s.sandboxSettings.length > 0 ||
+    s.isolationSettings.length > 0 ||
+    s.hasHooks ||
+    s.payloadSlots.length > 0
+  )
+}
+
+/**
+ * #78 (gold `sCe(TW(settings)) === false`): returns `true` when managed settings
+ * only configure plugin enablement (`enabledPlugins`) and carry NO dangerous
+ * settings — so the managed-settings approval dialog does NOT need to show.
+ */
+export function isPluginOnlyManagedSettings(
+  settings: Record<string, unknown> | null | undefined,
+): boolean {
+  if (!isPlainRecord(settings)) return false
+  if (hasDangerousManagedSettings(settings)) return false
+  return isPlainRecord(settings.enabledPlugins)
+}
+
+// ---------------------------------------------------------------------------
+// #186: Normalize marketplace URLs with `?query` strings for user-owned mod trust
+// ---------------------------------------------------------------------------
+
+/**
+ * #186 (gold `mcr`/`S` in chunk-nzk5x8eh.js): strips `?query` and `#fragment`
+ * from HTTP(S) marketplace URLs when comparing user-owned marketplace trust
+ * sources so user-scope mods from URLs with query parameters load normally in
+ * untrusted VS Code workspaces.
+ */
+export function normalizeMarketplaceUrlForTrust(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      parsed.search = ''
+      parsed.hash = ''
+      return parsed.toString().replace(/\/+$/, '').toLowerCase()
+    }
+  } catch {
+    // Non-URL (e.g. git@host:owner/repo or owner/repo) — strip trailing query/hash if present
+  }
+  const withoutQuery = trimmed.split(/[?#]/, 1)[0] ?? trimmed
+  return withoutQuery.replace(/\/+$/, '').toLowerCase()
+}
+
+export function marketplaceUrlsMatchForTrust(a: string, b: string): boolean {
+  return (
+    normalizeMarketplaceUrlForTrust(a) === normalizeMarketplaceUrlForTrust(b)
+  )
+}
+
+// ---------------------------------------------------------------------------
+// #392: Org-blocked plugin refusal before prompting/writing options
+// ---------------------------------------------------------------------------
+
+/**
+ * #392 (gold `Pbr`/`Ifc` in chunk-0tke9r7c.js): check whether a plugin is
+ * blocked by organization policy BEFORE prompting for or writing options in
+ * `claude plugin configure`, `claude plugin install --config`, `/plugin install`,
+ * and `/plugin configure`.
+ */
+export function getOrgBlockedPluginRefusal(
+  pluginId: string,
+  policyEnabledPlugins?: Record<string, boolean | string[] | undefined> | null,
+): string | null {
+  const policyEnabled =
+    policyEnabledPlugins !== undefined
+      ? policyEnabledPlugins
+      : getSettingsForSource('policySettings')?.enabledPlugins
+  if (policyEnabled?.[pluginId] === false) {
+    return `"${pluginId}" is blocked by your organization. Options cannot be configured for a blocked plugin.`
+  }
+  return null
+}

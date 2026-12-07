@@ -26,13 +26,18 @@ import type { Message } from '../types/message.js';
 import {
   FEEDBACK_FAILURE_MODES,
   FEEDBACK_TASK_CATEGORIES,
+  FEEDBACK_TRANSCRIPT_SUBMIT_TAIL_BYTES,
   FEEDBACK_TYPES,
   MAX_DETAILS_BYTES,
   type FeedbackFailureMode,
   type FeedbackTaskCategory,
   type FeedbackType,
 } from '../utils/feedbackDrafts/constants.js';
-import type { FeedbackDraft } from '../utils/feedbackDrafts/draft.js';
+import {
+  FEEDBACK_TRANSCRIPT_PROBLEM_COPY,
+  type FeedbackDraft,
+  type FeedbackTranscriptProblem,
+} from '../utils/feedbackDrafts/draft.js';
 import { setSeededSessionDraftCount } from '../utils/feedbackDrafts/notice.js';
 import { submitQueuedFeedbackDraft } from '../utils/feedbackDrafts/submitDraft.js';
 import { discardFeedbackDraft, listFeedbackDrafts, writeFeedbackDraft } from '../utils/feedbackDrafts/writeDraft.js';
@@ -82,19 +87,34 @@ export type FeedbackSendActionOption = {
   description?: string;
 };
 
+function formatFeedbackTranscriptLimit(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    const mb = bytes / (1024 * 1024);
+    return Number.isInteger(mb) ? `${mb} MB` : `${mb.toFixed(1)} MB`;
+  }
+  if (bytes >= 1024) {
+    const kb = bytes / 1024;
+    return Number.isInteger(kb) ? `${kb} KB` : `${kb.toFixed(1)} KB`;
+  }
+  return `${bytes} B`;
+}
+
 /**
- * Official 2.1.332 #114 (`FeedbackDrafts` review action rows):
+ * Official 2.1.332 #114 & 2.1.337 #340 (`FeedbackDrafts` review action rows):
  * Open on "Not now" (`later`), above separate rows to send the report alone
- * (`report`) or with the transcript (`transcript`, when available).
+ * (`report`) or with the transcript (`transcript`, when available and within limit).
  */
 export function buildFeedbackSendOptions(
   draft: {
     transcriptAvailable?: boolean;
+    transcriptTooLarge?: boolean;
     source_session_id?: string;
     cwd?: string;
   },
   currentSessionId?: string,
+  maxTranscriptBytes: number = FEEDBACK_TRANSCRIPT_SUBMIT_TAIL_BYTES,
 ): FeedbackSendActionOption[] {
+  const canSendTranscript = Boolean(draft.transcriptAvailable) && !draft.transcriptTooLarge;
   const transcriptDescription =
     draft.source_session_id && currentSessionId && draft.source_session_id !== currentSessionId
       ? `from ${sanitizeFeedbackField(draft.cwd ?? '', false)} · session ${sanitizeFeedbackField(draft.source_session_id, false)}`
@@ -104,9 +124,13 @@ export function buildFeedbackSendOptions(
     {
       label: 'Send feedback, report only',
       value: 'report',
-      description: draft.transcriptAvailable ? undefined : 'The transcript has expired',
+      description: canSendTranscript
+        ? undefined
+        : draft.transcriptTooLarge
+          ? `The transcript is too large (over ${formatFeedbackTranscriptLimit(maxTranscriptBytes)})`
+          : 'The transcript has expired',
     },
-    ...(draft.transcriptAvailable
+    ...(canSendTranscript
       ? [
           {
             label: 'Send feedback with transcript',
@@ -276,13 +300,17 @@ function WriteNewRow({ isSelected }: { isSelected: boolean }): React.ReactNode {
   );
 }
 
-/** densable Me */
+/** densable Me / Ie */
 export function formatDraftMeta(draft: FeedbackDraft): string[] {
   return [
     TYPE_LABELS[draft.type],
     formatDraftAge(draft.created_at),
     sanitizeFeedbackField(draft.cwd, false),
-    draft.transcriptAvailable ? 'transcript available' : 'transcript expired (report only)',
+    draft.transcriptAvailable
+      ? 'transcript available'
+      : draft.transcriptTooLarge
+        ? 'transcript too large'
+        : 'transcript expired (report only)',
   ];
 }
 
@@ -493,6 +521,8 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
   const clearedDetailsAt = useRef(-Infinity);
   const [error, setError] = useState<string | null>(null);
   const [receiptId, setReceiptId] = useState<string | null>(null);
+  const [receiptTranscriptLeftOut, setReceiptTranscriptLeftOut] = useState(false);
+  const [receiptTranscriptProblem, setReceiptTranscriptProblem] = useState<FeedbackTranscriptProblem | null>(null);
   const columns = useTerminalSize().columns - 6;
   const sendArmedAt = useRef(0);
   const submitting = useRef(false);
@@ -503,7 +533,10 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
   const canWriteNew = onWriteNew !== undefined;
 
   const reload = useCallback(async () => {
-    const { queued } = await listFeedbackDrafts(undefined, storageV5).catch(() => ({
+    const { queued } = await listFeedbackDrafts(
+      { maxTranscriptBytes: FEEDBACK_TRANSCRIPT_SUBMIT_TAIL_BYTES },
+      storageV5,
+    ).catch(() => ({
       queued: [] as FeedbackDraft[],
       expired: [] as FeedbackDraft[],
     }));
@@ -558,6 +591,8 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
       setSelected(draft);
       setSendChoiceIndex(0);
       setError(null);
+      setReceiptTranscriptLeftOut(false);
+      setReceiptTranscriptProblem(null);
       setForm({
         type: draft.type,
         title: sanitizeFeedbackField(draft.title, false),
@@ -599,7 +634,7 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
     (draft: FeedbackDraft) => {
       setSelected(draft);
       setDrafts(current => current?.map(item => (item.draft_id === draft.draft_id ? draft : item)) ?? current);
-      const { transcriptAvailable: _ignored, ...persistable } = draft;
+      const { transcriptAvailable: _ignored, transcriptTooLarge: _ignoredTooLarge, ...persistable } = draft;
       return writeFeedbackDraft(persistable, new Date(), storageV5).then(result => {
         if (!result.success) {
           setError(
@@ -700,12 +735,12 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
   );
 
   const sendDraft = useCallback(
-    async (withTranscript: boolean) => {
+    async (withTranscript: boolean, bypassDebounce = false) => {
       if (!selected || submitting.current) return;
       const now = Date.now();
       const last = sendArmedAt.current;
       sendArmedAt.current = Math.max(now, last);
-      if (now - last < FIELD_DEBOUNCE_MS) return;
+      if (!bypassDebounce && now - last < FIELD_DEBOUNCE_MS) return;
       if (form && form.title.trim() === '') {
         setError('Title is blank. Type a title, or press esc on the field to restore it.');
         return;
@@ -719,7 +754,7 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
       try {
         result = await submitQueuedFeedbackDraft({
           draft: next,
-          includeTranscript: withTranscript && Boolean(next.transcriptAvailable),
+          includeTranscript: withTranscript && Boolean(next.transcriptAvailable) && !next.transcriptTooLarge,
           currentSessionMessages: messages,
           signal: abortSignal,
           storageV5,
@@ -733,6 +768,8 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
       }
       if (result.success) {
         setReceiptId(result.feedbackId ?? null);
+        setReceiptTranscriptLeftOut(Boolean(result.transcriptLeftOut));
+        setReceiptTranscriptProblem(result.transcriptProblem ?? null);
         setMode('receipt');
         void reload();
       } else {
@@ -768,7 +805,7 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
         setMode('list');
         setSelected(null);
       } else {
-        finish(`Feedback sent (receipt ${receiptId})`);
+        finish(`Feedback sent${receiptTranscriptLeftOut ? ' without the transcript' : ''} (receipt ${receiptId})`);
       }
       return;
     }
@@ -1017,7 +1054,19 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
             {sendOptions.map((option, idx) => {
               const focused = field === 'send' && idx === sendChoiceIndex;
               return (
-                <Box key={option.value} flexDirection="column">
+                <Box
+                  key={option.value}
+                  flexDirection="column"
+                  onClick={() => {
+                    setFieldIndex(fields.length - 1);
+                    setSendChoiceIndex(idx);
+                    if (option.value === 'later') {
+                      goBack();
+                    } else {
+                      void sendDraft(option.value === 'transcript', true);
+                    }
+                  }}
+                >
                   <Box>
                     <FocusTick isFocused={focused} />
                     <Text bold={focused} color={focused ? 'suggestion' : undefined}>
@@ -1040,10 +1089,26 @@ export function FeedbackDrafts({ messages, onDone, abortSignal, onWriteNew }: Pr
       {mode === 'submitting' && <Text>Sending feedback…</Text>}
       {mode === 'receipt' && (
         <Box flexDirection="column">
-          <Text color="success">
-            <StatusIcon status="success" withSpace />
-            Feedback sent (receipt {receiptId}). Thanks!
-          </Text>
+          {receiptTranscriptLeftOut ? (
+            <>
+              <Text color="warning">
+                <StatusIcon status="warning" withSpace />
+                Feedback sent without the transcript (receipt {receiptId}).
+              </Text>
+              {receiptTranscriptProblem !== null && (
+                <Box marginTop={1}>
+                  <Text dimColor wrap="wrap">
+                    {FEEDBACK_TRANSCRIPT_PROBLEM_COPY[receiptTranscriptProblem]}
+                  </Text>
+                </Box>
+              )}
+            </>
+          ) : (
+            <Text color="success">
+              <StatusIcon status="success" withSpace />
+              Feedback sent (receipt {receiptId}). Thanks!
+            </Text>
+          )}
           <Box marginTop={1}>
             <Text dimColor italic>
               Any key to continue

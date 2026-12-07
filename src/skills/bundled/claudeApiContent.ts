@@ -1,9 +1,12 @@
 // Content for the claude-api bundled skill.
 // Each file is inlined as a string at build time via Bun's text loader.
-// Official 2.1.334 layout (`chunk-nw9w0abt.js`): `{lang}/{claude-api,managed-agents}/*` + `shared/*`.
+// Official 2.1.337 layout (`chunk-dsreex48.js`): `{lang}/{claude-api,managed-agents}/*` + `shared/*`.
 
 import skillPrompt from './claude-api/SKILL.md' with { type: 'text' }
 import csharpClaudeApiBatches from './claude-api/csharp/claude-api/batches.md' with {
+  type: 'text',
+}
+import csharpClaudeApiContentAndHeaders from './claude-api/csharp/claude-api/content-and-headers.md' with {
   type: 'text',
 }
 import csharpClaudeApiFilesApi from './claude-api/csharp/claude-api/files-api.md' with {
@@ -25,6 +28,9 @@ import curlExamples from './claude-api/curl/examples.md' with { type: 'text' }
 import curlManagedAgents from './claude-api/curl/managed-agents.md' with {
   type: 'text',
 }
+import goClaudeApiBatches from './claude-api/go/claude-api/batches.md' with {
+  type: 'text',
+}
 import goClaudeApiFilesApi from './claude-api/go/claude-api/files-api.md' with {
   type: 'text',
 }
@@ -41,6 +47,9 @@ import goClaudeApiToolUse from './claude-api/go/claude-api/tool-use.md' with {
   type: 'text',
 }
 import goManagedAgentsReadme from './claude-api/go/managed-agents/README.md' with {
+  type: 'text',
+}
+import javaClaudeApiBatches from './claude-api/java/claude-api/batches.md' with {
   type: 'text',
 }
 import javaClaudeApiFilesApi from './claude-api/java/claude-api/files-api.md' with {
@@ -62,6 +71,9 @@ import javaManagedAgentsReadme from './claude-api/java/managed-agents/README.md'
   type: 'text',
 }
 import phpClaudeApiBatches from './claude-api/php/claude-api/batches.md' with {
+  type: 'text',
+}
+import phpClaudeApiClientOptions from './claude-api/php/claude-api/client-options.md' with {
   type: 'text',
 }
 import phpClaudeApiFilesApi from './claude-api/php/claude-api/files-api.md' with {
@@ -167,6 +179,9 @@ import sharedEvalsReportSchema from './claude-api/shared/evals/report/SCHEMA.md'
   type: 'text',
 }
 import sharedGoogleCloudAnthropicManaged from './claude-api/shared/google-cloud-anthropic-managed.md' with {
+  type: 'text',
+}
+import sharedHarnessAudit from './claude-api/shared/harness-audit.md' with {
   type: 'text',
 }
 import sharedLatencyOptimization from './claude-api/shared/latency-optimization.md' with {
@@ -305,10 +320,16 @@ import sharedPromptAudit from './claude-api/shared/prompt-audit.md' with {
 import sharedPromptCaching from './claude-api/shared/prompt-caching.md' with {
   type: 'text',
 }
+import sharedTerraform from './claude-api/shared/terraform.md' with {
+  type: 'text',
+}
 import sharedTokenCounting from './claude-api/shared/token-counting.md' with {
   type: 'text',
 }
 import sharedToolUseConcepts from './claude-api/shared/tool-use-concepts.md' with {
+  type: 'text',
+}
+import sharedVisionCoordinates from './claude-api/shared/vision-coordinates.md' with {
   type: 'text',
 }
 import typescriptClaudeApiBatches from './claude-api/typescript/claude-api/batches.md' with {
@@ -375,6 +396,7 @@ export {
 
 export const SKILL_FILES: Record<string, string> = {
   'csharp/claude-api/batches.md': csharpClaudeApiBatches,
+  'csharp/claude-api/content-and-headers.md': csharpClaudeApiContentAndHeaders,
   'csharp/claude-api/files-api.md': csharpClaudeApiFilesApi,
   'csharp/claude-api/opentelemetry.md': csharpClaudeApiOpentelemetry,
   'csharp/claude-api/README.md': csharpClaudeApiReadme,
@@ -382,12 +404,14 @@ export const SKILL_FILES: Record<string, string> = {
   'csharp/claude-api/tool-use.md': csharpClaudeApiToolUse,
   'curl/examples.md': curlExamples,
   'curl/managed-agents.md': curlManagedAgents,
+  'go/claude-api/batches.md': goClaudeApiBatches,
   'go/claude-api/files-api.md': goClaudeApiFilesApi,
   'go/claude-api/opentelemetry.md': goClaudeApiOpentelemetry,
   'go/claude-api/README.md': goClaudeApiReadme,
   'go/claude-api/streaming.md': goClaudeApiStreaming,
   'go/claude-api/tool-use.md': goClaudeApiToolUse,
   'go/managed-agents/README.md': goManagedAgentsReadme,
+  'java/claude-api/batches.md': javaClaudeApiBatches,
   'java/claude-api/files-api.md': javaClaudeApiFilesApi,
   'java/claude-api/opentelemetry.md': javaClaudeApiOpentelemetry,
   'java/claude-api/README.md': javaClaudeApiReadme,
@@ -395,6 +419,7 @@ export const SKILL_FILES: Record<string, string> = {
   'java/claude-api/tool-use.md': javaClaudeApiToolUse,
   'java/managed-agents/README.md': javaManagedAgentsReadme,
   'php/claude-api/batches.md': phpClaudeApiBatches,
+  'php/claude-api/client-options.md': phpClaudeApiClientOptions,
   'php/claude-api/files-api.md': phpClaudeApiFilesApi,
   'php/claude-api/opentelemetry.md': phpClaudeApiOpentelemetry,
   'php/claude-api/README.md': phpClaudeApiReadme,
@@ -430,6 +455,7 @@ export const SKILL_FILES: Record<string, string> = {
   'shared/evals/report/runner-scaffold.mjs': sharedEvalsReportRunnerScaffold,
   'shared/evals/report/SCHEMA.md': sharedEvalsReportSchema,
   'shared/google-cloud-anthropic-managed.md': sharedGoogleCloudAnthropicManaged,
+  'shared/harness-audit.md': sharedHarnessAudit,
   'shared/latency-optimization.md': sharedLatencyOptimization,
   'shared/latency-optimization/latency_probe.py':
     sharedLatencyOptimizationLatencyProbe,
@@ -497,8 +523,10 @@ export const SKILL_FILES: Record<string, string> = {
     sharedPreservedThinkingMigrationPrefixDiff,
   'shared/prompt-audit.md': sharedPromptAudit,
   'shared/prompt-caching.md': sharedPromptCaching,
+  'shared/terraform.md': sharedTerraform,
   'shared/token-counting.md': sharedTokenCounting,
   'shared/tool-use-concepts.md': sharedToolUseConcepts,
+  'shared/vision-coordinates.md': sharedVisionCoordinates,
   'typescript/claude-api/batches.md': typescriptClaudeApiBatches,
   'typescript/claude-api/files-api.md': typescriptClaudeApiFilesApi,
   'typescript/claude-api/opentelemetry.md': typescriptClaudeApiOpentelemetry,

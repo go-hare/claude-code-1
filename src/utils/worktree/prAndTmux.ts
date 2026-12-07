@@ -72,10 +72,16 @@ export function codeChangeProviderFromHostname(
   if (!hostname) return 'other'
   let t = hostname.toLowerCase()
   while (t.startsWith('www.')) t = t.slice(4)
-  // densable X3 — after www-strip, exact gold hosts only (var G/B).
-  if (t === 'github.com') return 'github'
-  if (t === 'gitlab.com') return 'gitlab'
-  if (t === 'bitbucket.org') return 'bitbucket'
+  // densable X3 / 2.1.335 (#81) — canonicalize SSH alias hosts alongside primary forge hosts.
+  if (t === 'github.com' || t === 'ssh.github.com') return 'github'
+  if (t === 'gitlab.com' || t === 'altssh.gitlab.com') return 'gitlab'
+  if (
+    t === 'bitbucket.org' ||
+    t === 'ssh.bitbucket.org' ||
+    t === 'altssh.bitbucket.org'
+  ) {
+    return 'bitbucket'
+  }
   // many self-hosted still use github-style pull/ refs; densable "other" tries both
   return 'other'
 }

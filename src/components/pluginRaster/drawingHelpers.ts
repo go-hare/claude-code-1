@@ -113,6 +113,52 @@ export function titleStripStart(input: {
   return start
 }
 
+/**
+ * #384 (2.1.337): compute visible pane tabs and the `+N more` overflow count
+ * when open pane tabs exceed `columns`.
+ */
+export function computeVisiblePaneTabs<
+  T extends { id: string; title: string },
+>(input: {
+  open: readonly T[]
+  shownId: string
+  columns: number
+}): {
+  start: number
+  visible: T[]
+  overflowCount: number
+  overflowLabel: string | null
+} {
+  const { open, shownId, columns } = input
+  if (open.length === 0) {
+    return { start: 0, visible: [], overflowCount: 0, overflowLabel: null }
+  }
+  const start = titleStripStart({ open, shownId, columns })
+  const tail = open.slice(start)
+  const visible: T[] = []
+  let used = 0
+  for (let i = 0; i < tail.length; i += 1) {
+    const tab = tail[i]!
+    const w = titleTabColumns(tab.title)
+    const remainingAfter = tail.length - (i + 1)
+    const badgeReserve =
+      remainingAfter > 0 ? `+${remainingAfter} more`.length + 1 : 0
+    const nextUsed = used + (visible.length > 0 ? 1 : 0) + w
+    if (visible.length > 0 && nextUsed + badgeReserve > columns) {
+      break
+    }
+    used = nextUsed
+    visible.push(tab)
+  }
+  const hiddenCount = open.length - visible.length
+  return {
+    start,
+    visible,
+    overflowCount: hiddenCount,
+    overflowLabel: hiddenCount > 0 ? `+${hiddenCount} more` : null,
+  }
+}
+
 type HotkeyPress = { plugin: string; handle: unknown }
 
 /**

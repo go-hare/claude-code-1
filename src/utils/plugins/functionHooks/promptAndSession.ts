@@ -1651,3 +1651,84 @@ export async function runSessionSend(
   })
   return sessionSendResult(raw)
 }
+
+// ---------------------------------------------------------------------------
+// #9: `session.stop` pinned `source` and `via`
+// ---------------------------------------------------------------------------
+
+export const SESSION_STOP_SOURCES = ['user', 'session', 'system'] as const
+export type SessionStopSource = (typeof SESSION_STOP_SOURCES)[number]
+
+export const SESSION_STOP_VIAS = ['terminal', 'client'] as const
+export type SessionStopVia = (typeof SESSION_STOP_VIAS)[number]
+
+export type SessionStopInput = {
+  isTurnRunning: boolean
+  source?: SessionStopSource
+  via?: SessionStopVia
+}
+
+export const SESSION_STOP_HOP_SITE: FunctionHookHopSite = {
+  restoreArgument: (passed, original) =>
+    restorePinnedKeys(['isTurnRunning', 'source', 'via'], passed, original),
+  checkArgument: (passed, original) => {
+    if (typeof passed.isTurnRunning !== 'boolean') {
+      return 'a non-boolean isTurnRunning'
+    }
+    if (passed.isTurnRunning !== original.isTurnRunning) {
+      return 'a changed isTurnRunning (pinned; next(e) passes it on)'
+    }
+    if (
+      passed.source !== undefined &&
+      !(SESSION_STOP_SOURCES as readonly string[]).includes(
+        String(passed.source),
+      )
+    ) {
+      return `an invalid source (must be one of ${SESSION_STOP_SOURCES.join(', ')})`
+    }
+    if (original.source !== undefined && passed.source !== original.source) {
+      return 'a changed source (pinned; next(e) passes it on)'
+    }
+    if (
+      passed.via !== undefined &&
+      !(SESSION_STOP_VIAS as readonly string[]).includes(String(passed.via))
+    ) {
+      return `an invalid via (must be one of ${SESSION_STOP_VIAS.join(', ')})`
+    }
+    if (original.via !== undefined && passed.via !== original.via) {
+      return 'a changed via (pinned; next(e) passes it on)'
+    }
+    return undefined
+  },
+}
+
+/**
+ * Gold `hYn({ isTurnRunning, source, via })` — dispatches `session.stop` with
+ * pinned `source` (`'user' | 'session' | 'system'`, defaulting to `'user'`) and
+ * `via` (`'terminal' | 'client'`).
+ */
+export async function dispatchSessionStopHook(
+  input: SessionStopInput,
+  options?: { signal?: AbortSignal },
+): Promise<{ isTurnRunning: boolean }> {
+  const payload: Record<string, unknown> = {
+    isTurnRunning: input.isTurnRunning,
+    source: input.source ?? 'user',
+    ...(input.via !== undefined ? { via: input.via } : {}),
+  }
+  if (!hasMatchingFunctionHook('session.stop', payload)) {
+    return { isTurnRunning: input.isTurnRunning }
+  }
+  await runFunctionHookChain(
+    'session.stop',
+    payload,
+    async () => ({ isTurnRunning: input.isTurnRunning }),
+    undefined,
+    undefined,
+    {
+      site: SESSION_STOP_HOP_SITE,
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+    },
+  )
+  return { isTurnRunning: input.isTurnRunning }
+}

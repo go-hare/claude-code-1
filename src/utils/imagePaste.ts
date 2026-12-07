@@ -1142,7 +1142,10 @@ function removeOuterQuotes(text: string): string {
     (text.startsWith('"') && text.endsWith('"')) ||
     (text.startsWith("'") && text.endsWith("'"))
   ) {
-    return text.slice(1, -1)
+    const inner = text.slice(1, -1)
+    // Official 2.1.335 (#33) `O(e)`: unescape POSIX shell-quoted apostrophes
+    // (`'\''` and `'"'"'`) inside single-quoted terminal-dropped paths.
+    return text.startsWith("'") ? inner.replace(/'(?:\\'|"'")'/g, "'") : inner
   }
   return text
 }

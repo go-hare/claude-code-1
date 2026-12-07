@@ -1028,9 +1028,17 @@ const AGENT_SCOPED_VISIBILITY =
 export function formatArtifactPublishVisibilityNote(
   audience?: string,
   folderAudience?: ArtifactFolderAudience,
+  opts?: { isSharedLive?: boolean },
 ): string {
   if (audience === 'agent_scoped') {
     return AGENT_SCOPED_VISIBILITY
+  }
+  // Official 2.1.337 (#313): never call an already shared_live artifact private.
+  if (
+    audience === 'shared_live' ||
+    (opts?.isSharedLive === true && (!audience || audience === 'owner'))
+  ) {
+    return `This artifact is already shared (other people with access can open the link, so do not call it private). ${CANNOT_CHANGE_SHARING} ${SHARING_CAN_CHANGE}`
   }
   if (audience === 'owner' && isFolderInheritedAudience(folderAudience)) {
     return `This artifact's owner, the people the owner has given access, and people with access to the folder it's in can open the link. ${CANNOT_CHANGE_SHARING} If the page is meant for someone without access to that folder, tell the user when you present the page that they cannot open it until it is shared with them. ${SHARING_CAN_CHANGE}`
@@ -1081,3 +1089,8 @@ export function formatDbRulesResetRefusal(
       : 'publish with capabilities omitted (the stored declaration stays as it is), or read it back and resend db with its rules'
   return `your capabilities declaration re-sends db without its rules while the artifact stores ${countLabel}${rulesClause} — a sent db block replaces the stored one, rules included, so this publish would have reset them to the defaults (anyone who can open the artifact can read its shared data, and anyone with more than view-only access can write it). To keep them, ${keepClause}; to reset them on purpose, send db: {"rules": []}.\n${summary}`
 }
+
+export {
+  EXTERNAL_ORG_DB_UNREACHABLE_SUFFIX,
+  formatExternalOrgDbSuffix as formatExternalOrgArtifactDbNotice,
+} from 'src/services/artifactAutoReact/artifactDb.js'

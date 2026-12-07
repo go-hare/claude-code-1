@@ -2,7 +2,13 @@ import React, { useCallback, useEffect, useState } from 'react';
 import type { CommandResultDisplay } from '../commands.js';
 // eslint-disable-next-line custom-rules/prefer-use-keybindings -- raw input for "any key" dismiss on error
 import { Box, Dialog, LoadingState, Text, useInput } from '@anthropic/ink';
-import { getDesktopInstallStatus, openCurrentSessionInDesktop } from '../utils/desktopDeepLink.js';
+import {
+  getDesktopIgnoredLaunchFlags,
+  getDesktopInstallStatus,
+  MIN_DESKTOP_VERSION,
+  openCurrentSessionInDesktop,
+} from '../utils/desktopDeepLink.js';
+import { isSessionPersistenceDisabled } from '../bootstrap/state.js';
 import { openBrowser } from '../utils/browser.js';
 import { ConfigurableShortcutHint } from './ConfigurableShortcutHint.js';
 import { Select } from './CustomSelect/index.js';
@@ -92,14 +98,19 @@ export function formatDesktopSignInError(
   const feature = ctx.feature ?? '--desktop';
   const env = ctx.env ?? process.env;
   const provider = ctx.provider ?? getAPIProvider();
+  const isGatewayEnv =
+    provider === 'gateway' ||
+    Boolean(
+      env.CLAUDE_CODE_USE_GATEWAY && env.CLAUDE_CODE_USE_GATEWAY !== '0' && env.CLAUDE_CODE_USE_GATEWAY !== 'false',
+    );
+  if (provider === 'gateway' || isGatewayEnv) {
+    const forceMethod = ctx.forceLoginMethod ?? resolveEffectiveForceLoginMethod();
+    const base = `${prefix} This session uses a ${PROVIDER_DISPLAY_NAMES.gateway}, which does not support ${feature}.`;
+    return forceMethod === undefined || forceMethod === 'claudeai'
+      ? `${base} Run \`claude auth login\` to sign in with a Claude account, which replaces your Cloud gateway sign-in.`
+      : base;
+  }
   if (provider !== 'firstParty') {
-    if (provider === 'gateway') {
-      const forceMethod = ctx.forceLoginMethod ?? resolveEffectiveForceLoginMethod();
-      const base = `${prefix} This session uses a ${PROVIDER_DISPLAY_NAMES.gateway}, which does not support ${feature}.`;
-      return forceMethod === undefined || forceMethod === 'claudeai'
-        ? `${base} Run \`claude auth login\` to sign in with a Claude account, which replaces your Cloud gateway sign-in.`
-        : base;
-    }
     const envVar = PROVIDER_ENV_VARS[provider];
     const display = PROVIDER_DISPLAY_NAMES[provider];
     return envVar
@@ -168,13 +179,31 @@ export function getDownloadUrl(platform: NodeJS.Platform = process.platform, arc
   }
 }
 
+/**
+ * Official 2.1.337 (#350) `chunk-9a72ga7h.js`: exact refusal copy when
+ * transcript saving is disabled (`--no-session-persistence`) and handoff
+ * message builder appending any ignored launch flags.
+ */
+export const DESKTOP_TRANSCRIPT_SAVING_OFF_ERROR =
+  'Transcript saving is off, so this session stays here. Run /export to keep a copy.';
+
+export function formatDesktopHandoffFinalMessage(
+  baseMessage: string,
+  ignoredFlags: readonly string[] = getDesktopIgnoredLaunchFlags(),
+): string {
+  const suffix =
+    ignoredFlags.length > 0 ? `\nClaude Desktop won't use these launch flags: ${ignoredFlags.join(', ')}` : '';
+  return `\n${baseMessage}${suffix}`;
+}
+
 type DesktopHandoffState = 'checking' | 'prompt-download' | 'flushing' | 'opening' | 'success' | 'error';
 
 type Props = {
   onDone: (result?: string, options?: { display?: CommandResultDisplay }) => void;
+  hasConversationMessages?: boolean;
 };
 
-export function DesktopHandoff({ onDone }: Props): React.ReactNode {
+export function DesktopHandoff({ onDone, hasConversationMessages = true }: Props): React.ReactNode {
   const [state, setState] = useState<DesktopHandoffState>('checking');
   const [error, setError] = useState<string | null>(null);
   const [downloadMessage, setDownloadMessage] = useState<string>('');
@@ -233,8 +262,18 @@ export function DesktopHandoff({ onDone }: Props): React.ReactNode {
       }
 
       if (installStatus.status === 'version-too-old') {
-        setDownloadMessage(`Claude Desktop needs an update (found v${installStatus.version}, need v1.1.2396+).`);
+        setDownloadMessage(
+          `Claude Desktop needs an update (found v${installStatus.version}, need v${MIN_DESKTOP_VERSION}+).`,
+        );
         setState('prompt-download');
+        return;
+      }
+
+      // Official 2.1.337 (#350): refuse handoff without exiting when transcript
+      // saving is off and there is conversation state that would be lost.
+      if (isSessionPersistenceDisabled() && hasConversationMessages) {
+        setError(DESKTOP_TRANSCRIPT_SAVING_OFF_ERROR);
+        setState('error');
         return;
       }
 
@@ -267,9 +306,16 @@ export function DesktopHandoff({ onDone }: Props): React.ReactNode {
 
       setTimeout(
         async (doneCallback: Props['onDone']) => {
-          doneCallback('Session transferred to Claude Desktop', { display: 'system' });
+          const ignoredFlags = getDesktopIgnoredLaunchFlags();
+          const finalNotice = formatDesktopHandoffFinalMessage('Opening this session in Claude Desktop', ignoredFlags);
+          doneCallback(
+            ignoredFlags.length > 0
+              ? `Session transferred to Claude Desktop\nClaude Desktop won't use these launch flags: ${ignoredFlags.join(', ')}`
+              : 'Session transferred to Claude Desktop',
+            { display: 'system' },
+          );
           if (isBgSession()) requestBgDetach({ broadcast: true });
-          await gracefulShutdown(0, 'other');
+          await gracefulShutdown(0, 'other', { finalMessage: finalNotice });
         },
         500,
         onDone,

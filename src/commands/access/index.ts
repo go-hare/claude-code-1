@@ -2,7 +2,7 @@ import { getIsRemoteMode } from '../../bootstrap/state.js'
 import type { Command } from '../../commands.js'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 
-export const ACCESS_COMMAND_FLAG = 'tengu_gentle_sky'
+export const ACCESS_COMMAND_FLAG = 'tengu_rustling_rainbow'
 
 /**
  * Official 2.1.331 `Auo` — `/access` slash command to view verification

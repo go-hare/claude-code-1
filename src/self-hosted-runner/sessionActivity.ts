@@ -238,6 +238,10 @@ type ActivityHandlers = {
   startupTimeoutMs?: number
   /** densable `q.noteTurnStart()` hook for turn_began_before_init on tee */
   onNoteTurnStart?: () => void
+  /** Official 2.1.337 (#390): child reported ready_idle or started work pre-init */
+  onReadyIdle?: (ready: boolean, isResumed?: boolean) => void
+  /** Official 2.1.337 (#390): worker epoch (>1 means resumed session) */
+  workerEpoch?: number
 }
 
 function logSession(handlers: ActivityHandlers, msg: string): void {
@@ -441,6 +445,19 @@ export function handleActivityLine(
   const emit = handlers.onSessionActivity
   const debug = handlers.onDebug
 
+  // Official 2.1.337 (#390): clear ready_idle when child starts work or writes a message before init
+  if (
+    !state.sawInit &&
+    (msg.type === 'user' ||
+      msg.type === 'assistant' ||
+      (msg.type === 'system' &&
+        (msg.subtype === 'turn_starting' ||
+          msg.subtype === 'task_started' ||
+          (msg.subtype === 'session_state_changed' && msg.state !== 'idle'))))
+  ) {
+    handlers.onReadyIdle?.(false)
+  }
+
   if (msg.type === 'control_response') {
     const resp = msg.response as { request_id?: unknown } | undefined
     const rid = resp?.request_id
@@ -538,7 +555,17 @@ export function handleActivityLine(
     emit?.('activity')
     return
   }
+  if (msg.type === 'system' && msg.subtype === 'ready_idle') {
+    if (
+      process.env.CLAUDE_CODE_DISABLE_BOOT_IDLE_REPORT !== '1' &&
+      process.env.CLAUDE_CODE_DISABLE_BOOT_IDLE_REPORT !== 'true'
+    ) {
+      handlers.onReadyIdle?.(true, (handlers.workerEpoch ?? 1) > 1)
+    }
+    return
+  }
   if (msg.type === 'system' && msg.subtype === 'turn_began_before_init') {
+    handlers.onReadyIdle?.(false)
     handleTurnBeganBeforeInit('tee', state, handlers)
     return
   }

@@ -126,6 +126,7 @@ export interface BgManagerInstance {
   dispatch(req: DispatchRequest): void
   leaseCount(): number
   liveHandleCount(): number
+  snapshotConsumerCount(): number
   killAll(reap?: boolean, sig?: string): number
   close(opts?: BgManagerCloseOpts): Promise<void>
 }
@@ -1385,6 +1386,14 @@ export async function startBgManager(opts?: {
       }
       return count
     },
+    /** Official 2.1.336 (#166): count active non-settled sessions/leases (blocks macOS launchd auto-upgrade). */
+    snapshotConsumerCount: () => {
+      let count = controlSocket.leaseCount()
+      for (const w of handles.values()) {
+        if (!w.record.outcome) count++
+      }
+      return count
+    },
     killAll,
     // densable:
     //   close:async(V)=>{let G=V?.displaced??!1;...;w.close({skipUnlink:G||V?.skipPathCleanup});
@@ -2149,16 +2158,34 @@ async function handleAttachOp(
         socket.write(`${CLEAR_SCREEN}${ERASE_LINE}\n  \x1B[2m${msg}\x1B[0m\n`)
       }
 
-      // Periodic repaint attempts
+      // Periodic repaint attempts + Official 2.1.337 (#318) attach stall watchdog
+      const stallTickMs = 1000
+      const stallWatchdog: AttachStallWatchdogState = {
+        stallCount: 0,
+        lastTickAt: Date.now(),
+        wasBootingOrSpawnPending: worker.isBooting || worker.isSpawnPending,
+      }
       stallTimer = setInterval(() => {
-        stallCount++
+        const { shouldRespawn } = stepAttachStallWatchdog(stallWatchdog, {
+          nowMs: Date.now(),
+          tickMs: stallTickMs,
+          threshold: 0,
+          isBooting: worker.isBooting,
+          isSpawnPending: worker.isSpawnPending,
+          isKilling: worker.isKilling,
+          isRetiring: worker.isRetiring,
+          heldOnSignIn: worker.heldOnSignIn,
+          isExecMode: worker.dispatch.launch.mode === 'exec',
+        })
+        stallCount = stallWatchdog.stallCount
+        void shouldRespawn
         const attacher = worker.attachers.get(attachId)
         cancelRepaint()
         cancelRepaint = worker.resizeForRepaint(
           attacher?.cols ?? cols,
           attacher?.rows ?? rows,
         )
-      }, 1000)
+      }, stallTickMs)
       stallTimer.unref()
     }
   }, 500)
@@ -2551,6 +2578,56 @@ const MAX_REQUEST_SIZE = 1_048_576
  * densable BF_ / yNo failure shape — `alive:true` when short is already
  * running (short-alive / EALIVE). Left-arrow queues only when `!alive`.
  */
+export type AttachStallWatchdogState = {
+  stallCount: number
+  lastTickAt: number
+  wasBootingOrSpawnPending: boolean
+}
+
+export type AttachStallTickInput = {
+  nowMs: number
+  tickMs: number
+  threshold: number
+  isBooting: boolean
+  isSpawnPending: boolean
+  isKilling: boolean
+  isRetiring: boolean
+  heldOnSignIn: boolean
+  isExecMode: boolean
+}
+
+/**
+ * Official 2.1.337 (#318) `chunk-z0kf9brn.js@31300`:
+ * - Reset stall count on clock jump (`elapsed > tickMs * 3`).
+ * - Track `wasBootingOrSpawnPending` (`we`) so slow-starting workers keep
+ *   `stallCount === 0` while booting/spawning AND on the grace tick right after.
+ * - Never trigger stall respawn when `heldOnSignIn`, killing, retiring, or exec mode.
+ */
+export function stepAttachStallWatchdog(
+  state: AttachStallWatchdogState,
+  input: AttachStallTickInput,
+): { shouldRespawn: boolean } {
+  const elapsed = input.nowMs - state.lastTickAt
+  state.lastTickAt = input.nowMs
+  if (elapsed > input.tickMs * 3) {
+    state.stallCount = 0
+  }
+  const bootingNow = input.isBooting || input.isSpawnPending
+  state.stallCount =
+    bootingNow || state.wasBootingOrSpawnPending ? 0 : state.stallCount + 1
+  state.wasBootingOrSpawnPending = bootingNow
+
+  const shouldRespawn =
+    input.threshold > 0 &&
+    state.stallCount >= input.threshold &&
+    !input.isKilling &&
+    !input.isRetiring &&
+    !input.heldOnSignIn &&
+    !input.isExecMode
+
+  return { shouldRespawn }
+}
+
 export type SubmitDispatchError = Error & {
   alive?: boolean
   reason?: string

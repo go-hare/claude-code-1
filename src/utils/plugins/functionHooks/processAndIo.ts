@@ -2,11 +2,13 @@
  * Function hooks submodule: processAndIo
  * Extracted from src/utils/plugins/functionHooksModules.ts.
  */
-import { spawn as childProcessSpawn } from 'child_process'
+import { spawn as childProcessSpawn, type ChildProcess } from 'child_process'
+import { randomUUID } from 'crypto'
 import { realpath } from 'fs/promises'
 import http from 'node:http'
 import https from 'node:https'
 import { isIP } from 'node:net'
+import { registerCleanup } from '../../cleanupRegistry.js'
 import { logForDebugging } from '../../debug.js'
 import {
   createSsrfGuardedLookup,
@@ -1993,4 +1995,555 @@ export async function runFsAncestors(
     }
   }
   return found
+}
+
+// ---------------------------------------------------------------------------
+// #133: Held long-lived child processes — `$.process.{open,send,end,read,signal,close}`
+// ---------------------------------------------------------------------------
+
+/** Gold `$Me` — per-send byte limit (4 MiB). */
+export const PROCESS_SEND_MAX_BYTES = 4 * 1024 * 1024
+
+/** Gold `Te` — queued send backpressure caps (256 calls / 16 MiB). */
+export const PROCESS_QUEUE_MAX_CALLS = 256
+export const PROCESS_QUEUE_MAX_BYTES = 4 * PROCESS_SEND_MAX_BYTES
+
+/** Gold `Se` — 10 allowed signals for `$.process.signal`. */
+export const PROCESS_ALLOWED_SIGNALS = [
+  'SIGTERM',
+  'SIGKILL',
+  'SIGINT',
+  'SIGHUP',
+  'SIGQUIT',
+  'SIGUSR1',
+  'SIGUSR2',
+  'SIGSTOP',
+  'SIGCONT',
+  'SIGWINCH',
+] as const
+
+export type ProcessAllowedSignal = (typeof PROCESS_ALLOWED_SIGNALS)[number]
+
+/** Gold `Token<'process', 'child'>`. */
+export type ProcessChildToken = string & {
+  readonly __token: readonly ['process', 'child']
+}
+
+export type ChildSubject = {
+  readonly argv: readonly string[]
+  readonly cwd: string
+  readonly sandbox?: true
+  readonly pid?: number
+}
+
+export type ChildPiece =
+  | { stream: 'stdout' | 'stderr'; text: string }
+  | { stream: 'stdout' | 'stderr'; base64: string }
+  | { exit: { code: number | null; signal: NodeJS.Signals | null } }
+
+type HeldChildQueueEntry =
+  | { kind: 'chunk'; stream: 'stdout' | 'stderr'; bytes: Buffer }
+  | { kind: 'exit'; code: number | null; signal: NodeJS.Signals | null }
+  | { kind: 'error'; error: Error }
+
+type HeldChildRecord = {
+  token: ProcessChildToken
+  environmentId: string
+  plugin: string
+  subject: ChildSubject
+  child: ChildProcess
+  isSandboxed: boolean
+  isDetachedGroup: boolean
+  closed: boolean
+  stdinEnded: boolean
+  exited: boolean
+  exitDelivered: boolean
+  exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null
+  readQueue: HeldChildQueueEntry[]
+  readWaiters: Array<() => void>
+  queuedSendCalls: number
+  queuedSendBytes: number
+  sendChain: Promise<void>
+}
+
+const heldChildren = new Map<string, HeldChildRecord>()
+let heldChildCleanupRegistered = false
+
+function ensureHeldChildCleanupRegistered(): void {
+  if (heldChildCleanupRegistered) return
+  heldChildCleanupRegistered = true
+  registerCleanup(async () => {
+    await closeAllHeldProcesses('exit')
+  })
+}
+
+export function validateProcessOpenRequest(req: unknown): string | undefined {
+  if (!isEventRecord(req)) {
+    return 'takes { argv, cwd?, env?, sandbox? }'
+  }
+  if (req.input !== undefined) {
+    return 'takes no input: $.process.send does'
+  }
+  return validateProcessSpawnRequest(req)
+}
+
+export function validateProcessSendArgs(args: unknown): string | undefined {
+  if (!isEventRecord(args)) {
+    return 'takes { token, text } or { token, base64 }'
+  }
+  if (typeof args.token !== 'string' || args.token === '') {
+    return 'takes { token, text } or { token, base64 }'
+  }
+  const hasBase64 = args.base64 !== undefined
+  const hasText = args.text !== undefined
+  if (hasBase64) {
+    if (typeof args.base64 !== 'string') {
+      return 'takes { token, text } or { token, base64 }'
+    }
+    const buf = Buffer.from(args.base64, 'base64')
+    if (buf.byteLength > PROCESS_SEND_MAX_BYTES) {
+      return `takes up to ${PROCESS_SEND_MAX_BYTES} bytes`
+    }
+    if (buf.toString('base64') !== args.base64) {
+      return 'takes bytes as { base64 }'
+    }
+    return undefined
+  }
+  if (!hasText || typeof args.text !== 'string') {
+    return 'takes { token, text } or { token, base64 }'
+  }
+  if (Buffer.byteLength(args.text, 'utf8') > PROCESS_SEND_MAX_BYTES) {
+    return `takes up to ${PROCESS_SEND_MAX_BYTES} bytes`
+  }
+  return undefined
+}
+
+export function validateProcessReadArgs(args: unknown): string | undefined {
+  if (!isEventRecord(args) || typeof args.token !== 'string' || !args.token) {
+    return 'takes { token, as? }'
+  }
+  const as = args.as ?? 'text'
+  if (as !== 'text' && as !== 'bytes') {
+    return "as is 'text' or 'bytes'"
+  }
+  return undefined
+}
+
+export function validateProcessSignalArgs(args: unknown): string | undefined {
+  if (!isEventRecord(args) || typeof args.token !== 'string' || !args.token) {
+    return 'takes { token, signal, to? }'
+  }
+  if (
+    typeof args.signal !== 'string' ||
+    !(PROCESS_ALLOWED_SIGNALS as readonly string[]).includes(args.signal)
+  ) {
+    return `signal is one of ${PROCESS_ALLOWED_SIGNALS.join(', ')}`
+  }
+  const to = args.to ?? 'child'
+  if (to !== 'child' && to !== 'group') {
+    return "to is 'child' or 'group'"
+  }
+  return undefined
+}
+
+function resolveHeldChild(
+  token: unknown,
+  environmentId: string,
+  op: string,
+): HeldChildRecord {
+  if (typeof token !== 'string' || token === '') {
+    throw new Error(`${environmentId}: $.${op}: invalid process token`)
+  }
+  const rec = heldChildren.get(token)
+  if (!rec || rec.closed || rec.environmentId !== environmentId) {
+    throw new Error(`${environmentId}: $.${op}: unknown or closed child token`)
+  }
+  return rec
+}
+
+function wakeHeldReaders(rec: HeldChildRecord): void {
+  while (rec.readWaiters.length > 0) {
+    const fn = rec.readWaiters.shift()
+    fn?.()
+  }
+}
+
+export async function openHeldProcess(
+  req: {
+    argv: string[]
+    cwd?: string
+    env?: Record<string, string>
+    sandbox?: boolean
+    terminal?: boolean
+  },
+  plugin: string,
+  environmentId: string = plugin,
+  opts: { cwd?: string } = {},
+): Promise<{ token: ProcessChildToken; pid?: number; subject: ChildSubject }> {
+  ensureHeldChildCleanupRegistered()
+  const problem = validateProcessOpenRequest(req)
+  if (problem !== undefined) {
+    throw new Error(`${plugin}: $.process.open: ${problem}`)
+  }
+  const [command = '', ...args] = req.argv
+  const baseCwd = opts.cwd ?? (await resolvePluginFsBaseCwd())
+  const resolvedCwd =
+    req.cwd === undefined ? baseCwd : resolve(baseCwd, req.cwd)
+  const spawnEnv: NodeJS.ProcessEnv = buildHostScopedProcessEnv()
+  if (req.env) {
+    for (const [k, v] of Object.entries(req.env)) {
+      if (isPluginBlockedProcessEnvVar(k, v)) {
+        throw new Error(
+          `${plugin}: $.process.open: refused: env var ${k} is blocked by host rule`,
+        )
+      }
+      spawnEnv[k] = v
+    }
+  }
+  let spawnBin = command
+  let spawnArgs = args
+  let spawnEnvFinal: NodeJS.ProcessEnv = spawnEnv
+  const isSandboxed = req.sandbox === true
+  if (isSandboxed) {
+    const wrapped = await buildSandboxedPluginCommand(
+      req.argv,
+      req.env ?? {},
+      true,
+    )
+    spawnBin = wrapped.shell
+    spawnArgs = wrapped.args
+    if (wrapped.isolatedKeys.length > 0) {
+      const nextEnv: NodeJS.ProcessEnv = { ...spawnEnv }
+      for (const k of wrapped.isolatedKeys) delete nextEnv[k]
+      Object.assign(nextEnv, wrapped.carrierEnv)
+      spawnEnvFinal = nextEnv
+    }
+  } else {
+    const isolated = isolatePluginChildEnv(
+      spawnBin,
+      spawnArgs,
+      spawnEnv,
+      req.env ? new Set(Object.keys(req.env)) : undefined,
+    )
+    spawnBin = isolated.bin
+    spawnArgs = isolated.args
+    spawnEnvFinal = isolated.env
+  }
+  const isDetachedGroup = process.platform !== 'win32'
+  const child = childProcessSpawn(spawnBin, spawnArgs, {
+    cwd: resolvedCwd,
+    env: spawnEnvFinal,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: isDetachedGroup,
+  })
+  const token = `hch_${randomUUID().replace(/-/g, '')}` as ProcessChildToken
+  const pid = isSandboxed ? undefined : child.pid
+  const subject: ChildSubject = Object.freeze({
+    argv: Object.freeze([...req.argv]),
+    cwd: resolvedCwd,
+    ...(isSandboxed ? { sandbox: true as const } : {}),
+    ...(pid !== undefined ? { pid } : {}),
+  })
+  const rec: HeldChildRecord = {
+    token,
+    environmentId,
+    plugin,
+    subject,
+    child,
+    isSandboxed,
+    isDetachedGroup,
+    closed: false,
+    stdinEnded: false,
+    exited: false,
+    exitDelivered: false,
+    exitInfo: null,
+    readQueue: [],
+    readWaiters: [],
+    queuedSendCalls: 0,
+    queuedSendBytes: 0,
+    sendChain: Promise.resolve(),
+  }
+  heldChildren.set(token, rec)
+
+  child.stdin?.on('error', () => {
+    // Ignore EPIPE when child exits while writing
+  })
+  child.stdout?.on('data', (chunk: Buffer | string) => {
+    const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+    rec.readQueue.push({ kind: 'chunk', stream: 'stdout', bytes })
+    wakeHeldReaders(rec)
+  })
+  child.stderr?.on('data', (chunk: Buffer | string) => {
+    const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+    rec.readQueue.push({ kind: 'chunk', stream: 'stderr', bytes })
+    wakeHeldReaders(rec)
+  })
+  child.once('error', err => {
+    rec.readQueue.push({ kind: 'error', error: err })
+    wakeHeldReaders(rec)
+  })
+  child.once('close', (code, signal) => {
+    rec.exited = true
+    rec.exitInfo = { code: code ?? null, signal: signal ?? null }
+    rec.readQueue.push({
+      kind: 'exit',
+      code: code ?? null,
+      signal: signal ?? null,
+    })
+    wakeHeldReaders(rec)
+  })
+
+  return {
+    token,
+    ...(pid !== undefined ? { pid } : {}),
+    subject,
+  }
+}
+
+export async function sendHeldProcess(
+  args: { token: string; text?: string; base64?: string },
+  environmentId: string,
+): Promise<void> {
+  const problem = validateProcessSendArgs(args)
+  if (problem !== undefined) {
+    throw new Error(`${environmentId}: $.process.send: ${problem}`)
+  }
+  const rec = resolveHeldChild(args.token, environmentId, 'process.send')
+  if (rec.stdinEnded) {
+    throw new Error(`${environmentId}: $.process.send: stdin is already closed`)
+  }
+  const payload =
+    args.base64 !== undefined
+      ? Buffer.from(args.base64, 'base64')
+      : Buffer.from(args.text ?? '', 'utf8')
+  const byteLen = payload.byteLength
+  if (
+    rec.queuedSendCalls + 1 > PROCESS_QUEUE_MAX_CALLS ||
+    rec.queuedSendBytes + byteLen > PROCESS_QUEUE_MAX_BYTES
+  ) {
+    throw new Error(
+      `${environmentId}: $.process.send: send queue limit exceeded (${PROCESS_QUEUE_MAX_CALLS} calls / ${PROCESS_QUEUE_MAX_BYTES} bytes)`,
+    )
+  }
+  rec.queuedSendCalls += 1
+  rec.queuedSendBytes += byteLen
+
+  const opPromise = rec.sendChain.then(
+    () =>
+      new Promise<void>((resolveWrite, rejectWrite) => {
+        if (rec.closed || rec.stdinEnded || !rec.child.stdin) {
+          rejectWrite(
+            new Error(`${environmentId}: $.process.send: stdin is not open`),
+          )
+          return
+        }
+        try {
+          rec.child.stdin.write(payload, err => {
+            if (err) rejectWrite(err)
+            else resolveWrite()
+          })
+        } catch (err) {
+          rejectWrite(err instanceof Error ? err : new Error(String(err)))
+        }
+      }),
+  )
+  rec.sendChain = opPromise.catch(() => {})
+  try {
+    await opPromise
+  } finally {
+    rec.queuedSendCalls = Math.max(0, rec.queuedSendCalls - 1)
+    rec.queuedSendBytes = Math.max(0, rec.queuedSendBytes - byteLen)
+  }
+}
+
+export async function endHeldProcess(
+  args: { token: string },
+  environmentId: string,
+): Promise<void> {
+  const rec = resolveHeldChild(args.token, environmentId, 'process.end')
+  await rec.sendChain.catch(() => {})
+  if (!rec.stdinEnded) {
+    rec.stdinEnded = true
+    rec.child.stdin?.end()
+  }
+}
+
+export async function readHeldProcess(
+  args: { token: string; as?: 'text' | 'bytes' },
+  environmentId: string,
+): Promise<ChildPiece> {
+  const problem = validateProcessReadArgs(args)
+  if (problem !== undefined) {
+    throw new Error(`${environmentId}: $.process.read: ${problem}`)
+  }
+  const rec = resolveHeldChild(args.token, environmentId, 'process.read')
+  const as = args.as ?? 'text'
+
+  while (true) {
+    const next = rec.readQueue.shift()
+    if (next !== undefined) {
+      if (next.kind === 'error') {
+        throw next.error
+      }
+      if (next.kind === 'exit') {
+        rec.exitDelivered = true
+        return { exit: { code: next.code, signal: next.signal } }
+      }
+      if (as === 'bytes') {
+        return {
+          stream: next.stream,
+          base64: next.bytes.toString('base64'),
+        }
+      }
+      return {
+        stream: next.stream,
+        text: next.bytes.toString('utf8'),
+      }
+    }
+    if (rec.exitDelivered && rec.exitInfo !== null) {
+      return { exit: rec.exitInfo }
+    }
+    if (rec.closed) {
+      return {
+        exit: rec.exitInfo ?? { code: null, signal: 'SIGTERM' },
+      }
+    }
+    await new Promise<void>(resolveWait => {
+      rec.readWaiters.push(resolveWait)
+    })
+  }
+}
+
+export async function signalHeldProcess(
+  args: { token: string; signal: ProcessAllowedSignal; to?: 'child' | 'group' },
+  environmentId: string,
+): Promise<void> {
+  const problem = validateProcessSignalArgs(args)
+  if (problem !== undefined) {
+    throw new Error(`${environmentId}: $.process.signal: ${problem}`)
+  }
+  const rec = resolveHeldChild(args.token, environmentId, 'process.signal')
+  const to = args.to ?? 'child'
+  const isWindows = process.platform === 'win32'
+  if (
+    (isWindows || rec.isSandboxed) &&
+    args.signal !== 'SIGTERM' &&
+    args.signal !== 'SIGKILL'
+  ) {
+    throw new Error(
+      `${environmentId}: $.process.signal: takes SIGTERM or SIGKILL alone here`,
+    )
+  }
+  if (isWindows && to === 'group') {
+    throw new Error(
+      `${environmentId}: $.process.signal: leads no group on Windows`,
+    )
+  }
+  const pid = rec.child.pid
+  if (pid === undefined) return
+  try {
+    if (to === 'group' && rec.isDetachedGroup) {
+      process.kill(-pid, args.signal)
+    } else {
+      process.kill(pid, args.signal)
+    }
+  } catch (err) {
+    const code =
+      err && typeof err === 'object' && 'code' in err
+        ? (err as { code?: unknown }).code
+        : undefined
+    if (code !== 'ESRCH') {
+      throw err
+    }
+  }
+}
+
+async function teardownHeldChild(
+  rec: HeldChildRecord,
+  reason: 'close' | 'unload' | 'exit' = 'close',
+): Promise<void> {
+  if (rec.closed) return
+  rec.closed = true
+  heldChildren.delete(rec.token)
+  try {
+    rec.child.stdin?.destroy()
+  } catch {
+    // ignore
+  }
+  if (!rec.exited && rec.child.pid !== undefined) {
+    try {
+      if (rec.isDetachedGroup && process.platform !== 'win32') {
+        process.kill(-rec.child.pid, 'SIGTERM')
+      } else {
+        rec.child.kill('SIGTERM')
+      }
+    } catch {
+      // already gone
+    }
+    const graceMs = reason === 'exit' ? 100 : 300
+    const exitedEarly = await Promise.race([
+      new Promise<boolean>(resolveExit => {
+        if (rec.exited) {
+          resolveExit(true)
+          return
+        }
+        rec.child.once('close', () => resolveExit(true))
+      }),
+      new Promise<boolean>(resolveTimeout => {
+        const timer = setTimeout(() => resolveTimeout(false), graceMs)
+        timer.unref?.()
+      }),
+    ])
+    if (!exitedEarly && rec.child.pid !== undefined) {
+      try {
+        if (rec.isDetachedGroup && process.platform !== 'win32') {
+          process.kill(-rec.child.pid, 'SIGKILL')
+        } else {
+          rec.child.kill('SIGKILL')
+        }
+      } catch {
+        // already gone
+      }
+    }
+  }
+  wakeHeldReaders(rec)
+}
+
+export async function closeHeldProcess(
+  args: { token: string },
+  environmentId: string,
+): Promise<void> {
+  if (typeof args.token !== 'string' || args.token === '') {
+    throw new Error(`${environmentId}: $.process.close: invalid process token`)
+  }
+  const rec = heldChildren.get(args.token)
+  if (!rec || rec.environmentId !== environmentId) {
+    return
+  }
+  await teardownHeldChild(rec, 'close')
+}
+
+export async function closeHeldProcessesForEnvironment(
+  environmentId: string,
+): Promise<void> {
+  const targets = [...heldChildren.values()].filter(
+    rec => rec.environmentId === environmentId,
+  )
+  await Promise.all(targets.map(rec => teardownHeldChild(rec, 'unload')))
+}
+
+export async function closeAllHeldProcesses(
+  reason: 'unload' | 'exit' = 'unload',
+): Promise<void> {
+  const targets = [...heldChildren.values()]
+  await Promise.all(targets.map(rec => teardownHeldChild(rec, reason)))
+}
+
+export function getActiveHeldProcessCount(environmentId?: string): number {
+  if (environmentId === undefined) return heldChildren.size
+  let count = 0
+  for (const rec of heldChildren.values()) {
+    if (rec.environmentId === environmentId) count += 1
+  }
+  return count
 }

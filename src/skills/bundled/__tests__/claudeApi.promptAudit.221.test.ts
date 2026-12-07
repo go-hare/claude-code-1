@@ -34,13 +34,13 @@ describe('claude-api prompt-audit densable 2.1.221', () => {
     expect(SKILL_PROMPT).toContain(
       'After the per-target changes are applied, audit the in-scope prompt text',
     )
-    // Language Detection non-interactive exception
+    // Language Detection non-interactive exception (2.1.337 adds harness-audit)
     expect(SKILL_PROMPT).toContain(
-      "for the `prompt-audit` subcommand, skip this section's ask steps",
+      "for the `prompt-audit` and `harness-audit` subcommands, skip this section's ask steps",
     )
     // Before You Start exception
     expect(SKILL_PROMPT).toContain(
-      'Exception: the `prompt-audit` subcommand is non-interactive',
+      'Exception: the `prompt-audit` and `harness-audit` subcommands are non-interactive',
     )
   })
 

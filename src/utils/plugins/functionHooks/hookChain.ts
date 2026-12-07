@@ -51,6 +51,11 @@ import {
 } from './constants.js'
 import { stampPluginOnDrawing } from './press.js'
 import {
+  enterSessionStartFrame,
+  exitSessionStartFrame,
+  type SessionStartLiveFrame,
+} from './runtimeWave337.js'
+import {
   activeHookModuleAls,
   activeHookOriginAls,
   activeHookServingAls,
@@ -954,25 +959,36 @@ export async function runFunctionHookChain(
           leaveModule(step.mod.name)
         })
     }
-    const running = Promise.resolve().then(() => {
-      if (hostHandler) {
-        callOptions?.signal?.throwIfAborted()
-        return hostHandler.run(value, next as FunctionHookNext)
-      }
-      const servingStore = activeHookServingAls.getStore()
-      const stepServingStore: HookServingContext = {
-        ...servingStore,
-        budgetTracker: stepBudgetTracker,
-        isDispatching: () => !downstreamSettled,
-      }
-      return activeHookServingAls.run(stepServingStore, () =>
-        activeHookOriginAls.run(stepHookOrigin, () =>
-          activeHookModuleAls.run(step.mod, () =>
-            step.hook.hook(engine, value, next),
+    let sessionStartFrame: SessionStartLiveFrame | undefined
+    const running = Promise.resolve()
+      .then(() => {
+        if (hostHandler) {
+          callOptions?.signal?.throwIfAborted()
+          return hostHandler.run(value, next as FunctionHookNext)
+        }
+        const servingStore = activeHookServingAls.getStore()
+        const stepServingStore: HookServingContext = {
+          ...servingStore,
+          budgetTracker: stepBudgetTracker,
+          isDispatching: () => !downstreamSettled,
+        }
+        if (event === 'session.start' || needle === 'classic.session.start') {
+          sessionStartFrame = enterSessionStartFrame(step.mod.name)
+        }
+        return activeHookServingAls.run(stepServingStore, () =>
+          activeHookOriginAls.run(stepHookOrigin, () =>
+            activeHookModuleAls.run(step.mod, () =>
+              step.hook.hook(engine, value, next),
+            ),
           ),
-        ),
-      )
-    })
+        )
+      })
+      .finally(() => {
+        if (sessionStartFrame !== undefined) {
+          exitSessionStartFrame(sessionStartFrame)
+          sessionStartFrame = undefined
+        }
+      })
     if (!hostHandler) watchHookBudget(running, step.mod.name, event)
     return running
       .then(rawReturned => {

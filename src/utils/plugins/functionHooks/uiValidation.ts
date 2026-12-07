@@ -950,6 +950,15 @@ export const UI_TEXT_DIRS = new Set(['ltr', 'rtl'])
 /** Official 2.1.326 #10: mod Box `overflowX` allowed values. */
 export const UI_BOX_OVERFLOW_X_VALUES = new Set(['visible', 'hidden', 'scroll'])
 
+/** Official 2.1.337 #308: mod Box `overflowY` allowed values (terminal pane scrollable box). */
+export const UI_BOX_OVERFLOW_Y_VALUES = new Set(['scroll'])
+
+export function validateModBoxOverflowY(value: unknown): string | undefined {
+  return typeof value === 'string' && UI_BOX_OVERFLOW_Y_VALUES.has(value)
+    ? undefined
+    : `must be one of ${[...UI_BOX_OVERFLOW_Y_VALUES].join(', ')}`
+}
+
 /** Official 2.1.326 #10: mod Text `wrap` allowed values (including `'clip'`). */
 export const UI_TEXT_WRAP_VALUES = new Set([
   'wrap',
@@ -991,6 +1000,7 @@ export function validateModTextMaxLines(value: unknown): string | undefined {
  * `Text.maxLines` props across a rendered drawing tree.
  */
 export function uiRenderModPropsCheck(tree: unknown): string | undefined {
+  let scrollYCount = 0
   const walk = (node: unknown): string | undefined => {
     if (Array.isArray(node)) {
       for (const child of node) {
@@ -1006,6 +1016,18 @@ export function uiRenderModPropsCheck(tree: unknown): string | undefined {
       const err = validateModBoxOverflowX(drawn.overflowX)
       if (err !== undefined) {
         return `Box prop "overflowX" ${err}`
+      }
+    }
+    if (type === 'Box' && drawn.overflowY !== undefined) {
+      const err = validateModBoxOverflowY(drawn.overflowY)
+      if (err !== undefined) {
+        return `Box prop "overflowY" ${err}`
+      }
+      if (drawn.overflowY === 'scroll') {
+        scrollYCount += 1
+        if (scrollYCount > 1) {
+          return 'Box prop "overflowY" may appear at most once per tree'
+        }
       }
     }
     if (type === 'Text') {

@@ -42,6 +42,288 @@ import {
   worktreesDir,
 } from './pathAndSymlinkSafety.js'
 
+/** Official 2.1.335 (#20) `oo`/`io`/`so`: transient parallel worktree registration race retry. */
+export const WORKTREE_REGISTRATION_RACE_MAX_ATTEMPTS = 4
+export const WORKTREE_REGISTRATION_RACE_BASE_MS = 25
+export const WORKTREE_REGISTRATION_RACE_RE =
+  /^fatal: (?:failed to read '?[^\n]*[\\/]worktrees[\\/][^\\/\n]+[\\/](?:commondir|locked)'?|Invalid path '[^\n]*[\\/]worktrees(?:[\\/][^\\/\n]+)?'): /m
+
+/** Official 2.1.335 `Je(result)` (#20) */
+export function isWorktreeRegistrationRaceError(result: {
+  code: number | null
+  stderr: string
+}): boolean {
+  return result.code !== 0 && WORKTREE_REGISTRATION_RACE_RE.test(result.stderr)
+}
+
+function jitteredBackoffMs(attempt: number, baseMs: number): number {
+  const raw = baseMs * 2 ** Math.max(0, attempt - 1)
+  const jitter = 0.75 + Math.random() * 0.5
+  return Math.max(1, Math.round(raw * jitter))
+}
+
+/**
+ * Official 2.1.335 `ot(fn, shouldRetry)` (#20) — retry git operations up to
+ * 4 attempts with jittered 25ms exponential backoff when a parallel agent is
+ * concurrently creating/removing a sibling worktree registration.
+ */
+export async function retryOnWorktreeRegistrationRace<T>(
+  fn: () => Promise<T>,
+  shouldRetry: (result: T) => boolean,
+  opts?: {
+    maxAttempts?: number
+    baseMs?: number
+    sleepImpl?: (ms: number) => Promise<void>
+  },
+): Promise<T> {
+  const maxAttempts =
+    opts?.maxAttempts ?? WORKTREE_REGISTRATION_RACE_MAX_ATTEMPTS
+  const baseMs = opts?.baseMs ?? WORKTREE_REGISTRATION_RACE_BASE_MS
+  const sleepImpl =
+    opts?.sleepImpl ??
+    ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)))
+  for (let attempt = 1; ; attempt++) {
+    const res = await fn()
+    if (attempt >= maxAttempts || !shouldRetry(res)) {
+      return res
+    }
+    logForDebugging(
+      `[worktree] git met a registration that was changing (try ${attempt})`,
+    )
+    await sleepImpl(jitteredBackoffMs(attempt, baseMs))
+  }
+}
+
+/** Official 2.1.336 (#141): bounded timeout for exit-dialog git inspection (10s). */
+export const WORKTREE_EXIT_GIT_TIMEOUT_MS = 10_000
+
+export type WorktreeExitStatusError = 'timed_out' | 'failed' | null
+
+export type WorktreeExitInspection = {
+  changes: string[]
+  statusError: WorktreeExitStatusError
+  commitCount: number | null
+  nestedWorktrees: number
+  downloadsCount: number | 'unknown'
+}
+
+export async function countNestedWorktreesInside(
+  worktreePath: string,
+): Promise<number> {
+  try {
+    const entries = await readdir(join(worktreePath, '.claude', 'worktrees'))
+    return entries.length
+  } catch (err) {
+    if (isENOENT(err) || getErrnoCode(err) === 'ENOTDIR') return 0
+    return 0
+  }
+}
+
+export async function countConnectorDownloadsInside(
+  worktreePath: string,
+): Promise<number | 'unknown'> {
+  try {
+    const entries = await readdir(join(worktreePath, '.claude', 'downloads'))
+    return entries.length
+  } catch (err) {
+    if (isENOENT(err) || getErrnoCode(err) === 'ENOTDIR') return 0
+    return 'unknown'
+  }
+}
+
+/**
+ * Official 2.1.336 (#141): bounded exit-time git inspection so a slow or stuck
+ * git process never hangs the exit dialog for up to 10 minutes.
+ */
+export async function inspectWorktreeExitState(
+  worktreePath: string,
+  originalHeadCommit?: string,
+  opts?: {
+    timeoutMs?: number
+    execImpl?: typeof execFileNoThrowWithCwd
+  },
+): Promise<WorktreeExitInspection> {
+  const timeoutMs = opts?.timeoutMs ?? WORKTREE_EXIT_GIT_TIMEOUT_MS
+  const execImpl = opts?.execImpl ?? execFileNoThrowWithCwd
+  const env = gitWorktreeEnv()
+
+  const statusPromise = retryOnWorktreeRegistrationRace(
+    () =>
+      execImpl(gitExe(), ['status', '--porcelain', '-uall'], {
+        cwd: worktreePath,
+        timeout: timeoutMs,
+        env,
+      }),
+    isWorktreeRegistrationRaceError,
+  )
+
+  const commitsPromise = originalHeadCommit
+    ? retryOnWorktreeRegistrationRace(
+        () =>
+          execImpl(
+            gitExe(),
+            ['rev-list', '--count', `${originalHeadCommit}..HEAD`],
+            {
+              cwd: worktreePath,
+              timeout: timeoutMs,
+              env,
+            },
+          ),
+        isWorktreeRegistrationRaceError,
+      )
+    : Promise.resolve(null)
+
+  const [gitStatus, revList, nestedWorktrees, downloadsCount] =
+    await Promise.all([
+      statusPromise,
+      commitsPromise,
+      countNestedWorktreesInside(worktreePath),
+      countConnectorDownloadsInside(worktreePath),
+    ])
+
+  let changes: string[] = []
+  let statusError: WorktreeExitStatusError = null
+  if (gitStatus.code === 0) {
+    changes = gitStatus.stdout
+      ? gitStatus.stdout.split('\n').filter(line => line.trim() !== '')
+      : []
+  } else if (
+    gitStatus.timedOut ||
+    /timed out|ETIMEDOUT/i.test(gitStatus.stderr) ||
+    (gitStatus.error !== undefined &&
+      /timed out|ETIMEDOUT/i.test(gitStatus.error))
+  ) {
+    statusError = 'timed_out'
+  } else {
+    statusError = 'failed'
+  }
+
+  let commitCount: number | null = null
+  if (revList && revList.code === 0) {
+    const parsed = Number.parseInt(revList.stdout.trim(), 10)
+    commitCount = Number.isNaN(parsed) ? 0 : parsed
+  }
+
+  return {
+    changes,
+    statusError,
+    commitCount,
+    nestedWorktrees,
+    downloadsCount,
+  }
+}
+
+export type WorktreeExitLiveRecheckResult =
+  | { keep: false }
+  | {
+      keep: true
+      reason: 'new_work' | 'nested_worktrees' | 'downloads'
+      message: string
+      nestedWorktreesNow?: number
+    }
+
+/**
+ * Official 2.1.335 `t8t` + `mYe` + `cYe` (#57): re-check live worktree state
+ * right when Remove is chosen so files, commits, nested worktrees, or
+ * connector downloads created while the exit dialog was open abort removal.
+ */
+export async function recheckWorktreeBeforeRemoval(
+  worktreePath: string,
+  snapshot: {
+    changedFiles: number
+    commits: number | null
+    originalHeadCommit?: string
+    nestedWorktrees?: number
+    downloadsCount?: number | 'unknown'
+    hookBased?: boolean
+  },
+  opts?: {
+    timeoutMs?: number
+    execImpl?: typeof execFileNoThrowWithCwd
+  },
+): Promise<WorktreeExitLiveRecheckResult> {
+  const timeoutMs = opts?.timeoutMs ?? WORKTREE_EXIT_GIT_TIMEOUT_MS
+  const execImpl = opts?.execImpl ?? execFileNoThrowWithCwd
+  const env = gitWorktreeEnv()
+
+  // 1. Check nested worktrees added while dialog was open (`mYe`).
+  const prevNested = snapshot.nestedWorktrees ?? 0
+  const nestedNow = await countNestedWorktreesInside(worktreePath)
+  if (nestedNow > prevNested) {
+    return {
+      keep: true,
+      reason: 'nested_worktrees',
+      nestedWorktreesNow: nestedNow,
+      message: `Worktree kept at ${worktreePath}: it now contains nested worktrees. Check them, then remove the worktree.`,
+    }
+  }
+
+  // 2. Check connector downloads added while dialog was open (`cYe`).
+  if (snapshot.downloadsCount !== 'unknown') {
+    const prevDownloads = snapshot.downloadsCount ?? 0
+    const downloadsNow = await countConnectorDownloadsInside(worktreePath)
+    if (downloadsNow === 'unknown') {
+      return {
+        keep: true,
+        reason: 'downloads',
+        message: `Worktree kept at ${worktreePath}: Claude Code could not check its .claude/downloads folder, which may hold files saved from connectors. Check it, then remove the worktree.`,
+      }
+    }
+    if (downloadsNow > prevDownloads) {
+      return {
+        keep: true,
+        reason: 'downloads',
+        message: `Worktree kept at ${worktreePath}: its .claude/downloads folder now holds files saved from connectors. Move them out, then remove the worktree.`,
+      }
+    }
+  }
+
+  // 3. For git-managed worktrees, re-check commits and uncommitted files (`t8t`).
+  if (!snapshot.hookBased) {
+    if (snapshot.commits === 0 && snapshot.originalHeadCommit) {
+      const revList = await retryOnWorktreeRegistrationRace(
+        () =>
+          execImpl(
+            gitExe(),
+            ['rev-list', '--count', `${snapshot.originalHeadCommit}..HEAD`],
+            { cwd: worktreePath, timeout: timeoutMs, env },
+          ),
+        isWorktreeRegistrationRaceError,
+      )
+      if (
+        revList.code === 0 &&
+        Number.parseInt(revList.stdout.trim(), 10) > 0
+      ) {
+        return {
+          keep: true,
+          reason: 'new_work',
+          message: `Worktree kept at ${worktreePath}: it now holds new work. Check it, then remove the worktree.`,
+        }
+      }
+    }
+    if (snapshot.changedFiles === 0) {
+      const gitStatus = await retryOnWorktreeRegistrationRace(
+        () =>
+          execImpl(gitExe(), ['status', '--porcelain', '-uall'], {
+            cwd: worktreePath,
+            timeout: timeoutMs,
+            env,
+          }),
+        isWorktreeRegistrationRaceError,
+      )
+      if (gitStatus.code === 0 && gitStatus.stdout.trim() !== '') {
+        return {
+          keep: true,
+          reason: 'new_work',
+          message: `Worktree kept at ${worktreePath}: it now holds new work. Check it, then remove the worktree.`,
+        }
+      }
+    }
+  }
+
+  return { keep: false }
+}
+
 /**
  * Official 2.1.207: sparse linked worktrees need extensions.worktreeConfig.
  * Ensure it is true in the main repo before sparse-checkout set.
@@ -583,10 +865,14 @@ export async function deleteWorktreeBranch(
   branch: string,
   opts?: { logSuccess?: boolean; errorLabel?: string },
 ): Promise<boolean> {
-  const { code, stderr } = await execFileNoThrowWithCwd(
-    gitExe(),
-    ['branch', '-D', '--end-of-options', branch],
-    { cwd, env: gitWorktreeEnv() },
+  const { code, stderr } = await retryOnWorktreeRegistrationRace(
+    () =>
+      execFileNoThrowWithCwd(
+        gitExe(),
+        ['branch', '-D', '--end-of-options', branch],
+        { cwd, env: gitWorktreeEnv() },
+      ),
+    isWorktreeRegistrationRaceError,
   )
   if (code !== 0) {
     logForDebugging(
@@ -670,10 +956,14 @@ export async function isWorktreeToplevelElsewhere(
 export async function listPorcelainWorktrees(
   gitRoot: string,
 ): Promise<PorcelainWorktree[]> {
-  const { code, stdout, stderr } = await execFileNoThrowWithCwd(
-    gitExe(),
-    ['worktree', 'list', '--porcelain'],
-    { cwd: gitRoot, timeout: 10_000, env: gitWorktreeEnv() },
+  const { code, stdout, stderr } = await retryOnWorktreeRegistrationRace(
+    () =>
+      execFileNoThrowWithCwd(gitExe(), ['worktree', 'list', '--porcelain'], {
+        cwd: gitRoot,
+        timeout: 10_000,
+        env: gitWorktreeEnv(),
+      }),
+    isWorktreeRegistrationRaceError,
   )
   if (code !== 0) {
     throw new Error(

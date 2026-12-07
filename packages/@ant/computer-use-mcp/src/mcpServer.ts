@@ -223,6 +223,8 @@ export function bindSessionContext(
       checkCuLock: undefined,
       acquireCuLock: undefined,
       isAborted: ctx.isAborted,
+      hostHasOwnBrowser: ctx.getHostHasOwnBrowser?.(),
+      holdRemoteDesktops: ctx.getHoldRemoteDesktops?.(),
     }
 
     logger.debug(

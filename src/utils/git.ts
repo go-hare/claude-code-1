@@ -450,7 +450,11 @@ export const gitExe = memoize((): string => {
  * external diff drivers). Shared by `/diff`, RC/issue preserve patch,
  * web file-edit single-file diff, and ultrareview size probes.
  */
-export const RAW_GIT_DIFF_FLAGS = ['--no-ext-diff', '--no-textconv'] as const
+export const RAW_GIT_DIFF_FLAGS = [
+  '--no-ext-diff',
+  '--no-textconv',
+  '--no-color',
+] as const
 
 type SessionMemoized<Args extends unknown[], Result> = ((
   ...args: Args
@@ -699,6 +703,19 @@ export const getRemoteUrl = async (): Promise<string | null> => {
  * - ssh://git@github.com/owner/repo -> github.com/owner/repo
  * - http://local_proxy@127.0.0.1:16583/git/owner/repo -> github.com/owner/repo
  */
+/**
+ * Official 2.1.335 (#81) `hpe`: canonicalize Bitbucket Cloud SSH alias hosts
+ * (`ssh.bitbucket.org`, `altssh.bitbucket.org`) to `bitbucket.org`.
+ */
+export function canonicalizeGitRemoteHost(host: string): string {
+  const lower = host.toLowerCase()
+  const bare = lower.replace(/:\d+$/, '')
+  if (bare === 'ssh.bitbucket.org' || bare === 'altssh.bitbucket.org') {
+    return 'bitbucket.org'
+  }
+  return host
+}
+
 export function normalizeGitRemoteUrl(url: string): string | null {
   const trimmed = url.trim()
   if (!trimmed) return null
@@ -706,7 +723,8 @@ export function normalizeGitRemoteUrl(url: string): string | null {
   // Handle SSH format: git@host:owner/repo.git
   const sshMatch = trimmed.match(/^git@([^:]+):(.+?)(?:\.git)?$/)
   if (sshMatch && sshMatch[1] && sshMatch[2]) {
-    return `${sshMatch[1]}/${sshMatch[2]}`.toLowerCase()
+    const host = canonicalizeGitRemoteHost(sshMatch[1])
+    return `${host}/${sshMatch[2]}`.toLowerCase()
   }
 
   // Handle HTTPS/SSH URL format: https://host/owner/repo.git or ssh://git@host/owner/repo
@@ -714,7 +732,7 @@ export function normalizeGitRemoteUrl(url: string): string | null {
     /^(?:https?|ssh):\/\/(?:[^@]+@)?([^/]+)\/(.+?)(?:\.git)?$/,
   )
   if (urlMatch && urlMatch[1] && urlMatch[2]) {
-    const host = urlMatch[1]
+    const host = canonicalizeGitRemoteHost(urlMatch[1])
     const path = urlMatch[2]
 
     // CCR git proxy URLs use format:

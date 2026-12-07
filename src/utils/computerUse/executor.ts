@@ -432,8 +432,11 @@ async function readClipboardViaPbpaste(): Promise<string> {
     }
     return stdout
   }
+  // Official 2.1.337 (#333) `ne()`: preserve trailing newlines so clipboard
+  // round-trip verification succeeds when typing multi-line text ending in `\n`.
   const { stdout, code } = await execFileNoThrow('pbpaste', [], {
     useCwd: false,
+    stripFinalNewline: false,
   })
   if (code !== 0) {
     throw new Error(`pbpaste exited with code ${code}`)
