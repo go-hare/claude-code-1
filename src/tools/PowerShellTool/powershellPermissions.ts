@@ -68,6 +68,7 @@ import {
   resolveToCanonical,
 } from './readOnlyValidation.js'
 import { POWERSHELL_TOOL_NAME } from './toolName.js'
+import { buildAutoModeShellReviewDecision } from '../../utils/permissions/autoModeUnavailable.js'
 
 // Official 2.1.326 `ms` / `hs` / `en` (#319): refuse PowerShell commands that
 // define a function whose name is an alias of a dangerous built-in cmdlet,
@@ -748,6 +749,26 @@ export async function powershellToolHasPermission(
         type: 'other',
         reason: 'Empty command is safe',
       },
+    }
+  }
+
+  // Official 2.1.336 (#217): in auto mode, PowerShell calls carrying
+  // `allowed_domains` require classifier safety review alongside the command.
+  const allowedDomains = (input as { allowed_domains?: unknown })
+    .allowed_domains
+  if (
+    toolPermissionContext.mode === 'auto' &&
+    Array.isArray(allowedDomains) &&
+    allowedDomains.length > 0
+  ) {
+    const shellReview = buildAutoModeShellReviewDecision({
+      toolName: POWERSHELL_TOOL_NAME,
+      hasAllowedDomains: true,
+      command,
+      updatedInput: input as unknown as Record<string, unknown>,
+    })
+    if (shellReview !== null) {
+      return shellReview
     }
   }
 

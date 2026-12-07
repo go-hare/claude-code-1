@@ -11,6 +11,7 @@ import {
   beginArtifactConsentCheck,
   Loe,
 } from 'src/services/artifactAutoReact/readPerm/consent.js'
+import { formatArtifactPublishConfirmation } from 'src/services/artifactAutoReact/artifactPolicyMessages.js'
 import { yt } from 'src/services/artifactAutoReact/readPerm/provenance.js'
 import { getClientType } from 'src/bootstrap/state.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
@@ -2147,12 +2148,42 @@ export async function checkArtifactActionPermissions(
       }
     }
 
+    const publishStatus =
+      parsedTargetUrl !== null ? yt(parsedTargetUrl.slug) : undefined
+    const publishConfirm = formatArtifactPublishConfirmation({
+      isUpdate: parsedTargetUrl !== null,
+      fileName: fileLabel,
+      share: publishStatus
+        ? {
+            mode:
+              publishStatus.mode === 'owner' ||
+              publishStatus.mode === 'org' ||
+              publishStatus.mode === 'users' ||
+              publishStatus.mode === 'public' ||
+              publishStatus.mode === 'agent_scoped' ||
+              publishStatus.mode === 'unknown'
+                ? publishStatus.mode
+                : undefined,
+            isSharedLive:
+              (
+                publishStatus as {
+                  sharedLive?: boolean
+                  isSharedLive?: boolean
+                }
+              ).sharedLive === true ||
+              (publishStatus as { isSharedLive?: boolean }).isSharedLive ===
+                true,
+            title: publishStatus.title,
+          }
+        : undefined,
+    })
+
     if (suppressAlwaysAllow) {
       return {
         behavior: 'ask',
         message: fileLabel
-          ? `Claude wants to publish "${fileLabel}" to ${destLabel}${hasEdits ? ' and write edits back to disk' : ''}. Allow this publish?`
-          : `Claude wants to publish an Artifact to ${destLabel}. Allow this publish?`,
+          ? `Claude wants to ${publishConfirm.lead} to ${destLabel} (${publishConfirm.audienceNote})${hasEdits ? ' and write edits back to disk' : ''}. Allow this publish?`
+          : `Claude wants to ${publishConfirm.lead} to ${destLabel} (${publishConfirm.audienceNote}). Allow this publish?`,
         updatedInput: input,
         suppressAlwaysAllowRule: true,
         localDisplayOnly: true,
@@ -2166,8 +2197,8 @@ export async function checkArtifactActionPermissions(
     }
 
     const uploadPromptMessage = fileLabel
-      ? `Claude wants to publish local file "${fileLabel}" to ${destLabel}${hasEdits ? ' and write edits back to disk' : ''}. Allow this upload?`
-      : `Claude wants to publish an Artifact to ${destLabel}. Allow this publish?`
+      ? `Claude wants to ${publishConfirm.lead} from local file "${fileLabel}" to ${destLabel} (${publishConfirm.audienceNote})${hasEdits ? ' and write edits back to disk' : ''}. Allow this upload?`
+      : `Claude wants to ${publishConfirm.lead} to ${destLabel} (${publishConfirm.audienceNote}). Allow this publish?`
     return {
       behavior: 'ask',
       message: uploadPromptMessage,

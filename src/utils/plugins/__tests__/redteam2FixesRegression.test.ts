@@ -901,12 +901,23 @@ describe('Red-Team 2 Regression — Network, Loopback, AST, Schemas, Git, MCPB (
             () => rejectPong(new Error('worker ping timed out')),
             10_000,
           )
-          worker.once('message', msg => {
+          const onMessage = (msg: unknown) => {
+            // 2.1.337 worker emits `{ type: 'online' }` on boot before replying to messages.
+            if (
+              typeof msg === 'object' &&
+              msg !== null &&
+              (msg as { type?: string }).type === 'online'
+            ) {
+              return
+            }
             clearTimeout(t)
+            worker.off('message', onMessage)
             resolvePong(msg as { type: string; n: number })
-          })
+          }
+          worker.on('message', onMessage)
           worker.once('error', err => {
             clearTimeout(t)
+            worker.off('message', onMessage)
             rejectPong(err)
           })
           worker.postMessage({ type: 'ping', n: 42 })

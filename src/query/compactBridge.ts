@@ -8,16 +8,24 @@ import type { QuerySource } from '../constants/querySource.js'
 import { getUserContext } from '../context.js'
 import { getPromptTooLongTokenGap } from '../services/api/errors.js'
 import {
-  AUTOCOMPACT_THRASHING_MESSAGE,
   type AutoCompactTrackingState,
   checkRapidRefillBreaker,
   isAutoCompactEnabled,
   isPrecomputeCompactionEnabled,
 } from '../services/compact/autoCompact.js'
 import {
+  AUTOCOMPACT_GAVE_UP_PREFIX,
+  AUTOCOMPACT_MEDIA_TOO_LARGE_HINT,
+  AUTOCOMPACT_THRASHING_INSTRUCTIONS_ERROR,
+  AUTOCOMPACT_THRASHING_MESSAGE,
+  AUTOCOMPACT_TRY_MANUAL_HINT,
+  THRASH_LARGEST_PART_DIVISOR,
+} from '../services/compact/autoCompactConstants.js'
+import {
   buildPostCompactMessages,
   compactConversation,
   hasStrippableMedia,
+  stripPreCompactionToolUseResultsForNonFullscreen,
 } from '../services/compact/compact.js'
 import { runPostCompactCleanup } from '../services/compact/postCompactCleanup.js'
 import {
@@ -34,7 +42,6 @@ import {
 import { createAttachmentMessage } from '../utils/attachments.js'
 import { getPostCompactMcpToolsReminderAttachment } from '../utils/attachments/skillsAndMcp.js'
 import { getContextWindowForModel } from '../utils/context.js'
-import { isFullscreenEnvEnabled } from '../utils/fullscreen.js'
 import { logForDebugging } from '../utils/debug.js'
 import { errorMessage } from '../utils/errors.js'
 import { executeStopFailureHooks } from '../utils/hooks.js'
@@ -82,12 +89,11 @@ const reactiveCompact = feature('REACTIVE_COMPACT')
  * a thrashing autocompact request (>= 1/3 of context window) and emit tailored
  * guidance naming instruction files.
  */
-const AUTOCOMPACT_THRASHING_PREFIX =
-  'Autocompact is thrashing: the context refilled to the limit within 3 turns of the previous compact, 3 times in a row.'
-
-export const AUTOCOMPACT_THRASHING_INSTRUCTIONS_ERROR = `${AUTOCOMPACT_THRASHING_PREFIX} Instruction files such as CLAUDE.md take up more of the context than anything else, and they are sent again after each compact. Shorten them, then send a new message. If it happens again, start a new session.`
-
-export const THRASH_LARGEST_PART_DIVISOR = 3
+export {
+  AUTOCOMPACT_THRASHING_INSTRUCTIONS_ERROR,
+  stripPreCompactionToolUseResultsForNonFullscreen,
+  THRASH_LARGEST_PART_DIVISOR,
+}
 
 function estimateStringTokens(text: string): number {
   return Math.ceil(text.length / 4)
@@ -209,10 +215,10 @@ export function buildThrashStopError(params: {
  * Emit a concise warning line when automatic compaction hits the circuit
  * breaker and gives up.
  */
-export const AUTO_COMPACT_GAVE_UP_PREFIX = 'Could not compact'
-export const AUTO_COMPACT_TRY_COMPACT_HINT = 'try /compact'
+export const AUTO_COMPACT_GAVE_UP_PREFIX = AUTOCOMPACT_GAVE_UP_PREFIX
+export const AUTO_COMPACT_TRY_COMPACT_HINT = AUTOCOMPACT_TRY_MANUAL_HINT
 export const AUTO_COMPACT_MEDIA_TOO_LARGE_HINT =
-  'attached media too large · /clear to start fresh'
+  AUTOCOMPACT_MEDIA_TOO_LARGE_HINT
 
 export function formatAutoCompactGaveUpMessage(params: {
   consecutiveFailures: number | undefined
@@ -256,27 +262,6 @@ export function formatAutoCompactGaveUpMessage(params: {
         : `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${AUTO_COMPACT_TRY_COMPACT_HINT}`
     default:
       return `${AUTO_COMPACT_GAVE_UP_PREFIX} · ${AUTO_COMPACT_TRY_COMPACT_HINT}`
-  }
-}
-
-/**
- * Official 2.1.336 #156 (`chunk-p2vgwb23.js@21352`):
- * Outside fullscreen mode, drop retained `toolUseResult` UI payloads from
- * pre-compaction messages so scrolled-off entries do not pin memory.
- */
-export function stripPreCompactionToolUseResultsForNonFullscreen(
-  messages: readonly Message[],
-  isFullscreen: boolean = isFullscreenEnvEnabled(),
-): void {
-  if (isFullscreen) return
-  for (const msg of messages) {
-    if (
-      msg.type === 'user' &&
-      'toolUseResult' in msg &&
-      msg.toolUseResult !== undefined
-    ) {
-      ;(msg as { toolUseResult?: unknown }).toolUseResult = undefined
-    }
   }
 }
 
@@ -575,9 +560,15 @@ export async function* runProactiveCompactionPhase(deps: {
   let { compactionResult } = autocompactOutcome
   const {
     consecutiveFailures,
+    uncountedStopReached,
     consecutiveRapidRefills,
     rapidRefillBreakerTripped,
   } = autocompactOutcome
+  const compactFailure = (
+    autocompactOutcome as {
+      compactFailure?: { reason?: string; detail?: string }
+    }
+  ).compactFailure
   queryCheckpoint('query_autocompact_end')
 
   if (
@@ -803,16 +794,22 @@ export async function* runProactiveCompactionPhase(deps: {
     } catch {
       // Keep existing userContext if refresh fails
     }
-  } else if (consecutiveFailures !== undefined) {
+  } else if (consecutiveFailures !== undefined || uncountedStopReached) {
     const prevFailures = tracking?.consecutiveFailures ?? 0
+    const nextFailures = consecutiveFailures ?? prevFailures
     tracking = {
       ...(tracking ?? { compacted: false, turnId: '', turnCounter: 0 }),
-      consecutiveFailures,
+      consecutiveFailures: nextFailures,
     }
     // Official 2.1.336 #135: emit warning line once when automatic compaction gives up.
-    if (prevFailures < 3 && consecutiveFailures >= 3) {
+    if (
+      (prevFailures < 3 && nextFailures >= 3) ||
+      uncountedStopReached === true
+    ) {
       const gaveUpLine = formatAutoCompactGaveUpMessage({
-        consecutiveFailures,
+        consecutiveFailures: nextFailures,
+        uncountedStopReached,
+        compactFailure,
         querySource,
         agentId: toolUseContext.agentId,
         isInterrupted: toolUseContext.abortController.signal.aborted,
@@ -1025,7 +1022,19 @@ export async function* executeReactiveCompactAttempt(deps: {
       )
     }
 
+    const preCompactMessagesSnapshot = messagesForQuery
     const postCompactMessages = buildPostCompactMessages(compacted)
+    // Official 2.1.337 #382: remind loaded MCP tools after reactive compaction too.
+    const mcpReminders = getPostCompactMcpToolsReminderAttachment(
+      toolUseContext.options.tools,
+      preCompactMessagesSnapshot,
+      postCompactMessages,
+    )
+    for (const att of mcpReminders) {
+      postCompactMessages.push(createAttachmentMessage(att))
+    }
+    // Official 2.1.336 #156: release old toolUseResult payloads outside fullscreen.
+    stripPreCompactionToolUseResultsForNonFullscreen(preCompactMessagesSnapshot)
     runPostCompactCleanup(querySource)
     try {
       const refreshed = await getUserContext()

@@ -575,7 +575,29 @@ export async function getNestedMemoryAttachmentsForFile(
  */
 export async function getNestedMemoryAttachments(
   toolUseContext: ToolUseContext,
+  querySource?: string,
+  messages?: readonly Message[],
 ): Promise<Attachment[]> {
+  // Official 2.1.337 #353: suppress spurious instruction/CLAUDE.md removal or
+  // withheld notices inside read-only auxiliary side chats when instructions
+  // were already announced earlier in the conversation.
+  const resolvedQuerySource =
+    querySource ??
+    (toolUseContext.options as { querySource?: string } | undefined)
+      ?.querySource
+  const resolvedMessages =
+    messages ??
+    (toolUseContext as { messages?: readonly Message[] }).messages ??
+    []
+  if (
+    shouldSuppressInstructionRemovalAnnouncement(
+      resolvedQuerySource,
+      resolvedMessages,
+    )
+  ) {
+    return []
+  }
+
   // Official oFy: drain coordinator-propagated pending triggers onto the root
   // nestedMemoryAttachmentTriggers set before processing (agentId must be unset).
   mergePendingNestedMemoryTriggers(toolUseContext)

@@ -60,10 +60,17 @@ import {
   setMdmSettingsCache,
 } from './mdm/settings.js'
 import {
+  ADMIN_CONSOLE_PROVIDER_BASE_URL_ENV_KEYS,
+  type AdminConsole3PProvider,
+  applyAdminConsoleExecutableSettings,
   applyRemoteSettingsConsentFreeIfEligible,
   getActiveRemoteSettings,
+  getRemoteSettingsLoadStatus,
+  layerMachineBeneathAdminConsolePolicy,
   markRemoteSettingsLoadCycleBegun,
   markRemoteSettingsLoadCycleEnded,
+  resolveAdminConsoleProviderBaseUrlEnv,
+  setManagedSourceClassification,
   setRemoteSettingsEligibilityMemo,
   setRemoteSettingsLoadStatus,
   type RemoteSettingsConsentOutcome,
@@ -301,23 +308,76 @@ function resolvePolicySettingsWithEnvMerge(): {
 
   const remote = getActiveRemoteSettings()
   const local = collectMachineLocalManagedSettings()
+  const partlyApplied: string[] = []
+  const skipped: string[] = []
   if (remote && Object.keys(remote).length > 0) {
-    winner = remote
+    const loadStatus = getRemoteSettingsLoadStatus()
+    const executableAdmitted =
+      loadStatus === undefined ||
+      (loadStatus.state !== 'failed' && loadStatus.state !== 'stale_cache')
+    const sanitizedRemote = applyAdminConsoleExecutableSettings(remote, {
+      admitted: executableAdmitted,
+    })
+    const machinePolicy = local.mdm ?? local.file
+    winner = machinePolicy
+      ? layerMachineBeneathAdminConsolePolicy(machinePolicy, sanitizedRemote)
+      : sanitizedRemote
     winnerKind = 'remote'
+    if (local.mdm) partlyApplied.push('mdm')
+    if (local.file) {
+      if (local.mdm) {
+        skipped.push('managed-settings.json')
+      } else {
+        partlyApplied.push('managed-settings.json')
+      }
+    }
+    if (local.hkcu) skipped.push('hkcu')
   } else if (local.mdm) {
     winner = local.mdm
     winnerKind = 'mdm'
+    if (local.file) partlyApplied.push('managed-settings.json')
+    if (local.hkcu) skipped.push('hkcu')
   } else if (local.file) {
     winner = local.file
     winnerKind = 'file'
+    if (local.hkcu) partlyApplied.push('hkcu')
   }
 
   if (winnerKind === 'remote') {
     winner = mergeManagedEnvPerKey(winner, [local.hkcu, local.file, local.mdm])
+    if (winner?.env) {
+      const extraBaseUrlEnv: Record<string, string> = {}
+      for (const [provider, envKey] of Object.entries(
+        ADMIN_CONSOLE_PROVIDER_BASE_URL_ENV_KEYS,
+      ) as Array<[AdminConsole3PProvider, string]>) {
+        const baseUrl = winner.env[envKey]
+        if (typeof baseUrl === 'string' && baseUrl.trim() !== '') {
+          const resolved3p = resolveAdminConsoleProviderBaseUrlEnv({
+            provider,
+            baseUrl,
+            userEnv: process.env,
+          })
+          Object.assign(extraBaseUrlEnv, resolved3p.env)
+        }
+      }
+      if (Object.keys(extraBaseUrlEnv).length > 0) {
+        winner = {
+          ...winner,
+          env: {
+            ...winner.env,
+            ...extraBaseUrlEnv,
+          },
+        }
+      }
+    }
   } else if (winnerKind === 'mdm') {
     winner = mergeManagedEnvPerKey(winner, [local.hkcu, local.file])
   } else if (winnerKind === 'file') {
     winner = mergeManagedEnvPerKey(winner, [local.hkcu])
+  }
+
+  if (partlyApplied.length > 0 || skipped.length > 0) {
+    setManagedSourceClassification({ partlyApplied, skipped })
   }
 
   return {

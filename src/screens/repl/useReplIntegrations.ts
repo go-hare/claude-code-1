@@ -13,6 +13,8 @@ import { useMailboxBridge } from '../../hooks/useMailboxBridge.js'
 import { useTaskListWatcher } from '../../hooks/useTaskListWatcher.js'
 import { useTeammateViewAutoExit } from '../../hooks/useTeammateViewAutoExit.js'
 import { diagnosticTracker } from '../../services/diagnosticTracking.js'
+import { useOptionalMcpReconnect } from '../../services/mcp/MCPConnectionManager.js'
+import { useAppState } from '../../state/AppState.js'
 import { markPersonActivityForPromptSuggestion } from '../../services/PromptSuggestion/promptSuggestion.js'
 import type { AppState } from '../../state/AppStateStore.js'
 import type { Store } from '../../state/store.js'
@@ -265,17 +267,58 @@ export function useReplIntegrations(params: {
   onInitRef.current = onInit
   const diagnosticTrackerRef = useRef(diagnosticTracker)
   diagnosticTrackerRef.current = diagnosticTracker
+  const reconnectMcpServer = useOptionalMcpReconnect()
+  const reconnectMcpServerRef = useRef(reconnectMcpServer)
+  reconnectMcpServerRef.current = reconnectMcpServer
+  const ideReconnectCoordinatorRef = useRef(
+    createIdeReconnectAndDiagnosticsCoordinator({
+      resetDiagnosticsBaseline: () => {
+        try {
+          diagnosticTrackerRef.current.reset?.()
+        } catch {
+          // best-effort baseline reset
+        }
+      },
+      reconnectIdeBridge: async () => {
+        const reconnect = reconnectMcpServerRef.current
+        if (!reconnect) return false
+        try {
+          const res = await reconnect('ide')
+          return res.client.type === 'connected'
+        } catch {
+          return false
+        }
+      },
+    }),
+  )
+  const ideClient = useAppState(s => s.mcp.clients.find(c => c.name === 'ide'))
+  const ideConnected = ideClient?.type === 'connected'
+  const ideServerKey = ideClient
+    ? `${ideClient.type}:${ideClient.config.type}`
+    : undefined
+  const prevIdeConnectedRef = useRef(false)
+  useEffect(() => {
+    const coordinator = ideReconnectCoordinatorRef.current
+    coordinator.onIdeConnectionStateChange(ideConnected, ideServerKey)
+    if (
+      prevIdeConnectedRef.current &&
+      !ideConnected &&
+      ideClient !== undefined &&
+      ideClient.type !== 'pending' &&
+      ideClient.type !== 'disabled'
+    ) {
+      void coordinator.attemptReconnect()
+    }
+    prevIdeConnectedRef.current = ideConnected
+  }, [ideClient, ideConnected, ideServerKey])
+
   const prevMsgCountRef = useRef(messages.length)
   useEffect(() => {
     // Official 2.1.337 (#367): reset editor diagnostics baseline on `/clear`
     // (transition from non-empty conversation back to 0 messages) so VS Code
     // editor errors are delivered again after `/clear`.
     if (prevMsgCountRef.current > 0 && messages.length === 0) {
-      try {
-        diagnosticTrackerRef.current.reset?.()
-      } catch {
-        // best-effort baseline reset
-      }
+      ideReconnectCoordinatorRef.current.onConversationCleared()
     }
     prevMsgCountRef.current = messages.length
   }, [messages.length])

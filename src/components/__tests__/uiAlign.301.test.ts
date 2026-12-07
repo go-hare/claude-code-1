@@ -39,7 +39,12 @@ describe('2.1.299-301 UI components alignment', () => {
       path.resolve(__dirname, '../WorktreeExitDialog.tsx'),
       'utf8',
     )
-    expect(src).toContain('let count: number | null = null;')
+    const inspectionSrc = fs.readFileSync(
+      path.resolve(__dirname, '../../utils/worktree/gitRefsAndInspection.ts'),
+      'utf8',
+    )
+    expect(src).toContain('inspectWorktreeExitState')
+    expect(inspectionSrc).toContain('let commitCount: number | null = null')
     expect(src).not.toContain('worktreeSession.hookBased ? 0 : null')
     expect(src).toContain(
       "A WorktreeCreate hook made this worktree, so Claude Code can't tell whether it has unpushed commits.",

@@ -219,6 +219,7 @@ function convertPluginHooksToMatchers(
     DirectoryAdded: [],
     MessageDisplay: [],
     PreSkillShellCommand: [],
+    Interrupt: [],
   }
 
   if (!plugin.hooksConfig) {
@@ -289,6 +290,7 @@ async function registerPluginHooksOnce(): Promise<void> {
     DirectoryAdded: [],
     MessageDisplay: [],
     PreSkillShellCommand: [],
+    Interrupt: [],
   }
 
   // Process each enabled plugin

@@ -23,6 +23,7 @@ export function shownAwsProfile(
   profile: string | undefined | null,
 ): string | undefined {
   if (typeof profile !== 'string') return undefined
+  if (/[\r\n]/.test(profile)) return undefined
   const cleaned = profile.replace(CONTROL_CHAR_RE, '').trim()
   if (!cleaned || cleaned.length > 128) return undefined
   return cleaned

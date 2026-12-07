@@ -456,6 +456,15 @@ export const RAW_GIT_DIFF_FLAGS = [
   '--no-color',
 ] as const
 
+/**
+ * Official 2.1.337 (#365): format a single-file git pathspec literally so
+ * filenames containing brackets (`[id].tsx`) or glob stars (`a*b.ts`) never
+ * match other files in cloud / `claude remote-control` diffs.
+ */
+export function formatLiteralGitPathspec(filePath: string): string {
+  return `:(literal)${filePath}`
+}
+
 type SessionMemoized<Args extends unknown[], Result> = ((
   ...args: Args
 ) => Result) & {

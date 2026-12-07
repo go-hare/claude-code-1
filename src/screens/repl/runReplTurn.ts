@@ -1976,10 +1976,38 @@ export async function restoreMacosTerminalFocusAfterComputerUse(opts: {
   }
 }
 
+async function sampleMacosTerminalFrontmost(
+  hostBundleId: string | null,
+): Promise<boolean> {
+  if (process.platform !== 'darwin' || !hostBundleId) return false
+  try {
+    const { execFileNoThrow } = await import('../../utils/execFileNoThrow.js')
+    const res = await execFileNoThrow(
+      'osascript',
+      [
+        '-e',
+        'tell application "System Events" to get bundle identifier of first application process whose frontmost is true',
+      ],
+      { timeout: 500 },
+    )
+    return res.code === 0 && res.stdout.trim() === hostBundleId
+  } catch {
+    return false
+  }
+}
+
 export async function runReplTurn(
   args: RunReplTurnArgs,
   deps: RunReplTurnDeps,
 ): Promise<boolean> {
+  const hostBundleIdAtTurnStart =
+    process.platform === 'darwin'
+      ? (process.env.__CFBundleIdentifier ?? null)
+      : null
+  const terminalFrontmostAtTurnStartPromise =
+    hostBundleIdAtTurnStart !== null
+      ? sampleMacosTerminalFrontmost(hostBundleIdAtTurnStart)
+      : Promise.resolve(false)
   const {
     newMessages,
     abortController,
@@ -2404,11 +2432,11 @@ export async function runReplTurn(
           ),
       )
       if (usedComputerUse && process.platform === 'darwin') {
-        const hostBundleId = process.env.__CFBundleIdentifier ?? null
+        const wasTerminalFrontmost = await terminalFrontmostAtTurnStartPromise
         void restoreMacosTerminalFocusAfterComputerUse({
-          wasTerminalFrontmost: true,
+          wasTerminalFrontmost,
           usedComputerUse: true,
-          hostBundleId,
+          hostBundleId: hostBundleIdAtTurnStart,
         })
       }
     }

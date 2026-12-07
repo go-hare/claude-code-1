@@ -12,7 +12,10 @@ import {
   isAsyncHookJSONOutput,
   isSyncHookJSONOutput,
 } from '../../types/hooks.js'
-import { hookJSONOutputSchema } from './hookSchemas.js'
+import {
+  hookJSONOutputSchema,
+  interruptHookInputSchema,
+} from './hookSchemas.js'
 import type { AssistantMessage } from '../../types/message.js'
 import { getAgentContext, isDelegatedObservation } from '../agentContext.js'
 import { logForDebugging } from '../debug.js'
@@ -202,13 +205,7 @@ async function executeInterruptHooksImpl(
   }
   const appState = toolUseContext.getAppState()
   const sessionId = getSessionId()
-  if (
-    !hasHookForEvent(
-      INTERRUPT_HOOK_EVENT as unknown as HookInput['hook_event_name'],
-      appState,
-      sessionId,
-    )
-  ) {
+  if (!hasHookForEvent(INTERRUPT_HOOK_EVENT, appState, sessionId)) {
     return
   }
   if (
@@ -218,14 +215,18 @@ async function executeInterruptHooksImpl(
     return
   }
   const permissionMode = appState.toolPermissionContext?.mode
-  const hookInput: InterruptHookInput = {
+  const rawHookInput: InterruptHookInput = {
     ...createBaseHookInput(permissionMode, sessionId, toolUseContext),
     hook_event_name: INTERRUPT_HOOK_EVENT,
     ...descriptor,
   }
+  const parsed = interruptHookInputSchema().safeParse(rawHookInput)
+  const hookInput = parsed.success
+    ? { ...rawHookInput, ...parsed.data }
+    : rawHookInput
   await executeHooksOutsideREPL({
     getAppState: toolUseContext.getAppState,
-    hookInput: hookInput as unknown as HookInput,
+    hookInput,
     timeoutMs,
     matchQuery: descriptor.source,
     storageV5: toolUseContext.storageV5 ?? getPinnedStorageV5(),

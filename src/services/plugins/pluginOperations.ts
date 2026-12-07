@@ -58,6 +58,7 @@ import {
   loadKnownMarketplacesConfig,
   loadKnownMarketplacesConfigSafe,
   logScopedInstallRefreshOutcome,
+  refreshMarketplace,
   tryRefreshMarketplaceBeforeScopedInstall,
 } from '../../utils/plugins/marketplaceManager.js'
 import { removePluginMcpbCache } from '../../utils/plugins/mcpbHandler.js'
@@ -1321,6 +1322,49 @@ export async function updatePluginOp(
     fromInstalled?.pluginId ?? null,
   )
 
+  // Official 2.1.336 (#184): refresh the plugin's marketplace before looking up
+  // the catalog entry so a failed or policy-refused refresh never reports
+  // "already at the latest version".
+  let effectiveOptions: PluginUpdateCommandSourceOptions | undefined = options
+  const targetMarketplace = parsePluginIdentifier(pluginId).marketplace
+  if (
+    targetMarketplace &&
+    targetMarketplace !== 'claude-plugins-directory' &&
+    options?.refreshFailed === undefined &&
+    options?.refreshRefusedByPolicy === undefined
+  ) {
+    try {
+      const known = await loadKnownMarketplacesConfigSafe()
+      const mktEntry = known[targetMarketplace]
+      if (mktEntry?.source) {
+        if (!isSourceAllowedByPolicy(mktEntry.source)) {
+          effectiveOptions = {
+            ...options,
+            refreshFailed: true,
+            refreshRefusedByPolicy: true,
+          }
+        } else {
+          try {
+            await refreshMarketplace(targetMarketplace)
+          } catch (refreshErr) {
+            logForDebugging(
+              `[pluginOperations] updatePluginOp marketplace refresh failed for ${targetMarketplace}: ${refreshErr instanceof Error ? refreshErr.message : String(refreshErr)}`,
+            )
+            effectiveOptions = {
+              ...options,
+              refreshFailed: true,
+            }
+          }
+        }
+      }
+    } catch {
+      effectiveOptions = {
+        ...options,
+        refreshFailed: true,
+      }
+    }
+  }
+
   // Get plugin info from marketplace (needs name@marketplace)
   let pluginInfo: Awaited<ReturnType<typeof getPluginById>>
   try {
@@ -1389,7 +1433,7 @@ export async function updatePluginOp(
       installation,
       scope,
       projectPath,
-      options,
+      options: effectiveOptions,
     })
   } catch (error) {
     // densable vun: i0 → failed + failureCode (cwe.failureCode else

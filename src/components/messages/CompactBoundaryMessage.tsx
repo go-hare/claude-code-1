@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { Box, Text } from '@anthropic/ink';
 import { useShortcutDisplay } from '../../keybindings/useShortcutDisplay.js';
+import { PROPORTION_MARK } from '../../constants/figures.js';
 
 type Props = {
   leadsToSummary?: boolean;
@@ -19,7 +20,7 @@ export function CompactBoundaryMessage({ leadsToSummary, savedIn }: Props = {}):
   return (
     <Box flexDirection="column" marginY={1}>
       <Text dimColor>
-        <Text aria-hidden>{'✻ '}</Text>
+        <Text aria-hidden>{`${PROPORTION_MARK} `}</Text>
         Conversation compacted{hint}
       </Text>
       {savedIn !== undefined && (

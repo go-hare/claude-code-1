@@ -43,10 +43,7 @@ import {
 } from '../../Tool.js'
 import { getAllBaseTools } from '../../tools.js'
 import type { AssistantMessage, StopHookInfo } from '../../types/message.js'
-import {
-  createAbortErrorReason,
-  getAbortReasonMessage,
-} from '../../utils/abortController.js'
+import { getAbortReasonMessage } from '../../utils/abortController.js'
 import {
   getAgentContext,
   isDelegatedObservation,
@@ -56,6 +53,10 @@ import { createAttachmentMessage } from '../../utils/attachments.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { ControlStreamClosedError } from '../../utils/errors.js'
 import { executePermissionDeniedHooks } from '../../utils/hooks.js'
+import {
+  createInterruptAbortReason,
+  permissionDeniedInterruptLabel,
+} from '../../utils/hooks/interruptReason.js'
 import { matchToolCallManagedPass } from '../../utils/hooks/toolCallManagedPass.js'
 import { logError } from '../../utils/log.js'
 import {
@@ -1025,8 +1026,8 @@ async function checkPermissionsAndCallTool(
       }
     }
 
-    // Official 2.1.328 Ndi (chunk@294254613.js:4868065): abort turn with
-    // 'permission-stop' when a deny decision has endsTurn set.
+    // Official 2.1.328 Ndi (chunk@294254613.js:4868065) & 2.1.335 #11: abort turn
+    // with tagged 'permission-stop' when a deny decision has endsTurn set.
     if (
       permissionDecision.behavior === 'deny' &&
       (permissionDecision.endsTurn === true ||
@@ -1034,8 +1035,16 @@ async function checkPermissionsAndCallTool(
           permissionDecision.decisionReason.endsTurn === true)) &&
       !toolUseContext.abortController.signal.aborted
     ) {
+      const isUserDecision =
+        permissionDecision.decisionReason?.type === 'other' &&
+        permissionDecision.decisionReason.reason === 'user_reject'
       toolUseContext.abortController.abort(
-        createAbortErrorReason('permission-stop'),
+        createInterruptAbortReason(
+          'permission-stop',
+          isUserDecision
+            ? permissionDeniedInterruptLabel('terminal')
+            : { source: 'system', reason: 'permission_denied' },
+        ),
       )
     }
 

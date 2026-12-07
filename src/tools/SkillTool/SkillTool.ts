@@ -55,8 +55,10 @@ import {
 import {
   addInvokedSkill,
   clearInvokedSkillsForAgent,
+  getClientType,
   getInvokedSkillsForAgent,
   getSessionId,
+  isReplBridgeActive,
 } from 'src/bootstrap/state.js'
 import { COMMAND_MESSAGE_TAG } from 'src/constants/xml.js'
 import type { CanUseToolFn } from 'src/hooks/useCanUseTool.js'
@@ -72,6 +74,8 @@ import {
 } from 'src/utils/skills/skillExecutionContext.js'
 import { elideByteIdenticalSkillReinvocation } from 'src/utils/skills/skillReinvocation.js'
 import { errorMessage } from 'src/utils/errors.js'
+import { isEnvTruthy } from 'src/utils/envUtils.js'
+import { getAPIProvider } from 'src/utils/model/providers.js'
 import { levelSessionEffort } from 'src/utils/effort.js'
 import type { HostPermissionLayer } from 'src/engine/hostPermissionLayers.js'
 import { applyContextLayers } from 'src/engine/permissionLayerReaders.js'
@@ -606,8 +610,20 @@ async function executeForkedSkill(
   const spawnedByWorkflowRunId = (
     context as { spawnedByWorkflowRunId?: string }
   ).spawnedByWorkflowRunId
+  const backgroundDisabledByEnv = isEnvTruthy(
+    process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS,
+  )
+  const allowPlatformBackground = canRunSkillInBackgroundNow(command, {
+    isFirstPartyProvider: getAPIProvider() === 'firstParty',
+    isDesktopOrCloudOrRemoteControl:
+      isEnvTruthy(process.env.CLAUDE_CODE_REMOTE) ||
+      getClientType() === 'claude-desktop' ||
+      isReplBridgeActive(),
+  })
   const background =
-    spawnedByWorkflowRunId === undefined && shouldBackgroundForkedSkill(command)
+    spawnedByWorkflowRunId === undefined &&
+    !backgroundDisabledByEnv &&
+    (shouldBackgroundForkedSkill(command) || allowPlatformBackground)
   const deferRules = background || spawnedByWorkflowRunId !== undefined
   const {
     modifiedGetAppState,

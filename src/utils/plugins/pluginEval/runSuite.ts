@@ -4,7 +4,8 @@
  * `No eval cases found${gt} under ${b}.`
  */
 
-import { dirname, relative } from 'path'
+import { existsSync, readFileSync } from 'fs'
+import { basename, dirname, join, relative } from 'path'
 import { logForDebugging } from '../../debug.js'
 import { assertPluginEvalGitVersion } from '../pluginEvalGit.js'
 import { EVAL_AGENT_MOCK_BUDGET_PER_TURN, NEVER_IN_EVAL } from './constants.js'
@@ -370,6 +371,108 @@ async function runOne(
     void started
     // #165 (2.1.336): If managed `enabledPlugins` prevented the local copy of
     // the plugin from loading, fail the case with score 0 ungraded and exact error.
+    if (
+      arm !== 'without' &&
+      !agent.managedLockFailure &&
+      cse.pluginDirs.length > 0
+    ) {
+      const targetPluginNames = cse.pluginDirs.map(dir => {
+        try {
+          const manifestPath = join(dir, '.claude-plugin', 'plugin.json')
+          if (existsSync(manifestPath)) {
+            const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+              name?: unknown
+            }
+            if (typeof parsed.name === 'string' && parsed.name.trim() !== '') {
+              return parsed.name.trim()
+            }
+          }
+        } catch {
+          // fall back to directory basename
+        }
+        return basename(dir)
+      })
+      const loadedPlugins: Array<{
+        name: string
+        path: string
+        source?: string
+      }> = []
+      const loadWarnings: Array<{
+        type: string
+        name?: string
+        plugin?: string
+        plugin_enabled?: boolean
+      }> = []
+      const loadErrors: Array<{ type: string; plugin?: string }> = []
+      for (const evt of agent.trace) {
+        if (!evt || typeof evt !== 'object') continue
+        const rec = evt as Record<string, unknown>
+        if (rec.type === 'system' && rec.subtype === 'init') {
+          if (Array.isArray(rec.plugins)) {
+            for (const p of rec.plugins) {
+              if (p && typeof p === 'object') {
+                const pr = p as Record<string, unknown>
+                if (
+                  typeof pr.name === 'string' &&
+                  typeof pr.path === 'string'
+                ) {
+                  loadedPlugins.push({
+                    name: pr.name,
+                    path: pr.path,
+                    ...(typeof pr.source === 'string'
+                      ? { source: pr.source }
+                      : {}),
+                  })
+                }
+              }
+            }
+          }
+          const rawWarnings = rec.plugin_warnings ?? rec.warnings
+          if (Array.isArray(rawWarnings)) {
+            for (const w of rawWarnings) {
+              if (w && typeof w === 'object') {
+                const wr = w as Record<string, unknown>
+                if (typeof wr.type === 'string') {
+                  loadWarnings.push({
+                    type: wr.type,
+                    ...(typeof wr.name === 'string' ? { name: wr.name } : {}),
+                    ...(typeof wr.plugin === 'string'
+                      ? { plugin: wr.plugin }
+                      : {}),
+                    ...(typeof wr.plugin_enabled === 'boolean'
+                      ? { plugin_enabled: wr.plugin_enabled }
+                      : {}),
+                  })
+                }
+              }
+            }
+          }
+          const rawErrors = rec.plugin_errors ?? rec.errors
+          if (Array.isArray(rawErrors)) {
+            for (const e of rawErrors) {
+              if (e && typeof e === 'object') {
+                const er = e as Record<string, unknown>
+                if (typeof er.type === 'string') {
+                  loadErrors.push({
+                    type: er.type,
+                    ...(typeof er.plugin === 'string'
+                      ? { plugin: er.plugin }
+                      : {}),
+                  })
+                }
+              }
+            }
+          }
+        }
+      }
+      agent.managedLockFailure = detectManagedPluginEvalLockFailure({
+        targetPluginNames,
+        pluginDirs: cse.pluginDirs,
+        loadedPlugins,
+        loadWarnings,
+        loadErrors,
+      })
+    }
     if (agent.managedLockFailure) {
       failed = true
       return {

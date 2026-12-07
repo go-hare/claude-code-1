@@ -148,21 +148,29 @@ export function noteLeftArrowInputEmptied(
 /**
  * Official 2.1.337 (#393, `chunk-16y0z3na.js@36137`): refuse backgrounding /
  * moving a session via `←` or `/background` when `CLAUDE_CODE_OAUTH_TOKEN`
- * (from shell) belongs to a different organization than the saved `/login`
- * account.
+ * (from shell) or active session org/account differs from the saved `/login`
+ * account, or when an opaque `CLAUDE_CODE_OAUTH_TOKEN` cannot be verified
+ * against the saved `/login` org.
  */
 export function checkLeftArrowOAuthOrgConflict(options?: {
   sessionId?: string
   env?: Record<string, string | undefined>
   envOrgUuid?: string
+  envAccountUuid?: string
   savedOrgUuid?: string
+  savedAccountUuid?: string
+  liveProfile?: {
+    organizationUuid?: string | null
+    accountUuid?: string | null
+  } | null
 }): string | null {
   const env = options?.env ?? process.env
   const hasEnvOAuthToken = Boolean(env.CLAUDE_CODE_OAUTH_TOKEN?.trim())
-  if (!hasEnvOAuthToken) return null
 
   const activeOrg = (
     options?.envOrgUuid ??
+    options?.liveProfile?.organizationUuid ??
+    env.CLAUDE_CODE_ORGANIZATION_UUID ??
     env.CLAUDE_CODE_OAUTH_TOKEN_ORG_UUID ??
     env.ANTHROPIC_ORGANIZATION_UUID ??
     ''
@@ -170,9 +178,33 @@ export function checkLeftArrowOAuthOrgConflict(options?: {
     .trim()
     .toLowerCase()
 
+  const activeAccount = (
+    options?.envAccountUuid ??
+    options?.liveProfile?.accountUuid ??
+    env.CLAUDE_CODE_ACCOUNT_UUID ??
+    ''
+  )
+    .trim()
+    .toLowerCase()
+
+  if (!hasEnvOAuthToken && !activeOrg && !activeAccount) {
+    return null
+  }
+
+  let oauthInfo: ReturnType<typeof getOauthAccountInfo>
+  if (
+    options?.savedOrgUuid === undefined ||
+    options?.savedAccountUuid === undefined
+  ) {
+    try {
+      oauthInfo = getOauthAccountInfo()
+    } catch {
+      oauthInfo = undefined
+    }
+  }
   const savedOrg = (
     options?.savedOrgUuid ??
-    getOauthAccountInfo()?.organizationUuid ??
+    oauthInfo?.organizationUuid ??
     (
       getClaudeAIOAuthTokens() as
         | { organizationUuid?: string }
@@ -184,14 +216,37 @@ export function checkLeftArrowOAuthOrgConflict(options?: {
     .trim()
     .toLowerCase()
 
-  if (!savedOrg || !activeOrg || activeOrg === savedOrg) {
-    return null
-  }
-  const id = options?.sessionId ?? 'current'
-  return (
-    `Error: Session ${id} belongs to an account and organization that Claude Code isn't signed in to with /login here.\n` +
-    `To move it, start Claude Code without another sign-in (such as CLAUDE_CODE_OAUTH_TOKEN or a Console profile), sign in to that one with /login, then try again.`
+  const savedAccount = (
+    options?.savedAccountUuid ??
+    oauthInfo?.accountUuid ??
+    ''
   )
+    .trim()
+    .toLowerCase()
+
+  const buildError = (): string => {
+    const id = options?.sessionId ?? 'current'
+    return (
+      `Error: Session ${id} belongs to an account and organization that Claude Code isn't signed in to with /login here.\n` +
+      `To move it, start Claude Code without another sign-in (such as CLAUDE_CODE_OAUTH_TOKEN or a Console profile), sign in to that one with /login, then try again.`
+    )
+  }
+
+  // Gold `chunk-16y0z3na.js@36137`: opaque CLAUDE_CODE_OAUTH_TOKEN cannot be
+  // verified when either saved `/login` org or active org is missing.
+  if (hasEnvOAuthToken && (!savedOrg || !activeOrg)) {
+    return buildError()
+  }
+
+  if (savedOrg && activeOrg && activeOrg !== savedOrg) {
+    return buildError()
+  }
+
+  if (savedAccount && activeAccount && activeAccount !== savedAccount) {
+    return buildError()
+  }
+
+  return null
 }
 
 export const LEFT_ARROW_CONFIRM_HINT = 'Press ← again'

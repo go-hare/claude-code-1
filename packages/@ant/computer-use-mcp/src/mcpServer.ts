@@ -22,6 +22,10 @@ import { Server } from '@modelcontextprotocol/server'
 import type { ScreenshotResult } from './executor.js'
 import type { CuCallToolResult } from './toolCalls.js'
 import {
+  COMPUTER_USE_EXPIRING_GRANT_FLAGS,
+  type ExpiringCuGrantFlag,
+} from './grantExpiry.js'
+import {
   defersLockAcquire,
   handleToolCall,
   resetMouseButtonHeld,
@@ -91,6 +95,9 @@ export function bindSessionContext(
   // Screenshot blob persists here across calls — NOT on `ctx`. Hosts hold
   // onto the returned dispatcher; that's the identity that matters.
   let lastScreenshot: ScreenshotResult | undefined
+  let localLastComputerUseAt: number | undefined
+  let localGrantFlagTimestamps: Partial<Record<ExpiringCuGrantFlag, number>> =
+    {}
 
   const wrapPermission = ctx.onPermissionRequest
     ? async (
@@ -98,11 +105,24 @@ export function bindSessionContext(
         signal: AbortSignal,
       ): Promise<CuPermissionResponse> => {
         const response = await ctx.onPermissionRequest!(req, signal)
+        const now = Date.now()
+        const existingFlags = ctx.getGrantFlags()
         const { apps, flags } = mergePermissionResponse(
           ctx.getAllowedApps(),
-          ctx.getGrantFlags(),
+          existingFlags,
           response,
         )
+        const nextTimestamps: Partial<Record<ExpiringCuGrantFlag, number>> = {
+          ...(ctx.getGrantFlagTimestamps?.() ?? localGrantFlagTimestamps),
+        }
+        for (const flag of COMPUTER_USE_EXPIRING_GRANT_FLAGS) {
+          if (flags[flag] && !existingFlags[flag]) {
+            nextTimestamps[flag] = now
+          }
+        }
+        localGrantFlagTimestamps = nextTimestamps
+        localLastComputerUseAt = now
+        ctx.onComputerUseActivity?.(now, nextTimestamps)
         logger.debug(
           `[${serverName}] permission result: granted=${response.granted.length} denied=${response.denied.length}`,
         )
@@ -225,6 +245,9 @@ export function bindSessionContext(
       isAborted: ctx.isAborted,
       hostHasOwnBrowser: ctx.getHostHasOwnBrowser?.(),
       holdRemoteDesktops: ctx.getHoldRemoteDesktops?.(),
+      lastComputerUseAt: ctx.getLastComputerUseAt?.() ?? localLastComputerUseAt,
+      grantFlagTimestamps:
+        ctx.getGrantFlagTimestamps?.() ?? localGrantFlagTimestamps,
     }
 
     logger.debug(
@@ -234,6 +257,9 @@ export function bindSessionContext(
     // ─── Dispatch ────────────────────────────────────────────────────────
     try {
       const result = await handleToolCall(adapter, name, args, overrides)
+      const activityNow = Date.now()
+      localLastComputerUseAt = activityNow
+      ctx.onComputerUseActivity?.(activityNow, overrides.grantFlagTimestamps)
 
       if (result.screenshot) {
         lastScreenshot = result.screenshot

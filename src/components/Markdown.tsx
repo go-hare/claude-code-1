@@ -1,8 +1,11 @@
+import { existsSync, statSync } from 'fs';
+import { isAbsolute, relative, resolve } from 'path';
 import chalk from 'chalk';
 import { Marked, marked, type Token, type Tokens } from 'marked';
 import React, { useMemo, useRef, type ReactNode } from 'react';
 import { LRUCache } from 'lru-cache';
 import { useSettings } from '../hooks/useSettings.js';
+import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { Ansi, Box, NoSelect, Text, useTheme, type Theme } from '@anthropic/ink';
 import {
   type CliHighlight,
@@ -29,8 +32,15 @@ import { isScreenReaderModeEnabled } from '../utils/screenReaderGate.js';
 import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js';
 import { countCharInString } from '../utils/stringUtils.js';
 import type { ThemeName } from '../utils/theme.js';
+import { isFullscreenEnvEnabled } from '../utils/fullscreen.js';
 import { hasMatchingFunctionHook } from '../utils/plugins/functionHooks/state.js';
-import { formatClickableFileUrl } from '../utils/replDiffTab.js';
+import {
+  canClickToView,
+  diffSidebarHasGitRepo,
+  formatClickableFileUrl,
+  getClickToViewRoot,
+} from '../utils/replDiffTab.js';
+import { parseTableCell, parseTableWithHeaderDetection } from '../utils/charts/parseTableCells.js';
 import { OSC8_END, OSC8_START } from '../utils/hyperlink.js';
 import { getPluginCodeBlockSite } from './markdownCodeBlockSiteRegistry.js';
 import { MarkdownTable } from './MarkdownTable.js';
@@ -177,15 +187,31 @@ export function guardTildeBeforeInlineCode(source: string): string {
 const CLICKABLE_PATH_RE =
   /(^|[\s([{"'])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}(?::(\d+)(?:-\d+)?)?)/g;
 
-export function applyClickablePathLinks(ansiText: string, cwd?: string): string {
+function isReadableRepoPath(relPath: string, rootDir: string): boolean {
+  const abs = resolve(rootDir, relPath);
+  const rel = relative(rootDir, abs);
+  if (rel.startsWith('..') || isAbsolute(rel)) return false;
+  try {
+    return existsSync(abs) && statSync(abs).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function applyClickablePathLinks(ansiText: string, cwd?: string, opts?: { checkExists?: boolean }): string {
   if (!ansiText.includes('/')) return ansiText;
   // Avoid touching text already inside an OSC 8 hyperlink
   if (ansiText.includes(OSC8_START)) return ansiText;
-  return ansiText.replace(CLICKABLE_PATH_RE, (_full, prefix: string, matched: string, lineStr: string | undefined) => {
+  const rootDir = cwd ?? getClickToViewRoot();
+  const shouldVerifyReadable = opts?.checkExists ?? (cwd === undefined || existsSync(rootDir));
+  return ansiText.replace(CLICKABLE_PATH_RE, (full, prefix: string, matched: string, lineStr: string | undefined) => {
     const colonIdx = matched.indexOf(':');
     const relPath = colonIdx >= 0 ? matched.slice(0, colonIdx) : matched;
+    if (shouldVerifyReadable && !isReadableRepoPath(relPath, rootDir)) {
+      return full;
+    }
     const line = lineStr ? Number(lineStr) : undefined;
-    const url = formatClickableFileUrl(relPath, line, cwd);
+    const url = formatClickableFileUrl(relPath, line, rootDir);
     return `${prefix}${OSC8_START}${url}${OSC8_END}\x1b[4m${matched}\x1b[24m${OSC8_START}${OSC8_END}`;
   });
 }
@@ -594,6 +620,33 @@ function MarkdownBlockquote({
 }
 
 /**
+ * Official 2.1.335 (#17): analyze markdown table grids with `parseTableWithHeaderDetection`
+ * and `parseTableCell` so unaligned numeric/currency/duration columns right-align cleanly.
+ */
+function normalizeMarkdownTableAlignment(token: Tokens.Table): Tokens.Table {
+  if (token.rows.length === 0 || token.header.length === 0) return token;
+  const grid: string[][] = [token.header.map(cell => cell.text), ...token.rows.map(row => row.map(cell => cell.text))];
+  const parsedTable = parseTableWithHeaderDetection(grid, 'markdown table');
+  let changed = false;
+  const nextAlign = token.align.map((existing, colIdx) => {
+    if (existing !== null) return existing;
+    let numericCount = 0;
+    let textCount = 0;
+    for (const row of parsedTable.rows) {
+      const cell = parseTableCell(row[colIdx] ?? '');
+      if (cell.kind === 'number') numericCount++;
+      else if (cell.kind === 'unread') textCount++;
+    }
+    if (numericCount > 0 && textCount === 0) {
+      changed = true;
+      return 'right' as const;
+    }
+    return existing;
+  });
+  return changed ? { ...token, align: nextAlign } : token;
+}
+
+/**
  * Renders markdown content using a hybrid approach:
  * - Tables and blockquotes are rendered as React components with proper flexbox layout
  * - Other content is rendered as ANSI strings via formatToken
@@ -676,7 +729,8 @@ function MarkdownBody({
     }
 
     function renderAnsiLeaf(text: string, wrap?: Props['tailWrap']): React.ReactNode {
-      const maybeLinked = marksPaths && !promptMode ? applyClickablePathLinks(text) : text;
+      const maybeLinked =
+        marksPaths && !promptMode ? applyClickablePathLinks(text, undefined, { checkExists: true }) : text;
       return (
         <Ansi dimColor={dimColor} wrap={wrap}>
           {applyAnsiTextOverrides(maybeLinked, italic, monochrome)}
@@ -725,7 +779,8 @@ function MarkdownBody({
     const lastNonSpaceIndex = tokens.findLastIndex(t => t.type !== 'space');
     for (const [index, token] of tokens.entries()) {
       if (token.type === 'table') {
-        pushStructuredBlock(<MarkdownTable token={token as Tokens.Table} highlight={highlight} />, 'block');
+        const tableToken = normalizeMarkdownTableAlignment(token as Tokens.Table);
+        pushStructuredBlock(<MarkdownTable token={tableToken} highlight={highlight} />, 'block');
       } else if (token.type === 'blockquote') {
         pushStructuredBlock(
           <MarkdownBlockquote
@@ -943,6 +998,8 @@ type StreamingProps = {
    * display is absent (raw path).
    */
   hideTrailingLine?: boolean;
+  /** Official 2.1.335 (#3) / 2.1.337 (#383): enable clickable repo path links. */
+  marksPaths?: boolean;
 };
 
 /**
@@ -954,10 +1011,20 @@ type StreamingProps = {
  *   next chunk and closing fences flush cleanly.
  * - densable: hideTrailingLine → tailWrap wrap-stream on incomplete live line.
  */
-export function StreamingMarkdown({ children, hideTrailingLine = false }: StreamingProps): React.ReactNode {
+export function StreamingMarkdown({ children, hideTrailingLine = false, marksPaths }: StreamingProps): React.ReactNode {
   // Mutates stream state during render (monotonic freeze). Opt out of React
   // Compiler memoization — same contract as the pre-2.1.207 stablePrefix path.
   'use no memo';
+  const { columns } = useTerminalSize();
+  const effectiveMarksPaths =
+    marksPaths ??
+    canClickToView({
+      fullscreen: isFullscreenEnvEnabled(),
+      columns,
+      isThinClient: false,
+      isMainFocused: true,
+      hasGitRepo: diffSidebarHasGitRepo(),
+    });
   configureMarked();
 
   const stripped = stripPromptXMLTags(children);
@@ -980,7 +1047,7 @@ export function StreamingMarkdown({ children, hideTrailingLine = false }: Stream
     state.chunks = [
       ...state.chunks,
       <Box key={state.chunks.length} marginTop={state.chunks.length > 0 && state.gapAfterChunks ? 1 : 0}>
-        <Markdown skipTokenCache skipHighlightCache={skipHighlight} capProseWidth>
+        <Markdown skipTokenCache skipHighlightCache={skipHighlight} capProseWidth marksPaths={effectiveMarksPaths}>
           {markdownSource}
         </Markdown>
       </Box>,
@@ -1104,7 +1171,14 @@ export function StreamingMarkdown({ children, hideTrailingLine = false }: Stream
   const incompleteLiveLine = !unstableForRender.endsWith('\n');
   const tailWrap = hideTrailingLine && incompleteLiveLine ? ('wrap-stream' as const) : undefined;
   const unstableEl = unstableForRender ? (
-    <Markdown skipTokenCache skipHighlightCache tailWrap={tailWrap} capProseWidth>
+    <Markdown
+      skipTokenCache
+      skipHighlightCache
+      tailWrap={tailWrap}
+      capProseWidth
+      marksPaths={effectiveMarksPaths}
+      streamed
+    >
       {unstableForRender}
     </Markdown>
   ) : unstableSuffix ? (
@@ -1118,7 +1192,7 @@ export function StreamingMarkdown({ children, hideTrailingLine = false }: Stream
     return (
       <Box flexDirection="column" gap={tailMargin}>
         {hasStable && (
-          <Markdown skipTokenCache capProseWidth>
+          <Markdown skipTokenCache capProseWidth marksPaths={effectiveMarksPaths}>
             {stablePrefix}
           </Markdown>
         )}
@@ -1133,7 +1207,7 @@ export function StreamingMarkdown({ children, hideTrailingLine = false }: Stream
       {state.chunks}
       {hasStable && (
         <Box marginTop={gap}>
-          <Markdown skipTokenCache capProseWidth>
+          <Markdown skipTokenCache capProseWidth marksPaths={effectiveMarksPaths}>
             {stablePrefix}
           </Markdown>
         </Box>

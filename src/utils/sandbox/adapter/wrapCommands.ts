@@ -9,7 +9,7 @@
 
 import type { SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime'
 import { SandboxManager as BaseSandboxManager } from '@anthropic-ai/sandbox-runtime'
-import { createHash, randomBytes } from 'crypto'
+import { createHash, randomBytes, X509Certificate } from 'crypto'
 import {
   constants as fsConstants,
   existsSync,
@@ -34,6 +34,7 @@ import {
   getOriginalCwd,
 } from '../../../bootstrap/state.js'
 import { getCACertificates, withoutBlockedCerts } from '../../caCerts.js'
+import { parseAndNormalizePemBundle } from '../../tlsCaCerts.js'
 import { getCwd } from '../../cwd.js'
 import { logForDebugging } from '../../debug.js'
 import { isENOENT } from '../../errors.js'
@@ -1429,7 +1430,10 @@ export async function buildMacOsSandboxCommandCaFile(opts: {
   if (nodeExtraCaPath) {
     try {
       const nodeExtraRaw = await fsReadFile(nodeExtraCaPath, 'utf8')
-      extraBlocks.push(nodeExtraRaw)
+      const normalizedExtra = parseAndNormalizePemBundle(nodeExtraRaw)
+      extraBlocks.push(
+        normalizedExtra.ok ? normalizedExtra.normalizedPem : nodeExtraRaw,
+      )
     } catch {
       // ignore unreadable NODE_EXTRA_CA_CERTS
     }
@@ -1453,7 +1457,18 @@ export async function buildMacOsSandboxCommandCaFile(opts: {
     const isSystem = systemFingerprints.has(fp)
     if (seen.has(fp) || !(isSystem || verifiedCerts.has(cert))) continue
     seen.add(fp)
-    mergedCerts.push(cert)
+    let canonicalCert = cert
+    if (!isSystem) {
+      try {
+        canonicalCert = new X509Certificate(cert).toString().trim()
+      } catch {
+        const normalized = parseAndNormalizePemBundle(cert)
+        if (normalized.ok && normalized.blocks[0]) {
+          canonicalCert = normalized.blocks[0]
+        }
+      }
+    }
+    mergedCerts.push(canonicalCert)
     if (!isSystem && !nodeRootFingerprints.has(fp)) {
       privateCertCount++
     }

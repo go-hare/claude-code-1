@@ -4,6 +4,8 @@ import { ERROR_MESSAGE_USER_ABORT } from 'src/services/compact/compact.js';
 import { shouldShowAutoCompactOffHint } from 'src/services/compact/autoCompact.js';
 import { isRateLimitErrorMessage } from 'src/services/rateLimitMessages.js';
 import { BLACK_CIRCLE } from '../../constants/figures.js';
+import { canClickToView, diffSidebarHasGitRepo } from '../../utils/replDiffTab.js';
+import { PROPORTION_MARK, stripSpoofedProportionMark } from '../PromptInput/Notifications.js';
 import { Box, Link, NoSelect, Text, useApp, useTerminalSize, type DOMElement } from '@anthropic/ink';
 import {
   API_ERROR_MESSAGE_PREFIX,
@@ -280,7 +282,7 @@ function ClientGeneratedErrorLine({
     <Box flexDirection="row" marginTop={addMargin ? 1 : 0} width="100%">
       <Box minWidth={2}>
         <Text aria-label="error:" color="warning">
-          {BLACK_CIRCLE}
+          {PROPORTION_MARK}
         </Text>
       </Box>
       <Box flexDirection="column" width={Math.max(0, columns - 10)}>
@@ -534,6 +536,7 @@ function AssistantTextMessageBody({
   apiErrorKind,
   apiError,
 }: Props): React.ReactNode {
+  const { columns } = useTerminalSize();
   const isSelected = useContext(MessageActionsSelectedContext);
   const isInsideMessageResponse = useIsMessageResponse();
   if (isEmptyMessageText(text)) {
@@ -698,7 +701,18 @@ function AssistantTextMessageBody({
             </NoSelect>
           )}
           <Box flexDirection="column">
-            <Markdown capProseWidth>{text}</Markdown>
+            <Markdown
+              capProseWidth
+              marksPaths={canClickToView({
+                fullscreen: isFullscreenEnvEnabled(),
+                columns,
+                isThinClient: false,
+                isMainFocused: true,
+                hasGitRepo: diffSidebarHasGitRepo(),
+              })}
+            >
+              {stripSpoofedProportionMark(text)}
+            </Markdown>
           </Box>
         </Box>
       );

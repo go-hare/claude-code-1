@@ -165,6 +165,7 @@ function BashEditDiffView({
                   width={Math.max(0, columns - 12)}
                   filePath={file.filePath}
                   firstLine={null}
+                  verbose={verbose}
                 />
               )}
               {hiddenLines > 0 && !hideBody ? (

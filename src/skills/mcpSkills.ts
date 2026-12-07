@@ -142,7 +142,7 @@ const mcpSkillsCacheProxy: McpSkillsCache = {
     return getHostMcpSkillsCache().delete(key)
   },
   clear(): void {
-    getHostMcpSkillsCache().clear()
+    invalidateMcpSkillsExcept(new Set())
   },
   get size(): number {
     return getHostMcpSkillsCache().size
@@ -166,7 +166,10 @@ async function fetchMcpSkillsForClientImpl(
   signal: AbortSignal | undefined,
   cache: HostMcpSkillsBackingCache,
 ): Promise<Command[]> {
-  if (client.type !== 'connected') return []
+  if (client.type !== 'connected') {
+    getHostMcpSkillsState().lastGoodSkills.delete(client.name)
+    return []
+  }
   if (signal?.aborted) {
     cache.delete(client.name)
     return []

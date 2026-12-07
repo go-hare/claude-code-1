@@ -37,7 +37,59 @@ export function validatePathWithinBase(
 }
 
 const PLUGIN_ROOT_VAR_TOKEN_RE =
-  /(?:\$\{CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT)([^\s"'`;&|<>()]*)/g
+  /(?:\$\{(?:env:)?CLAUDE_PLUGIN_ROOT\}|\$CLAUDE_PLUGIN_ROOT)([^\s"'`;&|<>()]*)/g
+
+function isPathEscapingRoot(
+  resolvedRoot: string,
+  relPart: string,
+): {
+  escapes: boolean
+  candidate: string
+} {
+  const candidate = resolve(resolvedRoot, relPart)
+  const rel = relative(resolvedRoot, candidate)
+  const escapes =
+    rel === '..' ||
+    rel.startsWith(`..${sep}`) ||
+    rel.startsWith('../') ||
+    isAbsolute(rel)
+  return { escapes, candidate }
+}
+
+function tokenizeShellArgs(command: string): string[] {
+  const tokens: string[] = []
+  let current = ''
+  let quote: '"' | "'" | null = null
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!
+    if (quote !== null) {
+      if (ch === quote) {
+        quote = null
+      } else if (quote === '"' && ch === '\\' && i + 1 < command.length) {
+        current += command[++i]!
+      } else {
+        current += ch
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      continue
+    }
+    if (/\s|[;&|<>()]/.test(ch)) {
+      if (current !== '') {
+        tokens.push(current)
+        current = ''
+      }
+      continue
+    }
+    current += ch
+  }
+  if (current !== '') {
+    tokens.push(current)
+  }
+  return tokens
+}
 
 /**
  * #4 (2.1.335): Strict `CLAUDE_PLUGIN_ROOT` `../` path-containment check for
@@ -52,12 +104,10 @@ export function validatePluginRootContainment(
   | { ok: false; reason: string; offendingToken: string } {
   const resolvedRoot = resolve(pluginRoot)
   const resolvedPaths: string[] = []
-  let matchedVar = false
 
   PLUGIN_ROOT_VAR_TOKEN_RE.lastIndex = 0
   let match = PLUGIN_ROOT_VAR_TOKEN_RE.exec(commandOrPath)
   while (match !== null) {
-    matchedVar = true
     const rawToken = match[0]
     const suffix = match[1] ?? ''
     if (suffix === '' || suffix === '/' || suffix === '\\') {
@@ -66,14 +116,8 @@ export function validatePluginRootContainment(
       continue
     }
     const relPart = suffix.replace(/^[/\\]+/, '')
-    const candidate = resolve(resolvedRoot, relPart)
-    const rel = relative(resolvedRoot, candidate)
-    if (
-      rel === '..' ||
-      rel.startsWith(`..${sep}`) ||
-      rel.startsWith('../') ||
-      isAbsolute(rel)
-    ) {
+    const { escapes, candidate } = isPathEscapingRoot(resolvedRoot, relPart)
+    if (escapes) {
       return {
         ok: false,
         offendingToken: rawToken,
@@ -84,27 +128,39 @@ export function validatePluginRootContainment(
     match = PLUGIN_ROOT_VAR_TOKEN_RE.exec(commandOrPath)
   }
 
-  // Also check bare relative paths (when caller passes a file path directly rather than a shell command).
-  if (
-    !matchedVar &&
-    !commandOrPath.includes(' ') &&
-    commandOrPath.includes('..')
-  ) {
-    const candidate = resolve(resolvedRoot, commandOrPath)
-    const rel = relative(resolvedRoot, candidate)
+  // Also inspect space-separated shell tokens and bare relative paths for `..` traversal
+  // (e.g. `sh ../escape.sh`, `node "../escape.js"`, `--script=../escape.sh`).
+  for (const rawToken of tokenizeShellArgs(commandOrPath)) {
     if (
-      rel === '..' ||
-      rel.startsWith(`..${sep}`) ||
-      rel.startsWith('../') ||
-      isAbsolute(rel)
+      rawToken.includes('CLAUDE_PLUGIN_ROOT') ||
+      !rawToken.includes('..') ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawToken)
     ) {
-      return {
-        ok: false,
-        offendingToken: commandOrPath,
-        reason: `Path "${commandOrPath}" escapes CLAUDE_PLUGIN_ROOT (${resolvedRoot}) via parent directory traversal`,
-      }
+      continue
     }
-    resolvedPaths.push(candidate)
+    // Check either the whole token or the RHS of a `--flag=value` / `VAR=value` token.
+    const eqIdx = rawToken.indexOf('=')
+    const pathCandidate =
+      eqIdx > 0 && rawToken.slice(eqIdx + 1).includes('..')
+        ? rawToken.slice(eqIdx + 1)
+        : rawToken
+    if (
+      pathCandidate === '..' ||
+      /(?:^|[/\\])\.\.(?:[/\\]|$)/.test(pathCandidate)
+    ) {
+      const { escapes, candidate } = isPathEscapingRoot(
+        resolvedRoot,
+        pathCandidate,
+      )
+      if (escapes) {
+        return {
+          ok: false,
+          offendingToken: rawToken,
+          reason: `Path "${rawToken}" escapes CLAUDE_PLUGIN_ROOT (${resolvedRoot}) via parent directory traversal`,
+        }
+      }
+      resolvedPaths.push(candidate)
+    }
   }
 
   return { ok: true, resolvedPaths }

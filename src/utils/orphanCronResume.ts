@@ -22,6 +22,7 @@ export type OrphanCronCall = {
   toolUseId: string
   input: { cron?: unknown; prompt?: unknown }
   createdAt: number
+  copiedFrom?: readonly string[]
 }
 
 export type OrphanCronResult = {
@@ -39,6 +40,9 @@ export type ScannedSessionCrons = {
 type ScanMsg = {
   type?: string
   timestamp?: string
+  sessionId?: string
+  sourceSessionId?: string
+  copiedFromSessionIds?: readonly string[]
   message?: { content?: unknown }
   toolUseResult?: unknown
 }
@@ -47,15 +51,48 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
 }
 
+function resolveCurrentSessionIdForCronScan(
+  override?: string,
+): string | undefined {
+  if (override !== undefined) return override
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getSessionId } =
+      require('../bootstrap/state.js') as typeof import('../bootstrap/state.js')
+    return getSessionId()
+  } catch {
+    return undefined
+  }
+}
+
+function extractCopiedFromForScanMsg(
+  msg: ScanMsg,
+  currentSessionId: string | undefined,
+): string[] {
+  if (!currentSessionId) return []
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { extractCopiedFromSessionIds } =
+      require('./orphanAgentResume.js') as typeof import('./orphanAgentResume.js')
+    return extractCopiedFromSessionIds(msg, currentSessionId)
+  } catch {
+    return []
+  }
+}
+
 /**
  * Official Rqb cron-subset — collect CronCreate calls + results + CronDelete ids.
  */
 export function scanSessionCronsFromMessages(
   messages: readonly ScanMsg[],
+  opts?: { currentSessionId?: string },
 ): ScannedSessionCrons {
   const calls: OrphanCronCall[] = []
   const results = new Map<string, OrphanCronResult>()
   const deletedCronIds = new Set<string>()
+  const currentSessionId = resolveCurrentSessionIdForCronScan(
+    opts?.currentSessionId,
+  )
 
   for (const d of messages) {
     if (d.type === 'assistant') {
@@ -63,13 +100,19 @@ export function scanSessionCronsFromMessages(
       if (!Array.isArray(content)) continue
       const createdAt = Date.parse(d.timestamp ?? '')
       const ts = Number.isFinite(createdAt) ? createdAt : Date.now()
+      const copiedFrom = extractCopiedFromForScanMsg(d, currentSessionId)
       for (const m of content) {
         if (!isRecord(m) || m.type !== 'tool_use') continue
         const name = typeof m.name === 'string' ? m.name : ''
         const id = typeof m.id === 'string' ? m.id : ''
         const input = isRecord(m.input) ? m.input : {}
         if (id && CRON_CREATE_NAMES.has(name)) {
-          calls.push({ toolUseId: id, input, createdAt: ts })
+          calls.push({
+            toolUseId: id,
+            input,
+            createdAt: ts,
+            ...(copiedFrom.length > 0 ? { copiedFrom } : {}),
+          })
         } else if (
           CRON_DELETE_NAMES.has(name) &&
           typeof input.id === 'string'
@@ -118,6 +161,7 @@ export function resurrectSessionCronsFromScan(
       prompt: string
       createdAt: number
       recurring?: boolean
+      copiedFrom?: readonly string[]
     }) => void
     setScheduledTasksEnabled?: (enabled: boolean) => void
   },
@@ -251,6 +295,9 @@ export function resurrectSessionCronsFromScan(
       prompt,
       createdAt: call.createdAt,
       ...(recurring ? { recurring: true } : {}),
+      ...(call.copiedFrom && call.copiedFrom.length > 0
+        ? { copiedFrom: call.copiedFrom }
+        : {}),
     })
     live.add(result.id)
     resurrected++

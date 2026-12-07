@@ -77,6 +77,11 @@ import {
   takeWaitingPowerShell,
   type WaitingPowerShellLaunch,
 } from './shell/powershellProvider.js'
+import {
+  planWindowsBashCommandSplit,
+  shouldSplitWindowsBashCommand,
+} from './shell/windowsBashCommandSplit.js'
+import { quote as quoteShellArgs } from './bash/shellQuote.js'
 import type { ShellProvider, ShellType } from './shell/shellProvider.js'
 import {
   attachPidToToolMemoryCgroup,
@@ -799,14 +804,18 @@ export async function exec(
     getClaudeTempDirName(),
   )
 
-  const { commandString: builtCommand, cwdFilePath } =
-    await provider.buildExecCommand(command, {
-      id,
-      sandboxTmpDir: shouldUseSandbox ? sandboxTmpDir : undefined,
-      useSandbox: shouldUseSandbox ?? false,
-    })
+  const {
+    commandString: builtCommand,
+    cwdFilePath,
+    splitMetadata,
+  } = await provider.buildExecCommand(command, {
+    id,
+    sandboxTmpDir: shouldUseSandbox ? sandboxTmpDir : undefined,
+    useSandbox: shouldUseSandbox ?? false,
+  })
 
   let commandString = builtCommand
+  const shellPreludeParts: string[] = []
   // Official 2.1.323 #2024: upgrade bashProvider's extglob line (placed right
   // after snapshot sourcing) to disable all dangerous non-default zsh options
   // (`NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST
@@ -862,6 +871,7 @@ export async function exec(
     if (gitGrepWrapper !== null) {
       preludeParts.push(gitGrepWrapper)
     }
+    shellPreludeParts.push(...preludeParts)
     commandString = `${preludeParts.join(' && ')} && ${commandString}`
   }
 
@@ -1017,9 +1027,37 @@ export async function exec(
   }
 
   const spawnBinary = isSandboxedPowerShell ? '/bin/sh' : binShell
-  const rawShellArgs = isSandboxedPowerShell
-    ? ['-c', commandString]
-    : provider.getSpawnArgs(commandString)
+  let rawShellArgs: string[]
+  if (isSandboxedPowerShell) {
+    rawShellArgs = ['-c', commandString]
+  } else if (
+    shellType === 'bash' &&
+    !shouldUseSandbox &&
+    shouldSplitWindowsBashCommand(commandString, binShell)
+  ) {
+    // Official 2.1.335-337 (#13, #68, #219, #335): split long Windows Git Bash
+    // commands across argv pieces or return a structured refusal.
+    const plan = planWindowsBashCommandSplit({
+      quotedCommand: splitMetadata?.quotedCommand ?? quoteShellArgs([command]),
+      preludeParts: [
+        ...shellPreludeParts,
+        ...(splitMetadata?.preludeParts ?? []),
+      ],
+      cwdTrackingPart: splitMetadata?.cwdTrackingPart ?? ':',
+      hasShellPrefix:
+        splitMetadata?.hasShellPrefix ??
+        Boolean(process.env.CLAUDE_CODE_SHELL_PREFIX),
+      hasStartupFiles: Boolean(
+        splitMetadata?.hasLoginFlag || process.env.BASH_ENV,
+      ),
+    })
+    if (plan.kind === 'refused') {
+      return createFailedCommand(plan.message)
+    }
+    rawShellArgs = ['-c', plan.script, ...plan.argvPieces]
+  } else {
+    rawShellArgs = provider.getSpawnArgs(commandString)
+  }
   // #1118 SEA: when sandboxed, the outer shell spawns outside the sandbox;
   // strip login flags (-l / --login) so it does not run startup files outside.
   const shellArgs = shouldUseSandbox

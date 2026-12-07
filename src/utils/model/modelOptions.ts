@@ -915,7 +915,7 @@ export function getModelOptions(fastMode = false): ModelOption[] {
     opt =>
       opt.value === null ||
       opt.value === activeModel ||
-      !isModelRetired(opt.value),
+      isModelOptionEligibleForPicker(opt.value),
   )
   options.length = 0
   options.push(...activeFilteredOptions)

@@ -42,6 +42,7 @@ import {
   type RequestDialog,
   SANDBOX_NETWORK_ACCESS_KIND,
 } from '../../dialog/index.js'
+import { autoDefaultNudgeSpec } from '../../dialog/specs/jsuKinds.js'
 import type { SandboxNetworkAccessAsker } from '../../dialog/sandboxNetworkAccess.js'
 import type { IDESelection } from '../../hooks/useIdeSelection.js'
 import {
@@ -609,24 +610,65 @@ export function useReplStartupAndNotices(params: {
   }, [sessionStatus, waitingFor, sessionWorking, sessionWaitingFor])
 
   // densable Gm(qSn,{currentMode},{queueBehind:!0}) + Official 2.1.335/2.1.336 (#64, #189):
-  // never open the one-time prompt over history search or an active dialog/menu.
+  // never open the one-time prompt over history search or an active dialog/menu,
+  // cap retries when `~/.claude.json` is read-only/reset, and auto-dismiss when
+  // answered in a sibling terminal.
+  const autoCompactPromptAttemptsRef = useRef(0)
   useEffect(() => {
     if (getIsRemoteMode()) return
+    const promptId = 'auto_default_nudge'
+    const readAnsweredBy = (): string[] => {
+      const cfg = getGlobalConfig() as {
+        hasSeenAutoDefaultNudge?: boolean
+        autoCompactPromptAnsweredBy?: string[]
+      }
+      const list = Array.isArray(cfg.autoCompactPromptAnsweredBy)
+        ? [...cfg.autoCompactPromptAnsweredBy]
+        : []
+      if (cfg.hasSeenAutoDefaultNudge && !list.includes(promptId)) {
+        list.push(promptId)
+      }
+      return list
+    }
     if (
       !canOpenOneTimeAutoCompactPrompt({
         isSearchingHistory: Boolean(params.isSearchingHistory),
         isInputRowReplaced: isShowingLocalJSXCommand || Boolean(topDialog),
         openDialogCount: dialogStore.getState().open.length,
+        answeredBy: readAnsweredBy(),
+        promptId,
+        attemptCount: autoCompactPromptAttemptsRef.current,
       })
     ) {
       return
     }
+    autoCompactPromptAttemptsRef.current += 1
+    let stopPoller: (() => void) | null = null
+    stopPoller = createAutoCompactPromptDismissalPoller({
+      promptId,
+      readAnsweredBy,
+      onAnsweredInSibling: () => {
+        const openAutoNudge = dialogStore
+          .getState()
+          .open.find(entry => entry.kind === autoDefaultNudgeSpec.kind)
+        if (openAutoNudge) {
+          dialogStore.dismiss(openAutoNudge.id)
+        }
+      },
+    })
     void maybeRequestAutoDefaultNudge(
       requestDialog,
       () => store.getState().toolPermissionContext,
       store.setState,
       addNotification,
-    )
+    ).finally(() => {
+      stopPoller?.()
+      stopPoller = null
+    })
+    return () => {
+      stopPoller?.()
+      stopPoller = null
+    }
   }, [
     requestDialog,
     store,

@@ -18,6 +18,7 @@ const NON_BLOCKING_EVENTS = new Set<string>([
   'SessionEnd',
   'Setup',
   'StopFailure',
+  'Interrupt',
   'SubagentStart',
   'PostToolUseFailure',
   'PostCompact',

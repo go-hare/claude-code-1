@@ -92,9 +92,11 @@ import {
   extractFirstPrompt,
   findLatestMessage,
   hasMissingEarlierMessages as hasMissingEarlierMessagesInChain,
+  isExitSlashCommandEntry,
   isLegacyProgressEntry,
   isLiteLog,
   leftoverDevModsFolderMatches,
+  preservePostCompactionHeadOnReplay,
   relinkDroppedTranscriptRows,
   removeExtraFields,
   repairTranscriptMessageContent,
@@ -1418,6 +1420,10 @@ export async function loadTranscriptFile(
   latestPluginTranscriptState: TranscriptPersistedStateEntry[] | undefined
   /** Official 2.1.328 (#370/#479): true when transcript read ended short or damaged. */
   readTruncated?: boolean
+  /** Official 2.1.335 (#42): active rewind cut metadata for cloud restart/retry pruning. */
+  rewindCut?: ReturnType<CheckpointReachTracker['rewindCutOfLoad']>
+  /** Official 2.1.336 (#192): true when >5 MB pre-fold pruning ran during load. */
+  prunedBeforeFold?: boolean
 }> {
   const messages = new Map<UUID, TranscriptMessage>()
   const summaries = new Map<UUID, string>()
@@ -1474,6 +1480,7 @@ export async function loadTranscriptFile(
   const checkpoint = new CheckpointReachTracker()
   let lastNonSidechainUuid: UUID | undefined
   let readEndedEarly = false
+  let prunedBeforeFold = false
   let expectedFileSize: number | undefined
   const droppedParentMap = new Map<UUID, UUID | null>()
 
@@ -1604,8 +1611,9 @@ export async function loadTranscriptFile(
     let hasPreservedSegment = false
     let tailTorn: boolean | undefined
     let useStreamingLowMemory = opts?.lowMemoryMode === true
-    // Official DISABLE_PRECOMPACT_SKIP densable.
-    const precompactSkipDisabled = isPrecompactSkipDisabled()
+    // Official DISABLE_PRECOMPACT_SKIP densable + 2.1.336 (#207/#379).
+    const precompactSkipDisabled =
+      isPrecompactSkipDisabled() || !shouldSkipPreCompactRowsOnResume()
     if (!useStreamingLowMemory) {
       try {
         if (!precompactSkipDisabled) {
@@ -1714,6 +1722,7 @@ export async function loadTranscriptFile(
     ) {
       try {
         buf = walkChainBeforeParse(buf)
+        prunedBeforeFold = true
       } catch (walkErr) {
         if (isLowMemoryReadError(walkErr)) {
           logForDebugging(
@@ -2238,8 +2247,12 @@ export async function loadTranscriptFile(
 
   let leafUuids = new Set<UUID>()
   let hasCycle = false
+  const rewindCut = checkpoint.rewindCutOfLoad()
 
-  if (!opts?.keepAllLeaves && checkpoint.cleared) {
+  if (
+    !opts?.keepAllLeaves &&
+    (checkpoint.cleared || rewindCut?.clearedToEmpty)
+  ) {
     // Rewound to before the first message or explicitly cleared via `/clear`:
     // return empty leafUuids so removed/cleared turns do not come back on resume.
   } else if (
@@ -2260,6 +2273,23 @@ export async function loadTranscriptFile(
     ) {
       selectedUuid = lastNonSidechainUuid
     }
+    // Official 2.1.337 (#361): preserve post-compact_boundary head when replay
+    // points at a pre-compaction message UUID.
+    const replayPreservation = preservePostCompactionHeadOnReplay({
+      currentMessages: Array.from(messages.values()) as unknown as Array<{
+        uuid?: string
+        type?: string
+        subtype?: string
+      }>,
+      incomingMessageUuid: selectedUuid,
+    })
+    if (
+      replayPreservation.shouldKeepCurrentHead &&
+      replayPreservation.latestLeafUuid &&
+      messages.has(replayPreservation.latestLeafUuid as UUID)
+    ) {
+      selectedUuid = replayPreservation.latestLeafUuid as UUID
+    }
     const seen = new Set<UUID>()
     let current: TranscriptMessage | undefined = messages.get(selectedUuid)
     while (current) {
@@ -2268,7 +2298,15 @@ export async function loadTranscriptFile(
         break
       }
       seen.add(current.uuid)
-      if (current.type === 'user' || current.type === 'assistant') {
+      if (
+        (current.type === 'user' || current.type === 'assistant') &&
+        !isExitSlashCommandEntry(
+          current as unknown as {
+            type?: string
+            message?: { content?: unknown }
+          },
+        )
+      ) {
         leafUuids.add(current.uuid)
         break
       }
@@ -2348,6 +2386,8 @@ export async function loadTranscriptFile(
     pluginTranscriptStates,
     latestPluginTranscriptState,
     readTruncated: readEndedEarly,
+    rewindCut,
+    prunedBeforeFold,
   }
 
   // Official 2.1.328 (#479) `Wxe`: if the transcript read ended early (fewer
@@ -2691,11 +2731,10 @@ export async function findUnresolvedToolUse(
 ): Promise<AssistantMessage | null> {
   try {
     const transcriptPath = getTranscriptPath()
-    const { messages } = await loadTranscriptFile(transcriptPath)
+    const { messages, prunedBeforeFold } =
+      await loadTranscriptFile(transcriptPath)
 
-    let toolUseMessage = null
-
-    // Find the tool use but make sure there's not also a result
+    let toolUseMessage: TranscriptMessage | null = null
     for (const message of messages.values()) {
       if (message.type === 'assistant') {
         const content = message.message!.content
@@ -2707,26 +2746,34 @@ export async function findUnresolvedToolUse(
             }
           }
         }
-      } else if (message.type === 'user') {
-        const content = message.message!.content
-        if (Array.isArray(content)) {
-          for (const block of content as Array<{
-            type: string
-            tool_use_id: string
-          }>) {
-            if (
-              block.type === 'tool_result' &&
-              block.tool_use_id === toolUseId
-            ) {
-              // Found tool result, bail out
-              return null
-            }
-          }
-        }
       }
     }
+    if (!toolUseMessage) return null
 
-    return toolUseMessage as AssistantMessage | null
+    // Official 2.1.336 (#192): check all loaded branches AND bounded raw tail
+    // scan when >5 MB pre-fold pruning ran so finished tool calls never re-run.
+    let rawTranscriptTail: Buffer | undefined
+    if (prunedBeforeFold) {
+      try {
+        rawTranscriptTail = await readFile(transcriptPath)
+      } catch {
+        // ignore tail read error
+      }
+    }
+    const resolution = findUnresolvedToolUseAcrossBranches({
+      toolUseId,
+      loadedEntries: Array.from(messages.values()) as unknown as Record<
+        string,
+        unknown
+      >[],
+      prunedBeforeFold,
+      rawTranscriptTail,
+    })
+    if (!resolution.unresolved) {
+      return null
+    }
+
+    return toolUseMessage as AssistantMessage
   } catch {
     return null
   }

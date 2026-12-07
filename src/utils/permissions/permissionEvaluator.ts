@@ -91,14 +91,24 @@ import {
   stashHandbackClassifierResult,
 } from '../handbackClassifierResult.js'
 import {
+  type AutoModeFallbackSurface,
+  type AutoModeSafetyCheckFailureEnvironment,
+  buildAutoModeInPlaceOfClassifierDecision,
+  buildAutoModeShellReviewDecision,
   SERVER_CALL_UNAVAILABLE_INPUT_TOO_LONG,
   formatAutoModeNoServerCheckNotice,
+  formatAutoModeSafetyCheckRefusedDiagnostic,
   isConsecutiveUnavailableErrorKind,
   holdOnAutoModeUnavailable,
   denyAutoModeUnavailableStop,
   formatServerUnavailableInputTooLongDetail,
 } from './autoModeUnavailable.js'
-import { isAutoModeServerEnabled } from '../../services/api/autoModeClassifierTransport.js'
+import { describeClassifierGatewayHost } from '../../services/api/autoModeServerFallbackNotice.js'
+import {
+  isAutoModeServerEnabled,
+  isFirstPartyBehindLlmGateway,
+} from '../../services/api/autoModeClassifierTransport.js'
+import { getAPIProvider } from '../model/providers.js'
 import {
   detachedLetGoPermissionDeny,
   persistDenialState,
@@ -251,7 +261,7 @@ export const evaluateToolPermission: CanUseToolFn = async (
       : rawResult
   // Official 2.1.331 `xki` / `Vks`: enforce connector first-file-send & TOCTOU
   // argument verification when a tool declares `firstFileSend`.
-  const result =
+  let result: PermissionDecision =
     'firstFileSend' in tool
       ? applyFirstFileSendGuard(
           tool as Tool & {
@@ -267,6 +277,37 @@ export const evaluateToolPermission: CanUseToolFn = async (
           evalContext,
         )
       : escalatedResult
+
+  // Official 2.1.336 (#217): Bash/PowerShell calls carrying `allowed_domains`
+  // in auto mode must flow through the auto-mode safety classifier rather than
+  // fast-pathing past it via allow rules or hook allows.
+  if (
+    result.behavior === 'allow' &&
+    (tool.name === 'Bash' || tool.name === POWERSHELL_TOOL_NAME) &&
+    feature('TRANSCRIPT_CLASSIFIER')
+  ) {
+    const allowedDomains = (input as { allowed_domains?: unknown })
+      .allowed_domains
+    if (Array.isArray(allowedDomains) && allowedDomains.length > 0) {
+      const layeredCtx = getToolPermissionContextFromLayers(context)
+      if (getEffectivePermissionMode(tool, layeredCtx) === 'auto') {
+        const shellReview = buildAutoModeShellReviewDecision({
+          toolName: tool.name,
+          hasAllowedDomains: true,
+          command:
+            typeof (input as { command?: unknown }).command === 'string'
+              ? (input as { command: string }).command
+              : undefined,
+          updatedInput:
+            (result.updatedInput as Record<string, unknown> | undefined) ??
+            (input as Record<string, unknown>),
+        })
+        if (shellReview !== null) {
+          result = shellReview as PermissionDecision
+        }
+      }
+    }
+  }
 
   // Reset consecutive denials on any allowed tool use in auto mode.
   // This ensures that a successful tool use (even one auto-allowed by rules)
@@ -1493,6 +1534,50 @@ export const evaluateToolPermission: CanUseToolFn = async (
               throw new AbortError()
             }
           }
+          // Official 2.1.337 (#369): when auto mode's safety check is unavailable
+          // in VS Code, Claude Desktop Code tab, or background agents, ask the user
+          // in place of the classifier (`inPlaceOfClassifier: true`) instead of
+          // hard-refusing, while still refusing network/Remote Control approvals.
+          const entrypoint = process.env.CLAUDE_CODE_ENTRYPOINT
+          const fallbackSurface: AutoModeFallbackSurface | null =
+            entrypoint === 'claude-vscode'
+              ? 'vscode'
+              : entrypoint === 'claude-desktop' ||
+                  entrypoint === 'claude-desktop-3p'
+                ? 'desktop_code_tab'
+                : context.agentId !== undefined &&
+                    !layeredPermissionContext.shouldAvoidPermissionPrompts &&
+                    !context.options?.isNonInteractiveSession
+                  ? 'background_agent'
+                  : null
+          if (
+            fallbackSurface !== null &&
+            classifierOnly === undefined &&
+            effectiveModeForAuto !== 'dontAsk'
+          ) {
+            const inPlaceDecision = buildAutoModeInPlaceOfClassifierDecision({
+              toolName: tool.name,
+              surface: fallbackSurface,
+              canAskUser:
+                !layeredPermissionContext.shouldAvoidPermissionPrompts &&
+                !context.options?.isNonInteractiveSession,
+              answeredOverNetwork: context.forRemoteExecution === true,
+              heldByAutoModeDenyRule: autoModeHasDenyRules(),
+              reason: classifierResult.reason,
+            })
+            if (inPlaceDecision.behavior === 'ask') {
+              logEvent('tengu_auto_mode_fallback_to_ask', {
+                reason:
+                  'in_place_of_classifier' as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
+                toolName: sanitizeToolNameForAnalytics(tool.name),
+              })
+              return {
+                ...result,
+                ...inPlaceDecision,
+              } as PermissionDecision
+            }
+            return inPlaceDecision
+          }
           logForDebugging(
             classifierResult.retryAfterMs === undefined
               ? 'Auto mode classifier unavailable, denying with retry guidance (fail closed)'
@@ -1506,6 +1591,40 @@ export const evaluateToolPermission: CanUseToolFn = async (
             classifierResult.errorKind,
             classifierResult.retryAfterMs,
           )
+          // Official 2.1.337 (#380): attach actionable gateway / cloud-provider /
+          // self-hosted-runner diagnostic when the safety check was refused/blocked.
+          const apiProvider = getAPIProvider()
+          const diagnosticEnv: AutoModeSafetyCheckFailureEnvironment =
+            process.env.CLAUDE_CODE_SELF_HOSTED_RUNNER === '1'
+              ? { kind: 'selfHostedRunner' }
+              : isFirstPartyBehindLlmGateway() || apiProvider === 'gateway'
+                ? {
+                    kind: 'gateway',
+                    gatewayName: describeClassifierGatewayHost(),
+                  }
+                : apiProvider === 'bedrock' ||
+                    apiProvider === 'vertex' ||
+                    apiProvider === 'foundry' ||
+                    apiProvider === 'mantle'
+                  ? { kind: 'cloudProvider', provider: apiProvider }
+                  : { kind: 'firstParty' }
+          if (
+            diagnosticEnv.kind !== 'firstParty' ||
+            classifierResult.httpStatus === 401 ||
+            classifierResult.httpStatus === 403
+          ) {
+            const refusedDiagnostic =
+              formatAutoModeSafetyCheckRefusedDiagnostic({
+                environment: diagnosticEnv,
+                httpStatus: classifierResult.httpStatus,
+                refused:
+                  classifierResult.httpStatus === 401 ||
+                  classifierResult.httpStatus === 403,
+              })
+            if (!unavailableMessage.includes(refusedDiagnostic)) {
+              unavailableMessage = `${unavailableMessage} ${refusedDiagnostic}`
+            }
+          }
           const inputTooLongDetail = formatServerUnavailableInputTooLongDetail(
             classifierResult.errorKind,
           )

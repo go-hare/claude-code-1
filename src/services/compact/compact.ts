@@ -61,6 +61,7 @@ import {
 import { logForDebugging } from '../../utils/debug.js'
 import { isEnvTruthy } from '../../utils/envUtils.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
+import { isFullscreenEnvEnabled } from '../../utils/fullscreen.js'
 import {
   cacheToObject,
   cloneFileStateCache,
@@ -1023,6 +1024,27 @@ export function buildPartialPostCompactMessages(
     ...result.attachments,
     ...result.hookResults,
   ]
+}
+
+/**
+ * Official 2.1.336 #156 (`chunk-p2vgwb23.js@21352`):
+ * Outside fullscreen mode, drop retained `toolUseResult` UI payloads from
+ * pre-compaction messages so scrolled-off entries do not pin memory.
+ */
+export function stripPreCompactionToolUseResultsForNonFullscreen(
+  messages: readonly Message[],
+  isFullscreen: boolean = isFullscreenEnvEnabled(),
+): void {
+  if (isFullscreen) return
+  for (const msg of messages) {
+    if (
+      msg.type === 'user' &&
+      'toolUseResult' in msg &&
+      msg.toolUseResult !== undefined
+    ) {
+      ;(msg as { toolUseResult?: unknown }).toolUseResult = undefined
+    }
+  }
 }
 
 /** Release large tool result payloads from kept messages after compaction.

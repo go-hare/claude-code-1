@@ -25,6 +25,7 @@ import { which } from '../which.js'
 import { re } from './escapeSafeText.js'
 import { checkGitAvailable } from './gitAvailability.js'
 import { getPluginsDirectory } from './pluginDirectories.js'
+import { marketplaceUrlsMatchForTrust } from './pluginPolicy.js'
 import type {
   KnownMarketplace,
   MarketplaceSource,
@@ -701,7 +702,7 @@ function areSourcesEqual(a: MarketplaceSource, b: MarketplaceSource): boolean {
 
   switch (a.source) {
     case 'url':
-      return a.url === (b as typeof a).url
+      return marketplaceUrlsMatchForTrust(a.url, (b as typeof a).url)
     case 'github': {
       // densable x1_/DEo: (source=a, policy=b) — policy may be owner/*
       const policy = b as typeof a

@@ -7,7 +7,10 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from '../analytics/index.js'
-import { getFeatureValue_CACHED_MAY_BE_STALE } from '../analytics/growthbook.js'
+import {
+  getFeatureValue_CACHED_MAY_BE_STALE,
+  refreshGrowthBookFeatures,
+} from '../analytics/growthbook.js'
 import {
   clearClaudeAIMcpConfigsCache,
   fetchClaudeAIMcpConfigsIfEligible,
@@ -35,7 +38,7 @@ export const MCP_ADD_WEB_MAX_NAME_LENGTH = 128
 const CLAUDE_AI_CONNECTORS_URL = 'https://claude.ai/settings/connectors'
 
 export const MCP_ADD_WEB_LOCAL_ADDRESS_ERROR =
-  "claude.ai connectors are reached from Anthropic's servers, which can't reach a local, private or IPv6 address like this one. To add it to your local config, remove --web and use --transport http."
+  "claude.ai connectors connect from Anthropic's servers, which can't reach a local, private or IPv6 address like this one. To add it to your local config, remove --web and use --transport http."
 
 /** Gold `it` regex for secret-like query parameter keys. */
 export const SECRET_QUERY_PARAM_RE =
@@ -279,6 +282,19 @@ export async function runMcpAddWeb(
   opts: McpAddWebOptions = {},
 ): Promise<McpAddWebOutcome> {
   const out = opts.stdout ?? process.stdout
+  if (opts.featureEnabled === undefined) {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        refreshGrowthBookFeatures().catch(() => {}),
+        new Promise<void>(resolve => {
+          timeoutId = setTimeout(resolve, MCP_ADD_WEB_FEATURE_TIMEOUT_MS)
+        }),
+      ])
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId)
+    }
+  }
   const validation = validateMcpAddWebInputs({
     name,
     url,

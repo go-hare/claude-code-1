@@ -478,7 +478,38 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
 
     // Initialize GrowthBook so feature flags take effect in headless mode.
     // Without this, the disk cache is empty and all flags fall back to defaults.
-    void initializeGrowthBook()
+    // Official 2.1.336 (#203): skip non-essential Enterprise Admin Console
+    // initialization in sandboxed `-p`.
+    const { isSandboxedEnterprisePrintSkip } = await import(
+      './print/wave337PrintRuntime.js'
+    )
+    if (!isSandboxedEnterprisePrintSkip()) {
+      void initializeGrowthBook()
+    }
+
+    // Official 2.1.337 (#364): run Mantle 3P default model fallbacks during
+    // headless startup when `--model default` or unset on Bedrock Mantle.
+    try {
+      const { getAPIProvider } = await import('../utils/model/providers.js')
+      if (getAPIProvider() === 'mantle') {
+        const requested = options.userSpecifiedModel?.trim().toLowerCase()
+        if (!requested || requested === 'default') {
+          const { apply3PDefaultFallbacks } = await import(
+            '../utils/model/mantleFallback.js'
+          )
+          const fallbackRes = await apply3PDefaultFallbacks({
+            requestedModel: options.userSpecifiedModel,
+            headless: true,
+            provider: 'mantle',
+          })
+          for (const line of fallbackRes.lines) {
+            logForDebugging(`[mantle-fallback] ${line}`)
+          }
+        }
+      }
+    } catch {
+      // Optional 3P fallback probe
+    }
 
     if (options.resumeSessionAt && !options.resume) {
       process.stderr.write(`Error: --resume-session-at requires --resume\n`)
@@ -1046,7 +1077,12 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
         const { restoreArtifactStateOnResume } = await import(
           '../services/artifactAutoReact/conversationBoundary.js'
         )
-        restoreArtifactStateOnResume(initialMessages)
+        const restoredArtifacts = restoreArtifactStateOnResume(initialMessages)
+        setAppState(prev => ({
+          ...prev,
+          artifactReadVersions: restoredArtifacts.artifactReadVersions,
+          artifactReadObservers: restoredArtifacts.artifactReadObservers,
+        }))
       } catch {
         // Optional artifact state hydration
       }
@@ -1376,36 +1412,77 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
       }
     }
 
+    // Official 2.1.337 (#396): mark result `is_error: true` and surface error
+    // line on text/stderr exit when auto mode could not check an action.
+    let finalLastMessage = lastMessage
+    let autoModeUncheckedLine: string | undefined
+    if (finalLastMessage?.type === 'result') {
+      try {
+        const {
+          applyAutoModeUncheckedResultError,
+          getAutoModeUncheckedErrorLine,
+        } = await import('./print/wave337PrintRuntime.js')
+        const checked = applyAutoModeUncheckedResultError(
+          finalLastMessage as unknown as Record<string, unknown>,
+          {
+            outputFormat: options.outputFormat,
+            sdkUrl: options.sdkUrl,
+            isInteractiveRemoteHost: structuredIO instanceof RemoteIO,
+          },
+        )
+        autoModeUncheckedLine = getAutoModeUncheckedErrorLine(checked)
+        finalLastMessage = checked as unknown as typeof lastMessage
+      } catch {
+        // Keep original lastMessage
+      }
+    }
+
     switch (options.outputFormat) {
       case 'json':
-        if (!lastMessage || lastMessage.type !== 'result') {
+        if (!finalLastMessage || finalLastMessage.type !== 'result') {
           throw new Error('No messages returned')
         }
         if (options.verbose) {
           writeToStdout(jsonStringify(messages) + '\n')
           break
         }
-        writeToStdout(jsonStringify(lastMessage) + '\n')
+        writeToStdout(jsonStringify(finalLastMessage) + '\n')
         break
       case 'stream-json':
         // already logged above
         break
       default:
-        if (!lastMessage || lastMessage.type !== 'result') {
+        if (!finalLastMessage || finalLastMessage.type !== 'result') {
           throw new Error('No messages returned')
         }
-        textResults.printAtExit(lastMessage as PrintTextResultMessage)
+        textResults.printAtExit(finalLastMessage as PrintTextResultMessage)
+        if (autoModeUncheckedLine) {
+          process.stderr.write(`${autoModeUncheckedLine}\n`)
+        }
     }
 
     // Log headless latency metrics for the final turn
     logHeadlessProfilerTurn()
 
-    // Drain any in-flight memory extraction before shutdown. The response is
-    // already flushed above, so this adds no user-visible latency — it just
-    // delays process exit so gracefulShutdownSync's 5s failsafe doesn't kill
-    // the forked agent mid-flight. Gated by isExtractModeActive so the
-    // tengu_slate_thimble flag controls non-interactive extraction end-to-end.
-    if (feature('EXTRACT_MEMORIES') && isExtractModeActive()) {
+    // Official 2.1.328 #644 & 2.1.336 #185/#187:
+    // Abort pending background plugin fetches on one-shot `-p` exit so refused
+    // or unresolvable npm registries never stall exit up to 30s; skip waiting
+    // on background/remote status probes in nested one-shot `-p` runs.
+    const { isOneShotNestedPrintRun } = await import(
+      './print/wave337PrintRuntime.js'
+    )
+    const isOneShotNested = isOneShotNestedPrintRun({
+      hasSdkUrl: options.sdkUrl !== undefined,
+      isStreamJsonInput: typeof inputPrompt !== 'string',
+    })
+
+    // Drain any in-flight memory extraction before shutdown (skipped on nested
+    // one-shot `-p` runs so background/remote status probes never stall exit).
+    if (
+      !isOneShotNested &&
+      feature('EXTRACT_MEMORIES') &&
+      isExtractModeActive()
+    ) {
       try {
         const { drainPendingExtraction } = await import(
           '../services/extractMemories/extractMemories.js'
@@ -1416,47 +1493,16 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
       }
     }
 
-    // Official 2.1.328 #644 & 2.1.336 #185/#187:
-    // Abort pending background plugin fetches on one-shot `-p` exit so refused
-    // or unresolvable npm registries never stall exit up to 30s; skip waiting
-    // on background status probes in nested one-shot `-p` runs.
     try {
-      const { isOneShotNestedPrintRun } = await import(
-        './print/wave337PrintRuntime.js'
-      )
       const { abortPendingHeadlessPluginFetches } = await import(
         '../utils/plugins/headlessPluginInstall.js'
       )
-      const isOneShotNested = isOneShotNestedPrintRun({
-        hasSdkUrl: options.sdkUrl !== undefined,
-        isStreamJsonInput: typeof inputPrompt !== 'string',
-      })
       abortPendingHeadlessPluginFetches()
       if (!isOneShotNested) {
         await waitForHeadlessPluginInstallDrain()
       }
     } catch {
       // Non-critical at shutdown
-    }
-
-    // Official 2.1.337 (#396): mark result `is_error: true` and exit 1 when
-    // auto mode could not check an action (opt-out via CLAUDE_CODE_DISABLE_UNCHECKED_ACTIONS_ERROR=1).
-    let finalLastMessage = lastMessage
-    if (finalLastMessage?.type === 'result') {
-      try {
-        const { applyAutoModeUncheckedResultError } = await import(
-          './print/wave337PrintRuntime.js'
-        )
-        finalLastMessage = applyAutoModeUncheckedResultError(
-          finalLastMessage as unknown as Record<string, unknown>,
-          {
-            outputFormat: options.outputFormat,
-            sdkUrl: options.sdkUrl,
-          },
-        ) as unknown as typeof lastMessage
-      } catch {
-        // Keep original lastMessage
-      }
     }
 
     let exitCode =

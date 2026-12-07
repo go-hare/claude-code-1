@@ -1,6 +1,18 @@
 import * as React from 'react';
 import { useMemo, useState } from 'react';
-import { Box, Link, Pane, SearchBox, Tab, Tabs, Text, useSearchInput, useTerminalFocus } from '@anthropic/ink';
+import {
+  Box,
+  type KeyboardEvent,
+  Link,
+  Pane,
+  SearchBox,
+  Tab,
+  Tabs,
+  Text,
+  useSearchInput,
+  useTabHeaderFocus,
+  useTerminalFocus,
+} from '@anthropic/ink';
 import {
   type Command,
   type CommandResultDisplay,
@@ -46,6 +58,99 @@ export function filterHelpCommands(
   );
 }
 
+function HelpCommandsSearchBody({
+  commands,
+  emptyMessage,
+  maxVisible = 14,
+  onOwnsEscChange,
+}: {
+  commands: readonly Command[];
+  emptyMessage?: string;
+  maxVisible?: number;
+  onOwnsEscChange?: (ownsEsc: boolean) => void;
+}): React.ReactNode {
+  const { headerFocused, focusHeader } = useTabHeaderFocus();
+  const isTerminalFocused = useTerminalFocus();
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const { query, cursorOffset, handleKeyDown, handlePaste } = useSearchInput({
+    isActive: !headerFocused,
+    onExit: () => {},
+    backspaceExitsOnEmpty: false,
+  });
+  const filtered = useMemo(() => filterHelpCommands(commands, query), [commands, query]);
+  const ownsEsc = query !== '' && !headerFocused;
+  React.useEffect(() => {
+    onOwnsEscChange?.(ownsEsc);
+    return () => onOwnsEscChange?.(false);
+  }, [ownsEsc, onOwnsEscChange]);
+
+  const clampedIndex = Math.min(selectedIndex, Math.max(0, filtered.length - 1));
+  const start = Math.max(
+    0,
+    Math.min(clampedIndex - Math.floor(maxVisible / 2), Math.max(0, filtered.length - maxVisible)),
+  );
+  const visible = filtered.slice(start, start + maxVisible);
+
+  const onSearchKeyDown = (event: KeyboardEvent) => {
+    if (headerFocused || event.defaultPrevented) return;
+    if (event.key === 'down') {
+      if (filtered.length > 0) {
+        setSelectedIndex(i => Math.min(filtered.length - 1, i + 1));
+      }
+      event.preventDefault();
+      return;
+    }
+    if (event.key === 'up') {
+      if (clampedIndex <= 0) {
+        event.preventDefault();
+        focusHeader();
+        return;
+      }
+      if (filtered.length > 0) {
+        setSelectedIndex(i => Math.max(0, i - 1));
+      }
+      event.preventDefault();
+      return;
+    }
+    handleKeyDown(event);
+  };
+
+  return (
+    <Box flexDirection="column" gap={1}>
+      <SearchBox
+        query={query}
+        isFocused={!headerFocused}
+        isTerminalFocused={isTerminalFocused}
+        cursorOffset={cursorOffset}
+        isSearchLineUnpadded
+        placeholder="Search commands…"
+        autoFocus={!headerFocused}
+        onKeyDown={onSearchKeyDown}
+        onPaste={handlePaste}
+      />
+      {filtered.length === 0 ? (
+        <Text dimColor>{query ? `No commands match "${query}"` : (emptyMessage ?? 'No commands')}</Text>
+      ) : (
+        <Box flexDirection="column">
+          {visible.map((item, idx) => {
+            const focused = !headerFocused && start + idx === clampedIndex;
+            return (
+              <Box key={item.name} flexDirection="row" gap={2}>
+                <Text color={focused ? 'suggestion' : undefined} bold={focused}>
+                  {item.label}
+                </Text>
+                <Text dimColor wrap="truncate-end">
+                  {item.description}
+                </Text>
+              </Box>
+            );
+          })}
+        </Box>
+      )}
+    </Box>
+  );
+}
+
 /**
  * Official 2.1.337 (#131) `z` (`chunk-qmm749yr.js@36815`): live searchable
  * command list tab for `/help` using the single-line borderless `SearchBox`.
@@ -61,27 +166,6 @@ export function HelpCommandsSearchTab({
   maxVisible?: number;
   onOwnsEscChange?: (ownsEsc: boolean) => void;
 }): React.ReactNode {
-  const isTerminalFocused = useTerminalFocus();
-  const [selectedIndex, setSelectedIndex] = useState(0);
-  const { query, cursorOffset, handleKeyDown, handlePaste } = useSearchInput({
-    isActive: true,
-    onExit: () => {},
-    backspaceExitsOnEmpty: false,
-  });
-  const filtered = useMemo(() => filterHelpCommands(commands, query), [commands, query]);
-  const ownsEsc = query !== '';
-  React.useEffect(() => {
-    onOwnsEscChange?.(ownsEsc);
-    return () => onOwnsEscChange?.(false);
-  }, [ownsEsc, onOwnsEscChange]);
-
-  const clampedIndex = Math.min(selectedIndex, Math.max(0, filtered.length - 1));
-  const start = Math.max(
-    0,
-    Math.min(clampedIndex - Math.floor(maxVisible / 2), Math.max(0, filtered.length - maxVisible)),
-  );
-  const visible = filtered.slice(start, start + maxVisible);
-
   if (commands.length === 0 && emptyMessage) {
     return (
       <Box flexDirection="column">
@@ -91,57 +175,12 @@ export function HelpCommandsSearchTab({
   }
 
   return (
-    <Box
-      flexDirection="column"
-      gap={1}
-      onKeyDown={event => {
-        if (event.defaultPrevented) return;
-        if (event.key === 'down') {
-          if (filtered.length > 0) {
-            setSelectedIndex(i => Math.min(filtered.length - 1, i + 1));
-          }
-          event.preventDefault();
-          return;
-        }
-        if (event.key === 'up') {
-          if (filtered.length > 0) {
-            setSelectedIndex(i => Math.max(0, i - 1));
-          }
-          event.preventDefault();
-          return;
-        }
-        handleKeyDown(event);
-      }}
-      onPaste={handlePaste}
-    >
-      <SearchBox
-        query={query}
-        isFocused
-        isTerminalFocused={isTerminalFocused}
-        cursorOffset={cursorOffset}
-        isSearchLineUnpadded
-        placeholder="Search commands…"
-      />
-      {filtered.length === 0 ? (
-        <Text dimColor>{query ? `No commands match "${query}"` : (emptyMessage ?? 'No commands')}</Text>
-      ) : (
-        <Box flexDirection="column">
-          {visible.map((item, idx) => {
-            const focused = start + idx === clampedIndex;
-            return (
-              <Box key={item.name} flexDirection="row" gap={2}>
-                <Text color={focused ? 'suggestion' : undefined} bold={focused}>
-                  {item.label}
-                </Text>
-                <Text dimColor wrap="truncate-end">
-                  {item.description}
-                </Text>
-              </Box>
-            );
-          })}
-        </Box>
-      )}
-    </Box>
+    <HelpCommandsSearchBody
+      commands={commands}
+      emptyMessage={emptyMessage}
+      maxVisible={maxVisible}
+      onOwnsEscChange={onOwnsEscChange}
+    />
   );
 }
 

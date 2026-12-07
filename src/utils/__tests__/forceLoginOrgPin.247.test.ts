@@ -59,7 +59,7 @@ describe('forceLoginOrgUUID pin (densable J$)', () => {
 
   test('membership is a list check, not string equality', async () => {
     const body = await validateBody()
-    expect(body).toContain('permittedOrgUuids.includes(tokenOrgUuid)')
+    expect(body).toContain('matchesOrgUuidPin(tokenOrgUuid, permittedOrgUuids)')
     // The old `tokenOrgUuid === requiredOrgUuid` compared a UUID against the
     // whole pin and would never match an array.
     expect(body).not.toContain('tokenOrgUuid === requiredOrgUuid')

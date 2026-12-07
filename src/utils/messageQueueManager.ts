@@ -136,6 +136,26 @@ export function shouldSuppressNotificationAtUsageLimit(
   )
 }
 
+export function isSessionBlockedAtUsageLimit(): boolean {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { currentLimits } =
+      require('../services/claudeAiLimits.js') as typeof import('../services/claudeAiLimits.js')
+    if (currentLimits.status !== 'rejected' || currentLimits.isUsingOverage) {
+      return false
+    }
+    if (
+      typeof currentLimits.resetsAt === 'number' &&
+      currentLimits.resetsAt * 1000 <= Date.now()
+    ) {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 // ============================================================================
 // Logging helper (densable Qvo — session.append { door: 'queue' } writer)
 // ============================================================================
@@ -1054,9 +1074,15 @@ export class MessageQueueInstance {
         ? getTurnAttributionKey()
         : undefined)
     const stamped = withMainThreadAgentId(stripPeerCommandHopChain(queued))
+    const usageLimitChecked = shouldSuppressNotificationAtUsageLimit(
+      stamped,
+      isSessionBlockedAtUsageLimit(),
+    )
+      ? markRepeatsUsageLimitAlert(stamped)
+      : stamped
     const baseEntry = attachQueueItemToken({
-      ...stamped,
-      priority: stamped.priority ?? 'later',
+      ...usageLimitChecked,
+      priority: usageLimitChecked.priority ?? 'later',
       ...(inheritedKey !== undefined
         ? { inheritedTurnAttributionKey: inheritedKey }
         : {}),

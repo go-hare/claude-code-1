@@ -147,21 +147,21 @@ export function collectPostCompactDiscoveredMcpTools(
     if (msg.type === 'attachment') {
       const att = msg.attachment as {
         type?: string
+        addedNames?: unknown
         addedTools?: unknown
         surfacedNames?: unknown
       }
       if (att?.type === 'deferred_tools_delta') {
-        if (Array.isArray(att.addedTools)) {
-          for (const name of att.addedTools) {
-            if (typeof name === 'string' && name.startsWith('mcp__')) {
-              discovered.add(name)
-            }
-          }
-        }
-        if (Array.isArray(att.surfacedNames)) {
-          for (const name of att.surfacedNames) {
-            if (typeof name === 'string' && name.startsWith('mcp__')) {
-              discovered.add(name)
+        for (const list of [
+          att.addedNames,
+          att.addedTools,
+          att.surfacedNames,
+        ]) {
+          if (Array.isArray(list)) {
+            for (const name of list) {
+              if (typeof name === 'string' && name.startsWith('mcp__')) {
+                discovered.add(name)
+              }
             }
           }
         }

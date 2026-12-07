@@ -10,8 +10,12 @@ import { RAW_GIT_DIFF_FLAGS } from '../git.js'
 const ROOT = join(import.meta.dir, '../../..')
 
 describe('densable gnr RAW_GIT_DIFF_FLAGS', () => {
-  test('equals densable gnr=["--no-ext-diff","--no-textconv"]', () => {
-    expect([...RAW_GIT_DIFF_FLAGS]).toEqual(['--no-ext-diff', '--no-textconv'])
+  test('equals densable gnr=["--no-ext-diff","--no-textconv","--no-color"]', () => {
+    expect([...RAW_GIT_DIFF_FLAGS]).toEqual([
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-color',
+    ])
   })
 
   test('preserveGitStateForIssue uses RAW_GIT_DIFF_FLAGS on diff + format-patch', () => {

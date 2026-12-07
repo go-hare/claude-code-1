@@ -780,10 +780,16 @@ export const ArtifactTool = buildTool({
       const readMeta = content.read as typeof content.read & {
         audience?: string
         folder_audience?: ArtifactFolderAudience
+        isSharedLive?: boolean
+        shared_live?: boolean
       }
       const readVisNote = formatArtifactPublishVisibilityNote(
         readMeta.audience,
         readMeta.folder_audience,
+        {
+          isSharedLive:
+            readMeta.isSharedLive === true || readMeta.shared_live === true,
+        },
       )
       const readVisSuffix = readVisNote ? `\n\n${readVisNote}` : ''
       return {
@@ -941,10 +947,16 @@ export const ArtifactTool = buildTool({
     const contentMeta = content as ArtifactOutput & {
       audience?: string
       folder_audience?: ArtifactFolderAudience
+      isSharedLive?: boolean
+      shared_live?: boolean
     }
     const visibilityNote = formatArtifactPublishVisibilityNote(
       contentMeta.audience,
       contentMeta.folder_audience,
+      {
+        isSharedLive:
+          contentMeta.isSharedLive === true || contentMeta.shared_live === true,
+      },
     )
     const visibilitySuffix = visibilityNote ? `\n\n${visibilityNote}` : ''
     return {

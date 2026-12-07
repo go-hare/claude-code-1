@@ -96,6 +96,9 @@ export async function runInteractiveSetupScreens(params: {
   startupProvider: APIProvider;
   codeModeDecision: CodeModeDecision;
   setRemoteControl: (val: boolean) => void;
+  allowedTools?: readonly string[];
+  disallowedTools?: readonly string[];
+  baseTools?: readonly string[];
 }): Promise<{
   exitedEarly: boolean;
   root: Root;
@@ -181,13 +184,17 @@ export async function runInteractiveSetupScreens(params: {
   // Answering No leaves out that directory and continues starting the session
   // (`Started without --add-dir ...`); pressing Esc exits cleanly.
   if (addDir.length > 0) {
-    const [{ folderToTrustBeforeAdding }, { AddedFolderTrustPrompt }, { setStartupLeftOutAddDirs }] = await Promise.all(
-      [
-        import('../../commands/add-dir/validation.js'),
-        import('../../commands/add-dir/add-dir.js'),
-        import('../../bootstrap/state/sessionLifecycle.js'),
-      ],
-    );
+    const [
+      { folderToTrustBeforeAdding },
+      { AddedFolderTrustPrompt },
+      { getStartupLeftOutAddDirs, setStartupLeftOutAddDirs },
+      { formatResumeToolListFlags },
+    ] = await Promise.all([
+      import('../../commands/add-dir/validation.js'),
+      import('../../commands/add-dir/add-dir.js'),
+      import('../../bootstrap/state/sessionLifecycle.js'),
+      import('./permissionsAndTools.js'),
+    ]);
     const seenTrustedPaths = new Set<string>();
     const keptAddDirs: string[] = [];
     const leftOutAddDirs: string[] = [];
@@ -210,8 +217,14 @@ export async function runInteractiveSetupScreens(params: {
         />
       ));
       if (outcome === 'exit') {
+        const resumeToolFlags = formatResumeToolListFlags({
+          allowedTools: params.allowedTools,
+          disallowedTools: params.disallowedTools,
+          tools: params.baseTools,
+        });
+        const resumeFlagSuffix = resumeToolFlags ? ` (${resumeToolFlags})` : '';
         await gracefulShutdown(1, 'other', {
-          finalMessage: `To go on without it, start again with the same flags but without --add-dir ${rawDir}. Add --resume to pick up an earlier conversation.`,
+          finalMessage: `To go on without it, start again with the same flags but without --add-dir ${rawDir}. Add --resume${resumeFlagSuffix} to pick up an earlier conversation.`,
         });
         return {
           exitedEarly: true,
@@ -236,8 +249,9 @@ export async function runInteractiveSetupScreens(params: {
     if (leftOutAddDirs.length > 0) {
       addDir.splice(0, addDir.length, ...keptAddDirs);
       setStartupLeftOutAddDirs(leftOutAddDirs);
+      const recordedLeftOut = getStartupLeftOutAddDirs();
       process.stderr.write(
-        chalk.yellow(`Started without --add-dir ${leftOutAddDirs.join(', ')} (use /add-dir to add a directory).\n`),
+        chalk.yellow(`Started without --add-dir ${recordedLeftOut.join(', ')} (use /add-dir to add a directory).\n`),
       );
     }
   }

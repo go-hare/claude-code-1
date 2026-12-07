@@ -1279,15 +1279,31 @@ export function isMcpServerAllowedByPolicy(
   }
 
   const rawSettings = getMcpAllowlistSettings() as SettingsJson & {
-    mcp?: { localStdioEnabled?: boolean }
+    mcp?: {
+      localStdioEnabled?: boolean
+      allowedPluginServers?: ReadonlyArray<{ serverUrl: string }>
+    }
     localStdioEnabled?: boolean
   }
-  const localStdioDisabled =
-    rawSettings.localStdioEnabled === false ||
-    rawSettings.mcp?.localStdioEnabled === false
+  const hasAdminMcpPolicy =
+    rawSettings.localStdioEnabled !== undefined ||
+    rawSettings.mcp?.localStdioEnabled !== undefined ||
+    rawSettings.mcp?.allowedPluginServers !== undefined
+  const projectedAdminPolicy = hasAdminMcpPolicy
+    ? projectEnterpriseAdminConsoleMcpPolicy(
+        {
+          localStdioEnabled:
+            rawSettings.localStdioEnabled ?? rawSettings.mcp?.localStdioEnabled,
+          allowedPluginServers: rawSettings.mcp?.allowedPluginServers,
+        },
+        {
+          thirdParty: rawSettings.mcp?.allowedPluginServers !== undefined,
+          policyActive: true,
+        },
+      )
+    : undefined
   const effectiveAllowedMcpServers =
-    rawSettings.allowedMcpServers ??
-    (localStdioDisabled ? [{ serverUrl: '*' }] : undefined)
+    rawSettings.allowedMcpServers ?? projectedAdminPolicy?.allowedMcpServers
 
   if (!effectiveAllowedMcpServers) {
     return true // No allowlist restrictions (undefined)
@@ -3055,9 +3071,41 @@ export const doesEnterpriseMcpConfigExist: (() => boolean) & {
  * Users can still add their own MCP servers and deny servers via deniedMcpServers.
  */
 export function shouldAllowManagedMcpServersOnly(): boolean {
-  return (
-    getSettingsForSource('policySettings')?.allowManagedMcpServersOnly === true
-  )
+  const policySettings = getSettingsForSource('policySettings') as
+    | (SettingsJson & {
+        mcp?: {
+          localStdioEnabled?: boolean
+          allowedPluginServers?: ReadonlyArray<{ serverUrl: string }>
+        }
+        localStdioEnabled?: boolean
+      })
+    | undefined
+  if (policySettings?.allowManagedMcpServersOnly === true) {
+    return true
+  }
+  if (
+    policySettings &&
+    (policySettings.localStdioEnabled !== undefined ||
+      policySettings.mcp?.localStdioEnabled !== undefined ||
+      policySettings.mcp?.allowedPluginServers !== undefined)
+  ) {
+    const projected = projectEnterpriseAdminConsoleMcpPolicy(
+      {
+        localStdioEnabled:
+          policySettings.localStdioEnabled ??
+          policySettings.mcp?.localStdioEnabled,
+        allowedPluginServers: policySettings.mcp?.allowedPluginServers,
+      },
+      {
+        thirdParty: policySettings.mcp?.allowedPluginServers !== undefined,
+        policyActive: true,
+      },
+    )
+    if (projected.allowManagedMcpServersOnly === true) {
+      return true
+    }
+  }
+  return false
 }
 
 /**

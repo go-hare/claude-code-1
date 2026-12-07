@@ -85,6 +85,7 @@ export function FileEditToolUseRejectedMessage({
           filePath={file_path}
           firstLine={firstLine}
           fileContent={fileContent}
+          verbose={verbose}
         />
       </Box>
     </MessageResponse>

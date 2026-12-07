@@ -332,17 +332,53 @@ function emitOrphanLf(
   }
 }
 
-/** densable print.ts nSm — meta reminder after worker restart orphan stop. */
+/** densable print.ts nSm + 2.1.337 #324 — meta reminder after worker restart orphan stop. */
 export function formatWorkerRestartOrphanReminder(
-  tasks: ReadonlyArray<{ task_id: string; description?: string }>,
+  tasks: ReadonlyArray<{
+    task_id: string
+    description?: string
+    task_type?: string
+    workflow_run_id?: string
+    agent_type?: string
+  }>,
+  opts?: {
+    hasTool?: (toolName: string) => boolean
+    resumableAgentIds?: ReadonlySet<string>
+    autoResumingIds?: ReadonlySet<string>
+    excludedAgentIds?: readonly string[]
+    isDiskless?: boolean
+  },
 ): string {
+  const hasTypedOrphans = tasks.some(
+    t =>
+      t.task_type !== undefined ||
+      t.workflow_run_id !== undefined ||
+      t.agent_type !== undefined,
+  )
+  const recoveryNotice = hasTypedOrphans
+    ? buildContainerRestartOrphanNotice(
+        tasks.map(t => ({
+          task_id: t.task_id,
+          task_type: t.task_type ?? 'unknown',
+          ...(t.description !== undefined
+            ? { description: t.description }
+            : {}),
+          ...(t.workflow_run_id !== undefined
+            ? { workflow_run_id: t.workflow_run_id }
+            : {}),
+          ...(t.agent_type !== undefined ? { agent_type: t.agent_type } : {}),
+        })),
+        opts?.hasTool ?? (name => name === 'Workflow'),
+        opts,
+      )
+    : 'Re-create them if still needed.'
   return (
     `<system-reminder>\n` +
     `The container was restarted. The following background tasks were running and are now stopped:\n` +
     `${tasks
       .map(t => `- ${t.description || '(no description)'} (task ${t.task_id})`)
       .join('\n')}\n` +
-    `Re-create them if still needed.\n` +
+    `${recoveryNotice}\n` +
     `</system-reminder>`
   )
 }
@@ -361,28 +397,72 @@ export function emitWorkerRestartOrphanStopped(
   })
 }
 
+export type RestoredWorkerRestartOrphan = {
+  task_id: string
+  description?: string
+  task_type?: string
+  workflow_run_id?: string
+  agent_type?: string
+}
+
 /**
  * densable print.ts merge of running_background_tasks +
  * orphaned_background_tasks_pending_notification (task_id keyed; prefer
- * description when present).
+ * description and workflow/agent metadata when present).
  */
 export function mergeRestoredWorkerRestartOrphans(
   running: unknown,
   pending: unknown,
-): Array<{ task_id: string; description?: string }> {
+): RestoredWorkerRestartOrphan[] {
   const runningList = Array.isArray(running) ? running : []
   const pendingList = Array.isArray(pending) ? pending : []
-  const byId = new Map<string, { task_id: string; description?: string }>()
+  const byId = new Map<string, RestoredWorkerRestartOrphan>()
   for (const raw of [...pendingList, ...runningList]) {
     if (!raw || typeof raw !== 'object') continue
-    const taskId = (raw as { task_id?: unknown }).task_id
+    const rec = raw as {
+      task_id?: unknown
+      description?: unknown
+      task_type?: unknown
+      workflow_run_id?: unknown
+      agent_type?: unknown
+    }
+    const taskId = rec.task_id
     if (typeof taskId !== 'string' || !taskId) continue
-    const descriptionRaw = (raw as { description?: unknown }).description
     const description =
-      typeof descriptionRaw === 'string' ? descriptionRaw : undefined
+      typeof rec.description === 'string' ? rec.description : undefined
+    const taskType =
+      typeof rec.task_type === 'string' ? rec.task_type : undefined
+    const workflowRunId =
+      typeof rec.workflow_run_id === 'string' ? rec.workflow_run_id : undefined
+    const agentType =
+      typeof rec.agent_type === 'string' ? rec.agent_type : undefined
     const prev = byId.get(taskId)
-    if (!prev || (!prev.description && description)) {
-      byId.set(taskId, { task_id: taskId, description })
+    if (!prev) {
+      byId.set(taskId, {
+        task_id: taskId,
+        ...(description !== undefined ? { description } : {}),
+        ...(taskType !== undefined ? { task_type: taskType } : {}),
+        ...(workflowRunId !== undefined
+          ? { workflow_run_id: workflowRunId }
+          : {}),
+        ...(agentType !== undefined ? { agent_type: agentType } : {}),
+      })
+    } else {
+      const nextDescription = prev.description || description
+      const nextTaskType = prev.task_type || taskType
+      const nextWorkflowRunId = prev.workflow_run_id || workflowRunId
+      const nextAgentType = prev.agent_type || agentType
+      byId.set(taskId, {
+        task_id: taskId,
+        ...(nextDescription !== undefined
+          ? { description: nextDescription }
+          : {}),
+        ...(nextTaskType !== undefined ? { task_type: nextTaskType } : {}),
+        ...(nextWorkflowRunId !== undefined
+          ? { workflow_run_id: nextWorkflowRunId }
+          : {}),
+        ...(nextAgentType !== undefined ? { agent_type: nextAgentType } : {}),
+      })
     }
   }
   return Array.from(byId.values())
@@ -1224,16 +1304,56 @@ export async function runOrphanAgentResumePass(input: {
     skipped: boolean
   }
 }> {
-  // Official Pqb before kqb — session-scoped cron resurrection.
+  // Official Pqb before kqb — session-scoped cron resurrection (with #320
+  // forked-session copied-cron partition & deferred handoff).
   let crons:
     | { scanned: number; resurrected: number; skipped: number }
     | undefined
   if (input.resurrectCrons !== false) {
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { runOrphanCronResumePass } =
+      const { scanSessionCronsFromMessages, resurrectSessionCronsFromScan } =
         require('./orphanCronResume.js') as typeof import('./orphanCronResume.js')
-      crons = runOrphanCronResumePass(input.messages)
+      const scan = scanSessionCronsFromMessages(input.messages)
+      const { copied, own } = partitionCopiedSessionCrons(scan.calls)
+      const ownResult = resurrectSessionCronsFromScan({ ...scan, calls: own })
+      let resurrected = ownResult.resurrected
+      let skipped = ownResult.skipped
+      if (copied.length > 0) {
+        const handoff = await deferCopiedSessionCrons(copied, {
+          listLiveSessions: async () => {
+            const { listAllLiveSessions } = await import('./udsClient.js')
+            const live = await listAllLiveSessions().catch(() => [])
+            return live.flatMap(s =>
+              s.sessionId
+                ? [
+                    {
+                      sessionId: s.sessionId,
+                      pid: s.pid,
+                      ...(s.parkedJobId !== undefined
+                        ? { parkedJobId: s.parkedJobId }
+                        : {}),
+                    },
+                  ]
+                : [],
+            )
+          },
+          resurrect: readyCalls => {
+            const res = resurrectSessionCronsFromScan({
+              ...scan,
+              calls: readyCalls,
+            })
+            resurrected += res.resurrected
+            skipped += res.skipped
+          },
+        })
+        skipped += handoff.deferredBlocked.length
+      }
+      crons = {
+        scanned: scan.calls.length,
+        resurrected,
+        skipped,
+      }
     } catch {
       crons = { scanned: 0, resurrected: 0, skipped: 0 }
     }
@@ -1940,7 +2060,7 @@ export function buildContainerRestartOrphanNotice(
  * while its source session is still running.
  */
 export type CopiedSessionCronCall = {
-  id: string
+  id?: string
   copiedFrom?: readonly string[]
 }
 

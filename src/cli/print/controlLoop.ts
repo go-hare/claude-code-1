@@ -25,10 +25,14 @@ import type {
   SDKControlRequest,
   StdoutMessage,
 } from 'src/entrypoints/sdk/controlTypes.js'
+import { buildModelSessionMetadataFrame } from './wave337PrintRuntime.js'
 import {
-  buildModelSessionMetadataFrame,
-  SendNowAndDrainLatch,
-} from './wave337PrintRuntime.js'
+  clientInterruptLabel,
+  createInterruptAbortReason,
+  NO_INTERRUPT_SENTINEL,
+  remoteCancelAbortReason,
+  remoteRewindAbortReason,
+} from 'src/utils/hooks/interruptReason.js'
 import { markPrintInputClosed } from 'src/bootstrap/state.js'
 import { logError } from 'src/utils/log.js'
 import {
@@ -65,10 +69,7 @@ import {
   setSpawnedTurnTakenCallback,
 } from 'src/utils/plugins/functionHooksModules.js'
 import { settlePollEventsDiscardedUndelivered } from 'src/cli/printControlExtras.js'
-import {
-  createAbortErrorReason,
-  createAbortController,
-} from 'src/utils/abortController.js'
+import { createAbortController } from 'src/utils/abortController.js'
 import type { Message } from 'src/types/message.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { errorMessage } from '../../utils/errors.js'
@@ -148,7 +149,7 @@ export function startControlInputLoop(
     let initialized = false
     const midTurnHookRunner = createMidTurnHookRunner()
     const inFlightControlRequests = new Map<string, AbortController>()
-    const sendNowDrainLatch = new SendNowAndDrainLatch()
+    const sendNowDrainLatch = streamCtx.sendNowDrainLatch
     logForDiagnosticsNoPII('info', 'cli_message_loop_started')
     for await (const message of streamCtx.structuredIO.structuredInput) {
       // Non-user events are handled inline (no queue). started→completed in
@@ -234,11 +235,31 @@ export function startControlInputLoop(
               interruptReq.send_now === true &&
               interruptReq.cancel_queued !== true
             ) {
+              // Official 2.1.335 (#11): tag Send Now abort with NO_INTERRUPT_SENTINEL
+              // via clientInterruptLabel so Interrupt hooks do not fire on Send Now.
+              const sendNowInterruptLabel = clientInterruptLabel({
+                source: 'user',
+                isSendNow: true,
+              })
+              const sendNowAbortReason = createInterruptAbortReason(
+                undefined,
+                sendNowInterruptLabel === NO_INTERRUPT_SENTINEL
+                  ? NO_INTERRUPT_SENTINEL
+                  : sendNowInterruptLabel,
+              )
+              const sendNowAbortProxy = streamCtx.abortController
+                ? ({
+                    signal: streamCtx.abortController.signal,
+                    abort: () => {
+                      streamCtx.abortController?.abort(sendNowAbortReason)
+                    },
+                  } as AbortController)
+                : undefined
               const sendNowRes = handleHeadlessSendNow({
                 queuedCommands: getCommandQueueSnapshot(),
                 pressedUuid: interruptReq.message_uuid,
                 turnUnderWay: Boolean(streamCtx.abortController),
-                abortController: streamCtx.abortController,
+                abortController: sendNowAbortProxy,
                 deliver: () => {
                   const movedBash = backgroundForegroundBashToDeliverMessage(
                     streamCtx.getAppState,
@@ -275,7 +296,6 @@ export function startControlInputLoop(
                 !streamCtx.abortController.signal.aborted) ||
                 sendNowDrainLatch.shouldPropagateStopAfterSendNow(),
             )
-            sendNowDrainLatch.resetOnTurnFinally()
             if (
               streamCtx.mcpStartupAbortRef.current &&
               !streamCtx.mcpStartupAbortRef.current.signal.aborted
@@ -299,10 +319,20 @@ export function startControlInputLoop(
                   settlePollEventsDiscardedUndelivered(commands, reason)
                 },
               })
-              streamCtx.abortController.abort(
-                createAbortErrorReason('user-cancel'),
+              // Official 2.1.335 (#11): tag remote interrupt abort with remoteCancelAbortReason.
+              streamCtx.abortController.abort(remoteCancelAbortReason('user'))
+              void streamCtx.hostEngine.interrupt('remote-cancel')
+              // Official 2.1.335 (#26) / 2.1.336 (#144) / 2.1.337 (#356):
+              // record durable stop retirement row for Esc/parked-permission stop.
+              const pendingAction =
+                streamCtx.structuredIO.getFirstPendingActionDetails()
+              void streamCtx.stopRetirementTracker.recordStopRow(
+                pendingAction ? 'parked_permission_stopped' : 'esc_stopped',
+                {
+                  requestId: msg.request_id,
+                  toolUseId: pendingAction?.tool_use_id,
+                },
               )
-              void streamCtx.hostEngine.interrupt('user-cancel')
               // Official 2.1.332 (#64): persist buffered transcript messages
               // when an active turn (e.g. a running Code Mode script) is
               // stopped in `claude -p` / Agent SDK so Claude's last reply is
@@ -356,8 +386,28 @@ export function startControlInputLoop(
                   },
                 })
               }
-              // #1634: interrupt arriving while a turn is queued/waiting (e.g.
-              // right after set_model) must cancel the pending queued message.
+              // #1634 & 2.1.336 (#152): note pre-turn interrupt ahead of queued
+              // user message and record durable pre-reply / parked-permission stop.
+              const pendingAction =
+                streamCtx.structuredIO.getFirstPendingActionDetails()
+              const queuedAhead = getCommandQueue().find(
+                c => c.mode === 'prompt' && !c.isMeta,
+              )
+              if (!cancelQueued) {
+                streamCtx.preTurnInterruptSpares.noteInterruptAheadOfTurn(
+                  queuedAhead?.uuid,
+                )
+              }
+              void streamCtx.stopRetirementTracker.recordStopRow(
+                pendingAction
+                  ? 'parked_permission_stopped'
+                  : 'pre_reply_cancelled',
+                {
+                  requestId: msg.request_id,
+                  toolUseId: pendingAction?.tool_use_id,
+                  userMessageUuid: queuedAhead?.uuid,
+                },
+              )
               streamCtx.printPrewait?.interruptBeforeArm(getCommandQueue())
               interruptReceipt = buildHeadlessInterruptReceipt({
                 cancelQueued,
@@ -369,7 +419,7 @@ export function startControlInputLoop(
                   settlePollEventsDiscardedUndelivered(commands, reason)
                 },
               })
-              void streamCtx.hostEngine.interrupt('user-cancel')
+              void streamCtx.hostEngine.interrupt('remote-cancel')
             }
             // Official 2.1.328 (`chunk@323105654.js:827500`): respect
             // `spare_background_tasks: true` — only sweep running background
@@ -429,7 +479,10 @@ export function startControlInputLoop(
             if (streamCtx.abortController) {
               streamCtx.sessionStoppedAfterRestart = true
               markSessionStoppedForPluginInput()
-              streamCtx.abortController.abort()
+              // Official 2.1.335 (#11): tag session end_session abort with remoteCancelAbortReason('session').
+              streamCtx.abortController.abort(
+                remoteCancelAbortReason('session'),
+              )
             } else {
               streamCtx.sessionStoppedAfterRestart = true
               // Official 2.1.326 #95: if Stop arrived while restarting and the
@@ -743,6 +796,13 @@ export function startControlInputLoop(
               req.interrupt_if_running === true &&
               (streamCtx.running || streamCtx.abortController)
             ) {
+              // Official 2.1.335 (#11): tag remote rewind abort with remoteRewindAbortReason().
+              if (
+                streamCtx.abortController &&
+                !streamCtx.abortController.signal.aborted
+              ) {
+                streamCtx.abortController.abort(remoteRewindAbortReason())
+              }
               void streamCtx.hostEngine.interrupt('remote-cancel')
               await interruptAndWaitForRewindSettlement({
                 getAbortController: () => streamCtx.abortController,
@@ -1035,6 +1095,9 @@ export function startControlInputLoop(
         skipSubmissionHooks?: boolean
         additionalContexts?: readonly string[]
       }): Promise<void> => {
+        if (!isSyntheticUserMsg) {
+          streamCtx.usageLimitNotificationGuard.clearUsageLimit()
+        }
         const resolvedContent = await resizeInboundImageBlocks(
           await resolveAndPrepend(
             userMsg,
@@ -1351,6 +1414,7 @@ export function startControlInputLoop(
       streamCtx.unregisterHookHeartbeatSink?.()
       streamCtx.drainPrintSdkEvents()
       streamCtx.output.done()
+      streamCtx.interruptedResultWait.end()
     }
   })()
 }

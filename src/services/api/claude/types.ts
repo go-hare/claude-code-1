@@ -109,6 +109,18 @@ export class ToolSearchRefusalError extends Error {
   }
 }
 
+/**
+ * Official 2.1.337 (#362): thrown when the API rejects an advisor model/tool
+ * with HTTP 400 so the caller retries cleanly with `disableAdvisor: true`
+ * (stripping the `advisor_20260301` tool, instructions, and beta header).
+ */
+export class AdvisorRejectionError extends Error {
+  constructor(cause: unknown) {
+    super('advisor rejected; retrying without advisor', { cause })
+    this.name = 'AdvisorRejectionError'
+  }
+}
+
 /** Official c0e — output-content-filter streaming retry cap (#14). */
 export const OUTPUT_FILTERED_RETRY_CAP = 1
 
@@ -136,6 +148,9 @@ export type Options = {
   fallbackModel?: string
   _availabilityFallbackRetried?: boolean
   _toolSearchRefusalRetried?: boolean
+  /** Official 2.1.337 (#362): explicitly disable advisor (no experiment fallback, no tool, no beta). */
+  disableAdvisor?: boolean
+  _advisorRejectionRetried?: boolean
   onStreamingFallback?: () => void
   querySource: QuerySource
   agents: AgentDefinition[]

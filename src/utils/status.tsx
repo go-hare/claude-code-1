@@ -6,12 +6,14 @@ import type { MCPServerConnection } from '../services/mcp/types.js';
 import { isOAuthRefreshTokenDead, isStoredOAuthRefreshTokenCleared } from './accountOnHold.js';
 import { describeAnthropicProfile, isProfileAuthActive, isUsableStoredClaudeAiLogin } from './anthropicProfile.js';
 import {
+  ENTERPRISE_ADMIN_CONSOLE_SIGN_IN_NOTICE,
   getAccountInformation,
   getClaudeAIOAuthTokens,
   getOauthAccountInfo,
   getSubscriptionType,
   isAnthropicAuthEnabled,
   isClaudeAISubscriber,
+  isEnterpriseAdminConsoleSignIn,
 } from './auth.js';
 import { getSecureStorage } from './secureStorage/index.js';
 import { getLargeMemoryFiles, getMemoryFiles, MAX_MEMORY_CHARACTER_COUNT } from './claudemd.js';
@@ -20,6 +22,8 @@ import { getAWSRegion, getDefaultVertexRegion, isEnvTruthy } from './envUtils.js
 import { getDisplayPath } from './file.js';
 import { formatNumber } from './format.js';
 import { getGatewayAuth } from './gatewayEnv.js';
+import { describeGatewayIdpSignIn, describeHybridGatewayAuth, shownAwsProfile } from './hybridStatus.js';
+import { getActiveGatewayIdpSession } from '../services/oauth/gatewayIdp.js';
 import { getIdeClientName, type IDEExtensionInstallationStatus, isJetBrainsIde, toIDEDisplayName } from './ide.js';
 import { describeLoadedClientDataStatus } from './clientDataUrlCore.js';
 import { getClaudeAiUserDefaultModelDescription, modelDisplayString } from './model/model.js';
@@ -1034,18 +1038,7 @@ export async function loadGithubWebStatusProperty(): Promise<Property | null> {
   };
 }
 
-const SAFE_AWS_PROFILE_RE = /^[A-Za-z0-9._:/@-]{1,128}$/;
-
-/**
- * Official 2.1.337 (#129) `shownAwsProfile`: redact control/unusual profile
- * strings so `/status` safely displays `<name> (chosen by your organization)`.
- */
-export function shownAwsProfile(profile: string | undefined): string | undefined {
-  if (!profile) return undefined;
-  const trimmed = profile.trim();
-  if (!trimmed || !SAFE_AWS_PROFILE_RE.test(trimmed)) return undefined;
-  return trimmed;
-}
+export { shownAwsProfile };
 
 /**
  * Official 2.1.337 (#85, #129) `chunk-ysc1teb9.js` (`GOr`): format `/status`
@@ -1084,6 +1077,11 @@ export function buildHybridOrgStatusProperties(opts?: {
     properties.push({
       label: 'Gateway sign-in',
       value: opts.gatewaySignInSummary,
+    });
+  } else if (isEnterpriseAdminConsoleSignIn()) {
+    properties.push({
+      label: 'Organization sign-in',
+      value: ENTERPRISE_ADMIN_CONSOLE_SIGN_IN_NOTICE,
     });
   }
 
@@ -1341,11 +1339,31 @@ export function buildAPIProviderProperties(): Property[] {
   const otlpEndpoint = policyEnv?.OTEL_EXPORTER_OTLP_ENDPOINT;
   const hybridCollector: HybridCollectorConfig | null =
     otlpEndpoint && isEnvTruthy(policyEnv?.CLAUDE_CODE_ENABLE_TELEMETRY) ? { endpoint: otlpEndpoint } : null;
+  const activeGatewayIdp = getActiveGatewayIdpSession('bedrock') ?? getActiveGatewayIdpSession('firstParty');
+  const activeGatewayAuth = getGatewayAuth();
+  const gatewaySignInSummary = activeGatewayIdp
+    ? describeGatewayIdpSignIn(
+        activeGatewayIdp.connection,
+        activeGatewayIdp.tokens,
+        Date.now(),
+        undefined,
+        activeGatewayIdp.connection.provider === 'bedrock',
+        process.env.ANTHROPIC_BASE_URL,
+      )
+    : activeGatewayAuth
+      ? describeHybridGatewayAuth({
+          url: activeGatewayAuth.url,
+          email: getOauthAccountInfo()?.emailAddress,
+          expiresAtMs: activeGatewayAuth.expiresAtMs,
+          userBaseUrl: process.env.ANTHROPIC_BASE_URL,
+        })
+      : undefined;
   properties.push(
     ...buildHybridOrgStatusProperties({
       apiProvider,
       anthropicBaseUrl: process.env.ANTHROPIC_BASE_URL,
       hasOrgSignIn: Boolean(getOauthAccountInfo()?.organizationUuid) && isClaudeAISubscriber(),
+      gatewaySignInSummary,
       managedAwsProfile: policyEnv?.AWS_PROFILE,
       hybridCollector,
     }),

@@ -69,9 +69,9 @@ export function buildSessionStartTitleChangedFrame(
 // #18: InterruptedResultWait holding SIGTERM for command tool_result + flush
 // ---------------------------------------------------------------------------
 
-export const INTERRUPTED_RESULT_WAIT_MAX_MS = 5_000
-export const INTERRUPTED_RESULT_FLUSH_MAX_MS = 2_000
-export const INTERRUPTED_RESULT_SHORTEN_MS = 1_000
+export const INTERRUPTED_RESULT_WAIT_MAX_MS = 2_000
+export const INTERRUPTED_RESULT_FLUSH_MAX_MS = 1_000
+export const INTERRUPTED_RESULT_SHORTEN_MS = 500
 
 export class InterruptedResultWait {
   private held: { until: 'output_end' | 'result'; atMs: number } | undefined

@@ -245,10 +245,16 @@ export async function prepareNormalizedMessagesAndTools(
       ),
   )
 
+  // Official 2.1.337 (#362): when advisor was explicitly disabled or rejected
+  // with HTTP 400, omit the advisor beta header, tool, instructions, and
+  // experiment fallback cleanly.
+  const advisorDisabled =
+    options.disableAdvisor === true || options._advisorRejectionRetried === true
+
   // Always send the advisor beta header when advisor is enabled, so
   // non-agentic queries (compact, side_question, extract_memories, etc.)
   // can parse advisor server_tool_use blocks already in the conversation history.
-  if (isAdvisorEnabled()) {
+  if (!advisorDisabled && isAdvisorEnabled()) {
     betas.push(ADVISOR_BETA_HEADER)
   }
 
@@ -258,7 +264,12 @@ export async function prepareNormalizedMessagesAndTools(
   const withdrawAdvisor = shouldWithdrawAdvisorForRequest({
     querySource: options.querySource,
   })
-  if (isAgenticQuery && !withdrawAdvisor && isAdvisorEnabled()) {
+  if (
+    isAgenticQuery &&
+    !withdrawAdvisor &&
+    !advisorDisabled &&
+    isAdvisorEnabled()
+  ) {
     let advisorOption = options.advisorModel
 
     const advisorExperiment = getExperimentAdvisorModels()

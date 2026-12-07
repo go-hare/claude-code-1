@@ -673,6 +673,17 @@ export const StopFailureHookInputSchema = lazySchema(() =>
   ),
 )
 
+export const InterruptHookInputSchema = lazySchema(() =>
+  BaseHookInputSchema().and(
+    z.object({
+      hook_event_name: z.literal('Interrupt'),
+      source: z.enum(['user', 'session', 'system']),
+      reason: z.enum(['stop', 'permission_denied', 'rewind', 'other']),
+      via: z.enum(['terminal', 'client']).optional(),
+    }),
+  ),
+)
+
 export const SubagentStartHookInputSchema = lazySchema(() =>
   BaseHookInputSchema().and(
     z.object({
@@ -1026,6 +1037,7 @@ export const HookInputSchema = lazySchema(() =>
     SessionEndHookInputSchema(),
     StopHookInputSchema(),
     StopFailureHookInputSchema(),
+    InterruptHookInputSchema(),
     SubagentStartHookInputSchema(),
     SubagentStopHookInputSchema(),
     PreCompactHookInputSchema(),

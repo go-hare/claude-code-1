@@ -14,6 +14,7 @@ import {
   TOOL_HOOK_EXECUTION_TIMEOUT_MS,
 } from './hookCore.js'
 import { executeHooks } from './hookEngine.js'
+import { mcpServerHookMetadataSchema } from './hookSchemas.js'
 import type { AggregatedHookResult } from './hookTypes.js'
 import {
   matchToolCallManagedPass,
@@ -36,10 +37,11 @@ import type {
  */
 export function isMcpServerBuiltInForHook(info: {
   builtIn?: boolean
+  built_in?: boolean
   dataFlowServerGiven?: { type?: string; id?: string }
   serverProvenance?: string
 }): boolean {
-  if (info.builtIn === true) {
+  if (info.builtIn === true || info.built_in === true) {
     return info.serverProvenance !== 'connector'
   }
   const given = info.dataFlowServerGiven
@@ -61,24 +63,26 @@ export function getToolHookMcpMetadata(
     entry => entry.name === info.serverName,
   )
   const builtIn = isMcpServerBuiltInForHook(info)
+  const rawMetadata: ToolHookMcpServerMetadata = {
+    name: info.serverName,
+    source:
+      info.source ??
+      (('pluginTelemetry' in info && info.pluginTelemetry !== undefined) ||
+      ((info.scope ?? 'dynamic') === 'dynamic' &&
+        ownerOfPluginToolServerKey(info.serverName) !== undefined)
+        ? 'plugin'
+        : (
+              'serverType' in info
+                ? info.serverType === 'sdk'
+                : client?.config.type === 'sdk'
+            )
+          ? 'sdk'
+          : (info.scope ?? 'dynamic')),
+    ...(builtIn ? { built_in: true as const } : {}),
+  }
+  const parsed = mcpServerHookMetadataSchema().safeParse(rawMetadata)
   return {
-    mcp_server: {
-      name: info.serverName,
-      source:
-        info.source ??
-        (('pluginTelemetry' in info && info.pluginTelemetry !== undefined) ||
-        ((info.scope ?? 'dynamic') === 'dynamic' &&
-          ownerOfPluginToolServerKey(info.serverName) !== undefined)
-          ? 'plugin'
-          : (
-                'serverType' in info
-                  ? info.serverType === 'sdk'
-                  : client?.config.type === 'sdk'
-              )
-            ? 'sdk'
-            : (info.scope ?? 'dynamic')),
-      ...(builtIn ? { built_in: true as const } : {}),
-    },
+    mcp_server: parsed.success ? parsed.data : rawMetadata,
   }
 }
 

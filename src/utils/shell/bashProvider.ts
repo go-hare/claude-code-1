@@ -70,7 +70,7 @@ export async function createBashShellProvider(
         useSandbox: boolean
         noBashEnv?: boolean
       },
-    ): Promise<{ commandString: string; cwdFilePath: string }> {
+    ): ReturnType<ShellProvider['buildExecCommand']> {
       lastUseSandbox = opts.useSandbox || Boolean(opts.noBashEnv)
       let snapshotFilePath = await snapshotPromise
       // This access() check is NOT pure TOCTOU — it's the fallback decision
@@ -159,6 +159,8 @@ export async function createBashShellProvider(
       // sourcing causes a second parsing pass where aliases are now available for expansion.
       // Official 2.1.335 (#73): wrap in `{ eval ...; }` on Windows Git Bash so
       // `pwd -P >| $cwdFile` reliably captures the working folder after compound commands.
+      const preludeParts = [...commandParts]
+      const cwdTrackingPart = `pwd -P >| ${quote([shellCwdFilePath])}`
       commandParts.push(
         wrapEvalForWindowsGitBashCwdTracking(
           `eval ${quotedCommand}`,
@@ -166,7 +168,7 @@ export async function createBashShellProvider(
         ),
       )
       // Use `pwd -P` to get the physical path of the current working directory for consistency with `process.cwd()`
-      commandParts.push(`pwd -P >| ${quote([shellCwdFilePath])}`)
+      commandParts.push(cwdTrackingPart)
       let commandString = commandParts.join(' && ')
 
       // Official SHELL_PREFIX densable.
@@ -187,7 +189,17 @@ export async function createBashShellProvider(
         )
       }
 
-      return { commandString, cwdFilePath }
+      return {
+        commandString,
+        cwdFilePath,
+        splitMetadata: {
+          quotedCommand,
+          preludeParts,
+          cwdTrackingPart,
+          hasShellPrefix: Boolean(shellPrefixApply),
+          hasLoginFlag: !lastUseSandbox && lastSnapshotFilePath === undefined,
+        },
+      }
     },
 
     getSpawnArgs(commandString: string): string[] {

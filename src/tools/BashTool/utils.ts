@@ -1,3 +1,4 @@
+import { sliceWithoutPartialAnsi } from '@anthropic/ink'
 import type {
   Base64ImageSource,
   ContentBlockParam,
@@ -156,7 +157,7 @@ export function formatOutput(content: string): {
     }
   }
 
-  const truncatedPart = content.slice(0, maxOutputLength)
+  const truncatedPart = sliceWithoutPartialAnsi(content, maxOutputLength)
   const remainingLines = countCharInString(content, '\n', maxOutputLength) + 1
   const truncated = `${truncatedPart}\n\n... [${remainingLines} lines truncated] ...`
 

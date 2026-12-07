@@ -3,6 +3,7 @@ import {
   getAdditionalDirectoriesForClaudeMd,
   setCachedClaudeMdContent,
 } from './bootstrap/state.js'
+import { getAgentContext } from './utils/agentContext.js'
 import { getCwd } from './utils/cwd.js'
 import { RootSessionSlot } from './utils/hostSlot.js'
 import {
@@ -147,6 +148,8 @@ type ContextSessionState = {
   /** Official 2.1.336 #198 (`chunk-872997pb.js@1656500` `readAhead` / `standsUntil`). */
   userContextReadAhead: UserContextReadAheadState | undefined
   userContextConsumed: boolean
+  /** Official 2.1.336 #142 (`chunk-m44z9t8x.js@40763`): one-shot 300ms budget after `/clear`. */
+  useShortGitStatusBudgetOnce: boolean
 }
 
 const contextSessionSlot = new RootSessionSlot<ContextSessionState>(() => ({
@@ -157,6 +160,7 @@ const contextSessionSlot = new RootSessionSlot<ContextSessionState>(() => ({
   sharedGitStatusByKey: new Map(),
   userContextReadAhead: undefined,
   userContextConsumed: false,
+  useShortGitStatusBudgetOnce: false,
 }))
 
 function getContextSessionState(): ContextSessionState {
@@ -422,6 +426,17 @@ export function clearGitStatusPrefetchForTesting(): void {
   const state = getContextSessionState()
   state.pendingGitStatusPrefetch = null
   state.gitStatusReadAtCompaction = null
+  state.useShortGitStatusBudgetOnce = false
+}
+
+/**
+ * Official 2.1.336 #142 (`chunk-m44z9t8x.js@40763`):
+ * Mark the next `getSystemContext()` call (after `/clear`) to use the 300ms
+ * short `git status` wait budget instead of blocking up to 30s.
+ */
+export function markShortGitStatusBudgetForNextContext(): void {
+  getContextSessionState().useShortGitStatusBudgetOnce = true
+  getSystemContext.cache.clear?.()
 }
 
 export const getGitStatus = memoizePerRootSession(
@@ -487,10 +502,16 @@ export const getSystemContext = memoizePerRootSession(
     } catch {
       // keep raw env fallback
     }
+    const state = getContextSessionState()
+    const useShortBudget =
+      state.useShortGitStatusBudgetOnce || Boolean(getAgentContext()?.agentId)
+    state.useShortGitStatusBudgetOnce = false
     const gitStatus =
       isRemote || excludeDynamicContext || !shouldIncludeGitInstructions()
         ? null
-        : await getGitStatus()
+        : useShortBudget
+          ? await getGitStatusWithBudget(GIT_STATUS_SHORT_WAIT_MS)
+          : await getGitStatus()
 
     // Include system prompt injection if set (for cache breaking, ant-only)
     const injection = feature('BREAK_CACHE_COMMAND')

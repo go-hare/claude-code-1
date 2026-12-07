@@ -670,15 +670,19 @@ export function applyRemoteSettingsConsentFreeIfEligible(
     outcome === 'first_party_silent' ||
     outcome === 'no_check_needed'
   ) {
-    setVerifiedRemoteSettingsForTesting(settings)
+    const appliedPayload = applyAdminConsoleExecutableSettings(settings, {
+      admitted: true,
+    })
+    setVerifiedRemoteSettingsForTesting(appliedPayload)
     setRemoteSettingsLoadStatus({
       state: 'ok',
-      hasSettings: Object.keys(settings).length > 0,
+      hasSettings: Object.keys(appliedPayload).length > 0,
     })
     return { applied: true, outcome, persistedConsent: true }
   }
   if (outcome === 'deferred_non_interactive') {
-    getRemoteSettingsHostState().sessionCache = settings
+    getRemoteSettingsHostState().sessionCache =
+      applyAdminConsoleExecutableSettings(settings, { admitted: false })
     return { applied: true, outcome, persistedConsent: false }
   }
   return { applied: false, outcome, persistedConsent: false }

@@ -54,6 +54,10 @@ import { toError } from './errors.js'
 import { logError } from './log.js'
 import {
   clearRepeatsUsageLimitAlert,
+  isRepeatsUsageLimitAlert,
+  isSessionBlockedAtUsageLimit,
+  markRepeatsUsageLimitAlert,
+  shouldSuppressNotificationAtUsageLimit,
   enqueue,
   enqueueReportingAdmission,
   extractImagesFromValue,
@@ -1284,10 +1288,9 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
         }
         setMessages?.(prev => [...prev, ...stays])
       }
-      void executeInterruptHooks(
-        abortController.signal,
-        abortCtx ?? makeContext(),
-      )
+      if (abortCtx) {
+        void executeInterruptHooks(abortController.signal, abortCtx)
+      }
       const historyInterrupted: QueuedCommand[] = []
       const resurrect: QueuedCommand[] = []
       for (const cmd of cut) {
@@ -1389,20 +1392,28 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
           const flushedCommands = new Set<QueuedCommand>()
           for (let i = 0; i < commands.length; i++) {
             const cmd = commands[i]!
+            const effectiveCmd = shouldSuppressNotificationAtUsageLimit(
+              cmd,
+              isSessionBlockedAtUsageLimit(),
+            )
+              ? markRepeatsUsageLimitAlert(cmd)
+              : cmd
             const isFirst = i === 0
-            const runId = cmd.autonomy?.runId
+            const runId = effectiveCmd.autonomy?.runId
             using promptSubmitEntries = createPromptSubmitEntries()
             let ctx: ProcessUserInputContext | undefined
             let result: Awaited<ReturnType<typeof processUserInput>>
             try {
               ctx = makeContext()
               result = await processUserInput({
-                input: cmd.value,
-                preExpansionInput: cmd.preExpansionValue,
-                mode: cmd.mode,
+                input: effectiveCmd.value,
+                preExpansionInput: effectiveCmd.preExpansionValue,
+                mode: effectiveCmd.mode,
                 setToolJSX,
                 context: ctx,
-                pastedContents: isFirst ? cmd.pastedContents : undefined,
+                pastedContents: isFirst
+                  ? effectiveCmd.pastedContents
+                  : undefined,
                 messages,
                 setUserInputOnProcessing: isFirst
                   ? setUserInputOnProcessing
@@ -1415,36 +1426,37 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
                 isAlreadyProcessing: !isFirst,
                 querySource,
                 canUseTool,
-                uuid: cmd.uuid,
+                uuid: effectiveCmd.uuid,
                 ideSelection: isFirst
-                  ? (cmd.ideSelection ?? ideSelection)
+                  ? (effectiveCmd.ideSelection ?? ideSelection)
                   : undefined,
-                skipSlashCommands: cmd.skipSlashCommands,
-                bridgeOrigin: cmd.bridgeOrigin,
+                skipSlashCommands: effectiveCmd.skipSlashCommands,
+                bridgeOrigin: effectiveCmd.bridgeOrigin,
                 // densable 2.1.221 fire stamp: re-open model-invocable slash + /loop analytics gate
-                modelScheduledOrigin: cmd.modelScheduledOrigin,
-                wakeupSource: cmd.wakeupSource,
-                isMeta: cmd.isMeta,
-                shouldQuery: cmd.shouldQuery,
-                queryHeldForNextTurn: cmd.queryHeldForNextTurn,
+                modelScheduledOrigin: effectiveCmd.modelScheduledOrigin,
+                wakeupSource: effectiveCmd.wakeupSource,
+                isMeta: effectiveCmd.isMeta,
+                shouldQuery: effectiveCmd.shouldQuery,
+                queryHeldForNextTurn: effectiveCmd.queryHeldForNextTurn,
                 skipAttachments:
-                  cmd.skipAttachments === true ||
-                  cmd.mode === 'poll-event' ||
-                  cmd.mode === 'task-notification' ||
+                  effectiveCmd.skipAttachments === true ||
+                  effectiveCmd.mode === 'poll-event' ||
+                  effectiveCmd.mode === 'task-notification' ||
                   !isFirst,
-                skipSubmissionHooks: cmd.skipSubmissionHooks,
-                autonomy: cmd.autonomy,
+                skipSubmissionHooks: effectiveCmd.skipSubmissionHooks,
+                autonomy: effectiveCmd.autonomy,
                 // densable Dfr: origin + suppressWorkflowKeyword for p2y gate.
-                origin: cmd.origin,
-                suppressWorkflowKeyword: cmd.suppressWorkflowKeyword,
-                composerEnter: cmd.composerEnter,
-                wait: cmd.wait === true,
-                promptSubmitted: cmd.promptSubmitted as
+                origin: effectiveCmd.origin,
+                suppressWorkflowKeyword: effectiveCmd.suppressWorkflowKeyword,
+                composerEnter: effectiveCmd.composerEnter,
+                wait: effectiveCmd.wait === true,
+                promptSubmitted: effectiveCmd.promptSubmitted as
                   | PromptSubmittedStamp
                   | undefined,
-                aheadOfSessionStart: cmd.orphanedPermission !== undefined,
+                aheadOfSessionStart:
+                  effectiveCmd.orphanedPermission !== undefined,
                 entries: promptSubmitEntries,
-                taskDelivery: cmd.taskDelivery,
+                taskDelivery: effectiveCmd.taskDelivery,
               })
             } catch (err) {
               // Official 2.1.328 xLt (chunk@319736883.js @1636750):
@@ -1593,9 +1605,9 @@ async function executeUserInput(params: ExecuteUserInputParams): Promise<void> {
               if (cmd.skipSlashCommands === true)
                 message.queueSkipSlashCommands = true
               if (
-                cmd.shouldQuery === false &&
-                cmd.queryHeldForNextTurn !== true &&
-                cmd.repeatsUsageLimitAlert !== true
+                effectiveCmd.shouldQuery === false &&
+                effectiveCmd.queryHeldForNextTurn !== true &&
+                !isRepeatsUsageLimitAlert(effectiveCmd)
               )
                 message.queueTranscriptOnly = true
               for (const key of [

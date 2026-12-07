@@ -6,6 +6,7 @@ import { getSystemContext, getUserContext } from '../../context.js'
 import { getShortcutDisplay } from '../../keybindings/shortcutFormat.js'
 import { notifyCompaction } from '../../services/api/promptCacheBreakDetection.js'
 import {
+  buildPostCompactMessages,
   CompactionBlockedByHookError,
   type CompactionResult,
   compactConversation,
@@ -13,6 +14,7 @@ import {
   ERROR_MESSAGE_NOT_ENOUGH_MESSAGES,
   ERROR_MESSAGE_USER_ABORT,
   mergeHookInstructions,
+  stripPreCompactionToolUseResultsForNonFullscreen,
   throwIfCompactBlockedByHook,
 } from '../../services/compact/compact.js'
 import { suppressCompactWarning } from '../../services/compact/compactWarningState.js'
@@ -25,6 +27,8 @@ import type { ToolUseContext } from '../../Tool.js'
 import type { LocalCommandCall } from '../../types/command.js'
 import type { Message } from '../../types/message.js'
 import type { AppState } from '../../state/AppState.js'
+import { createAttachmentMessage } from '../../utils/attachments.js'
+import { getPostCompactMcpToolsReminderAttachment } from '../../utils/attachments/skillsAndMcp.js'
 import { hasExactErrorMessage } from '../../utils/errors.js'
 import { formatTokens } from '../../utils/format.js'
 import { executePreCompactHooks } from '../../utils/hooks.js'
@@ -41,6 +45,36 @@ const reactiveCompact = feature('REACTIVE_COMPACT')
   ? (require('../../services/compact/reactiveCompact.js') as typeof import('../../services/compact/reactiveCompact.js'))
   : null
 /* eslint-enable @typescript-eslint/no-require-imports */
+
+/**
+ * Official 2.1.337 #382 + 2.1.336 #156:
+ * Ensure manual `/compact` (session-memory, reactive, and traditional paths)
+ * reminds previously loaded MCP tools when not already present in post-compact
+ * messages and releases pre-compaction `toolUseResult` payloads outside fullscreen.
+ */
+function finalizeManualCompactResult(
+  preCompactMessages: readonly Message[],
+  result: CompactionResult,
+  context: ToolUseContext,
+): CompactionResult {
+  const postCompactMessages = buildPostCompactMessages(result)
+  const mcpReminders = getPostCompactMcpToolsReminderAttachment(
+    context.options.tools,
+    preCompactMessages,
+    postCompactMessages,
+  )
+  stripPreCompactionToolUseResultsForNonFullscreen(preCompactMessages)
+  if (mcpReminders.length === 0) {
+    return result
+  }
+  return {
+    ...result,
+    attachments: [
+      ...result.attachments,
+      ...mcpReminders.map(createAttachmentMessage),
+    ],
+  }
+}
 
 export const call: LocalCommandCall = async (args, context) => {
   const { abortController } = context
@@ -111,7 +145,11 @@ export const call: LocalCommandCall = async (args, context) => {
 
           return {
             type: 'compact',
-            compactionResult: sessionMemoryResult,
+            compactionResult: finalizeManualCompactResult(
+              context.messages,
+              sessionMemoryResult,
+              context,
+            ),
             ...buildDisplayText(context, preHookResult.userDisplayMessage, {
               pre: sessionMemoryResult.preCompactTokenCount,
               post: sessionMemoryResult.truePostCompactTokenCount,
@@ -179,7 +217,11 @@ export const call: LocalCommandCall = async (args, context) => {
 
       return {
         type: 'compact',
-        compactionResult: result,
+        compactionResult: finalizeManualCompactResult(
+          context.messages,
+          result,
+          context,
+        ),
         displayText: gatedDisplayText,
         displayTextIsHintOnly: builtDisplay.displayTextIsHintOnly,
       }
@@ -306,10 +348,14 @@ async function compactViaReactive(
 
     return {
       type: 'compact',
-      compactionResult: {
-        ...outcome.result!,
-        userDisplayMessage: combinedMessage,
-      },
+      compactionResult: finalizeManualCompactResult(
+        context.messages,
+        {
+          ...outcome.result!,
+          userDisplayMessage: combinedMessage,
+        },
+        context,
+      ),
       displayText: gatedDisplayText,
     }
   } finally {

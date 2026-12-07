@@ -330,6 +330,7 @@ export function usePromptActionsAndKeybindings({
     }
 
     // At bottom of history → enter footer at first visible pill
+    notePromptDigitOrigin('history');
     if (onHistoryDown() && footerItemsRef.current.length > 0) {
       const first = footerItemsRef.current[0]!;
       selectFooterItem(first);

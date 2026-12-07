@@ -53,6 +53,8 @@ type BridgePermissionCallbacks = {
     handler: (response: BridgePermissionResponse) => void,
     /** Optional expected tool name for #325 toolName mismatch validation (`Eut`). */
     expectedToolName?: string,
+    /** Official 2.1.336 (#130): optional teammate agent_id routed via TeammateBridgePermissionTracker. */
+    agentId?: string,
   ): () => void // returns unsubscribe
   /**
    * Official 2.1.326 #94 (`reportTerminalOnlyAsk`): mark that the session is

@@ -86,6 +86,7 @@ export function FileEditToolUpdatedMessage({
           filePath={filePath}
           firstLine={firstLine}
           fileContent={fileContent}
+          verbose={verbose}
         />
       </Box>
     </MessageResponse>

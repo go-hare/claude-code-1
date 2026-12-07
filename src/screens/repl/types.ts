@@ -245,6 +245,8 @@ export type DeferredAdoptResumeRefs = {
     canUseTool: unknown
     /** Official Aye continueInterruptedTurn — orphan auto-resume EAf gate. */
     continueInterruptedTurn?: boolean
+    promptIsMeta?: boolean
+    promptOrigin?: { kind: string }
   }) => Promise<
     | {
         agentId?: string

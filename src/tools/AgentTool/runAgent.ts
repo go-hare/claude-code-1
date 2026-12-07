@@ -200,7 +200,7 @@ import {
 } from 'src/utils/telemetry/perfettoTracing.js'
 import type { ContentReplacementState } from 'src/utils/toolResultStorage.js'
 import { createAgentId } from 'src/utils/uuid.js'
-import { getAgentContext } from 'src/utils/agentContext.js'
+import { getAgentContext, runWithAgentContext } from 'src/utils/agentContext.js'
 import {
   admitWebFetchTool,
   agentContextSpawnDepth,
@@ -1486,7 +1486,12 @@ async function* runAgentInner({
 
   const [baseUserContext, baseSystemContext] = await Promise.all([
     override?.userContext ?? getUserContext(),
-    override?.systemContext ?? getSystemContext(),
+    override?.systemContext ??
+      (getAgentContext()?.agentId
+        ? getSystemContext()
+        : runWithAgentContext({ agentId, agentType: 'subagent' }, () =>
+            getSystemContext(),
+          )),
   ])
 
   // densable Fl: omitClaudeMd drops user/project/local CLAUDE.md. Built-in and

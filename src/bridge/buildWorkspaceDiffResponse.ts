@@ -12,7 +12,8 @@ import type { ToolPermissionContext } from '../Tool.js'
 import { getCwd } from '../utils/cwd.js'
 import { execFileNoThrowWithCwd } from '../utils/execFileNoThrow.js'
 import { fetchGitDiff, hunkRefForDiff } from '../utils/gitDiff.js'
-import { gitExe } from '../utils/git.js'
+import { formatLiteralGitPathspec, gitExe } from '../utils/git.js'
+export { formatLiteralGitPathspec }
 import {
   matchingRuleForInput,
   pathInAllowedWorkingPath,
@@ -87,15 +88,6 @@ function gitArgs(args: string[]): string[] {
     'diff.suppressBlankEmpty=false',
     ...withLocks,
   ]
-}
-
-/**
- * Official 2.1.337 (#365): format a single-file git pathspec literally so
- * filenames containing brackets (`[id].tsx`) or glob stars (`a*b.ts`) never
- * match other files in cloud / `claude remote-control` diffs.
- */
-export function formatLiteralGitPathspec(filePath: string): string {
-  return `:(literal)${filePath}`
 }
 
 function gitOpts(cwd: string, envOverride?: NodeJS.ProcessEnv) {

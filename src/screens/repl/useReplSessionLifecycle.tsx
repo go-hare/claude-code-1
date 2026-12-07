@@ -35,6 +35,7 @@ import { REPL_MAIN_THREAD_KEY } from '../../services/codeMode/constants.js';
 import { getReplSessions } from '../../services/codeMode/replSessions.js';
 import type { AppState } from '../../state/AppStateStore.js';
 import type { Store } from '../../state/store.js';
+import { setTerminalSubagentResumeHandler } from '../../tasks/LocalAgentTask/LocalAgentTask.js';
 import { restoreRemoteAgentTasks } from '../../tasks/RemoteAgentTask/RemoteAgentTask.js';
 import type { TaskState } from '../../tasks/types.js';
 import { asSessionId } from '../../types/ids.js';
@@ -58,7 +59,11 @@ import type { MessageQueueInstance, SetAppState } from '../../utils/messageQueue
 import { createSystemMessage, createUserMessage } from '../../utils/messages.js';
 import { copyPlanForFork, copyPlanForResume } from '../../utils/plans.js';
 import { createInstalledPluginsAdoptionWatcher } from '../../utils/plugins/installedPluginsManager.js';
-import { ensurePluginAgentLoadedForResume, mergeCliAgentsIntoDefinitions } from '../../utils/plugins/refresh.js';
+import {
+  ensurePluginAgentLoadedForResume,
+  mergeCliAgentsIntoDefinitions,
+  refreshActivePlugins,
+} from '../../utils/plugins/refresh.js';
 import type { QueryGuard } from '../../utils/QueryGuard.js';
 import { setCwd } from '../../utils/Shell.js';
 import {
@@ -213,19 +218,42 @@ export function useReplSessionLifecycle(params: {
   );
 
   // Official 2.1.337 (#385): watch installed_plugins.json so plugins installed
-  // from another terminal are adopted into this open session automatically.
+  // from another terminal are adopted into this open session automatically:
+  // reload active plugins into AppState and dispatch SessionStart hooks.
   const pluginAdoptionWatcherRef = useRef<ReturnType<typeof createInstalledPluginsAdoptionWatcher> | null>(null);
+  const adoptPollingInFlightRef = useRef(false);
   useEffect(() => {
     const watcher = createInstalledPluginsAdoptionWatcher();
     pluginAdoptionWatcherRef.current = watcher;
     const poll = () => {
+      if (adoptPollingInFlightRef.current) return;
       try {
         const added = watcher.pollNewPlugins();
-        if (added.length > 0) {
-          logForDebugging(`[plugins] Adopted ${added.length} newly installed plugin(s): ${added.join(', ')}`);
-        }
+        if (added.length === 0) return;
+        adoptPollingInFlightRef.current = true;
+        logForDebugging(`[plugins] Adopted ${added.length} newly installed plugin(s): ${added.join(', ')}`);
+        void (async () => {
+          try {
+            await refreshActivePlugins(setAppState);
+            const hookMessages = await processSessionStartHooks('startup', {
+              sessionId: getSessionId(),
+              agentType: mainThreadAgentDefinition?.agentType,
+              model: mainLoopModel,
+              messages: messagesRef.current,
+            });
+            if (hookMessages.length > 0) {
+              setMessages(prev => [...prev, ...hookMessages]);
+            }
+          } catch (err) {
+            logForDebugging(
+              `[plugins] Failed to activate adopted plugin(s): ${err instanceof Error ? err.message : String(err)}`,
+            );
+          } finally {
+            adoptPollingInFlightRef.current = false;
+          }
+        })();
       } catch {
-        // best-effort polling
+        adoptPollingInFlightRef.current = false;
       }
     };
     const timer = setInterval(poll, 30_000);
@@ -235,7 +263,37 @@ export function useReplSessionLifecycle(params: {
         pluginAdoptionWatcherRef.current = null;
       }
     };
-  }, []);
+  }, [setAppState, mainThreadAgentDefinition?.agentType, mainLoopModel, messagesRef, setMessages]);
+
+  // Official 2.1.337 (#336): register terminal-mode subagent resume handler so
+  // parked background subagents wake via `resumeAgentBackground` when a Monitor
+  // watch they were waiting on terminates.
+  useEffect(() => {
+    setTerminalSubagentResumeHandler((agentId, notice) => {
+      const refs = deferredResumeRefs.current;
+      const resumeFn = refs.resumeAgentBackground;
+      const getCtx = refs.getToolUseContext;
+      const canUseTool = refs.canUseTool;
+      const model = refs.mainLoopModel ?? mainLoopModel;
+      if (!resumeFn || !getCtx || !canUseTool) return;
+      const toolUseContext = getCtx(messagesRef.current, [], new AbortController(), model);
+      void resumeFn({
+        agentId,
+        prompt: notice,
+        toolUseContext,
+        canUseTool,
+        promptIsMeta: true,
+        promptOrigin: { kind: 'task-notification' },
+      }).catch(err => {
+        logForDebugging(
+          `[subagent-resume] resumeAgentBackground failed for ${agentId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    });
+    return () => {
+      setTerminalSubagentResumeHandler(undefined);
+    };
+  }, [deferredResumeRefs, mainLoopModel, messagesRef]);
 
   // densable iXg(Gm, Gxt) — after session load, not picker intercept.
   const resumeReturnOfferedRef = useRef(false);
@@ -456,9 +514,14 @@ export function useReplSessionLifecycle(params: {
         });
 
         // Official 2.1.335 (#51): reconstruct artifact read versions and pathPins
-        // from the resumed (possibly compacted) transcript.
+        // from the resumed (possibly compacted) transcript and persist into AppState.
         try {
-          restoreArtifactStateOnResume(messages);
+          const restoredArtifacts = restoreArtifactStateOnResume(messages);
+          setAppState(prev => ({
+            ...prev,
+            artifactReadVersions: restoredArtifacts.artifactReadVersions,
+            artifactReadObservers: restoredArtifacts.artifactReadObservers,
+          }));
         } catch {
           // best-effort artifact state restoration
         }

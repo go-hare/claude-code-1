@@ -10,6 +10,7 @@ import { execFileNoThrow, execFileNoThrowWithCwd } from './execFileNoThrow.js'
 import { isFileWithinReadSizeLimit } from './file.js'
 import {
   findGitRoot,
+  formatLiteralGitPathspec,
   getBranchForDir,
   getDefaultBranchForDir,
   getGitDir,
@@ -1005,26 +1006,36 @@ export async function fetchSingleFileGitDiff(
   return runWithOptionalPrivateGitIndex(gitRoot, async indexEnv => {
     const env = indexEnv ? { ...process.env, ...indexEnv } : undefined
 
+    const literalGitPath = formatLiteralGitPathspec(gitPath)
+
     // Check if the file is tracked by git
     const { code: lsFilesCode } = await execFileNoThrowWithCwd(
       gitExe(),
-      ['--no-optional-locks', 'ls-files', '--error-unmatch', gitPath],
+      [
+        '--no-optional-locks',
+        'ls-files',
+        '--error-unmatch',
+        '--',
+        literalGitPath,
+      ],
       { cwd: gitRoot, timeout: SINGLE_FILE_DIFF_TIMEOUT_MS, env },
     )
 
     if (lsFilesCode === 0) {
       // File is tracked - diff against merge base for PR-like view
-      // densable jRo: ["--no-optional-locks","diff",...gnr,s,"--",r]
+      // densable jRo: ["--no-optional-locks","-c","diff.suppressBlankEmpty=false","diff",...gnr,s,"--",literalGitPath]
       const diffRef = await getDiffRef(gitRoot)
       const { stdout, code } = await execFileNoThrowWithCwd(
         gitExe(),
         [
           '--no-optional-locks',
+          '-c',
+          'diff.suppressBlankEmpty=false',
           'diff',
           ...RAW_GIT_DIFF_FLAGS,
           diffRef,
           '--',
-          gitPath,
+          literalGitPath,
         ],
         { cwd: gitRoot, timeout: SINGLE_FILE_DIFF_TIMEOUT_MS, env },
       )

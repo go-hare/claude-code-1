@@ -613,6 +613,29 @@ export async function updatePluginCli(
     })
 
     if (!result.success) {
+      if (
+        options.json &&
+        (result.notChecked ||
+          result.refreshFailed ||
+          result.refreshRefusedByPolicy)
+      ) {
+        await printPluginCliJsonLine({
+          command: 'update',
+          outcome: 'failed',
+          plugin,
+          pluginId: result.pluginId,
+          scope: result.scope ?? scope,
+          message: result.message,
+          updateOutcome: 'not_checked',
+          oldVersion: result.oldVersion,
+          newVersion: result.newVersion,
+          ...(result.notChecked ? { notChecked: true } : {}),
+          ...(result.refreshFailed ? { refreshFailed: true } : {}),
+          ...(result.refreshRefusedByPolicy
+            ? { refreshRefusedByPolicy: true }
+            : {}),
+        })
+      }
       throw errorFromPluginFailureCode(result.message, result.failureCode)
     }
 

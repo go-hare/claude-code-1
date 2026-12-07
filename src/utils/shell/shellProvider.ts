@@ -24,7 +24,17 @@ export type ShellProvider = {
       sandboxTmpDir?: string
       useSandbox: boolean
     },
-  ): Promise<{ commandString: string; cwdFilePath: string }>
+  ): Promise<{
+    commandString: string
+    cwdFilePath: string
+    splitMetadata?: {
+      quotedCommand: string
+      preludeParts: string[]
+      cwdTrackingPart: string
+      hasShellPrefix: boolean
+      hasLoginFlag: boolean
+    }
+  }>
 
   /**
    * Shell args for spawn (e.g., ['-c', '-l', cmd] for bash).

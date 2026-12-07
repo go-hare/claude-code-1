@@ -48,11 +48,22 @@ import { getFeatureValue_CACHED_MAY_BE_STALE } from 'src/services/analytics/grow
 import { resolvePrintSystemPrompt } from './outputFormatting.js'
 import {
   addTranscriptMirror,
+  flushSessionStorage,
+  getCurrentSessionTitle,
   wasTurnStoppedByHook,
   isTrailingNoReplyNote,
   stripUnresumedInterruptedMessages,
   markNotChainParent,
 } from 'src/utils/sessionStorage.js'
+import {
+  buildSessionStartTitleChangedFrame,
+  CloudUsageLimitNotificationGuard,
+  evaluateRestartRescueSuppression,
+  InterruptedResultWait,
+  PreTurnInterruptSparesTracker,
+  SendNowAndDrainLatch,
+  StopRetirementTracker,
+} from './wave337PrintRuntime.js'
 import {
   setHeldRequiresActionProvider,
   setPermissionModeChangedListener,
@@ -301,6 +312,33 @@ export function runHeadlessStreaming<
   const costMetadataPusher = new CostMetadataPusher(
     notifyInternalMetadataChanged,
   )
+  // Official 2.1.335-2.1.337 shared print runtime trackers
+  const interruptedResultWait = new InterruptedResultWait()
+  const stopRetirementTracker = new StopRetirementTracker()
+  const preTurnInterruptSpares = new PreTurnInterruptSparesTracker()
+  const sendNowDrainLatch = new SendNowAndDrainLatch()
+  const usageLimitNotificationGuard = new CloudUsageLimitNotificationGuard()
+
+  // Official 2.1.336 (#153): emit `system/session_title_changed` (`given_by: 'session_start'`)
+  // after SessionStart hooks complete when running in headless/epoch-1 mode.
+  {
+    const workerEpoch = process.env.CLAUDE_CODE_WORKER_EPOCH
+    const isEpochOneOrUnset = workerEpoch === undefined || workerEpoch === '1'
+    const sessionStartTitle = getCurrentSessionTitle(getSessionId())
+    if (
+      isEpochOneOrUnset &&
+      sessionStartTitle &&
+      (options.outputFormat === 'stream-json' || Boolean(options.sdkUrl))
+    ) {
+      output.enqueue(
+        buildSessionStartTitleChangedFrame(
+          sessionStartTitle,
+          getSessionId(),
+          'session_start',
+        ) as unknown as StdoutMessage,
+      )
+    }
+  }
   const recoveredToolUseIds = new Set<string>()
   const mcpStartupAbortRef: { current: AbortController | null } = {
     current: null,
@@ -429,11 +467,20 @@ export function runHeadlessStreaming<
   // trailing no-reply file arrival note right after a completed first reply,
   // nor a Code Mode session that ended mid-script (`waitForNextPrompt === true`),
   // nor a session that has no stored prompt or reply at all.
+  // Official 2.1.335 (#26), 2.1.336 (#144), 2.1.337 (#356):
+  // Suppress restart rescue when durable stop rows / non-stored-prompt tail /
+  // stop-hook limit markers indicate the turn must not auto-rerun.
+  const restartRescueSuppression = evaluateRestartRescueSuppression({
+    messages: mutableMessages as unknown as Record<string, unknown>[],
+    rescueSuppressed: stopRetirementTracker.rescueSuppressed,
+  })
   const resumeBlockedByHookOrNoReplyNote =
     wasTurnStoppedByHook(mutableMessages) ||
     isTrailingNoReplyNote(mutableMessages) ||
     options.codeModeWaitForNextPrompt === true ||
-    !hasStoredPromptOrReply(mutableMessages)
+    !hasStoredPromptOrReply(mutableMessages) ||
+    (restartRescueSuppression.suppress &&
+      restartRescueSuppression.reason !== 'tail_not_a_stored_prompt')
   if (
     turnInterruptionState &&
     turnInterruptionState.kind !== 'none' &&
@@ -815,6 +862,11 @@ export function runHeadlessStreaming<
     rateLimitListener,
     unsubscribeAuthStatus,
     unregisterHookHeartbeatSink,
+    interruptedResultWait,
+    stopRetirementTracker,
+    preTurnInterruptSpares,
+    sendNowDrainLatch,
+    usageLimitNotificationGuard,
 
     // Mutable session state
     deferredCallRefusesTurns: false,
@@ -972,6 +1024,9 @@ export function runHeadlessStreaming<
       streamCtx.abortController &&
       !streamCtx.abortController.signal.aborted
     ) {
+      // Official 2.1.335 (#18): hold SIGTERM shutdown briefly so active
+      // command tool_result + transcript flush can land cleanly.
+      streamCtx.interruptedResultWait.hold('result')
       streamCtx.turnAbortedForShutdown = true
       streamCtx.abortController.abort(createAbortErrorReason('remote-cancel'))
     }
@@ -985,6 +1040,11 @@ export function runHeadlessStreaming<
   // Dump run()'s state at SIGTERM so a stuck session's healthsweep can name
   // the do/while(waitingForAgents) poll without reading the transcript.
   const unregisterRunStateCleanup = registerCleanup(async () => {
+    if (streamCtx.interruptedResultWait.isHolding) {
+      await streamCtx.interruptedResultWait.waitForShutdownDrain(() =>
+        flushSessionStorage(),
+      )
+    }
     const bg: Record<string, number> = {}
     for (const t of getRunningTasks(getAppState())) {
       if (isBackgroundTask(t)) bg[t.type] = (bg[t.type] ?? 0) + 1

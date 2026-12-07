@@ -430,7 +430,7 @@ describe('densable _zS / AzS preSession', () => {
     expect(src).toContain('fetchUntrackedFiles(remaining, abort, true)')
     expect(src).toContain('fetchUntrackedFiles(remaining, abort, false)')
     expect(src).toContain('foldEmptyRepoWorkingTreeStats')
-    expect(src).toContain("diff', '--numstat'")
+    expect(src).toMatch(/'diff',\s*'--no-color',\s*'--numstat'/)
   })
 
   test('VFf / vzS source lock: skippedLarge, --cached GFf, kJn shortstat', () => {

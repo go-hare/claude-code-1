@@ -91,11 +91,13 @@ function getRegisteredMcpClientImpls(): McpClientMemoImpls {
 }
 
 /* eslint-disable @typescript-eslint/no-require-imports */
-export const fetchMcpSkillsForClient = feature('MCP_SKILLS')
-  ? (
-      require('../../../skills/mcpSkills.js') as typeof import('../../../skills/mcpSkills.js')
-    ).fetchMcpSkillsForClient
+const mcpSkillsModule = feature('MCP_SKILLS')
+  ? (require('../../../skills/mcpSkills.js') as typeof import('../../../skills/mcpSkills.js'))
   : null
+export const fetchMcpSkillsForClient =
+  mcpSkillsModule?.fetchMcpSkillsForClient ?? null
+const invalidateMcpSkillsExcept =
+  mcpSkillsModule?.invalidateMcpSkillsExcept ?? null
 
 function createConnectToServerMemo() {
   const fn = memoize(
@@ -540,6 +542,7 @@ export function evictAllMcpMemosOnIdentityChange(
   preserveMcpMemoEntries(fetchCommandsForClient.cache, keep)
   if (feature('MCP_SKILLS')) {
     preserveMcpMemoEntries(fetchMcpSkillsForClient!.cache, keep)
+    invalidateMcpSkillsExcept?.(keep)
   }
 }
 

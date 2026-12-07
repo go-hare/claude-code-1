@@ -20,7 +20,7 @@ import {
 } from '../effort.js'
 import { errorMessage } from '../errors.js'
 import {
-  getProjectTempDir,
+  getScratchpadDir,
   isScratchpadEnabled,
 } from '../permissions/filesystem.js'
 import { getPlatform } from '../platform.js'
@@ -40,7 +40,6 @@ import type {
   HookResult,
 } from './hookTypes.js'
 import type { FunctionHook } from './sessionHooks.js'
-import { join as joinPath } from 'path'
 import type {
   HookEvent,
   HookJSONOutput,
@@ -150,7 +149,7 @@ function resolveScratchpadDirField(
   }
   try {
     return {
-      scratchpad_dir: joinPath(getProjectTempDir(), sessionId, 'scratchpad'),
+      scratchpad_dir: getScratchpadDir(sessionId),
     }
   } catch {
     return {}

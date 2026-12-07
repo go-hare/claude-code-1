@@ -4,7 +4,8 @@ import { FilePathLink } from '../FilePathLink.js';
 import { feature } from 'bun:bundle';
 import * as React from 'react';
 import { useState } from 'react';
-import { BLACK_CIRCLE, REFERENCE_MARK, TEARDROP_ASTERISK } from '../../constants/figures.js';
+import { REFERENCE_MARK, TEARDROP_ASTERISK } from '../../constants/figures.js';
+import { PROPORTION_MARK } from '../PromptInput/Notifications.js';
 import figures from 'figures';
 import { basename } from 'path';
 import { MessageResponse } from '../MessageResponse.js';
@@ -182,7 +183,7 @@ export function SystemTextMessage({ message, addMargin, verbose, isTranscriptMod
       <Box flexDirection="row" marginTop={addMargin ? 1 : 0} backgroundColor={bg} width="100%">
         <NoSelect fromLeftEdge minWidth={2}>
           <Text aria-hidden color="error">
-            {BLACK_CIRCLE}
+            {PROPORTION_MARK}
           </Text>
         </NoSelect>
         <Text dimColor>All background agents stopped</Text>
@@ -210,7 +211,7 @@ export function SystemTextMessage({ message, addMargin, verbose, isTranscriptMod
         <Box flexDirection="row" width="100%">
           <NoSelect fromLeftEdge minWidth={2}>
             <Text aria-label="warning:" color="warning">
-              {BLACK_CIRCLE}
+              {PROPORTION_MARK}
             </Text>
           </NoSelect>
           <Text color="warning" bold wrap="wrap">
@@ -234,7 +235,7 @@ export function SystemTextMessage({ message, addMargin, verbose, isTranscriptMod
       <Box flexDirection="row" marginTop={addMargin ? 1 : 0} backgroundColor={bg} width="100%">
         <NoSelect fromLeftEdge minWidth={2}>
           <Text aria-label="warning:" color="warning">
-            {BLACK_CIRCLE}
+            {PROPORTION_MARK}
           </Text>
         </NoSelect>
         <Text color="warning" bold={isBold} wrap="wrap">
@@ -253,7 +254,7 @@ export function SystemTextMessage({ message, addMargin, verbose, isTranscriptMod
       <Box flexDirection="row" marginTop={addMargin ? 1 : 0} backgroundColor={bg} width="100%">
         <NoSelect fromLeftEdge minWidth={2}>
           <Text aria-hidden dimColor>
-            {TEARDROP_ASTERISK}
+            {PROPORTION_MARK}
           </Text>
         </NoSelect>
         <Text dimColor>{String(message.content ?? '')}</Text>
@@ -271,7 +272,7 @@ export function SystemTextMessage({ message, addMargin, verbose, isTranscriptMod
       <Box flexDirection="row" marginTop={addMargin ? 1 : 0} backgroundColor={bg} width="100%">
         <NoSelect fromLeftEdge minWidth={2}>
           <Text aria-hidden dimColor>
-            {TEARDROP_ASTERISK}
+            {PROPORTION_MARK}
           </Text>
         </NoSelect>
         {commands.length > 0 ? (
@@ -373,7 +374,7 @@ function StopHookSummaryMessage({
   return (
     <Box flexDirection="row" marginTop={addMargin ? 1 : 0} backgroundColor={bg} width="100%">
       <NoSelect fromLeftEdge minWidth={2}>
-        <Text aria-hidden>{BLACK_CIRCLE}</Text>
+        <Text aria-hidden>{PROPORTION_MARK}</Text>
       </NoSelect>
       <Box flexDirection="column" width={columns - 10}>
         <Text>
@@ -445,7 +446,7 @@ function SystemTextMessageInner({
       {dot && (
         <NoSelect fromLeftEdge minWidth={2}>
           <Text aria-hidden color={color} dimColor={dimColor}>
-            {BLACK_CIRCLE}
+            {PROPORTION_MARK}
           </Text>
         </NoSelect>
       )}
@@ -685,7 +686,7 @@ function MemorySavedMessage({
       <Box flexDirection="row">
         <NoSelect fromLeftEdge minWidth={2}>
           <Text dimColor aria-hidden>
-            {BLACK_CIRCLE}
+            {PROPORTION_MARK}
           </Text>
         </NoSelect>
         <Text>

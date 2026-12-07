@@ -72,16 +72,31 @@ export function checkBackgroundOAuthOrgConflict(
   opts?: {
     envOAuthToken?: string;
     envTokenOrgUuid?: string;
+    envTokenAccountUuid?: string;
     savedLoginOrgUuid?: string;
+    savedLoginAccountUuid?: string;
   },
 ): string | null {
   const envToken = opts?.envOAuthToken ?? process.env.CLAUDE_CODE_OAUTH_TOKEN;
   if (!envToken) return null;
-  const savedOrg = opts?.savedLoginOrgUuid ?? getOauthAccountInfo()?.organizationUuid;
+  const savedInfo = getOauthAccountInfo();
+  const savedOrg = opts?.savedLoginOrgUuid ?? savedInfo?.organizationUuid;
+  const savedAccount = opts?.savedLoginAccountUuid ?? savedInfo?.accountUuid;
   const envOrg =
-    opts?.envTokenOrgUuid ?? process.env.CLAUDE_CODE_OAUTH_TOKEN_ORG_UUID ?? extractOrgUuidFromJwt(envToken);
-  if (!savedOrg || !envOrg) return null;
-  if (savedOrg.trim().toLowerCase() === envOrg.trim().toLowerCase()) {
+    opts?.envTokenOrgUuid ??
+    process.env.CLAUDE_CODE_ORGANIZATION_UUID ??
+    process.env.CLAUDE_CODE_OAUTH_TOKEN_ORG_UUID ??
+    extractOrgUuidFromJwt(envToken);
+  const envAccount = opts?.envTokenAccountUuid ?? process.env.CLAUDE_CODE_ACCOUNT_UUID;
+
+  const orgMatches =
+    Boolean(savedOrg) && Boolean(envOrg) && savedOrg!.trim().toLowerCase() === envOrg!.trim().toLowerCase();
+  const accountMismatch =
+    Boolean(envAccount) &&
+    Boolean(savedAccount) &&
+    envAccount!.trim().toLowerCase() !== savedAccount!.trim().toLowerCase();
+
+  if (orgMatches && !accountMismatch) {
     return null;
   }
   return (

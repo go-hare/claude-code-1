@@ -99,6 +99,7 @@ import {
   runWithActiveModelRedirectTracking,
 } from './toolAndMediaHelpers.js'
 import {
+  AdvisorRejectionError,
   type ApiRequestAdaptationState,
   type Options,
   OUTPUT_FILTERED_RETRY_CAP,
@@ -1232,7 +1233,10 @@ export async function* handleRetryError(deps: {
   releaseStreamResources: () => void
 }): AsyncGenerator<
   StreamEvent | AssistantMessage | SystemAPIErrorMessage,
-  'continue_to_success' | 'return' | 'retry_without_tool_search'
+  | 'continue_to_success'
+  | 'return'
+  | 'retry_without_tool_search'
+  | 'retry_without_advisor'
 > {
   const {
     errorFromRetry,
@@ -1258,6 +1262,12 @@ export async function* handleRetryError(deps: {
   }
   if (errorFromRetry instanceof OutputFilteredStreamRetryError) {
     throw errorFromRetry
+  }
+  if (errorFromRetry instanceof AdvisorRejectionError) {
+    if (!options._advisorRejectionRetried && !options.disableAdvisor) {
+      return 'retry_without_advisor'
+    }
+    throw errorFromRetry.cause ?? errorFromRetry
   }
   if (errorFromRetry instanceof ToolSearchRefusalError) {
     if (!options._toolSearchRefusalRetried) {

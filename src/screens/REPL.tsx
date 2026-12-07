@@ -166,7 +166,6 @@ import {
   getPanesState,
   getRasterFrameVersion,
   getShownPluginPane,
-  hasVisibleOrToggleablePluginPanel,
   offerPlacement,
   subscribeRasterFrames,
 } from '../utils/plugins/functionHooksModules.js';
@@ -514,16 +513,8 @@ function REPLInner({
       if (!panelFileView) return false;
       store.setState(prev => setPanelFileViewHasKeys(prev, !(prev.panelFileView?.hasKeys ?? false)));
     },
-    { context: 'Pane', isActive: panelFileView !== null },
+    { context: 'Chat', isActive: panelFileView !== null },
   );
-  // Official 2.1.335 (#62): gate `abovePrompt:toggle` (`ctrl+x ctrl+a`) so an
-  // empty plugin panel never toggles into `"▸ plugin panel hidden"`.
-  const hasToggleablePluginPanel = hasVisibleOrToggleablePluginPanel({
-    isCollapsed: false,
-    hasAbovePromptRows: false,
-    hasOpenPanes: getPanesState().open.length > 0,
-  });
-  void hasToggleablePluginPanel;
   const mcpConnections = useMcpConnections();
   const sessionHooksRegistry = useSessionHooksRegistry();
   const appStateSession = useAppStateSession();
@@ -1769,6 +1760,7 @@ function REPLInner({
     isLoading,
     isWaitingForApproval,
     isShowingLocalJSXCommand,
+    isSearchingHistory,
     sessionStatus,
     waitingFor,
     sessionWorking,

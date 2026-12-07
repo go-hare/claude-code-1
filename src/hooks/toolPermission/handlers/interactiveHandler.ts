@@ -827,6 +827,7 @@ function handleInteractivePermission(
       result.blockedPath,
       suppressAlwaysAllow || undefined,
       chromeSite,
+      ctx.toolUseContext.agentId,
     )
 
     const signal = ctx.toolUseContext.abortController.signal

@@ -84,8 +84,13 @@ export function pruneExpiredComputerUseGrants(
   const keptApps: AppGrant[] = []
   const expiredAppBundleIds: string[] = []
 
+  const MIN_REAL_EPOCH_MS = 1_000_000_000_000
+  const isRealEpochNow = now >= MIN_REAL_EPOCH_MS
+  const isComparableTimestamp = (ts: number | undefined): ts is number =>
+    typeof ts === 'number' && (!isRealEpochNow || ts >= MIN_REAL_EPOCH_MS)
+
   for (const app of snapshot.allowedApps) {
-    if (typeof app.grantedAt === 'number' && app.grantedAt <= cutoffs.apps) {
+    if (isComparableTimestamp(app.grantedAt) && app.grantedAt <= cutoffs.apps) {
       expiredAppBundleIds.push(app.bundleId)
     } else {
       keptApps.push(app)
@@ -101,7 +106,7 @@ export function pruneExpiredComputerUseGrants(
   for (const flag of COMPUTER_USE_EXPIRING_GRANT_FLAGS) {
     if (!nextFlags[flag]) continue
     const ts = nextTimestamps[flag]
-    if (typeof ts === 'number' && ts <= cutoffs.others) {
+    if (isComparableTimestamp(ts) && ts <= cutoffs.others) {
       nextFlags[flag] = false
       delete nextTimestamps[flag]
       expiredFlags.push(flag)

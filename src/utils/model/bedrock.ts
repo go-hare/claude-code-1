@@ -129,9 +129,11 @@ async function createBedrockClient() {
 
   const clientConfig: ConstructorParameters<typeof BedrockClient>[0] = {
     region,
-    ...(process.env.ANTHROPIC_BEDROCK_BASE_URL && {
-      endpoint: process.env.ANTHROPIC_BEDROCK_BASE_URL,
-    }),
+    ...(process.env.ANTHROPIC_BEDROCK_BASE_URL
+      ? { endpoint: process.env.ANTHROPIC_BEDROCK_BASE_URL }
+      : region.startsWith('us-gov-')
+        ? { endpoint: `https://${getBedrockControlPlaneHost(region)}` }
+        : {}),
     ...(await getAWSClientProxyConfig()),
     ...(skipAuth && {
       requestHandler: new (

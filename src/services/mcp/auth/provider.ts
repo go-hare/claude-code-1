@@ -623,6 +623,9 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
         if (refreshed) {
           logMCPDebug(this.serverName, `Token refreshed successfully`)
           this._lastServedAccessToken = refreshed.access_token
+          if (refreshed.refresh_token !== undefined) {
+            this._lastServedRefreshToken = refreshed.refresh_token
+          }
           return {
             ...refreshed,
             issuer: refreshed.issuer ?? tokenData.issuer,
@@ -694,6 +697,10 @@ export class ClaudeAuthProvider implements OAuthClientProvider {
       metadataIssuer: this._metadata?.issuer,
       expectedIssuer: this._expectedIssuer,
     })
+    this._lastServedAccessToken = tokens.access_token
+    if (tokens.refresh_token !== undefined) {
+      this._lastServedRefreshToken = tokens.refresh_token
+    }
   }
 
   async redirectToAuthorization(authorizationUrl: URL): Promise<void> {

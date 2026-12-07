@@ -614,7 +614,8 @@ async function main(): Promise<void> {
         }
         const isRm = bgVerb === 'rm';
         const isRespawn = bgVerb === 'respawn';
-        if (!isRm && !isRespawn) {
+        const isStop = bgVerb === 'stop';
+        if (!isRm && !isRespawn && !isStop) {
           const mapped = bgVerb === 'ps' ? 'status' : bgVerb;
           console.error(`[deprecated] Use: claude daemon ${mapped}${bgRestArgs[0] ? ' ' + bgRestArgs[0] : ''}`);
         }
@@ -654,6 +655,12 @@ async function main(): Promise<void> {
           // densable cEr — top-level `claude respawn <id>|--all` (not a second attach)
           const bg = await import('../cli/bg.js');
           await bg.respawnHandler(bgRestArgs[0]);
+          process.exit(process.exitCode ?? 0);
+        }
+        if (isStop) {
+          // Official 2.1.335 (#27): top-level `claude stop <id>` uses confirmed job stop.
+          const bg = await import('../cli/bg.js');
+          await bg.stopBgJobHandler(bgRestArgs[0]);
           process.exit(process.exitCode ?? 0);
         }
         const { registerAgentsViewOpener } = await import('../daemon/bg/agentsViewOpener.js');

@@ -101,6 +101,7 @@ import {
 } from '../../../utils/claudeInChrome/fileUpload.js'
 import { join } from 'path'
 import {
+  buildMcpServerHookDetails,
   type McpToolInfoWithKeys,
   composeMcpTool,
   computeMcpDenyKey,
@@ -282,6 +283,11 @@ export function composeMcpToolsFromRawListing(
                 .serverProvenance,
             }
           : {}),
+      }
+      // Official 2.1.337 (#311): stamp `built_in: true` via shared hook detail builder.
+      const hookDetails = buildMcpServerHookDetails(mcpInfo)
+      if (hookDetails.mcp_server?.built_in === true) {
+        mcpInfo.built_in = true
       }
       const {
         create: _mcpCreate,
@@ -535,6 +541,9 @@ export function composeMcpToolsFromRawListing(
                   requestDialog: context.requestDialog,
                   canUseTool: _canUseTool,
                   toolUseContext: context,
+                  hasResultSizeAnnotation:
+                    typeof tool._meta?.['anthropic/maxResultSizeChars'] ===
+                      'number' || context.innerCall === true,
                   model: context.options.mainLoopModel,
                 })
 

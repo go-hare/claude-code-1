@@ -989,6 +989,8 @@ export async function* runSingleMatchedHook({
     cleanup?.()
 
     const errorMessage = error instanceof Error ? error.message : String(error)
+    const isContainmentError =
+      error instanceof Error && error.message.includes('CLAUDE_PLUGIN_ROOT')
     emitHookResponse({
       hookId,
       hookName,
@@ -999,6 +1001,23 @@ export async function* runSingleMatchedHook({
       exitCode: 1,
       outcome: 'error',
     })
+    if (
+      isContainmentError &&
+      (shouldBlockOnFailureForEvent(hook, hookEvent) ||
+        hookEvent === 'PreToolUse')
+    ) {
+      yield {
+        blockingError: {
+          blockingError: escapeSystemReminderTags(
+            `[${hookCommand}]: ${errorMessage}`,
+          ),
+          command: hookCommand,
+        },
+        outcome: 'blocking' as const,
+        hook,
+      }
+      return
+    }
     yield {
       message: createAttachmentMessage({
         type: 'hook_non_blocking_error',

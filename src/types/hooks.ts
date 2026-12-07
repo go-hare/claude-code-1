@@ -3,6 +3,7 @@ import type {
   AsyncHookJSONOutput,
   HookInput,
   HookJSONOutput,
+  InterruptHookInput,
   PermissionUpdate,
   SyncHookJSONOutput,
 } from 'src/entrypoints/agentSdkTypes.js'
@@ -11,7 +12,7 @@ import type { PermissionResult } from 'src/utils/permissions/PermissionResult.js
 import type { AppState } from '../state/AppState.js'
 import { HOOK_EVENTS, type HookEvent } from './hookEvents.js'
 
-export { HOOK_EVENTS, type HookEvent }
+export { HOOK_EVENTS, type HookEvent, type InterruptHookInput }
 
 /** Official 2.1.335 #11: `Interrupt` hook event name & input types. */
 export const INTERRUPT_HOOK_EVENT = 'Interrupt' as const
@@ -24,19 +25,6 @@ export type InterruptHookReason =
   | 'other'
 export type InterruptHookVia = 'terminal' | 'client'
 
-export type InterruptHookInput = {
-  session_id: string
-  transcript_path: string
-  cwd: string
-  permission_mode?: string
-  agent_id?: string
-  agent_type?: string
-  hook_event_name: typeof INTERRUPT_HOOK_EVENT
-  source: InterruptHookSource
-  reason: InterruptHookReason
-  via?: InterruptHookVia
-}
-
 /** Official 2.1.337 #311: MCP server metadata delivered to tool hook inputs. */
 export type ToolHookMcpServerMetadata = {
   name: string
@@ -45,9 +33,7 @@ export type ToolHookMcpServerMetadata = {
 }
 
 export function isHookEvent(value: string): value is HookEvent {
-  return (
-    HOOK_EVENTS.includes(value as HookEvent) || value === INTERRUPT_HOOK_EVENT
-  )
+  return (HOOK_EVENTS as readonly string[]).includes(value)
 }
 
 // Prompt elicitation protocol types. The `prompt` key acts as discriminator

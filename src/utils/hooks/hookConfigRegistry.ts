@@ -505,8 +505,8 @@ export function getHookMatchQuery(hookInput: HookInput): string | undefined {
       return hookInput.command_name
     case 'SessionStart':
       return hookInput.source as string
-    case 'Interrupt' as HookEvent:
-      return (hookInput as { source?: string }).source
+    case 'Interrupt':
+      return hookInput.source
     case 'Setup':
       return hookInput.trigger as string
     case 'PreCompact':

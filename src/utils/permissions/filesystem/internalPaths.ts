@@ -9,6 +9,7 @@ import {
   getSessionId,
   memoryToggledOff,
 } from '../../../bootstrap/state.js'
+import { resolveResumedScratchpadDir } from '../../../bootstrap/state/sessionLifecycle.js'
 import { checkStatsigFeatureGate_CACHED_MAY_BE_STALE } from '../../../services/analytics/growthbook.js'
 import { getCwd } from '../../cwd.js'
 import { assertTempDirAllowedInDiskless } from '../../disklessGuards.js'
@@ -337,7 +338,19 @@ export function getScratchpadDir(sessionId: string = getSessionId()): string {
   if (cached !== undefined) {
     return cached
   }
-  const dir = join(getProjectTempDir(), sessionId, 'scratchpad')
+  const baseTempDir = getClaudeTempDir()
+  const sanitizedCwd = boundProjectTempSegmentForWindows(
+    sanitizePath(getOriginalCwd()),
+    baseTempDir,
+  )
+  const dir = resolveResumedScratchpadDir({
+    baseTempDir,
+    sanitizedCwd,
+    sessionId,
+    useShortHash:
+      getPlatform() === 'macos' &&
+      checkStatsigFeatureGate_CACHED_MAY_BE_STALE('tengu_rosy_mitten'),
+  })
   scratchpadDirBySessionId.set(cacheKey, dir)
   return dir
 }

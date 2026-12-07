@@ -5,6 +5,7 @@ import {
   getSessionProjectDir,
   switchSession,
 } from '../../bootstrap/state.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import * as sessionIngress from '../../services/api/sessionIngress.js'
 import { type AgentId, asAgentId, asSessionId } from '../../types/ids.js'
 import type {
@@ -137,6 +138,8 @@ import {
   capOriginalFileForStorage,
   getFirstMeaningfulUserMessageTextContent,
   isCompactPairEntry,
+  isExitSlashCommandEntry,
+  shouldSkipStaleExitLeafWrite,
   slimToolUseResultForResume,
 } from './transcriptChain.js'
 import {
@@ -484,6 +487,8 @@ class Project implements SessionProjectHandle {
   currentSessionAgentName: string | undefined
   currentSessionAgentColor: string | undefined
   currentSessionLastPrompt: string | undefined
+  /** Official 2.1.335 (#66): last non-exit leaf UUID written by this process. */
+  currentSessionLeafUuid: string | undefined
   currentSessionAgentSetting: string | undefined
   currentSessionMode: 'coordinator' | 'normal' | undefined
   /** Official 2.1.328 (`chunk@294254613.js @535149`): last-wins `type:"permission-mode"` session state. */
@@ -698,7 +703,16 @@ class Project implements SessionProjectHandle {
         }
       }
       queue.push({ entry, resolve })
-      if (isPromptFlushTranscriptEntry(entry)) {
+      // Official 2.1.336 (#161): fail-open kill-switch `tengu_frugal_lantern`
+      // gates immediate turn-entry checkpointing (defaults to enabled when
+      // feature flags / telemetry are disabled).
+      const earlyCheckpointEnabled = isEarlyCheckpointWhereNeededEnabled(
+        getFeatureValue_CACHED_MAY_BE_STALE(
+          EARLY_CHECKPOINT_WHERE_NEEDED_KILL_SWITCH,
+          false,
+        ) === true,
+      )
+      if (earlyCheckpointEnabled && isPromptFlushTranscriptEntry(entry)) {
         this.scheduleImmediateDrain()
       } else {
         this.scheduleDrain()
@@ -1222,10 +1236,20 @@ class Project implements SessionProjectHandle {
     // lastPrompt is re-appended so readLiteMetadata can show what the
     // user was most recently doing. Written first so customTitle/tag/etc
     // land closer to EOF (they're the more critical fields for tail reads).
-    if (this.currentSessionLastPrompt) {
+    // Official 2.1.335 (#66): skip writing a stale `last-prompt` leaf when
+    // another terminal has already appended a newer leaf to this session file.
+    const diskLatestLeafUuid = extractLastJsonStringField(tail, 'leafUuid')
+    const skipStaleExitLeaf = shouldSkipStaleExitLeafWrite({
+      diskLatestLeafUuid,
+      ownKnownLeafUuid: this.currentSessionLeafUuid,
+    })
+    if (this.currentSessionLastPrompt && !skipStaleExitLeaf) {
       entries.push({
         type: 'last-prompt',
         lastPrompt: this.currentSessionLastPrompt,
+        ...(this.currentSessionLeafUuid
+          ? { leafUuid: this.currentSessionLeafUuid }
+          : {}),
         sessionId,
       })
     }
@@ -1694,6 +1718,17 @@ class Project implements SessionProjectHandle {
         await this.appendEntry(transcriptMessage)
         if (isChainParticipant(message)) {
           parentUuid = message.uuid
+          if (
+            !isSidechain &&
+            !isExitSlashCommandEntry(
+              message as unknown as {
+                type?: string
+                message?: { content?: unknown }
+              },
+            )
+          ) {
+            this.currentSessionLeafUuid = message.uuid
+          }
         }
       }
 

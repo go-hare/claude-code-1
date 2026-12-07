@@ -56,6 +56,12 @@ import { drainRunLoop } from './drainRunLoop.js'
 import { notifyExpectedEscape } from './escHotkey.js'
 import { requireComputerUseInput } from './inputLoader.js'
 import { assertSafeKeyChord, trackHeldChord } from './keyChordSafety.js'
+import {
+  formatDwellRefusalMessage,
+  translateShortcutChordForMacOsLayout,
+  verifyWindowAtPressPoint,
+  type WaitingLocalSessionInfo,
+} from './macosSafety.js'
 import { requireComputerUseSwift } from './swiftLoader.js'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -674,6 +680,16 @@ export function createCliExecutor(opts: {
     y: number
   }) => Promise<number | null>
   queryFrontmostPid?: () => Promise<number | null>
+  /** Official 2.1.335-337 (#74, #212, #358) macOS safety & keyboard hooks. */
+  checkDwellEnabled?: () => Promise<
+    'off' | 'dwell_active' | 'timeout' | 'osascript_failed'
+  >
+  windowNumberAtPoint?: (x: number, y: number) => number
+  windowOwner?: (
+    windowNumber: number,
+  ) => Promise<{ bundleId?: string; displayName?: string } | null>
+  findWaitingSession?: () => Promise<WaitingLocalSessionInfo | undefined>
+  translateShortcutChord?: (keys: readonly string[]) => Promise<string[]>
 }): ComputerExecutor {
   // Non-macOS: delegate entirely to the cross-platform executor.
   // No macOS code paths, no drainRunLoop, no @ant packages.
@@ -940,10 +956,15 @@ export function createCliExecutor(opts: {
     async key(keySequence: string, repeat?: number): Promise<void> {
       const input = getInput()
       const rawParts = keySequence.split('+').filter(p => p.length > 0)
-      const parts = assertSafeKeyChord(rawParts, 'Key chord', {
+      const checkedParts = assertSafeKeyChord(rawParts, 'Key chord', {
         platform: 'darwin',
         allowSystemKeyCombos: opts.getAllowSystemKeyCombos?.() === true,
       })
+      const parts = opts.translateShortcutChord
+        ? await opts.translateShortcutChord(checkedParts)
+        : opts.getInput === undefined
+          ? await translateShortcutChordForMacOsLayout(checkedParts)
+          : checkedParts
       const releaseTracking = trackHeldChord(parts)
       try {
         const isEsc = isBareEscape(parts)
@@ -962,10 +983,15 @@ export function createCliExecutor(opts: {
 
     async holdKey(keyNames: string[], durationMs: number): Promise<void> {
       const input = getInput()
-      const safeKeyNames = assertSafeKeyChord(keyNames, 'Hold key', {
+      const checkedKeyNames = assertSafeKeyChord(keyNames, 'Hold key', {
         platform: 'darwin',
         allowSystemKeyCombos: opts.getAllowSystemKeyCombos?.() === true,
       })
+      const safeKeyNames = opts.translateShortcutChord
+        ? await opts.translateShortcutChord(checkedKeyNames)
+        : opts.getInput === undefined
+          ? await translateShortcutChordForMacOsLayout(checkedKeyNames)
+          : checkedKeyNames
       const releaseTracking = trackHeldChord(safeKeyNames)
       const pressed: string[] = []
       let orphaned = false
@@ -1128,6 +1154,31 @@ export function createCliExecutor(opts: {
           })
         }
         await moveAndSettle(input, x, y)
+        if (opts.checkDwellEnabled) {
+          const dwellStatus = await opts.checkDwellEnabled()
+          if (dwellStatus !== 'off') {
+            throw new Error(formatDwellRefusalMessage(dwellStatus))
+          }
+        }
+        if (
+          opts.windowNumberAtPoint &&
+          opts.windowOwner &&
+          opts.getAllowedApps
+        ) {
+          const windowDecision = await verifyWindowAtPressPoint(
+            { x, y },
+            {
+              windowNumberAtPoint: opts.windowNumberAtPoint,
+              windowOwner: opts.windowOwner,
+              getAllowedApps: opts.getAllowedApps,
+              findWaitingSession: opts.findWaitingSession,
+            },
+            { afterAClick: count > 1 },
+          )
+          if (!windowDecision.allowed) {
+            throw new Error(windowDecision.message)
+          }
+        }
         if (
           cachedPointOwners.some(c => c.x === x && c.y === y) &&
           typeof input.mouseLocation === 'function'

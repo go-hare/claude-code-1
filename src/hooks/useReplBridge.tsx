@@ -14,6 +14,7 @@ import {
   type BridgePermissionResponse,
   isBridgePermissionToolNameMismatch,
   parseBridgePermissionResponse,
+  TeammateBridgePermissionTracker,
 } from '../bridge/bridgePermissionCallbacks.js';
 import { resolveChromeSiteForPermissionPrompt } from '../utils/claudeInChrome/chromeCallPermission.js';
 import { handleRemoteInterrupt } from '../bridge/remoteInterruptHandling.js';
@@ -986,11 +987,17 @@ export function useReplBridge(
               expectedToolName?: string;
             }
           >();
+          // Official 2.1.336 (#130): track in-process teammate permission prompts separately
+          // so answering a teammate prompt resolves the teammate without touching main-thread state.
+          const teammatePermissionTracker = new TeammateBridgePermissionTracker();
 
           // Dispatch incoming control_response messages to registered handlers
           function handlePermissionResponse(msg: SDKControlResponse): void {
             const requestId = msg.response?.request_id;
             if (!requestId) return;
+            if (teammatePermissionTracker.handleControlResponse(msg)) {
+              return;
+            }
             const entry = pendingPermissionHandlers.get(requestId);
             if (!entry) {
               logForDebugging(`[bridge:repl] No handler for control_response request_id=${requestId}`);
@@ -1609,6 +1616,7 @@ export function useReplBridge(
                 blockedPath,
                 suppressAlwaysAllowRule,
                 chromeSite,
+                agentId,
               ) {
                 const resolvedChromeSite =
                   chromeSite ??
@@ -1628,6 +1636,7 @@ export function useReplBridge(
                     ...(blockedPath ? { blocked_path: blockedPath } : {}),
                     ...(suppressAlwaysAllowRule ? { suppress_always_allow_rule: true } : {}),
                     ...(resolvedChromeSite ? { chrome_site: resolvedChromeSite } : {}),
+                    ...(agentId ? { agent_id: agentId } : {}),
                   },
                 });
               },
@@ -1646,7 +1655,10 @@ export function useReplBridge(
                 handle.sendControlCancelRequest(requestId);
                 pendingPermissionHandlers.delete(requestId);
               },
-              onResponse(requestId, handler, expectedToolName) {
+              onResponse(requestId, handler, expectedToolName, agentId) {
+                if (agentId) {
+                  return teammatePermissionTracker.register(requestId, agentId, handler, expectedToolName);
+                }
                 pendingPermissionHandlers.set(requestId, { handler, expectedToolName });
                 return () => {
                   pendingPermissionHandlers.delete(requestId);

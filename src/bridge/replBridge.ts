@@ -48,6 +48,7 @@ import {
   getCurrentSessionState,
   onSessionViewModeChanged,
   setSessionMetadataChangedListener,
+  type RequiresActionDetails,
   type SessionState,
 } from '../utils/sessionState.js'
 import {
@@ -58,9 +59,11 @@ import {
   createTurnEndPendingHoldState,
   holdAtTurnEnd,
   keepsTurnEnded,
+  noteScriptPromptsShown,
   noteStateReported,
   reportAfterTurnEnded,
   type PendingControlRequestEntry,
+  type TurnEndPendingMetadataReporter,
 } from './turnEndPendingHold.js'
 import { getBootstrapSessionHost, HostSlot } from '../utils/sessionHost.js'
 import { isEnvTruthy, isInProtectedNamespace } from '../utils/envUtils.js'
@@ -554,6 +557,53 @@ export async function initBridgeCore(
   const pendingHoldRequests = new Map<string, PendingControlRequestEntry>()
   let hasReceivedUserActivity = (initialMessages?.length ?? 0) > 0
   let lastReportedBridgeState: SessionState = 'idle'
+  let lastModToolHeartbeatAt = 0
+  const pendingHoldMetadataReporter: TurnEndPendingMetadataReporter = {
+    reportMetadata: meta => {
+      transport?.reportMetadata?.(meta)
+    },
+    buildPendingActionsPlural: (primary, others) => [primary, ...others],
+  }
+  const buildPendingHoldDetails = (
+    request: SDKControlRequest,
+  ): RequiresActionDetails | undefined => {
+    const inner = request.request as Record<string, unknown>
+    const subtype = typeof inner.subtype === 'string' ? inner.subtype : ''
+    if (
+      subtype !== 'can_use_tool' &&
+      subtype !== 'request_user_dialog' &&
+      subtype !== 'elicitation'
+    ) {
+      return undefined
+    }
+    const toolName =
+      typeof inner.tool_name === 'string'
+        ? inner.tool_name
+        : subtype === 'elicitation'
+          ? 'mcp_elicitation'
+          : 'user_dialog'
+    const actionDescription =
+      typeof inner.description === 'string'
+        ? inner.description
+        : typeof inner.message === 'string'
+          ? inner.message
+          : `Waiting on ${toolName}`
+    const toolUseId =
+      typeof inner.tool_use_id === 'string'
+        ? inner.tool_use_id
+        : request.request_id
+    const input =
+      inner.input && typeof inner.input === 'object'
+        ? (inner.input as Record<string, unknown>)
+        : undefined
+    return {
+      tool_name: toolName,
+      action_description: actionDescription,
+      tool_use_id: toolUseId,
+      request_id: request.request_id,
+      ...(input ? { input } : {}),
+    }
+  }
   const reportBridgeState = (
     nextState: SessionState,
     details?: Parameters<ReplBridgeTransport['reportState']>[1],
@@ -566,8 +616,21 @@ export async function initBridgeCore(
   const unsubscribeViewModeSync = onSessionViewModeChanged(mode => {
     transport?.reportMetadata?.({ view_mode: mode })
   })
+  // Official 2.1.336 (#182): pulse bridge/transport liveness clock when short
+  // mod tool calls run so cloud sessions do not time out mid-turn.
   setModToolActivityHeartbeat(() => {
     hasReceivedUserActivity = true
+    const now = Date.now()
+    if (now - lastModToolHeartbeatAt >= 15_000) {
+      lastModToolHeartbeatAt = now
+      transport?.reportMetadata?.({ last_activity_at: now })
+      if (transport) {
+        void transport.write({
+          type: 'keep_alive',
+          session_id: currentSessionId,
+        } as unknown as StdoutMessage)
+      }
+    }
   })
   try {
     const reg = await api.registerBridgeEnvironment(bridgeConfig)
@@ -1433,7 +1496,29 @@ export async function initBridgeCore(
       // Closure adapter over the shared handleServerControlRequest —
       // captures transport/currentSessionId so the transport.setOnData
       // callback below doesn't need to thread them through.
-      const onServerControlRequest = (request: SDKControlRequest): void =>
+      const onServerControlRequest = (request: SDKControlRequest): void => {
+        const subtype = (request.request as Record<string, unknown>)?.subtype
+        if (
+          subtype === 'mcp_url_elicitation_complete' ||
+          subtype === 'elicitation_complete'
+        ) {
+          const elicitationReqId =
+            typeof (request.request as Record<string, unknown>).request_id ===
+            'string'
+              ? ((request.request as Record<string, unknown>)
+                  .request_id as string)
+              : request.request_id
+          if (pendingHoldRequests.delete(elicitationReqId)) {
+            reportAfterTurnEnded(
+              turnEndHoldState,
+              pendingHoldRequests,
+              id => pendingHoldRequests.has(id),
+              lastReportedBridgeState,
+              reportBridgeState,
+              { metadata: pendingHoldMetadataReporter },
+            )
+          }
+        }
         handleServerControlRequest(request, {
           transport,
           sessionId: currentSessionId,
@@ -1446,6 +1531,7 @@ export async function initBridgeCore(
           onRenameSession,
           onGetWorkspaceDiff,
         })
+      }
 
       let initialFlushDone = false
 
@@ -1594,7 +1680,23 @@ export async function initBridgeCore(
             recentPostedUUIDs,
             recentInboundUUIDs,
             onInboundMessage,
-            onPermissionResponse,
+            response => {
+              const reqId = response.response?.request_id
+              if (
+                typeof reqId === 'string' &&
+                pendingHoldRequests.delete(reqId)
+              ) {
+                reportAfterTurnEnded(
+                  turnEndHoldState,
+                  pendingHoldRequests,
+                  id => pendingHoldRequests.has(id),
+                  lastReportedBridgeState,
+                  reportBridgeState,
+                  { metadata: pendingHoldMetadataReporter },
+                )
+              }
+              onPermissionResponse?.(response)
+            },
             onServerControlRequest,
           )
         })
@@ -1869,7 +1971,12 @@ export async function initBridgeCore(
         // Official 2.1.337 (#322): if an RC session was killed before any prompt
         // ever arrived, archive the empty session instead of leaving a ghost row
         // in claude.ai's session list.
-        if (!hasReceivedUserActivity && !skipArchiveLatch) {
+        if (
+          shouldArchiveEmptyRcSessionOnExit({
+            hasReceivedUserActivity,
+            skipArchive: skipArchiveLatch,
+          })
+        ) {
           unsubscribeViewModeSync()
           setModToolActivityHeartbeat(undefined)
           await archiveSession(currentSessionId)
@@ -2153,9 +2260,11 @@ export async function initBridgeCore(
       }
       const reqEntry: PendingControlRequestEntry = {
         request: request as unknown as PendingControlRequestEntry['request'],
+        details: buildPendingHoldDetails(request),
       }
       if (keepsTurnEnded(turnEndHoldState, reqEntry.request)) {
         pendingHoldRequests.set(request.request_id, reqEntry)
+        noteScriptPromptsShown(turnEndHoldState, pendingHoldRequests)
       }
       const event: TransportMessage = {
         ...request,
@@ -2187,6 +2296,7 @@ export async function initBridgeCore(
           id => pendingHoldRequests.has(id),
           lastReportedBridgeState,
           reportBridgeState,
+          { metadata: pendingHoldMetadataReporter },
         )
       }
       logForDebugging('[bridge:repl] Sent control_response')
@@ -2211,6 +2321,7 @@ export async function initBridgeCore(
           id => pendingHoldRequests.has(id),
           lastReportedBridgeState,
           reportBridgeState,
+          { metadata: pendingHoldMetadataReporter },
         )
       }
       logForDebugging(

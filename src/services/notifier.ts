@@ -157,17 +157,25 @@ function generateKittyId(): number {
 
 async function isAppleTerminalBellDisabled(): Promise<boolean> {
   try {
-    if (env.terminal !== 'Apple_Terminal') {
+    const detectedTerminal = attacherCaps()?.terminal ?? env.terminal
+    if (detectedTerminal !== 'Apple_Terminal') {
       return false
     }
 
-    const osascriptResult = await execFileNoThrow('osascript', [
-      '-e',
-      'tell application "Terminal" to name of current settings of front window',
-    ])
-    const currentProfile = osascriptResult.stdout.trim()
+    // Official 2.1.337 (#330, `chunk-h1nkv09s.js` `_()`): skip `osascript` when
+    // running under an attached session (`attacherCaps() !== null`) to avoid
+    // triggering macOS Automation permission prompts; fall back to the
+    // terminal's `Default Window Settings` profile from `defaults export`.
+    const currentProfile = attacherCaps()
+      ? undefined
+      : (
+          await execFileNoThrow('osascript', [
+            '-e',
+            'tell application "Terminal" to name of current settings of front window',
+          ])
+        ).stdout.trim()
 
-    if (!currentProfile) {
+    if (currentProfile === '') {
       return false
     }
 
@@ -194,14 +202,17 @@ async function isAppleTerminalBellDisabled(): Promise<boolean> {
     ) {
       return false
     }
-    const windowSettings = (parsed as Record<string, unknown>)[
-      'Window Settings'
-    ] as Record<string, unknown> | undefined
-    const profileSettings = windowSettings?.[currentProfile] as
+    const parsedDict = parsed as Record<string, unknown>
+    const windowSettings = parsedDict['Window Settings'] as
       | Record<string, unknown>
       | undefined
+    const profileName = currentProfile ?? parsedDict['Default Window Settings']
+    const profileSettings =
+      windowSettings && typeof profileName === 'string'
+        ? (windowSettings[profileName] as Record<string, unknown> | undefined)
+        : undefined
 
-    if (!profileSettings) {
+    if (!profileSettings || typeof profileSettings !== 'object') {
       return false
     }
 

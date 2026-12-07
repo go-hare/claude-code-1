@@ -181,9 +181,9 @@ export async function initializeStartupPermissions(params: {
 }) {
   const {
     options,
-    baseTools,
-    allowedTools,
-    disallowedTools,
+    baseTools: rawBaseTools,
+    allowedTools: rawAllowedTools,
+    disallowedTools: rawDisallowedTools,
     restricted,
     permissionMode,
     allowDangerouslySkipPermissions,
@@ -191,6 +191,20 @@ export async function initializeStartupPermissions(params: {
     sdkUrl,
     worktreeEnabled,
   } = params
+
+  // Official 2.1.337 (#328): warn & skip legacy/removed tool names and bare `*`
+  // rather than aborting launch.
+  const sanitizedCliTools = sanitizeCliToolListWithWarnings({
+    allowedTools: rawAllowedTools,
+    disallowedTools: rawDisallowedTools,
+    tools: rawBaseTools,
+  })
+  for (const warning of sanitizedCliTools.warnings) {
+    console.error(chalk.yellow(`Warning: ${warning}`))
+  }
+  const baseTools = sanitizedCliTools.tools
+  const allowedTools = sanitizedCliTools.allowedTools
+  const disallowedTools = sanitizedCliTools.disallowedTools
 
   // SDK opt-in for SendUserMessage via --tools. All sessions require
   // explicit opt-in; listing it in --tools signals intent. Runs BEFORE
@@ -413,6 +427,24 @@ export function formatResumeToolListFlag(
   const joined = cleaned.join(',')
   const escaped = joined.replace(/'/g, `'\\''`)
   return `${flag} '${escaped}'`
+}
+
+export function formatResumeToolListFlags(params: {
+  allowedTools?: readonly string[]
+  disallowedTools?: readonly string[]
+  tools?: readonly string[]
+}): string {
+  return [
+    params.allowedTools
+      ? formatResumeToolListFlag('--allowedTools', params.allowedTools)
+      : '',
+    params.disallowedTools
+      ? formatResumeToolListFlag('--disallowedTools', params.disallowedTools)
+      : '',
+    params.tools ? formatResumeToolListFlag('--tools', params.tools) : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
 }
 
 export function validateStreamAndPrintFlags(params: {

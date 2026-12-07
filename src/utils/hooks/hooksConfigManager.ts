@@ -135,6 +135,15 @@ function buildHookEventMetadata(
         ],
       },
     },
+    Interrupt: {
+      summary: 'When an active turn is interrupted or cancelled',
+      description:
+        'Fires when a turn ends aborted (user stop, permission denial, or rewind). Fire-and-forget — hook output and exit codes are ignored.',
+      matcherMetadata: {
+        fieldToMatch: 'source',
+        values: ['user', 'session', 'system'],
+      },
+    },
     SubagentStart: {
       summary: 'When a subagent (Agent tool call) is started',
       description:
@@ -355,6 +364,7 @@ export function groupHooksByEventAndMatcher(
     SessionEnd: {},
     Stop: {},
     StopFailure: {},
+    Interrupt: {},
     SubagentStart: {},
     SubagentStop: {},
     PreCompact: {},

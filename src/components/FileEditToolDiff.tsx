@@ -53,6 +53,7 @@ function DiffBody({ promise, file_path }: { promise: Promise<DiffData>; file_pat
         filePath={file_path}
         firstLine={firstLine}
         fileContent={fileContent}
+        expanded
       />
     </DiffFrame>
   );

@@ -45,7 +45,13 @@ import {
 } from './appTiers.js'
 import type { FrontmostApp } from './executor.js'
 import { pruneExpiredComputerUseGrants } from './grantExpiry.js'
-import { validateAppAccessReasonInput } from './safetyRules.js'
+import {
+  formatClipboardMenuItemError,
+  formatFrontmostTypingGuardError,
+  formatSavePanelRestrictionError,
+  isBlockedClipboardMenuItem,
+  validateAppAccessReasonInput,
+} from './safetyRules.js'
 
 /** Detect actual image MIME type from base64 data by decoding the magic bytes. */
 function detectMimeFromBase64(b64: string): string {
@@ -196,6 +202,9 @@ export type CuErrorKind =
   | 'launch_failed' // failed to launch an external process (e.g. terminal)
   | 'element_not_found' // UI element not found (e.g. window, automation element)
   | 'hit_test_self_intercept' // overlay intercepted the hit-test (243 #53)
+  | 'save_panel_restricted' // macOS save-panel safety restriction (335 #74)
+  | 'frontmost_typing_guard' // frontmost typing guard refusal (335 #74)
+  | 'clipboard_menu_item' // blocked clipboard/undo/select-all app_menu item (335 #74)
   | 'other'
 
 /**
@@ -2784,6 +2793,14 @@ async function handleClickVariant(
       ? 'mouse_full'
       : 'mouse'
 
+  if (
+    count > 1 &&
+    (overrides.savePanelActive === true || args.save_panel_active === true)
+  ) {
+    const restriction = formatSavePanelRestrictionError('confirm_multi_click')
+    return errorResult(restriction.message, 'save_panel_restricted')
+  }
+
   const gate = await runInputActionGates(
     adapter,
     overrides,
@@ -2924,6 +2941,13 @@ async function handleType(
   const text = requireString(args, 'text')
   if (text instanceof Error) return errorResult(text.message, 'bad_args')
 
+  if (overrides.frontmostTypingGuardReason) {
+    return errorResult(
+      formatFrontmostTypingGuardError(overrides.frontmostTypingGuardReason),
+      'frontmost_typing_guard',
+    )
+  }
+
   const gate = await runInputActionGates(
     adapter,
     overrides,
@@ -3011,6 +3035,13 @@ async function handleKey(
   const keySequence = requireString(args, 'text')
   if (keySequence instanceof Error)
     return errorResult('text is required', 'bad_args')
+
+  if (overrides.frontmostTypingGuardReason) {
+    return errorResult(
+      formatFrontmostTypingGuardError(overrides.frontmostTypingGuardReason),
+      'frontmost_typing_guard',
+    )
+  }
 
   // Cap 100, error strings match.
   let repeat: number | undefined
@@ -3611,6 +3642,13 @@ async function handleHoldKey(
   const text = requireString(args, 'text')
   if (text instanceof Error) return errorResult(text.message, 'bad_args')
 
+  if (overrides.frontmostTypingGuardReason) {
+    return errorResult(
+      formatFrontmostTypingGuardError(overrides.frontmostTypingGuardReason),
+      'frontmost_typing_guard',
+    )
+  }
+
   const duration = args.duration
   if (typeof duration !== 'number' || !Number.isFinite(duration)) {
     return errorResult('duration must be a number', 'bad_args')
@@ -4191,6 +4229,24 @@ async function dispatchAction(
     case 'computer_batch':
       return handleComputerBatch(adapter, a, overrides, subGates)
 
+    case 'app_menu': {
+      const menuTitle =
+        typeof a.menu_item === 'string'
+          ? a.menu_item
+          : typeof a.title === 'string'
+            ? a.title
+            : Array.isArray(a.path) && a.path.length > 0
+              ? String(a.path[a.path.length - 1])
+              : ''
+      if (menuTitle && isBlockedClipboardMenuItem(menuTitle)) {
+        const err = formatClipboardMenuItemError(
+          adapter.executor.capabilities.platform === 'win32',
+        )
+        return errorResult(err.message, err.reasonCode)
+      }
+      return errorResult(`Unknown tool "${name}".`, 'bad_args')
+    }
+
     default:
       return errorResult(`Unknown tool "${name}".`, 'bad_args')
   }
@@ -4228,24 +4284,29 @@ export async function handleToolCall(
   //
   // `.some()` guard keeps the hot path (empty deny list, no legacy grants)
   // zero-alloc.
-  const prunedOverrides: ComputerUseOverrides =
+  const shouldPruneGrants =
+    rawOverrides.allowedApps.length > 0 ||
+    rawOverrides.grantFlags.clipboardRead ||
+    rawOverrides.grantFlags.clipboardWrite ||
+    rawOverrides.grantFlags.systemKeyCombos ||
     rawOverrides.lastComputerUseAt !== undefined ||
     rawOverrides.grantFlagTimestamps !== undefined
-      ? (() => {
-          const pruned = pruneExpiredComputerUseGrants({
-            allowedApps: rawOverrides.allowedApps,
-            grantFlags: rawOverrides.grantFlags,
-            grantFlagTimestamps: rawOverrides.grantFlagTimestamps,
-            lastComputerUseAt: rawOverrides.lastComputerUseAt,
-          })
-          return {
-            ...rawOverrides,
-            allowedApps: pruned.allowedApps,
-            grantFlags: pruned.grantFlags,
-            grantFlagTimestamps: pruned.grantFlagTimestamps,
-          }
-        })()
-      : rawOverrides
+  const prunedOverrides: ComputerUseOverrides = shouldPruneGrants
+    ? (() => {
+        const pruned = pruneExpiredComputerUseGrants({
+          allowedApps: rawOverrides.allowedApps,
+          grantFlags: rawOverrides.grantFlags,
+          grantFlagTimestamps: rawOverrides.grantFlagTimestamps,
+          lastComputerUseAt: rawOverrides.lastComputerUseAt,
+        })
+        return {
+          ...rawOverrides,
+          allowedApps: pruned.allowedApps,
+          grantFlags: pruned.grantFlags,
+          grantFlagTimestamps: pruned.grantFlagTimestamps,
+        }
+      })()
+    : rawOverrides
 
   const userDeniedSet = new Set(prunedOverrides.userDeniedBundleIds)
   const needsClamp = (

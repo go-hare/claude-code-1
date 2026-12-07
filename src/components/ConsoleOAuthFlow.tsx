@@ -32,6 +32,15 @@ import {
 } from '../services/api/openai/chatgptAuth.js';
 import { clearOpenAIClientCache } from '../services/api/openai/client.js';
 import { OAuthService } from '../services/oauth/index.js';
+import {
+  createGatewayIdpLoginController,
+  GATEWAY_IDP_PASTE_PROMPT,
+  GATEWAY_IDP_REDIRECT_HINT,
+  type GatewayIdpConnection,
+  type GatewayIdpLoginController,
+  type GatewayIdpLoginState,
+  resolveConfiguredGatewayIdpConnection,
+} from '../services/oauth/gatewayIdp.js';
 import { getOauthAccountInfo, validateForceLoginOrg } from '../utils/auth.js';
 import {
   ConsoleProfileLoginError,
@@ -72,6 +81,8 @@ type Props = {
   onPlatformStepChange?: (inPlatformStep: boolean) => void;
   /** Notify parent /login Dialog whether the flow is on the idle method picker (for gating outer W/D shortcuts). */
   onIdleStateChange?: (isIdle: boolean) => void;
+  /** Official 2.1.335-337 (#5, #128, #164, #331): optional org gateway or Bedrock proxy OIDC IdP connection. */
+  gatewayIdpConnection?: GatewayIdpConnection;
 };
 
 type OAuthStatus =
@@ -127,6 +138,8 @@ type OAuthStatus =
   | { state: 'creating_api_key' } // Got access token, creating API key
   /** densable g2s / gateway_setup — interactive Cloud gateway OIDC device flow */
   | { state: 'gateway_setup' }
+  /** Official 2.1.335-337 (#5, #128, #164, #331): org gateway / Bedrock proxy OIDC PKCE IdP sign-in */
+  | { state: 'gateway_idp_setup' }
   /** densable gateway_done — credential stored; Enter continues */
   | { state: 'gateway_done' }
   | { state: 'about_to_retry'; nextState: OAuthStatus }
@@ -283,6 +296,7 @@ export function ConsoleOAuthFlow({
   onHandlesEscapeChange,
   onPlatformStepChange,
   onIdleStateChange,
+  gatewayIdpConnection: gatewayIdpConnectionProp,
 }: Props): React.ReactNode {
   // densable Zo / er / F — q = (useIsInsideModal() ? Io : 0) + urlOutdent
   const urlOutdent = (useIsInsideModal() ? MODAL_LAYOUT_PADDING_X : 0) + urlOutdentProp;
@@ -309,9 +323,13 @@ export function ConsoleOAuthFlow({
 
   const terminal = useTerminalNotification();
 
+  const gatewayIdpConnection = gatewayIdpConnectionProp ?? resolveConfiguredGatewayIdpConnection();
   const [oauthStatus, setOAuthStatus] = useState<OAuthStatus>(() => {
     if (mode === 'setup-token') {
       return { state: 'ready_to_start' };
+    }
+    if (gatewayIdpConnection !== undefined) {
+      return { state: 'gateway_idp_setup' };
     }
     if (forceLoginMethod === 'claudeai') {
       return { state: 'ready_to_start' };
@@ -461,6 +479,7 @@ export function ConsoleOAuthFlow({
     oauthStatus.state === 'china_mode_select' ||
     oauthStatus.state === 'china_model_select' ||
     oauthStatus.state === 'china_apikey' ||
+    oauthStatus.state === 'gateway_idp_setup' ||
     (oauthStatus.state === 'gateway_setup' && !gatewayScreenLocked);
 
   useEffect(() => {
@@ -860,6 +879,7 @@ export function ConsoleOAuthFlow({
           gatewayUnsupportedWarning={gatewayUnsupportedWarning}
           forceLoginGatewayUrl={forceLoginGatewayUrl}
           gatewayScreenLocked={gatewayScreenLocked}
+          gatewayIdpConnection={gatewayIdpConnection}
           keyMintFallbackReason={keyMintFallbackReason}
           showPastePrompt={showPastePrompt}
           pastedCode={pastedCode}
@@ -885,6 +905,115 @@ export function ConsoleOAuthFlow({
   );
 }
 
+function GatewayIdpConnectStep({
+  connection,
+  columns,
+  onDone,
+  onCancel,
+}: {
+  connection: GatewayIdpConnection;
+  columns: number;
+  onDone: () => void;
+  onCancel: () => void;
+}): React.ReactNode {
+  const controllerRef = useRef<GatewayIdpLoginController | null>(null);
+  const [idpState, setIdpState] = useState<GatewayIdpLoginState>({ state: 'idle' });
+  const [pastedUrl, setPastedUrl] = useState('');
+  const [cursorOffset, setCursorOffset] = useState(0);
+  const [pasteError, setPasteError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = createGatewayIdpLoginController(connection, {
+      openPage: url => {
+        if (!isHeadlessBrowserEnvironment()) {
+          void openBrowser(url);
+        }
+      },
+    });
+    controllerRef.current = controller;
+    const unsub = controller.subscribe(next => {
+      setIdpState(next);
+      if (next.state === 'done') {
+        onDone();
+      }
+    });
+    void controller.start();
+    return () => {
+      unsub();
+      controller.cancel();
+    };
+  }, [connection, onDone]);
+
+  useKeybinding(
+    'confirm:no',
+    () => {
+      controllerRef.current?.cancel();
+      onCancel();
+    },
+    { context: 'Confirmation' },
+  );
+
+  const handleSubmitPastedUrl = (value: string): void => {
+    const ok = controllerRef.current?.submit(value) ?? false;
+    if (!ok) {
+      setPasteError('That address did not match this sign-in session. Paste the full callback URL.');
+    } else {
+      setPasteError(null);
+    }
+  };
+
+  if (idpState.state === 'error') {
+    return (
+      <Box flexDirection="column" gap={1} marginTop={1}>
+        <Text color="error">{idpState.message}</Text>
+        <Text dimColor>Press Esc to go back.</Text>
+      </Box>
+    );
+  }
+  if (idpState.state === 'redeeming' || idpState.state === 'saving') {
+    return (
+      <Box gap={1} marginTop={1}>
+        <Spinner />
+        <Text>{idpState.state === 'redeeming' ? 'Completing organization sign-in…' : 'Saving credentials…'}</Text>
+      </Box>
+    );
+  }
+  if (idpState.state === 'waiting') {
+    return (
+      <Box flexDirection="column" gap={1} marginTop={1}>
+        <Text bold>Sign in with your organization&apos;s identity provider</Text>
+        <Link url={idpState.authorizationUrl} />
+        <Text dimColor>{GATEWAY_IDP_REDIRECT_HINT}</Text>
+        {idpState.sshHint ? <Text dimColor>{idpState.sshHint}</Text> : null}
+        {idpState.takesPastedAddress ? (
+          <Box flexDirection="column" gap={1}>
+            <Text dimColor>{GATEWAY_IDP_PASTE_PROMPT}</Text>
+            <TextInput
+              value={pastedUrl}
+              onChange={v => {
+                setPastedUrl(v);
+                if (pasteError) setPasteError(null);
+              }}
+              onSubmit={handleSubmitPastedUrl}
+              cursorOffset={cursorOffset}
+              onChangeCursorOffset={setCursorOffset}
+              columns={columns}
+              focus={true}
+            />
+            {pasteError ? <Text color="error">{pasteError}</Text> : null}
+          </Box>
+        ) : null}
+      </Box>
+    );
+  }
+  return (
+    <Box gap={1} marginTop={1}>
+      <Spinner />
+      <Text>Preparing organization sign-in…</Text>
+    </Box>
+  );
+}
+
 type OAuthStatusMessageProps = {
   oauthStatus: OAuthStatus;
   mode: 'login' | 'setup-token';
@@ -894,6 +1023,7 @@ type OAuthStatusMessageProps = {
   gatewayUnsupportedWarning: string | null;
   forceLoginGatewayUrl: string | undefined;
   gatewayScreenLocked: boolean;
+  gatewayIdpConnection: GatewayIdpConnection | undefined;
   keyMintFallbackReason: { cause: string; message: string } | null;
   showPastePrompt: boolean;
   pastedCode: string;
@@ -920,6 +1050,7 @@ function OAuthStatusMessage({
   gatewayUnsupportedWarning,
   forceLoginGatewayUrl,
   gatewayScreenLocked,
+  gatewayIdpConnection,
   keyMintFallbackReason,
   showPastePrompt,
   pastedCode,
@@ -938,6 +1069,21 @@ function OAuthStatusMessage({
   onDone,
 }: OAuthStatusMessageProps): React.ReactNode {
   switch (oauthStatus.state) {
+    case 'gateway_idp_setup':
+      if (!gatewayIdpConnection) {
+        return null;
+      }
+      return (
+        <GatewayIdpConnectStep
+          connection={gatewayIdpConnection}
+          columns={textInputColumns}
+          onDone={() => {
+            logOTelAuthEvent({ action: 'login', success: true, authMethod: 'oauth' });
+            onDone();
+          }}
+          onCancel={() => setOAuthStatus({ state: 'idle' })}
+        />
+      );
     case 'gateway_setup':
       // densable g2s — Cloud gateway OIDC device flow
       return (

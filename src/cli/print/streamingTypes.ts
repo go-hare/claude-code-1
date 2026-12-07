@@ -62,6 +62,13 @@ import type {
   CostMetadataPusher,
   PendingReRunSendsTracker,
 } from './startupAndAccount.js'
+import type {
+  CloudUsageLimitNotificationGuard,
+  InterruptedResultWait,
+  PreTurnInterruptSparesTracker,
+  SendNowAndDrainLatch,
+  StopRetirementTracker,
+} from './wave337PrintRuntime.js'
 
 export type RunPhase =
   | 'draining_commands'
@@ -240,6 +247,12 @@ export type HeadlessStreamingContext = {
   readonly rateLimitListener: (limits: ClaudeAILimits) => void
   readonly unsubscribeAuthStatus?: () => void
   readonly unregisterHookHeartbeatSink?: () => void
+  // Official 2.1.335-2.1.337 shared print runtime trackers
+  readonly interruptedResultWait: InterruptedResultWait
+  readonly stopRetirementTracker: StopRetirementTracker
+  readonly preTurnInterruptSpares: PreTurnInterruptSparesTracker
+  readonly sendNowDrainLatch: SendNowAndDrainLatch
+  readonly usageLimitNotificationGuard: CloudUsageLimitNotificationGuard
 
   // Mutable session state
   deferredCallRefusesTurns: boolean

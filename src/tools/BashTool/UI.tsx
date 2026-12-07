@@ -5,7 +5,7 @@ import { FallbackToolUseErrorMessage } from 'src/components/FallbackToolUseError
 import { MessageResponse } from 'src/components/MessageResponse.js';
 import { ShellProgressMessage } from 'src/components/shell/ShellProgressMessage.js';
 import { findLastShellProgress } from '../shared/shellProgress.js';
-import { Box, Text } from '@anthropic/ink';
+import { Box, sliceWithoutPartialAnsi, Text } from '@anthropic/ink';
 import { useKeybinding } from 'src/keybindings/useKeybinding.js';
 import { useShortcutDisplay } from 'src/keybindings/useShortcutDisplay.js';
 import { useAppStateStore, useSetAppState } from 'src/state/AppState.js';
@@ -124,7 +124,7 @@ export function renderToolUseMessage(
 
       // Then truncate by chars if still too long
       if (truncated.length > MAX_COMMAND_DISPLAY_CHARS) {
-        truncated = truncated.slice(0, MAX_COMMAND_DISPLAY_CHARS);
+        truncated = sliceWithoutPartialAnsi(truncated, MAX_COMMAND_DISPLAY_CHARS);
       }
 
       return <Text>{truncated.trim()}…</Text>;

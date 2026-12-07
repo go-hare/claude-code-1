@@ -319,6 +319,21 @@ export interface ComputerUseSessionContext {
   getHostHasOwnBrowser?(): boolean
   /** Official 2.1.336 (#212): clamp remote desktop / VM / mirrored phone apps to tier 'read'. */
   getHoldRemoteDesktops?(): boolean
+  /** Official 2.1.335 (#79): last computer-use tool activity timestamp (ms epoch). */
+  getLastComputerUseAt?(): number | undefined
+  /** Official 2.1.335 (#79): per-flag grant timestamps for expiring flags. */
+  getGrantFlagTimestamps?():
+    | Partial<
+        Record<'clipboardRead' | 'clipboardWrite' | 'systemKeyCombos', number>
+      >
+    | undefined
+  /** Official 2.1.335 (#79): persist updated activity & grant flag timestamps. */
+  onComputerUseActivity?(
+    timestampMs: number,
+    grantFlagTimestamps?: Partial<
+      Record<'clipboardRead' | 'clipboardWrite' | 'systemKeyCombos', number>
+    >,
+  ): void
 
   // ── Write-back callbacks ───────────────────────────────────────────
 
@@ -559,6 +574,13 @@ export interface ComputerUseOverrides {
     Record<'clipboardRead' | 'clipboardWrite' | 'systemKeyCombos', number>
   >
   lastComputerUseAt?: number
+  /** Official 2.1.335 (#74): active save-panel restriction state for multi-click guard. */
+  savePanelActive?: boolean
+  /** Official 2.1.335 (#74): frontmost typing guard refusal reason when active. */
+  frontmostTypingGuardReason?:
+    | 'elevated_window'
+    | 'password_terminal_or_remote'
+    | 'unclassified_window'
 
   // ── Teach mode ───────────────────────────────────────────────────────
   // Wired only when the host's teachModeEnabled gate is on. All five

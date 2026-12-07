@@ -33,6 +33,7 @@ import {
   getPanesState,
   getPanesTerminalSize,
   getPluginDrawingTrees,
+  hasVisibleOrToggleablePluginPanel,
   heldFocusEdge,
   nearestScrollOffset,
   nextFocusedPaneId,
@@ -111,7 +112,9 @@ import {
   bandKeysWithScroll,
   bandRingHandlers,
   clickFocusByPress,
+  createAheadOfRenderInputRouter,
   paneScrollHandlers,
+  retainFocusHolderAcrossRedraw,
   useBandScrollPlace,
   usePluginBandKeys,
   usePluginFocusHost,
@@ -401,21 +404,36 @@ export function PluginAbovePromptSite({
     }
     prevSurveyRef.current = hasSurvey;
   }, [hasSurvey, clearFocusIndex]);
-  // densable `h$(eo,Nn.length,()=>Ie("band"))`.
-  useEffect(() => {
-    if (typeof focusIndex === 'number' && focusIndex >= focusables.length) {
-      clearFocusIndex('band');
-    }
-  }, [focusIndex, focusables.length, clearFocusIndex]);
-  // densable FZ identity flip: Oo(()=>0), Ie(null).
+  // densable `h$(eo,Nn.length,()=>Ie("band"))` + Official 2.1.337 (#374):
+  // retain focus holder identity across in-flight hook redraws when the same
+  // `(plugin, element)` still exists in the new tree.
   const prevFocusablesRef = useRef(focusables);
+  const renderedFocusIndexRef = useRef(focusIndex);
+  useEffect(() => {
+    renderedFocusIndexRef.current = focusIndex;
+  });
   useEffect(() => {
     if (isOtherDrawer(prevFocusablesRef.current, focusables)) {
       place(() => 0);
       clearFocusIndex(null);
+      prevFocusablesRef.current = focusables;
+      return;
     }
+    const prevList = prevFocusablesRef.current;
     prevFocusablesRef.current = focusables;
-  }, [focusables, place, clearFocusIndex]);
+    if (typeof focusIndex === 'number') {
+      const retained = retainFocusHolderAcrossRedraw({ holder: null, index: focusIndex }, prevList, focusables);
+      if (retained.kept && retained.indexNow !== null) {
+        if (retained.indexNow !== focusIndex) {
+          setFocusIndex(retained.indexNow);
+        }
+        return;
+      }
+      if (focusIndex >= focusables.length) {
+        clearFocusIndex('band');
+      }
+    }
+  }, [focusIndex, focusables, place, clearFocusIndex]);
   const bandAway = useCallback(() => {
     clearFocusIndex(null);
     focusPane(null);
@@ -464,14 +482,20 @@ export function PluginAbovePromptSite({
   useRegisterOverlay('above-prompt-input', inputFocused);
   useRegisterOverlay('above-prompt-select', selectFocused);
 
+  const canTogglePluginPanel = hasVisibleOrToggleablePluginPanel({
+    isCollapsed: bandCollapsed,
+    hasAbovePromptRows: hasPluginTree,
+    hasOpenPanes: getPanesState().open.length > 0,
+    hasPanelContent: hasPluginTree,
+  });
   useKeybinding(
     'abovePrompt:toggle',
     () => {
-      if (!hasPluginTree) return;
+      if (!canTogglePluginPanel) return;
       setBandCollapsed(!getBandCollapsed());
       clearFocusIndex(null);
     },
-    { context: 'Chat', isActive: hasPluginTree },
+    { context: 'Chat', isActive: canTogglePluginPanel },
   );
 
   const ring = useMemo(
@@ -613,10 +637,27 @@ export function PluginAbovePromptSite({
     context: ringContext,
     isActive: ringActive,
   });
-  useKeybinding('abovePrompt:press', ring['abovePrompt:press'], {
-    context: ringContext,
-    isActive: ringActive && focusIndex !== null && !selectFocused,
+  const bandAheadRouter = createAheadOfRenderInputRouter({
+    isAhead: () => focusIndexRef.current !== renderedFocusIndexRef.current,
+    contextNow: ringContext,
+    focusedNow: typeof focusIndexRef.current === 'number' ? (focusables[focusIndexRef.current] ?? null) : null,
+    contextRendered: ringContext,
+    focusedRendered:
+      typeof renderedFocusIndexRef.current === 'number' ? (focusables[renderedFocusIndexRef.current] ?? null) : null,
+    handlers: {
+      'abovePrompt:press': ring['abovePrompt:press'],
+    },
   });
+  useKeybinding(
+    'abovePrompt:press',
+    () => {
+      bandAheadRouter.dispatchAction('abovePrompt:press');
+    },
+    {
+      context: ringContext,
+      isActive: ringActive && focusIndex !== null && !selectFocused,
+    },
+  );
   useKeybinding('abovePrompt:leave', ring['abovePrompt:leave'], {
     context: ringContext,
     isActive: ringActive && focusIndex !== null,

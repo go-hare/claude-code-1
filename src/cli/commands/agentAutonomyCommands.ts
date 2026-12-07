@@ -3,7 +3,11 @@ import {
   type Command as CommanderCommand,
   Option,
 } from '@commander-js/extra-typings'
-import { isEnterpriseAdminConsoleSignIn } from '../../utils/auth.js'
+import {
+  getAnthropicApiKey,
+  getClaudeAIOAuthTokens,
+  isEnterpriseAdminConsoleSignIn,
+} from '../../utils/auth.js'
 import { parseCliEffortArg } from '../../utils/effort.js'
 import { getAutoModeEnabledStateIfCached } from '../../utils/permissions/permissionSetup.js'
 import { RESTRICTED_DISPATCH_OPTION_HELP } from '../../utils/restricted.js'
@@ -143,6 +147,15 @@ export function registerAgentAutonomyCommands(program: CommanderCommand): void {
         mergedOpts,
         process.argv,
       )
+      if (!mergedOpts.json) {
+        const hasCreds = Boolean(
+          getClaudeAIOAuthTokens()?.accessToken || getAnthropicApiKey(),
+        )
+        const authHint = formatAgentsAuthHint(hasCreds)
+        if (authHint) {
+          process.stderr.write(`${authHint}\n`)
+        }
+      }
       const { agentsMain } = await import('../agents.js')
       await agentsMain(rawArgs)
       // process.exit — mountFleetView's Ink TUI can leave event-loop handles

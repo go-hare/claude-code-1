@@ -638,6 +638,7 @@ export function createCodeModeToolBridge(
       ...activeScriptContext,
       abortController: innerCallAbortController,
       toolUseId: innerToolUseId,
+      innerCall: true,
       options: activeScriptContext.options ?? ({} as ToolUseContext['options']),
       getAppState: safeGetAppState,
     }

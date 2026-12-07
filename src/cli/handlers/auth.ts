@@ -339,18 +339,93 @@ export async function authLogin({
       )
       process.exit(1)
     }
-    const { isSshOrHeadlessLinux, GATEWAY_IDP_PASTE_PROMPT } = await import(
-      '../../services/oauth/gatewayIdp.js'
-    )
-    if (isSshOrHeadlessLinux()) {
-      process.stdout.write(
-        `Over SSH or without a local display, run /login inside Claude Code so you can paste the callback address (${GATEWAY_IDP_PASTE_PROMPT}).\n`,
+    const {
+      createGatewayIdpLoginController,
+      GATEWAY_IDP_PASTE_PROMPT,
+      GATEWAY_IDP_REDIRECT_HINT,
+      getSshPortForwardHint,
+      isSshOrHeadlessLinux,
+      resolveConfiguredGatewayIdpConnection,
+    } = await import('../../services/oauth/gatewayIdp.js')
+    const connection = resolveConfiguredGatewayIdpConnection()
+    if (!connection) {
+      if (isSshOrHeadlessLinux()) {
+        process.stdout.write(
+          `Over SSH or without a local display, run /login inside Claude Code so you can paste the callback address (${GATEWAY_IDP_PASTE_PROMPT}).\n`,
+        )
+      }
+      process.stderr.write(
+        "Claude Code can't start the sign-in to your organization's gateway: no organization gateway identity provider is configured in this machine's managed settings.\n",
       )
+      process.exit(1)
     }
-    process.stderr.write(
-      "Claude Code can't start the sign-in to your organization's gateway: no organization gateway identity provider is configured in this machine's managed settings.\n",
-    )
-    process.exit(1)
+
+    const { openBrowser } = await import('../../utils/browser.js')
+    const { createInterface } = await import('readline')
+    const controller = createGatewayIdpLoginController(connection, {
+      openPage: url => {
+        if (!isSshOrHeadlessLinux()) {
+          void openBrowser(url)
+        }
+      },
+    })
+    let rl: ReturnType<typeof createInterface> | undefined
+    const unsubscribe = controller.subscribe(state => {
+      if (state.state === 'waiting') {
+        process.stdout.write(
+          `\nOpen this address to sign in to your organization's gateway:\n${state.authorizationUrl}\n\n${GATEWAY_IDP_REDIRECT_HINT}\n`,
+        )
+        const sshHint =
+          state.sshHint ?? getSshPortForwardHint(state.authorizationUrl)
+        if (sshHint) {
+          process.stdout.write(`\n${sshHint}\n`)
+        }
+        if (state.takesPastedAddress) {
+          process.stdout.write(`\n${GATEWAY_IDP_PASTE_PROMPT}\n`)
+          rl = createInterface({
+            input: process.stdin,
+            output: process.stdout,
+          })
+          const promptLine = (): void => {
+            rl?.question('> ', answer => {
+              if (!controller.submit(answer)) {
+                process.stderr.write(
+                  'That address did not match this sign-in session. Paste the full callback URL.\n',
+                )
+                promptLine()
+              } else {
+                rl?.close()
+              }
+            })
+          }
+          promptLine()
+        }
+      } else if (state.state === 'done') {
+        rl?.close()
+        process.stdout.write(
+          state.signedInAs
+            ? `Signed in to your organization's gateway as ${state.signedInAs}.\n`
+            : "Signed in to your organization's gateway.\n",
+        )
+      } else if (state.state === 'error') {
+        rl?.close()
+        process.stderr.write(`${state.message}\n`)
+      }
+    })
+    const onSigInt = (): void => {
+      rl?.close()
+      controller.cancel()
+    }
+    process.once('SIGINT', onSigInt)
+    try {
+      await controller.start()
+    } finally {
+      process.removeListener('SIGINT', onSigInt)
+      rl?.close()
+      unsubscribe()
+    }
+    const finalState = controller.getState()
+    process.exit(finalState.state === 'done' ? 0 : 1)
   }
 
   if (useConsole && claudeai) {

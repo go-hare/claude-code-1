@@ -69,7 +69,7 @@ describe('resumeAgent', () => {
     expect(src).toContain('in-memory messages mirrored during the run')
     expect(src).toContain('contentReplacements: []')
     expect(src).toMatch(
-      /transcripts\?\.\[agentId\]\?\.messages[\s\S]*?task\.messages[\s\S]*?if \(!transcript && mirrored\) \{[\s\S]*?if \(!transcript\) \{[\s\S]*?No transcript found for agent ID/,
+      /transcripts\?\.\[agentId\][\s\S]*?\.messages[\s\S]*?task\.messages[\s\S]*?if \(!transcript && mirrored\) \{[\s\S]*?if \(!transcript\) \{[\s\S]*?No transcript found for agent ID/,
     )
   })
 

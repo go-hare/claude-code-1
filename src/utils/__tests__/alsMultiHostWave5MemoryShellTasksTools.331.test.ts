@@ -723,7 +723,17 @@ describe('2.1.331 Wave 5 ALS multi-host isolation: Memory, ShellSnapshot, Tasks,
       g.MACRO = { VERSION: '2.1.331' }
     }
     let fetchCount = 0
-    const axiosSpy = spyOn(axios, 'get').mockImplementation((async () => {
+    const axiosSpy = spyOn(axios, 'get').mockImplementation((async (
+      url: string,
+    ) => {
+      if (url.includes('/api/web/domain_info')) {
+        return {
+          status: 200,
+          statusText: 'OK',
+          headers: { 'content-type': 'application/json' },
+          data: { can_fetch: true },
+        }
+      }
       fetchCount++
       return {
         status: 200,

@@ -1101,7 +1101,7 @@ describe('E1-P1-5: print.ts interrupt handler avoids await import microtask race
     expect(interruptBlock).not.toContain('await import(')
     const receiptPos = interruptBlock.indexOf('buildHeadlessInterruptReceipt(')
     const abortMatch = interruptBlock.match(
-      /abortController\.abort\(\s*createAbortErrorReason\('user-cancel'\)/,
+      /abortController\.abort\(\s*remoteCancelAbortReason\('user'\)/,
     )
     expect(receiptPos).toBeGreaterThan(0)
     expect(abortMatch?.index ?? -1).toBeGreaterThan(receiptPos)

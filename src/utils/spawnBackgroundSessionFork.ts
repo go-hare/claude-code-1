@@ -18,8 +18,8 @@
 
 import { feature } from 'bun:bundle'
 import { randomUUID, type UUID } from 'crypto'
-import { copyFile, mkdir, rm } from 'fs/promises'
-import { dirname, isAbsolute, join } from 'path'
+import { rm } from 'fs/promises'
+import { isAbsolute, join } from 'path'
 import {
   getOriginalCwd,
   getSessionId,
@@ -522,19 +522,33 @@ async function spawnBackgroundSessionForkImpl(
   }
 
   // densable snapshot: parent transcript → jobDir/tmp/parent-transcript.jsonl
+  // Official 2.1.335 (#60): use snapshotParentTranscript with explicit
+  // last-prompt leaf trailer and cleanupFailedParentSnapshot on failure.
   const { getJobDirPath, writeA8qJobState } = await import(
     '../daemon/jobState.js'
   )
+  const {
+    buildExplicitLastPromptEntry,
+    cleanupFailedParentSnapshot,
+    snapshotParentTranscript,
+  } = await import('../daemon/snapshotParentTranscript.js')
   const jobDir = getJobDirPath(short)
   const snapshotPath = join(jobDir, 'tmp', 'parent-transcript.jsonl')
   let resumeTarget: string = parentSessionId
   try {
     const parentTranscript = getTranscriptPath()
-    await mkdir(dirname(snapshotPath), { recursive: true, mode: 0o700 })
-    await copyFile(parentTranscript, snapshotPath)
-    resumeTarget = snapshotPath
+    const explicitLastPrompt = opts.lastMessageUuid
+      ? buildExplicitLastPromptEntry(parentSessionId, opts.lastMessageUuid)
+      : undefined
+    resumeTarget = await snapshotParentTranscript({
+      sourcePath: parentTranscript,
+      targetJobId: short,
+      destPath: snapshotPath,
+      required: explicitLastPrompt ? [explicitLastPrompt] : undefined,
+      onWarn: msg => logForDebugging(msg, { level: 'warn' }),
+    })
   } catch (err) {
-    await rm(jobDir, { recursive: true, force: true }).catch(() => {})
+    await cleanupFailedParentSnapshot(short)
     return {
       ok: false,
       error: `Couldn't fork — ${errorMessage(err)}`,

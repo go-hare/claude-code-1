@@ -16,6 +16,7 @@ import { runFunctionHookChain } from './hookChain.js'
 import { resolvePaneCloseWaiters } from './runtimeWave334.js'
 import {
   clearPaneScrollOffset,
+  getFullPaneClosedAt,
   getPaneScrollOffset,
   recordFullPaneClosedAt,
   setPaneScrollOffset,
@@ -210,17 +211,31 @@ function placedPanes(
   pane: PluginPaneEntry,
   focusRequest: string | null | undefined,
 ): PanesState {
-  const already = state.open.some(row => row.id === pane.id)
+  let resolvedPane = pane
+  if (pane.placement === 'full') {
+    const isAsked = hasAskedPane(state, pane)
+    const closedAt = getFullPaneClosedAt(pane.id)
+    const mode: 'unasked' | 'terminal' =
+      isAsked && closedAt === undefined ? 'terminal' : 'unasked'
+    const resolved = resolveFullPanePlacement(state, pane, mode)
+    resolvedPane = {
+      ...pane,
+      placement: resolved.placement,
+    }
+  }
+  const already = state.open.some(row => row.id === resolvedPane.id)
   const open = already
     ? state.open.map(row =>
-        row.id === pane.id ? { ...pane, plugin: row.plugin } : row,
+        row.id === resolvedPane.id
+          ? { ...resolvedPane, plugin: row.plugin }
+          : row,
       )
-    : [...state.open, pane]
+    : [...state.open, resolvedPane]
   return {
     open,
-    unplaced: state.unplaced.filter(row => row.id !== pane.id),
+    unplaced: state.unplaced.filter(row => row.id !== resolvedPane.id),
     asked: state.asked,
-    shownId: already ? state.shownId : (state.focusedId ?? pane.id),
+    shownId: already ? state.shownId : (state.focusedId ?? resolvedPane.id),
     focusedId: state.focusedId,
     focusRequest: focusRequest ?? null,
     placements: state.placements,

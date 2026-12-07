@@ -187,46 +187,6 @@ export function validateNpmInstallSpec(
 export const NPM_REGISTRY_LOOKUP_TIMEOUT_MS = 5_000
 
 /**
- * #187: Bounded `npm view` registry lookup honoring `AbortSignal` and short timeout.
- */
-export async function lookupNpmPluginVersion(
-  packageName: string,
-  options: {
-    registry?: string
-    version?: string
-    timeoutMs?: number
-    signal?: AbortSignal
-  } = {},
-): Promise<{ ok: true; version: string } | { ok: false; error: string }> {
-  if (options.signal?.aborted) {
-    return { ok: false, error: 'aborted' }
-  }
-  const { packageSpec, registry } = validateNpmInstallSpec(packageName, options)
-  const args = [
-    'view',
-    '--fetch-retries=0',
-    `--fetch-timeout=${Math.min(options.timeoutMs ?? NPM_REGISTRY_LOOKUP_TIMEOUT_MS, NPM_REGISTRY_LOOKUP_TIMEOUT_MS)}`,
-  ]
-  if (registry) {
-    args.push(`--registry=${registry}`)
-  }
-  args.push('--', packageSpec, 'version')
-  const result = await execFileNoThrow('npm', args, {
-    useCwd: false,
-    timeout: options.timeoutMs ?? NPM_REGISTRY_LOOKUP_TIMEOUT_MS,
-    stdin: 'ignore',
-    ...(options.signal ? { abortSignal: options.signal } : {}),
-  })
-  if (result.code !== 0) {
-    return {
-      ok: false,
-      error: (result.stderr || result.stdout || 'npm view failed').trim(),
-    }
-  }
-  return { ok: true, version: result.stdout.trim() }
-}
-
-/**
  * Install a plugin from npm using a cache keyed by (packageName, version, registry).
  */
 export async function installFromNpm(

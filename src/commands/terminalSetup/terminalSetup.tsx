@@ -422,6 +422,47 @@ export function updateVSCodeScrollSensitivityJsonc(
   return { updated, previous };
 }
 
+async function updateVSCodeScrollSensitivitySetting(
+  userDirPath: string,
+  editor: 'VSCode' | 'Cursor' | 'Windsurf',
+  theme: ThemeName,
+): Promise<string> {
+  const settingsPath = join(userDirPath, 'settings.json');
+  const manualHint = chalk.dim(
+    `For smoother scrolling, set "${VSCODE_MOUSE_WHEEL_SCROLL_SENSITIVITY_KEY}": ${VSCODE_RECOMMENDED_SCROLL_SENSITIVITY} in ${editor} settings.`,
+  );
+  try {
+    let content = '{}';
+    let exists = false;
+    try {
+      content = await readFile(settingsPath, { encoding: 'utf-8' });
+      exists = true;
+    } catch (e: unknown) {
+      if (!isFsInaccessible(e)) throw e;
+    }
+    const parsed = parseVSCodeSettingsJsonc(content.trim() === '' ? '{}' : content);
+    if (parsed === null) {
+      return `${color('warning', theme)(`${editor} settings.json isn't a JSON object; not modifying it.`)}${EOL}${manualHint}${EOL}`;
+    }
+    if (VSCODE_MOUSE_WHEEL_SCROLL_SENSITIVITY_KEY in parsed) {
+      return `${color('success', theme)(`${editor} ${VSCODE_MOUSE_WHEEL_SCROLL_SENSITIVITY_KEY} already set; leaving as-is`)}${EOL}${chalk.dim(`See ${formatPathLink(settingsPath)}`)}${EOL}`;
+    }
+    const result = updateVSCodeScrollSensitivityJsonc(content, VSCODE_RECOMMENDED_SCROLL_SENSITIVITY);
+    if ('error' in result) {
+      return `${color('warning', theme)(result.error)}${EOL}${manualHint}${EOL}`;
+    }
+    if (exists) {
+      const backupPath = `${settingsPath}.${randomBytes(4).toString('hex')}.bak`;
+      await copyFile(settingsPath, backupPath);
+    }
+    await writeFile(settingsPath, result.updated, { encoding: 'utf-8' });
+    return `${color('success', theme)(`Updated ${editor} ${VSCODE_MOUSE_WHEEL_SCROLL_SENSITIVITY_KEY} to ${VSCODE_RECOMMENDED_SCROLL_SENSITIVITY}`)}${EOL}${chalk.dim(`See ${formatPathLink(settingsPath)}`)}${EOL}`;
+  } catch (error) {
+    logError(error);
+    return `${color('warning', theme)(`Could not update ${editor} settings.json.`)}${EOL}${manualHint}${EOL}`;
+  }
+}
+
 async function installBindingsForVSCodeTerminal(
   editor: 'VSCode' | 'Cursor' | 'Windsurf' = 'VSCode',
   theme: ThemeName,
@@ -495,12 +536,13 @@ async function installBindingsForVSCodeTerminal(
         binding.when === 'terminalFocus',
     );
     if (existingBinding) {
+      const scrollMsg = await updateVSCodeScrollSensitivitySetting(userDirPath, editor, theme);
       return `${color(
         'warning',
         theme,
       )(
         `Found existing ${editor} terminal Shift+Enter key binding. Remove it to continue.`,
-      )}${EOL}${chalk.dim(`See ${formatPathLink(keybindingsPath)}`)}${EOL}`;
+      )}${EOL}${chalk.dim(`See ${formatPathLink(keybindingsPath)}`)}${EOL}${scrollMsg}`;
     }
 
     // Create the new keybinding
@@ -517,12 +559,14 @@ async function installBindingsForVSCodeTerminal(
     // Write the updated content back to the file
     await writeFile(keybindingsPath, updatedContent, { encoding: 'utf-8' });
 
+    const scrollMsg = await updateVSCodeScrollSensitivitySetting(userDirPath, editor, theme);
+
     return `${color(
       'success',
       theme,
     )(
       `Installed ${editor} terminal Shift+Enter key binding`,
-    )}${EOL}${chalk.dim(`See ${formatPathLink(keybindingsPath)}`)}${EOL}`;
+    )}${EOL}${chalk.dim(`See ${formatPathLink(keybindingsPath)}`)}${EOL}${scrollMsg}`;
   } catch (error) {
     logError(error);
     throw new Error(`Failed to install ${editor} terminal Shift+Enter key binding`);

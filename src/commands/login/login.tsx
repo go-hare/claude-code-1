@@ -5,6 +5,7 @@ import { clearTrustedDeviceToken, enrollTrustedDevice } from '../../bridge/trust
 import type { LocalJSXCommandContext } from '../../commands.js';
 import { ConfigurableShortcutHint } from '../../components/ConfigurableShortcutHint.js';
 import { ConsoleOAuthFlow } from '../../components/ConsoleOAuthFlow.js';
+import { resolveConfiguredGatewayIdpConnection } from '../../services/oauth/gatewayIdp.js';
 import { Box, Dialog, PANE_PADDING_X_INLINE, PANE_PADDING_X_MODAL, useInput, useIsInsideModal } from '@anthropic/ink';
 import { useMainLoopModel } from '../../hooks/useMainLoopModel.js';
 import { Text } from '@anthropic/ink';
@@ -479,6 +480,7 @@ export function Login(props: {
               onHandlesEscapeChange={setOauthHandlesEscape}
               onPlatformStepChange={setInPlatformStep}
               onIdleStateChange={setInOAuthIdle}
+              gatewayIdpConnection={resolveConfiguredGatewayIdpConnection()}
             />
           </>
         )}

@@ -155,6 +155,8 @@ export type SessionResource = {
   title: string | null
   session_status: SessionStatus
   environment_id: string
+  /** Official 2.1.337 (#351): `'bridge'` for Remote Control sessions. */
+  environment_kind?: string | null
   created_at: string
   updated_at: string
   session_context: SessionContext
@@ -421,6 +423,9 @@ export function ccrSessionToResource(
       opts?.serverNow ?? Date.now(),
     ),
     ...(raw.bound_device_uuid && { bound_device_uuid: raw.bound_device_uuid }),
+    ...(raw.environment_kind !== undefined && {
+      environment_kind: raw.environment_kind,
+    }),
   }
 }
 

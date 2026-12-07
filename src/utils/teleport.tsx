@@ -55,6 +55,7 @@ import { getInitialSettings } from './settings/settings.js';
 import { sleep } from './sleep.js';
 import { jsonStringify } from './slowOperations.js';
 import {
+  assertNonEmptyBridgeTeleport,
   fetchSession,
   type GitRepositoryOutcome,
   type GitSource,
@@ -757,7 +758,9 @@ export async function teleportResumeCodeSession(
       }
     }
 
-    return await teleportFromSessionsAPI(sessionId, orgUUID, accessToken, onProgress, sessionData);
+    const result = await teleportFromSessionsAPI(sessionId, orgUUID, accessToken, onProgress, sessionData);
+    assertNonEmptyBridgeTeleport(sessionData.environment_kind, result.log.length);
+    return result;
   } catch (error) {
     if (error instanceof TeleportOperationError) {
       throw error;

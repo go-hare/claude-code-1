@@ -245,6 +245,12 @@ export type HookInput =
       last_assistant_message?: string
     })
   | (HookInputBase & {
+      hook_event_name: 'Interrupt'
+      source: 'user' | 'session' | 'system'
+      reason: 'stop' | 'permission_denied' | 'rewind' | 'other'
+      via?: 'terminal' | 'client'
+    })
+  | (HookInputBase & {
       hook_event_name: 'SubagentStart'
       agent_id: string
       agent_type: string
@@ -548,6 +554,10 @@ export type SessionEndHookInput = HookInput & { exit_reason: string }
 export type SetupHookInput = HookInput
 export type StopHookInput = Extract<HookInput, { hook_event_name: 'Stop' }>
 export type StopFailureHookInput = HookInput
+export type InterruptHookInput = Extract<
+  HookInput,
+  { hook_event_name: 'Interrupt' }
+>
 export type SubagentStartHookInput = HookInput
 export type SubagentStopHookInput = Extract<
   HookInput,

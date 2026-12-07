@@ -14,7 +14,11 @@ import { ConfigurableShortcutHint } from '../ConfigurableShortcutHint.js';
 import { Select } from '../CustomSelect/index.js';
 import { Spinner } from '../Spinner.js';
 import { CapabilitiesSection } from './CapabilitiesSection.js';
-import { ComputerUseFirstUseDialog, needsComputerUseFirstUseConsent } from './ComputerUseFirstUseDialog.js';
+import {
+  ComputerUseFirstUseDialog,
+  markComputerUseFirstUseTurnedOff,
+  needsComputerUseFirstUseConsent,
+} from './ComputerUseFirstUseDialog.js';
 import type { StdioServerInfo } from './types.js';
 import { evaluateLiveMcpServerActionGuard, runSerializedMcpServerAction } from './utils/liveServerActionGuard.js';
 import { handleReconnectError, handleReconnectResult } from './utils/reconnectHelpers.js';
@@ -128,6 +132,13 @@ export function MCPStdioServerMenu({
           setShowComputerUseFirstUse(false);
           if (choice === 'turn_on') {
             void performToggle('enable');
+          } else if (choice === 'turn_off') {
+            markComputerUseFirstUseTurnedOff();
+            if (server.client.type !== 'disabled') {
+              void performToggle('disable');
+            } else {
+              onComplete('Computer use turned off.');
+            }
           }
         }}
       />

@@ -25,6 +25,7 @@ import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
 } from 'src/services/analytics/index.js';
+import { PROPORTION_MARK } from '../../constants/figures.js';
 import { uniq } from '../../utils/array.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { qre, tellerOf } from '../../utils/plugins/pluginDrawError.js';
@@ -63,6 +64,7 @@ import {
 } from '../toastStore.js';
 import { notificationsHoldToasts } from '../../utils/replDiffMouseHost.js';
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js';
+import { shouldShowSpendLimitWarnings } from '../../services/api/usage.js';
 import { useClaudeAiLimits } from '../../services/claudeAiLimitsHook.js';
 import { calculateTokenWarningState } from '../../services/compact/autoCompact.js';
 import { useCompactWarningSuppression } from '../../services/compact/compactWarningHook.js';
@@ -205,7 +207,7 @@ function useReducedMotion(): boolean {
  * Proportion mark prefix for conversation warnings, errors, and notices so
  * system/status rows are visually distinct from Claude's replies.
  */
-export const PROPORTION_MARK = '\u2237';
+export { PROPORTION_MARK };
 const SPOOFED_SYSTEM_PREFIX_RE =
   /^[\u2058\u2059\u205B\u205C\u2234\u2235\u2237\u223A\u223B\u23FA\u25C9\u25CB\u25CE\u25CF]+\s*/u;
 
@@ -240,9 +242,12 @@ export function formatMemberSpendLimitWarning(opts: {
   status?: string | null;
   extraUsageStatus?: string | null;
   utilization?: number | null;
+  /** Official 2.1.337 (#370): override `shouldShowSpendLimitWarnings()` eligibility (e.g. Enterprise Admin Console gateway). */
+  eligible?: boolean;
 }): string | null {
   const isTeamOrEnterprise = opts.subscriptionType === 'team' || opts.subscriptionType === 'enterprise';
-  if (!isTeamOrEnterprise) return null;
+  const isAdminConsoleEligible = opts.subscriptionType == null && (opts.eligible ?? shouldShowSpendLimitWarnings());
+  if (!isTeamOrEnterprise && !isAdminConsoleEligible) return null;
   if (opts.extraUsageStatus !== 'allowed_warning' && opts.status !== 'allowed_warning') {
     return null;
   }

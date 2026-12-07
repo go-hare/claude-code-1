@@ -104,11 +104,13 @@ const MAX_CACHE_SIZE_BYTES = 50 * 1024 * 1024 // 50MB
 type WebFetchCacheHostState = {
   cachedTtlMs: number | undefined
   urlCache: LRUCache<string, CacheEntry> | null
+  domainSafetyCache: Map<string, boolean>
 }
 
 const webFetchCacheStateByHost = new HostSlot<WebFetchCacheHostState>(() => ({
   cachedTtlMs: undefined,
   urlCache: null,
+  domainSafetyCache: new Map<string, boolean>(),
 }))
 
 function getWebFetchCacheHostState(): WebFetchCacheHostState {
@@ -928,7 +930,7 @@ export async function getURLMarkdownContent(
     // densable optional
   }
 
-  let parsedUrl: URL
+  let parsedUrl: URL | undefined
   let upgradedUrl = url
 
   try {
@@ -950,6 +952,35 @@ export async function getURLMarkdownContent(
     }
   } catch (e) {
     logError(e)
+  }
+
+  // Official 2.1.336 (#147): check domain safety via `/api/web/domain_info`
+  // preflight unless skipped by settings, non-essential traffic gate, or preapproved list.
+  if (parsedUrl?.hostname) {
+    const skipPreflight =
+      getSettings_DEPRECATED()?.skipWebFetchPreflight === true ||
+      isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC) ||
+      isPreapprovedHost(parsedUrl.hostname, parsedUrl.pathname)
+    if (!skipPreflight) {
+      const safety = await checkDomainSafety(
+        parsedUrl.hostname,
+        getWebFetchCacheHostState().domainSafetyCache,
+        abortController.signal,
+      )
+      if (safety.status === 'blocked') {
+        throw new Error(
+          `Claude Code is unable to fetch from ${parsedUrl.hostname}`,
+        )
+      }
+      if (safety.status === 'check_failed') {
+        throw new WebFetchRequestError(
+          `Unable to verify if domain ${parsedUrl.hostname} is safe to fetch. This may be due to network restrictions or enterprise security policies blocking claude.ai.`,
+          safety.httpStatus !== undefined
+            ? `HTTP_${safety.httpStatus}`
+            : undefined,
+        )
+      }
+    }
   }
 
   const response = await getWithPermittedRedirects(

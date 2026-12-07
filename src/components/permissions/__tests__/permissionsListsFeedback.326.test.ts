@@ -94,6 +94,9 @@ describe('Wave 326 Group 4C — Permissions, Lists, Questions & Sub-Wave 326-I W
       ),
     ).toContain('disablePrintableKeybindings')
     expect(readSrc('src/components/WorktreeExitDialog.tsx')).toContain(
+      'inspectWorktreeExitState',
+    )
+    expect(readSrc('src/utils/worktree/gitRefsAndInspection.ts')).toContain(
       "['status', '--porcelain', '-uall']",
     )
     expect(readSrc('src/components/IdeAutoConnectDialog.tsx')).toContain(

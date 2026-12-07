@@ -35,6 +35,7 @@ import type {
   SessionExternalMetadata,
 } from 'src/utils/sessionState.js'
 import { processSessionStartHooks } from 'src/utils/sessionStart.js'
+import { isSandboxedEnterprisePrintSkip } from './wave337PrintRuntime.js'
 import { logEvent } from 'src/services/analytics/index.js'
 import { feature } from 'bun:bundle'
 import { syncCoordinatorModeEnvFromSession } from 'src/utils/residualFinalEnvGates.js'
@@ -745,9 +746,12 @@ export async function loadInitialMessages<
         // For URL-based or CCR v2 resume, start with empty session (it was hydrated but empty)
         if (parsedSessionId.isUrl || useCcrV2) {
           // Execute SessionStart hooks for startup since we're starting a new session
+          // Official 2.1.336 (#203): skip Enterprise Admin Console startup hooks in sandboxed `-p`.
           return {
-            messages: await (options.sessionStartHooksPromise ??
-              processSessionStartHooks('startup')),
+            messages: isSandboxedEnterprisePrintSkip()
+              ? []
+              : await (options.sessionStartHooksPromise ??
+                  processSessionStartHooks('startup')),
             planModeOnResume: applyPrintPlanModeResume(
               setAppState,
               restored,
@@ -921,6 +925,10 @@ export async function loadInitialMessages<
   // Join the SessionStart hooks promise kicked in main.tsx (or run fresh if
   // it wasn't kicked — e.g. --continue with no prior session falls through
   // here with sessionStartHooksPromise undefined because main.tsx guards on continue)
+  // Official 2.1.336 (#203): skip Enterprise Admin Console startup hooks in sandboxed `-p`.
+  if (isSandboxedEnterprisePrintSkip()) {
+    return { messages: [] }
+  }
   return {
     messages: await (options.sessionStartHooksPromise ??
       processSessionStartHooks('startup')),

@@ -123,6 +123,7 @@ export type RunningBackgroundTaskInternal = {
   shell_kind?: string
   ambient?: boolean
   observer_owned?: boolean
+  workflow_run_id?: string
 }
 
 /**
@@ -188,6 +189,14 @@ export function listRunningBackgroundTasksForInternalMetadata(
         (t as { ambient?: unknown }).ambient
       ) {
         entry.ambient = true
+      }
+      if (
+        t.type === 'local_workflow' &&
+        'workflowRunId' in t &&
+        typeof t.workflowRunId === 'string' &&
+        t.workflowRunId.length > 0
+      ) {
+        entry.workflow_run_id = t.workflowRunId
       }
       if (isObserverOwnedBackgroundTask(t, tasks)) {
         entry.observer_owned = true

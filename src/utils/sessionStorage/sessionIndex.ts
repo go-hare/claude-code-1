@@ -946,7 +946,7 @@ function extractFirstPromptFromChunk(chunk: string): string {
           continue
         }
         if (result.length > 200) {
-          result = result.slice(0, 200).trim() + '…'
+          result = truncateSessionNameGraphemeSafe(result, 200)
         }
         return result
       }

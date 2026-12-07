@@ -13,6 +13,7 @@ import { logForDebugging } from '../debug.js'
 import { logForDiagnosticsNoPII } from '../diagLogs.js'
 import { errorMessage, getErrnoCode } from '../errors.js'
 import { isEnvTruthy } from '../envUtils.js'
+import { stripAdminConsoleBaseUrlFromSubprocessEnv } from '../managedEnv.js'
 import { getPlatform } from '../platform.js'
 import { assertPluginHookCommandContained } from '../plugins/pathGuard.js'
 import {
@@ -584,7 +585,9 @@ export async function execCommandHook(
   // (formatShellPrefixCommand uses shell-quote). This makes no sense for
   // PowerShell — see design §8.1. For now PS hooks ignore the prefix;
   // a CLAUDE_CODE_PS_SHELL_PREFIX (or shell-aware prefix) is a follow-up.
-  const baseEnvForHook = isolated ? isolated.env : subprocessEnv()
+  const baseEnvForHook = isolated
+    ? stripAdminConsoleBaseUrlFromSubprocessEnv(isolated.env)
+    : subprocessEnv()
   let shellPrefix: string | null =
     baseEnvForHook.CLAUDE_CODE_SHELL_PREFIX || null
   try {

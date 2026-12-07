@@ -105,11 +105,13 @@ import {
   shouldTriggerToolSearchRefusal,
 } from './toolAndMediaHelpers.js'
 import {
+  AdvisorRejectionError,
   type ApiRequestAdaptationState,
   type NormalizedApiMessage,
   type Options,
   ToolSearchRefusalError,
 } from './types.js'
+import { ADVISOR_BETA_HEADER } from 'src/constants/betas.js'
 
 /**
  * Betas that must be sticky-rejected across retries and subsequent turns in
@@ -317,6 +319,28 @@ function extractProbeMessages(
 }
 
 /**
+ * Official 2.1.337 (#362): detect HTTP 400 errors caused by an unsupported or
+ * rejected advisor model/tool so the request can be retried once with
+ * `disableAdvisor: true` (stripping `advisor_20260301` and its beta header).
+ */
+export function isAdvisorRejection400Error(error: unknown): boolean {
+  if (!(error instanceof APIError) || error.status !== 400) {
+    return false
+  }
+  const lower = (error.message ?? '').toLowerCase()
+  return (
+    lower.includes('cannot be used as an advisor when the request model is') ||
+    lower.includes('advisor_20260301') ||
+    lower.includes('advisor-tool-2026-03-01') ||
+    ((lower.includes('advisor tool') || lower.includes('advisor model')) &&
+      (lower.includes('not supported') ||
+        lower.includes('invalid') ||
+        lower.includes('unavailable') ||
+        lower.includes('cannot be used')))
+  )
+}
+
+/**
  * densable aggregator @184994549: zue → Kue → Vue → dY → dGe on unique
  * `r.onError` tokens. Yue `surface:resume-prefill` is not a retry token.
  */
@@ -326,6 +350,7 @@ export function createApiErrorAdapter(deps: {
   sessionIdForMediaCap: string
   mediaTakenOut: Array<{ type: string }> | undefined
   useSearchExtraTools: boolean
+  advisorModel?: string
   filteredTools: Tools
   buildSystem: () => ApiRequestAdaptationState['system']
   state: ApiRequestAdaptationState
@@ -336,6 +361,7 @@ export function createApiErrorAdapter(deps: {
     sessionIdForMediaCap,
     mediaTakenOut,
     useSearchExtraTools,
+    advisorModel,
     filteredTools,
     buildSystem,
     state,
@@ -918,6 +944,23 @@ export function createApiErrorAdapter(deps: {
         )
         return 'retry:api-system-cache-demote'
       }
+    }
+
+    // Official 2.1.337 (#362): if the API rejects the advisor model/tool with
+    // HTTP 400, strip advisor tool & beta and retry once with `disableAdvisor: true`
+    // before falling into ToolSearchRefusalError or terminal error formatting.
+    if (
+      !options.disableAdvisor &&
+      !options._advisorRejectionRetried &&
+      (advisorModel !== undefined ||
+        state.betas.includes(ADVISOR_BETA_HEADER)) &&
+      isAdvisorRejection400Error(error)
+    ) {
+      logForDebugging(
+        `[AdvisorTool] HTTP 400 advisor rejection for model ${options.model}; retrying without advisor tool or beta`,
+        { level: 'warn' },
+      )
+      throw new AdvisorRejectionError(error)
     }
 
     // Official 2.1.328 `DTe` / `N9e` (LAST in `N9o`, AFTER mid-conv-system and

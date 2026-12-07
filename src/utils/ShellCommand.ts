@@ -448,7 +448,7 @@ class ShellCommandImpl implements ShellCommand {
   }
 
   #exitHandler(code: number | null, signal: NodeJS.Signals | null): void {
-    unregisterActiveShellPid(this.#childProcess.pid)
+    unregisterActiveShellPid(this.#childProcess?.pid)
     // densable / POSIX shell: SIGTERM → 128+15 = 143 (same as #doKill(SIGTERM)).
     // Do not use 144 (that would be 128+16 / SIGTOP) — external SIGTERM and
     // timeout kill must share the densable 143 code so #handleExit can gate
@@ -786,6 +786,7 @@ class ShellCommandImpl implements ShellCommand {
     // crashes: kill() queues #handleExit as a microtask, cleanup() nulls
     // #abortSignal, then #handleExit runs #cleanupListeners() on the null ref.
     this.#cleanupListeners()
+    unregisterActiveShellPid(this.#childProcess?.pid)
     // Release references to allow GC of ChildProcess internals and AbortController chain
     this.#childProcess = null!
     this.#abortSignal = null!

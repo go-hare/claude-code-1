@@ -34,4 +34,5 @@ export {
   rewriteBgAddDirArgv,
   rmHandler,
   type SessionEntry,
+  stopBgJobHandler,
 } from '../daemon/bgHandlers.js'

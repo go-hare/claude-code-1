@@ -6,6 +6,8 @@
  */
 
 import { createHash, randomBytes } from 'crypto'
+import { createServer, type Server } from 'http'
+import type { AddressInfo } from 'net'
 import { getBootstrapSessionHost, HostSlot } from '../../utils/sessionHost.js'
 
 export const GATEWAY_IDP_CALLBACK_PATH = '/gateway-sign-in/callback'
@@ -416,9 +418,313 @@ type StoredGatewayIdpSession = {
 
 const gatewayIdpSessionSlot = new HostSlot<{
   byProvider: Map<GatewayIdpProviderKind, StoredGatewayIdpSession>
+  configuredConnection: GatewayIdpConnection | undefined
 }>(() => ({
   byProvider: new Map(),
+  configuredConnection: undefined,
 }))
+
+export function setConfiguredGatewayIdpConnection(
+  connection: GatewayIdpConnection | undefined,
+): void {
+  gatewayIdpSessionSlot.of(getBootstrapSessionHost()).configuredConnection =
+    connection
+}
+
+/**
+ * Resolve an Enterprise Admin Console / managed-settings configured organization
+ * gateway or Amazon Bedrock proxy OIDC IdP connection, if present.
+ */
+export function resolveConfiguredGatewayIdpConnection():
+  | GatewayIdpConnection
+  | undefined {
+  const explicit = gatewayIdpSessionSlot.of(
+    getBootstrapSessionHost(),
+  ).configuredConnection
+  if (explicit) return explicit
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { getSettingsForSource } =
+      require('../../utils/settings/settings.js') as typeof import('../../utils/settings/settings.js')
+    const policy = getSettingsForSource('policySettings')
+    const env = (policy?.env ?? {}) as Record<string, string | undefined>
+    const bedrockProxyUrl = env.ANTHROPIC_BEDROCK_PROXY_IDP_URL?.trim()
+    const gatewayUrl =
+      bedrockProxyUrl ||
+      env.CLAUDE_CODE_ORGANIZATION_GATEWAY_IDP_URL?.trim() ||
+      env.ANTHROPIC_GATEWAY_IDP_URL?.trim() ||
+      policy?.forceLoginGatewayUrl?.trim()
+    const clientId = env.CLAUDE_CODE_GATEWAY_IDP_CLIENT_ID?.trim()
+    const issuer = env.CLAUDE_CODE_GATEWAY_IDP_ISSUER?.trim()
+    const authorizationEndpoint =
+      env.CLAUDE_CODE_GATEWAY_IDP_AUTH_ENDPOINT?.trim()
+    const tokenEndpoint = env.CLAUDE_CODE_GATEWAY_IDP_TOKEN_ENDPOINT?.trim()
+    if (!gatewayUrl || !clientId || (!issuer && !authorizationEndpoint)) {
+      return undefined
+    }
+    const bearerTokenType =
+      env.CLAUDE_CODE_GATEWAY_IDP_TOKEN_TYPE === 'id_token'
+        ? 'id_token'
+        : env.CLAUDE_CODE_GATEWAY_IDP_TOKEN_TYPE === 'access_token'
+          ? 'access_token'
+          : undefined
+    return createGatewayIdpConnection({
+      provider: bedrockProxyUrl ? 'bedrock' : 'firstParty',
+      url: gatewayUrl,
+      oidc: {
+        clientId,
+        ...(issuer ? { issuer } : {}),
+        ...(authorizationEndpoint ? { authorizationEndpoint } : {}),
+        ...(tokenEndpoint ? { tokenEndpoint } : {}),
+        ...(env.CLAUDE_CODE_GATEWAY_IDP_SCOPES
+          ? { scopes: env.CLAUDE_CODE_GATEWAY_IDP_SCOPES }
+          : {}),
+        ...(bearerTokenType ? { bearerTokenType } : {}),
+        ...(env.CLAUDE_CODE_GATEWAY_IDP_AUDIENCE
+          ? { audience: env.CLAUDE_CODE_GATEWAY_IDP_AUDIENCE }
+          : {}),
+      },
+    })
+  } catch {
+    return undefined
+  }
+}
+
+async function discoverOidcEndpoints(oidc: GatewayIdpOidcConfig): Promise<{
+  authorizationEndpoint: string
+  tokenEndpoint: string
+}> {
+  if (oidc.authorizationEndpoint && oidc.tokenEndpoint) {
+    return {
+      authorizationEndpoint: oidc.authorizationEndpoint,
+      tokenEndpoint: oidc.tokenEndpoint,
+    }
+  }
+  if (!oidc.issuer) {
+    throw new GatewayIdpError(
+      'discovery',
+      "Your organization's gateway identity provider configuration is missing an issuer URL.",
+    )
+  }
+  const wellKnownUrl = `${oidc.issuer.replace(/\/+$/, '')}/.well-known/openid-configuration`
+  let res: Response
+  try {
+    res = await fetch(wellKnownUrl, {
+      headers: { Accept: 'application/json' },
+    })
+  } catch (err) {
+    throw new GatewayIdpError('discovery', formatGatewayIdpConnectionError(err))
+  }
+  if (!res.ok) {
+    throw new GatewayIdpError(
+      'discovery',
+      `Could not load OpenID configuration from your organization's identity provider (HTTP ${res.status}).`,
+    )
+  }
+  const doc = (await res.json()) as {
+    authorization_endpoint?: unknown
+    token_endpoint?: unknown
+  }
+  const authorizationEndpoint =
+    oidc.authorizationEndpoint ??
+    (typeof doc.authorization_endpoint === 'string'
+      ? doc.authorization_endpoint
+      : undefined)
+  const tokenEndpoint =
+    oidc.tokenEndpoint ??
+    (typeof doc.token_endpoint === 'string' ? doc.token_endpoint : undefined)
+  if (!authorizationEndpoint || !tokenEndpoint) {
+    throw new GatewayIdpError(
+      'discovery',
+      "Your organization's identity provider did not advertise authorization and token endpoints.",
+    )
+  }
+  return { authorizationEndpoint, tokenEndpoint }
+}
+
+/**
+ * Start a live OIDC PKCE loopback `/gateway-sign-in/callback` listener +
+ * pasted-address redemption handle for `GatewayIdpLoginController`.
+ */
+export async function startGatewayIdpLoopbackSignIn(
+  connection: GatewayIdpConnection,
+): Promise<GatewayIdpSignInHandle> {
+  const { authorizationEndpoint, tokenEndpoint } = await discoverOidcEndpoints(
+    connection.oidc,
+  )
+  const pkce = generateGatewayIdpPkce()
+  const scopes = resolveGatewayIdpScopes(connection.oidc)
+
+  let server: Server | undefined
+  let settled = false
+  let resolveCode!: (code: string) => void
+  let rejectCode!: (err: Error) => void
+  const codePromise = new Promise<string>((resolve, reject) => {
+    resolveCode = resolve
+    rejectCode = reject
+  })
+
+  const closeServer = (): void => {
+    try {
+      server?.close()
+    } catch {
+      // ignore close errors
+    }
+    server = undefined
+  }
+
+  server = createServer((req, res) => {
+    const reqUrl = new URL(
+      req.url ?? '/',
+      `http://${req.headers.host ?? '127.0.0.1'}`,
+    )
+    if (reqUrl.pathname !== GATEWAY_IDP_CALLBACK_PATH) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('Not found')
+      return
+    }
+    const parsed = parsePastedGatewayCallbackUrl(reqUrl.toString(), pkce.state)
+    if (!parsed) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end('Invalid or mismatched sign-in callback.')
+      return
+    }
+    if ('error' in parsed) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
+      res.end(`Sign-in failed: ${parsed.error}`)
+      if (!settled) {
+        settled = true
+        closeServer()
+        rejectCode(new GatewayIdpError('callback', parsed.error))
+      }
+      return
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+    res.end(
+      '<html><body><p>Sign-in complete. You can close this tab and return to Claude Code.</p></body></html>',
+    )
+    if (!settled) {
+      settled = true
+      closeServer()
+      resolveCode(parsed.code)
+    }
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    server!.once('error', reject)
+    server!.listen(0, '127.0.0.1', () => resolve())
+  })
+  const address = server.address() as AddressInfo
+  const redirectUri = `http://127.0.0.1:${address.port}${GATEWAY_IDP_CALLBACK_PATH}`
+  const authorizationUrl = buildGatewayIdpAuthorizationUrl({
+    authorizationEndpoint,
+    clientId: connection.oidc.clientId,
+    redirectUri,
+    codeChallenge: pkce.codeChallenge,
+    state: pkce.state,
+    scopes,
+    audience: connection.oidc.audience,
+  })
+
+  const tokens = codePromise.then(async code => {
+    const body = new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: connection.oidc.clientId,
+      code,
+      redirect_uri: redirectUri,
+      code_verifier: pkce.codeVerifier,
+    })
+    let tokenRes: Response
+    try {
+      tokenRes = await fetch(tokenEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Accept: 'application/json',
+        },
+        body: body.toString(),
+      })
+    } catch (err) {
+      throw new GatewayIdpError(
+        'token_exchange',
+        formatGatewayIdpConnectionError(err),
+      )
+    }
+    if (!tokenRes.ok) {
+      throw new GatewayIdpError(
+        'token_exchange',
+        `Token exchange with your organization's identity provider failed (HTTP ${tokenRes.status}).`,
+      )
+    }
+    const payload = (await tokenRes.json()) as {
+      access_token?: unknown
+      id_token?: unknown
+      refresh_token?: unknown
+      expires_in?: unknown
+      scope?: unknown
+    }
+    if (typeof payload.access_token !== 'string' || !payload.access_token) {
+      throw new GatewayIdpError(
+        'token_exchange',
+        "Your organization's identity provider did not return an access token.",
+      )
+    }
+    const expiresInSec =
+      typeof payload.expires_in === 'number' && payload.expires_in > 0
+        ? payload.expires_in
+        : 3600
+    return {
+      accessToken: payload.access_token,
+      ...(typeof payload.id_token === 'string' && {
+        idToken: payload.id_token,
+      }),
+      ...(typeof payload.refresh_token === 'string' && {
+        refreshToken: payload.refresh_token,
+      }),
+      expiresAtMs: Date.now() + expiresInSec * 1000,
+      ...(typeof payload.scope === 'string' && { scope: payload.scope }),
+    } satisfies GatewayIdpTokenSet
+  })
+
+  return {
+    authorizationUrl,
+    tokens,
+    cancel: () => {
+      if (!settled) {
+        settled = true
+        closeServer()
+        rejectCode(new GatewayIdpError('cancelled', 'Sign-in cancelled.'))
+      }
+    },
+    submit: (pastedUrl: string): boolean => {
+      const parsed = parsePastedGatewayCallbackUrl(pastedUrl, pkce.state)
+      if (!parsed) return false
+      if (!settled) {
+        settled = true
+        closeServer()
+        if ('error' in parsed) {
+          rejectCode(new GatewayIdpError('callback', parsed.error))
+        } else {
+          resolveCode(parsed.code)
+        }
+      }
+      return true
+    },
+  }
+}
+
+export function createGatewayIdpLoginController(
+  connection: GatewayIdpConnection,
+  opts?: { openPage?: (url: string) => void },
+): GatewayIdpLoginController {
+  return new GatewayIdpLoginController(connection, {
+    startSignIn: startGatewayIdpLoopbackSignIn,
+    saveTokens: async (_conn, tokens) => ({
+      signedInAs: tokens.signedInAs,
+    }),
+    openPage: opts?.openPage,
+  })
+}
 
 export function setActiveGatewayIdpSession(
   connection: GatewayIdpConnection,
@@ -451,5 +757,7 @@ export function getActiveGatewayIdpBearerToken(
 }
 
 export function clearActiveGatewayIdpSessionsForTesting(): void {
-  gatewayIdpSessionSlot.of(getBootstrapSessionHost()).byProvider.clear()
+  const slot = gatewayIdpSessionSlot.of(getBootstrapSessionHost())
+  slot.byProvider.clear()
+  slot.configuredConnection = undefined
 }

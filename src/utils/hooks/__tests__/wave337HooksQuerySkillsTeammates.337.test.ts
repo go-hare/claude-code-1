@@ -6,15 +6,20 @@ import type { ToolUseBlock } from '@anthropic-ai/sdk/resources/index.mjs'
 import {
   clearGitStatusPrefetchForTesting,
   clearUserContextReadAhead,
+  getGitStatus,
   getGitStatusReadAtCompaction,
   getGitStatusWithBudget,
+  getSystemContext,
   getUserContextReadAhead,
   getUserContextReadAheadStateForTesting,
   GIT_STATUS_SHORT_WAIT_MS,
   hasConsumedUserContext,
+  markShortGitStatusBudgetForNextContext,
   prefetchGitStatusForCompaction,
   STARTUP_GIT_STATUS_ARGS,
 } from 'src/context.js'
+import { runWithAgentContext } from 'src/utils/agentContext.js'
+import { getCwd } from 'src/utils/cwd.js'
 import { shouldSkipCopiedSessionCronTask } from 'src/hooks/useScheduledTasks.js'
 import {
   AUTO_COMPACT_GAVE_UP_PREFIX,
@@ -814,6 +819,94 @@ describe('Wave 2B: Context, File Attachments, Side Chats & /btw (#44, #142, #193
     expect(await getGitStatusWithBudget(15)).toContain('Current branch: main')
   })
 
+  test('#142: getSystemContext awaits full gitStatus on main session, and enforces 300ms budget after markShortGitStatusBudgetForNextContext and in subagent context', async () => {
+    const savedRemote = process.env.CLAUDE_CODE_REMOTE
+    const savedExclude = process.env.CLAUDE_CODE_EXCLUDE_DYNAMIC_CONTEXT
+    const savedDisableGit = process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS
+    delete process.env.CLAUDE_CODE_REMOTE
+    delete process.env.CLAUDE_CODE_EXCLUDE_DYNAMIC_CONTEXT
+    process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS = '0'
+
+    const cwd = getCwd()
+    const delayed = (value: string, ms: number): Promise<string> =>
+      new Promise(resolve => {
+        const t = setTimeout(() => resolve(value), ms)
+        t.unref?.()
+      })
+    const pendingReleases: Array<() => void> = []
+    const makeDeferred = (value: string): Promise<string> =>
+      new Promise(resolve => {
+        pendingReleases.push(() => resolve(value))
+      })
+
+    try {
+      // 1. Normal main-session startup MUST await getGitStatus() past 300ms.
+      clearGitStatusPrefetchForTesting()
+      getSystemContext.cache.clear()
+      getGitStatus.cache.clear()
+      getGitStatus.cache.set(cwd, delayed('Current branch: main-slow', 380))
+      const mainCtx = await getSystemContext()
+      expect(mainCtx.gitStatus).toBe('Current branch: main-slow')
+
+      // 2. Post-/clear (markShortGitStatusBudgetForNextContext) enforces the 300ms short budget once.
+      getGitStatus.cache.set(cwd, makeDeferred('Current branch: clear-stalled'))
+      markShortGitStatusBudgetForNextContext()
+      const postClearCtx = await getSystemContext()
+      expect(postClearCtx.gitStatus).toBeUndefined()
+
+      // Flag is one-shot: next cache-cleared main-session call awaits normally again.
+      getSystemContext.cache.clear()
+      getGitStatus.cache.set(
+        cwd,
+        delayed('Current branch: main-after-clear', 380),
+      )
+      const resumedMainCtx = await getSystemContext()
+      expect(resumedMainCtx.gitStatus).toBe('Current branch: main-after-clear')
+
+      // 3. Subagent context enforces the 300ms short budget when slow, and keeps gitStatus when fast.
+      getSystemContext.cache.clear()
+      getGitStatus.cache.set(
+        cwd,
+        makeDeferred('Current branch: subagent-stalled'),
+      )
+      const slowSubagentCtx = await runWithAgentContext(
+        { agentId: 'subagent-142-slow', agentType: 'subagent' },
+        () => getSystemContext(),
+      )
+      expect(slowSubagentCtx.gitStatus).toBeUndefined()
+
+      getSystemContext.cache.clear()
+      getGitStatus.cache.set(cwd, delayed('Current branch: subagent-fast', 10))
+      const fastSubagentCtx = await runWithAgentContext(
+        { agentId: 'subagent-142-fast', agentType: 'subagent' },
+        () => getSystemContext(),
+      )
+      expect(fastSubagentCtx.gitStatus).toBe('Current branch: subagent-fast')
+    } finally {
+      for (const release of pendingReleases) {
+        release()
+      }
+      clearGitStatusPrefetchForTesting()
+      getSystemContext.cache.clear()
+      getGitStatus.cache.clear()
+      if (savedRemote === undefined) {
+        delete process.env.CLAUDE_CODE_REMOTE
+      } else {
+        process.env.CLAUDE_CODE_REMOTE = savedRemote
+      }
+      if (savedExclude === undefined) {
+        delete process.env.CLAUDE_CODE_EXCLUDE_DYNAMIC_CONTEXT
+      } else {
+        process.env.CLAUDE_CODE_EXCLUDE_DYNAMIC_CONTEXT = savedExclude
+      }
+      if (savedDisableGit === undefined) {
+        delete process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS
+      } else {
+        process.env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS = savedDisableGit
+      }
+    }
+  })
+
   test('#198 & #163: readAhead TTL=0 for /btw after resume and buildFallbackParams fallback', async () => {
     clearUserContextReadAhead()
     expect(hasConsumedUserContext()).toBe(false)
@@ -884,5 +977,111 @@ describe('Wave 2B: Context, File Attachments, Side Chats & /btw (#44, #142, #193
     expect(
       shouldSuppressInstructionRemovalAnnouncement('app_side_question', []),
     ).toBe(false)
+  })
+})
+
+describe('Convergence Fix B: end-to-end Domain B wiring regressions', () => {
+  test('#11 & #311: Interrupt in canonical HOOK_EVENTS and built_in snake_case accepted', async () => {
+    const { HOOK_EVENTS } = await import('src/types/hookEvents.js')
+    const { getHookEventMetadata } = await import(
+      'src/utils/hooks/hooksConfigManager.js'
+    )
+    const stopFailureIdx = HOOK_EVENTS.indexOf('StopFailure')
+    expect(HOOK_EVENTS[stopFailureIdx + 1]).toBe('Interrupt')
+    expect(getHookEventMetadata([]).Interrupt.matcherMetadata).toEqual({
+      fieldToMatch: 'source',
+      values: ['user', 'session', 'system'],
+    })
+    expect(isMcpServerBuiltInForHook({ built_in: true })).toBe(true)
+    expect(
+      isMcpServerBuiltInForHook({
+        built_in: true,
+        serverProvenance: 'connector',
+      }),
+    ).toBe(false)
+  })
+
+  test('#382: collectPostCompactDiscoveredMcpTools reads addedNames and deduplicates post-compact reminders', () => {
+    const pre: Message[] = [
+      {
+        type: 'attachment',
+        uuid: 'att-1',
+        attachment: {
+          type: 'deferred_tools_delta',
+          addedNames: ['mcp__github__list_issues', 'Read'],
+          addedLines: ['mcp__github__list_issues'],
+          removedNames: [],
+        },
+      } as unknown as Message,
+    ]
+    expect(collectPostCompactDiscoveredMcpTools(pre)).toEqual([
+      'mcp__github__list_issues',
+    ])
+    const tools = [
+      { name: 'mcp__github__list_issues' },
+    ] as unknown as Parameters<
+      typeof getPostCompactMcpToolsReminderAttachment
+    >[0]
+    const reminded = getPostCompactMcpToolsReminderAttachment(tools, pre, [])
+    expect(reminded).toHaveLength(1)
+    const deduped = getPostCompactMcpToolsReminderAttachment(tools, pre, pre)
+    expect(deduped).toHaveLength(0)
+  })
+
+  test('#324: mergeRestoredWorkerRestartOrphans preserves workflow_run_id and formatWorkerRestartOrphanReminder surfaces recovery notice', async () => {
+    const {
+      mergeRestoredWorkerRestartOrphans,
+      formatWorkerRestartOrphanReminder,
+    } = await import('src/utils/orphanAgentResume.js')
+    const merged = mergeRestoredWorkerRestartOrphans(
+      [
+        {
+          task_id: 'wf-1',
+          task_type: 'local_workflow',
+          description: 'deploy pipeline',
+          workflow_run_id: 'run_abc123',
+        },
+      ],
+      [{ task_id: 'wf-1' }],
+    )
+    expect(merged).toEqual([
+      {
+        task_id: 'wf-1',
+        task_type: 'local_workflow',
+        description: 'deploy pipeline',
+        workflow_run_id: 'run_abc123',
+      },
+    ])
+    const notice = formatWorkerRestartOrphanReminder(merged)
+    expect(notice).toContain('task wf-1 (run run_abc123)')
+    expect(notice).toContain('resumeFromRunId')
+  })
+
+  test('#320: scanSessionCronsFromMessages tags copiedFrom for forked-session crons', async () => {
+    const { scanSessionCronsFromMessages } = await import(
+      'src/utils/orphanCronResume.js'
+    )
+    const scan = scanSessionCronsFromMessages(
+      [
+        {
+          type: 'assistant',
+          sessionId: 'parent-session-1',
+          timestamp: new Date().toISOString(),
+          message: {
+            content: [
+              {
+                type: 'tool_use',
+                id: 'tu-cron-1',
+                name: 'CronCreate',
+                input: { cron: '*/5 * * * *', prompt: 'poll status' },
+              },
+            ],
+          },
+        },
+      ],
+      { currentSessionId: 'forked-session-2' },
+    )
+    expect(scan.calls).toHaveLength(1)
+    expect(scan.calls[0]?.copiedFrom).toEqual(['parent-session-1'])
   })
 })

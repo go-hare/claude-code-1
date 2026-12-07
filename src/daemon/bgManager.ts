@@ -2160,6 +2160,25 @@ async function handleAttachOp(
 
       // Periodic repaint attempts + Official 2.1.337 (#318) attach stall watchdog
       const stallTickMs = 1000
+      const stallThresholdMs = (() => {
+        const envVal = process.env.CLAUDE_CODE_BG_ATTACH_STALL_MS
+        if (envVal !== undefined) {
+          const parsed = Number(envVal)
+          if (Number.isFinite(parsed) && parsed >= 0) return parsed
+        }
+        return getFeatureValue_CACHED_MAY_BE_STALE(
+          'tengu_bg_attach_stall_ms',
+          5000,
+        )
+      })()
+      const stallThresholdTicks =
+        stallThresholdMs === 0
+          ? 0
+          : Math.max(
+              2,
+              Math.ceil(Math.max(2000, stallThresholdMs) / stallTickMs),
+            )
+      const ATTACH_STALL_MAX_RESPAWNS = 2
       const stallWatchdog: AttachStallWatchdogState = {
         stallCount: 0,
         lastTickAt: Date.now(),
@@ -2169,7 +2188,7 @@ async function handleAttachOp(
         const { shouldRespawn } = stepAttachStallWatchdog(stallWatchdog, {
           nowMs: Date.now(),
           tickMs: stallTickMs,
-          threshold: 0,
+          threshold: stallThresholdTicks,
           isBooting: worker.isBooting,
           isSpawnPending: worker.isSpawnPending,
           isKilling: worker.isKilling,
@@ -2178,7 +2197,43 @@ async function handleAttachOp(
           isExecMode: worker.dispatch.launch.mode === 'exec',
         })
         stallCount = stallWatchdog.stallCount
-        void shouldRespawn
+        if (shouldRespawn) {
+          clearStall()
+          cancelRepaint()
+          const prevRespawns = worker.dispatch.attachStallRespawns ?? 0
+          if (prevRespawns >= ATTACH_STALL_MAX_RESPAWNS) {
+            logEvent('tengu_bg_attach_stall_gave_up', {
+              stall_count: stallCount,
+              respawns: prevRespawns,
+            })
+            if (!socket.destroyed) {
+              socket.write(
+                encodeDetachMsg(
+                  'ESTALLED: Session stopped responding after respawn attempts',
+                ),
+              )
+              socket.end()
+            }
+            return
+          }
+          logEvent('tengu_bg_attach_stall_respawn', {
+            stall_count: stallCount,
+            attempt: prevRespawns + 1,
+          })
+          if (!socket.destroyed) {
+            socket.write(
+              encodeDetachMsg('ERESPAWNING: Respawning stalled session'),
+            )
+            socket.end()
+          }
+          worker.kill('SIGTERM')
+          dispatch({
+            ...worker.dispatch,
+            source: 'respawn',
+            attachStallRespawns: prevRespawns + 1,
+          })
+          return
+        }
         const attacher = worker.attachers.get(attachId)
         cancelRepaint()
         cancelRepaint = worker.resizeForRepaint(

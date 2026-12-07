@@ -1179,6 +1179,7 @@ export type Tool<
     }
     serverProvenance?: string
     builtIn?: boolean
+    built_in?: boolean
   }
   readonly name: string
   /**

@@ -32,6 +32,10 @@ import {
   getInitJsonSchema,
 } from 'src/bootstrap/state.js'
 import {
+  formatHostDisconnectedToolError,
+  isPrintInputClosed,
+} from 'src/bootstrap/state/sessionLifecycle.js'
+import {
   type RescueYieldCommandHead,
   shouldRescueYieldToPersonPrompt,
   type RescueQueuedItemLike,
@@ -378,6 +382,33 @@ export async function runDrainCommandQueue(
       }
     }
     drainState.lastDispatchAborted = false
+
+    // Official 2.1.337 (#329): suppress repeated background/task notifications
+    // while already at a usage limit so they don't trigger another refused API call.
+    if (
+      streamCtx.usageLimitNotificationGuard.repeatsUsageLimitAlert({
+        mode: drainState.command.mode,
+        isTaskNotification: drainState.command.mode === 'task-notification',
+        origin:
+          typeof drainState.command.origin === 'string'
+            ? drainState.command.origin
+            : undefined,
+      })
+    ) {
+      logForDebugging(
+        `[print.ts] Suppressed notification while at usage limit (mode=${drainState.command.mode})`,
+      )
+      if (
+        drainState.command.uuid &&
+        !consumeCancelPendingAcked(drainState.command.uuid)
+      ) {
+        notifyCommandLifecycle(drainState.command.uuid, 'cancelled')
+      }
+      drainState.command = undefined
+      continue
+    }
+    // Official 2.1.336 (#152): consume pre-turn spared prompt marker if present.
+    streamCtx.preTurnInterruptSpares.consumeSpared(drainState.command.uuid)
 
     // Official 2.1.328 #1645/#1646 (`chunk@323105654.js @91050, @129655`):
     // if this dequeued command is an API-errored rescue re-run and a newer
@@ -920,6 +951,14 @@ export async function runDrainCommandQueue(
       }
     }
     lifecycleState.inTurn = true
+    // Official 2.1.336 (#176): latch turnUnderWay/resultOwed at turn start,
+    // guaranteed reset in the finally block below.
+    streamCtx.sendNowDrainLatch.beginTurn()
+    const autoModeWireOpts = {
+      outputFormat: streamCtx.options.outputFormat,
+      sdkUrl: streamCtx.options.sdkUrl,
+      isInteractiveRemoteHost: streamCtx.structuredIO instanceof RemoteIO,
+    }
     try {
       await runWithTurnAttribution(
         resolveCommandTurnAttributionKey(cmd),
@@ -1041,6 +1080,7 @@ export async function runDrainCommandQueue(
                   const wireResult = serializePrintWireMessage(
                     message as unknown as Record<string, unknown>,
                     streamCtx.wireRetractedTracker,
+                    autoModeWireOpts,
                   )
                   const resultMsg = wireResult
                   if (
@@ -1065,6 +1105,18 @@ export async function runDrainCommandQueue(
                       : 0
                   lastResultBody =
                     typeof resultMsg.result === 'string' ? resultMsg.result : ''
+                  // Official 2.1.337 (#329): latch usage-limit guard on rate/usage-limit
+                  // error results and clear it after a normal successful turn.
+                  if (
+                    lastResultIsError &&
+                    /usage limit|rate_limit|rate limit|over_limit|429/i.test(
+                      `${lastResultBody} ${lastResultTerminalReason ?? ''}`,
+                    )
+                  ) {
+                    streamCtx.usageLimitNotificationGuard.markUsageLimitReached()
+                  } else if (!lastResultIsError) {
+                    streamCtx.usageLimitNotificationGuard.clearUsageLimit()
+                  }
                   // Flush pending SDK events so they appear before result on the stream.
                   streamCtx.drainPrintSdkEvents(true)
 
@@ -1085,6 +1137,8 @@ export async function runDrainCommandQueue(
                     streamCtx.output.enqueue(
                       wireResult as unknown as StdoutMessage,
                     )
+                    // Official 2.1.335 (#18): release SIGTERM result wait once result is written.
+                    streamCtx.interruptedResultWait.noteResultWritten()
                   }
                 } else {
                   // Flush SDK events (task_started, task_progress) so background
@@ -1105,6 +1159,7 @@ export async function runDrainCommandQueue(
                     serializePrintWireMessage(
                       message as unknown as Record<string, unknown>,
                       streamCtx.wireRetractedTracker,
+                      autoModeWireOpts,
                     ) as unknown as StdoutMessage,
                   )
                 }
@@ -1187,7 +1242,20 @@ export async function runDrainCommandQueue(
       })
       drainState.prewait.dropParkedBatch()
       drainState.startGate.clearAhead()
+      // Official 2.1.335 (#72): surface clear host-disconnected error if stdin
+      // closed while a host-provided tool call failed.
+      if (isPrintInputClosed()) {
+        logForDebugging(
+          formatHostDisconnectedToolError(
+            error instanceof Error ? error.message : String(error),
+          ),
+          { level: 'warn' },
+        )
+      }
       throw error
+    } finally {
+      // Official 2.1.336 (#176): guaranteed reset of turnUnderWay/resultOwed/sendNowCutTurn.
+      streamCtx.sendNowDrainLatch.resetOnTurnFinally()
     }
 
     const batchTerminalState: CommandLifecycleState = resolveTurnLifecycleState(

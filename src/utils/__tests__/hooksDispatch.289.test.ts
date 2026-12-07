@@ -23,6 +23,7 @@ import {
   formatHookErrorOutput,
   HOOK_EXIT_127_PRETOOL_MESSAGE,
 } from '../hooks/hookErrorDisplay.js'
+import { mcpServerHookMetadataSchema } from '../hooks/hookSchemas.js'
 import {
   getHookStdioError,
   selectCompleteHookOutput,
@@ -530,7 +531,7 @@ describe('densable 289 hook dispatch', () => {
 
   test('five tool hook producers attach MCP metadata and post hooks carry duration', async () => {
     const producers = toolEventsSource.slice(
-      toolEventsSource.indexOf('function getToolHookMcpMetadata('),
+      toolEventsSource.indexOf('export function isMcpServerBuiltInForHook('),
     )
     const captured: Array<Record<string, unknown>> = []
     const api = runInNewContext(
@@ -540,6 +541,7 @@ describe('densable 289 hook dispatch', () => {
         TOOL_HOOK_EXECUTION_TIMEOUT_MS: 600000,
         findToolByName: () => ({ mcpInfo: { serverName: 'sdk-server' } }),
         ownerOfPluginToolServerKey: () => undefined,
+        mcpServerHookMetadataSchema,
         createBaseHookInput: () => ({}),
         getSessionId: () => 'main',
         hasHookForEvent: () => true,

@@ -23,8 +23,10 @@ import {
   type CuPermissionRequest,
   type CuPermissionResponse,
   DEFAULT_GRANT_FLAGS,
+  type ExpiringCuGrantFlag,
   type ScreenshotDims,
 } from '@ant/computer-use-mcp';
+import { checkStatsigFeatureGate_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js';
 import { computerUseApprovalSpec } from '../dialogJsuKinds.js';
 import { getSessionId } from '../../bootstrap/state.js';
 import type { Tool, ToolUseContext } from '../../Tool.js';
@@ -67,12 +69,16 @@ type WrapperHostState = {
   binding: Binding | undefined;
   currentToolUseContext: ToolUseContext | undefined;
   callsInFlight: number;
+  lastComputerUseAt: number | undefined;
+  grantFlagTimestamps: Partial<Record<ExpiringCuGrantFlag, number>>;
 };
 
 const wrapperHostSlot = new HostSlot<WrapperHostState>(() => ({
   binding: undefined,
   currentToolUseContext: undefined,
   callsInFlight: 0,
+  lastComputerUseAt: undefined,
+  grantFlagTimestamps: {},
 }));
 
 function getWrapperHostState(): WrapperHostState {
@@ -99,6 +105,20 @@ export function buildSessionContext(): ComputerUseSessionContext {
     getSelectedDisplayId: () => tuc().getAppState().computerUseMcpState?.selectedDisplayId,
     getDisplayPinnedByModel: () => tuc().getAppState().computerUseMcpState?.displayPinnedByModel ?? false,
     getDisplayResolvedForApps: () => tuc().getAppState().computerUseMcpState?.displayResolvedForApps,
+    getLastComputerUseAt: () => getWrapperHostState().lastComputerUseAt,
+    getGrantFlagTimestamps: () => getWrapperHostState().grantFlagTimestamps,
+    onComputerUseActivity: (timestampMs, grantFlagTimestamps) => {
+      const state = getWrapperHostState();
+      state.lastComputerUseAt = timestampMs;
+      if (grantFlagTimestamps !== undefined) {
+        state.grantFlagTimestamps = { ...grantFlagTimestamps };
+      }
+    },
+    getHostHasOwnBrowser: () =>
+      Boolean(
+        process.env.CLAUDE_CODE_HOST_HAS_OWN_BROWSER === '1' || process.env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop',
+      ),
+    getHoldRemoteDesktops: () => checkStatsigFeatureGate_CACHED_MAY_BE_STALE('tengu_cu_hold_remote_desktops'),
     getLastScreenshotDims: (): ScreenshotDims | undefined => {
       const d = tuc().getAppState().computerUseMcpState?.lastScreenshotDims;
       return d

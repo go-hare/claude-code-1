@@ -663,69 +663,65 @@ export function Feedback({
   }, [isRemote]);
 
   const submitReport = useCallback(async () => {
-    setStep('submitting');
-    setError(null);
     setFeedbackId(null);
     setTranscriptProblem(null);
     setTranscriptLeftOut(false);
-    sendStore.start();
+    let lastAssistantMessageId: string | null = null;
 
-    const failAndReturnToInput = (failureReason: string) => {
-      setError(failureReason);
-      sendStore.fail(failureReason);
-      // Official 2.1.337 (#334): return to userInput with typed description preserved
-      setStep('userInput');
-    };
+    await runFeedbackSubmitWithRecovery({
+      sendStore,
+      signal: abortSignal,
+      onStep: setStep,
+      onError: setError,
+      buildAndSubmit: async () => {
+        // Get sanitized errors for the report
+        const sanitizedErrors = getSanitizedErrorLogs();
 
-    try {
-      // Get sanitized errors for the report
-      const sanitizedErrors = getSanitizedErrorLogs();
+        // Extract last assistant message ID from messages array
+        const lastAssistantMessage = getLastAssistantMessage(messages);
+        lastAssistantMessageId = lastAssistantMessage?.requestId ?? null;
 
-      // Extract last assistant message ID from messages array
-      const lastAssistantMessage = getLastAssistantMessage(messages);
-      const lastAssistantMessageId = lastAssistantMessage?.requestId ?? null;
+        const [diskTranscripts, rawTranscriptJsonl, recentSessionTranscripts] = await Promise.all([
+          loadAllSubagentTranscriptsFromDisk(),
+          loadRawTranscriptJsonl(),
+          isRemote ? Promise.resolve(undefined) : loadRecentSessionTranscripts(getTranscriptPath(), scope),
+        ]);
+        const teammateTranscripts = extractTeammateTranscriptsFromTasks(backgroundTasks);
+        const subagentTranscripts = { ...diskTranscripts, ...teammateTranscripts };
 
-      const [diskTranscripts, rawTranscriptJsonl, recentSessionTranscripts] = await Promise.all([
-        loadAllSubagentTranscriptsFromDisk(),
-        loadRawTranscriptJsonl(),
-        isRemote ? Promise.resolve(undefined) : loadRecentSessionTranscripts(getTranscriptPath(), scope),
-      ]);
-      const teammateTranscripts = extractTeammateTranscriptsFromTasks(backgroundTasks);
-      const subagentTranscripts = { ...diskTranscripts, ...teammateTranscripts };
+        const reportData = {
+          latestAssistantMessageId: lastAssistantMessageId,
+          message_count: messages.length,
+          datetime: new Date().toISOString(),
+          description,
+          platform: env.platform,
+          gitRepo: envInfo.isGit,
+          terminal: env.terminal,
+          version: MACRO.VERSION,
+          transcript: normalizeMessagesForAPI(messages),
+          errors: sanitizedErrors,
+          lastApiRequest: getLastAPIRequest(),
+          ...(Object.keys(subagentTranscripts).length > 0 && {
+            subagentTranscripts,
+          }),
+          ...(rawTranscriptJsonl && { rawTranscriptJsonl }),
+          ...(recentSessionTranscripts && { recentSessionTranscripts }),
+        };
 
-      const reportData = {
-        latestAssistantMessageId: lastAssistantMessageId,
-        message_count: messages.length,
-        datetime: new Date().toISOString(),
-        description,
-        platform: env.platform,
-        gitRepo: envInfo.isGit,
-        terminal: env.terminal,
-        version: MACRO.VERSION,
-        transcript: normalizeMessagesForAPI(messages),
-        errors: sanitizedErrors,
-        lastApiRequest: getLastAPIRequest(),
-        ...(Object.keys(subagentTranscripts).length > 0 && {
-          subagentTranscripts,
-        }),
-        ...(rawTranscriptJsonl && { rawTranscriptJsonl }),
-        ...(recentSessionTranscripts && { recentSessionTranscripts }),
-      };
+        const [result, t] = await Promise.all([
+          submitFeedback(reportData as FeedbackData, abortSignal),
+          hideGitHubIssue ? Promise.resolve(null) : generateTitle(description, abortSignal),
+        ]);
 
-      const [result, t] = await Promise.all([
-        submitFeedback(reportData as FeedbackData, abortSignal),
-        hideGitHubIssue ? Promise.resolve(null) : generateTitle(description, abortSignal),
-      ]);
-
-      if (abortSignal.aborted) return;
-
-      setTitle(t);
-
-      if (result.success) {
+        if (!abortSignal.aborted) {
+          setTitle(t);
+        }
+        return result;
+      },
+      onSuccess: result => {
         setTranscriptLeftOut(Boolean(result.transcriptLeftOut));
         if (result.feedbackId) {
           setFeedbackId(result.feedbackId);
-          sendStore.deliver(result.feedbackId);
           logEvent('tengu_bug_report_submitted', {
             feedback_id: result.feedbackId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
             last_assistant_message_id:
@@ -736,24 +732,10 @@ export function Feedback({
             feedback_id: result.feedbackId as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
             description: redactSensitiveInfo(description) as AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
           });
-        } else {
-          sendStore.deliver('');
         }
         clearFeedbackDraft(sessionId);
-        setStep('done');
-      } else {
-        failAndReturnToInput(formatFeedbackFailureMessage(result));
-      }
-    } catch (err) {
-      // Official 2.1.337 (#334, `chunk-3y00brzc.js` `Pt`): any exception thrown while
-      // building or submitting the report must recover cleanly back to `userInput`
-      // with the user's typed description preserved rather than staying on "Submitting report…".
-      sanitizeAndLogError(err);
-      if (abortSignal.aborted) return;
-      failAndReturnToInput(formatFeedbackFailureMessage({ success: false }));
-    } finally {
-      sendStore.abandon();
-    }
+      },
+    });
   }, [
     abortSignal,
     backgroundTasks,

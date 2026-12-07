@@ -1688,6 +1688,9 @@ export async function runDefaultAction(params: {
         rebuildToolsForCodeModeSwitch,
         startupProvider,
         codeModeDecision,
+        allowedTools,
+        disallowedTools,
+        baseTools,
         setRemoteControl: val => {
           remoteControl = val
         },

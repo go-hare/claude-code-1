@@ -17,6 +17,8 @@ export const HOOK_EVENTS = [
   'SessionEnd',
   'Stop',
   'StopFailure',
+  // Official 2.1.335 #11 — after StopFailure
+  'Interrupt',
   'SubagentStart',
   'SubagentStop',
   'PreCompact',

@@ -53,7 +53,7 @@ import {
   API_PDF_MAX_PAGES,
   PDF_TARGET_RAW_SIZE,
 } from '../../constants/apiLimits.js'
-import { isEnvTruthy } from '../../utils/envUtils.js'
+import { getAWSRegion, isEnvTruthy } from '../../utils/envUtils.js'
 import { errorMessage } from '../../utils/errors.js'
 import { logForDebugging } from '../../utils/debug.js'
 import { sanitizeInvisibleText } from '../../utils/plugins/escapeSafeText.js'
@@ -2884,8 +2884,17 @@ function buildAssistantMessageFromError(
           ? `. Check ${checkTargets.join(' and ')}, then try again.`
           : '. A VPN, firewall, or security software can cause this. Check those or switch networks, then try again.'
     }
+    const baseContent = `${API_ERROR_MESSAGE_PREFIX}: ${formatted}${hint}`
+    const content =
+      getAPIProvider() === 'bedrock'
+        ? appendGovCloudBedrockFipsHintIfNeeded(
+            baseContent,
+            getAWSRegion(),
+            process.env.ANTHROPIC_BEDROCK_BASE_URL,
+          )
+        : baseContent
     return createAssistantAPIErrorMessage({
-      content: `${API_ERROR_MESSAGE_PREFIX}: ${formatted}${hint}`,
+      content,
       error: 'unknown',
     })
   }

@@ -297,12 +297,19 @@ export function normalizeInformationalSdkMessage<
  */
 export function enforceAutoModeNoCheckResultFailure<
   T extends Record<string, unknown>,
->(message: T): T {
+>(
+  message: T,
+  opts?: {
+    outputFormat?: string
+    sdkUrl?: string
+    isInteractiveRemoteHost?: boolean
+  },
+): T {
   if (message.type !== 'result') {
     return message
   }
   // Official 2.1.337 (#396): apply `auto_mode_unchecked` error marking (`CO`).
-  const checked = applyAutoModeUncheckedResultError(message)
+  const checked = applyAutoModeUncheckedResultError(message, opts)
   if (!hasAutoModeNoCheckDenial(checked)) {
     return checked
   }
@@ -337,10 +344,15 @@ export function enforceAutoModeNoCheckResultFailure<
 export function serializePrintWireMessage<T extends Record<string, unknown>>(
   message: T,
   retractedTracker?: RetractedWireUuidTracker,
+  opts?: {
+    outputFormat?: string
+    sdkUrl?: string
+    isInteractiveRemoteHost?: boolean
+  },
 ): T {
   let out: Record<string, unknown> = normalizeInformationalSdkMessage(message)
   if (out.type === 'result') {
-    out = enforceAutoModeNoCheckResultFailure(out)
+    out = enforceAutoModeNoCheckResultFailure(out, opts)
   }
   const rawRetracted = Array.isArray(out.retractedWireUuids)
     ? (out.retractedWireUuids as readonly string[])

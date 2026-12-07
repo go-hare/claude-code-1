@@ -148,6 +148,10 @@ export function parsePluginArgs(args?: string): ParsedCommand {
       // #309 (2.1.336): Match direct git addresses (`git@host:path`, `https://...`,
       // `owner/repo[@ref|#ref]`) BEFORE `lastIndexOf('@')` so SSH/pinned git URLs
       // are never mis-split as `<plugin>@<marketplace>`.
+      const directInstall = parseDirectGitInstallCommand(parts.join(' '))
+      if (directInstall?.kind === 'address') {
+        return { type: 'install', marketplace: directInstall.address }
+      }
       if (isDirectGitInstallAddress(target)) {
         return { type: 'install', marketplace: target }
       }

@@ -1231,6 +1231,7 @@ export function createTurnRunner(
           flushDeferredPrintTerminalCommandLifecycles(streamCtx)
           streamCtx.drainPrintSdkEvents()
           streamCtx.output.done()
+          streamCtx.interruptedResultWait.end()
         }
       }
     }

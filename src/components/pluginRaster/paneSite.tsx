@@ -86,7 +86,9 @@ import {
 import {
   bandRingHandlers,
   clickFocusByPress,
+  createAheadOfRenderInputRouter,
   extendPaneRingWithCloseMark,
+  retainFocusHolderAcrossRedraw,
   useBandScrollPlace,
   usePluginBandKeys,
   usePluginFocusHost,
@@ -574,17 +576,48 @@ function PluginPaneSiteBody({
     context: paneRingContext,
     isActive: ringLive,
   });
-  useKeybinding('abovePrompt:press', paneRing['abovePrompt:press'], {
-    context: paneRingContext,
-    isActive: paneHeld && (paneFocusIndex !== null || engineHeld !== null) && !selectFocused,
-  });
-  useKeybinding('abovePrompt:leave', paneRing['abovePrompt:leave'], {
-    context: paneRingContext,
-    isActive: paneHeld && (paneFocusIndex !== null || engineHeld !== null),
-  });
   const paneRenderedFocusIndex = useRef(paneFocusIndex);
   useEffect(() => {
     paneRenderedFocusIndex.current = paneFocusIndex;
+  });
+  const prevPaneFocusablesRef = useRef(paneFocusables);
+  useEffect(() => {
+    const prevList = prevPaneFocusablesRef.current;
+    prevPaneFocusablesRef.current = paneFocusables;
+    if (typeof paneFocusIndex === 'number') {
+      const retained = retainFocusHolderAcrossRedraw({ holder: null, index: paneFocusIndex }, prevList, paneFocusables);
+      if (retained.kept && retained.indexNow !== null && retained.indexNow !== paneFocusIndex) {
+        setPaneFocusIndex(retained.indexNow);
+      }
+    }
+  }, [paneFocusIndex, paneFocusables]);
+  const paneAheadRouter = createAheadOfRenderInputRouter({
+    isAhead: () => paneFocusIndexRef.current !== paneRenderedFocusIndex.current,
+    contextNow: paneRingContext,
+    focusedNow:
+      typeof paneFocusIndexRef.current === 'number' ? (paneFocusables[paneFocusIndexRef.current] ?? null) : null,
+    contextRendered: paneRingContext,
+    focusedRendered:
+      typeof paneRenderedFocusIndex.current === 'number'
+        ? (paneFocusables[paneRenderedFocusIndex.current] ?? null)
+        : null,
+    handlers: {
+      'abovePrompt:press': paneRing['abovePrompt:press'],
+    },
+  });
+  useKeybinding(
+    'abovePrompt:press',
+    () => {
+      paneAheadRouter.dispatchAction('abovePrompt:press');
+    },
+    {
+      context: paneRingContext,
+      isActive: paneHeld && (paneFocusIndex !== null || engineHeld !== null) && !selectFocused,
+    },
+  );
+  useKeybinding('abovePrompt:leave', paneRing['abovePrompt:leave'], {
+    context: paneRingContext,
+    isActive: paneHeld && (paneFocusIndex !== null || engineHeld !== null),
   });
   // densable pee `hn` — last painted engine tab (dn()!==hn).
   const paneRenderedEngineHeld = useRef(engineHeld);

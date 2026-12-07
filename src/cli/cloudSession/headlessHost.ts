@@ -197,6 +197,7 @@ export async function hostHeadlessCloudSession(opts: {
     opts.sdkHost.phase = 'live'
     opts.sdkHost.connection = 'live'
   }
+  let isResumeLoadPhase = opts.entry === 'attach'
   liveness.armStallWarning()
   if (opts.entry === 'attach') liveness.noteWorkerReady()
 
@@ -228,6 +229,7 @@ export async function hostHeadlessCloudSession(opts: {
       event as unknown as Record<string, unknown>,
     ) as StdoutMessage
     if (action === 'init') {
+      isResumeLoadPhase = false
       liveness.noteWorkerReady()
       features.noteWorkerInit(sanitized)
       features.noteWorkerLive()
@@ -237,6 +239,7 @@ export async function hostHeadlessCloudSession(opts: {
       }
       return
     }
+    isResumeLoadPhase = false
     if (frames.heldForInit.length > 0) {
       for (const held of frames.releaseHeld()) {
         io.outbound.enqueue(held as StdoutMessage)
@@ -541,7 +544,7 @@ export async function hostHeadlessCloudSession(opts: {
     )
     const skipGoodbye = shouldSkipGoodbyeDuringResumeLoad({
       isRemoteCloud: Boolean(process.env.CLAUDE_CODE_REMOTE),
-      isResumeLoadPhase: false,
+      isResumeLoadPhase,
     })
     if (!skipGoodbye) {
       outbound.close('session_ended')

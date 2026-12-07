@@ -17,6 +17,9 @@ import { basename, dirname, join, resolve } from 'path'
 import { parseArtifactUrlAnyCase } from '../../utils/artifactUrl.js'
 import { getClaudeAIOAuthTokens } from '../../utils/auth.js'
 import { getCwd } from '../../utils/cwd.js'
+import { getAPIProvider } from '../../utils/model/providers.js'
+import { formatArtifactLoginError } from './artifactPolicyMessages.js'
+import { yt } from './readPerm/provenance.js'
 import { frameControlPlaneHeaders } from './mint.js'
 import { un } from './store.js'
 import {
@@ -455,6 +458,8 @@ export function parseArtifactDbHttpError(
   context?: {
     writeOp?: 'set' | 'update' | 'delete' | 'str_replace'
     path?: string
+    external?: boolean
+    isRetry?: boolean
   },
 ): { code: ArtifactDbErrorCode; details: ArtifactDbErrorDetails } {
   const errObj =
@@ -463,6 +468,14 @@ export function parseArtifactDbHttpError(
       : {}
   const rawCode = typeof errObj.code === 'string' ? errObj.code : undefined
   const rawKind = typeof errObj.kind === 'string' ? errObj.kind : undefined
+  const rawServerReason =
+    typeof errObj.reason === 'string'
+      ? errObj.reason
+      : typeof errObj.server_reason === 'string'
+        ? errObj.server_reason
+        : (rawKind ?? rawCode)
+  const rawExternal =
+    typeof errObj.external === 'boolean' ? errObj.external : context?.external
   const limit =
     typeof errObj.limit === 'number' && Number.isSafeInteger(errObj.limit)
       ? errObj.limit
@@ -470,6 +483,9 @@ export function parseArtifactDbHttpError(
   const baseDetails: ArtifactDbErrorDetails = {
     kind: rawKind,
     reason: rawKind ?? rawCode,
+    serverReason: rawServerReason,
+    external: rawExternal,
+    isRetry: context?.isRetry,
     limit,
     op: context?.writeOp,
     path: context?.path,
@@ -587,11 +603,20 @@ export async function executeArtifactDbAction(params: {
       ? params.oauthToken
       : (getClaudeAIOAuthTokens()?.accessToken ?? null)
   if (!token) {
+    const provider = getAPIProvider()
+    const loginDetail = formatArtifactLoginError({
+      provider,
+      feature: 'Artifact database',
+    })
+    const suffix =
+      provider === 'gateway' || loginDetail.includes('/login')
+        ? ''
+        : ' — run /login to sign in'
     return {
       id: parsed.slug,
       url: params.url,
       expiresAt: '',
-      error: `db ${op} failed (upstream_auth): not signed in to claude.ai — run /login to sign in`,
+      error: `db ${op} failed (upstream_auth): ${loginDetail}${suffix}`,
     }
   }
 
@@ -651,9 +676,11 @@ export async function executeArtifactDbAction(params: {
       params.collection && params.doc_id
         ? `${params.collection}/${params.doc_id}`
         : params.collection
+    const shareStatus = yt(parsed.slug)
     const { code, details } = parseArtifactDbHttpError(res.status, body, op, {
       writeOp,
       path: docPath,
+      external: shareStatus?.external === true,
     })
     if (code === 'not_declared') {
       rememberDbUndeclared(parsed.slug, res.status, 'not_declared', startedAt)

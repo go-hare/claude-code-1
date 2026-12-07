@@ -209,6 +209,34 @@ export function useScheduledTasks({
       // Normal fires receive the full CronTask so we can route by agentId.
       onFireTask: task => {
         void (async () => {
+          const taskWithOrigin = task as CronTask & {
+            copiedFrom?: readonly string[]
+          }
+          if (
+            taskWithOrigin.copiedFrom &&
+            taskWithOrigin.copiedFrom.length > 0
+          ) {
+            const { listAllLiveSessions } = await import(
+              '../utils/udsClient.js'
+            )
+            const live = await listAllLiveSessions().catch(() => [])
+            const liveSourceIds = new Set(
+              live
+                .filter(
+                  s => s.pid !== process.pid && s.parkedJobId === undefined,
+                )
+                .map(s => s.sessionId)
+                .filter((id): id is string => typeof id === 'string'),
+            )
+            if (
+              shouldSkipCopiedSessionCronTask(taskWithOrigin, liveSourceIds)
+            ) {
+              logForDebugging(
+                `[ScheduledTasks] skipping copied session cron ${task.id}: source session still live`,
+              )
+              return
+            }
+          }
           if (task.agentId) {
             const teammate = findTeammateTaskByAgentId(
               task.agentId,

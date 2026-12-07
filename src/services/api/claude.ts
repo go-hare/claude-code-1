@@ -490,6 +490,7 @@ async function* queryModel(
     sessionIdForMediaCap: prepared.sessionIdForMediaCap,
     mediaTakenOut: prepared.mediaTakenOut,
     useSearchExtraTools: prepared.useSearchExtraTools,
+    advisorModel: prepared.advisorModel,
     filteredTools: prepared.filteredTools,
     buildSystem: anthropicCtx.buildSystem,
     state: adaptation,
@@ -1102,6 +1103,22 @@ async function* queryModel(
           onThinkingDisplayApiError,
           releaseStreamResources,
         })
+        if (retryAction === 'retry_without_advisor') {
+          yield* queryModelWithStreaming({
+            messages,
+            systemPrompt,
+            thinkingConfig,
+            tools,
+            signal,
+            options: {
+              ...options,
+              advisorModel: undefined,
+              disableAdvisor: true,
+              _advisorRejectionRetried: true,
+            },
+          })
+          return
+        }
         if (retryAction === 'retry_without_tool_search') {
           yield* queryModelWithStreaming({
             messages,

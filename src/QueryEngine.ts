@@ -48,7 +48,13 @@ import type {
 } from './queryEngine/types.js'
 import type { Message } from './types/message.js'
 import { createAbortController } from './utils/abortController.js'
-import { remoteCancelAbortReason } from './utils/hooks/interruptReason.js'
+import {
+  clientInterruptLabel,
+  createInterruptAbortReason,
+  remoteCancelAbortReason,
+  remoteRewindAbortReason,
+  systemPermissionDeniedAbortReason,
+} from './utils/hooks/interruptReason.js'
 import {
   DEFAULT_SESSION_EFFORT,
   levelSessionEffort,
@@ -479,7 +485,7 @@ export class QueryEngine {
       return prep.hostReturn
     }
     if (!prep.prepared.shouldQuery) {
-      return yield* emitLocalCommandResult({
+      const result = yield* emitLocalCommandResult({
         state: this.turnState,
         messagesFromUserInput: prep.prepared.messagesFromUserInput,
         messages: prep.prepared.messages,
@@ -489,6 +495,13 @@ export class QueryEngine {
         mainLoopModel: prep.prepared.mainLoopModel,
         initialAppStateFastMode: prep.prepared.initialAppStateFastMode,
       })
+      if (
+        typeof prompt === 'string' &&
+        /^\/(clear|reset|new)\b/i.test(prompt.trim())
+      ) {
+        this.clearRetainedToolResults()
+      }
+      return result
     }
     return yield* runQueryTurnStreamLoop(this.turnState, prep.prepared, options)
   }
@@ -525,6 +538,17 @@ export class QueryEngine {
         if (!this.abortController.signal.aborted) {
           if (reason === 'remote-cancel') {
             this.abortController.abort(remoteCancelAbortReason('user'))
+          } else if (reason === 'remote-rewind') {
+            this.abortController.abort(remoteRewindAbortReason())
+          } else if (reason === 'send-now') {
+            this.abortController.abort(
+              createInterruptAbortReason(
+                'remote-cancel',
+                clientInterruptLabel({ source: 'user', isSendNow: true }),
+              ),
+            )
+          } else if (reason === 'permission-denied') {
+            this.abortController.abort(systemPermissionDeniedAbortReason())
           } else if (reason !== undefined) {
             this.abortController.abort(
               typeof DOMException !== 'undefined'

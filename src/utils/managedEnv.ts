@@ -530,7 +530,15 @@ export function getMcpPolicyPrimaryEnv(): Record<string, string> {
   for (const [key, value] of Object.entries(policyEnv)) {
     managed[key] ??= value
   }
-  return { ...getFrozenStartupEnv(), ...managed }
+  const merged = stripAdminConsoleBaseUrlFromSubprocessEnv({
+    ...getFrozenStartupEnv(),
+    ...managed,
+  })
+  const out: Record<string, string> = {}
+  for (const [k, v] of Object.entries(merged)) {
+    if (v !== undefined) out[k] = v
+  }
+  return out
 }
 
 /**

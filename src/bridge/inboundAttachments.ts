@@ -1033,14 +1033,39 @@ export async function resolveAndPrepend(
     allowInline &&
     !(typeof base === 'string' && looksLikeSlashCommandContent(base))
 
-  const { prefix, imageBlocks, inlinedImagePaths } =
+  const { prefix, imageBlocks, inlinedImagePaths, attachedFiles } =
     await resolveInboundAttachments(attachments, allowInline, tryInline)
 
   const namedImagePrefix = buildNamedInlinedImagePathRefs(
     base,
     inlinedImagePaths,
   )
-  const effectivePrefix = prefix + namedImagePrefix
+  // Official 2.1.337 (#339): expose NFC plainName ↔ disk path mapping when
+  // non-ASCII filenames (e.g. `報告.txt`) were sanitized on disk.
+  const combinedPromptText =
+    typeof base === 'string'
+      ? base
+      : base.flatMap(b => (b.type === 'text' ? [b.text] : [])).join('\n')
+  const plainNameMappings: string[] = []
+  for (const entry of attachedFiles ?? []) {
+    const diskBase = basename(entry.path)
+    const normalizedPlain = entry.plainName.normalize('NFC')
+    const plainDiffersFromDisk = !diskBase.endsWith(normalizedPlain)
+    if (
+      plainDiffersFromDisk ||
+      (combinedPromptText &&
+        matchesAttachedFileName(combinedPromptText, entry) &&
+        !prefix.includes(entry.path) &&
+        !namedImagePrefix.includes(entry.path))
+    ) {
+      plainNameMappings.push(
+        `[attached file "${normalizedPlain}" saved at @"${entry.path}"]`,
+      )
+    }
+  }
+  const plainNamePrefix =
+    plainNameMappings.length > 0 ? `${plainNameMappings.join(' ')} ` : ''
+  const effectivePrefix = prefix + namedImagePrefix + plainNamePrefix
 
   const isEmpty = typeof base === 'string' ? base === '' : base.length === 0
   if (imageBlocks.length === 0 && !effectivePrefix && isEmpty) {

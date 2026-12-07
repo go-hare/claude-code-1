@@ -12,6 +12,7 @@ import {
   matchesOrgUuidPin,
   normalizeForceLoginOrgUuids,
   parseAllowedAdminConsoleOrgUuidsFailClosed,
+  resolveEffectiveOrgUuidPin,
 } from '../forceLoginOrg.js'
 import {
   formatPolicyUnreadableFailClose,
@@ -19,7 +20,11 @@ import {
   getSettingsForSource,
   rereadManagedSettingsIfNeeded,
 } from '../settings/settings.js'
-import { getAuthTokenSource, isAnthropicAuthEnabled } from './accountStatus.js'
+import {
+  getAuthTokenSource,
+  isAnthropicAuthEnabled,
+  isEnterpriseAdminConsoleSignIn,
+} from './accountStatus.js'
 import { getConfiguredApiKeyHelper, hasAnthropicApiKeyAuth } from './apiKey.js'
 import { checkAndRefreshOAuthTokenIfNeeded } from './oauthRefresh.js'
 import { getClaudeAIOAuthTokens } from './oauthTokens.js'
@@ -160,6 +165,22 @@ export async function validateForceLoginOrg(): Promise<OrgValidationResult> {
   }
 
   if (configuredOrgUuid === undefined) {
+    const effectivePin = resolveEffectiveOrgUuidPin(policy ?? prevPolicy)
+    if (
+      effectivePin.name === 'allowedAdminConsoleOrgUUIDs' &&
+      isEnterpriseAdminConsoleSignIn()
+    ) {
+      await checkAndRefreshOAuthTokenIfNeeded()
+      const tokens = getClaudeAIOAuthTokens()
+      const orgLookup = tokens
+        ? await getOauthOrgUuidFromTokenDetailed(tokens.accessToken)
+        : null
+      return validateAllowedAdminConsoleOrg({
+        orgUuid: orgLookup?.orgUuid,
+        isAdminConsoleSignIn: true,
+        managedPolicy: policy ?? prevPolicy,
+      })
+    }
     return { valid: true }
   }
 

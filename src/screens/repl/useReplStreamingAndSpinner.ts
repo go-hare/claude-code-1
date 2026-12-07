@@ -468,9 +468,6 @@ export function useReplStreamingAndSpinner(params: {
       getIdleNotifThresholdMs: () =>
         getGlobalConfig().messageIdleNotifThresholdMs,
       sendIdleNotification: () => {
-        if (shouldSuppressAttachedBgTerminalNotification()) {
-          return
-        }
         void sendNotification(
           {
             message: 'Claude is waiting for your input',

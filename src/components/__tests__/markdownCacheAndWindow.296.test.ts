@@ -112,7 +112,7 @@ describe('2.1.295 #398 & 2.1.296 #537 Markdown highlight cache & windowing', () 
     expect(src).toContain('WINDOW_LINE_LIMIT = 1000')
     // Per-render fresh budget inside MarkdownBody's content-dependent useMemo
     expect(src).toContain(
-      'const highlight = wrapHighlightWithCacheAndBudget(rawHighlight, theme, skipHighlightCache)',
+      'const highlight = wrapHighlightWithCacheAndBudget(effectiveRawHighlight, theme, skipHighlightCache)',
     )
     // Official 2.1.328: leftoverHint uses dimColor, not color="subtle"
     expect(src).toContain('<Text dimColor> {leftoverHint}</Text>')

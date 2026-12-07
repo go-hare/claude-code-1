@@ -310,7 +310,7 @@ export type DeferredToastMetadata = {
 
 export type FocusableTargetRef = {
   plugin: string
-  element: string
+  element?: unknown
   tag?: string
   key?: string
   isAutoFocus?: boolean
