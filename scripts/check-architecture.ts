@@ -184,6 +184,7 @@ function walkProdFiles(
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {
       if (SKIP_DIRS.has(entry.name)) continue
+      if (dir === PACKAGES_ROOT && entry.name === '@go-hare') continue
       walkProdFiles(join(dir, entry.name), exts, out, includeDts)
     } else if (entry.isFile()) {
       if (isTestFile(entry.name)) continue

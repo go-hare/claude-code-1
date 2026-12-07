@@ -76,4 +76,6 @@ _tmp_*.py
 # Platform-native CLI binaries & copied vendor assets (built/copied by scripts/publish.ts; never commit duplicates)
 packages/@go-hare/claude-code-*/claude
 packages/@go-hare/claude-code-*/claude.exe
+packages/@go-hare/claude-code-*/functionHooksWorker.js
 packages/@go-hare/claude-code-*/vendor/
+packages/@go-hare/claude-code-*/workflow/
