@@ -16,8 +16,10 @@ import {
   COMPUTER_USE_FIRST_USE_OPTIONS,
   COMPUTER_USE_FIRST_USE_TITLE,
   COMPUTER_USE_FIRST_USE_WARNINGS,
+  isComputerUseGrandfathered,
   needsComputerUseFirstUseConsent,
 } from '../../../components/mcp/ComputerUseFirstUseDialog.js'
+import { planMcpInlineToggle } from '../../../commands/mcp/mcp.js'
 import {
   evaluateLiveMcpServerActionGuard,
   resetSerializedMcpServerActionsForTests,
@@ -319,6 +321,161 @@ describe('Wave 2C MCP 2.1.335–2.1.337 alignment', () => {
           alreadyAccepted: false,
         }),
       ).toBe(false)
+    })
+
+    test('#80 grandfathers pre-2.1.335 users with computer-use in project enabledMcpServers and respects explicit turn-off', () => {
+      // Fresh user: no choices, no enabled project -> needs consent
+      expect(
+        isComputerUseGrandfathered({
+          projects: { '/tmp/a': { enabledMcpServers: ['github'] } as never },
+        }),
+      ).toBe(false)
+      expect(
+        needsComputerUseFirstUseConsent('computer-use', {
+          platform: 'darwin',
+          config: {
+            projects: { '/tmp/a': { enabledMcpServers: ['github'] } as never },
+          },
+        }),
+      ).toBe(true)
+
+      // Pre-2.1.335 existing user: computer-use already enabled in a project, no computerUseChoices yet -> grandfathered!
+      const grandfatheredConfig = {
+        projects: {
+          '/tmp/existing': {
+            enabledMcpServers: ['computer-use'],
+          } as never,
+        },
+      }
+      expect(isComputerUseGrandfathered(grandfatheredConfig)).toBe(true)
+      expect(
+        needsComputerUseFirstUseConsent('computer-use', {
+          platform: 'darwin',
+          config: grandfatheredConfig,
+        }),
+      ).toBe(false)
+
+      // Explicitly turned off overrides grandfathering -> requires consent again
+      const turnedOffConfig = {
+        userID: 'u1',
+        computerUseChoices: { u1: 'off' as const },
+        projects: {
+          '/tmp/existing': {
+            enabledMcpServers: ['computer-use'],
+          } as never,
+        },
+      }
+      expect(isComputerUseGrandfathered(turnedOffConfig)).toBe(false)
+      expect(
+        needsComputerUseFirstUseConsent('computer-use', {
+          platform: 'darwin',
+          config: turnedOffConfig,
+        }),
+      ).toBe(true)
+
+      // Explicitly turned on via computerUseChoices -> does not re-prompt
+      expect(
+        needsComputerUseFirstUseConsent('computer-use', {
+          platform: 'darwin',
+          config: {
+            userID: 'u1',
+            computerUseChoices: { u1: 'on' as const },
+          },
+        }),
+      ).toBe(false)
+    })
+
+    test('#80 gates /mcp enable computer-use and /mcp enable all behind first-use consent dialog before toggling', () => {
+      const cuDisabled = {
+        name: 'computer-use',
+        type: 'disabled',
+        config: { type: 'stdio', command: 'cu' },
+      } as unknown as MCPServerConnection
+      const cuConnected = {
+        name: 'computer-use',
+        type: 'connected',
+        config: { type: 'stdio', command: 'cu' },
+      } as unknown as MCPServerConnection
+      const ghDisabled = {
+        name: 'github',
+        type: 'disabled',
+        config: { type: 'stdio', command: 'gh' },
+      } as unknown as MCPServerConnection
+
+      // /mcp enable computer-use when consent needed -> returns consent plan, NOT direct toggle
+      const singleNeedsConsent = planMcpInlineToggle({
+        action: 'enable',
+        target: 'computer-use',
+        clients: [cuDisabled, ghDisabled],
+        needsConsent: name => name === 'computer-use',
+      })
+      expect(singleNeedsConsent.kind).toBe('consent')
+      if (singleNeedsConsent.kind === 'consent') {
+        expect(singleNeedsConsent.mode).toBe('single')
+        if (singleNeedsConsent.mode === 'single') {
+          expect(singleNeedsConsent.server.name).toBe('computer-use')
+        }
+      }
+
+      // /mcp enable computer-use when grandfathered -> direct toggle
+      const singleGrandfathered = planMcpInlineToggle({
+        action: 'enable',
+        target: 'computer-use',
+        clients: [cuDisabled],
+        needsConsent: () => false,
+      })
+      expect(singleGrandfathered.kind).toBe('toggle')
+
+      // /mcp enable all when computer-use is disabled & needs consent -> returns consent plan for all
+      const allNeedsConsent = planMcpInlineToggle({
+        action: 'enable',
+        target: 'all',
+        clients: [cuDisabled, ghDisabled],
+        needsConsent: name => name === 'computer-use',
+      })
+      expect(allNeedsConsent.kind).toBe('consent')
+      if (
+        allNeedsConsent.kind === 'consent' &&
+        allNeedsConsent.mode === 'all'
+      ) {
+        expect(allNeedsConsent.servers.map(s => s.name)).toEqual([
+          'computer-use',
+          'github',
+        ])
+      }
+
+      // /mcp enable all when computer-use is already connected -> direct toggle for other disabled servers
+      const allCuAlreadyEnabled = planMcpInlineToggle({
+        action: 'enable',
+        target: 'all',
+        clients: [cuConnected, ghDisabled],
+        needsConsent: name => name === 'computer-use',
+      })
+      expect(allCuAlreadyEnabled.kind).toBe('toggle')
+      if (
+        allCuAlreadyEnabled.kind === 'toggle' &&
+        allCuAlreadyEnabled.mode === 'all'
+      ) {
+        expect(allCuAlreadyEnabled.servers.map(s => s.name)).toEqual(['github'])
+      }
+
+      // /mcp disable never prompts first-use consent
+      const disableCu = planMcpInlineToggle({
+        action: 'disable',
+        target: 'computer-use',
+        clients: [cuConnected],
+        needsConsent: () => true,
+      })
+      expect(disableCu.kind).toBe('toggle')
+
+      // Verify MCPToggle renders ComputerUseFirstUseDialog when pendingConsent is set
+      const mcpCmdSrc = readFileSync(
+        join(srcRoot, 'commands/mcp/mcp.tsx'),
+        'utf8',
+      )
+      expect(mcpCmdSrc).toContain(
+        '<ComputerUseFirstUseDialog onAnswer={handleConsentAnswer} />',
+      )
     })
   })
 

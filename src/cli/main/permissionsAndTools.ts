@@ -1,4 +1,6 @@
 import { feature } from 'bun:bundle'
+import { realpathSync } from 'fs'
+import { resolve as resolvePath } from 'path'
 import {
   createSyntheticOutputTool,
   isSyntheticOutputToolEnabled,
@@ -7,10 +9,13 @@ import {
 import chalk from 'chalk'
 import {
   type ChannelEntry,
+  setAdditionalDirectoriesForClaudeMd,
   setAllowedChannels,
   setTodoToolsOptIn,
   setUserMsgOptIn,
 } from '../../bootstrap/state.js'
+import { getUserContext } from '../../context.js'
+import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import {
   type AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS,
   logEvent,
@@ -25,7 +30,7 @@ import {
   recordCodeModeSignedInAccount,
   settleCodeModeOptInAtStartup,
 } from '../../services/codeMode/optIn.js'
-import type { ToolInputJSONSchema } from '../../Tool.js'
+import type { ToolInputJSONSchema, ToolPermissionContext } from '../../Tool.js'
 import { getTools } from '../../tools.js'
 import { isAgentSwarmsEnabled } from '../../utils/agentSwarmsEnabled.js'
 import {
@@ -756,4 +761,150 @@ export async function initializeCodeModeAndTools(params: {
     rebuildToolsForCodeModeSwitch,
     jsonSchema,
   }
+}
+
+export type AddedFoldersCannotBeLeftOutReason =
+  | 'first_run'
+  | 'switched_off'
+  | 'prompt_given'
+  | 'agent_chosen'
+  | 'remote_session'
+  | 'in_worktree'
+  | 'already_restarted'
+
+/**
+ * Official 2.1.337 (#216 `whyAddedFoldersCannotBeLeftOut` in `chunk-gewt4tpv.js`
+ * & `chunk-vaqaxtdt.js@19225`): returns a reason string when declining an
+ * untrusted startup `--add-dir` must exit (`'No, exit'`) instead of offering
+ * `'No, start without it'`.
+ */
+export function whyAddedFoldersCannotBeLeftOut(opts: {
+  onboardingShown?: boolean
+  prompt?: string
+  inputPrompt?: string | AsyncIterable<string>
+  isStdinTty?: boolean
+  agentChosen?: boolean
+  remoteSession?: boolean
+  inWorktree?: boolean
+  alreadyRestarted?: boolean
+  flagEnabled?: boolean
+  env?: NodeJS.ProcessEnv
+}): AddedFoldersCannotBeLeftOutReason | undefined {
+  if (opts.onboardingShown) return 'first_run'
+  const flagEnabled =
+    opts.flagEnabled ??
+    getFeatureValue_CACHED_MAY_BE_STALE('tengu_curious_valley', true)
+  if (!flagEnabled) return 'switched_off'
+  const hasPrompt =
+    (typeof opts.prompt === 'string' && opts.prompt.length > 0) ||
+    (typeof opts.inputPrompt === 'string' && opts.inputPrompt.length > 0)
+  const isStdinTty = opts.isStdinTty ?? Boolean(process.stdin.isTTY)
+  if (hasPrompt || !isStdinTty) return 'prompt_given'
+  if (opts.agentChosen) return 'agent_chosen'
+  const env = opts.env ?? process.env
+  if (opts.remoteSession || isEnvTruthy(env.CLAUDE_CODE_REMOTE)) {
+    return 'remote_session'
+  }
+  if (opts.inWorktree) return 'in_worktree'
+  if (
+    opts.alreadyRestarted ||
+    Boolean(env.CLAUDE_CODE_RELAUNCH_FOLDERS_LEFT_OUT)
+  ) {
+    return 'already_restarted'
+  }
+  return undefined
+}
+
+function normalizeDirKeyForCompare(dir: string): string {
+  const trimmed = dir.replace(/[/\\]+$/, '') || dir
+  return process.platform === 'win32' ? trimmed.toLowerCase() : trimmed
+}
+
+function expandDirPathVariants(dir: string, baseCwd: string): string[] {
+  const variants = new Set<string>()
+  variants.add(normalizeDirKeyForCompare(dir))
+  const resolved = resolvePath(baseCwd, dir)
+  variants.add(normalizeDirKeyForCompare(resolved))
+  try {
+    variants.add(normalizeDirKeyForCompare(realpathSync(resolved)))
+  } catch {
+    // path may not exist or be unreadable
+  }
+  return [...variants]
+}
+
+/**
+ * Official 2.1.337 (#216): remove declined startup `--add-dir` paths from
+ * `toolPermissionContext.additionalWorkingDirectories`.
+ */
+export function pruneDeclinedAddDirsFromPermissionContext(
+  toolPermissionContext: ToolPermissionContext,
+  declinedDirs: readonly string[],
+  baseCwd: string = getCwd(),
+): ToolPermissionContext {
+  if (
+    declinedDirs.length === 0 ||
+    toolPermissionContext.additionalWorkingDirectories.size === 0
+  ) {
+    return toolPermissionContext
+  }
+  const declinedKeys = new Set<string>()
+  for (const dir of declinedDirs) {
+    for (const variant of expandDirPathVariants(dir, baseCwd)) {
+      declinedKeys.add(variant)
+    }
+  }
+  let removedAny = false
+  const nextDirs = new Map(toolPermissionContext.additionalWorkingDirectories)
+  for (const [key, entry] of nextDirs.entries()) {
+    const keyVariants = expandDirPathVariants(key, baseCwd)
+    const entryVariants = expandDirPathVariants(entry.path, baseCwd)
+    if (
+      keyVariants.some(v => declinedKeys.has(v)) ||
+      entryVariants.some(v => declinedKeys.has(v))
+    ) {
+      nextDirs.delete(key)
+      removedAny = true
+    }
+  }
+  if (!removedAny) {
+    return toolPermissionContext
+  }
+  return {
+    ...toolPermissionContext,
+    additionalWorkingDirectories: nextDirs,
+  }
+}
+
+/**
+ * Official 2.1.337 (#216): strip declined startup `--add-dir` directories from
+ * permissions, `CLAUDE.md` discovery caches, and sandbox allowlists when the
+ * user chooses "No, start without it".
+ */
+export async function applyLeftOutStartupAddDirs(opts: {
+  toolPermissionContext: ToolPermissionContext
+  keptAddDirs: readonly string[]
+  declinedDirs: readonly string[]
+  baseCwd?: string
+}): Promise<{ toolPermissionContext: ToolPermissionContext }> {
+  const prunedContext = pruneDeclinedAddDirsFromPermissionContext(
+    opts.toolPermissionContext,
+    opts.declinedDirs,
+    opts.baseCwd ?? getCwd(),
+  )
+  setAdditionalDirectoriesForClaudeMd([...opts.keptAddDirs])
+  const [
+    { setClaudeMdPermissionContext, resetGetMemoryFilesCache },
+    { SandboxManager },
+  ] = await Promise.all([
+    import('../../utils/claudemd.js'),
+    import('../../utils/sandbox/sandbox-adapter.js'),
+  ])
+  setClaudeMdPermissionContext(prunedContext)
+  getUserContext.cache.clear?.()
+  resetGetMemoryFilesCache('session_start')
+  if (SandboxManager.isSandboxingEnabled()) {
+    SandboxManager.refreshConfig()
+  }
+  return { toolPermissionContext: prunedContext }
 }

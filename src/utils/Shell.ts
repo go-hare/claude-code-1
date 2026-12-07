@@ -78,6 +78,8 @@ import {
   type WaitingPowerShellLaunch,
 } from './shell/powershellProvider.js'
 import {
+  areSameInodeDirectories,
+  isWindowsBashCommandSplitDefaultOn,
   planWindowsBashCommandSplit,
   shouldSplitWindowsBashCommand,
 } from './shell/windowsBashCommandSplit.js'
@@ -731,6 +733,11 @@ export type ExecOptions = {
    * commands in cloud/headless sessions from hanging up to 10 min on stdin reads).
    */
   stdin?: 'pipe' | 'ignore'
+  /**
+   * Official 2.1.337 (#219): when true, command runs with credential scrubbing
+   * (e.g. remote/another-computer command) and cannot be split across Windows argv pieces.
+   */
+  scrubCredentialEnv?: boolean
 }
 
 /**
@@ -1050,6 +1057,7 @@ export async function exec(
       hasStartupFiles: Boolean(
         splitMetadata?.hasLoginFlag || process.env.BASH_ENV,
       ),
+      scrubCredentialEnv: options?.scrubCredentialEnv,
     })
     if (plan.kind === 'refused') {
       return createFailedCommand(plan.message)
@@ -1370,12 +1378,21 @@ export async function exec(
             if (!isSafeShellCwdReadBack(newCwd, cwd)) {
               // already logged inside helper
             } else if (newCwd.normalize('NFC') !== cwd) {
-              // cwd is NFC-normalized (setCwdState); newCwd from `pwd -P` may be
-              // NFD on macOS APFS. Normalize before comparing so Unicode paths
-              // don't false-positive as "changed" on every command.
-              setCwd(newCwd, cwd)
-              invalidateSessionEnvCache()
-              void onCwdChangedForHooks(cwd, newCwd)
+              // Official 2.1.337 (#219 `$3i` in `chunk-872997pb.js@6002671`):
+              // on Windows, skip spurious cwd changes when drive-letter casing
+              // or junctions refer to the exact same directory inode.
+              const sameWindowsInode =
+                getPlatform() === 'windows' &&
+                isWindowsBashCommandSplitDefaultOn() &&
+                (await areSameInodeDirectories(newCwd, cwd))
+              if (!sameWindowsInode) {
+                // cwd is NFC-normalized (setCwdState); newCwd from `pwd -P` may be
+                // NFD on macOS APFS. Normalize before comparing so Unicode paths
+                // don't false-positive as "changed" on every command.
+                setCwd(newCwd, cwd)
+                invalidateSessionEnvCache()
+                void onCwdChangedForHooks(cwd, newCwd)
+              }
             }
           } catch {
             logEvent('tengu_shell_set_cwd', { success: false })

@@ -13,6 +13,7 @@ import {
   registerSessionActivityCallback,
   unregisterSessionActivityCallback,
 } from '../../utils/sessionActivity.js'
+import { setModToolActivityHeartbeat } from '../../utils/plugins/functionHooks/runtimeWave337.js'
 import {
   getSessionIngressAuthHeaders,
   getSessionIngressAuthToken,
@@ -1323,9 +1324,17 @@ export class CCRClient {
     // sessionActivity's refcount-gated timer fires while an API call or tool
     // is in-flight; without a write the container lease can expire mid-wait.
     // v1 wires this in WebSocketTransport per-connection.
-    registerSessionActivityCallback(() => {
-      void this.writeEvent({ type: 'keep_alive' })
-    })
+    if (!this.closed) {
+      registerSessionActivityCallback(() => {
+        void this.writeEvent({ type: 'keep_alive' })
+      })
+      // Official 2.1.336 (#182, `chunk-dz0fhvte.js@78541`): send keep_alive
+      // events when long-running mod tools report activity so headless cloud
+      // sessions do not stall or lose their container lease.
+      setModToolActivityHeartbeat(() => {
+        void this.writeEvent({ type: 'keep_alive' })
+      })
+    }
 
     logForDebugging(`CCRClient: initialized, epoch=${this.workerEpoch}`)
     logForDiagnosticsNoPII('info', 'cli_worker_lifecycle_initialized', {
@@ -2266,6 +2275,7 @@ export class CCRClient {
     this.closed = true
     this.stopHeartbeat()
     unregisterSessionActivityCallback()
+    setModToolActivityHeartbeat(undefined)
     this.streamTextAccumulator.byMessage.clear()
     this.streamTextAccumulator.scopeToMessage.clear()
     this.workerState.close()

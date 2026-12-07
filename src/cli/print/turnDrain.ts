@@ -407,8 +407,14 @@ export async function runDrainCommandQueue(
       drainState.command = undefined
       continue
     }
-    // Official 2.1.336 (#152): consume pre-turn spared prompt marker if present.
-    streamCtx.preTurnInterruptSpares.consumeSpared(drainState.command.uuid)
+    // Official 2.1.336 (#152): check whether a pre-turn interrupt spared this
+    // prompt (an interrupt arrived ahead of its turn) so the stale pre-turn
+    // interrupt does not cancel or kill the spared message when its turn begins.
+    const sparedFromPreTurnInterrupt =
+      streamCtx.preTurnInterruptSpares.consumeSpared(drainState.command.uuid)
+    if (sparedFromPreTurnInterrupt) {
+      drainState.lastDispatchAborted = false
+    }
 
     // Official 2.1.328 #1645/#1646 (`chunk@323105654.js @91050, @129655`):
     // if this dequeued command is an API-errored rescue re-run and a newer
@@ -528,11 +534,19 @@ export async function runDrainCommandQueue(
       continue
     }
     // densable Kc.take consumeCancelPending before $c merge.
+    // Official 2.1.336 (#152): never cancel a prompt that was spared by a
+    // pre-turn interrupt arriving ahead of its turn.
     {
-      const cancelled = batch.filter(
-        member =>
-          member.uuid !== undefined && consumeCancelPending(member.uuid),
-      )
+      const cancelled = batch.filter(member => {
+        const spared =
+          member.uuid !== undefined &&
+          ((sparedFromPreTurnInterrupt &&
+            member.uuid === drainState.command?.uuid) ||
+            streamCtx.preTurnInterruptSpares.consumeSpared(member.uuid))
+        const cancelPending =
+          member.uuid !== undefined && consumeCancelPending(member.uuid)
+        return cancelPending && !spared
+      })
       if (cancelled.length > 0) {
         logForDebugging('cancelled by the host')
         for (const member of cancelled) {
@@ -649,8 +663,6 @@ export async function runDrainCommandQueue(
     for (const client of allMcpClients) {
       reregisterChannelHandlerAfterReconnect(client)
     }
-
-    const allTools = streamCtx.buildAllTools(appState)
 
     // Task notifications arrive when background agents complete.
     // Emit an SDK system event for SDK consumers, then fall through
@@ -824,6 +836,7 @@ export async function runDrainCommandQueue(
     // Official 2.1.336 (#195): wait briefly for a named MCP server if the
     // headless user prompt starts with `/mcp__<server>__<prompt>` and that
     // server is still `pending`, so it dispatches as a command instead of plain text.
+    let waitedForPendingMcp = false
     if (drainState.command.mode === 'prompt') {
       const promptTextForMcp =
         typeof input === 'string'
@@ -834,11 +847,16 @@ export async function runDrainCommandQueue(
                 | undefined
             )?.text
       if (promptTextForMcp && promptTextForMcp.trim().startsWith('/mcp__')) {
-        await waitForPendingMcpServer({
+        const waitOutcome = await waitForPendingMcpServer({
           promptText: promptTextForMcp,
-          getClients: () => streamCtx.getAppState().mcp.clients,
+          getClients: () => [
+            ...streamCtx.getAppState().mcp.clients,
+            ...streamCtx.sdkClients,
+            ...streamCtx.dynamicMcpState.clients,
+          ],
           timeoutMs: drainState.configuredMcpStartupWaitMs ?? 10_000,
         })
+        waitedForPendingMcp = waitOutcome.waited
       }
     }
 
@@ -966,6 +984,24 @@ export async function runDrainCommandQueue(
           runWithWorkload(
             cmd.workload ?? streamCtx.options.workload,
             async () => {
+              // Official 2.1.336 (#195): re-read fresh AppState / MCP clients /
+              // MCP commands / tools AFTER `waitForPendingMcpServer` (and
+              // first-turn joins) settled so `/mcp__server__prompt` executes as
+              // a newly-registered MCP prompt command instead of plain text.
+              const freshAppState = streamCtx.getAppState()
+              const freshMcpClients = [
+                ...freshAppState.mcp.clients,
+                ...streamCtx.sdkClients,
+                ...streamCtx.dynamicMcpState.clients,
+              ]
+              if (waitedForPendingMcp) {
+                streamCtx.attachHeadlessRemoteReconnect(freshMcpClients)
+                streamCtx.registerElicitationHandlers(freshMcpClients)
+                for (const client of freshMcpClients) {
+                  reregisterChannelHandlerAfterReconnect(client)
+                }
+              }
+              const freshTools = streamCtx.buildAllTools(freshAppState)
               // Refresh dynamic per-turn session parameters on the persistent
               // QueryEngine before routing the turn through its HostEngine
               // control plane (sticky model/mode/thinking/flagSettings/seeds
@@ -973,11 +1009,11 @@ export async function runDrainCommandQueue(
               streamCtx.queryEngine.updateConfig({
                 cwd: getCwd(),
                 commands: uniqBy(
-                  [...streamCtx.currentCommands, ...appState.mcp.commands],
+                  [...streamCtx.currentCommands, ...freshAppState.mcp.commands],
                   'name',
                 ),
-                tools: allTools,
-                mcpClients: allMcpClients,
+                tools: freshTools,
+                mcpClients: freshMcpClients,
                 agents: streamCtx.currentAgents,
                 verbose: streamCtx.options.verbose,
                 maxTurns: streamCtx.options.maxTurns,
@@ -1120,9 +1156,12 @@ export async function runDrainCommandQueue(
                   // Flush pending SDK events so they appear before result on the stream.
                   streamCtx.drainPrintSdkEvents(true)
 
-                  // Hold-back: don't emit result while background agents are running
+                  // Hold-back: don't emit result while background agents are running,
+                  // unless Stop reached this turn (#176) — in which case emit
+                  // immediately so Stop never stalls waiting on background agents.
                   const currentState = streamCtx.getAppState()
                   if (
+                    !streamCtx.sendNowDrainLatch.stopReachedTurn &&
                     getRunningTasks(currentState).some(
                       t =>
                         (t.type === 'local_agent' ||
@@ -1137,6 +1176,9 @@ export async function runDrainCommandQueue(
                     streamCtx.output.enqueue(
                       wireResult as unknown as StdoutMessage,
                     )
+                    // Official 2.1.336 (#176): clear resultOwed once emitted so
+                    // post-turn / abort drain never double-emits.
+                    streamCtx.sendNowDrainLatch.markResultEmitted()
                     // Official 2.1.335 (#18): release SIGTERM result wait once result is written.
                     streamCtx.interruptedResultWait.noteResultWritten()
                   }
@@ -1200,6 +1242,52 @@ export async function runDrainCommandQueue(
       const abortedAtResult =
         drainState.lastDispatchAborted ||
         streamCtx.abortController?.signal.aborted === true
+      // Official 2.1.336 (#176): if Stop reached the turn while a result is
+      // owed (either parked in heldBackResult or ask() exited on abort before
+      // yielding a result frame), flush/emit one clean result without stalling
+      // or double-emitting.
+      if (
+        streamCtx.heldBackResult !== null &&
+        streamCtx.sendNowDrainLatch.shouldFlushHeldBackResultOnStop()
+      ) {
+        const flushedResult = streamCtx.heldBackResult
+        streamCtx.heldBackResult = null
+        streamCtx.output.enqueue(flushedResult)
+        streamCtx.sendNowDrainLatch.markResultEmitted()
+        streamCtx.interruptedResultWait.noteResultWritten()
+      } else if (
+        streamCtx.sendNowDrainLatch.shouldEmitInterruptedResultOnExit(
+          abortedAtResult,
+        ) &&
+        streamCtx.heldBackResult === null
+      ) {
+        lastResultIsError = true
+        lastResultTerminalReason =
+          lastResultTerminalReason ?? 'aborted_streaming'
+        streamCtx.output.enqueue({
+          type: 'result',
+          subtype: 'error_during_execution',
+          is_error: true,
+          duration_ms: 0,
+          duration_api_ms: 0,
+          num_turns: lastResultNumTurns,
+          terminal_reason: lastResultTerminalReason,
+          session_id: getSessionId(),
+          total_cost_usd: 0,
+          usage: {
+            input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+            output_tokens: 0,
+          },
+          modelUsage: {},
+          permission_denials: [],
+          errors: [],
+          uuid: randomUUID(),
+        } as unknown as StdoutMessage)
+        streamCtx.sendNowDrainLatch.markResultEmitted()
+        streamCtx.interruptedResultWait.noteResultWritten()
+      }
       drainState.taskNotificationCoalesce.noteTurnEnded({
         aborted: abortedAtResult,
         command: cmd,
@@ -1215,6 +1303,19 @@ export async function runDrainCommandQueue(
       drainState.startGate.clearAhead()
     } catch (error) {
       lifecycleState.inTurn = false
+      // Official 2.1.336 (#176): if a Stop/abort threw before a result was
+      // emitted while resultOwed is still true, flush heldBackResult cleanly
+      // so the caller is never left stalled without a result.
+      if (
+        streamCtx.heldBackResult !== null &&
+        streamCtx.sendNowDrainLatch.shouldFlushHeldBackResultOnStop()
+      ) {
+        const flushedResult = streamCtx.heldBackResult
+        streamCtx.heldBackResult = null
+        streamCtx.output.enqueue(flushedResult)
+        streamCtx.sendNowDrainLatch.markResultEmitted()
+        streamCtx.interruptedResultWait.noteResultWritten()
+      }
       stopAllHookHeartbeatsForSession()
       streamCtx.rapidFollowupPreempt.noteTurnEnd()
       settleTaken({ turnEnded: true })

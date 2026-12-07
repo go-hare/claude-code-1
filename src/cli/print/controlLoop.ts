@@ -82,6 +82,7 @@ import type { Message } from 'src/types/message.js'
 import { logForDebugging } from 'src/utils/debug.js'
 import { errorMessage } from '../../utils/errors.js'
 import { stopTask } from '../../tasks/stopTask.js'
+import { killAllActiveShellProcessTreesAsync } from '../../utils/ShellCommand.js'
 import { notifySweptBackgroundAgents } from '../../utils/task/framework.js'
 import {
   handleInitializeRequest,
@@ -306,10 +307,13 @@ export function startControlInputLoop(
                 worker_epoch?: unknown
               },
             )
+            const wasSendNowCut = sendNowDrainLatch.sendNowCutTurn
+            const propagatedStopAfterSendNow =
+              sendNowDrainLatch.shouldPropagateStopAfterSendNow()
             const hadActiveTurn = Boolean(
               (streamCtx.abortController &&
                 !streamCtx.abortController.signal.aborted) ||
-                sendNowDrainLatch.shouldPropagateStopAfterSendNow(),
+                propagatedStopAfterSendNow,
             )
             // Official 2.1.335 (#9): dispatch `session.stop` hook non-blocking on
             // client-initiated interrupt (matching terminal Esc in useReplCancelAndQueue).
@@ -326,6 +330,10 @@ export function startControlInputLoop(
             }
             let interruptReceipt: HeadlessInterruptReceipt
             if (streamCtx.abortController) {
+              const alreadyAbortedAfterSendNow =
+                streamCtx.abortController.signal.aborted &&
+                wasSendNowCut &&
+                propagatedStopAfterSendNow
               streamCtx.sessionStoppedAfterRestart = true
               markSessionStoppedForPluginInput()
               // Invoke buildHeadlessInterruptReceipt() -> requeueTaken() synchronously
@@ -348,6 +356,30 @@ export function startControlInputLoop(
                 streamCtx.abortController.abort(
                   remoteCancelAbortReason(interruptSource),
                 )
+              }
+              // Official 2.1.336 (#202): when Send Now already aborted the turn's
+              // AbortController, calling `.abort()` above is a JS no-op — explicitly
+              // propagate kill to active foreground shell process trees & tasks and
+              // clear the Send Now cut latch once propagated.
+              if (alreadyAbortedAfterSendNow) {
+                sendNowDrainLatch.clearSendNowCut()
+                backgroundForegroundToolCalls(queryForegroundSession)
+                const activeShellTasks = Object.values(
+                  streamCtx.getAppState().tasks ?? {},
+                ).filter(
+                  t =>
+                    t.status === 'running' &&
+                    (t.type === 'local_bash' ||
+                      ('isBackgrounded' in t && !t.isBackgrounded)),
+                )
+                for (const shellTask of activeShellTasks) {
+                  void stopTask(shellTask.id, {
+                    getAppState: streamCtx.getAppState,
+                    setAppState: streamCtx.setAppState,
+                    source: 'user',
+                  }).catch(() => undefined)
+                }
+                void killAllActiveShellProcessTreesAsync(1500).catch(() => {})
               }
               void streamCtx.hostEngine.interrupt(
                 'remote-cancel',
@@ -419,43 +451,65 @@ export function startControlInputLoop(
                 })
               }
               // #1634 & 2.1.336 (#152): note pre-turn interrupt ahead of queued
-              // user message and record durable pre-reply / parked-permission stop.
+              // user message. When `!cancelQueued` and a queued user prompt is
+              // waiting ahead of its turn (no active turn yet), spare that prompt
+              // (`turn: 'spared'`) so the pre-turn interrupt does not cancel it.
               const pendingAction =
                 streamCtx.structuredIO.getFirstPendingActionDetails()
               const queuedAhead = getCommandQueue().find(
                 c => c.mode === 'prompt' && !c.isMeta,
               )
-              if (!cancelQueued) {
+              const sparesQueuedPrompt =
+                !cancelQueued &&
+                !pendingAction &&
+                queuedAhead?.uuid !== undefined
+              if (sparesQueuedPrompt) {
                 streamCtx.preTurnInterruptSpares.noteInterruptAheadOfTurn(
-                  queuedAhead?.uuid,
+                  queuedAhead.uuid,
+                )
+                interruptReceipt = buildHeadlessInterruptReceipt({
+                  cancelQueued: false,
+                  turnOutcome: 'spared',
+                  onCommandLifecycle: (uuid, state) => {
+                    notifyCommandLifecycle(uuid, state)
+                  },
+                  onPollEventsDiscarded: (commands, reason) => {
+                    settlePollEventsDiscardedUndelivered(commands, reason)
+                  },
+                })
+              } else {
+                if (!cancelQueued) {
+                  streamCtx.preTurnInterruptSpares.noteInterruptAheadOfTurn(
+                    queuedAhead?.uuid,
+                  )
+                }
+                void streamCtx.stopRetirementTracker.recordStopRow(
+                  pendingAction
+                    ? 'parked_permission_stopped'
+                    : 'pre_reply_cancelled',
+                  {
+                    requestId: msg.request_id,
+                    toolUseId: pendingAction?.tool_use_id,
+                    userMessageUuid: queuedAhead?.uuid,
+                  },
+                  row => persistDurableStopRow(row, streamCtx.mutableMessages),
+                )
+                streamCtx.printPrewait?.interruptBeforeArm(getCommandQueue())
+                interruptReceipt = buildHeadlessInterruptReceipt({
+                  cancelQueued,
+                  turnOutcome: 'idle',
+                  onCommandLifecycle: (uuid, state) => {
+                    notifyCommandLifecycle(uuid, state)
+                  },
+                  onPollEventsDiscarded: (commands, reason) => {
+                    settlePollEventsDiscardedUndelivered(commands, reason)
+                  },
+                })
+                void streamCtx.hostEngine.interrupt(
+                  'remote-cancel',
+                  interruptSource,
                 )
               }
-              void streamCtx.stopRetirementTracker.recordStopRow(
-                pendingAction
-                  ? 'parked_permission_stopped'
-                  : 'pre_reply_cancelled',
-                {
-                  requestId: msg.request_id,
-                  toolUseId: pendingAction?.tool_use_id,
-                  userMessageUuid: queuedAhead?.uuid,
-                },
-                row => persistDurableStopRow(row, streamCtx.mutableMessages),
-              )
-              streamCtx.printPrewait?.interruptBeforeArm(getCommandQueue())
-              interruptReceipt = buildHeadlessInterruptReceipt({
-                cancelQueued,
-                turnOutcome: 'idle',
-                onCommandLifecycle: (uuid, state) => {
-                  notifyCommandLifecycle(uuid, state)
-                },
-                onPollEventsDiscarded: (commands, reason) => {
-                  settlePollEventsDiscardedUndelivered(commands, reason)
-                },
-              })
-              void streamCtx.hostEngine.interrupt(
-                'remote-cancel',
-                interruptSource,
-              )
             }
             // Official 2.1.328 (`chunk@323105654.js:827500`): respect
             // `spare_background_tasks: true` — only sweep running background

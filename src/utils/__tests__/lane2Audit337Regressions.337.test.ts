@@ -37,6 +37,7 @@ import {
   resetProjectForTesting,
   setSessionFileForTesting,
 } from '../sessionStorage/project.js'
+import { runWithNewHostSession } from '../sessionHost.js'
 import { createAbortErrorReason } from '../abortController.js'
 import { currentLimits } from '../../services/claudeAiLimits.js'
 
@@ -310,53 +311,68 @@ describe('Lane 2 Deep-Audit 2.1.337 Regressions', () => {
     const dir = await mkdtemp(join(tmpdir(), 'lane2-fork-320-'))
     tempDirs.push(dir)
     const prevEnable = process.env.TEST_ENABLE_SESSION_PERSISTENCE
+    const prevSkipHistory = process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY
     process.env.TEST_ENABLE_SESSION_PERSISTENCE = '1'
-    resetProjectForTesting()
-    const storage = getProject()
-    const sessionFilePath = join(dir, 'session-B.jsonl')
-    setSessionFileForTesting(sessionFilePath)
+    delete process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY
     try {
-      const msgFromA = {
-        type: 'assistant' as const,
-        uuid: '11111111-1111-4111-8111-111111111111',
-        sessionId: 'session-A',
-        timestamp: new Date().toISOString(),
-        message: {
-          role: 'assistant' as const,
-          content: [
-            {
-              type: 'tool_use' as const,
-              id: 'tu-cron-1',
-              name: 'CronCreate',
-              input: { cron: '*/5 * * * *', prompt: 'check status' },
-            },
-          ],
-        },
-      }
-      await storage.insertMessageChain([msgFromA as never], false)
-      await storage.flush()
-      const raw = await Bun.file(sessionFilePath).text()
-      const lines = raw
-        .trim()
-        .split('\n')
-        .map(line => JSON.parse(line) as Record<string, unknown>)
-      const persisted = lines.find(l => l.type === 'assistant')
-      expect(persisted).toBeDefined()
-      expect(persisted?.forkedFrom).toEqual({ sessionId: 'session-A' })
+      await runWithNewHostSession(
+        { isInteractive: false, diskless: false },
+        async () => {
+          resetProjectForTesting()
+          const storage = getProject()
+          const sessionFilePath = join(dir, 'session-B.jsonl')
+          setSessionFileForTesting(sessionFilePath)
+          try {
+            const msgFromA = {
+              type: 'assistant' as const,
+              uuid: '11111111-1111-4111-8111-111111111111',
+              sessionId: 'session-A',
+              timestamp: new Date().toISOString(),
+              message: {
+                role: 'assistant' as const,
+                content: [
+                  {
+                    type: 'tool_use' as const,
+                    id: 'tu-cron-1',
+                    name: 'CronCreate',
+                    input: { cron: '*/5 * * * *', prompt: 'check status' },
+                  },
+                ],
+              },
+            }
+            await storage.insertMessageChain([msgFromA as never], false)
+            await storage.flush()
+            const raw = await Bun.file(sessionFilePath).text()
+            const lines = raw
+              .trim()
+              .split('\n')
+              .map(line => JSON.parse(line) as Record<string, unknown>)
+            const persisted = lines.find(l => l.type === 'assistant')
+            expect(persisted).toBeDefined()
+            expect(persisted?.forkedFrom).toEqual({ sessionId: 'session-A' })
 
-      // Subsequent `--resume <B>` scans the persisted entries under session B
-      const scan = scanSessionCronsFromMessages([persisted as never], {
-        currentSessionId: persisted?.sessionId as string,
-      })
-      expect(scan.calls).toHaveLength(1)
-      expect(scan.calls[0]?.copiedFrom).toEqual(['session-A'])
+            // Subsequent `--resume <B>` scans the persisted entries under session B
+            const scan = scanSessionCronsFromMessages([persisted as never], {
+              currentSessionId: persisted?.sessionId as string,
+            })
+            expect(scan.calls).toHaveLength(1)
+            expect(scan.calls[0]?.copiedFrom).toEqual(['session-A'])
+          } finally {
+            resetProjectForTesting()
+          }
+        },
+      )
     } finally {
       if (prevEnable === undefined) {
         delete process.env.TEST_ENABLE_SESSION_PERSISTENCE
       } else {
         process.env.TEST_ENABLE_SESSION_PERSISTENCE = prevEnable
       }
-      resetProjectForTesting()
+      if (prevSkipHistory === undefined) {
+        delete process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY
+      } else {
+        process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY = prevSkipHistory
+      }
     }
   })
 

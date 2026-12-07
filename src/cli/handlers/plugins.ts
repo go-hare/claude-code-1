@@ -507,6 +507,26 @@ export function buildBuiltinPluginListEntries(params: {
     })
 }
 
+/**
+ * #199 (2.1.336, gold chunk-3w20byn1.js): Format human-readable `claude plugin list`
+ * status so plugins that loaded with partial component errors display `partly loaded`
+ * instead of unconditionally printing `failed to load`.
+ */
+export function formatCliPluginListStatus(opts: {
+  loadStatus: 'loaded' | 'partly-loaded' | 'load-failed'
+  isEnabled: boolean
+}): string {
+  if (opts.loadStatus === 'partly-loaded') {
+    return formatCliWarning('partly loaded')
+  }
+  if (opts.loadStatus === 'load-failed') {
+    return formatCliError('failed to load')
+  }
+  return opts.isEnabled
+    ? formatCliSuccess('enabled')
+    : formatCliInactive('disabled')
+}
+
 // plugin list (lines 5217–5416)
 export async function pluginListHandler(options: {
   json?: boolean
@@ -548,6 +568,7 @@ export async function pluginListHandler(options: {
     warnings: loadWarnings = [],
   } = await loadAllPlugins()
   const allLoadedPlugins = [...loadedEnabled, ...loadedDisabled]
+  const loadedEnabledIds = new Set(loadedEnabled.map(p => p.source))
   const inlinePlugins = allLoadedPlugins.filter(p =>
     p.source.endsWith('@inline'),
   )
@@ -598,7 +619,6 @@ export async function pluginListHandler(options: {
         }
       | BuiltinPluginListEntry
     > = []
-    const loadedEnabledIds = new Set(loadedEnabled.map(p => p.source))
 
     const { getClaudeConfigHomeDir } = await import('../../utils/envUtils.js')
     for (const pluginId of pluginIds.sort()) {
@@ -649,7 +669,10 @@ export async function pluginListHandler(options: {
           }
         }
 
-        const requiredByOrg = isPluginRequiredByOrganization(pluginId)
+        const requiredByOrg = isPluginRequiredByOrganization(
+          pluginId,
+          loadedPlugin?.installationPreference,
+        )
         const loadStatus = classifyPluginLoadStatus(
           pluginId,
           loadedEnabledIds,
@@ -689,6 +712,15 @@ export async function pluginListHandler(options: {
           e => e.source === p.source || ('plugin' in e && e.plugin === p.name),
         )
         .map(getPluginErrorMessage)
+      const requiredByOrg = isPluginRequiredByOrganization(
+        p.source,
+        p.installationPreference,
+      )
+      const loadStatus = classifyPluginLoadStatus(
+        p.source,
+        loadedEnabledIds,
+        inlineLoadErrors,
+      )
       plugins.push({
         id: p.source,
         version: p.manifest.version ?? 'unknown',
@@ -697,6 +729,8 @@ export async function pluginListHandler(options: {
         installPath: p.path,
         mcpServers:
           servers && Object.keys(servers).length > 0 ? servers : undefined,
+        ...(requiredByOrg ? { requiredByOrganization: true } : {}),
+        ...(loadStatus !== 'loaded' ? { loadStatus } : {}),
         errors: pErrors.length > 0 ? pErrors : undefined,
       })
     }
@@ -724,6 +758,15 @@ export async function pluginListHandler(options: {
           e => e.source === p.source || ('plugin' in e && e.plugin === p.name),
         )
         .map(getPluginErrorMessage)
+      const requiredByOrg = isPluginRequiredByOrganization(
+        p.source,
+        p.installationPreference,
+      )
+      const loadStatus = classifyPluginLoadStatus(
+        p.source,
+        loadedEnabledIds,
+        syncedLoadErrors,
+      )
       plugins.push({
         id: p.source,
         version: p.manifest.version ?? 'unknown',
@@ -732,6 +775,8 @@ export async function pluginListHandler(options: {
         installPath: p.path,
         mcpServers:
           servers && Object.keys(servers).length > 0 ? servers : undefined,
+        ...(requiredByOrg ? { requiredByOrganization: true } : {}),
+        ...(loadStatus !== 'loaded' ? { loadStatus } : {}),
         errors: pErrors.length > 0 ? pErrors : undefined,
       })
     }
@@ -835,13 +880,16 @@ export async function pluginListHandler(options: {
     )
 
     for (const installation of installations) {
-      const isEnabled = enabledPlugins.has(pluginId)
-      const status =
-        pluginErrors.length > 0
-          ? formatCliError('failed to load')
-          : isEnabled
-            ? formatCliSuccess('enabled')
-            : formatCliInactive('disabled')
+      const isEnabled = resolvePluginEnabled(
+        pluginId,
+        enabledPlugins.has(pluginId),
+      )
+      const loadStatus = classifyPluginLoadStatus(
+        pluginId,
+        loadedEnabledIds,
+        pluginErrors,
+      )
+      const status = formatCliPluginListStatus({ loadStatus, isEnabled })
       const scope = installation.scope
 
       printCli(`  ${figures.pointer} ${pluginId}`)
@@ -992,11 +1040,15 @@ export async function pluginListHandler(options: {
   if (builtinEntries.length > 0) {
     printCli('Built-in plugins:\n')
     for (const entry of builtinEntries) {
-      const status = entry.errors
-        ? formatCliError('failed to load')
-        : entry.enabled
-          ? formatCliSuccess('enabled')
-          : formatCliInactive('disabled')
+      const loadStatus = entry.errors
+        ? entry.enabled
+          ? 'partly-loaded'
+          : 'load-failed'
+        : 'loaded'
+      const status = formatCliPluginListStatus({
+        loadStatus,
+        isEnabled: entry.enabled,
+      })
       printCli(`  ${figures.pointer} ${entry.id}`)
       printCli(
         `    Status: ${status}${entry.scope === 'managed' ? ' · required by your org' : ''}`,

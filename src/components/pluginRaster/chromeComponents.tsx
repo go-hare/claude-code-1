@@ -37,6 +37,7 @@ export function PluginDimButton({
       onClick={event => {
         event.stopImmediatePropagation();
         if (event.isWindowActivation) return;
+        if (event.trailsPointerPress) return;
         onAction();
       }}
       onMouseEnter={() => setHover(true)}
@@ -124,7 +125,6 @@ export function PluginPaneTitleTab({
       overflow="hidden"
       onClick={event => {
         event.stopImmediatePropagation();
-        if (event.isWindowActivation) return;
         onPick(pane.id);
       }}
       onMouseEnter={() => setHover(true)}
@@ -192,6 +192,7 @@ export function PluginPaneCloseMark({
       onClick={event => {
         event.stopImmediatePropagation();
         if (event.isWindowActivation) return;
+        if (event.trailsPointerPress) return;
         onClose();
       }}
       onMouseEnter={() => setHover(true)}
@@ -363,6 +364,7 @@ export function PluginPaneKeyResize({
   const paneActive = focusedActive && !fieldHeld;
   const fieldActive = focusedActive && fieldHeld;
   const pixelActive = paneActive && pixelScroll;
+  const fieldPixelActive = fieldActive && pixelScroll;
   useRegisterKeybindingContext('Pane', paneActive);
   useRegisterKeybindingContext('PaneField', fieldActive);
   const grow = (): void => {
@@ -384,6 +386,14 @@ export function PluginPaneKeyResize({
   useKeybinding('pane:pageDown', () => scrollPluginPane('pageDown'), {
     context: 'Pane',
     isActive: pixelActive,
+  });
+  useKeybinding('pane:pageUp', () => scrollPluginPane('pageUp'), {
+    context: 'PaneField',
+    isActive: fieldPixelActive,
+  });
+  useKeybinding('pane:pageDown', () => scrollPluginPane('pageDown'), {
+    context: 'PaneField',
+    isActive: fieldPixelActive,
   });
   useKeybinding('pane:top', () => scrollPluginPane('top'), { context: 'Pane', isActive: pixelActive });
   useKeybinding('pane:bottom', () => scrollPluginPane('bottom'), {

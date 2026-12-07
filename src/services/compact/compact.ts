@@ -13,6 +13,7 @@ import {
   getInvokedSkillsForAgent,
   markPostCompaction,
 } from 'src/bootstrap/state.js'
+import { prefetchGitStatusForCompaction } from '../../context.js'
 import type { QuerySource } from '../../constants/querySource.js'
 import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type { Tool, ToolUseContext } from '../../Tool.js'
@@ -1395,6 +1396,14 @@ export async function compactConversation(
 
     if (messages.length === 0) {
       throw new Error(ERROR_MESSAGE_NOT_ENOUGH_MESSAGES)
+    }
+
+    // Official 2.1.337 (#314 `sHn` at compaction start): start prefetching git
+    // status at the beginning of main-thread compaction (before the LLM
+    // summarization call) so it completes in parallel and resets slow-folder
+    // backoff instead of blocking the first post-compact turn.
+    if (!context.agentId) {
+      prefetchGitStatusForCompaction()
     }
 
     const preCompactTokenCount = tokenCountWithEstimation(messages)

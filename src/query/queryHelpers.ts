@@ -823,17 +823,91 @@ export function collectRefusedMessageIds(
 }
 
 /**
- * Official 2.1.337 #376: Filter/neutralize earlier refused exchanges from the
- * outbound API message list when matching a collected `refusedMessageId`.
+ * Official 2.1.337 #376 (`zZn` in `chunk-8pfzpdj9.js@2344`):
+ * Filter/neutralize earlier refused exchanges from the outbound API message
+ * list when matching a collected `refusedMessageId`:
+ * - Collects all `tool_use` IDs from every stripped refused `assistant` message
+ * - Strips refused `assistant` messages and `user` messages tagged with matching `refusedMessageId`
+ * - Strips orphaned `tool_result` blocks matching those `tool_use` IDs from subsequent `user` messages
+ * - Drops any `user` message whose content array becomes empty after stripping
  * Returns the original array reference when no message needs filtering.
  */
 export function filterRefusedMessagesForApi(
   messages: readonly Message[],
 ): Message[] {
-  const refusedIds = collectRefusedMessageIds(messages)
+  const refusedIds = new Set<string>()
+  const strippedToolUseIds = new Set<string>()
+
+  for (const msg of messages) {
+    if (msg.type === 'assistant') {
+      const stopReason = (msg.message as { stop_reason?: unknown } | undefined)
+        ?.stop_reason
+      const messageId = (msg.message as { id?: unknown } | undefined)?.id
+      const tagged = (msg as { refusedMessageId?: unknown }).refusedMessageId
+      if (stopReason === 'refusal') {
+        const content = msg.message?.content
+        let hasNonThinking = !Array.isArray(content) || content.length === 0
+        if (Array.isArray(content)) {
+          for (const block of content) {
+            if (
+              block &&
+              typeof block === 'object' &&
+              'type' in block &&
+              block.type !== 'thinking' &&
+              block.type !== 'redacted_thinking'
+            ) {
+              hasNonThinking = true
+            }
+            if (
+              block &&
+              typeof block === 'object' &&
+              'type' in block &&
+              block.type === 'tool_use' &&
+              'id' in block &&
+              typeof block.id === 'string'
+            ) {
+              strippedToolUseIds.add(block.id)
+            }
+          }
+        }
+        if (hasNonThinking) {
+          if (typeof messageId === 'string') refusedIds.add(messageId)
+          if (typeof tagged === 'string') refusedIds.add(tagged)
+        }
+      }
+    }
+  }
+
   if (refusedIds.size === 0) {
     return messages as Message[]
   }
+
+  // Second pass: collect tool_use IDs from any other assistant message sharing a refused ID
+  for (const msg of messages) {
+    if (msg.type !== 'assistant') continue
+    const msgId = (msg.message as { id?: unknown } | undefined)?.id
+    const tagged = (msg as { refusedMessageId?: unknown }).refusedMessageId
+    const isRefusalMsg =
+      (typeof msgId === 'string' && refusedIds.has(msgId)) ||
+      (typeof tagged === 'string' && refusedIds.has(tagged))
+    if (!isRefusalMsg) continue
+    const content = msg.message?.content
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (
+          block &&
+          typeof block === 'object' &&
+          'type' in block &&
+          block.type === 'tool_use' &&
+          'id' in block &&
+          typeof block.id === 'string'
+        ) {
+          strippedToolUseIds.add(block.id)
+        }
+      }
+    }
+  }
+
   const filtered: Message[] = []
   let changed = false
   for (const msg of messages) {
@@ -847,10 +921,43 @@ export function filterRefusedMessagesForApi(
         changed = true
         continue
       }
-    } else if (msg.type === 'user') {
-      const tagged = (msg as { refusedMessageId?: unknown }).refusedMessageId
-      if (typeof tagged === 'string' && refusedIds.has(tagged)) {
+      filtered.push(msg)
+      continue
+    }
+    if (msg.type !== 'user') {
+      filtered.push(msg)
+      continue
+    }
+    const tagged = (msg as { refusedMessageId?: unknown }).refusedMessageId
+    if (typeof tagged === 'string' && refusedIds.has(tagged)) {
+      changed = true
+      continue
+    }
+    const content = msg.message?.content
+    if (strippedToolUseIds.size > 0 && Array.isArray(content)) {
+      const remaining = content.filter(
+        block =>
+          !(
+            block &&
+            typeof block === 'object' &&
+            'type' in block &&
+            block.type === 'tool_result' &&
+            'tool_use_id' in block &&
+            typeof block.tool_use_id === 'string' &&
+            strippedToolUseIds.has(block.tool_use_id)
+          ),
+      )
+      if (remaining.length !== content.length) {
         changed = true
+        if (remaining.length > 0) {
+          filtered.push({
+            ...msg,
+            message: {
+              ...msg.message,
+              content: remaining,
+            },
+          })
+        }
         continue
       }
     }

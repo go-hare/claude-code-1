@@ -56,7 +56,7 @@ import { PermissionsSchema } from './settings/types.js';
 import { HOOK_EVENTS } from '../entrypoints/agentSdkTypes.js';
 import { getUdsStartFailureReason } from './udsMessaging.js';
 import type { Command } from '../commands.js';
-import { getIsRemoteMode } from '../bootstrap/state.js';
+import { getIsNonInteractiveSession, getIsRemoteMode } from '../bootstrap/state.js';
 import { getAuthTokenSource, getAnthropicApiKeyWithSource } from './auth.js';
 
 const FEATURE_DOCS_BASE_URL = 'https://code.claude.com/docs/en';
@@ -510,6 +510,10 @@ export function buildSettingSourcesProperties(): Property[] {
 
   const partlyApplied = getPartlyAppliedManagedSources();
   const skippedSources = getSkippedManagedSources().filter(src => !partlyApplied.includes(src));
+  const isInteractiveStatus = !getIsNonInteractiveSession();
+  const policySettings = getSettingsForSource('policySettings');
+  const hasIgnoredAllowedAdminConsoleOrgUUIDs =
+    policySettings?.allowedAdminConsoleOrgUUIDs !== undefined && policySettings?.forceLoginOrgUUID !== undefined;
 
   return [
     {
@@ -520,7 +524,7 @@ export function buildSettingSourcesProperties(): Property[] {
       ? [
           {
             label: 'Partly applied sources',
-            value: `${partlyApplied.join(', ')}: hooks, plugins, permission rules, and the default permission mode set there apply. Your organization's admin console settings also apply. A status line or list of allowed MCP servers set there applies only if the admin console doesn't set one. If the admin console sets a list of allowed MCP servers, allow rules for MCP tools set there don't apply. Additional directories and some other settings set there don't apply.`,
+            value: `${partlyApplied.join(', ')}: ${isInteractiveStatus ? 'hooks, ' : ''}plugins, permission rules, and the default permission mode set there apply. Your organization's admin console settings also apply. A ${isInteractiveStatus ? 'status line or ' : ''}list of allowed MCP servers set there applies only if the admin console doesn't set one. If the admin console sets a list of allowed MCP servers, allow rules for MCP tools set there don't apply. Additional directories and some other settings set there don't apply.`,
           },
         ]
       : []),
@@ -529,6 +533,15 @@ export function buildSettingSourcesProperties(): Property[] {
           {
             label: 'Skipped sources',
             value: skippedSources,
+          },
+        ]
+      : []),
+    ...(hasIgnoredAllowedAdminConsoleOrgUUIDs
+      ? [
+          {
+            label: 'Ignored managed setting',
+            value:
+              'allowedAdminConsoleOrgUUIDs, because forceLoginOrgUUID is also set on this computer and takes priority',
           },
         ]
       : []),

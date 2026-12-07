@@ -22,6 +22,21 @@ export function isWindowActivationOrMountSettle(
 }
 
 /**
+ * Official 2.1.337 (#200): drop clicks that trail a handled pointer press in
+ * addition to window-activation and mount-settle clicks.
+ */
+export function isStraySelectClick(
+  event: ClickEvent,
+  mountedAt: number,
+  now: number,
+): boolean {
+  return (
+    event.trailsPointerPress ||
+    isWindowActivationOrMountSettle(event, mountedAt, now)
+  )
+}
+
+/**
  * densable `yln` — drop those clicks via `dropAsStray()` so Ink returns `"stray"`.
  *
  * Invent-ban leftover: official also logs
@@ -33,13 +48,15 @@ export function useStrayClickGuard(): (event: ClickEvent) => boolean {
   return useCallback(
     (event: ClickEvent) => {
       const now = clock?.now() ?? Date.now()
-      if (!isWindowActivationOrMountSettle(event, mountedAt, now)) {
+      if (!isStraySelectClick(event, mountedAt, now)) {
         return false
       }
       // densable n_ — Select: dropped stray click + tengu_select_stray_click_dropped.
       const reason = event.isWindowActivation
         ? 'window-activation click'
-        : `${now - mountedAt}ms after mount`
+        : event.trailsPointerPress
+          ? 'trailing pointer press'
+          : `${now - mountedAt}ms after mount`
       logForDebugging(`Select: dropped stray click (${reason})`)
       logEvent('tengu_select_stray_click_dropped', {})
       event.dropAsStray()

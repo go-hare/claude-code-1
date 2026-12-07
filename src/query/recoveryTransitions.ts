@@ -310,6 +310,19 @@ export function* prepareSameModelRefusalRetry(deps: {
         )
       }
     }
+    const refusedMessageId =
+      (lastStreamedForRefusal as { refusedMessageId?: string })
+        .refusedMessageId ??
+      (typeof lastStreamedForRefusal.message?.id === 'string'
+        ? lastStreamedForRefusal.message.id
+        : undefined)
+    if (refusedMessageId !== undefined) {
+      ;(
+        lastStreamedForRefusal as AssistantMessage & {
+          refusedMessageId?: string
+        }
+      ).refusedMessageId = refusedMessageId
+    }
     const producedNothing =
       kept.length === 0 && (lastDeltaOutputTokens ?? 0) === 0
     const refusalNotice = createSystemMessage(
@@ -324,6 +337,8 @@ export function* prepareSameModelRefusalRetry(deps: {
       isMeta: true,
       turnCompanion: true,
       ...(producedNothing ? { isVirtual: true } : {}),
+      ...(refusedMessageId !== undefined ? { refusedMessageId } : {}),
+      refusalRetry: true,
     })
     for (const notRun of notRunResults) {
       yield notRun

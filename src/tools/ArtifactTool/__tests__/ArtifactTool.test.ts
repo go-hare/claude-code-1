@@ -238,4 +238,71 @@ describe('ArtifactTool.mapToolResultToToolResultBlockParam', () => {
     )
     expect(String(mapped.content)).not.toContain('"file_read"')
   })
+
+  test('#136: artifact listing formats rows with title, url, updatedAt, and you opened lastViewedAt', () => {
+    const mapped = ArtifactTool.mapToolResultToToolResultBlockParam(
+      {
+        id: '',
+        url: '',
+        expiresAt: '',
+        scope: 'all',
+        total: 5,
+        artifacts: [
+          {
+            title: 'Quarterly Revenue Deck',
+            url: 'https://claude.ai/artifact/rev-deck',
+            updatedAt: '2026-04-02T10:15:00Z',
+            lastViewedAt: '2026-04-03T18:30:00Z',
+            rel: 'mine',
+          },
+          {
+            title: 'Shared Roadmap',
+            url: 'https://claude.ai/artifact/roadmap',
+            updatedAt: '2026-04-01T08:00:00Z',
+            rel: 'shared',
+          },
+        ],
+      },
+      'tu-list-136',
+    )
+    const text = String(mapped.content)
+    expect(text).toContain('Listed 2 of 5 artifact(s)')
+    expect(text).toContain(
+      '- (mine) Quarterly Revenue Deck — https://claude.ai/artifact/rev-deck — updated 2026-04-02 — you opened 2026-04-03T18:30:00Z',
+    )
+    expect(text).toContain(
+      '- (shared) Shared Roadmap — https://claude.ai/artifact/roadmap — updated 2026-04-01',
+    )
+    expect(text).not.toContain(
+      'Shared Roadmap — https://claude.ai/artifact/roadmap — updated 2026-04-01 — you opened',
+    )
+    expect(text).toContain('3 more not shown')
+  })
+
+  test('#136: artifact listing clips overlong lastViewedAt (>35 chars) and long titles (>50 rows)', () => {
+    const longTitle = 'A'.repeat(200)
+    const longViewedAt = '2026-04-03T18:30:00.123456789+00:00-extra-tail'
+    const rows = Array.from({ length: 51 }, (_, idx) => ({
+      title: idx === 0 ? longTitle : `Item ${idx}`,
+      url: `https://claude.ai/artifact/item-${idx}`,
+      ...(idx === 0 ? { lastViewedAt: longViewedAt } : {}),
+    }))
+    const mapped = ArtifactTool.mapToolResultToToolResultBlockParam(
+      {
+        id: '',
+        url: '',
+        expiresAt: '',
+        artifacts: rows,
+      },
+      'tu-list-clip',
+    )
+    const text = String(mapped.content)
+    const firstRow = text.split('\n')[1] ?? ''
+    expect(firstRow).toContain(
+      `${'A'.repeat(119)}… — https://claude.ai/artifact/item-0`,
+    )
+    expect(firstRow).not.toContain('A'.repeat(120))
+    expect(firstRow).toContain(`— you opened ${longViewedAt.slice(0, 34)}…`)
+    expect(firstRow).not.toContain(longViewedAt)
+  })
 })

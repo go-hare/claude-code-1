@@ -77,6 +77,7 @@ import {
   formatPageDataResult,
   formatRoomSendResult,
   formatVerifyResult,
+  modelClip,
   modelQuotedClip,
 } from './mapToolResultSentences.js'
 import {
@@ -710,6 +711,7 @@ export const ArtifactTool = buildTool({
     if (content.artifacts) {
       const count = content.artifacts.length
       const MAX_LIST_LIMIT = 200
+      const titleBudget = count > 50 ? 120 : 300
       const total =
         typeof content.total === 'number' &&
         Number.isInteger(content.total) &&
@@ -746,10 +748,57 @@ export const ArtifactTool = buildTool({
           : content.scope === 'all'
             ? 'artifact(s)'
             : 'published artifact(s)'
-      const summary =
+      const header =
         total !== undefined
-          ? `Listed ${count} of ${totalAtLeast ? 'at least ' : ''}${total} ${label}${suffix}`
-          : `Listed ${count} ${label}${suffix}`
+          ? `Listed ${count} of ${totalAtLeast ? 'at least ' : ''}${total} ${label}`
+          : `Listed ${count} ${label}`
+      // Official 2.1.337 (#136, chunk-kttjp23y.js@119580): format each listed
+      // artifact row with title, url, optional updatedAt, and optional
+      // `you opened <lastViewedAt>` so Claude sees when the user last viewed it.
+      const formattedRows = content.artifacts.map(row => {
+        const meta = row as typeof row & {
+          external?: boolean
+          role?: string
+          listedKind?: string
+          pinned?: boolean
+        }
+        const tags: string[] = []
+        if (typeof meta.rel === 'string') {
+          tags.push(
+            meta.rel === 'mine' || meta.rel === 'shared'
+              ? meta.rel
+              : 'unrecognized relation',
+          )
+        }
+        if (meta.external === true && meta.rel === 'shared') {
+          tags.push('from another organization')
+          if (typeof meta.role === 'string' && meta.role.length > 0) {
+            tags.push(meta.role)
+          }
+        }
+        if (typeof meta.listedKind === 'string' && meta.listedKind.length > 0) {
+          tags.push(meta.listedKind)
+        }
+        if (meta.pinned === true) {
+          tags.push('pinned')
+        }
+        const tagPrefix = tags.length === 0 ? '' : `(${tags.join(', ')}) `
+        const titleText = modelClip(row.title, titleBudget)
+        const urlText =
+          typeof row.url === 'string' ? modelClip(row.url, 2048) : '(unknown)'
+        const updatedPart =
+          typeof row.updatedAt === 'string'
+            ? ` \u2014 updated ${modelClip(row.updatedAt.slice(0, 10), 10)}`
+            : ''
+        const lastViewedPart =
+          typeof row.lastViewedAt === 'string'
+            ? ` \u2014 you opened ${modelClip(row.lastViewedAt, 35)}`
+            : ''
+        return `- ${tagPrefix}${titleText} \u2014 ${urlText}${updatedPart}${lastViewedPart}`
+      })
+      const rowsBlock =
+        formattedRows.length > 0 ? `\n${formattedRows.join('\n')}` : ''
+      const summary = `${header}${rowsBlock}${suffix}`
       return {
         tool_use_id: toolUseID,
         type: 'tool_result',

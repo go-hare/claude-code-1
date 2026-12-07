@@ -15,6 +15,8 @@ import { randomUUID, type UUID } from 'node:crypto'
 import type { MCPServerConnection } from 'src/services/mcp/types.js'
 import type { Message } from 'src/types/message.js'
 import { isEnvTruthy } from 'src/utils/envUtils.js'
+import { logForDebugging } from 'src/utils/debug.js'
+import { logEvent } from 'src/services/analytics/index.js'
 import type { InterruptHookSource } from 'src/utils/hooks/interruptReason.js'
 import type { LoadedRewindCut } from 'src/utils/sessionStorage/transcriptLoader.js'
 import { extractRewindCutPrefillText } from 'src/utils/sessionStorage/transcriptChain.js'
@@ -485,6 +487,16 @@ export class SendNowAndDrainLatch {
     this.sendNowCutTurn = true
   }
 
+  /** Clear `sendNowCutTurn` once a subsequent Stop has propagated kill (#202). */
+  clearSendNowCut(): void {
+    this.sendNowCutTurn = false
+  }
+
+  /** Mark that the current turn's `result` frame has been emitted (#176). */
+  markResultEmitted(): void {
+    this.resultOwed = false
+  }
+
   /**
    * Official 2.1.336 (#202): if Stop/Esc arrives right after Send Now cut the
    * turn, still return `true` so active child commands/shells are aborted and
@@ -496,6 +508,23 @@ export class SendNowAndDrainLatch {
       return true
     }
     return false
+  }
+
+  /**
+   * Official 2.1.336 (#176): returns true when a turn ended/aborted while a
+   * `result` frame is still owed to the caller (prevents stalling without a
+   * result or double-emitting when a result was already sent).
+   */
+  shouldEmitInterruptedResultOnExit(aborted: boolean): boolean {
+    return this.resultOwed && (this.stopReachedTurn || aborted)
+  }
+
+  /**
+   * Official 2.1.336 (#176): if Stop reached the turn while a result is parked
+   * behind background agents, release it so Stop does not stall waiting.
+   */
+  shouldFlushHeldBackResultOnStop(): boolean {
+    return this.resultOwed && this.stopReachedTurn
   }
 
   /** Official 2.1.336 (#176): guaranteed reset on turn completion/throw/abort. */
@@ -526,10 +555,19 @@ export function isOneShotNestedPrintRun(opts: {
   )
 }
 
+/**
+ * Official 2.1.336 (#203, `chunk-gyz6azq8.js@8134` `SANDBOX_RUNTIME` &
+ * `chunk-3jap22d9.js@5468` `sandboxed_entrypoint`):
+ * True when running non-interactive `-p` inside a sandboxed runtime where
+ * Enterprise Admin Console remote settings/commands must be skipped.
+ * Note: does NOT skip GrowthBook or general `SessionStart` hooks.
+ */
 export function isSandboxedEnterprisePrintSkip(
   env: NodeJS.ProcessEnv = process.env,
+  opts?: { isNonInteractive?: boolean },
 ): boolean {
-  return isEnvTruthy(env.CLAUDE_CODE_SANDBOXED)
+  if (opts?.isNonInteractive === false) return false
+  return Boolean(env.SANDBOX_RUNTIME) || isEnvTruthy(env.CLAUDE_CODE_SANDBOXED)
 }
 
 // ---------------------------------------------------------------------------
@@ -737,4 +775,183 @@ export function getAutoModeUncheckedErrorLine(
   return result.errors !== undefined && uncheckedErrorArrays.has(result.errors)
     ? result.errors.at(-1)
     : undefined
+}
+
+// ---------------------------------------------------------------------------
+// #390: Self-hosted runner `ready_idle` emission (`writeReadyIdle` & `Pv`)
+// ---------------------------------------------------------------------------
+
+/** Official `vz` (`chunk-84g9fb67.js@255462`) — readiness conditions polled before emitting `ready_idle`. */
+export const READY_IDLE_CONDITIONS = [
+  'loop_waits',
+  'reader_waits',
+  'stream_heard',
+  'no_session_start',
+  'no_turn_imminent',
+  'no_prompt',
+  'no_mcp_request',
+  'worker_idle',
+  'no_background_task',
+] as const
+
+export type ReadyIdleConditionKey = (typeof READY_IDLE_CONDITIONS)[number]
+export type ReadyIdleState = Record<ReadyIdleConditionKey, boolean>
+
+/** Official `Rz = 1000` ms poll interval & `bz = 3` consecutive checks required. */
+export const READY_IDLE_POLL_INTERVAL_MS = 1_000
+export const READY_IDLE_REQUIRED_STREAK = 3
+
+/** Official `Cz(e)` — returns the first unmet condition key, or `undefined` when all hold. */
+export function findFirstUnmetReadyIdleCondition(
+  state: ReadyIdleState,
+): ReadyIdleConditionKey | undefined {
+  return READY_IDLE_CONDITIONS.find(key => !state[key])
+}
+
+/** Official `writeReadyIdle` payload (`chunk-nkdzmqz2.js@98602`, matching `sessionActivity.ts:558`). */
+export function formatReadyIdleLine(): string {
+  return `${JSON.stringify({ type: 'system', subtype: 'ready_idle' })}\n`
+}
+
+/**
+ * Official `chunk-nkdzmqz2.js@98602` (`writeReadyIdle`):
+ * Emit `{ type: 'system', subtype: 'ready_idle' }\n` to stdout / activity stream
+ * so the self-hosted runner knows startup/resume hydration finished idle.
+ */
+export function writeReadyIdle(
+  write: (line: string) => void = line => {
+    process.stdout.write(line)
+  },
+): void {
+  write(formatReadyIdleLine())
+}
+
+/**
+ * Official `chunk-84g9fb67.js@1004391`: enable `ReadyIdleMonitor` when running
+ * under a self-hosted runner (`CLAUDE_RUNNER_REPORT_READY_IDLE` + `sdkUrl` +
+ * not opted out via `CLAUDE_CODE_DISABLE_BOOT_IDLE_REPORT`).
+ */
+export function shouldEnableReadyIdleMonitor(opts: {
+  sdkUrl?: string
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  const env = opts.env ?? process.env
+  if (isEnvTruthy(env.CLAUDE_CODE_DISABLE_BOOT_IDLE_REPORT)) {
+    return false
+  }
+  return (
+    Boolean(isEnvTruthy(env.CLAUDE_RUNNER_REPORT_READY_IDLE)) &&
+    opts.sdkUrl !== undefined
+  )
+}
+
+export type ReadyIdleMonitorOptions = {
+  readState: () => ReadyIdleState
+  hasWorkBegun: () => boolean
+  say: () => void
+  intervalMs?: number
+  requiredStreak?: number
+  onLog?: (msg: string) => void
+  onError?: (err: unknown) => void
+}
+
+/**
+ * Official 2.1.337 (#390, `chunk-84g9fb67.js@255586` `Pv`):
+ * Polls startup/resume idle invariants on an unref'd timer and invokes `say()`
+ * (`writeReadyIdle`) once all conditions hold for `requiredStreak` (3) checks
+ * with no turn started and no queued work.
+ */
+export class ReadyIdleMonitor {
+  private readonly readState: () => ReadyIdleState
+  private readonly hasWorkBegun: () => boolean
+  private readonly say: () => void
+  private readonly intervalMs: number
+  private readonly requiredStreak: number
+  private readonly onLog: (msg: string) => void
+  private readonly onError?: (err: unknown) => void
+  private looksHeld = 0
+  private firstUnmet: ReadyIdleConditionKey | undefined
+  private timer: ReturnType<typeof setTimeout> | undefined
+  private isOver = false
+
+  constructor(opts: ReadyIdleMonitorOptions) {
+    this.readState = opts.readState
+    this.hasWorkBegun = opts.hasWorkBegun
+    this.say = opts.say
+    this.intervalMs = opts.intervalMs ?? READY_IDLE_POLL_INTERVAL_MS
+    this.requiredStreak = opts.requiredStreak ?? READY_IDLE_REQUIRED_STREAK
+    this.onLog = opts.onLog ?? (msg => logForDebugging(msg))
+    this.onError = opts.onError
+    this.armNextLook()
+  }
+
+  get finished(): boolean {
+    return this.isOver
+  }
+
+  cancel(): void {
+    this.isOver = true
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer)
+      this.timer = undefined
+    }
+  }
+
+  private armNextLook(): void {
+    this.timer = setTimeout(() => {
+      this.timer = undefined
+      this.look()
+    }, this.intervalMs)
+    this.timer.unref?.()
+  }
+
+  /** Exposed for deterministic testing and timer ticks. */
+  look(): void {
+    if (this.isOver) return
+    try {
+      if (this.hasWorkBegun()) {
+        this.isOver = true
+      } else {
+        this.judge(findFirstUnmetReadyIdleCondition(this.readState()))
+      }
+      if (!this.isOver) {
+        this.armNextLook()
+      }
+    } catch (err) {
+      this.endAfterThrow(err)
+    }
+  }
+
+  private judge(unmet: ReadyIdleConditionKey | undefined): void {
+    if (this.isOver) return
+    if (unmet !== undefined && unmet !== this.firstUnmet) {
+      this.onLog(
+        `[readyIdle] not reporting ready_idle yet: ${unmet} does not hold`,
+      )
+    }
+    this.firstUnmet = unmet
+    this.looksHeld = unmet === undefined ? this.looksHeld + 1 : 0
+    if (this.looksHeld === this.requiredStreak) {
+      this.isOver = true
+      this.say()
+      try {
+        logEvent('tengu_self_hosted_ready_idle', {})
+      } catch {
+        // Best-effort telemetry
+      }
+    }
+  }
+
+  private endAfterThrow(err: unknown): void {
+    this.isOver = true
+    try {
+      this.onError?.(err)
+      logForDebugging(
+        `[readyIdle] gave up, so the runner will not be told: ${err instanceof Error ? err.message : String(err)}`,
+        { level: 'warn' },
+      )
+    } catch {
+      // Never throw out of readyIdle monitor
+    }
+  }
 }

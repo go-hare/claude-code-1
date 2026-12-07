@@ -1,6 +1,8 @@
 import { useStdin } from '@anthropic/ink'
 import { feature } from 'bun:bundle'
-import type { UUID } from 'crypto'
+import { createHash, type UUID } from 'crypto'
+import { mkdir, readFile, writeFile } from 'fs/promises'
+import { dirname, join } from 'path'
 import type * as React from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { getAntAuthFallbackNotice } from 'src/commands/login/getAuthStatus.js'
@@ -42,7 +44,6 @@ import {
   type RequestDialog,
   SANDBOX_NETWORK_ACCESS_KIND,
 } from '../../dialog/index.js'
-import { autoDefaultNudgeSpec } from '../../dialog/specs/jsuKinds.js'
 import type { SandboxNetworkAccessAsker } from '../../dialog/sandboxNetworkAccess.js'
 import type { IDESelection } from '../../hooks/useIdeSelection.js'
 import {
@@ -62,12 +63,15 @@ import type { Store } from '../../state/store.js'
 import { isLocalAgentTask } from '../../tasks/LocalAgentTask/LocalAgentTask.js'
 import { asAgentId } from '../../types/ids.js'
 import type { Message as MessageType } from '../../types/message.js'
+import { resolveLowerAutoCompactWindow } from '../../utils/autoCompactWindow.js'
 import type { AutoUpdaterResult } from '../../utils/autoUpdater.js'
 import { hasConsoleBillingAccess } from '../../utils/billing.js'
 import { updateSessionActivity } from '../../utils/concurrentSessions.js'
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js'
+import type { GlobalConfig } from '../../utils/config/schema.js'
 import { getCwd } from '../../utils/cwd.js'
 import { logForDebugging } from '../../utils/debug.js'
+import { getClaudeConfigHomeDir } from '../../utils/envUtils.js'
 import {
   consumeTuiAsked,
   explainTuiKeptRenderer,
@@ -107,12 +111,201 @@ const useAntOrgWarningNotification: typeof import('../../hooks/notifs/useAntOrgW
 /* eslint-enable custom-rules/no-process-env-top-level, @typescript-eslint/no-require-imports */
 
 /**
- * Official 2.1.335/2.1.336 (#64, #189) `lower_auto_window`:
- * Gate the one-time auto-compact / auto-default prompt so it never opens over
- * a history search, replaced input row, or open menu/dialog, and stops retrying
- * when `~/.claude.json` is read-only/reset or already answered in a sibling terminal.
+ * Official 2.1.335/2.1.336 (#64, #189) `lower_auto_window` (chunk-vjatfz3s.js &
+ * chunk-bd03k70m.js@2055979):
+ * Gate the one-time lower auto-compact window prompt so it never opens over
+ * a history search, replaced input row, or open menu/dialog, persists
+ * `lowerAutoWindowAnsweredBy` / `lowerAutoWindowTriedOn` to `~/.claude.json`,
+ * caps retries at 2 showings when `~/.claude.json` is read-only/reset, and
+ * auto-dismisses when answered in a sibling terminal.
  */
-export const AUTO_COMPACT_PROMPT_MAX_ATTEMPTS = 3
+export const LOWER_AUTO_WINDOW_MAX_SHOWINGS = 2
+export const AUTO_COMPACT_PROMPT_MAX_ATTEMPTS = LOWER_AUTO_WINDOW_MAX_SHOWINGS
+
+export type LowerAutoWindowMark = 'answer' | 'dialog' | 'first_try' | 'line'
+
+function appendUniqueId(
+  existing: readonly string[] | undefined,
+  actorId: string,
+): string[] {
+  if (!existing || existing.length === 0) return [actorId]
+  return existing.includes(actorId) ? [...existing] : [...existing, actorId]
+}
+
+/** Official `jUe()` in chunk-vjatfz3s.js: stable account/device key for lowerAutoWindow latches. */
+export function getLowerAutoWindowActorId(
+  config: Pick<GlobalConfig, 'oauthAccount' | 'userID'> = getGlobalConfig(),
+): string {
+  return config.oauthAccount?.accountUuid ?? config.userID ?? 'device'
+}
+
+/** True when `lowerAutoWindowAnsweredBy` or `lowerAutoWindowAskedOf` already records this actor. */
+export function hasLowerAutoWindowBeenHandled(
+  config: Pick<
+    GlobalConfig,
+    'lowerAutoWindowAnsweredBy' | 'lowerAutoWindowAskedOf'
+  >,
+  actorId: string,
+): boolean {
+  return (
+    config.lowerAutoWindowAnsweredBy?.includes(actorId) === true ||
+    config.lowerAutoWindowAskedOf?.includes(actorId) === true
+  )
+}
+
+/**
+ * Official `n4e()` in chunk-vjatfz3s.js: persist `lowerAutoWindowAnsweredBy`,
+ * `lowerAutoWindowAskedOf`, `lowerAutoWindowTriedOn`, and/or `lowerAutoWindowToldTo`
+ * to `~/.claude.json`. Returns false without throwing if `~/.claude.json` is read-only.
+ */
+export function recordLowerAutoWindowState(
+  marks: readonly LowerAutoWindowMark[],
+  actorId: string,
+  persist: (
+    updater: (current: GlobalConfig) => GlobalConfig,
+  ) => void = saveGlobalConfig,
+): boolean {
+  if (marks.length === 0) return true
+  try {
+    persist(current => ({
+      ...current,
+      ...(marks.includes('answer')
+        ? {
+            lowerAutoWindowAnsweredBy: appendUniqueId(
+              current.lowerAutoWindowAnsweredBy,
+              actorId,
+            ),
+          }
+        : {}),
+      ...(marks.includes('dialog')
+        ? {
+            lowerAutoWindowAskedOf: appendUniqueId(
+              current.lowerAutoWindowAskedOf,
+              actorId,
+            ),
+          }
+        : {}),
+      ...(marks.includes('first_try')
+        ? {
+            lowerAutoWindowTriedOn: appendUniqueId(
+              current.lowerAutoWindowTriedOn,
+              actorId,
+            ),
+          }
+        : {}),
+      ...(marks.includes('line')
+        ? {
+            lowerAutoWindowToldTo: appendUniqueId(
+              current.lowerAutoWindowToldTo,
+              actorId,
+            ),
+          }
+        : {}),
+    }))
+    return true
+  } catch (err) {
+    logForDebugging(
+      `lower auto window state write failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return false
+  }
+}
+
+/** Official `rJl()` in chunk-vjatfz3s.js: clear asked/answered latch on failed setting save so one retry is allowed. */
+export function clearLowerAutoWindowDialogState(
+  actorId: string,
+  persist: (
+    updater: (current: GlobalConfig) => GlobalConfig,
+  ) => void = saveGlobalConfig,
+): boolean {
+  try {
+    persist(current => ({
+      ...current,
+      lowerAutoWindowAskedOf: current.lowerAutoWindowAskedOf?.filter(
+        id => id !== actorId,
+      ),
+      lowerAutoWindowAnsweredBy: current.lowerAutoWindowAnsweredBy?.filter(
+        id => id !== actorId,
+      ),
+    }))
+    return true
+  } catch {
+    return false
+  }
+}
+
+function getLowerAutoWindowShowingsPath(
+  actorId: string,
+  stateDir?: string,
+): string {
+  const hash = createHash('sha256').update(actorId).digest('hex').slice(0, 16)
+  const dir = stateDir ?? join(getClaudeConfigHomeDir(), 'state')
+  return join(dir, `lower-auto-showings-${hash}.json`)
+}
+
+/**
+ * Official `K$()` in chunk-bd03k70m.js: persist the separate showings counter
+ * so read-only or reset `~/.claude.json` still respects the 2-attempt cap.
+ */
+export async function writeLowerAutoWindowShowings(
+  actorId: string,
+  count: number,
+  stateDir?: string,
+): Promise<boolean> {
+  const filePath = getLowerAutoWindowShowingsPath(actorId, stateDir)
+  try {
+    await mkdir(dirname(filePath), { recursive: true, mode: 0o700 })
+    await writeFile(filePath, String(count), { encoding: 'utf8', mode: 0o600 })
+    return true
+  } catch (err) {
+    logForDebugging(
+      `lower auto showings write failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
+    return false
+  }
+}
+
+/**
+ * Official `i7t()` in chunk-bd03k70m.js: read persisted showings count (`0`..`2`).
+ * Fails closed to `LOWER_AUTO_WINDOW_MAX_SHOWINGS` (2) when the state directory is
+ * unreadable/unwritable so read-only environments never re-prompt on every launch.
+ */
+export async function readLowerAutoWindowShowings(
+  actorId: string,
+  stateDir?: string,
+): Promise<number> {
+  const filePath = getLowerAutoWindowShowingsPath(actorId, stateDir)
+  try {
+    const raw = (await readFile(filePath, 'utf8')).trim()
+    if (raw === '0' || raw === '1') {
+      return Number(raw)
+    }
+    if (raw.length > 0) {
+      await writeLowerAutoWindowShowings(
+        actorId,
+        LOWER_AUTO_WINDOW_MAX_SHOWINGS,
+        stateDir,
+      )
+      return LOWER_AUTO_WINDOW_MAX_SHOWINGS
+    }
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code
+    if (code !== 'ENOENT') {
+      return LOWER_AUTO_WINDOW_MAX_SHOWINGS
+    }
+  }
+  return (await writeLowerAutoWindowShowings(actorId, 0, stateDir))
+    ? 0
+    : LOWER_AUTO_WINDOW_MAX_SHOWINGS
+}
+
+function formatCompactWindowTokens(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000
+    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`
+  }
+  return `${Math.round(tokens / 1000)}k`
+}
 
 export function canOpenOneTimeAutoCompactPrompt(opts: {
   isSearchingHistory: boolean
@@ -141,9 +334,9 @@ export function canOpenOneTimeAutoCompactPrompt(opts: {
 }
 
 /**
- * Official 2.1.336 (#189): poll global config so when one concurrent terminal
- * answers the one-time auto-compact prompt, sibling terminals automatically
- * dismiss their open prompt.
+ * Official 2.1.336 (#189, `vo()` in chunk-bd03k70m.js): poll global config so
+ * when one concurrent terminal answers the one-time lower auto-compact window
+ * prompt, sibling terminals automatically dismiss their open prompt.
  */
 export function createAutoCompactPromptDismissalPoller(opts: {
   promptId: string
@@ -151,7 +344,7 @@ export function createAutoCompactPromptDismissalPoller(opts: {
   onAnsweredInSibling: () => void
   intervalMs?: number
 }): () => void {
-  const intervalMs = opts.intervalMs ?? 2000
+  const intervalMs = opts.intervalMs ?? 1000
   let stopped = false
   const check = () => {
     if (stopped) return
@@ -609,70 +802,96 @@ export function useReplStartupAndNotices(params: {
     }
   }, [sessionStatus, waitingFor, sessionWorking, sessionWaitingFor])
 
-  // densable Gm(qSn,{currentMode},{queueBehind:!0}) + Official 2.1.335/2.1.336 (#64, #189):
-  // never open the one-time prompt over history search or an active dialog/menu,
-  // cap retries when `~/.claude.json` is read-only/reset, and auto-dismiss when
-  // answered in a sibling terminal.
-  const autoCompactPromptAttemptsRef = useRef(0)
+  // densable Gm(qSn,{currentMode},{queueBehind:!0}): Auto Mode permission nudge
+  // (separate from the lower auto-compact window prompt below).
   useEffect(() => {
     if (getIsRemoteMode()) return
-    const promptId = 'auto_default_nudge'
-    const readAnsweredBy = (): string[] => {
-      const cfg = getGlobalConfig() as {
-        hasSeenAutoDefaultNudge?: boolean
-        autoCompactPromptAnsweredBy?: string[]
-      }
-      const list = Array.isArray(cfg.autoCompactPromptAnsweredBy)
-        ? [...cfg.autoCompactPromptAnsweredBy]
-        : []
-      if (cfg.hasSeenAutoDefaultNudge && !list.includes(promptId)) {
-        list.push(promptId)
-      }
-      return list
-    }
-    if (
-      !canOpenOneTimeAutoCompactPrompt({
-        isSearchingHistory: Boolean(params.isSearchingHistory),
-        isInputRowReplaced: isShowingLocalJSXCommand || Boolean(topDialog),
-        openDialogCount: dialogStore.getState().open.length,
-        answeredBy: readAnsweredBy(),
-        promptId,
-        attemptCount: autoCompactPromptAttemptsRef.current,
-      })
-    ) {
-      return
-    }
-    autoCompactPromptAttemptsRef.current += 1
-    let stopPoller: (() => void) | null = null
-    stopPoller = createAutoCompactPromptDismissalPoller({
-      promptId,
-      readAnsweredBy,
-      onAnsweredInSibling: () => {
-        const openAutoNudge = dialogStore
-          .getState()
-          .open.find(entry => entry.kind === autoDefaultNudgeSpec.kind)
-        if (openAutoNudge) {
-          dialogStore.dismiss(openAutoNudge.id)
-        }
-      },
-    })
     void maybeRequestAutoDefaultNudge(
       requestDialog,
       () => store.getState().toolPermissionContext,
       store.setState,
       addNotification,
-    ).finally(() => {
-      stopPoller?.()
-      stopPoller = null
-    })
+    )
+  }, [requestDialog, store, addNotification])
+
+  // Official 2.1.335/2.1.336 (#64, #189, chunk-vjatfz3s.js & chunk-bd03k70m.js):
+  // One-time lower auto-compact window prompt — never opens over history search
+  // or an active dialog/menu, persists `lowerAutoWindowAnsweredBy` /
+  // `lowerAutoWindowTriedOn` to `~/.claude.json`, enforces a persisted 2-attempt
+  // cap when `~/.claude.json` is read-only/reset, and polls cross-terminal dismissal.
+  const lowerAutoWindowAttemptsRef = useRef(0)
+  const lowerAutoWindowInFlightRef = useRef(false)
+  useEffect(() => {
+    if (getIsRemoteMode() || isRemoteSession || isLoading) return
+    if (lowerAutoWindowInFlightRef.current) return
+    const lowerWindow = resolveLowerAutoCompactWindow(mainLoopModel)
+    if (lowerWindow === undefined) return
+    const cfg = getGlobalConfig()
+    const actorId = getLowerAutoWindowActorId(cfg)
+    if (hasLowerAutoWindowBeenHandled(cfg, actorId)) return
+    if (
+      !canOpenOneTimeAutoCompactPrompt({
+        isSearchingHistory: Boolean(params.isSearchingHistory),
+        isInputRowReplaced: isShowingLocalJSXCommand || Boolean(topDialog),
+        openDialogCount: dialogStore.getState().open.length,
+        answeredBy: cfg.lowerAutoWindowAnsweredBy,
+        promptId: actorId,
+        attemptCount: lowerAutoWindowAttemptsRef.current,
+        maxAttempts: LOWER_AUTO_WINDOW_MAX_SHOWINGS,
+      })
+    ) {
+      return
+    }
+    let cancelled = false
+    let stopPoller: (() => void) | null = null
+    lowerAutoWindowInFlightRef.current = true
+    void readLowerAutoWindowShowings(actorId)
+      .then(async shownCount => {
+        if (cancelled) return
+        if (shownCount >= LOWER_AUTO_WINDOW_MAX_SHOWINGS) {
+          lowerAutoWindowAttemptsRef.current = LOWER_AUTO_WINDOW_MAX_SHOWINGS
+          return
+        }
+        const liveCfg = getGlobalConfig()
+        if (hasLowerAutoWindowBeenHandled(liveCfg, actorId)) return
+        lowerAutoWindowAttemptsRef.current += 1
+        const isFirstTry = !liveCfg.lowerAutoWindowTriedOn?.includes(actorId)
+        const marks: LowerAutoWindowMark[] = isFirstTry
+          ? ['first_try', 'dialog', 'line']
+          : ['dialog', 'line']
+        const nextShowings = isFirstTry
+          ? shownCount + 1
+          : LOWER_AUTO_WINDOW_MAX_SHOWINGS
+        recordLowerAutoWindowState(marks, actorId)
+        await writeLowerAutoWindowShowings(actorId, nextShowings)
+        if (cancelled) return
+        stopPoller = createAutoCompactPromptDismissalPoller({
+          promptId: actorId,
+          readAnsweredBy: () => getGlobalConfig().lowerAutoWindowAnsweredBy,
+          onAnsweredInSibling: () => {
+            removeNotification('lower-auto-compact-window')
+          },
+        })
+        addNotification({
+          key: 'lower-auto-compact-window',
+          text: `Auto now compacts near ${formatCompactWindowTokens(lowerWindow)} tokens · /autocompact 1m to opt out`,
+          priority: 'medium',
+        })
+      })
+      .finally(() => {
+        lowerAutoWindowInFlightRef.current = false
+      })
     return () => {
+      cancelled = true
       stopPoller?.()
       stopPoller = null
     }
   }, [
-    requestDialog,
-    store,
+    isRemoteSession,
+    isLoading,
+    mainLoopModel,
     addNotification,
+    removeNotification,
     topDialog,
     dialogStore,
     isShowingLocalJSXCommand,

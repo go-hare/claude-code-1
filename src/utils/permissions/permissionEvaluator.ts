@@ -3,7 +3,10 @@ import type { CanUseToolFn } from '../../hooks/useCanUseTool.js'
 import type {
   PermissionDecision,
   PermissionAllowDecision,
+  PermissionDecisionReason,
 } from './PermissionResult.js'
+import { isBroadRule, isClassifyAllShellEnabled } from './broadRuleFilter.js'
+import { permissionRuleValueFromString } from './permissionRuleParser.js'
 import {
   getRemoteNativeToolCheck,
   runEvaluatingLocalPermissionFloor,
@@ -18,6 +21,9 @@ import {
   chromeCommandBypassesDontAsk,
 } from './mcpPermissionMode.js'
 import {
+  SERVER_HELD_CLASSIFIER_REASON,
+  getAutoModeShellRerouteSource,
+  hasAnySafetyCheck,
   shouldHoldConsecutiveDenials,
   formatNonInteractiveAskCauseMessage,
   isClassifierRoutedSafetyCheck,
@@ -278,9 +284,41 @@ export const evaluateToolPermission: CanUseToolFn = async (
         )
       : escalatedResult
 
-  // Official 2.1.336 (#217): Bash/PowerShell calls carrying `allowed_domains`
-  // in auto mode must flow through the auto-mode safety classifier rather than
-  // fast-pathing past it via allow rules or hook allows.
+  // Official 2.1.337 (#217 `jei` in `chunk-872997pb.js@5252605,@5366924`):
+  // When the server/auto-mode classifier (or `classifyAllShell`) is active and
+  // Bash/Monitor/PowerShell was auto-allowed solely via sandbox or the
+  // read-only allowlist, reroute through the classifier with
+  // `SERVER_HELD_CLASSIFIER_REASON` + `reroutedFrom: 'sandbox' | 'readOnly'`.
+  if (result.behavior === 'allow' && feature('TRANSCRIPT_CLASSIFIER')) {
+    const layeredCtx = getToolPermissionContextFromLayers(context)
+    const effectiveMode = getEffectivePermissionMode(tool, layeredCtx)
+    const reroutedFrom = getAutoModeShellRerouteSource(tool.name, result)
+    if (
+      reroutedFrom !== undefined &&
+      layeredCtx.servedCall !== true &&
+      (isAutoModeServerEnabled(effectiveMode) ||
+        (isClassifyAllShellEnabled() &&
+          isAutoModeOrPlanActingAsAuto(effectiveMode)))
+    ) {
+      result = {
+        behavior: 'ask',
+        message: createPermissionRequestMessage(tool.name),
+        ...(result.updatedInput !== undefined && {
+          updatedInput: result.updatedInput,
+        }),
+        decisionReason: {
+          type: 'other',
+          reason: SERVER_HELD_CLASSIFIER_REASON,
+          reroutedFrom,
+          replaces: result.decisionReason,
+        } as PermissionDecisionReason,
+      }
+    }
+  }
+
+  // Official 2.1.336-337 (#217): Bash/PowerShell calls carrying `allowed_domains`
+  // or compound/network commands under shell review in auto mode must flow
+  // through the auto-mode safety classifier rather than fast-pathing past it.
   if (
     result.behavior === 'allow' &&
     (tool.name === 'Bash' || tool.name === POWERSHELL_TOOL_NAME) &&
@@ -288,23 +326,29 @@ export const evaluateToolPermission: CanUseToolFn = async (
   ) {
     const allowedDomains = (input as { allowed_domains?: unknown })
       .allowed_domains
-    if (Array.isArray(allowedDomains) && allowedDomains.length > 0) {
-      const layeredCtx = getToolPermissionContextFromLayers(context)
-      if (getEffectivePermissionMode(tool, layeredCtx) === 'auto') {
-        const shellReview = buildAutoModeShellReviewDecision({
-          toolName: tool.name,
-          hasAllowedDomains: true,
-          command:
-            typeof (input as { command?: unknown }).command === 'string'
-              ? (input as { command: string }).command
-              : undefined,
-          updatedInput:
-            (result.updatedInput as Record<string, unknown> | undefined) ??
-            (input as Record<string, unknown>),
-        })
-        if (shellReview !== null) {
-          result = shellReview as PermissionDecision
-        }
+    const hasAllowedDomains =
+      Array.isArray(allowedDomains) && allowedDomains.length > 0
+    const commandStr =
+      typeof (input as { command?: unknown }).command === 'string'
+        ? (input as { command: string }).command
+        : undefined
+    const layeredCtx = getToolPermissionContextFromLayers(context)
+    const effectiveMode = getEffectivePermissionMode(tool, layeredCtx)
+    if (
+      effectiveMode === 'auto' &&
+      (hasAllowedDomains ||
+        (isClassifyAllShellEnabled() && commandStr !== undefined))
+    ) {
+      const shellReview = buildAutoModeShellReviewDecision({
+        toolName: tool.name,
+        hasAllowedDomains,
+        command: commandStr,
+        updatedInput:
+          (result.updatedInput as Record<string, unknown> | undefined) ??
+          (input as Record<string, unknown>),
+      })
+      if (shellReview !== null) {
+        result = shellReview as PermissionDecision
       }
     }
   }
@@ -799,18 +843,54 @@ export const evaluateToolPermission: CanUseToolFn = async (
       )
       // gold NHo br=xe==="plan"&&!hn — skip acceptEdits when effective plan
       // OR hn (E1t server-held classifier ask).
+      // Official 2.1.337 (#217 `chunk-872997pb.js@5283500` `Ra`): also skip
+      // acceptEdits fast-path when ANY safetyCheck (`hasAnySafetyCheck`) or
+      // `sandboxNetworkLists` / `allowed_domains` is present, and filter broad
+      // shell allow rules out of `alwaysAllowRules` during the simulation.
       const skipAcceptEditsFastPathForPlan =
         effectiveModeForAuto === 'plan' || isServerHeldClassifierAsk(result)
+      const hasSafetyCheckReason = hasAnySafetyCheck(
+        result.decisionReason as Parameters<typeof hasAnySafetyCheck>[0],
+      )
+      const toolWithSandboxNetworkLists = tool as Tool & {
+        sandboxNetworkLists?: (inp: unknown) => unknown
+      }
+      const allowedDomainsInput = (input as { allowed_domains?: unknown })
+        .allowed_domains
+      const hasSandboxNetworkLists =
+        toolWithSandboxNetworkLists.sandboxNetworkLists?.(input) !==
+          undefined ||
+        (Array.isArray(allowedDomainsInput) && allowedDomainsInput.length > 0)
       if (
         result.behavior === 'ask' &&
         !isReplOrEvalTool &&
         !isSandboxOverride &&
+        !hasSafetyCheckReason &&
+        !hasSandboxNetworkLists &&
         !classifierDecisionModule!.isAutoModeFastPathExcludedTool(tool.name) &&
         !editClassificationGated &&
         !skipAcceptEditsFastPathForPlan
       ) {
         try {
           const parsedInput = tool.inputSchema.parse(input)
+          const filterBroadRulesForAcceptEdits = (
+            rulesBySource: typeof layeredPermissionContext.alwaysAllowRules,
+          ) => {
+            const filtered =
+              {} as typeof layeredPermissionContext.alwaysAllowRules
+            for (const [source, rules] of Object.entries(
+              rulesBySource,
+            ) as Array<
+              [keyof typeof rulesBySource, readonly string[] | undefined]
+            >) {
+              if (!rules) continue
+              filtered[source] = rules.filter(ruleStr => {
+                const parsedRule = permissionRuleValueFromString(ruleStr)
+                return !isBroadRule(parsedRule.toolName, parsedRule.ruleContent)
+              })
+            }
+            return filtered
+          }
           const acceptEditsResult = await tool.checkPermissions(parsedInput, {
             ...context,
             getAppState: () => {
@@ -820,6 +900,9 @@ export const evaluateToolPermission: CanUseToolFn = async (
                 toolPermissionContext: {
                   ...state.toolPermissionContext,
                   mode: 'acceptEdits' as const,
+                  alwaysAllowRules: filterBroadRulesForAcceptEdits(
+                    state.toolPermissionContext.alwaysAllowRules,
+                  ),
                 },
               }
             },

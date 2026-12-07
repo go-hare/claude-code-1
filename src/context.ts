@@ -132,6 +132,14 @@ export const STARTUP_GIT_STATUS_ARGS = [
 export const GIT_STATUS_SHORT_WAIT_MS = 300
 
 /**
+ * Official 2.1.337 #314 (`chunk-mr07s9dm.js@68798` `dA = 5000`, `Pf = 600000`):
+ * When `git status` times out for a folder, reduce subsequent waits to 5s for
+ * 10 minutes until compaction resets backoff or a fresh probe succeeds.
+ */
+export const GIT_STATUS_SLOW_WAIT_MS = 5_000
+export const GIT_STATUS_SLOW_BACKOFF_MS = 600_000
+
+/**
  * Official 2.1.328 (#527) `mrl` / `jxi`: share parsed `git status --short`
  * summary per `(cwd, head)` across startup callers so non-interactive `-p`
  * mode runs fewer duplicate git commands before the first model request.
@@ -158,6 +166,8 @@ type ContextSessionState = {
   userContextConsumed: boolean
   /** Official 2.1.336 #142 (`chunk-m44z9t8x.js@40763`): one-shot 300ms budget after `/clear`. */
   useShortGitStatusBudgetOnce: boolean
+  /** Official 2.1.337 #314 (`chunk-872997pb.js@1654841` `gitStatusSlowUntil`): slow-folder backoff expiry by cwd. */
+  gitStatusSlowUntil: Map<string, number>
 }
 
 const contextSessionSlot = new RootSessionSlot<ContextSessionState>(() => ({
@@ -169,6 +179,7 @@ const contextSessionSlot = new RootSessionSlot<ContextSessionState>(() => ({
   userContextReadAhead: undefined,
   userContextConsumed: false,
   useShortGitStatusBudgetOnce: false,
+  gitStatusSlowUntil: new Map(),
 }))
 
 function getContextSessionState(): ContextSessionState {
@@ -360,11 +371,31 @@ async function computeGitStatusUncached(): Promise<string | null> {
 
 export function prefetchGitStatusForCompaction(
   fetcher: () => Promise<string | null> = computeGitStatusUncached,
+  opts?: { ifMissing?: boolean },
 ): void {
-  getGitStatus.cache.clear?.()
-  getSystemContext.cache.clear?.()
   const state = getContextSessionState()
   const cwd = getCwd()
+  // Official 2.1.337 (#314): compaction resets slow-folder backoff so the
+  // next post-compaction turn gets a full wait budget if needed.
+  state.gitStatusSlowUntil.delete(cwd)
+
+  if (opts?.ifMissing) {
+    const now = Date.now()
+    const hasFreshPending =
+      state.pendingGitStatusPrefetch !== null &&
+      state.pendingGitStatusPrefetch.cwd === cwd &&
+      now - state.pendingGitStatusPrefetch.at <= GIT_STATUS_PREFETCH_TTL_MS
+    const hasFreshSnapshot =
+      state.gitStatusReadAtCompaction !== null &&
+      state.gitStatusReadAtCompaction.cwd === cwd &&
+      now - state.gitStatusReadAtCompaction.at <= GIT_STATUS_PREFETCH_TTL_MS
+    if (hasFreshPending || hasFreshSnapshot) {
+      return
+    }
+  }
+
+  getGitStatus.cache.clear?.()
+  getSystemContext.cache.clear?.()
   const at = Date.now()
   state.gitStatusReadAtCompaction = { at, cwd }
   const promise = fetcher()
@@ -380,6 +411,17 @@ export function prefetchGitStatusForCompaction(
     at,
     cwd,
   }
+}
+
+export function isGitStatusSlowBackoffActive(cwd: string = getCwd()): boolean {
+  const until = getContextSessionState().gitStatusSlowUntil.get(cwd) ?? 0
+  return Date.now() < until
+}
+
+export function getEffectiveGitStatusBudgetMs(cwd: string = getCwd()): number {
+  return isGitStatusSlowBackoffActive(cwd)
+    ? GIT_STATUS_SLOW_WAIT_MS
+    : GIT_STATUS_TIMEOUT_MS
 }
 
 export function getGitStatusReadAtCompactionForTesting(): {
@@ -407,18 +449,50 @@ async function getGitStatusWithBudgetOutcome(
   ) {
     return { value: state.gitStatusReadAtCompaction.value, timedOut: false }
   }
-  if (budgetMs <= 0) return { value: null, timedOut: true }
+  const hasInFlightPrefetch =
+    fetcher === getGitStatus &&
+    state.pendingGitStatusPrefetch !== null &&
+    state.pendingGitStatusPrefetch.cwd === cwd &&
+    Date.now() - state.pendingGitStatusPrefetch.at <= GIT_STATUS_PREFETCH_TTL_MS
+  const effectiveBudgetMs =
+    budgetMs <= 0
+      ? budgetMs
+      : !hasInFlightPrefetch && isGitStatusSlowBackoffActive(cwd)
+        ? Math.min(budgetMs, GIT_STATUS_SLOW_WAIT_MS)
+        : budgetMs
+  if (effectiveBudgetMs <= 0) return { value: null, timedOut: true }
+
+  const pendingPromise = hasInFlightPrefetch
+    ? state.pendingGitStatusPrefetch!.promise
+    : fetcher()
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     const outcome = await Promise.race([
-      fetcher().catch(() => null),
+      pendingPromise.catch(() => null),
       new Promise<typeof GIT_STATUS_BUDGET_TIMED_OUT>(resolve => {
-        timer = setTimeout(() => resolve(GIT_STATUS_BUDGET_TIMED_OUT), budgetMs)
+        timer = setTimeout(
+          () => resolve(GIT_STATUS_BUDGET_TIMED_OUT),
+          effectiveBudgetMs,
+        )
         timer.unref?.()
       }),
     ])
     if (outcome === GIT_STATUS_BUDGET_TIMED_OUT) {
+      if (!isGitStatusSlowBackoffActive(cwd)) {
+        state.gitStatusSlowUntil.set(
+          cwd,
+          Date.now() + GIT_STATUS_SLOW_BACKOFF_MS,
+        )
+      }
       return { value: null, timedOut: true }
+    }
+    if (
+      hasInFlightPrefetch &&
+      state.pendingGitStatusPrefetch?.promise === pendingPromise
+    ) {
+      state.pendingGitStatusPrefetch = null
+    } else if (!hasInFlightPrefetch) {
+      state.gitStatusSlowUntil.delete(cwd)
     }
     return { value: outcome, timedOut: false }
   } finally {
@@ -449,6 +523,7 @@ export function clearGitStatusPrefetchForTesting(): void {
   state.pendingGitStatusPrefetch = null
   state.gitStatusReadAtCompaction = null
   state.useShortGitStatusBudgetOnce = false
+  state.gitStatusSlowUntil.clear()
 }
 
 /**

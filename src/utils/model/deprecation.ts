@@ -4,14 +4,25 @@
  * Contains information about deprecated models and their retirement dates.
  */
 
+import { isModelAlias } from './aliases.js'
 import { firstPartyNameToCanonical } from './canonicalName.js'
+import {
+  isLegacyModelRemapEnabled,
+  parseUserSpecifiedModel,
+} from './parseUserModel.js'
 import { type APIProvider, getAPIProvider } from './providers.js'
+
+type DeprecationCopy =
+  | { kind: 'none' }
+  | { kind: 'remap'; remappedTo: string }
+  | { kind: 'retirement'; retirementDate: string; isPast: boolean }
 
 type DeprecatedModelInfo = {
   isDeprecated: true
   modelName: string
   retirementDate: string
   isPast: boolean
+  copy: DeprecationCopy
 }
 
 type NotDeprecatedInfo = {
@@ -25,6 +36,8 @@ type DeprecationEntry = {
   modelName: string
   /** Retirement dates by provider (null = not deprecated for that provider) */
   retirementDates: Partial<Record<APIProvider, string | null>>
+  /** Official 2.1.337 (#218 `uE.remappedTo`): legacy model remapped to a newer model on firstParty. */
+  remappedTo?: string
 }
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000
@@ -36,6 +49,7 @@ const ONE_DAY_MS = 24 * 60 * 60 * 1000
 const DEPRECATED_MODELS: Record<string, DeprecationEntry> = {
   'claude-opus-4-1': {
     modelName: 'Claude Opus 4.1',
+    remappedTo: 'Claude Opus',
     retirementDates: {
       firstParty: null,
       bedrock: null,
@@ -49,6 +63,7 @@ const DEPRECATED_MODELS: Record<string, DeprecationEntry> = {
   },
   'claude-opus-4-0': {
     modelName: 'Claude Opus 4',
+    remappedTo: 'Claude Opus',
     retirementDates: {
       firstParty: 'June 15, 2026',
       bedrock: 'May 31, 2026',
@@ -140,8 +155,25 @@ const DEPRECATED_MODELS: Record<string, DeprecationEntry> = {
   },
 }
 
-function normalizeDeprecationCanonicalKey(modelId: string): string {
+const LEGACY_REMAPPED_CANONICAL_KEYS = new Set([
+  'claude-opus-4-0',
+  'claude-opus-4-1',
+])
+
+function resolveAliasForDeprecation(modelId: string): string {
   const stripped = modelId
+    .replace(/\[1m\]$/i, '')
+    .trim()
+    .toLowerCase()
+  if (isModelAlias(stripped)) {
+    return parseUserSpecifiedModel(stripped)
+  }
+  return modelId
+}
+
+function normalizeDeprecationCanonicalKey(modelId: string): string {
+  const resolved = resolveAliasForDeprecation(modelId)
+  const stripped = resolved
     .replace(/\[1m\]$/i, '')
     .trim()
     .toLowerCase()
@@ -171,7 +203,7 @@ function isRetirementDatePast(retirementDate: string, nowMs: number): boolean {
 }
 
 /**
- * Check if a model is deprecated and get its deprecation info (official `bi`).
+ * Check if a model is deprecated and get its deprecation info (official `Ba`).
  */
 export function getDeprecatedModelInfo(
   modelId: string,
@@ -179,33 +211,53 @@ export function getDeprecatedModelInfo(
   provider: APIProvider = getAPIProvider(),
 ): DeprecationInfo {
   const key = normalizeDeprecationCanonicalKey(modelId)
+  const isRemapped =
+    provider === 'firstParty' &&
+    isLegacyModelRemapEnabled() &&
+    LEGACY_REMAPPED_CANONICAL_KEYS.has(key)
   const direct = Object.hasOwn(DEPRECATED_MODELS, key)
     ? DEPRECATED_MODELS[key]
     : undefined
   if (direct) {
     const retirementDate = direct.retirementDates[provider]
+    if (isRemapped && direct.remappedTo) {
+      const isPast = retirementDate
+        ? isRetirementDatePast(retirementDate, nowMs)
+        : false
+      return {
+        isDeprecated: true,
+        modelName: direct.modelName,
+        retirementDate: retirementDate ?? '',
+        isPast,
+        copy: { kind: 'remap', remappedTo: direct.remappedTo },
+      }
+    }
     if (retirementDate) {
+      const isPast = isRetirementDatePast(retirementDate, nowMs)
       return {
         isDeprecated: true,
         modelName: direct.modelName,
         retirementDate,
-        isPast: isRetirementDatePast(retirementDate, nowMs),
+        isPast,
+        copy: { kind: 'retirement', retirementDate, isPast },
       }
     }
     return { isDeprecated: false }
   }
 
-  const lowercaseModelId = modelId.toLowerCase()
+  const lowercaseModelId = resolveAliasForDeprecation(modelId).toLowerCase()
   for (const [entryKey, value] of Object.entries(DEPRECATED_MODELS)) {
     const retirementDate = value.retirementDates[provider]
     if (!lowercaseModelId.includes(entryKey) || !retirementDate) {
       continue
     }
+    const isPast = isRetirementDatePast(retirementDate, nowMs)
     return {
       isDeprecated: true,
       modelName: value.modelName,
       retirementDate,
-      isPast: isRetirementDatePast(retirementDate, nowMs),
+      isPast,
+      copy: { kind: 'retirement', retirementDate, isPast },
     }
   }
 
@@ -213,8 +265,8 @@ export function getDeprecatedModelInfo(
 }
 
 /**
- * Official 2.1.334 `AD(e)`: true when the model's retirement date for the
- * current provider has already passed.
+ * Official 2.1.337 `pU(e)` (#218): true when the model (after resolving
+ * aliases) is retired for the current provider or legacy-remapped (`kind === 'remap'`).
  */
 export function isModelRetired(
   modelId: string,
@@ -222,7 +274,15 @@ export function isModelRetired(
   provider: APIProvider = getAPIProvider(),
 ): boolean {
   const info = getDeprecatedModelInfo(modelId, nowMs, provider)
-  return info.isDeprecated && info.isPast
+  if (!info.isDeprecated) return false
+  switch (info.copy.kind) {
+    case 'remap':
+      return true
+    case 'retirement':
+      return info.copy.isPast
+    case 'none':
+      return false
+  }
 }
 
 /**

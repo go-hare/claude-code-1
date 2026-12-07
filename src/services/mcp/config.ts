@@ -1173,10 +1173,38 @@ export function isMcpServerDenied(
   return false
 }
 
+type EnterpriseAdminConsoleMcpSettings = SettingsJson & {
+  mcp?: {
+    localStdioEnabled?: boolean
+    allowedPluginServers?: ReadonlyArray<string | { serverUrl: string }>
+  }
+  localStdioEnabled?: boolean
+  /** Official flat key for `mcp.localStdioEnabled` (`chunk-j1mrqvph.js@420317`) */
+  isLocalDevMcpEnabled?: boolean
+  /** Official flat key for `mcp.allowedPluginServers` (`chunk-j1mrqvph.js@421038`) */
+  allowedPluginMcpServers?: ReadonlyArray<string | { serverUrl: string }>
+}
+
+function normalizeAllowedPluginServers(
+  entries: ReadonlyArray<string | { serverUrl: string }> | undefined,
+): ReadonlyArray<{ serverUrl: string }> | undefined {
+  if (!entries) return undefined
+  const out: Array<{ serverUrl: string }> = []
+  for (const entry of entries) {
+    if (typeof entry === 'string') {
+      out.push({ serverUrl: entry })
+    } else if (entry && typeof entry.serverUrl === 'string') {
+      out.push({ serverUrl: entry.serverUrl })
+    }
+  }
+  return out
+}
+
 /**
  * Official 2.1.335 (#77, `chunk-cgz8axyw.js@7232–7420` `be(e, o)`):
- * Project Enterprise Admin Console MCP policy settings (`localStdioEnabled` and
- * `allowedPluginServers`) into managed MCP settings overrides.
+ * Project Enterprise Admin Console MCP policy settings (`localStdioEnabled` /
+ * flat `isLocalDevMcpEnabled` and `allowedPluginServers` / flat
+ * `allowedPluginMcpServers`) into managed MCP settings overrides.
  * When `localStdioEnabled === false`, sets
  * `{ strictPluginOnlyCustomization: ['mcp'], allowedMcpServers: [{ serverUrl: '*' }], allowManagedMcpServersOnly: true }`
  * so local stdio MCP servers are blocked unless explicitly named in the admin allowlist.
@@ -1184,7 +1212,9 @@ export function isMcpServerDenied(
 export function projectEnterpriseAdminConsoleMcpPolicy(
   mcpPolicy: {
     localStdioEnabled?: boolean
-    allowedPluginServers?: ReadonlyArray<{ serverUrl: string }>
+    isLocalDevMcpEnabled?: boolean
+    allowedPluginServers?: ReadonlyArray<string | { serverUrl: string }>
+    allowedPluginMcpServers?: ReadonlyArray<string | { serverUrl: string }>
   },
   options?: { thirdParty?: boolean; policyActive?: boolean },
 ): {
@@ -1192,8 +1222,13 @@ export function projectEnterpriseAdminConsoleMcpPolicy(
   allowedMcpServers?: Array<{ serverUrl: string }>
   allowManagedMcpServersOnly?: boolean
 } {
+  const effectiveLocalStdioEnabled =
+    mcpPolicy.localStdioEnabled ?? mcpPolicy.isLocalDevMcpEnabled
+  const normalizedPluginServers = normalizeAllowedPluginServers(
+    mcpPolicy.allowedPluginServers ?? mcpPolicy.allowedPluginMcpServers,
+  )
   const pluginServers = options?.thirdParty
-    ? mcpPolicy.allowedPluginServers
+    ? normalizedPluginServers
     : undefined
   if (pluginServers) {
     return {
@@ -1209,13 +1244,51 @@ export function projectEnterpriseAdminConsoleMcpPolicy(
   }
   return {
     strictPluginOnlyCustomization: ['mcp'],
-    ...(mcpPolicy.localStdioEnabled === false
+    ...(effectiveLocalStdioEnabled === false
       ? {
           allowedMcpServers: [{ serverUrl: '*' }],
           allowManagedMcpServersOnly: true,
         }
       : {}),
   }
+}
+
+function getProjectedEnterpriseAdminMcpPolicy(
+  settings: EnterpriseAdminConsoleMcpSettings | undefined,
+): ReturnType<typeof projectEnterpriseAdminConsoleMcpPolicy> | undefined {
+  if (!settings) return undefined
+  const localStdioEnabled =
+    settings.localStdioEnabled ??
+    settings.mcp?.localStdioEnabled ??
+    settings.isLocalDevMcpEnabled
+  const allowedPluginServers = normalizeAllowedPluginServers(
+    settings.mcp?.allowedPluginServers ?? settings.allowedPluginMcpServers,
+  )
+  if (localStdioEnabled === undefined && allowedPluginServers === undefined) {
+    return undefined
+  }
+  return projectEnterpriseAdminConsoleMcpPolicy(
+    {
+      localStdioEnabled,
+      allowedPluginServers,
+    },
+    {
+      thirdParty: allowedPluginServers !== undefined,
+      policyActive:
+        localStdioEnabled === false || doesEnterpriseMcpConfigExist(),
+    },
+  )
+}
+
+function isMcpRestrictedToPluginOnly(): boolean {
+  if (isRestrictedToPluginOnly('mcp')) {
+    return true
+  }
+  const policySettings = getSettingsForSource('policySettings') as
+    | EnterpriseAdminConsoleMcpSettings
+    | undefined
+  const projected = getProjectedEnterpriseAdminMcpPolicy(policySettings)
+  return projected?.strictPluginOnlyCustomization?.includes('mcp') === true
 }
 
 /**
@@ -1278,30 +1351,9 @@ export function isMcpServerAllowedByPolicy(
     return true
   }
 
-  const rawSettings = getMcpAllowlistSettings() as SettingsJson & {
-    mcp?: {
-      localStdioEnabled?: boolean
-      allowedPluginServers?: ReadonlyArray<{ serverUrl: string }>
-    }
-    localStdioEnabled?: boolean
-  }
-  const hasAdminMcpPolicy =
-    rawSettings.localStdioEnabled !== undefined ||
-    rawSettings.mcp?.localStdioEnabled !== undefined ||
-    rawSettings.mcp?.allowedPluginServers !== undefined
-  const projectedAdminPolicy = hasAdminMcpPolicy
-    ? projectEnterpriseAdminConsoleMcpPolicy(
-        {
-          localStdioEnabled:
-            rawSettings.localStdioEnabled ?? rawSettings.mcp?.localStdioEnabled,
-          allowedPluginServers: rawSettings.mcp?.allowedPluginServers,
-        },
-        {
-          thirdParty: rawSettings.mcp?.allowedPluginServers !== undefined,
-          policyActive: true,
-        },
-      )
-    : undefined
+  const rawSettings =
+    getMcpAllowlistSettings() as EnterpriseAdminConsoleMcpSettings
+  const projectedAdminPolicy = getProjectedEnterpriseAdminMcpPolicy(rawSettings)
   const effectiveAllowedMcpServers =
     rawSettings.allowedMcpServers ?? projectedAdminPolicy?.allowedMcpServers
 
@@ -2086,7 +2138,7 @@ export function getMcpServerPolicyBlockReason(
   if (scope !== 'user' && scope !== 'project' && scope !== 'local') {
     return null
   }
-  if (doesEnterpriseMcpConfigExist() || isRestrictedToPluginOnly('mcp')) {
+  if (doesEnterpriseMcpConfigExist() || isMcpRestrictedToPluginOnly()) {
     return 'managed-policy'
   }
   if (scope === 'project') {
@@ -2109,6 +2161,9 @@ export function getMcpConfigByName(name: string): ScopedMcpServerConfig | null {
   // plugin-only, only enterprise servers are reachable by name. User/project/local
   // servers are blocked — same as getClaudeCodeMcpConfigs().
   if (doesEnterpriseMcpConfigExist() || isRestrictedToPluginOnly('mcp')) {
+    return enterpriseServers[name] ?? null
+  }
+  if (isMcpRestrictedToPluginOnly()) {
     return enterpriseServers[name] ?? null
   }
 
@@ -2172,7 +2227,7 @@ export async function getClaudeCodeMcpConfigs(
 
   // Load other scopes — unless the managed policy locks MCP to plugin-only.
   // Unlike the enterprise-exclusive block above, this keeps plugin servers.
-  const mcpLocked = isRestrictedToPluginOnly('mcp')
+  const mcpLocked = isMcpRestrictedToPluginOnly()
   const noServers: { servers: Record<string, ScopedMcpServerConfig> } = {
     servers: Object.create(null),
   }
@@ -3072,38 +3127,14 @@ export const doesEnterpriseMcpConfigExist: (() => boolean) & {
  */
 export function shouldAllowManagedMcpServersOnly(): boolean {
   const policySettings = getSettingsForSource('policySettings') as
-    | (SettingsJson & {
-        mcp?: {
-          localStdioEnabled?: boolean
-          allowedPluginServers?: ReadonlyArray<{ serverUrl: string }>
-        }
-        localStdioEnabled?: boolean
-      })
+    | EnterpriseAdminConsoleMcpSettings
     | undefined
   if (policySettings?.allowManagedMcpServersOnly === true) {
     return true
   }
-  if (
-    policySettings &&
-    (policySettings.localStdioEnabled !== undefined ||
-      policySettings.mcp?.localStdioEnabled !== undefined ||
-      policySettings.mcp?.allowedPluginServers !== undefined)
-  ) {
-    const projected = projectEnterpriseAdminConsoleMcpPolicy(
-      {
-        localStdioEnabled:
-          policySettings.localStdioEnabled ??
-          policySettings.mcp?.localStdioEnabled,
-        allowedPluginServers: policySettings.mcp?.allowedPluginServers,
-      },
-      {
-        thirdParty: policySettings.mcp?.allowedPluginServers !== undefined,
-        policyActive: true,
-      },
-    )
-    if (projected.allowManagedMcpServersOnly === true) {
-      return true
-    }
+  const projected = getProjectedEnterpriseAdminMcpPolicy(policySettings)
+  if (projected?.allowManagedMcpServersOnly === true) {
+    return true
   }
   return false
 }

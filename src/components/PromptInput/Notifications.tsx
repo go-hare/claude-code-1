@@ -29,6 +29,10 @@ import { PROPORTION_MARK } from '../../constants/figures.js';
 import { uniq } from '../../utils/array.js';
 import { logForDebugging } from '../../utils/debug.js';
 import { qre, tellerOf } from '../../utils/plugins/pluginDrawError.js';
+import {
+  getDeferredToastsBehindWarning,
+  releaseDeferredToastsAfterWarning,
+} from '../../utils/plugins/functionHooks/runtimeWave337.js';
 import { useAppState } from 'src/state/AppState.js';
 import { useVoiceState } from '../../context/voice.js';
 import type { VerificationStatus } from '../../hooks/useApiKeyVerification.js';
@@ -216,6 +220,21 @@ export function stripSpoofedProportionMark(text: string): string {
 }
 
 /**
+ * Official 2.1.337 (#62) `DIr` (`chunk-26j3170k.js@8542`): detect whether a
+ * notification represents a warning/error notice that non-fullscreen mod toasts
+ * must wait behind.
+ */
+export function isWarningNotification(notice: Notification | null | undefined): boolean {
+  if (!notice) return false;
+  if (notice.kind === 'warning') return true;
+  if (notice.color === 'warning' || notice.color === 'error') return true;
+  if ('segments' in notice && notice.segments.some(seg => seg.color === 'warning' || seg.color === 'error')) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Official 2.1.337 (#62): outside fullscreen, plugin toasts wait behind any
  * active warning/error notice (and pause their countdown until shown).
  */
@@ -262,8 +281,8 @@ function useToastPause(): boolean {
   const hasActiveWarning = useAppState(
     s =>
       (s.notifications.pinned?.length ?? 0) > 0 ||
-      s.notifications.current?.color === 'warning' ||
-      s.notifications.current?.color === 'error',
+      isWarningNotification(s.notifications.current) ||
+      s.notifications.queue.some(isWarningNotification),
   );
   const paused =
     panePaused ||
@@ -277,6 +296,11 @@ function useToastPause(): boolean {
       pauseToasts(false);
     };
   }, [paused]);
+  useEffect(() => {
+    if (!hasActiveWarning && getDeferredToastsBehindWarning().length > 0) {
+      releaseDeferredToastsAfterWarning();
+    }
+  }, [hasActiveWarning]);
   return paused;
 }
 
@@ -339,7 +363,7 @@ function ToastBox({
       }}
       onClick={event => {
         event.stopImmediatePropagation();
-        if (event.isWindowActivation) return;
+        if (event.isWindowActivation || event.trailsPointerPress) return;
         dismissToastItem(toast.id);
       }}
     >

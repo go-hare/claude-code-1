@@ -692,6 +692,70 @@ export function clearFullPaneClosedAt(paneId?: string): void {
   }
 }
 
+export type PluginToastQueueEntry = {
+  key: string
+  priority?: 'low' | 'medium' | 'high' | 'immediate'
+}
+
+export type NonFullscreenPluginToastPlan = {
+  isWaiting: boolean
+  givesWay?: string
+  isCutShort: boolean
+}
+
+const PLUGIN_TOAST_QUEUE_CAP = 50
+
+/**
+ * Official 2.1.337 (#62) `Bwc` (`chunk-872997pb.js@1913250`): decide whether a
+ * non-fullscreen mod toast must wait behind an active/queued warning or another
+ * plugin's toast, and which older toast from the same plugin gives way.
+ */
+export function planNonFullscreenPluginToast(
+  state: {
+    current: PluginToastQueueEntry | null
+    queue: readonly PluginToastQueueEntry[]
+    isHeld: boolean
+    isWarningShown: boolean
+    isWarningWaiting: boolean
+  },
+  plugin: string,
+  ownerOfKey: (key: string | undefined) => string | undefined,
+): NonFullscreenPluginToastPlan {
+  if (state.isHeld) {
+    const samePlugin = state.queue.filter(
+      item => ownerOfKey(item.key) === plugin,
+    )
+    return {
+      isWaiting: false,
+      givesWay:
+        samePlugin.length < PLUGIN_TOAST_QUEUE_CAP
+          ? undefined
+          : samePlugin[0]?.key,
+      isCutShort: false,
+    }
+  }
+  const currentOwner = ownerOfKey(state.current?.key)
+  const samePluginShown = currentOwner === plugin
+  const isWaiting =
+    state.isWarningShown ||
+    state.isWarningWaiting ||
+    (currentOwner !== undefined && !samePluginShown) ||
+    state.queue.some(item => ownerOfKey(item.key) !== undefined)
+  const isCutShort = !isWaiting && samePluginShown
+  let givesWay: string | undefined
+  if (isCutShort) {
+    givesWay = state.current?.key
+  } else {
+    for (let i = state.queue.length - 1; i >= 0; i--) {
+      if (ownerOfKey(state.queue[i]?.key) === plugin) {
+        givesWay = state.queue[i]?.key
+        break
+      }
+    }
+  }
+  return { isWaiting, givesWay, isCutShort }
+}
+
 export function recordDeferredToastBehindWarning(
   meta: Omit<DeferredToastMetadata, 'enqueuedAt' | 'deferBehindWarning'>,
   opts: { isFullscreen?: boolean; hasActiveWarning?: boolean } = {},

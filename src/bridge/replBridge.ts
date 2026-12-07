@@ -16,6 +16,7 @@ import {
 } from '../services/analytics/index.js'
 import { registerCleanup } from '../utils/cleanupRegistry.js'
 import {
+  createBridgeSideQuestionHandler,
   handleIngressMessage,
   handleServerControlRequest,
   makeResultMessage,
@@ -23,6 +24,7 @@ import {
   isEligibleBridgeMessage,
   extractTitleText,
   BoundedUUIDSet,
+  type ServerControlRequestHandlers,
 } from './bridgeMessaging.js'
 import {
   clearBridgeSessionMeta,
@@ -369,6 +371,10 @@ export type BridgeCoreParams = {
   ) => { ok: true } | { ok: false; error: string }
   /** densable 2.1.247 `onGetWorkspaceDiff` — RC working-tree diff pull. */
   onGetWorkspaceDiff?: (signal: AbortSignal) => Promise<unknown>
+  /** Official 2.1.336 (#163): Remote Control `/btw` (`side_question`) handler override. */
+  onSideQuestion?: ServerControlRequestHandlers['onSideQuestion']
+  /** Official 2.1.336 (#163): fallback CacheSafeParams builder for `/btw` before any turn completes. */
+  buildFallbackParams?: ServerControlRequestHandlers['buildFallbackParams']
   onStateChange?: (state: BridgeState, detail?: string) => void
   /**
    * Fires on each real user message to flow through writeMessages() until
@@ -488,6 +494,8 @@ export async function initBridgeCore(
     onSetMcpPermissionModeOverride,
     onRenameSession,
     onGetWorkspaceDiff,
+    onSideQuestion: onSideQuestionParam,
+    buildFallbackParams: buildFallbackParamsParam,
     onStateChange,
     onUserMessage,
     perpetual,
@@ -499,6 +507,10 @@ export async function initBridgeCore(
   // densable Qt: B??!1 / He on handle for left-arrow rit
   const outboundOnly = outboundOnlyParam ?? false
   const sessionGroupingId = sessionGroupingIdParam
+  const liveBridgeMessages: Message[] = initialMessages
+    ? [...initialMessages]
+    : []
+  const cancellableControlRequests = new Map<string, AbortController>()
 
   const seq = nextInitSequence()
 
@@ -1524,6 +1536,12 @@ export async function initBridgeCore(
             )
           }
         }
+        const sideQuestionWiring = createBridgeSideQuestionHandler({
+          onSideQuestion: onSideQuestionParam,
+          buildFallbackParams: buildFallbackParamsParam,
+          getLiveMessages: () => liveBridgeMessages,
+          isEnded: () => teardownStarted,
+        })
         handleServerControlRequest(request, {
           transport,
           sessionId: currentSessionId,
@@ -1535,6 +1553,9 @@ export async function initBridgeCore(
           onSetMcpPermissionModeOverride,
           onRenameSession,
           onGetWorkspaceDiff,
+          onSideQuestion: sideQuestionWiring.onSideQuestion,
+          buildFallbackParams: sideQuestionWiring.buildFallbackParams,
+          cancellableRequests: cancellableControlRequests,
         })
       }
 
@@ -2198,6 +2219,7 @@ export async function initBridgeCore(
           !recentPostedUUIDs.has(m.uuid),
       )
       if (filtered.length === 0) return
+      liveBridgeMessages.push(...filtered)
       turnEnded = false
 
       // Fire onUserMessage for title derivation. Scan before the flushGate

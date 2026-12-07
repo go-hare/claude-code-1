@@ -713,7 +713,7 @@ function collectNotifiedFromContent(
 ): void {
   // densable Yi — join then one co/R (not per-slice).
   leftoverApplyOrphanSummaryMarkers(
-    leftoverCo(contentTextSlices(content).join('\n'), notified),
+    leftoverCo(contentTextSlices(content).join('\n'), notified, maps.shell),
     maps,
     notified,
   )
@@ -1127,7 +1127,7 @@ export function scanAsyncAgentsFromMessages(
       typeof d.attachment.prompt === 'string'
     ) {
       leftoverApplyOrphanSummaryMarkers(
-        leftoverCo(d.attachment.prompt, notifiedTaskIds),
+        leftoverCo(d.attachment.prompt, notifiedTaskIds, bgShells),
         {
           agent: asyncAgents,
           shell: bgShells,

@@ -103,7 +103,11 @@ export async function waitForHeadlessPluginInstallDrain(
  */
 async function recordEnabledPluginsForHeadless(
   fetchMissing: boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) {
+    return
+  }
   if (process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC) {
     logForDebugging(
       'installPluginsForHeadless: not recording enabled plugins: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is set; the next start records them',
@@ -121,7 +125,11 @@ async function recordEnabledPluginsForHeadless(
   const hostState = getHeadlessPluginInstallHostState()
   const recordPromise = withDiagnosticsTiming(
     'headless_enabled_plugins_record',
-    () => migrateFromEnabledPlugins({ fetchMissing }),
+    () =>
+      migrateFromEnabledPlugins({
+        fetchMissing,
+        ...(signal ? { canRecordNow: () => !signal.aborted } : {}),
+      }),
   ).catch(err => {
     logForDebugging(
       `installPluginsForHeadless: failed to record enabled plugins: ${err instanceof Error ? err.message : String(err)}`,
@@ -155,11 +163,19 @@ async function recordEnabledPluginsForHeadless(
 export function installPluginsForHeadless(opts?: {
   /** Official 2.1.328 (#643/#644): fetch missing managed external git plugins in background. Default true. */
   fetchMissing?: boolean
+  /** Official 2.1.335 (#89) / 2.1.336 (#187): abort signal to cancel in-flight headless plugin fetches on `-p` exit. */
+  signal?: AbortSignal
 }): Promise<boolean> {
+  if (opts?.signal?.aborted) {
+    return Promise.resolve(false)
+  }
   const hostState = getHeadlessPluginInstallHostState()
-  const run = (hostState.headlessInstallPass ?? Promise.resolve()).then(() =>
-    runInstallPluginsForHeadless(opts),
-  )
+  const run = (hostState.headlessInstallPass ?? Promise.resolve()).then(() => {
+    if (opts?.signal?.aborted) {
+      return false
+    }
+    return runInstallPluginsForHeadless(opts)
+  })
   hostState.headlessInstallPass = run.then(
     () => undefined,
     () => undefined,
@@ -169,7 +185,12 @@ export function installPluginsForHeadless(opts?: {
 
 async function runInstallPluginsForHeadless(opts?: {
   fetchMissing?: boolean
+  signal?: AbortSignal
 }): Promise<boolean> {
+  const signal = opts?.signal
+  if (signal?.aborted) {
+    return false
+  }
   const zipCacheMode = isPluginZipCacheEnabled()
   logForDebugging(
     `installPluginsForHeadless: starting${zipCacheMode ? ' (zip cache mode)' : ''}`,
@@ -188,6 +209,9 @@ async function runInstallPluginsForHeadless(opts?: {
   if (seedChanged) {
     clearMarketplacesCache()
     clearPluginCache('headlessPluginInstall: seed marketplaces registered')
+  }
+  if (signal?.aborted) {
+    return seedChanged
   }
 
   // Ensure zip cache directory structure exists
@@ -236,7 +260,7 @@ async function runInstallPluginsForHeadless(opts?: {
   try {
     if (declaredCount === 0) {
       logForDebugging('installPluginsForHeadless: no marketplaces declared')
-    } else {
+    } else if (!signal?.aborted) {
       // Reconcile declared marketplaces (settings intent + implicit official)
       // with materialized state. Zip cache: skip unsupported source types.
       const reconcileResult = await withDiagnosticsTiming(
@@ -246,10 +270,13 @@ async function runInstallPluginsForHeadless(opts?: {
             suppressFailureWarningWhenNoEnabledPluginMissing: Boolean(
               process.env.CLAUDE_CODE_REMOTE,
             ),
-            skip: zipCacheMode
-              ? (_name, source) =>
-                  !isMarketplaceSourceSupportedByZipCache(source)
-              : undefined,
+            skip:
+              zipCacheMode || signal
+                ? (_name, source) =>
+                    Boolean(signal?.aborted) ||
+                    (zipCacheMode &&
+                      !isMarketplaceSourceSupportedByZipCache(source))
+                : undefined,
             onProgress: event => {
               if (event.type === 'installed') {
                 logForDebugging(
@@ -283,12 +310,15 @@ async function runInstallPluginsForHeadless(opts?: {
       // Plugin caching is the loader's job — after caches clear, the caller's
       // refreshPluginState() → loadAllPlugins() will cache any missing plugins
       // from the newly-materialized marketplaces.
-      if (marketplacesChanged > 0) {
+      if (marketplacesChanged > 0 && !signal?.aborted) {
         clearMarketplacesCache()
         // Official 2.1.328 (#644): record enabled plugins right after fresh git
         // marketplaces reconcile (and kick off background git fetches for #643)
         // so managed-settings plugins load on the next/current session quickly.
-        await recordEnabledPluginsForHeadless(opts?.fetchMissing !== false)
+        await recordEnabledPluginsForHeadless(
+          opts?.fetchMissing !== false,
+          signal,
+        )
         clearPluginCache('headlessPluginInstall: marketplaces reconciled')
         pluginsChanged = true
       }
@@ -296,11 +326,19 @@ async function runInstallPluginsForHeadless(opts?: {
       metrics.marketplaces_installed = marketplacesChanged
     }
 
+    if (signal?.aborted) {
+      return pluginsChanged
+    }
+
     // Zip cache: save marketplace JSONs for offline access on ephemeral containers.
     // Runs unconditionally so that steady-state containers (all plugins installed)
     // still sync marketplace data that may have been cloned in a previous run.
     if (zipCacheMode) {
       await syncMarketplacesToZipCache()
+    }
+
+    if (signal?.aborted) {
+      return pluginsChanged
     }
 
     // Delisting enforcement
@@ -336,8 +374,8 @@ async function runInstallPluginsForHeadless(opts?: {
  * request.
  */
 export function scheduleHeadlessBackgroundPluginFetch(
-  runner: (signal: AbortSignal) => Promise<unknown> = () =>
-    installPluginsForHeadless(),
+  runner: (signal: AbortSignal) => Promise<unknown> = signal =>
+    installPluginsForHeadless({ signal }),
 ): {
   started: boolean
   abort: () => void

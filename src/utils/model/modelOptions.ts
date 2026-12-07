@@ -812,11 +812,31 @@ function applyCuratedModelPickerOptions(options: ModelOption[]): ModelOption[] {
     return options
   }
 
-  const curated: ModelOption[] = picker.options.map(row => ({
-    value: row.model,
-    label: row.label?.trim() || row.model,
-    description: row.description?.trim() || `Custom model (${row.model})`,
-  }))
+  // Official 2.1.337 (#218 `Jn` in `chunk-y1h1wpsy.js@30726`):
+  // Filter every curated entry through `isModelOptionEligibleForPicker` (which
+  // rejects retired and disallowed models) and deduplicate trimmed model IDs.
+  const seen = new Set<string>()
+  const curated: ModelOption[] = []
+  for (const row of picker.options) {
+    const trimmed = row.model.trim()
+    if (
+      !trimmed ||
+      seen.has(trimmed) ||
+      !isModelOptionEligibleForPicker(trimmed)
+    ) {
+      continue
+    }
+    seen.add(trimmed)
+    const known = getKnownModelOption(trimmed)
+    curated.push({
+      value: trimmed,
+      label: row.label?.trim() || known?.label || trimmed,
+      description: row.description?.trim() || `Custom model (${trimmed})`,
+    })
+  }
+  if (curated.length === 0) {
+    return options
+  }
 
   // densable: replaceBuiltInOptions keeps only Default (value===null) + curated.
   if (picker.replaceBuiltInOptions === true) {
@@ -908,14 +928,18 @@ export function getModelOptions(fastMode = false): ModelOption[] {
   }
 
   // Official 2.1.336 (#218 `chunk-y1h1wpsy.js@30726`): omit retired models
-  // from `/model` options, while keeping the currently active model below.
+  // from `/model` options, apply curated `modelPicker.options` BEFORE active
+  // model insertion so the active model is preserved even when
+  // `replaceBuiltInOptions: true`.
   const activeModel =
     getUserSpecifiedModelSetting() ?? getInitialMainLoopModel() ?? null
-  const activeFilteredOptions = options.filter(
-    opt =>
-      opt.value === null ||
-      opt.value === activeModel ||
-      isModelOptionEligibleForPicker(opt.value),
+  const activeFilteredOptions = applyCuratedModelPickerOptions(
+    options.filter(
+      opt =>
+        opt.value === null ||
+        opt.value === activeModel ||
+        isModelOptionEligibleForPicker(opt.value),
+    ),
   )
   options.length = 0
   options.push(...activeFilteredOptions)
@@ -1000,14 +1024,11 @@ function readGatewayModelOptionsFromCache(): ModelOption[] {
  * Always preserves the "Default" option (value: null).
  */
 function filterModelOptionsByAllowlist(options: ModelOption[]): ModelOption[] {
-  // densable 2.1.243 #2 — apply after built-in / gateway / env custom so
-  // replaceBuiltInOptions can hide those rows.
-  const curated = applyCuratedModelPickerOptions(options)
   const settings = getSettings_DEPRECATED() || {}
   if (!settings.availableModels) {
-    return curated
+    return options
   }
-  return curated.filter(
+  return options.filter(
     opt =>
       opt.value === null || (opt.value !== null && isModelAllowed(opt.value)),
   )

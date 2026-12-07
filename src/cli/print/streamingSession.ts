@@ -63,8 +63,11 @@ import {
   INTERRUPTED_RESULT_WAIT_MAX_MS,
   InterruptedResultWait,
   PreTurnInterruptSparesTracker,
+  ReadyIdleMonitor,
   SendNowAndDrainLatch,
+  shouldEnableReadyIdleMonitor,
   StopRetirementTracker,
+  writeReadyIdle,
 } from './wave337PrintRuntime.js'
 import {
   setHeldRequiresActionProvider,
@@ -1204,7 +1207,14 @@ export function runHeadlessStreaming<
     })
     .catch(() => {})
 
+  // Official 2.1.337 (#390, `chunk-nkdzmqz2.js@98602` & `chunk-84g9fb67.js@255780`):
+  // Emit `{ type: 'system', subtype: 'ready_idle' }\n` when a runner-managed
+  // headless session finishes startup/resume hydration with no running turn,
+  // no pending queued work, no waiting prompt, and no background task.
+  let readyIdleMonitor: ReadyIdleMonitor | undefined
+
   disposeSessionListeners = () => {
+    readyIdleMonitor?.cancel()
     transcriptMirrorDisposed = true
     transcriptMirrorOutput = null
     unsubscribeTranscriptMirror?.()
@@ -1266,6 +1276,33 @@ export function runHeadlessStreaming<
       },
     })
   })
+
+  if (shouldEnableReadyIdleMonitor({ sdkUrl: options.sdkUrl })) {
+    readyIdleMonitor = new ReadyIdleMonitor({
+      readState: () => ({
+        loop_waits: !streamCtx.running && !streamCtx.abortController,
+        reader_waits: !streamCtx.inputClosed,
+        stream_heard: true,
+        no_session_start: true,
+        no_turn_imminent:
+          getCommandQueueSnapshot().length === 0 &&
+          !streamCtx.sendNowDrainLatch.turnUnderWay,
+        no_prompt:
+          getSessionState() !== 'requires_action' &&
+          streamCtx.structuredIO.getFirstPendingActionDetails() === undefined,
+        no_mcp_request: true,
+        worker_idle: !streamCtx.running,
+        no_background_task: !getRunningTasks(streamCtx.getAppState()).some(t =>
+          isBackgroundTask(t),
+        ),
+      }),
+      hasWorkBegun: () =>
+        streamCtx.hookHeartbeatTurnId > 0 ||
+        streamCtx.running ||
+        streamCtx.sendNowDrainLatch.turnUnderWay,
+      say: () => writeReadyIdle(),
+    })
+  }
 
   startControlInputLoop(streamCtx)
 

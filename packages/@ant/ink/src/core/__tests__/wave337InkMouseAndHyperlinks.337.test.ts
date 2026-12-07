@@ -132,6 +132,14 @@ describe('Wave 2D (2.1.335-2.1.337) Ink mouse, hyperlinks, ANSI slice, SearchBox
     expect(() => gate.noteTakenPress(target, 1234)).not.toThrow()
   })
 
+  test('#200: Button drops clicks with trailsPointerPress=true as stray', async () => {
+    const src = await Bun.file(
+      new URL('../../components/Button.tsx', import.meta.url),
+    ).text()
+    expect(src).toContain('e.trailsPointerPress')
+    expect(src).toContain('e.dropAsStray()')
+  })
+
   test('#71: ProgressBar supports aria-label={false} and shade variant with mark', () => {
     const pillEl = ProgressBar({
       ratio: 0.42,

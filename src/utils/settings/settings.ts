@@ -66,6 +66,7 @@ import {
   applyRemoteSettingsConsentFreeIfEligible,
   getActiveRemoteSettings,
   getRemoteSettingsLoadStatus,
+  isSandboxedNonInteractiveRemoteSettingsSkip,
   layerMachineBeneathAdminConsolePolicy,
   markRemoteSettingsLoadCycleBegun,
   markRemoteSettingsLoadCycleEnded,
@@ -335,12 +336,15 @@ function resolvePolicySettingsWithEnvMerge(): {
   } else if (local.mdm) {
     winner = local.mdm
     winnerKind = 'mdm'
-    if (local.file) partlyApplied.push('managed-settings.json')
+    // Official 2.1.337 (#139/#196 `Lyl`): only classify secondary sources into
+    // `partlyApplied` when Enterprise Admin Console remote settings lead
+    // (`policyOnlyLeads`), and never include `hkcu` in `partlyApplied`.
+    if (local.file) skipped.push('managed-settings.json')
     if (local.hkcu) skipped.push('hkcu')
   } else if (local.file) {
     winner = local.file
     winnerKind = 'file'
-    if (local.hkcu) partlyApplied.push('hkcu')
+    if (local.hkcu) skipped.push('hkcu')
   }
 
   if (winnerKind === 'remote') {
@@ -358,6 +362,11 @@ function resolvePolicySettingsWithEnvMerge(): {
             userEnv: process.env,
           })
           Object.assign(extraBaseUrlEnv, resolved3p.env)
+          // Official 2.1.336 (#127): explicitly clear conflicting local
+          // credential keys so they cannot leak to a custom proxy base URL.
+          for (const clearedKey of resolved3p.clearedLocalCredentialKeys) {
+            extraBaseUrlEnv[clearedKey] = ''
+          }
         }
       }
       if (Object.keys(extraBaseUrlEnv).length > 0) {
@@ -419,9 +428,13 @@ export async function runRemoteSettingsLoadCycle(
   status: RemoteSettingsLoadStatus
 }> {
   markRemoteSettingsLoadCycleBegun()
-  setRemoteSettingsEligibilityMemo(opts.eligible)
+  const skippedSandboxed = isSandboxedNonInteractiveRemoteSettingsSkip({
+    isInteractive: opts.isInteractive,
+  })
+  const effectiveEligible = opts.eligible && !skippedSandboxed
+  setRemoteSettingsEligibilityMemo(effectiveEligible)
   try {
-    if (!opts.eligible) {
+    if (!effectiveEligible) {
       const status: RemoteSettingsLoadStatus = { state: 'ineligible' }
       setRemoteSettingsLoadStatus(status)
       return { applied: false, outcome: null, status }
@@ -507,6 +520,7 @@ export {
   getSkippedManagedSources,
   isCustomAdminConsoleProviderBaseUrl,
   isForceRemoteSettingsRefreshBlocking,
+  isSandboxedNonInteractiveRemoteSettingsSkip,
   layerMachineBeneathAdminConsolePolicy,
   markRemoteSettingsLoadCycleBegun,
   markRemoteSettingsLoadCycleEnded,

@@ -37,6 +37,8 @@ import { formatSessionFrameLiveCopy } from '../utils/bgCheckpoint.js';
 
 type Props = {
   messages: readonly BackgroundSeedMessage[];
+  /** Official 2.1.335 (#60): pre-`/background` leaf message UUID for parent transcript snapshot. */
+  leafUuid?: string;
   isMidTurn?: boolean;
   responseStreaming?: boolean;
   onDone: (message?: string) => void;
@@ -158,6 +160,8 @@ export async function runExitBackgroundHandoff(input: {
   seed: { intent: string; name?: string };
   /** Current REPL session to resume/fork. */
   resumeSessionId?: string;
+  /** Official 2.1.335 (#60): pre-`/background` leaf message UUID to anchor the forked snapshot. */
+  leafUuid?: string;
   isMidTurn?: boolean;
   tasks?: Record<string, unknown> | null;
   cwd?: string;
@@ -271,7 +275,13 @@ export async function runExitBackgroundHandoff(input: {
   // disk before passing `--resume <id> --fork-session`. Moving an empty
   // session to the background otherwise fails with "Couldn't load transcript
   // from file".
+  // Official 2.1.335 (#60): when a pre-`/background` `leafUuid` is provided,
+  // snapshot the parent transcript into `<jobDir>/parent-snapshot.jsonl` with
+  // an explicit `{ type: 'last-prompt', sessionId, leafUuid, explicit: true }`
+  // trailer so the forked worker resumes cleanly before `/background`.
   let effectiveResumeSessionId = input.resumeSessionId;
+  let parentTranscriptPath: string | undefined;
+  let snapshotJobShort: string | undefined;
   if (effectiveResumeSessionId) {
     try {
       const { existsSync } = await import('fs');
@@ -279,9 +289,47 @@ export async function runExitBackgroundHandoff(input: {
       const transcriptPath = getTranscriptPathForSession(effectiveResumeSessionId);
       if (!transcriptPath || !existsSync(transcriptPath)) {
         effectiveResumeSessionId = undefined;
+      } else {
+        parentTranscriptPath = transcriptPath;
       }
     } catch {
       // Keep resumeSessionId when sessionStorage lookup is unavailable
+    }
+  }
+
+  if (effectiveResumeSessionId && parentTranscriptPath && input.leafUuid) {
+    const { buildExplicitLastPromptEntry, cleanupFailedParentSnapshot, snapshotParentTranscript } = await import(
+      '../daemon/snapshotParentTranscript.js'
+    );
+    const explicitLastPrompt = buildExplicitLastPromptEntry(effectiveResumeSessionId, input.leafUuid);
+    if (explicitLastPrompt) {
+      if (!providedSessionId) {
+        const { randomUUID } = await import('crypto');
+        providedSessionId = randomUUID();
+      }
+      snapshotJobShort = providedSessionId.slice(0, 8);
+      try {
+        effectiveResumeSessionId = await snapshotParentTranscript({
+          sourcePath: parentTranscriptPath,
+          targetJobId: snapshotJobShort,
+          required: [explicitLastPrompt],
+        });
+      } catch (err) {
+        await cleanupFailedParentSnapshot(snapshotJobShort);
+        const frameLiveLost = collected?.payload.frameLive?.length ?? 0;
+        if (adoptWriteOk && collected) {
+          try {
+            abandonCheckpointShells(collected);
+          } catch {
+            /* best-effort */
+          }
+        }
+        return {
+          ok: false,
+          error: `Couldn't fork — ${err instanceof Error ? err.message : String(err)}`,
+          frameLiveLost,
+        };
+      }
     }
   }
 
@@ -352,6 +400,14 @@ export async function runExitBackgroundHandoff(input: {
         /* best-effort */
       }
     }
+    if (snapshotJobShort) {
+      try {
+        const { cleanupFailedParentSnapshot } = await import('../daemon/snapshotParentTranscript.js');
+        await cleanupFailedParentSnapshot(snapshotJobShort);
+      } catch {
+        /* best-effort */
+      }
+    }
     const Pe = collected?.payload.frameLive?.length ?? 0;
     return {
       ok: false,
@@ -364,6 +420,7 @@ export async function runExitBackgroundHandoff(input: {
 
 export function BackgroundAndExit({
   messages,
+  leafUuid,
   isMidTurn = false,
   onDone,
   onRefused,
@@ -419,6 +476,7 @@ export function BackgroundAndExit({
         const result = await runExitBackgroundHandoff({
           seed: { intent: seed.intent, name: seed.name },
           resumeSessionId: sessionId,
+          leafUuid,
           isMidTurn,
           tasks: tasks as Record<string, unknown> | null,
           cwd: getOriginalCwd(),
@@ -477,7 +535,7 @@ export function BackgroundAndExit({
         await gracefulShutdown(0, 'prompt_input_exit', { finalMessage: err });
       }
     })();
-  }, [messages, isMidTurn, onDone, getTasks]);
+  }, [messages, leafUuid, isMidTurn, onDone, getTasks]);
 
   return (
     <Box>

@@ -90,17 +90,27 @@ export function useBandScrollPlace(input: {
   commit: (next: number) => void
   followEndOn: () => void
 } {
+  const paneRequestId = input.component === 'Pane' ? input.requestId : undefined
+  const [trackedPaneId, setTrackedPaneId] = useState(paneRequestId)
   const [placed, setPlaced] = useState(() =>
-    input.component === 'Pane' && input.requestId !== undefined
-      ? getPaneScrollOffset(input.requestId)
-      : 0,
+    paneRequestId !== undefined ? getPaneScrollOffset(paneRequestId) : 0,
   )
   const [followEnd, setFollowEnd] = useState(false)
+  // Official 2.1.337 (#384): on tab switch (`requestId` change while mounted),
+  // restore the newly selected tab's saved offset FIRST before persisting so
+  // we never clobber the new tab's offset with the previous tab's `placed`.
+  if (paneRequestId !== trackedPaneId) {
+    const restored =
+      paneRequestId !== undefined ? getPaneScrollOffset(paneRequestId) : 0
+    setTrackedPaneId(paneRequestId)
+    setPlaced(restored)
+    setFollowEnd(false)
+  }
   useEffect(() => {
-    if (input.component === 'Pane' && input.requestId !== undefined) {
-      setPaneScrollOffset(input.requestId, placed)
+    if (paneRequestId !== undefined && paneRequestId === trackedPaneId) {
+      setPaneScrollOffset(paneRequestId, placed)
     }
-  }, [input.component, input.requestId, placed])
+  }, [paneRequestId, trackedPaneId, placed])
   const dims = useRef({
     bodyRows: input.bodyRows,
     contentRows: input.contentRows,

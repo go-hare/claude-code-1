@@ -309,6 +309,20 @@ export type GlobalConfig = {
   hasSeenAutoDefaultNudge?: boolean
   /** densable `hasSeenAutoModeOutsideReadPrompt` — first auto-mode outside-read Yes/Block latch. */
   hasSeenAutoModeOutsideReadPrompt?: boolean
+  /** Official 2.1.336 (#189, chunk-vjatfz3s.js): account/device IDs that answered the one-time lower auto-compact window prompt. */
+  lowerAutoWindowAnsweredBy?: string[]
+  /** Official 2.1.336 (#189, chunk-vjatfz3s.js): account/device IDs shown the one-time lower auto-compact window dialog. */
+  lowerAutoWindowAskedOf?: string[]
+  /** Official 2.1.336 (#189, chunk-vjatfz3s.js): account/device IDs where first try occurred for the lower auto-compact window prompt. */
+  lowerAutoWindowTriedOn?: string[]
+  /** Official 2.1.336 (#189, chunk-vjatfz3s.js): account/device IDs shown the lower auto-compact window notice line. */
+  lowerAutoWindowToldTo?: string[]
+  /** Official 2.1.336 (#189, chunk-vjatfz3s.js): model profile settings keys kept at their prior auto-compact window. */
+  lowerAutoWindowKeptProfiles?: string[]
+  /** Official 2.1.335 (#80, chunk-kmv5s1pf.js): per-account/device choice for computer-use first-use consent. */
+  computerUseChoices?: Record<string, 'on' | 'off'>
+  /** Legacy/fallback boolean flag for computer-use first-use consent. */
+  computerUseFirstUseAccepted?: boolean
   /** Official 2.1.328: user accepted Code Mode caveats dialog. */
   codeModeCaveatsAcceptedV1?: boolean
   /** Official 2.1.328: user accepted Code Mode auto-mode safety check caveat. */

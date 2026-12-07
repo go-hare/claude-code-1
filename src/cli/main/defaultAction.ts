@@ -1747,6 +1747,24 @@ export async function runDefaultAction(params: {
     if (setupResult.exitedEarly) {
       return
     }
+    // Official 2.1.337 (#216): when the user declined untrusted startup
+    // `--add-dir` folder(s) via "No, start without it", strip them from
+    // `toolPermissionContext`, `CLAUDE.md` caches, and `SandboxManager`.
+    if (setupResult.leftOutAddDirs.length > 0) {
+      const { applyLeftOutStartupAddDirs } = await import(
+        './permissionsAndTools.js'
+      )
+      const cleaned = await applyLeftOutStartupAddDirs({
+        toolPermissionContext,
+        keptAddDirs: addDir,
+        declinedDirs: [
+          ...setupResult.leftOutAddDirs,
+          ...setupResult.leftOutResolvedDirs,
+        ],
+        baseCwd: preSetupCwd,
+      })
+      toolPermissionContext = cleaned.toolPermissionContext
+    }
   }
 
   if (process.exitCode !== undefined) {

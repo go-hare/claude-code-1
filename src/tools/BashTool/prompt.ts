@@ -19,7 +19,10 @@ import {
 } from 'src/utils/plugins/functionHooksModules.js'
 import { getShellConfig } from 'src/utils/Shell.js'
 import { SandboxManager } from 'src/utils/sandbox/sandbox-adapter.js'
-import { WINDOWS_GIT_BASH_PROMPT_HINT } from 'src/utils/shell/windowsBashCommandSplit.js'
+import {
+  getWindowsGitBashPathHintLines,
+  WINDOWS_GIT_BASH_PROMPT_HINT,
+} from 'src/utils/shell/windowsBashCommandSplit.js'
 import { shouldUseSimpleSystemPrompt } from 'src/utils/simpleSystemPrompt.js'
 import { jsonStringify } from 'src/utils/slowOperations.js'
 import {
@@ -642,8 +645,14 @@ export async function getSimplePrompt(
     getMacOsBash32HeredocNote(),
   ])
 
+  const windowsGitBashPathHintLines = getWindowsGitBashPathHintLines({
+    readToolName: FILE_READ_TOOL_NAME,
+    writeToolName: FILE_WRITE_TOOL_NAME,
+  })
+
   return [
     'Executes a given bash command and returns its output.',
+    ...windowsGitBashPathHintLines,
     ...(heredocNote ? ['', heredocNote] : []),
     '',
     `${getWorkingDirPersistenceNote()} Shell state does not persist. The shell environment is initialized from the user's profile (bash or zsh).`,

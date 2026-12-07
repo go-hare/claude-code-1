@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import advisorCommand from '../../commands/advisor/index.js';
@@ -45,8 +45,16 @@ import {
 import { createIdeReconnectAndDiagnosticsCoordinator } from '../../screens/repl/useReplIntegrations.js';
 import {
   canOpenOneTimeAutoCompactPrompt,
+  clearLowerAutoWindowDialogState,
   createAutoCompactPromptDismissalPoller,
+  getLowerAutoWindowActorId,
+  hasLowerAutoWindowBeenHandled,
+  LOWER_AUTO_WINDOW_MAX_SHOWINGS,
+  readLowerAutoWindowShowings,
+  recordLowerAutoWindowState,
+  writeLowerAutoWindowShowings,
 } from '../../screens/repl/useReplStartupAndNotices.js';
+import type { GlobalConfig } from '../../utils/config/schema.js';
 import {
   classifyBackgroundShellCommand,
   hasBackgroundAgentWaitingOnOwnCommandOrMonitor,
@@ -390,6 +398,85 @@ describe('Wave 2D (2.1.335-2.1.337) TUI, Fullscreen, Markdown, Diff, Typeahead, 
         resolve();
       }, 35);
     });
+  });
+
+  test('#189: lowerAutoWindow persists AnsweredBy/TriedOn in GlobalConfig, enforces persisted 2-attempt cap, and is wired independently of autoDefaultNudge', async () => {
+    expect(LOWER_AUTO_WINDOW_MAX_SHOWINGS).toBe(2);
+    expect(
+      canOpenOneTimeAutoCompactPrompt({
+        isSearchingHistory: false,
+        isInputRowReplaced: false,
+        openDialogCount: 0,
+        attemptCount: 2,
+      }),
+    ).toBe(false);
+
+    // Actor ID resolution: oauthAccount.accountUuid > userID > 'device'
+    expect(
+      getLowerAutoWindowActorId({
+        oauthAccount: {
+          accountUuid: 'acct-1',
+          emailAddress: 'a@example.com',
+        },
+        userID: 'dev-1',
+      }),
+    ).toBe('acct-1');
+    expect(getLowerAutoWindowActorId({ userID: 'dev-1' })).toBe('dev-1');
+    expect(getLowerAutoWindowActorId({})).toBe('device');
+
+    // Persisting lowerAutoWindowTriedOn / AskedOf / AnsweredBy / ToldTo deduplicates cleanly
+    let state = {
+      lowerAutoWindowAnsweredBy: ['other-acct'],
+    } as GlobalConfig;
+    const persist = (updater: (current: GlobalConfig) => GlobalConfig) => {
+      state = updater(state);
+    };
+    expect(recordLowerAutoWindowState(['first_try', 'dialog'], 'acct-1', persist)).toBe(true);
+    expect(state.lowerAutoWindowTriedOn).toEqual(['acct-1']);
+    expect(state.lowerAutoWindowAskedOf).toEqual(['acct-1']);
+    expect(hasLowerAutoWindowBeenHandled(state, 'acct-1')).toBe(true);
+
+    expect(recordLowerAutoWindowState(['answer', 'line'], 'acct-1', persist)).toBe(true);
+    expect(recordLowerAutoWindowState(['answer'], 'acct-1', persist)).toBe(true);
+    expect(state.lowerAutoWindowAnsweredBy).toEqual(['other-acct', 'acct-1']);
+    expect(state.lowerAutoWindowToldTo).toEqual(['acct-1']);
+
+    // clearLowerAutoWindowDialogState clears only the target actor's asked/answered latches
+    expect(clearLowerAutoWindowDialogState('acct-1', persist)).toBe(true);
+    expect(state.lowerAutoWindowAskedOf).toEqual([]);
+    expect(state.lowerAutoWindowAnsweredBy).toEqual(['other-acct']);
+
+    // Read-only ~/.claude.json never throws
+    expect(
+      recordLowerAutoWindowState(['first_try'], 'acct-1', () => {
+        throw new Error('EROFS: read-only file system');
+      }),
+    ).toBe(false);
+
+    // Separate persisted 2-attempt showings counter
+    const dir = mkdtempSync(join(tmpdir(), 'wave337-lower-auto-'));
+    try {
+      expect(await readLowerAutoWindowShowings('acct-1', dir)).toBe(0);
+      expect(await writeLowerAutoWindowShowings('acct-1', 1, dir)).toBe(true);
+      expect(await readLowerAutoWindowShowings('acct-1', dir)).toBe(1);
+      expect(await writeLowerAutoWindowShowings('acct-1', 2, dir)).toBe(true);
+      expect(await readLowerAutoWindowShowings('acct-1', dir)).toBe(2);
+
+      // Unwritable stateDir (a regular file used as dir) fails closed to cap (2)
+      const blockingFile = join(dir, 'not-a-dir');
+      writeFileSync(blockingFile, 'x', 'utf8');
+      expect(await readLowerAutoWindowShowings('acct-2', blockingFile)).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Verify useReplStartupAndNotices wires lowerAutoWindow to resolveLowerAutoCompactWindow,
+    // NOT miswired onto autoDefaultNudge
+    const hookSrc = readFileSync(join(import.meta.dir, '../../screens/repl/useReplStartupAndNotices.ts'), 'utf8');
+    expect(hookSrc).toContain('resolveLowerAutoCompactWindow(mainLoopModel)');
+    expect(hookSrc).toContain('lowerAutoWindowAnsweredBy');
+    expect(hookSrc).toContain('lowerAutoWindowTriedOn');
+    expect(hookSrc).not.toContain('autoCompactPromptAnsweredBy');
   });
 
   test('#65: restoreMacosTerminalFocusAfterComputerUse activates terminal bundle on darwin only when frontmost', async () => {

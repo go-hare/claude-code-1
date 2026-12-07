@@ -23,7 +23,12 @@ import {
 import { getShellOptionHardeningCommand } from '../Shell.js'
 import { windowsPathToPosixPath } from '../windowsPaths.js'
 import type { ShellProvider } from './shellProvider.js'
-import { wrapEvalForWindowsGitBashCwdTracking } from './windowsBashCommandSplit.js'
+import {
+  buildWindowsGitBashPwdTrackingCommand,
+  fitsWindowsBashArgvBudget,
+  isWindowsBashCommandSplitDefaultOn,
+  wrapEvalForWindowsGitBashCwdTracking,
+} from './windowsBashCommandSplit.js'
 
 /**
  * Official 2.1.323 #2024: delegate shell option hardening (bash extglob + zsh
@@ -160,14 +165,30 @@ export async function createBashShellProvider(
       // Official 2.1.335 (#73): wrap in `{ eval ...; }` on Windows Git Bash so
       // `pwd -P >| $cwdFile` reliably captures the working folder after compound commands.
       const preludeParts = [...commandParts]
-      const cwdTrackingPart = `pwd -P >| ${quote([shellCwdFilePath])}`
+      const quotedCwdFile = quote([shellCwdFilePath])
+      const baseCwdTrackingPart = `pwd -P >| ${quotedCwdFile}`
+      let cwdTrackingPart = baseCwdTrackingPart
       commandParts.push(
         wrapEvalForWindowsGitBashCwdTracking(
           `eval ${quotedCommand}`,
           isWindows,
         ),
       )
-      // Use `pwd -P` to get the physical path of the current working directory for consistency with `process.cwd()`
+      // Use `pwd -P` to get the physical path of the current working directory for consistency with `process.cwd()`.
+      // Official 2.1.337 (#219 `chunk-872997pb.js@5950746`): on Windows Git Bash
+      // (unsandboxed), prefer `pwd -PW` with safe fallback to `pwd -P` when it fits
+      // within the Windows argv budget so drive-letter/junction physical paths match.
+      if (
+        isWindows &&
+        !opts.useSandbox &&
+        isWindowsBashCommandSplitDefaultOn()
+      ) {
+        const winPwdPart = buildWindowsGitBashPwdTrackingCommand(quotedCwdFile)
+        const candidate = [...commandParts, winPwdPart].join(' && ')
+        if (fitsWindowsBashArgvBudget(candidate, [])) {
+          cwdTrackingPart = winPwdPart
+        }
+      }
       commandParts.push(cwdTrackingPart)
       let commandString = commandParts.join(' && ')
 

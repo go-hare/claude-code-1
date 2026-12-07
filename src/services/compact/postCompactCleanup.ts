@@ -90,10 +90,9 @@ export function runPostCompactCleanup(querySource?: QuerySource): void {
     // clear so all compaction paths behave consistently.
     getUserContext.cache.clear?.()
     resetGetMemoryFilesCache('compact')
-    // Official 2.1.326 (#245): refresh git status asynchronously in the
-    // background so the first message after /compact does not block re-running
-    // `git status` cold.
-    prefetchGitStatusForCompaction()
+    // Official 2.1.326 (#245) & 2.1.337 (#314): refresh git status
+    // asynchronously if compaction did not already start a fresh prefetch.
+    prefetchGitStatusForCompaction(undefined, { ifMissing: true })
     // Official 2.1.333 (#281): invalidate cached tool schemas so descriptions
     // (e.g. Bash auto-mode wording) refresh after mode or settings changes.
     clearToolSchemaCache()

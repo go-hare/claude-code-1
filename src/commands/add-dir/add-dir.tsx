@@ -89,7 +89,7 @@ export function AddedFolderTrustPrompt({
           windowMs={CONFIRM_SELECT_ARM_MS}
           refuseInput={isInputRefused}
           onUpFromFirstItem={() => {}}
-          cancelLabel={atStartup && onLeaveOut ? 'No, start without this folder' : 'No, cancel'}
+          cancelLabel={atStartup ? (onLeaveOut ? 'No, start without it' : 'No, exit') : 'No, cancel'}
           confirmLabel="Yes, I trust this folder"
           onConfirm={() => {
             if (isInputRefused()) return;

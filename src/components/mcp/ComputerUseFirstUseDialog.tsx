@@ -7,6 +7,7 @@ import { Box, Dialog, Text } from '@anthropic/ink';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
 import { logEvent } from '../../services/analytics/index.js';
 import { getGlobalConfig, saveGlobalConfig } from '../../utils/config.js';
+import type { GlobalConfig } from '../../utils/config/schema.js';
 import { Select } from '../CustomSelect/index.js';
 
 export const COMPUTER_USE_FIRST_USE_TITLE = 'Turn on computer use?';
@@ -24,7 +25,40 @@ export const COMPUTER_USE_FIRST_USE_MIN_ROWS = 16;
 
 export const COMPUTER_USE_DOCS_URL = 'https://code.claude.com/docs/en/computer-use';
 
+export const COMPUTER_USE_TURNED_OFF_MESSAGE =
+  'Turned off computer use in all projects. To turn it back on, run /mcp, choose computer-use, then Enable.';
+
+export const COMPUTER_USE_NEEDS_CONSENT_MESSAGE =
+  'Computer use still needs your OK. Run /mcp, choose computer-use, then Enable.';
+
 export type ComputerUseFirstUseChoice = 'not_now' | 'turn_off' | 'turn_on' | 'cancelled';
+
+export type ComputerUseConsentConfig = Pick<
+  GlobalConfig,
+  'computerUseFirstUseAccepted' | 'computerUseChoices' | 'projects' | 'oauthAccount' | 'userID'
+>;
+
+function getComputerUseChoiceKey(config: Pick<GlobalConfig, 'oauthAccount' | 'userID'>): string {
+  return config.oauthAccount?.accountUuid ?? config.userID ?? 'default';
+}
+
+/**
+ * Official 2.1.335 (#80, `bxt` / `Ott` in chunk-kmv5s1pf.js):
+ * Returns true if the user already accepted computer-use consent OR is
+ * grandfathered from prior usage (had `'computer-use'` in any project's
+ * `enabledMcpServers` before `computerUseChoices` was recorded).
+ */
+export function isComputerUseGrandfathered(config: ComputerUseConsentConfig = getGlobalConfig()): boolean {
+  if (config.computerUseFirstUseAccepted === true) return true;
+  const actorKey = getComputerUseChoiceKey(config);
+  const explicitChoice = config.computerUseChoices?.[actorKey];
+  if (explicitChoice === 'on') return true;
+  if (explicitChoice === 'off' || config.computerUseFirstUseAccepted === false) return false;
+  if (Object.keys(config.computerUseChoices ?? {}).length > 0) return false;
+  return Object.values(config.projects ?? {}).some(
+    project => Array.isArray(project?.enabledMcpServers) && project.enabledMcpServers.includes('computer-use'),
+  );
+}
 
 export const COMPUTER_USE_FIRST_USE_OPTIONS: ReadonlyArray<{
   value: Exclude<ComputerUseFirstUseChoice, 'cancelled'>;
@@ -45,32 +79,50 @@ export function isTerminalTooSmallForComputerUseDialog(rows: number): boolean {
 
 /**
  * Returns true on macOS when turning on the computer-use MCP server requires
- * showing the first-use consent dialog (unless computer use was already turned on).
+ * showing the first-use consent dialog (unless computer use was already turned
+ * on or grandfathered from pre-2.1.335 project `enabledMcpServers`).
  */
 export function needsComputerUseFirstUseConsent(
   serverName: string,
-  options?: { platform?: NodeJS.Platform; alreadyAccepted?: boolean },
+  options?: {
+    platform?: NodeJS.Platform;
+    alreadyAccepted?: boolean;
+    config?: ComputerUseConsentConfig;
+  },
 ): boolean {
   const platform = options?.platform ?? process.platform;
   if (platform !== 'darwin') return false;
   if (serverName !== 'computer-use') return false;
   if (options?.alreadyAccepted !== undefined) return !options.alreadyAccepted;
-  const config = getGlobalConfig() as { computerUseFirstUseAccepted?: boolean };
-  return config.computerUseFirstUseAccepted !== true;
+  return !isComputerUseGrandfathered(options?.config ?? getGlobalConfig());
 }
 
 export function markComputerUseFirstUseAccepted(): void {
-  saveGlobalConfig(current => ({
-    ...current,
-    computerUseFirstUseAccepted: true,
-  }));
+  saveGlobalConfig(current => {
+    const actorKey = getComputerUseChoiceKey(current);
+    return {
+      ...current,
+      computerUseFirstUseAccepted: true,
+      computerUseChoices: {
+        ...current.computerUseChoices,
+        [actorKey]: 'on',
+      },
+    };
+  });
 }
 
 export function markComputerUseFirstUseTurnedOff(): void {
-  saveGlobalConfig(current => ({
-    ...current,
-    computerUseFirstUseAccepted: false,
-  }));
+  saveGlobalConfig(current => {
+    const actorKey = getComputerUseChoiceKey(current);
+    return {
+      ...current,
+      computerUseFirstUseAccepted: false,
+      computerUseChoices: {
+        ...current.computerUseChoices,
+        [actorKey]: 'off',
+      },
+    };
+  });
 }
 
 type Props = {

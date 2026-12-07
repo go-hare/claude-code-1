@@ -7,6 +7,7 @@
  */
 
 import { createHash } from 'crypto'
+import { stat } from 'fs/promises'
 import { basename } from 'path'
 import { getFeatureValue_CACHED_MAY_BE_STALE } from '../../services/analytics/growthbook.js'
 import { getPlatform } from '../platform.js'
@@ -364,4 +365,119 @@ export function wrapEvalForWindowsGitBashCwdTracking(
   ),
 ): string {
   return isWindows && flagEnabled ? `{ ${evalPart}; }` : evalPart
+}
+
+/**
+ * Official 2.1.337 (#219 `iHo` in `chunk-872997pb.js@4612131`):
+ * Git Bash `/tmp/...` & `/c/...` path-conversion guidance injected into the
+ * Bash tool prompt on Windows when `isWindowsBashCommandSplitDefaultOn()` (`p0()`) is enabled.
+ */
+export function getWindowsGitBashPathHintLines(opts?: {
+  platform?: NodeJS.Platform
+  flagEnabled?: boolean
+  readToolName?: string
+  writeToolName?: string
+}): string[] {
+  const platform = opts?.platform ?? process.platform
+  const flagEnabled =
+    opts?.flagEnabled ??
+    getFeatureValue_CACHED_MAY_BE_STALE(
+      WINDOWS_BASH_SPLIT_FLAG,
+      isWindowsBashCommandSplitDefaultOn(),
+    )
+  if (platform !== 'win32' || flagEnabled !== true) return []
+  const readTool = opts?.readToolName ?? 'Read'
+  const writeTool = opts?.writeToolName ?? 'Write'
+  return [
+    '',
+    `Git Bash converts \`/tmp/...\` and \`/c/...\` paths for Windows programs such as python and node only in arguments and environment variables, not inside a script, a heredoc or inline code, even where \`$HOME\` or \`$(pwd)\` put them there. Inside code, use a relative path or a drive path such as \`C:/...\`, or pass the path as an argument. \`/tmp\` is usually not \`C:/tmp\`. Do not give \`/tmp/...\` paths to ${readTool} or ${writeTool}, which look for them on the current drive.`,
+  ]
+}
+
+/**
+ * Official 2.1.337 (#219 `X3i` / `Q3i` / `Oer` in `chunk-872997pb.js@6008199-6009301`):
+ * Diagnostic hints appended to failed Bash command results for silent failures,
+ * missing exit status, GNU `timeout` exit 124, and Windows Git Bash path errors.
+ */
+export const BASH_FAILURE_DIAGNOSTIC_HINTS = {
+  no_output: '(Bash returned no output)',
+  no_exit_status:
+    "(Bash returned no output. The shell could not start, or was ended from outside. The exit code above is not the command's own.)",
+  exit_124:
+    '(Bash returned no output. A program that `timeout` stops can lose what it has printed but not yet written out. `python -u` writes at once.)',
+  windows_path:
+    '[If a Windows program such as python, node or R printed this: it cannot find a Git Bash path (/tmp/... or /c/...) that is written inside code. Pass the path as an argument, which Git Bash converts. /c/x can also be written C:/x, but /tmp is usually not C:/tmp.]',
+} as const
+
+export type BashFailureDiagnosticKind =
+  keyof typeof BASH_FAILURE_DIAGNOSTIC_HINTS
+
+const WINDOWS_PATH_ERROR_RE =
+  /\b(?:FileNotFoundError: \[|cannot open file )[^\n]{0,200}?['"][\\/]{1,2}(?:tmp|[a-zA-Z])[\\/]|\b(?:ENOENT: no such file or directory, \w+|Cannot find module) '(?:\/(?:tmp|[a-zA-Z])\/|[A-Za-z]:\\{1,2}(?:tmp|[cde])\\)/
+
+export function getBashFailureDiagnosticHint(
+  output: string,
+  opts: {
+    code: number
+    noExitStatus?: boolean
+    platform?: string
+    flagEnabled?: boolean
+  },
+): string | undefined {
+  let kind: BashFailureDiagnosticKind
+  if (output.trim() === '') {
+    kind = opts.noExitStatus
+      ? 'no_exit_status'
+      : opts.code === 124
+        ? 'exit_124'
+        : 'no_output'
+  } else if (
+    (opts.platform ?? getPlatform()) === 'windows' &&
+    WINDOWS_PATH_ERROR_RE.test(output)
+  ) {
+    kind = 'windows_path'
+  } else {
+    return undefined
+  }
+  const enabled =
+    opts.flagEnabled ??
+    getFeatureValue_CACHED_MAY_BE_STALE(
+      WINDOWS_BASH_SPLIT_FLAG,
+      isWindowsBashCommandSplitDefaultOn(),
+    )
+  return enabled === true ? BASH_FAILURE_DIAGNOSTIC_HINTS[kind] : undefined
+}
+
+/**
+ * Official 2.1.337 (#219 `chunk-872997pb.js@5950746`):
+ * On Windows Git Bash, emit `pwd -PW` (native Windows physical path) with safe
+ * fallback to `pwd -P` when `$PWD` looks like a root/UNC path or `pwd -PW` fails.
+ */
+export function buildWindowsGitBashPwdTrackingCommand(
+  quotedCwdFilePath: string,
+): string {
+  const basePwd = `pwd -P >| ${quotedCwdFilePath}`
+  return `{ case \${PWD-} in /?|/?/*|//*) false;; esac && pwd -PW 2>/dev/null >| ${quotedCwdFilePath} || ${basePwd}; }`
+}
+
+/**
+ * Official 2.1.337 (#219 `$3i` / `WFt` in `chunk-872997pb.js@6002671`):
+ * Compare two paths via `stat(..., { bigint: true })` `(dev, ino)` so drive-letter
+ * casing differences or Windows directory junctions pointing to the exact same
+ * directory do not trigger spurious working-directory changes.
+ */
+export async function areSameInodeDirectories(
+  pathA: string,
+  pathB: string,
+  statFn: (
+    p: string,
+    opts: { bigint: true },
+  ) => Promise<{ dev: bigint; ino: bigint }> = stat,
+): Promise<boolean> {
+  const [statA, statB] = await Promise.all([
+    statFn(pathA, { bigint: true }).catch(() => undefined),
+    statFn(pathB, { bigint: true }).catch(() => undefined),
+  ])
+  if (!statA || !statB) return false
+  return statA.ino !== 0n && statA.dev === statB.dev && statA.ino === statB.ino
 }

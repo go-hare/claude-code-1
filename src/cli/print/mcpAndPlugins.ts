@@ -1053,7 +1053,10 @@ export function initializeStreamingMcpAndPlugins(
   }
 
   // NOTE: Nested function required - needs closure access to applyMcpServerChanges and updateSdkMcp
-  async function installPluginsAndApplyMcpInBackground(): Promise<void> {
+  async function installPluginsAndApplyMcpInBackground(
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (signal?.aborted) return
     let markedCloudPluginStartup = false
     try {
       // Join point for user settings (fired at runHeadless entry) and managed
@@ -1084,14 +1087,18 @@ export function initializeStreamingMcpAndPlugins(
           : Promise.resolve(),
         Promise.resolve(),
       ])
+      if (signal?.aborted) return
 
-      const pluginsInstalled = await installPluginsForHeadless()
+      const pluginsInstalled = await installPluginsForHeadless({ signal })
+      if (signal?.aborted) return
 
       if (pluginsInstalled) {
         await applyPluginMcpDiff()
       }
     } catch (error) {
-      logError(error)
+      if (!signal?.aborted) {
+        logError(error)
+      }
     } finally {
       if (markedCloudPluginStartup) {
         setCloudPluginStartupPending(false)
@@ -1109,8 +1116,8 @@ export function initializeStreamingMcpAndPlugins(
       // Official 2.1.335 (#89) & 2.1.336 (#187): non-blocking background plugin
       // fetch that can be aborted cleanly on `-p` exit so refused registries
       // never stall shutdown up to 30s.
-      scheduleHeadlessBackgroundPluginFetch(() =>
-        installPluginsAndApplyMcpInBackground(),
+      scheduleHeadlessBackgroundPluginFetch(signal =>
+        installPluginsAndApplyMcpInBackground(signal),
       )
     }
   }

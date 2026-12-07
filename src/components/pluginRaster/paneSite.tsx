@@ -417,10 +417,12 @@ function PluginPaneSiteBody({
       maxOffset: paneMaxOffset,
     });
   }, [pane.plugin, pane.id, paneScrollOffset, paneViewport, paneTreeRows, paneMaxOffset]);
-  // densable pee `if(To>So)an(()=>So)`.
+  // Official 2.1.337 (#384, `chunk-bd03k70m.js@286836`): `if(ur>Vn&&lo>0)us(()=>Vn)`
+  // Wait until yoga has measured content rows (`paneTreeRows > 0`) so a restored
+  // per-tab scroll offset is not clamped to 0 on the unmeasured first frame.
   useEffect(() => {
-    if (panePlaced > paneMaxOffset) panePlace(() => paneMaxOffset);
-  }, [panePlaced, paneMaxOffset, panePlace]);
+    if (panePlaced > paneMaxOffset && paneTreeRows > 0) panePlace(() => paneMaxOffset);
+  }, [panePlaced, paneMaxOffset, paneTreeRows, panePlace]);
   // densable pee `if(rr>=0)an(is=>OMr(...))`.
   useEffect(() => {
     if (focusTop < 0) return;
@@ -795,6 +797,16 @@ function PluginPaneSiteBody({
   useKeybinding('pane:pageDown', () => paneScrollBy(Math.max(1, paneViewport)), {
     context: 'Pane',
     isActive: panePixelActive,
+  });
+  // Official 2.1.337 (#384, `chunk-bd03k70m.js@286836`): PgUp/PgDn scroll the
+  // mod pane even while a text field or Select has focus (`PaneField`).
+  useKeybinding('pane:pageUp', () => paneScrollBy(-Math.max(1, paneViewport)), {
+    context: 'PaneField',
+    isActive: paneFieldActive,
+  });
+  useKeybinding('pane:pageDown', () => paneScrollBy(Math.max(1, paneViewport)), {
+    context: 'PaneField',
+    isActive: paneFieldActive,
   });
   useKeybinding('pane:top', () => paneScrollBy(-paneTreeRows), {
     context: 'Pane',

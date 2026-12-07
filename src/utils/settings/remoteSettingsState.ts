@@ -5,6 +5,7 @@
  */
 
 import { logForDebugging } from '../debug.js'
+import { isEnvTruthy } from '../envUtils.js'
 import {
   getGatewayAuth,
   isGatewayAuthExpired,
@@ -616,6 +617,25 @@ export function shouldApplyRemoteSettingsConsentFree(opts: {
   return opts.isFirstPartyTrusted
 }
 
+/**
+ * Official 2.1.337 (#203): skip Enterprise Admin Console remote settings
+ * fetch/consent when running sandboxed non-interactive print mode
+ * (`SANDBOX_RUNTIME` or `CLAUDE_CODE_SANDBOXED` + non-interactive).
+ */
+export function isSandboxedNonInteractiveRemoteSettingsSkip(opts?: {
+  isInteractive?: boolean
+  env?: NodeJS.ProcessEnv
+}): boolean {
+  const isInteractive =
+    opts?.isInteractive ??
+    getBootstrapSessionHost().launchOptions.isInteractive()
+  if (isInteractive) return false
+  const env = opts?.env ?? process.env
+  return (
+    isEnvTruthy(env.SANDBOX_RUNTIME) || isEnvTruthy(env.CLAUDE_CODE_SANDBOXED)
+  )
+}
+
 export function resolveRemoteSettingsConsentOutcome(opts: {
   isFirstPartyTrusted: boolean
   isInteractive: boolean
@@ -624,6 +644,13 @@ export function resolveRemoteSettingsConsentOutcome(opts: {
   settings?: SettingsJson | null
   promptResult?: 'approved' | 'rejected' | 'deferred_no_consent_surface'
 }): RemoteSettingsConsentOutcome {
+  if (
+    isSandboxedNonInteractiveRemoteSettingsSkip({
+      isInteractive: opts.isInteractive,
+    })
+  ) {
+    return 'deferred_non_interactive'
+  }
   // Official 2.1.335 (#78): skip dangerous-settings consent dialog when the
   // organization's managed settings only enable/configure plugins.
   if (
@@ -664,6 +691,17 @@ export function applyRemoteSettingsConsentFreeIfEligible(
   outcome: RemoteSettingsConsentOutcome
   persistedConsent: boolean
 } {
+  if (
+    isSandboxedNonInteractiveRemoteSettingsSkip({
+      isInteractive: opts.isInteractive,
+    })
+  ) {
+    return {
+      applied: false,
+      outcome: 'deferred_non_interactive',
+      persistedConsent: false,
+    }
+  }
   const outcome = resolveRemoteSettingsConsentOutcome({ ...opts, settings })
   if (
     outcome === 'approved' ||

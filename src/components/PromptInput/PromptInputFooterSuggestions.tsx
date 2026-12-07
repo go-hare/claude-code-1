@@ -1,7 +1,7 @@
 import { memo, type ReactNode, useContext, useState } from 'react';
 import figures from 'figures';
 import { useTerminalSize } from '../../hooks/useTerminalSize.js';
-import { AccessibilityContext, Box, type ClickEvent, Text, stringWidth } from '@anthropic/ink';
+import { AccessibilityContext, Box, Text, stringWidth } from '@anthropic/ink';
 import { truncatePathMiddle, truncateToWidth } from '../../utils/format.js';
 import { truncateStartToWidth, truncateToWidthNoEllipsis } from '../../utils/truncate.js';
 import type { Theme } from '../../utils/theme.js';
@@ -441,8 +441,7 @@ export function PromptInputFooterSuggestions({
             onMouseEnter={() => setHovered(item.id)}
             onClick={
               onSelect
-                ? (event: ClickEvent) => {
-                    if (event.isWindowActivation) return;
+                ? () => {
                     onSelect(itemIndex, item.id);
                   }
                 : undefined

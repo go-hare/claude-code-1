@@ -1356,6 +1356,149 @@ export function makeWorkerShuttingDownMessage(
   }
 }
 
+// ─── Remote Control /btw (side_question) default handler (#163) ──────────────
+
+/**
+ * Official 2.1.336 (#163, `chunk-rgr8rzm0.js@171324` / `chunk-84g9fb67.js@1089987`):
+ * Wire Remote Control `/btw` (`side_question`) and `buildFallbackParams` into
+ * both `replBridge.ts` and `remoteBridgeCore.ts` so `/btw` works end-to-end
+ * (including immediately after `--resume` or `/clear` before any turn completes)
+ * instead of returning `'onSideQuestion callback not registered'`.
+ */
+export function createBridgeSideQuestionHandler(opts: {
+  onSideQuestion?: ServerControlRequestHandlers['onSideQuestion']
+  buildFallbackParams?: ServerControlRequestHandlers['buildFallbackParams']
+  getLiveMessages?: () => Message[]
+  isEnded?: () => boolean
+}): {
+  onSideQuestion: NonNullable<ServerControlRequestHandlers['onSideQuestion']>
+  buildFallbackParams: NonNullable<
+    ServerControlRequestHandlers['buildFallbackParams']
+  >
+} {
+  const buildFallbackParams: NonNullable<
+    ServerControlRequestHandlers['buildFallbackParams']
+  > = async () => {
+    if (opts.buildFallbackParams) {
+      return await opts.buildFallbackParams()
+    }
+    const [
+      { buildSideQuestionFallbackParams },
+      { getDefaultAppState },
+      { createFileStateCacheWithSizeLimit },
+      { ToolStateSlots },
+      { createTaskRegistry },
+    ] = await Promise.all([
+      import('../utils/queryContext.js'),
+      import('../state/AppStateStore.js'),
+      import('../utils/fileStateCache.js'),
+      import('../utils/toolState.js'),
+      import('../utils/taskRegistry.js'),
+    ])
+    let appState = getDefaultAppState()
+    const getAppState = () => appState
+    const setAppState = (
+      updater: (prev: typeof appState) => typeof appState,
+    ) => {
+      appState = updater(appState)
+    }
+    const fallback = await buildSideQuestionFallbackParams({
+      tools: [],
+      commands: [],
+      mcpClients: appState.mcp.clients,
+      messages: opts.getLiveMessages?.() ?? [],
+      readFileState: createFileStateCacheWithSizeLimit(100),
+      toolState: new ToolStateSlots(),
+      taskRegistry: createTaskRegistry(getAppState, setAppState),
+      getAppState,
+      setAppState,
+      customSystemPrompt: undefined,
+      appendSystemPrompt: undefined,
+      thinkingConfig: undefined,
+      agents: [],
+    })
+    return fallback as unknown as Record<string, unknown>
+  }
+
+  const onSideQuestion: NonNullable<
+    ServerControlRequestHandlers['onSideQuestion']
+  > = async (input, ctx) => {
+    if (opts.onSideQuestion) {
+      return await opts.onSideQuestion(input, {
+        ...ctx,
+        buildFallbackParams: ctx.buildFallbackParams ?? buildFallbackParams,
+      })
+    }
+    if (opts.isEnded?.()) {
+      logForDebugging(
+        '[bridge:repl] side_question refused: current conversation is ended',
+      )
+      return { response: null, synthetic: false }
+    }
+    const [
+      { getLastCacheSafeParams },
+      { resolveSideQuestionCacheSafeParams, runSideQuestion },
+    ] = await Promise.all([
+      import('../utils/forkedAgent.js'),
+      import('../utils/sideQuestion.js'),
+    ])
+    const parentController = new AbortController()
+    const onAbort = () => parentController.abort()
+    if (ctx.signal.aborted) {
+      onAbort()
+    } else {
+      ctx.signal.addEventListener('abort', onAbort, { once: true })
+    }
+    try {
+      const saved = getLastCacheSafeParams()
+      const savedWithFreshAbort = saved
+        ? {
+            ...saved,
+            toolUseContext: {
+              ...saved.toolUseContext,
+              abortController: parentController,
+            },
+          }
+        : undefined
+      const fallbackFn = async () => {
+        const raw = await (ctx.buildFallbackParams ?? buildFallbackParams)()
+        if (!raw) return undefined
+        const params =
+          raw as unknown as import('../utils/forkedAgent.js').CacheSafeParams
+        return {
+          ...params,
+          toolUseContext: {
+            ...params.toolUseContext,
+            abortController: parentController,
+          },
+        }
+      }
+      const resolvedCacheSafeParams = await resolveSideQuestionCacheSafeParams(
+        savedWithFreshAbort,
+        fallbackFn,
+      )
+      const result = await runSideQuestion({
+        question: input.question,
+        cacheSafeParams: resolvedCacheSafeParams,
+        buildFallbackParams: fallbackFn,
+        parentController,
+        threadHistory: !input.history?.length,
+      })
+      if (parentController.signal.aborted) {
+        throw new Error('Side question cancelled')
+      }
+      return {
+        response: result.response,
+        synthetic: false,
+      }
+    } finally {
+      ctx.signal.removeEventListener('abort', onAbort)
+    }
+  }
+
+  return { onSideQuestion, buildFallbackParams }
+}
+
 // ─── BoundedUUIDSet (echo-dedup ring buffer) ─────────────────────────────────
 
 /**

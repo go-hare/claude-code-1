@@ -329,7 +329,13 @@ export async function verifyBedrockWizardCredentials(
     const { BedrockClient, ListInferenceProfilesCommand } = await import(
       '@aws-sdk/client-bedrock'
     )
-    const bedrock = new BedrockClient(clientConfig)
+    const bedrock = new BedrockClient({
+      ...clientConfig,
+      ...((data.authMethod !== 'environment' ||
+        !process.env.AWS_BEARER_TOKEN_BEDROCK) && {
+        authSchemePreference: ['sigv4'],
+      }),
+    })
     const profiles: string[] = []
     let nextToken: string | undefined
     do {

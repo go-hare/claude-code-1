@@ -5,7 +5,16 @@ import { randomUUID } from 'crypto';
 import type * as React from 'react';
 import { useEffect, useRef } from 'react';
 import type { ToolUseConfirm } from '../../components/permissions/PermissionRequest.js';
-import { formatPluginToastKey, getToasts, pushToast } from '../../components/toastStore.js';
+import { formatPluginToastKey, getToasts, parsePluginToastOwner, pushToast } from '../../components/toastStore.js';
+import {
+  isWarningNotification,
+  shouldDeferNonFullscreenPluginToast,
+} from '../../components/PromptInput/Notifications.js';
+import {
+  planNonFullscreenPluginToast,
+  recordDeferredToastBehindWarning,
+} from '../../utils/plugins/functionHooks/runtimeWave337.js';
+import { notificationsHoldToasts } from '../../utils/replDiffMouseHost.js';
 import type { Notification } from '../../context/notifications.js';
 import { useNotifications } from '../../context/notifications.js';
 import type { HostEngine } from '../../engine/hostEngine.js';
@@ -124,11 +133,42 @@ export function handleReplPluginUiToast(
     logForDebugging(`$.ui.toast: stacked (${getToasts().length} up)`);
     return;
   }
+  const state = store.getState();
+  const { current: activeNotif, queue: queuedNotifs } = state.notifications;
+  const isWarningShown = isWarningNotification(activeNotif);
+  const isWarningWaiting = queuedNotifs.some(isWarningNotification);
+  const hasActiveWarning = isWarningShown || isWarningWaiting;
+  const deferBehindWarning = shouldDeferNonFullscreenPluginToast({
+    isFullscreen: false,
+    hasActiveWarning,
+  });
+  const plan = planNonFullscreenPluginToast(
+    {
+      current: activeNotif,
+      queue: queuedNotifs,
+      isHeld: notificationsHoldToasts(state),
+      isWarningShown,
+      isWarningWaiting,
+    },
+    toast.plugin,
+    parsePluginToastOwner,
+  );
+  const toastKey = formatPluginToastKey(toast.plugin, randomUUID());
+  const text = `${toast.plugin}: ${toast.text}`;
+  if (deferBehindWarning) {
+    recordDeferredToastBehindWarning(
+      { plugin: toast.plugin, key: toastKey, text, timeoutMs },
+      { isFullscreen: false, hasActiveWarning: true },
+    );
+  }
+  const queuedLowWarning = isWarningWaiting && queuedNotifs.some(n => isWarningNotification(n) && n.priority === 'low');
+  const priority = deferBehindWarning || plan.isWaiting ? (queuedLowWarning ? 'low' : 'medium') : 'immediate';
   addNotification({
-    key: formatPluginToastKey(toast.plugin, randomUUID()),
+    key: toastKey,
     kind: 'event',
-    text: `${toast.plugin}: ${toast.text}`,
-    priority: 'immediate',
+    text,
+    priority,
+    ...(plan.givesWay !== undefined ? { invalidates: [plan.givesWay] } : {}),
     timeoutMs: toast.timeoutMs ?? 4000,
   });
   const { current, queue } = store.getState().notifications;

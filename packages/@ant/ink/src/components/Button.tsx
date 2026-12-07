@@ -79,10 +79,10 @@ function Button({
 
   const handleClick = useCallback(
     (e: ClickEvent) => {
-      // Official 2.1.337 (#347 / `c4`): drop window-activation clicks only;
-      // do not drop clicks right after mount so freshly-rendered buttons act
-      // on the first click (InputGate handles dialog-mount stray protection).
-      if (e.isWindowActivation) {
+      // Official 2.1.337 (#347 / `c4`, #200): drop window-activation clicks and
+      // clicks trailing a handled pointer press; do not drop clicks right after
+      // mount so freshly-rendered buttons act on the first click.
+      if (e.isWindowActivation || e.trailsPointerPress) {
         e.dropAsStray();
         return;
       }

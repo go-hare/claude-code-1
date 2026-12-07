@@ -23,6 +23,7 @@ import { Spinner } from '../../components/Spinner.js';
 import { createPluginGitTag, planPluginTag, quoteGitRootForShell } from '../../utils/plugins/pluginTag.js';
 import {
   activatePluginsAfterInstall,
+  classifyPluginLoadStatus,
   formatSingleInstallActivateSuffix,
 } from '../../utils/plugins/activateAfterInstall.js';
 import { clearAllCaches } from '../../utils/plugins/cacheUtils.js';
@@ -38,7 +39,7 @@ import {
   saveMarketplaceToSettings,
 } from '../../utils/plugins/marketplaceManager.js';
 import { parseMarketplaceInput } from '../../utils/plugins/parseMarketplaceInput.js';
-import { getOrgBlockedPluginRefusal } from '../../utils/plugins/pluginPolicy.js';
+import { getOrgBlockedPluginRefusal, resolvePluginEnabled } from '../../utils/plugins/pluginPolicy.js';
 import { installPluginOp } from '../../services/plugins/pluginOperations.js';
 import {
   aggregatePluginSkillListing,
@@ -393,6 +394,28 @@ function MarketplaceList({ onComplete }: { onComplete: (result?: string) => void
   return <Text>Loading marketplaces...</Text>;
 }
 
+export function formatPluginListStatus(opts: {
+  pluginId: string;
+  isEnabled: boolean;
+  loadedEnabledSources: ReadonlySet<string>;
+  pluginErrors: readonly PluginError[];
+}): { status: string; reloadHint: string; loadStatus: 'loaded' | 'partly-loaded' | 'load-failed' } {
+  const loadStatus = classifyPluginLoadStatus(opts.pluginId, opts.loadedEnabledSources, opts.pluginErrors);
+  const status =
+    loadStatus === 'load-failed'
+      ? `${figures.cross} failed to load`
+      : loadStatus === 'partly-loaded'
+        ? `${figures.warning} partly loaded`
+        : opts.isEnabled
+          ? `${figures.tick} enabled`
+          : `${figures.cross} disabled`;
+  const reloadHint =
+    loadStatus !== 'load-failed' && opts.isEnabled !== opts.loadedEnabledSources.has(opts.pluginId)
+      ? ' — run /reload-plugins to apply'
+      : '';
+  return { status, reloadHint, loadStatus };
+}
+
 function PluginList({
   onComplete,
   filter,
@@ -417,20 +440,19 @@ function PluginList({
     let shown = 0;
     for (const pluginId of ids) {
       const pluginName = pluginId.split('@')[0] ?? pluginId;
-      const isEnabled = editableScopes.has(pluginId);
+      const isEnabled = resolvePluginEnabled(pluginId, editableScopes.has(pluginId));
       if (filter !== undefined && (filter === 'enabled') !== isEnabled) {
         continue;
       }
-      const hasError = errors.some(
+      const pluginErrors = errors.filter(
         err => !isAdvisoryPluginError(err) && pluginErrorMatchesPluginId(err, pluginId, pluginName),
       );
-      const status = hasError
-        ? `${figures.cross} failed to load`
-        : isEnabled
-          ? `${figures.tick} enabled`
-          : `${figures.cross} disabled`;
-      const reloadHint =
-        !hasError && isEnabled !== loadedEnabledSources.has(pluginId) ? ' — run /reload-plugins to apply' : '';
+      const { status, reloadHint } = formatPluginListStatus({
+        pluginId,
+        isEnabled,
+        loadedEnabledSources,
+        pluginErrors,
+      });
       const loadedVersion = (enabled.find(p => p.source === pluginId) ?? disabled.find(p => p.source === pluginId))
         ?.manifest.version;
       for (const install of registry.plugins[pluginId] ?? []) {

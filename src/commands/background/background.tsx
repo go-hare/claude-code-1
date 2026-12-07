@@ -127,12 +127,14 @@ function BackgroundWithPrompt({
   seed,
   isMidTurn,
   hasMessages,
+  leafUuid,
   onDone,
   getTasks,
 }: {
   seed: BackgroundSeed;
   isMidTurn: boolean;
   hasMessages: boolean;
+  leafUuid?: string;
   onDone: LocalJSXCommandOnDone;
   getTasks: () => Record<string, unknown> | null | undefined;
 }): React.ReactNode {
@@ -156,6 +158,7 @@ function BackgroundWithPrompt({
         const result = await runExitBackgroundHandoff({
           seed: { intent: settled.intent, name: settled.name },
           resumeSessionId: sessionId,
+          leafUuid,
           isMidTurn,
           tasks: (getTasks() ?? null) as Record<string, unknown> | null,
           cwd: getOriginalCwd(),
@@ -190,7 +193,7 @@ function BackgroundWithPrompt({
         onDone(msg, { display: 'system' });
       }
     })();
-  }, [seed, isMidTurn, onDone, getTasks]);
+  }, [seed, isMidTurn, hasMessages, leafUuid, onDone, getTasks]);
 
   return (
     <Box>
@@ -235,7 +238,7 @@ export async function call(
 
   const prompt = (args ?? '').trim();
   // Official 2.1.335 (#60): exclude `/background` command itself from the forked parent messages.
-  const { messages } = sliceMessagesExcludingBackgroundCommand(context.messages ?? []);
+  const { messages, leafUuid } = sliceMessagesExcludingBackgroundCommand(context.messages ?? []);
   const seed = deriveBackgroundSeed(messages, prompt);
   if (seed === null) {
     onDone('Nothing to background yet. Send a message first.');
@@ -254,6 +257,7 @@ export async function call(
     return (
       <BackgroundAndExit
         messages={messages}
+        leafUuid={leafUuid}
         isMidTurn={getMainLoopBusy()}
         onDone={msg => onDone(msg, { display: 'system' })}
         getTasks={getTasks}
@@ -266,6 +270,7 @@ export async function call(
       seed={seed}
       isMidTurn={getMainLoopBusy()}
       hasMessages={messages.length > 0}
+      leafUuid={leafUuid}
       onDone={onDone}
       getTasks={getTasks}
     />

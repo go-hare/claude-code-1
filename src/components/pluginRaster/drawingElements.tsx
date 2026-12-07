@@ -816,7 +816,7 @@ function PluginMarkdown({
           return;
         }
         const now = clock?.now() ?? Date.now();
-        if (event.isWindowActivation || now - mountedAt < MOUNT_SETTLE_MS) {
+        if (event.isWindowActivation || event.trailsPointerPress || now - mountedAt < MOUNT_SETTLE_MS) {
           event.dropAsStray();
           return;
         }

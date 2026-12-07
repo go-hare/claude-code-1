@@ -479,14 +479,7 @@ export async function runHeadless<TState extends HeadlessAppState = AppState>(
 
     // Initialize GrowthBook so feature flags take effect in headless mode.
     // Without this, the disk cache is empty and all flags fall back to defaults.
-    // Official 2.1.336 (#203): skip non-essential Enterprise Admin Console
-    // initialization in sandboxed `-p`.
-    const { isSandboxedEnterprisePrintSkip } = await import(
-      './print/wave337PrintRuntime.js'
-    )
-    if (!isSandboxedEnterprisePrintSkip()) {
-      void initializeGrowthBook()
-    }
+    void initializeGrowthBook()
 
     // Official 2.1.337 (#364): run Mantle 3P default model fallbacks during
     // headless startup when `--model default` or unset on Bedrock Mantle.

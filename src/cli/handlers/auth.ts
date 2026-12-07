@@ -425,6 +425,12 @@ export async function authLogin({
       unsubscribe()
     }
     const finalState = controller.getState()
+    if (finalState.state === 'done') {
+      saveGlobalConfig(current => {
+        if (current.hasCompletedOnboarding) return current
+        return { ...current, hasCompletedOnboarding: true }
+      })
+    }
     process.exit(finalState.state === 'done' ? 0 : 1)
   }
 

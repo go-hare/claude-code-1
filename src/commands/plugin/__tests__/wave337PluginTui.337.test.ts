@@ -1,5 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import type { LoadedPlugin } from '../../../types/plugin.js'
+import { readFileSync } from 'fs'
+import { join } from 'path'
+import { formatCliPluginListStatus } from '../../../cli/handlers/plugins.js'
+import type { LoadedPlugin, PluginError } from '../../../types/plugin.js'
 import { aggregatePluginSkillListing } from '../../../utils/usagePluginFootprint.js'
 import { removeMarketplaceAtomically } from '../ManageMarketplaces.js'
 import {
@@ -14,6 +17,7 @@ import {
   parsePluginArgs,
 } from '../parseArgs.js'
 import {
+  formatPluginListStatus,
   PLUGIN_HELP_TEXT,
   PluginSkillListingFootprintSection,
   runPluginTagForTui,
@@ -236,5 +240,101 @@ describe('Wave 1B (2.1.335–2.1.337) — /plugin TUI & Slash Command', () => {
     expect(res.uninstalledPluginIds).toEqual(['a@custom-mkt'])
     expect(callOrder).toEqual(['remove:custom-mkt', 'disable:a@custom-mkt'])
     expect(disabled).toEqual(['a@custom-mkt'])
+  })
+
+  test('#10, #40, #199: claude plugin list (CLI human & JSON) and /plugin list classify partly-loaded, pass installationPreference, and resolve managed enabledPlugins', () => {
+    const partialError: PluginError = {
+      type: 'mcp-config-invalid',
+      source: 'demo@mkt',
+      plugin: 'demo',
+      serverName: 'broken',
+      validationError: 'invalid command',
+    }
+    // #199: /plugin list distinguishes partly-loaded from load-failed
+    const tuiPartly = formatPluginListStatus({
+      pluginId: 'demo@mkt',
+      isEnabled: true,
+      loadedEnabledSources: new Set(['demo@mkt']),
+      pluginErrors: [partialError],
+    })
+    expect(tuiPartly.loadStatus).toBe('partly-loaded')
+    expect(tuiPartly.status).toContain('partly loaded')
+    expect(tuiPartly.status).not.toContain('failed to load')
+
+    const tuiFailed = formatPluginListStatus({
+      pluginId: 'demo@mkt',
+      isEnabled: true,
+      loadedEnabledSources: new Set(),
+      pluginErrors: [partialError],
+    })
+    expect(tuiFailed.loadStatus).toBe('load-failed')
+    expect(tuiFailed.status).toContain('failed to load')
+    expect(tuiFailed.reloadHint).toBe('')
+
+    const tuiPendingReload = formatPluginListStatus({
+      pluginId: 'demo@mkt',
+      isEnabled: true,
+      loadedEnabledSources: new Set(),
+      pluginErrors: [],
+    })
+    expect(tuiPendingReload.loadStatus).toBe('loaded')
+    expect(tuiPendingReload.status).toContain('enabled')
+    expect(tuiPendingReload.reloadHint).toContain('/reload-plugins')
+
+    // #199: CLI human-readable status formats partly-loaded vs load-failed vs enabled/disabled
+    expect(
+      formatCliPluginListStatus({
+        loadStatus: 'partly-loaded',
+        isEnabled: true,
+      }),
+    ).toContain('partly loaded')
+    expect(
+      formatCliPluginListStatus({
+        loadStatus: 'partly-loaded',
+        isEnabled: true,
+      }),
+    ).not.toContain('failed to load')
+    expect(
+      formatCliPluginListStatus({
+        loadStatus: 'load-failed',
+        isEnabled: false,
+      }),
+    ).toContain('failed to load')
+    expect(
+      formatCliPluginListStatus({ loadStatus: 'loaded', isEnabled: true }),
+    ).toContain('enabled')
+    expect(
+      formatCliPluginListStatus({ loadStatus: 'loaded', isEnabled: false }),
+    ).toContain('disabled')
+
+    // #10, #40, #199: verify CLI handler wires installationPreference, inline/synced requiredByOrganization,
+    // resolvePluginEnabled in human mode, and classifyPluginLoadStatus in human mode + PluginSettings.tsx
+    const pluginsCliSrc = readFileSync(
+      join(import.meta.dir, '../../../cli/handlers/plugins.ts'),
+      'utf8',
+    )
+    expect(pluginsCliSrc).toContain(
+      'isPluginRequiredByOrganization(\n          pluginId,\n          loadedPlugin?.installationPreference,',
+    )
+    expect(pluginsCliSrc).toContain(
+      'isPluginRequiredByOrganization(\n        p.source,\n        p.installationPreference,',
+    )
+    const humanSection = pluginsCliSrc.slice(
+      pluginsCliSrc.indexOf("printCli('Installed plugins:\\n')"),
+    )
+    expect(humanSection).toContain(
+      'resolvePluginEnabled(\n        pluginId,\n        enabledPlugins.has(pluginId),',
+    )
+    expect(humanSection).toContain('classifyPluginLoadStatus(')
+    expect(humanSection).toContain('formatCliPluginListStatus(')
+
+    const pluginSettingsSrc = readFileSync(
+      join(import.meta.dir, '../PluginSettings.tsx'),
+      'utf8',
+    )
+    expect(pluginSettingsSrc).toContain(
+      'resolvePluginEnabled(pluginId, editableScopes.has(pluginId))',
+    )
+    expect(pluginSettingsSrc).toContain('classifyPluginLoadStatus(')
   })
 })

@@ -90,6 +90,7 @@ import {
   isBashSandboxShowIndicatorEnabled,
 } from 'src/utils/residualFinalEnvGates.js';
 import { isENOENT, ShellError } from 'src/utils/errors.js';
+import { getBashFailureDiagnosticHint } from 'src/utils/shell/windowsBashCommandSplit.js';
 import {
   detectFileEncoding,
   detectLineEndings,
@@ -1721,10 +1722,24 @@ export const BashTool = Object.assign(
                   throw new Error(result.preSpawnError);
                 }
                 if (interpretationResult.isError && !isInterrupt) {
+                  // Official 2.1.337 (#219 `Oer`/`X3i` in `chunk-872997pb.js@6009301`):
+                  // attach failure diagnostic hints for silent exits, exit 124,
+                  // missing exit status, and Windows Git Bash path errors.
+                  const failureHint = !result.interrupted
+                    ? getBashFailureDiagnosticHint(originalStdout, {
+                        code: result.code,
+                        noExitStatus: (result as { noExitStatus?: boolean }).noExitStatus,
+                      })
+                    : undefined;
+                  const finalErrorStderr = failureHint
+                    ? outputWithSbFailures
+                      ? `${failureHint}\n${outputWithSbFailures}`
+                      : failureHint
+                    : outputWithSbFailures;
                   // stderr is merged into stdout (merged fd); outputWithSbFailures
                   // already has the full output. Pass '' for stdout to avoid
                   // duplication in getErrorParts() and processBashCommand.
-                  throw new ShellError('', outputWithSbFailures, result.code, result.interrupted);
+                  throw new ShellError('', finalErrorStderr, result.code, result.interrupted);
                 }
                 wasInterrupted = result.interrupted;
               } finally {

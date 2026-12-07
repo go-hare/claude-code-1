@@ -1797,6 +1797,7 @@ export async function powershellToolHasPermission(
   const statementsSeenInLoop = new Set<
     ParsedPowerShellCommand['statements'][number]
   >()
+  let usedReadOnlyAllowlist = false
 
   for (const { text: subCmd, element, statement } of subCommands) {
     // Check deny rules FIRST - user explicit rules take precedence over allowlist
@@ -1894,6 +1895,7 @@ export async function powershellToolHasPermission(
       isProvablySafeStatement(statement) &&
       isAllowlistedCommand(element, subCmd)
     ) {
+      usedReadOnlyAllowlist = true
       continue
     }
 
@@ -1987,7 +1989,9 @@ export async function powershellToolHasPermission(
       updatedInput: input,
       decisionReason: {
         type: 'other',
-        reason: 'All pipeline commands are individually allowed',
+        reason: usedReadOnlyAllowlist
+          ? 'All pipeline commands are individually allowed, some only by the read-only allowlist'
+          : 'All pipeline commands are individually allowed',
       },
     }
   }

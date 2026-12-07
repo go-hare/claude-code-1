@@ -7,9 +7,68 @@ import type { ToolUseContext } from '../../Tool.js'
 import { isEnvTruthy } from '../envUtils.js'
 import { getAutoModeConfig } from '../settings/settings.js'
 
-/** densable `E1t`. */
+/** densable `E1t` / `pkr`. */
 export const SERVER_HELD_CLASSIFIER_REASON =
   'Auto mode held this command for the server-side classifier to review'
+
+/** Official 2.1.337 (#217 `Oze`, `YYe`, `ukr`, `fkr` in `chunk-xbq2f3fs.js@4322`). */
+export const AUTO_ALLOWED_SANDBOX_REASON =
+  'Auto-allowed with sandbox (autoAllowBashIfSandboxed enabled)'
+export const READ_ONLY_COMMAND_ALLOWED_REASON = 'Read-only command is allowed'
+export const POWERSHELL_READ_ONLY_ALLOWED_REASON =
+  'Command is read-only and safe to execute'
+export const PIPELINE_READ_ONLY_ALLOWLIST_REASON =
+  'All pipeline commands are individually allowed, some only by the read-only allowlist'
+
+export type ShellAllowRerouteSource = 'sandbox' | 'readOnly'
+
+/**
+ * Official 2.1.337 (#217 `jei` in `chunk-872997pb.js@5252605`):
+ * Returns `'sandbox'` or `'readOnly'` when `Bash`/`Monitor`/`PowerShell` was
+ * auto-allowed solely via sandbox (`autoAllowBashIfSandboxed`) or the read-only
+ * allowlist, so auto-mode server / `classifyAllShell` can reroute it to the
+ * classifier with `SERVER_HELD_CLASSIFIER_REASON` and `reroutedFrom`.
+ */
+export function getAutoModeShellRerouteSource(
+  toolName: string,
+  result: {
+    behavior?: string
+    decisionReason?: unknown
+  },
+): ShellAllowRerouteSource | undefined {
+  if (
+    result.behavior !== 'allow' ||
+    (toolName !== 'Bash' && toolName !== 'Monitor' && toolName !== 'PowerShell')
+  ) {
+    return undefined
+  }
+  const walk = (
+    reason: NestedDecisionReason | undefined,
+  ): ShellAllowRerouteSource | undefined => {
+    if (!reason) return undefined
+    if (reason.type === 'other') {
+      if (reason.reason === AUTO_ALLOWED_SANDBOX_REASON) return 'sandbox'
+      if (
+        reason.reason === READ_ONLY_COMMAND_ALLOWED_REASON ||
+        reason.reason === POWERSHELL_READ_ONLY_ALLOWED_REASON ||
+        reason.reason === PIPELINE_READ_ONLY_ALLOWLIST_REASON
+      ) {
+        return 'readOnly'
+      }
+      return undefined
+    }
+    if (reason.type === 'subcommandResults' && reason.reasons) {
+      for (const sub of reason.reasons.values()) {
+        if (sub.behavior === 'allow') {
+          const found = walk(sub.decisionReason)
+          if (found !== undefined) return found
+        }
+      }
+    }
+    return undefined
+  }
+  return walk(result.decisionReason as NestedDecisionReason | undefined)
+}
 
 /** densable `mHo` — env then GB `tengu_ticklish_whisper` default false. */
 export function isTicklishWhisper(): boolean {
@@ -320,8 +379,10 @@ function findSafetyCheck(
   return false
 }
 
-/** densable `_p(reason)` — any safetyCheck. Desktop-forward skip. */
-function hasAnySafetyCheck(reason: NestedDecisionReason | undefined): boolean {
+/** densable `_p(reason)` / `Wi(reason)` — any safetyCheck. Desktop-forward & acceptEdits fast-path skip. */
+export function hasAnySafetyCheck(
+  reason: NestedDecisionReason | undefined,
+): boolean {
   return findSafetyCheck(reason)
 }
 

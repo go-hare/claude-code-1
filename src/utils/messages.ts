@@ -139,10 +139,40 @@ export type {
   StreamYEtHandlers,
 } from './messages/streamHandler.js'
 
+import { createUserMessage as baseCreateUserMessage } from './messages/factories.js'
+import type { UserMessage } from '../types/message.js'
+
+export type CreateUserMessageInput = Parameters<
+  typeof baseCreateUserMessage
+>[0] & {
+  /** Official 2.1.337 (#376): API message id of the refused assistant turn this nudge/meta belongs to. */
+  refusedMessageId?: string
+  /** Official 2.1.337 (#376): marks a same-model refusal retry nudge user message. */
+  refusalRetry?: boolean
+}
+
+export type UserMessageWithRefusalMeta = UserMessage & {
+  refusedMessageId?: string
+  refusalRetry?: boolean
+}
+
+export function createUserMessage(
+  input: CreateUserMessageInput,
+): UserMessageWithRefusalMeta {
+  const { refusedMessageId, refusalRetry, ...rest } = input
+  const msg = baseCreateUserMessage(rest) as UserMessageWithRefusalMeta
+  if (refusedMessageId !== undefined) {
+    msg.refusedMessageId = refusedMessageId
+  }
+  if (refusalRetry) {
+    msg.refusalRetry = true
+  }
+  return msg
+}
+
 export {
   createAssistantMessage,
   createAssistantAPIErrorMessage,
-  createUserMessage,
   isCompanionOrToolUserMessage,
   isUserMessageWithPairedToolResultsOnly,
   prepareUserContent,

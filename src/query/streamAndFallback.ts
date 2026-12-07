@@ -1174,6 +1174,20 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
                           producedNothing,
                           interruptedToolCount: salvage.toolUseCount,
                         })
+                        const lastRefusedAssistant = assistantMessages.findLast(
+                          m => m.message?.stop_reason === 'refusal',
+                        )
+                        const refusedMessageId =
+                          (
+                            lastRefusedAssistant as
+                              | (AssistantMessage & {
+                                  refusedMessageId?: string
+                                })
+                              | undefined
+                          )?.refusedMessageId ??
+                          (typeof lastRefusedAssistant?.message?.id === 'string'
+                            ? lastRefusedAssistant.message.id
+                            : undefined)
                         loopState.partialResponseMetaMessage =
                           createUserMessage({
                             content: producedNothing
@@ -1183,6 +1197,9 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
                                 ),
                             isMeta: true,
                             ...(nudgePlan.isVirtual && { isVirtual: true }),
+                            ...(refusedMessageId !== undefined
+                              ? { refusedMessageId, refusalRetry: true }
+                              : {}),
                           })
                       } catch {
                         // densable optional
@@ -1268,7 +1285,18 @@ export async function* runStreamingApiAttemptWithFallbacks(deps: {
 
           let yieldMessage: typeof message = message
           if (message.type === 'assistant') {
-            const assistantMsg = message as AssistantMessage
+            const assistantMsg = message as AssistantMessage & {
+              refusedMessageId?: string
+            }
+            // Official 2.1.337 (#376): stamp `refusedMessageId` on refusal
+            // assistant messages so downstream filtering & retry nudges can link to it.
+            if (
+              assistantMsg.message?.stop_reason === 'refusal' &&
+              assistantMsg.refusedMessageId === undefined &&
+              typeof assistantMsg.message.id === 'string'
+            ) {
+              assistantMsg.refusedMessageId = assistantMsg.message.id
+            }
             if (
               !recordedClaudeMdTokensForRequest &&
               !assistantMsg.isApiErrorMessage &&

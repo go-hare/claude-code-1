@@ -96,6 +96,7 @@ import {
 import {
   type BridgeSlashCommand,
   type BridgeSlashCommandInput,
+  createBridgeSideQuestionHandler,
   getBridgeInitializeCommands,
   handleIngressMessage,
   handleServerControlRequest,
@@ -106,6 +107,7 @@ import {
   shouldReportRunningForMessage,
   shouldReportRunningForMessages,
   BoundedUUIDSet,
+  type ServerControlRequestHandlers,
 } from './bridgeMessaging.js'
 import {
   clearBridgeSessionMeta,
@@ -350,6 +352,10 @@ export type EnvLessBridgeParams = {
   ) => { ok: true } | { ok: false; error: string }
   /** densable 2.1.247 `onGetWorkspaceDiff` — RC working-tree diff pull. */
   onGetWorkspaceDiff?: (signal: AbortSignal) => Promise<unknown>
+  /** Official 2.1.336 (#163): Remote Control `/btw` (`side_question`) handler override. */
+  onSideQuestion?: ServerControlRequestHandlers['onSideQuestion']
+  /** Official 2.1.336 (#163): fallback CacheSafeParams builder for `/btw` before any turn completes. */
+  buildFallbackParams?: ServerControlRequestHandlers['buildFallbackParams']
   /**
    * Official 2.1.323 #2119 + 2.1.328 #592 (`backgroundHold` / `runningHold`):
    * hold Remote Control state at `'running'` only while a turn or background
@@ -576,6 +582,8 @@ export async function initEnvLessBridgeCore(
     onSetMcpPermissionModeOverride,
     onRenameSession,
     onGetWorkspaceDiff,
+    onSideQuestion: onSideQuestionParam,
+    buildFallbackParams: buildFallbackParamsParam,
     onStateChange,
     outboundOnly,
     tags,
@@ -600,6 +608,10 @@ export async function initEnvLessBridgeCore(
     explicitInitialState: initialWorkerState,
   })
   let replyTurnActive = effectiveInitialWorkerState === 'running'
+  const liveBridgeMessages: Message[] = initialMessages
+    ? [...initialMessages]
+    : []
+  const cancellableControlRequests = new Map<string, AbortController>()
 
   const cfg = await getEnvLessBridgeConfig()
 
@@ -1369,8 +1381,14 @@ export async function initEnvLessBridgeCore(
               onPermissionResponse(res)
             }
           : undefined,
-        req =>
-          handleServerControlRequest(req, {
+        req => {
+          const sideQuestionWiring = createBridgeSideQuestionHandler({
+            onSideQuestion: onSideQuestionParam,
+            buildFallbackParams: buildFallbackParamsParam,
+            getLiveMessages: () => liveBridgeMessages,
+            isEnded: () => tornDown,
+          })
+          return handleServerControlRequest(req, {
             transport,
             sessionId,
             onInterrupt,
@@ -1381,6 +1399,9 @@ export async function initEnvLessBridgeCore(
             onSetMcpPermissionModeOverride,
             onRenameSession,
             onGetWorkspaceDiff,
+            onSideQuestion: sideQuestionWiring.onSideQuestion,
+            buildFallbackParams: sideQuestionWiring.buildFallbackParams,
+            cancellableRequests: cancellableControlRequests,
             getPendingPrompts: () => pendingForwards.getPendingPrompts(),
             getInitializeCommands: params.getInitializeCommands
               ? () =>
@@ -1388,7 +1409,8 @@ export async function initEnvLessBridgeCore(
               : undefined,
             outboundOnly,
             seenInterruptRequestIds,
-          }),
+          })
+        },
       )
     })
 
@@ -2507,6 +2529,7 @@ export async function initEnvLessBridgeCore(
           !recentPostedUUIDs.has(m.uuid),
       )
       if (filtered.length === 0) return
+      liveBridgeMessages.push(...filtered)
 
       // Fire onUserMessage for title derivation. Scan before the flushGate
       // check — prompts are title-worthy even if they queue. Keeps calling

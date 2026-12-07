@@ -7,6 +7,7 @@ import {
   type ChannelEntry,
   getFlagSettingsExpectedContent,
   getFlagSettingsPath,
+  getIsRemoteMode,
   getUserMsgOptIn,
 } from '../../bootstrap/state.js';
 import type { Command } from '../../commands.js';
@@ -109,6 +110,8 @@ export async function runInteractiveSetupScreens(params: {
   codeModeDecision: CodeModeDecision;
   prompt: string | undefined;
   inputPrompt: string | AsyncIterable<string>;
+  leftOutAddDirs: string[];
+  leftOutResolvedDirs: string[];
 }> {
   const {
     permissionMode,
@@ -179,25 +182,35 @@ export async function runInteractiveSetupScreens(params: {
   const mcpApprovalSkipWarning = setupScreens.mcpApprovalSkipWarning;
   logForDebugging(`[STARTUP] showSetupScreens() completed in ${Date.now() - setupScreensStart}ms`);
 
-  // Official 2.1.326 #323 & 2.1.336 #216: prompt trust confirmation for any
+  // Official 2.1.326 #323 & 2.1.336-337 #216: prompt trust confirmation for any
   // untrusted `--add-dir` folders before starting the interactive session.
-  // Answering No leaves out that directory and continues starting the session
-  // (`Started without --add-dir ...`); pressing Esc exits cleanly.
+  // When `whyAddedFoldersCannotBeLeftOut` returns undefined, answering No leaves
+  // out that directory (`No, start without it`) and strips it from permissions,
+  // CLAUDE.md, and sandbox; otherwise No exits (`No, exit`), as does Esc.
+  const leftOutAddDirs: string[] = [];
+  const leftOutResolvedDirs: string[] = [];
   if (addDir.length > 0) {
     const [
       { folderToTrustBeforeAdding },
       { AddedFolderTrustPrompt },
       { getStartupLeftOutAddDirs, setStartupLeftOutAddDirs },
-      { formatResumeToolListFlags },
+      { formatResumeToolListFlags, whyAddedFoldersCannotBeLeftOut },
     ] = await Promise.all([
       import('../../commands/add-dir/validation.js'),
       import('../../commands/add-dir/add-dir.js'),
       import('../../bootstrap/state/sessionLifecycle.js'),
       import('./permissionsAndTools.js'),
     ]);
+    const cannotLeaveOutReason = whyAddedFoldersCannotBeLeftOut({
+      onboardingShown,
+      prompt,
+      inputPrompt,
+      agentChosen: mainThreadAgentDefinition !== undefined,
+      remoteSession: getIsRemoteMode(),
+      inWorktree: worktreeEnabled,
+    });
     const seenTrustedPaths = new Set<string>();
     const keptAddDirs: string[] = [];
-    const leftOutAddDirs: string[] = [];
     for (let i = 0; i < addDir.length; i++) {
       const rawDir = addDir[i]!;
       const resolvedDir =
@@ -213,7 +226,7 @@ export async function runInteractiveSetupScreens(params: {
           folder={untrusted}
           atStartup
           onAnswer={trusted => done(trusted ? 'trust' : 'exit')}
-          onLeaveOut={() => done('leave-out')}
+          onLeaveOut={cannotLeaveOutReason === undefined ? () => done('leave-out') : undefined}
         />
       ));
       if (outcome === 'exit') {
@@ -236,10 +249,13 @@ export async function runInteractiveSetupScreens(params: {
           codeModeDecision,
           prompt,
           inputPrompt,
+          leftOutAddDirs,
+          leftOutResolvedDirs,
         };
       }
       if (outcome === 'leave-out') {
         leftOutAddDirs.push(rawDir);
+        leftOutResolvedDirs.push(resolvedDir, untrusted.path);
         logForDebugging(`[STARTUP] Started without --add-dir ${rawDir} (use /add-dir to add a directory)`);
         continue;
       }
@@ -366,6 +382,8 @@ export async function runInteractiveSetupScreens(params: {
     codeModeDecision,
     prompt,
     inputPrompt,
+    leftOutAddDirs,
+    leftOutResolvedDirs,
   };
 }
 
